@@ -635,8 +635,10 @@ export interface DaemonClientAdapter<TConnectData = void> {
   getDisplayUrl?: (port: number, ctx?: any) => string;
   /** Dynamic enable predicate (evaluated fresh on connect, commands, and live settings updates). */
   isEnabled?: (ctx?: any) => boolean;
-  /** True when Pi is in remote-hub mode (`pi_ws_remote_url` set) and must never spawn/attach local daemons. */
+  /** True when Pi is in remote-hub mode (`pi_ws_remote_url` set) and must never spawn local daemons. */
   isRemoteHubMode?: (ctx?: any) => boolean;
+  /** Allow WebSocket `connect()` over a shared remote `WsHubClient` even in remote-hub mode (still never spawns local daemons). */
+  allowConnectInRemoteHubMode?: boolean;
   /** Unref pending and open HTTP/WebSocket sockets so optional attach-only clients never block process exit. */
   unrefSocket?: boolean;
   /** Optional readiness guard before `connect()` runs (e.g. pidiff requires `lockDir`). */
@@ -954,7 +956,7 @@ export function createDaemonClient<TConnectData = void>(
   }
 
   async function connect(ctx: any, knownReadyPort?: number): Promise<void> {
-    if (resolveRemoteHubMode(ctx)) {
+    if (resolveRemoteHubMode(ctx) && adapter.allowConnectInRemoteHubMode !== true) {
       adapter.log.info("daemon_connect_skipped_remote_hub_mode", { daemon: adapter.name });
       return;
     }

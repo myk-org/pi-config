@@ -1023,6 +1023,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
       localHubHttpBaseUrl: "http://127.0.0.1:19192",
       agentDir: tmp,
       podmanImage: "localhost/pi-peer:8f00d03ffecf",
+      hubLeaseMs: 60_000,
       remoteMachinesEnabled: true,
     };
 

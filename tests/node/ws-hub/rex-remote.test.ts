@@ -1447,6 +1447,7 @@ describe("Rex hardening helpers", () => {
       localHubHttpBaseUrl: "http://127.0.0.1:19192",
       agentDir,
       podmanImage: "localhost/pi-peer:deadbeef1234",
+      hubLeaseMs: 60_000,
       remoteMachinesEnabled: true,
       deps: {
         probeRemoteMachine: async () => ({

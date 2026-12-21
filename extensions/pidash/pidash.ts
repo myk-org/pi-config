@@ -161,8 +161,10 @@ function createSharedWsHubSocketAdapter(
   };
 
   const offWelcome = sharedClient.onWelcome(() => {
-    if (closed || readyState === 1) return;
+    if (closed) return;
     readyState = 1;
+    // Always re-emit "open" on every welcome so PiDash re-sends runtime registration
+    // after hub-host sleep/suspend/reboot even if the socket opened before welcome arrived.
     emitter.emit("open");
   });
 
@@ -2649,6 +2651,7 @@ export function registerPidash(
     getDisplayUrl: (port, ctx) => getPidashDisplayUrl(port, ctx),
     isEnabled: (ctx) => isPidashEnabled(ctx),
     isRemoteHubMode: (ctx) => isRemoteHubMode(ctx?.cwd || process.cwd()),
+    allowConnectInRemoteHubMode: true,
     unrefSocket: isSubagentChild,
     startFailureHint: " — check ~/.pi/pidash-server.log",
     strictCommandUsage: true,
@@ -2701,7 +2704,7 @@ export function registerPidash(
         const WebSocket = _pidashRequire("ws");
         return wsOpts ? new WebSocket(url, wsOpts) : new WebSocket(url);
       }),
-    shouldConnectCtx: (ctx) => !isRemoteHubMode(ctx?.cwd || process.cwd()) && isPidashEnabled(ctx) && canConnectCtx(ctx),
+    shouldConnectCtx: (ctx) => isPidashEnabled(ctx) && canConnectCtx(ctx),
     // Only interactive TUI sessions targeting the local host auto-spawn pidash-server; supervised
     // COMS RPC peers, live subagent children (#1610), containerized peers (`PI_COMS_CONTAINER_NAME`,
     // `PI_WS_HOST=...`, or `PI_PIDASH_HOST=...`), and `node:test` runs (#1653) never auto-spawn locally.
@@ -2715,10 +2718,14 @@ export function registerPidash(
       (!hasExplicitHostEnv || isLocalDaemonHost(getPidashHost(ctx))),
 
     async findRunningPort(ctx) {
-      // Non-TUI / subagent / test callers connect directly to pi-ws-server /ws/peer
-      // without requiring pidash-server (19190) to be up.
+      // Non-TUI / subagent / remote-hub / test callers connect directly to pi-ws-server /ws/peer
+      // without requiring local pidash-server (19190) to be up.
       const probeHubDirectly =
-        (isNodeTest && !opts.probeHealthDetailsFn) || isSubagentChild || isContainerizedPeer || ctx?.mode !== "tui";
+        (isNodeTest && !opts.probeHealthDetailsFn) ||
+        isSubagentChild ||
+        isContainerizedPeer ||
+        isRemoteHubMode(ctx?.cwd || process.cwd()) ||
+        ctx?.mode !== "tui";
       if (probeHubDirectly) {
         const bridgeKey = resolveBridgeSessionKey(ctx);
         if (

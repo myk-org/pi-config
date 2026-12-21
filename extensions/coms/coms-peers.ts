@@ -2104,7 +2104,8 @@ export interface RemotePodmanLaunchScriptOptions {
  *   without relabeling host paths (`:Z`/`:z`).
  */
 export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOptions): string {
-  const safeLeaseMs = Math.max(1_000, Math.floor(opts.hubLeaseMs));
+  const leaseEnabled = Number.isFinite(opts.hubLeaseMs) && opts.hubLeaseMs > 0;
+  const safeLeaseMs = leaseEnabled ? Math.max(1_000, Math.floor(opts.hubLeaseMs)) : 0;
   const podmanWatchdogBody = [
     "probe_hub() {",
     '  if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 4 "$1" >/dev/null 2>&1;',
@@ -2173,6 +2174,22 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
         `/bin/sh -c ${shellQuotePosix(podmanContainerCmd)} _ ${opts.piArgs.map(shellQuotePosix).join(" ")})`,
       `rm -f -- "$ENV_FILE"`,
     ];
+
+  if (!leaseEnabled) {
+    // Hub lease disabled (0): skip the hub-disconnect kill watchdog so the container survives
+    // hub-host sleep/suspend/reboot indefinitely until explicitly stopped via coms_peer_kill.
+    return [
+      ...baseLines,
+      `podman logs -f "$CID" &`,
+      `LOG_PID=$!`,
+      `cleanup_rex_podman() { kill "$LOG_PID" 2>/dev/null || true; podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true; }`,
+      `trap 'cleanup_rex_podman; exit 130' INT TERM HUP`,
+      `RC=$(podman wait "$CID" 2>/dev/null || echo 1)`,
+      `case "$RC" in ''|*[!0-9]*) RC=0 ;; esac`,
+      `kill "$LOG_PID" 2>/dev/null || true`,
+      `exit "$RC"`,
+    ].join("\n");
+  }
 
   return [
     ...baseLines,
@@ -2614,7 +2631,9 @@ async function spawnRemotePeerViaRex(
 
   try {
     const safeSlug = `${cname}@${project}`.replace(/[^A-Za-z0-9._@-]/g, "_");
-    const hubLeaseMs = Math.max(10_000, Math.floor(args.hubLeaseMs ?? DEFAULT_REMOTE_HUB_LEASE_MS));
+    const rawHubLeaseMs = args.hubLeaseMs ?? DEFAULT_REMOTE_HUB_LEASE_MS;
+    const hubLeaseMs =
+      Number.isFinite(rawHubLeaseMs) && rawHubLeaseMs > 0 ? Math.max(10_000, Math.floor(rawHubLeaseMs)) : 0;
     const instanceId = randomUUID();
     const containerName = buildPeerContainerName(project, cname);
 
@@ -2656,6 +2675,10 @@ async function spawnRemotePeerViaRex(
       ["PI_CODING_AGENT_DIR", PODMAN_CONTAINER_AGENT_DIR],
       ["PI_COMS_CONTAINER_NAME", containerName],
       ["PI_PODMAN_PEER", "1"],
+      ["PI_REMOTE_MACHINE", machine.alias],
+      ["PI_REMOTE_WORKSPACE", absRemoteWorkspace],
+      ["PI_REMOTE_SOURCE_CWD", args.cwd],
+      ["PI_COMS_PODMAN_IMAGE", podmanImage],
     ];
     const cleanedPurpose = args.purpose?.replace(/[\r\n\0]+/g, " ").trim();
     if (cleanedPurpose) envEntries.push(["PI_PEER_PURPOSE", cleanedPurpose]);
@@ -2812,6 +2835,8 @@ async function spawnRemotePeerViaRex(
       configFilesSynced: bundle.files.length,
     });
 
+    const leaseSummary =
+      hubLeaseMs > 0 ? `lease ${Math.round(hubLeaseMs / 1000)}s` : "lease disabled (survives hub sleep/reboot)";
     return {
       ok: true,
       pid: null,
@@ -2819,7 +2844,7 @@ async function spawnRemotePeerViaRex(
       rexBlockId: runRes.blockId,
       attachCommand: attachPlan.command,
       message:
-        `Spawned remote peer "${cname}" on "${machine.alias}" via Rex (podman, block ${runRes.blockId}, lease ${Math.round(hubLeaseMs / 1000)}s). ` +
+        `Spawned remote peer "${cname}" on "${machine.alias}" via Rex (podman, block ${runRes.blockId}, ${leaseSummary}). ` +
         `Attach: ${attachPlan.command}`,
     };
   } catch (err: unknown) {

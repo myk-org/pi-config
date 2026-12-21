@@ -118,6 +118,7 @@ describe("detectSource & CATEGORIES schema integrity", () => {
     assert.deepEqual(remoteCat.keys, [
       "remote_machines_enabled",
       "remote_machines",
+      "remote_peer_hub_lease_seconds",
       "pi_ws_hub_token",
       "pi_ws_remote_url",
       "pi_ws_remote_token",

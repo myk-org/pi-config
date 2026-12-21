@@ -27,8 +27,8 @@ import {
 
 const log = createLogger("ws-hub-client");
 
-const INITIAL_RECONNECT_MS = 500;
-const MAX_RECONNECT_MS = 10_000;
+export const WS_HUB_INITIAL_RECONNECT_MS = 500;
+export const WS_HUB_MAX_RECONNECT_MS = 20_000;
 const DEFAULT_HEARTBEAT_MS = 30_000;
 const DEFAULT_RPC_TIMEOUT_MS = 15_000;
 const WS_OPEN = 1;
@@ -51,6 +51,10 @@ export interface WsHubClientOptions {
   token?: string;
   hello?: WsHubClientHello;
   reconnect?: boolean;
+  /** Initial reconnect backoff delay in ms (default 500ms). */
+  initialReconnectMs?: number;
+  /** Maximum bounded reconnect backoff delay in ms (default 20_000ms); retries indefinitely. */
+  maxReconnectMs?: number;
   heartbeatMs?: number;
   defaultRpcTimeoutMs?: number;
   /** Unref the underlying TCP socket so short-lived child processes can exit cleanly. */
@@ -270,13 +274,21 @@ export class WsHubRpcError extends Error {
 
 export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
   const shouldReconnect = opts.reconnect ?? true;
+  const initialReconnectMs =
+    typeof opts.initialReconnectMs === "number" && Number.isFinite(opts.initialReconnectMs) && opts.initialReconnectMs > 0
+      ? Math.floor(opts.initialReconnectMs)
+      : WS_HUB_INITIAL_RECONNECT_MS;
+  const maxReconnectMs =
+    typeof opts.maxReconnectMs === "number" && Number.isFinite(opts.maxReconnectMs) && opts.maxReconnectMs >= initialReconnectMs
+      ? Math.floor(opts.maxReconnectMs)
+      : Math.max(initialReconnectMs, WS_HUB_MAX_RECONNECT_MS);
   const heartbeatMs = opts.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
   const defaultRpcTimeoutMs = opts.defaultRpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
   const unrefSocket = opts.unrefSocket === true;
 
   let ws: any = null;
   let closed = false;
-  let reconnectDelayMs = INITIAL_RECONNECT_MS;
+  let reconnectDelayMs = initialReconnectMs;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let alive = false;
@@ -357,8 +369,8 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
   function scheduleReconnect(): void {
     if (closed || !shouldReconnect || reconnectTimer) return;
     const delay = reconnectDelayMs;
-    reconnectDelayMs = Math.min(reconnectDelayMs * 2, MAX_RECONNECT_MS);
-    log.debug("ws_hub_schedule_reconnect", { url: opts.url, delayMs: delay });
+    reconnectDelayMs = Math.min(reconnectDelayMs * 2, maxReconnectMs);
+    log.debug("ws_hub_schedule_reconnect", { url: opts.url, delayMs: delay, maxReconnectMs });
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       if (!closed) openSocket();
@@ -484,7 +496,7 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
       if (unrefSocket) {
         try { socket?._socket?.unref?.(); } catch {}
       }
-      reconnectDelayMs = INITIAL_RECONNECT_MS;
+      reconnectDelayMs = initialReconnectMs;
       log.debug("ws_hub_connected", { url: opts.url });
       startHeartbeat();
       if (helloState) {

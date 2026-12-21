@@ -592,7 +592,7 @@ See [Using the Web Dashboard](using-the-web-dashboard.html) for details.
 }
 ```
 
-### `pi_ws_port`, `pi_ws_bind`, `pi_ws_hub_token`, `pi_ws_remote_url`, `pi_ws_remote_token`, `remote_machines_enabled`, and `remote_machines`
+### `pi_ws_port`, `pi_ws_bind`, `pi_ws_hub_token`, `pi_ws_remote_url`, `pi_ws_remote_token`, `remote_machines_enabled`, `remote_machines`, and `remote_peer_hub_lease_seconds`
 
 | Parameter | Type | Default | Environment variable | Scope | Description |
 |---|---|---|---|---|---|
@@ -603,10 +603,11 @@ See [Using the Web Dashboard](using-the-web-dashboard.html) for details.
 | `pi_ws_remote_token` | string (secret) | `""` | `PI_WS_REMOTE_TOKEN` | Global-only | Bearer token used to authenticate to `pi_ws_remote_url` (set to the hub's `pi_ws_hub_token` or a per-machine token). Auto-provisioned by `/coms-machines` via Rex. Masked in logs, `settings_get`, and `GET /api/settings`. |
 | `remote_machines_enabled` | boolean | `false` | `PI_REMOTE_MACHINES_ENABLED` | Global-only | Master enable toggle for the Rex-powered remote machine pool — gates Rex peer spawning (`coms_peer_spawn(..., machine)`), `/coms-machines`, remote machine pool RPCs on `pi-ws-server`, and remote `/ws/peer` machine / static hub-token authentication. Requires `rex server` on both the local hub and remote machines (`rex server` brings the `rex` CLI itself). When `false` (default), all of these fail closed with an actionable enable hint. |
 | `remote_machines` | array of machine records | `[]` | — | Global-only | Explicit remote machine pool managed strictly via **Rex** and **rootless Podman** (`/coms-machines`, `coms_peer_spawn(..., machine)`). Remote machines are 100% Rex-only and 100% Podman-only (`backend: "podman"` only — unsandboxed native remote peers are rejected fail-closed; remote hosts require only `rex server` + `podman`, zero host Node/Pi/Git/npm dependencies). Stores `alias`, `host`, `port`, `user`, `backend` (`"podman"`), `maxPeers`, `enabled`, optional `identityFile` / `verifySourceIp`, and `tokenHash` (`sha256:<64-hex>` only — raw tokens are rejected; `tokenHash` is masked in `/api/settings` and omitted from `GET /api/machines`). |
+| `remote_peer_hub_lease_seconds` | integer `>= 0` | `0` | `PI_REMOTE_PEER_HUB_LEASE_SECONDS` | Global-only | Seconds a remote Podman peer tolerates an unreachable `pi-ws-server` hub before self-terminating. `0` (default) disables the hub-disconnect kill watchdog so remote peers survive hub-host sleep, suspend, or reboot indefinitely, buffer completed replies locally, and re-adopt automatically on reconnect until explicitly stopped via `coms_peer_kill`. Any positive integer arms the watchdog with that timeout. |
 
 > **Note:** Only valid IPv4/IPv6/wildcard addresses (no whitespace or control characters) are accepted for `pi_ws_bind`, which is `global_only` (stored in `~/.pi/pi-config-settings.json`, ignored in project scope). Changing either key via `/pi-config-settings` or `settings_set` auto-restarts the `pi-ws-server` daemon on the new port/bind in interactive sessions. See [Daemon and WebSockets](daemon-and-websockets.html) for the hub's endpoints and token auth.
 
-> **Note:** `remote_machines_enabled`, `remote_machines`, `pi_ws_hub_token`, `pi_ws_remote_url`, and `pi_ws_remote_token` live in the dedicated **Remote Machines** section of `/pi-config-settings` and PiDash Settings (all global-only), while `pi_ws_port` and `pi_ws_bind` remain in the **Dashboard** section.
+> **Note:** `remote_machines_enabled`, `remote_machines`, `remote_peer_hub_lease_seconds`, `pi_ws_hub_token`, `pi_ws_remote_url`, and `pi_ws_remote_token` live in the dedicated **Remote Machines** section of `/pi-config-settings` and PiDash Settings (all global-only), while `pi_ws_port` and `pi_ws_bind` remain in the **Dashboard** section.
 
 ```json
 {

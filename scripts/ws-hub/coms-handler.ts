@@ -25,6 +25,10 @@ import {
   type PendingPeerWaitMetadata,
   type SupervisionRecord,
 } from "../../extensions/coms/coms-registry-core.ts";
+import {
+  buildPeerContainerName,
+  isValidPeerContainerName,
+} from "../../extensions/coms/podman-peer-helpers.ts";
 import type {
   WsHubRpcRequestMessage,
   WsHubSessionPatch,
@@ -170,6 +174,10 @@ export interface QueuedComsReply {
   sender_session: string;
   sender_endpoint: string;
   sender_name?: string;
+  project?: string;
+  buffered_offline?: boolean;
+  fallback_delivery?: boolean;
+  original_target_session?: string;
   response: unknown;
   error?: string | null;
   queued_msg_ids?: string[];
@@ -435,8 +443,10 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
   const peersBySession = new Map<string, StoredComsPeer>();
   const baseSessions = new Map<string, WsHubSessionRecord>();
   const knownPeers = new Map<string, number>();
+  const sessionsConnectedSinceBoot = new Set<string>();
   const queues = new Map<string, QueuedComsMessage[]>();
   const replyQueues = new Map<string, QueuedComsReply[]>();
+  const deliveredReplyMsgIds = new Map<string, number>();
   const seenMsgIds = new Map<string, SeenMsgRecord>();
   const replyRoutes = new Map<string, ReplyRouteRecord>();
   const flushingSessions = new Set<string>();
@@ -532,6 +542,14 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       const oldestKey = replyRoutes.keys().next().value;
       if (!oldestKey) break;
       replyRoutes.delete(oldestKey);
+    }
+    for (const [key, deliveredAt] of deliveredReplyMsgIds) {
+      if (deliveredAt < cutoff) deliveredReplyMsgIds.delete(key);
+    }
+    while (deliveredReplyMsgIds.size > MAX_SEEN_MSG_IDS) {
+      const oldestKey = deliveredReplyMsgIds.keys().next().value;
+      if (!oldestKey) break;
+      deliveredReplyMsgIds.delete(oldestKey);
     }
     const previewCutoff = now() - PREVIEW_TTL_MS;
     for (const [id, pv] of queuePreviews) {
@@ -813,6 +831,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
             if (idx !== -1) current.splice(idx, 1);
             if (current.length === 0) replyQueues.delete(sessionId);
           }
+          deliveredReplyMsgIds.set(rep.msg_id, now());
           persistState();
         } catch (err: any) {
           const code = err?.code;
@@ -1918,6 +1937,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     },
 
     onPeerHello(session: WsHubSessionRecord): void {
+      sessionsConnectedSinceBoot.add(session.sessionId);
       baseSessions.set(session.sessionId, { ...session, capabilities: [...session.capabilities] });
       const existing = peersBySession.get(session.sessionId);
       if (existing) {
@@ -2254,6 +2274,24 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
               ? params.shutdown_token
               : undefined;
 
+          const inferredRemote = base?.remote === true || ctx.token?.remote === true || Boolean(ctx.remoteMachine);
+          const inferredMachine =
+            ctx.remoteMachine?.alias ||
+            (ctx.token?.remote === true && ctx.token.machine ? ctx.token.machine : undefined) ||
+            base?.machine ||
+            os.hostname();
+          const inferredBackend = base?.backend ?? (params.container || inferredRemote ? "podman" : "native");
+          const rawContainer = typeof params.container === "string" ? params.container.trim() : "";
+          const canonicalRemotePodmanContainer =
+            inferredRemote && inferredBackend === "podman" && Boolean(base?.supervised ?? params.supervised)
+              ? buildPeerContainerName(project, name)
+              : null;
+          const validatedContainer = canonicalRemotePodmanContainer
+            ? canonicalRemotePodmanContainer
+            : isValidPeerContainerName(rawContainer)
+              ? rawContainer
+              : null;
+
           const card: ComsHubPeerCard = {
             coms_session_id: sessionId,
             name,
@@ -2282,16 +2320,20 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
               ? { task_store_path: params.task_store_path }
               : {}),
             ...(typeof params.origin === "string" && params.origin ? { origin: params.origin } : {}),
-            ...(params.container !== undefined ? { container: (params.container as string | null) ?? null } : {}),
+            ...(validatedContainer
+              ? { container: validatedContainer }
+              : params.container !== undefined
+                ? { container: (params.container as string | null) ?? null }
+                : {}),
             ...(typeof params.host_pid === "number" && Number.isInteger(params.host_pid)
               ? { host_pid: params.host_pid }
               : {}),
             ...(typeof params.instance_id === "string" && params.instance_id
               ? { instance_id: params.instance_id }
               : {}),
-            machine: base?.machine ?? os.hostname(),
-            ...(base?.remote === true ? { remote: true } : {}),
-            backend: base?.backend ?? (params.container ? "podman" : "native"),
+            machine: inferredMachine,
+            ...(inferredRemote ? { remote: true } : {}),
+            backend: inferredBackend,
             supervised: base?.supervised ?? Boolean(params.supervised),
             context_used_pct: typeof params.context_used_pct === "number" ? params.context_used_pct : 0,
             queue_depth: typeof params.queue_depth === "number" ? params.queue_depth : 0,
@@ -2311,9 +2353,114 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
               ? sha256Digest(shutdownToken)
               : prev?.shutdownTokenHash ?? null,
           });
+          sessionsConnectedSinceBoot.add(sessionId);
           const wasKnown = knownPeers.has(sessionId);
           knownPeers.set(sessionId, now());
-          if (!wasKnown) persistState();
+
+          // Re-adopt live remote supervised peers after a hub-host restart/reboot so
+          // coms_peer_kill, PiDash, and capacity accounting have authoritative container/machine/token metadata.
+          let readoptedSupervision = false;
+          if (card.remote === true && (card.supervised === true || Boolean(card.container))) {
+            const supKey = `${project}::${name}`;
+            const existingSup = supervisionRecords.get(supKey);
+            const recentlyStoppedSameInstance = Boolean(
+              existingSup?.stoppedAt &&
+                Number.isFinite(Date.parse(existingSup.stoppedAt)) &&
+                now() - Date.parse(existingSup.stoppedAt) < 15_000 &&
+                existingSup.instanceId &&
+                card.instance_id &&
+                existingSup.instanceId === card.instance_id,
+            );
+            const authTokenId = ctx.token?.tokenId ?? existingSup?.wsTokenId;
+            const resolvedContainer =
+              card.backend === "podman"
+                ? buildPeerContainerName(project, name)
+                : (isValidPeerContainerName(card.container) ? card.container : undefined) ??
+                  (isValidPeerContainerName(existingSup?.container) ? existingSup.container : undefined);
+            const paramRemoteWorkspace =
+              typeof params.remote_workspace === "string" && params.remote_workspace.trim()
+                ? params.remote_workspace.trim()
+                : undefined;
+            const paramSourceCwd =
+              typeof params.source_cwd === "string" && params.source_cwd.trim()
+                ? params.source_cwd.trim()
+                : undefined;
+            const paramImage =
+              typeof params.image === "string" && params.image.trim()
+                ? params.image.trim()
+                : undefined;
+
+            const needsAdopt =
+              !recentlyStoppedSameInstance &&
+              (!existingSup ||
+                Boolean(existingSup.stoppedAt || existingSup.exitedAt || existingSup.failedAt) ||
+                existingSup.remote !== true ||
+                !existingSup.machine ||
+                (Boolean(resolvedContainer) && !existingSup.container) ||
+                (Boolean(authTokenId) && !existingSup.wsTokenId));
+
+            if (needsAdopt) {
+              const {
+                stoppedAt: _s,
+                exitedAt: _e,
+                failedAt: _f,
+                exitCode: _ec,
+                ...preservedBase
+              } = (existingSup ?? {}) as ComsSupervisionRecord;
+              const adopted: ComsSupervisionRecord = {
+                ...preservedBase,
+                cname: name,
+                project,
+                cwd: existingSup?.cwd || paramRemoteWorkspace || card.cwd,
+                ...(existingSup?.sourceCwd || paramSourceCwd
+                  ? { sourceCwd: existingSup?.sourceCwd || paramSourceCwd }
+                  : {}),
+                purpose: card.purpose || existingSup?.purpose || "",
+                provider: card.provider ?? existingSup?.provider ?? null,
+                model: card.model ?? existingSup?.model ?? null,
+                ...(card.instance_id ?? existingSup?.instanceId
+                  ? { instanceId: card.instance_id ?? existingSup?.instanceId }
+                  : {}),
+                ...(card.pi_session_id ?? existingSup?.piSessionId
+                  ? { piSessionId: card.pi_session_id ?? existingSup?.piSessionId }
+                  : {}),
+                remote: true,
+                machine: inferredMachine,
+                remoteBackend: "podman",
+                sandbox: "podman",
+                ...(resolvedContainer ? { container: resolvedContainer } : {}),
+                ...(authTokenId ? { wsTokenId: authTokenId } : {}),
+                ...(existingSup?.remoteWorkspace || paramRemoteWorkspace
+                  ? { remoteWorkspace: existingSup?.remoteWorkspace || paramRemoteWorkspace }
+                  : {}),
+                ...(existingSup?.image || paramImage ? { image: existingSup?.image || paramImage } : {}),
+                createdBy: existingSup?.createdBy ?? "agent",
+                startedAt: existingSup?.startedAt ?? card.started_at,
+                updatedAt: nowIsoStr,
+              };
+              supervisionRecords.set(supKey, adopted);
+              evictExcessSupervisionRecords();
+              readoptedSupervision = true;
+              emitComsEvent("coms.supervision.updated", sessionId, {
+                name,
+                project,
+                retired: false,
+                readopted: true,
+                record: { ...adopted },
+              });
+              log.info("coms_remote_peer_readopted", {
+                sessionId,
+                name,
+                project,
+                machine: inferredMachine,
+                container: resolvedContainer ?? null,
+                hadRecord: Boolean(existingSup),
+                preservedRexBlockId: Boolean(adopted.rexBlockId),
+              });
+            }
+          }
+
+          if (!wasKnown || readoptedSupervision) persistState();
 
           emitComsEvent(prev ? "coms.peer.updated" : "coms.peer.joined", sessionId, {
             peer: formatPeer(card, false),
@@ -2322,6 +2469,66 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
 
           // Flush any durably queued messages/replies waiting for this peer.
           void flushQueuesForPeer(sessionId);
+
+          // If a local non-supervised orchestrator joins after a hub-host reboot, also deliver any
+          // pre-reboot orphaned replies queued for dead sessions on the same project.
+          if (!card.supervised && card.remote !== true) {
+            const orphanTargetIds: string[] = [];
+            for (const [queuedTargetId, list] of replyQueues) {
+              if (queuedTargetId === sessionId) continue;
+              if (hub.isPeerConnected(queuedTargetId) || sessionsConnectedSinceBoot.has(queuedTargetId)) continue;
+              if (list.some((r) => r.project === project && r.sender_session !== sessionId)) {
+                orphanTargetIds.push(queuedTargetId);
+              }
+            }
+            if (orphanTargetIds.length > 0) {
+              void (async () => {
+                for (const deadTargetId of orphanTargetIds) {
+                  const list = replyQueues.get(deadTargetId);
+                  if (!list || list.length === 0) continue;
+                  const remaining: QueuedComsReply[] = [];
+                  for (const rep of list) {
+                    if (rep.project !== project || rep.sender_session === sessionId) {
+                      remaining.push(rep);
+                      continue;
+                    }
+                    if (deliveredReplyMsgIds.has(rep.msg_id)) continue;
+                    if (!hub.isPeerConnected(sessionId)) {
+                      remaining.push(rep);
+                      continue;
+                    }
+                    try {
+                      await hub.invokePeerRpc(
+                        sessionId,
+                        "coms",
+                        "reply",
+                        {
+                          ...rep,
+                          targetSessionId: sessionId,
+                          buffered_offline: true,
+                          fallback_delivery: true,
+                          original_target_session: deadTargetId,
+                        } as unknown as Record<string, unknown>,
+                        15_000,
+                      );
+                      deliveredReplyMsgIds.set(rep.msg_id, now());
+                      log.info("coms_orphan_reply_delivered_to_project_orchestrator", {
+                        msgId: rep.msg_id,
+                        project,
+                        originalTargetSessionId: deadTargetId,
+                        deliveredToSessionId: sessionId,
+                      });
+                    } catch {
+                      remaining.push(rep);
+                    }
+                  }
+                  if (remaining.length === 0) replyQueues.delete(deadTargetId);
+                  else replyQueues.set(deadTargetId, remaining);
+                }
+                persistState();
+              })();
+            }
+          }
 
           return { ok: true, peer: formatPeer(card, ctx.remoteCaller) };
         }
@@ -2623,12 +2830,29 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
             throw makeRpcError("peer_not_found", `No reply target for msg_id "${msgId}"`);
           }
 
+          const replyProject =
+            (typeof params.project === "string" && params.project.trim()) || callerCard?.project || undefined;
+          const replySenderName =
+            (typeof params.sender_name === "string" && params.sender_name.trim()) || callerCard?.name || undefined;
+
+          // Idempotent dedup for buffered offline replay & queued replies:
+          // never swallow distinct live RPCs that reuse a msg_id unless buffered_offline is set.
+          if (params.buffered_offline === true && deliveredReplyMsgIds.has(msgId)) {
+            return { ok: true, delivered: true, duplicate: true, targetSessionId };
+          }
+          const existingQueue = replyQueues.get(targetSessionId);
+          if (existingQueue?.some((r) => r.msg_id === msgId)) {
+            return { ok: true, delivered: false, queued: true, duplicate: true, targetSessionId };
+          }
+
           const replyPayload: QueuedComsReply = {
             msg_id: msgId,
             targetSessionId,
             sender_session: replyingSession,
             sender_endpoint: `${WS_HUB_COMS_ENDPOINT_PREFIX}${replyingSession}`,
-            ...(typeof params.sender_name === "string" ? { sender_name: params.sender_name } : {}),
+            ...(replySenderName ? { sender_name: replySenderName } : {}),
+            ...(replyProject ? { project: replyProject } : {}),
+            ...(params.buffered_offline === true ? { buffered_offline: true } : {}),
             response: params.response ?? null,
             error: typeof params.error === "string" ? params.error : null,
             ...(Array.isArray(params.queued_msg_ids)
@@ -2649,10 +2873,60 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
                 replyPayload as unknown as Record<string, unknown>,
                 10_000,
               );
+              deliveredReplyMsgIds.set(msgId, now());
               return { ok: true, delivered: true, targetSessionId };
             } catch (err: any) {
               if (err?.code !== "peer_offline" && err?.code !== "timeout") {
                 throw err;
+              }
+            }
+          }
+
+          // If the hub restarted (targetSessionId has never connected since boot) and an active
+          // local orchestrator session on the same project is online, deliver cleanly to it.
+          if (!sessionsConnectedSinceBoot.has(targetSessionId) && replyProject) {
+            let fallbackOrchestratorSid: string | null = null;
+            for (const stored of peersBySession.values()) {
+              const c = stored.card;
+              if (
+                c.online &&
+                c.project === replyProject &&
+                c.coms_session_id !== replyingSession &&
+                !c.supervised &&
+                c.remote !== true &&
+                hub.isPeerConnected(c.coms_session_id)
+              ) {
+                fallbackOrchestratorSid = c.coms_session_id;
+                break;
+              }
+            }
+            if (fallbackOrchestratorSid) {
+              try {
+                await hub.invokePeerRpc(
+                  fallbackOrchestratorSid,
+                  "coms",
+                  "reply",
+                  {
+                    ...replyPayload,
+                    targetSessionId: fallbackOrchestratorSid,
+                    buffered_offline: true,
+                    fallback_delivery: true,
+                    original_target_session: targetSessionId,
+                  } as unknown as Record<string, unknown>,
+                  10_000,
+                );
+                deliveredReplyMsgIds.set(msgId, now());
+                log.info("coms_reply_delivered_to_project_fallback", {
+                  msgId,
+                  project: replyProject,
+                  originalTargetSessionId: targetSessionId,
+                  fallbackSessionId: fallbackOrchestratorSid,
+                });
+                return { ok: true, delivered: true, fallback: true, targetSessionId: fallbackOrchestratorSid };
+              } catch (err: any) {
+                if (err?.code !== "peer_offline" && err?.code !== "timeout") {
+                  throw err;
+                }
               }
             }
           }
