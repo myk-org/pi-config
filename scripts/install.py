@@ -32,6 +32,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -363,20 +364,6 @@ def _probe_node() -> bool:
         return int(ver.split(".")[0]) >= 22
     except ValueError:
         return False
-
-
-def _has_pi_node_prereqs() -> bool:
-    """Return True when node and npm are on PATH and Node.js is >= 22.19."""
-    if not (shutil.which("node") and shutil.which("npm")):
-        return False
-    ver = _run_quiet(["node", "--version"]).lstrip("v")
-    parts = ver.split(".")
-    try:
-        major = int(parts[0])
-        minor = int(parts[1]) if len(parts) > 1 else 0
-    except ValueError:
-        return False
-    return (major, minor) >= (22, 19)
 
 
 def _validate_safe_tool_bin_dir(raw: str | Path) -> Path | None:
@@ -1515,6 +1502,8 @@ def _run_pi_installer_with_pty(
                     reply = b"y"
                 elif "to your PATH in" in buf:
                     reply = b"y\n"
+                elif "Start pi now?" in buf:
+                    reply = b"n\n"
                 if reply is not None:
                     buf = ""
                     try:
@@ -1529,8 +1518,22 @@ def _run_pi_installer_with_pty(
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                proc.kill()
+            try:
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
             raise
         return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
     finally:
@@ -1545,12 +1548,9 @@ def _run_pi_installer_with_pty(
                     pass
 
 
-def _run_pi_installer(
-    script_path: Path, env: dict[str, str], *, needs_node_tty: bool
-) -> subprocess.CompletedProcess[str]:
-    if needs_node_tty and os.name == "posix":
+def _run_pi_installer(script_path: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    if os.name == "posix":
         return _run_pi_installer_with_pty(script_path, env)
-    extra: dict[str, Any] = {"start_new_session": True} if os.name == "posix" else {}
     return subprocess.run(
         ["sh", str(script_path)],
         stdin=subprocess.DEVNULL,
@@ -1558,7 +1558,6 @@ def _run_pi_installer(
         text=True,
         timeout=300,
         env=env,
-        **extra,
     )
 
 
@@ -1572,12 +1571,11 @@ def install_pi() -> None:
 
     script_bytes = _https_get(PI_INSTALLER_URL, timeout=60, max_bytes=2 * 1024 * 1024)
     env = os.environ.copy() | {"HOME": str(HOME)}
-    needs_node_tty = not _has_pi_node_prereqs()
     with tempfile.TemporaryDirectory(prefix="pi-pi-install-") as tmp_raw:
         script_path = Path(tmp_raw) / "install.sh"
         script_path.write_bytes(script_bytes)
         script_path.chmod(0o700)
-        result = _run_pi_installer(script_path, env, needs_node_tty=needs_node_tty)
+        result = _run_pi_installer(script_path, env)
     if result.returncode != 0:
         raise _CommandFailedError("pi installer failed", result.stderr or result.stdout)
 

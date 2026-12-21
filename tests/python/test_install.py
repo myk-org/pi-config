@@ -2388,34 +2388,34 @@ def test_install_pi_downloads_official_installer_and_verifies_version(
         return fake_script
 
     seen: list[list[str]] = []
+    ran_scripts: list[Path] = []
     observed_modes: list[int] = []
     pi_bin = home / ".local/bin/pi"
 
+    def fake_run_installer(script_path: Path, _env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        ran_scripts.append(script_path)
+        observed_modes.append(stat.S_IMODE(script_path.stat().st_mode))
+        assert script_path.read_bytes() == fake_script
+        pi_bin.parent.mkdir(parents=True, exist_ok=True)
+        pi_bin.write_text("#!/bin/sh\necho 1.2.3\n")
+        pi_bin.chmod(0o755)
+        return subprocess.CompletedProcess(["sh", str(script_path)], 0, stdout="", stderr="")
+
     def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         seen.append(cmd)
-        if cmd == ["node", "--version"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="v22.20.0\n", stderr="")
-        if cmd[0] == "sh":
-            script = Path(cmd[1])
-            observed_modes.append(stat.S_IMODE(script.stat().st_mode))
-            assert script.read_bytes() == fake_script
-            pi_bin.parent.mkdir(parents=True, exist_ok=True)
-            pi_bin.write_text("#!/bin/sh\necho 1.2.3\n")
-            pi_bin.chmod(0o755)
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         return subprocess.CompletedProcess(cmd, 0, stdout="1.2.3\n", stderr="")
 
     monkeypatch.setattr(install, "_https_get", fake_https_get)
+    monkeypatch.setattr(install, "_run_pi_installer", fake_run_installer)
     monkeypatch.setattr(install.subprocess, "run", fake_run)
 
     install.install_pi()
 
     assert fetched_urls == ["https://pi.dev/install.sh"]
     assert observed_modes == [0o700]
-    sh_cmds = [cmd for cmd in seen if cmd[0] == "sh"]
-    assert len(sh_cmds) == 1
-    assert sh_cmds[0][1].endswith("install.sh")
-    assert seen[-1] == [str(pi_bin.resolve()), "--version"]
+    assert len(ran_scripts) == 1
+    assert ran_scripts[0].name == "install.sh"
+    assert seen == [[str(pi_bin.resolve()), "--version"]]
     assert os.environ["PATH"].split(os.pathsep)[0] == str(pi_bin.parent.resolve())
 
 
@@ -2442,10 +2442,7 @@ def test_install_pi_prepends_agent_bin_and_standalone_node_dir(monkeypatch: pyte
     pi_bin = home / ".pi/agent/bin/pi"
     node_bin = home / ".local/share/pi-node/current/bin/node"
 
-    def fake_run_installer(
-        script_path: Path, _env: dict[str, str], *, needs_node_tty: bool
-    ) -> subprocess.CompletedProcess[str]:
-        assert needs_node_tty is True
+    def fake_run_installer(script_path: Path, _env: dict[str, str]) -> subprocess.CompletedProcess[str]:
         for binary in (pi_bin, node_bin):
             binary.parent.mkdir(parents=True, exist_ok=True)
             binary.write_text("#!/bin/sh\nexit 0\n")
@@ -2495,6 +2492,87 @@ def test_run_pi_installer_with_pty_auto_confirms_prompts(tmp_path: Path) -> None
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == ["ans1=y", "ans2=y", "ans3=y"]
+
+
+def test_run_pi_installer_uses_pty_on_posix(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    script = tmp_path / "install.sh"
+    env = {"HOME": str(tmp_path)}
+    expected = subprocess.CompletedProcess(["sh", str(script)], 0, stdout="ok", stderr="")
+    calls: list[tuple[Path, dict[str, str]]] = []
+
+    monkeypatch.setattr(install.os, "name", "posix")
+    monkeypatch.setattr(
+        install.shutil,
+        "which",
+        lambda name: f"/usr/bin/{name}" if name in {"node", "npm"} else None,
+    )
+
+    def fake_pty_run(script_path: Path, passed_env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        calls.append((script_path, passed_env))
+        return expected
+
+    monkeypatch.setattr(install, "_run_pi_installer_with_pty", fake_pty_run)
+    monkeypatch.setattr(
+        install.subprocess,
+        "run",
+        lambda *_args, **_kwargs: pytest.fail("subprocess.run should not be called on POSIX"),
+    )
+
+    result = install._run_pi_installer(script, env)
+
+    assert result is expected
+    assert calls == [(script, env)]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY required")
+def test_run_pi_installer_with_pty_declines_start_pi_prompt(tmp_path: Path) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    script = tmp_path / "fake-start-pi-prompt.sh"
+    script.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "printf 'Start pi now? [Y/n] ' >/dev/tty\n"
+        "IFS= read -r ans </dev/tty\n"
+        "printf 'start=%s\\n' \"$ans\"\n"
+    )
+    script.chmod(0o700)
+
+    result = install._run_pi_installer_with_pty(script, os.environ.copy(), timeout=15)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "start=n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY required")
+def test_run_pi_installer_with_pty_kills_process_group_on_timeout(tmp_path: Path) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    pid_file = tmp_path / "child.pid"
+    script = tmp_path / "hang-with-child.sh"
+    script.write_text(
+        '#!/bin/sh\nset -eu\nsleep 30 &\nchild=$!\nprintf \'%s\\n\' "$child" > "$PID_FILE"\nwait "$child"\n'
+    )
+    script.chmod(0o700)
+
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        install._run_pi_installer_with_pty(script, os.environ.copy() | {"PID_FILE": str(pid_file)}, timeout=1)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 8
+    child_pid = int(pid_file.read_text().strip())
+    deadline = time.monotonic() + 1.0
+    while True:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            break
+        if time.monotonic() >= deadline:
+            pytest.fail(f"Child process {child_pid} still alive after timeout kill")
+        time.sleep(0.05)
 
 
 def test_check_prereqs_auto_installs_missing_pi_and_reprobes_node(
