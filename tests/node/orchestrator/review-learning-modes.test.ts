@@ -16,17 +16,15 @@
  *
  * No network: the model call is injected.
  */
-import { afterEach, before, beforeEach, describe, it } from "node:test";
+import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createReviewLearning, findingProvenance } from "../../../extensions/orchestrator/review-learning.js";
-import { entryHash, loadScores } from "../../../extensions/orchestrator/memory-scoring.js";
+import { readLearningCandidates } from "../../../extensions/orchestrator/learning-queue.js";
 import { readAllTopicEntries } from "../../../extensions/orchestrator/memory-tree.js";
-import { embedEntry } from "../../../extensions/orchestrator/memory-embeddings.js";
-import { makeFileTempDir, makeTempDir } from "../helpers/temp-dirs.js";
+import { makeTempDir } from "../helpers/temp-dirs.js";
 
 
 // ── Scratch reviews DB (schema mirrors myk_pi_tools/reviews/store.py) ──────
@@ -134,7 +132,8 @@ async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<bool
   return predicate();
 }
 
-const lessonsIn = (cwd: string) => readAllTopicEntries(cwd).filter((e) => e.category === "lesson");
+const lessonsIn = (cwd: string) =>
+  readLearningCandidates(cwd).filter((e) => e.source === "review-learning" && e.category === "lesson");
 
 // This suite may itself run inside a pi subagent — clear the child marker so
 // register() wires its handler (mirrors review-learning.test.ts).
@@ -143,26 +142,6 @@ beforeEach(() => { delete process.env.PI_SUBAGENT_CHILD; });
 afterEach(() => {
   if (originalChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
   else process.env.PI_SUBAGENT_CHILD = originalChild;
-});
-
-// Warm the ONNX embedding pipeline BEFORE the assertion windows (issue #918
-// phase 4 full-suite isolation): addMemoryEntry awaits embedEntry per lesson,
-// and the FIRST call pays the ~1s pipeline init (128MB bge-small model from
-// the shared node_modules/@huggingface/transformers/.cache). The second
-// lesson write is serialized behind it, so under the full node suite's
-// parallel load that init exceeds the 2s waitFor budget and this file's
-// "two lessons written" assertions time out (full-suite-only failure — the
-// file passes standalone because ~1s init fits the 2s budget). Warming once
-// up front moves the init outside the measured window; warmed embeds are
-// ~7ms. When the model is unavailable, warmup fails fast and the embeds
-// inside the write path fail fast too — no behavior change either way.
-before(async () => {
-  const warmupDir = makeFileTempDir("review-learning-modes-warmup-");
-  try {
-    await embedEntry(warmupDir, "pipeline warmup", "lesson");
-  } finally {
-    fs.rmSync(warmupDir, { recursive: true, force: true });
-  }
 });
 
 // Phase 8 documented shapes (prompts/review-handler.md lines 461-465).
@@ -181,7 +160,7 @@ const POLL_WORKER_COMMANDS = [
 ];
 
 describe("review-learning review-handler modes", () => {
-  it("interactive-mode Phase 8 address shape distills lessons with provenance", async () => {
+  it("interactive-mode Phase 8 address shape queues lessons with provenance without mutating topics/*.md", async () => {
     const cwd = cwdWithDb();
     const { pi, handlers } = mockPi();
     createReviewLearning({ repoInfo: () => REPO }).register(pi as any);
@@ -190,16 +169,18 @@ describe("review-learning review-handler modes", () => {
       { toolName: "bash", input: { command: INTERACTIVE_ADDRESS("addressed") }, isError: false },
       { cwd },
     );
-    assert.ok(await waitFor(() => lessonsIn(cwd).length === 2), "two lessons written");
-    // finding-id provenance on both score entries
-    const scores = loadScores(cwd);
-    for (const [id, text] of [[1, 'src/api.py: Missing strip_sensitive_from_response on the endpoint'], [2, 'src/api.py: Unhandled None on the list endpoint']] as const) {
-      const hash = entryHash(`- [lesson] ${text}`);
-      assert.equal(scores.entries[hash]!.derivedFrom, findingProvenance(id, REPO), `provenance for finding ${id}`);
+    assert.ok(await waitFor(() => lessonsIn(cwd).length === 2), "two lessons queued");
+    assert.equal(readAllTopicEntries(cwd).length, 0, "pure collector never writes directly to topics/*.md");
+    const byText = new Map(lessonsIn(cwd).map((c) => [c.text, c]));
+    for (const [id, text] of [
+      [1, "src/api.py: Missing strip_sensitive_from_response on the endpoint"],
+      [2, "src/api.py: Unhandled None on the list endpoint"],
+    ] as const) {
+      assert.equal(byText.get(text)?.derivedFrom, findingProvenance(id, REPO), `provenance for finding ${id}`);
     }
   });
 
-  it("auto-mode Phase 9 replay address shape distills lessons (skipped-set variant, --json omitted)", async () => {
+  it("auto-mode Phase 9 replay address shape queues lessons (skipped-set variant, --json omitted)", async () => {
     const cwd = cwdWithDb();
     const { pi, handlers } = mockPi();
     createReviewLearning({ repoInfo: () => REPO }).register(pi as any);
@@ -208,8 +189,12 @@ describe("review-learning review-handler modes", () => {
       { toolName: "bash", input: { command: AUTO_ADDRESS("addressed") }, isError: false },
       { cwd },
     );
-    assert.ok(await waitFor(() => lessonsIn(cwd).length === 2), "two lessons written from auto-mode replay");
-    assert.equal(loadScores(cwd).entries[entryHash("- [lesson] " + 'src/api.py: Missing strip_sensitive_from_response on the endpoint')]!.derivedFrom, findingProvenance(1, REPO));
+    assert.ok(await waitFor(() => lessonsIn(cwd).length === 2), "two lessons queued from auto-mode replay");
+    const hit = lessonsIn(cwd).find(
+      (c) => c.text === "src/api.py: Missing strip_sensitive_from_response on the endpoint",
+    );
+    assert.equal(hit?.derivedFrom, findingProvenance(1, REPO));
+    assert.equal(readAllTopicEntries(cwd).length, 0);
   });
 
   it("poll-worker / fetch / store command shapes never trigger", async () => {
@@ -224,7 +209,7 @@ describe("review-learning review-handler modes", () => {
     assert.equal(lessonsIn(cwd).length, 0);
   });
 
-  it("re-firing the same address command is a no-op — no duplicates, no evidence inflation", async () => {
+  it("re-firing the same address command is a no-op — no duplicate queued candidates", async () => {
     const cwd = cwdWithDb();
     const { pi, handlers } = mockPi();
     createReviewLearning({ repoInfo: () => REPO }).register(pi as any);
@@ -234,21 +219,18 @@ describe("review-learning review-handler modes", () => {
       { toolName: "bash", input: { command: INTERACTIVE_ADDRESS("addressed") }, isError: false },
       { cwd },
     );
-    assert.ok(await waitFor(() => lessonsIn(cwd).length === 2), "first fire writes");
-    const hash = () => loadScores(cwd).entries[entryHash("- [lesson] " + 'src/api.py: Missing strip_sensitive_from_response on the endpoint')]!;
-    const evidenceAfterFirst = hash().evidenceCount;
+    assert.ok(await waitFor(() => lessonsIn(cwd).length === 2), "first fire queues");
     // re-fire (multi-group / Phase 9 replay of the same findings) — the review
-    // is already distilled, so nothing changes: no new topic lines, no bump
+    // is already distilled, so nothing changes
     handler(
       { toolName: "bash", input: { command: AUTO_ADDRESS("addressed") }, isError: false },
       { cwd },
     );
     await new Promise((resolve) => setTimeout(resolve, 200));
     assert.equal(lessonsIn(cwd).length, 2, "no duplicates");
-    assert.equal(hash().evidenceCount, evidenceAfterFirst, "no evidence inflation on re-fire");
   });
 
-  it("a NEW review re-raising the same issue is a real recurrence — reinforced, not duplicated", async () => {
+  it("a NEW review re-raising the same issue queues a fresh occurrence with new provenance for Dream", async () => {
     const cwd = cwdWithDb();
     const { pi, handlers } = mockPi();
     createReviewLearning({ repoInfo: () => REPO }).register(pi as any);
@@ -257,7 +239,7 @@ describe("review-learning review-handler modes", () => {
       { toolName: "bash", input: { command: INTERACTIVE_ADDRESS("addressed") }, isError: false },
       { cwd },
     );
-    assert.ok(await waitFor(() => lessonsIn(cwd).length === 2), "first fire writes");
+    assert.ok(await waitFor(() => lessonsIn(cwd).length === 2), "first fire queues");
     // a later cycle stores a NEW review (new commit SHA) re-raising the same issues
     const db = new DatabaseSync(path.join(cwd, ".pi", "data", "reviews.db"));
     const result = db
@@ -273,15 +255,11 @@ describe("review-learning review-handler modes", () => {
       { toolName: "bash", input: { command: AUTO_ADDRESS("addressed") }, isError: false },
       { cwd },
     );
-    // same issue, new finding ids → duplicate text detection reinforces
-    const evidenceBumped = () =>
-      loadScores(cwd).entries[entryHash("- [lesson] " + 'src/api.py: Missing strip_sensitive_from_response on the endpoint')]!.evidenceCount >= 2;
-    assert.ok(await waitFor(evidenceBumped), "real recurrence bumps evidence");
-    // still exactly two topic lines — no duplicates
-    assert.deepEqual(
-      lessonsIn(cwd).map((e) => e.text).sort(),
-      ['src/api.py: Unhandled None on the list endpoint', 'src/api.py: Missing strip_sensitive_from_response on the endpoint'].sort(),
-    );
+    // same issue, new finding ids → queued with distinct finding provenances for Dream consolidation
+    assert.ok(await waitFor(() => lessonsIn(cwd).length === 4), "new occurrences queued for Dream");
+    const uniqueProvenance = new Set(lessonsIn(cwd).map((c) => c.derivedFrom));
+    assert.equal(uniqueProvenance.size, 4, "each occurrence carries its distinct finding provenance");
+    assert.equal(readAllTopicEntries(cwd).length, 0);
   });
 
   it("disabled review_learning setting no-ops in both modes", async () => {
