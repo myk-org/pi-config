@@ -124,3 +124,29 @@ def test_docs_guard_workflow_runs_pi_docsite_check() -> None:
     assert "Reject generated docs in the PR" in workflow
     assert "uses: astral-sh/setup-uv@v6" in workflow
     assert "uv run --package pi-docsite pi-docsite --check --docs-dir docs" in workflow
+
+
+def test_repo_tracked_files_contain_no_banned_hardware_word() -> None:
+    """Tracked repository text files must not use the banned hardware word (#2004)."""
+    pattern = re.compile(r"\b" + "".join(["lap", "top"]) + r"\b", re.IGNORECASE)
+    tracked = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "ls-files"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    matches: list[str] = []
+    for rel_path in tracked:
+        if rel_path.startswith("docs/") and rel_path.endswith(".html"):
+            continue
+        file_path = REPO_ROOT / rel_path
+        if not file_path.is_file():
+            continue
+        raw = file_path.read_bytes()
+        if b"\x00" in raw:
+            continue
+        text = raw.decode("utf-8", errors="ignore")
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if pattern.search(line):
+                matches.append(f"{rel_path}:{lineno}: {line.strip()}")
+    assert matches == [], f"Unexpected occurrences found: {matches}"

@@ -62,6 +62,7 @@ import {
 import {
   buildRemoteGitCloneScript,
   buildRemotePodmanLaunchScript,
+  buildSafeRemotePeerSlug,
   inspectRemotePeerViaRex,
   killRemoteSupervisedPeer,
   planPeerKills,
@@ -69,6 +70,7 @@ import {
   sanitizeBundledPiConfigSettings,
   spawnRemoteSupervisedPeer,
   supervisedPeerKeys,
+  validateRemotePeerBaseDir,
   type KillPlanEntry,
 } from "../../../extensions/coms/coms-peers.ts";
 import type { RegistryRow } from "../../../extensions/coms/coms-registry-core.ts";
@@ -2718,5 +2720,205 @@ describe("Rex native detached blocks, 0-window pi-peers session, hosts registry 
     assert.equal(seenMethods.includes("hosts.remove"), false);
     assert.equal(stored.length, 1);
     clearRexHostsCache({ runRex });
+  });
+});
+
+describe("Remote Podman peer directory teardown cleanup (#2004)", () => {
+  const baseLaunchOpts = {
+    containerName: "pi-peer-demo-w1-deadbeef",
+    podmanImage: "localhost/pi-peer:abc123456789", // pragma: allowlist secret
+    cpus: 2,
+    memory: "2g",
+    pidsLimit: 256,
+    envFile: "/home/worker/.pi/remote-peers/w1@demo/peer.env",
+    workspaceDir: "/home/worker/.pi/remote-peers/w1@demo/workspace",
+    agentDir: "/home/worker/.pi/remote-peers/w1@demo/agent",
+    hostQodoDir: "/home/worker/.pi/remote-peers/w1@demo/host-qodo",
+    peerBaseDir: "/home/worker/.pi/remote-peers/w1@demo",
+    instanceId: "inst-2004-aaa",
+    probeUrl: "http://10.0.0.42:45123/api/health",
+  };
+
+  it("buildSafeRemotePeerSlug preserves lossless slugs including interior consecutive dots", () => {
+    assert.equal(buildSafeRemotePeerSlug("worker-1", "demo"), "worker-1@demo");
+    assert.equal(buildSafeRemotePeerSlug("agent..blue", "demo"), "agent..blue@demo");
+  });
+
+  it("buildSafeRemotePeerSlug disambiguates colliding sanitized project identities with a deterministic hash", () => {
+    const plain = buildSafeRemotePeerSlug("w1", "a_b");
+    const qmark = buildSafeRemotePeerSlug("w1", "a?b");
+    const bang = buildSafeRemotePeerSlug("w1", "a!b");
+    assert.equal(plain, "w1@a_b");
+    assert.ok(qmark && qmark.includes("@@"));
+    assert.ok(bang && bang.includes("@@"));
+    assert.notEqual(qmark, plain);
+    assert.notEqual(qmark, bang);
+    assert.equal(buildSafeRemotePeerSlug("w1", "a?b"), qmark);
+  });
+
+  it("buildSafeRemotePeerSlug rejects traversal components or path separators", () => {
+    assert.equal(buildSafeRemotePeerSlug("..", "demo"), null);
+    assert.equal(buildSafeRemotePeerSlug(".", "demo"), null);
+    assert.equal(buildSafeRemotePeerSlug("worker", ".."), null);
+    assert.equal(buildSafeRemotePeerSlug("a/b", "demo"), null);
+    assert.equal(buildSafeRemotePeerSlug("worker", "a\\b"), null);
+    assert.equal(buildSafeRemotePeerSlug("", "demo"), null);
+  });
+
+  it("validateRemotePeerBaseDir accepts valid direct children under .pi/remote-peers", () => {
+    assert.equal(
+      validateRemotePeerBaseDir("/home/worker/.pi/remote-peers/worker-1@demo"),
+      "/home/worker/.pi/remote-peers/worker-1@demo",
+    );
+    assert.equal(
+      validateRemotePeerBaseDir("/home/worker/.pi/remote-peers/agent..blue@demo"),
+      "/home/worker/.pi/remote-peers/agent..blue@demo",
+    );
+    const hashed = buildSafeRemotePeerSlug("w1", "a?b")!;
+    assert.equal(
+      validateRemotePeerBaseDir(`/home/worker/.pi/remote-peers/${hashed}`),
+      `/home/worker/.pi/remote-peers/${hashed}`,
+    );
+  });
+
+  it("validateRemotePeerBaseDir rejects traversal, nested, or outside paths", () => {
+    assert.equal(validateRemotePeerBaseDir("/home/worker/.pi/remote-peers/.."), null);
+    assert.equal(validateRemotePeerBaseDir("/home/worker/.pi/remote-peers/."), null);
+    assert.equal(validateRemotePeerBaseDir("/home/worker/.pi/remote-peers/a/b"), null);
+    assert.equal(validateRemotePeerBaseDir("/home/worker/.pi/remote-peers"), null);
+    assert.equal(validateRemotePeerBaseDir("/.pi/remote-peers/worker@demo"), null);
+    assert.equal(validateRemotePeerBaseDir("/tmp/worker@demo"), null);
+  });
+
+  it("buildRemotePodmanLaunchScript gates peer dir cleanup on container absence and owner marker when hubLeaseMs is 0", () => {
+    const script = buildRemotePodmanLaunchScript({ ...baseLaunchOpts, hubLeaseMs: 0 });
+    const expectedRm =
+      "rm -rf -- '/home/worker/.pi/remote-peers/w1@demo' 2>/dev/null || podman unshare rm -rf -- '/home/worker/.pi/remote-peers/w1@demo' >/dev/null 2>&1 || true";
+    const helperLine = script.split("\n").find((line) => line.startsWith("cleanup_remote_peer_dir()"));
+    assert.ok(helperLine, "expected cleanup_remote_peer_dir helper");
+    assert.ok(helperLine.includes(`if podman inspect -f "{{.Id}}" -- 'pi-peer-demo-w1-deadbeef' >/dev/null 2>&1; then return 0; fi`));
+    assert.ok(helperLine.includes(`'/home/worker/.pi/remote-peers/w1@demo/.peer-owner'`));
+    assert.ok(helperLine.includes(`'inst-2004-aaa'`));
+    assert.ok(helperLine.includes(expectedRm));
+
+    const trapLine = script.split("\n").find((line) => line.startsWith("cleanup_rex_podman()"));
+    assert.ok(trapLine && trapLine.includes("podman rm -f -- 'pi-peer-demo-w1-deadbeef'"));
+    assert.ok(trapLine.indexOf("podman rm -f -- 'pi-peer-demo-w1-deadbeef'") < trapLine.indexOf("cleanup_remote_peer_dir"));
+    const exitTail = script.slice(script.indexOf('RC=$(podman wait "$CID"'));
+    assert.ok(exitTail.includes("cleanup_remote_peer_dir"));
+  });
+
+  it("buildRemotePodmanLaunchScript invokes cleanup_remote_peer_dir on early image or podman run failure", () => {
+    const script = buildRemotePodmanLaunchScript({ ...baseLaunchOpts, hubLeaseMs: 0 });
+    assert.match(script, /if ! podman image exists[\s\S]*?cleanup_remote_peer_dir\n  exit 1\nfi/);
+    assert.match(script, /if ! CID=\$\(podman run -d[\s\S]*?cleanup_remote_peer_dir\n  exit 1\nfi/);
+  });
+
+  it("buildRemotePodmanLaunchScript invokes cleanup_remote_peer_dir when hubLeaseMs is positive", () => {
+    const script = buildRemotePodmanLaunchScript({ ...baseLaunchOpts, hubLeaseMs: 60_000 });
+    const trapLine = script.split("\n").find((line) => line.startsWith("cleanup_rex_podman()"));
+    assert.ok(trapLine && trapLine.includes("cleanup_remote_peer_dir"));
+    const exitTail = script.slice(script.indexOf('RC=$(podman wait "$CID"'));
+    assert.ok(exitTail.includes("cleanup_remote_peer_dir"));
+  });
+
+  it("buildRemotePodmanLaunchScript refuses to emit peer directory deletion for invalid or outside peerBaseDir", () => {
+    for (const badDir of ["/home/worker/.pi/remote-peers/..", "/home/worker/.pi/remote-peers/a/b", "/tmp/unrelated"]) {
+      const script = buildRemotePodmanLaunchScript({
+        ...baseLaunchOpts,
+        hostQodoDir: null,
+        peerBaseDir: badDir,
+        hubLeaseMs: 0,
+      });
+      assert.equal(script.includes(`rm -rf -- '${badDir}'`), false, `must reject unsafe peerBaseDir ${badDir}`);
+      assert.equal(script.includes("podman unshare rm -rf"), false);
+    }
+  });
+
+  it("killRemoteSupervisedPeer gates peer directory cleanup on container removal with podman unshare fallback", async () => {
+    const machine = makeMachine({ backend: "podman" });
+    const execScripts: string[] = [];
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args.includes("session.list")) {
+        return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }), stderr: "" };
+      }
+      if (args.includes("session.new_block")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { options?: { command?: string[] } };
+        execScripts.push(payload.options?.command?.[2] ?? "");
+        return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-kill", revision: 0 }), stderr: "" };
+      }
+      if (args.includes("wait")) {
+        return { exitCode: 0, stdout: JSON.stringify({ exit_code: 0 }), stderr: "" };
+      }
+      if (args.includes("block.method")) {
+        return { exitCode: 0, stdout: JSON.stringify({ last_exit: { exit_code: 0 } }), stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+
+    const container = buildPeerContainerName("proj", "worker-1");
+    const stopped = await killRemoteSupervisedPeer(
+      {
+        name: "worker-1",
+        project: "proj",
+        signalPid: null,
+        remote: true,
+        machine: machine.alias,
+        container,
+        reason: "remote",
+      },
+      machine,
+      { rexDeps: { runRex } },
+    );
+    assert.equal(stopped, true);
+    const killScript = execScripts.find((s) => s.includes(`podman rm -f -- '${container}'`)) ?? "";
+    assert.ok(killScript, "expected podman rm -f command");
+    const expectedRm =
+      'rm -rf -- "$HOME/.pi/remote-peers/worker-1@proj" 2>/dev/null || podman unshare rm -rf -- "$HOME/.pi/remote-peers/worker-1@proj" >/dev/null 2>&1 || true';
+    assert.ok(killScript.includes(`if [ "$_rc" -eq 0 ] || ! podman inspect -f "{{.Id}}" -- '${container}' >/dev/null 2>&1; then`));
+    assert.ok(killScript.includes('[ -n "${HOME:-}" ] && [ "$HOME" != "/" ]'));
+    assert.ok(killScript.includes(expectedRm));
+    assert.ok(killScript.indexOf(`podman rm -f -- '${container}'`) < killScript.indexOf(expectedRm));
+    assert.ok(killScript.endsWith("exit $_rc"));
+  });
+
+  it("killRemoteSupervisedPeer skips remote peer directory removal when slug contains path traversal", async () => {
+    const machine = makeMachine({ backend: "podman" });
+    const execScripts: string[] = [];
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args.includes("session.list")) {
+        return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }), stderr: "" };
+      }
+      if (args.includes("session.new_block")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { options?: { command?: string[] } };
+        execScripts.push(payload.options?.command?.[2] ?? "");
+        return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-kill-bad", revision: 0 }), stderr: "" };
+      }
+      if (args.includes("wait")) {
+        return { exitCode: 0, stdout: JSON.stringify({ exit_code: 0 }), stderr: "" };
+      }
+      if (args.includes("block.method")) {
+        return { exitCode: 0, stdout: JSON.stringify({ last_exit: { exit_code: 0 } }), stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+
+    const container = buildPeerContainerName("proj", "worker-1");
+    await killRemoteSupervisedPeer(
+      {
+        name: "..",
+        project: "proj",
+        signalPid: null,
+        remote: true,
+        machine: machine.alias,
+        container,
+        reason: "remote",
+      },
+      machine,
+      { rexDeps: { runRex } },
+    );
+    const killScript = execScripts.find((s) => s.includes(`podman rm -f -- '${container}'`)) ?? "";
+    assert.ok(killScript);
+    assert.equal(killScript.includes("remote-peers"), false, "must never delete remote-peers path for unsafe slug");
   });
 });

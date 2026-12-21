@@ -628,14 +628,40 @@ export function attachSupervisionMeta(rows: RegistryRow[], records: any[]): Regi
 }
 
 /**
+ * Resolve and validate the local Podman sandbox directory (`~/.pi/sandboxes/<containerName>` or
+ * `$PI_COMS_SANDBOX_DIR/<containerName>`) for a single verified `pi-peer-*` container.
+ * Returns `null` if `containerName` is invalid or does not resolve as a direct child of the sandbox base.
+ */
+export function resolveValidatedLocalPeerSandboxDir(
+    containerName: string,
+    opts: { homeDir?: string; env?: NodeJS.ProcessEnv } = {},
+): string | null {
+    if (!isValidPeerContainerName(containerName)) return null;
+    const env = opts.env ?? process.env;
+    const configured = (env.PI_COMS_SANDBOX_DIR || "").trim();
+    const sandboxBase = opts.homeDir !== undefined
+        ? path.resolve(path.join(opts.homeDir, ".pi", "sandboxes"))
+        : configured
+            ? path.resolve(configured)
+            : path.resolve(path.join(os.homedir(), ".pi", "sandboxes"));
+    const sandboxDir = path.resolve(path.join(sandboxBase, containerName));
+    if (path.dirname(sandboxDir) !== sandboxBase || path.basename(sandboxDir) !== containerName) {
+        return null;
+    }
+    return sandboxDir;
+}
+
+/**
  * Stop one planned peer kill entry.
  * For containerized peers (#1512):
  * 1. Validates container name against `VALID_PEER_CONTAINER_RE` before any Podman invocation.
  * 2. Verifies supervisor process identity (`isSupervisorProcess`) before signalling `SIGTERM`
  *    when `reason === "supervisor"`, letting the supervisor perform graceful `podman stop`
  *    followed by cleanup without blocking the interactive session event loop.
- * 3. Falls back to detached non-blocking `podman rm -f -- <container>` whenever no verified
- *    live supervisor was signalled (e.g. crashed supervisor or reused PID).
+ * 3. Falls back to detached non-blocking `podman rm -f -- <container>` (followed by removing
+ *    that peer's validated `~/.pi/sandboxes/<container>` directory with `podman unshare`
+ *    fallback) whenever no verified live supervisor was signalled (e.g. crashed supervisor or
+ *    reused PID).
  */
 export function executePeerKillEntry(
     entry: KillPlanEntry,
@@ -643,6 +669,22 @@ export function executePeerKillEntry(
 ): boolean {
     const killPid = deps.killPid ?? ((pid: number, sig: NodeJS.Signals) => { process.kill(pid, sig); });
     const removeContainer = deps.removeContainer ?? ((containerName: string) => {
+        const sandboxDir = resolveValidatedLocalPeerSandboxDir(containerName);
+        if (sandboxDir) {
+            const child = spawn(
+                "/bin/sh",
+                [
+                    "-c",
+                    'if podman rm -f -- "$1" >/dev/null 2>&1 || ! podman inspect -f "{{.Id}}" -- "$1" >/dev/null 2>&1; then rm -rf -- "$2" 2>/dev/null || podman unshare rm -rf -- "$2" >/dev/null 2>&1 || true; fi',
+                    "_",
+                    containerName,
+                    sandboxDir,
+                ],
+                { detached: true, stdio: "ignore" },
+            );
+            child.unref();
+            return;
+        }
         const child = spawn("podman", ["rm", "-f", "--", containerName], { detached: true, stdio: "ignore" });
         child.unref();
     });

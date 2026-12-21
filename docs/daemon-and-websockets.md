@@ -111,7 +111,7 @@ Side-panel parity commands (`tasks-list`, `worktrees-list`, `worktrees-detail`, 
 
 ## How it Affects the User
 
-- **Refresh without losing context:** Closing the laptop or reloading the dashboard reconnects to the pidash daemon and restores the session from a single `session_snapshot` frame, including in-flight streams and open interactive prompts.
+- **Refresh without losing context:** Suspending your primary host or reloading the dashboard reconnects to the pidash daemon and restores the session from a single `session_snapshot` frame, including in-flight streams and open interactive prompts.
 - **Multiple terminals, one dashboard:** Several `pi` sessions can share pidash; the UI lists them so you can jump between projects.
 - **Project-local diffs:** Opening pidiff in repo A does not collide with repo B, because each project owns its lockfiles and port under `.pi/run/`.
 - **Files appear under `.pi/tmp/`:** Expect job folders, result JSON, and debug logs there, plus pidiff lockfiles under `.pi/run/`. They are project-scoped working state, not source code — keep `.pi/` out of git (the installer can configure this; see [Installation & Quickstart](quickstart.html)).

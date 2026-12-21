@@ -44,7 +44,13 @@ import {
   type RegistryRow,
 } from "../../../extensions/coms/coms-peers.ts";
 import { buildComsPeersPayload } from "../../../extensions/coms/coms-shared.ts";
-import { attachSupervisionMeta, executePeerKillEntry } from "../../../extensions/coms/coms-wrapper.ts";
+import {
+  PEER_RELOAD_EXIT_CODE,
+  SANDBOX_OWNER_MARKER,
+  removeValidatedSandboxDir,
+  writeSandboxOwnerMarker,
+} from "../../../scripts/coms-peer-supervisor.mjs";
+import { attachSupervisionMeta, executePeerKillEntry, resolveValidatedLocalPeerSandboxDir } from "../../../extensions/coms/coms-wrapper.ts";
 import { isolatedChildEnv, isolatedGitEnv } from "../helpers/isolated-env.js";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..", "..", "..");
@@ -994,5 +1000,497 @@ describe("Podman supervisor container ID lifecycle & CLI symlink entrypoint", ()
       );
     } catch (err: any) { exitCode = err?.status ?? 1; }
     assert.notEqual(exitCode, 0);
+  });
+});
+
+describe("Local Podman sandbox directory teardown cleanup (#2004)", () => {
+  const supervisorScript = path.join(REPO_ROOT, "scripts", "coms-peer-supervisor.mjs");
+
+  it("removeValidatedSandboxDir removes a valid sandbox directory directly", () => {
+    const sandboxBase = makeTempDir("pi-sb-clean-base-");
+    const containerName = buildPeerContainerName("demo", "clean-peer");
+    const sandboxDir = path.join(sandboxBase, containerName);
+    fs.mkdirSync(path.join(sandboxDir, "workspace"), { recursive: true });
+    fs.writeFileSync(path.join(sandboxDir, "workspace", "file.txt"), "hello\n");
+
+    const res = removeValidatedSandboxDir(sandboxDir, containerName, { sandboxBaseDir: sandboxBase });
+    assert.equal(res.ok, true);
+    assert.equal(res.removed, true);
+    assert.equal(res.usedUnshare, false);
+    assert.equal(fs.existsSync(sandboxDir), false);
+  });
+
+  it("removeValidatedSandboxDir falls back to podman unshare rm -rf on EACCES without throwing", () => {
+    const sandboxBase = makeTempDir("pi-sb-unshare-base-");
+    const containerName = buildPeerContainerName("demo", "subuid-peer");
+    const sandboxDir = path.join(sandboxBase, containerName);
+    fs.mkdirSync(sandboxDir, { recursive: true });
+
+    const unshareCalls: Array<{ cmd: string; args: string[] }> = [];
+    const res = removeValidatedSandboxDir(sandboxDir, containerName, {
+      sandboxBaseDir: sandboxBase,
+      rmSync: () => {
+        const err = new Error("EACCES: permission denied") as NodeJS.ErrnoException;
+        err.code = "EACCES";
+        throw err;
+      },
+      execFileSync: ((cmd: string, args: readonly string[]) => {
+        unshareCalls.push({ cmd, args: [...args] });
+        fs.rmSync(sandboxDir, { recursive: true, force: true });
+        return Buffer.alloc(0);
+      }) as typeof execFileSync,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.removed, true);
+    assert.equal(res.usedUnshare, true);
+    assert.deepEqual(unshareCalls, [{ cmd: "podman", args: ["unshare", "rm", "-rf", "--", sandboxDir] }]);
+    assert.equal(fs.existsSync(sandboxDir), false);
+  });
+
+  it("removeValidatedSandboxDir logs warnings without throwing when both rmSync and podman unshare fail", () => {
+    const sandboxBase = makeTempDir("pi-sb-warn-base-");
+    const containerName = buildPeerContainerName("demo", "stuck-peer");
+    const sandboxDir = path.join(sandboxBase, containerName);
+    fs.mkdirSync(sandboxDir, { recursive: true });
+
+    const warnings: Array<{ event: string; data: unknown }> = [];
+    const res = removeValidatedSandboxDir(sandboxDir, containerName, {
+      sandboxBaseDir: sandboxBase,
+      logger: {
+        warn: (event: string, data: unknown) => {
+          warnings.push({ event, data });
+        },
+      },
+      rmSync: () => {
+        const err = new Error("EACCES: permission denied") as NodeJS.ErrnoException;
+        err.code = "EACCES";
+        throw err;
+      },
+      execFileSync: (() => {
+        throw new Error("podman unshare failed");
+      }) as typeof execFileSync,
+    });
+
+    assert.equal(res.ok, false);
+    assert.equal(res.removed, false);
+    assert.equal(res.usedUnshare, true);
+    assert.equal(res.reason, "cleanup_failed");
+    assert.deepEqual(
+      warnings.map((w) => w.event),
+      ["podman_sandbox_dir_unshare_cleanup_failed", "podman_sandbox_dir_cleanup_failed"],
+    );
+  });
+
+  it("removeValidatedSandboxDir skips deletion when .peer-owner marker belongs to a replacement instance", () => {
+    const sandboxBase = makeTempDir("pi-sb-marker-base-");
+    const containerName = buildPeerContainerName("demo", "marker-peer");
+    const sandboxDir = path.join(sandboxBase, containerName);
+    fs.mkdirSync(sandboxDir, { recursive: true });
+    writeSandboxOwnerMarker(sandboxDir, "replacement-instance-id");
+
+    const res = removeValidatedSandboxDir(sandboxDir, containerName, {
+      sandboxBaseDir: sandboxBase,
+      expectedOwnerInstanceId: "old-instance-id",
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.removed, false);
+    assert.equal(res.reason, "not_owner");
+    assert.equal(fs.existsSync(sandboxDir), true);
+  });
+
+  it("removeValidatedSandboxDir refuses invalid container names and escaped or outside paths", () => {
+    const sandboxBase = makeTempDir("pi-sb-guard-base-");
+    const outsideDir = makeTempDir("pi-sb-guard-outside-");
+    const validName = buildPeerContainerName("demo", "peer-a");
+    const siblingName = buildPeerContainerName("demo", "peer-b");
+    const siblingDir = path.join(sandboxBase, siblingName);
+    fs.mkdirSync(siblingDir, { recursive: true });
+    const nestedDir = path.join(sandboxBase, validName, "workspace");
+    fs.mkdirSync(nestedDir, { recursive: true });
+
+    assert.equal(removeValidatedSandboxDir(outsideDir, validName, { sandboxBaseDir: sandboxBase }).ok, false);
+    assert.equal(removeValidatedSandboxDir(sandboxBase, validName, { sandboxBaseDir: sandboxBase }).ok, false);
+    assert.equal(removeValidatedSandboxDir(siblingDir, validName, { sandboxBaseDir: sandboxBase }).ok, false);
+    assert.equal(removeValidatedSandboxDir(nestedDir, validName, { sandboxBaseDir: sandboxBase }).ok, false);
+    assert.equal(removeValidatedSandboxDir(path.join(sandboxBase, ".."), "..", { sandboxBaseDir: sandboxBase }).ok, false);
+    assert.equal(removeValidatedSandboxDir(path.join(sandboxBase, "-a"), "-a", { sandboxBaseDir: sandboxBase }).ok, false);
+
+    assert.equal(fs.existsSync(outsideDir), true);
+    assert.equal(fs.existsSync(siblingDir), true);
+    assert.equal(fs.existsSync(nestedDir), true);
+  });
+
+  it("supervisor finalize removes ~/.pi/sandboxes/<containerName> after container exits", async () => {
+    const wsServer = await startPiWsServer({ port: 0, bind: "0.0.0.0", lockfilePath: null, comsQueuePath: null });
+    const wsHubUrl = `ws://127.0.0.1:${wsServer.port}/ws/peer`;
+    try {
+      const tmpHome = makeTempDir("pi-sb-fin-home-");
+      const repoDir = makeTempDir("pi-sb-fin-repo-");
+      const binDir = makeTempDir("pi-sb-fin-bin-");
+      const comsDir = path.join(tmpHome, ".pi", "coms");
+      const podmanLog = path.join(tmpHome, "podman.log");
+      initTempGitRepo(repoDir);
+      writeFakePodman(binDir, podmanLog, "a".repeat(64));
+
+      const containerName = buildPeerContainerName("demo", "fin-peer");
+      const sandboxDir = path.join(tmpHome, ".pi", "sandboxes", containerName);
+      const siblingDir = path.join(tmpHome, ".pi", "sandboxes", buildPeerContainerName("demo", "other-peer"));
+      fs.mkdirSync(siblingDir, { recursive: true });
+
+      const sup = spawn(
+        process.execPath,
+        [supervisorScript, "fin-peer", "--project", "demo", "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"],
+        { env: isolatedChildEnv(tmpHome, { PI_COMS_DIR: comsDir, PI_WS_URL: wsHubUrl, PATH: `${binDir}:${process.env.PATH}` }), stdio: "ignore" },
+      );
+      const exitCode = await new Promise<number | null>((resolve, reject) => {
+        const t = setTimeout(() => { try { sup.kill("SIGKILL"); } catch { /* ignore */ } reject(new Error("timeout")); }, 15_000);
+        sup.once("exit", (code) => { clearTimeout(t); resolve(code); });
+        sup.once("error", (err) => { clearTimeout(t); reject(err); });
+      });
+
+      assert.equal(exitCode, 0);
+      assert.equal(fs.existsSync(sandboxDir), false, "peer sandbox directory must be deleted on finalize()");
+      assert.equal(fs.existsSync(siblingDir), true, "unrelated sibling peer sandbox directory must remain untouched");
+    } finally {
+      await wsServer.stop();
+    }
+  });
+
+  it("supervisor preserves ~/.pi/sandboxes/<containerName> on SIGTERM when a replacement supervisor owns the peer", async () => {
+    const wsServer = await startPiWsServer({ port: 0, bind: "0.0.0.0", lockfilePath: null, comsQueuePath: null });
+    const wsHubUrl = `ws://127.0.0.1:${wsServer.port}/ws/peer`;
+    try {
+      const tmpHome = makeTempDir("pi-sb-own-home-");
+      const repoDir = makeTempDir("pi-sb-own-repo-");
+      const binDir = makeTempDir("pi-sb-own-bin-");
+      const comsDir = path.join(tmpHome, ".pi", "coms");
+      const podmanLog = path.join(tmpHome, "podman.log");
+      initTempGitRepo(repoDir);
+      writeFakePodman(binDir, podmanLog, "b".repeat(64), { inspectPid: String(process.pid), waitBody: "sleep 30\n  exit 0" });
+
+      const containerName = buildPeerContainerName("demo", "own-peer");
+      const sandboxDir = path.join(tmpHome, ".pi", "sandboxes", containerName);
+      const child = spawn(
+        process.execPath,
+        [supervisorScript, "own-peer", "--project", "demo", "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"],
+        { env: isolatedChildEnv(tmpHome, { PI_COMS_DIR: comsDir, PI_WS_URL: wsHubUrl, PATH: `${binDir}:${process.env.PATH}` }), stdio: "ignore" },
+      );
+
+      let startedRec: any = null;
+      for (let i = 0; i < 60; i++) {
+        const records = (await fetchWsHubSupervisionRecords({ wsHubUrl, project: "demo" })) ?? [];
+        startedRec = records.find((r) => r?.cname === "own-peer");
+        if (startedRec) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.ok(startedRec);
+
+      await upsertWsHubSupervisionRecord(
+        { cname: "own-peer", project: "demo", pid: 999999, containerId: "3".repeat(64) } as any,
+        { wsHubUrl },
+      );
+      child.kill("SIGTERM");
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, 10_000);
+        child.once("exit", () => { clearTimeout(t); resolve(); });
+      });
+
+      assert.equal(fs.existsSync(sandboxDir), true, "non-owning supervisor must not delete replacement peer's sandbox");
+    } finally {
+      await wsServer.stop();
+    }
+  });
+
+  it("supervisor removes ~/.pi/sandboxes/<containerName> when podman run fails during startup", async () => {
+    const wsServer = await startPiWsServer({ port: 0, bind: "0.0.0.0", lockfilePath: null, comsQueuePath: null });
+    const wsHubUrl = `ws://127.0.0.1:${wsServer.port}/ws/peer`;
+    try {
+      const tmpHome = makeTempDir("pi-sb-fail-home-");
+      const repoDir = makeTempDir("pi-sb-fail-repo-");
+      const binDir = makeTempDir("pi-sb-fail-bin-");
+      const comsDir = path.join(tmpHome, ".pi", "coms");
+      initTempGitRepo(repoDir);
+      fs.writeFileSync(
+        path.join(binDir, "podman"),
+        `#!/usr/bin/env bash\nif [ "$1" = "run" ]; then echo "boom" >&2; exit 1; fi\nexit 0\n`,
+        { mode: 0o755 },
+      );
+
+      const containerName = buildPeerContainerName("demo", "fail-peer");
+      const sandboxDir = path.join(tmpHome, ".pi", "sandboxes", containerName);
+      const sup = spawn(
+        process.execPath,
+        [supervisorScript, "fail-peer", "--project", "demo", "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"],
+        { env: isolatedChildEnv(tmpHome, { PI_COMS_DIR: comsDir, PI_WS_URL: wsHubUrl, PATH: `${binDir}:${process.env.PATH}` }), stdio: "ignore" },
+      );
+      const exitCode = await new Promise<number | null>((resolve, reject) => {
+        const t = setTimeout(() => { try { sup.kill("SIGKILL"); } catch { /* ignore */ } reject(new Error("timeout")); }, 15_000);
+        sup.once("exit", (code) => { clearTimeout(t); resolve(code); });
+        sup.once("error", (err) => { clearTimeout(t); reject(err); });
+      });
+
+      assert.equal(exitCode, 1);
+      assert.equal(fs.existsSync(sandboxDir), false, "failed startup must remove sandbox directory");
+    } finally {
+      await wsServer.stop();
+    }
+  });
+
+  it("supervisor finalize preserves sandbox directory when podman rm -f fails and container remains present", async () => {
+    const wsServer = await startPiWsServer({ port: 0, bind: "0.0.0.0", lockfilePath: null, comsQueuePath: null });
+    const wsHubUrl = `ws://127.0.0.1:${wsServer.port}/ws/peer`;
+    try {
+      const tmpHome = makeTempDir("pi-sb-rmfail-home-");
+      const repoDir = makeTempDir("pi-sb-rmfail-repo-");
+      const binDir = makeTempDir("pi-sb-rmfail-bin-");
+      const comsDir = path.join(tmpHome, ".pi", "coms");
+      const podmanLog = path.join(tmpHome, "podman.log");
+      initTempGitRepo(repoDir);
+      writeFakePodman(binDir, podmanLog, "f".repeat(64), { rmExit: 1 });
+
+      const containerName = buildPeerContainerName("demo", "rmfail-peer");
+      const sandboxDir = path.join(tmpHome, ".pi", "sandboxes", containerName);
+      const sup = spawn(
+        process.execPath,
+        [supervisorScript, "rmfail-peer", "--project", "demo", "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"],
+        { env: isolatedChildEnv(tmpHome, { PI_COMS_DIR: comsDir, PI_WS_URL: wsHubUrl, PATH: `${binDir}:${process.env.PATH}` }), stdio: "ignore" },
+      );
+      const exitCode = await new Promise<number | null>((resolve, reject) => {
+        const t = setTimeout(() => { try { sup.kill("SIGKILL"); } catch { /* ignore */ } reject(new Error("timeout")); }, 15_000);
+        sup.once("exit", (code) => { clearTimeout(t); resolve(code); });
+        sup.once("error", (err) => { clearTimeout(t); reject(err); });
+      });
+
+      assert.equal(exitCode, 0);
+      assert.equal(fs.existsSync(sandboxDir), true, "sandbox must remain intact when container removal fails");
+    } finally {
+      await wsServer.stop();
+    }
+  });
+
+  it("supervisor finalize preserves sandbox directory when a replacement overwrites .peer-owner before publishing to hub", async () => {
+    const wsServer = await startPiWsServer({ port: 0, bind: "0.0.0.0", lockfilePath: null, comsQueuePath: null });
+    const wsHubUrl = `ws://127.0.0.1:${wsServer.port}/ws/peer`;
+    try {
+      const tmpHome = makeTempDir("pi-sb-race-marker-home-");
+      const repoDir = makeTempDir("pi-sb-race-marker-repo-");
+      const binDir = makeTempDir("pi-sb-race-marker-bin-");
+      const comsDir = path.join(tmpHome, ".pi", "coms");
+      const podmanLog = path.join(tmpHome, "podman.log");
+      initTempGitRepo(repoDir);
+      writeFakePodman(binDir, podmanLog, "9".repeat(64), { inspectPid: String(process.pid), waitBody: "sleep 30\n  exit 0" });
+
+      const containerName = buildPeerContainerName("demo", "marker-race-peer");
+      const sandboxDir = path.join(tmpHome, ".pi", "sandboxes", containerName);
+      const child = spawn(
+        process.execPath,
+        [supervisorScript, "marker-race-peer", "--project", "demo", "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"],
+        { env: isolatedChildEnv(tmpHome, { PI_COMS_DIR: comsDir, PI_WS_URL: wsHubUrl, PATH: `${binDir}:${process.env.PATH}` }), stdio: "ignore" },
+      );
+
+      let startedRec: any = null;
+      for (let i = 0; i < 60; i++) {
+        const records = (await fetchWsHubSupervisionRecords({ wsHubUrl, project: "demo" })) ?? [];
+        startedRec = records.find((r) => r?.cname === "marker-race-peer");
+        if (startedRec) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.ok(startedRec);
+
+      // Simulate replacement claiming sandbox before its hub supervision record is published.
+      fs.writeFileSync(path.join(sandboxDir, SANDBOX_OWNER_MARKER), "successor-instance-id\n");
+      child.kill("SIGTERM");
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, 10_000);
+        child.once("exit", () => { clearTimeout(t); resolve(); });
+      });
+
+      assert.equal(fs.existsSync(sandboxDir), true, "old supervisor must not wipe successor's sandbox after .peer-owner takeover");
+    } finally {
+      await wsServer.stop();
+    }
+  });
+
+  it("supervisor preserves sandbox workspace across PEER_RELOAD_EXIT_CODE reload cycle", async () => {
+    const wsServer = await startPiWsServer({ port: 0, bind: "0.0.0.0", lockfilePath: null, comsQueuePath: null });
+    const wsHubUrl = `ws://127.0.0.1:${wsServer.port}/ws/peer`;
+    try {
+      const tmpHome = makeTempDir("pi-sb-reload-keep-home-");
+      const repoDir = makeTempDir("pi-sb-reload-keep-repo-");
+      const binDir = makeTempDir("pi-sb-reload-keep-bin-");
+      const comsDir = path.join(tmpHome, ".pi", "coms");
+      const runCountFile = path.join(tmpHome, "run-count");
+      const secondRunSawSandbox = path.join(tmpHome, "second-run-saw-sandbox");
+      initTempGitRepo(repoDir);
+
+      const containerName = buildPeerContainerName("demo", "reload-keep-peer");
+      const sandboxDir = path.join(tmpHome, ".pi", "sandboxes", containerName);
+      fs.writeFileSync(
+        path.join(binDir, "podman"),
+        `#!/usr/bin/env bash
+if [ "$1" = "run" ]; then
+  count=0
+  [ -f "${runCountFile}" ] && count=$(cat "${runCountFile}")
+  count=$((count + 1))
+  echo "$count" > "${runCountFile}"
+  if [ "$count" -eq 2 ] && [ -d "${sandboxDir}/workspace" ]; then
+    echo "ok" > "${secondRunSawSandbox}"
+  fi
+  if [ "$count" -eq 1 ]; then echo "${"c".repeat(64)}"; else echo "${"d".repeat(64)}"; fi
+  exit 0
+fi
+if [ "$1" = "inspect" ]; then echo "$$"; exit 0; fi
+if [ "$1" = "wait" ]; then
+  if [ "$3" = "${"c".repeat(64)}" ]; then echo "${PEER_RELOAD_EXIT_CODE}"; else echo "0"; fi
+  exit 0
+fi
+exit 0
+`,
+        { mode: 0o755 },
+      );
+
+      const sup = spawn(
+        process.execPath,
+        [supervisorScript, "reload-keep-peer", "--project", "demo", "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"],
+        { env: isolatedChildEnv(tmpHome, { PI_COMS_DIR: comsDir, PI_WS_URL: wsHubUrl, PATH: `${binDir}:${process.env.PATH}` }), stdio: "ignore" },
+      );
+      const exitCode = await new Promise<number | null>((resolve, reject) => {
+        const t = setTimeout(() => { try { sup.kill("SIGKILL"); } catch { /* ignore */ } reject(new Error("timeout")); }, 15_000);
+        sup.once("exit", (code) => { clearTimeout(t); resolve(code); });
+        sup.once("error", (err) => { clearTimeout(t); reject(err); });
+      });
+
+      assert.equal(exitCode, 0);
+      assert.equal(fs.existsSync(secondRunSawSandbox), true, "sandbox workspace must survive PEER_RELOAD_EXIT_CODE reload cycle");
+    } finally {
+      await wsServer.stop();
+    }
+  });
+
+  it("supervisor removes sandbox directory on final exit after reload cycle", async () => {
+    const wsServer = await startPiWsServer({ port: 0, bind: "0.0.0.0", lockfilePath: null, comsQueuePath: null });
+    const wsHubUrl = `ws://127.0.0.1:${wsServer.port}/ws/peer`;
+    try {
+      const tmpHome = makeTempDir("pi-sb-reload-rm-home-");
+      const repoDir = makeTempDir("pi-sb-reload-rm-repo-");
+      const binDir = makeTempDir("pi-sb-reload-rm-bin-");
+      const comsDir = path.join(tmpHome, ".pi", "coms");
+      const runCountFile = path.join(tmpHome, "run-count");
+      initTempGitRepo(repoDir);
+
+      const containerName = buildPeerContainerName("demo", "reload-rm-peer");
+      const sandboxDir = path.join(tmpHome, ".pi", "sandboxes", containerName);
+      fs.writeFileSync(
+        path.join(binDir, "podman"),
+        `#!/usr/bin/env bash
+if [ "$1" = "run" ]; then
+  count=0
+  [ -f "${runCountFile}" ] && count=$(cat "${runCountFile}")
+  count=$((count + 1))
+  echo "$count" > "${runCountFile}"
+  if [ "$count" -eq 1 ]; then echo "${"7".repeat(64)}"; else echo "${"8".repeat(64)}"; fi
+  exit 0
+fi
+if [ "$1" = "inspect" ]; then echo "$$"; exit 0; fi
+if [ "$1" = "wait" ]; then
+  if [ "$3" = "${"7".repeat(64)}" ]; then echo "${PEER_RELOAD_EXIT_CODE}"; else echo "0"; fi
+  exit 0
+fi
+exit 0
+`,
+        { mode: 0o755 },
+      );
+
+      const sup = spawn(
+        process.execPath,
+        [supervisorScript, "reload-rm-peer", "--project", "demo", "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"],
+        { env: isolatedChildEnv(tmpHome, { PI_COMS_DIR: comsDir, PI_WS_URL: wsHubUrl, PATH: `${binDir}:${process.env.PATH}` }), stdio: "ignore" },
+      );
+      const exitCode = await new Promise<number | null>((resolve, reject) => {
+        const t = setTimeout(() => { try { sup.kill("SIGKILL"); } catch { /* ignore */ } reject(new Error("timeout")); }, 15_000);
+        sup.once("exit", (code) => { clearTimeout(t); resolve(code); });
+        sup.once("error", (err) => { clearTimeout(t); reject(err); });
+      });
+
+      assert.equal(exitCode, 0);
+      assert.equal(fs.existsSync(sandboxDir), false, "sandbox directory must be removed after final container exit");
+    } finally {
+      await wsServer.stop();
+    }
+  });
+
+  it("executePeerKillEntry dead-supervisor fallback preserves sandbox directory when container removal fails", async () => {
+    const sandboxBase = makeTempDir("pi-sb-fallback-fail-base-");
+    const binDir = makeTempDir("pi-sb-fallback-fail-bin-");
+    const podmanLog = path.join(binDir, "podman.log");
+    const targetContainer = buildPeerContainerName("proj", "stuck-sup");
+    const targetSandbox = path.join(sandboxBase, targetContainer);
+    fs.mkdirSync(targetSandbox, { recursive: true });
+    writeFakePodman(binDir, podmanLog, "6".repeat(64), { rmExit: 1 });
+
+    const prevPath = process.env.PATH;
+    const prevSandboxDir = process.env.PI_COMS_SANDBOX_DIR;
+    process.env.PATH = `${binDir}:${prevPath ?? ""}`;
+    process.env.PI_COMS_SANDBOX_DIR = sandboxBase;
+    try {
+      const ok = executePeerKillEntry(
+        { name: "stuck-sup", project: "proj", signalPid: 4000, container: targetContainer, reason: "supervisor" },
+        { isSupervisorProcess: () => false },
+      );
+      assert.equal(ok, true);
+
+      for (let i = 0; i < 40; i++) {
+        if (fs.existsSync(podmanLog) && fs.readFileSync(podmanLog, "utf8").includes("inspect")) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(fs.existsSync(targetSandbox), true, "must not delete sandbox dir when podman rm -f fails and container still exists");
+    } finally {
+      process.env.PATH = prevPath;
+      if (prevSandboxDir === undefined) delete process.env.PI_COMS_SANDBOX_DIR;
+      else process.env.PI_COMS_SANDBOX_DIR = prevSandboxDir;
+    }
+  });
+
+  it("executePeerKillEntry dead-supervisor fallback removes only the killed peer's validated sandbox directory", async () => {
+    const sandboxBase = makeTempDir("pi-sb-fallback-base-");
+    const binDir = makeTempDir("pi-sb-fallback-bin-");
+    const podmanLog = path.join(binDir, "podman.log");
+    const targetContainer = buildPeerContainerName("proj", "dead-sup");
+    const siblingContainer = buildPeerContainerName("proj", "alive-peer");
+    const targetSandbox = path.join(sandboxBase, targetContainer);
+    const siblingSandbox = path.join(sandboxBase, siblingContainer);
+    fs.mkdirSync(targetSandbox, { recursive: true });
+    fs.mkdirSync(siblingSandbox, { recursive: true });
+    writeFakePodman(binDir, podmanLog, "e".repeat(64));
+
+    assert.equal(
+      resolveValidatedLocalPeerSandboxDir(targetContainer, { env: { PI_COMS_SANDBOX_DIR: sandboxBase } }),
+      targetSandbox,
+    );
+    assert.equal(resolveValidatedLocalPeerSandboxDir("../escape", { env: { PI_COMS_SANDBOX_DIR: sandboxBase } }), null);
+
+    const prevPath = process.env.PATH;
+    const prevSandboxDir = process.env.PI_COMS_SANDBOX_DIR;
+    process.env.PATH = `${binDir}:${prevPath ?? ""}`;
+    process.env.PI_COMS_SANDBOX_DIR = sandboxBase;
+    try {
+      const ok = executePeerKillEntry(
+        { name: "dead-sup", project: "proj", signalPid: 4000, container: targetContainer, reason: "supervisor" },
+        { isSupervisorProcess: () => false },
+      );
+      assert.equal(ok, true);
+
+      for (let i = 0; i < 60 && fs.existsSync(targetSandbox); i++) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.equal(fs.existsSync(targetSandbox), false, "dead-supervisor fallback must delete killed peer's sandbox dir");
+      assert.equal(fs.existsSync(siblingSandbox), true, "dead-supervisor fallback must not touch sibling sandbox dirs");
+      assert.match(fs.readFileSync(podmanLog, "utf8"), new RegExp(`rm -f -- ${targetContainer}`));
+    } finally {
+      process.env.PATH = prevPath;
+      if (prevSandboxDir === undefined) delete process.env.PI_COMS_SANDBOX_DIR;
+      else process.env.PI_COMS_SANDBOX_DIR = prevSandboxDir;
+    }
   });
 });
