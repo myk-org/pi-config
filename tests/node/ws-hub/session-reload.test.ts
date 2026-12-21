@@ -25,7 +25,12 @@ import {
 import { handlePidashBrowserSessionReload } from "../../../scripts/pidash-session-state.ts";
 import { createWsHubClient, type WsHubClient } from "../../../extensions/shared/ws-hub-client.ts";
 import { WS_HUB_PEER_RELOAD_EXIT_CODE } from "../../../extensions/shared/ws-hub-protocol.ts";
-import { publishWsHubClient, resetSessionBridge } from "../../../extensions/shared/session-bridge.ts";
+import {
+  publishWorkloadSources,
+  publishWsHubClient,
+  resetSessionBridge,
+  type WorkloadAgent,
+} from "../../../extensions/shared/session-bridge.ts";
 import { registerWsHub } from "../../../extensions/ws-hub/index.ts";
 import { registerComs } from "../../../extensions/coms/coms-wrapper.ts";
 import { isolatedChildEnv } from "../helpers/isolated-env.ts";
@@ -1349,5 +1354,372 @@ if (count === 0) {
     assert.equal(msg.requestId, "req-1");
     assert.equal(msg.results.length, 1);
     assert.equal(reloadCount, 1);
+  });
+});
+
+describe("session.reload async subagent deferral (#2013)", () => {
+  async function waitUntil(predicate: () => boolean, timeoutMs = 1500): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (predicate()) return;
+      await sleep(15);
+    }
+  }
+
+  it("supervised peer queues session.reload when idle with a running non-fireAndForget async subagent and exits with 75 once it finishes", async () => {
+    const hub = await startHub();
+    const cwd = makeTmpDir("pi-ws-reload-async-sup-idle-");
+    const { pi, emit } = createFakePi();
+    const sessionId = "sess-async-sup-idle";
+
+    withSavedEnv({
+      PI_WS_URL: `ws://127.0.0.1:${hub.port}/ws/peer`,
+      PI_SUBAGENT_CHILD: undefined,
+      PI_ONESHOT: undefined,
+      PI_COMS_SUPERVISED_PEER: "1",
+      PI_COMS_SUPERVISED: undefined,
+      PI_PEER_CNAME: "async-sup-idle",
+      PI_PEER_PROJECT: "proj-async",
+    });
+
+    const exitCodes: number[] = [];
+    registerWsHub(pi, {
+      reloadDispatchDelayMs: 5,
+      pendingReloadPollMs: 15,
+      pendingReloadIdleGraceMs: 25,
+      stopProcessFn: () => false,
+      onSupervisedReloadExit: (code) => exitCodes.push(code),
+    });
+
+    let agents: WorkloadAgent[] = [
+      {
+        id: "async-job-1",
+        agent: "worker",
+        task: "background analysis",
+        status: "running",
+        startedAt: Date.now(),
+      },
+    ];
+    const unregisterWorkload = publishWorkloadSources(
+      { agents: () => agents, crons: () => [] },
+      sessionId,
+    );
+    const ctx = {
+      cwd,
+      hasUI: true,
+      mode: "rpc",
+      isIdle: () => true,
+      sessionManager: { getSessionId: () => sessionId },
+    };
+
+    try {
+      await emit("session_start", { reason: "startup" }, ctx);
+      await sleep(100);
+
+      const res = await httpJson(hub.port, "POST", "/api/reload", {
+        body: { sessionId },
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.results.length, 1);
+      assert.equal(res.body.results[0].ok, true);
+      assert.equal(res.body.results[0].queued, true);
+      assert.equal(res.body.results[0].mode, "supervisor-restart");
+
+      await sleep(80);
+      assert.deepEqual(exitCodes, []);
+
+      agents = [{ ...agents[0], status: "complete", delivered: true }];
+      await waitUntil(() => exitCodes.length > 0);
+      assert.deepEqual(exitCodes, [WS_HUB_PEER_RELOAD_EXIT_CODE]);
+    } finally {
+      unregisterWorkload();
+      await emit("session_shutdown", {}, ctx);
+    }
+  });
+
+  it("supervised peer defers queued session.reload across agent_end while async subagent runs and exits with 75 on subsequent agent_end once async subagents reach 0", async () => {
+    const hub = await startHub();
+    const cwd = makeTmpDir("pi-ws-reload-async-sup-defer-");
+    const { pi, emit } = createFakePi();
+    const sessionId = "sess-async-sup-defer";
+
+    withSavedEnv({
+      PI_WS_URL: `ws://127.0.0.1:${hub.port}/ws/peer`,
+      PI_SUBAGENT_CHILD: undefined,
+      PI_ONESHOT: undefined,
+      PI_COMS_SUPERVISED_PEER: "1",
+      PI_COMS_SUPERVISED: undefined,
+      PI_PEER_CNAME: "async-sup-defer",
+      PI_PEER_PROJECT: "proj-async",
+    });
+
+    const exitCodes: number[] = [];
+    registerWsHub(pi, {
+      reloadDispatchDelayMs: 5,
+      pendingReloadPollMs: 15,
+      pendingReloadIdleGraceMs: 25,
+      stopProcessFn: () => false,
+      onSupervisedReloadExit: (code) => exitCodes.push(code),
+    });
+
+    let idle = false;
+    let agents: WorkloadAgent[] = [
+      {
+        id: "async-job-2",
+        agent: "worker",
+        task: "background build",
+        status: "running",
+        startedAt: Date.now(),
+      },
+    ];
+    const unregisterWorkload = publishWorkloadSources(
+      { agents: () => agents, crons: () => [] },
+      sessionId,
+    );
+    const ctx = {
+      cwd,
+      hasUI: true,
+      mode: "rpc",
+      isIdle: () => idle,
+      sessionManager: { getSessionId: () => sessionId },
+    };
+
+    try {
+      await emit("session_start", { reason: "startup" }, ctx);
+      await sleep(100);
+      await emit("agent_start", {}, ctx);
+
+      const res = await httpJson(hub.port, "POST", "/api/reload", {
+        body: { sessionId },
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.results.length, 1);
+      assert.equal(res.body.results[0].ok, true);
+      assert.equal(res.body.results[0].queued, true);
+      assert.equal(res.body.results[0].mode, "supervisor-restart");
+
+      idle = true;
+      await emit("agent_end", {}, ctx);
+      await sleep(80);
+      assert.deepEqual(exitCodes, []);
+
+      idle = false;
+      await emit("agent_start", {}, ctx);
+      agents = [];
+      idle = true;
+      await emit("agent_end", {}, ctx);
+
+      await waitUntil(() => exitCodes.length > 0);
+      assert.deepEqual(exitCodes, [WS_HUB_PEER_RELOAD_EXIT_CODE]);
+    } finally {
+      unregisterWorkload();
+      await emit("session_shutdown", {}, ctx);
+    }
+  });
+
+  it("interactive session queues session.reload when idle with a running non-fireAndForget async subagent and dispatches /ws-reload once it finishes", async () => {
+    const hub = await startHub();
+    const cwd = makeTmpDir("pi-ws-reload-async-tui-");
+    const { pi, sentUserMessages, emit } = createFakePi();
+    const sessionId = "sess-async-interactive";
+
+    withSavedEnv({
+      PI_WS_URL: `ws://127.0.0.1:${hub.port}/ws/peer`,
+      PI_SUBAGENT_CHILD: undefined,
+      PI_ONESHOT: undefined,
+      PI_COMS_SUPERVISED_PEER: undefined,
+      PI_COMS_SUPERVISED: undefined,
+    });
+
+    registerWsHub(pi, {
+      reloadDispatchDelayMs: 5,
+      pendingReloadPollMs: 15,
+      pendingReloadIdleGraceMs: 25,
+      stopProcessFn: () => false,
+    });
+
+    let agents: WorkloadAgent[] = [
+      {
+        id: "async-job-3",
+        agent: "worker",
+        task: "interactive async job",
+        status: "running",
+        startedAt: Date.now(),
+      },
+    ];
+    const unregisterWorkload = publishWorkloadSources(
+      { agents: () => agents, crons: () => [] },
+      sessionId,
+    );
+    const ctx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      isIdle: () => true,
+      sessionManager: { getSessionId: () => sessionId },
+    };
+
+    try {
+      await emit("session_start", { reason: "startup" }, ctx);
+      await sleep(100);
+
+      const res = await httpJson(hub.port, "POST", "/api/reload", {
+        body: { sessionId },
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.results.length, 1);
+      assert.equal(res.body.results[0].ok, true);
+      assert.equal(res.body.results[0].queued, true);
+      assert.equal(res.body.results[0].mode, "reload");
+
+      await sleep(80);
+      assert.equal(sentUserMessages.length, 0);
+
+      agents = [{ ...agents[0], status: "complete", delivered: true }];
+      await waitUntil(() => sentUserMessages.length > 0);
+      assert.equal(sentUserMessages.length, 1);
+      assert.equal(sentUserMessages[0].content, "/ws-reload");
+      assert.equal(sentUserMessages[0].opts?.deliverAs, "followUp");
+    } finally {
+      unregisterWorkload();
+      await emit("session_shutdown", {}, ctx);
+    }
+  });
+
+  it("fireAndForget async subagents do not block session.reload", async () => {
+    const hub = await startHub();
+    const cwd = makeTmpDir("pi-ws-reload-async-faf-");
+    const { pi, emit } = createFakePi();
+    const sessionId = "sess-async-faf";
+
+    withSavedEnv({
+      PI_WS_URL: `ws://127.0.0.1:${hub.port}/ws/peer`,
+      PI_SUBAGENT_CHILD: undefined,
+      PI_ONESHOT: undefined,
+      PI_COMS_SUPERVISED_PEER: "1",
+      PI_COMS_SUPERVISED: undefined,
+      PI_PEER_CNAME: "async-sup-faf",
+      PI_PEER_PROJECT: "proj-async",
+    });
+
+    const exitCodes: number[] = [];
+    registerWsHub(pi, {
+      reloadDispatchDelayMs: 5,
+      pendingReloadPollMs: 15,
+      pendingReloadIdleGraceMs: 25,
+      stopProcessFn: () => false,
+      onSupervisedReloadExit: (code) => exitCodes.push(code),
+    });
+
+    const agents: WorkloadAgent[] = [
+      {
+        id: "async-job-faf",
+        agent: "dreamer",
+        task: "silent background task",
+        status: "running",
+        startedAt: Date.now(),
+        fireAndForget: true,
+      },
+    ];
+    const unregisterWorkload = publishWorkloadSources(
+      { agents: () => agents, crons: () => [] },
+      sessionId,
+    );
+    const ctx = {
+      cwd,
+      hasUI: true,
+      mode: "rpc",
+      isIdle: () => true,
+      sessionManager: { getSessionId: () => sessionId },
+    };
+
+    try {
+      await emit("session_start", { reason: "startup" }, ctx);
+      await sleep(100);
+
+      const res = await httpJson(hub.port, "POST", "/api/reload", {
+        body: { sessionId },
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.results.length, 1);
+      assert.equal(res.body.results[0].ok, true);
+      assert.equal(res.body.results[0].reloaded, true);
+      assert.equal(res.body.results[0].queued, false);
+      assert.equal(res.body.results[0].mode, "supervisor-restart");
+
+      await waitUntil(() => exitCodes.length > 0);
+      assert.deepEqual(exitCodes, [WS_HUB_PEER_RELOAD_EXIT_CODE]);
+    } finally {
+      unregisterWorkload();
+      await emit("session_shutdown", {}, ctx);
+    }
+  });
+
+  it("session.reload with force: true bypasses running non-fireAndForget async subagents", async () => {
+    const hub = await startHub();
+    const cwd = makeTmpDir("pi-ws-reload-async-force-");
+    const { pi, emit } = createFakePi();
+    const sessionId = "sess-async-force";
+
+    withSavedEnv({
+      PI_WS_URL: `ws://127.0.0.1:${hub.port}/ws/peer`,
+      PI_SUBAGENT_CHILD: undefined,
+      PI_ONESHOT: undefined,
+      PI_COMS_SUPERVISED_PEER: "1",
+      PI_COMS_SUPERVISED: undefined,
+      PI_PEER_CNAME: "async-sup-force",
+      PI_PEER_PROJECT: "proj-async",
+    });
+
+    const exitCodes: number[] = [];
+    registerWsHub(pi, {
+      reloadDispatchDelayMs: 5,
+      pendingReloadPollMs: 15,
+      pendingReloadIdleGraceMs: 25,
+      stopProcessFn: () => false,
+      onSupervisedReloadExit: (code) => exitCodes.push(code),
+    });
+
+    const agents: WorkloadAgent[] = [
+      {
+        id: "async-job-force",
+        agent: "worker",
+        task: "forced reload target",
+        status: "running",
+        startedAt: Date.now(),
+      },
+    ];
+    const unregisterWorkload = publishWorkloadSources(
+      { agents: () => agents, crons: () => [] },
+      sessionId,
+    );
+    const ctx = {
+      cwd,
+      hasUI: true,
+      mode: "rpc",
+      isIdle: () => true,
+      sessionManager: { getSessionId: () => sessionId },
+    };
+
+    try {
+      await emit("session_start", { reason: "startup" }, ctx);
+      await sleep(100);
+
+      const res = await httpJson(hub.port, "POST", "/api/reload", {
+        body: { sessionId, force: true },
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.results.length, 1);
+      assert.equal(res.body.results[0].ok, true);
+      assert.equal(res.body.results[0].reloaded, true);
+      assert.equal(res.body.results[0].queued, false);
+      assert.equal(res.body.results[0].mode, "supervisor-restart");
+
+      await waitUntil(() => exitCodes.length > 0);
+      assert.deepEqual(exitCodes, [WS_HUB_PEER_RELOAD_EXIT_CODE]);
+    } finally {
+      unregisterWorkload();
+      await emit("session_shutdown", {}, ctx);
+    }
   });
 });

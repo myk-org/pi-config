@@ -18,6 +18,7 @@ import { formatWorkloadSuffix, type PeerWorkloadCounts } from "./coms-workload.j
 import { sanitizePeerText } from "./peer-text.js";
 import { createLogger } from "../shared/logger.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
+import { WS_HUB_PEER_RELOAD_EXIT_CODE } from "../shared/ws-hub-protocol.js";
 import {
   DEFAULT_REMOTE_HUB_LEASE_MS,
   collectPlatformSafeConfigBundle,
@@ -2255,36 +2256,38 @@ function buildRemoteDirRemoveSnippet(quotedPath: string): string {
 export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOptions): string {
   const leaseEnabled = Number.isFinite(opts.hubLeaseMs) && opts.hubLeaseMs > 0;
   const safeLeaseMs = leaseEnabled ? Math.max(1_000, Math.floor(opts.hubLeaseMs)) : 0;
-  const podmanWatchdogBody = [
-    "probe_hub() {",
-    '  if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 4 "$1" >/dev/null 2>&1;',
-    '  elif command -v wget >/dev/null 2>&1; then wget -qO- -T 4 "$1" >/dev/null 2>&1;',
-    '  elif command -v python3 >/dev/null 2>&1; then python3 -c "import sys,urllib.request;urllib.request.urlopen(sys.argv[1],timeout=4).read()" "$1" >/dev/null 2>&1;',
-    '  elif command -v node >/dev/null 2>&1; then node -e "fetch(process.argv[1],{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" "$1" >/dev/null 2>&1;',
-    "  else return 127; fi",
-    "}",
-    "fail_since=0; backoff=2",
-    'while podman inspect -f "{{.State.Running}}" -- "$1" 2>/dev/null | grep -q true; do',
-    '  if [ -n "${4:-}" ] && [ -f "$4/.coms-peer-busy" ]; then',
-    "    fail_since=0; backoff=2; sleep 15",
-    '  elif probe_hub "$2"; then',
-    "    fail_since=0; backoff=2; sleep 15",
-    "  else",
-    "    now=$(date +%s)",
-    '    [ "$fail_since" -eq 0 ] && fail_since=$now',
-    '    if [ $((now - fail_since)) -ge "$3" ]; then',
-    '      if [ -n "${4:-}" ] && [ -f "$4/.coms-peer-busy" ]; then',
-    "        fail_since=0; backoff=2; sleep 15; continue",
-    "      fi",
-    '      podman rm -f -- "$1" >/dev/null 2>&1 || true',
-    "      exit 0",
-    "    fi",
-    '    sleep "$backoff"',
-    "    backoff=$((backoff * 2))",
-    '    [ "$backoff" -gt 30 ] && backoff=30',
-    "  fi",
-    "done",
-  ].join("\n");
+  const podmanWatchdogBody = leaseEnabled
+    ? [
+        "probe_hub() {",
+        '  if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 4 "$1" >/dev/null 2>&1;',
+        '  elif command -v wget >/dev/null 2>&1; then wget -qO- -T 4 "$1" >/dev/null 2>&1;',
+        '  elif command -v python3 >/dev/null 2>&1; then python3 -c "import sys,urllib.request;urllib.request.urlopen(sys.argv[1],timeout=4).read()" "$1" >/dev/null 2>&1;',
+        '  elif command -v node >/dev/null 2>&1; then node -e "fetch(process.argv[1],{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" "$1" >/dev/null 2>&1;',
+        "  else return 127; fi",
+        "}",
+        "fail_since=0; backoff=2",
+        'while podman inspect -f "{{.State.Running}}" -- "$1" 2>/dev/null | grep -q true; do',
+        '  if [ -n "${4:-}" ] && [ -f "$4/.coms-peer-busy" ]; then',
+        "    fail_since=0; backoff=2; sleep 15",
+        '  elif probe_hub "$2"; then',
+        "    fail_since=0; backoff=2; sleep 15",
+        "  else",
+        "    now=$(date +%s)",
+        '    [ "$fail_since" -eq 0 ] && fail_since=$now',
+        '    if [ $((now - fail_since)) -ge "$3" ]; then',
+        '      if [ -n "${4:-}" ] && [ -f "$4/.coms-peer-busy" ]; then',
+        "        fail_since=0; backoff=2; sleep 15; continue",
+        "      fi",
+        '      podman rm -f -- "$1" >/dev/null 2>&1 || true',
+        "      exit 0",
+        "    fi",
+        '    sleep "$backoff"',
+        "    backoff=$((backoff * 2))",
+        '    [ "$backoff" -gt 30 ] && backoff=30',
+        "  fi",
+        "done",
+      ].join("\n")
+    : "";
 
   const quotedContainer = shellQuotePosix(opts.containerName);
   const quotedImage = shellQuotePosix(opts.podmanImage);
@@ -2345,12 +2348,26 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
   const cleanupDirFnLine = hasCleanupSteps
     ? `cleanup_remote_peer_dir() { if podman inspect -f "{{.Id}}" -- ${quotedContainer} >/dev/null 2>&1; then return 0; fi; ${ownerGuard}${cleanupSteps.join("; ")}; }`
     : `cleanup_remote_peer_dir() { :; }`;
+  const cleanupEnvFileFnLine = `cleanup_env_file() { ${ownerGuard}rm -f -- "$ENV_FILE"; }`;
 
-  const baseLines = [
+  const watchKillPrefix = leaseEnabled ? `[ -n "$WATCH_PID" ] && kill "$WATCH_PID" 2>/dev/null || true; ` : "";
+  const cleanupRexFnLine = `cleanup_rex_podman() { SHUTTING_DOWN=1; ${watchKillPrefix}[ -n "$LOG_PID" ] && kill "$LOG_PID" 2>/dev/null || true; cleanup_env_file; podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true; cleanup_remote_peer_dir; }`;
+
+  const reloadOwnerCheckLines =
+    ownerMarkerPath && cleanInstanceId
+      ? [
+          `  if [ "$(cat ${shellQuotePosix(ownerMarkerPath)} 2>/dev/null || true)" != ${shellQuotePosix(cleanInstanceId)} ]; then`,
+          `    break`,
+          `  fi`,
+        ]
+      : [];
+
+  return [
     "set -eu",
     `ENV_FILE=${shellQuotePosix(opts.envFile)}`,
     `trap 'rm -f -- "$ENV_FILE"' EXIT`,
     cleanupDirFnLine,
+    cleanupEnvFileFnLine,
     ...(ownerMarkerPath && cleanInstanceId && validatedPeerBaseDir
       ? [
           `mkdir -p -- ${shellQuotePosix(validatedPeerBaseDir)}`,
@@ -2358,6 +2375,7 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
           `chmod 600 ${shellQuotePosix(ownerMarkerPath)} 2>/dev/null || true`,
         ]
       : []),
+    `trap 'cleanup_env_file' EXIT`,
     `if ! podman image exists ${quotedImage} >/dev/null 2>&1; then`,
     `  printf 'Podman image %s not found on remote host. Build with: podman build -t %s -f Containerfile.peer --build-arg PI_VERSION=%s .\\n' ${quotedImage} ${quotedImage} ${shellQuotePosix(MIN_PI_VERSION)} >&2`,
     `  cleanup_remote_peer_dir`,
@@ -2373,47 +2391,59 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
     `if [ -r /sys/fs/selinux/enforce ] && [ "$(cat /sys/fs/selinux/enforce 2>/dev/null || true)" = "1" ]; then`,
     `  set -- "$@" --security-opt label=disable`,
     `fi`,
+    `SHUTTING_DOWN=0`,
+    `RELOAD_FLAG=0`,
+    `LOG_PID=""`,
+    `RC=0`,
+    ...(leaseEnabled
+      ? [
+          `WATCH_URL=${shellQuotePosix(opts.probeUrl)}`,
+          `LEASE_SEC=$(( (${safeLeaseMs} + 999) / 1000 ))`,
+          `WATCH_PID=""`,
+        ]
+      : []),
+    cleanupRexFnLine,
+    `trap 'cleanup_rex_podman; exit 130' INT TERM HUP`,
+    // Keep $ENV_FILE across exit-75 reload cycles so the container restarts with --continue (PI_PEER_CONTINUE=1).
+    `while true; do`,
+    `if [ "$RELOAD_FLAG" -eq 1 ]; then`,
+    `  set -- "$@" -e PI_PEER_CONTINUE=1`,
+    `  RELOAD_FLAG=2`,
+    `fi`,
     `if ! CID=$(podman run -d "$@" ${sharedRunArgs.slice(2).map(shellQuotePosix).join(" ")}); then`,
+    `  cleanup_env_file`,
     `  cleanup_remote_peer_dir`,
     `  exit 1`,
     `fi`,
-    `rm -f -- "$ENV_FILE"`,
-  ];
-
-  if (!leaseEnabled) {
-    // Hub lease disabled (0): skip the hub-disconnect kill watchdog so the container survives
-    // hub-host sleep/suspend/reboot indefinitely until explicitly stopped via coms_peer_kill,
-    // while still removing exited containers and the remote peer directory on signal or normal exit.
-    return [
-      ...baseLines,
-      `podman logs -f "$CID" &`,
-      `LOG_PID=$!`,
-      `cleanup_rex_podman() { kill "$LOG_PID" 2>/dev/null || true; podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true; cleanup_remote_peer_dir; }`,
-      `trap 'cleanup_rex_podman; exit 130' INT TERM HUP`,
-      `RC=$(podman wait "$CID" 2>/dev/null || echo 1)`,
-      `case "$RC" in ''|*[!0-9]*) RC=0 ;; esac`,
-      `kill "$LOG_PID" 2>/dev/null || true`,
-      `podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true`,
-      `cleanup_remote_peer_dir`,
-      `exit "$RC"`,
-    ].join("\n");
-  }
-
-  return [
-    ...baseLines,
-    // Arm hub-lease orphan watchdog + signal cleanup so Rex block teardown or prolonged idle hub disconnect removes the container and remote peer directory.
-    `WATCH_URL=${shellQuotePosix(opts.probeUrl)}`,
-    `LEASE_SEC=$(( (${safeLeaseMs} + 999) / 1000 ))`,
-    `/bin/sh -c ${shellQuotePosix(podmanWatchdogBody)} _ ${quotedContainer} "$WATCH_URL" "$LEASE_SEC" ${quotedAgentDir} </dev/null >/dev/null 2>&1 &`,
-    `WATCH_PID=$!`,
+    ...(leaseEnabled
+      ? [
+          `/bin/sh -c ${shellQuotePosix(podmanWatchdogBody)} _ ${quotedContainer} "$WATCH_URL" "$LEASE_SEC" ${quotedAgentDir} </dev/null >/dev/null 2>&1 &`,
+          `WATCH_PID=$!`,
+        ]
+      : []),
     `podman logs -f "$CID" &`,
     `LOG_PID=$!`,
-    `cleanup_rex_podman() { kill "$WATCH_PID" "$LOG_PID" 2>/dev/null || true; podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true; cleanup_remote_peer_dir; }`,
-    `trap 'cleanup_rex_podman; exit 130' INT TERM HUP`,
     `RC=$(podman wait "$CID" 2>/dev/null || echo 1)`,
     `case "$RC" in ''|*[!0-9]*) RC=0 ;; esac`,
-    `kill "$WATCH_PID" "$LOG_PID" 2>/dev/null || true`,
+    ...(leaseEnabled
+      ? [
+          `[ -n "$WATCH_PID" ] && kill "$WATCH_PID" 2>/dev/null || true`,
+          `[ -n "$WATCH_PID" ] && wait "$WATCH_PID" 2>/dev/null || true`,
+          `WATCH_PID=""`,
+        ]
+      : []),
+    `[ -n "$LOG_PID" ] && kill "$LOG_PID" 2>/dev/null || true`,
+    `[ -n "$LOG_PID" ] && wait "$LOG_PID" 2>/dev/null || true`,
+    `LOG_PID=""`,
     `podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true`,
+    `if [ "$RC" -eq ${WS_HUB_PEER_RELOAD_EXIT_CODE} ] && [ "$SHUTTING_DOWN" -eq 0 ] && [ -f "$ENV_FILE" ]; then`,
+    ...reloadOwnerCheckLines,
+    `  [ "$RELOAD_FLAG" -eq 0 ] && RELOAD_FLAG=1 || true`,
+    `  continue`,
+    `fi`,
+    `break`,
+    `done`,
+    `cleanup_env_file`,
     `cleanup_remote_peer_dir`,
     `exit "$RC"`,
   ].join("\n");
@@ -3226,7 +3256,7 @@ async function spawnRemotePeerViaRex(
       }
     }
 
-    // 5. Launch remote Podman peer in a persistent Rex block (`--focus=false --keep-open --json`), deleting peer.env immediately
+    // 5. Launch remote Podman peer in a persistent Rex block (`--focus=false --keep-open --json`), keeping peer.env across exit-75 reloads and removing it on exit/teardown
     const cpus = args.podmanCpus ?? 4;
     const memory = args.podmanMemory || "4g";
     const pidsLimit = args.podmanPidsLimit ?? 512;

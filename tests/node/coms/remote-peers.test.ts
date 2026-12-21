@@ -4,7 +4,7 @@
  * and /coms-machines single-key removal.
  */
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as path from "node:path";
@@ -19,6 +19,7 @@ import {
   type UpdateRemoteMachineInput,
 } from "../../../extensions/coms/coms-machines-ui.js";
 import {
+  buildRemotePodmanLaunchScript,
   checkRemoteMachinePeerLimit,
   formatRemotePeerBadge,
   isGitHubHttpsUrl,
@@ -43,6 +44,7 @@ import {
   rewriteRemotePodmanSettingsJson,
 } from "../../../extensions/coms/podman-peer-helpers.js";
 import { createRexIdentityFileEnv, type RexRunner } from "../../../extensions/shared/rex-remote.js";
+import { WS_HUB_PEER_RELOAD_EXIT_CODE } from "../../../extensions/shared/ws-hub-protocol.js";
 import { fakeCommandCtx, fakeCustom, type FakeCustomFactory } from "../helpers/fake-extension-ctx.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
@@ -1555,5 +1557,454 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
       "--model",
       "gemini-4-neon",
     ]);
+  });
+});
+
+describe("buildRemotePodmanLaunchScript reload loop (#2013)", () => {
+  interface RemoteReloadHarnessOptions {
+    waitPlan: readonly string[];
+    hubLeaseMs: number;
+    instanceId?: string;
+    handoffOwner?: string;
+    handoffEnv?: string;
+  }
+
+  function countContinueFlags(args: readonly string[]): { pairCount: number; tokenCount: number } {
+    let pairCount = 0;
+    let tokenCount = 0;
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === "-e" && args[i + 1] === "PI_PEER_CONTINUE=1") {
+        pairCount += 1;
+      }
+      if (args[i]?.includes("PI_PEER_CONTINUE")) {
+        tokenCount += 1;
+      }
+    }
+    return { pairCount, tokenCount };
+  }
+
+  function isPidAlive(pid: number): boolean {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException)?.code !== "ESRCH";
+    }
+  }
+
+  async function waitForPidDead(pid: number, timeoutMs = 2_000): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (!isPidAlive(pid)) return true;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    return !isPidAlive(pid);
+  }
+
+  async function waitForFile(
+    filePath: string,
+    timeoutMs = 4_000,
+    abortReason?: () => string | null,
+  ): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (fs.existsSync(filePath)) return;
+      const reason = abortReason?.();
+      if (reason) {
+        throw new Error(`Aborted waiting for ${filePath}: ${reason}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error(`Timed out after ${timeoutMs}ms waiting for ${filePath}`);
+  }
+
+  function setupRemoteReloadHarness(opts: RemoteReloadHarnessOptions) {
+    const tmp = makeTempDir("pi-2013-remote-reload-");
+    const fakeBin = path.join(tmp, "bin");
+    const stateDir = path.join(tmp, "state");
+    const peerBaseDir = path.join(tmp, ".pi", "remote-peers", "w1@demo");
+    const workspaceDir = path.join(peerBaseDir, "workspace");
+    const agentDir = path.join(peerBaseDir, "agent");
+    const envFile = path.join(peerBaseDir, "peer.env");
+    const ownerFile = path.join(peerBaseDir, ".peer-owner");
+    const workspaceFile = path.join(workspaceDir, "keep.txt");
+    const agentFile = path.join(agentDir, "session.jsonl");
+    const containerName = "pi-peer-w1";
+    const instanceId = opts.instanceId ?? "inst-2013-primary";
+
+    fs.mkdirSync(fakeBin, { recursive: true });
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.writeFileSync(workspaceFile, "keep-across-reload\n", "utf8");
+    fs.writeFileSync(agentFile, '{"type":"session"}\n', "utf8");
+    fs.writeFileSync(envFile, "PI_PEER_CNAME=w1\nPI_PEER_PROJECT=demo\n", { mode: 0o600 });
+    fs.writeFileSync(path.join(stateDir, "wait-plan.txt"), `${opts.waitPlan.join("\n")}\n`, "utf8");
+
+    const stubPodman = [
+      "#!/bin/sh",
+      "set -eu",
+      'STATE="$STUB_STATE"',
+      'sub="${1:-}"',
+      "shift || true",
+      'case "$sub" in',
+      "  image)",
+      '    if [ "${1:-}" = "exists" ]; then exit 0; fi',
+      "    exit 1",
+      "    ;;",
+      "  rm)",
+      '    cname=""',
+      '    for arg in "$@"; do cname="$arg"; done',
+      '    rm -f "$STATE/container.active"',
+      '    printf \'rm:%s\\n\' "$cname" >> "$STATE/events.log"',
+      "    exit 0",
+      "    ;;",
+      "  inspect)",
+      '    if [ ! -f "$STATE/container.active" ]; then exit 1; fi',
+      '    case "$*" in',
+      "      *State.Running*) printf 'true\\n' ;;",
+      '      *) cat "$STATE/container.active" ;;',
+      "    esac",
+      "    exit 0",
+      "    ;;",
+      "  run)",
+      "    n=0",
+      '    if [ -f "$STATE/run.count" ]; then n=$(cat "$STATE/run.count"); fi',
+      "    n=$((n + 1))",
+      '    printf \'%s\\n\' "$n" > "$STATE/run.count"',
+      '    cid="cid-$n"',
+      '    printf \'%s\\n\' "$cid" > "$STATE/container.active"',
+      '    printf \'run:%s\\n\' "$n" >> "$STATE/events.log"',
+      '    printf \'%s\\n\' "$@" > "$STATE/run-$n.args"',
+      "    env_ok=0; ws_ok=0; agent_ok=0",
+      '    if [ -f "$STUB_ENV_FILE" ]; then env_ok=1; fi',
+      '    if [ -f "$STUB_WORKSPACE_FILE" ]; then ws_ok=1; fi',
+      '    if [ -f "$STUB_AGENT_FILE" ]; then agent_ok=1; fi',
+      '    printf \'env=%s workspace=%s agent=%s\\n\' "$env_ok" "$ws_ok" "$agent_ok" > "$STATE/run-$n.files"',
+      '    printf \'%s\\n\' "$cid"',
+      "    exit 0",
+      "    ;;",
+      "  logs)",
+      '    cid=""',
+      '    for arg in "$@"; do cid="$arg"; done',
+      '    printf \'%s\\n\' "$$" >> "$STATE/log-pids.txt"',
+      '    : > "$STATE/logs-ready-$cid"',
+      "    exec sleep 60",
+      "    ;;",
+      "  wait)",
+      '    cid="${1:-}"',
+      "    i=0",
+      '    while [ ! -f "$STATE/logs-ready-$cid" ] && [ "$i" -lt 100 ]; do',
+      "      sleep 0.01 2>/dev/null || sleep 1",
+      "      i=$((i + 1))",
+      "    done",
+      "    n=0",
+      '    if [ -f "$STATE/wait.count" ]; then n=$(cat "$STATE/wait.count"); fi',
+      "    n=$((n + 1))",
+      '    printf \'%s\\n\' "$n" > "$STATE/wait.count"',
+      '    action=$(sed -n "${n}p" "$STATE/wait-plan.txt" || true)',
+      '    case "$action" in',
+      "      block)",
+      '        printf \'wait:%s:block\\n\' "$n" >> "$STATE/events.log"',
+      '        : > "$STATE/wait-ready"',
+      "        exec sleep 60",
+      "        ;;",
+      "      handoff:*)",
+      '        code="${action#handoff:}"',
+      '        printf \'%s\\n\' "$STUB_HANDOFF_OWNER" > "$STUB_OWNER_FILE"',
+      '        printf \'%s\' "$STUB_HANDOFF_ENV" > "$STUB_ENV_FILE"',
+      '        printf \'wait:%s:%s\\n\' "$n" "$code" >> "$STATE/events.log"',
+      '        printf \'%s\\n\' "$code"',
+      "        exit 0",
+      "        ;;",
+      "      *)",
+      '        code="${action:-0}"',
+      '        printf \'wait:%s:%s\\n\' "$n" "$code" >> "$STATE/events.log"',
+      '        printf \'%s\\n\' "$code"',
+      "        exit 0",
+      "        ;;",
+      "    esac",
+      "    ;;",
+      "  unshare)",
+      '    "$@"',
+      "    ;;",
+      "  *)",
+      "    exit 1",
+      "    ;;",
+      "esac",
+    ].join("\n");
+    fs.writeFileSync(path.join(fakeBin, "podman"), `${stubPodman}\n`, { mode: 0o755 });
+
+    const script = buildRemotePodmanLaunchScript({
+      containerName,
+      podmanImage: "localhost/pi-peer:test",
+      cpus: 2,
+      memory: "2g",
+      pidsLimit: 256,
+      envFile,
+      workspaceDir,
+      agentDir,
+      peerBaseDir,
+      instanceId,
+      probeUrl: "http://127.0.0.1:1/api/health",
+      hubLeaseMs: opts.hubLeaseMs,
+    });
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${fakeBin}:${process.env.PATH || "/usr/bin:/bin"}`,
+      STUB_STATE: stateDir,
+      STUB_ENV_FILE: envFile,
+      STUB_WORKSPACE_FILE: workspaceFile,
+      STUB_AGENT_FILE: agentFile,
+      STUB_OWNER_FILE: ownerFile,
+      STUB_HANDOFF_OWNER: opts.handoffOwner ?? "",
+      STUB_HANDOFF_ENV: opts.handoffEnv ?? "",
+    };
+
+    const readLines = (filePath: string): string[] => {
+      if (!fs.existsSync(filePath)) return [];
+      const raw = fs.readFileSync(filePath, "utf8").trimEnd();
+      return raw ? raw.split("\n") : [];
+    };
+
+    return {
+      containerName,
+      stateDir,
+      peerBaseDir,
+      workspaceDir,
+      agentDir,
+      envFile,
+      ownerFile,
+      workspaceFile,
+      agentFile,
+      script,
+      env,
+      readRunCount: (): number => {
+        const countPath = path.join(stateDir, "run.count");
+        return fs.existsSync(countPath) ? Number.parseInt(fs.readFileSync(countPath, "utf8").trim(), 10) : 0;
+      },
+      readRunArgs: (runIndex: number): string[] => readLines(path.join(stateDir, `run-${runIndex}.args`)),
+      readRunFiles: (runIndex: number): string =>
+        fs.readFileSync(path.join(stateDir, `run-${runIndex}.files`), "utf8").trim(),
+      readEvents: (): string[] => readLines(path.join(stateDir, "events.log")),
+      readLogPids: (): number[] => readLines(path.join(stateDir, "log-pids.txt")).map((line) => Number.parseInt(line, 10)),
+    };
+  }
+
+  it("reloads twice on exit 75 with single PI_PEER_CONTINUE=1, preserves state mid-reload, cleans up on exit 0, and reaps log followers (hubLeaseMs=0)", async () => {
+    const reloadCode = String(WS_HUB_PEER_RELOAD_EXIT_CODE);
+    const h = setupRemoteReloadHarness({
+      waitPlan: [reloadCode, reloadCode, "0"],
+      hubLeaseMs: 0,
+    });
+
+    const res = spawnSync("/bin/sh", ["-c", h.script], {
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: 10_000,
+      env: h.env,
+    });
+
+    assert.equal(res.status, 0, `launch script failed (status=${res.status}): ${res.stderr}`);
+    assert.equal(h.readRunCount(), 3, "script must run container 3 times across two exit-75 reloads");
+    assert.deepEqual(countContinueFlags(h.readRunArgs(1)), { pairCount: 0, tokenCount: 0 });
+    assert.deepEqual(countContinueFlags(h.readRunArgs(2)), { pairCount: 1, tokenCount: 1 });
+    assert.deepEqual(
+      countContinueFlags(h.readRunArgs(3)),
+      { pairCount: 1, tokenCount: 1 },
+      "2nd reload must not duplicate -e PI_PEER_CONTINUE=1",
+    );
+    assert.deepEqual(h.readEvents(), [
+      `rm:${h.containerName}`,
+      "run:1",
+      `wait:1:${reloadCode}`,
+      `rm:${h.containerName}`,
+      "run:2",
+      `wait:2:${reloadCode}`,
+      `rm:${h.containerName}`,
+      "run:3",
+      "wait:3:0",
+      `rm:${h.containerName}`,
+    ]);
+    assert.equal(h.readRunFiles(2), "env=1 workspace=1 agent=1", "run #2 must see preserved peer.env, workspace, and agent files");
+    assert.equal(h.readRunFiles(3), "env=1 workspace=1 agent=1", "run #3 must see preserved peer.env, workspace, and agent files");
+    assert.equal(fs.existsSync(h.envFile), false, "peer.env must be deleted after terminal exit 0");
+    assert.equal(fs.existsSync(h.workspaceDir), false, "workspace must be deleted after terminal exit 0");
+    assert.equal(fs.existsSync(h.agentDir), false, "agent dir must be deleted after terminal exit 0");
+    assert.equal(fs.existsSync(h.peerBaseDir), false, "peerBaseDir must be deleted after terminal exit 0");
+
+    const logPids = h.readLogPids();
+    assert.equal(logPids.length, 3, "each container run must spawn a logs follower");
+    for (const pid of logPids) {
+      assert.equal(await waitForPidDead(pid), true, `stub podman logs PID ${pid} must be dead after script exit`);
+    }
+  });
+
+  it("reloads on exit 75 with hub lease watchdog armed, cleans up on exit 0, and completes rapidly without leaked log followers (hubLeaseMs=60_000)", async () => {
+    const h = setupRemoteReloadHarness({
+      waitPlan: [String(WS_HUB_PEER_RELOAD_EXIT_CODE), "0"],
+      hubLeaseMs: 60_000,
+    });
+
+    const startedAt = Date.now();
+    const res = spawnSync("/bin/sh", ["-c", h.script], {
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: 10_000,
+      env: h.env,
+    });
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.equal(res.status, 0, `launch script failed (status=${res.status}): ${res.stderr}`);
+    assert.ok(elapsedMs < 5_000, `launch script with watchdog armed took too long (${elapsedMs}ms)`);
+    assert.equal(h.readRunCount(), 2, "script must run container twice across one exit-75 reload");
+    assert.deepEqual(countContinueFlags(h.readRunArgs(1)), { pairCount: 0, tokenCount: 0 });
+    assert.deepEqual(countContinueFlags(h.readRunArgs(2)), { pairCount: 1, tokenCount: 1 });
+    assert.equal(h.readRunFiles(2), "env=1 workspace=1 agent=1", "peer.env and peerBaseDir contents must survive exit 75");
+    assert.equal(fs.existsSync(h.envFile), false, "peer.env must be deleted after terminal exit 0");
+    assert.equal(fs.existsSync(h.peerBaseDir), false, "peerBaseDir must be deleted after terminal exit 0");
+
+    const logPids = h.readLogPids();
+    assert.equal(logPids.length, 2, "both runs must spawn a logs follower");
+    for (const pid of logPids) {
+      assert.equal(await waitForPidDead(pid), true, `stub podman logs PID ${pid} must not leak after exit`);
+    }
+  });
+
+  it("does not reload on non-75 error exit, cleans up peer.env and peerBaseDir, and propagates exit code 1", async () => {
+    const h = setupRemoteReloadHarness({
+      waitPlan: ["1"],
+      hubLeaseMs: 0,
+    });
+
+    const res = spawnSync("/bin/sh", ["-c", h.script], {
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: 10_000,
+      env: h.env,
+    });
+
+    assert.equal(res.status, 1, `expected exit code 1, got ${res.status}: ${res.stderr}`);
+    assert.equal(h.readRunCount(), 1, "non-75 error exit must not trigger a reload");
+    assert.deepEqual(countContinueFlags(h.readRunArgs(1)), { pairCount: 0, tokenCount: 0 });
+    assert.equal(fs.existsSync(h.envFile), false, "peer.env must be deleted on error exit");
+    assert.equal(fs.existsSync(h.peerBaseDir), false, "peerBaseDir must be deleted on error exit");
+
+    const logPids = h.readLogPids();
+    assert.equal(logPids.length, 1);
+    assert.equal(await waitForPidDead(logPids[0]!), true, `stub podman logs PID ${logPids[0]} must be dead after exit`);
+  });
+
+  it("handles SIGTERM while waiting without reloading, removes container and peer files, and exits 130", async () => {
+    const h = setupRemoteReloadHarness({
+      waitPlan: ["block"],
+      hubLeaseMs: 0,
+    });
+
+    const child = spawn("/bin/sh", ["-c", h.script], {
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: h.env,
+    });
+    let stderr = "";
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+
+    let exited = false;
+    let exitInfo: { code: number | null; signal: NodeJS.Signals | null } = { code: null, signal: null };
+    const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child.once("exit", (code, signal) => {
+        exited = true;
+        exitInfo = { code, signal };
+        resolve(exitInfo);
+      });
+    });
+
+    try {
+      await waitForFile(path.join(h.stateDir, "wait-ready"), 4_000, () =>
+        exited ? `script exited early (code=${exitInfo.code}, signal=${exitInfo.signal}): ${stderr}` : null,
+      );
+
+      assert.ok(child.pid, "spawned /bin/sh must have a PID");
+      process.kill(-child.pid, "SIGTERM");
+
+      let exitTimer: ReturnType<typeof setTimeout> | undefined;
+      const result = await Promise.race([
+        exitPromise,
+        new Promise<never>((_, reject) => {
+          exitTimer = setTimeout(() => reject(new Error(`Timed out waiting for SIGTERM exit; stderr=${stderr}`)), 5_000);
+          exitTimer.unref();
+        }),
+      ]).finally(() => {
+        if (exitTimer) clearTimeout(exitTimer);
+      });
+
+      assert.equal(result.signal, null, `expected trapped exit 130 rather than raw signal ${result.signal}`);
+      assert.equal(result.code, 130, `expected SIGTERM trap exit code 130, got ${result.code}: ${stderr}`);
+      assert.equal(h.readRunCount(), 1, "SIGTERM trap must not reload container");
+      assert.equal(
+        fs.existsSync(path.join(h.stateDir, "container.active")),
+        false,
+        "SIGTERM trap must remove active container via podman rm -f",
+      );
+      const events = h.readEvents();
+      assert.ok(
+        events.lastIndexOf(`rm:${h.containerName}`) > events.indexOf("run:1"),
+        `expected podman rm -f after run:1, got events=${JSON.stringify(events)}`,
+      );
+      assert.equal(fs.existsSync(h.envFile), false, "SIGTERM trap must delete peer.env");
+      assert.equal(fs.existsSync(h.peerBaseDir), false, "SIGTERM trap must delete peerBaseDir");
+
+      const logPids = h.readLogPids();
+      assert.equal(logPids.length, 1);
+      assert.equal(await waitForPidDead(logPids[0]!), true, `stub podman logs PID ${logPids[0]} must be dead after SIGTERM`);
+    } finally {
+      if (child.pid && !exited) {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          // already exited
+        }
+      }
+    }
+  });
+
+  it("aborts reload and preserves replacement peer.env and peerBaseDir when .peer-owner changes before exit 75", async () => {
+    const replacementOwner = "inst-2013-replacement";
+    const replacementEnv = "PI_PEER_CNAME=w1\nPI_PEER_REPLACEMENT=1\n";
+    const h = setupRemoteReloadHarness({
+      waitPlan: [`handoff:${WS_HUB_PEER_RELOAD_EXIT_CODE}`],
+      hubLeaseMs: 0,
+      instanceId: "inst-2013-old",
+      handoffOwner: replacementOwner,
+      handoffEnv: replacementEnv,
+    });
+
+    const res = spawnSync("/bin/sh", ["-c", h.script], {
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: 10_000,
+      env: h.env,
+    });
+
+    assert.equal(
+      res.status,
+      WS_HUB_PEER_RELOAD_EXIT_CODE,
+      `expected script to exit with ${WS_HUB_PEER_RELOAD_EXIT_CODE} after owner handoff, got ${res.status}: ${res.stderr}`,
+    );
+    assert.equal(h.readRunCount(), 1, "old script must not relaunch a 2nd container after .peer-owner handoff");
+    assert.equal(fs.existsSync(h.peerBaseDir), true, "replacement peerBaseDir must be preserved");
+    assert.equal(fs.existsSync(h.envFile), true, "replacement peer.env must be preserved");
+    assert.equal(fs.readFileSync(h.envFile, "utf8"), replacementEnv, "replacement peer.env contents must remain intact");
+    assert.equal(fs.readFileSync(h.ownerFile, "utf8").trim(), replacementOwner, "replacement .peer-owner must remain intact");
+    assert.equal(fs.existsSync(h.workspaceFile), true, "replacement workspace files must remain intact");
+    assert.equal(fs.existsSync(h.agentFile), true, "replacement agent files must remain intact");
+
+    const logPids = h.readLogPids();
+    assert.equal(logPids.length, 1);
+    assert.equal(await waitForPidDead(logPids[0]!), true, `stub podman logs PID ${logPids[0]} must be dead after handoff exit`);
   });
 });
