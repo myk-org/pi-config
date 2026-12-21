@@ -41,7 +41,7 @@ import {
   WS_HUB_MACHINES_REX_STATUS_UPDATED_EVENT,
   type WsHubEventMessage,
 } from "../extensions/shared/ws-hub-protocol.ts";
-import type { RemoteMachineRexStatus } from "../extensions/shared/remote-machines.ts";
+import type { PeerPoolCapacityBreakdown, RemoteMachineRexStatus } from "../extensions/shared/remote-machines.ts";
 import { wsHubPeersToRegistryRows, type RegistryEntry } from "../extensions/coms/coms-registry.ts";
 import type { RegistryRow, SpawnSlotReservation, SpawnSlotWaiter, SupervisionRecord } from "../extensions/coms/coms-registry-core.ts";
 import { loadMergedDiscordEnv } from "../extensions/pidash/discord-config.ts";
@@ -339,6 +339,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
   const liveComsPeers = new Map<string, RegistryRow>();
   let comsSupervisionRecords: SupervisionRecord[] = [];
   let comsSpawnSlots: SpawnSlotReservation[] = [];
+  let comsPoolCapacity: PeerPoolCapacityBreakdown | null = null;
   let comsSpawnWaiters: SpawnSlotWaiter[] = [];
   const liveSessionTasks = new Map<string, { project: string | null; cname: string | null; tasks: LiveTaskRecord[] }>();
   let hubHasComs = false;
@@ -884,6 +885,18 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     getSupervisionRecords: () => comsSupervisionRecords,
     getSpawnSlots: () => comsSpawnSlots,
     getSpawnWaiters: () => comsSpawnWaiters,
+    getPoolCapacity: () => comsPoolCapacity,
+    fetchPoolCapacity: async (): Promise<PeerPoolCapacityBreakdown | null> => {
+      if (!hubClient.isConnected() || !hubHasComs) return comsPoolCapacity;
+      try {
+        const cap = await hubClient.rpc<PeerPoolCapacityBreakdown>("coms", "capacity", {});
+        if (cap && cap.local && cap.remote && cap.total) {
+          comsPoolCapacity = cap;
+          return cap;
+        }
+      } catch { /* fall back to cached hub snapshot */ }
+      return comsPoolCapacity;
+    },
     getLiveTasks: () => getCachedLiveTasks(),
     fetchLiveTasks: async (query: {
       session: string | null;
@@ -1301,6 +1314,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
       comsSupervisionRecords = [];
       comsSpawnSlots = [];
       comsSpawnWaiters = [];
+      comsPoolCapacity = null;
       return;
     }
     const touched = new Set<string>();
@@ -1312,6 +1326,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
         supervisionRecords?: SupervisionRecord[];
         spawnSlots?: SpawnSlotReservation[];
         waiters?: SpawnSlotWaiter[];
+        poolCapacity?: PeerPoolCapacityBreakdown;
       }>("coms", "peers", {});
       if (gen !== hydrateGeneration) return;
       clearComsHydrateRetry();
@@ -1346,6 +1361,9 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
         }
         if (Array.isArray(peerSnap?.waiters)) {
           comsSpawnWaiters = peerSnap.waiters;
+        }
+        if (peerSnap?.poolCapacity && peerSnap.poolCapacity.local && peerSnap.poolCapacity.remote && peerSnap.poolCapacity.total) {
+          comsPoolCapacity = peerSnap.poolCapacity;
         }
       }
     } catch (err: any) {

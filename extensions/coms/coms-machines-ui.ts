@@ -21,6 +21,7 @@ import {
   DEFAULT_REMOTE_MAX_PEERS,
   DEFAULT_SSH_PORT,
   validateRemoteMachineAlias,
+  type PeerPoolCapacityBreakdown,
   type ProvisionRemoteHubConfigResult,
   type RedactedRemoteMachineRecord,
   type RemoteMachineBackend,
@@ -96,6 +97,7 @@ export interface MachineRexPeerInspectView {
 
 export interface ComsMachinesOverlayDeps {
   listMachines: () => RemoteMachineView[] | Promise<RemoteMachineView[]>;
+  getPoolCapacity?: () => PeerPoolCapacityBreakdown | null | Promise<PeerPoolCapacityBreakdown | null>;
   addMachine: (input: AddRemoteMachineInput) => Promise<AddMachineOutcome>;
   syncMachine?: (alias: string) => Promise<SyncMachineOutcome>;
   syncMachineImage?: (alias: string) => Promise<SyncRemotePodmanImageResult>;
@@ -113,14 +115,26 @@ export interface ComsMachinesOverlayDeps {
 
 type MachineRow = RemoteMachineView & { id: string };
 
+function formatPoolCapLimit(max: number): string {
+  return max === 0 ? "∞" : String(max);
+}
+
+export function formatPoolCapacitySummaryLine(pool: PeerPoolCapacityBreakdown): string {
+  return `Peer pool: ${pool.total.active}/${formatPoolCapLimit(pool.total.max)} active (local ${pool.local.active}/${formatPoolCapLimit(pool.local.max)}, remote ${pool.remote.active}/${pool.remote.max}) · preference: ${pool.placementPreference}`;
+}
+
 /** Plain-text formatter for non-interactive / headless `/coms-machines` invocations. */
 export function formatComsMachinesPlainText(
   machines: readonly RemoteMachineView[],
   hubToken?: string,
   hubWsUrl?: string | null,
   podmanTargetImage?: string | null,
+  poolCapacity?: PeerPoolCapacityBreakdown | null,
 ): string {
   const tokenLines: string[] = [];
+  if (poolCapacity) {
+    tokenLines.push(formatPoolCapacitySummaryLine(poolCapacity));
+  }
   if (podmanTargetImage) {
     tokenLines.push(`Target Podman image: ${podmanTargetImage}`);
   }
@@ -447,13 +461,14 @@ export async function openComsMachinesOverlay(
 ): Promise<void> {
   const openOverlay = deps.openOverlay ?? openListDetailOverlay;
   if (!hasInteractiveTui(ctx)) {
-    const [machines, hubToken, hubWsUrl, podmanTargetImage] = await Promise.all([
+    const [machines, hubToken, hubWsUrl, podmanTargetImage, poolCapacity] = await Promise.all([
       deps.listMachines(),
       deps.getHubToken ? deps.getHubToken() : Promise.resolve(""),
       deps.getHubWsUrl ? deps.getHubWsUrl() : Promise.resolve(null),
       deps.getPodmanTargetImage ? deps.getPodmanTargetImage() : Promise.resolve(null),
+      deps.getPoolCapacity ? deps.getPoolCapacity() : Promise.resolve(null),
     ]);
-    try { ctx.ui?.notify?.(formatComsMachinesPlainText(machines, hubToken, hubWsUrl, podmanTargetImage), "info"); } catch {}
+    try { ctx.ui?.notify?.(formatComsMachinesPlainText(machines, hubToken, hubWsUrl, podmanTargetImage, poolCapacity), "info"); } catch {}
     return;
   }
 
@@ -474,10 +489,11 @@ export async function openComsMachinesOverlay(
     | { kind: "inspect"; machine: MachineRow };
 
   for (;;) {
-    const [currentMachines, hubToken, hubWsUrl] = await Promise.all([
+    const [currentMachines, hubToken, hubWsUrl, poolCapacity] = await Promise.all([
       deps.listMachines(),
       deps.getHubToken ? deps.getHubToken() : Promise.resolve(""),
       deps.getHubWsUrl ? deps.getHubWsUrl() : Promise.resolve(null),
+      deps.getPoolCapacity ? deps.getPoolCapacity() : Promise.resolve(null),
     ]);
     const rows: MachineRow[] = currentMachines.map((m) => ({ ...m, id: m.alias }));
     let action: PendingAction | null = null;
@@ -500,6 +516,9 @@ export async function openComsMachinesOverlay(
         countLabel: (items) => `${items.length} machine${items.length === 1 ? "" : "s"}`,
         borderTitle: (items) => {
           const enabled = items.filter((m) => m.enabled).length;
+          if (poolCapacity) {
+            return `remote machines (rex) · ${enabled}/${items.length} enabled · pool ${poolCapacity.total.active}/${formatPoolCapLimit(poolCapacity.total.max)} (local ${poolCapacity.local.active}/${formatPoolCapLimit(poolCapacity.local.max)}, remote ${poolCapacity.remote.active}/${poolCapacity.remote.max}) · pref: ${poolCapacity.placementPreference}`;
+          }
           const activePeers = items.reduce((sum, m) => sum + m.activePeers, 0);
           return `remote machines (rex) · ${enabled}/${items.length} enabled · ${activePeers} active peer${activePeers === 1 ? "" : "s"}`;
         },
