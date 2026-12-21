@@ -4226,6 +4226,8 @@ Do not respond to this message.`;
 		const widgetMode = getWidgetMode("coms", widgetCwd);
 		// Advertise only the binding accepted at registration (never an unbound settings edit).
 		const shortcutHint = getRegisteredWidgetShortcut("widget_coms_shortcut");
+		const remoteCount = rows.filter((r) => r.remote === true).length;
+		const localCount = rows.length - remoteCount;
 		if (widgetMode === "collapsed") {
 			const busyCount = rows.filter((r) => !r.stale && isPeerBusy(r)).length;
 			return [
@@ -4235,6 +4237,8 @@ Do not respond to this message.`;
 					pendingCount: getPendingInboundCount(),
 					shortcutHint,
 					peerCount: rows.length,
+					localCount,
+					remoteCount,
 					busyCount,
 					theme,
 					colorizeName: hexFg,
@@ -4253,6 +4257,8 @@ Do not respond to this message.`;
 			pendingCount: getPendingInboundCount(),
 			shortcutHint,
 			peerCount: rows.length,
+			localCount,
+			remoteCount,
 			theme,
 			colorizeName: hexFg,
 		});
