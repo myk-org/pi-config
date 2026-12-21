@@ -1839,6 +1839,7 @@ export function createComsPeerRuntime(
 	let wsHubClientChangedUnsubs: Array<() => void> = [];
 	let rebindSharedWsHubClient: ((nextClient: WsHubClient | null) => void) | null = null;
 	let wsHubRebindRegisterPromise: Promise<void> | null = null;
+	let wsHubRebindGeneration = 0;
 	let outboxFlushInFlight: Promise<void> | null = null;
 	const deliveredOutboxMsgIds = new Set<string>();
 	const receivedReplyMsgIds = new Set<string>();
@@ -4026,7 +4027,7 @@ export function createComsPeerRuntime(
 		const sharedHubClient = !explicitWsOverride
 			? await waitForPublishedWsHubClient(startWsBridgeKey, 12_000, ctx)
 			: null;
-		let comsSessionId =
+		const comsSessionId =
 			sharedHubClient?.getSessionId() ||
 			(startOptions?.sessionId ?? options.sessionId ?? (globalThis as any).__piConfigSessionId) ||
 			ulid();
@@ -4074,7 +4075,7 @@ export function createComsPeerRuntime(
 		let onWsHubPeerEventReady: ((event: string, payload: any) => void) | null = null;
 		let pendingWsHubTaskEvents: Array<{ event: string; payload: any; sessionId?: string }> = [];
 		let onWsHubTaskEventReady: ((event: string, payload: any, sessionId?: string) => void) | null = null;
-		let onWsHubReboundRefresh: (() => void) | null = null;
+		let onWsHubReboundRefresh: ((targetClient: WsHubClient, rebindGen: number) => void) | null = null;
 
 		let candidateHubClient: WsHubClient | null = null;
 		let ownedHubClient = false;
@@ -4124,7 +4125,7 @@ export function createComsPeerRuntime(
 
 		if (candidateHubClient) {
 			const client = candidateHubClient;
-			let hubEndpoint = `${WS_HUB_ENDPOINT_PREFIX}${comsSessionId}`;
+			const hubEndpoint = `${WS_HUB_ENDPOINT_PREFIX}${comsSessionId}`;
 			let localWelcomeOff: (() => void) | null = null;
 
 			// Wire incoming COMS RPC handlers + event listeners onto a WsHubClient (reused on shared-client rebind)
@@ -4404,6 +4405,7 @@ export function createComsPeerRuntime(
 				if (shuttingDown || wsHubClient !== targetClient || sessionGeneration !== startGen) {
 					return Promise.resolve();
 				}
+				const regRebindGen = wsHubRebindGeneration;
 				targetClient.addCapabilities(["coms"]);
 				const busyNow = processingInbound || isAgentBusy(currentCtx);
 				const currentName = identity?.name ?? name;
@@ -4423,10 +4425,17 @@ export function createComsPeerRuntime(
 				});
 				return rpcOp
 					.then(() => {
-						if (shuttingDown || wsHubClient !== targetClient || sessionGeneration !== startGen) return;
+						if (
+							shuttingDown ||
+							wsHubClient !== targetClient ||
+							sessionGeneration !== startGen ||
+							wsHubRebindGeneration !== regRebindGen
+						) {
+							return;
+						}
 						writeLiveRegistry();
 						maybeRefreshWidget();
-						onWsHubReboundRefresh?.();
+						onWsHubReboundRefresh?.(targetClient, regRebindGen);
 						return flushOutboxIfConnected();
 					})
 					.catch((err) => {
@@ -4437,8 +4446,19 @@ export function createComsPeerRuntime(
 			const rebindSharedClient = (nextClient: WsHubClient | null): void => {
 				if (shuttingDown || wsHubClientOwned || !wsHubActive || sessionGeneration !== startGen) return;
 				if (nextClient === wsHubClient) return;
+				if (nextClient) {
+					const nextSid = nextClient.getSessionId()?.trim();
+					if (nextSid && nextSid !== comsSessionId) {
+						log.debug("coms_ws_hub_rebind_ignored_session_mismatch", {
+							expectedSessionId: comsSessionId,
+							receivedSessionId: nextSid,
+						});
+						return;
+					}
+				}
 				const previousClient = wsHubClient;
 				detachCurrentWsHubClientHandlers();
+				wsHubRebindGeneration++;
 				wsHubRebindRegisterPromise = null;
 				wsHubClient = nextClient;
 				if (!nextClient) {
@@ -4448,15 +4468,6 @@ export function createComsPeerRuntime(
 						hadPrevious: Boolean(previousClient),
 					});
 					return;
-				}
-				const nextSid = nextClient.getSessionId()?.trim();
-				if (nextSid && nextSid !== comsSessionId) {
-					comsSessionId = nextSid;
-					hubEndpoint = `${WS_HUB_ENDPOINT_PREFIX}${nextSid}`;
-					if (identity) {
-						identity.coms_session_id = nextSid;
-						identity.endpoint = hubEndpoint;
-					}
 				}
 				const attached = attachWsHubHandlers(nextClient);
 				wsHubRpcUnsubs = attached.rpcUnsubs;
@@ -4558,14 +4569,14 @@ export function createComsPeerRuntime(
 					}
 					const onClientEvent = (data: unknown) => {
 						if (!data || typeof data !== "object") return;
-						const payload = data as { client?: WsHubClient | null; sessionKey?: string };
-						if (
-							typeof payload.sessionKey === "string" &&
-							payload.sessionKey &&
-							startWsBridgeKey !== DEFAULT_BRIDGE_SESSION_KEY &&
-							payload.sessionKey !== DEFAULT_BRIDGE_SESSION_KEY &&
-							payload.sessionKey !== startWsBridgeKey
-						) {
+						const payload = data as { client?: WsHubClient | null; sessionKey?: string; sessionId?: string };
+						const eventKey =
+							typeof payload.sessionKey === "string" && payload.sessionKey.trim()
+								? payload.sessionKey.trim()
+								: typeof payload.sessionId === "string" && payload.sessionId.trim()
+									? payload.sessionId.trim()
+									: "";
+						if (!eventKey || !subscribedKeys.has(eventKey)) {
 							return;
 						}
 						rebindSharedClient(payload.client ?? null);
@@ -4870,9 +4881,17 @@ Do not respond to this message.`;
 		for (const queuedTaskEv of pendingWsHubTaskEvents.splice(0)) {
 			handleWsHubTaskEvent(queuedTaskEv.event, queuedTaskEv.payload, queuedTaskEv.sessionId);
 		}
-		onWsHubReboundRefresh = () => {
+		onWsHubReboundRefresh = (targetClient: WsHubClient, rebindGen: number) => {
 			void listWsHubPeers(identity?.project ?? project).then((peers) => {
-				if (shuttingDown || sessionGeneration !== startGen || !identity) return;
+				if (
+					shuttingDown ||
+					sessionGeneration !== startGen ||
+					!identity ||
+					wsHubClient !== targetClient ||
+					wsHubRebindGeneration !== rebindGen
+				) {
+					return;
+				}
 				for (const entry of peers) {
 					if (entry.coms_session_id === identity.coms_session_id) continue;
 					if (entry.explicit) continue;

@@ -784,7 +784,13 @@ export function publishWsHubClient(
   } catch {
     initialClient = null;
   }
-  if (hadPrevious || initialClient !== null) {
+  const initialClientSid = initialClient?.getSessionId?.()?.trim();
+  const initialMatchesKey =
+    initialClient === null ||
+    key === DEFAULT_BRIDGE_SESSION_KEY ||
+    !initialClientSid ||
+    initialClientSid === key;
+  if ((hadPrevious || initialClient !== null) && initialMatchesKey) {
     notifyWsHubClientChanged(initialClient, key);
   }
   return () => {

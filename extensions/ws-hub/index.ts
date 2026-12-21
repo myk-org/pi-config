@@ -369,6 +369,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
 
   let client: WsHubClient | null = null;
   let activeSessionId: string | null = null;
+  let fallbackSessionId: string | null = null;
   let lastCtx: any = null;
   let lastHealth: PiWsHealthInfo | null = null;
   let disposed = false;
@@ -635,6 +636,14 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
   function syncWsHubBridge(ctx?: any): void {
     const nextKey = ctx ? resolveBridgeSessionKey(ctx) : bridgeSessionKey;
     if (unregisterBridgeClient && nextKey === bridgeSessionKey) return;
+    if (
+      client &&
+      nextKey !== DEFAULT_BRIDGE_SESSION_KEY &&
+      activeSessionId &&
+      activeSessionId !== nextKey
+    ) {
+      disconnectClient();
+    }
     unregisterBridgeClient?.();
     bridgeSessionKey = nextKey;
     unregisterBridgeClient = publishWsHubClient(
@@ -862,7 +871,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     const sessionId =
       (typeof ctx?.sessionManager?.getSessionId === "function" ? ctx.sessionManager.getSessionId() : null) ||
       process.env.PI_SESSION_ID ||
-      crypto.randomUUID();
+      (fallbackSessionId ??= crypto.randomUUID());
     activeSessionId = sessionId;
     const probeHost = probeHostOverride || resolveConfiguredHostOverride() || resolveLocalProbeHost(bind);
     const url = wsUrlOverride || `ws://${formatHostForUrl(probeHost)}:${port}/ws/peer`;
@@ -956,7 +965,11 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
         sessionId,
         client: connectedClient,
       });
-      pi.events?.emit("ws-hub:client-ready", { client: connectedClient, sessionId });
+      pi.events?.emit("ws-hub:client-ready", {
+        sessionKey: bridgeSessionKey,
+        client: connectedClient,
+        sessionId,
+      });
     } catch {}
   }
 
@@ -1237,9 +1250,12 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     pendingSupervisedReload = false;
     clearRespawnTimer();
     clearReloadDispatchTimer();
+    const reason = (event as any)?.reason ?? "startup";
+    if (reason === "new") {
+      fallbackSessionId = null;
+    }
     lastCtx = ctx;
     syncWsHubBridge(ctx);
-    const reason = (event as any)?.reason ?? "startup";
     const isInteractive = Boolean(ctx?.hasUI) && !isHeadlessChildSession();
     await ensureConnectedSingleFlight(ctx);
     const health = lastHealth;
@@ -1312,6 +1328,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     clearReloadDispatchTimer();
     inFlightConnect = null;
     lastHealth = null;
+    fallbackSessionId = null;
     unsubSettings();
     unsubRemoteMachinesSettings();
     unregisterBridgeClient?.();

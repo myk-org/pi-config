@@ -75,6 +75,7 @@ import {
   type TokenUsage,
 } from "../shared/session-usage.js";
 import {
+  DEFAULT_BRIDGE_SESSION_KEY,
   hasPublishedWsHubClientProvider,
   markHumanRelayedImagePrompt,
   markHumanRelayedPrompt,
@@ -3284,7 +3285,18 @@ export function registerPidash(
   // Re-attach immediately if ws-hub publishes or replaces its shared client (e.g. /pi-ws restart).
   const rawUnsubWsClientReady = pi.events.on("ws-hub:client-ready", (data: unknown) => {
     if (client.shuttingDown) return;
-    const payload = data as { client?: WsHubClient | null } | undefined;
+    const payload = data as { client?: WsHubClient | null; sessionKey?: string } | undefined;
+    const ctx = client.lastCtx ?? execCtx;
+    const bridgeKey = ctx ? resolveBridgeSessionKey(ctx) : DEFAULT_BRIDGE_SESSION_KEY;
+    if (
+      typeof payload?.sessionKey === "string" &&
+      payload.sessionKey &&
+      bridgeKey !== DEFAULT_BRIDGE_SESSION_KEY &&
+      payload.sessionKey !== DEFAULT_BRIDGE_SESSION_KEY &&
+      payload.sessionKey !== bridgeKey
+    ) {
+      return;
+    }
     const nextClient = payload?.client ?? null;
     if (client.connected) {
       if (!attachedSharedHubClient || !nextClient || attachedSharedHubClient === nextClient) {
@@ -3295,7 +3307,6 @@ export function registerPidash(
     } else if (attachedSharedHubClient && nextClient && attachedSharedHubClient !== nextClient) {
       attachedSharedHubClient = null;
     }
-    const ctx = client.lastCtx ?? execCtx;
     if (ctx && isLiveExtensionCtx(ctx) && isPidashEnabled(ctx) && canConnectCtx(ctx)) {
       void client.connect(ctx);
     }
