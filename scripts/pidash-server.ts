@@ -38,6 +38,7 @@ import {
 import { createWsHubClient, resolveWsHubConnection, type WsHubClient } from "../extensions/shared/ws-hub-client.ts";
 import {
   DEFAULT_PI_WS_PORT,
+  WS_HUB_MACHINES_CHANGED_EVENT,
   WS_HUB_MACHINES_REX_STATUS_UPDATED_EVENT,
   type WsHubEventMessage,
 } from "../extensions/shared/ws-hub-protocol.ts";
@@ -55,6 +56,7 @@ import {
   classifyBrowserBroadcastAccess,
   createSessionViewState,
   handlePidashBrowserMessage,
+  isClientAuthorizedForListenAddress,
   isLoopbackAddress,
   handlePidashBrowserSessionReload,
   sanitizeSessionForRemoteViewer,
@@ -593,7 +595,15 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     });
   }
 
-  const ALLOWED_MACHINES_ACTIONS = new Set(["rex_status", "peer_logs", "attach", "probe", "sync_rex"]);
+  const ALLOWED_MACHINES_ACTIONS = new Set([
+    "rex_status",
+    "peer_logs",
+    "attach",
+    "probe",
+    "sync_rex",
+    "update",
+    "machines_update",
+  ]);
   const rexStatusCache: {
     local?: { ok: boolean; version: string | null };
     machines: Record<string, RemoteMachineRexStatus>;
@@ -665,31 +675,77 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
       sendReply({ ok: false, error: `Unsupported machines action: ${action}` });
       return;
     }
-    if (!isLoopbackAddress(remoteAddress)) {
-      serverLog.warn("machines_action_rejected_non_loopback", { action, remoteAddress: remoteAddress ?? "unknown" });
-      sendReply({ ok: false, error: "Remote machine actions are restricted to local loopback browsers." });
+    if (!isClientAuthorizedForListenAddress(remoteAddress, listenAddress)) {
+      serverLog.warn("machines_action_rejected_unauthorized_client", {
+        action,
+        remoteAddress: remoteAddress ?? "unknown",
+        listenAddress,
+      });
+      sendReply({ ok: false, error: "Remote machine actions are restricted to authorized clients for this pidash_bind." });
       return;
     }
     if (!hubClient.isConnected()) {
       sendReply({ ok: false, error: "pi-ws-server hub is not connected." });
       return;
     }
-    const rpcTimeoutMs = action === "sync_rex" ? DEFAULT_REX_SYNC_RPC_TIMEOUT_MS : 25_000;
+    const rpcMethod = action === "machines_update" ? "update" : action;
+    let rpcParams: Record<string, unknown> = params;
+    if (rpcMethod === "update") {
+      const { _settingsAuth: _stripped, ...cleanParams } = params;
+      const uiAuth = browserUiAuthMap.get(ws);
+      const relayAuth = authorizePidashServerBrowserRelay({
+        hasValidOrigin: uiAuth?.hasValidOrigin === true,
+        hasValidUiSession: uiAuth?.hasValidUiSession === true,
+        source: "pidash-server-machines-update",
+      });
+      if (!relayAuth.ok) {
+        serverLog.warn("pidash_browser_machines_update_forbidden", {
+          action,
+          hasValidOrigin: uiAuth?.hasValidOrigin === true,
+          hasValidUiSession: uiAuth?.hasValidUiSession === true,
+        });
+        sendReply({ ok: false, error: relayAuth.error });
+        return;
+      }
+      const aliasCheck = validateRemoteMachineAlias(cleanParams.alias);
+      if (!aliasCheck.ok) {
+        sendReply({ ok: false, error: aliasCheck.error });
+        return;
+      }
+      let settingsAuth: string;
+      try {
+        settingsAuth = mintSettingsRpcAuth(relayAuth.proof, {
+          action: "machines.update",
+          binding: buildSettingsRpcTargetBinding("machines", "global", aliasCheck.value),
+          secret: opts.settingsAuthSecret,
+        });
+      } catch (err: any) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        serverLog.warn("pidash_browser_machines_update_auth_mint_failed", {
+          alias: aliasCheck.value,
+          error: errMsg,
+        });
+        sendReply({ ok: false, error: "Failed to authorize remote machine update" });
+        return;
+      }
+      rpcParams = { ...cleanParams, alias: aliasCheck.value, _settingsAuth: settingsAuth };
+    }
+    const rpcTimeoutMs = rpcMethod === "sync_rex" ? DEFAULT_REX_SYNC_RPC_TIMEOUT_MS : 25_000;
     void hubClient
-      .rpc("machines", action, params, { timeoutMs: rpcTimeoutMs })
+      .rpc("machines", rpcMethod, rpcParams, { timeoutMs: rpcTimeoutMs })
       .then((data: any) => {
-        if (action === "rex_status") {
+        if (rpcMethod === "rex_status") {
           if (data?.local && typeof data.local.ok === "boolean") {
             rexStatusCache.local = { ok: data.local.ok, version: data.local.version ?? null };
           }
           if (data?.machine && typeof params.alias === "string") {
             rexStatusCache.machines[params.alias] = data.machine as RemoteMachineRexStatus;
           }
-        } else if (action === "sync_rex" && typeof params.alias === "string" && data?.rexStatus) {
+        } else if (rpcMethod === "sync_rex" && typeof params.alias === "string" && data?.rexStatus) {
           rexStatusCache.machines[params.alias] = data.rexStatus as RemoteMachineRexStatus;
-        } else if (action === "probe" && typeof params.alias === "string" && data?.rexStatus) {
+        } else if (rpcMethod === "probe" && typeof params.alias === "string" && data?.rexStatus) {
           rexStatusCache.machines[params.alias] = data.rexStatus as RemoteMachineRexStatus;
-        } else if (action === "peer_logs" && typeof params.alias === "string" && typeof params.blockId === "string") {
+        } else if (rpcMethod === "peer_logs" && typeof params.alias === "string" && typeof params.blockId === "string") {
           rexPeerLogsCache[`${params.alias}::${params.blockId}`] = {
             scrollbackTail: data?.capture?.ok ? String(data.capture.text ?? "") : null,
             exitStatus: data?.process?.ok
@@ -721,6 +777,10 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     }
     if (parsed?.type === "machines-action") {
       handleBrowserMachinesAction(ws, parsed);
+      return;
+    }
+    if (parsed?.type === "machines_update") {
+      handleBrowserMachinesAction(ws, { ...parsed, action: "machines_update" });
       return;
     }
     if (parsed?.type === "pidash-command" && parsed?.command === "settings-set") {
@@ -1502,13 +1562,32 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
   }
 
   function handleRuntimeEvent(ev: WsHubEventMessage): void {
+    if (ev.domain === "machines" && ev.event === WS_HUB_MACHINES_CHANGED_EVENT) {
+      const payload = ev.payload as any;
+      const alias = typeof payload?.alias === "string" ? payload.alias.trim() : "";
+      const nextAlias = typeof payload?.nextAlias === "string" ? payload.nextAlias.trim() : alias;
+      if (alias && alias !== nextAlias) {
+        delete rexStatusCache.machines[alias];
+      }
+      sendToMatchingBrowsers(
+        (browser) => isClientAuthorizedForListenAddress(browserRemoteAddrMap.get(browser), listenAddress),
+        {
+          type: "machines-changed",
+          action: typeof payload?.action === "string" ? payload.action : "update",
+          alias,
+          nextAlias,
+          ...(payload?.poolCapacity ? { poolCapacity: payload.poolCapacity } : {}),
+        },
+      );
+      return;
+    }
     if (ev.domain === "machines" && ev.event === WS_HUB_MACHINES_REX_STATUS_UPDATED_EVENT) {
       const payload = ev.payload as any;
       const alias = typeof payload?.alias === "string" ? payload.alias.trim() : "";
       if (alias && payload?.rexStatus && typeof payload.rexStatus === "object") {
         rexStatusCache.machines[alias] = payload.rexStatus as RemoteMachineRexStatus;
         sendToMatchingBrowsers(
-          (browser) => isLoopbackAddress(browserRemoteAddrMap.get(browser)),
+          (browser) => isClientAuthorizedForListenAddress(browserRemoteAddrMap.get(browser), listenAddress),
           {
             type: "machines-rex-updated",
             alias,

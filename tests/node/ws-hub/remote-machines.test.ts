@@ -48,15 +48,21 @@ import {
 } from "../../../extensions/orchestrator/project-settings.ts";
 import {
   buildSettingsRpcSessionBinding,
+  buildSettingsRpcTargetBinding,
   mintSettingsRpcAuth,
 } from "../../../extensions/orchestrator/settings-authority.ts";
-import { testMutateSetting as updateSetting, testTuiSettingsProof } from "../helpers/settings-auth.js";
+import {
+  testMutateSetting as updateSetting,
+  testPidashBrowserProof,
+  testTuiSettingsProof,
+} from "../helpers/settings-auth.js";
 import { createDaemonClient, spawnDaemon } from "../../../extensions/shared/daemon-manager.ts";
 import { createLogger } from "../../../extensions/shared/logger.ts";
 import { createWsHubClient, type WsHubClient } from "../../../extensions/shared/ws-hub-client.ts";
 import { registerWsHub } from "../../../extensions/ws-hub/index.ts";
 import { formatComsListResponse } from "../../../extensions/pidash/discord-commands.ts";
 import { createPidashApiRouter, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
+import { startPidashServer, type PidashServerHandle } from "../../../scripts/pidash-server.ts";
 import { startPidiffServer, type PidiffServerHandle } from "../../../scripts/pidiff-server.ts";
 import {
   startPiWsServer,
@@ -2933,5 +2939,447 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
     assert.ok(localSession);
     assert.equal(localSession!.remote, undefined);
     assert.equal(localSession!.machine, undefined);
+  });
+});
+
+describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
+  const pidashHandles: PidashServerHandle[] = [];
+
+  afterEach(async () => {
+    while (pidashHandles.length > 0) {
+      await pidashHandles.pop()!.stop();
+    }
+  });
+
+  function setupUpdateHandler(initialMachines: RemoteMachineRecord[]) {
+    const state = { list: initialMachines.map((m) => ({ ...m })) };
+    const provisioned: Array<{ alias: string; host: string; port: number; user: string; identityFile?: string; token: string }> = [];
+    const broadcasts: Array<{ domain: string; event: string; payload: any }> = [];
+    const disconnected: Array<{ alias: string; reason?: string }> = [];
+    const revoked: string[] = [];
+    const secret = "machines-update-test-secret"; // pragma: allowlist secret — test fixture
+
+    const activeSessions: Array<{
+      sessionId: string;
+      remote?: boolean;
+      machine?: string;
+      supervised?: boolean;
+      subagentChild?: boolean;
+    }> = [
+      { sessionId: "tui-edit-session", remote: false, supervised: false },
+    ];
+
+    const fakeSessionsHandler = {
+      getSessions: () => activeSessions,
+      getSession: (sid: string) => activeSessions.find((s) => s.sessionId === sid) ?? null,
+    } as any;
+
+    const handler = createMachinesHandler({
+      isEnabled: () => true,
+      loadMachines: () => state.list,
+      saveMachines: (next) => {
+        state.list = next;
+        return { ok: true };
+      },
+      sessionsHandler: fakeSessionsHandler,
+      settingsAuthSecret: secret,
+      getHubBind: () => "10.0.0.1",
+      getHubPort: () => 19192,
+      ensureHubToken: () => "pihub_test_static_token",
+      loadHubToken: () => "pihub_test_static_token",
+      provisionMachineFn: async (m, hubWsUrl, token) => {
+        provisioned.push({
+          alias: m.alias,
+          host: m.host,
+          port: m.port,
+          user: m.user,
+          identityFile: m.identityFile,
+          token,
+        });
+        return {
+          ok: true,
+          remoteSettingsPath: `/home/${m.user}/.pi/pi-config-settings.json`,
+          hubWsUrl,
+        };
+      },
+      disconnectPeersByMachine: (alias, reason) => {
+        disconnected.push({ alias, reason });
+        return 1;
+      },
+      revokeTokensByMachine: (alias) => {
+        revoked.push(alias);
+        return 2;
+      },
+    });
+
+    const tuiCtx = {
+      callerRole: "peer" as const,
+      callerSessionId: "tui-edit-session",
+      remoteCaller: false,
+      isLoopback: true,
+      broadcastEvent: (ev: any) => {
+        broadcasts.push({ domain: ev.domain, event: ev.event, payload: ev.payload });
+      },
+      callPeerRpc: async () => { throw new Error("unused"); },
+      forwardToPeer: async () => { throw new Error("unused"); },
+    };
+
+    const clientCtx = {
+      callerRole: "client" as const,
+      remoteCaller: false,
+      isLoopback: true,
+      broadcastEvent: (ev: any) => {
+        broadcasts.push({ domain: ev.domain, event: ev.event, payload: ev.payload });
+      },
+      callPeerRpc: async () => { throw new Error("unused"); },
+      forwardToPeer: async () => { throw new Error("unused"); },
+    };
+
+    return { handler, state, secret, activeSessions, provisioned, broadcasts, disconnected, revoked, tuiCtx, clientCtx };
+  }
+
+  it("rejects unauthorized /ws/peer, /ws/client, and wrong-alias proofs fail-closed", async () => {
+    const rec = makeMachine({ alias: "gpu-box", maxPeers: 4 });
+    const { handler, state, secret, tuiCtx, clientCtx } = setupUpdateHandler([rec.machine]);
+
+    // Missing proof on TUI peer
+    await assert.rejects(
+      async () =>
+        await handler.onRpc!(tuiCtx, {
+          type: "rpc.request",
+          msgId: "upd-no-auth-peer",
+          domain: "machines",
+          method: "machines.update",
+          params: { alias: "gpu-box", maxPeers: 8 },
+        }),
+      (err: any) => err?.code === "forbidden",
+    );
+
+    // Missing proof on client socket
+    await assert.rejects(
+      async () =>
+        await handler.onRpc!(clientCtx, {
+          type: "rpc.request",
+          msgId: "upd-no-auth-client",
+          domain: "machines",
+          method: "machines.update",
+          params: { alias: "gpu-box", maxPeers: 8 },
+        }),
+      (err: any) => err?.code === "forbidden",
+    );
+
+    // Wrong target alias binding on client proof
+    const wrongAliasProof = mintSettingsRpcAuth(testPidashBrowserProof(), {
+      action: "machines.update",
+      binding: buildSettingsRpcTargetBinding("machines", "global", "other-box"),
+      secret,
+    });
+    await assert.rejects(
+      async () =>
+        await handler.onRpc!(clientCtx, {
+          type: "rpc.request",
+          msgId: "upd-wrong-alias",
+          domain: "machines",
+          method: "machines.update",
+          params: { alias: "gpu-box", maxPeers: 8, _settingsAuth: wrongAliasProof },
+        }),
+      (err: any) => err?.code === "forbidden",
+    );
+
+    assert.equal(state.list[0]?.maxPeers, 4);
+  });
+
+  it("updates fields preserving tokenHash & createdAt, emits machines.changed + refreshed poolCapacity, and only re-syncs on connection changes", async () => {
+    const rec = makeMachine({ alias: "gpu-box", host: "100.64.0.10", port: 22, user: "dev", maxPeers: 4 });
+    const originalTokenHash = rec.machine.tokenHash;
+    const originalCreatedAt = rec.machine.createdAt;
+    const { handler, state, secret, provisioned, broadcasts, disconnected, revoked, tuiCtx, clientCtx } =
+      setupUpdateHandler([rec.machine]);
+
+    // 1. Update maxPeers via TUI -> preserves token/createdAt, refreshes poolCapacity, does NOT run Rex sync
+    const res1: any = await handler.onRpc!(tuiCtx, {
+      type: "rpc.request",
+      msgId: "upd-cap-1",
+      domain: "machines",
+      method: "machines.update",
+      params: {
+        alias: "gpu-box",
+        maxPeers: 12,
+        _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+          action: "machines.update",
+          binding: buildSettingsRpcSessionBinding("tui-edit-session"),
+          secret,
+        }),
+      },
+    });
+    assert.equal(res1.ok, true);
+    assert.equal(res1.machine.maxPeers, 12);
+    assert.equal(res1.sync?.attempted, false);
+    assert.equal(res1.poolCapacity?.remote?.max, 12);
+    assert.equal(state.list[0]?.tokenHash, originalTokenHash);
+    assert.equal(state.list[0]?.createdAt, originalCreatedAt);
+    assert.equal(provisioned.length, 0);
+    assert.equal(broadcasts.length, 1);
+    assert.equal(broadcasts[0]?.event, "machines.changed");
+    assert.equal(broadcasts[0]?.payload?.poolCapacity?.remote?.max, 12);
+
+    // 2. Update host + port + user + identityFile via authorized PiDash client -> triggers Rex re-sync while preserving tokenHash
+    const res2: any = await handler.onRpc!(clientCtx, {
+      type: "rpc.request",
+      msgId: "upd-conn-2",
+      domain: "machines",
+      method: "machines.update",
+      params: {
+        alias: "gpu-box",
+        host: "100.64.0.99",
+        port: 2222,
+        user: "ops",
+        identityFile: "/home/ops/.ssh/id_ed25519",
+        _settingsAuth: mintSettingsRpcAuth(testPidashBrowserProof(), {
+          action: "machines.update",
+          binding: buildSettingsRpcTargetBinding("machines", "global", "gpu-box"),
+          secret,
+        }),
+      },
+    });
+    assert.equal(res2.ok, true);
+    assert.equal(res2.machine.host, "100.64.0.99");
+    assert.equal(res2.machine.port, 2222);
+    assert.equal(res2.machine.user, "ops");
+    assert.equal(res2.sync?.attempted, true);
+    assert.equal(res2.sync?.ok, true);
+    assert.equal(state.list[0]?.tokenHash, originalTokenHash);
+    assert.equal(state.list[0]?.createdAt, originalCreatedAt);
+    assert.equal(provisioned.length, 1);
+    assert.deepEqual(provisioned[0], {
+      alias: "gpu-box",
+      host: "100.64.0.99",
+      port: 2222,
+      user: "ops",
+      identityFile: "/home/ops/.ssh/id_ed25519",
+      token: "pihub_test_static_token",
+    });
+
+    // 3. Disabling via enabled: false revokes tokens, disconnects active peers, and drops remote pool capacity to 0
+    const res3: any = await handler.onRpc!(tuiCtx, {
+      type: "rpc.request",
+      msgId: "upd-disable-3",
+      domain: "machines",
+      method: "machines.update",
+      params: {
+        alias: "gpu-box",
+        enabled: false,
+        _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+          action: "machines.update",
+          binding: buildSettingsRpcSessionBinding("tui-edit-session"),
+          secret,
+        }),
+      },
+    });
+    assert.equal(res3.ok, true);
+    assert.equal(res3.machine.enabled, false);
+    assert.equal(res3.poolCapacity?.remote?.max, 0);
+    assert.equal(res3.revokedTokens, 2);
+    assert.equal(res3.disconnectedPeers, 1);
+    assert.deepEqual(revoked, ["gpu-box"]);
+    assert.equal(disconnected[0]?.alias, "gpu-box");
+  });
+
+  it("enforces Podman-only fail-closed and rejects duplicate nextAlias & active-peer rename", async () => {
+    const recA = makeMachine({ alias: "box-a", maxPeers: 4 });
+    const recB = makeMachine({ alias: "box-b", host: "100.64.0.11", maxPeers: 4 });
+    const { handler, state, secret, activeSessions, tuiCtx } = setupUpdateHandler([recA.machine, recB.machine]);
+
+    // Non-Podman backend rejected fail-closed
+    await assert.rejects(
+      async () =>
+        await handler.onRpc!(tuiCtx, {
+          type: "rpc.request",
+          msgId: "upd-native",
+          domain: "machines",
+          method: "machines.update",
+          params: {
+            alias: "box-a",
+            backend: "native",
+            _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+              action: "machines.update",
+              binding: buildSettingsRpcSessionBinding("tui-edit-session"),
+              secret,
+            }),
+          },
+        }),
+      (err: any) => err?.code === "invalid_request" && /podman/i.test(String(err?.message)),
+    );
+
+    // Duplicate nextAlias collision rejected
+    await assert.rejects(
+      async () =>
+        await handler.onRpc!(tuiCtx, {
+          type: "rpc.request",
+          msgId: "upd-dup-alias",
+          domain: "machines",
+          method: "machines.update",
+          params: {
+            alias: "box-a",
+            nextAlias: "box-b",
+            _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+              action: "machines.update",
+              binding: buildSettingsRpcSessionBinding("tui-edit-session"),
+              secret,
+            }),
+          },
+        }),
+      (err: any) => err?.code === "conflict" && /already exists/i.test(String(err?.message)),
+    );
+
+    // Register an active remote peer on box-a -> rename must fail closed
+    activeSessions.push({
+      sessionId: "remote-active-1",
+      machine: "box-a",
+      remote: true,
+      supervised: true,
+    });
+
+    await assert.rejects(
+      async () =>
+        await handler.onRpc!(tuiCtx, {
+          type: "rpc.request",
+          msgId: "upd-active-rename",
+          domain: "machines",
+          method: "machines.update",
+          params: {
+            alias: "box-a",
+            nextAlias: "box-a-renamed",
+            _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+              action: "machines.update",
+              binding: buildSettingsRpcSessionBinding("tui-edit-session"),
+              secret,
+            }),
+          },
+        }),
+      (err: any) => err?.code === "conflict" && /active peer/i.test(String(err?.message)),
+    );
+
+    // Renaming box-b (0 active peers) succeeds
+    const renameRes: any = await handler.onRpc!(tuiCtx, {
+      type: "rpc.request",
+      msgId: "upd-idle-rename",
+      domain: "machines",
+      method: "machines.update",
+      params: {
+        alias: "box-b",
+        nextAlias: "box-b-new",
+        _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+          action: "machines.update",
+          binding: buildSettingsRpcSessionBinding("tui-edit-session"),
+          secret,
+        }),
+      },
+    });
+    assert.equal(renameRes.ok, true);
+    assert.equal(renameRes.machine.alias, "box-b-new");
+    assert.equal(state.list[1]?.alias, "box-b-new");
+  });
+
+  it("relays authenticated PiDash machines_update browser WS action to hub machines.update and rejects unauthenticated sockets", async () => {
+    const rec = makeMachine({ alias: "mediaserver", host: "192.168.10.44", maxPeers: 4 });
+    const state = { list: [{ ...rec.machine }] };
+    const secret = "machines-update-pidash-relay-secret"; // pragma: allowlist secret — test fixture
+
+    const server = await startServer({
+      settingsAuthSecret: secret,
+      machinesOptions: {
+        isEnabled: () => true,
+        loadMachines: () => state.list,
+        saveMachines: (next) => {
+          state.list = next;
+          return { ok: true };
+        },
+        ensureHubToken: () => "pihub_test_static_token",
+        loadHubToken: () => "pihub_test_static_token",
+      },
+    });
+    const clientToken = server.tokenStore.mint({ role: "client" }).token;
+
+    const pidash = await startPidashServer({
+      port: 0,
+      bind: "127.0.0.1",
+      piWsUrl: `ws://127.0.0.1:${server.port}/ws/client`,
+      piWsToken: clientToken,
+      enableDiscord: false,
+      registerSignalHandlers: false,
+      enableDebugLogFile: false,
+      settingsAuthSecret: secret,
+    });
+    pidashHandles.push(pidash);
+    await pidash.waitForHubReady(5_000);
+
+    // Fetch `/` to obtain the HttpOnly pidash_ui_session cookie
+    const indexRes = await fetch(`http://127.0.0.1:${pidash.port}/`);
+    const setCookie = indexRes.headers.get("set-cookie") ?? "";
+    const cookiePair = setCookie.split(";")[0] ?? "";
+    assert.match(cookiePair, /^pidash_ui_session=/);
+
+    // 1. Unauthenticated browser WS (no cookie) -> forbidden
+    const unauthWs = new WebSocket(`ws://127.0.0.1:${pidash.port}/ws/browser`, {
+      headers: { Origin: `http://127.0.0.1:${pidash.port}` },
+    });
+    await new Promise<void>((resolve, reject) => {
+      unauthWs.once("open", () => resolve());
+      unauthWs.once("error", reject);
+    });
+    const unauthReply = await new Promise<any>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("timeout")), 4_000);
+      unauthWs.on("message", (raw) => {
+        const msg = JSON.parse(String(raw));
+        if (msg.type === "machines-action-result" && msg.requestId === "req-unauth") {
+          clearTimeout(timer);
+          resolve(msg);
+        }
+      });
+      unauthWs.send(JSON.stringify({
+        type: "machines-action",
+        requestId: "req-unauth",
+        action: "machines_update",
+        params: { alias: "mediaserver", maxPeers: 10 },
+      }));
+    });
+    unauthWs.close();
+    assert.equal(unauthReply.ok, false);
+    assert.match(String(unauthReply.error ?? ""), /forbidden|session/i);
+    assert.equal(state.list[0]?.maxPeers, 4);
+
+    // 2. Authenticated browser WS (valid Origin + cookie) -> succeeds through hub machines.update
+    const authWs = new WebSocket(`ws://127.0.0.1:${pidash.port}/ws/browser`, {
+      headers: {
+        Origin: `http://127.0.0.1:${pidash.port}`,
+        Cookie: cookiePair,
+      },
+    });
+    await new Promise<void>((resolve, reject) => {
+      authWs.once("open", () => resolve());
+      authWs.once("error", reject);
+    });
+    const authReply = await new Promise<any>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("timeout")), 4_000);
+      authWs.on("message", (raw) => {
+        const msg = JSON.parse(String(raw));
+        if (msg.type === "machines-action-result" && msg.requestId === "req-auth") {
+          clearTimeout(timer);
+          resolve(msg);
+        }
+      });
+      authWs.send(JSON.stringify({
+        type: "machines-action",
+        requestId: "req-auth",
+        action: "machines_update",
+        params: { alias: "mediaserver", maxPeers: 9 },
+      }));
+    });
+    authWs.close();
+    assert.equal(authReply.ok, true);
+    assert.equal(authReply.data?.machine?.maxPeers, 9);
+    assert.equal(authReply.data?.poolCapacity?.remote?.max, 9);
+    assert.equal(state.list[0]?.maxPeers, 9);
   });
 });

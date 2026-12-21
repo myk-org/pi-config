@@ -338,4 +338,170 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
     });
     assert.ok(view.notices.some((n) => n.level === "error" && /dnf upgrade failed/.test(n.msg)));
   });
+
+  function setInputValue(el: HTMLElement, value: string) {
+    (el as any).value = value;
+    const reactPropsKey = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
+    if (reactPropsKey && typeof (el as any)[reactPropsKey]?.onChange === "function") {
+      (el as any)[reactPropsKey].onChange({ target: el, currentTarget: el });
+    } else {
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  }
+
+  it("opens pre-filled inline Edit form, submits machines_update, and updates poolCapacity (#1977)", async () => {
+    const view = await mountMachinesPanel();
+    const editBtn = elements(view.container, "button").find(
+      (el) => el.getAttribute("data-testid") === "remote-machine-edit-btn-mediaserver",
+    );
+    assert.ok(editBtn, "Edit button should render on machine card");
+
+    await act(async () => {
+      editBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    const form = elements(view.container, "form").find(
+      (el) => el.getAttribute("data-testid") === "remote-machine-edit-form-mediaserver",
+    );
+    assert.ok(form, "Inline edit form should open");
+
+    const aliasInput = elements(form!, "input").find((el) => el.getAttribute("data-testid") === "edit-machine-alias")!;
+    const hostInput = elements(form!, "input").find((el) => el.getAttribute("data-testid") === "edit-machine-host")!;
+    const maxPeersInput = elements(form!, "input").find(
+      (el) => el.getAttribute("data-testid") === "edit-machine-max-peers",
+    )!;
+    assert.equal((aliasInput as any).value, "mediaserver");
+    assert.equal((hostInput as any).value, "192.168.10.44");
+    assert.equal((maxPeersInput as any).value, "4");
+
+    await act(async () => {
+      setInputValue(maxPeersInput, "12");
+      setInputValue(hostInput, "192.168.10.55");
+    });
+
+    // Follow-up /api/machines refresh after save reflects the updated machine + poolCapacity
+    globalThis.fetch = (async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ...sampleMachinesResponse({ host: "192.168.10.55", maxPeers: 12 }),
+        local: { active: 0, max: 5 },
+        remote: { active: 1, max: 12 },
+        total: { active: 1, max: 17 },
+        placementPreference: "local",
+      }),
+    })) as unknown as typeof fetch;
+
+    await act(async () => {
+      const reactPropsKey = Object.keys(form!).find((k) => k.startsWith("__reactProps$"));
+      if (reactPropsKey && typeof (form as any)[reactPropsKey]?.onSubmit === "function") {
+        (form as any)[reactPropsKey].onSubmit({ preventDefault: () => {} });
+      } else {
+        form!.dispatchEvent(new Event("submit", { bubbles: true }));
+      }
+    });
+
+    assert.equal(view.sent.length, 1);
+    assert.equal(view.sent[0].type, "machines-action");
+    assert.equal(view.sent[0].action, "machines_update");
+    assert.deepEqual(view.sent[0].params, {
+      alias: "mediaserver",
+      host: "192.168.10.55",
+      port: 22,
+      user: "myakove",
+      maxPeers: 12,
+      enabled: true,
+    });
+
+    await view.emit({
+      type: "machines-action-result",
+      requestId: view.sent[0].requestId,
+      action: "machines_update",
+      ok: true,
+      data: {
+        ok: true,
+        alias: "mediaserver",
+        machine: {
+          alias: "mediaserver",
+          host: "192.168.10.55",
+          port: 22,
+          user: "myakove",
+          backend: "podman",
+          maxPeers: 12,
+          enabled: true,
+          hasToken: true,
+          createdAt: "2026-12-21T00:00:00.000Z",
+        },
+        poolCapacity: {
+          local: { active: 0, max: 5 },
+          remote: { active: 1, max: 12 },
+          total: { active: 1, max: 17 },
+          placementPreference: "local",
+        },
+        sync: {
+          attempted: true,
+          ok: true,
+          remoteSettingsPath: "/home/myakove/.pi/pi-config-settings.json",
+          hubWsUrl: "ws://192.168.10.1:19192",
+        },
+      },
+    });
+
+    const formAfter = elements(view.container, "form").find(
+      (el) => el.getAttribute("data-testid") === "remote-machine-edit-form-mediaserver",
+    );
+    assert.equal(formAfter, undefined, "Edit form should close after successful save");
+    assert.ok(view.notices.some((n) => /Updated mediaserver and synced remote config via Rex/.test(n.msg)));
+    const capBox = elements(view.container, "div").find(
+      (el) => el.getAttribute("data-testid") === "remote-pool-capacity-values",
+    );
+    assert.ok(capBox && /remote 1\/12/.test(capBox.textContent), "Updated pool capacity must display immediately");
+  });
+
+  it("displays server error inline and closes form cleanly on Cancel (#1977)", async () => {
+    const view = await mountMachinesPanel();
+    const editBtn = elements(view.container, "button").find(
+      (el) => el.getAttribute("data-testid") === "remote-machine-edit-btn-mediaserver",
+    )!;
+    await act(async () => {
+      editBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const form = elements(view.container, "form").find(
+      (el) => el.getAttribute("data-testid") === "remote-machine-edit-form-mediaserver",
+    )!;
+    const aliasInput = elements(form, "input").find((el) => el.getAttribute("data-testid") === "edit-machine-alias")!;
+    await act(async () => {
+      setInputValue(aliasInput, "renamed-box");
+    });
+    await act(async () => {
+      const reactPropsKey = Object.keys(form).find((k) => k.startsWith("__reactProps$"));
+      assert.ok(reactPropsKey, "form should expose react props");
+      (form as any)[reactPropsKey!].onSubmit({ preventDefault: () => {} });
+    });
+
+    await view.emit({
+      type: "machines-action-result",
+      requestId: view.sent[0].requestId,
+      action: "machines_update",
+      ok: false,
+      error: 'Cannot rename remote machine "mediaserver" while 1 active peer(s) are running on it.',
+    });
+
+    const errEl = elements(view.container, "div").find(
+      (el) => el.getAttribute("data-testid") === "remote-machine-edit-error-mediaserver",
+    );
+    assert.ok(errEl, "Inline error should remain visible on failed save");
+    assert.match(errEl!.textContent, /active peer/i);
+
+    const cancelBtn = elements(view.container, "button").find(
+      (el) => el.getAttribute("data-testid") === "remote-machine-cancel-btn-mediaserver",
+    )!;
+    await act(async () => {
+      cancelBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const formAfterCancel = elements(view.container, "form").find(
+      (el) => el.getAttribute("data-testid") === "remote-machine-edit-form-mediaserver",
+    );
+    assert.equal(formAfterCancel, undefined, "Cancel should close the inline edit form");
+  });
 });

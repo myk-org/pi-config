@@ -134,6 +134,8 @@ import {
     type AddRemoteMachineInput,
     type MachineRexPeerInspectView,
     type RemoteMachineView,
+    type UpdateMachineSyncResult,
+    type UpdateRemoteMachineInput,
 } from "./coms-machines-ui.js";
 import { createTailHistoryReader } from "./coms-history.js";
 import { requestDescribe } from "./coms-describe.js";
@@ -2794,6 +2796,86 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 const provisioning = await provisionLocally(normalized.value);
                 return { ok: true, machine: redactRemoteMachine(normalized.value), plaintextToken, hubToken, provisioning };
             },
+            updateMachine: async (input: UpdateRemoteMachineInput) => {
+                const hub = getHub();
+                if (hub) {
+                    try {
+                        const res = await hub.rpc<{
+                            ok: boolean;
+                            machine: any;
+                            poolCapacity?: PeerPoolCapacityBreakdown;
+                            revokedTokens?: number;
+                            disconnectedPeers?: number;
+                            sync?: UpdateMachineSyncResult;
+                        }>(
+                            "machines",
+                            "update",
+                            {
+                                ...input,
+                                _settingsAuth: mintSettingsRpcAuth(tuiProof, {
+                                    action: "machines.update",
+                                    binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
+                                }),
+                            },
+                            { timeoutMs: 25_000 },
+                        );
+                        if (res?.ok && res.machine) {
+                            return {
+                                ok: true,
+                                machine: res.machine,
+                                poolCapacity: res.poolCapacity,
+                                revokedTokens: res.revokedTokens,
+                                disconnectedPeers: res.disconnectedPeers,
+                                sync: res.sync,
+                            };
+                        }
+                    } catch (err) {
+                        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+                    }
+                }
+                clearSettingsCache();
+                const current = readConfiguredRemoteMachines(cwd);
+                const idx = current.findIndex((m) => m.alias === input.alias);
+                if (idx === -1) return { ok: false, error: `Remote machine "${input.alias}" not found` };
+                const existing = current[idx]!;
+                const normalized = normalizeRemoteMachineEntry({
+                    alias: input.nextAlias !== undefined ? input.nextAlias : existing.alias,
+                    host: input.host !== undefined ? input.host : existing.host,
+                    port: input.port !== undefined ? input.port : existing.port,
+                    user: input.user !== undefined ? input.user : existing.user,
+                    identityFile: input.identityFile !== undefined ? input.identityFile : existing.identityFile,
+                    backend: existing.backend,
+                    maxPeers: input.maxPeers !== undefined ? input.maxPeers : existing.maxPeers,
+                    enabled: input.enabled !== undefined ? input.enabled : existing.enabled,
+                    tokenHash: existing.tokenHash,
+                    verifySourceIp: existing.verifySourceIp,
+                    createdAt: existing.createdAt,
+                });
+                if (!normalized.ok) return { ok: false, error: normalized.error };
+                if (
+                    normalized.value.alias !== existing.alias &&
+                    current.some((m, i) => i !== idx && m.alias === normalized.value.alias)
+                ) {
+                    return { ok: false, error: `Remote machine "${normalized.value.alias}" already exists` };
+                }
+                const next = [...current];
+                next[idx] = normalized.value;
+                const saved = mutateSetting(tuiProof, cwd, "global", "remote_machines", next);
+                if (!saved.ok) return { ok: false, error: saved.error };
+                const connectionChanged =
+                    normalized.value.host !== existing.host ||
+                    normalized.value.port !== existing.port ||
+                    normalized.value.user !== existing.user ||
+                    (normalized.value.identityFile ?? "") !== (existing.identityFile ?? "");
+                let sync: UpdateMachineSyncResult = { attempted: false, ok: true };
+                if (connectionChanged) {
+                    const prov = await provisionLocally(normalized.value);
+                    sync = prov.ok
+                        ? { attempted: true, ok: true, remoteSettingsPath: prov.remoteSettingsPath, hubWsUrl: prov.hubWsUrl }
+                        : { attempted: true, ok: false, error: prov.error };
+                }
+                return { ok: true, machine: redactRemoteMachine(normalized.value), sync };
+            },
             syncMachine: async (alias: string) => {
                 const hub = getHub();
                 if (hub) {
@@ -3130,7 +3212,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     };
 
     pi.registerCommand("coms-machines", {
-        description: "Manage remote machine pool (add, probe SSH/hub, enable/disable, rotate token, remove)",
+        description: "Manage remote machine pool (add, edit, probe SSH/hub, enable/disable, rotate token, remove)",
         handler: comsMachinesCmdHandler,
     });
 
