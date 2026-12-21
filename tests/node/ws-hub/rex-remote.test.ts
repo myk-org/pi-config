@@ -24,6 +24,8 @@ import {
   buildRexAttachPlan,
   buildRexMachineConnectCommand,
   buildRexRunArgs,
+  collectPiConfigRuntimeFiles,
+  computePiConfigContentHash,
   createRexIdentityFileEnv,
   createScopedRexHubProxy,
   executeRexAttach,
@@ -42,6 +44,7 @@ import {
   rexExecScript,
   rexRunBlock,
   startRexForwardShare,
+  syncRemotePiConfigViaRex,
   syncRemotePodmanImageViaRex,
   type RexRunner,
 } from "../../../extensions/shared/rex-remote.ts";
@@ -1395,7 +1398,7 @@ describe("Rex hardening helpers", () => {
     }
   });
 
-  it("keeps stdin open via FIFO that cleans up immediately on pi exit with hub-lease watchdog", () => {
+  it("emits /opt/entrypoint.sh and full local Podman parity mounts via buildPodmanRunArgs", () => {
     const script = buildRemotePodmanLaunchScript({
       containerName: "pi-peer-demo-w1",
       podmanImage: "localhost/pi-peer:abc123456789", // pragma: allowlist secret
@@ -1405,16 +1408,187 @@ describe("Rex hardening helpers", () => {
       envFile: "/tmp/peer.env",
       workspaceDir: "/tmp/ws",
       agentDir: "/tmp/agent",
-      piArgs: ["--mode", "rpc"],
+      piConfigDir: "/home/dev/.pi/remote-runtime/pi-orchestrator-config-0123456789abcdef",
+      entrypointPath: "/home/dev/.pi/remote-runtime/pi-orchestrator-config-0123456789abcdef/scripts/podman-peer-entrypoint.sh",
+      gitconfigSeedPath: "/tmp/gitconfig.seed",
+      globalGitignorePath: "/tmp/gitignore.global",
+      hostQodoDir: "/tmp/host-qodo",
       probeUrl: "http://10.0.0.42:45123/api/health",
       hubLeaseMs: 60_000,
     });
-    assert.match(script, /podman run -d -i /);
-    assert.match(script, /mkfifo "\$FIFO"/);
-    assert.match(script, /pi "\$@" <"\$FIFO"; RC=\$\?; kill "\$KEEP"/);
+    assert.match(script, /podman run -d "\$@" '--name' 'pi-peer-demo-w1' '--init' '--cpus' '2' '--memory' '2g' '--pids-limit' '256'/);
+    assert.ok(!script.includes('mkfifo "$FIFO"'), "must not use stripped-down FIFO /bin/sh wrapper");
+    assert.ok(!script.includes("/bin/sh -c 'FIFO="), "must not override entrypoint with bespoke /bin/sh wrapper");
+    assert.ok(script.includes("'--env-file' '/tmp/peer.env'"));
+    assert.ok(script.includes("rm -f -- \"$ENV_FILE\""));
+    assert.ok(script.includes("/home/dev/.pi/remote-runtime/pi-orchestrator-config-0123456789abcdef:/opt/pi-config:ro"));
+    assert.ok(script.includes("/home/dev/.pi/remote-runtime/pi-orchestrator-config-0123456789abcdef/scripts/podman-peer-entrypoint.sh:/opt/entrypoint.sh:ro"));
+    assert.ok(script.includes("/tmp/gitconfig.seed:/opt/gitconfig.seed:ro"));
+    assert.ok(script.includes("/tmp/gitignore.global:/opt/gitignore.global:ro"));
+    assert.ok(script.includes("/tmp/host-qodo:/opt/host-qodo:ro"));
+    assert.ok(script.includes("/tmp/ws:/workspace:rw"));
+    assert.ok(script.includes("/tmp/agent:/home/peer/.pi/agent:rw"));
+    assert.match(script, /'-w' '\/workspace' '--env-file' '\/tmp\/peer\.env' 'localhost\/pi-peer:abc123456789' '\/opt\/entrypoint\.sh'\)/);
+    assert.ok(script.includes("chown -hR 1000:1000 -- '/tmp/agent' '/tmp/ws' '/tmp/gitconfig.seed' '/tmp/gitignore.global' '/tmp/host-qodo'"));
+  });
+
+  it("wires hub-lease watchdog and removes staged host-qodo credentials on exit or signal", () => {
+    const script = buildRemotePodmanLaunchScript({
+      containerName: "pi-peer-demo-w1",
+      podmanImage: "localhost/pi-peer:abc123456789", // pragma: allowlist secret
+      cpus: 2,
+      memory: "2g",
+      pidsLimit: 256,
+      envFile: "/tmp/peer.env",
+      workspaceDir: "/tmp/ws",
+      agentDir: "/tmp/agent",
+      hostQodoDir: "/tmp/host-qodo",
+      probeUrl: "http://10.0.0.42:45123/api/health",
+      hubLeaseMs: 60_000,
+    });
     assert.match(script, /WATCH_URL='http:\/\/10\.0\.0\.42:45123\/api\/health'/);
     assert.match(script, /WATCH_PID=\$!/);
     assert.match(script, /trap 'cleanup_rex_podman; exit 130' INT TERM HUP/);
+    assert.ok(script.includes("rm -rf -- '/tmp/host-qodo'"), "must clean up staged host-qodo credentials on container exit/teardown");
+  });
+
+  it("collectPiConfigRuntimeFiles computes deterministic hashes excluding .git, node_modules, and symlinks", () => {
+    const pkgRoot = makeTempDir("pi-rex-piconfig-hash-");
+    fs.writeFileSync(path.join(pkgRoot, "package.json"), JSON.stringify({ name: "pi-orchestrator-config", version: "8.11.0" }));
+    fs.writeFileSync(path.join(pkgRoot, "settings-keys.json"), "{}\n");
+    fs.mkdirSync(path.join(pkgRoot, "scripts"), { recursive: true });
+    fs.writeFileSync(path.join(pkgRoot, "scripts", "podman-peer-entrypoint.sh"), "#!/usr/bin/env bash\necho ok\n", { mode: 0o755 });
+    fs.mkdirSync(path.join(pkgRoot, "extensions", "coms"), { recursive: true });
+    fs.writeFileSync(path.join(pkgRoot, "extensions", "coms", "index.ts"), "export const ok = true;\n");
+    fs.mkdirSync(path.join(pkgRoot, ".git"), { recursive: true });
+    fs.writeFileSync(path.join(pkgRoot, ".git", "HEAD"), "ref: refs/heads/main\n");
+    fs.mkdirSync(path.join(pkgRoot, "extensions", "node_modules", "ignored-pkg"), { recursive: true });
+    fs.writeFileSync(path.join(pkgRoot, "extensions", "node_modules", "ignored-pkg", "index.js"), "ignored\n");
+    fs.symlinkSync(path.join(pkgRoot, "package.json"), path.join(pkgRoot, "scripts", "link.json"));
+
+    const relPaths = collectPiConfigRuntimeFiles(pkgRoot).map((f) => f.relPath);
+    assert.deepEqual(relPaths, [
+      "extensions/coms/index.ts",
+      "package.json",
+      "scripts/podman-peer-entrypoint.sh",
+      "settings-keys.json",
+    ]);
+
+    const h1 = computePiConfigContentHash(pkgRoot).hash;
+    assert.match(h1, /^[a-f0-9]{16}$/);
+    assert.equal(computePiConfigContentHash(pkgRoot).hash, h1);
+
+    fs.writeFileSync(path.join(pkgRoot, "extensions", "coms", "index.ts"), "export const ok = false;\n");
+    assert.notEqual(computePiConfigContentHash(pkgRoot).hash, h1);
+  });
+
+  it("syncRemotePiConfigViaRex skips tarball transfer on remote cache hit", async () => {
+    const pkgRoot = makeTempDir("pi-rex-piconfig-hit-");
+    fs.writeFileSync(path.join(pkgRoot, "package.json"), JSON.stringify({ name: "pi-orchestrator-config", version: "8.11.0" }));
+    fs.mkdirSync(path.join(pkgRoot, "scripts"), { recursive: true });
+    fs.writeFileSync(path.join(pkgRoot, "scripts", "podman-peer-entrypoint.sh"), "#!/usr/bin/env bash\necho ok\n", { mode: 0o755 });
+    const h1 = computePiConfigContentHash(pkgRoot).hash;
+
+    const machine = makeMachine({ alias: "mediaserver", backend: "podman" });
+    const hitCpCalls: string[][] = [];
+    const hitRunScripts: string[] = [];
+    const hitRunner: RexRunner = async (_bin, args) => {
+      if (args.includes("cp")) {
+        hitCpCalls.push([...args]);
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (args.includes("run")) {
+        hitRunScripts.push(args[args.length - 1] ?? "");
+        return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-chk" }), stderr: "" };
+      }
+      if (args.includes("capture")) {
+        return { exitCode: 0, stdout: "PI_CONFIG_CACHED=1\n", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+    const hitRes = await syncRemotePiConfigViaRex(machine, "/home/worker", { piConfigDir: pkgRoot }, { runRex: hitRunner });
+    assert.equal(hitRes.ok, true);
+    assert.equal(hitRes.cached, true);
+    assert.equal(hitRes.hash, h1);
+    assert.equal(hitRes.remoteDir, `/home/worker/.pi/remote-runtime/pi-orchestrator-config-${h1}`);
+    assert.equal(hitRes.entrypointPath, `/home/worker/.pi/remote-runtime/pi-orchestrator-config-${h1}/scripts/podman-peer-entrypoint.sh`);
+    assert.equal(hitCpCalls.length, 0, "cache hit must perform 0 rex cp transfers");
+    assert.equal(hitRunScripts.length, 1, "cache hit must only run cache-check script");
+  });
+
+  it("syncRemotePiConfigViaRex extracts atomically under lock without removing completed targets and prunes stale caches", async () => {
+    const pkgRoot = makeTempDir("pi-rex-piconfig-miss-");
+    fs.writeFileSync(path.join(pkgRoot, "package.json"), JSON.stringify({ name: "pi-orchestrator-config", version: "8.11.0" }));
+    fs.mkdirSync(path.join(pkgRoot, "scripts"), { recursive: true });
+    fs.writeFileSync(path.join(pkgRoot, "scripts", "podman-peer-entrypoint.sh"), "#!/usr/bin/env bash\necho ok\n", { mode: 0o755 });
+    fs.mkdirSync(path.join(pkgRoot, "extensions", "coms"), { recursive: true });
+    fs.writeFileSync(path.join(pkgRoot, "extensions", "coms", "index.ts"), "export const ok = true;\n");
+    const h1 = computePiConfigContentHash(pkgRoot).hash;
+
+    const machine = makeMachine({ alias: "mediaserver", backend: "podman" });
+    const simulatedRemoteHome = makeTempDir("pi-rex-remote-home-");
+    const runtimeRoot = path.join(simulatedRemoteHome, ".pi", "remote-runtime");
+    fs.mkdirSync(runtimeRoot, { recursive: true });
+    // Pre-populate 2 older stale cached hashes; with maxCachedVersions=2, oldest must be pruned after sync.
+    const oldA = path.join(runtimeRoot, "pi-orchestrator-config-0000000000000001");
+    const oldB = path.join(runtimeRoot, "pi-orchestrator-config-0000000000000002");
+    fs.mkdirSync(oldA, { recursive: true });
+    fs.mkdirSync(oldB, { recursive: true });
+    fs.utimesSync(oldA, new Date("2025-01-01T00:00:00Z"), new Date("2025-01-01T00:00:00Z"));
+    fs.utimesSync(oldB, new Date("2025-06-01T00:00:00Z"), new Date("2025-06-01T00:00:00Z"));
+
+    let copiedTarballDest = "";
+    let lastExtractScript = "";
+    const missRunner: RexRunner = async (_bin, args) => {
+      if (args.includes("cp")) {
+        const src = args[args.length - 2] ?? "";
+        const dest = (args[args.length - 1] ?? "").replace(/^:/, "");
+        copiedTarballDest = dest;
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.copyFileSync(src, dest);
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (args.includes("run")) {
+        const script = args[args.length - 1] ?? "";
+        if (script.includes("LOCK=")) lastExtractScript = script;
+        const out = execFileSync("/bin/sh", ["-c", script], { encoding: "utf8" });
+        const blockId = script.includes("PI_CONFIG_CACHED") ? "blk-chk" : "blk-ext";
+        if (blockId === "blk-chk") {
+          assert.match(out, /PI_CONFIG_CACHED=0/);
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ block_id: blockId }), stderr: "" };
+      }
+      if (args.includes("capture")) {
+        return { exitCode: 0, stdout: args.includes("blk-chk") ? "PI_CONFIG_CACHED=0\n" : "", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+    const missRes = await syncRemotePiConfigViaRex(
+      machine,
+      simulatedRemoteHome,
+      { piConfigDir: pkgRoot, maxCachedVersions: 2 },
+      { runRex: missRunner },
+    );
+    assert.equal(missRes.ok, true);
+    assert.equal(missRes.cached, false);
+    assert.equal(missRes.hash, h1);
+    assert.ok(copiedTarballDest.includes(`.pi/remote-runtime/.pi-config-${h1}-`));
+    assert.equal(fs.existsSync(copiedTarballDest), false, "remote tarball must be deleted by extract trap");
+    assert.equal(fs.existsSync(path.join(missRes.remoteDir, ".pi-sync-complete")), true);
+    assert.equal(fs.readFileSync(path.join(missRes.remoteDir, ".pi-sync-complete"), "utf8").trim(), h1);
+    assert.equal(fs.existsSync(path.join(missRes.remoteDir, "extensions", "coms", "index.ts")), true);
+    assert.ok((fs.statSync(missRes.entrypointPath).mode & 0o111) !== 0, "extracted podman-peer-entrypoint.sh must be executable");
+    assert.equal(fs.existsSync(oldA), false, "oldest stale pi-config cache dir must be pruned");
+    assert.equal(fs.existsSync(oldB), true, "second-newest cache dir within maxCachedVersions must remain");
+    assert.equal(fs.existsSync(`${missRes.remoteDir}.lock`), false, "sync lockdir must be released");
+
+    // Simulate concurrent second miss: target already completed before extract runs -> must preserve existing target inode!
+    const sentinelPath = path.join(missRes.remoteDir, ".concurrent-sentinel");
+    fs.writeFileSync(sentinelPath, "preserved\n");
+    fs.writeFileSync(copiedTarballDest, "");
+    execFileSync("tar", ["-czf", copiedTarballDest, "-C", pkgRoot, "package.json", "scripts/podman-peer-entrypoint.sh"]);
+    execFileSync("/bin/sh", ["-c", lastExtractScript]);
+    assert.equal(fs.existsSync(sentinelPath), true, "concurrent extract must never remove an already-completed target directory");
   });
 
   it("uses host-reachable forwardHandle.probeUrl for remote Podman watchdog instead of host.containers.internal", async () => {

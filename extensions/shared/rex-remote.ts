@@ -14,13 +14,16 @@
  *   immediately on launch.
  */
 
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 import { isLoopbackBindAddress } from "./lan-host.js";
 import { createLogger } from "./logger.js";
 import {
@@ -2220,6 +2223,418 @@ export async function provisionRemoteHubConfigViaRex(
   } finally {
     try {
       fs.rmSync(stageDir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+export const PI_CONFIG_RUNTIME_FILES = ["package.json", "settings-keys.json", "CHANGELOG.md"] as const;
+export const PI_CONFIG_RUNTIME_DIRS = [
+  "extensions",
+  "scripts",
+  "rules",
+  "agents",
+  "prompts",
+  "skills",
+  "templates",
+] as const;
+export const PI_CONFIG_EXCLUDED_DIRS = new Set([
+  ".git",
+  "node_modules",
+  ".pi",
+  ".venv",
+  "__pycache__",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".ruff_cache",
+  ".cache",
+  ".worktrees",
+  "coverage",
+]);
+
+export interface PiConfigRuntimeFileEntry {
+  relPath: string;
+  sourcePath: string;
+  executable: boolean;
+}
+
+/**
+ * Collect runtime files of a deployed `pi-orchestrator-config` package root in deterministic
+ * sorted POSIX order, excluding `.git`, `node_modules`, dev caches, and symlinks.
+ */
+export function collectPiConfigRuntimeFiles(piConfigDir: string): PiConfigRuntimeFileEntry[] {
+  const root = path.resolve(piConfigDir);
+  const files: PiConfigRuntimeFileEntry[] = [];
+
+  const maybeAddFile = (absPath: string, relPosix: string): void => {
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(absPath);
+    } catch {
+      return;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) return;
+    if (CONTROL_CHAR_RE.test(relPosix)) return;
+    files.push({
+      relPath: relPosix,
+      sourcePath: absPath,
+      executable: (st.mode & 0o111) !== 0 || relPosix === "scripts/podman-peer-entrypoint.sh",
+    });
+  };
+
+  for (const name of PI_CONFIG_RUNTIME_FILES) {
+    maybeAddFile(path.join(root, name), name);
+  }
+
+  const walkDir = (absDir: string, relPrefix: string): void => {
+    let entries: fs.Dirent[];
+    try {
+      const st = fs.lstatSync(absDir);
+      if (st.isSymbolicLink() || !st.isDirectory()) return;
+      entries = fs.readdirSync(absDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        if (PI_CONFIG_EXCLUDED_DIRS.has(entry.name)) continue;
+        walkDir(path.join(absDir, entry.name), `${relPrefix}/${entry.name}`);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (entry.name === ".DS_Store" || entry.name.endsWith(".pyc") || entry.name.endsWith(".pyo")) continue;
+      maybeAddFile(path.join(absDir, entry.name), `${relPrefix}/${entry.name}`);
+    }
+  };
+
+  for (const dirName of PI_CONFIG_RUNTIME_DIRS) {
+    walkDir(path.join(root, dirName), dirName);
+  }
+
+  files.sort((a, b) => a.relPath.localeCompare(b.relPath));
+  return files;
+}
+
+/**
+ * Compute a deterministic 16-hex-character SHA-256 content hash over the runtime files of
+ * a `pi-orchestrator-config` package root (identical content -> identical remote cache dir).
+ */
+export function computePiConfigContentHash(
+  piConfigDir: string,
+  preCollected?: readonly PiConfigRuntimeFileEntry[],
+): { hash: string; files: PiConfigRuntimeFileEntry[] } {
+  const files = preCollected ? [...preCollected] : collectPiConfigRuntimeFiles(piConfigDir);
+  const hasher = crypto.createHash("sha256");
+  for (const entry of files) {
+    hasher.update(entry.relPath, "utf8");
+    hasher.update("\0");
+    hasher.update(entry.executable ? "x" : "f");
+    hasher.update("\0");
+    hasher.update(fs.readFileSync(entry.sourcePath));
+    hasher.update("\0");
+  }
+  return { hash: hasher.digest("hex").slice(0, 16), files };
+}
+
+export interface SyncRemotePiConfigOptions {
+  piConfigDir?: string;
+  packTarball?: (stageDir: string, tarballPath: string) => void | Promise<void>;
+  /** Max cached `pi-orchestrator-config-*` versions retained on the remote host (default: 5). */
+  maxCachedVersions?: number;
+}
+
+export type SyncRemotePiConfigResult =
+  | {
+      ok: true;
+      remoteDir: string;
+      entrypointPath: string;
+      hash: string;
+      cached: boolean;
+      fileCount: number;
+    }
+  | { ok: false; error: string };
+
+/**
+ * Non-blocking async variant of `collectPiConfigRuntimeFiles()` so remote peer startup
+ * never blocks the host Node event loop scanning `pi-orchestrator-config`.
+ */
+export async function collectPiConfigRuntimeFilesAsync(piConfigDir: string): Promise<PiConfigRuntimeFileEntry[]> {
+  const root = path.resolve(piConfigDir);
+  const files: PiConfigRuntimeFileEntry[] = [];
+
+  const maybeAddFile = async (absPath: string, relPosix: string): Promise<void> => {
+    let st: fs.Stats;
+    try {
+      st = await fs.promises.lstat(absPath);
+    } catch {
+      return;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) return;
+    if (CONTROL_CHAR_RE.test(relPosix)) return;
+    files.push({
+      relPath: relPosix,
+      sourcePath: absPath,
+      executable: (st.mode & 0o111) !== 0 || relPosix === "scripts/podman-peer-entrypoint.sh",
+    });
+  };
+
+  for (const name of PI_CONFIG_RUNTIME_FILES) {
+    await maybeAddFile(path.join(root, name), name);
+  }
+
+  const walkDir = async (absDir: string, relPrefix: string): Promise<void> => {
+    let entries: fs.Dirent[];
+    try {
+      const st = await fs.promises.lstat(absDir);
+      if (st.isSymbolicLink() || !st.isDirectory()) return;
+      entries = await fs.promises.readdir(absDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        if (PI_CONFIG_EXCLUDED_DIRS.has(entry.name)) continue;
+        await walkDir(path.join(absDir, entry.name), `${relPrefix}/${entry.name}`);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (entry.name === ".DS_Store" || entry.name.endsWith(".pyc") || entry.name.endsWith(".pyo")) continue;
+      await maybeAddFile(path.join(absDir, entry.name), `${relPrefix}/${entry.name}`);
+    }
+  };
+
+  for (const dirName of PI_CONFIG_RUNTIME_DIRS) {
+    await walkDir(path.join(root, dirName), dirName);
+  }
+
+  files.sort((a, b) => a.relPath.localeCompare(b.relPath));
+  return files;
+}
+
+/**
+ * Non-blocking async variant of `computePiConfigContentHash()`.
+ */
+export async function computePiConfigContentHashAsync(
+  piConfigDir: string,
+  preCollected?: readonly PiConfigRuntimeFileEntry[],
+): Promise<{ hash: string; files: PiConfigRuntimeFileEntry[] }> {
+  const files = preCollected ? [...preCollected] : await collectPiConfigRuntimeFilesAsync(piConfigDir);
+  const hasher = crypto.createHash("sha256");
+  for (const entry of files) {
+    hasher.update(entry.relPath, "utf8");
+    hasher.update("\0");
+    hasher.update(entry.executable ? "x" : "f");
+    hasher.update("\0");
+    hasher.update(await fs.promises.readFile(entry.sourcePath));
+    hasher.update("\0");
+  }
+  return { hash: hasher.digest("hex").slice(0, 16), files };
+}
+
+/**
+ * Sync the host's deployed `pi-orchestrator-config` runtime files once per deterministic content
+ * hash onto a remote host under `${remoteHome}/.pi/remote-runtime/pi-orchestrator-config-<hash>`
+ * strictly via Rex (`rex cp` tarball + lock-serialized atomic remote extract). Skips transfer on
+ * cache hit (0s), avoids blocking the host event loop, and prunes stale cached versions beyond
+ * `maxCachedVersions` (default 5).
+ */
+export async function syncRemotePiConfigViaRex(
+  machine: Pick<RemoteMachineRecord, "alias" | "user" | "host" | "port" | "identityFile">,
+  remoteHome: string,
+  opts: SyncRemotePiConfigOptions = {},
+  deps: RexDeps = {},
+): Promise<SyncRemotePiConfigResult> {
+  const logger = deps.logger ?? defaultLog;
+  if (!remoteHome || !remoteHome.startsWith("/") || CONTROL_CHAR_RE.test(remoteHome)) {
+    return { ok: false, error: `Invalid remote home path for pi-config sync: "${remoteHome}"` };
+  }
+
+  const piConfigDir = path.resolve(opts.piConfigDir ?? resolvePackageRoot());
+  const { hash, files } = await computePiConfigContentHashAsync(piConfigDir);
+  if (files.length === 0) {
+    return {
+      ok: false,
+      error: `No runtime files found under pi-orchestrator-config root "${piConfigDir}".`,
+    };
+  }
+  const hasEntrypoint = files.some((f) => f.relPath === "scripts/podman-peer-entrypoint.sh");
+  if (!hasEntrypoint) {
+    return {
+      ok: false,
+      error: `Required scripts/podman-peer-entrypoint.sh not found under "${piConfigDir}".`,
+    };
+  }
+
+  const remoteRuntimeRoot = `${remoteHome.replace(/\/+$/, "")}/.pi/remote-runtime`;
+  const remoteDir = `${remoteRuntimeRoot}/pi-orchestrator-config-${hash}`;
+  const entrypointPath = `${remoteDir}/scripts/podman-peer-entrypoint.sh`;
+
+  const cacheCheckScript = [
+    "set -eu",
+    `mkdir -p ${shellQuotePosix(remoteRuntimeRoot)}`,
+    `chmod 755 ${shellQuotePosix(remoteRuntimeRoot)}`,
+    `if [ -f ${shellQuotePosix(`${remoteDir}/.pi-sync-complete`)} ] && [ -x ${shellQuotePosix(entrypointPath)} ]; then`,
+    `  touch ${shellQuotePosix(remoteDir)} 2>/dev/null || true`,
+    '  printf "PI_CONFIG_CACHED=1\\n"',
+    "else",
+    '  printf "PI_CONFIG_CACHED=0\\n"',
+    "fi",
+  ].join("\n");
+
+  const checkRes = await rexExecScript(
+    machine,
+    cacheCheckScript,
+    { label: `piconfig-check-${machine.alias}`, timeoutMs: deps.timeoutMs ?? DEFAULT_REX_TIMEOUT_MS },
+    deps,
+  );
+  if (!checkRes.ok) {
+    logger.warn?.("remote_pi_config_cache_check_failed", {
+      alias: machine.alias,
+      hash,
+      error: checkRes.error,
+    });
+    return { ok: false, error: checkRes.error };
+  }
+
+  if (parseKeyValues(checkRes.stdout).get("PI_CONFIG_CACHED") === "1") {
+    logger.info?.("remote_pi_config_cache_hit", {
+      alias: machine.alias,
+      hash,
+      remoteDir,
+      fileCount: files.length,
+    });
+    return { ok: true, remoteDir, entrypointPath, hash, cached: true, fileCount: files.length };
+  }
+
+  const stageRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-rex-piconfig-"));
+  const stageTree = path.join(stageRoot, "tree");
+  const tarballPath = path.join(stageRoot, `pi-config-${hash}.tar.gz`);
+  const nonce = crypto.randomBytes(6).toString("hex");
+  const remoteTarball = `${remoteRuntimeRoot}/.pi-config-${hash}-${nonce}.tar.gz`;
+  const remoteTmpDir = `${remoteDir}.tmp.${nonce}`;
+  const maxCached = Math.max(1, Math.floor(opts.maxCachedVersions ?? 5));
+
+  try {
+    await fs.promises.mkdir(stageTree, { recursive: true, mode: 0o755 });
+    for (const entry of files) {
+      const dst = path.join(stageTree, ...entry.relPath.split("/"));
+      await fs.promises.mkdir(path.dirname(dst), { recursive: true, mode: 0o755 });
+      await fs.promises.copyFile(entry.sourcePath, dst);
+      try {
+        await fs.promises.chmod(dst, entry.executable ? 0o755 : 0o644);
+      } catch {
+        /* ignore */
+      }
+    }
+
+    if (opts.packTarball) {
+      await opts.packTarball(stageTree, tarballPath);
+    } else {
+      await execFileAsync("tar", ["-czf", tarballPath, "-C", stageTree, "."], {
+        timeout: 60_000,
+      });
+    }
+
+    const cpRes = await rexCopyToRemote(machine, [tarballPath], remoteTarball, { timeoutMs: 120_000 }, deps);
+    if (!cpRes.ok) {
+      logger.error?.("remote_pi_config_cp_failed", {
+        alias: machine.alias,
+        hash,
+        error: cpRes.error,
+      });
+      return { ok: false, error: cpRes.error };
+    }
+
+    // Serialize target directory promotion with an atomic `mkdir` lockdir so two concurrent
+    // cache-miss launches can NEVER remove a completed `$TARGET` that another peer is mounting.
+    const extractScript = [
+      "set -eu",
+      `RUNTIME_ROOT=${shellQuotePosix(remoteRuntimeRoot)}`,
+      `TARBALL=${shellQuotePosix(remoteTarball)}`,
+      `TMP_EXTRACT=${shellQuotePosix(remoteTmpDir)}`,
+      `TARGET=${shellQuotePosix(remoteDir)}`,
+      `LOCK=${shellQuotePosix(`${remoteDir}.lock`)}`,
+      "LOCK_HELD=0",
+      'cleanup() { rm -f -- "$TARBALL"; rm -rf -- "$TMP_EXTRACT"; if [ "$LOCK_HELD" -eq 1 ]; then rmdir -- "$LOCK" 2>/dev/null || true; fi; }',
+      "trap cleanup EXIT",
+      'rm -rf -- "$TMP_EXTRACT"',
+      'mkdir -p "$TMP_EXTRACT"',
+      'tar -xzf "$TARBALL" -C "$TMP_EXTRACT"',
+      'chmod -R a+rX "$TMP_EXTRACT"',
+      'chmod 755 "$TMP_EXTRACT/scripts/podman-peer-entrypoint.sh"',
+      `printf '%s\\n' ${shellQuotePosix(hash)} > "$TMP_EXTRACT/.pi-sync-complete"`,
+      "_wait=0",
+      'while ! mkdir "$LOCK" 2>/dev/null; do',
+      '  if [ -f "$TARGET/.pi-sync-complete" ]; then',
+      '    rm -rf -- "$TMP_EXTRACT"',
+      "    exit 0",
+      "  fi",
+      '  _wait=$((_wait + 1))',
+      '  if [ "$_wait" -ge 30 ]; then',
+      '    printf "Timed out waiting for pi-config sync lock %s\\n" "$LOCK" >&2',
+      "    exit 1",
+      "  fi",
+      "  sleep 1",
+      "done",
+      "LOCK_HELD=1",
+      'if [ -f "$TARGET/.pi-sync-complete" ]; then',
+      '  rm -rf -- "$TMP_EXTRACT"',
+      "else",
+      '  if [ -e "$TARGET" ]; then',
+      '    STALE="$TARGET.incomplete.$$"',
+      '    rm -rf -- "$STALE"',
+      '    mv -- "$TARGET" "$STALE" 2>/dev/null || true',
+      '    rm -rf -- "$STALE" 2>/dev/null || true',
+      "  fi",
+      '  mv -- "$TMP_EXTRACT" "$TARGET"',
+      "fi",
+      // Prune stale cached versions beyond maxCached (never removing $TARGET or in-flight .tmp/.lock entries).
+      `KEEP_AFTER=$(( ${maxCached} + 1 ))`,
+      'for _old in $(ls -1dt "$RUNTIME_ROOT"/pi-orchestrator-config-* 2>/dev/null | grep -vE \'\\.(tmp|lock|incomplete)\' | tail -n +"$KEEP_AFTER" || true); do',
+      '  if [ "$_old" != "$TARGET" ] && [ -d "$_old" ]; then',
+      '    rm -rf -- "$_old" 2>/dev/null || true',
+      "  fi",
+      "done",
+    ].join("\n");
+
+    const extractRes = await rexExecScript(
+      machine,
+      extractScript,
+      { label: `piconfig-extract-${machine.alias}`, timeoutMs: 120_000, captureOutput: false },
+      deps,
+    );
+    if (!extractRes.ok) {
+      logger.error?.("remote_pi_config_extract_failed", {
+        alias: machine.alias,
+        hash,
+        error: extractRes.error,
+      });
+      return { ok: false, error: extractRes.error };
+    }
+
+    logger.info?.("remote_pi_config_synced", {
+      alias: machine.alias,
+      hash,
+      remoteDir,
+      fileCount: files.length,
+    });
+    return { ok: true, remoteDir, entrypointPath, hash, cached: false, fileCount: files.length };
+  } catch (err: unknown) {
+    const detail = err instanceof Error ? err.message : String(err);
+    logger.error?.("remote_pi_config_sync_failed", {
+      alias: machine.alias,
+      hash,
+      error: detail,
+    });
+    return { ok: false, error: `Failed to sync pi-orchestrator-config to "${machine.alias}": ${detail}` };
+  } finally {
+    try {
+      await fs.promises.rm(stageRoot, { recursive: true, force: true });
     } catch {
       /* ignore */
     }

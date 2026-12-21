@@ -16,7 +16,8 @@ import { openComsPeersOverlay } from "../../../extensions/coms/coms-peers-ui.js"
 import { buildComsPeersPayload, buildPidashComsPeersPayload } from "../../../extensions/coms/coms-shared.js";
 import { createComsPeerRuntime, type ComsPeerRuntime, type ComsPeerStopOptions } from "../../../extensions/coms/coms-p2p.js";
 import { publishTaskStore, publishWorkloadSources, resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
-import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
+import { startPiWsServer } from "../../../scripts/pi-ws-server.ts";
+import { setActiveTestWsHubUrl, withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { fakeCommandCtx } from "../helpers/fake-extension-ctx.js";
 import { useTestComsHub } from "../helpers/coms-ws-hub.js";
@@ -87,8 +88,21 @@ describe("createComsPeerRuntime live busy-agent rendering (#1509)", () => {
 		delete (globalThis as any).__piConfigSessionId;
 	});
 
-	async function bootPeer(opts: { name: string; sessionId: string; project: string; cwd: string; comsDir: string; hasUI?: boolean; onWidget?: (id: string, factory: any) => void }) {
+	async function bootPeer(opts: { name: string; sessionId: string; project: string; cwd: string; comsDir: string; hasUI?: boolean; onWidget?: (id: string, factory: any) => void; env?: Record<string, string> }) {
 		comsEnvRestorers.push(withIsolatedComsEnv(opts.comsDir));
+		const prevEntries: Array<[string, string | undefined]> = [];
+		for (const [k, v] of Object.entries(opts.env ?? {})) {
+			prevEntries.push([k, process.env[k]]);
+			process.env[k] = v;
+		}
+		if (prevEntries.length > 0) {
+			comsEnvRestorers.push(() => {
+				for (const [k, prev] of prevEntries.reverse()) {
+					if (prev === undefined) delete process.env[k];
+					else process.env[k] = prev;
+				}
+			});
+		}
 		const tools = new Map<string, any>(), handlers = new Map<string, Function>();
 		const flags: Record<string, any> = { cname: opts.name, project: opts.project };
 		const pi: any = {
@@ -145,5 +159,83 @@ describe("createComsPeerRuntime live busy-agent rendering (#1509)", () => {
 		assert.equal(isPeerBusy(rows.find((r) => r.name === "async-worker")!), true);
 		assert.equal(isPeerBusy(rows.find((r) => r.name === "idle-worker")!), false);
 		assert.match((widgetFactory(null, plainTheme).render(120) as string[])[0] ?? "", /2 peers \(1 busy\)/);
+	});
+
+	it("renders [remote · <machine>] badge next to remote peers in TUI coms-pool widget", async () => {
+		const root = makeTempDir("coms-remote-widget-");
+		const comsDir = join(root, "coms");
+		const workspace = join(root, "ws");
+		mkdirSync(comsDir, { recursive: true });
+		mkdirSync(workspace, { recursive: true });
+
+		// Start an isolated hub with remote machines enabled and `mediaserver` registered so the full
+		// `/ws/peer` remote token -> coms.register -> mapHubPeerToRegistryEntry -> renderPool pipeline runs live.
+		const remoteHub = await startPiWsServer({
+			port: 0,
+			lockfilePath: null,
+			comsQueuePath: null,
+			machinesOptions: {
+				isEnabled: () => true,
+				loadMachines: () => [
+					{
+						alias: "mediaserver",
+						host: "127.0.0.1",
+						port: 22,
+						user: "worker",
+						backend: "podman",
+						maxPeers: 4,
+						enabled: true,
+						tokenHash: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+						createdAt: "2026-01-01T00:00:00.000Z",
+					},
+				],
+			},
+		});
+		const remoteHubWsUrl = `ws://127.0.0.1:${remoteHub.port}/ws/peer`;
+		setActiveTestWsHubUrl(remoteHubWsUrl);
+		try {
+			const remoteTok = remoteHub.tokenStore.mint({
+				role: "peer",
+				label: "remote-rex:mediaserver:fix-1949-afk@p1958",
+				remote: true,
+				machine: "mediaserver",
+			});
+			await bootPeer({
+				name: "fix-1949-afk",
+				sessionId: "sess-remote-1958",
+				project: "p1958",
+				cwd: workspace,
+				comsDir,
+				env: {
+					PI_WS_TOKEN: remoteTok.token,
+					PI_COMS_CONTAINER_NAME: "pi-peer-p1958-fix-1949-afk-deadbeef",
+				},
+			});
+			await bootPeer({ name: "local-peer", sessionId: "sess-local-1958", project: "p1958", cwd: workspace, comsDir });
+
+			let widgetFactory: any = null;
+			await bootPeer({
+				name: "viewer",
+				sessionId: "sess-viewer-1958",
+				project: "p1958",
+				cwd: workspace,
+				comsDir,
+				hasUI: true,
+				onWidget: (id, f) => { if (id === "coms-pool") widgetFactory = f; },
+			});
+
+			assert.ok(widgetFactory, "expected coms-pool widget factory to be installed");
+			const lines = widgetFactory(null, plainTheme).render(140) as string[];
+			const remoteLine = lines.find((l) => l.includes("fix-1949-afk")) ?? "";
+			const localLine = lines.find((l) => l.includes("local-peer")) ?? "";
+			assert.match(remoteLine, /fix-1949-afk\s+\[remote · mediaserver\]/);
+			assert.ok(remoteLine.includes("🐳"), `expected Podman icon on remote Podman peer line: ${remoteLine}`);
+			assert.ok(localLine.includes("local-peer"));
+			assert.equal(localLine.includes("[remote"), false, `local peer must not display remote badge: ${localLine}`);
+		} finally {
+			while (activePeers.length > 0) { try { await activePeers.pop()!.shutdown(); } catch { /* ignore */ } }
+			setActiveTestWsHubUrl(getHub().wsPeerUrl);
+			await remoteHub.stop();
+		}
 	});
 });
