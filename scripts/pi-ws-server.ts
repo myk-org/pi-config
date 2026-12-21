@@ -25,7 +25,15 @@ import {
 } from "../extensions/shared/lan-host.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { getSetting } from "../extensions/orchestrator/project-settings.ts";
-import { normalizePeerPlacementPreference } from "../extensions/shared/remote-machines.ts";
+import { normalizePeerPlacementPreference, type RemoteMachineRecord } from "../extensions/shared/remote-machines.ts";
+import {
+  rexCopyToRemote,
+  startRexForwardShare,
+  type RexDeps,
+  type RexForwardHandle,
+  type StartRexForwardOptions,
+} from "../extensions/shared/rex-remote.ts";
+import { WS_HUB_ENDPOINT_OVERRIDE_FILENAME } from "../extensions/shared/ws-hub-client.ts";
 import {
   DEFAULT_PI_WS_PORT,
   MAX_WS_HUB_FRAME_BYTES,
@@ -74,6 +82,29 @@ export interface StartPiWsServerOptions {
   lockfilePath?: string | null;
   tokenStorePath?: string | null;
   comsQueuePath?: string | null;
+  /** Optional override for COMS offline reply fallback grace window in ms (tests). */
+  comsReplyFallbackGraceMs?: number;
+  /** Optional overrides for recreating loopback `rex forward share` tunnels on startup (tests). */
+  remoteForwardReconnect?: {
+    startForward?: (
+      machine: RemoteMachineRecord,
+      localHubPort: number,
+      verifyBearerToken: (rawToken: string) => boolean,
+      onExit: (code: number | null) => void,
+    ) => Promise<RexForwardHandle>;
+    pushEndpointOverride?: (
+      machine: RemoteMachineRecord,
+      remoteAgentDir: string,
+      payload: { wsUrl: string; probeUrl: string; instanceId?: string; updatedAt: string },
+    ) => Promise<boolean>;
+    /** Optional Rex deps / spawner passed into the real default `startRexForwardShare` + `rexCopyToRemote` paths (tests). */
+    rexDeps?: RexDeps;
+    spawnForward?: StartRexForwardOptions["spawnForward"];
+    /** Base retry delay in ms when startup forward creation/push fails or a forward exits (default 5_000ms). */
+    retryDelayMs?: number;
+    /** Max consecutive retry attempts per failure cycle (default 5). */
+    maxRetries?: number;
+  };
   serverId?: string;
   handlers?: WsHubDomainHandler[];
   registerSignalHandlers?: boolean;
@@ -319,9 +350,14 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     listenBind: bind,
     ...(opts.settingsAuthSecret !== undefined ? { settingsAuthSecret: opts.settingsAuthSecret } : {}),
   });
+  let onComsSupervisionChanged: (() => void) | null = null;
   const comsHandler = createComsHandler({
     hub,
     queueStorePath: opts.comsQueuePath !== undefined ? opts.comsQueuePath : lockfilePath === null ? null : undefined,
+    ...(opts.comsReplyFallbackGraceMs !== undefined ? { replyFallbackGraceMs: opts.comsReplyFallbackGraceMs } : {}),
+    onSupervisionChanged: () => {
+      onComsSupervisionChanged?.();
+    },
     getPoolConfig: () => {
       let localMax = 5;
       try {
@@ -889,11 +925,289 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     lockfilePath,
   });
 
+  interface ActiveStartupForwardEntry {
+    handle: RexForwardHandle;
+    pushedPeerKeys: Set<string>;
+  }
+  const startupRemoteForwardsByMachine = new Map<string, ActiveStartupForwardEntry>();
+  const forwardRetryTimersByMachine = new Map<string, ReturnType<typeof setTimeout>>();
+  const forwardRetryAttemptsByMachine = new Map<string, number>();
   let stopped = false;
+
+  const baseForwardRetryMs =
+    typeof opts.remoteForwardReconnect?.retryDelayMs === "number" &&
+    Number.isFinite(opts.remoteForwardReconnect.retryDelayMs) &&
+    opts.remoteForwardReconnect.retryDelayMs > 0
+      ? Math.floor(opts.remoteForwardReconnect.retryDelayMs)
+      : 5_000;
+  const maxForwardRetries =
+    typeof opts.remoteForwardReconnect?.maxRetries === "number" &&
+    Number.isInteger(opts.remoteForwardReconnect.maxRetries) &&
+    opts.remoteForwardReconnect.maxRetries >= 0
+      ? opts.remoteForwardReconnect.maxRetries
+      : 5;
+
+  const getActiveForwardRecordsByMachine = () => {
+    const activeForwardRecords = comsHandler.getSupervisionRecords().filter(
+      (rec) =>
+        rec.remote === true &&
+        rec.usedRexForward === true &&
+        typeof rec.machine === "string" &&
+        rec.machine.trim().length > 0 &&
+        typeof rec.remoteAgentDir === "string" &&
+        rec.remoteAgentDir.trim().length > 0 &&
+        !rec.stoppedAt &&
+        !rec.exitedAt &&
+        !rec.failedAt,
+    );
+    const byMachine = new Map<string, typeof activeForwardRecords>();
+    for (const rec of activeForwardRecords) {
+      const alias = rec.machine!.trim();
+      const list = byMachine.get(alias) ?? [];
+      list.push(rec);
+      byMachine.set(alias, list);
+    }
+    return byMachine;
+  };
+
+  const clearMachineRetryTimer = (alias: string): void => {
+    const t = forwardRetryTimersByMachine.get(alias);
+    if (t) {
+      clearTimeout(t);
+      forwardRetryTimersByMachine.delete(alias);
+    }
+  };
+
+  const closeMachineStartupForward = (alias: string, reason: string): void => {
+    clearMachineRetryTimer(alias);
+    forwardRetryAttemptsByMachine.delete(alias);
+    const entry = startupRemoteForwardsByMachine.get(alias);
+    if (!entry) return;
+    startupRemoteForwardsByMachine.delete(alias);
+    try {
+      entry.handle.close();
+    } catch {
+      /* ignore */
+    }
+    log.info("ws_server_loopback_remote_forward_closed", { machine: alias, reason });
+  };
+
+  const pruneUnusedStartupForwards = (): void => {
+    if (startupRemoteForwardsByMachine.size === 0 && forwardRetryTimersByMachine.size === 0) return;
+    const activeByMachine = getActiveForwardRecordsByMachine();
+    for (const alias of Array.from(startupRemoteForwardsByMachine.keys())) {
+      if (!activeByMachine.has(alias)) {
+        closeMachineStartupForward(alias, "no_active_peers");
+      }
+    }
+    for (const alias of Array.from(forwardRetryTimersByMachine.keys())) {
+      if (!activeByMachine.has(alias)) {
+        clearMachineRetryTimer(alias);
+        forwardRetryAttemptsByMachine.delete(alias);
+      }
+    }
+  };
+
+  onComsSupervisionChanged = () => {
+    pruneUnusedStartupForwards();
+  };
+
+  const startForwardFn =
+    opts.remoteForwardReconnect?.startForward ??
+    ((
+      machine: RemoteMachineRecord,
+      localHubPort: number,
+      verifyBearerToken: (rawToken: string) => boolean,
+      onExit: (code: number | null) => void,
+    ) =>
+      startRexForwardShare(
+        machine,
+        localHubPort,
+        {
+          bindAddress: "*",
+          localHubHost: resolveLocalProbeHost(bind),
+          verifyBearerToken,
+          onExit,
+          ...(opts.remoteForwardReconnect?.spawnForward
+            ? { spawnForward: opts.remoteForwardReconnect.spawnForward }
+            : {}),
+        },
+        { logger: log, ...(opts.remoteForwardReconnect?.rexDeps ?? {}) },
+      ));
+
+  const pushEndpointFn =
+    opts.remoteForwardReconnect?.pushEndpointOverride ??
+    (async (
+      machine: RemoteMachineRecord,
+      remoteAgentDir: string,
+      payload: { wsUrl: string; probeUrl: string; instanceId?: string; updatedAt: string },
+    ): Promise<boolean> => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ws-ep-"));
+      const localFile = path.join(tmpDir, WS_HUB_ENDPOINT_OVERRIDE_FILENAME);
+      try {
+        fs.writeFileSync(localFile, `${JSON.stringify(payload, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+        if (process.platform !== "win32") {
+          try { fs.chmodSync(localFile, 0o600); } catch { /* ignore */ }
+        }
+        const remoteFile = `${remoteAgentDir.replace(/\/+$/, "")}/${WS_HUB_ENDPOINT_OVERRIDE_FILENAME}`;
+        const cpRes = await rexCopyToRemote(
+          machine,
+          [localFile],
+          remoteFile,
+          {},
+          { logger: log, ...(opts.remoteForwardReconnect?.rexDeps ?? {}) },
+        );
+        return cpRes.ok;
+      } finally {
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+    });
+
+  const scheduleMachineForwardRetry = (alias: string, reason: string): void => {
+    if (stopped || forwardRetryTimersByMachine.has(alias)) return;
+    const prevAttempts = forwardRetryAttemptsByMachine.get(alias) ?? 0;
+    if (prevAttempts >= maxForwardRetries) {
+      log.warn("ws_server_loopback_remote_forward_retry_exhausted", {
+        machine: alias,
+        attempts: prevAttempts,
+        reason,
+      });
+      return;
+    }
+    const nextAttempt = prevAttempts + 1;
+    forwardRetryAttemptsByMachine.set(alias, nextAttempt);
+    const delayMs = Math.min(30_000, baseForwardRetryMs * 2 ** (nextAttempt - 1));
+    const timer = setTimeout(() => {
+      forwardRetryTimersByMachine.delete(alias);
+      void reconcileMachineLoopbackForward(alias);
+    }, delayMs);
+    if (typeof timer.unref === "function") timer.unref();
+    forwardRetryTimersByMachine.set(alias, timer);
+  };
+
+  const reconcileMachineLoopbackForward = async (alias: string): Promise<void> => {
+    if (stopped || !isLoopbackBindAddress(bind) || !machinesHandler.isEnabled()) return;
+    const activeByMachine = getActiveForwardRecordsByMachine();
+    const recs = activeByMachine.get(alias);
+    if (!recs || recs.length === 0) {
+      closeMachineStartupForward(alias, "no_active_peers");
+      return;
+    }
+    const machine = machinesHandler
+      .getMachines()
+      .find((m) => m.alias === alias && m.enabled && (m.backend as unknown) === "podman");
+    if (!machine) return;
+
+    let entry = startupRemoteForwardsByMachine.get(alias);
+    if (!entry) {
+      try {
+        const fwd = await startForwardFn(
+          machine,
+          actualPort,
+          (rawToken: string) => {
+            const verified = tokenStore.verify(rawToken, "peer");
+            return Boolean(verified && verified.remote === true && verified.machine === machine.alias);
+          },
+          (exitCode) => {
+            if (stopped) return;
+            const current = startupRemoteForwardsByMachine.get(alias);
+            if (current?.handle === fwd) {
+              startupRemoteForwardsByMachine.delete(alias);
+            }
+            if (getActiveForwardRecordsByMachine().has(alias)) {
+              log.warn("ws_server_loopback_remote_forward_exited_retrying", {
+                machine: alias,
+                exitCode,
+              });
+              scheduleMachineForwardRetry(alias, "forward_exited");
+            }
+          },
+        );
+        if (stopped || !getActiveForwardRecordsByMachine().has(alias)) {
+          fwd.close();
+          return;
+        }
+        entry = { handle: fwd, pushedPeerKeys: new Set<string>() };
+        startupRemoteForwardsByMachine.set(alias, entry);
+      } catch (err: any) {
+        log.warn("ws_server_loopback_remote_forward_reconnect_failed", {
+          machine: alias,
+          peers: recs.length,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        scheduleMachineForwardRetry(alias, "start_failed");
+        return;
+      }
+    }
+
+    let pushedCount = 0;
+    let failedCount = 0;
+    for (const rec of recs) {
+      if (stopped) break;
+      const peerKey = `${rec.project}::${rec.cname}`;
+      if (entry.pushedPeerKeys.has(peerKey)) {
+        pushedCount++;
+        continue;
+      }
+      const payload = {
+        wsUrl: entry.handle.containerWsPeerUrl,
+        probeUrl: entry.handle.probeUrl,
+        ...(rec.instanceId ? { instanceId: rec.instanceId } : {}),
+        updatedAt: new Date().toISOString(),
+      };
+      try {
+        const ok = await pushEndpointFn(machine, rec.remoteAgentDir!, payload);
+        if (ok) {
+          entry.pushedPeerKeys.add(peerKey);
+          pushedCount++;
+        } else {
+          failedCount++;
+        }
+      } catch {
+        failedCount++;
+      }
+    }
+
+    if (failedCount > 0) {
+      log.warn("ws_server_loopback_remote_forward_push_partial", {
+        machine: alias,
+        pushed: pushedCount,
+        failed: failedCount,
+      });
+      scheduleMachineForwardRetry(alias, "push_failed");
+      return;
+    }
+
+    forwardRetryAttemptsByMachine.delete(alias);
+    log.info("ws_server_loopback_remote_forward_reconnected", {
+      machine: alias,
+      peers: recs.length,
+      pushed: pushedCount,
+      sharedUrl: entry.handle.sharedUrl,
+    });
+  };
+
+  const reconcileLoopbackRemoteForwards = async (): Promise<void> => {
+    if (stopped || !isLoopbackBindAddress(bind) || !machinesHandler.isEnabled()) return;
+    const activeByMachine = getActiveForwardRecordsByMachine();
+    for (const alias of activeByMachine.keys()) {
+      if (stopped) break;
+      await reconcileMachineLoopbackForward(alias);
+    }
+  };
+
+  void reconcileLoopbackRemoteForwards();
+
   const stop = async (): Promise<void> => {
     if (stopped) return;
     stopped = true;
     log.info("ws_server_stopping", { port: actualPort, bind, pid: process.pid });
+    for (const alias of Array.from(forwardRetryTimersByMachine.keys())) {
+      clearMachineRetryTimer(alias);
+    }
+    for (const alias of Array.from(startupRemoteForwardsByMachine.keys())) {
+      closeMachineStartupForward(alias, "hub_stop");
+    }
     hub.close();
     await new Promise<void>((resolve) => {
       wss.close(() => {

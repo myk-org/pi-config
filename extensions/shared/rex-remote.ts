@@ -486,15 +486,27 @@ function timingSafeBearerMatch(headerVal: string | undefined, expectedToken: str
  */
 export async function createScopedRexHubProxy(opts: {
   targetPort: number;
-  allowedBearerToken: string;
+  allowedBearerToken?: string;
+  /** Optional constant-time token verifier (used on loopback hub restart with SHA-256 WsHubTokenStore). */
+  verifyBearerToken?: (rawToken: string) => boolean;
   targetHost?: string;
 }): Promise<ScopedRexHubProxyHandle> {
   const targetHost = opts.targetHost ?? "127.0.0.1";
   const targetPort = opts.targetPort;
-  const allowedToken = opts.allowedBearerToken.trim();
-  if (!allowedToken) {
-    throw new Error("createScopedRexHubProxy requires a non-empty allowedBearerToken");
+  const allowedToken = typeof opts.allowedBearerToken === "string" ? opts.allowedBearerToken.trim() : "";
+  const verifyBearerToken = typeof opts.verifyBearerToken === "function" ? opts.verifyBearerToken : null;
+  if (!allowedToken && !verifyBearerToken) {
+    throw new Error("createScopedRexHubProxy requires a non-empty allowedBearerToken or verifyBearerToken");
   }
+
+  const isAuthorizedUpgrade = (authHeader: string | undefined): boolean => {
+    if (allowedToken && timingSafeBearerMatch(authHeader, allowedToken)) return true;
+    if (verifyBearerToken && typeof authHeader === "string") {
+      const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
+      if (match && match[1] && verifyBearerToken(match[1])) return true;
+    }
+    return false;
+  };
 
   const sockets = new Set<net.Socket>();
   const server = http.createServer((req, res) => {
@@ -554,7 +566,7 @@ export async function createScopedRexHubProxy(opts: {
       return;
     }
 
-    if (pathname !== "/ws/peer" || !timingSafeBearerMatch(req.headers.authorization, allowedToken)) {
+    if (pathname !== "/ws/peer" || !isAuthorizedUpgrade(req.headers.authorization)) {
       defaultLog.warn("rex_forward_proxy_blocked_upgrade", {
         pathname,
         hasAuth: Boolean(req.headers.authorization),
@@ -2382,6 +2394,10 @@ export interface StartRexForwardOptions {
    * can traverse the Rex tunnel — blocking `/api/machines`, `/api/tokens`, `/api/sessions`, `/ws/client`.
    */
   allowedBearerToken?: string;
+  /** Optional constant-time verifier (alternative to raw `allowedBearerToken` when recreating forwards on hub restart). */
+  verifyBearerToken?: (rawToken: string) => boolean;
+  /** Optional callback fired when a running forward process exits unexpectedly after setup. */
+  onExit?: (code: number | null) => void;
   timeoutMs?: number;
   /** Injectable process spawner for unit tests. */
   spawnForward?: (
@@ -2417,20 +2433,22 @@ export async function startRexForwardShare(
   const bindAddress = opts.bindAddress ?? "*";
   const localHost = opts.localHubHost ?? "127.0.0.1";
   const bearerToken = typeof opts.allowedBearerToken === "string" ? opts.allowedBearerToken.trim() : "";
+  const verifyBearerToken = typeof opts.verifyBearerToken === "function" ? opts.verifyBearerToken : null;
 
-  if (bindAddress !== "127.0.0.1" && !bearerToken && !opts.spawnForward) {
+  if (bindAddress !== "127.0.0.1" && !bearerToken && !verifyBearerToken && !opts.spawnForward) {
     throw new Error(
-      `Refusing to start rex forward share with --bind ${bindAddress} without allowedBearerToken (would expose loopback pi-ws-server without auth).`,
+      `Refusing to start rex forward share with --bind ${bindAddress} without allowedBearerToken or verifyBearerToken (would expose loopback pi-ws-server without auth).`,
     );
   }
 
   let scopedProxy: ScopedRexHubProxyHandle | null = null;
   let forwardTargetPort = localHubPort;
-  if (bearerToken) {
+  if (bearerToken || verifyBearerToken) {
     scopedProxy = await createScopedRexHubProxy({
       targetHost: localHost,
       targetPort: localHubPort,
-      allowedBearerToken: bearerToken,
+      ...(bearerToken ? { allowedBearerToken: bearerToken } : {}),
+      ...(verifyBearerToken ? { verifyBearerToken } : {}),
     });
     forwardTargetPort = scopedProxy.port;
   }
@@ -2449,8 +2467,10 @@ export async function startRexForwardShare(
     let stdoutBuf = "";
     let stderrBuf = "";
     let settled = false;
+    let closedByCaller = false;
 
     const cleanup = () => {
+      closedByCaller = true;
       try {
         child.kill("SIGTERM");
       } catch {
@@ -2532,6 +2552,17 @@ export async function startRexForwardShare(
     child.on("close", (code: number | null) => {
       if (!settled) {
         fail(code ?? 1, stderrBuf.trim() || "rex forward share exited before printing a forwarded URL");
+        return;
+      }
+      scopedProxy?.close();
+      idShim.cleanup();
+      if (!closedByCaller) {
+        (deps.logger ?? defaultLog).warn?.("rex_forward_share_exited", { target: sshTarget, code });
+        try {
+          opts.onExit?.(code);
+        } catch {
+          /* ignore */
+        }
       }
     });
   });

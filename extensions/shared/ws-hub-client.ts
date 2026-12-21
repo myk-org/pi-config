@@ -27,9 +27,38 @@ import {
 
 const log = createLogger("ws-hub-client");
 
-const INITIAL_RECONNECT_MS = 500;
-const MAX_RECONNECT_MS = 10_000;
+export const WS_HUB_INITIAL_RECONNECT_MS = 500;
+export const WS_HUB_MAX_RECONNECT_MS = 20_000;
+export const WS_HUB_ENDPOINT_OVERRIDE_FILENAME = "ws-hub-endpoint.json";
 const DEFAULT_HEARTBEAT_MS = 30_000;
+
+/**
+ * Read a hub-refreshed WebSocket endpoint pointer (`$PI_CODING_AGENT_DIR/ws-hub-endpoint.json`)
+ * written by `pi-ws-server` when recreating loopback `rex forward share` tunnels after hub restart/reboot.
+ * Rejects symlinks, oversized files (>4096B), embedded credentials, non-`ws://`/`wss://` URLs,
+ * and overrides whose `instanceId` does not match `expectedInstanceId`.
+ */
+export function readWsHubEndpointOverride(agentDir?: string, expectedInstanceId?: string): string | null {
+  const dir = typeof agentDir === "string" ? agentDir.trim() : "";
+  if (!dir) return null;
+  const filePath = path.join(dir, WS_HUB_ENDPOINT_OVERRIDE_FILENAME);
+  try {
+    const st = fs.lstatSync(filePath);
+    if (!st.isFile() || st.size > 4096) return null;
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    const expected = typeof expectedInstanceId === "string" ? expectedInstanceId.trim() : "";
+    const fileInstanceId = typeof raw?.instanceId === "string" ? raw.instanceId.trim() : "";
+    if (expected && fileInstanceId && fileInstanceId !== expected) return null;
+    const candidate = typeof raw?.wsUrl === "string" ? raw.wsUrl.trim() : "";
+    if (!candidate) return null;
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") return null;
+    if (parsed.username || parsed.password || !parsed.hostname) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
 const DEFAULT_RPC_TIMEOUT_MS = 15_000;
 const WS_OPEN = 1;
 
@@ -48,9 +77,15 @@ export type WsHubClientHello = Omit<WsHubHelloMessage, "type" | "protocolVersion
 
 export interface WsHubClientOptions {
   url: string;
+  /** Optional dynamic URL resolver invoked on each connect/reconnect attempt (e.g. refreshed Rex forward URL). */
+  resolveUrl?: () => string | null;
   token?: string;
   hello?: WsHubClientHello;
   reconnect?: boolean;
+  /** Initial reconnect backoff delay in ms (default 500ms). */
+  initialReconnectMs?: number;
+  /** Maximum bounded reconnect backoff delay in ms (default 20_000ms); retries indefinitely. */
+  maxReconnectMs?: number;
   heartbeatMs?: number;
   defaultRpcTimeoutMs?: number;
   /** Unref the underlying TCP socket so short-lived child processes can exit cleanly. */
@@ -270,13 +305,21 @@ export class WsHubRpcError extends Error {
 
 export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
   const shouldReconnect = opts.reconnect ?? true;
+  const initialReconnectMs =
+    typeof opts.initialReconnectMs === "number" && Number.isFinite(opts.initialReconnectMs) && opts.initialReconnectMs > 0
+      ? Math.floor(opts.initialReconnectMs)
+      : WS_HUB_INITIAL_RECONNECT_MS;
+  const maxReconnectMs =
+    typeof opts.maxReconnectMs === "number" && Number.isFinite(opts.maxReconnectMs) && opts.maxReconnectMs >= initialReconnectMs
+      ? Math.floor(opts.maxReconnectMs)
+      : Math.max(initialReconnectMs, WS_HUB_MAX_RECONNECT_MS);
   const heartbeatMs = opts.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
   const defaultRpcTimeoutMs = opts.defaultRpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
   const unrefSocket = opts.unrefSocket === true;
 
   let ws: any = null;
   let closed = false;
-  let reconnectDelayMs = INITIAL_RECONNECT_MS;
+  let reconnectDelayMs = initialReconnectMs;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let alive = false;
@@ -357,8 +400,8 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
   function scheduleReconnect(): void {
     if (closed || !shouldReconnect || reconnectTimer) return;
     const delay = reconnectDelayMs;
-    reconnectDelayMs = Math.min(reconnectDelayMs * 2, MAX_RECONNECT_MS);
-    log.debug("ws_hub_schedule_reconnect", { url: opts.url, delayMs: delay });
+    reconnectDelayMs = Math.min(reconnectDelayMs * 2, maxReconnectMs);
+    log.debug("ws_hub_schedule_reconnect", { url: opts.url, delayMs: delay, maxReconnectMs });
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       if (!closed) openSocket();
@@ -454,6 +497,18 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
     if (closed) return;
     if (ws && (ws.readyState === WS_OPEN || ws.readyState === 0)) return;
 
+    let activeUrl = opts.url;
+    if (opts.resolveUrl) {
+      try {
+        const resolved = opts.resolveUrl();
+        if (typeof resolved === "string" && resolved.trim()) {
+          activeUrl = resolved.trim();
+        }
+      } catch {
+        /* keep default opts.url */
+      }
+    }
+
     const wsOpts: Record<string, unknown> = {};
     if (opts.token) {
       wsOpts.headers = { Authorization: `Bearer ${opts.token}` };
@@ -462,13 +517,13 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
     let socket: any;
     try {
       if (opts.createWebSocket) {
-        socket = opts.createWebSocket(opts.url, wsOpts);
+        socket = opts.createWebSocket(activeUrl, wsOpts);
       } else {
         const WsCtor = getWsCtor();
-        socket = new WsCtor(opts.url, wsOpts);
+        socket = new WsCtor(activeUrl, wsOpts);
       }
     } catch (err: any) {
-      log.warn("ws_hub_connect_error", { url: opts.url, error: err?.message ?? String(err) });
+      log.warn("ws_hub_connect_error", { url: activeUrl, error: err?.message ?? String(err) });
       scheduleReconnect();
       return;
     }
@@ -484,7 +539,7 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
       if (unrefSocket) {
         try { socket?._socket?.unref?.(); } catch {}
       }
-      reconnectDelayMs = INITIAL_RECONNECT_MS;
+      reconnectDelayMs = initialReconnectMs;
       log.debug("ws_hub_connected", { url: opts.url });
       startHeartbeat();
       if (helloState) {

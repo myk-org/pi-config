@@ -642,10 +642,10 @@ export interface DaemonClientAdapter<TConnectData = void> {
   getDisplayUrl?: (port: number, ctx?: any) => string;
   /** Dynamic enable predicate (evaluated fresh on connect, commands, and live settings updates). */
   isEnabled?: (ctx?: any) => boolean;
-  /** True when Pi is in remote-hub mode (`pi_ws_remote_url` set) and must never spawn/attach local daemons. */
+  /** True when Pi is in remote-hub mode (`pi_ws_remote_url` set) and must never spawn local daemons. */
   isRemoteHubMode?: (ctx?: any) => boolean;
   /**
-   * When `true`, allow `connect()` in remote-hub mode so hub-backed clients (e.g. `pidash`)
+   * When `true`, allow WebSocket `connect()` in remote-hub mode so hub-backed clients (e.g. `pidash`)
    * can register over the shared `WsHubClient` (`pi-ws-server`), while local daemon spawning
    * remains strictly disabled. Defaults to `false` (skip connecting local daemons like `pidiff`).
    */

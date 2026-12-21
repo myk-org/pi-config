@@ -212,7 +212,7 @@ export const DEFAULT_SSH_PORT = 22;
 export const DEFAULT_REMOTE_MAX_PEERS = 4;
 export const MAX_REMOTE_MAX_PEERS = 128;
 export const DEFAULT_REMOTE_PROBE_TIMEOUT_MS = 20_000;
-export const DEFAULT_REMOTE_HUB_LEASE_MS = 300_000;
+export const DEFAULT_REMOTE_HUB_LEASE_MS = 0;
 
 const FLOATING_LATEST_TAG_RE = /:latest$/i;
 const SAFE_PODMAN_IMAGE_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,255}$/;

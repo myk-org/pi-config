@@ -3837,6 +3837,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     podmanCpus: Number(readSettingFn(resolvedCwd, "coms_peer_sandbox_cpus")) || 4,
                     podmanMemory: String(readSettingFn(resolvedCwd, "coms_peer_sandbox_memory") || "4g"),
                     podmanPidsLimit: Number(readSettingFn(resolvedCwd, "coms_peer_sandbox_pids_limit")) || 512,
+                    hubLeaseMs: Math.max(0, Math.floor(Number(readSettingFn(resolvedCwd, "remote_peer_hub_lease_seconds")) || 0)) * 1000,
                     remoteMachinesEnabled: remoteEnabled,
                     createdBy: "agent",
                     parentSessionId: params.waitlistSessionId ?? resolveWaiterSessionId(),

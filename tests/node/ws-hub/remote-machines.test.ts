@@ -1057,6 +1057,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
       localHubHttpBaseUrl: "http://127.0.0.1:19192",
       agentDir: tmp,
       podmanImage: "localhost/pi-peer:8f00d03ffecf",
+      hubLeaseMs: 60_000,
       remoteMachinesEnabled: true,
     };
 
@@ -4675,20 +4676,25 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
       });
     }
 
-    async function openRemoteSocket() {
-      const tok = server.tokenStore.mint({ role: "peer", remote: true, machine: rec.machine.alias });
+    async function openRemoteSocket(label?: string) {
+      const tok = server.tokenStore.mint({
+        role: "peer",
+        remote: true,
+        machine: rec.machine.alias,
+        ...(label ? { label } : {}),
+      });
       const conn = await connectWsPeer(server.port, tok.token);
       assert.equal(conn.ok, true);
       if (!conn.ok) throw new Error("failed to connect remote peer");
       return conn.ws;
     }
 
-    // 2 supervised remote peers (hello + coms.register)
+    // 2 supervised remote peers (hello + coms.register with hub-minted remote-rex peer token)
     for (const [idx, peerName] of [
       [1, "remote-worker-1"],
       [2, "remote-worker-2"],
     ] as const) {
-      const ws = await openRemoteSocket();
+      const ws = await openRemoteSocket(`remote-rex:${rec.machine.alias}:${peerName}@demo`);
       const sid = `e2e-sup-${idx}`;
       await sendHello(ws, { sessionId: sid, supervised: true });
       await sendPeerRpc(ws, `reg-${idx}`, "coms", "coms.register", {

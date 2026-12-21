@@ -124,6 +124,10 @@ export interface SupervisionRecord {
   remotePid?: number | null;
   /** Workspace directory path on the remote machine. */
   remoteWorkspace?: string | null;
+  /** Bind-mounted agent directory on the remote machine (used to refresh ws-hub-endpoint.json on loopback hub restart). */
+  remoteAgentDir?: string | null;
+  /** True when spawned via loopback `rex forward share` so `pi-ws-server` recreates the scoped forward on startup. */
+  usedRexForward?: boolean;
   /** Hub token ID minted for this remote peer (revoked on kill). */
   wsTokenId?: string | null;
   /** Copyable `ssh -F /dev/null` attach command for this remote peer. */

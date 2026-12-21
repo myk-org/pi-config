@@ -279,6 +279,15 @@
     "global_only": true,
     "group": "Remote Machines"
   },
+  "remote_peer_hub_lease_seconds": {
+    "description": "Seconds a remote Podman peer tolerates an unreachable pi-ws-server hub before self-terminating (0 = never auto-kill on hub disconnect, so remote peers survive hub-host sleep/suspend/reboot until explicitly stopped via coms_peer_kill; global-only)",
+    "type": "int",
+    "env": "PI_REMOTE_PEER_HUB_LEASE_SECONDS",
+    "default": 0,
+    "min": 0,
+    "global_only": true,
+    "group": "Remote Machines"
+  },
   "pi_ws_hub_token": {
     "description": "Reusable static hub bearer token accepted by pi-ws-server /ws/peer for zero-registration remote Pi connections (auto-generated once on first use; viewable locally; global-only)",
     "type": "string",

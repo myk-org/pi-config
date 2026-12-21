@@ -33,9 +33,11 @@ import {
 import { hasInteractiveTui, isHeadlessChildSession } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
+import { resolvePiAgentDir } from "../shared/pi-agent-dir.js";
 import { parseRemoteWsUrl } from "../shared/remote-machines.js";
 import {
   createWsHubClient,
+  readWsHubEndpointOverride,
   resolveWsHubConnection,
   type WsHubClient,
   type WsHubConnectionTarget,
@@ -881,6 +883,12 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
 
     const connectedClient = createWsHubClient({
       url,
+      ...(isPodmanPeer || isRemoteHubMode(cwd)
+        ? {
+            resolveUrl: () =>
+              readWsHubEndpointOverride(resolvePiAgentDir(), (process.env.PI_COMS_INSTANCE_ID || "").trim() || undefined),
+          }
+        : {}),
       token: resolvedToken,
       ...(isSupervisedPeer && Boolean(resolvedToken)
         ? {

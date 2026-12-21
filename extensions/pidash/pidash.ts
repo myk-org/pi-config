@@ -164,8 +164,10 @@ function createSharedWsHubSocketAdapter(
   };
 
   const offWelcome = sharedClient.onWelcome(() => {
-    if (closed || readyState === 1) return;
+    if (closed) return;
     readyState = 1;
+    // Always re-emit "open" on every welcome so PiDash re-sends runtime registration
+    // after hub-host sleep/suspend/reboot even if the socket opened before welcome arrived.
     emitter.emit("open");
   });
 
