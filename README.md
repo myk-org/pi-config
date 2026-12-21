@@ -208,16 +208,13 @@ Forked from [disler/pi-vs-claude-code](https://github.com/disler/pi-vs-claude-co
 
 ## Installation
 
-Install `pi` first (`npm install -g @earendil-works/pi-coding-agent`). On Linux distros with system-packaged Node.js
-(root-owned `/usr` or `/usr/local` npm prefix), configure a user-writable npm prefix first or install `pi` with `sudo`:
+Install `pi` with the official standalone installer. It pins dependencies, enables `pi update`, and can install Node.js 22.19+ when needed:
 
 ```bash
-mkdir -p ~/.npm-global && npm config set prefix ~/.npm-global
-export PATH="$HOME/.npm-global/bin:$PATH"
-npm install -g @earendil-works/pi-coding-agent
+curl -fsSL https://pi.dev/install.sh | sh
 ```
 
-Install from npm — no git clone of this repo (`myk-pi-tools` runs on demand via `uvx myk-pi-tools@latest`):
+Install from npm with no git clone of this repo (`myk-pi-tools` runs on demand via `uvx myk-pi-tools@latest`):
 
 ```bash
 pi install npm:pi-orchestrator-config
@@ -225,7 +222,9 @@ pi install npm:@myk-org/pi-vertex-claude   # optional Vertex Claude models
 pi install npm:pi-web-access               # optional web search/fetch
 ```
 
-Or run the interactive installer (downloads the script only; packages still come from npm/PyPI):
+Or run the interactive installer (downloads the script only; packages still come from npm/PyPI). On Linux and macOS,
+it auto-installs missing `uv` (`https://astral.sh/uv/install.sh`) and `pi` (`https://pi.dev/install.sh`) over HTTPS to
+a `0o700` temp file:
 
 ```bash
 uv run https://raw.githubusercontent.com/myk-org/pi-config/main/scripts/install.py
@@ -239,14 +238,15 @@ uv run scripts/install.py
 
 The installer covers:
 
-- **Pi Packages** — pi-config, pi-vertex-claude, pi-web-access
-- **Python Tools** — prek
-- **npm Packages** — agent-browser, trail-code (`@trailhq/trail-code`)
-- **Browser Automation** — agent-browser Chromium (`agent-browser install --with-deps`)
-- **Environment Setup** — gitignore configuration
-- **Workflow CLI Tools** — optional `qodo` (SHA-256 verified official installer into `~/.qodo/bin`), `rtk` (SHA-256 verified release tarball
-  into `~/.local/bin`, `RTK_TELEMETRY_DISABLED=1`), and `gh` (skipped when already installed; clear manual hint when no package manager is
-  available)
+- **Pi Packages.** `pi-config`, `pi-vertex-claude`, `pi-web-access`.
+- **Python Tools.** `prek`.
+- **npm Packages.** `agent-browser`, `trail-code` (`@trailhq/trail-code`).
+- **Browser Automation.** `agent-browser` Chromium (`agent-browser install --with-deps`).
+- **Environment Setup.** Gitignore configuration.
+- **Workflow CLI Tools.** Optional `qodo` (SHA-256 verified official installer into `~/.qodo/bin`), `rtk` (SHA-256 verified release tarball
+  into `~/.local/bin`, `RTK_TELEMETRY_DISABLED=1`), `gh` (skipped when already installed; manual hint when no package manager is
+  available), `rex` (Rex server and CLI for remote peers), and `podman` (rootless container engine for isolated peer sandboxes,
+  selectable interactively and included in `--all` on Linux via `dnf`/`apt-get` when running as root or with passwordless `sudo`).
 
 If you want LSP diagnostics, install a dedicated community Pi package (such as `pi-lens`) from [pi.dev/packages](https://pi.dev/packages) via `pi install`.
 
@@ -255,6 +255,9 @@ For non-interactive (CI) usage:
 ```bash
 uv run scripts/install.py --all
 ```
+
+In `--all` mode, the installer skips interactive prompts and `questionary`. If soft prerequisites (`git`, `node`, `uv`)
+are missing, it prints a warning and continues with limited features.
 
 Need container isolation for parallel worker peers? Enable opt-in rootless Podman sandboxes for supervised COMS peers
 (`coms_peer_sandbox: "podman"`, built from `Containerfile.peer`) — see

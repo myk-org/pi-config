@@ -1255,12 +1255,15 @@ def test_check_prereqs_quiet_exits_nonzero_when_pi_missing(
     install = importlib.import_module("install")
     monkeypatch.setattr(install.shutil, "which", lambda name: None if name == "pi" else f"/usr/bin/{name}")
     monkeypatch.setattr(install, "_run_quiet", lambda _cmd: "v22.22.0")
+    monkeypatch.setattr(install, "install_pi", lambda: (_ for _ in ()).throw(RuntimeError("offline")))
 
     with pytest.raises(SystemExit) as exc_info:
         install.check_prereqs_quiet()
 
     assert exc_info.value.code == 1
-    assert "Cannot continue without pi." in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Cannot continue without pi." in out
+    assert "https://pi.dev/install.sh" in out
 
 
 @pytest.mark.parametrize(
@@ -1399,6 +1402,8 @@ def test_install_standalone_fallback_matches_install_sources_constants(
     monkeypatch.setitem(sys.modules, spec.name, standalone)
     spec.loader.exec_module(standalone)
 
+    assert standalone.UV_INSTALLER_URL == install_sources.UV_INSTALLER_URL
+    assert standalone.PI_INSTALLER_URL == install_sources.PI_INSTALLER_URL
     assert standalone.QODO_INSTALLER_URL == install_sources.QODO_INSTALLER_URL
     assert standalone.QODO_INSTALLER_SHA256 == install_sources.QODO_INSTALLER_SHA256
     assert standalone.QODO_BIN_DIR_REL == install_sources.QODO_BIN_DIR_REL
@@ -1485,12 +1490,13 @@ def test_workflow_cli_tools_step_wiring_and_detection(monkeypatch: pytest.Monkey
     monkeypatch.setattr(install, "ARCH", "x86_64")
     monkeypatch.delenv("QODO_HOME", raising=False)
 
-    # Nothing installed: step 6 wires qodo/rtk/gh install fns and auto-selects them.
+    # Nothing installed: step 6 wires qodo/rtk/gh/rex/podman install fns and auto-selects them.
     monkeypatch.setattr(install, "HOME", tmp_path)
+    monkeypatch.setattr(install.os, "geteuid", lambda: 0)
     monkeypatch.setattr(
         install.shutil,
         "which",
-        lambda name: f"/usr/bin/{name}" if name in {"node", "curl", "brew"} else None,
+        lambda name: f"/usr/bin/{name}" if name in {"node", "curl", "brew", "dnf"} else None,
     )
     monkeypatch.setattr(install, "_run_quiet", lambda _cmd: "")
 
@@ -1498,20 +1504,28 @@ def test_workflow_cli_tools_step_wiring_and_detection(monkeypatch: pytest.Monkey
     assert len(steps) == install.TOTAL_STEPS == 6
     assert steps[5].title == "Workflow CLI Tools"
     tools = {t.name: t for t in steps[5].tools}
-    assert set(tools.keys()) == {"qodo", "rtk", "gh", "rex"}
+    assert set(tools.keys()) == {"qodo", "rtk", "gh", "rex", "podman"}
     assert tools["qodo"].install_fn is install.install_qodo
     assert tools["rtk"].install_fn is install.install_rtk
     assert tools["gh"].install_fn is install.install_gh
     assert tools["rex"].install_fn is install.install_rex
+    assert tools["podman"].install_fn is install.install_podman
     assert tools["gh"].install_cmd == "brew install gh"
-    for name in ("qodo", "rtk", "gh", "rex"):
+    assert tools["podman"].install_cmd == "dnf install -y podman"
+    for name in ("qodo", "rtk", "gh", "rex", "podman"):
         assert tools[name].installed is False
         assert tools[name].disabled == ""
         assert tools[name] in install.auto_select_all(steps)
 
-    # Installed binaries under HOME: all four detected, none auto-selected.
+    # Installed binaries under HOME: all five detected, none auto-selected.
     home = tmp_path / "home"
-    for rel in (".qodo/bin/qodo", ".local/bin/rtk", ".local/bin/gh", ".local/bin/rex"):
+    for rel in (
+        ".qodo/bin/qodo",
+        ".local/bin/rtk",
+        ".local/bin/gh",
+        ".local/bin/rex",
+        ".local/bin/podman",
+    ):
         p = home / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("#!/bin/sh\n")
@@ -1525,7 +1539,7 @@ def test_workflow_cli_tools_step_wiring_and_detection(monkeypatch: pytest.Monkey
     steps = install.build_steps(_prereqs())
     tools = {t.name: t for t in steps[5].tools}
     selected = install.auto_select_all(steps)
-    for name in ("qodo", "rtk", "gh", "rex"):
+    for name in ("qodo", "rtk", "gh", "rex", "podman"):
         assert tools[name].installed is True
         assert tools[name] not in selected
 
@@ -2264,3 +2278,393 @@ def test_prereq_checks_include_dnf_git_hint_when_git_missing(
     prereqs = getattr(install, fn_name)()
     assert prereqs["git"] is False
     assert "dnf install git" in capsys.readouterr().out
+
+
+def test_prereq_pi_hint_uses_official_installer_url() -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    assert install._PREREQ_HINTS["pi"] == "Install: curl -fsSL https://pi.dev/install.sh | sh"
+
+
+def test_install_uv_downloads_official_installer_and_verifies_version(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(install, "HOME", home)
+    monkeypatch.setattr(install, "SYSTEM", "Linux")
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.delenv("XDG_BIN_HOME", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.setattr(install, "_PATH_NOTICE_DIRS", [])
+    monkeypatch.setattr(install, "_NPM_GLOBAL_BIN_NOTICE", None)
+    monkeypatch.setattr(
+        install.shutil,
+        "which",
+        lambda name: f"/usr/bin/{name}" if name in {"sh", "curl"} else None,
+    )
+
+    fetched_urls: list[str] = []
+    fake_script = b"#!/bin/sh\nexit 0\n"
+
+    def fake_https_get(url: str, **_kwargs: Any) -> bytes:
+        fetched_urls.append(url)
+        return fake_script
+
+    seen: list[list[str]] = []
+    observed_modes: list[int] = []
+    uv_bin = home / ".local/bin/uv"
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(cmd)
+        if cmd[0] == "sh":
+            script = Path(cmd[1])
+            observed_modes.append(stat.S_IMODE(script.stat().st_mode))
+            assert script.read_bytes() == fake_script
+            uv_bin.parent.mkdir(parents=True, exist_ok=True)
+            uv_bin.write_text("#!/bin/sh\necho uv 0.6.0\n")
+            uv_bin.chmod(0o755)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="uv 0.6.0\n", stderr="")
+
+    monkeypatch.setattr(install, "_https_get", fake_https_get)
+    monkeypatch.setattr(install.subprocess, "run", fake_run)
+
+    install.install_uv()
+
+    assert fetched_urls == ["https://astral.sh/uv/install.sh"]
+    assert observed_modes == [0o700]
+    assert seen[0][0] == "sh"
+    assert seen[0][1].endswith("install.sh")
+    assert seen[1] == [str(uv_bin.resolve()), "--version"]
+    assert os.environ["PATH"].split(os.pathsep)[0] == str(uv_bin.parent.resolve())
+
+
+def test_check_prereqs_auto_installs_missing_uv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    monkeypatch.setattr(install, "HOME", tmp_path)
+    monkeypatch.delenv("XDG_BIN_HOME", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.setattr(install.shutil, "which", lambda name: None if name == "uv" else f"/usr/bin/{name}")
+    monkeypatch.setattr(install, "_run_quiet", lambda _cmd: "v22.22.0")
+
+    called: list[bool] = []
+    monkeypatch.setattr(install, "install_uv", lambda: called.append(True))
+
+    prereqs = install.check_prereqs(auto_all=True)
+
+    assert called == [True]
+    assert prereqs["uv"] is True
+
+
+def test_install_pi_downloads_official_installer_and_verifies_version(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(install, "HOME", home)
+    monkeypatch.setattr(install, "SYSTEM", "Linux")
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.delenv("PI_CODING_AGENT_DIR", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.setattr(install, "_PATH_NOTICE_DIRS", [])
+    monkeypatch.setattr(install, "_NPM_GLOBAL_BIN_NOTICE", None)
+    monkeypatch.setattr(
+        install.shutil,
+        "which",
+        lambda name: f"/usr/bin/{name}" if name in {"sh", "curl", "node", "npm"} else None,
+    )
+
+    fetched_urls: list[str] = []
+    fake_script = b"#!/bin/sh\nexit 0\n"
+
+    def fake_https_get(url: str, **_kwargs: Any) -> bytes:
+        fetched_urls.append(url)
+        return fake_script
+
+    seen: list[list[str]] = []
+    observed_modes: list[int] = []
+    pi_bin = home / ".local/bin/pi"
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(cmd)
+        if cmd == ["node", "--version"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="v22.20.0\n", stderr="")
+        if cmd[0] == "sh":
+            script = Path(cmd[1])
+            observed_modes.append(stat.S_IMODE(script.stat().st_mode))
+            assert script.read_bytes() == fake_script
+            pi_bin.parent.mkdir(parents=True, exist_ok=True)
+            pi_bin.write_text("#!/bin/sh\necho 1.2.3\n")
+            pi_bin.chmod(0o755)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="1.2.3\n", stderr="")
+
+    monkeypatch.setattr(install, "_https_get", fake_https_get)
+    monkeypatch.setattr(install.subprocess, "run", fake_run)
+
+    install.install_pi()
+
+    assert fetched_urls == ["https://pi.dev/install.sh"]
+    assert observed_modes == [0o700]
+    sh_cmds = [cmd for cmd in seen if cmd[0] == "sh"]
+    assert len(sh_cmds) == 1
+    assert sh_cmds[0][1].endswith("install.sh")
+    assert seen[-1] == [str(pi_bin.resolve()), "--version"]
+    assert os.environ["PATH"].split(os.pathsep)[0] == str(pi_bin.parent.resolve())
+
+
+def test_install_pi_prepends_agent_bin_and_standalone_node_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.chdir(home)
+    monkeypatch.setattr(install, "HOME", home)
+    monkeypatch.setattr(install, "SYSTEM", "Linux")
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.delenv("PI_CODING_AGENT_DIR", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.setattr(install, "_PATH_NOTICE_DIRS", [])
+    monkeypatch.setattr(install, "_NPM_GLOBAL_BIN_NOTICE", None)
+    monkeypatch.setattr(
+        install.shutil,
+        "which",
+        lambda name: f"/usr/bin/{name}" if name in {"sh", "curl"} else None,
+    )
+    monkeypatch.setattr(install, "_https_get", lambda _url, **_kwargs: b"#!/bin/sh\nexit 0\n")
+
+    pi_bin = home / ".pi/agent/bin/pi"
+    node_bin = home / ".local/share/pi-node/current/bin/node"
+
+    def fake_run_installer(
+        script_path: Path, _env: dict[str, str], *, needs_node_tty: bool
+    ) -> subprocess.CompletedProcess[str]:
+        assert needs_node_tty is True
+        for binary in (pi_bin, node_bin):
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            binary.write_text("#!/bin/sh\nexit 0\n")
+            binary.chmod(0o755)
+        return subprocess.CompletedProcess(["sh", str(script_path)], 0, stdout="", stderr="")
+
+    monkeypatch.setattr(install, "_run_pi_installer", fake_run_installer)
+    monkeypatch.setattr(
+        install.subprocess,
+        "run",
+        lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, stdout="1.2.3\n", stderr=""),
+    )
+
+    install.install_pi()
+
+    path_parts = os.environ["PATH"].split(os.pathsep)
+    agent_bin_str = str(pi_bin.parent.resolve())
+    node_bin_str = str(node_bin.parent.resolve())
+    assert agent_bin_str in path_parts
+    assert node_bin_str in path_parts
+    assert path_parts.index(agent_bin_str) < path_parts.index("/usr/bin")
+    assert path_parts.index(node_bin_str) < path_parts.index("/usr/bin")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY required")
+def test_run_pi_installer_with_pty_auto_confirms_prompts(tmp_path: Path) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    script = tmp_path / "fake-pi-install.sh"
+    script.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "printf 'Missing Node.js. Install them now? [Y/n] ' >/dev/tty\n"
+        "IFS= read -r ans1 </dev/tty\n"
+        "printf 'Choose an action:\\n  y) Install standalone Node\\n  n) Do nothing\\n' >/dev/tty\n"
+        "old_stty=$(stty -g </dev/tty)\n"
+        "stty -icanon -echo min 1 time 0 </dev/tty\n"
+        "ans2=$(dd bs=1 count=1 </dev/tty 2>/dev/null)\n"
+        'stty "$old_stty" </dev/tty\n'
+        "printf 'Add ~/.pi/agent/bin to your PATH in ~/.bashrc? [Y/n] ' >/dev/tty\n"
+        "IFS= read -r ans3 </dev/tty\n"
+        'printf \'ans1=%s\\nans2=%s\\nans3=%s\\n\' "$ans1" "$ans2" "$ans3"\n'
+    )
+    script.chmod(0o700)
+
+    result = install._run_pi_installer_with_pty(script, os.environ.copy(), timeout=15)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["ans1=y", "ans2=y", "ans3=y"]
+
+
+def test_check_prereqs_auto_installs_missing_pi_and_reprobes_node(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(install, "HOME", home)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.delenv("PI_CODING_AGENT_DIR", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.setattr(install, "_PATH_NOTICE_DIRS", [])
+    monkeypatch.setattr(install, "_NPM_GLOBAL_BIN_NOTICE", None)
+    monkeypatch.setattr(
+        install.shutil,
+        "which",
+        lambda name: None if name in {"pi", "node"} else f"/usr/bin/{name}",
+    )
+    monkeypatch.setattr(install, "_run_quiet", lambda _cmd: "v22.22.0")
+
+    called: list[bool] = []
+    standalone_node = home / ".local/share/pi-node/current/bin/node"
+
+    def fake_install_pi() -> None:
+        called.append(True)
+        standalone_node.parent.mkdir(parents=True, exist_ok=True)
+        standalone_node.write_text("#!/bin/sh\necho v22.22.0\n")
+        standalone_node.chmod(0o755)
+
+    monkeypatch.setattr(install, "install_pi", fake_install_pi)
+
+    prereqs = install.check_prereqs(auto_all=True)
+
+    assert called == [True]
+    assert prereqs["pi"] is True
+    assert prereqs["node"] is True
+
+
+def test_install_podman_runs_dnf_and_verifies_version(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    monkeypatch.setattr(install, "HOME", tmp_path)
+    monkeypatch.setattr(install, "SYSTEM", "Linux")
+    monkeypatch.setattr(install.os, "geteuid", lambda: 0)
+
+    seen: list[list[str]] = []
+    installed_now = False
+
+    def fake_which(name: str) -> str | None:
+        if name == "dnf":
+            return "/usr/bin/dnf"
+        if name == "podman" and installed_now:
+            return "/usr/bin/podman"
+        return None
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal installed_now
+        seen.append(cmd)
+        if cmd == ["dnf", "install", "-y", "podman"]:
+            installed_now = True
+        return subprocess.CompletedProcess(cmd, 0, stdout="podman version 5.4.0\n", stderr="")
+
+    monkeypatch.setattr(install.shutil, "which", fake_which)
+    monkeypatch.setattr(install.subprocess, "run", fake_run)
+
+    install.install_podman()
+
+    assert seen == [["dnf", "install", "-y", "podman"], ["/usr/bin/podman", "--version"]]
+
+
+def test_install_podman_runs_apt_get_update_and_install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    monkeypatch.setattr(install, "HOME", tmp_path)
+    monkeypatch.setattr(install, "SYSTEM", "Linux")
+    monkeypatch.setattr(install.os, "geteuid", lambda: 0)
+
+    seen: list[tuple[list[str], dict[str, Any]]] = []
+    installed_now = False
+
+    def fake_which(name: str) -> str | None:
+        if name == "apt-get":
+            return "/usr/bin/apt-get"
+        if name == "podman" and installed_now:
+            return "/usr/bin/podman"
+        return None
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal installed_now
+        seen.append((cmd, kwargs))
+        if cmd == ["apt-get", "install", "-y", "podman"]:
+            installed_now = True
+        return subprocess.CompletedProcess(cmd, 0, stdout="podman version 5.4.0\n", stderr="")
+
+    monkeypatch.setattr(install.shutil, "which", fake_which)
+    monkeypatch.setattr(install.subprocess, "run", fake_run)
+
+    install.install_podman()
+
+    assert [cmd for cmd, _ in seen] == [
+        ["apt-get", "update"],
+        ["apt-get", "install", "-y", "podman"],
+        ["/usr/bin/podman", "--version"],
+    ]
+    assert seen[0][1]["env"]["DEBIAN_FRONTEND"] == "noninteractive"
+    assert seen[1][1]["env"]["DEBIAN_FRONTEND"] == "noninteractive"
+
+
+@pytest.mark.parametrize(
+    ("system", "available_bins", "euid", "expected_hint"),
+    [
+        ("Darwin", {"brew"}, 501, "brew install podman"),
+        ("Linux", set(), 0, "dnf/apt install podman"),
+        ("Linux", {"dnf"}, 1000, "dnf/apt install podman"),
+    ],
+)
+def test_podman_step_disabled_without_linux_pkg_manager(
+    system: str,
+    available_bins: set[str],
+    euid: int,
+    expected_hint: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    monkeypatch.setattr(install, "HOME", tmp_path)
+    monkeypatch.setattr(install, "SYSTEM", system)
+    monkeypatch.setattr(install, "ARCH", "x86_64")
+    monkeypatch.setattr(install.os, "geteuid", lambda: euid)
+    monkeypatch.setattr(
+        install.shutil,
+        "which",
+        lambda name: f"/usr/bin/{name}" if name in available_bins else None,
+    )
+    monkeypatch.setattr(install, "_run_quiet", lambda _cmd: "")
+
+    steps = install.build_steps(_prereqs())
+    podman_tool = next(t for t in steps[5].tools if t.name == "podman")
+
+    assert podman_tool.installed is False
+    assert "install manually:" in podman_tool.disabled
+    assert expected_hint in podman_tool.disabled
+    assert podman_tool.install_fn is None
+    assert podman_tool not in install.auto_select_all(steps)
+
+
+def test_check_prereqs_auto_all_skips_questionary_when_soft_prereq_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    monkeypatch.setitem(sys.modules, "questionary", None)
+    monkeypatch.setattr(
+        install,
+        "_load_questionary",
+        lambda: (_ for _ in ()).throw(AssertionError("_load_questionary must not be called")),
+    )
+    monkeypatch.setattr(install, "HOME", tmp_path)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.setattr(
+        install.shutil,
+        "which",
+        lambda name: None if name in {"git", "node"} else f"/usr/bin/{name}",
+    )
+
+    prereqs = install.check_prereqs(auto_all=True)
+    out = capsys.readouterr().out
+
+    assert prereqs == {"node": False, "git": False, "pi": True, "uv": True}
+    assert "Some prerequisites missing. Dependent tools will be skipped." in out
