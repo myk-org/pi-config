@@ -818,7 +818,6 @@ export function collectMachines(
         try {
           const plan = buildRexAttachPlan(m, {
             containerName: container ?? undefined,
-            workspaceDir: row.cwd || undefined,
             rexBlock: activeLocalRexBlock,
             remoteCaller: opts.remoteCaller,
           });
@@ -884,13 +883,9 @@ export function collectMachines(
           }
         : {}),
       livePeers: peersByMachine.get(m.alias) ?? [],
-      ...(m.backend === "podman"
-        ? {
-            imageStatus: buildRemoteMachineImageStatusView(m.alias, podmanTargetImage, persistedStatuses, {
-              remoteCaller: opts.remoteCaller,
-            }),
-          }
-        : {}),
+      imageStatus: buildRemoteMachineImageStatusView(m.alias, podmanTargetImage, persistedStatuses, {
+        remoteCaller: opts.remoteCaller,
+      }),
     };
   });
   if (opts.remoteCaller) {
@@ -1026,7 +1021,6 @@ export function collectPeers(
             }
             attachCommand = buildRexAttachPlan(machineRec, {
               containerName: container ?? undefined,
-              workspaceDir: row.cwd || undefined,
               rexBlock: peerRexBlock,
               remoteCaller: opts.remoteCaller,
             }).command;

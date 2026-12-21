@@ -412,14 +412,27 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
           }
         : parsed;
 
-      const effectiveParsed = isSupervisedPodmanPeer
+      const helloRemote = helloInfo?.session.remote === true;
+      const helloMachine =
+        helloRemote && typeof helloInfo?.session.machine === "string" && helloInfo.session.machine.trim()
+          ? helloInfo.session.machine.trim()
+          : undefined;
+      const stampedRemoteParsed = helloInfo
         ? {
             ...mergedSubagentParsed,
-            container: true,
-            localhostOnly: true,
-            ...(mergedSubagentParsed.subagentChild !== true ? { supervisedPeer: true } : {}),
+            remote: helloRemote ? true : undefined,
+            machine: helloRemote ? (helloMachine ?? undefined) : undefined,
           }
         : mergedSubagentParsed;
+
+      const effectiveParsed = isSupervisedPodmanPeer
+        ? {
+            ...stampedRemoteParsed,
+            container: true,
+            localhostOnly: true,
+            ...(stampedRemoteParsed.subagentChild !== true ? { supervisedPeer: true } : {}),
+          }
+        : stampedRemoteParsed;
 
       const piClient = registerPidashSession(piClients, socketRef, effectiveParsed, broadcastFromStateHelper);
       if (!piClient) return;

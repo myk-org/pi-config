@@ -46,10 +46,9 @@ function formatMachinesCopyText(
   if (machines.length === 0) return `${headerLines.join("\n")}\nNo remote machines configured.`;
   const rows = machines.map((m) => {
     const status = m.enabled ? "enabled" : "disabled";
-    const img =
-      m.backend === "podman" && m.imageStatus
-        ? `, image=${m.imageStatus.syncState}${m.imageStatus.targetImage ? ` (${m.imageStatus.targetImage})` : ""}`
-        : "";
+    const img = m.imageStatus
+      ? `, image=${m.imageStatus.syncState}${m.imageStatus.targetImage ? ` (${m.imageStatus.targetImage})` : ""}`
+      : "";
     return `${m.alias} (${m.backend}, rex, ${status}, ${m.activePeers}/${m.maxPeers} peers${img}) — ${m.user}@${m.host}:${m.port}`;
   });
   return [...headerLines, ...rows].join("\n");
@@ -530,7 +529,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                     </span>
                   )}
                   <span className="px-1 py-0 rounded border border-border text-[9px] text-cyan-700 dark:text-cyan-400 shrink-0">
-                    {m.backend === "podman" ? "🐳 podman" : "💻 native"}
+                    🐳 podman
                   </span>
                   <span
                     className={cn(
@@ -553,7 +552,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                   </span>
                 </div>
 
-                {m.backend === "podman" && (m.imageStatus || podmanTargetImage) && (
+                {(m.imageStatus || podmanTargetImage) && (
                   <div
                     data-testid="remote-machine-image-status"
                     className="rounded border border-border/70 bg-muted/20 px-1.5 py-1 space-y-1 text-[9.5px] min-w-0"
@@ -603,7 +602,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                 )}
 
                 <div className="flex items-center justify-end gap-1 flex-wrap min-w-0">
-                  {enabled && hubToken && m.backend === "podman" && (
+                  {enabled && hubToken && (
                     <button
                       type="button"
                       data-testid="remote-machine-sync-image-btn"

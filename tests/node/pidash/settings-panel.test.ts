@@ -917,7 +917,7 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
           stored: undefined,
           effective: [
             { alias: "gpu-box", host: "100.64.0.12", port: 22, user: "dev", backend: "podman" },
-            { alias: "arm-node", host: "100.64.0.13", port: 22, user: "dev", backend: "native" },
+            { alias: "arm-node", host: "100.64.0.13", port: 22, user: "dev", backend: "podman" },
           ],
           source: "G",
           globalOnly: true,

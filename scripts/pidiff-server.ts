@@ -202,7 +202,7 @@ function worktreesFingerprint(worktrees: readonly WorktreeInfo[]): string {
 function resolveSessionRemoteAttachCommand(
   machineAlias: string | null,
   containerName: string | undefined,
-  workspaceDir: string,
+  _workspaceDir: string,
   includeIdentityFile: boolean,
 ): string | null {
   if (!machineAlias) return null;
@@ -214,7 +214,6 @@ function resolveSessionRemoteAttachCommand(
     if (!machine) return null;
     return buildRexAttachPlan(machine, {
       containerName: containerName?.trim() || undefined,
-      workspaceDir: workspaceDir.trim() || undefined,
       remoteCaller: !includeIdentityFile,
     }).command;
   } catch {

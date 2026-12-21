@@ -1,9 +1,10 @@
 /**
  * Unit tests for remote peer helpers, config bundle sanitization, GitHub token isolation,
- * native supervisor fail-fast, SSH identityFile quoting, and /coms-machines single-key removal.
+ * Podman-only fail-closed enforcement, SSH port default 22 UX, SSH identityFile quoting,
+ * and /coms-machines single-key removal.
  */
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as path from "node:path";
@@ -11,6 +12,7 @@ import { describe, it } from "node:test";
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import {
   openComsMachinesOverlay,
+  promptAddMachine,
   type ComsMachinesOverlayDeps,
   type RemoteMachineView,
 } from "../../../extensions/coms/coms-machines-ui.js";
@@ -62,10 +64,7 @@ function makeProbeOk(machine: RemoteMachineRecord): RemoteMachineProbeResult {
     reverseHubOk: true,
     hubProbeUrl: "http://10.0.0.1:7878/api/health",
     versions: {
-      node: "22.19.0",
-      pi: "1.4.0",
-      git: "2.47.0",
-      podman: machine.backend === "podman" ? "5.2.0" : null,
+      podman: "5.2.0",
     },
     errors: [],
     latencyMs: 12,
@@ -674,9 +673,12 @@ describe("planPeerKills remote supervision guardrails", () => {
   });
 });
 
-describe("spawnRemoteSupervisedPeer native launch fail-fast", () => {
-  it("exits non-zero when synced supervisor is absent and never falls back to pi --mode rpc", async () => {
-    const machine = makeMachine({ alias: "native-box", backend: "native" });
+describe("spawnRemoteSupervisedPeer Podman-only fail-closed (#1962)", () => {
+  it("rejects backend: 'native' without invoking Rex", async () => {
+    const machine = {
+      ...makeMachine({ alias: "native-box" }),
+      backend: "native" as unknown as "podman",
+    };
     const remoteHome = makeTempDir("remote-native-home-");
     const rexCalls: CapturedRexCall[] = [];
 
@@ -685,22 +687,90 @@ describe("spawnRemoteSupervisedPeer native launch fail-fast", () => {
         remoteMachinesEnabled: true,
       }),
     );
-    assert.equal(result.ok, true);
+    assert.equal(result.ok, false);
+    assert.match(result.message, /unsandboxed remote backend "native" is disabled.*podman/i);
+    assert.equal(rexCalls.length, 0);
+  });
+});
 
-    const launchCall = rexCalls.find((c) => c.stdinData.includes("coms-peer-supervisor.mjs"));
-    assert.ok(launchCall, "expected native supervisor launch script");
-    assert.doesNotMatch(launchCall.stdinData, /pi\s+--mode\s+rpc/);
+describe("promptAddMachine SSH port default 22 and Podman-only (#1962)", () => {
+  it("defaults SSH port to 22 when input is empty", async () => {
+    const prompts: Array<{ title: string; placeholder?: string }> = [];
+    const answers = ["gpu-box", "100.64.0.12", "", "", "", ""];
+    let idx = 0;
 
-    // Materialize peer.env in remoteHome WITHOUT creating _runtime/scripts/coms-peer-supervisor.mjs
-    const peerBase = path.join(remoteHome, ".pi", "remote-peers", "worker1@demo");
-    const peerEnvPath = path.join(peerBase, "peer.env");
-    fs.mkdirSync(peerBase, { recursive: true });
-    fs.writeFileSync(peerEnvPath, "PI_PEER_CNAME=worker1\n", { mode: 0o600 });
+    const result = await promptAddMachine(
+      fakeCommandCtx({
+        input: async (title, placeholder) => {
+          prompts.push({ title, placeholder });
+          return answers[idx++];
+        },
+        notify: () => {},
+      }),
+    );
 
-    const execRes = spawnSync("/bin/sh", ["-c", launchCall.stdinData], { encoding: "utf8" });
-    assert.notEqual(execRes.status, 0, "launch script must fail non-zero when synced supervisor is absent");
-    assert.match(execRes.stderr, /Synced supervisor .*coms-peer-supervisor\.mjs not found/);
-    assert.equal(fs.existsSync(peerEnvPath), false, "peer.env must be cleaned up on fail-fast exit");
+    assert.ok(result, "expected AddRemoteMachineInput");
+    assert.equal(result.port, 22);
+    const portPrompt = prompts.find((p) => /SSH port/i.test(p.title));
+    assert.ok(portPrompt, "must prompt for SSH port");
+    assert.match(portPrompt.title, /\[default: 22\]/);
+    assert.match(portPrompt.placeholder ?? "", /22/);
+  });
+
+  it("omits the backend prompt and always sets backend to 'podman'", async () => {
+    const promptTitles: string[] = [];
+    const answers = ["gpu-box", "100.64.0.12", "", "", "", ""];
+    let idx = 0;
+
+    const result = await promptAddMachine(
+      fakeCommandCtx({
+        input: async (title) => {
+          promptTitles.push(title);
+          return answers[idx++];
+        },
+        notify: () => {},
+      }),
+    );
+
+    assert.ok(result);
+    assert.equal(result.backend, "podman");
+    assert.equal(promptTitles.some((t) => /backend|native/i.test(t)), false);
+  });
+
+  it("accepts a custom valid SSH port", async () => {
+    const answers = ["gpu-box", "100.64.0.12", "worker", "2222", "8", "/home/me/.ssh/id_ed25519"];
+    let idx = 0;
+    const result = await promptAddMachine(
+      fakeCommandCtx({
+        input: async () => answers[idx++],
+        notify: () => {},
+      }),
+    );
+    assert.ok(result);
+    assert.equal(result.port, 2222);
+    assert.equal(result.user, "worker");
+    assert.equal(result.maxPeers, 8);
+    assert.equal(result.identityFile, "/home/me/.ssh/id_ed25519");
+    assert.equal(result.backend, "podman");
+  });
+
+  it("rejects invalid SSH ports with an error notification", async () => {
+    for (const badPort of ["0", "65536", "abc", "22.5"]) {
+      const notices: Array<{ msg: string; level?: string }> = [];
+      const answers = ["gpu-box", "100.64.0.12", "worker", badPort];
+      let idx = 0;
+      const result = await promptAddMachine(
+        fakeCommandCtx({
+          input: async () => answers[idx++],
+          notify: (msg, level) => { notices.push({ msg, level }); },
+        }),
+      );
+      assert.equal(result, null, `expected null for bad port "${badPort}"`);
+      assert.ok(
+        notices.some((n) => n.level === "error" && /SSH port/i.test(n.msg)),
+        `expected error notice for bad port "${badPort}"`,
+      );
+    }
   });
 });
 

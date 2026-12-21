@@ -57,11 +57,12 @@ import { existsSync, promises as fsPromises } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { REMOTE_MACHINES_DISABLED_HINT, clearSettingsCache, ensurePiWsHubToken, getSetting, isRemoteMachinesEnabled, resolveEffectiveOutsideCwdAccess } from "../orchestrator/project-settings.js";
+import { REMOTE_MACHINES_DISABLED_HINT, clearSettingsCache, ensurePiWsHubToken, getCachedSettingsLayers, getSetting, isRemoteMachinesEnabled, resolveEffectiveOutsideCwdAccess } from "../orchestrator/project-settings.js";
 import { authorizeInteractiveTuiSettingsMutation, buildSettingsRpcSessionBinding, mintSettingsRpcAuth, mutateSetting } from "../orchestrator/settings-authority.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
 import {
     buildRemoteMachineImageStatusView,
+    findRemoteMachineForTeardown,
     mintRemoteMachineToken,
     normalizeRemoteMachineEntry,
     normalizeRemoteMachinesList,
@@ -72,6 +73,7 @@ import {
     type ProvisionRemoteHubConfigResult,
     type RemoteMachineProbeResult,
     type RemoteMachineRecord,
+    type RemoteMachineTeardownTarget,
     type SyncRemotePodmanImageResult,
     type SyncRemoteRexResult,
 } from "../shared/remote-machines.js";
@@ -235,7 +237,7 @@ export async function inspectRexPeersForMachine(
 
 export interface RunRemotePeerKillDeps {
     entry: KillPlanEntry;
-    machineRec: RemoteMachineRecord | undefined;
+    machineRec: RemoteMachineTeardownTarget | undefined;
     liveRow?: Pick<RegistryRow, "comsSessionId"> | null;
     activeHub?: {
         isConnected: () => boolean;
@@ -2564,19 +2566,15 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             }
             const persistedImgStatuses = readRemoteMachineImageStatuses();
             const baseImage = String(getSetting(cwd, "coms_peer_sandbox_base_image") || "").trim() || undefined;
-            const localTargetTag = configured.some((m) => m.backend === "podman")
+            const localTargetTag = configured.length > 0
                 ? (tryResolveTargetPeerImageSync({ ...(baseImage ? { baseImage } : {}), minVersion: MIN_PI_VERSION })?.tag ?? null)
                 : null;
             return configured.map((m) => ({
                 ...redactRemoteMachine(m, { remoteCaller: false }),
                 activePeers: counts.get(m.alias) ?? 0,
-                ...(m.backend === "podman"
-                    ? {
-                        imageStatus: buildRemoteMachineImageStatusView(m.alias, localTargetTag, persistedImgStatuses, {
-                            remoteCaller: false,
-                        }),
-                    }
-                    : {}),
+                imageStatus: buildRemoteMachineImageStatusView(m.alias, localTargetTag, persistedImgStatuses, {
+                    remoteCaller: false,
+                }),
             }));
         };
 
@@ -2911,33 +2909,31 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     };
                 }
                 const baseImage = String(getSetting(cwd, "coms_peer_sandbox_base_image") || "").trim() || undefined;
-                let podmanImage: string | undefined;
-                if (machine.backend === "podman") {
-                    try {
-                        const targetImg = await resolveTargetPeerImageAsync({
-                            ...(baseImage ? { baseImage } : {}),
-                            minVersion: MIN_PI_VERSION,
-                        });
-                        podmanImage = targetImg.tag;
-                    } catch (err: unknown) {
-                        const detail = err instanceof Error ? err.message : String(err);
-                        return {
-                            ok: false,
-                            alias,
-                            backend: machine.backend,
-                            rexOk: false,
-                            backendOk: false,
-                            reverseHubOk: false,
-                            hubProbeUrl,
-                            versions: {},
-                            errors: [`Failed to resolve content-hashed Podman peer image for Rex probe on "${alias}": ${detail}`],
-                            latencyMs: 0,
-                        };
-                    }
+                let podmanImage: string;
+                try {
+                    const targetImg = await resolveTargetPeerImageAsync({
+                        ...(baseImage ? { baseImage } : {}),
+                        minVersion: MIN_PI_VERSION,
+                    });
+                    podmanImage = targetImg.tag;
+                } catch (err: unknown) {
+                    const detail = err instanceof Error ? err.message : String(err);
+                    return {
+                        ok: false,
+                        alias,
+                        backend: "podman",
+                        rexOk: false,
+                        backendOk: false,
+                        reverseHubOk: false,
+                        hubProbeUrl,
+                        versions: {},
+                        errors: [`Failed to resolve content-hashed Podman peer image for Rex probe on "${alias}": ${detail}`],
+                        latencyMs: 0,
+                    };
                 }
                 return await probeRemoteMachineViaRex(machine, hubProbeUrl, {
                     minPiVersion: MIN_PI_VERSION,
-                    ...(podmanImage ? { podmanImage } : {}),
+                    podmanImage,
                     logger: log,
                 });
             },
@@ -3899,7 +3895,9 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         const killed: string[] = [];
         const killedEntries: KillPlanEntry[] = [];
         const remoteKillPromises: Promise<void>[] = [];
-        const configuredMachines = getSetting(liveCtx?.cwd || process.cwd(), "remote_machines");
+        const killCwd = liveCtx?.cwd || process.cwd();
+        const configuredMachines = getSetting(killCwd, "remote_machines");
+        const rawGlobalMachines = getCachedSettingsLayers(killCwd).global.remote_machines;
         const hubConn = resolveWsHubConnection({
             wsHubUrl: options.wsHubUrl,
             wsHubToken: options.wsHubToken,
@@ -3909,9 +3907,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             if (entry.remote === true && entry.machine) {
                 const liveRow = rows.find((r) => r.name === entry.name && r.project === entry.project);
                 if (liveRow) persistPeerSessionForRevive(liveRow);
-                const machineRec = Array.isArray(configuredMachines)
-                    ? configuredMachines.find((m) => m.alias === entry.machine)
-                    : undefined;
+                const machineRec: RemoteMachineTeardownTarget | undefined =
+                    (Array.isArray(configuredMachines)
+                        ? configuredMachines.find((m) => m.alias === entry.machine)
+                        : undefined) ?? findRemoteMachineForTeardown(rawGlobalMachines, entry.machine);
                 const activeHub = runtime.getWsHubClient();
                 const remoteWork = runRemotePeerKill({
                     entry,
