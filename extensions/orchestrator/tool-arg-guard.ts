@@ -194,13 +194,78 @@ export function registerToolArgGuard(pi: ExtensionAPI): void {
     }
   });
 
+  const flushPendingRejections = async (
+    messages: readonly any[] | undefined,
+    lastAssistant: any | null,
+    sessionKey: string,
+  ): Promise<void> => {
+    const unresolved = [...pendingRejections.values()];
+    pendingRejections.clear();
+    callBatchById.clear();
+    currentBatch = 0;
+    turnOpen = false;
+
+    queuedForAssistant = lastAssistant;
+    queuedForMessages = lastAssistant === null && Array.isArray(messages) ? messages : null;
+    schedulingRetry = true;
+
+    for (const rejection of unresolved) {
+      log.warn("tool_call_rejected_unresolved_at_agent_end", {
+        tool: rejection.tool,
+        toolCallId: rejection.toolCallId,
+        reason: rejection.reason,
+      });
+    }
+
+    try {
+      await sendSystemNote(
+        pi,
+        formatUnresolvedRejectionsNote(unresolved),
+        { customType: "tool-arg-rejected", triggerTurn: true, deliverAs: "followUp" },
+      );
+      schedulingRetry = false;
+    } catch (err) {
+      schedulingRetry = false;
+      queuedForAssistant = null;
+      queuedForMessages = null;
+      log.error("tool_arg_guard_followup_send_failed", {
+        tools: unresolved.map((r) => r.tool),
+        error: String(err),
+      });
+      notifyMalformedRecoveryAborted(sessionKey);
+    }
+  };
+
   pi.on("turn_start", () => {
     currentBatch += 1;
     turnOpen = true;
+    // A new turn has started (retry or queued follow-up); stop deferring for a prior turn's flush.
+    queuedForAssistant = null;
+    queuedForMessages = null;
   });
 
-  pi.on("turn_end", () => {
+  pi.on("turn_end", async (event: any, ctx?: any) => {
     turnOpen = false;
+    if (shuttingDown) return;
+    syncSessionKey(ctx);
+    if (pendingRejections.size === 0) return;
+
+    const msg = event?.message;
+    if (!msg || typeof msg !== "object" || msg.role !== "assistant") return;
+    if (msg.stopReason === "aborted") {
+      resetTurnState("turn_end_aborted");
+      return;
+    }
+    // Leave error turns (e.g. MALFORMED_RESPONSE) for agent_end coordination.
+    if (msg.stopReason === "error") return;
+
+    const toolResults = Array.isArray(event?.toolResults) ? event.toolResults : [];
+    const hasToolCalls = Array.isArray(msg.content) && msg.content.some((b: any) => b && b.type === "toolCall");
+    if (toolResults.length > 0 || hasToolCalls) return;
+
+    // Commit the single retry followUp on the first zero-tool completion so subsequent
+    // queued follow-ups cannot keep deferring COMS turn_end finalization (#1226, #1988).
+    await flushPendingRejections([msg], msg, currentSessionKey);
   });
 
   pi.on("message_end", (event: any) => {
@@ -273,42 +338,10 @@ export function registerToolArgGuard(pi: ExtensionAPI): void {
       return;
     }
 
-    const sessionKey = currentSessionKey;
-    const unresolved = [...pendingRejections.values()];
-    pendingRejections.clear();
-    callBatchById.clear();
-    currentBatch = 0;
-    turnOpen = false;
-
-    const lastAssistant = findLastTurnAssistantMessage(event?.messages);
-    queuedForAssistant = lastAssistant;
-    queuedForMessages = lastAssistant === null && Array.isArray(event?.messages) ? event.messages : null;
-    schedulingRetry = true;
-
-    for (const rejection of unresolved) {
-      log.warn("tool_call_rejected_unresolved_at_agent_end", {
-        tool: rejection.tool,
-        toolCallId: rejection.toolCallId,
-        reason: rejection.reason,
-      });
-    }
-
-    try {
-      await sendSystemNote(
-        pi,
-        formatUnresolvedRejectionsNote(unresolved),
-        { customType: "tool-arg-rejected", triggerTurn: true, deliverAs: "followUp" },
-      );
-      schedulingRetry = false;
-    } catch (err) {
-      schedulingRetry = false;
-      queuedForAssistant = null;
-      queuedForMessages = null;
-      log.error("tool_arg_guard_followup_send_failed", {
-        tools: unresolved.map((r) => r.tool),
-        error: String(err),
-      });
-      notifyMalformedRecoveryAborted(sessionKey);
-    }
+    await flushPendingRejections(
+      event?.messages,
+      findLastTurnAssistantMessage(event?.messages),
+      currentSessionKey,
+    );
   });
 }

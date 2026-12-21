@@ -1460,6 +1460,7 @@ export function createComsPeerRuntime(
 	let deferredRecoveryInboundId: string | null = null;
 	let deferredRecoveryCtx: ExtensionContext | null = null;
 	let deferredRecoveryMessage: any = undefined;
+	let deferredRecoveryMessages: readonly any[] | undefined = undefined;
 	let recoverySessionKey: string = DEFAULT_BRIDGE_SESSION_KEY;
 	let unsubMalformedRecoveryAborted: (() => void) | null = null;
 	/** True once Pi emits message_start for currentInbound (#1226). */
@@ -3233,11 +3234,17 @@ export function createComsPeerRuntime(
 		unsubMalformedRecoveryAborted = onMalformedRecoveryAborted(() => {
 			if (shuttingDown || !identity || !currentInbound || !inboundDelivered || finalizingInbound) return;
 			if (deferredRecoveryInboundId !== currentInbound.msg_id) return;
+			// Do not finalize prematurely if another recovery coordinator still has a retry pending (#1988).
+			if (shouldDeferForMalformedRecovery(deferredRecoveryMessages, recoverySessionKey)) {
+				log.debug("malformed_recovery_abort_still_deferred", currentInbound.msg_id);
+				return;
+			}
 			const ctx = deferredRecoveryCtx ?? currentCtx;
 			const assistantMsg = deferredRecoveryMessage;
 			deferredRecoveryInboundId = null;
 			deferredRecoveryCtx = null;
 			deferredRecoveryMessage = undefined;
+			deferredRecoveryMessages = undefined;
 			if (!ctx) return;
 			log.warn("malformed_recovery_aborted_finalize", currentInbound.msg_id);
 			void finalizeCurrentInbound(ctx, assistantMsg);
@@ -3335,6 +3342,7 @@ export function createComsPeerRuntime(
 		deferredRecoveryInboundId = null;
 		deferredRecoveryCtx = null;
 		deferredRecoveryMessage = undefined;
+		deferredRecoveryMessages = undefined;
 		recoverySessionKey = DEFAULT_BRIDGE_SESSION_KEY;
 		if (reloadDrainTimer) { try { clearTimeout(reloadDrainTimer); } catch { /* ignore */ } reloadDrainTimer = null; }
 		lastReloadHandoff = null;
@@ -3826,6 +3834,7 @@ export function createComsPeerRuntime(
 		deferredRecoveryInboundId = null;
 		deferredRecoveryCtx = null;
 		deferredRecoveryMessage = undefined;
+		deferredRecoveryMessages = undefined;
 		const startBridgeKey = resolveComsRecoverySessionKey(ctx, piSessionId);
 		subscribeMalformedRecoveryAborted(startBridgeKey);
 		syncHasBusyComsPeersBridge(startBridgeKey);
@@ -5913,6 +5922,7 @@ Do not respond to this message.`;
 			deferredRecoveryInboundId = null;
 			deferredRecoveryCtx = null;
 			deferredRecoveryMessage = undefined;
+			deferredRecoveryMessages = undefined;
 			inboundDelivered = false;
 			agentRunningUserTurn = false;
 
@@ -6293,6 +6303,7 @@ Do not respond to this message.`;
 				deferredRecoveryInboundId = currentInbound.msg_id;
 				deferredRecoveryCtx = ctx;
 				deferredRecoveryMessage = lastAssistant;
+				deferredRecoveryMessages = (event as any)?.messages;
 				log.info("agent_end_deferred_for_malformed_recovery", currentInbound.msg_id);
 				return;
 			}
@@ -7038,6 +7049,7 @@ Do not respond to this message.`;
 		deferredRecoveryInboundId = null;
 		deferredRecoveryCtx = null;
 		deferredRecoveryMessage = undefined;
+		deferredRecoveryMessages = undefined;
 		if (shutdownCtx && isLiveExtensionCtx(shutdownCtx) && shutdownCtx.hasUI) {
 			try { shutdownCtx.ui.setWidget("coms-pool", undefined); } catch { /* ignore */ }
 			try { shutdownCtx.ui.setStatus("coms", undefined); } catch { /* ignore */ }

@@ -465,7 +465,7 @@ describe("extensions/shared/*-bridge.ts runtime multi-session isolation (#1337, 
     assert.equal(shouldDeferForMalformedRecovery([], "sess-multi"), true);
 
     unregSecond();
-    assert.equal((globalThis as Record<symbol, unknown>)[SESSION_BRIDGE_SYMBOL], undefined);
+    assert.equal(shouldDeferForMalformedRecovery([], "sess-multi"), false);
   });
 
   it("isolates comsActive slot across concurrent sessions", () => {

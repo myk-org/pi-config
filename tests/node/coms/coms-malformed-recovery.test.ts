@@ -256,10 +256,90 @@ describe("COMS malformed-response recovery coordination (#1333)", { concurrency:
       result: 'Validation failed for tool "bash":\n  - command: missing',
     });
     const firstMsg = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "fallback-reply" }] };
-    await receiver.emit("turn_end", { type: "turn_end", turnIndex: 0, message: firstMsg, toolResults: [] });
     await receiver.emit("agent_end", { messages: [firstMsg] });
 
     await waitUntil(async () => (await sender.tools.get("coms_get").execute("gw", { msg_id: msgId })).details.status === "complete");
     assert.equal((await sender.tools.get("coms_get").execute("gd", { msg_id: msgId })).details.response, "fallback-reply");
+  });
+
+  it("keeps COMS inbound deferred when one recovery guard fails to send while the other guard still retries (#1988)", async () => {
+    const workspace = makeWorkspace();
+    const sender = await startPeer({ name: "sender", sessionId: "s-both", project: "p-both", cwd: workspace });
+    const receiver = await startPeer({
+      name: "receiver",
+      sessionId: "r-both",
+      project: "p-both",
+      cwd: workspace,
+      registerRecoveryOrder: "coms-first",
+      withToolArgGuard: true,
+      maxRetries: 2,
+      sendMessageImpl: async (m) => {
+        // Malformed-response recovery fails to send, but tool-arg-guard succeeds.
+        if (m?.customType === "malformed-response-recovery") throw new Error("malformed send failed");
+      },
+    });
+
+    const msgId = (await sender.tools.get("coms_send").execute("s1", { target: "receiver", prompt: "do work" })).details.msg_id as string;
+    await receiver.emit("agent_start", {});
+    await deliverInbound(receiver, msgId);
+
+    await receiver.emit("tool_execution_end", {
+      toolName: "bash",
+      toolCallId: "call-1",
+      isError: true,
+      result: 'Validation failed for tool "bash":\n  - command: missing',
+    });
+    const errMsg = malformedAssistant();
+    await receiver.emit("turn_end", { type: "turn_end", turnIndex: 0, message: errMsg, toolResults: [] });
+    await receiver.emit("agent_end", { messages: [errMsg] });
+
+    assert.equal(receiver.messages.filter((m) => m?.customType === "tool-arg-rejected").length, 1);
+    assert.equal((await sender.tools.get("coms_get").execute("gp", { msg_id: msgId })).details.status, "pending");
+
+    const okMsg = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "survived-retry" }] };
+    await receiver.emit("agent_start", {});
+    await receiver.emit("turn_end", { type: "turn_end", turnIndex: 0, message: okMsg, toolResults: [] });
+    await receiver.emit("agent_end", { messages: [okMsg] });
+
+    await waitUntil(async () => (await sender.tools.get("coms_get").execute("gw", { msg_id: msgId })).details.status === "complete");
+    assert.equal((await sender.tools.get("coms_get").execute("gd", { msg_id: msgId })).details.response, "survived-retry");
+  });
+
+  it("finalizes COMS inbound on a subsequent zero-tool turn_end without waiting for agent_end after flushing rejection (#1988)", async () => {
+    const workspace = makeWorkspace();
+    const sender = await startPeer({ name: "sender", sessionId: "s-bound", project: "p-bound", cwd: workspace });
+    const receiver = await startPeer({
+      name: "receiver",
+      sessionId: "r-bound",
+      project: "p-bound",
+      cwd: workspace,
+      registerRecoveryOrder: "coms-first",
+      withToolArgGuard: true,
+    });
+
+    const msgId = (await sender.tools.get("coms_send").execute("s1", { target: "receiver", prompt: "check" })).details.msg_id as string;
+    await receiver.emit("agent_start", {});
+    await deliverInbound(receiver, msgId);
+
+    // Rejected tool call, followed by zero-tool turn_end (defers once and commits the retry followUp)
+    await receiver.emit("tool_execution_end", {
+      toolName: "bash",
+      toolCallId: "call-1",
+      isError: true,
+      result: 'Validation failed for tool "bash":\n  - command: missing',
+    });
+    const firstMsg = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "premature" }] };
+    await receiver.emit("turn_end", { type: "turn_end", turnIndex: 0, message: firstMsg, toolResults: [] });
+    assert.equal(receiver.messages.filter((m) => m?.customType === "tool-arg-rejected").length, 1);
+    assert.equal((await sender.tools.get("coms_get").execute("gp", { msg_id: msgId })).details.status, "pending");
+
+    // Next turn runs inside the same agent loop (no agent_end yet, e.g. queued follow-up delivered)
+    // and completes with zero tool calls -> must finalize at turn_end without starvation.
+    const nextMsg = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "bounded-final" }] };
+    await receiver.emit("turn_start", {});
+    await receiver.emit("turn_end", { type: "turn_end", turnIndex: 1, message: nextMsg, toolResults: [] });
+
+    await waitUntil(async () => (await sender.tools.get("coms_get").execute("gw", { msg_id: msgId })).details.status === "complete");
+    assert.equal((await sender.tools.get("coms_get").execute("gd", { msg_id: msgId })).details.response, "bounded-final");
   });
 });
