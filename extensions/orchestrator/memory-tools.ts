@@ -20,7 +20,6 @@ import {
   loadScores,
   entryHash,
   isEntryActiveForSession,
-  reinforce,
   VALID_CATEGORIES,
   type ScoredEntry,
 } from "./memory-scoring.js";
@@ -31,7 +30,13 @@ import {
 } from "./memory-tree.js";
 import { vectorSearch, embedMissing } from "./memory-embeddings.js";
 import { maybePromoteAfterReinforceAsync } from "./memory-promotion.js";
-import { addMemoryEntry, editMemoryEntry, formatNotFoundWithCandidates, removeMemoryEntry } from "./memory-store.js";
+import {
+  addMemoryEntry,
+  editMemoryEntry,
+  formatNotFoundWithCandidates,
+  reinforceMemoryEntry,
+  removeMemoryEntry,
+} from "./memory-store.js";
 import {
   clearProvenanceSessionState,
   getProvenanceSessionSnapshot,
@@ -223,7 +228,7 @@ function registerMemoryReinforce(pi: ExtensionAPI): void {
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const entryLine = `- [${params.category}] ${params.entryText}`;
-      const reinforced = reinforce(ctx.cwd, entryLine);
+      const reinforced = reinforceMemoryEntry(ctx.cwd, params.category, params.entryText);
 
       if (reinforced) {
         log.info("memory_reinforce", params.entryText.slice(0, 60));
