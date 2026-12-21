@@ -386,8 +386,12 @@ def _default_resolve_repo_root(cwd: Path | None = None) -> Path:
 _resolve_repo_root = _default_resolve_repo_root
 
 
+_PASSWD_HOME_LOOKUP_LOGGED = False
+
+
 def _collect_home_stop_dirs() -> set[str]:
     """Collect canonical home directories so `~/.pi` is never treated as a project layer."""
+    global _PASSWD_HOME_LOOKUP_LOGGED
     homes: set[str] = set()
 
     def _add(raw: str | os.PathLike[str] | None) -> None:
@@ -403,6 +407,14 @@ def _collect_home_stop_dirs() -> set[str]:
     except RuntimeError:
         pass
     _add(os.environ.get("HOME"))
+    try:
+        import pwd
+
+        _add(pwd.getpwuid(os.getuid()).pw_dir)
+    except (ImportError, AttributeError, KeyError, OSError) as exc:
+        if not _PASSWD_HOME_LOOKUP_LOGGED:
+            _PASSWD_HOME_LOOKUP_LOGGED = True
+            log.debug("passwd_home_lookup_failed error=%s", exc)
     return homes
 
 

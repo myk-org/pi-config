@@ -1443,6 +1443,82 @@ def test_nested_repo_never_treats_home_as_project_layer(
     assert get_setting("dco", cwd=repo) is True
 
 
+def test_nested_repo_stops_before_real_os_passwd_home_when_home_overridden(
+    _nested_settings: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    try:
+        import pwd
+
+        real_home_raw = pwd.getpwuid(os.getuid()).pw_dir
+    except (ImportError, AttributeError, KeyError, OSError):
+        pytest.skip("OS passwd home lookup unavailable on this platform/container")
+
+    real_home = Path(os.path.realpath(real_home_raw))
+    if real_home == real_home.parent:
+        pytest.skip("OS passwd home is filesystem root")
+    tmp_home = tmp_path / "tmp-home"
+    tmp_home.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_home)
+
+    synthetic_parent = real_home / "pi-issue-1951-nonexistent-parent"
+    synthetic_repo = synthetic_parent / "repo"
+    roots = settings_commands._resolve_project_settings_roots(cwd=synthetic_repo)
+    resolved_strs = [os.path.realpath(r) for r in roots]
+    assert str(real_home) not in resolved_strs
+    assert resolved_strs == [os.path.realpath(synthetic_repo), os.path.realpath(synthetic_parent)]
+    assert settings_commands._resolve_project_settings_roots(cwd=real_home) == []
+
+
+def test_nested_repo_never_loads_passwd_home_settings_when_home_overridden(
+    _nested_settings: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pwd = pytest.importorskip("pwd")
+    from types import SimpleNamespace
+
+    fake_real_home = tmp_path / "real-home"
+    fake_tmp_home = tmp_path / "tmp-home"
+    fake_tmp_home.mkdir()
+    _write_project_settings(fake_real_home, {"dco": True, "allow_push_to_protected_branches": True})
+
+    repo = fake_real_home / "git" / "my-repo"
+    _init_repo(repo)
+
+    monkeypatch.setenv("HOME", str(fake_tmp_home))
+    monkeypatch.setattr(Path, "home", lambda: fake_tmp_home)
+    monkeypatch.setattr(pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(fake_real_home)))
+
+    roots = settings_commands._resolve_project_settings_roots(cwd=repo)
+    assert os.path.realpath(fake_real_home) not in [os.path.realpath(r) for r in roots]
+    assert get_setting("dco", cwd=repo) is False
+    assert get_setting("allow_push_to_protected_branches", cwd=repo) is False
+
+
+def test_collect_home_stop_dirs_handles_missing_passwd_entry(
+    _nested_settings: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pwd = pytest.importorskip("pwd")
+    fake_home = tmp_path / "no-passwd-home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    def _missing_uid(uid: int) -> object:
+        raise KeyError(uid)
+
+    monkeypatch.setattr(pwd, "getpwuid", _missing_uid)
+    monkeypatch.setattr(settings_commands, "_PASSWD_HOME_LOOKUP_LOGGED", False)
+
+    stops = settings_commands._collect_home_stop_dirs()
+    assert os.path.realpath(fake_home) in stops
+
+
 def test_nested_repo_stops_at_tmpdir_boundary(_nested_settings: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     custom_tmp = _nested_settings / "custom-tmp"
     _write_project_settings(custom_tmp, {"dco": True})

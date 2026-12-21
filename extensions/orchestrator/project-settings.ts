@@ -40,7 +40,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { cpus as osCpus, homedir, tmpdir, totalmem as osTotalmem } from "node:os";
+import { cpus as osCpus, homedir, tmpdir, totalmem as osTotalmem, userInfo } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import stripJsonComments from "strip-json-comments";
@@ -1584,6 +1584,31 @@ function readCachedLayer(scope: SettingsScope, cwd: string, verifyFresh = false)
   return readCachedLayerByKey(`global\0${dir}`, () => findSettingsFile(dir, { scope: "global" }), verifyFresh);
 }
 
+let passwdHomeLookupErrorLogged = false;
+let userHomeResolverOverride: (() => string | null) | null = null;
+
+/** Override OS passwd home lookup in tests (null restores `os.userInfo().homedir`). */
+export function setUserHomeResolverForTests(resolver: (() => string | null) | null): void {
+  userHomeResolverOverride = resolver;
+  passwdHomeLookupErrorLogged = false;
+  clearSettingsCache();
+}
+
+function readPasswdHomeDir(): string | null {
+  try {
+    const dir = userHomeResolverOverride ? userHomeResolverOverride() : userInfo().homedir;
+    return dir && dir.trim() ? dir : null;
+  } catch (err) {
+    if (!passwdHomeLookupErrorLogged) {
+      passwdHomeLookupErrorLogged = true;
+      log.debug("passwd_home_lookup_failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return null;
+  }
+}
+
 function collectHomeStopDirs(env: NodeJS.ProcessEnv = process.env): Set<string> {
   const homes = new Set<string>();
   const add = (dir: string | null | undefined): void => {
@@ -1592,6 +1617,7 @@ function collectHomeStopDirs(env: NodeJS.ProcessEnv = process.env): Set<string> 
   };
   if (env.HOME) add(env.HOME);
   add(homedir());
+  add(readPasswdHomeDir());
   return homes;
 }
 
@@ -1769,7 +1795,8 @@ function probeNearestDotGit(roots: readonly string[]): { kind: "dir" | "file" | 
 /**
  * Return ordered directories to search bottom-to-top for `.pi/pi-config-settings.json`,
  * starting from canonical `cwd` itself (works for nested folders AND nested git repos alike).
- * Stops strictly before `$HOME`, any `.pi` directory component (isolating `.pi/tmp/`
+ * Stops strictly before `$HOME` and the OS account home directory (`os.userInfo().homedir`),
+ * any `.pi` directory component (isolating `.pi/tmp/`
  * and `.pi/sandboxes/`), OS temp roots, `GIT_CEILING_DIRECTORIES`, and filesystem root.
  * Because walk-up begins from `realpathSync(cwd)` (falling back to nearest canonical path),
  * symlinks escaping a parent directory never inherit that parent's settings.
