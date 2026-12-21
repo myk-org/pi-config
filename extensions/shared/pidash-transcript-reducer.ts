@@ -358,10 +358,9 @@ export function buildCompactCustomSummary(
         || "peer";
       const sender = sanitizeComsName(rawSender);
       const isError = typeof d?.error === "string" && d.error.trim().length > 0;
-      const stripResponsePrefix = (text: string) => text.replace(/^\[coms-response from [^\]]+\](?:\r?\n)?/, "");
       const summary = typeof d?.summaryLine === "string" && d.summaryLine.trim().length > 0
-        ? extractCompactSummaryLine(stripResponsePrefix(d.summaryLine))
-        : extractCompactSummaryLine(stripResponsePrefix(body));
+        ? extractCompactSummaryLine(d.summaryLine)
+        : extractCompactSummaryLine(body.replace(/^\[coms-response from [^\]]+\](?:\r?\n)?/, ""));
       return {
         customType: "coms-response",
         icon: "📡 ←",

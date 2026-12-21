@@ -68,6 +68,7 @@ import {
 	countRunningAsyncAgents,
 	hasStreamLoopAborted,
 	onMalformedRecoveryAborted,
+	pendingAsyncAgentIds,
 	publishHasBusyComsPeers,
 	publishedTaskStore,
 	publishedWorkloadSources,
@@ -200,6 +201,12 @@ export interface ComsPeerRuntimeOptions {
 	wsHubUrl?: string;
 	/** Optional bearer token for `pi-ws-server`. */
 	wsHubToken?: string;
+	/** Override poll interval (ms) for deferred async-subagent settlement watch (default 250ms; configurable for deterministic tests). */
+	asyncDeferPollMs?: number;
+	/** Override grace period (ms) after pending async count hits 0 before finalizing without a new turn (default 1500ms). */
+	asyncDeferZeroGraceMs?: number;
+	/** Override maximum deferral duration (ms) before finalizing an async-deferred inbound (default 90% of coms_timeout_ms). */
+	asyncDeferMaxMs?: number;
 }
 
 export interface LocalQueueItem {
@@ -432,6 +439,10 @@ interface InboundContext {
 	origin?: PromptOrigin;
 	/** #924 §6: last progress-signal emission for this inbound (ms epoch). */
 	lastProgressAt?: number;
+	/** #1986: async job IDs already pending when this inbound was delivered (excluded from deferral). */
+	asyncBaselineIds?: Set<string>;
+	/** #1986: timestamp when this inbound first deferred for running async subagents (caps total wait). */
+	deferredAsyncFirstAt?: number;
 }
 
 interface PersistedReloadInbound {
@@ -936,7 +947,7 @@ export function renderComsResponseMessage(
 	}
 	const isError = typeof details?.error === "string" && details.error.trim().length > 0;
 	const summaryLine = typeof details?.summaryLine === "string" && details.summaryLine.trim().length > 0
-		? extractSummaryLine(stripComsResponsePrefix(details.summaryLine))
+		? extractSummaryLine(details.summaryLine)
 		: extractSummaryLine(body);
 	const icon = theme.fg(isError ? "error" : "accent", "📡");
 	const arrow = theme.fg(isError ? "error" : "success", "←");
@@ -1460,6 +1471,14 @@ export function createComsPeerRuntime(
 	/** Inbound msg_id deferred on agent_end while malformed-response recovery runs (#1333). */
 	let deferredRecoveryInboundId: string | null = null;
 	let deferredRecoveryCtx: ExtensionContext | null = null;
+	/** Inbound msg_id deferred while inbound-spawned async subagents finish (#1986). */
+	let deferredAsyncInboundId: string | null = null;
+	let deferredAsyncCtx: ExtensionContext | null = null;
+	let deferredAsyncSessionKey: string = DEFAULT_BRIDGE_SESSION_KEY;
+	let deferredAsyncZeroSinceMs: number | null = null;
+	let deferredAsyncTimer: NodeJS.Timeout | null = null;
+	const ASYNC_DEFER_POLL_MS = Math.max(10, options.asyncDeferPollMs ?? 250);
+	const ASYNC_DEFER_ZERO_GRACE_MS = Math.max(0, options.asyncDeferZeroGraceMs ?? 1_500);
 	let recoverySessionKey: string = DEFAULT_BRIDGE_SESSION_KEY;
 	let unsubMalformedRecoveryAborted: (() => void) | null = null;
 	/** True once Pi emits message_start for currentInbound (#1226). */
@@ -3227,6 +3246,76 @@ export function createComsPeerRuntime(
 		return DEFAULT_BRIDGE_SESSION_KEY;
 	}
 
+	function clearDeferredAsyncWatch(): void {
+		if (deferredAsyncTimer) {
+			try { clearInterval(deferredAsyncTimer); } catch { /* ignore */ }
+			deferredAsyncTimer = null;
+		}
+		deferredAsyncInboundId = null;
+		deferredAsyncCtx = null;
+		deferredAsyncSessionKey = DEFAULT_BRIDGE_SESSION_KEY;
+		deferredAsyncZeroSinceMs = null;
+	}
+
+	function armDeferredAsyncWatch(inbound: InboundContext, ctx: ExtensionContext, sessionKey: string): void {
+		if (shuttingDown || !identity) return;
+		const now = Date.now();
+		inbound.deferredAsyncFirstAt ??= now;
+		if (deferredAsyncTimer && deferredAsyncInboundId === inbound.msg_id) {
+			deferredAsyncCtx = ctx;
+			deferredAsyncSessionKey = sessionKey;
+			deferredAsyncZeroSinceMs = null;
+			return;
+		}
+		clearDeferredAsyncWatch();
+		deferredAsyncInboundId = inbound.msg_id;
+		deferredAsyncCtx = ctx;
+		deferredAsyncSessionKey = sessionKey;
+		deferredAsyncZeroSinceMs = null;
+		deferredAsyncTimer = setInterval(() => {
+			if (
+				shuttingDown
+				|| !identity
+				|| !currentInbound
+				|| !inboundDelivered
+				|| finalizingInbound
+				|| currentInbound.msg_id !== deferredAsyncInboundId
+			) {
+				clearDeferredAsyncWatch();
+				return;
+			}
+			if (agentRunning || beforeAgentStartPending) {
+				deferredAsyncZeroSinceMs = null;
+				return;
+			}
+			const tickNow = Date.now();
+			const maxDeferMs = options.asyncDeferMaxMs ?? Math.max(10_000, Math.floor(timeoutMs * 0.9));
+			const elapsed = tickNow - (currentInbound.deferredAsyncFirstAt ?? tickNow);
+			if (elapsed >= maxDeferMs) {
+				const useCtx = deferredAsyncCtx ?? currentCtx;
+				const msgId = currentInbound.msg_id;
+				clearDeferredAsyncWatch();
+				log.warn("deferred_async_max_timeout_finalize", msgId, "elapsedMs", elapsed, "maxDeferMs", maxDeferMs);
+				if (useCtx) void finalizeCurrentInbound(useCtx);
+				return;
+			}
+			const remaining = countRunningAsyncAgents(deferredAsyncSessionKey, currentInbound.asyncBaselineIds);
+			if (remaining > 0) {
+				deferredAsyncZeroSinceMs = null;
+				return;
+			}
+			deferredAsyncZeroSinceMs ??= tickNow;
+			if (tickNow - deferredAsyncZeroSinceMs >= ASYNC_DEFER_ZERO_GRACE_MS) {
+				const useCtx = deferredAsyncCtx ?? currentCtx;
+				const msgId = currentInbound.msg_id;
+				clearDeferredAsyncWatch();
+				log.warn("deferred_async_settled_without_turn_finalize", msgId);
+				if (useCtx) void finalizeCurrentInbound(useCtx);
+			}
+		}, ASYNC_DEFER_POLL_MS);
+		deferredAsyncTimer.unref?.();
+	}
+
 	function subscribeMalformedRecoveryAborted(sessionKey: string): void {
 		if (unsubMalformedRecoveryAborted && recoverySessionKey === sessionKey) return;
 		unsubMalformedRecoveryAborted?.();
@@ -3823,6 +3912,7 @@ export function createComsPeerRuntime(
 		registerPoolVisibilityListeners();
 		deferredRecoveryInboundId = null;
 		deferredRecoveryCtx = null;
+		clearDeferredAsyncWatch();
 		const startBridgeKey = resolveComsRecoverySessionKey(ctx, piSessionId);
 		subscribeMalformedRecoveryAborted(startBridgeKey);
 		syncHasBusyComsPeersBridge(startBridgeKey);
@@ -5784,6 +5874,7 @@ Do not respond to this message.`;
 	pi.on("before_agent_start" as any, (event: any, ctx?: ExtensionContext) => {
 		const sessionChanged = Boolean(ctx && identity && resolveOwnPiSessionId(ctx) !== identity.pi_session_id);
 		if (ctx) currentCtx = ctx;
+		clearDeferredAsyncWatch();
 		beforeAgentStartPending = true;
 		syncBusyState(ctx, { syncRegistry: !sessionChanged, reason: "before_agent_start" });
 		const activeCtx = ctx ?? currentCtx;
@@ -5818,6 +5909,7 @@ Do not respond to this message.`;
 	pi.on("agent_start" as any, (_event: any, ctx?: ExtensionContext) => {
 		const sessionChanged = Boolean(ctx && identity && resolveOwnPiSessionId(ctx) !== identity.pi_session_id);
 		if (ctx) currentCtx = ctx;
+		clearDeferredAsyncWatch();
 		agentRunning = true;
 		beforeAgentStartPending = false;
 		agentRunningUserTurn = !processingInbound;
@@ -5846,6 +5938,13 @@ Do not respond to this message.`;
 		if (currentInbound && msg?.role === "custom" && msg?.details?.msg_id === currentInbound.msg_id) {
 			inboundDelivered = true;
 			currentInbound.followUpQueued = false;
+			const deliveryBridgeKey = resolveComsRecoverySessionKey(
+				currentCtx,
+				recoverySessionKey !== DEFAULT_BRIDGE_SESSION_KEY ? recoverySessionKey : undefined,
+			);
+			currentInbound.asyncBaselineIds = new Set(pendingAsyncAgentIds(deliveryBridgeKey));
+			currentInbound.deferredAsyncFirstAt = undefined;
+			clearDeferredAsyncWatch();
 			if (pendingSettledAction?.kind === "reinject" && pendingSettledAction.inbound === currentInbound) {
 				pendingSettledAction = null;
 			}
@@ -5909,6 +6008,7 @@ Do not respond to this message.`;
 			currentInbound = null;
 			deferredRecoveryInboundId = null;
 			deferredRecoveryCtx = null;
+			clearDeferredAsyncWatch();
 			inboundDelivered = false;
 			agentRunningUserTurn = false;
 
@@ -6125,12 +6225,16 @@ Do not respond to this message.`;
 			log.debug("turn_end_defer_pending_steer", currentInbound.msg_id, "pendingSteers", currentInbound.pendingSteers);
 			return;
 		}
-		// Defer while non-fire-and-forget async subagents are running so intermediate
-		// "Spawned ... waiting for results" turns are not sent as the final reply (#1986).
-		const runningAsyncCount = countRunningAsyncAgents(activeRecoveryKey);
-		if (runningAsyncCount > 0) {
-			log.info("turn_end_deferred_for_running_async_agents", currentInbound.msg_id, "runningAsyncCount", runningAsyncCount);
-			return;
+		// Defer while inbound-spawned non-fire-and-forget async subagents have pending results
+		// so intermediate "Spawned ... waiting for results" turns are not sent as the final reply (#1986).
+		// Skip deferral if the peer already replied directly to this sender via coms_send.
+		if (!comsSendCalledThisTurn.has(currentInbound.sender_session)) {
+			const runningAsyncCount = countRunningAsyncAgents(activeRecoveryKey, currentInbound.asyncBaselineIds);
+			if (runningAsyncCount > 0) {
+				armDeferredAsyncWatch(currentInbound, ctx, activeRecoveryKey);
+				log.info("turn_end_deferred_for_running_async_agents", currentInbound.msg_id, "runningAsyncCount", runningAsyncCount);
+				return;
+			}
 		}
 		log.info("turn_end_finalize", currentInbound.msg_id, "stopReason", msg?.stopReason ?? "unknown");
 		await finalizeCurrentInbound(ctx, msg, { streaming: true });
@@ -6289,11 +6393,13 @@ Do not respond to this message.`;
 				log.info("agent_end_deferred_for_malformed_recovery", currentInbound.msg_id);
 				return;
 			}
-			// Defer while non-fire-and-forget async subagents are still running (unless aborted),
-			// keeping currentInbound active and processingInbound = true until the real final turn (#1986).
-			if (stopReason !== "aborted") {
-				const runningAsyncCount = countRunningAsyncAgents(activeRecoveryKey);
+			// Defer while inbound-spawned non-fire-and-forget async subagents have pending results
+			// (unless aborted or already answered directly via coms_send), keeping currentInbound
+			// active and processingInbound = true until the real final turn or settlement (#1986).
+			if (stopReason !== "aborted" && !comsSendCalledThisTurn.has(currentInbound.sender_session)) {
+				const runningAsyncCount = countRunningAsyncAgents(activeRecoveryKey, currentInbound.asyncBaselineIds);
 				if (runningAsyncCount > 0) {
+					armDeferredAsyncWatch(currentInbound, ctx, activeRecoveryKey);
 					log.info("agent_end_deferred_for_running_async_agents", currentInbound.msg_id, "runningAsyncCount", runningAsyncCount);
 					return;
 				}
@@ -7039,6 +7145,7 @@ Do not respond to this message.`;
 		recoverySessionKey = DEFAULT_BRIDGE_SESSION_KEY;
 		deferredRecoveryInboundId = null;
 		deferredRecoveryCtx = null;
+		clearDeferredAsyncWatch();
 		if (shutdownCtx && isLiveExtensionCtx(shutdownCtx) && shutdownCtx.hasUI) {
 			try { shutdownCtx.ui.setWidget("coms-pool", undefined); } catch { /* ignore */ }
 			try { shutdownCtx.ui.setStatus("coms", undefined); } catch { /* ignore */ }

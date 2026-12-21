@@ -40,8 +40,8 @@ export interface WorkloadAgent {
   taskId?: string;
   /** True for silent background jobs (e.g. dreaming) that never deliver results to the conversation (#1986). */
   fireAndForget?: boolean;
-  /** True for quiet-on-noop background cron jobs that may suppress follow-up delivery (#1986). */
-  quietOnNoop?: boolean;
+  /** True once a terminal job's result has been delivered or suppressed (#1986). */
+  delivered?: boolean;
 }
 
 /** One scheduled cron (session or project scope). */
@@ -65,6 +65,8 @@ export interface WorkloadCron {
 export interface WorkloadSources {
   agents: () => WorkloadAgent[];
   crons: () => WorkloadCron[];
+  /** Optional getter returning non-fireAndForget jobs whose results are still owed, including terminal-but-undelivered ones (#1986). */
+  pendingAsyncAgents?: () => WorkloadAgent[];
 }
 
 interface TaskStoreBinding {
@@ -322,34 +324,57 @@ export function publishedWorkloadSources(sessionKey?: string): WorkloadSources |
 }
 
 /**
- * Count active (`running` or `queued`) non-fire-and-forget async subagents published
- * for `sessionKey` via the `workload` bridge slot (#1986).
- * Excludes `fireAndForget` (e.g. dreaming) and `quietOnNoop` background jobs that may
- * never deliver a follow-up turn. Returns `0` when unpublished or on error; never falls
- * back across sessions.
+ * Return IDs of non-fire-and-forget async subagents published for `sessionKey` whose results
+ * are still owed (`running`, `queued`, or terminal-but-undelivered) (#1986).
+ * Returns `[]` when unpublished or on error; never falls back across sessions.
  */
-export function countRunningAsyncAgents(sessionKey?: string): number {
+export function pendingAsyncAgentIds(sessionKey?: string): string[] {
   const sources = publishedWorkloadSources(sessionKey);
-  if (!sources) return 0;
+  if (!sources) return [];
   try {
-    const agents = sources.agents();
-    if (!Array.isArray(agents)) return 0;
-    let count = 0;
+    const hasPendingGetter = typeof sources.pendingAsyncAgents === "function";
+    const agents = hasPendingGetter ? sources.pendingAsyncAgents!() : sources.agents();
+    if (!Array.isArray(agents)) return [];
+    const ids: string[] = [];
     for (const agent of agents) {
       if (!agent || typeof agent !== "object") continue;
-      if (agent.fireAndForget === true || agent.quietOnNoop === true) continue;
-      if (agent.status === "running" || agent.status === "queued") {
-        count++;
-      }
+      if (agent.fireAndForget === true) continue;
+      const id = typeof agent.id === "string" ? agent.id.trim() : "";
+      if (!id) continue;
+      const isPending =
+        agent.status === "running" ||
+        agent.status === "queued" ||
+        (hasPendingGetter
+          ? agent.delivered !== true
+          : (agent.status === "complete" || agent.status === "failed") && agent.delivered === false);
+      if (isPending) ids.push(id);
     }
-    return count;
+    return ids;
   } catch (err) {
-    log.debug("running_async_agents_count_error", {
+    log.debug("pending_async_agents_ids_error", {
       sessionKey: normalizeBridgeSessionKey(sessionKey),
       error: String(err),
     });
-    return 0;
+    return [];
   }
+}
+
+/**
+ * Count non-fire-and-forget async subagents published for `sessionKey` whose results are
+ * still owed, optionally excluding a baseline set of pre-existing job IDs (#1986).
+ * Returns `0` when unpublished or on error; never falls back across sessions.
+ */
+export function countRunningAsyncAgents(
+  sessionKey?: string,
+  excludeIds?: ReadonlySet<string>,
+): number {
+  const ids = pendingAsyncAgentIds(sessionKey);
+  if (!excludeIds || excludeIds.size === 0) return ids.length;
+  let count = 0;
+  for (const id of ids) {
+    if (!excludeIds.has(id)) count++;
+  }
+  return count;
 }
 
 // ── hasBusyComsPeers slot ───────────────────────────────────────────────────
