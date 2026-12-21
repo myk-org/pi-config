@@ -53,8 +53,10 @@ import {
 import { testMutateSetting as updateSetting, testTuiSettingsProof } from "../helpers/settings-auth.js";
 import { createDaemonClient, spawnDaemon } from "../../../extensions/shared/daemon-manager.ts";
 import { createLogger } from "../../../extensions/shared/logger.ts";
+import { publishWsHubClient } from "../../../extensions/shared/session-bridge.ts";
 import { createWsHubClient, type WsHubClient } from "../../../extensions/shared/ws-hub-client.ts";
 import { registerWsHub } from "../../../extensions/ws-hub/index.ts";
+import { registerPidash } from "../../../extensions/pidash/pidash.ts";
 import { formatComsListResponse } from "../../../extensions/pidash/discord-commands.ts";
 import { createPidashApiRouter, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
 import { startPidiffServer, type PidiffServerHandle } from "../../../scripts/pidiff-server.ts";
@@ -2597,6 +2599,305 @@ describe("remote_machines_enabled master toggle", () => {
     assert.equal(await closeCodePromise, 4003);
     assert.equal(rpcCalls, 0);
     assert.deepEqual(receivedAfterDisable, []);
+  });
+
+  it("allowRemoteHubConnect lets hub-backed clients connect in remote-hub mode without spawning local daemons while non-hub daemons skip", async () => {
+    const tmp = makeTmpDir("pi-rm-allow-hub-connect-");
+    const globalPath = path.join(tmp, "global-settings.json");
+    setGlobalSettingsPath(globalPath);
+    clearSettingsCache();
+    assert.equal(updateSetting(tmp, "global", "pi_ws_remote_url", "ws://10.0.0.5:19192/ws/peer").ok, true);
+    clearSettingsCache();
+
+    let pidiffOpened = false;
+    let pidiffSpawned = false;
+    const fakePi = { on() {}, registerCommand() {}, events: { on() {}, emit() {} } } as any;
+    const pidiffClient = createDaemonClient(fakePi, {
+      name: "pidiff",
+      settingKey: "pidiff_enable",
+      statusKey: "8-diff",
+      port: 19191,
+      isRemoteHubMode: () => isRemoteHubMode(tmp),
+      findRunningPort: async () => 19191,
+      spawn: () => { pidiffSpawned = true; return 19191; },
+      createWebSocket: () => {
+        pidiffOpened = true;
+        return { readyState: 1, on() {}, send() {}, close() {} };
+      },
+      getStartupTimeoutSeconds: () => 5,
+      stopDaemon: async () => {},
+      onOpen: () => {},
+      onMessage: () => {},
+      log: createLogger("test-pidiff-remote"),
+    });
+    await pidiffClient.connect({ cwd: tmp, mode: "tui" });
+    assert.equal(pidiffOpened, false, "non-hub daemon (pidiff) must skip connect in remote-hub mode");
+    assert.equal(pidiffSpawned, false);
+
+    let pidashOpened = false;
+    let pidashSpawned = false;
+    const pidashClient = createDaemonClient(fakePi, {
+      name: "pidash",
+      settingKey: "pidash_enable",
+      statusKey: "9-pidash",
+      port: 19192,
+      isRemoteHubMode: () => isRemoteHubMode(tmp),
+      allowRemoteHubConnect: true,
+      findRunningPort: async () => 19192,
+      spawn: () => { pidashSpawned = true; return 19190; },
+      createWebSocket: () => {
+        const listeners = new Map<string, Array<(...a: any[]) => void>>();
+        const ws = {
+          readyState: 1,
+          on(ev: string, fn: (...a: any[]) => void) {
+            const list = listeners.get(ev) ?? [];
+            list.push(fn);
+            listeners.set(ev, list);
+            if (ev === "open") queueMicrotask(() => fn());
+          },
+          send() {},
+          close() {},
+        };
+        return ws;
+      },
+      getStartupTimeoutSeconds: () => 5,
+      stopDaemon: async () => {},
+      onOpen: () => { pidashOpened = true; },
+      onMessage: () => {},
+      log: createLogger("test-pidash-remote"),
+    });
+    await pidashClient.connect({ cwd: tmp, mode: "rpc" });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(pidashOpened, true, "allowRemoteHubConnect client must connect in remote-hub mode");
+    assert.equal(pidashSpawned, false, "remote-hub mode must never auto-spawn local daemon");
+
+    // Even when findRunningPort returns null, ensureDaemonRunning must still never spawn in remote-hub mode.
+    let spawnWhenUnreachable = false;
+    const unreachableClient = createDaemonClient(fakePi, {
+      name: "pidash",
+      settingKey: "pidash_enable",
+      statusKey: "9-pidash",
+      port: 19192,
+      isRemoteHubMode: () => isRemoteHubMode(tmp),
+      allowRemoteHubConnect: true,
+      findRunningPort: async () => null,
+      spawn: () => { spawnWhenUnreachable = true; return 19190; },
+      getStartupTimeoutSeconds: () => 5,
+      stopDaemon: async () => {},
+      onOpen: () => {},
+      onMessage: () => {},
+      log: createLogger("test-pidash-unreachable"),
+    });
+    await unreachableClient.connect({ cwd: tmp, mode: "tui" });
+    assert.equal(spawnWhenUnreachable, false);
+  });
+
+  it("registerPidash registers remote peer session over shared WsHubClient with hub-stamped remote machine metadata", async () => {
+    const tmp = makeTmpDir("pi-rm-pidash-shared-hub-");
+    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const server = await startServer({
+      machinesOptions: {
+        isEnabled: () => true,
+        loadMachines: () => [rec.machine],
+      },
+    });
+    const remoteTok = server.tokenStore.mint({
+      role: "peer",
+      label: "remote-rex:mediaserver:fix-1949-afk@demo",
+      remote: true,
+      machine: "mediaserver",
+    });
+
+    const prevRemoteUrl = process.env.PI_WS_REMOTE_URL;
+    const prevRemoteTok = process.env.PI_WS_REMOTE_TOKEN;
+    const prevWsUrl = process.env.PI_WS_URL;
+    const prevWsTok = process.env.PI_WS_TOKEN;
+    const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
+    const prevContainerName = process.env.PI_COMS_CONTAINER_NAME;
+    const wsPeerUrl = `ws://127.0.0.1:${server.port}/ws/peer`;
+    process.env.PI_WS_REMOTE_URL = wsPeerUrl;
+    process.env.PI_WS_REMOTE_TOKEN = remoteTok.token;
+    process.env.PI_WS_URL = wsPeerUrl;
+    process.env.PI_WS_TOKEN = remoteTok.token;
+    process.env.PI_COMS_SUPERVISED_PEER = "1";
+    process.env.PI_COMS_CONTAINER_NAME = "pi-peer-demo-fix-1949-afk-deadbeef";
+
+    const peerSessionId = "sess-remote-pidash-1958";
+    const sharedHub = createWsHubClient({
+      url: wsPeerUrl,
+      token: remoteTok.token,
+      hello: {
+        sessionId: peerSessionId,
+        project: "demo",
+        cwd: tmp,
+        backend: "podman",
+        supervised: true,
+        capabilities: ["session", "runtime"],
+      },
+      reconnect: false,
+    });
+    wsClients.push(sharedHub);
+    let unpubHub: (() => void) | null = null;
+    cleanupCallbacks.push(() => {
+      unpubHub?.();
+      if (prevRemoteUrl === undefined) delete process.env.PI_WS_REMOTE_URL;
+      else process.env.PI_WS_REMOTE_URL = prevRemoteUrl;
+      if (prevRemoteTok === undefined) delete process.env.PI_WS_REMOTE_TOKEN;
+      else process.env.PI_WS_REMOTE_TOKEN = prevRemoteTok;
+      if (prevWsUrl === undefined) delete process.env.PI_WS_URL;
+      else process.env.PI_WS_URL = prevWsUrl;
+      if (prevWsTok === undefined) delete process.env.PI_WS_TOKEN;
+      else process.env.PI_WS_TOKEN = prevWsTok;
+      if (prevSupervised === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
+      else process.env.PI_COMS_SUPERVISED_PEER = prevSupervised;
+      if (prevContainerName === undefined) delete process.env.PI_COMS_CONTAINER_NAME;
+      else process.env.PI_COMS_CONTAINER_NAME = prevContainerName;
+    });
+
+    const welcomed = new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("timed out waiting for hub welcome")), 3_000);
+      sharedHub.onWelcome(() => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
+    sharedHub.connect();
+    await welcomed;
+    unpubHub = publishWsHubClient(() => sharedHub, peerSessionId);
+
+    const handlers = new Map<string, (...args: any[]) => any>();
+    const fakePi = {
+      on(event: string, fn: (...args: any[]) => any) { handlers.set(event, fn); },
+      registerCommand() {},
+      registerTool() {},
+      getActiveTools: () => [],
+      events: { on() {}, emit() {} },
+    } as any;
+    registerPidash(fakePi, {
+      probeHealthFn: async () => false, // must NOT depend on local HTTP health probe when shared WsHubClient is published
+    });
+
+    const ctx = {
+      cwd: tmp,
+      mode: "rpc",
+      hasUI: false,
+      model: { provider: "google", id: "gemini-4-neon" },
+      sessionManager: {
+        getSessionId: () => peerSessionId,
+        getSessionFile: () => path.join(tmp, "session.jsonl"),
+        getEntries: () => [],
+      },
+      ui: { setStatus() {}, notify() {} },
+    };
+    await handlers.get("session_start")?.({}, ctx);
+
+    // Wait briefly for the runtime.register frame to land in pi-ws-server's runtime handler
+    const deadline = Date.now() + 3_000;
+    let registered: any = null;
+    while (Date.now() < deadline) {
+      const client = server.runtimeHandler.getPiClients().get(peerSessionId);
+      if (client) {
+        registered = client.session;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(registered, "remote peer must register its runtime session in pi-ws-server for PiDash /api/sessions");
+    assert.equal(registered.sessionId, peerSessionId);
+    assert.equal(registered.remote, true, "runtime-handler must stamp remote: true from peer hello metadata");
+    assert.equal(registered.machine, "mediaserver", "runtime-handler must stamp machine alias from peer hello metadata");
+
+    await handlers.get("session_shutdown")?.({}, ctx);
+  });
+
+  it("registerPidash direct WebSocket fallback resolves pi_ws_remote_token setting with normalized /ws/peer WSS target", async () => {
+    const tmp = makeTmpDir("pi-pidash-remote-settings-");
+    const globalPath = path.join(tmp, "global-settings.json");
+    const settingsTok = "piws_settings_remote_tok_1958"; // pragma: allowlist secret
+    setGlobalSettingsPath(globalPath);
+    clearSettingsCache();
+    assert.equal(updateSetting(tmp, "global", "pi_ws_remote_url", "wss://hub.example.test").ok, true);
+    assert.equal(updateSetting(tmp, "global", "pi_ws_remote_token", settingsTok).ok, true);
+    clearSettingsCache();
+
+    const prevKeys = [
+      "PI_WS_REMOTE_URL",
+      "PI_WS_REMOTE_TOKEN",
+      "PI_WS_URL",
+      "PI_WS_TOKEN",
+      "PI_COMS_SUPERVISED_PEER",
+    ] as const;
+    const saved = new Map<string, string | undefined>();
+    for (const k of prevKeys) {
+      saved.set(k, process.env[k]);
+      delete process.env[k];
+    }
+    process.env.PI_COMS_SUPERVISED_PEER = "1";
+    cleanupCallbacks.push(() => {
+      for (const [k, v] of saved.entries()) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      setGlobalSettingsPath(null);
+      clearSettingsCache();
+    });
+
+    const probedPorts: number[] = [];
+    const capturedWsCalls: Array<{ url: string; wsOpts?: Record<string, unknown> }> = [];
+    const handlers = new Map<string, (...args: any[]) => any>();
+    const fakePi = {
+      on(event: string, fn: (...args: any[]) => any) { handlers.set(event, fn); },
+      registerCommand() {},
+      registerTool() {},
+      getActiveTools: () => [],
+      events: { on() {}, emit() {} },
+    } as any;
+    registerPidash(fakePi, {
+      port: 19999, // satisfy isNodeTest gate without a published shared WsHubClient
+      fetchGitStatus: async () => ({ branch: "main", dirty: false, changes: 0 }),
+      probeHealthFn: async (port) => {
+        probedPorts.push(port);
+        return true;
+      },
+      createWebSocketFn: (url: string, wsOpts?: Record<string, unknown>) => {
+        capturedWsCalls.push({ url, wsOpts });
+        const fakeWs: any = {
+          readyState: 1,
+          on() { return fakeWs; },
+          send() {},
+          close() {},
+          terminate() {},
+        };
+        return fakeWs;
+      },
+    });
+
+    const ctx = {
+      cwd: tmp,
+      mode: "rpc",
+      hasUI: false,
+      model: { provider: "google", id: "gemini-4-neon" },
+      sessionManager: {
+        getSessionId: () => "sess-remote-settings-fallback",
+        getSessionFile: () => path.join(tmp, "session.jsonl"),
+        getEntries: () => [],
+      },
+      ui: { setStatus() {}, notify() {} },
+    };
+    await handlers.get("session_start")?.({}, ctx);
+
+    const deadline = Date.now() + 2_000;
+    while (capturedWsCalls.length === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.deepEqual(probedPorts, [443], "wss:// remote hub without explicit port must probe port 443");
+    assert.equal(capturedWsCalls.length, 1);
+    assert.equal(capturedWsCalls[0].url, "wss://hub.example.test/ws/peer");
+    assert.deepEqual((capturedWsCalls[0].wsOpts as any)?.headers, {
+      Authorization: `Bearer ${settingsTok}`,
+    });
+
+    await handlers.get("session_shutdown")?.({}, ctx);
   });
 });
 
