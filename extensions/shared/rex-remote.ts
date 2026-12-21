@@ -129,6 +129,7 @@ export interface RexHostEntry {
   added_from?: string;
   managed_by?: string;
   from?: string;
+  held?: boolean;
   icon?: string;
   updated_at?: string;
   [key: string]: unknown;
@@ -1167,7 +1168,18 @@ function parseRexHostsArray(raw: unknown): RexHostEntry[] {
   const hosts: RexHostEntry[] = [];
   for (const item of raw) {
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const obj = item as Record<string, unknown>;
+    const rawObj = item as Record<string, unknown>;
+    const nestedHost =
+      rawObj.host && typeof rawObj.host === "object" && !Array.isArray(rawObj.host)
+        ? (rawObj.host as Record<string, unknown>)
+        : null;
+    const obj: Record<string, unknown> = nestedHost
+      ? {
+          ...nestedHost,
+          ...(typeof rawObj.from === "string" && rawObj.from.trim() ? { from: rawObj.from.trim() } : {}),
+          ...(typeof rawObj.held === "boolean" ? { held: rawObj.held } : {}),
+        }
+      : rawObj;
     const label = typeof obj.label === "string" ? obj.label.trim() : "";
     const endpoints = Array.isArray(obj.endpoints)
       ? obj.endpoints.filter((e): e is string => typeof e === "string" && e.trim().length > 0)
@@ -1490,7 +1502,12 @@ function extractRexHostsFromListOutput(parsed: unknown): {
       if (Array.isArray(secObj.hosts)) {
         pushArray(secObj.hosts, defaultFrom);
       }
-      if (!localHostId && defaultFrom === "this_machine" && typeof secObj.host_id === "string" && secObj.host_id.trim()) {
+      if (
+        !localHostId &&
+        (defaultFrom === "this_machine" || secObj.this_machine === true) &&
+        typeof secObj.host_id === "string" &&
+        secObj.host_id.trim()
+      ) {
         localHostId = secObj.host_id.trim();
       }
     }

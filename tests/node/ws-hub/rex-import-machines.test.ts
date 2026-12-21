@@ -271,6 +271,169 @@ describe("Rex remote-only host discovery (#2007)", () => {
     assert.deepEqual(calls[0], ["hosts", "list", "--json"]);
   });
 
+  it("unwraps Rex 1.1.0 rex hosts list --json { home, hosts: [{ host, from, held }], warnings } entries and preserves flat hosts.list fallback", async () => {
+    const wrappedCalls: string[][] = [];
+    const wrappedRunRex: RexRunner = async (_bin, args) => {
+      wrappedCalls.push([...args]);
+      if (args[0] === "hosts" && args[1] === "list" && args[2] === "--json") {
+        return {
+          exitCode: 0,
+          stderr: "",
+          stdout: JSON.stringify({
+            home: {
+              label: "",
+              endpoint: "unix:///run/user/18812/rex/server.sock",
+              this_machine: true,
+              reached: true,
+            },
+            hosts: [
+              {
+                host: {
+                  id: "host:01a29aa9-04f3-7b99-bd03-b37a89a9533c",
+                  label: "e2e-fedora-vm",
+                  endpoints: ["ssh://pi-e2e@192.168.122.65"],
+                  added_from: "myakove-thinkpadp1gen7.raanaii.csb",
+                  updated_at: "2026-12-21T22:11:37.847039226Z",
+                },
+                from: "home",
+                held: false,
+              },
+              {
+                host: {
+                  id: "host:01a29aa9-04f3-7b99-bd03-b37a89a9533d",
+                  label: "mediaserver-pi-config",
+                  endpoints: ["192.168.10.44:2222"],
+                  added_from: "mediaserver.local",
+                  updated_at: "2026-12-21T22:15:00.000000000Z",
+                },
+                from: "this_machine",
+                held: true,
+              },
+              {
+                host: {
+                  id: "host:01a29aa9-04f3-7b99-bd03-b37a89a9533e",
+                  label: "local-sock-only",
+                  endpoints: ["unix:///run/user/18812/rex/server.sock", "127.0.0.1:22"],
+                  added_from: "myakove-thinkpadp1gen7.raanaii.csb",
+                  updated_at: "2026-12-21T22:16:00.000000000Z",
+                },
+                from: "home",
+                held: false,
+              },
+            ],
+            warnings: [],
+          }),
+        };
+      }
+      return { exitCode: 1, stdout: "", stderr: "unexpected" };
+    };
+
+    const res = await discoverRemoteRexHosts({ runRex: wrappedRunRex, fallbackUser: "devuser" });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.usedFallback, false);
+    assert.deepEqual(wrappedCalls, [["hosts", "list", "--json"]]);
+    assert.deepEqual(
+      res.hosts.map((h) => ({
+        id: h.id,
+        label: h.label,
+        alias: h.alias,
+        host: h.host,
+        port: h.port,
+        user: h.user,
+        hasExplicitUser: h.hasExplicitUser,
+        endpoints: h.endpoints,
+        addedFrom: h.addedFrom,
+        from: h.from,
+      })),
+      [
+        {
+          id: "host:01a29aa9-04f3-7b99-bd03-b37a89a9533c",
+          label: "e2e-fedora-vm",
+          alias: "e2e-fedora-vm",
+          host: "192.168.122.65",
+          port: 22,
+          user: "pi-e2e",
+          hasExplicitUser: true,
+          endpoints: ["ssh://pi-e2e@192.168.122.65"],
+          addedFrom: "myakove-thinkpadp1gen7.raanaii.csb",
+          from: "home",
+        },
+        {
+          id: "host:01a29aa9-04f3-7b99-bd03-b37a89a9533d",
+          label: "mediaserver-pi-config",
+          alias: "mediaserver-pi-config",
+          host: "192.168.10.44",
+          port: 2222,
+          user: "devuser",
+          hasExplicitUser: false,
+          endpoints: ["192.168.10.44:2222"],
+          addedFrom: "mediaserver.local",
+          from: "this_machine",
+        },
+      ],
+    );
+
+    const fallbackCalls: string[][] = [];
+    const fallbackRunRex: RexRunner = async (_bin, args) => {
+      fallbackCalls.push([...args]);
+      if (args[0] === "hosts" && args[1] === "list") {
+        return { exitCode: 2, stdout: "", stderr: "unknown flag: --json" };
+      }
+      if (args[0] === "api" && args[1] === "call" && args[2] === "hosts.list") {
+        return {
+          exitCode: 0,
+          stderr: "",
+          stdout: JSON.stringify({
+            hash: "flat-hash",
+            hosts: [
+              { label: "flat-remote", endpoints: ["ssh://ops@192.168.122.70"] },
+              { label: "flat-local", endpoints: ["unix:///tmp/rex.sock"] },
+            ],
+          }),
+        };
+      }
+      return { exitCode: 1, stdout: "", stderr: "unexpected" };
+    };
+
+    const fallbackRes = await discoverRemoteRexHosts({ runRex: fallbackRunRex, fallbackUser: "devuser" });
+    assert.equal(fallbackRes.ok, true);
+    if (!fallbackRes.ok) return;
+    assert.equal(fallbackRes.usedFallback, true);
+    assert.deepEqual(fallbackCalls, [
+      ["hosts", "list", "--json"],
+      ["api", "call", "hosts.list"],
+    ]);
+    assert.deepEqual(
+      fallbackRes.hosts.map((h) => ({
+        id: h.id,
+        label: h.label,
+        alias: h.alias,
+        host: h.host,
+        port: h.port,
+        user: h.user,
+        hasExplicitUser: h.hasExplicitUser,
+        endpoints: h.endpoints,
+        addedFrom: h.addedFrom,
+        from: h.from,
+      })),
+      [
+        {
+          id: null,
+          label: "flat-remote",
+          alias: "flat-remote",
+          host: "192.168.122.70",
+          port: 22,
+          user: "ops",
+          hasExplicitUser: true,
+          endpoints: ["ssh://ops@192.168.122.70"],
+          addedFrom: null,
+          from: null,
+        },
+      ],
+    );
+  });
+
   it("falls back to rex api call hosts.list when rex hosts list --json is unsupported", async () => {
     const calls: string[][] = [];
     const runRex: RexRunner = async (_bin, args) => {
