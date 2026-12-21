@@ -321,7 +321,6 @@ describe("syncRemotePodmanImageViaRex (#1930)", () => {
 describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
   it("auto-builds missing target Podman image on remote host before container launch", async () => {
     const tmp = makeTmpDir("pi-1930-spawn-sync-");
-    const peersDir = path.join(tmp, "peers");
     const machine = makePodmanMachine("mediaserver");
     const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
     const rexScripts: string[] = [];
@@ -350,7 +349,6 @@ describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
       hubPort: 19192,
       localHubHttpBaseUrl: "http://127.0.0.1:19192",
       agentDir: tmp,
-      peersDir,
       remoteMachinesEnabled: true,
       deps: {
         resolveTargetImage: async () => target,
@@ -385,6 +383,7 @@ describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
         }),
         resolveGithubToken: () => "",
         mintToken: async () => ({ tokenId: "tok-sync-1", token: "raw-token" }),
+        upsertSupervision: async () => true,
         revokeToken: async () => true,
         collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
         rexDeps: { runRex },
@@ -414,7 +413,6 @@ describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
       hubPort: 19192,
       localHubHttpBaseUrl: "http://127.0.0.1:19192",
       agentDir: tmp,
-      peersDir: path.join(tmp, "peers"),
       remoteMachinesEnabled: true,
       deps: {
         resolveTargetImage: async () => target,

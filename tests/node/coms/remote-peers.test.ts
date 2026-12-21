@@ -111,10 +111,9 @@ function makeSpawnArgs(
 ): SpawnRemotePeerArgs {
   const root = makeTempDir("remote-peer-spawn-");
   const agentDir = path.join(root, "agent");
-  const peersDir = path.join(root, "peers");
   fs.mkdirSync(agentDir, { recursive: true });
-  fs.mkdirSync(peersDir, { recursive: true });
 
+  const { deps: overrideDeps, ...restOverrides } = overrides;
   return {
     cname: "worker1",
     project: "demo",
@@ -126,8 +125,8 @@ function makeSpawnArgs(
     hubPort: 7878,
     localHubHttpBaseUrl: "http://127.0.0.1:7878",
     agentDir,
-    peersDir,
     podmanImage: "localhost/pi-peer:8f00d03ffecf",
+    ...restOverrides,
     deps: {
       probeRemoteMachine: async (m) => makeProbeOk(m),
       mintToken: async () => ({ tokenId: "tok_test_1", token: "piws_secret_token" }),
@@ -138,10 +137,10 @@ function makeSpawnArgs(
       }),
       resolveGithubToken: () => "ghp_super_secret_token",
       collectBundle: () => ({ files: [], totalBytes: 0, excluded: [] }),
+      upsertSupervision: async () => true,
       rexDeps: { runRex: makeRexRunner(remoteHome, rexCalls) },
-      ...overrides.deps,
+      ...overrideDeps,
     },
-    ...overrides,
   };
 }
 

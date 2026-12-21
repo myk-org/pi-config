@@ -283,7 +283,6 @@ describe("Rex-only enforcement", () => {
 
   it("fails loud in spawnRemoteSupervisedPeer when rex server refuses connection", async () => {
     const { repoDir, agentDir } = setupIsolatedSettings("pi-rex-no-fallback-spawn-");
-    const peersDir = path.join(repoDir, "peers");
     const machine = makeMachine();
     const runRex: RexRunner = async () => ({
       exitCode: 2,
@@ -301,7 +300,6 @@ describe("Rex-only enforcement", () => {
       hubPort: 19192,
       localHubHttpBaseUrl: "http://127.0.0.1:19192",
       agentDir,
-      peersDir,
       remoteMachinesEnabled: true,
       deps: {
         resolveTargetPeerImage: async () => ({
@@ -520,7 +518,6 @@ describe("Rex transport operations", () => {
 
   it("uses content-hashed podman image via resolveTargetPeerImageAsync without rex --env secrets", async () => {
     const { repoDir, agentDir } = setupIsolatedSettings("pi-rex-podman-hash-");
-    const peersDir = path.join(repoDir, "peers");
     const machine = makeMachine({ backend: "podman" });
     const seenRexArgs: string[][] = [];
     const runRex: RexRunner = async (_bin, args) => {
@@ -557,7 +554,6 @@ describe("Rex transport operations", () => {
       hubPort: 19192,
       localHubHttpBaseUrl: "http://127.0.0.1:19192",
       agentDir,
-      peersDir,
       remoteMachinesEnabled: true,
       deps: {
         resolveTargetPeerImage: async () => ({
@@ -576,6 +572,7 @@ describe("Rex transport operations", () => {
         resolveGithubToken: () => "ghp_super_secret_token",
         mintToken: async () => ({ tokenId: "tok-1", token: "pirm_secret_ws_token" }),
         collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
+        upsertSupervision: async () => true,
         rexDeps: { runRex, env: {} },
       },
     });
@@ -709,27 +706,21 @@ describe("PiDash /api/machines schema", () => {
     assert.equal(updateSetting(repoDir, "global", "remote_machines", [m]).ok, true);
     clearSettingsCache();
 
-    const comsDir = makeTempDir("pi-rex-coms-dir-");
-    const peersDir = path.join(comsDir, "peers");
-    fs.mkdirSync(peersDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(peersDir, "w1@demo.json"),
-      JSON.stringify({
-        cname: "w1",
-        project: "demo",
-        remote: true,
-        machine: m.alias,
-        rexBlockId: "blk-live-7",
-        container: "pi-peer-demo-w1",
-      }),
-    );
-
     const deps = {
       getPort: () => 19190,
       getPiClients: () => new Map(),
       getBrowserCount: () => 0,
       getAsyncAgents: () => [],
-      comsDir,
+      getSupervisionRecords: () => [
+        {
+          cname: "w1",
+          project: "demo",
+          remote: true,
+          machine: m.alias,
+          rexBlockId: "blk-live-7",
+          container: "pi-peer-demo-w1",
+        },
+      ],
       getLivePeers: () => [
         {
           name: "w1",
@@ -937,7 +928,6 @@ describe("Rex hardening helpers", () => {
 
   it("uses host-reachable forwardHandle.probeUrl for remote Podman watchdog instead of host.containers.internal", async () => {
     const { repoDir, agentDir } = setupIsolatedSettings("pi-rex-fwd-watch-");
-    const peersDir = path.join(repoDir, "peers");
     const machine = makeMachine({ backend: "podman" });
     const runScripts: string[] = [];
     const runRex: RexRunner = async (_bin, args) => {
@@ -965,7 +955,6 @@ describe("Rex hardening helpers", () => {
       hubPort: 19192,
       localHubHttpBaseUrl: "http://127.0.0.1:19192",
       agentDir,
-      peersDir,
       podmanImage: "localhost/pi-peer:deadbeef1234",
       remoteMachinesEnabled: true,
       deps: {
@@ -999,6 +988,7 @@ describe("Rex hardening helpers", () => {
         resolveGithubToken: () => "",
         mintToken: async () => ({ tokenId: "tok-f1", token: "pirm_fwd_tok" }),
         collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
+        upsertSupervision: async () => true,
         rexDeps: { runRex, env: {} },
       },
     });

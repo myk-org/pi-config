@@ -8,7 +8,6 @@
  */
 
 import * as fs from "node:fs";
-import * as path from "node:path";
 
 /** Prefix identifying a peer whose COMS transport runs over `pi-ws-server` instead of a local UDS socket. */
 export const WS_HUB_ENDPOINT_PREFIX = "ws-hub://";
@@ -324,10 +323,11 @@ export interface ActiveSupervisedPeer {
 export interface SpawnSlotReservation {
   name: string;
   project: string;
-  ownerPid: number;
+  ownerPid?: number | null;
+  ownerSessionId?: string | null;
   token: string;
   createdAt: string;
-  filePath?: string;
+  expiresAt?: number;
 }
 
 /**
@@ -355,76 +355,6 @@ export function isSupervisorProcess(pid: number): boolean {
   }
 }
 
-function defaultIsOwnerPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err: unknown) {
-    return (err as NodeJS.ErrnoException)?.code === "EPERM";
-  }
-}
-
-/**
- * Read active cross-process spawn slot reservations (`.slot-*.slot`) from `peersDir` (#1562).
- *
- * Reservations are written atomically under `.spawn-cap.lock` so simultaneous spawns from
- * separate Pi sessions share one machine-wide cap. Slots stay active until the supervisor's
- * live record appears in `activeKeys` or the owning spawner PID exits (never an arbitrary
- * fixed timeout that could expire mid-Podman workspace clone).
- *
- * Set `prune: true` ONLY on mutating spawn paths (keep `prune: false` for read-only `/api/peers`).
- */
-export function readActiveSpawnReservations(
-  peersDir: string,
-  activeKeys: ReadonlySet<string> = new Set(),
-  options: {
-    prune?: boolean;
-    isOwnerAlive?: (pid: number) => boolean;
-  } = {},
-): SpawnSlotReservation[] {
-  const isOwnerAlive = options.isOwnerAlive ?? defaultIsOwnerPidAlive;
-  const prune = options.prune === true;
-  let files: string[];
-  try {
-    files = fs.readdirSync(peersDir);
-  } catch {
-    return [];
-  }
-  const byKey = new Map<string, SpawnSlotReservation>();
-  for (const file of files) {
-    if (!file.startsWith(".slot-") || !file.endsWith(".slot")) continue;
-    const filePath = path.join(peersDir, file);
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-    } catch {
-      if (prune) {
-        try { fs.unlinkSync(filePath); } catch { /* ignore */ }
-      }
-      continue;
-    }
-    const name = typeof parsed?.name === "string" ? parsed.name.trim() : "";
-    const project = typeof parsed?.project === "string" && parsed.project.trim() ? parsed.project.trim() : "default";
-    const ownerPid = typeof parsed?.ownerPid === "number" ? parsed.ownerPid : 0;
-    const token = typeof parsed?.token === "string" ? parsed.token : "";
-    const createdAt = typeof parsed?.createdAt === "string" ? parsed.createdAt : "";
-    const key = `${project}::${name}`;
-    const deadOwner = !Number.isInteger(ownerPid) || ownerPid <= 0 || !isOwnerAlive(ownerPid);
-    const superseded = !name || activeKeys.has(key);
-    if (deadOwner || superseded) {
-      if (prune) {
-        try { fs.unlinkSync(filePath); } catch { /* ignore */ }
-      }
-      continue;
-    }
-    if (!byKey.has(key)) {
-      byKey.set(key, { name, project, ownerPid, token, createdAt, filePath });
-    }
-  }
-  return [...byKey.values()];
-}
-
 export interface PendingPeerWaitMetadata {
   name: string;
   project?: string;
@@ -434,103 +364,18 @@ export interface PendingPeerWaitMetadata {
 
 export interface SpawnSlotWaiter {
   token: string;
-  ownerPid: number;
-  sessionId?: string;
+  ownerPid?: number | null;
+  ownerSessionId?: string | null;
+  sessionId?: string | null;
   createdAt: string;
+  expiresAt?: number;
   pending: PendingPeerWaitMetadata[];
-  filePath?: string;
-}
-
-const MAX_WAITER_MARKER_PENDING = 16;
-
-function sanitizeWaiterField(value: unknown, maxLen: number): string {
-  if (typeof value !== "string") return "";
-  return value.replace(/[\x00-\x1f\x7f-\x9f]/g, "").trim().slice(0, maxLen);
-}
-
-/**
- * Read active cross-process peer-slot waitlist markers (`.waiter-*.waiter`) from `peersDir` (#1832).
- *
- * Markers store only `{ token, ownerPid, createdAt, pending: [{ name, project?, cwd?, model? }] }`
- * (never prompts or secrets) so read-only `/api/peers` and PiDash can report waiting session
- * counts across Pi processes while ignoring dead PIDs. Set `prune: true` ONLY on mutating paths
- * (keep `prune: false` for read-only `/api/peers`).
- */
-export function readActiveSpawnWaiters(
-  peersDir: string,
-  options: {
-    prune?: boolean;
-    isOwnerAlive?: (pid: number) => boolean;
-  } = {},
-): SpawnSlotWaiter[] {
-  const isOwnerAlive = options.isOwnerAlive ?? defaultIsOwnerPidAlive;
-  const prune = options.prune === true;
-  let files: string[];
-  try {
-    files = fs.readdirSync(peersDir);
-  } catch {
-    return [];
-  }
-  const byToken = new Map<string, SpawnSlotWaiter>();
-  for (const file of files) {
-    if (!file.startsWith(".waiter-") || !file.endsWith(".waiter")) continue;
-    const filePath = path.join(peersDir, file);
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-    } catch {
-      if (prune) {
-        try { fs.unlinkSync(filePath); } catch { /* ignore */ }
-      }
-      continue;
-    }
-    const token = typeof parsed?.token === "string" && parsed.token.trim() ? parsed.token.trim() : file;
-    const ownerPid = typeof parsed?.ownerPid === "number" ? parsed.ownerPid : 0;
-    const sessionId = sanitizeWaiterField(parsed?.sessionId, 128);
-    const createdAt = typeof parsed?.createdAt === "string" ? parsed.createdAt : "";
-    const deadOwner = !Number.isInteger(ownerPid) || ownerPid <= 0 || !isOwnerAlive(ownerPid);
-    if (deadOwner) {
-      if (prune) {
-        try { fs.unlinkSync(filePath); } catch { /* ignore */ }
-      }
-      continue;
-    }
-    const rawPending = Array.isArray(parsed?.pending) ? parsed.pending : [];
-    const pending: PendingPeerWaitMetadata[] = [];
-    for (const item of rawPending) {
-      if (pending.length >= MAX_WAITER_MARKER_PENDING) break;
-      if (!item || typeof item !== "object") continue;
-      const rec = item as Record<string, unknown>;
-      const name = sanitizeWaiterField(rec.name, 48);
-      if (!name) continue;
-      const project = sanitizeWaiterField(rec.project, 64);
-      const cwd = sanitizeWaiterField(rec.cwd, 200);
-      const model = sanitizeWaiterField(rec.model, 80);
-      pending.push({
-        name,
-        ...(project ? { project } : {}),
-        ...(cwd ? { cwd } : {}),
-        ...(model ? { model } : {}),
-      });
-    }
-    if (!byToken.has(token)) {
-      byToken.set(token, {
-        token,
-        ownerPid,
-        ...(sessionId ? { sessionId } : {}),
-        createdAt,
-        pending,
-        filePath,
-      });
-    }
-  }
-  return [...byToken.values()];
 }
 
 /**
  * List currently live supervised COMS peers across all projects (#1562).
  *
- * Interactive user TUI sessions never have supervision records in `~/.pi/coms/peers/*.json`,
+ * Interactive user TUI sessions never have supervision records in `pi-ws-server`,
  * so counting from verified live supervision records (verified supervisor process or matching
  * live registry row) enforces `coms_max_concurrent_peers` without ever counting user TUI sessions.
  */

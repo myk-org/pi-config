@@ -12,7 +12,7 @@ import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { buildPeerInfoRow } from "../../../extensions/coms/coms-drilldown.js";
 import { buildPeerSpawn, formatPeerDetailLines, isValidPeerModelToken, listStoppedSupervisedPeers } from "../../../extensions/coms/coms-peers.js";
 import { openComsPeersOverlay } from "../../../extensions/coms/coms-peers-ui.js";
-import { ComsRegistry } from "../../../extensions/coms/coms-registry.js";
+import { ComsRegistry, fetchWsHubSupervisionRecords, upsertWsHubSupervisionRecord } from "../../../extensions/coms/coms-registry.js";
 import { buildPidashComsPeersPayload } from "../../../extensions/coms/coms-shared.js";
 import { attachSupervisionMeta, registerComs, resolvePeerModelOverride } from "../../../extensions/coms/coms-wrapper.js";
 import { registerAsyncAgents } from "../../../extensions/orchestrator/async-agents.js";
@@ -36,7 +36,7 @@ const SUPERVISOR_SCRIPT = join(process.cwd(), "scripts", "coms-peer-supervisor.m
 const ENTRYPOINT_SCRIPT = join(process.cwd(), "scripts", "podman-peer-entrypoint.sh");
 
 const tempDirs: string[] = [];
-const activeSupervisors = new Set<{ child: ChildProcess; recordPath: string }>();
+const activeSupervisors = new Set<{ child: ChildProcess; cname: string; project: string }>();
 
 function mkTmp(prefix: string): string {
   const dir = makeTempDir(prefix);
@@ -44,12 +44,17 @@ function mkTmp(prefix: string): string {
   return dir;
 }
 
-async function stopSupervisorGracefully(child: ChildProcess, recordPath: string, timeoutMs = 4000): Promise<number | null> {
+async function fetchSupervisorRecord(cname: string, project = "proj"): Promise<any | null> {
+  const records = (await fetchWsHubSupervisionRecords({ wsHubUrl: getHub().wsPeerUrl, project })) ?? [];
+  return records.find((r) => r?.cname === cname && (r?.project ?? "default") === project) ?? null;
+}
+
+async function stopSupervisorGracefully(child: ChildProcess, cname: string, project = "proj", timeoutMs = 4000): Promise<number | null> {
   if (child.exitCode !== null || child.signalCode !== null) return child.exitCode;
   return await new Promise<number | null>((resolve) => {
-    const timer = setTimeout(() => {
+    const timer = setTimeout(async () => {
       try {
-        const rec = JSON.parse(readFileSync(recordPath, "utf8"));
+        const rec = await fetchSupervisorRecord(cname, project);
         if (Number.isInteger(rec?.childPid) && rec.childPid > 0) {
           try { process.kill(rec.childPid, "SIGKILL"); } catch { /* gone */ }
         }
@@ -67,7 +72,7 @@ async function stopSupervisorGracefully(child: ChildProcess, recordPath: string,
 
 after(async () => {
   for (const entry of [...activeSupervisors]) {
-    await stopSupervisorGracefully(entry.child, entry.recordPath);
+    await stopSupervisorGracefully(entry.child, entry.cname, entry.project);
     activeSupervisors.delete(entry);
   }
   for (const dir of tempDirs) {
@@ -139,27 +144,31 @@ async function launchSupervisor(
   cname: string,
   extraArgs: string[],
   envOverrides: Record<string, string | undefined> = {},
-): Promise<{ child: ChildProcess; recordPath: string }> {
-  const recordPath = join(h.coms, "peers", `${cname}@proj.json`);
+): Promise<{ child: ChildProcess; cname: string; project: string }> {
+  const project = "proj";
   const child = spawn(
     process.execPath,
-    [SUPERVISOR_SCRIPT, cname, "--project", "proj", "--cwd", h.root, ...extraArgs],
+    [SUPERVISOR_SCRIPT, cname, "--project", project, "--cwd", h.root, ...extraArgs],
     {
       env: isolatedChildEnv(h.home, {
         PI_COMS_DIR: h.coms,
+        PI_WS_URL: getHub().wsPeerUrl,
         PATH: `${h.bin}:${process.env.PATH}`,
         ...envOverrides,
       }),
       stdio: "ignore",
     },
   );
-  const tracked = { child, recordPath };
+  const tracked = { child, cname, project };
   activeSupervisors.add(tracked);
   const deadline = Date.now() + 8000;
-  while (Date.now() < deadline && (!existsSync(recordPath) || !existsSync(h.readyFile))) {
+  let rec: any = null;
+  while (Date.now() < deadline) {
+    rec = await fetchSupervisorRecord(cname, project);
+    if (rec && existsSync(h.readyFile)) break;
     await new Promise((r) => setTimeout(r, 25));
   }
-  assert.equal(existsSync(recordPath) && existsSync(h.readyFile), true, "supervisor did not start fake pi in time");
+  assert.equal(Boolean(rec) && existsSync(h.readyFile), true, "supervisor did not start fake pi in time");
   return tracked;
 }
 
@@ -360,8 +369,7 @@ describe("revivePeer model preservation (#1770)", { concurrency: false }, () => 
   ) {
     const root = mkTmp("coms-peer-model-revive-");
     const comsDir = join(root, "coms");
-    const peersDir = join(comsDir, "peers");
-    mkdirSync(peersDir, { recursive: true });
+    mkdirSync(comsDir, { recursive: true });
     const settingsPath = join(root, "pi-config-settings.json");
     writeFileSync(settingsPath, JSON.stringify({ coms_peer_sandbox: opts.sandbox ?? "off" }));
     setGlobalSettingsPath(settingsPath);
@@ -376,6 +384,7 @@ describe("revivePeer model preservation (#1770)", { concurrency: false }, () => 
     withSubagentChildEnv(undefined, () => {
       registered = registerComs(pi, {
         comsDir,
+        wsHubUrl: getHub().wsPeerUrl,
         registerSignalHandlers: false,
         spawnProcess: spawnStub,
         ...(opts.sandbox === "podman"
@@ -406,7 +415,7 @@ describe("revivePeer model preservation (#1770)", { concurrency: false }, () => 
       setGlobalSettingsPath(null);
       clearSettingsCache();
     };
-    return { root, peersDir, spawned, registered, initLiveRegistry, cleanup };
+    return { root, spawned, registered, initLiveRegistry, cleanup };
   }
 
   it("preserves provider/model from stopped rows produced by listStoppedSupervisedPeers", async () => {
@@ -441,7 +450,7 @@ describe("revivePeer model preservation (#1770)", { concurrency: false }, () => 
   it("recovers saved provider/model from persisted supervision records when row omits them", async () => {
     const h = setupReviveHarness();
     try {
-      writeFileSync(join(h.peersDir, "revive-rec@demo.json"), JSON.stringify({
+      await upsertWsHubSupervisionRecord({
         cname: "revive-rec",
         project: "demo",
         cwd: h.root,
@@ -451,7 +460,7 @@ describe("revivePeer model preservation (#1770)", { concurrency: false }, () => 
         startedAt: "2026-01-01T00:00:00.000Z",
         exitedAt: "2026-01-01T00:10:00.000Z",
         exitCode: 0,
-      }));
+      }, { wsHubUrl: getHub().wsPeerUrl });
       const res = await h.registered.revivePeer({
         project: "demo",
         name: "revive-rec",
@@ -610,11 +619,11 @@ describe("coms-peer-supervisor model flags (#1770)", { concurrency: false }, () 
       assert.equal(observed.argv.includes("--purpose"), false);
       assert.equal(observed.argv.includes("--model"), false);
       assert.equal(observed.env.PI_PEER_PURPOSE, "--model");
-      const state = JSON.parse(readFileSync(tracked.recordPath, "utf8"));
+      const state = await fetchSupervisorRecord("purpose-edge");
       assert.equal(state.purpose, "--model");
       assert.equal(state.model, undefined);
     } finally {
-      await stopSupervisorGracefully(tracked.child, tracked.recordPath);
+      await stopSupervisorGracefully(tracked.child, tracked.cname, tracked.project);
       activeSupervisors.delete(tracked);
     }
   });
@@ -628,7 +637,7 @@ describe("coms-peer-supervisor model flags (#1770)", { concurrency: false }, () 
       const observed = JSON.parse(readFileSync(h.outFile, "utf8"));
       assert.equal(observed.env.PI_PEER_PURPOSE, null);
     } finally {
-      await stopSupervisorGracefully(tracked.child, tracked.recordPath);
+      await stopSupervisorGracefully(tracked.child, tracked.cname, tracked.project);
       activeSupervisors.delete(tracked);
     }
   });
@@ -763,31 +772,31 @@ describe("coms-peer-supervisor model flags (#1770)", { concurrency: false }, () 
       assert.equal(observed.argv[observed.argv.indexOf("--provider") + 1], "google");
       assert.equal(observed.argv[observed.argv.indexOf("--model") + 1], "gemini-4-carbon");
     } finally {
-      await stopSupervisorGracefully(tracked.child, tracked.recordPath);
+      await stopSupervisorGracefully(tracked.child, tracked.cname, tracked.project);
       activeSupervisors.delete(tracked);
     }
   });
 
-  it("persists provider, model, and instanceId in supervisor state JSON across SIGTERM", async () => {
+  it("persists provider, model, and instanceId in hub supervision state across SIGTERM", async () => {
     const h = makeSupervisorHarness();
     const tracked = await launchSupervisor(h, "peer-state", ["--provider", "google", "--model", "gemini-4-carbon"]);
     try {
-      const state = JSON.parse(readFileSync(tracked.recordPath, "utf8"));
+      const state = await fetchSupervisorRecord("peer-state");
       assert.equal(state.provider, "google");
       assert.equal(state.model, "gemini-4-carbon");
       assert.equal(typeof state.instanceId, "string");
       assert.ok(state.instanceId.length >= 8);
 
-      const exitCode = await stopSupervisorGracefully(tracked.child, tracked.recordPath);
+      const exitCode = await stopSupervisorGracefully(tracked.child, tracked.cname, tracked.project);
       activeSupervisors.delete(tracked);
       assert.equal(exitCode, 0);
 
-      const finalState = JSON.parse(readFileSync(tracked.recordPath, "utf8"));
+      const finalState = await fetchSupervisorRecord("peer-state");
       assert.equal(finalState.provider, "google");
       assert.equal(finalState.model, "gemini-4-carbon");
       assert.equal(finalState.instanceId, state.instanceId);
     } finally {
-      await stopSupervisorGracefully(tracked.child, tracked.recordPath);
+      await stopSupervisorGracefully(tracked.child, tracked.cname, tracked.project);
       activeSupervisors.delete(tracked);
     }
   });
@@ -811,7 +820,7 @@ describe("coms-peer-supervisor model flags (#1770)", { concurrency: false }, () 
       assert.equal(observed.env.PI_PRIMARY_MODEL, null);
       assert.equal(observed.env.PI_COMS_SUPERVISED_PEER, "1");
     } finally {
-      await stopSupervisorGracefully(tracked.child, tracked.recordPath);
+      await stopSupervisorGracefully(tracked.child, tracked.cname, tracked.project);
       activeSupervisors.delete(tracked);
     }
   });
@@ -1275,7 +1284,6 @@ describe("PiDash /api/peers & /coms detail model exposure (#1770)", () => {
   it("exposes peer-reported active provider/model separately from verified requested launch settings", () => {
     const root = mkTmp("pidash-peer-model-");
     const comsDir = join(root, "coms");
-    const reg = new ComsRegistry(comsDir);
     const now = 1_750_000_000_000;
     const liveRows = [
       {
@@ -1316,32 +1324,34 @@ describe("PiDash /api/peers & /coms detail model exposure (#1770)", () => {
       },
     ];
 
-    mkdirSync(reg.peersDir(), { recursive: true });
-    writeFileSync(join(reg.peersDir(), "carbon-peer@demo.json"), JSON.stringify({
-      cname: "carbon-peer",
-      project: "demo",
-      instanceId: "inst-live-1",
-      childPid: process.pid,
-      provider: "google",
-      model: "gemini-4-carbon",
-      piSessionId: "pi-sess-1",
-      startedAt: new Date(now).toISOString(),
-    }));
-    writeFileSync(join(reg.peersDir(), "switched-peer@demo.json"), JSON.stringify({
-      cname: "switched-peer",
-      project: "demo",
-      instanceId: "inst-live-2",
-      childPid: process.pid,
-      provider: "google",
-      model: "gemini-4-carbon",
-      startedAt: new Date(now).toISOString(),
-    }));
+    const supervisionRecords = [
+      {
+        cname: "carbon-peer",
+        project: "demo",
+        instanceId: "inst-live-1",
+        childPid: process.pid,
+        provider: "google",
+        model: "gemini-4-carbon",
+        piSessionId: "pi-sess-1",
+        startedAt: new Date(now).toISOString(),
+      },
+      {
+        cname: "switched-peer",
+        project: "demo",
+        instanceId: "inst-live-2",
+        childPid: process.pid,
+        provider: "google",
+        model: "gemini-4-carbon",
+        startedAt: new Date(now).toISOString(),
+      },
+    ];
 
     const apiSummary = collectPeers(
       {
         getPort: () => 19190,
         getPiClients: () => new Map(),
         getLivePeers: () => liveRows,
+        getSupervisionRecords: () => supervisionRecords,
         getBrowserCount: () => 0,
         getAsyncAgents: () => [],
         comsDir,
@@ -1364,7 +1374,7 @@ describe("PiDash /api/peers & /coms detail model exposure (#1770)", () => {
     assert.equal(switched.requestedProvider, "google");
     assert.equal(switched.requestedModel, "gemini-4-carbon");
 
-    const enriched = attachSupervisionMeta(liveRows, reg.readSupervisionRecords());
+    const enriched = attachSupervisionMeta(liveRows, supervisionRecords);
     const payload = buildPidashComsPeersPayload({
       rows: enriched,
       cards: [],
@@ -1383,7 +1393,6 @@ describe("PiDash /api/peers & /coms detail model exposure (#1770)", () => {
   it("isolates replacement peers from stale supervision records on resumed sessions or dead legacy Podman containers", () => {
     const root = mkTmp("pidash-peer-stale-");
     const comsDir = join(root, "coms");
-    const reg = new ComsRegistry(comsDir);
     const now = 1_750_000_000_000;
     const liveRows = [
       {
@@ -1425,35 +1434,37 @@ describe("PiDash /api/peers & /coms detail model exposure (#1770)", () => {
       },
     ];
 
-    mkdirSync(reg.peersDir(), { recursive: true });
-    writeFileSync(join(reg.peersDir(), "resumed-peer@demo.json"), JSON.stringify({
-      cname: "resumed-peer",
-      project: "demo",
-      instanceId: "inst-old-crashed-3",
-      pid: 99999998,
-      childPid: 99999999,
-      provider: "stale-prov",
-      model: "stale-model",
-      piSessionId: "shared-resumed-sess",
-      startedAt: new Date(now - 60_000).toISOString(),
-    }));
-    writeFileSync(join(reg.peersDir(), "legacy-pod@demo.json"), JSON.stringify({
-      cname: "legacy-pod",
-      project: "demo",
-      pid: 99999997,
-      childPid: 99999996,
-      sandbox: "podman",
-      container: "pi-peer-demo-legacy-pod-12345678",
-      provider: "old-pod-prov",
-      model: "old-pod-model",
-      startedAt: new Date(now - 60_000).toISOString(),
-    }));
+    const staleSupervisionRecords = [
+      {
+        cname: "resumed-peer",
+        project: "demo",
+        instanceId: "inst-old-crashed-3",
+        pid: 99999998,
+        childPid: 99999999,
+        provider: "stale-prov",
+        model: "stale-model",
+        piSessionId: "shared-resumed-sess",
+        startedAt: new Date(now - 60_000).toISOString(),
+      },
+      {
+        cname: "legacy-pod",
+        project: "demo",
+        pid: 99999997,
+        childPid: 99999996,
+        sandbox: "podman" as const,
+        container: "pi-peer-demo-legacy-pod-12345678",
+        provider: "old-pod-prov",
+        model: "old-pod-model",
+        startedAt: new Date(now - 60_000).toISOString(),
+      },
+    ];
 
     const apiSummary = collectPeers(
       {
         getPort: () => 19190,
         getPiClients: () => new Map(),
         getLivePeers: () => liveRows,
+        getSupervisionRecords: () => staleSupervisionRecords,
         getBrowserCount: () => 0,
         getAsyncAgents: () => [],
         comsDir,
@@ -1469,7 +1480,7 @@ describe("PiDash /api/peers & /coms detail model exposure (#1770)", () => {
 
     // attachSupervisionMeta must evaluate supervisionRecordMatchesRow BEFORE copying hostPid
     // so a dead legacy Podman record never leaks its requested model to a replacement container.
-    const enriched = attachSupervisionMeta(liveRows, reg.readSupervisionRecords());
+    const enriched = attachSupervisionMeta(liveRows, staleSupervisionRecords);
     const legacyRow = enriched.find((r) => r.name === "legacy-pod")!;
     assert.equal(legacyRow.requestedProvider, undefined);
     assert.equal(legacyRow.requestedModel, undefined);

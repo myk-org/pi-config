@@ -18,6 +18,13 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createLogger } from "../../extensions/shared/logger.ts";
+import {
+  isSupervisorProcess,
+  listActiveSupervisedPeers,
+  type ActiveSupervisedPeer,
+  type PendingPeerWaitMetadata,
+  type SupervisionRecord,
+} from "../../extensions/coms/coms-registry-core.ts";
 import type {
   WsHubRpcRequestMessage,
   WsHubSessionPatch,
@@ -44,8 +51,66 @@ const MAX_CONFIRM_OPTIONS_COUNT = 16;
 const MAX_CONFIRM_OPTION_CHARS = 256;
 const DEFAULT_CONFIRM_SELECT_TIMEOUT_MS = 300_000;
 const DEFAULT_CONFIRM_NOTIFY_TIMEOUT_MS = 5_000;
+const DEFAULT_SPAWN_SLOT_TTL_MS = 10 * 60 * 1_000;
+const MIN_SPAWN_SLOT_TTL_MS = 1_000;
+const MAX_SPAWN_SLOT_TTL_MS = 30 * 60 * 1_000;
+const DEFAULT_WAITER_TTL_MS = 30 * 60 * 1_000;
+const MIN_WAITER_TTL_MS = 1_000;
+const MAX_WAITER_TTL_MS = 2 * 60 * 60 * 1_000;
+const DEFAULT_AUTOSTART_LEASE_MS = 10_000;
+const MIN_AUTOSTART_LEASE_MS = 500;
+const MAX_AUTOSTART_LEASE_MS = 60_000;
+const MAX_WAITER_PENDING_ITEMS = 16;
+const MAX_SUPERVISION_RECORDS = 500;
 
 export const WS_HUB_COMS_ENDPOINT_PREFIX = "ws-hub://";
+
+export interface ComsSpawnSlotRecord {
+  token: string;
+  name: string;
+  project: string;
+  ownerSessionId?: string | null;
+  ownerPid?: number | null;
+  createdAt: string;
+  expiresAt: number;
+}
+
+export interface ComsSpawnWaiterRecord {
+  token: string;
+  ownerSessionId?: string | null;
+  sessionId?: string | null;
+  ownerPid?: number | null;
+  createdAt: string;
+  expiresAt: number;
+  pending: PendingPeerWaitMetadata[];
+}
+
+export interface ComsAutostartLeaseRecord {
+  project: string;
+  token: string;
+  ownerSessionId?: string | null;
+  ownerPid?: number | null;
+  acquiredAt: number;
+  expiresAt: number;
+}
+
+export interface ComsSupervisionRecord extends SupervisionRecord {
+  cname: string;
+  project: string;
+  createdBySession?: string | null;
+  parentPiSessionId?: string | null;
+  updatedAt?: string;
+}
+
+export interface ComsCoordinationSnapshot {
+  peers: ComsHubPeerCard[];
+  activeSupervisedPeers: number;
+  spawnSlots: ComsSpawnSlotRecord[];
+  spawnWaiters: number;
+  waitingForSlot: boolean;
+  waiters: ComsSpawnWaiterRecord[];
+  supervisionRecords: ComsSupervisionRecord[];
+}
 
 export interface ComsHubPeerCard {
   coms_session_id: string;
@@ -133,6 +198,7 @@ interface PersistedComsQueueState {
   seenMsgIds: SeenMsgRecord[];
   replyRoutes: Array<{ msg_id: string; senderSessionId: string; targetSessionId: string; createdAt: number }>;
   knownPeers?: Array<{ sessionId: string; lastSeenAt: number }>;
+  supervisionRecords?: ComsSupervisionRecord[];
 }
 
 interface StoredComsPeer {
@@ -153,11 +219,17 @@ export interface ComsHandlerOptions {
   /** Disk path for durable queue & dedup state (`null` disables disk persistence, e.g. in unit tests). */
   queueStorePath?: string | null;
   now?: () => number;
+  /** Injectable PID liveness predicate for unit tests (defaults to `process.kill(pid, 0)`). */
+  isPidAlive?: (pid: number) => boolean;
+  /** Injectable supervisor PID liveness predicate for unit tests (defaults to `isSupervisorProcess`). */
+  isSupervisorAlive?: (pid: number) => boolean;
 }
 
 export interface ComsDomainHandler extends WsHubDomainHandler {
   readonly domain: "coms";
   getPeers(opts?: { project?: string; remoteCaller?: boolean; includeExplicit?: boolean }): ComsHubPeerCard[];
+  getCoordinationSnapshot(opts?: { project?: string; remoteCaller?: boolean; includeExplicit?: boolean }): ComsCoordinationSnapshot;
+  getSupervisionRecords(opts?: { project?: string; remoteCaller?: boolean }): ComsSupervisionRecord[];
   getQueuedCount(targetSessionId: string): number;
   getSeenRecord(msgId: string): SeenMsgRecord | null;
 }
@@ -200,6 +272,69 @@ export function redactComsPeerForRemote(card: ComsHubPeerCard): ComsHubPeerCard 
     pid: 0,
     cwd: safeCwdBasename(card.cwd),
   };
+}
+
+function redactSpawnSlotForRemote(slot: ComsSpawnSlotRecord): ComsSpawnSlotRecord {
+  const { ownerSessionId: _ownerSessionId, ...rest } = slot;
+  return {
+    ...rest,
+    ownerPid: 0,
+  };
+}
+
+function redactSpawnWaiterForRemote(waiter: ComsSpawnWaiterRecord): ComsSpawnWaiterRecord {
+  const { ownerSessionId: _ownerSessionId, sessionId: _sessionId, ...rest } = waiter;
+  return {
+    ...rest,
+    ownerPid: 0,
+    pending: waiter.pending.map((item) => ({
+      ...item,
+      ...(item.cwd ? { cwd: safeCwdBasename(item.cwd) } : {}),
+    })),
+  };
+}
+
+export function redactSupervisionRecordForRemote(rec: ComsSupervisionRecord): ComsSupervisionRecord {
+  const {
+    instanceId: _instanceId,
+    wsTokenId: _wsTokenId,
+    createdBySession: _createdBySession,
+    parentPiSessionId: _parentPiSessionId,
+    parentSessionId: _parentSessionId,
+    session: _session,
+    piSessionId: _piSessionId,
+    attachCommand: _attachCommand,
+    ...rest
+  } = rec;
+  return {
+    ...rest,
+    pid: 0,
+    childPid: null,
+    ...(rest.remotePid !== undefined ? { remotePid: null } : {}),
+    ...(typeof rest.cwd === "string" ? { cwd: safeCwdBasename(rest.cwd) } : {}),
+    ...(typeof rest.sourceCwd === "string" ? { sourceCwd: safeCwdBasename(rest.sourceCwd) } : {}),
+    ...(typeof rest.remoteWorkspace === "string" ? { remoteWorkspace: safeCwdBasename(rest.remoteWorkspace) } : {}),
+  };
+}
+
+function defaultIsPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: unknown) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+function clampTtl(raw: unknown, minMs: number, maxMs: number, defaultMs: number): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return defaultMs;
+  return Math.max(minMs, Math.min(maxMs, Math.floor(raw)));
+}
+
+function sanitizeCoordinationText(raw: unknown, maxLen: number): string {
+  if (typeof raw !== "string") return "";
+  return raw.replace(/[\x00-\x1f\x7f-\x9f]/g, "").trim().slice(0, maxLen);
 }
 
 function insertByPriority<T extends { priority?: boolean }>(items: T[], item: T): T[] {
@@ -293,6 +428,8 @@ function writeJsonAtomic(filePath: string, data: unknown): void {
 export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
   const { hub } = opts;
   const now = opts.now ?? Date.now;
+  const isPidAlive = opts.isPidAlive ?? defaultIsPidAlive;
+  const isSupervisorAlive = opts.isSupervisorAlive ?? isSupervisorProcess;
   const queueStorePath = opts.queueStorePath === undefined ? defaultQueueStorePath() : opts.queueStorePath;
 
   const peersBySession = new Map<string, StoredComsPeer>();
@@ -304,12 +441,56 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
   const replyRoutes = new Map<string, ReplyRouteRecord>();
   const flushingSessions = new Set<string>();
   const queuePreviews = new Map<string, HubQueuePreview>();
+  const spawnSlots = new Map<string, ComsSpawnSlotRecord>();
+  const spawnWaiters = new Map<string, ComsSpawnWaiterRecord>();
+  const autostartLeases = new Map<string, ComsAutostartLeaseRecord>();
+  const supervisionRecords = new Map<string, ComsSupervisionRecord>();
+  let slotExpiryTimer: ReturnType<typeof setTimeout> | null = null;
 
   function requirePeerCaller(ctx: WsHubRpcContext, action: string): string {
     if (ctx.callerRole !== "peer" || !ctx.callerSessionId) {
       throw makeRpcError("unauthorized", `${action} requires an authenticated /ws/peer session`);
     }
     return ctx.callerSessionId;
+  }
+
+  function isSupervisedPeerCaller(ctx: WsHubRpcContext): boolean {
+    if (ctx.token?.role === "peer") return true;
+    const sid = ctx.callerSessionId;
+    if (!sid) return false;
+    const card = peersBySession.get(sid)?.card;
+    const base = baseSessions.get(sid);
+    return Boolean(card?.supervised || base?.supervised);
+  }
+
+  function requireInteractiveOrHostCaller(ctx: WsHubRpcContext, action: string): void {
+    if (!ctx.isLoopback || ctx.remoteCaller || isSupervisedPeerCaller(ctx)) {
+      throw makeRpcError("unauthorized", `${action} is restricted to local interactive sessions and host supervisors`);
+    }
+  }
+
+  function clearSlotExpiryTimer(): void {
+    if (slotExpiryTimer) {
+      clearTimeout(slotExpiryTimer);
+      slotExpiryTimer = null;
+    }
+  }
+
+  function scheduleSlotExpiryTimer(): void {
+    clearSlotExpiryTimer();
+    if (spawnSlots.size === 0) return;
+    let earliest = Infinity;
+    for (const slot of spawnSlots.values()) {
+      if (slot.expiresAt < earliest) earliest = slot.expiresAt;
+    }
+    if (!Number.isFinite(earliest)) return;
+    const delayMs = Math.max(10, Math.min(earliest - now() + 5, 60_000));
+    slotExpiryTimer = setTimeout(() => {
+      slotExpiryTimer = null;
+      pruneCoordinationState({ emitSlotReleased: true });
+      scheduleSlotExpiryTimer();
+    }, delayMs);
+    if (typeof slotExpiryTimer.unref === "function") slotExpiryTimer.unref();
   }
 
   function pruneOldRecords(): void {
@@ -380,6 +561,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
         sessionId,
         lastSeenAt,
       })),
+      supervisionRecords: Array.from(supervisionRecords.values()),
     };
     try {
       writeJsonAtomic(queueStorePath, state);
@@ -442,11 +624,22 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
           }
         }
       }
+      if (Array.isArray(raw.supervisionRecords)) {
+        for (const rec of raw.supervisionRecords) {
+          if (supervisionRecords.size >= MAX_SUPERVISION_RECORDS) break;
+          if (rec && typeof rec === "object" && typeof rec.cname === "string" && rec.cname.trim()) {
+            const cname = rec.cname.trim();
+            const project = typeof rec.project === "string" && rec.project.trim() ? rec.project.trim() : "default";
+            supervisionRecords.set(`${project}::${cname}`, { ...rec, cname, project });
+          }
+        }
+      }
       pruneOldRecords();
       log.info("coms_queue_loaded", {
         queueStorePath,
         queuedPeers: queues.size,
         seenCount: seenMsgIds.size,
+        supervisionRecords: supervisionRecords.size,
       });
     } catch (err: any) {
       log.warn("coms_queue_load_failed", {
@@ -987,11 +1180,698 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     };
   }
 
+  // ── Spawn slots, waitlists, autostart leases & supervision state (#1934) ──
+
+  function computeActiveSupervisedPeers(): ActiveSupervisedPeer[] {
+    const liveRows = Array.from(peersBySession.values())
+      .filter((s) => s.card.online)
+      .map((s) => ({
+        project: s.card.project,
+        name: s.card.name,
+        pid: s.card.pid > 0 ? s.card.pid : null,
+        hostPid: typeof s.card.host_pid === "number" && s.card.host_pid > 0 ? s.card.host_pid : null,
+        container: typeof s.card.container === "string" && s.card.container.trim() ? s.card.container.trim() : null,
+        piSessionId: typeof s.card.pi_session_id === "string" && s.card.pi_session_id.trim() ? s.card.pi_session_id.trim() : null,
+      }));
+    const active = listActiveSupervisedPeers(Array.from(supervisionRecords.values()), liveRows, {
+      isSupervisorAlive,
+    });
+    const byKey = new Map<string, ActiveSupervisedPeer>(
+      active.map((p) => [`${p.project}::${p.name}`, p]),
+    );
+    for (const stored of peersBySession.values()) {
+      const c = stored.card;
+      if (!c.online) continue;
+      if (!c.supervised && !(typeof c.container === "string" && c.container.trim())) continue;
+      const key = `${c.project}::${c.name}`;
+      if (!byKey.has(key)) {
+        byKey.set(key, {
+          name: c.name,
+          project: c.project,
+          pid: typeof c.host_pid === "number" && c.host_pid > 0 ? c.host_pid : (c.pid > 0 ? c.pid : null),
+          container: typeof c.container === "string" && c.container.trim() ? c.container.trim() : null,
+        });
+      }
+    }
+    return [...byKey.values()].sort((a, b) =>
+      a.project === b.project ? a.name.localeCompare(b.name) : a.project.localeCompare(b.project),
+    );
+  }
+
+  function getActiveSpawnSlots(activeKeys: ReadonlySet<string>): ComsSpawnSlotRecord[] {
+    const byKey = new Map<string, ComsSpawnSlotRecord>();
+    for (const slot of spawnSlots.values()) {
+      const key = `${slot.project}::${slot.name}`;
+      if (activeKeys.has(key)) continue;
+      if (!byKey.has(key)) byKey.set(key, { ...slot });
+    }
+    return [...byKey.values()];
+  }
+
+  function emitSlotReleased(reason: string): void {
+    const activeSupervised = computeActiveSupervisedPeers();
+    const activeKeys = new Set(activeSupervised.map((p) => `${p.project}::${p.name}`));
+    const activeSlots = getActiveSpawnSlots(activeKeys);
+    emitComsEvent("coms.slot.released", undefined, {
+      reason,
+      activeSupervisedPeers: activeSupervised.length + activeSlots.length,
+      spawnWaiters: spawnWaiters.size,
+      waitingForSlot: spawnWaiters.size > 0,
+    });
+  }
+
+  function emitWaiterUpdated(reason: string): void {
+    emitComsEvent("coms.waiter.updated", undefined, {
+      reason,
+      spawnWaiters: spawnWaiters.size,
+      waitingForSlot: spawnWaiters.size > 0,
+    });
+  }
+
+  function pruneCoordinationState(pruneOpts: { emitSlotReleased?: boolean } = {}): {
+    activeSupervised: ActiveSupervisedPeer[];
+    activeKeys: Set<string>;
+  } {
+    const currentNow = now();
+    const activeSupervised = computeActiveSupervisedPeers();
+    const activeKeys = new Set(activeSupervised.map((p) => `${p.project}::${p.name}`));
+
+    let freedSlots = 0;
+    for (const [token, slot] of spawnSlots) {
+      const key = `${slot.project}::${slot.name}`;
+      if (activeKeys.has(key)) {
+        spawnSlots.delete(token);
+        continue;
+      }
+      const expired = slot.expiresAt <= currentNow;
+      const deadLocalOwner =
+        !slot.ownerSessionId &&
+        typeof slot.ownerPid === "number" &&
+        slot.ownerPid > 0 &&
+        !isPidAlive(slot.ownerPid);
+      if (expired || deadLocalOwner) {
+        spawnSlots.delete(token);
+        freedSlots++;
+      }
+    }
+
+    let prunedWaiters = 0;
+    for (const [token, waiter] of spawnWaiters) {
+      const expired = waiter.expiresAt <= currentNow;
+      const deadLocalOwner =
+        !waiter.ownerSessionId &&
+        typeof waiter.ownerPid === "number" &&
+        waiter.ownerPid > 0 &&
+        !isPidAlive(waiter.ownerPid);
+      if (expired || deadLocalOwner) {
+        spawnWaiters.delete(token);
+        prunedWaiters++;
+      }
+    }
+
+    for (const [project, lease] of autostartLeases) {
+      const expired = lease.expiresAt <= currentNow;
+      const deadLocalOwner =
+        !lease.ownerSessionId &&
+        typeof lease.ownerPid === "number" &&
+        lease.ownerPid > 0 &&
+        !isPidAlive(lease.ownerPid);
+      if (expired || deadLocalOwner) {
+        autostartLeases.delete(project);
+      }
+    }
+
+    if (freedSlots > 0 && pruneOpts.emitSlotReleased !== false) {
+      emitSlotReleased("slot_expired");
+    }
+    if (prunedWaiters > 0) {
+      emitWaiterUpdated("waiter_pruned");
+    }
+    return { activeSupervised, activeKeys };
+  }
+
+  function querySupervisionRecords(queryOpts: { project?: string; remoteCaller?: boolean } = {}): ComsSupervisionRecord[] {
+    const out: ComsSupervisionRecord[] = [];
+    for (const rec of supervisionRecords.values()) {
+      if (queryOpts.project && queryOpts.project !== "*" && rec.project !== queryOpts.project) continue;
+      const copy: ComsSupervisionRecord = {
+        ...rec,
+        ...(rec.resources ? { resources: { ...rec.resources } } : {}),
+      };
+      out.push(queryOpts.remoteCaller ? redactSupervisionRecordForRemote(copy) : copy);
+    }
+    return out;
+  }
+
+  function buildCoordinationSnapshot(queryOpts: {
+    project?: string;
+    remoteCaller?: boolean;
+    includeExplicit?: boolean;
+  } = {}): ComsCoordinationSnapshot {
+    const { activeSupervised, activeKeys } = pruneCoordinationState({ emitSlotReleased: true });
+    const rawSlots = getActiveSpawnSlots(activeKeys);
+    const rawWaiters = Array.from(spawnWaiters.values()).map((w) => ({
+      ...w,
+      pending: w.pending.map((item) => ({ ...item })),
+    }));
+    const slots = queryOpts.remoteCaller ? rawSlots.map(redactSpawnSlotForRemote) : rawSlots;
+    const waiters = queryOpts.remoteCaller ? rawWaiters.map(redactSpawnWaiterForRemote) : rawWaiters;
+    const peers = queryPeers(queryOpts);
+    const records = querySupervisionRecords({
+      project: queryOpts.project,
+      remoteCaller: queryOpts.remoteCaller,
+    });
+    return {
+      peers,
+      activeSupervisedPeers: activeSupervised.length + rawSlots.length,
+      spawnSlots: slots,
+      spawnWaiters: waiters.length,
+      waitingForSlot: waiters.length > 0,
+      waiters,
+      supervisionRecords: records,
+    };
+  }
+
+  function reserveSpawnSlot(
+    params: Record<string, unknown>,
+    callerSessionId?: string | null,
+  ):
+    | { ok: true; allowed: true; slot: ComsSpawnSlotRecord; activeCount: number; maxPeers: number; alreadyActive?: boolean }
+    | { ok: false; allowed: false; activeCount: number; maxPeers: number; activePeers: Array<{ name: string; project: string }>; message: string } {
+    const { activeSupervised, activeKeys } = pruneCoordinationState({ emitSlotReleased: true });
+    const activeSlots = getActiveSpawnSlots(activeKeys);
+    const project = sanitizeCoordinationText(params.project, 128) || "default";
+    const token = sanitizeCoordinationText(params.token, 128) || `slot-${crypto.randomUUID()}`;
+    const rawName = sanitizeCoordinationText(params.name, 64);
+    const name = rawName || `pending-${token.slice(0, 8)}`;
+    const maxConcurrentPeers =
+      typeof params.maxConcurrentPeers === "number" &&
+      Number.isInteger(params.maxConcurrentPeers) &&
+      params.maxConcurrentPeers >= 0
+        ? params.maxConcurrentPeers
+        : 0;
+    const ttlMs = clampTtl(params.ttlMs, MIN_SPAWN_SLOT_TTL_MS, MAX_SPAWN_SLOT_TTL_MS, DEFAULT_SPAWN_SLOT_TTL_MS);
+    const ownerPid =
+      typeof params.ownerPid === "number" && Number.isInteger(params.ownerPid) && params.ownerPid > 0
+        ? params.ownerPid
+        : null;
+    const currentNow = now();
+    const targetKey = `${project}::${name}`;
+
+    // Idempotent renewal of an existing slot by the same owner/token (prevents slow Podman clones from timing out).
+    const existingByToken = spawnSlots.get(token);
+    if (
+      existingByToken &&
+      existingByToken.project === project &&
+      existingByToken.name === name &&
+      (!existingByToken.ownerSessionId || existingByToken.ownerSessionId === (callerSessionId ?? null))
+    ) {
+      existingByToken.expiresAt = currentNow + ttlMs;
+      if (ownerPid !== null) existingByToken.ownerPid = ownerPid;
+      scheduleSlotExpiryTimer();
+      return {
+        ok: true,
+        allowed: true,
+        slot: { ...existingByToken },
+        activeCount: activeSupervised.length + activeSlots.length,
+        maxPeers: maxConcurrentPeers,
+      };
+    }
+
+    const combined = new Map<string, { name: string; project: string }>();
+    for (const p of activeSupervised) {
+      combined.set(`${p.project}::${p.name}`, { name: p.name, project: p.project });
+    }
+    for (const s of activeSlots) {
+      const k = `${s.project}::${s.name}`;
+      if (!combined.has(k)) combined.set(k, { name: s.name, project: s.project });
+    }
+
+    // If this peer is already actively tracked by supervision state and caller didn't ask for a cap rejection,
+    // avoid stranding a redundant provisional slot (#1934).
+    if (maxConcurrentPeers === 0 && activeKeys.has(targetKey)) {
+      return {
+        ok: true,
+        allowed: true,
+        alreadyActive: true,
+        slot: {
+          token,
+          name,
+          project,
+          ownerSessionId: callerSessionId ?? null,
+          ownerPid,
+          createdAt: new Date(currentNow).toISOString(),
+          expiresAt: currentNow + ttlMs,
+        },
+        activeCount: combined.size,
+        maxPeers: 0,
+      };
+    }
+
+    if (maxConcurrentPeers > 0 && combined.size >= maxConcurrentPeers) {
+      const activeLabels = [...combined.values()]
+        .sort((a, b) => (a.project === b.project ? a.name.localeCompare(b.name) : a.project.localeCompare(b.project)))
+        .map((p) => (p.project === project ? p.name : `${p.name}·${p.project}`))
+        .join(", ");
+      const targetLabel = rawName || "peer";
+      log.debug("coms_spawn_slot_cap_reached", {
+        name: targetLabel,
+        project,
+        activeCount: combined.size,
+        maxPeers: maxConcurrentPeers,
+      });
+      return {
+        ok: false,
+        allowed: false,
+        activeCount: combined.size,
+        maxPeers: maxConcurrentPeers,
+        activePeers: [...combined.values()],
+        message: `Cannot spawn peer "${targetLabel}": concurrent supervised peer limit reached (${combined.size}/${maxConcurrentPeers} active: ${activeLabels}). Stop a peer with coms_peer_kill or raise coms_max_concurrent_peers (set to 0 for unlimited).`,
+      };
+    }
+
+    const slot: ComsSpawnSlotRecord = {
+      token,
+      name,
+      project,
+      ownerSessionId: callerSessionId ?? null,
+      ownerPid,
+      createdAt: new Date(currentNow).toISOString(),
+      expiresAt: currentNow + ttlMs,
+    };
+    spawnSlots.set(token, slot);
+    scheduleSlotExpiryTimer();
+    const activeCount = combined.has(targetKey) ? combined.size : combined.size + 1;
+    emitComsEvent("coms.slot.reserved", callerSessionId ?? undefined, {
+      slot: { ...slot },
+      activeSupervisedPeers: activeCount,
+    });
+    log.debug("coms_spawn_slot_reserved", { token, name, project, activeCount, maxPeers: maxConcurrentPeers, ttlMs });
+    return {
+      ok: true,
+      allowed: true,
+      slot: { ...slot },
+      activeCount,
+      maxPeers: maxConcurrentPeers,
+    };
+  }
+
+  function releaseSpawnSlot(
+    params: Record<string, unknown>,
+    callerSessionId?: string | null,
+    isLoopbackNonPeer = false,
+  ): { ok: true; released: number } {
+    const token = sanitizeCoordinationText(params.token, 128);
+    const name = sanitizeCoordinationText(params.name, 64);
+    const project = sanitizeCoordinationText(params.project, 128);
+    let released = 0;
+
+    const canReleaseSlot = (slot: ComsSpawnSlotRecord): boolean =>
+      isLoopbackNonPeer ||
+      !slot.ownerSessionId ||
+      !callerSessionId ||
+      slot.ownerSessionId === callerSessionId;
+
+    if (token) {
+      const slot = spawnSlots.get(token);
+      if (slot) {
+        if (!canReleaseSlot(slot)) {
+          throw makeRpcError("unauthorized", "Cannot release another session's spawn slot");
+        }
+        spawnSlots.delete(token);
+        released = 1;
+      }
+    } else if (name) {
+      for (const [tok, slot] of spawnSlots) {
+        if (slot.name === name && (!project || slot.project === project)) {
+          if (!canReleaseSlot(slot)) continue;
+          spawnSlots.delete(tok);
+          released++;
+        }
+      }
+    }
+
+    if (released > 0) {
+      scheduleSlotExpiryTimer();
+      log.debug("coms_spawn_slot_released", { token: token || null, name: name || null, project: project || null, released });
+      emitSlotReleased("slot_released");
+    }
+    return { ok: true, released };
+  }
+
+  function registerSpawnWaiter(
+    params: Record<string, unknown>,
+    callerSessionId?: string | null,
+  ): { ok: true; waiter: ComsSpawnWaiterRecord; spawnWaiters: number; waitingForSlot: boolean } {
+    pruneCoordinationState({ emitSlotReleased: true });
+    const token = sanitizeCoordinationText(params.token, 128) || `waiter-${crypto.randomUUID()}`;
+    const existing = spawnWaiters.get(token);
+    if (existing?.ownerSessionId && callerSessionId && existing.ownerSessionId !== callerSessionId) {
+      throw makeRpcError("unauthorized", "Cannot modify another session's waitlist entry");
+    }
+    const rawPending = Array.isArray(params.pending) ? params.pending : [];
+    const pending: PendingPeerWaitMetadata[] = [];
+    for (const item of rawPending) {
+      if (pending.length >= MAX_WAITER_PENDING_ITEMS) break;
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const name = sanitizeCoordinationText(rec.name, 48);
+      if (!name) continue;
+      const project = sanitizeCoordinationText(rec.project, 64);
+      const cwd = sanitizeCoordinationText(rec.cwd, 200);
+      const model = sanitizeCoordinationText(rec.model, 80);
+      pending.push({
+        name,
+        ...(project ? { project } : {}),
+        ...(cwd ? { cwd } : {}),
+        ...(model ? { model } : {}),
+      });
+    }
+    const ttlMs = clampTtl(params.ttlMs, MIN_WAITER_TTL_MS, MAX_WAITER_TTL_MS, DEFAULT_WAITER_TTL_MS);
+    const ownerPid =
+      typeof params.ownerPid === "number" && Number.isInteger(params.ownerPid) && params.ownerPid > 0
+        ? params.ownerPid
+        : null;
+    const sessionId = sanitizeCoordinationText(params.sessionId, 128) || null;
+    const currentNow = now();
+    const waiter: ComsSpawnWaiterRecord = {
+      token,
+      ownerSessionId: callerSessionId ?? existing?.ownerSessionId ?? null,
+      ...(sessionId ? { sessionId } : {}),
+      ownerPid,
+      createdAt: existing?.createdAt ?? new Date(currentNow).toISOString(),
+      expiresAt: currentNow + ttlMs,
+      pending,
+    };
+    spawnWaiters.set(token, waiter);
+    emitWaiterUpdated("waiter_registered");
+    log.debug("coms_spawn_waiter_registered", {
+      token,
+      pendingCount: pending.length,
+      totalWaiters: spawnWaiters.size,
+    });
+    return {
+      ok: true,
+      waiter: { ...waiter, pending: waiter.pending.map((p) => ({ ...p })) },
+      spawnWaiters: spawnWaiters.size,
+      waitingForSlot: spawnWaiters.size > 0,
+    };
+  }
+
+  function cancelSpawnWaiter(
+    params: Record<string, unknown>,
+    callerSessionId?: string | null,
+    isLoopbackNonPeer = false,
+  ): { ok: true; removed: boolean; spawnWaiters: number; waitingForSlot: boolean } {
+    const token = sanitizeCoordinationText(params.token, 128);
+    if (!token) {
+      return { ok: true, removed: false, spawnWaiters: spawnWaiters.size, waitingForSlot: spawnWaiters.size > 0 };
+    }
+    const existing = spawnWaiters.get(token);
+    if (!existing) {
+      return { ok: true, removed: false, spawnWaiters: spawnWaiters.size, waitingForSlot: spawnWaiters.size > 0 };
+    }
+    if (!isLoopbackNonPeer && existing.ownerSessionId && callerSessionId && existing.ownerSessionId !== callerSessionId) {
+      throw makeRpcError("unauthorized", "Cannot cancel another session's waitlist entry");
+    }
+    spawnWaiters.delete(token);
+    emitWaiterUpdated("waiter_cancelled");
+    log.debug("coms_spawn_waiter_cancelled", { token, totalWaiters: spawnWaiters.size });
+    return {
+      ok: true,
+      removed: true,
+      spawnWaiters: spawnWaiters.size,
+      waitingForSlot: spawnWaiters.size > 0,
+    };
+  }
+
+  function acquireAutostartLease(
+    params: Record<string, unknown>,
+    callerSessionId?: string | null,
+  ): { ok: true; acquired: boolean; project: string; token?: string; expiresAt: number } {
+    pruneCoordinationState({ emitSlotReleased: false });
+    const project = sanitizeCoordinationText(params.project, 256);
+    if (!project) {
+      throw makeRpcError("invalid_params", "coms.autostart.acquire requires non-empty project");
+    }
+    const existing = autostartLeases.get(project);
+    const currentNow = now();
+    if (existing && existing.expiresAt > currentNow) {
+      return {
+        ok: true,
+        acquired: false,
+        project,
+        expiresAt: existing.expiresAt,
+      };
+    }
+    const ttlMs = clampTtl(params.ttlMs, MIN_AUTOSTART_LEASE_MS, MAX_AUTOSTART_LEASE_MS, DEFAULT_AUTOSTART_LEASE_MS);
+    const ownerPid =
+      typeof params.ownerPid === "number" && Number.isInteger(params.ownerPid) && params.ownerPid > 0
+        ? params.ownerPid
+        : null;
+    const token = `autostart-${crypto.randomUUID()}`;
+    const expiresAt = currentNow + ttlMs;
+    autostartLeases.set(project, {
+      project,
+      token,
+      ownerSessionId: callerSessionId ?? null,
+      ownerPid,
+      acquiredAt: currentNow,
+      expiresAt,
+    });
+    log.debug("coms_autostart_lease_acquired", { project, ownerPid, ttlMs });
+    return { ok: true, acquired: true, project, token, expiresAt };
+  }
+
+  function renewAutostartLease(params: Record<string, unknown>): { ok: true; renewed: boolean; expiresAt?: number } {
+    const project = sanitizeCoordinationText(params.project, 256);
+    const token = sanitizeCoordinationText(params.token, 128);
+    if (!project || !token) return { ok: true, renewed: false };
+    const existing = autostartLeases.get(project);
+    if (!existing || existing.token !== token) return { ok: true, renewed: false };
+    const ttlMs = clampTtl(params.ttlMs, MIN_AUTOSTART_LEASE_MS, MAX_AUTOSTART_LEASE_MS, DEFAULT_AUTOSTART_LEASE_MS);
+    existing.expiresAt = now() + ttlMs;
+    log.debug("coms_autostart_lease_renewed", { project, ttlMs });
+    return { ok: true, renewed: true, expiresAt: existing.expiresAt };
+  }
+
+  function releaseAutostartLease(params: Record<string, unknown>): { ok: true; released: boolean } {
+    const project = sanitizeCoordinationText(params.project, 256);
+    const token = sanitizeCoordinationText(params.token, 128);
+    if (!project || !token) return { ok: true, released: false };
+    const existing = autostartLeases.get(project);
+    if (!existing || existing.token !== token) return { ok: true, released: false };
+    autostartLeases.delete(project);
+    log.debug("coms_autostart_lease_released", { project });
+    return { ok: true, released: true };
+  }
+
+  function evictExcessSupervisionRecords(): void {
+    if (supervisionRecords.size <= MAX_SUPERVISION_RECORDS) return;
+    const retired = Array.from(supervisionRecords.entries())
+      .filter(([, rec]) => Boolean(rec.exitedAt || rec.stoppedAt || rec.failedAt))
+      .sort((a, b) => {
+        const tsA = Date.parse(a[1].updatedAt || a[1].exitedAt || a[1].stoppedAt || a[1].failedAt || a[1].startedAt || "") || 0;
+        const tsB = Date.parse(b[1].updatedAt || b[1].exitedAt || b[1].stoppedAt || b[1].failedAt || b[1].startedAt || "") || 0;
+        return tsA - tsB;
+      });
+    for (const [key] of retired) {
+      if (supervisionRecords.size <= MAX_SUPERVISION_RECORDS) break;
+      supervisionRecords.delete(key);
+    }
+  }
+
+  function upsertSupervisionRecord(params: Record<string, unknown>): {
+    ok: true;
+    owned: boolean;
+    skipped?: boolean;
+    record?: ComsSupervisionRecord;
+  } {
+    const rawRec =
+      params.record && typeof params.record === "object" && !Array.isArray(params.record)
+        ? (params.record as Record<string, unknown>)
+        : params;
+    const cname = sanitizeCoordinationText(rawRec.cname, 64);
+    const project = sanitizeCoordinationText(rawRec.project, 128) || "default";
+    if (!cname) {
+      throw makeRpcError("invalid_params", "supervision upsert requires non-empty cname");
+    }
+
+    const key = `${project}::${cname}`;
+    const existing = supervisionRecords.get(key);
+    const checkOwnerPid =
+      typeof params.checkOwnerPid === "number" && Number.isInteger(params.checkOwnerPid) && params.checkOwnerPid > 0
+        ? params.checkOwnerPid
+        : null;
+    const incomingStartedAt = typeof rawRec.startedAt === "string" ? rawRec.startedAt : "";
+    if (
+      checkOwnerPid !== null &&
+      existing &&
+      typeof existing.pid === "number" &&
+      existing.pid > 0 &&
+      existing.pid !== checkOwnerPid
+    ) {
+      const isRetiredPredecessor =
+        params.stateRecordWritten !== true &&
+        Boolean(existing.exitedAt || existing.failedAt) &&
+        (typeof existing.startedAt !== "string" || !existing.startedAt || (incomingStartedAt && existing.startedAt < incomingStartedAt));
+      if (!isRetiredPredecessor) {
+        log.info("coms_supervision_owned_by_replacement", {
+          cname,
+          project,
+          ownerPid: existing.pid,
+          callerPid: checkOwnerPid,
+        });
+        return { ok: true, owned: false, skipped: true };
+      }
+    }
+
+    const preserveSession = params.preserveSession !== false;
+    const incomingPiSessionId =
+      typeof rawRec.piSessionId === "string" && rawRec.piSessionId.trim() ? rawRec.piSessionId.trim() : undefined;
+    const preservedPiSessionId =
+      preserveSession && !incomingPiSessionId && typeof existing?.piSessionId === "string" && existing.piSessionId.trim()
+        ? existing.piSessionId.trim()
+        : undefined;
+
+    const wasActive = existing ? !(existing.stoppedAt || existing.exitedAt || existing.failedAt) : false;
+    const nextRecord: ComsSupervisionRecord = {
+      ...(rawRec as SupervisionRecord),
+      cname,
+      project,
+      ...(incomingPiSessionId
+        ? { piSessionId: incomingPiSessionId }
+        : preservedPiSessionId
+          ? { piSessionId: preservedPiSessionId }
+          : {}),
+      updatedAt: new Date(now()).toISOString(),
+    };
+    const isNowActive = !(nextRecord.stoppedAt || nextRecord.exitedAt || nextRecord.failedAt);
+
+    supervisionRecords.set(key, nextRecord);
+    evictExcessSupervisionRecords();
+
+    // Clear provisional startup/spawn slots for this peer once active supervision is recorded.
+    if (isNowActive) {
+      for (const [tok, slot] of spawnSlots) {
+        if (slot.project === project && slot.name === cname) {
+          spawnSlots.delete(tok);
+        }
+      }
+    }
+
+    persistState();
+    emitComsEvent("coms.supervision.updated", undefined, {
+      name: cname,
+      project,
+      retired: !isNowActive,
+      record: { ...nextRecord },
+    });
+    if (wasActive && !isNowActive) {
+      emitSlotReleased("supervision_retired");
+    }
+    log.debug("coms_supervision_upserted", {
+      cname,
+      project,
+      active: isNowActive,
+      hasSession: Boolean(nextRecord.piSessionId),
+    });
+    return { ok: true, owned: true, record: { ...nextRecord } };
+  }
+
+  function setSupervisionSession(
+    params: Record<string, unknown>,
+    callerSessionId?: string | null,
+    requireSelfPeerMatch = false,
+  ): { ok: true; updated: boolean } {
+    const name = sanitizeCoordinationText(params.name ?? params.cname, 64);
+    const project = sanitizeCoordinationText(params.project, 128) || "default";
+    const piSessionId = sanitizeCoordinationText(params.piSessionId ?? params.pi_session_id, 256);
+    if (!name || !piSessionId) {
+      throw makeRpcError("invalid_params", "supervision.set_session requires non-empty name and piSessionId");
+    }
+    if (requireSelfPeerMatch) {
+      const callerCard = callerSessionId ? peersBySession.get(callerSessionId)?.card : undefined;
+      if (!callerCard || callerCard.name !== name || callerCard.project !== project) {
+        throw makeRpcError("unauthorized", "Supervised or remote peers may only persist their own revive session ID");
+      }
+    }
+    const key = `${project}::${name}`;
+    const existing = supervisionRecords.get(key);
+    if (!existing) {
+      return { ok: true, updated: false };
+    }
+    // Podman containers run in an isolated PID namespace where process.pid does not match host childPid;
+    // they are already bound to their container/peer token, so only enforce expectedChildPid for native peers.
+    if (
+      existing.sandbox !== "podman" &&
+      typeof params.expectedChildPid === "number" &&
+      Number.isInteger(params.expectedChildPid) &&
+      params.expectedChildPid > 0 &&
+      typeof existing.childPid === "number" &&
+      existing.childPid > 0 &&
+      existing.childPid !== params.expectedChildPid
+    ) {
+      return { ok: true, updated: false };
+    }
+    existing.piSessionId = piSessionId;
+    existing.updatedAt = new Date(now()).toISOString();
+    persistState();
+    emitComsEvent("coms.supervision.updated", callerSessionId ?? undefined, {
+      name,
+      project,
+      retired: Boolean(existing.stoppedAt || existing.exitedAt || existing.failedAt),
+      record: { ...existing },
+    });
+    log.debug("coms_supervision_session_persisted", { name, project });
+    return { ok: true, updated: true };
+  }
+
+  function markSupervisionStopped(params: Record<string, unknown>): { ok: true; updated: boolean } {
+    const name = sanitizeCoordinationText(params.name ?? params.cname, 64);
+    const project = sanitizeCoordinationText(params.project, 128) || "default";
+    if (!name) {
+      throw makeRpcError("invalid_params", "supervision.mark_stopped requires non-empty name");
+    }
+    const key = `${project}::${name}`;
+    const existing = supervisionRecords.get(key);
+    let slotReleased = false;
+    for (const [tok, slot] of spawnSlots) {
+      if (slot.project === project && slot.name === name) {
+        spawnSlots.delete(tok);
+        slotReleased = true;
+      }
+    }
+    if (!existing) {
+      if (slotReleased) emitSlotReleased("supervision_stopped");
+      return { ok: true, updated: false };
+    }
+    const wasActive = !(existing.stoppedAt || existing.exitedAt || existing.failedAt);
+    existing.stoppedAt = typeof params.stoppedAt === "string" && params.stoppedAt ? params.stoppedAt : new Date(now()).toISOString();
+    existing.updatedAt = new Date(now()).toISOString();
+    persistState();
+    emitComsEvent("coms.supervision.updated", undefined, {
+      name,
+      project,
+      retired: true,
+      record: { ...existing },
+    });
+    if (wasActive || slotReleased) {
+      emitSlotReleased("supervision_stopped");
+    }
+    log.debug("coms_supervision_marked_stopped", { name, project });
+    return { ok: true, updated: true };
+  }
+
   return {
     domain: "coms",
     handlesTargetedRpc: true,
 
     getPeers: queryPeers,
+
+    getCoordinationSnapshot: buildCoordinationSnapshot,
+
+    getSupervisionRecords: querySupervisionRecords,
 
     getQueuedCount(targetSessionId: string): number {
       return queues.get(targetSessionId)?.length ?? 0;
@@ -1002,15 +1882,38 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       return rec ? { ...rec } : null;
     },
 
+    close(): void {
+      clearSlotExpiryTimer();
+    },
+
+    redactEventPayload(payload: unknown): unknown {
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) return payload;
+      const obj = payload as Record<string, unknown>;
+      const out: Record<string, unknown> = { ...obj };
+      if (obj.peer && typeof obj.peer === "object" && !Array.isArray(obj.peer)) {
+        out.peer = redactComsPeerForRemote(obj.peer as ComsHubPeerCard);
+      }
+      if (obj.slot && typeof obj.slot === "object" && !Array.isArray(obj.slot)) {
+        out.slot = redactSpawnSlotForRemote(obj.slot as ComsSpawnSlotRecord);
+      }
+      if (obj.record && typeof obj.record === "object" && !Array.isArray(obj.record)) {
+        out.record = redactSupervisionRecordForRemote(obj.record as ComsSupervisionRecord);
+      }
+      return out;
+    },
+
     getStatusSnapshot(ctx: { remoteCaller: boolean }): unknown {
-      const peers = queryPeers({ remoteCaller: ctx.remoteCaller });
+      const snap = buildCoordinationSnapshot({ remoteCaller: ctx.remoteCaller });
       let queuedMessages = 0;
       for (const list of queues.values()) queuedMessages += list.length;
       for (const list of replyQueues.values()) queuedMessages += list.length;
       return {
-        peerCount: peers.length,
+        peerCount: snap.peers.length,
         queuedMessages,
-        peers,
+        activeSupervisedPeers: snap.activeSupervisedPeers,
+        spawnWaiters: snap.spawnWaiters,
+        waitingForSlot: snap.waitingForSlot,
+        peers: snap.peers,
       };
     },
 
@@ -1047,20 +1950,47 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
 
     onPeerDisconnect(sessionId: string): void {
       baseSessions.delete(sessionId);
+      let releasedSlots = 0;
+      for (const [tok, slot] of spawnSlots) {
+        if (slot.ownerSessionId === sessionId) {
+          spawnSlots.delete(tok);
+          releasedSlots++;
+        }
+      }
+      let removedWaiters = 0;
+      for (const [tok, waiter] of spawnWaiters) {
+        if (waiter.ownerSessionId === sessionId) {
+          spawnWaiters.delete(tok);
+          removedWaiters++;
+        }
+      }
+      for (const [project, lease] of autostartLeases) {
+        if (lease.ownerSessionId === sessionId) {
+          autostartLeases.delete(project);
+        }
+      }
+
       const existing = peersBySession.get(sessionId);
-      if (!existing) return;
-      peersBySession.delete(sessionId);
-      emitComsEvent("coms.peer.left", sessionId, {
-        sessionId,
-        name: existing.card.name,
-        project: existing.card.project,
-        reason: "disconnect",
-      });
-      log.info("coms_peer_disconnected", {
-        sessionId,
-        name: existing.card.name,
-        project: existing.card.project,
-      });
+      if (existing) {
+        peersBySession.delete(sessionId);
+        emitComsEvent("coms.peer.left", sessionId, {
+          sessionId,
+          name: existing.card.name,
+          project: existing.card.project,
+          reason: "disconnect",
+        });
+        log.info("coms_peer_disconnected", {
+          sessionId,
+          name: existing.card.name,
+          project: existing.card.project,
+        });
+      }
+      if (removedWaiters > 0) {
+        emitWaiterUpdated("peer_disconnect");
+      }
+      if (releasedSlots > 0 || existing?.card.supervised || Boolean(existing?.card.container)) {
+        emitSlotReleased("peer_disconnect");
+      }
     },
 
     async onHttpRoute(
@@ -1070,20 +2000,202 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       ctx: WsHubHttpContext,
     ): Promise<boolean> {
       const method = (req.method || "GET").toUpperCase();
+      const rejectNonLoopback = (endpointName: string): boolean => {
+        if (ctx.remoteCaller || ctx.token?.role === "peer") {
+          sendJson(res, 403, { error: `${endpointName} is restricted to loopback clients` });
+          return true;
+        }
+        return false;
+      };
 
       if (method === "GET" && url.pathname === "/api/coms/peers") {
         const project = url.searchParams.get("project") ?? undefined;
+        sendJson(res, 200, buildCoordinationSnapshot({ project, remoteCaller: ctx.remoteCaller }));
+        return true;
+      }
+
+      if (method === "GET" && url.pathname === "/api/coms/supervision") {
+        const project = url.searchParams.get("project") ?? undefined;
         sendJson(res, 200, {
-          peers: queryPeers({ project, remoteCaller: ctx.remoteCaller }),
+          records: querySupervisionRecords({ project, remoteCaller: ctx.remoteCaller }),
         });
         return true;
       }
 
-      if (method === "POST" && url.pathname === "/api/coms/shutdown") {
-        if (ctx.remoteCaller || ctx.token?.role === "peer") {
-          sendJson(res, 403, { error: "COMS HTTP shutdown endpoint is restricted to loopback clients" });
+      if (method === "POST" && url.pathname === "/api/coms/slots/reserve") {
+        if (rejectNonLoopback("COMS spawn slot reservation")) return true;
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error });
           return true;
         }
+        try {
+          const result = reserveSpawnSlot(bodyRes.data, null);
+          sendJson(res, 200, result);
+        } catch (err: any) {
+          sendJson(res, 400, { ok: false, error: err?.message ?? String(err), code: err?.code ?? "invalid_params" });
+        }
+        return true;
+      }
+
+      if (method === "POST" && url.pathname === "/api/coms/slots/release") {
+        if (rejectNonLoopback("COMS spawn slot release")) return true;
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error });
+          return true;
+        }
+        try {
+          sendJson(res, 200, releaseSpawnSlot(bodyRes.data, null, true));
+        } catch (err: any) {
+          sendJson(res, 400, { ok: false, error: err?.message ?? String(err), code: err?.code ?? "invalid_params" });
+        }
+        return true;
+      }
+
+      if (method === "POST" && url.pathname === "/api/coms/waiters/register") {
+        if (rejectNonLoopback("COMS spawn waiter registration")) return true;
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error });
+          return true;
+        }
+        try {
+          sendJson(res, 200, registerSpawnWaiter(bodyRes.data, null));
+        } catch (err: any) {
+          sendJson(res, 400, { ok: false, error: err?.message ?? String(err), code: err?.code ?? "invalid_params" });
+        }
+        return true;
+      }
+
+      if (method === "POST" && url.pathname === "/api/coms/waiters/cancel") {
+        if (rejectNonLoopback("COMS spawn waiter cancellation")) return true;
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error });
+          return true;
+        }
+        try {
+          sendJson(res, 200, cancelSpawnWaiter(bodyRes.data, null, true));
+        } catch (err: any) {
+          sendJson(res, 400, { ok: false, error: err?.message ?? String(err), code: err?.code ?? "invalid_params" });
+        }
+        return true;
+      }
+
+      if (method === "POST" && url.pathname === "/api/coms/autostart/acquire") {
+        if (rejectNonLoopback("COMS autostart lease")) return true;
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error });
+          return true;
+        }
+        try {
+          sendJson(res, 200, acquireAutostartLease(bodyRes.data, null));
+        } catch (err: any) {
+          sendJson(res, 400, { ok: false, error: err?.message ?? String(err), code: err?.code ?? "invalid_params" });
+        }
+        return true;
+      }
+
+      if (method === "POST" && url.pathname === "/api/coms/autostart/renew") {
+        if (rejectNonLoopback("COMS autostart lease renewal")) return true;
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error });
+          return true;
+        }
+        try {
+          sendJson(res, 200, renewAutostartLease(bodyRes.data));
+        } catch (err: any) {
+          sendJson(res, 400, { ok: false, error: err?.message ?? String(err), code: err?.code ?? "invalid_params" });
+        }
+        return true;
+      }
+
+      if (method === "POST" && url.pathname === "/api/coms/autostart/release") {
+        if (rejectNonLoopback("COMS autostart lease release")) return true;
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error });
+          return true;
+        }
+        try {
+          sendJson(res, 200, releaseAutostartLease(bodyRes.data));
+        } catch (err: any) {
+          sendJson(res, 400, { ok: false, error: err?.message ?? String(err), code: err?.code ?? "invalid_params" });
+        }
+        return true;
+      }
+
+      if (method === "POST" && url.pathname === "/api/coms/supervision") {
+        if (rejectNonLoopback("COMS supervision state update")) return true;
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error });
+          return true;
+        }
+        try {
+          sendJson(res, 200, upsertSupervisionRecord(bodyRes.data));
+        } catch (err: any) {
+          sendJson(res, 400, { ok: false, error: err?.message ?? String(err), code: err?.code ?? "invalid_params" });
+        }
+        return true;
+      }
+
+      if (method === "POST" && url.pathname === "/api/coms/supervision/session") {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error });
+          return true;
+        }
+        if (!ctx.isLoopback || ctx.remoteCaller || ctx.token?.role === "peer") {
+          // Allow an authenticated peer bearer token (e.g. Podman peer during WS-offline shutdown)
+          // strictly for its own supervision record matching its minted label or container machine.
+          const reqName = sanitizeCoordinationText(bodyRes.data.name ?? bodyRes.data.cname, 64);
+          const reqProj = sanitizeCoordinationText(bodyRes.data.project, 128) || "default";
+          const existing = reqName ? supervisionRecords.get(`${reqProj}::${reqName}`) : undefined;
+          const labelMatch = Boolean(
+            ctx.token?.role === "peer" &&
+            typeof ctx.token.label === "string" &&
+            ctx.token.label === `podman:${reqName}@${reqProj}`,
+          );
+          const containerMatch = Boolean(
+            ctx.token?.role === "peer" &&
+            typeof ctx.token.machine === "string" &&
+            ctx.token.machine &&
+            existing?.container === ctx.token.machine,
+          );
+          if (!labelMatch && !containerMatch) {
+            sendJson(res, 403, { error: "COMS supervision session update is restricted to loopback or matching peer token" });
+            return true;
+          }
+        }
+        try {
+          sendJson(res, 200, setSupervisionSession(bodyRes.data, null, false));
+        } catch (err: any) {
+          sendJson(res, 400, { ok: false, error: err?.message ?? String(err), code: err?.code ?? "invalid_params" });
+        }
+        return true;
+      }
+
+      if (method === "POST" && url.pathname === "/api/coms/supervision/stop") {
+        if (rejectNonLoopback("COMS supervision stop update")) return true;
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error });
+          return true;
+        }
+        try {
+          sendJson(res, 200, markSupervisionStopped(bodyRes.data));
+        } catch (err: any) {
+          sendJson(res, 400, { ok: false, error: err?.message ?? String(err), code: err?.code ?? "invalid_params" });
+        }
+        return true;
+      }
+
+      if (method === "POST" && url.pathname === "/api/coms/shutdown") {
+        if (rejectNonLoopback("COMS HTTP shutdown endpoint")) return true;
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, { error: bodyRes.error });
@@ -1227,6 +2339,9 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
               project: existing.card.project,
               reason,
             });
+            if (existing.card.supervised || Boolean(existing.card.container)) {
+              emitSlotReleased("peer_unregister");
+            }
             log.info("coms_peer_unregistered", {
               sessionId,
               name: existing.card.name,
@@ -1267,12 +2382,81 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
         case "peers":
         case "coms.peers":
         case "list":
-        case "coms.list": {
+        case "coms.list":
+        case "list_peers":
+        case "coms.list_peers": {
           const project = typeof params.project === "string" ? params.project : undefined;
           const includeExplicit = params.includeExplicit !== false;
-          return {
-            peers: queryPeers({ project, remoteCaller: ctx.remoteCaller, includeExplicit }),
-          };
+          return buildCoordinationSnapshot({ project, remoteCaller: ctx.remoteCaller, includeExplicit });
+        }
+
+        case "slot.reserve":
+        case "coms.slot.reserve": {
+          requireInteractiveOrHostCaller(ctx, "coms.slot.reserve");
+          return reserveSpawnSlot(params, callerSid);
+        }
+
+        case "slot.release":
+        case "coms.slot.release": {
+          requireInteractiveOrHostCaller(ctx, "coms.slot.release");
+          return releaseSpawnSlot(params, callerSid, ctx.callerRole !== "peer");
+        }
+
+        case "waiter.register":
+        case "coms.waiter.register": {
+          requireInteractiveOrHostCaller(ctx, "coms.waiter.register");
+          return registerSpawnWaiter(params, callerSid);
+        }
+
+        case "waiter.cancel":
+        case "coms.waiter.cancel": {
+          requireInteractiveOrHostCaller(ctx, "coms.waiter.cancel");
+          return cancelSpawnWaiter(params, callerSid, ctx.callerRole !== "peer");
+        }
+
+        case "autostart.acquire":
+        case "coms.autostart.acquire": {
+          requireInteractiveOrHostCaller(ctx, "coms.autostart.acquire");
+          return acquireAutostartLease(params, callerSid);
+        }
+
+        case "autostart.renew":
+        case "coms.autostart.renew": {
+          requireInteractiveOrHostCaller(ctx, "coms.autostart.renew");
+          return renewAutostartLease(params);
+        }
+
+        case "autostart.release":
+        case "coms.autostart.release": {
+          requireInteractiveOrHostCaller(ctx, "coms.autostart.release");
+          return releaseAutostartLease(params);
+        }
+
+        case "supervision.upsert":
+        case "coms.supervision.upsert": {
+          requireInteractiveOrHostCaller(ctx, "coms.supervision.upsert");
+          return upsertSupervisionRecord(params);
+        }
+
+        case "supervision.set_session":
+        case "coms.supervision.set_session": {
+          return setSupervisionSession(
+            params,
+            callerSid,
+            !ctx.isLoopback || ctx.remoteCaller || isSupervisedPeerCaller(ctx),
+          );
+        }
+
+        case "supervision.mark_stopped":
+        case "coms.supervision.mark_stopped": {
+          requireInteractiveOrHostCaller(ctx, "coms.supervision.mark_stopped");
+          return markSupervisionStopped(params);
+        }
+
+        case "supervision.list":
+        case "coms.supervision.list": {
+          const project = typeof params.project === "string" ? params.project : undefined;
+          return { records: querySupervisionRecords({ project, remoteCaller: ctx.remoteCaller }) };
         }
 
         case "ping":

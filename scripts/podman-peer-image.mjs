@@ -5115,8 +5115,19 @@ export async function resolveHostPiWsTarget(opts = {}) {
   const timeoutMs = opts.timeoutMs ?? 1000;
 
   const candidates = [];
+  const rawUrl = String(env.PI_WS_URL ?? "").trim();
+  if (rawUrl) {
+    try {
+      const parsed = new URL(rawUrl.replace(/^wss:/i, "https:").replace(/^ws:/i, "http:"));
+      const port = parsed.port ? Number(parsed.port) : (parsed.protocol === "https:" ? 443 : 80);
+      const host = parsed.hostname.replace(/^\[|\]$/g, "");
+      if (host && Number.isInteger(port) && port > 0 && port <= 65535) {
+        candidates.push({ port, bind: host });
+      }
+    } catch { /* ignore invalid PI_WS_URL */ }
+  }
   const lock = readPiWsLockfile(lockfilePath);
-  if (lock) {
+  if (lock && !candidates.some((c) => c.port === lock.port)) {
     candidates.push({ port: lock.port, bind: lock.bind });
   }
   const envPort = parseValidPort(env.PI_WS_PORT);
@@ -5239,6 +5250,42 @@ export async function requestHostPiWsPeerShutdown(target, opts = {}) {
     reason: res?.body?.code || (res ? `http-${res.status}` : "unreachable"),
     error: res?.body?.error,
   };
+}
+
+/** Reserve a provisional supervisor startup slot on host `pi-ws-server` (`POST /api/coms/slots/reserve`). */
+export async function reserveHostPiWsSpawnSlot(target, payload = {}) {
+  if (!target?.probeHost || !target?.port) return null;
+  const res = await piWsHttpJson(target.probeHost, target.port, "POST", "/api/coms/slots/reserve", payload, 1500);
+  if (res && res.status === 200 && res.body?.ok && res.body?.slot?.token) {
+    return res.body.slot;
+  }
+  return null;
+}
+
+/** Release a supervisor startup slot on host `pi-ws-server` (`POST /api/coms/slots/release`). */
+export async function releaseHostPiWsSpawnSlot(target, payload = {}) {
+  if (!target?.probeHost || !target?.port) return false;
+  const res = await piWsHttpJson(target.probeHost, target.port, "POST", "/api/coms/slots/release", payload, 1000);
+  return Boolean(res && res.status === 200 && res.body?.ok);
+}
+
+/** Upsert a supervised peer lifecycle record on host `pi-ws-server` (`POST /api/coms/supervision`). */
+export async function upsertHostPiWsSupervisionRecord(target, payload = {}) {
+  if (!target?.probeHost || !target?.port) return null;
+  const res = await piWsHttpJson(target.probeHost, target.port, "POST", "/api/coms/supervision", payload, 1500);
+  if (res && res.status === 200 && res.body?.ok) {
+    return res.body;
+  }
+  return null;
+}
+
+/** Fetch a single supervised peer record from host `pi-ws-server` (`GET /api/coms/supervision`). */
+export async function fetchHostPiWsSupervisionRecord(target, cname, project) {
+  if (!target?.probeHost || !target?.port || !cname) return null;
+  const qs = project ? `?project=${encodeURIComponent(project)}` : "";
+  const res = await piWsHttpJson(target.probeHost, target.port, "GET", `/api/coms/supervision${qs}`, undefined, 1000);
+  if (!res || res.status !== 200 || !Array.isArray(res.body?.records)) return null;
+  return res.body.records.find((r) => r?.cname === cname && (r?.project ?? "default") === (project || "default")) ?? null;
 }
 
 // ── CLI entry point (`node scripts/podman-peer-image.mjs build ...`) ──

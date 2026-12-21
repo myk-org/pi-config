@@ -947,7 +947,6 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
 
   it("spawnRemoteSupervisedPeer enforces maxPeers under concurrent spawns, writes unquoted container env, deletes peer.env, updates git checkout, and cleans up on post-launch failure", async () => {
     const tmp = makeTmpDir("pi-rm-spawn-");
-    const peersDir = path.join(tmp, "peers");
     const { machine } = makeMachine({ alias: "gpu-box", backend: "podman", maxPeers: 1 });
 
     let releaseFirstProbe!: () => void;
@@ -984,7 +983,6 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
       hubPort: 19192,
       localHubHttpBaseUrl: "http://127.0.0.1:19192",
       agentDir: tmp,
-      peersDir,
       podmanImage: "localhost/pi-peer:8f00d03ffecf",
       remoteMachinesEnabled: true,
     };
@@ -1013,6 +1011,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
         mintToken: async () => ({ tokenId: "tok-1", token: "raw-peer-token" }),
         revokeToken: async () => true,
         collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
+        upsertSupervision: async () => true,
         rexDeps: { runRex: makeMockRex() },
       },
     });
@@ -1072,6 +1071,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
         mintToken: async () => ({ tokenId: "tok-2", token: "raw-native-token" }),
         revokeToken: async () => true,
         collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
+        upsertSupervision: async () => true,
         rexDeps: {
           runRex: makeMockRex((args) => {
             if (args.includes("cp") && args.includes("-r")) {
@@ -1088,14 +1088,11 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
     assert.equal(sawNativeRuntime, true);
 
     // Verify post-launch failure cleans up remote container and revokes token
-    const badPeersFile = path.join(tmp, "not-a-dir");
-    fs.writeFileSync(badPeersFile, "block-mkdir");
     let revokedOnFail = false;
     let removedContainerOnFail = false;
     const failRes = await spawnRemoteSupervisedPeer({
       ...baseArgs,
       cname: "worker-fail",
-      peersDir: badPeersFile,
       deps: {
         probeRemoteMachine: async () => ({
           ok: true,
@@ -1117,6 +1114,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
           return true;
         },
         collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
+        upsertSupervision: async () => false,
         rexDeps: {
           runRex: makeMockRex((args) => {
             if (args.join(" ").includes("podman rm -f --")) removedContainerOnFail = true;

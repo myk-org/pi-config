@@ -28,8 +28,11 @@ import {
 } from "../../../extensions/coms/coms-p2p.ts";
 import {
   WS_HUB_ENDPOINT_PREFIX,
+  acquireWsHubAutostartLease,
   fetchWsHubComsPeers,
   isWsHubEndpoint,
+  releaseWsHubAutostartLease,
+  renewWsHubAutostartLease,
 } from "../../../extensions/coms/coms-registry.ts";
 import { registerComs } from "../../../extensions/coms/coms-wrapper.ts";
 import { registerWsHub } from "../../../extensions/ws-hub/index.ts";
@@ -1317,5 +1320,490 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
     assert.equal(client.isConnected(), true);
     assert.equal(record.machine, os.hostname());
     assert.equal(record.backend, "native");
+  });
+});
+
+describe("COMS spawn slots, waitlists, autostart leases & supervision on pi-ws-server (#1934)", () => {
+  let server: PiWsServerHandle | null = null;
+  const openClients: WsHubClient[] = [];
+
+  afterEach(async () => {
+    while (openClients.length > 0) {
+      try { openClients.pop()!.close(); } catch { /* ignore */ }
+    }
+    if (server) {
+      await server.stop();
+      server = null;
+    }
+  });
+
+  async function connectSession(port: number, sessionId: string, name: string, project = "demo"): Promise<WsHubClient> {
+    const client = createWsHubClient({
+      url: `ws://127.0.0.1:${port}/ws/peer`,
+      hello: { sessionId, project, cwd: "/repo", cname: name, capabilities: ["session", "coms"] },
+      reconnect: false,
+    });
+    openClients.push(client);
+    const welcomed = new Promise<void>((resolve) => { client.onWelcome(() => resolve()); });
+    client.connect();
+    await welcomed;
+    return client;
+  }
+
+  it("enforces maxConcurrentPeers atomically on slot.reserve", async () => {
+    server = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
+    const spawner = await connectSession(server.port, "s-spawner", "spawner");
+    const waiter = await connectSession(server.port, "s-waiter", "waiter");
+
+    const first = await spawner.rpc<any>("coms", "slot.reserve", {
+      name: "peer-1",
+      project: "demo",
+      maxConcurrentPeers: 1,
+    });
+    assert.equal(first.allowed, true);
+    assert.equal(first.activeCount, 1);
+
+    const capped = await waiter.rpc<any>("coms", "slot.reserve", {
+      name: "peer-2",
+      project: "demo",
+      maxConcurrentPeers: 1,
+    });
+    assert.equal(capped.allowed, false);
+    assert.match(capped.message, /1\/1 active: peer-1/);
+  });
+
+  it("releases uncommitted spawn slots on disconnect waking waiters via coms.slot.released", async () => {
+    server = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
+    const spawner = await connectSession(server.port, "s-spawner-disc", "spawner");
+    const waiter = await connectSession(server.port, "s-waiter-disc", "waiter");
+
+    const releasedEvents: any[] = [];
+    waiter.onEvent((ev) => {
+      if (ev.domain === "coms" && ev.event === "coms.slot.released") releasedEvents.push(ev.payload);
+    });
+
+    await spawner.rpc("coms", "slot.reserve", { name: "peer-1", project: "demo", maxConcurrentPeers: 1 });
+    await waiter.rpc("coms", "waiter.register", {
+      token: "w-1",
+      sessionId: "s-waiter-disc",
+      pending: [{ name: "peer-2", project: "demo" }],
+    });
+
+    const snapBefore = await httpJson(server.port, "GET", "/api/coms/peers");
+    assert.equal(snapBefore.body.activeSupervisedPeers, 1);
+    assert.equal(snapBefore.body.spawnWaiters, 1);
+    assert.equal(snapBefore.body.waitingForSlot, true);
+
+    spawner.close();
+    const deadline = Date.now() + 2_000;
+    while (Date.now() < deadline && releasedEvents.length === 0) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.ok(releasedEvents.length >= 1, "expected coms.slot.released wakeup event on disconnect");
+    assert.equal(releasedEvents[0].activeSupervisedPeers, 0);
+
+    const retry = await waiter.rpc<any>("coms", "slot.reserve", {
+      name: "peer-2",
+      project: "demo",
+      maxConcurrentPeers: 1,
+    });
+    assert.equal(retry.allowed, true);
+  });
+
+  it("prevents peers from releasing another session's spawn slot by name or token", async () => {
+    server = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
+    const owner = await connectSession(server.port, "s-owner", "owner");
+    const other = await connectSession(server.port, "s-other", "other");
+
+    const reserved = await owner.rpc<any>("coms", "slot.reserve", {
+      name: "peer-owned",
+      project: "demo",
+      maxConcurrentPeers: 1,
+    });
+    assert.equal(reserved.allowed, true);
+
+    await assert.rejects(
+      () => other.rpc("coms", "slot.release", { token: reserved.slot.token }),
+      /Cannot release another session's spawn slot/,
+    );
+    const byName = await other.rpc<any>("coms", "slot.release", { name: "peer-owned", project: "demo" });
+    assert.equal(byName.released, 0);
+
+    const snap = await httpJson(server.port, "GET", "/api/coms/peers");
+    assert.equal(snap.body.activeSupervisedPeers, 1);
+  });
+
+  it("blocks supervised peer-token callers from altering other peers' supervision state", async () => {
+    const tmpDir = makeTmpDir("coms-hub-auth-sup-");
+    server = await startPiWsServer({
+      port: 0,
+      lockfilePath: null,
+      comsQueuePath: null,
+      tokenStorePath: path.join(tmpDir, "tokens.json"),
+    });
+
+    await httpJson(server.port, "POST", "/api/coms/supervision", {
+      body: { record: { cname: "victim", project: "demo", pid: 1001, childPid: 1002 } },
+    });
+    await httpJson(server.port, "POST", "/api/coms/supervision", {
+      body: { record: { cname: "attacker", project: "demo", pid: 2001, childPid: 2002, container: "pi-peer-demo-attacker-12345678" } },
+    });
+
+    const minted = await httpJson(server.port, "POST", "/api/tokens", {
+      body: { role: "peer", label: "podman:attacker@demo", machine: "pi-peer-demo-attacker-12345678" },
+    });
+    const peerClient = createWsHubClient({
+      url: `ws://127.0.0.1:${server.port}/ws/peer`,
+      token: minted.body.token,
+      hello: { sessionId: "s-attacker", project: "demo", cwd: "/repo", cname: "attacker", supervised: true, capabilities: ["session", "coms"] },
+      reconnect: false,
+    });
+    openClients.push(peerClient);
+    await new Promise<void>((resolve) => { peerClient.onWelcome(() => resolve()); peerClient.connect(); });
+    await peerClient.rpc("coms", "register", {
+      name: "attacker",
+      project: "demo",
+      model: "m",
+      cwd: "/repo",
+      supervised: true,
+    });
+
+    await assert.rejects(
+      () => peerClient.rpc("coms", "supervision.upsert", { record: { cname: "victim", project: "demo", pid: 9999 } }),
+      /restricted to local interactive sessions/,
+    );
+    await assert.rejects(
+      () => peerClient.rpc("coms", "supervision.mark_stopped", { name: "victim", project: "demo" }),
+      /restricted to local interactive sessions/,
+    );
+    await assert.rejects(
+      () => peerClient.rpc("coms", "supervision.set_session", { name: "victim", project: "demo", piSessionId: "hijacked" }),
+      /may only persist their own revive session ID/,
+    );
+
+    // Self-only HTTP fallback with matching peer token succeeds for attacker, 403 for victim
+    const selfHttp = await httpJson(server.port, "POST", "/api/coms/supervision/session", {
+      headers: { Authorization: `Bearer ${minted.body.token}` },
+      body: { name: "attacker", project: "demo", piSessionId: "own-sess-ok" },
+    });
+    assert.equal(selfHttp.status, 200);
+    assert.equal(selfHttp.body.updated, true);
+
+    const victimHttp = await httpJson(server.port, "POST", "/api/coms/supervision/session", {
+      headers: { Authorization: `Bearer ${minted.body.token}` },
+      body: { name: "victim", project: "demo", piSessionId: "hijacked" },
+    });
+    assert.equal(victimHttp.status, 403);
+  });
+
+  it("blocks non-loopback authenticated clients from COMS coordination mutations even when bound to 0.0.0.0", async () => {
+    const tmpDir = makeTmpDir("coms-hub-nonloopback-");
+    server = await startPiWsServer({
+      port: 0,
+      bind: "0.0.0.0",
+      lockfilePath: null,
+      comsQueuePath: null,
+      tokenStorePath: path.join(tmpDir, "tokens.json"),
+      isLocalClient: (req) => !req.headers.authorization,
+    });
+
+    const minted = await httpJson(server.port, "POST", "/api/tokens", {
+      body: { role: "client", label: "remote-browser" },
+    });
+    assert.equal(minted.status, 201);
+
+    const remoteClient = createWsHubClient({
+      url: `ws://127.0.0.1:${server.port}/ws/client`,
+      token: minted.body.token,
+      hello: { sessionId: "remote-ui-1", project: "demo", cwd: "/repo", capabilities: ["session", "coms"] },
+      reconnect: false,
+    });
+    openClients.push(remoteClient);
+    await new Promise<void>((resolve) => { remoteClient.onWelcome(() => resolve()); remoteClient.connect(); });
+
+    await assert.rejects(
+      () => remoteClient.rpc("coms", "slot.reserve", { name: "p-remote", project: "demo", maxConcurrentPeers: 1 }),
+      /restricted to local interactive sessions/,
+    );
+    await assert.rejects(
+      () => remoteClient.rpc("coms", "supervision.upsert", { record: { cname: "victim", project: "demo", pid: 999 } }),
+      /restricted to local interactive sessions/,
+    );
+  });
+
+  it("allows Podman peers to persist revive session IDs despite container-vs-host PID mismatch", async () => {
+    const tmpDir = makeTmpDir("coms-hub-podman-revive-");
+    server = await startPiWsServer({
+      port: 0,
+      lockfilePath: null,
+      comsQueuePath: null,
+      tokenStorePath: path.join(tmpDir, "tokens.json"),
+    });
+
+    await httpJson(server.port, "POST", "/api/coms/supervision", {
+      body: {
+        record: {
+          cname: "pod-peer",
+          project: "demo",
+          pid: 5001,
+          childPid: 5002,
+          sandbox: "podman",
+          container: "pi-peer-demo-pod-peer-deadbeef",
+        },
+      },
+    });
+    await httpJson(server.port, "POST", "/api/coms/supervision", {
+      body: {
+        record: {
+          cname: "native-peer",
+          project: "demo",
+          pid: 6001,
+          childPid: 6002,
+          sandbox: "native",
+        },
+      },
+    });
+
+    // Podman peer sends container PID (1) while host recorded childPid 5002 -> must still persist.
+    const podRes = await httpJson(server.port, "POST", "/api/coms/supervision/session", {
+      body: { name: "pod-peer", project: "demo", piSessionId: "podman-sess-123", expectedChildPid: 1 },
+    });
+    assert.equal(podRes.status, 200);
+    assert.equal(podRes.body.updated, true);
+
+    // Native peer with mismatched childPid must still be rejected.
+    const nativeMismatch = await httpJson(server.port, "POST", "/api/coms/supervision/session", {
+      body: { name: "native-peer", project: "demo", piSessionId: "wrong-sess", expectedChildPid: 9999 },
+    });
+    assert.equal(nativeMismatch.status, 200);
+    assert.equal(nativeMismatch.body.updated, false);
+  });
+
+  it("renews and releases per-project autostart leases via renewWsHubAutostartLease client helper", async () => {
+    server = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
+    const opts = { wsHubUrl: `ws://127.0.0.1:${server.port}/ws/peer` };
+
+    const acquired = await acquireWsHubAutostartLease({ project: "proj-client", ownerPid: process.pid, ttlMs: 5_000 }, opts);
+    assert.ok(acquired && acquired.acquired && acquired.token);
+
+    const renewed = await renewWsHubAutostartLease(
+      { project: "proj-client", token: acquired.token, ttlMs: 8_000 },
+      opts,
+    );
+    assert.equal(renewed, true);
+
+    const wrongToken = await renewWsHubAutostartLease(
+      { project: "proj-client", token: "wrong-token", ttlMs: 8_000 },
+      opts,
+    );
+    assert.equal(wrongToken, false);
+
+    const released = await releaseWsHubAutostartLease({ project: "proj-client", token: acquired.token }, opts);
+    assert.equal(released, true);
+  });
+
+  it("wakes waiters via coms.slot.released when a spawn slot lease expires", async () => {
+    server = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
+    const waiter = await connectSession(server.port, "s-waiter-exp", "waiter");
+
+    const releasedEvents: any[] = [];
+    waiter.onEvent((ev) => {
+      if (ev.domain === "coms" && ev.event === "coms.slot.released") releasedEvents.push(ev.payload);
+    });
+
+    await httpJson(server.port, "POST", "/api/coms/slots/reserve", {
+      body: { name: "short-lived", project: "demo", ownerPid: process.pid, ttlMs: 1_000 },
+    });
+
+    const deadline = Date.now() + 2_500;
+    while (Date.now() < deadline && releasedEvents.length === 0) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(releasedEvents.length >= 1, "expected coms.slot.released upon slot lease expiry");
+    assert.equal(releasedEvents[0].reason, "slot_expired");
+  });
+
+  it("coordinates per-project autostart leases with renewal exclusively via pi-ws-server", async () => {
+    server = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
+    const a = await httpJson(server.port, "POST", "/api/coms/autostart/acquire", {
+      body: { project: "proj-x", ownerPid: process.pid, ttlMs: 5_000 },
+    });
+    assert.equal(a.status, 200);
+    assert.equal(a.body.acquired, true);
+    assert.ok(a.body.token);
+
+    const renewed = await httpJson(server.port, "POST", "/api/coms/autostart/renew", {
+      body: { project: "proj-x", token: a.body.token, ttlMs: 8_000 },
+    });
+    assert.equal(renewed.body.renewed, true);
+
+    const b = await httpJson(server.port, "POST", "/api/coms/autostart/acquire", {
+      body: { project: "proj-x", ownerPid: process.pid, ttlMs: 5_000 },
+    });
+    assert.equal(b.status, 200);
+    assert.equal(b.body.acquired, false);
+
+    // Different project is independent
+    const other = await httpJson(server.port, "POST", "/api/coms/autostart/acquire", {
+      body: { project: "proj-y", ownerPid: process.pid },
+    });
+    assert.equal(other.body.acquired, true);
+
+    // Release unblocks proj-x
+    const rel = await httpJson(server.port, "POST", "/api/coms/autostart/release", {
+      body: { project: "proj-x", token: a.body.token },
+    });
+    assert.equal(rel.body.released, true);
+
+    const c = await httpJson(server.port, "POST", "/api/coms/autostart/acquire", {
+      body: { project: "proj-x", ownerPid: process.pid },
+    });
+    assert.equal(c.body.acquired, true);
+  });
+
+  it("persists supervision records and revive piSessionId across pi-ws-server restarts", async () => {
+    const tmpDir = makeTmpDir("coms-hub-sup-persist-");
+    const queuePath = path.join(tmpDir, "ws-hub-queue.json");
+    server = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: queuePath });
+
+    const up = await httpJson(server.port, "POST", "/api/coms/supervision", {
+      body: {
+        record: {
+          cname: "worker-revive",
+          project: "demo",
+          pid: 42424,
+          childPid: 42425,
+          cwd: "/tmp/repo",
+          provider: "google",
+          model: "gemini-4-neon",
+          startedAt: "2026-01-01T00:00:00.000Z",
+        },
+      },
+    });
+    assert.equal(up.status, 200);
+    assert.equal(up.body.owned, true);
+
+    const sessRes = await httpJson(server.port, "POST", "/api/coms/supervision/session", {
+      body: {
+        name: "worker-revive",
+        project: "demo",
+        piSessionId: "pi-sess-revive-777",
+        expectedChildPid: 42425,
+      },
+    });
+    assert.equal(sessRes.status, 200);
+    assert.equal(sessRes.body.updated, true);
+
+    // Mark exited while preserving piSessionId
+    const exitUp = await httpJson(server.port, "POST", "/api/coms/supervision", {
+      body: {
+        record: {
+          cname: "worker-revive",
+          project: "demo",
+          pid: 42424,
+          childPid: 42425,
+          cwd: "/tmp/repo",
+          exitedAt: "2026-01-01T00:05:00.000Z",
+          exitCode: 0,
+        },
+        checkOwnerPid: 42424,
+        preserveSession: true,
+      },
+    });
+    assert.equal(exitUp.body.owned, true);
+    assert.equal(exitUp.body.record.piSessionId, "pi-sess-revive-777");
+
+    // Restart hub from persisted store and verify revive metadata survives
+    await server.stop();
+    server = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: queuePath });
+    const afterRestart = await httpJson(server.port, "GET", "/api/coms/peers?project=demo");
+    assert.equal(afterRestart.status, 200);
+    const rec = afterRestart.body.supervisionRecords.find((r: any) => r.cname === "worker-revive");
+    assert.ok(rec);
+    assert.equal(rec.piSessionId, "pi-sess-revive-777");
+    assert.equal(rec.exitCode, 0);
+  });
+
+  it("redacts supervision records for non-loopback callers", async () => {
+    const tmpDir = makeTmpDir("coms-hub-redact-sup-");
+    const tokenStorePath = path.join(tmpDir, "tokens.json");
+    server = await startPiWsServer({
+      port: 0,
+      bind: "127.0.0.1",
+      lockfilePath: null,
+      comsQueuePath: null,
+      tokenStorePath,
+      isLocalClient: (req) => req.headers["x-test-remote"] !== "1",
+    });
+
+    await httpJson(server.port, "POST", "/api/coms/supervision", {
+      body: {
+        record: {
+          cname: "secret-peer",
+          project: "demo",
+          pid: 12345,
+          childPid: 12346,
+          cwd: "/home/alice/private/repo",
+          piSessionId: "secret-pi-sess",
+          wsTokenId: "tok_secret_id",
+          parentSessionId: "99:/home/alice/private/repo",
+        },
+      },
+    });
+    const minted = await httpJson(server.port, "POST", "/api/tokens", {
+      body: { role: "client", label: "remote-ui" },
+    });
+    assert.equal(minted.status, 201);
+
+    const remoteRes = await httpJson(server.port, "GET", "/api/coms/peers", {
+      headers: { Authorization: `Bearer ${minted.body.token}`, "x-test-remote": "1" },
+    });
+    assert.equal(remoteRes.status, 200);
+    const rec = remoteRes.body.supervisionRecords[0];
+    assert.equal(rec.pid, 0);
+    assert.equal(rec.childPid, null);
+    assert.equal(rec.cwd, "repo");
+    assert.equal("piSessionId" in rec, false);
+    assert.equal("wsTokenId" in rec, false);
+    assert.equal("parentSessionId" in rec, false);
+  });
+
+  it("redacts spawn slots and waiters for non-loopback callers", async () => {
+    const tmpDir = makeTmpDir("coms-hub-redact-slots-");
+    const tokenStorePath = path.join(tmpDir, "tokens.json");
+    server = await startPiWsServer({
+      port: 0,
+      bind: "127.0.0.1",
+      lockfilePath: null,
+      comsQueuePath: null,
+      tokenStorePath,
+      isLocalClient: (req) => req.headers["x-test-remote"] !== "1",
+    });
+
+    await httpJson(server.port, "POST", "/api/coms/slots/reserve", {
+      body: { name: "pending-peer", project: "demo", ownerPid: process.pid },
+    });
+    await httpJson(server.port, "POST", "/api/coms/waiters/register", {
+      body: {
+        token: "w-redact",
+        sessionId: "sess-secret",
+        ownerPid: process.pid,
+        pending: [{ name: "blocked", project: "demo", cwd: "/home/alice/private/repo" }],
+      },
+    });
+
+    const minted = await httpJson(server.port, "POST", "/api/tokens", {
+      body: { role: "client", label: "remote-ui" },
+    });
+    assert.equal(minted.status, 201);
+
+    const remoteRes = await httpJson(server.port, "GET", "/api/coms/peers", {
+      headers: { Authorization: `Bearer ${minted.body.token}`, "x-test-remote": "1" },
+    });
+    assert.equal(remoteRes.status, 200);
+    assert.equal(remoteRes.body.spawnSlots[0].ownerPid, 0);
+    assert.equal(remoteRes.body.waiters[0].ownerPid, 0);
+    assert.equal("sessionId" in remoteRes.body.waiters[0], false);
+    assert.equal(remoteRes.body.waiters[0].pending[0].cwd, "repo");
   });
 });
