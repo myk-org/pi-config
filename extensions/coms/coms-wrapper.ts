@@ -3463,7 +3463,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         const trimmedName = (params.cname ?? "").trim();
         const requestedMachine = (params.machine ?? "").trim();
 
-        // #1895: Remote machine spawn path (SSH -F /dev/null, per-machine maxPeers, config sync, HTTPS clone, lease watchdog)
+        // #1895/#1928: Remote machine spawn path (Rex transport, per-machine maxPeers, config sync, HTTPS clone, lease watchdog)
         if (requestedMachine) {
             if (!isRemoteMachinesEnabled(resolvedCwd)) {
                 params.onSpawnFailure?.();
@@ -3792,7 +3792,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     : undefined;
                 const activeHub = runtime.getWsHubClient();
                 const remoteWork = (async () => {
-                    // Best-effort graceful WS shutdown RPC before SSH hard kill
+                    // Best-effort graceful WS shutdown RPC before Rex hard kill
                     if (activeHub?.isConnected() && liveRow?.comsSessionId) {
                         try {
                             await activeHub.rpc("coms", "shutdown", {
@@ -3800,8 +3800,13 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                                 project: entry.project,
                                 reason: "coms_peer_kill",
                             }, { targetSessionId: liveRow.comsSessionId, timeoutMs: 2_000 });
-                        } catch {
-                            /* fall through to SSH kill + token revocation */
+                        } catch (err) {
+                            /* fall through to Rex kill + token revocation */
+                            log.debug("coms_peer_kill_remote_ws_shutdown_failed", {
+                                name: entry.name,
+                                project: entry.project,
+                                error: err instanceof Error ? err.message : String(err),
+                            });
                         }
                     }
                     await killRemoteSupervisedPeer(entry, machineRec, {
@@ -3810,6 +3815,8 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 })();
                 remoteKillPromises.push(remoteWork);
                 runtime.markPeerKilled({ name: entry.name, project: entry.project });
+                void releaseSpawnSlotOnHub({ name: entry.name, project: entry.project });
+                killedEntries.push(entry);
                 killed.push(
                     entry.container
                         ? `${entry.name}·${entry.project} (${entry.machine}:${entry.container})`
@@ -3819,6 +3826,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     name: entry.name,
                     project: entry.project,
                     machine: entry.machine,
+                    rexBlockId: entry.rexBlockId ?? null,
                     remotePid: entry.remotePid ?? null,
                     container: entry.container ?? null,
                 });
@@ -3951,7 +3959,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     project: Type.Optional(Type.String({ description: "Project namespace (default: this project)" })),
                     cwd: Type.Optional(Type.String({ description: "Working directory (default: this cwd)" })),
                     model: Type.Optional(Type.String({ description: "Optional model override as 'provider/model-id' or bare 'model-id' (validated against the model registry; call list_models first). Bare model-id inherits the caller's active provider when available, else unique match." })),
-                    machine: Type.Optional(Type.String({ description: "Optional configured remote machine alias from global remote_machines (spawns peer remotely over SSH -F /dev/null with lease watchdog)." })),
+                    machine: Type.Optional(Type.String({ description: "Optional configured remote machine alias from global remote_machines (spawns peer remotely via Rex with lease watchdog)." })),
                 }),
                 async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx?: any) {
                     if (isHeadlessChildSession()) {

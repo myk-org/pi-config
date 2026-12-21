@@ -276,13 +276,24 @@ export function formatPeerDetailLines(row: RegistryRow, options: PeerDetailOptio
  *  Kill operations are scoped to these: the registry lists EVERY peer, including the caller's own
  *  session and other human sessions, so "kill all" over the raw registry would terminate them. */
 export function supervisedPeerKeys(
-  records: Array<{ cname?: string; project?: string; pid?: number; childPid?: number | null }>,
+  records: Array<{
+    cname?: string;
+    project?: string;
+    pid?: number;
+    childPid?: number | null;
+    remote?: boolean;
+    machine?: string | null;
+  }>,
 ): Set<string> {
   const keys = new Set<string>();
   for (const record of records) {
     if (typeof record?.cname !== "string" || !record.cname) continue;
-    // pid 0 is not a process: a record without a real supervisor pid is not killable.
-    if (!Number.isInteger(record?.pid) || (record?.pid ?? 0) <= 0) continue;
+    const isRemote =
+      record.remote === true &&
+      typeof record.machine === "string" &&
+      record.machine.trim().length > 0;
+    // pid 0 is not a process: a local record without a real supervisor pid is not killable.
+    if (!isRemote && (!Number.isInteger(record?.pid) || (record?.pid ?? 0) <= 0)) continue;
     keys.add(`${record.project ?? "default"}::${record.cname}`);
   }
   return keys;
@@ -492,6 +503,41 @@ export function planPeerKills(args: {
     }
   }
 
+  // Collect active (non-retired) remote supervision records matching the request (#1928).
+  const activeRemoteByKey = new Map<
+    string,
+    {
+      name: string;
+      project: string;
+      machine: string;
+      rexBlockId: string | null;
+      remotePid: number | null;
+      container: string | null;
+      wsTokenId: string | null;
+    }
+  >();
+  for (const rec of args.records) {
+    if (!rec || rec.remote !== true) continue;
+    if (rec.stoppedAt || rec.exitedAt || rec.failedAt) continue;
+    const rName = typeof rec.cname === "string" ? rec.cname.trim() : "";
+    const rMachine = typeof rec.machine === "string" ? rec.machine.trim() : "";
+    if (!rName || !rMachine) continue;
+    const rProject = (typeof rec.project === "string" ? rec.project.trim() : "") || "default";
+    if (!everyProject && rProject !== requestedProject) continue;
+    if (args.request.all !== true && (!name || rName !== name)) continue;
+    const key = `${rProject}::${rName}`;
+    if (activeRemoteByKey.has(key)) continue;
+    activeRemoteByKey.set(key, {
+      name: rName,
+      project: rProject,
+      machine: rMachine,
+      rexBlockId: typeof rec.rexBlockId === "string" && rec.rexBlockId.trim() ? rec.rexBlockId.trim() : null,
+      remotePid: typeof rec.remotePid === "number" && Number.isInteger(rec.remotePid) ? rec.remotePid : null,
+      container: verifyPeerContainer(rProject, rName, rec.container),
+      wsTokenId: typeof rec.wsTokenId === "string" && rec.wsTokenId ? rec.wsTokenId : null,
+    });
+  }
+
   args.logger?.debug("coms_kill_plan_scope", {
     project: requestedProject || "<none>",
     everyProject,
@@ -499,11 +545,12 @@ export function planPeerKills(args: {
     orphans: orphanByKey.size,
   });
 
-  // Two peers sharing a name across projects (live or orphaned): refusing beats stopping the wrong one.
+  // Two peers sharing a name across projects (live, orphaned, or remote): refusing beats stopping the wrong one.
   if (!args.request.all && name && everyProject) {
     const matchedProjects = new Set<string>();
     for (const row of candidates) matchedProjects.add(row.project);
     for (const orphan of orphanByKey.values()) matchedProjects.add(orphan.project);
+    for (const remote of activeRemoteByKey.values()) matchedProjects.add(remote.project);
     if (matchedProjects.size > 1) {
       return [...matchedProjects].map((project) => ({ name, project, signalPid: null, reason: "ambiguous" as const }));
     }
@@ -548,7 +595,7 @@ export function planPeerKills(args: {
           row.remote === true &&
           (!row.machine || row.machine === record.machine.trim())
         ) {
-          // #1895: remote supervised peer — kill over SSH -F /dev/null and/or WS shutdown RPC.
+          // #1895/#1928: remote supervised peer — kill via Rex and/or WS shutdown RPC.
           entry = {
             name: row.name,
             project: row.project,
@@ -612,6 +659,27 @@ export function planPeerKills(args: {
         };
     if (!plannedByKey.has(key)) orderedKeys.push(key);
     plannedByKey.set(key, orphanEntry);
+  }
+
+  for (const [key, remote] of activeRemoteByKey) {
+    const existing = plannedByKey.get(key);
+    if (existing && existing.reason !== "stale-record") {
+      continue;
+    }
+    const remoteEntry: KillPlanEntry = {
+      name: remote.name,
+      project: remote.project,
+      signalPid: null,
+      remote: true,
+      machine: remote.machine,
+      ...(remote.rexBlockId ? { rexBlockId: remote.rexBlockId } : {}),
+      remotePid: remote.remotePid,
+      ...(remote.container ? { container: remote.container } : {}),
+      ...(remote.wsTokenId ? { wsTokenId: remote.wsTokenId } : {}),
+      reason: "remote" as const,
+    };
+    if (!plannedByKey.has(key)) orderedKeys.push(key);
+    plannedByKey.set(key, remoteEntry);
   }
 
   return orderedKeys.map((key) => plannedByKey.get(key)!);

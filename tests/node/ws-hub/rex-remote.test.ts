@@ -49,10 +49,14 @@ import {
   buildRemotePodmanLaunchScript,
   inspectRemotePeerViaRex,
   killRemoteSupervisedPeer,
+  planPeerKills,
   resolveRemoteAttachCommand,
   sanitizeBundledPiConfigSettings,
   spawnRemoteSupervisedPeer,
+  supervisedPeerKeys,
 } from "../../../extensions/coms/coms-peers.ts";
+import type { RegistryRow } from "../../../extensions/coms/coms-registry-core.ts";
+import { buildPeerContainerName } from "../../../extensions/coms/podman-peer-helpers.ts";
 import { inspectRexPeersForMachine } from "../../../extensions/coms/coms-wrapper.ts";
 import { formatComsMachinesPlainText } from "../../../extensions/coms/coms-machines-ui.ts";
 import { createSessionsHandler } from "../../../scripts/ws-hub/sessions-handler.ts";
@@ -1565,5 +1569,149 @@ describe("Rex hardening helpers", () => {
     assert.equal(out.ok, true);
     assert.equal(out.plan.mode, "rex_split");
     assert.equal(out.plan.rexBlock, "blk-caller-live");
+  });
+});
+
+describe("remote Rex peer kill planning", () => {
+  function makeLiveRemoteRow(overrides: Partial<RegistryRow> = {}): RegistryRow {
+    return {
+      project: "demo",
+      name: "e2e-rex-1937",
+      pid: 1,
+      cwd: "/workspace",
+      purpose: "test",
+      endpoint: "ws-hub://sess-rex-live",
+      busy: false,
+      queueDepth: 0,
+      contextUsedPct: null,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      heartbeatAt: "2026-01-01T00:00:05.000Z",
+      remote: true,
+      machine: "mediaserver",
+      ...overrides,
+    };
+  }
+
+  it("supervisedPeerKeys includes remote Rex supervision records with pid 0", () => {
+    const keys = supervisedPeerKeys([
+      { cname: "e2e-rex-1937", project: "demo", pid: 0, remote: true, machine: "mediaserver" },
+    ]);
+    assert.equal(keys.has("demo::e2e-rex-1937"), true);
+  });
+
+  it("supervisedPeerKeys excludes local supervision records with pid 0", () => {
+    const keys = supervisedPeerKeys([
+      { cname: "local-dead", project: "demo", pid: 0 },
+      { cname: "remote-no-machine", project: "demo", pid: 0, remote: true, machine: "  " },
+    ]);
+    assert.equal(keys.has("demo::local-dead"), false);
+    assert.equal(keys.has("demo::remote-no-machine"), false);
+  });
+
+  it("planPeerKills returns reason remote for a live remote Rex peer via supervisedPeerKeys", () => {
+    const container = buildPeerContainerName("demo", "e2e-rex-1937");
+    const rexBlockId = "block:01a296a5-e2aa-7ec0-a97f-d5166362dff4";
+    const records = [
+      {
+        cname: "e2e-rex-1937",
+        project: "demo",
+        pid: 0,
+        remote: true,
+        machine: "mediaserver",
+        rexBlockId,
+        container,
+        wsTokenId: "tok_live",
+      },
+    ];
+    const supervisedKeys = supervisedPeerKeys(records);
+    const plan = planPeerKills({
+      rows: [makeLiveRemoteRow()],
+      supervisedKeys,
+      records,
+      request: { name: "e2e-rex-1937", project: "demo" },
+      isAlive: () => true,
+    });
+    assert.equal(plan.length, 1);
+    assert.deepEqual(plan[0], {
+      name: "e2e-rex-1937",
+      project: "demo",
+      signalPid: null,
+      remote: true,
+      machine: "mediaserver",
+      rexBlockId,
+      remotePid: null,
+      container,
+      wsTokenId: "tok_live",
+      reason: "remote",
+    });
+  });
+
+  it("planPeerKills returns reason remote for a booting remote Rex record absent from hub rows", () => {
+    const container = buildPeerContainerName("demo", "booting-rex");
+    const records = [
+      {
+        cname: "booting-rex",
+        project: "demo",
+        pid: 0,
+        remote: true,
+        machine: "mediaserver",
+        rexBlockId: "block:booting-1",
+        container,
+        wsTokenId: "tok_boot",
+      },
+    ];
+    const plan = planPeerKills({
+      rows: [],
+      supervisedKeys: supervisedPeerKeys(records),
+      records,
+      request: { name: "booting-rex", project: "demo" },
+      isAlive: () => true,
+    });
+    assert.equal(plan.length, 1);
+    assert.deepEqual(plan[0], {
+      name: "booting-rex",
+      project: "demo",
+      signalPid: null,
+      remote: true,
+      machine: "mediaserver",
+      rexBlockId: "block:booting-1",
+      remotePid: null,
+      container,
+      wsTokenId: "tok_boot",
+      reason: "remote",
+    });
+  });
+
+  it("planPeerKills reports ambiguous when active remote records share a name across projects", () => {
+    const records = [
+      {
+        cname: "dup-rex",
+        project: "proj-a",
+        pid: 0,
+        remote: true,
+        machine: "mediaserver",
+        rexBlockId: "block:dup-a",
+      },
+      {
+        cname: "dup-rex",
+        project: "proj-b",
+        pid: 0,
+        remote: true,
+        machine: "mediaserver",
+        rexBlockId: "block:dup-b",
+      },
+    ];
+    const plan = planPeerKills({
+      rows: [],
+      supervisedKeys: supervisedPeerKeys(records),
+      records,
+      request: { name: "dup-rex" },
+      isAlive: () => true,
+    });
+    assert.equal(plan.length, 2);
+    assert.deepEqual(plan, [
+      { name: "dup-rex", project: "proj-a", signalPid: null, reason: "ambiguous" },
+      { name: "dup-rex", project: "proj-b", signalPid: null, reason: "ambiguous" },
+    ]);
   });
 });
