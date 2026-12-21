@@ -10,10 +10,18 @@ import {
   type Api,
   type Model,
 } from "@earendil-works/pi-ai";
+import {
+  AFK_LOCAL_ACTIVATED_AT_ENV,
+  AFK_LOCAL_ACTIVE_ENV,
+  AFK_LOCAL_FILE_ENV,
+  AFK_LOCAL_REASON_ENV,
+  AFK_READONLY_PRESENCE_ENV,
+} from "../shared/afk-presence.js";
 import { createLogger } from "../shared/logger.js";
 import { withPropagatedPiAgentDirEnv } from "../shared/pi-agent-dir.js";
 import { isThinkingLevel, type ThinkingLevel } from "../shared/thinking-levels.js";
 import type { AgentConfig } from "./agents.js";
+import { getAfkState, type SessionAfkState } from "./afk-state.js";
 import {
   getSettingDynamic,
   resolveEffectiveOutsideCwdAccess,
@@ -70,6 +78,8 @@ export interface SubagentChildSpecOptions {
   extraEnv?: Record<string, string | undefined>;
   /** Per-spawn interactive parent confirmation bridge credentials (only supplied by interactive TUI parents, #1879). */
   confirmBridgeEnv?: Record<string, string>;
+  /** Parent session AFK state at spawn time so `--local` and global AFK propagate consistently (#1949). */
+  parentAfkState?: SessionAfkState;
   /** Override CLI argv inspected for `--agent-dir` propagation (defaults to `process.argv.slice(2)`). */
   argv?: readonly string[];
   onWarn?: (msg: string) => void;
@@ -306,6 +316,7 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
     explicit,
     extraEnv,
     confirmBridgeEnv,
+    parentAfkState,
     onWarn,
   } = opts;
 
@@ -436,6 +447,57 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
     __PI_PARENT_SESSION_ID: sessionId,
     ...extraEnv,
   };
+
+  // Always isolate global AFK presence writes in subagent children (and any interactive PTY `pi`
+  // they spawn) while propagating parent `--local` AFK cleanly without touching `~/.pi/afk.json`
+  // or causing spurious global-AFK contradictions (#1949).
+  const effectiveParentAfkState =
+    parentAfkState ??
+    (parentSessionId
+      ? getAfkState({ sessionManager: { getSessionId: () => parentSessionId } })
+      : undefined);
+  const propagateLocalAfk =
+    effectiveParentAfkState !== undefined
+      ? effectiveParentAfkState.afkActive && effectiveParentAfkState.afkScope === "local"
+      : baseEnv[AFK_LOCAL_ACTIVE_ENV] === "1" || Boolean(baseEnv[AFK_LOCAL_FILE_ENV]?.trim());
+
+  env[AFK_READONLY_PRESENCE_ENV] = "1";
+  if (propagateLocalAfk) {
+    if (extraEnv?.[AFK_LOCAL_ACTIVE_ENV] === undefined) {
+      env[AFK_LOCAL_ACTIVE_ENV] = "1";
+    }
+    const localStateFile =
+      effectiveParentAfkState !== undefined
+        ? effectiveParentAfkState.localStateFile
+        : baseEnv[AFK_LOCAL_FILE_ENV]?.trim() || undefined;
+    if (extraEnv?.[AFK_LOCAL_FILE_ENV] === undefined) {
+      if (localStateFile) env[AFK_LOCAL_FILE_ENV] = localStateFile;
+      else delete env[AFK_LOCAL_FILE_ENV];
+    }
+    const localReason =
+      effectiveParentAfkState !== undefined
+        ? effectiveParentAfkState.afkReason
+        : baseEnv[AFK_LOCAL_REASON_ENV];
+    if (extraEnv?.[AFK_LOCAL_REASON_ENV] === undefined) {
+      if (localReason) env[AFK_LOCAL_REASON_ENV] = localReason;
+      else delete env[AFK_LOCAL_REASON_ENV];
+    }
+    const localActivatedAt =
+      effectiveParentAfkState !== undefined
+        ? effectiveParentAfkState.afkActivatedAt !== undefined
+          ? String(effectiveParentAfkState.afkActivatedAt)
+          : undefined
+        : baseEnv[AFK_LOCAL_ACTIVATED_AT_ENV];
+    if (extraEnv?.[AFK_LOCAL_ACTIVATED_AT_ENV] === undefined) {
+      if (localActivatedAt) env[AFK_LOCAL_ACTIVATED_AT_ENV] = localActivatedAt;
+      else delete env[AFK_LOCAL_ACTIVATED_AT_ENV];
+    }
+  } else {
+    if (extraEnv?.[AFK_LOCAL_FILE_ENV] === undefined) delete env[AFK_LOCAL_FILE_ENV];
+    if (extraEnv?.[AFK_LOCAL_ACTIVE_ENV] === undefined) delete env[AFK_LOCAL_ACTIVE_ENV];
+    if (extraEnv?.[AFK_LOCAL_REASON_ENV] === undefined) delete env[AFK_LOCAL_REASON_ENV];
+    if (extraEnv?.[AFK_LOCAL_ACTIVATED_AT_ENV] === undefined) delete env[AFK_LOCAL_ACTIVATED_AT_ENV];
+  }
 
   // Always scrub inherited parent confirmation bridge credentials so nested children
   // never receive them; attach only freshly issued per-spawn credentials when provided (#1879).
