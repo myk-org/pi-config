@@ -11,6 +11,7 @@
 
 import * as fs from "node:fs";
 import * as http from "node:http";
+import * as https from "node:https";
 import * as path from "node:path";
 import { execFileSync, execSync } from "node:child_process";
 import { createRequire } from "node:module";
@@ -62,9 +63,15 @@ export function parseHealth(body: string): { running: boolean; degraded: boolean
   }
 }
 
-export function checkHealth(port: number, host = "127.0.0.1", unrefSocket = false): Promise<boolean> {
+export function checkHealth(
+  port: number,
+  host = "127.0.0.1",
+  unrefSocket = false,
+  secure = false,
+): Promise<boolean> {
   return new Promise((resolve) => {
-    const req = http.request(
+    const transport = secure ? https : http;
+    const req = transport.request(
       { hostname: host, port, path: "/api/health", timeout: HEALTH_CHECK_TIMEOUT_MS },
       (res) => {
         let body = "";

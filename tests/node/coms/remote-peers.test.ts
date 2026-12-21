@@ -1281,6 +1281,37 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
     assert.ok(qodoCleanup, "failed spawn must remove staged remote host-qodo directory");
   });
 
+  it("removes staged host-qodo credentials when chmod-parity-artifacts fails mid-staging", async () => {
+    const machine = makeMachine({ backend: "podman" });
+    const hostRoot = makeTempDir("pi-1958-qodo-chmod-fail-");
+    const qodoDir = path.join(hostRoot, ".qodo");
+    fs.mkdirSync(qodoDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(qodoDir, "auth.key"), "qodo_partial_secret\n", { mode: 0o600 });
+    const rexCalls: CapturedRexCall[] = [];
+    const baseArgs = makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", rexCalls, {
+      remoteMachinesEnabled: true,
+      deps: {
+        collectHostQodoFiles: () => collectHostQodoAuthFiles(hostRoot),
+      },
+    });
+    const baseRunRex = baseArgs.deps!.rexDeps!.runRex!;
+    baseArgs.deps!.rexDeps!.runRex = async (bin, args, opts) => {
+      const script = args[args.length - 1] ?? "";
+      if (args.includes("run") && script.includes("chmod 700 '/home/worker/.pi/remote-peers/worker1@demo/host-qodo'")) {
+        rexCalls.push({ remoteCmd: args.join(" "), stdinData: script });
+        return { exitCode: 1, stdout: "", stderr: "chmod: operation not permitted" };
+      }
+      return baseRunRex(bin, args, opts);
+    };
+
+    const res = await spawnRemoteSupervisedPeer(baseArgs);
+    assert.equal(res.ok, false);
+    const qodoCleanup = rexCalls.find((c) =>
+      c.stdinData.includes("rm -rf -- '/home/worker/.pi/remote-peers/worker1@demo/host-qodo'"),
+    );
+    assert.ok(qodoCleanup, "mid-staging failure after rex cp must remove staged remote host-qodo directory");
+  });
+
   it("scripts/podman-peer-entrypoint.sh keeps detached pi stdin pipe open when container stdin is /dev/null", async () => {
     const tmp = makeTempDir("pi-1958-entrypoint-stdin-");
     const fakeBin = path.join(tmp, "bin");

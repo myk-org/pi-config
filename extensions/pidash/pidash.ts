@@ -34,6 +34,7 @@ import {
 } from "../shared/daemon-manager.js";
 import {
   clearSettingsCache,
+  getRemoteHubConfig,
   getSetting,
   isRemoteHubMode,
   resolveSetting,
@@ -1372,11 +1373,36 @@ export function registerPidash(
     }
     return resolveLocalProbeHost(getPiWsBind(ctx));
   };
-  const getPiWsToken = (): string | undefined =>
+  const getPiWsToken = (ctx?: any): string | undefined =>
     opts.wsHubToken?.trim() ||
     (registrationEnv.PI_WS_TOKEN || "").trim() ||
     (registrationEnv.PI_WS_REMOTE_TOKEN || "").trim() ||
+    getRemoteHubConfig(getPidashCwd(ctx))?.token ||
     undefined;
+  const resolveExplicitWsHubTarget = (
+    ctx?: any,
+  ): { url: string; host: string; port: number; secure: boolean } | null => {
+    const raw =
+      opts.wsHubUrl?.trim() ||
+      (registrationEnv.PI_WS_URL || "").trim() ||
+      (registrationEnv.PI_WS_REMOTE_URL || "").trim() ||
+      getRemoteHubConfig(getPidashCwd(ctx))?.url ||
+      "";
+    if (!raw) return null;
+    try {
+      const parsed = new URL(raw);
+      const secure = parsed.protocol === "wss:" || parsed.protocol === "https:";
+      if (!parsed.pathname || parsed.pathname === "/") {
+        parsed.pathname = "/ws/peer";
+      }
+      const host = parsed.hostname.replace(/^\[|\]$/g, "");
+      const port = parsed.port ? Number(parsed.port) : secure ? 443 : 80;
+      if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) return null;
+      return { url: parsed.toString(), host, port, secure };
+    } catch {
+      return null;
+    }
+  };
   const getPidashBind = (ctx?: any): string => {
     const cwd = getPidashCwd(ctx);
     const piWsSetting = resolveSetting(cwd, "pi_ws_bind");
@@ -2661,15 +2687,11 @@ export function registerPidash(
     wsPath: "/ws/peer",
     formatOutbound: encodeRuntimeFrame,
     getWsTarget: (ctx) => {
-      const token = getPiWsToken();
+      const token = getPiWsToken(ctx);
       const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
-      const explicitUrl =
-        opts.wsHubUrl?.trim() ||
-        (registrationEnv.PI_WS_URL || "").trim() ||
-        (registrationEnv.PI_WS_REMOTE_URL || "").trim() ||
-        String(getSetting(getPidashCwd(ctx), "pi_ws_remote_url") || "").trim();
-      if (explicitUrl) {
-        return { url: explicitUrl, ...(headers ? { headers } : {}) };
+      const explicitTarget = resolveExplicitWsHubTarget(ctx);
+      if (explicitTarget) {
+        return { url: explicitTarget.url, ...(headers ? { headers } : {}) };
       }
       return {
         host: getPiWsHost(ctx),
@@ -2746,30 +2768,18 @@ export function registerPidash(
         }
         let wsPort = getPiWsPort(ctx);
         let wsHost = getPiWsHost(ctx);
+        let wsSecure = false;
         if (remoteHubMode) {
-          const remoteUrlRaw =
-            opts.wsHubUrl?.trim() ||
-            (registrationEnv.PI_WS_URL || "").trim() ||
-            (registrationEnv.PI_WS_REMOTE_URL || "").trim() ||
-            String(getSetting(getPidashCwd(ctx), "pi_ws_remote_url") || "").trim();
-          if (remoteUrlRaw) {
-            try {
-              const parsed = new URL(remoteUrlRaw);
-              if (parsed.hostname) wsHost = parsed.hostname.replace(/^\[|\]$/g, "");
-              const parsedPort = parsed.port
-                ? Number(parsed.port)
-                : (parsed.protocol === "wss:" || parsed.protocol === "https:" ? 443 : 80);
-              if (Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535) {
-                wsPort = parsedPort;
-              }
-            } catch {
-              /* fall back to resolved host/port */
-            }
+          const explicitTarget = resolveExplicitWsHubTarget(ctx);
+          if (explicitTarget) {
+            wsHost = explicitTarget.host;
+            wsPort = explicitTarget.port;
+            wsSecure = explicitTarget.secure;
           }
         }
         const ok = opts.probeHealthFn
           ? await opts.probeHealthFn(wsPort)
-          : await checkHealth(wsPort, wsHost, isSubagentChild || remoteHubMode);
+          : await checkHealth(wsPort, wsHost, isSubagentChild || remoteHubMode, wsSecure);
         return ok ? wsPort : null;
       }
       const uiPort = getPidashPort(ctx);

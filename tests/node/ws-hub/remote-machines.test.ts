@@ -2779,6 +2779,96 @@ describe("remote_machines_enabled master toggle", () => {
 
     await handlers.get("session_shutdown")?.({}, ctx);
   });
+
+  it("registerPidash direct WebSocket fallback resolves pi_ws_remote_token setting with normalized /ws/peer WSS target", async () => {
+    const tmp = makeTmpDir("pi-pidash-remote-settings-");
+    const globalPath = path.join(tmp, "global-settings.json");
+    const settingsTok = "piws_settings_remote_tok_1958"; // pragma: allowlist secret
+    setGlobalSettingsPath(globalPath);
+    clearSettingsCache();
+    assert.equal(updateSetting(tmp, "global", "pi_ws_remote_url", "wss://hub.example.test").ok, true);
+    assert.equal(updateSetting(tmp, "global", "pi_ws_remote_token", settingsTok).ok, true);
+    clearSettingsCache();
+
+    const prevKeys = [
+      "PI_WS_REMOTE_URL",
+      "PI_WS_REMOTE_TOKEN",
+      "PI_WS_URL",
+      "PI_WS_TOKEN",
+      "PI_COMS_SUPERVISED_PEER",
+    ] as const;
+    const saved = new Map<string, string | undefined>();
+    for (const k of prevKeys) {
+      saved.set(k, process.env[k]);
+      delete process.env[k];
+    }
+    process.env.PI_COMS_SUPERVISED_PEER = "1";
+    cleanupCallbacks.push(() => {
+      for (const [k, v] of saved.entries()) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      setGlobalSettingsPath(null);
+      clearSettingsCache();
+    });
+
+    const probedPorts: number[] = [];
+    const capturedWsCalls: Array<{ url: string; wsOpts?: Record<string, unknown> }> = [];
+    const handlers = new Map<string, (...args: any[]) => any>();
+    const fakePi = {
+      on(event: string, fn: (...args: any[]) => any) { handlers.set(event, fn); },
+      registerCommand() {},
+      registerTool() {},
+      getActiveTools: () => [],
+      events: { on() {}, emit() {} },
+    } as any;
+    registerPidash(fakePi, {
+      port: 19999, // satisfy isNodeTest gate without a published shared WsHubClient
+      fetchGitStatus: async () => ({ branch: "main", dirty: false, changes: 0 }),
+      probeHealthFn: async (port) => {
+        probedPorts.push(port);
+        return true;
+      },
+      createWebSocketFn: (url: string, wsOpts?: Record<string, unknown>) => {
+        capturedWsCalls.push({ url, wsOpts });
+        const fakeWs: any = {
+          readyState: 1,
+          on() { return fakeWs; },
+          send() {},
+          close() {},
+          terminate() {},
+        };
+        return fakeWs;
+      },
+    });
+
+    const ctx = {
+      cwd: tmp,
+      mode: "rpc",
+      hasUI: false,
+      model: { provider: "google", id: "gemini-4-neon" },
+      sessionManager: {
+        getSessionId: () => "sess-remote-settings-fallback",
+        getSessionFile: () => path.join(tmp, "session.jsonl"),
+        getEntries: () => [],
+      },
+      ui: { setStatus() {}, notify() {} },
+    };
+    await handlers.get("session_start")?.({}, ctx);
+
+    const deadline = Date.now() + 2_000;
+    while (capturedWsCalls.length === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.deepEqual(probedPorts, [443], "wss:// remote hub without explicit port must probe port 443");
+    assert.equal(capturedWsCalls.length, 1);
+    assert.equal(capturedWsCalls[0].url, "wss://hub.example.test/ws/peer");
+    assert.deepEqual((capturedWsCalls[0].wsOpts as any)?.headers, {
+      Authorization: `Bearer ${settingsTok}`,
+    });
+
+    await handlers.get("session_shutdown")?.({}, ctx);
+  });
 });
 
 describe("remote-machines Podman-only fail-closed (#1962)", () => {

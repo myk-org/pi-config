@@ -900,13 +900,22 @@ describe("development/deploy-extensions.sh statuspage restart", () => {
     assert.doesNotMatch(res.stdout, /Restarted host statuspage_server\.py/);
   });
 
-  it("copies extensions/shared/*.cjs and *.d.cts and prunes stale .cjs/.d.cts files (#1958)", async () => {
+  it("copies extensions/shared .cjs/.d.cts files (#1958)", async () => {
     const fixture = createDeployFixture();
     const srcShared = join(fixture.repoDir, "extensions", "shared");
     mkdirSync(srcShared, { recursive: true });
     writeFileSync(join(srcShared, "podman-peer-spec.cjs"), "module.exports = { ok: true };\n", "utf8");
     writeFileSync(join(srcShared, "podman-peer-spec.d.cts"), "export declare const ok: boolean;\n", "utf8");
 
+    const res = await runDeployAsync(fixture);
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const deployedShared = join(fixture.pkgDir, "extensions", "shared");
+    assert.equal(readFileSync(join(deployedShared, "podman-peer-spec.cjs"), "utf8"), "module.exports = { ok: true };\n");
+    assert.equal(readFileSync(join(deployedShared, "podman-peer-spec.d.cts"), "utf8"), "export declare const ok: boolean;\n");
+  });
+
+  it("prunes stale .cjs/.d.cts files absent from source (#1958)", async () => {
+    const fixture = createDeployFixture();
     const deployedShared = join(fixture.pkgDir, "extensions", "shared");
     mkdirSync(deployedShared, { recursive: true });
     const staleCjs = join(deployedShared, "stale-removed-helper.cjs");
@@ -916,8 +925,6 @@ describe("development/deploy-extensions.sh statuspage restart", () => {
 
     const res = await runDeployAsync(fixture);
     assert.equal(res.status, 0, res.stderr || res.stdout);
-    assert.equal(readFileSync(join(deployedShared, "podman-peer-spec.cjs"), "utf8"), "module.exports = { ok: true };\n");
-    assert.equal(readFileSync(join(deployedShared, "podman-peer-spec.d.cts"), "utf8"), "export declare const ok: boolean;\n");
     assert.equal(existsSync(staleCjs), false, "must prune stale .cjs files absent from source");
     assert.equal(existsSync(staleDcts), false, "must prune stale .d.cts files absent from source");
   });

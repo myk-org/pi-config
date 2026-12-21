@@ -2579,29 +2579,42 @@ async function syncPodmanParityArtifactsViaRex(
       throw new Error(cleanRes.error);
     }
 
-    const cpRes = await rexCopyToRemote(machine, localPaths, absRemoteBase, { recursive: true }, rexDeps);
-    if (!cpRes.ok) {
-      throw new Error(cpRes.error);
-    }
+    try {
+      const cpRes = await rexCopyToRemote(machine, localPaths, absRemoteBase, { recursive: true }, rexDeps);
+      if (!cpRes.ok) {
+        throw new Error(cpRes.error);
+      }
 
-    const chmodLines = [`chmod 600 ${shellQuotePosix(remoteGitconfigSeed)}`];
-    if (hasGlobalGitignore) {
-      chmodLines.push(`chmod 600 ${shellQuotePosix(remoteGlobalGitignore)}`);
-    }
-    if (hasHostQodo) {
-      chmodLines.push(`chmod 700 ${shellQuotePosix(remoteHostQodoDir)}`);
-      chmodLines.push(
-        `if [ -f ${shellQuotePosix(`${remoteHostQodoDir}/auth.key`)} ]; then chmod 600 ${shellQuotePosix(`${remoteHostQodoDir}/auth.key`)}; fi`,
+      const chmodLines = [`chmod 600 ${shellQuotePosix(remoteGitconfigSeed)}`];
+      if (hasGlobalGitignore) {
+        chmodLines.push(`chmod 600 ${shellQuotePosix(remoteGlobalGitignore)}`);
+      }
+      if (hasHostQodo) {
+        chmodLines.push(`chmod 700 ${shellQuotePosix(remoteHostQodoDir)}`);
+        chmodLines.push(
+          `if [ -f ${shellQuotePosix(`${remoteHostQodoDir}/auth.key`)} ]; then chmod 600 ${shellQuotePosix(`${remoteHostQodoDir}/auth.key`)}; fi`,
+        );
+      }
+      const chmodRes = await rexExecScript(
+        machine,
+        chmodLines.join(" && "),
+        { label: "chmod-parity-artifacts", captureOutput: false },
+        rexDeps,
       );
-    }
-    const chmodRes = await rexExecScript(
-      machine,
-      chmodLines.join(" && "),
-      { label: "chmod-parity-artifacts", captureOutput: false },
-      rexDeps,
-    );
-    if (!chmodRes.ok) {
-      throw new Error(chmodRes.error);
+      if (!chmodRes.ok) {
+        throw new Error(chmodRes.error);
+      }
+    } catch (err) {
+      // Remove any partially copied host-qodo credentials immediately before propagating.
+      if (hasHostQodo) {
+        await rexExecScript(
+          machine,
+          `rm -rf -- ${shellQuotePosix(remoteHostQodoDir)}`,
+          { label: "cleanup-host-qodo-partial", captureOutput: false },
+          rexDeps,
+        ).catch(() => undefined);
+      }
+      throw err;
     }
 
     return {
@@ -2881,6 +2894,9 @@ async function spawnRemotePeerViaRex(
     const qodoFiles = args.deps?.collectHostQodoFiles
       ? args.deps.collectHostQodoFiles()
       : collectHostQodoAuthFiles(hostEnv.HOME || os.homedir(), { logger: remotePeerLog });
+    if (qodoFiles.length > 0) {
+      stagedHostQodoDir = `${absRemoteBase}/host-qodo`;
+    }
     const parityArtifacts: SyncedRemotePodmanArtifacts = await syncPodmanParityArtifactsViaRex(
       machine,
       absRemoteBase,
