@@ -2162,6 +2162,8 @@ export interface RemotePodmanLaunchScriptOptions {
   globalGitignorePath?: string | null;
   /** Optional staged host Qodo auth dir on remote host mounted at `/opt/host-qodo:ro`. */
   hostQodoDir?: string | null;
+  /** Optional validated remote peer base dir (`<remoteHome>/.pi/remote-peers/<safeSlug>`) removed on exit/signal. */
+  peerBaseDir?: string | null;
   /** @deprecated Unused — `/opt/entrypoint.sh` reads `PI_PEER_*` from `--env-file`. Kept optional for caller compatibility. */
   piArgs?: readonly string[];
   probeUrl: string;
@@ -2170,6 +2172,61 @@ export interface RemotePodmanLaunchScriptOptions {
   extraPodmanFlags?: readonly string[];
   /** When true (Rex persistent block), delete envFile immediately after `podman run -d`, follow logs, and exit with container exit code (no `nohup`). */
   foregroundForRex?: boolean;
+}
+
+/**
+ * Build a validated remote peer slug (`<cname>@<project>`) safe for use as a single
+ * directory segment under `$HOME/.pi/remote-peers/`. Returns `null` if empty or if
+ * it contains `/`, `\`, or `..`.
+ */
+export function buildSafeRemotePeerSlug(cname: string, project: string): string | null {
+  const safeSlug = `${cname}@${project}`.replace(/[^A-Za-z0-9._@-]/g, "_");
+  if (
+    !safeSlug ||
+    safeSlug === "." ||
+    safeSlug === ".." ||
+    safeSlug.includes("/") ||
+    safeSlug.includes("\\") ||
+    safeSlug.includes("..")
+  ) {
+    return null;
+  }
+  return safeSlug;
+}
+
+/**
+ * Validate that an absolute remote peer directory resolves strictly as a direct child
+ * of `<remoteHome>/.pi/remote-peers/<safeSlug>` with no path traversal or extra segments.
+ */
+export function validateRemotePeerBaseDir(dir: string | null | undefined): string | null {
+  if (typeof dir !== "string") return null;
+  const trimmed = dir.trim();
+  if (!trimmed || !trimmed.startsWith("/") || /[\0\r\n]/.test(trimmed)) return null;
+  const normalized = path.posix.normalize(trimmed);
+  if (normalized !== trimmed || normalized.endsWith("/")) return null;
+  const parent = path.posix.dirname(normalized);
+  const slug = path.posix.basename(normalized);
+  if (parent === "/.pi/remote-peers" || !parent.endsWith("/.pi/remote-peers")) return null;
+  if (
+    !slug ||
+    slug === "." ||
+    slug === ".." ||
+    slug.includes("/") ||
+    slug.includes("\\") ||
+    slug.includes("..") ||
+    !/^[A-Za-z0-9._@-]+$/.test(slug)
+  ) {
+    return null;
+  }
+  return normalized;
+}
+
+/**
+ * Build a POSIX `/bin/sh` snippet that removes a remote directory cleanly even when
+ * rootless Podman wrote subuid-owned files inside it (`rm -rf` with `podman unshare` fallback).
+ */
+function buildRemoteDirRemoveSnippet(quotedPath: string): string {
+  return `rm -rf -- ${quotedPath} 2>/dev/null || podman unshare rm -rf -- ${quotedPath} >/dev/null 2>&1 || true`;
 }
 
 /**
@@ -2276,43 +2333,55 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
     `rm -f -- "$ENV_FILE"`,
   ];
 
-  const qodoCleanupCmd = opts.hostQodoDir
-    ? `; rm -rf -- ${shellQuotePosix(opts.hostQodoDir)} >/dev/null 2>&1 || true`
-    : "";
+  const validatedPeerBaseDir =
+    opts.peerBaseDir !== undefined
+      ? validateRemotePeerBaseDir(opts.peerBaseDir)
+      : path.posix.dirname(opts.workspaceDir) === path.posix.dirname(opts.agentDir)
+        ? validateRemotePeerBaseDir(path.posix.dirname(opts.workspaceDir))
+        : null;
+
+  const cleanupSteps: string[] = [];
+  if (opts.hostQodoDir && (!validatedPeerBaseDir || !opts.hostQodoDir.startsWith(`${validatedPeerBaseDir}/`))) {
+    cleanupSteps.push(buildRemoteDirRemoveSnippet(shellQuotePosix(opts.hostQodoDir)));
+  }
+  if (validatedPeerBaseDir) {
+    cleanupSteps.push(buildRemoteDirRemoveSnippet(shellQuotePosix(validatedPeerBaseDir)));
+  }
+  const teardownCleanupCmd = cleanupSteps.length > 0 ? `; ${cleanupSteps.join("; ")}` : "";
 
   if (!leaseEnabled) {
     // Hub lease disabled (0): skip the hub-disconnect kill watchdog so the container survives
     // hub-host sleep/suspend/reboot indefinitely until explicitly stopped via coms_peer_kill,
-    // while still removing exited containers and staged Qodo credentials on signal or normal exit.
+    // while still removing exited containers and the remote peer directory on signal or normal exit.
     return [
       ...baseLines,
       `podman logs -f "$CID" &`,
       `LOG_PID=$!`,
-      `cleanup_rex_podman() { kill "$LOG_PID" 2>/dev/null || true; podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true${qodoCleanupCmd}; }`,
+      `cleanup_rex_podman() { kill "$LOG_PID" 2>/dev/null || true; podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true${teardownCleanupCmd}; }`,
       `trap 'cleanup_rex_podman; exit 130' INT TERM HUP`,
       `RC=$(podman wait "$CID" 2>/dev/null || echo 1)`,
       `case "$RC" in ''|*[!0-9]*) RC=0 ;; esac`,
       `kill "$LOG_PID" 2>/dev/null || true`,
-      `podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true${qodoCleanupCmd}`,
+      `podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true${teardownCleanupCmd}`,
       `exit "$RC"`,
     ].join("\n");
   }
 
   return [
     ...baseLines,
-    // Arm hub-lease orphan watchdog + signal cleanup so Rex block teardown or prolonged idle hub disconnect removes the container and staged Qodo credentials.
+    // Arm hub-lease orphan watchdog + signal cleanup so Rex block teardown or prolonged idle hub disconnect removes the container and remote peer directory.
     `WATCH_URL=${shellQuotePosix(opts.probeUrl)}`,
     `LEASE_SEC=$(( (${safeLeaseMs} + 999) / 1000 ))`,
     `/bin/sh -c ${shellQuotePosix(podmanWatchdogBody)} _ ${quotedContainer} "$WATCH_URL" "$LEASE_SEC" ${quotedAgentDir} </dev/null >/dev/null 2>&1 &`,
     `WATCH_PID=$!`,
     `podman logs -f "$CID" &`,
     `LOG_PID=$!`,
-    `cleanup_rex_podman() { kill "$WATCH_PID" "$LOG_PID" 2>/dev/null || true; podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true${qodoCleanupCmd}; }`,
+    `cleanup_rex_podman() { kill "$WATCH_PID" "$LOG_PID" 2>/dev/null || true; podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true${teardownCleanupCmd}; }`,
     `trap 'cleanup_rex_podman; exit 130' INT TERM HUP`,
     `RC=$(podman wait "$CID" 2>/dev/null || echo 1)`,
     `case "$RC" in ''|*[!0-9]*) RC=0 ;; esac`,
     `kill "$WATCH_PID" "$LOG_PID" 2>/dev/null || true`,
-    `podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true${qodoCleanupCmd}`,
+    `podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true${teardownCleanupCmd}`,
     `exit "$RC"`,
   ].join("\n");
 }
@@ -2329,7 +2398,7 @@ export interface RemoteGitCloneScriptOptions {
 }
 
 /**
- * Build the POSIX `/bin/sh` clone/refresh script for remote workspaces (shared by Rex and SSH).
+ * Build the POSIX `/bin/sh` clone/refresh script for remote Rex workspaces.
  * Handles unpushed local branches gracefully: if `--branch <branch>` / `fetch origin <branch>`
  * is not on `origin`, clones/fetches the remote's default `HEAD` and creates local `<branch>`.
  */
@@ -2915,12 +2984,16 @@ async function spawnRemotePeerViaRex(
 
   let launchedBlockId: string | null = null;
   let launchedContainerName: string | null = null;
+  let absRemoteBase = "";
   let absRemoteEnvFile = "";
   let envFileWritten = false;
   let stagedHostQodoDir: string | null = null;
 
   try {
-    const safeSlug = `${cname}@${project}`.replace(/[^A-Za-z0-9._@-]/g, "_");
+    const safeSlug = buildSafeRemotePeerSlug(cname, project);
+    if (!safeSlug) {
+      throw new Error(`Invalid remote peer directory slug derived from "${cname}@${project}"`);
+    }
     const rawHubLeaseMs = args.hubLeaseMs ?? DEFAULT_REMOTE_HUB_LEASE_MS;
     const hubLeaseMs =
       Number.isFinite(rawHubLeaseMs) && rawHubLeaseMs > 0 ? Math.max(1_000, Math.floor(rawHubLeaseMs)) : 0;
@@ -2938,7 +3011,11 @@ async function spawnRemotePeerViaRex(
       throw new Error(`Could not resolve remote $HOME on "${machine.alias}" via Rex`);
     }
 
-    const absRemoteBase = `${remoteHome}/.pi/remote-peers/${safeSlug}`;
+    const validatedBase = validateRemotePeerBaseDir(`${remoteHome.replace(/\/+$/, "")}/.pi/remote-peers/${safeSlug}`);
+    if (!validatedBase) {
+      throw new Error(`Resolved unsafe remote peer directory under "${remoteHome}" for "${safeSlug}"`);
+    }
+    absRemoteBase = validatedBase;
     const absRemoteAgentDir = `${absRemoteBase}/agent`;
     const absRemoteWorkspace = `${absRemoteBase}/workspace`;
     absRemoteEnvFile = `${absRemoteBase}/peer.env`;
@@ -3128,6 +3205,7 @@ async function spawnRemotePeerViaRex(
       gitconfigSeedPath: parityArtifacts.gitconfigSeedPath,
       globalGitignorePath: parityArtifacts.globalGitignorePath,
       hostQodoDir: parityArtifacts.hostQodoDir,
+      peerBaseDir: absRemoteBase,
       // Use host-reachable probe URL for the remote host-side watchdog (never host.containers.internal,
       // which only resolves inside the Podman container).
       probeUrl: forwardHandle ? forwardHandle.probeUrl : effectiveProbeUrl,
@@ -3248,21 +3326,39 @@ async function spawnRemotePeerViaRex(
         rexDeps,
       ).catch(() => {});
     }
-    if (envFileWritten && absRemoteEnvFile) {
+    const validatedRemoteBase = validateRemotePeerBaseDir(absRemoteBase);
+    if (validatedRemoteBase) {
+      const cleanupParts: string[] = [];
+      if (envFileWritten && absRemoteEnvFile) {
+        cleanupParts.push(`rm -f -- ${shellQuotePosix(absRemoteEnvFile)} >/dev/null 2>&1 || true`);
+      }
+      if (stagedHostQodoDir) {
+        cleanupParts.push(`rm -rf -- ${shellQuotePosix(stagedHostQodoDir)} >/dev/null 2>&1 || true`);
+      }
+      cleanupParts.push(buildRemoteDirRemoveSnippet(shellQuotePosix(validatedRemoteBase)));
       await rexExecScript(
         machine,
-        `rm -f -- ${shellQuotePosix(absRemoteEnvFile)} >/dev/null 2>&1 || true`,
-        { label: "cleanup-env", captureOutput: false },
+        cleanupParts.join("; "),
+        { label: "cleanup-remote-peer-dir", captureOutput: false },
         rexDeps,
       ).catch(() => {});
-    }
-    if (stagedHostQodoDir) {
-      await rexExecScript(
-        machine,
-        `rm -rf -- ${shellQuotePosix(stagedHostQodoDir)} >/dev/null 2>&1 || true`,
-        { label: "cleanup-host-qodo", captureOutput: false },
-        rexDeps,
-      ).catch(() => {});
+    } else {
+      if (envFileWritten && absRemoteEnvFile) {
+        await rexExecScript(
+          machine,
+          `rm -f -- ${shellQuotePosix(absRemoteEnvFile)} >/dev/null 2>&1 || true`,
+          { label: "cleanup-env", captureOutput: false },
+          rexDeps,
+        ).catch(() => {});
+      }
+      if (stagedHostQodoDir) {
+        await rexExecScript(
+          machine,
+          `rm -rf -- ${shellQuotePosix(stagedHostQodoDir)} >/dev/null 2>&1 || true`,
+          { label: "cleanup-host-qodo", captureOutput: false },
+          rexDeps,
+        ).catch(() => {});
+      }
     }
     forwardHandle?.close();
     const detail = err instanceof Error ? err.message : String(err);
@@ -3425,10 +3521,21 @@ export async function killRemoteSupervisedPeer(
       }
     }
     if (validContainer) {
-      const safeSlug = `${entry.name}@${entry.project}`.replace(/[^A-Za-z0-9._@-]/g, "_");
+      const safeSlug = buildSafeRemotePeerSlug(entry.name, entry.project);
+      if (!safeSlug) {
+        remotePeerLog.warn("remote_peer_dir_cleanup_skipped_invalid_slug", {
+          name: entry.name,
+          project: entry.project,
+          machine: machine.alias,
+          container: validContainer,
+        });
+      }
+      const peerDirCleanup = safeSlug
+        ? `; if [ -n "\${HOME:-}" ] && [ "$HOME" != "/" ]; then ${buildRemoteDirRemoveSnippet(`"$HOME/.pi/remote-peers/${safeSlug}"`)}; fi`
+        : "";
       const rmRes = await rexExecScript(
         machine,
-        `podman rm -f -- ${shellQuotePosix(validContainer)}; _rc=$?; rm -rf -- "$HOME/.pi/remote-peers/${safeSlug}/host-qodo" >/dev/null 2>&1 || true; exit $_rc`,
+        `podman rm -f -- ${shellQuotePosix(validContainer)}; _rc=$?${peerDirCleanup}; exit $_rc`,
         { label: `kill-${entry.name}`, captureOutput: false },
         rexDeps,
       );

@@ -124,3 +124,16 @@ def test_docs_guard_workflow_runs_pi_docsite_check() -> None:
     assert "Reject generated docs in the PR" in workflow
     assert "uses: astral-sh/setup-uv@v6" in workflow
     assert "uv run --package pi-docsite pi-docsite --check --docs-dir docs" in workflow
+
+
+def test_docs_and_readme_contain_no_banned_hardware_word() -> None:
+    """Docs and README must not use the banned hardware word (#2004)."""
+    pattern = re.compile(r"\b" + "".join(["lap", "top"]) + r"\b", re.IGNORECASE)
+    files = [REPO_ROOT / "README.md", *sorted(DOCS.glob("*.md"))]
+    matches: list[str] = []
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if pattern.search(line):
+                matches.append(f"{path.relative_to(REPO_ROOT)}:{lineno}: {line.strip()}")
+    assert matches == [], f"Unexpected occurrences found: {matches}"

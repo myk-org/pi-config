@@ -1404,6 +1404,27 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
     assert.ok(qodoCleanup, "failed spawn must remove staged remote host-qodo directory");
   });
 
+  it("removes entire remote peer directory with podman unshare fallback after podman rm -f when spawn fails post-launch (#2004)", async () => {
+    const machine = makeMachine({ backend: "podman" });
+    const rexCalls: CapturedRexCall[] = [];
+    const res = await spawnRemoteSupervisedPeer(
+      makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", rexCalls, {
+        remoteMachinesEnabled: true,
+        deps: {
+          upsertSupervision: async () => false,
+        },
+      }),
+    );
+    assert.equal(res.ok, false);
+    const cleanupCalls = rexCalls.filter((c) => !c.stdinData.includes("podman run -d"));
+    const rmContainerIdx = cleanupCalls.findIndex((c) => c.stdinData.includes("podman rm -f -- "));
+    const expectedDirRm =
+      "rm -rf -- '/home/worker/.pi/remote-peers/worker1@demo' 2>/dev/null || podman unshare rm -rf -- '/home/worker/.pi/remote-peers/worker1@demo' >/dev/null 2>&1 || true";
+    const rmDirIdx = cleanupCalls.findIndex((c) => c.stdinData.includes(expectedDirRm));
+    assert.ok(rmContainerIdx >= 0, "failed post-launch spawn must run podman rm -f");
+    assert.ok(rmDirIdx > rmContainerIdx, "remote peer directory cleanup must run after podman rm -f");
+  });
+
   it("removes staged host-qodo credentials when chmod-parity-artifacts fails mid-staging", async () => {
     const machine = makeMachine({ backend: "podman" });
     const hostRoot = makeTempDir("pi-1958-qodo-chmod-fail-");

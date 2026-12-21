@@ -69,6 +69,110 @@ export const PEER_RELOAD_EXIT_CODE = 75;
 export const MIN_HUB_LEASE_MS = 10_000;
 
 /**
+ * Safely remove a local Podman peer's sandbox directory (`~/.pi/sandboxes/<containerName>`).
+ * Strictly refuses any path that is not a direct child of `sandboxBaseDir` whose basename
+ * matches a valid `containerName` (`isValidPeerContainerName`). Falls back to
+ * `podman unshare rm -rf` when rootless Podman subuid-owned files cannot be unlinked directly.
+ * Never throws.
+ *
+ * @param {string} sandboxDir
+ * @param {string} containerName
+ * @param {{
+ *   sandboxBaseDir?: string;
+ *   logger?: { debug?: Function; warn?: Function } | null;
+ *   rmSync?: typeof fs.rmSync;
+ *   existsSync?: typeof fs.existsSync;
+ *   execFileSync?: typeof execFileSync;
+ * }} [opts]
+ * @returns {{ ok: boolean; removed: boolean; usedUnshare: boolean; reason?: string }}
+ */
+export function removeValidatedSandboxDir(sandboxDir, containerName, opts = {}) {
+  const logger = opts.logger ?? null;
+  const sandboxBaseDir = path.resolve(opts.sandboxBaseDir ?? resolveSandboxBaseDir());
+  const rmSyncFn = opts.rmSync ?? fs.rmSync;
+  const existsSyncFn = opts.existsSync ?? fs.existsSync;
+  const execFileSyncFn = opts.execFileSync ?? execFileSync;
+
+  if (typeof sandboxDir !== "string" || !sandboxDir.trim() || !isValidPeerContainerName(containerName)) {
+    logger?.warn?.("podman_sandbox_cleanup_rejected", {
+      sandboxDir: typeof sandboxDir === "string" ? sandboxDir : null,
+      containerName: typeof containerName === "string" ? containerName : null,
+      reason: "invalid_args",
+    });
+    return { ok: false, removed: false, usedUnshare: false, reason: "invalid_args" };
+  }
+
+  const resolvedDir = path.resolve(sandboxDir);
+  const expectedDir = path.join(sandboxBaseDir, containerName);
+  if (
+    resolvedDir !== expectedDir ||
+    path.dirname(resolvedDir) !== sandboxBaseDir ||
+    path.basename(resolvedDir) !== containerName
+  ) {
+    logger?.warn?.("podman_sandbox_cleanup_rejected", {
+      sandboxDir: resolvedDir,
+      sandboxBaseDir,
+      containerName,
+      reason: "path_outside_sandbox_base",
+    });
+    return { ok: false, removed: false, usedUnshare: false, reason: "path_outside_sandbox_base" };
+  }
+
+  let rmErr = null;
+  try {
+    rmSyncFn(resolvedDir, { recursive: true, force: true });
+  } catch (err) {
+    rmErr = err;
+  }
+
+  let stillExists = false;
+  try {
+    stillExists = Boolean(existsSyncFn(resolvedDir));
+  } catch {
+    stillExists = true;
+  }
+
+  if (!rmErr && !stillExists) {
+    logger?.debug?.("podman_sandbox_dir_removed", { containerName, sandboxDir: resolvedDir, usedUnshare: false });
+    return { ok: true, removed: true, usedUnshare: false };
+  }
+
+  const errCode = rmErr && typeof rmErr === "object" && "code" in rmErr ? rmErr.code : null;
+  const shouldTryUnshare = stillExists || errCode === "EACCES" || errCode === "EPERM" || errCode === "ENOTEMPTY";
+  if (shouldTryUnshare) {
+    try {
+      execFileSyncFn("podman", ["unshare", "rm", "-rf", "--", resolvedDir], {
+        stdio: "ignore",
+        timeout: 15_000,
+      });
+    } catch (unshareErr) {
+      logger?.warn?.("podman_sandbox_dir_unshare_cleanup_failed", {
+        containerName,
+        sandboxDir: resolvedDir,
+        rmError: rmErr instanceof Error ? rmErr.message : (rmErr ? String(rmErr) : null),
+        error: unshareErr instanceof Error ? unshareErr.message : String(unshareErr),
+      });
+    }
+    try {
+      stillExists = Boolean(existsSyncFn(resolvedDir));
+    } catch {
+      stillExists = true;
+    }
+    if (!stillExists) {
+      logger?.debug?.("podman_sandbox_dir_removed", { containerName, sandboxDir: resolvedDir, usedUnshare: true });
+      return { ok: true, removed: true, usedUnshare: true };
+    }
+  }
+
+  logger?.warn?.("podman_sandbox_dir_cleanup_failed", {
+    containerName,
+    sandboxDir: resolvedDir,
+    error: rmErr instanceof Error ? rmErr.message : (rmErr ? String(rmErr) : "directory still exists after cleanup"),
+  });
+  return { ok: false, removed: false, usedUnshare: shouldTryUnshare, reason: "cleanup_failed" };
+}
+
+/**
  * Derive an HTTP(S) `/api/health` URL from a `ws://`, `wss://`, `http://`, or `https://` hub URL
  * and probe it with a bounded timeout. Returns `true` iff `pi-ws-server` responds `status: "ok"`.
  */
@@ -951,7 +1055,16 @@ async function startPodmanPeer() {
   const hostAgentDir = resolveHostAgentDir();
   // Keep per-container sandboxes outside comsBase (`~/.pi/sandboxes/<container>`) so peers
   // cannot access other peers' workspaces or host supervision records in `~/.pi/coms/peers/`.
-  const sandboxDir = path.join(resolveSandboxBaseDir(), containerName);
+  const sandboxBaseDir = resolveSandboxBaseDir();
+  const sandboxDir = path.join(sandboxBaseDir, containerName);
+  const sandboxExistedBeforeStart = fs.existsSync(sandboxDir);
+  const removeOwnSandboxDir = () =>
+    removeValidatedSandboxDir(sandboxDir, containerName, { sandboxBaseDir, logger: log });
+  let cleanupOnUnhandledStartFailure = () => {
+    if (!sandboxExistedBeforeStart) {
+      removeOwnSandboxDir();
+    }
+  };
   fs.mkdirSync(sandboxDir, { recursive: true, mode: 0o700 });
 
   // Reserve a provisional startup slot on `pi-ws-server` BEFORE slow workspace cloning/staging
@@ -988,6 +1101,9 @@ async function startPodmanPeer() {
   } catch (err) {
     const msg = err?.message ?? String(err);
     log.error("sandbox_workspace_prepare_failed", { containerName, cwd, error: msg });
+    if (!sandboxExistedBeforeStart) {
+      removeOwnSandboxDir();
+    }
     await writeStateRecord(
       { childPid: null, cwd, container: containerName, image: imageTag, sandbox: "podman", resources: podmanResources },
       { failedAt: new Date().toISOString(), failure: msg },
@@ -1032,6 +1148,9 @@ async function startPodmanPeer() {
   try {
     execFileSync("podman", ["rm", "-f", "--", containerName], { stdio: "ignore", timeout: 15_000 });
   } catch { /* not running */ }
+  cleanupOnUnhandledStartFailure = () => {
+    removeOwnSandboxDir();
+  };
 
   const containerEnv = scrubPeerEnv();
   // Resolve GitHub token via host `gh auth token` if not already in env (never logged, never in argv)
@@ -1064,7 +1183,11 @@ async function startPodmanPeer() {
       void writeStateRecord(
         { childPid: null, cwd: workspacePath, sourceCwd: workspaceSourceCwd, container: containerName, image: imageTag, sandbox: "podman", resources: podmanResources },
         { failedAt: new Date().toISOString(), failure: bindCheck.error },
-      ).finally(() => clearSupervisorStartupSlot().finally(() => process.exit(1)));
+      ).finally(() => clearSupervisorStartupSlot().finally(() => {
+        removeOwnContainer();
+        removeOwnSandboxDir();
+        process.exit(1);
+      }));
     },
     mintToken: (target) =>
       mintHostPiWsPeerToken(target, {
@@ -1211,6 +1334,9 @@ async function startPodmanPeer() {
       await clearSupervisorStartupSlot();
       process.exit(0);
     }
+    // Remove this peer's sandbox directory strictly AFTER removing our container and verifying
+    // ownership so a replacement supervisor's active sandbox is never touched.
+    removeOwnSandboxDir();
     const sessionField = preservedSessionId.piSessionId
       ? preservedSessionId
       : (capturedSessionId ? { piSessionId: capturedSessionId } : {});
@@ -1477,6 +1603,8 @@ async function startPodmanPeer() {
       if (throwOnRunFailure) {
         throw err;
       }
+      removeOwnContainer();
+      removeOwnSandboxDir();
       await revokeWsTokenIfNeeded();
       await writeStateRecord(
         { childPid: null, cwd: workspacePath, sourceCwd: workspaceSourceCwd, container: containerName, image: imageTag, sandbox: "podman", resources: podmanResources },
@@ -1485,6 +1613,8 @@ async function startPodmanPeer() {
       await clearSupervisorStartupSlot();
       process.exit(1);
     }
+
+    cleanupOnUnhandledStartFailure = null;
 
     if (isReload) {
       reloadCount += 1;
@@ -1614,7 +1744,12 @@ async function startPodmanPeer() {
     log.info("podman_peer_hub_lease_watchdog_armed", { cname, containerName, hubLeaseMs });
   }
 
-  await launchPodmanContainer({ isReload: false, resumeSession: session || null });
+  try {
+    await launchPodmanContainer({ isReload: false, resumeSession: session || null });
+  } catch (err) {
+    cleanupOnUnhandledStartFailure?.();
+    throw err;
+  }
 }
 
 // ── Native host process mode (default) ────────────────────────────────
