@@ -1629,7 +1629,7 @@ export function registerPidash(
         type: "update_info",
         sessionCostUsd,
         sessionUsageTotals,
-        ...(latestTokens ? { tokens: latestTokens } : {}),
+        tokens: latestTokens ?? null,
       });
     } catch (e: any) {
       log.warn("session_usage_scan_failed", {

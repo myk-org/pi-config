@@ -17,6 +17,7 @@ import { afterEach, describe, it } from "node:test";
 import { WebSocket, WebSocketServer } from "ws";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
+import { createWsHubDiscordBridge } from "../../../extensions/pidash/discord-ws-hub.ts";
 import { registerPidash } from "../../../extensions/pidash/pidash.ts";
 import { publishWsHubClient, resetSessionBridge } from "../../../extensions/shared/session-bridge.ts";
 import { createWsHubClient } from "../../../extensions/shared/ws-hub-client.ts";
@@ -1620,5 +1621,93 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
       () => pidash.piClients.get(sid)?.session.tokens?.input === 9500,
       "mirrored session.tokens updated from live message_end",
     );
+  });
+
+  it("rebuilds discord-ws-hub viewState (messages and latest tokens) on runtime.replay_complete after Pi reconnect (#1981)", async () => {
+    const { dir, wsServer } = await startStack();
+    const sid = `discord-replay-rebuild:${dir}`;
+    const liveDiscordEvents: Array<{ sessionId: string; event: any }> = [];
+    const bridge = createWsHubDiscordBridge({
+      url: `http://127.0.0.1:${wsServer.port}`,
+      piEventHooks: [(sessionId, event) => liveDiscordEvents.push({ sessionId, event })],
+      reconnect: false,
+    });
+    cleanups.push(() => bridge.stop());
+    bridge.start();
+    await waitUntil(() => bridge.isConnected(), "discord ws-hub bridge connected");
+
+    const peer = createWsHubClient({
+      url: `ws://127.0.0.1:${wsServer.port}/ws/peer`,
+      hello: {
+        sessionId: sid,
+        project: path.basename(dir),
+        cwd: dir,
+        capabilities: ["session", "runtime"],
+      },
+      reconnect: false,
+    });
+    cleanups.push(() => peer.close());
+    const welcomed = new Promise<void>((res) => { peer.onWelcome(() => res()); });
+    peer.connect();
+    await welcomed;
+
+    const sendFrame = (frame: Record<string, unknown>) => {
+      peer.emitEvent("runtime", "pi.frame", frame, sid);
+    };
+
+    // 1. Initial register + replay populates Discord bridge viewState with initial transcript & tokens
+    const initialTokens = { input: 1000, output: 200 };
+    sendFrame({
+      type: "register",
+      sessionId: sid,
+      pid: process.pid,
+      cwd: dir,
+      model: "gemini-4-neon",
+      tokens: initialTokens,
+    });
+    sendFrame({ type: "replay_start" });
+    sendFrame({ type: "message_start", message: { role: "user", content: "before-reload" }, timestamp: 100 });
+    sendFrame({ type: "replay_end" });
+    sendFrame({ type: "replay_complete" });
+
+    await waitUntil(
+      () => bridge.getClient(sid)?.viewState?.messages?.some((m: any) => m.text === "before-reload") === true,
+      "discord bridge hydrated initial transcript",
+    );
+    assert.deepEqual(bridge.getClient(sid)?.viewState?.tokens, initialTokens);
+
+    // 2. Reconnect / reload replays a new transcript with updated latest tokens; Discord must replace stale messages & tokens
+    const reloadedTokens = { input: 7500, output: 1800, cacheRead: 50000 };
+    const eventCountBeforeReload = liveDiscordEvents.length;
+    sendFrame({
+      type: "register",
+      sessionId: sid,
+      pid: process.pid,
+      cwd: dir,
+      model: "gemini-4-neon",
+      tokens: reloadedTokens,
+    });
+    sendFrame({ type: "replay_start" });
+    sendFrame({ type: "message_start", message: { role: "user", content: "after-reload-user" }, timestamp: 200 });
+    sendFrame({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "after-reload-reply" }, timestamp: 201 });
+    sendFrame({ type: "message_end", message: { role: "assistant", model: "gemini-4-neon", usage: { input: 10, output: 5 } }, timestamp: 202 });
+    sendFrame({ type: "replay_end" });
+    sendFrame({ type: "replay_complete" });
+
+    await waitUntil(
+      () => {
+        const msgs = bridge.getClient(sid)?.viewState?.messages ?? [];
+        return msgs.length === 2 && msgs[0]?.text === "after-reload-user" && msgs[1]?.text === "after-reload-reply";
+      },
+      "discord bridge rebuilt transcript atomically on runtime.replay_complete",
+    );
+    assert.deepEqual(bridge.getClient(sid)?.viewState?.tokens, reloadedTokens);
+    assert.equal(bridge.getClient(sid)?.replaying, false);
+
+    // Zero historical replay message_start/message_end events leaked to live Discord hooks
+    const leaked = liveDiscordEvents
+      .slice(eventCountBeforeReload)
+      .filter((e) => e.event?.type === "message_start" || e.event?.type === "message_end");
+    assert.deepEqual(leaked, []);
   });
 });
