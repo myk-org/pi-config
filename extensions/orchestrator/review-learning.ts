@@ -64,6 +64,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isHeadlessChildSession } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { getSetting } from "./project-settings.js";
+import { type AgentScope, discoverAgentByName } from "./agents.js";
 import { getOriginUrl, parseRemoteRepo, runGit } from "./git-helpers.js";
 import { getProjectDataDir, getProjectMemoryDir, resolveWorktreeRoot } from "./utils.js";
 import { addMemoryEntry } from "./memory-store.js";
@@ -1341,6 +1342,73 @@ export function customMessageText(message: any): string {
   return "";
 }
 
+/** Ops, read-only, planning, E2E, and meta-review agents that never author repo code/docs. */
+const SKIP_REVIEW_LESSONS_AGENTS = new Set([
+  "git-expert",
+  "github-expert",
+  "test-runner",
+  "scout",
+  "planner",
+  "debugger",
+  "docs-fetcher",
+  "security-auditor",
+  "pr-retro",
+  "e2e-test-planner",
+  "e2e-test-executor",
+]);
+const SKIP_REVIEW_LESSONS_PREFIXES = ["issue-reviewer-"];
+
+/** Code review agents receive lessons even though they only declare read/bash. */
+const ALLOW_REVIEW_LESSONS_AGENTS = new Set(["reviewer"]);
+const ALLOW_REVIEW_LESSONS_PREFIXES = ["code-reviewer-"];
+
+/**
+ * Decide whether Surface 3 should inject `<review-lessons>` into a subagent task.
+ * Skips missing/blank names and explicit non-authoring agents/prefixes (even if
+ * customized with `write`/`edit`), always allows code reviewers, and otherwise
+ * allows resolved agents declaring `write` or `edit` via mtime-cached discovery.
+ */
+export function shouldInjectReviewLessonsForAgent(
+  agentName: string | undefined,
+  cwd: string,
+  agentScope: AgentScope = "both",
+): boolean {
+  if (typeof agentName !== "string") return false;
+  const name = agentName.trim();
+  if (!name) return false;
+  const normalized = name.toLowerCase();
+
+  if (
+    SKIP_REVIEW_LESSONS_AGENTS.has(normalized) ||
+    SKIP_REVIEW_LESSONS_PREFIXES.some((prefix) => normalized.startsWith(prefix))
+  ) {
+    return false;
+  }
+
+  if (
+    ALLOW_REVIEW_LESSONS_AGENTS.has(normalized) ||
+    ALLOW_REVIEW_LESSONS_PREFIXES.some((prefix) => normalized.startsWith(prefix) && normalized.length > prefix.length)
+  ) {
+    return true;
+  }
+
+  try {
+    const { agent } = discoverAgentByName(cwd, agentScope, name);
+    const tools = agent?.tools;
+    if (!Array.isArray(tools) || tools.length === 0) return false;
+    return tools.some((tool) => {
+      const normalizedTool = tool.trim().toLowerCase();
+      return normalizedTool === "write" || normalizedTool === "edit";
+    });
+  } catch (error: any) {
+    log.debug("recall_subagent_agent_lookup_failed", {
+      agent: name,
+      reason: String(error?.message ?? error).slice(0, 200),
+    });
+    return false;
+  }
+}
+
 // ── Extension wiring ───────────────────────────────────────────────────────
 
 export interface ReviewLearningOptions {
@@ -1773,11 +1841,12 @@ export function createReviewLearning(options: ReviewLearningOptions = {}) {
     });
 
     // Surface 3 — specialist dispatch hook: specialists get no memory
-    // injection, so append the block to each subagent task text — the
+    // injection, so append the block to each eligible subagent task text — the
     // top-level task (single mode), every `tasks[]` entry (parallel), and
     // every `chain[]` entry (sequential), each resolving its own cwd
-    // (item.cwd → input.cwd → ctx.cwd). In-place mutation only (enforcement
-    // tool_call rewrite pattern — never other args).
+    // (item.cwd → input.cwd → ctx.cwd). Non-authoring/ops/read-only agents are
+    // skipped before path extraction or SQLite queries. In-place mutation only
+    // (enforcement tool_call rewrite pattern — never other args).
     pi.on("tool_call", (event: any, ctx: any) => {
       try {
         if (String(event?.toolName ?? "").toLowerCase() !== "subagent") return;
@@ -1791,12 +1860,19 @@ export function createReviewLearning(options: ReviewLearningOptions = {}) {
             if (item && typeof item === "object" && typeof item.task === "string" && item.task.trim()) targets.push(item);
           }
         }
+        const scope: AgentScope =
+          input.agentScope === "user" || input.agentScope === "project" ? input.agentScope : "both";
         for (const item of targets) {
           const cwd =
             (typeof item.cwd === "string" && item.cwd.trim() && item.cwd) ||
             (typeof input.cwd === "string" && input.cwd.trim() && input.cwd) ||
             ctx?.cwd;
           if (typeof cwd !== "string" || !getSetting(cwd, "review_learning")) continue;
+          const agentName = typeof item.agent === "string" ? item.agent.trim() : "";
+          if (!shouldInjectReviewLessonsForAgent(agentName || undefined, cwd, scope)) {
+            log.debug("recall_subagent_skipped_agent", { agent: agentName || null });
+            continue;
+          }
           // Extract paths relative to BOTH the specialist cwd and the
           // worktree root: a nested-cwd specialist asked about a root-relative
           // path (src/api.py) would otherwise lose it — existence is checked
@@ -1808,7 +1884,7 @@ export function createReviewLearning(options: ReviewLearningOptions = {}) {
           const block = relevantFindings(cwd, paths, repoInfo);
           if (!block) continue;
           item.task = `${item.task}\n\n${block}`;
-          log.info("recall_injected_subagent", { paths: paths.length, chars: block.length });
+          log.info("recall_injected_subagent", { agent: agentName, paths: paths.length, chars: block.length });
         }
       } catch (error: any) {
         log.debug("recall_subagent_failed", { reason: String(error?.message ?? error).slice(0, 300) });
