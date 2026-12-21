@@ -11141,6 +11141,21 @@ async function checkGitProtection(
   const branch = prefetchedBranch !== undefined ? prefetchedBranch : getCurrentBranch(gitCwd);
   const mainBranch = getMainBranch(gitCwd);
   const protectedBranches = getProtectedBranches(gitCwd);
+  const effectiveProtectedBranches = new Set(protectedBranches);
+  const excludedBranches = getSetting(gitCwd, "protected_branches_exclude");
+  if (Array.isArray(excludedBranches)) {
+    const removed: string[] = [];
+    for (const entry of excludedBranches) {
+      if (typeof entry !== "string") continue;
+      const trimmed = entry.trim();
+      if (trimmed && effectiveProtectedBranches.delete(trimmed)) {
+        removed.push(trimmed);
+      }
+    }
+    if (removed.length > 0) {
+      enfLog.debug("checkGitProtection: excluded protected branches", removed.join(","));
+    }
+  }
 
   if (isCommit) {
     if (!branch) {
@@ -11149,7 +11164,7 @@ async function checkGitProtection(
         reason: "⛔ Detached HEAD. Create a branch first: git checkout -b my-branch",
       };
     }
-    if (protectedBranches.has(branch) && !getSetting(gitCwd, "allow_push_to_protected_branches")) {
+    if (effectiveProtectedBranches.has(branch) && !getSetting(gitCwd, "allow_push_to_protected_branches")) {
       return {
         block: true,
         reason: `⛔ Cannot commit to '${branch}' (protected). Create a feature branch.\nHint: If you're combining git checkout + git commit in one bash call, split them into SEPARATE bash calls. Branch is checked before execution.`,
@@ -11188,13 +11203,13 @@ async function checkGitProtection(
 
   if (isPush) {
     if (!getSetting(gitCwd, "allow_push_to_protected_branches")) {
-      if (branch && protectedBranches.has(branch)) {
+      if (branch && effectiveProtectedBranches.has(branch)) {
         return {
           block: true,
           reason: `⛔ Cannot push to '${branch}' (protected). Create a feature branch.\nHint: If you're combining git checkout + git push in one bash call, split them into SEPARATE bash calls. Branch is checked before execution.`,
         };
       }
-      const pb = pushTargetsProtectedBranch(command, protectedBranches);
+      const pb = pushTargetsProtectedBranch(command, effectiveProtectedBranches);
       if (pb) {
         return {
           block: true,

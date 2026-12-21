@@ -3,6 +3,7 @@
   "commit_trailer": false,
   "use_worktrees": false,
   "allow_push_to_protected_branches": false,
+  "protected_branches_exclude": [],
   "comment_signature": false,
   "review_loop_enforcement": false,
   "review_loop_max_cycles": 3,
