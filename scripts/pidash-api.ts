@@ -2062,6 +2062,12 @@ export function collectMemory(
     }
   }
 
+  const learningQueuePath = path.join(memoryDir, "learning-candidates.jsonl");
+  const learningQueueRaw = memoryExists ? readRegularSmallTextFile(learningQueuePath, 256 * 1024) : null;
+  const pendingLearningCandidatesCount = learningQueueRaw
+    ? learningQueueRaw.split("\n").filter((l) => l.trim().length > 0).length
+    : 0;
+
   const decisionModel = deps ? collectDecisionModel(deps, cwd, opts) : null;
 
   return {
@@ -2077,6 +2083,7 @@ export function collectMemory(
       intervalHours: Number(getSetting(cwd, "dream_interval_hours")),
     },
     pendingPromotionsCount,
+    pendingLearningCandidatesCount,
     lastLint,
     provenance,
     ...(decisionModel

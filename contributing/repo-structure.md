@@ -81,8 +81,9 @@ pi-config/
 │   │   ├── pi-config-review-state.ts # Review state machine (review loop enforcement)
 │   │   ├── resolve-agent-model.ts   # Resolve effective model/provider/thinking for an agent (priority chain)
 │   │   ├── review-ui.ts             # Review loop TUI — status bar indicator + transcript status cards
-│   │   ├── review-learning.ts      # Distill addressed review findings into memory lessons after `reviews address` (issue #918)
-│   │   ├── pr-retro.ts             # Opt-in post-merge PR retrospective trigger (gated on `pr_retro_on_merge`, issue #1343)
+│   │   ├── review-learning.ts      # Pure collector queuing chatter-filtered addressed review findings to `learning-candidates.jsonl` + read-only write-time `<review-lessons>` recall (issues #918, #1974)
+│   │   ├── pr-retro.ts             # Opt-in post-merge PR retrospective trigger + pure collector queuing standing retro lessons to `learning-candidates.jsonl` (`pr_retro_on_merge`, issues #1343, #1974)
+│   │   ├── learning-queue.ts       # Shared crash-safe locked `.pi/memory/learning-candidates.jsonl` queue (max 200 entries) drained on Dream success (issue #1974)
 │   │   ├── rule-placeholders.ts     # Rule assembly: frontmatter gates/scoping (alwaysApply/globs/tools/keywords/enabled), {{IF}}/{{IFNOT}} conditionals, {{REVIEW_LOOP_MAX_CYCLES}}
 │   │   ├── rules.ts                 # Cache-stable rule + pinned memory injection (before_agent_start), scoped lazy rule delivery (tool_call/tool_result), pre/post-compaction hooks
 │   │   ├── session-search.ts            # Keyword search over past conversation summaries (SQLite-backed via state-db.ts)

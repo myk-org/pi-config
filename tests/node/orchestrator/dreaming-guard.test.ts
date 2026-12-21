@@ -59,8 +59,8 @@ describe("isProtectedTopicLine", () => {
     assert.equal(isProtectedTopicLine("- [lesson] Never merge *(enforced)* {#abc123}", []), true);
   });
 
-  it("protects a lesson distilled from a review", () => {
-    assert.equal(isProtectedTopicLine(DISTILLED_LINE, [DISTILLED]), true);
+  it("does not shield unpinned/unenforced review lessons from Dream consolidation (#1974)", () => {
+    assert.equal(isProtectedTopicLine(DISTILLED_LINE, [DISTILLED]), false);
   });
 
   it("leaves re-derivable history unprotected", () => {
@@ -93,28 +93,43 @@ describe("restoreProtectedTopicLines", () => {
     }
   });
 
-  it("restores a distilled review lesson the dream removed", () => {
-    const { dir, cleanup } = topics([DISTILLED_LINE]);
+  it("restores an enforced entry the dream removed", () => {
+    const ENFORCED = "- [lesson] Never merge without green CI *(enforced)* {#abc123}";
+    const { dir, cleanup } = topics([ENFORCED, HISTORY]);
     try {
       const before = snapshotTopicLines(dir);
-      writeFileSync(join(dir, "lessons.md"), "# Lessons\n", "utf-8");
-      const report = restoreProtectedTopicLines(dir, before, [DISTILLED], NOT_REMOVED);
+      writeFileSync(join(dir, "lessons.md"), `# Lessons\n\n${HISTORY}\n`, "utf-8");
+      const report = restoreProtectedTopicLines(dir, before, [], NOT_REMOVED);
       assert.equal(report.restored, 1);
-      assert.ok(read(dir).includes(DISTILLED_LINE));
+      assert.ok(read(dir).includes(ENFORCED));
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("allows Dream to consolidate or prune unpinned review lessons without resurrecting them (#1974)", () => {
+    const { dir, cleanup } = topics([PINNED, DISTILLED_LINE]);
+    try {
+      const before = snapshotTopicLines(dir);
+      writeFileSync(join(dir, "lessons.md"), `# Lessons\n\n${PINNED}\n`, "utf-8");
+      const report = restoreProtectedTopicLines(dir, before, [DISTILLED], NOT_REMOVED);
+      assert.equal(report.restored, 0);
+      assert.ok(read(dir).includes(PINNED));
+      assert.ok(!read(dir).includes(DISTILLED_LINE));
     } finally {
       cleanup();
     }
   });
 
   it("keeps a rewritten protected entry without duplicating it", () => {
-    const { dir, cleanup } = topics([DISTILLED_LINE]);
+    const PINNED_HASHED = `${PINNED} {#dc8d8500}`;
+    const { dir, cleanup } = topics([PINNED_HASHED]);
     try {
       const before = snapshotTopicLines(dir);
-      // The dream shortens the entry but keeps its identity (same canonical text).
-      writeFileSync(join(dir, "lessons.md"), `# Lessons\n\n- [lesson] ${DISTILLED}\n`, "utf-8");
-      const report = restoreProtectedTopicLines(dir, before, [DISTILLED], NOT_REMOVED);
+      writeFileSync(join(dir, "lessons.md"), `# Lessons\n\n${PINNED}\n`, "utf-8");
+      const report = restoreProtectedTopicLines(dir, before, [], NOT_REMOVED);
       assert.equal(report.restored, 0, "the entry is still there, so nothing is re-inserted");
-      assert.equal(read(dir).split("\n").filter((l) => l.includes(DISTILLED)).length, 1);
+      assert.equal(read(dir).split("\n").filter((l) => l.includes("Ask before paying")).length, 1);
     } finally {
       cleanup();
     }
@@ -148,16 +163,18 @@ describe("restoreProtectedTopicLines", () => {
     }
   });
 
-  it("recreates a topic the dream deleted outright", () => {
-    const { dir, cleanup } = topics([PINNED, DISTILLED_LINE]);
+  it("recreates a topic the dream deleted outright with only strictly protected entries", () => {
+    const ENFORCED = "- [lesson] Never force push main *(enforced)*";
+    const { dir, cleanup } = topics([PINNED, ENFORCED, DISTILLED_LINE]);
     try {
       const before = snapshotTopicLines(dir);
       rmSync(join(dir, "lessons.md"));
       const report = restoreProtectedTopicLines(dir, before, [DISTILLED], NOT_REMOVED);
-      assert.equal(report.restored, 2, "a deleted topic is rebuilt from its protected entries");
+      assert.equal(report.restored, 2, "a deleted topic is rebuilt from its pinned/enforced entries only");
       assert.equal(report.failed, 0);
       assert.ok(read(dir).includes(PINNED));
-      assert.ok(read(dir).includes(DISTILLED_LINE));
+      assert.ok(read(dir).includes(ENFORCED));
+      assert.ok(!read(dir).includes(DISTILLED_LINE));
     } finally {
       cleanup();
     }
@@ -178,14 +195,15 @@ describe("restoreProtectedTopicLines", () => {
   });
 
   it("does not restore an entry a tombstone marks as user-removed", () => {
-    const { dir, cleanup } = topics([PINNED, DISTILLED_LINE]);
+    const ENFORCED = "- [lesson] Never skip hooks *(enforced)*";
+    const { dir, cleanup } = topics([PINNED, ENFORCED]);
     try {
       const before = snapshotTopicLines(dir);
       writeFileSync(join(dir, "lessons.md"), `# Lessons\n\n${PINNED}\n`, "utf-8");
       // A tombstone says the user removed it on purpose: it stays removed.
-      const report = restoreProtectedTopicLines(dir, before, [DISTILLED], () => true);
+      const report = restoreProtectedTopicLines(dir, before, [], () => true);
       assert.equal(report.restored, 0);
-      assert.ok(!read(dir).includes(DISTILLED_LINE));
+      assert.ok(!read(dir).includes(ENFORCED));
     } finally {
       cleanup();
     }

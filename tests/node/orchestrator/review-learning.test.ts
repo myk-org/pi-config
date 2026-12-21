@@ -5,7 +5,7 @@
  * No network, no model calls: findings come from a scratch sqlite reviews DB
  * (with and without the `comments.title` column) and seeded memory lessons.
  */
-import { afterEach, before, beforeEach, describe, it } from "node:test";
+import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -25,7 +25,7 @@ import {
   lessonFromFinding,
   distillLessons,
   findMemoryLineByDerivedFrom,
-  writeLessonsToMemory,
+  enqueueReviewLessons,
   findingProvenance,
   createReviewLearning,
   loadDistilledReviews,
@@ -41,7 +41,7 @@ import {
 } from "../../../extensions/orchestrator/review-learning.js";
 import { clearAgentsCache } from "../../../extensions/orchestrator/agents.js";
 import { parseRemoteRepo } from "../../../extensions/orchestrator/git-helpers.js";
-import { embedEntry } from "../../../extensions/orchestrator/memory-embeddings.js";
+import { readLearningCandidates } from "../../../extensions/orchestrator/learning-queue.js";
 import { entryHash, loadScores, type ScoredEntry } from "../../../extensions/orchestrator/memory-scoring.js";
 import { readAllTopicEntries } from "../../../extensions/orchestrator/memory-tree.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -503,23 +503,19 @@ describe("distillLessons", () => {
       assert.match(l.text, /~[0-9a-f]{8}$/, "truncated lessons carry a digest suffix");
     }
   });
-  it("successive memory writes of >100-char twins never exact-collide — digest keeps texts distinct", async () => {
+  it("successive enqueues of >100-char twins never exact-collide — digest keeps texts distinct", async () => {
     const base = "A very long finding title that stays identical for well over one hundred characters and then";
     const cwd = makeCwd();
-    const write = async (finding: AddressedFinding) =>
-      writeLessonsToMemory(cwd, distillLessons([finding]), REPO);
-    const first = await write(finding(1, "high", `${base} diverges alpha`));
+    const enqueue = async (f: AddressedFinding) =>
+      enqueueReviewLessons(cwd, distillLessons([f]), REPO, 10);
+    const first = await enqueue(finding(1, "high", `${base} diverges alpha`));
     assert.equal(first.added, 1);
-    const second = await write(finding(2, "high", `${base} diverges beta`));
-    // The digest suffix prevents the EXACT-text collision (the second twin
-    // used to reinforce the first purely because both truncated to the same
-    // 100-char prefix). If the memory system's near-duplicate gate (issue
-    // #915) still judges the twins similar enough to reinforce, that is its
-    // intended recurrence semantics — either way the write completes and is
-    // never lost or rejected.
-    assert.equal(second.added + second.reinforced, 1, "added or near-duplicate reinforced");
+    const second = await enqueue(finding(2, "high", `${base} diverges beta`));
+    assert.equal(second.added, 1, "distinct truncated twins both enqueue without colliding");
     assert.equal(second.rejected, 0);
     assert.equal(second.completed.length, 1, "retry bookkeeping records the completion");
+    assert.equal(readLearningCandidates(cwd).length, 2);
+    assert.equal(readAllTopicEntries(cwd).length, 0, "pure collector never writes directly to topics/*.md");
   });
   it("skips findings whose body yields no title — eligible findings below them still distill", () => {
     const lessons = distillLessons([
@@ -597,17 +593,6 @@ function seedLessonEntry(cwd: string, text: string, derivedFrom?: string, eviden
 const REPO = { owner: "myk-org", repo: "demo" };
 
 // Warm the ONNX embedding pipeline BEFORE any assertion window (issue #1112,
-// same fix as review-learning-modes.test.ts): every lesson write awaits
-// embedEntry, and the FIRST call pays the ~1.6 s in-process pipeline init
-// (128 MB bge-small model) — the write loop is serialized behind it, so under
-// the full node suite's parallel load that init alone outruns any fixed wait
-// this file could pick. Warming once up front moves it out of the measured
-// window; warmed embeds are ~20 ms. When the model is unavailable the warmup
-// fails fast and the embeds inside the write path fail fast too.
-before(async () => {
-  await embedEntry(makeTempDir("review-learning-warmup-"), "pipeline warmup", "lesson");
-});
-
 // This suite may itself run inside a pi subagent — clear the child marker so
 // register() wires its handler (mirrors trail.test.ts).
 const originalChild = process.env.PI_SUBAGENT_CHILD;
@@ -617,53 +602,53 @@ afterEach(() => {
   else process.env.PI_SUBAGENT_CHILD = originalChild;
 });
 
-describe("writeLessonsToMemory", () => {
-  it("skips an existing entry with matching derivedFrom — no evidence inflation on re-fires", async () => {
+describe("enqueueReviewLessons", () => {
+  it("skips an existing topic entry with matching derivedFrom — no duplicate queueing on re-fires", async () => {
     const cwd = makeCwd();
     const provenance = findingProvenance(101, REPO);
     seedLessonEntry(cwd, "existing lesson text", provenance);
-    const result = await writeLessonsToMemory(cwd, [{ findingIds: [101], text: "freshly distilled wording" }], REPO);
+    const result = await enqueueReviewLessons(cwd, [{ findingIds: [101], text: "freshly distilled wording" }], REPO, 10);
     assert.equal(result.skipped, 1);
     assert.equal(result.added, 0);
     assert.equal(result.reinforced, 0);
-    // no new topic line, evidence NOT bumped (re-fire is not a recurrence)
-    const entries = readAllTopicEntries(cwd).filter((e) => e.category === "lesson");
-    assert.equal(entries.length, 1);
-    assert.equal(entries[0]!.text, "existing lesson text");
+    assert.equal(readLearningCandidates(cwd).length, 0);
     const hash = entryHash("- [lesson] existing lesson text");
     assert.equal(loadScores(cwd).entries[hash]!.evidenceCount, 1);
   });
-  it("adds a new lesson with provenance and informs", async () => {
+  it("enqueues a new lesson into learning-candidates.jsonl with provenance without touching topics/*.md", async () => {
     const cwd = makeCwd();
-    const result = await writeLessonsToMemory(cwd, [{ findingIds: [202], text: "new distilled lesson" }], REPO);
+    const result = await enqueueReviewLessons(cwd, [{ findingIds: [202], text: "new distilled lesson" }], REPO, 12);
     assert.equal(result.added, 1);
-    const entries = readAllTopicEntries(cwd).filter((e) => e.category === "lesson");
-    assert.equal(entries.length, 1);
-    assert.equal(entries[0]!.text, "new distilled lesson");
-    const hash = entryHash("- [lesson] new distilled lesson");
-    const scored = loadScores(cwd).entries[hash]!;
-    assert.ok(scored, "score entry exists");
-    assert.equal(scored.derivedFrom, findingProvenance(202, REPO));
-    assert.deepEqual(scored.informs, ["review-learning"]);
+    assert.equal(readAllTopicEntries(cwd).length, 0, "pure collector never mutates topics/*.md directly");
+    const queued = readLearningCandidates(cwd);
+    assert.equal(queued.length, 1);
+    assert.equal(queued[0]!.source, "review-learning");
+    assert.equal(queued[0]!.pr, "myk-org/demo#12");
+    assert.equal(queued[0]!.category, "lesson");
+    assert.equal(queued[0]!.text, "new distilled lesson");
+    assert.equal(queued[0]!.derivedFrom, findingProvenance(202, REPO));
+    assert.equal(queued[0]!.evidenceCount, 1);
   });
-  it("a NEW finding with the same lesson text is a real recurrence — reinforced via duplicate detection", async () => {
+  it("a NEW finding with the same lesson text enqueues with its own provenance for Dream consolidation", async () => {
     const cwd = makeCwd();
-    const first = await writeLessonsToMemory(cwd, [{ findingIds: [301], text: "same issue keeps recurring" }], REPO);
+    const first = await enqueueReviewLessons(cwd, [{ findingIds: [301], text: "same issue keeps recurring" }], REPO, 10);
     assert.equal(first.added, 1);
+    // Same finding id re-fired → duplicate, skipped
+    const refire = await enqueueReviewLessons(cwd, [{ findingIds: [301], text: "same issue keeps recurring" }], REPO, 10);
+    assert.equal(refire.skipped, 1);
+    assert.equal(refire.added, 0);
     // finding 302 = the same issue re-raised in a NEW review (different id, same text)
-    const second = await writeLessonsToMemory(cwd, [{ findingIds: [302], text: "same issue keeps recurring" }], REPO);
-    assert.equal(second.reinforced, 1);
-    assert.equal(second.added, 0);
-    assert.equal(readAllTopicEntries(cwd).filter((e) => e.category === "lesson").length, 1, "still one topic line");
-    const hash = entryHash("- [lesson] same issue keeps recurring");
-    assert.equal(loadScores(cwd).entries[hash]!.evidenceCount, 2, "recurrence bumps evidence");
+    const second = await enqueueReviewLessons(cwd, [{ findingIds: [302], text: "same issue keeps recurring" }], REPO, 11);
+    assert.equal(second.added, 1);
+    assert.equal(readLearningCandidates(cwd).length, 2);
+    assert.equal(readAllTopicEntries(cwd).length, 0);
   });
-  it("caps writes at 5 per fire", async () => {
+  it("caps enqueues at 5 per fire", async () => {
     const cwd = makeCwd();
     const lessons = [1, 2, 3, 4, 5, 6, 7].map((id) => ({ findingIds: [id], text: `lesson ${id}` }));
-    const result = await writeLessonsToMemory(cwd, lessons, REPO);
+    const result = await enqueueReviewLessons(cwd, lessons, REPO, 15);
     assert.equal(result.added + result.reinforced + result.rejected + result.skipped, 5);
-    assert.equal(readAllTopicEntries(cwd).filter((e) => e.category === "lesson").length, 5);
+    assert.equal(readLearningCandidates(cwd).length, 5);
   });
   it("findMemoryLineByDerivedFrom returns null when absent", () => {
     const cwd = makeCwd();
@@ -760,7 +745,8 @@ async function waitForDistilledLessons(
   }
 }
 
-const lessonsIn = (cwd: string) => readAllTopicEntries(cwd).filter((e) => e.category === "lesson");
+const lessonsIn = (cwd: string) =>
+  readLearningCandidates(cwd).filter((e) => e.source === "review-learning" && e.category === "lesson");
 
 describe("review-learning hook", () => {
   it("distills on a non-error bash tool_result for reviews address", async () => {
@@ -992,18 +978,16 @@ describe("review-learning hook", () => {
       "revisit of PR 12 stays a no-op — no other PR distilled",
     );
   });
-  it("re-firing for the same review is a no-op — no duplicate lessons, no evidence inflation", async () => {
+  it("re-firing for the same review is a no-op — no duplicate queued candidates", async () => {
     const cwd = cwdWithDb();
     const { pi, handlers } = mockPi();
     createReviewLearning({ repoInfo: () => REPO }).register(pi as any);
     fireToolResult(handlers, { toolName: "bash", input: { command: "myk-pi-tools reviews address --set addressed" }, isError: false }, { cwd });
-    assert.ok(await waitFor(() => lessonsIn(cwd).length > 0), "first fire writes");
-    const hash = entryHash("- [lesson] src/api.py: Older PR-10 review finding");
-    const evidenceAfterFirst = loadScores(cwd).entries[hash]!.evidenceCount;
+    assert.ok(await waitFor(() => lessonsIn(cwd).length > 0), "first fire queues");
     fireToolResult(handlers, { toolName: "bash", input: { command: "myk-pi-tools reviews address --set addressed" }, isError: false }, { cwd });
     await new Promise((resolve) => setTimeout(resolve, 200));
     assert.equal(lessonsIn(cwd).length, 1, "no duplicates");
-    assert.equal(loadScores(cwd).entries[hash]!.evidenceCount, evidenceAfterFirst, "no evidence inflation");
+    assert.equal(readAllTopicEntries(cwd).length, 0, "never writes directly to topics/*.md");
   });
   it("rejected lesson writes retry ONLY the unwritten lessons — no evidence inflation", async () => {
     // one review (PR 7) with two distinct findings → two lessons
@@ -1094,6 +1078,7 @@ describe("review-learning hook", () => {
     fs.writeFileSync(path.join(cwd, ".pi", "pi-config-settings.json"), JSON.stringify({ review_learning: false }));
     const { distill } = createReviewLearning({ repoInfo: () => REPO });
     await distill(cwd);
+    assert.equal(lessonsIn(cwd).length, 0);
     assert.equal(readAllTopicEntries(cwd).length, 0);
   });
   it("distills when the setting is enabled (default)", async () => {
@@ -1103,6 +1088,7 @@ describe("review-learning hook", () => {
     const lessons = lessonsIn(cwd);
     assert.equal(lessons.length, 1);
     assert.equal(lessons[0]!.text, "src/api.py: Older PR-10 review finding");
+    assert.equal(readAllTopicEntries(cwd).length, 0, "pure collector never writes directly to topics/*.md");
   });
   it("ignores error results, other tools, and non-address commands", async () => {
     const cwd = cwdWithDb();
@@ -1112,6 +1098,7 @@ describe("review-learning hook", () => {
     fireToolResult(handlers, { toolName: "read", input: { path: "x" }, isError: false }, { cwd });
     fireToolResult(handlers, { toolName: "bash", input: { command: "myk-pi-tools reviews store x.json" }, isError: false }, { cwd });
     await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(lessonsIn(cwd).length, 0);
     assert.equal(readAllTopicEntries(cwd).length, 0);
   });
   it("registers nothing in subagent children", () => {

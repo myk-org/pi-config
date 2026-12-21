@@ -3,7 +3,7 @@
 Python port of the TS extractFindingTitle — the two must stay in sync.
 """
 
-from myk_pi_tools.reviews.title_extraction import extract_finding_title
+from myk_pi_tools.reviews.title_extraction import extract_finding_title, is_review_chatter
 
 
 def test_unburies_title_from_real_qodo_body() -> None:
@@ -58,3 +58,35 @@ def test_scans_only_first_500_chars() -> None:
     badges = "\n".join(f'<img src="https://shields.io/badge/{i}">' for i in range(30))
     body = badges + "\nA perfectly good title line right here"
     assert extract_finding_title(body) is None
+
+
+def test_filters_conversational_review_chatter() -> None:
+    chatter_bodies = [
+        "Thanks for the update. The change addresses finding 1 cleanly.",
+        "Thank you for addressing the previous review comments!",
+        "Finding 1 is addressed and verified in the latest commit.",
+        "Findings 1 and 2 are addressed in commit abc1234.",
+        "The reported changes address the retry bug cleanly.",
+        "The changes address finding 2, thanks!",
+        "The extraction improves testability, but it does not fully address either active finding:\n\n1. Details",
+        "This update only partially addressed the locking race.",
+        "The helper refactor still needs direct tests before merge.",
+        "Looks good to me after the latest commit.",
+        "No remaining findings in this revision.",
+        "src/api.py: Thanks for the update. The change addresses finding 1.",
+    ]
+    for body in chatter_bodies:
+        assert is_review_chatter(body) is True, f"expected chatter: {body!r}"
+        assert extract_finding_title(body) is None, f"expected None title for chatter: {body!r}"
+
+
+def test_preserves_actionable_technical_findings() -> None:
+    valid_bodies = [
+        "Missing strip_sensitive_from_response on the endpoint",
+        "Older PR-10 review finding",
+        "Cache never invalidates on key rotation",
+        "Add direct tests for the empty-payload parser branch",
+    ]
+    for body in valid_bodies:
+        assert is_review_chatter(body) is False, f"unexpected chatter match: {body!r}"
+        assert extract_finding_title(body) == body

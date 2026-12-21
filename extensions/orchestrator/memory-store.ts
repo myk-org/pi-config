@@ -82,7 +82,6 @@ import {
   findTopicLine,
   canonicalTopicLine,
   canonicalizeTopicLine,
-  extractTopicLineText,
   invalidateTopicFileCache,
 } from "./memory-tree.js";
 import {
@@ -2038,16 +2037,13 @@ export function applyEntryProvenance(
 
 /**
  * Entries memory maintenance must never delete, whatever the prompt says:
- * pinned/enforced entries and lessons distilled from reviews (issue #1010).
+ * strictly `*(pinned)*` and `*(enforced)*` entries (issue #1974).
+ * Unpinned/unenforced review-learning entries remain consolidatable/prunable by
+ * Dream so it can merge duplicates, drop chatter, and stay under <20 entries/topic.
  */
-export function isProtectedTopicLine(line: string, reviewLessons: readonly string[]): boolean {
+export function isProtectedTopicLine(line: string, _reviewLessons: readonly string[] = []): boolean {
   if (!line.startsWith("- [")) return false;
-  if (line.includes("*(pinned)*") || line.includes("*(enforced)*")) return true;
-  const text = extractTopicLineText(line);
-  return reviewLessons.some((lesson) => {
-    const candidate = lesson.trim();
-    return candidate.length > 0 && text === candidate;
-  });
+  return line.includes("*(pinned)*") || line.includes("*(enforced)*");
 }
 
 /** Snapshot every canonical memory topic file's lines so dream deletions can be audited. */
@@ -2064,14 +2060,15 @@ export function snapshotTopicLines(topicsDir: string): Record<string, string[]> 
 }
 
 /**
- * Restore protected entries a dream removed at their original index and recreate
- * any topic file the dream deleted outright. Never trims over-cap topics; reports
- * them so callers can log/handle them. Never throws.
+ * Restore strictly protected (`*(pinned)*` / `*(enforced)*`) entries a dream
+ * removed at their original index and recreate any topic file the dream deleted
+ * outright. Never trims over-cap topics; reports them so callers can log/handle
+ * them. Never throws.
  */
 export function restoreProtectedTopicLines(
   topicsDir: string,
   before: Record<string, string[]>,
-  reviewLessons: readonly string[],
+  reviewLessons: readonly string[] = [],
   removedByUser: (line: string) => boolean = () => false,
 ): TopicRestoreReport {
   const report: TopicRestoreReport = { restored: 0, failed: 0, overCapTopics: [] };
