@@ -50,6 +50,7 @@ export function SidePanel({ session, activeTab, onTabChange, onClose, send, onMe
   // render would restart their fetch effects on every session_updated re-render.
   const [toast, setToast] = useState<{ msg: string; level: string } | null>(null);
   const [machinesOpen, setMachinesOpen] = useState(false);
+  const [machinesFocusSignal, setMachinesFocusSignal] = useState(0);
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(null), 4000);
@@ -177,7 +178,10 @@ export function SidePanel({ session, activeTab, onTabChange, onClose, send, onMe
             onMessage={onMessage}
             notify={notify}
             cwd={session.cwd}
-            onOpenRemoteMachines={() => setMachinesOpen(true)}
+            onOpenRemoteMachines={() => {
+              setMachinesOpen(true);
+              setMachinesFocusSignal((n) => n + 1);
+            }}
           />
         )}
       </div>
@@ -188,6 +192,7 @@ export function SidePanel({ session, activeTab, onTabChange, onClose, send, onMe
         activeRexBlock={session.rexBlock ?? null}
         open={machinesOpen}
         onOpenChange={setMachinesOpen}
+        focusSignal={machinesFocusSignal}
       />
       {toast && (
         <div className={cn(

@@ -19,6 +19,8 @@ export type WsHubSessionStatus = "idle" | "working" | "waiting_for_input";
 
 export const WS_HUB_DOMAINS: readonly WsHubDomain[] = ["session", "runtime", "task", "coms", "diff", "confirm", "machines"] as const;
 export const WS_HUB_MACHINES_SYNC_REX_METHOD = "machines.sync_rex" as const;
+export const WS_HUB_MACHINES_UPDATE_METHOD = "machines.update" as const;
+export const WS_HUB_MACHINES_CHANGED_EVENT = "machines.changed" as const;
 export const WS_HUB_MACHINES_REX_STATUS_UPDATED_EVENT = "machines.rex_status_updated" as const;
 
 export interface WsHubMachinesSyncRexParams {

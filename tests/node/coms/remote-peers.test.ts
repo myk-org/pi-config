@@ -13,8 +13,10 @@ import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import {
   openComsMachinesOverlay,
   promptAddMachine,
+  promptEditMachine,
   type ComsMachinesOverlayDeps,
   type RemoteMachineView,
+  type UpdateRemoteMachineInput,
 } from "../../../extensions/coms/coms-machines-ui.js";
 import {
   checkRemoteMachinePeerLimit,
@@ -924,6 +926,95 @@ describe("openComsMachinesOverlay single-key x removal", () => {
     assert.equal(inputPrompts.length, 1);
     assert.match(inputPrompts[0], /Remove remote machine "gpu-box"/);
     assert.deepEqual(removedAliases, ["gpu-box"]);
+  });
+
+  it("promptEditMachine keeps current values on empty Enter and applies modified fields including identityFile clear", async () => {
+    const existing: RemoteMachineView = {
+      ...sampleMachine,
+      identityFile: "/home/me/.ssh/id_ed25519",
+    };
+
+    // 1. All Enter (empty strings) preserves current values without nextAlias or identityFile change
+    const keepAnswers = ["", "", "", "", "", ""];
+    let keepIdx = 0;
+    const keepRes = await promptEditMachine(
+      fakeCommandCtx({ input: async () => keepAnswers[keepIdx++] }),
+      existing,
+    );
+    assert.deepEqual(keepRes, {
+      alias: "gpu-box",
+      host: "10.0.0.42",
+      port: 2222,
+      user: "worker",
+      maxPeers: 4,
+    });
+
+    // 2. Modify alias, host, port, user, maxPeers, and clear identityFile with "-"
+    const editAnswers = ["gpu-box-2", "10.0.0.99", "2200", "ops", "10", "-"];
+    let editIdx = 0;
+    const editRes = await promptEditMachine(
+      fakeCommandCtx({ input: async () => editAnswers[editIdx++] }),
+      existing,
+    );
+    assert.deepEqual(editRes, {
+      alias: "gpu-box",
+      nextAlias: "gpu-box-2",
+      host: "10.0.0.99",
+      port: 2200,
+      user: "ops",
+      maxPeers: 10,
+      identityFile: "",
+    });
+  });
+
+  it("opens edit prompts on single 'm' keypress and calls updateMachine", async () => {
+    const updatedInputs: UpdateRemoteMachineInput[] = [];
+    const answers = ["", "", "", "", "8", ""];
+    let ansIdx = 0;
+    let openCount = 0;
+    let closedAfterKeys = -1;
+
+    const custom = (<T,>(factory: FakeCustomFactory<T>) => {
+      openCount += 1;
+      if (openCount === 1) {
+        return fakeCustom(factory, ["m"], {
+          onClose: (delivered) => {
+            closedAfterKeys = delivered;
+          },
+        });
+      }
+      return Promise.resolve(null as never);
+    }) satisfies ExtensionUIContext["custom"];
+
+    await withInteractiveEnv(() =>
+      openComsMachinesOverlay(
+        fakeCommandCtx({
+          custom,
+          input: async () => answers[ansIdx++],
+          notify: () => {},
+        }),
+        makeDeps({
+          updateMachine: async (input) => {
+            updatedInputs.push(input);
+            return {
+              ok: true,
+              machine: { ...sampleMachine, maxPeers: input.maxPeers ?? sampleMachine.maxPeers },
+              sync: { attempted: false, ok: true },
+            };
+          },
+        }),
+      ),
+    );
+
+    assert.equal(closedAfterKeys, 1);
+    assert.equal(updatedInputs.length, 1);
+    assert.deepEqual(updatedInputs[0], {
+      alias: "gpu-box",
+      host: "10.0.0.42",
+      port: 2222,
+      user: "worker",
+      maxPeers: 8,
+    });
   });
 });
 

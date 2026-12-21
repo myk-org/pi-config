@@ -499,7 +499,7 @@ export default function (pi: ExtensionAPI) {
     process.env.PI_SUBAGENT_CHILD !== "1"
       ? createSubagentConfirmBridgeServer(pi, { bridgedUi, getLiveCtx: getLiveSessionCtx })
       : undefined;
-  const { spawnAsyncAgent, killAsyncAgent, getAsyncJobs } = registerAsyncAgents(pi, sessionTerminalNotify, {
+  const { spawnAsyncAgent, killAsyncAgent, getAsyncJobs, getPendingAsyncJobs } = registerAsyncAgents(pi, sessionTerminalNotify, {
     confirmBridge: subagentConfirmBridge,
   });
   registerSubagentTool(pi, spawnAsyncAgent, killAsyncAgent, {
@@ -544,7 +544,10 @@ export default function (pi: ExtensionAPI) {
       unregisterWorkload = null;
     }
     workloadSessionKey = nextKey;
-    unregisterWorkload = publishWorkloadSources({ agents: getAsyncJobs, crons: getCronTasks }, workloadSessionKey);
+    unregisterWorkload = publishWorkloadSources(
+      { agents: getAsyncJobs, crons: getCronTasks, pendingAsyncAgents: getPendingAsyncJobs },
+      workloadSessionKey,
+    );
   };
   publishOwnWorkload();
   let onAllWidgetsShortcut: ((ctx: any) => void) | undefined;

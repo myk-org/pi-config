@@ -5,7 +5,7 @@
  * - Constant-time SHA-256 bearer-token authentication + optional source-IP verification
  * - Read-only `GET /api/machines` (redacting `tokenHash` always and `identityFile` for remote callers)
  * - Hub RPCs: `machines.list`, `machines.probe`, and trusted-caller-gated `machines.add`,
- *   `machines.remove`, `machines.rotate_token`
+ *   `machines.update`, `machines.remove`, `machines.rotate_token`
  *
  * Zero `@earendil-works/*` or `typebox` runtime imports.
  */
@@ -24,6 +24,7 @@ import {
 import {
   authorizeWsHubSettingsMutation,
   buildSettingsRpcSessionBinding,
+  buildSettingsRpcTargetBinding,
   mutateSetting,
   type SettingsMutationProof,
 } from "../../extensions/orchestrator/settings-authority.ts";
@@ -83,6 +84,7 @@ import {
   type SyncRemoteRexOptions,
 } from "../../extensions/shared/rex-remote.ts";
 import {
+  WS_HUB_MACHINES_CHANGED_EVENT,
   WS_HUB_MACHINES_REX_STATUS_UPDATED_EVENT,
   type WsHubRpcRequestMessage,
 } from "../../extensions/shared/ws-hub-protocol.ts";
@@ -139,6 +141,8 @@ export interface MachinesHandlerOptions {
   lookupHostIps?: (host: string) => Promise<string[]>;
   /** Optional feature-gate override (tests). Defaults to `remote_machines_enabled` setting. */
   isEnabled?: () => boolean;
+  /** Authoritative per-machine active supervised peer counts from `comsHandler.getActivePeersByMachine()` (#1985). */
+  getActivePeersByMachine?: () => Readonly<Record<string, number>>;
   /** Authoritative hub pool-capacity snapshot from `comsHandler.getPoolCapacity()` (#1970). */
   getPoolCapacity?: () => PeerPoolCapacityBreakdown;
   /** Optional injectable Rex runner/env deps (tests). */
@@ -151,6 +155,8 @@ export interface MachinesHandlerOptions {
   removeRexHostFn?: (alias: string) => Promise<void>;
   /** Optional override for `resolveTargetPeerImageAsync` when probing Podman machines via Rex (tests). */
   resolveTargetPeerImage?: typeof resolveTargetPeerImageAsync;
+  /** Bounded deadline (ms) for auto-resyncing remote Rex config inside `machines.update` (default 18_000). */
+  updateSyncTimeoutMs?: number;
 }
 
 export interface MachinesDomainHandler extends WsHubDomainHandler {
@@ -420,6 +426,27 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       });
     }
   };
+  let rexHostRegistryQueue: Promise<void> = Promise.resolve();
+  const reconcileRexHostUpdateBestEffort = (update: {
+    previousAlias: string;
+    nextAlias: string;
+  }): Promise<void> => {
+    const task = rexHostRegistryQueue.then(async () => {
+      const latestMachines = loadMachines();
+      const latestTarget = latestMachines.find((m) => m.alias === update.nextAlias);
+      if (latestTarget) {
+        await syncRexHostBestEffort(latestTarget);
+      }
+      if (
+        update.previousAlias !== update.nextAlias &&
+        !latestMachines.some((m) => m.alias === update.previousAlias)
+      ) {
+        await removeRexHostBestEffort(update.previousAlias);
+      }
+    });
+    rexHostRegistryQueue = task.catch(() => {});
+    return task;
+  };
   const loadHubTokenFn =
     opts.loadHubToken ??
     (() => {
@@ -630,13 +657,51 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
 
   function countActivePeersByMachine(): Map<string, number> {
     const counts = new Map<string, number>();
+    if (opts.getActivePeersByMachine) {
+      const byMachine = opts.getActivePeersByMachine() ?? {};
+      for (const [rawAlias, rawCount] of Object.entries(byMachine)) {
+        const alias = rawAlias.trim();
+        if (!alias || alias.toLowerCase() === "local") continue;
+        if (typeof rawCount === "number" && Number.isFinite(rawCount) && rawCount > 0) {
+          counts.set(alias, Math.floor(rawCount));
+        }
+      }
+      return counts;
+    }
+    if (opts.getPoolCapacity) {
+      const cap = opts.getPoolCapacity();
+      for (const m of cap?.machines ?? []) {
+        const alias = typeof m.alias === "string" ? m.alias.trim() : "";
+        if (!alias || alias.toLowerCase() === "local") continue;
+        if (typeof m.active === "number" && Number.isFinite(m.active) && m.active > 0) {
+          counts.set(alias, Math.floor(m.active));
+        }
+      }
+      return counts;
+    }
     const sessions = opts.sessionsHandler?.getSessions({ remoteCaller: false }) ?? [];
     for (const session of sessions) {
-      if (session.remote === true && session.machine) {
+      if (
+        session.remote === true &&
+        session.machine &&
+        session.supervised === true &&
+        session.subagentChild !== true
+      ) {
         counts.set(session.machine, (counts.get(session.machine) ?? 0) + 1);
       }
     }
     return counts;
+  }
+
+  /**
+   * Authoritative active count for a remote machine combining live remote sessions
+   * AND hub pool-capacity active count (supervised peers + reserved spawn slots) without double-counting.
+   */
+  function countActivePeersOrSlotsForMachine(alias: string): number {
+    const sessionCount = countActivePeersByMachine().get(alias) ?? 0;
+    const poolMachine = opts.getPoolCapacity?.().machines?.find((m) => m.alias === alias);
+    const poolActive = poolMachine?.active ?? 0;
+    return Math.max(sessionCount, poolActive);
   }
 
   function getActiveSupervisedPeerNamesByMachine(alias: string): string[] {
@@ -644,7 +709,12 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     const seen = new Set<string>();
     const sessions = opts.sessionsHandler?.getSessions({ remoteCaller: false }) ?? [];
     for (const session of sessions) {
-      if (session.remote === true && session.machine === alias && session.supervised === true) {
+      if (
+        session.remote === true &&
+        session.machine === alias &&
+        session.supervised === true &&
+        session.subagentChild !== true
+      ) {
         const name = (session.cname || session.sessionId).trim();
         if (name && !seen.has(name)) {
           seen.add(name);
@@ -963,12 +1033,16 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     ctx: WsHubRpcContext,
     action: string,
     proofToken: unknown,
+    authOpts?: { allowPidashBrowser?: boolean; clientBinding?: string },
   ): SettingsMutationProof {
+    const allowBrowser = authOpts?.allowPidashBrowser === true;
+    const binding =
+      allowBrowser && ctx.callerRole === "client"
+        ? (authOpts?.clientBinding ?? "")
+        : buildSettingsRpcSessionBinding(ctx.callerSessionId ?? "");
     const auth = authorizeWsHubSettingsMutation(ctx, action, proofToken, {
-      binding: buildSettingsRpcSessionBinding(ctx.callerSessionId ?? ""),
-      // Only registered local interactive TUI `/ws/peer` sessions (/coms-machines) may mutate remote_machines.
-      // `/ws/client` sockets are unconditionally forbidden even with a valid HMAC token.
-      allowedChannels: ["interactive_tui"],
+      binding,
+      allowedChannels: allowBrowser ? ["interactive_tui", "pidash_browser_ui"] : ["interactive_tui"],
       isCallerSessionRestricted: (sid) => {
         const callerSession = opts.sessionsHandler?.getSession(sid, { remoteCaller: false });
         return (
@@ -1464,6 +1538,185 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
             plaintextToken,
             ...(!isRemote ? { hubToken } : {}),
             provisioning,
+          };
+        }
+
+        case "update":
+        case "machines.update": {
+          assertMachinesEnabled("machines.update");
+          const rawAliasForBinding = typeof p.alias === "string" ? p.alias.trim() : "";
+          const authProof = assertAuthorizedSettingsMutation(ctx, "machines.update", p._settingsAuth, {
+            allowPidashBrowser: true,
+            clientBinding: rawAliasForBinding
+              ? buildSettingsRpcTargetBinding("machines", "global", rawAliasForBinding)
+              : "",
+          });
+          const aliasCheck = validateRemoteMachineAlias(p.alias);
+          if (!aliasCheck.ok) {
+            throw makeRpcError("invalid_request", aliasCheck.error);
+          }
+          const current = loadMachines();
+          const idx = current.findIndex((m) => m.alias === aliasCheck.value);
+          if (idx === -1) {
+            throw makeRpcError("not_found", `Remote machine "${aliasCheck.value}" not found`);
+          }
+          const existing = current[idx]!;
+          const normalized = normalizeRemoteMachineEntry({
+            alias: p.nextAlias !== undefined ? p.nextAlias : existing.alias,
+            host: p.host !== undefined ? p.host : existing.host,
+            port: p.port !== undefined ? p.port : existing.port,
+            user: p.user !== undefined ? p.user : existing.user,
+            identityFile: p.identityFile !== undefined ? p.identityFile : existing.identityFile,
+            backend: p.backend !== undefined ? p.backend : existing.backend,
+            maxPeers: p.maxPeers !== undefined ? p.maxPeers : existing.maxPeers,
+            enabled: p.enabled !== undefined ? p.enabled : existing.enabled,
+            tokenHash: existing.tokenHash,
+            verifySourceIp: p.verifySourceIp !== undefined ? p.verifySourceIp : existing.verifySourceIp,
+            createdAt: existing.createdAt,
+          });
+          if (!normalized.ok) {
+            throw makeRpcError("invalid_request", normalized.error);
+          }
+          const renamed = normalized.value.alias !== existing.alias;
+          const connectionChanged =
+            normalized.value.host !== existing.host ||
+            normalized.value.port !== existing.port ||
+            normalized.value.user !== existing.user ||
+            (normalized.value.identityFile ?? "") !== (existing.identityFile ?? "");
+
+          if (renamed && current.some((m, i) => i !== idx && m.alias === normalized.value.alias)) {
+            throw makeRpcError("conflict", `Remote machine "${normalized.value.alias}" already exists`);
+          }
+          if (renamed || connectionChanged) {
+            const activeCount = countActivePeersOrSlotsForMachine(existing.alias);
+            if (activeCount > 0) {
+              const reason = renamed
+                ? `rename remote machine "${existing.alias}" to "${normalized.value.alias}"`
+                : `change connection details for remote machine "${existing.alias}"`;
+              throw makeRpcError(
+                "conflict",
+                `Cannot ${reason} while ${activeCount} active peer(s) or reserved spawn slot(s) are using it. Stop active peers on "${existing.alias}" first.`,
+              );
+            }
+          }
+          const next = [...current];
+          next[idx] = normalized.value;
+          const saved = saveMachines(next, authProof);
+          if (!saved.ok) {
+            throw makeRpcError("persist_failed", saved.error);
+          }
+          if (renamed || connectionChanged) {
+            await reconcileRexHostUpdateBestEffort({
+              previousAlias: existing.alias,
+              nextAlias: normalized.value.alias,
+            });
+          }
+
+          if (connectionChanged) {
+            rexStatusByAlias.delete(existing.alias);
+            if (renamed) rexStatusByAlias.delete(normalized.value.alias);
+          } else if (renamed) {
+            const prevRex = rexStatusByAlias.get(existing.alias);
+            rexStatusByAlias.delete(existing.alias);
+            if (prevRex) rexStatusByAlias.set(normalized.value.alias, prevRex);
+          }
+
+          const disabledNow = existing.enabled && !normalized.value.enabled;
+          const sourcePolicyTightened =
+            (normalized.value.verifySourceIp === true && existing.verifySourceIp !== true) ||
+            normalized.value.host !== existing.host;
+          const shouldDisconnect = disabledNow || sourcePolicyTightened;
+          const disconnectReason = disabledNow
+            ? "Remote machine disabled"
+            : "Remote machine source-IP policy updated";
+          const revokedTokens = shouldDisconnect
+            ? (opts.revokeTokensByMachine?.(existing.alias) ?? 0)
+            : 0;
+          const disconnectedPeers = shouldDisconnect
+            ? (opts.disconnectPeersByMachine?.(existing.alias, disconnectReason) ?? 0)
+            : 0;
+
+          const poolCapacity = buildPoolCapacityPayload(isEnabledFn());
+          ctx.broadcastEvent({
+            domain: "machines",
+            event: WS_HUB_MACHINES_CHANGED_EVENT,
+            payload: {
+              action: "update",
+              alias: existing.alias,
+              nextAlias: normalized.value.alias,
+              machine: redactRemoteMachine(normalized.value, { remoteCaller: false }),
+              poolCapacity,
+            },
+            filterForClient: (meta) => (meta.remoteCaller || meta.isLoopback === false ? "drop" : "full"),
+          });
+
+          let sync:
+            | { attempted: false; ok: true }
+            | { attempted: true; ok: true; remoteSettingsPath: string; hubWsUrl: string }
+            | { attempted: true; ok: false; error: string } = { attempted: false, ok: true };
+          if (connectionChanged) {
+            const hubToken = ensureHubTokenFn();
+            const syncTimeoutMs =
+              typeof opts.updateSyncTimeoutMs === "number" && opts.updateSyncTimeoutMs > 0
+                ? opts.updateSyncTimeoutMs
+                : 18_000;
+            let syncTimer: ReturnType<typeof setTimeout> | null = null;
+            const provisioning = await Promise.race([
+              provisionMachineWithHubConfig(normalized.value, hubToken).catch(
+                (err: unknown): ProvisionRemoteHubConfigResult => ({
+                  ok: false,
+                  error: err instanceof Error ? err.message : String(err),
+                }),
+              ),
+              new Promise<ProvisionRemoteHubConfigResult>((resolve) => {
+                syncTimer = setTimeout(() => {
+                  resolve({
+                    ok: false,
+                    error: `Remote Rex config re-sync timed out after ${Math.round(syncTimeoutMs / 1000) || 1}s (changes were saved; run Sync to retry).`,
+                  });
+                }, syncTimeoutMs);
+                if (typeof syncTimer.unref === "function") syncTimer.unref();
+              }),
+            ]).finally(() => {
+              if (syncTimer) clearTimeout(syncTimer);
+            });
+            sync = provisioning.ok
+              ? {
+                  attempted: true,
+                  ok: true,
+                  remoteSettingsPath: provisioning.remoteSettingsPath,
+                  hubWsUrl: provisioning.hubWsUrl,
+                }
+              : {
+                  attempted: true,
+                  ok: false,
+                  error: provisioning.error,
+                };
+          }
+
+          const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
+          log.info("remote_machine_updated", {
+            alias: existing.alias,
+            nextAlias: normalized.value.alias,
+            host: normalized.value.host,
+            port: normalized.value.port,
+            user: normalized.value.user,
+            maxPeers: normalized.value.maxPeers,
+            enabled: normalized.value.enabled,
+            connectionChanged,
+            syncAttempted: sync.attempted,
+            syncOk: sync.ok,
+            revokedTokens,
+            disconnectedPeers,
+          });
+          return {
+            ok: true,
+            alias: existing.alias,
+            machine: redactRemoteMachine(normalized.value, { remoteCaller: isRemote }),
+            poolCapacity,
+            revokedTokens,
+            disconnectedPeers,
+            sync,
           };
         }
 

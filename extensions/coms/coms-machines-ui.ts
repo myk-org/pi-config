@@ -20,6 +20,7 @@ import { createLogger } from "../shared/logger.js";
 import {
   DEFAULT_REMOTE_MAX_PEERS,
   DEFAULT_SSH_PORT,
+  MAX_REMOTE_MAX_PEERS,
   validateRemoteMachineAlias,
   type PeerPoolCapacityBreakdown,
   type ProvisionRemoteHubConfigResult,
@@ -52,6 +53,33 @@ export interface AddRemoteMachineInput {
   maxPeers: number;
   identityFile?: string;
 }
+
+export interface UpdateRemoteMachineInput {
+  alias: string;
+  nextAlias?: string;
+  host?: string;
+  port?: number;
+  user?: string;
+  maxPeers?: number;
+  identityFile?: string;
+  enabled?: boolean;
+}
+
+export type UpdateMachineSyncResult =
+  | { attempted: false; ok: true }
+  | { attempted: true; ok: true; remoteSettingsPath: string; hubWsUrl: string }
+  | { attempted: true; ok: false; error: string };
+
+export type UpdateMachineOutcome =
+  | {
+      ok: true;
+      machine: RedactedRemoteMachineRecord;
+      poolCapacity?: PeerPoolCapacityBreakdown;
+      revokedTokens?: number;
+      disconnectedPeers?: number;
+      sync?: UpdateMachineSyncResult;
+    }
+  | { ok: false; error: string };
 
 export type AddMachineOutcome =
   | {
@@ -99,6 +127,7 @@ export interface ComsMachinesOverlayDeps {
   listMachines: () => RemoteMachineView[] | Promise<RemoteMachineView[]>;
   getPoolCapacity?: () => PeerPoolCapacityBreakdown | null | Promise<PeerPoolCapacityBreakdown | null>;
   addMachine: (input: AddRemoteMachineInput) => Promise<AddMachineOutcome>;
+  updateMachine?: (input: UpdateRemoteMachineInput) => Promise<UpdateMachineOutcome>;
   syncMachine?: (alias: string) => Promise<SyncMachineOutcome>;
   syncMachineImage?: (alias: string) => Promise<SyncRemotePodmanImageResult>;
   syncRex?: (alias: string, opts?: { forceRestart?: boolean }) => Promise<SyncRemoteRexResult>;
@@ -455,6 +484,79 @@ export async function promptAddMachine(ctx: ExtensionCommandContext): Promise<Ad
   };
 }
 
+export async function promptEditMachine(
+  ctx: ExtensionCommandContext,
+  machine: RemoteMachineView,
+): Promise<UpdateRemoteMachineInput | null> {
+  const rawAlias = await ctx.ui.input(
+    `Edit "${machine.alias}" — alias [current: ${machine.alias}]`,
+    `${machine.alias} (Enter to keep)`,
+  );
+  if (rawAlias === undefined) return null;
+  const candidateAlias = rawAlias.trim() || machine.alias;
+  const aliasCheck = validateRemoteMachineAlias(candidateAlias);
+  if (!aliasCheck.ok) {
+    try { ctx.ui.notify(aliasCheck.error, "error"); } catch {}
+    return null;
+  }
+
+  const rawHost = await ctx.ui.input(
+    `Edit "${aliasCheck.value}" — host or IP [current: ${machine.host}]`,
+    `${machine.host} (Enter to keep)`,
+  );
+  if (rawHost === undefined) return null;
+  const host = rawHost.trim() || machine.host;
+
+  const rawPort = await ctx.ui.input(
+    `Edit "${aliasCheck.value}" — SSH port [current: ${machine.port}]`,
+    `${machine.port} (Enter to keep)`,
+  );
+  if (rawPort === undefined) return null;
+  const port = rawPort.trim() ? Number(rawPort.trim()) : machine.port;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    try { ctx.ui.notify("SSH port must be an integer between 1 and 65535.", "error"); } catch {}
+    return null;
+  }
+
+  const rawUser = await ctx.ui.input(
+    `Edit "${aliasCheck.value}" — SSH user [current: ${machine.user}]`,
+    `${machine.user} (Enter to keep)`,
+  );
+  if (rawUser === undefined) return null;
+  const user = rawUser.trim() || machine.user;
+
+  const rawMaxPeers = await ctx.ui.input(
+    `Edit "${aliasCheck.value}" — max peers [current: ${machine.maxPeers}]`,
+    `${machine.maxPeers} (Enter to keep)`,
+  );
+  if (rawMaxPeers === undefined) return null;
+  const maxPeers = rawMaxPeers.trim() ? Number(rawMaxPeers.trim()) : machine.maxPeers;
+  if (!Number.isInteger(maxPeers) || maxPeers < 1 || maxPeers > MAX_REMOTE_MAX_PEERS) {
+    try { ctx.ui.notify(`maxPeers must be an integer between 1 and ${MAX_REMOTE_MAX_PEERS}.`, "error"); } catch {}
+    return null;
+  }
+
+  const currentIdentity = machine.identityFile ?? "";
+  const rawIdentity = await ctx.ui.input(
+    `Edit "${aliasCheck.value}" — SSH identity file [current: ${currentIdentity || "none"}] (Enter to keep, "-" to clear)`,
+    currentIdentity ? `${currentIdentity} (Enter to keep, - to clear)` : "leave blank for ssh-agent / default",
+  );
+  if (rawIdentity === undefined) return null;
+  const trimmedIdentity = rawIdentity.trim();
+  const hasIdentityUpdate = trimmedIdentity !== "";
+  const nextIdentityFile = trimmedIdentity === "-" ? "" : trimmedIdentity;
+
+  return {
+    alias: machine.alias,
+    ...(aliasCheck.value !== machine.alias ? { nextAlias: aliasCheck.value } : {}),
+    host,
+    port,
+    user,
+    maxPeers,
+    ...(hasIdentityUpdate ? { identityFile: nextIdentityFile } : {}),
+  };
+}
+
 export async function openComsMachinesOverlay(
   ctx: ExtensionCommandContext,
   deps: ComsMachinesOverlayDeps,
@@ -478,6 +580,7 @@ export async function openComsMachinesOverlay(
 
   type PendingAction =
     | { kind: "add" }
+    | { kind: "edit"; machine: MachineRow }
     | { kind: "token" }
     | { kind: "sync"; machine: MachineRow }
     | { kind: "sync_image"; machine: MachineRow }
@@ -526,7 +629,7 @@ export async function openComsMachinesOverlay(
           hubToken
             ? `No remote machines configured. Press a to add one (requires rex on both ends) or t to view hub token.`
             : "No remote machines configured. Press a to add one.",
-        footerHints: "↑↓/jk navigate · Enter details · a add · s sync · u sync rex · i sync image · p probe · t token · e enable/disable · r rotate · x remove · Esc close",
+        footerHints: "↑↓/jk navigate · Enter details · a add · m edit · s sync · u sync rex · i sync image · p probe · t token · e enable/disable · r rotate · x remove · Esc close",
         listItems: () => rows,
         rowParts: (row, theme: Theme) => {
           const probe = probeCache.get(row.alias);
@@ -559,6 +662,11 @@ export async function openComsMachinesOverlay(
         onKey: (key, row) => {
           if (matchesOverlayKey(key, "a")) {
             action = { kind: "add" };
+            return "close";
+          }
+          if (matchesOverlayKey(key, "m") && row) {
+            reselectId = row.id;
+            action = { kind: "edit", machine: row };
             return "close";
           }
           if (matchesOverlayKey(key, "t")) {
@@ -654,6 +762,42 @@ export async function openComsMachinesOverlay(
       } else {
         pendingNotice = {
           message: `Added remote machine "${res.machine.alias}" (${res.machine.backend}).`,
+          level: "info",
+        };
+      }
+      continue;
+    }
+
+    if (pending.kind === "edit") {
+      if (!deps.updateMachine) {
+        pendingNotice = { message: "Editing remote machines is unavailable in this environment.", level: "warning" };
+        continue;
+      }
+      const input = await promptEditMachine(ctx, pending.machine);
+      if (!input) continue;
+      const res = await deps.updateMachine(input);
+      if (!res.ok) {
+        log.warn("coms_machines_update_failed", { alias: input.alias, error: res.error });
+        pendingNotice = { message: sanitizePeerText(res.error, 200), level: "error" };
+        continue;
+      }
+      if (res.machine.alias !== pending.machine.alias) {
+        probeCache.delete(pending.machine.alias);
+      }
+      reselectId = res.machine.alias;
+      if (res.sync?.attempted && res.sync.ok) {
+        pendingNotice = {
+          message: `Updated ${res.machine.alias} (${res.machine.user}@${res.machine.host}:${res.machine.port}, maxPeers=${res.machine.maxPeers}) — remote ~/.pi/pi-config-settings.json synced via Rex to ${res.sync.hubWsUrl}.`,
+          level: "info",
+        };
+      } else if (res.sync?.attempted && !res.sync.ok) {
+        pendingNotice = {
+          message: `Updated ${res.machine.alias}, but remote Rex config re-sync failed: ${sanitizePeerText(res.sync.error, 200)} (press s to retry sync).`,
+          level: "warning",
+        };
+      } else {
+        pendingNotice = {
+          message: `Updated remote machine "${res.machine.alias}" (${res.machine.user}@${res.machine.host}:${res.machine.port}, maxPeers=${res.machine.maxPeers}).`,
           level: "info",
         };
       }

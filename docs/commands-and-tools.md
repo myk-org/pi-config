@@ -58,6 +58,20 @@ Full-screen P2P peers overlay with scope switching, stopped-peer revive, local i
 
 See [Inter-Agent Communication](inter-agent-communication.html) for the peer protocol and message semantics.
 
+### /coms-machines
+
+Full-screen overlay for managing the global `remote_machines` pool strictly via Rex (also opened directly from `/pi-config-settings` → **Remote Machines**).
+
+- **Arguments:** none
+- **Keys:** `↑↓`/`jk` navigate, `Enter` inspect machine details & live Rex peer logs, `a` add a Podman machine & auto-provision remote config via Rex, `m` edit the selected machine in place (`alias`, `host`, `port`, `user`, `maxPeers`, optional `identityFile` — preserves existing token & `createdAt`, refreshes pool capacity, and re-syncs remote config on connection changes), `s` sync hub config, `u` sync remote Rex version, `i` sync/build content-hashed Podman peer image, `t` view reusable `pi_ws_hub_token`, `p` probe Rex/Podman/hub connectivity, `e` enable/disable, `r` rotate token & re-sync, `x` remove, `Esc` close
+- **No terminal / browser:** prints the plain-text remote machine inventory and combined pool capacity summary
+
+```text
+/coms-machines
+```
+
+See [Inter-Agent Communication](inter-agent-communication.html) for pool capacity, placement preference, and PiDash parity.
+
 ### /cron
 
 Full-screen overlay for session and persistent project cron tasks.

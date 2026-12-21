@@ -609,10 +609,11 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd, onOpenRemoteMac
                       <div className="font-mono text-foreground break-words">{remoteSummary.text}</div>
                       <div className="flex items-center justify-between flex-wrap gap-1.5 text-[10px] text-muted-foreground">
                         <span>
-                          Manage via{" "}
+                          Manage &amp; edit via{" "}
                           {onOpenRemoteMachines ? (
                             <button
                               type="button"
+                              data-testid="settings-open-remote-machines-btn"
                               className="underline font-medium text-primary hover:text-primary/80 cursor-pointer"
                               onClick={(e) => {
                                 e.stopPropagation();

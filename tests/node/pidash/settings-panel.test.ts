@@ -435,7 +435,7 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     };
   }
 
-  async function mountWithPayload(payload: any) {
+  async function mountWithPayload(payload: any, extraProps: Record<string, unknown> = {}) {
     const { container } = installReactDomShim();
     const sent: Array<{ command: string; extra?: Record<string, unknown> }> = [];
     const notices: Array<{ msg: string; level?: string }> = [];
@@ -452,6 +452,7 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
             return () => { listener = null; };
           },
           notify: (msg: string, level?: string) => notices.push({ msg, level }),
+          ...extraProps,
         }),
       );
     });
@@ -907,32 +908,44 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
   });
 
   it("renders remote_machines as a concise summary with Copy button and panel action (never raw input or [object Object])", async () => {
-    const view = await mountWithPayload({
-      type: "settings-data",
-      scope: "project",
-      keys: [
-        {
-          key: "remote_machines",
-          type: "remote_machines",
-          default: [],
-          stored: undefined,
-          effective: [
-            { alias: "gpu-box", host: "100.64.0.12", port: 22, user: "dev", backend: "podman" },
-            { alias: "arm-node", host: "100.64.0.13", port: 22, user: "dev", backend: "podman" },
-          ],
-          source: "G",
-          globalOnly: true,
-          description: "Remote machine pool",
-          group: "Coms",
-        },
-      ],
-    });
+    let openedMachines = 0;
+    const view = await mountWithPayload(
+      {
+        type: "settings-data",
+        scope: "project",
+        keys: [
+          {
+            key: "remote_machines",
+            type: "remote_machines",
+            default: [],
+            stored: undefined,
+            effective: [
+              { alias: "gpu-box", host: "100.64.0.12", port: 22, user: "dev", backend: "podman" },
+              { alias: "arm-node", host: "100.64.0.13", port: 22, user: "dev", backend: "podman" },
+            ],
+            source: "G",
+            globalOnly: true,
+            description: "Remote machine pool",
+            group: "Coms",
+          },
+        ],
+      },
+      { onOpenRemoteMachines: () => { openedMachines++; } },
+    );
     const summaryEl = elements(view.container, "div").find(
       (el) => el.getAttribute("data-testid") === "remote-machines-setting-remote_machines",
     );
     assert.ok(summaryEl, "remote_machines summary card must render");
     assert.match(summaryEl!.textContent, /2 configured: gpu-box, arm-node/);
     assert.match(summaryEl!.textContent, /\/coms-machines/);
+    const openBtn = elements(summaryEl!, "button").find(
+      (el) => el.getAttribute("data-testid") === "settings-open-remote-machines-btn",
+    );
+    assert.ok(openBtn, "1-click Remote Machines panel button must render");
+    await act(async () => {
+      openBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    assert.equal(openedMachines, 1);
     assert.doesNotMatch(view.container.textContent ?? "", /\[object Object\]/);
     assert.equal(
       elements(view.container, "input").some((el) => el.getAttribute("aria-label") === "remote_machines"),
