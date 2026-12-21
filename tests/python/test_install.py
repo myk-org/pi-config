@@ -7,6 +7,7 @@ import json
 import multiprocessing
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1556,13 +1557,14 @@ def test_workflow_cli_tools_are_optional_and_platform_gated(monkeypatch: pytest.
         def ask(self) -> list[str]:
             return self._chosen
 
-    monkeypatch.setattr(install, "Choice", lambda title, **_kw: title)
-    monkeypatch.setattr(install.questionary, "checkbox", lambda *_a, **_kw: _FakePrompt([]))
+    questionary_mod = sys.modules["questionary"]
+    monkeypatch.setattr(questionary_mod, "Choice", lambda title, **_kw: title)
+    monkeypatch.setattr(questionary_mod, "checkbox", lambda *_a, **_kw: _FakePrompt([]))
     assert install.run_step(5, wf_step) == []
 
     rtk_tool = next(t for t in wf_step.tools if t.name == "rtk")
     rtk_label = f"{rtk_tool.name} — {rtk_tool.description}"
-    monkeypatch.setattr(install.questionary, "checkbox", lambda *_a, **_kw: _FakePrompt([rtk_label]))
+    monkeypatch.setattr(questionary_mod, "checkbox", lambda *_a, **_kw: _FakePrompt([rtk_label]))
     assert install.run_step(5, wf_step) == [rtk_tool]
 
     # Unsupported platform: qodo/rtk/rex are disabled and never auto-selected.
@@ -2031,3 +2033,179 @@ def test_myk_pi_tools_not_installed_globally(monkeypatch: pytest.MonkeyPatch) ->
     assert "myk-pi-tools" not in tool_names
     assert not hasattr(install_sources, "MYK_PI_TOOLS_INSTALL_CMD")
     assert not hasattr(install, "MYK_PI_TOOLS_INSTALL_CMD")
+
+
+@pytest.mark.parametrize("flag", ["--help", "--all"])
+def test_install_cli_runs_without_questionary(flag: str, tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("pi", "rtk"):
+        stub = bin_dir / name
+        stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        stub.chmod(0o755)
+
+    # -I -S isolates from user env and site-packages so questionary cannot be imported.
+    env = {"HOME": str(home), "PATH": str(bin_dir), "TMPDIR": str(tmp_path)}
+    proc = subprocess.run(
+        [sys.executable, "-I", "-S", str(REPO / "scripts/install.py"), flag],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    expected = "--all" if flag == "--help" else "Install Complete"
+    assert expected in proc.stdout
+
+
+def test_load_questionary_exits_with_uv_hint_when_missing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install = importlib.import_module("install")
+    monkeypatch.setitem(sys.modules, "questionary", None)
+
+    with pytest.raises(SystemExit) as exc_info:
+        install._load_questionary()
+
+    assert exc_info.value.code == 1
+    out = capsys.readouterr().out
+    assert "uv run scripts/install.py" in out
+    assert "python3 scripts/install.py --all" in out
+
+
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_install_browser_prepends_and_cleans_up_linux_which_shim(
+    returncode: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install = importlib.import_module("install")
+    monkeypatch.setattr(install, "SYSTEM", "Linux")
+    monkeypatch.setattr(install, "_find_agent_browser", lambda: "/fake/agent-browser")
+    monkeypatch.setattr(install.shutil, "which", lambda _name: None)
+
+    captured_dir: Path | None = None
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal captured_dir
+        env = kwargs.get("env")
+        assert env is not None
+        first_dir = Path(env["PATH"].split(os.pathsep)[0])
+        assert first_dir.name.startswith("pi-which-shim-")
+        shim_file = first_dir / "which"
+        assert shim_file.is_file()
+        assert stat.S_IMODE(shim_file.stat().st_mode) == 0o700
+        captured_dir = first_dir
+        return subprocess.CompletedProcess(cmd, returncode, stdout="", stderr="boom" if returncode else "")
+
+    monkeypatch.setattr(install.subprocess, "run", fake_run)
+
+    if returncode == 0:
+        install.install_browser()
+    else:
+        with pytest.raises(install._CommandFailedError):
+            install.install_browser()
+
+    assert captured_dir is not None
+    assert not captured_dir.exists()
+
+
+@pytest.mark.parametrize(
+    ("system", "which_path"),
+    [
+        ("Linux", "/usr/bin/which"),
+        ("Darwin", None),
+    ],
+)
+def test_install_browser_skips_which_shim_when_unneeded(
+    system: str, which_path: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install = importlib.import_module("install")
+    monkeypatch.setattr(install, "SYSTEM", system)
+    monkeypatch.setattr(install, "_find_agent_browser", lambda: "/fake/agent-browser")
+    monkeypatch.setattr(install.shutil, "which", lambda name: which_path if name == "which" else None)
+
+    sentinel = object()
+    seen_envs: list[Any] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_envs.append(kwargs.get("env", sentinel))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(install.subprocess, "run", fake_run)
+
+    install.install_browser()
+    assert seen_envs == [None]
+
+
+def test_linux_which_shim_posix_behavior(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if os.name != "posix":
+        pytest.skip("POSIX /bin/sh required")
+
+    install = importlib.import_module("install")
+    decoy_dir = tmp_path / "decoy"
+    first_dir = tmp_path / "first"
+    second_dir = tmp_path / "second"
+    for d in (decoy_dir, first_dir, second_dir):
+        d.mkdir()
+
+    decoy_dnf = decoy_dir / "dnf"
+    decoy_dnf.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    decoy_dnf.chmod(0o644)
+
+    first_dnf = first_dir / "dnf"
+    first_dnf.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    first_dnf.chmod(0o755)
+
+    second_dnf = second_dir / "dnf"
+    second_dnf.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    second_dnf.chmod(0o755)
+
+    monkeypatch.setattr(install, "SYSTEM", "Linux")
+    monkeypatch.setattr(install.shutil, "which", lambda _name: None)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(decoy_dir), str(first_dir), str(second_dir)]))
+
+    cases = [
+        (["dnf"], 0, f"{first_dnf}\n"),
+        (["-s", "dnf"], 0, ""),
+        (["-a", "dnf"], 0, f"{first_dnf}\n{second_dnf}\n"),
+        (["missing_cmd"], 1, ""),
+        (["dnf", "missing_cmd"], 1, f"{first_dnf}\n"),
+        ([], 1, ""),
+    ]
+
+    with install._linux_which_shim_env() as shim_env:
+        assert shim_env is not None
+        shim_bin = Path(shim_env["PATH"].split(os.pathsep)[0]) / "which"
+        for args, expected_rc, expected_stdout in cases:
+            proc = subprocess.run(
+                [str(shim_bin), *args],
+                capture_output=True,
+                text=True,
+                env=shim_env,
+                timeout=10,
+            )
+            assert proc.returncode == expected_rc, (args, proc.stdout, proc.stderr)
+            assert proc.stdout == expected_stdout, (args, proc.stdout, proc.stderr)
+
+
+@pytest.mark.parametrize("fn_name", ["check_prereqs_quiet", "check_prereqs"])
+def test_prereq_checks_include_dnf_git_hint_when_git_missing(
+    fn_name: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    monkeypatch.setattr(install.shutil, "which", lambda name: None if name == "git" else f"/usr/bin/{name}")
+    monkeypatch.setattr(install, "_run_quiet", lambda _cmd: "v22.22.0")
+    if fn_name == "check_prereqs":
+
+        class _ConfirmYes:
+            def ask(self) -> bool:
+                return True
+
+        monkeypatch.setattr(sys.modules["questionary"], "confirm", lambda *_a, **_kw: _ConfirmYes())
+
+    prereqs = getattr(install, fn_name)()
+    assert prereqs["git"] is False
+    assert "dnf install git" in capsys.readouterr().out

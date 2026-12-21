@@ -44,9 +44,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import questionary
-from questionary import Choice
-
 try:
     from install_sources import (
         PI_CONFIG_NPM,
@@ -150,6 +147,57 @@ _QODO_STRIPPED_ENV_VARS = frozenset({
     "QODO_AUTH_URL",
     "QODO_VERSION",
 })
+_PREREQ_HINTS = {
+    "node": "Install: https://nodejs.org or nvm install 22",
+    "git": "Install: dnf install git / apt install git / brew install git",
+    "pi": "Install: npm install -g @earendil-works/pi-coding-agent",
+    "uv": "Install: curl -LsSf https://astral.sh/uv/install.sh | sh",
+}
+_POSIX_WHICH_SHIM = r"""#!/bin/sh
+set -f
+all=0
+silent=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --) shift; break ;;
+        -a) all=1; shift ;;
+        -s) silent=1; shift ;;
+        -as|-sa) all=1; silent=1; shift ;;
+        -?*) shift ;;
+        *) break ;;
+    esac
+done
+[ "$#" -gt 0 ] || exit 1
+status=0
+for name in "$@"; do
+    found=0
+    case "$name" in
+        "") ;;
+        */*)
+            if [ -f "$name" ] && [ -x "$name" ]; then
+                [ "$silent" -eq 1 ] || printf '%s\n' "$name"
+                found=1
+            fi
+            ;;
+        *)
+            old_ifs=$IFS
+            IFS=:
+            for dir in $PATH; do
+                [ -n "$dir" ] || dir=.
+                cand="${dir%/}/$name"
+                if [ -f "$cand" ] && [ -x "$cand" ]; then
+                    [ "$silent" -eq 1 ] || printf '%s\n' "$cand"
+                    found=1
+                    [ "$all" -eq 1 ] || break
+                fi
+            done
+            IFS=$old_ifs
+            ;;
+    esac
+    [ "$found" -eq 1 ] || status=1
+done
+exit "$status"
+"""
 
 
 class _CommandFailedError(RuntimeError):
@@ -187,6 +235,22 @@ class Step:
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────
+
+
+def _load_questionary() -> Any:
+    """Import questionary lazily for interactive TUI prompts."""
+    try:
+        import questionary
+    except ModuleNotFoundError:
+        log.error("questionary package is missing; required for interactive mode")
+        print()
+        print(f"  {RED}{BOLD}Interactive mode requires the 'questionary' package.{RESET}")
+        print("  Run via uv (installs dependencies automatically):")
+        print("    uv run scripts/install.py")
+        print("  Or run non-interactively without questionary:")
+        print("    python3 scripts/install.py --all")
+        sys.exit(1)
+    return questionary
 
 
 def _run_quiet(cmd: list[str]) -> str:
@@ -567,6 +631,23 @@ def _find_agent_browser() -> str | None:
     return _find_npm_bin("agent-browser")
 
 
+@contextmanager
+def _linux_which_shim_env() -> Generator[dict[str, str] | None]:
+    """Provide a temporary POSIX ``which`` shim on Linux hosts lacking ``which``."""
+    if SYSTEM != "Linux" or shutil.which("which") is not None:
+        yield None
+        return
+    with tempfile.TemporaryDirectory(prefix="pi-which-shim-") as shim_dir:
+        shim_path = Path(shim_dir) / "which"
+        shim_path.write_text(_POSIX_WHICH_SHIM, encoding="utf-8")
+        shim_path.chmod(0o700)
+        log.info("using temporary POSIX which shim dir=%s", shim_dir)
+        env = os.environ.copy()
+        current_path = env.get("PATH", "")
+        env["PATH"] = f"{shim_dir}{os.pathsep}{current_path}" if current_path else shim_dir
+        yield env
+
+
 def install_browser() -> None:
     agent_browser = _find_agent_browser()
     if not agent_browser:
@@ -574,12 +655,14 @@ def install_browser() -> None:
         agent_browser = _find_agent_browser()
     if not agent_browser:
         raise RuntimeError("agent-browser not found on PATH; install agent-browser first")
-    result = subprocess.run(
-        [agent_browser, "install", "--with-deps"],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
+    with _linux_which_shim_env() as env:
+        result = subprocess.run(
+            [agent_browser, "install", "--with-deps"],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            env=env,
+        )
     if result.returncode != 0:
         raise _CommandFailedError("agent-browser install --with-deps failed", result.stderr or result.stdout)
 
@@ -1192,17 +1275,10 @@ def check_prereqs() -> dict[str, bool]:
     print()
     print("  Prerequisites:")
 
-    hints = {
-        "node": "Install: https://nodejs.org or nvm install 22",
-        "git": "Install: apt install git / brew install git",
-        "pi": "Install: npm install -g @earendil-works/pi-coding-agent",
-        "uv": "Install: curl -LsSf https://astral.sh/uv/install.sh | sh",
-    }
-
     for name, present in prereqs.items():
         icon = "✓" if present else "✗"
         color = GREEN if present else RED
-        hint = f"  ({hints[name]})" if not present else ""
+        hint = f"  ({_PREREQ_HINTS[name]})" if not present else ""
         print(f"  {color}  {icon}{RESET} {name}{hint}")
 
     # pi is the only hard requirement — nothing works without it
@@ -1215,6 +1291,7 @@ def check_prereqs() -> dict[str, bool]:
     # node, uv, git are soft — warn and continue with limited features
     if not all(prereqs.values()):
         print()
+        questionary = _load_questionary()
         answer = questionary.confirm("Some prerequisites missing. Continue with limited features?").ask()
         if answer is None or not answer:
             sys.exit(1)
@@ -1476,17 +1553,6 @@ def run_step(step_idx: int, step: Step) -> list[Tool]:
     """Run one interactive step, return list of selected tools to install."""
     print_step_header(step_idx + 1, step.icon, step.title, step.description)
 
-    choices: list[Choice] = []
-    for tool in step.tools:
-        label = f"{tool.name} — {tool.description}"
-
-        if tool.disabled:
-            choices.append(Choice(label, checked=False, disabled=tool.disabled))
-        elif tool.installed:
-            choices.append(Choice(label, checked=True, disabled=tool.installed_label))
-        else:
-            choices.append(Choice(label, checked=True))
-
     # If all choices are disabled (all installed/disabled), skip the prompt
     has_selectable = any(not tool.installed and not tool.disabled for tool in step.tools)
     if not has_selectable:
@@ -1498,6 +1564,18 @@ def run_step(step_idx: int, step: Step) -> list[Tool]:
                 print(f"  {DIM}⊘ {tool.name} — {tool.description} ({tool.disabled}){RESET}")
         print()
         return []
+
+    questionary = _load_questionary()
+    choices: list[Any] = []
+    for tool in step.tools:
+        label = f"{tool.name} — {tool.description}"
+
+        if tool.disabled:
+            choices.append(questionary.Choice(label, checked=False, disabled=tool.disabled))
+        elif tool.installed:
+            choices.append(questionary.Choice(label, checked=True, disabled=tool.installed_label))
+        else:
+            choices.append(questionary.Choice(label, checked=True))
 
     result = questionary.checkbox(
         "Select tools:",
@@ -1741,6 +1819,7 @@ def main() -> None:
 
     # Confirm
     if not ALL_MODE:
+        questionary = _load_questionary()
         answer = questionary.confirm("Proceed with installation?").ask()
         if answer is None or not answer:
             print()
@@ -1782,19 +1861,12 @@ def check_prereqs_quiet() -> dict[str, bool]:
     prereqs["pi"] = shutil.which("pi") is not None
     prereqs["uv"] = shutil.which("uv") is not None
 
-    hints = {
-        "node": "Install: https://nodejs.org or nvm install 22",
-        "git": "Install: apt install git / brew install git",
-        "pi": "Install: npm install -g @earendil-works/pi-coding-agent",
-        "uv": "Install: curl -LsSf https://astral.sh/uv/install.sh | sh",
-    }
-
     print()
     print("  Prerequisites:")
     for name, present in prereqs.items():
         icon = "✓" if present else "✗"
         color = GREEN if present else RED
-        hint = f"  ({hints[name]})" if not present else ""
+        hint = f"  ({_PREREQ_HINTS[name]})" if not present else ""
         print(f"  {color}  {icon}{RESET} {name}{hint}")
 
     if not prereqs["pi"]:
