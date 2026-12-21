@@ -1104,7 +1104,7 @@ def install_gh() -> None:
 def _is_superlogical_rex(candidate: str) -> bool:
     """Confirm candidate is Superlogical Rex CLI, not the unrelated Perl (R)?ex automation tool."""
     try:
-        probe = subprocess.run([candidate, "--version"], capture_output=True, text=True, timeout=5)
+        probe = subprocess.run([candidate, "version"], capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         return False
     combined = f"{probe.stdout}\n{probe.stderr}".lower()

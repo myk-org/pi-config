@@ -103,11 +103,11 @@ describe("remote Podman content-hashed image resolution (#1930)", () => {
     const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
     let capturedScript = "";
     const runRex: RexRunner = async (_bin, args) => {
-      if (args[0] === "--version") return { exitCode: 0, stdout: "rex 1.0.2\n", stderr: "" };
-      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ version: "1.0.2", api_rev: 31 }), stderr: "" };
+      if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
+      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
       if (args.includes("run")) {
         capturedScript = args[args.length - 1] ?? "";
-        return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-p1" }), stderr: "" };
+        return { exitCode: 0, stdout: JSON.stringify({ block_ids: ["blk-p1"] }), stderr: "" };
       }
       if (args.includes("capture")) {
         return {
@@ -142,9 +142,9 @@ describe("remote Podman content-hashed image resolution (#1930)", () => {
     const machine = makePodmanMachine("mediaserver");
     const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
     const runRex: RexRunner = async (_bin, args) => {
-      if (args[0] === "--version") return { exitCode: 0, stdout: "rex 1.0.2\n", stderr: "" };
-      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ version: "1.0.2", api_rev: 31 }), stderr: "" };
-      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-p2" }), stderr: "" };
+      if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
+      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
+      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_ids: ["blk-p2"] }), stderr: "" };
       if (args.includes("capture")) {
         return {
           exitCode: 0,
@@ -199,13 +199,13 @@ describe("syncRemotePodmanImageViaRex (#1930)", () => {
     const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
     let cpCalled = false;
     const runRex: RexRunner = async (_bin, args) => {
-      if (args[0] === "--version") return { exitCode: 0, stdout: "rex 1.0.2\n", stderr: "" };
-      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ version: "1.0.2", api_rev: 31 }), stderr: "" };
+      if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
+      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
       if (args.includes("cp")) {
         cpCalled = true;
         return { exitCode: 0, stdout: "", stderr: "" };
       }
-      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-chk" }), stderr: "" };
+      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_ids: ["blk-chk"] }), stderr: "" };
       if (args.includes("capture")) return { exitCode: 0, stdout: "IMAGE_EXISTS=1\n", stderr: "" };
       return { exitCode: 0, stdout: "", stderr: "" };
     };
@@ -236,13 +236,13 @@ describe("syncRemotePodmanImageViaRex (#1930)", () => {
     };
     let buildScript = "";
     const runRex: RexRunner = async (_bin, args) => {
-      if (args[0] === "--version") return { exitCode: 0, stdout: "rex 1.0.2\n", stderr: "" };
-      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ version: "1.0.2", api_rev: 31 }), stderr: "" };
+      if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
+      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
       if (args.includes("cp")) return { exitCode: 0, stdout: "", stderr: "" };
       if (args.includes("run")) {
         const script = args[args.length - 1] ?? "";
         if (script.includes("podman build")) buildScript = script;
-        return { exitCode: 0, stdout: JSON.stringify({ block_id: script.includes("podman build") ? "blk-bld" : "blk-chk" }), stderr: "" };
+        return { exitCode: 0, stdout: JSON.stringify({ block_ids: [script.includes("podman build") ? "blk-bld" : "blk-chk"] }), stderr: "" };
       }
       if (args.includes("capture")) {
         return { exitCode: 0, stdout: args.includes("blk-bld") ? "BUILD_OK=1\n" : "IMAGE_EXISTS=0\n", stderr: "" };
@@ -279,10 +279,10 @@ describe("syncRemotePodmanImageViaRex (#1930)", () => {
     };
     const tailError = "FATAL_TAIL_ERROR: no space left on device";
     const runRex: RexRunner = async (_bin, args) => {
-      if (args[0] === "--version") return { exitCode: 0, stdout: "rex 1.0.2\n", stderr: "" };
-      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ version: "1.0.2", api_rev: 31 }), stderr: "" };
+      if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
+      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
       if (args.includes("cp")) return { exitCode: 0, stdout: "", stderr: "" };
-      if (args.includes("run")) return { exitCode: 125, stdout: JSON.stringify({ block_id: "blk-err" }), stderr: tailError };
+      if (args.includes("run")) return { exitCode: 125, stdout: JSON.stringify({ block_ids: ["blk-err"] }), stderr: tailError };
       if (args.includes("capture")) return { exitCode: 0, stdout: tailError, stderr: "" };
       return { exitCode: 0, stdout: "", stderr: "" };
     };
@@ -330,7 +330,7 @@ describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
       if (args.includes("run")) {
         const script = args[args.length - 1] ?? "";
         rexScripts.push(script);
-        return { exitCode: 0, stdout: JSON.stringify({ block_id: script.includes("REMOTE_HOME") ? "blk-home" : "blk-peer" }), stderr: "" };
+        return { exitCode: 0, stdout: JSON.stringify({ block_ids: [script.includes("REMOTE_HOME") ? "blk-home" : "blk-peer"] }), stderr: "" };
       }
       if (args.includes("capture")) {
         return { exitCode: 0, stdout: args.includes("blk-home") ? "REMOTE_HOME=/home/peer\n" : "", stderr: "" };

@@ -1609,6 +1609,32 @@ def test_find_rex_bin_ignores_unrelated_perl_rex(monkeypatch: pytest.MonkeyPatch
     assert install._find_rex_bin() is None
 
 
+def test_find_rex_bin_accepts_rex_version_subcommand(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    monkeypatch.setattr(install, "HOME", tmp_path)
+    candidate = "/usr/local/bin/rex"
+    monkeypatch.setattr(install.shutil, "which", lambda name: candidate if name == "rex" else None)
+
+    seen_cmds: list[list[str]] = []
+    rex_version_output = (
+        "rex 1.0.1\n"
+        "commit: fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0\n"
+        "built: 2026-12-03T16:21:45Z\n"
+        "api: revision 31 (supports 0 to 31)\n"
+    )
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(cmd)
+        if cmd == [candidate, "version"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=rex_version_output, stderr="")
+        return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="unknown flag: --version\n")
+
+    monkeypatch.setattr(install.subprocess, "run", fake_run)
+    assert install._find_rex_bin() == candidate
+    assert seen_cmds == [[candidate, "version"]]
+
+
 def test_find_rtk_bin_ignores_unrelated_rust_type_kit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     _stub_questionary()
     install = importlib.import_module("install")

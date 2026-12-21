@@ -26,9 +26,12 @@ import {
   createRexIdentityFileEnv,
   createScopedRexHubProxy,
   executeRexAttach,
+  extractRexBlockId,
   formatRexFailureMessage,
   formatRexSshTarget,
+  probeLocalRex,
   probeRemoteMachineViaRex,
+  probeRemoteRex,
   probeRexBothEnds,
   provisionRemoteHubConfigViaRex,
   rexBlockProcessStatus,
@@ -149,9 +152,13 @@ describe("both-ends Rex detection", () => {
     const calls: string[][] = [];
     const runRex: RexRunner = async (_bin, args) => {
       calls.push([...args]);
-      if (args[0] === "--version") return { exitCode: 0, stdout: "rex 1.0.2\n", stderr: "" };
+      if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
       if (args.includes("whoami")) {
-        return { exitCode: 0, stdout: JSON.stringify({ version: "1.0.2", api_rev: 31, server_id: "srv-1" }), stderr: "" };
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31, instance_id: "srv-1" }),
+          stderr: "",
+        };
       }
       return { exitCode: 1, stdout: "", stderr: "unexpected" };
     };
@@ -161,7 +168,72 @@ describe("both-ends Rex detection", () => {
     assert.equal(res.remoteOk, true);
     assert.equal(res.missing, "none");
     assert.equal(res.apiRev, 31);
-    assert.deepEqual(calls, [["--version"], ["-S", "ssh://dev@10.0.0.42", "whoami", "--json"]]);
+    assert.deepEqual(calls, [["version"], ["-S", "ssh://dev@10.0.0.42", "whoami", "--json"]]);
+  });
+
+  it("probeLocalRex invokes version subcommand and parses multi-line rex 1.0.1 output", async () => {
+    const calls: string[][] = [];
+    const runRex: RexRunner = async (_bin, args) => {
+      calls.push([...args]);
+      return {
+        exitCode: 0,
+        stdout: [
+          "rex 1.0.1",
+          "commit: fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0", // pragma: allowlist secret
+          "built: 2026-12-03T16:21:45Z",
+          "api: revision 31 (supports 0 to 31)",
+          "",
+        ].join("\n"),
+        stderr: "",
+      };
+    };
+    const res = await probeLocalRex({ runRex });
+    assert.deepEqual(calls, [["version"]]);
+    assert.equal(res.ok, true);
+    assert.equal(res.version, "rex 1.0.1");
+    assert.equal(res.command, "rex version");
+    assert.equal(res.notFound, false);
+  });
+
+  it("probeRemoteRex parses rex 1.0.1 whoami --json payload", async () => {
+    const machine = makeMachine({ user: "myakove", host: "192.168.10.44", port: 22 });
+    const runRex: RexRunner = async () => ({
+      exitCode: 0,
+      stdout:
+        JSON.stringify(
+          {
+            account: "myakove",
+            endpoint: "ssh://myakove@192.168.10.44",
+            pid: 1302297,
+            instance_id: "ee1bab45-db90-4b1a-bc60-860787c57af8",
+            host_id: "927fa569-5092-4a63-a96f-767a50cbe3e4",
+            rex_version: "1.0.1",
+            api_revision: 31,
+          },
+          null,
+          2,
+        ) + "\n",
+      stderr: "",
+    });
+    const res = await probeRemoteRex(machine, { runRex });
+    assert.equal(res.ok, true);
+    assert.equal(res.version, "1.0.1");
+    assert.equal(res.apiRev, 31);
+    assert.equal(res.serverId, "ee1bab45-db90-4b1a-bc60-860787c57af8");
+  });
+
+  it("probeRemoteRex supports legacy whoami --json version/api_rev/server_id fields", async () => {
+    const machine = makeMachine();
+    const runRex: RexRunner = async () => ({
+      exitCode: 0,
+      stdout: JSON.stringify({ version: "1.0.0", api_rev: 30, server_id: "srv-legacy-1" }),
+      stderr: "",
+    });
+    const res = await probeRemoteRex(machine, { runRex });
+    assert.equal(res.ok, true);
+    assert.equal(res.version, "1.0.0");
+    assert.equal(res.apiRev, 30);
+    assert.equal(res.serverId, "srv-legacy-1");
   });
 
   it("reports local missing with both-ends install instructions when local rex binary is ENOENT", async () => {
@@ -179,7 +251,7 @@ describe("both-ends Rex detection", () => {
   it("reports remote missing when local rex succeeds while remote whoami fails", async () => {
     const machine = makeMachine({ port: 2222 });
     const runRex: RexRunner = async (_bin, args) => {
-      if (args[0] === "--version") return { exitCode: 0, stdout: "rex 1.0.2\n", stderr: "" };
+      if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
       return { exitCode: 1, stdout: "", stderr: "rex: remote command not found" };
     };
     const res = await probeRexBothEnds(machine, { runRex });
@@ -216,7 +288,7 @@ describe("Rex-only enforcement", () => {
     assert.equal(res.ok, false);
     assert.equal(res.rexOk, false);
     assert.match(res.errors[0] ?? "", /rex server.*required on BOTH ends/);
-    assert.match(res.errors[0] ?? "", /rex --version/);
+    assert.match(res.errors[0] ?? "", /rex version/);
   });
 
   it("resolves content-hashed podman image tag in machines.probe via Rex without falling back to latest", async () => {
@@ -224,9 +296,9 @@ describe("Rex-only enforcement", () => {
     const seenArgs: string[][] = [];
     const runRex: RexRunner = async (_bin, args) => {
       seenArgs.push([...args]);
-      if (args[0] === "--version") return { exitCode: 0, stdout: "rex 1.0.2\n", stderr: "" };
-      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ version: "1.0.2", api_rev: 31 }), stderr: "" };
-      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-probe-1" }), stderr: "" };
+      if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
+      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
+      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_ids: ["blk-probe-1"] }), stderr: "" };
       if (args.includes("capture")) {
         return {
           exitCode: 0,
@@ -275,8 +347,8 @@ describe("Rex-only enforcement", () => {
   it("rejects missing podmanImage in probeRemoteMachineViaRex without falling back to latest", async () => {
     const machine = makeMachine({ backend: "podman" });
     const runRex: RexRunner = async (_bin, args) => {
-      if (args[0] === "--version") return { exitCode: 0, stdout: "rex 1.0.2\n", stderr: "" };
-      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ version: "1.0.2", api_rev: 31 }), stderr: "" };
+      if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
+      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
       throw new Error("Should not execute remote probe without content-hashed podmanImage");
     };
     const res = await probeRemoteMachineViaRex(machine, "http://10.0.0.1:19192/api/health", { runRex });
@@ -396,6 +468,37 @@ describe("Rex transport operations", () => {
     ]);
   });
 
+  it("extractRexBlockId extracts first entry from rex 1.0.1 block_ids array", () => {
+    const blockId = extractRexBlockId({
+      block_ids: ["block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc"],
+      window_id: "window:01a29645-8d92-748c-a4e6-1b4a19f5314a",
+    });
+    assert.equal(blockId, "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc");
+  });
+
+  it("rexRunBlock parses pretty-printed multi-line rex 1.0.1 run --json block_ids and window_id", async () => {
+    const machine = makeMachine();
+    const runRex: RexRunner = async () => ({
+      exitCode: 0,
+      stdout: [
+        "{",
+        '  "block_ids": [',
+        '    "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc"',
+        "  ],",
+        '  "window_id": "window:01a29645-8d92-748c-a4e6-1b4a19f5314a"',
+        "}",
+        "",
+      ].join("\n"),
+      stderr: "",
+    });
+    const res = await rexRunBlock(machine, ["echo", "hi"], { label: "peer-a" }, { runRex });
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.blockId, "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc");
+      assert.equal(res.windowId, "window:01a29645-8d92-748c-a4e6-1b4a19f5314a");
+    }
+  });
+
   it("captures trimmed scrollback tail via rex capture", async () => {
     const machine = makeMachine();
     const runRex: RexRunner = async () => ({ exitCode: 0, stdout: "line1\nline2\nline3\n", stderr: "" });
@@ -420,6 +523,65 @@ describe("Rex transport operations", () => {
       assert.equal(res.running, false);
       assert.equal(res.lastExit, 75);
       assert.equal(res.pid, 4321);
+    }
+  });
+
+  it("rexBlockProcessStatus parses running rex 1.0.1 process with null last_exit and child pid", async () => {
+    const machine = makeMachine();
+    const runRex: RexRunner = async () => ({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        last_exit: null,
+        child: { pid: 3988991, name: "sleep" },
+        foreground: { pid: 3988991 },
+        home: "/home/myakove",
+      }),
+      stderr: "",
+    });
+    const res = await rexBlockProcessStatus(machine, "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc", { runRex });
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.running, true);
+      assert.equal(res.lastExit, null);
+      assert.equal(res.pid, 3988991);
+    }
+  });
+
+  it("rexBlockProcessStatus parses cleanly exited rex 1.0.1 process with exit_code 0", async () => {
+    const machine = makeMachine();
+    const runRex: RexRunner = async () => ({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        last_exit: { exit_code: 0 },
+        home: "/home/myakove",
+      }),
+      stderr: "",
+    });
+    const res = await rexBlockProcessStatus(machine, "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc", { runRex });
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.running, false);
+      assert.equal(res.lastExit, 0);
+      assert.equal(res.pid, null);
+    }
+  });
+
+  it("rexBlockProcessStatus parses signal-interrupted rex 1.0.1 process with exit_code -1", async () => {
+    const machine = makeMachine();
+    const runRex: RexRunner = async () => ({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        last_exit: { exit_code: -1, error: "signal: interrupt" },
+        home: "/home/myakove",
+      }),
+      stderr: "",
+    });
+    const res = await rexBlockProcessStatus(machine, "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc", { runRex });
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.running, false);
+      assert.equal(res.lastExit, -1);
+      assert.equal(res.pid, null);
     }
   });
 
@@ -525,8 +687,8 @@ describe("Rex transport operations", () => {
     const seenRexArgs: string[][] = [];
     const runRex: RexRunner = async (_bin, args) => {
       seenRexArgs.push([...args]);
-      if (args[0] === "--version") return { exitCode: 0, stdout: "rex 1.0.2\n", stderr: "" };
-      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ version: "1.0.2", api_rev: 31 }), stderr: "" };
+      if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
+      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
       if (args.includes("cp")) return { exitCode: 0, stdout: "", stderr: "" };
       if (args.includes("block") && args.includes("close")) return { exitCode: 0, stdout: "", stderr: "" };
       if (args.includes("capture")) {
@@ -541,7 +703,7 @@ describe("Rex transport operations", () => {
         return { exitCode: 0, stdout: "", stderr: "" };
       }
       if (args.includes("run")) {
-        return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-peer-42" }), stderr: "" };
+        return { exitCode: 0, stdout: JSON.stringify({ block_ids: ["blk-peer-42"] }), stderr: "" };
       }
       return { exitCode: 0, stdout: "", stderr: "" };
     };
@@ -605,10 +767,10 @@ describe("Rex transport operations", () => {
     const seenArgs: string[][] = [];
     const runRex: RexRunner = async (_bin, args) => {
       seenArgs.push([...args]);
-      if (args[0] === "--version") return { exitCode: 0, stdout: "rex 1.0.2\n", stderr: "" };
-      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ version: "1.0.2", api_rev: 31 }), stderr: "" };
+      if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
+      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
       if (args.includes("cp")) return { exitCode: 0, stdout: "", stderr: "" };
-      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-bld-1" }), stderr: "" };
+      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_ids: ["blk-bld-1"] }), stderr: "" };
       if (args.includes("capture")) {
         const prev = seenArgs[seenArgs.length - 2] ?? [];
         const script = prev[prev.length - 1] ?? "";
@@ -881,7 +1043,7 @@ describe("inspectRexPeersForMachine", () => {
       if (args.includes("block") && args.includes("process")) {
         return {
           exitCode: 0,
-          stdout: JSON.stringify({ running: false, last_exit: 42, pid: 9001 }),
+          stdout: JSON.stringify({ last_exit: { exit_code: 42 }, home: "/home/dev" }),
           stderr: "",
         };
       }
@@ -907,7 +1069,7 @@ describe("inspectRexPeersForMachine", () => {
     if (res.process.ok) {
       assert.equal(res.process.running, false);
       assert.equal(res.process.lastExit, 42);
-      assert.equal(res.process.pid, 9001);
+      assert.equal(res.process.pid, null);
     }
   });
 });
@@ -1068,6 +1230,41 @@ describe("Rex hardening helpers", () => {
     assert.equal(calls.some((c) => c.includes("block") && c.includes("close")), true);
   });
 
+  it("rexExecScript extracts block_ids from pretty-printed multi-line JSON with trailing text, captures output, and closes exact block ID", async () => {
+    const machine = makeMachine();
+    const calls: string[][] = [];
+    const prettyOutputWithTrailing = [
+      "{",
+      '  "block_ids": [',
+      '    "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc"',
+      "  ],",
+      '  "window_id": "window:01a29645-8d92-748c-a4e6-1b4a19f5314a"',
+      "}",
+      "warning: trailing diagnostic text",
+      "",
+    ].join("\n");
+    const runRex: RexRunner = async (_bin, args) => {
+      calls.push([...args]);
+      if (args.includes("run")) return { exitCode: 0, stdout: prettyOutputWithTrailing, stderr: "" };
+      if (args.includes("capture")) return { exitCode: 0, stdout: "REX_OK=1\n", stderr: "" };
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+    const res = await rexExecScript(machine, "echo REX_OK=1", { label: "probe" }, { runRex });
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.blockId, "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc");
+      assert.equal(res.stdout, "REX_OK=1");
+    }
+    assert.deepEqual(
+      calls.find((c) => c.includes("capture")),
+      ["-S", "ssh://dev@10.0.0.42", "capture", "-b", "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc", "--trim"],
+    );
+    assert.deepEqual(
+      calls.find((c) => c.includes("block") && c.includes("close")),
+      ["-S", "ssh://dev@10.0.0.42", "block", "close", "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc"],
+    );
+  });
+
   it("fails loud in rexExecScript when rex run omits block_id", async () => {
     const machine = makeMachine();
     const runRex: RexRunner = async () => ({ exitCode: 0, stdout: "{}", stderr: "" });
@@ -1079,7 +1276,7 @@ describe("Rex hardening helpers", () => {
   it("fails loud in rexExecScript when rex capture fails", async () => {
     const machine = makeMachine();
     const runRex: RexRunner = async (_bin, args) => {
-      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-cap-err" }), stderr: "" };
+      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_ids: ["blk-cap-err"] }), stderr: "" };
       if (args.includes("capture")) return { exitCode: 1, stdout: "", stderr: "capture refused" };
       return { exitCode: 0, stdout: "", stderr: "" };
     };
@@ -1093,10 +1290,10 @@ describe("Rex hardening helpers", () => {
     const seenArgs: string[][] = [];
     const runRex: RexRunner = async (_bin, args) => {
       seenArgs.push([...args]);
-      if (args[0] === "--version") return { exitCode: 0, stdout: "rex 1.0.2\n", stderr: "" };
-      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ version: "1.0.2", api_rev: 31 }), stderr: "" };
+      if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
+      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
       if (args.includes("cp")) return { exitCode: 0, stdout: "", stderr: "" };
-      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-sync-1" }), stderr: "" };
+      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_ids: ["blk-sync-1"] }), stderr: "" };
       if (args.includes("capture")) return { exitCode: 0, stdout: "REMOTE_SETTINGS_PATH=/home/dev/.pi/pi-config-settings.json\n", stderr: "" };
       return { exitCode: 0, stdout: "", stderr: "" };
     };
@@ -1112,10 +1309,10 @@ describe("Rex hardening helpers", () => {
   it("fails loud in provisionRemoteHubConfigViaRex when REMOTE_SETTINGS_PATH marker is missing", async () => {
     const machine = makeMachine();
     const runRex: RexRunner = async (_bin, args) => {
-      if (args[0] === "--version") return { exitCode: 0, stdout: "rex 1.0.2\n", stderr: "" };
-      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ version: "1.0.2", api_rev: 31 }), stderr: "" };
+      if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
+      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
       if (args.includes("cp")) return { exitCode: 0, stdout: "", stderr: "" };
-      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-sync-2" }), stderr: "" };
+      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_ids: ["blk-sync-2"] }), stderr: "" };
       if (args.includes("capture")) return { exitCode: 0, stdout: "", stderr: "" };
       return { exitCode: 0, stdout: "", stderr: "" };
     };
@@ -1187,13 +1384,13 @@ describe("Rex hardening helpers", () => {
     const machine = makeMachine({ backend: "podman" });
     const runScripts: string[] = [];
     const runRex: RexRunner = async (_bin, args) => {
-      if (args[0] === "--version") return { exitCode: 0, stdout: "rex 1.0.2\n", stderr: "" };
-      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ version: "1.0.2", api_rev: 31 }), stderr: "" };
+      if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
+      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
       if (args.includes("cp")) return { exitCode: 0, stdout: "", stderr: "" };
       if (args.includes("run")) {
         const s = args[args.length - 1] ?? "";
         runScripts.push(s);
-        return { exitCode: 0, stdout: JSON.stringify({ block_id: s.includes("REMOTE_HOME") ? "blk-h" : "blk-p" }), stderr: "" };
+        return { exitCode: 0, stdout: JSON.stringify({ block_ids: [s.includes("REMOTE_HOME") ? "blk-h" : "blk-p"] }), stderr: "" };
       }
       if (args.includes("capture")) {
         return { exitCode: 0, stdout: args.includes("blk-h") ? "REMOTE_HOME=/home/dev\n" : "", stderr: "" };

@@ -632,28 +632,79 @@ function parseFirstJsonObject(raw: string): Record<string, unknown> | null {
       return parsed as Record<string, unknown>;
     }
   } catch {
-    // Try line-by-line JSON (e.g. `rex run --wait --json` prints JSON creation line first)
-    for (const line of trimmed.split(/\r?\n/)) {
-      const candidate = line.trim();
-      if (!candidate.startsWith("{")) continue;
-      try {
-        const parsed = JSON.parse(candidate);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          return parsed as Record<string, unknown>;
+    /* fall through to balanced `{ ... }` scanner */
+  }
+  for (let start = trimmed.indexOf("{"); start !== -1; start = trimmed.indexOf("{", start + 1)) {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = start; i < trimmed.length; i++) {
+      const ch = trimmed[i]!;
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
         }
-      } catch {
-        /* continue */
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === "{") {
+        depth++;
+      } else if (ch === "}") {
+        depth--;
+        if (depth === 0) {
+          try {
+            const parsed = JSON.parse(trimmed.slice(start, i + 1));
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              return parsed as Record<string, unknown>;
+            }
+          } catch {
+            /* try next `{` */
+          }
+          break;
+        }
       }
     }
   }
   return null;
 }
 
-/** Probe whether the local `rex` CLI is installed (`rex --version`). */
+/**
+ * Extract the block ID from `rex run --json` output.
+ * Rex 1.0+ returns `block_ids: ["block:..."]`; fall back to scalar `block_id`, `blockId`, `block.id`, or `id`.
+ */
+export function extractRexBlockId(parsed: Record<string, unknown> | null): string {
+  if (!parsed) return "";
+  if (Array.isArray(parsed.block_ids)) {
+    for (const item of parsed.block_ids) {
+      if (typeof item === "string") {
+        const trimmed = item.trim();
+        if (trimmed) return trimmed;
+      }
+    }
+  }
+  const blockObj =
+    parsed.block && typeof parsed.block === "object" && !Array.isArray(parsed.block)
+      ? (parsed.block as Record<string, unknown>)
+      : null;
+  return (
+    (typeof parsed.block_id === "string" && parsed.block_id.trim()) ||
+    (typeof parsed.blockId === "string" && parsed.blockId.trim()) ||
+    (typeof blockObj?.id === "string" && blockObj.id.trim()) ||
+    (typeof parsed.id === "string" && parsed.id.trim()) ||
+    ""
+  );
+}
+
+/** Probe whether the local `rex` CLI is installed (`rex version`). */
 export async function probeLocalRex(deps: RexDeps = {}): Promise<RexLocalProbeResult> {
   const bin = deps.rexBin ?? REX_DEFAULT_BIN;
   const runRex = deps.runRex ?? defaultRunRex;
-  const args = ["--version"] as const;
+  const args = ["version"] as const;
   const command = formatRexCommand(bin, args);
   const res = await runRex(bin, args, { timeoutMs: deps.timeoutMs ?? 8_000, env: deps.env });
   const ok = res.exitCode === 0 && !res.notFound;
@@ -690,12 +741,24 @@ export async function probeRemoteRex(
       ? (parsed.server as Record<string, unknown>)
       : null;
   const version =
+    (typeof parsed?.rex_version === "string" && parsed.rex_version.trim()) ||
     (typeof parsed?.version === "string" && parsed.version.trim()) ||
+    (typeof serverObj?.rex_version === "string" && serverObj.rex_version.trim()) ||
     (typeof serverObj?.version === "string" && serverObj.version.trim()) ||
     null;
-  const rawApiRev = parsed?.api_rev ?? parsed?.apiRev ?? serverObj?.api_rev ?? serverObj?.apiRev;
+  const rawApiRev =
+    parsed?.api_revision ??
+    parsed?.apiRevision ??
+    parsed?.api_rev ??
+    parsed?.apiRev ??
+    serverObj?.api_revision ??
+    serverObj?.apiRevision ??
+    serverObj?.api_rev ??
+    serverObj?.apiRev;
   const apiRev = typeof rawApiRev === "number" && Number.isFinite(rawApiRev) ? rawApiRev : null;
   const serverId =
+    (typeof parsed?.instance_id === "string" && parsed.instance_id.trim()) ||
+    (typeof parsed?.host_id === "string" && parsed.host_id.trim()) ||
     (typeof parsed?.server_id === "string" && parsed.server_id.trim()) ||
     (typeof serverObj?.id === "string" && serverObj.id.trim()) ||
     (typeof parsed?.id === "string" && parsed.id.trim()) ||
@@ -717,7 +780,7 @@ export async function probeRemoteRex(
 
 /**
  * Verify Rex is installed and reachable on BOTH ends:
- * 1. Local hub `rex --version`
+ * 1. Local hub `rex version`
  * 2. Remote machine `rex -S ssh://<target> whoami --json`
  *
  * Never falls back to SSH. Returns structured missing-end diagnosis (`none | local | remote | both`)
@@ -788,14 +851,14 @@ export async function probeRexBothEnds(
       remoteOk = false;
     }
   } else if (!local.notFound) {
-    // Local binary exists but `--version` failed; still probe remote to distinguish local-only vs both.
+    // Local binary exists but `rex version` failed; still probe remote to distinguish local-only vs both.
     const remote = await probeRemoteRex(machine, deps);
     remoteOk = remote.ok;
   }
 
   const missing = classifyRexMissingEnds(false, remoteOk);
   const error = formatRexFailureMessage({
-    action: "local CLI probe (--version)",
+    action: "local CLI probe (version)",
     target,
     command: local.command,
     exitCode: local.exitCode,
@@ -870,22 +933,15 @@ export async function rexRunBlock(
     }),
   );
   const parsed = parseFirstJsonObject(res.stdout);
-  const blockObj =
-    parsed?.block && typeof parsed.block === "object" && !Array.isArray(parsed.block)
-      ? (parsed.block as Record<string, unknown>)
-      : null;
-  const blockId =
-    (typeof parsed?.block_id === "string" && parsed.block_id.trim()) ||
-    (typeof parsed?.blockId === "string" && parsed.blockId.trim()) ||
-    (typeof blockObj?.id === "string" && blockObj.id.trim()) ||
-    (typeof parsed?.id === "string" && parsed.id.trim()) ||
-    "";
+  const blockId = extractRexBlockId(parsed);
 
   if (res.exitCode !== 0 || res.notFound || !blockId) {
     const missing: RexMissingEnd | undefined = res.notFound ? "local" : undefined;
     const stderr =
       res.stderr.trim() ||
-      (!blockId && res.exitCode === 0 ? `Missing block_id in rex run --json output: ${res.stdout.slice(0, 200)}` : "");
+      (!blockId && res.exitCode === 0
+        ? `Missing block_id/block_ids in rex run --json output: ${res.stdout.slice(0, 200)}`
+        : "");
     return {
       ok: false,
       command: displayCmd,
@@ -1018,16 +1074,32 @@ export async function rexBlockProcessStatus(
     };
   }
   const parsed = parseFirstJsonObject(res.stdout) ?? {};
-  const rawLastExit = parsed.last_exit ?? parsed.lastExit ?? parsed.exit_code ?? parsed.exitCode;
+  const rawLastExitField = parsed.last_exit ?? parsed.lastExit;
+  const lastExitObj =
+    rawLastExitField && typeof rawLastExitField === "object" && !Array.isArray(rawLastExitField)
+      ? (rawLastExitField as Record<string, unknown>)
+      : null;
+  const rawLastExit = lastExitObj
+    ? (lastExitObj.exit_code ?? lastExitObj.exitCode ?? lastExitObj.code)
+    : (rawLastExitField ?? parsed.exit_code ?? parsed.exitCode);
   const lastExit = typeof rawLastExit === "number" && Number.isFinite(rawLastExit) ? rawLastExit : null;
-  const rawPid = parsed.pid ?? parsed.child_pid;
+  const childObj =
+    parsed.child && typeof parsed.child === "object" && !Array.isArray(parsed.child)
+      ? (parsed.child as Record<string, unknown>)
+      : null;
+  const fgObj =
+    parsed.foreground && typeof parsed.foreground === "object" && !Array.isArray(parsed.foreground)
+      ? (parsed.foreground as Record<string, unknown>)
+      : null;
+  const rawPid = childObj?.pid ?? fgObj?.pid ?? parsed.pid ?? parsed.child_pid;
   const pid = typeof rawPid === "number" && Number.isInteger(rawPid) && rawPid > 0 ? rawPid : null;
+  const hasLastExit = rawLastExitField !== undefined && rawLastExitField !== null;
   const running =
     typeof parsed.running === "boolean"
       ? parsed.running
       : typeof parsed.alive === "boolean"
         ? parsed.alive
-        : lastExit === null;
+        : !hasLastExit && lastExit === null;
   return {
     ok: true,
     running,
@@ -1179,16 +1251,7 @@ export async function rexExecScript(
     }),
   );
   const parsed = parseFirstJsonObject(res.stdout);
-  const blockObj =
-    parsed?.block && typeof parsed.block === "object" && !Array.isArray(parsed.block)
-      ? (parsed.block as Record<string, unknown>)
-      : null;
-  const rawBlockId =
-    (typeof parsed?.block_id === "string" && parsed.block_id.trim()) ||
-    (typeof parsed?.blockId === "string" && parsed.blockId.trim()) ||
-    (typeof blockObj?.id === "string" && blockObj.id.trim()) ||
-    (typeof parsed?.id === "string" && parsed.id.trim()) ||
-    "";
+  const rawBlockId = extractRexBlockId(parsed);
   const blockId = SAFE_BLOCK_ID_RE.test(rawBlockId) ? rawBlockId : "";
 
   let capturedText = "";

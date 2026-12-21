@@ -918,9 +918,9 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
   it("probeRemoteMachineViaRex reports actionable error when Podman image is missing", async () => {
     const { machine } = makeMachine({ backend: "podman" });
     const runRex: RexRunner = async (_bin, args) => {
-      if (args[0] === "--version") return { exitCode: 0, stdout: "rex 1.0.2\n", stderr: "" };
-      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ version: "1.0.2", api_rev: 31 }), stderr: "" };
-      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-p" }), stderr: "" };
+      if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
+      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
+      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_ids: ["blk-p"] }), stderr: "" };
       if (args.includes("capture")) {
         return {
           exitCode: 0,
@@ -965,7 +965,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
       if (args.includes("run")) {
         const script = args[args.length - 1] ?? "";
         rexCalls.push({ cmd: args.join(" "), stdin: script });
-        return { exitCode: 0, stdout: JSON.stringify({ block_id: script.includes("REMOTE_HOME") ? "blk-h" : "blk-p" }), stderr: "" };
+        return { exitCode: 0, stdout: JSON.stringify({ block_ids: [script.includes("REMOTE_HOME") ? "blk-h" : "blk-p"] }), stderr: "" };
       }
       if (args.includes("capture")) {
         return { exitCode: 0, stdout: args.includes("blk-h") ? "REMOTE_HOME=/home/worker\n" : "", stderr: "" };
@@ -1436,8 +1436,8 @@ describe("static pi_ws_hub_token & automatic SSH remote provisioning (#1895)", (
     let lastScriptOut = "";
     const runRex: RexRunner = async (_bin, args) => {
       recordedArgv.push(args.join(" "));
-      if (args[0] === "--version") return { exitCode: 0, stdout: "rex 1.0.2\n", stderr: "" };
-      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ version: "1.0.2", api_rev: 31 }), stderr: "" };
+      if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
+      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
       if (args.includes("cp")) {
         const src = args[args.length - 2]!;
         const dest = args[args.length - 1]!.replace(/^:/, "");
@@ -1456,7 +1456,7 @@ describe("static pi_ws_hub_token & automatic SSH remote provisioning (#1895)", (
             GIT_CONFIG_NOSYSTEM: "1",
           },
         });
-        return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-prov-1" }), stderr: "" };
+        return { exitCode: 0, stdout: JSON.stringify({ block_ids: ["blk-prov-1"] }), stderr: "" };
       }
       if (args.includes("capture")) {
         return { exitCode: 0, stdout: lastScriptOut, stderr: "" };
