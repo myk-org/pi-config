@@ -96,9 +96,12 @@ interface WsHubClientBinding {
   readonly waitForReady?: (ctx?: unknown) => Promise<WsHubClient | null>;
 }
 
+export type WsHubClientChangedListener = (client: WsHubClient | null) => void;
+
 export interface WsHubBridgeSlot {
   client?: WsHubClientBinding;
   rpcHandlers?: Map<string, WsHubRpcHandlerEntry>;
+  clientChangedListeners?: Set<WsHubClientChangedListener>;
 }
 
 export interface SessionBridgeSlot {
@@ -716,6 +719,48 @@ export function consumeHumanRelayedImagePrompt(sessionKey?: string): boolean {
 
 // ── wsHub slot ──────────────────────────────────────────────────────────────
 
+/** Notify registered `onWsHubClientChanged` listeners for `sessionKey` (exact key match). */
+export function notifyWsHubClientChanged(client: WsHubClient | null, sessionKey?: string): void {
+  const key = normalizeBridgeSessionKey(sessionKey);
+  const listeners = getSessionSlot(key)?.wsHub?.clientChangedListeners;
+  if (!(listeners instanceof Set) || listeners.size === 0) return;
+  for (const listener of Array.from(listeners)) {
+    try {
+      listener(client);
+    } catch (err: any) {
+      log.warn("ws_hub_client_changed_listener_failed", {
+        sessionKey: key,
+        error: err?.message ?? String(err),
+      });
+    }
+  }
+}
+
+/**
+ * Subscribe to shared `WsHubClient` lifecycle replacements for `sessionKey`.
+ * Returns an idempotent unsubscribe callback that prunes empty bridge slots.
+ */
+export function onWsHubClientChanged(listener: WsHubClientChangedListener, sessionKey?: string): () => void {
+  const key = normalizeBridgeSessionKey(sessionKey);
+  const wsSlot = getOrCreateWsHubSlot(key);
+  if (!(wsSlot.clientChangedListeners instanceof Set)) {
+    wsSlot.clientChangedListeners = new Set<WsHubClientChangedListener>();
+  }
+  wsSlot.clientChangedListeners.add(listener);
+  log.debug("ws_hub_client_changed_subscribed", { sessionKey: key, listeners: wsSlot.clientChangedListeners.size });
+  return () => {
+    const map = getExistingBridgeMap();
+    const curSlot = map?.get(key)?.wsHub;
+    if (!curSlot?.clientChangedListeners) return;
+    if (!curSlot.clientChangedListeners.delete(listener)) return;
+    if (curSlot.clientChangedListeners.size === 0) {
+      delete curSlot.clientChangedListeners;
+    }
+    pruneSessionSlot(map, key);
+    log.debug("ws_hub_client_changed_unsubscribed", { sessionKey: key });
+  };
+}
+
 /** Publish the live `WsHubClient` getter for a session. Returns an idempotent unregister callback. */
 export function publishWsHubClient(
   getClient: () => WsHubClient | null,
@@ -724,20 +769,38 @@ export function publishWsHubClient(
   waitForReady?: (ctx?: unknown) => Promise<WsHubClient | null>,
 ): () => void {
   const key = normalizeBridgeSessionKey(sessionKey);
+  const wsSlot = getOrCreateWsHubSlot(key);
+  const hadPrevious = Boolean(wsSlot.client);
   const binding: WsHubClientBinding = {
     getClient,
     ...(onHandlersChanged ? { onHandlersChanged } : {}),
     ...(waitForReady ? { waitForReady } : {}),
   };
-  getOrCreateWsHubSlot(key).client = binding;
+  wsSlot.client = binding;
   log.debug("ws_hub_client_bridge_published", { sessionKey: key });
+  let initialClient: WsHubClient | null = null;
+  try {
+    initialClient = getClient() ?? null;
+  } catch {
+    initialClient = null;
+  }
+  const initialClientSid = initialClient?.getSessionId?.()?.trim();
+  const initialMatchesKey =
+    initialClient === null ||
+    key === DEFAULT_BRIDGE_SESSION_KEY ||
+    !initialClientSid ||
+    initialClientSid === key;
+  if ((hadPrevious || initialClient !== null) && initialMatchesKey) {
+    notifyWsHubClientChanged(initialClient, key);
+  }
   return () => {
     const map = getExistingBridgeMap();
-    const wsSlot = map?.get(key)?.wsHub;
-    if (wsSlot && wsSlot.client === binding) {
-      delete wsSlot.client;
+    const curSlot = map?.get(key)?.wsHub;
+    if (curSlot && curSlot.client === binding) {
+      delete curSlot.client;
       pruneSessionSlot(map, key);
       log.debug("ws_hub_client_bridge_unregistered", { sessionKey: key });
+      notifyWsHubClientChanged(null, key);
     }
   };
 }

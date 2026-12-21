@@ -75,6 +75,7 @@ import {
   type TokenUsage,
 } from "../shared/session-usage.js";
 import {
+  DEFAULT_BRIDGE_SESSION_KEY,
   hasPublishedWsHubClientProvider,
   markHumanRelayedImagePrompt,
   markHumanRelayedPrompt,
@@ -2685,6 +2686,7 @@ export function registerPidash(
   };
 
   let unsubSettingsWatch: (() => void) | null = null;
+  let unsubWsClientReady: (() => void) | null = null;
 
   const client = createDaemonClient<{ git: GitStatus; worktrees: WorktreeSummary | null }>(pi, {
     name: "pidash",
@@ -2727,9 +2729,11 @@ export function registerPidash(
         const activeCtx = client.lastCtx ?? execCtx;
         const bridgeKey = resolveBridgeSessionKey(activeCtx);
         const canUseSharedHub = !opts.wsHubUrl && !opts.port;
+        const livePublished = canUseSharedHub ? publishedWsHubClient(bridgeKey) : null;
         const shared =
-          attachedSharedHubClient ??
-          (canUseSharedHub ? publishedWsHubClient(bridgeKey) : null);
+          (attachedSharedHubClient && (!livePublished || attachedSharedHubClient === livePublished)
+            ? attachedSharedHubClient
+            : null) ?? livePublished;
         if (shared) {
           attachedSharedHubClient = shared;
           return createSharedWsHubSocketAdapter(shared, async (inner) => {
@@ -3192,6 +3196,10 @@ export function registerPidash(
         unsubSettingsWatch();
         unsubSettingsWatch = null;
       }
+      if (unsubWsClientReady) {
+        try { unsubWsClientReady(); } catch {}
+        unsubWsClientReady = null;
+      }
       clearSlotTooltip("pidash");
       const cleared = clearPendingUiRequests(pendingUiStore);
       if (cleared > 0) log.debug("cleared pending UI requests on session_shutdown", { count: cleared });
@@ -3274,14 +3282,36 @@ export function registerPidash(
     },
   );
 
-  // Re-attach immediately if ws-hub publishes its shared client after an earlier deferred open.
-  pi.events.on("ws-hub:client-ready", () => {
-    if (client.shuttingDown || client.connected) return;
+  // Re-attach immediately if ws-hub publishes or replaces its shared client (e.g. /pi-ws restart).
+  const rawUnsubWsClientReady = pi.events.on("ws-hub:client-ready", (data: unknown) => {
+    if (client.shuttingDown) return;
+    const payload = data as { client?: WsHubClient | null; sessionKey?: string } | undefined;
     const ctx = client.lastCtx ?? execCtx;
+    const bridgeKey = ctx ? resolveBridgeSessionKey(ctx) : DEFAULT_BRIDGE_SESSION_KEY;
+    if (
+      typeof payload?.sessionKey === "string" &&
+      payload.sessionKey &&
+      bridgeKey !== DEFAULT_BRIDGE_SESSION_KEY &&
+      payload.sessionKey !== DEFAULT_BRIDGE_SESSION_KEY &&
+      payload.sessionKey !== bridgeKey
+    ) {
+      return;
+    }
+    const nextClient = payload?.client ?? null;
+    if (client.connected) {
+      if (!attachedSharedHubClient || !nextClient || attachedSharedHubClient === nextClient) {
+        return;
+      }
+      attachedSharedHubClient = null;
+      client.disconnect();
+    } else if (attachedSharedHubClient && nextClient && attachedSharedHubClient !== nextClient) {
+      attachedSharedHubClient = null;
+    }
     if (ctx && isLiveExtensionCtx(ctx) && isPidashEnabled(ctx) && canConnectCtx(ctx)) {
       void client.connect(ctx);
     }
   });
+  unsubWsClientReady = typeof rawUnsubWsClientReady === "function" ? rawUnsubWsClientReady : null;
 
   // ── forward() helper ──────────────────────────────────────────────
 
