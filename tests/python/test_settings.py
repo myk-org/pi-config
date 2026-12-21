@@ -1502,6 +1502,7 @@ def test_collect_home_stop_dirs_handles_missing_passwd_entry(
     _nested_settings: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     pwd = pytest.importorskip("pwd")
     fake_home = tmp_path / "no-passwd-home"
@@ -1515,8 +1516,16 @@ def test_collect_home_stop_dirs_handles_missing_passwd_entry(
     monkeypatch.setattr(pwd, "getpwuid", _missing_uid)
     monkeypatch.setattr(settings_commands, "_PASSWD_HOME_LOOKUP_LOGGED", False)
 
-    stops = settings_commands._collect_home_stop_dirs()
-    assert os.path.realpath(fake_home) in stops
+    with caplog.at_level(logging.WARNING, logger="myk_pi_tools.settings.commands"):
+        stops_first = settings_commands._collect_home_stop_dirs()
+        stops_second = settings_commands._collect_home_stop_dirs()
+
+    assert os.path.realpath(fake_home) in stops_first
+    assert os.path.realpath(fake_home) in stops_second
+    assert settings_commands._PASSWD_HOME_LOOKUP_LOGGED is True
+    passwd_warnings = [rec for rec in caplog.records if "passwd_home_lookup_failed" in rec.getMessage()]
+    assert len(passwd_warnings) == 1
+    assert passwd_warnings[0].levelno == logging.WARNING
 
 
 def test_nested_repo_stops_at_tmpdir_boundary(_nested_settings: Path, monkeypatch: pytest.MonkeyPatch) -> None:

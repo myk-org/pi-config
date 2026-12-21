@@ -409,12 +409,16 @@ def _collect_home_stop_dirs() -> set[str]:
     _add(os.environ.get("HOME"))
     try:
         import pwd
-
-        _add(pwd.getpwuid(os.getuid()).pw_dir)
-    except (ImportError, AttributeError, KeyError, OSError) as exc:
-        if not _PASSWD_HOME_LOOKUP_LOGGED:
-            _PASSWD_HOME_LOOKUP_LOGGED = True
-            log.debug("passwd_home_lookup_failed error=%s", exc)
+    except ImportError:
+        pass
+    else:
+        if hasattr(os, "getuid"):
+            try:
+                _add(pwd.getpwuid(os.getuid()).pw_dir)
+            except (KeyError, OSError) as exc:
+                if not _PASSWD_HOME_LOOKUP_LOGGED:
+                    _PASSWD_HOME_LOOKUP_LOGGED = True
+                    log.warning("passwd_home_lookup_failed error=%s", exc)
     return homes
 
 

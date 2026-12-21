@@ -1249,9 +1249,11 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     const repo = join(fakeHome, "my-repo");
     initRepo(repo);
 
+    const warnEvents: Array<{ msg: string; ctx?: object }> = [];
     const prevHome = process.env.HOME;
     try {
       process.env.HOME = fakeHome;
+      setSettingsLogger({ warn: (msg, ctx) => warnEvents.push({ msg, ctx }) });
       setUserHomeResolverForTests(() => {
         throw new Error("ENOENT: no /etc/passwd entry");
       });
@@ -1260,6 +1262,11 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
       const roots = resolveProjectSettingsRoots(repo);
       assert.equal(roots.includes(realpathSync(fakeHome)), false);
       assert.equal(resolveSetting(repo, "dco", { verifyFresh: true })?.source, "G");
+      resolveProjectSettingsRoots(repo);
+
+      const passwdWarns = warnEvents.filter((e) => e.msg === "passwd_home_lookup_failed");
+      assert.equal(passwdWarns.length, 1);
+      assert.match(String((passwdWarns[0]?.ctx as { error?: string } | undefined)?.error ?? ""), /ENOENT/);
     } finally {
       if (prevHome === undefined) delete process.env.HOME;
       else process.env.HOME = prevHome;

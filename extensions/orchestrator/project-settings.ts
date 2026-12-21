@@ -1601,7 +1601,7 @@ function readPasswdHomeDir(): string | null {
   } catch (err) {
     if (!passwdHomeLookupErrorLogged) {
       passwdHomeLookupErrorLogged = true;
-      log.debug("passwd_home_lookup_failed", {
+      log.warn("passwd_home_lookup_failed", {
         error: err instanceof Error ? err.message : String(err),
       });
     }
