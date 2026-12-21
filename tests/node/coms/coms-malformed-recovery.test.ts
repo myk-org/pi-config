@@ -8,6 +8,7 @@ import { join } from "node:path";
 
 import comsP2p from "../../../extensions/coms/coms-p2p.js";
 import { registerMalformedResponseRecovery } from "../../../extensions/orchestrator/malformed-response-recovery.js";
+import { registerToolArgGuard } from "../../../extensions/orchestrator/tool-arg-guard.js";
 import { resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
 import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
@@ -58,6 +59,7 @@ const malformedAssistant = () => ({ role: "assistant", stopReason: "error", rawS
 async function startPeer(opts: {
   name: string; sessionId: string; project: string; cwd: string;
   registerRecoveryOrder?: "orchestrator-first" | "coms-first"; maxRetries?: number;
+  withToolArgGuard?: boolean;
   sendMessageImpl?: (msg: any) => Promise<void> | void;
 }): Promise<PeerHarness> {
   const tools = new Map<string, any>(), handlers = new Map<string, Handler[]>(), messages: any[] = [];
@@ -72,8 +74,12 @@ async function startPeer(opts: {
   };
   withSubagentChildEnv(undefined, () => {
     const recOpts = opts.maxRetries !== undefined ? { maxRetries: opts.maxRetries } : undefined;
-    if (opts.registerRecoveryOrder === "orchestrator-first") { registerMalformedResponseRecovery(fakePi, recOpts); comsP2p(fakePi); }
-    else if (opts.registerRecoveryOrder === "coms-first") { comsP2p(fakePi); registerMalformedResponseRecovery(fakePi, recOpts); }
+    const registerOrchestratorGuards = () => {
+      registerMalformedResponseRecovery(fakePi, recOpts);
+      if (opts.withToolArgGuard) registerToolArgGuard(fakePi);
+    };
+    if (opts.registerRecoveryOrder === "orchestrator-first") { registerOrchestratorGuards(); comsP2p(fakePi); }
+    else if (opts.registerRecoveryOrder === "coms-first") { comsP2p(fakePi); registerOrchestratorGuards(); }
     else comsP2p(fakePi);
   });
   (globalThis as any).__piConfigSessionId = opts.sessionId;
@@ -145,5 +151,115 @@ describe("COMS malformed-response recovery coordination (#1333)", { concurrency:
     await rExh.emit("agent_end", { messages: [malformedAssistant()] });
     await waitUntil(async () => (await sender.tools.get("coms_get").execute("ge", { msg_id: mExh })).details.status === "complete");
     assert.equal(rExh.messages.filter((m) => m?.customType === "malformed-response-recovery").length, 1);
+  });
+
+  it("defers COMS finalization until tool-arg-guard retry completes in coms-first order (#1988)", async () => {
+    const workspace = makeWorkspace();
+    const sender = await startPeer({ name: "sender", sessionId: "s-arg-cf", project: "p-arg-cf", cwd: workspace });
+    const receiver = await startPeer({
+      name: "receiver",
+      sessionId: "r-arg-cf",
+      project: "p-arg-cf",
+      cwd: workspace,
+      registerRecoveryOrder: "coms-first",
+      withToolArgGuard: true,
+    });
+
+    const msgId = (await sender.tools.get("coms_send").execute("s1", { target: "receiver", prompt: "run cmd" })).details.msg_id as string;
+    await receiver.emit("agent_start", {});
+    await deliverInbound(receiver, msgId);
+
+    await receiver.emit("tool_execution_end", {
+      toolName: "bash",
+      toolCallId: "call-1",
+      isError: true,
+      result: 'Validation failed for tool "bash":\n  - command: missing',
+    });
+    const firstMsg = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "premature" }] };
+    await receiver.emit("turn_end", { type: "turn_end", turnIndex: 0, message: firstMsg, toolResults: [] });
+    await receiver.emit("agent_end", { messages: [firstMsg] });
+
+    assert.equal(receiver.messages.filter((m) => m?.customType === "tool-arg-rejected").length, 1);
+    assert.equal((await sender.tools.get("coms_get").execute("gp", { msg_id: msgId })).details.status, "pending");
+
+    const retriedMsg = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "retried-ok" }] };
+    await receiver.emit("agent_start", {});
+    await receiver.emit("tool_execution_end", { toolName: "bash", toolCallId: "call-2", isError: false, durationMs: 5, result: "ok" });
+    await receiver.emit("turn_end", { type: "turn_end", turnIndex: 0, message: retriedMsg, toolResults: [] });
+    await receiver.emit("agent_end", { messages: [retriedMsg] });
+
+    await waitUntil(async () => (await sender.tools.get("coms_get").execute("gw", { msg_id: msgId })).details.status === "complete");
+    assert.equal((await sender.tools.get("coms_get").execute("gd", { msg_id: msgId })).details.response, "retried-ok");
+  });
+
+  it("defers COMS finalization until tool-arg-guard retry completes in orchestrator-first order (#1988)", async () => {
+    const workspace = makeWorkspace();
+    const sender = await startPeer({ name: "sender", sessionId: "s-arg-of", project: "p-arg-of", cwd: workspace });
+    const receiver = await startPeer({
+      name: "receiver",
+      sessionId: "r-arg-of",
+      project: "p-arg-of",
+      cwd: workspace,
+      registerRecoveryOrder: "orchestrator-first",
+      withToolArgGuard: true,
+    });
+
+    const msgId = (await sender.tools.get("coms_send").execute("s1", { target: "receiver", prompt: "run cmd" })).details.msg_id as string;
+    await receiver.emit("agent_start", {});
+    await deliverInbound(receiver, msgId);
+
+    await receiver.emit("tool_execution_end", {
+      toolName: "bash",
+      toolCallId: "call-1",
+      isError: true,
+      result: 'Validation failed for tool "bash":\n  - command: missing',
+    });
+    const firstMsg = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "premature" }] };
+    await receiver.emit("turn_end", { type: "turn_end", turnIndex: 0, message: firstMsg, toolResults: [] });
+    await receiver.emit("agent_end", { messages: [firstMsg] });
+
+    assert.equal(receiver.messages.filter((m) => m?.customType === "tool-arg-rejected").length, 1);
+    assert.equal((await sender.tools.get("coms_get").execute("gp", { msg_id: msgId })).details.status, "pending");
+
+    const retriedMsg = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "retried-of" }] };
+    await receiver.emit("agent_start", {});
+    await receiver.emit("turn_end", { type: "turn_end", turnIndex: 0, message: retriedMsg, toolResults: [] });
+    await receiver.emit("agent_end", { messages: [retriedMsg] });
+
+    await waitUntil(async () => (await sender.tools.get("coms_get").execute("gw", { msg_id: msgId })).details.status === "complete");
+    assert.equal((await sender.tools.get("coms_get").execute("gd", { msg_id: msgId })).details.response, "retried-of");
+  });
+
+  it("finalizes deferred COMS inbound when tool-arg-guard sendSystemNote rejects (#1988)", async () => {
+    const workspace = makeWorkspace();
+    const sender = await startPeer({ name: "sender", sessionId: "s-arg-err", project: "p-arg-err", cwd: workspace });
+    const receiver = await startPeer({
+      name: "receiver",
+      sessionId: "r-arg-err",
+      project: "p-arg-err",
+      cwd: workspace,
+      registerRecoveryOrder: "coms-first",
+      withToolArgGuard: true,
+      sendMessageImpl: async (m) => {
+        if (m?.customType === "tool-arg-rejected") throw new Error("transport closed");
+      },
+    });
+
+    const msgId = (await sender.tools.get("coms_send").execute("s1", { target: "receiver", prompt: "run cmd" })).details.msg_id as string;
+    await receiver.emit("agent_start", {});
+    await deliverInbound(receiver, msgId);
+
+    await receiver.emit("tool_execution_end", {
+      toolName: "bash",
+      toolCallId: "call-1",
+      isError: true,
+      result: 'Validation failed for tool "bash":\n  - command: missing',
+    });
+    const firstMsg = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "fallback-reply" }] };
+    await receiver.emit("turn_end", { type: "turn_end", turnIndex: 0, message: firstMsg, toolResults: [] });
+    await receiver.emit("agent_end", { messages: [firstMsg] });
+
+    await waitUntil(async () => (await sender.tools.get("coms_get").execute("gw", { msg_id: msgId })).details.status === "complete");
+    assert.equal((await sender.tools.get("coms_get").execute("gd", { msg_id: msgId })).details.response, "fallback-reply");
   });
 });

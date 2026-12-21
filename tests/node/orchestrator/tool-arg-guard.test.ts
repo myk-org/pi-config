@@ -6,29 +6,39 @@
  * later in the same turn, and flushes only still-unresolved rejections on
  * `agent_end` as a follow-up turn.
  */
-import { describe, it } from "node:test";
+import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { isArgumentRejection, registerToolArgGuard, rejectionReason, resultText } from "../../../extensions/orchestrator/tool-arg-guard.js";
+import {
+  onMalformedRecoveryAborted,
+  resetSessionBridge,
+  shouldDeferForMalformedRecovery,
+} from "../../../extensions/shared/session-bridge.js";
 
-function fakePi() {
+afterEach(() => {
+  resetSessionBridge({ all: true });
+});
+
+function fakePi(opts?: { sendMessageImpl?: (message: any, options?: any) => Promise<void> | void }) {
   const notes: Array<{ content: string; customType?: string }> = [];
   const options: any[] = [];
-  const handlers: Record<string, Array<(event: any) => any>> = {};
+  const handlers: Record<string, Array<(event: any, ctx?: any) => any>> = {};
   const pi: any = {
-    on(name: string, handler: (event: any) => any) {
+    on(name: string, handler: (event: any, ctx?: any) => any) {
       (handlers[name] ??= []).push(handler);
     },
-    async sendMessage(message: any, opts?: any) {
+    async sendMessage(message: any, sendOpts?: any) {
+      if (opts?.sendMessageImpl) await opts.sendMessageImpl(message, sendOpts);
       notes.push(message);
-      options.push(opts);
+      options.push(sendOpts);
     },
   };
   return {
     pi,
     notes,
     options,
-    fire: async (name: string, event: any) => {
-      for (const h of handlers[name] ?? []) await h(event);
+    fire: async (name: string, event: any, ctx?: any) => {
+      for (const h of handlers[name] ?? []) await h(event, ctx);
     },
   };
 }
@@ -70,7 +80,7 @@ describe("tool-arg-guard", () => {
     assert.match(h.notes[0].content, /did NOT execute/);
   });
 
-  it("suppresses stale followUp when the rejected tool is retried and succeeds in the same turn", async () => {
+  it("suppresses stale followUp after an in-turn retry succeeds", async () => {
     const h = fakePi();
     registerToolArgGuard(h.pi);
     await h.fire("tool_execution_end", validationError);
@@ -83,6 +93,79 @@ describe("tool-arg-guard", () => {
     });
     await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
     assert.equal(h.notes.length, 0, "resolved rejection must not trigger a stale followUp");
+  });
+
+  it("keeps pending rejection when a parallel sibling call to the same tool succeeds", async () => {
+    const h = fakePi();
+    registerToolArgGuard(h.pi);
+    await h.fire("turn_start", {});
+    await h.fire("message_end", {
+      message: {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "call-1", name: "bash", arguments: { path: "/tmp/x" } },
+          { type: "toolCall", id: "call-2", name: "bash", arguments: { command: "pwd" } },
+        ],
+      },
+    });
+    await h.fire("tool_execution_end", validationError);
+    await h.fire("tool_execution_end", {
+      toolName: "bash",
+      toolCallId: "call-2",
+      isError: false,
+      durationMs: 6,
+      result: "/workspace",
+    });
+    await h.fire("turn_end", {});
+    await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
+
+    assert.equal(h.notes.length, 1, "sibling success in the same batch must not hide the rejected call");
+    assert.match(h.notes[0].content, /Your bash call was REJECTED/);
+    assert.match(h.notes[0].content, /command: missing/);
+  });
+
+  it("clears pending rejection when a later turn retry of the same tool succeeds", async () => {
+    const h = fakePi();
+    registerToolArgGuard(h.pi);
+    await h.fire("turn_start", {});
+    await h.fire("message_end", {
+      message: {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "call-1", name: "bash", arguments: { path: "/tmp/x" } },
+          { type: "toolCall", id: "call-2", name: "bash", arguments: { command: "pwd" } },
+        ],
+      },
+    });
+    await h.fire("tool_execution_end", validationError);
+    await h.fire("tool_execution_end", {
+      toolName: "bash",
+      toolCallId: "call-2",
+      isError: false,
+      durationMs: 6,
+      result: "/workspace",
+    });
+    await h.fire("turn_end", {});
+
+    // Next turn retries bash with valid arguments
+    await h.fire("turn_start", {});
+    await h.fire("message_end", {
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "call-3", name: "bash", arguments: { command: "ls /tmp/x" } }],
+      },
+    });
+    await h.fire("tool_execution_end", {
+      toolName: "bash",
+      toolCallId: "call-3",
+      isError: false,
+      durationMs: 9,
+      result: "ok",
+    });
+    await h.fire("turn_end", {});
+    await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
+
+    assert.equal(h.notes.length, 0, "subsequent retry turn must resolve the prior rejection");
   });
 
   it("emits a single followUp with the latest reason when a rejected tool fails validation again", async () => {
@@ -102,7 +185,7 @@ describe("tool-arg-guard", () => {
     assert.doesNotMatch(h.notes[0].content, /command: missing/);
   });
 
-  it("emits followUp only for the unresolved tool when two distinct tools are rejected and one succeeds", async () => {
+  it("keeps followUp only for the tool that was not retried", async () => {
     const h = fakePi();
     registerToolArgGuard(h.pi);
     await h.fire("tool_execution_end", validationError);
@@ -128,11 +211,32 @@ describe("tool-arg-guard", () => {
     assert.doesNotMatch(h.notes[0].content, /Your bash call/);
   });
 
-  it("clears pending rejections on aborted agent_end without forcing a retry", async () => {
+  it("emits one combined followUp when multiple tools remain unresolved at agent_end", async () => {
     const h = fakePi();
     registerToolArgGuard(h.pi);
+    await h.fire("tool_execution_end", validationError);
+    await h.fire("tool_execution_end", {
+      toolName: "write",
+      toolCallId: "call-2",
+      isError: true,
+      result: 'Validation failed for tool "write":\n  - content: missing\n\nReceived arguments:\n{\n  "path": "/tmp/a"\n}',
+    });
+    await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
 
-    // Abort signaled via last assistant message stopReason (Pi's AgentEndEvent shape)
+    assert.equal(h.notes.length, 1, "multiple unresolved tools must share a single followUp");
+    assert.equal(h.notes[0].customType, "tool-arg-rejected");
+    assert.equal(h.options[0]?.triggerTurn, true);
+    assert.equal(h.options[0]?.deliverAs, "followUp");
+    assert.match(h.notes[0].content, /2 tool calls were REJECTED/);
+    assert.match(h.notes[0].content, /- bash:/);
+    assert.match(h.notes[0].content, /command: missing/);
+    assert.match(h.notes[0].content, /- write:/);
+    assert.match(h.notes[0].content, /content: missing/);
+  });
+
+  it("clears pending rejections on aborted assistant message stopReason", async () => {
+    const h = fakePi();
+    registerToolArgGuard(h.pi);
     await h.fire("tool_execution_end", validationError);
     await h.fire("agent_end", {
       messages: [
@@ -141,11 +245,13 @@ describe("tool-arg-guard", () => {
       ],
     });
     assert.equal(h.notes.length, 0);
-    // Must not leak into a later normal agent_end
     await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
     assert.equal(h.notes.length, 0);
+  });
 
-    // Abort signaled via top-level stopReason
+  it("clears pending rejections on direct agent_end stopReason aborted", async () => {
+    const h = fakePi();
+    registerToolArgGuard(h.pi);
     await h.fire("tool_execution_end", validationError);
     await h.fire("agent_end", { stopReason: "aborted" });
     assert.equal(h.notes.length, 0);
@@ -153,19 +259,79 @@ describe("tool-arg-guard", () => {
     assert.equal(h.notes.length, 0);
   });
 
-  it("clears pending rejections cleanly on agent_start, session_start (switch), and session_shutdown", async () => {
-    for (const [eventName, payload] of [
-      ["agent_start", {}],
-      ["session_start", { reason: "resume" }],
-      ["session_shutdown", {}],
-    ] as const) {
-      const h = fakePi();
-      registerToolArgGuard(h.pi);
-      await h.fire("tool_execution_end", validationError);
-      await h.fire(eventName, payload);
-      await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
-      assert.equal(h.notes.length, 0, `${eventName} must clear pending rejections`);
-    }
+  it("clears pending rejections on agent_start", async () => {
+    const h = fakePi();
+    registerToolArgGuard(h.pi);
+    await h.fire("tool_execution_end", validationError);
+    await h.fire("agent_start", {});
+    await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
+    assert.equal(h.notes.length, 0);
+  });
+
+  it("clears pending rejections on session_start switch", async () => {
+    const h = fakePi();
+    registerToolArgGuard(h.pi);
+    await h.fire("tool_execution_end", validationError);
+    await h.fire("session_start", { reason: "resume" });
+    await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
+    assert.equal(h.notes.length, 0);
+  });
+
+  it("clears pending rejections on session_shutdown", async () => {
+    const h = fakePi();
+    registerToolArgGuard(h.pi);
+    await h.fire("tool_execution_end", validationError);
+    await h.fire("session_shutdown", {});
+    await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
+    assert.equal(h.notes.length, 0);
+  });
+
+  it("defers COMS finalization via session bridge while an unresolved rejection is pending", async () => {
+    const h = fakePi();
+    registerToolArgGuard(h.pi);
+    const ctx = { sessionManager: { getSessionId: () => "sess-guard" } };
+    await h.fire("session_start", { reason: "startup" }, ctx);
+
+    const stopMsgs = [{ role: "assistant", stopReason: "stop" }];
+    assert.equal(shouldDeferForMalformedRecovery(stopMsgs, "sess-guard"), false);
+
+    await h.fire("tool_execution_end", validationError, ctx);
+    assert.equal(shouldDeferForMalformedRecovery(stopMsgs, "sess-guard"), true);
+    assert.equal(
+      shouldDeferForMalformedRecovery([{ role: "assistant", stopReason: "aborted" }], "sess-guard"),
+      false,
+    );
+
+    await h.fire("agent_end", { messages: stopMsgs }, ctx);
+    assert.equal(h.notes.length, 1);
+    assert.equal(shouldDeferForMalformedRecovery(stopMsgs, "sess-guard"), true);
+
+    await h.fire("agent_start", {}, ctx);
+    assert.equal(shouldDeferForMalformedRecovery([{ role: "assistant", stopReason: "stop" }], "sess-guard"), false);
+  });
+
+  it("notifies COMS recovery abort listeners when queuing the retry followUp fails", async () => {
+    const h = fakePi({
+      sendMessageImpl: async () => {
+        throw new Error("transport closed");
+      },
+    });
+    registerToolArgGuard(h.pi);
+    const ctx = { sessionManager: { getSessionId: () => "sess-guard-err" } };
+    await h.fire("session_start", { reason: "startup" }, ctx);
+
+    let aborted = 0;
+    const unsub = onMalformedRecoveryAborted(() => {
+      aborted += 1;
+    }, "sess-guard-err");
+
+    await h.fire("tool_execution_end", validationError, ctx);
+    const stopMsgs = [{ role: "assistant", stopReason: "stop" }];
+    await h.fire("agent_end", { messages: stopMsgs }, ctx);
+
+    assert.equal(aborted, 1);
+    assert.equal(shouldDeferForMalformedRecovery(stopMsgs, "sess-guard-err"), false);
+    unsub();
   });
 
   it("stays quiet when the tool ran and failed — other hooks own that", async () => {

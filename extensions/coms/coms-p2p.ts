@@ -1456,9 +1456,10 @@ export function createComsPeerRuntime(
 	const pendingReplyCleanupTimers = new Set<NodeJS.Timeout>();
 	let currentCtx: ExtensionContext | null = null;
 	let currentInbound: InboundContext | null = null;
-	/** Inbound msg_id deferred on agent_end while malformed-response recovery runs (#1333). */
+	/** Inbound msg_id deferred on agent_end while recovery runs (#1333, #1988). */
 	let deferredRecoveryInboundId: string | null = null;
 	let deferredRecoveryCtx: ExtensionContext | null = null;
+	let deferredRecoveryMessage: any = undefined;
 	let recoverySessionKey: string = DEFAULT_BRIDGE_SESSION_KEY;
 	let unsubMalformedRecoveryAborted: (() => void) | null = null;
 	/** True once Pi emits message_start for currentInbound (#1226). */
@@ -3233,11 +3234,13 @@ export function createComsPeerRuntime(
 			if (shuttingDown || !identity || !currentInbound || !inboundDelivered || finalizingInbound) return;
 			if (deferredRecoveryInboundId !== currentInbound.msg_id) return;
 			const ctx = deferredRecoveryCtx ?? currentCtx;
+			const assistantMsg = deferredRecoveryMessage;
 			deferredRecoveryInboundId = null;
 			deferredRecoveryCtx = null;
+			deferredRecoveryMessage = undefined;
 			if (!ctx) return;
 			log.warn("malformed_recovery_aborted_finalize", currentInbound.msg_id);
-			void finalizeCurrentInbound(ctx);
+			void finalizeCurrentInbound(ctx, assistantMsg);
 		}, recoverySessionKey);
 	}
 
@@ -3331,6 +3334,7 @@ export function createComsPeerRuntime(
 		unsubMalformedRecoveryAborted = null;
 		deferredRecoveryInboundId = null;
 		deferredRecoveryCtx = null;
+		deferredRecoveryMessage = undefined;
 		recoverySessionKey = DEFAULT_BRIDGE_SESSION_KEY;
 		if (reloadDrainTimer) { try { clearTimeout(reloadDrainTimer); } catch { /* ignore */ } reloadDrainTimer = null; }
 		lastReloadHandoff = null;
@@ -3821,6 +3825,7 @@ export function createComsPeerRuntime(
 		registerPoolVisibilityListeners();
 		deferredRecoveryInboundId = null;
 		deferredRecoveryCtx = null;
+		deferredRecoveryMessage = undefined;
 		const startBridgeKey = resolveComsRecoverySessionKey(ctx, piSessionId);
 		subscribeMalformedRecoveryAborted(startBridgeKey);
 		syncHasBusyComsPeersBridge(startBridgeKey);
@@ -5907,6 +5912,7 @@ Do not respond to this message.`;
 			currentInbound = null;
 			deferredRecoveryInboundId = null;
 			deferredRecoveryCtx = null;
+			deferredRecoveryMessage = undefined;
 			inboundDelivered = false;
 			agentRunningUserTurn = false;
 
@@ -6114,6 +6120,10 @@ Do not respond to this message.`;
 			recoverySessionKey !== DEFAULT_BRIDGE_SESSION_KEY ? recoverySessionKey : undefined,
 		);
 		if (hasStreamLoopAborted(activeRecoveryKey)) return;
+		if (shouldDeferForMalformedRecovery(msg ? [msg] : [], activeRecoveryKey)) {
+			log.debug("turn_end_defer_for_recovery", currentInbound.msg_id);
+			return;
+		}
 		const toolResults = Array.isArray(event?.toolResults) ? event.toolResults : [];
 		const hasToolCalls = Array.isArray(msg?.content) && msg.content.some((b: any) => b && b.type === "toolCall");
 		if (toolResults.length > 0 || hasToolCalls) return;
@@ -6275,8 +6285,14 @@ Do not respond to this message.`;
 				return;
 			}
 			if (shouldDeferForMalformedRecovery((event as any)?.messages, activeRecoveryKey)) {
+				const msgs = Array.isArray((event as any)?.messages) ? (event as any).messages : [];
+				let lastAssistant: any = undefined;
+				for (let i = msgs.length - 1; i >= 0; i -= 1) {
+					if (msgs[i]?.role === "assistant") { lastAssistant = msgs[i]; break; }
+				}
 				deferredRecoveryInboundId = currentInbound.msg_id;
 				deferredRecoveryCtx = ctx;
+				deferredRecoveryMessage = lastAssistant;
 				log.info("agent_end_deferred_for_malformed_recovery", currentInbound.msg_id);
 				return;
 			}
@@ -7021,6 +7037,7 @@ Do not respond to this message.`;
 		recoverySessionKey = DEFAULT_BRIDGE_SESSION_KEY;
 		deferredRecoveryInboundId = null;
 		deferredRecoveryCtx = null;
+		deferredRecoveryMessage = undefined;
 		if (shutdownCtx && isLiveExtensionCtx(shutdownCtx) && shutdownCtx.hasUI) {
 			try { shutdownCtx.ui.setWidget("coms-pool", undefined); } catch { /* ignore */ }
 			try { shutdownCtx.ui.setStatus("coms", undefined); } catch { /* ignore */ }
