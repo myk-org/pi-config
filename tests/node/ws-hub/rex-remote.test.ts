@@ -828,13 +828,21 @@ describe("Rex transport operations", () => {
           spec: { httpsUrl: "https://github.com/myk-org/pi-config.git", branch: "dev", headSha: "abcdef123456" }, // pragma: allowlist secret
         }),
         resolveGithubToken: () => "ghp_super_secret_token",
+        syncPiConfig: async (_m, remoteHome) => ({
+          ok: true,
+          remoteDir: `${remoteHome}/.pi/remote-runtime/pi-orchestrator-config-0123456789abcdef`,
+          entrypointPath: `${remoteHome}/.pi/remote-runtime/pi-orchestrator-config-0123456789abcdef/scripts/podman-peer-entrypoint.sh`,
+          hash: "0123456789abcdef",
+          cached: true,
+          fileCount: 42,
+        }),
         mintToken: async () => ({ tokenId: "tok-1", token: "pirm_secret_ws_token" }),
         collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
         upsertSupervision: async () => true,
         rexDeps: { runRex, env: {} },
       },
     });
-    assert.equal(res.ok, true);
+    assert.equal(res.ok, true, res.message);
     if (res.ok) {
       assert.equal(res.rexBlockId, "blk-peer-42");
     }
@@ -1825,13 +1833,21 @@ describe("Rex hardening helpers", () => {
           spec: { httpsUrl: "https://github.com/myk-org/pi-config.git", branch: "dev", headSha: "abcdef123456" }, // pragma: allowlist secret
         }),
         resolveGithubToken: () => "",
+        syncPiConfig: async (_m, remoteHome) => ({
+          ok: true,
+          remoteDir: `${remoteHome}/.pi/remote-runtime/pi-orchestrator-config-0123456789abcdef`,
+          entrypointPath: `${remoteHome}/.pi/remote-runtime/pi-orchestrator-config-0123456789abcdef/scripts/podman-peer-entrypoint.sh`,
+          hash: "0123456789abcdef",
+          cached: true,
+          fileCount: 42,
+        }),
         mintToken: async () => ({ tokenId: "tok-f1", token: "pirm_fwd_tok" }),
         collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
         upsertSupervision: async () => true,
         rexDeps: { runRex, env: {} },
       },
     });
-    assert.equal(res.ok, true);
+    assert.equal(res.ok, true, res.message);
     const launchScript = runScripts.find((s) => s.includes("WATCH_URL=")) ?? "";
     assert.match(launchScript, /WATCH_URL='http:\/\/10\.0\.0\.42:45123\/api\/health'/);
     assert.equal(launchScript.includes("WATCH_URL='http://host.containers.internal"), false);

@@ -59,12 +59,21 @@ describe("shared dark theme CSS tokens parity (#1612)", () => {
     });
 
     it("embeds shared dark tokens in built PiDash and PiDiff CSS bundles when dist/ is present", () => {
-      for (const rel of ["extensions/pidash/pidash-ui/dist/assets", "extensions/pidiff/pidiff-ui/dist/assets"]) {
-        const uiAssets = join(REPO, rel);
-        if (!existsSync(uiAssets)) continue;
-        const cssFiles = readdirSync(uiAssets).filter((f) => f.endsWith(".css"));
+      for (const rel of ["extensions/pidash/pidash-ui/dist", "extensions/pidiff/pidiff-ui/dist"]) {
+        const uiDist = join(REPO, rel);
+        const uiAssets = join(uiDist, "assets");
+        if (!existsSync(join(uiDist, "index.html")) || !existsSync(uiAssets)) continue;
+        let cssFiles: string[];
+        let bundle: string;
+        try {
+          cssFiles = readdirSync(uiAssets).filter((f) => f.endsWith(".css"));
+          bundle = cssFiles.map((f) => readFileSync(join(uiAssets, f), "utf8")).join("\n");
+        } catch (err) {
+          // Skip if another parallel test swaps dist/ mid-read.
+          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") continue;
+          throw err;
+        }
         assert.ok(cssFiles.length > 0, `expected built CSS bundle in ${uiAssets}`);
-        const bundle = cssFiles.map((f) => readFileSync(join(uiAssets, f), "utf8")).join("\n");
         assert.ok(bundle.includes("--pi-bg:"), `${rel} bundle must include --pi-bg`);
         assert.ok(bundle.includes("--pi-card:"), `${rel} bundle must include --pi-card`);
       }

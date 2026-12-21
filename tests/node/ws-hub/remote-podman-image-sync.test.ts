@@ -426,6 +426,14 @@ describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
           spec: { httpsUrl: "https://github.com/org/repo.git", branch: "main", headSha: "abc" },
         }),
         resolveGithubToken: () => "",
+        syncPiConfig: async (_m, remoteHome) => ({
+          ok: true,
+          remoteDir: `${remoteHome}/.pi/remote-runtime/pi-orchestrator-config-0123456789abcdef`,
+          entrypointPath: `${remoteHome}/.pi/remote-runtime/pi-orchestrator-config-0123456789abcdef/scripts/podman-peer-entrypoint.sh`,
+          hash: "0123456789abcdef",
+          cached: true,
+          fileCount: 42,
+        }),
         mintToken: async () => ({ tokenId: "tok-sync-1", token: "raw-token" }),
         upsertSupervision: async () => true,
         revokeToken: async () => true,
@@ -434,7 +442,7 @@ describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
       },
     });
 
-    assert.equal(res.ok, true);
+    assert.equal(res.ok, true, res.message);
     assert.equal(syncedTag, "localhost/pi-peer:8f00d03ffecf");
     const launchScript = rexScripts.find((s) => s.includes("podman run"));
     assert.ok(launchScript, "expected podman run launch call after auto-build");
