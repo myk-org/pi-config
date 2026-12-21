@@ -111,9 +111,19 @@ export function clearSettingsAuthReplayCacheForTests(): void {
   seenNoncesByScope.clear();
 }
 
-export function resolveSettingsAuthSecretPath(homeDir = homedir()): string {
+function resolveSettingsAuthSecretPath(homeDir = homedir()): string {
   if (settingsAuthSecretPathOverride) return settingsAuthSecretPathOverride;
   return join(homeDir, ".pi", "agent", APPROVAL_HMAC_KEY_FILENAME);
+}
+
+/** Canonical HMAC binding string tying a `/ws/peer` settings RPC proof to its registered session. */
+export function buildSettingsRpcSessionBinding(sessionId: string): string {
+  return `session:${sessionId.trim()}`;
+}
+
+/** Canonical HMAC binding string tying a PiDash `settings-set` proof to its exact target session, scope, and key. */
+export function buildSettingsRpcTargetBinding(sessionId: string, scope: unknown, key: unknown): string {
+  return `target:${sessionId.trim()}:scope:${String(scope ?? "").trim()}:key:${String(key ?? "").trim()}`;
 }
 
 function isPathInsideTempTree(targetPath: string): boolean {
@@ -225,6 +235,7 @@ export function mintSettingsRpcAuth(
   proof: SettingsMutationProof,
   opts: {
     action: string;
+    binding: string;
     secret?: Buffer | string;
     secretPath?: string;
     homeDir?: string;
@@ -244,6 +255,11 @@ export function mintSettingsRpcAuth(
     log.warn("settings_rpc_mint_denied_channel", { action: opts.action, channel: proof.channel });
     throw new Error(`Forbidden: proof channel "${proof.channel}" cannot mint settings RPC auth`);
   }
+  const binding = typeof opts.binding === "string" ? opts.binding.trim() : "";
+  if (!binding) {
+    log.warn("settings_rpc_mint_denied_missing_binding", { action: opts.action, channel: proof.channel });
+    throw new Error("Forbidden: mintSettingsRpcAuth requires a non-empty caller/target binding");
+  }
   const channel: SettingsRpcAuthChannel = proof.channel;
   const key = deriveSettingsAuthKey(opts);
   if (!key) {
@@ -251,7 +267,7 @@ export function mintSettingsRpcAuth(
   }
   const tsMs = String(Math.floor(opts.now ?? Date.now()));
   const nonceHex = randomBytes(16).toString("hex");
-  const payload = `${RPC_PROOF_VERSION}\0${channel}\0${opts.action}\0${tsMs}\0${nonceHex}`;
+  const payload = `${RPC_PROOF_VERSION}\0${channel}\0${opts.action}\0${binding}\0${tsMs}\0${nonceHex}`;
   const sigHex = createHmac("sha256", key).update(payload).digest("hex");
   return `${RPC_PROOF_VERSION}.${channel}.${tsMs}.${nonceHex}.${sigHex}`;
 }
@@ -288,6 +304,7 @@ export function verifySettingsRpcAuth(
   token: unknown,
   opts: {
     action: string;
+    binding: string;
     allowedChannels: readonly SettingsRpcAuthChannel[];
     replayScope?: string;
     secret?: Buffer | string;
@@ -297,6 +314,10 @@ export function verifySettingsRpcAuth(
     ttlMs?: number;
   },
 ): { ok: true; channel: SettingsRpcAuthChannel } | { ok: false; error: string } {
+  const binding = typeof opts.binding === "string" ? opts.binding.trim() : "";
+  if (!binding) {
+    return { ok: false, error: "Missing settings authorization binding" };
+  }
   if (typeof token !== "string" || token.length === 0 || token.length > 512) {
     return { ok: false, error: "Missing or invalid settings authorization proof" };
   }
@@ -328,7 +349,7 @@ export function verifySettingsRpcAuth(
   if (!key) {
     return { ok: false, error: "Settings authorization secret is unavailable" };
   }
-  const payload = `${RPC_PROOF_VERSION}\0${channelRaw}\0${opts.action}\0${tsRaw}\0${nonceHex}`;
+  const payload = `${RPC_PROOF_VERSION}\0${channelRaw}\0${opts.action}\0${binding}\0${tsRaw}\0${nonceHex}`;
   const expectedHex = createHmac("sha256", key).update(payload).digest("hex");
   const actualBuf = Buffer.from(sigHex, "hex");
   const expectedBuf = Buffer.from(expectedHex, "hex");
@@ -524,6 +545,7 @@ export function authorizePidashServerBrowserRelay(opts: {
  */
 export function authorizePidashBrowserSettingsMutation(opts: {
   proofToken: unknown;
+  binding: string;
   action?: string;
   ctx?: unknown;
   env?: NodeJS.ProcessEnv;
@@ -545,6 +567,7 @@ export function authorizePidashBrowserSettingsMutation(opts: {
   }
   const verified = verifySettingsRpcAuth(opts.proofToken, {
     action: opts.action ?? SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET,
+    binding: opts.binding,
     allowedChannels: ["pidash_browser_ui"],
     replayScope: opts.replayScope ?? "pidash-peer",
     secret: opts.secret,
@@ -573,9 +596,11 @@ export function authorizeWsHubSettingsMutation(
   ctx: WsHubSettingsCallerContext,
   action: string,
   proofToken: unknown,
-  opts?: {
+  opts: {
+    binding: string;
     allowedChannels?: readonly SettingsRpcAuthChannel[];
     isCallerSessionRestricted?: (sessionId: string) => boolean;
+    requireRegisteredSession?: (sessionId: string) => boolean;
     secret?: Buffer | string;
     secretPath?: string;
     homeDir?: string;
@@ -611,27 +636,30 @@ export function authorizeWsHubSettingsMutation(
   }
 
   if (ctx.callerRole === "peer") {
-    const restrictedSession = Boolean(
-      ctx.callerSessionId && opts?.isCallerSessionRestricted?.(ctx.callerSessionId),
+    const sid = ctx.callerSessionId?.trim() ?? "";
+    const restrictedSession = Boolean(sid && opts.isCallerSessionRestricted?.(sid));
+    const missingRegistration = Boolean(
+      opts.requireRegisteredSession && (!sid || !opts.requireRegisteredSession(sid)),
     );
-    if (ctx.token || restrictedSession) {
+    if (ctx.token || restrictedSession || missingRegistration) {
       log.warn("ws_hub_settings_auth_denied_peer", {
         action,
         callerSessionId: ctx.callerSessionId ?? null,
         hasToken: Boolean(ctx.token),
         restrictedSession,
+        missingRegistration,
       });
       return {
         ok: false,
         reason: "forbidden",
-        error: `Supervised or token-scoped peers are not authorized to run ${action}`,
+        error: `Only registered local interactive TUI peers are authorized to run ${action}`,
       };
     }
   }
 
   const roleChannel: SettingsRpcAuthChannel =
     ctx.callerRole === "client" ? "pidash_browser_ui" : "interactive_tui";
-  const allowedChannels: readonly SettingsRpcAuthChannel[] = opts?.allowedChannels
+  const allowedChannels: readonly SettingsRpcAuthChannel[] = opts.allowedChannels
     ? opts.allowedChannels.filter((c) => c === roleChannel)
     : [roleChannel];
 
@@ -650,13 +678,14 @@ export function authorizeWsHubSettingsMutation(
 
   const verified = verifySettingsRpcAuth(proofToken, {
     action,
+    binding: opts.binding,
     allowedChannels,
-    replayScope: opts?.replayScope ?? "ws-hub",
-    secret: opts?.secret,
-    secretPath: opts?.secretPath,
-    homeDir: opts?.homeDir,
-    now: opts?.now,
-    ttlMs: opts?.ttlMs,
+    replayScope: opts.replayScope ?? "ws-hub",
+    secret: opts.secret,
+    secretPath: opts.secretPath,
+    homeDir: opts.homeDir,
+    now: opts.now,
+    ttlMs: opts.ttlMs,
   });
   if (!verified.ok) {
     log.warn("ws_hub_settings_auth_denied_proof", {

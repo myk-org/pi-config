@@ -28,7 +28,13 @@ import {
   startBackgroundPeerImageBuild,
   validateBaseImage,
 } from "../../../scripts/podman-peer-image.mjs";
-import { isRegistryRowAlive, wsHubPeersToRegistryRows } from "../../../extensions/coms/coms-registry.ts";
+import {
+  fetchWsHubSupervisionRecords,
+  isRegistryRowAlive,
+  upsertWsHubSupervisionRecord,
+  wsHubPeersToRegistryRows,
+} from "../../../extensions/coms/coms-registry.ts";
+import { startPiWsServer } from "../../../scripts/pi-ws-server.ts";
 import {
   buildPeerSpawn,
   listStoppedSupervisedPeers,
@@ -876,65 +882,97 @@ describe("COMS registry container liveness & container-aware peer kill", () => {
 describe("Podman supervisor container ID lifecycle & CLI symlink entrypoint", () => {
   const supervisorScript = path.join(REPO_ROOT, "scripts", "coms-peer-supervisor.mjs");
 
-  it("removes exited container by containerId and retries failed rm -f recording cleanupError", () => {
-    for (const [peer, cid, rmExit] of [["exit-peer", "deadbeef".repeat(8), 0], ["failrm-peer", "cafebabe".repeat(8), 1]] as const) {
-      const tmpHome = makeTempDir(`pi-sup-${peer}-`);
-      const repoDir = makeTempDir(`pi-sup-repo-${peer}-`);
-      const binDir = makeTempDir(`pi-sup-bin-${peer}-`);
-      const comsDir = path.join(tmpHome, ".pi", "coms");
-      const podmanLog = path.join(tmpHome, "podman.log");
-      initTempGitRepo(repoDir);
-      writeFakePodman(binDir, podmanLog, cid, { rmExit });
+  it("removes exited container by containerId and retries failed rm -f recording cleanupError", async () => {
+    const wsServer = await startPiWsServer({ port: 0, bind: "0.0.0.0", lockfilePath: null, comsQueuePath: null });
+    const wsHubUrl = `ws://127.0.0.1:${wsServer.port}/ws/peer`;
+    try {
+      for (const [peer, cid, rmExit] of [["exit-peer", "deadbeef".repeat(8), 0], ["failrm-peer", "cafebabe".repeat(8), 1]] as const) {
+        const tmpHome = makeTempDir(`pi-sup-${peer}-`);
+        const repoDir = makeTempDir(`pi-sup-repo-${peer}-`);
+        const binDir = makeTempDir(`pi-sup-bin-${peer}-`);
+        const comsDir = path.join(tmpHome, ".pi", "coms");
+        const podmanLog = path.join(tmpHome, "podman.log");
+        initTempGitRepo(repoDir);
+        writeFakePodman(binDir, podmanLog, cid, { rmExit });
 
-      execFileSync(
-        process.execPath,
-        [supervisorScript, peer, "--project", "demo", "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"],
-        { env: isolatedChildEnv(tmpHome, { PI_COMS_DIR: comsDir, PATH: `${binDir}:${process.env.PATH}` }), timeout: 15_000 },
-      );
+        const sup = spawn(
+          process.execPath,
+          [supervisorScript, peer, "--project", "demo", "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"],
+          { env: isolatedChildEnv(tmpHome, { PI_COMS_DIR: comsDir, PI_WS_URL: wsHubUrl, PATH: `${binDir}:${process.env.PATH}` }), stdio: "ignore" },
+        );
+        const exitCode = await new Promise<number | null>((resolve, reject) => {
+          const t = setTimeout(() => {
+            try { sup.kill("SIGKILL"); } catch { /* ignore */ }
+            reject(new Error(`supervisor for ${peer} timed out`));
+          }, 15_000);
+          sup.once("exit", (code) => { clearTimeout(t); resolve(code); });
+          sup.once("error", (err) => { clearTimeout(t); reject(err); });
+        });
+        assert.equal(exitCode, 0);
 
-      const rmLines = fs.readFileSync(podmanLog, "utf8").split(/\r?\n/).filter((l) => l.startsWith(`rm -f -- ${cid}`));
-      const state = JSON.parse(fs.readFileSync(path.join(comsDir, "peers", `${peer}@demo.json`), "utf8"));
-      assert.equal(state.containerId, cid);
-      if (rmExit === 0) {
-        assert.ok(rmLines.length >= 1);
-        assert.equal(state.exitCode, 0);
-      } else {
-        assert.equal(rmLines.length, 2, "expected bounded retry of failed podman rm -f");
-        assert.ok(typeof state.cleanupError === "string" && state.cleanupError.length > 0);
+        const rmLines = fs.readFileSync(podmanLog, "utf8").split(/\r?\n/).filter((l) => l.startsWith(`rm -f -- ${cid}`));
+        const records = (await fetchWsHubSupervisionRecords({ wsHubUrl, project: "demo" })) ?? [];
+        const state = records.find((r) => r?.cname === peer) as any;
+        assert.ok(state, `expected supervision record for ${peer} on pi-ws-server`);
+        assert.equal(state.containerId, cid);
+        if (rmExit === 0) {
+          assert.ok(rmLines.length >= 1);
+          assert.equal(state.exitCode, 0);
+        } else {
+          assert.equal(rmLines.length, 2, "expected bounded retry of failed podman rm -f");
+          assert.ok(typeof state.cleanupError === "string" && state.cleanupError.length > 0);
+        }
       }
+    } finally {
+      await wsServer.stop();
     }
   });
 
   it("targets only its own containerId on SIGTERM after a replacement supervisor takes ownership", async () => {
-    const tmpHome = makeTempDir("pi-sup-race-home-");
-    const repoDir = makeTempDir("pi-sup-race-repo-");
-    const binDir = makeTempDir("pi-sup-race-bin-");
-    const comsDir = path.join(tmpHome, ".pi", "coms");
-    const podmanLog = path.join(tmpHome, "podman-race.log");
-    initTempGitRepo(repoDir);
+    const wsServer = await startPiWsServer({ port: 0, bind: "0.0.0.0", lockfilePath: null, comsQueuePath: null });
+    const wsHubUrl = `ws://127.0.0.1:${wsServer.port}/ws/peer`;
+    try {
+      const tmpHome = makeTempDir("pi-sup-race-home-");
+      const repoDir = makeTempDir("pi-sup-race-repo-");
+      const binDir = makeTempDir("pi-sup-race-bin-");
+      const comsDir = path.join(tmpHome, ".pi", "coms");
+      const podmanLog = path.join(tmpHome, "podman-race.log");
+      initTempGitRepo(repoDir);
 
-    const oldCid = "1".repeat(64);
-    writeFakePodman(binDir, podmanLog, oldCid, { inspectPid: String(process.pid), waitBody: "sleep 30\n  exit 0" });
+      const oldCid = "1".repeat(64);
+      writeFakePodman(binDir, podmanLog, oldCid, { inspectPid: String(process.pid), waitBody: "sleep 30\n  exit 0" });
 
-    const child = spawn(
-      process.execPath,
-      [supervisorScript, "race-peer", "--project", "demo", "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"],
-      { env: isolatedChildEnv(tmpHome, { PI_COMS_DIR: comsDir, PATH: `${binDir}:${process.env.PATH}` }), stdio: "ignore" },
-    );
+      const child = spawn(
+        process.execPath,
+        [supervisorScript, "race-peer", "--project", "demo", "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"],
+        { env: isolatedChildEnv(tmpHome, { PI_COMS_DIR: comsDir, PI_WS_URL: wsHubUrl, PATH: `${binDir}:${process.env.PATH}` }), stdio: "ignore" },
+      );
 
-    const statePath = path.join(comsDir, "peers", "race-peer@demo.json");
-    for (let i = 0; i < 40 && !fs.existsSync(statePath); i++) await new Promise((r) => setTimeout(r, 100));
-    assert.equal(fs.existsSync(statePath), true);
+      let startedRec: any = null;
+      for (let i = 0; i < 60; i++) {
+        const records = (await fetchWsHubSupervisionRecords({ wsHubUrl, project: "demo" })) ?? [];
+        startedRec = records.find((r) => r?.cname === "race-peer");
+        if (startedRec) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.ok(startedRec);
 
-    fs.writeFileSync(statePath, JSON.stringify({ cname: "race-peer", project: "demo", pid: 999999, containerId: "222222222222" }, null, 2));
-    child.kill("SIGTERM");
-    await new Promise<void>((resolve) => {
-      const t = setTimeout(resolve, 10_000);
-      child.once("exit", () => { clearTimeout(t); resolve(); });
-    });
+      await upsertWsHubSupervisionRecord(
+        { cname: "race-peer", project: "demo", pid: 999999, containerId: "222222222222" } as any,
+        { wsHubUrl },
+      );
+      child.kill("SIGTERM");
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, 10_000);
+        child.once("exit", () => { clearTimeout(t); resolve(); });
+      });
 
-    assert.match(fs.readFileSync(podmanLog, "utf8"), new RegExp(`rm -f -- ${oldCid}`));
-    assert.equal(JSON.parse(fs.readFileSync(statePath, "utf8")).containerId, "222222222222");
+      assert.match(fs.readFileSync(podmanLog, "utf8"), new RegExp(`rm -f -- ${oldCid}`));
+      const finalRecords = (await fetchWsHubSupervisionRecords({ wsHubUrl, project: "demo" })) ?? [];
+      assert.equal((finalRecords.find((r) => r?.cname === "race-peer") as any)?.containerId, "222222222222");
+    } finally {
+      await wsServer.stop();
+    }
   });
 
   it("recognizes and executes build CLI handler through symlinked paths", () => {

@@ -23,6 +23,8 @@ import {
   authorizeInteractiveTuiSettingsMutation,
   authorizePidashBrowserSettingsMutation,
   authorizeSettingsSetToolMutation,
+  buildSettingsRpcSessionBinding,
+  buildSettingsRpcTargetBinding,
   clearSettingsAuthReplayCacheForTests,
   mintSettingsRpcAuth,
   mutateSetting,
@@ -332,6 +334,7 @@ describe("unified settings mutation authority (#1941)", () => {
 
     const proofToken = mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
       action: "machines.set_enabled",
+      binding: buildSettingsRpcSessionBinding("sup-peer-1"),
       secret,
     });
     const resP = waitMessage(peerWs, (m) => m.type === "rpc.response" && m.msgId === "sup-1");
@@ -369,6 +372,7 @@ describe("unified settings mutation authority (#1941)", () => {
 
     const proofToken = mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
       action: "machines.set_enabled",
+      binding: buildSettingsRpcSessionBinding("tui-peer-replay"),
       secret,
     });
 
@@ -416,6 +420,7 @@ describe("unified settings mutation authority (#1941)", () => {
 
     const wrongActionProof = mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
       action: "machines.set_enabled",
+      binding: buildSettingsRpcSessionBinding("tui-peer-action"),
       secret,
     });
 
@@ -426,6 +431,102 @@ describe("unified settings mutation authority (#1941)", () => {
       domain: "machines",
       method: "machines.remove",
       params: { alias: "gpu-1", _settingsAuth: wrongActionProof },
+    }));
+    const res = await resP;
+    assert.equal(res.ok, false);
+    assert.equal(res.error?.code, "forbidden");
+  });
+
+  it("rejects /ws/client machines.set_enabled even with valid HMAC proof", async () => {
+    const initial = makeMachine("gpu-1", true);
+    const { server, getMachines, secret } = await startHubWithMachines([initial]);
+
+    const clientWs = await openClientSocket(`ws://127.0.0.1:${server.port}/ws/client`);
+    sockets.push(clientWs);
+
+    const browserProofToken = mintSettingsRpcAuth(testPidashBrowserProof(), {
+      action: "machines.set_enabled",
+      binding: buildSettingsRpcSessionBinding("any"),
+      secret,
+    });
+    const resP = waitMessage(clientWs, (m) => m.type === "rpc.response" && m.msgId === "client-hmac");
+    clientWs.send(JSON.stringify({
+      type: "rpc.request",
+      msgId: "client-hmac",
+      domain: "machines",
+      method: "machines.set_enabled",
+      params: { alias: "gpu-1", enabled: false, _settingsAuth: browserProofToken },
+    }));
+    const res = await resP;
+    assert.equal(res.ok, false);
+    assert.equal(res.error?.code, "forbidden");
+    assert.equal(getMachines()[0]?.enabled, true);
+  });
+
+  it("rejects /ws/peer machines.set_enabled when proof session binding mismatches caller", async () => {
+    const initial = makeMachine("gpu-1", true);
+    const { server, getMachines, secret } = await startHubWithMachines([initial]);
+
+    const peerWs = await openSocket(`ws://127.0.0.1:${server.port}/ws/peer`);
+    sockets.push(peerWs);
+    const welcomeP = waitMessage(peerWs, (m) => m.type === "welcome");
+    peerWs.send(JSON.stringify({
+      type: "hello",
+      protocolVersion: 1,
+      role: "peer",
+      sessionId: "tui-peer-actual",
+      project: "proj",
+      cwd: projectDir,
+      supervised: false,
+    }));
+    await welcomeP;
+
+    const otherSessionProof = mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+      action: "machines.set_enabled",
+      binding: buildSettingsRpcSessionBinding("tui-peer-other"),
+      secret,
+    });
+    const resP = waitMessage(peerWs, (m) => m.type === "rpc.response" && m.msgId === "wrong-sid");
+    peerWs.send(JSON.stringify({
+      type: "rpc.request",
+      msgId: "wrong-sid",
+      domain: "machines",
+      method: "machines.set_enabled",
+      params: { alias: "gpu-1", enabled: false, _settingsAuth: otherSessionProof },
+    }));
+    const res = await resP;
+    assert.equal(res.ok, false);
+    assert.equal(res.error?.code, "forbidden");
+    assert.equal(getMachines()[0]?.enabled, true);
+  });
+
+  it("rejects redirected settings-set proof bound to a different setting key", async () => {
+    const { server, secret } = await startHubWithMachines([]);
+    await registerLivePeerOnHub(server, "sess-key-bind");
+
+    const clientWs = await openClientSocket(`ws://127.0.0.1:${server.port}/ws/client`);
+    sockets.push(clientWs);
+
+    const proofForDco = mintSettingsRpcAuth(testPidashBrowserProof(), {
+      action: SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET,
+      binding: buildSettingsRpcTargetBinding("sess-key-bind", "project", "dco"),
+      secret,
+    });
+    const resP = waitMessage(clientWs, (m) => m.type === "rpc.response" && m.msgId === "redir-key");
+    clientWs.send(JSON.stringify({
+      type: "rpc.request",
+      msgId: "redir-key",
+      domain: "runtime",
+      method: "command",
+      targetSessionId: "sess-key-bind",
+      params: {
+        sessionId: "sess-key-bind",
+        command: "settings-set",
+        scope: "global",
+        key: "remote_machines",
+        value: [],
+        _settingsAuth: proofForDco,
+      },
     }));
     const res = await resP;
     assert.equal(res.ok, false);
@@ -470,7 +571,10 @@ describe("unified settings mutation authority (#1941)", () => {
 
   it("rejects forged proof in mintSettingsRpcAuth", () => {
     const forged = { channel: "interactive_tui", source: "forged" } as unknown as SettingsMutationProof;
-    assert.throws(() => mintSettingsRpcAuth(forged, { action: "machines.set_enabled" }), /forbidden/i);
+    assert.throws(
+      () => mintSettingsRpcAuth(forged, { action: "machines.set_enabled", binding: "session:s1" }),
+      /forbidden/i,
+    );
   });
 
   it("rejects allowlist proof channel in mintSettingsRpcAuth", () => {
@@ -480,7 +584,10 @@ describe("unified settings mutation authority (#1941)", () => {
     });
     assert.equal(allowAuth.ok, true);
     if (!allowAuth.ok) return;
-    assert.throws(() => mintSettingsRpcAuth(allowAuth.proof, { action: "machines.set_enabled" }), /forbidden/i);
+    assert.throws(
+      () => mintSettingsRpcAuth(allowAuth.proof, { action: "machines.set_enabled", binding: "session:s1" }),
+      /forbidden/i,
+    );
   });
 
   it("rejects mutateSetting inside headless subagent session with forbidden", () => {
@@ -620,12 +727,15 @@ describe("unified settings mutation authority (#1941)", () => {
   });
 
   it("persists setting through applySetting with authorized PiDash browser proof", () => {
+    const binding = buildSettingsRpcTargetBinding("sess-unit", "project", "dco");
     const token = mintSettingsRpcAuth(testPidashBrowserProof(), {
       action: SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET,
+      binding,
       secret: "pidash-browser-test-fixture", // pragma: allowlist secret — fake fixture
     });
     const auth = authorizePidashBrowserSettingsMutation({
       proofToken: token,
+      binding,
       secret: "pidash-browser-test-fixture", // pragma: allowlist secret — fake fixture
     });
     assert.equal(auth.ok, true);
@@ -815,6 +925,7 @@ describe("unified settings mutation authority (#1941)", () => {
     assert.equal(receivedCommands[0]?.command, "settings-set");
     const peerAuth = authorizePidashBrowserSettingsMutation({
       proofToken: receivedCommands[0]?._settingsAuth,
+      binding: buildSettingsRpcTargetBinding("sess-pidash-e2e", "project", "dco"),
       secret,
       replayScope: "pidash-peer-e2e-test",
     });

@@ -55,6 +55,7 @@ import {
 	isWsHubEndpoint,
 	parseRegistryWorkload,
 	resolveComsDir,
+	setWsHubSupervisionSession,
 	type RegistryEntry,
 } from "./coms-registry.js";
 import { isPeerBusy, isPeerSandboxed, peerRuntimeIcon } from "./coms-registry-core.js";
@@ -192,6 +193,8 @@ export interface ComsPeerRuntimeOptions {
 	stalledIdleWakeMs?: number;
 	/** Optional hook called when live peer cards/queue change (used by coms-wrapper to own pidash broadcasts). */
 	onPeersChanged?: () => void;
+	/** Optional hook called when `pi-ws-server` broadcasts a COMS coordination/lifecycle event (slots, waiters, supervision, peer leave/join). */
+	onCoordinationEvent?: (event: string, payload: unknown) => void;
 	/** Explicit `pi-ws-server` URL override (primarily for integration tests or remote peers). */
 	wsHubUrl?: string;
 	/** Optional bearer token for `pi-ws-server`. */
@@ -3655,6 +3658,9 @@ export function createComsPeerRuntime(
 					return;
 				}
 				if (ev.domain !== "coms") return;
+				try {
+					options.onCoordinationEvent?.(ev.event, ev.payload);
+				} catch { /* ignore observer errors */ }
 				if (onWsHubPeerEventReady) {
 					onWsHubPeerEventReady(ev.event, ev.payload);
 				} else {
@@ -6536,21 +6542,45 @@ Do not respond to this message.`;
 	const pendingShutdownAcks = new Set<Promise<void>>();
 	let nonReloadStopReason: string | null = null;
 
-	/** Best-effort persist own piSessionId to our native supervisor record so `/coms` `r` revive can resume after graceful self-exit. */
-	function persistOwnSessionForRevive(ident: typeof identity): void {
+	/** Best-effort persist own piSessionId to our supervision record on `pi-ws-server` so `/coms` `r` revive can resume after graceful self-exit (#1934). */
+	async function persistOwnSessionForRevive(ident: typeof identity): Promise<void> {
 		if (process.env.PI_COMS_SUPERVISED_PEER !== "1" || !ident?.pi_session_id) return;
-		const statePath = path.join(registry.peersDir(), `${ident.name}@${ident.project}.json`);
-		if (!fs.existsSync(statePath)) return;
+		const inContainer = Boolean(process.env.container);
+		const payload = {
+			name: ident.name,
+			project: ident.project,
+			piSessionId: ident.pi_session_id,
+			...(inContainer ? {} : { expectedChildPid: process.pid }),
+		};
 		try {
-			const parsed = JSON.parse(fs.readFileSync(statePath, "utf-8"));
-			if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.childPid === process.pid) {
-				parsed.piSessionId = ident.pi_session_id;
-				fs.writeFileSync(statePath, JSON.stringify(parsed, null, 2), { mode: 0o600 });
-				log.debug("rpc_shutdown_session_persisted", { name: ident.name, project: ident.project });
+			if (wsHubClient?.isConnected()) {
+				const res = await wsHubClient.rpc<{ ok?: boolean; updated?: boolean }>(
+					"coms",
+					"supervision.set_session",
+					payload,
+					{ timeoutMs: 2_000 },
+				);
+				if (res?.updated === true) {
+					log.debug("rpc_shutdown_session_persisted", { name: ident.name, project: ident.project, via: "ws" });
+				} else {
+					log.warn("rpc_shutdown_session_not_persisted", { name: ident.name, project: ident.project, via: "ws" });
+				}
+				return;
+			}
+			const updated = await setWsHubSupervisionSession(payload, {
+				wsHubUrl: options.wsHubUrl,
+				wsHubToken: options.wsHubToken,
+				timeoutMs: 1_500,
+			});
+			if (updated) {
+				log.debug("rpc_shutdown_session_persisted", { name: ident.name, project: ident.project, via: "http" });
+			} else {
+				log.warn("rpc_shutdown_session_not_persisted", { name: ident.name, project: ident.project, via: "http" });
 			}
 		} catch (err) {
 			log.warn("rpc_shutdown_session_persist_failed", {
-				statePath,
+				name: ident.name,
+				project: ident.project,
 				error: err instanceof Error ? err.message : String(err),
 			});
 		}
@@ -6603,7 +6633,7 @@ Do not respond to this message.`;
 		if (pendingShutdownAcks.size > 0) {
 			await Promise.allSettled([...pendingShutdownAcks]);
 		}
-		persistOwnSessionForRevive(identSnapshot);
+		await persistOwnSessionForRevive(identSnapshot);
 		try {
 			await cleanShutdown({ reason });
 		} catch (err) {

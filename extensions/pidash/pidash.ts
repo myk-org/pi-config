@@ -84,6 +84,7 @@ import { projectTurnEndEvent } from "./event-projection.js";
 import { pidashModelInfo } from "./model-info.js";
 import {
   authorizePidashBrowserSettingsMutation,
+  buildSettingsRpcTargetBinding,
 } from "../orchestrator/settings-authority.js";
 import {
   WORKTREE_DIRTY_POLL_INTERVAL_MS,
@@ -2449,6 +2450,7 @@ export function registerPidash(
           const cwd = client.lastCtx?.cwd || process.cwd();
           const auth = authorizePidashBrowserSettingsMutation({
             proofToken: parsed._settingsAuth,
+            binding: buildSettingsRpcTargetBinding(sessionId, parsed.scope, parsed.key),
             ctx: client.lastCtx,
             source: "pidash-browser-ui",
           });

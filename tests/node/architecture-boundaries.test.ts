@@ -567,6 +567,28 @@ describe("AST architecture boundary gate (scripts/check-architecture.mjs, #1581)
     assert.match(cli.stderr, /scripts\/let-alias-wss\.mjs:4:.*single-ws-hub/);
   });
 
+  it("forbids COMS peersDir local-disk IPC markers and fs.watch(peersDir) under extensions/ and scripts/ (#1934)", () => {
+    const root = createFixtureRoot({
+      "extensions/coms/bad-slot.ts": [
+        'export const slot = ".slot-abc.slot";',
+        'export const waiter = `.waiter-${"x"}.waiter`;',
+        'export const autostart = ".autostart-proj.lock";',
+      ].join("\n"),
+      "scripts/bad-watch.mjs": [
+        'import fs from "node:fs";',
+        'const peersDir = "/tmp/peers";',
+        "export const w = fs.watch(peersDir, () => {});",
+      ].join("\n"),
+    });
+
+    const cli = runCli(["--root", root]);
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /extensions\/coms\/bad-slot\.ts:1:.*coms-no-disk-ipc.*\.slot-/);
+    assert.match(cli.stderr, /extensions\/coms\/bad-slot\.ts:2:.*coms-no-disk-ipc.*\.waiter-/);
+    assert.match(cli.stderr, /extensions\/coms\/bad-slot\.ts:3:.*coms-no-disk-ipc.*\.autostart-/);
+    assert.match(cli.stderr, /scripts\/bad-watch\.mjs:3:.*coms-no-disk-ipc.*peersDir/);
+  });
+
   it("forbids resolvePeerTaskStorePath references in extensions/coms/", () => {
     const root = createFixtureRoot({
       "extensions/coms/bad-peer-tasks.ts": [

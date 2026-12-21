@@ -411,8 +411,6 @@ describe("parentSessionId propagation & disconnect preservation (#1527)", () => 
   it("exposes parentSessionId on collectPeers from supervision metadata or active client (ignoring disconnected reuse) and /api/status", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "pidash-api-parent-"));
     try {
-      const peersDir = path.join(dir, "peers");
-      mkdirSync(peersDir, { recursive: true });
       const nowIso = new Date().toISOString();
       const mkPeer = (name: string) => ({
         comsSessionId: `sid-${name}`,
@@ -429,7 +427,9 @@ describe("parentSessionId propagation & disconnect preservation (#1527)", () => 
         heartbeatAt: nowIso,
       });
       const livePeers = [mkPeer("peer-sup"), mkPeer("peer-live"), mkPeer("peer-stale")];
-      writeFileSync(path.join(peersDir, "peer-sup@pi-config.json"), JSON.stringify({ cname: "peer-sup", project: "pi-config", pid: process.pid, childPid: process.pid, parentSessionId: "100:/repo", startedAt: nowIso }));
+      const supervisionRecords = [
+        { cname: "peer-sup", project: "pi-config", pid: process.pid, childPid: process.pid, parentSessionId: "100:/repo", startedAt: nowIso },
+      ];
 
       const sessions = new Map<string, PiClient>();
       registerPidashSession(sessions, { send: () => {} }, { sessionId: "live-sid", pid: process.pid, cwd: "/sb/peer-live", comsName: "peer-live", comsProject: "pi-config", supervisedPeer: true, parentSessionId: "555:/repo" }, () => {});
@@ -437,7 +437,7 @@ describe("parentSessionId propagation & disconnect preservation (#1527)", () => 
       const staleClient = registerPidashSession(sessions, staleWs, { sessionId: "stale-sid", pid: process.pid, cwd: "/sb/old", comsName: "peer-stale", comsProject: "pi-config", supervisedPeer: true, parentSessionId: "999:/old" }, () => {});
       disconnectPidashSession(staleClient, staleWs, "close", () => {});
 
-      const summary = collectPeers({ getPort: () => 19190, getPiClients: () => sessions, getLivePeers: () => livePeers, getBrowserCount: () => 0, getAsyncAgents: () => [], comsDir: dir, now: () => Date.now() }, "*");
+      const summary = collectPeers({ getPort: () => 19190, getPiClients: () => sessions, getLivePeers: () => livePeers, getSupervisionRecords: () => supervisionRecords, getBrowserCount: () => 0, getAsyncAgents: () => [], comsDir: dir, now: () => Date.now() }, "*");
       assert.equal((summary.peers.find((p) => p.name === "peer-sup") as any)?.parentSessionId, "100:/repo");
       assert.equal((summary.peers.find((p) => p.name === "peer-live") as any)?.parentSessionId, "555:/repo");
       assert.equal("parentSessionId" in summary.peers.find((p) => p.name === "peer-stale")!, false);

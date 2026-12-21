@@ -76,16 +76,17 @@ import {
   type RemoteMachineImageStatus,
   type RemoteMachineRecord,
 } from "../extensions/shared/remote-machines.ts";
-import { ComsRegistry, isRegistryRowAlive, resolveComsDir } from "../extensions/coms/coms-registry.ts";
+import { isRegistryRowAlive } from "../extensions/coms/coms-registry.ts";
 import {
   isPeerBusy,
   listActiveSupervisedPeers,
   parsePeerSandboxResources,
   pickSupervisionRecord,
-  readActiveSpawnReservations,
-  readActiveSpawnWaiters,
   supervisionRecordMatchesRow,
   type RegistryRow,
+  type SpawnSlotReservation,
+  type SpawnSlotWaiter,
+  type SupervisionRecord,
 } from "../extensions/coms/coms-registry-core.ts";
 import { readBuildStatus } from "../extensions/coms/podman-peer-helpers.ts";
 import { isGitRepo, listWorktreesCheckedAsync, matchPathToWorktrees, type WorktreeEntry } from "../extensions/orchestrator/git-helpers.ts";
@@ -204,6 +205,9 @@ export interface PidashApiDeps {
   getBind?: () => string;
   getPiClients: () => Map<string, PiClient>;
   getLivePeers?: () => RegistryRow[];
+  getSupervisionRecords?: () => SupervisionRecord[];
+  getSpawnSlots?: () => SpawnSlotReservation[];
+  getSpawnWaiters?: () => SpawnSlotWaiter[];
   getLiveTasks?: () => Iterable<LiveTaskRecord>;
   fetchLiveTasks?: (query: {
     session: string | null;
@@ -800,10 +804,8 @@ export function collectPeers(
   opts: { remoteCaller?: boolean } = {},
 ) {
   const now = (deps.now ?? Date.now)();
-  const comsDir = deps.comsDir ?? resolveComsDir(cwd);
-  const reg = new ComsRegistry(comsDir);
   const allRows = deps.getLivePeers ? deps.getLivePeers() : [];
-  const supervisionRecords = reg.readSupervisionRecords();
+  const supervisionRecords = deps.getSupervisionRecords ? deps.getSupervisionRecords() : [];
 
   const normalizedProject = projectParam && projectParam !== "*" ? projectParam.trim() : null;
 
@@ -832,9 +834,11 @@ export function collectPeers(
   const liveAllRows = allRows.filter((row) => isRegistryRowAlive(row, now));
   const activeSupervised = listActiveSupervisedPeers(supervisionRecords, liveAllRows);
   const activeSupervisedKeys = new Set(activeSupervised.map((p) => `${p.project}::${p.name}`));
-  const activeSpawnSlots = readActiveSpawnReservations(reg.peersDir(), activeSupervisedKeys);
+  const activeSpawnSlots = (deps.getSpawnSlots ? deps.getSpawnSlots() : []).filter(
+    (s) => !activeSupervisedKeys.has(`${s.project}::${s.name}`),
+  );
   const activeSupervisedPeers = activeSupervised.length + activeSpawnSlots.length;
-  const activeSpawnWaiters = readActiveSpawnWaiters(reg.peersDir());
+  const activeSpawnWaiters = deps.getSpawnWaiters ? deps.getSpawnWaiters() : [];
   const spawnWaiters = activeSpawnWaiters.length;
   const waitingForSlot = spawnWaiters > 0;
   let maxConcurrentPeers = 5;

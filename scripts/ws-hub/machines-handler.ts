@@ -23,6 +23,7 @@ import {
 } from "../../extensions/orchestrator/project-settings.ts";
 import {
   authorizeWsHubSettingsMutation,
+  buildSettingsRpcSessionBinding,
   mutateSetting,
   type SettingsMutationProof,
 } from "../../extensions/orchestrator/settings-authority.ts";
@@ -672,11 +673,24 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     proofToken: unknown,
   ): SettingsMutationProof {
     const auth = authorizeWsHubSettingsMutation(ctx, action, proofToken, {
-      allowedChannels: ["interactive_tui", "pidash_browser_ui"],
+      binding: buildSettingsRpcSessionBinding(ctx.callerSessionId ?? ""),
+      // Only registered local interactive TUI `/ws/peer` sessions (/coms-machines) may mutate remote_machines.
+      // `/ws/client` sockets are unconditionally forbidden even with a valid HMAC token.
+      allowedChannels: ["interactive_tui"],
       isCallerSessionRestricted: (sid) => {
         const callerSession = opts.sessionsHandler?.getSession(sid, { remoteCaller: false });
-        return callerSession?.supervised === true || callerSession?.subagentChild === true;
+        return (
+          callerSession?.supervised === true ||
+          callerSession?.subagentChild === true ||
+          callerSession?.remote === true
+        );
       },
+      ...(opts.sessionsHandler
+        ? {
+            requireRegisteredSession: (sid: string) =>
+              Boolean(opts.sessionsHandler?.getSession(sid, { remoteCaller: false })),
+          }
+        : {}),
       secret: opts.settingsAuthSecret,
       replayScope: "ws-hub-machines",
     });

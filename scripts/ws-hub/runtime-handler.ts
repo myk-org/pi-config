@@ -14,6 +14,7 @@ import * as path from "node:path";
 import {
   SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET,
   authorizeWsHubSettingsMutation,
+  buildSettingsRpcTargetBinding,
 } from "../../extensions/orchestrator/settings-authority.ts";
 import { applyActivityEvent, shouldAcceptActivityEvent } from "../../extensions/pidash/activity-state.ts";
 import { isLoopbackBindAddress } from "../../extensions/shared/lan-host.ts";
@@ -1242,6 +1243,7 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
               SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET,
               params._settingsAuth,
               {
+                binding: buildSettingsRpcTargetBinding(sessionId, params.scope, params.key),
                 allowedChannels: ["pidash_browser_ui"],
                 secret: opts.settingsAuthSecret,
                 replayScope: "ws-hub-runtime",

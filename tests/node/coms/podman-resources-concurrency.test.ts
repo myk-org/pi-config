@@ -31,12 +31,16 @@ import {
   listActiveSupervisedPeers,
   listStoppedSupervisedPeers,
   parsePeerSandboxResources,
-  readActiveSpawnReservations,
   type RegistryRow,
   type SupervisionRecord,
 } from "../../../extensions/coms/coms-peers.ts";
+import {
+  fetchWsHubComsSnapshot,
+  reserveWsHubSpawnSlot,
+} from "../../../extensions/coms/coms-registry.ts";
 import { buildPidashComsPeersPayload } from "../../../extensions/coms/coms-shared.ts";
 import { attachSupervisionMeta, registerComs } from "../../../extensions/coms/coms-wrapper.ts";
+import { startPiWsServer } from "../../../scripts/pi-ws-server.ts";
 
 const tempDirs: string[] = [];
 
@@ -229,21 +233,26 @@ describe("Podman resource validation & supervisor argv forwarding (#1562)", () =
   });
 });
 
-describe("/coms revive forwarding & cross-process spawn cap (#1562)", () => {
+describe("/coms revive forwarding & cross-process spawn cap (#1562, #1934)", () => {
   let comsDir: string;
   let globalDir: string;
   let repoDir: string;
+  let wsServer: Awaited<ReturnType<typeof startPiWsServer>>;
+  let wsHubUrl: string;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     comsDir = makeTempDir("coms-revive-dir-");
     globalDir = makeTempDir("coms-revive-global-");
     repoDir = makeTempDir("coms-revive-repo-");
     fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
     setGlobalSettingsPath(path.join(globalDir, "pi-config-settings.json"));
     clearSettingsCache();
+    wsServer = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
+    wsHubUrl = `ws://127.0.0.1:${wsServer.port}/ws/peer`;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await wsServer?.stop();
     setGlobalSettingsPath(null);
     clearSettingsCache();
     while (tempDirs.length > 0) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
@@ -259,6 +268,7 @@ describe("/coms revive forwarding & cross-process spawn cap (#1562)", () => {
     const spawned: string[][] = [];
     const registered = registerComs(makeFakePi(), {
       comsDir,
+      wsHubUrl,
       registerSignalHandlers: false,
       resolvePodmanImage: async () => ({ action: "run", imageTag: "localhost/pi-peer:abc123def456", targetTag: "localhost/pi-peer:abc123def456", usingFallback: false, logPath: "/tmp/b.log" }),
       spawnProcess: ((_cmd: string, args: readonly string[]) => {
@@ -280,30 +290,28 @@ describe("/coms revive forwarding & cross-process spawn cap (#1562)", () => {
     assert.equal(argv[argv.indexOf("--session") + 1], "sess-123");
   });
 
-  it("blocks /coms revive at cap across processes and prunes dead/superseded reservations", async () => {
+  it("blocks /coms revive at cap across processes via pi-ws-server and prunes dead-PID slots", async () => {
     fs.writeFileSync(path.join(globalDir, "pi-config-settings.json"), JSON.stringify({ coms_max_concurrent_peers: 1 }));
     clearSettingsCache();
 
-    const peersDir = path.join(comsDir, "peers");
-    fs.mkdirSync(peersDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(peersDir, ".slot-other-session.slot"),
-      JSON.stringify({ name: "other-peer", project: "demo", ownerPid: process.pid, token: "other-session", createdAt: new Date().toISOString() }),
+    // Seed a live slot + a dead-PID slot on pi-ws-server (zero peersDir disk files)
+    const liveSlot = await reserveWsHubSpawnSlot(
+      { name: "other-peer", project: "demo", ownerPid: process.pid, token: "other-session" },
+      { wsHubUrl },
     );
-    fs.writeFileSync(path.join(peersDir, ".slot-dead.slot"), JSON.stringify({ name: "dead", project: "demo", ownerPid: 999999, token: "d" }));
-    fs.writeFileSync(path.join(peersDir, ".slot-superseded.slot"), JSON.stringify({ name: "up", project: "demo", ownerPid: process.pid, token: "s" }));
-
-    const active = readActiveSpawnReservations(peersDir, new Set(["demo::up"]), {
-      prune: true,
-      isOwnerAlive: (pid) => pid === process.pid,
-    });
-    assert.deepEqual(active.map((r) => r.name), ["other-peer"]);
-    assert.equal(fs.existsSync(path.join(peersDir, ".slot-dead.slot")), false);
-    assert.equal(fs.existsSync(path.join(peersDir, ".slot-superseded.slot")), false);
+    assert.equal(liveSlot?.allowed, true);
+    await reserveWsHubSpawnSlot(
+      { name: "dead", project: "demo", ownerPid: 999999999, token: "dead-slot" },
+      { wsHubUrl },
+    );
+    const snap = await fetchWsHubComsSnapshot({ wsHubUrl });
+    assert.deepEqual(snap?.spawnSlots.map((r) => r.name), ["other-peer"]);
+    assert.equal(fs.existsSync(path.join(comsDir, "peers")), false);
 
     let spawnCalled = false;
     const registered = registerComs(makeFakePi(), {
       comsDir,
+      wsHubUrl,
       registerSignalHandlers: false,
       spawnProcess: (() => { spawnCalled = true; return Object.assign(new EventEmitter(), { pid: 1, unref: () => {} }); }) as any,
     });
@@ -314,28 +322,18 @@ describe("/coms revive forwarding & cross-process spawn cap (#1562)", () => {
     if (!blocked.ok) assert.match(blocked.reason, /1\/1 active: other-peer/);
   });
 
-  it("fails closed on cross-process cap lock timeout and unwritable peersDir", async () => {
-    const peersDir = path.join(comsDir, "peers");
-    fs.mkdirSync(peersDir, { recursive: true });
-    fs.writeFileSync(path.join(peersDir, ".spawn-cap.lock"), JSON.stringify({ pid: process.pid, token: "held" }));
-
+  it("fails closed on /coms revive when pi-ws-server is unreachable", async () => {
     let spawnCalled = false;
-    const mkReg = (dir: string) => registerComs(makeFakePi(), {
-      comsDir: dir,
+    const registered = registerComs(makeFakePi(), {
+      comsDir,
+      wsHubUrl: "ws://127.0.0.1:1/ws/peer",
       registerSignalHandlers: false,
-      spawnCapLockTimeoutMs: 30,
       spawnProcess: (() => { spawnCalled = true; return Object.assign(new EventEmitter(), { pid: 1, unref: () => {} }); }) as any,
     });
 
-    const timedOut = await mkReg(comsDir).revivePeer(makeStoppedRow(repoDir, { name: "timeout-peer" }));
-    assert.equal(timedOut.ok, false);
-    if (!timedOut.ok) assert.match(timedOut.reason, /timed out acquiring concurrent peer cap lock/);
-
-    const badComs = makeTempDir("coms-bad-peers-");
-    fs.writeFileSync(path.join(badComs, "peers"), "not-a-directory");
-    const unwritable = await mkReg(badComs).revivePeer(makeStoppedRow(repoDir, { name: "unwritable-peer" }));
-    assert.equal(unwritable.ok, false);
-    if (!unwritable.ok) assert.match(unwritable.reason, /failed to prepare supervision directory/);
+    const res = await registered.revivePeer(makeStoppedRow(repoDir, { name: "unreachable-peer" }));
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.match(res.reason, /pi-ws-server is unreachable/);
     assert.equal(spawnCalled, false);
   });
 });

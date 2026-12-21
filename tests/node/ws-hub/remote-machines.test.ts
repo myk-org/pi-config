@@ -41,8 +41,11 @@ import {
   isRemoteMachinesEnabled,
   setGlobalSettingsPath,
 } from "../../../extensions/orchestrator/project-settings.ts";
-import { mintSettingsRpcAuth } from "../../../extensions/orchestrator/settings-authority.ts";
-import { testMutateSetting as updateSetting, testPidashBrowserProof } from "../helpers/settings-auth.js";
+import {
+  buildSettingsRpcSessionBinding,
+  mintSettingsRpcAuth,
+} from "../../../extensions/orchestrator/settings-authority.ts";
+import { testMutateSetting as updateSetting, testTuiSettingsProof } from "../helpers/settings-auth.js";
 import { createDaemonClient, spawnDaemon } from "../../../extensions/shared/daemon-manager.ts";
 import { createLogger } from "../../../extensions/shared/logger.ts";
 import { createWsHubClient, type WsHubClient } from "../../../extensions/shared/ws-hub-client.ts";
@@ -775,15 +778,31 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
     const firstConn = await connectWsPeer(server.port, peerToken1.token);
     assert.equal(firstConn.ok, true);
 
+    const nowIso = new Date().toISOString();
+    server.sessionsHandler.onPeerHello?.({
+      sessionId: "tui-admin-1",
+      project: "proj",
+      cwd: process.cwd(),
+      machine: "local",
+      backend: "native",
+      status: "idle",
+      capabilities: [],
+      supervised: false,
+      connectedAt: nowIso,
+      lastSeenAt: nowIso,
+    });
+    const tuiAdminCtx = {
+      callerRole: "peer" as const,
+      callerSessionId: "tui-admin-1",
+      remoteCaller: false,
+      isLoopback: true,
+      broadcastEvent: () => {},
+      callPeerRpc: async () => { throw new Error("unused"); },
+      forwardToPeer: async () => { throw new Error("unused"); },
+    };
+
     const rotateRes: any = await server.machinesHandler.onRpc!(
-      {
-        callerRole: "client",
-        remoteCaller: false,
-        isLoopback: true,
-        broadcastEvent: () => {},
-        callPeerRpc: async () => { throw new Error("unused"); },
-        forwardToPeer: async () => { throw new Error("unused"); },
-      },
+      tuiAdminCtx,
       {
         type: "rpc.request",
         msgId: "rot-1",
@@ -791,7 +810,10 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
         method: "rotate_token",
         params: {
           alias: "gpu-box",
-          _settingsAuth: mintSettingsRpcAuth(testPidashBrowserProof(), { action: "machines.rotate_token" }),
+          _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+            action: "machines.rotate_token",
+            binding: buildSettingsRpcSessionBinding("tui-admin-1"),
+          }),
         },
       },
     );
@@ -804,14 +826,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
     // Also verify set_enabled(false) revokes minted peer tokens
     const peerToken2 = server.tokenStore.mint({ role: "peer", machine: "gpu-box", remote: true });
     const disableRes: any = await server.machinesHandler.onRpc!(
-      {
-        callerRole: "client",
-        remoteCaller: false,
-        isLoopback: true,
-        broadcastEvent: () => {},
-        callPeerRpc: async () => { throw new Error("unused"); },
-        forwardToPeer: async () => { throw new Error("unused"); },
-      },
+      tuiAdminCtx,
       {
         type: "rpc.request",
         msgId: "dis-1",
@@ -820,7 +835,10 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
         params: {
           alias: "gpu-box",
           enabled: false,
-          _settingsAuth: mintSettingsRpcAuth(testPidashBrowserProof(), { action: "machines.set_enabled" }),
+          _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+            action: "machines.set_enabled",
+            binding: buildSettingsRpcSessionBinding("tui-admin-1"),
+          }),
         },
       },
     );
@@ -957,7 +975,6 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
 
   it("spawnRemoteSupervisedPeer enforces maxPeers under concurrent spawns, writes unquoted container env, deletes peer.env, updates git checkout, and cleans up on post-launch failure", async () => {
     const tmp = makeTmpDir("pi-rm-spawn-");
-    const peersDir = path.join(tmp, "peers");
     const { machine } = makeMachine({ alias: "gpu-box", backend: "podman", maxPeers: 1 });
 
     let releaseFirstProbe!: () => void;
@@ -974,7 +991,6 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
       hubPort: 19192,
       localHubHttpBaseUrl: "http://127.0.0.1:19192",
       agentDir: tmp,
-      peersDir,
       podmanImage: "localhost/pi-peer:8f00d03ffecf",
       remoteMachinesEnabled: true,
     };
@@ -1004,6 +1020,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
         revokeToken: async () => true,
         collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
         syncBundle: async () => {},
+        upsertSupervision: async () => true,
         runSsh: async (_m, cmd, stdin) => {
           sshCalls.push({ cmd, stdin: String(stdin) });
           if (cmd.includes('"$HOME"')) return { stdout: "/home/worker\n", stderr: "" };
@@ -1070,6 +1087,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
         syncBundle: async (_m, _b, _d, opts) => {
           for (const f of opts?.extraFiles ?? []) syncedExtraPaths.push(f.relPath);
         },
+        upsertSupervision: async () => true,
         runSsh: async (_m, cmd) => ({ stdout: cmd.includes('"$HOME"') ? "/home/worker\n" : "REMOTE_PID=5151\n", stderr: "" }),
       },
     });
@@ -1078,14 +1096,11 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
     assert.ok(syncedExtraPaths.includes("_runtime/extensions/shared/install-logger.mjs"));
 
     // Verify post-launch failure cleans up remote container and revokes token
-    const badPeersFile = path.join(tmp, "not-a-dir");
-    fs.writeFileSync(badPeersFile, "block-mkdir");
     let revokedOnFail = false;
     let removedContainerOnFail = false;
     const failRes = await spawnRemoteSupervisedPeer({
       ...baseArgs,
       cname: "worker-fail",
-      peersDir: badPeersFile,
       deps: {
         probeRemoteMachine: async () => ({
           ok: true,
@@ -1108,6 +1123,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
         },
         collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
         syncBundle: async () => {},
+        upsertSupervision: async () => false,
         runSsh: async (_m, cmd) => {
           if (cmd.includes("podman rm -f --")) removedContainerOnFail = true;
           return { stdout: cmd.includes('"$HOME"') ? "/home/worker\n" : "REMOTE_PID=9999\n", stderr: "" };
@@ -1615,13 +1631,15 @@ describe("static pi_ws_hub_token & automatic SSH remote provisioning (#1895)", (
 
 describe("per-machine provisioning, auth revocation, remote-hub guard, and remote attach surfaces", () => {
   const localRpcCtx = {
-    callerRole: "client" as const,
+    callerRole: "peer" as const,
+    callerSessionId: "tui-local-1",
     remoteCaller: false,
     isLoopback: true,
     broadcastEvent: () => {},
     callPeerRpc: async () => { throw new Error("unused"); },
     forwardToPeer: async () => { throw new Error("unused"); },
   };
+  const localSessionBinding = buildSettingsRpcSessionBinding("tui-local-1");
 
   it("machines.add provisions the machine's unique plaintextToken rather than pi_ws_hub_token", async () => {
     let machines: RemoteMachineRecord[] = [];
@@ -1654,7 +1672,10 @@ describe("per-machine provisioning, auth revocation, remote-hub guard, and remot
         host: "10.0.0.42",
         user: "worker",
         backend: "podman",
-        _settingsAuth: mintSettingsRpcAuth(testPidashBrowserProof(), { action: "machines.add" }),
+        _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+          action: "machines.add",
+          binding: localSessionBinding,
+        }),
       },
     });
 
@@ -1695,7 +1716,10 @@ describe("per-machine provisioning, auth revocation, remote-hub guard, and remot
       method: "machines.rotate_token",
       params: {
         alias: "gpu-rot",
-        _settingsAuth: mintSettingsRpcAuth(testPidashBrowserProof(), { action: "machines.rotate_token" }),
+        _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+          action: "machines.rotate_token",
+          binding: localSessionBinding,
+        }),
       },
     });
 
@@ -1737,7 +1761,10 @@ describe("per-machine provisioning, auth revocation, remote-hub guard, and remot
       method: "machines.sync",
       params: {
         alias: "gpu-sync",
-        _settingsAuth: mintSettingsRpcAuth(testPidashBrowserProof(), { action: "machines.sync" }),
+        _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+          action: "machines.sync",
+          binding: localSessionBinding,
+        }),
       },
     });
     assert.equal(failRes.ok, false);
@@ -1751,7 +1778,10 @@ describe("per-machine provisioning, auth revocation, remote-hub guard, and remot
       method: "machines.sync",
       params: {
         alias: "gpu-sync",
-        _settingsAuth: mintSettingsRpcAuth(testPidashBrowserProof(), { action: "machines.sync" }),
+        _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+          action: "machines.sync",
+          binding: localSessionBinding,
+        }),
       },
     });
     assert.equal(okRes.ok, true);
