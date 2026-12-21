@@ -3180,6 +3180,8 @@ async function spawnRemotePeerViaRex(
       rexBlockId: runRes.blockId,
       remotePid: null,
       remoteWorkspace: absRemoteWorkspace,
+      remoteAgentDir: absRemoteAgentDir,
+      usedRexForward,
       container: containerName,
       image: podmanImage,
       wsTokenId: minted.tokenId,
@@ -3216,20 +3218,8 @@ async function spawnRemotePeerViaRex(
       hasHostQodo: Boolean(parityArtifacts?.hostQodoDir),
     });
 
-    if (usedRexForward && hubLeaseMs === 0) {
-      remotePeerLog.warn("remote_peer_loopback_forward_reboot_note", {
-        cname,
-        project,
-        machine: machine.alias,
-        hubBind: args.hubBind,
-      });
-    }
-
     const leaseSummary =
       hubLeaseMs > 0 ? `lease ${Math.round(hubLeaseMs / 1000)}s` : "lease disabled (survives hub sleep/reboot)";
-    const forwardRebootNote = usedRexForward
-      ? " Note: hub is loopback-bound via ephemeral rex forward share; bind pi_ws_bind to a reachable LAN/Tailscale IP for automatic reconnect after a full hub-host reboot."
-      : "";
     return {
       ok: true,
       pid: null,
@@ -3238,7 +3228,7 @@ async function spawnRemotePeerViaRex(
       attachCommand: attachPlan.command,
       message:
         `Spawned remote peer "${cname}" on "${machine.alias}" via Rex (podman, block ${runRes.blockId}, ${leaseSummary}). ` +
-        `Attach: ${attachPlan.command}${forwardRebootNote}`,
+        `Attach: ${attachPlan.command}`,
     };
   } catch (err: unknown) {
     try {

@@ -25,7 +25,13 @@ import {
 } from "../extensions/shared/lan-host.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { getSetting } from "../extensions/orchestrator/project-settings.ts";
-import { normalizePeerPlacementPreference } from "../extensions/shared/remote-machines.ts";
+import { normalizePeerPlacementPreference, type RemoteMachineRecord } from "../extensions/shared/remote-machines.ts";
+import {
+  rexCopyToRemote,
+  startRexForwardShare,
+  type RexForwardHandle,
+} from "../extensions/shared/rex-remote.ts";
+import { WS_HUB_ENDPOINT_OVERRIDE_FILENAME } from "../extensions/shared/ws-hub-client.ts";
 import {
   DEFAULT_PI_WS_PORT,
   MAX_WS_HUB_FRAME_BYTES,
@@ -76,6 +82,19 @@ export interface StartPiWsServerOptions {
   comsQueuePath?: string | null;
   /** Optional override for COMS offline reply fallback grace window in ms (tests). */
   comsReplyFallbackGraceMs?: number;
+  /** Optional overrides for recreating loopback `rex forward share` tunnels on startup (tests). */
+  remoteForwardReconnect?: {
+    startForward?: (
+      machine: RemoteMachineRecord,
+      localHubPort: number,
+      verifyBearerToken: (rawToken: string) => boolean,
+    ) => Promise<RexForwardHandle>;
+    pushEndpointOverride?: (
+      machine: RemoteMachineRecord,
+      remoteAgentDir: string,
+      payload: { wsUrl: string; probeUrl: string; updatedAt: string },
+    ) => Promise<boolean>;
+  };
   serverId?: string;
   handlers?: WsHubDomainHandler[];
   registerSignalHandlers?: boolean;
@@ -891,11 +910,121 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     lockfilePath,
   });
 
+  const startupRemoteForwards: RexForwardHandle[] = [];
   let stopped = false;
+
+  const reconcileLoopbackRemoteForwards = async (): Promise<void> => {
+    if (stopped || !isLoopbackBindAddress(bind) || !machinesHandler.isEnabled()) return;
+    const activeForwardRecords = comsHandler.getSupervisionRecords().filter(
+      (rec) =>
+        rec.remote === true &&
+        rec.usedRexForward === true &&
+        typeof rec.machine === "string" &&
+        rec.machine.trim().length > 0 &&
+        typeof rec.remoteAgentDir === "string" &&
+        rec.remoteAgentDir.trim().length > 0 &&
+        !rec.stoppedAt &&
+        !rec.exitedAt &&
+        !rec.failedAt,
+    );
+    if (activeForwardRecords.length === 0) return;
+
+    const machinesByAlias = new Map(
+      machinesHandler
+        .getMachines()
+        .filter((m) => m.enabled && (m.backend as unknown) === "podman")
+        .map((m) => [m.alias, m]),
+    );
+    const recordsByMachine = new Map<string, typeof activeForwardRecords>();
+    for (const rec of activeForwardRecords) {
+      const alias = rec.machine!.trim();
+      if (!machinesByAlias.has(alias)) continue;
+      const list = recordsByMachine.get(alias) ?? [];
+      list.push(rec);
+      recordsByMachine.set(alias, list);
+    }
+
+    const startForwardFn =
+      opts.remoteForwardReconnect?.startForward ??
+      ((machine: RemoteMachineRecord, localHubPort: number, verifyBearerToken: (rawToken: string) => boolean) =>
+        startRexForwardShare(
+          machine,
+          localHubPort,
+          { bindAddress: "*", localHubHost: resolveLocalProbeHost(bind), verifyBearerToken },
+          { logger: log },
+        ));
+
+    const pushEndpointFn =
+      opts.remoteForwardReconnect?.pushEndpointOverride ??
+      (async (
+        machine: RemoteMachineRecord,
+        remoteAgentDir: string,
+        payload: { wsUrl: string; probeUrl: string; updatedAt: string },
+      ): Promise<boolean> => {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ws-ep-"));
+        const localFile = path.join(tmpDir, WS_HUB_ENDPOINT_OVERRIDE_FILENAME);
+        try {
+          fs.writeFileSync(localFile, `${JSON.stringify(payload, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+          if (process.platform !== "win32") {
+            try { fs.chmodSync(localFile, 0o600); } catch { /* ignore */ }
+          }
+          const remoteFile = `${remoteAgentDir.replace(/\/+$/, "")}/${WS_HUB_ENDPOINT_OVERRIDE_FILENAME}`;
+          const cpRes = await rexCopyToRemote(machine, [localFile], remoteFile, {}, { logger: log });
+          return cpRes.ok;
+        } finally {
+          try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+      });
+
+    for (const [alias, recs] of recordsByMachine) {
+      if (stopped) break;
+      const machine = machinesByAlias.get(alias)!;
+      try {
+        const fwd = await startForwardFn(machine, actualPort, (rawToken: string) => {
+          const verified = tokenStore.verify(rawToken, "peer");
+          return Boolean(verified && verified.remote === true && verified.machine === machine.alias);
+        });
+        if (stopped) {
+          fwd.close();
+          break;
+        }
+        startupRemoteForwards.push(fwd);
+        const payload = {
+          wsUrl: fwd.containerWsPeerUrl,
+          probeUrl: fwd.probeUrl,
+          updatedAt: new Date().toISOString(),
+        };
+        let pushed = 0;
+        for (const rec of recs) {
+          if (stopped) break;
+          const ok = await pushEndpointFn(machine, rec.remoteAgentDir!, payload);
+          if (ok) pushed++;
+        }
+        log.info("ws_server_loopback_remote_forward_reconnected", {
+          machine: alias,
+          peers: recs.length,
+          pushed,
+          sharedUrl: fwd.sharedUrl,
+        });
+      } catch (err: any) {
+        log.warn("ws_server_loopback_remote_forward_reconnect_failed", {
+          machine: alias,
+          peers: recs.length,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  };
+
+  void reconcileLoopbackRemoteForwards();
+
   const stop = async (): Promise<void> => {
     if (stopped) return;
     stopped = true;
     log.info("ws_server_stopping", { port: actualPort, bind, pid: process.pid });
+    for (const fwd of startupRemoteForwards.splice(0)) {
+      try { fwd.close(); } catch { /* ignore */ }
+    }
     hub.close();
     await new Promise<void>((resolve) => {
       wss.close(() => {

@@ -4,8 +4,10 @@
 
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
+import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -13,6 +15,7 @@ import {
   mintRemoteMachineToken,
   type RemoteMachineRecord,
 } from "../../../extensions/shared/remote-machines.ts";
+import { createScopedRexHubProxy } from "../../../extensions/shared/rex-remote.ts";
 import {
   buildRemotePodmanLaunchScript,
   planPeerKills,
@@ -32,8 +35,10 @@ import {
   type PendingReplyOutboxEntry,
 } from "../../../extensions/coms/coms-p2p.ts";
 import {
+  WS_HUB_ENDPOINT_OVERRIDE_FILENAME,
   WS_HUB_MAX_RECONNECT_MS,
   createWsHubClient,
+  readWsHubEndpointOverride,
   type WsHubClient,
 } from "../../../extensions/shared/ws-hub-client.ts";
 import { createDaemonClient } from "../../../extensions/shared/daemon-manager.ts";
@@ -51,11 +56,26 @@ import {
   type PiWsServerHandle,
 } from "../../../scripts/pi-ws-server.ts";
 import { testMutateSetting as updateSetting } from "../helpers/settings-auth.js";
+import { isolatedChildEnv } from "../helpers/isolated-env.ts";
 
 const servers: PiWsServerHandle[] = [];
 const wsClients: WsHubClient[] = [];
+const childProcs: ChildProcess[] = [];
+const cleanupCallbacks: Array<() => void> = [];
 const tmpDirs: string[] = [];
 const savedEnv = new Map<string, string | undefined>();
+
+function findFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+  });
+}
 
 function setTempEnv(key: string, value: string | undefined): void {
   if (!savedEnv.has(key)) savedEnv.set(key, process.env[key]);
@@ -138,6 +158,36 @@ afterEach(async () => {
       client.close();
     } catch {
       /* ignore */
+    }
+  }
+  for (const cb of cleanupCallbacks.splice(0)) {
+    try {
+      cb();
+    } catch {
+      /* ignore */
+    }
+  }
+  for (const proc of childProcs.splice(0)) {
+    if (proc.exitCode === null && !proc.killed) {
+      try {
+        proc.kill("SIGTERM");
+      } catch {
+        /* ignore */
+      }
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(() => {
+          try {
+            proc.kill("SIGKILL");
+          } catch {
+            /* ignore */
+          }
+          resolve();
+        }, 2_000);
+        proc.once("exit", () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
     }
   }
   for (const srv of servers.splice(0)) {
@@ -954,5 +1004,378 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
     assert.equal(dupRes.ok, true);
     assert.equal(dupRes.duplicate, true);
     assert.equal(alphaReplies.length, 1);
+  });
+
+  it("recreates loopback scoped rex forward on hub restart and reconnects surviving remote peer via ws-hub-endpoint.json", async () => {
+    const tmp = makeTmpDir("pi-1976-loopback-fwd-");
+    const tokenStorePath = path.join(tmp, "tokens.json");
+    const comsQueuePath = path.join(tmp, "coms-state.json");
+    const remoteAgentDir = makeTmpDir("pi-1976-remote-agent-");
+    const machine = makeMachine("mediaserver");
+    const containerName = buildPeerContainerName("proj-fwd", "worker-fwd");
+    const remoteSessionId = "remote-fwd-worker";
+
+    // 1. Start loopback Hub #1 and front it with scoped proxy #1 (simulating initial `rex forward share`).
+    const hub1 = await startTestHub({ tokenStorePath, comsQueuePath, machine, replyFallbackGraceMs: 50 });
+    const minted = hub1.tokenStore.mint({
+      role: "peer",
+      machine: "mediaserver",
+      remote: true,
+      label: "remote-rex:mediaserver:worker-fwd@proj-fwd",
+    });
+    const proxy1 = await createScopedRexHubProxy({
+      targetPort: hub1.port,
+      allowedBearerToken: minted.token,
+    });
+    cleanupCallbacks.push(() => proxy1.close());
+
+    // Record active supervision entry with `usedRexForward: true` and `remoteAgentDir`.
+    const seedRes = await fetch(`http://127.0.0.1:${hub1.port}/api/coms/supervision`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        cname: "worker-fwd",
+        project: "proj-fwd",
+        cwd: "/workspace",
+        remote: true,
+        machine: "mediaserver",
+        remoteBackend: "podman",
+        remoteAgentDir,
+        usedRexForward: true,
+        container: containerName,
+        wsTokenId: minted.tokenId,
+        startedAt: new Date().toISOString(),
+      }),
+    });
+    assert.equal(seedRes.status, 200);
+
+    let welcomeCount = 0;
+    const remoteClient = createWsHubClient({
+      url: `ws://127.0.0.1:${proxy1.port}/ws/peer`,
+      resolveUrl: () => readWsHubEndpointOverride(remoteAgentDir),
+      token: minted.token,
+      reconnect: true,
+      initialReconnectMs: 25,
+      maxReconnectMs: 60,
+      heartbeatMs: 0,
+      hello: {
+        sessionId: remoteSessionId,
+        project: "proj-fwd",
+        cwd: "/workspace",
+        cname: "worker-fwd",
+        machine: containerName,
+        backend: "podman",
+        supervised: true,
+        capabilities: ["coms"],
+      },
+    });
+    wsClients.push(remoteClient);
+    remoteClient.onWelcome(() => {
+      welcomeCount++;
+      void remoteClient
+        .rpc("coms", "register", {
+          coms_session_id: remoteSessionId,
+          name: "worker-fwd",
+          project: "proj-fwd",
+          cwd: "/workspace",
+          container: containerName,
+          supervised: true,
+        })
+        .catch(() => {
+          /* retried on next welcome */
+        });
+    });
+    remoteClient.connect();
+    await waitFor(() => welcomeCount >= 1 && hub1.comsHandler.getPeers().length === 1);
+
+    // 2. Stop Hub #1 AND close proxy #1 (simulating full hub-host reboot destroying the forward!).
+    proxy1.close();
+    await hub1.stop();
+    servers.pop();
+    await waitFor(() => !remoteClient.isConnected());
+
+    // 3. Start loopback Hub #2 on a BRAND-NEW port with startup forward reconciliation enabled.
+    const hub2 = await startPiWsServer({
+      port: 0,
+      bind: "127.0.0.1",
+      lockfilePath: null,
+      tokenStorePath,
+      comsQueuePath,
+      comsReplyFallbackGraceMs: 50,
+      registerSignalHandlers: false,
+      machinesOptions: {
+        isEnabled: () => true,
+        loadMachines: () => [machine],
+      },
+      remoteForwardReconnect: {
+        startForward: async (_m, localPort, verifyBearerToken) => {
+          // Verify zero raw token is needed — proxy authenticates against persisted SHA-256 WsHubTokenStore!
+          const proxy2 = await createScopedRexHubProxy({
+            targetPort: localPort,
+            verifyBearerToken,
+          });
+          cleanupCallbacks.push(() => proxy2.close());
+          return {
+            sharedUrl: `http://127.0.0.1:${proxy2.port}`,
+            host: "127.0.0.1",
+            port: proxy2.port,
+            wsPeerUrl: `ws://127.0.0.1:${proxy2.port}/ws/peer`,
+            probeUrl: `http://127.0.0.1:${proxy2.port}/api/health`,
+            containerWsPeerUrl: `ws://127.0.0.1:${proxy2.port}/ws/peer`,
+            containerProbeUrl: `http://127.0.0.1:${proxy2.port}/api/health`,
+            command: "rex forward share (test)",
+            close: () => proxy2.close(),
+          };
+        },
+        pushEndpointOverride: async (_m, targetDir, payload) => {
+          fs.writeFileSync(
+            path.join(targetDir, WS_HUB_ENDPOINT_OVERRIDE_FILENAME),
+            `${JSON.stringify(payload, null, 2)}\n`,
+            { encoding: "utf8", mode: 0o600 },
+          );
+          return true;
+        },
+      },
+    });
+    servers.push(hub2);
+
+    // Surviving remote peer picks up the new forward URL from ws-hub-endpoint.json and reconnects!
+    await waitFor(() => welcomeCount >= 2 && hub2.comsHandler.getPeers({ project: "proj-fwd" }).length === 1, 5_000, 25);
+    const reconnected = hub2.comsHandler.getPeers({ project: "proj-fwd" })[0]!;
+    assert.equal(reconnected.name, "worker-fwd");
+    assert.equal(reconnected.remote, true);
+    assert.equal(reconnected.machine, "mediaserver");
+  });
+
+  it("survives a real multi-process pi-ws-server SIGTERM stop and fresh process restart with exactly-once offline reply delivery", async () => {
+    const tmp = makeTmpDir("pi-1976-multiproc-");
+    const homeDir = path.join(tmp, "home");
+    const piDir = path.join(homeDir, ".pi");
+    fs.mkdirSync(piDir, { recursive: true });
+    const machine = makeMachine("mediaserver");
+    fs.writeFileSync(
+      path.join(piDir, "pi-config-settings.json"),
+      `${JSON.stringify({ remote_machines_enabled: true, remote_machines: [machine] }, null, 2)}\n`,
+      { encoding: "utf8", mode: 0o600 },
+    );
+
+    const port = await findFreePort();
+    const lockfilePath = path.join(piDir, "pi-ws-server.lock");
+    const serverScript = path.resolve(import.meta.dirname, "../../../scripts/pi-ws-server.ts");
+    const childEnv = isolatedChildEnv(homeDir, {
+      PI_WS_PORT: String(port),
+      PI_WS_BIND: "127.0.0.1",
+      PI_WS_LOCKFILE: lockfilePath,
+      PI_REMOTE_MACHINES_ENABLED: "1",
+    });
+
+    const spawnHubProc = async (): Promise<ChildProcess> => {
+      const proc = spawn(process.execPath, ["--import", "tsx", serverScript, "--port", String(port), "--bind", "127.0.0.1"], {
+        env: childEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      childProcs.push(proc);
+      await waitFor(async () => {
+        try {
+          const r = await fetch(`http://127.0.0.1:${port}/api/health`);
+          return r.status === 200;
+        } catch {
+          return false;
+        }
+      }, 15_000, 100);
+      return proc;
+    };
+
+    // 1. Spawn real OS process #1 (`pi-ws-server.ts`) and mint persistent remote peer token.
+    const proc1 = await spawnHubProc();
+    const mintRes = await fetch(`http://127.0.0.1:${port}/api/tokens`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        role: "peer",
+        machine: "mediaserver",
+        remote: true,
+        label: "remote-rex:mediaserver:live-worker@proj-live",
+      }),
+    });
+    assert.equal(mintRes.status, 201);
+    const minted = (await mintRes.json()) as { tokenId: string; token: string };
+
+    const containerName = buildPeerContainerName("proj-live", "live-worker");
+    const remoteSessionId = "live-remote-peer-1";
+    const outboxPath = path.join(tmp, PENDING_REPLIES_OUTBOX_FILENAME);
+    let welcomes = 0;
+
+    const remoteClient = createWsHubClient({
+      url: `ws://127.0.0.1:${port}/ws/peer`,
+      token: minted.token,
+      reconnect: true,
+      initialReconnectMs: 50,
+      maxReconnectMs: 150,
+      heartbeatMs: 0,
+      hello: {
+        sessionId: remoteSessionId,
+        project: "proj-live",
+        cwd: "/workspace",
+        cname: "live-worker",
+        purpose: "Multi-process hub restart E2E",
+        machine: containerName,
+        backend: "podman",
+        supervised: true,
+        capabilities: ["coms", "runtime"],
+      },
+    });
+    wsClients.push(remoteClient);
+
+    remoteClient.onWelcome(() => {
+      welcomes++;
+      void remoteClient
+        .rpc("coms", "register", {
+          coms_session_id: remoteSessionId,
+          name: "live-worker",
+          project: "proj-live",
+          purpose: "Multi-process hub restart E2E",
+          cwd: "/workspace",
+          container: containerName,
+          supervised: true,
+          busy: true,
+        })
+        .then(() => {
+          remoteClient.emitEvent(
+            "runtime",
+            "pi.frame",
+            {
+              type: "register",
+              pid: 1,
+              sessionId: remoteSessionId,
+              cwd: "/workspace",
+              comsName: "live-worker",
+              comsProject: "proj-live",
+              supervisedPeer: true,
+              container: true,
+              containerName,
+            },
+            remoteSessionId,
+          );
+        })
+        .catch(() => {
+          /* retried on next welcome */
+        });
+    });
+    remoteClient.connect();
+    await waitFor(() => welcomes >= 1);
+
+    // Connect original orchestrator session #1 on Hub #1.
+    const orchReplies: Array<Record<string, unknown>> = [];
+    const orchClient = createWsHubClient({
+      url: `ws://127.0.0.1:${port}/ws/peer`,
+      reconnect: true,
+      initialReconnectMs: 50,
+      maxReconnectMs: 150,
+      heartbeatMs: 0,
+      hello: {
+        sessionId: "live-orch-1",
+        project: "proj-live",
+        cwd: "/repo",
+        cname: "pi-config",
+        backend: "native",
+        supervised: false,
+        capabilities: ["coms"],
+      },
+    });
+    wsClients.push(orchClient);
+    orchClient.handleRpc("coms", "reply", async (p) => {
+      orchReplies.push((p ?? {}) as Record<string, unknown>);
+      return { ok: true };
+    });
+    let orchWelcomes = 0;
+    orchClient.onWelcome(() => {
+      orchWelcomes++;
+      void orchClient
+        .rpc("coms", "register", {
+          coms_session_id: "live-orch-1",
+          name: "pi-config",
+          project: "proj-live",
+          cwd: "/repo",
+          supervised: false,
+        })
+        .catch(() => {
+          /* retried */
+        });
+    });
+    orchClient.connect();
+    await waitFor(() => orchWelcomes >= 1);
+
+    // 2. Kill OS process #1 (`SIGTERM`) while remote peer finishes work and buffers reply offline.
+    proc1.kill("SIGTERM");
+    await new Promise<void>((resolve) => proc1.once("exit", () => resolve()));
+    await waitFor(() => !remoteClient.isConnected());
+
+    const bufferedEntry = makeOutboxEntry("msg-live-multiproc-1", {
+      owner_session: remoteSessionId,
+      sender_session: "live-orch-1",
+      sender_endpoint: "ws-hub://live-orch-1",
+      project: "proj-live",
+      envelope: {
+        type: "response",
+        msg_id: "msg-live-multiproc-1",
+        sender_session: remoteSessionId,
+        sender_endpoint: `ws-hub://${remoteSessionId}`,
+        sender_name: "live-worker",
+        project: "proj-live",
+        hops: 0,
+        timestamp: new Date().toISOString(),
+        response: "live multi-process result delivered",
+        error: null,
+        queued_msg_ids: [],
+        buffered_offline: true,
+      },
+    });
+    assert.equal(enqueuePendingReplyOutbox(bufferedEntry, outboxPath), true);
+
+    // 3. Spawn fresh OS process #2 (`pi-ws-server.ts`) on the same port and wait for automatic reconnect.
+    await spawnHubProc();
+    await waitFor(() => welcomes >= 2 && orchWelcomes >= 2, 10_000, 50);
+
+    // Flush remote peer outbox and verify exactly-once delivery to reconnected orchestrator!
+    const flushRes = await flushPendingRepliesOutboxEntries({
+      outboxPath,
+      ownerSessionId: remoteSessionId,
+      sendReply: async (entry) =>
+        await remoteClient.rpc("coms", "reply", {
+          ...entry.envelope,
+          targetSessionId: entry.sender_session,
+        }),
+    });
+    assert.equal(flushRes.delivered, 1);
+    assert.equal(flushRes.remaining, 0);
+    await waitFor(() => orchReplies.length === 1, 5_000, 50);
+    assert.equal(orchReplies[0]!.response, "live multi-process result delivered");
+
+    // Verify live HTTP surfaces on fresh process #2 restored peer card, supervision, /api/sessions, and /api/machines!
+    const peersJson = (await (await fetch(`http://127.0.0.1:${port}/api/coms/peers?project=proj-live`)).json()) as {
+      peers: Array<{ name: string; remote?: boolean; machine?: string; container?: string }>;
+      supervisionRecords: Array<{ cname: string; remote?: boolean; machine?: string; container?: string }>;
+    };
+    const liveCard = peersJson.peers.find((p) => p.name === "live-worker");
+    assert.equal(liveCard?.remote, true);
+    assert.equal(liveCard?.machine, "mediaserver");
+    assert.equal(liveCard?.container, containerName);
+    const adoptedSup = peersJson.supervisionRecords.find((r) => r.cname === "live-worker");
+    assert.equal(adoptedSup?.remote, true);
+    assert.equal(adoptedSup?.container, containerName);
+
+    const sessionsJson = (await (await fetch(`http://127.0.0.1:${port}/api/sessions`)).json()) as {
+      sessions: Array<{ sessionId: string; remote?: boolean; machine?: string }>;
+    };
+    const liveSession = sessionsJson.sessions.find((s) => s.sessionId === remoteSessionId);
+    assert.equal(liveSession?.remote, true);
+    assert.equal(liveSession?.machine, "mediaserver");
+
+    const machinesJson = (await (await fetch(`http://127.0.0.1:${port}/api/machines`)).json()) as {
+      machines: Array<{ alias: string; activePeers: number }>;
+    };
+    const msEntry = machinesJson.machines.find((m) => m.alias === "mediaserver");
+    assert.equal(msEntry?.activePeers, 1);
   });
 });
