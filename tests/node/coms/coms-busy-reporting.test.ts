@@ -17,7 +17,7 @@ import { useTestComsHub } from "../helpers/coms-ws-hub.js";
 const { getHub } = useTestComsHub();
 
 interface TestPeer {
-	name: string; sessionId: string; endpoint: string; registryFile: string;
+	name: string; sessionId: string; endpoint: string;
 	tools: Map<string, any>; handlers: Map<string, Function>; messages: any[]; ctx: any;
 	runtime: ComsPeerRuntime; shutdown: (opts?: ComsPeerStopOptions) => Promise<void>;
 }
@@ -62,7 +62,7 @@ async function startPeer(opts: { name: string; sessionId: string; project: strin
 	assert.ok(self);
 	const shutdown = async (stopOpts?: ComsPeerStopOptions) => { await runtime.stop(stopOpts); };
 	activePeers.push({ shutdown });
-	return { name: opts.name, sessionId: opts.sessionId, endpoint: self.endpoint, registryFile: self.registryFile, tools, handlers, messages, ctx, runtime, shutdown };
+	return { name: opts.name, sessionId: opts.sessionId, endpoint: self.endpoint, tools, handlers, messages, ctx, runtime, shutdown };
 }
 
 async function readHubPeer(peer: TestPeer): Promise<{ busy?: boolean; queue_depth?: number }> {
@@ -128,7 +128,6 @@ describe("COMS busy reporting during non-inbound agent turns (#1466)", () => {
 		await peer.shutdown();
 		const restarted = await peer.runtime.start(peer.ctx, { origin: "tool" });
 		assert.ok(restarted);
-		peer.registryFile = restarted.registryFile;
 		peer.endpoint = restarted.endpoint;
 		assert.equal(Boolean((await readHubPeer(peer)).busy), false);
 	});

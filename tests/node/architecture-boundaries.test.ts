@@ -658,4 +658,23 @@ describe("AST architecture boundary gate (scripts/check-architecture.mjs, #1581)
     assert.match(cli.stderr, /extensions\/coms\/bad-ns-import\.ts:1:.*no-cross-session-task-disk-reads/);
     assert.match(cli.stderr, /extensions\/coms\/bad-dynamic-import\.ts:1:.*no-cross-session-task-disk-reads/);
   });
+
+  it("forbids removed legacy compatibility shims in runtime code (#1935)", () => {
+    const root = createFixtureRoot({
+      "extensions/pidash/bad-discord.ts": "export const useLegacyTestClients = true;\n",
+      "extensions/orchestrator/bad-confirm.ts": [
+        'export const CONFIRM_BRIDGE_SOCK_ENV = "__PI_CONFIRM_BRIDGE_SOCK";',
+        'export const envVal = process.env["PI_CONFIRM_BRIDGE_SOCK"];',
+      ].join("\n"),
+      "scripts/bad-helper.ts": 'export const legacy = process.env.PI_CONFIRM_BRIDGE_SOCK ?? "";\n',
+    });
+
+    const cli = runCli(["--root", root]);
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /extensions\/pidash\/bad-discord\.ts:1:.*no-legacy-shims.*useLegacyTestClients/);
+    assert.match(cli.stderr, /extensions\/orchestrator\/bad-confirm\.ts:1:.*no-legacy-shims.*CONFIRM_BRIDGE_SOCK_ENV/);
+    assert.match(cli.stderr, /extensions\/orchestrator\/bad-confirm\.ts:1:.*no-legacy-shims.*PI_CONFIRM_BRIDGE_SOCK/);
+    assert.match(cli.stderr, /extensions\/orchestrator\/bad-confirm\.ts:2:.*no-legacy-shims.*PI_CONFIRM_BRIDGE_SOCK/);
+    assert.match(cli.stderr, /scripts\/bad-helper\.ts:1:.*no-legacy-shims.*PI_CONFIRM_BRIDGE_SOCK/);
+  });
 });

@@ -2807,21 +2807,31 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
       process.env.PI_DISCORD_ASK_DELAY_MINUTES = "0";
 
       const { setupDiscordBot } = await import(`../../../extensions/pidash/discord-bot.ts?guild-test=${Date.now()}`);
+      const { createTestDiscordWsHubBridge } = await import("../helpers/discord-ws-hub-harness.ts");
       const sentToPi: Array<{ sessionId: string; payload: any }> = [];
-      const piClients = new Map<string, any>([
-        ["101:/work/alpha", {
-          session: { sessionId: "101:/work/alpha", cwd: "/work/alpha", active: true, model: "claude" },
-          ws: { send: (raw: string) => sentToPi.push({ sessionId: "101:/work/alpha", payload: JSON.parse(raw) }) },
-          replaying: false,
-        }],
-      ]);
       const piEventHooks: Array<(sessionId: string, event: any) => void> = [];
+      const wsHarness = createTestDiscordWsHubBridge({
+        piEventHooks,
+        sessions: [{ sessionId: "101:/work/alpha", cwd: "/work/alpha", model: "claude" }],
+        onRpc: (rpc) => {
+          const sid = rpc.targetSessionId ?? String(rpc.params.sessionId ?? "");
+          if (rpc.domain === "runtime" && rpc.method === "prompt") {
+            sentToPi.push({ sessionId: sid, payload: { type: "prompt", ...rpc.params } });
+          } else if (rpc.domain === "runtime" && rpc.method === "abort") {
+            sentToPi.push({ sessionId: sid, payload: { type: "pidash-command", command: "abort", ...rpc.params } });
+          } else if (rpc.domain === "runtime" && rpc.method === "uiResponse") {
+            sentToPi.push({ sessionId: sid, payload: { ...rpc.params } });
+          } else {
+            sentToPi.push({ sessionId: sid, payload: { type: "pidash-command", ...rpc.params } });
+          }
+        },
+      });
 
       const handle = setupDiscordBot({
-        piClients,
-        piEventHooks,
-        wsHub: false,
+        wsHub: wsHarness.bridge,
+        allowDuplicate: true,
       });
+      try {
 
       assert.ok(clientInstance);
       for (const listener of clientInstance.listeners("ready")) {
@@ -3243,6 +3253,9 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
       }
       assert.equal(sentToPi.length, sendsBefore);
       assert.match(readOnlyReplies[0] ?? "", /read-only/i);
+      } finally {
+        handle.stop?.();
+      }
     } finally {
       if (prevAskDelay === undefined) delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
       else process.env.PI_DISCORD_ASK_DELAY_MINUTES = prevAskDelay;
@@ -3988,15 +4001,18 @@ describe("Session Header Card edge cases from Qodo review (#1828)", () => {
       process.env.DISCORD_GUILD_ID = "guild-repin";
 
       const { setupDiscordBot } = await import(`../../../extensions/pidash/discord-bot.ts?repin-test=${Date.now()}`);
-      const piClients = new Map<string, any>([
-        ["1:/work/alpha", { session: { sessionId: "1:/work/alpha", cwd: "/work/alpha", projectRoot: "/work/alpha", active: true }, ws: { send: () => {} }, replaying: false }],
-        ["2:/work/beta", { session: { sessionId: "2:/work/beta", cwd: "/work/beta", projectRoot: "/work/alpha", active: true }, ws: { send: () => {} }, replaying: false }],
-      ]);
-      setupDiscordBot({
-        piClients,
-        piEventHooks: [],
-        wsHub: false,
+      const { createTestDiscordWsHubBridge } = await import("../helpers/discord-ws-hub-harness.ts");
+      const wsHarness = createTestDiscordWsHubBridge({
+        sessions: [
+          { sessionId: "1:/work/alpha", cwd: "/work/alpha", projectRoot: "/work/alpha" },
+          { sessionId: "2:/work/beta", cwd: "/work/beta", projectRoot: "/work/alpha" },
+        ],
       });
+      const handle = setupDiscordBot({
+        wsHub: wsHarness.bridge,
+        allowDuplicate: true,
+      });
+      try {
       for (const listener of clientInstance.listeners("ready")) {
         await listener(clientInstance);
       }
@@ -4011,6 +4027,9 @@ describe("Session Header Card edge cases from Qodo review (#1828)", () => {
         [],
         "editHeaderCard must pass explicit components: [] to strip legacy buttons from already-posted pinned cards",
       );
+      } finally {
+        handle.stop?.();
+      }
     } finally {
       if (previousCache) (require_.cache as any)[discordJsPath] = previousCache;
       else delete (require_.cache as any)[discordJsPath];
@@ -4616,19 +4635,26 @@ describe("setupDiscordBot #ask-user mirror clearing (#1831)", () => {
     process.env.PI_DISCORD_ASK_DELAY_MINUTES = "0";
 
     const { setupDiscordBot } = await import(`../../../extensions/pidash/discord-bot.ts?ask-clear=${Date.now()}-${Math.random()}`);
+    const { createTestDiscordWsHubBridge } = await import("../helpers/discord-ws-hub-harness.ts");
     const sentToPi: Array<{ sessionId: string; payload: any }> = [];
-    const piClients = new Map<string, any>([
-      ["201:/work/beta", {
-        session: { sessionId: "201:/work/beta", cwd: "/work/beta", active: true, model: "claude" },
-        ws: { send: (raw: string) => sentToPi.push({ sessionId: "201:/work/beta", payload: JSON.parse(raw) }) },
-        replaying: false,
-      }],
-    ]);
     const piEventHooks: Array<(sessionId: string, event: any) => void> = [];
-    const handle = setupDiscordBot({
-      piClients,
+    const wsHarness = createTestDiscordWsHubBridge({
       piEventHooks,
-      wsHub: false,
+      sessions: [{ sessionId: "201:/work/beta", cwd: "/work/beta", model: "claude" }],
+      onRpc: (rpc) => {
+        const sid = rpc.targetSessionId ?? String(rpc.params.sessionId ?? "");
+        if (rpc.domain === "runtime" && rpc.method === "prompt") {
+          sentToPi.push({ sessionId: sid, payload: { type: "prompt", ...rpc.params } });
+        } else if (rpc.domain === "runtime" && rpc.method === "uiResponse") {
+          sentToPi.push({ sessionId: sid, payload: { ...rpc.params } });
+        } else {
+          sentToPi.push({ sessionId: sid, payload: { type: "pidash-command", ...rpc.params } });
+        }
+      },
+    });
+    const handle = setupDiscordBot({
+      wsHub: wsHarness.bridge,
+      allowDuplicate: true,
     });
     for (const listener of clientInstance.listeners("ready")) {
       await listener(clientInstance);
@@ -4638,6 +4664,7 @@ describe("setupDiscordBot #ask-user mirror clearing (#1831)", () => {
     const askChannelId = status.askChannelId!;
 
     const cleanup = () => {
+      handle.stop?.();
       if (previousCache) (require_.cache as any)[discordJsPath] = previousCache;
       else delete (require_.cache as any)[discordJsPath];
     };

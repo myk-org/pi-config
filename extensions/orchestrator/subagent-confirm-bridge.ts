@@ -34,11 +34,11 @@ import {
 } from "../shared/ws-hub-client.js";
 import { buildAfkDeferredApprovalNote, getAfkState } from "./afk-state.js";
 import type { BashPolicyUi } from "./bash-policy.js";
-import { CONFIRM_BRIDGE_SOCK_ENV, CONFIRM_BRIDGE_TOKEN_ENV } from "./subagent-child-spec.js";
+import { CONFIRM_BRIDGE_URL_ENV, CONFIRM_BRIDGE_TOKEN_ENV } from "./subagent-child-spec.js";
 
 const log = createLogger("subagent_confirm_bridge");
 
-export { CONFIRM_BRIDGE_SOCK_ENV, CONFIRM_BRIDGE_TOKEN_ENV };
+export { CONFIRM_BRIDGE_URL_ENV, CONFIRM_BRIDGE_TOKEN_ENV };
 
 const MAX_TITLE_CHARS = 4096;
 const MAX_OPTIONS_COUNT = 16;
@@ -57,7 +57,7 @@ export interface SubagentConfirmTokenInput {
 
 export interface IssuedConfirmBridgeToken {
   env: {
-    [CONFIRM_BRIDGE_SOCK_ENV]: string;
+    [CONFIRM_BRIDGE_URL_ENV]: string;
     [CONFIRM_BRIDGE_TOKEN_ENV]: string;
   };
   /** Resolves once `confirm.issue_token` registration on `pi-ws-server` has settled (never rejects). */
@@ -240,7 +240,8 @@ function createConfirmPromptHandler(
 
         const headerAgent = sanitizeBridgeText(agentName, 128, false);
         const headerCwd = sanitizeBridgeText(cwd, 512, false);
-        const prefixedTitle = `[Subagent: ${headerAgent} · ${mode} · ${headerCwd}]\n${rawTitle}`;
+        const compactTitle = rawTitle.replace(/^(?:[ \t]*\r?\n)+/, "");
+        const prefixedTitle = `[Subagent: ${headerAgent} · ${mode} · ${headerCwd}]\n${compactTitle}`;
         const promptAc = new AbortController();
         const promptEntry = { tokenId, ac: promptAc };
         state.activePrompts.add(promptEntry);
@@ -550,7 +551,7 @@ export function createSubagentConfirmBridgeServer(
 
       return {
         env: {
-          [CONFIRM_BRIDGE_SOCK_ENV]: wsUrl,
+          [CONFIRM_BRIDGE_URL_ENV]: wsUrl,
           [CONFIRM_BRIDGE_TOKEN_ENV]: confirmToken,
         },
         tokenReady,
@@ -637,7 +638,7 @@ export function sendWsHubConfirmRequest(
  * to the interactive parent 100% over `pi-ws-server` (`ws://`/`wss://`).
  *
  * Returns `null` unless running inside a subagent child (`PI_SUBAGENT_CHILD === "1"`)
- * with `__PI_CONFIRM_BRIDGE_SOCK` set to a `ws://`/`wss://` URL and
+ * with `__PI_CONFIRM_BRIDGE_URL` set to a `ws://`/`wss://` URL and
  * `__PI_CONFIRM_BRIDGE_TOKEN` populated.
  */
 export function createParentConfirmBridgeUi(
@@ -646,12 +647,12 @@ export function createParentConfirmBridgeUi(
   const env = options?.env ?? process.env;
   if (env.PI_SUBAGENT_CHILD !== "1") return null;
 
-  const wsUrl = (env[CONFIRM_BRIDGE_SOCK_ENV] ?? "").trim();
+  const wsUrl = (env[CONFIRM_BRIDGE_URL_ENV] ?? "").trim();
   const token = (env[CONFIRM_BRIDGE_TOKEN_ENV] ?? "").trim();
   const wsHubToken = (options?.wsHubToken ?? env.PI_WS_TOKEN ?? "").trim() || undefined;
   const shouldConsume = options?.consumeEnv ?? (options?.env === undefined || env === process.env);
   if (shouldConsume) {
-    delete env[CONFIRM_BRIDGE_SOCK_ENV];
+    delete env[CONFIRM_BRIDGE_URL_ENV];
     delete env[CONFIRM_BRIDGE_TOKEN_ENV];
   }
   if (!wsUrl || !token || !isWsHubConfirmUrl(wsUrl)) return null;

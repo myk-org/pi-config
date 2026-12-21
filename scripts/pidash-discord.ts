@@ -100,7 +100,7 @@ export interface StartStandaloneDiscordBotOptions {
   env?: NodeJS.ProcessEnv;
   reconnect?: boolean;
   allowDuplicate?: boolean;
-  wsHub?: WsHubDiscordBridgeOptions | WsHubDiscordBridge | false;
+  wsHub?: WsHubDiscordBridgeOptions | WsHubDiscordBridge;
 }
 
 export function parseStandaloneDiscordCliArgs(
@@ -150,7 +150,7 @@ export function startStandaloneDiscordBot(opts: StartStandaloneDiscordBotOptions
     env,
   };
 
-  const wsHub: WsHubDiscordBridgeOptions | WsHubDiscordBridge | false =
+  const wsHub: WsHubDiscordBridgeOptions | WsHubDiscordBridge =
     opts.wsHub !== undefined
       ? opts.wsHub
       : {
@@ -187,7 +187,7 @@ export function startStandaloneDiscordBot(opts: StartStandaloneDiscordBotOptions
 
   log.info("discord_standalone_starting", {
     cwd,
-    wsConfigured: wsHub !== false,
+    wsConfigured: true,
     hasWsUrl: Boolean(opts.wsUrl || env.PI_WS_URL),
   });
 

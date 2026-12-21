@@ -38,7 +38,7 @@ import { registerComs } from "../../../extensions/coms/coms-wrapper.ts";
 import { registerWsHub } from "../../../extensions/ws-hub/index.ts";
 import { resetSessionBridge } from "../../../extensions/shared/session-bridge.ts";
 import {
-  CONFIRM_BRIDGE_SOCK_ENV,
+  CONFIRM_BRIDGE_URL_ENV,
   CONFIRM_BRIDGE_TOKEN_ENV,
   attachWsHubConfirmBridge,
   createParentConfirmBridgeUi,
@@ -663,7 +663,7 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
     const childUi = createParentConfirmBridgeUi({
       env: {
         PI_SUBAGENT_CHILD: "1",
-        [CONFIRM_BRIDGE_SOCK_ENV]: `${base}/ws/client`,
+        [CONFIRM_BRIDGE_URL_ENV]: `${base}/ws/client`,
         [CONFIRM_BRIDGE_TOKEN_ENV]: issued.confirmToken,
       },
       selectTimeoutMs: 5_000,
@@ -681,7 +681,7 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
     const badUi = createParentConfirmBridgeUi({
       env: {
         PI_SUBAGENT_CHILD: "1",
-        [CONFIRM_BRIDGE_SOCK_ENV]: `${base}/ws/client`,
+        [CONFIRM_BRIDGE_URL_ENV]: `${base}/ws/client`,
         [CONFIRM_BRIDGE_TOKEN_ENV]: "f".repeat(64),
       },
       selectTimeoutMs: 3_000,
@@ -709,7 +709,7 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
     const childUi = createParentConfirmBridgeUi({
       env: {
         PI_SUBAGENT_CHILD: "1",
-        [CONFIRM_BRIDGE_SOCK_ENV]: `${base}/ws/client`,
+        [CONFIRM_BRIDGE_URL_ENV]: `${base}/ws/client`,
         [CONFIRM_BRIDGE_TOKEN_ENV]: issued.confirmToken,
       },
       selectTimeoutMs: 3_000,
