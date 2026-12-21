@@ -38,6 +38,10 @@ export interface WorkloadAgent {
   startedAt: number;
   /** Linked pitasks task ID when spawned with `taskId` (#1104). */
   taskId?: string;
+  /** True for silent background jobs (e.g. dreaming) that never deliver results to the conversation (#1986). */
+  fireAndForget?: boolean;
+  /** True for quiet-on-noop background cron jobs that may suppress follow-up delivery (#1986). */
+  quietOnNoop?: boolean;
 }
 
 /** One scheduled cron (session or project scope). */
@@ -315,6 +319,37 @@ export function publishedWorkloadSources(sessionKey?: string): WorkloadSources |
   const key = normalizeBridgeSessionKey(sessionKey);
   const candidate = getSessionSlot(key)?.workload;
   return isValidWorkloadSources(candidate) ? candidate : null;
+}
+
+/**
+ * Count active (`running` or `queued`) non-fire-and-forget async subagents published
+ * for `sessionKey` via the `workload` bridge slot (#1986).
+ * Excludes `fireAndForget` (e.g. dreaming) and `quietOnNoop` background jobs that may
+ * never deliver a follow-up turn. Returns `0` when unpublished or on error; never falls
+ * back across sessions.
+ */
+export function countRunningAsyncAgents(sessionKey?: string): number {
+  const sources = publishedWorkloadSources(sessionKey);
+  if (!sources) return 0;
+  try {
+    const agents = sources.agents();
+    if (!Array.isArray(agents)) return 0;
+    let count = 0;
+    for (const agent of agents) {
+      if (!agent || typeof agent !== "object") continue;
+      if (agent.fireAndForget === true || agent.quietOnNoop === true) continue;
+      if (agent.status === "running" || agent.status === "queued") {
+        count++;
+      }
+    }
+    return count;
+  } catch (err) {
+    log.debug("running_async_agents_count_error", {
+      sessionKey: normalizeBridgeSessionKey(sessionKey),
+      error: String(err),
+    });
+    return 0;
+  }
 }
 
 // ── hasBusyComsPeers slot ───────────────────────────────────────────────────

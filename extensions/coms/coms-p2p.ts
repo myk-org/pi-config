@@ -15,7 +15,7 @@ import { Type } from "typebox";
 import { assertMinPiVersionOnLoad } from "../shared/pi-version.js";
 import { applyExtensionDefaults } from "./themeMap.js";
 import {
-	buildBundledContent, buildComsPeersPayload, ulid, hexFg, isValidHex, fallbackColor, comsParseYamlFrontmatter as parseFrontmatter, nowIso, abbreviateModel, findSystemPromptPath, readFrontmatterFromArgv, readTaskSummary, buildInboundContent, renderQueuePart, formatComsResponseText, formatComsResponseType, formatComsResponseBody, formatComsInboundType, sanitizeComsName, createComsInboundTasks, isWsHubUnavailableError, shouldAnnouncePeerLeft, FALLBACK_PALETTE, type TasksSummary, insertInboundByPriority, shouldAcceptSteer, summarizeBroadcast, selectSenderBundle, isPeerTaskCreator, isPeerCardActive, countUnfinishedComsOriginTasks, type BroadcastTargetResult, resolvePromptOrigin, receivedPromptOrigin, type PromptOrigin, loadPitasks, summarizeTaskList, getComsOriginTask, getComsOriginTasks,
+	buildBundledContent, buildComsPeersPayload, ulid, hexFg, isValidHex, fallbackColor, comsParseYamlFrontmatter as parseFrontmatter, nowIso, abbreviateModel, findSystemPromptPath, readFrontmatterFromArgv, readTaskSummary, buildInboundContent, renderQueuePart, formatComsResponseText, formatComsResponseType, formatComsResponseBody, formatComsResponseContent, stripComsResponsePrefix, formatComsInboundType, sanitizeComsName, createComsInboundTasks, isWsHubUnavailableError, shouldAnnouncePeerLeft, FALLBACK_PALETTE, type TasksSummary, insertInboundByPriority, shouldAcceptSteer, summarizeBroadcast, selectSenderBundle, isPeerTaskCreator, isPeerCardActive, countUnfinishedComsOriginTasks, type BroadcastTargetResult, resolvePromptOrigin, receivedPromptOrigin, type PromptOrigin, loadPitasks, summarizeTaskList, getComsOriginTask, getComsOriginTasks,
 	COMS_INBOUND_CUSTOM_TYPE, COMS_RESPONSE_CUSTOM_TYPE, COMS_PEER_JOINED_CUSTOM_TYPE, COMS_PEER_LEFT_CUSTOM_TYPE, COMS_PEER_STALLED_CUSTOM_TYPE,
 	type ComsInboundDetails, type ComsResponseDetails, type ComsPeerEventDetails, type ComsPeerCard,
 } from "./coms-shared.js";
@@ -65,6 +65,7 @@ import { collectWorkload, openBlockers, renderWorkloadPart, toDescribeDetail, ty
 import {
 	DEFAULT_BRIDGE_SESSION_KEY,
 	consumeStreamLoopAborted,
+	countRunningAsyncAgents,
 	hasStreamLoopAborted,
 	onMalformedRecoveryAborted,
 	publishHasBusyComsPeers,
@@ -921,7 +922,7 @@ export function renderComsResponseMessage(
 	options: CompactMessageRenderOptions,
 	theme: Theme,
 ): Component {
-	const body = extractMessageText(message.content);
+	const body = stripComsResponsePrefix(extractMessageText(message.content));
 	const details = message.details && typeof message.details === "object"
 		? (message.details as Partial<ComsResponseDetails>)
 		: undefined;
@@ -935,7 +936,7 @@ export function renderComsResponseMessage(
 	}
 	const isError = typeof details?.error === "string" && details.error.trim().length > 0;
 	const summaryLine = typeof details?.summaryLine === "string" && details.summaryLine.trim().length > 0
-		? extractSummaryLine(details.summaryLine)
+		? extractSummaryLine(stripComsResponsePrefix(details.summaryLine))
 		: extractSummaryLine(body);
 	const icon = theme.fg(isError ? "error" : "accent", "📡");
 	const arrow = theme.fg(isError ? "error" : "success", "←");
@@ -2312,7 +2313,7 @@ export function createComsPeerRuntime(
 	 */
 	function sendTurnMessage(
 		msg: { customType: string; content: string; display: boolean; details?: Record<string, unknown> },
-		fallback: "(no response)" | "(empty message)",
+		fallback: string,
 	): void {
 		let content = msg.content;
 		if (typeof content !== "string" || content.trim().length === 0) {
@@ -2885,11 +2886,12 @@ export function createComsPeerRuntime(
 					yourPending.filter((p: any) => p && typeof p === "object").map((p: any, i: number) => `  ${i + 1}. [${p.msg_id ?? "?"}] "${p.preview ?? ""}…"`).join("\n");
 			}
 			const summaryLine = extractSummaryLine(responseBody);
+			const responseContent = formatComsResponseContent(targetName, responseBody, { error: env.error ?? null });
 			try {
 				sendTurnMessage(
 					{
 						customType: COMS_RESPONSE_CUSTOM_TYPE,
-						content: responseBody,
+						content: responseContent,
 						display: true,
 						details: {
 							msg_id: env.msg_id,
@@ -2903,7 +2905,7 @@ export function createComsPeerRuntime(
 							summaryLine,
 						},
 					},
-					"(no response)",
+					formatComsResponseContent(targetName, "(no response)", { error: env.error ?? null }),
 				);
 			} catch { /* best-effort */ }
 
@@ -6123,6 +6125,13 @@ Do not respond to this message.`;
 			log.debug("turn_end_defer_pending_steer", currentInbound.msg_id, "pendingSteers", currentInbound.pendingSteers);
 			return;
 		}
+		// Defer while non-fire-and-forget async subagents are running so intermediate
+		// "Spawned ... waiting for results" turns are not sent as the final reply (#1986).
+		const runningAsyncCount = countRunningAsyncAgents(activeRecoveryKey);
+		if (runningAsyncCount > 0) {
+			log.info("turn_end_deferred_for_running_async_agents", currentInbound.msg_id, "runningAsyncCount", runningAsyncCount);
+			return;
+		}
 		log.info("turn_end_finalize", currentInbound.msg_id, "stopReason", msg?.stopReason ?? "unknown");
 		await finalizeCurrentInbound(ctx, msg, { streaming: true });
 	});
@@ -6279,6 +6288,15 @@ Do not respond to this message.`;
 				deferredRecoveryCtx = ctx;
 				log.info("agent_end_deferred_for_malformed_recovery", currentInbound.msg_id);
 				return;
+			}
+			// Defer while non-fire-and-forget async subagents are still running (unless aborted),
+			// keeping currentInbound active and processingInbound = true until the real final turn (#1986).
+			if (stopReason !== "aborted") {
+				const runningAsyncCount = countRunningAsyncAgents(activeRecoveryKey);
+				if (runningAsyncCount > 0) {
+					log.info("agent_end_deferred_for_running_async_agents", currentInbound.msg_id, "runningAsyncCount", runningAsyncCount);
+					return;
+				}
 			}
 			await finalizeCurrentInbound(ctx);
 			return;
