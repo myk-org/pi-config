@@ -264,6 +264,18 @@ describe("pidash.ts live sessionCostUsd emission (#1769)", () => {
       cacheWrite: 50,
       cost: 0.123 + 0.077,
     });
+    assert.deepEqual(costUpdate.tokens, {
+      input: 500,
+      output: 100,
+      cacheRead: 200,
+      cacheWrite: 50,
+    });
+    // Historical replay frames omit usage so they never backfill bottom-bar stats (#1981)
+    const parsedBuffered = buffered.map((raw) => JSON.parse(raw));
+    const replayedUpdate = parsedBuffered.find((f) => f.type === "message_update");
+    const replayedEnd = parsedBuffered.find((f) => f.type === "message_end");
+    assert.equal(replayedUpdate?.assistantMessageEvent?.partial?.usage, undefined);
+    assert.equal(replayedEnd?.message?.usage, undefined);
     assert.equal(sent.some((f) => f.type === "replay_complete"), true);
   });
 
@@ -370,10 +382,11 @@ describe("pidash.ts live sessionCostUsd emission (#1769)", () => {
       emitHook("session_start", { reason: "startup" }, ctx);
       await connection;
 
-      // 1. Register frame carries initial sessionCostUsd + sessionUsageTotals
+      // 1. Register frame carries initial sessionCostUsd + sessionUsageTotals + latest tokens (#1981)
       const reg = await waitFor((f) => f.type === "register");
       assert.equal(reg.sessionCostUsd, 0.25);
       assert.equal(reg.sessionUsageTotals.input, 1000);
+      assert.deepEqual(reg.tokens, { input: 1000, output: 200, cacheRead: 500, cacheWrite: 0 });
 
       // 2. turn_end emits updated cumulative cost, and back-to-back agent_end skips rescanning unchanged entries
       entries.push({
@@ -389,6 +402,7 @@ describe("pidash.ts live sessionCostUsd emission (#1769)", () => {
         (f) => f.type === "update_info" && typeof f.sessionCostUsd === "number" && Math.abs(f.sessionCostUsd - 0.4) < 1e-9,
       );
       assert.equal(afterTurn.sessionUsageTotals.input, 1400);
+      assert.deepEqual(afterTurn.tokens, { input: 400, output: 100, cacheRead: 0, cacheWrite: 0 });
       const callsBeforeAgentEnd = getEntriesCalls;
       emitHook("agent_end", {}, ctx);
       assert.equal(getEntriesCalls, callsBeforeAgentEnd, "agent_end with unchanged (sessionId, leafId, entryCount) should not rescan entries");
@@ -447,6 +461,7 @@ describe("pidash.ts live sessionCostUsd emission (#1769)", () => {
       const sw = await waitFor((f) => f.type === "session_switch");
       assert.equal(sw.sessionCostUsd, 0);
       assert.equal(sw.sessionUsageTotals.cost, 0);
+      assert.equal(sw.tokens, null);
     } finally {
       emitHook("session_shutdown", {}, {});
       for (const ws of sockets.clients) ws.terminate();
@@ -589,30 +604,34 @@ describe("PiDash daemon state & loopback /api/* sessionCostUsd exposure (#1769)"
       assert.equal(remotePeer.sessionCostUsd, 5.0);
       assert.deepEqual(remotePeer.sessionUsageTotals, totalsA);
 
-      // sanitizeSessionForRemoteViewer preserves full spend on non-loopback bind, strips only on loopback bind
+      // sanitizeSessionForRemoteViewer preserves full spend/tokens on non-loopback bind, strips only on loopback bind
       const lanPeer = sanitizeSessionForRemoteViewer(
-        { sessionId: "p1", supervisedPeer: true, sessionCostUsd: 4.2, sessionUsageTotals: totalsA },
+        { sessionId: "p1", supervisedPeer: true, sessionCostUsd: 4.2, sessionUsageTotals: totalsA, tokens: { input: 10, output: 5 } },
         "10.0.0.8",
         "0.0.0.0",
       );
       assert.equal(lanPeer.sessionCostUsd, 4.2);
       assert.deepEqual(lanPeer.sessionUsageTotals, totalsA);
+      assert.deepEqual(lanPeer.tokens, { input: 10, output: 5 });
       const sanitizedPeer = sanitizeSessionForRemoteViewer(
-        { sessionId: "p1", supervisedPeer: true, sessionCostUsd: 4.2, sessionUsageTotals: totalsA },
+        { sessionId: "p1", supervisedPeer: true, sessionCostUsd: 4.2, sessionUsageTotals: totalsA, tokens: { input: 10, output: 5 } },
         "10.0.0.8",
       );
       assert.equal("sessionCostUsd" in sanitizedPeer, false);
       assert.equal("sessionUsageTotals" in sanitizedPeer, false);
+      assert.equal("tokens" in sanitizedPeer, false);
       const sanitizedLocalhostOnly = sanitizeSessionForRemoteViewer(
-        { sessionId: "p2", localhostOnly: true, sessionCostUsd: 1.1 },
+        { sessionId: "p2", localhostOnly: true, sessionCostUsd: 1.1, tokens: { input: 20, output: 8 } },
         "10.0.0.8",
       );
       assert.equal("sessionCostUsd" in sanitizedLocalhostOnly, false);
+      assert.equal("tokens" in sanitizedLocalhostOnly, false);
       const sanitizedNormal = sanitizeSessionForRemoteViewer(
-        { sessionId: "n1", sessionCostUsd: 4.2 },
+        { sessionId: "n1", sessionCostUsd: 4.2, tokens: { input: 30, output: 12 } },
         "10.0.0.8",
       );
       assert.equal(sanitizedNormal.sessionCostUsd, 4.2);
+      assert.deepEqual(sanitizedNormal.tokens, { input: 30, output: 12 });
     } finally {
       await new Promise<void>((resolve) => srv.server.close(() => resolve()));
       rmSync(cwd, { recursive: true, force: true });
@@ -718,14 +737,17 @@ describe("PiDash UI live session cost rendering (#1769)", () => {
     const cleared = mergeSessionUpdate(updated, {
       sessionCostUsd: null as any,
       sessionUsageTotals: null as any,
+      tokens: null as any,
       decisionModelStats: null as any,
     });
     assert.equal("sessionCostUsd" in cleared, false);
     assert.equal("sessionUsageTotals" in cleared, false);
+    assert.equal("tokens" in cleared, false);
     assert.equal("decisionModelStats" in cleared, false);
 
-    const broadcast = buildSessionUpdatedBroadcast(cleared, { decisionModelStats: null });
+    const broadcast = buildSessionUpdatedBroadcast(cleared, { decisionModelStats: null, tokens: null });
     assert.equal(broadcast.session.decisionModelStats, null);
+    assert.equal(broadcast.session.tokens, null);
   });
 
   it("includes kind='decision' usage in scanSessionUsage, formatSessionCostTooltip, and live TUI footer refresh (#1857)", () => {

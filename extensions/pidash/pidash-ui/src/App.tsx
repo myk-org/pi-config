@@ -160,11 +160,11 @@ export function App() {
     if (cached) {
       setMessages(cached.messages);
       setModel(cached.model || s.model || "");
-      setTokens(cached.tokens);
+      setTokens(cached.tokens ?? s.tokens ?? null);
     } else {
       setMessages([{ id: nextId(), role: "system", text: `Watching session — ${s.cwd}`, timestamp: Date.now() }]);
       setModel(s.model || "");
-      setTokens(null);
+      setTokens(s.tokens ?? null);
     }
     // Adopt the daemon's streaming truth instead of assuming idle: a page
     // reloaded mid-turn never receives the agent_start that would have set

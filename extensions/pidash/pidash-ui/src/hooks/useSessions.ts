@@ -39,6 +39,9 @@ export function mergeSessionUpdate(prev: SessionInfo, update: Partial<SessionInf
   if (raw.sessionUsageTotals === null) {
     delete merged.sessionUsageTotals;
   }
+  if (raw.tokens === null) {
+    delete merged.tokens;
+  }
   if (raw.decisionModelStats === null) {
     delete merged.decisionModelStats;
   }
