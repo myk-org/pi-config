@@ -52,6 +52,7 @@ import {
 } from "../shared/ws-hub-protocol.js";
 import {
   DEFAULT_BRIDGE_SESSION_KEY,
+  notifyWsHubClientChanged,
   publishWsHubClient,
   publishedWsHubRpcHandlers,
   resolveBridgeSessionKey,
@@ -685,10 +686,17 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
   function disconnectClient(): void {
     clearRespawnTimer();
     clearAttachedRpcHandlers();
+    const hadClient = Boolean(client);
     activeSessionId = null;
     if (client) {
       client.close();
       client = null;
+    }
+    if (hadClient) {
+      notifyWsHubClientChanged(null, bridgeSessionKey);
+      try {
+        pi.events?.emit("ws-hub:client-changed", { sessionKey: bridgeSessionKey, client: null });
+      } catch {}
     }
   }
 
@@ -941,7 +949,13 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       scheduleAutoRespawn(connectedClient);
     });
     connectedClient.connect();
+    notifyWsHubClientChanged(connectedClient, bridgeSessionKey);
     try {
+      pi.events?.emit("ws-hub:client-changed", {
+        sessionKey: bridgeSessionKey,
+        sessionId,
+        client: connectedClient,
+      });
       pi.events?.emit("ws-hub:client-ready", { client: connectedClient, sessionId });
     } catch {}
   }

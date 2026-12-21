@@ -2685,6 +2685,7 @@ export function registerPidash(
   };
 
   let unsubSettingsWatch: (() => void) | null = null;
+  let unsubWsClientReady: (() => void) | null = null;
 
   const client = createDaemonClient<{ git: GitStatus; worktrees: WorktreeSummary | null }>(pi, {
     name: "pidash",
@@ -2727,9 +2728,11 @@ export function registerPidash(
         const activeCtx = client.lastCtx ?? execCtx;
         const bridgeKey = resolveBridgeSessionKey(activeCtx);
         const canUseSharedHub = !opts.wsHubUrl && !opts.port;
+        const livePublished = canUseSharedHub ? publishedWsHubClient(bridgeKey) : null;
         const shared =
-          attachedSharedHubClient ??
-          (canUseSharedHub ? publishedWsHubClient(bridgeKey) : null);
+          (attachedSharedHubClient && (!livePublished || attachedSharedHubClient === livePublished)
+            ? attachedSharedHubClient
+            : null) ?? livePublished;
         if (shared) {
           attachedSharedHubClient = shared;
           return createSharedWsHubSocketAdapter(shared, async (inner) => {
@@ -3192,6 +3195,10 @@ export function registerPidash(
         unsubSettingsWatch();
         unsubSettingsWatch = null;
       }
+      if (unsubWsClientReady) {
+        try { unsubWsClientReady(); } catch {}
+        unsubWsClientReady = null;
+      }
       clearSlotTooltip("pidash");
       const cleared = clearPendingUiRequests(pendingUiStore);
       if (cleared > 0) log.debug("cleared pending UI requests on session_shutdown", { count: cleared });
@@ -3274,14 +3281,26 @@ export function registerPidash(
     },
   );
 
-  // Re-attach immediately if ws-hub publishes its shared client after an earlier deferred open.
-  pi.events.on("ws-hub:client-ready", () => {
-    if (client.shuttingDown || client.connected) return;
+  // Re-attach immediately if ws-hub publishes or replaces its shared client (e.g. /pi-ws restart).
+  const rawUnsubWsClientReady = pi.events.on("ws-hub:client-ready", (data: unknown) => {
+    if (client.shuttingDown) return;
+    const payload = data as { client?: WsHubClient | null } | undefined;
+    const nextClient = payload?.client ?? null;
+    if (client.connected) {
+      if (!attachedSharedHubClient || !nextClient || attachedSharedHubClient === nextClient) {
+        return;
+      }
+      attachedSharedHubClient = null;
+      client.disconnect();
+    } else if (attachedSharedHubClient && nextClient && attachedSharedHubClient !== nextClient) {
+      attachedSharedHubClient = null;
+    }
     const ctx = client.lastCtx ?? execCtx;
     if (ctx && isLiveExtensionCtx(ctx) && isPidashEnabled(ctx) && canConnectCtx(ctx)) {
       void client.connect(ctx);
     }
   });
+  unsubWsClientReady = typeof rawUnsubWsClientReady === "function" ? rawUnsubWsClientReady : null;
 
   // ── forward() helper ──────────────────────────────────────────────
 
