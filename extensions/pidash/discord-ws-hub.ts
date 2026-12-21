@@ -131,6 +131,7 @@ export interface WsHubDiscordSession {
 }
 
 export interface WsHubDiscordBridgeOptions extends ResolvePiWsHubTargetOptions {
+  wsClient?: WsHubClient;
   piEventHooks?: Array<(sessionId: string, event: any) => void>;
   reconnect?: boolean;
   httpTimeoutMs?: number;
@@ -637,13 +638,15 @@ export function createWsHubDiscordBridge(opts: WsHubDiscordBridgeOptions = {}): 
   const replayingSessions = new Set<string>();
   let started = false;
 
-  const wsClient = createWsHubClient({
-    url: target.wsClientUrl,
-    token: target.token,
-    reconnect: opts.reconnect ?? true,
-    heartbeatMs: opts.heartbeatMs,
-    defaultRpcTimeoutMs: opts.rpcTimeoutMs,
-  });
+  const wsClient =
+    opts.wsClient ??
+    createWsHubClient({
+      url: target.wsClientUrl,
+      token: target.token,
+      reconnect: opts.reconnect ?? true,
+      heartbeatMs: opts.heartbeatMs,
+      defaultRpcTimeoutMs: opts.rpcTimeoutMs,
+    });
 
   function isSubagentEntry(entry: WsHubSessionEntry | undefined): boolean {
     return (

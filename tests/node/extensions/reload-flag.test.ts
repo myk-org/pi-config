@@ -391,7 +391,17 @@ describe("reload-flag", () => {
     }
   });
 
-  test("supports legacy .pi/tmp control-file fallback (#1020), keeps idle ticks low-syscall (#1182), and ignores non-participant modes", async (t) => {
+  test("ignores legacy .pi/tmp reload.flag (#1935)", async (t) => {
+    const cwd = makeCwd();
+    t.after(() => rmSync(cwd, { recursive: true, force: true }));
+
+    assert.ok(reloadFlagPath(cwd).includes(`${path.sep}.pi${path.sep}run${path.sep}`));
+    writeFileSync(legacyPath(cwd, "reload.flag"), "legacy-nonce");
+    assert.equal(parkReloadNonce(cwd, "1:s"), null);
+    assert.equal(existsSync(legacyPath(cwd, "reload.flag")), true);
+  });
+
+  test("publishes reload.done exclusively in .pi/run (#1935)", async (t) => {
     const cwd = makeCwd();
     const reg = register();
     t.after(async () => {
@@ -399,38 +409,26 @@ describe("reload-flag", () => {
       rmSync(cwd, { recursive: true, force: true });
     });
 
-    assert.ok(reloadFlagPath(cwd).includes(`${path.sep}.pi${path.sep}run${path.sep}`));
-    assert.equal(parkReloadNonce(cwd, "1:s"), null);
-
-    // Legacy .pi/tmp flag is consumed, parked in .pi/run, and done is mirrored to .pi/tmp
-    writeFileSync(legacyPath(cwd, "reload.flag"), "legacy-nonce");
     const ctx = { ...makeCtx(cwd, { count: 0 }), isIdle: () => true };
+    writeFileSync(reloadFlagPath(cwd), "run-nonce");
     await runReloadFlagCommand(ctx);
-    assert.equal(existsSync(legacyPath(cwd, "reload.flag")), false);
-    assert.equal(JSON.parse(readFileSync(reloadPendingPath(cwd), "utf-8")).nonce, "legacy-nonce");
+    assert.equal(JSON.parse(readFileSync(reloadPendingPath(cwd), "utf-8")).nonce, "run-nonce");
     await reg.handlers.get("session_start")!({ reason: "reload" }, ctx);
-    assert.equal(readFileSync(reloadDonePath(cwd), "utf-8"), "legacy-nonce");
-    assert.equal(readFileSync(legacyPath(cwd, "reload.done"), "utf-8"), "legacy-nonce");
+    assert.equal(readFileSync(reloadDonePath(cwd), "utf-8"), "run-nonce");
+    assert.equal(existsSync(legacyPath(cwd, "reload.done")), false);
+  });
 
-    // Legacy done mirror write error warns without leaving pending behind
-    const records = captureLogs(t);
-    writeFileSync(reloadPendingPath(cwd), JSON.stringify({ nonce: "nonce-erofs", owner: `${process.pid}:test-session` }));
-    const origWrite = fs.writeFileSync;
-    t.mock.method(fs, "writeFileSync", (target: fs.PathOrFileDescriptor, data: any, ...args: any[]) => {
-      if (String(target).startsWith(path.join(cwd, ".pi", "tmp"))) {
-        throw Object.assign(new Error("legacy EROFS"), { code: "EROFS" });
-      }
-      return (origWrite as any)(target, data, ...args);
+  test("keeps idle turn_end tick to a single readdirSync on .pi/run (#1182)", async (t) => {
+    const cwd = makeCwd();
+    const reg = register();
+    t.after(async () => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+      await reg.handlers.get("session_shutdown")!({}, undefined);
+      rmSync(cwd, { recursive: true, force: true });
     });
-    syncBuiltinESMExports();
-    await reg.handlers.get("session_start")!({ reason: "reload" }, ctx);
-    assert.equal(readFileSync(reloadDonePath(cwd), "utf-8"), "nonce-erofs");
-    assert.equal(existsSync(reloadPendingPath(cwd)), false);
-    assert.ok(records.some((line) => line.includes("[warn]") && line.includes("reload_legacy_mirror_failed")));
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
 
-    // Idle turn_end tick performs at most 3 fs syscalls (1 readdirSync on .pi/run + <=2 existsSync, 0 on .pi/tmp) (#1182)
+    const ctx = { ...makeCtx(cwd, { count: 0 }), isIdle: () => true };
     const readdirCalls: string[] = [];
     const existsCalls: string[] = [];
     const origReaddir = fs.readdirSync;
@@ -447,11 +445,17 @@ describe("reload-flag", () => {
     await reg.handlers.get("turn_end")!({}, ctx);
     assert.equal(readdirCalls.length, 1);
     assert.equal(readdirCalls[0], path.join(cwd, ".pi", "run"));
-    assert.ok(readdirCalls.length + existsCalls.length <= 3);
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
+    assert.equal(existsCalls.length, 0);
+  });
 
-    // Non-participant modes ignore flags
+  test("ignores reload.flag in non-participant modes", async (t) => {
+    const cwd = makeCwd();
+    const reg = register();
+    t.after(async () => {
+      await reg.handlers.get("session_shutdown")!({}, undefined);
+      rmSync(cwd, { recursive: true, force: true });
+    });
+
     writeFileSync(reloadFlagPath(cwd), "nonce-protected");
     for (const mode of ["rpc", "print", "json"]) {
       const childCtx = { ...makeCtx(cwd, { count: 0 }, "child", mode), isIdle: () => true };

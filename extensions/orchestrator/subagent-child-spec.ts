@@ -28,7 +28,7 @@ import { trailToolsArgs } from "./trail.js";
 import { djb2Hash } from "./utils.js";
 
 /** Env vars passed ONLY to interactive non-background direct subagent children (#1879). */
-export const CONFIRM_BRIDGE_SOCK_ENV = "__PI_CONFIRM_BRIDGE_SOCK";
+export const CONFIRM_BRIDGE_URL_ENV = "__PI_CONFIRM_BRIDGE_URL";
 export const CONFIRM_BRIDGE_TOKEN_ENV = "__PI_CONFIRM_BRIDGE_TOKEN";
 
 const log = createLogger("subagent");
@@ -439,11 +439,11 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
 
   // Always scrub inherited parent confirmation bridge credentials so nested children
   // never receive them; attach only freshly issued per-spawn credentials when provided (#1879).
-  delete env[CONFIRM_BRIDGE_SOCK_ENV];
+  delete env[CONFIRM_BRIDGE_URL_ENV];
   delete env[CONFIRM_BRIDGE_TOKEN_ENV];
   if (confirmBridgeEnv) {
-    if (confirmBridgeEnv[CONFIRM_BRIDGE_SOCK_ENV]) {
-      env[CONFIRM_BRIDGE_SOCK_ENV] = confirmBridgeEnv[CONFIRM_BRIDGE_SOCK_ENV];
+    if (confirmBridgeEnv[CONFIRM_BRIDGE_URL_ENV]) {
+      env[CONFIRM_BRIDGE_URL_ENV] = confirmBridgeEnv[CONFIRM_BRIDGE_URL_ENV];
     }
     if (confirmBridgeEnv[CONFIRM_BRIDGE_TOKEN_ENV]) {
       env[CONFIRM_BRIDGE_TOKEN_ENV] = confirmBridgeEnv[CONFIRM_BRIDGE_TOKEN_ENV];

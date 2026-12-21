@@ -23,7 +23,9 @@
  *      `resolvePeerTaskStorePath`, import cross-session disk `TaskStore`
  *      readers, or read `.pi/tasks` directly from disk — all cross-session
  *      task queries must route through `pi-ws-server` (`task` domain).
- *   7. Remote machine modules (`remote-machines.ts`, `rex-remote.ts`,
+ *   7. Runtime files must not re-introduce removed legacy compatibility shims
+ *      (`useLegacyTestClients`, `CONFIRM_BRIDGE_SOCK_ENV`, `PI_CONFIRM_BRIDGE_SOCK`).
+ *   8. Remote machine modules (`remote-machines.ts`, `rex-remote.ts`,
  *      `coms-peers.ts`, `machines-handler.ts`) must never spawn the raw `ssh`
  *      binary (`execFile`/`spawn`/`execFileSync`/`spawnSync` with `"ssh"`).
  *
@@ -744,6 +746,62 @@ function isForbiddenPidashApiRuntimePackage(specifier) {
   );
 }
 
+export const FORBIDDEN_LEGACY_SHIM_PATTERNS = [
+  {
+    token: "useLegacyTestClients",
+    match: (text) => text === "useLegacyTestClients",
+    reason: "Removed legacy Discord in-process piClients bypass (#1935); use pi-ws-server bridge instead",
+  },
+  {
+    token: "CONFIRM_BRIDGE_SOCK_ENV",
+    match: (text) => text === "CONFIRM_BRIDGE_SOCK_ENV",
+    reason: "Removed legacy socket env constant (#1935); use CONFIRM_BRIDGE_URL_ENV instead",
+  },
+  {
+    token: "PI_CONFIRM_BRIDGE_SOCK",
+    match: (text) => text.includes("PI_CONFIRM_BRIDGE_SOCK"),
+    reason: "Removed legacy socket env var (#1935); use __PI_CONFIRM_BRIDGE_URL instead",
+  },
+];
+
+function checkForbiddenLegacyShims(sf, relFile, ts, violations) {
+  if (relFile === "scripts/check-architecture.mjs") return;
+  const seen = new Set();
+
+  function record(node, pattern) {
+    const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+    const key = `${line}:${pattern.token}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    violations.push({
+      rule: "no-legacy-shims",
+      file: relFile,
+      line,
+      reason: `Forbidden legacy shim "${pattern.token}": ${pattern.reason}`,
+    });
+  }
+
+  function visit(node) {
+    if (ts.isIdentifier(node)) {
+      for (const pattern of FORBIDDEN_LEGACY_SHIM_PATTERNS) {
+        if (pattern.match(node.text)) record(node, pattern);
+      }
+    } else if (
+      isStaticStringNode(node, ts) ||
+      ts.isTemplateHead(node) ||
+      ts.isTemplateMiddle(node) ||
+      ts.isTemplateTail(node)
+    ) {
+      for (const pattern of FORBIDDEN_LEGACY_SHIM_PATTERNS) {
+        if (pattern.match(node.text)) record(node, pattern);
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  visit(sf);
+}
+
 const REMOTE_MACHINES_REX_ONLY_FILES = new Set([
   "extensions/shared/remote-machines.ts",
   "extensions/shared/rex-remote.ts",
@@ -852,7 +910,10 @@ export function checkArchitecture(rootDir) {
       checkNoCrossSessionTaskDiskReads(sf, relFile, absRoot, fileAbs, specs, ts, violations);
     }
 
-    // Rule 7: Remote machine modules must never spawn the raw `ssh` binary (Rex-only #1928).
+    // Rule 7: Forbid removed legacy compatibility shims in runtime code (#1935).
+    checkForbiddenLegacyShims(sf, relFile, ts, violations);
+
+    // Rule 8: Remote machine modules must never spawn the raw `ssh` binary (Rex-only #1928).
     checkRemoteMachinesNoSshSpawn(sf, relFile, ts, violations);
 
     // Rule 1 entry collection: scripts/pidash-api.ts and scripts/pidash-api-*.ts

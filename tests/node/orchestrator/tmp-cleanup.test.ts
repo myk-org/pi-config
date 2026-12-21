@@ -144,39 +144,24 @@ describe("sweepProjectTmp", () => {
   });
 
   it("carries no control-file names of its own (#1020)", () => {
-    // The sweep asks the daemon layer instead of holding a list it could forget to extend.
-    // A future daemon writes to `.pi/run`, so these names must not appear here at all.
+    // Control files live in `.pi/run`, so `.pi/tmp` sweeps everything uniformly.
     const source = fs.readFileSync(path.join(REPO_ROOT, "extensions/orchestrator/tmp-cleanup.ts"), "utf-8");
     for (const name of ["pidiff.pid", "pidiff.port", "reload.flag"]) {
       assert.equal(source.includes(name), false, `${name} must not be named in the sweep`);
     }
   });
 
-  it("keeps the lockfile of a live pre-`.pi/run` daemon (#1020)", async () => {
-    // The only exemption, and the daemon layer decides it: sweeping a live daemon's lockfile
-    // would make the next connect() spawn a duplicate on its port.
-    makeEntry("pidiff.port", 2 * MB, 90);
-    makeEntry("pidiff.pid", 2 * MB, 90);
-    fs.writeFileSync(path.join(tmpDir, "pidiff.pid"), String(process.pid));
-    makeEntry("throwaway", 2 * MB, 90);
-
-    const result = await sweepProjectTmp({ tmpDir, maxBytes: 0, retentionDays: 7 });
-    assert.equal(result.deleted, 1, "only the throwaway entry is swept");
-    assert.equal(fs.existsSync(path.join(tmpDir, "pidiff.port")), true, "live port file kept");
-    assert.equal(fs.existsSync(path.join(tmpDir, "pidiff.pid")), true, "live pid file kept");
-  });
-
-  it("sweeps every legacy control file once the daemon is dead (#1020)", async () => {
+  it("sweeps stale files in .pi/tmp with zero legacy daemon exemptions (#1935)", async () => {
     for (const name of ["pidiff.pid", "pidiff.port", "reload.flag", "reload.done", "reload.pending"]) {
       makeEntry(name, 2 * MB, 90);
     }
     const pidFile = path.join(tmpDir, "pidiff.pid");
-    fs.writeFileSync(pidFile, "0");
+    fs.writeFileSync(pidFile, String(process.pid));
     const old = new Date(Date.now() - 90 * DAY);
     fs.utimesSync(pidFile, old, old);
 
     const result = await sweepProjectTmp({ tmpDir, maxBytes: 0, retentionDays: 7 });
-    assert.equal(result.deleted, 5, "a dead owner's leftovers are throwaway");
+    assert.equal(result.deleted, 5, "all .pi/tmp entries are throwaway — daemon files live in .pi/run");
     assert.equal(fs.existsSync(tmpDir), true, "tmp root must survive");
   });
 

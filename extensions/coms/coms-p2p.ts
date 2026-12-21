@@ -163,7 +163,6 @@ export interface ComsPeerSelf {
 	project: string;
 	endpoint: string;
 	origin: ComsActivationOrigin;
-	registryFile: string;
 }
 
 export interface ComsPeerRuntimeOptions {
@@ -221,7 +220,7 @@ export interface ComsPeerRuntime {
 	markPendingSpawnedPeer(project: string, name: string, options?: { instanceId?: string }): symbol;
 	clearPendingSpawnedPeer(project: string, name: string, token?: symbol): void;
 	markPeerKilled(target: { name?: string; project?: string; sessionId?: string }): void;
-	/** Evict confirmed-dead UDS peer cards and trigger departure wakes (#1682). */
+	/** Evict confirmed-dead peer cards and trigger departure wakes (#1682). */
 	pruneDeadPeerCards(): void;
 	/** Active `pi-ws-server` client when COMS transport is running over WS hub, else `null`. */
 	getWsHubClient(): WsHubClient | null;
@@ -1198,7 +1197,6 @@ export function createComsPeerRuntime(
 		provider?: string;
 		model: string;
 		endpoint: string;
-		registryFile: string;
 		origin?: string | null;
 		pi_session_id: string;
 		task_store_path: string | null;
@@ -3243,7 +3241,6 @@ export function createComsPeerRuntime(
 			project: identity.project,
 			endpoint: identity.endpoint,
 			origin,
-			registryFile: identity.registryFile,
 		};
 	}
 
@@ -3407,7 +3404,6 @@ export function createComsPeerRuntime(
 
 		// pi-ws-server is the sole COMS transport and presence store (zero UDS/file fallback).
 		const endpoint = `${WS_HUB_ENDPOINT_PREFIX}${comsSessionId}`;
-		const registryFile = "";
 		const normalizedPurpose = purpose;
 		let pendingWsHubEvents: Array<{ event: string; payload: any }> = [];
 		let onWsHubPeerEventReady: ((event: string, payload: any) => void) | null = null;
@@ -3794,7 +3790,6 @@ export function createComsPeerRuntime(
 			...(provider ? { provider } : {}),
 			model,
 			endpoint,
-			registryFile,
 			pi_session_id: piSessionId,
 			task_store_path: taskStorePath,
 			origin: activationOrigin,

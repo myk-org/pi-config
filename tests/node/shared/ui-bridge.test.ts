@@ -5,11 +5,15 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { Container } from "@earendil-works/pi-tui";
 import {
+  QuestionViewport,
+  computeQuestionViewportCap,
   createBridgedUi,
   hasInteractiveTui,
   isBrowserDispatch,
   markBrowserDispatch,
+  stripPromptCodeFences,
 } from "../../../extensions/shared/ui-bridge.ts";
+import { evaluateBashPolicy } from "../../../extensions/orchestrator/bash-policy.ts";
 import { registerEnforcement } from "../../../extensions/orchestrator/enforcement.ts";
 import { clearSettingsCache, getGlobalSettingsPath, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -352,32 +356,32 @@ describe("ui-bridge Container & header caching (#1313)", () => {
   });
 });
 
-describe("ui-bridge bounded viewport, on-demand filter, peek, and Esc cancel (#1317, #1313)", () => {
-  function fakeCtxWithRows(rows: number) {
-    const calls: CustomCall[] = [];
-    let termRows = rows;
-    return {
-      hasUI: true,
-      ui: {
-        custom: (render: any) =>
-          new Promise((resolve) => {
-            const call: CustomCall = { render, done: resolve, component: null } as any;
-            calls.push(call);
-            const terminal = { columns: 80 };
-            Object.defineProperty(terminal, "rows", { get: () => termRows, configurable: true });
-            call.component = render(
-              { requestRender: () => {}, terminal },
-              { fg: (_c: string, s: string) => s },
-              {},
-              (v: any) => resolve(v),
-            );
-          }),
-      },
-      calls,
-      setRows: (next: number) => { termRows = next; },
-    };
-  }
+function fakeCtxWithRows(rows: number) {
+  const calls: CustomCall[] = [];
+  let termRows = rows;
+  return {
+    hasUI: true,
+    ui: {
+      custom: (render: any) =>
+        new Promise((resolve) => {
+          const call: CustomCall = { render, done: resolve, component: null } as any;
+          calls.push(call);
+          const terminal = { columns: 80 };
+          Object.defineProperty(terminal, "rows", { get: () => termRows, configurable: true });
+          call.component = render(
+            { requestRender: () => {}, terminal },
+            { fg: (_c: string, s: string) => s },
+            {},
+            (v: any) => resolve(v),
+          );
+        }),
+    },
+    calls,
+    setRows: (next: number) => { termRows = next; },
+  };
+}
 
+describe("ui-bridge bounded viewport, on-demand filter, peek, and Esc cancel (#1317, #1313)", () => {
   it("bounds a 25-line title in select mode so all options stay visible", async () => {
     const pi = fakePi();
     const ctx = fakeCtxWithRows(35);
@@ -389,7 +393,7 @@ describe("ui-bridge bounded viewport, on-demand filter, peek, and Esc cancel (#1
 
     const lines = comp.render(80);
     const joined = lines.join("\n");
-    assert.match(joined, /lines 1–4 of 25/);
+    assert.match(joined, /lines 1–5 of 25/);
     for (const opt of options) {
       assert.match(joined, new RegExp(opt));
     }
@@ -474,16 +478,16 @@ describe("ui-bridge bounded viewport, on-demand filter, peek, and Esc cancel (#1
     const pi = fakePi();
     const ctx = fakeCtxWithRows(35);
     const bridged = createBridgedUi(pi as any);
-    const longTitle = Array.from({ length: 12 }, (_, i) => `Detail ${i + 1}`).join("\n");
+    const longTitle = Array.from({ length: 20 }, (_, i) => `Detail ${i + 1}`).join("\n");
     const p = bridged.select(ctx as any, longTitle, ["run once", "no"]);
     const comp = ctx.calls[0].component;
 
     const frame = comp.render(80).join("\n");
-    assert.match(frame, /lines 1–4 of 12 · shift\+↑↓\/pgup\/pgdn scroll/);
+    assert.match(frame, /lines 1–7 of 20 · shift\+↑↓\/pgup\/pgdn scroll/);
     assert.doesNotMatch(frame, /ctrl\+e/i);
 
     comp.handleInput("\x05");
-    assert.doesNotMatch(comp.render(80).join("\n"), /Detail 12/);
+    assert.doesNotMatch(comp.render(80).join("\n"), /Detail 20/);
 
     comp.handleInput("\x1b");
     assert.equal(await p, undefined);
@@ -591,14 +595,14 @@ describe("ui-bridge bounded viewport, on-demand filter, peek, and Esc cancel (#1
     const pi = fakePi();
     const ctx = fakeCtxWithRows(35);
     const bridged = createBridgedUi(pi as any);
-    const longTitle = Array.from({ length: 12 }, (_, i) => `Prompt line ${i + 1}`).join("\n");
+    const longTitle = Array.from({ length: 20 }, (_, i) => `Prompt line ${i + 1}`).join("\n");
     const p = bridged.input(ctx as any, longTitle);
     const comp = ctx.calls[0].component;
 
-    assert.match(comp.render(60).join("\n"), /lines 1–4 of 12/);
+    assert.match(comp.render(60).join("\n"), /lines 1–7 of 20/);
 
     ctx.setRows(20);
-    assert.match(comp.render(60).join("\n"), /lines 1–3 of 12/);
+    assert.match(comp.render(60).join("\n"), /lines 1–4 of 20/);
 
     comp.handleInput("\x1b");
     assert.equal(await p, undefined);
@@ -608,17 +612,257 @@ describe("ui-bridge bounded viewport, on-demand filter, peek, and Esc cancel (#1
     const pi = fakePi();
     const ctx = fakeCtxWithRows(35);
     const bridged = createBridgedUi(pi as any);
-    const longTitle = Array.from({ length: 12 }, (_, i) => `Prompt line ${i + 1}`).join("\n");
+    const longTitle = Array.from({ length: 20 }, (_, i) => `Prompt line ${i + 1}`).join("\n");
     const p = bridged.select(ctx as any, longTitle, ["Yes", "No"]);
     const comp = ctx.calls[0].component;
 
-    assert.match(comp.render(60).join("\n"), /lines 1–4 of 12/);
+    assert.match(comp.render(60).join("\n"), /lines 1–7 of 20/);
 
     ctx.setRows(20);
-    assert.match(comp.render(60).join("\n"), /lines 1–3 of 12/);
+    assert.match(comp.render(60).join("\n"), /lines 1–4 of 20/);
 
     comp.handleInput("\x1b");
     assert.equal(await p, undefined);
+  });
+});
+
+describe("question viewport approval UX (#1931)", () => {
+  it("allocates compact viewport lines across 24 to 35 rows", () => {
+    assert.equal(computeQuestionViewportCap(24), 5);
+    assert.equal(computeQuestionViewportCap(30), 6);
+    assert.equal(computeQuestionViewportCap(35), 7);
+  });
+
+  it("shows full subagent dangerous command above the fold at 30 rows", () => {
+    const prompt = [
+      "[Subagent: git-expert · async · /repo]",
+      "⚠️ Dangerous statement (of the full command):",
+      "```sh",
+      "git -C .worktrees/feat-issue-1895-remote-machines reset --hard HEAD",
+      "```",
+      "↳ git reset --hard — discards uncommitted changes",
+      "  · can be lost: uncommitted edits",
+      "  · approval covers: this exact command",
+    ].join("\n");
+    const viewport = new QuestionViewport(
+      prompt,
+      () => 30,
+      { fg: (_c: string, s: string) => s },
+      () => true,
+      "accent",
+    );
+    const joined = viewport.render(80).join("\n");
+    assert.ok(joined.includes("git -C .worktrees/feat-issue-1895-remote-machines reset --hard HEAD"));
+    assert.ok(joined.includes("--hard HEAD"));
+    assert.equal(joined.includes("```"), false);
+  });
+
+  it("strips matched shell fences while preserving inner backticks", () => {
+    assert.equal(
+      stripPromptCodeFences("Header:\n\n```sh\nrm -rf /tmp/x\n```\n\nAllow?"),
+      "Header:\nrm -rf /tmp/x\n\nAllow?",
+    );
+    assert.equal(
+      stripPromptCodeFences("Header:\n````sh\n```\nprintf 'hi'\n````\n\nAllow?"),
+      "Header:\n```\nprintf 'hi'\n\nAllow?",
+    );
+    const unclosed = "Header:\n```sh\nrm -rf /tmp/x\nAllow?";
+    assert.equal(stripPromptCodeFences(unclosed), unclosed);
+  });
+
+  it("keeps 10-row confirm dialog within terminal height", async () => {
+    const pi = fakePi();
+    const ctx = fakeCtxWithRows(10);
+    const bridged = createBridgedUi(pi as any);
+    const longTitle = Array.from({ length: 20 }, (_, i) => `Prompt line ${i + 1}`).join("\n");
+    const p = bridged.select(ctx as any, longTitle, ["Yes", "No"]);
+    const comp = ctx.calls[0].component;
+
+    const lines = comp.render(80);
+    const joined = lines.join("\n");
+    assert.ok(lines.length <= 10, `expected rendered height <= 10 rows, got ${lines.length}`);
+    assert.ok(joined.includes("Yes"));
+    assert.ok(joined.includes("No"));
+    assert.ok(joined.includes("esc cancel"));
+
+    comp.handleInput("\x1b");
+    assert.equal(await p, undefined);
+  });
+
+  it("keeps 10-row five-option approval dialog within terminal height", async () => {
+    const pi = fakePi();
+    const ctx = fakeCtxWithRows(10);
+    const bridged = createBridgedUi(pi as any);
+    const longTitle = Array.from({ length: 20 }, (_, i) => `Prompt line ${i + 1}`).join("\n");
+    const options = [
+      "Yes — run once",
+      "Allow for this session",
+      "Always allow (this project)",
+      "Always allow (everywhere)",
+      "No",
+    ];
+    const p = bridged.select(ctx as any, longTitle, options);
+    const comp = ctx.calls[0].component;
+
+    const lines = comp.render(80);
+    const joined = lines.join("\n");
+    assert.ok(lines.length <= 10, `expected rendered height <= 10 rows, got ${lines.length}`);
+    assert.ok(joined.includes("Yes — run once"));
+    assert.ok(joined.includes("esc cancel"));
+
+    comp.handleInput("\x1b");
+    assert.equal(await p, undefined);
+  });
+
+  it("renders real bash-policy subagent command above the fold across 24 to 40 rows", async () => {
+    const tmpDir = makeTempDir("pi-ui-bridge-1931-");
+    const prevGlobalSettings = getGlobalSettingsPath();
+    setGlobalSettingsPath(join(tmpDir, "global-settings.json"));
+    clearSettingsCache();
+    try {
+      let promptTitle = "";
+      let options: string[] = [];
+      const res = await evaluateBashPolicy({
+        command: "git -C .worktrees/feat-issue-1895-remote-machines reset --hard HEAD",
+        cwd: tmpDir,
+        sessionId: "sess-1936",
+        inContainer: false,
+        isSubagentChild: true,
+        agentName: "git-expert",
+        ui: {
+          select: async (title, opts) => {
+            promptTitle = title;
+            options = opts;
+            return "No";
+          },
+          notify: () => {},
+        },
+      });
+      assert.equal(res.action, "block");
+      assert.ok(promptTitle.length > 0);
+      assert.equal(options.length, 5, `expected 5 options, got ${JSON.stringify(options)}`);
+
+      const subagentTitle = `[Subagent: git-expert · async · /repo]\n${promptTitle}`;
+      for (const rows of [24, 30, 40]) {
+        const pi = fakePi();
+        const ctx = fakeCtxWithRows(rows);
+        const bridged = createBridgedUi(pi as any);
+        const p = bridged.select(ctx as any, subagentTitle, options);
+        const comp = ctx.calls[0].component;
+
+        const lines = comp.render(80);
+        const joined = lines.join("\n");
+        assert.ok(lines.length <= rows, `rows=${rows}: expected rendered height <= ${rows}, got ${lines.length}`);
+        assert.ok(
+          joined.includes("git -C .worktrees/feat-issue-1895-remote-machines reset --hard HEAD"),
+          `rows=${rows}: missing full command`,
+        );
+        assert.ok(joined.includes("--hard HEAD"), `rows=${rows}: missing --hard HEAD`);
+        assert.equal(joined.includes("```"), false, `rows=${rows}: unexpected fence delimiter`);
+        assert.ok(joined.includes("Yes — run once"), `rows=${rows}: missing Yes — run once`);
+        assert.ok(joined.includes("Allow for this session"), `rows=${rows}: missing Allow for this session`);
+        assert.ok(joined.includes("Always allow (this project)"), `rows=${rows}: missing Always allow (this project)`);
+        assert.ok(joined.includes("Always allow (everywhere)"), `rows=${rows}: missing Always allow (everywhere)`);
+        assert.ok(joined.includes("  No"), `rows=${rows}: missing No`);
+        assert.ok(joined.includes("esc cancel"), `rows=${rows}: missing esc cancel`);
+
+        comp.handleInput("\x1b");
+        assert.equal(await p, undefined);
+      }
+    } finally {
+      setGlobalSettingsPath(prevGlobalSettings);
+      clearSettingsCache();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps options visible below expanded question viewport on a 24-row terminal", async () => {
+    const pi = fakePi();
+    const ctx = fakeCtxWithRows(24);
+    const bridged = createBridgedUi(pi as any);
+    const longTitle = Array.from({ length: 20 }, (_, i) => `Prompt line ${i + 1}`).join("\n");
+    const options = [
+      "Yes — run once",
+      "Allow for this session",
+      "Always allow (this project)",
+      "Always allow (everywhere)",
+      "No",
+    ];
+    const p = bridged.select(ctx as any, longTitle, options);
+    const comp = ctx.calls[0].component;
+
+    const lines = comp.render(80);
+    const joined = lines.join("\n");
+    assert.ok(lines.length <= 24, `expected rendered height <= 24 rows, got ${lines.length}`);
+    assert.ok(joined.includes("Yes — run once"));
+    assert.ok(joined.includes("esc cancel"));
+
+    comp.handleInput("\x1b");
+    assert.equal(await p, undefined);
+  });
+
+  it("keeps 35-row subagent approval dialog with 5 options within 16 rows", async () => {
+    const tmpDir = makeTempDir("pi-ui-bridge-1936-");
+    const prevGlobalSettings = getGlobalSettingsPath();
+    setGlobalSettingsPath(join(tmpDir, "global-settings.json"));
+    clearSettingsCache();
+    try {
+      const cmd = "git -C .pi/tmp/harmless-approval-preview-does-not-exist reset --hard HEAD";
+      let promptTitle = "";
+      let options: string[] = [];
+      const res = await evaluateBashPolicy({
+        command: cmd,
+        cwd: tmpDir,
+        sessionId: "sess-1936",
+        inContainer: false,
+        isSubagentChild: true,
+        agentName: "git-expert",
+        ui: {
+          select: async (title, opts) => {
+            promptTitle = title;
+            options = opts;
+            return "No";
+          },
+          notify: () => {},
+        },
+      });
+      assert.equal(res.action, "block");
+      assert.equal(options.length, 5, `expected 5 options, got ${JSON.stringify(options)}`);
+      assert.equal(promptTitle.split(cmd).length - 1, 1, promptTitle);
+
+      const subagentTitle = `[Subagent: git-expert · sync · /home/myakove/git/pi-config]\n${promptTitle}`;
+      for (const width of [80, 100]) {
+        const pi = fakePi();
+        const ctx = fakeCtxWithRows(35);
+        const bridged = createBridgedUi(pi as any);
+        const p = bridged.select(ctx as any, subagentTitle, options);
+        const comp = ctx.calls[0].component;
+
+        const lines = comp.render(width);
+        const joined = lines.join("\n");
+        assert.ok(lines.length <= 16, `width=${width}: expected rendered height <= 16, got ${lines.length}`);
+        assert.ok(joined.includes(cmd), `width=${width}: missing full command`);
+        assert.ok(joined.includes("--hard HEAD"), `width=${width}: missing --hard HEAD`);
+        assert.equal(joined.includes("```"), false, `width=${width}: unexpected fence delimiter`);
+        for (const optLabel of [
+          "Yes — run once",
+          "Allow for this session",
+          "Always allow (this project)",
+          "Always allow (everywhere)",
+          "No",
+        ]) {
+          assert.ok(joined.includes(optLabel), `width=${width}: missing option ${optLabel}`);
+        }
+        assert.ok(joined.includes("esc cancel"), `width=${width}: missing esc cancel`);
+
+        comp.handleInput("\x1b");
+        assert.equal(await p, undefined);
+      }
+    } finally {
+      setGlobalSettingsPath(prevGlobalSettings);
+      clearSettingsCache();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 

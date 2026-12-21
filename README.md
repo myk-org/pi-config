@@ -15,8 +15,7 @@ owners and their queued flags are protected regardless of age. Oneshot and RPC c
 leave the handshake untouched. Manual `/reload` leaves an unproven flag for one extra
 reload rather than confirming code it may not have loaded.
 
-Legacy `.pi/tmp` requests remain supported independently. Consumption claims one concrete
-flag by rename and leaves replacements alone. In-place or shell-redirection writers are
+Consumption claims one concrete flag by rename and leaves replacements alone. In-place or shell-redirection writers are
 unsupported: an open file descriptor can mutate a claimed inode after consumption.
 
 ## What's Included
@@ -708,7 +707,7 @@ Pidiff is a per-project diff viewer that opens in your browser, providing rich b
 - Each interactive pi session spawns its own server (`pidiff-server.ts`) on a random free port
 - Oneshot (`pi -p` / `--print` / `--mode json`) skips pidiff register, so no per-session server starts
 - Container and native sessions get separate servers automatically
-- Lockfiles in `.pi/tmp/` track port and PID for each server
+- Lockfiles in `.pi/run/` track port and PID for each server
 - The extension (`pidiff.ts`) connects to its session's server and registers its repo
 - The React UI uses `@pierre/diffs` and `@pierre/trees` for a full-featured diff experience
 

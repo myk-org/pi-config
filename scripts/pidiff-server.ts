@@ -1257,11 +1257,10 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
   if (opts.registerPidFile) {
     if (projectCwd) {
       const runDir = path.join(projectCwd, ".pi", "run");
-      const legacyRunDir = path.join(projectCwd, ".pi", "tmp");
       const probeHost = resolveLocalProbeHost(listenAddress);
-      const existingLock = readLockfile(runDir, legacyRunDir);
+      const existingLock = readLockfile(runDir);
       if (existingLock && existingLock.pid !== process.pid && (existingLock.pid === null || isPidAlive(existingLock.pid))) {
-        const livePort = await findRunningPidiffPort(runDir, legacyRunDir, existingLock.port, (p) =>
+        const livePort = await findRunningPidiffPort(runDir, existingLock.port, (p) =>
           checkHealth(p, probeHost),
         );
         if (livePort) {

@@ -408,12 +408,6 @@ function acquireDiscordBotLock(
 }
 
 export interface SetupDiscordBotOptions {
-  /** Legacy unit-test injection only; honored ONLY when `wsHub: false` is explicitly passed. */
-  piClients?: Map<string, any>;
-  /** Legacy unit-test injection only; honored ONLY when `wsHub: false` is explicitly passed. */
-  piEventHooks?: Array<(sessionId: string, event: any) => void>;
-  /** @deprecated Legacy unit-test injection only; honored ONLY when `wsHub: false` is explicitly passed. */
-  getActiveSessions?: () => any[];
   log?: (msg: string) => void;
   bind?: string;
   env?: NodeJS.ProcessEnv;
@@ -422,7 +416,7 @@ export interface SetupDiscordBotOptions {
   ownerMode?: "pidash" | "standalone";
   worktreeOps?: DiscordWorktreeOps;
   getUsage?: DiscordUsageProvider;
-  wsHub?: WsHubDiscordBridgeOptions | WsHubDiscordBridge | false;
+  wsHub?: WsHubDiscordBridgeOptions | WsHubDiscordBridge;
 }
 
 function stripSshIdentityFlag(cmd: string): string {
@@ -442,19 +436,14 @@ function redactComsPeerForDiscord(peer: DiscordComsPeerRecord): DiscordComsPeerR
 }
 
 export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle {
-  const useLegacyTestClients = opts.wsHub === false;
   const wsHubOpts =
-    opts.wsHub !== undefined && opts.wsHub !== false && !isWsHubDiscordBridge(opts.wsHub)
+    opts.wsHub !== undefined && !isWsHubDiscordBridge(opts.wsHub)
       ? opts.wsHub
       : undefined;
-  const piClients = useLegacyTestClients ? (opts.piClients ?? new Map<string, any>()) : new Map<string, any>();
   const emptyClients = new Map<string, any>();
-  // Never wire both PiDash `opts.piEventHooks` and `wsHub` simultaneously (prevents double delivery).
-  const piEventHooks: Array<(sessionId: string, event: any) => void> = useLegacyTestClients
-    ? (opts.piEventHooks ?? [])
-    : isWsHubDiscordBridge(opts.wsHub)
-      ? opts.wsHub.piEventHooks
-      : (wsHubOpts?.piEventHooks ?? []);
+  const piEventHooks: Array<(sessionId: string, event: any) => void> = isWsHubDiscordBridge(opts.wsHub)
+    ? opts.wsHub.piEventHooks
+    : (wsHubOpts?.piEventHooks ?? []);
   const customWorktreeOps = opts.worktreeOps;
   const getUsage = opts.getUsage;
   const _require = createRequire(import.meta.url);
@@ -547,60 +536,42 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
   let prAlertWatcher: PrAlertWatcher | null = null;
 
   // `pi-ws-server` bridge (Discord consumes `pi-ws-server` only — zero PiDash WS fallback).
-  // Legacy in-process `piClients`/`getActiveSessions` injection is honored ONLY when `opts.wsHub === false`.
   let wsBridge: WsHubDiscordBridge | null = null;
   let releaseBotLock: (() => void) | null = null;
-  if (!useLegacyTestClients) {
-    const effectiveHome = home || os.homedir();
-    if (!opts.allowDuplicate) {
-      releaseBotLock = acquireDiscordBotLock(effectiveHome, {
-        mode: opts.ownerMode ?? "pidash",
-        guildId: config.guildId,
-        envFile: config.envFile,
+  const effectiveHome = home || os.homedir();
+  if (!opts.allowDuplicate) {
+    releaseBotLock = acquireDiscordBotLock(effectiveHome, {
+      mode: opts.ownerMode ?? "pidash",
+      guildId: config.guildId,
+      envFile: config.envFile,
+    });
+  }
+  if (isWsHubDiscordBridge(opts.wsHub)) {
+    wsBridge = opts.wsHub;
+    wsBridge.start();
+  } else {
+    try {
+      wsBridge = createWsHubDiscordBridge({
+        ...(wsHubOpts ?? {}),
+        piEventHooks,
+        homeDir: wsHubOpts?.homeDir ?? effectiveHome,
+        env: wsHubOpts?.env ?? discordEnv,
       });
-    }
-    if (isWsHubDiscordBridge(opts.wsHub)) {
-      wsBridge = opts.wsHub;
       wsBridge.start();
-    } else {
-      try {
-        wsBridge = createWsHubDiscordBridge({
-          ...(wsHubOpts ?? {}),
-          piEventHooks,
-          homeDir: wsHubOpts?.homeDir ?? effectiveHome,
-          env: wsHubOpts?.env ?? discordEnv,
-        });
-        wsBridge.start();
-      } catch (error) {
-        log.warn("ws_hub_bridge_init_failed", {
-          error: String(error),
-          hint: "Run /pi-ws start to start pi-ws-server or check PI_WS_URL",
-        });
-        wsBridge = null;
-      }
+    } catch (error) {
+      log.warn("ws_hub_bridge_init_failed", {
+        error: String(error),
+        hint: "Run /pi-ws start to start pi-ws-server or check PI_WS_URL",
+      });
+      wsBridge = null;
     }
   }
 
-  const getClient = (sessionId: string): any =>
-    wsBridge ? wsBridge.getClient(sessionId) : useLegacyTestClients ? piClients.get(sessionId) : undefined;
+  const getClient = (sessionId: string): any => (wsBridge ? wsBridge.getClient(sessionId) : undefined);
 
-  const getMergedClients = (): Map<string, any> =>
-    wsBridge ? wsBridge.getMergedClients() : useLegacyTestClients ? piClients : emptyClients;
+  const getMergedClients = (): Map<string, any> => (wsBridge ? wsBridge.getMergedClients() : emptyClients);
 
-  const getActiveSessions = (): any[] => {
-    if (wsBridge) {
-      return wsBridge.getActiveSessions();
-    }
-    if (!useLegacyTestClients) {
-      return [];
-    }
-    if (typeof opts.getActiveSessions === "function") {
-      return opts.getActiveSessions().filter((s: any) => s && s.active !== false && s.subagentChild !== true && s.isSubagent !== true);
-    }
-    return Array.from(piClients.values())
-      .map((c: any) => c?.session)
-      .filter((s: any) => s && s.active !== false && s.subagentChild !== true && s.isSubagent !== true);
-  };
+  const getActiveSessions = (): any[] => (wsBridge ? wsBridge.getActiveSessions() : []);
 
   function countOpenTasks(tasks: unknown): number | null {
     if (!Array.isArray(tasks)) return null;
@@ -1000,19 +971,7 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
   }
 
   function command(sessionId: string, payload: Record<string, unknown>): boolean {
-    if (wsBridge) {
-      return wsBridge.sendCommand(sessionId, payload);
-    }
-    if (!useLegacyTestClients) return false;
-    const client = piClients.get(sessionId);
-    if (!client?.ws || client.session?.subagentChild === true) return false;
-    try {
-      client.ws.send(JSON.stringify({ type: "pidash-command", sessionId, ...payload }));
-      return true;
-    } catch (error) {
-      log.warn("command send failed", { sessionId, error: String(error) });
-      return false;
-    }
+    return wsBridge ? wsBridge.sendCommand(sessionId, payload) : false;
   }
 
   function sendPromptToSession(
@@ -1023,22 +982,7 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
       delivery?: "steer" | "followUp";
     },
   ): boolean {
-    if (wsBridge) {
-      return wsBridge.sendPrompt(sessionId, payload);
-    }
-    if (!useLegacyTestClients) return false;
-    const client = piClients.get(sessionId);
-    if (!client?.ws || client.session?.subagentChild === true) return false;
-    try {
-      const wire: Record<string, unknown> = { type: "prompt", text: payload.text };
-      if (payload.images !== undefined) wire.images = payload.images;
-      if (payload.delivery === "steer" || payload.delivery === "followUp") wire.delivery = payload.delivery;
-      client.ws.send(JSON.stringify(wire));
-      return true;
-    } catch (error) {
-      log.warn("prompt send failed", { sessionId, error: String(error) });
-      return false;
-    }
+    return wsBridge ? wsBridge.sendPrompt(sessionId, payload) : false;
   }
 
   function findLiveSessionByCwd(targetCwd: string, targetRealPath?: string): { sessionId: string; session: any } | null {
@@ -1908,21 +1852,7 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
       if (!sentId) log.warn("question could not be delivered", { promptId: prompt.id, session: prompt.sessionId });
       else log.info("question delivered with controls", { promptId: prompt.id, controls: controls.length });
     },
-    sendToSession: (sessionId, payload) => {
-      if (wsBridge) {
-        return wsBridge.sendUiResponse(sessionId, payload);
-      }
-      if (!useLegacyTestClients) return false;
-      const client = piClients.get(sessionId);
-      if (!client?.ws) return false;
-      try {
-        client.ws.send(JSON.stringify({ ...payload, sessionId }));
-        return true;
-      } catch (error) {
-        log.warn("bridge send failed", { sessionId, error: String(error) });
-        return false;
-      }
-    },
+    sendToSession: (sessionId, payload) => (wsBridge ? wsBridge.sendUiResponse(sessionId, payload) : false),
   });
 
   piEventHooks.push((sessionId: string, event: any) => {
