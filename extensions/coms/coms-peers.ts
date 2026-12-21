@@ -1777,6 +1777,19 @@ export interface RemoteMachinePeerLimitResult {
   message: string;
 }
 
+export {
+  buildOrderedSpawnCandidates,
+  computePeerPoolCapacity,
+  formatPoolCapacityBreakdown,
+  hasEligiblePoolCapacity,
+  normalizePeerPlacementPreference,
+  type PeerPlacementPreference,
+  type PeerPoolCapacityBreakdown,
+  type PeerPoolMachineCapacity,
+  type PeerSpawnCandidate,
+  type PoolCapacitySide,
+} from "../shared/remote-machines.js";
+
 /** Enforce `machine.maxPeers` before spawning a new remote peer onto `machine.alias`. */
 export function checkRemoteMachinePeerLimit(args: {
   machine: Pick<RemoteMachineRecord, "alias" | "maxPeers">;

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, ChevronDown, ChevronRight, Download, RefreshCw, Server, Terminal } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type {
+  PeerPoolCapacitySummary,
   RemoteMachineLivePeer,
   RemoteMachineRexStatusSummary,
   RemoteMachineRexSyncResult,
@@ -35,12 +36,27 @@ function buildMachineRexCommand(m: RemoteMachineSummary): string {
   return `rex -S ${target} run --focus=true -- /bin/sh -l`;
 }
 
+function formatCapMax(max: number): string {
+  return max === 0 ? "∞" : String(max);
+}
+
+function formatPoolCapacityCopyText(pool: PeerPoolCapacitySummary): string {
+  return [
+    `Pool: ${pool.total.active}/${formatCapMax(pool.total.max)} active`,
+    `Local: ${pool.local.active}/${formatCapMax(pool.local.max)}`,
+    `Remote: ${pool.remote.active}/${pool.remote.max}`,
+    `Placement preference: ${pool.placementPreference}`,
+  ].join("\n");
+}
+
 function formatMachinesCopyText(
   machines: readonly RemoteMachineSummary[],
   podmanTargetImage?: string | null,
+  poolCapacity?: PeerPoolCapacitySummary | null,
 ): string {
   const headerLines = [
     "Transport: rex",
+    ...(poolCapacity ? [formatPoolCapacityCopyText(poolCapacity)] : []),
     ...(podmanTargetImage ? [`Target Podman image: ${podmanTargetImage}`] : []),
   ];
   if (machines.length === 0) return `${headerLines.join("\n")}\nNo remote machines configured.`;
@@ -91,6 +107,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
   const [enabled, setEnabled] = useState(true);
   const [inRex, setInRex] = useState(false);
   const [machines, setMachines] = useState<RemoteMachineSummary[]>([]);
+  const [poolCapacity, setPoolCapacity] = useState<PeerPoolCapacitySummary | null>(null);
   const [podmanTargetImage, setPodmanTargetImage] = useState<string | null>(null);
   const [hubToken, setHubToken] = useState<string | null>(null);
   const [hubWsUrl, setHubWsUrl] = useState<string | null>(null);
@@ -124,6 +141,26 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
       setInRex(data?.inRex === true);
       const list = Array.isArray(data?.machines) ? (data.machines as RemoteMachineSummary[]) : [];
       setMachines(list);
+      if (
+        data?.local &&
+        typeof data.local.active === "number" &&
+        typeof data.local.max === "number" &&
+        data?.remote &&
+        typeof data.remote.active === "number" &&
+        typeof data.remote.max === "number" &&
+        data?.total &&
+        typeof data.total.active === "number" &&
+        typeof data.total.max === "number"
+      ) {
+        setPoolCapacity({
+          local: { active: data.local.active, max: data.local.max },
+          remote: { active: data.remote.active, max: data.remote.max },
+          total: { active: data.total.active, max: data.total.max },
+          placementPreference: data.placementPreference === "remote" ? "remote" : "local",
+        });
+      } else {
+        setPoolCapacity(null);
+      }
       setPodmanTargetImage(
         typeof data?.podmanTargetImage === "string" && data.podmanTargetImage.trim()
           ? data.podmanTargetImage.trim()
@@ -389,11 +426,17 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
             </span>
           )}
           <span className="text-[10px] text-muted-foreground shrink-0">
-            ({machines.length}{totalActivePeers > 0 ? ` · ${totalActivePeers} active` : ""})
+            ({machines.length}
+            {poolCapacity
+              ? ` · pool ${poolCapacity.total.active}/${formatCapMax(poolCapacity.total.max)} · ${poolCapacity.placementPreference}`
+              : totalActivePeers > 0
+                ? ` · ${totalActivePeers} active`
+                : ""}
+            )
           </span>
         </button>
         <CopyButton
-          text={formatMachinesCopyText(machines, podmanTargetImage)}
+          text={formatMachinesCopyText(machines, podmanTargetImage, poolCapacity)}
           label="Copy"
           title="Copy remote machines summary"
           onCopied={() => notify("Copied remote machines summary")}
@@ -419,6 +462,46 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
               className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[10px] text-amber-700 dark:text-amber-300"
             >
               Remote machine pool is disabled. Enable <code>remote_machines_enabled</code> in Settings → Remote Machines (or <code>PI_REMOTE_MACHINES_ENABLED=1</code>). Requires <code>rex server</code> on both the local hub and remote machines.
+            </div>
+          )}
+
+          {poolCapacity && (
+            <div
+              data-testid="remote-pool-capacity-box"
+              className="rounded border border-border bg-card/80 p-1.5 text-[10px] space-y-1 min-w-0"
+            >
+              <div className="flex items-center justify-between gap-1.5 min-w-0">
+                <span className="font-medium text-foreground">Peer Pool Capacity</span>
+                <div className="flex items-center gap-1 shrink-0">
+                  <span
+                    data-testid="remote-pool-placement-badge"
+                    className="px-1 py-0 rounded border border-border bg-muted/60 text-[9px] text-foreground"
+                    title="Default coms_peer_spawn placement preference (tune coms_peer_placement_preference in Settings)"
+                  >
+                    pref: {poolCapacity.placementPreference}
+                  </span>
+                  <CopyButton
+                    text={formatPoolCapacityCopyText(poolCapacity)}
+                    label="Copy"
+                    title="Copy combined peer pool capacity summary"
+                    onCopied={() => notify("Copied peer pool capacity summary")}
+                  />
+                </div>
+              </div>
+              <div
+                data-testid="remote-pool-capacity-values"
+                className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[9.5px] text-muted-foreground font-mono"
+              >
+                <span>
+                  total {poolCapacity.total.active}/{formatCapMax(poolCapacity.total.max)}
+                </span>
+                <span>
+                  local {poolCapacity.local.active}/{formatCapMax(poolCapacity.local.max)}
+                </span>
+                <span>
+                  remote {poolCapacity.remote.active}/{poolCapacity.remote.max}
+                </span>
+              </div>
             </div>
           )}
 

@@ -218,6 +218,20 @@ export interface RemoteMachineImageStatus {
   error?: string | null;
 }
 
+export type PeerPlacementPreference = "local" | "remote";
+
+export interface PoolCapacitySide {
+  active: number;
+  max: number;
+}
+
+export interface PeerPoolCapacitySummary {
+  local: PoolCapacitySide;
+  remote: PoolCapacitySide;
+  total: PoolCapacitySide;
+  placementPreference: PeerPlacementPreference;
+}
+
 export interface RemoteMachineSummary {
   alias: string;
   host: string;

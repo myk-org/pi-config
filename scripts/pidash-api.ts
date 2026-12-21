@@ -65,11 +65,15 @@ import { MIN_PI_VERSION, getPiVersion } from "../extensions/shared/pi-version.ts
 import { tryResolveTargetPeerImageSync } from "../extensions/shared/podman-image-target.ts";
 import {
   buildRemoteMachineImageStatusView,
+  computePeerPoolCapacity,
+  normalizePeerPlacementPreference,
   normalizeRemoteMachinesList,
   readRemoteMachineImageStatuses,
   redactRemoteMachine,
   resolveHubProbeUrlForRemote,
   resolveRemoteMachineImageStatusPath,
+  type PeerPlacementPreference,
+  type PoolCapacitySide,
   type RedactedRemoteMachineRecord,
   type RemoteMachineImageStatus,
   type RemoteMachineRecord,
@@ -769,6 +773,10 @@ export function collectMachines(
   count: number;
   podmanTargetImage: string | null;
   machines: PidashMachineView[];
+  local: PoolCapacitySide;
+  remote: PoolCapacitySide;
+  total: PoolCapacitySide;
+  placementPreference: PeerPlacementPreference;
   hubToken?: string;
   hubWsUrl?: string | null;
   inRex?: boolean;
@@ -893,9 +901,56 @@ export function collectMachines(
         : {}),
     };
   });
+  const activeSupervised = listActiveSupervisedPeers(supervisionRecords, liveRows);
+  const activeSupervisedKeys = new Set(activeSupervised.map((p) => `${p.project}::${p.name}`));
+  const activeSpawnSlots = (deps.getSpawnSlots ? deps.getSpawnSlots() : []).filter(
+    (s) => !activeSupervisedKeys.has(`${s.project}::${s.name}`) && !countedKeys.has(`${s.project}::${s.name}`),
+  );
+  const localActiveKeys = new Set<string>();
+  for (const p of activeSupervised) {
+    if (p.remote !== true) localActiveKeys.add(`${p.project}::${p.name}`);
+  }
+  const remoteActiveByAlias = new Map<string, number>(peerCounts);
+  for (const slot of activeSpawnSlots) {
+    const slotMachine = slot.machine && slot.machine.trim() && slot.machine.trim().toLowerCase() !== "local"
+      ? slot.machine.trim()
+      : "local";
+    if (slotMachine === "local") {
+      localActiveKeys.add(`${slot.project}::${slot.name}`);
+    } else {
+      remoteActiveByAlias.set(slotMachine, (remoteActiveByAlias.get(slotMachine) ?? 0) + 1);
+    }
+  }
+  let localMax = 5;
+  try {
+    const rawMax = Number(getSetting(cwd, "coms_max_concurrent_peers"));
+    if (Number.isInteger(rawMax) && rawMax >= 0) localMax = rawMax;
+  } catch { /* default 5 */ }
+  let placementPreference: PeerPlacementPreference = "local";
+  try {
+    placementPreference = normalizePeerPlacementPreference(getSetting(cwd, "coms_peer_placement_preference"));
+  } catch { /* default "local" */ }
+  const poolCapacity = computePeerPoolCapacity({
+    localActive: localActiveKeys.size,
+    localMax,
+    remoteMachinesEnabled: enabled,
+    machines: configured,
+    remoteActiveByAlias,
+    placementPreference,
+  });
+
   if (opts.remoteCaller) {
     // NEVER expose pi_ws_hub_token, local $REX_BLOCK, or local Rex status to non-loopback HTTP callers.
-    return { enabled, count: machines.length, podmanTargetImage, machines };
+    return {
+      enabled,
+      count: machines.length,
+      podmanTargetImage,
+      machines,
+      local: poolCapacity.local,
+      remote: poolCapacity.remote,
+      total: poolCapacity.total,
+      placementPreference: poolCapacity.placementPreference,
+    };
   }
   const hubBind = String(getSetting(cwd, "pi_ws_bind") || DEFAULT_BIND_ADDRESS);
   const hubPort = Number(getSetting(cwd, "pi_ws_port")) || 19192;
@@ -906,6 +961,10 @@ export function collectMachines(
     count: machines.length,
     podmanTargetImage,
     machines,
+    local: poolCapacity.local,
+    remote: poolCapacity.remote,
+    total: poolCapacity.total,
+    placementPreference: poolCapacity.placementPreference,
     ...(enabled ? { hubToken: getPiWsHubToken(cwd) } : {}),
     hubWsUrl: probeTarget.ok ? probeTarget.wsUrl : null,
     inRex,

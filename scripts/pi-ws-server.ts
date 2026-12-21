@@ -335,6 +335,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         }
       : {}),
     sessionsHandler,
+    getActivePeersByMachine: () => comsHandler.getCoordinationSnapshot().activePeersByMachine,
     getHubBind: () => bind,
     getHubPort: () => actualPort,
     disconnectPeersByMachine: (alias, reason) => hub.disconnectPeersByMachine(alias, reason),

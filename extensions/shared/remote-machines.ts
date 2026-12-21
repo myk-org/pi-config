@@ -952,3 +952,168 @@ export function collectPlatformSafeConfigBundle(
 
   return { files, excluded, totalBytes };
 }
+
+// ── Combined Local + Remote Peer Pool Capacity & Placement (#1970) ──
+
+export type PeerPlacementPreference = "local" | "remote";
+
+export interface PoolCapacitySide {
+  active: number;
+  /** `0` means unlimited (local pool when `coms_max_concurrent_peers === 0`). */
+  max: number;
+}
+
+export interface PeerPoolMachineCapacity {
+  alias: string;
+  active: number;
+  max: number;
+  enabled: boolean;
+}
+
+export interface PeerPoolCapacityBreakdown {
+  local: PoolCapacitySide;
+  remote: PoolCapacitySide;
+  /** Combined capacity: `max === 0` when local is unlimited (`local.max === 0`), else `local.max + remote.max`. */
+  total: PoolCapacitySide;
+  placementPreference: PeerPlacementPreference;
+  machines: PeerPoolMachineCapacity[];
+}
+
+export function normalizePeerPlacementPreference(raw: unknown): PeerPlacementPreference {
+  return raw === "remote" ? "remote" : "local";
+}
+
+export function computePeerPoolCapacity(args: {
+  localActive: number;
+  localMax: number;
+  remoteMachinesEnabled: boolean;
+  machines: readonly Pick<RemoteMachineRecord, "alias" | "maxPeers" | "enabled">[];
+  remoteActiveByAlias?: ReadonlyMap<string, number> | Readonly<Record<string, number>> | null;
+  placementPreference?: unknown;
+}): PeerPoolCapacityBreakdown {
+  const localMax = Number.isInteger(args.localMax) && args.localMax >= 0 ? args.localMax : 5;
+  const localActive = Math.max(0, Math.floor(args.localActive || 0));
+  const readAliasActive = (alias: string): number => {
+    if (!args.remoteActiveByAlias) return 0;
+    const raw =
+      args.remoteActiveByAlias instanceof Map
+        ? args.remoteActiveByAlias.get(alias)
+        : (args.remoteActiveByAlias as Readonly<Record<string, number>>)[alias];
+    return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+  };
+
+  const machines: PeerPoolMachineCapacity[] = args.machines.map((m) => ({
+    alias: m.alias,
+    active: readAliasActive(m.alias),
+    max: Math.max(1, Math.floor(m.maxPeers)),
+    enabled: Boolean(m.enabled),
+  }));
+
+  // Count active remote peers across configured machines plus any untracked remote aliases
+  // reported in remoteActiveByAlias so total.active never under-counts live remote peers.
+  const countedAliases = new Set<string>();
+  let remoteActive = 0;
+  for (const m of machines) {
+    countedAliases.add(m.alias);
+    remoteActive += m.active;
+  }
+  if (args.remoteActiveByAlias) {
+    const entries =
+      args.remoteActiveByAlias instanceof Map
+        ? [...args.remoteActiveByAlias.entries()]
+        : Object.entries(args.remoteActiveByAlias);
+    for (const [alias, count] of entries) {
+      if (alias === "local" || countedAliases.has(alias)) continue;
+      if (typeof count === "number" && Number.isFinite(count) && count > 0) {
+        remoteActive += Math.floor(count);
+      }
+    }
+  }
+
+  const remoteMax = args.remoteMachinesEnabled
+    ? machines.filter((m) => m.enabled).reduce((sum, m) => sum + m.max, 0)
+    : 0;
+  const totalActive = localActive + remoteActive;
+  const totalMax = localMax === 0 ? 0 : localMax + remoteMax;
+
+  return {
+    local: { active: localActive, max: localMax },
+    remote: { active: remoteActive, max: remoteMax },
+    total: { active: totalActive, max: totalMax },
+    placementPreference: normalizePeerPlacementPreference(args.placementPreference),
+    machines,
+  };
+}
+
+export function hasEligiblePoolCapacity(
+  cap: PeerPoolCapacityBreakdown,
+  remoteMachinesEnabled: boolean,
+): boolean {
+  if (cap.local.max === 0 || cap.local.active < cap.local.max) return true;
+  if (!remoteMachinesEnabled) return false;
+  return cap.machines.some((m) => m.enabled && m.active < m.max);
+}
+
+/**
+ * Format a compact per-target capacity summary such as:
+ * `40/40 peers active: local 20/20, mediaserver 20/20`.
+ */
+export function formatPoolCapacityBreakdown(
+  cap: PeerPoolCapacityBreakdown,
+  remoteMachinesEnabled: boolean,
+): string {
+  const localLabel = `local ${cap.local.active}/${cap.local.max === 0 ? "∞" : cap.local.max}`;
+  const remoteParts = remoteMachinesEnabled
+    ? cap.machines.filter((m) => m.enabled).map((m) => `${m.alias} ${m.active}/${m.max}`)
+    : [];
+  const totalMaxLabel = cap.total.max === 0 ? "∞" : String(cap.total.max);
+  return `${cap.total.active}/${totalMaxLabel} peers active: ${[localLabel, ...remoteParts].join(", ")}`;
+}
+
+export type PeerSpawnCandidate =
+  | { target: "local"; machine: "local"; maxPeers: number }
+  | { target: "remote"; machine: string; maxPeers: number; remoteMachine: RemoteMachineRecord };
+
+/**
+ * Build the ordered list of eligible spawn candidates for an unpinned `coms_peer_spawn` call
+ * (when the caller did not pass an explicit `machine` override).
+ * Enabled remote machines are ordered by most free slots descending, tie-broken by alias.
+ */
+export function buildOrderedSpawnCandidates(args: {
+  localMax: number;
+  remoteMachinesEnabled: boolean;
+  machines: readonly RemoteMachineRecord[];
+  remoteActiveByAlias?: ReadonlyMap<string, number> | Readonly<Record<string, number>> | null;
+  placementPreference?: unknown;
+}): PeerSpawnCandidate[] {
+  const localMax = Number.isInteger(args.localMax) && args.localMax >= 0 ? args.localMax : 5;
+  const pref = normalizePeerPlacementPreference(args.placementPreference);
+  const localCandidate: PeerSpawnCandidate = { target: "local", machine: "local", maxPeers: localMax };
+
+  const readAliasActive = (alias: string): number => {
+    if (!args.remoteActiveByAlias) return 0;
+    const raw =
+      args.remoteActiveByAlias instanceof Map
+        ? args.remoteActiveByAlias.get(alias)
+        : (args.remoteActiveByAlias as Readonly<Record<string, number>>)[alias];
+    return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+  };
+
+  const remoteCandidates: PeerSpawnCandidate[] = args.remoteMachinesEnabled
+    ? args.machines
+        .filter((m) => m.enabled)
+        .map((m) => {
+          const maxPeers = Math.max(1, Math.floor(m.maxPeers));
+          const active = readAliasActive(m.alias);
+          return {
+            candidate: { target: "remote" as const, machine: m.alias, maxPeers, remoteMachine: m },
+            freeSlots: maxPeers - active,
+            alias: m.alias,
+          };
+        })
+        .sort((a, b) => (b.freeSlots !== a.freeSlots ? b.freeSlots - a.freeSlots : a.alias.localeCompare(b.alias)))
+        .map((entry) => entry.candidate)
+    : [];
+
+  return pref === "remote" ? [...remoteCandidates, localCandidate] : [localCandidate, ...remoteCandidates];
+}

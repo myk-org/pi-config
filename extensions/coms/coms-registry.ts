@@ -209,6 +209,8 @@ export interface WsHubComsConnectionOpts {
 export interface WsHubComsSnapshot {
 	peers: Array<RegistryEntry & { project: string }>;
 	activeSupervisedPeers: number;
+	activeLocalSupervisedPeers?: number;
+	activePeersByMachine?: Record<string, number>;
 	spawnSlots: SpawnSlotReservation[];
 	spawnWaiters: number;
 	waitingForSlot: boolean;
@@ -346,9 +348,17 @@ export async function fetchWsHubComsSnapshot(opts?: WsHubComsConnectionOpts & { 
 	const spawnWaiters = typeof res.body.spawnWaiters === "number" ? res.body.spawnWaiters : waiters.length;
 	const activeSupervisedPeers =
 		typeof res.body.activeSupervisedPeers === "number" ? res.body.activeSupervisedPeers : spawnSlots.length;
+	const activeLocalSupervisedPeers =
+		typeof res.body.activeLocalSupervisedPeers === "number" ? res.body.activeLocalSupervisedPeers : undefined;
+	const activePeersByMachine =
+		res.body.activePeersByMachine && typeof res.body.activePeersByMachine === "object" && !Array.isArray(res.body.activePeersByMachine)
+			? (res.body.activePeersByMachine as Record<string, number>)
+			: undefined;
 	return {
 		peers,
 		activeSupervisedPeers,
+		...(activeLocalSupervisedPeers !== undefined ? { activeLocalSupervisedPeers } : {}),
+		...(activePeersByMachine ? { activePeersByMachine } : {}),
 		spawnSlots,
 		spawnWaiters,
 		waitingForSlot: typeof res.body.waitingForSlot === "boolean" ? res.body.waitingForSlot : spawnWaiters > 0,
@@ -370,6 +380,7 @@ export async function reserveWsHubSpawnSlot(
 	params: {
 		name?: string;
 		project?: string;
+		machine?: string;
 		maxConcurrentPeers?: number;
 		token?: string;
 		ownerPid?: number;
@@ -377,8 +388,8 @@ export async function reserveWsHubSpawnSlot(
 	},
 	opts?: WsHubComsConnectionOpts,
 ): Promise<
-	| { ok: true; allowed: true; slot: SpawnSlotReservation; activeCount: number; maxPeers: number }
-	| { ok: false; allowed: false; activeCount: number; maxPeers: number; message: string }
+	| { ok: true; allowed: true; machine?: string; slot: SpawnSlotReservation; activeCount: number; maxPeers: number }
+	| { ok: false; allowed: false; machine?: string; activeCount: number; maxPeers: number; message: string }
 	| null
 > {
 	const res = await wsHubHttpJson<any>("POST", "/api/coms/slots/reserve", params, opts);
