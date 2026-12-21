@@ -990,6 +990,18 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
           </span>
         )}
 
+        {/* Remote machine — mount only when session runs on a remote machine (#1962). */}
+        {session.remote && (
+          <span
+            data-testid="pidash-remote-badge"
+            data-machine={session.machine ?? ""}
+            className="text-[10px] px-1.5 py-0.5 rounded border border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 shrink-0 max-w-[12rem] truncate"
+            title={session.machine ? `Remote machine: ${session.machine}` : "Remote session"}
+          >
+            {session.machine ? `remote · ${session.machine}` : "remote"}
+          </span>
+        )}
+
         {/* Container — mount only when running inside a container. */}
         {(session.container || session.containerName) && (
           <span
@@ -997,8 +1009,16 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
             className="text-[10px] px-1 py-0.5 border border-border rounded shrink-0 max-w-[12rem] truncate"
             title={
               session.containerName
-                ? `Container: ${session.containerName} (podman exec -it ${session.containerName} bash)`
-                : "Session runs inside a container"
+                ? session.remote
+                  ? session.machine
+                    ? `Remote container on ${session.machine}: ${session.containerName} (attach via Rex)`
+                    : `Remote container: ${session.containerName} (attach via Rex)`
+                  : `Container: ${session.containerName} (podman exec -it ${session.containerName} bash)`
+                : session.remote
+                  ? session.machine
+                    ? `Session runs inside a container on remote machine ${session.machine}`
+                    : "Session runs inside a remote container"
+                  : "Session runs inside a container"
             }
           >
             {session.containerName ? `🐳 ${session.containerName}` : "🧊"}

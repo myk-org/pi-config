@@ -11,7 +11,12 @@ import { describe, it, before, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { clearRulesCache, registerRules } from "../../../extensions/orchestrator/rules.js";
+import {
+  clearRulesCache,
+  CONTEXTUAL_MEMORY_DEDUP_TURNS,
+  registerRules,
+} from "../../../extensions/orchestrator/rules.js";
+import { clearMemoryMutationJournal, reinforceMemoryEntry } from "../../../extensions/orchestrator/memory-store.js";
 import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
 import { clearSessionScanCache, getProjectSessionsDir } from "../../../extensions/orchestrator/session-search.js";
 import { clearLogLevelCache, getPiLogPath, setGlobalSessionId, setLogLevelPin } from "../../../extensions/shared/file-logger.js";
@@ -833,6 +838,68 @@ describe("#1683 per-session deduplication of contextual memories", () => {
       const normalRes = await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
       assert.ok(normalRes?.message?.content.includes(memPodman));
     } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("re-allows contextual memory injection after the dedup turn window elapses (#1964)", async () => {
+    const fx = createContextualMemoryFixture([memPodman]);
+    try {
+      const ctx = { cwd: fx.cwd, sessionManager: { getSessionId: () => "sess-mem-window" } };
+      const prompt = "How should I configure podman slirp4netns networking?";
+
+      // Turn 1: injected
+      const res1 = await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
+      assert.ok(res1?.message?.content.includes(memPodman));
+
+      // Turns 2 .. CONTEXTUAL_MEMORY_DEDUP_TURNS: suppressed within the turn window
+      for (let turn = 2; turn <= CONTEXTUAL_MEMORY_DEDUP_TURNS; turn++) {
+        const res = await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
+        assert.equal(res, undefined, `turn ${turn} must still be suppressed inside the ${CONTEXTUAL_MEMORY_DEDUP_TURNS}-turn window`);
+      }
+
+      // Turn CONTEXTUAL_MEMORY_DEDUP_TURNS + 1: window elapsed -> re-injected
+      const resReinjected = await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
+      assert.ok(
+        resReinjected?.message?.content.includes(memPodman),
+        "memory must re-surface once the turn dedup window has elapsed",
+      );
+
+      // Immediately following turn: suppressed again
+      const resSuppressedAgain = await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
+      assert.equal(resSuppressedAgain, undefined, "re-injected memory starts a fresh dedup window");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("clears contextual memory dedup when the entry is reinforced mid-session (#1964)", async () => {
+    const fx = createContextualMemoryFixture([memPodman]);
+    try {
+      clearMemoryMutationJournal();
+      const ctx = { cwd: fx.cwd, sessionManager: { getSessionId: () => "sess-mem-reinforce-clear" } };
+      const prompt = "How should I configure podman slirp4netns networking?";
+
+      // Turn 1: contextually injected (recorded in dedup map)
+      const res1 = await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
+      assert.ok(res1?.message?.content.includes(memPodman));
+
+      // Mid-session reinforce emits update on Turn 2 and clears contextual dedup
+      assert.equal(reinforceMemoryEntry(fx.cwd, "lesson", memPodman), true);
+      const res2 = await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, "ok"), ctx);
+      assert.ok(res2?.message?.content.includes("# Project Memory Updates"));
+      assert.ok(res2?.message?.content.includes("[reinforced]"));
+      assert.ok(res2?.message?.content.includes(memPodman));
+
+      // Turn 3 (still well inside the 6-turn window from Turn 1): NOT suppressed because reinforce cleared dedup
+      const res3 = await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
+      assert.ok(
+        res3?.message?.content.includes("# Contextually Relevant Memories"),
+        "reinforced memory must not remain suppressed by prior contextual dedup",
+      );
+      assert.ok(res3?.message?.content.includes(memPodman));
+    } finally {
+      clearMemoryMutationJournal();
       fx.cleanup();
     }
   });

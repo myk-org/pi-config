@@ -34,6 +34,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
+  AFK_LOCAL_ACTIVATED_AT_ENV,
+  AFK_LOCAL_ACTIVE_ENV,
+  AFK_LOCAL_FILE_ENV,
+  AFK_LOCAL_REASON_ENV,
+  AFK_READONLY_PRESENCE_ENV,
   GLOBAL_AFK_SCHEMA_VERSION,
   parseManualAfkCommand,
   readGlobalAfkPresence,
@@ -58,6 +63,11 @@ import { getSetting } from "./project-settings.js";
 import { clearSlot, setSlot } from "./status-bar.js";
 
 export {
+  AFK_LOCAL_ACTIVATED_AT_ENV,
+  AFK_LOCAL_ACTIVE_ENV,
+  AFK_LOCAL_FILE_ENV,
+  AFK_LOCAL_REASON_ENV,
+  AFK_READONLY_PRESENCE_ENV,
   GLOBAL_AFK_SCHEMA_VERSION,
   parseManualAfkCommand,
   readGlobalAfkPresence,
@@ -70,6 +80,78 @@ export {
 };
 
 const log = createLogger("afk");
+
+/**
+ * True when this process must treat global `~/.pi/afk.json` as read-only:
+ * - subagent child / supervised COMS peer (`isHeadlessChildSession(env)`), or
+ * - any nested child / PTY `pi` session that inherited `PI_AFK_READONLY_PRESENCE=1` (#1949).
+ */
+export function isAfkPresenceReadOnly(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env[AFK_READONLY_PRESENCE_ENV] === "1" || isHeadlessChildSession(env);
+}
+
+interface InheritedLocalAfkConfig {
+  filePath?: string;
+  active: boolean;
+  reason: AfkReason;
+  activatedAt?: number;
+}
+
+let capturedInheritedLocalAfk: InheritedLocalAfkConfig | null = null;
+
+function parseInheritedLocalAfkEnv(env: NodeJS.ProcessEnv = process.env): InheritedLocalAfkConfig | null {
+  const active = env[AFK_LOCAL_ACTIVE_ENV] === "1";
+  const filePath = env[AFK_LOCAL_FILE_ENV]?.trim() || undefined;
+  if (!active && !filePath) return null;
+  const rawReason = env[AFK_LOCAL_REASON_ENV]?.trim();
+  const reason: AfkReason = rawReason === "auto" ? "auto" : "manual";
+  const rawActivatedAt = env[AFK_LOCAL_ACTIVATED_AT_ENV]?.trim();
+  const parsedAt = rawActivatedAt ? Number(rawActivatedAt) : Number.NaN;
+  const activatedAt = Number.isFinite(parsedAt) && parsedAt > 0 ? parsedAt : undefined;
+  return {
+    ...(filePath ? { filePath } : {}),
+    active,
+    reason,
+    ...(activatedAt !== undefined ? { activatedAt } : {}),
+  };
+}
+
+function captureAndScrubInheritedLocalAfkEnv(env: NodeJS.ProcessEnv = process.env): void {
+  if (!isHeadlessChildSession(env)) return;
+  const parsed = parseInheritedLocalAfkEnv(env);
+  if (!parsed) return;
+  capturedInheritedLocalAfk = parsed;
+  delete env[AFK_LOCAL_FILE_ENV];
+  delete env[AFK_LOCAL_ACTIVE_ENV];
+  delete env[AFK_LOCAL_REASON_ENV];
+  delete env[AFK_LOCAL_ACTIVATED_AT_ENV];
+  log.debug("afk_inherited_local_env_scrubbed", { hasFile: Boolean(parsed.filePath) });
+}
+
+function readInheritedLocalAfk(
+  env: NodeJS.ProcessEnv = process.env,
+): { reason: AfkReason; activatedAt?: number; stateFilePath?: string } | null {
+  if (!isHeadlessChildSession(env)) return null;
+  const cfg = parseInheritedLocalAfkEnv(env) ?? (env === process.env ? capturedInheritedLocalAfk : null);
+  if (!cfg) return null;
+  if (cfg.filePath) {
+    const presence = readFreshLocalPresence(cfg.filePath);
+    if (presence?.away !== true) return null;
+    const activatedAt = presence.activatedAt ?? cfg.activatedAt;
+    return {
+      reason: presence.reason ?? cfg.reason,
+      ...(activatedAt !== undefined ? { activatedAt } : {}),
+      stateFilePath: cfg.filePath,
+    };
+  }
+  if (cfg.active) {
+    return {
+      reason: cfg.reason,
+      ...(cfg.activatedAt !== undefined ? { activatedAt: cfg.activatedAt } : {}),
+    };
+  }
+  return null;
+}
 
 const AFK_STATE_SYMBOL = Symbol.for("pi-config.afkState");
 export const AFK_SCOPED_EPISODE_ENTRY_TYPE = "afk-scoped-episode";
@@ -84,6 +166,8 @@ export interface SessionAfkState {
   timeoutMinutes?: number;
   /** True once the hidden AFK policy reminder has been injected for the current AFK period. */
   reminderInjected?: boolean;
+  /** Live per-parent session-local AFK state file path propagated to subagent children. */
+  localStateFile?: string;
 }
 
 export interface ActivateAfkOptions {
@@ -122,6 +206,7 @@ interface SessionInternalAfkState {
     reason: AfkReason;
     activatedAt: number;
     reminderInjected: boolean;
+    stateFilePath?: string;
   };
   global?: {
     activatedAt: number;
@@ -137,6 +222,8 @@ interface SessionInternalAfkState {
   pendingSteerRevocationId?: string;
   /** Episode timestamp awaiting durable revocation marker in the session branch. */
   revokingEpisodeAt?: number;
+  /** True once the hidden reminder for env-inherited parent `--local` AFK has been injected. */
+  inheritedLocalReminderInjected?: boolean;
   /** Blocks in-flight tool calls proposed by a stale AFK-era response until revocation reaches model context. */
   blockToolsUntilNextTurn?: boolean;
 }
@@ -159,6 +246,39 @@ interface GlobalPresenceCache {
 const activeAutoAfkTimers = new Map<string, Set<() => void>>();
 const registeredSessions = new Set<RegisteredAfkSession>();
 const persistedEpisodeCheckedSessions = new Set<string>();
+const afkDisabledAskUserPis = new Set<ExtensionAPI>();
+
+function syncAskUserActiveTool(pi: ExtensionAPI | undefined, afkActive: boolean): void {
+  if (!pi || typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") {
+    return;
+  }
+  try {
+    const active = pi.getActiveTools();
+    if (!Array.isArray(active)) return;
+    if (afkActive) {
+      if (active.includes("ask_user")) {
+        pi.setActiveTools(active.filter((name) => name !== "ask_user"));
+        afkDisabledAskUserPis.add(pi);
+        log.debug("afk_ask_user_tool_disabled");
+      }
+      return;
+    }
+    if (!afkDisabledAskUserPis.has(pi)) return;
+    afkDisabledAskUserPis.delete(pi);
+    if (active.includes("ask_user")) return;
+    const allTools = typeof pi.getAllTools === "function" ? pi.getAllTools() : undefined;
+    if (Array.isArray(allTools) && allTools.length > 0 && !allTools.some((t: any) => t?.name === "ask_user")) {
+      return;
+    }
+    pi.setActiveTools([...active, "ask_user"]);
+    log.debug("afk_ask_user_tool_restored");
+  } catch (err: any) {
+    log.debug("afk_sync_ask_user_tool_failed", {
+      afkActive,
+      error: String(err?.message ?? err),
+    });
+  }
+}
 
 let globalCache: GlobalPresenceCache = {
   initialized: false,
@@ -166,11 +286,85 @@ let globalCache: GlobalPresenceCache = {
   fingerprint: null,
   presence: null,
 };
+let localFileCache: GlobalPresenceCache = {
+  initialized: false,
+  filePath: "",
+  fingerprint: null,
+  presence: null,
+};
+const ownedLocalAfkFiles = new Set<string>();
+let localAfkExitHookRegistered = false;
 let lastWrittenActivatedAt = 0;
 let lastWrittenActivityAt = 0;
 let lastTimerBaselineAt = 0;
 let globalWatcher: fs.FSWatcher | null = null;
 let watchedDir: string | null = null;
+
+function resolveLocalAfkFilePath(sessionKey: string): string {
+  const hash = crypto.createHash("sha256").update(sessionKey).digest("hex").slice(0, 16);
+  return path.join(path.dirname(resolveGlobalAfkFilePath()), "afk-local", `local-${process.pid}-${hash}.json`);
+}
+
+function removeLocalAfkFile(filePath: string): void {
+  ownedLocalAfkFiles.delete(filePath);
+  if (localFileCache.filePath === filePath) {
+    localFileCache = {
+      initialized: false,
+      filePath: "",
+      fingerprint: null,
+      presence: null,
+    };
+  }
+  try {
+    fs.unlinkSync(filePath);
+  } catch (err: any) {
+    if (err?.code !== "ENOENT") {
+      log.debug("local_afk_file_unlink_failed", { filePath, error: String(err?.message ?? err) });
+    }
+  }
+}
+
+function cleanupOwnedLocalAfkFiles(): void {
+  for (const filePath of [...ownedLocalAfkFiles]) {
+    removeLocalAfkFile(filePath);
+  }
+}
+
+function trackOwnedLocalAfkFile(filePath: string): void {
+  ownedLocalAfkFiles.add(filePath);
+  if (!localAfkExitHookRegistered) {
+    localAfkExitHookRegistered = true;
+    process.once("exit", cleanupOwnedLocalAfkFiles);
+  }
+}
+
+function clearLocalAfkEntry(entry: SessionInternalAfkState | undefined): void {
+  if (!entry) return;
+  const filePath = entry.local?.stateFilePath;
+  entry.local = undefined;
+  if (filePath) {
+    removeLocalAfkFile(filePath);
+  }
+}
+
+function readFreshLocalPresence(filePath: string): GlobalAfkPresence | null {
+  const fingerprint = statGlobalAfkFingerprint(filePath);
+  if (
+    localFileCache.initialized &&
+    localFileCache.filePath === filePath &&
+    localFileCache.fingerprint === fingerprint
+  ) {
+    return localFileCache.presence;
+  }
+  const presence = fingerprint === null ? null : readGlobalAfkPresence(filePath);
+  localFileCache = {
+    initialized: true,
+    filePath,
+    fingerprint,
+    presence,
+  };
+  return presence;
+}
 
 function registerSessionTimer(sessionKey: string, dispose: () => void): void {
   let set = activeAutoAfkTimers.get(sessionKey);
@@ -221,6 +415,7 @@ function pruneSessionEntryIfEmpty(key: string): void {
     !entry.global &&
     !entry.pendingGlobalReturnNotice &&
     !entry.revocationSteerQueued &&
+    !entry.inheritedLocalReminderInjected &&
     !entry.blockToolsUntilNextTurn &&
     entry.revokingEpisodeAt === undefined
   ) {
@@ -255,7 +450,7 @@ function readFreshGlobalPresence(): GlobalAfkPresence | null {
 
 /** Record verified human activity in `~/.pi/afk.json` atomically without clobbering a concurrent `away: true`. */
 export function recordSharedHumanActivity(cwd?: string): void {
-  if (isHeadlessChildSession()) return;
+  if (isAfkPresenceReadOnly()) return;
   const cached = readFreshGlobalPresence();
   if (cached?.away === true) return;
   if (cached === null && getAutoAfkMinutes(cwd) <= 0) return;
@@ -293,7 +488,7 @@ export function recordVerifiedHumanDialogActivity(
   ctx: any,
   trigger = "dialog_activity",
 ): void {
-  if (isHeadlessChildSession()) return;
+  if (isAfkPresenceReadOnly()) return;
   const presence = readFreshGlobalPresence();
   if (presence?.away === true) {
     deactivateAfk(pi, ctx, "user_input", { fromHumanRelayed: true, clearGlobal: true });
@@ -503,8 +698,24 @@ function resolveSessionState(
       afkReason: entry.local.reason,
       afkScope: "local",
       afkActivatedAt: entry.local.activatedAt,
+      ...(entry.local.stateFilePath ? { localStateFile: entry.local.stateFilePath } : {}),
       reminderInjected: entry.local.reminderInjected,
     };
+  }
+
+  const inheritedLocal = readInheritedLocalAfk();
+  if (inheritedLocal) {
+    return {
+      afkActive: true,
+      afkReason: inheritedLocal.reason,
+      afkScope: "local",
+      ...(inheritedLocal.activatedAt !== undefined ? { afkActivatedAt: inheritedLocal.activatedAt } : {}),
+      ...(inheritedLocal.stateFilePath ? { localStateFile: inheritedLocal.stateFilePath } : {}),
+      reminderInjected: Boolean(entry?.inheritedLocalReminderInjected),
+    };
+  }
+  if (entry?.inheritedLocalReminderInjected) {
+    entry.inheritedLocalReminderInjected = false;
   }
 
   if (presence?.away === true) {
@@ -604,6 +815,7 @@ function syncRegisteredSessionsWithGlobal(excludeSessionKey?: string): void {
 
       const state = resolveSessionState(key, { markReturnNoticeOnGlobalClear: true });
       const sig = stateSignature(state);
+      syncAskUserActiveTool(reg.pi, state.afkActive);
       if (sig !== reg.lastEmittedKey) {
         reg.lastEmittedKey = sig;
         if (state.afkActive) {
@@ -692,10 +904,39 @@ export function activateAfk(
   }
 
   const activateLocalFallback = (logEvent: string): SessionAfkState => {
+    const previousStateFile = entry!.local?.stateFilePath;
+    let stateFilePath: string | undefined;
+    if (!isAfkPresenceReadOnly()) {
+      const localFilePath = resolveLocalAfkFilePath(key);
+      if (previousStateFile && previousStateFile !== localFilePath) {
+        removeLocalAfkFile(previousStateFile);
+      }
+      const localWritten = writeGlobalAfkPresence(
+        {
+          version: GLOBAL_AFK_SCHEMA_VERSION,
+          away: true,
+          reason,
+          activatedAt: now,
+          sourceSessionKey: key,
+          sourcePid: process.pid,
+        },
+        localFilePath,
+      );
+      if (localWritten) {
+        stateFilePath = localFilePath;
+        trackOwnedLocalAfkFile(localFilePath);
+      } else if (previousStateFile) {
+        removeLocalAfkFile(previousStateFile);
+      }
+    } else if (previousStateFile) {
+      removeLocalAfkFile(previousStateFile);
+    }
+
     entry!.local = {
       reason,
       activatedAt: now,
       reminderInjected: false,
+      ...(stateFilePath ? { stateFilePath } : {}),
     };
     const next: SessionAfkState = {
       afkActive: true,
@@ -703,11 +944,13 @@ export function activateAfk(
       afkScope: "local",
       afkActivatedAt: now,
       reminderInjected: false,
+      ...(stateFilePath ? { localStateFile: stateFilePath } : {}),
       ...(reason === "auto" && typeof timeoutMinutes === "number" && timeoutMinutes > 0
         ? { timeoutMinutes }
         : {}),
     };
     setSlot("afk", renderAfkBadge(ctx, "local"), ctx);
+    syncAskUserActiveTool(pi, true);
     emitPidashAfkState(pi, next);
     updateRegisteredSessionCache(pi, ctx, next);
     if (logEvent === "global_afk_write_fallback_local") {
@@ -730,6 +973,10 @@ export function activateAfk(
 
   if (scope === "local") {
     return activateLocalFallback("afk_activated");
+  }
+
+  if (isAfkPresenceReadOnly()) {
+    return activateLocalFallback("afk_readonly_presence_fallback_local");
   }
 
   const existingPresence = readFreshGlobalPresence();
@@ -756,7 +1003,7 @@ export function activateAfk(
   }
 
   // Global AFK succeeded: clear any prior session-local override so global return clears this session too.
-  entry.local = undefined;
+  clearLocalAfkEntry(entry);
   readFreshGlobalPresence();
   ensureGlobalWatcher();
 
@@ -779,6 +1026,7 @@ export function activateAfk(
     ...(payload.timeoutMinutes !== undefined ? { timeoutMinutes: payload.timeoutMinutes } : {}),
   };
   setSlot("afk", renderAfkBadge(ctx, "global"), ctx);
+  syncAskUserActiveTool(pi, true);
   emitPidashAfkState(pi, next);
   updateRegisteredSessionCache(pi, ctx, next);
   syncRegisteredSessionsWithGlobal(key);
@@ -814,7 +1062,7 @@ export function deactivateAfk(
   // Lifecycle events (`shutdown_*`, `session_new`, `session_resume`, `session_fork`) never
   // end global AFK for sibling unattended tabs.
   let shouldClearGlobal = false;
-  if (!isHeadlessChildSession() && globalAway) {
+  if (!isAfkPresenceReadOnly() && globalAway) {
     if (options?.clearGlobal === false) {
       shouldClearGlobal = false;
     } else if (options?.clearGlobal === true) {
@@ -853,7 +1101,7 @@ export function deactivateAfk(
   }
 
   if (entry) {
-    if (hadLocal) entry.local = undefined;
+    if (hadLocal) clearLocalAfkEntry(entry);
     if (clearedGlobal || trigger.startsWith("shutdown_") || trigger.startsWith("session_")) {
       entry.global = undefined;
     }
@@ -874,6 +1122,7 @@ export function deactivateAfk(
   } else {
     clearSlot("afk", ctx);
   }
+  syncAskUserActiveTool(pi, afterState.afkActive);
   emitPidashAfkState(pi, afterState);
   updateRegisteredSessionCache(pi, ctx, afterState);
 
@@ -902,6 +1151,7 @@ export function resetAfkState(sessionKey?: string): void {
   persistedEpisodeCheckedSessions.delete(key);
   const map = getExistingAfkMap();
   if (!map) return;
+  clearLocalAfkEntry(map.get(key));
   map.delete(key);
   if (map.size === 0) {
     delete (globalThis as Record<symbol, unknown>)[AFK_STATE_SYMBOL];
@@ -914,9 +1164,18 @@ export function resetAllAfkStates(): void {
     disposeSessionTimers(key);
   }
   closeGlobalWatcher();
+  cleanupOwnedLocalAfkFiles();
+  capturedInheritedLocalAfk = null;
   registeredSessions.clear();
   persistedEpisodeCheckedSessions.clear();
+  afkDisabledAskUserPis.clear();
   globalCache = {
+    initialized: false,
+    filePath: "",
+    fingerprint: null,
+    presence: null,
+  };
+  localFileCache = {
     initialized: false,
     filePath: "",
     fingerprint: null,
@@ -1152,6 +1411,7 @@ function classifyHumanInput(event: any, ctx: any): { human: boolean; fromHumanRe
 
 /** Register shared AFK lifecycle hooks (manual `/afk` + `--local`, global presence watch, auto-exit on real user return, reminder/revocation injection, in-flight tool guard, PiDash sync). */
 export function registerAfkState(pi: ExtensionAPI): void {
+  captureAndScrubInheritedLocalAfkEnv();
   const reg: RegisteredAfkSession = {
     pi,
     ctx: null,
@@ -1212,7 +1472,8 @@ export function registerAfkState(pi: ExtensionAPI): void {
     reg.ctx = ctx;
     const key = resolveBridgeSessionKey(ctx);
     // Fresh stat check catches cross-process global returns even before fs.watch fires.
-    resolveSessionState(key, { markReturnNoticeOnGlobalClear: true });
+    const state = resolveSessionState(key, { markReturnNoticeOnGlobalClear: true });
+    syncAskUserActiveTool(pi, state.afkActive);
     const entry = getExistingAfkMap()?.get(key);
     if (!entry) return;
 
@@ -1292,6 +1553,7 @@ export function registerAfkState(pi: ExtensionAPI): void {
     const hasPendingRevocation = Boolean(live?.pendingGlobalReturnNotice);
 
     if (!state.afkActive) {
+      syncAskUserActiveTool(pi, false);
       if (reg.badgeShown) {
         clearSlot("afk", ctx);
         reg.badgeShown = false;
@@ -1318,16 +1580,27 @@ export function registerAfkState(pi: ExtensionAPI): void {
 
     setSlot("afk", renderAfkBadge(ctx, state.afkScope), ctx);
     reg.badgeShown = true;
+    syncAskUserActiveTool(pi, true);
     if (reg.lastEmittedKey !== sig) {
       emitPidashAfkState(pi, state);
       reg.lastEmittedKey = sig;
     }
 
     const markReminderInjected = (): void => {
-      if (!live) return;
-      if (state.afkScope === "local" && live.local) {
+      if (state.afkScope === "local" && live?.local) {
         live.local.reminderInjected = true;
-      } else if (live.global) {
+      } else if (state.afkScope === "local" && readInheritedLocalAfk()) {
+        const target = live ?? (() => {
+          const map = getOrCreateAfkMap();
+          let created = map.get(key);
+          if (!created) {
+            created = {};
+            map.set(key, created);
+          }
+          return created;
+        })();
+        target.inheritedLocalReminderInjected = true;
+      } else if (live?.global) {
         live.global.reminderInjected = true;
       }
     };
@@ -1385,6 +1658,7 @@ export function registerAfkState(pi: ExtensionAPI): void {
       reconcilePersistedScopedEpisode(ctx, key, true);
       const state = getAfkState(ctx);
       reg.lastEmittedKey = stateSignature(state);
+      syncAskUserActiveTool(pi, state.afkActive);
       if (state.afkActive) {
         setSlot("afk", renderAfkBadge(ctx, state.afkScope), ctx);
         reg.badgeShown = true;
@@ -1399,6 +1673,7 @@ export function registerAfkState(pi: ExtensionAPI): void {
       if (!wasActive) {
         const after = getAfkState(ctx);
         reg.lastEmittedKey = stateSignature(after);
+        syncAskUserActiveTool(pi, after.afkActive);
         if (after.afkActive) {
           setSlot("afk", renderAfkBadge(ctx, after.afkScope), ctx);
           reg.badgeShown = true;
@@ -1423,6 +1698,7 @@ export function registerAfkState(pi: ExtensionAPI): void {
     // Always unregister and tear down watcher (including on reload) so old module instances
     // never retain stale ctx/pi references or leak FSWatchers.
     registeredSessions.delete(reg);
+    afkDisabledAskUserPis.delete(pi);
     reg.ctx = null;
     reg.isAgentRunning = false;
     if (registeredSessions.size === 0) {
@@ -1454,7 +1730,7 @@ export function registerAfkState(pi: ExtensionAPI): void {
           const key = resolveBridgeSessionKey(reg.ctx);
           const existing = getExistingAfkMap()?.get(key);
           if (existing?.local && existing.local.activatedAt <= eventAt) {
-            existing.local = undefined;
+            clearLocalAfkEntry(existing);
             pruneSessionEntryIfEmpty(key);
           }
         }
@@ -1465,7 +1741,7 @@ export function registerAfkState(pi: ExtensionAPI): void {
         const key = resolveBridgeSessionKey(reg.ctx);
         const existing = getExistingAfkMap()?.get(key);
         if (existing?.local) {
-          existing.local = undefined;
+          clearLocalAfkEntry(existing);
           pruneSessionEntryIfEmpty(key);
         }
         syncRegisteredSessionsWithGlobal();

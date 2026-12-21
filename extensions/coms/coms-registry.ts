@@ -12,6 +12,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { getSetting } from "../orchestrator/project-settings.js";
 import { createLogger } from "../shared/logger.js";
+import type { PeerPoolCapacityBreakdown } from "../shared/remote-machines.js";
 import { resolveWsHubConnection } from "../shared/ws-hub-client.js";
 import {
 	WS_HUB_ENDPOINT_PREFIX,
@@ -211,6 +212,7 @@ export interface WsHubComsSnapshot {
 	activeSupervisedPeers: number;
 	activeLocalSupervisedPeers?: number;
 	activePeersByMachine?: Record<string, number>;
+	poolCapacity?: PeerPoolCapacityBreakdown;
 	spawnSlots: SpawnSlotReservation[];
 	spawnWaiters: number;
 	waitingForSlot: boolean;
@@ -354,11 +356,16 @@ export async function fetchWsHubComsSnapshot(opts?: WsHubComsConnectionOpts & { 
 		res.body.activePeersByMachine && typeof res.body.activePeersByMachine === "object" && !Array.isArray(res.body.activePeersByMachine)
 			? (res.body.activePeersByMachine as Record<string, number>)
 			: undefined;
+	const poolCapacity =
+		res.body.poolCapacity && typeof res.body.poolCapacity === "object" && !Array.isArray(res.body.poolCapacity)
+			? (res.body.poolCapacity as PeerPoolCapacityBreakdown)
+			: undefined;
 	return {
 		peers,
 		activeSupervisedPeers,
 		...(activeLocalSupervisedPeers !== undefined ? { activeLocalSupervisedPeers } : {}),
 		...(activePeersByMachine ? { activePeersByMachine } : {}),
+		...(poolCapacity ? { poolCapacity } : {}),
 		spawnSlots,
 		spawnWaiters,
 		waitingForSlot: typeof res.body.waitingForSlot === "boolean" ? res.body.waitingForSlot : spawnWaiters > 0,
@@ -381,6 +388,8 @@ export async function reserveWsHubSpawnSlot(
 		name?: string;
 		project?: string;
 		machine?: string;
+		autoPlace?: boolean;
+		excludeMachines?: string[];
 		maxConcurrentPeers?: number;
 		token?: string;
 		ownerPid?: number;
@@ -388,8 +397,25 @@ export async function reserveWsHubSpawnSlot(
 	},
 	opts?: WsHubComsConnectionOpts,
 ): Promise<
-	| { ok: true; allowed: true; machine?: string; slot: SpawnSlotReservation; activeCount: number; maxPeers: number }
-	| { ok: false; allowed: false; machine?: string; activeCount: number; maxPeers: number; message: string }
+	| {
+			ok: true;
+			allowed: true;
+			machine?: string;
+			spilledOver?: boolean;
+			slot: SpawnSlotReservation | null;
+			activeCount: number;
+			maxPeers: number;
+			poolCapacity?: PeerPoolCapacityBreakdown;
+	  }
+	| {
+			ok: false;
+			allowed: false;
+			machine?: string;
+			activeCount: number;
+			maxPeers: number;
+			poolCapacity?: PeerPoolCapacityBreakdown;
+			message: string;
+	  }
 	| null
 > {
 	const res = await wsHubHttpJson<any>("POST", "/api/coms/slots/reserve", params, opts);

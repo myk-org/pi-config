@@ -57,14 +57,13 @@ import { existsSync, promises as fsPromises } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { REMOTE_MACHINES_DISABLED_HINT, clearSettingsCache, ensurePiWsHubToken, getSetting, isRemoteMachinesEnabled, resolveEffectiveOutsideCwdAccess } from "../orchestrator/project-settings.js";
+import { REMOTE_MACHINES_DISABLED_HINT, clearSettingsCache, ensurePiWsHubToken, getCachedSettingsLayers, getSetting, isRemoteMachinesEnabled, resolveEffectiveOutsideCwdAccess } from "../orchestrator/project-settings.js";
 import { authorizeInteractiveTuiSettingsMutation, buildSettingsRpcSessionBinding, mintSettingsRpcAuth, mutateSetting } from "../orchestrator/settings-authority.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
 import {
-    buildOrderedSpawnCandidates,
     buildRemoteMachineImageStatusView,
     computePeerPoolCapacity,
-    formatPoolCapacityBreakdown,
+    findRemoteMachineForTeardown,
     hasEligiblePoolCapacity,
     mintRemoteMachineToken,
     normalizePeerPlacementPreference,
@@ -75,11 +74,11 @@ import {
     resolveHubProbeUrlForRemote,
     updateRemoteMachineImageStatus,
     validateRemoteMachineAlias,
-    type PeerPlacementPreference,
     type PeerPoolCapacityBreakdown,
     type ProvisionRemoteHubConfigResult,
     type RemoteMachineProbeResult,
     type RemoteMachineRecord,
+    type RemoteMachineTeardownTarget,
     type SyncRemotePodmanImageResult,
     type SyncRemoteRexResult,
 } from "../shared/remote-machines.js";
@@ -242,7 +241,7 @@ export async function inspectRexPeersForMachine(
 
 export interface RunRemotePeerKillDeps {
     entry: KillPlanEntry;
-    machineRec: RemoteMachineRecord | undefined;
+    machineRec: RemoteMachineTeardownTarget | undefined;
     liveRow?: Pick<RegistryRow, "comsSessionId"> | null;
     activeHub?: {
         isConnected: () => boolean;
@@ -1513,15 +1512,6 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         return 5;
     };
 
-    const readPlacementPreference = (cwd?: string): PeerPlacementPreference => {
-        try {
-            return normalizePeerPlacementPreference(
-                readSettingFn(cwd || liveCtx?.cwd || process.cwd(), "coms_peer_placement_preference"),
-            );
-        } catch { /* default "local" */ }
-        return "local";
-    };
-
     const readRemoteMachinesEnabled = (cwd?: string): boolean => {
         try {
             return readSettingFn(cwd || liveCtx?.cwd || process.cwd(), "remote_machines_enabled") === true;
@@ -1529,91 +1519,32 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         return false;
     };
 
-    const deriveActiveCountsByMachine = (
-        supervisionRecords: readonly SupervisionRecord[],
-        liveRows: readonly RegistryRow[],
-        spawnSlots: readonly SpawnSlotReservation[],
-        hubActiveByMachine?: Readonly<Record<string, number>> | null,
-    ): { localActive: number; remoteActiveByAlias: Map<string, number> } => {
-        if (hubActiveByMachine && typeof hubActiveByMachine === "object") {
-            const localActive =
-                typeof hubActiveByMachine.local === "number" && Number.isFinite(hubActiveByMachine.local)
-                    ? Math.max(0, Math.floor(hubActiveByMachine.local))
-                    : 0;
-            const remoteActiveByAlias = new Map<string, number>();
-            for (const [alias, count] of Object.entries(hubActiveByMachine)) {
-                if (alias === "local") continue;
-                if (typeof count === "number" && Number.isFinite(count) && count > 0) {
-                    remoteActiveByAlias.set(alias, Math.floor(count));
-                }
-            }
-            return { localActive, remoteActiveByAlias };
-        }
-        const activeSupervised = listActiveSupervisedPeers(supervisionRecords, liveRows);
-        const byMachine = new Map<string, Set<string>>();
-        const addKey = (machine: string, key: string) => {
-            let set = byMachine.get(machine);
-            if (!set) {
-                set = new Set<string>();
-                byMachine.set(machine, set);
-            }
-            set.add(key);
-        };
-        const activeKeySet = new Set<string>();
-        for (const p of activeSupervised) {
-            const key = `${p.project}::${p.name}`;
-            activeKeySet.add(key);
-            const m = p.remote === true && p.machine && p.machine.trim() ? p.machine.trim() : "local";
-            addKey(m, key);
-        }
-        for (const row of liveRows) {
-            if (row.remote === true && row.machine && row.machine.trim()) {
-                const key = `${row.project}::${row.name}`;
-                activeKeySet.add(key);
-                addKey(row.machine.trim(), key);
-            }
-        }
-        for (const slot of spawnSlots) {
-            const key = `${slot.project}::${slot.name}`;
-            if (activeKeySet.has(key)) continue;
-            const m = slot.machine && slot.machine.trim() && slot.machine.trim().toLowerCase() !== "local"
-                ? slot.machine.trim()
-                : "local";
-            addKey(m, key);
-        }
-        const localActive = byMachine.get("local")?.size ?? 0;
-        const remoteActiveByAlias = new Map<string, number>();
-        for (const [alias, set] of byMachine) {
-            if (alias !== "local") remoteActiveByAlias.set(alias, set.size);
-        }
-        return { localActive, remoteActiveByAlias };
-    };
+    let cachedPoolCapacity: PeerPoolCapacityBreakdown | null = null;
 
-    const computePoolCapacitySnapshot = (
+    const getHubOrFallbackPoolCapacity = (
         cwdOverride?: string,
-        snap?: {
-            rows: RegistryRow[];
-            supervisionRecords: SupervisionRecord[];
-            spawnSlots: SpawnSlotReservation[];
-            activePeersByMachine?: Record<string, number>;
-        } | null,
+        hubCap?: PeerPoolCapacityBreakdown | null,
     ): { capacity: PeerPoolCapacityBreakdown; remoteEnabled: boolean } => {
         const cwd = cwdOverride || waitlistCwd || liveCtx?.cwd || process.cwd();
-        const localMax = readMaxConcurrentPeers(cwd);
         const remoteEnabled = readRemoteMachinesEnabled(cwd);
+        const effective = hubCap ?? cachedPoolCapacity;
+        if (effective) {
+            return { capacity: effective, remoteEnabled };
+        }
+        const localMax = readMaxConcurrentPeers(cwd);
         const machines = readConfiguredRemoteMachines(cwd);
-        const placementPreference = readPlacementPreference(cwd);
-        const { localActive, remoteActiveByAlias } = snap
-            ? deriveActiveCountsByMachine(snap.supervisionRecords, snap.rows, snap.spawnSlots, snap.activePeersByMachine)
-            : deriveActiveCountsByMachine(cachedSupervisionRecords, cachedHubRows, cachedSpawnSlots, null);
+        let placementPreference: "local" | "remote" = "local";
+        try {
+            placementPreference = normalizePeerPlacementPreference(readSettingFn(cwd, "coms_peer_placement_preference"));
+        } catch { /* default "local" */ }
+        const activeLocal = listActiveSupervisedPeers(cachedSupervisionRecords, cachedHubRows).filter((p) => p.remote !== true).length;
         return {
             remoteEnabled,
             capacity: computePeerPoolCapacity({
-                localActive,
+                localActive: activeLocal,
                 localMax,
                 remoteMachinesEnabled: remoteEnabled,
                 machines,
-                remoteActiveByAlias,
                 placementPreference,
             }),
         };
@@ -1622,11 +1553,35 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     let waitlistCwd: string | undefined;
     const checkPeerSlotCapacity = async () => {
         const snap = await fetchHubSnapshot();
-        const { capacity, remoteEnabled } = computePoolCapacitySnapshot(waitlistCwd, snap);
+        const { capacity, remoteEnabled } = getHubOrFallbackPoolCapacity(waitlistCwd, snap?.poolCapacity ?? null);
+        const checkTarget = (machine?: string) => {
+            const trimmed = (machine ?? "").trim();
+            if (!trimmed) {
+                return {
+                    available: hasEligiblePoolCapacity(capacity, remoteEnabled),
+                    activeCount: capacity.total.active,
+                    maxPeers: capacity.total.max,
+                };
+            }
+            if (trimmed.toLowerCase() === "local") {
+                return {
+                    available: capacity.local.max === 0 || capacity.local.active < capacity.local.max,
+                    activeCount: capacity.local.active,
+                    maxPeers: capacity.local.max,
+                };
+            }
+            const target = capacity.machines.find((m) => m.alias === trimmed);
+            return {
+                available: remoteEnabled && Boolean(target?.enabled) && (target?.active ?? 0) < (target?.max ?? 0),
+                activeCount: target?.active ?? 0,
+                maxPeers: target?.max ?? 0,
+            };
+        };
         return {
             available: hasEligiblePoolCapacity(capacity, remoteEnabled),
             activeCount: capacity.total.active,
             maxPeers: capacity.total.max,
+            checkTarget,
         };
     };
 
@@ -2508,6 +2463,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 revivingPeers.delete(key);
             }
         };
+        const reviveMachine =
+            row.remote === true && typeof row.machine === "string" && row.machine.trim()
+                ? row.machine.trim()
+                : "local";
         const res = await spawnSupervisedPeer({
             cname: row.name,
             purpose: row.purpose,
@@ -2516,6 +2475,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             session: row.piSessionId ?? undefined,
             provider: reviveProvider,
             model: reviveModel,
+            machine: reviveMachine,
             wakeOnJoin: false,
             onSpawnFailure: releaseOwnClaim,
         });
@@ -2666,19 +2626,15 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             }
             const persistedImgStatuses = readRemoteMachineImageStatuses();
             const baseImage = String(getSetting(cwd, "coms_peer_sandbox_base_image") || "").trim() || undefined;
-            const localTargetTag = configured.some((m) => m.backend === "podman")
+            const localTargetTag = configured.length > 0
                 ? (tryResolveTargetPeerImageSync({ ...(baseImage ? { baseImage } : {}), minVersion: MIN_PI_VERSION })?.tag ?? null)
                 : null;
             return configured.map((m) => ({
                 ...redactRemoteMachine(m, { remoteCaller: false }),
                 activePeers: counts.get(m.alias) ?? 0,
-                ...(m.backend === "podman"
-                    ? {
-                        imageStatus: buildRemoteMachineImageStatusView(m.alias, localTargetTag, persistedImgStatuses, {
-                            remoteCaller: false,
-                        }),
-                    }
-                    : {}),
+                imageStatus: buildRemoteMachineImageStatusView(m.alias, localTargetTag, persistedImgStatuses, {
+                    remoteCaller: false,
+                }),
             }));
         };
 
@@ -2735,8 +2691,18 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         };
 
         const getPoolCapacity = async (): Promise<PeerPoolCapacityBreakdown> => {
+            const hub = getHub();
+            if (hub) {
+                try {
+                    const cap = await hub.rpc<PeerPoolCapacityBreakdown>("coms", "capacity", {});
+                    if (cap && cap.local && cap.remote && cap.total) {
+                        cachedPoolCapacity = cap;
+                        return cap;
+                    }
+                } catch { /* fall through to hub snapshot */ }
+            }
             const snap = await fetchHubSnapshot();
-            return computePoolCapacitySnapshot(cwd, snap).capacity;
+            return getHubOrFallbackPoolCapacity(cwd, snap?.poolCapacity ?? null).capacity;
         };
 
         if (!hasInteractiveTui(ctx) || isBrowserDispatch(ctx)) {
@@ -3020,33 +2986,31 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     };
                 }
                 const baseImage = String(getSetting(cwd, "coms_peer_sandbox_base_image") || "").trim() || undefined;
-                let podmanImage: string | undefined;
-                if (machine.backend === "podman") {
-                    try {
-                        const targetImg = await resolveTargetPeerImageAsync({
-                            ...(baseImage ? { baseImage } : {}),
-                            minVersion: MIN_PI_VERSION,
-                        });
-                        podmanImage = targetImg.tag;
-                    } catch (err: unknown) {
-                        const detail = err instanceof Error ? err.message : String(err);
-                        return {
-                            ok: false,
-                            alias,
-                            backend: machine.backend,
-                            rexOk: false,
-                            backendOk: false,
-                            reverseHubOk: false,
-                            hubProbeUrl,
-                            versions: {},
-                            errors: [`Failed to resolve content-hashed Podman peer image for Rex probe on "${alias}": ${detail}`],
-                            latencyMs: 0,
-                        };
-                    }
+                let podmanImage: string;
+                try {
+                    const targetImg = await resolveTargetPeerImageAsync({
+                        ...(baseImage ? { baseImage } : {}),
+                        minVersion: MIN_PI_VERSION,
+                    });
+                    podmanImage = targetImg.tag;
+                } catch (err: unknown) {
+                    const detail = err instanceof Error ? err.message : String(err);
+                    return {
+                        ok: false,
+                        alias,
+                        backend: "podman",
+                        rexOk: false,
+                        backendOk: false,
+                        reverseHubOk: false,
+                        hubProbeUrl,
+                        versions: {},
+                        errors: [`Failed to resolve content-hashed Podman peer image for Rex probe on "${alias}": ${detail}`],
+                        latencyMs: 0,
+                    };
                 }
                 return await probeRemoteMachineViaRex(machine, hubProbeUrl, {
                     minPiVersion: MIN_PI_VERSION,
-                    ...(podmanImage ? { podmanImage } : {}),
+                    podmanImage,
                     logger: log,
                 });
             },
@@ -3518,6 +3482,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         activeSupervisedPeers: number;
         activeLocalSupervisedPeers?: number;
         activePeersByMachine?: Record<string, number>;
+        poolCapacity?: PeerPoolCapacityBreakdown;
     } | null> => {
         const scopedProject = project && project !== "*" ? project : undefined;
         let rawSnap: {
@@ -3530,6 +3495,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             activeSupervisedPeers?: number;
             activeLocalSupervisedPeers?: number;
             activePeersByMachine?: Record<string, number>;
+            poolCapacity?: PeerPoolCapacityBreakdown;
         } | null = null;
         const activeHub = runtime.getWsHubClient();
         if (activeHub?.isConnected()) {
@@ -3557,6 +3523,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 cachedSupervisionRecords = [];
                 cachedSpawnSlots = [];
                 cachedSpawnWaiters = [];
+                cachedPoolCapacity = null;
             }
             return null;
         }
@@ -3576,11 +3543,16 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             rawSnap.activePeersByMachine && typeof rawSnap.activePeersByMachine === "object" && !Array.isArray(rawSnap.activePeersByMachine)
                 ? rawSnap.activePeersByMachine
                 : undefined;
+        const poolCapacity =
+            rawSnap.poolCapacity && typeof rawSnap.poolCapacity === "object" && !Array.isArray(rawSnap.poolCapacity)
+                ? rawSnap.poolCapacity
+                : undefined;
         if (!scopedProject) {
             cachedHubRows = rows;
             cachedSupervisionRecords = supervisionRecords;
             cachedSpawnSlots = spawnSlots;
             cachedSpawnWaiters = waiters;
+            if (poolCapacity) cachedPoolCapacity = poolCapacity;
         } else if (supervisionRecords.length > 0 || cachedSupervisionRecords.length === 0) {
             // Merge scoped supervision records so project-filtered fetches keep supervision metadata fresh.
             const merged = new Map<string, SupervisionRecord>(
@@ -3601,6 +3573,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             activeSupervisedPeers,
             ...(activeLocalSupervisedPeers !== undefined ? { activeLocalSupervisedPeers } : {}),
             ...(activePeersByMachine ? { activePeersByMachine } : {}),
+            ...(poolCapacity ? { poolCapacity } : {}),
         };
     };
 
@@ -3613,15 +3586,34 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         name: string;
         project: string;
         machine?: string;
-        maxConcurrentPeers: number;
+        autoPlace?: boolean;
+        excludeMachines?: string[];
+        maxConcurrentPeers?: number;
         ownerPid: number;
     }) => {
         const activeHub = runtime.getWsHubClient();
         if (activeHub?.isConnected()) {
             try {
                 return await activeHub.rpc<
-                    | { ok: true; allowed: true; machine?: string; slot: SpawnSlotReservation; activeCount: number; maxPeers: number }
-                    | { ok: false; allowed: false; machine?: string; activeCount: number; maxPeers: number; message: string }
+                    | {
+                          ok: true;
+                          allowed: true;
+                          machine?: string;
+                          spilledOver?: boolean;
+                          slot: SpawnSlotReservation | null;
+                          activeCount: number;
+                          maxPeers: number;
+                          poolCapacity?: PeerPoolCapacityBreakdown;
+                      }
+                    | {
+                          ok: false;
+                          allowed: false;
+                          machine?: string;
+                          activeCount: number;
+                          maxPeers: number;
+                          poolCapacity?: PeerPoolCapacityBreakdown;
+                          message: string;
+                      }
                 >("coms", "slot.reserve", params, { timeoutMs: 3_000 });
             } catch { /* fall through to HTTP */ }
         }
@@ -3710,9 +3702,8 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         const remoteEnabled = readRemoteMachinesEnabled(resolvedCwd);
         const configuredMachines = readConfiguredRemoteMachines(resolvedCwd);
         const maxConcurrentPeers = readMaxConcurrentPeers(resolvedCwd);
-        const placementPreference = readPlacementPreference(resolvedCwd);
 
-        const tagWaitlistIfRequested = (baseMessage: string): string => {
+        const tagWaitlistIfRequested = (baseMessage: string, targetMachine?: string): string => {
             if (!params.tagWaitlistOnCap) return baseMessage;
             waitlistCwd = resolvedCwd;
             const requestedModel = params.provider && params.model
@@ -3723,6 +3714,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 project: resolvedProject,
                 cwd: resolvedCwd,
                 model: requestedModel,
+                ...(targetMachine ? { machine: targetMachine } : {}),
                 sessionId: params.waitlistSessionId ?? resolveWaiterSessionId(),
             });
             return tagged ? `${baseMessage} ${PEER_SLOT_WAITLIST_ERROR_SUFFIX}` : baseMessage;
@@ -3732,6 +3724,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             machine: RemoteMachineRecord,
             slotToken: string | null,
             liveRowsOverride?: RegistryRow[] | null,
+            launchOpts?: { deferFailureCallback?: boolean },
         ): Promise<{ ok: true; pid: number | null; machine: string; message: string } | { ok: false; pid: null; message: string }> => {
             const releaseRemoteSlot = () => {
                 if (!slotToken) return;
@@ -3773,14 +3766,14 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 });
             } catch (err: unknown) {
                 releaseRemoteSlot();
-                params.onSpawnFailure?.();
+                if (!launchOpts?.deferFailureCallback) params.onSpawnFailure?.();
                 const error = err instanceof Error ? err.message : String(err);
                 log.error("coms_remote_peer_spawn_error", { cname: trimmedName || null, machine: machine.alias, error });
                 return { ok: false, pid: null, message: `coms peer spawn (${machine.alias}): ${error}` };
             }
             if (!remoteRes.ok) {
                 releaseRemoteSlot();
-                params.onSpawnFailure?.();
+                if (!launchOpts?.deferFailureCallback) params.onSpawnFailure?.();
                 return remoteRes;
             }
             peerSlotWaitlist.markSpawnSucceeded(trimmedName, resolvedProject);
@@ -3817,7 +3810,20 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 maxConcurrentPeers: targetMachine.maxPeers,
                 ownerPid: process.pid,
             });
-            if (slotRes && !slotRes.allowed) {
+            if (!slotRes) {
+                log.warn("coms_spawn_slot_hub_unavailable", {
+                    cname: trimmedName || null,
+                    project: resolvedProject,
+                    machine: targetMachine.alias,
+                });
+                params.onSpawnFailure?.();
+                return {
+                    ok: false,
+                    pid: null,
+                    message: `Cannot spawn peer "${trimmedName || "peer"}": pi-ws-server is unreachable (run /pi-ws start) — cannot verify remote machine "${targetMachine.alias}" maxPeers cap.`,
+                };
+            }
+            if (!slotRes.allowed) {
                 log.warn("coms_peer_spawn_limit_reached", {
                     cname: trimmedName || null,
                     project: resolvedProject,
@@ -3827,9 +3833,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     waitlistTagged: Boolean(params.tagWaitlistOnCap),
                 });
                 params.onSpawnFailure?.();
-                return { ok: false, pid: null, message: tagWaitlistIfRequested(slotRes.message) };
+                return { ok: false, pid: null, message: tagWaitlistIfRequested(slotRes.message, targetMachine.alias) };
             }
-            return await launchRemoteOnMachine(targetMachine, slotRes?.allowed ? slotRes.slot.token : null);
+            if (slotRes.poolCapacity) cachedPoolCapacity = slotRes.poolCapacity;
+            return await launchRemoteOnMachine(targetMachine, slotRes.slot?.token ?? null);
         }
 
         const here = path.dirname(fileURLToPath(import.meta.url));
@@ -3849,126 +3856,99 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
 
         const enabledRemotes = !isExplicitLocal && remoteEnabled ? configuredMachines.filter((m) => m.enabled) : [];
 
-        // 2. Mechanical placement & bidirectional spillover when `machine` is omitted and enabled remotes exist (#1970).
+        // 2. Authoritative hub-side mechanical placement & bidirectional spillover when `machine` is omitted
+        // and enabled remote machines exist (#1970 — single source of truth on `pi-ws-server`).
         if (enabledRemotes.length > 0) {
-            const snap = await fetchHubSnapshot();
-            const { localActive: snapLocalActive, remoteActiveByAlias } = snap
-                ? deriveActiveCountsByMachine(snap.supervisionRecords, snap.rows, snap.spawnSlots, snap.activePeersByMachine)
-                : deriveActiveCountsByMachine(cachedSupervisionRecords, cachedHubRows, cachedSpawnSlots, null);
-            const candidates = buildOrderedSpawnCandidates({
-                localMax: maxConcurrentPeers,
-                remoteMachinesEnabled: true,
-                machines: configuredMachines,
-                remoteActiveByAlias,
-                placementPreference,
-            });
-            const observedActive = new Map<string, number>([["local", snapLocalActive]]);
-            for (const [alias, cnt] of remoteActiveByAlias) observedActive.set(alias, cnt);
-
+            const excludeMachines: string[] = [];
+            let lastRemoteLaunchError: string | null = null;
             let selectedLocal = false;
-            for (const candidate of candidates) {
-                if (candidate.target === "local") {
-                    if (candidate.maxPeers === 0) {
-                        log.info("coms_peer_placement_selected", {
-                            cname: trimmedName || null,
-                            target: "local",
-                            preference: placementPreference,
-                            spilledOver: placementPreference === "remote",
-                        });
-                        selectedLocal = true;
-                        break;
-                    }
-                    const slotRes = await reserveSpawnSlotOnHub({
-                        name: trimmedName,
-                        project: resolvedProject,
-                        machine: "local",
-                        maxConcurrentPeers: candidate.maxPeers,
-                        ownerPid: process.pid,
-                    });
-                    if (!slotRes) {
-                        log.warn("coms_spawn_slot_hub_unavailable", { cname: trimmedName || null, project: resolvedProject });
-                        return {
-                            ok: false,
-                            pid: null,
-                            message: `Cannot spawn peer "${trimmedName || "peer"}": pi-ws-server is unreachable (run /pi-ws start) — cannot verify coms_max_concurrent_peers cap.`,
-                        };
-                    }
-                    if (slotRes.allowed) {
-                        reservedSlotToken = slotRes.slot.token;
-                        log.info("coms_peer_placement_selected", {
-                            cname: trimmedName || null,
-                            target: "local",
-                            preference: placementPreference,
-                            spilledOver: placementPreference === "remote",
-                        });
-                        selectedLocal = true;
-                        break;
-                    }
-                    observedActive.set("local", slotRes.activeCount);
-                    continue;
-                }
+            const maxAttempts = enabledRemotes.length + 2;
 
-                // Remote candidate
+            for (let attempt = 0; attempt < maxAttempts; attempt++) {
                 const slotRes = await reserveSpawnSlotOnHub({
                     name: trimmedName,
                     project: resolvedProject,
-                    machine: candidate.machine,
-                    maxConcurrentPeers: candidate.maxPeers,
+                    autoPlace: true,
+                    ...(excludeMachines.length > 0 ? { excludeMachines } : {}),
                     ownerPid: process.pid,
                 });
                 if (!slotRes) {
-                    log.warn("coms_spawn_slot_hub_unavailable", {
-                        cname: trimmedName || null,
-                        project: resolvedProject,
-                        machine: candidate.machine,
-                    });
+                    log.warn("coms_spawn_slot_hub_unavailable", { cname: trimmedName || null, project: resolvedProject });
+                    params.onSpawnFailure?.();
                     return {
                         ok: false,
                         pid: null,
                         message: `Cannot spawn peer "${trimmedName || "peer"}": pi-ws-server is unreachable (run /pi-ws start) — cannot verify peer pool capacity.`,
                     };
                 }
-                if (slotRes.allowed) {
+                if (slotRes.poolCapacity) cachedPoolCapacity = slotRes.poolCapacity;
+                if (!slotRes.allowed) {
+                    params.onSpawnFailure?.();
+                    if (lastRemoteLaunchError && excludeMachines.length === enabledRemotes.length && slotRes.poolCapacity && (slotRes.poolCapacity.local.max === 0 || slotRes.poolCapacity.local.active < slotRes.poolCapacity.local.max)) {
+                        return { ok: false, pid: null, message: lastRemoteLaunchError };
+                    }
+                    const fullMsg = lastRemoteLaunchError
+                        ? `${slotRes.message} (remote launch error: ${lastRemoteLaunchError})`
+                        : slotRes.message;
+                    log.warn("coms_peer_spawn_limit_reached", {
+                        cname: trimmedName || null,
+                        project: resolvedProject,
+                        activeCount: slotRes.activeCount,
+                        maxPeers: slotRes.maxPeers,
+                        waitlistTagged: Boolean(params.tagWaitlistOnCap),
+                    });
+                    return { ok: false, pid: null, message: tagWaitlistIfRequested(fullMsg) };
+                }
+
+                const chosenMachine = (slotRes.machine ?? "local").trim() || "local";
+                if (chosenMachine === "local") {
+                    reservedSlotToken = slotRes.slot?.token ?? null;
                     log.info("coms_peer_placement_selected", {
                         cname: trimmedName || null,
-                        target: "remote",
-                        machine: candidate.machine,
-                        preference: placementPreference,
-                        spilledOver: placementPreference === "local",
+                        target: "local",
+                        spilledOver: slotRes.spilledOver === true,
                     });
-                    return await launchRemoteOnMachine(candidate.remoteMachine, slotRes.slot.token, snap?.rows ?? null);
+                    selectedLocal = true;
+                    break;
                 }
-                observedActive.set(candidate.machine, slotRes.activeCount);
+
+                const targetMachine = configuredMachines.find((m) => m.alias === chosenMachine);
+                if (!targetMachine) {
+                    if (slotRes.slot?.token) void releaseSpawnSlotOnHub({ token: slotRes.slot.token });
+                    excludeMachines.push(chosenMachine);
+                    continue;
+                }
+                log.info("coms_peer_placement_selected", {
+                    cname: trimmedName || null,
+                    target: "remote",
+                    machine: targetMachine.alias,
+                    spilledOver: slotRes.spilledOver === true,
+                });
+                const remoteRes = await launchRemoteOnMachine(
+                    targetMachine,
+                    slotRes.slot?.token ?? null,
+                    null,
+                    { deferFailureCallback: true },
+                );
+                if (remoteRes.ok) {
+                    return remoteRes;
+                }
+                lastRemoteLaunchError = remoteRes.message;
+                excludeMachines.push(targetMachine.alias);
+                log.warn("coms_peer_placement_remote_fallback", {
+                    cname: trimmedName || null,
+                    machine: targetMachine.alias,
+                    error: remoteRes.message,
+                });
             }
 
             if (!selectedLocal) {
-                const observedRemote = new Map<string, number>();
-                for (const [alias, cnt] of observedActive) {
-                    if (alias !== "local") observedRemote.set(alias, cnt);
-                }
-                const fullCap = computePeerPoolCapacity({
-                    localActive: observedActive.get("local") ?? snapLocalActive,
-                    localMax: maxConcurrentPeers,
-                    remoteMachinesEnabled: true,
-                    machines: configuredMachines,
-                    remoteActiveByAlias: observedRemote,
-                    placementPreference,
-                });
-                const breakdown = formatPoolCapacityBreakdown(fullCap, true);
-                const fullMsg = `Cannot spawn peer "${trimmedName || "peer"}": concurrent supervised peer limit reached (${breakdown}). Stop a peer with coms_peer_kill or raise coms_max_concurrent_peers / remote maxPeers.`;
-                log.warn("coms_peer_spawn_limit_reached", {
-                    cname: trimmedName || null,
-                    project: resolvedProject,
-                    localActive: fullCap.local.active,
-                    localMax: fullCap.local.max,
-                    remoteActive: fullCap.remote.active,
-                    remoteMax: fullCap.remote.max,
-                    totalActive: fullCap.total.active,
-                    totalMax: fullCap.total.max,
-                    placementPreference,
-                    waitlistTagged: Boolean(params.tagWaitlistOnCap),
-                });
-                return { ok: false, pid: null, message: tagWaitlistIfRequested(fullMsg) };
+                params.onSpawnFailure?.();
+                return {
+                    ok: false,
+                    pid: null,
+                    message: lastRemoteLaunchError ?? `Cannot spawn peer "${trimmedName || "peer"}": no eligible peer pool target available.`,
+                };
             }
         } else if (maxConcurrentPeers > 0) {
             // 3. Local-only path (explicit `machine: "local"`, or no enabled remote machines).
@@ -3990,6 +3970,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     message: `Cannot spawn peer "${trimmedName || "peer"}": pi-ws-server is unreachable (run /pi-ws start) — cannot verify coms_max_concurrent_peers cap.`,
                 };
             }
+            if (slotRes.poolCapacity) cachedPoolCapacity = slotRes.poolCapacity;
             if (!slotRes.allowed) {
                 log.warn("coms_peer_spawn_limit_reached", {
                     cname: trimmedName || null,
@@ -3999,9 +3980,13 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     maxPeers: slotRes.maxPeers,
                     waitlistTagged: Boolean(params.tagWaitlistOnCap),
                 });
-                return { ok: false, pid: null, message: tagWaitlistIfRequested(slotRes.message) };
+                return {
+                    ok: false,
+                    pid: null,
+                    message: tagWaitlistIfRequested(slotRes.message, isExplicitLocal ? "local" : undefined),
+                };
             }
-            reservedSlotToken = slotRes.slot.token;
+            reservedSlotToken = slotRes.slot?.token ?? null;
         }
 
         // Global `coms_peer_sandbox` setting is the sole authority for peer sandboxing.
@@ -4130,11 +4115,17 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 clearPendingSpawn();
                 params.onSpawnFailure?.();
                 void (async () => {
-                    if (clearedWaitEntry && !(await checkPeerSlotCapacity()).available) {
-                        peerSlotWaitlist.tagWaiting(clearedWaitEntry);
-                    } else {
-                        peerSlotWaitlist.scheduleCheck("child_error");
+                    if (clearedWaitEntry) {
+                        const cap = await checkPeerSlotCapacity();
+                        const stillUnavailable = cap.checkTarget
+                            ? !cap.checkTarget(clearedWaitEntry.machine).available
+                            : !cap.available;
+                        if (stillUnavailable) {
+                            peerSlotWaitlist.tagWaiting(clearedWaitEntry);
+                            return;
+                        }
                     }
+                    peerSlotWaitlist.scheduleCheck("child_error");
                 })();
                 log.error("coms_peer_spawn_async_error", { cname: params.cname, error: error instanceof Error ? error.message : String(error) });
             });
@@ -4206,7 +4197,9 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         const killed: string[] = [];
         const killedEntries: KillPlanEntry[] = [];
         const remoteKillPromises: Promise<void>[] = [];
-        const configuredMachines = getSetting(liveCtx?.cwd || process.cwd(), "remote_machines");
+        const killCwd = liveCtx?.cwd || process.cwd();
+        const configuredMachines = getSetting(killCwd, "remote_machines");
+        const rawGlobalMachines = getCachedSettingsLayers(killCwd).global.remote_machines;
         const hubConn = resolveWsHubConnection({
             wsHubUrl: options.wsHubUrl,
             wsHubToken: options.wsHubToken,
@@ -4216,9 +4209,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             if (entry.remote === true && entry.machine) {
                 const liveRow = rows.find((r) => r.name === entry.name && r.project === entry.project);
                 if (liveRow) persistPeerSessionForRevive(liveRow);
-                const machineRec = Array.isArray(configuredMachines)
-                    ? configuredMachines.find((m) => m.alias === entry.machine)
-                    : undefined;
+                const machineRec: RemoteMachineTeardownTarget | undefined =
+                    (Array.isArray(configuredMachines)
+                        ? configuredMachines.find((m) => m.alias === entry.machine)
+                        : undefined) ?? findRemoteMachineForTeardown(rawGlobalMachines, entry.machine);
                 const activeHub = runtime.getWsHubClient();
                 const remoteWork = runRemotePeerKill({
                     entry,

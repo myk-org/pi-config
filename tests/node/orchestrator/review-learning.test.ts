@@ -35,9 +35,11 @@ import {
   markReviewDistilled,
   prNumberFromCommand,
   prTargetFromCommand,
+  shouldInjectReviewLessonsForAgent,
   type AddressedFinding,
   type DistilledLesson,
 } from "../../../extensions/orchestrator/review-learning.js";
+import { clearAgentsCache } from "../../../extensions/orchestrator/agents.js";
 import { parseRemoteRepo } from "../../../extensions/orchestrator/git-helpers.js";
 import { embedEntry } from "../../../extensions/orchestrator/memory-embeddings.js";
 import { entryHash, loadScores, type ScoredEntry } from "../../../extensions/orchestrator/memory-scoring.js";
@@ -1243,5 +1245,376 @@ describe("parseRemoteRepo (#1282)", () => {
       owner: "owner",
       repo: "my.repo",
     });
+  });
+});
+
+describe("Surface 3 subagent <review-lessons> agent eligibility (#1969)", () => {
+  function writeProjectAgent(cwd: string, name: string, toolsLine?: string): void {
+    const dir = path.join(cwd, ".pi", "agents");
+    fs.mkdirSync(dir, { recursive: true });
+    const frontmatter = [
+      "---",
+      `name: ${name}`,
+      `description: Test agent ${name}`,
+      ...(toolsLine ? [`tools: ${toolsLine}`] : []),
+      "---",
+      `Instructions for ${name}.`,
+    ].join("\n");
+    fs.writeFileSync(path.join(dir, `${name}.md`), frontmatter);
+    clearAgentsCache();
+  }
+
+  function cwdWithAgentsAndApiFindings(): string {
+    const cwd = makeCwd();
+    fs.mkdirSync(path.join(cwd, ".pi", "data"), { recursive: true });
+    fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "AGENTS.md"), "# Agents\n");
+    fs.writeFileSync(path.join(cwd, "src", "api.py"), "def handler(): pass\n");
+
+    const dbPath = path.join(cwd, ".pi", "data", "reviews.db");
+    const db = new DatabaseSync(dbPath);
+    db.exec(SCHEMA);
+    db.prepare(
+      "INSERT INTO reviews (pr_number, owner, repo, commit_sha, created_at) VALUES (20, 'myk-org', 'demo', 'sha-20', '2026-01-01T00:00:00Z')",
+    ).run();
+    const insert = db.prepare(
+      "INSERT INTO comments (review_id, source, path, line, body, priority, status) VALUES (1, 'qodo', ?, 1, ?, 'high', 'addressed')",
+    );
+    insert.run("AGENTS.md", "Keep contributor commands synchronized with package.json");
+    insert.run("src/api.py", "Validate user payload before indexing");
+    db.close();
+    return cwd;
+  }
+
+  it("skips missing or blank agent names", () => {
+    const cwd = makeCwd();
+    for (const agent of [undefined, "", "   "]) {
+      assert.equal(shouldInjectReviewLessonsForAgent(agent, cwd), false);
+    }
+  });
+
+  it("skips explicit non-authoring agents even with project write/edit overrides", () => {
+    const cwd = makeCwd();
+    // Explicit skip list must win even if a project override grants write/edit
+    writeProjectAgent(cwd, "git-expert", "read, write, edit, bash");
+    writeProjectAgent(cwd, "e2e-test-executor", "read, write, edit, bash");
+
+    const skipped = [
+      "git-expert",
+      "GIT-EXPERT",
+      "github-expert",
+      "test-runner",
+      "scout",
+      "planner",
+      "debugger",
+      "docs-fetcher",
+      "security-auditor",
+      "pr-retro",
+      "e2e-test-planner",
+      "e2e-test-executor",
+    ];
+    for (const agent of skipped) {
+      assert.equal(
+        shouldInjectReviewLessonsForAgent(agent, cwd),
+        false,
+        `expected agent ${JSON.stringify(agent)} to be skipped`,
+      );
+    }
+  });
+
+  it("skips issue-reviewer-* prefix agents even with project write/edit overrides", () => {
+    const cwd = makeCwd();
+    writeProjectAgent(cwd, "issue-reviewer-custom", "read, write, edit");
+    for (const agent of [
+      "issue-reviewer-spec",
+      "issue-reviewer-feasibility",
+      "issue-reviewer-scope",
+      "issue-reviewer-custom",
+    ]) {
+      assert.equal(
+        shouldInjectReviewLessonsForAgent(agent, cwd),
+        false,
+        `expected agent ${JSON.stringify(agent)} to be skipped`,
+      );
+    }
+  });
+
+  it("skips custom read-only, tool-less, or unknown agents", () => {
+    const cwd = makeCwd();
+    writeProjectAgent(cwd, "custom-ro-1969", "read, bash");
+    writeProjectAgent(cwd, "custom-notools-1969");
+
+    for (const agent of ["code-reviewer-", "custom-ro-1969", "custom-notools-1969", "unknown-nonexistent-agent-1969"]) {
+      assert.equal(
+        shouldInjectReviewLessonsForAgent(agent, cwd),
+        false,
+        `expected agent ${JSON.stringify(agent)} to be skipped`,
+      );
+    }
+  });
+
+  it("fails closed when agent discovery throws", () => {
+    assert.equal(shouldInjectReviewLessonsForAgent("custom-author-1969", null as unknown as string), false);
+  });
+
+  it("allows code review agents despite read/bash-only tools", () => {
+    const cwd = makeCwd();
+    for (const agent of [
+      "reviewer",
+      "code-reviewer-quality",
+      "code-reviewer-security",
+      "code-reviewer-docs",
+      "code-reviewer-guidelines",
+      "code-reviewer-spec",
+      "code-reviewer-custom",
+    ]) {
+      assert.equal(
+        shouldInjectReviewLessonsForAgent(agent, cwd),
+        true,
+        `expected agent ${JSON.stringify(agent)} to be allowed`,
+      );
+    }
+  });
+
+  it("allows bundled authoring agents declaring write or edit", () => {
+    const cwd = makeCwd();
+    for (const agent of [
+      "ts-expert",
+      "python-expert",
+      "go-expert",
+      "java-expert",
+      "bash-expert",
+      "docker-expert",
+      "kubernetes-expert",
+      "jenkins-expert",
+      "technical-documentation-writer",
+      "api-documenter",
+      "test-automator",
+      "conflict-resolver",
+      "worker",
+    ]) {
+      assert.equal(
+        shouldInjectReviewLessonsForAgent(agent, cwd),
+        true,
+        `expected agent ${JSON.stringify(agent)} to be allowed`,
+      );
+    }
+  });
+
+  it("allows custom project agents declaring write or edit", () => {
+    const cwd = makeCwd();
+    writeProjectAgent(cwd, "custom-writer-1969", "read, write");
+    writeProjectAgent(cwd, "custom-editor-1969", "read, edit, bash");
+    assert.equal(shouldInjectReviewLessonsForAgent("custom-writer-1969", cwd), true);
+    assert.equal(shouldInjectReviewLessonsForAgent("custom-editor-1969", cwd), true);
+  });
+
+  it("ignores project-only custom agents when agentScope is user", () => {
+    const cwd = makeCwd();
+    writeProjectAgent(cwd, "custom-writer-1969", "read, write");
+    assert.equal(shouldInjectReviewLessonsForAgent("custom-writer-1969", cwd, "user"), false);
+  });
+
+  it("skips non-authoring agents in Surface 3 before querying SQLite", () => {
+    const cwd = cwdWithAgentsAndApiFindings();
+    writeProjectAgent(cwd, "custom-ro-1969", "read, bash");
+    let repoInfoCalls = 0;
+    const { pi, handlers } = mockPi();
+    createReviewLearning({
+      repoInfo: () => {
+        repoInfoCalls += 1;
+        return REPO;
+      },
+    }).register(pi as any);
+    const toolCall = handlers.get("tool_call")![0]!;
+
+    const skippedAgents: Array<string | undefined> = [
+      "git-expert",
+      "github-expert",
+      "test-runner",
+      "scout",
+      "planner",
+      "debugger",
+      "docs-fetcher",
+      "security-auditor",
+      "pr-retro",
+      "issue-reviewer-spec",
+      "e2e-test-planner",
+      "e2e-test-executor",
+      "custom-ro-1969",
+      undefined,
+      "   ",
+    ];
+
+    for (const agent of skippedAgents) {
+      const originalTask = "Check AGENTS.md and src/api.py for updates";
+      const input: Record<string, unknown> = { agent, task: originalTask, cwd };
+      toolCall({ toolName: "subagent", input }, { cwd });
+      assert.equal(
+        input.task,
+        originalTask,
+        `expected ${JSON.stringify(agent)} task not to receive <review-lessons>`,
+      );
+    }
+    assert.equal(repoInfoCalls, 0, "skipped agents must short-circuit before SQLite/repo lookup");
+  });
+
+  it("injects <review-lessons> in Surface 3 for authoring agents", () => {
+    const cwd = cwdWithAgentsAndApiFindings();
+    const { pi, handlers } = mockPi();
+    createReviewLearning({ repoInfo: () => REPO }).register(pi as any);
+    const toolCall = handlers.get("tool_call")![0]!;
+
+    for (const agent of ["ts-expert", "python-expert", "technical-documentation-writer", "conflict-resolver", "worker"]) {
+      const input = { agent, task: "Update AGENTS.md and src/api.py", cwd };
+      toolCall({ toolName: "subagent", input }, { cwd });
+      assert.match(input.task, /<review-lessons>/, `expected ${agent} to receive <review-lessons>`);
+      assert.match(input.task, /AGENTS\.md \(1×\)/);
+      assert.match(input.task, /src\/api\.py \(1×\)/);
+    }
+  });
+
+  it("injects <review-lessons> in Surface 3 for code reviewers", () => {
+    const cwd = cwdWithAgentsAndApiFindings();
+    const { pi, handlers } = mockPi();
+    createReviewLearning({ repoInfo: () => REPO }).register(pi as any);
+    const toolCall = handlers.get("tool_call")![0]!;
+
+    for (const agent of ["code-reviewer-quality", "reviewer"]) {
+      const input = { agent, task: "Review AGENTS.md and src/api.py", cwd };
+      toolCall({ toolName: "subagent", input }, { cwd });
+      assert.match(input.task, /<review-lessons>/, `expected ${agent} to receive <review-lessons>`);
+      assert.match(input.task, /AGENTS\.md \(1×\)/);
+      assert.match(input.task, /src\/api\.py \(1×\)/);
+    }
+  });
+
+  it("injects <review-lessons> in Surface 3 for custom authoring agents", () => {
+    const cwd = cwdWithAgentsAndApiFindings();
+    writeProjectAgent(cwd, "custom-author-1969", "read, write, edit");
+    const { pi, handlers } = mockPi();
+    createReviewLearning({ repoInfo: () => REPO }).register(pi as any);
+    const toolCall = handlers.get("tool_call")![0]!;
+
+    const input = { agent: "custom-author-1969", task: "Update AGENTS.md and src/api.py", cwd };
+    toolCall({ toolName: "subagent", input }, { cwd });
+    assert.match(input.task, /<review-lessons>/);
+    assert.match(input.task, /AGENTS\.md \(1×\)/);
+  });
+
+  it("filters mixed tasks[] entries per item in Surface 3", () => {
+    const cwd = cwdWithAgentsAndApiFindings();
+    writeProjectAgent(cwd, "custom-ro-1969", "read, bash");
+    const { pi, handlers } = mockPi();
+    createReviewLearning({ repoInfo: () => REPO }).register(pi as any);
+    const toolCall = handlers.get("tool_call")![0]!;
+
+    const parallelInput = {
+      tasks: [
+        { agent: "ts-expert", task: "Fix src/api.py", cwd },
+        { agent: "git-expert", task: "Commit src/api.py and AGENTS.md", cwd },
+        { agent: "code-reviewer-quality", task: "Review src/api.py", cwd },
+        { agent: "custom-ro-1969", task: "Inspect AGENTS.md", cwd },
+      ],
+    };
+    toolCall({ toolName: "subagent", input: parallelInput }, { cwd });
+    assert.match(parallelInput.tasks[0]!.task, /<review-lessons>/);
+    assert.equal(parallelInput.tasks[1]!.task, "Commit src/api.py and AGENTS.md");
+    assert.match(parallelInput.tasks[2]!.task, /<review-lessons>/);
+    assert.equal(parallelInput.tasks[3]!.task, "Inspect AGENTS.md");
+  });
+
+  it("filters mixed chain[] entries per item in Surface 3", () => {
+    const cwd = cwdWithAgentsAndApiFindings();
+    writeProjectAgent(cwd, "custom-author-1969", "read, edit");
+    const { pi, handlers } = mockPi();
+    createReviewLearning({ repoInfo: () => REPO }).register(pi as any);
+    const toolCall = handlers.get("tool_call")![0]!;
+
+    const chainInput = {
+      cwd,
+      chain: [
+        { agent: "custom-author-1969", task: "Edit AGENTS.md" },
+        { agent: "test-runner", task: "Run tests for src/api.py" },
+        { agent: "reviewer", task: "Review AGENTS.md" },
+        { agent: "git-expert", task: "Stage AGENTS.md and commit" },
+      ],
+    };
+    toolCall({ toolName: "subagent", input: chainInput }, { cwd });
+    assert.match(chainInput.chain[0]!.task, /<review-lessons>/);
+    assert.equal(chainInput.chain[1]!.task, "Run tests for src/api.py");
+    assert.match(chainInput.chain[2]!.task, /<review-lessons>/);
+    assert.equal(chainInput.chain[3]!.task, "Stage AGENTS.md and commit");
+  });
+
+  it("resolves sync nested tasks using parent discovery cwd despite conflicting nested overrides", () => {
+    const parentCwd = makeCwd();
+    const nestedCwd = cwdWithAgentsAndApiFindings();
+    // Parent defines custom-sync-author as writable; nested overrides it as read-only
+    writeProjectAgent(parentCwd, "custom-sync-author-1969", "read, write");
+    writeProjectAgent(nestedCwd, "custom-sync-author-1969", "read, bash");
+    // Reverse: parent defines custom-sync-ro as read-only; nested overrides it as writable
+    writeProjectAgent(parentCwd, "custom-sync-ro-1969", "read, bash");
+    writeProjectAgent(nestedCwd, "custom-sync-ro-1969", "read, write");
+
+    const { pi, handlers } = mockPi();
+    createReviewLearning({ repoInfo: () => REPO }).register(pi as any);
+    const toolCall = handlers.get("tool_call")![0]!;
+
+    const syncInput = {
+      tasks: [
+        { agent: "custom-sync-author-1969", task: "Fix src/api.py", cwd: nestedCwd },
+        { agent: "custom-sync-ro-1969", task: "Inspect src/api.py", cwd: nestedCwd },
+      ],
+    };
+    toolCall({ toolName: "subagent", input: syncInput }, { cwd: parentCwd });
+    assert.match(syncInput.tasks[0]!.task, /<review-lessons>/, "parent writable agent receives lessons");
+    assert.equal(syncInput.tasks[1]!.task, "Inspect src/api.py", "parent read-only agent is skipped");
+  });
+
+  it("resolves async chain steps using each step cwd when nested overrides differ from parent", () => {
+    const parentCwd = makeCwd();
+    const nestedCwd = cwdWithAgentsAndApiFindings();
+    // Parent defines agent as read-only; nested step cwd defines it as writable (and vice versa)
+    writeProjectAgent(parentCwd, "custom-chain-override-1969", "read, bash");
+    writeProjectAgent(nestedCwd, "custom-chain-override-1969", "read, edit");
+    writeProjectAgent(parentCwd, "custom-chain-ro-override-1969", "read, write");
+    writeProjectAgent(nestedCwd, "custom-chain-ro-override-1969", "read, bash");
+
+    const { pi, handlers } = mockPi();
+    createReviewLearning({ repoInfo: () => REPO }).register(pi as any);
+    const toolCall = handlers.get("tool_call")![0]!;
+
+    const asyncChainInput = {
+      async: true,
+      chain: [
+        { agent: "custom-chain-override-1969", task: "Edit src/api.py", cwd: nestedCwd },
+        { agent: "custom-chain-ro-override-1969", task: "Inspect src/api.py", cwd: nestedCwd },
+      ],
+    };
+    toolCall({ toolName: "subagent", input: asyncChainInput }, { cwd: parentCwd });
+    assert.match(asyncChainInput.chain[0]!.task, /<review-lessons>/, "async chain step uses nested writable override");
+    assert.equal(asyncChainInput.chain[1]!.task, "Inspect src/api.py", "async chain step honors nested read-only override");
+  });
+
+  it("resolves auto-promoted chains using each step cwd", () => {
+    const parentCwd = makeCwd();
+    const nestedCwd = cwdWithAgentsAndApiFindings();
+    writeProjectAgent(parentCwd, "custom-auto-override-1969", "read, bash");
+    writeProjectAgent(nestedCwd, "custom-auto-override-1969", "read, write");
+
+    const { pi, handlers } = mockPi();
+    createReviewLearning({ repoInfo: () => REPO }).register(pi as any);
+    const toolCall = handlers.get("tool_call")![0]!;
+
+    const promotedChain = {
+      chain: [
+        { agent: "custom-auto-override-1969", task: "Edit src/api.py", cwd: nestedCwd, estimatedSeconds: 40 },
+        { agent: "git-expert", task: "Commit src/api.py", cwd: nestedCwd, estimatedSeconds: 30 },
+      ],
+    };
+    toolCall({ toolName: "subagent", input: promotedChain }, { cwd: parentCwd });
+    assert.match(promotedChain.chain[0]!.task, /<review-lessons>/, "auto-promoted chain (>=60s) uses step cwd");
+    assert.equal(promotedChain.chain[1]!.task, "Commit src/api.py");
   });
 });

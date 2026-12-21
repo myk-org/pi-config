@@ -462,3 +462,86 @@ describe("InfoBar pidiff deep-link URL (#1501)", () => {
     );
   });
 });
+
+describe("InfoBar remote badge & container tooltip (#1962)", () => {
+  it("renders pidash-remote-badge with machine alias for remote sessions", async () => {
+    const view = await renderInfoBar(session({
+      remote: true,
+      machine: "gpu-box",
+      container: true,
+      containerName: "pi-peer-demo-worker",
+    }));
+
+    const remoteBadge = elements(view.container, "span").find(
+      (el) => el.getAttribute("data-testid") === "pidash-remote-badge",
+    );
+    assert.ok(remoteBadge, "expected pidash-remote-badge for remote session");
+    assert.equal(remoteBadge!.textContent.trim(), "remote · gpu-box");
+    assert.equal(remoteBadge!.getAttribute("data-machine"), "gpu-box");
+    assert.equal(remoteBadge!.getAttribute("title"), "Remote machine: gpu-box");
+  });
+
+  it("uses a Rex remote container tooltip instead of local podman exec for remote sessions", async () => {
+    const view = await renderInfoBar(session({
+      remote: true,
+      machine: "gpu-box",
+      container: true,
+      containerName: "pi-peer-demo-worker",
+    }));
+
+    const containerBadge = elements(view.container, "span").find(
+      (el) => el.getAttribute("data-testid") === "pidash-container-badge",
+    );
+    assert.ok(containerBadge, "expected pidash-container-badge for containerized remote session");
+    const containerTitle = containerBadge!.getAttribute("title") ?? "";
+    assert.match(containerTitle, /gpu-box/);
+    assert.doesNotMatch(containerTitle, /podman exec -it/);
+  });
+
+  it("renders generic remote badge when remote is true without machine alias", async () => {
+    const view = await renderInfoBar(session({
+      remote: true,
+      machine: null,
+      container: true,
+      containerName: "pi-peer-demo-worker",
+    }));
+
+    const remoteBadge = elements(view.container, "span").find(
+      (el) => el.getAttribute("data-testid") === "pidash-remote-badge",
+    );
+    assert.ok(remoteBadge, "expected pidash-remote-badge");
+    assert.equal(remoteBadge!.textContent.trim(), "remote");
+    assert.equal(remoteBadge!.getAttribute("data-machine"), "");
+    assert.equal(remoteBadge!.getAttribute("title"), "Remote session");
+  });
+
+  it("omits pidash-remote-badge for local sessions", async () => {
+    const view = await renderInfoBar(session({
+      remote: false,
+      container: true,
+      containerName: "pi-peer-local-worker",
+    }));
+
+    const remoteBadge = elements(view.container, "span").find(
+      (el) => el.getAttribute("data-testid") === "pidash-remote-badge",
+    );
+    assert.equal(remoteBadge, undefined, "local session must not render pidash-remote-badge");
+  });
+
+  it("keeps local podman exec tooltip for local containerized sessions", async () => {
+    const view = await renderInfoBar(session({
+      remote: false,
+      container: true,
+      containerName: "pi-peer-local-worker",
+    }));
+
+    const containerBadge = elements(view.container, "span").find(
+      (el) => el.getAttribute("data-testid") === "pidash-container-badge",
+    );
+    assert.ok(containerBadge);
+    assert.match(
+      containerBadge!.getAttribute("title") ?? "",
+      /podman exec -it pi-peer-local-worker bash/,
+    );
+  });
+});

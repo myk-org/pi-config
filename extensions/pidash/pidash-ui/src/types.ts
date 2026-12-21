@@ -238,7 +238,7 @@ export interface RemoteMachineSummary {
   port: number;
   user: string;
   identityFile?: string;
-  backend: "podman" | "native";
+  backend: "podman";
   rexTarget?: string;
   rexInstallCommand?: string;
   rexCommand?: string;

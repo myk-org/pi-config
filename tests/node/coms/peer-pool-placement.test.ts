@@ -13,6 +13,7 @@ import {
 } from "../../../extensions/shared/remote-machines.ts";
 import {
   PEER_SLOT_WAITLIST_ERROR_SUFFIX,
+  createPeerSlotWaitlist,
 } from "../../../extensions/coms/coms-peers.ts";
 import { formatComsMachinesPlainText } from "../../../extensions/coms/coms-machines-ui.ts";
 import { registerComs } from "../../../extensions/coms/coms-wrapper.ts";
@@ -166,7 +167,7 @@ afterEach(async () => {
 });
 
 describe("coms_peer_placement_preference setting schema & parity (#1970)", () => {
-  it("registers coms_peer_placement_preference in settings-keys.json, example config, TUI, and PiDash", () => {
+  it("declares coms_peer_placement_preference in settings-keys.json, example config, and TUI Coms category", () => {
     const def = SETTINGS_KEYS.coms_peer_placement_preference;
     assert.ok(def, "coms_peer_placement_preference missing from SETTINGS_KEYS");
     assert.equal(def.type, "string");
@@ -182,7 +183,9 @@ describe("coms_peer_placement_preference setting schema & parity (#1970)", () =>
 
     const comsCat = CATEGORIES.find((c) => c.label === "Coms");
     assert.ok(comsCat?.keys.includes("coms_peer_placement_preference"));
+  });
 
+  it("enforces global_only scope, enum validation, env precedence, and PiDash SettingsPanel payload", () => {
     const root = makeTempDir("pi-pref-schema-");
     const globalFile = path.join(root, "global-settings.json");
     const repoDir = path.join(root, "repo");
@@ -191,15 +194,11 @@ describe("coms_peer_placement_preference setting schema & parity (#1970)", () =>
     setGlobalSettingsPath(globalFile);
     clearSettingsCache();
 
-    // Default is "local"
     assert.equal(getSetting(repoDir, "coms_peer_placement_preference"), "local");
-
-    // Project scope rejected (global_only)
     assert.equal(updateSetting(repoDir, "project", "coms_peer_placement_preference", "remote").ok, false);
     assert.equal(validateSetting("coms_peer_placement_preference", "remote").ok, true);
     assert.equal(validateSetting("coms_peer_placement_preference", "invalid").ok, false);
 
-    // Global update persists and surfaces in PiDash SettingsPanel payload
     assert.equal(updateSetting(repoDir, "global", "coms_peer_placement_preference", "remote").ok, true);
     clearSettingsCache();
     assert.equal(getSetting(repoDir, "coms_peer_placement_preference"), "remote");
@@ -211,7 +210,6 @@ describe("coms_peer_placement_preference setting schema & parity (#1970)", () =>
     assert.deepEqual(keyEntry.enum, ["local", "remote"]);
     assert.equal(keyEntry.globalOnly, true);
 
-    // Env overrides global
     process.env.PI_COMS_PEER_PLACEMENT_PREFERENCE = "local";
     clearSettingsCache();
     assert.equal(getSetting(repoDir, "coms_peer_placement_preference"), "local");
@@ -242,7 +240,6 @@ describe("combined local + remote pool capacity & candidate ordering (#1970)", (
       "17/40 peers active: local 5/20, mediaserver 12/20",
     );
 
-    // Disabled remote pool drops remoteMax to 0
     const capDisabled = computePeerPoolCapacity({
       localActive: 20,
       localMax: 20,
@@ -254,6 +251,28 @@ describe("combined local + remote pool capacity & candidate ordering (#1970)", (
     assert.deepEqual(capDisabled.remote, { active: 0, max: 0 });
     assert.deepEqual(capDisabled.total, { active: 20, max: 20 });
     assert.equal(hasEligiblePoolCapacity(capDisabled, false), false);
+  });
+
+  it("handles unlimited local capacity (localMax = 0) with ∞ formatting and always-available pool", () => {
+    const machines = [makeMachine({ alias: "mediaserver", maxPeers: 20, enabled: true })];
+    const cap = computePeerPoolCapacity({
+      localActive: 15,
+      localMax: 0,
+      remoteMachinesEnabled: true,
+      machines,
+      remoteActiveByAlias: { mediaserver: 20 },
+      placementPreference: "local",
+    });
+    assert.deepEqual(cap.local, { active: 15, max: 0 });
+    assert.deepEqual(cap.remote, { active: 20, max: 20 });
+    assert.deepEqual(cap.total, { active: 35, max: 0 });
+    assert.equal(hasEligiblePoolCapacity(cap, true), true);
+    assert.equal(
+      formatPoolCapacityBreakdown(cap, true),
+      "35/∞ peers active: local 15/∞, mediaserver 20/20",
+    );
+    const plain = formatComsMachinesPlainText([], undefined, null, null, cap);
+    assert.match(plain, /Peer pool: 35\/∞ active \(local 15\/∞, remote 20\/20\) · preference: local/);
   });
 
   it("orders enabled remote machines by most free slots descending with deterministic alias tie-break", () => {
@@ -291,9 +310,10 @@ describe("combined local + remote pool capacity & candidate ordering (#1970)", (
 });
 
 describe("coms-handler reserveSpawnSlot per-machine tracking (#1970)", () => {
-  it("tracks local and remote spawn slots independently without cross-counting", async () => {
+  function makeComsHandlerHarness() {
     const fakeHub: any = {
       getSessions: () => [],
+      isPeerConnected: () => false,
       invokePeerRpc: async () => ({ ok: true }),
       broadcastEvent() {},
       broadcastEventToPeers() {},
@@ -309,8 +329,12 @@ describe("coms-handler reserveSpawnSlot per-machine tracking (#1970)", () => {
       callPeerRpc: async () => ({}),
       forwardToPeer: async () => ({}),
     };
+    return { handler, hostCtx };
+  }
 
-    // Reserve 2 remote slots on mediaserver (max 2)
+  it("tracks local and remote spawn slots independently without cross-counting", async () => {
+    const { handler, hostCtx } = makeComsHandlerHarness();
+
     const r1: any = await handler.onRpc!(hostCtx, {
       type: "rpc.request",
       msgId: "r1",
@@ -331,7 +355,6 @@ describe("coms-handler reserveSpawnSlot per-machine tracking (#1970)", () => {
     });
     assert.equal(r2.allowed, true);
 
-    // 3rd remote slot on mediaserver is rejected at 2/2
     const r3: any = await handler.onRpc!(hostCtx, {
       type: "rpc.request",
       msgId: "r3",
@@ -344,7 +367,6 @@ describe("coms-handler reserveSpawnSlot per-machine tracking (#1970)", () => {
     assert.equal(r3.maxPeers, 2);
     assert.match(r3.message, /mediaserver/);
 
-    // Local pool (max 1) is completely unaffected by the 2 remote slots!
     const l1: any = await handler.onRpc!(hostCtx, {
       type: "rpc.request",
       msgId: "l1",
@@ -356,7 +378,6 @@ describe("coms-handler reserveSpawnSlot per-machine tracking (#1970)", () => {
     assert.equal(l1.machine, "local");
     assert.equal(l1.activeCount, 1);
 
-    // 2nd local slot is rejected at 1/1
     const l2: any = await handler.onRpc!(hostCtx, {
       type: "rpc.request",
       msgId: "l2",
@@ -367,13 +388,11 @@ describe("coms-handler reserveSpawnSlot per-machine tracking (#1970)", () => {
     assert.equal(l2.allowed, false);
     assert.equal(l2.activeCount, 1);
 
-    // Coordination snapshot reports per-machine counts cleanly
     const snap = handler.getCoordinationSnapshot();
     assert.equal(snap.activeSupervisedPeers, 3);
     assert.equal(snap.activeLocalSupervisedPeers, 1);
     assert.deepEqual(snap.activePeersByMachine, { local: 1, mediaserver: 2 });
 
-    // Idempotent renewal preserves machine
     const renew: any = await handler.onRpc!(hostCtx, {
       type: "rpc.request",
       msgId: "renew",
@@ -384,6 +403,142 @@ describe("coms-handler reserveSpawnSlot per-machine tracking (#1970)", () => {
     assert.equal(renew.allowed, true);
     assert.equal(renew.slot.machine, "mediaserver");
   });
+
+  it("does not count ordinary interactive remote COMS sessions against remote maxPeers", async () => {
+    const fakeHub: any = {
+      getSessions: () => [
+        {
+          sessionId: "remote-interactive-1",
+          role: "peer",
+          machine: "mediaserver",
+          remote: true,
+          supervised: false,
+          connected: true,
+        },
+      ],
+      isPeerConnected: () => false,
+      invokePeerRpc: async () => ({ ok: true }),
+      broadcastEvent() {},
+      broadcastEventToPeers() {},
+    };
+    const handler = createComsHandler({ hub: fakeHub, queueStorePath: null });
+    cleanups.push(() => handler.close?.());
+    const peerCtx: any = {
+      callerRole: "peer",
+      callerSessionId: "remote-interactive-1",
+      isLoopback: false,
+      remoteCaller: true,
+      broadcastEvent() {},
+      callPeerRpc: async () => ({}),
+      forwardToPeer: async () => ({}),
+    };
+    const hostCtx: any = {
+      callerRole: "client",
+      callerSessionId: "host-session",
+      isLoopback: true,
+      remoteCaller: false,
+      broadcastEvent() {},
+      callPeerRpc: async () => ({}),
+      forwardToPeer: async () => ({}),
+    };
+
+    // Register an interactive (non-supervised, non-container) remote TUI session on mediaserver
+    await handler.onRpc!(peerCtx, {
+      type: "rpc.request",
+      msgId: "reg-interactive",
+      domain: "coms",
+      method: "register",
+      params: { name: "human-tui", project: "demo", supervised: false },
+    });
+
+    // mediaserver (max 1) must still accept a supervised peer slot!
+    const res: any = await handler.onRpc!(hostCtx, {
+      type: "rpc.request",
+      msgId: "slot-1",
+      domain: "coms",
+      method: "slot.reserve",
+      params: { name: "worker-1", project: "demo", machine: "mediaserver", maxConcurrentPeers: 1 },
+    });
+    assert.equal(res.allowed, true);
+    assert.equal(res.activeCount, 1);
+
+    const snap = handler.getCoordinationSnapshot();
+    assert.deepEqual(snap.activePeersByMachine, { local: 0, mediaserver: 1 });
+  });
+
+  it("keeps same-named provisional slots on distinct machines isolated during deduplication and pruning", async () => {
+    const fakeHub: any = {
+      getSessions: () => [
+        {
+          sessionId: "local-peer-1",
+          role: "peer",
+          machine: "local",
+          remote: false,
+          supervised: true,
+          connected: true,
+        },
+      ],
+      isPeerConnected: () => false,
+      invokePeerRpc: async () => ({ ok: true }),
+      broadcastEvent() {},
+      broadcastEventToPeers() {},
+    };
+    const handler = createComsHandler({ hub: fakeHub, queueStorePath: null });
+    cleanups.push(() => handler.close?.());
+    const hostCtx: any = {
+      callerRole: "client",
+      callerSessionId: "host-session",
+      isLoopback: true,
+      remoteCaller: false,
+      broadcastEvent() {},
+      callPeerRpc: async () => ({}),
+      forwardToPeer: async () => ({}),
+    };
+    const localPeerCtx: any = {
+      callerRole: "peer",
+      callerSessionId: "local-peer-1",
+      isLoopback: true,
+      remoteCaller: false,
+      broadcastEvent() {},
+      callPeerRpc: async () => ({}),
+      forwardToPeer: async () => ({}),
+    };
+
+    // Reserve same peer name "worker" on both local and mediaserver concurrently
+    const sLocal: any = await handler.onRpc!(hostCtx, {
+      type: "rpc.request",
+      msgId: "sl",
+      domain: "coms",
+      method: "slot.reserve",
+      params: { name: "worker", project: "demo", machine: "local", maxConcurrentPeers: 1 },
+    });
+    const sRemote: any = await handler.onRpc!(hostCtx, {
+      type: "rpc.request",
+      msgId: "sr",
+      domain: "coms",
+      method: "slot.reserve",
+      params: { name: "worker", project: "demo", machine: "mediaserver", maxConcurrentPeers: 1 },
+    });
+    assert.equal(sLocal.allowed, true);
+    assert.equal(sRemote.allowed, true);
+
+    // Both slots stay visible to per-machine counts
+    assert.deepEqual(handler.getCoordinationSnapshot().activePeersByMachine, { local: 1, mediaserver: 1 });
+
+    // Local "worker" comes online — must prune ONLY local slot, preserving mediaserver's provisional slot!
+    await handler.onRpc!(localPeerCtx, {
+      type: "rpc.request",
+      msgId: "reg-loc",
+      domain: "coms",
+      method: "register",
+      params: { name: "worker", project: "demo", supervised: true },
+    });
+
+    const snapAfter = handler.getCoordinationSnapshot();
+    assert.deepEqual(snapAfter.activePeersByMachine, { local: 1, mediaserver: 1 });
+    assert.equal(snapAfter.spawnSlots.length, 1);
+    assert.equal(snapAfter.spawnSlots[0]!.machine, "mediaserver");
+  });
 });
 
 describe("coms_peer_spawn mechanical placement, spillover & explicit override (#1970)", () => {
@@ -392,6 +547,8 @@ describe("coms_peer_spawn mechanical placement, spillover & explicit override (#
     placementPreference: "local" | "remote";
     remoteMachinesEnabled: boolean;
     machines: RemoteMachineRecord[];
+    startHub?: boolean;
+    spawnRemotePeerImpl?: (args: { cname: string; machineAlias: string }) => Promise<any>;
   }) {
     const root = makeTempDir("pi-pool-e2e-");
     const repoDir = path.join(root, "repo");
@@ -411,8 +568,8 @@ describe("coms_peer_spawn mechanical placement, spillover & explicit override (#
     setGlobalSettingsPath(globalFile);
     clearSettingsCache();
 
-    const server = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
-    activeServers.push(server);
+    const server = cfg.startHub === false ? null : await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
+    if (server) activeServers.push(server);
 
     const localSpawns: string[] = [];
     const remoteSpawns: Array<{ cname: string; machine: string }> = [];
@@ -420,8 +577,8 @@ describe("coms_peer_spawn mechanical placement, spillover & explicit override (#
     let nextPid = 50000;
 
     const fake = makeFakePi();
-    registerComs(fake.pi, {
-      wsHubUrl: `ws://127.0.0.1:${server.port}/ws/peer`,
+    const registered = registerComs(fake.pi, {
+      wsHubUrl: server ? `ws://127.0.0.1:${server.port}/ws/peer` : "ws://127.0.0.1:1/ws/peer",
       slotWaitlistDebounceMs: 10,
       slotWaitlistPollMs: 40,
       spawnProcess: ((_cmd: string, args: readonly string[]) => {
@@ -432,6 +589,9 @@ describe("coms_peer_spawn mechanical placement, spillover & explicit override (#
         return child;
       }) as any,
       spawnRemotePeer: (async (args: { cname: string; machineAlias: string }) => {
+        if (cfg.spawnRemotePeerImpl) {
+          return await cfg.spawnRemotePeerImpl(args);
+        }
         remoteSpawns.push({ cname: args.cname, machine: args.machineAlias });
         return {
           ok: true as const,
@@ -452,6 +612,7 @@ describe("coms_peer_spawn mechanical placement, spillover & explicit override (#
       repoDir,
       server,
       fake,
+      registered,
       spawnTool,
       localSpawns,
       remoteSpawns,
@@ -459,7 +620,7 @@ describe("coms_peer_spawn mechanical placement, spillover & explicit override (#
     };
   }
 
-  it("preference='local': fills local first, spills over to remote, rejects with combined breakdown, and wakes waitlist on release", async () => {
+  it("preference='local': fills local slots first and spills over to enabled remote", async () => {
     const h = await setupSpawnHarness({
       localMax: 2,
       placementPreference: "local",
@@ -467,7 +628,6 @@ describe("coms_peer_spawn mechanical placement, spillover & explicit override (#
       machines: [makeMachine({ alias: "mediaserver", maxPeers: 2, enabled: true })],
     });
 
-    // Peers 1-2 go local
     for (const cname of ["p1", "p2"]) {
       const res = await h.spawnTool.execute("id", { cname, cwd: h.repoDir });
       assert.equal(res.details.ok, true);
@@ -475,7 +635,6 @@ describe("coms_peer_spawn mechanical placement, spillover & explicit override (#
     assert.deepEqual(h.localSpawns, ["p1", "p2"]);
     assert.deepEqual(h.remoteSpawns, []);
 
-    // Peers 3-4 spill over to mediaserver
     for (const cname of ["p3", "p4"]) {
       const res = await h.spawnTool.execute("id", { cname, cwd: h.repoDir });
       assert.equal(res.details.ok, true);
@@ -484,17 +643,43 @@ describe("coms_peer_spawn mechanical placement, spillover & explicit override (#
       { cname: "p3", machine: "mediaserver" },
       { cname: "p4", machine: "mediaserver" },
     ]);
+  });
 
-    // Peer 5 hits combined cap 4/4 (local 2/2, mediaserver 2/2) and registers on waitlist
+  it("preference='local': rejects at combined cap with per-target breakdown and waitlist suffix", async () => {
+    const h = await setupSpawnHarness({
+      localMax: 2,
+      placementPreference: "local",
+      remoteMachinesEnabled: true,
+      machines: [makeMachine({ alias: "mediaserver", maxPeers: 2, enabled: true })],
+    });
+
+    for (const cname of ["p1", "p2", "p3", "p4"]) {
+      const res = await h.spawnTool.execute("id", { cname, cwd: h.repoDir });
+      assert.equal(res.details.ok, true);
+    }
+
     const full = await h.spawnTool.execute("id", { cname: "p5", cwd: h.repoDir });
     assert.equal(full.isError, true);
     assert.match(full.content[0].text, /4\/4 peers active: local 2\/2, mediaserver 2\/2/);
     assert.ok(full.content[0].text.includes(PEER_SLOT_WAITLIST_ERROR_SUFFIX));
+  });
 
-    // Releasing a local peer frees a pool slot and wakes the waitlist
+  it("preference='local': wakes waitlist automatically when a pool slot is released", async () => {
+    const h = await setupSpawnHarness({
+      localMax: 1,
+      placementPreference: "local",
+      remoteMachinesEnabled: true,
+      machines: [makeMachine({ alias: "mediaserver", maxPeers: 1, enabled: true })],
+    });
+
+    await h.spawnTool.execute("id", { cname: "p1", cwd: h.repoDir });
+    await h.spawnTool.execute("id", { cname: "p2", cwd: h.repoDir });
+    const full = await h.spawnTool.execute("id", { cname: "p3", cwd: h.repoDir });
+    assert.equal(full.isError, true);
+
     h.localChildren.get("p1")!.emit("exit", 0, null);
     await waitFor(() => h.fake.sentUserMessages.length === 1);
-    assert.match(h.fake.sentUserMessages[0]!.content, /p5/);
+    assert.match(h.fake.sentUserMessages[0]!.content, /p3/);
   });
 
   it("preference='remote': sends peers 1..20 to mediaserver and spills 21st over to local", async () => {
@@ -512,7 +697,6 @@ describe("coms_peer_spawn mechanical placement, spillover & explicit override (#
     assert.equal(h.remoteSpawns.length, 20);
     assert.equal(h.localSpawns.length, 0);
 
-    // 21st peer spills over to local!
     const res21 = await h.spawnTool.execute("id", { cname: "peer-21", cwd: h.repoDir });
     assert.equal(res21.details.ok, true);
     assert.deepEqual(h.localSpawns, ["peer-21"]);
@@ -533,33 +717,170 @@ describe("coms_peer_spawn mechanical placement, spillover & explicit override (#
     assert.deepEqual(h.remoteSpawns, []);
   });
 
-  it("honors explicit machine='local' and machine='<alias>' pins without spillover", async () => {
+  it("localMax=0 spawns unlimited local peers without slot rejection", async () => {
+    const h = await setupSpawnHarness({
+      localMax: 0,
+      placementPreference: "local",
+      remoteMachinesEnabled: true,
+      machines: [makeMachine({ alias: "mediaserver", maxPeers: 2, enabled: true })],
+    });
+
+    for (let i = 1; i <= 7; i++) {
+      const res = await h.spawnTool.execute("id", { cname: `unlim-${i}`, cwd: h.repoDir });
+      assert.equal(res.details.ok, true);
+    }
+    assert.equal(h.localSpawns.length, 7);
+    assert.equal(h.remoteSpawns.length, 0);
+  });
+
+  it("explicit machine='local' pins to local and rejects at local cap without spilling to remote", async () => {
     const h = await setupSpawnHarness({
       localMax: 1,
       placementPreference: "remote",
       remoteMachinesEnabled: true,
-      machines: [makeMachine({ alias: "mediaserver", maxPeers: 1, enabled: true })],
+      machines: [makeMachine({ alias: "mediaserver", maxPeers: 2, enabled: true })],
     });
 
-    // Explicit machine='local' bypasses preference='remote' and uses local
     const loc1 = await h.spawnTool.execute("id", { cname: "pinned-loc-1", cwd: h.repoDir, machine: "local" });
     assert.equal(loc1.details.ok, true);
     assert.deepEqual(h.localSpawns, ["pinned-loc-1"]);
 
-    // 2nd explicit machine='local' rejects instead of spilling to mediaserver
     const loc2 = await h.spawnTool.execute("id", { cname: "pinned-loc-2", cwd: h.repoDir, machine: "local" });
     assert.equal(loc2.isError, true);
     assert.deepEqual(h.remoteSpawns, []);
+  });
 
-    // Explicit machine='mediaserver' uses mediaserver without being blocked by full local pool
+  it("explicit machine='<alias>' pins to remote without consuming local slots and rejects at remote cap", async () => {
+    const h = await setupSpawnHarness({
+      localMax: 1,
+      placementPreference: "local",
+      remoteMachinesEnabled: true,
+      machines: [makeMachine({ alias: "mediaserver", maxPeers: 1, enabled: true })],
+    });
+
+    // Fill local cap first
+    const loc1 = await h.spawnTool.execute("id", { cname: "loc-1", cwd: h.repoDir, machine: "local" });
+    assert.equal(loc1.details.ok, true);
+
+    // Explicit mediaserver succeeds despite local being full
     const rem1 = await h.spawnTool.execute("id", { cname: "pinned-rem-1", cwd: h.repoDir, machine: "mediaserver" });
     assert.equal(rem1.details.ok, true);
     assert.deepEqual(h.remoteSpawns, [{ cname: "pinned-rem-1", machine: "mediaserver" }]);
 
-    // 2nd explicit machine='mediaserver' rejects at mediaserver cap
+    // 2nd explicit mediaserver rejects at mediaserver cap
     const rem2 = await h.spawnTool.execute("id", { cname: "pinned-rem-2", cwd: h.repoDir, machine: "mediaserver" });
     assert.equal(rem2.isError, true);
     assert.match(rem2.content[0].text, /mediaserver/);
+  });
+
+  it("explicit machine='<alias>' fails closed when pi-ws-server is unreachable", async () => {
+    let remoteCalled = false;
+    const h = await setupSpawnHarness({
+      localMax: 5,
+      placementPreference: "local",
+      remoteMachinesEnabled: true,
+      machines: [makeMachine({ alias: "mediaserver", maxPeers: 2, enabled: true })],
+      startHub: false,
+      spawnRemotePeerImpl: async () => {
+        remoteCalled = true;
+        return { ok: true, pid: null, machine: "mediaserver", rexBlockId: "b", attachCommand: "rex", message: "ok" };
+      },
+    });
+
+    const res = await h.spawnTool.execute("id", { cname: "offline-hub-rem", cwd: h.repoDir, machine: "mediaserver" });
+    assert.equal(res.isError, true);
+    assert.match(res.content[0].text, /pi-ws-server is unreachable/);
+    assert.equal(remoteCalled, false);
+  });
+
+  it("unpinned spawn falls back to next candidate when chosen remote fails to launch", async () => {
+    const attemptedRemotes: string[] = [];
+    const h = await setupSpawnHarness({
+      localMax: 2,
+      placementPreference: "remote",
+      remoteMachinesEnabled: true,
+      machines: [makeMachine({ alias: "broken-box", maxPeers: 2, enabled: true })],
+      spawnRemotePeerImpl: async (args) => {
+        attemptedRemotes.push(args.machineAlias);
+        return { ok: false as const, pid: null, message: "Rex host unreachable" };
+      },
+    });
+
+    const res = await h.spawnTool.execute("id", { cname: "resilient-1", cwd: h.repoDir });
+    assert.equal(res.details.ok, true);
+    assert.deepEqual(attemptedRemotes, ["broken-box"]);
+    assert.deepEqual(h.localSpawns, ["resilient-1"]);
+  });
+
+  it("revivePeer pins a stopped local peer to local even when placement preference is 'remote'", async () => {
+    const h = await setupSpawnHarness({
+      localMax: 2,
+      placementPreference: "remote",
+      remoteMachinesEnabled: true,
+      machines: [makeMachine({ alias: "mediaserver", maxPeers: 20, enabled: true })],
+    });
+
+    const res = await h.registered.revivePeer({
+      project: "demo",
+      name: "saved-local",
+      pid: null,
+      cwd: h.repoDir,
+      purpose: "resume me",
+      endpoint: "ws-hub://old",
+      busy: false,
+      queueDepth: 0,
+      contextUsedPct: 0,
+      startedAt: null,
+      heartbeatAt: null,
+      piSessionId: "sess-local-123",
+      stopped: true,
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(h.localSpawns, ["saved-local"]);
+    assert.deepEqual(h.remoteSpawns, []);
+  });
+
+  it("waitlist does not wake a pinned waiter when only an unrelated pool has free slots", async () => {
+    const notifications: string[] = [];
+    let localAvailable = false;
+    let remoteAvailable = true;
+
+    const waitlist = createPeerSlotWaitlist({
+      debounceMs: 5,
+      pollIntervalMs: 500,
+      checkCapacity: () => ({
+        available: localAvailable || remoteAvailable,
+        activeCount: localAvailable ? 1 : 2,
+        maxPeers: 4,
+        checkTarget: (machine?: string) => {
+          if (machine === "local") {
+            return { available: localAvailable, activeCount: localAvailable ? 1 : 2, maxPeers: 2 };
+          }
+          if (machine === "mediaserver") {
+            return { available: remoteAvailable, activeCount: remoteAvailable ? 0 : 2, maxPeers: 2 };
+          }
+          return { available: localAvailable || remoteAvailable, activeCount: 2, maxPeers: 4 };
+        },
+      }),
+      onSlotAvailable: (ev) => {
+        notifications.push(ev.message);
+      },
+    });
+    cleanups.push(() => waitlist.dispose());
+
+    waitlist.tagWaiting({ name: "loc-only", project: "demo", machine: "local" });
+    const wokeEarly = await waitlist.checkNow("remote_open");
+    assert.equal(wokeEarly, false);
+    assert.equal(notifications.length, 0);
+    assert.equal(waitlist.isWaiting(), true);
+
+    localAvailable = true;
+    const wokeNow = await waitlist.checkNow("local_open");
+    assert.equal(wokeNow, true);
+    assert.equal(notifications.length, 1);
+    assert.match(notifications[0]!, /loc-only/);
+    assert.match(notifications[0]!, /machine: local/);
+    assert.equal(waitlist.isWaiting(), false);
   });
 });
 
@@ -623,13 +944,11 @@ describe("PiDash /api/machines & /coms-machines pool capacity parity (#1970)", (
     assert.equal(localView.placementPreference, "remote");
     assert.equal(localView.hubToken, "pihub_secret_token_for_test");
 
-    // Remote caller still sees pool capacity breakdown while hubToken stays redacted
     const remoteView = collectMachines(deps, repoDir, { remoteCaller: true });
     assert.deepEqual(remoteView.total, { active: 3, max: 40 });
     assert.equal(remoteView.placementPreference, "remote");
     assert.equal("hubToken" in remoteView, false);
 
-    // /coms-machines plain-text summary includes combined pool capacity and placement preference
     const plain = formatComsMachinesPlainText(
       localView.machines as any,
       undefined,
@@ -644,5 +963,75 @@ describe("PiDash /api/machines & /coms-machines pool capacity parity (#1970)", (
       },
     );
     assert.match(plain, /Peer pool: 3\/40 active \(local 1\/20, remote 2\/20\) · preference: remote/);
+  });
+
+  it("exposes one authoritative hub-computed poolCapacity across /api/coms/capacity, /api/coms/peers, and /api/machines on pi-ws-server", async () => {
+    const root = makeTempDir("pi-pool-hub-ssot-");
+    const globalFile = path.join(root, "global-settings.json");
+    const machines = [makeMachine({ alias: "mediaserver", maxPeers: 20, enabled: true })];
+    fs.writeFileSync(
+      globalFile,
+      JSON.stringify({
+        coms_max_concurrent_peers: 20,
+        coms_peer_placement_preference: "remote",
+        remote_machines_enabled: true,
+        remote_machines: machines,
+      }),
+      "utf8",
+    );
+    setGlobalSettingsPath(globalFile);
+    clearSettingsCache();
+
+    const server = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
+    activeServers.push(server);
+
+    // Reserve one remote slot via autoPlace and one local slot explicitly on pi-ws-server
+    const r1Res = await fetch(`http://127.0.0.1:${server.port}/api/coms/slots/reserve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "auto-1", project: "demo", autoPlace: true }),
+    });
+    assert.equal(r1Res.status, 200);
+    const r1 = (await r1Res.json()) as any;
+    assert.equal(r1.allowed, true);
+    assert.equal(r1.machine, "mediaserver");
+    assert.deepEqual(r1.poolCapacity.remote, { active: 1, max: 20 });
+
+    const l1Res = await fetch(`http://127.0.0.1:${server.port}/api/coms/slots/reserve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "loc-1", project: "demo", machine: "local", maxConcurrentPeers: 20 }),
+    });
+    assert.equal(l1Res.status, 200);
+
+    const [capRes, peersRes, machRes] = await Promise.all([
+      fetch(`http://127.0.0.1:${server.port}/api/coms/capacity`).then((r) => r.json() as Promise<any>),
+      fetch(`http://127.0.0.1:${server.port}/api/coms/peers`).then((r) => r.json() as Promise<any>),
+      fetch(`http://127.0.0.1:${server.port}/api/machines`).then((r) => r.json() as Promise<any>),
+    ]);
+
+    for (const view of [capRes, peersRes.poolCapacity, machRes]) {
+      assert.deepEqual(view.local, { active: 1, max: 20 });
+      assert.deepEqual(view.remote, { active: 1, max: 20 });
+      assert.deepEqual(view.total, { active: 2, max: 40 });
+      assert.equal(view.placementPreference, "remote");
+    }
+
+    // PiDash collectMachines consumes the exact hub snapshot when supplied via getPoolCapacity/poolCapacity
+    const pidashView = collectMachines(
+      {
+        defaultCwd: root,
+        getPiClients: () => new Map(),
+        getPoolCapacity: () => capRes,
+        resolvePodmanTargetImage: () => null,
+        readRemoteMachineImageStatuses: () => ({}),
+      } as any,
+      root,
+      { remoteCaller: false },
+    );
+    assert.deepEqual(pidashView.local, capRes.local);
+    assert.deepEqual(pidashView.remote, capRes.remote);
+    assert.deepEqual(pidashView.total, capRes.total);
+    assert.equal(pidashView.placementPreference, capRes.placementPreference);
   });
 });

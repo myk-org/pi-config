@@ -44,6 +44,10 @@ import { makeTempDir } from "../helpers/temp-dirs.js";
 const ambientSupervised = process.env.PI_COMS_SUPERVISED_PEER;
 const ambientAutoAfkEnv = process.env.PI_AUTO_AFK_MINUTES;
 const ambientAfkFile = process.env.PI_AFK_FILE;
+const ambientAfkReadonly = process.env.PI_AFK_READONLY_PRESENCE;
+const ambientAfkLocalActive = process.env.PI_AFK_LOCAL_ACTIVE;
+const ambientAfkLocalReason = process.env.PI_AFK_LOCAL_REASON;
+const ambientAfkLocalActivatedAt = process.env.PI_AFK_LOCAL_ACTIVATED_AT;
 const originalSetTimeout = globalThis.setTimeout;
 const originalClearTimeout = globalThis.clearTimeout;
 
@@ -211,6 +215,10 @@ let isolatedAfkFile: string;
 beforeEach(() => {
   delete process.env.PI_COMS_SUPERVISED_PEER;
   delete process.env.PI_AUTO_AFK_MINUTES;
+  delete process.env.PI_AFK_READONLY_PRESENCE;
+  delete process.env.PI_AFK_LOCAL_ACTIVE;
+  delete process.env.PI_AFK_LOCAL_REASON;
+  delete process.env.PI_AFK_LOCAL_ACTIVATED_AT;
   isolatedGlobalDir = makeTempDir("auto-afk-global-");
   isolatedAfkFile = join(isolatedGlobalDir, "afk.json");
   process.env.PI_AFK_FILE = isolatedAfkFile;
@@ -233,6 +241,14 @@ afterEach(() => {
   else process.env.PI_AUTO_AFK_MINUTES = ambientAutoAfkEnv;
   if (ambientAfkFile === undefined) delete process.env.PI_AFK_FILE;
   else process.env.PI_AFK_FILE = ambientAfkFile;
+  if (ambientAfkReadonly === undefined) delete process.env.PI_AFK_READONLY_PRESENCE;
+  else process.env.PI_AFK_READONLY_PRESENCE = ambientAfkReadonly;
+  if (ambientAfkLocalActive === undefined) delete process.env.PI_AFK_LOCAL_ACTIVE;
+  else process.env.PI_AFK_LOCAL_ACTIVE = ambientAfkLocalActive;
+  if (ambientAfkLocalReason === undefined) delete process.env.PI_AFK_LOCAL_REASON;
+  else process.env.PI_AFK_LOCAL_REASON = ambientAfkLocalReason;
+  if (ambientAfkLocalActivatedAt === undefined) delete process.env.PI_AFK_LOCAL_ACTIVATED_AT;
+  else process.env.PI_AFK_LOCAL_ACTIVATED_AT = ambientAfkLocalActivatedAt;
 });
 
 describe("auto_afk_minutes schema", () => {
@@ -460,6 +476,7 @@ describe("ask_user Auto-AFK timeout", () => {
     assert.equal(notified, false);
     assert.equal(harness.wasCustomCalled(), false);
     assert.equal(emitted.some((e) => e.name === "pidash:ui-request"), false);
+    assert.equal(result.isError, true);
     assert.equal(result.terminate, undefined);
     assert.match(result.content[0].text, /AFK mode is active/);
   });

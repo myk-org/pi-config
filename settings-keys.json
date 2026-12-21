@@ -273,7 +273,7 @@
     "group": "Remote Machines"
   },
   "remote_machines": {
-    "description": "Explicit remote machine pool managed via Rex (`rex -S ssh://<target>`) for remote peer spawning and hashed bearer-token authentication (stores only sha256 tokenHash, never raw tokens; global-only)",
+    "description": "Explicit remote machine pool managed strictly via Rex (`rex -S ssh://<target>`) and rootless Podman (`backend: \"podman\"` only — unsandboxed native remote peers are disabled; remote hosts require only rex server + podman, zero host Node/Pi/Git/npm dependencies; stores only sha256 tokenHash, never raw tokens; global-only)",
     "type": "remote_machines",
     "default": [],
     "global_only": true,

@@ -116,8 +116,8 @@ export interface SupervisionRecord {
   remote?: boolean;
   /** Configured remote machine alias (`remote_machines[].alias`). */
   machine?: string | null;
-  /** Runtime backend on the remote machine (`"podman"` | `"native"`). */
-  remoteBackend?: "podman" | "native" | null;
+  /** Runtime backend on the remote machine (`"podman"`). */
+  remoteBackend?: "podman" | null;
   /** Rex block ID on the remote Rex server (#1928). */
   rexBlockId?: string | null;
   /** Supervisor/container PID on the remote machine when known. */
@@ -365,6 +365,8 @@ export interface PendingPeerWaitMetadata {
   project?: string;
   cwd?: string;
   model?: string;
+  /** Explicit pinned target (`"local"` or remote alias); omitted when unpinned (any eligible pool). */
+  machine?: string;
 }
 
 export interface SpawnSlotWaiter {
