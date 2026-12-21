@@ -76,7 +76,7 @@ import {
   type PiWsServerHandle,
   type StartPiWsServerOptions,
 } from "../../../scripts/pi-ws-server.ts";
-import { parseWsHubMessage } from "../../../extensions/shared/ws-hub-protocol.ts";
+import { parseWsHubMessage, type WsHubSessionRecord } from "../../../extensions/shared/ws-hub-protocol.ts";
 import { createMachinesHandler } from "../../../scripts/ws-hub/machines-handler.ts";
 
 const servers: PiWsServerHandle[] = [];
@@ -3549,6 +3549,9 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
       poolActiveByAlias?: Record<string, number>;
       updateSyncTimeoutMs?: number;
       provisionDelayMs?: number;
+      rexHostRegistrySync?: boolean;
+      syncRexHostFn?: (machine: RemoteMachineRecord, hostId?: string | null) => Promise<void>;
+      removeRexHostFn?: (alias: string) => Promise<void>;
     } = {},
   ) {
     const state = { list: initialMachines.map((m) => ({ ...m })) };
@@ -3581,7 +3584,9 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
         return { ok: true };
       },
       sessionsHandler: fakeSessionsHandler,
-      rexHostRegistrySync: false,
+      rexHostRegistrySync: extraOpts.rexHostRegistrySync ?? false,
+      ...(extraOpts.syncRexHostFn ? { syncRexHostFn: extraOpts.syncRexHostFn } : {}),
+      ...(extraOpts.removeRexHostFn ? { removeRexHostFn: extraOpts.removeRexHostFn } : {}),
       ...(extraOpts.poolActiveByAlias
         ? {
             getPoolCapacity: () => ({
@@ -4046,6 +4051,109 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
     assert.equal(state.list[0]?.alias, "box-idle-new");
   });
 
+  it("syncs new alias and removes old alias in local Rex host registry on idle rename", async () => {
+    const rec = makeMachine({ alias: "box-idle", maxPeers: 4 });
+    const syncedAliases: string[] = [];
+    const removedAliases: string[] = [];
+    const { handler, secret, tuiCtx } = setupUpdateHandler([rec.machine], {
+      rexHostRegistrySync: true,
+      syncRexHostFn: async (m) => {
+        syncedAliases.push(m.alias);
+      },
+      removeRexHostFn: async (alias) => {
+        removedAliases.push(alias);
+      },
+    });
+
+    const res: any = await handler.onRpc!(tuiCtx, {
+      type: "rpc.request",
+      msgId: "upd-rex-registry-rename",
+      domain: "machines",
+      method: "machines.update",
+      params: {
+        alias: "box-idle",
+        nextAlias: "box-idle-new",
+        _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+          action: "machines.update",
+          binding: buildSettingsRpcSessionBinding("tui-edit-session"),
+          secret,
+        }),
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(syncedAliases, ["box-idle-new"]);
+    assert.deepEqual(removedAliases, ["box-idle"]);
+  });
+
+  it("serializes overlapping rapid renames so stale intermediate Rex host aliases are never left behind", async () => {
+    const rec = makeMachine({ alias: "box-a", maxPeers: 4 });
+    const liveRexHosts = new Set<string>(["box-a"]);
+    let releaseFirstSync!: () => void;
+    let firstSyncEntered!: () => void;
+    const firstSyncEnteredP = new Promise<void>((resolve) => {
+      firstSyncEntered = resolve;
+    });
+    const firstSyncGate = new Promise<void>((resolve) => {
+      releaseFirstSync = resolve;
+    });
+
+    const { handler, state, secret, tuiCtx } = setupUpdateHandler([rec.machine], {
+      rexHostRegistrySync: true,
+      syncRexHostFn: async (m) => {
+        if (m.alias === "box-b") {
+          firstSyncEntered();
+          await firstSyncGate;
+        }
+        liveRexHosts.add(m.alias);
+      },
+      removeRexHostFn: async (alias) => {
+        liveRexHosts.delete(alias);
+      },
+    });
+
+    // 1. Start A -> B; pauses inside syncRexHostFn("box-b") AFTER saving "box-b"
+    const firstP = handler.onRpc!(tuiCtx, {
+      type: "rpc.request",
+      msgId: "upd-rapid-1",
+      domain: "machines",
+      method: "machines.update",
+      params: {
+        alias: "box-a",
+        nextAlias: "box-b",
+        _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+          action: "machines.update",
+          binding: buildSettingsRpcSessionBinding("tui-edit-session"),
+          secret,
+        }),
+      },
+    });
+    await firstSyncEnteredP;
+
+    // 2. While A -> B is mid-sync, start B -> C (loads "box-b", saves "box-c", queues reconciliation behind A -> B)
+    const secondP = handler.onRpc!(tuiCtx, {
+      type: "rpc.request",
+      msgId: "upd-rapid-2",
+      domain: "machines",
+      method: "machines.update",
+      params: {
+        alias: "box-b",
+        nextAlias: "box-c",
+        _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+          action: "machines.update",
+          binding: buildSettingsRpcSessionBinding("tui-edit-session"),
+          secret,
+        }),
+      },
+    });
+
+    releaseFirstSync();
+    const [res1, res2] = (await Promise.all([firstP, secondP])) as any[];
+    assert.equal(res1.ok, true);
+    assert.equal(res2.ok, true);
+    assert.equal(state.list[0]?.alias, "box-c");
+    assert.deepEqual(Array.from(liveRexHosts), ["box-c"]);
+  });
+
   async function startPidashRelayFixture(opts: { bind?: string; identityFile?: string } = {}) {
     const rec = makeMachine({
       alias: "mediaserver",
@@ -4263,5 +4371,429 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
       clearSettingsCache();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)", () => {
+  const loopbackRpcCtx = {
+    callerRole: "client" as const,
+    callerSessionId: "client-ssot-test",
+    remoteCaller: false,
+    isLoopback: true,
+    broadcastEvent: () => {},
+    callPeerRpc: async () => { throw new Error("unused"); },
+    forwardToPeer: async () => { throw new Error("unused"); },
+  };
+
+  function makeSession(overrides: Partial<WsHubSessionRecord> & { sessionId: string }): WsHubSessionRecord {
+    const nowIso = "2026-01-01T00:00:00.000Z";
+    return {
+      project: "demo",
+      cwd: "/workspace",
+      machine: "mediaserver",
+      backend: "podman",
+      supervised: false,
+      status: "idle",
+      capabilities: ["session"],
+      connectedAt: nowIso,
+      lastSeenAt: nowIso,
+      ...overrides,
+    };
+  }
+
+  function makeSessionsHandlerStub(records: WsHubSessionRecord[]) {
+    return {
+      getSessions: () => records,
+      getSession: (id: string) => records.find((r) => r.sessionId === id),
+    } as any;
+  }
+
+  async function invokeMachinesHttpGet(
+    handler: ReturnType<typeof createMachinesHandler>,
+  ): Promise<{ statusCode: number; body: any }> {
+    let statusCode = 0;
+    let bodyText = "";
+    const req = {
+      method: "GET",
+      url: "/api/machines",
+      headers: { host: "127.0.0.1:19192" },
+    } as unknown as IncomingMessage;
+    const res = {
+      writeHead(code: number) { statusCode = code; },
+      end(chunk?: string | Buffer) {
+        if (chunk !== undefined) bodyText += String(chunk);
+      },
+    } as unknown as ServerResponse;
+    const handled = await handler.onHttpRoute!(
+      new URL("http://127.0.0.1:19192/api/machines"),
+      req,
+      res,
+      { remoteCaller: false, isLoopback: true },
+    );
+    assert.equal(handled, true);
+    return { statusCode, body: JSON.parse(bodyText) };
+  }
+
+  async function listMachinesRpcAndHttp(
+    handler: ReturnType<typeof createMachinesHandler>,
+    msgId: string,
+  ): Promise<{ rpc: any; http: any }> {
+    const rpc: any = await handler.onRpc!(loopbackRpcCtx, {
+      type: "rpc.request",
+      msgId,
+      domain: "machines",
+      method: "machines.list",
+    });
+    const httpRes = await invokeMachinesHttpGet(handler);
+    assert.equal(httpRes.statusCode, 200);
+    return { rpc, http: httpRes.body };
+  }
+
+  function makeNoisySsotFixture() {
+    const m1 = makeMachine({ alias: "mediaserver", maxPeers: 8, enabled: true }).machine;
+    const m2 = makeMachine({ alias: "gpu-2", maxPeers: 4, enabled: true }).machine;
+    const noisySessions: WsHubSessionRecord[] = [
+      makeSession({ sessionId: "s-1", remote: true, machine: "mediaserver", supervised: true }),
+      makeSession({ sessionId: "s-2", remote: true, machine: "mediaserver", supervised: true, subagentChild: true }),
+      makeSession({ sessionId: "s-3", remote: true, machine: "mediaserver", supervised: true, subagentChild: true }),
+      makeSession({ sessionId: "s-4", remote: true, machine: "gpu-2", supervised: true }),
+      makeSession({ sessionId: "s-5", remote: true, machine: "gpu-2", supervised: true }),
+      makeSession({ sessionId: "s-6", remote: true, machine: "gpu-2", supervised: true }),
+    ];
+    return { machines: [m1, m2], noisySessions };
+  }
+
+  function makePidashCollectFixture() {
+    const tmp = makeTmpDir("pi-pidash-ssot-");
+    const globalPath = path.join(tmp, "global-settings.json");
+    const { machine } = makeMachine({ alias: "mediaserver", maxPeers: 8, enabled: true });
+    fs.writeFileSync(
+      globalPath,
+      JSON.stringify({
+        remote_machines_enabled: true,
+        remote_machines: [machine],
+      }),
+      "utf8",
+    );
+    setGlobalSettingsPath(globalPath);
+    clearSettingsCache();
+
+    const piClients = new Map<string, any>([
+      [
+        "rt-sup-1",
+        {
+          session: {
+            sessionId: "rt-sup-1",
+            active: true,
+            remote: true,
+            machine: "mediaserver",
+            supervisedPeer: true,
+            subagentChild: false,
+          },
+        },
+      ],
+      [
+        "rt-sub-1",
+        {
+          session: {
+            sessionId: "rt-sub-1",
+            active: true,
+            remote: true,
+            machine: "mediaserver",
+            supervisedPeer: true,
+            subagentChild: true,
+          },
+        },
+      ],
+      [
+        "rt-unsup-1",
+        {
+          session: {
+            sessionId: "rt-unsup-1",
+            active: true,
+            remote: true,
+            machine: "mediaserver",
+            supervisedPeer: false,
+            subagentChild: false,
+          },
+        },
+      ],
+    ]);
+
+    return { tmp, piClients };
+  }
+
+  it("excludes remote subagent child sessions in standalone sessionsHandler fallback", async () => {
+    const { machine } = makeMachine({ alias: "mediaserver", maxPeers: 8, enabled: true });
+    const sessions: WsHubSessionRecord[] = [
+      makeSession({ sessionId: "r-sup-1", remote: true, machine: "mediaserver", supervised: true, subagentChild: false }),
+      makeSession({ sessionId: "r-sup-2", remote: true, machine: "mediaserver", supervised: true, subagentChild: false }),
+      makeSession({ sessionId: "r-sub-1", remote: true, machine: "mediaserver", supervised: false, subagentChild: true }),
+      makeSession({ sessionId: "r-sub-def", remote: true, machine: "mediaserver", supervised: true, subagentChild: true }),
+    ];
+
+    const handler = createMachinesHandler({
+      isEnabled: () => true,
+      loadMachines: () => [machine],
+      sessionsHandler: makeSessionsHandlerStub(sessions),
+      resolveTargetImage: () => null,
+    });
+
+    const { rpc, http } = await listMachinesRpcAndHttp(handler, "req-list-fallback-subagents");
+    for (const view of [rpc, http]) {
+      assert.equal(view.machines[0].alias, "mediaserver");
+      assert.equal(view.machines[0].activePeers, 2);
+      assert.equal(view.remote.active, 2);
+    }
+  });
+
+  it("excludes non-supervised remote sessions in standalone sessionsHandler fallback", async () => {
+    const { machine } = makeMachine({ alias: "mediaserver", maxPeers: 8, enabled: true });
+    const sessions: WsHubSessionRecord[] = [
+      makeSession({ sessionId: "r-sup-1", remote: true, machine: "mediaserver", supervised: true, subagentChild: false }),
+      makeSession({ sessionId: "r-sup-2", remote: true, machine: "mediaserver", supervised: true, subagentChild: false }),
+      makeSession({ sessionId: "r-unsup-1", remote: true, machine: "mediaserver", supervised: false }),
+      makeSession({ sessionId: "l-sup-1", remote: false, machine: "local", supervised: true }),
+    ];
+
+    const handler = createMachinesHandler({
+      isEnabled: () => true,
+      loadMachines: () => [machine],
+      sessionsHandler: makeSessionsHandlerStub(sessions),
+      resolveTargetImage: () => null,
+    });
+
+    const { rpc, http } = await listMachinesRpcAndHttp(handler, "req-list-fallback-unsupervised");
+    for (const view of [rpc, http]) {
+      assert.equal(view.machines[0].alias, "mediaserver");
+      assert.equal(view.machines[0].activePeers, 2);
+      assert.equal(view.remote.active, 2);
+    }
+  });
+
+  it("prefers authoritative getActivePeersByMachine SSOT over sessionsHandler and excludes local", async () => {
+    const { machines, noisySessions } = makeNoisySsotFixture();
+    const handler = createMachinesHandler({
+      isEnabled: () => true,
+      loadMachines: () => machines,
+      sessionsHandler: makeSessionsHandlerStub(noisySessions),
+      getActivePeersByMachine: () => ({ local: 3, mediaserver: 2, "gpu-2": 1 }),
+      resolveTargetImage: () => null,
+    });
+
+    const { rpc, http } = await listMachinesRpcAndHttp(handler, "req-ssot-by-machine");
+    for (const view of [rpc, http]) {
+      const byAlias = Object.fromEntries(view.machines.map((m: any) => [m.alias, m.activePeers]));
+      assert.deepEqual(byAlias, { mediaserver: 2, "gpu-2": 1 });
+      assert.equal("local" in byAlias, false);
+      assert.equal(view.remote.active, 3);
+    }
+  });
+
+  it("prefers authoritative getPoolCapacity SSOT over sessionsHandler when getActivePeersByMachine is omitted", async () => {
+    const { machines, noisySessions } = makeNoisySsotFixture();
+    const handler = createMachinesHandler({
+      isEnabled: () => true,
+      loadMachines: () => machines,
+      sessionsHandler: makeSessionsHandlerStub(noisySessions),
+      getPoolCapacity: () => ({
+        local: { active: 1, max: 5 },
+        remote: { active: 3, max: 12 },
+        total: { active: 4, max: 17 },
+        placementPreference: "remote",
+        machines: [
+          { alias: "mediaserver", active: 2, max: 8, enabled: true },
+          { alias: "gpu-2", active: 1, max: 4, enabled: true },
+        ],
+      }),
+      resolveTargetImage: () => null,
+    });
+
+    const { rpc, http } = await listMachinesRpcAndHttp(handler, "req-ssot-pool-only");
+    for (const view of [rpc, http]) {
+      const byAlias = Object.fromEntries(view.machines.map((m: any) => [m.alias, m.activePeers]));
+      assert.deepEqual(byAlias, { mediaserver: 2, "gpu-2": 1 });
+      assert.equal(view.remote.active, 3);
+    }
+  });
+
+  it("wires comsHandler + sessionsHandler + machinesHandler end-to-end on startPiWsServer without inflating activePeers", async () => {
+    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", maxPeers: 8, enabled: true });
+    const server = await startServer({
+      machinesOptions: {
+        isEnabled: () => true,
+        loadMachines: () => [rec.machine],
+        resolveTargetImage: () => null,
+      },
+    });
+
+    async function sendHello(
+      ws: WebSocket,
+      payload: { sessionId: string; supervised: boolean; subagentChild?: boolean },
+    ): Promise<void> {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`timed out waiting for welcome (${payload.sessionId})`)), 3_000);
+        const onMsg = (raw: WebSocket.RawData) => {
+          const msg = JSON.parse(String(raw));
+          if (msg.type === "welcome") {
+            clearTimeout(timer);
+            ws.off("message", onMsg);
+            resolve();
+          }
+        };
+        ws.on("message", onMsg);
+        ws.send(
+          JSON.stringify({
+            type: "hello",
+            protocolVersion: 1,
+            sessionId: payload.sessionId,
+            project: "demo",
+            cwd: "/workspace",
+            backend: "podman",
+            supervised: payload.supervised,
+            ...(payload.subagentChild !== undefined ? { subagentChild: payload.subagentChild } : {}),
+            capabilities: ["session", "coms"],
+          }),
+        );
+      });
+    }
+
+    async function sendPeerRpc(ws: WebSocket, msgId: string, domain: string, method: string, params: Record<string, unknown>) {
+      return await new Promise<any>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`timed out waiting for rpc.response (${msgId})`)), 3_000);
+        const onMsg = (raw: WebSocket.RawData) => {
+          const msg = JSON.parse(String(raw));
+          if (msg.type === "rpc.response" && msg.msgId === msgId) {
+            clearTimeout(timer);
+            ws.off("message", onMsg);
+            if (!msg.ok) reject(new Error(`RPC ${method} failed: ${msg.error?.message ?? "unknown"}`));
+            else resolve(msg.result);
+          }
+        };
+        ws.on("message", onMsg);
+        ws.send(JSON.stringify({ type: "rpc.request", msgId, domain, method, params }));
+      });
+    }
+
+    async function openRemoteSocket() {
+      const tok = server.tokenStore.mint({ role: "peer", remote: true, machine: rec.machine.alias });
+      const conn = await connectWsPeer(server.port, tok.token);
+      assert.equal(conn.ok, true);
+      if (!conn.ok) throw new Error("failed to connect remote peer");
+      return conn.ws;
+    }
+
+    // 2 supervised remote peers (hello + coms.register)
+    for (const [idx, peerName] of [
+      [1, "remote-worker-1"],
+      [2, "remote-worker-2"],
+    ] as const) {
+      const ws = await openRemoteSocket();
+      const sid = `e2e-sup-${idx}`;
+      await sendHello(ws, { sessionId: sid, supervised: true });
+      await sendPeerRpc(ws, `reg-${idx}`, "coms", "coms.register", {
+        name: peerName,
+        project: "demo",
+        supervised: true,
+        remote: true,
+        machine: "mediaserver",
+      });
+    }
+
+    // 2 remote subagent child sockets (no coms.register)
+    for (const idx of [1, 2]) {
+      const ws = await openRemoteSocket();
+      await sendHello(ws, { sessionId: `e2e-sub-${idx}`, supervised: false, subagentChild: true });
+    }
+
+    // 1 non-supervised remote socket (no coms.register)
+    {
+      const ws = await openRemoteSocket();
+      await sendHello(ws, { sessionId: "e2e-unsup-1", supervised: false });
+    }
+
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline) {
+      const remoteSessions = server.sessionsHandler
+        .getSessions({ remoteCaller: false })
+        .filter((s) => s.remote === true && s.machine === "mediaserver");
+      if (remoteSessions.length === 5 && server.comsHandler.getActivePeersByMachine().mediaserver === 2) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    const allRemoteSessions = server.sessionsHandler
+      .getSessions({ remoteCaller: false })
+      .filter((s) => s.remote === true && s.machine === "mediaserver");
+    assert.equal(allRemoteSessions.length, 5);
+    assert.equal(server.comsHandler.getActivePeersByMachine().mediaserver, 2);
+
+    const [capRes, httpMachRes, rpcMachRes] = await Promise.all([
+      fetch(`http://127.0.0.1:${server.port}/api/coms/capacity`).then((r) => r.json() as Promise<any>),
+      fetch(`http://127.0.0.1:${server.port}/api/machines`).then((r) => r.json() as Promise<any>),
+      server.machinesHandler.onRpc!(loopbackRpcCtx, {
+        type: "rpc.request",
+        msgId: "req-e2e-list",
+        domain: "machines",
+        method: "machines.list",
+      }) as Promise<any>,
+    ]);
+
+    const hubCap = server.comsHandler.getPoolCapacity();
+    assert.equal(capRes.remote.active, 2);
+    assert.equal(capRes.machines[0].active, 2);
+    assert.equal(httpMachRes.machines[0].activePeers, 2);
+    assert.equal(httpMachRes.remote.active, 2);
+    assert.equal(rpcMachRes.machines[0].activePeers, 2);
+    assert.equal(rpcMachRes.remote.active, 2);
+    assert.equal(httpMachRes.machines[0].activePeers, hubCap.remote.active);
+    assert.equal(rpcMachRes.machines[0].activePeers, server.comsHandler.getActivePeersByMachine().mediaserver);
+  });
+
+  it("excludes remote subagent children and non-supervised sessions in PiDash collectMachines fallback", () => {
+    const { tmp, piClients } = makePidashCollectFixture();
+
+    const fallbackView = collectMachines(
+      {
+        defaultCwd: tmp,
+        getPiClients: () => piClients,
+        getLivePeers: () => [],
+        resolvePodmanTargetImage: () => null,
+        readRemoteMachineImageStatuses: () => ({}),
+      } as unknown as PidashApiDeps,
+      tmp,
+      { remoteCaller: false },
+    );
+    assert.equal(fallbackView.machines[0].alias, "mediaserver");
+    assert.equal(fallbackView.machines[0].activePeers, 1);
+    assert.equal(fallbackView.remote.active, 1);
+  });
+
+  it("aligns PiDash collectMachines activePeers with hub getPoolCapacity SSOT", () => {
+    const { tmp, piClients } = makePidashCollectFixture();
+    const hubCap = {
+      local: { active: 0, max: 5 },
+      remote: { active: 2, max: 8 },
+      total: { active: 2, max: 13 },
+      placementPreference: "remote" as const,
+      machines: [{ alias: "mediaserver", active: 2, max: 8, enabled: true }],
+    };
+
+    const ssotView = collectMachines(
+      {
+        defaultCwd: tmp,
+        getPiClients: () => piClients,
+        getLivePeers: () => [],
+        getPoolCapacity: () => hubCap,
+        resolvePodmanTargetImage: () => null,
+        readRemoteMachineImageStatuses: () => ({}),
+      } as unknown as PidashApiDeps,
+      tmp,
+      { remoteCaller: false },
+    );
+    assert.equal(ssotView.machines[0].activePeers, hubCap.machines[0].active);
+    assert.equal(ssotView.machines[0].activePeers, hubCap.remote.active);
+    assert.equal(ssotView.remote.active, hubCap.remote.active);
   });
 });

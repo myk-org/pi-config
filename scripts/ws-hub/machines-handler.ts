@@ -141,6 +141,8 @@ export interface MachinesHandlerOptions {
   lookupHostIps?: (host: string) => Promise<string[]>;
   /** Optional feature-gate override (tests). Defaults to `remote_machines_enabled` setting. */
   isEnabled?: () => boolean;
+  /** Authoritative per-machine active supervised peer counts from `comsHandler.getActivePeersByMachine()` (#1985). */
+  getActivePeersByMachine?: () => Readonly<Record<string, number>>;
   /** Authoritative hub pool-capacity snapshot from `comsHandler.getPoolCapacity()` (#1970). */
   getPoolCapacity?: () => PeerPoolCapacityBreakdown;
   /** Optional injectable Rex runner/env deps (tests). */
@@ -424,6 +426,27 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       });
     }
   };
+  let rexHostRegistryQueue: Promise<void> = Promise.resolve();
+  const reconcileRexHostUpdateBestEffort = (update: {
+    previousAlias: string;
+    nextAlias: string;
+  }): Promise<void> => {
+    const task = rexHostRegistryQueue.then(async () => {
+      const latestMachines = loadMachines();
+      const latestTarget = latestMachines.find((m) => m.alias === update.nextAlias);
+      if (latestTarget) {
+        await syncRexHostBestEffort(latestTarget);
+      }
+      if (
+        update.previousAlias !== update.nextAlias &&
+        !latestMachines.some((m) => m.alias === update.previousAlias)
+      ) {
+        await removeRexHostBestEffort(update.previousAlias);
+      }
+    });
+    rexHostRegistryQueue = task.catch(() => {});
+    return task;
+  };
   const loadHubTokenFn =
     opts.loadHubToken ??
     (() => {
@@ -634,9 +657,36 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
 
   function countActivePeersByMachine(): Map<string, number> {
     const counts = new Map<string, number>();
+    if (opts.getActivePeersByMachine) {
+      const byMachine = opts.getActivePeersByMachine() ?? {};
+      for (const [rawAlias, rawCount] of Object.entries(byMachine)) {
+        const alias = rawAlias.trim();
+        if (!alias || alias.toLowerCase() === "local") continue;
+        if (typeof rawCount === "number" && Number.isFinite(rawCount) && rawCount > 0) {
+          counts.set(alias, Math.floor(rawCount));
+        }
+      }
+      return counts;
+    }
+    if (opts.getPoolCapacity) {
+      const cap = opts.getPoolCapacity();
+      for (const m of cap?.machines ?? []) {
+        const alias = typeof m.alias === "string" ? m.alias.trim() : "";
+        if (!alias || alias.toLowerCase() === "local") continue;
+        if (typeof m.active === "number" && Number.isFinite(m.active) && m.active > 0) {
+          counts.set(alias, Math.floor(m.active));
+        }
+      }
+      return counts;
+    }
     const sessions = opts.sessionsHandler?.getSessions({ remoteCaller: false }) ?? [];
     for (const session of sessions) {
-      if (session.remote === true && session.machine) {
+      if (
+        session.remote === true &&
+        session.machine &&
+        session.supervised === true &&
+        session.subagentChild !== true
+      ) {
         counts.set(session.machine, (counts.get(session.machine) ?? 0) + 1);
       }
     }
@@ -659,7 +709,12 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     const seen = new Set<string>();
     const sessions = opts.sessionsHandler?.getSessions({ remoteCaller: false }) ?? [];
     for (const session of sessions) {
-      if (session.remote === true && session.machine === alias && session.supervised === true) {
+      if (
+        session.remote === true &&
+        session.machine === alias &&
+        session.supervised === true &&
+        session.subagentChild !== true
+      ) {
         const name = (session.cname || session.sessionId).trim();
         if (name && !seen.has(name)) {
           seen.add(name);
@@ -1551,10 +1606,10 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
             throw makeRpcError("persist_failed", saved.error);
           }
           if (renamed || connectionChanged) {
-            await syncRexHostBestEffort(normalized.value);
-            if (renamed) {
-              await removeRexHostBestEffort(existing.alias);
-            }
+            await reconcileRexHostUpdateBestEffort({
+              previousAlias: existing.alias,
+              nextAlias: normalized.value.alias,
+            });
           }
 
           if (connectionChanged) {

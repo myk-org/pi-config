@@ -269,9 +269,10 @@ export function registerEnforcement(
         }
       : parentBridgeUi
         ? {
-            select: (title, options) => {
+            select: (title, options, callOpts) => {
               promptedInThisCall = true;
               return parentBridgeUi.select(title, options, {
+                ...callOpts,
                 onAfkNote: (note) => {
                   remoteAfkNote = note;
                 },
