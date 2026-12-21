@@ -255,6 +255,7 @@ export interface ComsDomainHandler extends WsHubDomainHandler {
   readonly domain: "coms";
   getPeers(opts?: { project?: string; remoteCaller?: boolean; includeExplicit?: boolean }): ComsHubPeerCard[];
   getCoordinationSnapshot(opts?: { project?: string; remoteCaller?: boolean; includeExplicit?: boolean }): ComsCoordinationSnapshot;
+  getActivePeersByMachine(): Readonly<Record<string, number>>;
   getPoolCapacity(): PeerPoolCapacityBreakdown;
   getSupervisionRecords(opts?: { project?: string; remoteCaller?: boolean }): ComsSupervisionRecord[];
   getQueuedCount(targetSessionId: string): number;
@@ -1447,10 +1448,14 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     });
   }
 
-  function getPoolCapacity(): PeerPoolCapacityBreakdown {
+  function getActivePeersByMachine(): Readonly<Record<string, number>> {
     const { activeSupervised, activeKeys } = pruneCoordinationState({ emitSlotReleased: true });
     const activeSlots = getActiveSpawnSlots(activeKeys);
-    return buildPoolCapacity(computeActivePeersByMachine(activeSupervised, activeSlots));
+    return computeActivePeersByMachine(activeSupervised, activeSlots);
+  }
+
+  function getPoolCapacity(): PeerPoolCapacityBreakdown {
+    return buildPoolCapacity(getActivePeersByMachine());
   }
 
   function buildCoordinationSnapshot(queryOpts: {
@@ -2163,6 +2168,8 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     getPeers: queryPeers,
 
     getCoordinationSnapshot: buildCoordinationSnapshot,
+
+    getActivePeersByMachine,
 
     getPoolCapacity,
 

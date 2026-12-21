@@ -1016,6 +1016,7 @@ describe("PiDash /api/machines & /coms-machines pool capacity parity (#1970)", (
       assert.deepEqual(view.total, { active: 2, max: 40 });
       assert.equal(view.placementPreference, "remote");
     }
+    assert.equal(machRes.machines[0].activePeers, 1);
 
     // PiDash collectMachines consumes the exact hub snapshot when supplied via getPoolCapacity/poolCapacity
     const pidashView = collectMachines(
@@ -1033,5 +1034,6 @@ describe("PiDash /api/machines & /coms-machines pool capacity parity (#1970)", (
     assert.deepEqual(pidashView.remote, capRes.remote);
     assert.deepEqual(pidashView.total, capRes.total);
     assert.equal(pidashView.placementPreference, capRes.placementPreference);
+    assert.equal(pidashView.machines[0].activePeers, 1);
   });
 });
