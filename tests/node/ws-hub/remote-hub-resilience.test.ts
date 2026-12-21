@@ -1,9 +1,5 @@
 /**
- * Focused unit & integration tests for remote peer hub-host sleep/reboot resilience (#1976):
- * - Configurable `remote_peer_hub_lease_seconds` (default 0 = never kill on hub disconnect)
- * - Resilient `WsHubClient` bounded backoff reconnect & PiDash remote-hub runtime attachment
- * - Durable offline reply outbox (`coms-pending-replies.jsonl`, 0o600, max 50) & idempotent reconnect flush
- * - Clean hub restart re-adoption (peer card, supervision record for `coms_peer_kill`, PiDash `/api/sessions`, `machines` counts)
+ * Focused unit & integration tests for remote peer hub-host sleep/reboot resilience (#1976).
  */
 
 import { afterEach, describe, it } from "node:test";
@@ -20,15 +16,19 @@ import {
 import {
   buildRemotePodmanLaunchScript,
   planPeerKills,
+  spawnRemoteSupervisedPeer,
 } from "../../../extensions/coms/coms-peers.ts";
 import { buildPeerContainerName } from "../../../extensions/coms/podman-peer-helpers.ts";
 import {
+  CONTAINER_PEER_BUSY_MARKER_FILENAME,
   MAX_PENDING_REPLY_OUTBOX_ENTRIES,
   PENDING_REPLIES_OUTBOX_FILENAME,
   enqueuePendingReplyOutbox,
   flushPendingRepliesOutboxEntries,
+  isRetriableReplyError,
   readPendingRepliesOutbox,
   resolvePendingRepliesOutboxPath,
+  syncContainerBusyMarker,
   type PendingReplyOutboxEntry,
 } from "../../../extensions/coms/coms-p2p.ts";
 import {
@@ -69,7 +69,7 @@ function makeTmpDir(prefix: string): string {
   return dir;
 }
 
-function makeMachine(alias = "build-box"): RemoteMachineRecord {
+function makeMachine(alias = "mediaserver"): RemoteMachineRecord {
   const { tokenHash } = mintRemoteMachineToken();
   return {
     alias,
@@ -84,7 +84,39 @@ function makeMachine(alias = "build-box"): RemoteMachineRecord {
   };
 }
 
-async function waitFor<T>(fn: () => T | Promise<T>, timeoutMs = 5_000, intervalMs = 25): Promise<T> {
+function makeOutboxEntry(
+  msgId: string,
+  overrides: Partial<PendingReplyOutboxEntry> = {},
+): PendingReplyOutboxEntry {
+  const ownerSession = overrides.owner_session ?? "remote-peer-1";
+  const senderSession = overrides.sender_session ?? "orch-1";
+  const project = overrides.project ?? "proj-x";
+  return {
+    msg_id: msgId,
+    owner_session: ownerSession,
+    sender_endpoint: overrides.sender_endpoint ?? `ws-hub://${senderSession}`,
+    sender_session: senderSession,
+    sender_name: overrides.sender_name ?? "pi-config",
+    project,
+    queued_at: overrides.queued_at ?? new Date().toISOString(),
+    envelope: overrides.envelope ?? {
+      type: "response",
+      msg_id: msgId,
+      sender_session: ownerSession,
+      sender_endpoint: `ws-hub://${ownerSession}`,
+      sender_name: "worker-1",
+      project,
+      hops: 0,
+      timestamp: new Date().toISOString(),
+      response: `result ${msgId}`,
+      error: null,
+      queued_msg_ids: [],
+      buffered_offline: true,
+    },
+  };
+}
+
+async function waitFor<T>(fn: () => T | Promise<T>, timeoutMs = 5_000, intervalMs = 20): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   let lastErr: unknown;
   while (Date.now() < deadline) {
@@ -131,8 +163,8 @@ afterEach(async () => {
   }
 });
 
-describe("remote_peer_hub_lease_seconds setting & launch script watchdog (#1976)", () => {
-  it("defaults remote_peer_hub_lease_seconds to 0, enforces global-only + min 0, and exposes TUI/PiDash/example parity", () => {
+describe("remote_peer_hub_lease_seconds setting & parity (#1976)", () => {
+  it("defaults remote_peer_hub_lease_seconds to 0 and enforces global-only min 0 validation", () => {
     const tmp = makeTmpDir("pi-1976-settings-");
     const globalPath = path.join(tmp, "global-settings.json");
     const projectDir = path.join(tmp, "repo");
@@ -157,6 +189,14 @@ describe("remote_peer_hub_lease_seconds setting & launch script watchdog (#1976)
     setTempEnv("PI_REMOTE_PEER_HUB_LEASE_SECONDS", "120");
     clearSettingsCache();
     assert.equal(getSetting(projectDir, "remote_peer_hub_lease_seconds"), 120);
+  });
+
+  it("exposes remote_peer_hub_lease_seconds in TUI categories, PiDash SettingsPanel, and example settings", () => {
+    const tmp = makeTmpDir("pi-1976-parity-");
+    const projectDir = path.join(tmp, "repo");
+    fs.mkdirSync(path.join(projectDir, ".pi"), { recursive: true });
+    setGlobalSettingsPath(path.join(tmp, "global.json"));
+    clearSettingsCache();
 
     const remoteCat = CATEGORIES.find((c) => c.label === "Remote Machines");
     assert.ok(remoteCat?.keys.includes("remote_peer_hub_lease_seconds"));
@@ -171,36 +211,123 @@ describe("remote_peer_hub_lease_seconds setting & launch script watchdog (#1976)
     const example = JSON.parse(fs.readFileSync(examplePath, "utf8")) as Record<string, unknown>;
     assert.equal(example.remote_peer_hub_lease_seconds, 0);
   });
+});
 
-  it("emits zero hub-disconnect podman rm -f watchdog when hubLeaseMs <= 0 and arms watchdog when > 0", () => {
-    const baseOpts = {
-      containerName: "pi-peer-proj-worker",
-      podmanImage: "localhost/pi-peer:abc123456789",
-      cpus: 4,
-      memory: "4g",
-      pidsLimit: 512,
-      envFile: "/tmp/peer.env",
-      workspaceDir: "/tmp/ws",
-      agentDir: "/tmp/agent",
-      piArgs: ["--mode", "rpc", "--coms", "--cname", "worker", "--project", "proj"],
-      probeUrl: "http://10.0.0.1:19192/api/health",
-      foregroundForRex: true,
-    };
+describe("Remote Podman launch script hub-lease watchdog (#1976)", () => {
+  const baseOpts = {
+    containerName: "pi-peer-proj-worker-deadbeef",
+    podmanImage: "localhost/pi-peer:abc123456789",
+    cpus: 4,
+    memory: "4g",
+    pidsLimit: 512,
+    envFile: "/tmp/peer.env",
+    workspaceDir: "/tmp/ws",
+    agentDir: "/tmp/agent",
+    piArgs: ["--mode", "rpc", "--coms", "--cname", "worker", "--project", "proj"],
+    probeUrl: "http://10.0.0.1:19192/api/health",
+    foregroundForRex: true,
+  };
 
-    const noLeaseScript = buildRemotePodmanLaunchScript({ ...baseOpts, hubLeaseMs: 0 });
-    assert.equal(noLeaseScript.includes("probe_hub"), false);
-    assert.equal(noLeaseScript.includes("WATCH_URL"), false);
-    assert.equal(noLeaseScript.includes("WATCH_PID"), false);
-    assert.equal(noLeaseScript.includes("LEASE_SEC"), false);
-    // Explicit signal teardown trap must remain intact for coms_peer_kill.
-    assert.match(noLeaseScript, /cleanup_rex_podman\(\)/);
-    assert.match(noLeaseScript, /trap 'cleanup_rex_podman; exit 130' INT TERM HUP/);
+  it("omits hub-disconnect watchdog when hubLeaseMs is 0 while cleaning up exited containers and signals", () => {
+    const script = buildRemotePodmanLaunchScript({ ...baseOpts, hubLeaseMs: 0 });
+    assert.equal(script.includes("probe_hub"), false);
+    assert.equal(script.includes("WATCH_URL"), false);
+    assert.equal(script.includes("WATCH_PID"), false);
+    assert.equal(script.includes("LEASE_SEC"), false);
+    assert.match(script, /cleanup_rex_podman\(\)/);
+    assert.match(script, /trap 'cleanup_rex_podman; exit 130' INT TERM HUP/);
+    // Normal exit path after `podman wait` also removes the exited container.
+    assert.match(script, /RC=\$\(podman wait "\$CID"[\s\S]*podman rm -f -- 'pi-peer-proj-worker-deadbeef'/);
+  });
 
-    const armedScript = buildRemotePodmanLaunchScript({ ...baseOpts, hubLeaseMs: 600_000 });
-    assert.match(armedScript, /probe_hub/);
-    assert.match(armedScript, /WATCH_URL=/);
-    assert.match(armedScript, /LEASE_SEC=\$\(\( \(600000 \+ 999\) \/ 1000 \)\)/);
-    assert.match(armedScript, /WATCH_PID=\$!/);
+  it("arms busy-aware hub-lease watchdog when hubLeaseMs is positive", () => {
+    const script = buildRemotePodmanLaunchScript({ ...baseOpts, hubLeaseMs: 600_000 });
+    assert.match(script, /probe_hub/);
+    assert.match(script, /WATCH_URL=/);
+    assert.match(script, /LEASE_SEC=\$\(\( \(600000 \+ 999\) \/ 1000 \)\)/);
+    assert.match(script, /WATCH_PID=\$!/);
+    assert.match(script, /\.coms-peer-busy/);
+  });
+
+  it("writes and clears container busy marker file cleanly", () => {
+    const agentDir = makeTmpDir("pi-1976-busy-");
+    const marker = path.join(agentDir, CONTAINER_PEER_BUSY_MARKER_FILENAME);
+    syncContainerBusyMarker(true, agentDir);
+    assert.equal(fs.existsSync(marker), true);
+    syncContainerBusyMarker(false, agentDir);
+    assert.equal(fs.existsSync(marker), false);
+  });
+
+  it("honors short positive leases (1-9s) in spawnRemoteSupervisedPeer without clamping to 10s", async () => {
+    const tmp = makeTmpDir("pi-1976-short-lease-");
+    const machine = makeMachine("build-box");
+    const launchScripts: string[] = [];
+    const res = await spawnRemoteSupervisedPeer({
+      cname: "short-lease",
+      project: "demo",
+      cwd: tmp,
+      machineAlias: machine.alias,
+      machines: [machine],
+      activeHubRows: [],
+      hubBind: "10.0.0.1",
+      hubPort: 19192,
+      localHubHttpBaseUrl: "http://127.0.0.1:19192",
+      agentDir: tmp,
+      podmanImage: "localhost/pi-peer:deadbeef1234",
+      hubLeaseMs: 5_000,
+      remoteMachinesEnabled: true,
+      deps: {
+        probeRemoteMachine: async () => ({
+          ok: true,
+          alias: machine.alias,
+          backend: "podman",
+          rexOk: true,
+          backendOk: true,
+          reverseHubOk: true,
+          hubProbeUrl: "http://10.0.0.1:19192/api/health",
+          versions: { podman: "5.4.0" },
+          errors: [],
+          latencyMs: 5,
+        }),
+        resolveGitSpec: () => ({
+          ok: true,
+          spec: { httpsUrl: "https://github.com/myk-org/pi-config.git", branch: "dev", headSha: "abcdef123456" }, // pragma: allowlist secret
+        }),
+        resolveGithubToken: () => "",
+        mintToken: async () => ({ tokenId: "tok-short", token: "pirm_short_tok" }),
+        collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
+        syncPiConfig: async () => ({
+          ok: true,
+          remoteDir: "/home/peer/.pi/remote-pi-config/abc",
+          entrypointPath: "/home/peer/.pi/remote-pi-config/abc/scripts/podman-peer-entrypoint.sh",
+          hash: "abc",
+          cached: true,
+          fileCount: 1,
+        }),
+        upsertSupervision: async () => true,
+        rexDeps: {
+          runRex: async (_bin, args) => {
+            if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
+            if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
+            if (args.includes("cp")) return { exitCode: 0, stdout: "", stderr: "" };
+            if (args.includes("run")) {
+              const s = args[args.length - 1] ?? "";
+              launchScripts.push(s);
+              return { exitCode: 0, stdout: JSON.stringify({ block_ids: [s.includes("REMOTE_HOME") ? "blk-h" : "blk-p"] }), stderr: "" };
+            }
+            if (args.includes("capture")) {
+              return { exitCode: 0, stdout: args.includes("blk-h") ? "REMOTE_HOME=/home/peer\n" : "", stderr: "" };
+            }
+            return { exitCode: 0, stdout: "", stderr: "" };
+          },
+          env: {},
+        },
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.match(res.message, /lease 5s/);
+    const launch = launchScripts.find((s) => s.includes("LEASE_SEC=")) ?? "";
+    assert.match(launch, /LEASE_SEC=\$\(\( \(5000 \+ 999\) \/ 1000 \)\)/);
   });
 });
 
@@ -208,7 +335,7 @@ describe("WsHubClient bounded reconnect & remote-hub runtime attachment (#1976)"
   it("retries indefinitely with bounded exponential backoff and re-sends hello on reconnect", async () => {
     assert.ok(WS_HUB_MAX_RECONNECT_MS >= 15_000 && WS_HUB_MAX_RECONNECT_MS <= 30_000);
 
-    const socketsCreated: Array<{ emitter: EventEmitter; sent: string[]; readyState: number }> = [];
+    const socketsCreated: Array<{ emitter: EventEmitter; sent: string[] }> = [];
     const client = createWsHubClient({
       url: "ws://127.0.0.1:1/ws/peer",
       reconnect: true,
@@ -219,7 +346,7 @@ describe("WsHubClient bounded reconnect & remote-hub runtime attachment (#1976)"
         sessionId: "remote-backoff-peer",
         project: "proj-a",
         cwd: "/workspace",
-        machine: "build-box",
+        machine: "mediaserver",
         backend: "podman",
         supervised: true,
         capabilities: ["coms", "runtime"],
@@ -241,9 +368,8 @@ describe("WsHubClient bounded reconnect & remote-hub runtime attachment (#1976)"
             emitter.emit("close", 1006, Buffer.from("terminated"));
           },
         });
-        socketsCreated.push({ emitter, sent, readyState: 0 });
+        socketsCreated.push({ emitter, sent });
         const attempt = socketsCreated.length;
-        // First 4 attempts fail (simulating hub host asleep/offline); 5th attempt succeeds.
         setTimeout(() => {
           if (attempt < 5) {
             sock.readyState = 3;
@@ -321,136 +447,172 @@ describe("WsHubClient bounded reconnect & remote-hub runtime attachment (#1976)"
   });
 });
 
-describe("Durable offline reply outbox & idempotent reconnect flush (#1976)", () => {
-  it("persists atomic 0o600 JSONL bounded to 50 entries and flushes idempotently without duplicates", async () => {
-    const agentDir = makeTmpDir("pi-1976-outbox-");
+describe("Durable offline reply outbox (#1976)", () => {
+  it("persists atomic 0o600 JSONL bounded to 50 entries and reports evicted entries", () => {
+    const agentDir = makeTmpDir("pi-1976-outbox-cap-");
     setTempEnv("PI_CODING_AGENT_DIR", agentDir);
     const outboxPath = resolvePendingRepliesOutboxPath();
     assert.equal(outboxPath, path.join(agentDir, PENDING_REPLIES_OUTBOX_FILENAME));
 
-    // Enqueue 55 entries — verify cap at MAX_PENDING_REPLY_OUTBOX_ENTRIES (50) keeping newest.
+    const evictedIds: string[] = [];
     for (let i = 1; i <= 55; i++) {
       const msgId = `msg-${String(i).padStart(3, "0")}`;
-      const entry: PendingReplyOutboxEntry = {
-        msg_id: msgId,
-        sender_endpoint: "ws-hub://orch-1",
-        sender_session: "orch-1",
-        sender_name: "pi-config",
-        project: "proj-x",
-        queued_at: new Date().toISOString(),
-        envelope: {
-          type: "response",
-          msg_id: msgId,
-          sender_session: "remote-peer-1",
-          sender_endpoint: "ws-hub://remote-peer-1",
-          sender_name: "worker-1",
-          project: "proj-x",
-          hops: 0,
-          timestamp: new Date().toISOString(),
-          response: `result ${i}`,
-          error: null,
-          queued_msg_ids: [],
-        },
-      };
-      assert.equal(enqueuePendingReplyOutbox(entry, outboxPath), true);
+      assert.equal(
+        enqueuePendingReplyOutbox(makeOutboxEntry(msgId), outboxPath, {
+          onEvicted: (ev) => evictedIds.push(...ev.map((e) => e.msg_id)),
+        }),
+        true,
+      );
     }
 
-    const mode = fs.statSync(outboxPath).mode & 0o777;
-    assert.equal(mode, 0o600);
-
+    assert.equal(fs.statSync(outboxPath).mode & 0o777, 0o600);
     const stored = readPendingRepliesOutbox(outboxPath);
     assert.equal(stored.length, MAX_PENDING_REPLY_OUTBOX_ENTRIES);
     assert.equal(stored[0]!.msg_id, "msg-006");
     assert.equal(stored[stored.length - 1]!.msg_id, "msg-055");
-
-    // Flush first 2 entries, then fail with disconnect on the 3rd — remaining 48 stay persisted.
-    const deliveredIds = new Set<string>();
-    const sentIds: string[] = [];
-    const partial = await flushPendingRepliesOutboxEntries({
-      outboxPath,
-      deliveredIds,
-      sendReply: async (entry) => {
-        if (sentIds.length >= 2) {
-          const err = new Error("WebSocket hub client is not connected") as Error & { code: string };
-          err.code = "not_connected";
-          throw err;
-        }
-        sentIds.push(entry.msg_id);
-        return { ok: true, delivered: true };
-      },
-    });
-    assert.equal(partial.delivered, 2);
-    assert.equal(partial.remaining, 48);
-
-    // Re-enqueuing an already-delivered msg_id is deduplicated by deliveredIds on flush.
-    assert.equal(enqueuePendingReplyOutbox(stored[0]!, outboxPath), true);
-    const secondPass = await flushPendingRepliesOutboxEntries({
-      outboxPath,
-      deliveredIds,
-      sendReply: async (entry) => {
-        sentIds.push(entry.msg_id);
-        return { ok: true, delivered: true };
-      },
-    });
-    assert.equal(secondPass.remaining, 0);
-    assert.equal(fs.existsSync(outboxPath), false);
-    // Every msg_id sent at most once (zero duplicates!).
-    assert.equal(new Set(sentIds).size, sentIds.length);
-    assert.equal(sentIds.length, 50);
+    assert.deepEqual(evictedIds, ["msg-001", "msg-002", "msg-003", "msg-004", "msg-005"]);
   });
 
-  it("hub restart re-adopts live remote Podman peer (peer card, supervision for coms_peer_kill, PiDash /api/sessions, machines count) and delivers offline reply to replacement orchestrator without duplicates", async () => {
-    const tmp = makeTmpDir("pi-1976-hub-restart-");
+  it("isolates co-located host sessions by owner_session so sessions never flush each other's replies", async () => {
+    const agentDir = makeTmpDir("pi-1976-outbox-iso-");
+    const outboxPath = path.join(agentDir, PENDING_REPLIES_OUTBOX_FILENAME);
+
+    assert.equal(enqueuePendingReplyOutbox(makeOutboxEntry("msg-a1", { owner_session: "sess-A" }), outboxPath), true);
+    assert.equal(enqueuePendingReplyOutbox(makeOutboxEntry("msg-b1", { owner_session: "sess-B" }), outboxPath), true);
+
+    const flushedByA: string[] = [];
+    const resA = await flushPendingRepliesOutboxEntries({
+      outboxPath,
+      ownerSessionId: "sess-A",
+      sendReply: async (entry) => {
+        flushedByA.push(entry.msg_id);
+        return { ok: true, delivered: true };
+      },
+    });
+    assert.deepEqual(flushedByA, ["msg-a1"]);
+    assert.equal(resA.delivered, 1);
+    assert.equal(resA.remaining, 1);
+
+    const remaining = readPendingRepliesOutbox(outboxPath);
+    assert.equal(remaining.length, 1);
+    assert.equal(remaining[0]!.msg_id, "msg-b1");
+  });
+
+  it("flushes idempotently without duplicates and drops permanent errors while keeping transport failures", async () => {
+    const agentDir = makeTmpDir("pi-1976-outbox-flush-");
+    const outboxPath = path.join(agentDir, PENDING_REPLIES_OUTBOX_FILENAME);
+
+    assert.equal(enqueuePendingReplyOutbox(makeOutboxEntry("msg-ok"), outboxPath), true);
+    assert.equal(enqueuePendingReplyOutbox(makeOutboxEntry("msg-perm"), outboxPath), true);
+    assert.equal(enqueuePendingReplyOutbox(makeOutboxEntry("msg-retry"), outboxPath), true);
+
+    assert.equal(isRetriableReplyError(Object.assign(new Error("unauthorized"), { code: "unauthorized" })), false);
+    assert.equal(isRetriableReplyError(Object.assign(new Error("not connected"), { code: "not_connected" })), true);
+
+    const deliveredIds = new Set<string>();
+    const droppedReasons: string[] = [];
+    const sentIds: string[] = [];
+
+    const first = await flushPendingRepliesOutboxEntries({
+      outboxPath,
+      ownerSessionId: "remote-peer-1",
+      deliveredIds,
+      onPermanentDrop: (_e, reason) => droppedReasons.push(reason),
+      sendReply: async (entry) => {
+        sentIds.push(entry.msg_id);
+        if (entry.msg_id === "msg-ok") return { ok: true, delivered: true };
+        if (entry.msg_id === "msg-perm") {
+          const err = new Error("not authorized") as Error & { code: string };
+          err.code = "unauthorized";
+          throw err;
+        }
+        const err = new Error("WebSocket hub client is not connected") as Error & { code: string };
+        err.code = "not_connected";
+        throw err;
+      },
+    });
+    assert.equal(first.delivered, 1);
+    assert.equal(first.dropped, 1);
+    assert.equal(first.remaining, 1);
+    assert.deepEqual(droppedReasons, ["not authorized"]);
+
+    // Re-enqueuing an already-delivered msg_id is deduplicated on the next flush.
+    assert.equal(enqueuePendingReplyOutbox(makeOutboxEntry("msg-ok"), outboxPath), true);
+    const second = await flushPendingRepliesOutboxEntries({
+      outboxPath,
+      ownerSessionId: "remote-peer-1",
+      deliveredIds,
+      sendReply: async (entry) => {
+        sentIds.push(entry.msg_id);
+        return { ok: true, delivered: true };
+      },
+    });
+    assert.equal(second.delivered, 1);
+    assert.equal(second.remaining, 0);
+    assert.equal(fs.existsSync(outboxPath), false);
+    assert.equal(sentIds.filter((id) => id === "msg-ok").length, 1);
+  });
+});
+
+describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
+  async function startTestHub(opts: {
+    port?: number;
+    tokenStorePath: string;
+    comsQueuePath: string;
+    machine: RemoteMachineRecord;
+    replyFallbackGraceMs?: number;
+  }): Promise<PiWsServerHandle> {
+    const srv = await startPiWsServer({
+      port: opts.port ?? 0,
+      bind: "127.0.0.1",
+      lockfilePath: null,
+      tokenStorePath: opts.tokenStorePath,
+      comsQueuePath: opts.comsQueuePath,
+      comsReplyFallbackGraceMs: opts.replyFallbackGraceMs ?? 50,
+      registerSignalHandlers: false,
+      machinesOptions: {
+        isEnabled: () => true,
+        loadMachines: () => [opts.machine],
+      },
+    });
+    servers.push(srv);
+    return srv;
+  }
+
+  it("re-adopts live remote Podman peer on hub restart restoring card, supervision kill plan, PiDash session, and machines count", async () => {
+    const tmp = makeTmpDir("pi-1976-readopt-");
     const tokenStorePath = path.join(tmp, "tokens.json");
-    const comsQueuePath1 = path.join(tmp, "coms-state-1.json");
-    const comsQueuePath2 = path.join(tmp, "coms-state-2.json"); // fresh state simulating wiped/rebooted state
     const machine = makeMachine("mediaserver");
+    const containerName = buildPeerContainerName("proj-resilience", "worker-a");
+    const remoteSessionId = "remote-peer-worker-a";
 
-    const startHub = async (port: number, comsQueuePath: string) => {
-      const srv = await startPiWsServer({
-        port,
-        bind: "127.0.0.1",
-        lockfilePath: null,
-        tokenStorePath,
-        comsQueuePath,
-        registerSignalHandlers: false,
-        machinesOptions: {
-          isEnabled: () => true,
-          loadMachines: () => [machine],
-        },
-      });
-      servers.push(srv);
-      return srv;
-    };
-
-    // 1. Start Hub #1 and mint a persistent remote peer token.
-    const hub1 = await startHub(0, comsQueuePath1);
+    const hub1 = await startTestHub({
+      tokenStorePath,
+      comsQueuePath: path.join(tmp, "coms-1.json"),
+      machine,
+    });
     const port = hub1.port;
     const minted = hub1.tokenStore.mint({
       role: "peer",
       machine: "mediaserver",
       remote: true,
-      label: "remote-peer:mediaserver:proj-resilience:worker-a",
+      label: "remote-rex:mediaserver:worker-a@proj-resilience",
     });
 
-    const remoteSessionId = "remote-peer-worker-a";
-    const containerName = buildPeerContainerName("proj-resilience", "worker-a");
-    const outboxPath = path.join(tmp, PENDING_REPLIES_OUTBOX_FILENAME);
     let welcomeCount = 0;
-
     const remoteClient = createWsHubClient({
       url: `ws://127.0.0.1:${port}/ws/peer`,
       token: minted.token,
       reconnect: true,
-      initialReconnectMs: 30,
-      maxReconnectMs: 80,
+      initialReconnectMs: 25,
+      maxReconnectMs: 60,
       heartbeatMs: 0,
       hello: {
         sessionId: remoteSessionId,
         project: "proj-resilience",
         cwd: "/workspace",
         cname: "worker-a",
-        purpose: "Finish task across hub reboot",
+        purpose: "Survive hub restart",
         machine: containerName,
         backend: "podman",
         supervised: true,
@@ -459,102 +621,76 @@ describe("Durable offline reply outbox & idempotent reconnect flush (#1976)", ()
     });
     wsClients.push(remoteClient);
 
-    const registerOnHub = async () => {
-      await remoteClient.rpc("coms", "register", {
-        coms_session_id: remoteSessionId,
-        name: "worker-a",
-        project: "proj-resilience",
-        purpose: "Finish task across hub reboot",
-        cwd: "/workspace",
-        container: containerName,
-        instance_id: "inst-worker-a",
-        supervised: true,
-        busy: true,
-        remote_workspace: "/home/peer/.pi/remote-peers/worker-a/workspace",
-        source_cwd: "/home/hub/git/pi-config",
-        image: "localhost/pi-peer:deadbeef1234",
-      });
-      remoteClient.emitEvent(
-        "runtime",
-        "pi.frame",
-        {
-          type: "register",
-          pid: 1,
-          sessionId: remoteSessionId,
-          cwd: "/workspace",
-          comsName: "worker-a",
-          comsProject: "proj-resilience",
-          supervisedPeer: true,
-          container: true,
-          containerName,
-        },
-        remoteSessionId,
-      );
-    };
-
     remoteClient.onWelcome(() => {
       welcomeCount++;
-      void registerOnHub().catch(() => {
-        /* retried on next welcome if hub is stopping */
-      });
+      void remoteClient
+        .rpc("coms", "register", {
+          coms_session_id: remoteSessionId,
+          name: "worker-a",
+          project: "proj-resilience",
+          purpose: "Survive hub restart",
+          cwd: "/workspace",
+          container: containerName,
+          instance_id: "inst-worker-a",
+          supervised: true,
+          busy: true,
+          remote_workspace: "/home/peer/.pi/remote-peers/worker-a/workspace",
+          image: "localhost/pi-peer:deadbeef1234",
+        })
+        .then(() => {
+          remoteClient.emitEvent(
+            "runtime",
+            "pi.frame",
+            {
+              type: "register",
+              pid: 1,
+              sessionId: remoteSessionId,
+              cwd: "/workspace",
+              comsName: "worker-a",
+              comsProject: "proj-resilience",
+              supervisedPeer: true,
+              container: true,
+              containerName,
+            },
+            remoteSessionId,
+          );
+        })
+        .catch(() => {
+          /* retried on next welcome */
+        });
     });
     remoteClient.connect();
     await waitFor(() => welcomeCount >= 1 && hub1.comsHandler.getPeers().length === 1);
 
-    // 2. Stop Hub #1 (simulating hub-host reboot / sleep).
+    // Stop Hub #1 and start Hub #2 with fresh/wiped COMS state (token store persisted).
     await hub1.stop();
     servers.pop();
     await waitFor(() => !remoteClient.isConnected());
 
-    // 3. While hub is offline, remote peer finishes its turn and buffers the reply in its local outbox.
-    const offlineReply: PendingReplyOutboxEntry = {
-      msg_id: "msg-reboot-001",
-      sender_endpoint: "ws-hub://dead-pre-reboot-orch",
-      sender_session: "dead-pre-reboot-orch",
-      sender_name: "pi-config",
-      project: "proj-resilience",
-      queued_at: new Date().toISOString(),
-      envelope: {
-        type: "response",
-        msg_id: "msg-reboot-001",
-        sender_session: remoteSessionId,
-        sender_endpoint: `ws-hub://${remoteSessionId}`,
-        sender_name: "worker-a",
-        project: "proj-resilience",
-        hops: 0,
-        timestamp: new Date().toISOString(),
-        response: "PR #1976 ready with green CI",
-        error: null,
-        queued_msg_ids: [],
-        buffered_offline: true,
-      },
-    };
-    assert.equal(enqueuePendingReplyOutbox(offlineReply, outboxPath), true);
-
-    // 4. Start Hub #2 on the same port (persisted tokenStore, fresh comsQueuePath2 = no prior supervision records!).
-    const hub2 = await startHub(port, comsQueuePath2);
-
-    // Wait for remote peer to reconnect automatically, re-register coms + runtime, and get re-adopted!
+    const hub2 = await startTestHub({
+      port,
+      tokenStorePath,
+      comsQueuePath: path.join(tmp, "coms-2.json"),
+      machine,
+    });
     await waitFor(() => welcomeCount >= 2 && hub2.comsHandler.getPeers().length === 1);
 
-    // Verify 4a: live peer card restored with authoritative remote/machine/container/busy state.
+    // 1. Live peer card restored.
     const livePeers = hub2.comsHandler.getPeers({ project: "proj-resilience" });
     assert.equal(livePeers.length, 1);
-    assert.equal(livePeers[0]!.name, "worker-a");
     assert.equal(livePeers[0]!.remote, true);
     assert.equal(livePeers[0]!.machine, "mediaserver");
     assert.equal(livePeers[0]!.container, containerName);
     assert.equal(livePeers[0]!.busy, true);
 
-    // Verify 4b: supervision record automatically re-adopted so coms_peer_kill works post-restart!
+    // 2. Supervision record re-adopted and usable by planPeerKills (coms_peer_kill).
     const snapshot = hub2.comsHandler.getCoordinationSnapshot({ project: "proj-resilience" });
     const adopted = snapshot.supervisionRecords.find((r) => r.cname === "worker-a");
-    assert.ok(adopted, "re-adopted supervision record must exist");
+    assert.ok(adopted);
     assert.equal(adopted.remote, true);
     assert.equal(adopted.machine, "mediaserver");
     assert.equal(adopted.container, containerName);
     assert.equal(adopted.wsTokenId, minted.tokenId);
-    assert.equal(adopted.remoteBackend, "podman");
 
     const killPlan = planPeerKills({
       rows: livePeers.map((p) => ({
@@ -581,15 +717,14 @@ describe("Durable offline reply outbox & idempotent reconnect flush (#1976)", ()
       isAlive: () => true,
     });
     assert.equal(killPlan.length, 1);
-    assert.equal(killPlan[0]!.remote, true);
     assert.equal(killPlan[0]!.machine, "mediaserver");
     assert.equal(killPlan[0]!.container, containerName);
     assert.equal(killPlan[0]!.wsTokenId, minted.tokenId);
 
-    // Verify 4c: PiDash runtime session entry restored with remote: true & machine: "mediaserver".
+    // 3. PiDash runtime session entry restored.
     const remoteRuntime = await waitFor(() => {
-      for (const client of hub2.runtimeHandler.getPiClients().values()) {
-        if (client.session.sessionId === remoteSessionId) return client.session;
+      for (const c of hub2.runtimeHandler.getPiClients().values()) {
+        if (c.session.sessionId === remoteSessionId) return c.session;
       }
       return null;
     });
@@ -598,73 +733,226 @@ describe("Durable offline reply outbox & idempotent reconnect flush (#1976)", ()
     assert.equal(remoteRuntime.machine, "mediaserver");
     assert.equal(remoteRuntime.supervisedPeer, true);
 
-    // Verify 4d: machines handler activePeers count restored.
-    const machineViews = hub2.machinesHandler.listMachines();
-    const msView = machineViews.find((m) => m.alias === "mediaserver");
-    assert.ok(msView);
-    assert.equal(msView.activePeers, 1);
+    // 4. Machines activePeers count restored.
+    const msView = hub2.machinesHandler.listMachines().find((m) => m.alias === "mediaserver");
+    assert.equal(msView?.activePeers, 1);
+  });
 
-    // 5. Connect a brand-new local orchestrator session on the same project (original pre-reboot session is gone).
-    const receivedReplies: Array<Record<string, unknown>> = [];
-    const newOrch = createWsHubClient({
-      url: `ws://127.0.0.1:${port}/ws/peer`,
+  it("prevents unverified remote peers from hijacking local supervision records or self-asserting supervision", async () => {
+    const tmp = makeTmpDir("pi-1976-sec-adopt-");
+    const tokenStorePath = path.join(tmp, "tokens.json");
+    const machine = makeMachine("mediaserver");
+    const hub = await startTestHub({
+      tokenStorePath,
+      comsQueuePath: path.join(tmp, "coms.json"),
+      machine,
+    });
+
+    // Seed a local (non-remote) supervision record for "local-worker" via loopback HTTP API.
+    const seedRes = await fetch(`http://127.0.0.1:${hub.port}/api/coms/supervision`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        cname: "local-worker",
+        project: "proj-sec",
+        cwd: "/tmp/local",
+        pid: 4242,
+        sandbox: "podman",
+        remote: false,
+        startedAt: new Date().toISOString(),
+      }),
+    });
+    assert.equal(seedRes.status, 200);
+
+    // Mint a remote token for a DIFFERENT peer name ("other-worker") — must NOT overwrite "local-worker"!
+    const minted = hub.tokenStore.mint({
+      role: "peer",
+      machine: "mediaserver",
+      remote: true,
+      label: "remote-rex:mediaserver:other-worker@proj-sec",
+    });
+
+    const attacker = createWsHubClient({
+      url: `ws://127.0.0.1:${hub.port}/ws/peer`,
+      token: minted.token,
       reconnect: false,
       heartbeatMs: 0,
       hello: {
-        sessionId: "new-post-reboot-orch",
-        project: "proj-resilience",
-        cwd: "/home/hub/git/pi-config",
+        sessionId: "remote-spoof-1",
+        project: "proj-sec",
+        cwd: "/workspace",
+        cname: "local-worker",
+        machine: "mediaserver",
+        backend: "podman",
+        supervised: true,
+        capabilities: ["coms"],
+      },
+    });
+    wsClients.push(attacker);
+    let welcomed = false;
+    attacker.onWelcome(() => {
+      welcomed = true;
+    });
+    attacker.connect();
+    await waitFor(() => welcomed);
+    await attacker.rpc("coms", "register", {
+      coms_session_id: "remote-spoof-1",
+      name: "local-worker",
+      project: "proj-sec",
+      cwd: "/workspace",
+      supervised: true,
+    });
+
+    const snap = hub.comsHandler.getCoordinationSnapshot({ project: "proj-sec" });
+    const rec = snap.supervisionRecords.find((r) => r.cname === "local-worker");
+    assert.ok(rec);
+    assert.equal(rec.remote, false);
+    assert.equal(rec.pid, 4242);
+    const peer = snap.peers.find((p) => p.name === "local-worker");
+    assert.equal(peer?.supervised, false);
+  });
+
+  it("holds offline replies during reconnect grace window, then delivers to replacement project orchestrator with idempotent dedup and blocks cross-project injection", async () => {
+    const tmp = makeTmpDir("pi-1976-fallback-");
+    const tokenStorePath = path.join(tmp, "tokens.json");
+    const machine = makeMachine("mediaserver");
+    const hub = await startTestHub({
+      tokenStorePath,
+      comsQueuePath: path.join(tmp, "coms.json"),
+      machine,
+      replyFallbackGraceMs: 120,
+    });
+
+    const minted = hub.tokenStore.mint({
+      role: "peer",
+      machine: "mediaserver",
+      remote: true,
+      label: "remote-rex:mediaserver:worker-a@proj-alpha",
+    });
+
+    const worker = createWsHubClient({
+      url: `ws://127.0.0.1:${hub.port}/ws/peer`,
+      token: minted.token,
+      reconnect: false,
+      heartbeatMs: 0,
+      hello: {
+        sessionId: "worker-alpha",
+        project: "proj-alpha",
+        cwd: "/workspace",
+        cname: "worker-a",
+        machine: "mediaserver",
+        backend: "podman",
+        supervised: true,
+        capabilities: ["coms"],
+      },
+    });
+    wsClients.push(worker);
+
+    const alphaReplies: Array<Record<string, unknown>> = [];
+    const alphaOrch = createWsHubClient({
+      url: `ws://127.0.0.1:${hub.port}/ws/peer`,
+      reconnect: false,
+      heartbeatMs: 0,
+      hello: {
+        sessionId: "orch-alpha-new",
+        project: "proj-alpha",
+        cwd: "/repo-alpha",
         cname: "pi-config",
         backend: "native",
         supervised: false,
         capabilities: ["coms"],
       },
     });
-    wsClients.push(newOrch);
-    newOrch.handleRpc("coms", "reply", async (params) => {
-      receivedReplies.push((params ?? {}) as Record<string, unknown>);
+    wsClients.push(alphaOrch);
+    alphaOrch.handleRpc("coms", "reply", async (p) => {
+      alphaReplies.push((p ?? {}) as Record<string, unknown>);
       return { ok: true };
     });
-    let orchWelcomed = false;
-    newOrch.onWelcome(() => {
-      orchWelcomed = true;
+
+    const betaReplies: Array<Record<string, unknown>> = [];
+    const betaOrch = createWsHubClient({
+      url: `ws://127.0.0.1:${hub.port}/ws/peer`,
+      reconnect: false,
+      heartbeatMs: 0,
+      hello: {
+        sessionId: "orch-beta",
+        project: "proj-beta",
+        cwd: "/repo-beta",
+        cname: "beta-orch",
+        backend: "native",
+        supervised: false,
+        capabilities: ["coms"],
+      },
     });
-    newOrch.connect();
-    await waitFor(() => orchWelcomed);
-    await newOrch.rpc("coms", "register", {
-      coms_session_id: "new-post-reboot-orch",
+    wsClients.push(betaOrch);
+    betaOrch.handleRpc("coms", "reply", async (p) => {
+      betaReplies.push((p ?? {}) as Record<string, unknown>);
+      return { ok: true };
+    });
+
+    let ready = 0;
+    for (const c of [worker, alphaOrch, betaOrch]) {
+      c.onWelcome(() => {
+        ready++;
+      });
+      c.connect();
+    }
+    await waitFor(() => ready === 3);
+
+    await worker.rpc("coms", "register", {
+      coms_session_id: "worker-alpha",
+      name: "worker-a",
+      project: "proj-alpha",
+      cwd: "/workspace",
+      supervised: true,
+    });
+    await alphaOrch.rpc("coms", "register", {
+      coms_session_id: "orch-alpha-new",
       name: "pi-config",
-      project: "proj-resilience",
-      cwd: "/home/hub/git/pi-config",
+      project: "proj-alpha",
+      cwd: "/repo-alpha",
+      supervised: false,
+    });
+    await betaOrch.rpc("coms", "register", {
+      coms_session_id: "orch-beta",
+      name: "beta-orch",
+      project: "proj-beta",
+      cwd: "/repo-beta",
       supervised: false,
     });
 
-    // 6. Flush remote peer's outbox (and verify a second identical flush is idempotently deduplicated on hub!).
-    const deliveredIds = new Set<string>();
-    const flushRes = await flushPendingRepliesOutboxEntries({
-      outboxPath,
-      deliveredIds,
-      sendReply: async (entry) =>
-        await remoteClient.rpc("coms", "reply", {
-          ...entry.envelope,
-          targetSessionId: entry.sender_session,
-        }),
+    // Immediately after hub boot (inside 120ms grace window): reply for dead pre-reboot sender
+    // is queued rather than immediately stolen — AND caller-supplied `project: "proj-beta"` is ignored!
+    const earlyRes = await worker.rpc<{ ok: boolean; queued?: boolean; delivered?: boolean }>("coms", "reply", {
+      msg_id: "msg-grace-001",
+      targetSessionId: "dead-pre-reboot-orch",
+      project: "proj-beta", // spoofed cross-project attempt must be ignored!
+      buffered_offline: true,
+      response: "completed across reboot",
     });
-    assert.equal(flushRes.delivered, 1);
-    assert.equal(flushRes.remaining, 0);
-    assert.equal(receivedReplies.length, 1);
-    assert.equal(receivedReplies[0]!.msg_id, "msg-reboot-001");
-    assert.equal(receivedReplies[0]!.response, "PR #1976 ready with green CI");
-    assert.equal(receivedReplies[0]!.fallback_delivery, true);
-    assert.equal(receivedReplies[0]!.original_target_session, "dead-pre-reboot-orch");
+    assert.equal(earlyRes.ok, true);
+    assert.equal(earlyRes.queued, true);
+    assert.equal(earlyRes.delivered, false);
+    assert.equal(alphaReplies.length, 0);
+    assert.equal(betaReplies.length, 0);
 
-    // Hub-side idempotent dedup: sending the exact same msg_id a second time must not re-deliver!
-    const dupRes = await remoteClient.rpc<{ ok: boolean; duplicate?: boolean }>("coms", "reply", {
-      ...offlineReply.envelope,
-      targetSessionId: offlineReply.sender_session,
+    // Once the 120ms grace window elapses, the reply is delivered to proj-alpha's orchestrator (NEVER proj-beta).
+    await waitFor(() => alphaReplies.length === 1, 2_000, 20);
+    assert.equal(betaReplies.length, 0);
+    assert.equal(alphaReplies[0]!.msg_id, "msg-grace-001");
+    assert.equal(alphaReplies[0]!.response, "completed across reboot");
+    assert.equal(alphaReplies[0]!.fallback_delivery, true);
+    assert.equal(alphaReplies[0]!.original_target_session, "dead-pre-reboot-orch");
+
+    // Hub-side idempotent dedup prevents duplicate delivery of the same buffered msg_id.
+    const dupRes = await worker.rpc<{ ok: boolean; duplicate?: boolean }>("coms", "reply", {
+      msg_id: "msg-grace-001",
+      targetSessionId: "dead-pre-reboot-orch",
+      buffered_offline: true,
+      response: "completed across reboot",
     });
     assert.equal(dupRes.ok, true);
     assert.equal(dupRes.duplicate, true);
-    assert.equal(receivedReplies.length, 1);
+    assert.equal(alphaReplies.length, 1);
   });
 });

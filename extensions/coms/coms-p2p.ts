@@ -111,9 +111,13 @@ export const PENDING_SPAWN_TTL_MS = 5 * 60 * 1000;
 /** #1976: bounded local outbox for offline COMS replies (persisted atomic 0o600 JSONL). */
 export const MAX_PENDING_REPLY_OUTBOX_ENTRIES = 50;
 export const PENDING_REPLIES_OUTBOX_FILENAME = "coms-pending-replies.jsonl";
+export const CONTAINER_PEER_BUSY_MARKER_FILENAME = ".coms-peer-busy";
+const OUTBOX_LOCK_STALE_MS = 5_000;
+const OUTBOX_LOCK_WAIT_TIMEOUT_MS = 500;
 
 export interface PendingReplyOutboxEntry {
 	msg_id: string;
+	owner_session?: string;
 	sender_endpoint: string;
 	sender_session: string;
 	sender_name: string;
@@ -126,6 +130,79 @@ export function resolvePendingRepliesOutboxPath(agentDir?: string): string {
 	const trimmed = typeof agentDir === "string" ? agentDir.trim() : "";
 	const dir = trimmed || resolvePiAgentDir();
 	return path.join(dir, PENDING_REPLIES_OUTBOX_FILENAME);
+}
+
+/** Sync container-local busy marker so a positive remote hub-lease watchdog never kills a busy peer mid-task. */
+export function syncContainerBusyMarker(busy: boolean, agentDir?: string): void {
+	if (!agentDir && !(process.env.PI_COMS_CONTAINER_NAME || "").trim()) return;
+	const dir = (typeof agentDir === "string" && agentDir.trim()) || resolvePiAgentDir();
+	const markerPath = path.join(dir, CONTAINER_PEER_BUSY_MARKER_FILENAME);
+	try {
+		if (busy) {
+			fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+			fs.writeFileSync(markerPath, `${process.pid}\n`, { encoding: "utf8", mode: 0o600 });
+		} else {
+			try {
+				fs.unlinkSync(markerPath);
+			} catch (err: any) {
+				if (err?.code !== "ENOENT") throw err;
+			}
+		}
+	} catch (err: any) {
+		log.debug("coms_container_busy_marker_failed", { busy, error: err?.message ?? String(err) });
+	}
+}
+
+function withOutboxFileLock<T>(targetPath: string, fn: () => T): T {
+	const dir = path.dirname(targetPath);
+	const lockPath = `${targetPath}.lock`;
+	let lockFd: number | null = null;
+	const deadline = Date.now() + OUTBOX_LOCK_WAIT_TIMEOUT_MS;
+	const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+
+	try {
+		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+	} catch { /* best-effort */ }
+
+	while (lockFd === null) {
+		try {
+			lockFd = fs.openSync(lockPath, "wx", 0o600);
+			try {
+				fs.writeSync(lockFd, `${process.pid}\n`);
+			} catch { /* ignore */ }
+			break;
+		} catch (err: any) {
+			if (err?.code !== "EEXIST") break;
+			try {
+				const st = fs.statSync(lockPath);
+				if (Date.now() - st.mtimeMs > OUTBOX_LOCK_STALE_MS) {
+					try { fs.unlinkSync(lockPath); } catch { /* raced */ }
+					continue;
+				}
+			} catch {
+				// Lock disappeared — retry immediately.
+				continue;
+			}
+			if (Date.now() >= deadline) {
+				log.warn("coms_pending_replies_lock_timeout", { path: lockPath });
+				break;
+			}
+			try {
+				Atomics.wait(waitBuf, 0, 0, 10);
+			} catch {
+				break;
+			}
+		}
+	}
+
+	try {
+		return fn();
+	} finally {
+		if (lockFd !== null) {
+			try { fs.closeSync(lockFd); } catch { /* ignore */ }
+			try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
+		}
+	}
 }
 
 export function readPendingRepliesOutbox(outboxPath?: string): PendingReplyOutboxEntry[] {
@@ -155,9 +232,16 @@ export function readPendingRepliesOutbox(outboxPath?: string): PendingReplyOutbo
 				typeof parsed.envelope === "object"
 			) {
 				const id = parsed.msg_id.trim();
+				const ownerSession =
+					typeof parsed.owner_session === "string" && parsed.owner_session.trim()
+						? parsed.owner_session.trim()
+						: typeof (parsed.envelope as any).sender_session === "string" && (parsed.envelope as any).sender_session.trim()
+							? String((parsed.envelope as any).sender_session).trim()
+							: undefined;
 				byId.delete(id);
 				byId.set(id, {
 					msg_id: id,
+					...(ownerSession ? { owner_session: ownerSession } : {}),
 					sender_endpoint: parsed.sender_endpoint.trim(),
 					sender_session: typeof parsed.sender_session === "string" ? parsed.sender_session : "",
 					sender_name: typeof parsed.sender_name === "string" ? parsed.sender_name : "peer",
@@ -214,23 +298,51 @@ export function writePendingRepliesOutboxAtomic(
 	}
 }
 
-export function enqueuePendingReplyOutbox(entry: PendingReplyOutboxEntry, outboxPath?: string): boolean {
-	const existing = readPendingRepliesOutbox(outboxPath).filter((item) => item.msg_id !== entry.msg_id);
-	existing.push(entry);
-	const bounded =
-		existing.length > MAX_PENDING_REPLY_OUTBOX_ENTRIES
-			? existing.slice(-MAX_PENDING_REPLY_OUTBOX_ENTRIES)
-			: existing;
-	const ok = writePendingRepliesOutboxAtomic(bounded, outboxPath);
-	if (ok) {
-		log.info("coms_pending_reply_enqueued", {
-			msgId: entry.msg_id,
-			sender: entry.sender_name,
-			project: entry.project,
-			outboxSize: bounded.length,
-		});
-	}
-	return ok;
+export function enqueuePendingReplyOutbox(
+	entry: PendingReplyOutboxEntry,
+	outboxPath?: string,
+	opts?: { onEvicted?: (evicted: PendingReplyOutboxEntry[]) => void },
+): boolean {
+	const target = outboxPath || resolvePendingRepliesOutboxPath();
+	return withOutboxFileLock(target, () => {
+		const normalized: PendingReplyOutboxEntry = {
+			...entry,
+			...(entry.owner_session
+				? { owner_session: entry.owner_session }
+				: entry.envelope?.sender_session
+					? { owner_session: entry.envelope.sender_session }
+					: {}),
+		};
+		const existing = readPendingRepliesOutbox(target).filter((item) => item.msg_id !== normalized.msg_id);
+		existing.push(normalized);
+		let evicted: PendingReplyOutboxEntry[] = [];
+		let bounded = existing;
+		if (existing.length > MAX_PENDING_REPLY_OUTBOX_ENTRIES) {
+			const overflow = existing.length - MAX_PENDING_REPLY_OUTBOX_ENTRIES;
+			evicted = existing.slice(0, overflow);
+			bounded = existing.slice(overflow);
+		}
+		const ok = writePendingRepliesOutboxAtomic(bounded, target);
+		if (ok) {
+			if (evicted.length > 0) {
+				log.warn("coms_pending_replies_outbox_evicted", {
+					evictedCount: evicted.length,
+					evictedMsgIds: evicted.map((e) => e.msg_id),
+					maxEntries: MAX_PENDING_REPLY_OUTBOX_ENTRIES,
+				});
+				try {
+					opts?.onEvicted?.(evicted);
+				} catch { /* best-effort */ }
+			}
+			log.info("coms_pending_reply_enqueued", {
+				msgId: normalized.msg_id,
+				sender: normalized.sender_name,
+				project: normalized.project,
+				outboxSize: bounded.length,
+			});
+		}
+		return ok;
+	});
 }
 
 function isReplyAcceptedResult(res: unknown): boolean {
@@ -241,6 +353,22 @@ function isReplyAcceptedResult(res: unknown): boolean {
 	return true;
 }
 
+const RETRIABLE_REPLY_REJECTION_REASONS = new Set([
+	"unknown_target",
+	"persist_failed",
+	"offline_targets_limit",
+	"queue_full",
+	"recipient_offline",
+	"grace_window_pending",
+]);
+
+export function isRetriableReplyRejection(res: unknown): boolean {
+	if (!res || typeof res !== "object") return false;
+	const r = res as Record<string, unknown>;
+	if (r.ok !== false) return false;
+	return typeof r.reason === "string" && RETRIABLE_REPLY_REJECTION_REASONS.has(r.reason);
+}
+
 function isTransportDisconnectedError(err: unknown): boolean {
 	const code = typeof (err as any)?.code === "string" ? String((err as any).code) : "";
 	if (code === "not_connected" || code === "connection_closed" || code === "send_failed") return true;
@@ -248,30 +376,51 @@ function isTransportDisconnectedError(err: unknown): boolean {
 	return /not connected|connection closed|socket closed/i.test(msg);
 }
 
+export function isRetriableReplyError(err: unknown): boolean {
+	if (isTransportDisconnectedError(err)) return true;
+	const code = typeof (err as any)?.code === "string" ? String((err as any).code) : "";
+	if (code === "timeout" || code === "peer_offline") return true;
+	const msg = err instanceof Error ? err.message : String(err ?? "");
+	return /timed out|ECONNREFUSED|ECONNRESET|EPIPE|ETIMEDOUT/i.test(msg);
+}
+
+function entryOwnedBySession(entry: PendingReplyOutboxEntry, ownerSessionId?: string): boolean {
+	if (!ownerSessionId) return true;
+	const entryOwner = entry.owner_session || entry.envelope?.sender_session;
+	if (!entryOwner) return Boolean((process.env.PI_COMS_CONTAINER_NAME || "").trim());
+	return entryOwner === ownerSessionId;
+}
+
 export async function flushPendingRepliesOutboxEntries(opts: {
 	outboxPath?: string;
+	ownerSessionId?: string;
 	sendReply: (entry: PendingReplyOutboxEntry) => Promise<unknown>;
 	deliveredIds?: Set<string>;
 	onDelivered?: (entry: PendingReplyOutboxEntry, res: unknown) => void;
-}): Promise<{ attempted: number; delivered: number; remaining: number }> {
+	onPermanentDrop?: (entry: PendingReplyOutboxEntry, reason: string) => void;
+}): Promise<{ attempted: number; delivered: number; dropped: number; remaining: number }> {
 	const target = opts.outboxPath || resolvePendingRepliesOutboxPath();
-	const snapshot = readPendingRepliesOutbox(target);
-	if (snapshot.length === 0) return { attempted: 0, delivered: 0, remaining: 0 };
+	const allSnapshot = readPendingRepliesOutbox(target);
+	const ownedSnapshot = allSnapshot.filter((entry) => entryOwnedBySession(entry, opts.ownerSessionId));
+	if (ownedSnapshot.length === 0) {
+		return { attempted: 0, delivered: 0, dropped: 0, remaining: allSnapshot.length };
+	}
 
-	const deliveredThisPass = new Set<string>();
+	const removeIds = new Set<string>();
 	let attempted = 0;
 	let delivered = 0;
+	let dropped = 0;
 
-	for (const entry of snapshot) {
+	for (const entry of ownedSnapshot) {
 		if (opts.deliveredIds?.has(entry.msg_id)) {
-			deliveredThisPass.add(entry.msg_id);
+			removeIds.add(entry.msg_id);
 			continue;
 		}
 		attempted++;
 		try {
 			const res = await opts.sendReply(entry);
 			if (isReplyAcceptedResult(res)) {
-				deliveredThisPass.add(entry.msg_id);
+				removeIds.add(entry.msg_id);
 				delivered++;
 				if (opts.deliveredIds) {
 					opts.deliveredIds.add(entry.msg_id);
@@ -283,28 +432,50 @@ export async function flushPendingRepliesOutboxEntries(opts: {
 				try {
 					opts.onDelivered?.(entry, res);
 				} catch { /* best-effort */ }
+			} else if (!isRetriableReplyRejection(res)) {
+				const reason = typeof (res as any)?.reason === "string" ? (res as any).reason : "permanent_rejection";
+				removeIds.add(entry.msg_id);
+				dropped++;
+				log.warn("coms_pending_reply_dropped_permanent", { msgId: entry.msg_id, reason });
+				try {
+					opts.onPermanentDrop?.(entry, reason);
+				} catch { /* best-effort */ }
 			}
 		} catch (err) {
 			if (isTransportDisconnectedError(err)) {
 				break;
 			}
+			if (!isRetriableReplyError(err)) {
+				const reason = err instanceof Error ? err.message : String(err ?? "permanent_error");
+				removeIds.add(entry.msg_id);
+				dropped++;
+				log.warn("coms_pending_reply_dropped_permanent", { msgId: entry.msg_id, reason });
+				try {
+					opts.onPermanentDrop?.(entry, reason);
+				} catch { /* best-effort */ }
+			}
 		}
 	}
 
-	if (deliveredThisPass.size === 0) {
-		return { attempted, delivered: 0, remaining: snapshot.length };
+	if (removeIds.size === 0) {
+		return { attempted, delivered: 0, dropped: 0, remaining: allSnapshot.length };
 	}
 
-	// Re-read disk so entries enqueued concurrently during async flush are preserved.
-	const latest = readPendingRepliesOutbox(target);
-	const remainingEntries = latest.filter((item) => !deliveredThisPass.has(item.msg_id));
-	writePendingRepliesOutboxAtomic(remainingEntries, target);
+	// Coordinated read-merge-write under file lock preserves other sessions' entries
+	// and any entries enqueued concurrently while async RPCs were in flight.
+	const remainingCount = withOutboxFileLock(target, () => {
+		const latest = readPendingRepliesOutbox(target);
+		const remainingEntries = latest.filter((item) => !removeIds.has(item.msg_id));
+		writePendingRepliesOutboxAtomic(remainingEntries, target);
+		return remainingEntries.length;
+	});
 	log.info("coms_pending_replies_flushed", {
 		attempted,
 		delivered,
-		remaining: remainingEntries.length,
+		dropped,
+		remaining: remainingCount,
 	});
-	return { attempted, delivered, remaining: remainingEntries.length };
+	return { attempted, delivered, dropped, remaining: remainingCount };
 }
 
 
@@ -1654,13 +1825,24 @@ export function createComsPeerRuntime(
 	let wsHubClientOwned = false;
 	let outboxFlushInFlight: Promise<void> | null = null;
 	const deliveredOutboxMsgIds = new Set<string>();
-	const receivedOrphanReplyIds = new Set<string>();
+	const receivedReplyMsgIds = new Set<string>();
+
+	function markReceivedReplyMsgId(msgId: string): void {
+		if (!msgId) return;
+		receivedReplyMsgIds.add(msgId);
+		while (receivedReplyMsgIds.size > 500) {
+			const oldest = receivedReplyMsgIds.values().next().value;
+			if (oldest !== undefined) receivedReplyMsgIds.delete(oldest);
+		}
+	}
 
 	function flushOutboxIfConnected(): Promise<void> {
-		if (shuttingDown || !wsHubClient?.isConnected()) return Promise.resolve();
+		if (shuttingDown || !wsHubClient?.isConnected() || !identity) return Promise.resolve();
 		if (outboxFlushInFlight) return outboxFlushInFlight;
+		const ownSid = identity.coms_session_id;
 		const run = flushPendingRepliesOutboxEntries({
 			outboxPath: resolvePendingRepliesOutboxPath(),
+			ownerSessionId: ownSid,
 			deliveredIds: deliveredOutboxMsgIds,
 			sendReply: async (entry) => {
 				return await sendEnvelope(entry.sender_endpoint, {
@@ -1684,6 +1866,18 @@ export function createComsPeerRuntime(
 							? "queued_on_hub"
 							: "replied_after_reconnect",
 					error: entry.envelope.error ?? null,
+				});
+			},
+			onPermanentDrop: (entry, reason) => {
+				const payloadVal = entry.envelope.response;
+				appendComsHistory({
+					direction: "response_out",
+					msg_id: entry.msg_id,
+					peer: entry.sender_name,
+					...(entry.project ? { peer_project: entry.project } : {}),
+					preview: truncatePreview(typeof payloadVal === "string" ? payloadVal : JSON.stringify(payloadVal ?? "")),
+					status: `error: ${reason}`,
+					error: reason,
 				});
 			},
 		})
@@ -1963,6 +2157,7 @@ export function createComsPeerRuntime(
 			identity.task_store_path = taskStorePath;
 			const workload = ownWorkload();
 			const busy = processingInbound || isAgentBusy(busyCtx ?? ctx);
+			syncContainerBusyMarker(busy);
 			const containerName = (process.env.PI_COMS_CONTAINER_NAME || "").trim() || undefined;
 			const hostPidParsed = Number.parseInt((process.env.PI_COMS_HOST_PID || "").trim(), 10);
 			const hostPid = Number.isInteger(hostPidParsed) && hostPidParsed > 0 ? hostPidParsed : undefined;
@@ -3065,6 +3260,12 @@ export function createComsPeerRuntime(
 	}
 
 	function handleResponse(socket: RpcSocketLike, env: ResponseEnvelope): void {
+		const isRecoveredReplay = env.fallback_delivery === true || env.buffered_offline === true;
+		if (isRecoveredReplay && env.msg_id && receivedReplyMsgIds.has(env.msg_id)) {
+			log.debug("coms_duplicate_recovered_reply_ignored", { msgId: env.msg_id });
+			ackOk(socket, env.msg_id);
+			return;
+		}
 		const pending = pendingReplies.get(env.msg_id);
 		if (pending?.internal) {
 			if (pending.timer) {
@@ -3083,6 +3284,7 @@ export function createComsPeerRuntime(
 			if (set) { set.delete(env.msg_id); if (set.size === 0) pendingOutbound.delete(pending.target_name); }
 		}
 		if (pending) {
+			markReceivedReplyMsgId(env.msg_id);
 			if (pending.timer) {
 				try { clearTimeout(pending.timer); } catch { /* ignore */ }
 				pending.timer = null;
@@ -3165,16 +3367,15 @@ export function createComsPeerRuntime(
 				env.error !== "bundled" &&
 				env.error !== "queue_cleared" &&
 				env.error !== "steered" &&
-				!receivedOrphanReplyIds.has(env.msg_id)
+				!receivedReplyMsgIds.has(env.msg_id)
 			) {
-				receivedOrphanReplyIds.add(env.msg_id);
-				while (receivedOrphanReplyIds.size > 200) {
-					const oldest = receivedOrphanReplyIds.values().next().value;
-					if (oldest !== undefined) receivedOrphanReplyIds.delete(oldest);
-				}
+				markReceivedReplyMsgId(env.msg_id);
+				const knownPeerCard = peerCards.get(env.sender_session);
+				const verifiedSameProjectSender = Boolean(knownPeerCard || knownPeerSessions.has(env.sender_session));
 				const senderName =
+					knownPeerCard?.name ||
+					knownPeerSessions.get(env.sender_session) ||
 					(typeof env.sender_name === "string" && env.sender_name.trim()) ||
-					peerCards.get(env.sender_session)?.name ||
 					env.sender_session;
 				const recoveredOffline = env.fallback_delivery === true || env.buffered_offline === true;
 				appendComsHistory({
@@ -3190,7 +3391,7 @@ export function createComsPeerRuntime(
 							: "replied_orphan",
 					error: env.error ?? null,
 				});
-				if (recoveredOffline) {
+				if (recoveredOffline && verifiedSameProjectSender) {
 					const selfName = sanitizeComsName(identity?.name ?? "?");
 					const queuedMsgIds: string[] = Array.isArray(env.queued_msg_ids)
 						? env.queued_msg_ids.filter((id: unknown) => typeof id === "string")
@@ -6419,6 +6620,7 @@ Do not respond to this message.`;
 
 			const outboxEntry: PendingReplyOutboxEntry = {
 				msg_id: inbound.msg_id,
+				owner_session: ident.coms_session_id,
 				sender_endpoint: inbound.sender_endpoint,
 				sender_session: inbound.sender_session,
 				sender_name: inbound.sender_name,
@@ -6427,6 +6629,8 @@ Do not respond to this message.`;
 				queued_at: nowIso(),
 			};
 			let replyAccepted = false;
+			let shouldBuffer = false;
+			let permanentFailureReason: string | null = null;
 			try {
 				const replyRes = await sendEnvelope(inbound.sender_endpoint, respEnv);
 				replyAccepted = isReplyAcceptedResult(replyRes);
@@ -6446,28 +6650,76 @@ Do not respond to this message.`;
 						status: error ? `error: ${error}` : ((replyRes as any)?.queued ? "queued_on_hub" : "replied"),
 						error: error,
 					});
-				} else {
+				} else if (isRetriableReplyRejection(replyRes)) {
+					shouldBuffer = true;
 					log.warn("outbound_response_deferred_to_outbox", {
 						msgId: inbound.msg_id,
 						reason: (replyRes as any)?.reason ?? "unaccepted",
 					});
+				} else {
+					permanentFailureReason = typeof (replyRes as any)?.reason === "string"
+						? String((replyRes as any).reason)
+						: "reply_rejected";
+					log.error("outbound_response_failed", inbound.msg_id, permanentFailureReason);
 				}
 			} catch (e: any) {
-				log.warn("outbound_response_buffered_offline", {
-					msgId: inbound.msg_id,
-					error: e?.message ?? String(e),
-				});
+				const errMsg = e?.message ?? String(e);
+				const intentionalShutdownClose = shuttingDown && /client closed/i.test(errMsg);
+				if (!intentionalShutdownClose && isRetriableReplyError(e)) {
+					shouldBuffer = true;
+					log.warn("outbound_response_buffered_offline", {
+						msgId: inbound.msg_id,
+						error: errMsg,
+					});
+				} else {
+					permanentFailureReason = errMsg;
+					log.error("outbound_response_failed", inbound.msg_id, errMsg);
+				}
 			}
-			if (!replyAccepted && !isStale()) {
-				enqueuePendingReplyOutbox(outboxEntry, resolvePendingRepliesOutboxPath());
+			if (!replyAccepted && shouldBuffer) {
+				const persisted = enqueuePendingReplyOutbox(outboxEntry, resolvePendingRepliesOutboxPath(), {
+					onEvicted: (evicted) => {
+						for (const ev of evicted) {
+							appendComsHistory({
+								direction: "response_out",
+								msg_id: ev.msg_id,
+								peer: ev.sender_name,
+								...(ev.project ? { peer_project: ev.project } : {}),
+								preview: truncatePreview(
+									typeof ev.envelope?.response === "string"
+										? ev.envelope.response
+										: JSON.stringify(ev.envelope?.response ?? ""),
+								),
+								status: "outbox_evicted",
+								error: "outbox_capacity_exceeded",
+							});
+						}
+					},
+				});
+				if (!persisted) {
+					log.error("outbound_response_outbox_persist_failed", {
+						msgId: inbound.msg_id,
+						sender: inbound.sender_name,
+					});
+				}
 				appendComsHistory({
 					direction: "response_out",
 					msg_id: inbound.msg_id,
 					peer: inbound.sender_name,
 					...(resolveVerifiedPeerProject(inbound.sender_session) ? { peer_project: resolveVerifiedPeerProject(inbound.sender_session) } : {}),
 					preview: truncatePreview(typeof payload === "string" ? payload : JSON.stringify(payload ?? "")),
-					status: "buffered_offline",
-					error: error,
+					status: persisted ? "buffered_offline" : "outbox_persist_failed",
+					error: persisted ? error : (error ?? "outbox_persist_failed"),
+				});
+			} else if (!replyAccepted && permanentFailureReason) {
+				appendComsHistory({
+					direction: "response_out",
+					msg_id: inbound.msg_id,
+					peer: inbound.sender_name,
+					...(resolveVerifiedPeerProject(inbound.sender_session) ? { peer_project: resolveVerifiedPeerProject(inbound.sender_session) } : {}),
+					preview: truncatePreview(typeof payload === "string" ? payload : JSON.stringify(payload ?? "")),
+					status: `error: ${permanentFailureReason}`,
+					error: permanentFailureReason,
 				});
 			}
 
@@ -7098,6 +7350,7 @@ Do not respond to this message.`;
 		);
 	}
 	async function cleanShutdown(stopOptions?: ComsPeerStopOptions): Promise<void> {
+		syncContainerBusyMarker(false);
 		const isReloadShutdown = stopOptions?.reason === "reload";
 		if (shuttingDown) {
 			if (!isReloadShutdown) {

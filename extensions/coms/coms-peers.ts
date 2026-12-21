@@ -2201,12 +2201,17 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
     "}",
     "fail_since=0; backoff=2",
     'while podman inspect -f "{{.State.Running}}" -- "$1" 2>/dev/null | grep -q true; do',
-    '  if probe_hub "$2"; then',
+    '  if [ -n "${4:-}" ] && [ -f "$4/.coms-peer-busy" ]; then',
+    "    fail_since=0; backoff=2; sleep 15",
+    '  elif probe_hub "$2"; then',
     "    fail_since=0; backoff=2; sleep 15",
     "  else",
     "    now=$(date +%s)",
     '    [ "$fail_since" -eq 0 ] && fail_since=$now',
     '    if [ $((now - fail_since)) -ge "$3" ]; then',
+    '      if [ -n "${4:-}" ] && [ -f "$4/.coms-peer-busy" ]; then',
+    "        fail_since=0; backoff=2; sleep 15; continue",
+    "      fi",
     '      podman rm -f -- "$1" >/dev/null 2>&1 || true',
     "      exit 0",
     "    fi",
@@ -2278,7 +2283,7 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
   if (!leaseEnabled) {
     // Hub lease disabled (0): skip the hub-disconnect kill watchdog so the container survives
     // hub-host sleep/suspend/reboot indefinitely until explicitly stopped via coms_peer_kill,
-    // while still cleaning up the container and staged Qodo credentials on signal/exit.
+    // while still removing exited containers and staged Qodo credentials on signal or normal exit.
     return [
       ...baseLines,
       `podman logs -f "$CID" &`,
@@ -2287,17 +2292,18 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
       `trap 'cleanup_rex_podman; exit 130' INT TERM HUP`,
       `RC=$(podman wait "$CID" 2>/dev/null || echo 1)`,
       `case "$RC" in ''|*[!0-9]*) RC=0 ;; esac`,
-      `kill "$LOG_PID" 2>/dev/null || true${qodoCleanupCmd}`,
+      `kill "$LOG_PID" 2>/dev/null || true`,
+      `podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true${qodoCleanupCmd}`,
       `exit "$RC"`,
     ].join("\n");
   }
 
   return [
     ...baseLines,
-    // Arm hub-lease orphan watchdog + signal cleanup so Rex block teardown or hub disconnect always removes the container and staged Qodo credentials.
+    // Arm hub-lease orphan watchdog + signal cleanup so Rex block teardown or prolonged idle hub disconnect removes the container and staged Qodo credentials.
     `WATCH_URL=${shellQuotePosix(opts.probeUrl)}`,
     `LEASE_SEC=$(( (${safeLeaseMs} + 999) / 1000 ))`,
-    `/bin/sh -c ${shellQuotePosix(podmanWatchdogBody)} _ ${quotedContainer} "$WATCH_URL" "$LEASE_SEC" </dev/null >/dev/null 2>&1 &`,
+    `/bin/sh -c ${shellQuotePosix(podmanWatchdogBody)} _ ${quotedContainer} "$WATCH_URL" "$LEASE_SEC" ${quotedAgentDir} </dev/null >/dev/null 2>&1 &`,
     `WATCH_PID=$!`,
     `podman logs -f "$CID" &`,
     `LOG_PID=$!`,
@@ -2305,7 +2311,8 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
     `trap 'cleanup_rex_podman; exit 130' INT TERM HUP`,
     `RC=$(podman wait "$CID" 2>/dev/null || echo 1)`,
     `case "$RC" in ''|*[!0-9]*) RC=0 ;; esac`,
-    `kill "$WATCH_PID" "$LOG_PID" 2>/dev/null || true${qodoCleanupCmd}`,
+    `kill "$WATCH_PID" "$LOG_PID" 2>/dev/null || true`,
+    `podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true${qodoCleanupCmd}`,
     `exit "$RC"`,
   ].join("\n");
 }
@@ -2916,7 +2923,7 @@ async function spawnRemotePeerViaRex(
     const safeSlug = `${cname}@${project}`.replace(/[^A-Za-z0-9._@-]/g, "_");
     const rawHubLeaseMs = args.hubLeaseMs ?? DEFAULT_REMOTE_HUB_LEASE_MS;
     const hubLeaseMs =
-      Number.isFinite(rawHubLeaseMs) && rawHubLeaseMs > 0 ? Math.max(10_000, Math.floor(rawHubLeaseMs)) : 0;
+      Number.isFinite(rawHubLeaseMs) && rawHubLeaseMs > 0 ? Math.max(1_000, Math.floor(rawHubLeaseMs)) : 0;
     const instanceId = randomUUID();
     const containerName = buildPeerContainerName(project, cname);
 
@@ -3209,8 +3216,20 @@ async function spawnRemotePeerViaRex(
       hasHostQodo: Boolean(parityArtifacts?.hostQodoDir),
     });
 
+    if (usedRexForward && hubLeaseMs === 0) {
+      remotePeerLog.warn("remote_peer_loopback_forward_reboot_note", {
+        cname,
+        project,
+        machine: machine.alias,
+        hubBind: args.hubBind,
+      });
+    }
+
     const leaseSummary =
       hubLeaseMs > 0 ? `lease ${Math.round(hubLeaseMs / 1000)}s` : "lease disabled (survives hub sleep/reboot)";
+    const forwardRebootNote = usedRexForward
+      ? " Note: hub is loopback-bound via ephemeral rex forward share; bind pi_ws_bind to a reachable LAN/Tailscale IP for automatic reconnect after a full hub-host reboot."
+      : "";
     return {
       ok: true,
       pid: null,
@@ -3219,7 +3238,7 @@ async function spawnRemotePeerViaRex(
       attachCommand: attachPlan.command,
       message:
         `Spawned remote peer "${cname}" on "${machine.alias}" via Rex (podman, block ${runRes.blockId}, ${leaseSummary}). ` +
-        `Attach: ${attachPlan.command}`,
+        `Attach: ${attachPlan.command}${forwardRebootNote}`,
     };
   } catch (err: unknown) {
     try {

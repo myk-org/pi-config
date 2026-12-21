@@ -74,6 +74,8 @@ export interface StartPiWsServerOptions {
   lockfilePath?: string | null;
   tokenStorePath?: string | null;
   comsQueuePath?: string | null;
+  /** Optional override for COMS offline reply fallback grace window in ms (tests). */
+  comsReplyFallbackGraceMs?: number;
   serverId?: string;
   handlers?: WsHubDomainHandler[];
   registerSignalHandlers?: boolean;
@@ -322,6 +324,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   const comsHandler = createComsHandler({
     hub,
     queueStorePath: opts.comsQueuePath !== undefined ? opts.comsQueuePath : lockfilePath === null ? null : undefined,
+    ...(opts.comsReplyFallbackGraceMs !== undefined ? { replyFallbackGraceMs: opts.comsReplyFallbackGraceMs } : {}),
     getPoolConfig: () => {
       let localMax = 5;
       try {
