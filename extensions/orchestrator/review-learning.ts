@@ -65,6 +65,7 @@ import { isHeadlessChildSession } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { getSetting } from "./project-settings.js";
 import { type AgentScope, discoverAgentByName } from "./agents.js";
+import { checkSyncLimit } from "./sync-limit.js";
 import { getOriginUrl, parseRemoteRepo, runGit } from "./git-helpers.js";
 import { getProjectDataDir, getProjectMemoryDir, resolveWorktreeRoot } from "./utils.js";
 import { addMemoryEntry } from "./memory-store.js";
@@ -1401,7 +1402,7 @@ export function shouldInjectReviewLessonsForAgent(
       return normalizedTool === "write" || normalizedTool === "edit";
     });
   } catch (error: any) {
-    log.debug("recall_subagent_agent_lookup_failed", {
+    log.warn("recall_subagent_agent_lookup_failed", {
       agent: name,
       reason: String(error?.message ?? error).slice(0, 200),
     });
@@ -1852,24 +1853,48 @@ export function createReviewLearning(options: ReviewLearningOptions = {}) {
         if (String(event?.toolName ?? "").toLowerCase() !== "subagent") return;
         const input = event?.input;
         if (!input || typeof input !== "object") return;
-        const targets: any[] = [];
-        if (typeof input.task === "string" && input.task.trim()) targets.push(input);
-        for (const key of ["tasks", "chain"]) {
+        const nonEmptyStr = (v: unknown): string | undefined =>
+          typeof v === "string" && v.trim() ? v : undefined;
+        const targets: Array<{ item: any; source: "single" | "tasks" | "chain" }> = [];
+        if (typeof input.task === "string" && input.task.trim()) targets.push({ item: input, source: "single" });
+        for (const key of ["tasks", "chain"] as const) {
           if (!Array.isArray(input[key])) continue;
           for (const item of input[key]) {
-            if (item && typeof item === "object" && typeof item.task === "string" && item.task.trim()) targets.push(item);
+            if (item && typeof item === "object" && typeof item.task === "string" && item.task.trim()) {
+              targets.push({ item, source: key });
+            }
           }
         }
         const scope: AgentScope =
           input.agentScope === "user" || input.agentScope === "project" ? input.agentScope : "both";
-        for (const item of targets) {
-          const cwd =
-            (typeof item.cwd === "string" && item.cwd.trim() && item.cwd) ||
-            (typeof input.cwd === "string" && input.cwd.trim() && input.cwd) ||
-            ctx?.cwd;
+        // Match subagent-tool.ts agent discovery directory: sync single/parallel/chain
+        // calls resolve agents from the parent fallbackCwd, while async chains (explicit
+        // or auto-promoted) resolve each step against its own cwd.
+        const discoveryFallbackCwd =
+          nonEmptyStr(ctx?.cwd) ??
+          nonEmptyStr(input.cwd) ??
+          nonEmptyStr(Array.isArray(input.tasks) ? input.tasks[0]?.cwd : undefined) ??
+          nonEmptyStr(Array.isArray(input.chain) ? input.chain[0]?.cwd : undefined);
+        let isAsyncChain = input.async === true;
+        if (!isAsyncChain && Array.isArray(input.chain) && input.chain.length > 0) {
+          const chainLimitCwd = nonEmptyStr(input.chain[0]?.cwd) ?? discoveryFallbackCwd;
+          if (
+            chainLimitCwd &&
+            input.chain.every((step: any) => typeof step?.estimatedSeconds === "number" && step.estimatedSeconds > 0)
+          ) {
+            const totalEstimate = input.chain.reduce((sum: number, step: any) => sum + step.estimatedSeconds, 0);
+            isAsyncChain = checkSyncLimit(totalEstimate, chainLimitCwd).exceeded;
+          }
+        }
+        for (const { item, source } of targets) {
+          const cwd = nonEmptyStr(item.cwd) ?? nonEmptyStr(input.cwd) ?? nonEmptyStr(ctx?.cwd);
           if (typeof cwd !== "string" || !getSetting(cwd, "review_learning")) continue;
           const agentName = typeof item.agent === "string" ? item.agent.trim() : "";
-          if (!shouldInjectReviewLessonsForAgent(agentName || undefined, cwd, scope)) {
+          const agentDiscoveryCwd =
+            source === "chain" && isAsyncChain
+              ? (nonEmptyStr(item.cwd) ?? discoveryFallbackCwd ?? cwd)
+              : (discoveryFallbackCwd ?? cwd);
+          if (!shouldInjectReviewLessonsForAgent(agentName || undefined, agentDiscoveryCwd, scope)) {
             log.debug("recall_subagent_skipped_agent", { agent: agentName || null });
             continue;
           }
