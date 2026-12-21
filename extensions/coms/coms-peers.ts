@@ -2350,8 +2350,12 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
     : `cleanup_remote_peer_dir() { :; }`;
   const cleanupEnvFileFnLine = `cleanup_env_file() { ${ownerGuard}rm -f -- "$ENV_FILE"; }`;
 
+  const removeOwnContainerSnippet =
+    ownerMarkerPath && cleanInstanceId
+      ? `if [ "$(cat ${shellQuotePosix(ownerMarkerPath)} 2>/dev/null || true)" = ${shellQuotePosix(cleanInstanceId)} ]; then podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true; elif [ -n "$CID" ]; then podman rm -f -- "$CID" >/dev/null 2>&1 || true; fi`
+      : `podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true`;
   const watchKillPrefix = leaseEnabled ? `[ -n "$WATCH_PID" ] && kill "$WATCH_PID" 2>/dev/null || true; ` : "";
-  const cleanupRexFnLine = `cleanup_rex_podman() { SHUTTING_DOWN=1; ${watchKillPrefix}[ -n "$LOG_PID" ] && kill "$LOG_PID" 2>/dev/null || true; cleanup_env_file; podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true; cleanup_remote_peer_dir; }`;
+  const cleanupRexFnLine = `cleanup_rex_podman() { SHUTTING_DOWN=1; ${watchKillPrefix}[ -n "$LOG_PID" ] && kill "$LOG_PID" 2>/dev/null || true; cleanup_env_file; ${removeOwnContainerSnippet}; CID=""; cleanup_remote_peer_dir; }`;
 
   const reloadOwnerCheckLines =
     ownerMarkerPath && cleanInstanceId
@@ -2394,6 +2398,7 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
     `SHUTTING_DOWN=0`,
     `RELOAD_FLAG=0`,
     `LOG_PID=""`,
+    `CID=""`,
     `RC=0`,
     ...(leaseEnabled
       ? [
@@ -2435,7 +2440,8 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
     `[ -n "$LOG_PID" ] && kill "$LOG_PID" 2>/dev/null || true`,
     `[ -n "$LOG_PID" ] && wait "$LOG_PID" 2>/dev/null || true`,
     `LOG_PID=""`,
-    `podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true`,
+    removeOwnContainerSnippet,
+    `CID=""`,
     `if [ "$RC" -eq ${WS_HUB_PEER_RELOAD_EXIT_CODE} ] && [ "$SHUTTING_DOWN" -eq 0 ] && [ -f "$ENV_FILE" ]; then`,
     ...reloadOwnerCheckLines,
     `  [ "$RELOAD_FLAG" -eq 0 ] && RELOAD_FLAG=1 || true`,

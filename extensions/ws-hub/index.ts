@@ -452,6 +452,24 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     return isTurnCurrentlyBusy(ctx) || countPendingAsyncAgents(ctx) > 0;
   }
 
+  function scheduleSupervisedReloadExit(force: boolean): void {
+    clearReloadDispatchTimer();
+    reloadDispatchTimer = setTimeout(() => {
+      reloadDispatchTimer = null;
+      if (!force && isSessionCurrentlyBusy(lastCtx)) {
+        pendingSupervisedReload = true;
+        armPendingReloadWatch();
+        log.info("pi_ws_session_reload_requeued_busy", {
+          sessionId: activeSessionId,
+          mode: "supervisor-restart",
+          runningAsyncAgents: countPendingAsyncAgents(lastCtx),
+        });
+        return;
+      }
+      triggerSupervisedPeerReloadExit();
+    }, reloadDispatchDelayMs);
+  }
+
   function tryDrainPendingReload(ctx?: any): boolean {
     if (disposed || (!pendingSupervisedReload && (!pendingInteractiveReload || wsReloadDispatched))) {
       clearPendingReloadWatch();
@@ -463,11 +481,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     clearPendingReloadWatch();
     if (pendingSupervisedReload) {
       pendingSupervisedReload = false;
-      clearReloadDispatchTimer();
-      reloadDispatchTimer = setTimeout(() => {
-        reloadDispatchTimer = null;
-        triggerSupervisedPeerReloadExit();
-      }, reloadDispatchDelayMs);
+      scheduleSupervisedReloadExit(false);
       return true;
     }
     if (pendingInteractiveReload && !wsReloadDispatched) {
@@ -562,11 +576,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       }
       pendingSupervisedReload = false;
       clearPendingReloadWatch();
-      clearReloadDispatchTimer();
-      reloadDispatchTimer = setTimeout(() => {
-        reloadDispatchTimer = null;
-        triggerSupervisedPeerReloadExit();
-      }, reloadDispatchDelayMs);
+      scheduleSupervisedReloadExit(force);
       log.info("pi_ws_session_reload_scheduled", {
         sessionId: activeSessionId,
         mode: "supervisor-restart",
@@ -595,6 +605,16 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     clearReloadDispatchTimer();
     reloadDispatchTimer = setTimeout(() => {
       reloadDispatchTimer = null;
+      if (!force && isSessionCurrentlyBusy(lastCtx)) {
+        pendingInteractiveReload = { force: false };
+        armPendingReloadWatch();
+        log.info("pi_ws_session_reload_requeued_busy", {
+          sessionId: activeSessionId,
+          mode: "reload",
+          runningAsyncAgents: countPendingAsyncAgents(lastCtx),
+        });
+        return;
+      }
       dispatchInteractiveWsReload();
     }, reloadDispatchDelayMs);
     log.info("pi_ws_session_reload_scheduled", {
@@ -610,6 +630,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       description: "Internal — ws-hub session reload bridge (reloads extensions cleanly in CommandContext when idle)",
       handler: async (_args: string, ctx: any) => {
         const force = pendingInteractiveReload?.force === true;
+        let requeued = false;
         try {
           if (!force && typeof ctx?.waitForIdle === "function") {
             let timer: ReturnType<typeof setTimeout> | null = null;
@@ -627,7 +648,16 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
           }
           if (disposed) return;
           if (!force && isSessionCurrentlyBusy(ctx)) {
-            log.warn("pi_ws_reload_command_still_busy", { sessionId: activeSessionId });
+            if (pendingInteractiveReload) {
+              requeued = true;
+              wsReloadDispatched = false;
+              armPendingReloadWatch();
+            }
+            log.warn("pi_ws_reload_command_still_busy", {
+              sessionId: activeSessionId,
+              requeued,
+              runningAsyncAgents: countPendingAsyncAgents(ctx),
+            });
             return;
           }
           if (typeof ctx?.reload === "function") {
@@ -643,7 +673,9 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
           });
         } finally {
           wsReloadDispatched = false;
-          pendingInteractiveReload = null;
+          if (!requeued) {
+            pendingInteractiveReload = null;
+          }
         }
       },
     });
