@@ -56,6 +56,14 @@ nearest project file -> ancestor project files -> environment variable -> global
 
 Use `/pi-config-settings` (or PiDash's **Settings** drawer tab) when you would rather not guess an env var name or a numeric range — typing immediately searches across all categories. For the internals — source indicators, smart pickers, and how writes are performed — see [Project Settings Internals](project-settings.html).
 
+### Unified settings-mutation authority
+
+Every runtime write to `pi-config-settings.json` — whether from `/pi-config-settings`, `/coms-machines`, `settings_set`, interactive confirmation allowlists, PiDash browser UI (`settings-set`), or `pi-ws-server` RPCs (`machines.{add,remove,set_enabled,rotate_token,sync}`) — passes through a single authorized mutation interface in `extensions/orchestrator/settings-authority.ts` (`mutateSetting()` / `mutateSettingsTransaction()`).
+
+- **Non-forgeable in-process proof:** Every mutation requires a private-symbol `SettingsMutationProof` minted by an explicit authorization factory (`authorizeInteractiveTuiSettingsMutation`, `authorizeSettingsSetToolMutation`, `authorizeInteractiveConfirmAllowlistMutation`, `authorizePidashServerBrowserRelay`, `authorizePidashBrowserSettingsMutation`, or `authorizeWsHubSettingsMutation`). Low-level writers in `project-settings.ts` are sealed once at startup via `bindSettingsAuthorityWriters()` and are not exported directly; allowlist proofs are strictly scoped to their single confirmed allowlist key (`dangerous_command_allowlist`, `outside_cwd_allowlist`, or `outside_symlinks_cwd_allowlist`).
+- **Daemon-internal RPC & browser UI capability proof:** `pi-ws-server` settings-mutating RPCs (`machines.{add,remove,set_enabled,rotate_token,sync}` and `runtime.command` `settings-set`) require a short-lived, action-bound, single-use HMAC-SHA256 `_settingsAuth` proof derived from `~/.pi/agent/.approval-hmac-key` (`0o600`, never exported to `process.env`, and minted only with a verified `SettingsMutationProof`). `pidash-server` additionally requires both a validated same-origin `Origin` header and a RAM-only `HttpOnly; SameSite=Strict` `pidash_ui_session` cookie issued on `GET /` before relaying browser `settings-set` commands. Unauthenticated loopback `/ws/client`, `/ws/peer`, or `/ws/browser` sockets, headless/subagent/supervised-peer sessions, and remote callers fail closed with `forbidden`.
+- **Mechanical architecture gate:** `npm run check:arch` rejects any direct, aliased, destructured, or dynamically imported `updateSetting()`, `updateSettingsTransaction()`, `writeSettingsFile()`, `bindSettingsAuthorityWriters()`, or `writeAuthorizedSettingsFile()` call and any direct or computed-path filesystem mutation targeting `pi-config-settings.json(c)` anywhere outside the single settings authority.
+
 ## Git & Workflow Keys
 
 ### `commit_trailer`

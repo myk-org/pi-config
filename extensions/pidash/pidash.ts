@@ -83,6 +83,10 @@ import type { WsHubClient } from "../shared/ws-hub-client.js";
 import { projectTurnEndEvent } from "./event-projection.js";
 import { pidashModelInfo } from "./model-info.js";
 import {
+  authorizePidashBrowserSettingsMutation,
+  buildSettingsRpcTargetBinding,
+} from "../orchestrator/settings-authority.js";
+import {
   WORKTREE_DIRTY_POLL_INTERVAL_MS,
   applySetting,
   buildSettingsPayload,
@@ -2444,19 +2448,40 @@ export function registerPidash(
         }
         if (parsed.command === "settings-set" && parsed.key) {
           const cwd = client.lastCtx?.cwd || process.cwd();
-          const result = applySetting(cwd, parsed.scope, String(parsed.key), "value" in parsed ? parsed.value : null);
-          if (result.ok) {
-            try { pi.events.emit("orchestrator:settings-changed", { key: String(parsed.key), cwd }); } catch {}
-            // Broadcast fresh state to EVERY connected browser — settings
-            // files are shared across sessions (same project / global scope),
-            // so browsers watching other sessions must not keep stale values
-            // (Qodo R3). The daemon fans settings-broadcast out to all.
-            const payload = buildSettingsPayload(cwd, parsed.scope);
-            // sourceCwd lets browsers watching OTHER projects ignore a
-            // project-scoped broadcast that isn't theirs (Qodo R4)
-            client.send({ type: "settings-broadcast", payload: { type: "settings-data", sourceCwd: cwd, ...payload } });
+          const auth = authorizePidashBrowserSettingsMutation({
+            proofToken: parsed._settingsAuth,
+            binding: buildSettingsRpcTargetBinding(getActiveSessionId(), parsed.scope, parsed.key),
+            ctx: client.lastCtx,
+            source: "pidash-browser-ui",
+          });
+          if (!auth.ok) {
+            log.warn("pidash_browser_settings_set_forbidden", {
+              scope: parsed.scope,
+              key: parsed.key,
+              error: auth.error,
+            });
+            client.send({ type: "settings-error", scope: parsed.scope, key: parsed.key, error: auth.error });
           } else {
-            client.send({ type: "settings-error", scope: parsed.scope, key: parsed.key, error: result.error });
+            const result = applySetting(
+              cwd,
+              parsed.scope,
+              String(parsed.key),
+              "value" in parsed ? parsed.value : null,
+              { proof: auth.proof },
+            );
+            if (result.ok) {
+              try { pi.events.emit("orchestrator:settings-changed", { key: String(parsed.key), cwd }); } catch {}
+              // Broadcast fresh state to EVERY connected browser — settings
+              // files are shared across sessions (same project / global scope),
+              // so browsers watching other sessions must not keep stale values
+              // (Qodo R3). The daemon fans settings-broadcast out to all.
+              const payload = buildSettingsPayload(cwd, parsed.scope);
+              // sourceCwd lets browsers watching OTHER projects ignore a
+              // project-scoped broadcast that isn't theirs (Qodo R4)
+              client.send({ type: "settings-broadcast", payload: { type: "settings-data", sourceCwd: cwd, ...payload } });
+            } else {
+              client.send({ type: "settings-error", scope: parsed.scope, key: parsed.key, error: result.error });
+            }
           }
         }
 

@@ -27,9 +27,11 @@ import {
   readSettingsFile,
   resolveMainCheckoutRoot,
   SETTINGS_FILENAMES,
-  withSettingsFileLock,
-  writeSettingsFile,
 } from "./project-settings.js";
+import {
+  authorizeInteractiveConfirmAllowlistMutation,
+  mutateSettingsTransaction,
+} from "./settings-authority.js";
 import {
   getCurrentBranch,
   getMainBranch,
@@ -8360,10 +8362,20 @@ export function addDangerousAllowlistEntry(
   }
   const file = scope === "project" ? getSettingsPath(cwd) : getGlobalSettingsPath();
   const entry = command.replace(/[\\*?]/g, (c) => `\\${c}`);
+  const auth = authorizeInteractiveConfirmAllowlistMutation("bash-policy:dangerous_command_allowlist", {
+    allowedKey: "dangerous_command_allowlist",
+    confirmed: true,
+  });
+  if (!auth.ok) {
+    enfLog.warn("dangerous_allowlist_forbidden", {
+      reason: auth.error,
+      hashPrefix: dangerousCommandHash(command).slice(0, 12),
+      file,
+    });
+    return { ok: false, reason: "write_failed", file };
+  }
   try {
-    // The settings dir may not exist yet on a first-ever write
-    mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    return withSettingsFileLock(file, () => {
+    for (let attempt = 0; attempt < 3; attempt++) {
       const data = readSettingsFile(file);
       if (data === null) {
         // Corrupt/unparseable settings file — NEVER overwrite it with just the
@@ -8375,14 +8387,39 @@ export function addDangerousAllowlistEntry(
         });
         return { ok: false, reason: "corrupt", file } as const;
       }
+      const hadKey = Object.prototype.hasOwnProperty.call(data, "dangerous_command_allowlist");
       const list = Array.isArray(data.dangerous_command_allowlist)
         ? data.dangerous_command_allowlist.filter((e: unknown): e is string => typeof e === "string" && e.length > 0)
         : [];
-      if (!list.includes(entry)) list.push(entry);
-      data.dangerous_command_allowlist = list;
-      writeSettingsFile(file, data, { lockHeld: true });
-      return { ok: true, scope, file } as const;
-    });
+      if (list.includes(entry)) {
+        return { ok: true, scope, file } as const;
+      }
+      const res = mutateSettingsTransaction(auth.proof, cwd, scope, [
+        {
+          key: "dangerous_command_allowlist",
+          value: [...list, entry],
+          expected: { exists: hadKey, value: hadKey ? data.dangerous_command_allowlist : undefined },
+        },
+      ]);
+      if (res.ok) {
+        return { ok: true, scope, file } as const;
+      }
+      if (res.reason === "corrupt") {
+        enfLog.warn("dangerous_allowlist_settings_unreadable", {
+          file,
+          hashPrefix: dangerousCommandHash(command).slice(0, 12),
+        });
+        return { ok: false, reason: "corrupt", file } as const;
+      }
+      if (res.reason === "conflict" && attempt < 2) continue;
+      enfLog.warn("dangerous_allowlist_write_failed", {
+        reason: String(res.error).slice(0, 200),
+        hashPrefix: dangerousCommandHash(command).slice(0, 12),
+        file,
+      });
+      return { ok: false, reason: "write_failed", file };
+    }
+    return { ok: false, reason: "write_failed", file };
   } catch (error: any) {
     // Hash prefix + path identify the affected approval without copying
     // command text into global logs (Qodo PR #950).

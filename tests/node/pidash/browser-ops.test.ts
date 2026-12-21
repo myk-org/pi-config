@@ -5,7 +5,8 @@ import { readFileSync, rmSync, writeFileSync, mkdirSync, existsSync } from "node
 import { execFileSync } from "node:child_process";
 
 import { join } from "node:path";
-import { applySetting, buildSettingsPayload, mcpList, validateSettingValue } from "../../../extensions/pidash/browser-ops.ts";
+import { buildSettingsPayload, mcpList, validateSettingValue } from "../../../extensions/pidash/browser-ops.ts";
+import { testApplySetting as applySetting } from "../helpers/settings-auth.js";
 import { SETTINGS_KEYS } from "../../../extensions/orchestrator/project-settings.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";

@@ -19,8 +19,8 @@ import {
 	readLegacySettings,
 	setPublishSettingsFileForTests,
 	setSettingsLogger,
-	writeSettingsFile,
 } from "../../../extensions/orchestrator/project-settings.js";
+import { testWriteSettingsFile as writeSettingsFile } from "../helpers/settings-auth.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 

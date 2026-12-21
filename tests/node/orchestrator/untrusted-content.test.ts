@@ -27,7 +27,8 @@ import {
   registerUntrustedContentFencing,
   wrapUntrustedBlock,
 } from "../../../extensions/orchestrator/untrusted-content.js";
-import { applySetting, buildSettingsPayload } from "../../../extensions/pidash/browser-ops.js";
+import { buildSettingsPayload } from "../../../extensions/pidash/browser-ops.js";
+import { testApplySetting as applySetting } from "../helpers/settings-auth.js";
 import type { Logger } from "../../../extensions/shared/logger.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 

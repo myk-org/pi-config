@@ -20,8 +20,13 @@ import {
   getPiWsHubToken,
   getSetting,
   isRemoteMachinesEnabled,
-  updateSetting,
 } from "../../extensions/orchestrator/project-settings.ts";
+import {
+  authorizeWsHubSettingsMutation,
+  buildSettingsRpcSessionBinding,
+  mutateSetting,
+  type SettingsMutationProof,
+} from "../../extensions/orchestrator/settings-authority.ts";
 import { isAllowedDaemonOrigin } from "../../extensions/shared/lan-host.ts";
 import { createLogger } from "../../extensions/shared/logger.ts";
 import { MIN_PI_VERSION } from "../../extensions/shared/pi-version.ts";
@@ -75,8 +80,13 @@ export interface MachinesHandlerOptions {
   revokeAllRemoteTokens?: () => number;
   /** Optional custom reader (tests). Defaults to global `remote_machines` setting. */
   loadMachines?: () => RemoteMachineRecord[];
-  /** Optional custom writer (tests). Defaults to global `remote_machines` setting via `updateSetting`. */
-  saveMachines?: (machines: RemoteMachineRecord[]) => { ok: true } | { ok: false; error: string };
+  /** Optional custom writer (tests). Defaults to global `remote_machines` setting via `mutateSetting`. */
+  saveMachines?: (
+    machines: RemoteMachineRecord[],
+    proof: SettingsMutationProof,
+  ) => { ok: true } | { ok: false; error: string };
+  /** Optional explicit daemon-internal settings auth secret override (tests). */
+  settingsAuthSecret?: Buffer | string;
   /** Optional override for `probeRemoteMachine` (tests). */
   probeMachineFn?: (machine: RemoteMachineRecord, hubProbeUrl: string) => Promise<RemoteMachineProbeResult>;
   /** Optional override for `syncRemotePodmanImage` (tests). */
@@ -205,8 +215,11 @@ function defaultLoadMachines(): RemoteMachineRecord[] {
   return normalized.ok ? normalized.value : [];
 }
 
-function defaultSaveMachines(machines: RemoteMachineRecord[]): { ok: true } | { ok: false; error: string } {
-  const res = updateSetting(process.cwd(), "global", "remote_machines", machines);
+function defaultSaveMachines(
+  machines: RemoteMachineRecord[],
+  proof: SettingsMutationProof,
+): { ok: true } | { ok: false; error: string } {
+  const res = mutateSetting(proof, process.cwd(), "global", "remote_machines", machines);
   if (!res.ok) {
     return { ok: false, error: res.error };
   }
@@ -654,6 +667,39 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     }
   }
 
+  function assertAuthorizedSettingsMutation(
+    ctx: WsHubRpcContext,
+    action: string,
+    proofToken: unknown,
+  ): SettingsMutationProof {
+    const auth = authorizeWsHubSettingsMutation(ctx, action, proofToken, {
+      binding: buildSettingsRpcSessionBinding(ctx.callerSessionId ?? ""),
+      // Only registered local interactive TUI `/ws/peer` sessions (/coms-machines) may mutate remote_machines.
+      // `/ws/client` sockets are unconditionally forbidden even with a valid HMAC token.
+      allowedChannels: ["interactive_tui"],
+      isCallerSessionRestricted: (sid) => {
+        const callerSession = opts.sessionsHandler?.getSession(sid, { remoteCaller: false });
+        return (
+          callerSession?.supervised === true ||
+          callerSession?.subagentChild === true ||
+          callerSession?.remote === true
+        );
+      },
+      ...(opts.sessionsHandler
+        ? {
+            requireRegisteredSession: (sid: string) =>
+              Boolean(opts.sessionsHandler?.getSession(sid, { remoteCaller: false })),
+          }
+        : {}),
+      secret: opts.settingsAuthSecret,
+      replayScope: "ws-hub-machines",
+    });
+    if (!auth.ok) {
+      throw makeRpcError("forbidden", auth.error);
+    }
+    return auth.proof;
+  }
+
   return {
     domain: "machines",
 
@@ -884,7 +930,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
         case "add":
         case "machines.add": {
           assertMachinesEnabled("machines.add");
-          assertTrustedCaller(ctx, "machines.add");
+          const authProof = assertAuthorizedSettingsMutation(ctx, "machines.add", p._settingsAuth);
           const { plaintextToken, tokenHash } = mintRemoteMachineToken();
           const normalized = normalizeRemoteMachineEntry({
             alias: p.alias,
@@ -906,7 +952,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           if (current.some((m) => m.alias === normalized.value.alias)) {
             throw makeRpcError("conflict", `Remote machine "${normalized.value.alias}" already exists`);
           }
-          const saved = saveMachines([...current, normalized.value]);
+          const saved = saveMachines([...current, normalized.value], authProof);
           if (!saved.ok) {
             throw makeRpcError("persist_failed", saved.error);
           }
@@ -932,7 +978,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
         case "sync":
         case "machines.sync": {
           assertMachinesEnabled("machines.sync");
-          assertTrustedCaller(ctx, "machines.sync");
+          const authProof = assertAuthorizedSettingsMutation(ctx, "machines.sync", p._settingsAuth);
           const aliasCheck = validateRemoteMachineAlias(p.alias);
           if (!aliasCheck.ok) {
             throw makeRpcError("invalid_request", aliasCheck.error);
@@ -959,7 +1005,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           }
           const next = [...latest];
           next[latestIdx] = { ...latest[latestIdx]!, tokenHash };
-          const saved = saveMachines(next);
+          const saved = saveMachines(next, authProof);
           if (!saved.ok) {
             throw makeRpcError("persist_failed", saved.error);
           }
@@ -974,7 +1020,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
         case "remove":
         case "machines.remove": {
           assertMachinesEnabled("machines.remove");
-          assertTrustedCaller(ctx, "machines.remove");
+          const authProof = assertAuthorizedSettingsMutation(ctx, "machines.remove", p._settingsAuth);
           const aliasCheck = validateRemoteMachineAlias(p.alias);
           if (!aliasCheck.ok) {
             throw makeRpcError("invalid_request", aliasCheck.error);
@@ -984,7 +1030,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           if (next.length === current.length) {
             throw makeRpcError("not_found", `Remote machine "${aliasCheck.value}" not found`);
           }
-          const saved = saveMachines(next);
+          const saved = saveMachines(next, authProof);
           if (!saved.ok) {
             throw makeRpcError("persist_failed", saved.error);
           }
@@ -1007,7 +1053,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
         case "set_enabled":
         case "machines.set_enabled": {
           assertMachinesEnabled("machines.set_enabled");
-          assertTrustedCaller(ctx, "machines.set_enabled");
+          const authProof = assertAuthorizedSettingsMutation(ctx, "machines.set_enabled", p._settingsAuth);
           const aliasCheck = validateRemoteMachineAlias(p.alias);
           if (!aliasCheck.ok) {
             throw makeRpcError("invalid_request", aliasCheck.error);
@@ -1023,7 +1069,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           const updated: RemoteMachineRecord = { ...current[idx]!, enabled: p.enabled };
           const next = [...current];
           next[idx] = updated;
-          const saved = saveMachines(next);
+          const saved = saveMachines(next, authProof);
           if (!saved.ok) {
             throw makeRpcError("persist_failed", saved.error);
           }
@@ -1050,7 +1096,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
         case "rotate_token":
         case "machines.rotate_token": {
           assertMachinesEnabled("machines.rotate_token");
-          assertTrustedCaller(ctx, "machines.rotate_token");
+          const authProof = assertAuthorizedSettingsMutation(ctx, "machines.rotate_token", p._settingsAuth);
           const aliasCheck = validateRemoteMachineAlias(p.alias);
           if (!aliasCheck.ok) {
             throw makeRpcError("invalid_request", aliasCheck.error);
@@ -1067,7 +1113,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           };
           const next = [...current];
           next[idx] = updated;
-          const saved = saveMachines(next);
+          const saved = saveMachines(next, authProof);
           if (!saved.ok) {
             throw makeRpcError("persist_failed", saved.error);
           }

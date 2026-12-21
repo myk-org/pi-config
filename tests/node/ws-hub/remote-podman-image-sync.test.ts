@@ -24,7 +24,8 @@ import {
   type RemoteMachineRecord,
 } from "../../../extensions/shared/remote-machines.ts";
 import { spawnRemoteSupervisedPeer } from "../../../extensions/coms/coms-peers.ts";
-import { clearSettingsCache, updateSetting } from "../../../extensions/orchestrator/project-settings.ts";
+import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.ts";
+import { testMutateSetting as updateSetting } from "../helpers/settings-auth.js";
 import { createMachinesHandler } from "../../../scripts/ws-hub/machines-handler.ts";
 import { collectMachines } from "../../../scripts/pidash-api.ts";
 

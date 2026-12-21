@@ -78,6 +78,8 @@ export interface StartPiWsServerOptions {
   isLocalClient?: (req: IncomingMessage, bind: string) => boolean;
   /** Optional explicit static hub token override (tests); defaults to global `pi_ws_hub_token`. */
   hubToken?: string;
+  /** Optional explicit daemon-internal settings auth secret override (tests). */
+  settingsAuthSecret?: Buffer | string;
   machinesOptions?: Omit<
     MachinesHandlerOptions,
     "sessionsHandler" | "getHubBind" | "getHubPort" | "disconnectPeersByMachine" | "revokeTokensByMachine"
@@ -312,6 +314,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   const runtimeHandler = createRuntimeHandler({
     broadcastEvent: (ev) => hub.broadcastEvent(ev),
     listenBind: bind,
+    ...(opts.settingsAuthSecret !== undefined ? { settingsAuthSecret: opts.settingsAuthSecret } : {}),
   });
   const comsHandler = createComsHandler({
     hub,
@@ -322,6 +325,9 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   const explicitHubToken = typeof opts.hubToken === "string" && opts.hubToken.trim() ? opts.hubToken.trim() : null;
   const machinesHandler = createMachinesHandler({
     ...opts.machinesOptions,
+    ...(opts.settingsAuthSecret !== undefined && opts.machinesOptions?.settingsAuthSecret === undefined
+      ? { settingsAuthSecret: opts.settingsAuthSecret }
+      : {}),
     ...(explicitHubToken
       ? {
           loadHubToken: () => explicitHubToken,

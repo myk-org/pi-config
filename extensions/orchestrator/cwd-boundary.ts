@@ -50,8 +50,11 @@ import {
   getCachedSettingsLayers,
   type OutsideCwdAccessMode,
   resolveEffectiveOutsideCwdAccess,
-  updateSettingsTransaction,
 } from "./project-settings.js";
+import {
+  authorizeInteractiveConfirmAllowlistMutation,
+  mutateSettingsTransaction,
+} from "./settings-authority.js";
 import {
   expandHomePath,
   isPathInsideFolder,
@@ -241,6 +244,14 @@ export function addOutsideCwdAllowlistEntry(
     return { ok: false, error: "cannot verify project settings trust (git check failed)" };
   }
   const scope: "project" | "global" = trust === "untracked" ? "project" : "global";
+  const auth = authorizeInteractiveConfirmAllowlistMutation(`cwd-boundary:${key}`, {
+    allowedKey: key,
+    confirmed: true,
+  });
+  if (!auth.ok) {
+    log.warn("outside_cwd_allowlist_persist_forbidden", { key, scope, error: auth.error });
+    return { ok: false, error: auth.error };
+  }
   for (let attempt = 0; attempt < 3; attempt++) {
     const layers = getCachedSettingsLayers(cwd, { verifyFresh: true });
     const scopeObj = (scope === "project" ? layers.project : layers.global) as Record<string, unknown>;
@@ -249,7 +260,7 @@ export function addOutsideCwdAllowlistEntry(
     if (current.includes(trimmed)) {
       return { ok: true, scope };
     }
-    const res = updateSettingsTransaction(cwd, scope, [
+    const res = mutateSettingsTransaction(auth.proof, cwd, scope, [
       { key, value: [...current, trimmed], expected: { exists: hadKey, value: hadKey ? scopeObj[key] : undefined } },
     ]);
     if (res.ok) {
@@ -792,7 +803,15 @@ export function syncExistingOutsideSymlinksToAllowlist(
     }
 
     const merged = [...currentProject, ...added];
-    const res = updateSettingsTransaction(cwd, "project", [
+    const auth = authorizeInteractiveConfirmAllowlistMutation("cwd-boundary:outside_symlinks_sync", {
+      allowedKey: "outside_symlinks_cwd_allowlist",
+      confirmed: true,
+    });
+    if (!auth.ok) {
+      log.warn("outside_symlinks_sync_forbidden", { cwd, count: added.length, error: auth.error });
+      return { added: [], total: currentProject.length, skippedReason: "forbidden" };
+    }
+    const res = mutateSettingsTransaction(auth.proof, cwd, "project", [
       {
         key: "outside_symlinks_cwd_allowlist",
         value: merged,
