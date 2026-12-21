@@ -74,6 +74,8 @@ import {
   type RemoteMachineImageStatus,
   type RemoteMachineRecord,
   type RemoteMachineRexStatus,
+  type RexReleaseChannel,
+  type RexUserAction,
 } from "../extensions/shared/remote-machines.ts";
 import {
   buildRexAttachPlan,
@@ -749,6 +751,9 @@ export interface PidashMachineView extends RedactedRemoteMachineRecord {
   rexInstallCommand: string;
   rexCommand: string;
   rexStatus?: RemoteMachineRexStatus | null;
+  versionMismatch?: boolean;
+  channel?: RexReleaseChannel;
+  userAction?: RexUserAction | null;
   livePeers: PidashMachineLivePeerView[];
   imageStatus?: RemoteMachineImageStatus;
 }
@@ -868,7 +873,14 @@ export function collectMachines(
       rexTarget,
       rexInstallCommand: formatRexInstallCommand(rexTarget),
       rexCommand: buildRexMachineConnectCommand(m),
-      ...(rexStatus ? { rexStatus } : {}),
+      ...(rexStatus
+        ? {
+            rexStatus,
+            versionMismatch: rexStatus.versionMismatch === true,
+            ...(rexStatus.channel ? { channel: rexStatus.channel } : {}),
+            ...(rexStatus.userAction !== undefined ? { userAction: rexStatus.userAction } : {}),
+          }
+        : {}),
       livePeers: peersByMachine.get(m.alias) ?? [],
       ...(m.backend === "podman"
         ? {

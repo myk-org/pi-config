@@ -36,6 +36,16 @@ export type RemoteMachineBackend = "podman" | "native";
 
 export type RexMissingEnd = "none" | "local" | "remote" | "both";
 
+export type RexReleaseChannel = "stable" | "preview" | "snapshot";
+
+export interface RexUserAction {
+  title: string;
+  reason: string;
+  summary: string;
+  steps: string[];
+  command: string;
+}
+
 export interface RemoteMachineRexStatus {
   ok: boolean;
   target: string;
@@ -46,6 +56,52 @@ export interface RemoteMachineRexStatus {
   remoteVersion: string | null;
   apiRev: number | null;
   error: string | null;
+  versionMismatch?: boolean;
+  localNormalizedVersion?: string | null;
+  remoteNormalizedVersion?: string | null;
+  channel?: RexReleaseChannel;
+  userAction?: RexUserAction | null;
+}
+
+export type RexSyncStatus =
+  | "up_to_date"
+  | "synced"
+  | "restart_required"
+  | "user_action_required"
+  | "failed";
+
+export type RexSyncReason =
+  | "up_to_date"
+  | "synced"
+  | "active_peers"
+  | "manual_restart_required"
+  | "sudo_password_required"
+  | "unsupported_platform"
+  | "local_rex_missing"
+  | "remote_rex_unreachable"
+  | "upgrade_failed"
+  | "version_still_mismatched"
+  | "restart_failed";
+
+export type RexSyncInstallKind = "user_local" | "rpm" | "deb" | "system_unknown" | "unknown";
+
+export interface SyncRemoteRexResult {
+  ok: boolean;
+  alias: string;
+  target: string;
+  status: RexSyncStatus;
+  reason: RexSyncReason;
+  localVersion: string | null;
+  remoteVersionBefore: string | null;
+  remoteVersionAfter: string | null;
+  channel: RexReleaseChannel;
+  installKind?: RexSyncInstallKind;
+  restarted: boolean;
+  activePeers?: string[];
+  userAction?: RexUserAction | null;
+  error?: string | null;
+  rexStatus?: RemoteMachineRexStatus | null;
+  durationMs: number;
 }
 
 export interface RemoteMachineRecord {

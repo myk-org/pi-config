@@ -35,7 +35,11 @@ import {
   mintSettingsRpcAuth,
 } from "../extensions/orchestrator/settings-authority.ts";
 import { createWsHubClient, resolveWsHubConnection, type WsHubClient } from "../extensions/shared/ws-hub-client.ts";
-import { DEFAULT_PI_WS_PORT, type WsHubEventMessage } from "../extensions/shared/ws-hub-protocol.ts";
+import {
+  DEFAULT_PI_WS_PORT,
+  WS_HUB_MACHINES_REX_STATUS_UPDATED_EVENT,
+  type WsHubEventMessage,
+} from "../extensions/shared/ws-hub-protocol.ts";
 import type { RemoteMachineRexStatus } from "../extensions/shared/remote-machines.ts";
 import { wsHubPeersToRegistryRows, type RegistryEntry } from "../extensions/coms/coms-registry.ts";
 import type { RegistryRow, SpawnSlotReservation, SpawnSlotWaiter, SupervisionRecord } from "../extensions/coms/coms-registry-core.ts";
@@ -587,7 +591,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     });
   }
 
-  const ALLOWED_MACHINES_ACTIONS = new Set(["rex_status", "peer_logs", "attach", "probe"]);
+  const ALLOWED_MACHINES_ACTIONS = new Set(["rex_status", "peer_logs", "attach", "probe", "sync_rex"]);
   const rexStatusCache: {
     local?: { ok: boolean; version: string | null };
     machines: Record<string, RemoteMachineRexStatus>;
@@ -668,8 +672,9 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
       sendReply({ ok: false, error: "pi-ws-server hub is not connected." });
       return;
     }
+    const rpcTimeoutMs = action === "sync_rex" ? 120_000 : 25_000;
     void hubClient
-      .rpc("machines", action, params, { timeoutMs: 25_000 })
+      .rpc("machines", action, params, { timeoutMs: rpcTimeoutMs })
       .then((data: any) => {
         if (action === "rex_status") {
           if (data?.local && typeof data.local.ok === "boolean") {
@@ -678,6 +683,10 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
           if (data?.machine && typeof params.alias === "string") {
             rexStatusCache.machines[params.alias] = data.machine as RemoteMachineRexStatus;
           }
+        } else if (action === "sync_rex" && typeof params.alias === "string" && data?.rexStatus) {
+          rexStatusCache.machines[params.alias] = data.rexStatus as RemoteMachineRexStatus;
+        } else if (action === "probe" && typeof params.alias === "string" && data?.rexStatus) {
+          rexStatusCache.machines[params.alias] = data.rexStatus as RemoteMachineRexStatus;
         } else if (action === "peer_logs" && typeof params.alias === "string" && typeof params.blockId === "string") {
           rexPeerLogsCache[`${params.alias}::${params.blockId}`] = {
             scrollbackTail: data?.capture?.ok ? String(data.capture.text ?? "") : null,
@@ -1474,6 +1483,23 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
   }
 
   function handleRuntimeEvent(ev: WsHubEventMessage): void {
+    if (ev.domain === "machines" && ev.event === WS_HUB_MACHINES_REX_STATUS_UPDATED_EVENT) {
+      const payload = ev.payload as any;
+      const alias = typeof payload?.alias === "string" ? payload.alias.trim() : "";
+      if (alias && payload?.rexStatus && typeof payload.rexStatus === "object") {
+        rexStatusCache.machines[alias] = payload.rexStatus as RemoteMachineRexStatus;
+        sendToMatchingBrowsers(
+          (browser) => isLoopbackAddress(browserRemoteAddrMap.get(browser)),
+          {
+            type: "machines-rex-updated",
+            alias,
+            rexStatus: payload.rexStatus,
+            ...(payload.syncResult ? { syncResult: payload.syncResult } : {}),
+          },
+        );
+      }
+      return;
+    }
     if (ev.domain === "task" && ev.event === "task.changed") {
       const payload = ev.payload as any;
       const sid =
