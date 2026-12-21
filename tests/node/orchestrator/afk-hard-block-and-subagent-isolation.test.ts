@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import {
   AFK_LOCAL_ACTIVATED_AT_ENV,
   AFK_LOCAL_ACTIVE_ENV,
+  AFK_LOCAL_FILE_ENV,
   AFK_LOCAL_REASON_ENV,
   AFK_READONLY_PRESENCE_ENV,
   activateAfk,
@@ -41,6 +42,7 @@ import { makeTempDir } from "../helpers/temp-dirs.js";
 const ENV_KEYS = [
   "PI_AFK_FILE",
   AFK_READONLY_PRESENCE_ENV,
+  AFK_LOCAL_FILE_ENV,
   AFK_LOCAL_ACTIVE_ENV,
   AFK_LOCAL_REASON_ENV,
   AFK_LOCAL_ACTIVATED_AT_ENV,
@@ -209,6 +211,7 @@ describe("AFK hard-block on ask_user (#1949)", () => {
     });
     const { ctx } = makeCtx(cwd, "sess-enf-prop");
 
+    process.env.PI_SUBAGENT_CHILD = "1";
     process.env[AFK_LOCAL_ACTIVE_ENV] = "1";
     process.env[AFK_LOCAL_REASON_ENV] = "manual";
     const decision = await fire("tool_call", { toolName: "ask_user", input: { question: "Approve?" } }, ctx);
@@ -265,19 +268,33 @@ describe("AFK hard-block on ask_user (#1949)", () => {
     assert.equal(wasCustomCalled(), false);
   });
 
-  it("removes ask_user via setActiveTools on AFK activation and restores it on AFK exit", async () => {
-    const cwd = makeTempDir("afk-1949-tools-toggle-");
+  it("removes ask_user via setActiveTools on AFK activation", async () => {
+    const cwd = makeTempDir("afk-1949-tools-remove-");
     tempDirs.push(cwd);
     const { pi, fire, getActiveTools } = makeFakePi(["read", "bash", "ask_user"]);
     registerAfkState(pi);
     withSubagentChildEnv(undefined, () => {
       registerAskUser(pi, () => {});
     });
-    const { ctx } = makeCtx(cwd, "sess-tools-toggle");
+    const { ctx } = makeCtx(cwd, "sess-tools-remove");
     await fire("session_start", { reason: "startup" }, ctx);
 
     assert.equal(getActiveTools().includes("ask_user"), true);
 
+    await fire("input", { text: "/afk", source: "interactive" }, ctx);
+    assert.equal(getActiveTools().includes("ask_user"), false);
+  });
+
+  it("restores ask_user via setActiveTools on AFK exit", async () => {
+    const cwd = makeTempDir("afk-1949-tools-restore-");
+    tempDirs.push(cwd);
+    const { pi, fire, getActiveTools } = makeFakePi(["read", "bash", "ask_user"]);
+    registerAfkState(pi);
+    withSubagentChildEnv(undefined, () => {
+      registerAskUser(pi, () => {});
+    });
+    const { ctx } = makeCtx(cwd, "sess-tools-restore");
+    await fire("session_start", { reason: "startup" }, ctx);
     await fire("input", { text: "/afk", source: "interactive" }, ctx);
     assert.equal(getActiveTools().includes("ask_user"), false);
 
@@ -285,21 +302,37 @@ describe("AFK hard-block on ask_user (#1949)", () => {
     assert.equal(getActiveTools().includes("ask_user"), true);
   });
 
-  it("removes ask_user on session_start when global AFK is already active and restores it on cross-session return", async () => {
-    const cwd = makeTempDir("afk-1949-tools-cross-");
+  it("removes ask_user on session_start when global AFK is already active", async () => {
+    const cwd = makeTempDir("afk-1949-tools-cross-start-");
     tempDirs.push(cwd);
     const a = makeFakePi(["read", "ask_user"]);
     const b = makeFakePi(["read", "ask_user"]);
     registerAfkState(a.pi);
     registerAfkState(b.pi);
-    const { ctx: ctxA } = makeCtx(cwd, "sess-tools-a");
-    const { ctx: ctxB } = makeCtx(cwd, "sess-tools-b");
+    const { ctx: ctxA } = makeCtx(cwd, "sess-tools-start-a");
+    const { ctx: ctxB } = makeCtx(cwd, "sess-tools-start-b");
 
     await a.fire("session_start", { reason: "startup" }, ctxA);
     await a.fire("input", { text: "/afk", source: "interactive" }, ctxA);
     assert.equal(a.getActiveTools().includes("ask_user"), false);
 
     // Tab B starts while global AFK is already active
+    await b.fire("session_start", { reason: "startup" }, ctxB);
+    assert.equal(b.getActiveTools().includes("ask_user"), false);
+  });
+
+  it("restores ask_user on cross-session global AFK return", async () => {
+    const cwd = makeTempDir("afk-1949-tools-cross-return-");
+    tempDirs.push(cwd);
+    const a = makeFakePi(["read", "ask_user"]);
+    const b = makeFakePi(["read", "ask_user"]);
+    registerAfkState(a.pi);
+    registerAfkState(b.pi);
+    const { ctx: ctxA } = makeCtx(cwd, "sess-tools-ret-a");
+    const { ctx: ctxB } = makeCtx(cwd, "sess-tools-ret-b");
+
+    await a.fire("session_start", { reason: "startup" }, ctxA);
+    await a.fire("input", { text: "/afk", source: "interactive" }, ctxA);
     await b.fire("session_start", { reason: "startup" }, ctxB);
     assert.equal(b.getActiveTools().includes("ask_user"), false);
 
@@ -454,6 +487,9 @@ describe("Subagent --local and global AFK state propagation (#1949)", () => {
 
     const localState = activateAfk(pi, ctx, "manual", undefined, { scope: "local" });
     assert.equal(existsSync(isolatedAfkFile), false);
+    assert.equal(typeof localState.localStateFile, "string");
+    assert.ok(localState.localStateFile && localState.localStateFile.length > 0);
+    assert.equal(existsSync(localState.localStateFile), true);
 
     const spec = buildSubagentChildSpec({
       mode: "sync",
@@ -466,6 +502,7 @@ describe("Subagent --local and global AFK state propagation (#1949)", () => {
     });
 
     assert.equal(spec.env[AFK_READONLY_PRESENCE_ENV], "1");
+    assert.equal(spec.env[AFK_LOCAL_FILE_ENV], localState.localStateFile);
     assert.equal(spec.env[AFK_LOCAL_ACTIVE_ENV], "1");
     assert.equal(spec.env[AFK_LOCAL_REASON_ENV], "manual");
     assert.equal(spec.env[AFK_LOCAL_ACTIVATED_AT_ENV], String(localState.afkActivatedAt));
@@ -478,6 +515,7 @@ describe("Subagent --local and global AFK state propagation (#1949)", () => {
 
     // Global AFK is explicitly inactive (away: false)
     writeGlobalAfkPresence({ version: 1, away: false, lastHumanActivityAt: Date.now() }, isolatedAfkFile);
+    process.env.PI_SUBAGENT_CHILD = "1";
     process.env[AFK_READONLY_PRESENCE_ENV] = "1";
     process.env[AFK_LOCAL_ACTIVE_ENV] = "1";
     process.env[AFK_LOCAL_REASON_ENV] = "manual";
@@ -508,6 +546,7 @@ describe("Subagent --local and global AFK state propagation (#1949)", () => {
     tempDirs.push(cwd);
 
     // Simulate stale inherited local AFK env var
+    process.env[AFK_LOCAL_FILE_ENV] = join(cwd, "stale-local-afk.json");
     process.env[AFK_LOCAL_ACTIVE_ENV] = "1";
     process.env[AFK_LOCAL_REASON_ENV] = "manual";
     process.env[AFK_LOCAL_ACTIVATED_AT_ENV] = "1700000000000";
@@ -522,6 +561,7 @@ describe("Subagent --local and global AFK state propagation (#1949)", () => {
       parentAfkState: { afkActive: true, afkScope: "global", afkReason: "manual", afkActivatedAt: Date.now() },
     });
     assert.equal(globalSpec.env[AFK_READONLY_PRESENCE_ENV], "1");
+    assert.equal(AFK_LOCAL_FILE_ENV in globalSpec.env, false);
     assert.equal(AFK_LOCAL_ACTIVE_ENV in globalSpec.env, false);
     assert.equal(AFK_LOCAL_REASON_ENV in globalSpec.env, false);
     assert.equal(AFK_LOCAL_ACTIVATED_AT_ENV in globalSpec.env, false);
@@ -536,6 +576,7 @@ describe("Subagent --local and global AFK state propagation (#1949)", () => {
       parentAfkState: { afkActive: false },
     });
     assert.equal(inactiveSpec.env[AFK_READONLY_PRESENCE_ENV], "1");
+    assert.equal(AFK_LOCAL_FILE_ENV in inactiveSpec.env, false);
     assert.equal(AFK_LOCAL_ACTIVE_ENV in inactiveSpec.env, false);
   });
 
@@ -643,14 +684,159 @@ describe("Subagent --local and global AFK state propagation (#1949)", () => {
     const guarded = buildGuardedEnv({
       PATH: process.env.PATH,
       [AFK_READONLY_PRESENCE_ENV]: "1",
+      [AFK_LOCAL_FILE_ENV]: "/tmp/local-afk.json",
       [AFK_LOCAL_ACTIVE_ENV]: "1",
       [AFK_LOCAL_REASON_ENV]: "manual",
       [AFK_LOCAL_ACTIVATED_AT_ENV]: "1700000000123",
     });
 
     assert.equal(AFK_READONLY_PRESENCE_ENV in guarded, false);
+    assert.equal(AFK_LOCAL_FILE_ENV in guarded, false);
     assert.equal(AFK_LOCAL_ACTIVE_ENV in guarded, false);
     assert.equal(AFK_LOCAL_REASON_ENV in guarded, false);
     assert.equal(AFK_LOCAL_ACTIVATED_AT_ENV in guarded, false);
+  });
+
+  it("releases running subagent child from inherited --local AFK when parent deactivates", async () => {
+    const cwd = makeTempDir("afk-1949-live-release-");
+    tempDirs.push(cwd);
+    const parent = makeFakePi(["read", "bash", "ask_user"]);
+    const { ctx: parentCtx } = makeCtx(cwd, "parent-live-local-sess");
+
+    const localState = activateAfk(parent.pi, parentCtx, "manual", undefined, { scope: "local" });
+    assert.ok(localState.localStateFile);
+    assert.equal(existsSync(localState.localStateFile), true);
+
+    const spec = buildSubagentChildSpec({
+      mode: "sync",
+      agentName: "worker",
+      agent: { systemPrompt: "Work" },
+      task: "do work",
+      cwd,
+      persistSession: false,
+      parentAfkState: localState,
+    });
+
+    process.env.PI_SUBAGENT_CHILD = "1";
+    process.env[AFK_READONLY_PRESENCE_ENV] = spec.env[AFK_READONLY_PRESENCE_ENV];
+    process.env[AFK_LOCAL_FILE_ENV] = spec.env[AFK_LOCAL_FILE_ENV];
+    process.env[AFK_LOCAL_ACTIVE_ENV] = spec.env[AFK_LOCAL_ACTIVE_ENV];
+
+    const child = makeFakePi(["read", "bash", "ask_user"]);
+    child.pi.registerTool({ name: "ask_user" });
+    registerAfkState(child.pi);
+    registerEnforcement(child.pi, false);
+    const { ctx: childCtx } = makeCtx(cwd, "child-live-local-sess", { hasUI: false, mode: "json" });
+    await child.fire("session_start", { reason: "startup" }, childCtx);
+
+    assert.equal(isAfkActive(childCtx), true);
+    assert.equal(child.getActiveTools().includes("ask_user"), false);
+    const blocked = await child.fire("tool_call", { toolName: "ask_user", input: { question: "Proceed?" } }, childCtx);
+    assert.equal(blocked?.block, true);
+
+    deactivateAfk(parent.pi, parentCtx, "user_input");
+
+    assert.equal(existsSync(localState.localStateFile), false);
+    assert.equal(isAfkActive(childCtx), false);
+    const afterDecision = await child.fire(
+      "tool_call",
+      { toolName: "ask_user", input: { question: "Proceed now?" } },
+      childCtx,
+    );
+    assert.equal(afterDecision, undefined);
+    assert.equal(child.getActiveTools().includes("ask_user"), true);
+    const nextTurn = await child.fire("before_agent_start", { prompt: "continue" }, childCtx);
+    assert.equal(nextTurn, undefined);
+  });
+
+  it("unlinks parent --local AFK file when parent switches to global AFK", async () => {
+    const cwd = makeTempDir("afk-1949-local-to-global-");
+    tempDirs.push(cwd);
+    const parent = makeFakePi(["read", "ask_user"]);
+    const { ctx: parentCtx } = makeCtx(cwd, "parent-switch-global-sess");
+
+    const localState = activateAfk(parent.pi, parentCtx, "manual", undefined, { scope: "local" });
+    assert.ok(localState.localStateFile);
+    assert.equal(existsSync(localState.localStateFile), true);
+
+    const child = makeFakePi(["read", "ask_user"]);
+    const { ctx: childCtx } = makeCtx(cwd, "child-switch-global-sess", { hasUI: false, mode: "json" });
+    process.env.PI_SUBAGENT_CHILD = "1";
+    process.env[AFK_READONLY_PRESENCE_ENV] = "1";
+    process.env[AFK_LOCAL_FILE_ENV] = localState.localStateFile;
+    process.env[AFK_LOCAL_ACTIVE_ENV] = "1";
+    registerAfkState(child.pi);
+    await child.fire("session_start", { reason: "startup" }, childCtx);
+    assert.equal(isAfkActive(childCtx), true);
+
+    // Switch parent process context back to host env before activating/clearing global AFK
+    delete process.env.PI_SUBAGENT_CHILD;
+    delete process.env[AFK_READONLY_PRESENCE_ENV];
+    const globalState = activateAfk(parent.pi, parentCtx, "manual", undefined, { scope: "global" });
+    assert.equal(globalState.afkScope, "global");
+    assert.equal(existsSync(localState.localStateFile), false);
+
+    deactivateAfk(parent.pi, parentCtx, "user_input");
+
+    process.env.PI_SUBAGENT_CHILD = "1";
+    process.env[AFK_READONLY_PRESENCE_ENV] = "1";
+    assert.equal(isAfkActive(childCtx), false);
+  });
+
+  it("scrubs inherited PI_AFK_LOCAL_* env vars on child startup while keeping PI_AFK_READONLY_PRESENCE", () => {
+    const cwd = makeTempDir("afk-1949-scrub-child-env-");
+    tempDirs.push(cwd);
+    const localFile = join(cwd, "parent-local-afk.json");
+    writeGlobalAfkPresence(
+      { version: 1, away: true, reason: "manual", activatedAt: 1700000000123, sourceSessionKey: "parent-scrub" },
+      localFile,
+    );
+
+    process.env.PI_SUBAGENT_CHILD = "1";
+    process.env[AFK_READONLY_PRESENCE_ENV] = "1";
+    process.env[AFK_LOCAL_FILE_ENV] = localFile;
+    process.env[AFK_LOCAL_ACTIVE_ENV] = "1";
+    process.env[AFK_LOCAL_REASON_ENV] = "manual";
+    process.env[AFK_LOCAL_ACTIVATED_AT_ENV] = "1700000000123";
+
+    const child = makeFakePi(["read", "ask_user"]);
+    const { ctx: childCtx } = makeCtx(cwd, "child-scrub-sess", { hasUI: false, mode: "json" });
+    registerAfkState(child.pi);
+
+    assert.equal(AFK_LOCAL_FILE_ENV in process.env, false);
+    assert.equal(AFK_LOCAL_ACTIVE_ENV in process.env, false);
+    assert.equal(AFK_LOCAL_REASON_ENV in process.env, false);
+    assert.equal(AFK_LOCAL_ACTIVATED_AT_ENV in process.env, false);
+    assert.equal(process.env[AFK_READONLY_PRESENCE_ENV], "1");
+    assert.equal(getAfkState(childCtx).afkActive, true);
+
+    rmSync(localFile, { force: true });
+    assert.equal(getAfkState(childCtx).afkActive, false);
+  });
+
+  it("ignores inherited PI_AFK_LOCAL_* env vars in an interactive PTY pi session", async () => {
+    const cwd = makeTempDir("afk-1949-pty-ignore-local-");
+    tempDirs.push(cwd);
+    const localFile = join(cwd, "active-local-afk.json");
+    writeGlobalAfkPresence(
+      { version: 1, away: true, reason: "manual", activatedAt: Date.now(), sourceSessionKey: "parent-pty" },
+      localFile,
+    );
+
+    delete process.env.PI_SUBAGENT_CHILD;
+    process.env[AFK_READONLY_PRESENCE_ENV] = "1";
+    process.env[AFK_LOCAL_ACTIVE_ENV] = "1";
+    process.env[AFK_LOCAL_FILE_ENV] = localFile;
+
+    const pty = makeFakePi(["read", "ask_user"]);
+    registerAfkState(pty.pi);
+    registerEnforcement(pty.pi, false);
+    const { ctx: ptyCtx } = makeCtx(cwd, "pty-ignore-local-sess");
+    await pty.fire("session_start", { reason: "startup" }, ptyCtx);
+
+    assert.equal(isAfkActive(ptyCtx), false);
+    const decision = await pty.fire("tool_call", { toolName: "ask_user", input: { question: "Confirm?" } }, ptyCtx);
+    assert.equal(decision, undefined);
+    assert.equal(existsSync(isolatedAfkFile), false);
   });
 });

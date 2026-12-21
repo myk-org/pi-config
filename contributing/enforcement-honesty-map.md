@@ -57,15 +57,20 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   `external_issue_rules_inspections_evicted`)
 - AFK `ask_user` hard-block & subagent presence protection (`enforcement.ts`, `ask-user.ts`, `afk-state.ts`,
   `subagent-child-spec.ts`, `subagent-tool.ts`, `async-agents.ts`): while AFK mode is active (global `~/.pi/afk.json`,
-  Auto-AFK, session-local `/afk --local`, or env-propagated parent `--local` AFK), `enforcement.ts` hard-blocks
-  `ask_user` in `tool_call` before `tool_permissions` or execution, `ask-user.ts` returns `isError: true` as
-  defense-in-depth, and `afk-state.ts` removes `ask_user` from active tools via `setActiveTools` on AFK activation
-  (restoring it only when AFK ends and only if AFK removed it). `buildSubagentChildSpec` always sets
-  `PI_AFK_READONLY_PRESENCE=1` on subagent children so nested interactive PTY `pi` sessions (e.g. `e2e-tester`) read
-  live global AFK without ever clearing or overwriting real `~/.pi/afk.json`, and propagates parent `--local` AFK via
-  `PI_AFK_LOCAL_ACTIVE=1` (clearing stale local env vars when parent is inactive or in global AFK) so subagents mirror
-  parent local/global AFK without spurious global-AFK contradictions. Honest limit: opaque host processes that wipe
-  their environment or write `~/.pi/afk.json` directly are not kernel-isolated outside Podman containment
+  Auto-AFK, session-local `/afk --local`, or inherited parent `--local` AFK), `enforcement.ts` hard-blocks `ask_user`
+  in `tool_call` before `tool_permissions` or execution, `ask-user.ts` returns `isError: true` as defense-in-depth, and
+  `afk-state.ts` removes `ask_user` from active tools via `setActiveTools` on AFK activation (restoring it only when AFK
+  ends and only if AFK removed it). `buildSubagentChildSpec` always sets `PI_AFK_READONLY_PRESENCE=1` on subagent
+  children and propagates parent `--local` AFK via a live per-parent state file (`PI_AFK_LOCAL_FILE`, unlinked on
+  deactivation/return, with `PI_AFK_LOCAL_ACTIVE=1` fallback; clearing stale local env vars when parent is inactive or
+  in global AFK) so running subagents mirror parent local/global AFK without spurious global-AFK contradictions and
+  immediately observe parent `--local` AFK release instead of staying stuck on a static spawn-time env snapshot.
+  `readInheritedLocalAfk` only honors inherited local AFK in headless child sessions (`isHeadlessChildSession`), and
+  `registerAfkState` scrubs `PI_AFK_LOCAL_*` / `PI_AFK_LOCAL_FILE` from child `process.env` at startup (while preserving
+  `PI_AFK_READONLY_PRESENCE=1`) so subagent-spawned interactive PTY `pi` sessions (e.g. `e2e-tester`) read live global
+  AFK while neither inheriting parent `--local` AFK nor clearing/overwriting real `~/.pi/afk.json`. Honest limit: opaque
+  host processes that wipe their environment or write `~/.pi/afk.json` directly are not kernel-isolated outside Podman
+  containment
 - Subagent parent confirmation bridge (`subagent-confirm-bridge.ts`, wired through `index.ts`,
   `subagent-child-spec.ts`, `subagent-tool.ts`, `async-agents.ts`, and `enforcement.ts`): when an
   interactive TUI parent (`hasInteractiveTui(ctx)`) spawns a non-background sync or async subagent

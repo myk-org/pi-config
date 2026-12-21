@@ -33,6 +33,7 @@ export const AFK_READONLY_PRESENCE_ENV = "PI_AFK_READONLY_PRESENCE";
  * Env vars propagating parent session-local (`/afk --local`) AFK state to subagent
  * children without writing `~/.pi/afk.json` or claiming `"global"` AFK scope (#1949).
  */
+export const AFK_LOCAL_FILE_ENV = "PI_AFK_LOCAL_FILE";
 export const AFK_LOCAL_ACTIVE_ENV = "PI_AFK_LOCAL_ACTIVE";
 export const AFK_LOCAL_REASON_ENV = "PI_AFK_LOCAL_REASON";
 export const AFK_LOCAL_ACTIVATED_AT_ENV = "PI_AFK_LOCAL_ACTIVATED_AT";

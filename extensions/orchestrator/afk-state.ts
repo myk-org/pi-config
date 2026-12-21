@@ -36,6 +36,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   AFK_LOCAL_ACTIVATED_AT_ENV,
   AFK_LOCAL_ACTIVE_ENV,
+  AFK_LOCAL_FILE_ENV,
   AFK_LOCAL_REASON_ENV,
   AFK_READONLY_PRESENCE_ENV,
   GLOBAL_AFK_SCHEMA_VERSION,
@@ -64,6 +65,7 @@ import { clearSlot, setSlot } from "./status-bar.js";
 export {
   AFK_LOCAL_ACTIVATED_AT_ENV,
   AFK_LOCAL_ACTIVE_ENV,
+  AFK_LOCAL_FILE_ENV,
   AFK_LOCAL_REASON_ENV,
   AFK_READONLY_PRESENCE_ENV,
   GLOBAL_AFK_SCHEMA_VERSION,
@@ -77,6 +79,8 @@ export {
   type ParsedManualAfkCommand,
 };
 
+const log = createLogger("afk");
+
 /**
  * True when this process must treat global `~/.pi/afk.json` as read-only:
  * - subagent child / supervised COMS peer (`isHeadlessChildSession(env)`), or
@@ -86,19 +90,68 @@ export function isAfkPresenceReadOnly(env: NodeJS.ProcessEnv = process.env): boo
   return env[AFK_READONLY_PRESENCE_ENV] === "1" || isHeadlessChildSession(env);
 }
 
-function readInheritedLocalAfk(
-  env: NodeJS.ProcessEnv = process.env,
-): { reason: AfkReason; activatedAt?: number } | null {
-  if (env[AFK_LOCAL_ACTIVE_ENV] !== "1") return null;
+interface InheritedLocalAfkConfig {
+  filePath?: string;
+  active: boolean;
+  reason: AfkReason;
+  activatedAt?: number;
+}
+
+let capturedInheritedLocalAfk: InheritedLocalAfkConfig | null = null;
+
+function parseInheritedLocalAfkEnv(env: NodeJS.ProcessEnv = process.env): InheritedLocalAfkConfig | null {
+  const active = env[AFK_LOCAL_ACTIVE_ENV] === "1";
+  const filePath = env[AFK_LOCAL_FILE_ENV]?.trim() || undefined;
+  if (!active && !filePath) return null;
   const rawReason = env[AFK_LOCAL_REASON_ENV]?.trim();
   const reason: AfkReason = rawReason === "auto" ? "auto" : "manual";
   const rawActivatedAt = env[AFK_LOCAL_ACTIVATED_AT_ENV]?.trim();
   const parsedAt = rawActivatedAt ? Number(rawActivatedAt) : Number.NaN;
   const activatedAt = Number.isFinite(parsedAt) && parsedAt > 0 ? parsedAt : undefined;
-  return { reason, ...(activatedAt !== undefined ? { activatedAt } : {}) };
+  return {
+    ...(filePath ? { filePath } : {}),
+    active,
+    reason,
+    ...(activatedAt !== undefined ? { activatedAt } : {}),
+  };
 }
 
-const log = createLogger("afk");
+function captureAndScrubInheritedLocalAfkEnv(env: NodeJS.ProcessEnv = process.env): void {
+  if (!isHeadlessChildSession(env)) return;
+  const parsed = parseInheritedLocalAfkEnv(env);
+  if (!parsed) return;
+  capturedInheritedLocalAfk = parsed;
+  delete env[AFK_LOCAL_FILE_ENV];
+  delete env[AFK_LOCAL_ACTIVE_ENV];
+  delete env[AFK_LOCAL_REASON_ENV];
+  delete env[AFK_LOCAL_ACTIVATED_AT_ENV];
+  log.debug("afk_inherited_local_env_scrubbed", { hasFile: Boolean(parsed.filePath) });
+}
+
+function readInheritedLocalAfk(
+  env: NodeJS.ProcessEnv = process.env,
+): { reason: AfkReason; activatedAt?: number; stateFilePath?: string } | null {
+  if (!isHeadlessChildSession(env)) return null;
+  const cfg = parseInheritedLocalAfkEnv(env) ?? (env === process.env ? capturedInheritedLocalAfk : null);
+  if (!cfg) return null;
+  if (cfg.filePath) {
+    const presence = readFreshLocalPresence(cfg.filePath);
+    if (presence?.away !== true) return null;
+    const activatedAt = presence.activatedAt ?? cfg.activatedAt;
+    return {
+      reason: presence.reason ?? cfg.reason,
+      ...(activatedAt !== undefined ? { activatedAt } : {}),
+      stateFilePath: cfg.filePath,
+    };
+  }
+  if (cfg.active) {
+    return {
+      reason: cfg.reason,
+      ...(cfg.activatedAt !== undefined ? { activatedAt: cfg.activatedAt } : {}),
+    };
+  }
+  return null;
+}
 
 const AFK_STATE_SYMBOL = Symbol.for("pi-config.afkState");
 export const AFK_SCOPED_EPISODE_ENTRY_TYPE = "afk-scoped-episode";
@@ -113,6 +166,8 @@ export interface SessionAfkState {
   timeoutMinutes?: number;
   /** True once the hidden AFK policy reminder has been injected for the current AFK period. */
   reminderInjected?: boolean;
+  /** Live per-parent session-local AFK state file path propagated to subagent children. */
+  localStateFile?: string;
 }
 
 export interface ActivateAfkOptions {
@@ -151,6 +206,7 @@ interface SessionInternalAfkState {
     reason: AfkReason;
     activatedAt: number;
     reminderInjected: boolean;
+    stateFilePath?: string;
   };
   global?: {
     activatedAt: number;
@@ -230,11 +286,85 @@ let globalCache: GlobalPresenceCache = {
   fingerprint: null,
   presence: null,
 };
+let localFileCache: GlobalPresenceCache = {
+  initialized: false,
+  filePath: "",
+  fingerprint: null,
+  presence: null,
+};
+const ownedLocalAfkFiles = new Set<string>();
+let localAfkExitHookRegistered = false;
 let lastWrittenActivatedAt = 0;
 let lastWrittenActivityAt = 0;
 let lastTimerBaselineAt = 0;
 let globalWatcher: fs.FSWatcher | null = null;
 let watchedDir: string | null = null;
+
+function resolveLocalAfkFilePath(sessionKey: string): string {
+  const hash = crypto.createHash("sha256").update(sessionKey).digest("hex").slice(0, 16);
+  return path.join(path.dirname(resolveGlobalAfkFilePath()), "afk-local", `local-${process.pid}-${hash}.json`);
+}
+
+function removeLocalAfkFile(filePath: string): void {
+  ownedLocalAfkFiles.delete(filePath);
+  if (localFileCache.filePath === filePath) {
+    localFileCache = {
+      initialized: false,
+      filePath: "",
+      fingerprint: null,
+      presence: null,
+    };
+  }
+  try {
+    fs.unlinkSync(filePath);
+  } catch (err: any) {
+    if (err?.code !== "ENOENT") {
+      log.debug("local_afk_file_unlink_failed", { filePath, error: String(err?.message ?? err) });
+    }
+  }
+}
+
+function cleanupOwnedLocalAfkFiles(): void {
+  for (const filePath of [...ownedLocalAfkFiles]) {
+    removeLocalAfkFile(filePath);
+  }
+}
+
+function trackOwnedLocalAfkFile(filePath: string): void {
+  ownedLocalAfkFiles.add(filePath);
+  if (!localAfkExitHookRegistered) {
+    localAfkExitHookRegistered = true;
+    process.once("exit", cleanupOwnedLocalAfkFiles);
+  }
+}
+
+function clearLocalAfkEntry(entry: SessionInternalAfkState | undefined): void {
+  if (!entry) return;
+  const filePath = entry.local?.stateFilePath;
+  entry.local = undefined;
+  if (filePath) {
+    removeLocalAfkFile(filePath);
+  }
+}
+
+function readFreshLocalPresence(filePath: string): GlobalAfkPresence | null {
+  const fingerprint = statGlobalAfkFingerprint(filePath);
+  if (
+    localFileCache.initialized &&
+    localFileCache.filePath === filePath &&
+    localFileCache.fingerprint === fingerprint
+  ) {
+    return localFileCache.presence;
+  }
+  const presence = fingerprint === null ? null : readGlobalAfkPresence(filePath);
+  localFileCache = {
+    initialized: true,
+    filePath,
+    fingerprint,
+    presence,
+  };
+  return presence;
+}
 
 function registerSessionTimer(sessionKey: string, dispose: () => void): void {
   let set = activeAutoAfkTimers.get(sessionKey);
@@ -568,6 +698,7 @@ function resolveSessionState(
       afkReason: entry.local.reason,
       afkScope: "local",
       afkActivatedAt: entry.local.activatedAt,
+      ...(entry.local.stateFilePath ? { localStateFile: entry.local.stateFilePath } : {}),
       reminderInjected: entry.local.reminderInjected,
     };
   }
@@ -579,8 +710,12 @@ function resolveSessionState(
       afkReason: inheritedLocal.reason,
       afkScope: "local",
       ...(inheritedLocal.activatedAt !== undefined ? { afkActivatedAt: inheritedLocal.activatedAt } : {}),
+      ...(inheritedLocal.stateFilePath ? { localStateFile: inheritedLocal.stateFilePath } : {}),
       reminderInjected: Boolean(entry?.inheritedLocalReminderInjected),
     };
+  }
+  if (entry?.inheritedLocalReminderInjected) {
+    entry.inheritedLocalReminderInjected = false;
   }
 
   if (presence?.away === true) {
@@ -769,10 +904,39 @@ export function activateAfk(
   }
 
   const activateLocalFallback = (logEvent: string): SessionAfkState => {
+    const previousStateFile = entry!.local?.stateFilePath;
+    let stateFilePath: string | undefined;
+    if (!isAfkPresenceReadOnly()) {
+      const localFilePath = resolveLocalAfkFilePath(key);
+      if (previousStateFile && previousStateFile !== localFilePath) {
+        removeLocalAfkFile(previousStateFile);
+      }
+      const localWritten = writeGlobalAfkPresence(
+        {
+          version: GLOBAL_AFK_SCHEMA_VERSION,
+          away: true,
+          reason,
+          activatedAt: now,
+          sourceSessionKey: key,
+          sourcePid: process.pid,
+        },
+        localFilePath,
+      );
+      if (localWritten) {
+        stateFilePath = localFilePath;
+        trackOwnedLocalAfkFile(localFilePath);
+      } else if (previousStateFile) {
+        removeLocalAfkFile(previousStateFile);
+      }
+    } else if (previousStateFile) {
+      removeLocalAfkFile(previousStateFile);
+    }
+
     entry!.local = {
       reason,
       activatedAt: now,
       reminderInjected: false,
+      ...(stateFilePath ? { stateFilePath } : {}),
     };
     const next: SessionAfkState = {
       afkActive: true,
@@ -780,6 +944,7 @@ export function activateAfk(
       afkScope: "local",
       afkActivatedAt: now,
       reminderInjected: false,
+      ...(stateFilePath ? { localStateFile: stateFilePath } : {}),
       ...(reason === "auto" && typeof timeoutMinutes === "number" && timeoutMinutes > 0
         ? { timeoutMinutes }
         : {}),
@@ -838,7 +1003,7 @@ export function activateAfk(
   }
 
   // Global AFK succeeded: clear any prior session-local override so global return clears this session too.
-  entry.local = undefined;
+  clearLocalAfkEntry(entry);
   readFreshGlobalPresence();
   ensureGlobalWatcher();
 
@@ -936,7 +1101,7 @@ export function deactivateAfk(
   }
 
   if (entry) {
-    if (hadLocal) entry.local = undefined;
+    if (hadLocal) clearLocalAfkEntry(entry);
     if (clearedGlobal || trigger.startsWith("shutdown_") || trigger.startsWith("session_")) {
       entry.global = undefined;
     }
@@ -986,6 +1151,7 @@ export function resetAfkState(sessionKey?: string): void {
   persistedEpisodeCheckedSessions.delete(key);
   const map = getExistingAfkMap();
   if (!map) return;
+  clearLocalAfkEntry(map.get(key));
   map.delete(key);
   if (map.size === 0) {
     delete (globalThis as Record<symbol, unknown>)[AFK_STATE_SYMBOL];
@@ -998,10 +1164,18 @@ export function resetAllAfkStates(): void {
     disposeSessionTimers(key);
   }
   closeGlobalWatcher();
+  cleanupOwnedLocalAfkFiles();
+  capturedInheritedLocalAfk = null;
   registeredSessions.clear();
   persistedEpisodeCheckedSessions.clear();
   afkDisabledAskUserPis.clear();
   globalCache = {
+    initialized: false,
+    filePath: "",
+    fingerprint: null,
+    presence: null,
+  };
+  localFileCache = {
     initialized: false,
     filePath: "",
     fingerprint: null,
@@ -1237,6 +1411,7 @@ function classifyHumanInput(event: any, ctx: any): { human: boolean; fromHumanRe
 
 /** Register shared AFK lifecycle hooks (manual `/afk` + `--local`, global presence watch, auto-exit on real user return, reminder/revocation injection, in-flight tool guard, PiDash sync). */
 export function registerAfkState(pi: ExtensionAPI): void {
+  captureAndScrubInheritedLocalAfkEnv();
   const reg: RegisteredAfkSession = {
     pi,
     ctx: null,
@@ -1555,7 +1730,7 @@ export function registerAfkState(pi: ExtensionAPI): void {
           const key = resolveBridgeSessionKey(reg.ctx);
           const existing = getExistingAfkMap()?.get(key);
           if (existing?.local && existing.local.activatedAt <= eventAt) {
-            existing.local = undefined;
+            clearLocalAfkEntry(existing);
             pruneSessionEntryIfEmpty(key);
           }
         }
@@ -1566,7 +1741,7 @@ export function registerAfkState(pi: ExtensionAPI): void {
         const key = resolveBridgeSessionKey(reg.ctx);
         const existing = getExistingAfkMap()?.get(key);
         if (existing?.local) {
-          existing.local = undefined;
+          clearLocalAfkEntry(existing);
           pruneSessionEntryIfEmpty(key);
         }
         syncRegisteredSessionsWithGlobal();

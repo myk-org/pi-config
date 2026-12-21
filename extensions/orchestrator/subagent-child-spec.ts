@@ -13,6 +13,7 @@ import {
 import {
   AFK_LOCAL_ACTIVATED_AT_ENV,
   AFK_LOCAL_ACTIVE_ENV,
+  AFK_LOCAL_FILE_ENV,
   AFK_LOCAL_REASON_ENV,
   AFK_READONLY_PRESENCE_ENV,
 } from "../shared/afk-presence.js";
@@ -458,28 +459,41 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
   const propagateLocalAfk =
     effectiveParentAfkState !== undefined
       ? effectiveParentAfkState.afkActive && effectiveParentAfkState.afkScope === "local"
-      : baseEnv[AFK_LOCAL_ACTIVE_ENV] === "1";
+      : baseEnv[AFK_LOCAL_ACTIVE_ENV] === "1" || Boolean(baseEnv[AFK_LOCAL_FILE_ENV]?.trim());
 
   env[AFK_READONLY_PRESENCE_ENV] = "1";
   if (propagateLocalAfk) {
     if (extraEnv?.[AFK_LOCAL_ACTIVE_ENV] === undefined) {
       env[AFK_LOCAL_ACTIVE_ENV] = "1";
     }
+    const localStateFile =
+      effectiveParentAfkState !== undefined
+        ? effectiveParentAfkState.localStateFile
+        : baseEnv[AFK_LOCAL_FILE_ENV]?.trim() || undefined;
+    if (extraEnv?.[AFK_LOCAL_FILE_ENV] === undefined) {
+      if (localStateFile) env[AFK_LOCAL_FILE_ENV] = localStateFile;
+      else delete env[AFK_LOCAL_FILE_ENV];
+    }
     const localReason =
-      effectiveParentAfkState?.afkReason ?? baseEnv[AFK_LOCAL_REASON_ENV];
+      effectiveParentAfkState !== undefined
+        ? effectiveParentAfkState.afkReason
+        : baseEnv[AFK_LOCAL_REASON_ENV];
     if (extraEnv?.[AFK_LOCAL_REASON_ENV] === undefined) {
       if (localReason) env[AFK_LOCAL_REASON_ENV] = localReason;
       else delete env[AFK_LOCAL_REASON_ENV];
     }
     const localActivatedAt =
-      effectiveParentAfkState?.afkActivatedAt !== undefined
-        ? String(effectiveParentAfkState.afkActivatedAt)
+      effectiveParentAfkState !== undefined
+        ? effectiveParentAfkState.afkActivatedAt !== undefined
+          ? String(effectiveParentAfkState.afkActivatedAt)
+          : undefined
         : baseEnv[AFK_LOCAL_ACTIVATED_AT_ENV];
     if (extraEnv?.[AFK_LOCAL_ACTIVATED_AT_ENV] === undefined) {
       if (localActivatedAt) env[AFK_LOCAL_ACTIVATED_AT_ENV] = localActivatedAt;
       else delete env[AFK_LOCAL_ACTIVATED_AT_ENV];
     }
   } else {
+    if (extraEnv?.[AFK_LOCAL_FILE_ENV] === undefined) delete env[AFK_LOCAL_FILE_ENV];
     if (extraEnv?.[AFK_LOCAL_ACTIVE_ENV] === undefined) delete env[AFK_LOCAL_ACTIVE_ENV];
     if (extraEnv?.[AFK_LOCAL_REASON_ENV] === undefined) delete env[AFK_LOCAL_REASON_ENV];
     if (extraEnv?.[AFK_LOCAL_ACTIVATED_AT_ENV] === undefined) delete env[AFK_LOCAL_ACTIVATED_AT_ENV];
