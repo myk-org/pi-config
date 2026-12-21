@@ -41,6 +41,7 @@ import {
   projectSettingsTrust,
   resolveEffectiveCwd,
   resolveWriteSegmentCommand,
+  type SelectPersistResult,
   stripHeredocBodiesPreservingOpeners,
   stripUnquotedShellComments,
   tokenize,
@@ -234,6 +235,7 @@ export function addOutsideCwdAllowlistEntry(
   key: OutsideCwdAllowlistKey,
   entry: string,
   log: Logger = defaultLog,
+  authOpts?: { ctx?: unknown; env?: NodeJS.ProcessEnv },
 ): { ok: true; scope: "project" | "global" } | { ok: false; error: string } {
   const trimmed = entry.trim();
   if (!trimmed) return { ok: false, error: "empty allowlist entry" };
@@ -247,6 +249,8 @@ export function addOutsideCwdAllowlistEntry(
   const auth = authorizeInteractiveConfirmAllowlistMutation(`cwd-boundary:${key}`, {
     allowedKey: key,
     confirmed: true,
+    ctx: authOpts?.ctx,
+    env: authOpts?.env,
   });
   if (!auth.ok) {
     log.warn("outside_cwd_allowlist_persist_forbidden", { key, scope, error: auth.error });
@@ -5090,7 +5094,19 @@ async function evaluateCwdBoundaryTargets(
         `Target: ${target.canonicalTarget}\n` +
         `Working dir: ${boundaryRoot}`;
 
-      const choice = await opts.ui.select(title, options);
+      const preferredScope: "project" | "global" = projectSettingsTrust(opts.cwd) === "untracked" ? "project" : "global";
+      let parentPersisted: SelectPersistResult | null = null;
+      const choice = await opts.ui.select(title, options, {
+        persistAllowlist: {
+          key: "outside_symlinks_cwd_allowlist",
+          options: {
+            [CWD_CHOICE_ALWAYS_ALLOW_SYMLINK]: { scope: preferredScope, entry: pinnedEntry },
+          },
+        },
+        onPersisted: (res) => {
+          parentPersisted = res;
+        },
+      });
       if (choice === CWD_CHOICE_ALLOW_ONCE) {
         log.info("cwd_boundary_allow_once_symlink", { tool: opts.toolName, symlink: relLink });
         continue;
@@ -5105,9 +5121,19 @@ async function evaluateCwdBoundaryTargets(
         continue;
       }
       if (choice === CWD_CHOICE_ALWAYS_ALLOW_SYMLINK) {
-        const saved = addOutsideCwdAllowlistEntry(opts.cwd, "outside_symlinks_cwd_allowlist", pinnedEntry, log);
-        if (!saved.ok) {
-          await opts.ui.notify?.(`Could not save to outside_symlinks_cwd_allowlist (${saved.error}); allowed for this call only.`, "warning");
+        const persisted = parentPersisted as SelectPersistResult | null;
+        if (persisted?.attempted) {
+          if (!persisted.ok) {
+            await opts.ui.notify?.(
+              `Could not save to outside_symlinks_cwd_allowlist (${persisted.error ?? persisted.reason ?? "failed to save setting"}); allowed for this call only.`,
+              "warning",
+            );
+          }
+        } else {
+          const saved = addOutsideCwdAllowlistEntry(opts.cwd, "outside_symlinks_cwd_allowlist", pinnedEntry, log);
+          if (!saved.ok) {
+            await opts.ui.notify?.(`Could not save to outside_symlinks_cwd_allowlist (${saved.error}); allowed for this call only.`, "warning");
+          }
         }
         continue;
       }
@@ -5141,7 +5167,20 @@ async function evaluateCwdBoundaryTargets(
       `Target: ${target.canonicalTarget}\n` +
       `Working dir: ${boundaryRoot}`;
 
-    const choice = await opts.ui.select(title, options);
+    const preferredScope: "project" | "global" = projectSettingsTrust(opts.cwd) === "untracked" ? "project" : "global";
+    let parentPersisted: SelectPersistResult | null = null;
+    const choice = await opts.ui.select(title, options, {
+      persistAllowlist: {
+        key: "outside_cwd_allowlist",
+        options: {
+          [CWD_CHOICE_ALWAYS_ALLOW_PATH]: { scope: preferredScope, entry: target.canonicalTarget },
+          [CWD_CHOICE_ALWAYS_ALLOW_DIR]: { scope: preferredScope, entry: dirForGrant },
+        },
+      },
+      onPersisted: (res) => {
+        parentPersisted = res;
+      },
+    });
     if (choice === CWD_CHOICE_ALLOW_ONCE) {
       log.info("cwd_boundary_allow_once", { tool: opts.toolName, target: target.canonicalTarget });
       continue;
@@ -5157,16 +5196,36 @@ async function evaluateCwdBoundaryTargets(
       continue;
     }
     if (choice === CWD_CHOICE_ALWAYS_ALLOW_PATH) {
-      const saved = addOutsideCwdAllowlistEntry(opts.cwd, "outside_cwd_allowlist", target.canonicalTarget, log);
-      if (!saved.ok) {
-        await opts.ui.notify?.(`Could not save to outside_cwd_allowlist (${saved.error}); allowed for this call only.`, "warning");
+      const persisted = parentPersisted as SelectPersistResult | null;
+      if (persisted?.attempted) {
+        if (!persisted.ok) {
+          await opts.ui.notify?.(
+            `Could not save to outside_cwd_allowlist (${persisted.error ?? persisted.reason ?? "failed to save setting"}); allowed for this call only.`,
+            "warning",
+          );
+        }
+      } else {
+        const saved = addOutsideCwdAllowlistEntry(opts.cwd, "outside_cwd_allowlist", target.canonicalTarget, log);
+        if (!saved.ok) {
+          await opts.ui.notify?.(`Could not save to outside_cwd_allowlist (${saved.error}); allowed for this call only.`, "warning");
+        }
       }
       continue;
     }
     if (choice === CWD_CHOICE_ALWAYS_ALLOW_DIR) {
-      const saved = addOutsideCwdAllowlistEntry(opts.cwd, "outside_cwd_allowlist", dirForGrant, log);
-      if (!saved.ok) {
-        await opts.ui.notify?.(`Could not save to outside_cwd_allowlist (${saved.error}); allowed for this call only.`, "warning");
+      const persisted = parentPersisted as SelectPersistResult | null;
+      if (persisted?.attempted) {
+        if (!persisted.ok) {
+          await opts.ui.notify?.(
+            `Could not save to outside_cwd_allowlist (${persisted.error ?? persisted.reason ?? "failed to save setting"}); allowed for this call only.`,
+            "warning",
+          );
+        }
+      } else {
+        const saved = addOutsideCwdAllowlistEntry(opts.cwd, "outside_cwd_allowlist", dirForGrant, log);
+        if (!saved.ok) {
+          await opts.ui.notify?.(`Could not save to outside_cwd_allowlist (${saved.error}); allowed for this call only.`, "warning");
+        }
       }
       continue;
     }

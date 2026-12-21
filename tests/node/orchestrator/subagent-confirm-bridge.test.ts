@@ -6,19 +6,30 @@
 
 import { after, afterEach, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
+import * as fs from "node:fs";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
+import { isolatedChildEnv, isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeFileTempDir, makeTempDir } from "../helpers/temp-dirs.js";
 import {
   CONFIRM_BRIDGE_URL_ENV,
   CONFIRM_BRIDGE_TOKEN_ENV,
   createParentConfirmBridgeUi,
   createSubagentConfirmBridgeServer,
+  type SelectPersistResult,
   type SubagentConfirmBridgeServer,
 } from "../../../extensions/orchestrator/subagent-confirm-bridge.js";
 import { buildSubagentChildSpec } from "../../../extensions/orchestrator/subagent-child-spec.js";
 import { activateAfk, deactivateAfk } from "../../../extensions/orchestrator/afk-state.js";
 import { registerAsyncAgents } from "../../../extensions/orchestrator/async-agents.js";
+import { clearTrackedSettingsCache } from "../../../extensions/orchestrator/bash-policy.js";
+import {
+  clearSettingsCache,
+  getGlobalSettingsPath,
+  setGlobalSettingsPath,
+} from "../../../extensions/orchestrator/project-settings.js";
 import type { BridgedUi } from "../../../extensions/shared/ui-bridge.js";
 import { createWsHubClient, type WsHubClient } from "../../../extensions/shared/ws-hub-client.js";
 import { startPiWsServer, type PiWsServerHandle } from "../../../scripts/pi-ws-server.ts";
@@ -741,5 +752,436 @@ describe("async subagent confirmation bridge gating (#1879)", () => {
     assert.equal(shownTitles.some((t) => t.includes("expired-second")), false);
     tok1.revoke();
     tok2.revoke();
+  });
+
+  it("persists dangerous_command_allowlist on interactive parent TUI for project and global clicks (#1991)", async () => {
+    const tmpDir = makeTempDir("scb-persist-danger-");
+    const globalDir = makeTempDir("scb-persist-global-");
+    const gitEnv = isolatedGitEnv();
+    execFileSync("git", ["init", "-b", "main"], { cwd: tmpDir, env: gitEnv, stdio: "ignore" });
+    fs.writeFileSync(path.join(tmpDir, "README.md"), "hello\n");
+    execFileSync("git", ["add", "README.md"], { cwd: tmpDir, env: gitEnv, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: tmpDir, env: gitEnv, stdio: "ignore" });
+
+    const prevGlobal = getGlobalSettingsPath();
+    const isolatedGlobalFile = path.join(globalDir, "pi-config-settings.json");
+    setGlobalSettingsPath(isolatedGlobalFile);
+    clearSettingsCache();
+    clearTrackedSettingsCache();
+
+    try {
+      const { pi } = createMockPi();
+      const { ctx } = createInteractiveCtx(tmpDir, "parent-persist-danger");
+      const wsClient = await connectParentPeer("parent-persist-danger", tmpDir);
+
+      let nextChoice = "Always allow (this project): sudo reboot";
+      const bridge = createSubagentConfirmBridgeServer(pi, {
+        getLiveCtx: () => ctx,
+        parentEnv: {},
+        wsClient,
+        wsClientUrl: `${wsBaseUrl}/ws/client`,
+        bridgedUi: createMockBridgedUi(async () => nextChoice),
+      });
+      openBridges.push(bridge);
+
+      const issued = bridge.issueToken({ agentName: "git-expert", mode: "sync", cwd: tmpDir });
+      await bridge.whenReady();
+
+      const childUi = createParentConfirmBridgeUi({
+        env: { PI_SUBAGENT_CHILD: "1", ...issued.env },
+        selectTimeoutMs: 5_000,
+      })!;
+
+      // 1. Project-scope persistence
+      let persistedProject: SelectPersistResult | null = null;
+      const choiceProject = await childUi.select(
+        "⚠️ Dangerous statement:\n```sh\nsudo reboot\n```",
+        [
+          "Yes — run once",
+          "Always allow (this project): sudo reboot",
+          "Always allow (everywhere): sudo reboot",
+          "No",
+        ],
+        {
+          persistAllowlist: {
+            key: "dangerous_command_allowlist",
+            options: {
+              "Always allow (this project): sudo reboot": { scope: "project", entry: "sudo reboot" },
+              "Always allow (everywhere): sudo reboot": { scope: "global", entry: "sudo reboot" },
+            },
+          },
+          onPersisted: (res) => {
+            persistedProject = res;
+          },
+        },
+      );
+      assert.equal(choiceProject, "Always allow (this project): sudo reboot");
+      assert.deepEqual(persistedProject, { attempted: true, ok: true, scope: "project" });
+      const projectSettings = JSON.parse(
+        fs.readFileSync(path.join(tmpDir, ".pi", "pi-config-settings.json"), "utf8"),
+      );
+      assert.ok(projectSettings.dangerous_command_allowlist.includes("sudo reboot"));
+
+      // 2. Global-scope persistence
+      nextChoice = "Always allow (everywhere): sudo shutdown -h now";
+      let persistedGlobal: SelectPersistResult | null = null;
+      const choiceGlobal = await childUi.select(
+        "⚠️ Dangerous statement:\n```sh\nsudo shutdown -h now\n```",
+        [
+          "Yes — run once",
+          "Always allow (this project): sudo shutdown -h now",
+          "Always allow (everywhere): sudo shutdown -h now",
+          "No",
+        ],
+        {
+          persistAllowlist: {
+            key: "dangerous_command_allowlist",
+            options: {
+              "Always allow (this project): sudo shutdown -h now": {
+                scope: "project",
+                entry: "sudo shutdown -h now",
+              },
+              "Always allow (everywhere): sudo shutdown -h now": {
+                scope: "global",
+                entry: "sudo shutdown -h now",
+              },
+            },
+          },
+          onPersisted: (res) => {
+            persistedGlobal = res;
+          },
+        },
+      );
+      assert.equal(choiceGlobal, "Always allow (everywhere): sudo shutdown -h now");
+      assert.deepEqual(persistedGlobal, { attempted: true, ok: true, scope: "global" });
+      const globalSettings = JSON.parse(fs.readFileSync(isolatedGlobalFile, "utf8"));
+      assert.ok(globalSettings.dangerous_command_allowlist.includes("sudo shutdown -h now"));
+      issued.revoke();
+    } finally {
+      setGlobalSettingsPath(prevGlobal);
+      clearSettingsCache();
+      clearTrackedSettingsCache();
+    }
+  });
+
+  it("persists outside_cwd_allowlist and outside_symlinks_cwd_allowlist via parent TUI authority (#1991)", async () => {
+    const tmpDir = makeTempDir("scb-persist-cwd-");
+    const gitEnv = isolatedGitEnv();
+    execFileSync("git", ["init", "-b", "main"], { cwd: tmpDir, env: gitEnv, stdio: "ignore" });
+    fs.writeFileSync(path.join(tmpDir, "README.md"), "hello\n");
+    execFileSync("git", ["add", "README.md"], { cwd: tmpDir, env: gitEnv, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: tmpDir, env: gitEnv, stdio: "ignore" });
+
+    clearSettingsCache();
+    clearTrackedSettingsCache();
+
+    const { pi } = createMockPi();
+    const { ctx } = createInteractiveCtx(tmpDir, "parent-persist-cwd");
+    const wsClient = await connectParentPeer("parent-persist-cwd", tmpDir);
+
+    let nextChoice = "Always Allow Path (add to outside_cwd_allowlist)";
+    const bridge = createSubagentConfirmBridgeServer(pi, {
+      getLiveCtx: () => ctx,
+      parentEnv: {},
+      wsClient,
+      wsClientUrl: `${wsBaseUrl}/ws/client`,
+      bridgedUi: createMockBridgedUi(async () => nextChoice),
+    });
+    openBridges.push(bridge);
+
+    const issued = bridge.issueToken({ agentName: "worker", mode: "sync", cwd: tmpDir });
+    await bridge.whenReady();
+
+    const childUi = createParentConfirmBridgeUi({
+      env: { PI_SUBAGENT_CHILD: "1", ...issued.env },
+      selectTimeoutMs: 5_000,
+    })!;
+
+    let persistedPath: SelectPersistResult | null = null;
+    const outsidePath = "/tmp/outside-bridge-target/file.txt";
+    const choice1 = await childUi.select(
+      `🔒 Outside working directory access\nTool: read\nTarget: ${outsidePath}\nWorking dir: ${tmpDir}`,
+      ["Deny", "Allow Once", "Always Allow Path (add to outside_cwd_allowlist)"],
+      {
+        persistAllowlist: {
+          key: "outside_cwd_allowlist",
+          options: {
+            "Always Allow Path (add to outside_cwd_allowlist)": {
+              scope: "project",
+              entry: outsidePath,
+            },
+          },
+        },
+        onPersisted: (res) => {
+          persistedPath = res;
+        },
+      },
+    );
+    assert.equal(choice1, "Always Allow Path (add to outside_cwd_allowlist)");
+    assert.deepEqual(persistedPath, { attempted: true, ok: true, scope: "project" });
+
+    nextChoice = "Always Allow Symlink (add to outside_symlinks_cwd_allowlist)";
+    let persistedLink: SelectPersistResult | null = null;
+    const pinnedLink = "docs/ext-link -> /tmp/outside-link-target";
+    const choice2 = await childUi.select(
+      `🔒 Symlink inside cwd points outside working directory\nTool: read\nSymlink: ${pinnedLink}\nTarget: /tmp/outside-link-target/a.md\nWorking dir: ${tmpDir}`,
+      ["Deny", "Allow Once", "Always Allow Symlink (add to outside_symlinks_cwd_allowlist)"],
+      {
+        persistAllowlist: {
+          key: "outside_symlinks_cwd_allowlist",
+          options: {
+            "Always Allow Symlink (add to outside_symlinks_cwd_allowlist)": {
+              scope: "project",
+              entry: pinnedLink,
+            },
+          },
+        },
+        onPersisted: (res) => {
+          persistedLink = res;
+        },
+      },
+    );
+    assert.equal(choice2, "Always Allow Symlink (add to outside_symlinks_cwd_allowlist)");
+    assert.deepEqual(persistedLink, { attempted: true, ok: true, scope: "project" });
+
+    const saved = JSON.parse(
+      fs.readFileSync(path.join(tmpDir, ".pi", "pi-config-settings.json"), "utf8"),
+    );
+    assert.ok(saved.outside_cwd_allowlist.includes(outsidePath));
+    assert.ok(saved.outside_symlinks_cwd_allowlist.includes(pinnedLink));
+    issued.revoke();
+  });
+
+  it("never triggers parent persistence when user selects an unmapped option like Allow once or Deny (#1991)", async () => {
+    const tmpDir = makeTempDir("scb-persist-unmapped-");
+    const gitEnv = isolatedGitEnv();
+    execFileSync("git", ["init", "-b", "main"], { cwd: tmpDir, env: gitEnv, stdio: "ignore" });
+    fs.writeFileSync(path.join(tmpDir, "README.md"), "hello\n");
+    execFileSync("git", ["add", "README.md"], { cwd: tmpDir, env: gitEnv, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: tmpDir, env: gitEnv, stdio: "ignore" });
+
+    const { pi } = createMockPi();
+    const { ctx } = createInteractiveCtx(tmpDir, "parent-persist-unmapped");
+    const wsClient = await connectParentPeer("parent-persist-unmapped", tmpDir);
+
+    let nextChoice = "Allow once";
+    const bridge = createSubagentConfirmBridgeServer(pi, {
+      getLiveCtx: () => ctx,
+      parentEnv: {},
+      wsClient,
+      wsClientUrl: `${wsBaseUrl}/ws/client`,
+      bridgedUi: createMockBridgedUi(async () => nextChoice),
+    });
+    openBridges.push(bridge);
+
+    const issued = bridge.issueToken({ agentName: "git-expert", mode: "sync", cwd: tmpDir });
+    await bridge.whenReady();
+
+    const childUi = createParentConfirmBridgeUi({
+      env: { PI_SUBAGENT_CHILD: "1", ...issued.env },
+      selectTimeoutMs: 5_000,
+    })!;
+
+    let persistedCalls = 0;
+    for (const selected of ["Allow once", "Deny"]) {
+      nextChoice = selected;
+      const choice = await childUi.select(
+        "⚠️ Dangerous statement:\n```sh\nsudo reboot\n```",
+        ["Allow once", "Always allow (this project): sudo reboot", "Deny"],
+        {
+          persistAllowlist: {
+            key: "dangerous_command_allowlist",
+            options: {
+              "Always allow (this project): sudo reboot": { scope: "project", entry: "sudo reboot" },
+            },
+          },
+          onPersisted: () => {
+            persistedCalls++;
+          },
+        },
+      );
+      assert.equal(choice, selected);
+    }
+
+    assert.equal(persistedCalls, 0);
+    assert.equal(fs.existsSync(path.join(tmpDir, ".pi", "pi-config-settings.json")), false);
+    issued.revoke();
+  });
+
+  it("rejects invalid/disallowed keys and title-mismatched entries in persistAllowlist fail-closed (#1991)", async () => {
+    const tmpDir = makeTempDir("scb-persist-invalid-");
+    const gitEnv = isolatedGitEnv();
+    execFileSync("git", ["init", "-b", "main"], { cwd: tmpDir, env: gitEnv, stdio: "ignore" });
+    fs.writeFileSync(path.join(tmpDir, "README.md"), "hello\n");
+    execFileSync("git", ["add", "README.md"], { cwd: tmpDir, env: gitEnv, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: tmpDir, env: gitEnv, stdio: "ignore" });
+
+    const { pi } = createMockPi();
+    const { ctx } = createInteractiveCtx(tmpDir, "parent-persist-invalid");
+    const wsClient = await connectParentPeer("parent-persist-invalid", tmpDir);
+
+    let dialogCount = 0;
+    const bridge = createSubagentConfirmBridgeServer(pi, {
+      getLiveCtx: () => ctx,
+      parentEnv: {},
+      wsClient,
+      wsClientUrl: `${wsBaseUrl}/ws/client`,
+      bridgedUi: createMockBridgedUi(async (_c, _t, opts) => {
+        dialogCount++;
+        return opts[0];
+      }),
+    });
+    openBridges.push(bridge);
+
+    const issued = bridge.issueToken({ agentName: "worker", mode: "sync", cwd: tmpDir });
+    await bridge.whenReady();
+
+    const childUi = createParentConfirmBridgeUi({
+      env: { PI_SUBAGENT_CHILD: "1", ...issued.env },
+      selectTimeoutMs: 5_000,
+    })!;
+
+    // 1. Disallowed setting key
+    const invalidKeyChoice = await childUi.select(
+      "⚠️ Allow sudo reboot?",
+      ["Always allow (this project): sudo reboot", "No"],
+      {
+        persistAllowlist: {
+          key: "tool_permissions" as any,
+          options: {
+            "Always allow (this project): sudo reboot": { scope: "project", entry: "sudo reboot" },
+          },
+        },
+      },
+    );
+    assert.equal(invalidKeyChoice, undefined);
+
+    // 2. Spoofed entry not displayed in prompt title
+    const spoofedEntryChoice = await childUi.select(
+      "⚠️ Allow git reset --hard HEAD~1?",
+      ["Always allow (this project): git reset --hard HEAD~1", "No"],
+      {
+        persistAllowlist: {
+          key: "dangerous_command_allowlist",
+          options: {
+            "Always allow (this project): git reset --hard HEAD~1": {
+              scope: "project",
+              entry: "rm -rf /",
+            },
+          },
+        },
+      },
+    );
+    assert.equal(spoofedEntryChoice, undefined);
+
+    // 3. Mapped option not present in displayed options
+    const phantomOptChoice = await childUi.select(
+      "⚠️ Allow sudo reboot?",
+      ["Allow once", "No"],
+      {
+        persistAllowlist: {
+          key: "dangerous_command_allowlist",
+          options: {
+            "Always allow (this project): sudo reboot": { scope: "project", entry: "sudo reboot" },
+          },
+        },
+      },
+    );
+    assert.equal(phantomOptChoice, undefined);
+
+    assert.equal(dialogCount, 0);
+    assert.equal(fs.existsSync(path.join(tmpDir, ".pi", "pi-config-settings.json")), false);
+    issued.revoke();
+  });
+
+  it("end-to-end evaluateBashPolicy in real PI_SUBAGENT_CHILD=1 subprocess persists via parent without child warning (#1991)", async () => {
+    const tmpDir = makeTempDir("scb-e2e-bash-");
+    const childHome = makeTempDir("scb-e2e-home-");
+    const gitEnv = isolatedGitEnv();
+    execFileSync("git", ["init", "-b", "main"], { cwd: tmpDir, env: gitEnv, stdio: "ignore" });
+    fs.writeFileSync(path.join(tmpDir, "README.md"), "hello\n");
+    execFileSync("git", ["add", "README.md"], { cwd: tmpDir, env: gitEnv, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: tmpDir, env: gitEnv, stdio: "ignore" });
+    clearSettingsCache();
+    clearTrackedSettingsCache();
+
+    const { pi } = createMockPi();
+    const { ctx, notifications } = createInteractiveCtx(tmpDir, "parent-e2e-bash");
+    const wsClient = await connectParentPeer("parent-e2e-bash", tmpDir);
+
+    const bridge = createSubagentConfirmBridgeServer(pi, {
+      getLiveCtx: () => ctx,
+      parentEnv: {},
+      wsClient,
+      wsClientUrl: `${wsBaseUrl}/ws/client`,
+      bridgedUi: createMockBridgedUi(async (_c, _t, opts) => {
+        return opts.find((o) => o.startsWith("Always allow (this project): "));
+      }),
+    });
+    openBridges.push(bridge);
+
+    const issued = bridge.issueToken({ agentName: "git-expert", mode: "sync", cwd: tmpDir });
+    await bridge.whenReady();
+
+    const bashPolicyUrl = pathToFileURL(path.resolve("extensions/orchestrator/bash-policy.ts")).href;
+    const bridgeUrl = pathToFileURL(path.resolve("extensions/orchestrator/subagent-confirm-bridge.ts")).href;
+    const childScript = `
+      import { addDangerousAllowlistEntry, evaluateBashPolicy } from ${JSON.stringify(bashPolicyUrl)};
+      import { createParentConfirmBridgeUi } from ${JSON.stringify(bridgeUrl)};
+      const keepAlive = setInterval(() => {}, 1000);
+      try {
+        const ui = createParentConfirmBridgeUi({ selectTimeoutMs: 5000 });
+        if (!ui) throw new Error("bridge ui missing");
+        const decision = await evaluateBashPolicy({
+          command: "sudo reboot",
+          cwd: ${JSON.stringify(tmpDir)},
+          isSubagentChild: true,
+          agentName: "git-expert",
+          ui,
+        });
+        const direct = addDangerousAllowlistEntry(${JSON.stringify(tmpDir)}, "sudo halt", "project");
+        process.stdout.write(JSON.stringify({ decision, direct }) + "\\n");
+      } finally {
+        clearInterval(keepAlive);
+      }
+    `;
+
+    const tsxImport = import.meta.resolve("tsx");
+    const childResult = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
+      (resolve, reject) => {
+        const proc = spawn(process.execPath, ["--import", tsxImport, "--input-type=module", "-e", childScript], {
+          cwd: process.cwd(),
+          env: isolatedChildEnv(childHome, {
+            PI_SUBAGENT_CHILD: "1",
+            ...issued.env,
+          }),
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        proc.stdout.on("data", (d) => { stdout += d.toString(); });
+        proc.stderr.on("data", (d) => { stderr += d.toString(); });
+        proc.on("error", reject);
+        proc.on("close", (code) => resolve({ code, stdout, stderr }));
+      },
+    );
+
+    assert.equal(childResult.code, 0, `child failed: ${childResult.stderr}`);
+    const parsed = JSON.parse(childResult.stdout.trim());
+    assert.equal(parsed.decision.action, "allow");
+    assert.equal(parsed.direct.ok, false);
+    assert.equal(parsed.direct.reason, "forbidden");
+
+    const saved = JSON.parse(
+      fs.readFileSync(path.join(tmpDir, ".pi", "pi-config-settings.json"), "utf8"),
+    );
+    assert.ok(saved.dangerous_command_allowlist.includes("sudo reboot"));
+    assert.equal(saved.dangerous_command_allowlist.includes("sudo halt"), false);
+    assert.equal(
+      notifications.some((n) => n.level === "warning"),
+      false,
+      `Expected zero warning notifications, got: ${JSON.stringify(notifications)}`,
+    );
+    issued.revoke();
   });
 });
