@@ -2759,4 +2759,95 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
     }
     assert.equal(probeFnCalled, false);
   });
+
+  it("stamps authoritative remote:true and machine alias onto runtime SessionInfo and strips spoofed remote fields from local peers", async () => {
+    const rec = makeMachine({ alias: "gpu-box", host: "127.0.0.1", enabled: true });
+    const server = await startServer({
+      machinesOptions: {
+        isEnabled: () => true,
+        loadMachines: () => [rec.machine],
+      },
+    });
+
+    const remoteTok = server.tokenStore.mint({ role: "peer", remote: true, machine: rec.machine.alias });
+    const remoteConn = await connectWsPeer(server.port, remoteTok.token);
+    assert.equal(remoteConn.ok, true);
+    if (!remoteConn.ok) return;
+
+    const sendFrameAndWaitRegistered = async (
+      ws: WebSocket,
+      peerSid: string,
+      runtimeSid: string,
+      extraRegister: Record<string, unknown> = {},
+    ) => {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`timed out waiting for welcome (${peerSid})`)), 3_000);
+        const onMsg = (raw: WebSocket.RawData) => {
+          const msg = JSON.parse(String(raw));
+          if (msg.type === "welcome") {
+            clearTimeout(timer);
+            ws.off("message", onMsg);
+            resolve();
+          }
+        };
+        ws.on("message", onMsg);
+        ws.send(
+          JSON.stringify({
+            type: "hello",
+            role: "peer",
+            protocolVersion: 1,
+            sessionId: peerSid,
+            project: "demo",
+            cwd: "/workspace",
+          }),
+        );
+      });
+      ws.send(
+        JSON.stringify({
+          type: "event",
+          domain: "runtime",
+          event: "pi.frame",
+          sessionId: peerSid,
+          ts: new Date().toISOString(),
+          payload: {
+            type: "register",
+            sessionId: runtimeSid,
+            pid: 1234,
+            cwd: "/workspace",
+            branch: "main",
+            model: "claude-sonnet-4",
+            container: true,
+            containerName: "pi-peer-demo-worker",
+            ...extraRegister,
+          },
+        }),
+      );
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline) {
+        if (server.runtimeHandler.getPiClients().has(runtimeSid)) return;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      throw new Error(`timed out waiting for runtime session ${runtimeSid}`);
+    };
+
+    await sendFrameAndWaitRegistered(remoteConn.ws, "peer-remote-reg", "remote-rt-1");
+    const remoteSession = server.runtimeHandler.getPiClients().get("remote-rt-1")?.session;
+    assert.ok(remoteSession);
+    assert.equal(remoteSession!.remote, true);
+    assert.equal(remoteSession!.machine, "gpu-box");
+
+    // Local peer trying to spoof remote/machine must have those fields cleared
+    const localTok = server.tokenStore.mint({ role: "peer" });
+    const localConn = await connectWsPeer(server.port, localTok.token);
+    assert.equal(localConn.ok, true);
+    if (!localConn.ok) return;
+    await sendFrameAndWaitRegistered(localConn.ws, "peer-local-spoof", "local-rt-1", {
+      remote: true,
+      machine: "gpu-box",
+    });
+    const localSession = server.runtimeHandler.getPiClients().get("local-rt-1")?.session;
+    assert.ok(localSession);
+    assert.equal(localSession!.remote, undefined);
+    assert.equal(localSession!.machine, undefined);
+  });
 });
