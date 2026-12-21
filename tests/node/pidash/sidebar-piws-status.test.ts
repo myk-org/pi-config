@@ -148,6 +148,42 @@ async function renderSidebar(opts: SidebarRenderOpts = {}) {
   };
 }
 
+function setupDaemonCounter(startMs = 10_000) {
+  let nowMs = startMs;
+  Date.now = () => nowMs;
+  let count = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    if (!String(input).startsWith("/api/daemons")) return { ok: false, json: async () => ({}) };
+    count++;
+    return { ok: true, json: async () => ({ piWs: makePiWsPayload({ sessions: count }) }) };
+  }) as any;
+  return {
+    get count() { return count; },
+    advance(ms: number) { nowMs += ms; },
+  };
+}
+
+interface DeferredFetch {
+  signal: AbortSignal;
+  resolve: (payload: Record<string, unknown>) => void;
+}
+
+function setupDeferredDaemonsFetch(): DeferredFetch[] {
+  const pending: DeferredFetch[] = [];
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    if (!String(input).startsWith("/api/daemons")) {
+      return Promise.resolve({ ok: false, json: async () => ({}) });
+    }
+    return new Promise((resolve) => {
+      pending.push({
+        signal: init!.signal!,
+        resolve: (payload) => resolve({ ok: true, json: async () => ({ piWs: payload }) }),
+      });
+    });
+  }) as any;
+  return pending;
+}
+
 describe("SessionSidebar pi-ws-server status (#1983)", () => {
   it("renders status badge with zero sessions selected and fetches exact /api/daemons without query params", async () => {
     const daemonUrls: string[] = [];
@@ -168,9 +204,14 @@ describe("SessionSidebar pi-ws-server status (#1983)", () => {
     const status = findByTestId(view.container, "pidash-piws-status");
     assert.ok(status, "pidash-piws-status should render with zero sessions");
     assert.equal(triggerLabel(status), "● ws · 3");
+
+    const header = findByTestId(view.container, "sidebar-header");
+    assert.ok(header, "sidebar-header should exist");
+    const headerClass = String((header as any).className ?? header.getAttribute("class") ?? "");
+    assert.match(headerClass, /\bflex-wrap\b/, "sidebar header should use flex-wrap so narrow 200px sidebars do not clip right-hand controls");
   });
 
-  it("keeps popover collapsed by default and displays full untruncated details + CopyButton on click", async () => {
+  it("opens popover with full pi-ws-server details and Copy button on click", async () => {
     const payload = makePiWsPayload({
       bind: "192.168.100.42",
       port: 19455,
@@ -212,7 +253,7 @@ describe("SessionSidebar pi-ws-server status (#1983)", () => {
     assert.ok(copyBtn, "CopyButton with expected title should be visible inside popover");
   });
 
-  it("renders stopped indicator without session count and stopped popover with em-dash port", async () => {
+  it("renders stopped indicator with em-dash port when pi-ws-server is stopped", async () => {
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       if (!String(input).startsWith("/api/daemons")) return { ok: false, json: async () => ({}) };
       return {
@@ -248,100 +289,90 @@ describe("SessionSidebar pi-ws-server status (#1983)", () => {
     assert.match(popover.textContent, /port:\s*—/);
   });
 
-  it("re-fetches on reconnect, focus, visibilitychange, and popover open while respecting 1500ms throttling", async () => {
-    let nowMs = 10_000;
-    Date.now = () => nowMs;
-
-    let daemonFetchCount = 0;
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
-      if (!String(input).startsWith("/api/daemons")) return { ok: false, json: async () => ({}) };
-      daemonFetchCount++;
-      return { ok: true, json: async () => ({ piWs: makePiWsPayload({ sessions: daemonFetchCount }) }) };
-    }) as any;
-
+  it("re-fetches /api/daemons immediately when connected changes from false to true", async () => {
+    const tracker = setupDaemonCounter();
     const view = await renderSidebar({ connected: false });
-    assert.equal(daemonFetchCount, 1, "initial mount fetches once");
+    assert.equal(tracker.count, 1, "initial mount fetches once");
 
-    // Reconnect (connected: false -> true) bypasses throttle and fetches immediately
-    nowMs += 100;
+    tracker.advance(100);
     await view.rerender({ connected: true });
-    assert.equal(daemonFetchCount, 2, "connected false -> true triggers immediate re-fetch");
+    assert.equal(tracker.count, 2, "connected false -> true bypasses throttle and fetches immediately");
+  });
 
-    // Immediate focus within 1500ms is throttled
-    nowMs += 400;
+  it("throttles window focus refetches within 1500ms and refetches after 1500ms", async () => {
+    const tracker = setupDaemonCounter();
+    await renderSidebar({ connected: true });
+    assert.equal(tracker.count, 1, "initial mount fetches once");
+
+    tracker.advance(400);
     await act(async () => window.dispatchEvent(new Event("focus")));
     await flushAsync();
-    assert.equal(daemonFetchCount, 2, "focus within 1500ms is throttled");
+    assert.equal(tracker.count, 1, "focus within 1500ms is throttled");
 
-    // Advancing past 1500ms allows focus to fetch
-    nowMs += 1500;
+    tracker.advance(1500);
     await act(async () => window.dispatchEvent(new Event("focus")));
     await flushAsync();
-    assert.equal(daemonFetchCount, 3, "focus after 1500ms triggers fetch");
+    assert.equal(tracker.count, 2, "focus after 1500ms triggers fetch");
 
-    // Immediate second focus within 1500ms is throttled
-    nowMs += 200;
+    tracker.advance(200);
     await act(async () => window.dispatchEvent(new Event("focus")));
     await flushAsync();
-    assert.equal(daemonFetchCount, 3, "immediate second focus does not duplicate fetch");
+    assert.equal(tracker.count, 2, "immediate second focus within 1500ms is throttled");
+  });
 
-    // visibilitychange when hidden === true is ignored even after 1500ms
-    nowMs += 1500;
+  it("skips refetch on visibilitychange while document is hidden", async () => {
+    const tracker = setupDaemonCounter();
+    const view = await renderSidebar({ connected: true });
+    assert.equal(tracker.count, 1, "initial mount fetches once");
+
+    tracker.advance(1500);
     (view.document as any).hidden = true;
     await act(async () => view.document.dispatchEvent(new Event("visibilitychange")));
     await flushAsync();
-    assert.equal(daemonFetchCount, 3, "visibilitychange while hidden does not fetch");
+    assert.equal(tracker.count, 1, "visibilitychange while hidden does not fetch");
+  });
 
-    // visibilitychange when hidden === false fetches
+  it("refetches on visibilitychange when document becomes visible after 1500ms", async () => {
+    const tracker = setupDaemonCounter();
+    const view = await renderSidebar({ connected: true });
+    assert.equal(tracker.count, 1, "initial mount fetches once");
+
+    tracker.advance(1500);
     (view.document as any).hidden = false;
     await act(async () => view.document.dispatchEvent(new Event("visibilitychange")));
     await flushAsync();
-    assert.equal(daemonFetchCount, 4, "visibilitychange when visible triggers fetch");
-
-    // Opening popover within 1500ms is throttled
-    const trigger = elements(findByTestId(view.container, "pidash-piws-status")!, "button")[0]!;
-    nowMs += 100;
-    await act(async () => trigger.dispatchEvent(new MouseEvent("click", { bubbles: true })));
-    await flushAsync();
-    assert.equal(daemonFetchCount, 4, "opening popover within 1500ms is throttled");
-
-    // Close, advance past 1500ms, and re-open popover -> fetches
-    await act(async () => trigger.dispatchEvent(new MouseEvent("click", { bubbles: true })));
-    nowMs += 1500;
-    await act(async () => trigger.dispatchEvent(new MouseEvent("click", { bubbles: true })));
-    await flushAsync();
-    assert.equal(daemonFetchCount, 5, "opening popover after 1500ms triggers fetch");
+    assert.equal(tracker.count, 2, "visibilitychange when visible after 1500ms triggers fetch");
   });
 
-  it("ignores stale out-of-order responses and aborts in-flight fetch on unmount", async () => {
-    interface DeferredFetch {
-      signal: AbortSignal;
-      resolve: (payload: Record<string, unknown>) => void;
-    }
-    const pending: DeferredFetch[] = [];
-    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-      if (!String(input).startsWith("/api/daemons")) {
-        return Promise.resolve({ ok: false, json: async () => ({}) });
-      }
-      return new Promise((resolve) => {
-        pending.push({
-          signal: init!.signal!,
-          resolve: (payload) => resolve({ ok: true, json: async () => ({ piWs: payload }) }),
-        });
-      });
-    }) as any;
+  it("throttles popover-open refetch within 1500ms and refetches after 1500ms", async () => {
+    const tracker = setupDaemonCounter();
+    const view = await renderSidebar({ connected: true });
+    assert.equal(tracker.count, 1, "initial mount fetches once");
 
+    const trigger = elements(findByTestId(view.container, "pidash-piws-status")!, "button")[0]!;
+    tracker.advance(100);
+    await act(async () => trigger.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    await flushAsync();
+    assert.equal(tracker.count, 1, "opening popover within 1500ms is throttled");
+
+    await act(async () => trigger.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    tracker.advance(1500);
+    await act(async () => trigger.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    await flushAsync();
+    assert.equal(tracker.count, 2, "opening popover after 1500ms triggers fetch");
+  });
+
+  it("ignores stale out-of-order /api/daemons responses via sequence guard", async () => {
+    const pending = setupDeferredDaemonsFetch();
     const view = await renderSidebar({ connected: false });
     assert.equal(pending.length, 1);
     assert.equal(pending[0].signal.aborted, false);
 
-    // Trigger a second fetch via reconnect before the first resolves
     await view.rerender({ connected: true });
     assert.equal(pending.length, 2);
     assert.equal(pending[0].signal.aborted, true, "superseded fetch signal is aborted");
     assert.equal(pending[1].signal.aborted, false);
 
-    // Resolve newer response first, then stale response out of order
     pending[1].resolve(makePiWsPayload({ sessions: 9 }));
     await flushAsync();
     assert.equal(triggerLabel(findByTestId(view.container, "pidash-piws-status")!), "● ws · 9");
@@ -353,15 +384,53 @@ describe("SessionSidebar pi-ws-server status (#1983)", () => {
       "● ws · 9",
       "stale out-of-order response must be ignored",
     );
+  });
 
-    // Start a third in-flight request and verify unmount aborts its signal
-    await view.rerender({ connected: false });
-    assert.equal(pending.length, 3);
-    assert.equal(pending[2].signal.aborted, false);
+  it("aborts in-flight /api/daemons request on unmount", async () => {
+    const pending = setupDeferredDaemonsFetch();
+    const view = await renderSidebar({ connected: false });
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].signal.aborted, false);
 
     await act(async () => view.root.unmount());
     mounted.pop();
-    assert.equal(pending[2].signal.aborted, true, "unmount aborts in-flight fetch signal");
+    assert.equal(pending[0].signal.aborted, true, "unmount aborts in-flight fetch signal");
+  });
+
+  it("hides previously rendered status pill without throwing when /api/daemons fetch rejects", async () => {
+    let shouldReject = false;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      if (!String(input).startsWith("/api/daemons")) return { ok: false, json: async () => ({}) };
+      if (shouldReject) throw new Error("network failure");
+      return { ok: true, json: async () => ({ piWs: makePiWsPayload({ sessions: 3 }) }) };
+    }) as any;
+
+    const view = await renderSidebar({ connected: false });
+    assert.ok(findByTestId(view.container, "pidash-piws-status"), "status pill rendered after initial fetch");
+
+    shouldReject = true;
+    await view.rerender({ connected: true });
+    assert.equal(
+      findByTestId(view.container, "pidash-piws-status"),
+      undefined,
+      "status pill should be cleared when subsequent fetch rejects",
+    );
+  });
+
+  it("leaves status pill absent without throwing when /api/daemons returns ok: false", async () => {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      if (String(input).startsWith("/api/daemons")) {
+        return { ok: false, status: 500, json: async () => ({ error: "internal server error" }) };
+      }
+      return { ok: false, json: async () => ({}) };
+    }) as any;
+
+    const view = await renderSidebar({ sessions: [], activeSessionId: null });
+    assert.equal(
+      findByTestId(view.container, "pidash-piws-status"),
+      undefined,
+      "status pill should stay absent on non-ok HTTP response",
+    );
   });
 
   it("skips fetching /api/daemons when sidebar is collapsed", async () => {

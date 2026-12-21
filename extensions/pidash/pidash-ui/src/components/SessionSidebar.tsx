@@ -203,7 +203,7 @@ export function SessionSidebar({
           return;
         }
         if (!mountedRef.current || seq !== piWsFetchSeqRef.current) return;
-        log.debug("failed to fetch pi-ws-server status", { err: err instanceof Error ? err.message : String(err) });
+        log.warn("failed to fetch pi-ws-server status", { err: err instanceof Error ? err.message : String(err) });
         setDaemonPiWs(null);
       });
   }, []);
@@ -776,7 +776,7 @@ export function SessionSidebar({
 
   return (
     <div className="flex flex-col h-full border-r border-border min-w-0 overflow-hidden">
-      <div className="flex items-center justify-between gap-1.5 px-3 py-2.5 border-b border-border shrink-0 min-w-0">
+      <div data-testid="sidebar-header" className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1.5 px-3 py-2 border-b border-border shrink-0 min-w-0">
         <span className="flex items-center gap-1.5 min-w-0 shrink-0">
           <span className="text-sm font-bold text-primary">pidash</span>
           {daemonPiWs && (
@@ -844,7 +844,7 @@ export function SessionSidebar({
             </div>
           )}
         </span>
-        <span className="flex items-center gap-1 shrink-0">
+        <span className="flex items-center gap-1 shrink-0 ml-auto">
           <Circle className={cn("h-2 w-2 fill-current", connected ? "text-green-500" : "text-red-500")} />
           {onNewSession && (
             <Button variant="ghost" size="sm" className="h-6 w-6 p-0 text-muted-foreground hover:text-primary" onClick={onNewSession} title="New session">
