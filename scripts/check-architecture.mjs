@@ -25,6 +25,9 @@
  *      task queries must route through `pi-ws-server` (`task` domain).
  *   7. Runtime files must not re-introduce removed legacy compatibility shims
  *      (`useLegacyTestClients`, `CONFIRM_BRIDGE_SOCK_ENV`, `PI_CONFIRM_BRIDGE_SOCK`).
+ *   8. Runtime files under `extensions/` and `scripts/` must not re-introduce
+ *      legacy `~/.pi/coms/peers/` local-disk IPC (`.slot-`, `.waiter-`,
+ *      `.autostart-`, `.spawn-cap.lock`, or `fs.watch(peersDir)`).
  *
  * Usage:
  *   node scripts/check-architecture.mjs [--root <dir>]
@@ -734,6 +737,68 @@ function resolveLocalFile(rootDir, fromFileAbs, specifier) {
   return null;
 }
 
+const FORBIDDEN_COMS_DISK_IPC_MARKERS = [
+  ".slot-",
+  ".waiter-",
+  ".autostart-",
+  ".spawn-cap.lock",
+];
+
+function checkComsNoDiskIpcBoundary(sf, relFile, ts, violations) {
+  if (relFile === "scripts/check-architecture.mjs") return;
+
+  function checkLiteralText(node, text) {
+    for (const marker of FORBIDDEN_COMS_DISK_IPC_MARKERS) {
+      if (text.includes(marker)) {
+        const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+        violations.push({
+          rule: "coms-no-disk-ipc",
+          file: relFile,
+          line,
+          reason: `Forbidden COMS local-disk IPC marker "${marker}"; coordinate spawn slots, waitlists, autostart leases, and supervision via pi-ws-server`,
+        });
+      }
+    }
+  }
+
+  function isWatchCall(expr) {
+    const callee = unwrapExpression(expr, ts);
+    if (ts.isIdentifier(callee)) {
+      return callee.text === "watch" || callee.text === "watchDirFn";
+    }
+    if (ts.isPropertyAccessExpression(callee)) {
+      return callee.name.text === "watch";
+    }
+    return false;
+  }
+
+  function visit(node) {
+    if (
+      ts.isStringLiteral(node) ||
+      ts.isNoSubstitutionTemplateLiteral(node) ||
+      ts.isTemplateHead(node) ||
+      ts.isTemplateMiddle(node) ||
+      ts.isTemplateTail(node)
+    ) {
+      checkLiteralText(node, node.text);
+    } else if (ts.isCallExpression(node) && isWatchCall(node.expression) && node.arguments.length > 0) {
+      const arg0Text = node.arguments[0].getText(sf);
+      if (/\bpeersDir\b/.test(arg0Text)) {
+        const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+        violations.push({
+          rule: "coms-no-disk-ipc",
+          file: relFile,
+          line,
+          reason: `Forbidden fs.watch on peersDir ("${arg0Text}"); subscribe to pi-ws-server COMS events instead`,
+        });
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  visit(sf);
+}
+
 function isForbiddenPidashApiRuntimePackage(specifier) {
   return (
     specifier === "@earendil-works" ||
@@ -845,8 +910,10 @@ export function checkArchitecture(rootDir) {
     const { sf, reqBindings, specs } = getParsedFile(fileAbs);
 
     // Rule 5: Single WS hub boundary for runtime files under extensions/ and scripts/.
+    // Rule 8: Zero ~/.pi/coms/peers/ local-disk IPC markers or fs.watch(peersDir) (#1934).
     if (relFile.startsWith("extensions/") || relFile.startsWith("scripts/")) {
       checkSingleWsHubBoundary(sf, relFile, ts, reqBindings, violations);
+      checkComsNoDiskIpcBoundary(sf, relFile, ts, violations);
     }
 
     // Rule 6: No cross-session task disk reads in extensions/coms/* or scripts/pidash-api*.ts (#1933).

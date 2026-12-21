@@ -354,17 +354,14 @@ describe("coms-wrapper PiDash bridge (#1481)", () => {
     const dir = makeTempDir("coms-bridge-revive-ambig-");
     const fake = createFakePi();
     try {
-      const peersDir = join(dir, "peers");
-      mkdirSync(peersDir, { recursive: true });
-      writeFileSync(
-        join(peersDir, "dup@proj-a.json"),
-        JSON.stringify({ cname: "dup", project: "proj-a", cwd: dir, exitedAt: new Date().toISOString() }),
-        "utf8",
+      const { upsertWsHubSupervisionRecord } = await import("../../../extensions/coms/coms-registry.ts");
+      await upsertWsHubSupervisionRecord(
+        { cname: "dup", project: "proj-a", cwd: dir, exitedAt: new Date().toISOString() },
+        { wsHubUrl: wsPeerUrl },
       );
-      writeFileSync(
-        join(peersDir, "dup@proj-b.json"),
-        JSON.stringify({ cname: "dup", project: "proj-b", cwd: dir, exitedAt: new Date().toISOString() }),
-        "utf8",
+      await upsertWsHubSupervisionRecord(
+        { cname: "dup", project: "proj-b", cwd: dir, exitedAt: new Date().toISOString() },
+        { wsHubUrl: wsPeerUrl },
       );
 
       registerComs(fake.pi, { comsDir: dir, wsHubUrl: wsPeerUrl, allowSubagentChild: true, registerSignalHandlers: false });

@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import { describePeerOrigin } from "../../../extensions/coms/coms-peers.js";
-import { ComsRegistry } from "../../../extensions/coms/coms-registry.js";
+import { ComsRegistry, acquireWsHubAutostartLease, releaseWsHubAutostartLease } from "../../../extensions/coms/coms-registry.js";
 import {
 	deriveAutoStartBaseName,
 	registerComs,
@@ -18,7 +18,6 @@ import {
 	type RegisteredComs,
 } from "../../../extensions/coms/coms-wrapper.js";
 import { clearSettingsCache, getSetting } from "../../../extensions/orchestrator/project-settings.js";
-import { acquireTokenFileLock } from "../../../extensions/shared/file-lock.js";
 import { isComsActive, resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
 import { isolatedChildEnv, withIsolatedComsEnv } from "../helpers/isolated-env.js";
@@ -285,16 +284,19 @@ describe("coms_auto_start interactive lifecycle (#1503)", { concurrency: false }
 			assert.equal(r.runtime.isActive(), false, `expected skip for ${c.label}`);
 		}
 
-		// Lock contention skips cleanly without racing
+		// Lock contention skips cleanly without racing (via pi-ws-server autostart lease)
 		resetAmbientComsEnv();
 		const { workspace, comsDir } = makeNamedWorkspace("locked-repo");
 		const proj = expectedCwdProject(workspace);
-		const regObj = new ComsRegistry(comsDir);
-		mkdirSync(regObj.peersDir(), { recursive: true });
-		const safeProj = proj.replace(/[^A-Za-z0-9._-]/g, "_");
-		const release = acquireTokenFileLock(join(regObj.peersDir(), `.autostart-${safeProj}.lock`), { attempts: 1, uniqueClaim: true });
-		assert.ok(release);
-		cleanupFns.push(() => release());
+		const lease = await acquireWsHubAutostartLease(
+			{ project: proj, ownerPid: process.pid, ttlMs: 10_000 },
+			{ wsHubUrl: getHub().wsPeerUrl },
+		);
+		assert.equal(lease?.acquired, true);
+		assert.ok(lease?.token);
+		cleanupFns.push(async () => {
+			await releaseWsHubAutostartLease({ project: proj, token: lease!.token! }, { wsHubUrl: getHub().wsPeerUrl });
+		});
 		const fl = createFakePi();
 		const rl = registerIsolatedComs(fl.pi, comsDir, "s-lock", { autoStartLockTimeoutMs: 60 });
 		const keepAlive = setInterval(() => {}, 1000);
