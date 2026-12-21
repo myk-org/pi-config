@@ -28,6 +28,7 @@ interface EditMachineDraft {
   user: string;
   maxPeers: string;
   identityFile: string;
+  clearIdentityFile: boolean;
   enabled: boolean;
 }
 
@@ -143,17 +144,25 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
   const [openPeerLogsKey, setOpenPeerLogsKey] = useState<string | null>(null);
   const [peerLogsByKey, setPeerLogsByKey] = useState<Record<string, PeerLogState>>({});
   const pendingReqsRef = useRef<Map<string, (res: any) => void>>(new Map());
+  const loadSeqRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
 
   const loadMachines = useCallback(async () => {
+    loadAbortRef.current?.abort();
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    loadAbortRef.current = controller;
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch("/api/machines");
+      const res = await fetch("/api/machines", controller ? { signal: controller.signal } : undefined);
+      if (seq !== loadSeqRef.current) return;
       if (!res.ok) {
         setError(`HTTP ${res.status}`);
         return;
       }
       const data = await res.json();
+      if (seq !== loadSeqRef.current) return;
       setEnabled(typeof data?.enabled === "boolean" ? data.enabled : true);
       setInRex(data?.inRex === true);
       const list = Array.isArray(data?.machines) ? (data.machines as RemoteMachineSummary[]) : [];
@@ -185,10 +194,13 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
       );
       setHubToken(typeof data?.hubToken === "string" && data.hubToken.trim() ? data.hubToken.trim() : null);
       setHubWsUrl(typeof data?.hubWsUrl === "string" && data.hubWsUrl.trim() ? data.hubWsUrl.trim() : null);
-    } catch {
+    } catch (err: any) {
+      if (seq !== loadSeqRef.current || err?.name === "AbortError") return;
       setError("Failed to load machines");
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -454,6 +466,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
       user: m.user,
       maxPeers: String(m.maxPeers),
       identityFile: m.identityFile ?? "",
+      clearIdentityFile: false,
       enabled: m.enabled,
     });
   };
@@ -494,6 +507,11 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
 
     const trimmedIdentity = editDraft.identityFile.trim();
     const originalIdentity = m.identityFile ?? "";
+    const identityUpdate = editDraft.clearIdentityFile
+      ? { identityFile: "" }
+      : trimmedIdentity !== originalIdentity
+        ? { identityFile: trimmedIdentity }
+        : {};
     const params: Record<string, unknown> = {
       alias: m.alias,
       ...(nextAlias !== m.alias ? { nextAlias } : {}),
@@ -502,7 +520,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
       user,
       maxPeers: parsedMaxPeers,
       enabled: editDraft.enabled,
-      ...(trimmedIdentity !== originalIdentity ? { identityFile: trimmedIdentity } : {}),
+      ...identityUpdate,
     };
 
     setEditSaving(true);
@@ -993,13 +1011,34 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                           type="text"
                           aria-label="Identity File"
                           data-testid="edit-machine-identity-file"
-                          placeholder="ssh-agent / unchanged"
-                          value={editDraft.identityFile}
+                          placeholder={editDraft.clearIdentityFile ? "will be cleared" : "ssh-agent / unchanged"}
+                          disabled={editDraft.clearIdentityFile}
+                          value={editDraft.clearIdentityFile ? "" : editDraft.identityFile}
                           onChange={(e) =>
                             setEditDraft((prev) => (prev ? { ...prev, identityFile: e.target.value } : prev))
                           }
-                          className="w-full px-1.5 py-0.5 rounded border border-border bg-background text-foreground font-mono text-[10px]"
+                          className="w-full px-1.5 py-0.5 rounded border border-border bg-background text-foreground font-mono text-[10px] disabled:opacity-50"
                         />
+                        <span className="inline-flex items-center gap-1 pt-0.5 text-[9px] text-muted-foreground cursor-pointer">
+                          <input
+                            type="checkbox"
+                            aria-label="Clear stored identity file"
+                            data-testid="edit-machine-clear-identity"
+                            checked={editDraft.clearIdentityFile}
+                            onChange={(e) =>
+                              setEditDraft((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      clearIdentityFile: e.target.checked,
+                                      ...(e.target.checked ? { identityFile: "" } : {}),
+                                    }
+                                  : prev,
+                              )
+                            }
+                          />
+                          <span>Clear stored identity file</span>
+                        </span>
                       </label>
                     </div>
                     {editError && (

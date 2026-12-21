@@ -145,6 +145,8 @@ export interface MachinesHandlerOptions {
   rexDeps?: RexDeps;
   /** Optional override for `resolveTargetPeerImageAsync` when probing Podman machines via Rex (tests). */
   resolveTargetPeerImage?: typeof resolveTargetPeerImageAsync;
+  /** Bounded deadline (ms) for auto-resyncing remote Rex config inside `machines.update` (default 18_000). */
+  updateSyncTimeoutMs?: number;
 }
 
 export interface MachinesDomainHandler extends WsHubDomainHandler {
@@ -578,6 +580,17 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       }
     }
     return counts;
+  }
+
+  /**
+   * Authoritative active count for a remote machine combining live remote sessions
+   * AND hub pool-capacity active count (supervised peers + reserved spawn slots) without double-counting.
+   */
+  function countActivePeersOrSlotsForMachine(alias: string): number {
+    const sessionCount = countActivePeersByMachine().get(alias) ?? 0;
+    const poolMachine = opts.getPoolCapacity?.().machines?.find((m) => m.alias === alias);
+    const poolActive = poolMachine?.active ?? 0;
+    return Math.max(sessionCount, poolActive);
   }
 
   function getActiveSupervisedPeerNamesByMachine(alias: string): string[] {
@@ -1447,15 +1460,24 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
             throw makeRpcError("invalid_request", normalized.error);
           }
           const renamed = normalized.value.alias !== existing.alias;
-          if (renamed) {
-            if (current.some((m, i) => i !== idx && m.alias === normalized.value.alias)) {
-              throw makeRpcError("conflict", `Remote machine "${normalized.value.alias}" already exists`);
-            }
-            const activePeers = countActivePeersByMachine().get(existing.alias) ?? 0;
-            if (activePeers > 0) {
+          const connectionChanged =
+            normalized.value.host !== existing.host ||
+            normalized.value.port !== existing.port ||
+            normalized.value.user !== existing.user ||
+            (normalized.value.identityFile ?? "") !== (existing.identityFile ?? "");
+
+          if (renamed && current.some((m, i) => i !== idx && m.alias === normalized.value.alias)) {
+            throw makeRpcError("conflict", `Remote machine "${normalized.value.alias}" already exists`);
+          }
+          if (renamed || connectionChanged) {
+            const activeCount = countActivePeersOrSlotsForMachine(existing.alias);
+            if (activeCount > 0) {
+              const reason = renamed
+                ? `rename remote machine "${existing.alias}" to "${normalized.value.alias}"`
+                : `change connection details for remote machine "${existing.alias}"`;
               throw makeRpcError(
                 "conflict",
-                `Cannot rename remote machine "${existing.alias}" to "${normalized.value.alias}" while ${activePeers} active peer(s) are running on it. Stop active peers on "${existing.alias}" first.`,
+                `Cannot ${reason} while ${activeCount} active peer(s) or reserved spawn slot(s) are using it. Stop active peers on "${existing.alias}" first.`,
               );
             }
           }
@@ -1466,12 +1488,6 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
             throw makeRpcError("persist_failed", saved.error);
           }
 
-          const connectionChanged =
-            normalized.value.host !== existing.host ||
-            normalized.value.port !== existing.port ||
-            normalized.value.user !== existing.user ||
-            (normalized.value.identityFile ?? "") !== (existing.identityFile ?? "");
-
           if (connectionChanged) {
             rexStatusByAlias.delete(existing.alias);
             if (renamed) rexStatusByAlias.delete(normalized.value.alias);
@@ -1481,14 +1497,20 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
             if (prevRex) rexStatusByAlias.set(normalized.value.alias, prevRex);
           }
 
-          const revokedTokens =
-            existing.enabled && !normalized.value.enabled
-              ? (opts.revokeTokensByMachine?.(existing.alias) ?? 0)
-              : 0;
-          const disconnectedPeers =
-            existing.enabled && !normalized.value.enabled
-              ? (opts.disconnectPeersByMachine?.(existing.alias, "Remote machine disabled") ?? 0)
-              : 0;
+          const disabledNow = existing.enabled && !normalized.value.enabled;
+          const sourcePolicyTightened =
+            (normalized.value.verifySourceIp === true && existing.verifySourceIp !== true) ||
+            normalized.value.host !== existing.host;
+          const shouldDisconnect = disabledNow || sourcePolicyTightened;
+          const disconnectReason = disabledNow
+            ? "Remote machine disabled"
+            : "Remote machine source-IP policy updated";
+          const revokedTokens = shouldDisconnect
+            ? (opts.revokeTokensByMachine?.(existing.alias) ?? 0)
+            : 0;
+          const disconnectedPeers = shouldDisconnect
+            ? (opts.disconnectPeersByMachine?.(existing.alias, disconnectReason) ?? 0)
+            : 0;
 
           const poolCapacity = buildPoolCapacityPayload(isEnabledFn());
           ctx.broadcastEvent({
@@ -1510,7 +1532,30 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
             | { attempted: true; ok: false; error: string } = { attempted: false, ok: true };
           if (connectionChanged) {
             const hubToken = ensureHubTokenFn();
-            const provisioning = await provisionMachineWithHubConfig(normalized.value, hubToken);
+            const syncTimeoutMs =
+              typeof opts.updateSyncTimeoutMs === "number" && opts.updateSyncTimeoutMs > 0
+                ? opts.updateSyncTimeoutMs
+                : 18_000;
+            let syncTimer: ReturnType<typeof setTimeout> | null = null;
+            const provisioning = await Promise.race([
+              provisionMachineWithHubConfig(normalized.value, hubToken).catch(
+                (err: unknown): ProvisionRemoteHubConfigResult => ({
+                  ok: false,
+                  error: err instanceof Error ? err.message : String(err),
+                }),
+              ),
+              new Promise<ProvisionRemoteHubConfigResult>((resolve) => {
+                syncTimer = setTimeout(() => {
+                  resolve({
+                    ok: false,
+                    error: `Remote Rex config re-sync timed out after ${Math.round(syncTimeoutMs / 1000) || 1}s (changes were saved; run Sync to retry).`,
+                  });
+                }, syncTimeoutMs);
+                if (typeof syncTimer.unref === "function") syncTimer.unref();
+              }),
+            ]).finally(() => {
+              if (syncTimer) clearTimeout(syncTimer);
+            });
             sync = provisioning.ok
               ? {
                   attempted: true,

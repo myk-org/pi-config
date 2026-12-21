@@ -349,7 +349,14 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
     }
   }
 
-  it("opens pre-filled inline Edit form, submits machines_update, and updates poolCapacity (#1977)", async () => {
+  function setCheckboxChecked(el: HTMLElement, checked: boolean) {
+    (el as any).checked = checked;
+    const reactPropsKey = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
+    assert.ok(reactPropsKey, "checkbox should expose react props");
+    (el as any)[reactPropsKey!].onChange({ target: el, currentTarget: el });
+  }
+
+  it("submits pre-filled inline Edit form changes via machines_update (#1977)", async () => {
     const view = await mountMachinesPanel();
     const editBtn = elements(view.container, "button").find(
       (el) => el.getAttribute("data-testid") === "remote-machine-edit-btn-mediaserver",
@@ -379,7 +386,6 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
       setInputValue(hostInput, "192.168.10.55");
     });
 
-    // Follow-up /api/machines refresh after save reflects the updated machine + poolCapacity
     globalThis.fetch = (async () => ({
       ok: true,
       status: 200,
@@ -394,11 +400,8 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
 
     await act(async () => {
       const reactPropsKey = Object.keys(form!).find((k) => k.startsWith("__reactProps$"));
-      if (reactPropsKey && typeof (form as any)[reactPropsKey]?.onSubmit === "function") {
-        (form as any)[reactPropsKey].onSubmit({ preventDefault: () => {} });
-      } else {
-        form!.dispatchEvent(new Event("submit", { bubbles: true }));
-      }
+      assert.ok(reactPropsKey, "form should expose react props");
+      (form as any)[reactPropsKey!].onSubmit({ preventDefault: () => {} });
     });
 
     assert.equal(view.sent.length, 1);
@@ -458,7 +461,94 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
     assert.ok(capBox && /remote 1\/12/.test(capBox.textContent), "Updated pool capacity must display immediately");
   });
 
-  it("displays server error inline and closes form cleanly on Cancel (#1977)", async () => {
+  it("allows remote editors with redacted identityFile to explicitly clear the stored key path (#1977)", async () => {
+    const view = await mountMachinesPanel();
+    const editBtn = elements(view.container, "button").find(
+      (el) => el.getAttribute("data-testid") === "remote-machine-edit-btn-mediaserver",
+    )!;
+    await act(async () => {
+      editBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const form = elements(view.container, "form").find(
+      (el) => el.getAttribute("data-testid") === "remote-machine-edit-form-mediaserver",
+    )!;
+    const clearCheckbox = elements(form, "input").find(
+      (el) => el.getAttribute("data-testid") === "edit-machine-clear-identity",
+    )!;
+    await act(async () => {
+      setCheckboxChecked(clearCheckbox, true);
+    });
+    await act(async () => {
+      const reactPropsKey = Object.keys(form).find((k) => k.startsWith("__reactProps$"));
+      assert.ok(reactPropsKey);
+      (form as any)[reactPropsKey!].onSubmit({ preventDefault: () => {} });
+    });
+
+    assert.equal(view.sent.length, 1);
+    assert.equal(view.sent[0].params.identityFile, "");
+  });
+
+  it("ignores stale out-of-order /api/machines responses triggered by overlapping refreshes (#1977)", async () => {
+    const view = await mountMachinesPanel();
+
+    let resolveOlder!: (value: any) => void;
+    let resolveNewer!: (value: any) => void;
+    let callCount = 0;
+    globalThis.fetch = (() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise((resolve) => {
+          resolveOlder = resolve;
+        });
+      }
+      return new Promise((resolve) => {
+        resolveNewer = resolve;
+      });
+    }) as unknown as typeof fetch;
+
+    // Trigger two overlapping refreshes (e.g., machines-changed followed immediately by post-save refresh)
+    await view.emit({ type: "machines-changed", action: "update", alias: "mediaserver" });
+    await view.emit({ type: "machines-changed", action: "update", alias: "mediaserver" });
+
+    // Resolve the newer request first with maxPeers=16
+    await act(async () => {
+      resolveNewer({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ...sampleMachinesResponse({ maxPeers: 16 }),
+          local: { active: 0, max: 5 },
+          remote: { active: 1, max: 16 },
+          total: { active: 1, max: 21 },
+          placementPreference: "local",
+        }),
+      });
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    // Resolve the older stale request AFTER with maxPeers=4 — must be discarded
+    await act(async () => {
+      resolveOlder({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ...sampleMachinesResponse({ maxPeers: 4 }),
+          local: { active: 0, max: 5 },
+          remote: { active: 1, max: 4 },
+          total: { active: 1, max: 9 },
+          placementPreference: "local",
+        }),
+      });
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    const capBox = elements(view.container, "div").find(
+      (el) => el.getAttribute("data-testid") === "remote-pool-capacity-values",
+    );
+    assert.ok(capBox && /remote 1\/16/.test(capBox.textContent), "Stale earlier response must not revert newer capacity");
+  });
+
+  it("displays server error inline when machines_update fails (#1977)", async () => {
     const view = await mountMachinesPanel();
     const editBtn = elements(view.container, "button").find(
       (el) => el.getAttribute("data-testid") === "remote-machine-edit-btn-mediaserver",
@@ -492,7 +582,16 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
     );
     assert.ok(errEl, "Inline error should remain visible on failed save");
     assert.match(errEl!.textContent, /active peer/i);
+  });
 
+  it("closes inline Edit form without submitting on Cancel (#1977)", async () => {
+    const view = await mountMachinesPanel();
+    const editBtn = elements(view.container, "button").find(
+      (el) => el.getAttribute("data-testid") === "remote-machine-edit-btn-mediaserver",
+    )!;
+    await act(async () => {
+      editBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
     const cancelBtn = elements(view.container, "button").find(
       (el) => el.getAttribute("data-testid") === "remote-machine-cancel-btn-mediaserver",
     )!;
@@ -503,5 +602,6 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
       (el) => el.getAttribute("data-testid") === "remote-machine-edit-form-mediaserver",
     );
     assert.equal(formAfterCancel, undefined, "Cancel should close the inline edit form");
+    assert.equal(view.sent.length, 0);
   });
 });

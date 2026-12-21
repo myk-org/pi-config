@@ -90,6 +90,56 @@ function hasValidUiSessionCookie(cookieHeader: string | undefined, expectedToken
   return false;
 }
 
+export function redactMachinesUpdateDataForRemote(data: unknown): unknown {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return data;
+  const obj = data as Record<string, unknown>;
+  const machine =
+    obj.machine && typeof obj.machine === "object" && !Array.isArray(obj.machine)
+      ? (() => {
+          const { identityFile: _redactedId, ...restMachine } = obj.machine as Record<string, unknown>;
+          return restMachine;
+        })()
+      : obj.machine;
+  const sync =
+    obj.sync && typeof obj.sync === "object" && !Array.isArray(obj.sync)
+      ? (() => {
+          const { remoteSettingsPath: _redactedPath, ...restSync } = obj.sync as Record<string, unknown>;
+          return restSync;
+        })()
+      : obj.sync;
+  return { ...obj, machine, sync };
+}
+
+export function authorizeBrowserMachinesAction(opts: {
+  rpcMethod: string;
+  params: Record<string, unknown>;
+  remoteAddress?: string;
+  listenAddress: string;
+  uiAuth?: { hasValidOrigin: boolean; hasValidUiSession: boolean };
+}):
+  | { ok: true; isRemoteBrowser: boolean; relayProof?: ReturnType<typeof authorizePidashServerBrowserRelay> }
+  | { ok: false; error: string } {
+  if (!isClientAuthorizedForListenAddress(opts.remoteAddress, opts.listenAddress)) {
+    return { ok: false, error: "Remote machine actions are restricted to authorized clients for this pidash_bind." };
+  }
+  const isRemoteBrowser = !isLoopbackAddress(opts.remoteAddress);
+  if (isRemoteBrowser && opts.rpcMethod === "attach" && opts.params.execute === true) {
+    return { ok: false, error: "Executing local Rex attach is only allowed from loopback browsers." };
+  }
+  if (opts.rpcMethod === "update" || isRemoteBrowser) {
+    const relayAuth = authorizePidashServerBrowserRelay({
+      hasValidOrigin: opts.uiAuth?.hasValidOrigin === true,
+      hasValidUiSession: opts.uiAuth?.hasValidUiSession === true,
+      source: opts.rpcMethod === "update" ? "pidash-server-machines-update" : `pidash-server-machines-${opts.rpcMethod}`,
+    });
+    if (!relayAuth.ok) {
+      return { ok: false, error: relayAuth.error };
+    }
+    return { ok: true, isRemoteBrowser, relayProof: relayAuth };
+  }
+  return { ok: true, isRemoteBrowser };
+}
+
 export interface StartPidashServerOptions {
   port?: number;
   bind?: string;
@@ -675,38 +725,36 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
       sendReply({ ok: false, error: `Unsupported machines action: ${action}` });
       return;
     }
-    if (!isClientAuthorizedForListenAddress(remoteAddress, listenAddress)) {
-      serverLog.warn("machines_action_rejected_unauthorized_client", {
+    const rpcMethod = action === "machines_update" ? "update" : action;
+    const access = authorizeBrowserMachinesAction({
+      rpcMethod,
+      params,
+      remoteAddress,
+      listenAddress,
+      uiAuth: browserUiAuthMap.get(ws),
+    });
+    if (!access.ok) {
+      serverLog.warn("pidash_browser_machines_action_forbidden", {
         action,
         remoteAddress: remoteAddress ?? "unknown",
         listenAddress,
+        error: access.error,
       });
-      sendReply({ ok: false, error: "Remote machine actions are restricted to authorized clients for this pidash_bind." });
+      sendReply({ ok: false, error: access.error });
       return;
     }
     if (!hubClient.isConnected()) {
       sendReply({ ok: false, error: "pi-ws-server hub is not connected." });
       return;
     }
-    const rpcMethod = action === "machines_update" ? "update" : action;
+    const { isRemoteBrowser, relayProof } = access;
     let rpcParams: Record<string, unknown> = params;
     if (rpcMethod === "update") {
-      const { _settingsAuth: _stripped, ...cleanParams } = params;
-      const uiAuth = browserUiAuthMap.get(ws);
-      const relayAuth = authorizePidashServerBrowserRelay({
-        hasValidOrigin: uiAuth?.hasValidOrigin === true,
-        hasValidUiSession: uiAuth?.hasValidUiSession === true,
-        source: "pidash-server-machines-update",
-      });
-      if (!relayAuth.ok) {
-        serverLog.warn("pidash_browser_machines_update_forbidden", {
-          action,
-          hasValidOrigin: uiAuth?.hasValidOrigin === true,
-          hasValidUiSession: uiAuth?.hasValidUiSession === true,
-        });
-        sendReply({ ok: false, error: relayAuth.error });
+      if (!relayProof || !relayProof.ok) {
+        sendReply({ ok: false, error: "Forbidden: missing browser UI authorization proof" });
         return;
       }
+      const { _settingsAuth: _stripped, ...cleanParams } = params;
       const aliasCheck = validateRemoteMachineAlias(cleanParams.alias);
       if (!aliasCheck.ok) {
         sendReply({ ok: false, error: aliasCheck.error });
@@ -714,7 +762,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
       }
       let settingsAuth: string;
       try {
-        settingsAuth = mintSettingsRpcAuth(relayAuth.proof, {
+        settingsAuth = mintSettingsRpcAuth(relayProof.proof, {
           action: "machines.update",
           binding: buildSettingsRpcTargetBinding("machines", "global", aliasCheck.value),
           secret: opts.settingsAuthSecret,
@@ -734,6 +782,8 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     void hubClient
       .rpc("machines", rpcMethod, rpcParams, { timeoutMs: rpcTimeoutMs })
       .then((data: any) => {
+        const safeData =
+          rpcMethod === "update" && isRemoteBrowser ? redactMachinesUpdateDataForRemote(data) : data;
         if (rpcMethod === "rex_status") {
           if (data?.local && typeof data.local.ok === "boolean") {
             rexStatusCache.local = { ok: data.local.ok, version: data.local.version ?? null };
@@ -757,7 +807,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
               : null,
           };
         }
-        sendReply({ ok: true, data });
+        sendReply({ ok: true, data: safeData });
       })
       .catch((err: any) => {
         const msg = err instanceof Error ? err.message : String(err);

@@ -2852,28 +2852,23 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     createdAt: existing.createdAt,
                 });
                 if (!normalized.ok) return { ok: false, error: normalized.error };
-                if (
-                    normalized.value.alias !== existing.alias &&
-                    current.some((m, i) => i !== idx && m.alias === normalized.value.alias)
-                ) {
-                    return { ok: false, error: `Remote machine "${normalized.value.alias}" already exists` };
-                }
-                const next = [...current];
-                next[idx] = normalized.value;
-                const saved = mutateSetting(tuiProof, cwd, "global", "remote_machines", next);
-                if (!saved.ok) return { ok: false, error: saved.error };
+                const renamed = normalized.value.alias !== existing.alias;
                 const connectionChanged =
                     normalized.value.host !== existing.host ||
                     normalized.value.port !== existing.port ||
                     normalized.value.user !== existing.user ||
                     (normalized.value.identityFile ?? "") !== (existing.identityFile ?? "");
-                let sync: UpdateMachineSyncResult = { attempted: false, ok: true };
-                if (connectionChanged) {
-                    const prov = await provisionLocally(normalized.value);
-                    sync = prov.ok
-                        ? { attempted: true, ok: true, remoteSettingsPath: prov.remoteSettingsPath, hubWsUrl: prov.hubWsUrl }
-                        : { attempted: true, ok: false, error: prov.error };
+                if (renamed || connectionChanged) {
+                    return {
+                        ok: false,
+                        error: "Renaming or changing connection fields requires an active pi-ws-server hub connection so active remote peers and spawn slots can be verified.",
+                    };
                 }
+                const next = [...current];
+                next[idx] = normalized.value;
+                const saved = mutateSetting(tuiProof, cwd, "global", "remote_machines", next);
+                if (!saved.ok) return { ok: false, error: saved.error };
+                const sync: UpdateMachineSyncResult = { attempted: false, ok: true };
                 return { ok: true, machine: redactRemoteMachine(normalized.value), sync };
             },
             syncMachine: async (alias: string) => {
