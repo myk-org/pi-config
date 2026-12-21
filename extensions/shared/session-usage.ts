@@ -8,14 +8,15 @@
  * - `extensions/pidash/pidash-ui/` (InfoBar & SessionSidebar formatting)
  */
 
-import type { SessionUsageTotals } from "./types.ts";
+import type { SessionUsageTotals, TokenUsage } from "./types.ts";
 
-export type { SessionUsageTotals };
+export type { SessionUsageTotals, TokenUsage };
 export type UsageTotals = SessionUsageTotals;
 
 export interface SessionUsageScanResult {
   usageTotals: SessionUsageTotals;
   latestCacheHitRate: number | undefined;
+  latestTokens: TokenUsage | undefined;
 }
 
 function addUsage(totals: SessionUsageTotals, usage: any): void {
@@ -36,7 +37,8 @@ function addUsage(totals: SessionUsageTotals, usage: any): void {
 export function scanSessionUsage(entries: readonly any[]): SessionUsageScanResult {
   const usageTotals: SessionUsageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
   let latestCacheHitRate: number | undefined;
-  if (!Array.isArray(entries)) return { usageTotals, latestCacheHitRate };
+  let latestTokens: TokenUsage | undefined;
+  if (!Array.isArray(entries)) return { usageTotals, latestCacheHitRate, latestTokens };
 
   for (const entry of entries) {
     if (!entry || typeof entry !== "object") continue;
@@ -45,6 +47,8 @@ export function scanSessionUsage(entries: readonly any[]): SessionUsageScanResul
     } else if (entry.type === "message" && entry.message?.role === "assistant" && entry.message.usage) {
       const u = entry.message.usage;
       addUsage(usageTotals, u);
+      const normalized = normalizeTokenUsage(u);
+      if (normalized) latestTokens = normalized;
       const latestPromptTokens = (u.input || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0);
       latestCacheHitRate =
         latestPromptTokens > 0 ? ((u.cacheRead || 0) / latestPromptTokens) * 100 : undefined;
@@ -54,7 +58,7 @@ export function scanSessionUsage(entries: readonly any[]): SessionUsageScanResul
       addUsage(usageTotals, entry.usage);
     }
   }
-  return { usageTotals, latestCacheHitRate };
+  return { usageTotals, latestCacheHitRate, latestTokens };
 }
 
 export function sessionUsageTotalsEqual(
@@ -84,6 +88,47 @@ export function hasAnySessionUsage(totals: SessionUsageTotals): boolean {
 /** Validate a non-negative finite USD cost from wire payloads. */
 export function normalizeSessionCostUsd(raw: unknown): number | undefined {
   return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : undefined;
+}
+
+/** Validate a `TokenUsage` snapshot from wire payloads or session entries (#1981). */
+export function normalizeTokenUsage(raw: unknown): TokenUsage | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const input = normalizeSessionCostUsd(r.input);
+  const output = normalizeSessionCostUsd(r.output);
+  if (input === undefined || output === undefined) return undefined;
+  const cacheRead = normalizeSessionCostUsd(r.cacheRead);
+  const cacheWrite = normalizeSessionCostUsd(r.cacheWrite);
+  const totalTokens = normalizeSessionCostUsd(r.totalTokens);
+  const reasoning = normalizeSessionCostUsd(r.reasoning);
+  if (r.cacheRead != null && cacheRead === undefined) return undefined;
+  if (r.cacheWrite != null && cacheWrite === undefined) return undefined;
+  if (r.totalTokens != null && totalTokens === undefined) return undefined;
+  if (r.reasoning != null && reasoning === undefined) return undefined;
+  return {
+    input,
+    output,
+    ...(cacheRead !== undefined ? { cacheRead } : {}),
+    ...(cacheWrite !== undefined ? { cacheWrite } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(reasoning !== undefined ? { reasoning } : {}),
+  };
+}
+
+export function tokenUsageEqual(
+  a: TokenUsage | null | undefined,
+  b: TokenUsage | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.input === b.input &&
+    a.output === b.output &&
+    a.cacheRead === b.cacheRead &&
+    a.cacheWrite === b.cacheWrite &&
+    a.totalTokens === b.totalTokens &&
+    a.reasoning === b.reasoning
+  );
 }
 
 /** Validate a `SessionUsageTotals` object from wire payloads. */

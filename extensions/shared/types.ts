@@ -85,6 +85,8 @@ export interface SessionInfo {
   sessionCostUsd?: number;
   /** Cumulative session token and USD cost totals matching the TUI footer (#1769). */
   sessionUsageTotals?: SessionUsageTotals;
+  /** Latest assistant turn token usage for instant InfoBar rendering without replay backfill (#1981). */
+  tokens?: TokenUsage;
   /** Live decision-model runtime counters for this session (#1857). */
   decisionModelStats?: DecisionModelRuntimeStats;
 }
