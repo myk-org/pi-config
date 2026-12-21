@@ -7,7 +7,11 @@
  */
 
 import { createLogger } from "../shared/logger.js";
-import { publishedWsHubClient } from "../shared/session-bridge.js";
+import {
+  DEFAULT_BRIDGE_SESSION_KEY,
+  publishedWsHubClient,
+  resolveBridgeSessionKey,
+} from "../shared/session-bridge.js";
 import type { WsHubClient } from "../shared/ws-hub-client.js";
 import {
   dismissTooltip,
@@ -716,6 +720,7 @@ export class SettingsOverlay implements Component {
   private allSearchItemsCache: SettingItem[] | null;
   private cachedAvailableAgents?: string[];
   private statusBanner: { text: string; level: "warning" | "error" | "info" } | null = null;
+  private pendingExternalRefresh = false;
   private cachedWidth?: number;
   private cachedLines?: string[];
   private maxVisibleItems = 10;
@@ -828,7 +833,19 @@ export class SettingsOverlay implements Component {
     if (bannerText) {
       this.setStatusBanner(bannerText, level);
     }
+    const state = getSettingsListState(this.settingsList);
+    if (state.hasActiveSubmenu) {
+      this.pendingExternalRefresh = true;
+      this.invalidate();
+      this.tui.requestRender();
+      return;
+    }
+    const selectedId = state.displayItems[state.selectedIndex]?.id;
+    this.pendingExternalRefresh = false;
     this.rebuild();
+    if (selectedId) {
+      this.settingsList.selectItem(selectedId);
+    }
     this.invalidate();
     this.tui.requestRender();
   }
@@ -1054,6 +1071,16 @@ export class SettingsOverlay implements Component {
     const state = getSettingsListState(this.settingsList);
     if (state.hasActiveSubmenu) {
       this.settingsList.handleInput?.(data);
+      const afterState = getSettingsListState(this.settingsList);
+      if (this.pendingExternalRefresh && !afterState.hasActiveSubmenu) {
+        const selectedId = afterState.displayItems[afterState.selectedIndex]?.id;
+        this.pendingExternalRefresh = false;
+        this.allSearchItemsCache = null;
+        this.rebuild();
+        if (selectedId) {
+          this.settingsList.selectItem(selectedId);
+        }
+      }
       this.invalidate();
       this.tui.requestRender();
       return;
@@ -1484,7 +1511,10 @@ export class SettingsOverlay implements Component {
 export interface SettingsRexAutoImportOptions {
   cwd: string;
   authProof: SettingsMutationProof;
-  getWsHubClient?: () => Pick<WsHubClient, "isConnected" | "getSessionId" | "rpc"> | null;
+  /** Optional command context or explicit bridge session key for resolving the session's published WsHubClient. */
+  ctx?: unknown;
+  sessionKey?: string;
+  getWsHubClient?: (sessionKey: string) => Pick<WsHubClient, "isConnected" | "getSessionId" | "rpc"> | null;
   onImported?: (count: number) => void;
   timeoutMs?: number;
 }
@@ -1495,7 +1525,13 @@ export interface SettingsRexAutoImportOptions {
  */
 export async function triggerSettingsRexAutoImport(opts: SettingsRexAutoImportOptions): Promise<number> {
   if (!isRemoteMachinesEnabled(opts.cwd)) return 0;
-  const hub = opts.getWsHubClient ? opts.getWsHubClient() : publishedWsHubClient();
+  const sessionKey =
+    (typeof opts.sessionKey === "string" && opts.sessionKey.trim()) ||
+    (opts.ctx ? resolveBridgeSessionKey(opts.ctx) : DEFAULT_BRIDGE_SESSION_KEY);
+  const hub = opts.getWsHubClient
+    ? opts.getWsHubClient(sessionKey)
+    : (publishedWsHubClient(sessionKey) ??
+      (sessionKey !== DEFAULT_BRIDGE_SESSION_KEY ? publishedWsHubClient() : null));
   if (!hub || !hub.isConnected()) return 0;
   let settingsAuth: string;
   try {
@@ -1504,7 +1540,8 @@ export async function triggerSettingsRexAutoImport(opts: SettingsRexAutoImportOp
       binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
     });
   } catch (err) {
-    log.debug("settings_rex_auto_import_auth_skipped", {
+    log.warn("settings_rex_auto_import_auth_skipped", {
+      sessionKey,
       error: err instanceof Error ? err.message : String(err),
     });
     return 0;
@@ -1524,7 +1561,8 @@ export async function triggerSettingsRexAutoImport(opts: SettingsRexAutoImportOp
     }
     return importedCount;
   } catch (err) {
-    log.debug("settings_rex_auto_import_failed", {
+    log.warn("settings_rex_auto_import_failed", {
+      sessionKey,
       error: err instanceof Error ? err.message : String(err),
     });
     return 0;
@@ -1559,6 +1597,7 @@ export async function openSettingsTui(ctx: ExtensionCommandContext, pi?: Extensi
     // Non-blocking best-effort Rex auto-import on every Settings open (#2007).
     void triggerSettingsRexAutoImport({
       cwd,
+      ctx,
       authProof: auth.proof,
       onImported: (count) => {
         const banner = `Imported ${count} remote Rex machine${count === 1 ? "" : "s"} (disabled) — open Remote Machines to enable`;
