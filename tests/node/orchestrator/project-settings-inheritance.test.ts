@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, linkSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
@@ -30,6 +31,7 @@ import {
   setGlobalSettingsPath,
   setRepoRootResolverForTests,
   setSettingsLogger,
+  setUserHomeResolverForTests,
   tryResolveMainCheckoutRoot,
   validateProjectSettingsWriteTarget,
 } from "../../../extensions/orchestrator/project-settings.js";
@@ -68,6 +70,7 @@ function writeProjectSettings(dir: string, settings: Record<string, unknown>): s
 afterEach(() => {
   setGlobalSettingsPath(null);
   setRepoRootResolverForTests(null);
+  setUserHomeResolverForTests(null);
   setSettingsLogger({});
   clearAllDangerousSessionApprovals();
   clearBranchCache();
@@ -1167,6 +1170,109 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     const res = await runProjectTmpSweep(sub);
     assert.equal(res.skipped, "disabled");
     assert.equal(res.deleted, 0);
+  });
+
+  it("stops before the real OS passwd home even when HOME is overridden to a temp dir (#1951)", (t) => {
+    let realPasswdHome: string | null = null;
+    try {
+      const dir = userInfo().homedir;
+      realPasswdHome = dir && dir.trim() ? nearestRealPath(dir) : null;
+    } catch {
+      realPasswdHome = null;
+    }
+    if (!realPasswdHome || dirname(realPasswdHome) === realPasswdHome) {
+      t.skip("non-root OS passwd home unavailable in this environment");
+      return;
+    }
+
+    const tmpHome = makeTempDir("pi-issue-1951-tmp-home-");
+    const syntheticParent = join(realPasswdHome, "pi-issue-1951-nonexistent-parent");
+    const syntheticRepo = join(syntheticParent, "repo");
+    const prevHome = process.env.HOME;
+    try {
+      process.env.HOME = tmpHome;
+      setUserHomeResolverForTests(null);
+      clearSettingsCache();
+
+      const rootsFromProcessEnv = resolveProjectSettingsRoots(syntheticRepo);
+      const rootsFromExplicitEnv = resolveProjectSettingsRoots(syntheticRepo, { ...process.env, HOME: tmpHome });
+      for (const roots of [rootsFromProcessEnv, rootsFromExplicitEnv]) {
+        assert.equal(
+          roots.includes(realPasswdHome),
+          false,
+          `real OS passwd home ${realPasswdHome} must never appear in project roots: ${JSON.stringify(roots)}`,
+        );
+        assert.deepEqual(roots, [nearestRealPath(syntheticRepo), nearestRealPath(syntheticParent)]);
+      }
+      assert.deepEqual(resolveProjectSettingsRoots(realPasswdHome), []);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      clearSettingsCache();
+    }
+  });
+
+  it("never loads OS passwd home .pi/pi-config-settings.json as a project layer when HOME=/tmp/... (#1951)", () => {
+    const fakeRealHome = makeTempDir("pi-issue-1951-real-home-");
+    const fakeTmpHome = makeTempDir("pi-issue-1951-tmp-home-");
+    writeProjectSettings(fakeRealHome, { dco: true, allow_push_to_protected_branches: true });
+
+    const repo = join(fakeRealHome, "git", "my-repo");
+    initRepo(repo);
+
+    const prevHome = process.env.HOME;
+    try {
+      process.env.HOME = fakeTmpHome;
+      setGlobalSettingsPath(null);
+      setUserHomeResolverForTests(() => fakeRealHome);
+      clearSettingsCache();
+
+      const roots = resolveProjectSettingsRoots(repo);
+      assert.equal(roots.includes(realpathSync(fakeRealHome)), false);
+      assert.equal(getSetting(repo, "dco"), false);
+      assert.equal(getSetting(repo, "allow_push_to_protected_branches"), false);
+      const resolved = resolveSetting(repo, "dco", { verifyFresh: true });
+      assert.equal(resolved?.value, false);
+      assert.equal(resolved?.source, "D");
+      assert.equal(validateProjectSettingsWriteTarget(fakeRealHome).ok, false);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      setUserHomeResolverForTests(null);
+      clearSettingsCache();
+    }
+  });
+
+  it("does not throw when OS passwd home lookup fails (rootless container without /etc/passwd) (#1951)", () => {
+    const fakeHome = makeTempDir("pi-issue-1951-no-passwd-home-");
+    writeProjectSettings(fakeHome, { dco: true });
+    const repo = join(fakeHome, "my-repo");
+    initRepo(repo);
+
+    const warnEvents: Array<{ msg: string; ctx?: object }> = [];
+    const prevHome = process.env.HOME;
+    try {
+      process.env.HOME = fakeHome;
+      setSettingsLogger({ warn: (msg, ctx) => warnEvents.push({ msg, ctx }) });
+      setUserHomeResolverForTests(() => {
+        throw new Error("ENOENT: no /etc/passwd entry");
+      });
+      clearSettingsCache();
+
+      const roots = resolveProjectSettingsRoots(repo);
+      assert.equal(roots.includes(realpathSync(fakeHome)), false);
+      assert.equal(resolveSetting(repo, "dco", { verifyFresh: true })?.source, "G");
+      resolveProjectSettingsRoots(repo);
+
+      const passwdWarns = warnEvents.filter((e) => e.msg === "passwd_home_lookup_failed");
+      assert.equal(passwdWarns.length, 1);
+      assert.match(String((passwdWarns[0]?.ctx as { error?: string } | undefined)?.error ?? ""), /ENOENT/);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      setUserHomeResolverForTests(null);
+      clearSettingsCache();
+    }
   });
 
   it("emits setting_inherited_from_ancestor debug log once per key and resets on clearSettingsCache", () => {
