@@ -16,6 +16,7 @@ import {
   normalizeRemoteMachineEntry,
   redactRemoteMachine,
   type RemoteMachineRecord,
+  type RemoteMachineTeardownTarget,
 } from "../../../extensions/shared/remote-machines.ts";
 import {
   REX_INSTALL_DOCS_URL,
@@ -1787,7 +1788,7 @@ describe("remote Rex peer kill planning", () => {
     const debugEvents: Array<{ event: string; data?: Record<string, unknown> }> = [];
     const killCalls: Array<{
       entry: KillPlanEntry;
-      machine: RemoteMachineRecord | undefined;
+      machine: RemoteMachineTeardownTarget | undefined;
       opts: Parameters<typeof killRemoteSupervisedPeer>[2];
     }> = [];
 
@@ -1842,10 +1843,10 @@ describe("Rex remote Podman-only fail-closed (#1962)", () => {
     assert.equal(res.ok, false);
     assert.equal(res.backendOk, false);
     assert.equal(rexCalled, false);
-    assert.match(res.errors[0] ?? "", /unsandboxed remote backend "native" is disabled.*podman/i);
+    assert.match(res.errors[0] ?? "", /Machine "legacy-native": unsandboxed remote backend "native" is disabled.*podman/i);
   });
 
-  it("probeRemoteMachineViaRex checks podman only and never probes remote host node/pi/git/uv", async () => {
+  it("probeRemoteMachineViaRex omits host node/pi/git/uv checks from its remote probe script", async () => {
     const scripts: string[] = [];
     const runRex: RexRunner = async (_bin, args) => {
       if (args[0] === "version") return { exitCode: 0, stdout: "rex 0.9.0\n", stderr: "" };
@@ -1880,14 +1881,25 @@ describe("Rex remote Podman-only fail-closed (#1962)", () => {
     assert.doesNotMatch(scripts[0]!, /NODE_VER=|PI_VER=|GIT_VER=|UV_VER=/);
   });
 
-  it("rejects backend: 'native' fail-closed in startRexForwardShare", async () => {
+  it("rejects backend: 'native' in startRexForwardShare naming the machine alias", async () => {
     const legacyNative = {
       ...makeMachine({ alias: "legacy-native" }),
       backend: "native" as unknown as "podman",
     };
     await assert.rejects(
       () => startRexForwardShare(legacyNative, 19192, { allowedBearerToken: "tok" }),
-      /unsandboxed remote backend "native" is disabled.*podman/i,
+      /Machine "legacy-native": unsandboxed remote backend "native" is disabled.*podman/i,
+    );
+  });
+
+  it("rejects backend: 'native' in buildRexAttachPlan naming the machine alias", () => {
+    const legacyNative = {
+      ...makeMachine({ alias: "legacy-native" }),
+      backend: "native" as unknown as "podman",
+    };
+    assert.throws(
+      () => buildRexAttachPlan(legacyNative, { containerName: "pi-peer-demo-w1", env: {} }),
+      /Machine "legacy-native": unsandboxed remote backend "native" is disabled.*podman/i,
     );
   });
 });

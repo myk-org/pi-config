@@ -217,13 +217,12 @@ export PATH="$HOME/.npm-global/bin:$PATH"
 npm install -g @earendil-works/pi-coding-agent
 ```
 
-Install from npm and PyPI — no git clone of this repo:
+Install from npm — no git clone of this repo (`myk-pi-tools` runs on demand via `uvx myk-pi-tools@latest`):
 
 ```bash
 pi install npm:pi-orchestrator-config
 pi install npm:@myk-org/pi-vertex-claude   # optional Vertex Claude models
 pi install npm:pi-web-access               # optional web search/fetch
-uv tool install --python 3.14 --upgrade myk-pi-tools
 ```
 
 Or run the interactive installer (downloads the script only; packages still come from npm/PyPI):
@@ -240,7 +239,7 @@ uv run scripts/install.py
 
 The installer covers:
 
-- **Pi Packages** — pi-config, pi-vertex-claude, pi-web-access, myk-pi-tools
+- **Pi Packages** — pi-config, pi-vertex-claude, pi-web-access
 - **Python Tools** — prek
 - **npm Packages** — agent-browser, trail-code (`@trailhq/trail-code`)
 - **Browser Automation** — agent-browser Chromium (`agent-browser install --with-deps`)
@@ -265,7 +264,6 @@ Need container isolation for parallel worker peers? Enable opt-in rootless Podma
 
 ```bash
 pi update --extensions             # Pi and installed packages
-uv tool upgrade myk-pi-tools      # CLI tool
 ```
 
 After updating, run `/reload` in pi or restart pi to pick up changes.
@@ -751,7 +749,7 @@ PI_PIDIFF_ENABLE=false pi
 | `glab` | GitLab CLI (MRs, issues, pipelines) — install [gitlab-cli-skills](https://github.com/vince-winkintel/gitlab-cli-skills) for full agent support |
 | `uv` / `uvx` | Python execution (enforced by orchestrator) |
 | `go` | Go development and code review |
-| `myk-pi-tools` | PR review, release, and other CLI utilities |
+| `uvx myk-pi-tools@latest` | PR review, release, and other CLI utilities (invoked on demand via `uvx`) |
 | `prek` | Pre-commit hook runner |
 | `kubectl` / `oc` | Kubernetes and OpenShift CLI |
 | `agent-browser` | Browser automation CLI (navigate, click, screenshot, forms) |
@@ -767,28 +765,28 @@ PI_PIDIFF_ENABLE=false pi
 
 | Command | Description |
 | --- | --- |
-| `myk-pi-tools pr diff` | Fetch PR diff and metadata |
-| `myk-pi-tools pr info` | Fetch PR information as structured JSON |
-| `myk-pi-tools pr post-comment` | Post inline comments to a PR |
-| `myk-pi-tools pr store-pr-review` | Store posted PR review comments to `pr-reviews.db` |
-| `myk-pi-tools pr check-resolved-threads` | Decide which resolved third-party review threads are still suppressed: runs `git log` in Python (never a shell) against the clone. Fails open — no suppression for an unsafe path, a missing timestamp, or a shallow-clone window |
-| `myk-pi-tools pr update-resolution` | Update resolution status for a previously posted review comment. Used by Phase 1c of `/pr-review` to persist LLM evaluation verdicts |
-| `myk-pi-tools pr get-review-history` | Return complete review history for a PR as JSON (posted, skipped, resolved findings). Used by reviewers to avoid re-raising dismissed findings |
-| `myk-pi-tools pr get-skipped-comments` | Get previously skipped review comments for a PR |
-| `myk-pi-tools pr claude-md` | Fetch `CLAUDE.md` and `AGENTS.md` content for a PR's repository |
-| `myk-pi-tools release info` | Prerequisite validation for `/release`: clean tree, synced remote, commits since last tag, and canonical repo-local `.pi/prompts/pre-release.md` / `post-release.md` hook detection |
-| `myk-pi-tools release read-hook <pre\|post>` | Re-validate and read a `/release` hook from the repo root at execution time (repo-root `O_NOFOLLOW` on POSIX, fails closed for configured hooks on platforms without `dir_fd`/`O_NOFOLLOW` while keeping absent hooks non-blocking, 32 KiB max) — safe from nested subdirectories and across branch syncs. Optional `--metadata-only` re-validates without loading content; optional `--expected-sha256 <sha256>` pins the read to an expected digest |
-| `myk-pi-tools release create` | Create a GitHub release with changelog |
-| `myk-pi-tools release plan` | Scoped-release plan: which packages changed since their last publish (per-package registry-anchored diff windows). Detection only — no proposed versions. Read-only; requires `release-map.toml` at the repo root — without it, reports lockstep mode and changes nothing (issue #965) |
-| `myk-pi-tools release bump-scoped` | Bump ONLY the affected packages' version files. Versions are ALWAYS explicit: `--set NAME=VERSION` per affected package (the versions the LLM/user decided in the `/release` flow) or a global `--version X.Y.Z` — the plan never proposes versions. Each package versions from its own registry history (no global repo-tag guard — no forced jumps for long-skipped packages); tags are per-package `<name>@<version>`. Versions are validated (strict x.y.z, no leading zeros, strictly greater than the registry-published version). Errored packages, undetected version files, or partially-updatable manifests abort before or at the first bad write. Requires `release-map.toml` — without it, exit 1 (use `bump-version` for lockstep) (issue #965). When the repo has a `uv.lock` the bump refreshes it with `uv lock` and reports it under its own `lockfile` key — `updated[]` keeps only version files; a missing or failing `uv` reports `refreshed: false` instead of failing the release. |
-| `myk-pi-tools db` | Review database query commands |
-| `myk-pi-tools reviews` | Review handling commands (fetch, poll, address, post, store, store-session) |
-| `myk-pi-tools reviews poll` | Poll a PR for review comments until approved or actionable — `--source qodo` reads findings through the `qodo` CLI (structured, with spans and authoritative open/closed status) when the binary is installed and authenticated, and falls back to the GitHub sticky-comment scrape otherwise. Read-only: replies are always posted as GitHub comments via `reviews address` |
-| `myk-pi-tools reviews address` | Apply replies/statuses to a fetched reviews JSON, then post and store it (see below) |
-| `myk-pi-tools reviews store-session` | Store Qodo pr-review-session findings JSON into the reviews DB (idempotent; run at loop convergence) |
-| `myk-pi-tools memory` | Project memory commands — persistent per-repo learning |
-| `myk-pi-tools coderabbit` | CodeRabbit commands (check, trigger, retry) |
-| `myk-pi-tools settings get [key ...]` | Resolve settings (project → env → global → default). No args = all keys |
+| `uvx myk-pi-tools@latest pr diff` | Fetch PR diff and metadata |
+| `uvx myk-pi-tools@latest pr info` | Fetch PR information as structured JSON |
+| `uvx myk-pi-tools@latest pr post-comment` | Post inline comments to a PR |
+| `uvx myk-pi-tools@latest pr store-pr-review` | Store posted PR review comments to `pr-reviews.db` |
+| `uvx myk-pi-tools@latest pr check-resolved-threads` | Decide which resolved third-party review threads are still suppressed: runs `git log` in Python (never a shell) against the clone. Fails open — no suppression for an unsafe path, a missing timestamp, or a shallow-clone window |
+| `uvx myk-pi-tools@latest pr update-resolution` | Update resolution status for a previously posted review comment. Used by Phase 1c of `/pr-review` to persist LLM evaluation verdicts |
+| `uvx myk-pi-tools@latest pr get-review-history` | Return complete review history for a PR as JSON (posted, skipped, resolved findings). Used by reviewers to avoid re-raising dismissed findings |
+| `uvx myk-pi-tools@latest pr get-skipped-comments` | Get previously skipped review comments for a PR |
+| `uvx myk-pi-tools@latest pr claude-md` | Fetch `CLAUDE.md` and `AGENTS.md` content for a PR's repository |
+| `uvx myk-pi-tools@latest release info` | Prerequisite validation for `/release`: clean tree, synced remote, commits since last tag, and canonical repo-local `.pi/prompts/pre-release.md` / `post-release.md` hook detection |
+| `uvx myk-pi-tools@latest release read-hook <pre\|post>` | Re-validate and read a `/release` hook from the repo root at execution time (repo-root `O_NOFOLLOW` on POSIX, fails closed for configured hooks on platforms without `dir_fd`/`O_NOFOLLOW` while keeping absent hooks non-blocking, 32 KiB max) — safe from nested subdirectories and across branch syncs. Optional `--metadata-only` re-validates without loading content; optional `--expected-sha256 <sha256>` pins the read to an expected digest |
+| `uvx myk-pi-tools@latest release create` | Create a GitHub release with changelog |
+| `uvx myk-pi-tools@latest release plan` | Scoped-release plan: which packages changed since their last publish (per-package registry-anchored diff windows). Detection only — no proposed versions. Read-only; requires `release-map.toml` at the repo root — without it, reports lockstep mode and changes nothing (issue #965) |
+| `uvx myk-pi-tools@latest release bump-scoped` | Bump ONLY the affected packages' version files. Versions are ALWAYS explicit: `--set NAME=VERSION` per affected package (the versions the LLM/user decided in the `/release` flow) or a global `--version X.Y.Z` — the plan never proposes versions. Each package versions from its own registry history (no global repo-tag guard — no forced jumps for long-skipped packages); tags are per-package `<name>@<version>`. Versions are validated (strict x.y.z, no leading zeros, strictly greater than the registry-published version). Errored packages, undetected version files, or partially-updatable manifests abort before or at the first bad write. Requires `release-map.toml` — without it, exit 1 (use `bump-version` for lockstep) (issue #965). When the repo has a `uv.lock` the bump refreshes it with `uv lock` and reports it under its own `lockfile` key — `updated[]` keeps only version files; a missing or failing `uv` reports `refreshed: false` instead of failing the release. |
+| `uvx myk-pi-tools@latest db` | Review database query commands |
+| `uvx myk-pi-tools@latest reviews` | Review handling commands (fetch, poll, address, post, store, store-session) |
+| `uvx myk-pi-tools@latest reviews poll` | Poll a PR for review comments until approved or actionable — `--source qodo` reads findings through the `qodo` CLI (structured, with spans and authoritative open/closed status) when the binary is installed and authenticated, and falls back to the GitHub sticky-comment scrape otherwise. Read-only: replies are always posted as GitHub comments via `reviews address` |
+| `uvx myk-pi-tools@latest reviews address` | Apply replies/statuses to a fetched reviews JSON, then post and store it (see below) |
+| `uvx myk-pi-tools@latest reviews store-session` | Store Qodo pr-review-session findings JSON into the reviews DB (idempotent; run at loop convergence) |
+| `uvx myk-pi-tools@latest memory` | Project memory commands — persistent per-repo learning |
+| `uvx myk-pi-tools@latest coderabbit` | CodeRabbit commands (check, trigger, retry) |
+| `uvx myk-pi-tools@latest settings get [key ...]` | Resolve settings (project → env → global → default). No args = all keys |
 
 ### Scoped releases
 
@@ -799,12 +797,12 @@ published artifact (`name`, `registry` `npm`/`pypi`/`npm+pypi`, `version-files`,
 optional `exclude-paths`, `npm-name`/`pypi-name` overrides for scoped or renamed registry
 names), and an optional `[container]` `rebuild-paths` list for repos that publish a container image.
 
-With a map present, `myk-pi-tools release plan` (read-only) reports which packages changed since **their own last publish**:
+With a map present, `uvx myk-pi-tools@latest release plan` (read-only) reports which packages changed since **their own last publish**:
 
 ```bash
-myk-pi-tools release plan            # human-readable plan
-myk-pi-tools release plan --json     # machine-readable, for tooling
-myk-pi-tools release plan --force-package pi-docsite
+uvx myk-pi-tools@latest release plan            # human-readable plan
+uvx myk-pi-tools@latest release plan --json     # machine-readable, for tooling
+uvx myk-pi-tools@latest release plan --force-package pi-docsite
 ```
 
 - The last published version comes from the registries (`npm view`, PyPI JSON API) — ground truth that cannot drift from tags.
@@ -820,7 +818,7 @@ myk-pi-tools release plan --force-package pi-docsite
 - When `[container]` `rebuild-paths` is configured, the container image is reported as needing a rebuild when any
   package ships or a `rebuild-paths` entry changed since the last repo tag.
 
-`myk-pi-tools release bump-scoped` performs the scoped version bump: only affected
+`uvx myk-pi-tools@latest release bump-scoped` performs the scoped version bump: only affected
 packages' version files are written, and any errored package or undetected version file
 aborts before a single write. Each package versions from **its own registry history** —
 there is deliberately no global repo-tag guard, so a package skipped for several releases
@@ -839,7 +837,7 @@ the generic release flow is untouched.
 `reviews address` — bulk-apply replies to a fetched reviews JSON, then post and store it:
 
 ```bash
-myk-pi-tools reviews address [--json <reviews.json>] [--replies <mapping.txt>] [--set <status>]
+uvx myk-pi-tools@latest reviews address [--json <reviews.json>] [--replies <mapping.txt>] [--set <status>]
 ```
 
 - `--json`: reviews JSON to process (default: newest `pr-*-reviews.json` in `.pi/tmp`)
@@ -1000,8 +998,7 @@ files change. `npm run typecheck:tests` checks the test tree alone.
 
 - [pi](https://github.com/badlogic/pi-mono) (minimum version: **1.8.0**). Pidash uses Pi's `ui_prompt_start` and `ui_prompt_end` events to show prompt wait separately from agent work.
 - `gh` CLI (for GitHub operations)
-- `uv` (for Python execution)
-- `myk-pi-tools` (optional, for `/pr-review` and `/release`)
+- `uv` / `uvx` (for Python execution and `uvx myk-pi-tools@latest`)
 
 ## Workspace Packages
 

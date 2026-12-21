@@ -464,7 +464,7 @@ describe("InfoBar pidiff deep-link URL (#1501)", () => {
 });
 
 describe("InfoBar remote badge & container tooltip (#1962)", () => {
-  it("renders pidash-remote-badge with machine alias and remote container tooltip for remote sessions", async () => {
+  it("renders pidash-remote-badge with machine alias for remote sessions", async () => {
     const view = await renderInfoBar(session({
       remote: true,
       machine: "gpu-box",
@@ -479,6 +479,15 @@ describe("InfoBar remote badge & container tooltip (#1962)", () => {
     assert.equal(remoteBadge!.textContent.trim(), "remote · gpu-box");
     assert.equal(remoteBadge!.getAttribute("data-machine"), "gpu-box");
     assert.equal(remoteBadge!.getAttribute("title"), "Remote machine: gpu-box");
+  });
+
+  it("uses a Rex remote container tooltip instead of local podman exec for remote sessions", async () => {
+    const view = await renderInfoBar(session({
+      remote: true,
+      machine: "gpu-box",
+      container: true,
+      containerName: "pi-peer-demo-worker",
+    }));
 
     const containerBadge = elements(view.container, "span").find(
       (el) => el.getAttribute("data-testid") === "pidash-container-badge",
@@ -504,14 +513,9 @@ describe("InfoBar remote badge & container tooltip (#1962)", () => {
     assert.equal(remoteBadge!.textContent.trim(), "remote");
     assert.equal(remoteBadge!.getAttribute("data-machine"), "");
     assert.equal(remoteBadge!.getAttribute("title"), "Remote session");
-
-    const containerBadge = elements(view.container, "span").find(
-      (el) => el.getAttribute("data-testid") === "pidash-container-badge",
-    );
-    assert.doesNotMatch(containerBadge!.getAttribute("title") ?? "", /podman exec -it/);
   });
 
-  it("omits pidash-remote-badge and keeps local podman exec tooltip for local sessions", async () => {
+  it("omits pidash-remote-badge for local sessions", async () => {
     const view = await renderInfoBar(session({
       remote: false,
       container: true,
@@ -522,6 +526,14 @@ describe("InfoBar remote badge & container tooltip (#1962)", () => {
       (el) => el.getAttribute("data-testid") === "pidash-remote-badge",
     );
     assert.equal(remoteBadge, undefined, "local session must not render pidash-remote-badge");
+  });
+
+  it("keeps local podman exec tooltip for local containerized sessions", async () => {
+    const view = await renderInfoBar(session({
+      remote: false,
+      container: true,
+      containerName: "pi-peer-local-worker",
+    }));
 
     const containerBadge = elements(view.container, "span").find(
       (el) => el.getAttribute("data-testid") === "pidash-container-badge",

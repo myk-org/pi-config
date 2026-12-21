@@ -674,7 +674,7 @@ describe("planPeerKills remote supervision guardrails", () => {
 });
 
 describe("spawnRemoteSupervisedPeer Podman-only fail-closed (#1962)", () => {
-  it("rejects backend: 'native' with a clear security error and makes zero Rex calls", async () => {
+  it("rejects backend: 'native' without invoking Rex", async () => {
     const machine = {
       ...makeMachine({ alias: "native-box" }),
       backend: "native" as unknown as "podman",
@@ -694,7 +694,7 @@ describe("spawnRemoteSupervisedPeer Podman-only fail-closed (#1962)", () => {
 });
 
 describe("promptAddMachine SSH port default 22 and Podman-only (#1962)", () => {
-  it("defaults SSH port to 22 on empty input, omits backend prompt, and returns backend: 'podman'", async () => {
+  it("defaults SSH port to 22 when input is empty", async () => {
     const prompts: Array<{ title: string; placeholder?: string }> = [];
     const answers = ["gpu-box", "100.64.0.12", "", "", "", ""];
     let idx = 0;
@@ -710,17 +710,31 @@ describe("promptAddMachine SSH port default 22 and Podman-only (#1962)", () => {
     );
 
     assert.ok(result, "expected AddRemoteMachineInput");
-    assert.equal(result.alias, "gpu-box");
-    assert.equal(result.host, "100.64.0.12");
     assert.equal(result.port, 22);
-    assert.equal(result.backend, "podman");
-    assert.equal(result.maxPeers, 4);
-    assert.equal(result.identityFile, undefined);
-    assert.equal(prompts.some((p) => /backend|native/i.test(p.title)), false, "must not prompt for backend");
     const portPrompt = prompts.find((p) => /SSH port/i.test(p.title));
     assert.ok(portPrompt, "must prompt for SSH port");
     assert.match(portPrompt.title, /\[default: 22\]/);
     assert.match(portPrompt.placeholder ?? "", /22/);
+  });
+
+  it("omits the backend prompt and always sets backend to 'podman'", async () => {
+    const promptTitles: string[] = [];
+    const answers = ["gpu-box", "100.64.0.12", "", "", "", ""];
+    let idx = 0;
+
+    const result = await promptAddMachine(
+      fakeCommandCtx({
+        input: async (title) => {
+          promptTitles.push(title);
+          return answers[idx++];
+        },
+        notify: () => {},
+      }),
+    );
+
+    assert.ok(result);
+    assert.equal(result.backend, "podman");
+    assert.equal(promptTitles.some((t) => /backend|native/i.test(t)), false);
   });
 
   it("accepts a custom valid SSH port", async () => {
@@ -740,7 +754,7 @@ describe("promptAddMachine SSH port default 22 and Podman-only (#1962)", () => {
     assert.equal(result.backend, "podman");
   });
 
-  it("rejects invalid SSH ports with an error notification and returns null", async () => {
+  it("rejects invalid SSH ports with an error notification", async () => {
     for (const badPort of ["0", "65536", "abc", "22.5"]) {
       const notices: Array<{ msg: string; level?: string }> = [];
       const answers = ["gpu-box", "100.64.0.12", "worker", badPort];

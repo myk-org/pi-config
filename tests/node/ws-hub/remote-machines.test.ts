@@ -13,6 +13,7 @@ import * as path from "node:path";
 import { WebSocket } from "ws";
 import {
   collectPlatformSafeConfigBundle,
+  findRemoteMachineForTeardown,
   mintRemoteMachineToken,
   normalizeRemoteMachineEntry,
   normalizeRemoteMachinesList,
@@ -2570,56 +2571,66 @@ describe("remote_machines_enabled master toggle", () => {
 });
 
 describe("remote-machines Podman-only fail-closed (#1962)", () => {
-  it("rejects backend !== 'podman' in normalizeRemoteMachineEntry and defaults omitted backend to 'podman'", () => {
-    const { tokenHash } = mintRemoteMachineToken();
-    const base = {
-      alias: "gpu-box",
-      host: "100.64.0.12",
-      port: 22,
-      user: "dev",
-      tokenHash,
-    };
+  const makeRawEntry = (overrides: Record<string, unknown> = {}) => ({
+    alias: "gpu-box",
+    host: "100.64.0.12",
+    port: 22,
+    user: "dev",
+    tokenHash: mintRemoteMachineToken().tokenHash,
+    ...overrides,
+  });
 
-    const nativeRes = normalizeRemoteMachineEntry({ ...base, backend: "native" });
-    assert.equal(nativeRes.ok, false);
-    if (!nativeRes.ok) {
-      assert.match(nativeRes.error, /unsandboxed remote backend "native" is disabled.*podman/i);
-    }
-
-    for (const invalidBackend of ["docker", "", null, 42]) {
-      const badRes = normalizeRemoteMachineEntry({ ...base, backend: invalidBackend });
-      assert.equal(badRes.ok, false);
-      if (!badRes.ok) {
-        assert.match(badRes.error, /unsandboxed remote backend .* is disabled.*podman/i);
-      }
-    }
-
-    const omittedRes = normalizeRemoteMachineEntry(base);
-    assert.equal(omittedRes.ok, true);
-    if (omittedRes.ok) {
-      assert.equal(omittedRes.value.backend, "podman");
-    }
-
-    const podmanRes = normalizeRemoteMachineEntry({ ...base, backend: "podman" });
-    assert.equal(podmanRes.ok, true);
-    if (podmanRes.ok) {
-      assert.equal(podmanRes.value.backend, "podman");
+  it("rejects backend: 'native' in normalizeRemoteMachineEntry", () => {
+    const res = normalizeRemoteMachineEntry(makeRawEntry({ backend: "native" }));
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.match(res.error, /unsandboxed remote backend "native" is disabled.*podman/i);
     }
   });
 
-  it("rejects legacy native entries in strict mode and drops them in lenient mode in normalizeRemoteMachinesList", () => {
-    const { tokenHash } = mintRemoteMachineToken();
-    const list = [
-      { alias: "podman-box", host: "100.64.0.12", port: 22, user: "dev", backend: "podman", tokenHash },
-      { alias: "native-box", host: "100.64.0.13", port: 22, user: "dev", backend: "native", tokenHash },
-    ];
+  it("rejects arbitrary non-podman backends in normalizeRemoteMachineEntry", () => {
+    for (const invalidBackend of ["docker", "", null, 42]) {
+      const res = normalizeRemoteMachineEntry(makeRawEntry({ backend: invalidBackend }));
+      assert.equal(res.ok, false);
+      if (!res.ok) {
+        assert.match(res.error, /unsandboxed remote backend .* is disabled.*podman/i);
+      }
+    }
+  });
 
+  it("defaults omitted backend to 'podman' in normalizeRemoteMachineEntry", () => {
+    const res = normalizeRemoteMachineEntry(makeRawEntry());
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.value.backend, "podman");
+    }
+  });
+
+  it("accepts explicit backend: 'podman' in normalizeRemoteMachineEntry", () => {
+    const res = normalizeRemoteMachineEntry(makeRawEntry({ backend: "podman" }));
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.value.backend, "podman");
+    }
+  });
+
+  it("rejects legacy native entries in strict mode in normalizeRemoteMachinesList", () => {
+    const list = [
+      makeRawEntry({ alias: "podman-box", backend: "podman" }),
+      makeRawEntry({ alias: "native-box", host: "100.64.0.13", backend: "native" }),
+    ];
     const strictRes = normalizeRemoteMachinesList(list, { mode: "strict" });
     assert.equal(strictRes.ok, false);
     if (!strictRes.ok) {
       assert.match(strictRes.error, /unsandboxed remote backend "native" is disabled.*podman/i);
     }
+  });
 
+  it("skips legacy native entries with a warning in lenient mode in normalizeRemoteMachinesList", () => {
+    const list = [
+      makeRawEntry({ alias: "podman-box", backend: "podman" }),
+      makeRawEntry({ alias: "native-box", host: "100.64.0.13", backend: "native" }),
+    ];
     const warnings: string[] = [];
     const lenientRes = normalizeRemoteMachinesList(list, {
       mode: "lenient",
@@ -2632,14 +2643,31 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
     assert.ok(warnings.some((w) => w.includes("remote_machine_entry_skipped")));
   });
 
-  it("rejects backend: 'native' fail-closed in machines.add and defaults omitted backend to 'podman'", async () => {
-    let machines: RemoteMachineRecord[] = [];
+  it("resolves legacy native entry coordinates via findRemoteMachineForTeardown", () => {
+    const raw = [
+      makeRawEntry({ alias: "legacy-native", host: "100.64.0.13", port: 2222, user: "ops", backend: "native" }),
+    ];
+    const target = findRemoteMachineForTeardown(raw, "legacy-native");
+    assert.deepEqual(target, {
+      alias: "legacy-native",
+      host: "100.64.0.13",
+      port: 2222,
+      user: "ops",
+    });
+  });
+
+  it("returns undefined from findRemoteMachineForTeardown for unsafe host coordinates", () => {
+    const raw = [makeRawEntry({ alias: "bad-host", host: "-oProxyCommand=evil", backend: "native" })];
+    assert.equal(findRemoteMachineForTeardown(raw, "bad-host"), undefined);
+  });
+
+  async function createTuiAdminServer(machinesRef: { list: RemoteMachineRecord[] }) {
     const server = await startServer({
       machinesOptions: {
         isEnabled: () => true,
-        loadMachines: () => machines,
+        loadMachines: () => machinesRef.list,
         saveMachines: (next) => {
-          machines = next;
+          machinesRef.list = next;
           return { ok: true };
         },
         provisionMachineFn: async () => ({
@@ -2671,6 +2699,12 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
       callPeerRpc: async () => { throw new Error("unused"); },
       forwardToPeer: async () => { throw new Error("unused"); },
     };
+    return { server, tuiCtx };
+  }
+
+  it("rejects backend: 'native' fail-closed in machines.add", async () => {
+    const state: { list: RemoteMachineRecord[] } = { list: [] };
+    const { server, tuiCtx } = await createTuiAdminServer(state);
 
     await assert.rejects(
       async () =>
@@ -2694,7 +2728,12 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
         err?.code === "invalid_request" &&
         /unsandboxed remote backend "native" is disabled.*podman/i.test(String(err?.message)),
     );
-    assert.equal(machines.length, 0);
+    assert.equal(state.list.length, 0);
+  });
+
+  it("defaults omitted backend to 'podman' in machines.add", async () => {
+    const state: { list: RemoteMachineRecord[] } = { list: [] };
+    const { server, tuiCtx } = await createTuiAdminServer(state);
 
     const added: any = await server.machinesHandler.onRpc!(tuiCtx, {
       type: "rpc.request",
@@ -2714,11 +2753,11 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
     assert.equal(added.ok, true);
     assert.equal(added.machine.backend, "podman");
     assert.equal(added.machine.port, 22);
-    assert.equal(machines.length, 1);
-    assert.equal(machines[0]?.backend, "podman");
+    assert.equal(state.list.length, 1);
+    assert.equal(state.list[0]?.backend, "podman");
   });
 
-  it("rejects legacy native records fail-closed in machines.probe, machines.attach, and machines.sync_image", async () => {
+  function makeLegacyNativeRpcFixture() {
     const legacyNative = {
       ...makeMachine({ alias: "legacy-native" }).machine,
       backend: "native" as unknown as "podman",
@@ -2741,26 +2780,119 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
       callPeerRpc: async () => { throw new Error("unused"); },
       forwardToPeer: async () => { throw new Error("unused"); },
     };
+    return { handler, ctx, wasProbeCalled: () => probeFnCalled };
+  }
 
-    for (const method of ["machines.probe", "machines.attach", "machines.sync_image"] as const) {
-      await assert.rejects(
-        async () =>
-          await handler.onRpc!(ctx, {
-            type: "rpc.request",
-            msgId: `req-${method}`,
-            domain: "machines",
-            method,
-            params: { alias: "legacy-native", containerName: "pi-peer-demo-w1" },
-          }),
-        (err: any) =>
-          err?.code === "invalid_request" &&
-          /unsandboxed remote backend "native" is disabled.*podman/i.test(String(err?.message)),
-      );
-    }
-    assert.equal(probeFnCalled, false);
+  it("rejects legacy native records fail-closed in machines.probe", async () => {
+    const { handler, ctx, wasProbeCalled } = makeLegacyNativeRpcFixture();
+    await assert.rejects(
+      async () =>
+        await handler.onRpc!(ctx, {
+          type: "rpc.request",
+          msgId: "req-probe",
+          domain: "machines",
+          method: "machines.probe",
+          params: { alias: "legacy-native" },
+        }),
+      (err: any) =>
+        err?.code === "invalid_request" &&
+        /unsandboxed remote backend "native" is disabled.*podman/i.test(String(err?.message)),
+    );
+    assert.equal(wasProbeCalled(), false);
   });
 
-  it("stamps authoritative remote:true and machine alias onto runtime SessionInfo and strips spoofed remote fields from local peers", async () => {
+  it("rejects legacy native records fail-closed in machines.attach", async () => {
+    const { handler, ctx } = makeLegacyNativeRpcFixture();
+    await assert.rejects(
+      async () =>
+        await handler.onRpc!(ctx, {
+          type: "rpc.request",
+          msgId: "req-attach",
+          domain: "machines",
+          method: "machines.attach",
+          params: { alias: "legacy-native", containerName: "pi-peer-demo-w1" },
+        }),
+      (err: any) =>
+        err?.code === "invalid_request" &&
+        /unsandboxed remote backend "native" is disabled.*podman/i.test(String(err?.message)),
+    );
+  });
+
+  it("rejects legacy native records fail-closed in machines.sync_image", async () => {
+    const { handler, ctx } = makeLegacyNativeRpcFixture();
+    await assert.rejects(
+      async () =>
+        await handler.onRpc!(ctx, {
+          type: "rpc.request",
+          msgId: "req-sync-image",
+          domain: "machines",
+          method: "machines.sync_image",
+          params: { alias: "legacy-native" },
+        }),
+      (err: any) =>
+        err?.code === "invalid_request" &&
+        /unsandboxed remote backend "native" is disabled.*podman/i.test(String(err?.message)),
+    );
+  });
+
+  async function registerRuntimePeerSession(
+    server: PiWsServerHandle,
+    ws: WebSocket,
+    peerSid: string,
+    runtimeSid: string,
+    extraRegister: Record<string, unknown> = {},
+  ) {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`timed out waiting for welcome (${peerSid})`)), 3_000);
+      const onMsg = (raw: WebSocket.RawData) => {
+        const msg = JSON.parse(String(raw));
+        if (msg.type === "welcome") {
+          clearTimeout(timer);
+          ws.off("message", onMsg);
+          resolve();
+        }
+      };
+      ws.on("message", onMsg);
+      ws.send(
+        JSON.stringify({
+          type: "hello",
+          role: "peer",
+          protocolVersion: 1,
+          sessionId: peerSid,
+          project: "demo",
+          cwd: "/workspace",
+        }),
+      );
+    });
+    ws.send(
+      JSON.stringify({
+        type: "event",
+        domain: "runtime",
+        event: "pi.frame",
+        sessionId: peerSid,
+        ts: new Date().toISOString(),
+        payload: {
+          type: "register",
+          sessionId: runtimeSid,
+          pid: 1234,
+          cwd: "/workspace",
+          branch: "main",
+          model: "claude-sonnet-4",
+          container: true,
+          containerName: "pi-peer-demo-worker",
+          ...extraRegister,
+        },
+      }),
+    );
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline) {
+      if (server.runtimeHandler.getPiClients().has(runtimeSid)) return;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    throw new Error(`timed out waiting for runtime session ${runtimeSid}`);
+  }
+
+  it("stamps authoritative remote:true and machine alias onto runtime SessionInfo", async () => {
     const rec = makeMachine({ alias: "gpu-box", host: "127.0.0.1", enabled: true });
     const server = await startServer({
       machinesOptions: {
@@ -2768,80 +2900,32 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
         loadMachines: () => [rec.machine],
       },
     });
-
     const remoteTok = server.tokenStore.mint({ role: "peer", remote: true, machine: rec.machine.alias });
     const remoteConn = await connectWsPeer(server.port, remoteTok.token);
     assert.equal(remoteConn.ok, true);
     if (!remoteConn.ok) return;
 
-    const sendFrameAndWaitRegistered = async (
-      ws: WebSocket,
-      peerSid: string,
-      runtimeSid: string,
-      extraRegister: Record<string, unknown> = {},
-    ) => {
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`timed out waiting for welcome (${peerSid})`)), 3_000);
-        const onMsg = (raw: WebSocket.RawData) => {
-          const msg = JSON.parse(String(raw));
-          if (msg.type === "welcome") {
-            clearTimeout(timer);
-            ws.off("message", onMsg);
-            resolve();
-          }
-        };
-        ws.on("message", onMsg);
-        ws.send(
-          JSON.stringify({
-            type: "hello",
-            role: "peer",
-            protocolVersion: 1,
-            sessionId: peerSid,
-            project: "demo",
-            cwd: "/workspace",
-          }),
-        );
-      });
-      ws.send(
-        JSON.stringify({
-          type: "event",
-          domain: "runtime",
-          event: "pi.frame",
-          sessionId: peerSid,
-          ts: new Date().toISOString(),
-          payload: {
-            type: "register",
-            sessionId: runtimeSid,
-            pid: 1234,
-            cwd: "/workspace",
-            branch: "main",
-            model: "claude-sonnet-4",
-            container: true,
-            containerName: "pi-peer-demo-worker",
-            ...extraRegister,
-          },
-        }),
-      );
-      const deadline = Date.now() + 3_000;
-      while (Date.now() < deadline) {
-        if (server.runtimeHandler.getPiClients().has(runtimeSid)) return;
-        await new Promise((r) => setTimeout(r, 20));
-      }
-      throw new Error(`timed out waiting for runtime session ${runtimeSid}`);
-    };
-
-    await sendFrameAndWaitRegistered(remoteConn.ws, "peer-remote-reg", "remote-rt-1");
+    await registerRuntimePeerSession(server, remoteConn.ws, "peer-remote-reg", "remote-rt-1");
     const remoteSession = server.runtimeHandler.getPiClients().get("remote-rt-1")?.session;
     assert.ok(remoteSession);
     assert.equal(remoteSession!.remote, true);
     assert.equal(remoteSession!.machine, "gpu-box");
+  });
 
-    // Local peer trying to spoof remote/machine must have those fields cleared
+  it("strips spoofed remote fields from local peer runtime SessionInfo", async () => {
+    const rec = makeMachine({ alias: "gpu-box", host: "127.0.0.1", enabled: true });
+    const server = await startServer({
+      machinesOptions: {
+        isEnabled: () => true,
+        loadMachines: () => [rec.machine],
+      },
+    });
     const localTok = server.tokenStore.mint({ role: "peer" });
     const localConn = await connectWsPeer(server.port, localTok.token);
     assert.equal(localConn.ok, true);
     if (!localConn.ok) return;
-    await sendFrameAndWaitRegistered(localConn.ws, "peer-local-spoof", "local-rt-1", {
+
+    await registerRuntimePeerSession(server, localConn.ws, "peer-local-spoof", "local-rt-1", {
       remote: true,
       machine: "gpu-box",
     });

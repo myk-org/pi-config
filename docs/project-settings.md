@@ -20,9 +20,11 @@ settings win per key (`Y > X > ... > env > global > default`): if folder `Y` ins
 `.pi/pi-config-settings.json`, `Y`'s keys win and unset keys fall back to `X`; if folder `Z`
 inside `X` has none, `X`'s settings apply. Out-of-tree linked git worktrees also append their main
 checkout root (and its bounded ancestors) after `cwd`'s directory chain when not already visited
-and within the same isolation boundary. The walk stops strictly before `$HOME` (global `~/.pi` is
-never treated as a project layer), any `.pi` directory component (isolating `.pi/tmp/` and
-`.pi/sandboxes/`), OS temp roots (`tmpdir()`, `/tmp`), `GIT_CEILING_DIRECTORIES`, and `/`.
+and within the same isolation boundary. The walk stops strictly before `$HOME` and the OS account
+home directory (`os.userInfo().homedir` / POSIX `pwd.getpwuid`, so overriding `HOME=/tmp/...`
+never leaks the real `~/.pi` as a project layer), any `.pi` directory component (isolating
+`.pi/tmp/` and `.pi/sandboxes/`), OS temp roots (`tmpdir()`, `/tmp`), `GIT_CEILING_DIRECTORIES`,
+and `/`.
 Ancestor reads never trigger legacy `.jsonc` migration (only `cwd` itself and its own repository root migrate). Because walk-up uses canonical realpaths,
 a symlink inside `X` pointing to an external path walks from the real target and never inherits
 `X`'s settings. Project-scope writes (`getSettingsPath`, `getFilePathForScope`, `updateSetting`,
@@ -76,8 +78,8 @@ apart. When adding a key, edit `settings-keys.json` first — never hardcode def
 ## CLI
 
 ```bash
-uv run myk-pi-tools settings get                   # all keys as JSON
-uv run myk-pi-tools settings get dco use_worktrees # specific keys
+uvx myk-pi-tools@latest settings get                   # all keys as JSON
+uvx myk-pi-tools@latest settings get dco use_worktrees # specific keys
 ```
 
 ## Agent Prompt Injection

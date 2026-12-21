@@ -42,6 +42,16 @@ export function formatUnsupportedRemoteBackendError(alias: string, backend: unkn
 
 export type RexMissingEnd = "none" | "local" | "remote" | "both";
 
+export type RexReleaseChannel = "stable" | "preview" | "snapshot";
+
+export interface RexUserAction {
+  title: string;
+  reason: string;
+  summary: string;
+  steps: string[];
+  command: string;
+}
+
 export interface RemoteMachineRexStatus {
   ok: boolean;
   target: string;
@@ -52,6 +62,52 @@ export interface RemoteMachineRexStatus {
   remoteVersion: string | null;
   apiRev: number | null;
   error: string | null;
+  versionMismatch?: boolean;
+  localNormalizedVersion?: string | null;
+  remoteNormalizedVersion?: string | null;
+  channel?: RexReleaseChannel;
+  userAction?: RexUserAction | null;
+}
+
+export type RexSyncStatus =
+  | "up_to_date"
+  | "synced"
+  | "restart_required"
+  | "user_action_required"
+  | "failed";
+
+export type RexSyncReason =
+  | "up_to_date"
+  | "synced"
+  | "active_peers"
+  | "manual_restart_required"
+  | "sudo_password_required"
+  | "unsupported_platform"
+  | "local_rex_missing"
+  | "remote_rex_unreachable"
+  | "upgrade_failed"
+  | "version_still_mismatched"
+  | "restart_failed";
+
+export type RexSyncInstallKind = "user_local" | "rpm" | "deb" | "system_unknown" | "unknown";
+
+export interface SyncRemoteRexResult {
+  ok: boolean;
+  alias: string;
+  target: string;
+  status: RexSyncStatus;
+  reason: RexSyncReason;
+  localVersion: string | null;
+  remoteVersionBefore: string | null;
+  remoteVersionAfter: string | null;
+  channel: RexReleaseChannel;
+  installKind?: RexSyncInstallKind;
+  restarted: boolean;
+  activePeers?: string[];
+  userAction?: RexUserAction | null;
+  error?: string | null;
+  rexStatus?: RemoteMachineRexStatus | null;
+  durationMs: number;
 }
 
 export interface RemoteMachineRecord {
@@ -67,6 +123,12 @@ export interface RemoteMachineRecord {
   verifySourceIp?: boolean;
   createdAt: string;
 }
+
+/** Validated Rex/SSH connection coordinates needed exclusively to stop an already-running remote peer. */
+export type RemoteMachineTeardownTarget = Pick<
+  RemoteMachineRecord,
+  "alias" | "host" | "port" | "user" | "identityFile"
+>;
 
 export interface RedactedRemoteMachineRecord {
   alias: string;
@@ -605,6 +667,51 @@ export function normalizeRemoteMachinesList(
     out.push(res.value);
   }
   return { ok: true, value: out };
+}
+
+/**
+ * Teardown-only lookup for `coms_peer_kill` that resolves strictly validated SSH/Rex
+ * connection coordinates from raw global `remote_machines` entries — including legacy
+ * `backend: "native"` records that are rejected from active use — so already-running
+ * pre-upgrade peers can still be stopped via Rex.
+ * NEVER use this helper for spawn, probe, attach, or authentication.
+ */
+export function findRemoteMachineForTeardown(
+  rawMachines: unknown,
+  alias: string,
+): RemoteMachineTeardownTarget | undefined {
+  if (!Array.isArray(rawMachines)) return undefined;
+  const targetAlias = validateRemoteMachineAlias(alias);
+  if (!targetAlias.ok) return undefined;
+  for (const item of rawMachines) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const entryAlias = validateRemoteMachineAlias(obj.alias);
+    if (!entryAlias.ok || entryAlias.value !== targetAlias.value) continue;
+    if (typeof obj.host !== "string" || CONTROL_CHAR_RE.test(obj.host)) return undefined;
+    const host = obj.host.trim();
+    if (!host || host.startsWith("-") || !SAFE_HOST_RE.test(host)) return undefined;
+    const rawPort = obj.port === undefined ? DEFAULT_SSH_PORT : obj.port;
+    if (typeof rawPort !== "number" || !Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535) return undefined;
+    if (typeof obj.user !== "string" || CONTROL_CHAR_RE.test(obj.user)) return undefined;
+    const user = obj.user.trim();
+    if (!user || user.startsWith("-") || !SAFE_USER_RE.test(user)) return undefined;
+    let identityFile: string | undefined;
+    if (obj.identityFile !== undefined && obj.identityFile !== null && obj.identityFile !== "") {
+      if (typeof obj.identityFile !== "string" || CONTROL_CHAR_RE.test(obj.identityFile)) return undefined;
+      const trimmedId = obj.identityFile.trim();
+      if (trimmedId.startsWith("-")) return undefined;
+      if (trimmedId) identityFile = trimmedId;
+    }
+    return {
+      alias: entryAlias.value,
+      host,
+      port: rawPort,
+      user,
+      ...(identityFile ? { identityFile } : {}),
+    };
+  }
+  return undefined;
 }
 
 /**

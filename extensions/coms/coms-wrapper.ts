@@ -57,11 +57,12 @@ import { existsSync, promises as fsPromises } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { REMOTE_MACHINES_DISABLED_HINT, clearSettingsCache, ensurePiWsHubToken, getSetting, isRemoteMachinesEnabled, resolveEffectiveOutsideCwdAccess } from "../orchestrator/project-settings.js";
+import { REMOTE_MACHINES_DISABLED_HINT, clearSettingsCache, ensurePiWsHubToken, getCachedSettingsLayers, getSetting, isRemoteMachinesEnabled, resolveEffectiveOutsideCwdAccess } from "../orchestrator/project-settings.js";
 import { authorizeInteractiveTuiSettingsMutation, buildSettingsRpcSessionBinding, mintSettingsRpcAuth, mutateSetting } from "../orchestrator/settings-authority.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
 import {
     buildRemoteMachineImageStatusView,
+    findRemoteMachineForTeardown,
     mintRemoteMachineToken,
     normalizeRemoteMachineEntry,
     normalizeRemoteMachinesList,
@@ -72,12 +73,16 @@ import {
     type ProvisionRemoteHubConfigResult,
     type RemoteMachineProbeResult,
     type RemoteMachineRecord,
+    type RemoteMachineTeardownTarget,
     type SyncRemotePodmanImageResult,
+    type SyncRemoteRexResult,
 } from "../shared/remote-machines.js";
 import {
+    DEFAULT_REX_SYNC_RPC_TIMEOUT_MS,
     probeRemoteMachineViaRex,
     provisionRemoteHubConfigViaRex,
     syncRemotePodmanImageViaRex,
+    syncRemoteRexViaRex,
 } from "../shared/rex-remote.js";
 import {
     buildPeerContainerName,
@@ -232,7 +237,7 @@ export async function inspectRexPeersForMachine(
 
 export interface RunRemotePeerKillDeps {
     entry: KillPlanEntry;
-    machineRec: RemoteMachineRecord | undefined;
+    machineRec: RemoteMachineTeardownTarget | undefined;
     liveRow?: Pick<RegistryRow, "comsSessionId"> | null;
     activeHub?: {
         isConnected: () => boolean;
@@ -2751,6 +2756,75 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 if (!res.ok) return { ok: false, error: res.error };
                 return { ok: true, alias, remoteSettingsPath: res.remoteSettingsPath, hubWsUrl: res.hubWsUrl };
             },
+            syncRex: async (alias: string, opts?: { forceRestart?: boolean }): Promise<SyncRemoteRexResult> => {
+                const startedAt = Date.now();
+                const hub = getHub();
+                if (hub) {
+                    try {
+                        return await hub.rpc<SyncRemoteRexResult>(
+                            "machines",
+                            "sync_rex",
+                            { alias, ...(opts?.forceRestart ? { forceRestart: true } : {}) },
+                            { timeoutMs: DEFAULT_REX_SYNC_RPC_TIMEOUT_MS },
+                        );
+                    } catch (err) {
+                        const msg = err instanceof Error ? err.message : String(err);
+                        return {
+                            ok: false,
+                            alias,
+                            target: alias,
+                            status: "failed",
+                            reason: "upgrade_failed",
+                            localVersion: null,
+                            remoteVersionBefore: null,
+                            remoteVersionAfter: null,
+                            channel: "stable",
+                            restarted: false,
+                            userAction: null,
+                            error: msg,
+                            durationMs: Date.now() - startedAt,
+                        };
+                    }
+                }
+                clearSettingsCache();
+                const machine = readConfiguredRemoteMachines(cwd).find((m) => m.alias === alias);
+                if (!machine) {
+                    return {
+                        ok: false,
+                        alias,
+                        target: alias,
+                        status: "failed",
+                        reason: "remote_rex_unreachable",
+                        localVersion: null,
+                        remoteVersionBefore: null,
+                        remoteVersionAfter: null,
+                        channel: "stable",
+                        restarted: false,
+                        userAction: null,
+                        error: `Remote machine "${alias}" not found`,
+                        durationMs: Date.now() - startedAt,
+                    };
+                }
+                const supervisedKeys = supervisedPeerKeys(cachedSupervisionRecords);
+                const liveRows = (await fetchHubRows("*")) ?? cachedHubRows;
+                const activePeerNames = Array.from(
+                    new Set(
+                        liveRows
+                            .filter(
+                                (r) =>
+                                    r.remote === true &&
+                                    r.machine === alias &&
+                                    supervisedKeys.has(`${r.project}::${r.name}`),
+                            )
+                            .map((r) => r.name),
+                    ),
+                );
+                return await syncRemoteRexViaRex(
+                    machine,
+                    { forceRestart: opts?.forceRestart === true, activePeerNames },
+                    { logger: log },
+                );
+            },
             syncMachineImage: async (alias: string): Promise<SyncRemotePodmanImageResult> => {
                 const startedAt = Date.now();
                 const hub = getHub();
@@ -3821,7 +3895,9 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         const killed: string[] = [];
         const killedEntries: KillPlanEntry[] = [];
         const remoteKillPromises: Promise<void>[] = [];
-        const configuredMachines = getSetting(liveCtx?.cwd || process.cwd(), "remote_machines");
+        const killCwd = liveCtx?.cwd || process.cwd();
+        const configuredMachines = getSetting(killCwd, "remote_machines");
+        const rawGlobalMachines = getCachedSettingsLayers(killCwd).global.remote_machines;
         const hubConn = resolveWsHubConnection({
             wsHubUrl: options.wsHubUrl,
             wsHubToken: options.wsHubToken,
@@ -3831,9 +3907,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             if (entry.remote === true && entry.machine) {
                 const liveRow = rows.find((r) => r.name === entry.name && r.project === entry.project);
                 if (liveRow) persistPeerSessionForRevive(liveRow);
-                const machineRec = Array.isArray(configuredMachines)
-                    ? configuredMachines.find((m) => m.alias === entry.machine)
-                    : undefined;
+                const machineRec: RemoteMachineTeardownTarget | undefined =
+                    (Array.isArray(configuredMachines)
+                        ? configuredMachines.find((m) => m.alias === entry.machine)
+                        : undefined) ?? findRemoteMachineForTeardown(rawGlobalMachines, entry.machine);
                 const activeHub = runtime.getWsHubClient();
                 const remoteWork = runRemotePeerKill({
                     entry,

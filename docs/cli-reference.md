@@ -1,6 +1,6 @@
 # myk_pi_tools CLI Reference
 
-`myk-pi-tools` is installed with `uv tool install --python 3.14 --upgrade myk-pi-tools`. It exposes seven command groups: `coderabbit`, `db`, `memory`, `pr`, `release`, `reviews`, and `settings`. This page documents `db`, `reviews`, and `memory`; the rest are covered on their own pages.
+`myk-pi-tools` is invoked on demand via `uvx myk-pi-tools@latest` (requires `uv`; no global installation needed). It exposes seven command groups: `coderabbit`, `db`, `memory`, `pr`, `release`, `reviews`, and `settings`. This page documents `db`, `reviews`, and `memory`; the rest are covered on their own pages.
 
 - `coderabbit`, `pr`, `reviews` — PR review automation. See [Automating Code Reviews](automating-code-reviews.html).
 - `memory` — project memory topic files. See [Curating Project Memory](curating-project-memory.html).
@@ -22,10 +22,10 @@ Aggregates review comment counts from the reviews database.
 
 ```bash
 # Default grouping (by source)
-myk-pi-tools db stats
+uvx myk-pi-tools@latest db stats
 
 # Group by reviewer and print JSON
-myk-pi-tools db stats --by-reviewer --json
+uvx myk-pi-tools@latest db stats --by-reviewer --json
 ```
 
 **Return value / effect**
@@ -47,7 +47,7 @@ Finds recurring dismissed comment patterns grouped by file path and body similar
 
 ```bash
 # Show recurring dismissed patterns with at least 3 occurrences
-myk-pi-tools db patterns --min 3
+uvx myk-pi-tools@latest db patterns --min 3
 ```
 
 **Return value / effect**
@@ -67,7 +67,7 @@ Returns stored dismissed comments for a repository.
 | `--db-path` | String | auto-detected | Path to the SQLite database file. |
 
 ```bash
-myk-pi-tools db dismissed --owner myk-org --repo pi-config --json
+uvx myk-pi-tools@latest db dismissed --owner myk-org --repo pi-config --json
 ```
 
 **Return value / effect**
@@ -90,10 +90,10 @@ Runs a read-only SQL query against the reviews database.
 
 ```bash
 # Count comments by status
-myk-pi-tools db query "SELECT status, COUNT(*) AS cnt FROM comments GROUP BY status"
+uvx myk-pi-tools@latest db query "SELECT status, COUNT(*) AS cnt FROM comments GROUP BY status"
 
 # JSON output
-myk-pi-tools db query "SELECT path, line, status FROM comments LIMIT 5" --json
+uvx myk-pi-tools@latest db query "SELECT path, line, status FROM comments LIMIT 5" --json
 ```
 
 **Return value / effect**
@@ -116,7 +116,7 @@ Reads a candidate comment from stdin and finds a previously dismissed comment wi
 
 ```bash
 echo '{"path":"src/main.py","body":"Add error handling for edge cases"}' | \
-  myk-pi-tools db find-similar --owner myk-org --repo pi-config --json
+  uvx myk-pi-tools@latest db find-similar --owner myk-org --repo pi-config --json
 ```
 
 **Return value / effect**
@@ -139,7 +139,7 @@ Fetches review threads for the current PR and writes a normalized review JSON fi
 | `--output-dir` | String | `(required)` | Directory for the output JSON file. |
 
 ```bash
-myk-pi-tools reviews fetch --output-dir .pi/tmp/
+uvx myk-pi-tools@latest reviews fetch --output-dir .pi/tmp/
 ```
 
 **Return value / effect**
@@ -159,7 +159,7 @@ Applies reply/status updates to a fetched reviews JSON, then posts and stores it
 | `--set` | Choice | `addressed` | Target status for matched findings: `addressed`, `skipped`, `not_addressed`, or `failed`. |
 
 ```bash
-myk-pi-tools reviews address --replies .pi/tmp/replies.txt
+uvx myk-pi-tools@latest reviews address --replies .pi/tmp/replies.txt
 ```
 
 **Return value / effect**
@@ -181,13 +181,13 @@ Polls for new review activity until actionable feedback or approval is detected.
 
 ```bash
 # Poll CodeRabbit
-myk-pi-tools reviews poll --output-dir .pi/tmp/
+uvx myk-pi-tools@latest reviews poll --output-dir .pi/tmp/
 
 # Poll CodeRabbit and exit immediately if rate-limited
-myk-pi-tools reviews poll --source coderabbit --exit-on-rate-limit --output-dir .pi/tmp/
+uvx myk-pi-tools@latest reviews poll --source coderabbit --exit-on-rate-limit --output-dir .pi/tmp/
 
 # Poll Qodo
-myk-pi-tools reviews poll --source qodo --output-dir .pi/tmp/
+uvx myk-pi-tools@latest reviews poll --source qodo --output-dir .pi/tmp/
 ```
 
 **Return value / effect**
@@ -210,7 +210,7 @@ Posts replies and resolves review threads from a processed reviews JSON file.
 | `json_path` | String | `(required)` | Path to the processed review JSON file. |
 
 ```bash
-myk-pi-tools reviews post .pi/tmp/pr-42-reviews.json
+uvx myk-pi-tools@latest reviews post .pi/tmp/pr-42-reviews.json
 ```
 
 **Return value / effect**
@@ -232,7 +232,7 @@ Fetches the authenticated user’s pending PR review and writes a pending-review
 | `--output-dir` | String | `(required)` | Directory for the output JSON file. |
 
 ```bash
-myk-pi-tools reviews pending-fetch "https://github.com/owner/repo/pull/123" --output-dir .pi/tmp/
+uvx myk-pi-tools@latest reviews pending-fetch "https://github.com/owner/repo/pull/123" --output-dir .pi/tmp/
 ```
 
 **Return value / effect**
@@ -251,7 +251,7 @@ Updates accepted pending-review comment bodies, and optionally submits the revie
 | `--submit` | Flag | `False` | Submit the review after updating comments. Submission only occurs if the JSON metadata also includes a valid `submit_action`. |
 
 ```bash
-myk-pi-tools reviews pending-update .pi/tmp/pr-owner-repo-123-pending-review.json --submit
+uvx myk-pi-tools@latest reviews pending-update .pi/tmp/pr-owner-repo-123-pending-review.json --submit
 ```
 
 **Return value / effect**
@@ -271,9 +271,9 @@ Shows stored review status for a PR and generates an HTML report.
 | `--output-dir` | String | `(required)` | Directory for the generated HTML report. |
 
 ```bash
-myk-pi-tools reviews status --output-dir .pi/reports/
+uvx myk-pi-tools@latest reviews status --output-dir .pi/reports/
 
-myk-pi-tools reviews status --pr 42 --output-dir .pi/reports/
+uvx myk-pi-tools@latest reviews status --pr 42 --output-dir .pi/reports/
 ```
 
 **Return value / effect**
@@ -294,10 +294,10 @@ Posts a `/qodo` comment on a PR and waits for a matching reply.
 
 ```bash
 # Auto-detect the current PR
-myk-pi-tools reviews ask-qodo "What edge cases are missing?"
+uvx myk-pi-tools@latest reviews ask-qodo "What edge cases are missing?"
 
 # Target a specific PR
-myk-pi-tools reviews ask-qodo --pr myk-org/pi-config 42 "What edge cases are missing?"
+uvx myk-pi-tools@latest reviews ask-qodo --pr myk-org/pi-config 42 "What edge cases are missing?"
 ```
 
 **Return value / effect**
@@ -315,7 +315,7 @@ Stores a completed review JSON payload in the local SQLite database.
 | `json_path` | String | `(required)` | Path to the completed review JSON file. |
 
 ```bash
-myk-pi-tools reviews store .pi/tmp/pr-42-reviews.json
+uvx myk-pi-tools@latest reviews store .pi/tmp/pr-42-reviews.json
 ```
 
 **Return value / effect**
@@ -335,7 +335,7 @@ This option applies to every `memory` subcommand.
 | `--file-path` | String | auto-detected | Path to the memory topics directory. If omitted, uses `<git-root>/.pi/memory/topics/`. |
 
 ```bash
-myk-pi-tools memory --file-path /tmp/topics show
+uvx myk-pi-tools@latest memory --file-path /tmp/topics show
 ```
 
 **Return value / effect**
@@ -354,10 +354,10 @@ Adds a memory entry to a topic file.
 
 ```bash
 # Learned memory
-myk-pi-tools memory add -c lesson -s "Cache mounts need uid"
+uvx myk-pi-tools@latest memory add -c lesson -s "Cache mounts need uid"
 
 # Pinned memory
-myk-pi-tools memory add -c preference -s "Always use uv run" --pinned
+uvx myk-pi-tools@latest memory add -c preference -s "Always use uv run" --pinned
 ```
 
 **Return value / effect**
@@ -381,7 +381,7 @@ Prints all topic files as merged markdown.
 | `--file-path` | String | auto-detected | Global `memory` option. |
 
 ```bash
-myk-pi-tools memory show
+uvx myk-pi-tools@latest memory show
 ```
 
 **Return value / effect**
@@ -398,7 +398,7 @@ Migrates legacy SQLite memory data into topic files.
 | `--file-path` | String | auto-detected | Global `memory` option. |
 
 ```bash
-myk-pi-tools memory migrate
+uvx myk-pi-tools@latest memory migrate
 ```
 
 **Return value / effect**
@@ -419,7 +419,7 @@ Removes a matching memory entry.
 | `--file-path` | String | auto-detected | Global `memory` option. |
 
 ```bash
-myk-pi-tools memory forget -c mistake -s "Used sleep for polling"
+uvx myk-pi-tools@latest memory forget -c mistake -s "Used sleep for polling"
 ```
 
 **Return value / effect**
@@ -437,7 +437,7 @@ Prints the active memory topics directory.
 | `--file-path` | String | auto-detected | Global `memory` option. |
 
 ```bash
-myk-pi-tools memory path
+uvx myk-pi-tools@latest memory path
 ```
 
 **Return value / effect**
@@ -453,7 +453,7 @@ Prints the memory enforcement-honesty inventory.
 | `--file-path` | String | auto-detected | Global `memory` option. |
 
 ```bash
-myk-pi-tools memory status
+uvx myk-pi-tools@latest memory status
 ```
 
 **Return value / effect**

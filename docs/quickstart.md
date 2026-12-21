@@ -40,10 +40,9 @@ Install the pi package (no git clone needed):
 
 ```bash
 pi install npm:pi-orchestrator-config
-uv tool install --python 3.14 --upgrade myk-pi-tools
 ```
 
-To get everything at once — the pi package, `myk-pi-tools`, `prek`, `agent-browser`, `trail` (`@trailhq/trail-code`), agent-browser Chromium, the git-excludes setup, and optional workflow CLI tools (`qodo`, `rtk` with SHA-256 verification and `RTK_TELEMETRY_DISABLED=1`, and `gh`) — run the interactive installer instead (users who want LSP diagnostics can install community Pi packages such as `pi-lens` from [pi.dev/packages](https://pi.dev/packages) via `pi install`):
+To get everything at once — the pi package, `prek`, `agent-browser`, `trail` (`@trailhq/trail-code`), agent-browser Chromium, the git-excludes setup, and optional workflow CLI tools (`qodo`, `rtk` with SHA-256 verification and `RTK_TELEMETRY_DISABLED=1`, and `gh`) — run the interactive installer instead (users who want LSP diagnostics can install community Pi packages such as `pi-lens` from [pi.dev/packages](https://pi.dev/packages) via `pi install`):
 
 ```bash
 uv run https://raw.githubusercontent.com/myk-org/pi-config/main/scripts/install.py
@@ -55,7 +54,7 @@ Follow the prompts to select packages. To skip prompts and install everything av
 uv run scripts/install.py --all   # from a pi-config checkout
 ```
 
-> **Note:** The installer exits if `pi` is missing. Install `@earendil-works/pi-coding-agent` globally first. Only `myk-pi-tools` and `prek` require `uv`; the other steps require Node.js.
+> **Note:** The installer exits if `pi` is missing. Install `@earendil-works/pi-coding-agent` globally first. Only `prek` requires `uv` during installation; `myk-pi-tools` runs on demand via `uvx myk-pi-tools@latest`, and the other steps require Node.js.
 
 When it finishes, start a session:
 

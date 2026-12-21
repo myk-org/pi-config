@@ -30,6 +30,7 @@ import {
   type ConfigBundleManifest,
   type RemoteMachineProbeResult,
   type RemoteMachineRecord,
+  type RemoteMachineTeardownTarget,
   type SyncRemotePodmanImageResult,
 } from "../shared/remote-machines.js";
 import {
@@ -2963,7 +2964,7 @@ export async function spawnRemoteSupervisedPeer(args: SpawnRemotePeerArgs): Prom
  */
 export async function killRemoteSupervisedPeer(
   entry: KillPlanEntry,
-  machine: RemoteMachineRecord | undefined,
+  machine: RemoteMachineTeardownTarget | undefined,
   opts: {
     localHubHttpBaseUrl?: string | null;
     rexDeps?: RexDeps;
