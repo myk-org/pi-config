@@ -634,7 +634,9 @@ describe("remote_machines settings TUI submenu (#1895)", () => {
 
     let closed = false;
     const comp = rmItem.submenu!("(none)", () => { closed = true; });
-    assert.match(comp.render(80).join("\n"), /\/coms-machines/);
+    const rendered = comp.render(80).join("\n");
+    assert.match(rendered, /\/coms-machines/);
+    assert.match(rendered, /\bedit\b/i);
     comp.handleInput?.("\x1b");
     assert.equal(closed, true);
   });

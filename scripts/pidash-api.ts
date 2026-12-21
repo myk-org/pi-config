@@ -735,9 +735,11 @@ export function collectDiscord(
 
 // ── Domain collectors ───────────────────────────────────────────────
 
-function loadNormalizedRemoteMachines(cwd: string): RemoteMachineRecord[] {
+function loadNormalizedRemoteMachines(cwd: string, preloadedGlobal?: Record<string, unknown>): RemoteMachineRecord[] {
   try {
-    const raw = getSetting(cwd, "remote_machines");
+    const raw = preloadedGlobal
+      ? preloadedGlobal.remote_machines
+      : getCachedSettingsLayers(cwd, { verifyFresh: true }).global.remote_machines;
     const normalized = normalizeRemoteMachinesList(raw, { mode: "lenient" });
     return normalized.ok ? normalized.value : [];
   } catch {
@@ -787,9 +789,12 @@ export function collectMachines(
   inRex?: boolean;
   localRex?: { ok: boolean; version: string | null } | null;
 } {
+  // Stat-verify global settings once per request so cross-process `pi-ws-server` edits
+  // are visible with 0ms staleness without clearing unrelated project-trust caches.
+  const freshGlobal = getCachedSettingsLayers(cwd, { verifyFresh: true }).global as Record<string, unknown>;
   const enabled = isRemoteMachinesEnabled(cwd);
   const now = (deps.now ?? Date.now)();
-  const configured = loadNormalizedRemoteMachines(cwd);
+  const configured = loadNormalizedRemoteMachines(cwd, freshGlobal);
   const supervisionRecords = deps.getSupervisionRecords ? deps.getSupervisionRecords() : [];
   // Resolve live interactive session REX_BLOCK (never read the detached daemon's stale process.env.REX_BLOCK).
   const activeLocalRexBlock = (() => {

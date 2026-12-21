@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, ChevronDown, ChevronRight, Download, RefreshCw, Server, Terminal } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, Download, Pencil, RefreshCw, Server, Terminal } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type {
   PeerPoolCapacitySummary,
@@ -18,6 +18,18 @@ interface Props {
   activeRexBlock?: string | null;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
+  focusSignal?: number;
+}
+
+interface EditMachineDraft {
+  alias: string;
+  host: string;
+  port: string;
+  user: string;
+  maxPeers: string;
+  identityFile: string;
+  clearIdentityFile: boolean;
+  enabled: boolean;
 }
 
 interface PeerLogState {
@@ -96,13 +108,15 @@ function imageStateBadgeClass(state: string): string {
  * Collapsible-by-default Remote Machines inventory backed by `GET /api/machines` and
  * `pi-ws-server` Rex-only `machines.*` RPCs (#1895, #1928, #1930).
  */
-export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open: controlledOpen, onOpenChange }: Props) {
+export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open: controlledOpen, onOpenChange, focusSignal }: Props) {
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
   const open = controlledOpen ?? uncontrolledOpen;
   const setOpen = (next: boolean) => {
     if (onOpenChange) onOpenChange(next);
     else setUncontrolledOpen(next);
   };
+  const sectionRef = useRef<HTMLDivElement | null>(null);
+  const toggleBtnRef = useRef<HTMLButtonElement | null>(null);
   const [enabled, setEnabled] = useState(true);
   const [inRex, setInRex] = useState(false);
   const [machines, setMachines] = useState<RemoteMachineSummary[]>([]);
@@ -113,6 +127,11 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
   const [loading, setLoading] = useState(false);
   const [syncingAlias, setSyncingAlias] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const [editingAlias, setEditingAlias] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState<EditMachineDraft | null>(null);
+  const [editSaving, setEditSaving] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
 
   const [rexStatusByAlias, setRexStatusByAlias] = useState<Record<string, RemoteMachineRexStatusSummary>>({});
   const [rexSyncResultByAlias, setRexSyncResultByAlias] = useState<Record<string, RemoteMachineRexSyncResult>>({});
@@ -125,17 +144,25 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
   const [openPeerLogsKey, setOpenPeerLogsKey] = useState<string | null>(null);
   const [peerLogsByKey, setPeerLogsByKey] = useState<Record<string, PeerLogState>>({});
   const pendingReqsRef = useRef<Map<string, (res: any) => void>>(new Map());
+  const loadSeqRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
 
   const loadMachines = useCallback(async () => {
+    loadAbortRef.current?.abort();
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    loadAbortRef.current = controller;
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch("/api/machines");
+      const res = await fetch("/api/machines", controller ? { signal: controller.signal } : undefined);
+      if (seq !== loadSeqRef.current) return;
       if (!res.ok) {
         setError(`HTTP ${res.status}`);
         return;
       }
       const data = await res.json();
+      if (seq !== loadSeqRef.current) return;
       setEnabled(typeof data?.enabled === "boolean" ? data.enabled : true);
       setInRex(data?.inRex === true);
       const list = Array.isArray(data?.machines) ? (data.machines as RemoteMachineSummary[]) : [];
@@ -167,10 +194,13 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
       );
       setHubToken(typeof data?.hubToken === "string" && data.hubToken.trim() ? data.hubToken.trim() : null);
       setHubWsUrl(typeof data?.hubWsUrl === "string" && data.hubWsUrl.trim() ? data.hubWsUrl.trim() : null);
-    } catch {
+    } catch (err: any) {
+      if (seq !== loadSeqRef.current || err?.name === "AbortError") return;
       setError("Failed to load machines");
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -204,8 +234,39 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
   }, [loadMachines]);
 
   useEffect(() => {
+    if (!focusSignal) return;
+    if (typeof sectionRef.current?.scrollIntoView === "function") {
+      sectionRef.current.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+    toggleBtnRef.current?.focus();
+  }, [focusSignal]);
+
+  useEffect(() => {
     if (!onMessage) return;
     return onMessage((ev: any) => {
+      if (ev?.type === "machines-changed") {
+        const pc = ev.poolCapacity;
+        if (
+          pc?.local &&
+          typeof pc.local.active === "number" &&
+          typeof pc.local.max === "number" &&
+          pc?.remote &&
+          typeof pc.remote.active === "number" &&
+          typeof pc.remote.max === "number" &&
+          pc?.total &&
+          typeof pc.total.active === "number" &&
+          typeof pc.total.max === "number"
+        ) {
+          setPoolCapacity({
+            local: { active: pc.local.active, max: pc.local.max },
+            remote: { active: pc.remote.active, max: pc.remote.max },
+            total: { active: pc.total.active, max: pc.total.max },
+            placementPreference: pc.placementPreference === "remote" ? "remote" : "local",
+          });
+        }
+        void loadMachines();
+        return;
+      }
       if (ev?.type === "machines-rex-updated" && typeof ev.alias === "string") {
         if (ev.rexStatus && typeof ev.rexStatus === "object") {
           setRexStatusByAlias((prev) => ({
@@ -231,7 +292,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
         resolver(ev);
       }
     });
-  }, [onMessage]);
+  }, [onMessage, loadMachines]);
 
   const callMachineAction = useCallback(
     (
@@ -395,15 +456,130 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
     }
   };
 
+  const startEditMachine = (m: RemoteMachineSummary) => {
+    setEditingAlias(m.alias);
+    setEditError(null);
+    setEditDraft({
+      alias: m.alias,
+      host: m.host,
+      port: String(m.port),
+      user: m.user,
+      maxPeers: String(m.maxPeers),
+      identityFile: m.identityFile ?? "",
+      clearIdentityFile: false,
+      enabled: m.enabled,
+    });
+  };
+
+  const cancelEditMachine = () => {
+    setEditingAlias(null);
+    setEditDraft(null);
+    setEditError(null);
+  };
+
+  const submitEditMachine = async (m: RemoteMachineSummary) => {
+    if (!editDraft) return;
+    const nextAlias = editDraft.alias.trim();
+    const host = editDraft.host.trim();
+    const user = editDraft.user.trim();
+    const parsedPort = Number(editDraft.port.trim());
+    const parsedMaxPeers = Number(editDraft.maxPeers.trim());
+    if (!nextAlias) {
+      setEditError("Alias is required.");
+      return;
+    }
+    if (!host) {
+      setEditError("Host is required.");
+      return;
+    }
+    if (!user) {
+      setEditError("SSH user is required.");
+      return;
+    }
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      setEditError("Port must be an integer between 1 and 65535.");
+      return;
+    }
+    if (!Number.isInteger(parsedMaxPeers) || parsedMaxPeers < 1 || parsedMaxPeers > 128) {
+      setEditError("Max peers must be an integer between 1 and 128.");
+      return;
+    }
+
+    const trimmedIdentity = editDraft.identityFile.trim();
+    const originalIdentity = m.identityFile ?? "";
+    const identityUpdate = editDraft.clearIdentityFile
+      ? { identityFile: "" }
+      : trimmedIdentity !== originalIdentity
+        ? { identityFile: trimmedIdentity }
+        : {};
+    const params: Record<string, unknown> = {
+      alias: m.alias,
+      ...(nextAlias !== m.alias ? { nextAlias } : {}),
+      host,
+      port: parsedPort,
+      user,
+      maxPeers: parsedMaxPeers,
+      enabled: editDraft.enabled,
+      ...identityUpdate,
+    };
+
+    setEditSaving(true);
+    setEditError(null);
+    try {
+      const res = await callMachineAction("machines_update", params);
+      if (!res.ok) {
+        const msg = res.error || `Failed to update ${m.alias}`;
+        setEditError(msg);
+        notify(msg, "error");
+        return;
+      }
+      const updated = res.data?.machine as RemoteMachineSummary | undefined;
+      const pc = res.data?.poolCapacity;
+      if (
+        pc?.local &&
+        typeof pc.local.active === "number" &&
+        typeof pc.local.max === "number" &&
+        pc?.remote &&
+        typeof pc.remote.active === "number" &&
+        typeof pc.remote.max === "number" &&
+        pc?.total &&
+        typeof pc.total.active === "number" &&
+        typeof pc.total.max === "number"
+      ) {
+        setPoolCapacity({
+          local: { active: pc.local.active, max: pc.local.max },
+          remote: { active: pc.remote.active, max: pc.remote.max },
+          total: { active: pc.total.active, max: pc.total.max },
+          placementPreference: pc.placementPreference === "remote" ? "remote" : "local",
+        });
+      }
+      cancelEditMachine();
+      const targetName = updated?.alias ?? nextAlias;
+      const syncInfo = res.data?.sync;
+      if (syncInfo?.attempted && syncInfo.ok) {
+        notify(`Updated ${targetName} and synced remote config via Rex`);
+      } else if (syncInfo?.attempted && !syncInfo.ok) {
+        notify(`Updated ${targetName}, but Rex config re-sync failed: ${syncInfo.error || "unknown error"}`, "warning");
+      } else {
+        notify(`Updated ${targetName}`);
+      }
+      void loadMachines();
+    } finally {
+      setEditSaving(false);
+    }
+  };
+
   const totalActivePeers = machines.reduce((sum, m) => sum + (m.activePeers || 0), 0);
 
   return (
     <div
+      ref={sectionRef}
       data-testid="remote-machines-section"
       className="border-t border-border bg-card/40 shrink-0 min-w-0"
     >
       <div className="px-2.5 py-1.5 flex items-center gap-1.5 min-w-0">
         <button
+          ref={toggleBtnRef}
           type="button"
           data-testid="remote-machines-toggle"
           aria-expanded={open}
@@ -685,6 +861,19 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                 )}
 
                 <div className="flex items-center justify-end gap-1 flex-wrap min-w-0">
+                  {enabled && sendRaw && (
+                    <button
+                      type="button"
+                      data-testid={`remote-machine-edit-btn-${m.alias}`}
+                      disabled={editSaving}
+                      onClick={() => (editingAlias === m.alias ? cancelEditMachine() : startEditMachine(m))}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-border bg-background hover:bg-muted text-[9.5px] text-foreground disabled:opacity-50"
+                      title={`Edit remote machine ${m.alias}`}
+                    >
+                      <Pencil className="h-2.5 w-2.5" />
+                      <span>{editingAlias === m.alias ? "Close" : "Edit"}</span>
+                    </button>
+                  )}
                   {enabled && hubToken && (
                     <button
                       type="button"
@@ -733,6 +922,154 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                     onCopied={() => notify(`Copied Rex command for ${m.alias}`)}
                   />
                 </div>
+
+                {editingAlias === m.alias && editDraft && (
+                  <form
+                    data-testid={`remote-machine-edit-form-${m.alias}`}
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void submitEditMachine(m);
+                    }}
+                    className="rounded border border-border bg-muted/25 p-1.5 space-y-1.5 text-[9.5px] min-w-0"
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-medium text-foreground">Edit {m.alias}</span>
+                      <label className="inline-flex items-center gap-1 text-foreground cursor-pointer">
+                        <input
+                          type="checkbox"
+                          aria-label="Enabled"
+                          data-testid="edit-machine-enabled"
+                          checked={editDraft.enabled}
+                          onChange={(e) => setEditDraft((prev) => (prev ? { ...prev, enabled: e.target.checked } : prev))}
+                        />
+                        <span>Enabled</span>
+                      </label>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <label className="space-y-0.5 min-w-0">
+                        <span className="text-muted-foreground block">Alias</span>
+                        <input
+                          type="text"
+                          aria-label="Alias"
+                          data-testid="edit-machine-alias"
+                          value={editDraft.alias}
+                          onChange={(e) => setEditDraft((prev) => (prev ? { ...prev, alias: e.target.value } : prev))}
+                          className="w-full px-1.5 py-0.5 rounded border border-border bg-background text-foreground font-mono text-[10px]"
+                        />
+                      </label>
+                      <label className="space-y-0.5 min-w-0">
+                        <span className="text-muted-foreground block">Host</span>
+                        <input
+                          type="text"
+                          aria-label="Host"
+                          data-testid="edit-machine-host"
+                          value={editDraft.host}
+                          onChange={(e) => setEditDraft((prev) => (prev ? { ...prev, host: e.target.value } : prev))}
+                          className="w-full px-1.5 py-0.5 rounded border border-border bg-background text-foreground font-mono text-[10px]"
+                        />
+                      </label>
+                      <label className="space-y-0.5 min-w-0">
+                        <span className="text-muted-foreground block">Port</span>
+                        <input
+                          type="number"
+                          aria-label="Port"
+                          data-testid="edit-machine-port"
+                          min={1}
+                          max={65535}
+                          value={editDraft.port}
+                          onChange={(e) => setEditDraft((prev) => (prev ? { ...prev, port: e.target.value } : prev))}
+                          className="w-full px-1.5 py-0.5 rounded border border-border bg-background text-foreground font-mono text-[10px]"
+                        />
+                      </label>
+                      <label className="space-y-0.5 min-w-0">
+                        <span className="text-muted-foreground block">SSH User</span>
+                        <input
+                          type="text"
+                          aria-label="SSH User"
+                          data-testid="edit-machine-user"
+                          value={editDraft.user}
+                          onChange={(e) => setEditDraft((prev) => (prev ? { ...prev, user: e.target.value } : prev))}
+                          className="w-full px-1.5 py-0.5 rounded border border-border bg-background text-foreground font-mono text-[10px]"
+                        />
+                      </label>
+                      <label className="space-y-0.5 min-w-0">
+                        <span className="text-muted-foreground block">Max Peers</span>
+                        <input
+                          type="number"
+                          aria-label="Max Peers"
+                          data-testid="edit-machine-max-peers"
+                          min={1}
+                          max={128}
+                          value={editDraft.maxPeers}
+                          onChange={(e) => setEditDraft((prev) => (prev ? { ...prev, maxPeers: e.target.value } : prev))}
+                          className="w-full px-1.5 py-0.5 rounded border border-border bg-background text-foreground font-mono text-[10px]"
+                        />
+                      </label>
+                      <label className="space-y-0.5 min-w-0">
+                        <span className="text-muted-foreground block">Identity File (optional)</span>
+                        <input
+                          type="text"
+                          aria-label="Identity File"
+                          data-testid="edit-machine-identity-file"
+                          placeholder={editDraft.clearIdentityFile ? "will be cleared" : "ssh-agent / unchanged"}
+                          disabled={editDraft.clearIdentityFile}
+                          value={editDraft.clearIdentityFile ? "" : editDraft.identityFile}
+                          onChange={(e) =>
+                            setEditDraft((prev) => (prev ? { ...prev, identityFile: e.target.value } : prev))
+                          }
+                          className="w-full px-1.5 py-0.5 rounded border border-border bg-background text-foreground font-mono text-[10px] disabled:opacity-50"
+                        />
+                        <span className="inline-flex items-center gap-1 pt-0.5 text-[9px] text-muted-foreground cursor-pointer">
+                          <input
+                            type="checkbox"
+                            aria-label="Clear stored identity file"
+                            data-testid="edit-machine-clear-identity"
+                            checked={editDraft.clearIdentityFile}
+                            onChange={(e) =>
+                              setEditDraft((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      clearIdentityFile: e.target.checked,
+                                      ...(e.target.checked ? { identityFile: "" } : {}),
+                                    }
+                                  : prev,
+                              )
+                            }
+                          />
+                          <span>Clear stored identity file</span>
+                        </span>
+                      </label>
+                    </div>
+                    {editError && (
+                      <div
+                        data-testid={`remote-machine-edit-error-${m.alias}`}
+                        className="text-red-500 dark:text-red-400 break-words"
+                      >
+                        {editError}
+                      </div>
+                    )}
+                    <div className="flex items-center justify-end gap-1">
+                      <button
+                        type="button"
+                        data-testid={`remote-machine-cancel-btn-${m.alias}`}
+                        disabled={editSaving}
+                        onClick={cancelEditMachine}
+                        className="px-2 py-0.5 rounded border border-border bg-background hover:bg-muted text-foreground disabled:opacity-50"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        data-testid={`remote-machine-save-btn-${m.alias}`}
+                        disabled={editSaving}
+                        className="px-2 py-0.5 rounded border border-primary/40 bg-primary/15 hover:bg-primary/25 text-primary font-medium disabled:opacity-50"
+                      >
+                        {editSaving ? "Saving…" : "Save"}
+                      </button>
+                    </div>
+                  </form>
+                )}
 
                 {forceRestartPrompt && (
                   <div
