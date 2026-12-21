@@ -67,6 +67,8 @@ export const REX_DEFAULT_BIN = "rex";
 export const DEFAULT_REX_TIMEOUT_MS = 20_000;
 export const REX_PEERS_SESSION_LABEL = "pi-peers";
 export const REX_TERMINAL_SHELL_FLAVOR = "com.superlogical.terminal.shell";
+/** Ownership marker stored on local Rex host entries created by `pi-config` so user-owned hosts are never overwritten or deleted. */
+export const REX_HOST_MANAGED_BY = "pi-config";
 
 /** Normalize a raw Rex version string (strips leading `rex ` prefix and trims). */
 export function normalizeRexVersion(raw: string | null | undefined): string | null {
@@ -1147,6 +1149,19 @@ export async function listRexHosts(deps: RexDeps = {}): Promise<ListRexHostsResu
  * (`rex api call hosts.list` + `hosts.put`). Fail-soft with `log.warn` when the local Rex server
  * is unavailable or lacks a state directory (`not_supported`).
  */
+function isPiConfigManagedRexHost(entry: RexHostEntry): boolean {
+  if (typeof entry.source === "string" && entry.source.trim().length > 0) {
+    return false;
+  }
+  return entry.managed_by === REX_HOST_MANAGED_BY;
+}
+
+/**
+ * Idempotently sync a configured remote machine into the local Rex server's native host registry
+ * (`rex api call hosts.list` + `hosts.put`). Stamps `managed_by: "pi-config"` ownership so user-owned
+ * or `init.lua`-declared Rex hosts with the same label are never overwritten. Fail-soft with `log.warn`
+ * when the local Rex server is unavailable or lacks a state directory (`not_supported`).
+ */
 export async function syncRexHostEntry(
   machine: Pick<RemoteMachineRecord, "alias" | "user" | "host" | "port">,
   deps: RexDeps & { hostId?: string | null } = {},
@@ -1181,6 +1196,22 @@ export async function syncRexHostEntry(
   }
 
   const existing = listRes.hosts.find((h) => h.label.toLowerCase() === label.toLowerCase());
+  if (existing && !isPiConfigManagedRexHost(existing)) {
+    const detail = `Rex host label "${label}" is already owned by a user-managed Rex host entry; refusing to overwrite it.`;
+    log.warn?.("rex_host_sync_unowned_collision", {
+      alias: label,
+      existingId: existing.id ?? null,
+      source: existing.source ?? null,
+    });
+    return {
+      ok: false,
+      command: listRes.command,
+      exitCode: 1,
+      stderr: detail,
+      error: detail,
+    };
+  }
+
   const preservedFields: Record<string, unknown> = {};
   if (existing) {
     for (const [k, v] of Object.entries(existing)) {
@@ -1192,6 +1223,8 @@ export async function syncRexHostEntry(
     ...preservedFields,
     label,
     endpoints: [endpoint],
+    added_from: typeof preservedFields.added_from === "string" && preservedFields.added_from ? preservedFields.added_from : REX_HOST_MANAGED_BY,
+    managed_by: REX_HOST_MANAGED_BY,
     ...(hostId ? { host_id: hostId } : {}),
     ...(existing?.id ? { id: existing.id } : {}),
   };
@@ -1292,6 +1325,20 @@ export async function removeRexHostEntry(alias: string, deps: RexDeps = {}): Pro
   const existing = listRes.hosts.find((h) => h.label.toLowerCase() === label.toLowerCase());
   deleteSyncedRexHost(runRex, label);
   if (!existing?.id) {
+    return {
+      ok: true,
+      removed: false,
+      alias: label,
+      hash: listRes.hash,
+      command: listRes.command,
+    };
+  }
+  if (!isPiConfigManagedRexHost(existing)) {
+    log.warn?.("rex_host_remove_skipped_unowned", {
+      alias: label,
+      existingId: existing.id,
+      source: existing.source ?? null,
+    });
     return {
       ok: true,
       removed: false,
@@ -1439,6 +1486,7 @@ export function clearRexPeersSessionCache(deps?: Pick<RexDeps, "runRex">): void 
 
 function findPiPeersSessionId(parsed: Record<string, unknown> | null): string | null {
   if (!parsed || !Array.isArray(parsed.sessions)) return null;
+  // `session.list` returns sessions in creation order; pick the canonical oldest `pi-peers` session.
   for (const item of parsed.sessions) {
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const rec = item as Record<string, unknown>;
@@ -1523,13 +1571,18 @@ export async function ensureRexPeersSession(
         return { ok: true, sessionId: existingSid, created: false, target: serverTarget, command: listCmd };
       }
 
+      // Use a stable target-scoped idempotency key so concurrent Pi/hub processes deduplicate into ONE `pi-peers`
+      // session; on `forceRefresh` (recovery after a destroyed session returned `session_not_found`), mint a fresh
+      // key so Rex creates a new session rather than replaying the destroyed session ID.
       const rawIdemKey =
         typeof deps.idempotencyKey === "string" && deps.idempotencyKey.trim()
           ? deps.idempotencyKey.trim()
-          : `pi-peers-${crypto.randomUUID()}`;
+          : deps.forceRefresh
+            ? `pi-config:session:${REX_PEERS_SESSION_LABEL}:${crypto.randomUUID()}`
+            : `pi-config:session:${REX_PEERS_SESSION_LABEL}:${serverTarget}`;
       const createPayload = {
         label: REX_PEERS_SESSION_LABEL,
-        idempotency_key: Buffer.from(rawIdemKey, "utf8").subarray(0, 128).toString("utf8"),
+        idempotency_key: truncateUtf8Bytes(rawIdemKey, 128),
       };
       const createArgs = ["-S", serverTarget, "api", "call", "session.create", JSON.stringify(createPayload)] as const;
       const createCmd = formatRexCommand(bin, createArgs);

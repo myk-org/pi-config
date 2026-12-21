@@ -2996,6 +2996,7 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
     const server = await startServer({
       machinesOptions: {
         isEnabled: () => true,
+        rexHostRegistrySync: false,
         loadMachines: () => machinesRef.list,
         saveMachines: (next) => {
           machinesRef.list = next;
@@ -3281,7 +3282,7 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
       forwardToPeer: async () => { throw new Error("unused"); },
     };
 
-    const storedHosts: Array<{ id: string; label: string; endpoints: string[]; host_id?: string }> = [];
+    const storedHosts: Array<{ id: string; label: string; endpoints: string[]; host_id?: string; managed_by?: string }> = [];
     const seenRexMethods: string[] = [];
     let forceNotSupported = false;
 
@@ -3296,7 +3297,7 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
           return { exitCode: 0, stdout: JSON.stringify({ hosts: storedHosts, hash: "h-list" }), stderr: "" };
         }
         if (method === "hosts.put") {
-          const body = JSON.parse(args[3] ?? "{}") as { host: { id?: string; label: string; endpoints: string[]; host_id?: string } };
+          const body = JSON.parse(args[3] ?? "{}") as { host: { id?: string; label: string; endpoints: string[]; host_id?: string; managed_by?: string } };
           const id = body.host.id ?? `host:uuid-${storedHosts.length + 1}`;
           const next = { ...body.host, id };
           const idx = storedHosts.findIndex((h) => h.id === id);
@@ -3457,5 +3458,67 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
       },
     })) as any;
     assert.equal(addSoftRes.ok, true);
+  });
+
+  it("machines-handler skips Rex host registry sync when rexHostRegistrySync is explicitly false", async () => {
+    const authSecret = "test-rex-host-sync-disabled"; // pragma: allowlist secret
+    const localSessionBinding = buildSettingsRpcSessionBinding("tui-host-sync-off");
+    let rexCalled = false;
+    let machines: RemoteMachineRecord[] = [];
+    const handler = createMachinesHandler({
+      isEnabled: () => true,
+      rexHostRegistrySync: false,
+      loadMachines: () => machines,
+      saveMachines: (next) => {
+        machines = next;
+        return { ok: true };
+      },
+      settingsAuthSecret: authSecret,
+      getHubBind: () => "10.0.0.1",
+      getHubPort: () => 19192,
+      ensureHubToken: () => "pihub_sync_off_tok",
+      provisionMachineFn: async (_m, hubWsUrl) => ({
+        ok: true,
+        remoteSettingsPath: "/home/dev/.pi/pi-config-settings.json",
+        hubWsUrl,
+      }),
+      rexDeps: {
+        runRex: async () => {
+          rexCalled = true;
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      },
+    });
+    const rpcCtx = {
+      callerRole: "peer" as const,
+      callerSessionId: "tui-host-sync-off",
+      remoteCaller: false,
+      isLoopback: true,
+      token: null,
+      remoteMachine: null,
+      broadcastEvent: () => {},
+      callPeerRpc: async () => { throw new Error("unused"); },
+      forwardToPeer: async () => { throw new Error("unused"); },
+    };
+    const addRes = (await handler.onRpc!(rpcCtx, {
+      type: "rpc.request",
+      msgId: "sync-off-add",
+      domain: "machines",
+      method: "machines.add",
+      params: {
+        alias: "no-sync-box",
+        host: "192.168.10.66",
+        port: 22,
+        user: "dev",
+        backend: "podman",
+        _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+          action: "machines.add",
+          binding: localSessionBinding,
+          secret: authSecret,
+        }),
+      },
+    })) as any;
+    assert.equal(addRes.ok, true);
+    assert.equal(rexCalled, false);
   });
 });

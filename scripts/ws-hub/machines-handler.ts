@@ -143,6 +143,8 @@ export interface MachinesHandlerOptions {
   getPoolCapacity?: () => PeerPoolCapacityBreakdown;
   /** Optional injectable Rex runner/env deps (tests). */
   rexDeps?: RexDeps;
+  /** Explicitly disable automatic local Rex host registry sync (defaults to `true`). */
+  rexHostRegistrySync?: boolean;
   /** Optional override for local Rex host registry sync (tests). */
   syncRexHostFn?: (machine: RemoteMachineRecord, hostId?: string | null) => Promise<void>;
   /** Optional override for local Rex host registry removal (tests). */
@@ -365,20 +367,17 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     opts.provisionMachineFn ??
     ((machine: RemoteMachineRecord, hubWsUrl: string, hubToken: string) =>
       provisionRemoteHubConfigViaRex(machine, hubWsUrl, hubToken, rexDeps));
-  // Avoid spawning a real host `rex` binary in unit tests that stub machine storage/handlers without injecting `rexDeps.runRex`.
-  const hasMockedMachineLifecycle = Boolean(
-    opts.loadMachines || opts.saveMachines || opts.probeMachineFn || opts.provisionMachineFn,
-  );
   const syncRexHostBestEffort = async (
     machine: RemoteMachineRecord,
     hostId?: string | null,
   ): Promise<void> => {
+    if (opts.rexHostRegistrySync === false) {
+      log.debug("remote_machine_rex_host_sync_disabled", { alias: machine.alias });
+      return;
+    }
     try {
       if (opts.syncRexHostFn) {
         await opts.syncRexHostFn(machine, hostId);
-        return;
-      }
-      if (hasMockedMachineLifecycle && !opts.rexDeps?.runRex) {
         return;
       }
       const res = await syncRexHostEntry(machine, { ...rexDeps, ...(hostId ? { hostId } : {}) });
@@ -397,12 +396,13 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     }
   };
   const removeRexHostBestEffort = async (alias: string): Promise<void> => {
+    if (opts.rexHostRegistrySync === false) {
+      log.debug("remote_machine_rex_host_remove_disabled", { alias });
+      return;
+    }
     try {
       if (opts.removeRexHostFn) {
         await opts.removeRexHostFn(alias);
-        return;
-      }
-      if (hasMockedMachineLifecycle && !opts.rexDeps?.runRex) {
         return;
       }
       const res = await removeRexHostEntry(alias, rexDeps);

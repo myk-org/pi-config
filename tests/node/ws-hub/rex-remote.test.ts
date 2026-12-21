@@ -19,6 +19,7 @@ import {
   type RemoteMachineTeardownTarget,
 } from "../../../extensions/shared/remote-machines.ts";
 import {
+  REX_HOST_MANAGED_BY,
   REX_INSTALL_DOCS_URL,
   REX_PEERS_SESSION_LABEL,
   REX_TERMINAL_SHELL_FLAVOR,
@@ -1348,9 +1349,8 @@ describe("Rex hardening helpers", () => {
     assert.equal(calls.some((c) => c.includes("block.close")), true);
   });
 
-  it("rexExecScript extracts block_id from pretty-printed multi-line JSON with trailing text, captures via block.method format, and closes via block.close", async () => {
+  it("rexExecScript extracts block_id from pretty-printed multi-line JSON with trailing text", async () => {
     const machine = makeMachine();
-    const calls: string[][] = [];
     const prettyOutputWithTrailing = [
       "{",
       '  "block_id": "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc",',
@@ -1360,7 +1360,6 @@ describe("Rex hardening helpers", () => {
       "",
     ].join("\n");
     const runRex: RexRunner = async (_bin, args) => {
-      calls.push([...args]);
       if (args.includes("session.list")) return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }), stderr: "" };
       if (args.includes("session.new_block")) return { exitCode: 0, stdout: prettyOutputWithTrailing, stderr: "" };
       if (args.includes("wait")) return { exitCode: 0, stdout: JSON.stringify({ exit_code: 0 }), stderr: "" };
@@ -1377,19 +1376,57 @@ describe("Rex hardening helpers", () => {
       assert.equal(res.blockId, "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc");
       assert.equal(res.stdout, "REX_OK=1");
     }
+  });
+
+  it("rexExecScript captures unwrapped output via block.method format", async () => {
+    const machine = makeMachine();
+    const calls: string[][] = [];
+    const runRex: RexRunner = async (_bin, args) => {
+      calls.push([...args]);
+      if (args.includes("session.list")) return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }), stderr: "" };
+      if (args.includes("session.new_block")) return { exitCode: 0, stdout: JSON.stringify({ block_id: "block:fmt-1", revision: 0 }), stderr: "" };
+      if (args.includes("wait")) return { exitCode: 0, stdout: JSON.stringify({ exit_code: 0 }), stderr: "" };
+      if (args.includes("block.method")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { method?: string };
+        if (payload.method === "process") return { exitCode: 0, stdout: JSON.stringify({ last_exit: { exit_code: 0 } }), stderr: "" };
+        if (payload.method === "format") return { exitCode: 0, stdout: JSON.stringify({ content: "REX_OK=1" }), stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+    const res = await rexExecScript(machine, "echo REX_OK=1", { label: "probe" }, { runRex });
+    assert.equal(res.ok, true);
     const formatCall = calls.find((c) => c.includes("block.method") && (c[c.length - 1] ?? "").includes('"format"'));
     assert.ok(formatCall);
     assert.deepEqual(JSON.parse(formatCall![formatCall!.length - 1]!), {
       session_id: "session:pi-peers",
-      block_id: "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc",
+      block_id: "block:fmt-1",
       method: "format",
       args: { format: "text", trim: true, unwrap: true },
     });
+  });
+
+  it("rexExecScript closes the exact detached block ID via block.close", async () => {
+    const machine = makeMachine();
+    const calls: string[][] = [];
+    const runRex: RexRunner = async (_bin, args) => {
+      calls.push([...args]);
+      if (args.includes("session.list")) return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }), stderr: "" };
+      if (args.includes("session.new_block")) return { exitCode: 0, stdout: JSON.stringify({ block_id: "block:close-99", revision: 0 }), stderr: "" };
+      if (args.includes("wait")) return { exitCode: 0, stdout: JSON.stringify({ exit_code: 0 }), stderr: "" };
+      if (args.includes("block.method")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { method?: string };
+        if (payload.method === "process") return { exitCode: 0, stdout: JSON.stringify({ last_exit: { exit_code: 0 } }), stderr: "" };
+        if (payload.method === "format") return { exitCode: 0, stdout: JSON.stringify({ content: "OK" }), stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+    const res = await rexExecScript(machine, "echo OK", { label: "probe" }, { runRex });
+    assert.equal(res.ok, true);
     const closeCall = calls.find((c) => c.includes("block.close"));
     assert.ok(closeCall);
     assert.deepEqual(JSON.parse(closeCall![closeCall!.length - 1]!), {
       session_id: "session:pi-peers",
-      block_id: "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc",
+      block_id: "block:close-99",
     });
   });
 
@@ -2218,12 +2255,111 @@ describe("Rex remote Podman-only fail-closed (#1962)", () => {
   });
 });
 
-describe("Rex native detached blocks, 0-window pi-peers session, and hosts registry (#1979)", () => {
-  it("ensureRexPeersSession lazily creates ONE 0-window pi-peers session (omitting initial_windows), caches it, and coalesces concurrent callers", async () => {
+describe("Rex native detached blocks, 0-window pi-peers session, hosts registry (#1979)", () => {
+  it("ensureRexPeersSession lazily creates a 0-window pi-peers session omitting initial_windows", async () => {
+    const machine = makeMachine();
+    let createPayload: Record<string, unknown> | null = null;
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args.includes("session.list")) {
+        return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:general", label: "General" }] }), stderr: "" };
+      }
+      if (args.includes("session.create")) {
+        createPayload = JSON.parse(args[args.length - 1] ?? "{}");
+        return { exitCode: 0, stdout: JSON.stringify({ session_id: "session:pi-peers-new" }), stderr: "" };
+      }
+      return { exitCode: 1, stdout: "", stderr: `unexpected: ${args.join(" ")}` };
+    };
+
+    const res = await ensureRexPeersSession(machine, { runRex });
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.sessionId, "session:pi-peers-new");
+      assert.equal(res.created, true);
+    }
+    assert.ok(createPayload);
+    assert.equal(createPayload!["label"], REX_PEERS_SESSION_LABEL);
+    assert.equal("initial_windows" in createPayload!, false);
+    assert.equal(createPayload!["idempotency_key"], "pi-config:session:pi-peers:ssh://dev@10.0.0.42");
+    clearRexPeersSessionCache({ runRex });
+  });
+
+  it("ensureRexPeersSession uses identical cross-process idempotency_key across independent runners", async () => {
+    const machine = makeMachine();
+    const keys: string[] = [];
+    const makeRunner = (): RexRunner => async (_bin, args) => {
+      if (args.includes("session.list")) return { exitCode: 0, stdout: JSON.stringify({ sessions: [] }), stderr: "" };
+      if (args.includes("session.create")) {
+        const body = JSON.parse(args[args.length - 1] ?? "{}") as { idempotency_key?: string };
+        keys.push(body.idempotency_key ?? "");
+        return { exitCode: 0, stdout: JSON.stringify({ session_id: "session:shared-dedup" }), stderr: "" };
+      }
+      return { exitCode: 1, stdout: "", stderr: "unexpected" };
+    };
+
+    const r1 = await ensureRexPeersSession(machine, { runRex: makeRunner() });
+    const r2 = await ensureRexPeersSession(machine, { runRex: makeRunner() });
+    assert.equal(r1.ok && r2.ok, true);
+    assert.equal(keys.length, 2);
+    assert.equal(keys[0], keys[1]);
+    assert.equal(keys[0], "pi-config:session:pi-peers:ssh://dev@10.0.0.42");
+  });
+
+  it("ensureRexPeersSession mints a fresh idempotency_key on forceRefresh recovery", async () => {
+    const machine = makeMachine();
+    const keys: string[] = [];
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args.includes("session.list")) return { exitCode: 0, stdout: JSON.stringify({ sessions: [] }), stderr: "" };
+      if (args.includes("session.create")) {
+        const body = JSON.parse(args[args.length - 1] ?? "{}") as { idempotency_key?: string };
+        keys.push(body.idempotency_key ?? "");
+        return { exitCode: 0, stdout: JSON.stringify({ session_id: `session:s-${keys.length}` }), stderr: "" };
+      }
+      return { exitCode: 1, stdout: "", stderr: "unexpected" };
+    };
+
+    await ensureRexPeersSession(machine, { runRex });
+    await ensureRexPeersSession(machine, { runRex, forceRefresh: true });
+    assert.equal(keys.length, 2);
+    assert.notEqual(keys[0], keys[1]);
+    assert.match(keys[1]!, /^pi-config:session:pi-peers:/);
+  });
+
+  it("ensureRexPeersSession caches the resolved pi-peers session on subsequent calls", async () => {
+    const machine = makeMachine();
+    let listCalls = 0;
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args.includes("session.list")) {
+        listCalls++;
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            sessions: [
+              { session_id: "session:pi-peers-oldest", label: "pi-peers" },
+              { session_id: "session:pi-peers-newer", label: "pi-peers" },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+      return { exitCode: 1, stdout: "", stderr: "unexpected" };
+    };
+
+    const r1 = await ensureRexPeersSession(machine, { runRex });
+    const r2 = await ensureRexPeersSession(machine, { runRex });
+    assert.equal(r1.ok && r2.ok, true);
+    if (r1.ok && r2.ok) {
+      assert.equal(r1.sessionId, "session:pi-peers-oldest");
+      assert.equal(r2.sessionId, "session:pi-peers-oldest");
+      assert.equal(r2.created, false);
+    }
+    assert.equal(listCalls, 1);
+    clearRexPeersSessionCache({ runRex });
+  });
+
+  it("ensureRexPeersSession coalesces concurrent callers into one session.list invocation", async () => {
     const machine = makeMachine();
     let listCalls = 0;
     let createCalls = 0;
-    let createPayload: Record<string, unknown> | null = null;
     let releaseList!: () => void;
     const listGate = new Promise<void>((r) => {
       releaseList = r;
@@ -2233,14 +2369,13 @@ describe("Rex native detached blocks, 0-window pi-peers session, and hosts regis
       if (args.includes("session.list")) {
         listCalls++;
         await listGate;
-        return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:general", label: "General" }] }), stderr: "" };
+        return { exitCode: 0, stdout: JSON.stringify({ sessions: [] }), stderr: "" };
       }
       if (args.includes("session.create")) {
         createCalls++;
-        createPayload = JSON.parse(args[args.length - 1] ?? "{}");
-        return { exitCode: 0, stdout: JSON.stringify({ session_id: "session:pi-peers-new" }), stderr: "" };
+        return { exitCode: 0, stdout: JSON.stringify({ session_id: "session:coalesced" }), stderr: "" };
       }
-      return { exitCode: 1, stdout: "", stderr: `unexpected: ${args.join(" ")}` };
+      return { exitCode: 1, stdout: "", stderr: "unexpected" };
     };
 
     const p1 = ensureRexPeersSession(machine, { runRex });
@@ -2248,30 +2383,11 @@ describe("Rex native detached blocks, 0-window pi-peers session, and hosts regis
     const p3 = ensureRexPeersSession(machine, { runRex });
     releaseList();
     const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
-
-    assert.equal(r1.ok, true);
-    assert.equal(r2.ok, true);
-    assert.equal(r3.ok, true);
+    assert.equal(r1.ok && r2.ok && r3.ok, true);
     if (r1.ok && r2.ok && r3.ok) {
-      assert.equal(r1.sessionId, "session:pi-peers-new");
-      assert.equal(r2.sessionId, "session:pi-peers-new");
-      assert.equal(r3.sessionId, "session:pi-peers-new");
-      assert.equal(r1.created, true);
-    }
-    assert.equal(listCalls, 1);
-    assert.equal(createCalls, 1);
-    assert.ok(createPayload);
-    assert.equal(createPayload!["label"], REX_PEERS_SESSION_LABEL);
-    assert.equal("initial_windows" in createPayload!, false);
-    assert.equal(typeof createPayload!["idempotency_key"], "string");
-    assert.ok(String(createPayload!["idempotency_key"]).length > 0);
-
-    // Subsequent call hits in-memory cache with zero Rex invocations
-    const r4 = await ensureRexPeersSession(machine, { runRex });
-    assert.equal(r4.ok, true);
-    if (r4.ok) {
-      assert.equal(r4.sessionId, "session:pi-peers-new");
-      assert.equal(r4.created, false);
+      assert.equal(r1.sessionId, "session:coalesced");
+      assert.equal(r2.sessionId, "session:coalesced");
+      assert.equal(r3.sessionId, "session:coalesced");
     }
     assert.equal(listCalls, 1);
     assert.equal(createCalls, 1);
@@ -2303,7 +2419,7 @@ describe("Rex native detached blocks, 0-window pi-peers session, and hosts regis
     assert.equal(listCount, 2);
   });
 
-  it("buildRexNewBlockPayload maps keepOpen to exit.on_completion and rejects --env secrets", () => {
+  it("buildRexNewBlockPayload maps keepOpen to exit.on_completion", () => {
     const keepOpenPayload = buildRexNewBlockPayload("session:1", ["echo", "a"], {
       label: "op-1",
       cwd: "/tmp",
@@ -2327,29 +2443,23 @@ describe("Rex native detached blocks, 0-window pi-peers session, and hosts regis
     const autoClosePayload = buildRexNewBlockPayload("session:1", ["true"], { keepOpen: false });
     assert.equal(autoClosePayload.options.exit.on_completion, true);
     assert.equal("env" in autoClosePayload.options, false);
+  });
 
+  it("buildRexNewBlockPayload rejects --env secret flags", () => {
     assert.throws(() =>
       buildRexNewBlockPayload("session:1", ["id"], { extraFlags: ["--env", "PI_WS_TOKEN=secret"] }),
     );
   });
 
-  it("rexRunBlock with opts.wait uses native rex wait + block.method process for exact exit code and retries stale session_not_found once", async () => {
+  it("rexRunBlock with opts.wait propagates exact non-zero exit code via native rex wait", async () => {
     const machine = makeMachine();
     const calls: string[][] = [];
-    let newBlockAttempts = 0;
-
     const runRex: RexRunner = async (_bin, args) => {
       calls.push([...args]);
       if (args.includes("session.list")) {
-        const sid = newBlockAttempts === 0 ? "session:stale" : "session:fresh";
-        return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: sid, label: "pi-peers" }] }), stderr: "" };
+        return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:live", label: "pi-peers" }] }), stderr: "" };
       }
       if (args.includes("session.new_block")) {
-        newBlockAttempts++;
-        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { session_id?: string };
-        if (payload.session_id === "session:stale") {
-          return { exitCode: 3, stdout: "", stderr: "session_not_found: session disappeared after server restart" };
-        }
         return { exitCode: 0, stdout: JSON.stringify({ block_id: "block:wait-42", revision: 0 }), stderr: "" };
       }
       if (args.includes("wait")) {
@@ -2374,24 +2484,42 @@ describe("Rex native detached blocks, 0-window pi-peers session, and hosts regis
     if (!res.ok) {
       assert.equal(res.exitCode, 42);
       assert.equal(res.blockId, "block:wait-42");
+      assert.equal(res.sessionId, "session:live");
+    }
+    assert.equal(calls.some((c) => c.includes("run")), false);
+    assert.deepEqual(
+      calls.find((c) => c.includes("wait")),
+      ["-S", "ssh://dev@10.0.0.42", "wait", "-s", "session:live", "block:wait-42", "--for", "15s", "--json"],
+    );
+    assert.ok(calls.find((c) => c.includes("block.method") && (c[c.length - 1] ?? "").includes('"process"')));
+  });
+
+  it("rexRunBlock retries once with a fresh session after stale session_not_found", async () => {
+    const machine = makeMachine();
+    let newBlockAttempts = 0;
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args.includes("session.list")) {
+        const sid = newBlockAttempts === 0 ? "session:stale" : "session:fresh";
+        return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: sid, label: "pi-peers" }] }), stderr: "" };
+      }
+      if (args.includes("session.new_block")) {
+        newBlockAttempts++;
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { session_id?: string };
+        if (payload.session_id === "session:stale") {
+          return { exitCode: 3, stdout: "", stderr: "session_not_found: session disappeared after server restart" };
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ block_id: "block:recovered", revision: 0 }), stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+
+    const res = await rexRunBlock(machine, ["echo", "ok"], { label: "retry-op" }, { runRex });
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.blockId, "block:recovered");
       assert.equal(res.sessionId, "session:fresh");
     }
     assert.equal(newBlockAttempts, 2);
-    assert.equal(calls.some((c) => c.includes("run")), false);
-    const waitCall = calls.find((c) => c.includes("wait"));
-    assert.deepEqual(waitCall, [
-      "-S",
-      "ssh://dev@10.0.0.42",
-      "wait",
-      "-s",
-      "session:fresh",
-      "block:wait-42",
-      "--for",
-      "15s",
-      "--json",
-    ]);
-    const procCall = calls.find((c) => c.includes("block.method") && (c[c.length - 1] ?? "").includes('"process"'));
-    assert.ok(procCall);
   });
 
   it("rexCaptureBlock falls back to rex capture when block.method format fails", async () => {
@@ -2417,31 +2545,34 @@ describe("Rex native detached blocks, 0-window pi-peers session, and hosts regis
     assert.equal(calls.some((c) => c.includes("capture")), true);
   });
 
-  it("syncRexHostEntry / listRexHosts / removeRexHostEntry sync hosts.put & hosts.remove and resolveRexServerTarget routes by native host label", async () => {
-    const machine = makeMachine({ alias: "mediaserver", user: "dev", host: "192.168.10.44", port: 22 });
-    const stored: Array<Record<string, unknown>> = [];
+  function makeHostRegistryFixture(initialHosts: Array<Record<string, unknown>> = []) {
+    const stored: Array<Record<string, unknown>> = initialHosts.map((h) => ({ ...h }));
     const seenTargets: string[] = [];
-
+    const seenMethods: string[] = [];
     const runRex: RexRunner = async (_bin, args) => {
       if (args[0] === "-S") seenTargets.push(args[1] ?? "");
-      if (args[0] === "api" && args[1] === "call" && args[2] === "hosts.list") {
-        return { exitCode: 0, stdout: JSON.stringify({ hosts: stored, hash: "hash-1" }), stderr: "" };
-      }
-      if (args[0] === "api" && args[1] === "call" && args[2] === "hosts.put") {
-        const body = JSON.parse(args[3] ?? "{}") as { host: Record<string, unknown> };
-        const id = typeof body.host.id === "string" ? body.host.id : `host:id-${stored.length + 1}`;
-        const rec = { ...body.host, id, updated_at: "2026-12-21T00:00:00Z" };
-        const idx = stored.findIndex((h) => h.id === id);
-        if (idx >= 0) stored[idx] = rec;
-        else stored.push(rec);
-        return { exitCode: 0, stdout: JSON.stringify({ host: rec, hash: "hash-2" }), stderr: "" };
-      }
-      if (args[0] === "api" && args[1] === "call" && args[2] === "hosts.remove") {
-        const body = JSON.parse(args[3] ?? "{}") as { id?: string };
-        const idx = stored.findIndex((h) => h.id === body.id);
-        const removed = idx >= 0;
-        if (idx >= 0) stored.splice(idx, 1);
-        return { exitCode: 0, stdout: JSON.stringify({ removed, hash: "hash-3" }), stderr: "" };
+      if (args[0] === "api" && args[1] === "call") {
+        const method = args[2] ?? "";
+        seenMethods.push(method);
+        if (method === "hosts.list") {
+          return { exitCode: 0, stdout: JSON.stringify({ hosts: stored, hash: "hash-1" }), stderr: "" };
+        }
+        if (method === "hosts.put") {
+          const body = JSON.parse(args[3] ?? "{}") as { host: Record<string, unknown> };
+          const id = typeof body.host.id === "string" ? body.host.id : `host:id-${stored.length + 1}`;
+          const rec = { ...body.host, id, updated_at: "2026-12-21T00:00:00Z" };
+          const idx = stored.findIndex((h) => h.id === id);
+          if (idx >= 0) stored[idx] = rec;
+          else stored.push(rec);
+          return { exitCode: 0, stdout: JSON.stringify({ host: rec, hash: "hash-2" }), stderr: "" };
+        }
+        if (method === "hosts.remove") {
+          const body = JSON.parse(args[3] ?? "{}") as { id?: string };
+          const idx = stored.findIndex((h) => h.id === body.id);
+          const removed = idx >= 0;
+          if (idx >= 0) stored.splice(idx, 1);
+          return { exitCode: 0, stdout: JSON.stringify({ removed, hash: "hash-3" }), stderr: "" };
+        }
       }
       if (args.includes("session.list")) {
         return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }), stderr: "" };
@@ -2451,57 +2582,139 @@ describe("Rex native detached blocks, 0-window pi-peers session, and hosts regis
       }
       return { exitCode: 0, stdout: "", stderr: "" };
     };
+    return { stored, seenTargets, seenMethods, runRex };
+  }
 
-    // Unregistered initially -> falls back to ssh:// target
-    assert.equal(await resolveRexServerTarget(machine, { runRex, refresh: true }), "ssh://dev@192.168.10.44");
-
-    // First sync creates host entry
-    const sync1 = await syncRexHostEntry(machine, { runRex });
-    assert.equal(sync1.ok, true);
-    if (sync1.ok) {
-      assert.equal(sync1.created, true);
-      assert.equal(sync1.host.label, "mediaserver");
-      assert.deepEqual(sync1.host.endpoints, ["ssh://dev@192.168.10.44"]);
+  it("syncRexHostEntry creates a pi-config managed host via hosts.put", async () => {
+    const machine = makeMachine({ alias: "mediaserver", user: "dev", host: "192.168.10.44", port: 22 });
+    const { runRex } = makeHostRegistryFixture();
+    const res = await syncRexHostEntry(machine, { runRex });
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.created, true);
+      assert.equal(res.host.label, "mediaserver");
+      assert.equal(res.host["managed_by"], REX_HOST_MANAGED_BY);
+      assert.deepEqual(res.host.endpoints, ["ssh://dev@192.168.10.44"]);
     }
+    clearRexHostsCache({ runRex });
+  });
 
-    // Add unknown custom field to verify preservation on re-sync
-    stored[0]!["custom_meta"] = "keep-me";
-    const sync2 = await syncRexHostEntry(machine, { runRex, hostId: "remote-host-42" });
-    assert.equal(sync2.ok, true);
-    if (sync2.ok) {
-      assert.equal(sync2.created, false);
-      assert.equal(sync2.host.id, "host:id-1");
-      assert.equal(sync2.host.host_id, "remote-host-42");
-      assert.equal(sync2.host["custom_meta"], "keep-me");
+  it("syncRexHostEntry preserves existing id with unknown fields on managed re-sync", async () => {
+    const machine = makeMachine({ alias: "mediaserver", user: "dev", host: "192.168.10.44", port: 22 });
+    const { runRex } = makeHostRegistryFixture([
+      {
+        id: "host:id-1",
+        label: "mediaserver",
+        endpoints: ["ssh://dev@192.168.10.44"],
+        managed_by: REX_HOST_MANAGED_BY,
+        custom_meta: "keep-me",
+      },
+    ]);
+    const res = await syncRexHostEntry(machine, { runRex, hostId: "remote-host-42" });
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.created, false);
+      assert.equal(res.host.id, "host:id-1");
+      assert.equal(res.host.host_id, "remote-host-42");
+      assert.equal(res.host["custom_meta"], "keep-me");
     }
+    clearRexHostsCache({ runRex });
+  });
 
-    // Registered host with matching endpoint resolves by native label
+  it("syncRexHostEntry refuses to overwrite an unowned user Rex host colliding on label", async () => {
+    const machine = makeMachine({ alias: "mediaserver", user: "dev", host: "192.168.10.44", port: 22 });
+    const { stored, seenMethods, runRex } = makeHostRegistryFixture([
+      {
+        id: "host:user-owned-1",
+        label: "mediaserver",
+        endpoints: ["mediaserver.tail1234.ts.net"],
+        added_from: "rex-app",
+      },
+    ]);
+    const res = await syncRexHostEntry(machine, { runRex });
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.match(res.error, /user-managed Rex host/i);
+    }
+    assert.equal(seenMethods.includes("hosts.put"), false);
+    assert.deepEqual(stored[0]?.["endpoints"], ["mediaserver.tail1234.ts.net"]);
+    clearRexHostsCache({ runRex });
+  });
+
+  it("resolveRexServerTarget routes via synced native host label when endpoint matches", async () => {
+    const machine = makeMachine({ alias: "mediaserver", user: "dev", host: "192.168.10.44", port: 22 });
+    const { seenTargets, runRex } = makeHostRegistryFixture([
+      {
+        id: "host:id-1",
+        label: "mediaserver",
+        endpoints: ["ssh://dev@192.168.10.44"],
+        managed_by: REX_HOST_MANAGED_BY,
+      },
+    ]);
     assert.equal(await resolveRexServerTarget(machine, { runRex, refresh: true }), "mediaserver");
-
-    // Subsequent rexRunBlock routes using native host label `-S mediaserver`
     const runRes = await rexRunBlock(machine, ["echo", "routed"], { label: "routed-op" }, { runRex });
     assert.equal(runRes.ok, true);
     assert.equal(seenTargets.includes("mediaserver"), true);
+    clearRexHostsCache({ runRex });
+  });
 
-    // Per-machine identityFile override bypasses host label and falls back to raw ssh:// target
-    const withIdentity = { ...machine, identityFile: "/home/dev/.ssh/custom_ed25519" };
-    assert.equal(await resolveRexServerTarget(withIdentity, { runRex, refresh: true }), "ssh://dev@192.168.10.44");
+  it("resolveRexServerTarget falls back to ssh target when identityFile is set", async () => {
+    const machine = makeMachine({
+      alias: "mediaserver",
+      user: "dev",
+      host: "192.168.10.44",
+      port: 22,
+      identityFile: "/home/dev/.ssh/custom_ed25519",
+    });
+    const { runRex } = makeHostRegistryFixture([
+      { id: "host:id-1", label: "mediaserver", endpoints: ["ssh://dev@192.168.10.44"], managed_by: REX_HOST_MANAGED_BY },
+    ]);
+    assert.equal(await resolveRexServerTarget(machine, { runRex, refresh: true }), "ssh://dev@192.168.10.44");
+    clearRexHostsCache({ runRex });
+  });
 
-    // Changed port/endpoint mismatches stored host -> falls back safely to raw ssh:// target
-    const changedPort = { ...machine, port: 2222 };
-    assert.equal(await resolveRexServerTarget(changedPort, { runRex, refresh: true }), "ssh://dev@192.168.10.44:2222");
+  it("resolveRexServerTarget falls back to ssh target when machine port mismatches synced endpoint", async () => {
+    const machine = makeMachine({ alias: "mediaserver", user: "dev", host: "192.168.10.44", port: 2222 });
+    const { runRex } = makeHostRegistryFixture([
+      { id: "host:id-1", label: "mediaserver", endpoints: ["ssh://dev@192.168.10.44"], managed_by: REX_HOST_MANAGED_BY },
+    ]);
+    assert.equal(await resolveRexServerTarget(machine, { runRex, refresh: true }), "ssh://dev@192.168.10.44:2222");
+    clearRexHostsCache({ runRex });
+  });
 
-    // listRexHosts returns the stored entry
+  it("listRexHosts returns stored local Rex hosts", async () => {
+    const { runRex } = makeHostRegistryFixture([
+      { id: "host:id-1", label: "mediaserver", endpoints: ["ssh://dev@192.168.10.44"], managed_by: REX_HOST_MANAGED_BY },
+    ]);
     const listed = await listRexHosts({ runRex });
     assert.equal(listed.ok, true);
     assert.equal(listed.hosts.length, 1);
+    assert.equal(listed.hosts[0]?.label, "mediaserver");
+    clearRexHostsCache({ runRex });
+  });
 
-    // removeRexHostEntry removes by id
+  it("removeRexHostEntry removes a pi-config managed host by id", async () => {
+    const machine = makeMachine({ alias: "mediaserver", user: "dev", host: "192.168.10.44", port: 22 });
+    const { stored, runRex } = makeHostRegistryFixture([
+      { id: "host:id-1", label: "mediaserver", endpoints: ["ssh://dev@192.168.10.44"], managed_by: REX_HOST_MANAGED_BY },
+    ]);
     const rmRes = await removeRexHostEntry("mediaserver", { runRex });
     assert.equal(rmRes.ok, true);
     assert.equal(rmRes.removed, true);
     assert.equal(stored.length, 0);
     assert.equal(await resolveRexServerTarget(machine, { runRex, refresh: true }), "ssh://dev@192.168.10.44");
+    clearRexHostsCache({ runRex });
+  });
+
+  it("removeRexHostEntry skips deleting an unowned user Rex host colliding on alias", async () => {
+    const { stored, seenMethods, runRex } = makeHostRegistryFixture([
+      { id: "host:user-owned-2", label: "mediaserver", endpoints: ["mediaserver.tail1234.ts.net"] },
+    ]);
+    const rmRes = await removeRexHostEntry("mediaserver", { runRex });
+    assert.equal(rmRes.ok, true);
+    assert.equal(rmRes.removed, false);
+    assert.equal(seenMethods.includes("hosts.remove"), false);
+    assert.equal(stored.length, 1);
     clearRexHostsCache({ runRex });
   });
 });
