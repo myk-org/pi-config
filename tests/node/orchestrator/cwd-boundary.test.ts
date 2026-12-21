@@ -2941,7 +2941,7 @@ describe("cwd-boundary bridged parent allowlist persistence (#1991)", () => {
     }
   });
 
-  it("honors parent-reported persisted failure for outside_symlinks_cwd_allowlist and notifies cleanly", async () => {
+  it("reports parent-reported outside symlink persistence failure as a warning", async () => {
     const { repo, sibling, home } = setupSandbox();
     const outsideFile = join(sibling, "linked.txt");
     writeFileSync(outsideFile, "linked-data\n");
@@ -2953,7 +2953,7 @@ describe("cwd-boundary bridged parent allowlist persistence (#1991)", () => {
     const notices: Array<{ msg: string; level: string }> = [];
     let seenKey: string | undefined;
     try {
-      const decision = await evaluateCwdBoundaryAccess({
+      await evaluateCwdBoundaryAccess({
         toolName: "read",
         input: { path: join(linkPath, "linked.txt") },
         cwd: repo,
@@ -2976,11 +2976,46 @@ describe("cwd-boundary bridged parent allowlist persistence (#1991)", () => {
           },
         },
       });
-      assert.equal(decision, undefined);
       assert.equal(seenKey, "outside_symlinks_cwd_allowlist");
       assert.equal(notices.length, 1);
       assert.equal(notices[0].level, "warning");
       assert.match(notices[0].msg, /cannot verify project settings trust/);
+    } finally {
+      if (prevChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
+      else process.env.PI_SUBAGENT_CHILD = prevChild;
+    }
+  });
+
+  it("allows outside symlink call once when parent-reported persistence fails", async () => {
+    const { repo, sibling, home } = setupSandbox();
+    const outsideFile = join(sibling, "linked-once.txt");
+    writeFileSync(outsideFile, "linked-data\n");
+    const linkPath = join(repo, "ext-link-once");
+    symlinkSync(sibling, linkPath);
+
+    const prevChild = process.env.PI_SUBAGENT_CHILD;
+    process.env.PI_SUBAGENT_CHILD = "1";
+    try {
+      const decision = await evaluateCwdBoundaryAccess({
+        toolName: "read",
+        input: { path: join(linkPath, "linked-once.txt") },
+        cwd: repo,
+        mode: "ask",
+        homeDir: home,
+        allowlists: { outsidePaths: [], outsideSymlinks: [] },
+        ui: {
+          async select(_title, _options, callOpts) {
+            callOpts?.onPersisted?.({
+              attempted: true,
+              ok: false,
+              error: "cannot verify project settings trust",
+            });
+            return CWD_CHOICE_ALWAYS_ALLOW_SYMLINK;
+          },
+          notify() {},
+        },
+      });
+      assert.equal(decision, undefined);
     } finally {
       if (prevChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
       else process.env.PI_SUBAGENT_CHILD = prevChild;

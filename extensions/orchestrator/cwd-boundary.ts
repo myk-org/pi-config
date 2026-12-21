@@ -5095,14 +5095,19 @@ async function evaluateCwdBoundaryTargets(
         `Working dir: ${boundaryRoot}`;
 
       const preferredScope: "project" | "global" = projectSettingsTrust(opts.cwd) === "untracked" ? "project" : "global";
+      const canBridgePersistLink = !/[\x00-\x1f\x7f]/.test(pinnedEntry);
       let parentPersisted: SelectPersistResult | null = null;
       const choice = await opts.ui.select(title, options, {
-        persistAllowlist: {
-          key: "outside_symlinks_cwd_allowlist",
-          options: {
-            [CWD_CHOICE_ALWAYS_ALLOW_SYMLINK]: { scope: preferredScope, entry: pinnedEntry },
-          },
-        },
+        ...(canBridgePersistLink
+          ? {
+              persistAllowlist: {
+                key: "outside_symlinks_cwd_allowlist",
+                options: {
+                  [CWD_CHOICE_ALWAYS_ALLOW_SYMLINK]: { scope: preferredScope, entry: pinnedEntry },
+                },
+              },
+            }
+          : {}),
         onPersisted: (res) => {
           parentPersisted = res;
         },
@@ -5168,15 +5173,23 @@ async function evaluateCwdBoundaryTargets(
       `Working dir: ${boundaryRoot}`;
 
     const preferredScope: "project" | "global" = projectSettingsTrust(opts.cwd) === "untracked" ? "project" : "global";
+    const persistCwdOptions: Record<string, { scope: "project" | "global"; entry: string }> = {};
+    if (!/[\x00-\x1f\x7f]/.test(target.canonicalTarget)) {
+      persistCwdOptions[CWD_CHOICE_ALWAYS_ALLOW_PATH] = { scope: preferredScope, entry: target.canonicalTarget };
+    }
+    if (!/[\x00-\x1f\x7f]/.test(dirForGrant)) {
+      persistCwdOptions[CWD_CHOICE_ALWAYS_ALLOW_DIR] = { scope: preferredScope, entry: dirForGrant };
+    }
     let parentPersisted: SelectPersistResult | null = null;
     const choice = await opts.ui.select(title, options, {
-      persistAllowlist: {
-        key: "outside_cwd_allowlist",
-        options: {
-          [CWD_CHOICE_ALWAYS_ALLOW_PATH]: { scope: preferredScope, entry: target.canonicalTarget },
-          [CWD_CHOICE_ALWAYS_ALLOW_DIR]: { scope: preferredScope, entry: dirForGrant },
-        },
-      },
+      ...(Object.keys(persistCwdOptions).length > 0
+        ? {
+            persistAllowlist: {
+              key: "outside_cwd_allowlist",
+              options: persistCwdOptions,
+            },
+          }
+        : {}),
       onPersisted: (res) => {
         parentPersisted = res;
       },

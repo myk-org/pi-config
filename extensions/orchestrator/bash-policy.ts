@@ -13644,14 +13644,19 @@ async function checkDangerousCommands(
               return `${indentedStmt}\n${formatRules(stmt, "    ")}`;
             })
             .join("\n");
+    // Skip statements/labels with control chars that bridge display sanitization strips so
+    // run-once confirmation prompts still render cleanly instead of failing validation (#1991).
+    const hasBridgeStrippedEntryControl = (s: string): boolean => /[\x00-\x09\x0b-\x1f\x7f]/.test(s);
+    const hasBridgeStrippedLabelControl = (s: string): boolean => /[\x00-\x1f\x7f]/.test(s);
     const persistOptions: Record<string, PersistAllowlistOptionTarget> = {};
     for (const { stmt, label } of labeled) {
+      if (hasBridgeStrippedEntryControl(stmt) || hasBridgeStrippedLabelControl(label)) continue;
       if (projectTrustable) {
         persistOptions[`Always allow (this project): ${label}`] = { scope: "project", entry: stmt };
       }
       persistOptions[`Always allow (everywhere): ${label}`] = { scope: "global", entry: stmt };
     }
-    if (persistable.length > 1) {
+    if (persistable.length > 1 && persistable.every((stmt) => !hasBridgeStrippedEntryControl(stmt))) {
       if (projectTrustable) {
         persistOptions["Always allow all of the above (this project)"] = {
           scope: "project",
@@ -13896,19 +13901,26 @@ export async function handleDecisionFlaggedDangerousBash(opts: {
     "Always allow (everywhere)",
     "No",
   ];
-  const persistOptions: Record<string, PersistAllowlistOptionTarget> = {
-    ...(projectTrustable ? { "Always allow (this project)": { scope: "project", entry: normalized } } : {}),
-    "Always allow (everywhere)": { scope: "global", entry: normalized },
-  };
+  const canBridgePersistNormalized = !/[\x00-\x09\x0b-\x1f\x7f]/.test(normalized);
+  const persistOptions: Record<string, PersistAllowlistOptionTarget> = canBridgePersistNormalized
+    ? {
+        ...(projectTrustable ? { "Always allow (this project)": { scope: "project", entry: normalized } } : {}),
+        "Always allow (everywhere)": { scope: "global", entry: normalized },
+      }
+    : {};
   const promptTitle =
     `⚠️ Potentially dangerous bash command flagged (confidence=${confidenceStr}) ${askAttr}\n` +
     `${commandBlock}\nAllow?`;
   let parentPersisted: SelectPersistResult | null = null;
   const ok = await opts.ui.select(promptTitle, options, {
-    persistAllowlist: {
-      key: "dangerous_command_allowlist",
-      options: persistOptions,
-    },
+    ...(Object.keys(persistOptions).length > 0
+      ? {
+          persistAllowlist: {
+            key: "dangerous_command_allowlist",
+            options: persistOptions,
+          },
+        }
+      : {}),
     onPersisted: (res) => {
       parentPersisted = res;
     },

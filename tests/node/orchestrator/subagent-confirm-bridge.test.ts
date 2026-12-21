@@ -24,7 +24,7 @@ import {
 import { buildSubagentChildSpec } from "../../../extensions/orchestrator/subagent-child-spec.js";
 import { activateAfk, deactivateAfk } from "../../../extensions/orchestrator/afk-state.js";
 import { registerAsyncAgents } from "../../../extensions/orchestrator/async-agents.js";
-import { clearTrackedSettingsCache } from "../../../extensions/orchestrator/bash-policy.js";
+import { clearTrackedSettingsCache, evaluateBashPolicy } from "../../../extensions/orchestrator/bash-policy.js";
 import {
   clearSettingsCache,
   getGlobalSettingsPath,
@@ -1008,17 +1008,23 @@ describe("async subagent confirmation bridge gating (#1879)", () => {
     issued.revoke();
   });
 
-  it("rejects invalid/disallowed keys and title-mismatched entries in persistAllowlist fail-closed (#1991)", async () => {
-    const tmpDir = makeTempDir("scb-persist-invalid-");
+  async function setupPersistBridgeFixture(
+    prefix: string,
+    sessionId: string,
+    pickChoice: (title: string, options: string[]) => string | undefined,
+  ) {
+    const tmpDir = makeTempDir(prefix);
     const gitEnv = isolatedGitEnv();
     execFileSync("git", ["init", "-b", "main"], { cwd: tmpDir, env: gitEnv, stdio: "ignore" });
     fs.writeFileSync(path.join(tmpDir, "README.md"), "hello\n");
     execFileSync("git", ["add", "README.md"], { cwd: tmpDir, env: gitEnv, stdio: "ignore" });
     execFileSync("git", ["commit", "-m", "init"], { cwd: tmpDir, env: gitEnv, stdio: "ignore" });
+    clearSettingsCache();
+    clearTrackedSettingsCache();
 
     const { pi } = createMockPi();
-    const { ctx } = createInteractiveCtx(tmpDir, "parent-persist-invalid");
-    const wsClient = await connectParentPeer("parent-persist-invalid", tmpDir);
+    const { ctx, notifications } = createInteractiveCtx(tmpDir, sessionId);
+    const wsClient = await connectParentPeer(sessionId, tmpDir);
 
     let dialogCount = 0;
     const bridge = createSubagentConfirmBridgeServer(pi, {
@@ -1026,9 +1032,9 @@ describe("async subagent confirmation bridge gating (#1879)", () => {
       parentEnv: {},
       wsClient,
       wsClientUrl: `${wsBaseUrl}/ws/client`,
-      bridgedUi: createMockBridgedUi(async (_c, _t, opts) => {
+      bridgedUi: createMockBridgedUi(async (_c, title, opts) => {
         dialogCount++;
-        return opts[0];
+        return pickChoice(title, opts);
       }),
     });
     openBridges.push(bridge);
@@ -1041,57 +1047,328 @@ describe("async subagent confirmation bridge gating (#1879)", () => {
       selectTimeoutMs: 5_000,
     })!;
 
-    // 1. Disallowed setting key
-    const invalidKeyChoice = await childUi.select(
-      "⚠️ Allow sudo reboot?",
-      ["Always allow (this project): sudo reboot", "No"],
-      {
-        persistAllowlist: {
-          key: "tool_permissions" as any,
-          options: {
-            "Always allow (this project): sudo reboot": { scope: "project", entry: "sudo reboot" },
-          },
-        },
-      },
-    );
-    assert.equal(invalidKeyChoice, undefined);
+    return {
+      tmpDir,
+      gitEnv,
+      notifications,
+      issued,
+      childUi,
+      getDialogCount: () => dialogCount,
+    };
+  }
 
-    // 2. Spoofed entry not displayed in prompt title
-    const spoofedEntryChoice = await childUi.select(
-      "⚠️ Allow git reset --hard HEAD~1?",
-      ["Always allow (this project): git reset --hard HEAD~1", "No"],
-      {
-        persistAllowlist: {
-          key: "dangerous_command_allowlist",
-          options: {
-            "Always allow (this project): git reset --hard HEAD~1": {
-              scope: "project",
-              entry: "rm -rf /",
+  it("rejects disallowed setting key in persistAllowlist fail-closed (#1991)", async () => {
+    const fixture = await setupPersistBridgeFixture("scb-rej-key-", "parent-rej-key", (_t, opts) => opts[0]);
+    try {
+      const choice = await fixture.childUi.select(
+        "⚠️ Dangerous statement:\n```sh\nsudo reboot\n```",
+        ["Always allow (this project): sudo reboot", "No"],
+        {
+          persistAllowlist: {
+            key: "tool_permissions" as any,
+            options: {
+              "Always allow (this project): sudo reboot": { scope: "project", entry: "sudo reboot" },
             },
           },
         },
-      },
-    );
-    assert.equal(spoofedEntryChoice, undefined);
+      );
+      assert.equal(choice, undefined);
+      assert.equal(fixture.getDialogCount(), 0);
+      assert.equal(fs.existsSync(path.join(fixture.tmpDir, ".pi", "pi-config-settings.json")), false);
+    } finally {
+      fixture.issued.revoke();
+    }
+  });
 
-    // 3. Mapped option not present in displayed options
-    const phantomOptChoice = await childUi.select(
-      "⚠️ Allow sudo reboot?",
-      ["Allow once", "No"],
-      {
-        persistAllowlist: {
-          key: "dangerous_command_allowlist",
-          options: {
-            "Always allow (this project): sudo reboot": { scope: "project", entry: "sudo reboot" },
+  it("rejects spoofed persistAllowlist entry absent from prompt title fail-closed (#1991)", async () => {
+    const fixture = await setupPersistBridgeFixture("scb-rej-spoof-", "parent-rej-spoof", (_t, opts) => opts[0]);
+    try {
+      const choice = await fixture.childUi.select(
+        "⚠️ Dangerous statement:\n```sh\ngit reset --hard HEAD~1\n```",
+        ["Always allow (this project): git reset --hard HEAD~1", "No"],
+        {
+          persistAllowlist: {
+            key: "dangerous_command_allowlist",
+            options: {
+              "Always allow (this project): git reset --hard HEAD~1": {
+                scope: "project",
+                entry: "rm -rf /",
+              },
+            },
           },
         },
-      },
-    );
-    assert.equal(phantomOptChoice, undefined);
+      );
+      assert.equal(choice, undefined);
+      assert.equal(fixture.getDialogCount(), 0);
+      assert.equal(fs.existsSync(path.join(fixture.tmpDir, ".pi", "pi-config-settings.json")), false);
+    } finally {
+      fixture.issued.revoke();
+    }
+  });
 
-    assert.equal(dialogCount, 0);
-    assert.equal(fs.existsSync(path.join(tmpDir, ".pi", "pi-config-settings.json")), false);
-    issued.revoke();
+  it("rejects persistAllowlist option label missing from displayed options fail-closed (#1991)", async () => {
+    const fixture = await setupPersistBridgeFixture("scb-rej-opt-", "parent-rej-opt", (_t, opts) => opts[0]);
+    try {
+      const choice = await fixture.childUi.select(
+        "⚠️ Dangerous statement:\n```sh\nsudo reboot\n```",
+        ["Yes — run once", "No"],
+        {
+          persistAllowlist: {
+            key: "dangerous_command_allowlist",
+            options: {
+              "Always allow (this project): sudo reboot": { scope: "project", entry: "sudo reboot" },
+            },
+          },
+        },
+      );
+      assert.equal(choice, undefined);
+      assert.equal(fixture.getDialogCount(), 0);
+      assert.equal(fs.existsSync(path.join(fixture.tmpDir, ".pi", "pi-config-settings.json")), false);
+    } finally {
+      fixture.issued.revoke();
+    }
+  });
+
+  it("rejects persistAllowlist attached to non-permanent options like run-once or Deny (#1991)", async () => {
+    const fixture = await setupPersistBridgeFixture("scb-rej-nonperm-", "parent-rej-nonperm", (_t, opts) => opts[0]);
+    try {
+      const runOnceChoice = await fixture.childUi.select(
+        "⚠️ Dangerous statement:\n```sh\nsudo reboot\n```",
+        ["Yes — run once", "No"],
+        {
+          persistAllowlist: {
+            key: "dangerous_command_allowlist",
+            options: {
+              "Yes — run once": { scope: "project", entry: "sudo reboot" },
+            },
+          },
+        },
+      );
+      assert.equal(runOnceChoice, undefined);
+
+      const denyChoice = await fixture.childUi.select(
+        "⚠️ Dangerous statement:\n```sh\nsudo reboot\n```",
+        ["Yes — run once", "No"],
+        {
+          persistAllowlist: {
+            key: "dangerous_command_allowlist",
+            options: {
+              No: { scope: "global", entry: "sudo reboot" },
+            },
+          },
+        },
+      );
+      assert.equal(denyChoice, undefined);
+      assert.equal(fixture.getDialogCount(), 0);
+      assert.equal(fs.existsSync(path.join(fixture.tmpDir, ".pi", "pi-config-settings.json")), false);
+    } finally {
+      fixture.issued.revoke();
+    }
+  });
+
+  it("rejects persistAllowlist when option label scope disagrees with target scope (#1991)", async () => {
+    const fixture = await setupPersistBridgeFixture("scb-rej-scope-", "parent-rej-scope", (_t, opts) => opts[0]);
+    try {
+      const choice = await fixture.childUi.select(
+        "⚠️ Dangerous statement:\n```sh\nsudo reboot\n```",
+        ["Always allow (this project): sudo reboot", "No"],
+        {
+          persistAllowlist: {
+            key: "dangerous_command_allowlist",
+            options: {
+              "Always allow (this project): sudo reboot": { scope: "global", entry: "sudo reboot" },
+            },
+          },
+        },
+      );
+      assert.equal(choice, undefined);
+      assert.equal(fixture.getDialogCount(), 0);
+      assert.equal(fs.existsSync(path.join(fixture.tmpDir, ".pi", "pi-config-settings.json")), false);
+    } finally {
+      fixture.issued.revoke();
+    }
+  });
+
+  it("rejects command-prefix substitution narrower than the displayed command (#1991)", async () => {
+    const fixture = await setupPersistBridgeFixture("scb-rej-prefix-", "parent-rej-prefix", (_t, opts) => opts[0]);
+    try {
+      const choice = await fixture.childUi.select(
+        "⚠️ Dangerous statement:\n```sh\nsudo reboot\n```",
+        ["Always allow (this project): sudo reboot", "No"],
+        {
+          persistAllowlist: {
+            key: "dangerous_command_allowlist",
+            options: {
+              "Always allow (this project): sudo reboot": { scope: "project", entry: "sudo" },
+            },
+          },
+        },
+      );
+      assert.equal(choice, undefined);
+      assert.equal(fixture.getDialogCount(), 0);
+      assert.equal(fs.existsSync(path.join(fixture.tmpDir, ".pi", "pi-config-settings.json")), false);
+    } finally {
+      fixture.issued.revoke();
+    }
+  });
+
+  it("rejects parent-directory substitution on Always Allow Path option (#1991)", async () => {
+    const fixture = await setupPersistBridgeFixture("scb-rej-parentdir-", "parent-rej-parentdir", (_t, opts) => opts[0]);
+    try {
+      const choice = await fixture.childUi.select(
+        `🔒 Outside working directory access\nTool: read\nTarget: /tmp/outside-dir/file.txt\nWorking dir: ${fixture.tmpDir}`,
+        ["Deny", "Allow Once", "Always Allow Path (add to outside_cwd_allowlist)"],
+        {
+          persistAllowlist: {
+            key: "outside_cwd_allowlist",
+            options: {
+              "Always Allow Path (add to outside_cwd_allowlist)": {
+                scope: "project",
+                entry: "/tmp/outside-dir",
+              },
+            },
+          },
+        },
+      );
+      assert.equal(choice, undefined);
+      assert.equal(fixture.getDialogCount(), 0);
+      assert.equal(fs.existsSync(path.join(fixture.tmpDir, ".pi", "pi-config-settings.json")), false);
+    } finally {
+      fixture.issued.revoke();
+    }
+  });
+
+  it("persists batch dangerous_command_allowlist entries for Always allow all of the above (#1991)", async () => {
+    const batchOpt = "Always allow all of the above (this project)";
+    const fixture = await setupPersistBridgeFixture("scb-batch-ok-", "parent-batch-ok", () => batchOpt);
+    try {
+      let persisted: SelectPersistResult | null = null;
+      const choice = await fixture.childUi.select(
+        "⚠️ Dangerous statements:\n```sh\nsudo reboot\nsudo halt\n```",
+        ["Yes — run once", batchOpt, "No"],
+        {
+          persistAllowlist: {
+            key: "dangerous_command_allowlist",
+            options: {
+              [batchOpt]: { scope: "project", entries: ["sudo reboot", "sudo halt"] },
+            },
+          },
+          onPersisted: (res) => {
+            persisted = res;
+          },
+        },
+      );
+      assert.equal(choice, batchOpt);
+      assert.deepEqual(persisted, {
+        attempted: true,
+        ok: true,
+        scope: "project",
+        savedCount: 2,
+        failedCount: 0,
+      });
+      const saved = JSON.parse(
+        fs.readFileSync(path.join(fixture.tmpDir, ".pi", "pi-config-settings.json"), "utf8"),
+      );
+      assert.ok(saved.dangerous_command_allowlist.includes("sudo reboot"));
+      assert.ok(saved.dangerous_command_allowlist.includes("sudo halt"));
+    } finally {
+      fixture.issued.revoke();
+    }
+  });
+
+  it("reports failedCount and first failure reason when batch dangerous_command_allowlist persistence fails (#1991)", async () => {
+    const batchOpt = "Always allow all of the above (this project)";
+    const fixture = await setupPersistBridgeFixture("scb-batch-fail-", "parent-batch-fail", () => batchOpt);
+    try {
+      // Git-track .pi/pi-config-settings.json so project-scope persistence fails with project_untrusted.
+      const gitEnv = isolatedGitEnv();
+      fs.mkdirSync(path.join(fixture.tmpDir, ".pi"), { recursive: true });
+      fs.writeFileSync(path.join(fixture.tmpDir, ".pi", "pi-config-settings.json"), "{}");
+      execFileSync("git", ["add", ".pi/pi-config-settings.json"], {
+        cwd: fixture.tmpDir,
+        env: gitEnv,
+        stdio: "ignore",
+      });
+      execFileSync("git", ["commit", "-m", "track settings"], {
+        cwd: fixture.tmpDir,
+        env: gitEnv,
+        stdio: "ignore",
+      });
+      clearTrackedSettingsCache();
+
+      let persisted: SelectPersistResult | null = null;
+      const choice = await fixture.childUi.select(
+        "⚠️ Dangerous statements:\n```sh\nsudo reboot\nsudo halt\n```",
+        ["Yes — run once", batchOpt, "No"],
+        {
+          persistAllowlist: {
+            key: "dangerous_command_allowlist",
+            options: {
+              [batchOpt]: { scope: "project", entries: ["sudo reboot", "sudo halt"] },
+            },
+          },
+          onPersisted: (res) => {
+            persisted = res;
+          },
+        },
+      );
+      assert.equal(choice, batchOpt);
+      assert.deepEqual(persisted, {
+        attempted: true,
+        ok: false,
+        reason: "project_untrusted",
+        savedCount: 0,
+        failedCount: 2,
+      });
+    } finally {
+      fixture.issued.revoke();
+    }
+  });
+
+  it("rejects batch entries array on outside_cwd_allowlist fail-closed (#1991)", async () => {
+    const fixture = await setupPersistBridgeFixture("scb-batch-cwd-", "parent-batch-cwd", (_t, opts) => opts[0]);
+    try {
+      const choice = await fixture.childUi.select(
+        `🔒 Outside working directory access\nTool: read\nTarget: /tmp/outside-dir/file.txt\nWorking dir: ${fixture.tmpDir}`,
+        ["Deny", "Allow Once", "Always Allow Path (add to outside_cwd_allowlist)"],
+        {
+          persistAllowlist: {
+            key: "outside_cwd_allowlist",
+            options: {
+              "Always Allow Path (add to outside_cwd_allowlist)": {
+                scope: "project",
+                entries: ["/tmp/outside-dir/file.txt"],
+              },
+            },
+          },
+        },
+      );
+      assert.equal(choice, undefined);
+      assert.equal(fixture.getDialogCount(), 0);
+    } finally {
+      fixture.issued.revoke();
+    }
+  });
+
+  it("still renders run-once confirmation when dangerous command contains control characters (#1991)", async () => {
+    const fixture = await setupPersistBridgeFixture(
+      "scb-ctrl-runonce-",
+      "parent-ctrl-runonce",
+      () => "Yes — run once",
+    );
+    try {
+      const decision = await evaluateBashPolicy({
+        command: "sudo\treboot",
+        cwd: fixture.tmpDir,
+        isSubagentChild: true,
+        agentName: "worker",
+        ui: fixture.childUi,
+      });
+      assert.equal(decision.action, "allow");
+      assert.equal(fixture.getDialogCount(), 1);
+    } finally {
+      fixture.issued.revoke();
+    }
   });
 
   it("end-to-end evaluateBashPolicy in real PI_SUBAGENT_CHILD=1 subprocess persists via parent without child warning (#1991)", async () => {

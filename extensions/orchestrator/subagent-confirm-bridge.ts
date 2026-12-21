@@ -36,13 +36,19 @@ import {
 import { buildAfkDeferredApprovalNote, getAfkState } from "./afk-state.js";
 import {
   addDangerousAllowlistEntry,
+  normalizeDangerousStatement,
   type BashPolicyUi,
   type PersistAllowlistOptionTarget,
   type SelectCallOptions,
   type SelectPersistAllowlist,
   type SelectPersistResult,
 } from "./bash-policy.js";
-import { addOutsideCwdAllowlistEntry } from "./cwd-boundary.js";
+import {
+  addOutsideCwdAllowlistEntry,
+  CWD_CHOICE_ALWAYS_ALLOW_DIR,
+  CWD_CHOICE_ALWAYS_ALLOW_PATH,
+  CWD_CHOICE_ALWAYS_ALLOW_SYMLINK,
+} from "./cwd-boundary.js";
 import { ALLOWLIST_SETTING_KEYS, type AllowlistSettingKey } from "./settings-authority.js";
 import { CONFIRM_BRIDGE_URL_ENV, CONFIRM_BRIDGE_TOKEN_ENV } from "./subagent-child-spec.js";
 
@@ -160,14 +166,121 @@ function isPlainRecord(raw: unknown): raw is Record<string, unknown> {
   return Boolean(raw) && typeof raw === "object" && !Array.isArray(raw);
 }
 
+const DANGEROUS_PROJECT_SINGLE_PREFIX = "Always allow (this project): ";
+const DANGEROUS_GLOBAL_SINGLE_PREFIX = "Always allow (everywhere): ";
+const DANGEROUS_PROJECT_SINGLE_EXACT = "Always allow (this project)";
+const DANGEROUS_GLOBAL_SINGLE_EXACT = "Always allow (everywhere)";
+const DANGEROUS_PROJECT_BATCH_EXACT = "Always allow all of the above (this project)";
+const DANGEROUS_GLOBAL_BATCH_EXACT = "Always allow all of the above (everywhere)";
+
+interface ParsedPermanentOptionLabel {
+  expectedScope?: "project" | "global";
+  batchOnly: boolean;
+  /** Displayed statement label suffix (when option is `Always allow (...): <label>`). */
+  displayedCommandLabel?: string;
+  /** For `outside_cwd_allowlist`, whether `path.dirname(target)` is permitted (Directory option only). */
+  allowParentDir: boolean;
+}
+
 /**
- * Verify that an allowlist entry the child asks the parent to persist is visibly
- * shown to the human in the prompt title (prevents title/entry mismatch spoofing).
+ * Validate that a mapped option label explicitly promises permanent allowlist
+ * persistence for `key` and return its required scope and matching rules.
+ * Rejects run-once, session-only, deny, and unrecognized labels fail-closed.
  */
-function isAllowlistEntryVisibleInTitle(
+function parsePermanentApprovalOptionLabel(
+  key: AllowlistSettingKey,
+  optLabel: string,
+): ParsedPermanentOptionLabel | null {
+  if (key === "dangerous_command_allowlist") {
+    if (optLabel === DANGEROUS_PROJECT_SINGLE_EXACT) {
+      return { expectedScope: "project", batchOnly: false, allowParentDir: false };
+    }
+    if (optLabel === DANGEROUS_GLOBAL_SINGLE_EXACT) {
+      return { expectedScope: "global", batchOnly: false, allowParentDir: false };
+    }
+    if (optLabel.startsWith(DANGEROUS_PROJECT_SINGLE_PREFIX)) {
+      const suffix = optLabel.slice(DANGEROUS_PROJECT_SINGLE_PREFIX.length);
+      if (!suffix.trim()) return null;
+      return { expectedScope: "project", batchOnly: false, displayedCommandLabel: suffix, allowParentDir: false };
+    }
+    if (optLabel.startsWith(DANGEROUS_GLOBAL_SINGLE_PREFIX)) {
+      const suffix = optLabel.slice(DANGEROUS_GLOBAL_SINGLE_PREFIX.length);
+      if (!suffix.trim()) return null;
+      return { expectedScope: "global", batchOnly: false, displayedCommandLabel: suffix, allowParentDir: false };
+    }
+    if (optLabel === DANGEROUS_PROJECT_BATCH_EXACT) {
+      return { expectedScope: "project", batchOnly: true, allowParentDir: false };
+    }
+    if (optLabel === DANGEROUS_GLOBAL_BATCH_EXACT) {
+      return { expectedScope: "global", batchOnly: true, allowParentDir: false };
+    }
+    return null;
+  }
+
+  if (key === "outside_cwd_allowlist") {
+    if (optLabel === CWD_CHOICE_ALWAYS_ALLOW_PATH) {
+      return { batchOnly: false, allowParentDir: false };
+    }
+    if (optLabel === CWD_CHOICE_ALWAYS_ALLOW_DIR) {
+      return { batchOnly: false, allowParentDir: true };
+    }
+    return null;
+  }
+
+  if (key === "outside_symlinks_cwd_allowlist") {
+    if (optLabel === CWD_CHOICE_ALWAYS_ALLOW_SYMLINK) {
+      return { batchOnly: false, allowParentDir: false };
+    }
+    return null;
+  }
+
+  return null;
+}
+
+/** Extract shell code blocks fenced with ```` ```sh ```` from a prompt title. */
+function extractFencedShellBlocks(rawTitle: string): string[] {
+  const blocks: string[] = [];
+  const lines = rawTitle.split("\n");
+  let openFence: string | null = null;
+  let buf: string[] = [];
+  for (const line of lines) {
+    if (openFence === null) {
+      const m = line.match(/^(`{3,})sh$/);
+      if (m) {
+        openFence = m[1];
+        buf = [];
+      }
+    } else if (line === openFence) {
+      blocks.push(buf.join("\n"));
+      openFence = null;
+      buf = [];
+    } else {
+      buf.push(line);
+    }
+  }
+  return blocks;
+}
+
+/** Verify a displayed command option suffix matches the exact statement being persisted. */
+function commandEntryMatchesOptionLabel(entry: string, displayedLabel: string): boolean {
+  const withoutIndex = displayedLabel.replace(/ \(#\d+\)$/, "");
+  if (withoutIndex.endsWith("…")) {
+    const prefix = withoutIndex.slice(0, -1);
+    return prefix.length > 0 && entry.length > prefix.length && entry.startsWith(prefix);
+  }
+  return entry === withoutIndex;
+}
+
+/**
+ * Verify that an allowlist entry the child asks the parent to persist matches the
+ * exact displayed grant shown to the human in the prompt title and option label
+ * (prevents command-prefix, parent-directory, and title/entry mismatch spoofing).
+ */
+function isAllowlistEntryBoundToPrompt(
   key: AllowlistSettingKey,
   entry: string,
   rawTitle: string,
+  parsedLabel: ParsedPermanentOptionLabel,
 ): boolean {
   const clean = stripBridgeControlChars(entry, key === "dangerous_command_allowlist");
   if (clean !== entry || !clean.trim()) return false;
@@ -177,10 +290,8 @@ function isAllowlistEntryVisibleInTitle(
     for (const match of rawTitle.matchAll(/^Target:\s+(.+)$/gm)) {
       if (match[1]) targets.push(match[1].trim());
     }
-    if (targets.length > 0) {
-      return targets.some((t) => entry === t || entry === path.dirname(t));
-    }
-    return entry !== "/" && entry !== "\\" && rawTitle.includes(entry);
+    if (targets.length === 0) return false;
+    return targets.some((t) => entry === t || (parsedLabel.allowParentDir && entry === path.dirname(t)));
   }
 
   if (key === "outside_symlinks_cwd_allowlist") {
@@ -188,13 +299,29 @@ function isAllowlistEntryVisibleInTitle(
     for (const match of rawTitle.matchAll(/^Symlink:\s+(.+)$/gm)) {
       if (match[1]) symlinks.push(match[1].trim());
     }
-    if (symlinks.length > 0) {
-      return symlinks.includes(entry);
-    }
-    return rawTitle.includes(entry);
+    if (symlinks.length === 0) return false;
+    return symlinks.includes(entry);
   }
 
-  return rawTitle.includes(entry);
+  // dangerous_command_allowlist
+  if (
+    parsedLabel.displayedCommandLabel !== undefined &&
+    !commandEntryMatchesOptionLabel(entry, parsedLabel.displayedCommandLabel)
+  ) {
+    return false;
+  }
+
+  const blocks = extractFencedShellBlocks(rawTitle);
+  if (blocks.length === 0) return false;
+  for (const block of blocks) {
+    if (`\n${block}\n`.includes(`\n${entry}\n`) || normalizeDangerousStatement(block) === entry) {
+      return true;
+    }
+    for (const line of block.split("\n")) {
+      if (normalizeDangerousStatement(line) === entry) return true;
+    }
+  }
+  return false;
 }
 
 function validatePersistAllowlist(
@@ -228,6 +355,10 @@ function validatePersistAllowlist(
     if (stripBridgeControlChars(optLabel, false) !== optLabel || !displayedOptionSet.has(optLabel)) {
       return { ok: false, reason: "persistAllowlist option label not present in displayed options" };
     }
+    const parsedLabel = parsePermanentApprovalOptionLabel(allowlistKey, optLabel);
+    if (!parsedLabel) {
+      return { ok: false, reason: "persistAllowlist option label does not denote permanent approval" };
+    }
     if (!isPlainRecord(rawTarget)) {
       return { ok: false, reason: "persistAllowlist target must be an object" };
     }
@@ -235,10 +366,19 @@ function validatePersistAllowlist(
     if (scope !== "project" && scope !== "global") {
       return { ok: false, reason: "invalid persistAllowlist scope" };
     }
+    if (parsedLabel.expectedScope && scope !== parsedLabel.expectedScope) {
+      return { ok: false, reason: "persistAllowlist target scope disagrees with displayed option label" };
+    }
     const hasEntry = rawTarget.entry !== undefined;
     const hasEntries = rawTarget.entries !== undefined;
     if (hasEntry === hasEntries) {
       return { ok: false, reason: "persistAllowlist target must specify exactly one of entry or entries" };
+    }
+    if (parsedLabel.batchOnly && !hasEntries) {
+      return { ok: false, reason: "batch permanent option requires entries array" };
+    }
+    if (!parsedLabel.batchOnly && hasEntries) {
+      return { ok: false, reason: "single permanent option cannot carry batch entries array" };
     }
 
     if (hasEntry) {
@@ -250,8 +390,8 @@ function validatePersistAllowlist(
       ) {
         return { ok: false, reason: "invalid persistAllowlist entry" };
       }
-      if (!isAllowlistEntryVisibleInTitle(allowlistKey, rawTarget.entry, rawTitle)) {
-        return { ok: false, reason: "persistAllowlist entry is not visibly displayed in prompt title" };
+      if (!isAllowlistEntryBoundToPrompt(allowlistKey, rawTarget.entry, rawTitle, parsedLabel)) {
+        return { ok: false, reason: "persistAllowlist entry is not bound to displayed prompt grant" };
       }
       validatedOptions[optLabel] = { scope, entry: rawTarget.entry };
     } else {
@@ -272,9 +412,9 @@ function validatePersistAllowlist(
           item.trim().length === 0 ||
           item.length > MAX_TITLE_CHARS ||
           item.includes("\0") ||
-          !isAllowlistEntryVisibleInTitle(allowlistKey, item, rawTitle)
+          !isAllowlistEntryBoundToPrompt(allowlistKey, item, rawTitle, parsedLabel)
         ) {
-          return { ok: false, reason: "invalid or undisplayed batch persistAllowlist entry" };
+          return { ok: false, reason: "invalid or unbound batch persistAllowlist entry" };
         }
         cleanEntries.push(item);
       }
