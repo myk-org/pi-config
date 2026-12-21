@@ -500,6 +500,240 @@ describe("widget-visibility settings, state, shortcuts, headers", () => {
     });
     assert.ok(visibleWidth(line) <= 46, `expected visibleWidth <= 46, got ${visibleWidth(line)}: ${line}`);
   });
+
+  it("formats expanded COMS top border with local/remote peer breakdown and omits breakdown at 0 peers (#1984)", () => {
+    const cases: Array<{
+      label: string;
+      width: number;
+      pendingCount: number;
+      peerCount: number;
+      localCount: number;
+      remoteCount: number;
+      expected: RegExp;
+      forbidBreakdown?: boolean;
+    }> = [
+      {
+        label: "mixed local and remote",
+        width: 90,
+        pendingCount: 2,
+        peerCount: 5,
+        localCount: 1,
+        remoteCount: 4,
+        expected: /^┏━ coms \[alt\+c collapse\] \[5 peers\] \[1 local, 4 remote\] ━+ peer-ui \(2 pending\) ━┓$/,
+      },
+      {
+        label: "all local",
+        width: 90,
+        pendingCount: 1,
+        peerCount: 3,
+        localCount: 3,
+        remoteCount: 0,
+        expected: /^┏━ coms \[alt\+c collapse\] \[3 peers\] \[3 local, 0 remote\] ━+ peer-ui \(1 pending\) ━┓$/,
+      },
+      {
+        label: "all remote",
+        width: 90,
+        pendingCount: 0,
+        peerCount: 4,
+        localCount: 0,
+        remoteCount: 4,
+        expected: /^┏━ coms \[alt\+c collapse\] \[4 peers\] \[0 local, 4 remote\] ━+ peer-ui \(0 pending\) ━┓$/,
+      },
+      {
+        label: "0 peers omits breakdown",
+        width: 90,
+        pendingCount: 0,
+        peerCount: 0,
+        localCount: 0,
+        remoteCount: 0,
+        expected: /^┏━ coms \[alt\+c collapse\] \[0 peers\] ━+ peer-ui \(0 pending\) ━┓$/,
+        forbidBreakdown: true,
+      },
+    ];
+
+    for (const c of cases) {
+      const line = formatComsTopBorder({
+        width: c.width,
+        identity: { name: "peer-ui", color: "#ff8800" },
+        pendingCount: c.pendingCount,
+        shortcutHint: "alt+c",
+        peerCount: c.peerCount,
+        localCount: c.localCount,
+        remoteCount: c.remoteCount,
+        theme,
+        colorizeName: (_col, text) => text,
+      });
+      assert.equal(visibleWidth(line), c.width, `${c.label}: exact visibleWidth`);
+      assert.match(line, c.expected, `${c.label}: expected header format`);
+      if (c.forbidBreakdown) {
+        assert.doesNotMatch(line, /\[0 local, 0 remote\]/, `${c.label}: omits 0/0 breakdown`);
+      }
+    }
+  });
+
+  it("progressively degrades expanded COMS top border breakdown before shortcut hint and peer count (#1984)", () => {
+    const cases: Array<{
+      label: string;
+      width: number;
+      shortcutHint: string | null;
+      expected: RegExp;
+    }> = [
+      {
+        label: "wide keeps hint + peers + breakdown",
+        width: 84,
+        shortcutHint: "alt+c",
+        expected: /^┏━ coms \[alt\+c collapse\] \[5 peers\] \[1 local, 4 remote\] ━+ peer-ui \(2 pending\) ━┓$/,
+      },
+      {
+        label: "medium drops breakdown first while keeping hint + peers",
+        width: 68,
+        shortcutHint: "alt+c",
+        expected: /^┏━ coms \[alt\+c collapse\] \[5 peers\] ━+ peer-ui \(2 pending\) ━┓$/,
+      },
+      {
+        label: "medium-narrow drops hint while keeping peers",
+        width: 52,
+        shortcutHint: "alt+c",
+        expected: /^┏━ coms \[5 peers\] ━+ peer-ui \(2 pending\) ━┓$/,
+      },
+      {
+        label: "narrow drops peers cleanly",
+        width: 40,
+        shortcutHint: "alt+c",
+        expected: /^┏━ coms ━+ peer-ui \(2 pending\) ━┓$/,
+      },
+      {
+        label: "no shortcut hint keeps peers + breakdown when wide enough",
+        width: 68,
+        shortcutHint: null,
+        expected: /^┏━ coms \[5 peers\] \[1 local, 4 remote\] ━+ peer-ui \(2 pending\) ━┓$/,
+      },
+      {
+        label: "no shortcut hint drops breakdown before dropping peers",
+        width: 56,
+        shortcutHint: null,
+        expected: /^┏━ coms \[5 peers\] ━+ peer-ui \(2 pending\) ━┓$/,
+      },
+      {
+        label: "no shortcut hint drops peers cleanly on narrow width",
+        width: 40,
+        shortcutHint: null,
+        expected: /^┏━ coms ━+ peer-ui \(2 pending\) ━┓$/,
+      },
+    ];
+
+    for (const c of cases) {
+      const line = formatComsTopBorder({
+        width: c.width,
+        identity: { name: "peer-ui", color: "#ff8800" },
+        pendingCount: 2,
+        shortcutHint: c.shortcutHint,
+        peerCount: 5,
+        localCount: 1,
+        remoteCount: 4,
+        theme,
+        colorizeName: (_col, text) => text,
+      });
+      assert.equal(visibleWidth(line), c.width, `${c.label}: exact visibleWidth`);
+      assert.match(line, c.expected, `${c.label}: expected degraded format`);
+    }
+  });
+
+  it("formats collapsed COMS header with local/remote breakdown, 0-peer omission, and graceful degradation (#1984)", () => {
+    const countCases: Array<{
+      label: string;
+      width: number;
+      pendingCount: number;
+      peerCount: number;
+      localCount: number;
+      remoteCount: number;
+      busyCount: number;
+      expected: RegExp;
+      forbidBreakdown?: boolean;
+    }> = [
+      {
+        label: "mixed breakdown wide",
+        width: 105,
+        pendingCount: 2,
+        peerCount: 5,
+        localCount: 1,
+        remoteCount: 4,
+        busyCount: 3,
+        expected: /^┏━ coms \[alt\+c expand\] · 5 peers \[1 local, 4 remote\] \(3 busy\) ━+ fm-audit \(2 pending\) ━┓$/,
+      },
+      {
+        label: "all local",
+        width: 105,
+        pendingCount: 1,
+        peerCount: 3,
+        localCount: 3,
+        remoteCount: 0,
+        busyCount: 1,
+        expected: /^┏━ coms \[alt\+c expand\] · 3 peers \[3 local, 0 remote\] \(1 busy\) ━+ fm-audit \(1 pending\) ━┓$/,
+      },
+      {
+        label: "all remote",
+        width: 105,
+        pendingCount: 0,
+        peerCount: 4,
+        localCount: 0,
+        remoteCount: 4,
+        busyCount: 2,
+        expected: /^┏━ coms \[alt\+c expand\] · 4 peers \[0 local, 4 remote\] \(2 busy\) ━+ fm-audit \(0 pending\) ━┓$/,
+      },
+      {
+        label: "0 peers omits breakdown",
+        width: 105,
+        pendingCount: 0,
+        peerCount: 0,
+        localCount: 0,
+        remoteCount: 0,
+        busyCount: 0,
+        expected: /^┏━ coms \[alt\+c expand\] · 0 peers \(0 busy\) ━+ fm-audit \(0 pending\) ━┓$/,
+        forbidBreakdown: true,
+      },
+      {
+        label: "medium width drops breakdown first while keeping hint + peer/busy counts",
+        width: 76,
+        pendingCount: 2,
+        peerCount: 5,
+        localCount: 1,
+        remoteCount: 4,
+        busyCount: 3,
+        expected: /^┏━ coms \[alt\+c expand\] · 5 peers \(3 busy\) ━+ fm-audit \(2 pending\) ━┓$/,
+      },
+      {
+        label: "narrower width drops hint while keeping peer/busy counts",
+        width: 60,
+        pendingCount: 2,
+        peerCount: 5,
+        localCount: 1,
+        remoteCount: 4,
+        busyCount: 3,
+        expected: /^┏━ coms · 5 peers \(3 busy\) ━+ fm-audit \(2 pending\) ━┓$/,
+      },
+    ];
+
+    for (const c of countCases) {
+      const line = formatComsCollapsedHeader({
+        width: c.width,
+        identity: { name: "fm-audit", color: "#ff8800" },
+        pendingCount: c.pendingCount,
+        shortcutHint: "alt+c",
+        peerCount: c.peerCount,
+        localCount: c.localCount,
+        remoteCount: c.remoteCount,
+        busyCount: c.busyCount,
+        theme,
+        colorizeName: (_col, text) => text,
+      });
+      assert.equal(visibleWidth(line), c.width, `${c.label}: exact visibleWidth`);
+      assert.match(line, c.expected, `${c.label}: expected collapsed header format`);
+      if (c.forbidBreakdown) {
+        assert.doesNotMatch(line, /\[0 local, 0 remote\]/, `${c.label}: omits 0/0 breakdown`);
+      }
+    }
+  });
 });
 
 describe("TaskWidget collapse/expand rendering", () => {

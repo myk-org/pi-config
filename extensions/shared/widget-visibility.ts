@@ -517,6 +517,10 @@ export interface ComsTopBorderInput {
   shortcutHint: string | null;
   /** Connected peer count rendered as `[N peers]` / `[1 peer]` in the expanded top border (#1682). */
   peerCount?: number;
+  /** Connected peers running on the hub host, rendered with `remoteCount` as `[L local, R remote]` (#1984). */
+  localCount?: number;
+  /** Connected peers running on remote hosts, rendered with `localCount` as `[L local, R remote]` (#1984). */
+  remoteCount?: number;
   theme: Pick<Theme, "fg">;
   colorizeName?: (color: string, text: string) => string;
 }
@@ -529,7 +533,19 @@ export interface ComsCollapsedHeaderInput extends ComsTopBorderInput {
 function renderComsHeaderLine(
   input: ComsTopBorderInput & { mode: WidgetMode; peerCount?: number; busyCount?: number },
 ): string {
-  const { width, identity, pendingCount, shortcutHint, theme, colorizeName, mode, peerCount, busyCount } = input;
+  const {
+    width,
+    identity,
+    pendingCount,
+    shortcutHint,
+    theme,
+    colorizeName,
+    mode,
+    peerCount,
+    busyCount,
+    localCount,
+    remoteCount,
+  } = input;
   const safeWidth = Math.max(0, width);
   if (safeWidth < 12) return theme.fg("dim", "━".repeat(safeWidth));
 
@@ -542,30 +558,62 @@ function renderComsHeaderLine(
   const hintLabel = formatWidgetShortcutHint(shortcutHint, mode);
   const hintVisLen = hintLabel ? visibleWidth(hintLabel) + 1 : 0;
 
-  const normalizedPeerCount =
-    typeof peerCount === "number" && Number.isFinite(peerCount)
-      ? Math.max(0, Math.floor(peerCount))
-      : undefined;
+  const normalizeCount = (n: number | undefined): number | undefined =>
+    typeof n === "number" && Number.isFinite(n) ? Math.max(0, Math.floor(n)) : undefined;
+  const normalizedPeerCount = normalizeCount(peerCount);
+  const normalizedLocalCount = normalizeCount(localCount);
+  const normalizedRemoteCount = normalizeCount(remoteCount);
   const hasCollapsedCounts = normalizedPeerCount !== undefined && busyCount !== undefined;
   const hasExpandedPeerCount = normalizedPeerCount !== undefined && busyCount === undefined;
   const hasCounts = hasCollapsedCounts || hasExpandedPeerCount;
+  const hasBreakdown =
+    hasCounts &&
+    normalizedPeerCount! > 0 &&
+    normalizedLocalCount !== undefined &&
+    normalizedRemoteCount !== undefined;
   const peerPlain = hasCounts ? `${normalizedPeerCount} ${normalizedPeerCount === 1 ? "peer" : "peers"}` : "";
   const busyPlain = hasCollapsedCounts ? `(${busyCount} busy)` : "";
-  const countsPlain = hasCollapsedCounts
+  const breakdownInner = hasBreakdown ? `${normalizedLocalCount} local, ${normalizedRemoteCount} remote` : "";
+
+  const countsPlainNoBreakdown = hasCollapsedCounts
     ? `· ${peerPlain} ${busyPlain} `
     : hasExpandedPeerCount
       ? `[${peerPlain}] `
       : "";
-  const countsVisLen = visibleWidth(countsPlain);
-  const countsStyled = hasCollapsedCounts
-    ? theme.fg("dim", "· ") +
-      theme.fg("accent", peerPlain) +
-      " " +
-      (busyCount! > 0 ? theme.fg("warning", busyPlain) : theme.fg("dim", busyPlain)) +
-      " "
+  const countsPlainWithBreakdown = hasBreakdown
+    ? hasCollapsedCounts
+      ? `· ${peerPlain} [${breakdownInner}] ${busyPlain} `
+      : `[${peerPlain}] [${breakdownInner}] `
+    : countsPlainNoBreakdown;
+  const countsVisLenNoBreakdown = visibleWidth(countsPlainNoBreakdown);
+  const countsVisLenWithBreakdown = visibleWidth(countsPlainWithBreakdown);
+
+  const busyStyled = hasCollapsedCounts
+    ? busyCount! > 0
+      ? theme.fg("warning", busyPlain)
+      : theme.fg("dim", busyPlain)
+    : "";
+  const countsStyledNoBreakdown = hasCollapsedCounts
+    ? theme.fg("dim", "· ") + theme.fg("accent", peerPlain) + " " + busyStyled + " "
     : hasExpandedPeerCount
       ? theme.fg("dim", "[") + theme.fg("accent", peerPlain) + theme.fg("dim", "] ")
       : "";
+  const countsStyledWithBreakdown = hasBreakdown
+    ? hasCollapsedCounts
+      ? theme.fg("dim", "· ") +
+        theme.fg("accent", peerPlain) +
+        " " +
+        theme.fg("dim", "[") +
+        theme.fg("muted", breakdownInner) +
+        theme.fg("dim", "] ") +
+        busyStyled +
+        " "
+      : theme.fg("dim", "[") +
+        theme.fg("accent", peerPlain) +
+        theme.fg("dim", "] [") +
+        theme.fg("muted", breakdownInner) +
+        theme.fg("dim", "] ")
+    : countsStyledNoBreakdown;
 
   const buildRightTag = (): string => {
     if (!identity) return "";
@@ -575,20 +623,35 @@ function renderComsHeaderLine(
   };
 
   // Try progressively narrower combinations while keeping exact safeWidth column alignment:
-  // 1) hint + counts + identity, 2) counts + identity, 3) hint + identity, 4) identity only.
+  // 1) hint + counts + breakdown, 2) hint + counts, 3) counts, 4) hint, 5) bare.
+  const hasHint = Boolean(hintLabel);
+  const rawCandidates: Array<{ showHint: boolean; showCounts: boolean; showBreakdown: boolean }> = [
+    { showHint: hasHint, showCounts: hasCounts, showBreakdown: hasBreakdown },
+    ...(hasCounts && hasBreakdown ? [{ showHint: hasHint, showCounts: true, showBreakdown: false }] : []),
+    ...(hasCounts ? [{ showHint: false, showCounts: true, showBreakdown: false }] : []),
+    ...(hasHint ? [{ showHint: true, showCounts: false, showBreakdown: false }] : []),
+    { showHint: false, showCounts: false, showBreakdown: false },
+  ];
+  const seenCandidates = new Set<string>();
+  const candidates = rawCandidates.filter((c) => {
+    const key = `${c.showHint ? 1 : 0}${c.showCounts ? 1 : 0}${c.showBreakdown ? 1 : 0}`;
+    if (seenCandidates.has(key)) return false;
+    seenCandidates.add(key);
+    return true;
+  });
+
   if (identity) {
-    const candidates: Array<{ showHint: boolean; showCounts: boolean }> = [
-      { showHint: Boolean(hintLabel), showCounts: hasCounts },
-      ...(hintLabel && hasCounts ? [{ showHint: false, showCounts: true }] : []),
-      ...(hintLabel && hasCounts ? [{ showHint: true, showCounts: false }] : []),
-      { showHint: false, showCounts: false },
-    ];
     for (const c of candidates) {
+      const countsVisLen = c.showBreakdown ? countsVisLenWithBreakdown : countsVisLenNoBreakdown;
       const extraLen = (c.showHint ? hintVisLen : 0) + (c.showCounts ? countsVisLen : 0);
       const remaining = safeWidth - 9 /* "┏━ coms ━" */ - extraLen - rightTagVisLen - 1 /* "┓" */;
       if (remaining >= 1) {
         const hintPart = c.showHint ? theme.fg("dim", `${hintLabel} `) : "";
-        const countsPart = c.showCounts ? countsStyled : "";
+        const countsPart = c.showCounts
+          ? c.showBreakdown
+            ? countsStyledWithBreakdown
+            : countsStyledNoBreakdown
+          : "";
         const middle = theme.fg("dim", "━".repeat(remaining));
         return truncateToWidth(
           left + hintPart + countsPart + leftFill + middle + buildRightTag() + theme.fg("dim", "┓"),
@@ -599,18 +662,17 @@ function renderComsHeaderLine(
   }
 
   // Fallback without identity tag (narrow terminal or no identity)
-  const fallbackCandidates: Array<{ showHint: boolean; showCounts: boolean }> = [
-    { showHint: Boolean(hintLabel), showCounts: hasCounts },
-    ...(hintLabel && hasCounts ? [{ showHint: false, showCounts: true }] : []),
-    ...(hintLabel ? [{ showHint: true, showCounts: false }] : []),
-    { showHint: false, showCounts: false },
-  ];
-  for (const c of fallbackCandidates) {
+  for (const c of candidates) {
+    const countsVisLen = c.showBreakdown ? countsVisLenWithBreakdown : countsVisLenNoBreakdown;
     const extraLen = (c.showHint ? hintVisLen : 0) + (c.showCounts ? countsVisLen : 0);
     const fallbackRemaining = safeWidth - 2 /* "┏━" */ - 6 /* " coms " */ - extraLen - 1 /* "┓" */;
     if (fallbackRemaining >= 1 || (!c.showHint && !c.showCounts)) {
       const hintPart = c.showHint ? theme.fg("dim", `${hintLabel} `) : "";
-      const countsPart = c.showCounts ? countsStyled : "";
+      const countsPart = c.showCounts
+        ? c.showBreakdown
+          ? countsStyledWithBreakdown
+          : countsStyledNoBreakdown
+        : "";
       return truncateToWidth(
         left + hintPart + countsPart + theme.fg("dim", "━".repeat(Math.max(0, fallbackRemaining)) + "┓"),
         safeWidth,
@@ -620,12 +682,12 @@ function renderComsHeaderLine(
   return truncateToWidth(left + theme.fg("dim", "┓"), safeWidth);
 }
 
-/** Render the expanded COMS top border: `┏━ coms [<key> collapse] [N peers] ━━━ <self> (Y pending) ━┓`. */
+/** Render the expanded COMS top border: `┏━ coms [<key> collapse] [N peers] [L local, R remote] ━━━ <self> (Y pending) ━┓`. */
 export function formatComsTopBorder(input: ComsTopBorderInput): string {
   return renderComsHeaderLine({ ...input, mode: "expanded" });
 }
 
-/** Render the 1-line collapsed COMS header: `┏━ coms [<key> expand] · N peers (X busy) ━━━ <self> (Y pending) ━┓`. */
+/** Render the 1-line collapsed COMS header: `┏━ coms [<key> expand] · N peers [L local, R remote] (X busy) ━━━ <self> (Y pending) ━┓`. */
 export function formatComsCollapsedHeader(input: ComsCollapsedHeaderInput): string {
   return renderComsHeaderLine({ ...input, mode: "collapsed" });
 }

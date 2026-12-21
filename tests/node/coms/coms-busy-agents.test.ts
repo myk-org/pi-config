@@ -158,7 +158,7 @@ describe("createComsPeerRuntime live busy-agent rendering (#1509)", () => {
 		assert.match(table, /^2 peer\(s\) \(1 busy\):/);
 		assert.equal(isPeerBusy(rows.find((r) => r.name === "async-worker")!), true);
 		assert.equal(isPeerBusy(rows.find((r) => r.name === "idle-worker")!), false);
-		assert.match((widgetFactory(null, plainTheme).render(120) as string[])[0] ?? "", /2 peers \(1 busy\)/);
+		assert.match((widgetFactory(null, plainTheme).render(120) as string[])[0] ?? "", /2 peers \[2 local, 0 remote\] \(1 busy\)/);
 	});
 
 	it("renders [remote · <machine>] badge next to remote peers in TUI coms-pool widget", async () => {
@@ -226,6 +226,7 @@ describe("createComsPeerRuntime live busy-agent rendering (#1509)", () => {
 
 			assert.ok(widgetFactory, "expected coms-pool widget factory to be installed");
 			const lines = widgetFactory(null, plainTheme).render(140) as string[];
+			assert.match(lines[0] ?? "", /\[2 peers\] \[1 local, 1 remote\]/);
 			const remoteLine = lines.find((l) => l.includes("fix-1949-afk")) ?? "";
 			const localLine = lines.find((l) => l.includes("local-peer")) ?? "";
 			assert.match(remoteLine, /fix-1949-afk\s+\[remote · mediaserver\]/);
