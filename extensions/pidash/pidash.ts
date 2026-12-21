@@ -34,6 +34,7 @@ import {
 } from "../shared/daemon-manager.js";
 import {
   clearSettingsCache,
+  getRemoteHubConfig,
   getSetting,
   isRemoteHubMode,
   resolveSetting,
@@ -1320,10 +1321,12 @@ export function registerPidash(
     PI_COMS_CONTAINER_NAME: process.env.PI_COMS_CONTAINER_NAME,
     PI_COMS_PARENT_SESSION_ID: process.env.PI_COMS_PARENT_SESSION_ID,
     PI_WS_URL: process.env.PI_WS_URL,
+    PI_WS_REMOTE_URL: process.env.PI_WS_REMOTE_URL,
     PI_WS_HOST: process.env.PI_WS_HOST,
     PI_WS_PORT: process.env.PI_WS_PORT,
     PI_WS_BIND: process.env.PI_WS_BIND,
     PI_WS_TOKEN: process.env.PI_WS_TOKEN,
+    PI_WS_REMOTE_TOKEN: process.env.PI_WS_REMOTE_TOKEN,
     PI_WS_LOCKFILE: process.env.PI_WS_LOCKFILE,
   };
   const projectCwd = process.cwd();
@@ -1372,8 +1375,36 @@ export function registerPidash(
     }
     return resolveLocalProbeHost(getPiWsBind(ctx));
   };
-  const getPiWsToken = (): string | undefined =>
-    opts.wsHubToken?.trim() || (registrationEnv.PI_WS_TOKEN || "").trim() || undefined;
+  const getPiWsToken = (ctx?: any): string | undefined =>
+    opts.wsHubToken?.trim() ||
+    (registrationEnv.PI_WS_TOKEN || "").trim() ||
+    (registrationEnv.PI_WS_REMOTE_TOKEN || "").trim() ||
+    getRemoteHubConfig(getPidashCwd(ctx))?.token ||
+    undefined;
+  const resolveExplicitWsHubTarget = (
+    ctx?: any,
+  ): { url: string; host: string; port: number; secure: boolean } | null => {
+    const raw =
+      opts.wsHubUrl?.trim() ||
+      (registrationEnv.PI_WS_URL || "").trim() ||
+      (registrationEnv.PI_WS_REMOTE_URL || "").trim() ||
+      getRemoteHubConfig(getPidashCwd(ctx))?.url ||
+      "";
+    if (!raw) return null;
+    try {
+      const parsed = new URL(raw);
+      const secure = parsed.protocol === "wss:" || parsed.protocol === "https:";
+      if (!parsed.pathname || parsed.pathname === "/") {
+        parsed.pathname = "/ws/peer";
+      }
+      const host = parsed.hostname.replace(/^\[|\]$/g, "");
+      const port = parsed.port ? Number(parsed.port) : secure ? 443 : 80;
+      if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) return null;
+      return { url: parsed.toString(), host, port, secure };
+    } catch {
+      return null;
+    }
+  };
   const getPidashBind = (ctx?: any): string => {
     const cwd = getPidashCwd(ctx);
     const piWsSetting = resolveSetting(cwd, "pi_ws_bind");
@@ -2651,18 +2682,18 @@ export function registerPidash(
     getDisplayUrl: (port, ctx) => getPidashDisplayUrl(port, ctx),
     isEnabled: (ctx) => isPidashEnabled(ctx),
     isRemoteHubMode: (ctx) => isRemoteHubMode(ctx?.cwd || process.cwd()),
-    allowConnectInRemoteHubMode: true,
+    allowRemoteHubConnect: true,
     unrefSocket: isSubagentChild,
     startFailureHint: " — check ~/.pi/pidash-server.log",
     strictCommandUsage: true,
     wsPath: "/ws/peer",
     formatOutbound: encodeRuntimeFrame,
     getWsTarget: (ctx) => {
-      const token = getPiWsToken();
+      const token = getPiWsToken(ctx);
       const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
-      const explicitUrl = opts.wsHubUrl?.trim() || (registrationEnv.PI_WS_URL || "").trim();
-      if (explicitUrl) {
-        return { url: explicitUrl, ...(headers ? { headers } : {}) };
+      const explicitTarget = resolveExplicitWsHubTarget(ctx);
+      if (explicitTarget) {
+        return { url: explicitTarget.url, ...(headers ? { headers } : {}) };
       }
       return {
         host: getPiWsHost(ctx),
@@ -2707,7 +2738,8 @@ export function registerPidash(
     shouldConnectCtx: (ctx) => isPidashEnabled(ctx) && canConnectCtx(ctx),
     // Only interactive TUI sessions targeting the local host auto-spawn pidash-server; supervised
     // COMS RPC peers, live subagent children (#1610), containerized peers (`PI_COMS_CONTAINER_NAME`,
-    // `PI_WS_HOST=...`, or `PI_PIDASH_HOST=...`), and `node:test` runs (#1653) never auto-spawn locally.
+    // `PI_WS_HOST=...`, or `PI_PIDASH_HOST=...`), remote-hub sessions (`PI_WS_REMOTE_URL`), and
+    // `node:test` runs (#1653) never auto-spawn locally.
     shouldAutoSpawn: (ctx) =>
       (!isNodeTest || Boolean(opts.probeHealthDetailsFn)) &&
       !isSubagentChild &&
@@ -2718,13 +2750,14 @@ export function registerPidash(
       (!hasExplicitHostEnv || isLocalDaemonHost(getPidashHost(ctx))),
 
     async findRunningPort(ctx) {
-      // Non-TUI / subagent / remote-hub / test callers connect directly to pi-ws-server /ws/peer
-      // without requiring local pidash-server (19190) to be up.
+      // Non-TUI / subagent / containerized / remote-hub / test callers connect directly to
+      // pi-ws-server /ws/peer without requiring a local pidash-server (19190) to be up.
+      const remoteHubMode = isRemoteHubMode(ctx?.cwd || process.cwd());
       const probeHubDirectly =
+        remoteHubMode ||
         (isNodeTest && !opts.probeHealthDetailsFn) ||
         isSubagentChild ||
         isContainerizedPeer ||
-        isRemoteHubMode(ctx?.cwd || process.cwd()) ||
         ctx?.mode !== "tui";
       if (probeHubDirectly) {
         const bridgeKey = resolveBridgeSessionKey(ctx);
@@ -2735,11 +2768,20 @@ export function registerPidash(
         ) {
           return getPiWsPort(ctx);
         }
-        const wsPort = getPiWsPort(ctx);
-        const wsHost = getPiWsHost(ctx);
+        let wsPort = getPiWsPort(ctx);
+        let wsHost = getPiWsHost(ctx);
+        let wsSecure = false;
+        if (remoteHubMode) {
+          const explicitTarget = resolveExplicitWsHubTarget(ctx);
+          if (explicitTarget) {
+            wsHost = explicitTarget.host;
+            wsPort = explicitTarget.port;
+            wsSecure = explicitTarget.secure;
+          }
+        }
         const ok = opts.probeHealthFn
           ? await opts.probeHealthFn(wsPort)
-          : await checkHealth(wsPort, wsHost, isSubagentChild);
+          : await checkHealth(wsPort, wsHost, isSubagentChild || remoteHubMode, wsSecure);
         return ok ? wsPort : null;
       }
       const uiPort = getPidashPort(ctx);

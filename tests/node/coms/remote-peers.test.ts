@@ -4,7 +4,7 @@
  * and /coms-machines single-key removal.
  */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as path from "node:path";
@@ -35,6 +35,11 @@ import type {
   RemoteMachineProbeResult,
   RemoteMachineRecord,
 } from "../../../extensions/shared/remote-machines.js";
+import {
+  DEFAULT_PASSTHROUGH_ENV_KEYS,
+  collectHostQodoAuthFiles,
+  rewriteRemotePodmanSettingsJson,
+} from "../../../extensions/coms/podman-peer-helpers.js";
 import { createRexIdentityFileEnv, type RexRunner } from "../../../extensions/shared/rex-remote.js";
 import { fakeCommandCtx, fakeCustom, type FakeCustomFactory } from "../helpers/fake-extension-ctx.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -898,5 +903,474 @@ describe("openComsMachinesOverlay single-key x removal", () => {
     assert.equal(inputPrompts.length, 1);
     assert.match(inputPrompts[0], /Remove remote machine "gpu-box"/);
     assert.deepEqual(removedAliases, ["gpu-box"]);
+  });
+});
+
+describe("remote Podman peer full runtime parity (#1958)", () => {
+  it("rewriteRemotePodmanSettingsJson maps npm:pi-orchestrator-config to /opt/pi-config and strips host-local paths", () => {
+    const rewritten = JSON.parse(
+      rewriteRemotePodmanSettingsJson(
+        JSON.stringify({
+          defaultProvider: "google",
+          defaultModel: "gemini-4-neon",
+          theme: "dark",
+          packages: [
+            "npm:pi-orchestrator-config@8.10.1",
+            "npm:@myk-org/pi-vertex-claude",
+            "npm:pi-web-access",
+            "/home/hostuser/local-ext",
+            "~/private-pkg",
+            "npm:custom-remote-pkg",
+          ],
+          extensions: ["builtin:mcp", "/home/hostuser/ext.ts"],
+        }),
+      ),
+    );
+    assert.equal(rewritten.defaultProvider, "google");
+    assert.equal(rewritten.defaultModel, "gemini-4-neon");
+    assert.equal(rewritten.theme, "dark");
+    assert.equal(rewritten.enableInstallTelemetry, false);
+    assert.deepEqual(rewritten.packages, [
+      "/opt/pi-config",
+      "/opt/node_modules/@myk-org/pi-vertex-claude",
+      "/opt/node_modules/pi-web-access",
+      "npm:custom-remote-pkg",
+    ]);
+    assert.deepEqual(rewritten.extensions, ["builtin:mcp"]);
+  });
+
+  it("rewriteRemotePodmanSettingsJson seeds container defaults when host settings.json is absent", () => {
+    const emptyRewritten = JSON.parse(rewriteRemotePodmanSettingsJson(null));
+    assert.deepEqual(emptyRewritten.packages, [
+      "/opt/pi-config",
+      "/opt/node_modules/@myk-org/pi-vertex-claude",
+      "/opt/node_modules/pi-web-access",
+    ]);
+    assert.equal(emptyRewritten.enableInstallTelemetry, false);
+  });
+
+  it("collectHostQodoAuthFiles collects only allowlisted regular files with 0o600 on auth.key", () => {
+    const fakeHome = makeTempDir("pi-1958-qodo-allowlist-");
+    const qodoDir = path.join(fakeHome, ".qodo");
+    fs.mkdirSync(path.join(qodoDir, "bin"), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(qodoDir, "auth.key"), "qodo_test_key_value\n", { mode: 0o600 });
+    fs.writeFileSync(path.join(qodoDir, "config.json"), '{"region":"us"}\n', { mode: 0o644 });
+    fs.writeFileSync(path.join(qodoDir, "random-unlisted.dat"), "skip-me\n");
+    fs.writeFileSync(path.join(qodoDir, "bin", "qodo"), "#!/bin/sh\n", { mode: 0o755 });
+
+    const files = collectHostQodoAuthFiles(fakeHome);
+    assert.deepEqual(
+      files.map((f) => ({ name: f.name, mode: f.mode })),
+      [
+        { name: "auth.key", mode: 0o600 },
+        { name: "config.json", mode: 0o644 },
+      ],
+    );
+  });
+
+  it("collectHostQodoAuthFiles skips symlinks escaping ~/.qodo", () => {
+    const fakeHome = makeTempDir("pi-1958-qodo-symlink-");
+    const qodoDir = path.join(fakeHome, ".qodo");
+    const outsideFile = path.join(fakeHome, "secret-outside.txt");
+    fs.mkdirSync(qodoDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(outsideFile, "do-not-leak\n", { mode: 0o600 });
+    fs.symlinkSync(outsideFile, path.join(qodoDir, "device.id"));
+
+    assert.deepEqual(collectHostQodoAuthFiles(fakeHome), []);
+  });
+
+  it("wires all 5 parity areas end-to-end via pure Rex with zero secrets in argv/--env", async () => {
+    const machine = makeMachine({ alias: "mediaserver", backend: "podman" });
+    const hostRoot = makeTempDir("pi-1958-host-");
+    const hostAgentDir = path.join(hostRoot, "agent");
+    const hostQodoDir = path.join(hostRoot, ".qodo");
+    const hostGitignore = path.join(hostRoot, "global.gitignore");
+    fs.mkdirSync(hostAgentDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(hostQodoDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(hostAgentDir, "settings.json"),
+      JSON.stringify({
+        defaultProvider: "google",
+        defaultModel: "gemini-4-neon",
+        packages: ["npm:pi-orchestrator-config", "npm:pi-web-access"],
+      }),
+    );
+    fs.writeFileSync(
+      path.join(hostAgentDir, "models.json"),
+      JSON.stringify({
+        providers: {
+          "custom-llm": {
+            apiKey: "${CUSTOM_PROVIDER_SECRET}",
+          },
+        },
+      }),
+    );
+    fs.writeFileSync(hostGitignore, "*.swp\n.DS_Store\n", { mode: 0o644 });
+    fs.writeFileSync(path.join(hostQodoDir, "auth.key"), "qodo_secret_auth_key\n", { mode: 0o600 });
+    fs.writeFileSync(path.join(hostQodoDir, "config.json"), '{"org":"acme"}\n', { mode: 0o644 });
+
+    let capturedAgentSettings = "";
+    let capturedTrustJson = "";
+    let capturedGitconfigSeed = "";
+    let capturedGitignore = "";
+    let capturedQodoAuthKey = "";
+    let capturedQodoAuthMode = 0;
+    let capturedPeerEnv = "";
+    const allRexArgvs: string[][] = [];
+    const allRunScripts: string[] = [];
+
+    const runRex: RexRunner = async (_bin, args) => {
+      allRexArgvs.push([...args]);
+      if (args.includes("cp")) {
+        const dest = args[args.length - 1] ?? "";
+        const cpIdx = args.indexOf("cp");
+        const srcArgs = args.slice(cpIdx + 1, -1).filter((a) => !a.startsWith("-"));
+        for (const src of srcArgs) {
+          if (dest.includes("peer.env") && fs.existsSync(src)) {
+            capturedPeerEnv = fs.readFileSync(src, "utf8");
+          }
+          if (path.basename(src) === "agent" && fs.existsSync(path.join(src, "settings.json"))) {
+            capturedAgentSettings = fs.readFileSync(path.join(src, "settings.json"), "utf8");
+            if (fs.existsSync(path.join(src, "trust.json"))) {
+              capturedTrustJson = fs.readFileSync(path.join(src, "trust.json"), "utf8");
+            }
+          }
+          if (path.basename(src) === "gitconfig.seed" && fs.existsSync(src)) {
+            capturedGitconfigSeed = fs.readFileSync(src, "utf8");
+          }
+          if (path.basename(src) === "gitignore.global" && fs.existsSync(src)) {
+            capturedGitignore = fs.readFileSync(src, "utf8");
+          }
+          if (path.basename(src) === "host-qodo" && fs.existsSync(path.join(src, "auth.key"))) {
+            capturedQodoAuthKey = fs.readFileSync(path.join(src, "auth.key"), "utf8");
+            capturedQodoAuthMode = fs.statSync(path.join(src, "auth.key")).mode & 0o777;
+          }
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (args.includes("run")) {
+        const script = args[args.length - 1] ?? "";
+        allRunScripts.push(script);
+        const blockId = script.includes("REMOTE_HOME") ? "blk-home" : "blk-peer-1";
+        return { exitCode: 0, stdout: JSON.stringify({ block_id: blockId }), stderr: "" };
+      }
+      if (args.includes("capture")) {
+        return { exitCode: 0, stdout: args.includes("blk-home") ? "REMOTE_HOME=/home/worker\n" : "", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+
+    const secretValues = [
+      "gem_secret_1958",
+      "oai_secret_1958",
+      "ant_secret_1958",
+      "or_secret_1958",
+      "ghp_secret_1958",
+      "custom_secret_1958",
+      "piws_secret_token",
+      "qodo_secret_auth_key",
+    ];
+
+    const res = await spawnRemoteSupervisedPeer({
+      cname: "parity-peer",
+      project: "demo",
+      cwd: hostRoot,
+      purpose: "Verify parity",
+      provider: "custom-llm",
+      model: "custom-v1",
+      parentSessionId: "sess-parent-1958",
+      machineAlias: "mediaserver",
+      machines: [machine],
+      activeHubRows: [],
+      hubBind: "10.0.0.1",
+      hubPort: 7878,
+      localHubHttpBaseUrl: "http://127.0.0.1:7878",
+      agentDir: hostAgentDir,
+      podmanImage: "localhost/pi-peer:8f00d03ffecf",
+      remoteMachinesEnabled: true,
+      deps: {
+        probeRemoteMachine: async (m) => makeProbeOk(m),
+        mintToken: async () => ({ tokenId: "tok_parity_1", token: "piws_secret_token" }),
+        revokeToken: async () => true,
+        resolveGitSpec: () => ({
+          ok: true,
+          spec: { httpsUrl: "https://github.com/myk-org/pi-config.git", branch: "dev", headSha: "deadbeef" },
+        }),
+        resolveGithubToken: () => "ghp_secret_1958",
+        syncPiConfig: async (_m, remoteHome) => ({
+          ok: true,
+          remoteDir: `${remoteHome}/.pi/remote-runtime/pi-orchestrator-config-0123456789abcdef`,
+          entrypointPath: `${remoteHome}/.pi/remote-runtime/pi-orchestrator-config-0123456789abcdef/scripts/podman-peer-entrypoint.sh`,
+          hash: "0123456789abcdef",
+          cached: true,
+          fileCount: 42,
+        }),
+        resolveGitIdentity: () => ({ name: "Peer Author", email: "peer@example.com" }),
+        resolveGlobalGitignore: () => hostGitignore,
+        collectHostQodoFiles: () => collectHostQodoAuthFiles(hostRoot),
+        hostEnv: {
+          HOME: hostRoot,
+          GEMINI_API_KEY: "gem_secret_1958", // pragma: allowlist secret
+          OPENAI_API_KEY: "oai_secret_1958", // pragma: allowlist secret
+          ANTHROPIC_API_KEY: "ant_secret_1958", // pragma: allowlist secret
+          OPENROUTER_API_KEY: "or_secret_1958", // pragma: allowlist secret
+          GOOGLE_CLOUD_PROJECT: "gcp-proj-1958",
+          GOOGLE_CLOUD_LOCATION: "us-central1",
+          ANTHROPIC_VERTEX_PROJECT_ID: "vertex-proj-1958",
+          CLOUD_ML_REGION: "us-east5",
+          PI_LOG_LEVEL: "debug",
+          CUSTOM_PROVIDER_SECRET: "custom_secret_1958", // pragma: allowlist secret
+        },
+        upsertSupervision: async () => true,
+        rexDeps: { runRex },
+      },
+    });
+
+    assert.equal(res.ok, true, res.ok ? "" : res.message);
+
+    // 1. /opt/pi-config:ro + rewritten settings.json + trust.json
+    const parsedSettings = JSON.parse(capturedAgentSettings);
+    assert.deepEqual(parsedSettings.packages, [
+      "/opt/pi-config",
+      "/opt/node_modules/@myk-org/pi-vertex-claude",
+      "/opt/node_modules/pi-web-access",
+    ]);
+    assert.equal(parsedSettings.enableInstallTelemetry, false);
+    assert.deepEqual(JSON.parse(capturedTrustJson), { "/workspace": true });
+
+    // 2. DEFAULT_PASSTHROUGH_ENV_KEYS + provider key + GH_TOKEN mirror + entrypoint env vars in 0o600 peer.env
+    for (const expectedLine of [
+      "PI_PEER_CNAME=parity-peer",
+      "PI_PEER_PROJECT=demo",
+      "PI_PEER_PURPOSE=Verify parity",
+      "PI_PEER_PROVIDER=custom-llm",
+      "PI_PEER_MODEL=custom-v1",
+      "PI_COMS_PARENT_SESSION_ID=sess-parent-1958",
+      "RTK_TELEMETRY_DISABLED=1",
+      "GITHUB_TOKEN=ghp_secret_1958", // pragma: allowlist secret
+      "GH_TOKEN=ghp_secret_1958", // pragma: allowlist secret
+      "GEMINI_API_KEY=gem_secret_1958", // pragma: allowlist secret
+      "OPENAI_API_KEY=oai_secret_1958", // pragma: allowlist secret
+      "ANTHROPIC_API_KEY=ant_secret_1958", // pragma: allowlist secret
+      "OPENROUTER_API_KEY=or_secret_1958", // pragma: allowlist secret
+      "GOOGLE_CLOUD_PROJECT=gcp-proj-1958", // pragma: allowlist secret
+      "GOOGLE_CLOUD_LOCATION=us-central1",
+      "ANTHROPIC_VERTEX_PROJECT_ID=vertex-proj-1958", // pragma: allowlist secret
+      "CLOUD_ML_REGION=us-east5",
+      "PI_LOG_LEVEL=debug",
+      "CUSTOM_PROVIDER_SECRET=custom_secret_1958", // pragma: allowlist secret
+    ]) {
+      assert.ok(capturedPeerEnv.includes(`${expectedLine}\n`), `missing env line: ${expectedLine}`);
+    }
+    assert.ok(DEFAULT_PASSTHROUGH_ENV_KEYS.includes("GEMINI_API_KEY"));
+
+    // 3. Zero secrets in any Rex argv or --env flags or launch script!
+    for (const argv of allRexArgvs) {
+      assert.equal(argv.includes("--env"), false, "must never pass --env to rex");
+      const joined = argv.join(" ");
+      for (const secret of secretValues) {
+        assert.equal(joined.includes(secret), false, `secret ${secret} leaked into rex argv!`);
+      }
+    }
+
+    // 4. gitconfig.seed, gitignore.global, and host-qodo (0o600 auth.key)
+    assert.match(capturedGitconfigSeed, /name = Peer Author/);
+    assert.match(capturedGitconfigSeed, /email = peer@example\.com/);
+    assert.match(capturedGitconfigSeed, /excludesFile = \/opt\/gitignore\.global/);
+    assert.match(capturedGitconfigSeed, /directory = \*/);
+    assert.equal(capturedGitignore, "*.swp\n.DS_Store\n");
+    assert.equal(capturedQodoAuthKey, "qodo_secret_auth_key\n");
+    assert.equal(capturedQodoAuthMode, 0o600);
+
+    // 5. Launch script reuses buildPodmanRunArgs() directly with exact local Podman paths and /opt/entrypoint.sh
+    const launchScript = allRunScripts.find((s) => s.includes("podman run")) ?? "";
+    assert.ok(launchScript.includes("/home/worker/.pi/remote-runtime/pi-orchestrator-config-0123456789abcdef:/opt/pi-config:ro"));
+    assert.ok(launchScript.includes("/home/worker/.pi/remote-runtime/pi-orchestrator-config-0123456789abcdef/scripts/podman-peer-entrypoint.sh:/opt/entrypoint.sh:ro"));
+    assert.ok(launchScript.includes("/home/worker/.pi/remote-peers/parity-peer@demo/gitconfig.seed:/opt/gitconfig.seed:ro"));
+    assert.ok(launchScript.includes("/home/worker/.pi/remote-peers/parity-peer@demo/gitignore.global:/opt/gitignore.global:ro"));
+    assert.ok(launchScript.includes("/home/worker/.pi/remote-peers/parity-peer@demo/host-qodo:/opt/host-qodo:ro"));
+    assert.ok(launchScript.includes("/home/worker/.pi/remote-peers/parity-peer@demo/workspace:/workspace:rw"));
+    assert.ok(launchScript.includes("/home/worker/.pi/remote-peers/parity-peer@demo/agent:/home/peer/.pi/agent:rw"));
+    assert.match(launchScript, /'-w' '\/workspace' '--env-file' '\/home\/worker\/\.pi\/remote-peers\/parity-peer@demo\/peer\.env' 'localhost\/pi-peer:8f00d03ffecf' '\/opt\/entrypoint\.sh'\)/);
+    assert.equal(launchScript.includes("mkfifo"), false, "must not use bespoke FIFO shell wrapper");
+  });
+
+  it("rejects half-specified provider without model before any remote Rex call", async () => {
+    const machine = makeMachine({ backend: "podman" });
+    const rexCalls: CapturedRexCall[] = [];
+
+    const halfRes = await spawnRemoteSupervisedPeer(
+      makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", rexCalls, {
+        remoteMachinesEnabled: true,
+        provider: "google",
+      }),
+    );
+    assert.equal(halfRes.ok, false);
+    assert.match(halfRes.message, /provider and model together/i);
+    assert.equal(rexCalls.length, 0);
+  });
+
+  it("omits GITHUB_TOKEN and GH_TOKEN for non-GitHub origins while forwarding provider keys", async () => {
+    const machine = makeMachine({ backend: "podman" });
+    const rexCalls: CapturedRexCall[] = [];
+
+    const nonGhRes = await spawnRemoteSupervisedPeer(
+      makeSpawnArgs(machine, "/home/worker", "https://gitlab.example/org/repo.git", rexCalls, {
+        remoteMachinesEnabled: true,
+        deps: {
+          hostEnv: {
+            GITHUB_TOKEN: "ghp_must_not_leak", // pragma: allowlist secret
+            GH_TOKEN: "ghp_must_not_leak_2", // pragma: allowlist secret
+            GEMINI_API_KEY: "gem_allowed_key", // pragma: allowlist secret
+          },
+        },
+      }),
+    );
+    assert.equal(nonGhRes.ok, true);
+    const envWrite = rexCalls.find((c) => c.remoteCmd.includes("peer.env"));
+    assert.ok(envWrite);
+    assert.doesNotMatch(envWrite.stdinData, /GITHUB_TOKEN|GH_TOKEN|ghp_must_not_leak/);
+    assert.match(envWrite.stdinData, /^GEMINI_API_KEY=gem_allowed_key$/m);
+  });
+
+  it("never inherits spawning peer's PI_COMS_SHUTDOWN_TOKEN or PI_COMS_PARENT_SESSION_ID from hostEnv", async () => {
+    const machine = makeMachine({ backend: "podman" });
+    const rexCalls: CapturedRexCall[] = [];
+
+    const res = await spawnRemoteSupervisedPeer(
+      makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", rexCalls, {
+        remoteMachinesEnabled: true,
+        deps: {
+          hostEnv: {
+            PI_COMS_SHUTDOWN_TOKEN: "host_peer_shutdown_secret", // pragma: allowlist secret
+            PI_COMS_PARENT_SESSION_ID: "host_peer_parent_session",
+            PI_COMS_INSTANCE_ID: "host_peer_instance_id",
+            GEMINI_API_KEY: "gem_allowed_key", // pragma: allowlist secret
+          },
+        },
+      }),
+    );
+    assert.equal(res.ok, true);
+    const envWrite = rexCalls.find((c) => c.remoteCmd.includes("peer.env"));
+    assert.ok(envWrite);
+    assert.doesNotMatch(envWrite.stdinData, /PI_COMS_SHUTDOWN_TOKEN|host_peer_shutdown_secret/);
+    assert.doesNotMatch(envWrite.stdinData, /PI_COMS_PARENT_SESSION_ID|host_peer_parent_session/);
+    assert.doesNotMatch(envWrite.stdinData, /host_peer_instance_id/);
+    assert.match(envWrite.stdinData, /^GEMINI_API_KEY=gem_allowed_key$/m);
+  });
+
+  it("removes staged host-qodo credentials when remote peer spawn fails post-staging", async () => {
+    const machine = makeMachine({ backend: "podman" });
+    const hostRoot = makeTempDir("pi-1958-qodo-cleanup-");
+    const qodoDir = path.join(hostRoot, ".qodo");
+    fs.mkdirSync(qodoDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(qodoDir, "auth.key"), "qodo_cleanup_secret\n", { mode: 0o600 });
+    const rexCalls: CapturedRexCall[] = [];
+
+    const res = await spawnRemoteSupervisedPeer(
+      makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", rexCalls, {
+        remoteMachinesEnabled: true,
+        deps: {
+          collectHostQodoFiles: () => collectHostQodoAuthFiles(hostRoot),
+          upsertSupervision: async () => false,
+        },
+      }),
+    );
+    assert.equal(res.ok, false);
+    const qodoCleanup = rexCalls.find((c) => c.stdinData.includes("rm -rf -- '/home/worker/.pi/remote-peers/worker1@demo/host-qodo'"));
+    assert.ok(qodoCleanup, "failed spawn must remove staged remote host-qodo directory");
+  });
+
+  it("removes staged host-qodo credentials when chmod-parity-artifacts fails mid-staging", async () => {
+    const machine = makeMachine({ backend: "podman" });
+    const hostRoot = makeTempDir("pi-1958-qodo-chmod-fail-");
+    const qodoDir = path.join(hostRoot, ".qodo");
+    fs.mkdirSync(qodoDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(qodoDir, "auth.key"), "qodo_partial_secret\n", { mode: 0o600 });
+    const rexCalls: CapturedRexCall[] = [];
+    const baseArgs = makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", rexCalls, {
+      remoteMachinesEnabled: true,
+      deps: {
+        collectHostQodoFiles: () => collectHostQodoAuthFiles(hostRoot),
+      },
+    });
+    const baseRunRex = baseArgs.deps!.rexDeps!.runRex!;
+    baseArgs.deps!.rexDeps!.runRex = async (bin, args, opts) => {
+      const script = args[args.length - 1] ?? "";
+      if (args.includes("run") && script.includes("chmod 700 '/home/worker/.pi/remote-peers/worker1@demo/host-qodo'")) {
+        rexCalls.push({ remoteCmd: args.join(" "), stdinData: script });
+        return { exitCode: 1, stdout: "", stderr: "chmod: operation not permitted" };
+      }
+      return baseRunRex(bin, args, opts);
+    };
+
+    const res = await spawnRemoteSupervisedPeer(baseArgs);
+    assert.equal(res.ok, false);
+    const qodoCleanup = rexCalls.find((c) =>
+      c.stdinData.includes("rm -rf -- '/home/worker/.pi/remote-peers/worker1@demo/host-qodo'"),
+    );
+    assert.ok(qodoCleanup, "mid-staging failure after rex cp must remove staged remote host-qodo directory");
+  });
+
+  it("scripts/podman-peer-entrypoint.sh keeps detached pi stdin pipe open when container stdin is /dev/null", async () => {
+    const tmp = makeTempDir("pi-1958-entrypoint-stdin-");
+    const fakeBin = path.join(tmp, "bin");
+    const fakeHome = path.join(tmp, "home");
+    const markerFile = path.join(tmp, "pi-started.json");
+    fs.mkdirSync(fakeBin, { recursive: true });
+    fs.mkdirSync(fakeHome, { recursive: true });
+
+    // Fake `pi` that verifies stdin stays open (does NOT hit EOF immediately) and exits cleanly on EOF/SIGTERM
+    fs.writeFileSync(
+      path.join(fakeBin, "pi"),
+      [
+        "#!/usr/bin/env node",
+        'const fs = require("node:fs");',
+        "let eofImmediately = false;",
+        "process.stdin.resume();",
+        'process.stdin.on("end", () => { eofImmediately = true; });',
+        "setTimeout(() => {",
+        `  fs.writeFileSync(${JSON.stringify(markerFile)}, JSON.stringify({ argv: process.argv.slice(2), eofImmediately, rtkDisabled: process.env.RTK_TELEMETRY_DISABLED, purpose: process.env.PI_PEER_PURPOSE }));`,
+        "  process.exit(eofImmediately ? 99 : 0);",
+        "}, 150);",
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    const entrypointScript = path.resolve(process.cwd(), "scripts", "podman-peer-entrypoint.sh");
+    const res = spawnSync("bash", [entrypointScript], {
+      stdio: ["ignore", "pipe", "pipe"], // simulates detached `podman run -d` (/dev/null stdin)
+      encoding: "utf8",
+      timeout: 10_000,
+      env: {
+        ...process.env,
+        PATH: `${fakeBin}:${process.env.PATH || "/usr/bin:/bin"}`,
+        PI_PEER_HOME: fakeHome,
+        PI_PEER_CNAME: "detached-peer",
+        PI_PEER_PROJECT: "demo",
+        PI_PEER_PURPOSE: "--leading-dash-purpose",
+        PI_PEER_PROVIDER: "google",
+        PI_PEER_MODEL: "gemini-4-neon",
+      },
+    });
+
+    assert.equal(res.status, 0, `entrypoint failed (status=${res.status}): ${res.stderr}`);
+    const marker = JSON.parse(fs.readFileSync(markerFile, "utf8"));
+    assert.equal(marker.eofImmediately, false, "pi stdin must stay open when container runs detached with /dev/null stdin");
+    assert.equal(marker.rtkDisabled, "1");
+    assert.equal(marker.purpose, "--leading-dash-purpose");
+    assert.deepEqual(marker.argv, [
+      "--mode",
+      "rpc",
+      "--coms",
+      "--cname",
+      "detached-peer",
+      "--project",
+      "demo",
+      "--provider",
+      "google",
+      "--model",
+      "gemini-4-neon",
+    ]);
   });
 });

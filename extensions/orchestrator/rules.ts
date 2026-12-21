@@ -37,8 +37,14 @@ import {
   type LazyRule,
 } from "./rule-placeholders.js";
 import { isComsActive, resolveBridgeSessionKey } from "../shared/session-bridge.js";
+import { isPiOneshotInvocation } from "../shared/oneshot.js";
 // TODO(pi-upstream): revert once @earendil-works/pi-ai fixes NON_OVERFLOW_PATTERNS upstream (#1578).
 import { shouldCancelSpuriousOverflowCompaction } from "../shared/pi-upstream-workarounds.js";
+import {
+  AGENTS_MD_RECALL_ACTIVATE_AFTER_TURNS,
+  clearAgentsMdRecallCache,
+  recallAgentsMdBullets,
+} from "./agents-md-recall.js";
 import { JsonlAppendLog } from "./state-jsonl.js";
 import { getProjectDataDir, getProjectMemoryDir } from "./utils.js";
 
@@ -88,6 +94,7 @@ function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
 export function clearRulesCache(): void {
   rawRuleFileCache.clear();
   assembledRulesCache.clear();
+  clearAgentsMdRecallCache();
 }
 
 function statStamp(filePath: string): { stamp: string; size: number } {
@@ -411,6 +418,8 @@ interface RulesSessionState {
   cwd: string;
   /** Monotonic turn counter for this session (incremented per `before_agent_start`). */
   turnCount: number;
+  /** True once `session_compact` has fired in this session (#1975). */
+  hasCompacted: boolean;
   memorySnapshot: PinnedMemorySnapshot | null;
   hadAsyncJobs: boolean;
   /** Lazy rules that have actually been delivered to the model in this session. */
@@ -421,6 +430,8 @@ interface RulesSessionState {
   pendingLazyRulesByCallId: Map<string, LazyRule[]>;
   /** Canonical `- [category] text` → turn index when last contextually injected (#1683, #1964). */
   injectedContextualMemories: Map<string, number>;
+  /** Canonical AGENTS.md/CLAUDE.md bullet key → turn index when last recalled (#1975). */
+  injectedAgentsMdBullets: Map<string, number>;
   /** Keys (`${sessionId}\0${sanitizedSnippet}`) of past-session entries already injected in the active uncompacted transcript. */
   injectedPastSessions: Set<string>;
   /** Contextual memories injected on the most recent turn (for turn_end usage telemetry). */
@@ -499,6 +510,7 @@ export function registerRules(
   options?: {
     packageRulesDir?: string;
     vectorSearchFn?: typeof import("./memory-embeddings.js").vectorSearch;
+    argv?: string[];
   },
 ): void {
   const isSubagent = process.env.PI_SUBAGENT_CHILD === "1";
@@ -515,12 +527,14 @@ export function registerRules(
     const fresh: RulesSessionState = {
       cwd,
       turnCount: 0,
+      hasCompacted: false,
       memorySnapshot: null,
       hadAsyncJobs: false,
       deliveredLazyRules: new Set<string>(),
       pendingLazyRules: new Map<string, LazyRule>(),
       pendingLazyRulesByCallId: new Map<string, LazyRule[]>(),
       injectedContextualMemories: new Map<string, number>(),
+      injectedAgentsMdBullets: new Map<string, number>(),
       injectedPastSessions: new Set<string>(),
       lastInjectedMemories: [],
     };
@@ -633,6 +647,9 @@ export function registerRules(
   // and reset per-session lazy rule deduplication.
   pi.on("session_compact", async (event, ctx) => {
     const sessionKey = resetSessionState(ctx);
+    // Activate post-compaction AGENTS.md contextual recall immediately while
+    // keeping refreshed empty dedup maps and null memorySnapshot (#1975).
+    getSessionState(ctx).hasCompacted = true;
     log.info("session_compact_state_refreshed", {
       sessionKey,
       reason: (event as any)?.reason,
@@ -647,6 +664,7 @@ export function registerRules(
     const state = sessionStates.get(sessionKey);
     if (state) {
       state.injectedContextualMemories.clear();
+      state.injectedAgentsMdBullets.clear();
       state.injectedPastSessions.clear();
       state.lastInjectedMemories = [];
       state.deliveredLazyRules.clear();
@@ -1245,6 +1263,56 @@ export function registerRules(
           files: turnLazyRules.map((r) => r.fileName),
         });
         dynamicBlocks.push(`# Scoped Rules\n\n${formatLazyRulesMarkdown(turnLazyRules)}`);
+      }
+    }
+
+    // 3e. Hard-capped turn-time contextual AGENTS.md / CLAUDE.md bullet recall (#1975).
+    // Inactive on turns 1..10 of a fresh session (activates on turnCount > 10 or
+    // immediately after session_compact), and skipped on subagents and oneshots (`pi -p`).
+    if (shouldSearch && process.env.PI_SUBAGENT_CHILD !== "1") {
+      const isOneshot =
+        ctx?.mode === "print" ||
+        ctx?.mode === "json" ||
+        isPiOneshotInvocation(options?.argv ?? process.argv);
+      if (isOneshot) {
+        log.debug("agents_md_recall_skipped", { sessionKey, reason: "oneshot" });
+      } else if (state.turnCount <= AGENTS_MD_RECALL_ACTIVATE_AFTER_TURNS && !state.hasCompacted) {
+        log.debug("agents_md_recall_skipped", {
+          sessionKey,
+          reason: "session_age",
+          turnCount: state.turnCount,
+          hasCompacted: state.hasCompacted,
+        });
+      } else {
+        try {
+          const recall = recallAgentsMdBullets({
+            cwd: ctx.cwd,
+            prompt,
+            isDeduped: (key) =>
+              isRecentlyInjectedContextualMemory(state.injectedAgentsMdBullets, key, state.turnCount),
+          });
+          if (recall.block) {
+            if (persistTurnContext) {
+              for (const m of recall.matched) {
+                state.injectedAgentsMdBullets.set(m.bullet.key, state.turnCount);
+              }
+            }
+            dynamicBlocks.push(recall.block);
+            log.debug("agents_md_recall_injected", {
+              sessionKey,
+              count: recall.matched.length,
+              chars: recall.block.length,
+              dedupSkipped: recall.dedupSkipped,
+              turnCount: state.turnCount,
+              hasCompacted: state.hasCompacted,
+            });
+          }
+        } catch (e: any) {
+          log.error("agents_md_recall_failed", {
+            sessionKey,
+            error: e instanceof Error ? e.stack || e.message : String(e),
+          });
+        }
       }
     }
 

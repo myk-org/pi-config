@@ -281,7 +281,7 @@ describe("WsHubClient bounded reconnect & remote-hub runtime attachment (#1976)"
       statusKey: "9-pidash",
       port: 19192,
       isRemoteHubMode: () => true,
-      allowConnectInRemoteHubMode: true,
+      allowRemoteHubConnect: true,
       shouldAutoSpawn: () => false,
       findRunningPort: async () => 19192,
       createWebSocket: () => {

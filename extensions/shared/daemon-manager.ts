@@ -11,6 +11,7 @@
 
 import * as fs from "node:fs";
 import * as http from "node:http";
+import * as https from "node:https";
 import * as path from "node:path";
 import { execFileSync, execSync } from "node:child_process";
 import { createRequire } from "node:module";
@@ -62,9 +63,15 @@ export function parseHealth(body: string): { running: boolean; degraded: boolean
   }
 }
 
-export function checkHealth(port: number, host = "127.0.0.1", unrefSocket = false): Promise<boolean> {
+export function checkHealth(
+  port: number,
+  host = "127.0.0.1",
+  unrefSocket = false,
+  secure = false,
+): Promise<boolean> {
   return new Promise((resolve) => {
-    const req = http.request(
+    const transport = secure ? https : http;
+    const req = transport.request(
       { hostname: host, port, path: "/api/health", timeout: HEALTH_CHECK_TIMEOUT_MS },
       (res) => {
         let body = "";
@@ -637,8 +644,12 @@ export interface DaemonClientAdapter<TConnectData = void> {
   isEnabled?: (ctx?: any) => boolean;
   /** True when Pi is in remote-hub mode (`pi_ws_remote_url` set) and must never spawn local daemons. */
   isRemoteHubMode?: (ctx?: any) => boolean;
-  /** Allow WebSocket `connect()` over a shared remote `WsHubClient` even in remote-hub mode (still never spawns local daemons). */
-  allowConnectInRemoteHubMode?: boolean;
+  /**
+   * When `true`, allow WebSocket `connect()` in remote-hub mode so hub-backed clients (e.g. `pidash`)
+   * can register over the shared `WsHubClient` (`pi-ws-server`), while local daemon spawning
+   * remains strictly disabled. Defaults to `false` (skip connecting local daemons like `pidiff`).
+   */
+  allowRemoteHubConnect?: boolean;
   /** Unref pending and open HTTP/WebSocket sockets so optional attach-only clients never block process exit. */
   unrefSocket?: boolean;
   /** Optional readiness guard before `connect()` runs (e.g. pidiff requires `lockDir`). */
@@ -875,7 +886,7 @@ export function createDaemonClient<TConnectData = void>(
       return { port: livePort };
     }
 
-    if (!shouldAutoSpawn(ctx)) {
+    if (resolveRemoteHubMode(ctx) || !shouldAutoSpawn(ctx)) {
       adapter.log.debug("auto-spawn skipped — adapter declined spawn for ctx", { mode: ctx?.mode });
       return { port: null };
     }
@@ -956,7 +967,7 @@ export function createDaemonClient<TConnectData = void>(
   }
 
   async function connect(ctx: any, knownReadyPort?: number): Promise<void> {
-    if (resolveRemoteHubMode(ctx) && adapter.allowConnectInRemoteHubMode !== true) {
+    if (resolveRemoteHubMode(ctx) && adapter.allowRemoteHubConnect !== true) {
       adapter.log.info("daemon_connect_skipped_remote_hub_mode", { daemon: adapter.name });
       return;
     }

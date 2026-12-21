@@ -39,8 +39,10 @@ import {
   DEFAULT_REMOTE_MAX_PEERS,
   DEFAULT_SSH_PORT,
   buildRemoteMachineImageStatusView,
+  computePeerPoolCapacity,
   formatUnsupportedRemoteBackendError,
   mintRemoteMachineToken,
+  normalizePeerPlacementPreference,
   normalizeRemoteMachineEntry,
   normalizeRemoteMachinesList,
   readRemoteMachineImageStatuses,
@@ -51,6 +53,9 @@ import {
   verifyMachineSourceIp,
   verifyMachineToken,
   verifyStaticHubToken as verifyStaticHubTokenDigest,
+  type PeerPlacementPreference,
+  type PeerPoolCapacityBreakdown,
+  type PoolCapacitySide,
   type ProvisionRemoteHubConfigResult,
   type RedactedRemoteMachineRecord,
   type RemoteMachineImageStatus,
@@ -132,6 +137,8 @@ export interface MachinesHandlerOptions {
   lookupHostIps?: (host: string) => Promise<string[]>;
   /** Optional feature-gate override (tests). Defaults to `remote_machines_enabled` setting. */
   isEnabled?: () => boolean;
+  /** Authoritative hub pool-capacity snapshot from `comsHandler.getPoolCapacity()` (#1970). */
+  getPoolCapacity?: () => PeerPoolCapacityBreakdown;
   /** Optional injectable Rex runner/env deps (tests). */
   rexDeps?: RexDeps;
   /** Optional override for `resolveTargetPeerImageAsync` when probing Podman machines via Rex (tests). */
@@ -515,6 +522,49 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       }
     }
     return { ok: true, matchedMachine };
+  }
+
+  function buildPoolCapacityPayload(enabled: boolean): {
+    local: PoolCapacitySide;
+    remote: PoolCapacitySide;
+    total: PoolCapacitySide;
+    placementPreference: PeerPlacementPreference;
+  } {
+    if (opts.getPoolCapacity) {
+      const cap = opts.getPoolCapacity();
+      return {
+        local: cap.local,
+        remote: cap.remote,
+        total: cap.total,
+        placementPreference: cap.placementPreference,
+      };
+    }
+    const machines = loadMachines();
+    let localMax = 5;
+    try {
+      const rawMax = Number(getSetting(process.cwd(), "coms_max_concurrent_peers"));
+      if (Number.isInteger(rawMax) && rawMax >= 0) localMax = rawMax;
+    } catch { /* default 5 */ }
+    let placementPreference: PeerPlacementPreference = "local";
+    try {
+      placementPreference = normalizePeerPlacementPreference(
+        getSetting(process.cwd(), "coms_peer_placement_preference"),
+      );
+    } catch { /* default "local" */ }
+    const cap = computePeerPoolCapacity({
+      localActive: 0,
+      localMax,
+      remoteMachinesEnabled: enabled,
+      machines,
+      remoteActiveByAlias: countActivePeersByMachine(),
+      placementPreference,
+    });
+    return {
+      local: cap.local,
+      remote: cap.remote,
+      total: cap.total,
+      placementPreference: cap.placementPreference,
+    };
   }
 
   function countActivePeersByMachine(): Map<string, number> {
@@ -990,10 +1040,12 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       const wsRes = resolveHubWsUrl();
       const inRex = Boolean(resolveLiveCallerRexBlock());
       const podmanTargetImage = resolveTargetImageTag();
+      const poolCapacity = buildPoolCapacityPayload(enabled);
       sendJson(res, 200, {
         enabled,
         podmanTargetImage,
         machines: listMachines({ remoteCaller: isRemote, targetTag: podmanTargetImage }),
+        ...poolCapacity,
         ...(!isRemote
           ? {
               ...(enabled ? { hubToken: loadHubTokenFn() } : {}),
@@ -1019,10 +1071,12 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           const wsRes = resolveHubWsUrl();
           const inRex = Boolean(resolveLiveCallerRexBlock({ callerSessionId: ctx.callerSessionId }));
           const podmanTargetImage = resolveTargetImageTag();
+          const poolCapacity = buildPoolCapacityPayload(enabled);
           return {
             enabled,
             podmanTargetImage,
             machines: listMachines({ remoteCaller: isRemote, targetTag: podmanTargetImage }),
+            ...poolCapacity,
             ...(!isRemote
               ? {
                   ...(enabled ? { hubToken: loadHubTokenFn() } : {}),

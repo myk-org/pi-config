@@ -39,11 +39,14 @@
    also expose or update that state on PiDash's read-only `/api/*` JSON surface (`scripts/pidash-api.ts`, honoring `pidash_bind` and
    remote-caller redaction) in the same PR so external scripts and dashboards share one authoritative source of truth (never importing
    `@earendil-works/*` or `typebox` at runtime, never leaking secrets or private tool outputs).
-5. **`pi-ws-server` Control-Plane Parity (MANDATORY):** whenever a PR adds or changes live runtime state or cross-session/peer
-   features where hub routing or storage makes sense (sessions, peers, async agents, tasks, crons, diffs, confirmations, COMS, etc.),
-   it MUST integrate via `pi-ws-server` (`scripts/ws-hub/` pluggable domain handler + `extensions/shared/ws-hub-protocol.ts`, honoring
-   `pi_ws_bind`, bearer token auth, and remote-caller redaction) in the same PR — never spin up a new ad-hoc WebSocket/UDS server
-   (mechanically enforced by `npm run check:arch`) or direct cross-session local-disk IPC.
+5. **`pi-ws-server` Control-Plane Parity & Sole Source of Truth (MANDATORY):** `pi-ws-server` (`scripts/ws-hub/` pluggable
+   domain handlers + `extensions/shared/ws-hub-protocol.ts`, honoring `pi_ws_bind`, bearer token auth, and remote-caller redaction)
+   is the **sole authoritative source of truth** for all live runtime state and cross-session/peer coordination (sessions, peers,
+   remote machines, pool capacity/placement, async agents, tasks, crons, diffs, confirmations, COMS). Every consumer (TUI, PiDash
+   `/api/*` & UI, Status Page) MUST read from the hub with zero split state, zero duplicated capacity/state math, zero ad-hoc
+   WS/UDS servers (mechanically enforced by `npm run check:arch`), and zero direct cross-session local-disk IPC. Peer lifecycle
+   operations (spawn, local/remote placement & spillover, capacity enforcement, teardown) MUST be 100% pure code — never LLM
+   instructions or calls.
 6. **Installer & Podman Container Tool Parity (MANDATORY):** whenever a PR adds, changes, or removes any external CLI tool or
    binary used by `pi-config`, it MUST update BOTH `scripts/install.py` (optional selectable step in interactive mode, included in
    `--all` — or removed cleanly when dropped) AND `Containerfile.peer` (built once into the cached Podman peer image via

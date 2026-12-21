@@ -18,6 +18,17 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createLogger } from "../../extensions/shared/logger.ts";
+import { getSetting, isRemoteMachinesEnabled } from "../../extensions/orchestrator/project-settings.ts";
+import {
+  buildOrderedSpawnCandidates,
+  computePeerPoolCapacity,
+  formatPoolCapacityBreakdown,
+  normalizePeerPlacementPreference,
+  normalizeRemoteMachinesList,
+  type PeerPlacementPreference,
+  type PeerPoolCapacityBreakdown,
+  type RemoteMachineRecord,
+} from "../../extensions/shared/remote-machines.ts";
 import {
   isSupervisorProcess,
   listActiveSupervisedPeers,
@@ -73,6 +84,8 @@ export interface ComsSpawnSlotRecord {
   token: string;
   name: string;
   project: string;
+  /** Target pool machine: `"local"` or remote machine alias (#1970). */
+  machine: string;
   ownerSessionId?: string | null;
   ownerPid?: number | null;
   createdAt: string;
@@ -109,6 +122,10 @@ export interface ComsSupervisionRecord extends SupervisionRecord {
 export interface ComsCoordinationSnapshot {
   peers: ComsHubPeerCard[];
   activeSupervisedPeers: number;
+  activeLocalSupervisedPeers: number;
+  activePeersByMachine: Record<string, number>;
+  /** Authoritative combined local + remote peer pool capacity snapshot computed on `pi-ws-server` (#1970). */
+  poolCapacity: PeerPoolCapacityBreakdown;
   spawnSlots: ComsSpawnSlotRecord[];
   spawnWaiters: number;
   waitingForSlot: boolean;
@@ -222,6 +239,13 @@ interface HubQueuePreview {
   createdAt: number;
 }
 
+export interface ComsPoolConfig {
+  localMax: number;
+  remoteMachinesEnabled: boolean;
+  machines: RemoteMachineRecord[];
+  placementPreference: PeerPlacementPreference;
+}
+
 export interface ComsHandlerOptions {
   hub: WsHub;
   /** Disk path for durable queue & dedup state (`null` disables disk persistence, e.g. in unit tests). */
@@ -231,12 +255,15 @@ export interface ComsHandlerOptions {
   isPidAlive?: (pid: number) => boolean;
   /** Injectable supervisor PID liveness predicate for unit tests (defaults to `isSupervisorProcess`). */
   isSupervisorAlive?: (pid: number) => boolean;
+  /** Optional pool-config provider (defaults to reading live global settings; wired to `machinesHandler` in `pi-ws-server`). */
+  getPoolConfig?: () => ComsPoolConfig;
 }
 
 export interface ComsDomainHandler extends WsHubDomainHandler {
   readonly domain: "coms";
   getPeers(opts?: { project?: string; remoteCaller?: boolean; includeExplicit?: boolean }): ComsHubPeerCard[];
   getCoordinationSnapshot(opts?: { project?: string; remoteCaller?: boolean; includeExplicit?: boolean }): ComsCoordinationSnapshot;
+  getPoolCapacity(): PeerPoolCapacityBreakdown;
   getSupervisionRecords(opts?: { project?: string; remoteCaller?: boolean }): ComsSupervisionRecord[];
   getQueuedCount(targetSessionId: string): number;
   getSeenRecord(msgId: string): SeenMsgRecord | null;
@@ -1201,6 +1228,20 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
 
   // ── Spawn slots, waitlists, autostart leases & supervision state (#1934) ──
 
+  function normalizeSlotMachine(raw: unknown): string {
+    const cleaned = sanitizeCoordinationText(raw, 64);
+    if (!cleaned || cleaned.toLowerCase() === "local") return "local";
+    return cleaned;
+  }
+
+  function resolveActivePeerMachine(peer: Pick<ActiveSupervisedPeer, "machine" | "remote">): string {
+    if (peer.remote === true && typeof peer.machine === "string" && peer.machine.trim()) {
+      const m = peer.machine.trim();
+      return m.toLowerCase() === "local" ? "local" : m;
+    }
+    return "local";
+  }
+
   function computeActiveSupervisedPeers(): ActiveSupervisedPeer[] {
     const liveRows = Array.from(peersBySession.values())
       .filter((s) => s.card.online)
@@ -1211,6 +1252,8 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
         hostPid: typeof s.card.host_pid === "number" && s.card.host_pid > 0 ? s.card.host_pid : null,
         container: typeof s.card.container === "string" && s.card.container.trim() ? s.card.container.trim() : null,
         piSessionId: typeof s.card.pi_session_id === "string" && s.card.pi_session_id.trim() ? s.card.pi_session_id.trim() : null,
+        machine: s.card.remote === true && typeof s.card.machine === "string" && s.card.machine.trim() ? s.card.machine.trim() : "local",
+        remote: s.card.remote === true,
       }));
     const active = listActiveSupervisedPeers(Array.from(supervisionRecords.values()), liveRows, {
       isSupervisorAlive,
@@ -1224,11 +1267,15 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       if (!c.supervised && !(typeof c.container === "string" && c.container.trim())) continue;
       const key = `${c.project}::${c.name}`;
       if (!byKey.has(key)) {
+        const isRemote = c.remote === true;
+        const machine = isRemote && typeof c.machine === "string" && c.machine.trim() ? c.machine.trim() : "local";
         byKey.set(key, {
           name: c.name,
           project: c.project,
           pid: typeof c.host_pid === "number" && c.host_pid > 0 ? c.host_pid : (c.pid > 0 ? c.pid : null),
           container: typeof c.container === "string" && c.container.trim() ? c.container.trim() : null,
+          machine,
+          ...(isRemote ? { remote: true } : {}),
         });
       }
     }
@@ -1237,11 +1284,43 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     );
   }
 
-  function getActiveSpawnSlots(activeKeys: ReadonlySet<string>): ComsSpawnSlotRecord[] {
+  function slotIdentityKey(machine: string, project: string, name: string): string {
+    return `${normalizeSlotMachine(machine)}::${project}::${name}`;
+  }
+
+  function computeActivePeersByMachine(
+    activeSupervised: readonly ActiveSupervisedPeer[],
+    activeSlots: readonly ComsSpawnSlotRecord[],
+  ): Record<string, number> {
+    const byMachine = new Map<string, Set<string>>();
+    const addKey = (machine: string, key: string) => {
+      let set = byMachine.get(machine);
+      if (!set) {
+        set = new Set<string>();
+        byMachine.set(machine, set);
+      }
+      set.add(key);
+    };
+
+    for (const p of activeSupervised) {
+      addKey(resolveActivePeerMachine(p), `${p.project}::${p.name}`);
+    }
+    for (const s of activeSlots) {
+      addKey(normalizeSlotMachine(s.machine), `${s.project}::${s.name}`);
+    }
+
+    const counts: Record<string, number> = { local: byMachine.get("local")?.size ?? 0 };
+    for (const [m, set] of byMachine) {
+      if (m !== "local") counts[m] = set.size;
+    }
+    return counts;
+  }
+
+  function getActiveSpawnSlots(activeMachineKeys: ReadonlySet<string>): ComsSpawnSlotRecord[] {
     const byKey = new Map<string, ComsSpawnSlotRecord>();
     for (const slot of spawnSlots.values()) {
-      const key = `${slot.project}::${slot.name}`;
-      if (activeKeys.has(key)) continue;
+      const key = slotIdentityKey(slot.machine, slot.project, slot.name);
+      if (activeMachineKeys.has(key)) continue;
       if (!byKey.has(key)) byKey.set(key, { ...slot });
     }
     return [...byKey.values()];
@@ -1249,8 +1328,10 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
 
   function emitSlotReleased(reason: string): void {
     const activeSupervised = computeActiveSupervisedPeers();
-    const activeKeys = new Set(activeSupervised.map((p) => `${p.project}::${p.name}`));
-    const activeSlots = getActiveSpawnSlots(activeKeys);
+    const activeMachineKeys = new Set(
+      activeSupervised.map((p) => slotIdentityKey(resolveActivePeerMachine(p), p.project, p.name)),
+    );
+    const activeSlots = getActiveSpawnSlots(activeMachineKeys);
     emitComsEvent("coms.slot.released", undefined, {
       reason,
       activeSupervisedPeers: activeSupervised.length + activeSlots.length,
@@ -1273,11 +1354,14 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
   } {
     const currentNow = now();
     const activeSupervised = computeActiveSupervisedPeers();
-    const activeKeys = new Set(activeSupervised.map((p) => `${p.project}::${p.name}`));
+    // Qualify active keys by target machine so same-named spawns on different machines never collide (#1970).
+    const activeKeys = new Set(
+      activeSupervised.map((p) => slotIdentityKey(resolveActivePeerMachine(p), p.project, p.name)),
+    );
 
     let freedSlots = 0;
     for (const [token, slot] of spawnSlots) {
-      const key = `${slot.project}::${slot.name}`;
+      const key = slotIdentityKey(slot.machine, slot.project, slot.name);
       if (activeKeys.has(key)) {
         spawnSlots.delete(token);
         continue;
@@ -1342,6 +1426,52 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     return out;
   }
 
+  function readPoolConfig(): ComsPoolConfig {
+    if (opts.getPoolConfig) return opts.getPoolConfig();
+    let localMax = 5;
+    try {
+      const rawMax = Number(getSetting(process.cwd(), "coms_max_concurrent_peers"));
+      if (Number.isInteger(rawMax) && rawMax >= 0) localMax = rawMax;
+    } catch { /* default 5 */ }
+    let remoteMachinesEnabled = false;
+    try {
+      remoteMachinesEnabled = isRemoteMachinesEnabled(process.cwd());
+    } catch { /* default false */ }
+    let machines: RemoteMachineRecord[] = [];
+    try {
+      const normalized = normalizeRemoteMachinesList(getSetting(process.cwd(), "remote_machines"), { mode: "lenient" });
+      if (normalized.ok) machines = normalized.value;
+    } catch { /* default [] */ }
+    let placementPreference: PeerPlacementPreference = "local";
+    try {
+      placementPreference = normalizePeerPlacementPreference(
+        getSetting(process.cwd(), "coms_peer_placement_preference"),
+      );
+    } catch { /* default "local" */ }
+    return { localMax, remoteMachinesEnabled, machines, placementPreference };
+  }
+
+  function buildPoolCapacity(
+    activePeersByMachine: Readonly<Record<string, number>>,
+    poolCfg?: ComsPoolConfig,
+  ): PeerPoolCapacityBreakdown {
+    const cfg = poolCfg ?? readPoolConfig();
+    return computePeerPoolCapacity({
+      localActive: activePeersByMachine.local ?? 0,
+      localMax: cfg.localMax,
+      remoteMachinesEnabled: cfg.remoteMachinesEnabled,
+      machines: cfg.machines,
+      remoteActiveByAlias: activePeersByMachine,
+      placementPreference: cfg.placementPreference,
+    });
+  }
+
+  function getPoolCapacity(): PeerPoolCapacityBreakdown {
+    const { activeSupervised, activeKeys } = pruneCoordinationState({ emitSlotReleased: true });
+    const activeSlots = getActiveSpawnSlots(activeKeys);
+    return buildPoolCapacity(computeActivePeersByMachine(activeSupervised, activeSlots));
+  }
+
   function buildCoordinationSnapshot(queryOpts: {
     project?: string;
     remoteCaller?: boolean;
@@ -1360,9 +1490,14 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       project: queryOpts.project,
       remoteCaller: queryOpts.remoteCaller,
     });
+    const activePeersByMachine = computeActivePeersByMachine(activeSupervised, rawSlots);
+    const poolCapacity = buildPoolCapacity(activePeersByMachine);
     return {
       peers,
       activeSupervisedPeers: activeSupervised.length + rawSlots.length,
+      activeLocalSupervisedPeers: activePeersByMachine.local ?? 0,
+      activePeersByMachine,
+      poolCapacity,
       spawnSlots: slots,
       spawnWaiters: waiters.length,
       waitingForSlot: waiters.length > 0,
@@ -1375,20 +1510,33 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     params: Record<string, unknown>,
     callerSessionId?: string | null,
   ):
-    | { ok: true; allowed: true; slot: ComsSpawnSlotRecord; activeCount: number; maxPeers: number; alreadyActive?: boolean }
-    | { ok: false; allowed: false; activeCount: number; maxPeers: number; activePeers: Array<{ name: string; project: string }>; message: string } {
+    | {
+        ok: true;
+        allowed: true;
+        machine: string;
+        spilledOver?: boolean;
+        slot: ComsSpawnSlotRecord | null;
+        activeCount: number;
+        maxPeers: number;
+        poolCapacity: PeerPoolCapacityBreakdown;
+        alreadyActive?: boolean;
+      }
+    | {
+        ok: false;
+        allowed: false;
+        machine: string;
+        activeCount: number;
+        maxPeers: number;
+        activePeers: Array<{ name: string; project: string }>;
+        poolCapacity: PeerPoolCapacityBreakdown;
+        message: string;
+      } {
     const { activeSupervised, activeKeys } = pruneCoordinationState({ emitSlotReleased: true });
     const activeSlots = getActiveSpawnSlots(activeKeys);
     const project = sanitizeCoordinationText(params.project, 128) || "default";
     const token = sanitizeCoordinationText(params.token, 128) || `slot-${crypto.randomUUID()}`;
     const rawName = sanitizeCoordinationText(params.name, 64);
     const name = rawName || `pending-${token.slice(0, 8)}`;
-    const maxConcurrentPeers =
-      typeof params.maxConcurrentPeers === "number" &&
-      Number.isInteger(params.maxConcurrentPeers) &&
-      params.maxConcurrentPeers >= 0
-        ? params.maxConcurrentPeers
-        : 0;
     const ttlMs = clampTtl(params.ttlMs, MIN_SPAWN_SLOT_TTL_MS, MAX_SPAWN_SLOT_TTL_MS, DEFAULT_SPAWN_SLOT_TTL_MS);
     const ownerPid =
       typeof params.ownerPid === "number" && Number.isInteger(params.ownerPid) && params.ownerPid > 0
@@ -1396,13 +1544,176 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
         : null;
     const currentNow = now();
     const targetKey = `${project}::${name}`;
+    const poolCfg = readPoolConfig();
 
-    // Idempotent renewal of an existing slot by the same owner/token (prevents slow Podman clones from timing out).
+    const buildOccupancyForMachine = (targetMachine: string): Map<string, { name: string; project: string }> => {
+      const combined = new Map<string, { name: string; project: string }>();
+      for (const p of activeSupervised) {
+        if (resolveActivePeerMachine(p) !== targetMachine) continue;
+        combined.set(`${p.project}::${p.name}`, { name: p.name, project: p.project });
+      }
+      for (const s of activeSlots) {
+        if (normalizeSlotMachine(s.machine) !== targetMachine) continue;
+        const k = `${s.project}::${s.name}`;
+        if (!combined.has(k)) combined.set(k, { name: s.name, project: s.project });
+      }
+      return combined;
+    };
+
+    const commitSlotOnMachine = (
+      targetMachine: string,
+      maxPeers: number,
+      combined: Map<string, { name: string; project: string }>,
+      spilledOver?: boolean,
+    ) => {
+      const slot: ComsSpawnSlotRecord = {
+        token,
+        name,
+        project,
+        machine: targetMachine,
+        ownerSessionId: callerSessionId ?? null,
+        ownerPid,
+        createdAt: new Date(currentNow).toISOString(),
+        expiresAt: currentNow + ttlMs,
+      };
+      spawnSlots.set(token, slot);
+      scheduleSlotExpiryTimer();
+      const activeCount = combined.has(targetKey) ? combined.size : combined.size + 1;
+      const updatedSlots = getActiveSpawnSlots(activeKeys);
+      const updatedByMachine = computeActivePeersByMachine(activeSupervised, updatedSlots);
+      const poolCapacity = buildPoolCapacity(updatedByMachine, poolCfg);
+      emitComsEvent("coms.slot.reserved", callerSessionId ?? undefined, {
+        slot: { ...slot },
+        machine: targetMachine,
+        activeSupervisedPeers: activeSupervised.length + updatedSlots.length,
+      });
+      log.debug("coms_spawn_slot_reserved", {
+        token,
+        name,
+        project,
+        machine: targetMachine,
+        activeCount,
+        maxPeers,
+        ttlMs,
+        ...(spilledOver !== undefined ? { spilledOver } : {}),
+      });
+      return {
+        ok: true as const,
+        allowed: true as const,
+        machine: targetMachine,
+        ...(spilledOver !== undefined ? { spilledOver } : {}),
+        slot: { ...slot },
+        activeCount,
+        maxPeers,
+        poolCapacity,
+      };
+    };
+
+    // Authoritative hub-side mechanical placement & bidirectional spillover (#1970).
+    if (params.autoPlace === true) {
+      const activeByMachine = computeActivePeersByMachine(activeSupervised, activeSlots);
+      const excludeSet = new Set<string>(
+        Array.isArray(params.excludeMachines)
+          ? params.excludeMachines
+              .filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+              .map((m) => normalizeSlotMachine(m))
+          : [],
+      );
+      const candidates = buildOrderedSpawnCandidates({
+        localMax: poolCfg.localMax,
+        remoteMachinesEnabled: poolCfg.remoteMachinesEnabled,
+        machines: poolCfg.machines,
+        remoteActiveByAlias: activeByMachine,
+        placementPreference: poolCfg.placementPreference,
+      }).filter((c) => !excludeSet.has(c.machine));
+
+      for (const candidate of candidates) {
+        const combined = buildOccupancyForMachine(candidate.machine);
+        const spilledOver =
+          (candidate.target === "local" && poolCfg.placementPreference === "remote" && poolCfg.remoteMachinesEnabled && poolCfg.machines.some((m) => m.enabled)) ||
+          (candidate.target === "remote" && poolCfg.placementPreference === "local");
+        if (candidate.target === "local" && candidate.maxPeers === 0) {
+          const poolCapacity = buildPoolCapacity(activeByMachine, poolCfg);
+          log.debug("coms_spawn_slot_autoplace_unlimited_local", { name, project, spilledOver });
+          return {
+            ok: true,
+            allowed: true,
+            machine: "local",
+            spilledOver,
+            slot: null,
+            activeCount: combined.size,
+            maxPeers: 0,
+            poolCapacity,
+          };
+        }
+        if (candidate.maxPeers === 0 || combined.size < candidate.maxPeers) {
+          return commitSlotOnMachine(candidate.machine, candidate.maxPeers, combined, spilledOver);
+        }
+      }
+
+      const poolCapacity = buildPoolCapacity(activeByMachine, poolCfg);
+      const targetLabel = rawName || "peer";
+      const hasEnabledRemotes = poolCfg.remoteMachinesEnabled && poolCfg.machines.some((m) => m.enabled);
+      let message: string;
+      let activePeers: Array<{ name: string; project: string }> = [];
+      if (!hasEnabledRemotes) {
+        const localOcc = buildOccupancyForMachine("local");
+        activePeers = [...localOcc.values()];
+        const activeLabels = activePeers
+          .sort((a, b) => (a.project === b.project ? a.name.localeCompare(b.name) : a.project.localeCompare(b.project)))
+          .map((p) => (p.project === project ? p.name : `${p.name}·${p.project}`))
+          .join(", ");
+        message = `Cannot spawn peer "${targetLabel}": concurrent supervised peer limit reached (${localOcc.size}/${poolCfg.localMax} active: ${activeLabels}). Stop a peer with coms_peer_kill or raise coms_max_concurrent_peers (set to 0 for unlimited).`;
+      } else {
+        const allOcc = new Map<string, { name: string; project: string }>();
+        for (const c of candidates) {
+          for (const [k, v] of buildOccupancyForMachine(c.machine)) allOcc.set(k, v);
+        }
+        activePeers = [...allOcc.values()];
+        const breakdown = formatPoolCapacityBreakdown(poolCapacity, true);
+        message = `Cannot spawn peer "${targetLabel}": concurrent supervised peer limit reached (${breakdown}). Stop a peer with coms_peer_kill or raise coms_max_concurrent_peers / remote maxPeers.`;
+      }
+      log.debug("coms_spawn_slot_autoplace_full", {
+        name: targetLabel,
+        project,
+        localActive: poolCapacity.local.active,
+        localMax: poolCapacity.local.max,
+        remoteActive: poolCapacity.remote.active,
+        remoteMax: poolCapacity.remote.max,
+        totalActive: poolCapacity.total.active,
+        totalMax: poolCapacity.total.max,
+        placementPreference: poolCapacity.placementPreference,
+      });
+      return {
+        ok: false,
+        allowed: false,
+        machine: hasEnabledRemotes ? "any" : "local",
+        activeCount: poolCapacity.total.active,
+        maxPeers: poolCapacity.total.max,
+        activePeers,
+        poolCapacity,
+        message,
+      };
+    }
+
+    const machine = normalizeSlotMachine(params.machine);
+    const maxConcurrentPeers =
+      typeof params.maxConcurrentPeers === "number" &&
+      Number.isInteger(params.maxConcurrentPeers) &&
+      params.maxConcurrentPeers >= 0
+        ? params.maxConcurrentPeers
+        : 0;
+    const targetMachineKey = slotIdentityKey(machine, project, name);
+    const combined = buildOccupancyForMachine(machine);
+    const currentPoolCapacity = buildPoolCapacity(computeActivePeersByMachine(activeSupervised, activeSlots), poolCfg);
+
+    // Idempotent renewal of an existing slot by the same owner/token/machine (prevents slow Podman clones from timing out).
     const existingByToken = spawnSlots.get(token);
     if (
       existingByToken &&
       existingByToken.project === project &&
       existingByToken.name === name &&
+      normalizeSlotMachine(existingByToken.machine) === machine &&
       (!existingByToken.ownerSessionId || existingByToken.ownerSessionId === (callerSessionId ?? null))
     ) {
       existingByToken.expiresAt = currentNow + ttlMs;
@@ -1411,32 +1722,27 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       return {
         ok: true,
         allowed: true,
+        machine,
         slot: { ...existingByToken },
-        activeCount: activeSupervised.length + activeSlots.length,
+        activeCount: combined.size,
         maxPeers: maxConcurrentPeers,
+        poolCapacity: currentPoolCapacity,
       };
     }
 
-    const combined = new Map<string, { name: string; project: string }>();
-    for (const p of activeSupervised) {
-      combined.set(`${p.project}::${p.name}`, { name: p.name, project: p.project });
-    }
-    for (const s of activeSlots) {
-      const k = `${s.project}::${s.name}`;
-      if (!combined.has(k)) combined.set(k, { name: s.name, project: s.project });
-    }
-
-    // If this peer is already actively tracked by supervision state and caller didn't ask for a cap rejection,
+    // If this peer is already actively tracked on this target machine by supervision state and caller didn't ask for a cap rejection,
     // avoid stranding a redundant provisional slot (#1934).
-    if (maxConcurrentPeers === 0 && activeKeys.has(targetKey)) {
+    if (maxConcurrentPeers === 0 && activeKeys.has(targetMachineKey)) {
       return {
         ok: true,
         allowed: true,
+        machine,
         alreadyActive: true,
         slot: {
           token,
           name,
           project,
+          machine,
           ownerSessionId: callerSessionId ?? null,
           ownerPid,
           createdAt: new Date(currentNow).toISOString(),
@@ -1444,6 +1750,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
         },
         activeCount: combined.size,
         maxPeers: 0,
+        poolCapacity: currentPoolCapacity,
       };
     }
 
@@ -1456,43 +1763,27 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       log.debug("coms_spawn_slot_cap_reached", {
         name: targetLabel,
         project,
+        machine,
         activeCount: combined.size,
         maxPeers: maxConcurrentPeers,
       });
+      const message =
+        machine === "local"
+          ? `Cannot spawn peer "${targetLabel}": concurrent supervised peer limit reached (${combined.size}/${maxConcurrentPeers} active: ${activeLabels}). Stop a peer with coms_peer_kill or raise coms_max_concurrent_peers (set to 0 for unlimited).`
+          : `Cannot spawn peer "${targetLabel}": remote machine "${machine}" is at its maxPeers limit (${combined.size}/${maxConcurrentPeers} active: ${activeLabels}). Stop a remote peer on "${machine}" with coms_peer_kill or raise maxPeers.`;
       return {
         ok: false,
         allowed: false,
+        machine,
         activeCount: combined.size,
         maxPeers: maxConcurrentPeers,
         activePeers: [...combined.values()],
-        message: `Cannot spawn peer "${targetLabel}": concurrent supervised peer limit reached (${combined.size}/${maxConcurrentPeers} active: ${activeLabels}). Stop a peer with coms_peer_kill or raise coms_max_concurrent_peers (set to 0 for unlimited).`,
+        poolCapacity: currentPoolCapacity,
+        message,
       };
     }
 
-    const slot: ComsSpawnSlotRecord = {
-      token,
-      name,
-      project,
-      ownerSessionId: callerSessionId ?? null,
-      ownerPid,
-      createdAt: new Date(currentNow).toISOString(),
-      expiresAt: currentNow + ttlMs,
-    };
-    spawnSlots.set(token, slot);
-    scheduleSlotExpiryTimer();
-    const activeCount = combined.has(targetKey) ? combined.size : combined.size + 1;
-    emitComsEvent("coms.slot.reserved", callerSessionId ?? undefined, {
-      slot: { ...slot },
-      activeSupervisedPeers: activeCount,
-    });
-    log.debug("coms_spawn_slot_reserved", { token, name, project, activeCount, maxPeers: maxConcurrentPeers, ttlMs });
-    return {
-      ok: true,
-      allowed: true,
-      slot: { ...slot },
-      activeCount,
-      maxPeers: maxConcurrentPeers,
-    };
+    return commitSlotOnMachine(machine, maxConcurrentPeers, combined);
   }
 
   function releaseSpawnSlot(
@@ -1559,11 +1850,13 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       const project = sanitizeCoordinationText(rec.project, 64);
       const cwd = sanitizeCoordinationText(rec.cwd, 200);
       const model = sanitizeCoordinationText(rec.model, 80);
+      const machine = sanitizeCoordinationText(rec.machine, 64);
       pending.push({
         name,
         ...(project ? { project } : {}),
         ...(cwd ? { cwd } : {}),
         ...(model ? { model } : {}),
+        ...(machine ? { machine } : {}),
       });
     }
     const ttlMs = clampTtl(params.ttlMs, MIN_WAITER_TTL_MS, MAX_WAITER_TTL_MS, DEFAULT_WAITER_TTL_MS);
@@ -1890,6 +2183,8 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
 
     getCoordinationSnapshot: buildCoordinationSnapshot,
 
+    getPoolCapacity,
+
     getSupervisionRecords: querySupervisionRecords,
 
     getQueuedCount(targetSessionId: string): number {
@@ -2031,6 +2326,11 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       if (method === "GET" && url.pathname === "/api/coms/peers") {
         const project = url.searchParams.get("project") ?? undefined;
         sendJson(res, 200, buildCoordinationSnapshot({ project, remoteCaller: ctx.remoteCaller }));
+        return true;
+      }
+
+      if (method === "GET" && url.pathname === "/api/coms/capacity") {
+        sendJson(res, 200, getPoolCapacity());
         return true;
       }
 
@@ -2595,6 +2895,11 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
           const project = typeof params.project === "string" ? params.project : undefined;
           const includeExplicit = params.includeExplicit !== false;
           return buildCoordinationSnapshot({ project, remoteCaller: ctx.remoteCaller, includeExplicit });
+        }
+
+        case "capacity":
+        case "coms.capacity": {
+          return getPoolCapacity();
         }
 
         case "slot.reserve":

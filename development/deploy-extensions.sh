@@ -65,7 +65,7 @@ prune_ts() {
   local target_dir="$1" source_dir="$2"
   [ -d "$target_dir" ] || return 0
   local stale
-  for stale in "$target_dir"/*.ts "$target_dir"/*.mjs "$target_dir"/*.d.mts; do
+  for stale in "$target_dir"/*.ts "$target_dir"/*.mjs "$target_dir"/*.d.mts "$target_dir"/*.cjs "$target_dir"/*.d.cts; do
     [ -e "$source_dir/$(basename "$stale")" ] || rm -f -- "$stale"
   done
 }
@@ -703,7 +703,9 @@ fi
 copy_glob "$PI_PKG_DIR/extensions/shared" \
   "$REPO_DIR"/extensions/shared/*.ts \
   "$REPO_DIR"/extensions/shared/*.mjs \
-  "$REPO_DIR"/extensions/shared/*.d.mts
+  "$REPO_DIR"/extensions/shared/*.d.mts \
+  "$REPO_DIR"/extensions/shared/*.cjs \
+  "$REPO_DIR"/extensions/shared/*.d.cts
 if [ -d "$REPO_DIR/extensions/shared/chat" ]; then
   copy_glob "$PI_PKG_DIR/extensions/shared/chat" "$REPO_DIR"/extensions/shared/chat/*.ts
 fi

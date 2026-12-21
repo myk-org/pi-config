@@ -1117,9 +1117,9 @@ export PI_COMS_ENTRY_GRACE_PERIOD_MS=30000
 export PI_COMS_DIR=/run/user/1000/coms
 ```
 
-### `coms_peer_sandbox`, `coms_peer_sandbox_cpus`, `coms_peer_sandbox_memory`, `coms_peer_sandbox_pids_limit`, `coms_max_concurrent_peers`, `coms_peer_sandbox_base_image`
+### `coms_peer_sandbox`, `coms_peer_sandbox_cpus`, `coms_peer_sandbox_memory`, `coms_peer_sandbox_pids_limit`, `coms_max_concurrent_peers`, `coms_peer_placement_preference`, `coms_peer_sandbox_base_image`
 
-Global-only settings (`global_only: true` — project overrides are ignored) controlling opt-in rootless Podman container isolation, resource limits, and concurrent supervised peer caps for `coms_peer_spawn` and `/coms` revive:
+Global-only settings (`global_only: true` — project overrides are ignored) controlling opt-in rootless Podman container isolation, resource limits, concurrent supervised peer caps, and mechanical local/remote placement for `coms_peer_spawn` and `/coms` revive:
 
 | Parameter | Type | Default | Environment variable | Description |
 |---|---|---|---|---|
@@ -1127,7 +1127,8 @@ Global-only settings (`global_only: true` — project overrides are ignored) con
 | `coms_peer_sandbox_cpus` | int (`1`–`128`) | `4` | `PI_COMS_PEER_SANDBOX_CPUS` | `--cpus` limit applied to each Podman peer container. |
 | `coms_peer_sandbox_memory` | string (`128m`–`512g`) | `"4g"` | `PI_COMS_PEER_SANDBOX_MEMORY` | `--memory` limit applied to each Podman peer container (e.g. `"4g"`, `"8192m"`). Invalid values fall back safely to `"4g"`. |
 | `coms_peer_sandbox_pids_limit` | int (`64`–`8192`) | `512` | `PI_COMS_PEER_SANDBOX_PIDS_LIMIT` | `--pids-limit` cap applied to each Podman peer container. |
-| `coms_max_concurrent_peers` | int (`0`–`32`) | `5` | `PI_COMS_MAX_CONCURRENT_PEERS` | Maximum concurrently running supervised COMS peers across projects (`0` = unlimited; interactive user TUI sessions are never counted). |
+| `coms_max_concurrent_peers` | int (`0`–`32`) | `5` | `PI_COMS_MAX_CONCURRENT_PEERS` | Maximum concurrently running supervised **local** COMS peers across projects (`0` = unlimited; interactive user TUI sessions are never counted, and enabled remote machines enforce their own `maxPeers` separately so total effective capacity is `localMax + sum(enabledRemote.maxPeers)`). |
+| `coms_peer_placement_preference` | string (`"local"` \| `"remote"`) | `"local"` | `PI_COMS_PEER_PLACEMENT_PREFERENCE` | Default target pool for `coms_peer_spawn` when `machine` is omitted: `"local"` fills local up to `coms_max_concurrent_peers` and automatically spills over to the enabled remote machine with the most free slots; `"remote"` fills enabled remote machines first (most free slots, tie-broken by alias) and automatically spills over to local once remotes are full (falling back transparently to local when `remote_machines_enabled` is `false` or no remotes are enabled). Explicit `machine: "local"` or `machine: "<alias>"` pins placement without spillover. |
 | `coms_peer_sandbox_base_image` | string | `"registry.fedoraproject.org/fedora:45"` | `PI_COMS_PEER_SANDBOX_BASE_IMAGE` | Pinned base image for `Containerfile.peer` builds (floating `:latest` is rejected). |
 
 ```json
@@ -1137,6 +1138,7 @@ Global-only settings (`global_only: true` — project overrides are ignored) con
   "coms_peer_sandbox_memory": "4g",
   "coms_peer_sandbox_pids_limit": 512,
   "coms_max_concurrent_peers": 5,
+  "coms_peer_placement_preference": "local",
   "coms_peer_sandbox_base_image": "registry.fedoraproject.org/fedora:45"
 }
 ```

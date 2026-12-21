@@ -582,12 +582,24 @@
     "group": "Coms"
   },
   "coms_max_concurrent_peers": {
-    "description": "Maximum concurrently running supervised COMS peers across projects (0 = unlimited; global settings or PI_COMS_MAX_CONCURRENT_PEERS env only)",
+    "description": "Maximum concurrently running supervised local COMS peers across projects (0 = unlimited; enabled remote machines enforce their own maxPeers separately; global settings or PI_COMS_MAX_CONCURRENT_PEERS env only)",
     "type": "int",
     "env": "PI_COMS_MAX_CONCURRENT_PEERS",
     "default": 5,
     "min": 0,
     "max": 32,
+    "global_only": true,
+    "group": "Coms"
+  },
+  "coms_peer_placement_preference": {
+    "description": "Default target pool for coms_peer_spawn when machine is omitted: 'local' (local first, spill over to enabled remote machines) or 'remote' (enabled remote machines first, spill over to local; global settings or PI_COMS_PEER_PLACEMENT_PREFERENCE env only)",
+    "type": "string",
+    "enum": [
+      "local",
+      "remote"
+    ],
+    "env": "PI_COMS_PEER_PLACEMENT_PREFERENCE",
+    "default": "local",
     "global_only": true,
     "group": "Coms"
   },

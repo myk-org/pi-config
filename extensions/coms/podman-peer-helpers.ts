@@ -18,14 +18,59 @@
  */
 
 import { execFile, spawn } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { getPiLogsDir } from "../shared/file-logger.js";
 import { createLogger, type Logger } from "../shared/logger.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
+import type * as PodmanPeerSpecModule from "../shared/podman-peer-spec.cjs";
+import type { HostGitIdentity, PodmanRunArgsOptions, StagedQodoAuthFile } from "../shared/podman-peer-spec.cjs";
+
+// Evict CJS require cache on every evaluation so Pi's jiti `/reload` always picks up fresh edits
+// to `podman-peer-spec.cjs`, while plain Node under `node_modules/` loads it natively without
+// hitting `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING` (#1568, #1958).
+const _specRequire = createRequire(import.meta.url);
+const _specPath = _specRequire.resolve("../shared/podman-peer-spec.cjs");
+delete _specRequire.cache[_specPath];
+const {
+  BUNDLED_CONTAINER_PACKAGES,
+  CONTAINER_AGENT_DIR,
+  CONTAINER_ENTRYPOINT_PATH,
+  CONTAINER_GLOBAL_GITIGNORE_PATH,
+  CONTAINER_HOST_QODO_DIR,
+  CONTAINER_PI_CONFIG_DIR,
+  DEFAULT_PASSTHROUGH_ENV_KEYS,
+  DEFAULT_PIDS_LIMIT,
+  DEFAULT_PODMAN_CPUS,
+  DEFAULT_PODMAN_MEMORY,
+  HOST_QODO_ALLOWLIST_FILES,
+  MAX_PODMAN_CPUS,
+  MAX_PODMAN_PIDS_LIMIT,
+  MIN_PODMAN_CPUS,
+  MIN_PODMAN_PIDS_LIMIT,
+  PROVIDER_ENV_PASSTHROUGH_MAP,
+  VALID_PEER_CONTAINER_RE,
+  buildContainerSettingsJson,
+  buildPeerContainerName,
+  buildPodmanRunArgs,
+  collectHostQodoAuthFiles,
+  collectPodmanPassthroughEnvEntries,
+  formatGitconfigSeed,
+  isMountableHostGlobalGitignore,
+  isValidPeerContainerName,
+  isValidPeerModelToken,
+  normalizePodmanResources,
+  resolveHostGitIdentity,
+  resolveHostGlobalGitignore,
+  resolveProviderPassthroughEnvKeys,
+  rewriteRemotePodmanSettingsJson,
+  sanitizeContainerToken,
+  validatePodmanMemory,
+} = _specRequire(_specPath) as typeof PodmanPeerSpecModule;
 import {
   DEFAULT_BASE_IMAGE,
   IMAGE_REPO,
@@ -123,26 +168,43 @@ export {
   validateBaseImage,
   type PodmanImageTargetOptions,
   type TargetPeerImage,
+  BUNDLED_CONTAINER_PACKAGES,
+  CONTAINER_AGENT_DIR,
+  CONTAINER_ENTRYPOINT_PATH,
+  CONTAINER_GLOBAL_GITIGNORE_PATH,
+  CONTAINER_HOST_QODO_DIR,
+  CONTAINER_PI_CONFIG_DIR,
+  DEFAULT_PASSTHROUGH_ENV_KEYS,
+  DEFAULT_PIDS_LIMIT,
+  DEFAULT_PODMAN_CPUS,
+  DEFAULT_PODMAN_MEMORY,
+  HOST_QODO_ALLOWLIST_FILES,
+  MAX_PODMAN_CPUS,
+  MAX_PODMAN_PIDS_LIMIT,
+  MIN_PODMAN_CPUS,
+  MIN_PODMAN_PIDS_LIMIT,
+  PROVIDER_ENV_PASSTHROUGH_MAP,
+  VALID_PEER_CONTAINER_RE,
+  buildContainerSettingsJson,
+  buildPeerContainerName,
+  buildPodmanRunArgs,
+  collectHostQodoAuthFiles,
+  collectPodmanPassthroughEnvEntries,
+  formatGitconfigSeed,
+  isMountableHostGlobalGitignore,
+  isValidPeerContainerName,
+  isValidPeerModelToken,
+  normalizePodmanResources,
+  resolveHostGitIdentity,
+  resolveHostGlobalGitignore,
+  resolveProviderPassthroughEnvKeys,
+  rewriteRemotePodmanSettingsJson,
+  sanitizeContainerToken,
+  validatePodmanMemory,
+  type HostGitIdentity,
+  type PodmanRunArgsOptions,
+  type StagedQodoAuthFile,
 };
-export const DEFAULT_PODMAN_CPUS = 4;
-export const MIN_PODMAN_CPUS = 1;
-export const MAX_PODMAN_CPUS = 128;
-export const DEFAULT_PODMAN_MEMORY = "4g";
-export const DEFAULT_PIDS_LIMIT = 512;
-export const MIN_PODMAN_PIDS_LIMIT = 64;
-export const MAX_PODMAN_PIDS_LIMIT = 8192;
-
-const PODMAN_MEMORY_SPEC_RE = /^([1-9]\d*)(k|kb|kib|m|mb|mib|g|gb|gib)$/i;
-const PODMAN_MEMORY_UNIT_BYTES: Record<string, number> = {
-  k: 1024,
-  m: 1024 ** 2,
-  g: 1024 ** 3,
-};
-const MIN_PODMAN_MEMORY_BYTES = 128 * 1024 ** 2;
-const MAX_PODMAN_MEMORY_BYTES = 512 * 1024 ** 3;
-
-/** Strict validation pattern for deterministic Podman peer container names (`pi-peer-...`). */
-export const VALID_PEER_CONTAINER_RE = /^pi-peer-[a-z0-9][a-z0-9._-]{0,55}$/;
 
 export interface BuildPaths {
   lockPath: string;
@@ -213,54 +275,6 @@ export function resolveDefaultBuildPaths(homeDir?: string): BuildPaths {
     statusPath: path.join(resolvedHome, ".pi", "run", "podman-peer-build.status.json"),
     logPath,
   };
-}
-
-export function isValidPeerContainerName(value: unknown): value is string {
-  return typeof value === "string" && VALID_PEER_CONTAINER_RE.test(value);
-}
-
-export function validatePodmanMemory(raw: unknown): { ok: true; value: string } | { ok: false; error: string } {
-  if (typeof raw !== "string") {
-    return { ok: false, error: 'memory must be a string like "4g" or "8192m" (128m–512g)' };
-  }
-  const trimmed = raw.trim();
-  const match = PODMAN_MEMORY_SPEC_RE.exec(trimmed);
-  if (!match) {
-    return { ok: false, error: `invalid memory "${trimmed}" (expected e.g. "4g" or "8192m", range 128m–512g)` };
-  }
-  const amount = Number(match[1]);
-  const unit = match[2]![0]!.toLowerCase();
-  const mult = PODMAN_MEMORY_UNIT_BYTES[unit]!;
-  const bytes = amount * mult;
-  if (!Number.isSafeInteger(amount) || !Number.isFinite(bytes) || bytes < MIN_PODMAN_MEMORY_BYTES || bytes > MAX_PODMAN_MEMORY_BYTES) {
-    return { ok: false, error: `memory "${trimmed}" out of allowed range (128m–512g)` };
-  }
-  return { ok: true, value: `${amount}${unit}` };
-}
-
-export function sanitizeContainerToken(value: unknown, maxLen: number = 20): string {
-  const cleaned = String(value ?? "")
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^[._-]+|[._-]+$/g, "")
-    .slice(0, maxLen)
-    .replace(/[._-]+$/g, "");
-  return cleaned || "peer";
-}
-
-/**
- * Deterministic, collision-free Podman container name for a `(project, cname)` identity.
- * Appends an 8-char SHA-256 suffix of exact `${project}\0${cname}` so identities differing
- * only in case or beyond the display prefix never collide.
- */
-export function buildPeerContainerName(project: string, cname: string): string {
-  const exactProject = String(project ?? "");
-  const exactCname = String(cname ?? "");
-  const proj = sanitizeContainerToken(exactProject, 20);
-  const name = sanitizeContainerToken(exactCname, 20);
-  const hash8 = createHash("sha256").update(`${exactProject}\0${exactCname}`).digest("hex").slice(0, 8);
-  return `pi-peer-${proj}-${name}-${hash8}`;
 }
 
 export function isPidAlive(pid: unknown): boolean {
