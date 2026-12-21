@@ -28,7 +28,7 @@ The memory system is local, file-backed, and layered. Topic files are the source
 2. The entry is written into a category topic file such as `lessons.md` or `preferences.md`.
 3. The scoring engine updates the `memory-scoring` store in `.pi/data/state.db`, recalculates stability, and assigns a lifecycle state.
 4. The embedding layer lazily creates or refreshes binary `Float32Array` BLOB vectors in `.pi/data/state.db` for semantic search.
-5. On `before_agent_start`, Pi pins the startup situation report once per session in the structured `project_memory` system-prompt section (keeping the provider prompt prefix cache-stable across turns and mid-session memory writes). Per-turn dynamic context — contextual vector matches, relevant past sessions, ticking async job status, and one-time notices when a snapshot entry is edited/invalidated/removed — is delivered outside the system prompt prefix in a hidden `orchestrator-turn-context` message appended after the user prompt (#1414). Contextual memories and past-session snippets already injected into the active uncompacted transcript are deduplicated per session and reset on `session_start`, `session_compact`, and `session_tree` (#1683).
+5. On `before_agent_start`, Pi pins the startup situation report once per session in the structured `project_memory` system-prompt section (keeping the provider prompt prefix cache-stable across turns and mid-session memory writes). `estimateMemoryBudget()` honors the configured `memory_token_budget` directly (default 1700 tokens; `0` disables injection) even when the base system prompt exceeds 32KB (#1964). Per-turn dynamic context — contextual vector matches, relevant past sessions, ticking async job status, and one-time `# Project Memory Updates` notices when entries are added, reinforced, edited, invalidated, or removed — is delivered outside the system prompt prefix in a hidden `orchestrator-turn-context` message appended after the user prompt (#1414, #1964). Contextual memories are deduplicated within a bounded 6-turn window (and cleared immediately if reinforced or edited) so they do not repeat on back-to-back turns while still re-surfacing later in long sessions; past-session snippets are deduplicated per session, and all dedup state resets on `session_start`, `session_compact`, and `session_tree` (#1683, #1964).
 6. Before compaction (`session_before_compact`), Pi injects a compact, bounded block of standing project memories (pinned, enforced, and top-scored rules/decisions) into the compaction input so summaries stay consistent with project memory; after compaction commits (`session_compact`), the pinned session snapshot refreshes cleanly and pending mid-session notices are cleared (#1422).
 7. As evidence accumulates, the promotion system proposes stronger structures such as enforcement metadata or reusable skills.
 
@@ -171,7 +171,7 @@ Memory reaches the model through five extension hooks:
 
 | Hook | What happens |
 |---|---|
-| `before_agent_start` | Pins the startup situation report once per session in `sections.project_memory` (deterministic `queryClass: "general"`) so the cached system-prompt prefix stays byte-identical across turns and mid-session memory writes (#1414). Delivers per-turn dynamic context — vector-matched memories, relevant session history, running async agent status, and one-time invalidation/update notices for mutated snapshot entries — in a hidden `orchestrator-turn-context` message appended after the user prompt. Contextual memories and past-session snippets already injected into the active uncompacted transcript are skipped on subsequent turns (omitting empty sections) until `session_start`, `session_compact`, or `session_tree` resets session dedup state (#1683). Trivial messages such as "ok" or "thanks" skip vector/session recall. |
+| `before_agent_start` | Pins the startup situation report once per session in `sections.project_memory` (deterministic `queryClass: "general"`, honoring `memory_token_budget` even on >32KB system prompts; `0` disables) so the cached system-prompt prefix stays byte-identical across turns and mid-session memory writes (#1414, #1964). Delivers per-turn dynamic context — vector-matched memories, relevant session history, running async agent status, and one-time `# Project Memory Updates` notices for mid-session additions, reinforcements, edits, invalidations, and removals — in a hidden `orchestrator-turn-context` message appended after the user prompt. Contextual memories are deduplicated across consecutive turns within a 6-turn window (and cleared immediately on reinforce/edit) so they can re-surface later in long sessions; past-session snippets are skipped per session until `session_start`, `session_compact`, or `session_tree` resets dedup state (#1683, #1964). Trivial messages such as "ok" or "thanks" skip vector/session recall. |
 | `session_before_compact` | Injects a bounded block of standing project memories (pinned, enforced, and highest-priority rules/decisions; capped by `memory_token_budget` and 600 tokens) into the compaction input so summarization preserves standing constraints (#1422). Fail-soft (never blocks or aborts compaction) and skipped for subagents. |
 | `session_compact` | Refreshes the session's pinned `project_memory` snapshot on the next turn (picking up memories added or updated earlier in the session) and clears pending mid-session invalidation notices (#1422). |
 | `tool_result` | Runs memory-based enforcement: trigger matching followed by `block`, `run_after`, or `warn` actions. |
@@ -201,7 +201,7 @@ Truth instruction telling the model to trust the provided context over re-derivi
 
 The situation report is the text that Pi actually injects into the system prompt. It is built from scored topic entries, not from raw conversation history.
 
-By default, it targets a 1700-token budget and builds sections such as:
+By default, it targets a 1700-token budget (`memory_token_budget`; `0` disables injection, and large >32KB base system prompts never silently zero it out) and builds sections such as:
 
 - Pinned
 - Active Preferences
@@ -381,7 +381,7 @@ The Python memory store includes a one-time migration path from the older SQLite
 The CLI command:
 
 ```bash
-myk-pi-tools memory migrate
+uvx myk-pi-tools@latest memory migrate
 ```
 
 moves entries from legacy `memories.db` into topic files under `.pi/memory/topics/`, then cleans up older memory-side files such as `dreams.md` and `dreams.lock`.
@@ -425,8 +425,8 @@ that were resolved and whose path saw no commit afterwards — `/pr-review` pers
 reach `get-review-history` too. `pr update-resolution` still matches only comments we posted
 (`status = 'posted'`).
 
-The related CLI commands are `myk-pi-tools pr update-resolution` (persist verdicts from resolved threads) and
-`myk-pi-tools pr get-review-history` (dump the full review history across all statuses).
+The related CLI commands are `uvx myk-pi-tools@latest pr update-resolution` (persist verdicts from resolved threads) and
+`uvx myk-pi-tools@latest pr get-review-history` (dump the full review history across all statuses).
 
 See [Automating Code Reviews](automating-code-reviews.html) for the review workflows that read and write these stores.
 

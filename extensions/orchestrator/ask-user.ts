@@ -250,7 +250,10 @@ export function registerAskUser(
 
       const afkState = getAfkState(ctx);
       if (afkState.afkActive) {
-        log.info("ask_user_skipped_afk_active", { reason: afkState.afkReason ?? null });
+        log.info("ask_user_skipped_afk_active", {
+          reason: afkState.afkReason ?? null,
+          scope: afkState.afkScope ?? null,
+        });
         return {
           content: [
             {
@@ -258,7 +261,8 @@ export function registerAskUser(
               text: buildAfkAskUserSkippedMessage(params.question, afkState),
             },
           ],
-          details: { afkSkipped: true, afkReason: afkState.afkReason },
+          details: { afkSkipped: true, afkReason: afkState.afkReason, afkScope: afkState.afkScope },
+          isError: true,
         };
       }
 

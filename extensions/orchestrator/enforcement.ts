@@ -310,6 +310,23 @@ export function registerEnforcement(
     let pendingBashDecision: BashTwoStageDecision | null = null;
     let toolPermInput: Record<string, unknown> = eventInput;
 
+    // Hard-block `ask_user` while AFK mode is active (global or `--local`) before
+    // `tool_permissions` or tool execution so interactive prompts never fire while AFK (#1949).
+    if (eventToolName === "ask_user") {
+      const afkState = getAfkState(ctx);
+      if (afkState.afkActive) {
+        log.info("enforcement_ask_user_blocked_afk", {
+          reason: afkState.afkReason ?? null,
+          scope: afkState.afkScope ?? null,
+        });
+        return {
+          block: true,
+          reason:
+            "⛔ ask_user is disabled while AFK mode is active. Do not call ask_user while AFK — defer gated questions and continue independent work.",
+        };
+      }
+    }
+
     // Direct edit/write guards (hard security invariants — never weakened by tool_permissions).
     if (isToolCallEventType("edit", event) || isToolCallEventType("write", event)) {
       const toolUsed = isToolCallEventType("edit", event) ? "edit" : "write";

@@ -6,27 +6,27 @@ Project memory is what Pi carries from one session to the next. This page covers
 
 Memories live as plain Markdown bullets under `.pi/memory/topics/`, one file per category. Two entry points write to them:
 
-- The `myk-pi-tools memory` CLI, for entries you decide on yourself.
+- The `uvx myk-pi-tools@latest memory` CLI, for entries you decide on yourself.
 - Pi's automatic capture, for preferences it notices in your messages.
 
 ## Quick Example
 
 ```bash
 # Project preference
-myk-pi-tools memory add -c preference -s "Always use uv run" --pinned
+uvx myk-pi-tools@latest memory add -c preference -s "Always use uv run" --pinned
 
 # Architectural decision
-myk-pi-tools memory add -c decision -s "Use Redis for shared caching"
+uvx myk-pi-tools@latest memory add -c decision -s "Use Redis for shared caching"
 
 # Repeated pitfall
-myk-pi-tools memory add -c mistake -s "Buildah chown -R skips the target dir on this OS"
+uvx myk-pi-tools@latest memory add -c mistake -s "Buildah chown -R skips the target dir on this OS"
 ```
 
 ## Step-by-Step
 
 ### 1. Save a memory from the CLI
 
-Run `myk-pi-tools memory add -c <category> -s "<summary>"` from the project root. Both `-c` and `-s` are required.
+Run `uvx myk-pi-tools@latest memory add -c <category> -s "<summary>"` from the project root. Both `-c` and `-s` are required.
 
 ### 2. Choose the right category
 
@@ -46,7 +46,7 @@ Use short, specific summaries. The CLI accepts these categories:
 ### 3. Pin rules that should not fade
 
 ```bash
-myk-pi-tools memory add -c preference -s "Always use uv run" --pinned
+uvx myk-pi-tools@latest memory add -c preference -s "Always use uv run" --pinned
 ```
 
 Use `--pinned` for rules you want to keep stable over time. Pinned entries are protected during background cleanup and consolidation.
@@ -72,7 +72,7 @@ The `memory_add` tool takes `category`, `text`, and an optional `pinned` flag, a
 ### 5. Audit memory quality and promotion status
 
 ```bash
-myk-pi-tools memory status
+uvx myk-pi-tools@latest memory status
 ```
 
 This gives you a quick health check of the memory system, including:
@@ -106,7 +106,7 @@ Automatic capture has three guards worth knowing:
 ### Inspect where memory is stored
 
 ```bash
-myk-pi-tools memory path
+uvx myk-pi-tools@latest memory path
 ```
 
 Use this when you want to inspect the memory directory itself, back it up, or compare projects. This is especially useful if you work across multiple repositories and want to confirm you are editing the right project memory.
@@ -127,7 +127,7 @@ See [Background Memory Consolidation (Dreaming)](background-dreaming.html) and [
 ### Migrate older memory data into topic files
 
 ```bash
-myk-pi-tools memory migrate
+uvx myk-pi-tools@latest memory migrate
 ```
 
 If your project still has older memory data from a previous format, run this once to move it into the current topic-based layout. This is mainly useful when upgrading an existing project rather than starting fresh.
@@ -140,12 +140,12 @@ Use this together with your PR workflow, then review the results in later cycles
 
 ### Distill addressed review findings into lessons
 
-When `myk-pi-tools reviews address` finishes applying replies, the orchestrator distills the findings that were **addressed** (not skipped) from the review database into one-line `lesson` memories — repo-scoped, concrete, capped at five per run. Each lesson carries finding-id provenance (`reviews.db:<finding-id>;<owner>/<repo>`), so when the same finding is addressed again the existing lesson is reinforced instead of duplicated: the evidence count becomes the recurrence signal.
+When `uvx myk-pi-tools@latest reviews address` finishes applying replies, the orchestrator distills the findings that were **addressed** (not skipped) from the review database into one-line `lesson` memories — repo-scoped, concrete, capped at five per run. Each lesson carries finding-id provenance (`reviews.db:<finding-id>;<owner>/<repo>`), so when the same finding is addressed again the existing lesson is reinforced instead of duplicated: the evidence count becomes the recurrence signal.
 
-Distillation runs in the background right after the address command completes and never blocks the review flow. It also fires when `myk-pi-tools reviews store-session` completes — the command a Qodo `pr-review-session` loop runs after every review round — so session-reviewed PRs distill the same way. Disable it with `review_learning: false` in your project settings.
+Distillation runs in the background right after the address command completes and never blocks the review flow. It also fires when `uvx myk-pi-tools@latest reviews store-session` completes — the command a Qodo `pr-review-session` loop runs after every review round — so session-reviewed PRs distill the same way. Disable it with `review_learning: false` in your project settings.
 
 > **MANDATORY COUPLING — reviews DB ↔ review-learning.** The reviews database
-> (`.pi/data/reviews.db`, owned by `myk-pi-tools reviews store` / `store-session`)
+> (`.pi/data/reviews.db`, owned by `uvx myk-pi-tools@latest reviews store` / `store-session`)
 > is the SINGLE SOURCE for review-learning: distillation reads addressed
 > findings from it, and write-time injection queries it per path. Any change to
 > the store path — schema, status vocabulary, a new store entry point — MUST
@@ -155,9 +155,9 @@ Distillation runs in the background right after the address command completes an
 > (it happened once: session-loop PRs #931/#937/#939 stored nothing and taught
 > nothing — issues #942 and this one).
 
-The same lessons come back at **write time**. Three injection surfaces query the review database and the lesson store for the files you are about to touch, ranked by how often each path's findings recurred, and append a bounded `<review-lessons>` block: before a turn starts (paths named in your prompt plus the issue-branch diff go into the system prompt as a section), on the first write or edit to a path discovered mid-run (appended to the tool result, once per path per session), and when a task is dispatched to a specialist subagent (appended to the task text). Every surface is mechanical — no model calls — and omits the block entirely when nothing is relevant, so unaffected runs pay zero tokens. The same `review_learning` setting gates all three.
+The same lessons come back at **write time**. Three injection surfaces query the review database and the lesson store for the files you are about to touch, ranked by how often each path's findings recurred, and append a bounded `<review-lessons>` block: before a turn starts (paths named in your prompt plus the issue-branch diff go into the system prompt as a section), on the first write or edit to a path discovered mid-run (appended to the tool result, once per path per session), and when a task is dispatched to an eligible specialist subagent (appended to the task text for authoring agents declaring `write` or `edit` and code reviewers `reviewer` / `code-reviewer-*`, skipping ops, read-only, planning, E2E, and meta-review agents such as `git-expert`, `github-expert`, `test-runner`, `scout`, `planner`, `debugger`, `docs-fetcher`, `security-auditor`, `pr-retro`, `e2e-test-planner`, `e2e-test-executor`, and `issue-reviewer-*` before querying SQLite). Every surface is mechanical — no model calls — and omits the block entirely when nothing is relevant, so unaffected runs pay zero tokens. The same `review_learning` setting gates all three.
 
-Both review-handler modes are covered by the address hook: interactive mode runs `myk-pi-tools reviews address` in Phase 8 directly, and the auto polling loop (`--autorabbit` / `--autoqodo`) replays Phases 2–8 — including address — in the same main session after each poll result returns new comments. The poll worker process itself never calls address (`reviews poll` only fetches and posts status comments via the GitHub API), so the hook sees every address completion in both modes without any special handling.
+Both review-handler modes are covered by the address hook: interactive mode runs `uvx myk-pi-tools@latest reviews address` in Phase 8 directly, and the auto polling loop (`--autorabbit` / `--autoqodo`) replays Phases 2–8 — including address — in the same main session after each poll result returns new comments. The poll worker process itself never calls address (`reviews poll` only fetches and posts status comments via the GitHub API), so the hook sees every address completion in both modes without any special handling.
 
 ### Know when to use memory versus hard guards
 
@@ -176,9 +176,9 @@ See [Implementing Command Guards](safety-enforcements.html) for details.
 
 ## Troubleshooting
 
-- **A saved rule does not seem to affect later sessions:** Run `myk-pi-tools memory show` and confirm the entry is present. If it is critical, save it again as a pinned memory with a shorter, clearer summary.
+- **A saved rule does not seem to affect later sessions:** Run `uvx myk-pi-tools@latest memory show` and confirm the entry is present. If it is critical, save it again as a pinned memory with a shorter, clearer summary.
 - **Automatic background consolidation does not run:** Confirm `dream_auto_enable` is `true` and check `dream_interval_hours` (and optional `internal_operations_provider` / `internal_operations_model`) in [Configuration & Settings](configuration.html).
-- **Memory feels too noisy or repetitive:** Check `myk-pi-tools memory status`, keep entries one-line and specific, then ask Pi to run `memory_dream(action="run")` to consolidate the store.
+- **Memory feels too noisy or repetitive:** Check `uvx myk-pi-tools@latest memory status`, keep entries one-line and specific, then ask Pi to run `memory_dream(action="run")` to consolidate the store.
 - **You need deeper scoring and lifecycle details:** See [Memory Architecture](memory-architecture.html) for details.
 
 ## Related Pages

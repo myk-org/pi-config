@@ -26,7 +26,10 @@ import {
   type RemoteMachineBackend,
   type RemoteMachineImageStatus,
   type RemoteMachineProbeResult,
+  type RemoteMachineRexStatus,
+  type RexUserAction,
   type SyncRemotePodmanImageResult,
+  type SyncRemoteRexResult,
 } from "../shared/remote-machines.js";
 import { buildRexMachineConnectCommand } from "../shared/rex-remote.js";
 import { sanitizePeerText } from "./peer-text.js";
@@ -36,6 +39,7 @@ const log = createLogger("coms-machines-ui");
 export interface RemoteMachineView extends RedactedRemoteMachineRecord {
   activePeers: number;
   imageStatus?: RemoteMachineImageStatus;
+  rexStatus?: RemoteMachineRexStatus | null;
 }
 
 export interface AddRemoteMachineInput {
@@ -95,6 +99,7 @@ export interface ComsMachinesOverlayDeps {
   addMachine: (input: AddRemoteMachineInput) => Promise<AddMachineOutcome>;
   syncMachine?: (alias: string) => Promise<SyncMachineOutcome>;
   syncMachineImage?: (alias: string) => Promise<SyncRemotePodmanImageResult>;
+  syncRex?: (alias: string, opts?: { forceRestart?: boolean }) => Promise<SyncRemoteRexResult>;
   getHubToken?: () => string | Promise<string>;
   getHubWsUrl?: () => string | null | Promise<string | null>;
   getPodmanTargetImage?: () => string | null | Promise<string | null>;
@@ -131,15 +136,40 @@ export function formatComsMachinesPlainText(
   }
   const lines = machines.map((m) => {
     const status = m.enabled ? "enabled" : "disabled";
-    const icon = m.backend === "podman" ? "🐳" : "💻";
     const target = `${sanitizePeerText(m.user, 40)}@${sanitizePeerText(m.host, 80)}:${m.port}`;
-    const imgSummary =
-      m.backend === "podman" && m.imageStatus
-        ? ` · img:${m.imageStatus.syncState}${m.imageStatus.targetImage ? ` (${sanitizePeerText(m.imageStatus.targetImage, 64)})` : ""}`
+    const imgSummary = m.imageStatus
+      ? ` · img:${m.imageStatus.syncState}${m.imageStatus.targetImage ? ` (${sanitizePeerText(m.imageStatus.targetImage, 64)})` : ""}`
+      : "";
+    const rexMismatchSummary = m.rexStatus?.versionMismatch
+      ? ` · rex:mismatch (${sanitizePeerText(m.rexStatus.localNormalizedVersion ?? "?", 32)}!=${sanitizePeerText(m.rexStatus.remoteNormalizedVersion ?? "?", 32)})`
+      : "";
+    const userActionSuffix =
+      m.rexStatus?.userAction?.command
+        ? `\n    action: ${m.rexStatus.userAction.title} — ${m.rexStatus.userAction.command}`
         : "";
-    return `${m.enabled ? "●" : "○"} ${sanitizePeerText(m.alias, 32)} (${status} · ${icon} ${m.backend} · rex · peers ${m.activePeers}/${m.maxPeers}${imgSummary}) — ${target}`;
+    return `${m.enabled ? "●" : "○"} ${sanitizePeerText(m.alias, 32)} (${status} · 🐳 podman · rex · peers ${m.activePeers}/${m.maxPeers}${imgSummary}${rexMismatchSummary}) — ${target}${userActionSuffix}`;
   });
   return `${machines.length} remote machine(s):\n${lines.join("\n")}${suffix}`;
+}
+
+function formatRexUserActionLines(action: RexUserAction): string[] {
+  const lines: string[] = [
+    "",
+    `User Action: ${action.title}`,
+    action.summary,
+  ];
+  if (action.steps.length > 0) {
+    lines.push("Steps:");
+    action.steps.forEach((step, idx) => {
+      lines.push(`  ${idx + 1}. ${step}`);
+    });
+  }
+  if (action.command) {
+    lines.push("");
+    lines.push("Command:");
+    lines.push(`  ${action.command}`);
+  }
+  return lines;
 }
 
 function formatProbeSummaryLines(res: RemoteMachineProbeResult): string[] {
@@ -150,31 +180,28 @@ function formatProbeSummaryLines(res: RemoteMachineProbeResult): string[] {
       ? [
           `Rex local   ${res.rexStatus.localOk ? `ok (${sanitizePeerText(res.rexStatus.localVersion ?? "installed", 40)})` : "MISSING"}`,
           `Rex remote  ${res.rexStatus.remoteOk === true ? `ok (${sanitizePeerText(res.rexStatus.remoteVersion ?? "connected", 40)}${res.rexStatus.apiRev ? ` · api rev ${res.rexStatus.apiRev}` : ""})` : res.rexStatus.remoteOk === false ? "MISSING/UNREACHABLE" : "not probed (local rex missing)"}`,
+          ...(res.rexStatus.versionMismatch
+            ? [
+                `Rex match   MISMATCH (local ${sanitizePeerText(res.rexStatus.localNormalizedVersion ?? "?", 40)} vs remote ${sanitizePeerText(res.rexStatus.remoteNormalizedVersion ?? "?", 40)}${res.rexStatus.channel ? ` · channel ${res.rexStatus.channel}` : ""})`,
+              ]
+            : []),
         ]
       : [`Rex         ${res.rexOk ? "ok" : "failed"}`]),
     `Backend     ${res.backendOk ? "ok" : "failed"}`,
     `Hub reverse ${res.reverseHubOk ? "ok" : "failed"} (${sanitizePeerText(res.hubProbeUrl, 120)})`,
     `Latency     ${res.latencyMs}ms`,
   ];
-  if (res.backend === "podman") {
-    if (res.targetImage) {
-      lines.push(`Target img  ${sanitizePeerText(res.targetImage, 120)}`);
-    }
-    if (typeof res.imagePresent === "boolean") {
-      lines.push(`Image ok    ${res.imagePresent ? "present on remote" : "missing (auto-synced on spawn or press i)"}`);
-    }
-    if (Array.isArray(res.remoteImages) && res.remoteImages.length > 0) {
-      lines.push(`Remote imgs ${res.remoteImages.map((t) => sanitizePeerText(t, 80)).join(", ")}`);
-    }
+  if (res.targetImage) {
+    lines.push(`Target img  ${sanitizePeerText(res.targetImage, 120)}`);
   }
-  const verParts: string[] = [];
-  if (res.versions.podman) verParts.push(`podman: ${sanitizePeerText(res.versions.podman, 60)}`);
-  if (res.versions.node) verParts.push(`node: ${sanitizePeerText(res.versions.node, 40)}`);
-  if (res.versions.pi) verParts.push(`pi: ${sanitizePeerText(res.versions.pi, 40)}`);
-  if (res.versions.git) verParts.push(`git: ${sanitizePeerText(res.versions.git, 40)}`);
-  if (res.versions.uv) verParts.push(`uv: ${sanitizePeerText(res.versions.uv, 40)}`);
-  if (verParts.length > 0) {
-    lines.push(`Versions    ${verParts.join(" · ")}`);
+  if (typeof res.imagePresent === "boolean") {
+    lines.push(`Image ok    ${res.imagePresent ? "present on remote" : "missing (auto-synced on spawn or press i)"}`);
+  }
+  if (Array.isArray(res.remoteImages) && res.remoteImages.length > 0) {
+    lines.push(`Remote imgs ${res.remoteImages.map((t) => sanitizePeerText(t, 80)).join(", ")}`);
+  }
+  if (res.versions.podman) {
+    lines.push(`Versions    podman: ${sanitizePeerText(res.versions.podman, 60)}`);
   }
   if (res.errors.length > 0) {
     lines.push("");
@@ -182,6 +209,9 @@ function formatProbeSummaryLines(res: RemoteMachineProbeResult): string[] {
     for (const err of res.errors) {
       lines.push(`  • ${sanitizePeerText(err, 220)}`);
     }
+  }
+  if (res.rexStatus?.userAction) {
+    lines.push(...formatRexUserActionLines(res.rexStatus.userAction));
   }
   return lines;
 }
@@ -271,44 +301,40 @@ async function showMachineDetailModal(
     ["Verify IP", machine.verifySourceIp ? "yes" : "no"],
     ["Created", sanitizePeerText(machine.createdAt, 40)],
     ["Rex base", sanitizePeerText(connectPreview, 200)],
-    ...(machine.backend === "podman"
+    ...(machine.imageStatus?.targetImage || lastProbe?.targetImage
       ? [
-          ...(machine.imageStatus?.targetImage || lastProbe?.targetImage
-            ? [
-                [
-                  "Target img",
-                  sanitizePeerText(lastProbe?.targetImage ?? machine.imageStatus?.targetImage ?? "", 120),
-                ] as [string, string],
-              ]
-            : []),
-          ...(machine.imageStatus
-            ? [
-                [
-                  "Img status",
-                  `${machine.imageStatus.syncState}${
-                    machine.imageStatus.imagePresent === true
-                      ? " (present)"
-                      : machine.imageStatus.imagePresent === false
-                        ? " (missing)"
-                        : ""
-                  }${machine.imageStatus.syncMethod ? ` · ${machine.imageStatus.syncMethod}` : ""}`,
-                ] as [string, string],
-              ]
-            : []),
-          ...((lastProbe?.remoteImages?.length || machine.imageStatus?.remoteImages?.length)
-            ? [
-                [
-                  "Remote imgs",
-                  (lastProbe?.remoteImages ?? machine.imageStatus?.remoteImages ?? [])
-                    .map((t) => sanitizePeerText(t, 80))
-                    .join(", "),
-                ] as [string, string],
-              ]
-            : []),
-          ...(machine.imageStatus?.error
-            ? [["Img err", sanitizePeerText(machine.imageStatus.error, 200)] as [string, string]]
-            : []),
+          [
+            "Target img",
+            sanitizePeerText(lastProbe?.targetImage ?? machine.imageStatus?.targetImage ?? "", 120),
+          ] as [string, string],
         ]
+      : []),
+    ...(machine.imageStatus
+      ? [
+          [
+            "Img status",
+            `${machine.imageStatus.syncState}${
+              machine.imageStatus.imagePresent === true
+                ? " (present)"
+                : machine.imageStatus.imagePresent === false
+                  ? " (missing)"
+                  : ""
+            }${machine.imageStatus.syncMethod ? ` · ${machine.imageStatus.syncMethod}` : ""}`,
+          ] as [string, string],
+        ]
+      : []),
+    ...((lastProbe?.remoteImages?.length || machine.imageStatus?.remoteImages?.length)
+      ? [
+          [
+            "Remote imgs",
+            (lastProbe?.remoteImages ?? machine.imageStatus?.remoteImages ?? [])
+              .map((t) => sanitizePeerText(t, 80))
+              .join(", "),
+          ] as [string, string],
+        ]
+      : []),
+    ...(machine.imageStatus?.error
+      ? [["Img err", sanitizePeerText(machine.imageStatus.error, 200)] as [string, string]]
       : []),
     ...(lastProbe
       ? [
@@ -316,6 +342,28 @@ async function showMachineDetailModal(
           ...lastProbe.errors.map((e, i): [string, string] => [i === 0 ? "Probe err" : "", sanitizePeerText(e, 200)]),
         ]
       : []),
+    ...(() => {
+      const rexSt = lastProbe?.rexStatus ?? machine.rexStatus ?? null;
+      if (!rexSt) return [] as Array<[string, string]>;
+      const rows: Array<[string, string]> = [];
+      if (rexSt.versionMismatch) {
+        rows.push([
+          "Rex match",
+          `MISMATCH (local ${sanitizePeerText(rexSt.localNormalizedVersion ?? "?", 40)} vs remote ${sanitizePeerText(rexSt.remoteNormalizedVersion ?? "?", 40)}${rexSt.channel ? ` · ${rexSt.channel}` : ""})`,
+        ]);
+      }
+      if (rexSt.userAction) {
+        rows.push(["User action", rexSt.userAction.title]);
+        rows.push(["Summary", rexSt.userAction.summary]);
+        rexSt.userAction.steps.forEach((step, idx) => {
+          rows.push([idx === 0 ? "Steps" : "", `${idx + 1}. ${step}`]);
+        });
+        if (rexSt.userAction.command) {
+          rows.push(["Command", rexSt.userAction.command]);
+        }
+      }
+      return rows;
+    })(),
     ...rexPeerLines,
   ];
   await ctx.ui.custom(
@@ -334,7 +382,7 @@ async function showMachineDetailModal(
   );
 }
 
-async function promptAddMachine(ctx: ExtensionCommandContext): Promise<AddRemoteMachineInput | null> {
+export async function promptAddMachine(ctx: ExtensionCommandContext): Promise<AddRemoteMachineInput | null> {
   const rawAlias = await ctx.ui.input("Add remote machine — alias", "e.g. gpu-box (lowercase a-z, 0-9, . _ -)");
   if (!rawAlias || !rawAlias.trim()) return null;
   const aliasCheck = validateRemoteMachineAlias(rawAlias);
@@ -349,11 +397,17 @@ async function promptAddMachine(ctx: ExtensionCommandContext): Promise<AddRemote
   const defaultUser = (() => {
     try { return os.userInfo().username || "root"; } catch { return "root"; }
   })();
-  const rawUser = await ctx.ui.input(`Machine "${aliasCheck.value}" — SSH user`, defaultUser);
+  const rawUser = await ctx.ui.input(
+    `Machine "${aliasCheck.value}" — SSH user [default: ${defaultUser}]`,
+    `${defaultUser} (Enter for default)`,
+  );
   if (rawUser === undefined) return null;
   const user = rawUser.trim() || defaultUser;
 
-  const rawPort = await ctx.ui.input(`Machine "${aliasCheck.value}" — SSH port`, String(DEFAULT_SSH_PORT));
+  const rawPort = await ctx.ui.input(
+    `Machine "${aliasCheck.value}" — SSH port [default: ${DEFAULT_SSH_PORT}]`,
+    `${DEFAULT_SSH_PORT} (Enter for default)`,
+  );
   if (rawPort === undefined) return null;
   const port = rawPort.trim() ? Number(rawPort.trim()) : DEFAULT_SSH_PORT;
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -361,15 +415,10 @@ async function promptAddMachine(ctx: ExtensionCommandContext): Promise<AddRemote
     return null;
   }
 
-  const rawBackend = await ctx.ui.input(`Machine "${aliasCheck.value}" — backend (podman or native)`, "podman");
-  if (rawBackend === undefined) return null;
-  const backendNorm = (rawBackend.trim() || "podman").toLowerCase();
-  if (backendNorm !== "podman" && backendNorm !== "native") {
-    try { ctx.ui.notify('Backend must be "podman" or "native".', "error"); } catch {}
-    return null;
-  }
-
-  const rawMaxPeers = await ctx.ui.input(`Machine "${aliasCheck.value}" — max peers`, String(DEFAULT_REMOTE_MAX_PEERS));
+  const rawMaxPeers = await ctx.ui.input(
+    `Machine "${aliasCheck.value}" — max peers [default: ${DEFAULT_REMOTE_MAX_PEERS}]`,
+    `${DEFAULT_REMOTE_MAX_PEERS} (Enter for default)`,
+  );
   if (rawMaxPeers === undefined) return null;
   const maxPeers = rawMaxPeers.trim() ? Number(rawMaxPeers.trim()) : DEFAULT_REMOTE_MAX_PEERS;
   if (!Number.isInteger(maxPeers) || maxPeers < 1 || maxPeers > 128) {
@@ -386,7 +435,7 @@ async function promptAddMachine(ctx: ExtensionCommandContext): Promise<AddRemote
     host: rawHost.trim(),
     port,
     user,
-    backend: backendNorm,
+    backend: "podman",
     maxPeers,
     ...(identityFile ? { identityFile } : {}),
   };
@@ -417,6 +466,7 @@ export async function openComsMachinesOverlay(
     | { kind: "token" }
     | { kind: "sync"; machine: MachineRow }
     | { kind: "sync_image"; machine: MachineRow }
+    | { kind: "sync_rex"; machine: MachineRow }
     | { kind: "probe"; machine: MachineRow }
     | { kind: "toggle"; machine: MachineRow }
     | { kind: "rotate"; machine: MachineRow }
@@ -457,11 +507,12 @@ export async function openComsMachinesOverlay(
           hubToken
             ? `No remote machines configured. Press a to add one (requires rex on both ends) or t to view hub token.`
             : "No remote machines configured. Press a to add one.",
-        footerHints: "↑↓/jk navigate · Enter details · a add · s sync · i sync image · p probe · t token · e enable/disable · r rotate · x remove · Esc close",
+        footerHints: "↑↓/jk navigate · Enter details · a add · s sync · u sync rex · i sync image · p probe · t token · e enable/disable · r rotate · x remove · Esc close",
         listItems: () => rows,
         rowParts: (row, theme: Theme) => {
           const probe = probeCache.get(row.alias);
-          const imgState = row.backend === "podman" ? row.imageStatus?.syncState : undefined;
+          const rexSt = probe?.rexStatus ?? row.rexStatus ?? null;
+          const imgState = row.imageStatus?.syncState;
           const imgBadge =
             imgState === "ready"
               ? theme.fg("success", "img:ok")
@@ -478,8 +529,9 @@ export async function openComsMachinesOverlay(
             idLabel: theme.fg("dim", `${sanitizePeerText(row.user, 32)}@${sanitizePeerText(row.host, 64)}:${row.port}`),
             rightParts: [
               row.enabled ? theme.fg("success", "enabled") : theme.fg("muted", "disabled"),
-              theme.fg("accent", row.backend === "podman" ? "🐳 podman" : "💻 native"),
+              theme.fg("accent", "🐳 podman"),
               theme.fg("dim", `peers:${row.activePeers}/${row.maxPeers}`),
+              ...(rexSt?.versionMismatch ? [theme.fg("warning", "rex:mismatch")] : []),
               ...(imgBadge ? [imgBadge] : []),
               ...(probe ? [probe.ok ? theme.fg("success", "probe:ok") : theme.fg("error", "probe:fail")] : []),
             ],
@@ -498,6 +550,11 @@ export async function openComsMachinesOverlay(
           if (matchesOverlayKey(key, "s") && row) {
             reselectId = row.id;
             action = { kind: "sync", machine: row };
+            return "close";
+          }
+          if (matchesOverlayKey(key, "u") && row) {
+            reselectId = row.id;
+            action = { kind: "sync_rex", machine: row };
             return "close";
           }
           if (matchesOverlayKey(key, "i") && row) {
@@ -605,14 +662,74 @@ export async function openComsMachinesOverlay(
       continue;
     }
 
-    if (pending.kind === "sync_image") {
-      if (pending.machine.backend !== "podman") {
-        pendingNotice = {
-          message: `Machine "${pending.machine.alias}" uses backend "${pending.machine.backend}" (image sync applies to podman machines only).`,
-          level: "warning",
-        };
+    if (pending.kind === "sync_rex") {
+      if (!deps.syncRex) {
+        pendingNotice = { message: "Rex version sync is unavailable in this environment.", level: "warning" };
         continue;
       }
+      try { ctx.ui?.notify?.(`Syncing Rex version on "${pending.machine.alias}"…`, "info"); } catch {}
+      let syncRexRes = await deps.syncRex(pending.machine.alias, { forceRestart: false });
+      if (syncRexRes.status === "restart_required" && syncRexRes.reason === "active_peers") {
+        const activeList = (syncRexRes.activePeers ?? []).join(", ") || "(unknown peers)";
+        const confirm = await ctx.ui.input(
+          `Active supervised peer(s) on "${pending.machine.alias}": ${activeList}. Type "${pending.machine.alias}" to Force Restart Rex (tears down active peer blocks), or leave blank to cancel`,
+          "",
+        );
+        if (confirm && confirm.trim() === pending.machine.alias) {
+          try { ctx.ui?.notify?.(`Force-restarting Rex sync on "${pending.machine.alias}"…`, "info"); } catch {}
+          syncRexRes = await deps.syncRex(pending.machine.alias, { forceRestart: true });
+        } else {
+          pendingNotice = {
+            message: `Rex sync paused for ${pending.machine.alias} (stop active peers: ${activeList} or confirm Force Restart).`,
+            level: "warning",
+          };
+          continue;
+        }
+      }
+      if (syncRexRes.status === "up_to_date") {
+        probeCache.delete(pending.machine.alias);
+        pendingNotice = {
+          message: `Rex on ${pending.machine.alias} is already up to date (${syncRexRes.localVersion ?? "matched"}).`,
+          level: "info",
+        };
+      } else if (syncRexRes.status === "synced") {
+        probeCache.delete(pending.machine.alias);
+        pendingNotice = {
+          message: `Synced Rex on ${pending.machine.alias} (${syncRexRes.remoteVersionBefore ?? "?"} → ${syncRexRes.remoteVersionAfter ?? "?"}, restarted).`,
+          level: "info",
+        };
+      } else {
+        const detailLines: string[] = [
+          `Machine   ${sanitizePeerText(pending.machine.alias, 32)} (${syncRexRes.target})`,
+          `Status    ${syncRexRes.status} (${syncRexRes.reason})`,
+          `Local     ${syncRexRes.localVersion ?? "unknown"} (${syncRexRes.channel})`,
+          `Remote    ${syncRexRes.remoteVersionBefore ?? "unknown"}${syncRexRes.remoteVersionAfter && syncRexRes.remoteVersionAfter !== syncRexRes.remoteVersionBefore ? ` → ${syncRexRes.remoteVersionAfter}` : ""}`,
+          ...(syncRexRes.error ? ["", `Details: ${syncRexRes.error}`] : []),
+          ...(syncRexRes.userAction ? formatRexUserActionLines(syncRexRes.userAction) : []),
+        ];
+        await ctx.ui.custom(
+          (tui: any, theme: Theme, _kb: any, done: (value: null) => void) =>
+            new OverlayScrollDetail(
+              tui,
+              theme,
+              {
+                footerHints: "↑↓/jk scroll · Esc back",
+                getHeader: (t) =>
+                  t.fg(
+                    syncRexRes.status === "failed" ? "error" : "warning",
+                    t.bold(`Sync Rex · ${sanitizePeerText(pending.machine.alias, 32)} — ${syncRexRes.status}`),
+                  ),
+                getBodyLines: () => detailLines,
+              },
+              done,
+            ),
+          OVERLAY_OPTS,
+        );
+      }
+      continue;
+    }
+
+    if (pending.kind === "sync_image") {
       if (!deps.syncMachineImage) {
         pendingNotice = { message: "Podman image sync is unavailable in this environment.", level: "warning" };
         continue;

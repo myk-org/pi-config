@@ -278,17 +278,24 @@ export type RemoveMemoryResult =
   | { status: "topic_missing" }
   | { status: "not_found"; candidates?: string[] };
 
-// ── In-process mutation journal (issue #1414) ─────────────────────────────
-// Tracks edit/invalidate/remove events so rules.ts can emit one-time per-turn
-// notices when an entry from the pinned startup memory snapshot changes,
-// without mutating the cached system-prompt prefix.
+// ── In-process mutation journal (issues #1414, #1964) ─────────────────────
+// Tracks add/reinforce/edit/invalidate/remove events so rules.ts can emit
+// one-time per-turn `# Project Memory Updates` notices when memories are added,
+// reinforced, or mutated mid-session without mutating the cached system-prompt prefix.
 
 export interface MemoryMutationRecord {
   seq: number;
-  op: "edit" | "invalidate" | "remove";
+  op: "add" | "reinforce" | "edit" | "invalidate" | "remove";
   category: string;
   oldText: string;
   newText?: string;
+  id?: string;
+  pinned?: boolean;
+  lifecycle?: string;
+  expiresAt?: string;
+  scope?: string;
+  sourceSession?: string;
+  sourceSessions?: string[];
 }
 
 export interface MemoryMutationsResult {
@@ -965,6 +972,51 @@ function topicCapRejection(cwd: string, category: string, entryLine: string): Ad
 }
 
 /**
+ * Reinforce an existing memory entry through the store, bumping its evidence
+ * count/stability score and recording a `"reinforce"` mutation journal event
+ * so active sessions surface the update via `# Project Memory Updates` (#1964).
+ */
+export function reinforceMemoryEntry(cwd: string, category: string, text: string): boolean {
+  const entryLine = `- [${category}] ${text}`;
+  const hash = entryHash(entryLine);
+  let found = false;
+  let pinned: boolean | undefined;
+  let lifecycle: string | undefined;
+  let expiresAt: string | undefined;
+  let scope: string | undefined;
+  let sourceSession: string | undefined;
+  let sourceSessions: string[] | undefined;
+
+  mutateScores(cwd, (scores) => {
+    const entry = scores.entries[hash];
+    if (!entry) return SKIP_MUTATE;
+    found = true;
+    applyReinforceToEntry(entry);
+    pinned = entry.userState === "pinned" || undefined;
+    lifecycle = entry.lifecycle;
+    expiresAt = entry.expiresAt;
+    scope = entry.scope;
+    sourceSession = entry.sourceSession;
+    sourceSessions = entry.sourceSessions ? [...entry.sourceSessions] : undefined;
+  });
+
+  if (!found) return false;
+
+  recordMemoryMutation(cwd, {
+    op: "reinforce",
+    category,
+    oldText: text,
+    ...(pinned ? { pinned } : {}),
+    ...(lifecycle ? { lifecycle } : {}),
+    ...(expiresAt ? { expiresAt } : {}),
+    ...(scope ? { scope } : {}),
+    ...(sourceSession ? { sourceSession } : {}),
+    ...(sourceSessions && sourceSessions.length > 0 ? { sourceSessions } : {}),
+  });
+  return true;
+}
+
+/**
  * Single locked read-modify-write for dedup reinforcement: bumps evidence/score,
  * reconciles scope, and merges any new enforcement fields in one lock cycle.
  */
@@ -973,10 +1025,25 @@ function reinforceOnDedup(
   existingLine: string,
   input: AddMemoryInput,
   quoteProv?: ResolvedQuoteProvenance,
-): { found: boolean; merged: boolean } {
+): {
+  found: boolean;
+  merged: boolean;
+  pinned?: boolean;
+  lifecycle?: string;
+  expiresAt?: string;
+  scope?: string;
+  sourceSession?: string;
+  sourceSessions?: string[];
+} {
   const hash = entryHash(existingLine);
   let found = false;
   let merged = false;
+  let pinned: boolean | undefined;
+  let lifecycle: string | undefined;
+  let expiresAt: string | undefined;
+  let scope: string | undefined;
+  let sourceSession: string | undefined;
+  let sourceSessions: string[] | undefined;
   mutateScores(cwd, (scores) => {
     const existing = scores.entries[hash];
     if (!existing) return SKIP_MUTATE;
@@ -1034,8 +1101,15 @@ function reinforceOnDedup(
       if (input.verifier) existing.verifier = input.verifier;
       merged = true;
     }
+
+    pinned = existing.userState === "pinned" || undefined;
+    lifecycle = existing.lifecycle;
+    expiresAt = existing.expiresAt;
+    scope = existing.scope;
+    sourceSession = existing.sourceSession;
+    sourceSessions = existing.sourceSessions ? [...existing.sourceSessions] : undefined;
   });
-  return { found, merged };
+  return { found, merged, pinned, lifecycle, expiresAt, scope, sourceSession, sourceSessions };
 }
 
 /** Warn from the EFFECTIVE merged action on the reinforced path. */
@@ -1310,9 +1384,22 @@ export async function addMemoryEntry(cwd: string, input: AddMemoryInput): Promis
     for (const vm of sameCategoryMatches) {
       if (vm.similarity < nearDupThreshold) continue;
       const existingLine = `- [${vm.category}] ${vm.text}`;
-      const { found, merged } = reinforceOnDedup(cwd, existingLine, input, quoteProv);
-      if (found) {
-        const enforcementNote = merged ? " (enforcement fields merged)" : "";
+      const dedup = reinforceOnDedup(cwd, existingLine, input, quoteProv);
+      if (dedup.found) {
+        recordMemoryMutation(cwd, {
+          op: "reinforce",
+          category: vm.category,
+          oldText: vm.text,
+          ...(dedup.pinned ? { pinned: true } : {}),
+          ...(dedup.lifecycle ? { lifecycle: dedup.lifecycle } : {}),
+          ...(dedup.expiresAt ? { expiresAt: dedup.expiresAt } : {}),
+          ...(dedup.scope ? { scope: dedup.scope } : {}),
+          ...(dedup.sourceSession ? { sourceSession: dedup.sourceSession } : {}),
+          ...(dedup.sourceSessions && dedup.sourceSessions.length > 0
+            ? { sourceSessions: dedup.sourceSessions }
+            : {}),
+        });
+        const enforcementNote = dedup.merged ? " (enforcement fields merged)" : "";
         const reinforcedWarning = reinforcedTriggerWarning(cwd, existingLine, input, triggerWarning);
         if (reinforcedWarning) log.warn(`memory-store: ${reinforcedWarning}`);
         const warnings = [reinforcedWarning, quoteProv.warning].filter(Boolean).join(" — ");
@@ -1334,8 +1421,23 @@ export async function addMemoryEntry(cwd: string, input: AddMemoryInput): Promis
   // 4b. Exact match check
   for (const te of topicEntries) {
     if (te.text !== text || te.category !== category) continue;
-    const { merged } = reinforceOnDedup(cwd, canonicalLine, input, quoteProv);
-    const enforcementNote = merged ? " (enforcement fields merged)" : "";
+    const dedup = reinforceOnDedup(cwd, canonicalLine, input, quoteProv);
+    if (dedup.found) {
+      recordMemoryMutation(cwd, {
+        op: "reinforce",
+        category,
+        oldText: text,
+        ...(dedup.pinned ? { pinned: true } : {}),
+        ...(dedup.lifecycle ? { lifecycle: dedup.lifecycle } : {}),
+        ...(dedup.expiresAt ? { expiresAt: dedup.expiresAt } : {}),
+        ...(dedup.scope ? { scope: dedup.scope } : {}),
+        ...(dedup.sourceSession ? { sourceSession: dedup.sourceSession } : {}),
+        ...(dedup.sourceSessions && dedup.sourceSessions.length > 0
+          ? { sourceSessions: dedup.sourceSessions }
+          : {}),
+      });
+    }
+    const enforcementNote = dedup.merged ? " (enforcement fields merged)" : "";
     const reinforcedWarning = reinforcedTriggerWarning(cwd, canonicalLine, input, triggerWarning);
     if (reinforcedWarning) log.warn(`memory-store: ${reinforcedWarning}`);
     const warnings = [reinforcedWarning, quoteProv.warning].filter(Boolean).join(" — ");
@@ -1371,6 +1473,7 @@ export async function addMemoryEntry(cwd: string, input: AddMemoryInput): Promis
   writeTopicFile(topicPath, newContent);
 
   // Score entry — always hash the canonical line (no markers). Locked RMW.
+  let addedExpiresAt: string | undefined;
   mutateScores(cwd, (scores) => {
     const hash = entryHash(canonicalLine);
     const entry: ScoredEntry = {
@@ -1401,6 +1504,7 @@ export async function addMemoryEntry(cwd: string, input: AddMemoryInput): Promis
       entry.scope = input.scope as MemoryScope;
       if (input.scope === "session" || input.scope === "task") {
         entry.expiresAt = new Date(Date.now() + SESSION_SCOPE_TTL_MS).toISOString();
+        addedExpiresAt = entry.expiresAt;
       }
     }
     if (input.sourceSession) entry.sourceSession = input.sourceSession;
@@ -1410,6 +1514,20 @@ export async function addMemoryEntry(cwd: string, input: AddMemoryInput): Promis
     if (quoteProv.supportVerified !== undefined) entry.supportVerified = quoteProv.supportVerified;
 
     scores.entries[hash] = entry;
+  });
+
+  // Record the add mutation synchronously right after writing topic + score so a
+  // concurrent removal during `await embedEntry()` cannot be journaled ahead of it.
+  recordMemoryMutation(cwd, {
+    op: "add",
+    category,
+    oldText: text,
+    id: entryId,
+    lifecycle: "active",
+    ...(addedExpiresAt ? { expiresAt: addedExpiresAt } : {}),
+    ...(isPinned ? { pinned: true } : {}),
+    ...(input.scope ? { scope: input.scope } : {}),
+    ...(input.sourceSession ? { sourceSession: input.sourceSession } : {}),
   });
 
   // Embed the new entry for future similarity searches
