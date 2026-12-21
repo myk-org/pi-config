@@ -9,7 +9,7 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, it } from "node:test";
 
-import { createPidashApiRouter, PIDASH_API_ROUTES, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
+import { createPidashApiRouter, createVersionCollector, PIDASH_API_ROUTES, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
 import { DISCORD_SLASH_COMMAND_NAMES } from "../../../extensions/pidash/discord-commands.ts";
 import { createDaemonServer } from "../../../scripts/daemon-shared.ts";
 import { createAsyncAgentRegistry, registerPidashSession, type PiClient } from "../../../scripts/pidash-session-state.ts";
@@ -920,6 +920,59 @@ describe("pidash loopback /api/* surface", () => {
     for (const k of ["sessions", "peers", "worktrees", "tasks", "agents", "crons", "settings", "memory", "review", "trail", "skills", "daemons", "security", "version"]) {
       assert.ok(k in status, `missing ${k}`);
     }
+  });
+
+  it("deduplicates concurrent version probes and retries null uvx results sooner than 60s", async () => {
+    let nowMs = 1_750_000_000_000;
+    let uvxCalls = 0;
+    let uvxTimeoutSeen = 0;
+    let resolveProbe!: (value: string | null) => void;
+    let nextResult: string | null = null;
+
+    const collector = createVersionCollector(
+      makeBaseDeps(tmpRoot, {
+        now: () => nowMs,
+        execVersionCmd: (cmd, args, timeoutMs) => {
+          if (cmd === "pi") return Promise.resolve("1.8.0");
+          if (cmd === "uvx" && args[0] === "myk-pi-tools@latest" && args[1] === "--version") {
+            uvxCalls++;
+            uvxTimeoutSeen = timeoutMs;
+            if (uvxCalls === 1) {
+              return new Promise<string | null>((resolve) => {
+                resolveProbe = resolve;
+              });
+            }
+            return Promise.resolve(nextResult);
+          }
+          return Promise.resolve(null);
+        },
+      }),
+    );
+
+    // Concurrent cache misses share one in-flight uvx probe.
+    const p1 = collector();
+    const p2 = collector();
+    assert.equal(uvxCalls, 1);
+    assert.equal(uvxTimeoutSeen, 15_000);
+    resolveProbe(null);
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.mykPiTools, null);
+    assert.equal(r2.mykPiTools, null);
+
+    // Null result stays cached briefly (< 10s), then retries after 10s.
+    nowMs += 5_000;
+    assert.equal((await collector()).mykPiTools, null);
+    assert.equal(uvxCalls, 1);
+
+    nextResult = "6.6.4";
+    nowMs += 6_000;
+    assert.equal((await collector()).mykPiTools, "6.6.4");
+    assert.equal(uvxCalls, 2);
+
+    // Resolved version stays cached for 60s.
+    nowMs += 30_000;
+    assert.equal((await collector()).mykPiTools, "6.6.4");
+    assert.equal(uvxCalls, 2);
   });
 
   it("exposes statuspage autoRefresh metadata on /api/daemons and /api/status", async () => {

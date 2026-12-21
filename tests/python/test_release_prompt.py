@@ -346,5 +346,6 @@ def test_release_prompt_uses_uvx_myk_pi_tools_latest_without_bare_invocations() 
     flat = _flatten(_prompt())
     assert "uvx myk-pi-tools@latest --version" in flat
     assert "uvx myk-pi-tools@latest release info" in flat
+    assert "uvx --from . myk-pi-tools" in flat
     assert "myk-pi-tools release" not in flat
     assert "myk-pi-tools --version" not in flat

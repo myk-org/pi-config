@@ -726,9 +726,11 @@ describe("collectDiagnosticReport", () => {
     const cwd = join(home, "git", "pi-config");
     mkdirSync(cwd, { recursive: true });
 
-    const execStub = (cmd: string, args: string[]) => {
+    let uvxTimeout: number | undefined;
+    const execStub = (cmd: string, args: string[], _cwd?: string, timeout?: number) => {
       if (cmd === "pi") return "1.7.0\n";
       if (cmd === "uvx" && args[0] === "myk-pi-tools@latest" && args[1] === "--version") {
+        uvxTimeout = timeout;
         return "myk-pi-tools, version 6.0.1\n";
       }
       if (cmd === "git" && args[0] === "rev-parse" && args[1] === "--abbrev-ref") return "feat/test\n";
@@ -751,6 +753,7 @@ describe("collectDiagnosticReport", () => {
     assert.equal(report.status, "collected");
     assert.equal(report.versions.pi, "1.7.0");
     assert.equal(report.versions.mykPiTools, "myk-pi-tools, version 6.0.1");
+    assert.equal(uvxTimeout, 15_000);
     assert.ok(report.versions.piOrchestratorConfig);
     assert.equal(report.git.cwd, "~/git/pi-config");
     assert.equal(report.git.repoRoot, "~/git/pi-config");

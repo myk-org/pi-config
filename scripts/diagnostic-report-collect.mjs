@@ -655,9 +655,11 @@ export function collectRedactedDiagnosticLogs(options = {}) {
   };
 }
 
-function runSoft(execFn, cmd, args, cwd) {
+const UVX_VERSION_TIMEOUT_MS = 15_000;
+
+function runSoft(execFn, cmd, args, cwd, timeout = 5_000) {
   try {
-    const out = execFn(cmd, args, cwd, 5_000);
+    const out = execFn(cmd, args, cwd, timeout);
     return typeof out === "string" ? out.trim() : null;
   } catch (err) {
     log.debug("command_probe_failed", { cmd, args, error: String(err?.message ?? err) });
@@ -696,7 +698,7 @@ export function collectDiagnosticReport(options = {}) {
   const redact = (s) => (typeof s === "string" ? redactDiagnosticText(s, { env, homeDir, _envSecrets: envSecrets }) : s);
 
   const piVersion = redact(runSoft(execFn, "pi", ["--version"], cwd));
-  const mykPiToolsVersion = redact(runSoft(execFn, "uvx", ["myk-pi-tools@latest", "--version"], cwd));
+  const mykPiToolsVersion = redact(runSoft(execFn, "uvx", ["myk-pi-tools@latest", "--version"], cwd, UVX_VERSION_TIMEOUT_MS));
   const piOrchestratorConfigVersion = options.packageVersion ?? readPackageVersion();
 
   const branch = redact(runSoft(execFn, "git", ["rev-parse", "--abbrev-ref", "HEAD"], cwd));

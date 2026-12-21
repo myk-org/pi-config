@@ -27,7 +27,10 @@ Optionally detects and updates version files before creating the release.
 **`PROJECT_TMP_DIR`** is the project-scoped temp directory from `getProjectTmpDir(cwd)` — all temp files go here.
 
 Every `uvx myk-pi-tools@latest release ...` call below invokes the latest published
-`myk-pi-tools` via `uvx` (no global installation required).
+`myk-pi-tools` via `uvx` (no global installation required). Exception: when releasing
+`pi-config` itself with unreleased changes under `myk_pi_tools/release/` since the last
+published version, substitute `uvx --from . myk-pi-tools` for `uvx myk-pi-tools@latest`
+so working-tree release fixes can plan and publish themselves without a global install.
 
 ### Phase 0: `uvx` precheck
 
