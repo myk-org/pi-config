@@ -2782,6 +2782,24 @@ def _fetch_pidash_json(path: str, timeout: float = 2.0) -> Any | None:
         return None
 
 
+def _has_active_workload_agents(peer: dict[str, Any] | Any) -> bool:
+    if not isinstance(peer, dict):
+        return False
+    workload = peer.get("workload")
+    return isinstance(workload, dict) and _non_neg_int(workload.get("agents")) > 0
+
+
+def _is_peer_busy(peer: dict[str, Any] | Any) -> bool:
+    """Return True when a COMS peer is actively busy or running async subagents."""
+    if not isinstance(peer, dict):
+        return False
+    return (
+        bool(peer.get("busy"))
+        or str(peer.get("status") or "").lower() == "working"
+        or _has_active_workload_agents(peer)
+    )
+
+
 def _collect_coms_peers_from_pi_ws(
     slugs: list[str],
     *,
@@ -2812,7 +2830,8 @@ def _collect_coms_peers_from_pi_ws(
             if not name or name in seen_names:
                 continue
             seen_names.add(name)
-            workload_raw = raw.get("workload") if isinstance(raw.get("workload"), dict) else {}
+            raw_workload = raw.get("workload")
+            workload_raw: dict[str, Any] = raw_workload if isinstance(raw_workload, dict) else {}
             ctx_pct = (
                 raw.get("contextUsedPct") if raw.get("contextUsedPct") is not None else raw.get("context_used_pct")
             )
@@ -2828,7 +2847,7 @@ def _collect_coms_peers_from_pi_ws(
                 "session_id": str(raw.get("sessionId") or raw.get("session_id") or ""),
                 "model": str(raw.get("model") or ""),
                 "cwd": str(raw.get("cwd") or "").rstrip("/"),
-                "busy": bool(raw.get("busy")) or str(raw.get("status") or "").lower() == "working",
+                "busy": _is_peer_busy(raw),
                 "context_used_pct": (
                     ctx_pct if isinstance(ctx_pct, (int, float)) and not isinstance(ctx_pct, bool) else None
                 ),
@@ -2838,9 +2857,9 @@ def _collect_coms_peers_from_pi_ws(
                 "pr": None,
                 "branch": str(raw.get("branch") or ""),
                 "workload": {
-                    "tasks": int((workload_raw or {}).get("tasks") or 0),
-                    "agents": int((workload_raw or {}).get("agents") or 0),
-                    "crons": int((workload_raw or {}).get("crons") or 0),
+                    "tasks": _non_neg_int(workload_raw.get("tasks")),
+                    "agents": _non_neg_int(workload_raw.get("agents")),
+                    "crons": _non_neg_int(workload_raw.get("crons")),
                 },
             }
             if container:
@@ -3463,7 +3482,7 @@ def match_peers_to_prs(
             matched_pr.setdefault("peers", []).append(peer["name"])
             if not matched_pr.get("peer"):
                 matched_pr["peer"] = peer["name"]
-                matched_pr["peer_busy"] = bool(peer.get("busy"))
+                matched_pr["peer_busy"] = _is_peer_busy(peer)
                 matched_pr["peer_sandbox"] = bool(peer.get("container"))
                 if peer.get("remote") is True:
                     matched_pr["peer_remote"] = True
@@ -4644,7 +4663,7 @@ def summary_lines(payload: dict[str, Any], *, strict_behind_blocks: bool = False
     pr_by_num = {pr.get("number"): pr for pr in prs if pr.get("number")}
     seen_idle: set[tuple[str, int]] = set()
     for peer in payload.get("coms_peers") or []:
-        if not isinstance(peer, dict) or peer.get("busy"):
+        if not isinstance(peer, dict) or _is_peer_busy(peer):
             continue
         peer_name = str(peer.get("name") or "")
         pr_num = peer.get("pr")
