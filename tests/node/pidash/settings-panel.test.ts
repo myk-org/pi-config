@@ -15,7 +15,8 @@ import { createServer, type ViteDevServer } from "vite";
 import * as pidashReact from "../../../extensions/pidash/pidash-ui/node_modules/react/index.js";
 import { act, createElement } from "../../../extensions/pidash/pidash-ui/node_modules/react/index.js";
 import { createRoot, type Root } from "../../../extensions/pidash/pidash-ui/node_modules/react-dom/client.js";
-import { applySetting, buildSettingsPayload } from "../../../extensions/pidash/browser-ops.ts";
+import { buildSettingsPayload } from "../../../extensions/pidash/browser-ops.ts";
+import { testApplySetting as applySetting } from "../helpers/settings-auth.js";
 import {
   buildSettingsCategories,
   filterSettingsKeys,

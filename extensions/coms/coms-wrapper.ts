@@ -57,7 +57,8 @@ import { existsSync, promises as fsPromises } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { REMOTE_MACHINES_DISABLED_HINT, clearSettingsCache, ensurePiWsHubToken, getSetting, isRemoteMachinesEnabled, resolveEffectiveOutsideCwdAccess, updateSetting } from "../orchestrator/project-settings.js";
+import { REMOTE_MACHINES_DISABLED_HINT, clearSettingsCache, ensurePiWsHubToken, getSetting, isRemoteMachinesEnabled, resolveEffectiveOutsideCwdAccess } from "../orchestrator/project-settings.js";
+import { authorizeInteractiveTuiSettingsMutation, buildSettingsRpcSessionBinding, mintSettingsRpcAuth, mutateSetting } from "../orchestrator/settings-authority.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
 import {
     buildRemoteMachineImageStatusView,
@@ -2590,6 +2591,13 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             return;
         }
 
+        const tuiAuth = authorizeInteractiveTuiSettingsMutation(ctx, "coms-machines");
+        if (!tuiAuth.ok) {
+            try { ctx?.ui?.notify?.(tuiAuth.error, "error"); } catch {}
+            return;
+        }
+        const tuiProof = tuiAuth.proof;
+
         await openComsMachinesOverlay(ctx, {
             listMachines,
             getHubToken,
@@ -2615,7 +2623,18 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                             plaintextToken?: string;
                             hubToken?: string;
                             provisioning?: ProvisionRemoteHubConfigResult;
-                        }>("machines", "add", { ...input }, { timeoutMs: 25_000 });
+                        }>(
+                            "machines",
+                            "add",
+                            {
+                                ...input,
+                                _settingsAuth: mintSettingsRpcAuth(tuiProof, {
+                                    action: "machines.add",
+                                    binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
+                                }),
+                            },
+                            { timeoutMs: 25_000 },
+                        );
                         if (res?.ok && res.machine) {
                             return {
                                 ok: true,
@@ -2642,7 +2661,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     createdAt: new Date().toISOString(),
                 });
                 if (!normalized.ok) return { ok: false, error: normalized.error };
-                const saved = updateSetting(cwd, "global", "remote_machines", [...current, normalized.value]);
+                const saved = mutateSetting(tuiProof, cwd, "global", "remote_machines", [...current, normalized.value]);
                 if (!saved.ok) return { ok: false, error: saved.error };
                 const hubToken = ensurePiWsHubToken(cwd);
                 const provisioning = await provisionLocally(normalized.value);
@@ -2658,7 +2677,18 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                             remoteSettingsPath?: string;
                             hubWsUrl?: string;
                             error?: string;
-                        }>("machines", "sync", { alias }, { timeoutMs: 25_000 });
+                        }>(
+                            "machines",
+                            "sync",
+                            {
+                                alias,
+                                _settingsAuth: mintSettingsRpcAuth(tuiProof, {
+                                    action: "machines.sync",
+                                    binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
+                                }),
+                            },
+                            { timeoutMs: 25_000 },
+                        );
                         if (res?.ok && res.remoteSettingsPath && res.hubWsUrl) {
                             return { ok: true, alias: res.alias, remoteSettingsPath: res.remoteSettingsPath, hubWsUrl: res.hubWsUrl };
                         }
@@ -2794,7 +2824,18 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 const hub = getHub();
                 if (hub) {
                     try {
-                        const res = await hub.rpc<{ ok: boolean; machine: any; disconnectedPeers?: number }>("machines", "set_enabled", { alias, enabled });
+                        const res = await hub.rpc<{ ok: boolean; machine: any; disconnectedPeers?: number }>(
+                            "machines",
+                            "set_enabled",
+                            {
+                                alias,
+                                enabled,
+                                _settingsAuth: mintSettingsRpcAuth(tuiProof, {
+                                    action: "machines.set_enabled",
+                                    binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
+                                }),
+                            },
+                        );
                         if (res?.ok && res.machine) {
                             return { ok: true, machine: res.machine, disconnectedPeers: res.disconnectedPeers ?? 0 };
                         }
@@ -2809,7 +2850,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 const updated: RemoteMachineRecord = { ...current[idx]!, enabled };
                 const next = [...current];
                 next[idx] = updated;
-                const saved = updateSetting(cwd, "global", "remote_machines", next);
+                const saved = mutateSetting(tuiProof, cwd, "global", "remote_machines", next);
                 if (!saved.ok) return { ok: false, error: saved.error };
                 return { ok: true, machine: redactRemoteMachine(updated), disconnectedPeers: 0 };
             },
@@ -2823,7 +2864,18 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                             plaintextToken?: string;
                             disconnectedPeers?: number;
                             provisioning?: ProvisionRemoteHubConfigResult;
-                        }>("machines", "rotate_token", { alias }, { timeoutMs: 25_000 });
+                        }>(
+                            "machines",
+                            "rotate_token",
+                            {
+                                alias,
+                                _settingsAuth: mintSettingsRpcAuth(tuiProof, {
+                                    action: "machines.rotate_token",
+                                    binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
+                                }),
+                            },
+                            { timeoutMs: 25_000 },
+                        );
                         if (res?.ok && res.machine) {
                             return {
                                 ok: true,
@@ -2845,7 +2897,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 const updated: RemoteMachineRecord = { ...current[idx]!, tokenHash };
                 const next = [...current];
                 next[idx] = updated;
-                const saved = updateSetting(cwd, "global", "remote_machines", next);
+                const saved = mutateSetting(tuiProof, cwd, "global", "remote_machines", next);
                 if (!saved.ok) return { ok: false, error: saved.error };
                 const provisioning = await provisionLocally(updated);
                 return { ok: true, machine: redactRemoteMachine(updated), plaintextToken, disconnectedPeers: 0, provisioning };
@@ -2854,7 +2906,17 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 const hub = getHub();
                 if (hub) {
                     try {
-                        const res = await hub.rpc<{ ok: boolean; alias: string; revokedTokens?: number; disconnectedPeers?: number }>("machines", "remove", { alias });
+                        const res = await hub.rpc<{ ok: boolean; alias: string; revokedTokens?: number; disconnectedPeers?: number }>(
+                            "machines",
+                            "remove",
+                            {
+                                alias,
+                                _settingsAuth: mintSettingsRpcAuth(tuiProof, {
+                                    action: "machines.remove",
+                                    binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
+                                }),
+                            },
+                        );
                         if (res?.ok) {
                             return { ok: true, alias, revokedTokens: res.revokedTokens ?? 0, disconnectedPeers: res.disconnectedPeers ?? 0 };
                         }
@@ -2866,7 +2928,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 const current = readConfiguredRemoteMachines(cwd);
                 const next = current.filter((m) => m.alias !== alias);
                 if (next.length === current.length) return { ok: false, error: `Remote machine "${alias}" not found` };
-                const saved = updateSetting(cwd, "global", "remote_machines", next);
+                const saved = mutateSetting(tuiProof, cwd, "global", "remote_machines", next);
                 if (!saved.ok) return { ok: false, error: saved.error };
                 return { ok: true, alias, revokedTokens: 0, disconnectedPeers: 0 };
             },

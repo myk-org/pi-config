@@ -13,10 +13,12 @@ import {
   clearSettingsCache,
   endSettingsEditSession,
   setGlobalSettingsPath,
-  updateSetting,
-  updateSettingsTransaction,
   getEffectiveSettingsLayers,
 } from "../../../extensions/orchestrator/project-settings.js";
+import {
+  testMutateSetting as updateSetting,
+  testMutateSettingsTransaction as updateSettingsTransaction,
+} from "../helpers/settings-auth.js";
 import { clearTrackedSettingsCache } from "../../../extensions/orchestrator/bash-policy.js";
 import { clearRestrictedFoldersFloor, loadRestrictedFolders } from "../../../extensions/orchestrator/restricted-folders.js";
 import {
@@ -259,6 +261,22 @@ describe("settings_set tool (#1473)", () => {
     assert.equal(evilPrompt.split("\n").find((l) => l.trim().startsWith('+ "forged"')), undefined);
   });
 
+  it("marks protected_branches_exclude as a protected setting key with security approval banner", () => {
+    assert.equal(PROTECTED_SETTING_KEYS.has("protected_branches_exclude"), true);
+    const prompt = buildSettingsApprovalPrompt({
+      action: "set",
+      key: "protected_branches_exclude",
+      scope: "project",
+      scopeFile: "/tmp/proj/.pi/pi-config-settings.json",
+      def: SETTINGS_KEYS.protected_branches_exclude,
+      hadOld: false,
+      oldValue: undefined,
+      newValue: ["dev"],
+    });
+    assert.match(prompt, /SECURITY-SENSITIVE SETTING CHANGE/);
+    assert.match(prompt, /\+ "dev"/);
+  });
+
   it("persists approved set/reset/JSON-encoded structured settings, emits settings-changed, and redacts credentials in response", async () => {
     const { tools, emitted } = createToolHarness();
     const tool = tools.get("settings_set");
@@ -458,16 +476,18 @@ describe("settings_set tool (#1473)", () => {
         child.on("close", (code) => code === 0 ? resolve(out.trim().split("\n").pop() ?? "") : reject(new Error(err)));
       });
 
+    const authorityMod = join(process.cwd(), "extensions/orchestrator/settings-authority.ts");
     const [r1, r2] = (await Promise.all([11, 19].map((v) => spawnScript(`
-      import { updateSettingsTransaction } from ${JSON.stringify(settingsMod)};
-      console.log(JSON.stringify(updateSettingsTransaction(${JSON.stringify(projectDir)}, "project", [{ key: "advisor_interval_turns", value: ${v}, expected: { exists: true, value: 5 } }])));
+      import { authorizeInteractiveTuiSettingsMutation, mutateSettingsTransaction } from ${JSON.stringify(authorityMod)};
+      const auth = authorizeInteractiveTuiSettingsMutation({ hasUI: true, mode: "tui" }, "test", {});
+      console.log(JSON.stringify(mutateSettingsTransaction(auth.proof, ${JSON.stringify(projectDir)}, "project", [{ key: "advisor_interval_turns", value: ${v}, expected: { exists: true, value: 5 } }])));
     `)))).map((s) => JSON.parse(s));
     assert.equal([r1, r2].filter((r) => r.ok).length, 1);
     assert.equal([r1, r2].filter((r) => !r.ok && r.reason === "conflict").length, 1);
 
     // Concurrent transaction + addDangerousAllowlistEntry both succeed without clobbering
     const [o1, o2] = await Promise.all([
-      spawnScript(`import { updateSettingsTransaction } from ${JSON.stringify(settingsMod)}; console.log(JSON.stringify(updateSettingsTransaction(${JSON.stringify(projectDir)}, "project", [{ key: "dco", value: false }])));`),
+      spawnScript(`import { authorizeInteractiveTuiSettingsMutation, mutateSettingsTransaction } from ${JSON.stringify(authorityMod)}; const auth = authorizeInteractiveTuiSettingsMutation({ hasUI: true, mode: "tui" }, "test", {}); console.log(JSON.stringify(mutateSettingsTransaction(auth.proof, ${JSON.stringify(projectDir)}, "project", [{ key: "dco", value: false }])));`),
       spawnScript(`import { addDangerousAllowlistEntry } from ${JSON.stringify(bashPolicyMod)}; console.log(JSON.stringify(addDangerousAllowlistEntry(${JSON.stringify(projectDir)}, "sudo reboot", "project")));`),
     ]);
     assert.equal(JSON.parse(o1).ok, true);

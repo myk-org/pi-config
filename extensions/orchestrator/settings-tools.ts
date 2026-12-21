@@ -39,10 +39,13 @@ import {
   isOrderSensitiveDeepEqual,
   nearestRealPath,
   readSettingsFile,
-  updateSettingsTransaction,
   validateProjectSettingsWriteTarget,
   validateSetting,
 } from "./project-settings.js";
+import {
+  authorizeSettingsSetToolMutation,
+  mutateSettingsTransaction,
+} from "./settings-authority.js";
 import {
   CATEGORIES,
   buildSettingBreakdown,
@@ -102,6 +105,7 @@ export const PROTECTED_SETTING_KEYS: ReadonlySet<string> = new Set([
   "orchestrator_edit_write_block",
   "enforce_agent_routing",
   "allow_push_to_protected_branches",
+  "protected_branches_exclude",
   "secret_obfuscation",
   "untrusted_tool_fencing",
 ]);
@@ -753,7 +757,17 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
             });
           }
 
-          const result = updateSettingsTransaction(cwd, scope, mutations, {
+          const auth = authorizeSettingsSetToolMutation(
+            ctx,
+            { choice, approveChoice: SETTINGS_APPROVAL_APPROVE },
+            "settings_set",
+          );
+          if (!auth.ok) {
+            log.warn("settings_set_auth_denied", { key, scope, action, error: auth.error });
+            return errorResult(`Forbidden: ${auth.error}`);
+          }
+
+          const result = mutateSettingsTransaction(auth.proof, cwd, scope, mutations, {
             expectedFilePath: scopeFile,
             expectedRealPath: approvedRealPath,
           });

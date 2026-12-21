@@ -9,8 +9,8 @@ import * as path from "node:path";
 import {
   SETTINGS_KEYS,
   clearSettingsCache,
-  updateSetting,
 } from "../../../extensions/orchestrator/project-settings.ts";
+import { testMutateSetting as updateSetting } from "../helpers/settings-auth.js";
 import {
   mintRemoteMachineToken,
   normalizeRemoteMachineEntry,

@@ -27,6 +27,13 @@
     "default": false,
     "group": "Git"
   },
+  "protected_branches_exclude": {
+    "description": "Branch names excluded from protected-branch commit/push blocks (e.g. [\"dev\"])",
+    "type": "string_list",
+    "env": "PI_PROTECTED_BRANCHES_EXCLUDE",
+    "default": [],
+    "group": "Git"
+  },
   "comment_signature": {
     "description": "Add Assisted-by: PI (model) signature to GitHub PR/issue bodies and comments",
     "type": "bool",

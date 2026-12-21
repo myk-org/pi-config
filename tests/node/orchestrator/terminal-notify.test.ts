@@ -24,8 +24,8 @@ import {
   getSetting,
   setGlobalSettingsPath,
   SETTINGS_KEYS,
-  updateSetting,
 } from "../../../extensions/orchestrator/project-settings.js";
+import { testMutateSetting as updateSetting } from "../helpers/settings-auth.js";
 import { CATEGORIES } from "../../../extensions/orchestrator/settings-tui-helpers.js";
 import {
   getPiLogPath,

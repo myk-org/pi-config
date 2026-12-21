@@ -44,7 +44,8 @@ import {
 } from "../../../extensions/orchestrator/project-settings.ts";
 import { CATEGORIES } from "../../../extensions/orchestrator/settings-tui-helpers.ts";
 import { appendSessionUsage } from "../../../extensions/orchestrator/usage-recording.ts";
-import { applySetting, buildSettingsPayload } from "../../../extensions/pidash/browser-ops.ts";
+import { buildSettingsPayload } from "../../../extensions/pidash/browser-ops.ts";
+import { testApplySetting as applySetting } from "../helpers/settings-auth.js";
 
 function makeTempDir(prefix = "decision-model-test-"): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));

@@ -44,7 +44,7 @@ Before ANY `git commit`, if `review_loop_enforcement` is `true`:
 
 ## Project Settings
 
-{{SETTINGS:dco,commit_trailer,use_worktrees,allow_push_to_protected_branches}}
+{{SETTINGS:dco,commit_trailer,use_worktrees,allow_push_to_protected_branches,protected_branches_exclude}}
 
 {{IF:dco}}
 
@@ -90,12 +90,19 @@ Before ANY `git commit`, if `review_loop_enforcement` is `true`:
 - If `allow_push_to_protected_branches` is `true`: commits and pushes to main/master are allowed.
 
 {{/IF}}
+{{IFNOT:allow_push_to_protected_branches}}
+{{IF:protected_branches_exclude}}
+
+- If `protected_branches_exclude` is non-empty: exact trimmed branch names in that list are exempt from the protected-branch commit/push block; other protected branches remain blocked.
+
+{{/IF}}
+{{/IFNOT}}
 
 ## Protection Rules
 
 {{IFNOT:allow_push_to_protected_branches}}
 
-- NEVER commit or push to main/master branch
+- NEVER commit or push to main/master branch{{IF:protected_branches_exclude}} (except branches listed in `protected_branches_exclude`){{/IF}}
 
 {{/IFNOT}}
 

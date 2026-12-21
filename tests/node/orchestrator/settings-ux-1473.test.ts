@@ -12,8 +12,8 @@ import {
   clearSettingsCache,
   resolveSettingForScope,
   setGlobalSettingsPath,
-  updateSetting,
 } from "../../../extensions/orchestrator/project-settings.js";
+import { testMutateSetting as updateSetting } from "../helpers/settings-auth.js";
 import {
   CATEGORIES,
   SettingsOverlay,

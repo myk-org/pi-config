@@ -9,6 +9,7 @@
  * - HTTP requests (web UI at /, read-only JSON API at /api/*)
  */
 
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as https from "node:https";
@@ -20,12 +21,19 @@ import {
   formatHostForUrl,
   isAllowedDaemonOrigin,
   isLocalHostClient,
+  isValidDaemonHostHeader,
   parseBindAddress,
   resolveLocalProbeHost,
 } from "../extensions/shared/lan-host.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { validateRemoteMachineAlias } from "../extensions/shared/remote-machines.ts";
 import type { SessionInfo, SessionSnapshotPayload } from "../extensions/shared/types.ts";
+import {
+  SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET,
+  authorizePidashServerBrowserRelay,
+  buildSettingsRpcTargetBinding,
+  mintSettingsRpcAuth,
+} from "../extensions/orchestrator/settings-authority.ts";
 import { createWsHubClient, resolveWsHubConnection, type WsHubClient } from "../extensions/shared/ws-hub-client.ts";
 import { DEFAULT_PI_WS_PORT, type WsHubEventMessage } from "../extensions/shared/ws-hub-protocol.ts";
 import type { RemoteMachineRexStatus } from "../extensions/shared/remote-machines.ts";
@@ -56,6 +64,24 @@ import type { SessionReloadResponse } from "./ws-hub/sessions-handler.ts";
 const serverLog = createLogger("pidash-server");
 
 const DEFAULT_PORT = 19190;
+const PIDASH_UI_SESSION_COOKIE = "pidash_ui_session";
+
+function hasValidUiSessionCookie(cookieHeader: string | undefined, expectedToken: string): boolean {
+  if (!cookieHeader || !expectedToken) return false;
+  const expectedBuf = Buffer.from(expectedToken, "utf8");
+  for (const part of cookieHeader.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq === -1) continue;
+    const name = part.slice(0, eq).trim();
+    if (name !== PIDASH_UI_SESSION_COOKIE) continue;
+    const val = part.slice(eq + 1).trim();
+    const actualBuf = Buffer.from(val, "utf8");
+    if (actualBuf.length === expectedBuf.length && crypto.timingSafeEqual(actualBuf, expectedBuf)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export interface StartPidashServerOptions {
   port?: number;
@@ -67,6 +93,8 @@ export interface StartPidashServerOptions {
   enableDiscord?: boolean;
   registerSignalHandlers?: boolean;
   enableDebugLogFile?: boolean;
+  /** Optional explicit daemon-internal settings auth secret override (tests). */
+  settingsAuthSecret?: Buffer | string;
 }
 
 export interface PidashServerHandle {
@@ -311,6 +339,9 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
   let hubHasComs = false;
   let hubHasTask = false;
   const browserRemoteAddrMap = new WeakMap<any, string>();
+  const browserUiAuthMap = new WeakMap<any, { hasValidOrigin: boolean; hasValidUiSession: boolean }>();
+  const pendingSettingsReplyWs = new Map<string, any>();
+  const browserUiSessionToken = crypto.randomBytes(32).toString("hex");
 
   const hubClient = createWsHubClient({
     url: piWsUrl,
@@ -372,19 +403,43 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
         }
 
         if (parsed.type === "pidash-command") {
+          const cmdParams: Record<string, unknown> = { ...parsed, sessionId };
+          let settingsReplyWs: any = null;
+          if (parsed.command === "settings-set") {
+            const authToken = typeof parsed._settingsAuth === "string" ? parsed._settingsAuth : "";
+            settingsReplyWs = authToken ? pendingSettingsReplyWs.get(authToken) : null;
+            if (authToken) pendingSettingsReplyWs.delete(authToken);
+            if (!authToken) {
+              serverLog.warn("pidash_proxy_settings_set_missing_auth", { sessionId });
+              return;
+            }
+          }
           void hubClient
             .rpc(
               "runtime",
               "command",
-              { ...parsed, sessionId },
+              cmdParams,
               { targetSessionId: sessionId },
             )
             .catch((err: any) => {
+              const errMsg = err?.message ?? String(err);
               serverLog.warn("hub_command_rpc_failed", {
                 sessionId,
                 command: parsed.command,
-                error: err?.message ?? String(err),
+                error: errMsg,
               });
+              if (parsed.command === "settings-set" && settingsReplyWs) {
+                try {
+                  settingsReplyWs.send(
+                    JSON.stringify({
+                      type: "settings-error",
+                      scope: parsed.scope,
+                      key: parsed.key,
+                      error: errMsg,
+                    }),
+                  );
+                } catch {}
+              }
             });
         }
       },
@@ -657,6 +712,77 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
       handleBrowserMachinesAction(ws, parsed);
       return;
     }
+    if (parsed?.type === "pidash-command" && parsed?.command === "settings-set") {
+      const { _settingsAuth: _stripped, ...cleanParsed } = parsed;
+      const uiAuth = browserUiAuthMap.get(ws);
+      const relayAuth = authorizePidashServerBrowserRelay({
+        hasValidOrigin: uiAuth?.hasValidOrigin === true,
+        hasValidUiSession: uiAuth?.hasValidUiSession === true,
+      });
+      if (!relayAuth.ok) {
+        serverLog.warn("pidash_browser_settings_set_forbidden", {
+          scope: cleanParsed.scope,
+          key: cleanParsed.key,
+          hasValidOrigin: uiAuth?.hasValidOrigin === true,
+          hasValidUiSession: uiAuth?.hasValidUiSession === true,
+        });
+        try {
+          ws.send(
+            JSON.stringify({
+              type: "settings-error",
+              scope: cleanParsed.scope,
+              key: cleanParsed.key,
+              error: relayAuth.error,
+            }),
+          );
+        } catch {}
+        return;
+      }
+      let settingsAuth: string;
+      const targetSessionId =
+        (typeof cleanParsed.sessionId === "string" && cleanParsed.sessionId.trim()) ||
+        (typeof browserWatchMap.get(ws) === "string" ? String(browserWatchMap.get(ws)).trim() : "");
+      try {
+        settingsAuth = mintSettingsRpcAuth(relayAuth.proof, {
+          action: SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET,
+          binding: buildSettingsRpcTargetBinding(targetSessionId, cleanParsed.scope, cleanParsed.key),
+          secret: opts.settingsAuthSecret,
+        });
+      } catch (err: any) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        serverLog.warn("pidash_browser_settings_auth_mint_failed", {
+          scope: cleanParsed.scope,
+          key: cleanParsed.key,
+          error: errMsg,
+        });
+        try {
+          ws.send(
+            JSON.stringify({
+              type: "settings-error",
+              scope: cleanParsed.scope,
+              key: cleanParsed.key,
+              error: "Failed to authorize settings change",
+            }),
+          );
+        } catch {}
+        return;
+      }
+      pendingSettingsReplyWs.set(settingsAuth, ws);
+      try {
+        handlePidashBrowserMessage({
+          ws,
+          parsed: { ...cleanParsed, _settingsAuth: settingsAuth },
+          piClients,
+          watchedSessionId: browserWatchMap.get(ws),
+          remoteAddress: browserRemoteAddrMap.get(ws),
+          listenAddress,
+          onLog: log,
+        });
+      } finally {
+        pendingSettingsReplyWs.delete(settingsAuth);
+      }
+      return;
+    }
     handlePidashBrowserMessage({
       ws,
       parsed,
@@ -898,10 +1024,23 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     disablePiWs: true,
     registerSignalHandlers,
 
-    extraApiRoutes: (url, req, res) =>
-      handleMachineImageSyncRoute(url, req, res) ||
-      pidashApiRouter(url, req, res) ||
-      voiceTranscribeRouter(url, req, res),
+    extraApiRoutes: (url, req, res) => {
+      if (
+        (req.method || "GET").toUpperCase() === "GET" &&
+        (url.pathname === "/" || url.pathname === "/index.html") &&
+        (!req.headers.host || isValidDaemonHostHeader(req.headers.host, listenAddress))
+      ) {
+        res.setHeader(
+          "Set-Cookie",
+          `${PIDASH_UI_SESSION_COOKIE}=${browserUiSessionToken}; HttpOnly; SameSite=Strict; Path=/`,
+        );
+      }
+      return (
+        handleMachineImageSyncRoute(url, req, res) ||
+        pidashApiRouter(url, req, res) ||
+        voiceTranscribeRouter(url, req, res)
+      );
+    },
 
     onPiMessage: () => {},
     onPiClose: () => {},
@@ -989,6 +1128,11 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
       if (remoteAddress) {
         browserRemoteAddrMap.set(ws, remoteAddress);
       }
+      const origin = typeof req?.headers?.origin === "string" ? req.headers.origin.trim() : "";
+      const hasValidOrigin =
+        origin.length > 0 && isAllowedDaemonOrigin(origin, req?.headers?.host, listenAddress);
+      const hasValidUiSession = hasValidUiSessionCookie(req?.headers?.cookie, browserUiSessionToken);
+      browserUiAuthMap.set(ws, { hasValidOrigin, hasValidUiSession });
       sendVoiceCapabilities(ws, remoteAddress);
       ws.on("close", () => voiceTokenStore.revoke(ws));
       ws.on("error", () => voiceTokenStore.revoke(ws));

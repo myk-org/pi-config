@@ -6,7 +6,6 @@
  * isolation, themed header/footer, colored source glyphs, and fuzzy pickers.
  */
 
-import { hasInteractiveTui } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import {
   dismissTooltip,
@@ -46,8 +45,12 @@ import {
   beginSettingsEditSession,
   endSettingsEditSession,
   parseSettingInput,
-  updateSetting,
 } from "./project-settings.js";
+import {
+  authorizeInteractiveTuiSettingsMutation,
+  mutateSetting,
+  type SettingsMutationProof,
+} from "./settings-authority.js";
 import { discoverAgents } from "./agents.js";
 import {
   CATEGORIES,
@@ -654,14 +657,25 @@ export function getSettingsListState(list: SettingsList): {
   return { hasActiveSearch, hasActiveSubmenu, selectedIndex, displayItems };
 }
 
-// ── Thin save/delete adapters over the deep settings store ──────
+// ── Thin save/delete adapters over the unified settings authority ──
 
-function saveChange(key: string, value: unknown, scope: SettingsScope, cwd: string) {
-  return updateSetting(cwd, scope, key, value, { dedupeBackup: true });
+function saveChange(
+  proof: SettingsMutationProof | undefined,
+  key: string,
+  value: unknown,
+  scope: SettingsScope,
+  cwd: string,
+) {
+  return mutateSetting(proof as SettingsMutationProof, cwd, scope, key, value, { dedupeBackup: true });
 }
 
-function deleteFromScope(key: string, scope: SettingsScope, cwd: string) {
-  return updateSetting(cwd, scope, key, undefined, { dedupeBackup: true });
+function deleteFromScope(
+  proof: SettingsMutationProof | undefined,
+  key: string,
+  scope: SettingsScope,
+  cwd: string,
+) {
+  return mutateSetting(proof as SettingsMutationProof, cwd, scope, key, undefined, { dedupeBackup: true });
 }
 
 // ── Settings overlay component ──────────────────────────────────
@@ -673,6 +687,8 @@ export interface SettingsOverlayOptions {
   initialSelectedId?: string;
   initialStatusBanner?: { text: string; level: "warning" | "error" | "info" };
   onOpenRemoteMachines?: (state: SettingsOverlayResumeState) => void;
+  /** Non-forgeable interactive TUI authorization proof required for persisting changes. */
+  authProof?: SettingsMutationProof;
 }
 
 export class SettingsOverlay implements Component {
@@ -688,6 +704,7 @@ export class SettingsOverlay implements Component {
   private notify: (msg: string, level: "info" | "error") => void;
   private onSettingChanged?: (key: string) => void;
   private onOpenRemoteMachines?: (state: SettingsOverlayResumeState) => void;
+  private authProof: SettingsMutationProof | undefined;
   private searchInput: Input;
   private settingsList!: SettingsList;
   private currentItems: SettingItem[];
@@ -725,6 +742,7 @@ export class SettingsOverlay implements Component {
     this.notify = notify;
     this.onSettingChanged = onSettingChanged;
     this.onOpenRemoteMachines = options?.onOpenRemoteMachines;
+    this.authProof = options?.authProof;
     this.searchInput = new Input();
     if (options?.initialSearchQuery) {
       this.searchInput.setValue(options.initialSearchQuery);
@@ -833,7 +851,7 @@ export class SettingsOverlay implements Component {
         }
         const parsed = parsedResult.value;
 
-        const result = saveChange(id, parsed, this.editScope, this.cwd);
+        const result = saveChange(this.authProof, id, parsed, this.editScope, this.cwd);
         if (!result.ok) {
           const msg = result.reason === "corrupt"
             ? `Failed to save: settings file is corrupt (${result.file})`
@@ -858,13 +876,13 @@ export class SettingsOverlay implements Component {
 
         // When provider changes, auto-clear the paired model in the same scope
         if (id === "agent_provider") {
-          saveChange("agent_model", "", this.editScope, this.cwd);
+          saveChange(this.authProof, "agent_model", "", this.editScope, this.cwd);
           const modelItem = this.currentItems.find((i) => i.id === "agent_model");
           if (modelItem) {
             refreshItem(modelItem, this.cwd, this.editScope, this.theme, isSearchMode, this.getCategoryLabelFor("agent_model"));
           }
         } else if (id === "internal_operations_provider") {
-          saveChange("internal_operations_model", "", this.editScope, this.cwd);
+          saveChange(this.authProof, "internal_operations_model", "", this.editScope, this.cwd);
           const modelItem = this.currentItems.find((i) => i.id === "internal_operations_model");
           if (modelItem) {
             refreshItem(
@@ -1113,7 +1131,7 @@ export class SettingsOverlay implements Component {
             return;
           }
           this.clearStatusBanner();
-          const delResult = deleteFromScope(selectedItem.id, this.editScope, this.cwd);
+          const delResult = deleteFromScope(this.authProof, selectedItem.id, this.editScope, this.cwd);
           if (!delResult.ok) {
             const msg = delResult.reason === "corrupt"
               ? `Failed to delete: settings file is corrupt (${delResult.file})`
@@ -1448,7 +1466,8 @@ export class SettingsOverlay implements Component {
 
 export async function openSettingsTui(ctx: ExtensionCommandContext, pi?: ExtensionAPI): Promise<void> {
   log.info("settings_opened");
-  if (!hasInteractiveTui(ctx)) {
+  const auth = authorizeInteractiveTuiSettingsMutation(ctx, "settings-tui");
+  if (!auth.ok) {
     if (ctx?.hasUI) ctx.ui.notify("/pi-config-settings requires TUI mode", "error");
     return;
   }
@@ -1487,6 +1506,7 @@ export async function openSettingsTui(ctx: ExtensionCommandContext, pi?: Extensi
               initialSearchQuery: resumeState.searchQuery,
               initialSelectedId: resumeState.selectedId,
               initialStatusBanner,
+              authProof: auth.proof,
               onOpenRemoteMachines: (state) => {
                 pendingRemoteMachines = state;
                 done(undefined);

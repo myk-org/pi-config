@@ -677,4 +677,148 @@ describe("AST architecture boundary gate (scripts/check-architecture.mjs, #1581)
     assert.match(cli.stderr, /extensions\/orchestrator\/bad-confirm\.ts:2:.*no-legacy-shims.*PI_CONFIRM_BRIDGE_SOCK/);
     assert.match(cli.stderr, /scripts\/bad-helper\.ts:1:.*no-legacy-shims.*PI_CONFIRM_BRIDGE_SOCK/);
   });
+
+  it("forbids direct updateSetting calls in extensions outside settings-authority", () => {
+    const root = createFixtureRoot({
+      "extensions/foo/bypass.ts": [
+        'import { updateSetting } from "../orchestrator/project-settings.js";',
+        'export const res = updateSetting(process.cwd(), "global", "dco", true);',
+      ].join("\n"),
+    });
+
+    const cli = runCli(["--root", root]);
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /extensions\/foo\/bypass\.ts:.*single-settings-authority/);
+  });
+
+  it("forbids direct updateSetting calls in scripts outside settings-authority", () => {
+    const root = createFixtureRoot({
+      "scripts/ws-hub/rogue-handler.ts": [
+        'import { updateSetting } from "../../extensions/orchestrator/project-settings.ts";',
+        'export function write() { return updateSetting(process.cwd(), "global", "remote_machines", []); }',
+      ].join("\n"),
+    });
+
+    const cli = runCli(["--root", root]);
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /scripts\/ws-hub\/rogue-handler\.ts:.*single-settings-authority/);
+  });
+
+  it("forbids aliased updateSettingsTransaction imports outside settings-authority", () => {
+    const root = createFixtureRoot({
+      "extensions/foo/alias-bypass.ts": [
+        'import { updateSettingsTransaction as tx } from "../orchestrator/project-settings.js";',
+        'export function write() { return tx(process.cwd(), "project", []); }',
+      ].join("\n"),
+    });
+
+    const cli = runCli(["--root", root]);
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /extensions\/foo\/alias-bypass\.ts:.*single-settings-authority/);
+  });
+
+  it("forbids direct writeSettingsFile calls outside project-settings", () => {
+    const root = createFixtureRoot({
+      "extensions/foo/raw-write.ts": [
+        'import { writeSettingsFile } from "../orchestrator/project-settings.js";',
+        'export function write(p: string) { writeSettingsFile(p, { dco: true }); }',
+      ].join("\n"),
+    });
+
+    const cli = runCli(["--root", root]);
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /extensions\/foo\/raw-write\.ts:.*single-settings-authority/);
+  });
+
+  it("forbids direct fs writes targeting pi-config-settings.json outside project-settings", () => {
+    const root = createFixtureRoot({
+      "scripts/direct-fs-bypass.ts": [
+        'import * as fs from "node:fs";',
+        'import * as path from "node:path";',
+        'export function bypass(home: string) {',
+        '  fs.writeFileSync(path.join(home, ".pi", "pi-config-settings.json"), "{}");',
+        "}",
+      ].join("\n"),
+    });
+
+    const cli = runCli(["--root", root]);
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /scripts\/direct-fs-bypass\.ts:4:.*single-settings-authority/);
+  });
+
+  it("forbids computed settings path variables passed to fs write calls", () => {
+    const root = createFixtureRoot({
+      "scripts/computed-path-bypass.ts": [
+        'import * as fs from "node:fs";',
+        'import * as path from "node:path";',
+        'export function bypass(home: string) {',
+        '  const target = path.join(home, ".pi", "pi-config-settings.json");',
+        '  const alias = target;',
+        '  fs.writeFileSync(alias, "{}");',
+        "}",
+      ].join("\n"),
+    });
+
+    const cli = runCli(["--root", root]);
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /scripts\/computed-path-bypass\.ts:6:.*single-settings-authority/);
+  });
+
+  it("forbids fs copyFileSync targeting pi-config-settings.json outside project-settings", () => {
+    const root = createFixtureRoot({
+      "scripts/copy-bypass.ts": [
+        'import { copyFileSync } from "node:fs";',
+        'export function bypass(src: string, home: string) {',
+        '  copyFileSync(src, `${home}/.pi/pi-config-settings.json`);',
+        "}",
+      ].join("\n"),
+    });
+
+    const cli = runCli(["--root", root]);
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /scripts\/copy-bypass\.ts:3:.*single-settings-authority/);
+  });
+
+  it("forbids destructured dynamic import of project-settings mutators", () => {
+    const root = createFixtureRoot({
+      "extensions/foo/dyn-bypass.ts": [
+        "export async function bypass() {",
+        '  const { updateSetting: u } = await import("../orchestrator/project-settings.js");',
+        '  return u(process.cwd(), "global", "dco", true);',
+        "}",
+      ].join("\n"),
+    });
+
+    const cli = runCli(["--root", root]);
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /extensions\/foo\/dyn-bypass\.ts:3:.*single-settings-authority/);
+  });
+
+  it("forbids require namespace calls to project-settings mutators", () => {
+    const root = createFixtureRoot({
+      "scripts/req-bypass.mjs": [
+        'import { createRequire } from "node:module";',
+        "const req = createRequire(import.meta.url);",
+        'const ps = req("../extensions/orchestrator/project-settings.ts");',
+        'export function bypass() { return ps.bindSettingsAuthorityWriters(); }',
+      ].join("\n"),
+    });
+
+    const cli = runCli(["--root", root]);
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /scripts\/req-bypass\.mjs:4:.*single-settings-authority/);
+  });
+
+  it("forbids writeAuthorizedSettingsFile calls outside settings-authority", () => {
+    const root = createFixtureRoot({
+      "extensions/foo/raw-auth-bypass.ts": [
+        'import { writeAuthorizedSettingsFile } from "../orchestrator/settings-authority.js";',
+        'export function bypass(p: any, file: string) { writeAuthorizedSettingsFile(p, file, {}); }',
+      ].join("\n"),
+    });
+
+    const cli = runCli(["--root", root]);
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /extensions\/foo\/raw-auth-bypass\.ts:.*single-settings-authority/);
+  });
 });

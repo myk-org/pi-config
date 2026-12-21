@@ -53,6 +53,7 @@ pi-config/
 │   │   ├── settings-tui-helpers.ts  # Pure TUI presentation, sidebar window, cross-category search, secret masking & model-picker helpers
 │   │   ├── settings-tui-submenus.ts # Submenu components (input, number, picker, select, string-list, overrides)
 │   │   ├── settings-tools.ts        # Structured LLM settings tools: settings_get (codemode, runtime) and approval-gated settings_set (model-only)
+│   │   ├── settings-authority.ts    # Unified authorized settings-mutation interface (non-forgeable proofs + pi-ws-server HMAC gate) (#1941)
 │   │   ├── async-capability.ts      # Internal ops provider settings lookup (getInternalOpsProvider)
 │   │   ├── async-runner.ts          # Standalone async runner (spawned detached)
 │   │   ├── async-wait.ts            # Shared helper for waiting on async result files
