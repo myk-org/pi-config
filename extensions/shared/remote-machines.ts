@@ -123,6 +123,12 @@ export interface RemoteMachineRecord {
   tokenHash: string;
   verifySourceIp?: boolean;
   createdAt: string;
+  /** Optional Rex native host ID (`host:<uuid>`) when imported from Rex (#2007). */
+  rexId?: string;
+  /** Optional Rex server `host_id` when imported from Rex (#2007). */
+  rexHostId?: string;
+  /** True when imported from a user-owned Rex host entry (never pushed back via `hosts.put`). */
+  rexImported?: boolean;
 }
 
 /** Validated Rex/SSH connection coordinates needed exclusively to stop an already-running remote peer. */
@@ -143,6 +149,9 @@ export interface RedactedRemoteMachineRecord {
   hasToken: boolean;
   verifySourceIp?: boolean;
   createdAt: string;
+  rexId?: string;
+  rexHostId?: string;
+  rexImported?: boolean;
 }
 
 export interface BuildRemoteAttachOptions {
@@ -210,6 +219,8 @@ export const REMOTE_MACHINE_ALIAS_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 export const REMOTE_MACHINE_TOKEN_HASH_RE = /^sha256:([0-9a-f]{64})$/i;
 export const DEFAULT_SSH_PORT = 22;
 export const DEFAULT_REMOTE_MAX_PEERS = 4;
+/** Default maxPeers assigned to machines auto-imported from Rex (disabled by default, editable via machines.update). */
+export const DEFAULT_REX_IMPORT_MAX_PEERS = 2;
 export const MAX_REMOTE_MAX_PEERS = 128;
 export const DEFAULT_REMOTE_PROBE_TIMEOUT_MS = 20_000;
 export const DEFAULT_REMOTE_HUB_LEASE_MS = 0;
@@ -619,6 +630,32 @@ export function normalizeRemoteMachineEntry(
     return { ok: false, error: `Machine "${aliasCheck.value}": createdAt must be a non-empty ISO timestamp` };
   }
 
+  let rexId: string | undefined;
+  if (obj.rexId !== undefined && obj.rexId !== null && obj.rexId !== "") {
+    if (typeof obj.rexId !== "string" || CONTROL_CHAR_RE.test(obj.rexId) || obj.rexId.trim().length > 128) {
+      return { ok: false, error: `Machine "${aliasCheck.value}": rexId must be a valid string (<= 128 chars)` };
+    }
+    const trimmed = obj.rexId.trim();
+    if (trimmed) rexId = trimmed;
+  }
+
+  let rexHostId: string | undefined;
+  if (obj.rexHostId !== undefined && obj.rexHostId !== null && obj.rexHostId !== "") {
+    if (typeof obj.rexHostId !== "string" || CONTROL_CHAR_RE.test(obj.rexHostId) || obj.rexHostId.trim().length > 128) {
+      return { ok: false, error: `Machine "${aliasCheck.value}": rexHostId must be a valid string (<= 128 chars)` };
+    }
+    const trimmed = obj.rexHostId.trim();
+    if (trimmed) rexHostId = trimmed;
+  }
+
+  let rexImported: boolean | undefined;
+  if (obj.rexImported !== undefined) {
+    if (typeof obj.rexImported !== "boolean") {
+      return { ok: false, error: `Machine "${aliasCheck.value}": rexImported must be a boolean` };
+    }
+    if (obj.rexImported) rexImported = true;
+  }
+
   return {
     ok: true,
     value: {
@@ -633,6 +670,9 @@ export function normalizeRemoteMachineEntry(
       tokenHash,
       ...(verifySourceIp !== undefined ? { verifySourceIp } : {}),
       createdAt,
+      ...(rexId ? { rexId } : {}),
+      ...(rexHostId ? { rexHostId } : {}),
+      ...(rexImported ? { rexImported: true } : {}),
     },
   };
 }
@@ -735,6 +775,9 @@ export function redactRemoteMachine(
     hasToken: Boolean(machine.tokenHash),
     ...(machine.verifySourceIp !== undefined ? { verifySourceIp: machine.verifySourceIp } : {}),
     createdAt: machine.createdAt,
+    ...(!opts.remoteCaller && machine.rexId ? { rexId: machine.rexId } : {}),
+    ...(!opts.remoteCaller && machine.rexHostId ? { rexHostId: machine.rexHostId } : {}),
+    ...(machine.rexImported ? { rexImported: true } : {}),
   };
 }
 

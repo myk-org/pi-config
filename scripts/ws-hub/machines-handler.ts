@@ -38,7 +38,9 @@ import {
 } from "../../extensions/shared/podman-image-target.ts";
 import {
   DEFAULT_REMOTE_MAX_PEERS,
+  DEFAULT_REX_IMPORT_MAX_PEERS,
   DEFAULT_SSH_PORT,
+  MAX_REMOTE_MAX_PEERS,
   buildRemoteMachineImageStatusView,
   computePeerPoolCapacity,
   formatUnsupportedRemoteBackendError,
@@ -67,8 +69,11 @@ import {
   type SyncRemoteRexResult,
 } from "../../extensions/shared/remote-machines.ts";
 import {
+  annotateDiscoveredRexHosts,
   buildRexAttachPlan,
+  discoverRemoteRexHosts,
   executeRexAttach,
+  findMatchingRexRemoteHost,
   probeLocalRex,
   probeRemoteMachineViaRex,
   probeRexBothEnds,
@@ -79,6 +84,7 @@ import {
   syncRemotePodmanImageViaRex,
   syncRemoteRexViaRex,
   syncRexHostEntry,
+  type DiscoverRemoteRexHostsResult,
   type RexBothEndsProbeResult,
   type RexDeps,
   type SyncRemoteRexOptions,
@@ -157,6 +163,8 @@ export interface MachinesHandlerOptions {
   syncRexHostFn?: (machine: RemoteMachineRecord, hostId?: string | null) => Promise<void>;
   /** Optional override for local Rex host registry removal (tests). */
   removeRexHostFn?: (alias: string) => Promise<void>;
+  /** Optional override for remote-only Rex host discovery (tests). */
+  discoverRexHostsFn?: () => Promise<DiscoverRemoteRexHostsResult>;
   /** Optional override for `resolveTargetPeerImageAsync` when probing Podman machines via Rex (tests). */
   resolveTargetPeerImage?: typeof resolveTargetPeerImageAsync;
   /** Bounded deadline (ms) for auto-resyncing remote Rex config inside `machines.update` (default 18_000). */
@@ -378,10 +386,32 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     ((machine: RemoteMachineRecord, hubWsUrl: string, hubToken: string) =>
       provisionRemoteHubConfigViaRex(machine, hubWsUrl, hubToken, rexDeps));
   const hasInjectedRexRunner = typeof opts.rexDeps?.runRex === "function";
+  const discoverRexHostsBestEffort = async (): Promise<DiscoverRemoteRexHostsResult> => {
+    if (opts.discoverRexHostsFn) {
+      return await opts.discoverRexHostsFn();
+    }
+    return await discoverRemoteRexHosts(rexDeps);
+  };
+  const discoverRexHostsForAddGuard = async (): Promise<DiscoverRemoteRexHostsResult | null> => {
+    if (opts.discoverRexHostsFn) {
+      return await opts.discoverRexHostsFn();
+    }
+    if (opts.rexHostRegistrySync === false) {
+      return null;
+    }
+    if (process.env.PI_TEST_ISOLATED === "1" && (opts.rexHostRegistrySync !== true || !hasInjectedRexRunner)) {
+      return null;
+    }
+    return await discoverRemoteRexHosts(rexDeps);
+  };
   const syncRexHostBestEffort = async (
     machine: RemoteMachineRecord,
     hostId?: string | null,
   ): Promise<void> => {
+    if (machine.rexImported === true) {
+      log.debug("remote_machine_rex_host_sync_skipped_imported", { alias: machine.alias });
+      return;
+    }
     if (opts.rexHostRegistrySync === false) {
       log.debug("remote_machine_rex_host_sync_disabled", { alias: machine.alias });
       return;
@@ -1201,6 +1231,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       const poolCapacity = buildPoolCapacityPayload(enabled);
       sendJson(res, 200, {
         enabled,
+        rexImportSupported: true,
         podmanTargetImage,
         machines: listMachines({ remoteCaller: isRemote, targetTag: podmanTargetImage }),
         ...poolCapacity,
@@ -1232,6 +1263,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           const poolCapacity = buildPoolCapacityPayload(enabled);
           return {
             enabled,
+            rexImportSupported: true,
             podmanTargetImage,
             machines: listMachines({ remoteCaller: isRemote, targetTag: podmanTargetImage }),
             ...poolCapacity,
@@ -1515,10 +1547,183 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           return { ok: true, plan };
         }
 
+        case "discover_rex":
+        case "machines.discover_rex": {
+          assertTrustedCaller(ctx, "machines.discover_rex");
+          const disc = await discoverRexHostsBestEffort();
+          if (!disc.ok) {
+            return {
+              ok: false,
+              hosts: [],
+              importableCount: 0,
+              usedFallback: false,
+              error: disc.error,
+              ...(disc.isolated ? { isolated: true } : {}),
+            };
+          }
+          const annotated = annotateDiscoveredRexHosts(disc.hosts, loadMachines());
+          return {
+            ok: true,
+            hosts: annotated,
+            importableCount: annotated.filter((h) => h.importable).length,
+            usedFallback: disc.usedFallback,
+          };
+        }
+
+        case "import_rex":
+        case "machines.import_rex": {
+          assertMachinesEnabled("machines.import_rex");
+          const authProof = assertAuthorizedSettingsMutation(ctx, "machines.import_rex", p._settingsAuth, {
+            allowPidashBrowser: true,
+            clientBinding: buildSettingsRpcTargetBinding("machines", "global", "import_rex"),
+          });
+          let aliasFilter: Set<string> | null = null;
+          if (p.aliases !== undefined) {
+            if (!Array.isArray(p.aliases) || p.aliases.some((a) => typeof a !== "string" || !a.trim())) {
+              throw makeRpcError("invalid_request", "aliases must be an array of non-empty strings");
+            }
+            aliasFilter = new Set(p.aliases.map((a) => (a as string).trim().toLowerCase()));
+          }
+          let importMaxPeers = DEFAULT_REX_IMPORT_MAX_PEERS;
+          if (p.maxPeers !== undefined) {
+            if (
+              typeof p.maxPeers !== "number" ||
+              !Number.isInteger(p.maxPeers) ||
+              p.maxPeers < 1 ||
+              p.maxPeers > MAX_REMOTE_MAX_PEERS
+            ) {
+              throw makeRpcError(
+                "invalid_request",
+                `maxPeers must be an integer between 1 and ${MAX_REMOTE_MAX_PEERS}`,
+              );
+            }
+            importMaxPeers = p.maxPeers;
+          }
+          const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
+          const disc = await discoverRexHostsBestEffort();
+          if (!disc.ok) {
+            return {
+              ok: false,
+              imported: [],
+              skipped: [],
+              machines: listMachines({ remoteCaller: isRemote }),
+              poolCapacity: buildPoolCapacityPayload(isEnabledFn()),
+              error: disc.error,
+              ...(disc.isolated ? { isolated: true } : {}),
+            };
+          }
+          const current = loadMachines();
+          const annotated = annotateDiscoveredRexHosts(disc.hosts, current);
+          const newlyAdded: RemoteMachineRecord[] = [];
+          const skipped: Array<{
+            label: string;
+            alias: string;
+            matchedAlias: string | null;
+            reason: string;
+          }> = [];
+          const nowIso = new Date().toISOString();
+
+          for (let i = 0; i < annotated.length; i++) {
+            const entry = annotated[i]!;
+            const rawHost = disc.hosts[i]!;
+            if (
+              aliasFilter &&
+              !aliasFilter.has(entry.label.toLowerCase()) &&
+              !aliasFilter.has(entry.alias.toLowerCase())
+            ) {
+              continue;
+            }
+            if (!entry.importable) {
+              skipped.push({
+                label: entry.label,
+                alias: entry.alias,
+                matchedAlias: entry.matchedAlias,
+                reason: entry.reason ?? "already_configured",
+              });
+              continue;
+            }
+            // Also dedup against entries already queued within this same import batch.
+            const batchCheck = annotateDiscoveredRexHosts([rawHost], newlyAdded)[0]!;
+            if (!batchCheck.importable) {
+              skipped.push({
+                label: entry.label,
+                alias: entry.alias,
+                matchedAlias: batchCheck.matchedAlias,
+                reason: batchCheck.reason ?? "already_configured",
+              });
+              continue;
+            }
+            const { tokenHash } = mintRemoteMachineToken();
+            const normalized = normalizeRemoteMachineEntry({
+              alias: entry.alias,
+              host: entry.host,
+              port: entry.port,
+              user: entry.user,
+              backend: "podman",
+              maxPeers: importMaxPeers,
+              enabled: false,
+              tokenHash,
+              createdAt: nowIso,
+              ...(entry.id ? { rexId: entry.id } : {}),
+              ...(entry.hostId ? { rexHostId: entry.hostId } : {}),
+              rexImported: true,
+            });
+            if (!normalized.ok) {
+              skipped.push({
+                label: entry.label,
+                alias: entry.alias,
+                matchedAlias: null,
+                reason: normalized.error,
+              });
+              continue;
+            }
+            newlyAdded.push(normalized.value);
+          }
+
+          if (newlyAdded.length > 0) {
+            const saved = saveMachines([...current, ...newlyAdded], authProof);
+            if (!saved.ok) {
+              throw makeRpcError("persist_failed", saved.error);
+            }
+            const poolCapacity = buildPoolCapacityPayload(isEnabledFn());
+            ctx.broadcastEvent({
+              domain: "machines",
+              event: WS_HUB_MACHINES_CHANGED_EVENT,
+              payload: {
+                action: "import_rex",
+                importedAliases: newlyAdded.map((m) => m.alias),
+                count: newlyAdded.length,
+                poolCapacity,
+              },
+              filterForClient: (meta) => (meta.remoteCaller || meta.isLoopback === false ? "drop" : "full"),
+            });
+            log.info("remote_machines_imported_from_rex", {
+              importedCount: newlyAdded.length,
+              skippedCount: skipped.length,
+              aliases: newlyAdded.map((m) => m.alias),
+            });
+          }
+
+          const poolCapacity = buildPoolCapacityPayload(isEnabledFn());
+          return {
+            ok: true,
+            imported: newlyAdded.map((m) => redactRemoteMachine(m, { remoteCaller: isRemote })),
+            skipped,
+            machines: listMachines({ remoteCaller: isRemote }),
+            poolCapacity,
+          };
+        }
+
         case "add":
         case "machines.add": {
           assertMachinesEnabled("machines.add");
-          const authProof = assertAuthorizedSettingsMutation(ctx, "machines.add", p._settingsAuth);
+          const rawAliasForAddBinding = typeof p.alias === "string" ? p.alias.trim().toLowerCase() : "";
+          const authProof = assertAuthorizedSettingsMutation(ctx, "machines.add", p._settingsAuth, {
+            allowPidashBrowser: true,
+            clientBinding: rawAliasForAddBinding
+              ? buildSettingsRpcTargetBinding("machines", "global", rawAliasForAddBinding)
+              : "",
+          });
           const { plaintextToken, tokenHash } = mintRemoteMachineToken();
           const normalized = normalizeRemoteMachineEntry({
             alias: p.alias,
@@ -1540,6 +1745,29 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           if (current.some((m) => m.alias === normalized.value.alias)) {
             throw makeRpcError("conflict", `Remote machine "${normalized.value.alias}" already exists`);
           }
+          // Duplicate-on-add guard: reject adding a machine that already exists as a remote host in Rex.
+          const rexDiscovery = await discoverRexHostsForAddGuard();
+          if (rexDiscovery?.ok && rexDiscovery.hosts.length > 0) {
+            const rexMatch = findMatchingRexRemoteHost(normalized.value, rexDiscovery.hosts);
+            if (rexMatch) {
+              const rexHost = rexMatch.host;
+              const rexEndpoint = `${rexHost.user}@${rexHost.host}:${rexHost.port}`;
+              const matchDesc =
+                rexMatch.matchedBy === "label"
+                  ? `label "${rexHost.label}"`
+                  : `endpoint "${rexEndpoint}"`;
+              log.warn("remote_machine_add_blocked_existing_rex_host", {
+                requestedAlias: normalized.value.alias,
+                rexLabel: rexHost.label,
+                rexEndpoint,
+                matchedBy: rexMatch.matchedBy,
+              });
+              throw makeRpcError(
+                "conflict",
+                `Remote machine already exists in Rex (${matchDesc} — Rex host "${rexHost.label}" at ${rexEndpoint}). Use or enable the existing imported Rex machine in Remote Machines (/coms-machines or PiDash Machines) instead of adding a duplicate.`,
+              );
+            }
+          }
           const saved = saveMachines([...current, normalized.value], authProof);
           if (!saved.ok) {
             throw makeRpcError("persist_failed", saved.error);
@@ -1548,6 +1776,18 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
           const hubToken = ensureHubTokenFn();
           const provisioning = await provisionMachineWithHubConfig(normalized.value, plaintextToken);
+          const poolCapacity = buildPoolCapacityPayload(isEnabledFn());
+          ctx.broadcastEvent({
+            domain: "machines",
+            event: WS_HUB_MACHINES_CHANGED_EVENT,
+            payload: {
+              action: "add",
+              alias: normalized.value.alias,
+              machine: redactRemoteMachine(normalized.value, { remoteCaller: false }),
+              poolCapacity,
+            },
+            filterForClient: (meta) => (meta.remoteCaller || meta.isLoopback === false ? "drop" : "full"),
+          });
           log.info("remote_machine_added", {
             alias: normalized.value.alias,
             host: normalized.value.host,
@@ -1558,9 +1798,9 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           return {
             ok: true,
             machine: redactRemoteMachine(normalized.value, { remoteCaller: isRemote }),
-            plaintextToken,
-            ...(!isRemote ? { hubToken } : {}),
+            ...(!isRemote ? { plaintextToken, hubToken } : {}),
             provisioning,
+            poolCapacity,
           };
         }
 
@@ -1596,6 +1836,9 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
             tokenHash: existing.tokenHash,
             verifySourceIp: p.verifySourceIp !== undefined ? p.verifySourceIp : existing.verifySourceIp,
             createdAt: existing.createdAt,
+            ...(existing.rexId ? { rexId: existing.rexId } : {}),
+            ...(existing.rexHostId ? { rexHostId: existing.rexHostId } : {}),
+            ...(existing.rexImported ? { rexImported: true } : {}),
           });
           if (!normalized.ok) {
             throw makeRpcError("invalid_request", normalized.error);
@@ -1795,6 +2038,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
             throw makeRpcError("invalid_request", aliasCheck.error);
           }
           const current = loadMachines();
+          const targetMachine = current.find((m) => m.alias === aliasCheck.value);
           const next = current.filter((m) => m.alias !== aliasCheck.value);
           if (next.length === current.length) {
             throw makeRpcError("not_found", `Remote machine "${aliasCheck.value}" not found`);
@@ -1803,7 +2047,11 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           if (!saved.ok) {
             throw makeRpcError("persist_failed", saved.error);
           }
-          await removeRexHostBestEffort(aliasCheck.value);
+          if (targetMachine?.rexImported === true) {
+            log.debug("remote_machine_rex_host_remove_skipped_imported", { alias: aliasCheck.value });
+          } else {
+            await removeRexHostBestEffort(aliasCheck.value);
+          }
           rexStatusByAlias.delete(aliasCheck.value);
           const revokedTokens = opts.revokeTokensByMachine?.(aliasCheck.value) ?? 0;
           const disconnectedPeers = opts.disconnectPeersByMachine?.(aliasCheck.value, "Remote machine removed") ?? 0;

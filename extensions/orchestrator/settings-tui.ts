@@ -584,7 +584,7 @@ export function buildCategoryItems(
             return {
               render: () => [
                 theme.fg("accent", theme.bold("Remote machines")),
-                theme.fg("dim", "  Run /coms-machines to add, edit, probe, toggle, rotate token, or remove remote machines."),
+                theme.fg("dim", "  Run /coms-machines to add, import from Rex, edit, probe, toggle, rotate token, or remove remote machines."),
                 theme.fg("dim", "  Press Esc or Enter to return"),
               ],
               handleInput: (data: string) => {

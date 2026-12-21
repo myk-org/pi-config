@@ -113,6 +113,22 @@ export type RemoveMachineOutcome =
   | { ok: true; alias: string; revokedTokens: number; disconnectedPeers: number }
   | { ok: false; error: string };
 
+export interface ImportRexSkippedEntry {
+  label: string;
+  alias: string;
+  matchedAlias: string | null;
+  reason: string;
+}
+
+export type ImportRexOutcome =
+  | {
+      ok: true;
+      imported: RedactedRemoteMachineRecord[];
+      skipped: ImportRexSkippedEntry[];
+      poolCapacity?: PeerPoolCapacityBreakdown;
+    }
+  | { ok: false; error: string };
+
 export interface MachineRexPeerInspectView {
   name: string;
   project: string;
@@ -126,6 +142,7 @@ export interface MachineRexPeerInspectView {
 export interface ComsMachinesOverlayDeps {
   listMachines: () => RemoteMachineView[] | Promise<RemoteMachineView[]>;
   getPoolCapacity?: () => PeerPoolCapacityBreakdown | null | Promise<PeerPoolCapacityBreakdown | null>;
+  importFromRex?: (opts?: { aliases?: string[]; auto?: boolean }) => Promise<ImportRexOutcome>;
   addMachine: (input: AddRemoteMachineInput) => Promise<AddMachineOutcome>;
   updateMachine?: (input: UpdateRemoteMachineInput) => Promise<UpdateMachineOutcome>;
   syncMachine?: (alias: string) => Promise<SyncMachineOutcome>;
@@ -336,7 +353,7 @@ async function showMachineDetailModal(
     ["Status", machine.enabled ? "enabled" : "disabled"],
     ["Target", `${sanitizePeerText(machine.user, 40)}@${sanitizePeerText(machine.host, 80)}:${machine.port}`],
     ["Runtime", machine.backend],
-    ["Transport", "rex"],
+    ["Transport", machine.rexImported ? "rex (imported)" : "rex"],
     ["Capacity", `${machine.activePeers} active / ${machine.maxPeers} max peers`],
     ["Hub token", hubToken || "(unset)"],
     ...(hubWsUrl ? [["Hub WS URL", sanitizePeerText(hubWsUrl, 120)] as [string, string]] : []),
@@ -578,8 +595,29 @@ export async function openComsMachinesOverlay(
   let reselectId: string | undefined;
   let pendingNotice: OverlayNotice | undefined;
 
+  if (deps.importFromRex) {
+    try {
+      const autoRes = await deps.importFromRex({ auto: true });
+      if (autoRes.ok && autoRes.imported.length > 0) {
+        const count = autoRes.imported.length;
+        reselectId = autoRes.imported[0]?.alias;
+        pendingNotice = {
+          message: `Imported ${count} remote Rex machine${count === 1 ? "" : "s"} (disabled) — press 'e' to enable`,
+          level: "info",
+        };
+      } else if (!autoRes.ok) {
+        log.debug("coms_machines_auto_import_rex_skipped", { error: autoRes.error });
+      }
+    } catch (err) {
+      log.debug("coms_machines_auto_import_rex_error", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   type PendingAction =
     | { kind: "add" }
+    | { kind: "import_rex" }
     | { kind: "edit"; machine: MachineRow }
     | { kind: "token" }
     | { kind: "sync"; machine: MachineRow }
@@ -604,7 +642,7 @@ export async function openComsMachinesOverlay(
     pendingNotice = undefined;
 
     await openOverlay<string, MachineRow>(ctx, {
-      emptyMessage: "No remote machines configured. Press a to add a remote machine or t to view hub token.",
+      emptyMessage: "No remote machines configured. Press a to add a remote machine, R to import from Rex, or t to view hub token.",
       allowEmpty: true,
       initialSelectionId: reselectId,
       initialNotice,
@@ -627,9 +665,9 @@ export async function openComsMachinesOverlay(
         },
         emptyBody: () =>
           hubToken
-            ? `No remote machines configured. Press a to add one (requires rex on both ends) or t to view hub token.`
-            : "No remote machines configured. Press a to add one.",
-        footerHints: "↑↓/jk navigate · Enter details · a add · m edit · s sync · u sync rex · i sync image · p probe · t token · e enable/disable · r rotate · x remove · Esc close",
+            ? `No remote machines configured. Press a to add one, R to import from Rex (requires rex on both ends), or t to view hub token.`
+            : "No remote machines configured. Press a to add one or R to import from Rex.",
+        footerHints: "↑↓/jk navigate · Enter details · a add · R import rex · m edit · s sync · u sync rex · i sync image · p probe · t token · e enable/disable · r rotate · x remove · Esc close",
         listItems: () => rows,
         rowParts: (row, theme: Theme) => {
           const probe = probeCache.get(row.alias);
@@ -662,6 +700,11 @@ export async function openComsMachinesOverlay(
         onKey: (key, row) => {
           if (matchesOverlayKey(key, "a")) {
             action = { kind: "add" };
+            return "close";
+          }
+          if (matchesOverlayKey(key, "R")) {
+            if (row) reselectId = row.id;
+            action = { kind: "import_rex" };
             return "close";
           }
           if (matchesOverlayKey(key, "m") && row) {
@@ -739,13 +782,42 @@ export async function openComsMachinesOverlay(
       continue;
     }
 
+    if (pending.kind === "import_rex") {
+      if (!deps.importFromRex) {
+        pendingNotice = { message: "Importing from Rex is unavailable in this environment.", level: "warning" };
+        continue;
+      }
+      const res = await deps.importFromRex({ auto: false });
+      if (!res.ok) {
+        log.warn("coms_machines_import_rex_failed", { error: res.error });
+        pendingNotice = { message: sanitizePeerText(res.error, 240), level: "error" };
+        continue;
+      }
+      if (res.imported.length > 0) {
+        reselectId = res.imported[0]?.alias;
+        const count = res.imported.length;
+        pendingNotice = {
+          message: `Imported ${count} remote Rex machine${count === 1 ? "" : "s"} (disabled) — press 'e' to enable`,
+          level: "info",
+        };
+      } else if (res.skipped.length > 0) {
+        pendingNotice = {
+          message: `No new remote Rex machines to import (${res.skipped.length} already configured).`,
+          level: "info",
+        };
+      } else {
+        pendingNotice = { message: "No remote Rex machines discovered.", level: "info" };
+      }
+      continue;
+    }
+
     if (pending.kind === "add") {
       const input = await promptAddMachine(ctx);
       if (!input) continue;
       const res = await deps.addMachine(input);
       if (!res.ok) {
         log.warn("coms_machines_add_failed", { alias: input.alias, error: res.error });
-        pendingNotice = { message: sanitizePeerText(res.error, 180), level: "error" };
+        pendingNotice = { message: sanitizePeerText(res.error, 300), level: "error" };
         continue;
       }
       reselectId = res.machine.alias;

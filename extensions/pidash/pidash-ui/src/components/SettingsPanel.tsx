@@ -609,7 +609,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd, onOpenRemoteMac
                       <div className="font-mono text-foreground break-words">{remoteSummary.text}</div>
                       <div className="flex items-center justify-between flex-wrap gap-1.5 text-[10px] text-muted-foreground">
                         <span>
-                          Manage &amp; edit via{" "}
+                          Manage, import from Rex &amp; edit via{" "}
                           {onOpenRemoteMachines ? (
                             <button
                               type="button"
