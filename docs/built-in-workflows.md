@@ -2,7 +2,7 @@
 
 Built-in workflow commands cover implementation, review, release, memory, glossary, and diagnostic bug-reporting tasks. Text after the command name is passed to the command as its raw arguments.
 
-> **Note:** Commands that invoke `myk-pi-tools` require `uv` and `myk-pi-tools` on PATH. See [myk_pi_tools CLI Reference](cli-reference.html) for the underlying CLI commands.
+> **Note:** Commands that invoke `myk-pi-tools` require `uv` (`uvx`) on `PATH` and run `uvx myk-pi-tools@latest` on demand. See [myk_pi_tools CLI Reference](cli-reference.html) for the underlying CLI commands.
 
 ## Implementation Commands
 
@@ -78,7 +78,7 @@ Reviews a GitHub pull request, presents findings, posts selected inline comments
 | :--- | :--- | :--- | :--- |
 | `[PR number or URL]` | string | current branch PR | Pull request number, full GitHub PR URL, or empty to auto-detect from the current branch. |
 
-**Prerequisites:** `uv`, `myk-pi-tools`, and `gh`.
+**Prerequisites:** `uv` (`uvx`) and `gh`.
 
 **Return value / effect:** Clones the PR, runs review passes for quality, guidelines, security, docs, and spec, then posts selected findings and stores them for later review-cycle tracking. After the findings table, one question decides the mode: `Post all`, `Skip all`, or `Decide one by one` (a decision per finding — roughly one turn per finding, plus one more when you skip with a reason or stop early).
 
@@ -113,7 +113,7 @@ Fetches the user’s pending GitHub review comments, refines them, and optionall
 | `<PR URL>` | string | (required) | Full GitHub pull request URL containing the pending review. |
 | `[instructions]` | string | empty | Optional refinement guidance included in the command arguments. |
 
-**Prerequisites:** `uv`, `myk-pi-tools`, and an existing pending review on the target PR.
+**Prerequisites:** `uv` (`uvx`) and an existing pending review on the target PR.
 
 **Return value / effect:** Fetches pending comments, generates refined versions, lets the user accept or edit them, updates the review JSON, and optionally submits the review.
 
@@ -138,7 +138,7 @@ Creates a GitHub release from commit history and optionally updates version file
 | `--target <branch>` | string | current or auto-detected target | Target branch to validate and release from. |
 | `--tag-match <pattern>` | string | none | Tag glob used during release info lookup. |
 
-**Prerequisites:** `myk-pi-tools`, a clean working tree, the correct target branch, and a synced remote.
+**Prerequisites:** `uv` (`uvx`), a clean working tree, the correct target branch, and a synced remote.
 
 **Return value / effect:** Validates release state, inspects version files, builds a PR-grouped changelog, optionally bumps versions, and creates the GitHub release.
 
@@ -153,7 +153,7 @@ Creates a GitHub release from commit history and optionally updates version file
 #### Release lifecycle hooks
 
 `/release` detects two optional repo-local hooks, `.pi/prompts/pre-release.md` and
-`.pi/prompts/post-release.md`. `myk-pi-tools release info` detects them deterministically
+`.pi/prompts/post-release.md`. `uvx myk-pi-tools@latest release info` detects them deterministically
 as canonical regular files inside the repository root — this works under
 `outside_cwd_access="deny"` for both tracked and gitignored files, and rejects escaping,
 dangling, or looping symlinks and non-regular files.
@@ -174,7 +174,7 @@ dangling, or looping symlinks and non-regular files.
   running the hook, so a hook failure never hides them. If it fails or is rejected at that
   point, `/release` does not retry or roll back the published release(s).
 - Present hooks are read and executed directly via
-  `myk-pi-tools release read-hook <pre|post>` (using `O_NOFOLLOW` from the git root — safe
+  `uvx myk-pi-tools@latest release read-hook <pre|post>` (using `O_NOFOLLOW` from the git root — safe
   from nested subdirectories and across branch syncs) without an extra confirmation
   prompt. `read-hook` also keeps `--metadata-only` and `--expected-sha256 <sha256>` as
   optional flags.
@@ -255,13 +255,13 @@ Scans code identifiers and drafts or updates a root `CONTEXT.md` glossary.
 
 ### `/query-db`
 
-Runs review analytics queries through `myk-pi-tools db`.
+Runs review analytics queries through `uvx myk-pi-tools@latest db`.
 
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `<query>` | string | (required for useful output) | Database subcommand and flags after `db`. |
 
-**Prerequisites:** `uv` and `myk-pi-tools`.
+**Prerequisites:** `uv` (`uvx`).
 
 | Example query | Effect |
 | :--- | :--- |

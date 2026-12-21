@@ -76,10 +76,8 @@ def test_phase_1_requires_hooks_payload_with_status_fields() -> None:
 def test_phase_1_stops_when_hooks_payload_missing_or_malformed() -> None:
     """Contract: a missing or malformed hooks payload (stale build) stops /release immediately."""
     section = _phase_1_section(_prompt())
-    assert (
-        "If `hooks` is missing or malformed (a stale local `myk-pi-tools` build), STOP `/release` immediately"
-    ) in section
-    assert "tell the user to reinstall/sync the local `myk-pi-tools` build" in section
+    assert ("If `hooks` is missing or malformed (a stale `myk-pi-tools` build), STOP `/release` immediately") in section
+    assert "tell the user to refresh `myk-pi-tools` via `uvx --refresh myk-pi-tools@latest --version`" in section
 
 
 # --- Phase 1: --dry-run hook preview (reported before any validation stop) ---
@@ -100,7 +98,7 @@ def test_phase_1_dry_run_preview_never_executes_hooks() -> None:
 def test_phase_1_dry_run_preview_never_calls_read_hook() -> None:
     """Contract: the --dry-run preview never calls release read-hook."""
     section = _phase_1_section(_prompt())
-    assert "NEVER call `myk-pi-tools release read-hook`" in section
+    assert "NEVER call `uvx myk-pi-tools@latest release read-hook`" in section
 
 
 def test_phase_1_dry_run_preview_reports_both_hook_statuses() -> None:
@@ -137,9 +135,9 @@ def test_pre_release_hook_section_requires_all_passed_true() -> None:
 
 
 def test_hook_statuses_come_from_release_info_json() -> None:
-    """Contract: hook detection is consumed from `myk-pi-tools release info` output."""
+    """Contract: hook detection is consumed from `uvx myk-pi-tools@latest release info` output."""
     section = _pre_release_section(_prompt())
-    assert "myk-pi-tools release info" in section
+    assert "uvx myk-pi-tools@latest release info" in section
     assert "`{ path, status, resolved_path, reason }`" in section
     for hook in ("hooks.pre_release", "hooks.post_release"):
         assert hook in section
@@ -163,7 +161,7 @@ def test_pre_release_hook_dry_run_skips_executing_both_hooks() -> None:
 def test_pre_release_hook_dry_run_never_calls_read_hook() -> None:
     """Contract: --dry-run never calls release read-hook."""
     section = _pre_release_section(_prompt())
-    assert "never call `myk-pi-tools release read-hook`" in section
+    assert "never call `uvx myk-pi-tools@latest release read-hook`" in section
 
 
 # --- Pre-Release Hook: rejected hooks ---
@@ -206,7 +204,7 @@ def test_present_pre_release_hook_gates_on_present_status() -> None:
 def test_pre_release_hook_runs_read_hook_pre_directly_without_ask_user() -> None:
     """Contract: a present pre-release hook runs read-hook pre directly with no ask_user approval."""
     section = _pre_release_section(_prompt())
-    assert "run `myk-pi-tools release read-hook pre` directly without asking for confirmation" in section
+    assert "run `uvx myk-pi-tools@latest release read-hook pre` directly without asking for confirmation" in section
     assert "ask_user" not in section
     assert "--expected-sha256" not in section
     assert "--metadata-only" not in section
@@ -301,7 +299,7 @@ def test_post_release_hook_displays_summary_before_running_hook(flow: str) -> No
 def test_post_release_hook_calls_read_hook_post_directly_without_ask_user(flow: str) -> None:
     """Contract: both flows read and run the post hook directly with no ask_user confirmation."""
     source = _post_hook_contract(_prompt(), flow)
-    assert "Run `myk-pi-tools release read-hook post` directly (no confirmation prompt)" in source
+    assert "Run `uvx myk-pi-tools@latest release read-hook post` directly (no confirmation prompt)" in source
     assert "ask_user" not in source
     assert "--metadata-only" not in source
     assert "--expected-sha256" not in source
@@ -341,3 +339,12 @@ def test_post_hook_receives_release_context(flow: str) -> None:
     source = _post_hook_contract(_prompt(), flow)
     assert 'On `status == "present"`: follow the returned instructions directly with: created release tag' in source
     assert "`target_branch`, and `--draft` / `--prerelease` flags" in source
+
+
+def test_release_prompt_uses_uvx_myk_pi_tools_latest_without_bare_invocations() -> None:
+    """Contract: prompts/release.md invokes uvx myk-pi-tools@latest and never bare myk-pi-tools CLI commands."""
+    flat = _flatten(_prompt())
+    assert "uvx myk-pi-tools@latest --version" in flat
+    assert "uvx myk-pi-tools@latest release info" in flat
+    assert "myk-pi-tools release" not in flat
+    assert "myk-pi-tools --version" not in flat

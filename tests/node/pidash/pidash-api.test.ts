@@ -100,7 +100,12 @@ function makeBaseDeps(rootDir: string, overrides: Partial<PidashApiDeps> = {}): 
     sidecarPort: 19999,
     now: () => 1_750_000_000_000,
     probeLocalHttp: async () => null,
-    execVersionCmd: async (cmd) => (cmd === "pi" ? "1.7.0" : cmd === "myk-pi-tools" ? "6.2.0" : null),
+    execVersionCmd: async (cmd, args) =>
+      cmd === "pi"
+        ? "1.7.0"
+        : cmd === "uvx" && args[0] === "myk-pi-tools@latest" && args[1] === "--version"
+          ? "6.2.0"
+          : null,
     ...overrides,
   };
 }
@@ -909,6 +914,7 @@ describe("pidash loopback /api/* surface", () => {
     const ver = (await invokeRouter(router, { urlPath: "/api/version" })).response.json();
     assert.equal(ver.minPiVersion, MIN_PI_VERSION);
     assert.equal(ver.piOrchestratorConfig, "9.9.9");
+    assert.equal(ver.mykPiTools, "6.2.0");
 
     const status = (await invokeRouter(router, { urlPath: `/api/status?cwd=${encodeURIComponent(repoDir)}&project=*` })).response.json();
     for (const k of ["sessions", "peers", "worktrees", "tasks", "agents", "crons", "settings", "memory", "review", "trail", "skills", "daemons", "security", "version"]) {

@@ -26,7 +26,6 @@ import math
 import os
 import random
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -1393,22 +1392,19 @@ def unresolved_threads(pr_url: str) -> int | None:
 
 
 def qodo_review(pr_url: str, *, qodo_dir: Path | None = None) -> dict[str, Any]:
-    """Qodo's own verdict, from ``myk-pi-tools reviews fetch``."""
+    """Qodo's own verdict, from ``uvx myk-pi-tools@latest reviews fetch``."""
     workdir = qodo_dir if qodo_dir is not None else Path(tempfile.gettempdir()) / "statuspage-qodo"
     workdir.mkdir(parents=True, exist_ok=True)
-    if shutil.which("myk-pi-tools"):
-        cmd = ["myk-pi-tools", "reviews", "fetch", "--include-resolved", "--output-dir", str(workdir), pr_url]
-    else:
-        cmd = [
-            "uvx",
-            "myk-pi-tools@latest",
-            "reviews",
-            "fetch",
-            "--include-resolved",
-            "--output-dir",
-            str(workdir),
-            pr_url,
-        ]
+    cmd = [
+        "uvx",
+        "myk-pi-tools@latest",
+        "reviews",
+        "fetch",
+        "--include-resolved",
+        "--output-dir",
+        str(workdir),
+        pr_url,
+    ]
     code, out, err = run(cmd, timeout=300)
     if code != 0:
         tail = (err or out).strip().splitlines()

@@ -131,6 +131,7 @@ function finding(
 describe("isReviewsAddressCommand", () => {
   it("matches direct and uv-wrapped invocations", () => {
     assert.equal(isReviewsAddressCommand("myk-pi-tools reviews address --json x --replies y --set addressed"), true);
+    assert.equal(isReviewsAddressCommand("uvx myk-pi-tools@latest reviews address --json x --replies y --set addressed"), true);
     assert.equal(isReviewsAddressCommand("uv run myk-pi-tools reviews address --json x"), true);
     assert.equal(isReviewsAddressCommand("uv run --group dev myk-pi-tools reviews address --set addressed"), true);
     assert.equal(isReviewsAddressCommand("cd /tmp && uv run --group dev myk-pi-tools reviews address --json x"), true);
@@ -157,6 +158,7 @@ describe("isReviewsAddressCommand", () => {
 describe("isReviewsStoreSessionCommand", () => {
   it("matches direct and uv-wrapped invocations", () => {
     assert.equal(isReviewsStoreSessionCommand("myk-pi-tools reviews store-session .pi/tmp/qodo-943-abc.json"), true);
+    assert.equal(isReviewsStoreSessionCommand("uvx myk-pi-tools@latest reviews store-session .pi/tmp/qodo-943-abc.json"), true);
     assert.equal(isReviewsStoreSessionCommand("uv run myk-pi-tools reviews store-session x.json"), true);
     assert.equal(isReviewsStoreSessionCommand("cd /repo && uv run myk-pi-tools reviews store-session x.json"), true);
   });
@@ -302,6 +304,10 @@ describe("prNumberFromCommand", () => {
     );
     const pr = prNumberFromCommand("myk-pi-tools reviews address --json .pi/tmp/pr-42-reviews.json --set addressed", cwd);
     assert.equal(pr, 42);
+    assert.equal(
+      prNumberFromCommand("uvx myk-pi-tools@latest reviews address --json .pi/tmp/pr-42-reviews.json --set addressed", cwd),
+      42,
+    );
   });
   it("reads the PR number from a store-session positional JSON via pr_url", () => {
     const cwd = makeTempDir("review-learning-pr-");
@@ -312,6 +318,10 @@ describe("prNumberFromCommand", () => {
     );
     const pr = prNumberFromCommand("uv run myk-pi-tools reviews store-session .pi/tmp/qodo-943-abc1234.json", cwd);
     assert.equal(pr, 943);
+    assert.equal(
+      prNumberFromCommand("uvx myk-pi-tools@latest reviews store-session .pi/tmp/qodo-943-abc1234.json", cwd),
+      943,
+    );
   });
   it("store-session with an unreadable or pr_url-less JSON yields null", () => {
     const cwd = makeTempDir("review-learning-pr-");

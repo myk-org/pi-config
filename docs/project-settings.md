@@ -76,8 +76,8 @@ apart. When adding a key, edit `settings-keys.json` first — never hardcode def
 ## CLI
 
 ```bash
-uv run myk-pi-tools settings get                   # all keys as JSON
-uv run myk-pi-tools settings get dco use_worktrees # specific keys
+uvx myk-pi-tools@latest settings get                   # all keys as JSON
+uvx myk-pi-tools@latest settings get dco use_worktrees # specific keys
 ```
 
 ## Agent Prompt Injection

@@ -351,6 +351,43 @@ describe("registerSessionValidation minimum Pi version enforcement", () => {
     });
     assert.equal(notices.length, 0);
   });
+
+  it("does not notify about a missing myk-pi-tools binary when absent from PATH", async () => {
+    const binDir = makeTempDir("session-tools-bin-");
+    const homeDir = makeTempDir("session-tools-home-");
+    const cwd = makeTempDir("session-tools-cwd-");
+    for (const bin of ["uv", "gh"]) {
+      fs.writeFileSync(path.join(binDir, bin), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    }
+    const skillDir = path.join(homeDir, ".agents", "skills", "agent-browser");
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(path.join(skillDir, "SKILL.md"), "# stub\n", "utf-8");
+
+    const prevPath = process.env.PATH;
+    const prevHome = process.env.HOME;
+    process.env.PATH = binDir;
+    process.env.HOME = homeDir;
+    cleanupFns.push(() => {
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      fs.rmSync(binDir, { recursive: true, force: true });
+      fs.rmSync(homeDir, { recursive: true, force: true });
+      fs.rmSync(cwd, { recursive: true, force: true });
+    });
+
+    const handler = setupValidation(() => ({ ok: true, installed: MIN_PI_VERSION, required: MIN_PI_VERSION }));
+    const notices: Array<{ message: string; type: string }> = [];
+    await handler({}, {
+      hasUI: true,
+      cwd,
+      ui: { notify: (message: string, type: string) => notices.push({ message, type }) },
+    });
+
+    assert.equal(notices.length, 0);
+    assert.equal(notices.some((n) => n.message.includes("myk-pi-tools")), false);
+  });
 });
 
 describe("load-time minimum Pi version guard across all standalone extensions", () => {

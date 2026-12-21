@@ -49,7 +49,6 @@ from questionary import Choice
 
 try:
     from install_sources import (
-        MYK_PI_TOOLS_INSTALL_CMD,
         PI_CONFIG_NPM,
         PI_VERTEX_NPM,
         QODO_BIN_DIR_REL,
@@ -73,7 +72,6 @@ except ModuleNotFoundError:
     _PI_VERTEX_GIT = "git:github.com/myk-org/pi-config/packages/pi-vertex-claude"
     PI_VERTEX_NPM = "npm:@myk-org/pi-vertex-claude"
     PI_CONFIG_NPM = "npm:pi-orchestrator-config"
-    MYK_PI_TOOLS_INSTALL_CMD = "uv tool install --python 3.14 --upgrade myk-pi-tools"
     QODO_INSTALLER_URL = (
         "https://get.qodo.ai/installers/bd546a0fc51ac4bb32486c9f766870ba0dedef27bf0472bb1e15ffdede52acf8/install.sh"
     )
@@ -1275,13 +1273,6 @@ def build_steps(prereqs: dict[str, bool]) -> list[Step]:
                 installed=pi_web,
                 disabled=pi_dis,
                 install_cmd="pi install npm:pi-web-access",
-            ),
-            Tool(
-                "myk-pi-tools",
-                "CLI utilities for pi-config (reviews, releases, memory)",
-                installed=bool(shutil.which("myk-pi-tools")),
-                disabled="requires uv" if not has["uv"] else pi_dis,
-                install_cmd=MYK_PI_TOOLS_INSTALL_CMD,
             ),
         ],
     )

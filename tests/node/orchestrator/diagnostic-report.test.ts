@@ -728,7 +728,9 @@ describe("collectDiagnosticReport", () => {
 
     const execStub = (cmd: string, args: string[]) => {
       if (cmd === "pi") return "1.7.0\n";
-      if (cmd === "myk-pi-tools") return "myk-pi-tools, version 6.0.1\n";
+      if (cmd === "uvx" && args[0] === "myk-pi-tools@latest" && args[1] === "--version") {
+        return "myk-pi-tools, version 6.0.1\n";
+      }
       if (cmd === "git" && args[0] === "rev-parse" && args[1] === "--abbrev-ref") return "feat/test\n";
       if (cmd === "git" && args[0] === "rev-parse" && args[1] === "--short") return "abc1234\n";
       if (cmd === "git" && args[0] === "status") return " M README.md\n";

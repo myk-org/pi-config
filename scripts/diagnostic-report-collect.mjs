@@ -696,7 +696,7 @@ export function collectDiagnosticReport(options = {}) {
   const redact = (s) => (typeof s === "string" ? redactDiagnosticText(s, { env, homeDir, _envSecrets: envSecrets }) : s);
 
   const piVersion = redact(runSoft(execFn, "pi", ["--version"], cwd));
-  const mykPiToolsVersion = redact(runSoft(execFn, "myk-pi-tools", ["--version"], cwd));
+  const mykPiToolsVersion = redact(runSoft(execFn, "uvx", ["myk-pi-tools@latest", "--version"], cwd));
   const piOrchestratorConfigVersion = options.packageVersion ?? readPackageVersion();
 
   const branch = redact(runSoft(execFn, "git", ["rev-parse", "--abbrev-ref", "HEAD"], cwd));

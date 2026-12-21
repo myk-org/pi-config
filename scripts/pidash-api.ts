@@ -166,7 +166,7 @@ const SKILL_MAINTENANCE_MARKER_RE = /^\s*skill-maintenance\s*:\s*auto(?:\s+#.*|\
 const TRAIL_STALE_SKEW_MS = 5_000;
 const HEALTH_PROBE_TIMEOUT_MS = 300;
 const VERSION_CACHE_TTL_MS = 60_000;
-const VERSION_CMD_TIMEOUT_MS = 1_500;
+const VERSION_CMD_TIMEOUT_MS = 5_000;
 const DEFAULT_SIDECAR_PORT = 9100;
 const MEMORY_SCORING_STORE_KEY = "memory-scoring";
 const MEMORY_LINT_STORE_KEY = "memory-lint";
@@ -3060,7 +3060,7 @@ export function createVersionCollector(deps: PidashApiDeps) {
     } else {
       const [cliPi, cliTools] = await Promise.all([
         pi ? Promise.resolve(pi) : execCmd("pi", ["--version"], VERSION_CMD_TIMEOUT_MS),
-        execCmd("myk-pi-tools", ["--version"], VERSION_CMD_TIMEOUT_MS),
+        execCmd("uvx", ["myk-pi-tools@latest", "--version"], VERSION_CMD_TIMEOUT_MS),
       ]);
       pi = cliPi;
       mykPiTools = cliTools;
