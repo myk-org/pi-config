@@ -67,7 +67,6 @@ import {
   type SyncRemoteRexResult,
 } from "../../extensions/shared/remote-machines.ts";
 import {
-  REX_DEFAULT_BIN,
   buildRexAttachPlan,
   executeRexAttach,
   probeLocalRex,
@@ -151,8 +150,7 @@ export interface MachinesHandlerOptions {
   /**
    * Control automatic local Rex host registry sync. Defaults to `true` in production and
    * fails closed (disabled) under `PI_TEST_ISOLATED=1` unless explicitly set to `true`
-   * alongside an injected mock (`syncRexHostFn`/`removeRexHostFn`, `rexDeps.runRex`, or a
-   * non-default `rexDeps.rexBin`).
+   * alongside an injected mock (`syncRexHostFn`/`removeRexHostFn` or `rexDeps.runRex`).
    */
   rexHostRegistrySync?: boolean;
   /** Optional override for local Rex host registry sync (tests). */
@@ -379,11 +377,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     opts.provisionMachineFn ??
     ((machine: RemoteMachineRecord, hubWsUrl: string, hubToken: string) =>
       provisionRemoteHubConfigViaRex(machine, hubWsUrl, hubToken, rexDeps));
-  const hasInjectedRexRunner =
-    typeof opts.rexDeps?.runRex === "function" ||
-    (typeof opts.rexDeps?.rexBin === "string" &&
-      opts.rexDeps.rexBin.trim().length > 0 &&
-      opts.rexDeps.rexBin.trim() !== REX_DEFAULT_BIN);
+  const hasInjectedRexRunner = typeof opts.rexDeps?.runRex === "function";
   const syncRexHostBestEffort = async (
     machine: RemoteMachineRecord,
     hostId?: string | null,
