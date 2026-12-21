@@ -153,6 +153,101 @@ export function resolvePiWsClientUrl(opts: { piWsUrl?: string; piWsLockfilePath?
   return `ws://${formatHostForUrl(host)}:${DEFAULT_PI_WS_PORT}/ws/client`;
 }
 
+export interface RexPeerLogsCacheEntry {
+  scrollbackTail: string | null;
+  exitStatus: { running: boolean; lastExit: number | null; pid: number | null } | null;
+}
+
+export interface CreateRexPeerLogsRefresherDeps {
+  isConnected: () => boolean;
+  getSupervisionRecords: () => ReadonlyArray<{
+    remote?: boolean;
+    machine?: string | null;
+    rexBlockId?: string | null;
+    stoppedAt?: string | null;
+  }>;
+  fetchPeerLogs: (
+    alias: string,
+    blockId: string,
+  ) => Promise<{
+    capture?: { ok?: boolean; text?: string };
+    process?: { ok?: boolean; running?: boolean; lastExit?: number | null; pid?: number | null };
+  } | null>;
+  cache: Record<string, RexPeerLogsCacheEntry>;
+  onError?: (err: unknown, context: { machine?: string; blockId?: string }) => void;
+}
+
+export function createRexPeerLogsRefresher(deps: CreateRexPeerLogsRefresherDeps): () => Promise<void> {
+  let inFlight = false;
+  let pending = false;
+
+  return async function refreshRexPeerLogs(): Promise<void> {
+    if (!deps.isConnected()) return;
+    if (inFlight) {
+      pending = true;
+      return;
+    }
+    inFlight = true;
+    try {
+      do {
+        pending = false;
+        const records = deps.getSupervisionRecords().slice();
+        for (const rec of records) {
+          if (!deps.isConnected()) break;
+          if (rec.remote !== true || !rec.machine || !rec.rexBlockId || rec.stoppedAt) {
+            continue;
+          }
+          let logRes: Awaited<ReturnType<CreateRexPeerLogsRefresherDeps["fetchPeerLogs"]>> = null;
+          try {
+            logRes = await deps.fetchPeerLogs(rec.machine, rec.rexBlockId);
+          } catch (err) {
+            deps.onError?.(err, { machine: rec.machine, blockId: rec.rexBlockId });
+            continue;
+          }
+          if (!deps.isConnected()) break;
+          if (!logRes) continue;
+          const stillActive = deps
+            .getSupervisionRecords()
+            .some(
+              (r) =>
+                r.remote === true &&
+                r.machine === rec.machine &&
+                r.rexBlockId === rec.rexBlockId &&
+                !r.stoppedAt,
+            );
+          if (!stillActive) continue;
+          const cacheKey = `${rec.machine}::${rec.rexBlockId}`;
+          deps.cache[cacheKey] = {
+            scrollbackTail: logRes.capture?.ok ? String(logRes.capture.text ?? "") : null,
+            exitStatus: logRes.process?.ok
+              ? {
+                  running: Boolean(logRes.process.running),
+                  lastExit: typeof logRes.process.lastExit === "number" ? logRes.process.lastExit : null,
+                  pid: typeof logRes.process.pid === "number" ? logRes.process.pid : null,
+                }
+              : null,
+          };
+        }
+        if (deps.isConnected()) {
+          const currentActiveKeys = new Set<string>();
+          for (const r of deps.getSupervisionRecords()) {
+            if (r.remote === true && r.machine && r.rexBlockId && !r.stoppedAt) {
+              currentActiveKeys.add(`${r.machine}::${r.rexBlockId}`);
+            }
+          }
+          for (const existingKey of Object.keys(deps.cache)) {
+            if (!currentActiveKeys.has(existingKey)) {
+              delete deps.cache[existingKey];
+            }
+          }
+        }
+      } while (pending && deps.isConnected());
+    } finally {
+      inFlight = false;
+    }
+  };
+}
+
 export async function startPidashServer(opts: StartPidashServerOptions = {}): Promise<PidashServerHandle> {
   const requestedPort =
     opts.port !== undefined
@@ -442,14 +537,26 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     local?: { ok: boolean; version: string | null };
     machines: Record<string, RemoteMachineRexStatus>;
   } = { machines: {} };
-  const rexPeerLogsCache: Record<
-    string,
-    {
-      scrollbackTail: string | null;
-      exitStatus: { running: boolean; lastExit: number | null; pid: number | null } | null;
-    }
-  > = {};
+  const rexPeerLogsCache: Record<string, RexPeerLogsCacheEntry> = {};
   let rexRefreshInFlight = false;
+
+  const refreshRexPeerLogsFromHub = createRexPeerLogsRefresher({
+    isConnected: () => hubClient.isConnected(),
+    getSupervisionRecords: () => comsSupervisionRecords,
+    fetchPeerLogs: (alias, blockId) =>
+      hubClient.rpc<{
+        capture?: { ok?: boolean; text?: string };
+        process?: { ok?: boolean; running?: boolean; lastExit?: number | null; pid?: number | null };
+      }>("machines", "peer_logs", { alias, blockId, tailLines: 50 }, { timeoutMs: 10_000 }),
+    cache: rexPeerLogsCache,
+    onError: (err, ctx) => {
+      serverLog.debug("rex_peer_logs_refresh_failed", {
+        machine: ctx.machine ?? null,
+        blockId: ctx.blockId ?? null,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    },
+  });
 
   async function refreshRexStateFromHub(): Promise<void> {
     if (rexRefreshInFlight || !hubClient.isConnected()) return;
@@ -475,35 +582,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
           rexStatusCache.machines[m.alias] = st.machine;
         }
       }
-      // Refresh live Rex peer scrollback tail & exit status for active Rex-supervised peers
-      try {
-        const records = comsSupervisionRecords;
-        for (const rec of records) {
-          if (rec.remote !== true || !rec.machine || !rec.rexBlockId || rec.stoppedAt) {
-            continue;
-          }
-          const logRes = await hubClient
-            .rpc<{
-              capture?: { ok?: boolean; text?: string };
-              process?: { ok?: boolean; running?: boolean; lastExit?: number | null; pid?: number | null };
-            }>("machines", "peer_logs", { alias: rec.machine, blockId: rec.rexBlockId, tailLines: 50 }, { timeoutMs: 10_000 })
-            .catch(() => null);
-          if (logRes) {
-            rexPeerLogsCache[`${rec.machine}::${rec.rexBlockId}`] = {
-              scrollbackTail: logRes.capture?.ok ? String(logRes.capture.text ?? "") : null,
-              exitStatus: logRes.process?.ok
-                ? {
-                    running: Boolean(logRes.process.running),
-                    lastExit: typeof logRes.process.lastExit === "number" ? logRes.process.lastExit : null,
-                    pid: typeof logRes.process.pid === "number" ? logRes.process.pid : null,
-                  }
-                : null,
-            };
-          }
-        }
-      } catch {
-        /* best-effort */
-      }
+      await refreshRexPeerLogsFromHub();
     } finally {
       rexRefreshInFlight = false;
     }
@@ -1101,6 +1180,12 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
       if (comsEventVersion === startComsEventVersion) {
         if (Array.isArray(peerSnap?.supervisionRecords)) {
           comsSupervisionRecords = peerSnap.supervisionRecords;
+          if (
+            Object.keys(rexPeerLogsCache).length > 0 ||
+            comsSupervisionRecords.some((r) => r.remote === true && Boolean(r.machine) && Boolean(r.rexBlockId) && !r.stoppedAt)
+          ) {
+            void refreshRexPeerLogsFromHub();
+          }
         }
         if (Array.isArray(peerSnap?.spawnSlots)) {
           comsSpawnSlots = peerSnap.spawnSlots;
@@ -1308,6 +1393,13 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
           );
           next.push(rec);
           comsSupervisionRecords = next;
+          if (rec.remote === true && rec.machine && rec.rexBlockId) {
+            if (rec.stoppedAt) {
+              delete rexPeerLogsCache[`${rec.machine}::${rec.rexBlockId}`];
+            } else {
+              void refreshRexPeerLogsFromHub();
+            }
+          }
         }
         if (hubClient.isConnected() && hubHasComs) {
           void hydrateComsPeers(hydrateGeneration);
@@ -1561,6 +1653,9 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     comsSupervisionRecords = [];
     comsSpawnSlots = [];
     comsSpawnWaiters = [];
+    for (const k of Object.keys(rexPeerLogsCache)) {
+      delete rexPeerLogsCache[k];
+    }
     hydrateGeneration++;
     clearHydrateRetry();
     activeComsFetchTouched = null;

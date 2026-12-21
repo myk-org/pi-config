@@ -44,15 +44,18 @@ import {
 import {
   buildRemoteGitCloneScript,
   buildRemotePodmanLaunchScript,
+  inspectRemotePeerViaRex,
   killRemoteSupervisedPeer,
   resolveRemoteAttachCommand,
   sanitizeBundledPiConfigSettings,
   spawnRemoteSupervisedPeer,
 } from "../../../extensions/coms/coms-peers.ts";
+import { inspectRexPeersForMachine } from "../../../extensions/coms/coms-wrapper.ts";
 import { formatComsMachinesPlainText } from "../../../extensions/coms/coms-machines-ui.ts";
 import { createSessionsHandler } from "../../../scripts/ws-hub/sessions-handler.ts";
 import { createMachinesHandler } from "../../../scripts/ws-hub/machines-handler.ts";
 import { collectMachines } from "../../../scripts/pidash-api.ts";
+import { createRexPeerLogsRefresher, type RexPeerLogsCacheEntry } from "../../../scripts/pidash-server.ts";
 import { checkArchitecture } from "../../../scripts/check-architecture.mjs";
 
 const tempDirs: string[] = [];
@@ -699,8 +702,8 @@ describe("PiDash /api/machines schema", () => {
     assert.match(snap.machines[0]?.rexCommand ?? "", /^rex -S ssh:\/\/dev@10\.0\.0\.42 /);
   });
 
-  it("exposes rexStatus, scrollbackTail, exitStatus to loopback callers while hiding them from remote callers", () => {
-    const { repoDir } = setupIsolatedSettings("pi-rex-api-logs-");
+  function setupRexApiSnapshotFixture(prefix: string) {
+    const { repoDir } = setupIsolatedSettings(prefix);
     const m = makeMachine();
     assert.equal(updateSetting(repoDir, "global", "remote_machines_enabled", true).ok, true);
     assert.equal(updateSetting(repoDir, "global", "remote_machines", [m]).ok, true);
@@ -762,19 +765,272 @@ describe("PiDash /api/machines schema", () => {
         },
       }),
     };
+    return { repoDir, deps };
+  }
 
+  it("exposes rexStatus, scrollbackTail, exitStatus to loopback callers", () => {
+    const { repoDir, deps } = setupRexApiSnapshotFixture("pi-rex-api-local-");
     const localSnap = collectMachines(deps, repoDir, { remoteCaller: false });
     assert.equal(localSnap.localRex?.ok, true);
     assert.equal(localSnap.machines[0]?.rexStatus?.ok, true);
     assert.equal(localSnap.machines[0]?.livePeers[0]?.scrollbackTail, "peer ready\n");
     assert.equal(localSnap.machines[0]?.livePeers[0]?.exitStatus?.running, true);
+  });
 
+  it("redacts localRex, rexStatus, rexBlockId, scrollbackTail, exitStatus for remote callers", () => {
+    const { repoDir, deps } = setupRexApiSnapshotFixture("pi-rex-api-remote-");
     const remoteSnap = collectMachines(deps, repoDir, { remoteCaller: true });
     assert.equal("localRex" in remoteSnap, false);
     assert.equal(remoteSnap.machines[0]?.rexStatus, undefined);
     assert.equal(remoteSnap.machines[0]?.livePeers[0]?.rexBlockId, null);
     assert.equal(remoteSnap.machines[0]?.livePeers[0]?.scrollbackTail, undefined);
     assert.equal(remoteSnap.machines[0]?.livePeers[0]?.exitStatus, undefined);
+  });
+});
+
+describe("inspectRexPeersForMachine", () => {
+  it("inspects up to 6 active peers via hub machines.peer_logs RPC", async () => {
+    const m = makeMachine({ alias: "gpu-box" });
+    const rpcCalls: Array<{ domain: string; action: string; params: Record<string, unknown> }> = [];
+    const records = [
+      { cname: "stopped", project: "p", remote: true, machine: "gpu-box", rexBlockId: "blk-stop", stoppedAt: "2026-01-01T00:00:00Z" },
+      { cname: "other-host", project: "p", remote: true, machine: "other", rexBlockId: "blk-other" },
+      { cname: "no-block", project: "p", remote: true, machine: "gpu-box", rexBlockId: "   " },
+      ...Array.from({ length: 8 }, (_, idx) => ({
+        cname: `peer-${idx + 1}`,
+        project: idx === 0 ? "" : "demo",
+        remote: true,
+        machine: "gpu-box",
+        rexBlockId: `blk-${idx + 1}`,
+      })),
+    ];
+
+    const inspected = await inspectRexPeersForMachine({
+      alias: "gpu-box",
+      records,
+      findMachine: () => m,
+      hubRpc: async <T>(domain: string, action: string, params: Record<string, unknown>) => {
+        rpcCalls.push({ domain, action, params });
+        return {
+          ok: true,
+          capture: { ok: true, text: `out:${String(params.blockId)}` },
+          process: { ok: true, running: true, lastExit: 0 },
+        } as T;
+      },
+      inspectDirect: async () => {
+        throw new Error("should not fall back when hub RPC succeeds");
+      },
+    });
+
+    assert.equal(inspected.length, 6);
+    assert.equal(rpcCalls.length, 6);
+    assert.equal(rpcCalls[0]?.domain, "machines");
+    assert.equal(rpcCalls[0]?.action, "peer_logs");
+    assert.equal(inspected[0]?.name, "peer-1");
+    assert.equal(inspected[0]?.project, "default");
+    assert.equal(inspected[0]?.running, true);
+    assert.equal(inspected[0]?.lastExit, 0);
+    assert.equal(inspected[0]?.scrollbackTail, "out:blk-1");
+    assert.equal(inspected[0]?.error, null);
+  });
+
+  it("falls back to direct Rex inspection with warning when hub RPC fails", async () => {
+    const m = makeMachine({ alias: "gpu-box" });
+    const warnings: Array<{ event: string; data?: Record<string, unknown> }> = [];
+    const directCalls: string[] = [];
+
+    const inspected = await inspectRexPeersForMachine({
+      alias: "gpu-box",
+      records: [{ cname: "w1", project: "demo", remote: true, machine: "gpu-box", rexBlockId: "blk-fallback" }],
+      findMachine: (alias) => (alias === "gpu-box" ? m : undefined),
+      hubRpc: async () => {
+        throw new Error("hub disconnected");
+      },
+      inspectDirect: async (_machine, blockId) => {
+        directCalls.push(blockId);
+        return {
+          capture: { ok: true, text: "direct-tail\n", lines: ["direct-tail"], command: "rex capture" },
+          process: { ok: true, running: false, lastExit: 137, pid: null, raw: {}, command: "rex block call process" },
+        };
+      },
+      logger: {
+        warn: (event, data) => {
+          warnings.push({ event, data });
+        },
+      },
+    });
+
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0]?.event, "coms_rex_peer_inspect_hub_rpc_failed");
+    assert.deepEqual(directCalls, ["blk-fallback"]);
+    assert.equal(inspected.length, 1);
+    assert.equal(inspected[0]?.running, false);
+    assert.equal(inspected[0]?.lastExit, 137);
+    assert.equal(inspected[0]?.scrollbackTail, "direct-tail\n");
+    assert.equal(inspected[0]?.error, null);
+  });
+
+  it("inspectRemotePeerViaRex runs capture and block call process strictly via Rex", async () => {
+    const m = makeMachine({ alias: "gpu-box" });
+    const calls: Array<{ bin: string; args: string[] }> = [];
+    const runRex: RexRunner = async (bin, args) => {
+      calls.push({ bin, args: [...args] });
+      if (args.includes("capture")) {
+        return { exitCode: 0, stdout: "line1\nline2\nline3\n", stderr: "" };
+      }
+      if (args.includes("block") && args.includes("process")) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ running: false, last_exit: 42, pid: 9001 }),
+          stderr: "",
+        };
+      }
+      return { exitCode: 1, stdout: "", stderr: "unexpected command" };
+    };
+
+    const res = await inspectRemotePeerViaRex(m, "blk-inspect-1", { tailLines: 2 }, { runRex });
+    assert.equal(calls.length, 2);
+    assert.equal(calls.every((c) => c.bin === "rex"), true);
+    assert.deepEqual(
+      calls.map((c) => c.args),
+      [
+        ["-S", "ssh://dev@10.0.0.42", "capture", "-b", "blk-inspect-1", "--trim"],
+        ["-S", "ssh://dev@10.0.0.42", "block", "call", "-b", "blk-inspect-1", "process"],
+      ],
+    );
+    assert.equal(res.capture.ok, true);
+    if (res.capture.ok) {
+      assert.equal(res.capture.text, "line2\nline3");
+      assert.deepEqual(res.capture.lines, ["line2", "line3"]);
+    }
+    assert.equal(res.process.ok, true);
+    if (res.process.ok) {
+      assert.equal(res.process.running, false);
+      assert.equal(res.process.lastExit, 42);
+      assert.equal(res.process.pid, 9001);
+    }
+  });
+});
+
+describe("createRexPeerLogsRefresher", () => {
+  type PeerLogsResult = {
+    capture?: { ok?: boolean; text?: string };
+    process?: { ok?: boolean; running?: boolean; lastExit?: number | null; pid?: number | null };
+  } | null;
+
+  it("populates cache for newly supervised active remote Rex peers", async () => {
+    const cache: Record<string, RexPeerLogsCacheEntry> = {};
+    const calls: Array<[string, string]> = [];
+    const records = [
+      { remote: false, machine: "gpu-box", rexBlockId: "blk-local" },
+      { remote: true, machine: "gpu-box", rexBlockId: "blk-stopped", stoppedAt: "2026-01-01T00:00:00Z" },
+      { remote: true, machine: "gpu-box", rexBlockId: null },
+      { remote: true, machine: "gpu-box", rexBlockId: "blk-live-1" },
+    ];
+    const refresh = createRexPeerLogsRefresher({
+      isConnected: () => true,
+      getSupervisionRecords: () => records,
+      cache,
+      fetchPeerLogs: async (alias, blockId) => {
+        calls.push([alias, blockId]);
+        return {
+          capture: { ok: true, text: "peer ready\n" },
+          process: { ok: true, running: true, lastExit: null, pid: 4321 },
+        };
+      },
+    });
+
+    await refresh();
+    assert.deepEqual(calls, [["gpu-box", "blk-live-1"]]);
+    assert.deepEqual(Object.keys(cache), ["gpu-box::blk-live-1"]);
+    assert.deepEqual(cache["gpu-box::blk-live-1"], {
+      scrollbackTail: "peer ready\n",
+      exitStatus: { running: true, lastExit: null, pid: 4321 },
+    });
+  });
+
+  it("prunes stopped peers and does not re-insert a peer stopped mid-flight", async () => {
+    const cache: Record<string, RexPeerLogsCacheEntry> = {
+      "gpu-box::blk-stale": { scrollbackTail: "old", exitStatus: null },
+    };
+    const records: Array<{
+      remote?: boolean;
+      machine?: string | null;
+      rexBlockId?: string | null;
+      stoppedAt?: string | null;
+    }> = [{ remote: true, machine: "gpu-box", rexBlockId: "blk-mid" }];
+    let resolveFetch!: (val: PeerLogsResult) => void;
+    const refresh = createRexPeerLogsRefresher({
+      isConnected: () => true,
+      getSupervisionRecords: () => records,
+      cache,
+      fetchPeerLogs: () =>
+        new Promise<PeerLogsResult>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    });
+
+    const inFlight = refresh();
+    records[0] = { ...records[0], stoppedAt: "2026-01-01T00:00:01Z" };
+    resolveFetch({
+      capture: { ok: true, text: "late output" },
+      process: { ok: true, running: false, lastExit: 0, pid: 100 },
+    });
+    await inFlight;
+
+    assert.equal(cache["gpu-box::blk-mid"], undefined);
+    assert.equal(cache["gpu-box::blk-stale"], undefined);
+    assert.deepEqual(Object.keys(cache), []);
+  });
+
+  it("coalesces overlapping refresh triggers into a single follow-up pass", async () => {
+    const cache: Record<string, RexPeerLogsCacheEntry> = {};
+    const calls: Array<[string, string]> = [];
+    const records: Array<{
+      remote?: boolean;
+      machine?: string | null;
+      rexBlockId?: string | null;
+      stoppedAt?: string | null;
+    }> = [{ remote: true, machine: "gpu-box", rexBlockId: "blk-1" }];
+    let resolveFirst!: (val: PeerLogsResult) => void;
+    let firstCall = true;
+    const refresh = createRexPeerLogsRefresher({
+      isConnected: () => true,
+      getSupervisionRecords: () => records,
+      cache,
+      fetchPeerLogs: (alias, blockId) => {
+        calls.push([alias, blockId]);
+        if (firstCall) {
+          firstCall = false;
+          return new Promise<PeerLogsResult>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return Promise.resolve({
+          capture: { ok: true, text: `out:${blockId}` },
+          process: { ok: true, running: true, lastExit: null, pid: null },
+        });
+      },
+    });
+
+    const firstPass = refresh();
+    records.push({ remote: true, machine: "gpu-box", rexBlockId: "blk-2" });
+    await Promise.all([refresh(), refresh()]);
+    assert.deepEqual(calls, [["gpu-box", "blk-1"]]);
+
+    resolveFirst({
+      capture: { ok: true, text: "out:blk-1" },
+      process: { ok: true, running: true, lastExit: null, pid: null },
+    });
+    await firstPass;
+
+    assert.deepEqual(calls, [
+      ["gpu-box", "blk-1"],
+      ["gpu-box", "blk-1"],
+      ["gpu-box", "blk-2"],
+    ]);
+    assert.equal(cache["gpu-box::blk-1"]?.scrollbackTail, "out:blk-1");
+    assert.equal(cache["gpu-box::blk-2"]?.scrollbackTail, "out:blk-2");
   });
 });
 

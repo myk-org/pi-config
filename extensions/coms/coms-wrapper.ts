@@ -122,6 +122,7 @@ import {
     formatComsMachinesPlainText,
     openComsMachinesOverlay,
     type AddRemoteMachineInput,
+    type MachineRexPeerInspectView,
     type RemoteMachineView,
 } from "./coms-machines-ui.js";
 import { createTailHistoryReader } from "./coms-history.js";
@@ -137,6 +138,96 @@ const MAX_AUTO_START_NAME_ATTEMPTS = 256;
 const MAX_AUTO_START_COLLISION_RETRIES = 10;
 const AUTO_START_LOCK_POLL_MS = 25;
 const AUTO_START_LOCK_TIMEOUT_MS = 3_000;
+
+const MAX_INSPECTED_REX_PEERS = 6;
+
+export interface InspectRexPeersForMachineDeps {
+    alias: string;
+    records: ReadonlyArray<{
+        cname?: string;
+        project?: string;
+        remote?: boolean;
+        machine?: string | null;
+        rexBlockId?: string | null;
+        stoppedAt?: string | null;
+    }>;
+    hubRpc?: <T>(
+        domain: "machines",
+        action: string,
+        params: Record<string, unknown>,
+        opts?: { timeoutMs?: number },
+    ) => Promise<T>;
+    findMachine: (alias: string) => RemoteMachineRecord | undefined;
+    inspectDirect?: typeof inspectRemotePeerViaRex;
+    logger?: { warn?: (event: string, data?: Record<string, unknown>) => void };
+}
+
+/**
+ * Inspect active Rex-supervised peers for a remote machine alias (capped at 6),
+ * preferring the hub `machines.peer_logs` RPC and falling back to direct Rex inspection.
+ */
+export async function inspectRexPeersForMachine(
+    deps: InspectRexPeersForMachineDeps,
+): Promise<MachineRexPeerInspectView[]> {
+    const activeRecords = deps.records.filter(
+        (r) =>
+            r.remote === true &&
+            r.machine === deps.alias &&
+            typeof r.rexBlockId === "string" &&
+            r.rexBlockId.trim().length > 0 &&
+            !r.stoppedAt,
+    );
+    const inspectDirect = deps.inspectDirect ?? inspectRemotePeerViaRex;
+    const results: MachineRexPeerInspectView[] = [];
+    for (const rec of activeRecords.slice(0, MAX_INSPECTED_REX_PEERS)) {
+        const name = typeof rec.cname === "string" ? rec.cname.trim() : "";
+        if (!name) continue;
+        const project = typeof rec.project === "string" && rec.project.trim() ? rec.project.trim() : "default";
+        const blockId = rec.rexBlockId!.trim();
+        if (deps.hubRpc) {
+            try {
+                const res = await deps.hubRpc<{
+                    ok?: boolean;
+                    capture?: { ok?: boolean; text?: string; error?: string };
+                    process?: { ok?: boolean; running?: boolean; lastExit?: number | null; error?: string };
+                }>("machines", "peer_logs", { alias: deps.alias, blockId, tailLines: 20 }, { timeoutMs: 12_000 });
+                results.push({
+                    name,
+                    project,
+                    rexBlockId: blockId,
+                    running: res?.process?.ok ? Boolean(res.process.running) : null,
+                    lastExit: res?.process?.ok && typeof res.process.lastExit === "number" ? res.process.lastExit : null,
+                    scrollbackTail: res?.capture?.ok ? String(res.capture.text ?? "") : null,
+                    error: !res?.capture?.ok
+                        ? (res?.capture?.error ?? null)
+                        : !res?.process?.ok
+                          ? (res?.process?.error ?? null)
+                          : null,
+                });
+                continue;
+            } catch (err: unknown) {
+                deps.logger?.warn?.("coms_rex_peer_inspect_hub_rpc_failed", {
+                    alias: deps.alias,
+                    blockId,
+                    error: err instanceof Error ? err.message : String(err),
+                });
+            }
+        }
+        const machineRec = deps.findMachine(deps.alias);
+        if (!machineRec) continue;
+        const inspected = await inspectDirect(machineRec, blockId, { tailLines: 20 }, { logger: log });
+        results.push({
+            name,
+            project,
+            rexBlockId: blockId,
+            running: inspected.process.ok ? inspected.process.running : null,
+            lastExit: inspected.process.ok ? inspected.process.lastExit : null,
+            scrollbackTail: inspected.capture.ok ? inspected.capture.text : null,
+            error: !inspected.capture.ok ? inspected.capture.error : !inspected.process.ok ? inspected.process.error : null,
+        });
+    }
+    return results;
+}
 
 /**
  * Derive a sanitized default COMS peer base name from `cwd` (e.g. `/path/to/rootcoz` → `rootcoz`).
@@ -2505,56 +2596,14 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             getHubWsUrl,
             getPodmanTargetImage,
             inspectRexPeers: async (alias: string) => {
-                const records = readSupervisionRecords().filter(
-                    (r) =>
-                        r.remote === true &&
-                        r.machine === alias &&
-                        typeof r.rexBlockId === "string" &&
-                        r.rexBlockId.trim().length > 0 &&
-                        !r.stoppedAt,
-                );
                 const hub = getHub();
-                const results = [];
-                for (const rec of records.slice(0, 6)) {
-                    const name = typeof rec.cname === "string" ? rec.cname.trim() : "";
-                    if (!name) continue;
-                    const project = typeof rec.project === "string" && rec.project.trim() ? rec.project.trim() : "default";
-                    const blockId = rec.rexBlockId!.trim();
-                    if (hub) {
-                        try {
-                            const res = await hub.rpc<{
-                                ok?: boolean;
-                                capture?: { ok?: boolean; text?: string; error?: string };
-                                process?: { ok?: boolean; running?: boolean; lastExit?: number | null; error?: string };
-                            }>("machines", "peer_logs", { alias, blockId, tailLines: 20 }, { timeoutMs: 12_000 });
-                            results.push({
-                                name,
-                                project,
-                                rexBlockId: blockId,
-                                running: res?.process?.ok ? Boolean(res.process.running) : null,
-                                lastExit: res?.process?.ok && typeof res.process.lastExit === "number" ? res.process.lastExit : null,
-                                scrollbackTail: res?.capture?.ok ? String(res.capture.text ?? "") : null,
-                                error: !res?.capture?.ok ? (res?.capture?.error ?? null) : null,
-                            });
-                            continue;
-                        } catch {
-                            /* fall through to direct Rex inspect */
-                        }
-                    }
-                    const machineRec = readConfiguredRemoteMachines(cwd).find((m) => m.alias === alias);
-                    if (!machineRec) continue;
-                    const inspected = await inspectRemotePeerViaRex(machineRec, blockId, { tailLines: 20 }, { logger: log });
-                    results.push({
-                        name,
-                        project,
-                        rexBlockId: blockId,
-                        running: inspected.process.ok ? inspected.process.running : null,
-                        lastExit: inspected.process.ok ? inspected.process.lastExit : null,
-                        scrollbackTail: inspected.capture.ok ? inspected.capture.text : null,
-                        error: !inspected.capture.ok ? inspected.capture.error : !inspected.process.ok ? inspected.process.error : null,
-                    });
-                }
-                return results;
+                return inspectRexPeersForMachine({
+                    alias,
+                    records: readSupervisionRecords(),
+                    ...(hub ? { hubRpc: hub.rpc.bind(hub) } : {}),
+                    findMachine: (a) => readConfiguredRemoteMachines(cwd).find((m) => m.alias === a),
+                    logger: log,
+                });
             },
             addMachine: async (input: AddRemoteMachineInput) => {
                 const hub = getHub();
