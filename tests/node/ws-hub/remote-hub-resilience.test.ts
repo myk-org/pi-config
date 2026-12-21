@@ -360,13 +360,26 @@ describe("Remote Podman launch script hub-lease watchdog (#1976)", () => {
             if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
             if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
             if (args.includes("cp")) return { exitCode: 0, stdout: "", stderr: "" };
-            if (args.includes("run")) {
-              const s = args[args.length - 1] ?? "";
-              launchScripts.push(s);
-              return { exitCode: 0, stdout: JSON.stringify({ block_ids: [s.includes("REMOTE_HOME") ? "blk-h" : "blk-p"] }), stderr: "" };
+            if (args.includes("session.list")) {
+              return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }), stderr: "" };
             }
-            if (args.includes("capture")) {
-              return { exitCode: 0, stdout: args.includes("blk-h") ? "REMOTE_HOME=/home/peer\n" : "", stderr: "" };
+            if (args.includes("session.new_block")) {
+              const payload = JSON.parse(args[args.length - 1] ?? "{}") as { options?: { command?: string[] } };
+              const s = payload.options?.command?.[2] ?? "";
+              launchScripts.push(s);
+              return { exitCode: 0, stdout: JSON.stringify({ block_id: s.includes("REMOTE_HOME") ? "blk-h" : "blk-p", revision: 0 }), stderr: "" };
+            }
+            if (args.includes("wait")) {
+              return { exitCode: 0, stdout: JSON.stringify({ exit_code: 0 }), stderr: "" };
+            }
+            if (args.includes("block.method")) {
+              const payload = JSON.parse(args[args.length - 1] ?? "{}") as { block_id?: string; method?: string };
+              if (payload.method === "process") {
+                return { exitCode: 0, stdout: JSON.stringify({ last_exit: { exit_code: 0 } }), stderr: "" };
+              }
+              if (payload.method === "format") {
+                return { exitCode: 0, stdout: JSON.stringify({ content: payload.block_id === "blk-h" ? "REMOTE_HOME=/home/peer" : "" }), stderr: "" };
+              }
             }
             return { exitCode: 0, stdout: "", stderr: "" };
           },

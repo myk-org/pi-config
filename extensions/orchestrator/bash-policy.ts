@@ -29,6 +29,7 @@ import {
   SETTINGS_FILENAMES,
 } from "./project-settings.js";
 import {
+  type AllowlistSettingKey,
   authorizeInteractiveConfirmAllowlistMutation,
   mutateSettingsTransaction,
 } from "./settings-authority.js";
@@ -8318,7 +8319,11 @@ export function findDangerousAllowlistEntry(cwd: string, command: string): Dange
  * one-time and the user can retry once git answers. */
 export type DangerousAllowlistWriteResult =
   | { ok: true; scope: "project" | "global"; file: string }
-  | { ok: false; reason: "corrupt" | "write_failed" | "trust_unknown" | "project_untrusted"; file: string };
+  | {
+      ok: false;
+      reason: "corrupt" | "write_failed" | "trust_unknown" | "project_untrusted" | "forbidden";
+      file: string;
+    };
 
 /** Append the exact command text (glob metachars escaped, so the entry stays
  * literal) to the settings file. Fail-soft (returns a result, never throws).
@@ -8338,6 +8343,7 @@ export function addDangerousAllowlistEntry(
   cwd: string,
   command: string,
   scope: "project" | "global" = "project",
+  authOpts?: { ctx?: unknown; env?: NodeJS.ProcessEnv },
 ): DangerousAllowlistWriteResult {
   const trust = projectSettingsTrust(cwd);
   if (scope === "project") {
@@ -8365,6 +8371,8 @@ export function addDangerousAllowlistEntry(
   const auth = authorizeInteractiveConfirmAllowlistMutation("bash-policy:dangerous_command_allowlist", {
     allowedKey: "dangerous_command_allowlist",
     confirmed: true,
+    ctx: authOpts?.ctx,
+    env: authOpts?.env,
   });
   if (!auth.ok) {
     enfLog.warn("dangerous_allowlist_forbidden", {
@@ -8372,7 +8380,7 @@ export function addDangerousAllowlistEntry(
       hashPrefix: dangerousCommandHash(command).slice(0, 12),
       file,
     });
-    return { ok: false, reason: "write_failed", file };
+    return { ok: false, reason: "forbidden", file };
   }
   try {
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -8403,6 +8411,14 @@ export function addDangerousAllowlistEntry(
       ]);
       if (res.ok) {
         return { ok: true, scope, file } as const;
+      }
+      if (res.reason === "forbidden") {
+        enfLog.warn("dangerous_allowlist_forbidden", {
+          reason: String(res.error).slice(0, 200),
+          hashPrefix: dangerousCommandHash(command).slice(0, 12),
+          file,
+        });
+        return { ok: false, reason: "forbidden", file } as const;
       }
       if (res.reason === "corrupt") {
         enfLog.warn("dangerous_allowlist_settings_unreadable", {
@@ -10875,9 +10891,42 @@ export function evaluateFileWritePolicy(
   return undefined;
 }
 
+/** Target allowlist write bound to a specific displayed confirmation option. */
+export interface PersistAllowlistOptionTarget {
+  scope: "project" | "global";
+  /** Single allowlist entry to persist when this exact option is selected. */
+  entry?: string;
+  /** Multiple entries to persist (valid only for `dangerous_command_allowlist` batch options). */
+  entries?: string[];
+}
+
+/** Optional allowlist persistence metadata attached to a bridged confirmation `select`. */
+export interface SelectPersistAllowlist {
+  key: AllowlistSettingKey;
+  /** Map from exact displayed option string to its persistence target. */
+  options: Record<string, PersistAllowlistOptionTarget>;
+}
+
+/** Result of parent-side allowlist persistence executed after a live human selection. */
+export interface SelectPersistResult {
+  attempted: true;
+  ok: boolean;
+  scope?: "project" | "global";
+  reason?: "corrupt" | "write_failed" | "trust_unknown" | "project_untrusted" | "forbidden";
+  error?: string;
+  savedCount?: number;
+  failedCount?: number;
+}
+
+/** Optional metadata passed to `ui.select(...)` for bridged allowlist persistence. */
+export interface SelectCallOptions {
+  persistAllowlist?: SelectPersistAllowlist;
+  onPersisted?: (result: SelectPersistResult) => void;
+}
+
 /** Minimal interactive UI surface needed by bash policy prompts. Null/undefined means headless. */
 export interface BashPolicyUi {
-  select(title: string, options: string[]): Promise<string | undefined>;
+  select(title: string, options: string[], callOpts?: SelectCallOptions): Promise<string | undefined>;
   notify(message: string, level: "info" | "warning" | "error"): Promise<void> | void;
 }
 
@@ -10922,8 +10971,8 @@ interface MutableCommand {
 
 /** Honest failure notice for a failed approval write — names the ACTUAL
  * reason instead of a generic "settings unreadable" (Qodo PR #950 R8). */
-function approvalFailureMessage(
-  reason: "corrupt" | "write_failed" | "trust_unknown" | "project_untrusted",
+export function approvalFailureMessage(
+  reason: "corrupt" | "write_failed" | "trust_unknown" | "project_untrusted" | "forbidden",
 ): string {
   switch (reason) {
     case "corrupt":
@@ -10934,6 +10983,8 @@ function approvalFailureMessage(
       return "⚠️ Approval could not be saved — the project settings file's trust could not be verified (git check failed). This approval is one-time; retry once git is available so it can be stored safely.";
     case "project_untrusted":
       return '⚠️ Approval could not be saved to the project — its settings file is not trustable (git-tracked or symlinked). Choose "everywhere" to store the approval globally, or run once.';
+    case "forbidden":
+      return "⚠️ Approval could not be saved — this headless/subagent session is not permitted to persist allowlist settings directly. This approval is one-time; approve from an interactive TUI session to persist it.";
   }
 }
 
@@ -13593,8 +13644,46 @@ async function checkDangerousCommands(
               return `${indentedStmt}\n${formatRules(stmt, "    ")}`;
             })
             .join("\n");
+    // Skip statements/labels with control chars that bridge display sanitization strips so
+    // run-once confirmation prompts still render cleanly instead of failing validation (#1991).
+    const hasBridgeStrippedEntryControl = (s: string): boolean => /[\x00-\x09\x0b-\x1f\x7f]/.test(s);
+    const hasBridgeStrippedLabelControl = (s: string): boolean => /[\x00-\x1f\x7f]/.test(s);
+    const persistOptions: Record<string, PersistAllowlistOptionTarget> = {};
+    for (const { stmt, label } of labeled) {
+      if (hasBridgeStrippedEntryControl(stmt) || hasBridgeStrippedLabelControl(label)) continue;
+      if (projectTrustable) {
+        persistOptions[`Always allow (this project): ${label}`] = { scope: "project", entry: stmt };
+      }
+      persistOptions[`Always allow (everywhere): ${label}`] = { scope: "global", entry: stmt };
+    }
+    if (persistable.length > 1 && persistable.every((stmt) => !hasBridgeStrippedEntryControl(stmt))) {
+      if (projectTrustable) {
+        persistOptions["Always allow all of the above (this project)"] = {
+          scope: "project",
+          entries: persistable,
+        };
+      }
+      persistOptions["Always allow all of the above (everywhere)"] = {
+        scope: "global",
+        entries: persistable,
+      };
+    }
+
     const promptTitle = `⚠️ Dangerous statement${remaining.length > 1 ? "s" : ""} (of the full command):\n${commandBlock}\n${details}${scopeNote}`;
-    const ok = await ui.select(promptTitle, options);
+    let parentPersisted: SelectPersistResult | null = null;
+    const ok = await ui.select(promptTitle, options, {
+      ...(Object.keys(persistOptions).length > 0
+        ? {
+            persistAllowlist: {
+              key: "dangerous_command_allowlist",
+              options: persistOptions,
+            },
+          }
+        : {}),
+      onPersisted: (res) => {
+        parentPersisted = res;
+      },
+    });
     if (ok === "No" || ok === undefined) {
       return {
         block: true,
@@ -13605,16 +13694,30 @@ async function checkDangerousCommands(
     if (ok === "Yes — run once" || ok.startsWith("Always allow all of the above")) {
       if (ok.startsWith("Always allow all of the above")) {
         const scope = ok.endsWith("(everywhere)") ? "global" : "project";
-        const results = persistable.map((stmt) => addDangerousAllowlistEntry(cwd, stmt, scope));
-        const saved = results.filter((r) => r.ok);
-        const failed = results.length - saved.length;
-        const scopes = [...new Set(saved.map((r) => (r.ok ? r.scope : "")))];
-        enfLog.info("dangerous_command_allowlist_entry_added", {
-          count: saved.length,
-          failed,
-          storedIn: scopes.length === 1 ? `${scopes[0]} settings (dangerous_command_allowlist)` : scopes.join("+"),
-        });
-        await notifyApprovalResults(failed, ui);
+        const persisted = parentPersisted as SelectPersistResult | null;
+        if (persisted?.attempted) {
+          const savedCount = persisted.savedCount ?? (persisted.ok ? persistable.length : 0);
+          const failedCount = persisted.failedCount ?? (persisted.ok ? 0 : persistable.length);
+          enfLog.info("dangerous_command_allowlist_entry_added", {
+            count: savedCount,
+            failed: failedCount,
+            storedIn: persisted.scope
+              ? `${persisted.scope} settings (dangerous_command_allowlist)`
+              : "",
+          });
+          await notifyApprovalResults(failedCount, ui);
+        } else {
+          const results = persistable.map((stmt) => addDangerousAllowlistEntry(cwd, stmt, scope));
+          const saved = results.filter((r) => r.ok);
+          const failed = results.length - saved.length;
+          const scopes = [...new Set(saved.map((r) => (r.ok ? r.scope : "")))];
+          enfLog.info("dangerous_command_allowlist_entry_added", {
+            count: saved.length,
+            failed,
+            storedIn: scopes.length === 1 ? `${scopes[0]} settings (dangerous_command_allowlist)` : scopes.join("+"),
+          });
+          await notifyApprovalResults(failed, ui);
+        }
       }
       return undefined;
     }
@@ -13640,19 +13743,37 @@ async function checkDangerousCommands(
         ({ label }) => ok === `Always allow (${scope === "global" ? "everywhere" : "this project"}): ${label}`,
       )?.stmt;
       if (chosen !== undefined) {
-        const result = addDangerousAllowlistEntry(cwd, chosen, scope);
-        if (result.ok) {
-          enfLog.info("dangerous_command_allowlist_entry_added", {
-            dangerousPattern: dangerousPatternLabel(DANGEROUS.find((p) => p.test(chosen)) ?? /./),
-            hashPrefix: dangerousCommandHash(chosen).slice(0, 12),
-            storedIn: `${result.scope} settings (dangerous_command_allowlist)`,
-          });
+        const persisted = parentPersisted as SelectPersistResult | null;
+        if (persisted?.attempted) {
+          if (persisted.ok) {
+            enfLog.info("dangerous_command_allowlist_entry_added", {
+              dangerousPattern: dangerousPatternLabel(DANGEROUS.find((p) => p.test(chosen)) ?? /./),
+              hashPrefix: dangerousCommandHash(chosen).slice(0, 12),
+              storedIn: `${persisted.scope ?? scope} settings (dangerous_command_allowlist)`,
+            });
+          } else {
+            const failReason = persisted.reason ?? "write_failed";
+            enfLog.warn("dangerous_allowlist_entry_add_failed", {
+              reason: failReason,
+              hashPrefix: dangerousCommandHash(chosen).slice(0, 12),
+            });
+            await ui.notify(approvalFailureMessage(failReason), "warning");
+          }
         } else {
-          enfLog.warn("dangerous_allowlist_entry_add_failed", {
-            reason: result.reason,
-            hashPrefix: dangerousCommandHash(chosen).slice(0, 12),
-          });
-          await ui.notify(approvalFailureMessage(result.reason), "warning");
+          const result = addDangerousAllowlistEntry(cwd, chosen, scope);
+          if (result.ok) {
+            enfLog.info("dangerous_command_allowlist_entry_added", {
+              dangerousPattern: dangerousPatternLabel(DANGEROUS.find((p) => p.test(chosen)) ?? /./),
+              hashPrefix: dangerousCommandHash(chosen).slice(0, 12),
+              storedIn: `${result.scope} settings (dangerous_command_allowlist)`,
+            });
+          } else {
+            enfLog.warn("dangerous_allowlist_entry_add_failed", {
+              reason: result.reason,
+              hashPrefix: dangerousCommandHash(chosen).slice(0, 12),
+            });
+            await ui.notify(approvalFailureMessage(result.reason), "warning");
+          }
         }
         const still = remaining.filter((s) => s !== chosen);
         if (still.length === 0) return undefined;
@@ -13712,7 +13833,7 @@ export async function handleDecisionFlaggedDangerousBash(opts: {
   if (staticMatched) {
     const wrappedUi: BashPolicyUi | null | undefined = opts.ui
       ? {
-          select: (title, options) => opts.ui!.select(`${title}\n${askAttr}`, options),
+          select: (title, options, callOpts) => opts.ui!.select(`${title}\n${askAttr}`, options, callOpts),
           notify: (msg, level) => opts.ui!.notify(msg, level),
         }
       : opts.ui;
@@ -13780,10 +13901,30 @@ export async function handleDecisionFlaggedDangerousBash(opts: {
     "Always allow (everywhere)",
     "No",
   ];
+  const canBridgePersistNormalized = !/[\x00-\x09\x0b-\x1f\x7f]/.test(normalized);
+  const persistOptions: Record<string, PersistAllowlistOptionTarget> = canBridgePersistNormalized
+    ? {
+        ...(projectTrustable ? { "Always allow (this project)": { scope: "project", entry: normalized } } : {}),
+        "Always allow (everywhere)": { scope: "global", entry: normalized },
+      }
+    : {};
   const promptTitle =
     `⚠️ Potentially dangerous bash command flagged (confidence=${confidenceStr}) ${askAttr}\n` +
     `${commandBlock}\nAllow?`;
-  const ok = await opts.ui.select(promptTitle, options);
+  let parentPersisted: SelectPersistResult | null = null;
+  const ok = await opts.ui.select(promptTitle, options, {
+    ...(Object.keys(persistOptions).length > 0
+      ? {
+          persistAllowlist: {
+            key: "dangerous_command_allowlist",
+            options: persistOptions,
+          },
+        }
+      : {}),
+    onPersisted: (res) => {
+      parentPersisted = res;
+    },
+  });
   if (ok === "No" || ok === undefined) {
     return {
       block: true,
@@ -13799,11 +13940,23 @@ export async function handleDecisionFlaggedDangerousBash(opts: {
   }
   if (ok === "Always allow (this project)" || ok === "Always allow (everywhere)") {
     const scope = ok === "Always allow (everywhere)" ? "global" : "project";
-    const result = addDangerousAllowlistEntry(opts.cwd, normalized, scope);
-    if (!result.ok) {
-      await opts.ui.notify(approvalFailureMessage(result.reason), "warning");
+    const persisted = parentPersisted as SelectPersistResult | null;
+    if (persisted?.attempted) {
+      if (!persisted.ok) {
+        await opts.ui.notify(approvalFailureMessage(persisted.reason ?? "write_failed"), "warning");
+      } else {
+        await opts.ui.notify(
+          `Saved dangerous command allowlist (${persisted.scope ?? scope}) ${approveAttr}`,
+          "info",
+        );
+      }
     } else {
-      await opts.ui.notify(`Saved dangerous command allowlist (${result.scope}) ${approveAttr}`, "info");
+      const result = addDangerousAllowlistEntry(opts.cwd, normalized, scope);
+      if (!result.ok) {
+        await opts.ui.notify(approvalFailureMessage(result.reason), "warning");
+      } else {
+        await opts.ui.notify(`Saved dangerous command allowlist (${result.scope}) ${approveAttr}`, "info");
+      }
     }
     return undefined;
   }

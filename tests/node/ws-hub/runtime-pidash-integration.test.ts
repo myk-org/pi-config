@@ -17,6 +17,7 @@ import { afterEach, describe, it } from "node:test";
 import { WebSocket, WebSocketServer } from "ws";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
+import { createWsHubDiscordBridge } from "../../../extensions/pidash/discord-ws-hub.ts";
 import { registerPidash } from "../../../extensions/pidash/pidash.ts";
 import { publishWsHubClient, resetSessionBridge } from "../../../extensions/shared/session-bridge.ts";
 import { createWsHubClient } from "../../../extensions/shared/ws-hub-client.ts";
@@ -1499,5 +1500,214 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
     const cwdOnlyRes = await httpJson(pidash.port, `/api/tasks?cwd=${encodeURIComponent(dir)}`);
     assert.equal(cwdOnlyRes.status, 200);
     assert.equal(cwdOnlyRes.body.total, 0);
+  });
+
+  it("suppresses per-frame watcher_frame during replay and pushes one atomic session_snapshot with latest tokens on replay_complete (#1981)", async () => {
+    const { dir, wsServer, pidash } = await startStack();
+    const sid = `replay-no-backfill:${dir}`;
+    const peer = createWsHubClient({
+      url: `ws://127.0.0.1:${wsServer.port}/ws/peer`,
+      hello: {
+        sessionId: sid,
+        project: path.basename(dir),
+        cwd: dir,
+        capabilities: ["session", "runtime"],
+      },
+      reconnect: false,
+    });
+    cleanups.push(() => peer.close());
+    const welcomed = new Promise<void>((res) => { peer.onWelcome(() => res()); });
+    peer.connect();
+    await welcomed;
+
+    const sendFrame = (frame: Record<string, unknown>) => {
+      peer.emitEvent("runtime", "pi.frame", frame, sid);
+    };
+
+    const initialTokens = { input: 5000, output: 1200, cacheRead: 40000, reasoning: 300 };
+    sendFrame({
+      type: "register",
+      sessionId: sid,
+      pid: process.pid,
+      cwd: dir,
+      model: "gemini-4-neon",
+      tokens: initialTokens,
+      sessionCostUsd: 1.25,
+    });
+    sendFrame({ type: "replay_start" });
+    sendFrame({ type: "replay_end" });
+    sendFrame({ type: "replay_complete" });
+
+    await waitUntil(() => pidash.piClients.has(sid), "session hydrated on pidash-server");
+    const browser = await connectWs(`ws://127.0.0.1:${pidash.port}/ws/browser`);
+    browser.send({ type: "watch", sessionId: sid });
+    const initialSnap = await browser.waitFor((m) => m.type === "session_snapshot", "initial snapshot");
+    assert.deepEqual(initialSnap.tokens, initialTokens);
+
+    // Clear received browser frames and simulate Pi /reload reconnect with a 3-turn historical replay
+    const startIdx = browser.messages.length;
+    const latestTokens = { input: 9000, output: 2000, cacheRead: 80000, reasoning: 500 };
+    sendFrame({
+      type: "register",
+      sessionId: sid,
+      pid: process.pid,
+      cwd: dir,
+      model: "gemini-4-neon",
+      tokens: latestTokens,
+      sessionCostUsd: 2.5,
+    });
+    sendFrame({ type: "replay_start" });
+    for (const [i, usage] of [
+      { input: 100, output: 20 },
+      { input: 500, output: 80 },
+      { input: 2000, output: 300 },
+    ].entries()) {
+      sendFrame({ type: "message_start", message: { role: "user", content: `hist-user-${i + 1}` }, timestamp: 100 + i * 10 });
+      sendFrame({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: `hist-reply-${i + 1}` }, timestamp: 101 + i * 10 });
+      sendFrame({ type: "message_end", message: { role: "assistant", model: "gemini-4-neon", usage }, timestamp: 102 + i * 10 });
+    }
+    sendFrame({ type: "replay_end" });
+
+    // Wait until pi-ws-server has folded all 6 historical messages into viewState (still replaying)
+    await waitUntil(
+      () => (wsServer.runtimeHandler.getPiClients().get(sid)?.viewState.messages.length ?? 0) === 6,
+      "all historical replay frames folded into hub viewState",
+    );
+
+    // Mid-replay snapshot on hub must preserve latestTokens (never null, never older historical usage)
+    const hubClient = wsServer.runtimeHandler.getPiClients().get(sid)!;
+    assert.equal(hubClient.replaying, true);
+    assert.deepEqual(hubClient.viewState.tokens, latestTokens);
+
+    // Watching browser must have received ZERO per-frame replay events while replaying
+    const midReplayFrames = browser.messages.slice(startIdx);
+    const leakedReplayFrames = midReplayFrames.filter((m) =>
+      ["replay_start", "replay_end", "message_start", "message_update", "message_end"].includes(String(m.type)),
+    );
+    assert.deepEqual(leakedReplayFrames, []);
+
+    // Now finish replay: hub emits runtime.replay_complete -> pidash-server pushes ONE atomic session_snapshot
+    sendFrame({ type: "replay_complete" });
+    const postReplaySnap = await browser.waitFor(
+      (m) => m.type === "session_snapshot" && Array.isArray(m.messages) && m.messages.length === 6,
+      "atomic post-replay session_snapshot",
+    );
+    assert.deepEqual(postReplaySnap.tokens, latestTokens);
+    assert.equal(postReplaySnap.messages[0].text, "hist-user-1");
+    assert.equal(postReplaySnap.messages[5].text, "hist-reply-3");
+
+    // Verify still zero leaked replay frames before/after replay_complete
+    const allPostReloadFrames = browser.messages.slice(startIdx);
+    assert.deepEqual(
+      allPostReloadFrames.filter((m) =>
+        ["replay_start", "replay_end", "message_start", "message_update", "message_end"].includes(String(m.type)),
+      ),
+      [],
+    );
+
+    // Subsequent live message_end DOES reach watching browser and updates session.tokens
+    const liveTokens = { input: 9500, output: 2150, cacheRead: 82000 };
+    sendFrame({
+      type: "message_end",
+      message: { role: "assistant", model: "gemini-4-neon", usage: liveTokens },
+      timestamp: 500,
+    });
+    const liveFrame = await browser.waitFor(
+      (m) => m.type === "message_end" && m.message?.usage?.input === 9500,
+      "live message_end after replay_complete",
+    );
+    assert.deepEqual(liveFrame.message.usage, liveTokens);
+    await waitUntil(
+      () => pidash.piClients.get(sid)?.session.tokens?.input === 9500,
+      "mirrored session.tokens updated from live message_end",
+    );
+  });
+
+  it("rebuilds discord-ws-hub viewState (messages and latest tokens) on runtime.replay_complete after Pi reconnect (#1981)", async () => {
+    const { dir, wsServer } = await startStack();
+    const sid = `discord-replay-rebuild:${dir}`;
+    const liveDiscordEvents: Array<{ sessionId: string; event: any }> = [];
+    const bridge = createWsHubDiscordBridge({
+      url: `http://127.0.0.1:${wsServer.port}`,
+      piEventHooks: [(sessionId, event) => liveDiscordEvents.push({ sessionId, event })],
+      reconnect: false,
+    });
+    cleanups.push(() => bridge.stop());
+    bridge.start();
+    await waitUntil(() => bridge.isConnected(), "discord ws-hub bridge connected");
+
+    const peer = createWsHubClient({
+      url: `ws://127.0.0.1:${wsServer.port}/ws/peer`,
+      hello: {
+        sessionId: sid,
+        project: path.basename(dir),
+        cwd: dir,
+        capabilities: ["session", "runtime"],
+      },
+      reconnect: false,
+    });
+    cleanups.push(() => peer.close());
+    const welcomed = new Promise<void>((res) => { peer.onWelcome(() => res()); });
+    peer.connect();
+    await welcomed;
+
+    const sendFrame = (frame: Record<string, unknown>) => {
+      peer.emitEvent("runtime", "pi.frame", frame, sid);
+    };
+
+    // 1. Initial register + replay populates Discord bridge viewState with initial transcript & tokens
+    const initialTokens = { input: 1000, output: 200 };
+    sendFrame({
+      type: "register",
+      sessionId: sid,
+      pid: process.pid,
+      cwd: dir,
+      model: "gemini-4-neon",
+      tokens: initialTokens,
+    });
+    sendFrame({ type: "replay_start" });
+    sendFrame({ type: "message_start", message: { role: "user", content: "before-reload" }, timestamp: 100 });
+    sendFrame({ type: "replay_end" });
+    sendFrame({ type: "replay_complete" });
+
+    await waitUntil(
+      () => bridge.getClient(sid)?.viewState?.messages?.some((m: any) => m.text === "before-reload") === true,
+      "discord bridge hydrated initial transcript",
+    );
+    assert.deepEqual(bridge.getClient(sid)?.viewState?.tokens, initialTokens);
+
+    // 2. Reconnect / reload replays a new transcript with updated latest tokens; Discord must replace stale messages & tokens
+    const reloadedTokens = { input: 7500, output: 1800, cacheRead: 50000 };
+    const eventCountBeforeReload = liveDiscordEvents.length;
+    sendFrame({
+      type: "register",
+      sessionId: sid,
+      pid: process.pid,
+      cwd: dir,
+      model: "gemini-4-neon",
+      tokens: reloadedTokens,
+    });
+    sendFrame({ type: "replay_start" });
+    sendFrame({ type: "message_start", message: { role: "user", content: "after-reload-user" }, timestamp: 200 });
+    sendFrame({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "after-reload-reply" }, timestamp: 201 });
+    sendFrame({ type: "message_end", message: { role: "assistant", model: "gemini-4-neon", usage: { input: 10, output: 5 } }, timestamp: 202 });
+    sendFrame({ type: "replay_end" });
+    sendFrame({ type: "replay_complete" });
+
+    await waitUntil(
+      () => {
+        const msgs = bridge.getClient(sid)?.viewState?.messages ?? [];
+        return msgs.length === 2 && msgs[0]?.text === "after-reload-user" && msgs[1]?.text === "after-reload-reply";
+      },
+      "discord bridge rebuilt transcript atomically on runtime.replay_complete",
+    );
+    assert.deepEqual(bridge.getClient(sid)?.viewState?.tokens, reloadedTokens);
+    assert.equal(bridge.getClient(sid)?.replaying, false);
+
+    // Zero historical replay message_start/message_end events leaked to live Discord hooks
+    const leaked = liveDiscordEvents
+      .slice(eventCountBeforeReload)
+      .filter((e) => e.event?.type === "message_start" || e.event?.type === "message_end");
+    assert.deepEqual(leaked, []);
   });
 });

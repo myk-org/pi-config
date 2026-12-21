@@ -299,10 +299,17 @@ function hydrateViewStateFromSnapshot(
   }
   state.messages = kept;
   state.indexById = nextIndex;
+  state.think = { id: "", text: "", startTs: 0 };
+  state.assist = { id: "", text: "" };
+  state.tool = { id: "", name: "", startTs: 0, callId: "" };
+  state.asyncMsgs.clear();
+  state.lastUserText = "";
   if (typeof snapshot.model === "string") state.model = snapshot.model;
   if (typeof snapshot.streaming === "boolean") state.streaming = snapshot.streaming;
   if (isPlainObject(snapshot.tokens)) {
     state.tokens = { ...(snapshot.tokens as unknown as TokenUsage) };
+  } else if (snapshot.tokens === null) {
+    state.tokens = null;
   }
   if (isPlainObject(snapshot.live)) {
     const live = snapshot.live;
@@ -1105,6 +1112,17 @@ export function createWsHubDiscordBridge(opts: WsHubDiscordBridgeOptions = {}): 
           }
           return;
         }
+        case "runtime.replay_complete": {
+          replayingSessions.delete(sid);
+          const entry = wsSessions.get(sid);
+          if (entry) {
+            entry.replaying = false;
+            if (!isSubagentEntry(entry) && isPlainObject(payloadObj?.snapshot)) {
+              hydrateViewStateFromSnapshot(entry.viewState, payloadObj.snapshot);
+            }
+          }
+          return;
+        }
         case "runtime.panel_event": {
           if (isPlainObject(payloadObj?.frame) && !isSubagentEntry(wsSessions.get(sid))) {
             emitToHooks(sid, { ...payloadObj.frame, sessionId: sid });
@@ -1123,6 +1141,13 @@ export function createWsHubDiscordBridge(opts: WsHubDiscordBridgeOptions = {}): 
           if (runtimeSession) {
             if (existing) {
               existing.runtimeSession = runtimeSession;
+              if (!isSubagentEntry(existing)) {
+                if (isPlainObject(runtimeSession.tokens)) {
+                  existing.viewState.tokens = { ...(runtimeSession.tokens as unknown as TokenUsage) };
+                } else if (runtimeSession.tokens === null) {
+                  existing.viewState.tokens = null;
+                }
+              }
             }
             if (
               ev.event === "runtime.session_connected" &&

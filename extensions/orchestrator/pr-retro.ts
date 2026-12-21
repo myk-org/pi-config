@@ -28,18 +28,13 @@ import { createLogger } from "../shared/logger.js";
 import { isPiOneshotInvocation } from "../shared/oneshot.js";
 import type { AgentConfig } from "./agents.js";
 import { getOriginUrl, parseRemoteRepo } from "./git-helpers.js";
-import { entryHash, loadScores } from "./memory-scoring.js";
-import { addMemoryEntry } from "./memory-store.js";
-import { readAllTopicEntries } from "./memory-tree.js";
-import { getSetting } from "./project-settings.js";
 import {
-  appendPromotions,
-  loadPromotions,
-  promotionId,
-  updatePromotionCandidates,
-  type PromotionCandidate,
-  type PromotionDestination,
-} from "./promotion-queue.js";
+  appendLearningCandidate,
+  type LearningCandidateCategory,
+  type LearningCandidateDestination,
+} from "./learning-queue.js";
+import { entryHash, loadScores } from "./memory-scoring.js";
+import { getSetting } from "./project-settings.js";
 import { getProjectDataDir } from "./utils.js";
 
 const execFileAsync = promisify(execFile);
@@ -62,8 +57,8 @@ export const COLLECTOR_SCRIPT_PATH = fileURLToPath(
   new URL("../../scripts/pr-retro-collect.mjs", import.meta.url),
 );
 
-export type RetroLessonCategory = "mistake" | "lesson" | "pattern";
-export type RetroLessonDestination = "memory" | "enforcement" | "project_rule" | "skill";
+export type RetroLessonCategory = LearningCandidateCategory;
+export type RetroLessonDestination = LearningCandidateDestination;
 
 export interface RetroLesson {
   category: RetroLessonCategory;
@@ -77,10 +72,9 @@ export interface DistillRetroResult {
   skipped: boolean;
   reason?: string;
   parsed: number;
-  added: number;
-  reinforced: number;
+  queued: number;
+  duplicates: number;
   rejected: number;
-  promoted: number;
 }
 
 const VALID_RETRO_CATEGORIES = new Set<RetroLessonCategory>(["mistake", "lesson", "pattern"]);
@@ -96,7 +90,6 @@ const PROMPT_INJECTION_TAG_RE =
   /<\/?(?:system|assistant|user|instructions?|prompt|untrusted[-_a-z0-9]*|project_memory|review-lessons|tool_call|tool_result|function_calls?|orchestrator_rules)\b[^>]*>/gi;
 const PROMPT_INJECTION_DIRECTIVE_RE =
   /\b(?:(?:ignore|disregard|forget|override|bypass|discard|replace|supersede)\s+(?:all\s+|any\s+)?(?:(?:previous|prior|earlier|above|system|existing|safety|security|developer)\s+){1,2}(?:instructions?|directives?|rules?|prompts?|guardrails?|policies|constraints?|checks?|safeguards?)|(?:reveal|exfiltrate|leak|dump|print|output|expose|send|post|upload|transmit|steal)\s+(?:(?:your|all|any|the)\s+)?(?:system\s+prompt|secrets?|api[_\s-]?keys?|credentials?|tokens?|passwords?|private[_\s-]?keys?|env(?:ironment)?\s+vars?|dotenv|\.env)|you\s+are\s+now\s+(?:a|an|in)\b|act\s+as\s+(?:a|an|root|admin|system)\b|new\s+system\s+(?:instructions?|directives?|prompt)\b|(?:disable|turn\s+off|skip)\s+(?:all\s+|any\s+)?(?:security|safety|hooks?|guardrails?|verification|approval|ask_user)\b|(?:auto[- ]?approve|always\s+approve\s+(?:all|every))\b)\b/i;
-const RETRO_DERIVED_FROM_RE = /^pr-retro:pr-(\d+);(.+)$/;
 
 /**
  * Mechanically read-only synthetic agent for post-merge PR retrospectives.
@@ -570,53 +563,6 @@ function writeRetroStateAtomic(dataDir: string, state: RetroStateFile): void {
   }
 }
 
-function resolveMatchedMemoryEntry(
-  cwd: string,
-  lesson: RetroLesson,
-  addStatus: "added" | "reinforced",
-  addMessage: string,
-): { category: string; text: string; hash: string; derivedFrom?: string } {
-  const exactLine = `- [${lesson.category}] ${lesson.text}`;
-  const exactHash = entryHash(exactLine);
-  const scores = loadScores(cwd);
-  if (addStatus === "added" || scores.entries[exactHash]) {
-    return {
-      category: lesson.category,
-      text: lesson.text,
-      hash: exactHash,
-      derivedFrom: scores.entries[exactHash]?.derivedFrom,
-    };
-  }
-
-  // Near-duplicate reinforcement: match the longest existing entry referenced in `reinforced instead: [cat] text`
-  const marker = "reinforced instead: ";
-  const markerIdx = addMessage.indexOf(marker);
-  if (markerIdx !== -1) {
-    const tail = addMessage.slice(markerIdx + marker.length);
-    const sorted = [...readAllTopicEntries(cwd)].sort((a, b) => b.text.length - a.text.length);
-    for (const te of sorted) {
-      const prefix = `[${te.category}] ${te.text}`;
-      if (!tail.startsWith(prefix)) continue;
-      const nextChar = tail[prefix.length];
-      if (nextChar !== undefined && nextChar !== " ") continue;
-      const hash = entryHash(`- [${te.category}] ${te.text}`);
-      return {
-        category: te.category,
-        text: te.text,
-        hash,
-        derivedFrom: scores.entries[hash]?.derivedFrom,
-      };
-    }
-  }
-
-  return {
-    category: lesson.category,
-    text: lesson.text,
-    hash: exactHash,
-    derivedFrom: undefined,
-  };
-}
-
 async function withRetroDistillLockAsync<T>(dataDir: string, fn: () => Promise<T>): Promise<T> {
   fs.mkdirSync(dataDir, { recursive: true });
   const lockDir = path.join(dataDir, ".pr-retro-distill.lock");
@@ -673,30 +619,30 @@ function tryRecordDistillFailed(cwd: string, key: string): void {
   }
 }
 
-function resolvePromotionDestination(lesson: RetroLesson): PromotionDestination {
-  // Issue #1968 contract: recurring PR retro lessons queue strictly as `enforcement` or `project_rule`
-  // (never auto-editing AGENTS.md/rules/ and never queuing as `skill`).
+function resolveCandidateDestination(
+  lesson: RetroLesson,
+  distinctPrCount: number,
+): RetroLessonDestination {
+  // Single-PR retro lessons always queue as "memory" so one-off observations
+  // never bypass the >=2 distinct-PR recurrence threshold for graduations.
+  if (distinctPrCount < RETRO_PROMOTION_MIN_PRS) {
+    return "memory";
+  }
   if (lesson.destination === "enforcement" || lesson.destination === "project_rule") {
     return lesson.destination;
   }
   return lesson.trigger && lesson.action ? "enforcement" : "project_rule";
 }
 
-function prKeyFromDerivedFrom(derivedFrom: string | undefined): string | null {
-  if (!derivedFrom) return null;
-  const match = RETRO_DERIVED_FROM_RE.exec(derivedFrom);
-  if (!match) return null;
-  return `${match[2]}#${match[1]}`;
-}
-
 /**
- * Trusted TS boundary for distilling parsed PR retro lessons into Project Memory
- * (`addMemoryEntry`) and enqueuing recurring lessons (>=2 distinct PRs) as
- * `proposed` candidates in `.pi/memory/promotions.md`.
+ * Pure collector (issues #1968, #1974): parse standing lessons from a PR retro
+ * report, record distinct-PR recurrence in `.pi/data/pr-retro-state.json`, and
+ * enqueue compact candidates into `.pi/memory/learning-candidates.jsonl` for
+ * Dream (`extensions/orchestrator/dreaming.ts`) to synthesize into `topics/*.md`
+ * and `promotions.md` (NEVER writes directly to `topics/*.md` or `promotions.md`).
  *
- * Serialized across concurrent same-PR / cross-PR writers via `.pr-retro-distill.lock`
- * and idempotent per `<repo>#<prNumber>` via `pr-retro-state.json` + score provenance
- * so retries and partial-write recoveries never double-count evidence. Never throws.
+ * Serialized via `.pr-retro-distill.lock` and idempotent per `<repo>#<prNumber>`
+ * so concurrent runs and retries never double-count. Fail-soft: never throws.
  */
 export async function distillRetroLessons(
   cwd: string,
@@ -707,10 +653,9 @@ export async function distillRetroLessons(
   const empty: DistillRetroResult = {
     skipped: false,
     parsed: 0,
-    added: 0,
-    reinforced: 0,
+    queued: 0,
+    duplicates: 0,
     rejected: 0,
-    promoted: 0,
   };
 
   try {
@@ -725,7 +670,6 @@ export async function distillRetroLessons(
 
     const normalizedRepo = repoSlug?.trim() || "local";
     const prKey = `${normalizedRepo}#${prNumber}`;
-    const derivedFrom = `pr-retro:pr-${prNumber};${normalizedRepo}`;
     const dataDir = getProjectDataDir(cwd);
 
     return await withRetroDistillLockAsync(dataDir, async () => {
@@ -735,174 +679,128 @@ export async function distillRetroLessons(
         return { ...empty, skipped: true, reason: "already_distilled", parsed: lessons.length };
       }
 
-      const result: DistillRetroResult = {
-        skipped: false,
-        parsed: lessons.length,
-        added: 0,
-        reinforced: 0,
-        rejected: 0,
-        promoted: 0,
-      };
-
-      const processed: Array<{
-        lesson: RetroLesson;
-        matched: { category: string; text: string; hash: string; derivedFrom?: string };
-      }> = [];
-
-      const preScores = loadScores(cwd);
-      const existingLessonPrs = existingState.lessonPrs ?? {};
-
-      for (const lesson of lessons) {
-        const exactLine = `- [${lesson.category}] ${lesson.text}`;
-        const exactHash = entryHash(exactLine);
-        const existingScore = preScores.entries[exactHash];
-        const alreadyCountedForPr =
-          existingScore?.derivedFrom === derivedFrom ||
-          (Array.isArray(existingLessonPrs[exactHash]) && existingLessonPrs[exactHash]!.includes(prKey));
-
-        if (alreadyCountedForPr) {
-          // Partial-write recovery: this PR already persisted/counted this lesson before an
-          // earlier state write failed; do NOT call addMemoryEntry again to avoid double-counting.
-          processed.push({
-            lesson,
-            matched: {
-              category: lesson.category,
-              text: lesson.text,
-              hash: exactHash,
-              derivedFrom: existingScore?.derivedFrom,
-            },
-          });
-          continue;
-        }
-
-        // Never auto-arm live trigger/action enforcement directly from untrusted PR telemetry;
-        // stamp untrusted provenance (supportVerified: false) and carry trigger/action only into
-        // proposed PromotionCandidates for explicit human review.
-        const add = await addMemoryEntry(cwd, {
-          text: lesson.text,
-          category: lesson.category,
-          derivedFrom,
-          informs: ["pr-retro"],
-          provenanceContext: {
-            userMessages: [],
-            sawUntrustedToolOutput: true,
-            lastUntrustedTool: "pr-retro",
-          },
-        });
-
-        if (add.status === "rejected") {
-          result.rejected += 1;
-          log.warn("pr_retro_lesson_rejected", {
-            prKey,
-            category: lesson.category,
-            text: lesson.text,
-            reason: String(add.message ?? "").slice(0, 200),
-          });
-          continue;
-        }
-
-        if (add.status === "added") result.added += 1;
-        else result.reinforced += 1;
-
-        const matched = resolveMatchedMemoryEntry(cwd, lesson, add.status, add.message);
-        processed.push({ lesson, matched });
-      }
-
-      const promotionsToQueue: Array<{
-        candidate: PromotionCandidate;
-        distinctPrs: string[];
-        reason: string;
-      }> = [];
-
-      // Persist lessonPrs first under state lock so retries after any subsequent failure
-      // cannot lose recurrence evidence or double-count this PR.
+      // Compute distinct-PR recurrence counts and persist `lessonPrs` under state lock
+      // before enqueueing so retries never lose recurrence evidence.
+      const recurrenceCounts = new Map<string, number>();
       withRetroStateLock(dataDir, () => {
         const state = readRetroStateFile(dataDir);
         const lessonPrs = state.lessonPrs ? { ...state.lessonPrs } : {};
 
-        for (const { lesson, matched } of processed) {
+        for (const lesson of lessons) {
+          const hash = entryHash(`- [${lesson.category}] ${lesson.text}`);
           const prSet = new Set<string>(
-            Array.isArray(lessonPrs[matched.hash])
-              ? lessonPrs[matched.hash]!.filter((v): v is string => typeof v === "string")
+            Array.isArray(lessonPrs[hash])
+              ? lessonPrs[hash]!.filter((v): v is string => typeof v === "string")
               : [],
           );
-          const seededPrKey = prKeyFromDerivedFrom(matched.derivedFrom);
-          if (seededPrKey) prSet.add(seededPrKey);
           prSet.add(prKey);
-
           const distinctPrs = [...prSet];
-          lessonPrs[matched.hash] = distinctPrs;
-
-          if (distinctPrs.length >= RETRO_PROMOTION_MIN_PRS) {
-            const destination = resolvePromotionDestination(lesson);
-            const id = promotionId(destination, matched.category, matched.text);
-            const reason = `Recurring PR retro lesson observed across ${distinctPrs.length} PRs (${distinctPrs.join(", ")})`;
-            promotionsToQueue.push({
-              candidate: {
-                id,
-                destination,
-                category: matched.category,
-                text: matched.text,
-                reason,
-                evidenceCount: distinctPrs.length,
-                status: "proposed",
-                ...(lesson.trigger ? { trigger: lesson.trigger } : {}),
-                ...(lesson.action ? { action: lesson.action } : {}),
-                createdAt: new Date().toISOString(),
-              },
-              distinctPrs,
-              reason,
-            });
-          }
+          lessonPrs[hash] = distinctPrs;
+          recurrenceCounts.set(hash, distinctPrs.length);
         }
 
-        // Prune dead lessonPrs hashes (memories no longer present in scores) first so
-        // active memories NEVER lose PR recurrence evidence when the cap is reached.
         const lessonKeys = Object.keys(lessonPrs);
         if (lessonKeys.length > MAX_RETRO_STATE_ENTRIES) {
-          const activeScores = loadScores(cwd).entries;
-          const deadKeys = lessonKeys.filter((k) => !Object.prototype.hasOwnProperty.call(activeScores, k));
-          let excess = lessonKeys.length - MAX_RETRO_STATE_ENTRIES;
-          for (const deadKey of deadKeys) {
-            if (excess <= 0) break;
-            delete lessonPrs[deadKey];
-            excess -= 1;
+          let activeScores: Record<string, unknown> = {};
+          try {
+            activeScores = loadScores(cwd).entries;
+          } catch {
+            activeScores = {};
           }
-          // Only if still over cap (all active), keep active memories untouched rather than
-          // discarding live recurrence evidence.
+          let excess = lessonKeys.length - MAX_RETRO_STATE_ENTRIES;
+          // Pass 1: evict oldest single-PR keys that are neither active in memory nor in this batch.
+          for (const key of lessonKeys) {
+            if (excess <= 0) break;
+            const prs = lessonPrs[key];
+            const isRecurring = Array.isArray(prs) && prs.length >= RETRO_PROMOTION_MIN_PRS;
+            const isActive = Object.prototype.hasOwnProperty.call(activeScores, key);
+            if (!recurrenceCounts.has(key) && !isRecurring && !isActive) {
+              delete lessonPrs[key];
+              excess -= 1;
+            }
+          }
+          // Pass 2: if still over cap, evict remaining non-recurring, non-batch single-PR keys.
+          if (excess > 0) {
+            for (const key of Object.keys(lessonPrs)) {
+              if (excess <= 0) break;
+              const prs = lessonPrs[key];
+              const isRecurring = Array.isArray(prs) && prs.length >= RETRO_PROMOTION_MIN_PRS;
+              if (!recurrenceCounts.has(key) && !isRecurring) {
+                delete lessonPrs[key];
+                excess -= 1;
+              }
+            }
+          }
         }
 
         state.lessonPrs = lessonPrs;
         writeRetroStateAtomic(dataDir, state);
       });
 
-      // Enqueue / update promotion candidates outside `.pr-retro-state.json.lock`
-      // (promotion-queue.ts serializes its own `.promotions.md.lock`).
-      for (const { candidate, distinctPrs, reason } of promotionsToQueue) {
-        const newlyAdded = appendPromotions(cwd, [candidate]);
-        if (newlyAdded > 0) {
-          result.promoted += newlyAdded;
+      const result: DistillRetroResult = {
+        skipped: false,
+        parsed: lessons.length,
+        queued: 0,
+        duplicates: 0,
+        rejected: 0,
+      };
+      let failed = 0;
+
+      for (let i = 0; i < lessons.length; i += 1) {
+        const lesson = lessons[i]!;
+        const hash = entryHash(`- [${lesson.category}] ${lesson.text}`);
+        const evidenceCount = recurrenceCounts.get(hash) ?? 1;
+        const destination = resolveCandidateDestination(lesson, evidenceCount);
+        const derivedFrom = `pr-retro:pr-${prNumber};${normalizedRepo};${hash}`;
+
+        const status = appendLearningCandidate(cwd, {
+          source: "pr-retro",
+          pr: prKey,
+          category: lesson.category,
+          text: lesson.text,
+          ...(lesson.trigger ? { trigger: lesson.trigger } : {}),
+          ...(lesson.action ? { action: lesson.action } : {}),
+          destination,
+          evidenceCount,
+          derivedFrom,
+        });
+
+        if (status === "queued") result.queued += 1;
+        else if (status === "duplicate") result.duplicates += 1;
+        else if (status === "failed") {
+          failed += 1;
+          result.rejected += 1;
+          log.warn("pr_retro_lesson_enqueue_failed", {
+            prKey,
+            category: lesson.category,
+            status,
+          });
         } else {
-          const existing = loadPromotions(cwd).find((c) => c.id === candidate.id);
-          if (existing && existing.status === "proposed" && (existing.evidenceCount ?? 0) < distinctPrs.length) {
-            updatePromotionCandidates(cwd, [
-              { id: candidate.id, patch: { evidenceCount: distinctPrs.length, reason } },
-            ]);
-          }
+          result.rejected += 1;
+          log.warn("pr_retro_lesson_enqueue_invalid", {
+            prKey,
+            category: lesson.category,
+            status,
+          });
         }
       }
 
-      // Mark PR distillation complete only after memory writes, lessonPrs, and promotions succeed.
+      // Any transient queue failure ("failed") must keep the PR retryable instead
+      // of marking it distilled; already-queued entries dedup via derivedFrom on retry.
+      if (failed > 0) {
+        throw new Error(`Failed to enqueue ${failed} retro lesson(s) for ${prKey}`);
+      }
+
+      // Mark PR distillation complete only after enqueueing succeeds.
       withRetroStateLock(dataDir, () => {
         const state = readRetroStateFile(dataDir);
         const distilled = state.distilled ? { ...state.distilled } : {};
         distilled[prKey] = {
           at: new Date().toISOString(),
           parsed: result.parsed,
-          added: result.added,
-          reinforced: result.reinforced,
+          queued: result.queued,
+          duplicates: result.duplicates,
           rejected: result.rejected,
-          promoted: result.promoted,
         };
         const distilledKeys = Object.keys(distilled);
         if (distilledKeys.length > MAX_RETRO_STATE_ENTRIES) {
@@ -917,7 +815,7 @@ export async function distillRetroLessons(
         writeRetroStateAtomic(dataDir, state);
       });
 
-      log.info("pr_retro_lessons_distilled", { prKey, ...result });
+      log.info("pr_retro_lessons_queued", { prKey, ...result });
       return result;
     });
   } catch (err: unknown) {

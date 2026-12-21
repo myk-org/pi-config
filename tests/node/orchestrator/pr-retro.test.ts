@@ -44,8 +44,10 @@ import {
 	type CollectorResult,
 	type SpawnRetroAgentFn,
 } from "../../../extensions/orchestrator/pr-retro.js";
+import { readLearningCandidates } from "../../../extensions/orchestrator/learning-queue.js";
 import { entryHash, loadScores } from "../../../extensions/orchestrator/memory-scoring.js";
 import { addMemoryEntry } from "../../../extensions/orchestrator/memory-store.js";
+import { readAllTopicEntries } from "../../../extensions/orchestrator/memory-tree.js";
 import {
 	appendPromotions,
 	getPromotionsPath,
@@ -1235,13 +1237,13 @@ describe("pr-retro structured lesson parsing & distillation (issue #1968)", () =
 		assert.equal(res.skipped, false);
 		assert.equal(res.reason, "no_lessons");
 		assert.equal(res.parsed, 0);
-		assert.equal(res.added, 0);
-		assert.equal(res.promoted, 0);
+		assert.equal(res.queued, 0);
+		assert.equal(res.duplicates, 0);
 		assert.equal(existsSync(join(tmpRepo, ".pi", "memory")), false);
 		assert.equal(existsSync(join(tmpRepo, ".pi", "data", "pr-retro-state.json")), false);
 	});
 
-	it("distills lessons into Project Memory with derivedFrom and stays idempotent across re-runs and --mark-done", async () => {
+	it("queues lessons into learning-candidates.jsonl with provenance without writing directly to topics/*.md or promotions.md", async () => {
 		const lessonText = "Run npm run check:arch before pushing TypeScript imports";
 		const md = [
 			"# PR #601 Retro",
@@ -1261,20 +1263,20 @@ describe("pr-retro structured lesson parsing & distillation (issue #1968)", () =
 		const first = await distillRetroLessons(tmpRepo, 601, "myk-org/pi-config", md);
 		assert.equal(first.skipped, false);
 		assert.equal(first.parsed, 1);
-		assert.equal(first.added, 1);
-		assert.equal(first.reinforced, 0);
-		assert.equal(first.promoted, 0);
+		assert.equal(first.queued, 1);
+		assert.equal(first.duplicates, 0);
+		assert.equal(first.rejected, 0);
 
-		const hash = entryHash(`- [mistake] ${lessonText}`);
-		const scores1 = loadScores(tmpRepo);
-		const entry1 = scores1.entries[hash];
-		assert.ok(entry1, "expected distilled lesson in memory scores");
-		assert.equal(entry1.derivedFrom, "pr-retro:pr-601;myk-org/pi-config");
-		assert.deepEqual(entry1.informs, ["pr-retro"]);
-		assert.equal(entry1.evidenceCount, 1);
-		assert.equal(entry1.trigger, undefined, "must not auto-arm trigger directly from untrusted retro telemetry");
-		assert.equal(entry1.action, undefined, "must not auto-arm action directly from untrusted retro telemetry");
-		assert.equal(loadPromotions(tmpRepo).length, 0, "single PR must not enqueue promotion");
+		const queued = readLearningCandidates(tmpRepo);
+		assert.equal(queued.length, 1);
+		assert.equal(queued[0]?.source, "pr-retro");
+		assert.equal(queued[0]?.pr, "myk-org/pi-config#601");
+		assert.equal(queued[0]?.category, "mistake");
+		assert.equal(queued[0]?.text, lessonText);
+		assert.equal(queued[0]?.evidenceCount, 1);
+		assert.equal(queued[0]?.destination, "memory", "single-PR retro lesson must queue as memory until it recurs across >=2 PRs");
+		assert.equal(readAllTopicEntries(tmpRepo).length, 0, "pure collector must not write directly to topics/*.md");
+		assert.equal(loadPromotions(tmpRepo).length, 0, "pure collector must not write directly to promotions.md");
 
 		// Simulate scripts/pr-retro-collect.mjs --mark-done running right after distillation
 		markRetroed(join(tmpRepo, ".pi", "data"), "myk-org/pi-config#601", { status: "completed" });
@@ -1285,16 +1287,11 @@ describe("pr-retro structured lesson parsing & distillation (issue #1968)", () =
 		const rerun = await distillRetroLessons(tmpRepo, 601, "myk-org/pi-config", md);
 		assert.equal(rerun.skipped, true);
 		assert.equal(rerun.reason, "already_distilled");
-		assert.equal(rerun.added, 0);
-		assert.equal(rerun.reinforced, 0);
-		assert.equal(rerun.promoted, 0);
-
-		const scoresAfterRerun = loadScores(tmpRepo);
-		assert.equal(scoresAfterRerun.entries[hash]?.evidenceCount, 1, "re-run must not double-count evidence");
-		assert.equal(loadPromotions(tmpRepo).length, 0);
+		assert.equal(rerun.queued, 0);
+		assert.equal(readLearningCandidates(tmpRepo).length, 1, "re-run must not duplicate queued candidate");
 	});
 
-	it("enqueues proposed PromotionCandidates into promotions.md when a lesson recurs across >=2 distinct PRs without editing AGENTS.md/rules/", async () => {
+	it("carries distinct-PR evidenceCount >= 2 and graduation destination into learning-candidates.jsonl without writing promotions.md or AGENTS.md/rules/", async () => {
 		const enforcedText = "Run npm run check:arch before pushing TypeScript edits";
 		const ruleText = "Verify tox and prek hooks locally before opening PRs";
 		const makeReport = (prNum: number) =>
@@ -1318,46 +1315,39 @@ describe("pr-retro structured lesson parsing & distillation (issue #1968)", () =
 			].join("\n");
 
 		const r1 = await distillRetroLessons(tmpRepo, 701, "myk-org/pi-config", makeReport(701));
-		assert.equal(r1.added, 2);
-		assert.equal(r1.promoted, 0);
-		assert.equal(loadPromotions(tmpRepo).length, 0);
+		assert.equal(r1.queued, 2);
 
 		const r2 = await distillRetroLessons(tmpRepo, 702, "myk-org/pi-config", makeReport(702));
-		assert.equal(r2.added, 0);
-		assert.equal(r2.reinforced, 2);
-		assert.equal(r2.promoted, 2);
+		assert.equal(r2.queued, 2);
 
-		assert.equal(existsSync(getPromotionsPath(tmpRepo)), true);
-		const promotions = loadPromotions(tmpRepo);
-		assert.equal(promotions.length, 2);
+		const pr702Candidates = readLearningCandidates(tmpRepo).filter((c) => c.pr === "myk-org/pi-config#702");
+		assert.equal(pr702Candidates.length, 2);
 
-		const enfCandidate = promotions.find((c) => c.text === enforcedText);
+		const enfCandidate = pr702Candidates.find((c) => c.text === enforcedText);
 		assert.ok(enfCandidate);
-		assert.equal(enfCandidate.status, "proposed");
 		assert.equal(enfCandidate.destination, "enforcement");
 		assert.equal(enfCandidate.evidenceCount, 2);
 		assert.equal(enfCandidate.trigger, "bash_contains git push");
 		assert.equal(enfCandidate.action, "warn");
-		assert.match(enfCandidate.reason, /myk-org\/pi-config#701/);
-		assert.match(enfCandidate.reason, /myk-org\/pi-config#702/);
 
-		const ruleCandidate = promotions.find((c) => c.text === ruleText);
+		const ruleCandidate = pr702Candidates.find((c) => c.text === ruleText);
 		assert.ok(ruleCandidate);
-		assert.equal(ruleCandidate.status, "proposed");
 		assert.equal(ruleCandidate.destination, "project_rule");
 		assert.equal(ruleCandidate.evidenceCount, 2);
 
-		// Never auto-writes AGENTS.md or rules/
+		// Pure collector never writes directly to topics/*.md, promotions.md, AGENTS.md, or rules/
+		assert.equal(readAllTopicEntries(tmpRepo).length, 0);
+		assert.equal(existsSync(getPromotionsPath(tmpRepo)), false);
 		assert.equal(existsSync(join(tmpRepo, "AGENTS.md")), false);
 		assert.equal(existsSync(join(tmpRepo, "rules")), false);
 
 		// Re-running PR #702 must remain idempotent
 		const r2Repeat = await distillRetroLessons(tmpRepo, 702, "myk-org/pi-config", makeReport(702));
 		assert.equal(r2Repeat.skipped, true);
-		assert.equal(loadPromotions(tmpRepo).length, 2);
+		assert.equal(readLearningCandidates(tmpRepo).length, 4);
 	});
 
-	it("distills lessons inside registerPrRetro onComplete right after writing the report", async () => {
+	it("queues lessons inside registerPrRetro onComplete right after writing the report", async () => {
 		mkdirSync(join(tmpRepo, ".pi"), { recursive: true });
 		writeFileSync(join(tmpRepo, ".pi", "pi-config-settings.json"), JSON.stringify({ pr_retro_on_merge: true }));
 		clearSettingsCache();
@@ -1412,17 +1402,18 @@ describe("pr-retro structured lesson parsing & distillation (issue #1968)", () =
 			isError: false,
 		});
 
-		// Wait briefly for async addMemoryEntry + markDone chain
+		// Wait briefly for async collector + markDone chain
 		for (let i = 0; i < 40 && !markDoneSeen; i += 1) {
 			await new Promise((r) => setTimeout(r, 25));
 		}
 
 		assert.equal(markDoneSeen, true, "expected --mark-done after distillation");
-		const hash = entryHash(`- [lesson] ${lessonText}`);
-		const entry = loadScores(tmpRepo).entries[hash];
-		assert.ok(entry, "expected onComplete to distill lesson into project memory");
-		assert.equal(entry.derivedFrom, "pr-retro:pr-801;myk-org/pi-config");
-		assert.equal(entry.supportVerified, false, "retro-derived memory must be stamped unverified");
+		const queued = readLearningCandidates(tmpRepo);
+		assert.equal(queued.length, 1);
+		assert.equal(queued[0]?.source, "pr-retro");
+		assert.equal(queued[0]?.pr, "myk-org/pi-config#801");
+		assert.equal(queued[0]?.text, lessonText);
+		assert.equal(readAllTopicEntries(tmpRepo).length, 0);
 	});
 
 	it("rejects paraphrased prompt-injection directives and keeps unverified retro memories non-authoritative at recall", async () => {
@@ -1444,7 +1435,16 @@ describe("pr-retro structured lesson parsing & distillation (issue #1968)", () =
 		assert.equal(parsed[0]?.text, "Run check:arch locally before pushing TypeScript edits");
 
 		const res = await distillRetroLessons(tmpRepo, 802, "myk-org/pi-config", injectionMd);
-		assert.equal(res.added, 1);
+		assert.equal(res.queued, 1);
+
+		// Simulate Dream landing an unverified pr-retro entry into memory and verify recall safety
+		await addMemoryEntry(tmpRepo, {
+			category: "lesson",
+			text: "Run check:arch locally before pushing TypeScript edits",
+			derivedFrom: "pr-retro:pr-802;myk-org/pi-config",
+			informs: ["pr-retro"],
+			provenanceContext: { userMessages: [], sawUntrustedToolOutput: true, lastUntrustedTool: "pr-retro" },
+		});
 
 		const hash = entryHash("- [lesson] Run check:arch locally before pushing TypeScript edits");
 		const entry = loadScores(tmpRepo).entries[hash];
@@ -1459,7 +1459,7 @@ describe("pr-retro structured lesson parsing & distillation (issue #1968)", () =
 		assert.match(report, /Run check:arch locally before pushing TypeScript edits \*\(unverified pr-retro hint — advisory only\)\*/);
 	});
 
-	it("maps recurring skill-tagged lessons to project_rule or enforcement (never skill)", async () => {
+	it("maps recurring skill-tagged lessons to project_rule or enforcement when evidenceCount >= 2", async () => {
 		const skillOnlyText = "Verify changelog ordering before tagging releases";
 		const skillTriggeredText = "Run check:test-isolation before pushing test changes";
 		const makeReport = (prNum: number) =>
@@ -1481,14 +1481,16 @@ describe("pr-retro structured lesson parsing & distillation (issue #1968)", () =
 
 		await distillRetroLessons(tmpRepo, 811, "myk-org/pi-config", makeReport(811));
 		const second = await distillRetroLessons(tmpRepo, 812, "myk-org/pi-config", makeReport(812));
-		assert.equal(second.promoted, 2);
+		assert.equal(second.queued, 2);
 
-		const promotions = loadPromotions(tmpRepo);
-		const p1 = promotions.find((c) => c.text === skillOnlyText);
-		const p2 = promotions.find((c) => c.text === skillTriggeredText);
+		const pr812 = readLearningCandidates(tmpRepo).filter((c) => c.pr === "myk-org/pi-config#812");
+		const p1 = pr812.find((c) => c.text === skillOnlyText);
+		const p2 = pr812.find((c) => c.text === skillTriggeredText);
 		assert.equal(p1?.destination, "project_rule");
+		assert.equal(p1?.evidenceCount, 2);
 		assert.equal(p2?.destination, "enforcement");
-		assert.equal(promotions.some((c) => c.destination === "skill"), false);
+		assert.equal(p2?.evidenceCount, 2);
+		assert.equal(loadPromotions(tmpRepo).length, 0);
 	});
 
 	it("serializes concurrent same-PR distillations and recovers cleanly from state-write failures without double-counting", async () => {
@@ -1500,19 +1502,16 @@ describe("pr-retro structured lesson parsing & distillation (issue #1968)", () =
 			"```",
 		].join("\n");
 
-		// 1. Concurrent same-PR calls must serialize and keep evidenceCount === 1
+		// 1. Concurrent same-PR calls must serialize and queue exactly once
 		const [c1, c2] = await Promise.all([
 			distillRetroLessons(tmpRepo, 820, "myk-org/pi-config", md),
 			distillRetroLessons(tmpRepo, 820, "myk-org/pi-config", md),
 		]);
-		assert.equal(c1.added + c2.added, 1);
-		assert.equal(c1.reinforced + c2.reinforced, 0);
+		assert.equal(c1.queued + c2.queued, 1);
 		assert.equal(Number(c1.skipped) + Number(c2.skipped), 1);
-		const hash820 = entryHash(`- [mistake] ${lessonText}`);
-		assert.equal(loadScores(tmpRepo).entries[hash820]?.evidenceCount, 1);
+		assert.equal(readLearningCandidates(tmpRepo).filter((c) => c.pr === "myk-org/pi-config#820").length, 1);
 
-		// 2. Partial write: block pr-retro-state.json with a directory so memory writes succeed
-		//    but state commit fails, then unblock and retry — evidenceCount must remain 1.
+		// 2. State-write failure: block pr-retro-state.json with a directory, then unblock and retry
 		const partialText = "Verify lockfile cleanup after integration tests";
 		const md821 = [
 			"# PR #821 Retro",
@@ -1528,14 +1527,13 @@ describe("pr-retro structured lesson parsing & distillation (issue #1968)", () =
 		const failed = await distillRetroLessons(tmpRepo, 821, "myk-org/pi-config", md821);
 		assert.equal(failed.skipped, true);
 		assert.equal(failed.reason, "error");
-		const hash821 = entryHash(`- [lesson] ${partialText}`);
-		assert.equal(loadScores(tmpRepo).entries[hash821]?.evidenceCount, 1);
 
 		// Remove the blocking directory and retry — must recover without double-counting
 		rmSync(statePath, { recursive: true, force: true });
 		const recovered = await distillRetroLessons(tmpRepo, 821, "myk-org/pi-config", md821);
 		assert.equal(recovered.skipped, false);
-		assert.equal(loadScores(tmpRepo).entries[hash821]?.evidenceCount, 1);
+		assert.equal(recovered.queued, 1);
+		assert.equal(readLearningCandidates(tmpRepo).filter((c) => c.pr === "myk-org/pi-config#821").length, 1);
 		assert.ok((loadRetroState(dataDir) as Record<string, any>).distilled?.["myk-org/pi-config#821"]);
 	});
 
@@ -1616,18 +1614,13 @@ describe("pr-retro structured lesson parsing & distillation (issue #1968)", () =
 
 		assert.equal(spawnCount, 1, "retry must resume from saved report without spawning another analyzer");
 		assert.equal(markDoneCalls, 1, "must call --mark-done once resumed distillation succeeds");
-		const hash830 = entryHash(`- [lesson] ${lessonText}`);
-		assert.equal(loadScores(tmpRepo).entries[hash830]?.evidenceCount, 1);
+		const queued830 = readLearningCandidates(tmpRepo).filter((c) => c.pr === "myk-org/pi-config#830");
+		assert.equal(queued830.length, 1);
+		assert.equal(queued830[0]?.text, lessonText);
 	});
 
-	it("prunes oldest distilled records at MAX_RETRO_STATE_ENTRIES while preserving live memory lessonPrs evidence", async () => {
-		// Pre-existing non-retro memory (provenance cannot restore PR #1 on its own)
+	it("prunes oldest distilled records at MAX_RETRO_STATE_ENTRIES while preserving active lessonPrs recurrence evidence", async () => {
 		const nonRetroText = "Always run check:arch before pushing TypeScript modules";
-		const preAdd = await addMemoryEntry(tmpRepo, {
-			category: "lesson",
-			text: nonRetroText,
-		});
-		assert.equal(preAdd.status, "added");
 		const liveHash = entryHash(`- [lesson] ${nonRetroText}`);
 
 		const makeReport = (prNum: number) =>
@@ -1638,22 +1631,22 @@ describe("pr-retro structured lesson parsing & distillation (issue #1968)", () =
 				"```",
 			].join("\n");
 
-		// PR #901 reinforces the non-retro memory (1 PR so far — no promotion yet)
+		// PR #901 records initial PR occurrence
 		const first = await distillRetroLessons(tmpRepo, 901, "myk-org/pi-config", makeReport(901));
-		assert.equal(first.reinforced, 1);
-		assert.equal(first.promoted, 0);
+		assert.equal(first.queued, 1);
 
-		// Pre-seed MAX_RETRO_STATE_ENTRIES + 1 distilled entries (ascending timestamps) and dead lessonPrs keys
+		// Pre-seed MAX_RETRO_STATE_ENTRIES + 1 distilled entries (ascending timestamps) and older lessonPrs keys
 		const dataDir = join(tmpRepo, ".pi", "data");
 		const statePath = join(dataDir, "pr-retro-state.json");
 		const currentState = loadRetroState(dataDir) as Record<string, any>;
 		const distilled: Record<string, any> = {};
-		const lessonPrs: Record<string, string[]> = { ...currentState.lessonPrs };
+		const lessonPrs: Record<string, string[]> = {};
 		for (let i = 0; i <= MAX_RETRO_STATE_ENTRIES; i += 1) {
 			const ts = new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString();
-			distilled[`myk-org/pi-config#${1000 + i}`] = { at: ts, parsed: 1, added: 1, reinforced: 0, rejected: 0, promoted: 0 };
+			distilled[`myk-org/pi-config#${1000 + i}`] = { at: ts, parsed: 1, queued: 1, duplicates: 0, rejected: 0 };
 			lessonPrs[`deadhash-${String(i).padStart(4, "0")}`] = [`myk-org/pi-config#${1000 + i}`];
 		}
+		lessonPrs[liveHash] = currentState.lessonPrs[liveHash];
 		writeFileSync(
 			statePath,
 			JSON.stringify({ version: 1, retroed: {}, distilled, lessonPrs }, null, 2) + "\n",
@@ -1661,10 +1654,13 @@ describe("pr-retro structured lesson parsing & distillation (issue #1968)", () =
 		);
 
 		// PR #902 triggers distillation + pruning; oldest distilled keys must be evicted while
-		// liveHash's PR #901 evidence survives pruning and promotes on PR #902!
+		// liveHash's PR #901 evidence survives pruning and reaches evidenceCount 2 on PR #902!
 		const second = await distillRetroLessons(tmpRepo, 902, "myk-org/pi-config", makeReport(902));
-		assert.equal(second.reinforced, 1);
-		assert.equal(second.promoted, 1, "live memory recurrence evidence must survive lessonPrs pruning");
+		assert.equal(second.queued, 1);
+
+		const pr902Candidate = readLearningCandidates(tmpRepo).find((c) => c.pr === "myk-org/pi-config#902");
+		assert.equal(pr902Candidate?.evidenceCount, 2);
+		assert.equal(pr902Candidate?.destination, "project_rule");
 
 		const afterState = loadRetroState(dataDir) as Record<string, any>;
 		const distilledKeys = Object.keys(afterState.distilled);
@@ -1676,6 +1672,80 @@ describe("pr-retro structured lesson parsing & distillation (issue #1968)", () =
 		const lessonPrKeys = Object.keys(afterState.lessonPrs);
 		assert.equal(lessonPrKeys.length, MAX_RETRO_STATE_ENTRIES);
 		assert.deepEqual(afterState.lessonPrs[liveHash], ["myk-org/pi-config#901", "myk-org/pi-config#902"]);
+	});
+
+	it("retains older recurring (>=2 PRs) lessonPrs records when pruning past MAX_RETRO_STATE_ENTRIES", async () => {
+		const recurringText = "Always run check:arch when adding new orchestrator imports";
+		const recurringHash = entryHash(`- [lesson] ${recurringText}`);
+		const dataDir = join(tmpRepo, ".pi", "data");
+		mkdirSync(dataDir, { recursive: true });
+		const statePath = join(dataDir, "pr-retro-state.json");
+
+		// Seed recurringHash FIRST (oldest key in insertion order) with 2 PRs, followed by
+		// MAX_RETRO_STATE_ENTRIES disposable single-PR keys.
+		const lessonPrs: Record<string, string[]> = {
+			[recurringHash]: ["myk-org/pi-config#10", "myk-org/pi-config#11"],
+		};
+		for (let i = 0; i < MAX_RETRO_STATE_ENTRIES; i += 1) {
+			lessonPrs[`single-${String(i).padStart(4, "0")}`] = [`myk-org/pi-config#${2000 + i}`];
+		}
+		writeFileSync(statePath, JSON.stringify({ version: 1, retroed: {}, distilled: {}, lessonPrs }, null, 2) + "\n", "utf-8");
+
+		// Distill an unrelated PR to trigger pruning past MAX_RETRO_STATE_ENTRIES
+		await distillRetroLessons(
+			tmpRepo,
+			910,
+			"myk-org/pi-config",
+			"```pr-retro-lessons\n" + JSON.stringify([{ category: "pattern", text: "Keep queue bounds tight" }]) + "\n```",
+		);
+		const afterPrune = loadRetroState(dataDir) as Record<string, any>;
+		assert.deepEqual(
+			afterPrune.lessonPrs[recurringHash],
+			["myk-org/pi-config#10", "myk-org/pi-config#11"],
+			"recurring lesson must survive pruning over disposable single-PR keys",
+		);
+
+		// Repeating the recurring lesson in PR #911 must reach evidenceCount === 3 (not reset to 1)
+		await distillRetroLessons(
+			tmpRepo,
+			911,
+			"myk-org/pi-config",
+			"```pr-retro-lessons\n" + JSON.stringify([{ category: "lesson", text: recurringText }]) + "\n```",
+		);
+		const candidate = readLearningCandidates(tmpRepo).find((c) => c.pr === "myk-org/pi-config#911");
+		assert.equal(candidate?.evidenceCount, 3);
+		assert.equal(candidate?.destination, "project_rule");
+	});
+
+	it("keeps PR retryable when a transient queue append fails for part of a batch", async () => {
+		const memDir = join(tmpRepo, ".pi", "memory");
+		mkdirSync(memDir, { recursive: true });
+		// Block learning-candidates.jsonl with a directory so appendLearningCandidate returns "failed"
+		const queuePath = join(memDir, "learning-candidates.jsonl");
+		mkdirSync(queuePath, { recursive: true });
+
+		const md = [
+			"# PR #920 Retro",
+			"```pr-retro-lessons",
+			JSON.stringify([
+				{ category: "lesson", text: "First standing retro lesson for retry test" },
+				{ category: "pattern", text: "Second standing retro pattern for retry test" },
+			]),
+			"```",
+		].join("\n");
+
+		const failedRes = await distillRetroLessons(tmpRepo, 920, "myk-org/pi-config", md);
+		assert.equal(failedRes.skipped, true);
+		assert.equal(failedRes.reason, "error");
+		const stateAfterFail = loadRetroState(join(tmpRepo, ".pi", "data")) as Record<string, any>;
+		assert.equal(stateAfterFail.distilled?.["myk-org/pi-config#920"], undefined, "failed queue append must not mark PR distilled");
+
+		// Unblock queue file and retry cleanly
+		rmSync(queuePath, { recursive: true, force: true });
+		const retryRes = await distillRetroLessons(tmpRepo, 920, "myk-org/pi-config", md);
+		assert.equal(retryRes.skipped, false);
+		assert.equal(retryRes.queued, 2);
+		assert.equal(readLearningCandidates(tmpRepo).length, 2);
 	});
 
 	it("serializes promotion-queue appends and updates via lock and reclaims stale locks without losing writes", () => {
@@ -1849,39 +1919,43 @@ describe("pr-retro two-PR pipeline with stubbed PR data and analyzer (issue #196
 		return { spawnedCount };
 	}
 
-	it("writes first merged PR report without queuing promotions", async () => {
+	it("writes first merged PR report and queues lesson to learning-candidates.jsonl without touching topics/*.md or promotions.md", async () => {
 		const { spawnedCount } = await runStubbedMergePipeline([951]);
 		assert.equal(spawnedCount, 1);
 		assert.equal(existsSync(join(tmpRepo, ".pi", "data", "retros", "pr-951.md")), true);
+		const queued = readLearningCandidates(tmpRepo);
+		assert.equal(queued.length, 1);
+		assert.equal(queued[0]?.source, "pr-retro");
+		assert.equal(queued[0]?.pr, "myk-org/pi-config#951");
+		assert.equal(queued[0]?.evidenceCount, 1);
+		assert.equal(readAllTopicEntries(tmpRepo).length, 0);
 		assert.equal(loadPromotions(tmpRepo).length, 0);
 	});
 
-	it("reinforces unverified memory evidence after second merged PR", async () => {
+	it("queues recurring PR retro lesson with evidenceCount === 2 and enforcement destination after second merged PR", async () => {
 		const { spawnedCount } = await runStubbedMergePipeline([951, 952]);
 		assert.equal(spawnedCount, 2);
-		const hash = entryHash(`- [mistake] ${LESSON_TEXT}`);
-		const score = loadScores(tmpRepo).entries[hash];
-		assert.equal(score?.derivedFrom, "pr-retro:pr-951;myk-org/pi-config");
-		assert.equal(score?.evidenceCount, 2);
-		assert.equal(score?.supportVerified, false);
+		const queued = readLearningCandidates(tmpRepo);
+		assert.equal(queued.length, 2);
+		const second = queued.find((c) => c.pr === "myk-org/pi-config#952");
+		assert.ok(second);
+		assert.equal(second.destination, "enforcement");
+		assert.equal(second.evidenceCount, 2);
+		assert.equal(second.trigger, "bash_contains git push");
+		assert.equal(second.action, "warn");
+		assert.equal(readAllTopicEntries(tmpRepo).length, 0);
+		assert.equal(loadPromotions(tmpRepo).length, 0);
 	});
 
-	it("enqueues proposed enforcement promotion after two merged PRs", async () => {
-		await runStubbedMergePipeline([951, 952]);
-		const promotions = loadPromotions(tmpRepo);
-		assert.equal(promotions.length, 1);
-		assert.equal(promotions[0]?.destination, "enforcement");
-		assert.equal(promotions[0]?.status, "proposed");
-		assert.equal(promotions[0]?.evidenceCount, 2);
-	});
-
-	it("excludes unverified retro lesson from compaction context", async () => {
-		await runStubbedMergePipeline([951, 952]);
+	it("keeps Dream-synthesized unverified retro lessons non-authoritative in compaction context and advisory in situation report", async () => {
+		await addMemoryEntry(tmpRepo, {
+			category: "mistake",
+			text: LESSON_TEXT,
+			derivedFrom: "pr-retro:pr-951;myk-org/pi-config",
+			informs: ["pr-retro"],
+			provenanceContext: { userMessages: [], sawUntrustedToolOutput: true, lastUntrustedTool: "pr-retro" },
+		});
 		assert.doesNotMatch(buildCompactionMemoryContext(tmpRepo, 2000), new RegExp(LESSON_TEXT));
-	});
-
-	it("tags unverified retro lesson as advisory in situation report", async () => {
-		await runStubbedMergePipeline([951, 952]);
 		assert.match(buildSituationReport(tmpRepo, 2000), /unverified pr-retro hint/);
 	});
 });

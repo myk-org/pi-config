@@ -19,6 +19,7 @@ The memory system is local, file-backed, and layered. Topic files are the source
 | Embedding store | Local 384-dim `Float32Array` BLOB vectors for semantic matching | `.pi/data/state.db` (`embedding_meta` + `embeddings` tables) | Lets Pi retrieve related memories even when the wording changes, ~4× smaller than JSON float arrays. Legacy `.pi/memory/embeddings.jsonl` and `embeddings.json` are auto-migrated once on first access. |
 | Situation report | Token-budgeted summary for prompt injection | Built at runtime | Determines what memory the agent actually sees during a turn. |
 | Promotion queue | Candidates for skills, enforcement, or project rules | `.pi/memory/promotions.md` | Captures repeated patterns that may deserve stronger structure. |
+| Candidate queues | Bounded collector queues for preferences, procedures, and PR retro / code-review learnings | `.pi/memory/{preference,procedure,learning}-candidates.jsonl` | Keeps background collectors decoupled from `topics/*.md` and `promotions.md` so Dream is the single synthesizer (#1974). |
 | Provenance pending / sidecar | Source-session and verified user-quote metadata | `.pi/data/state.db` (`kv_state` key `memory-provenance`) + optional dream sidecar `.pi/memory/provenance-pending.jsonl` | Preserves where a memory came from without letting background jobs edit the score store directly. |
 | Zero-LLM lint & archive | Last deterministic lint counts and archived expired/stale entries | `.pi/data/state.db` (`kv_state` key `memory-lint`) + `.pi/memory/archived.jsonl` | Cleans expired, stale single-evidence, and normalized duplicate entries before LLM dreaming without losing archived history. |
 
@@ -66,7 +67,8 @@ Every layer is a standalone module under `extensions/orchestrator/`:
 | Session search | `session-search.ts` | Keyword index over past conversation summaries. |
 | Enforcement rules | `enforcement-rules.ts` | Code-enforced memories (triggers, actions, verifiers). |
 | Promotion queue | `promotion-queue.ts` | Graduates high-evidence memories into stronger structures. |
-| Preference extractor | `preference-extractor.ts` | Detects stated preferences in conversation and records them. |
+| Preference extractor | `preference-extractor.ts` | Detects stated preferences in conversation and queues them in `preference-candidates.jsonl`. |
+| Learning queue | `learning-queue.ts` | Crash-safe locked `.pi/memory/learning-candidates.jsonl` queue (max 200 entries) fed by pure collectors (`review-learning.ts` Part A, `pr-retro.ts`) and drained on Dream success (#1974). |
 | Query classifier | `memory-query-class.ts` | Classifies the prompt to bias injection priorities. |
 | Project instruction recall | `agents-md-recall.ts` | Zero-LLM, mtime-cached parser and relevance scorer that surfaces up to 2 bullets (`<= 300` chars) from project `AGENTS.md` / `CLAUDE.md` in long or post-compaction sessions without copying them into `.pi/memory/` (#1975). |
 
@@ -270,6 +272,15 @@ Similarly, `skill-maintenance.ts` silently queues sanitized multi-step or owner-
 to read alongside past sessions — discarding one-off/task-scoped tasks and promoting only genuinely reusable
 recurring workflows into `.pi/skills/<name>/SKILL.md` or `.pi/memory/promotions.md`, after which `onComplete` drains the processed entries under the same lock while preserving concurrent appends.
 
+### Collector → Dream Synthesizer invariant (#1974)
+
+Background learning collectors never race directly into `topics/*.md` or `promotions.md`:
+
+- **Pure collectors:** `review-learning.ts` (Part A distillation) and `pr-retro.ts` (`distillRetroLessons`) filter out conversational review chatter and append compact `<=100`-char entries to `.pi/memory/learning-candidates.jsonl` (capped at 200 entries under the shared crash-safe queue lock via `learning-queue.ts`).
+- **Dream as single synthesizer:** `dreaming.ts` watches `preference-candidates.jsonl`, `procedure-candidates.jsonl`, and `learning-candidates.jsonl` in `DREAM_CANDIDATE_QUEUES`. Pending `learning-candidates.jsonl` entries wake `hasPendingCandidateEntries()`, surface in `extractDreamSessionDeltaExcerpt()`, and bypass the trivial-session skip so Dream consolidates them in Step `3d` alongside session extractions into one crisp `<=100`-char entry per distinct issue (respecting `<20 entries/topic`) and proposes `.pi/memory/promotions.md` graduations when mistakes recur across `>= 2` PRs or sessions (never auto-editing `rules/`). `onComplete` drains only the snapshotted lines on success and preserves queued entries on worker failure.
+- **Strict immutability boundary:** `restoreProtectedTopicLines()` restores only `*(pinned)*` and `*(enforced)*` entries verbatim — unpinned/unenforced review and retro lessons remain consolidatable and prunable by Dream so topics stay clean and under `<20` entries.
+- **Immediate interactive & read-only paths:** explicit interactive `memory_add` still writes directly to `topics/*.md` so mid-session user pins take effect immediately, and write-time `<review-lessons>` recall still queries `.pi/data/reviews.db` read-only with conversational chatter filtered at both extraction and recall time.
+
 ### The write path guards against bad memories
 
 Every producer — `memory_add`, `memory_edit`, `memory_remove`, promotions, dreaming restores, lint repairs, and rebuilds — funnels through `memory-store.ts` (with contradiction heuristics isolated in `memory-contradiction.ts`), which enforces,
@@ -367,16 +378,15 @@ In the trusted TypeScript `onComplete` boundary (`parseRetroLessons` / `distillR
 
 - The parser validates the schema strictly, caps output to 3 lessons, trims text to `<=100` chars, strips
   ANSI/control/delimiter markers, drops prompt-injection directives, and fails safely on missing or malformed JSON.
-- Valid lessons are persisted through `addMemoryEntry()` with provenance `derivedFrom: "pr-retro:pr-<N>;<owner>/<repo>"`,
-  `informs: ["pr-retro"]`, and untrusted provenance (`supportVerified: false`), reusing duplicate detection and
-  auto-reinforcement without auto-arming live enforcement triggers or elevating unverified retro notes into authoritative
-  compaction instructions.
+- As a **pure collector** (#1974), `distillRetroLessons` appends sanitized lessons into `.pi/memory/learning-candidates.jsonl`
+  with `source: "pr-retro"`, `pr: "<owner>/<repo>#<N>"`, `derivedFrom: "pr-retro:pr-<N>;<owner>/<repo>"`, and distinct-PR
+  `evidenceCount` — never writing directly to `topics/*.md` or `.pi/memory/promotions.md`.
 - Distillation state (`distilled` and `lessonPrs`) is tracked idempotently in `.pi/data/pr-retro-state.json` under the
   shared state and distillation locks so concurrent runs, retries, and partial-write recoveries never double-count.
-- When a `pr-retro:*` lesson is observed across `>= 2` distinct PRs, a `status: proposed` `PromotionCandidate` is
-  enqueued into `.pi/memory/promotions.md` (serialized under `.promotions.md.lock`, destination `enforcement` when
-  explicit or when `trigger` + `action` are present, otherwise `project_rule`) — never auto-editing `AGENTS.md` or
-  `rules/`.
+- When a `pr-retro:*` lesson recurs across `>= 2` distinct PRs, the queued candidate carries `evidenceCount >= 2` and its
+  suggested graduation destination (`enforcement` when explicit or when `trigger` + `action` are present, otherwise
+  `project_rule`) so Dream Step `3d` consolidates topics and proposes a `status: proposed` candidate in
+  `.pi/memory/promotions.md` — never auto-editing `AGENTS.md` or `rules/`.
 
 A few important boundaries keep this safe:
 

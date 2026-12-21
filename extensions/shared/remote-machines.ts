@@ -61,6 +61,7 @@ export interface RemoteMachineRexStatus {
   localVersion: string | null;
   remoteVersion: string | null;
   apiRev: number | null;
+  hostId?: string | null;
   error: string | null;
   versionMismatch?: boolean;
   localNormalizedVersion?: string | null;

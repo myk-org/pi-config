@@ -26,7 +26,12 @@ import {
 import { initialActivityState } from "../extensions/pidash/activity-state.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { sanitizeDecisionModelStats } from "../extensions/shared/decision-model.ts";
-import { normalizeSessionCostUsd, normalizeSessionUsageTotals } from "../extensions/shared/session-usage.ts";
+import {
+  normalizeSessionCostUsd,
+  normalizeSessionUsageTotals,
+  normalizeTokenUsage,
+  tokenUsageEqual,
+} from "../extensions/shared/session-usage.ts";
 
 const log = createLogger("pidash");
 
@@ -200,8 +205,8 @@ export function classifyBrowserBroadcastAccess(opts: {
 
 /**
  * Redact private spend/usage telemetry (`sessionCostUsd`, `sessionUsageTotals`,
- * `decisionModelStats`) only when a loopback-bound daemon receives a non-loopback
- * caller; when `listenAddress` is non-loopback, returns `session` unmodified.
+ * `tokens`, `decisionModelStats`) only when a loopback-bound daemon receives a
+ * non-loopback caller; when `listenAddress` is non-loopback, returns `session` unmodified.
  */
 export function sanitizeSessionForRemoteViewer<T extends object>(
   session: T,
@@ -215,10 +220,18 @@ export function sanitizeSessionForRemoteViewer<T extends object>(
   });
   if (access.allowed) return session;
   const record = session as Record<string, unknown>;
-  if (!("sessionCostUsd" in record) && !("sessionUsageTotals" in record) && !("decisionModelStats" in record)) return session;
+  if (
+    !("sessionCostUsd" in record) &&
+    !("sessionUsageTotals" in record) &&
+    !("tokens" in record) &&
+    !("decisionModelStats" in record)
+  ) {
+    return session;
+  }
   const sanitized = { ...record };
   delete sanitized.sessionCostUsd;
   delete sanitized.sessionUsageTotals;
+  delete sanitized.tokens;
   delete sanitized.decisionModelStats;
   return sanitized as T;
 }
@@ -240,6 +253,7 @@ export function buildSessionUpdatedBroadcast(
     afkActivatedAt?: unknown;
     sessionCostUsd?: unknown;
     sessionUsageTotals?: unknown;
+    tokens?: unknown;
     decisionModelStats?: unknown;
   },
 ): { type: "session_updated"; session: Record<string, unknown> } {
@@ -254,6 +268,7 @@ export function buildSessionUpdatedBroadcast(
   if (parsed?.afkActive === false || parsed?.afkActivatedAt === null) wire.afkActivatedAt = null;
   if (parsed?.sessionCostUsd === null) wire.sessionCostUsd = null;
   if (parsed?.sessionUsageTotals === null) wire.sessionUsageTotals = null;
+  if (parsed?.tokens === null) wire.tokens = null;
   if (parsed?.decisionModelStats === null) wire.decisionModelStats = null;
   return { type: "session_updated", session: wire };
 }
@@ -894,7 +909,7 @@ export function createSessionViewState(
     asyncMsgs: new Map(),
     lastUserText: "",
     model: session?.model || "",
-    tokens: null,
+    tokens: session?.tokens ? { ...session.tokens } : null,
     streaming: session?.streaming === true,
     queuedCount: 0,
     streamingBehavior: null,
@@ -1083,7 +1098,10 @@ export function applyEventToViewState(
     state.tool = { id: "", name: "", startTs: 0, callId: "" };
     state.asyncMsgs.clear();
     state.lastUserText = "";
-    state.tokens = null;
+    // Preserve latest tokens across replay so mid-replay snapshots never flash null (#1981).
+    if (!state.tokens && client.session.tokens) {
+      state.tokens = { ...client.session.tokens };
+    }
     state.queuedCount = 0;
     state.streamingBehavior = null;
     state.model = client.session.model || "";
@@ -1111,7 +1129,16 @@ export function applyEventToViewState(
     onQueuedReset: () => { state.queuedCount = 0; },
     onStreamingBehavior: (behavior) => { state.streamingBehavior = behavior; },
     onModel: (model) => { state.model = model; },
-    onTokens: (tokens) => { state.tokens = tokens; },
+    onTokens: client.replaying
+      ? undefined
+      : (tokens) => {
+          const normalized = normalizeTokenUsage(tokens);
+          if (!normalized) return;
+          state.tokens = normalized;
+          if (!tokenUsageEqual(client.session.tokens, normalized)) {
+            client.session.tokens = normalized;
+          }
+        },
     onCommandsList: (commands) => { state.availableCommands = commands; },
     shouldSkipUiRequest: (ev) => client.replaying || !isInteractiveUiRequest(ev),
     sessionId: () => client.session.sessionId,
@@ -1465,7 +1492,7 @@ export function buildSessionSnapshot(client: PiClient): SessionSnapshotPayload {
       lastUserText: state.lastUserText,
     },
     model: state.model || client.session.model || "",
-    tokens: state.tokens ? { ...state.tokens } : null,
+    tokens: state.tokens ? { ...state.tokens } : (client.session.tokens ? { ...client.session.tokens } : null),
     streaming: state.streaming,
     queuedCount: state.queuedCount,
     streamingBehavior: state.streamingBehavior,
@@ -1576,6 +1603,7 @@ function registeredSession(parsed: any): SessionInfo {
   const sessionCostUsd =
     normalizeSessionCostUsd(parsed.sessionCostUsd) ??
     (sessionUsageTotals ? sessionUsageTotals.cost : undefined);
+  const tokens = normalizeTokenUsage(parsed.tokens);
   return {
     sessionId: parsed.sessionId || `${parsed.pid}:${parsed.cwd}`,
     pid: parsed.pid,
@@ -1629,6 +1657,7 @@ function registeredSession(parsed: any): SessionInfo {
       : {}),
     ...(sessionCostUsd !== undefined ? { sessionCostUsd } : {}),
     ...(sessionUsageTotals ? { sessionUsageTotals } : {}),
+    ...(tokens ? { tokens } : {}),
     worktreeCount: Number.isSafeInteger(parsed.worktreeCount) && parsed.worktreeCount >= 0 ? parsed.worktreeCount : undefined,
     worktreeDirtyCount: Number.isSafeInteger(parsed.worktreeDirtyCount) && parsed.worktreeDirtyCount >= 0 ? parsed.worktreeDirtyCount : undefined,
     inLinkedWorktree: typeof parsed.inLinkedWorktree === "boolean" ? parsed.inLinkedWorktree : undefined,
@@ -1886,6 +1915,12 @@ export function updatePidashSession(session: SessionInfo, parsed: any): void {
     session.sessionCostUsd = nextUsageTotals.cost;
   } else if (parsed.sessionCostUsd === null) {
     session.sessionCostUsd = undefined;
+  }
+  const nextTokens = normalizeTokenUsage(parsed.tokens);
+  if (nextTokens) {
+    session.tokens = nextTokens;
+  } else if (parsed.tokens === null) {
+    session.tokens = undefined;
   }
   if (parsed.worktreeCount !== undefined && Number.isSafeInteger(parsed.worktreeCount) && parsed.worktreeCount >= 0) {
     session.worktreeCount = parsed.worktreeCount;

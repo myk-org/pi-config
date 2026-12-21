@@ -3143,7 +3143,8 @@ async function spawnRemotePeerViaRex(
       {
         focus: false,
         keepOpen: true,
-        label: `pi-peer:${cname}@${project}`,
+        label: `pi-peer:${project}:${cname}`,
+        idempotencyKey: `pi-peer:${instanceId}`,
         shell: "none",
       },
       rexDeps,

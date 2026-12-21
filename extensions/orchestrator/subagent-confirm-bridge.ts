@@ -16,6 +16,7 @@
  */
 
 import * as crypto from "node:crypto";
+import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { hasInteractiveTui } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
@@ -33,12 +34,28 @@ import {
   type WsHubRpcHandler,
 } from "../shared/ws-hub-client.js";
 import { buildAfkDeferredApprovalNote, getAfkState } from "./afk-state.js";
-import type { BashPolicyUi } from "./bash-policy.js";
+import {
+  addDangerousAllowlistEntry,
+  normalizeDangerousStatement,
+  type BashPolicyUi,
+  type PersistAllowlistOptionTarget,
+  type SelectCallOptions,
+  type SelectPersistAllowlist,
+  type SelectPersistResult,
+} from "./bash-policy.js";
+import {
+  addOutsideCwdAllowlistEntry,
+  CWD_CHOICE_ALWAYS_ALLOW_DIR,
+  CWD_CHOICE_ALWAYS_ALLOW_PATH,
+  CWD_CHOICE_ALWAYS_ALLOW_SYMLINK,
+} from "./cwd-boundary.js";
+import { ALLOWLIST_SETTING_KEYS, type AllowlistSettingKey } from "./settings-authority.js";
 import { CONFIRM_BRIDGE_URL_ENV, CONFIRM_BRIDGE_TOKEN_ENV } from "./subagent-child-spec.js";
 
 const log = createLogger("subagent_confirm_bridge");
 
 export { CONFIRM_BRIDGE_URL_ENV, CONFIRM_BRIDGE_TOKEN_ENV };
+export type { PersistAllowlistOptionTarget, SelectPersistAllowlist, SelectPersistResult };
 
 const MAX_TITLE_CHARS = 4096;
 const MAX_OPTIONS_COUNT = 16;
@@ -106,21 +123,26 @@ export interface ParentConfirmBridgeUiOptions {
   wsHubToken?: string;
 }
 
+export interface ParentConfirmBridgeSelectOptions extends SelectCallOptions {
+  onAfkNote?: (note: string) => void;
+}
+
 export interface ParentConfirmBridgeUi extends BashPolicyUi {
   select(
     title: string,
     options: string[],
-    callOpts?: { onAfkNote?: (note: string) => void },
+    callOpts?: ParentConfirmBridgeSelectOptions,
   ): Promise<string | undefined>;
 }
 
-type BridgeResponse =
-  | { ok: true; value?: string | null }
+export type BridgeResponse =
+  | { ok: true; value?: string | null; persisted?: SelectPersistResult }
   | { ok: false; error: string; afkNote?: string };
 
 interface PromptHandlerState {
   isDisposed: () => boolean;
   activePrompts: Set<{ tokenId?: string; ac: AbortController }>;
+  resolveTokenCwd?: (tokenId: string | undefined, fallbackCwd: string) => string;
 }
 
 /** Strip ASCII control chars (preserving `\n` when allowed). */
@@ -138,6 +160,321 @@ function sanitizeBridgeText(raw: string, maxChars: number, allowNewline: boolean
 
 function isWsHubConfirmUrl(raw: string): boolean {
   return /^wss?:\/\//i.test(raw);
+}
+
+function isPlainRecord(raw: unknown): raw is Record<string, unknown> {
+  return Boolean(raw) && typeof raw === "object" && !Array.isArray(raw);
+}
+
+const DANGEROUS_PROJECT_SINGLE_PREFIX = "Always allow (this project): ";
+const DANGEROUS_GLOBAL_SINGLE_PREFIX = "Always allow (everywhere): ";
+const DANGEROUS_PROJECT_SINGLE_EXACT = "Always allow (this project)";
+const DANGEROUS_GLOBAL_SINGLE_EXACT = "Always allow (everywhere)";
+const DANGEROUS_PROJECT_BATCH_EXACT = "Always allow all of the above (this project)";
+const DANGEROUS_GLOBAL_BATCH_EXACT = "Always allow all of the above (everywhere)";
+
+interface ParsedPermanentOptionLabel {
+  expectedScope?: "project" | "global";
+  batchOnly: boolean;
+  /** Displayed statement label suffix (when option is `Always allow (...): <label>`). */
+  displayedCommandLabel?: string;
+  /** For `outside_cwd_allowlist`, whether `path.dirname(target)` is permitted (Directory option only). */
+  allowParentDir: boolean;
+}
+
+/**
+ * Validate that a mapped option label explicitly promises permanent allowlist
+ * persistence for `key` and return its required scope and matching rules.
+ * Rejects run-once, session-only, deny, and unrecognized labels fail-closed.
+ */
+function parsePermanentApprovalOptionLabel(
+  key: AllowlistSettingKey,
+  optLabel: string,
+): ParsedPermanentOptionLabel | null {
+  if (key === "dangerous_command_allowlist") {
+    if (optLabel === DANGEROUS_PROJECT_SINGLE_EXACT) {
+      return { expectedScope: "project", batchOnly: false, allowParentDir: false };
+    }
+    if (optLabel === DANGEROUS_GLOBAL_SINGLE_EXACT) {
+      return { expectedScope: "global", batchOnly: false, allowParentDir: false };
+    }
+    if (optLabel.startsWith(DANGEROUS_PROJECT_SINGLE_PREFIX)) {
+      const suffix = optLabel.slice(DANGEROUS_PROJECT_SINGLE_PREFIX.length);
+      if (!suffix.trim()) return null;
+      return { expectedScope: "project", batchOnly: false, displayedCommandLabel: suffix, allowParentDir: false };
+    }
+    if (optLabel.startsWith(DANGEROUS_GLOBAL_SINGLE_PREFIX)) {
+      const suffix = optLabel.slice(DANGEROUS_GLOBAL_SINGLE_PREFIX.length);
+      if (!suffix.trim()) return null;
+      return { expectedScope: "global", batchOnly: false, displayedCommandLabel: suffix, allowParentDir: false };
+    }
+    if (optLabel === DANGEROUS_PROJECT_BATCH_EXACT) {
+      return { expectedScope: "project", batchOnly: true, allowParentDir: false };
+    }
+    if (optLabel === DANGEROUS_GLOBAL_BATCH_EXACT) {
+      return { expectedScope: "global", batchOnly: true, allowParentDir: false };
+    }
+    return null;
+  }
+
+  if (key === "outside_cwd_allowlist") {
+    if (optLabel === CWD_CHOICE_ALWAYS_ALLOW_PATH) {
+      return { batchOnly: false, allowParentDir: false };
+    }
+    if (optLabel === CWD_CHOICE_ALWAYS_ALLOW_DIR) {
+      return { batchOnly: false, allowParentDir: true };
+    }
+    return null;
+  }
+
+  if (key === "outside_symlinks_cwd_allowlist") {
+    if (optLabel === CWD_CHOICE_ALWAYS_ALLOW_SYMLINK) {
+      return { batchOnly: false, allowParentDir: false };
+    }
+    return null;
+  }
+
+  return null;
+}
+
+/** Extract shell code blocks fenced with ```` ```sh ```` from a prompt title. */
+function extractFencedShellBlocks(rawTitle: string): string[] {
+  const blocks: string[] = [];
+  const lines = rawTitle.split("\n");
+  let openFence: string | null = null;
+  let buf: string[] = [];
+  for (const line of lines) {
+    if (openFence === null) {
+      const m = line.match(/^(`{3,})sh$/);
+      if (m) {
+        openFence = m[1];
+        buf = [];
+      }
+    } else if (line === openFence) {
+      blocks.push(buf.join("\n"));
+      openFence = null;
+      buf = [];
+    } else {
+      buf.push(line);
+    }
+  }
+  return blocks;
+}
+
+/** Verify a displayed command option suffix matches the exact statement being persisted. */
+function commandEntryMatchesOptionLabel(entry: string, displayedLabel: string): boolean {
+  const withoutIndex = displayedLabel.replace(/ \(#\d+\)$/, "");
+  if (withoutIndex.endsWith("…")) {
+    const prefix = withoutIndex.slice(0, -1);
+    return prefix.length > 0 && entry.length > prefix.length && entry.startsWith(prefix);
+  }
+  return entry === withoutIndex;
+}
+
+/**
+ * Verify that an allowlist entry the child asks the parent to persist matches the
+ * exact displayed grant shown to the human in the prompt title and option label
+ * (prevents command-prefix, parent-directory, and title/entry mismatch spoofing).
+ */
+function isAllowlistEntryBoundToPrompt(
+  key: AllowlistSettingKey,
+  entry: string,
+  rawTitle: string,
+  parsedLabel: ParsedPermanentOptionLabel,
+): boolean {
+  const clean = stripBridgeControlChars(entry, key === "dangerous_command_allowlist");
+  if (clean !== entry || !clean.trim()) return false;
+
+  if (key === "outside_cwd_allowlist") {
+    const targets: string[] = [];
+    for (const match of rawTitle.matchAll(/^Target:\s+(.+)$/gm)) {
+      if (match[1]) targets.push(match[1].trim());
+    }
+    if (targets.length === 0) return false;
+    return targets.some((t) => entry === t || (parsedLabel.allowParentDir && entry === path.dirname(t)));
+  }
+
+  if (key === "outside_symlinks_cwd_allowlist") {
+    const symlinks: string[] = [];
+    for (const match of rawTitle.matchAll(/^Symlink:\s+(.+)$/gm)) {
+      if (match[1]) symlinks.push(match[1].trim());
+    }
+    if (symlinks.length === 0) return false;
+    return symlinks.includes(entry);
+  }
+
+  // dangerous_command_allowlist
+  if (
+    parsedLabel.displayedCommandLabel !== undefined &&
+    !commandEntryMatchesOptionLabel(entry, parsedLabel.displayedCommandLabel)
+  ) {
+    return false;
+  }
+
+  const blocks = extractFencedShellBlocks(rawTitle);
+  if (blocks.length === 0) return false;
+  for (const block of blocks) {
+    if (`\n${block}\n`.includes(`\n${entry}\n`) || normalizeDangerousStatement(block) === entry) {
+      return true;
+    }
+    for (const line of block.split("\n")) {
+      if (normalizeDangerousStatement(line) === entry) return true;
+    }
+  }
+  return false;
+}
+
+function validatePersistAllowlist(
+  raw: unknown,
+  selectOptions: string[],
+  rawTitle: string,
+): { ok: true; value: SelectPersistAllowlist | null } | { ok: false; reason: string } {
+  if (raw === undefined) return { ok: true, value: null };
+  if (!isPlainRecord(raw)) {
+    return { ok: false, reason: "persistAllowlist must be a plain object" };
+  }
+  const key = raw.key;
+  if (typeof key !== "string" || !ALLOWLIST_SETTING_KEYS.has(key)) {
+    return { ok: false, reason: "disallowed allowlist key" };
+  }
+  const allowlistKey = key as AllowlistSettingKey;
+
+  const rawOptionsMap = raw.options;
+  if (!isPlainRecord(rawOptionsMap)) {
+    return { ok: false, reason: "persistAllowlist.options must be a plain object" };
+  }
+  const mapEntries = Object.entries(rawOptionsMap);
+  if (mapEntries.length === 0 || mapEntries.length > MAX_OPTIONS_COUNT) {
+    return { ok: false, reason: "invalid persistAllowlist.options size" };
+  }
+
+  const displayedOptionSet = new Set(selectOptions);
+  const validatedOptions: Record<string, PersistAllowlistOptionTarget> = Object.create(null);
+
+  for (const [optLabel, rawTarget] of mapEntries) {
+    if (stripBridgeControlChars(optLabel, false) !== optLabel || !displayedOptionSet.has(optLabel)) {
+      return { ok: false, reason: "persistAllowlist option label not present in displayed options" };
+    }
+    const parsedLabel = parsePermanentApprovalOptionLabel(allowlistKey, optLabel);
+    if (!parsedLabel) {
+      return { ok: false, reason: "persistAllowlist option label does not denote permanent approval" };
+    }
+    if (!isPlainRecord(rawTarget)) {
+      return { ok: false, reason: "persistAllowlist target must be an object" };
+    }
+    const scope = rawTarget.scope;
+    if (scope !== "project" && scope !== "global") {
+      return { ok: false, reason: "invalid persistAllowlist scope" };
+    }
+    if (parsedLabel.expectedScope && scope !== parsedLabel.expectedScope) {
+      return { ok: false, reason: "persistAllowlist target scope disagrees with displayed option label" };
+    }
+    const hasEntry = rawTarget.entry !== undefined;
+    const hasEntries = rawTarget.entries !== undefined;
+    if (hasEntry === hasEntries) {
+      return { ok: false, reason: "persistAllowlist target must specify exactly one of entry or entries" };
+    }
+    if (parsedLabel.batchOnly && !hasEntries) {
+      return { ok: false, reason: "batch permanent option requires entries array" };
+    }
+    if (!parsedLabel.batchOnly && hasEntries) {
+      return { ok: false, reason: "single permanent option cannot carry batch entries array" };
+    }
+
+    if (hasEntry) {
+      if (
+        typeof rawTarget.entry !== "string" ||
+        rawTarget.entry.trim().length === 0 ||
+        rawTarget.entry.length > MAX_TITLE_CHARS ||
+        rawTarget.entry.includes("\0")
+      ) {
+        return { ok: false, reason: "invalid persistAllowlist entry" };
+      }
+      if (!isAllowlistEntryBoundToPrompt(allowlistKey, rawTarget.entry, rawTitle, parsedLabel)) {
+        return { ok: false, reason: "persistAllowlist entry is not bound to displayed prompt grant" };
+      }
+      validatedOptions[optLabel] = { scope, entry: rawTarget.entry };
+    } else {
+      if (allowlistKey !== "dangerous_command_allowlist") {
+        return { ok: false, reason: "batch persistAllowlist entries only permitted for dangerous_command_allowlist" };
+      }
+      if (
+        !Array.isArray(rawTarget.entries) ||
+        rawTarget.entries.length === 0 ||
+        rawTarget.entries.length > MAX_OPTIONS_COUNT
+      ) {
+        return { ok: false, reason: "invalid persistAllowlist entries array" };
+      }
+      const cleanEntries: string[] = [];
+      for (const item of rawTarget.entries) {
+        if (
+          typeof item !== "string" ||
+          item.trim().length === 0 ||
+          item.length > MAX_TITLE_CHARS ||
+          item.includes("\0") ||
+          !isAllowlistEntryBoundToPrompt(allowlistKey, item, rawTitle, parsedLabel)
+        ) {
+          return { ok: false, reason: "invalid or unbound batch persistAllowlist entry" };
+        }
+        cleanEntries.push(item);
+      }
+      validatedOptions[optLabel] = { scope, entries: cleanEntries };
+    }
+  }
+
+  return { ok: true, value: { key: allowlistKey, options: validatedOptions } };
+}
+
+function executeParentAllowlistPersistence(
+  targetCwd: string,
+  key: AllowlistSettingKey,
+  target: PersistAllowlistOptionTarget,
+  liveCtx: unknown,
+  parentEnv?: NodeJS.ProcessEnv,
+): SelectPersistResult {
+  if (!targetCwd.trim()) {
+    log.warn("confirm_bridge_persist_missing_cwd", { key });
+    return { attempted: true, ok: false, error: "missing registered token cwd" };
+  }
+
+  const authOpts = { ctx: liveCtx, env: parentEnv };
+  if (key === "dangerous_command_allowlist") {
+    if (target.entries && target.entries.length > 0) {
+      let savedCount = 0;
+      let failedCount = 0;
+      let firstFailReason: SelectPersistResult["reason"];
+      let savedScope: "project" | "global" | undefined;
+      for (const stmt of target.entries) {
+        const res = addDangerousAllowlistEntry(targetCwd, stmt, target.scope, authOpts);
+        if (res.ok) {
+          savedCount++;
+          savedScope = res.scope;
+        } else {
+          failedCount++;
+          if (!firstFailReason) firstFailReason = res.reason;
+        }
+      }
+      return {
+        attempted: true,
+        ok: failedCount === 0,
+        ...(savedScope ? { scope: savedScope } : {}),
+        ...(firstFailReason ? { reason: firstFailReason } : {}),
+        savedCount,
+        failedCount,
+      };
+    }
+    const res = addDangerousAllowlistEntry(targetCwd, target.entry!, target.scope, authOpts);
+    if (res.ok) {
+      return { attempted: true, ok: true, scope: res.scope };
+    }
+    return { attempted: true, ok: false, reason: res.reason };
+  }
+
+  const res = addOutsideCwdAllowlistEntry(targetCwd, key, target.entry!, log, authOpts);
+  if (res.ok) {
+    return { attempted: true, ok: true, scope: res.scope };
+  }
+  return { attempted: true, ok: false, error: res.error };
 }
 
 function createConfirmPromptHandler(
@@ -206,6 +543,17 @@ function createConfirmPromptHandler(
     if (selectOptions.length === 0) {
       return { ok: false, error: "invalid_request" };
     }
+
+    const persistValidation = validatePersistAllowlist(p.persistAllowlist, selectOptions, rawTitle);
+    if (!persistValidation.ok) {
+      log.warn("confirm_bridge_invalid_persist_allowlist", {
+        agent: agentName,
+        reason: persistValidation.reason,
+      });
+      return { ok: false, error: "invalid_request" };
+    }
+    const validatedPersistAllowlist = persistValidation.value;
+    const tokenCwd = state.resolveTokenCwd ? state.resolveTokenCwd(tokenId, cwd) : cwd;
 
     const requestTimeoutMs =
       typeof p.timeoutMs === "number" && Number.isFinite(p.timeoutMs) && p.timeoutMs > 0
@@ -288,7 +636,30 @@ function createConfirmPromptHandler(
             resolve({ ok: false, error: "afk", afkNote: buildAfkDeferredApprovalNote(afkAfter) });
             return;
           }
-          resolve({ ok: true, value: outcome ?? null });
+          let persisted: SelectPersistResult | undefined;
+          if (
+            validatedPersistAllowlist &&
+            typeof outcome === "string" &&
+            selectOptions.includes(outcome) &&
+            Object.prototype.hasOwnProperty.call(validatedPersistAllowlist.options, outcome)
+          ) {
+            const target = validatedPersistAllowlist.options[outcome];
+            persisted = executeParentAllowlistPersistence(
+              tokenCwd,
+              validatedPersistAllowlist.key,
+              target,
+              liveCtxAfter,
+              options.parentEnv,
+            );
+            log.info("confirm_bridge_parent_allowlist_persisted", {
+              agent: agentName,
+              key: validatedPersistAllowlist.key,
+              ok: persisted.ok,
+              scope: persisted.scope ?? null,
+              reason: persisted.reason ?? null,
+            });
+          }
+          resolve({ ok: true, value: outcome ?? null, ...(persisted ? { persisted } : {}) });
         } catch (err) {
           if (expired) {
             resolve({ ok: false, error: "timeout" });
@@ -351,6 +722,7 @@ export function attachWsHubConfirmBridge(
 interface TrackedIssuedToken {
   confirmToken: string;
   tokenId: string | null;
+  cwd: string;
   revoked: boolean;
   client: WsHubClient;
   detachAbort?: () => void;
@@ -373,6 +745,16 @@ export function createSubagentConfirmBridgeServer(
   const handler = createConfirmPromptHandler(bridgedUi, options, {
     isDisposed: () => closed,
     activePrompts,
+    resolveTokenCwd: (tokenId, fallbackCwd) => {
+      if (tokenId) {
+        for (const rec of issuedTokens) {
+          if (!rec.revoked && rec.tokenId === tokenId) {
+            return rec.cwd;
+          }
+        }
+      }
+      return fallbackCwd;
+    },
   });
 
   const resolveKey = (): string => {
@@ -500,6 +882,7 @@ export function createSubagentConfirmBridgeServer(
       const rec: TrackedIssuedToken = {
         confirmToken,
         tokenId: null,
+        cwd: input.cwd,
         revoked: false,
         client,
       };
@@ -698,12 +1081,18 @@ export function createParentConfirmBridgeUi(
     async select(
       title: string,
       selectOptions: string[],
-      callOpts?: { onAfkNote?: (note: string) => void },
+      callOpts?: ParentConfirmBridgeSelectOptions,
     ): Promise<string | undefined> {
-      const resp = await sendWithInitialAuthRetry(
-        { token, type: "select", title, options: selectOptions },
-        selectTimeoutMs,
-      );
+      const payload: Record<string, unknown> = {
+        token,
+        type: "select",
+        title,
+        options: selectOptions,
+      };
+      if (callOpts?.persistAllowlist !== undefined) {
+        payload.persistAllowlist = callOpts.persistAllowlist;
+      }
+      const resp = await sendWithInitialAuthRetry(payload, selectTimeoutMs);
       if (!resp) return undefined;
       if (!resp.ok) {
         if (resp.error === "afk" && typeof resp.afkNote === "string" && resp.afkNote.trim()) {
@@ -717,6 +1106,13 @@ export function createParentConfirmBridgeUi(
       }
       if (typeof resp.value !== "string" || !selectOptions.includes(resp.value)) {
         return undefined;
+      }
+      if (resp.persisted && typeof resp.persisted === "object" && resp.persisted.attempted === true) {
+        try {
+          callOpts?.onPersisted?.(resp.persisted);
+        } catch {
+          /* best-effort */
+        }
       }
       return resp.value;
     },

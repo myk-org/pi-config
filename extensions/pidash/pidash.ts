@@ -70,7 +70,9 @@ import {
   hasAnySessionUsage,
   scanSessionUsage,
   sessionUsageTotalsEqual,
+  tokenUsageEqual,
   type SessionUsageTotals,
+  type TokenUsage,
 } from "../shared/session-usage.js";
 import {
   hasPublishedWsHubClientProvider,
@@ -554,12 +556,12 @@ export function replaySessionHistory(wsClient: any, ctx: any, pushBuffered: (ev:
       }
 
       if (msg.role === "assistant" && msg.content) {
-        // Send thinking blocks
+        // Send thinking blocks (omit historical usage so replay never backfills bottom-bar metrics)
         for (const part of msg.content) {
           if (part.type === "thinking" && part.thinking) {
             const thinkEv = JSON.stringify({
               type: "message_update",
-              assistantMessageEvent: { type: "thinking_delta", delta: part.thinking, partial: { model: msg.model, usage: msg.usage } },
+              assistantMessageEvent: { type: "thinking_delta", delta: part.thinking, partial: { model: msg.model } },
               timestamp: ts,
             });
             pushBuffered(thinkEv);
@@ -571,7 +573,7 @@ export function replaySessionHistory(wsClient: any, ctx: any, pushBuffered: (ev:
           if (part.type === "text" && part.text) {
             const textEv = JSON.stringify({
               type: "message_update",
-              assistantMessageEvent: { type: "text_delta", delta: part.text, partial: { model: msg.model, usage: msg.usage } },
+              assistantMessageEvent: { type: "text_delta", delta: part.text, partial: { model: msg.model } },
               timestamp: ts,
             });
             pushBuffered(textEv);
@@ -592,8 +594,9 @@ export function replaySessionHistory(wsClient: any, ctx: any, pushBuffered: (ev:
           }
         }
 
-        // Send message_end
-        pushBuffered(JSON.stringify({ type: "message_end", message: msg, timestamp: ts }));
+        // Send message_end without historical usage so replay never overwrites latest bottom-bar tokens (#1981)
+        const { usage: _replayUsage, ...replayMsg } = msg;
+        pushBuffered(JSON.stringify({ type: "message_end", message: replayMsg, timestamp: ts }));
       }
 
       // Tool results — preserve full content[0..N], toolCallId, and details
@@ -626,13 +629,15 @@ export function replaySessionHistory(wsClient: any, ctx: any, pushBuffered: (ev:
       historyCount++;
     }
     if (historyCount > 0) log.debug(`loaded ${historyCount} entries from session history`);
-    const { usageTotals } = scanSessionUsage(entries);
-    if (hasAnySessionUsage(usageTotals)) {
+    const { usageTotals, latestTokens } = scanSessionUsage(entries);
+    if (hasAnySessionUsage(usageTotals) || latestTokens) {
       try {
         wsClient.send(JSON.stringify({
           type: "update_info",
-          sessionCostUsd: usageTotals.cost,
-          sessionUsageTotals: usageTotals,
+          ...(hasAnySessionUsage(usageTotals)
+            ? { sessionCostUsd: usageTotals.cost, sessionUsageTotals: usageTotals }
+            : {}),
+          ...(latestTokens ? { tokens: latestTokens } : {}),
         }));
       } catch {}
     }
@@ -1543,6 +1548,7 @@ export function registerPidash(
   let sessionEpoch = 0;
   let lastSessionFile = "";
   let lastSessionUsageTotals: SessionUsageTotals | null = null;
+  let lastLatestTokens: TokenUsage | undefined = undefined;
   let lastUsageCacheKey: {
     sessionId: string | undefined;
     leafId: string | null | undefined;
@@ -1566,6 +1572,7 @@ export function registerPidash(
   function readSessionUsage(ctx: any): {
     sessionCostUsd: number;
     sessionUsageTotals: SessionUsageTotals;
+    latestTokens: TokenUsage | undefined;
     cacheKey: {
       sessionId: string | undefined;
       leafId: string | null | undefined;
@@ -1575,10 +1582,11 @@ export function registerPidash(
     const sm = ctx?.sessionManager;
     const cacheKey = getUsageCacheKey(sm);
     const entries = sm?.getEntries?.() || [];
-    const { usageTotals } = scanSessionUsage(entries);
+    const { usageTotals, latestTokens } = scanSessionUsage(entries);
     return {
       sessionCostUsd: usageTotals.cost,
       sessionUsageTotals: usageTotals,
+      latestTokens,
       cacheKey,
     };
   }
@@ -1601,10 +1609,16 @@ export function registerPidash(
       ) {
         return;
       }
-      const { sessionCostUsd, sessionUsageTotals, cacheKey } = readSessionUsage(ctx);
+      const { sessionCostUsd, sessionUsageTotals, latestTokens, cacheKey } = readSessionUsage(ctx);
       lastUsageCacheKey = cacheKey;
-      if (sessionUsageTotalsEqual(lastSessionUsageTotals, sessionUsageTotals)) return;
+      if (
+        sessionUsageTotalsEqual(lastSessionUsageTotals, sessionUsageTotals) &&
+        tokenUsageEqual(lastLatestTokens, latestTokens)
+      ) {
+        return;
+      }
       lastSessionUsageTotals = sessionUsageTotals;
+      lastLatestTokens = latestTokens;
       log.debug("session_usage_updated", {
         reason: usageOpts.reason ?? "update",
         sessionCostUsd,
@@ -1617,6 +1631,7 @@ export function registerPidash(
         type: "update_info",
         sessionCostUsd,
         sessionUsageTotals,
+        tokens: latestTokens ?? null,
       });
     } catch (e: any) {
       log.warn("session_usage_scan_failed", {
@@ -3002,6 +3017,7 @@ export function registerPidash(
       lastSessionFile = currentSessionFile;
       const initialUsage = readSessionUsage(ctx);
       lastSessionUsageTotals = initialUsage.sessionUsageTotals;
+      lastLatestTokens = initialUsage.latestTokens;
       lastUsageCacheKey = initialUsage.cacheKey;
       // 1. Register this peer session on pi-ws-server (/ws/peer) before emitting runtime frames.
       const activeSessionId = getActiveSessionId();
@@ -3074,6 +3090,7 @@ export function registerPidash(
         ...(decisionModelStats ? { decisionModelStats } : {}),
         sessionCostUsd: initialUsage.sessionCostUsd,
         sessionUsageTotals: initialUsage.sessionUsageTotals,
+        ...(initialUsage.latestTokens ? { tokens: initialUsage.latestTokens } : {}),
         afkActive,
         ...(afkActive && afkReason ? { afkReason } : {}),
         ...(afkActive && afkScope ? { afkScope } : {}),
@@ -3702,6 +3719,7 @@ export function registerPidash(
       lastSessionFile = nextSessionFile;
       const switchUsage = readSessionUsage(switchCtx);
       lastSessionUsageTotals = switchUsage.sessionUsageTotals;
+      lastLatestTokens = switchUsage.latestTokens;
       lastUsageCacheKey = switchUsage.cacheKey;
       statuspagePort = null;
       statuspageSlug = null;
@@ -3727,6 +3745,7 @@ export function registerPidash(
         decisionModelStats: null,
         sessionCostUsd: switchUsage.sessionCostUsd,
         sessionUsageTotals: switchUsage.sessionUsageTotals,
+        tokens: switchUsage.latestTokens ?? null,
         afkActive,
         afkReason: afkReason ?? null,
         afkScope: afkScope ?? null,

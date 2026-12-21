@@ -1001,6 +1001,86 @@ describe("ComsPanel (#1481)", () => {
     assert.ok(view.container.textContent.includes("0 busy / 1"));
     assert.equal(view.container.textContent.includes("⚙"), false);
   });
+
+  it("renders ComsPanel local/remote peer breakdown alongside busy summary (#1984)", async () => {
+    const view = await mountPanel(ComsPanel);
+    const makePeer = (name: string, opts: { remote?: boolean; busy?: boolean } = {}) => ({
+      name,
+      project: "pi-config",
+      model: "gemini-4-neon",
+      busy: opts.busy ?? false,
+      queueDepth: 0,
+      contextUsedPct: 15,
+      supervised: true,
+      ...(opts.remote ? { remote: true } : {}),
+    });
+
+    const getByTestId = (id: string) =>
+      elements(view.container, "span").find((s) => s.getAttribute("data-testid") === id);
+
+    const cases: Array<{
+      label: string;
+      peers: ReturnType<typeof makePeer>[];
+      expectedBusy: string;
+      expectedLocation: string;
+    }> = [
+      {
+        label: "mixed 1 local + 4 remote",
+        peers: [
+          makePeer("peer-local-1", { busy: true }),
+          makePeer("peer-remote-1", { remote: true, busy: true }),
+          makePeer("peer-remote-2", { remote: true }),
+          makePeer("peer-remote-3", { remote: true }),
+          makePeer("peer-remote-4", { remote: true }),
+        ],
+        expectedBusy: "· 2 busy / 5",
+        expectedLocation: "· 1 local · 4 remote",
+      },
+      {
+        label: "all local",
+        peers: [makePeer("peer-local-1"), makePeer("peer-local-2", { busy: true })],
+        expectedBusy: "· 1 busy / 2",
+        expectedLocation: "· 2 local · 0 remote",
+      },
+      {
+        label: "all remote",
+        peers: [
+          makePeer("peer-remote-1", { remote: true }),
+          makePeer("peer-remote-2", { remote: true }),
+          makePeer("peer-remote-3", { remote: true }),
+        ],
+        expectedBusy: "· 0 busy / 3",
+        expectedLocation: "· 0 local · 3 remote",
+      },
+    ];
+
+    for (const c of cases) {
+      await view.emit({
+        type: "coms-peers",
+        self: { name: "feature-manager", project: "pi-config" },
+        peers: c.peers,
+      });
+      assert.equal(getByTestId("coms-panel-busy-summary")?.textContent.trim(), c.expectedBusy, `${c.label}: busy summary`);
+      assert.equal(
+        getByTestId("coms-panel-location-summary")?.textContent.trim(),
+        c.expectedLocation,
+        `${c.label}: location summary`,
+      );
+    }
+  });
+
+  it("omits ComsPanel peer breakdown summaries at 0 peers (#1984)", async () => {
+    const view = await mountPanel(ComsPanel);
+    await view.emit({
+      type: "coms-peers",
+      self: { name: "feature-manager", project: "pi-config" },
+      peers: [],
+    });
+    const getByTestId = (id: string) =>
+      elements(view.container, "span").find((s) => s.getAttribute("data-testid") === id);
+    assert.equal(getByTestId("coms-panel-location-summary"), undefined);
+    assert.equal(getByTestId("coms-panel-busy-summary"), undefined);
+  });
 });
 
 describe("SessionSidebar Coms peer display name (#1481)", () => {

@@ -137,6 +137,8 @@ function createScriptedRexRunner(cfg: {
     restartScript: "",
   };
   const blockOutputs = new Map<string, string>();
+  const blockExitCodes = new Map<string, number>();
+  const blockStderrs = new Map<string, string>();
   let whoamiIdx = 0;
   let blockSeq = 0;
 
@@ -164,16 +166,26 @@ function createScriptedRexRunner(cfg: {
         stderr: "",
       };
     }
-    if (args.includes("run")) {
-      const labelIdx = args.indexOf("--label");
-      const label = labelIdx >= 0 ? (args[labelIdx + 1] ?? "") : "";
-      const dashDashIdx = args.indexOf("--");
-      const script = dashDashIdx >= 0 ? (args[dashDashIdx + 3] ?? "") : "";
+    if (args.includes("session.list")) {
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }),
+        stderr: "",
+      };
+    }
+    if (args.includes("session.new_block")) {
+      const payload = JSON.parse(args[args.length - 1] ?? "{}") as {
+        label?: string;
+        options?: { command?: string[] };
+      };
+      const label = payload.label ?? "";
+      const script = payload.options?.command?.[2] ?? "";
       const blockId = `block:${++blockSeq}`;
       if (label.startsWith("rex-inspect-")) {
         state.inspectRan = true;
         blockOutputs.set(blockId, cfg.inspectOutput ?? makeInspectOutput());
-        return { exitCode: 0, stdout: JSON.stringify({ block_ids: [blockId] }), stderr: "" };
+        blockExitCodes.set(blockId, 0);
+        return { exitCode: 0, stdout: JSON.stringify({ block_id: blockId, revision: 0 }), stderr: "" };
       }
       if (label.startsWith("rex-upgrade-")) {
         state.upgradeRan = true;
@@ -182,23 +194,41 @@ function createScriptedRexRunner(cfg: {
           ? cfg.upgradeHandler(script)
           : { exitCode: 0, captureStdout: "NEW_REX_VER=rex 1.1.0-preview.1\n" };
         blockOutputs.set(blockId, up.captureStdout);
-        return {
-          exitCode: up.exitCode,
-          stdout: JSON.stringify({ block_ids: [blockId] }),
-          stderr: up.stderr ?? "",
-        };
+        blockExitCodes.set(blockId, up.exitCode);
+        if (up.stderr) blockStderrs.set(blockId, up.stderr);
+        return { exitCode: 0, stdout: JSON.stringify({ block_id: blockId, revision: 0 }), stderr: "" };
       }
       if (label.startsWith("rex-restart-")) {
         state.restartRan = true;
         state.restartScript = script;
         const rs = cfg.restartHandler ? cfg.restartHandler(script) : { exitCode: 0 };
-        return {
-          exitCode: rs.exitCode,
-          stdout: JSON.stringify({ block_ids: [blockId] }),
-          stderr: rs.stderr ?? "",
-        };
+        blockExitCodes.set(blockId, rs.exitCode);
+        if (rs.stderr) blockStderrs.set(blockId, rs.stderr);
+        return { exitCode: 0, stdout: JSON.stringify({ block_id: blockId, revision: 0 }), stderr: "" };
       }
-      return { exitCode: 0, stdout: JSON.stringify({ block_ids: [blockId] }), stderr: "" };
+      blockExitCodes.set(blockId, 0);
+      return { exitCode: 0, stdout: JSON.stringify({ block_id: blockId, revision: 0 }), stderr: "" };
+    }
+    if (args.includes("wait")) {
+      const waitIdx = args.indexOf("wait");
+      const blockId = args[waitIdx + 1] === "-s" ? (args[waitIdx + 3] ?? "") : (args[waitIdx + 1] ?? "");
+      const code = blockExitCodes.get(blockId) ?? 0;
+      const err = blockStderrs.get(blockId) ?? "";
+      return { exitCode: code, stdout: JSON.stringify({ exit_code: code }), stderr: err };
+    }
+    if (args.includes("block.method")) {
+      const payload = JSON.parse(args[args.length - 1] ?? "{}") as { block_id?: string; method?: string };
+      const blockId = payload.block_id ?? "";
+      if (payload.method === "process") {
+        const code = blockExitCodes.get(blockId) ?? 0;
+        return { exitCode: 0, stdout: JSON.stringify({ last_exit: { exit_code: code } }), stderr: "" };
+      }
+      if (payload.method === "format") {
+        return { exitCode: 0, stdout: JSON.stringify({ content: blockOutputs.get(blockId) ?? "" }), stderr: "" };
+      }
+    }
+    if (args.includes("block.close")) {
+      return { exitCode: 0, stdout: JSON.stringify({ block_id: "block:0", revision: 0 }), stderr: "" };
     }
     if (args.includes("capture")) {
       const bIdx = args.indexOf("-b");

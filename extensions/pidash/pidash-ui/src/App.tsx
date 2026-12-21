@@ -115,7 +115,7 @@ export function App() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
   const restoredRef = useRef(false);
-  const messageCacheRef = useRef(new Map<string, { messages: any[]; model: string; tokens: any }>());
+  const messageCacheRef = useRef(new Map<string, { messages: any[]; model: string }>());
   const MAX_CACHED_SESSIONS = 5;
 
   const {
@@ -147,7 +147,7 @@ export function App() {
     if (s.sessionId === session?.sessionId) return;
     // Save current session messages to cache before switching
     if (session?.sessionId && messages.length > 0) {
-      messageCacheRef.current.set(session.sessionId, { messages: [...messages], model, tokens });
+      messageCacheRef.current.set(session.sessionId, { messages: [...messages], model });
       // Evict oldest if over limit
       if (messageCacheRef.current.size > MAX_CACHED_SESSIONS) {
         const oldest = messageCacheRef.current.keys().next().value;
@@ -160,12 +160,12 @@ export function App() {
     if (cached) {
       setMessages(cached.messages);
       setModel(cached.model || s.model || "");
-      setTokens(cached.tokens);
     } else {
       setMessages([{ id: nextId(), role: "system", text: `Watching session — ${s.cwd}`, timestamp: Date.now() }]);
       setModel(s.model || "");
-      setTokens(null);
     }
+    // Always seed tokens from live SessionInfo rather than stale message cache (#1981).
+    setTokens(s.tokens ? { ...s.tokens } : null);
     // Adopt the daemon's streaming truth instead of assuming idle: a page
     // reloaded mid-turn never receives the agent_start that would have set
     // this, and the Stop button is the ONLY abort path now that no key is
@@ -182,7 +182,7 @@ export function App() {
     }
     // Auto-collapse sidebar on mobile
     if (typeof window !== 'undefined' && window.innerWidth <= 768) setSidebarCollapsed(true);
-  }, [send, session, messages, model, tokens, setMessages, setModel, setTokens, setStreaming, setQueuedCount, resetHandlerState]);
+  }, [send, session, messages, model, setMessages, setModel, setTokens, setStreaming, setQueuedCount, resetHandlerState]);
 
   const selectSession = useCallback((s: SessionInfo) => {
     if (pendingDeepLinkRef.current) {
