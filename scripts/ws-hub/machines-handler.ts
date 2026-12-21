@@ -154,7 +154,11 @@ export interface MachinesHandlerOptions {
    */
   rexHostRegistrySync?: boolean;
   /** Optional override for local Rex host registry sync (tests). */
-  syncRexHostFn?: (machine: RemoteMachineRecord, hostId?: string | null) => Promise<void>;
+  syncRexHostFn?: (
+    machine: RemoteMachineRecord,
+    hostId?: string | null,
+    opts?: { previousAlias?: string | null },
+  ) => Promise<void | { ok?: boolean; renamedInPlace?: boolean }>;
   /** Optional override for local Rex host registry removal (tests). */
   removeRexHostFn?: (alias: string) => Promise<void>;
   /** Optional override for `resolveTargetPeerImageAsync` when probing Podman machines via Rex (tests). */
@@ -380,11 +384,11 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
   const hasInjectedRexRunner = typeof opts.rexDeps?.runRex === "function";
   const syncRexHostBestEffort = async (
     machine: RemoteMachineRecord,
-    hostId?: string | null,
-  ): Promise<void> => {
+    syncOpts?: { hostId?: string | null; previousAlias?: string | null },
+  ): Promise<{ ok: boolean; renamedInPlace: boolean }> => {
     if (opts.rexHostRegistrySync === false) {
       log.debug("remote_machine_rex_host_sync_disabled", { alias: machine.alias });
-      return;
+      return { ok: true, renamedInPlace: false };
     }
     const hasExplicitMock = typeof opts.syncRexHostFn === "function" || hasInjectedRexRunner;
     if (process.env.PI_TEST_ISOLATED === "1" && (opts.rexHostRegistrySync !== true || !hasExplicitMock)) {
@@ -393,26 +397,40 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
         explicitOptIn: opts.rexHostRegistrySync === true,
         hasExplicitMock,
       });
-      return;
+      return { ok: true, renamedInPlace: false };
     }
     try {
       if (opts.syncRexHostFn) {
-        await opts.syncRexHostFn(machine, hostId);
-        return;
+        const customRes = await opts.syncRexHostFn(
+          machine,
+          syncOpts?.hostId ?? null,
+          syncOpts?.previousAlias ? { previousAlias: syncOpts.previousAlias } : undefined,
+        );
+        return {
+          ok: customRes?.ok !== false,
+          renamedInPlace: customRes?.renamedInPlace === true,
+        };
       }
-      const res = await syncRexHostEntry(machine, { ...rexDeps, ...(hostId ? { hostId } : {}) });
+      const res = await syncRexHostEntry(machine, {
+        ...rexDeps,
+        ...(syncOpts?.hostId ? { hostId: syncOpts.hostId } : {}),
+        ...(syncOpts?.previousAlias ? { previousAlias: syncOpts.previousAlias } : {}),
+      });
       if (!res.ok) {
         log.warn("remote_machine_rex_host_sync_skipped", {
           alias: machine.alias,
           exitCode: res.exitCode,
           stderr: res.stderr.slice(0, 200),
         });
+        return { ok: false, renamedInPlace: false };
       }
+      return { ok: true, renamedInPlace: res.renamedInPlace };
     } catch (err: unknown) {
       log.warn("remote_machine_rex_host_sync_error", {
         alias: machine.alias,
         error: err instanceof Error ? err.message : String(err),
       });
+      return { ok: false, renamedInPlace: false };
     }
   };
   const removeRexHostBestEffort = async (alias: string): Promise<void> => {
@@ -457,12 +475,22 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     const task = rexHostRegistryQueue.then(async () => {
       const latestMachines = loadMachines();
       const latestTarget = latestMachines.find((m) => m.alias === update.nextAlias);
+      const isRename = update.previousAlias !== update.nextAlias;
+      const isSameCaseInsensitiveAlias =
+        update.previousAlias.trim().toLowerCase() === update.nextAlias.trim().toLowerCase();
+      let syncResult: { ok: boolean; renamedInPlace: boolean } | null = null;
       if (latestTarget) {
-        await syncRexHostBestEffort(latestTarget);
+        syncResult = await syncRexHostBestEffort(
+          latestTarget,
+          isRename ? { previousAlias: update.previousAlias } : undefined,
+        );
       }
       if (
-        update.previousAlias !== update.nextAlias &&
-        !latestMachines.some((m) => m.alias === update.previousAlias)
+        isRename &&
+        !isSameCaseInsensitiveAlias &&
+        syncResult?.renamedInPlace !== true &&
+        (syncResult === null || syncResult.ok) &&
+        !latestMachines.some((m) => m.alias.trim().toLowerCase() === update.previousAlias.trim().toLowerCase())
       ) {
         await removeRexHostBestEffort(update.previousAlias);
       }
@@ -1284,7 +1312,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           if (probeRes.rexStatus) {
             rexStatusByAlias.set(machine.alias, probeRes.rexStatus);
           }
-          await syncRexHostBestEffort(machine, probeRes.rexStatus?.hostId ?? null);
+          await syncRexHostBestEffort(machine, { hostId: probeRes.rexStatus?.hostId ?? null });
           {
             const prev = readRemoteMachineImageStatuses(opts.imageStatusPath)[machine.alias];
             const resolvedTarget = probeRes.targetImage ?? resolveTargetImageTag() ?? prev?.targetImage ?? null;
