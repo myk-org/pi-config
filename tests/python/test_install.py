@@ -2076,10 +2076,50 @@ def test_load_questionary_exits_with_uv_hint_when_missing(
     assert "python3 scripts/install.py --all" in out
 
 
-@pytest.mark.parametrize("returncode", [0, 1])
-def test_install_browser_prepends_and_cleans_up_linux_which_shim(
-    returncode: int, monkeypatch: pytest.MonkeyPatch
+def test_load_questionary_logs_error_when_missing(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    install = importlib.import_module("install")
+    monkeypatch.setitem(sys.modules, "questionary", None)
+    caplog.set_level("ERROR", logger="install")
+
+    with pytest.raises(SystemExit) as exc_info:
+        install._load_questionary()
+
+    assert exc_info.value.code == 1
+    assert any(record.levelname == "ERROR" and "questionary" in record.getMessage() for record in caplog.records)
+
+
+def test_install_browser_prepends_linux_which_shim(monkeypatch: pytest.MonkeyPatch) -> None:
+    install = importlib.import_module("install")
+    monkeypatch.setattr(install, "SYSTEM", "Linux")
+    monkeypatch.setattr(install, "_find_agent_browser", lambda: "/fake/agent-browser")
+    monkeypatch.setattr(install.shutil, "which", lambda _name: None)
+
+    seen_shim: tuple[Path, int] | None = None
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal seen_shim
+        env = kwargs.get("env")
+        assert env is not None
+        first_dir = Path(env["PATH"].split(os.pathsep)[0])
+        shim_file = first_dir / "which"
+        assert shim_file.is_file()
+        seen_shim = (first_dir, stat.S_IMODE(shim_file.stat().st_mode))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(install.subprocess, "run", fake_run)
+
+    install.install_browser()
+
+    assert seen_shim is not None
+    shim_dir, shim_mode = seen_shim
+    assert shim_dir.name.startswith("pi-which-shim-")
+    assert shim_mode == 0o700
+
+
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_install_browser_removes_linux_which_shim_after_run(returncode: int, monkeypatch: pytest.MonkeyPatch) -> None:
     install = importlib.import_module("install")
     monkeypatch.setattr(install, "SYSTEM", "Linux")
     monkeypatch.setattr(install, "_find_agent_browser", lambda: "/fake/agent-browser")
@@ -2091,12 +2131,9 @@ def test_install_browser_prepends_and_cleans_up_linux_which_shim(
         nonlocal captured_dir
         env = kwargs.get("env")
         assert env is not None
-        first_dir = Path(env["PATH"].split(os.pathsep)[0])
-        assert first_dir.name.startswith("pi-which-shim-")
-        shim_file = first_dir / "which"
-        assert shim_file.is_file()
-        assert stat.S_IMODE(shim_file.stat().st_mode) == 0o700
-        captured_dir = first_dir
+        captured_dir = Path(env["PATH"].split(os.pathsep)[0])
+        assert captured_dir.name.startswith("pi-which-shim-")
+        assert captured_dir.is_dir()
         return subprocess.CompletedProcess(cmd, returncode, stdout="", stderr="boom" if returncode else "")
 
     monkeypatch.setattr(install.subprocess, "run", fake_run)
@@ -2109,6 +2146,24 @@ def test_install_browser_prepends_and_cleans_up_linux_which_shim(
 
     assert captured_dir is not None
     assert not captured_dir.exists()
+
+
+def test_linux_which_shim_logs_temp_dir(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    install = importlib.import_module("install")
+    monkeypatch.setattr(install, "SYSTEM", "Linux")
+    monkeypatch.setattr(install.shutil, "which", lambda _name: None)
+    caplog.set_level("INFO", logger="install")
+
+    with install._linux_which_shim_env() as shim_env:
+        assert shim_env is not None
+        shim_dir = shim_env["PATH"].split(os.pathsep)[0]
+
+    assert any(
+        record.levelname == "INFO"
+        and "using temporary POSIX which shim" in record.getMessage()
+        and shim_dir in record.getMessage()
+        for record in caplog.records
+    )
 
 
 @pytest.mark.parametrize(
