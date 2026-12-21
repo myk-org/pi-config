@@ -253,7 +253,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
       const res = await callMachineAction(
         "sync_rex",
         { alias, ...(forceRestart ? { forceRestart: true } : {}) },
-        125_000,
+        250_000,
       );
       if (!res.ok) {
         notify(res.error || `Rex sync failed for ${alias}`, "error");

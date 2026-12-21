@@ -26,6 +26,7 @@ import {
   resolveLocalProbeHost,
 } from "../extensions/shared/lan-host.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
+import { DEFAULT_REX_SYNC_RPC_TIMEOUT_MS } from "../extensions/shared/rex-remote.ts";
 import { validateRemoteMachineAlias } from "../extensions/shared/remote-machines.ts";
 import type { SessionInfo, SessionSnapshotPayload } from "../extensions/shared/types.ts";
 import {
@@ -672,7 +673,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
       sendReply({ ok: false, error: "pi-ws-server hub is not connected." });
       return;
     }
-    const rpcTimeoutMs = action === "sync_rex" ? 120_000 : 25_000;
+    const rpcTimeoutMs = action === "sync_rex" ? DEFAULT_REX_SYNC_RPC_TIMEOUT_MS : 25_000;
     void hubClient
       .rpc("machines", action, params, { timeoutMs: rpcTimeoutMs })
       .then((data: any) => {

@@ -532,7 +532,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
   }
 
   const inFlightImageSyncs = new Map<string, Promise<SyncRemotePodmanImageResult>>();
-  const inFlightRexSyncs = new Map<string, Promise<SyncRemoteRexResult>>();
+  const inFlightRexSyncs = new Map<string, { forceRestart: boolean; promise: Promise<SyncRemoteRexResult> }>();
   const rexStatusByAlias = new Map<string, RemoteMachineRexStatus>();
 
   function buildDerivedRexStatusFromSync(syncRes: SyncRemoteRexResult): RemoteMachineRexStatus {
@@ -1132,20 +1132,40 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           const forceRestart = p.forceRestart === true;
           const activePeerNames = getActiveSupervisedPeerNamesByMachine(machine.alias);
 
-          let syncTask = inFlightRexSyncs.get(machine.alias);
-          if (!syncTask) {
-            syncTask = syncRexFn(machine, { forceRestart, activePeerNames });
-            inFlightRexSyncs.set(machine.alias, syncTask);
-          } else {
-            log.debug("remote_machine_rex_sync_deduplicated", { alias: machine.alias });
+          let existing = inFlightRexSyncs.get(machine.alias);
+          let syncRes: SyncRemoteRexResult | null = null;
+          if (existing) {
+            if (!forceRestart || existing.forceRestart) {
+              log.debug("remote_machine_rex_sync_deduplicated", {
+                alias: machine.alias,
+                forceRestart,
+                existingForceRestart: existing.forceRestart,
+              });
+              syncRes = await existing.promise;
+            } else {
+              // Wait for the in-flight non-forced sync to finish; if it did not complete, run a fresh forced sync.
+              log.debug("remote_machine_rex_sync_waiting_for_non_forced", { alias: machine.alias });
+              const priorRes = await existing.promise.catch(() => null);
+              if (priorRes?.ok) {
+                syncRes = priorRes;
+              }
+            }
           }
 
-          let syncRes: SyncRemoteRexResult;
-          try {
-            syncRes = await syncTask;
-          } finally {
-            if (inFlightRexSyncs.get(machine.alias) === syncTask) {
-              inFlightRexSyncs.delete(machine.alias);
+          if (!syncRes) {
+            const refreshedActivePeers = getActiveSupervisedPeerNamesByMachine(machine.alias);
+            const promise = syncRexFn(machine, {
+              forceRestart,
+              activePeerNames: refreshedActivePeers.length > 0 ? refreshedActivePeers : activePeerNames,
+            });
+            const entry = { forceRestart, promise };
+            inFlightRexSyncs.set(machine.alias, entry);
+            try {
+              syncRes = await promise;
+            } finally {
+              if (inFlightRexSyncs.get(machine.alias) === entry) {
+                inFlightRexSyncs.delete(machine.alias);
+              }
             }
           }
 

@@ -2273,6 +2273,8 @@ export interface SyncRemoteRexOptions {
 }
 
 const DEFAULT_REX_SYNC_TIMEOUT_MS = 120_000;
+/** Caller RPC timeout ceiling exceeding worst-case probes + inspect + upgrade + restart + poll. */
+export const DEFAULT_REX_SYNC_RPC_TIMEOUT_MS = 240_000;
 const DEFAULT_REX_RESTART_POLL_INTERVAL_MS = 500;
 const DEFAULT_REX_RESTART_POLL_TIMEOUT_MS = 20_000;
 
@@ -2282,19 +2284,24 @@ function buildRemoteRexInspectScript(): string {
     'ARCH=$(uname -m 2>/dev/null || true)',
     'REX_BIN=$(command -v rex 2>/dev/null || true)',
     'if [ -z "$REX_BIN" ] && [ -x "$HOME/.local/bin/rex" ]; then REX_BIN="$HOME/.local/bin/rex"; fi',
+    'REX_REAL_BIN="$REX_BIN"',
+    'if [ -n "$REX_BIN" ]; then',
+    '  if command -v readlink >/dev/null 2>&1; then REX_REAL_BIN=$(readlink -f "$REX_BIN" 2>/dev/null || printf "%s" "$REX_BIN")',
+    '  elif command -v realpath >/dev/null 2>&1; then REX_REAL_BIN=$(realpath "$REX_BIN" 2>/dev/null || printf "%s" "$REX_BIN")',
+    '  fi',
+    'fi',
     'REX_DISK_VER=""',
     'if [ -n "$REX_BIN" ]; then REX_DISK_VER=$("$REX_BIN" version 2>/dev/null | head -n 1 || true); fi',
     'IS_USER_LOCAL=0',
-    'if [ -n "$REX_BIN" ]; then',
-    '  case "$REX_BIN" in',
-    '    "$HOME"/*) IS_USER_LOCAL=1 ;;',
-    '    *) [ -w "$REX_BIN" ] && IS_USER_LOCAL=1 || true ;;',
+    'if [ -n "$REX_REAL_BIN" ]; then',
+    '  case "$REX_REAL_BIN" in',
+    '    "$HOME/.local/bin"/*) IS_USER_LOCAL=1 ;;',
     '  esac',
     'fi',
     'PKG_KIND=none',
-    'if [ -n "$REX_BIN" ]; then',
-    '  if command -v rpm >/dev/null 2>&1 && rpm -qf "$REX_BIN" >/dev/null 2>&1; then PKG_KIND=rpm',
-    '  elif command -v dpkg >/dev/null 2>&1 && dpkg -S "$REX_BIN" >/dev/null 2>&1; then PKG_KIND=deb',
+    'if [ -n "$REX_REAL_BIN" ]; then',
+    '  if command -v rpm >/dev/null 2>&1 && (rpm -qf "$REX_REAL_BIN" >/dev/null 2>&1 || rpm -qf "$REX_BIN" >/dev/null 2>&1); then PKG_KIND=rpm',
+    '  elif command -v dpkg >/dev/null 2>&1 && (dpkg -S "$REX_REAL_BIN" >/dev/null 2>&1 || dpkg -S "$REX_BIN" >/dev/null 2>&1); then PKG_KIND=deb',
     '  fi',
     'fi',
     'PKG_MGR=none',
@@ -2322,6 +2329,7 @@ function buildRemoteRexInspectScript(): string {
     'printf "OS=%s\\n" "$OS"',
     'printf "ARCH=%s\\n" "$ARCH"',
     'printf "REX_BIN=%s\\n" "$REX_BIN"',
+    'printf "REX_REAL_BIN=%s\\n" "$REX_REAL_BIN"',
     'printf "REX_DISK_VER=%s\\n" "$REX_DISK_VER"',
     'printf "IS_USER_LOCAL=%s\\n" "$IS_USER_LOCAL"',
     'printf "PKG_KIND=%s\\n" "$PKG_KIND"',
@@ -2582,6 +2590,7 @@ export async function syncRemoteRexViaRex(
   const inspectKv = parseKeyValues(inspectRes.stdout);
   const remoteOs = inspectKv.get("OS") || "";
   const remoteRexBin = inspectKv.get("REX_BIN") || "";
+  const remoteRexRealBin = inspectKv.get("REX_REAL_BIN") || remoteRexBin;
   const diskNormBefore = normalizeRexVersion(inspectKv.get("REX_DISK_VER"));
   const isUserLocal = inspectKv.get("IS_USER_LOCAL") === "1";
   const pkgKind = inspectKv.get("PKG_KIND") || "none";
@@ -2600,7 +2609,7 @@ export async function syncRemoteRexViaRex(
         ? "deb"
         : isUserLocal
           ? "user_local"
-          : remoteRexBin.startsWith("/usr/") || remoteRexBin.startsWith("/opt/")
+          : remoteRexRealBin.startsWith("/usr/") || remoteRexRealBin.startsWith("/opt/")
             ? "system_unknown"
             : "unknown";
 
@@ -2609,6 +2618,7 @@ export async function syncRemoteRexViaRex(
     target,
     remoteOs,
     remoteRexBin,
+    remoteRexRealBin,
     installKind,
     pkgMgr,
     canSudo,
@@ -2627,7 +2637,8 @@ export async function syncRemoteRexViaRex(
   if (!alreadyUpgradedOnDisk) {
     let upgradeScript: string | null = null;
     if (installKind === "user_local") {
-      if ((remoteOs !== "Linux" && remoteOs !== "Darwin" && remoteOs !== "FreeBSD") || hasDownloader === "none") {
+      // Upstream pkgs.superlogical.com/rex/install.sh supports Linux and FreeBSD only (not macOS/Darwin).
+      if ((remoteOs !== "Linux" && remoteOs !== "FreeBSD") || hasDownloader === "none") {
         const installCmd = `rex server install --channel ${channel} ${target}`;
         const userAction: RexUserAction = {
           title: `Manual Rex upgrade required on ${machine.alias}`,
@@ -2904,9 +2915,11 @@ export async function syncRemoteRexViaRex(
     };
   }
 
+  const rexRestartBin = shellQuotePosix(remoteRexRealBin || remoteRexBin || "rex");
+  const fallbackStopStart = `${rexRestartBin} server stop && ${rexRestartBin} server start`;
   const restartCmd = rexServiceActive
     ? "systemctl --user restart --no-block rex.service"
-    : "systemd-run --user --no-block sh -c 'rex server stop && rex server start'";
+    : `systemd-run --user --no-block --property=KillMode=process sh -c ${shellQuotePosix(fallbackStopStart)}`;
 
   logger.info?.("rex_sync_restart_triggering", {
     alias: machine.alias,

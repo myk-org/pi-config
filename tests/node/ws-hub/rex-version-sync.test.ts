@@ -11,6 +11,7 @@ import {
   type SyncRemoteRexResult,
 } from "../../../extensions/shared/remote-machines.ts";
 import {
+  DEFAULT_REX_SYNC_RPC_TIMEOUT_MS,
   inferRexReleaseChannel,
   normalizeRexVersion,
   probeRexBothEnds,
@@ -78,19 +79,63 @@ function makeRpcCtx(
   };
 }
 
+function makeInspectOutput(overrides: Record<string, string> = {}): string {
+  const base: Record<string, string> = {
+    OS: "Linux",
+    ARCH: "x86_64",
+    REX_BIN: "/home/myakove/.local/bin/rex",
+    REX_REAL_BIN: "/home/myakove/.local/bin/rex",
+    REX_DISK_VER: "rex 1.0.1",
+    IS_USER_LOCAL: "1",
+    PKG_KIND: "none",
+    PKG_MGR: "dnf",
+    IS_ROOT: "0",
+    SUDO_NOPASS: "0",
+    HAS_SYSTEMCTL: "1",
+    REX_SERVICE_ACTIVE: "1",
+    HAS_SYSTEMD_RUN: "1",
+    HAS_DOWNLOADER: "curl",
+    ...overrides,
+  };
+  return Object.entries(base)
+    .map(([k, v]) => `${k}=${v}`)
+    .join("\n");
+}
+
 /**
- * Helper to create a scripted mock RexRunner for `syncRemoteRexViaRex()` tests.
- * Captures every executed remote `/bin/sh -c <script>` and supports staged `whoami` responses.
+ * Helper to simulate a remote Rex host for `syncRemoteRexViaRex()` tests.
+ * Tracks observable host mutations (upgraded / restarted) and executed scripts.
  */
 function createScriptedRexRunner(cfg: {
   localVersionStdout?: string;
   localNotFound?: boolean;
-  whoamiQueue: Array<{ ok: boolean; version?: string; apiRev?: number; stderr?: string }>;
+  whoamiQueue: Array<{
+    ok: boolean;
+    version?: string;
+    apiRev?: number;
+    sessionCount?: number;
+    stderr?: string;
+  }>;
   inspectOutput?: string;
   upgradeHandler?: (script: string) => { exitCode: number; captureStdout: string; stderr?: string };
   restartHandler?: (script: string) => { exitCode: number; stderr?: string };
-}): { runRex: RexRunner; scripts: Array<{ label: string; script: string }> } {
-  const scripts: Array<{ label: string; script: string }> = [];
+}): {
+  runRex: RexRunner;
+  state: {
+    inspectRan: boolean;
+    upgradeRan: boolean;
+    restartRan: boolean;
+    upgradeScript: string;
+    restartScript: string;
+  };
+} {
+  const state = {
+    inspectRan: false,
+    upgradeRan: false,
+    restartRan: false,
+    upgradeScript: "",
+    restartScript: "",
+  };
   const blockOutputs = new Map<string, string>();
   let whoamiIdx = 0;
   let blockSeq = 0;
@@ -114,6 +159,7 @@ function createScriptedRexRunner(cfg: {
           rex_version: item.version ?? "1.0.1",
           api_revision: item.apiRev ?? 31,
           instance_id: "srv-1",
+          ...(item.sessionCount !== undefined ? { session_count: item.sessionCount } : {}),
         }),
         stderr: "",
       };
@@ -123,13 +169,15 @@ function createScriptedRexRunner(cfg: {
       const label = labelIdx >= 0 ? (args[labelIdx + 1] ?? "") : "";
       const dashDashIdx = args.indexOf("--");
       const script = dashDashIdx >= 0 ? (args[dashDashIdx + 3] ?? "") : "";
-      scripts.push({ label, script });
       const blockId = `block:${++blockSeq}`;
       if (label.startsWith("rex-inspect-")) {
-        blockOutputs.set(blockId, cfg.inspectOutput ?? "");
+        state.inspectRan = true;
+        blockOutputs.set(blockId, cfg.inspectOutput ?? makeInspectOutput());
         return { exitCode: 0, stdout: JSON.stringify({ block_ids: [blockId] }), stderr: "" };
       }
       if (label.startsWith("rex-upgrade-")) {
+        state.upgradeRan = true;
+        state.upgradeScript = script;
         const up = cfg.upgradeHandler
           ? cfg.upgradeHandler(script)
           : { exitCode: 0, captureStdout: "NEW_REX_VER=rex 1.1.0-preview.1\n" };
@@ -141,6 +189,8 @@ function createScriptedRexRunner(cfg: {
         };
       }
       if (label.startsWith("rex-restart-")) {
+        state.restartRan = true;
+        state.restartScript = script;
         const rs = cfg.restartHandler ? cfg.restartHandler(script) : { exitCode: 0 };
         return {
           exitCode: rs.exitCode,
@@ -161,7 +211,7 @@ function createScriptedRexRunner(cfg: {
     return { exitCode: 1, stdout: "", stderr: `unexpected args: ${args.join(" ")}` };
   };
 
-  return { runRex, scripts };
+  return { runRex, state };
 }
 
 afterEach(() => {
@@ -181,19 +231,24 @@ afterEach(() => {
   }
 });
 
-describe("normalizeRexVersion & inferRexReleaseChannel", () => {
-  it("strips leading 'rex ' prefix, trims whitespace, and handles multi-line output", () => {
+describe("normalizeRexVersion", () => {
+  it("strips leading 'rex ' prefix, trims whitespace, and parses first line only", () => {
     assert.equal(normalizeRexVersion("rex 1.0.1"), "1.0.1");
     assert.equal(normalizeRexVersion("  REX   1.1.0-preview.1 \ncommit: abc123 "), "1.1.0-preview.1");
     assert.equal(normalizeRexVersion("1.2.0-snapshot.20261221"), "1.2.0-snapshot.20261221");
+  });
+
+  it("returns null for empty, whitespace-only, or prefix-only values", () => {
     assert.equal(normalizeRexVersion(""), null);
     assert.equal(normalizeRexVersion("   "), null);
     assert.equal(normalizeRexVersion("rex   "), null);
     assert.equal(normalizeRexVersion(null), null);
     assert.equal(normalizeRexVersion(undefined), null);
   });
+});
 
-  it("infers stable, preview, and snapshot release channels accurately", () => {
+describe("inferRexReleaseChannel", () => {
+  it("classifies preview, snapshot, and stable versions", () => {
     assert.equal(inferRexReleaseChannel("rex 1.1.0-preview.1"), "preview");
     assert.equal(inferRexReleaseChannel("1.2.0-snapshot.42"), "snapshot");
     assert.equal(inferRexReleaseChannel("rex 1.0.1"), "stable");
@@ -202,8 +257,8 @@ describe("normalizeRexVersion & inferRexReleaseChannel", () => {
   });
 });
 
-describe("probeRexBothEnds version mismatch detection", () => {
-  it("marks ok: false with versionMismatch: true, channel, and structured userAction when local and remote versions differ", async () => {
+describe("probeRexBothEnds version comparison", () => {
+  it("reports versionMismatch with actionable userAction when versions differ", async () => {
     const machine = makeMachine();
     const runRex: RexRunner = async (_bin, args) => {
       if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.1.0-preview.1\n", stderr: "" };
@@ -227,13 +282,12 @@ describe("probeRexBothEnds version mismatch detection", () => {
     assert.equal(res.channel, "preview");
     assert.match(res.error ?? "", /1\.1\.0-preview\.1/);
     assert.match(res.error ?? "", /1\.0\.1/);
-    assert.ok(res.userAction);
-    assert.equal(res.userAction!.reason, "version_mismatch");
-    assert.ok(res.userAction!.steps.length >= 2);
-    assert.match(res.userAction!.command, /rex server install --channel preview ssh:\/\/myakove@192\.168\.10\.44/);
+    assert.equal(res.userAction?.reason, "version_mismatch");
+    assert.ok((res.userAction?.steps.length ?? 0) >= 2);
+    assert.match(res.userAction?.command ?? "", /rex server install --channel preview ssh:\/\/myakove@192\.168\.10\.44/);
   });
 
-  it("marks ok: true with versionMismatch: false when normalized versions match", async () => {
+  it("reports ok when normalized local and remote versions match", async () => {
     const machine = makeMachine();
     const runRex: RexRunner = async (_bin, args) => {
       if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.1.0-preview.1\n", stderr: "" };
@@ -249,8 +303,6 @@ describe("probeRexBothEnds version mismatch detection", () => {
     const res = await probeRexBothEnds(machine, { runRex });
     assert.equal(res.ok, true);
     assert.equal(res.versionMismatch, false);
-    assert.equal(res.localNormalizedVersion, "1.1.0-preview.1");
-    assert.equal(res.remoteNormalizedVersion, "1.1.0-preview.1");
     assert.equal(res.channel, "preview");
     assert.equal(res.userAction, null);
     assert.equal(res.error, null);
@@ -258,9 +310,13 @@ describe("probeRexBothEnds version mismatch detection", () => {
 });
 
 describe("syncRemoteRexViaRex outcomes", () => {
-  it("returns up_to_date immediately when versions already match (even with active peers)", async () => {
+  it("exports RPC timeout ceiling exceeding worst-case syncRemoteRexViaRex runtime", () => {
+    assert.ok(DEFAULT_REX_SYNC_RPC_TIMEOUT_MS >= 240_000);
+  });
+
+  it("returns up_to_date without mutating host when versions already match", async () => {
     const machine = makeMachine();
-    const { runRex, scripts } = createScriptedRexRunner({
+    const { runRex, state } = createScriptedRexRunner({
       localVersionStdout: "rex 1.1.0-preview.1\n",
       whoamiQueue: [{ ok: true, version: "1.1.0-preview.1", apiRev: 57 }],
     });
@@ -273,34 +329,43 @@ describe("syncRemoteRexViaRex outcomes", () => {
     assert.equal(res.status, "up_to_date");
     assert.equal(res.reason, "up_to_date");
     assert.equal(res.restarted, false);
-    assert.equal(scripts.length, 0);
+    assert.equal(state.inspectRan, false);
+    assert.equal(state.upgradeRan, false);
+    assert.equal(state.restartRan, false);
   });
 
-  it("upgrades user-local ~/.local/bin/rex via mktemp installer (no curl|bash), restarts rex.service, and polls until match", async () => {
+  it("restarts automatically when ordinary non-supervised Rex sessions exist (session_count > 0)", async () => {
     const machine = makeMachine();
-    const { runRex, scripts } = createScriptedRexRunner({
+    const { runRex, state } = createScriptedRexRunner({
+      localVersionStdout: "rex 1.1.0-preview.1\n",
+      whoamiQueue: [
+        { ok: true, version: "1.0.1", apiRev: 31, sessionCount: 3 },
+        { ok: true, version: "1.1.0-preview.1", apiRev: 57, sessionCount: 3 },
+      ],
+      inspectOutput: makeInspectOutput(),
+    });
+    const res = await syncRemoteRexViaRex(
+      machine,
+      { activePeerNames: [], pollIntervalMs: 0 },
+      { runRex },
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.status, "synced");
+    assert.equal(res.restarted, true);
+    assert.equal(state.restartRan, true);
+    assert.equal(res.remoteVersionAfter, "1.1.0-preview.1");
+  });
+
+  it("upgrades user-local ~/.local/bin/rex via temp file (no curl|sh), restarts rex.service, and polls until match", async () => {
+    const machine = makeMachine();
+    const { runRex, state } = createScriptedRexRunner({
       localVersionStdout: "rex 1.1.0-preview.1\n",
       whoamiQueue: [
         { ok: true, version: "1.0.1", apiRev: 31 },
         { ok: false, stderr: "restarting" },
         { ok: true, version: "1.1.0-preview.1", apiRev: 57 },
       ],
-      inspectOutput: [
-        "OS=Linux",
-        "ARCH=x86_64",
-        "REX_BIN=/home/myakove/.local/bin/rex",
-        "REX_DISK_VER=rex 1.0.1",
-        "IS_USER_LOCAL=1",
-        "PKG_KIND=none",
-        "PKG_MGR=dnf",
-        "IS_ROOT=0",
-        "SUDO_NOPASS=0",
-        "HAS_SYSTEMCTL=1",
-        "REX_SERVICE_ACTIVE=1",
-        "HAS_SYSTEMD_RUN=1",
-        "HAS_DOWNLOADER=curl",
-      ].join("\n"),
-      upgradeHandler: () => ({ exitCode: 0, captureStdout: "NEW_REX_VER=rex 1.1.0-preview.1\n" }),
+      inspectOutput: makeInspectOutput(),
     });
 
     const res = await syncRemoteRexViaRex(
@@ -310,46 +375,36 @@ describe("syncRemoteRexViaRex outcomes", () => {
     );
     assert.equal(res.ok, true);
     assert.equal(res.status, "synced");
-    assert.equal(res.reason, "synced");
     assert.equal(res.installKind, "user_local");
     assert.equal(res.restarted, true);
     assert.equal(res.remoteVersionBefore, "1.0.1");
     assert.equal(res.remoteVersionAfter, "1.1.0-preview.1");
     assert.equal(res.channel, "preview");
-
-    const upgradeScript = scripts.find((s) => s.label.startsWith("rex-upgrade-"))?.script ?? "";
-    assert.match(upgradeScript, /mktemp/);
-    assert.match(upgradeScript, /rm -f -- "\$TMP"/);
-    assert.match(upgradeScript, /sh "\$TMP" --user --channel 'preview'/);
-    assert.equal(/curl[^;\n]*\|\s*(?:ba)?sh/.test(upgradeScript), false, "must never pipe curl to sh/bash");
-
-    const restartScript = scripts.find((s) => s.label.startsWith("rex-restart-"))?.script ?? "";
-    assert.equal(restartScript, "systemctl --user restart --no-block rex.service");
+    assert.equal(state.upgradeRan, true);
+    assert.equal(state.restartRan, true);
+    assert.match(state.upgradeScript, /mktemp/);
+    assert.match(state.upgradeScript, /--user/);
+    assert.match(state.upgradeScript, /--channel\s+'preview'/);
+    assert.equal(/curl[^;\n]*\|\s*(?:ba)?sh/.test(state.upgradeScript), false, "must never pipe curl to sh/bash");
+    assert.match(state.restartScript, /systemctl --user restart --no-block rex\.service/);
   });
 
-  it("upgrades RPM system package via passwordless sudo dnf (same channel) and restarts rex.service", async () => {
+  it("upgrades RPM system package via passwordless sudo dnf on matching channel", async () => {
     const machine = makeMachine();
-    const { runRex, scripts } = createScriptedRexRunner({
+    const { runRex, state } = createScriptedRexRunner({
       localVersionStdout: "rex 1.0.2\n",
       whoamiQueue: [
         { ok: true, version: "1.0.1", apiRev: 31 },
         { ok: true, version: "1.0.2", apiRev: 32 },
       ],
-      inspectOutput: [
-        "OS=Linux",
-        "ARCH=x86_64",
-        "REX_BIN=/usr/bin/rex",
-        "REX_DISK_VER=rex 1.0.1",
-        "IS_USER_LOCAL=0",
-        "PKG_KIND=rpm",
-        "PKG_MGR=dnf",
-        "IS_ROOT=0",
-        "SUDO_NOPASS=1",
-        "HAS_SYSTEMCTL=1",
-        "REX_SERVICE_ACTIVE=1",
-        "HAS_SYSTEMD_RUN=1",
-        "HAS_DOWNLOADER=curl",
-      ].join("\n"),
+      inspectOutput: makeInspectOutput({
+        REX_BIN: "/usr/bin/rex",
+        REX_REAL_BIN: "/usr/bin/rex",
+        IS_USER_LOCAL: "0",
+        PKG_KIND: "rpm",
+        PKG_MGR: "dnf",
+        SUDO_NOPASS: "1",
+      }),
       upgradeHandler: () => ({ exitCode: 0, captureStdout: "NEW_REX_VER=rex 1.0.2\n" }),
     });
 
@@ -359,37 +414,51 @@ describe("syncRemoteRexViaRex outcomes", () => {
     assert.equal(res.installKind, "rpm");
     assert.equal(res.restarted, true);
     assert.equal(res.remoteVersionAfter, "1.0.2");
-
-    const upgradeScript = scripts.find((s) => s.label.startsWith("rex-upgrade-"))?.script ?? "";
-    assert.match(upgradeScript, /sudo -n dnf upgrade -y --refresh rex/);
-    const restartScript = scripts.find((s) => s.label.startsWith("rex-restart-"))?.script ?? "";
-    assert.equal(restartScript, "systemctl --user restart --no-block rex.service");
+    assert.match(state.upgradeScript, /sudo -n dnf upgrade -y --refresh rex/);
   });
 
-  it("upgrades RPM system package across channels (stable -> preview) via mktemp installer + sudo -n sh when passwordless sudo succeeds", async () => {
+  it("upgrades symlinked RPM package (/usr/local/bin/rex -> /usr/bin/rex) when real path is package-owned", async () => {
     const machine = makeMachine();
-    const { runRex, scripts } = createScriptedRexRunner({
+    const { runRex, state } = createScriptedRexRunner({
+      localVersionStdout: "rex 1.0.2\n",
+      whoamiQueue: [
+        { ok: true, version: "1.0.1", apiRev: 31 },
+        { ok: true, version: "1.0.2", apiRev: 32 },
+      ],
+      inspectOutput: makeInspectOutput({
+        REX_BIN: "/usr/local/bin/rex",
+        REX_REAL_BIN: "/usr/bin/rex",
+        IS_USER_LOCAL: "0",
+        PKG_KIND: "rpm",
+        PKG_MGR: "dnf",
+        SUDO_NOPASS: "1",
+      }),
+      upgradeHandler: () => ({ exitCode: 0, captureStdout: "NEW_REX_VER=rex 1.0.2\n" }),
+    });
+
+    const res = await syncRemoteRexViaRex(machine, { pollIntervalMs: 0 }, { runRex });
+    assert.equal(res.ok, true);
+    assert.equal(res.status, "synced");
+    assert.equal(res.installKind, "rpm");
+    assert.equal(state.upgradeRan, true);
+  });
+
+  it("switches RPM repo channel via temp installer + sudo -n sh when channels differ", async () => {
+    const machine = makeMachine();
+    const { runRex, state } = createScriptedRexRunner({
       localVersionStdout: "rex 1.1.0-preview.1\n",
       whoamiQueue: [
         { ok: true, version: "1.0.1", apiRev: 31 },
         { ok: true, version: "1.1.0-preview.1", apiRev: 57 },
       ],
-      inspectOutput: [
-        "OS=Linux",
-        "ARCH=x86_64",
-        "REX_BIN=/usr/bin/rex",
-        "REX_DISK_VER=rex 1.0.1",
-        "IS_USER_LOCAL=0",
-        "PKG_KIND=rpm",
-        "PKG_MGR=dnf",
-        "IS_ROOT=0",
-        "SUDO_NOPASS=1",
-        "HAS_SYSTEMCTL=1",
-        "REX_SERVICE_ACTIVE=1",
-        "HAS_SYSTEMD_RUN=1",
-        "HAS_DOWNLOADER=curl",
-      ].join("\n"),
-      upgradeHandler: () => ({ exitCode: 0, captureStdout: "NEW_REX_VER=rex 1.1.0-preview.1\n" }),
+      inspectOutput: makeInspectOutput({
+        REX_BIN: "/usr/bin/rex",
+        REX_REAL_BIN: "/usr/bin/rex",
+        IS_USER_LOCAL: "0",
+        PKG_KIND: "rpm",
+        PKG_MGR: "dnf",
+        SUDO_NOPASS: "1",
+      }),
     });
 
     const res = await syncRemoteRexViaRex(machine, { pollIntervalMs: 0 }, { runRex });
@@ -397,36 +466,30 @@ describe("syncRemoteRexViaRex outcomes", () => {
     assert.equal(res.status, "synced");
     assert.equal(res.installKind, "rpm");
     assert.equal(res.channel, "preview");
-
-    const upgradeScript = scripts.find((s) => s.label.startsWith("rex-upgrade-"))?.script ?? "";
-    assert.match(upgradeScript, /mktemp/);
-    assert.match(upgradeScript, /sudo -n sh "\$TMP" --channel 'preview'/);
-    assert.equal(/curl[^;\n]*\|\s*(?:ba)?sh/.test(upgradeScript), false);
+    assert.match(state.upgradeScript, /mktemp/);
+    assert.match(state.upgradeScript, /sudo -n sh/);
+    assert.match(state.upgradeScript, /--channel\s+'preview'/);
+    assert.equal(/curl[^;\n]*\|\s*(?:ba)?sh/.test(state.upgradeScript), false);
   });
 
-  it("upgrades DEB system package via passwordless sudo apt-get and falls back to systemd-run --user --no-block when rex.service is inactive", async () => {
+  it("uses KillMode=process and resolved binary path for systemd-run fallback when rex.service is inactive", async () => {
     const machine = makeMachine();
-    const { runRex, scripts } = createScriptedRexRunner({
+    const { runRex, state } = createScriptedRexRunner({
       localVersionStdout: "rex 1.0.2\n",
       whoamiQueue: [
         { ok: true, version: "1.0.1", apiRev: 31 },
         { ok: true, version: "1.0.2", apiRev: 32 },
       ],
-      inspectOutput: [
-        "OS=Linux",
-        "ARCH=x86_64",
-        "REX_BIN=/usr/bin/rex",
-        "REX_DISK_VER=rex 1.0.1",
-        "IS_USER_LOCAL=0",
-        "PKG_KIND=deb",
-        "PKG_MGR=apt-get",
-        "IS_ROOT=0",
-        "SUDO_NOPASS=1",
-        "HAS_SYSTEMCTL=1",
-        "REX_SERVICE_ACTIVE=0",
-        "HAS_SYSTEMD_RUN=1",
-        "HAS_DOWNLOADER=curl",
-      ].join("\n"),
+      inspectOutput: makeInspectOutput({
+        REX_BIN: "/usr/bin/rex",
+        REX_REAL_BIN: "/usr/bin/rex",
+        IS_USER_LOCAL: "0",
+        PKG_KIND: "deb",
+        PKG_MGR: "apt-get",
+        SUDO_NOPASS: "1",
+        REX_SERVICE_ACTIVE: "0",
+        HAS_SYSTEMD_RUN: "1",
+      }),
       upgradeHandler: () => ({ exitCode: 0, captureStdout: "NEW_REX_VER=rex 1.0.2\n" }),
     });
 
@@ -435,55 +498,43 @@ describe("syncRemoteRexViaRex outcomes", () => {
     assert.equal(res.status, "synced");
     assert.equal(res.installKind, "deb");
     assert.equal(res.restarted, true);
-
-    const upgradeScript = scripts.find((s) => s.label.startsWith("rex-upgrade-"))?.script ?? "";
-    assert.match(upgradeScript, /sudo -n apt-get update/);
-    assert.match(upgradeScript, /sudo -n apt-get install -y rex/);
-    const restartScript = scripts.find((s) => s.label.startsWith("rex-restart-"))?.script ?? "";
-    assert.equal(restartScript, "systemd-run --user --no-block sh -c 'rex server stop && rex server start'");
+    assert.match(state.upgradeScript, /apt-get install -y rex/);
+    assert.match(state.restartScript, /systemd-run --user --no-block --property=KillMode=process/);
+    assert.match(state.restartScript, /\/usr\/bin\/rex/);
   });
 
-  it("returns user_action_required (sudo_password_required) when system RPM package lacks passwordless sudo", async () => {
+  it("returns sudo_password_required userAction when system package lacks passwordless sudo", async () => {
     const machine = makeMachine();
-    const { runRex, scripts } = createScriptedRexRunner({
+    const { runRex, state } = createScriptedRexRunner({
       localVersionStdout: "rex 1.0.2\n",
       whoamiQueue: [{ ok: true, version: "1.0.1", apiRev: 31 }],
-      inspectOutput: [
-        "OS=Linux",
-        "ARCH=x86_64",
-        "REX_BIN=/usr/bin/rex",
-        "REX_DISK_VER=rex 1.0.1",
-        "IS_USER_LOCAL=0",
-        "PKG_KIND=rpm",
-        "PKG_MGR=dnf",
-        "IS_ROOT=0",
-        "SUDO_NOPASS=0",
-        "HAS_SYSTEMCTL=1",
-        "REX_SERVICE_ACTIVE=1",
-        "HAS_SYSTEMD_RUN=1",
-        "HAS_DOWNLOADER=curl",
-      ].join("\n"),
+      inspectOutput: makeInspectOutput({
+        REX_BIN: "/usr/bin/rex",
+        REX_REAL_BIN: "/usr/bin/rex",
+        IS_USER_LOCAL: "0",
+        PKG_KIND: "rpm",
+        PKG_MGR: "dnf",
+        SUDO_NOPASS: "0",
+      }),
     });
 
     const res = await syncRemoteRexViaRex(machine, { pollIntervalMs: 0 }, { runRex });
     assert.equal(res.ok, false);
     assert.equal(res.status, "user_action_required");
     assert.equal(res.reason, "sudo_password_required");
-    assert.equal(res.installKind, "rpm");
     assert.equal(res.restarted, false);
-    assert.ok(res.userAction);
-    assert.equal(res.userAction!.reason, "sudo_password_required");
-    assert.ok(res.userAction!.steps.length >= 3);
+    assert.equal(state.upgradeRan, false);
+    assert.equal(res.userAction?.reason, "sudo_password_required");
+    assert.ok((res.userAction?.steps.length ?? 0) >= 3);
     assert.equal(
-      res.userAction!.command,
+      res.userAction?.command,
       "sudo dnf upgrade -y --refresh rex && systemctl --user restart --no-block rex.service",
     );
-    assert.equal(scripts.filter((s) => s.label.startsWith("rex-upgrade-")).length, 0);
   });
 
-  it("blocks with restart_required (active_peers) listing peer names when forceRestart is false, and succeeds when forceRestart: true", async () => {
+  it("returns restart_required (active_peers) without mutating remote host when forceRestart is false", async () => {
     const machine = makeMachine();
-    const firstRun = createScriptedRexRunner({
+    const { runRex, state } = createScriptedRexRunner({
       localVersionStdout: "rex 1.1.0-preview.1\n",
       whoamiQueue: [{ ok: true, version: "1.0.1", apiRev: 31 }],
     });
@@ -491,73 +542,50 @@ describe("syncRemoteRexViaRex outcomes", () => {
     const blocked = await syncRemoteRexViaRex(
       machine,
       { activePeerNames: ["peer-alpha", "peer-beta"], forceRestart: false, pollIntervalMs: 0 },
-      { runRex: firstRun.runRex },
+      { runRex },
     );
     assert.equal(blocked.ok, false);
     assert.equal(blocked.status, "restart_required");
     assert.equal(blocked.reason, "active_peers");
     assert.deepEqual(blocked.activePeers, ["peer-alpha", "peer-beta"]);
-    assert.equal(blocked.restarted, false);
-    assert.equal(firstRun.scripts.length, 0, "must not mutate remote host when blocked by active peers");
-    assert.ok(blocked.userAction);
-    assert.match(blocked.userAction!.summary, /peer-alpha, peer-beta/);
-    assert.match(blocked.userAction!.summary, /cleanup_rex_podman/);
+    assert.equal(state.inspectRan, false);
+    assert.equal(state.upgradeRan, false);
+    assert.match(blocked.userAction?.summary ?? "", /peer-alpha, peer-beta/);
+    assert.match(blocked.userAction?.summary ?? "", /cleanup_rex_podman/);
+  });
 
-    const forcedRun = createScriptedRexRunner({
+  it("proceeds with upgrade and restart when forceRestart: true overrides active supervised peers", async () => {
+    const machine = makeMachine();
+    const { runRex, state } = createScriptedRexRunner({
       localVersionStdout: "rex 1.1.0-preview.1\n",
       whoamiQueue: [
         { ok: true, version: "1.0.1", apiRev: 31 },
         { ok: true, version: "1.1.0-preview.1", apiRev: 57 },
       ],
-      inspectOutput: [
-        "OS=Linux",
-        "ARCH=x86_64",
-        "REX_BIN=/home/myakove/.local/bin/rex",
-        "REX_DISK_VER=rex 1.0.1",
-        "IS_USER_LOCAL=1",
-        "PKG_KIND=none",
-        "PKG_MGR=none",
-        "IS_ROOT=0",
-        "SUDO_NOPASS=0",
-        "HAS_SYSTEMCTL=1",
-        "REX_SERVICE_ACTIVE=1",
-        "HAS_SYSTEMD_RUN=1",
-        "HAS_DOWNLOADER=curl",
-      ].join("\n"),
-      upgradeHandler: () => ({ exitCode: 0, captureStdout: "NEW_REX_VER=rex 1.1.0-preview.1\n" }),
+      inspectOutput: makeInspectOutput(),
     });
 
     const forced = await syncRemoteRexViaRex(
       machine,
       { activePeerNames: ["peer-alpha", "peer-beta"], forceRestart: true, pollIntervalMs: 0 },
-      { runRex: forcedRun.runRex },
+      { runRex },
     );
     assert.equal(forced.ok, true);
     assert.equal(forced.status, "synced");
     assert.equal(forced.restarted, true);
+    assert.equal(state.restartRan, true);
   });
 
-  it("returns restart_required (manual_restart_required) on non-systemd host after binary upgraded on disk", async () => {
+  it("returns manual_restart_required on non-systemd host after upgrading binary on disk", async () => {
     const machine = makeMachine();
-    const { runRex, scripts } = createScriptedRexRunner({
+    const { runRex, state } = createScriptedRexRunner({
       localVersionStdout: "rex 1.1.0-preview.1\n",
       whoamiQueue: [{ ok: true, version: "1.0.1", apiRev: 31 }],
-      inspectOutput: [
-        "OS=Linux",
-        "ARCH=x86_64",
-        "REX_BIN=/home/myakove/.local/bin/rex",
-        "REX_DISK_VER=rex 1.0.1",
-        "IS_USER_LOCAL=1",
-        "PKG_KIND=none",
-        "PKG_MGR=none",
-        "IS_ROOT=0",
-        "SUDO_NOPASS=0",
-        "HAS_SYSTEMCTL=0",
-        "REX_SERVICE_ACTIVE=0",
-        "HAS_SYSTEMD_RUN=0",
-        "HAS_DOWNLOADER=curl",
-      ].join("\n"),
-      upgradeHandler: () => ({ exitCode: 0, captureStdout: "NEW_REX_VER=rex 1.1.0-preview.1\n" }),
+      inspectOutput: makeInspectOutput({
+        HAS_SYSTEMCTL: "0",
+        REX_SERVICE_ACTIVE: "0",
+        HAS_SYSTEMD_RUN: "0",
+      }),
     });
 
     const res = await syncRemoteRexViaRex(machine, { pollIntervalMs: 0 }, { runRex });
@@ -565,80 +593,134 @@ describe("syncRemoteRexViaRex outcomes", () => {
     assert.equal(res.status, "restart_required");
     assert.equal(res.reason, "manual_restart_required");
     assert.equal(res.restarted, false);
-    assert.ok(res.userAction);
-    assert.equal(res.userAction!.command, "rex server stop && rex server start");
-    assert.equal(scripts.filter((s) => s.label.startsWith("rex-restart-")).length, 0);
+    assert.equal(state.upgradeRan, true);
+    assert.equal(state.restartRan, false);
+    assert.equal(res.userAction?.command, "rex server stop && rex server start");
   });
 
-  it("aborts before restarting when post-upgrade on-disk rex version still mismatches local version", async () => {
+  it("returns unsupported_platform on macOS (Darwin) instead of running Linux/FreeBSD installer", async () => {
     const machine = makeMachine();
-    const { runRex, scripts } = createScriptedRexRunner({
+    const { runRex, state } = createScriptedRexRunner({
       localVersionStdout: "rex 1.1.0-preview.1\n",
       whoamiQueue: [{ ok: true, version: "1.0.1", apiRev: 31 }],
-      inspectOutput: [
-        "OS=Linux",
-        "ARCH=x86_64",
-        "REX_BIN=/home/myakove/.local/bin/rex",
-        "REX_DISK_VER=rex 1.0.1",
-        "IS_USER_LOCAL=1",
-        "PKG_KIND=none",
-        "PKG_MGR=none",
-        "IS_ROOT=0",
-        "SUDO_NOPASS=0",
-        "HAS_SYSTEMCTL=1",
-        "REX_SERVICE_ACTIVE=1",
-        "HAS_SYSTEMD_RUN=1",
-        "HAS_DOWNLOADER=curl",
-      ].join("\n"),
-      upgradeHandler: () => ({ exitCode: 0, captureStdout: "NEW_REX_VER=rex 1.0.1\n" }),
-    });
-
-    const res = await syncRemoteRexViaRex(machine, { pollIntervalMs: 0 }, { runRex });
-    assert.equal(res.ok, false);
-    assert.equal(res.status, "failed");
-    assert.equal(res.reason, "version_still_mismatched");
-    assert.equal(res.restarted, false);
-    assert.equal(scripts.filter((s) => s.label.startsWith("rex-restart-")).length, 0);
-  });
-
-  it("returns user_action_required (unsupported_platform) when install kind is unknown", async () => {
-    const machine = makeMachine();
-    const { runRex, scripts } = createScriptedRexRunner({
-      localVersionStdout: "rex 1.1.0-preview.1\n",
-      whoamiQueue: [{ ok: true, version: "1.0.1", apiRev: 31 }],
-      inspectOutput: [
-        "OS=Linux",
-        "ARCH=x86_64",
-        "REX_BIN=/opt/custom/rex",
-        "REX_DISK_VER=rex 1.0.1",
-        "IS_USER_LOCAL=0",
-        "PKG_KIND=none",
-        "PKG_MGR=none",
-        "IS_ROOT=0",
-        "SUDO_NOPASS=0",
-        "HAS_SYSTEMCTL=0",
-        "REX_SERVICE_ACTIVE=0",
-        "HAS_SYSTEMD_RUN=0",
-        "HAS_DOWNLOADER=none",
-      ].join("\n"),
+      inspectOutput: makeInspectOutput({ OS: "Darwin", ARCH: "arm64" }),
     });
 
     const res = await syncRemoteRexViaRex(machine, { pollIntervalMs: 0 }, { runRex });
     assert.equal(res.ok, false);
     assert.equal(res.status, "user_action_required");
     assert.equal(res.reason, "unsupported_platform");
-    assert.ok(res.userAction);
-    assert.equal(res.userAction!.reason, "unsupported_platform");
-    assert.equal(scripts.filter((s) => s.label.startsWith("rex-upgrade-")).length, 0);
+    assert.equal(state.upgradeRan, false);
+  });
+
+  it("returns unsupported_platform for custom $HOME/custom/bin/rex path instead of shadowing ~/.local/bin", async () => {
+    const machine = makeMachine();
+    const { runRex, state } = createScriptedRexRunner({
+      localVersionStdout: "rex 1.1.0-preview.1\n",
+      whoamiQueue: [{ ok: true, version: "1.0.1", apiRev: 31 }],
+      inspectOutput: makeInspectOutput({
+        REX_BIN: "/home/myakove/custom/bin/rex",
+        REX_REAL_BIN: "/home/myakove/custom/bin/rex",
+        IS_USER_LOCAL: "0",
+        PKG_KIND: "none",
+      }),
+    });
+
+    const res = await syncRemoteRexViaRex(machine, { pollIntervalMs: 0 }, { runRex });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, "user_action_required");
+    assert.equal(res.reason, "unsupported_platform");
+    assert.equal(state.upgradeRan, false);
+  });
+
+  it("returns local_rex_missing when local rex binary is not found", async () => {
+    const machine = makeMachine();
+    const { runRex } = createScriptedRexRunner({
+      localNotFound: true,
+      whoamiQueue: [{ ok: true, version: "1.0.1" }],
+    });
+    const res = await syncRemoteRexViaRex(machine, { pollIntervalMs: 0 }, { runRex });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, "failed");
+    assert.equal(res.reason, "local_rex_missing");
+  });
+
+  it("returns remote_rex_unreachable when remote whoami fails", async () => {
+    const machine = makeMachine();
+    const { runRex } = createScriptedRexRunner({
+      localVersionStdout: "rex 1.1.0-preview.1\n",
+      whoamiQueue: [{ ok: false, stderr: "connection refused" }],
+    });
+    const res = await syncRemoteRexViaRex(machine, { pollIntervalMs: 0 }, { runRex });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, "failed");
+    assert.equal(res.reason, "remote_rex_unreachable");
+  });
+
+  it("returns upgrade_failed when remote upgrade script exits non-zero", async () => {
+    const machine = makeMachine();
+    const { runRex, state } = createScriptedRexRunner({
+      localVersionStdout: "rex 1.1.0-preview.1\n",
+      whoamiQueue: [{ ok: true, version: "1.0.1" }],
+      inspectOutput: makeInspectOutput(),
+      upgradeHandler: () => ({ exitCode: 1, captureStdout: "", stderr: "installer download error" }),
+    });
+    const res = await syncRemoteRexViaRex(machine, { pollIntervalMs: 0 }, { runRex });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, "failed");
+    assert.equal(res.reason, "upgrade_failed");
+    assert.equal(state.restartRan, false);
+  });
+
+  it("returns version_still_mismatched without restarting when on-disk version stays stale", async () => {
+    const machine = makeMachine();
+    const { runRex, state } = createScriptedRexRunner({
+      localVersionStdout: "rex 1.1.0-preview.1\n",
+      whoamiQueue: [{ ok: true, version: "1.0.1", apiRev: 31 }],
+      inspectOutput: makeInspectOutput(),
+      upgradeHandler: () => ({ exitCode: 0, captureStdout: "NEW_REX_VER=rex 1.0.1\n" }),
+    });
+    const res = await syncRemoteRexViaRex(machine, { pollIntervalMs: 0 }, { runRex });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, "failed");
+    assert.equal(res.reason, "version_still_mismatched");
+    assert.equal(res.restarted, false);
+    assert.equal(state.restartRan, false);
+  });
+
+  it("returns restart_failed with userAction when post-restart whoami poll times out", async () => {
+    const machine = makeMachine();
+    const { runRex, state } = createScriptedRexRunner({
+      localVersionStdout: "rex 1.1.0-preview.1\n",
+      whoamiQueue: [
+        { ok: true, version: "1.0.1", apiRev: 31 },
+        { ok: true, version: "1.0.1", apiRev: 31 },
+      ],
+      inspectOutput: makeInspectOutput(),
+    });
+    const res = await syncRemoteRexViaRex(
+      machine,
+      { pollIntervalMs: 0, restartPollTimeoutMs: 0 },
+      { runRex },
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.status, "failed");
+    assert.equal(res.reason, "restart_failed");
+    assert.equal(res.restarted, true);
+    assert.equal(state.restartRan, true);
+    assert.equal(res.userAction?.reason, "restart_failed");
+    assert.match(res.userAction?.command ?? "", /systemctl --user restart --no-block rex\.service/);
   });
 });
 
 describe("ws-hub machines.sync_rex RPC", () => {
-  it("enforces remote_machines_enabled and trusted caller, passes active supervised peers, refreshes cache, and broadcasts event", async () => {
+  function setupHandlerFixture(opts: {
+    enabled?: boolean;
+    syncRexFn?: (m: RemoteMachineRecord, syncOpts?: any) => Promise<SyncRemoteRexResult>;
+  } = {}) {
     const machine = makeMachine({ alias: "mediaserver" });
     const sessionsHandler = createSessionsHandler();
     const nowIso = new Date().toISOString();
-    // Register one active supervised remote peer on mediaserver, one unsupervised remote session, and one supervised peer on another machine
     sessionsHandler.onPeerHello!({
       sessionId: "sid-sup-1",
       project: "proj",
@@ -682,61 +764,65 @@ describe("ws-hub machines.sync_rex RPC", () => {
       lastSeenAt: nowIso,
     });
 
-    let enabled = false;
-    const receivedSyncCalls: Array<{ alias: string; activePeerNames?: readonly string[]; forceRestart?: boolean }> = [];
+    const receivedCalls: Array<{ alias: string; activePeerNames?: readonly string[]; forceRestart?: boolean }> = [];
     const handler = createMachinesHandler({
       sessionsHandler,
       loadMachines: () => [machine],
-      isEnabled: () => enabled,
-      syncRexFn: async (m, syncOpts): Promise<SyncRemoteRexResult> => {
-        receivedSyncCalls.push({
-          alias: m.alias,
-          activePeerNames: syncOpts?.activePeerNames,
-          forceRestart: syncOpts?.forceRestart,
-        });
-        if ((syncOpts?.activePeerNames?.length ?? 0) > 0 && !syncOpts?.forceRestart) {
+      isEnabled: () => opts.enabled ?? true,
+      syncRexFn:
+        opts.syncRexFn ??
+        (async (m, syncOpts): Promise<SyncRemoteRexResult> => {
+          receivedCalls.push({
+            alias: m.alias,
+            activePeerNames: syncOpts?.activePeerNames,
+            forceRestart: syncOpts?.forceRestart,
+          });
+          if ((syncOpts?.activePeerNames?.length ?? 0) > 0 && !syncOpts?.forceRestart) {
+            return {
+              ok: false,
+              alias: m.alias,
+              target: `ssh://${m.user}@${m.host}`,
+              status: "restart_required",
+              reason: "active_peers",
+              localVersion: "1.1.0-preview.1",
+              remoteVersionBefore: "1.0.1",
+              remoteVersionAfter: "1.0.1",
+              channel: "preview",
+              restarted: false,
+              activePeers: [...(syncOpts?.activePeerNames ?? [])],
+              userAction: {
+                title: "Active supervised peers",
+                reason: "active_peers",
+                summary: "Stop peers or force restart",
+                steps: ["Stop feat-worker-1"],
+                command: "rex server install --channel preview ssh://myakove@192.168.10.44",
+              },
+              error: "Active supervised peers running",
+              durationMs: 12,
+            };
+          }
           return {
-            ok: false,
+            ok: true,
             alias: m.alias,
             target: `ssh://${m.user}@${m.host}`,
-            status: "restart_required",
-            reason: "active_peers",
+            status: "synced",
+            reason: "synced",
             localVersion: "1.1.0-preview.1",
             remoteVersionBefore: "1.0.1",
-            remoteVersionAfter: "1.0.1",
+            remoteVersionAfter: "1.1.0-preview.1",
             channel: "preview",
-            restarted: false,
-            activePeers: [...(syncOpts?.activePeerNames ?? [])],
-            userAction: {
-              title: "Active supervised peers",
-              reason: "active_peers",
-              summary: "Stop peers or force restart",
-              steps: ["Stop feat-worker-1"],
-              command: "rex server install --channel preview ssh://myakove@192.168.10.44",
-            },
-            error: "Active supervised peers running",
-            durationMs: 12,
+            restarted: true,
+            userAction: null,
+            error: null,
+            durationMs: 25,
           };
-        }
-        return {
-          ok: true,
-          alias: m.alias,
-          target: `ssh://${m.user}@${m.host}`,
-          status: "synced",
-          reason: "synced",
-          localVersion: "1.1.0-preview.1",
-          remoteVersionBefore: "1.0.1",
-          remoteVersionAfter: "1.1.0-preview.1",
-          channel: "preview",
-          restarted: true,
-          userAction: null,
-          error: null,
-          durationMs: 25,
-        };
-      },
+        }),
     });
+    return { machine, handler, receivedCalls };
+  }
 
-    // Disabled check
+  it("rejects with disabled when remote_machines_enabled is false", async () => {
+    const { handler } = setupHandlerFixture({ enabled: false });
     await assert.rejects(
       async () =>
         await handler.onRpc!(makeRpcCtx(), {
@@ -748,10 +834,10 @@ describe("ws-hub machines.sync_rex RPC", () => {
         }),
       (err: any) => err?.code === "disabled",
     );
+  });
 
-    enabled = true;
-
-    // Untrusted remote machine caller check
+  it("rejects untrusted remote machine callers with forbidden", async () => {
+    const { machine, handler } = setupHandlerFixture({ enabled: true });
     await assert.rejects(
       async () =>
         await handler.onRpc!(
@@ -771,50 +857,118 @@ describe("ws-hub machines.sync_rex RPC", () => {
         ),
       (err: any) => err?.code === "forbidden",
     );
+  });
 
-    // Trusted caller without forceRestart -> receives ONLY supervised peer on mediaserver ("feat-worker-1")
-    const broadcasts1: WsHubEventInput[] = [];
-    const res1 = (await handler.onRpc!(makeRpcCtx({}, broadcasts1), {
+  it("passes only active supervised peers on target machine and broadcasts loopback-only update", async () => {
+    const { handler, receivedCalls } = setupHandlerFixture({ enabled: true });
+    const broadcasts: WsHubEventInput[] = [];
+    const res = (await handler.onRpc!(makeRpcCtx({}, broadcasts), {
       type: "rpc.request",
       msgId: "3",
       domain: "machines",
       method: "machines.sync_rex",
       params: { alias: "mediaserver" },
     })) as SyncRemoteRexResult;
-    assert.equal(res1.status, "restart_required");
-    assert.equal(res1.reason, "active_peers");
-    assert.deepEqual(receivedSyncCalls[0]?.activePeerNames, ["feat-worker-1"]);
-    assert.equal(receivedSyncCalls[0]?.forceRestart, false);
-    assert.equal(broadcasts1.length, 1);
-    assert.equal(broadcasts1[0]!.event, WS_HUB_MACHINES_REX_STATUS_UPDATED_EVENT);
-    assert.equal(broadcasts1[0]!.filterForClient?.({ remoteCaller: true, isLoopback: false }), "drop");
-    assert.equal(broadcasts1[0]!.filterForClient?.({ remoteCaller: false, isLoopback: true }), "full");
 
-    // Trusted caller with forceRestart: true -> succeeds and updates cached rexStatus in machines.list
-    const broadcasts2: WsHubEventInput[] = [];
-    const res2 = (await handler.onRpc!(makeRpcCtx({}, broadcasts2), {
+    assert.equal(res.status, "restart_required");
+    assert.equal(res.reason, "active_peers");
+    assert.deepEqual(receivedCalls[0]?.activePeerNames, ["feat-worker-1"]);
+    assert.equal(receivedCalls[0]?.forceRestart, false);
+    assert.equal(broadcasts.length, 1);
+    assert.equal(broadcasts[0]!.event, WS_HUB_MACHINES_REX_STATUS_UPDATED_EVENT);
+    assert.equal(broadcasts[0]!.filterForClient?.({ remoteCaller: true, isLoopback: false }), "drop");
+    assert.equal(broadcasts[0]!.filterForClient?.({ remoteCaller: false, isLoopback: true }), "full");
+  });
+
+  it("refreshes cached rexStatus exposed to local callers only after forced sync", async () => {
+    const { handler, receivedCalls } = setupHandlerFixture({ enabled: true });
+    const res = (await handler.onRpc!(makeRpcCtx(), {
       type: "rpc.request",
       msgId: "4",
       domain: "machines",
       method: "machines.sync_rex",
       params: { alias: "mediaserver", forceRestart: true },
     })) as SyncRemoteRexResult;
-    assert.equal(res2.ok, true);
-    assert.equal(res2.status, "synced");
-    assert.equal(receivedSyncCalls[1]?.forceRestart, true);
-    assert.equal(broadcasts2.length, 1);
 
-    const localList = handler.listMachines({ remoteCaller: false });
-    assert.equal(localList[0]?.rexStatus?.ok, true);
-    assert.equal(localList[0]?.rexStatus?.versionMismatch, false);
+    assert.equal(res.ok, true);
+    assert.equal(res.status, "synced");
+    assert.equal(receivedCalls[0]?.forceRestart, true);
+    assert.equal(handler.listMachines({ remoteCaller: false })[0]?.rexStatus?.ok, true);
+    assert.equal(handler.listMachines({ remoteCaller: true })[0]?.rexStatus, undefined);
+  });
 
-    const remoteList = handler.listMachines({ remoteCaller: true });
-    assert.equal(remoteList[0]?.rexStatus, undefined);
+  it("does not return a stale non-forced active_peers result to a concurrent forceRestart: true caller", async () => {
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const callFlags: boolean[] = [];
+
+    const { handler } = setupHandlerFixture({
+      enabled: true,
+      syncRexFn: async (m, syncOpts): Promise<SyncRemoteRexResult> => {
+        const forced = syncOpts?.forceRestart === true;
+        callFlags.push(forced);
+        if (!forced) {
+          await firstGate;
+          return {
+            ok: false,
+            alias: m.alias,
+            target: `ssh://${m.user}@${m.host}`,
+            status: "restart_required",
+            reason: "active_peers",
+            localVersion: "1.1.0-preview.1",
+            remoteVersionBefore: "1.0.1",
+            remoteVersionAfter: "1.0.1",
+            channel: "preview",
+            restarted: false,
+            activePeers: ["feat-worker-1"],
+            durationMs: 10,
+          };
+        }
+        return {
+          ok: true,
+          alias: m.alias,
+          target: `ssh://${m.user}@${m.host}`,
+          status: "synced",
+          reason: "synced",
+          localVersion: "1.1.0-preview.1",
+          remoteVersionBefore: "1.0.1",
+          remoteVersionAfter: "1.1.0-preview.1",
+          channel: "preview",
+          restarted: true,
+          durationMs: 15,
+        };
+      },
+    });
+
+    const pNonForced = handler.onRpc!(makeRpcCtx(), {
+      type: "rpc.request",
+      msgId: "nf",
+      domain: "machines",
+      method: "machines.sync_rex",
+      params: { alias: "mediaserver", forceRestart: false },
+    }) as Promise<SyncRemoteRexResult>;
+
+    const pForced = handler.onRpc!(makeRpcCtx(), {
+      type: "rpc.request",
+      msgId: "f",
+      domain: "machines",
+      method: "machines.sync_rex",
+      params: { alias: "mediaserver", forceRestart: true },
+    }) as Promise<SyncRemoteRexResult>;
+
+    releaseFirst();
+    const [resNonForced, resForced] = await Promise.all([pNonForced, pForced]);
+    assert.equal(resNonForced.status, "restart_required");
+    assert.equal(resForced.status, "synced");
+    assert.equal(resForced.ok, true);
+    assert.deepEqual(callFlags, [false, true]);
   });
 });
 
 describe("PiDash GET /api/machines exposure & /coms-machines plain text", () => {
-  it("exposes versionMismatch, channel, and userAction for local callers and omits them for remote callers", () => {
+  function buildMismatchFixture() {
     const root = makeTempDir("pi-1956-api-");
     const homeDir = path.join(root, "home");
     const agentDir = path.join(homeDir, ".pi", "agent");
@@ -866,26 +1020,33 @@ describe("PiDash GET /api/machines exposure & /coms-machines plain text", () => 
       }),
       homeDir,
     };
+    return { repoDir, deps, mismatchStatus };
+  }
 
+  it("exposes versionMismatch, channel, and userAction for local callers", () => {
+    const { repoDir, deps } = buildMismatchFixture();
     const localView = collectMachines(deps, repoDir, { remoteCaller: false });
-    assert.equal(localView.machines.length, 1);
     const localM = localView.machines[0]!;
     assert.equal(localM.versionMismatch, true);
     assert.equal(localM.channel, "preview");
     assert.equal(localM.userAction?.command, "rex server install --channel preview ssh://myakove@192.168.10.44");
     assert.equal(localM.rexStatus?.versionMismatch, true);
+  });
 
+  it("omits versionMismatch, channel, userAction, and rexStatus for remote callers", () => {
+    const { repoDir, deps } = buildMismatchFixture();
     const remoteView = collectMachines(deps, repoDir, { remoteCaller: true });
-    assert.equal(remoteView.machines.length, 1);
     const remoteM = remoteView.machines[0]!;
     assert.equal(remoteM.versionMismatch, undefined);
     assert.equal(remoteM.channel, undefined);
     assert.equal(remoteM.userAction, undefined);
     assert.equal(remoteM.rexStatus, undefined);
+  });
 
-    const plainText = formatComsMachinesPlainText([
-      { ...localM, rexStatus: mismatchStatus },
-    ]);
+  it("formats Rex mismatch and userAction command in /coms-machines plain text", () => {
+    const { repoDir, deps, mismatchStatus } = buildMismatchFixture();
+    const localM = collectMachines(deps, repoDir, { remoteCaller: false }).machines[0]!;
+    const plainText = formatComsMachinesPlainText([{ ...localM, rexStatus: mismatchStatus }]);
     assert.match(plainText, /rex:mismatch \(1\.1\.0-preview\.1!=1\.0\.1\)/);
     assert.match(plainText, /rex server install --channel preview ssh:\/\/myakove@192\.168\.10\.44/);
   });

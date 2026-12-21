@@ -76,6 +76,7 @@ import {
     type SyncRemoteRexResult,
 } from "../shared/remote-machines.js";
 import {
+    DEFAULT_REX_SYNC_RPC_TIMEOUT_MS,
     probeRemoteMachineViaRex,
     provisionRemoteHubConfigViaRex,
     syncRemotePodmanImageViaRex,
@@ -2766,7 +2767,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                             "machines",
                             "sync_rex",
                             { alias, ...(opts?.forceRestart ? { forceRestart: true } : {}) },
-                            { timeoutMs: 120_000 },
+                            { timeoutMs: DEFAULT_REX_SYNC_RPC_TIMEOUT_MS },
                         );
                     } catch (err) {
                         const msg = err instanceof Error ? err.message : String(err);
