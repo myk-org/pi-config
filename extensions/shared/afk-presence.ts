@@ -22,6 +22,21 @@ const log = createLogger("afk");
 
 export const GLOBAL_AFK_SCHEMA_VERSION = 1 as const;
 
+/**
+ * Env var propagated to subagent children so nested interactive PTY `pi` sessions
+ * (e.g., E2E test drivers) can read live global AFK presence without ever clearing
+ * or overwriting the user's real `~/.pi/afk.json` (#1949).
+ */
+export const AFK_READONLY_PRESENCE_ENV = "PI_AFK_READONLY_PRESENCE";
+
+/**
+ * Env vars propagating parent session-local (`/afk --local`) AFK state to subagent
+ * children without writing `~/.pi/afk.json` or claiming `"global"` AFK scope (#1949).
+ */
+export const AFK_LOCAL_ACTIVE_ENV = "PI_AFK_LOCAL_ACTIVE";
+export const AFK_LOCAL_REASON_ENV = "PI_AFK_LOCAL_REASON";
+export const AFK_LOCAL_ACTIVATED_AT_ENV = "PI_AFK_LOCAL_ACTIVATED_AT";
+
 export type AfkReason = "auto" | "manual";
 export type AfkScope = "global" | "local";
 

@@ -25,8 +25,9 @@ import {
 import { sendSystemNote } from "../shared/system-note.js";
 import { isPiOneshotInvocation } from "../shared/oneshot.js";
 import { publishedTaskStore } from "../shared/session-bridge.js";
+import { isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createBridgedUi, hasInteractiveTui } from "../shared/ui-bridge.js";
-import { buildAfkDeferredApprovalNote, getAfkState } from "./afk-state.js";
+import { buildAfkDeferredApprovalNote, getAfkState, type SessionAfkState } from "./afk-state.js";
 import {
   getMarkdownTheme,
   withFileMutationQueue,
@@ -521,6 +522,7 @@ export async function runSingleAgent(
   appendUsagePi?: PiAppendUsageTarget,
   thinkingContext?: SubagentThinkingContext,
   issueConfirmBridgeToken?: SyncConfirmBridgeIssuer,
+  parentAfkState?: SessionAfkState | (() => SessionAfkState),
 ): Promise<SingleResult> {
   const agent = agents.find((a) => a.name === agentName);
   if (!agent) {
@@ -576,6 +578,7 @@ export async function runSingleAgent(
       parentPidashSessionId: `${process.pid}:${process.cwd()}`,
       explicit,
       confirmBridgeEnv: issuedConfirmBridge?.env,
+      parentAfkState: typeof parentAfkState === "function" ? parentAfkState() : parentAfkState,
       onWarn: (msg) => log.warn("agent conditional evaluation:", msg),
     });
   } catch (err) {
@@ -855,7 +858,7 @@ export async function validateTaskId(taskId: string, _cwd: string, sessionId?: s
 
 export function registerSubagentTool(
   pi: ExtensionAPI,
-  spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; name?: string; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; persistSession?: boolean; explicit?: { model?: string; provider?: string }; chain?: AsyncChainState; onComplete?: (result: { text: string; isError: boolean }) => void }) => { id: string; error?: string; model?: string },
+  spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; name?: string; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; parentAfkState?: SessionAfkState; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; persistSession?: boolean; explicit?: { model?: string; provider?: string }; chain?: AsyncChainState; onComplete?: (result: { text: string; isError: boolean }) => void }) => { id: string; error?: string; model?: string },
   killAsyncAgent: (target: string, origin?: AsyncKillOrigin) => { killed: string[]; errors: string[] },
   options?: SubagentToolOptions,
 ): void {
@@ -1358,6 +1361,12 @@ export function registerSubagentTool(
     const stepAgents = (i: number, cwd: string): AgentConfig[] =>
       preResolvedStepAgents?.[i] ?? discoverAgents(cwd, params.agentScope ?? "both").agents;
 
+    const chainSessionId = ctx?.sessionManager?.getSessionId?.();
+    const getChainParentAfkState = (): SessionAfkState =>
+      isLiveExtensionCtx(ctx)
+        ? getAfkState(ctx)
+        : getAfkState(chainSessionId ? { sessionManager: { getSessionId: () => chainSessionId } } : undefined);
+
     const spawnStep = (i: number, prev: string): { id: string; error?: string; model?: string } => {
       const s = steps[i];
       const name = stepName(i);
@@ -1369,9 +1378,10 @@ export function registerSubagentTool(
         parentModel: ctx?.model,
         modelRegistry: ctx?.modelRegistry,
         parentThinkingLevel: getSafeParentThinkingLevel(),
+        parentAfkState: getChainParentAfkState(),
         taskId: s.taskId,
         projectCwd: ctx?.cwd,
-        sessionId: ctx?.sessionManager?.getSessionId?.(),
+        sessionId: chainSessionId,
         persistSession: params.persistSession,
         explicit: stepExplicits ? stepExplicits[i] : explicit,
         // Durable so a reload can report the chain it can no longer continue.
@@ -1525,6 +1535,7 @@ export function registerSubagentTool(
           parentModel: ctx?.model,
           modelRegistry: ctx?.modelRegistry,
           parentThinkingLevel: getSafeParentThinkingLevel(),
+          parentAfkState: getAfkState(ctx),
           groupId,
           taskId: t.taskId,
           projectCwd: ctx?.cwd,
@@ -1628,6 +1639,7 @@ export function registerSubagentTool(
       parentModel: ctx?.model,
       modelRegistry: ctx?.modelRegistry,
       parentThinkingLevel: getSafeParentThinkingLevel(),
+      parentAfkState: getAfkState(ctx),
       taskId: effectiveTaskId,
       projectCwd: ctx?.cwd,
       sessionId: ctx?.sessionManager?.getSessionId?.(),
@@ -1778,6 +1790,7 @@ export function registerSubagentTool(
     thinkingContext?: SubagentThinkingContext,
     stepExplicits?: Array<{ model?: string; provider?: string } | undefined>,
     issueConfirmBridgeToken?: SyncConfirmBridgeIssuer,
+    getParentAfkState?: () => SessionAfkState,
   ) {
     const results: SingleResult[] = [];
     let prev = "";
@@ -1851,6 +1864,7 @@ export function registerSubagentTool(
         pi,
         thinkingContext,
         issueConfirmBridgeToken,
+        getParentAfkState,
       );
       activeAgents.delete(s.agent);
       updateWorking();
@@ -1906,6 +1920,7 @@ export function registerSubagentTool(
     thinkingContext?: SubagentThinkingContext,
     taskExplicits?: Array<{ model?: string; provider?: string } | undefined>,
     issueConfirmBridgeToken?: SyncConfirmBridgeIssuer,
+    getParentAfkState?: () => SessionAfkState,
   ) {
     if (params.tasks.length > MAX_PARALLEL_TASKS)
       return {
@@ -2014,6 +2029,7 @@ export function registerSubagentTool(
           pi,
           thinkingContext,
           issueConfirmBridgeToken,
+          getParentAfkState,
         );
         all[i] = r;
         activeAgents.delete(t.name || t.agent);
@@ -2066,6 +2082,7 @@ export function registerSubagentTool(
     thinkingContext?: SubagentThinkingContext,
     precheckedSyncLimit?: number,
     issueConfirmBridgeToken?: SyncConfirmBridgeIssuer,
+    getParentAfkState?: () => SessionAfkState,
   ) {
     if (!params.cwd) {
       return {
@@ -2117,6 +2134,7 @@ export function registerSubagentTool(
       pi,
       thinkingContext,
       issueConfirmBridgeToken,
+      getParentAfkState,
     );
     const actualSeconds = Math.round((Date.now() - syncStartTime) / 1000);
     // A registry stop is the user killing a runaway child, not an overrun: penalising it would
@@ -2735,19 +2753,24 @@ export function registerSubagentTool(
               : undefined
         : undefined;
 
+      const getParentAfkState = (): SessionAfkState =>
+        isLiveExtensionCtx(ctx)
+          ? getAfkState(ctx)
+          : getAfkState(sessionId ? { sessionManager: { getSessionId: () => sessionId } } : undefined);
+
       // Chain mode
       if (params.chain && params.chain.length > 0) {
-        return await executeChain(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext, stepExplicits, issueConfirmBridgeToken);
+        return await executeChain(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext, stepExplicits, issueConfirmBridgeToken, getParentAfkState);
       }
 
       // Parallel mode
       if (params.tasks && params.tasks.length > 0) {
-        return await executeParallel(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext, stepExplicits, issueConfirmBridgeToken);
+        return await executeParallel(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext, stepExplicits, issueConfirmBridgeToken, getParentAfkState);
       }
 
       // Single mode
       if (params.agent && params.task) {
-        return await executeSingle(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext, precheckedSyncLimit, issueConfirmBridgeToken);
+        return await executeSingle(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext, precheckedSyncLimit, issueConfirmBridgeToken, getParentAfkState);
       }
 
       return {
