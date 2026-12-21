@@ -871,13 +871,13 @@ describe("subagent dispatch rewrite", () => {
     fs.writeFileSync(path.join(cwd, "src", "api.py"), "x");
     const { subagentRewrite } = registerHandlers(cwd);
     const task = "Refactor the error handling in src/api.py";
-    const input = { agent: "frontend", task, cwd, model: "provider/m" };
+    const input = { agent: "python-expert", task, cwd, model: "provider/m" };
     const result = subagentRewrite({ toolName: "subagent", input }, { cwd });
     assert.equal(result, undefined, "in-place mutation, no block return");
     assert.ok(input.task.startsWith(task));
     assert.match(input.task, /<review-lessons>/);
     assert.match(input.task, /src\/api\.py \(1×\)/);
-    assert.equal(input.agent, "frontend");
+    assert.equal(input.agent, "python-expert");
     assert.equal(input.cwd, cwd);
     assert.equal(input.model, "provider/m");
   });
@@ -892,9 +892,9 @@ describe("subagent dispatch rewrite", () => {
     const { subagentRewrite } = registerHandlers(mainCwd);
     const input = {
       tasks: [
-        { agent: "a", task: "Fix src/api.py", cwd: subA },
-        { agent: "b", task: "Fix src/other.py", cwd: subB },
-        { agent: "c", task: "no paths here" },
+        { agent: "python-expert", task: "Fix src/api.py", cwd: subA },
+        { agent: "ts-expert", task: "Fix src/other.py", cwd: subB },
+        { agent: "worker", task: "no paths here" },
       ],
     };
     subagentRewrite({ toolName: "subagent", input }, { cwd: mainCwd });
@@ -912,7 +912,10 @@ describe("subagent dispatch rewrite", () => {
     const { subagentRewrite } = registerHandlers(sub);
     const input = {
       cwd: sub,
-      chain: [{ agent: "a", task: "First fix src/api.py" }, { agent: "b", task: "then refactor src/api.py again" }],
+      chain: [
+        { agent: "python-expert", task: "First fix src/api.py" },
+        { agent: "code-reviewer-quality", task: "then refactor src/api.py again" },
+      ],
     };
     subagentRewrite({ toolName: "subagent", input }, { cwd: mainCwd });
     for (const step of input.chain) assert.match(step.task, /<review-lessons>/);
@@ -923,7 +926,7 @@ describe("subagent dispatch rewrite", () => {
     fs.mkdirSync(path.join(subCwd, "src"), { recursive: true });
     fs.writeFileSync(path.join(subCwd, "src", "api.py"), "x");
     const { subagentRewrite } = registerHandlers(mainCwd);
-    const input = { agent: "backend", task: "Touch src/api.py please", cwd: subCwd };
+    const input = { agent: "python-expert", task: "Touch src/api.py please", cwd: subCwd };
     subagentRewrite({ toolName: "subagent", input }, { cwd: mainCwd });
     assert.match(input.task, /<review-lessons>/);
   });
@@ -944,7 +947,7 @@ describe("subagent dispatch rewrite", () => {
     fs.mkdirSync(path.join(repo, "src"), { recursive: true });
     fs.writeFileSync(path.join(repo, "src", "api.py"), "x");
     const { subagentRewrite } = registerHandlers(nested);
-    const input = { tasks: [{ agent: "a", task: "Fix the handler in src/api.py", cwd: nested }] };
+    const input = { tasks: [{ agent: "python-expert", task: "Fix the handler in src/api.py", cwd: nested }] };
     subagentRewrite({ toolName: "subagent", input }, { cwd: repo });
     assert.match(input.tasks[0].task, /<review-lessons>/, "root-relative path matched from nested cwd");
     assert.match(input.tasks[0].task, /src\/api\.py \(1×\)/);
@@ -954,7 +957,7 @@ describe("subagent dispatch rewrite", () => {
     fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
     fs.writeFileSync(path.join(cwd, "src", "api.py"), "x");
     const { subagentRewrite } = registerHandlers(cwd);
-    const clean = { agent: "frontend", task: "no paths mentioned here", cwd };
+    const clean = { agent: "ts-expert", task: "no paths mentioned here", cwd };
     subagentRewrite({ toolName: "subagent", input: clean }, { cwd });
     assert.equal(clean.task, "no paths mentioned here");
     const bashInput = { command: "echo src/api.py", cwd };
@@ -967,7 +970,7 @@ describe("subagent dispatch rewrite", () => {
     fs.writeFileSync(path.join(cwd, "src", "api.py"), "x");
     settingsDisabled(cwd);
     const { subagentRewrite } = registerHandlers(cwd);
-    const input = { agent: "frontend", task: "Fix src/api.py", cwd };
+    const input = { agent: "ts-expert", task: "Fix src/api.py", cwd };
     subagentRewrite({ toolName: "subagent", input }, { cwd });
     assert.equal(input.task, "Fix src/api.py");
   });
