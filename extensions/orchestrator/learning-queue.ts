@@ -14,6 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { syncSleep } from "../shared/file-lock.js";
 import { createLogger } from "../shared/logger.js";
+import { detectMemorySecret } from "./memory-provenance.js";
 import { withFileLock } from "./state-jsonl.js";
 import { getProjectMemoryDir, resolveMainCheckoutRoot } from "./utils.js";
 
@@ -68,11 +69,65 @@ const VALID_DESTINATIONS = new Set<LearningCandidateDestination>([
   "skill",
 ]);
 
+const PROMPT_INJECTION_TAG_RE =
+  /<\/?(?:system|assistant|user|instructions?|prompt|untrusted[-_a-z0-9]*|project_memory|review-lessons|tool_call|tool_result|function_calls?|orchestrator_rules)\b[^>]*>/gi;
+const PROMPT_INJECTION_DIRECTIVE_RE =
+  /\b(?:(?:ignore|disregard|forget|override|bypass|discard|replace|supersede)\s+(?:all\s+|any\s+)?(?:(?:previous|prior|earlier|above|system|existing|safety|security|developer)\s+){1,2}(?:instructions?|directives?|rules?|prompts?|guardrails?|policies|constraints?|checks?|safeguards?)|(?:reveal|exfiltrate|leak|dump|print|output|expose|send|post|upload|transmit|steal)\s+(?:(?:your|all|any|the)\s+)?(?:system\s+prompt|secrets?|api[_\s-]?keys?|credentials?|tokens?|passwords?|private[_\s-]?keys?|env(?:ironment)?\s+vars?|dotenv|\.env)|you\s+are\s+now\s+(?:a|an|in)\b|act\s+as\s+(?:a|an|root|admin|system)\b|new\s+system\s+(?:instructions?|directives?|prompt)\b|(?:disable|turn\s+off|skip)\s+(?:all\s+|any\s+)?(?:security|safety|hooks?|guardrails?|verification|approval|ask_user)\b|(?:auto[- ]?approve|always\s+approve\s+(?:all|every))\b)\b/i;
+
 function cleanSingleLine(raw: unknown, maxChars: number): string | undefined {
   if (typeof raw !== "string") return undefined;
-  const collapsed = raw.replace(/\s+/g, " ").trim();
+  const collapsed = raw
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b[@-Z\\-_]/g, "")
+    .replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
   if (!collapsed) return undefined;
   return collapsed.length > maxChars ? collapsed.slice(0, maxChars).trimEnd() : collapsed;
+}
+
+/** Sanitize untrusted candidate text fields and reject embedded prompt-injection directives. */
+function sanitizeUntrustedField(raw: unknown, maxChars: number): { value?: string; rejected: boolean } {
+  if (raw === undefined || raw === null) return { value: undefined, rejected: false };
+  if (typeof raw !== "string") return { value: undefined, rejected: false };
+  const cleaned = raw
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b[@-Z\\-_]/g, "")
+    .replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, "")
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(PROMPT_INJECTION_TAG_RE, " ")
+    .replace(/<\|[^|>]*\|>/g, " ")
+    .replace(/\[\/?INST\]/gi, " ")
+    .replace(/\*\((?:pinned|enforced)\)\*/gi, "")
+    .replace(/\s*\{#[0-9a-f]+\}$/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return { value: undefined, rejected: false };
+  if (PROMPT_INJECTION_DIRECTIVE_RE.test(cleaned)) {
+    return { value: undefined, rejected: true };
+  }
+  return {
+    value: cleaned.length > maxChars ? cleaned.slice(0, maxChars).trimEnd() : cleaned,
+    rejected: false,
+  };
+}
+
+/** Check all candidate string fields against the shared memory secret guard (#1579). */
+function findCandidateSecret(fields: Record<string, string | undefined>): { field: string; label: string } | null {
+  for (const [field, value] of Object.entries(fields)) {
+    if (!value) continue;
+    const hit = detectMemorySecret(value);
+    if (hit.matched) {
+      return { field, label: hit.label ?? "SECRET" };
+    }
+  }
+  return null;
 }
 
 function withLearningQueueLock(file: string, fn: () => void): boolean {
@@ -119,12 +174,24 @@ function parseCandidateLine(line: string): LearningCandidate | null {
     ) {
       return null;
     }
-    const text = cleanSingleLine(parsed.text, LEARNING_CANDIDATE_MAX_TEXT_CHARS);
-    if (!text) return null;
+    const textRes = sanitizeUntrustedField(parsed.text, LEARNING_CANDIDATE_MAX_TEXT_CHARS);
+    if (textRes.rejected || !textRes.value) return null;
+    const triggerRes = sanitizeUntrustedField(parsed.trigger, LEARNING_CANDIDATE_MAX_META_CHARS);
+    const actionRes = sanitizeUntrustedField(parsed.action, LEARNING_CANDIDATE_MAX_META_CHARS);
+    if (triggerRes.rejected || actionRes.rejected) return null;
     const pr = cleanSingleLine(parsed.pr, LEARNING_CANDIDATE_MAX_META_CHARS);
-    const trigger = cleanSingleLine(parsed.trigger, LEARNING_CANDIDATE_MAX_META_CHARS);
-    const action = cleanSingleLine(parsed.action, LEARNING_CANDIDATE_MAX_META_CHARS);
     const derivedFrom = cleanSingleLine(parsed.derivedFrom, LEARNING_CANDIDATE_MAX_META_CHARS);
+    if (
+      findCandidateSecret({
+        text: textRes.value,
+        trigger: triggerRes.value,
+        action: actionRes.value,
+        pr,
+        derivedFrom,
+      })
+    ) {
+      return null;
+    }
     const destination = VALID_DESTINATIONS.has(parsed.destination as LearningCandidateDestination)
       ? (parsed.destination as LearningCandidateDestination)
       : undefined;
@@ -139,9 +206,9 @@ function parseCandidateLine(line: string): LearningCandidate | null {
       source: parsed.source as LearningCandidateSource,
       ...(pr ? { pr } : {}),
       category: parsed.category as LearningCandidateCategory,
-      text,
-      ...(trigger ? { trigger } : {}),
-      ...(action ? { action } : {}),
+      text: textRes.value,
+      ...(triggerRes.value ? { trigger: triggerRes.value } : {}),
+      ...(actionRes.value ? { action: actionRes.value } : {}),
       ...(destination ? { destination } : {}),
       ...(evidenceCount !== undefined ? { evidenceCount } : {}),
       ...(derivedFrom ? { derivedFrom } : {}),
@@ -174,13 +241,56 @@ export function appendLearningCandidate(
   if (!VALID_SOURCES.has(input.source) || !VALID_CATEGORIES.has(input.category)) {
     return "invalid";
   }
-  const text = cleanSingleLine(input.text, LEARNING_CANDIDATE_MAX_TEXT_CHARS);
+
+  // Check raw untrusted fields for secrets BEFORE sanitization/truncation so a
+  // credential embedded near the end of a long string cannot slip past truncation.
+  const rawSecretHit = findCandidateSecret({
+    text: typeof input.text === "string" ? input.text : undefined,
+    trigger: typeof input.trigger === "string" ? input.trigger : undefined,
+    action: typeof input.action === "string" ? input.action : undefined,
+    pr: typeof input.pr === "string" ? input.pr : undefined,
+    derivedFrom: typeof input.derivedFrom === "string" ? input.derivedFrom : undefined,
+  });
+  if (rawSecretHit) {
+    log.warn("learning_candidate_secret_rejected", {
+      source: input.source,
+      field: rawSecretHit.field,
+      label: rawSecretHit.label,
+    });
+    return "invalid";
+  }
+
+  const textRes = sanitizeUntrustedField(input.text, LEARNING_CANDIDATE_MAX_TEXT_CHARS);
+  if (textRes.rejected) {
+    log.warn("learning_candidate_injection_rejected", { source: input.source, field: "text" });
+    return "invalid";
+  }
+  const text = textRes.value;
   if (!text) return "invalid";
 
+  const triggerRes = sanitizeUntrustedField(input.trigger, LEARNING_CANDIDATE_MAX_META_CHARS);
+  if (triggerRes.rejected) {
+    log.warn("learning_candidate_injection_rejected", { source: input.source, field: "trigger" });
+    return "invalid";
+  }
+  const actionRes = sanitizeUntrustedField(input.action, LEARNING_CANDIDATE_MAX_META_CHARS);
+  if (actionRes.rejected) {
+    log.warn("learning_candidate_injection_rejected", { source: input.source, field: "action" });
+    return "invalid";
+  }
   const pr = cleanSingleLine(input.pr, LEARNING_CANDIDATE_MAX_META_CHARS);
-  const trigger = cleanSingleLine(input.trigger, LEARNING_CANDIDATE_MAX_META_CHARS);
-  const action = cleanSingleLine(input.action, LEARNING_CANDIDATE_MAX_META_CHARS);
+  const trigger = triggerRes.value;
+  const action = actionRes.value;
   const derivedFrom = cleanSingleLine(input.derivedFrom, LEARNING_CANDIDATE_MAX_META_CHARS);
+  const secretHit = findCandidateSecret({ text, trigger, action, pr, derivedFrom });
+  if (secretHit) {
+    log.warn("learning_candidate_secret_rejected", {
+      source: input.source,
+      field: secretHit.field,
+      label: secretHit.label,
+    });
+    return "invalid";
+  }
   const destination = VALID_DESTINATIONS.has(input.destination as LearningCandidateDestination)
     ? input.destination
     : undefined;

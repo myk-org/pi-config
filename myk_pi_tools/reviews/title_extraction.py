@@ -64,12 +64,26 @@ _REVIEW_CHATTER_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
     re.compile(r"^the\s+extraction\s+improves\b", re.IGNORECASE),
     re.compile(
+        r"^(?:this\s+(?:update|change|pr|commit|revision|fix|refactor|extraction)|"
+        r"the\s+(?:update|change|changes|pr|commit|revision|fix|refactor|extraction)|it)\b.{0,80}"
         r"\b(?:does\s+not|doesn't|did\s+not|didn't)\s+(?:fully\s+)?address\s+"
         r"(?:either\s+|any\s+|all\s+|the\s+)?(?:active\s+|reported\s+|open\s+)?findings?\b",
         re.IGNORECASE,
     ),
-    re.compile(r"\bpartially\s+addressed\b", re.IGNORECASE),
-    re.compile(r"\bstill\s+needs?\s+direct\s+tests\b", re.IGNORECASE),
+    re.compile(
+        r"^(?:findings?\s+#?\d[\d,\s&#and-]*|this\s+(?:finding|issue|comment|update|change|pr|commit|revision)|"
+        r"the\s+(?:finding|issue|update|change|pr|commit|revision)|it)\b.{0,40}\bpartially\s+addressed\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^partially\s+addressed(?:\s*[:—-]|(?:\s+(?:finding|in\s+commit|only)\b)|$)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:findings?\s+#?\d[\d,\s&#and-]*|this\s+(?:finding|issue|update|change|pr|commit|revision)|"
+        r"the\s+(?:finding|issue|update|change|pr|commit|revision)|it)\b.{0,40}\bstill\s+needs?\s+direct\s+tests\b",
+        re.IGNORECASE,
+    ),
     re.compile(
         r"^(?:no\s+(?:new|further|remaining|open)\s+(?:findings?|issues?)|no\s+issues?\s+found)\b",
         re.IGNORECASE,

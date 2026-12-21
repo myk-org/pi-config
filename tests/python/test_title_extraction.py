@@ -70,7 +70,7 @@ def test_filters_conversational_review_chatter() -> None:
         "The changes address finding 2, thanks!",
         "The extraction improves testability, but it does not fully address either active finding:\n\n1. Details",
         "This update only partially addressed the locking race.",
-        "The helper refactor still needs direct tests before merge.",
+        "Finding 2 still needs direct tests before merge.",
         "Looks good to me after the latest commit.",
         "No remaining findings in this revision.",
         "src/api.py: Thanks for the update. The change addresses finding 1.",
@@ -86,6 +86,9 @@ def test_preserves_actionable_technical_findings() -> None:
         "Older PR-10 review finding",
         "Cache never invalidates on key rotation",
         "Add direct tests for the empty-payload parser branch",
+        "New parser still needs direct tests for malformed input",
+        "Partially addressed locking still leaves a race under concurrent rotation",
+        "Retry handler does not address findings from timeout telemetry",
     ]
     for body in valid_bodies:
         assert is_review_chatter(body) is False, f"unexpected chatter match: {body!r}"

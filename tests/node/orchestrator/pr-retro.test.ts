@@ -1274,7 +1274,7 @@ describe("pr-retro structured lesson parsing & distillation (issue #1968)", () =
 		assert.equal(queued[0]?.category, "mistake");
 		assert.equal(queued[0]?.text, lessonText);
 		assert.equal(queued[0]?.evidenceCount, 1);
-		assert.equal(queued[0]?.destination, "enforcement");
+		assert.equal(queued[0]?.destination, "memory", "single-PR retro lesson must queue as memory until it recurs across >=2 PRs");
 		assert.equal(readAllTopicEntries(tmpRepo).length, 0, "pure collector must not write directly to topics/*.md");
 		assert.equal(loadPromotions(tmpRepo).length, 0, "pure collector must not write directly to promotions.md");
 
@@ -1672,6 +1672,80 @@ describe("pr-retro structured lesson parsing & distillation (issue #1968)", () =
 		const lessonPrKeys = Object.keys(afterState.lessonPrs);
 		assert.equal(lessonPrKeys.length, MAX_RETRO_STATE_ENTRIES);
 		assert.deepEqual(afterState.lessonPrs[liveHash], ["myk-org/pi-config#901", "myk-org/pi-config#902"]);
+	});
+
+	it("retains older recurring (>=2 PRs) lessonPrs records when pruning past MAX_RETRO_STATE_ENTRIES", async () => {
+		const recurringText = "Always run check:arch when adding new orchestrator imports";
+		const recurringHash = entryHash(`- [lesson] ${recurringText}`);
+		const dataDir = join(tmpRepo, ".pi", "data");
+		mkdirSync(dataDir, { recursive: true });
+		const statePath = join(dataDir, "pr-retro-state.json");
+
+		// Seed recurringHash FIRST (oldest key in insertion order) with 2 PRs, followed by
+		// MAX_RETRO_STATE_ENTRIES disposable single-PR keys.
+		const lessonPrs: Record<string, string[]> = {
+			[recurringHash]: ["myk-org/pi-config#10", "myk-org/pi-config#11"],
+		};
+		for (let i = 0; i < MAX_RETRO_STATE_ENTRIES; i += 1) {
+			lessonPrs[`single-${String(i).padStart(4, "0")}`] = [`myk-org/pi-config#${2000 + i}`];
+		}
+		writeFileSync(statePath, JSON.stringify({ version: 1, retroed: {}, distilled: {}, lessonPrs }, null, 2) + "\n", "utf-8");
+
+		// Distill an unrelated PR to trigger pruning past MAX_RETRO_STATE_ENTRIES
+		await distillRetroLessons(
+			tmpRepo,
+			910,
+			"myk-org/pi-config",
+			"```pr-retro-lessons\n" + JSON.stringify([{ category: "pattern", text: "Keep queue bounds tight" }]) + "\n```",
+		);
+		const afterPrune = loadRetroState(dataDir) as Record<string, any>;
+		assert.deepEqual(
+			afterPrune.lessonPrs[recurringHash],
+			["myk-org/pi-config#10", "myk-org/pi-config#11"],
+			"recurring lesson must survive pruning over disposable single-PR keys",
+		);
+
+		// Repeating the recurring lesson in PR #911 must reach evidenceCount === 3 (not reset to 1)
+		await distillRetroLessons(
+			tmpRepo,
+			911,
+			"myk-org/pi-config",
+			"```pr-retro-lessons\n" + JSON.stringify([{ category: "lesson", text: recurringText }]) + "\n```",
+		);
+		const candidate = readLearningCandidates(tmpRepo).find((c) => c.pr === "myk-org/pi-config#911");
+		assert.equal(candidate?.evidenceCount, 3);
+		assert.equal(candidate?.destination, "project_rule");
+	});
+
+	it("keeps PR retryable when a transient queue append fails for part of a batch", async () => {
+		const memDir = join(tmpRepo, ".pi", "memory");
+		mkdirSync(memDir, { recursive: true });
+		// Block learning-candidates.jsonl with a directory so appendLearningCandidate returns "failed"
+		const queuePath = join(memDir, "learning-candidates.jsonl");
+		mkdirSync(queuePath, { recursive: true });
+
+		const md = [
+			"# PR #920 Retro",
+			"```pr-retro-lessons",
+			JSON.stringify([
+				{ category: "lesson", text: "First standing retro lesson for retry test" },
+				{ category: "pattern", text: "Second standing retro pattern for retry test" },
+			]),
+			"```",
+		].join("\n");
+
+		const failedRes = await distillRetroLessons(tmpRepo, 920, "myk-org/pi-config", md);
+		assert.equal(failedRes.skipped, true);
+		assert.equal(failedRes.reason, "error");
+		const stateAfterFail = loadRetroState(join(tmpRepo, ".pi", "data")) as Record<string, any>;
+		assert.equal(stateAfterFail.distilled?.["myk-org/pi-config#920"], undefined, "failed queue append must not mark PR distilled");
+
+		// Unblock queue file and retry cleanly
+		rmSync(queuePath, { recursive: true, force: true });
+		const retryRes = await distillRetroLessons(tmpRepo, 920, "myk-org/pi-config", md);
+		assert.equal(retryRes.skipped, false);
+		assert.equal(retryRes.queued, 2);
+		assert.equal(readLearningCandidates(tmpRepo).length, 2);
 	});
 
 	it("serializes promotion-queue appends and updates via lock and reclaims stale locks without losing writes", () => {

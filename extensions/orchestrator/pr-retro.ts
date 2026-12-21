@@ -33,7 +33,7 @@ import {
   type LearningCandidateCategory,
   type LearningCandidateDestination,
 } from "./learning-queue.js";
-import { entryHash } from "./memory-scoring.js";
+import { entryHash, loadScores } from "./memory-scoring.js";
 import { getSetting } from "./project-settings.js";
 import { getProjectDataDir } from "./utils.js";
 
@@ -623,13 +623,15 @@ function resolveCandidateDestination(
   lesson: RetroLesson,
   distinctPrCount: number,
 ): RetroLessonDestination {
-  if (distinctPrCount >= RETRO_PROMOTION_MIN_PRS) {
-    if (lesson.destination === "enforcement" || lesson.destination === "project_rule") {
-      return lesson.destination;
-    }
-    return lesson.trigger && lesson.action ? "enforcement" : "project_rule";
+  // Single-PR retro lessons always queue as "memory" so one-off observations
+  // never bypass the >=2 distinct-PR recurrence threshold for graduations.
+  if (distinctPrCount < RETRO_PROMOTION_MIN_PRS) {
+    return "memory";
   }
-  return lesson.destination ?? "memory";
+  if (lesson.destination === "enforcement" || lesson.destination === "project_rule") {
+    return lesson.destination;
+  }
+  return lesson.trigger && lesson.action ? "enforcement" : "project_rule";
 }
 
 /**
@@ -699,10 +701,34 @@ export async function distillRetroLessons(
 
         const lessonKeys = Object.keys(lessonPrs);
         if (lessonKeys.length > MAX_RETRO_STATE_ENTRIES) {
-          const excess = lessonKeys.length - MAX_RETRO_STATE_ENTRIES;
-          for (const oldKey of lessonKeys.slice(0, excess)) {
-            if (!recurrenceCounts.has(oldKey)) {
-              delete lessonPrs[oldKey];
+          let activeScores: Record<string, unknown> = {};
+          try {
+            activeScores = loadScores(cwd).entries;
+          } catch {
+            activeScores = {};
+          }
+          let excess = lessonKeys.length - MAX_RETRO_STATE_ENTRIES;
+          // Pass 1: evict oldest single-PR keys that are neither active in memory nor in this batch.
+          for (const key of lessonKeys) {
+            if (excess <= 0) break;
+            const prs = lessonPrs[key];
+            const isRecurring = Array.isArray(prs) && prs.length >= RETRO_PROMOTION_MIN_PRS;
+            const isActive = Object.prototype.hasOwnProperty.call(activeScores, key);
+            if (!recurrenceCounts.has(key) && !isRecurring && !isActive) {
+              delete lessonPrs[key];
+              excess -= 1;
+            }
+          }
+          // Pass 2: if still over cap, evict remaining non-recurring, non-batch single-PR keys.
+          if (excess > 0) {
+            for (const key of Object.keys(lessonPrs)) {
+              if (excess <= 0) break;
+              const prs = lessonPrs[key];
+              const isRecurring = Array.isArray(prs) && prs.length >= RETRO_PROMOTION_MIN_PRS;
+              if (!recurrenceCounts.has(key) && !isRecurring) {
+                delete lessonPrs[key];
+                excess -= 1;
+              }
             }
           }
         }
@@ -718,6 +744,7 @@ export async function distillRetroLessons(
         duplicates: 0,
         rejected: 0,
       };
+      let failed = 0;
 
       for (let i = 0; i < lessons.length; i += 1) {
         const lesson = lessons[i]!;
@@ -740,19 +767,28 @@ export async function distillRetroLessons(
 
         if (status === "queued") result.queued += 1;
         else if (status === "duplicate") result.duplicates += 1;
-        else {
+        else if (status === "failed") {
+          failed += 1;
           result.rejected += 1;
           log.warn("pr_retro_lesson_enqueue_failed", {
             prKey,
             category: lesson.category,
-            text: lesson.text,
+            status,
+          });
+        } else {
+          result.rejected += 1;
+          log.warn("pr_retro_lesson_enqueue_invalid", {
+            prKey,
+            category: lesson.category,
             status,
           });
         }
       }
 
-      if (result.rejected > 0 && result.queued === 0 && result.duplicates === 0) {
-        throw new Error(`Failed to enqueue retro lessons for ${prKey}`);
+      // Any transient queue failure ("failed") must keep the PR retryable instead
+      // of marking it distilled; already-queued entries dedup via derivedFrom on retry.
+      if (failed > 0) {
+        throw new Error(`Failed to enqueue ${failed} retro lesson(s) for ${prKey}`);
       }
 
       // Mark PR distillation complete only after enqueueing succeeds.

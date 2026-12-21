@@ -2041,7 +2041,7 @@ export function applyEntryProvenance(
  * Unpinned/unenforced review-learning entries remain consolidatable/prunable by
  * Dream so it can merge duplicates, drop chatter, and stay under <20 entries/topic.
  */
-export function isProtectedTopicLine(line: string, _reviewLessons: readonly string[] = []): boolean {
+export function isProtectedTopicLine(line: string): boolean {
   if (!line.startsWith("- [")) return false;
   return line.includes("*(pinned)*") || line.includes("*(enforced)*");
 }
@@ -2068,7 +2068,6 @@ export function snapshotTopicLines(topicsDir: string): Record<string, string[]> 
 export function restoreProtectedTopicLines(
   topicsDir: string,
   before: Record<string, string[]>,
-  reviewLessons: readonly string[] = [],
   removedByUser: (line: string) => boolean = () => false,
 ): TopicRestoreReport {
   const report: TopicRestoreReport = { restored: 0, failed: 0, overCapTopics: [] };
@@ -2085,7 +2084,7 @@ export function restoreProtectedTopicLines(
     const missing = beforeLines
       .map((line, index) => ({ line, index }))
       .filter(({ line }) => {
-        if (!line.startsWith("- [") || !isProtectedTopicLine(line, reviewLessons)) return false;
+        if (!line.startsWith("- [") || !isProtectedTopicLine(line)) return false;
         if (surviving.has(canonicalizeTopicLine(line))) return false;
         return !removedByUser(line);
       });

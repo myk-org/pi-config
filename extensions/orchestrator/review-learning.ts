@@ -92,8 +92,6 @@ const MAX_LESSON_CHARS = 100;
 const STATE_FILE_NAME = "review-learning-state.json";
 /** Cap on tracked review ids — old reviews never re-distill in practice. */
 const MAX_TRACKED_REVIEWS = 200;
-/** Cap on the long-lived protection list that outlives MAX_TRACKED_REVIEWS. */
-const MAX_PROTECTED_LESSON_TEXTS = 5000;
 
 // ── Command matching ───────────────────────────────────────────────────────
 
@@ -394,10 +392,9 @@ function stateFilePath(dataDir: string): string {
 interface ReviewLearningStateFile {
   distilledReviews: number[];
   reviewLessons: Map<number, Set<string>>;
-  protectedLessonTexts: string[];
 }
 
-/** Parse `.pi/data/review-learning-state.json` once into all three fields. Fail-soft. */
+/** Parse `.pi/data/review-learning-state.json`. Fail-soft. */
 function readStateFile(dataDir: string): ReviewLearningStateFile {
   const reviewLessons = new Map<number, Set<string>>();
   try {
@@ -409,13 +406,9 @@ function readStateFile(dataDir: string): ReviewLearningStateFile {
       if (!Array.isArray(texts)) continue;
       reviewLessons.set(Number(id), new Set(texts.filter((t): t is string => typeof t === "string")));
     }
-    const rawProtected = Array.isArray(raw?.protectedLessonTexts) ? raw.protectedLessonTexts : [];
-    const protectedLessonTexts = rawProtected.filter(
-      (text: unknown): text is string => typeof text === "string" && text.trim().length > 0,
-    );
-    return { distilledReviews, reviewLessons, protectedLessonTexts };
+    return { distilledReviews, reviewLessons };
   } catch {
-    return { distilledReviews: [], reviewLessons, protectedLessonTexts: [] };
+    return { distilledReviews: [], reviewLessons };
   }
 }
 
@@ -426,46 +419,22 @@ export function loadDistilledReviews(dataDir: string): Set<number> {
 }
 
 /**
- * Lesson texts already successfully written per review — persisted so a
- * retry after rejected writes re-attempts ONLY the rejected lessons (already
- * added/reinforced lessons must not be re-processed: reinforcement bumps
- * evidence without a new occurrence). Fail-soft.
+ * Lesson texts already successfully queued per review — persisted so a
+ * retry after transient enqueue failures re-attempts ONLY the remaining lessons.
+ * Fail-soft.
  */
 export function loadReviewLessons(dataDir: string): Map<number, Set<string>> {
   return readStateFile(dataDir).reviewLessons;
-}
-
-/** Every distilled review-lesson text recorded in the state file, flattened.
- *  Memory maintenance must treat these as learned knowledge, not history: the source
- *  (the reviews DB) keeps the finding, but nothing re-materializes the topic line
- *  once it is gone, so a dream that deletes one loses it for good (issue #1010).
- *  Unions the bounded per-review map with the long-lived protection list so lessons
- *  from reviews older than the tracking window stay protected. */
-export function distilledLessonTextList(dataDir: string): string[] {
-  const state = readStateFile(dataDir);
-  const texts = new Set<string>();
-  for (const lessons of state.reviewLessons.values()) {
-    for (const lesson of lessons) if (lesson.trim()) texts.add(lesson.trim());
-  }
-  for (const lesson of state.protectedLessonTexts) if (lesson.trim()) texts.add(lesson.trim());
-  log.debug("distilled_lesson_texts_loaded", { count: texts.size });
-  return [...texts];
 }
 
 function writeStateFile(
   dataDir: string,
   distilledReviews: number[],
   reviewLessons: Map<number, Set<string>>,
-  existingProtectedTexts?: string[],
 ): void {
   const lessons: Record<string, string[]> = {};
   const ids = [...reviewLessons.keys()];
   for (const id of ids.slice(-MAX_TRACKED_REVIEWS)) lessons[String(id)] = [...reviewLessons.get(id)!];
-  // Protection set for older reviews: `lessons` is bounded by MAX_TRACKED_REVIEWS, so
-  // without this union a lesson from review #1 stops being recognizable as reviewed
-  // knowledge once 200 newer reviews land, and memory maintenance may delete it (#1010).
-  const protectedTexts = new Set(existingProtectedTexts ?? readStateFile(dataDir).protectedLessonTexts);
-  for (const set of reviewLessons.values()) for (const text of set) if (text.trim()) protectedTexts.add(text.trim());
   mkdirSync(dataDir, { recursive: true });
   writeFileSync(
     stateFilePath(dataDir),
@@ -473,18 +442,11 @@ function writeStateFile(
       {
         distilledReviews: distilledReviews.slice(-MAX_TRACKED_REVIEWS),
         reviewLessons: lessons,
-        protectedLessonTexts: [...protectedTexts].slice(-MAX_PROTECTED_LESSON_TEXTS),
       },
       null,
       2,
     )}\n`,
   );
-}
-
-/** Lesson texts that must stay recognizable as reviewed knowledge, independent of
- *  the bounded per-review map. Empty on a fresh or unreadable state file. */
-export function loadProtectedLessonTexts(dataDir: string): string[] {
-  return readStateFile(dataDir).protectedLessonTexts;
 }
 
 /** Record a review id as distilled (bounded — oldest entries drop off). Fail-soft. */
@@ -496,7 +458,7 @@ export function markReviewDistilled(dataDir: string, reviewId: number): void {
     // same id once per fire and grow the state file without bound.
     const distilled = [...new Set(state.distilledReviews)];
     if (!distilled.includes(reviewId)) distilled.push(reviewId);
-    writeStateFile(dataDir, distilled, state.reviewLessons, state.protectedLessonTexts);
+    writeStateFile(dataDir, distilled, state.reviewLessons);
   } catch (error: any) {
     log.debug("distilled_state_write_failed", { reason: String(error?.message ?? error).slice(0, 200) });
   }
@@ -509,7 +471,7 @@ export function recordReviewLessons(dataDir: string, reviewId: number, texts: st
     const done = state.reviewLessons.get(reviewId) ?? new Set<string>();
     for (const t of texts) done.add(t);
     state.reviewLessons.set(reviewId, done);
-    writeStateFile(dataDir, [...new Set(state.distilledReviews)], state.reviewLessons, state.protectedLessonTexts);
+    writeStateFile(dataDir, [...new Set(state.distilledReviews)], state.reviewLessons);
   } catch (error: any) {
     log.debug("review_lessons_state_write_failed", { reason: String(error?.message ?? error).slice(0, 200) });
   }
@@ -683,9 +645,10 @@ const REVIEW_CHATTER_PATTERNS: readonly RegExp[] = [
   /^(?:all\s+(?:active\s+|reported\s+|previous\s+)?findings?|findings?\s+#?\d[\d,\s&#and-]*)\s+(?:is|are|was|were|has\s+been|have\s+been)\s+(?:now\s+)?(?:fully\s+|partially\s+)?(?:addressed|resolved|fixed)\b/i,
   /^the\s+(?:reported\s+|recent\s+|latest\s+|updated\s+)?changes?\s+(?:fully\s+|partially\s+)?(?:address(?:es)?|resolv(?:e|es)|fix(?:es)?)\b/i,
   /^the\s+extraction\s+improves\b/i,
-  /\b(?:does\s+not|doesn't|did\s+not|didn't)\s+(?:fully\s+)?address\s+(?:either\s+|any\s+|all\s+|the\s+)?(?:active\s+|reported\s+|open\s+)?findings?\b/i,
-  /\bpartially\s+addressed\b/i,
-  /\bstill\s+needs?\s+direct\s+tests\b/i,
+  /^(?:this\s+(?:update|change|pr|commit|revision|fix|refactor|extraction)|the\s+(?:update|change|changes|pr|commit|revision|fix|refactor|extraction)|it)\b.{0,80}\b(?:does\s+not|doesn't|did\s+not|didn't)\s+(?:fully\s+)?address\s+(?:either\s+|any\s+|all\s+|the\s+)?(?:active\s+|reported\s+|open\s+)?findings?\b/i,
+  /^(?:findings?\s+#?\d[\d,\s&#and-]*|this\s+(?:finding|issue|comment|update|change|pr|commit|revision)|the\s+(?:finding|issue|update|change|pr|commit|revision)|it)\b.{0,40}\bpartially\s+addressed\b/i,
+  /^partially\s+addressed(?:\s*[:—-]|(?:\s+(?:finding|in\s+commit|only)\b)|$)/i,
+  /^(?:findings?\s+#?\d[\d,\s&#and-]*|this\s+(?:finding|issue|update|change|pr|commit|revision)|the\s+(?:finding|issue|update|change|pr|commit|revision)|it)\b.{0,40}\bstill\s+needs?\s+direct\s+tests\b/i,
   /^(?:no\s+(?:new|further|remaining|open)\s+(?:findings?|issues?)|no\s+issues?\s+found)\b/i,
 ];
 
@@ -869,15 +832,6 @@ export interface WriteLessonsResult {
   completed: string[];
 }
 
-/**
- * Write distilled lessons through the internal memory path.
- * Existing `derivedFrom` provenance → SKIP (the finding was already distilled;
- * re-fires must not inflate evidence — review-level tracking normally prevents
- * reaching this point, this is the belt). New findings whose lesson text
- * already exists (the same issue re-raised in a NEW review — a real
- * recurrence) are reinforced by addMemoryEntry's duplicate detection.
- * Capped at MAX_MEMORY_WRITES_PER_FIRE.
- */
 /** Pre-collect all `derivedFrom` strings across current topic entries once per batch. */
 function collectExistingDerivedFrom(cwd: string): Set<string> {
   const existing = new Set<string>();
@@ -900,7 +854,8 @@ function collectExistingDerivedFrom(cwd: string): Set<string> {
  *
  * Existing `derivedFrom` provenance (either already synthesized in topics or
  * already queued in `learning-candidates.jsonl`) → SKIP so re-fires never
- * duplicate candidates. Conversational chatter is dropped before queueing.
+ * duplicate candidates. Conversational chatter, secrets, and prompt-injection
+ * directives are permanently dropped; transient queue errors stay retryable.
  * Capped at MAX_MEMORY_WRITES_PER_FIRE.
  */
 export async function enqueueReviewLessons(
@@ -941,13 +896,15 @@ export async function enqueueReviewLessons(
       result.added++;
       existingDerivedFrom.add(derivedFrom);
       result.completed.push(lesson.text);
-    } else if (status === "duplicate") {
+    } else if (status === "duplicate" || status === "invalid") {
+      // Permanently invalid candidates (e.g. secret or prompt-injection rejection)
+      // are skipped and marked completed so they never loop forever on retry.
       result.skipped++;
       existingDerivedFrom.add(derivedFrom);
       result.completed.push(lesson.text);
     } else {
       result.rejected++;
-      log.warn("lesson_enqueue_failed", { derivedFrom, text: lesson.text, status });
+      log.warn("lesson_enqueue_failed", { derivedFrom, status });
     }
     log.debug("lesson_enqueue", { derivedFrom, status });
   }
@@ -1109,20 +1066,28 @@ export function branchDiffPaths(cwd: string): string[] {
   return result.slice();
 }
 
+/** First non-empty trimmed line of a body (for short-comment chatter checks without scanning later paragraphs). */
+function firstNonEmptyLine(body: string): string {
+  for (const line of (body ?? "").split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed) return trimmed;
+  }
+  return "";
+}
+
 /** First sentence of a comment body, whitespace-collapsed, ≤ `max` chars. */
 export function firstSentence(body: string, max = MAX_GIST_CHARS): string {
   // Prefer the un-buried finding title (badges/HTML/Markdown stripped — the
   // same extraction Part A distills with); fall back to the raw collapsed
-  // body only when no title line can be extracted. The UNTRUNCATED title is
-  // used so the gist limit applies exactly once — a 101–120-character title
-  // keeps its full content (with the normal ellipsis beyond 120) instead of
-  // being silently cut at Part A's 100-character lesson cap.
+  // body only when no title line can be extracted. Check only the candidate
+  // title / first sentence for conversational chatter — never the whole body.
   const rawTitle = extractRawTitleLine(body);
   if (rawTitle && isReviewChatter(rawTitle)) return "";
   const text = rawTitle ?? (body ?? "").replace(/\s+/g, " ").trim();
-  if (!text || isReviewChatter(text)) return "";
+  if (!text) return "";
   const match = /^(.{2,}?[.!?])(?:\s|$)/.exec(text);
   const sentence = match?.[1] ?? text;
+  if (isReviewChatter(sentence)) return "";
   return sentence.length > max ? `${sentence.slice(0, max - 3)}...` : sentence;
 }
 
@@ -1293,7 +1258,7 @@ export function collectPathFindings(
     // thread and sticky bodies carry the full title line) — never the
     // 100-char display title, which would collapse distinct findings.
     const full = (rawLine && !isReviewChatter(rawLine) ? rawLine : null) ?? row.title;
-    if (!full && isReviewChatter(row.body)) continue;
+    if (!full && isReviewChatter(firstNonEmptyLine(row.body))) continue;
     const identity = full ?? `body:${row.body.slice(0, 120)}`;
     const key = `${row.path}\0${identity.toLowerCase()}`;
     const group = issues.get(key) ?? {
