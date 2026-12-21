@@ -150,6 +150,16 @@ export interface ComsPeer {
   attachCommand?: string | null;
 }
 
+export type RexReleaseChannel = "stable" | "preview" | "snapshot";
+
+export interface RexUserAction {
+  title: string;
+  reason: string;
+  summary: string;
+  steps: string[];
+  command: string;
+}
+
 export interface RemoteMachineRexStatusSummary {
   ok: boolean;
   target: string;
@@ -160,6 +170,30 @@ export interface RemoteMachineRexStatusSummary {
   remoteVersion: string | null;
   apiRev: number | null;
   error: string | null;
+  versionMismatch?: boolean;
+  localNormalizedVersion?: string | null;
+  remoteNormalizedVersion?: string | null;
+  channel?: RexReleaseChannel;
+  userAction?: RexUserAction | null;
+}
+
+export interface RemoteMachineRexSyncResult {
+  ok: boolean;
+  alias: string;
+  target: string;
+  status: "up_to_date" | "synced" | "restart_required" | "user_action_required" | "failed";
+  reason: string;
+  localVersion: string | null;
+  remoteVersionBefore: string | null;
+  remoteVersionAfter: string | null;
+  channel: RexReleaseChannel;
+  installKind?: string;
+  restarted: boolean;
+  activePeers?: string[];
+  userAction?: RexUserAction | null;
+  error?: string | null;
+  rexStatus?: RemoteMachineRexStatusSummary | null;
+  durationMs: number;
 }
 
 export interface RemoteMachineLivePeer {
@@ -195,6 +229,9 @@ export interface RemoteMachineSummary {
   rexInstallCommand?: string;
   rexCommand?: string;
   rexStatus?: RemoteMachineRexStatusSummary | null;
+  versionMismatch?: boolean;
+  channel?: RexReleaseChannel;
+  userAction?: RexUserAction | null;
   maxPeers: number;
   enabled: boolean;
   hasToken: boolean;

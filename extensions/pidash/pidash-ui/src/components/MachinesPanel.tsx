@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, Download, RefreshCw, Server, Terminal } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, Download, RefreshCw, Server, Terminal } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type {
   RemoteMachineLivePeer,
   RemoteMachineRexStatusSummary,
+  RemoteMachineRexSyncResult,
   RemoteMachineSummary,
+  RexUserAction,
 } from "@/types";
 import { CopyButton } from "@/components/CopyButton";
 
@@ -53,6 +55,20 @@ function formatMachinesCopyText(
   return [...headerLines, ...rows].join("\n");
 }
 
+function formatUserActionCopyText(action: RexUserAction): string {
+  const lines = [action.title, action.summary];
+  if (action.steps.length > 0) {
+    lines.push("Steps:");
+    action.steps.forEach((step, idx) => {
+      lines.push(`${idx + 1}. ${step}`);
+    });
+  }
+  if (action.command) {
+    lines.push(`Command: ${action.command}`);
+  }
+  return lines.join("\n");
+}
+
 function imageStateBadgeClass(state: string): string {
   if (state === "ready") return "border-green-500/30 bg-green-500/10 text-green-600 dark:text-green-400";
   if (state === "missing") return "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300";
@@ -83,7 +99,13 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
   const [error, setError] = useState<string | null>(null);
 
   const [rexStatusByAlias, setRexStatusByAlias] = useState<Record<string, RemoteMachineRexStatusSummary>>({});
+  const [rexSyncResultByAlias, setRexSyncResultByAlias] = useState<Record<string, RemoteMachineRexSyncResult>>({});
+  const [openUserActionByAlias, setOpenUserActionByAlias] = useState<Record<string, boolean>>({});
+  const [pendingForceRestartByAlias, setPendingForceRestartByAlias] = useState<
+    Record<string, { activePeers: string[]; summary: string } | undefined>
+  >({});
   const [checkingRexAlias, setCheckingRexAlias] = useState<string | null>(null);
+  const [syncingRexAlias, setSyncingRexAlias] = useState<string | null>(null);
   const [openPeerLogsKey, setOpenPeerLogsKey] = useState<string | null>(null);
   const [peerLogsByKey, setPeerLogsByKey] = useState<Record<string, PeerLogState>>({});
   const pendingReqsRef = useRef<Map<string, (res: any) => void>>(new Map());
@@ -148,6 +170,24 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
   useEffect(() => {
     if (!onMessage) return;
     return onMessage((ev: any) => {
+      if (ev?.type === "machines-rex-updated" && typeof ev.alias === "string") {
+        if (ev.rexStatus && typeof ev.rexStatus === "object") {
+          setRexStatusByAlias((prev) => ({
+            ...prev,
+            [ev.alias]: ev.rexStatus as RemoteMachineRexStatusSummary,
+          }));
+          if (ev.rexStatus.ok) {
+            setPendingForceRestartByAlias((prev) => ({ ...prev, [ev.alias]: undefined }));
+          }
+        }
+        if (ev.syncResult && typeof ev.syncResult === "object") {
+          setRexSyncResultByAlias((prev) => ({
+            ...prev,
+            [ev.alias]: ev.syncResult as RemoteMachineRexSyncResult,
+          }));
+        }
+        return;
+      }
       if (ev?.type !== "machines-action-result" || typeof ev.requestId !== "string") return;
       const resolver = pendingReqsRef.current.get(ev.requestId);
       if (resolver) {
@@ -158,7 +198,11 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
   }, [onMessage]);
 
   const callMachineAction = useCallback(
-    (action: string, params: Record<string, unknown>): Promise<{ ok: boolean; data?: any; error?: string }> => {
+    (
+      action: string,
+      params: Record<string, unknown>,
+      timeoutMs = 26_000,
+    ): Promise<{ ok: boolean; data?: any; error?: string }> => {
       if (!sendRaw) {
         return Promise.resolve({ ok: false, error: "WebSocket channel unavailable" });
       }
@@ -167,7 +211,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
         const timer = setTimeout(() => {
           pendingReqsRef.current.delete(requestId);
           resolve({ ok: false, error: "Timed out waiting for hub response" });
-        }, 26_000);
+        }, timeoutMs);
         pendingReqsRef.current.set(requestId, (ev) => {
           clearTimeout(timer);
           resolve({ ok: ev?.ok === true, data: ev?.data, error: ev?.error });
@@ -192,12 +236,71 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
         notify(
           machineStatus.ok
             ? `Rex ready on both ends for ${alias}`
-            : `Rex missing (${machineStatus.missing}) for ${alias}`,
+            : machineStatus.versionMismatch
+              ? `Rex version mismatch on ${alias} (local ${machineStatus.localNormalizedVersion ?? "?"} vs remote ${machineStatus.remoteNormalizedVersion ?? "?"})`
+              : `Rex missing (${machineStatus.missing}) for ${alias}`,
           machineStatus.ok ? "info" : "error",
         );
       }
     } finally {
       setCheckingRexAlias(null);
+    }
+  };
+
+  const syncRex = async (alias: string, forceRestart = false) => {
+    setSyncingRexAlias(alias);
+    try {
+      const res = await callMachineAction(
+        "sync_rex",
+        { alias, ...(forceRestart ? { forceRestart: true } : {}) },
+        250_000,
+      );
+      if (!res.ok) {
+        notify(res.error || `Rex sync failed for ${alias}`, "error");
+        return;
+      }
+      const syncData = res.data as RemoteMachineRexSyncResult | undefined;
+      if (!syncData) {
+        notify(`Rex sync returned an empty response for ${alias}`, "error");
+        return;
+      }
+      setRexSyncResultByAlias((prev) => ({ ...prev, [alias]: syncData }));
+      if (syncData.rexStatus) {
+        setRexStatusByAlias((prev) => ({ ...prev, [alias]: syncData.rexStatus! }));
+      }
+      if (syncData.status === "up_to_date") {
+        setPendingForceRestartByAlias((prev) => ({ ...prev, [alias]: undefined }));
+        notify(`Rex on ${alias} is already up to date (${syncData.localVersion ?? "matched"})`);
+      } else if (syncData.status === "synced") {
+        setPendingForceRestartByAlias((prev) => ({ ...prev, [alias]: undefined }));
+        notify(
+          `Synced Rex on ${alias} (${syncData.remoteVersionBefore ?? "?"} → ${syncData.remoteVersionAfter ?? "?"})`,
+        );
+      } else if (syncData.status === "restart_required" && syncData.reason === "active_peers") {
+        setPendingForceRestartByAlias((prev) => ({
+          ...prev,
+          [alias]: {
+            activePeers: Array.isArray(syncData.activePeers) ? syncData.activePeers : [],
+            summary:
+              syncData.userAction?.summary ||
+              syncData.error ||
+              "Active supervised peers are running on this machine.",
+          },
+        }));
+        notify(
+          `Active supervised peer(s) on ${alias} — stop peers or confirm Force Restart`,
+          "warning",
+        );
+      } else {
+        setPendingForceRestartByAlias((prev) => ({ ...prev, [alias]: undefined }));
+        notify(
+          syncData.userAction?.title || syncData.error || `Rex sync status: ${syncData.status}`,
+          syncData.status === "failed" ? "error" : "warning",
+        );
+      }
+    } finally {
+      setSyncingRexAlias(null);
+      void loadMachines();
     }
   };
 
@@ -386,6 +489,12 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
 
           {machines.map((m) => {
             const rexStatus = rexStatusByAlias[m.alias] ?? m.rexStatus ?? null;
+            const syncResult = rexSyncResultByAlias[m.alias] ?? null;
+            const versionMismatch = Boolean(rexStatus?.versionMismatch || m.versionMismatch);
+            const channel = rexStatus?.channel ?? m.channel ?? syncResult?.channel;
+            const userAction = syncResult?.userAction ?? rexStatus?.userAction ?? m.userAction ?? null;
+            const userActionOpen = openUserActionByAlias[m.alias] === true;
+            const forceRestartPrompt = pendingForceRestartByAlias[m.alias];
             const livePeers = Array.isArray(m.livePeers) ? m.livePeers : [];
             return (
               <div
@@ -394,7 +503,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                 data-machine-alias={m.alias}
                 className="rounded border border-border bg-card p-1.5 text-[10px] space-y-1 min-w-0"
               >
-                <div className="flex items-center gap-1.5 min-w-0">
+                <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                   <span
                     className={cn(
                       "h-1.5 w-1.5 rounded-full shrink-0",
@@ -403,6 +512,23 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                     title={m.enabled ? "Enabled" : "Disabled"}
                   />
                   <span className="font-medium text-foreground truncate flex-1">{m.alias}</span>
+                  {versionMismatch && (
+                    <span
+                      data-testid={`rex-mismatch-badge-${m.alias}`}
+                      className="inline-flex items-center gap-0.5 px-1 py-0 rounded border border-amber-500/40 bg-amber-500/15 text-[9px] text-amber-700 dark:text-amber-300 shrink-0"
+                      title={
+                        rexStatus?.localNormalizedVersion && rexStatus?.remoteNormalizedVersion
+                          ? `Local Rex ${rexStatus.localNormalizedVersion} vs remote ${rexStatus.remoteNormalizedVersion}`
+                          : "Rex version mismatch"
+                      }
+                    >
+                      <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+                      <span>
+                        Rex mismatch
+                        {channel ? ` · ${channel}` : ""}
+                      </span>
+                    </span>
+                  )}
                   <span className="px-1 py-0 rounded border border-border text-[9px] text-cyan-700 dark:text-cyan-400 shrink-0">
                     {m.backend === "podman" ? "🐳 podman" : "💻 native"}
                   </span>
@@ -490,6 +616,24 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                       <span>{syncingAlias === m.alias ? "Syncing…" : "Sync image"}</span>
                     </button>
                   )}
+                  {enabled && sendRaw && (
+                    <button
+                      type="button"
+                      data-testid="remote-machine-sync-rex-btn"
+                      disabled={syncingRexAlias !== null}
+                      onClick={() => void syncRex(m.alias, false)}
+                      className={cn(
+                        "inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[9.5px] disabled:opacity-50",
+                        versionMismatch
+                          ? "border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-200 font-medium"
+                          : "border-border bg-muted/40 hover:bg-muted text-foreground",
+                      )}
+                      title={`Sync remote Rex version on ${m.alias} to match local hub`}
+                    >
+                      <RefreshCw className={cn("h-2.5 w-2.5", syncingRexAlias === m.alias && "animate-spin")} />
+                      <span>{syncingRexAlias === m.alias ? "Syncing Rex…" : "Sync Rex"}</span>
+                    </button>
+                  )}
                   {sendRaw && (
                     <button
                       type="button"
@@ -508,6 +652,111 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                   />
                 </div>
 
+                {forceRestartPrompt && (
+                  <div
+                    data-testid={`rex-force-restart-confirm-${m.alias}`}
+                    className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-1 text-[9.5px] space-y-1 text-amber-800 dark:text-amber-200 min-w-0"
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-medium">Confirm Force Restart ({m.alias})</span>
+                      <CopyButton
+                        text={`Active supervised peers on ${m.alias}: ${forceRestartPrompt.activePeers.join(", ")}\n${forceRestartPrompt.summary}`}
+                        label="Copy"
+                        title="Copy active peers warning"
+                        onCopied={() => notify("Copied Force Restart warning")}
+                      />
+                    </div>
+                    <div className="break-words whitespace-pre-wrap">{forceRestartPrompt.summary}</div>
+                    {forceRestartPrompt.activePeers.length > 0 && (
+                      <div className="font-mono text-[9px] break-all">
+                        Active peers: {forceRestartPrompt.activePeers.join(", ")}
+                      </div>
+                    )}
+                    <div className="flex items-center justify-end gap-1 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPendingForceRestartByAlias((prev) => ({ ...prev, [m.alias]: undefined }))
+                        }
+                        className="px-1.5 py-0.5 rounded border border-border bg-background hover:bg-muted text-[9px] text-foreground"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`rex-force-restart-btn-${m.alias}`}
+                        disabled={syncingRexAlias !== null}
+                        onClick={() => void syncRex(m.alias, true)}
+                        className="px-1.5 py-0.5 rounded border border-red-500/50 bg-red-500/15 hover:bg-red-500/25 text-[9px] font-medium text-red-700 dark:text-red-300 disabled:opacity-50"
+                      >
+                        {syncingRexAlias === m.alias ? "Restarting…" : "Force Restart"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {userAction && (
+                  <div
+                    data-testid={`rex-user-action-${m.alias}`}
+                    className="rounded border border-amber-500/35 bg-amber-500/5 text-[9.5px] min-w-0"
+                  >
+                    <div className="flex items-center justify-between gap-1 px-1.5 py-1 min-w-0">
+                      <button
+                        type="button"
+                        data-testid={`rex-user-action-toggle-${m.alias}`}
+                        aria-expanded={userActionOpen}
+                        onClick={() =>
+                          setOpenUserActionByAlias((prev) => ({ ...prev, [m.alias]: !userActionOpen }))
+                        }
+                        className="flex items-center gap-1 flex-1 min-w-0 text-left font-medium text-amber-800 dark:text-amber-200 hover:underline"
+                      >
+                        {userActionOpen ? (
+                          <ChevronDown className="h-3 w-3 shrink-0" />
+                        ) : (
+                          <ChevronRight className="h-3 w-3 shrink-0" />
+                        )}
+                        <span className="truncate">{userAction.title}</span>
+                      </button>
+                      <CopyButton
+                        text={formatUserActionCopyText(userAction)}
+                        label="Copy"
+                        title="Copy user action instructions"
+                        onCopied={() => notify("Copied Rex user action instructions")}
+                      />
+                    </div>
+                    {userActionOpen && (
+                      <div className="px-2 pb-1.5 pt-0.5 border-t border-amber-500/20 space-y-1.5 text-foreground min-w-0">
+                        <div className="break-words whitespace-pre-wrap">{userAction.summary}</div>
+                        {userAction.steps.length > 0 && (
+                          <ol className="list-decimal list-inside space-y-0.5 break-words">
+                            {userAction.steps.map((step, idx) => (
+                              <li key={idx} className="whitespace-pre-wrap break-words">
+                                {step}
+                              </li>
+                            ))}
+                          </ol>
+                        )}
+                        {userAction.command && (
+                          <div className="rounded border border-border bg-muted/40 p-1 space-y-1 min-w-0">
+                            <div className="flex items-center justify-between gap-1 text-[9px] text-muted-foreground">
+                              <span>Command</span>
+                              <CopyButton
+                                text={userAction.command}
+                                label="Copy command"
+                                title="Copy Rex command"
+                                onCopied={() => notify("Copied Rex command")}
+                              />
+                            </div>
+                            <pre className="font-mono text-[9px] whitespace-pre-wrap break-all select-all">
+                              {userAction.command}
+                            </pre>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {rexStatus && (
                   <div
                     data-testid={`rex-status-${m.alias}`}
@@ -515,7 +764,9 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                       "rounded border px-1.5 py-1 text-[9.5px] space-y-0.5 break-words whitespace-pre-wrap",
                       rexStatus.ok
                         ? "border-green-500/30 bg-green-500/10 text-green-700 dark:text-green-300"
-                        : "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300",
+                        : versionMismatch
+                          ? "border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200"
+                          : "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300",
                     )}
                   >
                     <div className="flex items-center justify-between gap-1">
@@ -526,6 +777,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                           : rexStatus.remoteOk === false
                             ? "MISSING"
                             : "unprobed"}
+                        {channel ? ` · ${channel}` : ""}
                       </span>
                       <CopyButton
                         text={rexStatus.error ?? `Rex OK (${rexStatus.target})`}

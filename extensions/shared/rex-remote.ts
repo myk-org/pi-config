@@ -38,7 +38,11 @@ import {
   type RemoteMachineRexStatus,
   type RemoteMachinesLogger,
   type RexMissingEnd,
+  type RexReleaseChannel,
+  type RexSyncInstallKind,
+  type RexUserAction,
   type SyncRemotePodmanImageResult,
+  type SyncRemoteRexResult,
 } from "./remote-machines.js";
 import {
   parsePeerImageLines,
@@ -50,8 +54,25 @@ import {
 const defaultLog = createLogger("rex-remote");
 
 export const REX_INSTALL_DOCS_URL = "https://www.superlogical.com/rex/docs/installation";
+export const REX_INSTALLER_URL = "https://pkgs.superlogical.com/rex/install.sh";
 export const REX_DEFAULT_BIN = "rex";
 export const DEFAULT_REX_TIMEOUT_MS = 20_000;
+
+/** Normalize a raw Rex version string (strips leading `rex ` prefix and trims). */
+export function normalizeRexVersion(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const firstLine = raw.trim().split(/\r?\n/, 1)[0] ?? "";
+  const cleaned = firstLine.trim().replace(/^rex(?:\s+|$)/i, "").trim();
+  return cleaned || null;
+}
+
+/** Infer the Rex release channel (`"stable" | "preview" | "snapshot"`) from a version string. */
+export function inferRexReleaseChannel(version: string | null | undefined): RexReleaseChannel {
+  const norm = normalizeRexVersion(version)?.toLowerCase() ?? "";
+  if (norm.includes("-preview.")) return "preview";
+  if (norm.includes("-snapshot.")) return "snapshot";
+  return "stable";
+}
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const SAFE_BLOCK_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -811,6 +832,58 @@ export async function probeRexBothEnds(
   if (local.ok) {
     const remote = await probeRemoteRex(machine, deps);
     if (remote.ok) {
+      const localNormalizedVersion = normalizeRexVersion(local.version);
+      const remoteNormalizedVersion = normalizeRexVersion(remote.version);
+      const channel = inferRexReleaseChannel(localNormalizedVersion);
+      const versionMismatch = Boolean(
+        localNormalizedVersion &&
+          remoteNormalizedVersion &&
+          localNormalizedVersion !== remoteNormalizedVersion,
+      );
+      if (versionMismatch) {
+        const installCmd = `rex server install --channel ${channel} ${target}`;
+        const userAction: RexUserAction = {
+          title: `Rex version mismatch (local ${localNormalizedVersion} vs remote ${remoteNormalizedVersion})`,
+          reason: "version_mismatch",
+          summary: `Local hub runs Rex ${localNormalizedVersion} (${channel}) while remote ${target} runs Rex ${remoteNormalizedVersion}. Sync or upgrade remote Rex so both ends match.`,
+          steps: [
+            `Click "Sync Rex" in PiDash (or press u in /coms-machines) to upgrade and restart remote Rex automatically.`,
+            `Or run from the local hub: ${installCmd}`,
+            `Verify both ends match: rex -S ${target} whoami --json`,
+          ],
+          command: installCmd,
+        };
+        const error = [
+          `Rex version mismatch on ${target}: local=${localNormalizedVersion} (${channel}), remote=${remoteNormalizedVersion}.`,
+          `Run Sync Rex (machines.sync_rex) or upgrade remote Rex: ${installCmd}`,
+        ].join("\n");
+        (deps.logger ?? defaultLog).warn?.("rex_both_ends_version_mismatch", {
+          target,
+          localVersion: localNormalizedVersion,
+          remoteVersion: remoteNormalizedVersion,
+          channel,
+          apiRev: remote.apiRev,
+        });
+        return {
+          ok: false,
+          target,
+          localOk: true,
+          remoteOk: true,
+          missing: "none",
+          localVersion: local.version,
+          remoteVersion: remote.version,
+          localNormalizedVersion,
+          remoteNormalizedVersion,
+          versionMismatch: true,
+          channel,
+          userAction,
+          apiRev: remote.apiRev,
+          command: remote.command,
+          exitCode: 0,
+          stderr: "",
+          error,
+        };
+      }
       return {
         ok: true,
         target,
@@ -819,6 +892,11 @@ export async function probeRexBothEnds(
         missing: "none",
         localVersion: local.version,
         remoteVersion: remote.version,
+        localNormalizedVersion,
+        remoteNormalizedVersion,
+        versionMismatch: false,
+        channel,
+        userAction: null,
         apiRev: remote.apiRev,
         command: remote.command,
         exitCode: 0,
@@ -2177,4 +2255,781 @@ export async function provisionRemoteHubConfigViaRex(
       /* ignore */
     }
   }
+}
+
+// ── Remote Rex Version Sync via Rex (#1956) ─────────────────────────
+
+export interface SyncRemoteRexOptions {
+  /** Force restart even when active supervised COMS peers are running on this machine. */
+  forceRestart?: boolean;
+  /** Exact names of active supervised COMS peers currently running on this machine. */
+  activePeerNames?: readonly string[];
+  /** Timeout for remote upgrade commands in ms (default 120_000). */
+  timeoutMs?: number;
+  /** Poll interval in ms after triggering cgroup-safe systemd restart (default 500). */
+  pollIntervalMs?: number;
+  /** Max poll window in ms waiting for restarted remote Rex version to match local (default 20_000). */
+  restartPollTimeoutMs?: number;
+}
+
+const DEFAULT_REX_SYNC_TIMEOUT_MS = 120_000;
+/** Caller RPC timeout ceiling exceeding worst-case probes + inspect + upgrade + restart + poll. */
+export const DEFAULT_REX_SYNC_RPC_TIMEOUT_MS = 240_000;
+const DEFAULT_REX_RESTART_POLL_INTERVAL_MS = 500;
+const DEFAULT_REX_RESTART_POLL_TIMEOUT_MS = 20_000;
+
+function buildRemoteRexInspectScript(): string {
+  return [
+    'OS=$(uname -s 2>/dev/null || true)',
+    'ARCH=$(uname -m 2>/dev/null || true)',
+    'REX_BIN=$(command -v rex 2>/dev/null || true)',
+    'if [ -z "$REX_BIN" ] && [ -x "$HOME/.local/bin/rex" ]; then REX_BIN="$HOME/.local/bin/rex"; fi',
+    'REX_REAL_BIN="$REX_BIN"',
+    'if [ -n "$REX_BIN" ]; then',
+    '  if command -v readlink >/dev/null 2>&1; then REX_REAL_BIN=$(readlink -f "$REX_BIN" 2>/dev/null || printf "%s" "$REX_BIN")',
+    '  elif command -v realpath >/dev/null 2>&1; then REX_REAL_BIN=$(realpath "$REX_BIN" 2>/dev/null || printf "%s" "$REX_BIN")',
+    '  fi',
+    'fi',
+    'REX_DISK_VER=""',
+    'if [ -n "$REX_BIN" ]; then REX_DISK_VER=$("$REX_BIN" version 2>/dev/null | head -n 1 || true); fi',
+    'IS_USER_LOCAL=0',
+    'if [ -n "$REX_REAL_BIN" ]; then',
+    '  case "$REX_REAL_BIN" in',
+    '    "$HOME/.local/bin"/*) IS_USER_LOCAL=1 ;;',
+    '  esac',
+    'fi',
+    'PKG_KIND=none',
+    'if [ -n "$REX_REAL_BIN" ]; then',
+    '  if command -v rpm >/dev/null 2>&1 && (rpm -qf "$REX_REAL_BIN" >/dev/null 2>&1 || rpm -qf "$REX_BIN" >/dev/null 2>&1); then PKG_KIND=rpm',
+    '  elif command -v dpkg >/dev/null 2>&1 && (dpkg -S "$REX_REAL_BIN" >/dev/null 2>&1 || dpkg -S "$REX_BIN" >/dev/null 2>&1); then PKG_KIND=deb',
+    '  fi',
+    'fi',
+    'PKG_MGR=none',
+    'if command -v dnf >/dev/null 2>&1; then PKG_MGR=dnf',
+    'elif command -v apt-get >/dev/null 2>&1; then PKG_MGR=apt-get',
+    'fi',
+    'IS_ROOT=0',
+    '[ "$(id -u 2>/dev/null || echo 1)" = "0" ] && IS_ROOT=1 || true',
+    'SUDO_NOPASS=0',
+    'if [ "$IS_ROOT" = "1" ]; then SUDO_NOPASS=1',
+    'elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then SUDO_NOPASS=1',
+    'fi',
+    'HAS_SYSTEMCTL=0',
+    'REX_SERVICE_ACTIVE=0',
+    'if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then',
+    '  HAS_SYSTEMCTL=1',
+    '  if systemctl --user is-active --quiet rex.service 2>/dev/null; then REX_SERVICE_ACTIVE=1; fi',
+    'fi',
+    'HAS_SYSTEMD_RUN=0',
+    'command -v systemd-run >/dev/null 2>&1 && HAS_SYSTEMD_RUN=1 || true',
+    'HAS_DOWNLOADER=none',
+    'if command -v curl >/dev/null 2>&1; then HAS_DOWNLOADER=curl',
+    'elif command -v wget >/dev/null 2>&1; then HAS_DOWNLOADER=wget',
+    'fi',
+    'printf "OS=%s\\n" "$OS"',
+    'printf "ARCH=%s\\n" "$ARCH"',
+    'printf "REX_BIN=%s\\n" "$REX_BIN"',
+    'printf "REX_REAL_BIN=%s\\n" "$REX_REAL_BIN"',
+    'printf "REX_DISK_VER=%s\\n" "$REX_DISK_VER"',
+    'printf "IS_USER_LOCAL=%s\\n" "$IS_USER_LOCAL"',
+    'printf "PKG_KIND=%s\\n" "$PKG_KIND"',
+    'printf "PKG_MGR=%s\\n" "$PKG_MGR"',
+    'printf "IS_ROOT=%s\\n" "$IS_ROOT"',
+    'printf "SUDO_NOPASS=%s\\n" "$SUDO_NOPASS"',
+    'printf "HAS_SYSTEMCTL=%s\\n" "$HAS_SYSTEMCTL"',
+    'printf "REX_SERVICE_ACTIVE=%s\\n" "$REX_SERVICE_ACTIVE"',
+    'printf "HAS_SYSTEMD_RUN=%s\\n" "$HAS_SYSTEMD_RUN"',
+    'printf "HAS_DOWNLOADER=%s\\n" "$HAS_DOWNLOADER"',
+  ].join("\n");
+}
+
+function buildInstallerDownloadAndExecLines(
+  channel: RexReleaseChannel,
+  execCmd: string,
+  extraFlags: string,
+  versionProbeExpr: string,
+): string {
+  const quotedUrl = shellQuotePosix(REX_INSTALLER_URL);
+  const quotedChannel = shellQuotePosix(channel);
+  const flagsPart = extraFlags ? ` ${extraFlags}` : "";
+  return [
+    "set -eu",
+    'TMP=$(mktemp "${TMPDIR:-/tmp}/pi-rex-install.XXXXXX.sh")',
+    'trap \'rm -f -- "$TMP"\' EXIT INT TERM',
+    `if command -v curl >/dev/null 2>&1; then curl -fsSL ${quotedUrl} -o "$TMP";`,
+    `elif command -v wget >/dev/null 2>&1; then wget -qO "$TMP" ${quotedUrl};`,
+    'else echo "Neither curl nor wget is available on remote host" >&2; exit 127; fi',
+    `${execCmd} "$TMP"${flagsPart} --channel ${quotedChannel}`,
+    `NEW_REX_VER=$(${versionProbeExpr})`,
+    'printf "NEW_REX_VER=%s\\n" "$NEW_REX_VER"',
+  ].join("\n");
+}
+
+function buildSudoRequiredUserAction(opts: {
+  alias: string;
+  user: string;
+  host: string;
+  target: string;
+  installKind: "rpm" | "deb";
+  localVersion: string;
+  channel: RexReleaseChannel;
+  remoteChannel: RexReleaseChannel;
+  rexServiceActive: boolean;
+}): RexUserAction {
+  const restartCmd = opts.rexServiceActive
+    ? "systemctl --user restart --no-block rex.service"
+    : "rex server stop && rex server start";
+  const sameChannel = opts.remoteChannel === opts.channel;
+  const hostPkgCmd =
+    opts.installKind === "rpm"
+      ? sameChannel
+        ? `sudo dnf upgrade -y --refresh rex && ${restartCmd}`
+        : `sudo dnf distro-sync -y --refresh rex && ${restartCmd}`
+      : `sudo apt-get update && sudo apt-get install -y rex && ${restartCmd}`;
+  const hubInstallCmd = `rex server install --package --channel ${opts.channel} ${opts.target}`;
+  const primaryCommand = sameChannel ? hostPkgCmd : hubInstallCmd;
+  const pkgLabel = opts.installKind.toUpperCase();
+  const steps = sameChannel
+    ? [
+        `Connect to ${opts.alias} (${opts.user}@${opts.host}) where interactive sudo is available.`,
+        `Upgrade the system ${pkgLabel} package and restart Rex: ${hostPkgCmd}`,
+        `Or run from the local hub: ${hubInstallCmd}`,
+        `Verify both ends match: rex -S ${opts.target} whoami --json`,
+      ]
+    : [
+        `Remote ${opts.alias} has a system ${pkgLabel} package on channel "${opts.remoteChannel}" while local hub runs "${opts.channel}" (${opts.localVersion}) and passwordless sudo is unavailable.`,
+        `Run from the local hub (switches repo channel and installs package): ${hubInstallCmd}`,
+        `Or switch the ${pkgLabel} repo on ${opts.alias} to "${opts.channel}" and run: ${hostPkgCmd}`,
+        `Verify both ends match: rex -S ${opts.target} whoami --json`,
+      ];
+  return {
+    title: `Interactive sudo password required to upgrade Rex on ${opts.alias}`,
+    reason: "sudo_password_required",
+    summary: `Rex on ${opts.alias} is installed as a system ${pkgLabel} package and passwordless sudo (sudo -n true) failed. Run the upgrade command with interactive sudo.`,
+    steps,
+    command: primaryCommand,
+  };
+}
+
+/**
+ * Synchronize remote `rex server` version to match the local hub `rex` CLI strictly over Rex
+ * (`rexExecScript` + `probeLocalRex` + `probeRemoteRex` — ZERO raw `ssh` spawns).
+ *
+ * Automatically performs a cgroup-safe systemd restart (`systemctl --user restart --no-block rex.service`
+ * or `systemd-run --user --no-block sh -c 'rex server stop && rex server start'`) because Rex runs
+ * with `--restore` by default, and polls `probeRemoteRex()` until the remote version matches local.
+ *
+ * Stops with structured `userAction` ONLY when unattended completion is unsafe or impossible:
+ * - Active supervised COMS peers on the machine (`activePeerNames.length > 0 && !forceRestart`)
+ * - System package (`/usr/bin/rex`) where `sudo -n true` fails (`sudo_password_required`)
+ * - Unsupported platform/package manager or non-systemd host (`unsupported_platform` / `manual_restart_required`)
+ */
+export async function syncRemoteRexViaRex(
+  machine: Pick<RemoteMachineRecord, "alias" | "host" | "port" | "user" | "identityFile">,
+  opts: SyncRemoteRexOptions = {},
+  deps: RexDeps = {},
+): Promise<SyncRemoteRexResult> {
+  const startedAt = Date.now();
+  const logger = deps.logger ?? defaultLog;
+  const target = formatRexSshTarget(machine);
+  const timeoutMs = opts.timeoutMs ?? deps.timeoutMs ?? DEFAULT_REX_SYNC_TIMEOUT_MS;
+  const pollIntervalMs = Math.max(0, opts.pollIntervalMs ?? DEFAULT_REX_RESTART_POLL_INTERVAL_MS);
+  const restartPollTimeoutMs = Math.max(0, opts.restartPollTimeoutMs ?? DEFAULT_REX_RESTART_POLL_TIMEOUT_MS);
+
+  const local = await probeLocalRex(deps);
+  if (!local.ok) {
+    const error = formatRexFailureMessage({
+      action: "local CLI probe (version)",
+      target,
+      command: local.command,
+      exitCode: local.exitCode,
+      stderr: local.stderr || "rex binary not found on PATH",
+      missing: "local",
+    });
+    logger.warn?.("rex_sync_local_missing", { alias: machine.alias, target, exitCode: local.exitCode });
+    return {
+      ok: false,
+      alias: machine.alias,
+      target,
+      status: "failed",
+      reason: "local_rex_missing",
+      localVersion: null,
+      remoteVersionBefore: null,
+      remoteVersionAfter: null,
+      channel: "stable",
+      restarted: false,
+      userAction: null,
+      error,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  const localNorm = normalizeRexVersion(local.version);
+  const channel = inferRexReleaseChannel(localNorm);
+  const remote = await probeRemoteRex(machine, deps);
+  if (!remote.ok) {
+    const error = formatRexFailureMessage({
+      action: "remote server probe (whoami)",
+      target,
+      command: remote.command,
+      exitCode: remote.exitCode,
+      stderr: remote.stderr || "Remote rex server did not respond to whoami --json",
+      missing: "remote",
+    });
+    logger.warn?.("rex_sync_remote_unreachable", { alias: machine.alias, target, exitCode: remote.exitCode });
+    return {
+      ok: false,
+      alias: machine.alias,
+      target,
+      status: "failed",
+      reason: "remote_rex_unreachable",
+      localVersion: localNorm,
+      remoteVersionBefore: null,
+      remoteVersionAfter: null,
+      channel,
+      restarted: false,
+      userAction: null,
+      error,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  const remoteNormBefore = normalizeRexVersion(remote.version);
+  if (localNorm && remoteNormBefore && localNorm === remoteNormBefore) {
+    logger.info?.("rex_sync_up_to_date", { alias: machine.alias, target, version: localNorm, channel });
+    return {
+      ok: true,
+      alias: machine.alias,
+      target,
+      status: "up_to_date",
+      reason: "up_to_date",
+      localVersion: localNorm,
+      remoteVersionBefore: remoteNormBefore,
+      remoteVersionAfter: remoteNormBefore,
+      channel,
+      restarted: false,
+      userAction: null,
+      error: null,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  const activePeers = Array.from(
+    new Set((opts.activePeerNames ?? []).map((p) => String(p).trim()).filter(Boolean)),
+  );
+  if (activePeers.length > 0 && opts.forceRestart !== true) {
+    const peerList = activePeers.join(", ");
+    const installCmd = `rex server install --channel ${channel} ${target}`;
+    const userAction: RexUserAction = {
+      title: `Active supervised COMS peers running on ${machine.alias}`,
+      reason: "active_peers",
+      summary: `Cannot restart Rex automatically on ${machine.alias} while active supervised COMS peer(s) are running (${peerList}). Restarting Rex tears down their Rex blocks and triggers cleanup_rex_podman.`,
+      steps: [
+        `Stop the active supervised peer(s) on ${machine.alias}: ${peerList}`,
+        `Re-run Sync Rex once no supervised peers are running on ${machine.alias}.`,
+        `Or explicitly confirm Force Restart (forceRestart: true) to upgrade and restart Rex immediately (interrupts active peers).`,
+      ],
+      command: installCmd,
+    };
+    const error = `Sync Rex paused on "${machine.alias}": active supervised peer(s) running (${peerList}). Stop those peers first or re-run with forceRestart: true.`;
+    logger.warn?.("rex_sync_blocked_active_peers", {
+      alias: machine.alias,
+      target,
+      activePeers,
+      localVersion: localNorm,
+      remoteVersionBefore: remoteNormBefore,
+    });
+    return {
+      ok: false,
+      alias: machine.alias,
+      target,
+      status: "restart_required",
+      reason: "active_peers",
+      localVersion: localNorm,
+      remoteVersionBefore: remoteNormBefore,
+      remoteVersionAfter: remoteNormBefore,
+      channel,
+      restarted: false,
+      activePeers,
+      userAction,
+      error,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  const inspectRes = await rexExecScript(
+    machine,
+    buildRemoteRexInspectScript(),
+    { label: `rex-inspect-${machine.alias}`, timeoutMs: Math.min(timeoutMs, 20_000) },
+    deps,
+  );
+  if (!inspectRes.ok) {
+    logger.error?.("rex_sync_inspect_failed", {
+      alias: machine.alias,
+      target,
+      exitCode: inspectRes.exitCode,
+      error: inspectRes.error,
+    });
+    return {
+      ok: false,
+      alias: machine.alias,
+      target,
+      status: "failed",
+      reason: "upgrade_failed",
+      localVersion: localNorm,
+      remoteVersionBefore: remoteNormBefore,
+      remoteVersionAfter: remoteNormBefore,
+      channel,
+      restarted: false,
+      userAction: null,
+      error: inspectRes.error,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  const inspectKv = parseKeyValues(inspectRes.stdout);
+  const remoteOs = inspectKv.get("OS") || "";
+  const remoteRexBin = inspectKv.get("REX_BIN") || "";
+  const remoteRexRealBin = inspectKv.get("REX_REAL_BIN") || remoteRexBin;
+  const diskNormBefore = normalizeRexVersion(inspectKv.get("REX_DISK_VER"));
+  const isUserLocal = inspectKv.get("IS_USER_LOCAL") === "1";
+  const pkgKind = inspectKv.get("PKG_KIND") || "none";
+  const pkgMgr = inspectKv.get("PKG_MGR") || "none";
+  const isRoot = inspectKv.get("IS_ROOT") === "1";
+  const canSudo = isRoot || inspectKv.get("SUDO_NOPASS") === "1";
+  const hasSystemctl = inspectKv.get("HAS_SYSTEMCTL") === "1";
+  const rexServiceActive = inspectKv.get("REX_SERVICE_ACTIVE") === "1";
+  const hasSystemdRun = inspectKv.get("HAS_SYSTEMD_RUN") === "1";
+  const hasDownloader = inspectKv.get("HAS_DOWNLOADER") || "none";
+
+  const installKind: RexSyncInstallKind =
+    pkgKind === "rpm"
+      ? "rpm"
+      : pkgKind === "deb"
+        ? "deb"
+        : isUserLocal
+          ? "user_local"
+          : remoteRexRealBin.startsWith("/usr/") || remoteRexRealBin.startsWith("/opt/")
+            ? "system_unknown"
+            : "unknown";
+
+  logger.info?.("rex_sync_inspected", {
+    alias: machine.alias,
+    target,
+    remoteOs,
+    remoteRexBin,
+    remoteRexRealBin,
+    installKind,
+    pkgMgr,
+    canSudo,
+    hasSystemctl,
+    rexServiceActive,
+    hasSystemdRun,
+    localVersion: localNorm,
+    remoteVersionBefore: remoteNormBefore,
+    diskVersionBefore: diskNormBefore,
+    channel,
+  });
+
+  const alreadyUpgradedOnDisk = Boolean(localNorm && diskNormBefore && diskNormBefore === localNorm);
+  const remoteChannel = inferRexReleaseChannel(remoteNormBefore);
+
+  if (!alreadyUpgradedOnDisk) {
+    let upgradeScript: string | null = null;
+    if (installKind === "user_local") {
+      // Upstream pkgs.superlogical.com/rex/install.sh supports Linux and FreeBSD only (not macOS/Darwin).
+      if ((remoteOs !== "Linux" && remoteOs !== "FreeBSD") || hasDownloader === "none") {
+        const installCmd = `rex server install --channel ${channel} ${target}`;
+        const userAction: RexUserAction = {
+          title: `Manual Rex upgrade required on ${machine.alias}`,
+          reason: "unsupported_platform",
+          summary: `Cannot automatically download and upgrade user-local Rex on ${machine.alias} (os=${remoteOs || "unknown"}, downloader=${hasDownloader}).`,
+          steps: [
+            `Upgrade Rex on ${machine.alias} to ${localNorm ?? "local version"} (${channel}) using the official instructions: ${REX_INSTALL_DOCS_URL}`,
+            `Or run from the local hub: ${installCmd}`,
+            `Restart remote Rex if needed: rex server stop && rex server start`,
+          ],
+          command: installCmd,
+        };
+        logger.warn?.("rex_sync_unsupported_platform", { alias: machine.alias, remoteOs, installKind, hasDownloader });
+        return {
+          ok: false,
+          alias: machine.alias,
+          target,
+          status: "user_action_required",
+          reason: "unsupported_platform",
+          localVersion: localNorm,
+          remoteVersionBefore: remoteNormBefore,
+          remoteVersionAfter: remoteNormBefore,
+          channel,
+          installKind,
+          restarted: false,
+          userAction,
+          error: userAction.summary,
+          durationMs: Date.now() - startedAt,
+        };
+      }
+      upgradeScript = buildInstallerDownloadAndExecLines(
+        channel,
+        "sh",
+        "--user",
+        '"$HOME/.local/bin/rex" version 2>/dev/null | head -n 1 || rex version 2>/dev/null | head -n 1 || true',
+      );
+    } else if (installKind === "rpm" || installKind === "deb") {
+      if (!canSudo) {
+        const userAction = buildSudoRequiredUserAction({
+          alias: machine.alias,
+          user: machine.user,
+          host: machine.host,
+          target,
+          installKind,
+          localVersion: localNorm ?? "latest",
+          channel,
+          remoteChannel,
+          rexServiceActive,
+        });
+        logger.warn?.("rex_sync_sudo_password_required", {
+          alias: machine.alias,
+          target,
+          installKind,
+          channel,
+          remoteChannel,
+        });
+        return {
+          ok: false,
+          alias: machine.alias,
+          target,
+          status: "user_action_required",
+          reason: "sudo_password_required",
+          localVersion: localNorm,
+          remoteVersionBefore: remoteNormBefore,
+          remoteVersionAfter: remoteNormBefore,
+          channel,
+          installKind,
+          restarted: false,
+          userAction,
+          error: userAction.summary,
+          durationMs: Date.now() - startedAt,
+        };
+      }
+
+      const expectedPkgMgr = installKind === "rpm" ? "dnf" : "apt-get";
+      if (pkgMgr !== expectedPkgMgr) {
+        const installCmd = `rex server install --package --channel ${channel} ${target}`;
+        const userAction: RexUserAction = {
+          title: `Unsupported package manager for automatic Rex upgrade on ${machine.alias}`,
+          reason: "unsupported_platform",
+          summary: `Remote ${machine.alias} has ${installKind.toUpperCase()} Rex installed, but "${expectedPkgMgr}" was not found (detected: ${pkgMgr}).`,
+          steps: [
+            `Upgrade Rex manually on ${machine.alias} to ${localNorm ?? "local version"} (${channel}): ${REX_INSTALL_DOCS_URL}`,
+            `Or run from the local hub: ${installCmd}`,
+            `Restart remote Rex: ${rexServiceActive ? "systemctl --user restart --no-block rex.service" : "rex server stop && rex server start"}`,
+          ],
+          command: installCmd,
+        };
+        logger.warn?.("rex_sync_unsupported_pkg_mgr", { alias: machine.alias, installKind, pkgMgr });
+        return {
+          ok: false,
+          alias: machine.alias,
+          target,
+          status: "user_action_required",
+          reason: "unsupported_platform",
+          localVersion: localNorm,
+          remoteVersionBefore: remoteNormBefore,
+          remoteVersionAfter: remoteNormBefore,
+          channel,
+          installKind,
+          restarted: false,
+          userAction,
+          error: userAction.summary,
+          durationMs: Date.now() - startedAt,
+        };
+      }
+
+      const sudoPrefix = isRoot ? "" : "sudo -n ";
+      if (remoteChannel !== channel && hasDownloader !== "none") {
+        upgradeScript = buildInstallerDownloadAndExecLines(
+          channel,
+          `${sudoPrefix}sh`,
+          "",
+          'rex version 2>/dev/null | head -n 1 || true',
+        );
+      } else if (installKind === "rpm") {
+        upgradeScript = [
+          "set -eu",
+          `${sudoPrefix}dnf upgrade -y --refresh rex`,
+          'NEW_REX_VER=$(rex version 2>/dev/null | head -n 1 || true)',
+          'printf "NEW_REX_VER=%s\\n" "$NEW_REX_VER"',
+        ].join("\n");
+      } else {
+        upgradeScript = [
+          "set -eu",
+          `${sudoPrefix}apt-get update`,
+          `${sudoPrefix}apt-get install -y rex`,
+          'NEW_REX_VER=$(rex version 2>/dev/null | head -n 1 || true)',
+          'printf "NEW_REX_VER=%s\\n" "$NEW_REX_VER"',
+        ].join("\n");
+      }
+    } else {
+      const installCmd = `rex server install --channel ${channel} ${target}`;
+      const userAction: RexUserAction = {
+        title: `Manual Rex upgrade required on ${machine.alias}`,
+        reason: "unsupported_platform",
+        summary: `Cannot automatically upgrade Rex on ${machine.alias} (os=${remoteOs || "unknown"}, bin=${remoteRexBin || "unknown"}, install=${installKind}).`,
+        steps: [
+          `Upgrade Rex on ${machine.alias} to ${localNorm ?? "local version"} (${channel}): ${REX_INSTALL_DOCS_URL}`,
+          `Or run from the local hub: ${installCmd}`,
+          `Restart remote Rex: ${rexServiceActive ? "systemctl --user restart --no-block rex.service" : "rex server stop && rex server start"}`,
+        ],
+        command: installCmd,
+      };
+      logger.warn?.("rex_sync_unsupported_install_kind", { alias: machine.alias, remoteOs, remoteRexBin, installKind });
+      return {
+        ok: false,
+        alias: machine.alias,
+        target,
+        status: "user_action_required",
+        reason: "unsupported_platform",
+        localVersion: localNorm,
+        remoteVersionBefore: remoteNormBefore,
+        remoteVersionAfter: remoteNormBefore,
+        channel,
+        installKind,
+        restarted: false,
+        userAction,
+        error: userAction.summary,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+
+    const upgradeRes = await rexExecScript(
+      machine,
+      upgradeScript,
+      { label: `rex-upgrade-${machine.alias}`, timeoutMs },
+      deps,
+    );
+    if (!upgradeRes.ok) {
+      logger.error?.("rex_sync_upgrade_failed", {
+        alias: machine.alias,
+        target,
+        installKind,
+        exitCode: upgradeRes.exitCode,
+        error: upgradeRes.error,
+      });
+      return {
+        ok: false,
+        alias: machine.alias,
+        target,
+        status: "failed",
+        reason: "upgrade_failed",
+        localVersion: localNorm,
+        remoteVersionBefore: remoteNormBefore,
+        remoteVersionAfter: remoteNormBefore,
+        channel,
+        installKind,
+        restarted: false,
+        userAction: null,
+        error: upgradeRes.error,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+
+    const upgradeKv = parseKeyValues(upgradeRes.stdout);
+    const diskAfter = normalizeRexVersion(upgradeKv.get("NEW_REX_VER"));
+    if (localNorm && (!diskAfter || diskAfter !== localNorm)) {
+      const installCmd = `rex server install --channel ${channel} ${target}`;
+      const userAction: RexUserAction = {
+        title: `On-disk Rex version still mismatches on ${machine.alias}`,
+        reason: "version_still_mismatched",
+        summary: `Upgrade completed on ${machine.alias}, but on-disk Rex version is "${diskAfter ?? "unknown"}" instead of local "${localNorm}" (${channel}). Skipping restart.`,
+        steps: [
+          `Check which Rex binary is first on PATH on ${machine.alias}: command -v rex && rex version`,
+          `Run from the local hub: ${installCmd}`,
+          `Verify both ends match: rex -S ${target} whoami --json`,
+        ],
+        command: installCmd,
+      };
+      logger.warn?.("rex_sync_disk_version_mismatch", {
+        alias: machine.alias,
+        target,
+        expected: localNorm,
+        actualOnDisk: diskAfter,
+        installKind,
+      });
+      return {
+        ok: false,
+        alias: machine.alias,
+        target,
+        status: "failed",
+        reason: "version_still_mismatched",
+        localVersion: localNorm,
+        remoteVersionBefore: remoteNormBefore,
+        remoteVersionAfter: diskAfter,
+        channel,
+        installKind,
+        restarted: false,
+        userAction,
+        error: userAction.summary,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+  }
+
+  // Binary on disk now matches local version. Perform cgroup-safe systemd restart when available.
+  const canSystemdRestart = rexServiceActive || (hasSystemctl && hasSystemdRun);
+  if (!canSystemdRestart) {
+    const manualCmd = "rex server stop && rex server start";
+    const userAction: RexUserAction = {
+      title: `Manual Rex server restart required on ${machine.alias}`,
+      reason: "manual_restart_required",
+      summary: `Rex ${localNorm ?? ""} is installed on disk on ${machine.alias}, but user systemd (systemctl --user) is unavailable so Rex cannot safely restart itself from inside a Rex session.`,
+      steps: [
+        `Connect to ${machine.alias} (${machine.user}@${machine.host}) outside of Rex.`,
+        `Restart the Rex server: ${manualCmd}`,
+        `Verify both ends match: rex -S ${target} whoami --json`,
+      ],
+      command: manualCmd,
+    };
+    logger.warn?.("rex_sync_manual_restart_required", {
+      alias: machine.alias,
+      target,
+      hasSystemctl,
+      rexServiceActive,
+      hasSystemdRun,
+    });
+    return {
+      ok: false,
+      alias: machine.alias,
+      target,
+      status: "restart_required",
+      reason: "manual_restart_required",
+      localVersion: localNorm,
+      remoteVersionBefore: remoteNormBefore,
+      remoteVersionAfter: remoteNormBefore,
+      channel,
+      installKind,
+      restarted: false,
+      userAction,
+      error: userAction.summary,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  const rexRestartBin = shellQuotePosix(remoteRexRealBin || remoteRexBin || "rex");
+  const fallbackStopStart = `${rexRestartBin} server stop && ${rexRestartBin} server start`;
+  const restartCmd = rexServiceActive
+    ? "systemctl --user restart --no-block rex.service"
+    : `systemd-run --user --no-block --property=KillMode=process sh -c ${shellQuotePosix(fallbackStopStart)}`;
+
+  logger.info?.("rex_sync_restart_triggering", {
+    alias: machine.alias,
+    target,
+    restartCmd,
+    rexServiceActive,
+    forceRestart: opts.forceRestart === true,
+  });
+
+  const restartRes = await rexExecScript(
+    machine,
+    restartCmd,
+    { label: `rex-restart-${machine.alias}`, captureOutput: false, timeoutMs: Math.min(timeoutMs, 15_000) },
+    deps,
+  );
+  if (!restartRes.ok) {
+    // Non-blocking systemd restart may drop the Rex connection right as the unit stops;
+    // still poll whoami --json before treating it as a failure.
+    logger.debug?.("rex_sync_restart_exec_nonzero", {
+      alias: machine.alias,
+      target,
+      exitCode: restartRes.exitCode,
+      stderr: restartRes.stderr.slice(0, 200),
+    });
+  }
+
+  // Poll probeRemoteRex() until the restarted remote server reports matching version.
+  const deadline = Date.now() + restartPollTimeoutMs;
+  let lastSeenRemoteVer: string | null = remoteNormBefore;
+  let attempts = 0;
+  for (;;) {
+    attempts++;
+    if (attempts > 1 && pollIntervalMs > 0) {
+      await new Promise((r) => setTimeout(r, pollIntervalMs));
+    }
+    const polled = await probeRemoteRex(machine, deps);
+    if (polled.ok) {
+      const polledNorm = normalizeRexVersion(polled.version);
+      lastSeenRemoteVer = polledNorm;
+      if (localNorm && polledNorm && polledNorm === localNorm) {
+        logger.info?.("rex_sync_completed", {
+          alias: machine.alias,
+          target,
+          localVersion: localNorm,
+          remoteVersionBefore: remoteNormBefore,
+          remoteVersionAfter: polledNorm,
+          installKind,
+          attempts,
+          durationMs: Date.now() - startedAt,
+        });
+        return {
+          ok: true,
+          alias: machine.alias,
+          target,
+          status: "synced",
+          reason: "synced",
+          localVersion: localNorm,
+          remoteVersionBefore: remoteNormBefore,
+          remoteVersionAfter: polledNorm,
+          channel,
+          installKind,
+          restarted: true,
+          userAction: null,
+          error: null,
+          durationMs: Date.now() - startedAt,
+        };
+      }
+    }
+    if (Date.now() >= deadline) break;
+    if (attempts === 1 && pollIntervalMs > 0) {
+      await new Promise((r) => setTimeout(r, Math.min(pollIntervalMs, 300)));
+    }
+  }
+
+  const manualCmd = rexServiceActive
+    ? "systemctl --user restart --no-block rex.service"
+    : "rex server stop && rex server start";
+  const userAction: RexUserAction = {
+    title: `Rex restart verification timed out on ${machine.alias}`,
+    reason: "restart_failed",
+    summary: `Triggered "${restartCmd}" on ${machine.alias}, but remote whoami --json did not report Rex ${localNorm ?? ""} within ${restartPollTimeoutMs}ms (last seen: ${lastSeenRemoteVer ?? "unreachable"}).`,
+    steps: [
+      `Check remote Rex service status on ${machine.alias}: systemctl --user status rex.service`,
+      `Restart manually if needed: ${manualCmd}`,
+      `Verify both ends match: rex -S ${target} whoami --json`,
+    ],
+    command: manualCmd,
+  };
+  logger.error?.("rex_sync_restart_poll_timeout", {
+    alias: machine.alias,
+    target,
+    expected: localNorm,
+    lastSeenRemoteVer,
+    attempts,
+    restartPollTimeoutMs,
+  });
+  return {
+    ok: false,
+    alias: machine.alias,
+    target,
+    status: "failed",
+    reason: "restart_failed",
+    localVersion: localNorm,
+    remoteVersionBefore: remoteNormBefore,
+    remoteVersionAfter: lastSeenRemoteVer,
+    channel,
+    installKind,
+    restarted: true,
+    userAction,
+    error: userAction.summary,
+    durationMs: Date.now() - startedAt,
+  };
 }

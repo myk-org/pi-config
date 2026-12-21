@@ -73,11 +73,14 @@ import {
     type RemoteMachineProbeResult,
     type RemoteMachineRecord,
     type SyncRemotePodmanImageResult,
+    type SyncRemoteRexResult,
 } from "../shared/remote-machines.js";
 import {
+    DEFAULT_REX_SYNC_RPC_TIMEOUT_MS,
     probeRemoteMachineViaRex,
     provisionRemoteHubConfigViaRex,
     syncRemotePodmanImageViaRex,
+    syncRemoteRexViaRex,
 } from "../shared/rex-remote.js";
 import {
     buildPeerContainerName,
@@ -2754,6 +2757,75 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 const res = await provisionLocally(machine);
                 if (!res.ok) return { ok: false, error: res.error };
                 return { ok: true, alias, remoteSettingsPath: res.remoteSettingsPath, hubWsUrl: res.hubWsUrl };
+            },
+            syncRex: async (alias: string, opts?: { forceRestart?: boolean }): Promise<SyncRemoteRexResult> => {
+                const startedAt = Date.now();
+                const hub = getHub();
+                if (hub) {
+                    try {
+                        return await hub.rpc<SyncRemoteRexResult>(
+                            "machines",
+                            "sync_rex",
+                            { alias, ...(opts?.forceRestart ? { forceRestart: true } : {}) },
+                            { timeoutMs: DEFAULT_REX_SYNC_RPC_TIMEOUT_MS },
+                        );
+                    } catch (err) {
+                        const msg = err instanceof Error ? err.message : String(err);
+                        return {
+                            ok: false,
+                            alias,
+                            target: alias,
+                            status: "failed",
+                            reason: "upgrade_failed",
+                            localVersion: null,
+                            remoteVersionBefore: null,
+                            remoteVersionAfter: null,
+                            channel: "stable",
+                            restarted: false,
+                            userAction: null,
+                            error: msg,
+                            durationMs: Date.now() - startedAt,
+                        };
+                    }
+                }
+                clearSettingsCache();
+                const machine = readConfiguredRemoteMachines(cwd).find((m) => m.alias === alias);
+                if (!machine) {
+                    return {
+                        ok: false,
+                        alias,
+                        target: alias,
+                        status: "failed",
+                        reason: "remote_rex_unreachable",
+                        localVersion: null,
+                        remoteVersionBefore: null,
+                        remoteVersionAfter: null,
+                        channel: "stable",
+                        restarted: false,
+                        userAction: null,
+                        error: `Remote machine "${alias}" not found`,
+                        durationMs: Date.now() - startedAt,
+                    };
+                }
+                const supervisedKeys = supervisedPeerKeys(cachedSupervisionRecords);
+                const liveRows = (await fetchHubRows("*")) ?? cachedHubRows;
+                const activePeerNames = Array.from(
+                    new Set(
+                        liveRows
+                            .filter(
+                                (r) =>
+                                    r.remote === true &&
+                                    r.machine === alias &&
+                                    supervisedKeys.has(`${r.project}::${r.name}`),
+                            )
+                            .map((r) => r.name),
+                    ),
+                );
+                return await syncRemoteRexViaRex(
+                    machine,
+                    { forceRestart: opts?.forceRestart === true, activePeerNames },
+                    { logger: log },
+                );
             },
             syncMachineImage: async (alias: string): Promise<SyncRemotePodmanImageResult> => {
                 const startedAt = Date.now();
