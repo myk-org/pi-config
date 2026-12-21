@@ -350,6 +350,10 @@ function logMemoryUsage(cwd: string, injected: { text: string; category: string;
 /** Number of turns a contextually injected memory is deduplicated before it may re-surface (#1964). */
 export const CONTEXTUAL_MEMORY_DEDUP_TURNS = 6;
 
+/** Upper bound on mid-session add/reinforce notices injected in a single turn (#1964). */
+const MAX_MID_SESSION_ADD_REINFORCE_NOTICES = 10;
+const MAX_MID_SESSION_ADD_REINFORCE_CHARS = 2400;
+
 const STANDING_UPDATE_CATEGORIES = new Set(["preference", "decision", "lesson", "mistake", "pattern"]);
 
 function isStandingMutationActiveForSession(
@@ -357,6 +361,11 @@ function isStandingMutationActiveForSession(
   currentSessionId: string | undefined,
 ): boolean {
   if (!m.pinned && !STANDING_UPDATE_CATEGORIES.has(m.category)) return false;
+  if (m.lifecycle && m.lifecycle !== "active" && m.lifecycle !== "provisional") return false;
+  if (m.expiresAt) {
+    const expiresMs = Date.parse(m.expiresAt);
+    if (!Number.isNaN(expiresMs) && expiresMs <= Date.now()) return false;
+  }
   if (m.scope === "session") {
     if (!currentSessionId) return false;
     const known = new Set<string>(
@@ -890,6 +899,26 @@ export function registerRules(
       snapshot.mutationSeq = getMemoryMutationSeq(ctx.cwd);
       const notices: string[] = [];
       const seenNoticeKeys = new Set<string>();
+      const maxAddReinforceChars = Math.min(snapshot.budget * 4, MAX_MID_SESSION_ADD_REINFORCE_CHARS);
+      let addReinforceNoticeCount = 0;
+      let addReinforceNoticeChars = 0;
+      let omittedAddReinforceCount = 0;
+
+      const pushBoundedAddReinforceNotice = (noticeKey: string, line: string): boolean => {
+        if (seenNoticeKeys.has(noticeKey)) return false;
+        seenNoticeKeys.add(noticeKey);
+        if (
+          addReinforceNoticeCount >= MAX_MID_SESSION_ADD_REINFORCE_NOTICES ||
+          addReinforceNoticeChars + line.length > maxAddReinforceChars
+        ) {
+          omittedAddReinforceCount += 1;
+          return false;
+        }
+        addReinforceNoticeCount += 1;
+        addReinforceNoticeChars += line.length;
+        notices.push(line);
+        return true;
+      };
 
       for (const m of mutations) {
         const oldCanon = `- [${m.category}] ${m.oldText}`;
@@ -901,13 +930,13 @@ export function registerRules(
               id: m.id,
             });
             state.injectedContextualMemories.delete(oldCanon);
-            updatedThisTurnKeys.add(oldCanon);
-            const noticeKey = `add:${oldCanon}`;
-            if (!seenNoticeKeys.has(noticeKey)) {
-              seenNoticeKeys.add(noticeKey);
-              notices.push(
+            if (
+              pushBoundedAddReinforceNotice(
+                `add:${oldCanon}`,
                 `- [added] [${m.category}] "${m.oldText}" (added mid-session; active now)`,
-              );
+              )
+            ) {
+              updatedThisTurnKeys.add(oldCanon);
             }
           }
           continue;
@@ -915,13 +944,13 @@ export function registerRules(
         if (m.op === "reinforce") {
           if (snapshot.budget > 0 && isStandingMutationActiveForSession(m, currentSessionId)) {
             state.injectedContextualMemories.delete(oldCanon);
-            updatedThisTurnKeys.add(oldCanon);
-            const noticeKey = `reinforce:${oldCanon}`;
-            if (!seenNoticeKeys.has(noticeKey)) {
-              seenNoticeKeys.add(noticeKey);
-              notices.push(
+            if (
+              pushBoundedAddReinforceNotice(
+                `reinforce:${oldCanon}`,
                 `- [reinforced] [${m.category}] "${m.oldText}" (reinforced mid-session; prioritized active rule)`,
-              );
+              )
+            ) {
+              updatedThisTurnKeys.add(oldCanon);
             }
           }
           continue;
@@ -992,6 +1021,12 @@ export function registerRules(
         }
       } else if (currentTopicsStamp !== snapshot.topicsStamp) {
         snapshot.topicsStamp = currentTopicsStamp;
+      }
+
+      if (omittedAddReinforceCount > 0) {
+        notices.push(
+          `- ... (+${omittedAddReinforceCount} more mid-session memory ${omittedAddReinforceCount === 1 ? "update" : "updates"} omitted; use memory_search to inspect)`,
+        );
       }
 
       if (notices.length > 0) {

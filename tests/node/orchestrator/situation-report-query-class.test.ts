@@ -316,8 +316,11 @@ describe("#1964 estimateMemoryBudget on large system prompts", () => {
     clearSettingsCache();
   });
 
-  it("returns positive default budget on >32KB system prompts (45KB and 80KB)", () => {
+  it("returns positive default budget on a 45KB system prompt", () => {
     assert.equal(estimateMemoryBudget(45_000), 1700);
+  });
+
+  it("returns positive default budget on an 80KB system prompt", () => {
     assert.equal(estimateMemoryBudget(80_000), 1700);
   });
 
@@ -352,20 +355,15 @@ describe("#1964 estimateMemoryBudget on large system prompts", () => {
     }
   });
 
-  it("enforces a non-zero floor instead of returning 0 when an explicit totalBudget cap is exceeded", () => {
-    const cwd = makeTempDir("sitrep-est-floor-");
+  it("never exceeds an explicit totalBudget cap when remaining capacity is tighter than configured budget", () => {
+    const cwd = makeTempDir("sitrep-est-cap-");
     try {
-      // Explicit tight cap: 45KB = 11250 tokens > 8000 cap, so remaining is negative -> floors at 400
-      assert.equal(estimateMemoryBudget(45_000, 8000, cwd), 400);
-
-      // Configured budget smaller than floor (250 < 400) -> never exceeds configured
-      fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
-      fs.writeFileSync(
-        path.join(cwd, ".pi", "pi-config-settings.json"),
-        JSON.stringify({ memory_token_budget: 250 }),
-      );
-      clearSettingsCache();
-      assert.equal(estimateMemoryBudget(45_000, 8000, cwd), 250);
+      // Zero-length prompt with 100-token explicit cap -> capped at 100, never 400
+      assert.equal(estimateMemoryBudget(0, 100, cwd), 100);
+      // 45KB (11250 tokens) with 12000-token cap -> remaining 750
+      assert.equal(estimateMemoryBudget(45_000, 12_000, cwd), 750);
+      // 45KB (11250 tokens) with 8000-token cap -> 0 (hard cap honored)
+      assert.equal(estimateMemoryBudget(45_000, 8_000, cwd), 0);
     } finally {
       fs.rmSync(cwd, { recursive: true, force: true });
     }

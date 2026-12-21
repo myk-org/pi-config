@@ -329,12 +329,6 @@ export function buildSituationReport(
   return reportSections.join("\n");
 }
 
-/**
- * Minimum token budget guaranteed when memory is enabled (`memory_token_budget > 0`)
- * and a caller explicitly passes a tight `totalBudget` cap. Prevents silent blackout.
- */
-const MIN_CONSTRAINED_MEMORY_BUDGET = 400;
-
 /** Resolve the memory report token budget from settings (issue #915).
  *  0 is a valid, honored value — it DISABLES the memory report (Qodo #15,
  *  PR #916); only missing/non-numeric/negative values fall back to default. */
@@ -351,9 +345,9 @@ export function getMemoryTokenBudget(cwd: string): number {
  *   configured `memory_token_budget` directly so large base system prompts
  *   (`AGENTS.md` + `<available_skills>` + rules > 32KB) never silently zero
  *   out `<project_memory>`.
- * - When a caller supplies an explicit `totalBudget` cap that constrains the
- *   budget below `configured`, shrinks down to at least `min(configured, 400)`
- *   tokens and logs a warning instead of silently returning `0`.
+ * - When a caller supplies an explicit finite `totalBudget` cap, strictly
+ *   respects the remaining capacity (`max(0, min(configured, remaining))`)
+ *   and logs a warning whenever the budget is constrained below `configured`.
  */
 export function estimateMemoryBudget(
   systemPromptLength: number,
@@ -369,8 +363,7 @@ export function estimateMemoryBudget(
   const remaining = totalBudget - systemPromptTokens;
   if (remaining >= configured) return configured;
 
-  const floor = Math.min(configured, MIN_CONSTRAINED_MEMORY_BUDGET);
-  const effective = Math.max(floor, remaining);
+  const effective = Math.max(0, remaining);
   log.warn("memory_budget_constrained", {
     configured,
     effective,

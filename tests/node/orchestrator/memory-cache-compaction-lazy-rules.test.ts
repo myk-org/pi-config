@@ -1597,34 +1597,27 @@ describe("#1964 large-prompt memory injection and mid-session add/reinforce noti
     }
   });
 
-  it("surfaces mid-session memory_add and memory_reinforce via # Project Memory Updates without busting prefix cache", async () => {
+  it("emits [added] notice once on the next turn for standing mid-session additions without busting prefix cache", async () => {
     const cwd = makeTempDir("mem-mid-session-add-");
     const pkgRulesDir = makeTempDir("mem-mid-session-add-pkg-");
     try {
       fs.writeFileSync(path.join(pkgRulesDir, "10-core.md"), "# Core Rule\n");
       const existingRule = "Always run npm run typecheck before pushing";
       const addedRule = "Use explicit file paths when staging git commits";
-      const editedAddedRule = "Always stage explicit file paths before git commit";
       await addMemoryEntry(cwd, { text: existingRule, category: "preference", pinned: true });
 
-      const { pi, handlers, tools } = makeMockPi();
+      const { pi, handlers } = makeMockPi();
       registerRules(pi, undefined, { packageRulesDir: pkgRulesDir });
-      registerMemoryTools(pi);
       const beforeStart = getHandler(handlers, "before_agent_start");
-      const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1964-add-reinforce" } };
+      const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1964-add" } };
 
-      // Turn 1 pins startup snapshot
       const e1 = makeBeforeAgentStartEvent(cwd, "ok");
       await beforeStart.fn(e1, ctx);
       const pm1 = e1.systemPromptOptions.sections.project_memory;
-      assert.ok(pm1?.includes(existingRule));
 
-      // Mid-session memory_add (standing category) + transient done (should not emit)
       const addRes = await addMemoryEntry(cwd, { text: addedRule, category: "lesson" });
       assert.equal(addRes.status, "added");
-      await addMemoryEntry(cwd, { text: "Finished migration step 1", category: "done" });
 
-      // Turn 2 surfaces [added] in # Project Memory Updates while keeping project_memory byte-identical
       const e2 = makeBeforeAgentStartEvent(cwd, "ok");
       const res2 = await beforeStart.fn(e2, ctx);
       assert.equal(e2.systemPromptOptions.sections.project_memory, pm1);
@@ -1632,13 +1625,54 @@ describe("#1964 large-prompt memory injection and mid-session add/reinforce noti
       assert.ok(res2?.message?.content.includes("# Project Memory Updates"));
       assert.ok(res2?.message?.content.includes("[added]"));
       assert.ok(res2?.message?.content.includes(addedRule));
-      assert.ok(!res2?.message?.content.includes("Finished migration step 1"), "done completions do not spam updates");
 
-      // Turn 3 delivers no repeat notice
       const e3 = makeBeforeAgentStartEvent(cwd, "ok");
-      assert.equal(await beforeStart.fn(e3, ctx), undefined);
+      assert.equal(await beforeStart.fn(e3, ctx), undefined, "add notice delivered only once");
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.rmSync(pkgRulesDir, { recursive: true, force: true });
+    }
+  });
 
-      // Mid-session memory_reinforce via tool
+  it("skips [added] notices for transient done completions", async () => {
+    const cwd = makeTempDir("mem-mid-session-done-");
+    const pkgRulesDir = makeTempDir("mem-mid-session-done-pkg-");
+    try {
+      fs.writeFileSync(path.join(pkgRulesDir, "10-core.md"), "# Core Rule\n");
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi, undefined, { packageRulesDir: pkgRulesDir });
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1964-done" } };
+
+      await beforeStart.fn(makeBeforeAgentStartEvent(cwd, "ok"), ctx);
+      await addMemoryEntry(cwd, { text: "Finished migration step 1", category: "done" });
+
+      const res2 = await beforeStart.fn(makeBeforeAgentStartEvent(cwd, "ok"), ctx);
+      assert.equal(res2, undefined, "done completions must not emit # Project Memory Updates");
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.rmSync(pkgRulesDir, { recursive: true, force: true });
+    }
+  });
+
+  it("emits [reinforced] notice on the next turn after memory_reinforce tool call", async () => {
+    const cwd = makeTempDir("mem-mid-session-reinf-tool-");
+    const pkgRulesDir = makeTempDir("mem-mid-session-reinf-tool-pkg-");
+    try {
+      fs.writeFileSync(path.join(pkgRulesDir, "10-core.md"), "# Core Rule\n");
+      const existingRule = "Always run npm run typecheck before pushing";
+      await addMemoryEntry(cwd, { text: existingRule, category: "preference", pinned: true });
+
+      const { pi, handlers, tools } = makeMockPi();
+      registerRules(pi, undefined, { packageRulesDir: pkgRulesDir });
+      registerMemoryTools(pi);
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1964-reinf-tool" } };
+
+      const e1 = makeBeforeAgentStartEvent(cwd, "ok");
+      await beforeStart.fn(e1, ctx);
+      const pm1 = e1.systemPromptOptions.sections.project_memory;
+
       const reinforceRes = await tools.get("memory_reinforce").execute(
         "c-reinf-1",
         { category: "preference", entryText: existingRule },
@@ -1648,25 +1682,141 @@ describe("#1964 large-prompt memory injection and mid-session add/reinforce noti
       );
       assert.match(reinforceRes.content[0].text, /Reinforced:/);
 
-      // Turn 4 surfaces [reinforced]
-      const e4 = makeBeforeAgentStartEvent(cwd, "ok");
-      const res4 = await beforeStart.fn(e4, ctx);
-      assert.equal(e4.systemPromptOptions.sections.project_memory, pm1);
-      assert.ok(res4?.message?.content.includes("# Project Memory Updates"));
-      assert.ok(res4?.message?.content.includes("[reinforced]"));
-      assert.ok(res4?.message?.content.includes(existingRule));
+      const e2 = makeBeforeAgentStartEvent(cwd, "ok");
+      const res2 = await beforeStart.fn(e2, ctx);
+      assert.equal(e2.systemPromptOptions.sections.project_memory, pm1);
+      assert.ok(res2?.message?.content.includes("# Project Memory Updates"));
+      assert.ok(res2?.message?.content.includes("[reinforced]"));
+      assert.ok(res2?.message?.content.includes(existingRule));
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.rmSync(pkgRulesDir, { recursive: true, force: true });
+    }
+  });
 
-      // Subsequent edit of the mid-session-added entry is also tracked
+  it("tracks mid-session-added entries so a subsequent memory_edit emits [updated]", async () => {
+    const cwd = makeTempDir("mem-mid-session-add-edit-");
+    const pkgRulesDir = makeTempDir("mem-mid-session-add-edit-pkg-");
+    try {
+      fs.writeFileSync(path.join(pkgRulesDir, "10-core.md"), "# Core Rule\n");
+      const addedRule = "Use explicit file paths when staging git commits";
+      const editedRule = "Always stage explicit file paths before git commit";
+
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi, undefined, { packageRulesDir: pkgRulesDir });
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1964-add-edit" } };
+
+      await beforeStart.fn(makeBeforeAgentStartEvent(cwd, "ok"), ctx);
+      await addMemoryEntry(cwd, { text: addedRule, category: "lesson" });
+      await beforeStart.fn(makeBeforeAgentStartEvent(cwd, "ok"), ctx);
+
       const editRes = await editMemoryEntry(cwd, {
         category: "lesson",
         text: addedRule,
-        newText: editedAddedRule,
+        newText: editedRule,
       });
       assert.equal(editRes.status, "updated");
-      const e5 = makeBeforeAgentStartEvent(cwd, "ok");
-      const res5 = await beforeStart.fn(e5, ctx);
-      assert.ok(res5?.message?.content.includes("[updated]"));
-      assert.ok(res5?.message?.content.includes(editedAddedRule));
+
+      const res3 = await beforeStart.fn(makeBeforeAgentStartEvent(cwd, "ok"), ctx);
+      assert.ok(res3?.message?.content.includes("[updated]"));
+      assert.ok(res3?.message?.content.includes(editedRule));
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.rmSync(pkgRulesDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not announce forgotten (dropped) or expired entries as active on reinforce", async () => {
+    const cwd = makeTempDir("mem-mid-session-inactive-reinf-");
+    const pkgRulesDir = makeTempDir("mem-mid-session-inactive-reinf-pkg-");
+    try {
+      fs.writeFileSync(path.join(pkgRulesDir, "10-core.md"), "# Core Rule\n");
+      const forgottenRule = "Deprecated workaround rule that user forgot";
+      const expiredRule = "Temporary release freeze rule from last sprint";
+      await addMemoryEntry(cwd, { text: forgottenRule, category: "lesson" });
+      await addMemoryEntry(cwd, { text: expiredRule, category: "lesson", scope: "task" });
+
+      mutateScores(cwd, (s) => {
+        const f = s.entries[entryHash(`- [lesson] ${forgottenRule}`)];
+        if (f) {
+          f.userState = "forgotten";
+          f.lifecycle = "dropped";
+        }
+        const e = s.entries[entryHash(`- [lesson] ${expiredRule}`)];
+        if (e) {
+          e.expiresAt = new Date(Date.now() - 60_000).toISOString();
+        }
+      });
+
+      const { pi, handlers, tools } = makeMockPi();
+      registerRules(pi, undefined, { packageRulesDir: pkgRulesDir });
+      registerMemoryTools(pi);
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1964-inactive" } };
+
+      await beforeStart.fn(makeBeforeAgentStartEvent(cwd, "ok"), ctx);
+
+      await tools.get("memory_reinforce").execute(
+        "c-reinf-forgotten",
+        { category: "lesson", entryText: forgottenRule },
+        undefined,
+        undefined,
+        ctx,
+      );
+      await tools.get("memory_reinforce").execute(
+        "c-reinf-expired",
+        { category: "lesson", entryText: expiredRule },
+        undefined,
+        undefined,
+        ctx,
+      );
+
+      const res2 = await beforeStart.fn(makeBeforeAgentStartEvent(cwd, "ok"), ctx);
+      assert.equal(res2, undefined, "dropped or expired entries must not emit active [reinforced] notices");
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.rmSync(pkgRulesDir, { recursive: true, force: true });
+    }
+  });
+
+  it("caps mid-session add/reinforce notices per turn and summarizes overflow", async () => {
+    const cwd = makeTempDir("mem-mid-session-cap-");
+    const pkgRulesDir = makeTempDir("mem-mid-session-cap-pkg-");
+    try {
+      fs.writeFileSync(path.join(pkgRulesDir, "10-core.md"), "# Core Rule\n");
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi, undefined, { packageRulesDir: pkgRulesDir });
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1964-cap" } };
+
+      await beforeStart.fn(makeBeforeAgentStartEvent(cwd, "ok"), ctx);
+
+      const distinctRules = [
+        "Always run podman rootless healthchecks before deploying containers",
+        "Keep PostgreSQL migration scripts idempotent with IF NOT EXISTS",
+        "Prefer structured JSON logs over printf debugging in Go services",
+        "Pin GitHub Actions to full 40-character commit SHAs for supply chain safety",
+        "Validate TLS client certificates at the ingress gateway boundary",
+        "Configure SQLite busy_timeout to avoid transient SQLITE_BUSY errors",
+        "Use exponential backoff with jitter on upstream HTTP 429 retries",
+        "Rotate JWT signing keys via JWKS with overlapping grace windows",
+        "Avoid bare wildcard imports in Python utility modules",
+        "Keep Kubernetes readiness probes separate from liveness probes",
+        "Compress static WebAssembly artifacts with brotli at build time",
+        "Enforce strict Content-Security-Policy headers on admin dashboards",
+      ];
+      for (const text of distinctRules) {
+        const res = await addMemoryEntry(cwd, { text, category: "lesson" });
+        assert.equal(res.status, "added", `expected distinct entry to be added: ${text}`);
+      }
+
+      const res2 = await beforeStart.fn(makeBeforeAgentStartEvent(cwd, "ok"), ctx);
+      const content = res2?.message?.content ?? "";
+      assert.ok(content.includes("# Project Memory Updates"));
+      const addedLines = content.split("\n").filter((l: string) => l.startsWith("- [added]"));
+      assert.ok(addedLines.length <= 10, `expected <= 10 added notices, got ${addedLines.length}`);
+      assert.match(content, /\+\d+ more mid-session memory updates? omitted/);
     } finally {
       fs.rmSync(cwd, { recursive: true, force: true });
       fs.rmSync(pkgRulesDir, { recursive: true, force: true });

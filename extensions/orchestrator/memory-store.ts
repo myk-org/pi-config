@@ -291,6 +291,8 @@ export interface MemoryMutationRecord {
   newText?: string;
   id?: string;
   pinned?: boolean;
+  lifecycle?: string;
+  expiresAt?: string;
   scope?: string;
   sourceSession?: string;
   sourceSessions?: string[];
@@ -979,6 +981,8 @@ export function reinforceMemoryEntry(cwd: string, category: string, text: string
   const hash = entryHash(entryLine);
   let found = false;
   let pinned: boolean | undefined;
+  let lifecycle: string | undefined;
+  let expiresAt: string | undefined;
   let scope: string | undefined;
   let sourceSession: string | undefined;
   let sourceSessions: string[] | undefined;
@@ -989,6 +993,8 @@ export function reinforceMemoryEntry(cwd: string, category: string, text: string
     found = true;
     applyReinforceToEntry(entry);
     pinned = entry.userState === "pinned" || undefined;
+    lifecycle = entry.lifecycle;
+    expiresAt = entry.expiresAt;
     scope = entry.scope;
     sourceSession = entry.sourceSession;
     sourceSessions = entry.sourceSessions ? [...entry.sourceSessions] : undefined;
@@ -1001,6 +1007,8 @@ export function reinforceMemoryEntry(cwd: string, category: string, text: string
     category,
     oldText: text,
     ...(pinned ? { pinned } : {}),
+    ...(lifecycle ? { lifecycle } : {}),
+    ...(expiresAt ? { expiresAt } : {}),
     ...(scope ? { scope } : {}),
     ...(sourceSession ? { sourceSession } : {}),
     ...(sourceSessions && sourceSessions.length > 0 ? { sourceSessions } : {}),
@@ -1021,6 +1029,8 @@ function reinforceOnDedup(
   found: boolean;
   merged: boolean;
   pinned?: boolean;
+  lifecycle?: string;
+  expiresAt?: string;
   scope?: string;
   sourceSession?: string;
   sourceSessions?: string[];
@@ -1029,6 +1039,8 @@ function reinforceOnDedup(
   let found = false;
   let merged = false;
   let pinned: boolean | undefined;
+  let lifecycle: string | undefined;
+  let expiresAt: string | undefined;
   let scope: string | undefined;
   let sourceSession: string | undefined;
   let sourceSessions: string[] | undefined;
@@ -1091,11 +1103,13 @@ function reinforceOnDedup(
     }
 
     pinned = existing.userState === "pinned" || undefined;
+    lifecycle = existing.lifecycle;
+    expiresAt = existing.expiresAt;
     scope = existing.scope;
     sourceSession = existing.sourceSession;
     sourceSessions = existing.sourceSessions ? [...existing.sourceSessions] : undefined;
   });
-  return { found, merged, pinned, scope, sourceSession, sourceSessions };
+  return { found, merged, pinned, lifecycle, expiresAt, scope, sourceSession, sourceSessions };
 }
 
 /** Warn from the EFFECTIVE merged action on the reinforced path. */
@@ -1377,6 +1391,8 @@ export async function addMemoryEntry(cwd: string, input: AddMemoryInput): Promis
           category: vm.category,
           oldText: vm.text,
           ...(dedup.pinned ? { pinned: true } : {}),
+          ...(dedup.lifecycle ? { lifecycle: dedup.lifecycle } : {}),
+          ...(dedup.expiresAt ? { expiresAt: dedup.expiresAt } : {}),
           ...(dedup.scope ? { scope: dedup.scope } : {}),
           ...(dedup.sourceSession ? { sourceSession: dedup.sourceSession } : {}),
           ...(dedup.sourceSessions && dedup.sourceSessions.length > 0
@@ -1412,6 +1428,8 @@ export async function addMemoryEntry(cwd: string, input: AddMemoryInput): Promis
         category,
         oldText: text,
         ...(dedup.pinned ? { pinned: true } : {}),
+        ...(dedup.lifecycle ? { lifecycle: dedup.lifecycle } : {}),
+        ...(dedup.expiresAt ? { expiresAt: dedup.expiresAt } : {}),
         ...(dedup.scope ? { scope: dedup.scope } : {}),
         ...(dedup.sourceSession ? { sourceSession: dedup.sourceSession } : {}),
         ...(dedup.sourceSessions && dedup.sourceSessions.length > 0
@@ -1455,6 +1473,7 @@ export async function addMemoryEntry(cwd: string, input: AddMemoryInput): Promis
   writeTopicFile(topicPath, newContent);
 
   // Score entry — always hash the canonical line (no markers). Locked RMW.
+  let addedExpiresAt: string | undefined;
   mutateScores(cwd, (scores) => {
     const hash = entryHash(canonicalLine);
     const entry: ScoredEntry = {
@@ -1485,6 +1504,7 @@ export async function addMemoryEntry(cwd: string, input: AddMemoryInput): Promis
       entry.scope = input.scope as MemoryScope;
       if (input.scope === "session" || input.scope === "task") {
         entry.expiresAt = new Date(Date.now() + SESSION_SCOPE_TTL_MS).toISOString();
+        addedExpiresAt = entry.expiresAt;
       }
     }
     if (input.sourceSession) entry.sourceSession = input.sourceSession;
@@ -1496,18 +1516,22 @@ export async function addMemoryEntry(cwd: string, input: AddMemoryInput): Promis
     scores.entries[hash] = entry;
   });
 
-  // Embed the new entry for future similarity searches
-  await embedEntry(cwd, text, category);
-
+  // Record the add mutation synchronously right after writing topic + score so a
+  // concurrent removal during `await embedEntry()` cannot be journaled ahead of it.
   recordMemoryMutation(cwd, {
     op: "add",
     category,
     oldText: text,
     id: entryId,
+    lifecycle: "active",
+    ...(addedExpiresAt ? { expiresAt: addedExpiresAt } : {}),
     ...(isPinned ? { pinned: true } : {}),
     ...(input.scope ? { scope: input.scope } : {}),
     ...(input.sourceSession ? { sourceSession: input.sourceSession } : {}),
   });
+
+  // Embed the new entry for future similarity searches
+  await embedEntry(cwd, text, category);
 
   log.info("memory_add_entry", category, text.slice(0, 60), input.scope ?? "project");
   if (triggerWarning) log.warn(`memory-store: ${triggerWarning}`);
