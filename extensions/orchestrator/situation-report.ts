@@ -329,8 +329,11 @@ export function buildSituationReport(
   return reportSections.join("\n");
 }
 
-/** Default total token budget for the system prompt (rules + context + memory). */
-const SYSTEM_PROMPT_TOKEN_BUDGET = 8000;
+/**
+ * Minimum token budget guaranteed when memory is enabled (`memory_token_budget > 0`)
+ * and a caller explicitly passes a tight `totalBudget` cap. Prevents silent blackout.
+ */
+const MIN_CONSTRAINED_MEMORY_BUDGET = 400;
 
 /** Resolve the memory report token budget from settings (issue #915).
  *  0 is a valid, honored value — it DISABLES the memory report (Qodo #15,
@@ -341,22 +344,40 @@ export function getMemoryTokenBudget(cwd: string): number {
 }
 
 /**
- * Estimate available token budget for memory based on system prompt size.
- * Shrinks memory budget when the system prompt is already large.
+ * Estimate available token budget for `<project_memory>` (issue #1964).
+ *
+ * - Explicit `memory_token_budget === 0` always disables memory injection.
+ * - By default (when no explicit `totalBudget` cap is passed), honors the
+ *   configured `memory_token_budget` directly so large base system prompts
+ *   (`AGENTS.md` + `<available_skills>` + rules > 32KB) never silently zero
+ *   out `<project_memory>`.
+ * - When a caller supplies an explicit `totalBudget` cap that constrains the
+ *   budget below `configured`, shrinks down to at least `min(configured, 400)`
+ *   tokens and logs a warning instead of silently returning `0`.
  */
 export function estimateMemoryBudget(
   systemPromptLength: number,
-  totalBudget: number = SYSTEM_PROMPT_TOKEN_BUDGET,
+  totalBudget?: number,
   cwd?: string,
 ): number {
-  // Memory competes with rules, context files, skills, etc.
-  const systemPromptTokens = Math.ceil(systemPromptLength / CHARS_PER_TOKEN);
+  const configured = cwd ? getMemoryTokenBudget(cwd) : DEFAULT_TOKEN_BUDGET;
+  if (configured <= 0) return 0;
+  if (totalBudget === undefined || Number.isNaN(totalBudget)) return configured;
+
+  const safeLen = Number.isFinite(systemPromptLength) && systemPromptLength > 0 ? systemPromptLength : 0;
+  const systemPromptTokens = Math.ceil(safeLen / CHARS_PER_TOKEN);
   const remaining = totalBudget - systemPromptTokens;
-  // No budget left — skip memory injection entirely
-  if (remaining <= 0) return 0;
-  // Clamp to the configured memory budget maximum
-  const max = cwd ? getMemoryTokenBudget(cwd) : DEFAULT_TOKEN_BUDGET;
-  return Math.min(max, remaining);
+  if (remaining >= configured) return configured;
+
+  const floor = Math.min(configured, MIN_CONSTRAINED_MEMORY_BUDGET);
+  const effective = Math.max(floor, remaining);
+  log.warn("memory_budget_constrained", {
+    configured,
+    effective,
+    systemPromptTokens,
+    totalBudget,
+  });
+  return effective;
 }
 
 /**

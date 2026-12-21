@@ -278,17 +278,22 @@ export type RemoveMemoryResult =
   | { status: "topic_missing" }
   | { status: "not_found"; candidates?: string[] };
 
-// ── In-process mutation journal (issue #1414) ─────────────────────────────
-// Tracks edit/invalidate/remove events so rules.ts can emit one-time per-turn
-// notices when an entry from the pinned startup memory snapshot changes,
-// without mutating the cached system-prompt prefix.
+// ── In-process mutation journal (issues #1414, #1964) ─────────────────────
+// Tracks add/reinforce/edit/invalidate/remove events so rules.ts can emit
+// one-time per-turn `# Project Memory Updates` notices when memories are added,
+// reinforced, or mutated mid-session without mutating the cached system-prompt prefix.
 
 export interface MemoryMutationRecord {
   seq: number;
-  op: "edit" | "invalidate" | "remove";
+  op: "add" | "reinforce" | "edit" | "invalidate" | "remove";
   category: string;
   oldText: string;
   newText?: string;
+  id?: string;
+  pinned?: boolean;
+  scope?: string;
+  sourceSession?: string;
+  sourceSessions?: string[];
 }
 
 export interface MemoryMutationsResult {
@@ -965,6 +970,45 @@ function topicCapRejection(cwd: string, category: string, entryLine: string): Ad
 }
 
 /**
+ * Reinforce an existing memory entry through the store, bumping its evidence
+ * count/stability score and recording a `"reinforce"` mutation journal event
+ * so active sessions surface the update via `# Project Memory Updates` (#1964).
+ */
+export function reinforceMemoryEntry(cwd: string, category: string, text: string): boolean {
+  const entryLine = `- [${category}] ${text}`;
+  const hash = entryHash(entryLine);
+  let found = false;
+  let pinned: boolean | undefined;
+  let scope: string | undefined;
+  let sourceSession: string | undefined;
+  let sourceSessions: string[] | undefined;
+
+  mutateScores(cwd, (scores) => {
+    const entry = scores.entries[hash];
+    if (!entry) return SKIP_MUTATE;
+    found = true;
+    applyReinforceToEntry(entry);
+    pinned = entry.userState === "pinned" || undefined;
+    scope = entry.scope;
+    sourceSession = entry.sourceSession;
+    sourceSessions = entry.sourceSessions ? [...entry.sourceSessions] : undefined;
+  });
+
+  if (!found) return false;
+
+  recordMemoryMutation(cwd, {
+    op: "reinforce",
+    category,
+    oldText: text,
+    ...(pinned ? { pinned } : {}),
+    ...(scope ? { scope } : {}),
+    ...(sourceSession ? { sourceSession } : {}),
+    ...(sourceSessions && sourceSessions.length > 0 ? { sourceSessions } : {}),
+  });
+  return true;
+}
+
+/**
  * Single locked read-modify-write for dedup reinforcement: bumps evidence/score,
  * reconciles scope, and merges any new enforcement fields in one lock cycle.
  */
@@ -973,10 +1017,21 @@ function reinforceOnDedup(
   existingLine: string,
   input: AddMemoryInput,
   quoteProv?: ResolvedQuoteProvenance,
-): { found: boolean; merged: boolean } {
+): {
+  found: boolean;
+  merged: boolean;
+  pinned?: boolean;
+  scope?: string;
+  sourceSession?: string;
+  sourceSessions?: string[];
+} {
   const hash = entryHash(existingLine);
   let found = false;
   let merged = false;
+  let pinned: boolean | undefined;
+  let scope: string | undefined;
+  let sourceSession: string | undefined;
+  let sourceSessions: string[] | undefined;
   mutateScores(cwd, (scores) => {
     const existing = scores.entries[hash];
     if (!existing) return SKIP_MUTATE;
@@ -1034,8 +1089,13 @@ function reinforceOnDedup(
       if (input.verifier) existing.verifier = input.verifier;
       merged = true;
     }
+
+    pinned = existing.userState === "pinned" || undefined;
+    scope = existing.scope;
+    sourceSession = existing.sourceSession;
+    sourceSessions = existing.sourceSessions ? [...existing.sourceSessions] : undefined;
   });
-  return { found, merged };
+  return { found, merged, pinned, scope, sourceSession, sourceSessions };
 }
 
 /** Warn from the EFFECTIVE merged action on the reinforced path. */
@@ -1310,9 +1370,20 @@ export async function addMemoryEntry(cwd: string, input: AddMemoryInput): Promis
     for (const vm of sameCategoryMatches) {
       if (vm.similarity < nearDupThreshold) continue;
       const existingLine = `- [${vm.category}] ${vm.text}`;
-      const { found, merged } = reinforceOnDedup(cwd, existingLine, input, quoteProv);
-      if (found) {
-        const enforcementNote = merged ? " (enforcement fields merged)" : "";
+      const dedup = reinforceOnDedup(cwd, existingLine, input, quoteProv);
+      if (dedup.found) {
+        recordMemoryMutation(cwd, {
+          op: "reinforce",
+          category: vm.category,
+          oldText: vm.text,
+          ...(dedup.pinned ? { pinned: true } : {}),
+          ...(dedup.scope ? { scope: dedup.scope } : {}),
+          ...(dedup.sourceSession ? { sourceSession: dedup.sourceSession } : {}),
+          ...(dedup.sourceSessions && dedup.sourceSessions.length > 0
+            ? { sourceSessions: dedup.sourceSessions }
+            : {}),
+        });
+        const enforcementNote = dedup.merged ? " (enforcement fields merged)" : "";
         const reinforcedWarning = reinforcedTriggerWarning(cwd, existingLine, input, triggerWarning);
         if (reinforcedWarning) log.warn(`memory-store: ${reinforcedWarning}`);
         const warnings = [reinforcedWarning, quoteProv.warning].filter(Boolean).join(" — ");
@@ -1334,8 +1405,21 @@ export async function addMemoryEntry(cwd: string, input: AddMemoryInput): Promis
   // 4b. Exact match check
   for (const te of topicEntries) {
     if (te.text !== text || te.category !== category) continue;
-    const { merged } = reinforceOnDedup(cwd, canonicalLine, input, quoteProv);
-    const enforcementNote = merged ? " (enforcement fields merged)" : "";
+    const dedup = reinforceOnDedup(cwd, canonicalLine, input, quoteProv);
+    if (dedup.found) {
+      recordMemoryMutation(cwd, {
+        op: "reinforce",
+        category,
+        oldText: text,
+        ...(dedup.pinned ? { pinned: true } : {}),
+        ...(dedup.scope ? { scope: dedup.scope } : {}),
+        ...(dedup.sourceSession ? { sourceSession: dedup.sourceSession } : {}),
+        ...(dedup.sourceSessions && dedup.sourceSessions.length > 0
+          ? { sourceSessions: dedup.sourceSessions }
+          : {}),
+      });
+    }
+    const enforcementNote = dedup.merged ? " (enforcement fields merged)" : "";
     const reinforcedWarning = reinforcedTriggerWarning(cwd, canonicalLine, input, triggerWarning);
     if (reinforcedWarning) log.warn(`memory-store: ${reinforcedWarning}`);
     const warnings = [reinforcedWarning, quoteProv.warning].filter(Boolean).join(" — ");
@@ -1414,6 +1498,16 @@ export async function addMemoryEntry(cwd: string, input: AddMemoryInput): Promis
 
   // Embed the new entry for future similarity searches
   await embedEntry(cwd, text, category);
+
+  recordMemoryMutation(cwd, {
+    op: "add",
+    category,
+    oldText: text,
+    id: entryId,
+    ...(isPinned ? { pinned: true } : {}),
+    ...(input.scope ? { scope: input.scope } : {}),
+    ...(input.sourceSession ? { sourceSession: input.sourceSession } : {}),
+  });
 
   log.info("memory_add_entry", category, text.slice(0, 60), input.scope ?? "project");
   if (triggerWarning) log.warn(`memory-store: ${triggerWarning}`);

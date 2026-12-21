@@ -7,7 +7,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { buildSituationReport } from "../../../extensions/orchestrator/situation-report.js";
+import { buildSituationReport, estimateMemoryBudget } from "../../../extensions/orchestrator/situation-report.js";
+import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
 import {
   entryHash,
   saveScores,
@@ -304,6 +305,67 @@ describe("situation report truncation, emittedKeys, and warning guards (#1199, #
       assert.ok(match, "capacity header present");
       const reportedTokens = Number(match![2]);
       assert.ok(reportedTokens <= budget, `expected ${reportedTokens} <= ${budget}`);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("#1964 estimateMemoryBudget on large system prompts", () => {
+  afterEach(() => {
+    clearSettingsCache();
+  });
+
+  it("returns positive default budget on >32KB system prompts (45KB and 80KB)", () => {
+    assert.equal(estimateMemoryBudget(45_000), 1700);
+    assert.equal(estimateMemoryBudget(80_000), 1700);
+  });
+
+  it("still honors explicit memory_token_budget === 0 as disabled", () => {
+    const cwd = makeTempDir("sitrep-est-zero-");
+    try {
+      fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+      fs.writeFileSync(
+        path.join(cwd, ".pi", "pi-config-settings.json"),
+        JSON.stringify({ memory_token_budget: 0 }),
+      );
+      clearSettingsCache();
+      assert.equal(estimateMemoryBudget(45_000, undefined, cwd), 0);
+      assert.equal(estimateMemoryBudget(0, 8000, cwd), 0);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("honors custom positive memory_token_budget on large prompts", () => {
+    const cwd = makeTempDir("sitrep-est-custom-");
+    try {
+      fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+      fs.writeFileSync(
+        path.join(cwd, ".pi", "pi-config-settings.json"),
+        JSON.stringify({ memory_token_budget: 900 }),
+      );
+      clearSettingsCache();
+      assert.equal(estimateMemoryBudget(60_000, undefined, cwd), 900);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces a non-zero floor instead of returning 0 when an explicit totalBudget cap is exceeded", () => {
+    const cwd = makeTempDir("sitrep-est-floor-");
+    try {
+      // Explicit tight cap: 45KB = 11250 tokens > 8000 cap, so remaining is negative -> floors at 400
+      assert.equal(estimateMemoryBudget(45_000, 8000, cwd), 400);
+
+      // Configured budget smaller than floor (250 < 400) -> never exceeds configured
+      fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+      fs.writeFileSync(
+        path.join(cwd, ".pi", "pi-config-settings.json"),
+        JSON.stringify({ memory_token_budget: 250 }),
+      );
+      clearSettingsCache();
+      assert.equal(estimateMemoryBudget(45_000, 8000, cwd), 250);
     } finally {
       fs.rmSync(cwd, { recursive: true, force: true });
     }

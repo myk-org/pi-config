@@ -1564,3 +1564,206 @@ describe("#1685: Multi-handler before_agent_start composition & prompt-cache sta
     }
   });
 });
+
+// ═══════════════════════════════════════════════════════════════════════════
+// #1964: Large system prompts (>32KB) keep <project_memory> & mid-session
+// memory_add / memory_reinforce surface via # Project Memory Updates
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe("#1964 large-prompt memory injection and mid-session add/reinforce notices", () => {
+  it("injects project_memory even when base systemPrompt exceeds 32KB (50KB prompt)", async () => {
+    const cwd = makeTempDir("mem-large-prompt-");
+    const pkgRulesDir = makeTempDir("mem-large-prompt-pkg-");
+    try {
+      fs.writeFileSync(path.join(pkgRulesDir, "10-core.md"), "# Core Rule\n");
+      const pinnedRule = "When you find a bug, fix it immediately";
+      await addMemoryEntry(cwd, { text: pinnedRule, category: "lesson", pinned: true });
+
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi, undefined, { packageRulesDir: pkgRulesDir });
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1964-large" } };
+
+      const e1 = makeBeforeAgentStartEvent(cwd, "ok");
+      e1.systemPrompt = "x".repeat(50_000);
+      await beforeStart.fn(e1, ctx);
+      assert.ok(
+        e1.systemPromptOptions.sections.project_memory?.includes(pinnedRule),
+        "pinned memory must be injected even on >32KB system prompts",
+      );
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.rmSync(pkgRulesDir, { recursive: true, force: true });
+    }
+  });
+
+  it("surfaces mid-session memory_add and memory_reinforce via # Project Memory Updates without busting prefix cache", async () => {
+    const cwd = makeTempDir("mem-mid-session-add-");
+    const pkgRulesDir = makeTempDir("mem-mid-session-add-pkg-");
+    try {
+      fs.writeFileSync(path.join(pkgRulesDir, "10-core.md"), "# Core Rule\n");
+      const existingRule = "Always run npm run typecheck before pushing";
+      const addedRule = "Use explicit file paths when staging git commits";
+      const editedAddedRule = "Always stage explicit file paths before git commit";
+      await addMemoryEntry(cwd, { text: existingRule, category: "preference", pinned: true });
+
+      const { pi, handlers, tools } = makeMockPi();
+      registerRules(pi, undefined, { packageRulesDir: pkgRulesDir });
+      registerMemoryTools(pi);
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1964-add-reinforce" } };
+
+      // Turn 1 pins startup snapshot
+      const e1 = makeBeforeAgentStartEvent(cwd, "ok");
+      await beforeStart.fn(e1, ctx);
+      const pm1 = e1.systemPromptOptions.sections.project_memory;
+      assert.ok(pm1?.includes(existingRule));
+
+      // Mid-session memory_add (standing category) + transient done (should not emit)
+      const addRes = await addMemoryEntry(cwd, { text: addedRule, category: "lesson" });
+      assert.equal(addRes.status, "added");
+      await addMemoryEntry(cwd, { text: "Finished migration step 1", category: "done" });
+
+      // Turn 2 surfaces [added] in # Project Memory Updates while keeping project_memory byte-identical
+      const e2 = makeBeforeAgentStartEvent(cwd, "ok");
+      const res2 = await beforeStart.fn(e2, ctx);
+      assert.equal(e2.systemPromptOptions.sections.project_memory, pm1);
+      assert.equal(res2?.message?.customType, "orchestrator-turn-context");
+      assert.ok(res2?.message?.content.includes("# Project Memory Updates"));
+      assert.ok(res2?.message?.content.includes("[added]"));
+      assert.ok(res2?.message?.content.includes(addedRule));
+      assert.ok(!res2?.message?.content.includes("Finished migration step 1"), "done completions do not spam updates");
+
+      // Turn 3 delivers no repeat notice
+      const e3 = makeBeforeAgentStartEvent(cwd, "ok");
+      assert.equal(await beforeStart.fn(e3, ctx), undefined);
+
+      // Mid-session memory_reinforce via tool
+      const reinforceRes = await tools.get("memory_reinforce").execute(
+        "c-reinf-1",
+        { category: "preference", entryText: existingRule },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.match(reinforceRes.content[0].text, /Reinforced:/);
+
+      // Turn 4 surfaces [reinforced]
+      const e4 = makeBeforeAgentStartEvent(cwd, "ok");
+      const res4 = await beforeStart.fn(e4, ctx);
+      assert.equal(e4.systemPromptOptions.sections.project_memory, pm1);
+      assert.ok(res4?.message?.content.includes("# Project Memory Updates"));
+      assert.ok(res4?.message?.content.includes("[reinforced]"));
+      assert.ok(res4?.message?.content.includes(existingRule));
+
+      // Subsequent edit of the mid-session-added entry is also tracked
+      const editRes = await editMemoryEntry(cwd, {
+        category: "lesson",
+        text: addedRule,
+        newText: editedAddedRule,
+      });
+      assert.equal(editRes.status, "updated");
+      const e5 = makeBeforeAgentStartEvent(cwd, "ok");
+      const res5 = await beforeStart.fn(e5, ctx);
+      assert.ok(res5?.message?.content.includes("[updated]"));
+      assert.ok(res5?.message?.content.includes(editedAddedRule));
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.rmSync(pkgRulesDir, { recursive: true, force: true });
+    }
+  });
+
+  it("emits [reinforced] when addMemoryEntry deduplicates an exact existing entry", async () => {
+    const cwd = makeTempDir("mem-mid-session-dedup-reinf-");
+    const pkgRulesDir = makeTempDir("mem-mid-session-dedup-reinf-pkg-");
+    try {
+      fs.writeFileSync(path.join(pkgRulesDir, "10-core.md"), "# Core Rule\n");
+      const ruleText = "Always verify Podman entrypoint parity on remote peers";
+      await addMemoryEntry(cwd, { text: ruleText, category: "lesson", pinned: true });
+
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi, undefined, { packageRulesDir: pkgRulesDir });
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1964-dedup-reinf" } };
+
+      const e1 = makeBeforeAgentStartEvent(cwd, "ok");
+      await beforeStart.fn(e1, ctx);
+      const pm1 = e1.systemPromptOptions.sections.project_memory;
+
+      const dupRes = await addMemoryEntry(cwd, { text: ruleText, category: "lesson" });
+      assert.equal(dupRes.status, "reinforced");
+
+      const e2 = makeBeforeAgentStartEvent(cwd, "ok");
+      const res2 = await beforeStart.fn(e2, ctx);
+      assert.equal(e2.systemPromptOptions.sections.project_memory, pm1);
+      assert.ok(res2?.message?.content.includes("# Project Memory Updates"));
+      assert.ok(res2?.message?.content.includes("[reinforced]"));
+      assert.ok(res2?.message?.content.includes(ruleText));
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.rmSync(pkgRulesDir, { recursive: true, force: true });
+    }
+  });
+
+  it("isolates session-scoped mid-session additions to the owning session", async () => {
+    const cwd = makeTempDir("mem-mid-session-iso-");
+    const pkgRulesDir = makeTempDir("mem-mid-session-iso-pkg-");
+    try {
+      fs.writeFileSync(path.join(pkgRulesDir, "10-core.md"), "# Core Rule\n");
+
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi, undefined, { packageRulesDir: pkgRulesDir });
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctxA = { cwd, sessionManager: { getSessionId: () => "sess-1964-A" } };
+      const ctxB = { cwd, sessionManager: { getSessionId: () => "sess-1964-B" } };
+
+      await beforeStart.fn(makeBeforeAgentStartEvent(cwd, "ok"), ctxA);
+      await beforeStart.fn(makeBeforeAgentStartEvent(cwd, "ok"), ctxB);
+
+      const addRes = await addMemoryEntry(cwd, {
+        text: "Only run targeted podman smoke tests during this investigation",
+        category: "lesson",
+        scope: "session",
+        sourceSession: "sess-1964-A",
+      });
+      assert.equal(addRes.status, "added");
+
+      const resB = await beforeStart.fn(makeBeforeAgentStartEvent(cwd, "ok"), ctxB);
+      assert.equal(resB, undefined, "other session must not receive another session's session-scoped memory");
+
+      const resA = await beforeStart.fn(makeBeforeAgentStartEvent(cwd, "ok"), ctxA);
+      assert.ok(resA?.message?.content.includes("[added]"));
+      assert.ok(resA?.message?.content.includes("Only run targeted podman smoke tests"));
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.rmSync(pkgRulesDir, { recursive: true, force: true });
+    }
+  });
+
+  it("suppresses mid-session update notices when memory_token_budget is 0", async () => {
+    const cwdDisabled = makeTempDir("mem-mid-session-disabled-");
+    const pkgRulesDir = makeTempDir("mem-mid-session-disabled-pkg-");
+    try {
+      fs.writeFileSync(path.join(pkgRulesDir, "10-core.md"), "# Core Rule\n");
+      fs.mkdirSync(path.join(cwdDisabled, ".pi"), { recursive: true });
+      fs.writeFileSync(
+        path.join(cwdDisabled, ".pi", "pi-config-settings.json"),
+        JSON.stringify({ memory_token_budget: 0 }),
+      );
+      clearSettingsCache();
+
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi, undefined, { packageRulesDir: pkgRulesDir });
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctxDisabled = { cwd: cwdDisabled, sessionManager: { getSessionId: () => "sess-1964-zero" } };
+
+      await beforeStart.fn(makeBeforeAgentStartEvent(cwdDisabled, "ok"), ctxDisabled);
+      await addMemoryEntry(cwdDisabled, { text: "Never ignore typecheck errors", category: "lesson" });
+      const resDisabled = await beforeStart.fn(makeBeforeAgentStartEvent(cwdDisabled, "ok"), ctxDisabled);
+      assert.equal(resDisabled, undefined, "memory_token_budget === 0 disables mid-session memory updates");
+    } finally {
+      fs.rmSync(cwdDisabled, { recursive: true, force: true });
+      fs.rmSync(pkgRulesDir, { recursive: true, force: true });
+    }
+  });
+});

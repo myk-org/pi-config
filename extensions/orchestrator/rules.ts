@@ -22,7 +22,11 @@ import {
   rebuildAndOrganize,
   type SituationReportOptions,
 } from "./situation-report.js";
-import { getMemoryMutationsSince, getMemoryMutationSeq } from "./memory-store.js";
+import {
+  getMemoryMutationsSince,
+  getMemoryMutationSeq,
+  type MemoryMutationRecord,
+} from "./memory-store.js";
 import { classifyQueryClass, getQueryClassBias } from "./memory-query-class.js";
 import { getSetting, getSettingDynamic, SETTINGS_KEYS } from "./project-settings.js";
 import {
@@ -343,6 +347,38 @@ function logMemoryUsage(cwd: string, injected: { text: string; category: string;
   } catch (e: any) { log.debug("telemetry usage write failed:", e?.message?.slice(0, 100)); }
 }
 
+/** Number of turns a contextually injected memory is deduplicated before it may re-surface (#1964). */
+export const CONTEXTUAL_MEMORY_DEDUP_TURNS = 6;
+
+const STANDING_UPDATE_CATEGORIES = new Set(["preference", "decision", "lesson", "mistake", "pattern"]);
+
+function isStandingMutationActiveForSession(
+  m: MemoryMutationRecord,
+  currentSessionId: string | undefined,
+): boolean {
+  if (!m.pinned && !STANDING_UPDATE_CATEGORIES.has(m.category)) return false;
+  if (m.scope === "session") {
+    if (!currentSessionId) return false;
+    const known = new Set<string>(
+      [m.sourceSession, ...(m.sourceSessions ?? [])].filter((s): s is string => !!s),
+    );
+    return known.has(currentSessionId);
+  }
+  return true;
+}
+
+function isRecentlyInjectedContextualMemory(
+  map: Map<string, number>,
+  canon: string,
+  currentTurn: number,
+): boolean {
+  const lastTurn = map.get(canon);
+  if (lastTurn === undefined) return false;
+  if (currentTurn - lastTurn < CONTEXTUAL_MEMORY_DEDUP_TURNS) return true;
+  map.delete(canon);
+  return false;
+}
+
 interface TrackedSnapshotEntry {
   category: string;
   text: string;
@@ -351,9 +387,11 @@ interface TrackedSnapshotEntry {
 
 interface PinnedMemorySnapshot {
   report: string;
+  /** Token budget resolved at snapshot time (0 means memory injection is explicitly disabled). */
+  budget: number;
   /** Immutable set of canonical lines actually rendered in `report` (used for recall dedup). */
   pinnedEmittedKeys: ReadonlySet<string>;
-  /** Live identities of entries originating from `report` (used for mid-session/cross-process notices). */
+  /** Live identities of entries originating from `report` or added mid-session (used for update notices). */
   trackedEntries: Map<string, TrackedSnapshotEntry>;
   mutationSeq: number;
   /** Topic directory mtime/size fingerprint so cross-process edits are detected cheaply. */
@@ -362,6 +400,8 @@ interface PinnedMemorySnapshot {
 
 interface RulesSessionState {
   cwd: string;
+  /** Monotonic turn counter for this session (incremented per `before_agent_start`). */
+  turnCount: number;
   memorySnapshot: PinnedMemorySnapshot | null;
   hadAsyncJobs: boolean;
   /** Lazy rules that have actually been delivered to the model in this session. */
@@ -370,8 +410,8 @@ interface RulesSessionState {
   pendingLazyRules: Map<string, LazyRule>;
   /** Undelivered lazy rules matched on specific tool_call IDs. */
   pendingLazyRulesByCallId: Map<string, LazyRule[]>;
-  /** Canonical `- [category] text` keys of contextual memories already injected in the active uncompacted transcript. */
-  injectedContextualMemories: Set<string>;
+  /** Canonical `- [category] text` → turn index when last contextually injected (#1683, #1964). */
+  injectedContextualMemories: Map<string, number>;
   /** Keys (`${sessionId}\0${sanitizedSnippet}`) of past-session entries already injected in the active uncompacted transcript. */
   injectedPastSessions: Set<string>;
   /** Contextual memories injected on the most recent turn (for turn_end usage telemetry). */
@@ -465,12 +505,13 @@ export function registerRules(
     }
     const fresh: RulesSessionState = {
       cwd,
+      turnCount: 0,
       memorySnapshot: null,
       hadAsyncJobs: false,
       deliveredLazyRules: new Set<string>(),
       pendingLazyRules: new Map<string, LazyRule>(),
       pendingLazyRulesByCallId: new Map<string, LazyRule[]>(),
-      injectedContextualMemories: new Set<string>(),
+      injectedContextualMemories: new Map<string, number>(),
       injectedPastSessions: new Set<string>(),
       lastInjectedMemories: [],
     };
@@ -740,7 +781,9 @@ export function registerRules(
       } catch (e: any) { log.debug("rebuildAndOrganize on agent_start failed:", e?.message || e); }
     }
     const state = getSessionState(ctx);
+    state.turnCount += 1;
     const sessionKey = resolveBridgeSessionKey(ctx);
+    const currentSessionId = (ctx as any).sessionManager?.getSessionId?.() || undefined;
 
     // 1. Stable prefix: always-apply orchestrator rules (skip for specialist agents).
     // Load from: package rules/ → user ~/.pi/agent/rules/ → project .pi/rules/
@@ -789,6 +832,7 @@ export function registerRules(
     // `queryClass: "general"` so mid-session memory writes and per-prompt query-class
     // shifts never invalidate the cached system-prompt prefix (#1414).
     const dynamicBlocks: string[] = [];
+    const updatedThisTurnKeys = new Set<string>();
     let memories = "";
     let emittedMemoryKeys: ReadonlySet<string> = new Set<string>();
 
@@ -822,6 +866,7 @@ export function registerRules(
         }
         state.memorySnapshot = {
           report: loaded.report,
+          budget,
           pinnedEmittedKeys: emittedKeys,
           trackedEntries,
           mutationSeq: getMemoryMutationSeq(ctx.cwd),
@@ -837,25 +882,65 @@ export function registerRules(
       memories = state.memorySnapshot.report;
       emittedMemoryKeys = state.memorySnapshot.pinnedEmittedKeys;
 
-      // Check if any entry from the pinned snapshot was edited, invalidated,
+      // Check if any memory was added, reinforced, edited, invalidated,
       // expired, or removed — both via the in-process mutation journal AND
       // via cross-process/gap reconciliation against topic files on disk.
       const snapshot = state.memorySnapshot;
       const { records: mutations, truncated } = getMemoryMutationsSince(ctx.cwd, snapshot.mutationSeq);
       snapshot.mutationSeq = getMemoryMutationSeq(ctx.cwd);
       const notices: string[] = [];
+      const seenNoticeKeys = new Set<string>();
 
       for (const m of mutations) {
         const oldCanon = `- [${m.category}] ${m.oldText}`;
+        if (m.op === "add") {
+          if (snapshot.budget > 0 && isStandingMutationActiveForSession(m, currentSessionId)) {
+            snapshot.trackedEntries.set(oldCanon, {
+              category: m.category,
+              text: m.oldText,
+              id: m.id,
+            });
+            state.injectedContextualMemories.delete(oldCanon);
+            updatedThisTurnKeys.add(oldCanon);
+            const noticeKey = `add:${oldCanon}`;
+            if (!seenNoticeKeys.has(noticeKey)) {
+              seenNoticeKeys.add(noticeKey);
+              notices.push(
+                `- [added] [${m.category}] "${m.oldText}" (added mid-session; active now)`,
+              );
+            }
+          }
+          continue;
+        }
+        if (m.op === "reinforce") {
+          if (snapshot.budget > 0 && isStandingMutationActiveForSession(m, currentSessionId)) {
+            state.injectedContextualMemories.delete(oldCanon);
+            updatedThisTurnKeys.add(oldCanon);
+            const noticeKey = `reinforce:${oldCanon}`;
+            if (!seenNoticeKeys.has(noticeKey)) {
+              seenNoticeKeys.add(noticeKey);
+              notices.push(
+                `- [reinforced] [${m.category}] "${m.oldText}" (reinforced mid-session; prioritized active rule)`,
+              );
+            }
+          }
+          continue;
+        }
+        state.injectedContextualMemories.delete(oldCanon);
+        if (m.op === "edit" && m.newText) {
+          state.injectedContextualMemories.delete(`- [${m.category}] ${m.newText}`);
+        }
         const tracked = snapshot.trackedEntries.get(oldCanon);
         if (!tracked) continue;
         snapshot.trackedEntries.delete(oldCanon);
         if (m.op === "edit" && m.newText) {
-          snapshot.trackedEntries.set(`- [${m.category}] ${m.newText}`, {
+          const newCanon = `- [${m.category}] ${m.newText}`;
+          snapshot.trackedEntries.set(newCanon, {
             category: m.category,
             text: m.newText,
             id: tracked.id,
           });
+          updatedThisTurnKeys.add(newCanon);
           notices.push(
             `- [updated] [${m.category}] "${m.oldText}" → "${m.newText}" (supersedes entry in pinned # Project Memory snapshot)`,
           );
@@ -879,7 +964,7 @@ export function registerRules(
             for (const te of data.topicEntries) {
               const canon = canonicalTopicLine(te);
               const scored = data.scores.entries[entryHash(canon)];
-              if (scored && !isEntryActiveForSession(scored, undefined)) continue;
+              if (scored && !isEntryActiveForSession(scored, currentSessionId)) continue;
               activeCanonical.add(canon);
               const id = te.id ?? scored?.id;
               if (id) activeById.set(id, { category: te.category, text: te.text });
@@ -912,7 +997,7 @@ export function registerRules(
       if (notices.length > 0) {
         log.info("pinned_memory_invalidation_notice", { count: notices.length, truncated });
         dynamicBlocks.push(
-          `# Project Memory Updates\n\nThe following entries from the pinned session memory snapshot changed mid-session:\n\n${notices.join("\n")}`,
+          `# Project Memory Updates\n\nThe following project memory entries changed mid-session:\n\n${notices.join("\n")}`,
         );
       }
     }
@@ -952,9 +1037,9 @@ export function registerRules(
 
     // 3b. Auto-inject contextually relevant memories via vector search (~2.5ms, in-process).
     // Session-scoped/expired entries, entries already emitted verbatim in
-    // `# Project Memory`, and entries already injected earlier in the active
-    // uncompacted session transcript are excluded before top-K selection so
-    // already-injected entries neither repeat nor hide fresh matches (#1683).
+    // `# Project Memory` or this turn's `# Project Memory Updates`, and entries
+    // injected within the recent turn dedup window are excluded before top-K
+    // selection so recent entries neither repeat nor hide fresh matches (#1683, #1964).
     if (shouldSearch) {
       const data = await ensurePreloaded();
       if (data && data.topicEntries.length > 0) {
@@ -962,16 +1047,15 @@ export function registerRules(
           const vectorSearch = options?.vectorSearchFn ?? (await import("./memory-embeddings.js")).vectorSearch;
           const { canonicalTopicLine } = await import("./memory-tree.js");
           const { entryHash, isEntryActiveForSession } = await import("./memory-scoring.js");
-          const sessionId = (ctx as any).sessionManager?.getSessionId?.();
           let skippedPreFiltered = 0;
           const entries = data.topicEntries.filter((te) => {
             const canon = canonicalTopicLine(te);
-            if (emittedMemoryKeys.has(canon)) return false;
-            if (state.injectedContextualMemories.has(canon)) {
+            if (emittedMemoryKeys.has(canon) || updatedThisTurnKeys.has(canon)) return false;
+            if (isRecentlyInjectedContextualMemory(state.injectedContextualMemories, canon, state.turnCount)) {
               skippedPreFiltered += 1;
               return false;
             }
-            return isEntryActiveForSession(data.scores.entries[entryHash(canon)], sessionId);
+            return isEntryActiveForSession(data.scores.entries[entryHash(canon)], currentSessionId);
           });
           let skippedDuplicates = skippedPreFiltered;
           let injectedCount = 0;
@@ -993,8 +1077,11 @@ export function registerRules(
             for (const r of results) {
               if (r.similarity <= injectThreshold) continue;
               const canon = `- [${r.category}] ${r.text}`;
-              if (emittedMemoryKeys.has(canon)) continue;
-              if (state.injectedContextualMemories.has(canon) || turnMemoryKeys.has(canon)) {
+              if (emittedMemoryKeys.has(canon) || updatedThisTurnKeys.has(canon)) continue;
+              if (
+                isRecentlyInjectedContextualMemory(state.injectedContextualMemories, canon, state.turnCount) ||
+                turnMemoryKeys.has(canon)
+              ) {
                 skippedDuplicates += 1;
                 continue;
               }
@@ -1005,7 +1092,7 @@ export function registerRules(
               injectedCount = relevant.length;
               if (persistTurnContext) {
                 for (const canon of turnMemoryKeys) {
-                  state.injectedContextualMemories.add(canon);
+                  state.injectedContextualMemories.set(canon, state.turnCount);
                 }
               }
               log.info("context_injected", "contextual_memories");
@@ -1034,7 +1121,6 @@ export function registerRules(
     if (shouldSearch) {
       try {
         const { searchSessions } = await import("./session-search.js");
-        const currentSessionId = (ctx as any).sessionManager?.getSessionId?.() || undefined;
         const maxPastSessions = 3;
         // Over-fetch by already-injected count so fresh lower-ranked sessions
         // are not hidden behind entries already present in the transcript.
