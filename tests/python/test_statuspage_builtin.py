@@ -3294,7 +3294,7 @@ def test_collect_coms_peers_marks_active_async_subagent_workload_busy(
 
 
 def test_summary_lines_skips_peer_with_running_async_subagents_even_when_busy_false() -> None:
-    """Peers running async subagents are skipped from idle-peer warnings and marked peer_busy on matched PRs."""
+    """Peers running async subagents are skipped from idle-peer warnings even when busy is False."""
     pr: dict[str, Any] = {
         "number": 1995,
         "branch": "fix/issue-1995",
@@ -3335,6 +3335,9 @@ def test_summary_lines_skips_peer_with_running_async_subagents_even_when_busy_fa
             in idle_lines
         )
 
+
+def test_match_peers_to_prs_marks_peer_busy_when_running_async_subagents() -> None:
+    """Matching a peer running async subagents marks the PR report peer_busy even when busy is False."""
     matched_report: dict[str, Any] = {"number": 1995, "branch": "fix/issue-1995"}
     matched_peer: dict[str, Any] = {
         "name": "active-subagents",
