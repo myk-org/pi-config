@@ -202,6 +202,11 @@ export function useMessageHandler(
             });
             setStreaming(update.streaming);
           }
+          if ((update.tokens as unknown) === null) {
+            setTokens(null);
+          } else if (update.tokens !== undefined) {
+            setTokens({ ...update.tokens });
+          }
         }
         setSession((prev) => (prev && prev.sessionId === update.sessionId ? mergeSessionUpdate(prev, update) : prev));
         return;
@@ -213,7 +218,7 @@ export function useMessageHandler(
         onQueuedReset: () => setQueuedCount(0),
         onStreamingBehavior: (behavior) => setStreamingBehavior(behavior),
         onModel: (nextModel) => setModel(nextModel),
-        onTokens: (nextTokens) => setTokens(nextTokens),
+        onTokens: isReplay ? undefined : (nextTokens) => setTokens(nextTokens),
         onCommandsList: (commands) => setAvailableCommands(commands),
         onFlushLiveDeltas: isReplay ? undefined : flushLiveDeltas,
         onScheduleDelta: isReplay ? undefined : (kind) => {

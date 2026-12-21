@@ -93,14 +93,35 @@ function makeRexRunner(remoteHome: string, calls: CapturedRexCall[]): RexRunner 
       calls.push({ remoteCmd: args.join(" "), stdinData: content });
       return { exitCode: 0, stdout: "", stderr: "" };
     }
-    if (args.includes("run")) {
-      const script = args[args.length - 1] ?? "";
+    if (args.includes("session.list")) {
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }),
+        stderr: "",
+      };
+    }
+    if (args.includes("session.new_block")) {
+      const payload = JSON.parse(args[args.length - 1] ?? "{}") as { options?: { command?: string[] } };
+      const script = payload.options?.command?.[2] ?? "";
       calls.push({ remoteCmd: args.join(" "), stdinData: script });
       const blockId = script.includes("REMOTE_HOME") ? "blk-home" : "blk-peer-1";
-      return { exitCode: 0, stdout: JSON.stringify({ block_id: blockId }), stderr: "" };
+      return { exitCode: 0, stdout: JSON.stringify({ block_id: blockId, revision: 0 }), stderr: "" };
     }
-    if (args.includes("capture")) {
-      return { exitCode: 0, stdout: args.includes("blk-home") ? `REMOTE_HOME=${remoteHome}\n` : "", stderr: "" };
+    if (args.includes("wait")) {
+      return { exitCode: 0, stdout: JSON.stringify({ exit_code: 0 }), stderr: "" };
+    }
+    if (args.includes("block.method")) {
+      const payload = JSON.parse(args[args.length - 1] ?? "{}") as { block_id?: string; method?: string };
+      if (payload.method === "process") {
+        return { exitCode: 0, stdout: JSON.stringify({ last_exit: { exit_code: 0 } }), stderr: "" };
+      }
+      if (payload.method === "format") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ content: payload.block_id === "blk-home" ? `REMOTE_HOME=${remoteHome}` : "" }),
+          stderr: "",
+        };
+      }
     }
     return { exitCode: 0, stdout: "", stderr: "" };
   };
@@ -1048,14 +1069,25 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
         }
         return { exitCode: 0, stdout: "", stderr: "" };
       }
-      if (args.includes("run")) {
-        const script = args[args.length - 1] ?? "";
+      if (args.includes("session.list")) {
+        return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }), stderr: "" };
+      }
+      if (args.includes("session.new_block")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { options?: { command?: string[] } };
+        const script = payload.options?.command?.[2] ?? "";
         allRunScripts.push(script);
         const blockId = script.includes("REMOTE_HOME") ? "blk-home" : "blk-peer-1";
-        return { exitCode: 0, stdout: JSON.stringify({ block_id: blockId }), stderr: "" };
+        return { exitCode: 0, stdout: JSON.stringify({ block_id: blockId, revision: 0 }), stderr: "" };
       }
-      if (args.includes("capture")) {
-        return { exitCode: 0, stdout: args.includes("blk-home") ? "REMOTE_HOME=/home/worker\n" : "", stderr: "" };
+      if (args.includes("wait")) {
+        return { exitCode: 0, stdout: JSON.stringify({ exit_code: 0 }), stderr: "" };
+      }
+      if (args.includes("block.method")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { block_id?: string; method?: string };
+        if (payload.method === "process") return { exitCode: 0, stdout: JSON.stringify({ last_exit: { exit_code: 0 } }), stderr: "" };
+        if (payload.method === "format") {
+          return { exitCode: 0, stdout: JSON.stringify({ content: payload.block_id === "blk-home" ? "REMOTE_HOME=/home/worker\n" : "" }), stderr: "" };
+        }
       }
       return { exitCode: 0, stdout: "", stderr: "" };
     };
@@ -1296,10 +1328,13 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
     });
     const baseRunRex = baseArgs.deps!.rexDeps!.runRex!;
     baseArgs.deps!.rexDeps!.runRex = async (bin, args, opts) => {
-      const script = args[args.length - 1] ?? "";
-      if (args.includes("run") && script.includes("chmod 700 '/home/worker/.pi/remote-peers/worker1@demo/host-qodo'")) {
-        rexCalls.push({ remoteCmd: args.join(" "), stdinData: script });
-        return { exitCode: 1, stdout: "", stderr: "chmod: operation not permitted" };
+      if (args.includes("session.new_block")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { options?: { command?: string[] } };
+        const script = payload.options?.command?.[2] ?? "";
+        if (script.includes("chmod 700 '/home/worker/.pi/remote-peers/worker1@demo/host-qodo'")) {
+          rexCalls.push({ remoteCmd: args.join(" "), stdinData: script });
+          return { exitCode: 1, stdout: "", stderr: "chmod: operation not permitted" };
+        }
       }
       return baseRunRex(bin, args, opts);
     };

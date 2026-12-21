@@ -79,7 +79,7 @@ export interface TaskStoreBridgeSlot {
 }
 
 export interface MalformedRecoveryBridgeSlot {
-  willRecover?: WillRecoverPredicate;
+  coordinators?: Set<WillRecoverPredicate>;
   pending: boolean;
   onRecoveryAborted: Set<() => void>;
 }
@@ -413,20 +413,28 @@ export function hasBusyComsPeers(sessionKey?: string): boolean {
 
 // ── malformedRecovery slot ──────────────────────────────────────────────────
 
-/** Register the synchronous predicate reporting whether `agent_end` will retry `messages`. */
+/** Register a synchronous predicate reporting whether `agent_end` will retry `messages`. */
 export function registerRecoveryCoordinator(
   willRecover: WillRecoverPredicate,
   sessionKey?: string,
 ): () => void {
   const key = normalizeBridgeSessionKey(sessionKey);
   const recovery = getOrCreateMalformedRecoverySlot(key);
-  recovery.willRecover = willRecover;
-  log.debug("malformed_recovery_coordinator_registered", { sessionKey: key });
+  if (!(recovery.coordinators instanceof Set)) {
+    recovery.coordinators = new Set();
+  }
+  recovery.coordinators.add(willRecover);
+  log.debug("malformed_recovery_coordinator_registered", {
+    sessionKey: key,
+    coordinators: recovery.coordinators.size,
+  });
   return () => {
     const map = getExistingBridgeMap();
     const current = map?.get(key)?.malformedRecovery;
-    if (current && current.willRecover === willRecover) {
-      delete current.willRecover;
+    if (current && current.coordinators instanceof Set && current.coordinators.delete(willRecover)) {
+      if (current.coordinators.size === 0) {
+        delete current.coordinators;
+      }
       pruneSessionSlot(map, key);
       log.debug("malformed_recovery_coordinator_unregistered", { sessionKey: key });
     }
@@ -435,7 +443,8 @@ export function registerRecoveryCoordinator(
 
 /**
  * Report whether COMS should defer finalizing `currentInbound` on `agent_end`
- * because malformed-response recovery is about to (or just began to) schedule a follow-up.
+ * because a recovery guard (malformed-response recovery or tool-arg-guard)
+ * is about to (or just began to) schedule a follow-up.
  */
 export function shouldDeferForMalformedRecovery(
   messages: readonly any[] | undefined,
@@ -444,14 +453,16 @@ export function shouldDeferForMalformedRecovery(
   const key = normalizeBridgeSessionKey(sessionKey);
   const recovery = getSessionSlot(key)?.malformedRecovery;
   if (!recovery || typeof recovery !== "object") return false;
-  if (typeof recovery.willRecover === "function") {
+  if (recovery.coordinators instanceof Set && recovery.coordinators.size > 0) {
     if (messages === undefined) return Boolean(recovery.pending);
-    try {
-      return Boolean(recovery.willRecover(messages));
-    } catch (err) {
-      log.debug("malformed_recovery_will_recover_error", { sessionKey: key, error: String(err) });
-      return false;
+    for (const willRecover of [...recovery.coordinators]) {
+      try {
+        if (willRecover(messages)) return true;
+      } catch (err) {
+        log.debug("malformed_recovery_will_recover_error", { sessionKey: key, error: String(err) });
+      }
     }
+    return false;
   }
   return Boolean(recovery.pending);
 }

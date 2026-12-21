@@ -444,6 +444,30 @@ describe("extensions/shared/*-bridge.ts runtime multi-session isolation (#1337, 
     assert.equal((globalThis as Record<symbol, unknown>)[SESSION_BRIDGE_SYMBOL], undefined);
   });
 
+  it("supports multiple independent recovery coordinators on the same session", () => {
+    let firstActive = false;
+    let secondActive = true;
+    const unregFirst = registerRecoveryCoordinator(() => firstActive, "sess-multi");
+    const unregSecond = registerRecoveryCoordinator(() => secondActive, "sess-multi");
+
+    assert.equal(shouldDeferForMalformedRecovery([], "sess-multi"), true);
+
+    secondActive = false;
+    assert.equal(shouldDeferForMalformedRecovery([], "sess-multi"), false);
+
+    firstActive = true;
+    assert.equal(shouldDeferForMalformedRecovery([], "sess-multi"), true);
+
+    unregFirst();
+    assert.equal(shouldDeferForMalformedRecovery([], "sess-multi"), false);
+
+    secondActive = true;
+    assert.equal(shouldDeferForMalformedRecovery([], "sess-multi"), true);
+
+    unregSecond();
+    assert.equal(shouldDeferForMalformedRecovery([], "sess-multi"), false);
+  });
+
   it("isolates comsActive slot across concurrent sessions", () => {
     setComsActive(true, "sess-a");
     assert.equal(isComsActive("sess-a"), true);

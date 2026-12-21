@@ -38,6 +38,7 @@ import {
   decodeAnsiCEscapes,
   preprocessAnsiCQuotes,
   resolveEffectiveCwd,
+  type SelectCallOptions,
   tokenize,
   unquotedSegments,
 } from "./bash-policy.js";
@@ -80,7 +81,7 @@ export interface RestrictedFolderMatch {
 }
 
 export interface RestrictedFolderPromptUi {
-  select(title: string, options: string[]): Promise<string | undefined>;
+  select(title: string, options: string[], callOpts?: SelectCallOptions): Promise<string | undefined>;
   notify?(message: string, level: "info" | "warning" | "error"): Promise<void> | void;
 }
 

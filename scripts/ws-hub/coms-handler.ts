@@ -19,6 +19,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { createLogger } from "../../extensions/shared/logger.ts";
 import { getSetting, isRemoteMachinesEnabled } from "../../extensions/orchestrator/project-settings.ts";
+import { ALLOWLIST_SETTING_KEYS } from "../../extensions/orchestrator/settings-authority.ts";
 import {
   buildOrderedSpawnCandidates,
   computePeerPoolCapacity,
@@ -3121,8 +3122,39 @@ interface PendingConfirmRequest {
   requestId: string;
   parentSessionId: string;
   tokenId: string;
-  resolve: (result: { ok: boolean; value?: string | null; error?: string; afkNote?: string }) => void;
+  resolve: (result: {
+    ok: boolean;
+    value?: string | null;
+    persisted?: Record<string, unknown>;
+    error?: string;
+    afkNote?: string;
+  }) => void;
   timer: ReturnType<typeof setTimeout>;
+}
+
+function sanitizeConfirmPersisted(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const p = raw as Record<string, unknown>;
+  if (p.attempted !== true || typeof p.ok !== "boolean") return undefined;
+  const out: Record<string, unknown> = { attempted: true, ok: p.ok };
+  if (p.scope === "project" || p.scope === "global") out.scope = p.scope;
+  if (
+    p.reason === "corrupt" ||
+    p.reason === "write_failed" ||
+    p.reason === "trust_unknown" ||
+    p.reason === "project_untrusted" ||
+    p.reason === "forbidden"
+  ) {
+    out.reason = p.reason;
+  }
+  if (typeof p.error === "string" && p.error.length <= 512) out.error = p.error;
+  if (typeof p.savedCount === "number" && Number.isInteger(p.savedCount) && p.savedCount >= 0) {
+    out.savedCount = p.savedCount;
+  }
+  if (typeof p.failedCount === "number" && Number.isInteger(p.failedCount) && p.failedCount >= 0) {
+    out.failedCount = p.failedCount;
+  }
+  return out;
 }
 
 export function createConfirmHandler(opts: ConfirmHandlerOptions): ConfirmDomainHandler {
@@ -3348,6 +3380,66 @@ export function createConfirmHandler(opts: ConfirmHandlerOptions): ConfirmDomain
             return { ok: false, error: "invalid_request" };
           }
 
+          let forwardPersistAllowlist: Record<string, unknown> | undefined;
+          if (params.persistAllowlist !== undefined) {
+            const rawPa = params.persistAllowlist;
+            if (!rawPa || typeof rawPa !== "object" || Array.isArray(rawPa)) {
+              return { ok: false, error: "invalid_request" };
+            }
+            const paObj = rawPa as Record<string, unknown>;
+            if (typeof paObj.key !== "string" || !ALLOWLIST_SETTING_KEYS.has(paObj.key)) {
+              return { ok: false, error: "invalid_request" };
+            }
+            const rawOptMap = paObj.options;
+            if (!rawOptMap || typeof rawOptMap !== "object" || Array.isArray(rawOptMap)) {
+              return { ok: false, error: "invalid_request" };
+            }
+            const mapEntries = Object.entries(rawOptMap as Record<string, unknown>);
+            if (mapEntries.length === 0 || mapEntries.length > MAX_CONFIRM_OPTIONS_COUNT) {
+              return { ok: false, error: "invalid_request" };
+            }
+            const optionSet = new Set(selectOptions);
+            const cleanOptMap: Record<string, unknown> = {};
+            for (const [optLabel, rawTarget] of mapEntries) {
+              if (!optionSet.has(optLabel) || !rawTarget || typeof rawTarget !== "object" || Array.isArray(rawTarget)) {
+                return { ok: false, error: "invalid_request" };
+              }
+              const target = rawTarget as Record<string, unknown>;
+              if (target.scope !== "project" && target.scope !== "global") {
+                return { ok: false, error: "invalid_request" };
+              }
+              const hasEntry = target.entry !== undefined;
+              const hasEntries = target.entries !== undefined;
+              if (hasEntry === hasEntries) {
+                return { ok: false, error: "invalid_request" };
+              }
+              if (hasEntry) {
+                if (
+                  typeof target.entry !== "string" ||
+                  target.entry.trim().length === 0 ||
+                  target.entry.length > MAX_CONFIRM_TITLE_CHARS
+                ) {
+                  return { ok: false, error: "invalid_request" };
+                }
+                cleanOptMap[optLabel] = { scope: target.scope, entry: target.entry };
+              } else {
+                if (
+                  paObj.key !== "dangerous_command_allowlist" ||
+                  !Array.isArray(target.entries) ||
+                  target.entries.length === 0 ||
+                  target.entries.length > MAX_CONFIRM_OPTIONS_COUNT ||
+                  !target.entries.every(
+                    (item) => typeof item === "string" && item.trim().length > 0 && item.length <= MAX_CONFIRM_TITLE_CHARS,
+                  )
+                ) {
+                  return { ok: false, error: "invalid_request" };
+                }
+                cleanOptMap[optLabel] = { scope: target.scope, entries: [...target.entries] };
+              }
+            }
+            forwardPersistAllowlist = { key: paObj.key, options: cleanOptMap };
+          }
+
           if (rec.activeSelects >= 1) {
             return { ok: false, error: "busy" };
           }
@@ -3360,77 +3452,96 @@ export function createConfirmHandler(opts: ConfirmHandlerOptions): ConfirmDomain
               : DEFAULT_CONFIRM_SELECT_TIMEOUT_MS;
 
           try {
-            const result = await new Promise<{ ok: boolean; value?: string | null; error?: string; afkNote?: string }>(
-              (resolve) => {
-                let settled = false;
-                const finish = (res: { ok: boolean; value?: string | null; error?: string; afkNote?: string }) => {
-                  if (settled) return;
-                  settled = true;
-                  clearTimeout(timer);
-                  pendingRequests.delete(requestId);
-                  resolve(res);
-                };
+            const result = await new Promise<{
+              ok: boolean;
+              value?: string | null;
+              persisted?: Record<string, unknown>;
+              error?: string;
+              afkNote?: string;
+            }>((resolve) => {
+              let settled = false;
+              const finish = (res: {
+                ok: boolean;
+                value?: string | null;
+                persisted?: Record<string, unknown>;
+                error?: string;
+                afkNote?: string;
+              }) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                pendingRequests.delete(requestId);
+                resolve(res);
+              };
 
-                const timer = setTimeout(() => {
-                  finish({ ok: false, error: "timeout" });
-                }, timeoutMs);
-                if (typeof timer.unref === "function") timer.unref();
+              const timer = setTimeout(() => {
+                finish({ ok: false, error: "timeout" });
+              }, timeoutMs);
+              if (typeof timer.unref === "function") timer.unref();
 
-                pendingRequests.set(requestId, {
-                  requestId,
-                  parentSessionId: rec.parentSessionId,
-                  tokenId: rec.tokenId,
-                  resolve: finish,
-                  timer,
-                });
+              pendingRequests.set(requestId, {
+                requestId,
+                parentSessionId: rec.parentSessionId,
+                tokenId: rec.tokenId,
+                resolve: finish,
+                timer,
+              });
 
-                void hub
-                  .invokePeerRpc<{ ok?: boolean; value?: string | null; error?: string; afkNote?: string; deferred?: boolean }>(
-                    rec.parentSessionId,
-                    "confirm",
-                    "prompt",
-                    {
-                      requestId,
-                      tokenId: rec.tokenId,
-                      type: "select",
-                      agentName: rec.agentName,
-                      mode: rec.mode,
-                      cwd: rec.cwd,
-                      title: rawTitle,
-                      options: selectOptions,
-                      timeoutMs,
-                      expiresAt: now() + timeoutMs,
-                    },
+              void hub
+                .invokePeerRpc<{
+                  ok?: boolean;
+                  value?: string | null;
+                  persisted?: unknown;
+                  error?: string;
+                  afkNote?: string;
+                  deferred?: boolean;
+                }>(
+                  rec.parentSessionId,
+                  "confirm",
+                  "prompt",
+                  {
+                    requestId,
+                    tokenId: rec.tokenId,
+                    type: "select",
+                    agentName: rec.agentName,
+                    mode: rec.mode,
+                    cwd: rec.cwd,
+                    title: rawTitle,
+                    options: selectOptions,
+                    ...(forwardPersistAllowlist ? { persistAllowlist: forwardPersistAllowlist } : {}),
                     timeoutMs,
-                  )
-                  .then((parentRes) => {
-                    // Parent may either return the decision inline OR return `{ deferred: true }`
-                    // and submit `confirm.response` asynchronously.
-                    if (parentRes && parentRes.deferred === true) return;
-                    if (!parentRes || typeof parentRes !== "object" || typeof parentRes.ok !== "boolean") {
-                      finish({ ok: false, error: "malformed_response" });
-                      return;
-                    }
-                    if (!parentRes.ok) {
-                      finish({
-                        ok: false,
-                        error: typeof parentRes.error === "string" ? parentRes.error : "denied",
-                        ...(typeof parentRes.afkNote === "string" ? { afkNote: parentRes.afkNote } : {}),
-                      });
-                      return;
-                    }
-                    const val = parentRes.value ?? null;
-                    if (val !== null && (typeof val !== "string" || !selectOptions.includes(val))) {
-                      finish({ ok: false, error: "invalid_selection" });
-                      return;
-                    }
-                    finish({ ok: true, value: val });
-                  })
-                  .catch((err: any) => {
-                    finish({ ok: false, error: err?.code ?? "parent_error" });
-                  });
-              },
-            );
+                    expiresAt: now() + timeoutMs,
+                  },
+                  timeoutMs,
+                )
+                .then((parentRes) => {
+                  // Parent may either return the decision inline OR return `{ deferred: true }`
+                  // and submit `confirm.response` asynchronously.
+                  if (parentRes && parentRes.deferred === true) return;
+                  if (!parentRes || typeof parentRes !== "object" || typeof parentRes.ok !== "boolean") {
+                    finish({ ok: false, error: "malformed_response" });
+                    return;
+                  }
+                  if (!parentRes.ok) {
+                    finish({
+                      ok: false,
+                      error: typeof parentRes.error === "string" ? parentRes.error : "denied",
+                      ...(typeof parentRes.afkNote === "string" ? { afkNote: parentRes.afkNote } : {}),
+                    });
+                    return;
+                  }
+                  const val = parentRes.value ?? null;
+                  if (val !== null && (typeof val !== "string" || !selectOptions.includes(val))) {
+                    finish({ ok: false, error: "invalid_selection" });
+                    return;
+                  }
+                  const persisted = sanitizeConfirmPersisted(parentRes.persisted);
+                  finish({ ok: true, value: val, ...(persisted ? { persisted } : {}) });
+                })
+                .catch((err: any) => {
+                  finish({ ok: false, error: err?.code ?? "parent_error" });
+                });
+            });
             return result;
           } finally {
             rec.activeSelects = Math.max(0, rec.activeSelects - 1);
@@ -3452,9 +3563,11 @@ export function createConfirmHandler(opts: ConfirmHandlerOptions): ConfirmDomain
             throw makeRpcError("unauthorized", "Only the owning parent session can respond to a confirmation request");
           }
           const ok = params.ok === true;
+          const persisted = ok ? sanitizeConfirmPersisted(params.persisted) : undefined;
           pending.resolve({
             ok,
             ...(ok ? { value: typeof params.value === "string" ? params.value : null } : {}),
+            ...(persisted ? { persisted } : {}),
             ...(!ok ? { error: typeof params.error === "string" ? params.error : "denied" } : {}),
             ...(typeof params.afkNote === "string" ? { afkNote: params.afkNote } : {}),
           });
