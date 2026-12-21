@@ -665,13 +665,49 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     local?: { ok: boolean; version: string | null };
     machines: Record<string, RemoteMachineRexStatus>;
   } = { machines: {} };
-  let rexDiscoveryCache: {
+  const REX_DISCOVERY_CACHE_TTL_MS = 30_000;
+  type RexDiscoveryCacheEntry = {
     ok: boolean;
     hosts: any[];
     importableCount: number;
     usedFallback?: boolean;
     error?: string | null;
-  } | null = null;
+  };
+  let rexDiscoveryCache: RexDiscoveryCacheEntry | null = null;
+  let rexDiscoveryFetchedAt = 0;
+  let rexDiscoveryInFlight: Promise<RexDiscoveryCacheEntry | null> | null = null;
+
+  function refreshRexDiscoveryFromHub(): Promise<RexDiscoveryCacheEntry | null> {
+    if (!hubClient.isConnected()) return Promise.resolve(rexDiscoveryCache);
+    if (rexDiscoveryInFlight) return rexDiscoveryInFlight;
+    const task = hubClient
+      .rpc<{
+        ok?: boolean;
+        hosts?: any[];
+        importableCount?: number;
+        usedFallback?: boolean;
+        error?: string;
+      }>("machines", "discover_rex", {}, { timeoutMs: 4_000 })
+      .then((res) => {
+        if (res && typeof res === "object") {
+          rexDiscoveryCache = {
+            ok: Boolean(res.ok),
+            hosts: Array.isArray(res.hosts) ? res.hosts : [],
+            importableCount: typeof res.importableCount === "number" ? res.importableCount : 0,
+            ...(typeof res.usedFallback === "boolean" ? { usedFallback: res.usedFallback } : {}),
+            ...(typeof res.error === "string" ? { error: res.error } : {}),
+          };
+          rexDiscoveryFetchedAt = Date.now();
+        }
+        return rexDiscoveryCache;
+      })
+      .catch(() => rexDiscoveryCache)
+      .finally(() => {
+        if (rexDiscoveryInFlight === task) rexDiscoveryInFlight = null;
+      });
+    rexDiscoveryInFlight = task;
+    return task;
+  }
   const rexPeerLogsCache: Record<string, RexPeerLogsCacheEntry> = {};
   let rexRefreshInFlight = false;
 
@@ -822,6 +858,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
       .then((data: any) => {
         if (rpcMethod === "update" || rpcMethod === "add" || rpcMethod === "import_rex") {
           clearSettingsCache();
+          rexDiscoveryFetchedAt = 0;
         }
         let safeData = data;
         if (isRemoteBrowser && data && typeof data === "object" && !Array.isArray(data)) {
@@ -890,6 +927,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
             ...(typeof data.usedFallback === "boolean" ? { usedFallback: data.usedFallback } : {}),
             ...(typeof data.error === "string" ? { error: data.error } : {}),
           };
+          rexDiscoveryFetchedAt = Date.now();
         } else if (rpcMethod === "rex_status") {
           if (data?.local && typeof data.local.ok === "boolean") {
             rexStatusCache.local = { ok: data.local.ok, version: data.local.version ?? null };
@@ -1152,26 +1190,14 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     getRexDiscovery: () => rexDiscoveryCache,
     fetchRexDiscovery: async () => {
       if (!hubClient.isConnected()) return rexDiscoveryCache;
-      try {
-        const res = await hubClient.rpc<{
-          ok?: boolean;
-          hosts?: any[];
-          importableCount?: number;
-          usedFallback?: boolean;
-          error?: string;
-        }>("machines", "discover_rex", {}, { timeoutMs: 4_000 });
-        if (res && typeof res === "object") {
-          rexDiscoveryCache = {
-            ok: Boolean(res.ok),
-            hosts: Array.isArray(res.hosts) ? res.hosts : [],
-            importableCount: typeof res.importableCount === "number" ? res.importableCount : 0,
-            ...(typeof res.usedFallback === "boolean" ? { usedFallback: res.usedFallback } : {}),
-            ...(typeof res.error === "string" ? { error: res.error } : {}),
-          };
-          return rexDiscoveryCache;
+      const age = Date.now() - rexDiscoveryFetchedAt;
+      if (rexDiscoveryCache !== null) {
+        if (age >= REX_DISCOVERY_CACHE_TTL_MS) {
+          void refreshRexDiscoveryFromHub();
         }
-      } catch { /* fall back to cached discovery */ }
-      return rexDiscoveryCache;
+        return rexDiscoveryCache;
+      }
+      return await refreshRexDiscoveryFromHub();
     },
     getRexPeerLogs: () => (Object.keys(rexPeerLogsCache).length > 0 ? rexPeerLogsCache : null),
   };

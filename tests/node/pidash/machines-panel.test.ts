@@ -613,6 +613,7 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
     assert.equal(view.sent.length, 1);
     assert.equal(view.sent[0].type, "machines-action");
     assert.equal(view.sent[0].action, "import_rex");
+    assert.deepEqual(view.sent[0].params, { auto: true });
 
     await view.emit({
       type: "machines-action-result",

@@ -63,14 +63,18 @@ import { MIN_PI_VERSION } from "../shared/pi-version.js";
 import {
     DEFAULT_REX_IMPORT_MAX_PEERS,
     buildRemoteMachineImageStatusView,
+    clearDismissedRexHosts,
     computePeerPoolCapacity,
     findRemoteMachineForTeardown,
     hasEligiblePoolCapacity,
+    isDismissedRexHost,
     mintRemoteMachineToken,
     normalizePeerPlacementPreference,
     normalizeRemoteMachineEntry,
     normalizeRemoteMachinesList,
+    readDismissedRexHosts,
     readRemoteMachineImageStatuses,
+    recordDismissedRexHost,
     redactRemoteMachine,
     resolveHubProbeUrlForRemote,
     updateRemoteMachineImageStatus,
@@ -2779,6 +2783,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             getHubWsUrl,
             getPodmanTargetImage,
             importFromRex: async (opts) => {
+                const isAuto = opts?.auto === true;
                 const hub = getHub();
                 if (hub) {
                     try {
@@ -2793,12 +2798,13 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                             "import_rex",
                             {
                                 ...(opts?.aliases ? { aliases: opts.aliases } : {}),
+                                ...(isAuto ? { auto: true } : {}),
                                 _settingsAuth: mintSettingsRpcAuth(tuiProof, {
                                     action: "machines.import_rex",
                                     binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
                                 }),
                             },
-                            { timeoutMs: 25_000 },
+                            { timeoutMs: isAuto ? 4_000 : 25_000 },
                         );
                         if (res?.ok) {
                             return {
@@ -2813,15 +2819,27 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         return { ok: false, error: err instanceof Error ? err.message : String(err) };
                     }
                 }
-                const disc = await discoverRemoteRexHosts({ logger: log });
+                const disc = await discoverRemoteRexHosts({
+                    logger: log,
+                    ...(isAuto ? { timeoutMs: 4_000 } : {}),
+                });
                 if (!disc.ok) {
                     return { ok: false, error: disc.error };
                 }
                 clearSettingsCache();
                 const current = readConfiguredRemoteMachines(cwd);
+                const dismissed = readDismissedRexHosts();
                 const annotated = annotateDiscoveredRexHosts(disc.hosts, current);
                 const aliasFilter = opts?.aliases ? new Set(opts.aliases.map((a) => a.trim().toLowerCase())) : null;
                 const newlyAdded: RemoteMachineRecord[] = [];
+                const importedForClear: Array<{
+                    id?: string | null;
+                    hostId?: string | null;
+                    label?: string | null;
+                    alias?: string | null;
+                    host?: string | null;
+                    port?: number | null;
+                }> = [];
                 const skipped: Array<{ label: string; alias: string; matchedAlias: string | null; reason: string }> = [];
                 const nowIso = new Date().toISOString();
                 for (let i = 0; i < annotated.length; i++) {
@@ -2837,6 +2855,23 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                             matchedAlias: entry.matchedAlias,
                             reason: entry.reason ?? "already_configured",
                         });
+                        continue;
+                    }
+                    if (
+                        isAuto &&
+                        isDismissedRexHost(
+                            {
+                                id: entry.id,
+                                hostId: entry.hostId,
+                                label: entry.label,
+                                alias: entry.alias,
+                                host: entry.host,
+                                port: entry.port,
+                            },
+                            dismissed,
+                        )
+                    ) {
+                        skipped.push({ label: entry.label, alias: entry.alias, matchedAlias: null, reason: "dismissed" });
                         continue;
                     }
                     const batchCheck = annotateDiscoveredRexHosts([rawHost], newlyAdded)[0]!;
@@ -2862,6 +2897,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         createdAt: nowIso,
                         ...(entry.id ? { rexId: entry.id } : {}),
                         ...(entry.hostId ? { rexHostId: entry.hostId } : {}),
+                        rexLabel: entry.label,
                         rexImported: true,
                     });
                     if (!normalized.ok) {
@@ -2869,10 +2905,21 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         continue;
                     }
                     newlyAdded.push(normalized.value);
+                    importedForClear.push({
+                        id: entry.id,
+                        hostId: entry.hostId,
+                        label: entry.label,
+                        alias: entry.alias,
+                        host: entry.host,
+                        port: entry.port,
+                    });
                 }
                 if (newlyAdded.length > 0) {
                     const saved = mutateSetting(tuiProof, cwd, "global", "remote_machines", [...current, ...newlyAdded]);
                     if (!saved.ok) return { ok: false, error: saved.error };
+                    if (!isAuto) {
+                        clearDismissedRexHosts(importedForClear, undefined, log);
+                    }
                 }
                 return {
                     ok: true,
@@ -2925,11 +2972,6 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         return { ok: false, error: err instanceof Error ? err.message : String(err) };
                     }
                 }
-                clearSettingsCache();
-                const current = readConfiguredRemoteMachines(cwd);
-                if (current.some((m) => m.alias === input.alias)) {
-                    return { ok: false, error: `Remote machine "${input.alias}" already exists` };
-                }
                 const { plaintextToken, tokenHash } = mintRemoteMachineToken();
                 const normalized = normalizeRemoteMachineEntry({
                     ...input,
@@ -2939,6 +2981,15 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 });
                 if (!normalized.ok) return { ok: false, error: normalized.error };
                 const rexDisc = await discoverRemoteRexHosts({ logger: log });
+                const isStatelessUnsupported =
+                    !rexDisc.ok &&
+                    /\bnot_supported\b|without a state directory/i.test(`${rexDisc.stderr} ${rexDisc.error}`);
+                if (!rexDisc.ok && !rexDisc.isolated && !isStatelessUnsupported) {
+                    return {
+                        ok: false,
+                        error: `Cannot verify whether "${normalized.value.alias}" already exists in Rex because Rex host discovery failed: ${rexDisc.error}. Ensure local rex server is reachable and retry.`,
+                    };
+                }
                 if (rexDisc.ok && rexDisc.hosts.length > 0) {
                     const rexMatch = findMatchingRexRemoteHost(normalized.value, rexDisc.hosts);
                     if (rexMatch) {
@@ -2953,6 +3004,11 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                             error: `Remote machine already exists in Rex (${matchDesc} — Rex host "${rexHost.label}" at ${rexEndpoint}). Use or enable the existing imported Rex machine in Remote Machines (/coms-machines or PiDash Machines) instead of adding a duplicate.`,
                         };
                     }
+                }
+                clearSettingsCache();
+                const current = readConfiguredRemoteMachines(cwd);
+                if (current.some((m) => m.alias === normalized.value.alias)) {
+                    return { ok: false, error: `Remote machine "${normalized.value.alias}" already exists` };
                 }
                 const saved = mutateSetting(tuiProof, cwd, "global", "remote_machines", [...current, normalized.value]);
                 if (!saved.ok) return { ok: false, error: saved.error };

@@ -444,6 +444,85 @@ describe("Rex remote-only host discovery (#2007)", () => {
     assert.equal(target, "Studio");
   });
 
+  it("uses persisted rexLabel for cleaned-up labels and falls back to sshTarget when edited or unverified", async () => {
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args[0] === "api" && args[1] === "call" && args[2] === "hosts.list") {
+        return {
+          exitCode: 0,
+          stderr: "",
+          stdout: JSON.stringify({
+            hash: "h3",
+            hosts: [{ id: "host:hs1", label: "Home Server", endpoints: ["ssh://alice@10.0.0.50:22"] }],
+          }),
+        };
+      }
+      return { exitCode: 1, stdout: "", stderr: "" };
+    };
+    clearRexHostsCache({ runRex });
+
+    const matched = await resolveRexServerTarget(
+      { alias: "home-server", rexLabel: "Home Server", host: "10.0.0.50", port: 22, user: "alice" },
+      { runRex, refresh: true },
+    );
+    assert.equal(matched, "Home Server");
+
+    // After editing host in machines.update, must NOT route to stale Rex label; falls back to sshTarget
+    const edited = await resolveRexServerTarget(
+      { alias: "home-server", rexLabel: "Home Server", host: "10.0.0.99", port: 22, user: "alice" },
+      { runRex, refresh: true },
+    );
+    assert.equal(edited, "ssh://alice@10.0.0.99");
+  });
+
+  it("fails closed when candidate entries carry host_id and server.status fails so local host cannot enter remote pool", async () => {
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args[0] === "hosts" && args[1] === "list") {
+        return {
+          exitCode: 0,
+          stderr: "",
+          stdout: JSON.stringify([
+            { id: "host:self", label: "this-box", endpoints: ["192.168.1.50"], host_id: "local-uuid-1" },
+          ]),
+        };
+      }
+      if (args[2] === "server.status") {
+        return { exitCode: 1, stdout: "", stderr: "server unavailable" };
+      }
+      return { exitCode: 1, stdout: "", stderr: "" };
+    };
+
+    const res = await discoverRemoteRexHosts({ runRex });
+    assert.equal(res.ok, false);
+    if (res.ok) return;
+    assert.match(res.error, /server\.status/i);
+  });
+
+  it("marks orphaned pi-config-managed Rex hosts non-importable and skips them in findMatchingRexRemoteHost", () => {
+    const orphan = {
+      label: "orphan-box",
+      alias: "orphan-box",
+      id: "host:o1",
+      hostId: null,
+      host: "10.0.0.77",
+      port: 22,
+      user: "ops",
+      hasExplicitUser: true,
+      endpoints: ["ssh://ops@10.0.0.77"],
+      source: null,
+      managedBy: "pi-config",
+      addedFrom: "pi-config",
+      from: "home",
+      piConfigManaged: true,
+    };
+    const annotated = annotateDiscoveredRexHosts([orphan], []);
+    assert.equal(annotated[0]!.importable, false);
+    assert.equal(annotated[0]!.reason, "pi_config_managed");
+    assert.equal(
+      findMatchingRexRemoteHost({ alias: "orphan-box", host: "10.0.0.77", port: 22, user: "ops" }, [orphan]),
+      null,
+    );
+  });
+
   it("preserves user-owned Rex hosts in removeRexHostEntry via isPiConfigManagedRexHost guard", async () => {
     assert.equal(isPiConfigManagedRexHost({ managed_by: "pi-config" }), true);
     assert.equal(isPiConfigManagedRexHost({ managed_by: "pi-config", source: "init.lua:4" }), false);
@@ -506,6 +585,8 @@ describe("pi-ws-server machines.discover_rex, machines.import_rex, and machines.
     };
 
     let stored: RemoteMachineRecord[] = [makeConfiguredMachine({ alias: "existing-box", host: "10.0.0.10", port: 22, user: "alice" })];
+    const tmpDismissed = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rex-dismissed-")), "dismissed.json");
+    tmpDirs.push(path.dirname(tmpDismissed));
     const handler = createMachinesHandler({
       isEnabled: () => true,
       loadMachines: () => stored,
@@ -516,6 +597,7 @@ describe("pi-ws-server machines.discover_rex, machines.import_rex, and machines.
       settingsAuthSecret: SECRET,
       rexDeps: { runRex },
       rexHostRegistrySync: true,
+      rexDismissedPath: tmpDismissed,
     });
 
     const { ctx, broadcasts } = makeRpcCtx();
@@ -587,6 +669,8 @@ describe("pi-ws-server machines.discover_rex, machines.import_rex, and machines.
     let stored: RemoteMachineRecord[] = [
       makeConfiguredMachine({ alias: "studio", rexImported: true, rexId: "host:studio-1", enabled: false }),
     ];
+    const tmpDismissed = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rex-dismissed-rm-")), "dismissed.json");
+    tmpDirs.push(path.dirname(tmpDismissed));
     const handler = createMachinesHandler({
       isEnabled: () => true,
       loadMachines: () => stored,
@@ -597,6 +681,7 @@ describe("pi-ws-server machines.discover_rex, machines.import_rex, and machines.
       settingsAuthSecret: SECRET,
       rexDeps: { runRex },
       rexHostRegistrySync: true,
+      rexDismissedPath: tmpDismissed,
     });
 
     const { ctx } = makeRpcCtx();
@@ -610,6 +695,162 @@ describe("pi-ws-server machines.discover_rex, machines.import_rex, and machines.
     assert.equal(remRes.ok, true);
     assert.equal(stored.length, 0);
     assert.equal(rexCalls.some((c) => c.includes("hosts.remove")), false);
+  });
+
+  it("remembers removed rexImported machines during auto import and allows manual re-import", async () => {
+    const tmpDismissed = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rex-dismissed-cycle-")), "dismissed.json");
+    tmpDirs.push(path.dirname(tmpDismissed));
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args[0] === "hosts" && args[1] === "list") {
+        return {
+          exitCode: 0,
+          stderr: "",
+          stdout: JSON.stringify([
+            { id: "host:studio-9", label: "Studio", endpoints: ["ssh://alice@10.0.0.55:22"] },
+          ]),
+        };
+      }
+      return { exitCode: 1, stdout: "", stderr: "" };
+    };
+    let stored: RemoteMachineRecord[] = [];
+    const handler = createMachinesHandler({
+      isEnabled: () => true,
+      loadMachines: () => stored,
+      saveMachines: (next) => {
+        stored = next;
+        return { ok: true };
+      },
+      settingsAuthSecret: SECRET,
+      rexDeps: { runRex },
+      rexHostRegistrySync: true,
+      rexDismissedPath: tmpDismissed,
+    });
+
+    const { ctx } = makeRpcCtx();
+    const first = (await handler.onRpc!(ctx, {
+      type: "rpc.request",
+      msgId: "imp-1",
+      domain: "machines",
+      method: "machines.import_rex",
+      params: { auto: true, _settingsAuth: makeTuiAuth("machines.import_rex") },
+    })) as any;
+    assert.equal(first.imported.length, 1);
+    assert.equal(stored[0]!.rexLabel, "Studio");
+
+    await handler.onRpc!(ctx, {
+      type: "rpc.request",
+      msgId: "rm-1",
+      domain: "machines",
+      method: "machines.remove",
+      params: { alias: "studio", _settingsAuth: makeTuiAuth("machines.remove") },
+    });
+    assert.equal(stored.length, 0);
+
+    // Subsequent auto-import skips the dismissed Rex host
+    const autoAgain = (await handler.onRpc!(ctx, {
+      type: "rpc.request",
+      msgId: "imp-auto-2",
+      domain: "machines",
+      method: "machines.import_rex",
+      params: { auto: true, _settingsAuth: makeTuiAuth("machines.import_rex") },
+    })) as any;
+    assert.equal(autoAgain.imported.length, 0);
+    assert.equal(autoAgain.skipped[0]?.reason, "dismissed");
+
+    // Explicit manual import clears dismissal and re-imports it
+    const manual = (await handler.onRpc!(ctx, {
+      type: "rpc.request",
+      msgId: "imp-manual",
+      domain: "machines",
+      method: "machines.import_rex",
+      params: { _settingsAuth: makeTuiAuth("machines.import_rex") },
+    })) as any;
+    assert.equal(manual.imported.length, 1);
+    assert.equal(stored.length, 1);
+  });
+
+  it("fails closed on machines.add when Rex discovery fails during an outage and preserves concurrent edits", async () => {
+    let stored: RemoteMachineRecord[] = [];
+    const failHandler = createMachinesHandler({
+      isEnabled: () => true,
+      loadMachines: () => stored,
+      saveMachines: (next) => {
+        stored = next;
+        return { ok: true };
+      },
+      settingsAuthSecret: SECRET,
+      discoverRexHostsFn: async () => ({
+        ok: false,
+        hosts: [],
+        command: "rex hosts list --json",
+        exitCode: 1,
+        stderr: "connection refused",
+        error: "Rex server unreachable",
+      }),
+    });
+    const { ctx } = makeRpcCtx();
+    await assert.rejects(
+      async () =>
+        await failHandler.onRpc!(ctx, {
+          type: "rpc.request",
+          msgId: "add-outage",
+          domain: "machines",
+          method: "machines.add",
+          params: {
+            alias: "new-box",
+            host: "10.0.0.70",
+            port: 22,
+            user: "ops",
+            backend: "podman",
+            _settingsAuth: makeTuiAuth("machines.add"),
+          },
+        }),
+      (err: any) => err.code === "rex_unavailable" && /Rex host discovery failed/i.test(err.message),
+    );
+    assert.equal(stored.length, 0);
+
+    // Verify concurrent machine added during Rex discovery is preserved (no read-await-write overwrite)
+    const raceHandler = createMachinesHandler({
+      isEnabled: () => true,
+      loadMachines: () => stored,
+      saveMachines: (next) => {
+        stored = next;
+        return { ok: true };
+      },
+      provisionMachineFn: async () => ({
+        ok: true,
+        remoteSettingsPath: "~/.pi/pi-config-settings.json",
+        hubWsUrl: "ws://10.0.0.1:19192",
+      }),
+      loadHubToken: () => "pihub_tok",
+      ensureHubToken: () => "pihub_tok",
+      getHubBind: () => "10.0.0.1",
+      settingsAuthSecret: SECRET,
+      rexHostRegistrySync: false,
+      discoverRexHostsFn: async () => {
+        stored = [...stored, makeConfiguredMachine({ alias: "concurrent-peer", host: "10.0.0.71" })];
+        return { ok: true, hosts: [], command: "rex hosts list --json", usedFallback: false, localHostId: null };
+      },
+    });
+    const raceRes = (await raceHandler.onRpc!(ctx, {
+      type: "rpc.request",
+      msgId: "add-race",
+      domain: "machines",
+      method: "machines.add",
+      params: {
+        alias: "new-box",
+        host: "10.0.0.70",
+        port: 22,
+        user: "ops",
+        backend: "podman",
+        _settingsAuth: makeTuiAuth("machines.add"),
+      },
+    })) as any;
+    assert.equal(raceRes.ok, true);
+    assert.deepEqual(
+      stored.map((m) => m.alias).sort(),
+      ["concurrent-peer", "new-box"],
+    );
   });
 
   it("allows authorized PiDash browser relay callers to run machines.import_rex", async () => {
@@ -1002,6 +1243,47 @@ describe("TUI /coms-machines auto-import, manual R, and duplicate-on-add notice 
     assert.match(notices[1]?.message ?? "", /already exists in Rex/);
     assert.match(notices[1]?.message ?? "", /Studio/);
     assert.match(notices[1]?.message ?? "", /alice@studio\.tail1234\.ts\.net:2222/);
+  });
+
+  it("opens overlay promptly when auto-import exceeds autoImportTimeoutMs", async () => {
+    let opened = false;
+    const fakeCtx: any = {
+      hasUI: true,
+      ui: {
+        notify: () => {},
+        input: async () => undefined,
+        confirm: async () => false,
+        custom: async () => null,
+      },
+    };
+    const started = Date.now();
+    await openComsMachinesOverlay(fakeCtx, {
+      listMachines: () => [],
+      addMachine: async () => ({ ok: false, error: "" }),
+      probeMachine: async () => ({
+        ok: true,
+        alias: "a",
+        backend: "podman",
+        rexOk: true,
+        backendOk: true,
+        reverseHubOk: true,
+        hubProbeUrl: "",
+        versions: {},
+        errors: [],
+        latencyMs: 0,
+      }),
+      setMachineEnabled: async () => ({ ok: false, error: "" }),
+      rotateMachineToken: async () => ({ ok: false, error: "" }),
+      removeMachine: async () => ({ ok: false, error: "" }),
+      autoImportTimeoutMs: 40,
+      importFromRex: () => new Promise(() => {}),
+      openOverlay: (async () => {
+        opened = true;
+        return null;
+      }) as any,
+    });
+    assert.equal(opened, true);
+    assert.ok(Date.now() - started < 1000, "overlay should not stall waiting for slow auto-import");
   });
 });
 

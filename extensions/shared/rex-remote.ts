@@ -1595,22 +1595,34 @@ export async function discoverRemoteRexHosts(
     usedFallback = true;
   }
 
-  // Best-effort local host_id lookup when needed to exclude this_machine entries.
+  // Fail-closed local host_id lookup when candidate entries carry host_id so this_machine cannot enter the remote pool.
   const hasAnyHostId = rawEntries.some((e) => typeof e.host_id === "string" && e.host_id.trim().length > 0);
   if (deps.localHostId === undefined && localHostId === null && hasAnyHostId) {
-    try {
-      const statusRes = await runRex(bin, ["api", "call", "server.status"], {
-        timeoutMs: Math.min(deps.timeoutMs ?? 8_000, 4_000),
-        env,
+    const statusArgs = ["api", "call", "server.status"] as const;
+    const statusCommand = formatRexCommand(bin, statusArgs);
+    const statusRes = await runRex(bin, statusArgs, {
+      timeoutMs: Math.min(deps.timeoutMs ?? 8_000, 4_000),
+      env,
+    });
+    const statusObj =
+      statusRes.exitCode === 0 && !statusRes.notFound ? parseFirstJsonObject(statusRes.stdout) : null;
+    if (!statusObj) {
+      const stderr = statusRes.stderr.trim() || "Invalid JSON from rex api call server.status";
+      log.warn?.("rex_discover_hosts_local_status_failed", {
+        exitCode: statusRes.exitCode,
+        stderr: stderr.slice(0, 200),
       });
-      if (statusRes.exitCode === 0 && !statusRes.notFound) {
-        const statusObj = parseFirstJsonObject(statusRes.stdout);
-        const hid = typeof statusObj?.host_id === "string" ? statusObj.host_id.trim() : "";
-        if (hid) localHostId = hid;
-      }
-    } catch {
-      /* best-effort only */
+      return {
+        ok: false,
+        hosts: [],
+        command: statusCommand,
+        exitCode: statusRes.exitCode || 1,
+        stderr,
+        error: `Could not determine local Rex server host_id via ${statusCommand} to safely exclude this machine from remote discovery (${stderr}).`,
+      };
     }
+    const hid = typeof statusObj.host_id === "string" ? statusObj.host_id.trim() : "";
+    if (hid) localHostId = hid;
   }
 
   const localHostIdLower = localHostId ? localHostId.toLowerCase() : null;
@@ -1748,6 +1760,7 @@ export function annotateDiscoveredRexHosts(
   return discovered.map((d) => {
     const match = findConfiguredMatchForDiscoveredRexHost(d, configured);
     const alreadyConfigured = match !== null;
+    const blockedManaged = !alreadyConfigured && d.piConfigManaged;
     return {
       label: d.label,
       alias: d.alias,
@@ -1763,17 +1776,19 @@ export function annotateDiscoveredRexHosts(
       from: d.from,
       alreadyConfigured,
       matchedAlias: match?.machine.alias ?? null,
-      importable: !alreadyConfigured,
+      importable: !alreadyConfigured && !blockedManaged,
       reason: alreadyConfigured
         ? `Already configured as "${match.machine.alias}" (${match.matchedBy})`
-        : null,
+        : blockedManaged
+          ? "pi_config_managed"
+          : null,
     };
   });
 }
 
 /**
  * Find whether a candidate machine being added via `machines.add` already exists in Rex
- * (matching by case-insensitive `label`/`alias` OR normalized `(host, port, user)` endpoint).
+ * (matching user-owned remote Rex hosts by case-insensitive `label`/`alias` OR normalized `(host, port, user)` endpoint).
  */
 export function findMatchingRexRemoteHost(
   candidate: Pick<RemoteMachineRecord, "alias" | "host" | "port" | "user">,
@@ -1785,6 +1800,7 @@ export function findMatchingRexRemoteHost(
   const candUser = candidate.user.trim().toLowerCase();
 
   for (const d of discovered) {
+    if (d.piConfigManaged) continue;
     if (d.label.toLowerCase() === candAlias || d.alias.toLowerCase() === candAlias) {
       return { host: d, matchedBy: "label" };
     }
@@ -2052,13 +2068,19 @@ export async function removeRexHostEntry(alias: string, deps: RexDeps = {}): Pro
  * - Falls back cleanly to `formatRexSshTarget(machine)` otherwise.
  */
 export async function resolveRexServerTarget(
-  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile"> & { alias?: string },
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile"> & {
+    alias?: string;
+    rexLabel?: string;
+  },
   deps: RexDeps & { refresh?: boolean } = {},
 ): Promise<string> {
   const sshTarget = formatRexSshTarget(machine);
   const rawIdentity = typeof machine.identityFile === "string" ? machine.identityFile.trim() : "";
-  const alias = typeof machine.alias === "string" ? machine.alias.trim() : "";
-  if (rawIdentity || !alias) {
+  const lookupLabel =
+    (typeof machine.rexLabel === "string" && machine.rexLabel.trim()) ||
+    (typeof machine.alias === "string" && machine.alias.trim()) ||
+    "";
+  if (rawIdentity || !lookupLabel) {
     return sshTarget;
   }
 
@@ -2079,7 +2101,7 @@ export async function resolveRexServerTarget(
   const machineUserLower = machine.user.trim().toLowerCase();
   const machinePort = Number.isInteger(machine.port) && machine.port > 0 ? machine.port : DEFAULT_SSH_PORT;
   const matched = hosts.find((h) => {
-    if (h.label.toLowerCase() !== alias.toLowerCase()) return false;
+    if (h.label.toLowerCase() !== lookupLabel.toLowerCase()) return false;
     if (h.endpoints.includes(sshTarget)) return true;
     return h.endpoints.some((ep) => {
       const parsed = parseRemoteRexEndpoint(ep, machine.user);
@@ -2101,6 +2123,7 @@ export async function resolveRexServerTarget(
 async function resolveTargetForRexOp(
   machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile"> & {
     alias?: string;
+    rexLabel?: string;
     rexImported?: boolean;
   },
   deps: RexDeps = {},
@@ -2108,18 +2131,15 @@ async function resolveTargetForRexOp(
   const sshTarget = formatRexSshTarget(machine);
   const rawIdentity = typeof machine.identityFile === "string" ? machine.identityFile.trim() : "";
   const alias = typeof machine.alias === "string" ? machine.alias.trim() : "";
-  if (rawIdentity || !alias || deps.useHostRegistry === false) {
+  const lookupLabel = (typeof machine.rexLabel === "string" && machine.rexLabel.trim()) || alias;
+  if (rawIdentity || !lookupLabel || deps.useHostRegistry === false) {
     return sshTarget;
   }
   const runRex = deps.runRex ?? defaultRunRex;
-  if (deps.useHostRegistry === true) {
+  if (deps.useHostRegistry === true || machine.rexImported === true) {
     return await resolveRexServerTarget(machine, deps);
   }
-  if (machine.rexImported === true) {
-    const resolved = await resolveRexServerTarget(machine, deps);
-    return resolved !== sshTarget ? resolved : alias;
-  }
-  const synced = syncedRexHostLabelByRunner.get(runRex)?.get(alias.toLowerCase());
+  const synced = syncedRexHostLabelByRunner.get(runRex)?.get(lookupLabel.toLowerCase());
   if (synced && synced.endpoint === sshTarget) {
     return synced.label;
   }

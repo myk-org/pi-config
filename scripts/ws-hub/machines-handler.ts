@@ -42,13 +42,17 @@ import {
   DEFAULT_SSH_PORT,
   MAX_REMOTE_MAX_PEERS,
   buildRemoteMachineImageStatusView,
+  clearDismissedRexHosts,
   computePeerPoolCapacity,
   formatUnsupportedRemoteBackendError,
+  isDismissedRexHost,
   mintRemoteMachineToken,
   normalizePeerPlacementPreference,
   normalizeRemoteMachineEntry,
   normalizeRemoteMachinesList,
+  readDismissedRexHosts,
   readRemoteMachineImageStatuses,
+  recordDismissedRexHost,
   redactRemoteMachine,
   resolveHubProbeUrlForRemote,
   updateRemoteMachineImageStatus,
@@ -134,6 +138,8 @@ export interface MachinesHandlerOptions {
   resolveTargetImage?: () => TargetPeerImage | null;
   /** Optional custom path for persisted remote machine image sync/probe status (tests). */
   imageStatusPath?: string;
+  /** Optional custom path for persisted dismissed Rex hosts list (tests). */
+  rexDismissedPath?: string;
   /** Optional override for Rex hub config provisioning (tests). */
   provisionMachineFn?: (
     machine: RemoteMachineRecord,
@@ -1599,6 +1605,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
             }
             importMaxPeers = p.maxPeers;
           }
+          const isAutoImport = p.auto === true;
           const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
           const disc = await discoverRexHostsBestEffort();
           if (!disc.ok) {
@@ -1613,8 +1620,17 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
             };
           }
           const current = loadMachines();
+          const dismissed = readDismissedRexHosts(opts.rexDismissedPath);
           const annotated = annotateDiscoveredRexHosts(disc.hosts, current);
           const newlyAdded: RemoteMachineRecord[] = [];
+          const importedCandidatesForClear: Array<{
+            id?: string | null;
+            hostId?: string | null;
+            label?: string | null;
+            alias?: string | null;
+            host?: string | null;
+            port?: number | null;
+          }> = [];
           const skipped: Array<{
             label: string;
             alias: string;
@@ -1642,6 +1658,28 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
               });
               continue;
             }
+            if (
+              isAutoImport &&
+              isDismissedRexHost(
+                {
+                  id: entry.id,
+                  hostId: entry.hostId,
+                  label: entry.label,
+                  alias: entry.alias,
+                  host: entry.host,
+                  port: entry.port,
+                },
+                dismissed,
+              )
+            ) {
+              skipped.push({
+                label: entry.label,
+                alias: entry.alias,
+                matchedAlias: null,
+                reason: "dismissed",
+              });
+              continue;
+            }
             // Also dedup against entries already queued within this same import batch.
             const batchCheck = annotateDiscoveredRexHosts([rawHost], newlyAdded)[0]!;
             if (!batchCheck.importable) {
@@ -1666,6 +1704,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
               createdAt: nowIso,
               ...(entry.id ? { rexId: entry.id } : {}),
               ...(entry.hostId ? { rexHostId: entry.hostId } : {}),
+              rexLabel: entry.label,
               rexImported: true,
             });
             if (!normalized.ok) {
@@ -1678,12 +1717,23 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
               continue;
             }
             newlyAdded.push(normalized.value);
+            importedCandidatesForClear.push({
+              id: entry.id,
+              hostId: entry.hostId,
+              label: entry.label,
+              alias: entry.alias,
+              host: entry.host,
+              port: entry.port,
+            });
           }
 
           if (newlyAdded.length > 0) {
             const saved = saveMachines([...current, ...newlyAdded], authProof);
             if (!saved.ok) {
               throw makeRpcError("persist_failed", saved.error);
+            }
+            if (!isAutoImport) {
+              clearDismissedRexHosts(importedCandidatesForClear, opts.rexDismissedPath, log);
             }
             const poolCapacity = buildPoolCapacityPayload(isEnabledFn());
             ctx.broadcastEvent({
@@ -1741,32 +1791,48 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           if (!normalized.ok) {
             throw makeRpcError("invalid_request", normalized.error);
           }
+          // Duplicate-on-add guard: run Rex discovery BEFORE reading current machines to avoid read-await-write races,
+          // and fail closed if Rex host discovery fails (except intentional null/isolated test bypass).
+          const rexDiscovery = await discoverRexHostsForAddGuard();
+          if (rexDiscovery !== null) {
+            const isStatelessUnsupported =
+              !rexDiscovery.ok &&
+              /\bnot_supported\b|without a state directory/i.test(`${rexDiscovery.stderr} ${rexDiscovery.error}`);
+            if (!rexDiscovery.ok && !rexDiscovery.isolated && !isStatelessUnsupported) {
+              log.warn("remote_machine_add_blocked_rex_discovery_failed", {
+                requestedAlias: normalized.value.alias,
+                error: rexDiscovery.error,
+              });
+              throw makeRpcError(
+                "rex_unavailable",
+                `Cannot verify whether "${normalized.value.alias}" already exists in Rex because Rex host discovery failed: ${rexDiscovery.error}. Ensure local rex server is reachable and retry.`,
+              );
+            }
+            if (rexDiscovery.ok && rexDiscovery.hosts.length > 0) {
+              const rexMatch = findMatchingRexRemoteHost(normalized.value, rexDiscovery.hosts);
+              if (rexMatch) {
+                const rexHost = rexMatch.host;
+                const rexEndpoint = `${rexHost.user}@${rexHost.host}:${rexHost.port}`;
+                const matchDesc =
+                  rexMatch.matchedBy === "label"
+                    ? `label "${rexHost.label}"`
+                    : `endpoint "${rexEndpoint}"`;
+                log.warn("remote_machine_add_blocked_existing_rex_host", {
+                  requestedAlias: normalized.value.alias,
+                  rexLabel: rexHost.label,
+                  rexEndpoint,
+                  matchedBy: rexMatch.matchedBy,
+                });
+                throw makeRpcError(
+                  "conflict",
+                  `Remote machine already exists in Rex (${matchDesc} — Rex host "${rexHost.label}" at ${rexEndpoint}). Use or enable the existing imported Rex machine in Remote Machines (/coms-machines or PiDash Machines) instead of adding a duplicate.`,
+                );
+              }
+            }
+          }
           const current = loadMachines();
           if (current.some((m) => m.alias === normalized.value.alias)) {
             throw makeRpcError("conflict", `Remote machine "${normalized.value.alias}" already exists`);
-          }
-          // Duplicate-on-add guard: reject adding a machine that already exists as a remote host in Rex.
-          const rexDiscovery = await discoverRexHostsForAddGuard();
-          if (rexDiscovery?.ok && rexDiscovery.hosts.length > 0) {
-            const rexMatch = findMatchingRexRemoteHost(normalized.value, rexDiscovery.hosts);
-            if (rexMatch) {
-              const rexHost = rexMatch.host;
-              const rexEndpoint = `${rexHost.user}@${rexHost.host}:${rexHost.port}`;
-              const matchDesc =
-                rexMatch.matchedBy === "label"
-                  ? `label "${rexHost.label}"`
-                  : `endpoint "${rexEndpoint}"`;
-              log.warn("remote_machine_add_blocked_existing_rex_host", {
-                requestedAlias: normalized.value.alias,
-                rexLabel: rexHost.label,
-                rexEndpoint,
-                matchedBy: rexMatch.matchedBy,
-              });
-              throw makeRpcError(
-                "conflict",
-                `Remote machine already exists in Rex (${matchDesc} — Rex host "${rexHost.label}" at ${rexEndpoint}). Use or enable the existing imported Rex machine in Remote Machines (/coms-machines or PiDash Machines) instead of adding a duplicate.`,
-              );
-            }
           }
           const saved = saveMachines([...current, normalized.value], authProof);
           if (!saved.ok) {
@@ -1838,6 +1904,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
             createdAt: existing.createdAt,
             ...(existing.rexId ? { rexId: existing.rexId } : {}),
             ...(existing.rexHostId ? { rexHostId: existing.rexHostId } : {}),
+            ...(existing.rexLabel ? { rexLabel: existing.rexLabel } : {}),
             ...(existing.rexImported ? { rexImported: true } : {}),
           });
           if (!normalized.ok) {
@@ -2048,6 +2115,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
             throw makeRpcError("persist_failed", saved.error);
           }
           if (targetMachine?.rexImported === true) {
+            recordDismissedRexHost(targetMachine, opts.rexDismissedPath, log);
             log.debug("remote_machine_rex_host_remove_skipped_imported", { alias: aliasCheck.value });
           } else {
             await removeRexHostBestEffort(aliasCheck.value);

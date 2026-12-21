@@ -143,6 +143,8 @@ export interface ComsMachinesOverlayDeps {
   listMachines: () => RemoteMachineView[] | Promise<RemoteMachineView[]>;
   getPoolCapacity?: () => PeerPoolCapacityBreakdown | null | Promise<PeerPoolCapacityBreakdown | null>;
   importFromRex?: (opts?: { aliases?: string[]; auto?: boolean }) => Promise<ImportRexOutcome>;
+  /** Bounded timeout (ms) for auto-importing Rex hosts on overlay open (default 3_000). */
+  autoImportTimeoutMs?: number;
   addMachine: (input: AddRemoteMachineInput) => Promise<AddMachineOutcome>;
   updateMachine?: (input: UpdateRemoteMachineInput) => Promise<UpdateMachineOutcome>;
   syncMachine?: (alias: string) => Promise<SyncMachineOutcome>;
@@ -596,15 +598,27 @@ export async function openComsMachinesOverlay(
   let pendingNotice: OverlayNotice | undefined;
 
   if (deps.importFromRex) {
+    const autoTimeoutMs =
+      typeof deps.autoImportTimeoutMs === "number" && deps.autoImportTimeoutMs > 0
+        ? deps.autoImportTimeoutMs
+        : 3_000;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     try {
-      const autoRes = await deps.importFromRex({ auto: true });
-      if (autoRes.ok && autoRes.imported.length > 0) {
+      const autoRes = await Promise.race([
+        deps.importFromRex({ auto: true }),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), autoTimeoutMs);
+        }),
+      ]);
+      if (autoRes && autoRes.ok && autoRes.imported.length > 0) {
         const count = autoRes.imported.length;
         reselectId = autoRes.imported[0]?.alias;
         pendingNotice = {
           message: `Imported ${count} remote Rex machine${count === 1 ? "" : "s"} (disabled) — press 'e' to enable`,
           level: "info",
         };
+      } else if (autoRes === null) {
+        log.debug("coms_machines_auto_import_rex_timed_out", { timeoutMs: autoTimeoutMs });
       } else if (!autoRes.ok) {
         log.debug("coms_machines_auto_import_rex_skipped", { error: autoRes.error });
       }
@@ -612,6 +626,8 @@ export async function openComsMachinesOverlay(
       log.debug("coms_machines_auto_import_rex_error", {
         error: err instanceof Error ? err.message : String(err),
       });
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 

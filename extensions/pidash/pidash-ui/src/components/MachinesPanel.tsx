@@ -395,11 +395,14 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
   }, [callMachineAction, sendRaw]);
 
   const importFromRex = useCallback(
-    async (optsArg: { aliases?: string[]; silentIfNone?: boolean } = {}) => {
+    async (optsArg: { aliases?: string[]; silentIfNone?: boolean; auto?: boolean } = {}) => {
       if (!sendRaw) return;
       setRexImporting(true);
       try {
-        const params: Record<string, unknown> = optsArg.aliases ? { aliases: optsArg.aliases } : {};
+        const params: Record<string, unknown> = {
+          ...(optsArg.aliases ? { aliases: optsArg.aliases } : {}),
+          ...(optsArg.auto ? { auto: true } : {}),
+        };
         const res = await callMachineAction("import_rex", params);
         if (!res.ok || !res.data?.ok) {
           if (!optsArg.silentIfNone) {
@@ -438,7 +441,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
     }
     if (!enabled || !rexImportSupported || !sendRaw || autoImportedOnOpenRef.current) return;
     autoImportedOnOpenRef.current = true;
-    void importFromRex({ silentIfNone: true });
+    void importFromRex({ silentIfNone: true, auto: true });
   }, [open, enabled, rexImportSupported, sendRaw, importFromRex]);
 
   const toggleMachineEnabled = async (m: RemoteMachineSummary) => {
