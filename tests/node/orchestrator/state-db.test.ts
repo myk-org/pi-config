@@ -631,6 +631,17 @@ describe("state-db: review-state fail-closed resilience, bash commit-gate, concu
       }
     }
 
+    function createRepoWithLegacyReviewState(prefix: string, cycle: number): string {
+      const repo = trackTempDir(prefix);
+      mkdirSync(join(repo, ".git"), { recursive: true });
+      mkdirSync(join(repo, ".pi", "data"), { recursive: true });
+      writeFileSync(
+        join(repo, ".pi", "data", "pi-config-review-state.jsonl"),
+        `${JSON.stringify({ status: "clean", cycle, tests_passed: true })}\n`,
+      );
+      return repo;
+    }
+
     it("detects Podman peer container env without requiring PI_COMS_SUPERVISED_PEER", () => {
       assert.equal(isInsidePodmanPeerContainer({ PI_COMS_CONTAINER_NAME: "pi-peer-proj-w1-12345678" }), true);
       assert.equal(isInsidePodmanPeerContainer({ PI_PODMAN_PEER: "1" }), true);
@@ -646,62 +657,65 @@ describe("state-db: review-state fail-closed resilience, bash commit-gate, concu
       assert.equal(isInsidePodmanPeerContainer({}), false);
     });
 
-    it("resolves .pi/run/state.db for Podman peer subagents, shares parent state, and skips host legacy imports", () => {
-      const podmanRepo = trackTempDir("state-db-podman-subagent-");
+    it("preserves Podman container identity in buildSubagentChildSpec while scrubbing PI_COMS_SUPERVISED_PEER", () => {
+      const podmanRepo = trackTempDir("state-db-podman-child-spec-");
       mkdirSync(join(podmanRepo, ".git"), { recursive: true });
-      mkdirSync(join(podmanRepo, ".pi", "data"), { recursive: true });
-      writeFileSync(
-        join(podmanRepo, ".pi", "data", "pi-config-review-state.jsonl"),
-        `${JSON.stringify({ status: "clean", cycle: 3, tests_passed: true })}\n`,
+
+      withPodmanEnv(
+        {
+          PI_COMS_SUPERVISED_PEER: "1",
+          PI_COMS_CONTAINER_NAME: "pi-peer-proj-w1-12345678",
+          PI_PODMAN_PEER: "1",
+        },
+        () => {
+          const childSpec = buildSubagentChildSpec({
+            mode: "sync",
+            agentName: "git-expert",
+            agent: { systemPrompt: "" },
+            task: "check status",
+            cwd: podmanRepo,
+            persistSession: false,
+          });
+          assert.equal(childSpec.env.PI_SUBAGENT_CHILD, "1");
+          assert.equal(childSpec.env.PI_COMS_SUPERVISED_PEER, undefined);
+          assert.equal(isInsidePodmanPeerContainer(childSpec.env), true);
+        },
       );
+    });
 
-      let parentDbPath = "";
+    it("resolves .pi/run/state.db for subagents with PI_COMS_CONTAINER_NAME and skips host legacy imports", () => {
+      const podmanRepo = createRepoWithLegacyReviewState("state-db-podman-subagent-", 3);
       try {
-        withPodmanEnv(
-          {
-            PI_COMS_SUPERVISED_PEER: "1",
-            PI_COMS_CONTAINER_NAME: "pi-peer-proj-w1-12345678",
-            PI_PODMAN_PEER: "1",
-          },
-          () => {
-            parentDbPath = getWorktreeStateDbPath(podmanRepo);
-            assert.equal(parentDbPath, join(podmanRepo, ".pi", "run", "state.db"));
-
-            const childSpec = buildSubagentChildSpec({
-              mode: "sync",
-              agentName: "git-expert",
-              agent: { systemPrompt: "" },
-              task: "check status",
-              cwd: podmanRepo,
-              persistSession: false,
-            });
-            assert.equal(childSpec.env.PI_SUBAGENT_CHILD, "1");
-            assert.equal(childSpec.env.PI_COMS_SUPERVISED_PEER, undefined);
-            assert.equal(isInsidePodmanPeerContainer(childSpec.env), true);
-          },
-        );
-
-        // Subagent child with PI_COMS_SUPERVISED_PEER scrubbed and PI_COMS_CONTAINER_NAME intact
         withPodmanEnv(
           {
             PI_SUBAGENT_CHILD: "1",
             PI_COMS_CONTAINER_NAME: "pi-peer-proj-w1-12345678",
           },
           () => {
-            assert.equal(getWorktreeStateDbPath(podmanRepo), parentDbPath);
-            assert.equal(statePath(podmanRepo), parentDbPath);
+            const expectedDbPath = join(podmanRepo, ".pi", "run", "state.db");
+            assert.equal(getWorktreeStateDbPath(podmanRepo), expectedDbPath);
+            assert.equal(statePath(podmanRepo), expectedDbPath);
             assert.equal(readReviewState(podmanRepo).status, "none");
             assert.equal(existsSync(join(podmanRepo, ".pi", "data", "state.db")), false);
           },
         );
+      } finally {
+        closeStateDbs();
+      }
+    });
 
-        // Parent write in .pi/run/state.db is visible to subagent child without touching .pi/data/state.db
+    it("shares .pi/run/state.db review state between parent Podman peer and its subagent without touching .pi/data/state.db", () => {
+      const podmanRepo = createRepoWithLegacyReviewState("state-db-podman-shared-", 3);
+      try {
+        let parentDbPath = "";
         withPodmanEnv(
           {
             PI_COMS_SUPERVISED_PEER: "1",
             PI_COMS_CONTAINER_NAME: "pi-peer-proj-w1-12345678",
           },
           () => {
+            parentDbPath = getWorktreeStateDbPath(podmanRepo);
+            assert.equal(parentDbPath, join(podmanRepo, ".pi", "run", "state.db"));
             markNeedsReview(podmanRepo);
           },
         );
@@ -711,19 +725,19 @@ describe("state-db: review-state fail-closed resilience, bash commit-gate, concu
             PI_COMS_CONTAINER_NAME: "pi-peer-proj-w1-12345678",
           },
           () => {
+            assert.equal(getWorktreeStateDbPath(podmanRepo), parentDbPath);
             assert.equal(readReviewState(podmanRepo).status, "needs_review");
             assert.equal(existsSync(join(podmanRepo, ".pi", "data", "state.db")), false);
           },
         );
+      } finally {
+        closeStateDbs();
+      }
+    });
 
-        // Subagent child with PI_PODMAN_PEER=1 alone (PI_COMS_CONTAINER_NAME unset)
-        const podmanFlagRepo = trackTempDir("state-db-podman-flag-subagent-");
-        mkdirSync(join(podmanFlagRepo, ".git"), { recursive: true });
-        mkdirSync(join(podmanFlagRepo, ".pi", "data"), { recursive: true });
-        writeFileSync(
-          join(podmanFlagRepo, ".pi", "data", "pi-config-review-state.jsonl"),
-          `${JSON.stringify({ status: "clean", cycle: 2, tests_passed: true })}\n`,
-        );
+    it("resolves .pi/run/state.db for subagents with PI_PODMAN_PEER=1 alone and skips host legacy imports", () => {
+      const podmanFlagRepo = createRepoWithLegacyReviewState("state-db-podman-flag-subagent-", 2);
+      try {
         withPodmanEnv({ PI_SUBAGENT_CHILD: "1", PI_PODMAN_PEER: "1" }, () => {
           assert.equal(getWorktreeStateDbPath(podmanFlagRepo), join(podmanFlagRepo, ".pi", "run", "state.db"));
           assert.equal(readReviewState(podmanFlagRepo).status, "none");
@@ -734,18 +748,23 @@ describe("state-db: review-state fail-closed resilience, bash commit-gate, concu
       }
     });
 
-    it("keeps normal host processes and host subagents on .pi/data/state.db with legacy migration", () => {
+    it("resolves .pi/data/state.db for normal host processes", () => {
       const hostRepo = trackTempDir("state-db-host-");
       mkdirSync(join(hostRepo, ".git"), { recursive: true });
-      mkdirSync(join(hostRepo, ".pi", "data"), { recursive: true });
-      writeFileSync(
-        join(hostRepo, ".pi", "data", "pi-config-review-state.jsonl"),
-        `${JSON.stringify({ status: "clean", cycle: 5, tests_passed: true })}\n`,
-      );
       try {
         withPodmanEnv({}, () => {
           assert.equal(getWorktreeStateDbPath(hostRepo), join(hostRepo, ".pi", "data", "state.db"));
+          assert.equal(statePath(hostRepo), join(hostRepo, ".pi", "data", "state.db"));
+          assert.equal(existsSync(join(hostRepo, ".pi", "run", "state.db")), false);
         });
+      } finally {
+        closeStateDbs();
+      }
+    });
+
+    it("resolves .pi/data/state.db for host subagents and migrates legacy review-state files", () => {
+      const hostRepo = createRepoWithLegacyReviewState("state-db-host-subagent-", 5);
+      try {
         withPodmanEnv({ PI_SUBAGENT_CHILD: "1" }, () => {
           assert.equal(getWorktreeStateDbPath(hostRepo), join(hostRepo, ".pi", "data", "state.db"));
           assert.equal(statePath(hostRepo), join(hostRepo, ".pi", "data", "state.db"));
