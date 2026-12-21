@@ -8,10 +8,15 @@
  * - **Strict zero silent fallback:** when `"rex"` is selected (globally or per-machine),
  *   NEVER fall back to SSH on any error or missing binary — fail loud with the exact Rex
  *   command, exit code, stderr, missing-end diagnosis, and both-ends install steps.
- * - **Zero secrets in `rex --env`:** Rex persists terminal `--env` values. Secret values
- *   (`PI_WS_TOKEN`, `PI_WS_REMOTE_TOKEN`, `GITHUB_TOKEN`, etc.) are NEVER passed via
- *   `rex --env` — they are transferred via `0o600` temp files (`rex cp`) and deleted
- *   immediately on launch.
+ * - **Rex-native only:** all Rex operations MUST use ONLY Rex's built-in capabilities
+ *   (`session.create`, `session.new_block`, `hosts.put`/`hosts.remove`/`hosts.list`,
+ *   `block.method`, `rex wait`, `events`, `idempotency_key`, `float_block`/`detach_block`)
+ *   — always check `rex api list`/`api describe` first and never reinvent or work around
+ *   what Rex provides natively or pop visible tabs in user Rex sessions.
+ * - **Zero secrets in `rex --env` / terminal `options.env`:** Rex persists terminal env values.
+ *   Secret values (`PI_WS_TOKEN`, `PI_WS_REMOTE_TOKEN`, `GITHUB_TOKEN`, etc.) are NEVER passed
+ *   via `rex --env` or `options.env` — they are transferred via `0o600` temp files (`rex cp`)
+ *   and deleted immediately on launch.
  */
 
 import { execFile, spawn, type ChildProcess } from "node:child_process";
@@ -60,6 +65,10 @@ export const REX_INSTALL_DOCS_URL = "https://www.superlogical.com/rex/docs/insta
 export const REX_INSTALLER_URL = "https://pkgs.superlogical.com/rex/install.sh";
 export const REX_DEFAULT_BIN = "rex";
 export const DEFAULT_REX_TIMEOUT_MS = 20_000;
+export const REX_PEERS_SESSION_LABEL = "pi-peers";
+export const REX_TERMINAL_SHELL_FLAVOR = "com.superlogical.terminal.shell";
+/** Ownership marker stored on local Rex host entries created by `pi-config` so user-owned hosts are never overwritten or deleted. */
+export const REX_HOST_MANAGED_BY = "pi-config";
 
 /** Normalize a raw Rex version string (strips leading `rex ` prefix and trims). */
 export function normalizeRexVersion(raw: string | null | undefined): string | null {
@@ -100,6 +109,54 @@ export interface RexDeps {
   timeoutMs?: number;
   logger?: RemoteMachinesLogger;
   env?: NodeJS.ProcessEnv;
+  /**
+   * When true, query local `rex api call hosts.list` to resolve synced native Rex host labels.
+   * When false, always address remote servers via `formatRexSshTarget(machine)`.
+   * When omitted, automatically resolves via local Rex host registry in production (`defaultRunRex`)
+   * or whenever `syncRexHostEntry` / `resolveRexServerTarget` has populated the target cache.
+   */
+  useHostRegistry?: boolean;
+}
+
+export interface RexHostEntry {
+  id?: string;
+  label: string;
+  endpoints: string[];
+  host_id?: string;
+  source?: string;
+  added_from?: string;
+  icon?: string;
+  updated_at?: string;
+  [key: string]: unknown;
+}
+
+export type ListRexHostsResult =
+  | { ok: true; hosts: RexHostEntry[]; hash: string | null; command: string }
+  | { ok: false; hosts: []; command: string; exitCode: number; stderr: string; error: string };
+
+export type SyncRexHostResult =
+  | { ok: true; host: RexHostEntry; hash: string | null; created: boolean; command: string }
+  | { ok: false; command: string; exitCode: number; stderr: string; error: string };
+
+export type RemoveRexHostResult =
+  | { ok: true; removed: boolean; alias: string; id?: string; hash: string | null; command: string }
+  | { ok: false; removed: false; alias: string; command: string; exitCode: number; stderr: string; error: string };
+
+export type EnsureRexPeersSessionResult =
+  | { ok: true; sessionId: string; created: boolean; target: string; command: string }
+  | { ok: false; target: string; command: string; exitCode: number; stderr: string; error: string };
+
+export interface RexNewBlockPayload {
+  session_id: string;
+  flavor: typeof REX_TERMINAL_SHELL_FLAVOR;
+  label?: string;
+  idempotency_key?: string;
+  options: {
+    command: string[];
+    shell?: string;
+    cwd?: string;
+    exit: { on_completion: boolean };
+  };
 }
 
 export interface RexLocalProbeResult {
@@ -117,6 +174,7 @@ export interface RexRemoteProbeResult {
   version: string | null;
   apiRev: number | null;
   serverId: string | null;
+  hostId: string | null;
   command: string;
   exitCode: number;
   stderr: string;
@@ -136,6 +194,10 @@ export interface RexRunOptions {
   label?: string;
   cwd?: string;
   shell?: string;
+  /** Optional Rex idempotency key (up to 128 bytes) for retry-safe `session.new_block`. */
+  idempotencyKey?: string;
+  /** Optional explicit Rex session ID (defaults to `ensureRexPeersSession`). */
+  sessionId?: string;
   extraFlags?: readonly string[];
   timeoutMs?: number;
 }
@@ -152,6 +214,8 @@ export type RexRunResult =
     }
   | {
       ok: false;
+      blockId?: string;
+      sessionId?: string | null;
       command: string;
       exitCode: number;
       stderr: string;
@@ -758,15 +822,16 @@ export async function probeLocalRex(deps: RexDeps = {}): Promise<RexLocalProbeRe
   };
 }
 
-/** Probe whether the remote machine runs `rex server` (`rex -S ssh://<target> whoami --json`). */
+/** Probe whether the remote machine runs `rex server` (`rex -S <target> whoami --json`). */
 export async function probeRemoteRex(
-  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile">,
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile"> & { alias?: string },
   deps: RexDeps = {},
 ): Promise<RexRemoteProbeResult> {
   const bin = deps.rexBin ?? REX_DEFAULT_BIN;
   const runRex = deps.runRex ?? defaultRunRex;
-  const target = formatRexSshTarget(machine);
-  const args = ["-S", target, "whoami", "--json"] as const;
+  const sshTarget = formatRexSshTarget(machine);
+  const serverTarget = await resolveTargetForRexOp(machine, deps);
+  const args = ["-S", serverTarget, "whoami", "--json"] as const;
   const command = formatRexCommand(bin, args);
   const res = await withRexIdentityFileEnv(machine, deps.env, (env) =>
     runRex(bin, args, { timeoutMs: deps.timeoutMs ?? 12_000, env }),
@@ -793,21 +858,26 @@ export async function probeRemoteRex(
     serverObj?.api_rev ??
     serverObj?.apiRev;
   const apiRev = typeof rawApiRev === "number" && Number.isFinite(rawApiRev) ? rawApiRev : null;
+  const hostId =
+    (typeof parsed?.host_id === "string" && parsed.host_id.trim()) ||
+    (typeof serverObj?.host_id === "string" && serverObj.host_id.trim()) ||
+    null;
   const serverId =
     (typeof parsed?.instance_id === "string" && parsed.instance_id.trim()) ||
-    (typeof parsed?.host_id === "string" && parsed.host_id.trim()) ||
+    hostId ||
     (typeof parsed?.server_id === "string" && parsed.server_id.trim()) ||
     (typeof serverObj?.id === "string" && serverObj.id.trim()) ||
     (typeof parsed?.id === "string" && parsed.id.trim()) ||
     null;
   const log = deps.logger ?? defaultLog;
-  log.debug?.("rex_remote_probe", { target, ok, version, apiRev, exitCode: res.exitCode });
+  log.debug?.("rex_remote_probe", { target: serverTarget, sshTarget, ok, version, apiRev, hostId, exitCode: res.exitCode });
   return {
     ok,
-    target,
+    target: sshTarget,
     version,
     apiRev,
     serverId,
+    hostId,
     command,
     exitCode: res.exitCode,
     stderr: res.stderr.trim(),
@@ -818,13 +888,13 @@ export async function probeRemoteRex(
 /**
  * Verify Rex is installed and reachable on BOTH ends:
  * 1. Local hub `rex version`
- * 2. Remote machine `rex -S ssh://<target> whoami --json`
+ * 2. Remote machine `rex -S <target> whoami --json`
  *
  * Never falls back to SSH. Returns structured missing-end diagnosis (`none | local | remote | both`)
  * and an actionable error string on failure.
  */
 export async function probeRexBothEnds(
-  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile">,
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile"> & { alias?: string },
   deps: RexDeps & {
     /** Optional override to explicitly know remote status when local CLI is missing (used in tests/diagnostics). */
     checkRemoteWhenLocalMissing?: () => Promise<boolean>;
@@ -881,6 +951,7 @@ export async function probeRexBothEnds(
           channel,
           userAction,
           apiRev: remote.apiRev,
+          hostId: remote.hostId,
           command: remote.command,
           exitCode: 0,
           stderr: "",
@@ -901,6 +972,7 @@ export async function probeRexBothEnds(
         channel,
         userAction: null,
         apiRev: remote.apiRev,
+        hostId: remote.hostId,
         command: remote.command,
         exitCode: 0,
         stderr: "",
@@ -981,9 +1053,615 @@ export async function probeRexBothEnds(
   };
 }
 
-// ── Rex Block Operations (run / capture / process / close / cp) ─────
+// ── Native Rex Host Registry Sync (`hosts.list` / `hosts.put` / `hosts.remove`) ──
 
-/** Build argv for `rex -S ssh://<target> run ... -- <command...>`. Enforces zero `--env` flags. */
+const REX_HOSTS_CACHE_TTL_MS = 30_000;
+const rexHostsByRunner = new WeakMap<
+  RexRunner,
+  { fetchedAt: number; hosts: RexHostEntry[] }
+>();
+const syncedRexHostLabelByRunner = new WeakMap<RexRunner, Map<string, { label: string; endpoint: string }>>();
+
+/** Clear cached Rex host registry entries (useful in tests). */
+export function clearRexHostsCache(deps?: Pick<RexDeps, "runRex">): void {
+  const runner = deps?.runRex ?? defaultRunRex;
+  rexHostsByRunner.delete(runner);
+  syncedRexHostLabelByRunner.delete(runner);
+}
+
+function recordSyncedRexHost(runner: RexRunner, label: string, endpoint: string): void {
+  let map = syncedRexHostLabelByRunner.get(runner);
+  if (!map) {
+    map = new Map();
+    syncedRexHostLabelByRunner.set(runner, map);
+  }
+  map.set(label.toLowerCase(), { label, endpoint });
+}
+
+function deleteSyncedRexHost(runner: RexRunner, alias: string): void {
+  syncedRexHostLabelByRunner.get(runner)?.delete(alias.trim().toLowerCase());
+}
+
+function parseRexHostsArray(raw: unknown): RexHostEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const hosts: RexHostEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const label = typeof obj.label === "string" ? obj.label.trim() : "";
+    const endpoints = Array.isArray(obj.endpoints)
+      ? obj.endpoints.filter((e): e is string => typeof e === "string" && e.trim().length > 0)
+      : [];
+    if (!label) continue;
+    hosts.push({ ...obj, label, endpoints });
+  }
+  return hosts;
+}
+
+/** List hosts registered on the local Rex server via `rex api call hosts.list`. */
+export async function listRexHosts(deps: RexDeps = {}): Promise<ListRexHostsResult> {
+  const bin = deps.rexBin ?? REX_DEFAULT_BIN;
+  const runRex = deps.runRex ?? defaultRunRex;
+  const args = ["api", "call", "hosts.list"] as const;
+  const command = formatRexCommand(bin, args);
+  const res = await runRex(bin, args, { timeoutMs: deps.timeoutMs ?? 8_000, env: deps.env });
+  if (res.exitCode !== 0 || res.notFound) {
+    return {
+      ok: false,
+      hosts: [],
+      command,
+      exitCode: res.exitCode,
+      stderr: res.stderr.trim(),
+      error: formatRexFailureMessage({
+        action: "api call hosts.list",
+        command,
+        exitCode: res.exitCode,
+        stderr: res.stderr.trim(),
+        missing: res.notFound ? "local" : undefined,
+      }),
+    };
+  }
+  const parsed = parseFirstJsonObject(res.stdout);
+  if (!parsed) {
+    const stderr = `Invalid JSON from rex api call hosts.list: ${res.stdout.trim().slice(0, 200) || "(empty output)"}`;
+    return {
+      ok: false,
+      hosts: [],
+      command,
+      exitCode: 1,
+      stderr,
+      error: formatRexFailureMessage({
+        action: "api call hosts.list",
+        command,
+        exitCode: 1,
+        stderr,
+      }),
+    };
+  }
+  const hosts = parseRexHostsArray(parsed.hosts);
+  const hash = typeof parsed.hash === "string" ? parsed.hash : null;
+  rexHostsByRunner.set(runRex, { fetchedAt: Date.now(), hosts });
+  return { ok: true, hosts, hash, command };
+}
+
+/**
+ * Idempotently sync a configured remote machine into the local Rex server's native host registry
+ * (`rex api call hosts.list` + `hosts.put`). Fail-soft with `log.warn` when the local Rex server
+ * is unavailable or lacks a state directory (`not_supported`).
+ */
+function isPiConfigManagedRexHost(entry: RexHostEntry): boolean {
+  if (typeof entry.source === "string" && entry.source.trim().length > 0) {
+    return false;
+  }
+  return entry.managed_by === REX_HOST_MANAGED_BY;
+}
+
+/**
+ * Idempotently sync a configured remote machine into the local Rex server's native host registry
+ * (`rex api call hosts.list` + `hosts.put`). Stamps `managed_by: "pi-config"` ownership so user-owned
+ * or `init.lua`-declared Rex hosts with the same label are never overwritten. Fail-soft with `log.warn`
+ * when the local Rex server is unavailable or lacks a state directory (`not_supported`).
+ */
+export async function syncRexHostEntry(
+  machine: Pick<RemoteMachineRecord, "alias" | "user" | "host" | "port">,
+  deps: RexDeps & { hostId?: string | null } = {},
+): Promise<SyncRexHostResult> {
+  const log = deps.logger ?? defaultLog;
+  const bin = deps.rexBin ?? REX_DEFAULT_BIN;
+  const runRex = deps.runRex ?? defaultRunRex;
+  const label = machine.alias.trim();
+  if (!label || CONTROL_CHAR_RE.test(label) || label.length > 64) {
+    const msg = `Invalid Rex host label: "${machine.alias}"`;
+    log.warn?.("rex_host_sync_invalid_label", { alias: machine.alias });
+    return { ok: false, command: `${bin} api call hosts.put`, exitCode: 1, stderr: msg, error: msg };
+  }
+  const endpoint = formatRexSshTarget(machine);
+  const hostId = typeof deps.hostId === "string" && deps.hostId.trim() ? deps.hostId.trim() : undefined;
+
+  const listRes = await listRexHosts(deps);
+  if (!listRes.ok) {
+    log.warn?.("rex_host_sync_list_failed", {
+      alias: label,
+      endpoint,
+      exitCode: listRes.exitCode,
+      stderr: listRes.stderr.slice(0, 200),
+    });
+    return {
+      ok: false,
+      command: listRes.command,
+      exitCode: listRes.exitCode,
+      stderr: listRes.stderr,
+      error: listRes.error,
+    };
+  }
+
+  const existing = listRes.hosts.find((h) => h.label.toLowerCase() === label.toLowerCase());
+  if (existing && !isPiConfigManagedRexHost(existing)) {
+    const detail = `Rex host label "${label}" is already owned by a user-managed Rex host entry; refusing to overwrite it.`;
+    log.warn?.("rex_host_sync_unowned_collision", {
+      alias: label,
+      existingId: existing.id ?? null,
+      source: existing.source ?? null,
+    });
+    return {
+      ok: false,
+      command: listRes.command,
+      exitCode: 1,
+      stderr: detail,
+      error: detail,
+    };
+  }
+
+  const preservedFields: Record<string, unknown> = {};
+  if (existing) {
+    for (const [k, v] of Object.entries(existing)) {
+      if (k === "source" || k === "updated_at") continue;
+      preservedFields[k] = v;
+    }
+  }
+  const hostPayload: Record<string, unknown> = {
+    ...preservedFields,
+    label,
+    endpoints: [endpoint],
+    added_from: typeof preservedFields.added_from === "string" && preservedFields.added_from ? preservedFields.added_from : REX_HOST_MANAGED_BY,
+    managed_by: REX_HOST_MANAGED_BY,
+    ...(hostId ? { host_id: hostId } : {}),
+    ...(existing?.id ? { id: existing.id } : {}),
+  };
+
+  const args = ["api", "call", "hosts.put", JSON.stringify({ host: hostPayload })] as const;
+  const command = formatRexCommand(bin, args);
+  const res = await runRex(bin, args, { timeoutMs: deps.timeoutMs ?? 8_000, env: deps.env });
+  if (res.exitCode !== 0 || res.notFound) {
+    const stderr = res.stderr.trim();
+    log.warn?.("rex_host_sync_put_failed", {
+      alias: label,
+      endpoint,
+      exitCode: res.exitCode,
+      stderr: stderr.slice(0, 200),
+    });
+    return {
+      ok: false,
+      command,
+      exitCode: res.exitCode,
+      stderr,
+      error: formatRexFailureMessage({
+        action: `api call hosts.put (${label})`,
+        target: endpoint,
+        command,
+        exitCode: res.exitCode,
+        stderr,
+        missing: res.notFound ? "local" : undefined,
+      }),
+    };
+  }
+
+  const parsed = parseFirstJsonObject(res.stdout);
+  const storedObj =
+    parsed?.host && typeof parsed.host === "object" && !Array.isArray(parsed.host)
+      ? (parsed.host as Record<string, unknown>)
+      : hostPayload;
+  const storedEntry: RexHostEntry = {
+    ...storedObj,
+    label: typeof storedObj.label === "string" ? storedObj.label : label,
+    endpoints: Array.isArray(storedObj.endpoints)
+      ? storedObj.endpoints.filter((e): e is string => typeof e === "string")
+      : [endpoint],
+  };
+  const hash = typeof parsed?.hash === "string" ? parsed.hash : null;
+
+  // Refresh in-memory host caches for this runner.
+  rexHostsByRunner.delete(runRex);
+  recordSyncedRexHost(runRex, storedEntry.label, endpoint);
+  log.info?.("rex_host_synced", {
+    alias: storedEntry.label,
+    endpoint,
+    id: storedEntry.id ?? null,
+    hostId: storedEntry.host_id ?? null,
+    created: !existing?.id,
+  });
+  return { ok: true, host: storedEntry, hash, created: !existing?.id, command };
+}
+
+/**
+ * Remove a remote machine from the local Rex server's native host registry (`hosts.list` + `hosts.remove`).
+ * Fail-soft with `log.warn` when the local Rex server is unavailable or lacks a state directory.
+ */
+export async function removeRexHostEntry(alias: string, deps: RexDeps = {}): Promise<RemoveRexHostResult> {
+  const log = deps.logger ?? defaultLog;
+  const bin = deps.rexBin ?? REX_DEFAULT_BIN;
+  const runRex = deps.runRex ?? defaultRunRex;
+  const label = alias.trim();
+  if (!label) {
+    return {
+      ok: false,
+      removed: false,
+      alias,
+      command: `${bin} api call hosts.remove`,
+      exitCode: 1,
+      stderr: "Host alias is required",
+      error: "Host alias is required",
+    };
+  }
+
+  const listRes = await listRexHosts(deps);
+  if (!listRes.ok) {
+    log.warn?.("rex_host_remove_list_failed", {
+      alias: label,
+      exitCode: listRes.exitCode,
+      stderr: listRes.stderr.slice(0, 200),
+    });
+    return {
+      ok: false,
+      removed: false,
+      alias: label,
+      command: listRes.command,
+      exitCode: listRes.exitCode,
+      stderr: listRes.stderr,
+      error: listRes.error,
+    };
+  }
+
+  const existing = listRes.hosts.find((h) => h.label.toLowerCase() === label.toLowerCase());
+  deleteSyncedRexHost(runRex, label);
+  if (!existing?.id) {
+    return {
+      ok: true,
+      removed: false,
+      alias: label,
+      hash: listRes.hash,
+      command: listRes.command,
+    };
+  }
+  if (!isPiConfigManagedRexHost(existing)) {
+    log.warn?.("rex_host_remove_skipped_unowned", {
+      alias: label,
+      existingId: existing.id,
+      source: existing.source ?? null,
+    });
+    return {
+      ok: true,
+      removed: false,
+      alias: label,
+      hash: listRes.hash,
+      command: listRes.command,
+    };
+  }
+
+  const args = ["api", "call", "hosts.remove", JSON.stringify({ id: existing.id })] as const;
+  const command = formatRexCommand(bin, args);
+  const res = await runRex(bin, args, { timeoutMs: deps.timeoutMs ?? 8_000, env: deps.env });
+  if (res.exitCode !== 0 || res.notFound) {
+    const stderr = res.stderr.trim();
+    log.warn?.("rex_host_remove_failed", {
+      alias: label,
+      id: existing.id,
+      exitCode: res.exitCode,
+      stderr: stderr.slice(0, 200),
+    });
+    return {
+      ok: false,
+      removed: false,
+      alias: label,
+      command,
+      exitCode: res.exitCode,
+      stderr,
+      error: formatRexFailureMessage({
+        action: `api call hosts.remove (${label})`,
+        command,
+        exitCode: res.exitCode,
+        stderr,
+        missing: res.notFound ? "local" : undefined,
+      }),
+    };
+  }
+
+  const parsed = parseFirstJsonObject(res.stdout);
+  const removed = typeof parsed?.removed === "boolean" ? parsed.removed : true;
+  const hash = typeof parsed?.hash === "string" ? parsed.hash : null;
+  rexHostsByRunner.delete(runRex);
+  log.info?.("rex_host_removed", { alias: label, id: existing.id, removed });
+  return { ok: true, removed, alias: label, id: existing.id, hash, command };
+}
+
+/**
+ * Resolve the Rex `-S` target for a remote machine:
+ * - Returns the synced native Rex host label (`machine.alias`) when registered in local `hosts.list`
+ *   with a matching endpoint and no per-machine `identityFile` override requires a raw SSH target.
+ * - Falls back cleanly to `formatRexSshTarget(machine)` otherwise.
+ */
+export async function resolveRexServerTarget(
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile"> & { alias?: string },
+  deps: RexDeps & { refresh?: boolean } = {},
+): Promise<string> {
+  const sshTarget = formatRexSshTarget(machine);
+  const rawIdentity = typeof machine.identityFile === "string" ? machine.identityFile.trim() : "";
+  const alias = typeof machine.alias === "string" ? machine.alias.trim() : "";
+  if (rawIdentity || !alias) {
+    return sshTarget;
+  }
+
+  const runRex = deps.runRex ?? defaultRunRex;
+  const cached = !deps.refresh ? rexHostsByRunner.get(runRex) : undefined;
+  let hosts: RexHostEntry[] | null =
+    cached && Date.now() - cached.fetchedAt < REX_HOSTS_CACHE_TTL_MS ? cached.hosts : null;
+
+  if (!hosts) {
+    const listRes = await listRexHosts(deps);
+    if (!listRes.ok) {
+      return sshTarget;
+    }
+    hosts = listRes.hosts;
+  }
+
+  const matched = hosts.find(
+    (h) => h.label.toLowerCase() === alias.toLowerCase() && h.endpoints.includes(sshTarget),
+  );
+  if (matched) {
+    recordSyncedRexHost(runRex, matched.label, sshTarget);
+    return matched.label;
+  }
+  return sshTarget;
+}
+
+async function resolveTargetForRexOp(
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile"> & { alias?: string },
+  deps: RexDeps = {},
+): Promise<string> {
+  const sshTarget = formatRexSshTarget(machine);
+  const rawIdentity = typeof machine.identityFile === "string" ? machine.identityFile.trim() : "";
+  const alias = typeof machine.alias === "string" ? machine.alias.trim() : "";
+  if (rawIdentity || !alias || deps.useHostRegistry === false) {
+    return sshTarget;
+  }
+  const runRex = deps.runRex ?? defaultRunRex;
+  if (deps.useHostRegistry === true) {
+    return await resolveRexServerTarget(machine, deps);
+  }
+  const synced = syncedRexHostLabelByRunner.get(runRex)?.get(alias.toLowerCase());
+  if (synced && synced.endpoint === sshTarget) {
+    return synced.label;
+  }
+  if (runRex === defaultRunRex) {
+    return await resolveRexServerTarget(machine, deps);
+  }
+  return sshTarget;
+}
+
+// ── Zero-Window `pi-peers` Session Management (`session.list` / `session.create`) ──
+
+const rexPeersSessionCacheByRunner = new WeakMap<RexRunner, Map<string, string>>();
+const rexPeersSessionInFlightByRunner = new WeakMap<
+  RexRunner,
+  Map<string, Promise<EnsureRexPeersSessionResult>>
+>();
+
+function getCachedRexPeersSession(target: string, deps: RexDeps = {}): string | null {
+  const runRex = deps.runRex ?? defaultRunRex;
+  return rexPeersSessionCacheByRunner.get(runRex)?.get(target) ?? null;
+}
+
+function setCachedRexPeersSession(target: string, sessionId: string, deps: RexDeps = {}): void {
+  const runRex = deps.runRex ?? defaultRunRex;
+  let cache = rexPeersSessionCacheByRunner.get(runRex);
+  if (!cache) {
+    cache = new Map();
+    rexPeersSessionCacheByRunner.set(runRex, cache);
+  }
+  cache.set(target, sessionId);
+}
+
+/** Evict a cached `pi-peers` session ID (e.g. after remote Rex server restart). */
+export function invalidateRexPeersSession(target: string, deps: RexDeps = {}): void {
+  const runRex = deps.runRex ?? defaultRunRex;
+  rexPeersSessionCacheByRunner.get(runRex)?.delete(target);
+}
+
+/** Clear all cached `pi-peers` sessions for the given runner (or default runner). */
+export function clearRexPeersSessionCache(deps?: Pick<RexDeps, "runRex">): void {
+  const runRex = deps?.runRex ?? defaultRunRex;
+  rexPeersSessionCacheByRunner.delete(runRex);
+  rexPeersSessionInFlightByRunner.delete(runRex);
+}
+
+function findPiPeersSessionId(parsed: Record<string, unknown> | null): string | null {
+  if (!parsed || !Array.isArray(parsed.sessions)) return null;
+  // `session.list` returns sessions in creation order; pick the canonical oldest `pi-peers` session.
+  for (const item of parsed.sessions) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    if (rec.label === REX_PEERS_SESSION_LABEL && typeof rec.session_id === "string") {
+      const sid = rec.session_id.trim();
+      if (sid) return sid;
+    }
+  }
+  return null;
+}
+
+/**
+ * Find or lazily create ONE **0-window** `pi-peers` session on the target Rex server via
+ * `rex -S <target> api call session.list` and (if missing) `session.create` (omitting `initial_windows`).
+ *
+ * Safe across multiple simultaneous Pi instances (zero session sprawl, in-memory cached per target
+ * with concurrent-call coalescing, and clean `conflict` re-list recovery).
+ */
+export async function ensureRexPeersSession(
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile"> & { alias?: string },
+  deps: RexDeps & { forceRefresh?: boolean; idempotencyKey?: string } = {},
+): Promise<EnsureRexPeersSessionResult> {
+  const bin = deps.rexBin ?? REX_DEFAULT_BIN;
+  const runRex = deps.runRex ?? defaultRunRex;
+  const sshTarget = formatRexSshTarget(machine);
+  const serverTarget = await resolveTargetForRexOp(machine, deps);
+  const log = deps.logger ?? defaultLog;
+
+  if (!deps.forceRefresh) {
+    const cached = getCachedRexPeersSession(serverTarget, deps);
+    if (cached) {
+      return {
+        ok: true,
+        sessionId: cached,
+        created: false,
+        target: serverTarget,
+        command: formatRexCommand(bin, ["-S", serverTarget, "api", "call", "session.list"]),
+      };
+    }
+  }
+
+  let inFlightMap = rexPeersSessionInFlightByRunner.get(runRex);
+  if (!inFlightMap) {
+    inFlightMap = new Map();
+    rexPeersSessionInFlightByRunner.set(runRex, inFlightMap);
+  }
+  const existingPromise = !deps.forceRefresh ? inFlightMap.get(serverTarget) : undefined;
+  if (existingPromise) {
+    return await existingPromise;
+  }
+
+  const work = (async (): Promise<EnsureRexPeersSessionResult> => {
+    return await withRexIdentityFileEnv(machine, deps.env, async (env) => {
+      const listArgs = ["-S", serverTarget, "api", "call", "session.list"] as const;
+      const listCmd = formatRexCommand(bin, listArgs);
+      const listRes = await runRex(bin, listArgs, {
+        timeoutMs: deps.timeoutMs ?? 10_000,
+        env,
+      });
+      if (listRes.exitCode !== 0 || listRes.notFound) {
+        return {
+          ok: false,
+          target: serverTarget,
+          command: listCmd,
+          exitCode: listRes.exitCode,
+          stderr: listRes.stderr.trim(),
+          error: formatRexFailureMessage({
+            action: "api call session.list",
+            target: sshTarget,
+            command: listCmd,
+            exitCode: listRes.exitCode,
+            stderr: listRes.stderr.trim(),
+            missing: listRes.notFound ? "local" : undefined,
+          }),
+        };
+      }
+
+      const existingSid = findPiPeersSessionId(parseFirstJsonObject(listRes.stdout));
+      if (existingSid) {
+        setCachedRexPeersSession(serverTarget, existingSid, deps);
+        log.debug?.("rex_peers_session_reused", { target: serverTarget, sessionId: existingSid });
+        return { ok: true, sessionId: existingSid, created: false, target: serverTarget, command: listCmd };
+      }
+
+      // Use a stable target-scoped idempotency key so concurrent Pi/hub processes deduplicate into ONE `pi-peers`
+      // session; on `forceRefresh` (recovery after a destroyed session returned `session_not_found`), mint a fresh
+      // key so Rex creates a new session rather than replaying the destroyed session ID.
+      const rawIdemKey =
+        typeof deps.idempotencyKey === "string" && deps.idempotencyKey.trim()
+          ? deps.idempotencyKey.trim()
+          : deps.forceRefresh
+            ? `pi-config:session:${REX_PEERS_SESSION_LABEL}:${crypto.randomUUID()}`
+            : `pi-config:session:${REX_PEERS_SESSION_LABEL}:${serverTarget}`;
+      const createPayload = {
+        label: REX_PEERS_SESSION_LABEL,
+        idempotency_key: truncateUtf8Bytes(rawIdemKey, 128),
+      };
+      const createArgs = ["-S", serverTarget, "api", "call", "session.create", JSON.stringify(createPayload)] as const;
+      const createCmd = formatRexCommand(bin, createArgs);
+      const createRes = await runRex(bin, createArgs, {
+        timeoutMs: deps.timeoutMs ?? 10_000,
+        env,
+      });
+
+      if (createRes.exitCode === 0 && !createRes.notFound) {
+        const parsedCreate = parseFirstJsonObject(createRes.stdout);
+        const createdSid =
+          typeof parsedCreate?.session_id === "string" ? parsedCreate.session_id.trim() : "";
+        if (createdSid) {
+          setCachedRexPeersSession(serverTarget, createdSid, deps);
+          log.info?.("rex_peers_session_created", {
+            target: serverTarget,
+            sessionId: createdSid,
+            label: REX_PEERS_SESSION_LABEL,
+          });
+          return { ok: true, sessionId: createdSid, created: true, target: serverTarget, command: createCmd };
+        }
+      }
+
+      // Handle concurrent creation / conflict cleanly by re-listing once.
+      const createStderr = createRes.stderr.trim();
+      if (!createRes.notFound && /\bconflict\b/i.test(createStderr)) {
+        const retryListRes = await runRex(bin, listArgs, {
+          timeoutMs: deps.timeoutMs ?? 10_000,
+          env,
+        });
+        if (retryListRes.exitCode === 0 && !retryListRes.notFound) {
+          const racedSid = findPiPeersSessionId(parseFirstJsonObject(retryListRes.stdout));
+          if (racedSid) {
+            setCachedRexPeersSession(serverTarget, racedSid, deps);
+            log.info?.("rex_peers_session_recovered_after_conflict", {
+              target: serverTarget,
+              sessionId: racedSid,
+            });
+            return { ok: true, sessionId: racedSid, created: false, target: serverTarget, command: listCmd };
+          }
+        }
+      }
+
+      const stderrDetail =
+        createStderr ||
+        (createRes.exitCode === 0
+          ? `Missing session_id in rex api call session.create output: ${createRes.stdout.slice(0, 200)}`
+          : "");
+      return {
+        ok: false,
+        target: serverTarget,
+        command: createCmd,
+        exitCode: createRes.exitCode === 0 ? 1 : createRes.exitCode,
+        stderr: stderrDetail,
+        error: formatRexFailureMessage({
+          action: "api call session.create (pi-peers)",
+          target: sshTarget,
+          command: createCmd,
+          exitCode: createRes.exitCode === 0 ? 1 : createRes.exitCode,
+          stderr: stderrDetail,
+          missing: createRes.notFound ? "local" : undefined,
+        }),
+      };
+    });
+  })();
+
+  inFlightMap.set(serverTarget, work);
+  try {
+    return await work;
+  } finally {
+    if (inFlightMap.get(serverTarget) === work) {
+      inFlightMap.delete(serverTarget);
+    }
+  }
+}
+
+// ── Rex Block Operations (detached `session.new_block` / `wait` / `block.method` / `block.close` / `cp`) ──
+
+/** Build argv for interactive `rex -S ssh://<target> run ... -- <command...>`. Enforces zero `--env` flags. */
 export function buildRexRunArgs(
   machine: Pick<RemoteMachineRecord, "user" | "host" | "port">,
   command: readonly string[],
@@ -1007,25 +1685,125 @@ export function buildRexRunArgs(
   return args;
 }
 
-/** Launch a command in a remote Rex block (`rex -S ssh://<target> run --focus=false --keep-open --json -- ...`). */
+function truncateUtf8Bytes(input: string, maxBytes: number): string {
+  const buf = Buffer.from(input, "utf8");
+  if (buf.length <= maxBytes) return input;
+  // Walk back from UTF-8 continuation bytes so we never split a multi-byte codepoint.
+  let end = maxBytes;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end--;
+  }
+  return buf.subarray(0, end).toString("utf8");
+}
+
+/**
+ * Build the native Rex `session.new_block` payload for a detached terminal block.
+ * Enforces zero `--env` / terminal `options.env` secret persistence.
+ */
+export function buildRexNewBlockPayload(
+  sessionId: string,
+  command: readonly string[],
+  opts: RexRunOptions = {},
+): RexNewBlockPayload {
+  const sid = sessionId.trim();
+  if (!sid) {
+    throw new Error("buildRexNewBlockPayload requires a non-empty sessionId");
+  }
+  if (!Array.isArray(command) || command.length === 0) {
+    throw new Error("buildRexNewBlockPayload requires a non-empty command array");
+  }
+  if (opts.extraFlags && opts.extraFlags.length > 0) {
+    assertNoRexSecretEnvFlags(opts.extraFlags);
+  }
+  const cleanLabel = opts.label?.trim() ? opts.label.trim().slice(0, 128) : undefined;
+  const cleanIdem = opts.idempotencyKey?.trim()
+    ? truncateUtf8Bytes(opts.idempotencyKey.trim(), 128)
+    : undefined;
+  const cleanShell = opts.shell?.trim() || undefined;
+  const cleanCwd = opts.cwd?.trim() || undefined;
+
+  return {
+    session_id: sid,
+    flavor: REX_TERMINAL_SHELL_FLAVOR,
+    ...(cleanLabel ? { label: cleanLabel } : {}),
+    ...(cleanIdem ? { idempotency_key: cleanIdem } : {}),
+    options: {
+      command: [...command],
+      ...(cleanShell ? { shell: cleanShell } : {}),
+      ...(cleanCwd ? { cwd: cleanCwd } : {}),
+      exit: { on_completion: opts.keepOpen === false },
+    },
+  };
+}
+
+/**
+ * Launch a command in a **detached** remote Rex block via native `session.new_block` inside the
+ * 0-window `pi-peers` session (zero windows and zero tabs ever opened in user Rex clients).
+ *
+ * When `opts.wait === true`, waits for completion using native `rex -S <target> wait` +
+ * `rexBlockProcessStatus()` (`block.method` `process`) to obtain the exact exit code.
+ */
 export async function rexRunBlock(
-  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile">,
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile"> & { alias?: string },
   command: readonly string[],
   opts: RexRunOptions = {},
   deps: RexDeps = {},
 ): Promise<RexRunResult> {
+  if (!Array.isArray(command) || command.length === 0) {
+    throw new Error("rexRunBlock requires a non-empty command array");
+  }
+  if (opts.extraFlags && opts.extraFlags.length > 0) {
+    assertNoRexSecretEnvFlags(opts.extraFlags);
+  }
+
   const bin = deps.rexBin ?? REX_DEFAULT_BIN;
   const runRex = deps.runRex ?? defaultRunRex;
-  const target = formatRexSshTarget(machine);
-  const args = buildRexRunArgs(machine, command, opts);
-  const displayCmd = formatRexCommand(bin, args);
+  const sshTarget = formatRexSshTarget(machine);
+  const serverTarget = await resolveTargetForRexOp(machine, deps);
+  const timeoutMs = opts.timeoutMs ?? deps.timeoutMs ?? DEFAULT_REX_TIMEOUT_MS;
 
-  const res = await withRexIdentityFileEnv(machine, deps.env, (env) =>
-    runRex(bin, args, {
-      timeoutMs: opts.timeoutMs ?? deps.timeoutMs ?? DEFAULT_REX_TIMEOUT_MS,
-      env,
-    }),
-  );
+  let sessionId = opts.sessionId?.trim() || "";
+  if (!sessionId) {
+    const sessRes = await ensureRexPeersSession(machine, deps);
+    if (!sessRes.ok) {
+      return {
+        ok: false,
+        command: sessRes.command,
+        exitCode: sessRes.exitCode,
+        stderr: sessRes.stderr,
+        error: sessRes.error,
+      };
+    }
+    sessionId = sessRes.sessionId;
+  }
+
+  const invokeNewBlock = async (sid: string) => {
+    const payload = buildRexNewBlockPayload(sid, command, opts);
+    const args = ["-S", serverTarget, "api", "call", "session.new_block", JSON.stringify(payload)] as const;
+    const displayCmd = formatRexCommand(bin, args);
+    const res = await withRexIdentityFileEnv(machine, deps.env, (env) =>
+      runRex(bin, args, { timeoutMs, env }),
+    );
+    return { res, displayCmd, payload };
+  };
+
+  let attempt = await invokeNewBlock(sessionId);
+  // If a cached `pi-peers` session vanished (e.g. remote Rex restarted), evict cache and retry once.
+  if (
+    !opts.sessionId &&
+    (attempt.res.exitCode !== 0 || attempt.res.notFound) &&
+    !attempt.res.notFound &&
+    /\bsession_not_found\b/i.test(attempt.res.stderr)
+  ) {
+    invalidateRexPeersSession(serverTarget, deps);
+    const refreshed = await ensureRexPeersSession(machine, { ...deps, forceRefresh: true });
+    if (refreshed.ok) {
+      sessionId = refreshed.sessionId;
+      attempt = await invokeNewBlock(sessionId);
+    }
+  }
+
+  const { res, displayCmd } = attempt;
   const parsed = parseFirstJsonObject(res.stdout);
   const blockId = extractRexBlockId(parsed);
 
@@ -1034,16 +1812,17 @@ export async function rexRunBlock(
     const stderr =
       res.stderr.trim() ||
       (!blockId && res.exitCode === 0
-        ? `Missing block_id/block_ids in rex run --json output: ${res.stdout.slice(0, 200)}`
+        ? `Missing block_id/block_ids in rex api call session.new_block output: ${res.stdout.slice(0, 200)}`
         : "");
     return {
       ok: false,
+      sessionId,
       command: displayCmd,
       exitCode: res.exitCode === 0 ? 1 : res.exitCode,
       stderr,
       error: formatRexFailureMessage({
-        action: "run",
-        target,
+        action: "api call session.new_block",
+        target: sshTarget,
         command: displayCmd,
         exitCode: res.exitCode === 0 ? 1 : res.exitCode,
         stderr,
@@ -1052,105 +1831,237 @@ export async function rexRunBlock(
     };
   }
 
-  const sessionId =
-    (typeof parsed?.session_id === "string" && parsed.session_id.trim()) ||
-    (typeof parsed?.sessionId === "string" && parsed.sessionId.trim()) ||
-    null;
-  const windowId =
-    (typeof parsed?.window_id === "string" && parsed.window_id.trim()) ||
-    (typeof parsed?.windowId === "string" && parsed.windowId.trim()) ||
-    null;
+  if (opts.wait === true) {
+    const waitForSecs = Math.max(1, Math.ceil(timeoutMs / 1000));
+    const waitArgs = ["-S", serverTarget, "wait", "-s", sessionId, blockId, "--for", `${waitForSecs}s`, "--json"] as const;
+    const waitCmd = formatRexCommand(bin, waitArgs);
+    const waitRes = await withRexIdentityFileEnv(machine, deps.env, (env) =>
+      runRex(bin, waitArgs, { timeoutMs: timeoutMs + 5_000, env }),
+    );
+    if (waitRes.notFound) {
+      return {
+        ok: false,
+        blockId,
+        sessionId,
+        command: waitCmd,
+        exitCode: waitRes.exitCode,
+        stderr: waitRes.stderr.trim(),
+        error: formatRexFailureMessage({
+          action: `wait (${blockId})`,
+          target: sshTarget,
+          command: waitCmd,
+          exitCode: waitRes.exitCode,
+          stderr: waitRes.stderr.trim(),
+          missing: "local",
+        }),
+      };
+    }
+
+    const waitParsed = parseFirstJsonObject(waitRes.stdout);
+    const waitJsonExit =
+      typeof waitParsed?.exit_code === "number" && Number.isFinite(waitParsed.exit_code)
+        ? waitParsed.exit_code
+        : null;
+    const procStatus = await rexBlockProcessStatus(machine, blockId, { ...deps, sessionId });
+
+    let finalExitCode: number;
+    if (procStatus.ok && procStatus.lastExit !== null) {
+      finalExitCode = procStatus.lastExit;
+    } else if (waitJsonExit !== null) {
+      finalExitCode = waitJsonExit;
+    } else if (waitRes.exitCode === 124 || (procStatus.ok && procStatus.running && waitRes.exitCode !== 0)) {
+      finalExitCode = 124;
+    } else {
+      finalExitCode = waitRes.exitCode;
+    }
+
+    if (finalExitCode !== 0) {
+      const waitErrText =
+        (typeof waitParsed?.error === "string" && waitParsed.error.trim()) ||
+        waitRes.stderr.trim() ||
+        `Detached block ${blockId} exited with status ${finalExitCode}`;
+      return {
+        ok: false,
+        blockId,
+        sessionId,
+        command: waitCmd,
+        exitCode: finalExitCode,
+        stderr: waitErrText,
+        error: formatRexFailureMessage({
+          action: opts.label ? `wait (${opts.label})` : `wait (${blockId})`,
+          target: sshTarget,
+          command: waitCmd,
+          exitCode: finalExitCode,
+          stderr: waitErrText,
+        }),
+      };
+    }
+  }
 
   (deps.logger ?? defaultLog).info?.("rex_block_started", {
-    target,
+    target: serverTarget,
+    sessionId,
     blockId,
     label: opts.label ?? null,
+    idempotencyKey: opts.idempotencyKey ?? null,
     keepOpen: opts.keepOpen !== false,
+    detached: true,
   });
   return {
     ok: true,
     blockId,
     sessionId,
-    windowId,
+    windowId: null,
     raw: parsed ?? {},
     command: displayCmd,
-    exitCode: res.exitCode,
+    exitCode: 0,
   };
 }
 
-/** Capture live screen + scrollback of a remote Rex block (`rex -S ssh://<target> capture -b <blockId> --trim`). */
+function sliceCapturedLines(rawText: string, tailLines?: number): { text: string; lines: string[] } {
+  const allLines = rawText.replace(/\r\n/g, "\n").split("\n");
+  if (allLines.length > 0 && allLines[allLines.length - 1] === "") {
+    allLines.pop();
+  }
+  const lines =
+    typeof tailLines === "number" && Number.isInteger(tailLines) && tailLines > 0
+      ? allLines.slice(-tailLines)
+      : allLines;
+  return { text: lines.join("\n"), lines };
+}
+
+/**
+ * Capture live screen + scrollback of a remote Rex block:
+ * - Uses native `block.method` (`format` with `format: "text", trim: true, unwrap: true`) when `sessionId` is known,
+ * - Falls back cleanly to `rex -S <target> capture -b <blockId> --trim` when `sessionId` is unknown or `format` fails.
+ */
 export async function rexCaptureBlock(
-  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile">,
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile"> & { alias?: string },
   blockId: string,
-  opts: { tailLines?: number; timeoutMs?: number } = {},
+  opts: { tailLines?: number; timeoutMs?: number; sessionId?: string } = {},
   deps: RexDeps = {},
 ): Promise<RexCaptureResult> {
   const safeBlock = validateBlockId(blockId);
   const bin = deps.rexBin ?? REX_DEFAULT_BIN;
   const runRex = deps.runRex ?? defaultRunRex;
-  const target = formatRexSshTarget(machine);
-  const args = ["-S", target, "capture", "-b", safeBlock, "--trim"];
-  const displayCmd = formatRexCommand(bin, args);
+  const sshTarget = formatRexSshTarget(machine);
+  const serverTarget = await resolveTargetForRexOp(machine, deps);
+  const timeoutMs = opts.timeoutMs ?? deps.timeoutMs ?? 12_000;
+  const sessionId = opts.sessionId?.trim() || getCachedRexPeersSession(serverTarget, deps);
 
-  const res = await withRexIdentityFileEnv(machine, deps.env, (env) =>
-    runRex(bin, args, {
-      timeoutMs: opts.timeoutMs ?? deps.timeoutMs ?? 12_000,
+  return await withRexIdentityFileEnv(machine, deps.env, async (env) => {
+    if (sessionId) {
+      const formatPayload = {
+        session_id: sessionId,
+        block_id: safeBlock,
+        method: "format",
+        args: { format: "text", trim: true, unwrap: true },
+      };
+      const fmtArgs = ["-S", serverTarget, "api", "call", "block.method", JSON.stringify(formatPayload)] as const;
+      const fmtCmd = formatRexCommand(bin, fmtArgs);
+      const fmtRes = await runRex(bin, fmtArgs, {
+        timeoutMs,
+        env,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      if (fmtRes.exitCode === 0 && !fmtRes.notFound) {
+        const parsed = parseFirstJsonObject(fmtRes.stdout);
+        if (parsed && typeof parsed.content === "string") {
+          const { text, lines } = sliceCapturedLines(parsed.content, opts.tailLines);
+          return { ok: true, text, lines, command: fmtCmd };
+        }
+      }
+      if (fmtRes.notFound) {
+        return {
+          ok: false,
+          command: fmtCmd,
+          exitCode: fmtRes.exitCode,
+          stderr: fmtRes.stderr.trim(),
+          error: formatRexFailureMessage({
+            action: `capture (${safeBlock})`,
+            target: sshTarget,
+            command: fmtCmd,
+            exitCode: fmtRes.exitCode,
+            stderr: fmtRes.stderr.trim(),
+            missing: "local",
+          }),
+        };
+      }
+      (deps.logger ?? defaultLog).debug?.("rex_capture_format_fallback", {
+        target: serverTarget,
+        blockId: safeBlock,
+        exitCode: fmtRes.exitCode,
+        stderr: fmtRes.stderr.trim().slice(0, 160),
+      });
+    }
+
+    const args = ["-S", serverTarget, "capture", "-b", safeBlock, "--trim"];
+    const displayCmd = formatRexCommand(bin, args);
+    const res = await runRex(bin, args, {
+      timeoutMs,
       env,
       maxBuffer: 4 * 1024 * 1024,
-    }),
-  );
-  if (res.exitCode !== 0 || res.notFound) {
-    return {
-      ok: false,
-      command: displayCmd,
-      exitCode: res.exitCode,
-      stderr: res.stderr.trim(),
-      error: formatRexFailureMessage({
-        action: `capture (${safeBlock})`,
-        target,
+    });
+    if (res.exitCode !== 0 || res.notFound) {
+      return {
+        ok: false,
         command: displayCmd,
         exitCode: res.exitCode,
         stderr: res.stderr.trim(),
-        missing: res.notFound ? "local" : undefined,
-      }),
-    };
-  }
-  const allLines = res.stdout.replace(/\r\n/g, "\n").split("\n");
-  // Drop trailing single newline split artifact
-  if (allLines.length > 0 && allLines[allLines.length - 1] === "") {
-    allLines.pop();
-  }
-  const lines =
-    typeof opts.tailLines === "number" && Number.isInteger(opts.tailLines) && opts.tailLines > 0
-      ? allLines.slice(-opts.tailLines)
-      : allLines;
-  return {
-    ok: true,
-    text: lines.join("\n"),
-    lines,
-    command: displayCmd,
-  };
+        error: formatRexFailureMessage({
+          action: `capture (${safeBlock})`,
+          target: sshTarget,
+          command: displayCmd,
+          exitCode: res.exitCode,
+          stderr: res.stderr.trim(),
+          missing: res.notFound ? "local" : undefined,
+        }),
+      };
+    }
+    const { text, lines } = sliceCapturedLines(res.stdout, opts.tailLines);
+    return { ok: true, text, lines, command: displayCmd };
+  });
 }
 
-/** Query live process & `last_exit` status of a remote Rex block (`rex -S ssh://<target> block call -b <blockId> process`). */
+/**
+ * Query live process & `last_exit` status of a remote Rex block:
+ * - Uses native `block.method` (`process`) when `sessionId` is known (falling back to `rex block call -b <blockId> process`),
+ * - Uses `rex -S <target> block call -b <blockId> process` when `sessionId` is not cached.
+ */
 export async function rexBlockProcessStatus(
-  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile">,
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile"> & { alias?: string },
   blockId: string,
-  deps: RexDeps = {},
+  deps: RexDeps & { sessionId?: string } = {},
 ): Promise<RexProcessStatus | RexProcessStatusError> {
   const safeBlock = validateBlockId(blockId);
   const bin = deps.rexBin ?? REX_DEFAULT_BIN;
   const runRex = deps.runRex ?? defaultRunRex;
-  const target = formatRexSshTarget(machine);
-  const args = ["-S", target, "block", "call", "-b", safeBlock, "process"];
-  const displayCmd = formatRexCommand(bin, args);
+  const sshTarget = formatRexSshTarget(machine);
+  const serverTarget = await resolveTargetForRexOp(machine, deps);
+  const timeoutMs = deps.timeoutMs ?? 10_000;
+  const sessionId = deps.sessionId?.trim() || getCachedRexPeersSession(serverTarget, deps);
 
-  const res = await withRexIdentityFileEnv(machine, deps.env, (env) =>
-    runRex(bin, args, {
-      timeoutMs: deps.timeoutMs ?? 10_000,
-      env,
-    }),
-  );
+  const { res, displayCmd } = await withRexIdentityFileEnv(machine, deps.env, async (env) => {
+    if (sessionId) {
+      const payload = {
+        session_id: sessionId,
+        block_id: safeBlock,
+        method: "process",
+        args: {},
+      };
+      const apiArgs = ["-S", serverTarget, "api", "call", "block.method", JSON.stringify(payload)] as const;
+      const apiCmd = formatRexCommand(bin, apiArgs);
+      const apiRes = await runRex(bin, apiArgs, { timeoutMs, env });
+      if (apiRes.exitCode === 0 || apiRes.notFound || !/\b(?:not_found|session_not_found)\b/i.test(apiRes.stderr)) {
+        return { res: apiRes, displayCmd: apiCmd };
+      }
+    }
+    const cliArgs = ["-S", serverTarget, "block", "call", "-b", safeBlock, "process"];
+    const cliCmd = formatRexCommand(bin, cliArgs);
+    const cliRes = await runRex(bin, cliArgs, { timeoutMs, env });
+    return { res: cliRes, displayCmd: cliCmd };
+  });
+
   if (res.exitCode !== 0 || res.notFound) {
     return {
       ok: false,
@@ -1159,7 +2070,7 @@ export async function rexBlockProcessStatus(
       stderr: res.stderr.trim(),
       error: formatRexFailureMessage({
         action: `block call process (${safeBlock})`,
-        target,
+        target: sshTarget,
         command: displayCmd,
         exitCode: res.exitCode,
         stderr: res.stderr.trim(),
@@ -1177,7 +2088,7 @@ export async function rexBlockProcessStatus(
       stderr,
       error: formatRexFailureMessage({
         action: `block call process (${safeBlock})`,
-        target,
+        target: sshTarget,
         command: displayCmd,
         exitCode: 1,
         stderr,
@@ -1222,24 +2133,26 @@ export async function rexBlockProcessStatus(
 
 /**
  * Cleanly tear down a remote Rex block:
- * 1. Sends `rex -S ssh://<target> send-key -b <blockId> ctrl+c` (unless `sendCtrlC: false`)
- * 2. Closes the block via `rex -S ssh://<target> block close <blockId>`
+ * 1. Sends `rex -S <target> send-key -b <blockId> ctrl+c` (unless `sendCtrlC: false`)
+ * 2. Closes the block via native `api call block.close` (when `sessionId` is known, falling back to `rex block close`)
  */
 export async function rexCloseBlock(
-  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile">,
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile"> & { alias?: string },
   blockId: string,
-  opts: { sendCtrlC?: boolean; ctrlCDelayMs?: number } = {},
+  opts: { sendCtrlC?: boolean; ctrlCDelayMs?: number; sessionId?: string } = {},
   deps: RexDeps = {},
 ): Promise<RexCloseResult> {
   const safeBlock = validateBlockId(blockId);
   const bin = deps.rexBin ?? REX_DEFAULT_BIN;
   const runRex = deps.runRex ?? defaultRunRex;
-  const target = formatRexSshTarget(machine);
+  const sshTarget = formatRexSshTarget(machine);
+  const serverTarget = await resolveTargetForRexOp(machine, deps);
+  const sessionId = opts.sessionId?.trim() || getCachedRexPeersSession(serverTarget, deps);
   let ctrlCSent = false;
 
   return await withRexIdentityFileEnv(machine, deps.env, async (env) => {
     if (opts.sendCtrlC !== false) {
-      const keyArgs = ["-S", target, "send-key", "-b", safeBlock, "ctrl+c"];
+      const keyArgs = ["-S", serverTarget, "send-key", "-b", safeBlock, "ctrl+c"];
       const keyRes = await runRex(bin, keyArgs, { timeoutMs: deps.timeoutMs ?? 8_000, env });
       ctrlCSent = keyRes.exitCode === 0 && !keyRes.notFound;
       if (ctrlCSent && (opts.ctrlCDelayMs ?? 0) > 0) {
@@ -1247,9 +2160,34 @@ export async function rexCloseBlock(
       }
     }
 
-    const closeArgs = ["-S", target, "block", "close", safeBlock];
-    const closeCmd = formatRexCommand(bin, closeArgs);
-    const closeRes = await runRex(bin, closeArgs, { timeoutMs: deps.timeoutMs ?? 10_000, env });
+    let closeRes: RexExecResult;
+    let closeCmd: string;
+    if (sessionId) {
+      const apiArgs = [
+        "-S",
+        serverTarget,
+        "api",
+        "call",
+        "block.close",
+        JSON.stringify({ session_id: sessionId, block_id: safeBlock }),
+      ] as const;
+      closeCmd = formatRexCommand(bin, apiArgs);
+      closeRes = await runRex(bin, apiArgs, { timeoutMs: deps.timeoutMs ?? 10_000, env });
+      if (
+        closeRes.exitCode !== 0 &&
+        !closeRes.notFound &&
+        /\b(?:not_found|session_not_found)\b/i.test(closeRes.stderr)
+      ) {
+        const cliArgs = ["-S", serverTarget, "block", "close", safeBlock];
+        closeCmd = formatRexCommand(bin, cliArgs);
+        closeRes = await runRex(bin, cliArgs, { timeoutMs: deps.timeoutMs ?? 10_000, env });
+      }
+    } else {
+      const cliArgs = ["-S", serverTarget, "block", "close", safeBlock];
+      closeCmd = formatRexCommand(bin, cliArgs);
+      closeRes = await runRex(bin, cliArgs, { timeoutMs: deps.timeoutMs ?? 10_000, env });
+    }
+
     if (closeRes.exitCode !== 0 || closeRes.notFound) {
       return {
         ok: false,
@@ -1259,7 +2197,7 @@ export async function rexCloseBlock(
         stderr: closeRes.stderr.trim(),
         error: formatRexFailureMessage({
           action: `block close (${safeBlock})`,
-          target,
+          target: sshTarget,
           command: closeCmd,
           exitCode: closeRes.exitCode,
           stderr: closeRes.stderr.trim(),
@@ -1267,7 +2205,7 @@ export async function rexCloseBlock(
         }),
       };
     }
-    (deps.logger ?? defaultLog).info?.("rex_block_closed", { target, blockId: safeBlock, ctrlCSent });
+    (deps.logger ?? defaultLog).info?.("rex_block_closed", { target: serverTarget, blockId: safeBlock, ctrlCSent });
     return {
       ok: true,
       ctrlCSent,
@@ -1279,11 +2217,11 @@ export async function rexCloseBlock(
 }
 
 /**
- * Copy files or directories to a remote machine via `rex -S ssh://<target> cp [-r] <local...> :<remoteDest>`.
+ * Copy files or directories to a remote machine via `rex -S <target> cp [-r] <local...> :<remoteDest>`.
  * Preserves POSIX file modes (including `0o600` for secret/config files) without placing contents in argv or `--env`.
  */
 export async function rexCopyToRemote(
-  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile">,
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile"> & { alias?: string },
   localPaths: readonly string[],
   remoteDest: string,
   opts: { recursive?: boolean; timeoutMs?: number } = {},
@@ -1298,9 +2236,10 @@ export async function rexCopyToRemote(
   }
   const bin = deps.rexBin ?? REX_DEFAULT_BIN;
   const runRex = deps.runRex ?? defaultRunRex;
-  const target = formatRexSshTarget(machine);
+  const sshTarget = formatRexSshTarget(machine);
+  const serverTarget = await resolveTargetForRexOp(machine, deps);
   const remoteArg = dest.startsWith(":") ? dest : `:${dest}`;
-  const args = ["-S", target, "cp", ...(opts.recursive ? ["-r"] : []), ...localPaths, remoteArg];
+  const args = ["-S", serverTarget, "cp", ...(opts.recursive ? ["-r"] : []), ...localPaths, remoteArg];
   const displayCmd = formatRexCommand(bin, args);
 
   const res = await withRexIdentityFileEnv(machine, deps.env, (env) =>
@@ -1317,7 +2256,7 @@ export async function rexCopyToRemote(
       stderr: res.stderr.trim(),
       error: formatRexFailureMessage({
         action: "cp",
-        target,
+        target: sshTarget,
         command: displayCmd,
         exitCode: res.exitCode,
         stderr: res.stderr.trim(),
@@ -1329,46 +2268,44 @@ export async function rexCopyToRemote(
 }
 
 /**
- * Run a one-shot POSIX `/bin/sh` script on a remote machine via Rex:
- * 1. Launches `rex -S ssh://<target> run --focus=false --keep-open --wait --json -- /bin/sh -c <script>`
- * 2. Requires a valid `blockId` and captures output via `rex capture -b <blockId> --trim` (failing loud if capture fails)
- * 3. Closes the ephemeral block via `rex block close <blockId>`
+ * Run a one-shot POSIX `/bin/sh` script on a remote machine via a **detached** Rex block:
+ * 1. Creates a detached block in the 0-window `pi-peers` session via `session.new_block` and waits via `rex wait` + `block.method process`
+ * 2. Captures output via `block.method format` (with `rex capture` fallback), failing loud if capture fails
+ * 3. Closes the ephemeral detached block via `block.close` (zero tabs or windows ever opened)
  */
 export async function rexExecScript(
-  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile">,
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile"> & { alias?: string },
   script: string,
-  opts: { label?: string; timeoutMs?: number; captureOutput?: boolean } = {},
+  opts: { label?: string; timeoutMs?: number; captureOutput?: boolean; idempotencyKey?: string } = {},
   deps: RexDeps = {},
 ): Promise<
   | { ok: true; stdout: string; command: string; blockId: string }
   | { ok: false; stdout: string; stderr: string; exitCode: number; command: string; error: string }
 > {
-  const bin = deps.rexBin ?? REX_DEFAULT_BIN;
-  const runRex = deps.runRex ?? defaultRunRex;
-  const target = formatRexSshTarget(machine);
-  const args = buildRexRunArgs(machine, ["/bin/sh", "-c", script], {
-    focus: false,
-    keepOpen: true,
-    wait: true,
-    label: opts.label,
-    shell: "none",
-  });
-  const displayCmd = formatRexCommand(bin, args);
-  const res = await withRexIdentityFileEnv(machine, deps.env, (env) =>
-    runRex(bin, args, {
-      timeoutMs: opts.timeoutMs ?? deps.timeoutMs ?? DEFAULT_REX_TIMEOUT_MS,
-      env,
-    }),
+  const sshTarget = formatRexSshTarget(machine);
+  const runRes = await rexRunBlock(
+    machine,
+    ["/bin/sh", "-c", script],
+    {
+      focus: false,
+      keepOpen: true,
+      wait: true,
+      label: opts.label,
+      shell: "none",
+      timeoutMs: opts.timeoutMs,
+      idempotencyKey: opts.idempotencyKey,
+    },
+    deps,
   );
-  const parsed = parseFirstJsonObject(res.stdout);
-  const rawBlockId = extractRexBlockId(parsed);
+  const rawBlockId = runRes.ok ? runRes.blockId : (runRes.blockId ?? "");
   const blockId = SAFE_BLOCK_ID_RE.test(rawBlockId) ? rawBlockId : "";
+  const sessionId = runRes.sessionId ?? undefined;
 
   let capturedText = "";
   let captureError: { exitCode: number; stderr: string; error: string } | null = null;
   try {
     if (blockId && opts.captureOutput !== false) {
-      const cap = await rexCaptureBlock(machine, blockId, { timeoutMs: 10_000 }, deps);
+      const cap = await rexCaptureBlock(machine, blockId, { timeoutMs: 10_000, sessionId }, deps);
       if (cap.ok) {
         capturedText = cap.text;
       } else {
@@ -1377,41 +2314,40 @@ export async function rexExecScript(
     }
   } finally {
     if (blockId) {
-      await rexCloseBlock(machine, blockId, { sendCtrlC: false }, deps).catch(() => {});
+      await rexCloseBlock(machine, blockId, { sendCtrlC: false, sessionId }, deps).catch(() => {});
     }
   }
 
-  if (res.exitCode !== 0 || res.notFound) {
-    const stderrDetail = res.stderr.trim() || capturedText.trim();
+  if (!runRes.ok) {
+    const stderrDetail = runRes.stderr.trim() || capturedText.trim();
     return {
       ok: false,
       stdout: capturedText,
       stderr: stderrDetail,
-      exitCode: res.exitCode,
-      command: displayCmd,
+      exitCode: runRes.exitCode,
+      command: runRes.command,
       error: formatRexFailureMessage({
         action: opts.label ? `exec (${opts.label})` : "exec",
-        target,
-        command: displayCmd,
-        exitCode: res.exitCode,
+        target: sshTarget,
+        command: runRes.command,
+        exitCode: runRes.exitCode,
         stderr: stderrDetail,
-        missing: res.notFound ? "local" : undefined,
       }),
     };
   }
 
   if (!blockId) {
-    const detail = `Missing or invalid block_id in rex run --wait --json output: ${res.stdout.slice(0, 200)}`;
+    const detail = `Missing or invalid block_id in rex session.new_block output`;
     return {
       ok: false,
       stdout: "",
       stderr: detail,
       exitCode: 1,
-      command: displayCmd,
+      command: runRes.command,
       error: formatRexFailureMessage({
         action: opts.label ? `exec (${opts.label})` : "exec",
-        target,
-        command: displayCmd,
+        target: sshTarget,
+        command: runRes.command,
         exitCode: 1,
         stderr: detail,
       }),
@@ -1424,12 +2360,12 @@ export async function rexExecScript(
       stdout: "",
       stderr: captureError.stderr,
       exitCode: captureError.exitCode,
-      command: displayCmd,
+      command: runRes.command,
       error: captureError.error,
     };
   }
 
-  return { ok: true, stdout: capturedText, command: displayCmd, blockId };
+  return { ok: true, stdout: capturedText, command: runRes.command, blockId };
 }
 
 // ── Rex Reverse Hub Tunnel (`rex forward share`) ────────────────────
@@ -1476,7 +2412,8 @@ export async function startRexForwardShare(
     throw new Error(formatUnsupportedRemoteBackendError(machine.alias ?? machine.host, machine.backend));
   }
   const bin = deps.rexBin ?? REX_DEFAULT_BIN;
-  const target = formatRexSshTarget(machine);
+  const sshTarget = formatRexSshTarget(machine);
+  const serverTarget = await resolveTargetForRexOp(machine, deps);
   const bindAddress = opts.bindAddress ?? "*";
   const localHost = opts.localHubHost ?? "127.0.0.1";
   const bearerToken = typeof opts.allowedBearerToken === "string" ? opts.allowedBearerToken.trim() : "";
@@ -1499,7 +2436,7 @@ export async function startRexForwardShare(
   }
 
   const localUrl = `http://${localHost}:${forwardTargetPort}`;
-  const args = ["-S", target, "forward", "share", "--bind", bindAddress, localUrl];
+  const args = ["-S", serverTarget, "forward", "share", "--bind", bindAddress, localUrl];
   const displayCmd = formatRexCommand(bin, args);
   const timeoutMs = opts.timeoutMs ?? deps.timeoutMs ?? 15_000;
   const idShim = createRexIdentityFileEnv(machine, deps.env);
@@ -1532,7 +2469,7 @@ export async function startRexForwardShare(
         new Error(
           formatRexFailureMessage({
             action: "forward share",
-            target,
+            target: sshTarget,
             command: displayCmd,
             exitCode,
             stderr,
@@ -1566,7 +2503,7 @@ export async function startRexForwardShare(
       settled = true;
       clearTimeout(timer);
       (deps.logger ?? defaultLog).info?.("rex_forward_share_ready", {
-        target,
+        target: serverTarget,
         sharedUrl: parsed.origin,
         bindAddress,
       });
