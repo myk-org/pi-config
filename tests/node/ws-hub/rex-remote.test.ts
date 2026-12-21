@@ -248,6 +248,21 @@ describe("both-ends Rex detection", () => {
     assert.match(res.error ?? "", /rex server install ssh:\/\/dev@10\.0\.0\.42/);
   });
 
+  it("reports local missing without probing remote whoami when local rex is an unrelated binary", async () => {
+    const machine = makeMachine();
+    const calls: string[][] = [];
+    const runRex: RexRunner = async (_bin, args) => {
+      calls.push([...args]);
+      return { exitCode: 0, stdout: "(R)?ex 1.14.3\n", stderr: "" };
+    };
+    const res = await probeRexBothEnds(machine, { runRex });
+    assert.equal(res.ok, false);
+    assert.equal(res.localOk, false);
+    assert.equal(res.missing, "local");
+    assert.deepEqual(calls, [["version"]]);
+    assert.match(res.error ?? "", /Unrecognized 'rex' binary/);
+  });
+
   it("reports remote missing when local rex succeeds while remote whoami fails", async () => {
     const machine = makeMachine({ port: 2222 });
     const runRex: RexRunner = async (_bin, args) => {
@@ -582,6 +597,23 @@ describe("Rex transport operations", () => {
       assert.equal(res.running, false);
       assert.equal(res.lastExit, -1);
       assert.equal(res.pid, null);
+    }
+  });
+
+  it("rexBlockProcessStatus returns structured error on exit 0 with unparseable stdout", async () => {
+    const machine = makeMachine();
+    const runRex: RexRunner = async () => ({
+      exitCode: 0,
+      stdout: "not-json\n",
+      stderr: "",
+    });
+    const res = await rexBlockProcessStatus(machine, "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc", { runRex });
+    assert.equal(res.ok, false);
+    assert.equal("running" in res, false);
+    if (!res.ok) {
+      assert.equal(res.exitCode, 1);
+      assert.match(res.stderr, /Invalid JSON from rex block call process/);
+      assert.match(res.error, /Invalid JSON from rex block call process/);
     }
   });
 

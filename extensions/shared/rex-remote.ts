@@ -707,17 +707,30 @@ export async function probeLocalRex(deps: RexDeps = {}): Promise<RexLocalProbeRe
   const args = ["version"] as const;
   const command = formatRexCommand(bin, args);
   const res = await runRex(bin, args, { timeoutMs: deps.timeoutMs ?? 8_000, env: deps.env });
-  const ok = res.exitCode === 0 && !res.notFound;
+  const rawOk = res.exitCode === 0 && !res.notFound;
   const firstLine = res.stdout.trim().split(/\r?\n/)[0]?.trim() || null;
+  const combinedLower = `${res.stdout}\n${res.stderr}`.toLowerCase();
+  const isSuperlogicalRex =
+    rawOk &&
+    !combinedLower.includes("(r)?ex") &&
+    !combinedLower.includes("rexify") &&
+    /\brex\b/.test(combinedLower);
+  const ok = isSuperlogicalRex;
+  const wrongBinary = rawOk && !isSuperlogicalRex;
+  const stderr = wrongBinary
+    ? `Unrecognized 'rex' binary on PATH (expected Superlogical rex CLI, got: ${firstLine ?? "(empty output)"})`
+    : res.stderr.trim();
+  const notFound = Boolean(res.notFound) || res.exitCode === 127 || wrongBinary;
+  const exitCode = wrongBinary ? 1 : res.exitCode;
   const log = deps.logger ?? defaultLog;
-  log.debug?.("rex_local_probe", { ok, version: firstLine, exitCode: res.exitCode, notFound: Boolean(res.notFound) });
+  log.debug?.("rex_local_probe", { ok, version: firstLine, exitCode, notFound, wrongBinary });
   return {
     ok,
     version: ok ? firstLine : null,
     command,
-    exitCode: res.exitCode,
-    stderr: res.stderr.trim(),
-    notFound: Boolean(res.notFound) || res.exitCode === 127,
+    exitCode,
+    stderr,
+    notFound,
   };
 }
 
@@ -1073,7 +1086,23 @@ export async function rexBlockProcessStatus(
       }),
     };
   }
-  const parsed = parseFirstJsonObject(res.stdout) ?? {};
+  const parsed = parseFirstJsonObject(res.stdout);
+  if (!parsed) {
+    const stderr = `Invalid JSON from rex block call process: ${res.stdout.trim().slice(0, 200) || "(empty output)"}`;
+    return {
+      ok: false,
+      command: displayCmd,
+      exitCode: 1,
+      stderr,
+      error: formatRexFailureMessage({
+        action: `block call process (${safeBlock})`,
+        target,
+        command: displayCmd,
+        exitCode: 1,
+        stderr,
+      }),
+    };
+  }
   const rawLastExitField = parsed.last_exit ?? parsed.lastExit;
   const lastExitObj =
     rawLastExitField && typeof rawLastExitField === "object" && !Array.isArray(rawLastExitField)
