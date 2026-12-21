@@ -1730,4 +1730,128 @@ describe("pr-retro structured lesson parsing & distillation (issue #1968)", () =
 		assert.equal(all.find((c) => c.id === id1)?.evidenceCount, 3);
 		assert.equal(all.find((c) => c.id === id2)?.text, "Candidate two");
 	});
+
+	it("runs the full real collectPrRetro -> registerPrRetro -> memory -> promotions -> mark-done E2E pipeline across two merged PRs", async () => {
+		mkdirSync(join(tmpRepo, ".pi"), { recursive: true });
+		writeFileSync(join(tmpRepo, ".pi", "pi-config-settings.json"), JSON.stringify({ pr_retro_on_merge: true }));
+		clearSettingsCache();
+
+		const tmpSessions = makeTempDir("pi-pr-retro-e2e-sessions-");
+		try {
+			const lessonText = "Run check:arch and typecheck before pushing cross-module changes";
+			const spawnedPrompts: string[] = [];
+			const { pi, handlers } = createFakePi();
+
+			withSubagentChildEnv(undefined, () => {
+				registerPrRetro(
+					pi,
+					(_name, task, _cwd, agents, opts) => {
+						assert.deepEqual(agents[0]?.tools, ["read"]);
+						spawnedPrompts.push(task);
+						const prMatch = task.match(/PR #(\d+)/);
+						const prNum = prMatch ? Number(prMatch[1]) : 0;
+						setImmediate(() => {
+							opts?.onComplete?.({
+								text: [
+									`# PR #${prNum} Retro`,
+									"- Automated checks finding.",
+									"",
+									"```pr-retro-lessons",
+									JSON.stringify([
+										{
+											category: "mistake",
+											text: lessonText,
+											trigger: "bash_contains git push",
+											action: "warn",
+											destination: "enforcement",
+										},
+									]),
+									"```",
+								].join("\n"),
+								isError: false,
+							});
+						});
+						return { id: `e2e-${prNum}` };
+					},
+					{
+						argv: ["node", "pi"],
+						runCollector: async (p) =>
+							collectPrRetro({
+								pr: p.prNumber ? String(p.prNumber) : null,
+								cwd: p.cwd,
+								repo: p.repo,
+								sessionsDir: tmpSessions,
+								markDone: Boolean(p.markDone),
+								execFn: () => {
+									throw new Error("unexpected git/gh shell exec in offline E2E test");
+								},
+								prDataOverride: p.markDone
+									? null
+									: {
+											pr: makeSamplePr({ number: p.prNumber ?? 951 }),
+											inlineComments: [],
+											repoSlug: p.repo ?? "myk-org/pi-config",
+										},
+							}) as unknown as CollectorResult,
+					},
+				);
+				return undefined;
+			});
+
+			const toolResult = handlers.get("tool_result")?.[0];
+			assert.ok(toolResult);
+			const dataDir = join(tmpRepo, ".pi", "data");
+
+			// Merge PR #951 — real collector collects digest, writes report, distills memory, marks done
+			toolResult(
+				{
+					toolName: "bash",
+					isError: false,
+					input: { command: "gh pr merge https://github.com/myk-org/pi-config/pull/951 --squash" },
+					content: [{ type: "text", text: "✓ Merged pull request #951" }],
+				},
+				{ cwd: tmpRepo },
+			);
+			for (let i = 0; i < 60 && !isAlreadyRetroed(loadRetroState(dataDir), "myk-org/pi-config#951"); i += 1) {
+				await new Promise((r) => setTimeout(r, 25));
+			}
+			assert.equal(isAlreadyRetroed(loadRetroState(dataDir), "myk-org/pi-config#951"), true);
+			assert.equal(existsSync(join(dataDir, "retros", "pr-951.md")), true);
+			assert.equal(loadPromotions(tmpRepo).length, 0);
+
+			// Merge PR #952 — reinforces memory and promotes proposed candidate into .pi/memory/promotions.md
+			toolResult(
+				{
+					toolName: "bash",
+					isError: false,
+					input: { command: "gh pr merge https://github.com/myk-org/pi-config/pull/952 --squash" },
+					content: [{ type: "text", text: "✓ Merged pull request #952" }],
+				},
+				{ cwd: tmpRepo },
+			);
+			for (let i = 0; i < 60 && !isAlreadyRetroed(loadRetroState(dataDir), "myk-org/pi-config#952"); i += 1) {
+				await new Promise((r) => setTimeout(r, 25));
+			}
+
+			assert.equal(spawnedPrompts.length, 2);
+			assert.equal(isAlreadyRetroed(loadRetroState(dataDir), "myk-org/pi-config#952"), true);
+			assert.equal(existsSync(join(dataDir, "retros", "pr-952.md")), true);
+
+			const hash = entryHash(`- [mistake] ${lessonText}`);
+			const score = loadScores(tmpRepo).entries[hash];
+			assert.equal(score?.derivedFrom, "pr-retro:pr-951;myk-org/pi-config");
+			assert.equal(score?.evidenceCount, 2);
+			assert.equal(score?.supportVerified, false);
+
+			const promotions = loadPromotions(tmpRepo);
+			assert.equal(promotions.length, 1);
+			assert.equal(promotions[0]?.destination, "enforcement");
+			assert.equal(promotions[0]?.status, "proposed");
+			assert.equal(promotions[0]?.evidenceCount, 2);
+			assert.doesNotMatch(buildCompactionMemoryContext(tmpRepo, 2000), new RegExp(lessonText));
+			assert.match(buildSituationReport(tmpRepo, 2000), /unverified pr-retro hint/);
+		} finally {
+			rmSync(tmpSessions, { recursive: true, force: true });
+		}
+	});
 });
