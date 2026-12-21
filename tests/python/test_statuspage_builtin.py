@@ -3214,6 +3214,140 @@ def test_collect_coms_peers_returns_empty_when_pi_ws_unreachable(
     assert sp.collect_coms_peers(repo) == []
 
 
+def test_collect_coms_peers_marks_active_async_subagent_workload_busy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Active async subagents in workload mark an otherwise idle peer busy and sort it ahead of idle peers."""
+    repo = tmp_path / "demo-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+
+    malformed_cases: list[tuple[str, Any]] = [
+        ("bad-bool", {"agents": True, "tasks": 1, "crons": 0}),
+        ("bad-neg", {"agents": -1, "tasks": -2, "crons": -3}),
+        ("bad-str", {"agents": "bad", "tasks": "1", "crons": False}),
+        ("bad-num-str", {"agents": "2"}),
+        ("bad-none", {"agents": None}),
+        ("bad-non-dict", "bad"),
+    ]
+
+    raw_peers: list[dict[str, Any]] = [
+        {
+            "name": "a-idle-worker",
+            "project": slug,
+            "alive": True,
+            "supervised": True,
+            "busy": False,
+            "status": "idle",
+            "cwd": str(repo),
+            "workload": {"agents": 0, "tasks": 2, "crons": 0},
+        },
+        {
+            "name": "z-subagent-worker",
+            "project": slug,
+            "alive": True,
+            "supervised": True,
+            "busy": False,
+            "status": "idle",
+            "cwd": str(repo),
+            "workload": {"agents": 1, "tasks": 2, "crons": 0},
+        },
+        *[
+            {
+                "name": name,
+                "project": slug,
+                "alive": True,
+                "supervised": True,
+                "busy": False,
+                "status": "idle",
+                "cwd": str(repo),
+                "workload": workload,
+            }
+            for name, workload in malformed_cases
+        ],
+    ]
+
+    def fake_fetch(url_path: str, **_kw: Any) -> Any:
+        if url_path.startswith("/api/coms/peers?"):
+            return {"project": slug, "peers": raw_peers}
+        return None
+
+    monkeypatch.setattr(sp, "_fetch_pi_ws_json", fake_fetch)
+    peers = sp.collect_coms_peers(repo)
+    by_name = {p["name"]: p for p in peers}
+
+    assert peers[0]["name"] == "z-subagent-worker"
+    assert all(not p["busy"] for p in peers[1:])
+
+    active = by_name["z-subagent-worker"]
+    assert active["busy"] is True
+    assert active["workload"] == {"tasks": 2, "agents": 1, "crons": 0}
+
+    idle = by_name["a-idle-worker"]
+    assert idle["busy"] is False
+    assert idle["workload"] == {"tasks": 2, "agents": 0, "crons": 0}
+
+    for name, _workload in malformed_cases:
+        peer = by_name[name]
+        assert peer["busy"] is False
+        assert peer["workload"]["agents"] == 0
+
+
+def test_summary_lines_skips_peer_with_running_async_subagents_even_when_busy_false() -> None:
+    """Peers running async subagents are skipped from idle-peer warnings and marked peer_busy on matched PRs."""
+    pr: dict[str, Any] = {
+        "number": 1995,
+        "branch": "fix/issue-1995",
+        "qodo_approved": False,
+        "qodo": {"available": True, "open": 2},
+        "watched_failed": ["pytest"],
+        "ready_for_user": False,
+    }
+    payload: dict[str, Any] = {
+        "summary": {"open": 1, "ready_for_user": 0, "failing_check": 1},
+        "prs": [pr],
+        "coms_peers": [
+            {
+                "name": "active-subagents",
+                "pr": 1995,
+                "busy": False,
+                "workload": {"agents": 1, "tasks": 2, "crons": 0},
+            },
+            {
+                "name": "idle-zero-agents",
+                "pr": 1995,
+                "busy": False,
+                "workload": {"agents": 0, "tasks": 2, "crons": 0},
+            },
+            {"name": "idle-bool-agents", "pr": 1995, "busy": False, "workload": {"agents": True}},
+            {"name": "idle-neg-agents", "pr": 1995, "busy": False, "workload": {"agents": -1}},
+            {"name": "idle-str-agents", "pr": 1995, "busy": False, "workload": {"agents": "bad"}},
+        ],
+    }
+
+    digest = sp.summary_lines(payload)
+    idle_lines = [line for line in digest.splitlines() if line.startswith("idle peer with work:")]
+
+    assert not any("active-subagents" in line for line in idle_lines)
+    for expected_idle in ("idle-zero-agents", "idle-bool-agents", "idle-neg-agents", "idle-str-agents"):
+        assert (
+            f"idle peer with work: {expected_idle} (PR #1995 — 2 open Qodo finding(s), CI failed (pytest))"
+            in idle_lines
+        )
+
+    matched_report: dict[str, Any] = {"number": 1995, "branch": "fix/issue-1995"}
+    matched_peer: dict[str, Any] = {
+        "name": "active-subagents",
+        "branch": "fix/issue-1995",
+        "busy": False,
+        "workload": {"agents": 1, "tasks": 2, "crons": 0},
+    }
+    sp.match_peers_to_prs([matched_peer], [matched_report], "")
+    assert matched_peer["pr"] == 1995
+    assert matched_report["peer"] == "active-subagents"
+    assert matched_report["peer_busy"] is True
+
+
 # ── Resilient gh_json(), Last-Known-Good Preservation & Stale UI (#1699) ──
 
 
