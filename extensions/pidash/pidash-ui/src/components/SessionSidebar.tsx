@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { GitBranch, Circle, Pause, PanelLeftClose, ChevronRight, ChevronDown, Folder, Settings, Pencil, Plus, Sun, Moon, Pin, PinOff, Archive, ArchiveRestore, RotateCw } from "lucide-react";
 import { Badge } from "@ui/badge";
 import { Button } from "@ui/button";
+import { Popover, PopoverContent, PopoverTrigger } from "@ui/popover";
+import { CopyButton } from "@/components/CopyButton";
 import { NotificationSettings } from "@/components/NotificationSettings";
 import { cn } from "@/lib/utils";
 import type { SessionInfo, NotificationPreferences } from "@/types";
@@ -39,6 +41,20 @@ function compactModelLabel(model: string | undefined): string {
   const trimmed = (model || "").trim();
   if (!trimmed) return "";
   return trimmed.split("/").filter(Boolean).pop() || trimmed;
+}
+
+interface DaemonPiWsInfo {
+  running: boolean;
+  healthy: boolean;
+  status: string;
+  port: number | null;
+  bind: string;
+  pid: number | null;
+  sessions: number;
+  peers: number;
+  clients: number;
+  protocolVersion: number | null;
+  url: string | null;
 }
 
 interface Props {
@@ -143,6 +159,79 @@ export function SessionSidebar({
   const [editName, setEditName] = useState("");
   const [archivedSectionOpen, setArchivedSectionOpen] = useState(false);
   const [theme, setThemeState] = useState<Theme>(() => loadTheme());
+  const [daemonPiWs, setDaemonPiWs] = useState<DaemonPiWsInfo | null>(null);
+  const [piWsOpen, setPiWsOpen] = useState(false);
+  const lastPiWsFetchAtRef = useRef<number>(0);
+  const piWsFetchSeqRef = useRef<number>(0);
+  const piWsAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef<boolean>(true);
+
+  const fetchPiWs = useCallback((opts?: { minIntervalMs?: number }) => {
+    const minIntervalMs = opts?.minIntervalMs ?? 0;
+    const now = Date.now();
+    if (minIntervalMs > 0 && now - lastPiWsFetchAtRef.current < minIntervalMs) return;
+    lastPiWsFetchAtRef.current = now;
+    const seq = ++piWsFetchSeqRef.current;
+    piWsAbortRef.current?.abort();
+    const controller = new AbortController();
+    piWsAbortRef.current = controller;
+    fetch("/api/daemons", { cache: "no-store", signal: controller.signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!mountedRef.current || seq !== piWsFetchSeqRef.current || !data) return;
+        const ws = data?.piWs;
+        if (ws && typeof ws === "object") {
+          setDaemonPiWs({
+            running: Boolean(ws.running),
+            healthy: Boolean(ws.healthy),
+            status: typeof ws.status === "string" ? ws.status : ws.running ? "ok" : "stopped",
+            port: typeof ws.port === "number" ? ws.port : null,
+            bind: typeof ws.bind === "string" ? ws.bind : "127.0.0.1",
+            pid: typeof ws.pid === "number" ? ws.pid : null,
+            sessions: typeof ws.sessions === "number" ? ws.sessions : 0,
+            peers: typeof ws.peers === "number" ? ws.peers : 0,
+            clients: typeof ws.clients === "number" ? ws.clients : 0,
+            protocolVersion: typeof ws.protocolVersion === "number" ? ws.protocolVersion : null,
+            url: typeof ws.url === "string" ? ws.url : null,
+          });
+        } else {
+          setDaemonPiWs(null);
+        }
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || (err && typeof err === "object" && (err as { name?: string }).name === "AbortError")) {
+          return;
+        }
+        if (!mountedRef.current || seq !== piWsFetchSeqRef.current) return;
+        log.warn("failed to fetch pi-ws-server status", { err: err instanceof Error ? err.message : String(err) });
+        setDaemonPiWs(null);
+      });
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      piWsAbortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (collapsed) return;
+    fetchPiWs();
+    const onFocus = () => fetchPiWs({ minIntervalMs: 1500 });
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        fetchPiWs({ minIntervalMs: 1500 });
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [collapsed, connected, fetchPiWs]);
   const { pinned, groups: sortedGroups, archived, subagentsByParent, orphanSubagents } = useMemo(
     () => partitionSidebarSessions(sessions, {
       pinnedIds: pinnedSessionIds ?? EMPTY_SESSION_IDS,
@@ -687,9 +776,75 @@ export function SessionSidebar({
 
   return (
     <div className="flex flex-col h-full border-r border-border min-w-0 overflow-hidden">
-      <div className="flex items-center justify-between px-3 py-2.5 border-b border-border shrink-0 min-w-0">
-        <span className="text-sm font-bold text-primary">pidash</span>
-        <span className="flex items-center gap-2">
+      <div data-testid="sidebar-header" className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1.5 px-3 py-2 border-b border-border shrink-0 min-w-0">
+        <span className="flex items-center gap-1.5 min-w-0 shrink-0">
+          <span className="text-sm font-bold text-primary">pidash</span>
+          {daemonPiWs && (
+            <div
+              data-testid="pidash-piws-status"
+              className="relative inline-flex items-center shrink-0"
+              title={`pi-ws-server: ${daemonPiWs.running ? `running on ${daemonPiWs.bind}:${daemonPiWs.port}` : "stopped"}`}
+            >
+              <Popover
+                open={piWsOpen}
+                onOpenChange={(next) => {
+                  setPiWsOpen(next);
+                  if (next) fetchPiWs({ minIntervalMs: 1500 });
+                }}
+              >
+                <PopoverTrigger
+                  className={cn(
+                    "inline-flex items-center gap-1 text-[11px] leading-none whitespace-nowrap shrink-0 cursor-pointer hover:text-foreground transition-colors",
+                    daemonPiWs.running ? "text-emerald-600 dark:text-emerald-400" : "text-muted-foreground/75",
+                  )}
+                >
+                  <span aria-hidden="true">{daemonPiWs.running ? "●" : "○"}</span>
+                  <span>ws{daemonPiWs.running ? ` · ${daemonPiWs.sessions}` : ""}</span>
+                </PopoverTrigger>
+                <PopoverContent side="bottom" className="w-72 whitespace-normal bg-popover text-popover-foreground border border-border shadow-xl">
+                  <div data-testid="pidash-piws-popover" className="text-xs space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-foreground">pi-ws-server</span>
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={cn(
+                            "px-1.5 py-0.5 rounded text-[10px] font-medium",
+                            daemonPiWs.running
+                              ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                              : "bg-muted text-muted-foreground",
+                          )}
+                        >
+                          {daemonPiWs.running ? "running" : "stopped"}
+                        </span>
+                        <CopyButton
+                          text={JSON.stringify(daemonPiWs, null, 2)}
+                          label="Copy"
+                          title="Copy pi-ws-server status JSON"
+                        />
+                      </div>
+                    </div>
+                    <div className="space-y-1 text-[11px] font-mono text-muted-foreground break-all">
+                      <div>bind: <span className="text-foreground">{daemonPiWs.bind}</span></div>
+                      <div>port: <span className="text-foreground">{daemonPiWs.port ?? "—"}</span></div>
+                      {daemonPiWs.url && (
+                        <div>url: <span className="text-foreground">{daemonPiWs.url}</span></div>
+                      )}
+                      <div>
+                        sessions: <span className="text-foreground">{daemonPiWs.sessions}</span>
+                        {" · "}peers: <span className="text-foreground">{daemonPiWs.peers}</span>
+                        {" · "}clients: <span className="text-foreground">{daemonPiWs.clients}</span>
+                      </div>
+                      {daemonPiWs.protocolVersion !== null && (
+                        <div>protocol: <span className="text-foreground">v{daemonPiWs.protocolVersion}</span></div>
+                      )}
+                    </div>
+                  </div>
+                </PopoverContent>
+              </Popover>
+            </div>
+          )}
+        </span>
+        <span className="flex items-center gap-1 shrink-0 ml-auto">
           <Circle className={cn("h-2 w-2 fill-current", connected ? "text-green-500" : "text-red-500")} />
           {onNewSession && (
             <Button variant="ghost" size="sm" className="h-6 w-6 p-0 text-muted-foreground hover:text-primary" onClick={onNewSession} title="New session">
