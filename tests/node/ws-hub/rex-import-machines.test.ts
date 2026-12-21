@@ -39,6 +39,7 @@ import {
 import { createMachinesHandler } from "../../../scripts/ws-hub/machines-handler.ts";
 import type { WsHubRpcContext } from "../../../scripts/ws-hub/hub.ts";
 import { openComsMachinesOverlay, type ComsMachinesOverlayDeps } from "../../../extensions/coms/coms-machines-ui.ts";
+import { triggerSettingsRexAutoImport } from "../../../extensions/orchestrator/settings-tui.ts";
 import { collectMachines, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
 import { authorizeBrowserMachinesAction } from "../../../scripts/pidash-server.ts";
 import { testPidashBrowserProof, testTuiSettingsProof } from "../helpers/settings-auth.js";
@@ -1284,6 +1285,60 @@ describe("TUI /coms-machines auto-import, manual R, and duplicate-on-add notice 
     });
     assert.equal(opened, true);
     assert.ok(Date.now() - started < 1000, "overlay should not stall waiting for slow auto-import");
+  });
+
+  it("triggers best-effort machines.import_rex on /pi-config-settings open when remote_machines_enabled is true", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "settings-tui-rex-auto-"));
+    tmpDirs.push(tmp);
+    const settingsPath = path.join(tmp, "pi-config-settings.json");
+    fs.writeFileSync(settingsPath, JSON.stringify({ remote_machines_enabled: true }), "utf8");
+    setGlobalSettingsPath(settingsPath);
+    clearSettingsCache();
+
+    const rpcCalls: Array<{ domain: string; method: string; params: any }> = [];
+    let importedCount = 0;
+    const count = await triggerSettingsRexAutoImport({
+      cwd: tmp,
+      authProof: testTuiSettingsProof("settings-tui-test"),
+      getWsHubClient: () => ({
+        isConnected: () => true,
+        getSessionId: () => "sess-settings-2007",
+        rpc: async (domain: string, method: string, params: any) => {
+          rpcCalls.push({ domain, method, params });
+          return {
+            ok: true,
+            imported: [{ alias: "studio", enabled: false }],
+          } as any;
+        },
+      }),
+      onImported: (n) => {
+        importedCount = n;
+      },
+    });
+
+    assert.equal(count, 1);
+    assert.equal(importedCount, 1);
+    assert.equal(rpcCalls.length, 1);
+    assert.equal(rpcCalls[0]!.domain, "machines");
+    assert.equal(rpcCalls[0]!.method, "import_rex");
+    assert.equal(rpcCalls[0]!.params.auto, true);
+    assert.equal(typeof rpcCalls[0]!.params._settingsAuth, "string");
+
+    // Disabled remote_machines_enabled skips RPC cleanly
+    fs.writeFileSync(settingsPath, JSON.stringify({ remote_machines_enabled: false }), "utf8");
+    clearSettingsCache();
+    const skippedCount = await triggerSettingsRexAutoImport({
+      cwd: tmp,
+      authProof: testTuiSettingsProof("settings-tui-test"),
+      getWsHubClient: () => ({
+        isConnected: () => true,
+        getSessionId: () => "sess-settings-2007",
+        rpc: async () => {
+          throw new Error("should not call rpc when disabled");
+        },
+      }),
+    });
+    assert.equal(skippedCount, 0);
   });
 });
 

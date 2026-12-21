@@ -7,6 +7,8 @@
  */
 
 import { createLogger } from "../shared/logger.js";
+import { publishedWsHubClient } from "../shared/session-bridge.js";
+import type { WsHubClient } from "../shared/ws-hub-client.js";
 import {
   dismissTooltip,
   showTooltip,
@@ -38,6 +40,7 @@ import {
   clearSettingsCache,
   cloneDefaultValue,
   getSettingEnvValue,
+  isRemoteMachinesEnabled,
   loadSettingsSourceSnapshot,
   resolveSettingForScope,
   getFilePathForScope,
@@ -48,6 +51,8 @@ import {
 } from "./project-settings.js";
 import {
   authorizeInteractiveTuiSettingsMutation,
+  buildSettingsRpcSessionBinding,
+  mintSettingsRpcAuth,
   mutateSetting,
   type SettingsMutationProof,
 } from "./settings-authority.js";
@@ -816,6 +821,18 @@ export class SettingsOverlay implements Component {
     this.statusBanner = null;
   }
 
+  /** Refresh rendered setting values after a background update (e.g. Rex auto-import) without disrupting the user. */
+  public refreshAfterExternalChange(bannerText?: string, level: "warning" | "error" | "info" = "info"): void {
+    clearSettingsCache();
+    this.allSearchItemsCache = null;
+    if (bannerText) {
+      this.setStatusBanner(bannerText, level);
+    }
+    this.rebuild();
+    this.invalidate();
+    this.tui.requestRender();
+  }
+
   private createSettingsList(items: SettingItem[], isSearchMode: boolean): SettingsList {
     const rows = this.tui.terminal.rows || 30;
     const maxVisible = Math.max(5, Math.min(20, rows - 13));
@@ -1462,6 +1479,58 @@ export class SettingsOverlay implements Component {
   }
 }
 
+// ── Background Rex auto-import when opening Settings ────────────
+
+export interface SettingsRexAutoImportOptions {
+  cwd: string;
+  authProof: SettingsMutationProof;
+  getWsHubClient?: () => Pick<WsHubClient, "isConnected" | "getSessionId" | "rpc"> | null;
+  onImported?: (count: number) => void;
+  timeoutMs?: number;
+}
+
+/**
+ * Trigger a non-blocking, best-effort `machines.import_rex` (`auto: true`) over `pi-ws-server`
+ * when `/pi-config-settings` opens and `remote_machines_enabled` is true (#2007).
+ */
+export async function triggerSettingsRexAutoImport(opts: SettingsRexAutoImportOptions): Promise<number> {
+  if (!isRemoteMachinesEnabled(opts.cwd)) return 0;
+  const hub = opts.getWsHubClient ? opts.getWsHubClient() : publishedWsHubClient();
+  if (!hub || !hub.isConnected()) return 0;
+  let settingsAuth: string;
+  try {
+    settingsAuth = mintSettingsRpcAuth(opts.authProof, {
+      action: "machines.import_rex",
+      binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
+    });
+  } catch (err) {
+    log.debug("settings_rex_auto_import_auth_skipped", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return 0;
+  }
+  try {
+    const res = await hub.rpc<{ ok?: boolean; imported?: unknown[] }>(
+      "machines",
+      "import_rex",
+      { auto: true, _settingsAuth: settingsAuth },
+      { timeoutMs: opts.timeoutMs ?? 4_000 },
+    );
+    const importedCount = res?.ok && Array.isArray(res.imported) ? res.imported.length : 0;
+    if (importedCount > 0) {
+      clearSettingsCache();
+      log.info("settings_rex_auto_imported", { count: importedCount });
+      opts.onImported?.(importedCount);
+    }
+    return importedCount;
+  } catch (err) {
+    log.debug("settings_rex_auto_import_failed", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return 0;
+  }
+}
+
 // ── Main command handler ────────────────────────────────────────
 
 export async function openSettingsTui(ctx: ExtensionCommandContext, pi?: ExtensionAPI): Promise<void> {
@@ -1484,19 +1553,40 @@ export async function openSettingsTui(ctx: ExtensionCommandContext, pi?: Extensi
   // One backup per visit, not per keystroke-saved value.
   beginSettingsEditSession();
   try {
+    let activeOverlay: SettingsOverlay | null = null;
+    let overlayClosed = false;
+
+    // Non-blocking best-effort Rex auto-import on every Settings open (#2007).
+    void triggerSettingsRexAutoImport({
+      cwd,
+      authProof: auth.proof,
+      onImported: (count) => {
+        const banner = `Imported ${count} remote Rex machine${count === 1 ? "" : "s"} (disabled) — open Remote Machines to enable`;
+        try { pi?.events?.emit?.("orchestrator:settings-changed", { key: "remote_machines", cwd }); } catch {}
+        if (!overlayClosed && activeOverlay) {
+          activeOverlay.refreshAfterExternalChange(banner, "info");
+        } else if (!overlayClosed) {
+          initialStatusBanner = { text: banner, level: "info" };
+        }
+      },
+    });
+
     for (;;) {
       // Clear cached settings so TUI always shows fresh values on open and return
       clearSettingsCache();
       let pendingRemoteMachines: SettingsOverlayResumeState | null = null;
       await ctx.ui.custom<undefined>(
-        (tui, theme, _kb, done) =>
-          new SettingsOverlay(
+        (tui, theme, _kb, done) => {
+          const overlay = new SettingsOverlay(
             tui,
             theme,
             cwd,
             modelRegistry,
             resumeState.editScope,
-            done,
+            (val) => {
+              activeOverlay = null;
+              done(val);
+            },
             (msg, level) => ctx.ui.notify(msg, level),
             (key) => {
               try { pi?.events?.emit?.("orchestrator:settings-changed", { key, cwd }); } catch {}
@@ -1509,14 +1599,22 @@ export async function openSettingsTui(ctx: ExtensionCommandContext, pi?: Extensi
               authProof: auth.proof,
               onOpenRemoteMachines: (state) => {
                 pendingRemoteMachines = state;
+                activeOverlay = null;
                 done(undefined);
               },
             },
-          ),
+          );
+          activeOverlay = overlay;
+          return overlay;
+        },
         OVERLAY_OPTS,
       );
+      activeOverlay = null;
       initialStatusBanner = undefined;
-      if (!pendingRemoteMachines) break;
+      if (!pendingRemoteMachines) {
+        overlayClosed = true;
+        break;
+      }
 
       resumeState = pendingRemoteMachines;
       const req: OpenRemoteMachinesEventPayload = { ctx };
