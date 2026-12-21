@@ -23,7 +23,6 @@ SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 from install_sources import (  # noqa: E402
-    MYK_PI_TOOLS_INSTALL_CMD,
     NPM_FILES_FORBIDDEN_TREES,
     NPM_FILES_REQUIRED,
     NPM_PACK_REQUIRED_PATHS,
@@ -913,7 +912,6 @@ def test_install_py_runs_standalone_without_install_sources(tmp_path: Path) -> N
         f"legacy_cfg = {legacy_cfg!r}",
         f"legacy_vtx = {legacy_vtx!r}",
         "print(json.dumps({",
-        "  'MYK_PI_TOOLS_INSTALL_CMD': mod.MYK_PI_TOOLS_INSTALL_CMD,",
         "  'PI_CONFIG_NPM': mod.PI_CONFIG_NPM,",
         "  'PI_VERTEX_NPM': mod.PI_VERTEX_NPM,",
         "  'cfg_migrate': mod.should_migrate_pi_config_to_npm(legacy_cfg),",
@@ -933,7 +931,6 @@ def test_install_py_runs_standalone_without_install_sources(tmp_path: Path) -> N
     assert sync_proc.returncode == 0, sync_proc.stderr
     data = json.loads(sync_proc.stdout)
     assert data == {
-        "MYK_PI_TOOLS_INSTALL_CMD": MYK_PI_TOOLS_INSTALL_CMD,
         "PI_CONFIG_NPM": PI_CONFIG_NPM,
         "PI_VERTEX_NPM": PI_VERTEX_NPM,
         "cfg_migrate": should_migrate_pi_config_to_npm(legacy_cfg),
@@ -2019,3 +2016,18 @@ def test_install_gh_runs_detected_package_manager(monkeypatch: pytest.MonkeyPatc
     ]
     assert seen_pairs[0][1]["env"]["DEBIAN_FRONTEND"] == "noninteractive"
     assert seen_pairs[1][1]["env"]["DEBIAN_FRONTEND"] == "noninteractive"
+
+
+def test_myk_pi_tools_not_installed_globally(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    install_sources = importlib.import_module("install_sources")
+    monkeypatch.delenv("QODO_HOME", raising=False)
+    monkeypatch.setattr(install, "_run_quiet", lambda _cmd: "")
+    monkeypatch.setattr(install.shutil, "which", lambda _name: None)
+
+    steps = install.build_steps(_prereqs())
+    tool_names = [tool.name for step in steps for tool in step.tools]
+    assert "myk-pi-tools" not in tool_names
+    assert not hasattr(install_sources, "MYK_PI_TOOLS_INSTALL_CMD")
+    assert not hasattr(install, "MYK_PI_TOOLS_INSTALL_CMD")

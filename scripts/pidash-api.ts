@@ -166,7 +166,9 @@ const SKILL_MAINTENANCE_MARKER_RE = /^\s*skill-maintenance\s*:\s*auto(?:\s+#.*|\
 const TRAIL_STALE_SKEW_MS = 5_000;
 const HEALTH_PROBE_TIMEOUT_MS = 300;
 const VERSION_CACHE_TTL_MS = 60_000;
+const VERSION_MISS_CACHE_TTL_MS = 10_000;
 const VERSION_CMD_TIMEOUT_MS = 1_500;
+const UVX_VERSION_CMD_TIMEOUT_MS = 15_000;
 const DEFAULT_SIDECAR_PORT = 9100;
 const MEMORY_SCORING_STORE_KEY = "memory-scoring";
 const MEMORY_LINT_STORE_KEY = "memory-lint";
@@ -3043,28 +3045,42 @@ export function collectSecurity(deps: PidashApiDeps, cwd: string, opts: { remote
 }
 
 export function createVersionCollector(deps: PidashApiDeps) {
-  let cache: { at: number; value: { pi: string | null; mykPiTools: string | null } } | null = null;
+  let cache: { at: number; ttlMs: number; value: { pi: string | null; mykPiTools: string | null } } | null = null;
+  let inFlight: Promise<{ pi: string | null; mykPiTools: string | null }> | null = null;
   const packageRoot = deps.packageRoot ?? defaultPackageRoot();
   const execCmd = deps.execVersionCmd ?? defaultExecVersionCmd;
 
   return async function collectVersion() {
-    const now = (deps.now ?? Date.now)();
+    const nowFn = deps.now ?? Date.now;
+    const now = nowFn();
     const runtimePi = getPiVersion();
 
     let pi = runtimePi;
     let mykPiTools: string | null = null;
 
-    if (cache && now - cache.at < VERSION_CACHE_TTL_MS) {
+    if (cache && now - cache.at < cache.ttlMs) {
       pi = pi ?? cache.value.pi;
       mykPiTools = cache.value.mykPiTools;
     } else {
-      const [cliPi, cliTools] = await Promise.all([
-        pi ? Promise.resolve(pi) : execCmd("pi", ["--version"], VERSION_CMD_TIMEOUT_MS),
-        execCmd("myk-pi-tools", ["--version"], VERSION_CMD_TIMEOUT_MS),
-      ]);
-      pi = cliPi;
-      mykPiTools = cliTools;
-      cache = { at: now, value: { pi, mykPiTools } };
+      if (!inFlight) {
+        const probePi = runtimePi;
+        inFlight = Promise.all([
+          probePi ? Promise.resolve(probePi) : execCmd("pi", ["--version"], VERSION_CMD_TIMEOUT_MS),
+          execCmd("uvx", ["myk-pi-tools@latest", "--version"], UVX_VERSION_CMD_TIMEOUT_MS),
+        ])
+          .then(([cliPi, cliTools]) => {
+            const value = { pi: cliPi, mykPiTools: cliTools };
+            const ttlMs = cliTools !== null ? VERSION_CACHE_TTL_MS : VERSION_MISS_CACHE_TTL_MS;
+            cache = { at: nowFn(), ttlMs, value };
+            return value;
+          })
+          .finally(() => {
+            inFlight = null;
+          });
+      }
+      const resolved = await inFlight;
+      pi = runtimePi ?? resolved.pi;
+      mykPiTools = resolved.mykPiTools;
     }
 
     return {

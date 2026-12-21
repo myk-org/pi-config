@@ -14,7 +14,7 @@ Qodo and CodeRabbit are reviewers, not maintainers. Their comments are advisory 
 - A GitHub pull request already opened for your current branch
 - Qodo and/or CodeRabbit enabled on that repository
 - A Pi session running in the repo
-- `uv`, `gh`, and `myk-pi-tools` available in your environment
+- `uv` (provides `uvx` for `uvx myk-pi-tools@latest`) and `gh` available in your environment
 
 ## Quick Example
 
@@ -107,26 +107,26 @@ Run this inside Pi to start the automatic loop for the current PR. It watches bo
 Use the CLI flow when you want to script review automation outside the interactive handler:
 
 ```bash
-myk-pi-tools reviews fetch --output-dir .pi/tmp/
+uvx myk-pi-tools@latest reviews fetch --output-dir .pi/tmp/
 ```
 
 ```bash
-myk-pi-tools reviews poll --source qodo --output-dir .pi/tmp/
+uvx myk-pi-tools@latest reviews poll --source qodo --output-dir .pi/tmp/
 ```
 
 ```bash
-myk-pi-tools reviews post .pi/tmp/pr-42-reviews.json
+uvx myk-pi-tools@latest reviews post .pi/tmp/pr-42-reviews.json
 ```
 
 ```bash
-myk-pi-tools reviews store .pi/tmp/pr-42-reviews.json
+uvx myk-pi-tools@latest reviews store .pi/tmp/pr-42-reviews.json
 ```
 
 Two more subcommands exist for staging review comments before they are posted:
 
 ```bash
-myk-pi-tools reviews pending-fetch "https://github.com/owner/repo/pull/123" --output-dir .pi/tmp/
-myk-pi-tools reviews pending-update .pi/tmp/owner-repo-123-pending-review.json --submit
+uvx myk-pi-tools@latest reviews pending-fetch "https://github.com/owner/repo/pull/123" --output-dir .pi/tmp/
+uvx myk-pi-tools@latest reviews pending-update .pi/tmp/owner-repo-123-pending-review.json --submit
 ```
 
 Use this flow when you need custom wrappers, CI experiments, or one-off tooling. See [myk_pi_tools CLI Reference](cli-reference.html) for details.
@@ -136,7 +136,7 @@ Use this flow when you need custom wrappers, CI experiments, or one-off tooling.
 When you already have a fetched reviews JSON and a set of decisions, `reviews address` applies them, posts, and stores in one step — no hand-written JSON editing:
 
 ```bash
-myk-pi-tools reviews address --replies .pi/tmp/replies.txt
+uvx myk-pi-tools@latest reviews address --replies .pi/tmp/replies.txt
 ```
 
 The replies file maps findings to replies, one per line (`<path>:<line>|<reply>`); a `*` line matches every pending finding:
@@ -150,14 +150,14 @@ Matched findings get the reply and status `addressed` (override with `--set skip
 
 > **Note:** `reviews status` requires `--output-dir`; without `--pr` it auto-detects the PR from the current branch and otherwise lists the PRs in the local reviews database.
 
-> **Warning:** `--autorabbit`, `--autoqodo`, and `--no-wait-rate-limit` are slash-command flags for `/review-handler`. They are not CLI flags for `myk-pi-tools reviews ...`.
+> **Warning:** `--autorabbit`, `--autoqodo`, and `--no-wait-rate-limit` are slash-command flags for `/review-handler`. They are not CLI flags for `uvx myk-pi-tools@latest reviews ...`.
 
 ### Ask Qodo follow-up questions
 
 If Qodo keeps objecting and you need a more specific answer, ask it directly from the current PR context:
 
 ```bash
-myk-pi-tools reviews ask-qodo "What edge cases are missing?"
+uvx myk-pi-tools@latest reviews ask-qodo "What edge cases are missing?"
 ```
 
 This is especially useful when a finding is still actionable but the fix direction is unclear.
@@ -167,7 +167,7 @@ This is especially useful when a finding is still actionable but the fix directi
 To inspect the current PR’s accumulated review history and produce an HTML report:
 
 ```bash
-myk-pi-tools reviews status --output-dir .pi/reports/
+uvx myk-pi-tools@latest reviews status --output-dir .pi/reports/
 ```
 
 Use this when you want a durable summary across multiple review cycles instead of only the latest comment thread state.
@@ -206,7 +206,7 @@ A failing command, a reviewer that stays quiet, or "all comments addressed" are 
   /coderabbit-rate-limit
   ```
   This waits out the cooldown and re-triggers the review on the current PR. If you do not want to wait out the cooldown, pass `--no-wait-rate-limit` to `/review-handler
-  --autorabbit` or `/review-handler --autorabbit --autoqodo` (which passes `--exit-on-rate-limit` to `myk-pi-tools reviews poll --source coderabbit`). In standalone mode, it
+  --autorabbit` or `/review-handler --autorabbit --autoqodo` (which passes `--exit-on-rate-limit` to `uvx myk-pi-tools@latest reviews poll --source coderabbit`). In standalone mode, it
   exits cleanly when rate-limited; in dual mode, CodeRabbit exits early while `--source qodo` continues and exits cleanly once Qodo approves at exact HEAD with zero open
   threads and GitHub is not `BLOCKED` (if you omit `--no-wait-rate-limit` in dual mode, a sleeping rate-limited CodeRabbit worker is still waived and killed once those same
   checks pass).
@@ -218,7 +218,7 @@ A failing command, a reviewer that stays quiet, or "all comments addressed" are 
       auto_pause_after_reviewed_commits: 0
   ```
 
-- **Qodo keeps resurfacing the same finding:** ask a follow-up question with `myk-pi-tools reviews ask-qodo "..."`, then either change the code or clarify the requirement before rerunning the loop.
+- **Qodo keeps resurfacing the same finding:** ask a follow-up question with `uvx myk-pi-tools@latest reviews ask-qodo "..."`, then either change the code or clarify the requirement before rerunning the loop.
 
 - **Commits are blocked even after fixes:** your review loop may still be failing tests or waiting on reviewer approval. Commit blocking comes from `extensions/orchestrator/pi-config-review-state.ts` and is capped by `review_loop_max_cycles` (default `3`, env `PI_REVIEW_LOOP_MAX_CYCLES`); it is independent of the `/review-handler` poll loop. See [Configuration & Settings](configuration.html) and [Implementing Command Guards](safety-enforcements.html).
 

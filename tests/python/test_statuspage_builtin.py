@@ -5360,3 +5360,49 @@ def test_collect_stage_logs_counts_at_debug(tmp_path: Path, caplog: pytest.LogCa
         sp.collect_stage(str(repo_dir), out, [pr], [wt], stage_branch="stage")
 
     assert "collect_stage branch=stage prs=1 worktrees=1" in caplog.text
+
+
+def test_qodo_review_invokes_uvx_myk_pi_tools_latest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    qodo_dir = tmp_path / "qodo"
+    pr_url = "https://github.com/acme/demo/pull/42"
+    seen_cmds: list[list[str]] = []
+
+    payload = {
+        "approved": True,
+        "qodo_cli_state": {
+            "status": "approved",
+            "reason": "clean",
+            "commit_sha": "abc1234",
+            "head_sha": "abc1234",
+            "unresolved_count": 0,
+            "total_findings": 1,
+        },
+        "qodo": [{"attribution_status": "implemented"}],
+        "coderabbit": [],
+    }
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> tuple[int, str, str]:
+        seen_cmds.append(cmd)
+        return 0, json.dumps(payload), ""
+
+    monkeypatch.setattr(sp, "run", fake_run)
+    monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
+
+    result = sp.qodo_review(pr_url, qodo_dir=qodo_dir)
+
+    assert seen_cmds == [
+        [
+            "uvx",
+            "myk-pi-tools@latest",
+            "reviews",
+            "fetch",
+            "--include-resolved",
+            "--output-dir",
+            str(qodo_dir),
+            pr_url,
+        ]
+    ]
+    assert result["available"] is True
+    assert result["approved"] is True
+    assert result["threads_open"] == 0
+    assert result["implemented"] == 1

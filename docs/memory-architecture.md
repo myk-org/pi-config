@@ -381,7 +381,7 @@ The Python memory store includes a one-time migration path from the older SQLite
 The CLI command:
 
 ```bash
-myk-pi-tools memory migrate
+uvx myk-pi-tools@latest memory migrate
 ```
 
 moves entries from legacy `memories.db` into topic files under `.pi/memory/topics/`, then cleans up older memory-side files such as `dreams.md` and `dreams.lock`.
@@ -425,8 +425,8 @@ that were resolved and whose path saw no commit afterwards — `/pr-review` pers
 reach `get-review-history` too. `pr update-resolution` still matches only comments we posted
 (`status = 'posted'`).
 
-The related CLI commands are `myk-pi-tools pr update-resolution` (persist verdicts from resolved threads) and
-`myk-pi-tools pr get-review-history` (dump the full review history across all statuses).
+The related CLI commands are `uvx myk-pi-tools@latest pr update-resolution` (persist verdicts from resolved threads) and
+`uvx myk-pi-tools@latest pr get-review-history` (dump the full review history across all statuses).
 
 See [Automating Code Reviews](automating-code-reviews.html) for the review workflows that read and write these stores.
 

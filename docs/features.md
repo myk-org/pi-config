@@ -65,7 +65,7 @@ A single-page index of every capability `pi-config` adds on top of upstream Pi, 
 - **Automatic preference extraction.** Captures recurring user preferences from conversation turns into `.pi/memory/preference-candidates.jsonl` for review and consolidation ([Curating Project Memory](curating-project-memory.html)).
 - **Memory promotion queue.** Tracks evidence counts on recurring lessons and writes graduation candidates to `.pi/memory/promotions.md` for skills, enforced guards, or project rules ([Memory Architecture](memory-architecture.html)).
 - **Zero-cost past session search (`session_search`).** Indexes conversation summaries in SQLite so the model can search prior sessions by keyword without spending LLM tokens ([Commands and Tools Reference](commands-and-tools.html)).
-- **Review-to-memory learning.** Distills addressed PR review findings into project memory lessons automatically after `myk-pi-tools reviews address` runs ([Curating Project Memory](curating-project-memory.html)).
+- **Review-to-memory learning.** Distills addressed PR review findings into project memory lessons automatically after `uvx myk-pi-tools@latest reviews address` runs ([Curating Project Memory](curating-project-memory.html)).
 
 ## Task board (`pitasks`)
 
@@ -132,7 +132,7 @@ A single-page index of every capability `pi-config` adds on top of upstream Pi, 
 - **Google Vertex AI Claude provider (`@myk-org/pi-vertex-claude`).** Runs Claude models on Vertex AI using Google Cloud IAM and Application Default Credentials, with optional 1M-context registration (`vertex_claude_1m`) ([Google Vertex Claude Provider](vertex-claude-provider.html)).
 - **Pi SDK HTTP sidecar (`@myk-org/pi-sidecar` and `pi-sidecar-client`).** Exposes Pi sessions over a local HTTP API with matching Node and Python clients, per-session API key support, and optional redacted JSONL transcript recording ([Pi Sidecar HTTP API](pi-sidecar.html)).
 - **Static Markdown docs generator (`pi-docsite`).** Renders a flat directory of Markdown files into deterministic HTML with sidebar navigation, a full-text search index, and `llms.txt` / `llms-full.txt` exports ([pi-docsite](pi-docsite.html)).
-- **Python tooling CLI (`myk-pi-tools`).** Provides seven lazy-loaded command groups (`coderabbit`, `db`, `memory`, `pr`, `release`, `reviews`, `settings`) for PR review automation, SQLite review analytics, scoped monorepo releases, memory curation, and settings management ([myk_pi_tools CLI Reference](cli-reference.html)).
-- **Interactive installer (`scripts/install.py`).** Installs `pi-config`, `myk-pi-tools`, `trail`, `prek`, `agent-browser`, git excludes, and optional workflow CLIs (`qodo`, `rtk` with SHA-256 verification and `RTK_TELEMETRY_DISABLED=1`, and `gh`) in one command ([Installation & Quickstart](quickstart.html)).
+- **Python tooling CLI (`myk-pi-tools`).** Invoked on demand via `uvx myk-pi-tools@latest`; provides seven lazy-loaded command groups (`coderabbit`, `db`, `memory`, `pr`, `release`, `reviews`, `settings`) for PR review automation, SQLite review analytics, scoped monorepo releases, memory curation, and settings management ([myk_pi_tools CLI Reference](cli-reference.html)).
+- **Interactive installer (`scripts/install.py`).** Installs `pi-config`, `trail`, `prek`, `agent-browser`, git excludes, and optional workflow CLIs (`qodo`, `rtk` with SHA-256 verification and `RTK_TELEMETRY_DISABLED=1`, and `gh`) in one command ([Installation & Quickstart](quickstart.html)).
 
 Need LSP diagnostics? Install a community Pi package such as `pi-lens` from [pi.dev/packages](https://pi.dev/packages) with `pi install`.

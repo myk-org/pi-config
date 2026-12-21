@@ -26,38 +26,39 @@ Optionally detects and updates version files before creating the release.
 
 **`PROJECT_TMP_DIR`** is the project-scoped temp directory from `getProjectTmpDir(cwd)` — all temp files go here.
 
-Every `myk-pi-tools release ...` call below uses the LOCAL build (plain
-`myk-pi-tools`, no `uvx ...@latest`), unlike other prompts: the release flow runs
-inside this repo and a published build cannot plan its own successor — a fix to
-`release plan` must ship from the working tree.
+Every `uvx myk-pi-tools@latest release ...` call below invokes the latest published
+`myk-pi-tools` via `uvx` (no global installation required). Exception: when releasing
+`pi-config` itself with unreleased changes under `myk_pi_tools/release/` since the last
+published version, substitute `uvx --from . myk-pi-tools` for `uvx myk-pi-tools@latest`
+so working-tree release fixes can plan and publish themselves without a global install.
 
-### Phase 0: Local build precheck
+### Phase 0: `uvx` precheck
 
 ```bash
-myk-pi-tools --version
+uvx myk-pi-tools@latest --version
 ```
 
-If this does not run: stop with one line telling the user to install/sync the local
-build. The release flow must run the working-tree build, never the published one.
+If this does not run: stop with one line telling the user to ensure `uv` (`uvx`) is
+installed and on `PATH`.
 
 ### Phase 1: Validation
 
 If `--target <branch>` was passed to the release command:
 
 ```bash
-myk-pi-tools release info --target <branch>
+uvx myk-pi-tools@latest release info --target <branch>
 ```
 
 If `--tag-match <pattern>` was also passed:
 
 ```bash
-myk-pi-tools release info --target <branch> --tag-match <pattern>
+uvx myk-pi-tools@latest release info --target <branch> --tag-match <pattern>
 ```
 
 Otherwise (auto-detect from current branch):
 
 ```bash
-myk-pi-tools release info
+uvx myk-pi-tools@latest release info
 ```
 
 Note: If on a version branch (e.g., `v2.10`), the command auto-detects the target
@@ -73,12 +74,12 @@ Then verify the hooks payload:
 
 - The JSON must contain `hooks.pre_release` and `hooks.post_release`, each with a `status`
   of `"present"`, `"absent"`, or `"rejected"`, plus `size_bytes` and `sha256` when
-  `"present"`. If `hooks` is missing or malformed (a stale local `myk-pi-tools` build),
-  STOP `/release` immediately and tell the user to reinstall/sync the local
-  `myk-pi-tools` build.
+  `"present"`. If `hooks` is missing or malformed (a stale `myk-pi-tools` build),
+  STOP `/release` immediately and tell the user to refresh `myk-pi-tools` via
+  `uvx --refresh myk-pi-tools@latest --version`.
 
 **Dry-run hook preview (before any validation stop):** on `--dry-run`, NEVER execute either
-hook and NEVER call `myk-pi-tools release read-hook`, and ALWAYS report the detection
+hook and NEVER call `uvx myk-pi-tools@latest release read-hook`, and ALWAYS report the detection
 status of BOTH `.pi/prompts/pre-release.md` and `.pi/prompts/post-release.md` (`present`
 with `resolved_path`, `size_bytes`, and `sha256`; `absent`; or `rejected` with `reason`) in
 the preview — even if Phase 1 validations fail (`validations.all_passed` is not `true`),
@@ -93,9 +94,9 @@ immediately — do NOT run hooks, detect versions, bump, or create releases.
 
 Only enter this section when `validations.all_passed` is `true`. On `--dry-run`, hook
 statuses were already reported in Phase 1 — skip executing both hooks and never call
-`myk-pi-tools release read-hook`.
+`uvx myk-pi-tools@latest release read-hook`.
 
-Phase 1's `myk-pi-tools release info` JSON output includes `hooks.pre_release` and
+Phase 1's `uvx myk-pi-tools@latest release info` JSON output includes `hooks.pre_release` and
 `hooks.post_release`, each with `{ path, status, resolved_path, reason }` (plus
 `size_bytes` and `sha256` when `status` is `"present"`) where `status` is `"present"`,
 `"absent"`, or `"rejected"`.
@@ -110,7 +111,7 @@ escaping the repo root, dangling symlinks, symlink loops, or non-regular files).
 
 **Present pre-release hook (`hooks.pre_release.status == "present"`):**
 
-1. **Read directly (no confirmation prompt):** run `myk-pi-tools release read-hook pre`
+1. **Read directly (no confirmation prompt):** run `uvx myk-pi-tools@latest release read-hook pre`
    directly without asking for confirmation — it resolves the git checkout root
    independently of a nested `cwd`, walks the canonical path with `O_NOFOLLOW`, and
    enforces the 32 KiB size cap.
@@ -135,7 +136,7 @@ root only).
 
 **If PRESENT:** run the SCOPED flow instead of Phases 2–5:
 
-- **Phase S2 — Detection:** `myk-pi-tools release plan --json`. If any
+- **Phase S2 — Detection:** `uvx myk-pi-tools@latest release plan --json`. If any
   package is errored, show the errors and abort — do not bump. The plan
   only reports WHICH packages changed and their published versions — it
   does NOT decide the next versions. ALSO inspect `unmapped_changes` in
@@ -182,7 +183,7 @@ root only).
   options `yes`, `no`, plus one override option per package in the form
   `<name>: <level>` (e.g. `myk-pi-tools: minor`) so the user can adjust
   any package's level before confirming.
-- **Phase S5 — Bump:** `myk-pi-tools release bump-scoped --json` with
+- **Phase S5 — Bump:** `uvx myk-pi-tools@latest release bump-scoped --json` with
   one `--set <name>=<version>` per affected package carrying YOUR final
   proposed versions (after any user overrides). Use `--version X.Y.Z`
   instead when the user passed an explicit version. Parse the JSON:
@@ -224,7 +225,7 @@ root only).
   1. FIRST display the created GitHub release URL(s), tag(s), version(s) / updated files,
      and summary — BEFORE running the post-release hook, so a hook failure never hides
      the already-created release links.
-  2. Run `myk-pi-tools release read-hook post` directly (no confirmation prompt) to
+  2. Run `uvx myk-pi-tools@latest release read-hook post` directly (no confirmation prompt) to
      re-validate and read the hook from the git root post-sync.
   3. On `status == "absent"`: done.
   4. On `status == "rejected"`: do NOT retry or roll back the created release(s) — display
@@ -237,7 +238,7 @@ root only).
 ### Phase 2: Version Detection
 
 ```bash
-myk-pi-tools release detect-versions
+uvx myk-pi-tools@latest release detect-versions
 ```
 
 Parse the JSON output. If version files are found, store them for Phase 4.
@@ -347,7 +348,7 @@ Skip this phase if no version files were detected in Phase 2.
 Run the bump command with the confirmed version and files:
 
 ```bash
-myk-pi-tools release bump-version <VERSION> --files <file1> --files <file2>
+uvx myk-pi-tools@latest release bump-version <VERSION> --files <file1> --files <file2>
 ```
 
 Where `<VERSION>` is the version number without `v` prefix (e.g., `1.2.0`, not `v1.2.0`).
@@ -398,7 +399,7 @@ cat > "$CHANGELOG_FILE" << 'EOF'
 <changelog content from Phase 3>
 EOF
 
-myk-pi-tools release create {owner}/{repo} {tag} "$CHANGELOG_FILE" [--prerelease] [--draft] [--target {target_branch}]
+uvx myk-pi-tools@latest release create {owner}/{repo} {tag} "$CHANGELOG_FILE" [--prerelease] [--draft] [--target {target_branch}]
 ```
 
 ### Phase 7: Summary
@@ -410,7 +411,7 @@ synced/pulled (never on abort, failure, or `--dry-run`):
    summary — BEFORE running the post-release hook, so a hook failure never hides the
    already-created release link. If version files were bumped, include the list of updated
    files in the summary.
-2. Run `myk-pi-tools release read-hook post` directly (no confirmation prompt) to
+2. Run `uvx myk-pi-tools@latest release read-hook post` directly (no confirmation prompt) to
    re-validate and read the hook from the git root post-sync.
 3. On `status == "absent"`: done.
 4. On `status == "rejected"`: do NOT retry or roll back the created release — display the
