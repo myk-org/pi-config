@@ -271,10 +271,10 @@ describe("Rex remote-only host discovery (#2007)", () => {
     assert.deepEqual(calls[0], ["hosts", "list", "--json"]);
   });
 
-  it("unwraps Rex 1.1.0 rex hosts list --json { home, hosts: [{ host, from, held }], warnings } entries and preserves flat hosts.list fallback", async () => {
-    const wrappedCalls: string[][] = [];
-    const wrappedRunRex: RexRunner = async (_bin, args) => {
-      wrappedCalls.push([...args]);
+  it("unwraps Rex 1.1.0 rex hosts list --json wrapper entries", async () => {
+    const calls: string[][] = [];
+    const runRex: RexRunner = async (_bin, args) => {
+      calls.push([...args]);
       if (args[0] === "hosts" && args[1] === "list" && args[2] === "--json") {
         return {
           exitCode: 0,
@@ -328,11 +328,11 @@ describe("Rex remote-only host discovery (#2007)", () => {
       return { exitCode: 1, stdout: "", stderr: "unexpected" };
     };
 
-    const res = await discoverRemoteRexHosts({ runRex: wrappedRunRex, fallbackUser: "devuser" });
+    const res = await discoverRemoteRexHosts({ runRex, fallbackUser: "devuser" });
     assert.equal(res.ok, true);
     if (!res.ok) return;
     assert.equal(res.usedFallback, false);
-    assert.deepEqual(wrappedCalls, [["hosts", "list", "--json"]]);
+    assert.deepEqual(calls, [["hosts", "list", "--json"]]);
     assert.deepEqual(
       res.hosts.map((h) => ({
         id: h.id,
@@ -373,10 +373,89 @@ describe("Rex remote-only host discovery (#2007)", () => {
         },
       ],
     );
+  });
 
-    const fallbackCalls: string[][] = [];
-    const fallbackRunRex: RexRunner = async (_bin, args) => {
-      fallbackCalls.push([...args]);
+  it("extracts localHostId from home section marked this_machine: true", async () => {
+    const calls: string[][] = [];
+    const runRex: RexRunner = async (_bin, args) => {
+      calls.push([...args]);
+      if (args[0] === "hosts" && args[1] === "list" && args[2] === "--json") {
+        return {
+          exitCode: 0,
+          stderr: "",
+          stdout: JSON.stringify({
+            home: {
+              label: "",
+              endpoint: "unix:///run/user/18812/rex/server.sock",
+              this_machine: true,
+              reached: true,
+              host_id: "host-local-99",
+            },
+            hosts: [
+              {
+                host: {
+                  id: "host:local-self",
+                  label: "this-workstation",
+                  endpoints: ["ssh://alice@192.168.122.10"],
+                  host_id: "host-local-99",
+                },
+                from: "home",
+                held: false,
+              },
+              {
+                host: {
+                  id: "host:remote-1",
+                  label: "remote-worker",
+                  endpoints: ["ssh://alice@192.168.122.65:2222"],
+                  host_id: "host-remote-1",
+                },
+                from: "home",
+                held: false,
+              },
+            ],
+            warnings: [],
+          }),
+        };
+      }
+      return { exitCode: 1, stdout: "", stderr: "unexpected" };
+    };
+
+    const res = await discoverRemoteRexHosts({ runRex, fallbackUser: "devuser" });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.usedFallback, false);
+    assert.equal(res.localHostId, "host-local-99");
+    assert.deepEqual(calls, [["hosts", "list", "--json"]]);
+    assert.deepEqual(
+      res.hosts.map((h) => ({
+        id: h.id,
+        hostId: h.hostId,
+        label: h.label,
+        alias: h.alias,
+        host: h.host,
+        port: h.port,
+        user: h.user,
+        from: h.from,
+      })),
+      [
+        {
+          id: "host:remote-1",
+          hostId: "host-remote-1",
+          label: "remote-worker",
+          alias: "remote-worker",
+          host: "192.168.122.65",
+          port: 2222,
+          user: "alice",
+          from: "home",
+        },
+      ],
+    );
+  });
+
+  it("falls back to flat rex api call hosts.list entries", async () => {
+    const calls: string[][] = [];
+    const runRex: RexRunner = async (_bin, args) => {
+      calls.push([...args]);
       if (args[0] === "hosts" && args[1] === "list") {
         return { exitCode: 2, stdout: "", stderr: "unknown flag: --json" };
       }
@@ -396,16 +475,16 @@ describe("Rex remote-only host discovery (#2007)", () => {
       return { exitCode: 1, stdout: "", stderr: "unexpected" };
     };
 
-    const fallbackRes = await discoverRemoteRexHosts({ runRex: fallbackRunRex, fallbackUser: "devuser" });
-    assert.equal(fallbackRes.ok, true);
-    if (!fallbackRes.ok) return;
-    assert.equal(fallbackRes.usedFallback, true);
-    assert.deepEqual(fallbackCalls, [
+    const res = await discoverRemoteRexHosts({ runRex, fallbackUser: "devuser" });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.usedFallback, true);
+    assert.deepEqual(calls, [
       ["hosts", "list", "--json"],
       ["api", "call", "hosts.list"],
     ]);
     assert.deepEqual(
-      fallbackRes.hosts.map((h) => ({
+      res.hosts.map((h) => ({
         id: h.id,
         label: h.label,
         alias: h.alias,
