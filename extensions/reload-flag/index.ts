@@ -45,11 +45,8 @@
  *     manual `/reload` leaves an unproven flag for an extra reload. There is
  *     no public pre-load nonce boundary, so it cannot safely confirm one.
  *
- * LOCATION (#1020): the handshake lives in `.pi/run/`, not `.pi/tmp/` — `.pi/tmp`
- * is throwaway by definition and must stay safe to wipe. Reads check the new
- * dir first and fall back to the legacy `.pi/tmp` copy (a deploy script or
- * session from the previous release still writes there); writes use `.pi/run`
- * only, so legacy files are never recreated.
+ * LOCATION (#1020): the handshake lives exclusively in `.pi/run/`, not
+ * `.pi/tmp/` — `.pi/tmp` is throwaway by definition and stays safe to wipe.
  *
  * CRASH SAFETY (learned the hard way): a timer callback must never let an
  * exception escape — an unhandled rejection kills the whole pi process.
@@ -91,32 +88,16 @@ export function reloadRunDir(cwd: string): string {
   return path.join(cwd, ".pi", "run");
 }
 
-/** Pre-#1020 location of the same files — read-only fallback, never written. */
-export function reloadLegacyDir(cwd: string): string {
-  return path.join(cwd, ".pi", "tmp");
-}
-
 function controlFile(cwd: string, name: string): string {
   return path.join(reloadRunDir(cwd), name);
 }
 
-/** Stage `.claim` files under `.pi/run` so `.pi/tmp` never needs directory scans. */
+/** Stage `.claim` files under `.pi/run`. */
 function claimPathInRunDir(cwd: string, sourceFile: string, suffix = ""): string {
   const dir = reloadRunDir(cwd);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   return path.join(dir, `${path.basename(sourceFile)}.${randomUUID()}${suffix}.claim`);
 }
-
-/**
- * MIGRATION LIMITATION (one-time, #1020/#1021): `.pi/run` owns the handshake;
- * `.pi/tmp` is throwaway. A session started BEFORE this migration polls only
- * the legacy `.pi/tmp/reload.flag`, and extension code is swapped only by
- * `ctx.reload()` — so a deploy run while such a session is live is never seen
- * by it. The migration release therefore needs exactly ONE manual `/reload`;
- * every later deploy is unaffected. The reverse direction is already handled:
- * legacy flags are read by `findControlFile` and `reload.done` is mirrored back
- * to the legacy path by `writeLegacyControlFile`.
- */
 
 /** Flag paths for a session cwd (public for tests). */
 export function reloadFlagPath(cwd: string): string {
@@ -129,13 +110,9 @@ export function reloadDonePath(cwd: string): string {
   return controlFile(cwd, RELOAD_DONE_FILENAME);
 }
 
-/** New dir first, then the legacy `.pi/tmp` copy written before the move. */
 function findControlFile(cwd: string, name: string): string | null {
-  for (const dir of [reloadRunDir(cwd), reloadLegacyDir(cwd)]) {
-    const file = path.join(dir, name);
-    if (existsSync(file)) return file;
-  }
-  return null;
+  const file = path.join(reloadRunDir(cwd), name);
+  return existsSync(file) ? file : null;
 }
 
 function writeControlFile(cwd: string, name: string, content: string): void {
@@ -148,37 +125,6 @@ function writeControlFile(cwd: string, name: string, content: string): void {
     renameSync(tmp, path.join(dir, name));
   } finally {
     rmSync(tmp, { force: true });
-  }
-}
-
-/** Mirror a control file into the legacy dir for a requester that wrote its
- *  flag under `.pi/tmp` before the move and polls the completion marker there —
- *  without it that requester waits for its nonce forever (#1020). Best-effort
- *  after primary `.pi/run` publication: logs debug when `.pi/tmp` is absent,
- *  warn on other errors, and never throws. */
-function writeLegacyControlFile(cwd: string, name: string, content: string): void {
-  const tmp = path.join(reloadLegacyDir(cwd), `${name}.${randomUUID()}.tmp`);
-  try {
-    writeFileSync(tmp, content, "utf-8");
-    renameSync(tmp, path.join(reloadLegacyDir(cwd), name));
-  } catch (error: unknown) {
-    const code = (error as NodeJS.ErrnoException).code ?? "UNKNOWN";
-    const fields = { code, cwd, name, error: String(error) };
-    if (code === "ENOENT") {
-      log.debug("reload_legacy_mirror_failed", fields);
-    } else {
-      log.warn("reload_legacy_mirror_failed", fields);
-    }
-    try {
-      rmSync(tmp, { force: true });
-    } catch (cleanupError: unknown) {
-      log.debug("reload_legacy_mirror_tmp_cleanup_failed", {
-        cwd,
-        tmp,
-        code: (cleanupError as NodeJS.ErrnoException).code ?? "UNKNOWN",
-        error: String(cleanupError),
-      });
-    }
   }
 }
 
@@ -333,10 +279,8 @@ function removeCorruptPendingFile(cwd: string, file: string): boolean {
 function sweepCorruptPending(cwd: string, preScannedCandidates?: readonly string[]): boolean {
   const candidates = preScannedCandidates ?? (() => {
     const runPending = path.join(reloadRunDir(cwd), RELOAD_PENDING_FILENAME);
-    const legacyPending = path.join(reloadLegacyDir(cwd), RELOAD_PENDING_FILENAME);
     return [
       ...(existsSync(runPending) ? [runPending] : []),
-      ...(existsSync(legacyPending) ? [legacyPending] : []),
       ...retainedRequests(cwd).filter((file) => path.basename(file).startsWith("reload.pending.")),
     ];
   })();
@@ -424,12 +368,10 @@ interface ReloadControlScan {
 }
 
 /**
- * Single-pass scan for maybeTrigger(): 1 readdirSync(.pi/run) plus at most 2
- * existsSync checks on legacy .pi/tmp/{reload.flag,reload.pending} (#1182).
+ * Single-pass scan for maybeTrigger(): 1 readdirSync(.pi/run) (#1182).
  */
 function scanReloadControlState(cwd: string): ReloadControlScan {
   const runDir = reloadRunDir(cwd);
-  const legacyDir = reloadLegacyDir(cwd);
   let runFlag = false;
   let runPending = false;
   const retained: string[] = [];
@@ -454,23 +396,16 @@ function scanReloadControlState(cwd: string): ReloadControlScan {
     }
   }
 
-  const runFlagPath = runFlag ? path.join(runDir, RELOAD_FLAG_FILENAME) : null;
-  const runPendingPath = runPending ? path.join(runDir, RELOAD_PENDING_FILENAME) : null;
-  const legacyFlagPath = runFlagPath === null && fs.existsSync(path.join(legacyDir, RELOAD_FLAG_FILENAME))
-    ? path.join(legacyDir, RELOAD_FLAG_FILENAME)
-    : null;
-  const legacyPendingPath = fs.existsSync(path.join(legacyDir, RELOAD_PENDING_FILENAME))
-    ? path.join(legacyDir, RELOAD_PENDING_FILENAME)
-    : null;
+  const flagPath = runFlag ? path.join(runDir, RELOAD_FLAG_FILENAME) : null;
+  const pendingPath = runPending ? path.join(runDir, RELOAD_PENDING_FILENAME) : null;
 
   const pendingCandidates: string[] = [];
-  if (runPendingPath !== null) pendingCandidates.push(runPendingPath);
-  if (legacyPendingPath !== null) pendingCandidates.push(legacyPendingPath);
+  if (pendingPath !== null) pendingCandidates.push(pendingPath);
   pendingCandidates.push(...retainedPending);
 
   return {
-    flagPath: runFlagPath ?? legacyFlagPath,
-    pendingPath: runPendingPath ?? legacyPendingPath,
+    flagPath,
+    pendingPath,
     retained,
     pendingCandidates,
   };
@@ -481,14 +416,10 @@ function hasForeignPending(
   owner: string,
   preScannedCandidates?: readonly string[],
 ): boolean {
-  const files = preScannedCandidates ?? (() => {
-    const legacyPending = path.join(reloadLegacyDir(cwd), RELOAD_PENDING_FILENAME);
-    return [
-      path.join(reloadRunDir(cwd), RELOAD_PENDING_FILENAME),
-      ...(existsSync(legacyPending) ? [legacyPending] : []),
-      ...retainedRequests(cwd).filter((file) => path.basename(file).startsWith("reload.pending.")),
-    ];
-  })();
+  const files = preScannedCandidates ?? [
+    path.join(reloadRunDir(cwd), RELOAD_PENDING_FILENAME),
+    ...retainedRequests(cwd).filter((file) => path.basename(file).startsWith("reload.pending.")),
+  ];
   return files.some((file) => {
     const record = readReloadPending(cwd, file);
     return (
@@ -506,9 +437,8 @@ export function parkReloadNonce(cwd: string, owner: string): string | null {
     log.debug("reload_flag_claim_foreign_owner", { cwd, owner });
     return null;
   }
-  for (const dir of [reloadRunDir(cwd), reloadLegacyDir(cwd)]) {
-    const pendingFile = path.join(dir, RELOAD_PENDING_FILENAME);
-    if (!existsSync(pendingFile)) continue;
+  const pendingFile = path.join(reloadRunDir(cwd), RELOAD_PENDING_FILENAME);
+  if (existsSync(pendingFile)) {
     const record = readReloadPending(cwd, pendingFile);
     if (record !== null && !pendingMatchesSelf(record, owner) && pendingOwnerIsClaimable(record, owner)) {
       try {
@@ -986,7 +916,6 @@ export default function (pi: ExtensionAPI) {
           const nonce = pendingRecord.nonce;
           writeControlFile(cwd, RELOAD_DONE_FILENAME, nonce);
           if (claimed !== null) rmSync(claimed, { force: true });
-          writeLegacyControlFile(cwd, RELOAD_DONE_FILENAME, nonce);
           log.info("reload_done", { nonce });
           // Seamless continuation (user request): the deploy that requested
           // this reload was mid-task — wake the agent with the new code so it
@@ -1088,9 +1017,8 @@ export default function (pi: ExtensionAPI) {
     stopWatcher();
     if (event?.reason && event.reason !== "reload" && liveCwd && liveOwner) {
       try {
-        for (const dir of [reloadRunDir(liveCwd), reloadLegacyDir(liveCwd)]) {
-          const file = path.join(dir, RELOAD_PENDING_FILENAME);
-          if (!existsSync(file)) continue;
+        const file = path.join(reloadRunDir(liveCwd), RELOAD_PENDING_FILENAME);
+        if (existsSync(file)) {
           const pending = readReloadPending(liveCwd, file);
           if (pending && pendingMatchesSelf(pending, liveOwner)) {
             // Encode release intent in the atomic rename, not a later write

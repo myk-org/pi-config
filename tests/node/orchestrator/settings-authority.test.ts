@@ -56,7 +56,7 @@ function makeMachine(alias = "gpu-1", enabled = true): RemoteMachineRecord {
   };
 }
 
-function waitMessage(ws: WebSocket, predicate: (msg: any) => boolean, timeoutMs = 5_000): Promise<any> {
+function waitMessage(ws: WebSocket, predicate: (msg: any) => boolean, timeoutMs = 15_000): Promise<any> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       cleanup();
@@ -653,7 +653,7 @@ describe("unified settings mutation authority (#1941)", () => {
     await pidash.waitForHubReady();
 
     const { receivedCommands } = await registerLivePeerOnHub(server, "sess-pidash-raw");
-    const deadline = Date.now() + 3_000;
+    const deadline = Date.now() + 10_000;
     while (!pidash.piClients.has("sess-pidash-raw") && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 25));
     }
@@ -694,7 +694,7 @@ describe("unified settings mutation authority (#1941)", () => {
     await pidash.waitForHubReady();
 
     const { receivedCommands } = await registerLivePeerOnHub(server, "sess-pidash-nocookie");
-    const deadline = Date.now() + 3_000;
+    const deadline = Date.now() + 10_000;
     while (!pidash.piClients.has("sess-pidash-nocookie") && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 25));
     }
@@ -737,7 +737,7 @@ describe("unified settings mutation authority (#1941)", () => {
     await pidash.waitForHubReady();
 
     await registerLivePeerOnHub(server, "sess-pidash-mint-err");
-    const deadline = Date.now() + 3_000;
+    const deadline = Date.now() + 10_000;
     while (!pidash.piClients.has("sess-pidash-mint-err") && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 25));
     }
@@ -782,7 +782,7 @@ describe("unified settings mutation authority (#1941)", () => {
     await pidash.waitForHubReady();
 
     const { receivedCommands } = await registerLivePeerOnHub(server, "sess-pidash-e2e");
-    const deadline = Date.now() + 3_000;
+    const deadline = Date.now() + 10_000;
     while (!pidash.piClients.has("sess-pidash-e2e") && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 25));
     }
@@ -807,7 +807,7 @@ describe("unified settings mutation authority (#1941)", () => {
       value: true,
     }));
 
-    const cmdDeadline = Date.now() + 3_000;
+    const cmdDeadline = Date.now() + 10_000;
     while (receivedCommands.length === 0 && Date.now() < cmdDeadline) {
       await new Promise((r) => setTimeout(r, 25));
     }

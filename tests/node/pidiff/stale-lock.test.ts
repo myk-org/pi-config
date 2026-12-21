@@ -11,7 +11,7 @@ import {
   releaseSpawnLocks,
   writeLockfile,
 } from "../../../extensions/pidiff/lockfile.js";
-import { getProjectLegacyRunDir, getProjectRunDir } from "../../../extensions/orchestrator/utils.js";
+import { getProjectRunDir } from "../../../extensions/orchestrator/utils.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 describe("pidiff stale lock detection", () => {
@@ -133,7 +133,7 @@ describe("spawn lock across .pi/run and legacy .pi/tmp (#1020)", () => {
   });
 });
 
-describe("findRunningPidiffPort across .pi/run and legacy .pi/tmp (#1024)", () => {
+describe("findRunningPidiffPort in .pi/run (#1024, #1935)", () => {
   let server: Server | undefined;
   let dirs: string[] = [];
 
@@ -161,18 +161,12 @@ describe("findRunningPidiffPort across .pi/run and legacy .pi/tmp (#1024)", () =
     return dir;
   };
 
-  it("returns the live legacy port when the .pi/run record is stale", async () => {
+  it("returns the live port recorded in .pi/run", async () => {
     const livePort = await listenHealthy();
     const runDir = mkDir("pidiff-start-run-");
-    const legacyDir = mkDir("pidiff-start-legacy-");
-    writeLockfile(runDir, await findFreePort(), null, () => {});
-    writeLockfile(legacyDir, livePort, null, () => {});
+    writeLockfile(runDir, livePort, null, () => {});
 
-    assert.equal(
-      await findRunningPidiffPort(runDir, legacyDir),
-      livePort,
-      "the live legacy daemon is reused — no duplicate spawn on the same port",
-    );
+    assert.equal(await findRunningPidiffPort(runDir), livePort);
   });
 
   it("prefers the session's known port when it is healthy", async () => {
@@ -180,14 +174,14 @@ describe("findRunningPidiffPort across .pi/run and legacy .pi/tmp (#1024)", () =
     const runDir = mkDir("pidiff-start-run-");
     writeLockfile(runDir, await findFreePort(), null, () => {});
 
-    assert.equal(await findRunningPidiffPort(runDir, "", livePort), livePort);
+    assert.equal(await findRunningPidiffPort(runDir, livePort), livePort);
   });
 
   it("returns null when no recorded port answers health", async () => {
     const runDir = mkDir("pidiff-start-run-");
     writeLockfile(runDir, await findFreePort(), null, () => {});
 
-    assert.equal(await findRunningPidiffPort(runDir, "", 0), null);
+    assert.equal(await findRunningPidiffPort(runDir, 0), null);
   });
 
   it("keeps pidiff control files in .pi/run, outside the swept .pi/tmp (#1020)", () => {
@@ -199,7 +193,7 @@ describe("findRunningPidiffPort across .pi/run and legacy .pi/tmp (#1024)", () =
     assert.ok(existsSync(join(runDir, "pidiff.port")), "port lives in .pi/run");
     assert.ok(existsSync(join(runDir, "pidiff.pid")), "pid lives in .pi/run");
     assert.equal(
-      existsSync(join(getProjectLegacyRunDir(cwd), "pidiff.port")),
+      existsSync(join(cwd, ".pi", "tmp", "pidiff.port")),
       false,
       "the swept dir is not the control-file home",
     );

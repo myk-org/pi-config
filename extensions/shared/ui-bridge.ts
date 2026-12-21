@@ -41,11 +41,13 @@ const log = createLogger("ui-bridge");
 export const FILTER_AUTO_SHOW_THRESHOLD = 6;
 
 export function computeQuestionViewportCap(termRows: number): number {
-  return Math.max(3, Math.min(5, Math.floor(termRows * 0.14)));
+  const rows = Math.floor(termRows);
+  return Math.max(2, Math.min(8, Math.floor(rows * 0.22), rows - 8));
 }
 
 export function computeBoxHeightBudget(termRows: number): number {
-  return Math.max(10, Math.floor(termRows * 0.4));
+  const rows = Math.max(1, Math.floor(termRows));
+  return Math.min(rows, Math.max(13, Math.floor(rows * 0.45)));
 }
 
 export function computeSelectMaxVisible(
@@ -56,7 +58,12 @@ export function computeSelectMaxVisible(
   if (itemCount <= 0) return 0;
   const byRatio = Math.max(3, Math.floor(termRows * 0.25));
   if (reservedRows <= 0) return Math.min(itemCount, byRatio);
-  const remaining = Math.max(3, computeBoxHeightBudget(termRows) - reservedRows);
+  const rawRemaining = computeBoxHeightBudget(termRows) - reservedRows;
+  if (termRows < 16) {
+    const fit = itemCount > rawRemaining ? rawRemaining - 1 : rawRemaining;
+    return Math.min(itemCount, Math.max(1, Math.min(byRatio, fit)));
+  }
+  const remaining = Math.max(3, rawRemaining);
   return Math.min(itemCount, Math.min(byRatio, remaining));
 }
 
@@ -78,6 +85,43 @@ export function createMinimizedBar(theme: PromptTheme, label: string): Component
   };
 }
 
+/**
+ * Strip matched CommonMark backtick fence delimiter lines for plain-text TUI rendering
+ * while preserving inner lines verbatim and leaving unclosed fences untouched.
+ */
+export function stripPromptCodeFences(text: string): string {
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const out: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const openMatch = /^(`{3,})[a-zA-Z0-9_-]*[ \t]*$/.exec(lines[i]);
+    if (openMatch) {
+      const fenceLen = openMatch[1].length;
+      let closeIdx = -1;
+      for (let j = i + 1; j < lines.length; j++) {
+        const closeMatch = /^(`{3,})[ \t]*$/.exec(lines[j]);
+        if (closeMatch && closeMatch[1].length >= fenceLen) {
+          closeIdx = j;
+          break;
+        }
+      }
+      if (closeIdx !== -1) {
+        if (out.length > 0 && out[out.length - 1] === "") {
+          out.pop();
+        }
+        for (let k = i + 1; k < closeIdx; k++) {
+          out.push(lines[k]);
+        }
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+    out.push(lines[i]);
+    i++;
+  }
+  return out.join("\n");
+}
+
 export class QuestionViewport implements Component {
   private scrollOffset = 0;
   private lastWidth = 0;
@@ -92,7 +136,14 @@ export class QuestionViewport implements Component {
     private readonly theme: PromptTheme,
     private readonly isSelectMode: () => boolean,
     private readonly textColor: "text" | "accent" = "text",
+    private readonly getMaxCap?: (width: number, totalWrappedLines: number) => number,
   ) {}
+
+  private resolveCap(width: number, totalWrappedLines: number): number {
+    return this.getMaxCap
+      ? this.getMaxCap(width, totalWrappedLines)
+      : computeQuestionViewportCap(this.getTermRows());
+  }
 
   private getWrapped(width: number): { wrapped: string[]; pad: number; contentWidth: number } {
     const pad = Math.min(1, Math.max(0, Math.floor((width - 1) / 2)));
@@ -102,7 +153,7 @@ export class QuestionViewport implements Component {
       this.cachedWrapped =
         this.question.trim() === ""
           ? []
-          : wrapTextWithAnsi(this.question.replace(/\t/g, "   "), contentWidth);
+          : wrapTextWithAnsi(stripPromptCodeFences(this.question).replace(/\t/g, "   "), contentWidth);
     }
     return { wrapped: this.cachedWrapped, pad, contentWidth };
   }
@@ -114,12 +165,13 @@ export class QuestionViewport implements Component {
   isOverflowed(width?: number): boolean {
     const w = width ?? this.getEffectiveWidth();
     const { wrapped } = this.getWrapped(w);
-    return wrapped.length > computeQuestionViewportCap(this.getTermRows());
+    return wrapped.length > this.resolveCap(w, wrapped.length);
   }
 
   scrollBy(delta: number): boolean {
-    const { wrapped } = this.getWrapped(this.getEffectiveWidth());
-    const cap = computeQuestionViewportCap(this.getTermRows());
+    const w = this.getEffectiveWidth();
+    const { wrapped } = this.getWrapped(w);
+    const cap = this.resolveCap(w, wrapped.length);
     if (wrapped.length <= cap) return false;
     const maxOffset = wrapped.length - cap;
     const next = Math.max(0, Math.min(maxOffset, this.scrollOffset + delta));
@@ -130,7 +182,9 @@ export class QuestionViewport implements Component {
   }
 
   scrollPage(direction: -1 | 1): boolean {
-    const cap = computeQuestionViewportCap(this.getTermRows());
+    const w = this.getEffectiveWidth();
+    const { wrapped } = this.getWrapped(w);
+    const cap = this.resolveCap(w, wrapped.length);
     return this.scrollBy(direction * Math.max(1, cap - 1));
   }
 
@@ -143,19 +197,19 @@ export class QuestionViewport implements Component {
     this.lastWidth = width;
     const termRows = this.getTermRows();
     const selectMode = this.isSelectMode();
-    const key = `${width}:${termRows}:${this.scrollOffset}:${selectMode ? 1 : 0}`;
+    const { wrapped, pad, contentWidth } = this.getWrapped(width);
+    const cap = this.resolveCap(width, wrapped.length);
+    const key = `${width}:${termRows}:${cap}:${this.scrollOffset}:${selectMode ? 1 : 0}`;
     if (this.cachedLines && this.cachedRenderKey === key) {
       return this.cachedLines;
     }
 
-    const { wrapped, pad, contentWidth } = this.getWrapped(width);
     if (wrapped.length === 0) {
       this.cachedRenderKey = key;
       this.cachedLines = [];
       return this.cachedLines;
     }
 
-    const cap = computeQuestionViewportCap(termRows);
     const total = wrapped.length;
     const overflowed = total > cap;
     let visible: string[];
@@ -182,7 +236,7 @@ export class QuestionViewport implements Component {
 
     lines.push("");
 
-    this.cachedRenderKey = `${width}:${termRows}:${this.scrollOffset}:${selectMode ? 1 : 0}`;
+    this.cachedRenderKey = `${width}:${termRows}:${cap}:${this.scrollOffset}:${selectMode ? 1 : 0}`;
     this.cachedLines = lines;
     return lines;
   }
@@ -539,7 +593,6 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
           scrollInfo: (t: string) => theme.fg("dim", t),
           noMatch: (t: string) => theme.fg("warning", t),
         };
-        const questionViewport = new QuestionViewport(fullTitle, getTermRows, theme, () => true, "accent");
         const searchInput = new Input();
         const help = new Text("", 1, 0);
         const updateHelp = () => {
@@ -554,6 +607,32 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
           );
         };
         updateHelp();
+        const getQuestionCap = (width: number, totalWrappedLines: number): number => {
+          const termRows = getTermRows();
+          const baseCap = computeQuestionViewportCap(termRows);
+          const budget = computeBoxHeightBudget(termRows);
+          const helpLines = width > 0 ? help.render(width).length : 1;
+          const optionRows = Math.min(
+            currentItems.length,
+            Math.min(6, Math.max(3, Math.floor(termRows * 0.25))),
+          );
+          const scrollInfoRows = currentItems.length > optionRows ? 1 : 0;
+          const nonQuestionRows = 2 + (filterVisible ? 1 : 0) + optionRows + scrollInfoRows + helpLines + 1;
+          const available = budget - nonQuestionRows;
+          const minCap = termRows >= 16 ? 3 : 2;
+          if (totalWrappedLines <= Math.min(baseCap, available)) {
+            return Math.min(baseCap, Math.max(minCap, available));
+          }
+          return Math.max(minCap, Math.min(baseCap, available - 1));
+        };
+        const questionViewport = new QuestionViewport(
+          fullTitle,
+          getTermRows,
+          theme,
+          () => true,
+          "accent",
+          getQuestionCap,
+        );
 
         const getSelectMaxVisible = (itemCount: number, width = lastRenderWidth): number => {
           const termRows = getTermRows();

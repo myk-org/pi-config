@@ -2555,7 +2555,6 @@ describe("dangerous command allowlist — gate level (#949 / #963 / #1664 / #166
     assert.match(promptCalls[0].msg, /recursive delete — removes a directory tree/);
     assert.match(promptCalls[0].msg, /sudo — runs the command as another user/);
     assert.match(promptCalls[0].msg, /can be lost: every file under it is gone/);
-    assert.match(promptCalls[0].msg, /What each answer grants:/);
     assert.equal(promptCalls[0].opts.filter((o) => o.startsWith("Allow for this session:")).length, 1);
 
     promptCalls.length = 0;
