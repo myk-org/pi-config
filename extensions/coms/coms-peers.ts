@@ -283,6 +283,9 @@ export function supervisedPeerKeys(
     childPid?: number | null;
     remote?: boolean;
     machine?: string | null;
+    stoppedAt?: string;
+    exitedAt?: string;
+    failedAt?: string;
   }>,
 ): Set<string> {
   const keys = new Set<string>();
@@ -291,7 +294,10 @@ export function supervisedPeerKeys(
     const isRemote =
       record.remote === true &&
       typeof record.machine === "string" &&
-      record.machine.trim().length > 0;
+      record.machine.trim().length > 0 &&
+      !record.stoppedAt &&
+      !record.exitedAt &&
+      !record.failedAt;
     // pid 0 is not a process: a local record without a real supervisor pid is not killable.
     if (!isRemote && (!Number.isInteger(record?.pid) || (record?.pid ?? 0) <= 0)) continue;
     keys.add(`${record.project ?? "default"}::${record.cname}`);
@@ -467,6 +473,8 @@ export function planPeerKills(args: {
   isAlive: (row: RegistryRow) => boolean;
   /** Disconnected/orphaned supervisors or containers verified outside `pi-ws-server` (#1921). */
   orphans?: readonly DiscoveredOrphanPeer[];
+  /** Keys (`project::name`) already stopped in an earlier pass, skipped when planning remote fallback kills. */
+  skipKeys?: ReadonlySet<string>;
   logger?: { debug: (msg: string, data?: unknown) => void };
 }): KillPlanEntry[] {
   const requestedProject = (args.request.project ?? "").trim();
@@ -526,7 +534,7 @@ export function planPeerKills(args: {
     if (!everyProject && rProject !== requestedProject) continue;
     if (args.request.all !== true && (!name || rName !== name)) continue;
     const key = `${rProject}::${rName}`;
-    if (activeRemoteByKey.has(key)) continue;
+    if (args.skipKeys?.has(key) || activeRemoteByKey.has(key)) continue;
     activeRemoteByKey.set(key, {
       name: rName,
       project: rProject,
@@ -580,36 +588,41 @@ export function planPeerKills(args: {
         const isContainerized = Boolean(verifiedContainer);
 
         if (record.stoppedAt || record.exitedAt || record.failedAt) {
-          // A retired record is leftover bookkeeping, not a reason to leave a LIVE peer running.
-          entry = {
-            name: row.name,
-            project: row.project,
-            signalPid: isContainerized ? null : (row.pid ?? null),
-            ...(verifiedContainer ? { container: verifiedContainer } : {}),
-            reason: "peer",
-          };
-        } else if (
-          record.remote === true &&
-          typeof record.machine === "string" &&
-          record.machine.trim() &&
-          row.remote === true &&
-          (!row.machine || row.machine === record.machine.trim())
-        ) {
-          // #1895/#1928: remote supervised peer — kill via Rex and/or WS shutdown RPC.
-          entry = {
-            name: row.name,
-            project: row.project,
-            signalPid: null,
-            remote: true,
-            machine: record.machine.trim(),
-            ...(typeof record.rexBlockId === "string" && record.rexBlockId.trim()
-              ? { rexBlockId: record.rexBlockId.trim() }
-              : {}),
-            remotePid: typeof record.remotePid === "number" && Number.isInteger(record.remotePid) ? record.remotePid : null,
-            ...(verifiedContainer ? { container: verifiedContainer } : {}),
-            ...(typeof record.wsTokenId === "string" && record.wsTokenId ? { wsTokenId: record.wsTokenId } : {}),
-            reason: "remote" as const,
-          };
+          if (record.remote === true && row.remote !== true) {
+            // A retired remote record must never authorize signalling a local human peer.
+            entry = { name: row.name, project: row.project, signalPid: null, reason: "not-supervised" };
+          } else {
+            // A retired record is leftover bookkeeping, not a reason to leave a LIVE peer running.
+            entry = {
+              name: row.name,
+              project: row.project,
+              signalPid: isContainerized ? null : (row.pid ?? null),
+              ...(verifiedContainer ? { container: verifiedContainer } : {}),
+              reason: "peer",
+            };
+          }
+        } else if (record.remote === true) {
+          const recordMachine = typeof record.machine === "string" ? record.machine.trim() : "";
+          if (recordMachine && row.remote === true && (!row.machine || row.machine === recordMachine)) {
+            // #1895/#1928: remote supervised peer — kill via Rex and/or WS shutdown RPC.
+            entry = {
+              name: row.name,
+              project: row.project,
+              signalPid: null,
+              remote: true,
+              machine: recordMachine,
+              ...(typeof record.rexBlockId === "string" && record.rexBlockId.trim()
+                ? { rexBlockId: record.rexBlockId.trim() }
+                : {}),
+              remotePid: typeof record.remotePid === "number" && Number.isInteger(record.remotePid) ? record.remotePid : null,
+              ...(verifiedContainer ? { container: verifiedContainer } : {}),
+              ...(typeof record.wsTokenId === "string" && record.wsTokenId ? { wsTokenId: record.wsTokenId } : {}),
+              reason: "remote" as const,
+            };
+          } else {
+            // Active remote record cannot authorize signalling a local human peer or a mismatched machine.
+            entry = { name: row.name, project: row.project, signalPid: null, reason: "not-supervised" };
+          }
         } else if (Number.isInteger(record.pid) && (record.childPid === row.pid || Boolean(verifiedContainer))) {
           // Signal the host supervisor when its recorded child matches or it owns the verified container.
           entry = {

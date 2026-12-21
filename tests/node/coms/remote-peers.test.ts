@@ -644,7 +644,7 @@ describe("planPeerKills remote supervision guardrails", () => {
     }
   });
 
-  it("does not return reason 'remote' when an active remote record matches a live local peer", () => {
+  it("returns not-supervised with null signalPid when an active remote record matches a live local peer", () => {
     for (const remoteFlag of [false, undefined] as const) {
       const plan = planPeerKills({
         rows: [makeRow({ remote: remoteFlag, pid: 54321 })],
@@ -667,8 +667,8 @@ describe("planPeerKills remote supervision guardrails", () => {
 
       assert.deepEqual(
         plan,
-        [{ name: "worker1", project: "demo", signalPid: 54321, reason: "peer" }],
-        `expected local peer kill when row.remote is ${String(remoteFlag)}`,
+        [{ name: "worker1", project: "demo", signalPid: null, reason: "not-supervised" }],
+        `expected not-supervised with null signalPid when row.remote is ${String(remoteFlag)}`,
       );
     }
   });

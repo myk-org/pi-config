@@ -230,6 +230,55 @@ export async function inspectRexPeersForMachine(
     return results;
 }
 
+export interface RunRemotePeerKillDeps {
+    entry: KillPlanEntry;
+    machineRec: RemoteMachineRecord | undefined;
+    liveRow?: Pick<RegistryRow, "comsSessionId"> | null;
+    activeHub?: {
+        isConnected: () => boolean;
+        rpc: (
+            domain: "coms",
+            action: "shutdown",
+            params: Record<string, unknown>,
+            opts?: { targetSessionId?: string; timeoutMs?: number },
+        ) => Promise<unknown>;
+    } | null;
+    localHubHttpBaseUrl: string | null;
+    killRemote?: typeof killRemoteSupervisedPeer;
+    logger?: { debug?: (event: string, data?: Record<string, unknown>) => void };
+}
+
+/**
+ * Stop a remote supervised peer: attempt a best-effort graceful WS shutdown RPC
+ * when connected, then always fall through to Rex kill + token revocation.
+ */
+export async function runRemotePeerKill(deps: RunRemotePeerKillDeps): Promise<void> {
+    const { entry, machineRec, liveRow, activeHub, localHubHttpBaseUrl } = deps;
+    if (activeHub?.isConnected() && liveRow?.comsSessionId) {
+        try {
+            await activeHub.rpc(
+                "coms",
+                "shutdown",
+                {
+                    name: entry.name,
+                    project: entry.project,
+                    reason: "coms_peer_kill",
+                },
+                { targetSessionId: liveRow.comsSessionId, timeoutMs: 2_000 },
+            );
+        } catch (err) {
+            deps.logger?.debug?.("coms_peer_kill_remote_ws_shutdown_failed", {
+                name: entry.name,
+                project: entry.project,
+                error: err instanceof Error ? err.message : String(err),
+            });
+        }
+    }
+    await (deps.killRemote ?? killRemoteSupervisedPeer)(entry, machineRec, {
+        localHubHttpBaseUrl,
+    });
+}
+
 /**
  * Derive a sanitized default COMS peer base name from `cwd` (e.g. `/path/to/rootcoz` → `rootcoz`).
  * Guarantees `[A-Za-z0-9][A-Za-z0-9._-]*` within 56 chars so `-2`, `-3`, ... suffixes stay <= 64 chars.
@@ -3762,6 +3811,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             request: params,
             isAlive: (row) => isRegistryRowAlive(row),
             orphans: filteredOrphans,
+            skipKeys,
             logger: log,
         });
         const ambiguous = plan.filter((entry) => entry.reason === "ambiguous");
@@ -3791,31 +3841,16 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     ? configuredMachines.find((m) => m.alias === entry.machine)
                     : undefined;
                 const activeHub = runtime.getWsHubClient();
-                const remoteWork = (async () => {
-                    // Best-effort graceful WS shutdown RPC before Rex hard kill
-                    if (activeHub?.isConnected() && liveRow?.comsSessionId) {
-                        try {
-                            await activeHub.rpc("coms", "shutdown", {
-                                name: entry.name,
-                                project: entry.project,
-                                reason: "coms_peer_kill",
-                            }, { targetSessionId: liveRow.comsSessionId, timeoutMs: 2_000 });
-                        } catch (err) {
-                            /* fall through to Rex kill + token revocation */
-                            log.debug("coms_peer_kill_remote_ws_shutdown_failed", {
-                                name: entry.name,
-                                project: entry.project,
-                                error: err instanceof Error ? err.message : String(err),
-                            });
-                        }
-                    }
-                    await killRemoteSupervisedPeer(entry, machineRec, {
-                        localHubHttpBaseUrl,
-                    });
-                })();
+                const remoteWork = runRemotePeerKill({
+                    entry,
+                    machineRec,
+                    liveRow,
+                    activeHub,
+                    localHubHttpBaseUrl,
+                    logger: log,
+                });
                 remoteKillPromises.push(remoteWork);
                 runtime.markPeerKilled({ name: entry.name, project: entry.project });
-                void releaseSpawnSlotOnHub({ name: entry.name, project: entry.project });
                 killedEntries.push(entry);
                 killed.push(
                     entry.container
@@ -3881,6 +3916,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 records,
                 request: params,
                 isAlive: (row) => isRegistryRowAlive(row),
+                skipKeys,
             }).some((e) => e.reason === "supervisor" || e.reason === "peer" || e.reason === "remote");
 
         const comsDir = getRegistry().comsDir;

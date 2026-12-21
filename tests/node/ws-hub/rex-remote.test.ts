@@ -54,10 +54,11 @@ import {
   sanitizeBundledPiConfigSettings,
   spawnRemoteSupervisedPeer,
   supervisedPeerKeys,
+  type KillPlanEntry,
 } from "../../../extensions/coms/coms-peers.ts";
 import type { RegistryRow } from "../../../extensions/coms/coms-registry-core.ts";
 import { buildPeerContainerName } from "../../../extensions/coms/podman-peer-helpers.ts";
-import { inspectRexPeersForMachine } from "../../../extensions/coms/coms-wrapper.ts";
+import { inspectRexPeersForMachine, runRemotePeerKill } from "../../../extensions/coms/coms-wrapper.ts";
 import { formatComsMachinesPlainText } from "../../../extensions/coms/coms-machines-ui.ts";
 import { createSessionsHandler } from "../../../scripts/ws-hub/sessions-handler.ts";
 import { createMachinesHandler } from "../../../scripts/ws-hub/machines-handler.ts";
@@ -1712,6 +1713,114 @@ describe("remote Rex peer kill planning", () => {
     assert.deepEqual(plan, [
       { name: "dup-rex", project: "proj-a", signalPid: null, reason: "ambiguous" },
       { name: "dup-rex", project: "proj-b", signalPid: null, reason: "ambiguous" },
+    ]);
+  });
+
+  it("supervisedPeerKeys excludes retired remote supervision records", () => {
+    const keys = supervisedPeerKeys([
+      { cname: "stopped-rex", project: "demo", pid: 0, remote: true, machine: "mediaserver", stoppedAt: "2026-01-01T01:00:00.000Z" },
+      { cname: "exited-rex", project: "demo", pid: 0, remote: true, machine: "mediaserver", exitedAt: "2026-01-01T01:00:00.000Z" },
+      { cname: "failed-rex", project: "demo", pid: 0, remote: true, machine: "mediaserver", failedAt: "2026-01-01T01:00:00.000Z" },
+    ]);
+    assert.equal(keys.size, 0);
+  });
+
+  it("planPeerKills refuses to signal a local human peer matching a remote supervision record", () => {
+    const records = [
+      {
+        cname: "e2e-rex-1937",
+        project: "demo",
+        pid: 0,
+        remote: true,
+        machine: "mediaserver",
+        rexBlockId: "block:remote-only",
+      },
+    ];
+    const plan = planPeerKills({
+      rows: [makeLiveRemoteRow({ remote: undefined, machine: undefined, pid: 77777 })],
+      supervisedKeys: supervisedPeerKeys(records),
+      records,
+      request: { name: "e2e-rex-1937", project: "demo" },
+      isAlive: () => true,
+    });
+    assert.deepEqual(plan, [
+      { name: "e2e-rex-1937", project: "demo", signalPid: null, reason: "not-supervised" },
+    ]);
+  });
+
+  it("planPeerKills skips active remote records listed in skipKeys", () => {
+    const records = [
+      {
+        cname: "e2e-rex-1937",
+        project: "demo",
+        pid: 0,
+        remote: true,
+        machine: "mediaserver",
+        rexBlockId: "block:skip-1",
+      },
+    ];
+    const plan = planPeerKills({
+      rows: [],
+      supervisedKeys: supervisedPeerKeys(records),
+      records,
+      request: { all: true, project: "demo" },
+      isAlive: () => true,
+      skipKeys: new Set(["demo::e2e-rex-1937"]),
+    });
+    assert.deepEqual(plan, []);
+  });
+
+  it("runRemotePeerKill logs debug warning then falls back to Rex kill when WS shutdown RPC fails", async () => {
+    const entry: KillPlanEntry = {
+      name: "e2e-rex-1937",
+      project: "demo",
+      signalPid: null,
+      remote: true,
+      machine: "mediaserver",
+      rexBlockId: "block:ws-fail-1",
+      remotePid: null,
+      wsTokenId: "tok_fail",
+      reason: "remote",
+    };
+    const machineRec = makeMachine({ alias: "mediaserver" });
+    const localHubHttpBaseUrl = "http://127.0.0.1:19192";
+    const debugEvents: Array<{ event: string; data?: Record<string, unknown> }> = [];
+    const killCalls: Array<{
+      entry: KillPlanEntry;
+      machine: RemoteMachineRecord | undefined;
+      opts: Parameters<typeof killRemoteSupervisedPeer>[2];
+    }> = [];
+
+    await runRemotePeerKill({
+      entry,
+      machineRec,
+      liveRow: { comsSessionId: "sess-rex-live" },
+      activeHub: {
+        isConnected: () => true,
+        rpc: async () => {
+          throw new Error("ws shutdown timed out");
+        },
+      },
+      localHubHttpBaseUrl,
+      logger: {
+        debug: (event, data) => {
+          debugEvents.push({ event, data });
+        },
+      },
+      killRemote: async (calledEntry, calledMachine, calledOpts) => {
+        killCalls.push({ entry: calledEntry, machine: calledMachine, opts: calledOpts });
+        return true;
+      },
+    });
+
+    assert.deepEqual(debugEvents, [
+      {
+        event: "coms_peer_kill_remote_ws_shutdown_failed",
+        data: { name: "e2e-rex-1937", project: "demo", error: "ws shutdown timed out" },
+      },
+    ]);
+    assert.deepEqual(killCalls, [
+      { entry, machine: machineRec, opts: { localHubHttpBaseUrl } },
     ]);
   });
 });
