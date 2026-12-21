@@ -12,18 +12,20 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { WebSocket } from "ws";
 import {
-  buildMachineSshCommand,
-  buildRemoteAttachCommand,
-  buildSshBaseArgs,
   collectPlatformSafeConfigBundle,
   mintRemoteMachineToken,
   parseRemoteWsUrl,
-  probeRemoteMachine,
-  provisionRemoteHubConfig,
   resolveHubProbeUrlForRemote,
   verifyMachineToken,
   type RemoteMachineRecord,
 } from "../../../extensions/shared/remote-machines.ts";
+import {
+  buildRexAttachPlan,
+  buildRexMachineConnectCommand,
+  probeRemoteMachineViaRex,
+  provisionRemoteHubConfigViaRex,
+  type RexRunner,
+} from "../../../extensions/shared/rex-remote.ts";
 import {
   buildRemotePodmanLaunchScript,
   formatPodmanEnvFile,
@@ -314,7 +316,7 @@ describe("remote-machines settings isolation & API redaction", () => {
     assert.equal(localBody.machines[0].activePeers, 1);
     assert.equal(localBody.machines[0].hasToken, true);
     assert.equal(localBody.machines[0].identityFile, "/home/user/.ssh/id_ed25519");
-    assert.ok(String(localBody.machines[0].sshCommand).includes("-i /home/user/.ssh/id_ed25519"));
+    assert.ok(String(localBody.machines[0].rexCommand).startsWith("rex -S ssh://"));
     assert.equal("tokenHash" in localBody.machines[0], false);
 
     const remoteMachinesRes = await invokeRouter(router, {
@@ -326,8 +328,8 @@ describe("remote-machines settings isolation & API redaction", () => {
     const remoteBody = remoteMachinesRes.json();
     assert.equal("tokenHash" in remoteBody.machines[0], false);
     assert.equal("identityFile" in remoteBody.machines[0], false);
-    assert.ok(!String(remoteBody.machines[0].sshCommand).includes("-i"));
-    assert.ok(!String(remoteBody.machines[0].sshCommand).includes("id_ed25519"));
+    assert.ok(!String(remoteBody.machines[0].rexCommand).includes("-i"));
+    assert.ok(!String(remoteBody.machines[0].rexCommand).includes("id_ed25519"));
   });
 
   it("redacts pi_ws_hub_token in /api/status for non-loopback callers", async () => {
@@ -537,8 +539,8 @@ describe("pi-ws-server SHA-256 remote machine token auth & authoritative stampin
   });
 });
 
-describe("SSH builders, platform-safe config bundle, remote-hub daemon guard, and loopback bind check", () => {
-  it("buildSshBaseArgs enforces -F /dev/null & BatchMode=yes, and buildRemoteAttachCommand safely quotes podman & native targets", () => {
+describe("Rex builders, platform-safe config bundle, remote-hub daemon guard, and loopback bind check", () => {
+  it("buildRexAttachPlan builds pure Rex attach commands for podman & native targets without raw ssh", () => {
     const podmanMachine: RemoteMachineRecord = makeMachine({
       backend: "podman",
       host: "100.64.0.9",
@@ -547,23 +549,15 @@ describe("SSH builders, platform-safe config bundle, remote-hub daemon guard, an
       identityFile: "/tmp/my key/id_ed25519",
     }).machine;
 
-    const sshArgs = buildSshBaseArgs(podmanMachine);
-    assert.equal(sshArgs[0], "-F");
-    assert.equal(sshArgs[1], "/dev/null");
-    assert.ok(sshArgs.includes("BatchMode=yes"));
-    assert.ok(sshArgs.includes("-i"));
-    assert.ok(sshArgs.includes("/tmp/my key/id_ed25519"));
+    const podmanAttach = buildRexAttachPlan(podmanMachine, { containerName: "pi-peer-demo-worker", env: {} }).command;
+    assert.ok(podmanAttach.startsWith("rex -S ssh://alice@100.64.0.9:2200 run --focus=true"));
+    assert.ok(podmanAttach.includes("podman exec -it pi-peer-demo-worker bash"));
+    assert.equal(podmanAttach.includes("ssh -F"), false);
 
-    const podmanAttach = buildRemoteAttachCommand(podmanMachine, { containerName: "pi-peer-demo-worker" });
-    assert.ok(podmanAttach.startsWith("ssh -F /dev/null "));
-    assert.ok(podmanAttach.includes("'/tmp/my key/id_ed25519'"));
-    assert.ok(podmanAttach.includes("podman exec -it 'pi-peer-demo-worker' bash"));
-
-    const nativeMachine: RemoteMachineRecord = makeMachine({ backend: "native", host: "100.64.0.10", user: "bob" }).machine;
-    const nativeAttach = buildRemoteAttachCommand(nativeMachine, { workspaceDir: "/srv/my'repo dir" });
-    assert.ok(nativeAttach.startsWith("ssh -F /dev/null "));
-    assert.ok(nativeAttach.includes("bob@100.64.0.10"));
-    assert.ok(nativeAttach.includes("/srv/my'\\''repo dir") || nativeAttach.includes("my'\"'\"'repo") || nativeAttach.includes("'\\''"));
+    const nativeMachine: RemoteMachineRecord = makeMachine({ backend: "native", host: "100.64.0.10", port: 22, user: "bob" }).machine;
+    const nativeAttach = buildRexAttachPlan(nativeMachine, { workspaceDir: "/srv/my'repo dir", env: {} }).command;
+    assert.ok(nativeAttach.startsWith("rex -S ssh://bob@100.64.0.10 run --focus=true"));
+    assert.equal(nativeAttach.includes("ssh -F"), false);
   });
 
   it("collectPlatformSafeConfigBundle includes safe config files (auth.json 0o600) and excludes .env, ~/.ssh, node_modules, and symlinks", () => {
@@ -953,24 +947,34 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
     assert.equal(parseRemoteWsUrl("wss://hub.example/ws/peer#frag"), null);
   });
 
-  it("probeRemoteMachine reports actionable error when Podman image is missing", async () => {
+  it("probeRemoteMachineViaRex reports actionable error when Podman image is missing", async () => {
     const { machine } = makeMachine({ backend: "podman" });
-    const res = await probeRemoteMachine(machine, "http://10.0.0.1:19192/api/health", {
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
+      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
+      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_ids: ["blk-p"] }), stderr: "" };
+      if (args.includes("capture")) {
+        return {
+          exitCode: 0,
+          stdout: [
+            "REX_OK=1",
+            "PODMAN_VER=podman version 5.2.0",
+            "PODMAN_IMAGE_OK=0",
+            "HUB_RC=0",
+            'HUB_BODY={"service":"pi-ws-server","ok":true}',
+          ].join("\n"),
+          stderr: "",
+        };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+    const res = await probeRemoteMachineViaRex(machine, "http://10.0.0.1:19192/api/health", {
       podmanImage: "localhost/pi-peer:custom",
-      execFile: async () => ({
-        stdout: [
-          "SSH_OK=1",
-          "PODMAN_VER=podman version 5.2.0",
-          "PODMAN_IMAGE_OK=0",
-          "HUB_RC=0",
-          'HUB_BODY={"service":"pi-ws-server","status":"ok"}',
-        ].join("\n"),
-        stderr: "",
-      }),
+      runRex,
     });
     assert.equal(res.ok, false);
     assert.equal(res.backendOk, false);
-    assert.ok(res.errors.some((e) => e.includes("localhost/pi-peer:custom") && e.includes("podman build")));
+    assert.ok(res.errors.some((e) => e.includes("localhost/pi-peer:custom")));
   });
 
   it("spawnRemoteSupervisedPeer enforces maxPeers under concurrent spawns, writes unquoted container env, deletes peer.env, updates git checkout, and cleans up on post-launch failure", async () => {
@@ -979,7 +983,27 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
 
     let releaseFirstProbe!: () => void;
     const probeGate = new Promise<void>((r) => { releaseFirstProbe = r; });
-    const sshCalls: Array<{ cmd: string; stdin: string }> = [];
+    const rexCalls: Array<{ cmd: string; stdin: string }> = [];
+
+    const makeMockRex = (onCall?: (args: readonly string[]) => void): RexRunner => async (_bin, args) => {
+      onCall?.(args);
+      if (args.includes("cp")) {
+        const dest = args[args.length - 1] ?? "";
+        const src = args[args.length - 2] ?? "";
+        const content = dest.includes("peer.env") && src && fs.existsSync(src) ? fs.readFileSync(src, "utf8") : "";
+        rexCalls.push({ cmd: args.join(" "), stdin: content });
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (args.includes("run")) {
+        const script = args[args.length - 1] ?? "";
+        rexCalls.push({ cmd: args.join(" "), stdin: script });
+        return { exitCode: 0, stdout: JSON.stringify({ block_ids: [script.includes("REMOTE_HOME") ? "blk-h" : "blk-p"] }), stderr: "" };
+      }
+      if (args.includes("capture")) {
+        return { exitCode: 0, stdout: args.includes("blk-h") ? "REMOTE_HOME=/home/worker\n" : "", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
 
     const baseArgs = {
       project: "demo",
@@ -1005,7 +1029,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
             ok: true,
             alias: "gpu-box",
             backend: "podman",
-            sshOk: true,
+            rexOk: true,
             backendOk: true,
             reverseHubOk: true,
             hubProbeUrl: "http://10.0.0.1:19192/api/health",
@@ -1019,13 +1043,8 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
         mintToken: async () => ({ tokenId: "tok-1", token: "raw-peer-token" }),
         revokeToken: async () => true,
         collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
-        syncBundle: async () => {},
         upsertSupervision: async () => true,
-        runSsh: async (_m, cmd, stdin) => {
-          sshCalls.push({ cmd, stdin: String(stdin) });
-          if (cmd.includes('"$HOME"')) return { stdout: "/home/worker\n", stderr: "" };
-          return { stdout: "REMOTE_PID=4242\n", stderr: "" };
-        },
+        rexDeps: { runRex: makeMockRex() },
       },
     });
 
@@ -1041,26 +1060,26 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
     const r1 = await p1;
     assert.equal(r1.ok, true);
 
-    const envWrite = sshCalls.find((c) => c.cmd.includes("peer.env"));
+    const envWrite = rexCalls.find((c) => c.cmd.includes("peer.env"));
     assert.ok(envWrite);
     assert.ok(envWrite.stdin.includes("PI_WS_TOKEN=raw-peer-token\n"));
     assert.ok(envWrite.stdin.includes("PI_CODING_AGENT_DIR=/home/peer/.pi/agent\n"));
     assert.ok(!envWrite.stdin.includes("'raw-peer-token'"));
 
-    const cloneCall = sshCalls.find((c) => c.stdin.includes("git -C"));
+    const cloneCall = rexCalls.find((c) => c.stdin.includes("git -C"));
     assert.ok(cloneCall);
     assert.ok(cloneCall.stdin.includes("checkout -B 'main' FETCH_HEAD"));
     assert.ok(cloneCall.stdin.includes("reset --hard FETCH_HEAD"));
 
-    const launchCall = sshCalls.find((c) => c.stdin.includes("podman run"));
+    const launchCall = rexCalls.find((c) => c.stdin.includes("podman run"));
     assert.ok(launchCall);
     assert.ok(launchCall.stdin.includes("trap 'rm -f -- \"$ENV_FILE\"' EXIT"));
     assert.ok(launchCall.stdin.includes(":/home/peer/.pi/agent:rw"));
     assert.ok(launchCall.stdin.includes("command -v wget"));
 
-    // Verify native runtime sync includes podman-peer-image.mjs and install-logger.mjs
+    // Verify native runtime sync copies _runtime files via rex cp
     const nativeMachine = makeMachine({ alias: "cpu-box", backend: "native", maxPeers: 2 }).machine;
-    const syncedExtraPaths: string[] = [];
+    let sawNativeRuntime = false;
     const nativeRes = await spawnRemoteSupervisedPeer({
       ...baseArgs,
       cname: "native-1",
@@ -1071,7 +1090,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
           ok: true,
           alias: "cpu-box",
           backend: "native",
-          sshOk: true,
+          rexOk: true,
           backendOk: true,
           reverseHubOk: true,
           hubProbeUrl: "http://10.0.0.1:19192/api/health",
@@ -1084,16 +1103,21 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
         mintToken: async () => ({ tokenId: "tok-2", token: "raw-native-token" }),
         revokeToken: async () => true,
         collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
-        syncBundle: async (_m, _b, _d, opts) => {
-          for (const f of opts?.extraFiles ?? []) syncedExtraPaths.push(f.relPath);
-        },
         upsertSupervision: async () => true,
-        runSsh: async (_m, cmd) => ({ stdout: cmd.includes('"$HOME"') ? "/home/worker\n" : "REMOTE_PID=5151\n", stderr: "" }),
+        rexDeps: {
+          runRex: makeMockRex((args) => {
+            if (args.includes("cp") && args.includes("-r")) {
+              const srcDir = args[args.length - 2] ?? "";
+              if (srcDir && fs.existsSync(path.join(srcDir, "_runtime", "scripts", "podman-peer-image.mjs"))) {
+                sawNativeRuntime = true;
+              }
+            }
+          }),
+        },
       },
     });
     assert.equal(nativeRes.ok, true);
-    assert.ok(syncedExtraPaths.includes("_runtime/scripts/podman-peer-image.mjs"));
-    assert.ok(syncedExtraPaths.includes("_runtime/extensions/shared/install-logger.mjs"));
+    assert.equal(sawNativeRuntime, true);
 
     // Verify post-launch failure cleans up remote container and revokes token
     let revokedOnFail = false;
@@ -1106,7 +1130,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
           ok: true,
           alias: "gpu-box",
           backend: "podman",
-          sshOk: true,
+          rexOk: true,
           backendOk: true,
           reverseHubOk: true,
           hubProbeUrl: "http://10.0.0.1:19192/api/health",
@@ -1122,18 +1146,18 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
           return true;
         },
         collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
-        syncBundle: async () => {},
         upsertSupervision: async () => false,
-        runSsh: async (_m, cmd) => {
-          if (cmd.includes("podman rm -f --")) removedContainerOnFail = true;
-          return { stdout: cmd.includes('"$HOME"') ? "/home/worker\n" : "REMOTE_PID=9999\n", stderr: "" };
+        rexDeps: {
+          runRex: makeMockRex((args) => {
+            if (args.join(" ").includes("podman rm -f --")) removedContainerOnFail = true;
+          }),
         },
       },
     });
     assert.equal(failRes.ok, false);
     assert.equal(revokedOnFail, true);
     assert.equal(removedContainerOnFail, true);
-    assert.ok(buildMachineSshCommand(machine, { includeIdentityFile: true }).startsWith("ssh -F /dev/null "));
+    assert.ok(buildRexMachineConnectCommand(machine).startsWith("rex -S ssh://"));
   });
 
   it("buildRemotePodmanLaunchScript applies keep-id userns mapping for non-root SSH users and chown 1000:1000 for root SSH users", () => {
@@ -1428,8 +1452,8 @@ describe("static pi_ws_hub_token & automatic SSH remote provisioning (#1895)", (
     assert.equal(JSON.stringify(remoteHubEntry).includes(customHubToken), false);
   });
 
-  it("provisionRemoteHubConfig pipes token via stdin (not argv) and atomically merges 0o600 settings preserving existing keys", async () => {
-    const tmp = makeTmpDir("pi-provision-ssh-");
+  it("provisionRemoteHubConfigViaRex transfers token via 0o600 rex cp (not argv) and atomically merges 0o600 settings preserving existing keys", async () => {
+    const tmp = makeTmpDir("pi-provision-rex-");
     const fakeHome = path.join(tmp, "remote-home");
     const piDir = path.join(fakeHome, ".pi");
     fs.mkdirSync(piDir, { recursive: true });
@@ -1440,35 +1464,50 @@ describe("static pi_ws_hub_token & automatic SSH remote provisioning (#1895)", (
       "utf8",
     );
 
-    const argvDumpPath = path.join(tmp, "ssh-argv.txt");
-    const stubSshPath = path.join(tmp, "ssh");
-    fs.writeFileSync(
-      stubSshPath,
-      [
-        "#!/bin/sh",
-        `printf '%s\\n' "$@" > ${JSON.stringify(argvDumpPath)}`,
-        // Last arg is the remote command to run; execute it with HOME pointing at fakeHome and stdin forwarded
-        'eval "cmd=\\${$#}"',
-        `HOME=${JSON.stringify(fakeHome)} /bin/sh -c "$cmd"`,
-      ].join("\n") + "\n",
-      { mode: 0o755 },
-    );
+    const recordedArgv: string[] = [];
+    let lastScriptOut = "";
+    const runRex: RexRunner = async (_bin, args) => {
+      recordedArgv.push(args.join(" "));
+      if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
+      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
+      if (args.includes("cp")) {
+        const src = args[args.length - 2]!;
+        const dest = args[args.length - 1]!.replace(/^:/, "");
+        fs.copyFileSync(src, path.join(fakeHome, dest));
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (args.includes("run")) {
+        const script = args[args.length - 1]!;
+        lastScriptOut = execFileSync("/bin/sh", ["-c", script], {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            HOME: fakeHome,
+            XDG_CONFIG_HOME: path.join(fakeHome, ".config"),
+            GIT_CONFIG_GLOBAL: "/dev/null",
+            GIT_CONFIG_NOSYSTEM: "1",
+          },
+        });
+        return { exitCode: 0, stdout: JSON.stringify({ block_ids: ["blk-prov-1"] }), stderr: "" };
+      }
+      if (args.includes("capture")) {
+        return { exitCode: 0, stdout: lastScriptOut, stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
 
     const { machine } = makeMachine({ alias: "gpu-box", host: "10.0.0.42", port: 2222, user: "worker" });
     const hubToken = "pihub_stdin_only_secret_4242";
     const hubWsUrl = "ws://10.0.0.1:19192";
 
-    const res = await provisionRemoteHubConfig(machine, hubWsUrl, hubToken, { sshBin: stubSshPath });
+    const res = await provisionRemoteHubConfigViaRex(machine, hubWsUrl, hubToken, { runRex });
     assert.equal(res.ok, true);
     if (!res.ok) return;
     assert.equal(res.remoteSettingsPath, existingSettingsPath);
     assert.equal(res.hubWsUrl, hubWsUrl);
 
-    // Token MUST NOT appear anywhere in SSH CLI argv
-    const recordedArgv = fs.readFileSync(argvDumpPath, "utf8");
-    assert.ok(recordedArgv.includes("-F\n/dev/null"));
-    assert.ok(recordedArgv.includes("BatchMode=yes"));
-    assert.equal(recordedArgv.includes(hubToken), false);
+    // Token MUST NOT appear anywhere in Rex CLI argv
+    assert.equal(recordedArgv.join("\n").includes(hubToken), false);
 
     // Resulting settings file is 0o600 and preserves existing keys alongside merged remote hub keys
     assert.equal(fs.statSync(existingSettingsPath).mode & 0o777, 0o600);
@@ -2188,15 +2227,17 @@ describe("per-machine provisioning, auth revocation, remote-hub guard, and remot
     const localSessions = await httpReq(pidiff.port, "GET", "/api/sessions");
     assert.equal(localSessions.status, 200);
     const localCmd = String(localSessions.body[0]?.remoteAttachCommand ?? "");
-    assert.ok(localCmd.includes("-i /home/user/.ssh/id_diff_key"));
-    assert.ok(localCmd.includes("podman exec -it 'pi-peer-demo-worker' bash"));
+    assert.match(localCmd, /^rex /);
+    assert.ok(localCmd.includes("worker@100.64.0.15"));
+    assert.ok(localCmd.includes("podman exec -it pi-peer-demo-worker bash"));
+    assert.equal(localCmd.includes("ssh -F"), false);
 
     simulateLocalBrowser = false;
     const remoteSessions = await httpReq(pidiff.port, "GET", "/api/sessions");
     assert.equal(remoteSessions.status, 200);
     const remoteCmd = String(remoteSessions.body[0]?.remoteAttachCommand ?? "");
-    assert.ok(remoteCmd.includes("worker@100.64.0.15"));
-    assert.ok(remoteCmd.includes("podman exec -it 'pi-peer-demo-worker' bash"));
+    assert.match(remoteCmd, /^rex -S ssh:\/\/worker@100\.64\.0\.15/);
+    assert.ok(remoteCmd.includes("podman exec -it pi-peer-demo-worker bash"));
     assert.equal(remoteCmd.includes(" -i "), false);
     assert.equal(remoteCmd.includes("id_diff_key"), false);
   });

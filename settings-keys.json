@@ -265,7 +265,7 @@
     "group": "Dashboard"
   },
   "remote_machines_enabled": {
-    "description": "Enable the remote machine pool for SSH peer spawning and remote /ws/peer hub connections (global-only)",
+    "description": "Enable the Rex-powered remote machine pool for remote peer spawning and remote /ws/peer hub connections (requires rex server on both local hub and remote machines; global-only)",
     "type": "bool",
     "env": "PI_REMOTE_MACHINES_ENABLED",
     "default": false,
@@ -273,7 +273,7 @@
     "group": "Remote Machines"
   },
   "remote_machines": {
-    "description": "Explicit remote machine pool for SSH -F /dev/null peer spawning and hashed bearer-token authentication (stores only sha256 tokenHash, never raw tokens; global-only)",
+    "description": "Explicit remote machine pool managed via Rex (`rex -S ssh://<target>`) for remote peer spawning and hashed bearer-token authentication (stores only sha256 tokenHash, never raw tokens; global-only)",
     "type": "remote_machines",
     "default": [],
     "global_only": true,

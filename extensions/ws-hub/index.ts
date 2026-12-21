@@ -874,6 +874,10 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     const containerName = (process.env.PI_COMS_CONTAINER_NAME || "").trim() || undefined;
     const isPodmanPeer = Boolean(containerName || process.env.PI_PODMAN_PEER === "1");
     const isSupervisedPeer = !isSubagentChild && (process.env.PI_COMS_SUPERVISED_PEER === "1" || process.env.PI_COMS_SUPERVISED === "1");
+    const rawRexBlock = !isSupervisedPeer && !isSubagentChild && !isRemoteHubMode(cwd)
+      ? (process.env.REX_BLOCK || "").trim()
+      : "";
+    const rexBlock = rawRexBlock && /^[A-Za-z0-9._:-]{1,128}$/.test(rawRexBlock) ? rawRexBlock : undefined;
 
     const connectedClient = createWsHubClient({
       url,
@@ -911,6 +915,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
         ...(parentSessionId ? { parentSessionId } : {}),
         ...(subagentAgent ? { subagentAgent } : {}),
         ...(subagentName ? { subagentName } : {}),
+        ...(rexBlock ? { rexBlock } : {}),
         capabilities: collectCapabilities(bridgeSessionKey),
       },
       reconnect: true,

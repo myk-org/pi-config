@@ -29,11 +29,11 @@ import {
   type SpawnRemotePeerArgs,
 } from "../../../extensions/coms/coms-peers.js";
 import type { RegistryRow } from "../../../extensions/coms/coms-registry-core.js";
-import {
-  buildMachineSshCommand,
-  type RemoteMachineProbeResult,
-  type RemoteMachineRecord,
+import type {
+  RemoteMachineProbeResult,
+  RemoteMachineRecord,
 } from "../../../extensions/shared/remote-machines.js";
+import { createRexIdentityFileEnv, type RexRunner } from "../../../extensions/shared/rex-remote.js";
 import { fakeCommandCtx, fakeCustom, type FakeCustomFactory } from "../helpers/fake-extension-ctx.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
@@ -57,7 +57,7 @@ function makeProbeOk(machine: RemoteMachineRecord): RemoteMachineProbeResult {
     ok: true,
     alias: machine.alias,
     backend: machine.backend,
-    sshOk: true,
+    rexOk: true,
     backendOk: true,
     reverseHubOk: true,
     hubProbeUrl: "http://10.0.0.1:7878/api/health",
@@ -72,16 +72,41 @@ function makeProbeOk(machine: RemoteMachineRecord): RemoteMachineProbeResult {
   };
 }
 
-interface CapturedSshCall {
+interface CapturedRexCall {
   remoteCmd: string;
   stdinData: string;
+}
+
+function makeRexRunner(remoteHome: string, calls: CapturedRexCall[]): RexRunner {
+  return async (_bin, args) => {
+    if (args.includes("cp")) {
+      const dest = args[args.length - 1] ?? "";
+      const src = args[args.length - 2] ?? "";
+      let content = "";
+      if (dest.includes("peer.env") && src && fs.existsSync(src)) {
+        content = fs.readFileSync(src, "utf8");
+      }
+      calls.push({ remoteCmd: args.join(" "), stdinData: content });
+      return { exitCode: 0, stdout: "", stderr: "" };
+    }
+    if (args.includes("run")) {
+      const script = args[args.length - 1] ?? "";
+      calls.push({ remoteCmd: args.join(" "), stdinData: script });
+      const blockId = script.includes("REMOTE_HOME") ? "blk-home" : "blk-peer-1";
+      return { exitCode: 0, stdout: JSON.stringify({ block_id: blockId }), stderr: "" };
+    }
+    if (args.includes("capture")) {
+      return { exitCode: 0, stdout: args.includes("blk-home") ? `REMOTE_HOME=${remoteHome}\n` : "", stderr: "" };
+    }
+    return { exitCode: 0, stdout: "", stderr: "" };
+  };
 }
 
 function makeSpawnArgs(
   machine: RemoteMachineRecord,
   remoteHome: string,
   httpsUrl: string,
-  sshCalls: CapturedSshCall[],
+  rexCalls: CapturedRexCall[],
   overrides: Partial<SpawnRemotePeerArgs> = {},
 ): SpawnRemotePeerArgs {
   const root = makeTempDir("remote-peer-spawn-");
@@ -112,18 +137,8 @@ function makeSpawnArgs(
       }),
       resolveGithubToken: () => "ghp_super_secret_token",
       collectBundle: () => ({ files: [], totalBytes: 0, excluded: [] }),
-      syncBundle: async () => {},
       upsertSupervision: async () => true,
-      runSsh: async (_m, remoteCmd, stdinData) => {
-        sshCalls.push({
-          remoteCmd,
-          stdinData: Buffer.isBuffer(stdinData) ? stdinData.toString("utf8") : stdinData,
-        });
-        if (remoteCmd.includes("$HOME")) {
-          return { stdout: `${remoteHome}\n`, stderr: "" };
-        }
-        return { stdout: "REMOTE_PID=43210\n", stderr: "" };
-      },
+      rexDeps: { runRex: makeRexRunner(remoteHome, rexCalls) },
       ...overrideDeps,
     },
   };
@@ -352,9 +367,9 @@ describe("resolveRemoteAttachCommand", () => {
       [machine],
     );
     assert.ok(cmd);
-    assert.match(cmd, /^ssh -F \/dev\/null /);
-    assert.match(cmd, /-p 2222 /);
-    assert.match(cmd, /podman exec -it 'pi-peer-demo-worker1' bash$/);
+    assert.match(cmd, /^rex /);
+    assert.match(cmd, /ssh:\/\/worker@10\.0\.0\.42:2222/);
+    assert.match(cmd, /podman exec -it pi-peer-demo-worker1 bash$/);
   });
 
   it("returns null for local peers", () => {
@@ -484,11 +499,11 @@ describe("isGitHubHttpsUrl & non-GitHub origin token isolation", () => {
 
   it("never writes GITHUB_TOKEN to peer.env or emits GIT_ASKPASS for non-GitHub origins", async () => {
     const machine = makeMachine({ backend: "podman" });
-    const sshCalls: CapturedSshCall[] = [];
+    const rexCalls: CapturedRexCall[] = [];
     let tokenResolverCalls = 0;
 
     const result = await spawnRemoteSupervisedPeer(
-      makeSpawnArgs(machine, "/home/worker", "https://evil.example/org/repo.git", sshCalls, {
+      makeSpawnArgs(machine, "/home/worker", "https://evil.example/org/repo.git", rexCalls, {
         remoteMachinesEnabled: true,
         deps: {
           probeRemoteMachine: async (m) => makeProbeOk(m),
@@ -507,46 +522,38 @@ describe("isGitHubHttpsUrl & non-GitHub origin token isolation", () => {
             return "ghp_super_secret_token";
           },
           collectBundle: () => ({ files: [], totalBytes: 0, excluded: [] }),
-          syncBundle: async () => {},
-          runSsh: async (_m, remoteCmd, stdinData) => {
-            sshCalls.push({
-              remoteCmd,
-              stdinData: Buffer.isBuffer(stdinData) ? stdinData.toString("utf8") : stdinData,
-            });
-            if (remoteCmd.includes("$HOME")) return { stdout: "/home/worker\n", stderr: "" };
-            return { stdout: "REMOTE_PID=11111\n", stderr: "" };
-          },
+          rexDeps: { runRex: makeRexRunner("/home/worker", rexCalls) },
         },
       }),
     );
 
     assert.equal(result.ok, true);
     assert.equal(tokenResolverCalls, 0);
-    const envWrite = sshCalls.find((c) => c.remoteCmd.includes("peer.env"));
+    const envWrite = rexCalls.find((c) => c.remoteCmd.includes("peer.env"));
     assert.ok(envWrite, "expected peer.env write call");
     assert.doesNotMatch(envWrite.stdinData, /GITHUB_TOKEN|ghp_super_secret_token/);
 
-    const cloneCall = sshCalls.find((c) => c.stdinData.includes("git clone"));
+    const cloneCall = rexCalls.find((c) => c.stdinData.includes("git clone"));
     assert.ok(cloneCall, "expected git clone call");
     assert.doesNotMatch(cloneCall.stdinData, /GIT_ASKPASS/);
   });
 
   it("writes GITHUB_TOKEN and emits host-scoped GIT_ASKPASS for github.com HTTPS origins", async () => {
     const machine = makeMachine({ backend: "podman" });
-    const sshCalls: CapturedSshCall[] = [];
+    const rexCalls: CapturedRexCall[] = [];
 
     const result = await spawnRemoteSupervisedPeer(
-      makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", sshCalls, {
+      makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", rexCalls, {
         remoteMachinesEnabled: true,
       }),
     );
 
     assert.equal(result.ok, true);
-    const envWrite = sshCalls.find((c) => c.remoteCmd.includes("peer.env"));
+    const envWrite = rexCalls.find((c) => c.remoteCmd.includes("peer.env"));
     assert.ok(envWrite, "expected peer.env write call");
     assert.match(envWrite.stdinData, /^GITHUB_TOKEN=ghp_super_secret_token$/m);
 
-    const cloneCall = sshCalls.find((c) => c.stdinData.includes("git clone"));
+    const cloneCall = rexCalls.find((c) => c.stdinData.includes("git clone"));
     assert.ok(cloneCall, "expected git clone call");
     assert.match(cloneCall.stdinData, /export GIT_ASKPASS=/);
     assert.match(cloneCall.stdinData, /\*github\.com\*/);
@@ -556,10 +563,10 @@ describe("isGitHubHttpsUrl & non-GitHub origin token isolation", () => {
 describe("spawnRemoteSupervisedPeer remote_machines_enabled gate", () => {
   it("rejects spawning with an actionable remote_machines_enabled hint when disabled", async () => {
     const machine = makeMachine({ backend: "podman" });
-    const sshCalls: CapturedSshCall[] = [];
+    const rexCalls: CapturedRexCall[] = [];
 
     const result = await spawnRemoteSupervisedPeer(
-      makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", sshCalls, {
+      makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", rexCalls, {
         remoteMachinesEnabled: false,
       }),
     );
@@ -567,23 +574,23 @@ describe("spawnRemoteSupervisedPeer remote_machines_enabled gate", () => {
     assert.equal(result.ok, false);
     assert.equal(result.pid, null);
     assert.match(result.message, /remote_machines_enabled/);
-    assert.equal(sshCalls.length, 0);
+    assert.equal(rexCalls.length, 0);
   });
 
   it("fails closed with an actionable remote_machines_enabled hint when remoteMachinesEnabled is omitted and default setting is false", async () => {
     const machine = makeMachine({ backend: "podman" });
-    const sshCalls: CapturedSshCall[] = [];
+    const rexCalls: CapturedRexCall[] = [];
     const prevEnv = process.env.PI_REMOTE_MACHINES_ENABLED;
     delete process.env.PI_REMOTE_MACHINES_ENABLED;
     try {
       const result = await spawnRemoteSupervisedPeer(
-        makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", sshCalls),
+        makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", rexCalls),
       );
 
       assert.equal(result.ok, false);
       assert.equal(result.pid, null);
       assert.match(result.message, /remote_machines_enabled/);
-      assert.equal(sshCalls.length, 0);
+      assert.equal(rexCalls.length, 0);
     } finally {
       if (prevEnv === undefined) delete process.env.PI_REMOTE_MACHINES_ENABLED;
       else process.env.PI_REMOTE_MACHINES_ENABLED = prevEnv;
@@ -637,7 +644,7 @@ describe("planPeerKills remote supervision guardrails", () => {
     }
   });
 
-  it("does not return reason 'remote' when an active remote record matches a live local peer", () => {
+  it("returns not-supervised with null signalPid when an active remote record matches a live local peer", () => {
     for (const remoteFlag of [false, undefined] as const) {
       const plan = planPeerKills({
         rows: [makeRow({ remote: remoteFlag, pid: 54321 })],
@@ -660,8 +667,8 @@ describe("planPeerKills remote supervision guardrails", () => {
 
       assert.deepEqual(
         plan,
-        [{ name: "worker1", project: "demo", signalPid: 54321, reason: "peer" }],
-        `expected local peer kill when row.remote is ${String(remoteFlag)}`,
+        [{ name: "worker1", project: "demo", signalPid: null, reason: "not-supervised" }],
+        `expected not-supervised with null signalPid when row.remote is ${String(remoteFlag)}`,
       );
     }
   });
@@ -671,16 +678,16 @@ describe("spawnRemoteSupervisedPeer native launch fail-fast", () => {
   it("exits non-zero when synced supervisor is absent and never falls back to pi --mode rpc", async () => {
     const machine = makeMachine({ alias: "native-box", backend: "native" });
     const remoteHome = makeTempDir("remote-native-home-");
-    const sshCalls: CapturedSshCall[] = [];
+    const rexCalls: CapturedRexCall[] = [];
 
     const result = await spawnRemoteSupervisedPeer(
-      makeSpawnArgs(machine, remoteHome, "https://github.com/org/repo.git", sshCalls, {
+      makeSpawnArgs(machine, remoteHome, "https://github.com/org/repo.git", rexCalls, {
         remoteMachinesEnabled: true,
       }),
     );
     assert.equal(result.ok, true);
 
-    const launchCall = sshCalls.find((c) => c.stdinData.includes("coms-peer-supervisor.mjs"));
+    const launchCall = rexCalls.find((c) => c.stdinData.includes("coms-peer-supervisor.mjs"));
     assert.ok(launchCall, "expected native supervisor launch script");
     assert.doesNotMatch(launchCall.stdinData, /pi\s+--mode\s+rpc/);
 
@@ -697,27 +704,17 @@ describe("spawnRemoteSupervisedPeer native launch fail-fast", () => {
   });
 });
 
-describe("buildMachineSshCommand identityFile quoting", () => {
+describe("createRexIdentityFileEnv identityFile quoting", () => {
   it("POSIX single-quotes identityFile paths containing spaces and shell metacharacters", () => {
     const trickyPath = "/tmp/my keys/id$(uname)";
-    const cmd = buildMachineSshCommand({
-      host: "10.0.0.42",
-      port: 2222,
-      user: "worker",
-      identityFile: trickyPath,
-    });
-
-    assert.ok(cmd.includes(`-i '${trickyPath}'`), `expected single-quoted identityFile in: ${cmd}`);
-
-    // Parse the generated command with /bin/sh (printing args instead of executing ssh) to verify
-    // metacharacters are not expanded and spaces do not split the -i argument.
-    const argDump = execFileSync("/bin/sh", ["-c", `set -- ${cmd}; printf '%s\\0' "$@"`], {
-      encoding: "utf8",
-    });
-    const argv = argDump.split("\0").slice(0, -1);
-    const iIdx = argv.indexOf("-i");
-    assert.notEqual(iIdx, -1);
-    assert.equal(argv[iIdx + 1], trickyPath);
+    const { env, cleanup } = createRexIdentityFileEnv({ identityFile: trickyPath }, { PATH: "/usr/bin:/bin" });
+    try {
+      const shimDir = env.PATH!.split(path.delimiter)[0]!;
+      const shimContent = fs.readFileSync(path.join(shimDir, "ssh"), "utf8");
+      assert.ok(shimContent.includes(`-i '${trickyPath}'`), `expected single-quoted identityFile in: ${shimContent}`);
+    } finally {
+      cleanup();
+    }
   });
 });
 

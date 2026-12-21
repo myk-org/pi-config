@@ -65,12 +65,9 @@ import {
     mintRemoteMachineToken,
     normalizeRemoteMachineEntry,
     normalizeRemoteMachinesList,
-    probeRemoteMachine,
-    provisionRemoteHubConfig,
     readRemoteMachineImageStatuses,
     redactRemoteMachine,
     resolveHubProbeUrlForRemote,
-    syncRemotePodmanImage,
     updateRemoteMachineImageStatus,
     type ProvisionRemoteHubConfigResult,
     type RemoteMachineProbeResult,
@@ -78,10 +75,16 @@ import {
     type SyncRemotePodmanImageResult,
 } from "../shared/remote-machines.js";
 import {
+    probeRemoteMachineViaRex,
+    provisionRemoteHubConfigViaRex,
+    syncRemotePodmanImageViaRex,
+} from "../shared/rex-remote.js";
+import {
     buildPeerContainerName,
     isValidPeerContainerName,
     readBuildStatus,
     resolveImageForSpawnAsync,
+    resolveTargetPeerImageAsync,
     startBackgroundPeerImageBuildAsync,
     tryResolveTargetPeerImageSync,
 } from "./podman-peer-helpers.js";
@@ -94,6 +97,7 @@ import {
     createPeerSlotWaitlist,
     filterRegistry,
     formatPeerTable,
+    inspectRemotePeerViaRex,
     isSupervisorProcess,
     isValidPeerModelToken,
     killRemoteSupervisedPeer,
@@ -119,6 +123,7 @@ import {
     formatComsMachinesPlainText,
     openComsMachinesOverlay,
     type AddRemoteMachineInput,
+    type MachineRexPeerInspectView,
     type RemoteMachineView,
 } from "./coms-machines-ui.js";
 import { createTailHistoryReader } from "./coms-history.js";
@@ -134,6 +139,145 @@ const MAX_AUTO_START_NAME_ATTEMPTS = 256;
 const MAX_AUTO_START_COLLISION_RETRIES = 10;
 const AUTO_START_LOCK_POLL_MS = 25;
 const AUTO_START_LOCK_TIMEOUT_MS = 3_000;
+
+const MAX_INSPECTED_REX_PEERS = 6;
+
+export interface InspectRexPeersForMachineDeps {
+    alias: string;
+    records: ReadonlyArray<{
+        cname?: string;
+        project?: string;
+        remote?: boolean;
+        machine?: string | null;
+        rexBlockId?: string | null;
+        stoppedAt?: string | null;
+    }>;
+    hubRpc?: <T>(
+        domain: "machines",
+        action: string,
+        params: Record<string, unknown>,
+        opts?: { timeoutMs?: number },
+    ) => Promise<T>;
+    findMachine: (alias: string) => RemoteMachineRecord | undefined;
+    inspectDirect?: typeof inspectRemotePeerViaRex;
+    logger?: { warn?: (event: string, data?: Record<string, unknown>) => void };
+}
+
+/**
+ * Inspect active Rex-supervised peers for a remote machine alias (capped at 6),
+ * preferring the hub `machines.peer_logs` RPC and falling back to direct Rex inspection.
+ */
+export async function inspectRexPeersForMachine(
+    deps: InspectRexPeersForMachineDeps,
+): Promise<MachineRexPeerInspectView[]> {
+    const activeRecords = deps.records.filter(
+        (r) =>
+            r.remote === true &&
+            r.machine === deps.alias &&
+            typeof r.rexBlockId === "string" &&
+            r.rexBlockId.trim().length > 0 &&
+            !r.stoppedAt,
+    );
+    const inspectDirect = deps.inspectDirect ?? inspectRemotePeerViaRex;
+    const results: MachineRexPeerInspectView[] = [];
+    for (const rec of activeRecords.slice(0, MAX_INSPECTED_REX_PEERS)) {
+        const name = typeof rec.cname === "string" ? rec.cname.trim() : "";
+        if (!name) continue;
+        const project = typeof rec.project === "string" && rec.project.trim() ? rec.project.trim() : "default";
+        const blockId = rec.rexBlockId!.trim();
+        if (deps.hubRpc) {
+            try {
+                const res = await deps.hubRpc<{
+                    ok?: boolean;
+                    capture?: { ok?: boolean; text?: string; error?: string };
+                    process?: { ok?: boolean; running?: boolean; lastExit?: number | null; error?: string };
+                }>("machines", "peer_logs", { alias: deps.alias, blockId, tailLines: 20 }, { timeoutMs: 12_000 });
+                results.push({
+                    name,
+                    project,
+                    rexBlockId: blockId,
+                    running: res?.process?.ok ? Boolean(res.process.running) : null,
+                    lastExit: res?.process?.ok && typeof res.process.lastExit === "number" ? res.process.lastExit : null,
+                    scrollbackTail: res?.capture?.ok ? String(res.capture.text ?? "") : null,
+                    error: !res?.capture?.ok
+                        ? (res?.capture?.error ?? null)
+                        : !res?.process?.ok
+                          ? (res?.process?.error ?? null)
+                          : null,
+                });
+                continue;
+            } catch (err: unknown) {
+                deps.logger?.warn?.("coms_rex_peer_inspect_hub_rpc_failed", {
+                    alias: deps.alias,
+                    blockId,
+                    error: err instanceof Error ? err.message : String(err),
+                });
+            }
+        }
+        const machineRec = deps.findMachine(deps.alias);
+        if (!machineRec) continue;
+        const inspected = await inspectDirect(machineRec, blockId, { tailLines: 20 }, { logger: log });
+        results.push({
+            name,
+            project,
+            rexBlockId: blockId,
+            running: inspected.process.ok ? inspected.process.running : null,
+            lastExit: inspected.process.ok ? inspected.process.lastExit : null,
+            scrollbackTail: inspected.capture.ok ? inspected.capture.text : null,
+            error: !inspected.capture.ok ? inspected.capture.error : !inspected.process.ok ? inspected.process.error : null,
+        });
+    }
+    return results;
+}
+
+export interface RunRemotePeerKillDeps {
+    entry: KillPlanEntry;
+    machineRec: RemoteMachineRecord | undefined;
+    liveRow?: Pick<RegistryRow, "comsSessionId"> | null;
+    activeHub?: {
+        isConnected: () => boolean;
+        rpc: (
+            domain: "coms",
+            action: "shutdown",
+            params: Record<string, unknown>,
+            opts?: { targetSessionId?: string; timeoutMs?: number },
+        ) => Promise<unknown>;
+    } | null;
+    localHubHttpBaseUrl: string | null;
+    killRemote?: typeof killRemoteSupervisedPeer;
+    logger?: { debug?: (event: string, data?: Record<string, unknown>) => void };
+}
+
+/**
+ * Stop a remote supervised peer: attempt a best-effort graceful WS shutdown RPC
+ * when connected, then always fall through to Rex kill + token revocation.
+ */
+export async function runRemotePeerKill(deps: RunRemotePeerKillDeps): Promise<void> {
+    const { entry, machineRec, liveRow, activeHub, localHubHttpBaseUrl } = deps;
+    if (activeHub?.isConnected() && liveRow?.comsSessionId) {
+        try {
+            await activeHub.rpc(
+                "coms",
+                "shutdown",
+                {
+                    name: entry.name,
+                    project: entry.project,
+                    reason: "coms_peer_kill",
+                },
+                { targetSessionId: liveRow.comsSessionId, timeoutMs: 2_000 },
+            );
+        } catch (err) {
+            deps.logger?.debug?.("coms_peer_kill_remote_ws_shutdown_failed", {
+                name: entry.name,
+                project: entry.project,
+                error: err instanceof Error ? err.message : String(err),
+            });
+        }
+    }
+    await (deps.killRemote ?? killRemoteSupervisedPeer)(entry, machineRec, {
+        localHubHttpBaseUrl,
+    });
+}
 
 /**
  * Derive a sanitized default COMS peer base name from `cwd` (e.g. `/path/to/rootcoz` → `rootcoz`).
@@ -2446,7 +2590,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             const target = resolveHubProbeUrlForRemote({ bind: hubBind, port: hubPort });
             if (!target.ok) return { ok: false, error: target.error };
             const hubToken = ensurePiWsHubToken(cwd);
-            return await provisionRemoteHubConfig(machine, target.wsUrl, hubToken, { logger: log });
+            return await provisionRemoteHubConfigViaRex(machine, target.wsUrl, hubToken, { logger: log });
         };
 
         const getHubToken = async (): Promise<string> => {
@@ -2508,6 +2652,16 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             getHubToken,
             getHubWsUrl,
             getPodmanTargetImage,
+            inspectRexPeers: async (alias: string) => {
+                const hub = getHub();
+                return inspectRexPeersForMachine({
+                    alias,
+                    records: readSupervisionRecords(),
+                    ...(hub ? { hubRpc: hub.rpc.bind(hub) } : {}),
+                    findMachine: (a) => readConfiguredRemoteMachines(cwd).find((m) => m.alias === a),
+                    logger: log,
+                });
+            },
             addMachine: async (input: AddRemoteMachineInput) => {
                 const hub = getHub();
                 if (hub) {
@@ -2619,7 +2773,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     return { ok: false, alias, targetImage: null, error: `Remote machine "${alias}" not found`, durationMs: 0 };
                 }
                 const baseImage = String(getSetting(cwd, "coms_peer_sandbox_base_image") || "").trim() || undefined;
-                const syncRes = await syncRemotePodmanImage(machine, {
+                const syncRes = await syncRemotePodmanImageViaRex(machine, {
                     minPiVersion: MIN_PI_VERSION,
                     ...(baseImage ? { baseImage } : {}),
                     logger: log,
@@ -2675,7 +2829,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         ok: false,
                         alias,
                         backend: "podman",
-                        sshOk: false,
+                        rexOk: false,
                         backendOk: false,
                         reverseHubOk: false,
                         hubProbeUrl,
@@ -2685,9 +2839,33 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     };
                 }
                 const baseImage = String(getSetting(cwd, "coms_peer_sandbox_base_image") || "").trim() || undefined;
-                return await probeRemoteMachine(machine, hubProbeUrl, {
+                let podmanImage: string | undefined;
+                if (machine.backend === "podman") {
+                    try {
+                        const targetImg = await resolveTargetPeerImageAsync({
+                            ...(baseImage ? { baseImage } : {}),
+                            minVersion: MIN_PI_VERSION,
+                        });
+                        podmanImage = targetImg.tag;
+                    } catch (err: unknown) {
+                        const detail = err instanceof Error ? err.message : String(err);
+                        return {
+                            ok: false,
+                            alias,
+                            backend: machine.backend,
+                            rexOk: false,
+                            backendOk: false,
+                            reverseHubOk: false,
+                            hubProbeUrl,
+                            versions: {},
+                            errors: [`Failed to resolve content-hashed Podman peer image for Rex probe on "${alias}": ${detail}`],
+                            latencyMs: 0,
+                        };
+                    }
+                }
+                return await probeRemoteMachineViaRex(machine, hubProbeUrl, {
                     minPiVersion: MIN_PI_VERSION,
-                    ...(baseImage ? { baseImage } : {}),
+                    ...(podmanImage ? { podmanImage } : {}),
                     logger: log,
                 });
             },
@@ -3334,7 +3512,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         const trimmedName = (params.cname ?? "").trim();
         const requestedMachine = (params.machine ?? "").trim();
 
-        // #1895: Remote machine spawn path (SSH -F /dev/null, per-machine maxPeers, config sync, HTTPS clone, lease watchdog)
+        // #1895/#1928: Remote machine spawn path (Rex transport, per-machine maxPeers, config sync, HTTPS clone, lease watchdog)
         if (requestedMachine) {
             if (!isRemoteMachinesEnabled(resolvedCwd)) {
                 params.onSpawnFailure?.();
@@ -3633,6 +3811,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             request: params,
             isAlive: (row) => isRegistryRowAlive(row),
             orphans: filteredOrphans,
+            skipKeys,
             logger: log,
         });
         const ambiguous = plan.filter((entry) => entry.reason === "ambiguous");
@@ -3662,25 +3841,17 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     ? configuredMachines.find((m) => m.alias === entry.machine)
                     : undefined;
                 const activeHub = runtime.getWsHubClient();
-                const remoteWork = (async () => {
-                    // Best-effort graceful WS shutdown RPC before SSH hard kill
-                    if (activeHub?.isConnected() && liveRow?.comsSessionId) {
-                        try {
-                            await activeHub.rpc("coms", "shutdown", {
-                                name: entry.name,
-                                project: entry.project,
-                                reason: "coms_peer_kill",
-                            }, { targetSessionId: liveRow.comsSessionId, timeoutMs: 2_000 });
-                        } catch {
-                            /* fall through to SSH kill + token revocation */
-                        }
-                    }
-                    await killRemoteSupervisedPeer(entry, machineRec, {
-                        localHubHttpBaseUrl,
-                    });
-                })();
+                const remoteWork = runRemotePeerKill({
+                    entry,
+                    machineRec,
+                    liveRow,
+                    activeHub,
+                    localHubHttpBaseUrl,
+                    logger: log,
+                });
                 remoteKillPromises.push(remoteWork);
                 runtime.markPeerKilled({ name: entry.name, project: entry.project });
+                killedEntries.push(entry);
                 killed.push(
                     entry.container
                         ? `${entry.name}·${entry.project} (${entry.machine}:${entry.container})`
@@ -3690,6 +3861,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     name: entry.name,
                     project: entry.project,
                     machine: entry.machine,
+                    rexBlockId: entry.rexBlockId ?? null,
                     remotePid: entry.remotePid ?? null,
                     container: entry.container ?? null,
                 });
@@ -3744,6 +3916,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 records,
                 request: params,
                 isAlive: (row) => isRegistryRowAlive(row),
+                skipKeys,
             }).some((e) => e.reason === "supervisor" || e.reason === "peer" || e.reason === "remote");
 
         const comsDir = getRegistry().comsDir;
@@ -3822,7 +3995,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     project: Type.Optional(Type.String({ description: "Project namespace (default: this project)" })),
                     cwd: Type.Optional(Type.String({ description: "Working directory (default: this cwd)" })),
                     model: Type.Optional(Type.String({ description: "Optional model override as 'provider/model-id' or bare 'model-id' (validated against the model registry; call list_models first). Bare model-id inherits the caller's active provider when available, else unique match." })),
-                    machine: Type.Optional(Type.String({ description: "Optional configured remote machine alias from global remote_machines (spawns peer remotely over SSH -F /dev/null with lease watchdog)." })),
+                    machine: Type.Optional(Type.String({ description: "Optional configured remote machine alias from global remote_machines (spawns peer remotely via Rex with lease watchdog)." })),
                 }),
                 async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx?: any) {
                     if (isHeadlessChildSession()) {

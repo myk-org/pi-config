@@ -36,6 +36,7 @@ import {
 } from "../extensions/orchestrator/settings-authority.ts";
 import { createWsHubClient, resolveWsHubConnection, type WsHubClient } from "../extensions/shared/ws-hub-client.ts";
 import { DEFAULT_PI_WS_PORT, type WsHubEventMessage } from "../extensions/shared/ws-hub-protocol.ts";
+import type { RemoteMachineRexStatus } from "../extensions/shared/remote-machines.ts";
 import { wsHubPeersToRegistryRows, type RegistryEntry } from "../extensions/coms/coms-registry.ts";
 import type { RegistryRow, SpawnSlotReservation, SpawnSlotWaiter, SupervisionRecord } from "../extensions/coms/coms-registry-core.ts";
 import { loadMergedDiscordEnv } from "../extensions/pidash/discord-config.ts";
@@ -49,6 +50,7 @@ import {
   classifyBrowserBroadcastAccess,
   createSessionViewState,
   handlePidashBrowserMessage,
+  isLoopbackAddress,
   handlePidashBrowserSessionReload,
   sanitizeSessionForRemoteViewer,
   shouldDeliverSupervisedPeerBroadcast,
@@ -177,6 +179,101 @@ export function resolvePiWsClientUrl(opts: { piWsUrl?: string; piWsLockfilePath?
 
   const host = envHost || resolveLocalProbeHost(envBind ?? DEFAULT_BIND_ADDRESS);
   return `ws://${formatHostForUrl(host)}:${DEFAULT_PI_WS_PORT}/ws/client`;
+}
+
+export interface RexPeerLogsCacheEntry {
+  scrollbackTail: string | null;
+  exitStatus: { running: boolean; lastExit: number | null; pid: number | null } | null;
+}
+
+export interface CreateRexPeerLogsRefresherDeps {
+  isConnected: () => boolean;
+  getSupervisionRecords: () => ReadonlyArray<{
+    remote?: boolean;
+    machine?: string | null;
+    rexBlockId?: string | null;
+    stoppedAt?: string | null;
+  }>;
+  fetchPeerLogs: (
+    alias: string,
+    blockId: string,
+  ) => Promise<{
+    capture?: { ok?: boolean; text?: string };
+    process?: { ok?: boolean; running?: boolean; lastExit?: number | null; pid?: number | null };
+  } | null>;
+  cache: Record<string, RexPeerLogsCacheEntry>;
+  onError?: (err: unknown, context: { machine?: string; blockId?: string }) => void;
+}
+
+export function createRexPeerLogsRefresher(deps: CreateRexPeerLogsRefresherDeps): () => Promise<void> {
+  let inFlight = false;
+  let pending = false;
+
+  return async function refreshRexPeerLogs(): Promise<void> {
+    if (!deps.isConnected()) return;
+    if (inFlight) {
+      pending = true;
+      return;
+    }
+    inFlight = true;
+    try {
+      do {
+        pending = false;
+        const records = deps.getSupervisionRecords().slice();
+        for (const rec of records) {
+          if (!deps.isConnected()) break;
+          if (rec.remote !== true || !rec.machine || !rec.rexBlockId || rec.stoppedAt) {
+            continue;
+          }
+          let logRes: Awaited<ReturnType<CreateRexPeerLogsRefresherDeps["fetchPeerLogs"]>> = null;
+          try {
+            logRes = await deps.fetchPeerLogs(rec.machine, rec.rexBlockId);
+          } catch (err) {
+            deps.onError?.(err, { machine: rec.machine, blockId: rec.rexBlockId });
+            continue;
+          }
+          if (!deps.isConnected()) break;
+          if (!logRes) continue;
+          const stillActive = deps
+            .getSupervisionRecords()
+            .some(
+              (r) =>
+                r.remote === true &&
+                r.machine === rec.machine &&
+                r.rexBlockId === rec.rexBlockId &&
+                !r.stoppedAt,
+            );
+          if (!stillActive) continue;
+          const cacheKey = `${rec.machine}::${rec.rexBlockId}`;
+          deps.cache[cacheKey] = {
+            scrollbackTail: logRes.capture?.ok ? String(logRes.capture.text ?? "") : null,
+            exitStatus: logRes.process?.ok
+              ? {
+                  running: Boolean(logRes.process.running),
+                  lastExit: typeof logRes.process.lastExit === "number" ? logRes.process.lastExit : null,
+                  pid: typeof logRes.process.pid === "number" ? logRes.process.pid : null,
+                }
+              : null,
+          };
+        }
+        if (deps.isConnected()) {
+          const currentActiveKeys = new Set<string>();
+          for (const r of deps.getSupervisionRecords()) {
+            if (r.remote === true && r.machine && r.rexBlockId && !r.stoppedAt) {
+              currentActiveKeys.add(`${r.machine}::${r.rexBlockId}`);
+            }
+          }
+          for (const existingKey of Object.keys(deps.cache)) {
+            if (!currentActiveKeys.has(existingKey)) {
+              delete deps.cache[existingKey];
+            }
+          }
+        }
+      } while (pending && deps.isConnected());
+    } finally {
+      inFlight = false;
+    }
+  };
 }
 
 export async function startPidashServer(opts: StartPidashServerOptions = {}): Promise<PidashServerHandle> {
@@ -490,6 +587,118 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     });
   }
 
+  const ALLOWED_MACHINES_ACTIONS = new Set(["rex_status", "peer_logs", "attach", "probe"]);
+  const rexStatusCache: {
+    local?: { ok: boolean; version: string | null };
+    machines: Record<string, RemoteMachineRexStatus>;
+  } = { machines: {} };
+  const rexPeerLogsCache: Record<string, RexPeerLogsCacheEntry> = {};
+  let rexRefreshInFlight = false;
+
+  const refreshRexPeerLogsFromHub = createRexPeerLogsRefresher({
+    isConnected: () => hubClient.isConnected(),
+    getSupervisionRecords: () => comsSupervisionRecords,
+    fetchPeerLogs: (alias, blockId) =>
+      hubClient.rpc<{
+        capture?: { ok?: boolean; text?: string };
+        process?: { ok?: boolean; running?: boolean; lastExit?: number | null; pid?: number | null };
+      }>("machines", "peer_logs", { alias, blockId, tailLines: 50 }, { timeoutMs: 10_000 }),
+    cache: rexPeerLogsCache,
+    onError: (err, ctx) => {
+      serverLog.debug("rex_peer_logs_refresh_failed", {
+        machine: ctx.machine ?? null,
+        blockId: ctx.blockId ?? null,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    },
+  });
+
+  async function refreshRexStateFromHub(): Promise<void> {
+    if (rexRefreshInFlight || !hubClient.isConnected()) return;
+    rexRefreshInFlight = true;
+    try {
+      const listRes = await hubClient
+        .rpc<{ enabled?: boolean; machines?: Array<{ alias?: string; effectiveTransport?: string }> }>("machines", "list", {})
+        .catch(() => null);
+      if (!listRes || listRes.enabled !== true) return;
+      const localRes = await hubClient
+        .rpc<{ local?: { ok?: boolean; version?: string | null } }>("machines", "rex_status", {})
+        .catch(() => null);
+      if (localRes?.local && typeof localRes.local.ok === "boolean") {
+        rexStatusCache.local = { ok: localRes.local.ok, version: localRes.local.version ?? null };
+      }
+      const machines = Array.isArray(listRes.machines) ? listRes.machines : [];
+      for (const m of machines) {
+        if (!m?.alias) continue;
+        const st = await hubClient
+          .rpc<{ machine?: RemoteMachineRexStatus }>("machines", "rex_status", { alias: m.alias }, { timeoutMs: 12_000 })
+          .catch(() => null);
+        if (st?.machine) {
+          rexStatusCache.machines[m.alias] = st.machine;
+        }
+      }
+      await refreshRexPeerLogsFromHub();
+    } finally {
+      rexRefreshInFlight = false;
+    }
+  }
+
+  function handleBrowserMachinesAction(ws: any, parsed: any): void {
+    const requestId = typeof parsed?.requestId === "string" ? parsed.requestId : null;
+    const action = typeof parsed?.action === "string" ? parsed.action : "";
+    const params = parsed?.params && typeof parsed.params === "object" && !Array.isArray(parsed.params) ? parsed.params : {};
+    const remoteAddress = browserRemoteAddrMap.get(ws);
+    const sendReply = (reply: Record<string, unknown>) => {
+      try {
+        ws.send(JSON.stringify({ type: "machines-action-result", requestId, action, ...reply }));
+      } catch {
+        /* closing socket */
+      }
+    };
+    if (!ALLOWED_MACHINES_ACTIONS.has(action)) {
+      sendReply({ ok: false, error: `Unsupported machines action: ${action}` });
+      return;
+    }
+    if (!isLoopbackAddress(remoteAddress)) {
+      serverLog.warn("machines_action_rejected_non_loopback", { action, remoteAddress: remoteAddress ?? "unknown" });
+      sendReply({ ok: false, error: "Remote machine actions are restricted to local loopback browsers." });
+      return;
+    }
+    if (!hubClient.isConnected()) {
+      sendReply({ ok: false, error: "pi-ws-server hub is not connected." });
+      return;
+    }
+    void hubClient
+      .rpc("machines", action, params, { timeoutMs: 25_000 })
+      .then((data: any) => {
+        if (action === "rex_status") {
+          if (data?.local && typeof data.local.ok === "boolean") {
+            rexStatusCache.local = { ok: data.local.ok, version: data.local.version ?? null };
+          }
+          if (data?.machine && typeof params.alias === "string") {
+            rexStatusCache.machines[params.alias] = data.machine as RemoteMachineRexStatus;
+          }
+        } else if (action === "peer_logs" && typeof params.alias === "string" && typeof params.blockId === "string") {
+          rexPeerLogsCache[`${params.alias}::${params.blockId}`] = {
+            scrollbackTail: data?.capture?.ok ? String(data.capture.text ?? "") : null,
+            exitStatus: data?.process?.ok
+              ? {
+                  running: Boolean(data.process.running),
+                  lastExit: typeof data.process.lastExit === "number" ? data.process.lastExit : null,
+                  pid: typeof data.process.pid === "number" ? data.process.pid : null,
+                }
+              : null,
+          };
+        }
+        sendReply({ ok: true, data });
+      })
+      .catch((err: any) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        serverLog.warn("machines_action_rpc_failed", { action, error: msg });
+        sendReply({ ok: false, error: msg });
+      });
+  }
+
   function handleBrowserMessage(ws: any, parsed: any): void {
     if (parsed?.type === "voice-capabilities") {
       sendVoiceCapabilities(ws, browserRemoteAddrMap.get(ws));
@@ -497,6 +706,10 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     }
     if (parsed?.type === "session-reload") {
       handleBrowserSessionReload(ws, parsed);
+      return;
+    }
+    if (parsed?.type === "machines-action") {
+      handleBrowserMachinesAction(ws, parsed);
       return;
     }
     if (parsed?.type === "pidash-command" && parsed?.command === "settings-set") {
@@ -696,6 +909,8 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     getLiveCrons: () => sessionCronSnapshots.values(),
     getStartupError: () => getStartupError(),
     getDiscordStatus: (cwd?: string | null) => discordBotHandle?.getStatus(cwd) ?? null,
+    getRexStatus: () => (rexStatusCache.local || Object.keys(rexStatusCache.machines).length > 0 ? rexStatusCache : null),
+    getRexPeerLogs: () => (Object.keys(rexPeerLogsCache).length > 0 ? rexPeerLogsCache : null),
   };
 
   const pidashApiRouter = createPidashApiRouter(pidashApiDeps);
@@ -1109,6 +1324,12 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
       if (comsEventVersion === startComsEventVersion) {
         if (Array.isArray(peerSnap?.supervisionRecords)) {
           comsSupervisionRecords = peerSnap.supervisionRecords;
+          if (
+            Object.keys(rexPeerLogsCache).length > 0 ||
+            comsSupervisionRecords.some((r) => r.remote === true && Boolean(r.machine) && Boolean(r.rexBlockId) && !r.stoppedAt)
+          ) {
+            void refreshRexPeerLogsFromHub();
+          }
         }
         if (Array.isArray(peerSnap?.spawnSlots)) {
           comsSpawnSlots = peerSnap.spawnSlots;
@@ -1316,6 +1537,13 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
           );
           next.push(rec);
           comsSupervisionRecords = next;
+          if (rec.remote === true && rec.machine && rec.rexBlockId) {
+            if (rec.stoppedAt) {
+              delete rexPeerLogsCache[`${rec.machine}::${rec.rexBlockId}`];
+            } else {
+              void refreshRexPeerLogsFromHub();
+            }
+          }
         }
         if (hubClient.isConnected() && hubHasComs) {
           void hydrateComsPeers(hydrateGeneration);
@@ -1553,6 +1781,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
   }
 
   hubClient.onWelcome((welcome) => {
+    void refreshRexStateFromHub();
     log(`connected to pi-ws-server (${piWsUrl})`);
     hubHasComs = Array.isArray(welcome?.capabilities) && welcome.capabilities.includes("coms");
     hubHasTask = Array.isArray(welcome?.capabilities) && welcome.capabilities.includes("task");
@@ -1568,6 +1797,9 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     comsSupervisionRecords = [];
     comsSpawnSlots = [];
     comsSpawnWaiters = [];
+    for (const k of Object.keys(rexPeerLogsCache)) {
+      delete rexPeerLogsCache[k];
+    }
     hydrateGeneration++;
     clearHydrateRetry();
     activeComsFetchTouched = null;

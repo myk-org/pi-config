@@ -1,7 +1,8 @@
 /**
- * /coms-machines TUI overlay (#1895) — manage the global `remote_machines` pool:
- * list, add (auto-provisions remote `~/.pi/pi-config-settings.json` over passwordless SSH),
- * sync config, probe bidirectional SSH/hub connectivity, view reusable `pi_ws_hub_token`,
+ * /coms-machines TUI overlay (#1895, #1928) — manage the global `remote_machines` pool
+ * strictly over Rex (`rex -S ssh://<target>`): list, add (auto-provisions remote
+ * `~/.pi/pi-config-settings.json` via Rex), sync config, sync/build content-hashed Podman
+ * image, probe Rex both-ends & remote runtime, view reusable `pi_ws_hub_token`,
  * enable/disable, rotate token, and remove.
  */
 
@@ -19,7 +20,6 @@ import { createLogger } from "../shared/logger.js";
 import {
   DEFAULT_REMOTE_MAX_PEERS,
   DEFAULT_SSH_PORT,
-  buildMachineSshCommand,
   validateRemoteMachineAlias,
   type ProvisionRemoteHubConfigResult,
   type RedactedRemoteMachineRecord,
@@ -28,6 +28,7 @@ import {
   type RemoteMachineProbeResult,
   type SyncRemotePodmanImageResult,
 } from "../shared/remote-machines.js";
+import { buildRexMachineConnectCommand } from "../shared/rex-remote.js";
 import { sanitizePeerText } from "./peer-text.js";
 
 const log = createLogger("coms-machines-ui");
@@ -79,6 +80,16 @@ export type RemoveMachineOutcome =
   | { ok: true; alias: string; revokedTokens: number; disconnectedPeers: number }
   | { ok: false; error: string };
 
+export interface MachineRexPeerInspectView {
+  name: string;
+  project: string;
+  rexBlockId: string;
+  running: boolean | null;
+  lastExit: number | null;
+  scrollbackTail: string | null;
+  error?: string | null;
+}
+
 export interface ComsMachinesOverlayDeps {
   listMachines: () => RemoteMachineView[] | Promise<RemoteMachineView[]>;
   addMachine: (input: AddRemoteMachineInput) => Promise<AddMachineOutcome>;
@@ -87,6 +98,7 @@ export interface ComsMachinesOverlayDeps {
   getHubToken?: () => string | Promise<string>;
   getHubWsUrl?: () => string | null | Promise<string | null>;
   getPodmanTargetImage?: () => string | null | Promise<string | null>;
+  inspectRexPeers?: (alias: string) => Promise<MachineRexPeerInspectView[]>;
   probeMachine: (alias: string) => Promise<RemoteMachineProbeResult>;
   setMachineEnabled: (alias: string, enabled: boolean) => Promise<ToggleMachineOutcome>;
   rotateMachineToken: (alias: string) => Promise<RotateMachineTokenOutcome>;
@@ -115,7 +127,7 @@ export function formatComsMachinesPlainText(
   }
   const suffix = tokenLines.length > 0 ? `\n${tokenLines.join("\n")}` : "";
   if (machines.length === 0) {
-    return `No remote machines configured. Run /coms-machines in an interactive TUI to add one (or connect directly with pi_ws_hub_token).${suffix}`;
+    return `No remote machines configured. Run /coms-machines in an interactive TUI to add one (requires rex server on both local hub and remote machines).${suffix}`;
   }
   const lines = machines.map((m) => {
     const status = m.enabled ? "enabled" : "disabled";
@@ -125,16 +137,21 @@ export function formatComsMachinesPlainText(
       m.backend === "podman" && m.imageStatus
         ? ` · img:${m.imageStatus.syncState}${m.imageStatus.targetImage ? ` (${sanitizePeerText(m.imageStatus.targetImage, 64)})` : ""}`
         : "";
-    return `${m.enabled ? "●" : "○"} ${sanitizePeerText(m.alias, 32)} (${status} · ${icon} ${m.backend} · peers ${m.activePeers}/${m.maxPeers}${imgSummary}) — ${target}`;
+    return `${m.enabled ? "●" : "○"} ${sanitizePeerText(m.alias, 32)} (${status} · ${icon} ${m.backend} · rex · peers ${m.activePeers}/${m.maxPeers}${imgSummary}) — ${target}`;
   });
   return `${machines.length} remote machine(s):\n${lines.join("\n")}${suffix}`;
 }
 
 function formatProbeSummaryLines(res: RemoteMachineProbeResult): string[] {
   const lines: string[] = [
-    `Machine     ${sanitizePeerText(res.alias, 32)} (${res.backend})`,
+    `Machine     ${sanitizePeerText(res.alias, 32)} (${res.backend} · rex)`,
     `Overall     ${res.ok ? "OK — ready for remote spawns" : "FAILED"}`,
-    `SSH         ${res.sshOk ? "ok" : "failed"}`,
+    ...(res.rexStatus
+      ? [
+          `Rex local   ${res.rexStatus.localOk ? `ok (${sanitizePeerText(res.rexStatus.localVersion ?? "installed", 40)})` : "MISSING"}`,
+          `Rex remote  ${res.rexStatus.remoteOk === true ? `ok (${sanitizePeerText(res.rexStatus.remoteVersion ?? "connected", 40)}${res.rexStatus.apiRev ? ` · api rev ${res.rexStatus.apiRev}` : ""})` : res.rexStatus.remoteOk === false ? "MISSING/UNREACHABLE" : "not probed (local rex missing)"}`,
+        ]
+      : [`Rex         ${res.rexOk ? "ok" : "failed"}`]),
     `Backend     ${res.backendOk ? "ok" : "failed"}`,
     `Hub reverse ${res.reverseHubOk ? "ok" : "failed"} (${sanitizePeerText(res.hubProbeUrl, 120)})`,
     `Latency     ${res.latencyMs}ms`,
@@ -217,20 +234,43 @@ async function showMachineDetailModal(
   hubToken: string,
   hubWsUrl: string | null,
   lastProbe?: RemoteMachineProbeResult,
+  rexPeers?: readonly MachineRexPeerInspectView[],
 ): Promise<void> {
-  const sshPreview = buildMachineSshCommand(machine, { includeIdentityFile: true });
+  const connectPreview = buildRexMachineConnectCommand(machine);
+  const rexPeerLines: Array<[string, string]> = [];
+  for (const peer of rexPeers ?? []) {
+    const statusStr =
+      peer.running === true
+        ? "running"
+        : peer.lastExit !== null
+          ? `exited (${peer.lastExit})`
+          : "unknown";
+    rexPeerLines.push([
+      "Rex peer",
+      `${sanitizePeerText(peer.name, 32)} (${sanitizePeerText(peer.project, 32)}) · block ${sanitizePeerText(peer.rexBlockId, 32)} · ${statusStr}`,
+    ]);
+    if (peer.error) {
+      rexPeerLines.push(["Peer err", sanitizePeerText(peer.error, 200)]);
+    } else if (peer.scrollbackTail) {
+      const tailLines = peer.scrollbackTail.split(/\r?\n/).slice(-12);
+      for (let i = 0; i < tailLines.length; i++) {
+        rexPeerLines.push([i === 0 ? "Scrollback" : "", sanitizePeerText(tailLines[i]!, 200)]);
+      }
+    }
+  }
   const detail: Array<[string, string]> = [
     ["Alias", sanitizePeerText(machine.alias, 32)],
     ["Status", machine.enabled ? "enabled" : "disabled"],
     ["Target", `${sanitizePeerText(machine.user, 40)}@${sanitizePeerText(machine.host, 80)}:${machine.port}`],
-    ["Backend", machine.backend],
+    ["Runtime", machine.backend],
+    ["Transport", "rex"],
     ["Capacity", `${machine.activePeers} active / ${machine.maxPeers} max peers`],
     ["Hub token", hubToken || "(unset)"],
     ...(hubWsUrl ? [["Hub WS URL", sanitizePeerText(hubWsUrl, 120)] as [string, string]] : []),
     ...(machine.identityFile ? [["Identity", sanitizePeerText(machine.identityFile, 120)] as [string, string]] : []),
     ["Verify IP", machine.verifySourceIp ? "yes" : "no"],
     ["Created", sanitizePeerText(machine.createdAt, 40)],
-    ["SSH base", sanitizePeerText(sshPreview, 200)],
+    ["Rex base", sanitizePeerText(connectPreview, 200)],
     ...(machine.backend === "podman"
       ? [
           ...(machine.imageStatus?.targetImage || lastProbe?.targetImage
@@ -276,6 +316,7 @@ async function showMachineDetailModal(
           ...lastProbe.errors.map((e, i): [string, string] => [i === 0 ? "Probe err" : "", sanitizePeerText(e, 200)]),
         ]
       : []),
+    ...rexPeerLines,
   ];
   await ctx.ui.custom(
     (tui: any, theme: Theme, _kb: any, done: (value: null) => void) =>
@@ -336,7 +377,7 @@ async function promptAddMachine(ctx: ExtensionCommandContext): Promise<AddRemote
     return null;
   }
 
-  const rawIdentity = await ctx.ui.input(`Machine "${aliasCheck.value}" — SSH identity file (optional)`, "leave blank for ssh-agent / default");
+  const rawIdentity = await ctx.ui.input(`Machine "${aliasCheck.value}" — SSH identity file for Rex ssh:// (optional)`, "leave blank for ssh-agent / default");
   if (rawIdentity === undefined) return null;
   const identityFile = rawIdentity.trim() || undefined;
 
@@ -399,7 +440,7 @@ export async function openComsMachinesOverlay(
       initialSelectionId: reselectId,
       initialNotice,
       listSpec: {
-        title: "Remote machines",
+        title: "Remote machines (Rex)",
         ...(hubToken
           ? {
               headerSuffix: (theme: Theme) =>
@@ -410,11 +451,11 @@ export async function openComsMachinesOverlay(
         borderTitle: (items) => {
           const enabled = items.filter((m) => m.enabled).length;
           const activePeers = items.reduce((sum, m) => sum + m.activePeers, 0);
-          return `remote machines · ${enabled}/${items.length} enabled · ${activePeers} active peer${activePeers === 1 ? "" : "s"}`;
+          return `remote machines (rex) · ${enabled}/${items.length} enabled · ${activePeers} active peer${activePeers === 1 ? "" : "s"}`;
         },
         emptyBody: () =>
           hubToken
-            ? `No remote machines configured. Press a to add one (auto-configures via SSH) or t to view hub token.`
+            ? `No remote machines configured. Press a to add one (requires rex on both ends) or t to view hub token.`
             : "No remote machines configured. Press a to add one.",
         footerHints: "↑↓/jk navigate · Enter details · a add · s sync · i sync image · p probe · t token · e enable/disable · r rotate · x remove · Esc close",
         listItems: () => rows,
@@ -502,7 +543,15 @@ export async function openComsMachinesOverlay(
     }
 
     if (pending.kind === "inspect") {
-      await showMachineDetailModal(ctx, pending.machine, hubToken, hubWsUrl, probeCache.get(pending.machine.alias));
+      const rexPeers = deps.inspectRexPeers ? await deps.inspectRexPeers(pending.machine.alias).catch(() => []) : [];
+      await showMachineDetailModal(
+        ctx,
+        pending.machine,
+        hubToken,
+        hubWsUrl,
+        probeCache.get(pending.machine.alias),
+        rexPeers,
+      );
       continue;
     }
 
@@ -518,12 +567,12 @@ export async function openComsMachinesOverlay(
       reselectId = res.machine.alias;
       if (res.provisioning?.ok) {
         pendingNotice = {
-          message: `Added ${res.machine.alias} — remote ~/.pi/pi-config-settings.json auto-configured to connect to ${res.provisioning.hubWsUrl} (just run pi on ${res.machine.host}!).`,
+          message: `Added ${res.machine.alias} — remote ~/.pi/pi-config-settings.json auto-configured via Rex to connect to ${res.provisioning.hubWsUrl} (just run pi on ${res.machine.host}!).`,
           level: "info",
         };
       } else if (res.provisioning && !res.provisioning.ok) {
         pendingNotice = {
-          message: `Added ${res.machine.alias}, but remote SSH auto-config failed: ${sanitizePeerText(res.provisioning.error, 200)} (press s to retry sync or t to view hub token).`,
+          message: `Added ${res.machine.alias}, but remote Rex auto-config failed: ${sanitizePeerText(res.provisioning.error, 200)} (press s to retry sync or t to view hub token).`,
           level: "warning",
         };
       } else {
@@ -537,19 +586,19 @@ export async function openComsMachinesOverlay(
 
     if (pending.kind === "sync") {
       if (!deps.syncMachine) {
-        pendingNotice = { message: "SSH config sync is unavailable in this environment.", level: "warning" };
+        pendingNotice = { message: "Rex config sync is unavailable in this environment.", level: "warning" };
         continue;
       }
-      try { ctx.ui?.notify?.(`Syncing hub config to "${pending.machine.alias}" via SSH…`, "info"); } catch {}
+      try { ctx.ui?.notify?.(`Syncing hub config to "${pending.machine.alias}" via Rex…`, "info"); } catch {}
       const syncRes = await deps.syncMachine(pending.machine.alias);
       if (syncRes.ok) {
         pendingNotice = {
-          message: `Synced ${pending.machine.alias} — remote ~/.pi/pi-config-settings.json auto-configured to connect to ${syncRes.hubWsUrl} (just run pi on ${pending.machine.host}!).`,
+          message: `Synced ${pending.machine.alias} — remote ~/.pi/pi-config-settings.json auto-configured via Rex to connect to ${syncRes.hubWsUrl} (just run pi on ${pending.machine.host}!).`,
           level: "info",
         };
       } else {
         pendingNotice = {
-          message: `SSH config sync failed for ${pending.machine.alias}: ${sanitizePeerText(syncRes.error, 200)}`,
+          message: `Rex config sync failed for ${pending.machine.alias}: ${sanitizePeerText(syncRes.error, 200)}`,
           level: "warning",
         };
       }

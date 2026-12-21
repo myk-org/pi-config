@@ -34,6 +34,9 @@
  *      `pi-config-settings.json(c)` outside `SINGLE_SETTINGS_AUTHORITY_ALLOWLIST`
  *      (`extensions/orchestrator/project-settings.ts` and
  *      `extensions/orchestrator/settings-authority.ts`).
+ *  10. Remote machine modules (`remote-machines.ts`, `rex-remote.ts`,
+ *      `coms-peers.ts`, `machines-handler.ts`) must never spawn the raw `ssh`
+ *      binary (`execFile`/`spawn`/`execFileSync`/`spawnSync` with `"ssh"`).
  *
  * Usage:
  *   node scripts/check-architecture.mjs [--root <dir>]
@@ -1257,6 +1260,59 @@ function checkForbiddenLegacyShims(sf, relFile, ts, violations) {
   visit(sf);
 }
 
+const REMOTE_MACHINES_REX_ONLY_FILES = new Set([
+  "extensions/shared/remote-machines.ts",
+  "extensions/shared/rex-remote.ts",
+  "extensions/coms/coms-peers.ts",
+  "scripts/ws-hub/machines-handler.ts",
+]);
+
+const SUBPROCESS_SPAWN_CALLEES = new Set([
+  "execFile",
+  "execFileSync",
+  "execFileAsync",
+  "spawn",
+  "spawnSync",
+  "exec",
+  "execSync",
+]);
+
+function checkRemoteMachinesNoSshSpawn(sf, relFile, ts, violations) {
+  if (!REMOTE_MACHINES_REX_ONLY_FILES.has(relFile)) return;
+  function visit(node) {
+    if (ts.isCallExpression(node) && node.arguments.length > 0) {
+      const expr = unwrapExpression(node.expression, ts);
+      let calleeName = null;
+      if (ts.isIdentifier(expr)) {
+        calleeName = expr.text;
+      } else if (ts.isPropertyAccessExpression(expr) && ts.isIdentifier(expr.name)) {
+        calleeName = expr.name.text;
+      }
+      if (calleeName && SUBPROCESS_SPAWN_CALLEES.has(calleeName)) {
+        const firstArg = unwrapExpression(node.arguments[0], ts);
+        if (isStaticStringNode(firstArg, ts)) {
+          const val = firstArg.text.trim();
+          const isSshBin =
+            val === "ssh" ||
+            val.endsWith("/ssh") ||
+            ((calleeName === "exec" || calleeName === "execSync") && /^ssh(?:\s|$)/.test(val));
+          if (isSshBin) {
+            const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+            violations.push({
+              rule: "remote-machines-no-ssh-spawn",
+              file: relFile,
+              line: line + 1,
+              reason: `Remote machine modules must use Rex only — spawning raw "${val}" via ${calleeName}() is forbidden (#1928)`,
+            });
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(sf);
+}
+
 /**
  * Run all architecture boundary checks under `rootDir`.
  *
@@ -1319,6 +1375,9 @@ export function checkArchitecture(rootDir) {
 
     // Rule 9: Single authorized settings-mutation interface for all runtime files (#1941).
     checkSingleSettingsAuthorityBoundary(sf, relFile, ts, reqBindings, violations);
+
+    // Rule 10: Remote machine modules must never spawn the raw `ssh` binary (Rex-only #1928).
+    checkRemoteMachinesNoSshSpawn(sf, relFile, ts, violations);
 
     // Rule 1 entry collection: scripts/pidash-api.ts and scripts/pidash-api-*.ts
     if (PIDASH_API_FILE_RE.test(relFile)) {

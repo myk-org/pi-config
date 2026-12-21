@@ -31,6 +31,7 @@ import { isAllowedDaemonOrigin } from "../../extensions/shared/lan-host.ts";
 import { createLogger } from "../../extensions/shared/logger.ts";
 import { MIN_PI_VERSION } from "../../extensions/shared/pi-version.ts";
 import {
+  resolveTargetPeerImageAsync,
   tryResolveTargetPeerImageSync,
   type TargetPeerImage,
 } from "../../extensions/shared/podman-image-target.ts";
@@ -41,12 +42,9 @@ import {
   mintRemoteMachineToken,
   normalizeRemoteMachineEntry,
   normalizeRemoteMachinesList,
-  probeRemoteMachine,
-  provisionRemoteHubConfig,
   readRemoteMachineImageStatuses,
   redactRemoteMachine,
   resolveHubProbeUrlForRemote,
-  syncRemotePodmanImage,
   updateRemoteMachineImageStatus,
   validateRemoteMachineAlias,
   verifyMachineSourceIp,
@@ -59,6 +57,18 @@ import {
   type RemoteMachineRecord,
   type SyncRemotePodmanImageResult,
 } from "../../extensions/shared/remote-machines.ts";
+import {
+  buildRexAttachPlan,
+  executeRexAttach,
+  probeLocalRex,
+  probeRemoteMachineViaRex,
+  probeRexBothEnds,
+  provisionRemoteHubConfigViaRex,
+  rexBlockProcessStatus,
+  rexCaptureBlock,
+  syncRemotePodmanImageViaRex,
+  type RexDeps,
+} from "../../extensions/shared/rex-remote.ts";
 import type { WsHubRpcRequestMessage } from "../../extensions/shared/ws-hub-protocol.ts";
 import type { WsHubDomainHandler, WsHubHttpContext, WsHubRpcContext } from "./hub.ts";
 import type { SessionsDomainHandler } from "./sessions-handler.ts";
@@ -87,15 +97,15 @@ export interface MachinesHandlerOptions {
   ) => { ok: true } | { ok: false; error: string };
   /** Optional explicit daemon-internal settings auth secret override (tests). */
   settingsAuthSecret?: Buffer | string;
-  /** Optional override for `probeRemoteMachine` (tests). */
+  /** Optional override for Rex machine probe (tests). */
   probeMachineFn?: (machine: RemoteMachineRecord, hubProbeUrl: string) => Promise<RemoteMachineProbeResult>;
-  /** Optional override for `syncRemotePodmanImage` (tests). */
+  /** Optional override for Rex native remote Podman image sync/build (tests). */
   syncImageFn?: (machine: RemoteMachineRecord) => Promise<SyncRemotePodmanImageResult>;
   /** Optional override for resolving the target Podman peer image tag (tests). */
   resolveTargetImage?: () => TargetPeerImage | null;
   /** Optional custom path for persisted remote machine image sync/probe status (tests). */
   imageStatusPath?: string;
-  /** Optional override for `provisionRemoteHubConfig` (tests). */
+  /** Optional override for Rex hub config provisioning (tests). */
   provisionMachineFn?: (
     machine: RemoteMachineRecord,
     hubWsUrl: string,
@@ -108,6 +118,10 @@ export interface MachinesHandlerOptions {
   lookupHostIps?: (host: string) => Promise<string[]>;
   /** Optional feature-gate override (tests). Defaults to `remote_machines_enabled` setting. */
   isEnabled?: () => boolean;
+  /** Optional injectable Rex runner/env deps (tests). */
+  rexDeps?: RexDeps;
+  /** Optional override for `resolveTargetPeerImageAsync` when probing Podman machines via Rex (tests). */
+  resolveTargetPeerImage?: typeof resolveTargetPeerImageAsync;
 }
 
 export interface MachinesDomainHandler extends WsHubDomainHandler {
@@ -242,6 +256,7 @@ async function defaultLookupHostIps(host: string): Promise<string[]> {
 export function createMachinesHandler(opts: MachinesHandlerOptions = {}): MachinesDomainHandler {
   const loadMachines = opts.loadMachines ?? defaultLoadMachines;
   const saveMachines = opts.saveMachines ?? defaultSaveMachines;
+  const rexDeps: RexDeps = { logger: log, ...(opts.rexDeps ?? {}) };
   const resolveTargetImageTag = (): string | null => {
     if (opts.resolveTargetImage) {
       return opts.resolveTargetImage()?.tag ?? null;
@@ -252,30 +267,58 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       minVersion: MIN_PI_VERSION,
     })?.tag ?? null;
   };
+  const resolvePeerImageFn = opts.resolveTargetPeerImage ?? resolveTargetPeerImageAsync;
   const probeFn =
     opts.probeMachineFn ??
-    ((machine: RemoteMachineRecord, hubProbeUrl: string) => {
-      const baseImage = defaultLoadPodmanBaseImage();
-      return probeRemoteMachine(machine, hubProbeUrl, {
+    (async (machine: RemoteMachineRecord, hubProbeUrl: string) => {
+      let podmanImage: string | undefined;
+      if (machine.backend === "podman") {
+        try {
+          const baseImage = defaultLoadPodmanBaseImage();
+          const targetImg = await resolvePeerImageFn({
+            ...(baseImage ? { baseImage } : {}),
+            minVersion: MIN_PI_VERSION,
+          });
+          podmanImage = targetImg.tag;
+        } catch (err: unknown) {
+          const detail = err instanceof Error ? err.message : String(err);
+          return {
+            ok: false,
+            alias: machine.alias,
+            backend: machine.backend,
+            rexOk: false,
+            backendOk: false,
+            reverseHubOk: false,
+            hubProbeUrl,
+            versions: {},
+            errors: [`Failed to resolve content-hashed Podman peer image for Rex probe on "${machine.alias}": ${detail}`],
+            latencyMs: 0,
+          };
+        }
+      }
+      return await probeRemoteMachineViaRex(machine, hubProbeUrl, {
+        ...rexDeps,
         minPiVersion: MIN_PI_VERSION,
-        ...(baseImage ? { baseImage } : {}),
-        logger: log,
+        ...(podmanImage ? { podmanImage } : {}),
       });
     });
   const syncImageFn =
     opts.syncImageFn ??
     ((machine: RemoteMachineRecord) => {
       const baseImage = defaultLoadPodmanBaseImage();
-      return syncRemotePodmanImage(machine, {
+      return syncRemotePodmanImageViaRex(machine, {
+        ...rexDeps,
         minPiVersion: MIN_PI_VERSION,
         ...(baseImage ? { baseImage } : {}),
-        logger: log,
+        resolveTargetImage: opts.resolveTargetPeerImage
+          ? () => opts.resolveTargetPeerImage!({ ...(baseImage ? { baseImage } : {}), minVersion: MIN_PI_VERSION })
+          : undefined,
       });
     });
   const provisionFn =
     opts.provisionMachineFn ??
     ((machine: RemoteMachineRecord, hubWsUrl: string, hubToken: string) =>
-      provisionRemoteHubConfig(machine, hubWsUrl, hubToken, { logger: log }));
+      provisionRemoteHubConfigViaRex(machine, hubWsUrl, hubToken, rexDeps));
   const loadHubTokenFn =
     opts.loadHubToken ??
     (() => {
@@ -292,6 +335,40 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       clearSettingsCache();
       return isRemoteMachinesEnabled(process.cwd());
     });
+
+  /**
+   * Resolve live caller `REX_BLOCK` without relying on the detached hub daemon's stale `process.env.REX_BLOCK`:
+   * 1. Explicit caller-supplied `explicitBlock` (e.g. from PiDash active session or TUI caller)
+   * 2. Calling Pi session's registered `rexBlock` (via `sessionsHandler`)
+   * 3. Any live local interactive Pi session's registered `rexBlock` (most recently connected)
+   * 4. Explicit test-injected `opts.rexDeps?.env?.REX_BLOCK` (only when `opts.rexDeps?.env` was explicitly supplied)
+   */
+  function resolveLiveCallerRexBlock(optsArg?: { explicitBlock?: unknown; callerSessionId?: string | null }): string | null {
+    if (optsArg && optsArg.explicitBlock !== undefined) {
+      const s = typeof optsArg.explicitBlock === "string" ? optsArg.explicitBlock.trim() : "";
+      return s && /^[A-Za-z0-9._:-]{1,128}$/.test(s) ? s : null;
+    }
+    if (optsArg?.callerSessionId && opts.sessionsHandler) {
+      const caller = opts.sessionsHandler.getSession(optsArg.callerSessionId, { remoteCaller: false });
+      if (caller && caller.remote !== true && !caller.supervised && caller.rexBlock) {
+        return caller.rexBlock;
+      }
+    }
+    if (opts.sessionsHandler) {
+      const sessions = opts.sessionsHandler.getSessions({ remoteCaller: false });
+      for (let i = sessions.length - 1; i >= 0; i--) {
+        const s = sessions[i]!;
+        if (s.remote !== true && !s.supervised && !s.subagentChild && s.rexBlock) {
+          return s.rexBlock;
+        }
+      }
+    }
+    if (opts.rexDeps?.env && typeof opts.rexDeps.env.REX_BLOCK === "string") {
+      const s = opts.rexDeps.env.REX_BLOCK.trim();
+      return s && /^[A-Za-z0-9._:-]{1,128}$/.test(s) ? s : null;
+    }
+    return null;
+  }
 
   function resolveHubWsUrl(): { ok: true; wsUrl: string } | { ok: false; error: string } {
     const bind = opts.getHubBind?.() ?? "127.0.0.1";
@@ -727,6 +804,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       const podmanTargetImage = resolveTargetImageTag();
       const machines = listMachines({ remoteCaller: isRemote, targetTag: podmanTargetImage });
       const wsRes = resolveHubWsUrl();
+      const inRex = Boolean(resolveLiveCallerRexBlock());
       return {
         enabled,
         count: machines.length,
@@ -736,6 +814,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           ? {
               ...(enabled ? { hubToken: loadHubTokenFn() } : {}),
               hubWsUrl: wsRes.ok ? wsRes.wsUrl : null,
+              inRex,
             }
           : {}),
       };
@@ -805,6 +884,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       }
       const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
       const wsRes = resolveHubWsUrl();
+      const inRex = Boolean(resolveLiveCallerRexBlock());
       const podmanTargetImage = resolveTargetImageTag();
       sendJson(res, 200, {
         enabled,
@@ -814,6 +894,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           ? {
               ...(enabled ? { hubToken: loadHubTokenFn() } : {}),
               hubWsUrl: wsRes.ok ? wsRes.wsUrl : null,
+              inRex,
             }
           : {}),
       });
@@ -832,6 +913,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           }
           const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
           const wsRes = resolveHubWsUrl();
+          const inRex = Boolean(resolveLiveCallerRexBlock({ callerSessionId: ctx.callerSessionId }));
           const podmanTargetImage = resolveTargetImageTag();
           return {
             enabled,
@@ -841,6 +923,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
               ? {
                   ...(enabled ? { hubToken: loadHubTokenFn() } : {}),
                   hubWsUrl: wsRes.ok ? wsRes.wsUrl : null,
+                  inRex,
                 }
               : {}),
           };
@@ -895,16 +978,22 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
                 prevSyncState: prev?.syncState ?? null,
               });
             } else {
+              const inferredImagePresent =
+                probeRes.imagePresent !== undefined
+                  ? probeRes.imagePresent
+                  : probeRes.rexOk && Boolean(probeRes.versions.podman)
+                    ? probeRes.backendOk
+                    : null;
               updateRemoteMachineImageStatus(
                 machine.alias,
                 {
                   targetImage: resolvedTarget,
-                  imagePresent: probeRes.imagePresent ?? null,
+                  imagePresent: inferredImagePresent,
                   remoteImages: probeRes.remoteImages ?? prev?.remoteImages ?? [],
                   syncState:
-                    probeRes.imagePresent === true
+                    inferredImagePresent === true
                       ? "ready"
-                      : probeRes.sshOk && Boolean(probeRes.versions.podman)
+                      : probeRes.rexOk && Boolean(probeRes.versions.podman)
                         ? "missing"
                         : "error",
                   syncMethod: prev?.syncMethod ?? null,
@@ -925,6 +1014,89 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           assertMachinesEnabled("machines.sync_image");
           assertTrustedCaller(ctx, "machines.sync_image");
           return await runSyncMachineImage(p.alias);
+        }
+
+        case "rex_status":
+        case "machines.rex_status": {
+          assertTrustedCaller(ctx, "machines.rex_status");
+          const local = await probeLocalRex(rexDeps);
+          if (typeof p.alias === "string" && p.alias.trim()) {
+            const aliasCheck = validateRemoteMachineAlias(p.alias);
+            if (!aliasCheck.ok) {
+              throw makeRpcError("invalid_request", aliasCheck.error);
+            }
+            const machine = loadMachines().find((m) => m.alias === aliasCheck.value);
+            if (!machine) {
+              throw makeRpcError("not_found", `Remote machine "${aliasCheck.value}" not found`);
+            }
+            const bothEnds = await probeRexBothEnds(machine, rexDeps);
+            return { ok: bothEnds.ok, local, machine: bothEnds };
+          }
+          return { ok: local.ok, local };
+        }
+
+        case "peer_logs":
+        case "machines.peer_logs": {
+          assertMachinesEnabled("machines.peer_logs");
+          assertTrustedCaller(ctx, "machines.peer_logs");
+          const aliasCheck = validateRemoteMachineAlias(p.alias);
+          if (!aliasCheck.ok) {
+            throw makeRpcError("invalid_request", aliasCheck.error);
+          }
+          const blockId = typeof p.blockId === "string" ? p.blockId.trim() : "";
+          if (!blockId) {
+            throw makeRpcError("invalid_request", "blockId is required");
+          }
+          const machine = loadMachines().find((m) => m.alias === aliasCheck.value);
+          if (!machine) {
+            throw makeRpcError("not_found", `Remote machine "${aliasCheck.value}" not found`);
+          }
+          const tailLines =
+            typeof p.tailLines === "number" && Number.isInteger(p.tailLines) && p.tailLines > 0
+              ? Math.min(p.tailLines, 5000)
+              : undefined;
+          const [capture, proc] = await Promise.all([
+            rexCaptureBlock(machine, blockId, { tailLines }, rexDeps),
+            rexBlockProcessStatus(machine, blockId, rexDeps),
+          ]);
+          return { ok: capture.ok && proc.ok, alias: machine.alias, blockId, capture, process: proc };
+        }
+
+        case "attach":
+        case "machines.attach": {
+          assertMachinesEnabled("machines.attach");
+          assertTrustedCaller(ctx, "machines.attach");
+          const aliasCheck = validateRemoteMachineAlias(p.alias);
+          if (!aliasCheck.ok) {
+            throw makeRpcError("invalid_request", aliasCheck.error);
+          }
+          const machine = loadMachines().find((m) => m.alias === aliasCheck.value);
+          if (!machine) {
+            throw makeRpcError("not_found", `Remote machine "${aliasCheck.value}" not found`);
+          }
+          const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
+          const liveRexBlock = isRemote
+            ? null
+            : resolveLiveCallerRexBlock({
+                explicitBlock: "rexBlock" in p ? p.rexBlock : undefined,
+                callerSessionId: ctx.callerSessionId,
+              });
+          const plan = buildRexAttachPlan(machine, {
+            containerName: typeof p.containerName === "string" ? p.containerName : undefined,
+            workspaceDir: typeof p.workspaceDir === "string" ? p.workspaceDir : undefined,
+            preferMode: p.preferMode === "window" ? "window" : "split",
+            rexBlock: liveRexBlock,
+            remoteCaller: isRemote,
+            env: rexDeps.env,
+          });
+          if (p.execute === true) {
+            if (isRemote) {
+              throw makeRpcError("forbidden", "Executing local Rex attach is only allowed for loopback callers");
+            }
+            const execRes = await executeRexAttach(plan, rexDeps);
+            return { ok: execRes.ok, plan, ...(execRes.ok ? {} : { error: execRes.error }) };
+          }
+          return { ok: true, plan };
         }
 
         case "add":

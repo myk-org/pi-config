@@ -116,8 +116,10 @@ export interface SupervisionRecord {
   remote?: boolean;
   /** Configured remote machine alias (`remote_machines[].alias`). */
   machine?: string | null;
-  /** Backend used on the remote machine (`"podman"` | `"native"`). */
+  /** Runtime backend on the remote machine (`"podman"` | `"native"`). */
   remoteBackend?: "podman" | "native" | null;
+  /** Rex block ID on the remote Rex server (#1928). */
+  rexBlockId?: string | null;
   /** Supervisor/container PID on the remote machine when known. */
   remotePid?: number | null;
   /** Workspace directory path on the remote machine. */

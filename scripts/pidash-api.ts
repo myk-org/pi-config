@@ -64,8 +64,6 @@ import { extractAgentDirFromArgv, normalizeAgentDir } from "../extensions/shared
 import { MIN_PI_VERSION, getPiVersion } from "../extensions/shared/pi-version.ts";
 import { tryResolveTargetPeerImageSync } from "../extensions/shared/podman-image-target.ts";
 import {
-  buildMachineSshCommand,
-  buildRemoteAttachCommand,
   buildRemoteMachineImageStatusView,
   normalizeRemoteMachinesList,
   readRemoteMachineImageStatuses,
@@ -75,7 +73,14 @@ import {
   type RedactedRemoteMachineRecord,
   type RemoteMachineImageStatus,
   type RemoteMachineRecord,
+  type RemoteMachineRexStatus,
 } from "../extensions/shared/remote-machines.ts";
+import {
+  buildRexAttachPlan,
+  buildRexMachineConnectCommand,
+  formatRexInstallCommand,
+  formatRexSshTarget,
+} from "../extensions/shared/rex-remote.ts";
 import { isRegistryRowAlive } from "../extensions/coms/coms-registry.ts";
 import {
   isPeerBusy,
@@ -230,6 +235,14 @@ export interface PidashApiDeps {
   sidecarPort?: number;
   statuspagePort?: number;
   piWsPort?: number;
+  getRexStatus?: () => { local?: { ok: boolean; version: string | null }; machines?: Record<string, RemoteMachineRexStatus> } | null;
+  getRexPeerLogs?: () => Record<
+    string,
+    {
+      scrollbackTail: string | null;
+      exitStatus: { running: boolean; lastExit: number | null; pid: number | null } | null;
+    }
+  > | null;
   env?: NodeJS.ProcessEnv;
   interfaces?: Parameters<typeof resolveReachableUrl>[0]["interfaces"];
   now?: () => number;
@@ -719,9 +732,24 @@ function loadNormalizedRemoteMachines(cwd: string): RemoteMachineRecord[] {
   }
 }
 
+export interface PidashMachineLivePeerView {
+  name: string;
+  project: string;
+  container: string | null;
+  rexBlockId: string | null;
+  attachCommand: string;
+  attachMode: "rex_split" | "rex_window" | "rex_remote";
+  scrollbackTail?: string | null;
+  exitStatus?: { running: boolean; lastExit: number | null; pid: number | null } | null;
+}
+
 export interface PidashMachineView extends RedactedRemoteMachineRecord {
   activePeers: number;
-  sshCommand: string;
+  rexTarget: string;
+  rexInstallCommand: string;
+  rexCommand: string;
+  rexStatus?: RemoteMachineRexStatus | null;
+  livePeers: PidashMachineLivePeerView[];
   imageStatus?: RemoteMachineImageStatus;
 }
 
@@ -736,11 +764,30 @@ export function collectMachines(
   machines: PidashMachineView[];
   hubToken?: string;
   hubWsUrl?: string | null;
+  inRex?: boolean;
+  localRex?: { ok: boolean; version: string | null } | null;
 } {
   const enabled = isRemoteMachinesEnabled(cwd);
   const now = (deps.now ?? Date.now)();
   const configured = loadNormalizedRemoteMachines(cwd);
+  const supervisionRecords = deps.getSupervisionRecords ? deps.getSupervisionRecords() : [];
+  // Resolve live interactive session REX_BLOCK (never read the detached daemon's stale process.env.REX_BLOCK).
+  const activeLocalRexBlock = (() => {
+    if (opts.remoteCaller) return null;
+    for (const client of deps.getPiClients().values()) {
+      const s = client?.session;
+      if (!s || !s.active || s.remote === true || s.supervisedPeer === true || s.subagentChild === true) continue;
+      if (typeof s.rexBlock === "string" && s.rexBlock.trim()) return s.rexBlock.trim();
+    }
+    if (deps.env && typeof deps.env.REX_BLOCK === "string" && deps.env.REX_BLOCK.trim()) {
+      return deps.env.REX_BLOCK.trim();
+    }
+    return null;
+  })();
+  const peerLogsMap = !opts.remoteCaller ? (deps.getRexPeerLogs?.() ?? null) : null;
   const peerCounts = new Map<string, number>();
+  const peersByMachine = new Map<string, PidashMachineLivePeerView[]>();
+  const machineByAlias = new Map(configured.map((m) => [m.alias, m]));
   const liveRows = (deps.getLivePeers ? deps.getLivePeers() : []).filter((row) => isRegistryRowAlive(row, now));
   const countedKeys = new Set<string>();
   for (const row of liveRows) {
@@ -748,6 +795,49 @@ export function collectMachines(
       const key = `${row.project}::${row.name}`;
       countedKeys.add(key);
       peerCounts.set(row.machine, (peerCounts.get(row.machine) ?? 0) + 1);
+      const m = machineByAlias.get(row.machine);
+      if (m) {
+        const sup = pickSupervisionRecord(supervisionRecords, row);
+        const supMatches = supervisionRecordMatchesRow(sup, row);
+        const container =
+          (typeof row.container === "string" && row.container.trim() ? row.container.trim() : null) ??
+          (supMatches && typeof sup?.container === "string" && sup.container.trim() ? sup.container.trim() : null);
+        const rexBlockId =
+          !opts.remoteCaller && supMatches && typeof sup?.rexBlockId === "string" && sup.rexBlockId.trim()
+            ? sup.rexBlockId.trim()
+            : null;
+        let attachCommand = buildRexMachineConnectCommand(m);
+        let attachMode: "rex_split" | "rex_window" | "rex_remote" = "rex_remote";
+        try {
+          const plan = buildRexAttachPlan(m, {
+            containerName: container ?? undefined,
+            workspaceDir: row.cwd || undefined,
+            rexBlock: activeLocalRexBlock,
+            remoteCaller: opts.remoteCaller,
+          });
+          attachCommand = plan.command;
+          attachMode = plan.mode;
+        } catch {
+          /* keep pure rex connect command */
+        }
+        const peerLogSnap = !opts.remoteCaller && rexBlockId ? peerLogsMap?.[`${row.machine}::${rexBlockId}`] : undefined;
+        const list = peersByMachine.get(row.machine) ?? [];
+        list.push({
+          name: row.name,
+          project: row.project,
+          container,
+          rexBlockId,
+          attachCommand,
+          attachMode,
+          ...(peerLogSnap
+            ? {
+                scrollbackTail: peerLogSnap.scrollbackTail,
+                exitStatus: peerLogSnap.exitStatus,
+              }
+            : {}),
+        });
+        peersByMachine.set(row.machine, list);
+      }
     }
   }
   for (const client of deps.getPiClients().values()) {
@@ -756,6 +846,7 @@ export function collectMachines(
     if (s.comsName && s.comsProject && countedKeys.has(`${s.comsProject}::${s.comsName}`)) continue;
     peerCounts.set(s.machine, (peerCounts.get(s.machine) ?? 0) + 1);
   }
+  const rexSnap = !opts.remoteCaller ? (deps.getRexStatus?.() ?? null) : null;
   const baseImage = String(getSetting(cwd, "coms_peer_sandbox_base_image") || "").trim() || undefined;
   const podmanTargetImage = deps.resolvePodmanTargetImage
     ? deps.resolvePodmanTargetImage()
@@ -768,25 +859,34 @@ export function collectMachines(
     ? deps.readRemoteMachineImageStatuses()
     : readRemoteMachineImageStatuses(resolveRemoteMachineImageStatusPath(deps.homeDir));
 
-  const machines: PidashMachineView[] = configured.map((m) => ({
-    ...redactRemoteMachine(m, { remoteCaller: opts.remoteCaller }),
-    activePeers: peerCounts.get(m.alias) ?? 0,
-    sshCommand: buildMachineSshCommand(m, { includeIdentityFile: !opts.remoteCaller }),
-    ...(m.backend === "podman"
-      ? {
-          imageStatus: buildRemoteMachineImageStatusView(m.alias, podmanTargetImage, persistedStatuses, {
-            remoteCaller: opts.remoteCaller,
-          }),
-        }
-      : {}),
-  }));
+  const machines: PidashMachineView[] = configured.map((m) => {
+    const rexTarget = formatRexSshTarget(m);
+    const rexStatus = rexSnap?.machines?.[m.alias] ?? null;
+    return {
+      ...redactRemoteMachine(m, { remoteCaller: opts.remoteCaller }),
+      activePeers: peerCounts.get(m.alias) ?? 0,
+      rexTarget,
+      rexInstallCommand: formatRexInstallCommand(rexTarget),
+      rexCommand: buildRexMachineConnectCommand(m),
+      ...(rexStatus ? { rexStatus } : {}),
+      livePeers: peersByMachine.get(m.alias) ?? [],
+      ...(m.backend === "podman"
+        ? {
+            imageStatus: buildRemoteMachineImageStatusView(m.alias, podmanTargetImage, persistedStatuses, {
+              remoteCaller: opts.remoteCaller,
+            }),
+          }
+        : {}),
+    };
+  });
   if (opts.remoteCaller) {
-    // NEVER expose pi_ws_hub_token to non-loopback HTTP callers.
+    // NEVER expose pi_ws_hub_token, local $REX_BLOCK, or local Rex status to non-loopback HTTP callers.
     return { enabled, count: machines.length, podmanTargetImage, machines };
   }
   const hubBind = String(getSetting(cwd, "pi_ws_bind") || DEFAULT_BIND_ADDRESS);
   const hubPort = Number(getSetting(cwd, "pi_ws_port")) || 19192;
   const probeTarget = resolveHubProbeUrlForRemote({ bind: hubBind, port: hubPort });
+  const inRex = Boolean(activeLocalRexBlock);
   return {
     enabled,
     count: machines.length,
@@ -794,6 +894,8 @@ export function collectMachines(
     machines,
     ...(enabled ? { hubToken: getPiWsHubToken(cwd) } : {}),
     hubWsUrl: probeTarget.ok ? probeTarget.wsUrl : null,
+    inRex,
+    ...(rexSnap?.local ? { localRex: rexSnap.local } : {}),
   };
 }
 
@@ -895,11 +997,25 @@ export function collectPeers(
         const machineRec = machineByAlias.get(machineAlias);
         if (machineRec) {
           try {
-            const targetMachine = opts.remoteCaller ? { ...machineRec, identityFile: undefined } : machineRec;
-            attachCommand = buildRemoteAttachCommand(targetMachine, {
+            let peerRexBlock: string | null = null;
+            if (!opts.remoteCaller) {
+              for (const client of piClients.values()) {
+                const s = client?.session;
+                if (s && s.active && s.remote !== true && !s.supervisedPeer && !s.subagentChild && s.rexBlock?.trim()) {
+                  peerRexBlock = s.rexBlock.trim();
+                  break;
+                }
+              }
+              if (!peerRexBlock && deps.env && typeof deps.env.REX_BLOCK === "string" && deps.env.REX_BLOCK.trim()) {
+                peerRexBlock = deps.env.REX_BLOCK.trim();
+              }
+            }
+            attachCommand = buildRexAttachPlan(machineRec, {
               containerName: container ?? undefined,
               workspaceDir: row.cwd || undefined,
-            });
+              rexBlock: peerRexBlock,
+              remoteCaller: opts.remoteCaller,
+            }).command;
           } catch {
             attachCommand = null;
           }
