@@ -353,13 +353,14 @@ export function buildCompactCustomSummary(
         : (Array.isArray(d?.queued_msg_ids) ? d.queued_msg_ids : []);
       const rawSender = (typeof d?.sender === "string" && d.sender)
         || (typeof d?.target_name === "string" && d.target_name)
+        || body.match(/^\[coms-response from ([^\]\r\n]+?)(?:\s+\(error\))?\]/)?.[1]?.trim()
         || body.match(/^\[from (?:USER \(a human\), via )?([^\s@\]]+)/)?.[1]
         || "peer";
       const sender = sanitizeComsName(rawSender);
       const isError = typeof d?.error === "string" && d.error.trim().length > 0;
       const summary = typeof d?.summaryLine === "string" && d.summaryLine.trim().length > 0
         ? extractCompactSummaryLine(d.summaryLine)
-        : extractCompactSummaryLine(body);
+        : extractCompactSummaryLine(body.replace(/^\[coms-response from [^\]]+\](?:\r?\n)?/, ""));
       return {
         customType: "coms-response",
         icon: "📡 ←",

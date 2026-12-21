@@ -7,7 +7,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import comsP2p from "../../../extensions/coms/coms-p2p.js";
-import { formatComsResponseBody, formatComsResponseText } from "../../../extensions/coms/coms-shared.js";
+import { formatComsResponseBody, formatComsResponseContent, formatComsResponseText } from "../../../extensions/coms/coms-shared.js";
 import { resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
 import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
@@ -98,7 +98,8 @@ describe("COMS empty/whitespace response & inbound guard (#1442)", { concurrency
 			await receiver.emit("agent_end", { messages: [asst] });
 			await waitUntil(() => sender.sent.some((s) => s.msg?.details?.msg_id === msgId));
 			const delivered = sender.sent.find((s) => s.msg?.details?.msg_id === msgId)!;
-			assert.equal(delivered.msg.content, "(no response)");
+			assert.equal(delivered.msg.content, formatComsResponseContent("receiver", "(no response)"));
+			assert.equal(delivered.msg.details?.summaryLine, "(no response)");
 			assert.deepEqual(delivered.opts, { deliverAs: "followUp", triggerTurn: true });
 		}
 	});

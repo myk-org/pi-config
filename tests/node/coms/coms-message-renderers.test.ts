@@ -29,6 +29,7 @@ import {
   COMS_PEER_LEFT_CUSTOM_TYPE,
   COMS_RESPONSE_CUSTOM_TYPE,
   detectMixedTurn,
+  formatComsResponseContent,
   isComsInboundCustomType,
   isComsResponseCustomType,
   type ComsInboundDetails,
@@ -172,6 +173,12 @@ describe("live COMS runtime customType emission (#1454)", () => {
     for (let i = 0; i < 300 && !sender.messages.some((m) => m.customType === COMS_RESPONSE_CUSTOM_TYPE); i++) await new Promise((r) => setTimeout(r, 10));
     const resp = sender.messages.find((m) => m.customType === COMS_RESPONSE_CUSTOM_TYPE)!;
     assert.equal(resp.details?.summaryLine, "PR #1454 green");
-    assert.equal(resp.content, fullReply);
+    assert.equal(resp.content, formatComsResponseContent("receiver", fullReply));
+    const collapsed = renderComsResponseMessage(resp, makeOptions(false), theme).render(100).join("\n");
+    assert.match(collapsed, /PR #1454 green/);
+    assert.equal(collapsed.includes("[coms-response from"), false);
+    const expanded = renderComsResponseMessage(resp, makeOptions(true), theme).render(100).join("\n");
+    assert.match(expanded, /PR #1454 green/);
+    assert.equal(expanded.includes("[coms-response from"), false);
   });
 });

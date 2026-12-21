@@ -10,7 +10,7 @@ import { createLogger } from "../shared/logger.js";
 import { WsHubRpcError, type WsHubClient } from "../shared/ws-hub-client.js";
 import { isPeerBusy, type PeerSandboxResources } from "./coms-registry-core.js";
 import type { PeerWorkloadCounts } from "./coms-workload.js";
-import { stripOriginMarker } from "./peer-text.js";
+import { sanitizePeerText, stripOriginMarker } from "./peer-text.js";
 
 const log = createLogger("coms");
 /** #1084: the tell helpers' own trail — parse/build/resolve outcomes, never message text. */
@@ -500,6 +500,40 @@ export function formatComsResponseBody(response: any, error: string | null): str
 	if (serialized.trim().length > 0) return serialized;
 	log.debug("empty_response_body_normalized", { type: typeof response });
 	return "(no response)";
+}
+
+const COMS_RESPONSE_PREFIX_RE = /^\[coms-response from [^\]]+\](?:\r?\n)?/;
+
+/**
+ * Prefix LLM-visible `coms-response` content with explicit, sanitized sender framing so the
+ * receiving LLM always sees the message came from a COMS peer and never confuses it with
+ * human user input (#1986).
+ */
+export function formatComsResponseContent(
+	senderName: string,
+	body: string,
+	opts?: { error?: string | null },
+): string {
+	const safeSender = sanitizeComsName(sanitizePeerText(senderName, 100));
+	const hasError = typeof opts?.error === "string" && opts.error.trim().length > 0;
+	const tag = hasError
+		? `[coms-response from ${safeSender} (error)]`
+		: `[coms-response from ${safeSender}]`;
+	const rawBody = typeof body === "string" ? body : String(body ?? "");
+	const normalizedBody = rawBody.trim().length > 0
+		? rawBody
+		: (hasError ? `Error: ${opts!.error!.trim()}` : "(no response)");
+	log.debug("response_content_formatted", { hasError });
+	return `${tag}\n${normalizedBody}`;
+}
+
+/**
+ * Strip one leading `[coms-response from ...]` LLM-attribution line so TUI compact views,
+ * tooltips, and expanded boxes do not duplicate the sender header (#1986).
+ */
+export function stripComsResponsePrefix(text: string): string {
+	if (typeof text !== "string" || !text) return "";
+	return text.replace(COMS_RESPONSE_PREFIX_RE, "");
 }
 
 /**

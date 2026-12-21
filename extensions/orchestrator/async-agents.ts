@@ -722,6 +722,8 @@ export function registerAsyncAgents(
   reviveAsyncJob: (jobRef: AsyncStatusJobView | string) => Promise<ReviveJobResult>;
   /** The full job record: callers read `taskStorePath` and the delivery flags off it. */
   getAsyncJobs: () => AsyncJob[];
+  /** Non-fireAndForget jobs whose results are still owed (running, queued, or terminal-but-undelivered) (#1986). */
+  getPendingAsyncJobs: () => AsyncJob[];
 } {
   if (process.env.PI_SUBAGENT_CHILD === "1") {
     return {
@@ -729,6 +731,7 @@ export function registerAsyncAgents(
       killAsyncAgent: () => ({ killed: [], errors: [] }),
       reviveAsyncJob: async () => ({ ok: false, error: "Async subagents disabled in child process" }),
       getAsyncJobs: () => [],
+      getPendingAsyncJobs: () => [],
     };
   }
 
@@ -3058,5 +3061,8 @@ export function registerAsyncAgents(
     killAsyncAgent,
     reviveAsyncJob,
     getAsyncJobs: () => Array.from(asyncState.jobs.values()).filter(j => j.status === "running" || j.status === "queued"),
+    getPendingAsyncJobs: () => Array.from(asyncState.jobs.values()).filter(
+      j => !j.fireAndForget && (j.status === "running" || j.status === "queued" || !j.delivered),
+    ),
   };
 }
