@@ -15,11 +15,12 @@ This page documents the parity contract and the seamless-switch walkthrough
 | Commit-trailer selection | `ui.select` prompt | same prompt rendered inline | first answer wins |
 | Project-agent confirmation | `ui.confirm` prompt | same prompt rendered inline | first answer wins |
 | `/tasks` | fullscreen task list/detail overlay; text listing instead when the command comes from the browser | Tasks panel (dedicated); a browser-sent `/tasks` answers as text | both operate the same live TaskStore |
-| Coms peers | pool widget + terminal-only peer overlay with the workload drilldown | Coms panel: same peers, same workload counts; no drilldown overlay | same registry, same `deliverPrompt` path |
+| Coms peers | pool widget (header displays `[N local, M remote]` alongside `[N peers]`) + terminal-only peer overlay with the workload drilldown | Coms panel (`ComsPanel`): same peers, same workload counts, matching `N local · M remote` breakdown; no drilldown overlay | same registry, same `deliverPrompt` path |
 | New session / compact | `/new`, `/compact` | sidebar `+`, InfoBar `compact` | session lifecycle events broadcast to all browsers |
 | Memory status | situation report (implicit) | Memory panel | read from the same scoring/topic modules |
 | MCP servers | `/mcp` | MCP panel | both drive `pi mcp` |
 | Settings | `/pi-config-settings` | Settings page (every `settings-keys.json` key editable across Global/Project scopes with `global_only` enforcement and Copy button) | both validate and write through the live settings module |
+| `pi-ws-server` control-plane hub status | `/pi-ws status` | `SessionSidebar` header `● ws · N` pill + collapsible popover with Copy button | both read live `pi-ws-server` status (browser fetches `GET /api/daemons` `piWs` even when no session is selected) |
 
 Two invariants hold everywhere:
 

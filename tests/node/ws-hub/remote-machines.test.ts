@@ -58,8 +58,10 @@ import {
 } from "../helpers/settings-auth.js";
 import { createDaemonClient, spawnDaemon } from "../../../extensions/shared/daemon-manager.ts";
 import { createLogger } from "../../../extensions/shared/logger.ts";
+import { publishWsHubClient } from "../../../extensions/shared/session-bridge.ts";
 import { createWsHubClient, type WsHubClient } from "../../../extensions/shared/ws-hub-client.ts";
 import { registerWsHub } from "../../../extensions/ws-hub/index.ts";
+import { registerPidash } from "../../../extensions/pidash/pidash.ts";
 import { formatComsListResponse } from "../../../extensions/pidash/discord-commands.ts";
 import { collectMachines, createPidashApiRouter, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
 import {
@@ -970,19 +972,27 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
     const runRex: RexRunner = async (_bin, args) => {
       if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
       if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
-      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_ids: ["blk-p"] }), stderr: "" };
-      if (args.includes("capture")) {
-        return {
-          exitCode: 0,
-          stdout: [
-            "REX_OK=1",
-            "PODMAN_VER=podman version 5.2.0",
-            "PODMAN_IMAGE_OK=0",
-            "HUB_RC=0",
-            'HUB_BODY={"service":"pi-ws-server","ok":true}',
-          ].join("\n"),
-          stderr: "",
-        };
+      if (args.includes("session.list")) return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }), stderr: "" };
+      if (args.includes("session.new_block")) return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-p", revision: 0 }), stderr: "" };
+      if (args.includes("wait")) return { exitCode: 0, stdout: JSON.stringify({ exit_code: 0 }), stderr: "" };
+      if (args.includes("block.method")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { method?: string };
+        if (payload.method === "process") return { exitCode: 0, stdout: JSON.stringify({ last_exit: { exit_code: 0 } }), stderr: "" };
+        if (payload.method === "format") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              content: [
+                "REX_OK=1",
+                "PODMAN_VER=podman version 5.2.0",
+                "PODMAN_IMAGE_OK=0",
+                "HUB_RC=0",
+                'HUB_BODY={"service":"pi-ws-server","ok":true}',
+              ].join("\n"),
+            }),
+            stderr: "",
+          };
+        }
       }
       return { exitCode: 0, stdout: "", stderr: "" };
     };
@@ -1012,13 +1022,26 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
         rexCalls.push({ cmd: args.join(" "), stdin: content });
         return { exitCode: 0, stdout: "", stderr: "" };
       }
-      if (args.includes("run")) {
-        const script = args[args.length - 1] ?? "";
-        rexCalls.push({ cmd: args.join(" "), stdin: script });
-        return { exitCode: 0, stdout: JSON.stringify({ block_ids: [script.includes("REMOTE_HOME") ? "blk-h" : "blk-p"] }), stderr: "" };
+      if (args.includes("session.list")) {
+        return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }), stderr: "" };
       }
-      if (args.includes("capture")) {
-        return { exitCode: 0, stdout: args.includes("blk-h") ? "REMOTE_HOME=/home/worker\n" : "", stderr: "" };
+      if (args.includes("session.new_block")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { options?: { command?: string[] } };
+        const script = payload.options?.command?.[2] ?? "";
+        rexCalls.push({ cmd: args.join(" "), stdin: script });
+        return { exitCode: 0, stdout: JSON.stringify({ block_id: script.includes("REMOTE_HOME") ? "blk-h" : "blk-p", revision: 0 }), stderr: "" };
+      }
+      if (args.includes("wait")) {
+        return { exitCode: 0, stdout: JSON.stringify({ exit_code: 0 }), stderr: "" };
+      }
+      if (args.includes("block.method")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { block_id?: string; method?: string };
+        if (payload.method === "process") {
+          return { exitCode: 0, stdout: JSON.stringify({ last_exit: { exit_code: 0 } }), stderr: "" };
+        }
+        if (payload.method === "format") {
+          return { exitCode: 0, stdout: JSON.stringify({ content: payload.block_id === "blk-h" ? "REMOTE_HOME=/home/worker" : "" }), stderr: "" };
+        }
       }
       return { exitCode: 0, stdout: "", stderr: "" };
     };
@@ -1493,8 +1516,12 @@ describe("static pi_ws_hub_token & automatic SSH remote provisioning (#1895)", (
         fs.copyFileSync(src, path.join(fakeHome, dest));
         return { exitCode: 0, stdout: "", stderr: "" };
       }
-      if (args.includes("run")) {
-        const script = args[args.length - 1]!;
+      if (args.includes("session.list")) {
+        return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }), stderr: "" };
+      }
+      if (args.includes("session.new_block")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { options?: { command?: string[] } };
+        const script = payload.options?.command?.[2] ?? "";
         lastScriptOut = execFileSync("/bin/sh", ["-c", script], {
           encoding: "utf8",
           env: {
@@ -1505,10 +1532,15 @@ describe("static pi_ws_hub_token & automatic SSH remote provisioning (#1895)", (
             GIT_CONFIG_NOSYSTEM: "1",
           },
         });
-        return { exitCode: 0, stdout: JSON.stringify({ block_ids: ["blk-prov-1"] }), stderr: "" };
+        return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-prov-1", revision: 0 }), stderr: "" };
       }
-      if (args.includes("capture")) {
-        return { exitCode: 0, stdout: lastScriptOut, stderr: "" };
+      if (args.includes("wait")) {
+        return { exitCode: 0, stdout: JSON.stringify({ exit_code: 0 }), stderr: "" };
+      }
+      if (args.includes("block.method")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { method?: string };
+        if (payload.method === "process") return { exitCode: 0, stdout: JSON.stringify({ last_exit: { exit_code: 0 } }), stderr: "" };
+        if (payload.method === "format") return { exitCode: 0, stdout: JSON.stringify({ content: lastScriptOut }), stderr: "" };
       }
       return { exitCode: 0, stdout: "", stderr: "" };
     };
@@ -2579,6 +2611,305 @@ describe("remote_machines_enabled master toggle", () => {
     assert.equal(rpcCalls, 0);
     assert.deepEqual(receivedAfterDisable, []);
   });
+
+  it("allowRemoteHubConnect lets hub-backed clients connect in remote-hub mode without spawning local daemons while non-hub daemons skip", async () => {
+    const tmp = makeTmpDir("pi-rm-allow-hub-connect-");
+    const globalPath = path.join(tmp, "global-settings.json");
+    setGlobalSettingsPath(globalPath);
+    clearSettingsCache();
+    assert.equal(updateSetting(tmp, "global", "pi_ws_remote_url", "ws://10.0.0.5:19192/ws/peer").ok, true);
+    clearSettingsCache();
+
+    let pidiffOpened = false;
+    let pidiffSpawned = false;
+    const fakePi = { on() {}, registerCommand() {}, events: { on() {}, emit() {} } } as any;
+    const pidiffClient = createDaemonClient(fakePi, {
+      name: "pidiff",
+      settingKey: "pidiff_enable",
+      statusKey: "8-diff",
+      port: 19191,
+      isRemoteHubMode: () => isRemoteHubMode(tmp),
+      findRunningPort: async () => 19191,
+      spawn: () => { pidiffSpawned = true; return 19191; },
+      createWebSocket: () => {
+        pidiffOpened = true;
+        return { readyState: 1, on() {}, send() {}, close() {} };
+      },
+      getStartupTimeoutSeconds: () => 5,
+      stopDaemon: async () => {},
+      onOpen: () => {},
+      onMessage: () => {},
+      log: createLogger("test-pidiff-remote"),
+    });
+    await pidiffClient.connect({ cwd: tmp, mode: "tui" });
+    assert.equal(pidiffOpened, false, "non-hub daemon (pidiff) must skip connect in remote-hub mode");
+    assert.equal(pidiffSpawned, false);
+
+    let pidashOpened = false;
+    let pidashSpawned = false;
+    const pidashClient = createDaemonClient(fakePi, {
+      name: "pidash",
+      settingKey: "pidash_enable",
+      statusKey: "9-pidash",
+      port: 19192,
+      isRemoteHubMode: () => isRemoteHubMode(tmp),
+      allowRemoteHubConnect: true,
+      findRunningPort: async () => 19192,
+      spawn: () => { pidashSpawned = true; return 19190; },
+      createWebSocket: () => {
+        const listeners = new Map<string, Array<(...a: any[]) => void>>();
+        const ws = {
+          readyState: 1,
+          on(ev: string, fn: (...a: any[]) => void) {
+            const list = listeners.get(ev) ?? [];
+            list.push(fn);
+            listeners.set(ev, list);
+            if (ev === "open") queueMicrotask(() => fn());
+          },
+          send() {},
+          close() {},
+        };
+        return ws;
+      },
+      getStartupTimeoutSeconds: () => 5,
+      stopDaemon: async () => {},
+      onOpen: () => { pidashOpened = true; },
+      onMessage: () => {},
+      log: createLogger("test-pidash-remote"),
+    });
+    await pidashClient.connect({ cwd: tmp, mode: "rpc" });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(pidashOpened, true, "allowRemoteHubConnect client must connect in remote-hub mode");
+    assert.equal(pidashSpawned, false, "remote-hub mode must never auto-spawn local daemon");
+
+    // Even when findRunningPort returns null, ensureDaemonRunning must still never spawn in remote-hub mode.
+    let spawnWhenUnreachable = false;
+    const unreachableClient = createDaemonClient(fakePi, {
+      name: "pidash",
+      settingKey: "pidash_enable",
+      statusKey: "9-pidash",
+      port: 19192,
+      isRemoteHubMode: () => isRemoteHubMode(tmp),
+      allowRemoteHubConnect: true,
+      findRunningPort: async () => null,
+      spawn: () => { spawnWhenUnreachable = true; return 19190; },
+      getStartupTimeoutSeconds: () => 5,
+      stopDaemon: async () => {},
+      onOpen: () => {},
+      onMessage: () => {},
+      log: createLogger("test-pidash-unreachable"),
+    });
+    await unreachableClient.connect({ cwd: tmp, mode: "tui" });
+    assert.equal(spawnWhenUnreachable, false);
+  });
+
+  it("registerPidash registers remote peer session over shared WsHubClient with hub-stamped remote machine metadata", async () => {
+    const tmp = makeTmpDir("pi-rm-pidash-shared-hub-");
+    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const server = await startServer({
+      machinesOptions: {
+        isEnabled: () => true,
+        loadMachines: () => [rec.machine],
+      },
+    });
+    const remoteTok = server.tokenStore.mint({
+      role: "peer",
+      label: "remote-rex:mediaserver:fix-1949-afk@demo",
+      remote: true,
+      machine: "mediaserver",
+    });
+
+    const prevRemoteUrl = process.env.PI_WS_REMOTE_URL;
+    const prevRemoteTok = process.env.PI_WS_REMOTE_TOKEN;
+    const prevWsUrl = process.env.PI_WS_URL;
+    const prevWsTok = process.env.PI_WS_TOKEN;
+    const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
+    const prevContainerName = process.env.PI_COMS_CONTAINER_NAME;
+    const wsPeerUrl = `ws://127.0.0.1:${server.port}/ws/peer`;
+    process.env.PI_WS_REMOTE_URL = wsPeerUrl;
+    process.env.PI_WS_REMOTE_TOKEN = remoteTok.token;
+    process.env.PI_WS_URL = wsPeerUrl;
+    process.env.PI_WS_TOKEN = remoteTok.token;
+    process.env.PI_COMS_SUPERVISED_PEER = "1";
+    process.env.PI_COMS_CONTAINER_NAME = "pi-peer-demo-fix-1949-afk-deadbeef";
+
+    const peerSessionId = "sess-remote-pidash-1958";
+    const sharedHub = createWsHubClient({
+      url: wsPeerUrl,
+      token: remoteTok.token,
+      hello: {
+        sessionId: peerSessionId,
+        project: "demo",
+        cwd: tmp,
+        backend: "podman",
+        supervised: true,
+        capabilities: ["session", "runtime"],
+      },
+      reconnect: false,
+    });
+    wsClients.push(sharedHub);
+    let unpubHub: (() => void) | null = null;
+    cleanupCallbacks.push(() => {
+      unpubHub?.();
+      if (prevRemoteUrl === undefined) delete process.env.PI_WS_REMOTE_URL;
+      else process.env.PI_WS_REMOTE_URL = prevRemoteUrl;
+      if (prevRemoteTok === undefined) delete process.env.PI_WS_REMOTE_TOKEN;
+      else process.env.PI_WS_REMOTE_TOKEN = prevRemoteTok;
+      if (prevWsUrl === undefined) delete process.env.PI_WS_URL;
+      else process.env.PI_WS_URL = prevWsUrl;
+      if (prevWsTok === undefined) delete process.env.PI_WS_TOKEN;
+      else process.env.PI_WS_TOKEN = prevWsTok;
+      if (prevSupervised === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
+      else process.env.PI_COMS_SUPERVISED_PEER = prevSupervised;
+      if (prevContainerName === undefined) delete process.env.PI_COMS_CONTAINER_NAME;
+      else process.env.PI_COMS_CONTAINER_NAME = prevContainerName;
+    });
+
+    const welcomed = new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("timed out waiting for hub welcome")), 3_000);
+      sharedHub.onWelcome(() => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
+    sharedHub.connect();
+    await welcomed;
+    unpubHub = publishWsHubClient(() => sharedHub, peerSessionId);
+
+    const handlers = new Map<string, (...args: any[]) => any>();
+    const fakePi = {
+      on(event: string, fn: (...args: any[]) => any) { handlers.set(event, fn); },
+      registerCommand() {},
+      registerTool() {},
+      getActiveTools: () => [],
+      events: { on() {}, emit() {} },
+    } as any;
+    registerPidash(fakePi, {
+      probeHealthFn: async () => false, // must NOT depend on local HTTP health probe when shared WsHubClient is published
+    });
+
+    const ctx = {
+      cwd: tmp,
+      mode: "rpc",
+      hasUI: false,
+      model: { provider: "google", id: "gemini-4-neon" },
+      sessionManager: {
+        getSessionId: () => peerSessionId,
+        getSessionFile: () => path.join(tmp, "session.jsonl"),
+        getEntries: () => [],
+      },
+      ui: { setStatus() {}, notify() {} },
+    };
+    await handlers.get("session_start")?.({}, ctx);
+
+    // Wait briefly for the runtime.register frame to land in pi-ws-server's runtime handler
+    const deadline = Date.now() + 3_000;
+    let registered: any = null;
+    while (Date.now() < deadline) {
+      const client = server.runtimeHandler.getPiClients().get(peerSessionId);
+      if (client) {
+        registered = client.session;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(registered, "remote peer must register its runtime session in pi-ws-server for PiDash /api/sessions");
+    assert.equal(registered.sessionId, peerSessionId);
+    assert.equal(registered.remote, true, "runtime-handler must stamp remote: true from peer hello metadata");
+    assert.equal(registered.machine, "mediaserver", "runtime-handler must stamp machine alias from peer hello metadata");
+
+    await handlers.get("session_shutdown")?.({}, ctx);
+  });
+
+  it("registerPidash direct WebSocket fallback resolves pi_ws_remote_token setting with normalized /ws/peer WSS target", async () => {
+    const tmp = makeTmpDir("pi-pidash-remote-settings-");
+    const globalPath = path.join(tmp, "global-settings.json");
+    const settingsTok = "piws_settings_remote_tok_1958"; // pragma: allowlist secret
+    setGlobalSettingsPath(globalPath);
+    clearSettingsCache();
+    assert.equal(updateSetting(tmp, "global", "pi_ws_remote_url", "wss://hub.example.test").ok, true);
+    assert.equal(updateSetting(tmp, "global", "pi_ws_remote_token", settingsTok).ok, true);
+    clearSettingsCache();
+
+    const prevKeys = [
+      "PI_WS_REMOTE_URL",
+      "PI_WS_REMOTE_TOKEN",
+      "PI_WS_URL",
+      "PI_WS_TOKEN",
+      "PI_COMS_SUPERVISED_PEER",
+    ] as const;
+    const saved = new Map<string, string | undefined>();
+    for (const k of prevKeys) {
+      saved.set(k, process.env[k]);
+      delete process.env[k];
+    }
+    process.env.PI_COMS_SUPERVISED_PEER = "1";
+    cleanupCallbacks.push(() => {
+      for (const [k, v] of saved.entries()) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      setGlobalSettingsPath(null);
+      clearSettingsCache();
+    });
+
+    const probedPorts: number[] = [];
+    const capturedWsCalls: Array<{ url: string; wsOpts?: Record<string, unknown> }> = [];
+    const handlers = new Map<string, (...args: any[]) => any>();
+    const fakePi = {
+      on(event: string, fn: (...args: any[]) => any) { handlers.set(event, fn); },
+      registerCommand() {},
+      registerTool() {},
+      getActiveTools: () => [],
+      events: { on() {}, emit() {} },
+    } as any;
+    registerPidash(fakePi, {
+      port: 19999, // satisfy isNodeTest gate without a published shared WsHubClient
+      fetchGitStatus: async () => ({ branch: "main", dirty: false, changes: 0 }),
+      probeHealthFn: async (port) => {
+        probedPorts.push(port);
+        return true;
+      },
+      createWebSocketFn: (url: string, wsOpts?: Record<string, unknown>) => {
+        capturedWsCalls.push({ url, wsOpts });
+        const fakeWs: any = {
+          readyState: 1,
+          on() { return fakeWs; },
+          send() {},
+          close() {},
+          terminate() {},
+        };
+        return fakeWs;
+      },
+    });
+
+    const ctx = {
+      cwd: tmp,
+      mode: "rpc",
+      hasUI: false,
+      model: { provider: "google", id: "gemini-4-neon" },
+      sessionManager: {
+        getSessionId: () => "sess-remote-settings-fallback",
+        getSessionFile: () => path.join(tmp, "session.jsonl"),
+        getEntries: () => [],
+      },
+      ui: { setStatus() {}, notify() {} },
+    };
+    await handlers.get("session_start")?.({}, ctx);
+
+    const deadline = Date.now() + 2_000;
+    while (capturedWsCalls.length === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.deepEqual(probedPorts, [443], "wss:// remote hub without explicit port must probe port 443");
+    assert.equal(capturedWsCalls.length, 1);
+    assert.equal(capturedWsCalls[0].url, "wss://hub.example.test/ws/peer");
+    assert.deepEqual((capturedWsCalls[0].wsOpts as any)?.headers, {
+      Authorization: `Bearer ${settingsTok}`,
+    });
+
+    await handlers.get("session_shutdown")?.({}, ctx);
+  });
 });
 
 describe("remote-machines Podman-only fail-closed (#1962)", () => {
@@ -2676,6 +3007,7 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
     const server = await startServer({
       machinesOptions: {
         isEnabled: () => true,
+        rexHostRegistrySync: false,
         loadMachines: () => machinesRef.list,
         saveMachines: (next) => {
           machinesRef.list = next;
@@ -2945,6 +3277,261 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
     assert.equal(localSession!.remote, undefined);
     assert.equal(localSession!.machine, undefined);
   });
+
+  it("machines.add / probe / sync / remove automatically sync and remove local Rex host registry entries (and fail soft when unsupported)", async () => {
+    const authSecret = "test-rex-host-sync-secret"; // pragma: allowlist secret
+    const localSessionBinding = buildSettingsRpcSessionBinding("tui-host-sync-1");
+    const rpcCtx = {
+      callerRole: "peer" as const,
+      callerSessionId: "tui-host-sync-1",
+      remoteCaller: false,
+      isLoopback: true,
+      token: null,
+      remoteMachine: null,
+      broadcastEvent: () => {},
+      callPeerRpc: async () => { throw new Error("unused"); },
+      forwardToPeer: async () => { throw new Error("unused"); },
+    };
+
+    const storedHosts: Array<{ id: string; label: string; endpoints: string[]; host_id?: string; managed_by?: string }> = [];
+    const seenRexMethods: string[] = [];
+    let forceNotSupported = false;
+
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args[0] === "api" && args[1] === "call") {
+        const method = args[2] ?? "";
+        seenRexMethods.push(method);
+        if (forceNotSupported) {
+          return { exitCode: 1, stdout: "", stderr: "not_supported: server started without a state directory" };
+        }
+        if (method === "hosts.list") {
+          return { exitCode: 0, stdout: JSON.stringify({ hosts: storedHosts, hash: "h-list" }), stderr: "" };
+        }
+        if (method === "hosts.put") {
+          const body = JSON.parse(args[3] ?? "{}") as { host: { id?: string; label: string; endpoints: string[]; host_id?: string; managed_by?: string } };
+          const id = body.host.id ?? `host:uuid-${storedHosts.length + 1}`;
+          const next = { ...body.host, id };
+          const idx = storedHosts.findIndex((h) => h.id === id);
+          if (idx >= 0) storedHosts[idx] = next;
+          else storedHosts.push(next);
+          return { exitCode: 0, stdout: JSON.stringify({ host: next, hash: "h-put" }), stderr: "" };
+        }
+        if (method === "hosts.remove") {
+          const body = JSON.parse(args[3] ?? "{}") as { id?: string };
+          const idx = storedHosts.findIndex((h) => h.id === body.id);
+          const removed = idx >= 0;
+          if (idx >= 0) storedHosts.splice(idx, 1);
+          return { exitCode: 0, stdout: JSON.stringify({ removed, hash: "h-rm" }), stderr: "" };
+        }
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+
+    let machines: RemoteMachineRecord[] = [];
+    const handler = createMachinesHandler({
+      isEnabled: () => true,
+      loadMachines: () => machines,
+      saveMachines: (next) => {
+        machines = next;
+        return { ok: true };
+      },
+      settingsAuthSecret: authSecret,
+      getHubBind: () => "10.0.0.1",
+      getHubPort: () => 19192,
+      ensureHubToken: () => "pihub_sync_test_tok",
+      provisionMachineFn: async (_m, hubWsUrl) => ({
+        ok: true,
+        remoteSettingsPath: "/home/dev/.pi/pi-config-settings.json",
+        hubWsUrl,
+      }),
+      probeMachineFn: async (m, hubProbeUrl) => ({
+        ok: true,
+        alias: m.alias,
+        backend: "podman",
+        rexOk: true,
+        backendOk: true,
+        reverseHubOk: true,
+        hubProbeUrl,
+        versions: { podman: "5.4.0" },
+        rexStatus: {
+          ok: true,
+          target: `ssh://${m.user}@${m.host}`,
+          localOk: true,
+          remoteOk: true,
+          missing: "none",
+          localVersion: "rex 1.1.0-preview.1",
+          remoteVersion: "1.1.0-preview.1",
+          apiRev: 31,
+          hostId: "remote-host-uuid-99",
+          error: null,
+        },
+        errors: [],
+        latencyMs: 5,
+      }),
+      rexDeps: { runRex },
+    });
+
+    // 1. machines.add syncs host into local Rex host registry
+    const addRes = (await handler.onRpc!(rpcCtx, {
+      type: "rpc.request",
+      msgId: "sync-add-1",
+      domain: "machines",
+      method: "machines.add",
+      params: {
+        alias: "mediaserver",
+        host: "192.168.10.44",
+        port: 22,
+        user: "dev",
+        backend: "podman",
+        _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+          action: "machines.add",
+          binding: localSessionBinding,
+          secret: authSecret,
+        }),
+      },
+    })) as any;
+    assert.equal(addRes.ok, true);
+    assert.equal(storedHosts.length, 1);
+    assert.equal(storedHosts[0]?.label, "mediaserver");
+    assert.deepEqual(storedHosts[0]?.endpoints, ["ssh://dev@192.168.10.44"]);
+    const assignedId = storedHosts[0]!.id;
+
+    // 2. machines.probe updates host with verified remote host_id preserving id
+    const probeRes = (await handler.onRpc!(rpcCtx, {
+      type: "rpc.request",
+      msgId: "sync-probe-1",
+      domain: "machines",
+      method: "machines.probe",
+      params: { alias: "mediaserver" },
+    })) as any;
+    assert.equal(probeRes.ok, true);
+    assert.equal(storedHosts.length, 1);
+    assert.equal(storedHosts[0]?.id, assignedId);
+    assert.equal(storedHosts[0]?.host_id, "remote-host-uuid-99");
+
+    // 3. machines.sync re-syncs host cleanly
+    const syncRes = (await handler.onRpc!(rpcCtx, {
+      type: "rpc.request",
+      msgId: "sync-sync-1",
+      domain: "machines",
+      method: "machines.sync",
+      params: {
+        alias: "mediaserver",
+        _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+          action: "machines.sync",
+          binding: localSessionBinding,
+          secret: authSecret,
+        }),
+      },
+    })) as any;
+    assert.equal(syncRes.ok, true);
+    assert.equal(storedHosts.length, 1);
+    assert.equal(storedHosts[0]?.id, assignedId);
+
+    // 4. machines.remove removes host from local Rex host registry
+    const rmRes = (await handler.onRpc!(rpcCtx, {
+      type: "rpc.request",
+      msgId: "sync-rm-1",
+      domain: "machines",
+      method: "machines.remove",
+      params: {
+        alias: "mediaserver",
+        _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+          action: "machines.remove",
+          binding: localSessionBinding,
+          secret: authSecret,
+        }),
+      },
+    })) as any;
+    assert.equal(rmRes.ok, true);
+    assert.equal(storedHosts.length, 0);
+    assert.equal(seenRexMethods.includes("hosts.put"), true);
+    assert.equal(seenRexMethods.includes("hosts.remove"), true);
+
+    // 5. Fail-soft when local Rex server lacks a state dir (not_supported): machines.add still succeeds!
+    forceNotSupported = true;
+    const addSoftRes = (await handler.onRpc!(rpcCtx, {
+      type: "rpc.request",
+      msgId: "sync-add-soft",
+      domain: "machines",
+      method: "machines.add",
+      params: {
+        alias: "stateless-box",
+        host: "192.168.10.55",
+        port: 22,
+        user: "dev",
+        backend: "podman",
+        _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+          action: "machines.add",
+          binding: localSessionBinding,
+          secret: authSecret,
+        }),
+      },
+    })) as any;
+    assert.equal(addSoftRes.ok, true);
+  });
+
+  it("machines-handler skips Rex host registry sync when rexHostRegistrySync is explicitly false", async () => {
+    const authSecret = "test-rex-host-sync-disabled"; // pragma: allowlist secret
+    const localSessionBinding = buildSettingsRpcSessionBinding("tui-host-sync-off");
+    let rexCalled = false;
+    let machines: RemoteMachineRecord[] = [];
+    const handler = createMachinesHandler({
+      isEnabled: () => true,
+      rexHostRegistrySync: false,
+      loadMachines: () => machines,
+      saveMachines: (next) => {
+        machines = next;
+        return { ok: true };
+      },
+      settingsAuthSecret: authSecret,
+      getHubBind: () => "10.0.0.1",
+      getHubPort: () => 19192,
+      ensureHubToken: () => "pihub_sync_off_tok",
+      provisionMachineFn: async (_m, hubWsUrl) => ({
+        ok: true,
+        remoteSettingsPath: "/home/dev/.pi/pi-config-settings.json",
+        hubWsUrl,
+      }),
+      rexDeps: {
+        runRex: async () => {
+          rexCalled = true;
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      },
+    });
+    const rpcCtx = {
+      callerRole: "peer" as const,
+      callerSessionId: "tui-host-sync-off",
+      remoteCaller: false,
+      isLoopback: true,
+      token: null,
+      remoteMachine: null,
+      broadcastEvent: () => {},
+      callPeerRpc: async () => { throw new Error("unused"); },
+      forwardToPeer: async () => { throw new Error("unused"); },
+    };
+    const addRes = (await handler.onRpc!(rpcCtx, {
+      type: "rpc.request",
+      msgId: "sync-off-add",
+      domain: "machines",
+      method: "machines.add",
+      params: {
+        alias: "no-sync-box",
+        host: "192.168.10.66",
+        port: 22,
+        user: "dev",
+        backend: "podman",
+        _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+          action: "machines.add",
+          binding: localSessionBinding,
+          secret: authSecret,
+        }),
+      },
+    })) as any;
+    assert.equal(addRes.ok, true);
+    assert.equal(rexCalled, false);
+  });
 });
 
 describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
@@ -2994,6 +3581,7 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
         return { ok: true };
       },
       sessionsHandler: fakeSessionsHandler,
+      rexHostRegistrySync: false,
       ...(extraOpts.poolActiveByAlias
         ? {
             getPoolCapacity: () => ({
@@ -3479,6 +4067,7 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
         },
         ensureHubToken: () => "pihub_test_static_token",
         loadHubToken: () => "pihub_test_static_token",
+        rexHostRegistrySync: false,
       },
     });
     const clientToken = server.tokenStore.mint({ role: "client" }).token;

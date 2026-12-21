@@ -81,10 +81,12 @@ pi-config/
 │   │   ├── pi-config-review-state.ts # Review state machine (review loop enforcement)
 │   │   ├── resolve-agent-model.ts   # Resolve effective model/provider/thinking for an agent (priority chain)
 │   │   ├── review-ui.ts             # Review loop TUI — status bar indicator + transcript status cards
-│   │   ├── review-learning.ts      # Distill addressed review findings into memory lessons after `reviews address` (issue #918)
-│   │   ├── pr-retro.ts             # Opt-in post-merge PR retrospective trigger + standing lesson distillation & recurrence promotion (#1343, #1968)
+│   │   ├── review-learning.ts      # Pure collector queuing chatter-filtered addressed review findings to `learning-candidates.jsonl` + read-only write-time `<review-lessons>` recall (issues #918, #1974)
+│   │   ├── pr-retro.ts             # Opt-in post-merge PR retrospective trigger + pure collector queuing standing retro lessons to `learning-candidates.jsonl` (`pr_retro_on_merge`, issues #1343, #1968, #1974)
+│   │   ├── learning-queue.ts       # Shared crash-safe locked `.pi/memory/learning-candidates.jsonl` queue (max 200 entries) drained on Dream success (issue #1974)
 │   │   ├── rule-placeholders.ts     # Rule assembly: frontmatter gates/scoping (alwaysApply/globs/tools/keywords/enabled), {{IF}}/{{IFNOT}} conditionals, {{REVIEW_LOOP_MAX_CYCLES}}
-│   │   ├── rules.ts                 # Cache-stable rule + pinned memory injection (before_agent_start), scoped lazy rule delivery (tool_call/tool_result), pre/post-compaction hooks
+│   │   ├── agents-md-recall.ts      # Pure TS mtime-cached parser & IDF-weighted scorer for hard-capped (<=2 bullets, <=300 chars) turn-time AGENTS.md/CLAUDE.md recall in long/post-compaction sessions (#1975)
+│   │   ├── rules.ts                 # Cache-stable rule + pinned memory injection (before_agent_start), scoped lazy rule delivery (tool_call/tool_result), turn-time AGENTS.md recall, pre/post-compaction hooks
 │   │   ├── session-search.ts            # Keyword search over past conversation summaries (SQLite-backed via state-db.ts)
 │   │   ├── session-spill.ts             # Session JSONL spill writer (<session-dir>/local/<N>.log) & content-addressed blob store (~/.pi/blobs/<sha256>) (#1420)
 │   │   ├── pre-compaction-elision.ts    # Deterministic zero-LLM-cost mechanical elision of old bulky tool results (`turn_end` + `context`), emergency >=90% tightening (#1762), & old tool-result image pruning (`session_kept_images`, #1421, #1577)
@@ -202,6 +204,7 @@ pi-config/
 │   │   ├── qr-unicode.ts            # Shared zero-dep QR Code Byte-mode encoder (ECC Level L, Versions 1–6, GF(256) 0x11d RS, BCH(15,5), 8-mask) with Unicode half-block ANSI and grayscale PNG renderers (#1614, #1822)
 │   │   ├── lan-host.ts              # Shared daemon bind-address validator (`parseBindAddress`), LAN IPv4 discovery (`resolveLanIpv4`), and reachable-URL builder (`resolveReachableUrl`) used by daemon servers, Discord bot, and footer QR tooltips (#1614)
 │   │   ├── podman-image-target.ts   # Shared reload-safe content-hashed Podman peer image target resolution & inspection helpers (re-exported by `extensions/coms/podman-peer-helpers.ts`)
+│   │   ├── podman-peer-spec.cjs     # Single shared zero-dep CommonJS Podman container spec (+ `.d.cts`), mounts, env passthrough, git/qodo/settings staging, and `buildPodmanRunArgs()` reused verbatim by both local (`scripts/podman-peer-image.mjs`, npm `node_modules`-safe) and remote (`extensions/coms/coms-peers.ts`, `/reload`-safe) Podman peers (#1958)
 │   │   ├── remote-machines.ts       # Remote machine pool validation, SHA-256 constant-time token hashing/verify, image-status persistence, and platform-safe config bundling (Rex-only transport, zero raw SSH) (#1895, #1928, #1930)
 │   │   ├── rex-remote.ts            # Sole required Rex server remote machine transport backend: both-ends probe, `run`/`capture`/`block call process`/`block close`/`cp`/`forward share` (scoped auth proxy), native remote Podman image builds, `identityFile` shim, and pure Rex Attach (#1928, #1930)
 │   │   ├── ws-hub-protocol.ts       # Shared pi-ws-server wire protocol types, frame validation, and remote-caller redaction (#1889)

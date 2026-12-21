@@ -33,7 +33,7 @@ import { resolveStorePath } from "../pitasks/task-store.js";
 import { openTaskBlockers } from "../pitasks/tasks-view.js";
 import { appendHistoryRecord, queryHistoryRecords, truncatePreview, type HistoryRecord } from "./coms-history.js";
 import { openListDetailOverlay, OverlayScrollDetail } from "../orchestrator/overlay-dashboard.js";
-import { projectProblem, userTargetProblem } from "./coms-peers.js";
+import { formatRemotePeerBadge, projectProblem, userTargetProblem } from "./coms-peers.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -341,6 +341,10 @@ interface AgentCard {
 	workload?: PeerWorkloadCounts | null;
 	/** #1512: rootless Podman container name when peer runs inside a container. */
 	container?: string | null;
+	/** #1895/#1958: true when peer runs on a remote machine connected via pi-ws-server. */
+	remote?: boolean;
+	/** #1895/#1958: configured remote machine alias when `remote === true`. */
+	machine?: string | null;
 }
 
 interface Pong {
@@ -1862,6 +1866,8 @@ export function createComsPeerRuntime(
 			...(typeof p.container === "string" ? { container: p.container } : {}),
 			...(Number.isInteger(p.host_pid) ? { host_pid: p.host_pid } : {}),
 			...(typeof p.instance_id === "string" ? { instance_id: p.instance_id } : {}),
+			...(p.remote === true ? { remote: true } : {}),
+			...(typeof p.machine === "string" && p.machine.trim() ? { machine: p.machine.trim() } : {}),
 			busy: p.busy === true,
 			queue_depth: typeof p.queue_depth === "number" ? p.queue_depth : 0,
 			context_used_pct: typeof p.context_used_pct === "number" ? p.context_used_pct : 0,
@@ -3851,6 +3857,8 @@ export function createComsPeerRuntime(
 				staleCount: 0,
 				workload: entry.workload ?? null,
 				container: typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null,
+				remote: entry.remote === true,
+				machine: typeof entry.machine === "string" && entry.machine.trim() ? entry.machine.trim() : null,
 			});
 			knownPeerSessions.set(entry.coms_session_id, entry.name);
 			const seededPiSid =
@@ -3882,7 +3890,10 @@ export function createComsPeerRuntime(
 			welcomeShown = true;
 			const peerList = peerCards.size > 0
 				? [...peerCards.values()]
-					.map(card => `● ${card.name} (${card.model})${card.purpose ? ` — ${card.purpose}` : ""}`)
+					.map((card) => {
+						const badge = formatRemotePeerBadge(card);
+						return `● ${card.name}${badge ? ` ${badge}` : ""} (${card.model})${card.purpose ? ` — ${card.purpose}` : ""}`;
+					})
 					.join("\n")
 				: "(none in this project yet — use coms_peers(project=\"*\") for other projects)";
 			const headless = isHeadlessOrSupervisedPeer(currentCtx ?? ctx);
@@ -3946,6 +3957,8 @@ Do not respond to this message.`;
 				// a peer reloading as a native host process under the same session ID clears
 				// any stale sandbox icon.
 				existing.container = typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null;
+				existing.remote = entry.remote === true;
+				existing.machine = typeof entry.machine === "string" && entry.machine.trim() ? entry.machine.trim() : null;
 				existing.staleCount = 0;
 				log.debug(opts.refreshOnUpdate ? "fs_watch_heartbeat_rename" : "fs_watch_heartbeat", entry.name, "ctx", entry.context_used_pct, "busy", existing.busy);
 				evaluatePeerIdleWake(entry.coms_session_id);
@@ -3959,6 +3972,8 @@ Do not respond to this message.`;
 				queue_depth: entry.queue_depth ?? 0, busy: entry.busy ?? false, tasks_summary: null, staleCount: 0,
 				workload: entry.workload ?? null,
 				container: typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null,
+				remote: entry.remote === true,
+				machine: typeof entry.machine === "string" && entry.machine.trim() ? entry.machine.trim() : null,
 			};
 			// Invalidate any stale explicit-kill marker when a replacement peer registers (#1682).
 			explicitlyKilledSessions.delete(entry.coms_session_id);
@@ -4167,6 +4182,8 @@ Do not respond to this message.`;
 			queue_depth: number;
 			busy: boolean;
 			container?: string | null;
+			remote?: boolean;
+			machine?: string | null;
 			progress?: string;
 		}
 		const rows: Row[] = [];
@@ -4199,6 +4216,8 @@ Do not respond to this message.`;
 				queue_depth: card.queue_depth ?? 0,
 				busy: card.busy ?? false,
 				container: card.container ?? null,
+				remote: card.remote === true,
+				machine: card.machine ?? null,
 				progress: progressByPeer.get(card.name)?.note,
 			});
 		}
@@ -4207,6 +4226,8 @@ Do not respond to this message.`;
 		const widgetMode = getWidgetMode("coms", widgetCwd);
 		// Advertise only the binding accepted at registration (never an unbound settings edit).
 		const shortcutHint = getRegisteredWidgetShortcut("widget_coms_shortcut");
+		const remoteCount = rows.filter((r) => r.remote === true).length;
+		const localCount = rows.length - remoteCount;
 		if (widgetMode === "collapsed") {
 			const busyCount = rows.filter((r) => !r.stale && isPeerBusy(r)).length;
 			return [
@@ -4216,6 +4237,8 @@ Do not respond to this message.`;
 					pendingCount: getPendingInboundCount(),
 					shortcutHint,
 					peerCount: rows.length,
+					localCount,
+					remoteCount,
 					busyCount,
 					theme,
 					colorizeName: hexFg,
@@ -4234,6 +4257,8 @@ Do not respond to this message.`;
 			pendingCount: getPendingInboundCount(),
 			shortcutHint,
 			peerCount: rows.length,
+			localCount,
+			remoteCount,
 			theme,
 			colorizeName: hexFg,
 		});
@@ -4260,15 +4285,18 @@ Do not respond to this message.`;
 			const empty = 15 - filled;
 			const pctLabel = r.pct == null ? "--%" : `${r.pct}%`;
 			const runtimeIcon = peerRuntimeIcon(r);
+			const remoteBadge = formatRemotePeerBadge(r);
 
 			if (r.stale) {
-				const dimRow = `✗ ${runtimeIcon} ${sanitizePeerText(r.name, 40).padEnd(12)} ${abbreviateModel(r.model).padEnd(14)} [${"-".repeat(15)}] ${pctLabel.padStart(4)}  —  ${sanitizePeerText(r.purpose, 120)}`;
+				const staleRemote = remoteBadge ? ` ${remoteBadge}` : "";
+				const dimRow = `✗ ${runtimeIcon} ${sanitizePeerText(r.name, 40).padEnd(12)}${staleRemote} ${abbreviateModel(r.model).padEnd(14)} [${"-".repeat(15)}] ${pctLabel.padStart(4)}  —  ${sanitizePeerText(r.purpose, 120)}`;
 				out.push(truncateToWidth(" " + theme.fg("dim", dimRow), width));
 				continue;
 			}
 
 			const swatch = r.pending ? theme.fg("dim", "●") : hexFg(r.color, "●");
 			const namePart = theme.fg("accent", sanitizePeerText(r.name, 40).padEnd(12));
+			const remotePart = remoteBadge ? " " + theme.fg("accent", remoteBadge) : "";
 			const modelPart = theme.fg("dim", abbreviateModel(r.model).padEnd(14));
 			const barFill = r.pending
 				? theme.fg("dim", "-".repeat(15))
@@ -4286,7 +4314,7 @@ Do not respond to this message.`;
 			const queuePart = renderQueuePart(r.queue_depth, theme);
 			const busyPart = isPeerBusy(r) ? " " + theme.fg("warning", "⚙busy") : "";
 			const progressPart = r.progress ? " " + theme.fg("dim", `⏳${r.progress}`) : "";
-			const line = " " + swatch + " " + runtimeIcon + " " + namePart + " " + modelPart + " " + bar + pctPart + workloadPart + queuePart + busyPart + progressPart + sep + purposePart;
+			const line = " " + swatch + " " + runtimeIcon + " " + namePart + remotePart + " " + modelPart + " " + bar + pctPart + workloadPart + queuePart + busyPart + progressPart + sep + purposePart;
 			out.push(truncateToWidth(line, width));
 		}
 

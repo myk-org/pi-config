@@ -19,6 +19,7 @@ The memory system is local, file-backed, and layered. Topic files are the source
 | Embedding store | Local 384-dim `Float32Array` BLOB vectors for semantic matching | `.pi/data/state.db` (`embedding_meta` + `embeddings` tables) | Lets Pi retrieve related memories even when the wording changes, ~4× smaller than JSON float arrays. Legacy `.pi/memory/embeddings.jsonl` and `embeddings.json` are auto-migrated once on first access. |
 | Situation report | Token-budgeted summary for prompt injection | Built at runtime | Determines what memory the agent actually sees during a turn. |
 | Promotion queue | Candidates for skills, enforcement, or project rules | `.pi/memory/promotions.md` | Captures repeated patterns that may deserve stronger structure. |
+| Candidate queues | Bounded collector queues for preferences, procedures, and PR retro / code-review learnings | `.pi/memory/{preference,procedure,learning}-candidates.jsonl` | Keeps background collectors decoupled from `topics/*.md` and `promotions.md` so Dream is the single synthesizer (#1974). |
 | Provenance pending / sidecar | Source-session and verified user-quote metadata | `.pi/data/state.db` (`kv_state` key `memory-provenance`) + optional dream sidecar `.pi/memory/provenance-pending.jsonl` | Preserves where a memory came from without letting background jobs edit the score store directly. |
 | Zero-LLM lint & archive | Last deterministic lint counts and archived expired/stale entries | `.pi/data/state.db` (`kv_state` key `memory-lint`) + `.pi/memory/archived.jsonl` | Cleans expired, stale single-evidence, and normalized duplicate entries before LLM dreaming without losing archived history. |
 
@@ -28,8 +29,8 @@ The memory system is local, file-backed, and layered. Topic files are the source
 2. The entry is written into a category topic file such as `lessons.md` or `preferences.md`.
 3. The scoring engine updates the `memory-scoring` store in `.pi/data/state.db`, recalculates stability, and assigns a lifecycle state.
 4. The embedding layer lazily creates or refreshes binary `Float32Array` BLOB vectors in `.pi/data/state.db` for semantic search.
-5. On `before_agent_start`, Pi pins the startup situation report once per session in the structured `project_memory` system-prompt section (keeping the provider prompt prefix cache-stable across turns and mid-session memory writes). `estimateMemoryBudget()` honors the configured `memory_token_budget` directly (default 1700 tokens; `0` disables injection) even when the base system prompt exceeds 32KB (#1964). Per-turn dynamic context — contextual vector matches, relevant past sessions, ticking async job status, and one-time `# Project Memory Updates` notices when entries are added, reinforced, edited, invalidated, or removed — is delivered outside the system prompt prefix in a hidden `orchestrator-turn-context` message appended after the user prompt (#1414, #1964). Contextual memories are deduplicated within a bounded 6-turn window (and cleared immediately if reinforced or edited) so they do not repeat on back-to-back turns while still re-surfacing later in long sessions; past-session snippets are deduplicated per session, and all dedup state resets on `session_start`, `session_compact`, and `session_tree` (#1683, #1964).
-6. Before compaction (`session_before_compact`), Pi injects a compact, bounded block of standing project memories (pinned, enforced, and top-scored rules/decisions) into the compaction input so summaries stay consistent with project memory; after compaction commits (`session_compact`), the pinned session snapshot refreshes cleanly and pending mid-session notices are cleared (#1422).
+5. On `before_agent_start`, Pi pins the startup situation report once per session in the structured `project_memory` system-prompt section (keeping the provider prompt prefix cache-stable across turns and mid-session memory writes). `estimateMemoryBudget()` honors the configured `memory_token_budget` directly (default 1700 tokens; `0` disables injection) even when the base system prompt exceeds 32KB (#1964). Per-turn dynamic context — contextual vector matches, relevant past sessions, ticking async job status, one-time `# Project Memory Updates` notices when entries are added, reinforced, edited, invalidated, or removed, and (after turn 10 or compaction) hard-capped `AGENTS.md` / `CLAUDE.md` rule reminders — is delivered outside the system prompt prefix in a hidden `orchestrator-turn-context` message appended after the user prompt (#1414, #1964, #1975). Contextual memories and recalled `AGENTS.md` bullets are deduplicated within a bounded 6-turn window (with memories cleared immediately if reinforced or edited) so they do not repeat on back-to-back turns while still re-surfacing later in long sessions; past-session snippets are deduplicated per session, and all dedup state resets on `session_start`, `session_compact`, and `session_tree` (#1683, #1964, #1975).
+6. Before compaction (`session_before_compact`), Pi injects a compact, bounded block of standing project memories (pinned, enforced, and top-scored rules/decisions) into the compaction input so summaries stay consistent with project memory; after compaction commits (`session_compact`), the pinned session snapshot refreshes cleanly, pending mid-session notices are cleared, and turn-time `AGENTS.md` / `CLAUDE.md` bullet recall activates immediately (#1422, #1975).
 7. As evidence accumulates, the promotion system proposes stronger structures such as enforcement metadata or reusable skills.
 
 > **Note:** The architecture is intentionally split between human-editable topic files and a WAL-mode SQLite state store (`.pi/data/state.db`, built-in `node:sqlite`, `journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`). That keeps memory easy to inspect while providing atomic cross-process concurrency across Pi sessions and COMS peers.
@@ -66,8 +67,10 @@ Every layer is a standalone module under `extensions/orchestrator/`:
 | Session search | `session-search.ts` | Keyword index over past conversation summaries. |
 | Enforcement rules | `enforcement-rules.ts` | Code-enforced memories (triggers, actions, verifiers). |
 | Promotion queue | `promotion-queue.ts` | Graduates high-evidence memories into stronger structures. |
-| Preference extractor | `preference-extractor.ts` | Detects stated preferences in conversation and records them. |
+| Preference extractor | `preference-extractor.ts` | Detects stated preferences in conversation and queues them in `preference-candidates.jsonl`. |
+| Learning queue | `learning-queue.ts` | Crash-safe locked `.pi/memory/learning-candidates.jsonl` queue (max 200 entries) fed by pure collectors (`review-learning.ts` Part A, `pr-retro.ts`) and drained on Dream success (#1974). |
 | Query classifier | `memory-query-class.ts` | Classifies the prompt to bias injection priorities. |
+| Project instruction recall | `agents-md-recall.ts` | Zero-LLM, mtime-cached parser and relevance scorer that surfaces up to 2 bullets (`<= 300` chars) from project `AGENTS.md` / `CLAUDE.md` in long or post-compaction sessions without copying them into `.pi/memory/` (#1975). |
 
 ## Key Concepts
 
@@ -171,9 +174,9 @@ Memory reaches the model through five extension hooks:
 
 | Hook | What happens |
 |---|---|
-| `before_agent_start` | Pins the startup situation report once per session in `sections.project_memory` (deterministic `queryClass: "general"`, honoring `memory_token_budget` even on >32KB system prompts; `0` disables) so the cached system-prompt prefix stays byte-identical across turns and mid-session memory writes (#1414, #1964). Delivers per-turn dynamic context — vector-matched memories, relevant session history, running async agent status, and one-time `# Project Memory Updates` notices for mid-session additions, reinforcements, edits, invalidations, and removals — in a hidden `orchestrator-turn-context` message appended after the user prompt. Contextual memories are deduplicated across consecutive turns within a 6-turn window (and cleared immediately on reinforce/edit) so they can re-surface later in long sessions; past-session snippets are skipped per session until `session_start`, `session_compact`, or `session_tree` resets dedup state (#1683, #1964). Trivial messages such as "ok" or "thanks" skip vector/session recall. |
+| `before_agent_start` | Pins the startup situation report once per session in `sections.project_memory` (deterministic `queryClass: "general"`, honoring `memory_token_budget` even on >32KB system prompts; `0` disables) so the cached system-prompt prefix stays byte-identical across turns and mid-session memory writes (#1414, #1964). Delivers per-turn dynamic context — vector-matched memories, relevant session history, running async agent status, one-time `# Project Memory Updates` notices for mid-session additions, reinforcements, edits, invalidations, and removals, and hard-capped `## Project Rules Reminder (AGENTS.md)` bullets (`<= 2` bullets, `<= 300` chars, active only after turn 10 or compaction, skipped on subagents and oneshots) — in a hidden `orchestrator-turn-context` message appended after the user prompt (#1975). Contextual memories and recalled `AGENTS.md` bullets are deduplicated across consecutive turns within a 6-turn window (and memories clear immediately on reinforce/edit) so they can re-surface later in long sessions; past-session snippets are skipped per session until `session_start`, `session_compact`, or `session_tree` resets dedup state (#1683, #1964, #1975). Trivial messages such as "ok" or "thanks" skip vector/session/instruction recall. |
 | `session_before_compact` | Injects a bounded block of standing project memories (pinned, enforced, and highest-priority rules/decisions; capped by `memory_token_budget` and 600 tokens) into the compaction input so summarization preserves standing constraints (#1422). Fail-soft (never blocks or aborts compaction) and skipped for subagents. |
-| `session_compact` | Refreshes the session's pinned `project_memory` snapshot on the next turn (picking up memories added or updated earlier in the session) and clears pending mid-session invalidation notices (#1422). |
+| `session_compact` | Refreshes the session's pinned `project_memory` snapshot on the next turn (picking up memories added or updated earlier in the session), clears pending mid-session invalidation notices and dedup maps, and activates post-compaction `AGENTS.md` / `CLAUDE.md` bullet recall (#1422, #1975). |
 | `tool_result` | Runs memory-based enforcement: trigger matching followed by `block`, `run_after`, or `warn` actions. |
 | `turn_end` | Injects file-change memory reminders (vector search on modified paths), task-focus enforcement when tasks are active but no tool was called, and semantic enforcement verification that can retry the turn on violations. |
 
@@ -268,6 +271,15 @@ Similarly, `skill-maintenance.ts` silently queues sanitized multi-step or owner-
 `.pi/memory/procedure-candidates.jsonl` (capped at 100 entries under a shared file lock, `0o600`, zero TUI toasts) for Dreaming Step 3c
 to read alongside past sessions — discarding one-off/task-scoped tasks and promoting only genuinely reusable
 recurring workflows into `.pi/skills/<name>/SKILL.md` or `.pi/memory/promotions.md`, after which `onComplete` drains the processed entries under the same lock while preserving concurrent appends.
+
+### Collector → Dream Synthesizer invariant (#1974)
+
+Background learning collectors never race directly into `topics/*.md` or `promotions.md`:
+
+- **Pure collectors:** `review-learning.ts` (Part A distillation) and `pr-retro.ts` (`distillRetroLessons`) filter out conversational review chatter and append compact `<=100`-char entries to `.pi/memory/learning-candidates.jsonl` (capped at 200 entries under the shared crash-safe queue lock via `learning-queue.ts`).
+- **Dream as single synthesizer:** `dreaming.ts` watches `preference-candidates.jsonl`, `procedure-candidates.jsonl`, and `learning-candidates.jsonl` in `DREAM_CANDIDATE_QUEUES`. Pending `learning-candidates.jsonl` entries wake `hasPendingCandidateEntries()`, surface in `extractDreamSessionDeltaExcerpt()`, and bypass the trivial-session skip so Dream consolidates them in Step `3d` alongside session extractions into one crisp `<=100`-char entry per distinct issue (respecting `<20 entries/topic`) and proposes `.pi/memory/promotions.md` graduations when mistakes recur across `>= 2` PRs or sessions (never auto-editing `rules/`). `onComplete` drains only the snapshotted lines on success and preserves queued entries on worker failure.
+- **Strict immutability boundary:** `restoreProtectedTopicLines()` restores only `*(pinned)*` and `*(enforced)*` entries verbatim — unpinned/unenforced review and retro lessons remain consolidatable and prunable by Dream so topics stay clean and under `<20` entries.
+- **Immediate interactive & read-only paths:** explicit interactive `memory_add` still writes directly to `topics/*.md` so mid-session user pins take effect immediately, and write-time `<review-lessons>` recall still queries `.pi/data/reviews.db` read-only with conversational chatter filtered at both extraction and recall time.
 
 ### The write path guards against bad memories
 
@@ -366,16 +378,15 @@ In the trusted TypeScript `onComplete` boundary (`parseRetroLessons` / `distillR
 
 - The parser validates the schema strictly, caps output to 3 lessons, trims text to `<=100` chars, strips
   ANSI/control/delimiter markers, drops prompt-injection directives, and fails safely on missing or malformed JSON.
-- Valid lessons are persisted through `addMemoryEntry()` with provenance `derivedFrom: "pr-retro:pr-<N>;<owner>/<repo>"`,
-  `informs: ["pr-retro"]`, and untrusted provenance (`supportVerified: false`), reusing duplicate detection and
-  auto-reinforcement without auto-arming live enforcement triggers or elevating unverified retro notes into authoritative
-  compaction instructions.
+- As a **pure collector** (#1974), `distillRetroLessons` appends sanitized lessons into `.pi/memory/learning-candidates.jsonl`
+  with `source: "pr-retro"`, `pr: "<owner>/<repo>#<N>"`, `derivedFrom: "pr-retro:pr-<N>;<owner>/<repo>"`, and distinct-PR
+  `evidenceCount` — never writing directly to `topics/*.md` or `.pi/memory/promotions.md`.
 - Distillation state (`distilled` and `lessonPrs`) is tracked idempotently in `.pi/data/pr-retro-state.json` under the
   shared state and distillation locks so concurrent runs, retries, and partial-write recoveries never double-count.
-- When a `pr-retro:*` lesson is observed across `>= 2` distinct PRs, a `status: proposed` `PromotionCandidate` is
-  enqueued into `.pi/memory/promotions.md` (serialized under `.promotions.md.lock`, destination `enforcement` when
-  explicit or when `trigger` + `action` are present, otherwise `project_rule`) — never auto-editing `AGENTS.md` or
-  `rules/`.
+- When a `pr-retro:*` lesson recurs across `>= 2` distinct PRs, the queued candidate carries `evidenceCount >= 2` and its
+  suggested graduation destination (`enforcement` when explicit or when `trigger` + `action` are present, otherwise
+  `project_rule`) so Dream Step `3d` consolidates topics and proposes a `status: proposed` candidate in
+  `.pi/memory/promotions.md` — never auto-editing `AGENTS.md` or `rules/`.
 
 A few important boundaries keep this safe:
 

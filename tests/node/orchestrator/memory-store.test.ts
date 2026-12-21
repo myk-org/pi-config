@@ -686,7 +686,7 @@ describe("memory-store: provenance, restore, removal, rebuild", () => {
       writeFileSync(join(topicsDir, "preferences.md"), "# Preferences\n", "utf-8");
       assert.equal(readAllTopicEntries(cwd).length, 0);
 
-      const report = restoreProtectedTopicLines(topicsDir, before, [], () => false);
+      const report = restoreProtectedTopicLines(topicsDir, before, () => false);
       assert.equal(report.restored, 1);
       assert.deepEqual(
         readAllTopicEntries(cwd).map((e) => e.text),

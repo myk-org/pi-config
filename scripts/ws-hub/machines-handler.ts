@@ -73,10 +73,12 @@ import {
   probeRemoteMachineViaRex,
   probeRexBothEnds,
   provisionRemoteHubConfigViaRex,
+  removeRexHostEntry,
   rexBlockProcessStatus,
   rexCaptureBlock,
   syncRemotePodmanImageViaRex,
   syncRemoteRexViaRex,
+  syncRexHostEntry,
   type RexBothEndsProbeResult,
   type RexDeps,
   type SyncRemoteRexOptions,
@@ -143,6 +145,12 @@ export interface MachinesHandlerOptions {
   getPoolCapacity?: () => PeerPoolCapacityBreakdown;
   /** Optional injectable Rex runner/env deps (tests). */
   rexDeps?: RexDeps;
+  /** Explicitly disable automatic local Rex host registry sync (defaults to `true`). */
+  rexHostRegistrySync?: boolean;
+  /** Optional override for local Rex host registry sync (tests). */
+  syncRexHostFn?: (machine: RemoteMachineRecord, hostId?: string | null) => Promise<void>;
+  /** Optional override for local Rex host registry removal (tests). */
+  removeRexHostFn?: (alias: string) => Promise<void>;
   /** Optional override for `resolveTargetPeerImageAsync` when probing Podman machines via Rex (tests). */
   resolveTargetPeerImage?: typeof resolveTargetPeerImageAsync;
   /** Bounded deadline (ms) for auto-resyncing remote Rex config inside `machines.update` (default 18_000). */
@@ -363,6 +371,59 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     opts.provisionMachineFn ??
     ((machine: RemoteMachineRecord, hubWsUrl: string, hubToken: string) =>
       provisionRemoteHubConfigViaRex(machine, hubWsUrl, hubToken, rexDeps));
+  const syncRexHostBestEffort = async (
+    machine: RemoteMachineRecord,
+    hostId?: string | null,
+  ): Promise<void> => {
+    if (opts.rexHostRegistrySync === false) {
+      log.debug("remote_machine_rex_host_sync_disabled", { alias: machine.alias });
+      return;
+    }
+    try {
+      if (opts.syncRexHostFn) {
+        await opts.syncRexHostFn(machine, hostId);
+        return;
+      }
+      const res = await syncRexHostEntry(machine, { ...rexDeps, ...(hostId ? { hostId } : {}) });
+      if (!res.ok) {
+        log.warn("remote_machine_rex_host_sync_skipped", {
+          alias: machine.alias,
+          exitCode: res.exitCode,
+          stderr: res.stderr.slice(0, 200),
+        });
+      }
+    } catch (err: unknown) {
+      log.warn("remote_machine_rex_host_sync_error", {
+        alias: machine.alias,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+  const removeRexHostBestEffort = async (alias: string): Promise<void> => {
+    if (opts.rexHostRegistrySync === false) {
+      log.debug("remote_machine_rex_host_remove_disabled", { alias });
+      return;
+    }
+    try {
+      if (opts.removeRexHostFn) {
+        await opts.removeRexHostFn(alias);
+        return;
+      }
+      const res = await removeRexHostEntry(alias, rexDeps);
+      if (!res.ok) {
+        log.warn("remote_machine_rex_host_remove_skipped", {
+          alias,
+          exitCode: res.exitCode,
+          stderr: res.stderr.slice(0, 200),
+        });
+      }
+    } catch (err: unknown) {
+      log.warn("remote_machine_rex_host_remove_error", {
+        alias,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
   const loadHubTokenFn =
     opts.loadHubToken ??
     (() => {
@@ -1145,6 +1206,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           if (probeRes.rexStatus) {
             rexStatusByAlias.set(machine.alias, probeRes.rexStatus);
           }
+          await syncRexHostBestEffort(machine, probeRes.rexStatus?.hostId ?? null);
           {
             const prev = readRemoteMachineImageStatuses(opts.imageStatusPath)[machine.alias];
             const resolvedTarget = probeRes.targetImage ?? resolveTargetImageTag() ?? prev?.targetImage ?? null;
@@ -1404,6 +1466,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           if (!saved.ok) {
             throw makeRpcError("persist_failed", saved.error);
           }
+          await syncRexHostBestEffort(normalized.value);
           const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
           const hubToken = ensureHubTokenFn();
           const provisioning = await provisionMachineWithHubConfig(normalized.value, plaintextToken);
@@ -1486,6 +1549,12 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           const saved = saveMachines(next, authProof);
           if (!saved.ok) {
             throw makeRpcError("persist_failed", saved.error);
+          }
+          if (renamed || connectionChanged) {
+            await syncRexHostBestEffort(normalized.value);
+            if (renamed) {
+              await removeRexHostBestEffort(existing.alias);
+            }
           }
 
           if (connectionChanged) {
@@ -1630,6 +1699,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           if (!saved.ok) {
             throw makeRpcError("persist_failed", saved.error);
           }
+          await syncRexHostBestEffort(next[latestIdx]!);
           return {
             ok: true,
             alias: machine.alias,
@@ -1655,6 +1725,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           if (!saved.ok) {
             throw makeRpcError("persist_failed", saved.error);
           }
+          await removeRexHostBestEffort(aliasCheck.value);
           rexStatusByAlias.delete(aliasCheck.value);
           const revokedTokens = opts.revokeTokensByMachine?.(aliasCheck.value) ?? 0;
           const disconnectedPeers = opts.disconnectPeersByMachine?.(aliasCheck.value, "Remote machine removed") ?? 0;

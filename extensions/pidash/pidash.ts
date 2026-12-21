@@ -34,6 +34,7 @@ import {
 } from "../shared/daemon-manager.js";
 import {
   clearSettingsCache,
+  getRemoteHubConfig,
   getSetting,
   isRemoteHubMode,
   resolveSetting,
@@ -69,7 +70,9 @@ import {
   hasAnySessionUsage,
   scanSessionUsage,
   sessionUsageTotalsEqual,
+  tokenUsageEqual,
   type SessionUsageTotals,
+  type TokenUsage,
 } from "../shared/session-usage.js";
 import {
   hasPublishedWsHubClientProvider,
@@ -551,12 +554,12 @@ export function replaySessionHistory(wsClient: any, ctx: any, pushBuffered: (ev:
       }
 
       if (msg.role === "assistant" && msg.content) {
-        // Send thinking blocks
+        // Send thinking blocks (omit historical usage so replay never backfills bottom-bar metrics)
         for (const part of msg.content) {
           if (part.type === "thinking" && part.thinking) {
             const thinkEv = JSON.stringify({
               type: "message_update",
-              assistantMessageEvent: { type: "thinking_delta", delta: part.thinking, partial: { model: msg.model, usage: msg.usage } },
+              assistantMessageEvent: { type: "thinking_delta", delta: part.thinking, partial: { model: msg.model } },
               timestamp: ts,
             });
             pushBuffered(thinkEv);
@@ -568,7 +571,7 @@ export function replaySessionHistory(wsClient: any, ctx: any, pushBuffered: (ev:
           if (part.type === "text" && part.text) {
             const textEv = JSON.stringify({
               type: "message_update",
-              assistantMessageEvent: { type: "text_delta", delta: part.text, partial: { model: msg.model, usage: msg.usage } },
+              assistantMessageEvent: { type: "text_delta", delta: part.text, partial: { model: msg.model } },
               timestamp: ts,
             });
             pushBuffered(textEv);
@@ -589,8 +592,9 @@ export function replaySessionHistory(wsClient: any, ctx: any, pushBuffered: (ev:
           }
         }
 
-        // Send message_end
-        pushBuffered(JSON.stringify({ type: "message_end", message: msg, timestamp: ts }));
+        // Send message_end without historical usage so replay never overwrites latest bottom-bar tokens (#1981)
+        const { usage: _replayUsage, ...replayMsg } = msg;
+        pushBuffered(JSON.stringify({ type: "message_end", message: replayMsg, timestamp: ts }));
       }
 
       // Tool results — preserve full content[0..N], toolCallId, and details
@@ -623,13 +627,15 @@ export function replaySessionHistory(wsClient: any, ctx: any, pushBuffered: (ev:
       historyCount++;
     }
     if (historyCount > 0) log.debug(`loaded ${historyCount} entries from session history`);
-    const { usageTotals } = scanSessionUsage(entries);
-    if (hasAnySessionUsage(usageTotals)) {
+    const { usageTotals, latestTokens } = scanSessionUsage(entries);
+    if (hasAnySessionUsage(usageTotals) || latestTokens) {
       try {
         wsClient.send(JSON.stringify({
           type: "update_info",
-          sessionCostUsd: usageTotals.cost,
-          sessionUsageTotals: usageTotals,
+          ...(hasAnySessionUsage(usageTotals)
+            ? { sessionCostUsd: usageTotals.cost, sessionUsageTotals: usageTotals }
+            : {}),
+          ...(latestTokens ? { tokens: latestTokens } : {}),
         }));
       } catch {}
     }
@@ -1318,10 +1324,12 @@ export function registerPidash(
     PI_COMS_CONTAINER_NAME: process.env.PI_COMS_CONTAINER_NAME,
     PI_COMS_PARENT_SESSION_ID: process.env.PI_COMS_PARENT_SESSION_ID,
     PI_WS_URL: process.env.PI_WS_URL,
+    PI_WS_REMOTE_URL: process.env.PI_WS_REMOTE_URL,
     PI_WS_HOST: process.env.PI_WS_HOST,
     PI_WS_PORT: process.env.PI_WS_PORT,
     PI_WS_BIND: process.env.PI_WS_BIND,
     PI_WS_TOKEN: process.env.PI_WS_TOKEN,
+    PI_WS_REMOTE_TOKEN: process.env.PI_WS_REMOTE_TOKEN,
     PI_WS_LOCKFILE: process.env.PI_WS_LOCKFILE,
   };
   const projectCwd = process.cwd();
@@ -1370,8 +1378,36 @@ export function registerPidash(
     }
     return resolveLocalProbeHost(getPiWsBind(ctx));
   };
-  const getPiWsToken = (): string | undefined =>
-    opts.wsHubToken?.trim() || (registrationEnv.PI_WS_TOKEN || "").trim() || undefined;
+  const getPiWsToken = (ctx?: any): string | undefined =>
+    opts.wsHubToken?.trim() ||
+    (registrationEnv.PI_WS_TOKEN || "").trim() ||
+    (registrationEnv.PI_WS_REMOTE_TOKEN || "").trim() ||
+    getRemoteHubConfig(getPidashCwd(ctx))?.token ||
+    undefined;
+  const resolveExplicitWsHubTarget = (
+    ctx?: any,
+  ): { url: string; host: string; port: number; secure: boolean } | null => {
+    const raw =
+      opts.wsHubUrl?.trim() ||
+      (registrationEnv.PI_WS_URL || "").trim() ||
+      (registrationEnv.PI_WS_REMOTE_URL || "").trim() ||
+      getRemoteHubConfig(getPidashCwd(ctx))?.url ||
+      "";
+    if (!raw) return null;
+    try {
+      const parsed = new URL(raw);
+      const secure = parsed.protocol === "wss:" || parsed.protocol === "https:";
+      if (!parsed.pathname || parsed.pathname === "/") {
+        parsed.pathname = "/ws/peer";
+      }
+      const host = parsed.hostname.replace(/^\[|\]$/g, "");
+      const port = parsed.port ? Number(parsed.port) : secure ? 443 : 80;
+      if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) return null;
+      return { url: parsed.toString(), host, port, secure };
+    } catch {
+      return null;
+    }
+  };
   const getPidashBind = (ctx?: any): string => {
     const cwd = getPidashCwd(ctx);
     const piWsSetting = resolveSetting(cwd, "pi_ws_bind");
@@ -1510,6 +1546,7 @@ export function registerPidash(
   let sessionEpoch = 0;
   let lastSessionFile = "";
   let lastSessionUsageTotals: SessionUsageTotals | null = null;
+  let lastLatestTokens: TokenUsage | undefined = undefined;
   let lastUsageCacheKey: {
     sessionId: string | undefined;
     leafId: string | null | undefined;
@@ -1533,6 +1570,7 @@ export function registerPidash(
   function readSessionUsage(ctx: any): {
     sessionCostUsd: number;
     sessionUsageTotals: SessionUsageTotals;
+    latestTokens: TokenUsage | undefined;
     cacheKey: {
       sessionId: string | undefined;
       leafId: string | null | undefined;
@@ -1542,10 +1580,11 @@ export function registerPidash(
     const sm = ctx?.sessionManager;
     const cacheKey = getUsageCacheKey(sm);
     const entries = sm?.getEntries?.() || [];
-    const { usageTotals } = scanSessionUsage(entries);
+    const { usageTotals, latestTokens } = scanSessionUsage(entries);
     return {
       sessionCostUsd: usageTotals.cost,
       sessionUsageTotals: usageTotals,
+      latestTokens,
       cacheKey,
     };
   }
@@ -1568,10 +1607,16 @@ export function registerPidash(
       ) {
         return;
       }
-      const { sessionCostUsd, sessionUsageTotals, cacheKey } = readSessionUsage(ctx);
+      const { sessionCostUsd, sessionUsageTotals, latestTokens, cacheKey } = readSessionUsage(ctx);
       lastUsageCacheKey = cacheKey;
-      if (sessionUsageTotalsEqual(lastSessionUsageTotals, sessionUsageTotals)) return;
+      if (
+        sessionUsageTotalsEqual(lastSessionUsageTotals, sessionUsageTotals) &&
+        tokenUsageEqual(lastLatestTokens, latestTokens)
+      ) {
+        return;
+      }
       lastSessionUsageTotals = sessionUsageTotals;
+      lastLatestTokens = latestTokens;
       log.debug("session_usage_updated", {
         reason: usageOpts.reason ?? "update",
         sessionCostUsd,
@@ -1584,6 +1629,7 @@ export function registerPidash(
         type: "update_info",
         sessionCostUsd,
         sessionUsageTotals,
+        tokens: latestTokens ?? null,
       });
     } catch (e: any) {
       log.warn("session_usage_scan_failed", {
@@ -2649,17 +2695,18 @@ export function registerPidash(
     getDisplayUrl: (port, ctx) => getPidashDisplayUrl(port, ctx),
     isEnabled: (ctx) => isPidashEnabled(ctx),
     isRemoteHubMode: (ctx) => isRemoteHubMode(ctx?.cwd || process.cwd()),
+    allowRemoteHubConnect: true,
     unrefSocket: isSubagentChild,
     startFailureHint: " — check ~/.pi/pidash-server.log",
     strictCommandUsage: true,
     wsPath: "/ws/peer",
     formatOutbound: encodeRuntimeFrame,
     getWsTarget: (ctx) => {
-      const token = getPiWsToken();
+      const token = getPiWsToken(ctx);
       const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
-      const explicitUrl = opts.wsHubUrl?.trim() || (registrationEnv.PI_WS_URL || "").trim();
-      if (explicitUrl) {
-        return { url: explicitUrl, ...(headers ? { headers } : {}) };
+      const explicitTarget = resolveExplicitWsHubTarget(ctx);
+      if (explicitTarget) {
+        return { url: explicitTarget.url, ...(headers ? { headers } : {}) };
       }
       return {
         host: getPiWsHost(ctx),
@@ -2701,10 +2748,11 @@ export function registerPidash(
         const WebSocket = _pidashRequire("ws");
         return wsOpts ? new WebSocket(url, wsOpts) : new WebSocket(url);
       }),
-    shouldConnectCtx: (ctx) => !isRemoteHubMode(ctx?.cwd || process.cwd()) && isPidashEnabled(ctx) && canConnectCtx(ctx),
+    shouldConnectCtx: (ctx) => isPidashEnabled(ctx) && canConnectCtx(ctx),
     // Only interactive TUI sessions targeting the local host auto-spawn pidash-server; supervised
     // COMS RPC peers, live subagent children (#1610), containerized peers (`PI_COMS_CONTAINER_NAME`,
-    // `PI_WS_HOST=...`, or `PI_PIDASH_HOST=...`), and `node:test` runs (#1653) never auto-spawn locally.
+    // `PI_WS_HOST=...`, or `PI_PIDASH_HOST=...`), remote-hub sessions (`PI_WS_REMOTE_URL`), and
+    // `node:test` runs (#1653) never auto-spawn locally.
     shouldAutoSpawn: (ctx) =>
       (!isNodeTest || Boolean(opts.probeHealthDetailsFn)) &&
       !isSubagentChild &&
@@ -2715,10 +2763,15 @@ export function registerPidash(
       (!hasExplicitHostEnv || isLocalDaemonHost(getPidashHost(ctx))),
 
     async findRunningPort(ctx) {
-      // Non-TUI / subagent / test callers connect directly to pi-ws-server /ws/peer
-      // without requiring pidash-server (19190) to be up.
+      // Non-TUI / subagent / containerized / remote-hub / test callers connect directly to
+      // pi-ws-server /ws/peer without requiring a local pidash-server (19190) to be up.
+      const remoteHubMode = isRemoteHubMode(ctx?.cwd || process.cwd());
       const probeHubDirectly =
-        (isNodeTest && !opts.probeHealthDetailsFn) || isSubagentChild || isContainerizedPeer || ctx?.mode !== "tui";
+        remoteHubMode ||
+        (isNodeTest && !opts.probeHealthDetailsFn) ||
+        isSubagentChild ||
+        isContainerizedPeer ||
+        ctx?.mode !== "tui";
       if (probeHubDirectly) {
         const bridgeKey = resolveBridgeSessionKey(ctx);
         if (
@@ -2728,11 +2781,20 @@ export function registerPidash(
         ) {
           return getPiWsPort(ctx);
         }
-        const wsPort = getPiWsPort(ctx);
-        const wsHost = getPiWsHost(ctx);
+        let wsPort = getPiWsPort(ctx);
+        let wsHost = getPiWsHost(ctx);
+        let wsSecure = false;
+        if (remoteHubMode) {
+          const explicitTarget = resolveExplicitWsHubTarget(ctx);
+          if (explicitTarget) {
+            wsHost = explicitTarget.host;
+            wsPort = explicitTarget.port;
+            wsSecure = explicitTarget.secure;
+          }
+        }
         const ok = opts.probeHealthFn
           ? await opts.probeHealthFn(wsPort)
-          : await checkHealth(wsPort, wsHost, isSubagentChild);
+          : await checkHealth(wsPort, wsHost, isSubagentChild || remoteHubMode, wsSecure);
         return ok ? wsPort : null;
       }
       const uiPort = getPidashPort(ctx);
@@ -2953,6 +3015,7 @@ export function registerPidash(
       lastSessionFile = currentSessionFile;
       const initialUsage = readSessionUsage(ctx);
       lastSessionUsageTotals = initialUsage.sessionUsageTotals;
+      lastLatestTokens = initialUsage.latestTokens;
       lastUsageCacheKey = initialUsage.cacheKey;
       // 1. Register this peer session on pi-ws-server (/ws/peer) before emitting runtime frames.
       const activeSessionId = getActiveSessionId();
@@ -3025,6 +3088,7 @@ export function registerPidash(
         ...(decisionModelStats ? { decisionModelStats } : {}),
         sessionCostUsd: initialUsage.sessionCostUsd,
         sessionUsageTotals: initialUsage.sessionUsageTotals,
+        ...(initialUsage.latestTokens ? { tokens: initialUsage.latestTokens } : {}),
         afkActive,
         ...(afkActive && afkReason ? { afkReason } : {}),
         ...(afkActive && afkScope ? { afkScope } : {}),
@@ -3653,6 +3717,7 @@ export function registerPidash(
       lastSessionFile = nextSessionFile;
       const switchUsage = readSessionUsage(switchCtx);
       lastSessionUsageTotals = switchUsage.sessionUsageTotals;
+      lastLatestTokens = switchUsage.latestTokens;
       lastUsageCacheKey = switchUsage.cacheKey;
       statuspagePort = null;
       statuspageSlug = null;
@@ -3678,6 +3743,7 @@ export function registerPidash(
         decisionModelStats: null,
         sessionCostUsd: switchUsage.sessionCostUsd,
         sessionUsageTotals: switchUsage.sessionUsageTotals,
+        tokens: switchUsage.latestTokens ?? null,
         afkActive,
         afkReason: afkReason ?? null,
         afkScope: afkScope ?? null,

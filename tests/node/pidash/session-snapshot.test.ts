@@ -251,6 +251,7 @@ describe("SessionViewState server snapshot (#1398)", () => {
     // Simulate session_switch reset
     client.session.model = "model-b";
     client.session.streaming = false;
+    client.session.tokens = undefined;
     resetSessionViewState(client);
 
     let snap = buildSessionSnapshot(client);
@@ -1054,5 +1055,122 @@ describe("useMessageHandler session_snapshot hydration (#1398)", () => {
     const after = buildSessionSnapshot(client);
     assert.equal(after.live.asyncMsgs["job-stream-state"]?.text.match(/pass 1/g)?.length, 1);
     assert.ok(after.live.asyncMsgs["job-stream-state"]?.text.includes("pass 2"));
+  });
+
+  it("preserves latest tokens across replay_start..replay_complete without backfilling from historical frames (#1981)", () => {
+    const state = createPidashSessionState(() => {});
+    const latestTokens = { input: 8000, output: 1500, cacheRead: 60000, reasoning: 400 };
+    const client = state.register(
+      { send: () => {} },
+      {
+        type: "register",
+        pid: 202,
+        sessionId: "202:/repo",
+        cwd: "/repo",
+        model: "gemini-4-neon",
+        tokens: latestTokens,
+      },
+    );
+
+    assert.equal(client.replaying, true);
+    assert.deepEqual(client.session.tokens, latestTokens);
+    assert.deepEqual(buildSessionSnapshot(client).tokens, latestTokens);
+
+    // replay_start must NOT wipe state.tokens, and historical frames during replay must NOT overwrite it
+    applyEventToViewState(client, { type: "replay_start" });
+    assert.deepEqual(buildSessionSnapshot(client).tokens, latestTokens);
+
+    applyEventToViewState(client, {
+      type: "message_start",
+      message: { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+      timestamp: 1000,
+    });
+    applyEventToViewState(client, {
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", delta: "Reply 1" },
+      timestamp: 1001,
+    });
+    applyEventToViewState(client, {
+      type: "message_end",
+      message: { role: "assistant", model: "gemini-4-neon", usage: { input: 100, output: 20, cacheRead: 50 } },
+      timestamp: 1002,
+    });
+    applyEventToViewState(client, {
+      type: "turn_end",
+      message: { role: "assistant", model: "gemini-4-neon", usage: { input: 200, output: 40 } },
+      timestamp: 1003,
+    });
+    applyEventToViewState(client, { type: "replay_end" });
+
+    assert.deepEqual(buildSessionSnapshot(client).tokens, latestTokens);
+    assert.deepEqual(client.session.tokens, latestTokens);
+
+    // Once replay completes, live message_end updates both viewState.tokens and session.tokens
+    client.replaying = false;
+    const liveTokens = { input: 9200, output: 1700, cacheRead: 65000 };
+    applyEventToViewState(client, {
+      type: "message_end",
+      message: { role: "assistant", model: "gemini-4-neon", usage: liveTokens },
+      timestamp: 2000,
+    });
+    assert.deepEqual(buildSessionSnapshot(client).tokens, liveTokens);
+    assert.deepEqual(client.session.tokens, liveTokens);
+  });
+
+  it("useMessageHandler ignores onTokens during replay and syncs tokens from session_updated (#1981)", async () => {
+    const initialTokens = { input: 5000, output: 900, cacheRead: 25000 };
+    const h = await mountHandler(makeSession({ tokens: initialTokens }));
+
+    await act(async () => {
+      h.emit({
+        type: "session_snapshot",
+        sessionId: "101:/repo",
+        messages: [],
+        live: {
+          think: { id: "", text: "", startTs: 0 },
+          assist: { id: "", text: "" },
+          tool: { id: "", name: "", startTs: 0, callId: "" },
+          asyncMsgs: {},
+          lastUserText: "",
+        },
+        model: "claude-opus-4-6",
+        tokens: initialTokens,
+        streaming: false,
+        queuedCount: 0,
+        streamingBehavior: null,
+        availableCommands: [],
+        pendingUiRequests: [],
+      });
+    });
+    assert.deepEqual(h.state().tokens, initialTokens);
+
+    // Client-side replay batch with historical usage must NOT overwrite current tokens
+    await act(async () => {
+      h.emit({ type: "replay_start" });
+      h.emit({ type: "message_start", message: { role: "user", content: "old prompt" }, timestamp: 10 });
+      h.emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "old reply" }, timestamp: 11 });
+      h.emit({ type: "message_end", message: { role: "assistant", usage: { input: 10, output: 5 } }, timestamp: 12 });
+      h.emit({ type: "turn_end", message: { role: "assistant", usage: { input: 20, output: 8 } }, timestamp: 13 });
+      h.emit({ type: "replay_end" });
+    });
+    assert.deepEqual(h.state().tokens, initialTokens);
+
+    // session_updated syncs updated tokens and clears on explicit null
+    const updatedTokens = { input: 6100, output: 1100, cacheRead: 30000 };
+    await act(async () => {
+      h.emit({ type: "session_updated", session: { sessionId: "101:/repo", tokens: updatedTokens } });
+    });
+    assert.deepEqual(h.state().tokens, updatedTokens);
+
+    await act(async () => {
+      h.emit({ type: "session_updated", session: { sessionId: "101:/repo", tokens: null } });
+    });
+    assert.equal(h.state().tokens, null);
+
+    // Live (non-replay) message_end still updates tokens normally
+    await act(async () => {
+      h.emit({ type: "message_end", message: { role: "assistant", usage: { input: 700, output: 150 } }, timestamp: 20 });
+    });
+    assert.deepEqual(h.state().tokens, { input: 700, output: 150 });
   });
 });

@@ -539,6 +539,9 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
         piClient.session.parentSessionId = parsed.parentSessionId.trim();
       }
       updatePidashSession(piClient.session, parsed);
+      if (parsed.tokens !== undefined) {
+        piClient.viewState.tokens = piClient.session.tokens ? { ...piClient.session.tokens } : null;
+      }
       broadcastFromStateHelper(buildSessionUpdatedBroadcast(piClient.session, parsed));
       if (
         piClient.session.active &&
@@ -573,6 +576,7 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
         typeof parsed.statuspageSlug === "string" && parsed.statuspageSlug.trim() ? parsed.statuspageSlug.trim() : null;
       piClient.session.sessionCostUsd = undefined;
       piClient.session.sessionUsageTotals = undefined;
+      piClient.session.tokens = undefined;
       piClient.session.decisionModelStats = undefined;
       updatePidashSession(piClient.session, parsed);
       if (typeof parsed.afkActive !== "boolean") {
@@ -603,6 +607,7 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
           ...parsed,
           ...(piClient.session.sessionCostUsd === undefined ? { sessionCostUsd: null } : {}),
           ...(piClient.session.sessionUsageTotals === undefined ? { sessionUsageTotals: null } : {}),
+          ...(piClient.session.tokens === undefined ? { tokens: null } : {}),
           ...(piClient.session.decisionModelStats === undefined ? { decisionModelStats: null } : {}),
         }),
       );
@@ -639,6 +644,27 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
       if ((piClient.session.runningAsyncAgents ?? 0) !== prevRunningAsync) {
         broadcastFromStateHelper({ type: "session_updated", session: piClient.session });
       }
+      const snapshot = buildSessionSnapshot(piClient);
+      const pendingUiRequests = snapshotPendingUiRequests(piClient);
+      log.debug("runtime_replay_complete_snapshot_pushed", {
+        sessionId: sid,
+        messages: snapshot.messages.length,
+        pendingUi: pendingUiRequests.length,
+      });
+      emitRuntime(
+        "runtime.replay_complete",
+        {
+          type: "replay_complete",
+          sessionId: sid,
+          snapshot,
+          pendingUiRequests,
+        },
+        sid,
+        (meta) => {
+          if (!meta.remoteCaller) return "full";
+          return isProtectedSession(sid) ? "drop" : "full";
+        },
+      );
       if (piClient.session.subagentChild !== true) {
         emitRuntime(
           "runtime.session_connected",
@@ -788,9 +814,20 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
 
     if (parsed.type === "replay_start") {
       replayBatchSessions.add(sid);
+      piClient.replaying = true;
     }
     const raw = JSON.stringify(parsed);
-    processPiPendingUiEvent(piClient, parsed, raw, emitWatcherFrame);
+    const isReplayFrame =
+      piClient.replaying ||
+      replayBatchSessions.has(sid) ||
+      parsed.type === "replay_start" ||
+      parsed.type === "replay_end";
+    const prevTokens = piClient.session.tokens;
+    // Fold historical replay frames into viewState without streaming per-frame bursts to watching browsers (#1981).
+    processPiPendingUiEvent(piClient, parsed, raw, isReplayFrame ? () => {} : emitWatcherFrame);
+    if (!isReplayFrame && piClient.session.tokens !== prevTokens) {
+      broadcastFromStateHelper({ type: "session_updated", session: piClient.session });
+    }
     if (parsed.type === "replay_end") {
       replayBatchSessions.delete(sid);
     }

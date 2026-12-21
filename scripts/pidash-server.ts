@@ -1826,16 +1826,32 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
         return;
       }
 
+      case "runtime.replay_complete": {
+        if (typeof sid === "string" && sid && payload?.snapshot) {
+          sendToWatchers(sid, { ...payload.snapshot, type: "session_snapshot" });
+          if (Array.isArray(payload.pendingUiRequests)) {
+            for (const rawReq of payload.pendingUiRequests) {
+              sendToWatchers(sid, rawReq);
+            }
+          }
+        }
+        return;
+      }
+
       case "runtime.watcher_frame": {
         if (typeof sid === "string" && sid && payload?.frame) {
-          sendToWatchers(sid, payload.frame);
-          const session = piClients.get(sid)?.session;
+          if (payload.replaying === true) return;
           const frameType = typeof payload.frame?.type === "string" ? payload.frame.type : "";
           if (
-            payload.replaying !== true &&
-            frameType !== "replay_start" &&
-            frameType !== "replay_end" &&
-            frameType !== "replay_complete" &&
+            frameType === "replay_start" ||
+            frameType === "replay_end" ||
+            frameType === "replay_complete"
+          ) {
+            return;
+          }
+          sendToWatchers(sid, payload.frame);
+          const session = piClients.get(sid)?.session;
+          if (
             session &&
             session.subagentChild !== true &&
             !DIRECT_WATCHER_PANEL_TYPES.has(frameType)

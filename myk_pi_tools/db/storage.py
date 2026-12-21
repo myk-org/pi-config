@@ -34,7 +34,7 @@ from myk_pi_tools.db.sqlite_helpers import (
 )
 from myk_pi_tools.logger import create_logger
 from myk_pi_tools.reviews.constants import BODY_EMBEDDED_COMMENT_TYPES
-from myk_pi_tools.reviews.title_extraction import extract_finding_title
+from myk_pi_tools.reviews.title_extraction import extract_finding_title, is_review_chatter
 from myk_pi_tools.utils import find_git_root
 
 log = create_logger(__name__)
@@ -287,7 +287,11 @@ def insert_review(
 def insert_comment(conn: sqlite3.Connection, review_id: int, source: str, comment: dict[str, Any]) -> None:
     """Insert a single comment record, deriving ``title`` when omitted."""
     cursor = conn.cursor()
-    title = comment.get("title") or extract_finding_title(comment.get("body"))
+    raw_title = comment.get("title")
+    if isinstance(raw_title, str) and raw_title.strip():
+        title = None if is_review_chatter(raw_title) else raw_title
+    else:
+        title = extract_finding_title(comment.get("body"))
     cursor.execute(
         """
         INSERT INTO comments (

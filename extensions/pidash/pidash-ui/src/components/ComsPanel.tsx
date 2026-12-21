@@ -93,6 +93,8 @@ export function ComsPanel({ sendCmd, sendRaw, onMessage, notify, sessions = [], 
   }, [rawPeers, scope, ownProject, self?.project]);
 
   const busyCount = useMemo(() => peers.filter((p) => isPeerBusy(p)).length, [peers]);
+  const remoteCount = useMemo(() => peers.filter((p) => p.remote === true).length, [peers]);
+  const localCount = peers.length - remoteCount;
 
   useEffect(() => {
     sendCmd("coms-peers", { scope, requestId: `peers-${Date.now()}` });
@@ -278,6 +280,14 @@ export function ComsPanel({ sendCmd, sendRaw, onMessage, notify, sessions = [], 
               className="text-[10px] font-normal text-muted-foreground shrink-0"
             >
               · {busyCount} busy / {peers.length}
+            </span>
+          )}
+          {peers.length > 0 && (
+            <span
+              data-testid="coms-panel-location-summary"
+              className="text-[10px] font-normal text-muted-foreground shrink-0"
+            >
+              · {localCount} local · {remoteCount} remote
             </span>
           )}
           {typeof maxConcurrentPeers === "number" && maxConcurrentPeers > 0 && typeof activeSupervisedPeers === "number" && (
