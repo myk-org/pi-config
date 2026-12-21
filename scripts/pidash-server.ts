@@ -29,6 +29,7 @@ import { createLogger } from "../extensions/shared/logger.ts";
 import { DEFAULT_REX_SYNC_RPC_TIMEOUT_MS } from "../extensions/shared/rex-remote.ts";
 import { validateRemoteMachineAlias } from "../extensions/shared/remote-machines.ts";
 import type { SessionInfo, SessionSnapshotPayload } from "../extensions/shared/types.ts";
+import { clearSettingsCache } from "../extensions/orchestrator/project-settings.ts";
 import {
   SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET,
   authorizePidashServerBrowserRelay,
@@ -782,6 +783,9 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     void hubClient
       .rpc("machines", rpcMethod, rpcParams, { timeoutMs: rpcTimeoutMs })
       .then((data: any) => {
+        if (rpcMethod === "update") {
+          clearSettingsCache();
+        }
         const safeData =
           rpcMethod === "update" && isRemoteBrowser ? redactMachinesUpdateDataForRemote(data) : data;
         if (rpcMethod === "rex_status") {
@@ -1613,6 +1617,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
 
   function handleRuntimeEvent(ev: WsHubEventMessage): void {
     if (ev.domain === "machines" && ev.event === WS_HUB_MACHINES_CHANGED_EVENT) {
+      clearSettingsCache();
       const payload = ev.payload as any;
       const alias = typeof payload?.alias === "string" ? payload.alias.trim() : "";
       const nextAlias = typeof payload?.nextAlias === "string" ? payload.nextAlias.trim() : alias;

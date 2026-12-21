@@ -61,7 +61,7 @@ import { createLogger } from "../../../extensions/shared/logger.ts";
 import { createWsHubClient, type WsHubClient } from "../../../extensions/shared/ws-hub-client.ts";
 import { registerWsHub } from "../../../extensions/ws-hub/index.ts";
 import { formatComsListResponse } from "../../../extensions/pidash/discord-commands.ts";
-import { createPidashApiRouter, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
+import { collectMachines, createPidashApiRouter, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
 import {
   authorizeBrowserMachinesAction,
   redactMachinesUpdateDataForRemote,
@@ -3621,5 +3621,58 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
       uiAuth: { hasValidOrigin: true, hasValidUiSession: true },
     });
     assert.equal(remoteExecAttach.ok, false);
+  });
+
+  it("collectMachines immediately reflects out-of-process remote_machines edits without waiting for TTL expiry", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-machines-fresh-"));
+    const globalFile = path.join(tmpDir, "pi-config-settings.json");
+    const rec = makeMachine({ alias: "mediaserver", host: "192.168.10.44", maxPeers: 20 });
+    const fakeDeps: PidashApiDeps = {
+      getPiClients: () => new Map(),
+      getBrowserCount: () => 0,
+      getAsyncAgents: () => [],
+      getPort: () => 19190,
+      getBind: () => "127.0.0.1",
+      defaultCwd: tmpDir,
+      homeDir: tmpDir,
+      resolvePodmanTargetImage: () => "localhost/pi-peer:test123",
+      readRemoteMachineImageStatuses: () => ({}),
+    };
+
+    try {
+      setGlobalSettingsPath(globalFile);
+      clearSettingsCache();
+      fs.writeFileSync(
+        globalFile,
+        JSON.stringify({
+          remote_machines_enabled: true,
+          remote_machines: [rec.machine],
+        }),
+        "utf8",
+      );
+
+      // Warm settings cache
+      const before = collectMachines(fakeDeps, tmpDir);
+      assert.equal(before.machines[0]?.maxPeers, 20);
+      assert.equal(before.remote.max, 20);
+
+      // Simulate out-of-process pi-ws-server write with same byte length (20 -> 21) and zero delay
+      fs.writeFileSync(
+        globalFile,
+        JSON.stringify({
+          remote_machines_enabled: true,
+          remote_machines: [{ ...rec.machine, maxPeers: 21 }],
+        }),
+        "utf8",
+      );
+
+      const after = collectMachines(fakeDeps, tmpDir);
+      assert.equal(after.machines[0]?.maxPeers, 21);
+      assert.equal(after.remote.max, 21);
+    } finally {
+      setGlobalSettingsPath(null);
+      clearSettingsCache();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

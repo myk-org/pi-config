@@ -105,6 +105,7 @@ import { isGitRepo, listWorktreesCheckedAsync, matchPathToWorktrees, type Worktr
 import { readDurableCronStoreOutcome } from "../extensions/orchestrator/cron-store.ts";
 import {
   SETTINGS_KEYS,
+  clearSettingsCache,
   findSettingsFile,
   getCachedSettingsLayers,
   getEffectiveSettingsLayers,
@@ -737,6 +738,9 @@ export function collectDiscord(
 
 function loadNormalizedRemoteMachines(cwd: string): RemoteMachineRecord[] {
   try {
+    // Bust in-memory TTL cache so cross-process `pi-ws-server` edits to global
+    // `remote_machines` are reflected immediately (even for same-size/same-ms writes).
+    clearSettingsCache();
     const raw = getSetting(cwd, "remote_machines");
     const normalized = normalizeRemoteMachinesList(raw, { mode: "lenient" });
     return normalized.ok ? normalized.value : [];
@@ -787,6 +791,7 @@ export function collectMachines(
   inRex?: boolean;
   localRex?: { ok: boolean; version: string | null } | null;
 } {
+  clearSettingsCache();
   const enabled = isRemoteMachinesEnabled(cwd);
   const now = (deps.now ?? Date.now)();
   const configured = loadNormalizedRemoteMachines(cwd);
