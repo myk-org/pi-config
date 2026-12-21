@@ -11,6 +11,7 @@ import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import { createRequire } from "node:module";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -18,7 +19,10 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createLoggerCore } from "../extensions/shared/logger-core.mjs";
 import { appendGuardedLogLine, resolveGuardedLogPath } from "../extensions/shared/install-logger.mjs";
-import {
+
+const podmanPeerSpec = createRequire(import.meta.url)("../extensions/shared/podman-peer-spec.cjs");
+
+const {
   BUNDLED_CONTAINER_PACKAGES,
   CONTAINER_AGENT_DIR,
   CONTAINER_ENTRYPOINT_PATH,
@@ -74,7 +78,7 @@ import {
   stageHostGlobalGitignoreForPodman,
   validatePodmanMemory,
   writeGitconfigSeed,
-} from "../extensions/shared/podman-peer-spec.ts";
+} = podmanPeerSpec;
 
 export {
   BUNDLED_CONTAINER_PACKAGES,

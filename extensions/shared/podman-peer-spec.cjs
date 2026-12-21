@@ -1,34 +1,36 @@
+"use strict";
 /**
  * Single shared Podman COMS peer container specification, mount/env/settings/git/qodo
  * builders, and `buildPodmanRunArgs()` used by BOTH local (`scripts/coms-peer-supervisor.mjs`
  * via `scripts/podman-peer-image.mjs`) and remote (`extensions/coms/coms-peers.ts`) Podman peers.
  *
- * Pure shared Node module:
- * - Zero third-party dependencies (Node built-ins only) and strictly erasable TypeScript syntax
- *   so plain Node (`>=22.19.0`), `tsx`, `tsc`, and Pi's `jiti` `/reload` all execute this exact
- *   file natively with zero duplication.
- * - Zero imports from higher extension layers, `@earendil-works/*`, or `typebox`.
+ * Pure CommonJS Node module (zero third-party dependencies, `node:*` built-ins only):
+ * - Runs natively under plain `node` (`>=22.19.0`) even when installed inside `node_modules/`
+ *   (where Node refuses `.ts` type stripping via `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`).
+ * - Loaded by `extensions/coms/podman-peer-helpers.ts` with `createRequire` cache eviction so
+ *   Pi's `/reload` always picks up fresh edits without stale ESM cache crashes (#1568).
+ * - Companion TypeScript declarations live in `extensions/shared/podman-peer-spec.d.cts`.
  */
 
-import { execFile, execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { promisify } from "node:util";
+const { execFile, execFileSync } = require("node:child_process");
+const { createHash } = require("node:crypto");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { promisify } = require("node:util");
 
 const execFileAsync = promisify(execFile);
 
-export const DEFAULT_PODMAN_CPUS = 4;
-export const MIN_PODMAN_CPUS = 1;
-export const MAX_PODMAN_CPUS = 128;
-export const DEFAULT_PODMAN_MEMORY = "4g";
-export const DEFAULT_PIDS_LIMIT = 512;
-export const MIN_PODMAN_PIDS_LIMIT = 64;
-export const MAX_PODMAN_PIDS_LIMIT = 8192;
+const DEFAULT_PODMAN_CPUS = 4;
+const MIN_PODMAN_CPUS = 1;
+const MAX_PODMAN_CPUS = 128;
+const DEFAULT_PODMAN_MEMORY = "4g";
+const DEFAULT_PIDS_LIMIT = 512;
+const MIN_PODMAN_PIDS_LIMIT = 64;
+const MAX_PODMAN_PIDS_LIMIT = 8192;
 
 const PODMAN_MEMORY_SPEC_RE = /^([1-9]\d*)(k|kb|kib|m|mb|mib|g|gb|gib)$/i;
-const PODMAN_MEMORY_UNIT_BYTES: Record<string, number> = {
+const PODMAN_MEMORY_UNIT_BYTES = {
   k: 1024,
   m: 1024 ** 2,
   g: 1024 ** 3,
@@ -36,26 +38,26 @@ const PODMAN_MEMORY_UNIT_BYTES: Record<string, number> = {
 const MIN_PODMAN_MEMORY_BYTES = 128 * 1024 ** 2;
 const MAX_PODMAN_MEMORY_BYTES = 512 * 1024 ** 3;
 
-export const DEFAULT_PIDASH_PORT = 19190;
-export const DEFAULT_PIDASH_HOST = "host.containers.internal";
-export const DEFAULT_PI_WS_PORT = 19192;
-export const DEFAULT_PI_WS_HOST = "host.containers.internal";
+const DEFAULT_PIDASH_PORT = 19190;
+const DEFAULT_PIDASH_HOST = "host.containers.internal";
+const DEFAULT_PI_WS_PORT = 19192;
+const DEFAULT_PI_WS_HOST = "host.containers.internal";
 
-export const CONTAINER_PI_CONFIG_DIR = "/opt/pi-config";
-export const CONTAINER_ENTRYPOINT_PATH = "/opt/entrypoint.sh";
-export const CONTAINER_AGENT_DIR = "/home/peer/.pi/agent";
-export const CONTAINER_GLOBAL_GITIGNORE_PATH = "/opt/gitignore.global";
-export const CONTAINER_HOST_QODO_DIR = "/opt/host-qodo";
-export const HOST_PACKAGES_CONTAINER_ROOT = "/opt/host-packages";
+const CONTAINER_PI_CONFIG_DIR = "/opt/pi-config";
+const CONTAINER_ENTRYPOINT_PATH = "/opt/entrypoint.sh";
+const CONTAINER_AGENT_DIR = "/home/peer/.pi/agent";
+const CONTAINER_GLOBAL_GITIGNORE_PATH = "/opt/gitignore.global";
+const CONTAINER_HOST_QODO_DIR = "/opt/host-qodo";
+const HOST_PACKAGES_CONTAINER_ROOT = "/opt/host-packages";
 
-export const BUNDLED_CONTAINER_PACKAGES = new Set([
+const BUNDLED_CONTAINER_PACKAGES = new Set([
   "pi-orchestrator-config",
   "@myk-org/pi-vertex-claude",
   "pi-web-access",
 ]);
 
 /** Exact allowlist of Qodo auth/config files mirrored into container `/home/peer/.qodo` by `/opt/entrypoint.sh`. */
-export const HOST_QODO_ALLOWLIST_FILES = [
+const HOST_QODO_ALLOWLIST_FILES = [
   "auth.key",
   "config.json",
   "device.id",
@@ -63,16 +65,9 @@ export const HOST_QODO_ALLOWLIST_FILES = [
   "public-skills.json",
   "cli-managed-skills.json",
   "update-base-url",
-] as const;
+];
 
-export interface PodmanSpecLogger {
-  debug?(...args: unknown[]): void;
-  info?(...args: unknown[]): void;
-  warn?(...args: unknown[]): void;
-  error?(...args: unknown[]): void;
-}
-
-export const GLOBAL_PI_EXCLUDED_FILES = new Set([
+const GLOBAL_PI_EXCLUDED_FILES = new Set([
   ".env",
   "discord.env",
   "discord-state.json",
@@ -80,11 +75,11 @@ export const GLOBAL_PI_EXCLUDED_FILES = new Set([
   ".approval-hmac-key",
 ]);
 
-export const EXCLUDED_DYNAMIC_FILE_RE =
+const EXCLUDED_DYNAMIC_FILE_RE =
   /(?:^\.env$|\.env$|\.log$|\.lock$|\.db$|\.sqlite[^/]*$|\.bak(?:\.|$))/i;
 
 /** Static global `~/.pi/` and `~/.pi/agent/` files mirrored read-only into Podman peers when present. */
-export const GLOBAL_PI_STATIC_FILE_MOUNTS = [
+const GLOBAL_PI_STATIC_FILE_MOUNTS = [
   { relSource: "pi-config-settings.json", stageName: "pi-config-settings.json", containerPath: "/home/peer/.pi/pi-config-settings.json", base: "pi" },
   { relSource: "pi-config-settings.jsonc", stageName: "pi-config-settings.jsonc", containerPath: "/home/peer/.pi/pi-config-settings.jsonc", base: "pi" },
   { relSource: "web-search.json", stageName: "web-search.json", containerPath: "/home/peer/.pi/web-search.json", base: "pi" },
@@ -93,7 +88,7 @@ export const GLOBAL_PI_STATIC_FILE_MOUNTS = [
 ];
 
 /** Static global `~/.pi/` and `~/.pi/agent/` directories mirrored read-only into Podman peers when present. */
-export const GLOBAL_PI_STATIC_DIR_MOUNTS = [
+const GLOBAL_PI_STATIC_DIR_MOUNTS = [
   { relSource: "skills", stageName: "host-pi-skills", containerPath: "/home/peer/.pi/skills", base: "pi" },
   { relSource: "rules", stageName: "host-rules", containerPath: "/home/peer/.pi/agent/rules", base: "agent", agentPlaceholderDir: "rules" },
 ];
@@ -104,13 +99,13 @@ const ALLOWED_GLOBAL_PI_CONTAINER_PATHS = new Set([
 ]);
 const ALLOWED_AGENT_EXT_CONFIG_CONTAINER_RE = /^\/home\/peer\/\.pi\/agent\/extensions\/([^/]+\.jsonc?)$/i;
 
-export function isExcludedGlobalPiFileName(name: unknown): boolean {
+function isExcludedGlobalPiFileName(name) {
   if (typeof name !== "string" || !name) return true;
   if (GLOBAL_PI_EXCLUDED_FILES.has(name)) return true;
   return EXCLUDED_DYNAMIC_FILE_RE.test(name);
 }
 
-export function isMountableHostMemoryDir(dirPath: unknown): dirPath is string {
+function isMountableHostMemoryDir(dirPath) {
   return (
     typeof dirPath === "string" &&
     dirPath.trim().length > 0 &&
@@ -120,7 +115,7 @@ export function isMountableHostMemoryDir(dirPath: unknown): dirPath is string {
   );
 }
 
-export function isAllowedGlobalPiContainerMountPath(containerPath: unknown): containerPath is string {
+function isAllowedGlobalPiContainerMountPath(containerPath) {
   if (typeof containerPath !== "string" || !containerPath) return false;
   if (containerPath.includes("..") || /[:\x00-\x1f\x7f]/.test(containerPath)) return false;
   if (ALLOWED_GLOBAL_PI_CONTAINER_PATHS.has(containerPath)) return true;
@@ -132,13 +127,13 @@ export function isAllowedGlobalPiContainerMountPath(containerPath: unknown): con
 }
 
 /** Strict validation pattern for deterministic Podman peer container names (`pi-peer-...`). */
-export const VALID_PEER_CONTAINER_RE = /^pi-peer-[a-z0-9][a-z0-9._-]{0,55}$/;
+const VALID_PEER_CONTAINER_RE = /^pi-peer-[a-z0-9][a-z0-9._-]{0,55}$/;
 
-export function isValidPeerContainerName(value: unknown): value is string {
+function isValidPeerContainerName(value) {
   return typeof value === "string" && VALID_PEER_CONTAINER_RE.test(value);
 }
 
-export function sanitizeContainerToken(value: unknown, maxLen = 20): string {
+function sanitizeContainerToken(value, maxLen = 20) {
   const cleaned = String(value ?? "")
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, "-")
@@ -154,7 +149,7 @@ export function sanitizeContainerToken(value: unknown, maxLen = 20): string {
  * Appends an 8-char SHA-256 suffix of exact `${project}\0${cname}` so identities differing
  * only in case or beyond the display prefix never collide.
  */
-export function buildPeerContainerName(project: unknown, cname: unknown): string {
+function buildPeerContainerName(project, cname) {
   const exactProject = String(project ?? "");
   const exactCname = String(cname ?? "");
   const proj = sanitizeContainerToken(exactProject, 20);
@@ -164,7 +159,7 @@ export function buildPeerContainerName(project: unknown, cname: unknown): string
 }
 
 /** Validate a `--provider` or `--model` CLI token (non-empty, no control chars, whitespace, or leading `-`). */
-export function isValidPeerModelToken(value: unknown): value is string {
+function isValidPeerModelToken(value) {
   return (
     typeof value === "string" &&
     value.length > 0 &&
@@ -174,9 +169,7 @@ export function isValidPeerModelToken(value: unknown): value is string {
   );
 }
 
-export function validatePodmanMemory(
-  raw: unknown,
-): { ok: true; value: string } | { ok: false; error: string } {
+function validatePodmanMemory(raw) {
   if (typeof raw !== "string") {
     return { ok: false, error: 'memory must be a string like "4g" or "8192m" (128m–512g)' };
   }
@@ -186,8 +179,8 @@ export function validatePodmanMemory(
     return { ok: false, error: `invalid memory "${trimmed}" (expected e.g. "4g" or "8192m", range 128m–512g)` };
   }
   const amount = Number(match[1]);
-  const unit = match[2]![0]!.toLowerCase();
-  const mult = PODMAN_MEMORY_UNIT_BYTES[unit]!;
+  const unit = match[2][0].toLowerCase();
+  const mult = PODMAN_MEMORY_UNIT_BYTES[unit];
   const bytes = amount * mult;
   if (!Number.isSafeInteger(amount) || !Number.isFinite(bytes) || bytes < MIN_PODMAN_MEMORY_BYTES || bytes > MAX_PODMAN_MEMORY_BYTES) {
     return { ok: false, error: `memory "${trimmed}" out of allowed range (128m–512g)` };
@@ -195,7 +188,7 @@ export function validatePodmanMemory(
   return { ok: true, value: `${amount}${unit}` };
 }
 
-function parseBoundedInt(raw: unknown, min: number, max: number): number | null {
+function parseBoundedInt(raw, min, max) {
   if (typeof raw === "number") {
     return Number.isInteger(raw) && raw >= min && raw <= max ? raw : null;
   }
@@ -208,21 +201,12 @@ function parseBoundedInt(raw: unknown, min: number, max: number): number | null 
   return null;
 }
 
-export interface NormalizedPodmanResources {
-  cpus: number;
-  memory: string;
-  pidsLimit: number;
-  fallbacks: string[];
-}
-
 /**
  * Range-validate Podman container resource limits, safely falling back to defaults
  * (`cpus: 4`, `memory: "4g"`, `pidsLimit: 512`) on invalid or out-of-range inputs.
  */
-export function normalizePodmanResources(
-  raw: { cpus?: unknown; memory?: unknown; pidsLimit?: unknown } = {},
-): NormalizedPodmanResources {
-  const fallbacks: string[] = [];
+function normalizePodmanResources(raw = {}) {
+  const fallbacks = [];
 
   let cpus = DEFAULT_PODMAN_CPUS;
   if (raw.cpus !== undefined && raw.cpus !== null && raw.cpus !== "") {
@@ -260,8 +244,8 @@ export function normalizePodmanResources(
 /**
  * Extract and normalize `--cpus`, `--memory`, and `--pids-limit` from supervisor CLI args.
  */
-export function parseSupervisorPodmanFlags(argv: readonly string[] = []): NormalizedPodmanResources {
-  const flag = (name: string): string | undefined => {
+function parseSupervisorPodmanFlags(argv = []) {
+  const flag = (name) => {
     const idx = argv.indexOf(`--${name}`);
     return idx >= 0 && argv[idx + 1] ? argv[idx + 1] : undefined;
   };
@@ -272,7 +256,7 @@ export function parseSupervisorPodmanFlags(argv: readonly string[] = []): Normal
   });
 }
 
-export const DEFAULT_PASSTHROUGH_ENV_KEYS = [
+const DEFAULT_PASSTHROUGH_ENV_KEYS = [
   "GITHUB_TOKEN",
   "GH_TOKEN",
   "GEMINI_API_KEY",
@@ -294,7 +278,7 @@ export const DEFAULT_PASSTHROUGH_ENV_KEYS = [
  * `0o600` `--env-file` remotely — never values on argv) when a Podman peer is launched with
  * `--provider <provider>` (#1770).
  */
-export const PROVIDER_ENV_PASSTHROUGH_MAP: Record<string, string[]> = {
+const PROVIDER_ENV_PASSTHROUGH_MAP = {
   anthropic: ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY"],
   "anthropic-vertex": ["ANTHROPIC_VERTEX_PROJECT_ID", "CLOUD_ML_REGION", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"],
   openai: ["OPENAI_API_KEY"],
@@ -403,7 +387,7 @@ const RESERVED_CONTAINER_ENV_KEYS = new Set([
 ]);
 
 /** Hardened git flags preventing repository-controlled `.git/config` hooks/fsmonitor execution on the host. */
-export const SAFE_GIT_INSPECT_FLAGS = [
+const SAFE_GIT_INSPECT_FLAGS = [
   "-c", "core.fsmonitor=false",
   "-c", "core.hooksPath=/dev/null",
   "-c", "core.sshCommand=false",
@@ -411,9 +395,9 @@ export const SAFE_GIT_INSPECT_FLAGS = [
   "-c", "core.editor=false",
 ];
 
-function extractInterpolatedEnvRefs(raw: unknown): string[] {
+function extractInterpolatedEnvRefs(raw) {
   if (typeof raw !== "string" || !raw || raw.startsWith("!")) return [];
-  const refs: string[] = [];
+  const refs = [];
   for (let i = 0; i < raw.length; i++) {
     if (raw[i] !== "$") continue;
     const next = raw[i + 1];
@@ -443,33 +427,29 @@ function extractInterpolatedEnvRefs(raw: unknown): string[] {
  * Resolve additional provider-scoped env credential keys to forward into a Podman peer container
  * from built-in provider mappings and optional `models.json` `$NAME`/`${NAME}` references (#1770).
  */
-export function resolveProviderPassthroughEnvKeys(
-  provider: unknown,
-  hostModelsJsonPath: string | null = null,
-  modelId: string | null = null,
-): string[] {
+function resolveProviderPassthroughEnvKeys(provider, hostModelsJsonPath = null, modelId = null) {
   if (typeof provider !== "string" || !provider.trim()) return [];
   const normalized = provider.trim();
   const targetModel = typeof modelId === "string" && modelId.trim() ? modelId.trim() : null;
   const mapped = Object.hasOwn(PROVIDER_ENV_PASSTHROUGH_MAP, normalized)
     ? PROVIDER_ENV_PASSTHROUGH_MAP[normalized]
     : undefined;
-  const keys = new Set<string>(Array.isArray(mapped) ? mapped : []);
-  const addEnvRefs = (raw: unknown) => {
+  const keys = new Set(Array.isArray(mapped) ? mapped : []);
+  const addEnvRefs = (raw) => {
     for (const ref of extractInterpolatedEnvRefs(raw)) {
       if (!RESERVED_CONTAINER_ENV_KEYS.has(ref)) {
         keys.add(ref);
       }
     }
   };
-  const addHeaderObjRefs = (headers: unknown) => {
+  const addHeaderObjRefs = (headers) => {
     if (!headers || typeof headers !== "object") return;
-    for (const val of Object.values(headers as Record<string, unknown>)) addEnvRefs(val);
+    for (const val of Object.values(headers)) addEnvRefs(val);
   };
   if (typeof hostModelsJsonPath === "string" && hostModelsJsonPath.trim()) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(hostModelsJsonPath, "utf8")) as Record<string, unknown>;
-      const providers = parsed?.providers as Record<string, Record<string, unknown>> | undefined;
+      const parsed = JSON.parse(fs.readFileSync(hostModelsJsonPath, "utf8"));
+      const providers = parsed?.providers;
       const entry =
         providers && typeof providers === "object" && Object.hasOwn(providers, normalized)
           ? providers[normalized]
@@ -480,17 +460,13 @@ export function resolveProviderPassthroughEnvKeys(
         if (targetModel) {
           const modelsList = Array.isArray(entry.models) ? entry.models : [];
           const overridesObj =
-            entry.modelOverrides && typeof entry.modelOverrides === "object"
-              ? (entry.modelOverrides as Record<string, Record<string, unknown>>)
-              : null;
-          const chatDef = modelsList.find((m) => m && typeof m === "object" && (m as { id?: unknown }).id === targetModel) as
-            | { headers?: unknown }
-            | undefined;
+            entry.modelOverrides && typeof entry.modelOverrides === "object" ? entry.modelOverrides : null;
+          const chatDef = modelsList.find((m) => m && typeof m === "object" && m.id === targetModel);
           const overrideHeaders =
             overridesObj && Object.hasOwn(overridesObj, targetModel) ? overridesObj[targetModel]?.headers : undefined;
           const combined = {
-            ...(overrideHeaders && typeof overrideHeaders === "object" ? (overrideHeaders as Record<string, unknown>) : undefined),
-            ...(chatDef?.headers && typeof chatDef.headers === "object" ? (chatDef.headers as Record<string, unknown>) : undefined),
+            ...(overrideHeaders && typeof overrideHeaders === "object" ? overrideHeaders : undefined),
+            ...(chatDef?.headers && typeof chatDef.headers === "object" ? chatDef.headers : undefined),
           };
           addHeaderObjRefs(combined);
         }
@@ -506,25 +482,15 @@ export function resolveProviderPassthroughEnvKeys(
  * Shared passthrough env-var collector used by BOTH local `buildPodmanRunArgs()` (`-e KEY`)
  * and remote `spawnRemotePeerViaRex()` (`0o600` `--env-file`).
  */
-export function collectPodmanPassthroughEnvEntries(opts: {
-  env?: NodeJS.ProcessEnv | Record<string, string | undefined>;
-  passthroughEnvKeys?: readonly string[];
-  provider?: string | null;
-  model?: string | null;
-  hostModelsJsonPath?: string | null;
-  explicitEnvKeys?: ReadonlySet<string>;
-  excludeKeys?: ReadonlySet<string>;
-  rejectControlChars?: boolean;
-  onSkippedValue?: (key: string) => void;
-}): Array<readonly [string, string]> {
+function collectPodmanPassthroughEnvEntries(opts = {}) {
   const env = opts.env ?? process.env;
   const baseKeys = opts.passthroughEnvKeys ?? DEFAULT_PASSTHROUGH_ENV_KEYS;
   const providerKeys =
     typeof opts.provider === "string" && opts.provider.trim()
       ? resolveProviderPassthroughEnvKeys(opts.provider, opts.hostModelsJsonPath ?? null, opts.model ?? null)
       : [];
-  const seen = new Set<string>();
-  const out: Array<readonly [string, string]> = [];
+  const seen = new Set();
+  const out = [];
   for (const key of [...baseKeys, ...providerKeys]) {
     if (seen.has(key)) continue;
     seen.add(key);
@@ -540,16 +506,8 @@ export function collectPodmanPassthroughEnvEntries(opts: {
   return out;
 }
 
-export interface HostGitIdentity {
-  name: string;
-  email: string;
-}
-
-export function resolveHostGitIdentity(
-  cwd: string,
-  execFn: typeof execFileSync = execFileSync,
-): HostGitIdentity {
-  const readKey = (key: string): string => {
+function resolveHostGitIdentity(cwd, execFn = execFileSync) {
+  const readKey = (key) => {
     try {
       return String(
         execFn("git", ["config", "--get", key], {
@@ -566,7 +524,7 @@ export function resolveHostGitIdentity(
   return { name: readKey("user.name"), email: readKey("user.email") };
 }
 
-function expandHomeDirPath(rawPath: string, homeDir = os.homedir()): string {
+function expandHomeDirPath(rawPath, homeDir = os.homedir()) {
   if (rawPath === "~") return homeDir;
   if (rawPath.startsWith("~/") || rawPath.startsWith(`~${path.sep}`)) {
     return path.join(homeDir, rawPath.slice(2));
@@ -574,28 +532,28 @@ function expandHomeDirPath(rawPath: string, homeDir = os.homedir()): string {
   return rawPath;
 }
 
-const hostGlobalGitignoreCache = new Map<string, string | null>();
-const hostGlobalGitignoreInFlight = new Map<string, Promise<string | null>>();
+const hostGlobalGitignoreCache = new Map();
+const hostGlobalGitignoreInFlight = new Map();
 let hostGlobalGitignoreCacheGen = 0;
-let hostGlobalGitignoreOverride: string | null | undefined = undefined;
+let hostGlobalGitignoreOverride = undefined;
 
-export function resetHostGlobalGitignoreCache(): void {
+function resetHostGlobalGitignoreCache() {
   hostGlobalGitignoreCacheGen += 1;
   hostGlobalGitignoreCache.clear();
   hostGlobalGitignoreInFlight.clear();
   hostGlobalGitignoreOverride = undefined;
 }
 
-export function setHostGlobalGitignoreOverride(filePath: string | null | undefined): void {
+function setHostGlobalGitignoreOverride(filePath) {
   hostGlobalGitignoreCacheGen += 1;
   hostGlobalGitignoreOverride = filePath;
 }
 
-function validateRegularReadableFile(candidatePath: unknown, log?: PodmanSpecLogger): string | null {
+function validateRegularReadableFile(candidatePath, log) {
   if (typeof candidatePath !== "string" || !candidatePath.trim()) return null;
   if (/[\r\n\x00-\x1f\x7f]/.test(candidatePath)) return null;
   if (!path.isAbsolute(candidatePath)) return null;
-  let realPath: string;
+  let realPath;
   try {
     realPath = fs.realpathSync(candidatePath);
   } catch {
@@ -615,11 +573,11 @@ function validateRegularReadableFile(candidatePath: unknown, log?: PodmanSpecLog
   }
 }
 
-async function validateRegularReadableFileAsync(candidatePath: unknown, log?: PodmanSpecLogger): Promise<string | null> {
+async function validateRegularReadableFileAsync(candidatePath, log) {
   if (typeof candidatePath !== "string" || !candidatePath.trim()) return null;
   if (/[\r\n\x00-\x1f\x7f]/.test(candidatePath)) return null;
   if (!path.isAbsolute(candidatePath)) return null;
-  let realPath: string;
+  let realPath;
   try {
     realPath = await fs.promises.realpath(candidatePath);
   } catch {
@@ -639,11 +597,7 @@ async function validateRegularReadableFileAsync(candidatePath: unknown, log?: Po
   }
 }
 
-function buildGlobalGitignoreLookupContext(opts: {
-  gitBin?: string;
-  homeDir?: string;
-  env?: NodeJS.ProcessEnv;
-} = {}) {
+function buildGlobalGitignoreLookupContext(opts = {}) {
   const gitBin = typeof opts.gitBin === "string" && opts.gitBin.trim() ? opts.gitBin.trim() : "git";
   const baseEnv = opts.env ?? process.env;
   const homeDir =
@@ -651,7 +605,7 @@ function buildGlobalGitignoreLookupContext(opts: {
       ? opts.homeDir.trim()
       : (typeof baseEnv.HOME === "string" && baseEnv.HOME.trim() ? baseEnv.HOME.trim() : os.homedir());
 
-  const lookupEnv: NodeJS.ProcessEnv = { ...baseEnv, GIT_CONFIG_NOSYSTEM: "1" };
+  const lookupEnv = { ...baseEnv, GIT_CONFIG_NOSYSTEM: "1" };
   if (opts.homeDir !== undefined && opts.env === undefined) {
     lookupEnv.HOME = homeDir;
     delete lookupEnv.XDG_CONFIG_HOME;
@@ -665,21 +619,7 @@ function buildGlobalGitignoreLookupContext(opts: {
   return { gitBin, homeDir, lookupEnv, fallbackPath };
 }
 
-/**
- * Resolve the host user's global gitignore file safely via `git config --global --path --get core.excludesfile`
- * (falling back to `$XDG_CONFIG_HOME/git/ignore` or `<homeDir>/.config/git/ignore`), verifying it resolves to
- * an existing, readable regular file (not a directory, FIFO, socket, or broken symlink).
- */
-export function resolveHostGlobalGitignore(
-  opts: {
-    gitBin?: string;
-    homeDir?: string;
-    env?: NodeJS.ProcessEnv;
-    bypassCache?: boolean;
-    execFileSync?: typeof execFileSync;
-    logger?: PodmanSpecLogger;
-  } = {},
-): string | null {
+function resolveHostGlobalGitignore(opts = {}) {
   const { gitBin, homeDir, lookupEnv, fallbackPath } = buildGlobalGitignoreLookupContext(opts);
   const useCache =
     !opts.bypassCache &&
@@ -720,9 +660,8 @@ export function resolveHostGlobalGitignore(
     configured = false;
   }
 
-  let resolved: string | null = null;
+  let resolved = null;
   if (configured) {
-    // Explicit `core.excludesfile = ""` disables Git's default XDG fallback.
     resolved = candidate ? validateRegularReadableFile(candidate, log) : null;
   } else {
     resolved = validateRegularReadableFile(fallbackPath, log);
@@ -735,16 +674,7 @@ export function resolveHostGlobalGitignore(
   return resolved;
 }
 
-export async function resolveHostGlobalGitignoreAsync(
-  opts: {
-    gitBin?: string;
-    homeDir?: string;
-    env?: NodeJS.ProcessEnv;
-    bypassCache?: boolean;
-    execFile?: (...args: any[]) => Promise<any>;
-    logger?: PodmanSpecLogger;
-  } = {},
-): Promise<string | null> {
+async function resolveHostGlobalGitignoreAsync(opts = {}) {
   const { gitBin, homeDir, lookupEnv, fallbackPath } = buildGlobalGitignoreLookupContext(opts);
   const useCache =
     !opts.bypassCache &&
@@ -789,7 +719,7 @@ export async function resolveHostGlobalGitignoreAsync(
       configured = false;
     }
 
-    let resolved: string | null = null;
+    let resolved = null;
     if (configured) {
       resolved = candidate ? await validateRegularReadableFileAsync(candidate, log) : null;
     } else {
@@ -817,7 +747,7 @@ export async function resolveHostGlobalGitignoreAsync(
   return lookupPromise;
 }
 
-export function isMountableHostGlobalGitignore(filePath: unknown): filePath is string {
+function isMountableHostGlobalGitignore(filePath) {
   return (
     typeof filePath === "string" &&
     filePath.trim().length > 0 &&
@@ -826,7 +756,7 @@ export function isMountableHostGlobalGitignore(filePath: unknown): filePath is s
   );
 }
 
-export function isMountableHostQodoDir(dirPath: unknown): dirPath is string {
+function isMountableHostQodoDir(dirPath) {
   return (
     typeof dirPath === "string" &&
     dirPath.trim().length > 0 &&
@@ -835,7 +765,7 @@ export function isMountableHostQodoDir(dirPath: unknown): dirPath is string {
   );
 }
 
-function isSafeRelativeContainerPath(relPath: unknown): relPath is string {
+function isSafeRelativeContainerPath(relPath) {
   return (
     typeof relPath === "string" &&
     relPath.length > 0 &&
@@ -846,16 +776,16 @@ function isSafeRelativeContainerPath(relPath: unknown): relPath is string {
   );
 }
 
-export function resolveHostQodoLauncher(hostQodoDir: unknown): { kind: "mjs" | "bin"; relPath: string } | null {
+function resolveHostQodoLauncher(hostQodoDir) {
   if (!isMountableHostQodoDir(hostQodoDir)) return null;
-  let realDir: string;
+  let realDir;
   try {
     realDir = fs.realpathSync(hostQodoDir);
   } catch {
     return null;
   }
   if (!isMountableHostQodoDir(realDir)) return null;
-  for (const [name, kind] of [["qodo.mjs", "mjs"], ["qodo", "bin"]] as const) {
+  for (const [name, kind] of [["qodo.mjs", "mjs"], ["qodo", "bin"]]) {
     const binPath = path.join(realDir, "bin", name);
     try {
       const realBin = fs.realpathSync(binPath);
@@ -873,16 +803,13 @@ export function resolveHostQodoLauncher(hostQodoDir: unknown): { kind: "mjs" | "
   return null;
 }
 
-export function resolveHostQodoDir(
-  homeDir: string = os.homedir(),
-  opts: { logger?: PodmanSpecLogger } = {},
-): string | null {
+function resolveHostQodoDir(homeDir = os.homedir(), opts = {}) {
   const log = opts?.logger;
   if (typeof homeDir !== "string" || !homeDir.trim()) return null;
   if (/[\r\n\x00-\x1f\x7f]/.test(homeDir)) return null;
   const candidate = path.join(homeDir, ".qodo");
   if (!path.isAbsolute(candidate)) return null;
-  let realDir: string;
+  let realDir;
   try {
     realDir = fs.realpathSync(candidate);
   } catch {
@@ -907,27 +834,18 @@ export function resolveHostQodoDir(
   return realDir;
 }
 
-export interface StagedQodoAuthFile {
-  name: (typeof HOST_QODO_ALLOWLIST_FILES)[number];
-  sourcePath: string;
-  mode: number;
-}
-
 /**
  * Collect strictly allowlisted host `~/.qodo` auth/config files for remote Podman mirroring
  * (`/opt/host-qodo:ro`). Never copies host binaries/libexec across machines and rejects
  * symlinks escaping `~/.qodo`.
  */
-export function collectHostQodoAuthFiles(
-  homeDir: string = os.homedir(),
-  opts: { logger?: PodmanSpecLogger; qodoDir?: string } = {},
-): StagedQodoAuthFile[] {
+function collectHostQodoAuthFiles(homeDir = os.homedir(), opts = {}) {
   const candidateDir =
     typeof opts.qodoDir === "string" && opts.qodoDir.trim()
       ? opts.qodoDir.trim()
       : (typeof homeDir === "string" && homeDir.trim() ? path.join(homeDir.trim(), ".qodo") : "");
   if (!candidateDir || /[\r\n\x00-\x1f\x7f]/.test(candidateDir)) return [];
-  let realDir: string;
+  let realDir;
   try {
     realDir = fs.realpathSync(candidateDir);
     const st = fs.statSync(realDir);
@@ -936,7 +854,7 @@ export function collectHostQodoAuthFiles(
     return [];
   }
 
-  const collected: StagedQodoAuthFile[] = [];
+  const collected = [];
   for (const name of HOST_QODO_ALLOWLIST_FILES) {
     const rawPath = path.join(realDir, name);
     try {
@@ -960,11 +878,7 @@ export function collectHostQodoAuthFiles(
   return collected;
 }
 
-export function stageHostGlobalGitignoreForPodman(
-  sandboxDir: string,
-  hostGlobalGitignorePath: string | null | undefined,
-  opts: { logger?: PodmanSpecLogger } = {},
-): string | null {
+function stageHostGlobalGitignoreForPodman(sandboxDir, hostGlobalGitignorePath, opts = {}) {
   if (!hostGlobalGitignorePath) return null;
   if (isMountableHostGlobalGitignore(hostGlobalGitignorePath)) {
     return hostGlobalGitignorePath;
@@ -990,7 +904,7 @@ export function stageHostGlobalGitignoreForPodman(
     fs.chmodSync(stagedPath, 0o600);
     log?.debug?.("host_global_gitignore_staged_copy", { source: validated, stagedPath });
     return stagedPath;
-  } catch (err: unknown) {
+  } catch (err) {
     log?.warn?.("host_global_gitignore_stage_failed", {
       source: validated,
       stagedPath,
@@ -1000,11 +914,8 @@ export function stageHostGlobalGitignoreForPodman(
   }
 }
 
-export function formatGitconfigSeed(
-  identity: Partial<HostGitIdentity> | null | undefined,
-  opts: { hostGlobalGitignorePath?: string | null } = {},
-): string {
-  const lines: string[] = [];
+function formatGitconfigSeed(identity, opts = {}) {
+  const lines = [];
   if (identity?.name || identity?.email) {
     lines.push("[user]");
     if (identity.name) lines.push(`\tname = ${identity.name}`);
@@ -1017,15 +928,7 @@ export function formatGitconfigSeed(
   return `${lines.join("\n")}\n`;
 }
 
-export function writeGitconfigSeed(
-  sandboxDir: string,
-  sourceCwd: string,
-  opts: {
-    identity?: HostGitIdentity;
-    hostGlobalGitignorePath?: string | null;
-    execFileSync?: typeof execFileSync;
-  } = {},
-): string {
+function writeGitconfigSeed(sandboxDir, sourceCwd, opts = {}) {
   const seedPath = path.join(sandboxDir, "gitconfig.seed");
   const identity = opts.identity ?? resolveHostGitIdentity(sourceCwd, opts.execFileSync ?? execFileSync);
   const content = formatGitconfigSeed(identity, {
@@ -1039,16 +942,7 @@ export function writeGitconfigSeed(
  * Shared Podman container `settings.json` object builder used by BOTH local `prepareSandboxAgentDir()`
  * and remote `rewriteRemotePodmanSettingsJson()`.
  */
-export function buildContainerSettingsJson(
-  hostSettings: Record<string, unknown>,
-  opts: {
-    defaultPackages?: Array<string | Record<string, unknown>>;
-    extraPackages?: Array<string | Record<string, unknown>>;
-    extensions?: string[];
-    skills?: string[];
-    prompts?: string[];
-  } = {},
-): Record<string, unknown> {
+function buildContainerSettingsJson(hostSettings, opts = {}) {
   const basePackages = opts.defaultPackages ?? [
     CONTAINER_PI_CONFIG_DIR,
     "/opt/node_modules/@myk-org/pi-vertex-claude",
@@ -1075,7 +969,7 @@ export function buildContainerSettingsJson(
   };
 }
 
-function classifyBundledContainerPackage(rawSource: string): string | null {
+function classifyBundledContainerPackage(rawSource) {
   const trimmed = rawSource.trim();
   if (!trimmed) return null;
   if (trimmed === CONTAINER_PI_CONFIG_DIR) return CONTAINER_PI_CONFIG_DIR;
@@ -1100,26 +994,26 @@ function classifyBundledContainerPackage(rawSource: string): string | null {
  * Maps `"npm:pi-orchestrator-config"` to `"/opt/pi-config"`, maps bundled container packages to
  * `/opt/node_modules/*`, drops host-only local filesystem paths, and sets `enableInstallTelemetry: false`.
  */
-export function rewriteRemotePodmanSettingsJson(rawText: string | null | undefined): string {
-  let hostSettings: Record<string, unknown> = {};
+function rewriteRemotePodmanSettingsJson(rawText) {
+  let hostSettings = {};
   if (typeof rawText === "string" && rawText.trim()) {
     try {
       const parsed = JSON.parse(rawText);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        hostSettings = parsed as Record<string, unknown>;
+        hostSettings = parsed;
       }
     } catch {
       hostSettings = {};
     }
   }
 
-  const defaultPackages: Array<string | Record<string, unknown>> = [
+  const defaultPackages = [
     CONTAINER_PI_CONFIG_DIR,
     "/opt/node_modules/@myk-org/pi-vertex-claude",
     "/opt/node_modules/pi-web-access",
   ];
-  const extraPackages: Array<string | Record<string, unknown>> = [];
-  const seenSources = new Set<string>(defaultPackages as string[]);
+  const extraPackages = [];
+  const seenSources = new Set(defaultPackages);
 
   if (Array.isArray(hostSettings.packages)) {
     for (const entry of hostSettings.packages) {
@@ -1127,16 +1021,14 @@ export function rewriteRemotePodmanSettingsJson(rawText: string | null | undefin
       const rawSource =
         typeof entry === "string"
           ? entry
-          : (isObj && typeof (entry as { source?: unknown }).source === "string"
-              ? String((entry as { source: string }).source)
-              : null);
+          : (isObj && typeof entry.source === "string" ? String(entry.source) : null);
       if (!rawSource) continue;
       const bundledTarget = classifyBundledContainerPackage(rawSource);
       if (bundledTarget) {
         if (isObj) {
           const idx = defaultPackages.indexOf(bundledTarget);
           if (idx >= 0) {
-            defaultPackages[idx] = { ...(entry as Record<string, unknown>), source: bundledTarget };
+            defaultPackages[idx] = { ...entry, source: bundledTarget };
           }
         }
         continue;
@@ -1147,14 +1039,14 @@ export function rewriteRemotePodmanSettingsJson(rawText: string | null | undefin
       }
       if (!seenSources.has(trimmed)) {
         seenSources.add(trimmed);
-        extraPackages.push(isObj ? { ...(entry as Record<string, unknown>), source: trimmed } : trimmed);
+        extraPackages.push(isObj ? { ...entry, source: trimmed } : trimmed);
       }
     }
   }
 
   const keptBuiltinExtensions = Array.isArray(hostSettings.extensions)
     ? hostSettings.extensions.filter(
-        (item): item is string =>
+        (item) =>
           typeof item === "string" &&
           (item.trim().startsWith("builtin:") || /^[!+-]builtin:/.test(item.trim())),
       )
@@ -1168,71 +1060,11 @@ export function rewriteRemotePodmanSettingsJson(rawText: string | null | undefin
   return `${JSON.stringify(seeded, null, 2)}\n`;
 }
 
-export interface PodmanRunArgsOptions {
-  containerName?: string;
-  imageTag: string;
-  cpus?: unknown;
-  memory?: unknown;
-  pidsLimit?: unknown;
-  uid?: number;
-  gid?: number;
-  selinuxEnforcing?: boolean;
-  /** When `true` (remote Podman), omit host-local `--userns=keep-id` and `--security-opt` so the remote host applies them dynamically. */
-  deferUsernsAndSelinux?: boolean;
-  /** Extra flags inserted before volume mounts (e.g., `--add-host=host.containers.internal:host-gateway`). */
-  extraPodmanFlags?: readonly string[];
-  piConfigDir?: string | null;
-  agentDir: string;
-  hostAuthJsonPath?: string | null;
-  hostModelsJsonPath?: string | null;
-  hostSkillsDir?: string | null;
-  hostAgentsSkillsDir?: string | null;
-  hostAgentsDir?: string | null;
-  hostPromptsDir?: string | null;
-  hostPackageMounts?: ReadonlyArray<{ hostPath: string; containerPath: string }>;
-  hostGlobalPiMounts?: ReadonlyArray<{ hostPath: string; containerPath: string }>;
-  entrypointPath?: string | null;
-  gitconfigSeedPath?: string | null;
-  hostGlobalGitignorePath?: string | null;
-  hostQodoDir?: string | null;
-  hostQodoLauncher?: { kind: "mjs" | "bin"; relPath: string } | null;
-  hostGlobalMemoryDir?: string | null;
-  hostGlobalDataDir?: string | null;
-  hostProjectMemoryDir?: string | null;
-  hostProjectDataDir?: string | null;
-  workspacePath: string;
-  /** Container mount target & workdir for `workspacePath` (defaults to `workspacePath`; remote peers use `"/workspace"`). */
-  containerWorkspacePath?: string;
-  comsDir?: string;
-  cname?: string;
-  project?: string;
-  purpose?: string | null;
-  session?: string | null;
-  continueSession?: boolean;
-  provider?: string | null;
-  model?: string | null;
-  parentSessionId?: string | null;
-  pidashHost?: string;
-  pidashPort?: number;
-  wsHubHost?: string;
-  wsHubPort?: number;
-  wsHubEnabled?: boolean;
-  wsHubTokenEnv?: boolean;
-  /** When set (remote Podman), pass `--env-file <envFile>` instead of inline `-e` flags (zero secrets in argv). */
-  envFile?: string | null;
-  env?: NodeJS.ProcessEnv | Record<string, string | undefined>;
-  passthroughEnvKeys?: readonly string[];
-}
-
 /**
  * Single authoritative `podman run` argv builder for BOTH local (`scripts/coms-peer-supervisor.mjs`)
  * and remote (`extensions/coms/coms-peers.ts`) Podman COMS peers.
- *
- * Local and remote containers share the exact same runtime flags, `/opt/*` mounts, and
- * `/opt/entrypoint.sh` invocation — differing only in host paths, hub endpoint/token transport
- * (`-e` vs `--env-file`), and execution target (local `child_process` vs remote `rex run`).
  */
-export function buildPodmanRunArgs(opts: PodmanRunArgsOptions): string[] {
+function buildPodmanRunArgs(opts) {
   const containerName = opts.containerName || buildPeerContainerName(opts.project, opts.cname);
   if (!isValidPeerContainerName(containerName)) {
     throw new Error(`Invalid Podman peer container name: "${containerName}"`);
@@ -1249,7 +1081,7 @@ export function buildPodmanRunArgs(opts: PodmanRunArgsOptions): string[] {
   const passthroughKeys = opts.passthroughEnvKeys ?? DEFAULT_PASSTHROUGH_ENV_KEYS;
   const containerWorkspace = opts.containerWorkspacePath || opts.workspacePath;
 
-  const args: string[] = [
+  const args = [
     "run",
     "-d",
     "--name", containerName,
@@ -1260,11 +1092,9 @@ export function buildPodmanRunArgs(opts: PodmanRunArgsOptions): string[] {
   ];
 
   if (!opts.deferUsernsAndSelinux) {
-    // Map calling host user to container `peer` (1000:1000) dynamically for any non-root UID/GID.
     if (uid !== 0 && gid !== 0) {
       args.push("--userns=keep-id:uid=1000,gid=1000");
     }
-    // Only disable SELinux confinement when SELinux is actually Enforcing; NEVER relabel host ~/.pi/ with :Z/:z.
     if (opts.selinuxEnforcing === true) {
       args.push("--security-opt", "label=disable");
     }
@@ -1307,7 +1137,7 @@ export function buildPodmanRunArgs(opts: PodmanRunArgsOptions): string[] {
     }
   }
   if (Array.isArray(opts.hostGlobalPiMounts)) {
-    const seenGlobalPiTargets = new Set<string>();
+    const seenGlobalPiTargets = new Set();
     for (const mount of opts.hostGlobalPiMounts) {
       if (!mount || typeof mount.hostPath !== "string" || typeof mount.containerPath !== "string") continue;
       if (
@@ -1338,12 +1168,12 @@ export function buildPodmanRunArgs(opts: PodmanRunArgsOptions): string[] {
     isMountableHostMemoryDir(opts.hostProjectDataDir) &&
     isMountableHostMemoryDir(opts.workspacePath) &&
     path.resolve(opts.hostProjectDataDir) !== path.resolve(workspaceDataTarget);
-  const hasValidPidashPort = Number.isInteger(opts.pidashPort) && (opts.pidashPort as number) > 0 && (opts.pidashPort as number) <= 65535;
+  const hasValidPidashPort = Number.isInteger(opts.pidashPort) && opts.pidashPort > 0 && opts.pidashPort <= 65535;
   const effectivePidashPort = hasValidPidashPort ? opts.pidashPort : undefined;
   const hasWsHub =
     Number.isInteger(opts.wsHubPort) &&
-    (opts.wsHubPort as number) > 0 &&
-    (opts.wsHubPort as number) <= 65535 &&
+    opts.wsHubPort > 0 &&
+    opts.wsHubPort <= 65535 &&
     opts.wsHubEnabled !== false;
   const wsHubHost =
     typeof opts.wsHubHost === "string" && opts.wsHubHost.trim() && !/[\s/\\@\x00-\x1f]/.test(opts.wsHubHost.trim())
@@ -1375,7 +1205,6 @@ export function buildPodmanRunArgs(opts: PodmanRunArgsOptions): string[] {
   if (hasHostProjectDataDir) {
     args.push("-v", `${opts.hostProjectDataDir}:${workspaceDataTarget}:rw`);
   }
-  // Retire legacy COMS UDS socket & project registry bind mounts when pi-ws-server or envFile is active (#1891).
   if (!hasWsHub && !opts.envFile && opts.comsDir && opts.project) {
     const projectComsDir = path.join(opts.comsDir, "projects", opts.project);
     const socketsComsDir = path.join(opts.comsDir, "sockets");
@@ -1391,7 +1220,7 @@ export function buildPodmanRunArgs(opts: PodmanRunArgsOptions): string[] {
     return args;
   }
 
-  const envFlags: string[] = [
+  const envFlags = [
     "-e", "PI_COMS_SUPERVISED_PEER=1",
     "-e", `PI_CODING_AGENT_DIR=${CONTAINER_AGENT_DIR}`,
     ...(opts.comsDir ? ["-e", `PI_COMS_DIR=${opts.comsDir}`] : []),
@@ -1407,7 +1236,6 @@ export function buildPodmanRunArgs(opts: PodmanRunArgsOptions): string[] {
       "-e", `PI_WS_URL=ws://${wsHubHost}:${opts.wsHubPort}/ws/peer`,
     );
     if (opts.wsHubTokenEnv === true || (env && typeof env.PI_WS_TOKEN === "string" && env.PI_WS_TOKEN.length > 0)) {
-      // Pass by env key name only — never expose the minted bearer token in `podman run` argv.
       envFlags.push("-e", "PI_WS_TOKEN");
     }
   }
@@ -1460,13 +1288,11 @@ export function buildPodmanRunArgs(opts: PodmanRunArgsOptions): string[] {
   if (hasExplicitParentSessionId) {
     envFlags.push("-e", `PI_COMS_PARENT_SESSION_ID=${explicitParentSessionId}`);
   }
-  // Collect every explicitly assigned `-e NAME=VALUE` key so passthrough env keys
-  // can never overwrite container-control settings (Podman evaluates `-e` left-to-right) (#1770).
-  const explicitEnvKeys = new Set<string>();
+  const explicitEnvKeys = new Set();
   for (let i = 0; i < envFlags.length; i++) {
     if (envFlags[i] === "-e" && typeof envFlags[i + 1] === "string") {
-      const eqIdx = envFlags[i + 1]!.indexOf("=");
-      if (eqIdx > 0) explicitEnvKeys.add(envFlags[i + 1]!.slice(0, eqIdx));
+      const eqIdx = envFlags[i + 1].indexOf("=");
+      if (eqIdx > 0) explicitEnvKeys.add(envFlags[i + 1].slice(0, eqIdx));
       i++;
     }
   }
@@ -1485,3 +1311,61 @@ export function buildPodmanRunArgs(opts: PodmanRunArgsOptions): string[] {
   args.push(...envFlags, opts.imageTag, CONTAINER_ENTRYPOINT_PATH);
   return args;
 }
+
+module.exports = {
+  DEFAULT_PODMAN_CPUS,
+  MIN_PODMAN_CPUS,
+  MAX_PODMAN_CPUS,
+  DEFAULT_PODMAN_MEMORY,
+  DEFAULT_PIDS_LIMIT,
+  MIN_PODMAN_PIDS_LIMIT,
+  MAX_PODMAN_PIDS_LIMIT,
+  DEFAULT_PIDASH_PORT,
+  DEFAULT_PIDASH_HOST,
+  DEFAULT_PI_WS_PORT,
+  DEFAULT_PI_WS_HOST,
+  CONTAINER_PI_CONFIG_DIR,
+  CONTAINER_ENTRYPOINT_PATH,
+  CONTAINER_AGENT_DIR,
+  CONTAINER_GLOBAL_GITIGNORE_PATH,
+  CONTAINER_HOST_QODO_DIR,
+  HOST_PACKAGES_CONTAINER_ROOT,
+  BUNDLED_CONTAINER_PACKAGES,
+  HOST_QODO_ALLOWLIST_FILES,
+  GLOBAL_PI_EXCLUDED_FILES,
+  EXCLUDED_DYNAMIC_FILE_RE,
+  GLOBAL_PI_STATIC_FILE_MOUNTS,
+  GLOBAL_PI_STATIC_DIR_MOUNTS,
+  VALID_PEER_CONTAINER_RE,
+  DEFAULT_PASSTHROUGH_ENV_KEYS,
+  PROVIDER_ENV_PASSTHROUGH_MAP,
+  SAFE_GIT_INSPECT_FLAGS,
+  isExcludedGlobalPiFileName,
+  isMountableHostMemoryDir,
+  isAllowedGlobalPiContainerMountPath,
+  isValidPeerContainerName,
+  sanitizeContainerToken,
+  buildPeerContainerName,
+  isValidPeerModelToken,
+  validatePodmanMemory,
+  normalizePodmanResources,
+  parseSupervisorPodmanFlags,
+  resolveProviderPassthroughEnvKeys,
+  collectPodmanPassthroughEnvEntries,
+  resolveHostGitIdentity,
+  resetHostGlobalGitignoreCache,
+  setHostGlobalGitignoreOverride,
+  resolveHostGlobalGitignore,
+  resolveHostGlobalGitignoreAsync,
+  isMountableHostGlobalGitignore,
+  isMountableHostQodoDir,
+  resolveHostQodoLauncher,
+  resolveHostQodoDir,
+  collectHostQodoAuthFiles,
+  stageHostGlobalGitignoreForPodman,
+  formatGitconfigSeed,
+  writeGitconfigSeed,
+  buildContainerSettingsJson,
+  rewriteRemotePodmanSettingsJson,
+  buildPodmanRunArgs,
+};

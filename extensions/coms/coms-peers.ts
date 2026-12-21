@@ -2210,20 +2210,24 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
     `rm -f -- "$ENV_FILE"`,
   ];
 
+  const qodoCleanupCmd = opts.hostQodoDir
+    ? `; rm -rf -- ${shellQuotePosix(opts.hostQodoDir)} >/dev/null 2>&1 || true`
+    : "";
+
   return [
     ...baseLines,
-    // Arm hub-lease orphan watchdog + signal cleanup so Rex block teardown or hub disconnect always removes the container.
+    // Arm hub-lease orphan watchdog + signal cleanup so Rex block teardown or hub disconnect always removes the container and staged Qodo credentials.
     `WATCH_URL=${shellQuotePosix(opts.probeUrl)}`,
     `LEASE_SEC=$(( (${safeLeaseMs} + 999) / 1000 ))`,
     `/bin/sh -c ${shellQuotePosix(podmanWatchdogBody)} _ ${quotedContainer} "$WATCH_URL" "$LEASE_SEC" </dev/null >/dev/null 2>&1 &`,
     `WATCH_PID=$!`,
     `podman logs -f "$CID" &`,
     `LOG_PID=$!`,
-    `cleanup_rex_podman() { kill "$WATCH_PID" "$LOG_PID" 2>/dev/null || true; podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true; }`,
+    `cleanup_rex_podman() { kill "$WATCH_PID" "$LOG_PID" 2>/dev/null || true; podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true${qodoCleanupCmd}; }`,
     `trap 'cleanup_rex_podman; exit 130' INT TERM HUP`,
     `RC=$(podman wait "$CID" 2>/dev/null || echo 1)`,
     `case "$RC" in ''|*[!0-9]*) RC=0 ;; esac`,
-    `kill "$WATCH_PID" "$LOG_PID" 2>/dev/null || true`,
+    `kill "$WATCH_PID" "$LOG_PID" 2>/dev/null || true${qodoCleanupCmd}`,
     `exit "$RC"`,
   ].join("\n");
 }
@@ -2815,6 +2819,7 @@ async function spawnRemotePeerViaRex(
   let launchedContainerName: string | null = null;
   let absRemoteEnvFile = "";
   let envFileWritten = false;
+  let stagedHostQodoDir: string | null = null;
 
   try {
     const safeSlug = `${cname}@${project}`.replace(/[^A-Za-z0-9._@-]/g, "_");
@@ -2873,7 +2878,7 @@ async function spawnRemotePeerViaRex(
       const runtimeSyncFiles: Array<{ src: string; relPath: string; mode: number }> = [
         { src: path.resolve(here, "..", "..", "scripts", "coms-peer-supervisor.mjs"), relPath: "_runtime/scripts/coms-peer-supervisor.mjs", mode: 0o700 },
         { src: path.resolve(here, "..", "..", "scripts", "podman-peer-image.mjs"), relPath: "_runtime/scripts/podman-peer-image.mjs", mode: 0o644 },
-        { src: path.resolve(here, "..", "shared", "podman-peer-spec.ts"), relPath: "_runtime/extensions/shared/podman-peer-spec.ts", mode: 0o644 },
+        { src: path.resolve(here, "..", "shared", "podman-peer-spec.cjs"), relPath: "_runtime/extensions/shared/podman-peer-spec.cjs", mode: 0o644 },
         { src: path.resolve(here, "..", "shared", "logger-core.mjs"), relPath: "_runtime/extensions/shared/logger-core.mjs", mode: 0o644 },
         { src: path.resolve(here, "..", "shared", "install-logger.mjs"), relPath: "_runtime/extensions/shared/install-logger.mjs", mode: 0o644 },
         { src: path.resolve(here, "..", "shared", "pi-agent-dir-parser.mjs"), relPath: "_runtime/extensions/shared/pi-agent-dir-parser.mjs", mode: 0o644 },
@@ -2905,6 +2910,7 @@ async function spawnRemotePeerViaRex(
         { gitIdentity, globalGitignoreSourcePath, qodoFiles },
         rexDeps,
       );
+      stagedHostQodoDir = parityArtifacts.hostQodoDir;
     }
 
     // 3. Provision 0o600 peer.env via `rex cp` (NEVER via `rex --env` or CLI argv!)
@@ -2951,16 +2957,23 @@ async function spawnRemotePeerViaRex(
       envEntries.push(["PI_PODMAN_PEER", "1"]);
     }
     // Forward DEFAULT_PASSTHROUGH_ENV_KEYS (+ provider-specific keys) via the shared collector
-    // strictly into 0o600 peer.env (never overwriting control-plane vars, never forwarding
-    // GITHUB_TOKEN/GH_TOKEN for non-GitHub origins).
+    // strictly into 0o600 peer.env. Never inherit the spawning session's own per-launch COMS
+    // secrets/identity (`PI_COMS_SHUTDOWN_TOKEN`, `PI_COMS_PARENT_SESSION_ID`, `PI_COMS_INSTANCE_ID`),
+    // and never forward `GITHUB_TOKEN`/`GH_TOKEN` for non-GitHub origins.
     const explicitEnvKeys = new Set(envEntries.map(([k]) => k));
+    const excludedPassthroughKeys = new Set<string>([
+      "PI_COMS_SHUTDOWN_TOKEN",
+      "PI_COMS_PARENT_SESSION_ID",
+      "PI_COMS_INSTANCE_ID",
+      ...(githubOrigin.ok ? [] : ["GITHUB_TOKEN", "GH_TOKEN"]),
+    ]);
     const passthroughEntries = collectPodmanPassthroughEnvEntries({
       env: hostEnv,
       provider: rawProvider || null,
       model: rawModel || null,
       hostModelsJsonPath: path.join(args.agentDir, "models.json"),
       explicitEnvKeys,
-      excludeKeys: githubOrigin.ok ? undefined : new Set(["GITHUB_TOKEN", "GH_TOKEN"]),
+      excludeKeys: excludedPassthroughKeys,
       rejectControlChars: true,
       onSkippedValue: (key) => {
         remotePeerLog.warn("remote_peer_env_value_skipped", { key, reason: "control_chars" });
@@ -3188,6 +3201,14 @@ async function spawnRemotePeerViaRex(
         rexDeps,
       ).catch(() => {});
     }
+    if (stagedHostQodoDir) {
+      await rexExecScript(
+        machine,
+        `rm -rf -- ${shellQuotePosix(stagedHostQodoDir)} >/dev/null 2>&1 || true`,
+        { label: "cleanup-host-qodo", captureOutput: false },
+        rexDeps,
+      ).catch(() => {});
+    }
     forwardHandle?.close();
     const detail = err instanceof Error ? err.message : String(err);
     remotePeerLog.error("remote_peer_spawn_rex_failed", {
@@ -3342,9 +3363,10 @@ export async function killRemoteSupervisedPeer(
       }
     }
     if (validContainer) {
+      const safeSlug = `${entry.name}@${entry.project}`.replace(/[^A-Za-z0-9._@-]/g, "_");
       const rmRes = await rexExecScript(
         machine,
-        `podman rm -f -- ${shellQuotePosix(validContainer)}`,
+        `podman rm -f -- ${shellQuotePosix(validContainer)}; _rc=$?; rm -rf -- "$HOME/.pi/remote-peers/${safeSlug}/host-qodo" >/dev/null 2>&1 || true; exit $_rc`,
         { label: `kill-${entry.name}`, captureOutput: false },
         rexDeps,
       );

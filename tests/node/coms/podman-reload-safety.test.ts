@@ -98,13 +98,32 @@ describe("Podman TS/MJS parity & plain-Node compatibility (#1568)", () => {
     assert.deepEqual([...tsHelpers.BUNDLED_CONTAINER_PACKAGES].sort(), [...mjsHelpers.BUNDLED_CONTAINER_PACKAGES].sort());
     assert.deepEqual(tsHelpers.DEFAULT_PASSTHROUGH_ENV_KEYS, mjsHelpers.DEFAULT_PASSTHROUGH_ENV_KEYS);
     assert.deepEqual(tsHelpers.PROVIDER_ENV_PASSTHROUGH_MAP, mjsHelpers.PROVIDER_ENV_PASSTHROUGH_MAP);
-    // Single-source-of-truth identity check (#1958): both local (podman-peer-image.mjs) and remote
-    // (podman-peer-helpers.ts / coms-peers.ts) share the exact same buildPodmanRunArgs & spec module.
-    assert.equal(tsHelpers.buildPodmanRunArgs, mjsHelpers.buildPodmanRunArgs);
-    assert.equal(tsHelpers.DEFAULT_PASSTHROUGH_ENV_KEYS, mjsHelpers.DEFAULT_PASSTHROUGH_ENV_KEYS);
-    assert.equal(tsHelpers.formatGitconfigSeed, mjsHelpers.formatGitconfigSeed);
-    assert.equal(tsHelpers.buildContainerSettingsJson, mjsHelpers.buildContainerSettingsJson);
-    assert.equal(tsHelpers.collectPodmanPassthroughEnvEntries, mjsHelpers.collectPodmanPassthroughEnvEntries);
+    // Single-source-of-truth behavioral parity (#1958): both local (podman-peer-image.mjs) and remote
+    // (podman-peer-helpers.ts / coms-peers.ts) load extensions/shared/podman-peer-spec.cjs.
+    const sampleRunOpts = {
+      containerName: "pi-peer-demo-worker-12345678",
+      imageTag: "localhost/pi-peer:abcdef123456",
+      cpus: 2,
+      memory: "2g",
+      pidsLimit: 256,
+      piConfigDir: "/opt/src-pi-config",
+      entrypointPath: "/opt/src-pi-config/scripts/podman-peer-entrypoint.sh",
+      gitconfigSeedPath: "/tmp/gitconfig.seed",
+      workspacePath: "/tmp/ws",
+      containerWorkspacePath: "/workspace",
+      agentDir: "/tmp/agent",
+      envFile: "/tmp/peer.env",
+      deferUsernsAndSelinux: true,
+    };
+    assert.deepEqual(tsHelpers.buildPodmanRunArgs(sampleRunOpts), mjsHelpers.buildPodmanRunArgs(sampleRunOpts));
+    assert.deepEqual(
+      tsHelpers.buildContainerSettingsJson({ defaultProvider: "google", defaultModel: "gemini-4-neon" }),
+      mjsHelpers.buildContainerSettingsJson({ defaultProvider: "google", defaultModel: "gemini-4-neon" }),
+    );
+    assert.deepEqual(
+      tsHelpers.collectPodmanPassthroughEnvEntries({ env: { GEMINI_API_KEY: "test" } }), // pragma: allowlist secret
+      mjsHelpers.collectPodmanPassthroughEnvEntries({ env: { GEMINI_API_KEY: "test" } }), // pragma: allowlist secret
+    );
     for (const tok of ["google", "gemini-4-neon", "-bad", "has space", "", null]) {
       assert.equal(tsHelpers.isValidPeerModelToken(tok), mjsHelpers.isValidPeerModelToken(tok));
     }
@@ -224,6 +243,44 @@ describe("Podman TS/MJS parity & plain-Node compatibility (#1568)", () => {
       if (prevPkgDir === undefined) delete process.env.PI_PACKAGE_DIR;
       else process.env.PI_PACKAGE_DIR = prevPkgDir;
       fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it("loads podman-peer-image.mjs and coms-peer-supervisor.mjs under plain Node inside node_modules (#1958)", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-1958-nm-install-"));
+    try {
+      const pkgDir = path.join(tmpRoot, "node_modules", "pi-orchestrator-config");
+      fs.mkdirSync(path.join(pkgDir, "scripts"), { recursive: true });
+      fs.mkdirSync(path.join(pkgDir, "extensions", "shared"), { recursive: true });
+      fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "pi-orchestrator-config", type: "module" }));
+      for (const rel of [
+        "scripts/podman-peer-image.mjs",
+        "scripts/coms-peer-supervisor.mjs",
+        "extensions/shared/podman-peer-spec.cjs",
+        "extensions/shared/logger-core.mjs",
+        "extensions/shared/install-logger.mjs",
+        "extensions/shared/pi-agent-dir-parser.mjs",
+      ]) {
+        fs.copyFileSync(path.join(REPO_ROOT, rel), path.join(pkgDir, rel));
+      }
+
+      const installedImageUrl = `file://${path.join(pkgDir, "scripts", "podman-peer-image.mjs")}`;
+      const out = execFileSync(
+        process.execPath,
+        ["--input-type=module", "-e", `import * as m from ${JSON.stringify(installedImageUrl)}; console.log(JSON.stringify(m.validatePodmanMemory('4G')));`],
+        { encoding: "utf8", timeout: 10_000 },
+      ).trim();
+      assert.deepEqual(JSON.parse(out), { ok: true, value: "4g" });
+
+      let exitCode: number | null = null;
+      try {
+        execFileSync(process.execPath, [path.join(pkgDir, "scripts", "coms-peer-supervisor.mjs")], { stdio: "pipe", timeout: 10_000 });
+      } catch (err: any) {
+        exitCode = err?.status ?? null;
+      }
+      assert.equal(exitCode, 2);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 

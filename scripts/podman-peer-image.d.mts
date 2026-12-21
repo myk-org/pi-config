@@ -107,53 +107,7 @@ export interface TargetPeerImage {
   installSourcesPath: string;
 }
 
-export interface PodmanRunArgsOptions {
-  containerName?: string;
-  imageTag: string;
-  uid?: number;
-  gid?: number;
-  selinuxEnforcing?: boolean;
-  cpus?: number;
-  memory?: string;
-  pidsLimit?: number;
-  piConfigDir: string;
-  agentDir: string;
-  hostAuthJsonPath?: string | null;
-  hostModelsJsonPath?: string | null;
-  hostSkillsDir?: string | null;
-  hostAgentsSkillsDir?: string | null;
-  hostAgentsDir?: string | null;
-  hostPromptsDir?: string | null;
-  hostPackageMounts?: Array<{ hostPath: string; containerPath: string }>;
-  hostGlobalPiMounts?: Array<{ hostPath: string; containerPath: string }>;
-  hostGlobalMemoryDir?: string | null;
-  hostGlobalDataDir?: string | null;
-  hostProjectMemoryDir?: string | null;
-  hostProjectDataDir?: string | null;
-  entrypointPath: string;
-  gitconfigSeedPath: string;
-  hostGlobalGitignorePath?: string | null;
-  hostQodoDir?: string | null;
-  hostQodoLauncher?: HostQodoLauncher | null;
-  workspacePath: string;
-  comsDir: string;
-  cname: string;
-  project: string;
-  purpose?: string;
-  session?: string;
-  continueSession?: boolean;
-  provider?: string;
-  model?: string;
-  parentSessionId?: string;
-  pidashHost?: string;
-  pidashPort?: number;
-  wsHubPort?: number;
-  wsHubHost?: string;
-  wsHubEnabled?: boolean;
-  wsHubTokenEnv?: boolean;
-  passthroughEnvKeys?: string[];
-  env?: Record<string, string | undefined>;
-}
+export type { PodmanRunArgsOptions } from "../extensions/shared/podman-peer-spec.cjs";
 
 export interface BuildStatusSnapshot {
   state: "idle" | "building" | "ready" | "error";

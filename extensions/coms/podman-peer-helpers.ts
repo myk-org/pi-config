@@ -20,13 +20,23 @@
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { getPiLogsDir } from "../shared/file-logger.js";
 import { createLogger, type Logger } from "../shared/logger.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
-import {
+import type * as PodmanPeerSpecModule from "../shared/podman-peer-spec.cjs";
+import type { HostGitIdentity, PodmanRunArgsOptions, StagedQodoAuthFile } from "../shared/podman-peer-spec.cjs";
+
+// Evict CJS require cache on every evaluation so Pi's jiti `/reload` always picks up fresh edits
+// to `podman-peer-spec.cjs`, while plain Node under `node_modules/` loads it natively without
+// hitting `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING` (#1568, #1958).
+const _specRequire = createRequire(import.meta.url);
+const _specPath = _specRequire.resolve("../shared/podman-peer-spec.cjs");
+delete _specRequire.cache[_specPath];
+const {
   BUNDLED_CONTAINER_PACKAGES,
   CONTAINER_AGENT_DIR,
   CONTAINER_ENTRYPOINT_PATH,
@@ -60,10 +70,7 @@ import {
   rewriteRemotePodmanSettingsJson,
   sanitizeContainerToken,
   validatePodmanMemory,
-  type HostGitIdentity,
-  type PodmanRunArgsOptions,
-  type StagedQodoAuthFile,
-} from "../shared/podman-peer-spec.js";
+} = _specRequire(_specPath) as typeof PodmanPeerSpecModule;
 import {
   DEFAULT_BASE_IMAGE,
   IMAGE_REPO,

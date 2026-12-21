@@ -867,8 +867,9 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
       "npm:custom-remote-pkg",
     ]);
     assert.deepEqual(rewritten.extensions, ["builtin:mcp"]);
+  });
 
-    // Missing/null host settings still yields container defaults with /opt/pi-config
+  it("rewriteRemotePodmanSettingsJson seeds container defaults when host settings.json is absent", () => {
     const emptyRewritten = JSON.parse(rewriteRemotePodmanSettingsJson(null));
     assert.deepEqual(emptyRewritten.packages, [
       "/opt/pi-config",
@@ -878,17 +879,14 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
     assert.equal(emptyRewritten.enableInstallTelemetry, false);
   });
 
-  it("collectHostQodoAuthFiles copies only allowlisted regular files, sets 0o600 on auth.key, and rejects escaping symlinks", () => {
-    const fakeHome = makeTempDir("pi-1958-qodo-home-");
+  it("collectHostQodoAuthFiles collects only allowlisted regular files with 0o600 on auth.key", () => {
+    const fakeHome = makeTempDir("pi-1958-qodo-allowlist-");
     const qodoDir = path.join(fakeHome, ".qodo");
-    const outsideFile = path.join(fakeHome, "secret-outside.txt");
     fs.mkdirSync(path.join(qodoDir, "bin"), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(outsideFile, "do-not-leak\n", { mode: 0o600 });
     fs.writeFileSync(path.join(qodoDir, "auth.key"), "qodo_test_key_value\n", { mode: 0o600 });
     fs.writeFileSync(path.join(qodoDir, "config.json"), '{"region":"us"}\n', { mode: 0o644 });
     fs.writeFileSync(path.join(qodoDir, "random-unlisted.dat"), "skip-me\n");
     fs.writeFileSync(path.join(qodoDir, "bin", "qodo"), "#!/bin/sh\n", { mode: 0o755 });
-    fs.symlinkSync(outsideFile, path.join(qodoDir, "device.id"));
 
     const files = collectHostQodoAuthFiles(fakeHome);
     assert.deepEqual(
@@ -898,6 +896,17 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
         { name: "config.json", mode: 0o644 },
       ],
     );
+  });
+
+  it("collectHostQodoAuthFiles skips symlinks escaping ~/.qodo", () => {
+    const fakeHome = makeTempDir("pi-1958-qodo-symlink-");
+    const qodoDir = path.join(fakeHome, ".qodo");
+    const outsideFile = path.join(fakeHome, "secret-outside.txt");
+    fs.mkdirSync(qodoDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(outsideFile, "do-not-leak\n", { mode: 0o600 });
+    fs.symlinkSync(outsideFile, path.join(qodoDir, "device.id"));
+
+    assert.deepEqual(collectHostQodoAuthFiles(fakeHome), []);
   });
 
   it("wires all 5 parity areas end-to-end via pure Rex with zero secrets in argv/--env", async () => {
@@ -1116,7 +1125,7 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
     assert.equal(launchScript.includes("mkfifo"), false, "must not use bespoke FIFO shell wrapper");
   });
 
-  it("rejects half-specified provider/model and omits GH_TOKEN for non-GitHub origins", async () => {
+  it("rejects half-specified provider without model before any remote Rex call", async () => {
     const machine = makeMachine({ backend: "podman" });
     const rexCalls: CapturedRexCall[] = [];
 
@@ -1129,8 +1138,12 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
     assert.equal(halfRes.ok, false);
     assert.match(halfRes.message, /provider and model together/i);
     assert.equal(rexCalls.length, 0);
+  });
 
-    // Non-GitHub origin must never receive GITHUB_TOKEN or GH_TOKEN even when set in hostEnv
+  it("omits GITHUB_TOKEN and GH_TOKEN for non-GitHub origins while forwarding provider keys", async () => {
+    const machine = makeMachine({ backend: "podman" });
+    const rexCalls: CapturedRexCall[] = [];
+
     const nonGhRes = await spawnRemoteSupervisedPeer(
       makeSpawnArgs(machine, "/home/worker", "https://gitlab.example/org/repo.git", rexCalls, {
         remoteMachinesEnabled: true,
@@ -1148,6 +1161,54 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
     assert.ok(envWrite);
     assert.doesNotMatch(envWrite.stdinData, /GITHUB_TOKEN|GH_TOKEN|ghp_must_not_leak/);
     assert.match(envWrite.stdinData, /^GEMINI_API_KEY=gem_allowed_key$/m);
+  });
+
+  it("never inherits spawning peer's PI_COMS_SHUTDOWN_TOKEN or PI_COMS_PARENT_SESSION_ID from hostEnv", async () => {
+    const machine = makeMachine({ backend: "podman" });
+    const rexCalls: CapturedRexCall[] = [];
+
+    const res = await spawnRemoteSupervisedPeer(
+      makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", rexCalls, {
+        remoteMachinesEnabled: true,
+        deps: {
+          hostEnv: {
+            PI_COMS_SHUTDOWN_TOKEN: "host_peer_shutdown_secret", // pragma: allowlist secret
+            PI_COMS_PARENT_SESSION_ID: "host_peer_parent_session",
+            PI_COMS_INSTANCE_ID: "host_peer_instance_id",
+            GEMINI_API_KEY: "gem_allowed_key", // pragma: allowlist secret
+          },
+        },
+      }),
+    );
+    assert.equal(res.ok, true);
+    const envWrite = rexCalls.find((c) => c.remoteCmd.includes("peer.env"));
+    assert.ok(envWrite);
+    assert.doesNotMatch(envWrite.stdinData, /PI_COMS_SHUTDOWN_TOKEN|host_peer_shutdown_secret/);
+    assert.doesNotMatch(envWrite.stdinData, /PI_COMS_PARENT_SESSION_ID|host_peer_parent_session/);
+    assert.doesNotMatch(envWrite.stdinData, /host_peer_instance_id/);
+    assert.match(envWrite.stdinData, /^GEMINI_API_KEY=gem_allowed_key$/m);
+  });
+
+  it("removes staged host-qodo credentials when remote peer spawn fails post-staging", async () => {
+    const machine = makeMachine({ backend: "podman" });
+    const hostRoot = makeTempDir("pi-1958-qodo-cleanup-");
+    const qodoDir = path.join(hostRoot, ".qodo");
+    fs.mkdirSync(qodoDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(qodoDir, "auth.key"), "qodo_cleanup_secret\n", { mode: 0o600 });
+    const rexCalls: CapturedRexCall[] = [];
+
+    const res = await spawnRemoteSupervisedPeer(
+      makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", rexCalls, {
+        remoteMachinesEnabled: true,
+        deps: {
+          collectHostQodoFiles: () => collectHostQodoAuthFiles(hostRoot),
+          upsertSupervision: async () => false,
+        },
+      }),
+    );
+    assert.equal(res.ok, false);
+    const qodoCleanup = rexCalls.find((c) => c.stdinData.includes("rm -rf -- '/home/worker/.pi/remote-peers/worker1@demo/host-qodo'"));
+    assert.ok(qodoCleanup, "failed spawn must remove staged remote host-qodo directory");
   });
 
   it("scripts/podman-peer-entrypoint.sh keeps detached pi stdin pipe open when container stdin is /dev/null", async () => {
