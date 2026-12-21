@@ -47,9 +47,10 @@
    WS/UDS servers (mechanically enforced by `npm run check:arch`), and zero direct cross-session local-disk IPC. Peer lifecycle
    operations (spawn, local/remote placement & spillover, capacity enforcement, teardown) MUST be 100% pure code — never LLM
    instructions or calls.
-6. **Rex-Native Remote Execution (MANDATORY):** remote Rex integrations MUST use native Rex server APIs (`session.new_block`
-   detached blocks in a single 0-window `pi-peers` session, `hosts.put`/`hosts.remove`, `block.method`, and `idempotency_key`)
-   — never open visible tabs/windows in user Rex sessions or reinvent Rex primitives.
+6. **Rex-Native Only (MANDATORY):** all Rex operations MUST use ONLY Rex's built-in capabilities (`session.create`,
+   `session.new_block`, `hosts.put`/`hosts.remove`/`hosts.list`, `block.method`, `rex wait`, `events`, `idempotency_key`,
+   `float_block`/`detach_block`) — always check `rex api list`/`api describe` first and never open visible tabs in user Rex
+   sessions or reinvent/work around what Rex provides natively.
 7. **Installer & Podman Container Tool Parity (MANDATORY):** whenever a PR adds, changes, or removes any external CLI tool or
    binary used by `pi-config`, it MUST update BOTH `scripts/install.py` (optional selectable step in interactive mode, included in
    `--all` — or removed cleanly when dropped) AND `Containerfile.peer` (built once into the cached Podman peer image via

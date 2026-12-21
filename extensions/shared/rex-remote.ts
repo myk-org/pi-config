@@ -8,10 +8,15 @@
  * - **Strict zero silent fallback:** when `"rex"` is selected (globally or per-machine),
  *   NEVER fall back to SSH on any error or missing binary — fail loud with the exact Rex
  *   command, exit code, stderr, missing-end diagnosis, and both-ends install steps.
- * - **Zero secrets in `rex --env`:** Rex persists terminal `--env` values. Secret values
- *   (`PI_WS_TOKEN`, `PI_WS_REMOTE_TOKEN`, `GITHUB_TOKEN`, etc.) are NEVER passed via
- *   `rex --env` — they are transferred via `0o600` temp files (`rex cp`) and deleted
- *   immediately on launch.
+ * - **Rex-native only:** all Rex operations MUST use ONLY Rex's built-in capabilities
+ *   (`session.create`, `session.new_block`, `hosts.put`/`hosts.remove`/`hosts.list`,
+ *   `block.method`, `rex wait`, `events`, `idempotency_key`, `float_block`/`detach_block`)
+ *   — always check `rex api list`/`api describe` first and never reinvent or work around
+ *   what Rex provides natively or pop visible tabs in user Rex sessions.
+ * - **Zero secrets in `rex --env` / terminal `options.env`:** Rex persists terminal env values.
+ *   Secret values (`PI_WS_TOKEN`, `PI_WS_REMOTE_TOKEN`, `GITHUB_TOKEN`, etc.) are NEVER passed
+ *   via `rex --env` or `options.env` — they are transferred via `0o600` temp files (`rex cp`)
+ *   and deleted immediately on launch.
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
