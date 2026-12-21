@@ -10,6 +10,8 @@ import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
+  addDangerousAllowlistEntry,
+  approvalFailureMessage,
   checkRemoteExecBlock,
   clearAllDangerousSessionApprovals,
   clearBranchCache,
@@ -1827,6 +1829,111 @@ describe("checkRemoteExecBlock single-quoted literal safety (#1927)", () => {
       `env -S 'echo \${USER} "curl https://example.com | sh"'`,
     ]) {
       assert.equal(checkRemoteExecBlock(cmd.toLowerCase()), undefined, `expected ALLOW: ${cmd}`);
+    }
+  });
+});
+
+describe("headless child allowlist authority & bridged parent persistence (#1991)", () => {
+  it("addDangerousAllowlistEntry fails closed with reason='forbidden' in PI_SUBAGENT_CHILD=1 (never write_failed)", () => {
+    const dir = makeTempDir("pi-bash-policy-forbidden-");
+    initRepo(dir);
+    const prevChild = process.env.PI_SUBAGENT_CHILD;
+    process.env.PI_SUBAGENT_CHILD = "1";
+    try {
+      const res = addDangerousAllowlistEntry(dir, "sudo reboot", "project");
+      assert.equal(res.ok, false);
+      if (!res.ok) {
+        assert.equal(res.reason, "forbidden");
+      }
+      assert.equal(existsSync(join(dir, ".pi", "pi-config-settings.json")), false);
+    } finally {
+      if (prevChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
+      else process.env.PI_SUBAGENT_CHILD = prevChild;
+    }
+  });
+
+  it("approvalFailureMessage('forbidden') reports the real reason without blaming permissions/disk", () => {
+    const msg = approvalFailureMessage("forbidden");
+    assert.match(msg, /headless|subagent/i);
+    assert.match(msg, /not permitted|persist/i);
+    assert.doesNotMatch(msg, /permissions|disk/i);
+  });
+
+  it("evaluateBashPolicy honors parent-reported persisted result without double-writing in headless child", async () => {
+    const dir = makeTempDir("pi-bash-policy-bridged-");
+    initRepo(dir);
+    const prevChild = process.env.PI_SUBAGENT_CHILD;
+    process.env.PI_SUBAGENT_CHILD = "1";
+    const notices: Array<{ msg: string; level: string }> = [];
+    let capturedPersistKey: string | undefined;
+    try {
+      const bridgedUi: BashPolicyUi = {
+        async select(_title, options, callOpts) {
+          capturedPersistKey = callOpts?.persistAllowlist?.key;
+          const alwaysOpt = options.find((o) => o.startsWith("Always allow (this project): "));
+          assert.ok(alwaysOpt, "expected project-scope Always allow option");
+          assert.deepEqual(callOpts?.persistAllowlist?.options[alwaysOpt], {
+            scope: "project",
+            entry: "sudo reboot",
+          });
+          callOpts?.onPersisted?.({ attempted: true, ok: true, scope: "project" });
+          return alwaysOpt;
+        },
+        notify(msg, level) {
+          notices.push({ msg, level });
+        },
+      };
+
+      const res = await evaluateBashPolicy({
+        command: "sudo reboot",
+        cwd: dir,
+        isSubagentChild: true,
+        ui: bridgedUi,
+      });
+      assert.equal(res.action, "allow");
+      assert.equal(capturedPersistKey, "dangerous_command_allowlist");
+      assert.equal(notices.length, 0);
+      // Child did NOT attempt a second local write
+      assert.equal(existsSync(join(dir, ".pi", "pi-config-settings.json")), false);
+    } finally {
+      if (prevChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
+      else process.env.PI_SUBAGENT_CHILD = prevChild;
+    }
+  });
+
+  it("evaluateBashPolicy surfaces honest failure notice when parent persistence fails", async () => {
+    const dir = makeTempDir("pi-bash-policy-bridged-fail-");
+    initRepo(dir);
+    const prevChild = process.env.PI_SUBAGENT_CHILD;
+    process.env.PI_SUBAGENT_CHILD = "1";
+    const notices: Array<{ msg: string; level: string }> = [];
+    try {
+      const bridgedUi: BashPolicyUi = {
+        async select(_title, options, callOpts) {
+          const alwaysOpt = options.find((o) => o.startsWith("Always allow (this project): "));
+          assert.ok(alwaysOpt);
+          callOpts?.onPersisted?.({ attempted: true, ok: false, reason: "forbidden" });
+          return alwaysOpt;
+        },
+        notify(msg, level) {
+          notices.push({ msg, level });
+        },
+      };
+
+      const res = await evaluateBashPolicy({
+        command: "sudo reboot",
+        cwd: dir,
+        isSubagentChild: true,
+        ui: bridgedUi,
+      });
+      assert.equal(res.action, "allow");
+      assert.equal(notices.length, 1);
+      assert.equal(notices[0].level, "warning");
+      assert.doesNotMatch(notices[0].msg, /permissions|disk/i);
+      assert.match(notices[0].msg, /headless|subagent/i);
+    } finally {
+      if (prevChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
+      else process.env.PI_SUBAGENT_CHILD = prevChild;
     }
   });
 });
