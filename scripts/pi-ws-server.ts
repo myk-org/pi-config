@@ -357,6 +357,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         }
       : {}),
     sessionsHandler,
+    getActivePeersByMachine: () => comsHandler.getActivePeersByMachine(),
     getPoolCapacity: () => comsHandler.getPoolCapacity(),
     getHubBind: () => bind,
     getHubPort: () => actualPort,

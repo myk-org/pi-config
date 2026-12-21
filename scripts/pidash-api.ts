@@ -862,6 +862,7 @@ export function collectMachines(
   for (const client of deps.getPiClients().values()) {
     const s = client?.session;
     if (!s || !s.active || s.remote !== true || !s.machine) continue;
+    if (s.subagentChild === true || s.supervisedPeer !== true) continue;
     if (s.comsName && s.comsProject && countedKeys.has(`${s.comsProject}::${s.comsName}`)) continue;
     peerCounts.set(s.machine, (peerCounts.get(s.machine) ?? 0) + 1);
   }
@@ -878,12 +879,31 @@ export function collectMachines(
     ? deps.readRemoteMachineImageStatuses()
     : readRemoteMachineImageStatuses(resolveRemoteMachineImageStatusPath(deps.homeDir));
 
+  // Prefer the authoritative hub-computed pool capacity snapshot from `pi-ws-server` (#1970, #1985);
+  // fall back to local computation only in standalone unit tests without a connected hub.
+  const hubPoolCapacity = opts.poolCapacity ?? deps.getPoolCapacity?.() ?? null;
+  const authoritativeActiveByAlias = hubPoolCapacity
+    ? new Map<string, number>(
+        (hubPoolCapacity.machines ?? [])
+          .filter((entry) => typeof entry.alias === "string" && entry.alias.trim().length > 0)
+          .map((entry) => [
+            entry.alias.trim(),
+            typeof entry.active === "number" && Number.isFinite(entry.active) && entry.active > 0
+              ? Math.floor(entry.active)
+              : 0,
+          ]),
+      )
+    : null;
+
   const machines: PidashMachineView[] = configured.map((m) => {
     const rexTarget = formatRexSshTarget(m);
     const rexStatus = rexSnap?.machines?.[m.alias] ?? null;
     return {
       ...redactRemoteMachine(m, { remoteCaller: opts.remoteCaller }),
-      activePeers: peerCounts.get(m.alias) ?? 0,
+      activePeers:
+        authoritativeActiveByAlias && authoritativeActiveByAlias.has(m.alias)
+          ? authoritativeActiveByAlias.get(m.alias)!
+          : (peerCounts.get(m.alias) ?? 0),
       rexTarget,
       rexInstallCommand: formatRexInstallCommand(rexTarget),
       rexCommand: buildRexMachineConnectCommand(m),
@@ -901,9 +921,6 @@ export function collectMachines(
       }),
     };
   });
-  // Prefer the authoritative hub-computed pool capacity snapshot from `pi-ws-server` (#1970);
-  // fall back to local computation only in standalone unit tests without a connected hub.
-  const hubPoolCapacity = opts.poolCapacity ?? deps.getPoolCapacity?.() ?? null;
   const poolCapacity: PeerPoolCapacityBreakdown = hubPoolCapacity ?? (() => {
     const activeSupervised = listActiveSupervisedPeers(supervisionRecords, liveRows);
     const activeSupervisedKeys = new Set(activeSupervised.map((p) => `${p.project}::${p.name}`));
