@@ -391,6 +391,28 @@ export declare function prepareSandboxWorkspace(opts: {
   execFileSync?: (...args: any[]) => any;
   logger?: ReturnType<typeof createPodmanLogger>;
 }): { workspaceDir: string; cloned: boolean; revived: boolean; backupPath?: string | null; sourceCwd?: string };
+export declare function buildContainerSettingsJson(
+  hostSettings: Record<string, unknown>,
+  opts?: {
+    defaultPackages?: Array<string | Record<string, unknown>>;
+    extraPackages?: Array<string | Record<string, unknown>>;
+    extensions?: string[];
+    skills?: string[];
+    prompts?: string[];
+  },
+): Record<string, unknown>;
+export declare function rewriteRemotePodmanSettingsJson(rawText: string | null | undefined): string;
+export declare function collectPodmanPassthroughEnvEntries(opts: {
+  env?: NodeJS.ProcessEnv | Record<string, string | undefined>;
+  passthroughEnvKeys?: readonly string[];
+  provider?: string | null;
+  model?: string | null;
+  hostModelsJsonPath?: string | null;
+  explicitEnvKeys?: ReadonlySet<string>;
+  excludeKeys?: ReadonlySet<string>;
+  rejectControlChars?: boolean;
+  onSkippedValue?: (key: string) => void;
+}): Array<readonly [string, string]>;
 export declare function buildPodmanRunArgs(opts: PodmanRunArgsOptions): string[];
 export declare function isPidAlive(pid: unknown): boolean;
 export declare function readBuildLock(lockPath: string): Record<string, any> | null;

@@ -92,9 +92,38 @@ describe("Podman helper /reload safety & import boundaries (#1568)", () => {
 
 describe("Podman TS/MJS parity & plain-Node compatibility (#1568)", () => {
   it("matches constants, validators, naming, hashing, semver, lock, and status helpers with scripts/podman-peer-image.mjs", () => {
-    for (const k of ["DEFAULT_BASE_IMAGE", "IMAGE_REPO", "MIN_PI_VERSION", "DEFAULT_PODMAN_CPUS", "MIN_PODMAN_CPUS", "MAX_PODMAN_CPUS", "DEFAULT_PODMAN_MEMORY", "DEFAULT_PIDS_LIMIT", "MIN_PODMAN_PIDS_LIMIT", "MAX_PODMAN_PIDS_LIMIT"] as const) {
+    for (const k of ["DEFAULT_BASE_IMAGE", "IMAGE_REPO", "MIN_PI_VERSION", "DEFAULT_PODMAN_CPUS", "MIN_PODMAN_CPUS", "MAX_PODMAN_CPUS", "DEFAULT_PODMAN_MEMORY", "DEFAULT_PIDS_LIMIT", "MIN_PODMAN_PIDS_LIMIT", "MAX_PODMAN_PIDS_LIMIT", "CONTAINER_GLOBAL_GITIGNORE_PATH", "CONTAINER_HOST_QODO_DIR"] as const) {
       assert.equal(tsHelpers[k], mjsHelpers[k], `constant mismatch: ${k}`);
     }
+    assert.deepEqual([...tsHelpers.BUNDLED_CONTAINER_PACKAGES].sort(), [...mjsHelpers.BUNDLED_CONTAINER_PACKAGES].sort());
+    assert.deepEqual(tsHelpers.DEFAULT_PASSTHROUGH_ENV_KEYS, mjsHelpers.DEFAULT_PASSTHROUGH_ENV_KEYS);
+    assert.deepEqual(tsHelpers.PROVIDER_ENV_PASSTHROUGH_MAP, mjsHelpers.PROVIDER_ENV_PASSTHROUGH_MAP);
+    // Single-source-of-truth identity check (#1958): both local (podman-peer-image.mjs) and remote
+    // (podman-peer-helpers.ts / coms-peers.ts) share the exact same buildPodmanRunArgs & spec module.
+    assert.equal(tsHelpers.buildPodmanRunArgs, mjsHelpers.buildPodmanRunArgs);
+    assert.equal(tsHelpers.DEFAULT_PASSTHROUGH_ENV_KEYS, mjsHelpers.DEFAULT_PASSTHROUGH_ENV_KEYS);
+    assert.equal(tsHelpers.formatGitconfigSeed, mjsHelpers.formatGitconfigSeed);
+    assert.equal(tsHelpers.buildContainerSettingsJson, mjsHelpers.buildContainerSettingsJson);
+    assert.equal(tsHelpers.collectPodmanPassthroughEnvEntries, mjsHelpers.collectPodmanPassthroughEnvEntries);
+    for (const tok of ["google", "gemini-4-neon", "-bad", "has space", "", null]) {
+      assert.equal(tsHelpers.isValidPeerModelToken(tok), mjsHelpers.isValidPeerModelToken(tok));
+    }
+    assert.deepEqual(
+      tsHelpers.resolveProviderPassthroughEnvKeys("google"),
+      mjsHelpers.resolveProviderPassthroughEnvKeys("google"),
+    );
+    assert.deepEqual(
+      tsHelpers.resolveProviderPassthroughEnvKeys("amazon-bedrock"),
+      mjsHelpers.resolveProviderPassthroughEnvKeys("amazon-bedrock"),
+    );
+    assert.equal(
+      tsHelpers.formatGitconfigSeed({ name: "Ada", email: "ada@example.com" }, { hostGlobalGitignorePath: "/opt/gitignore.global" }),
+      mjsHelpers.formatGitconfigSeed({ name: "Ada", email: "ada@example.com" }, { hostGlobalGitignorePath: "/opt/gitignore.global" }),
+    );
+    assert.equal(
+      tsHelpers.formatGitconfigSeed({ name: "", email: "" }),
+      mjsHelpers.formatGitconfigSeed({ name: "", email: "" }),
+    );
     assert.equal(tsHelpers.VALID_PEER_CONTAINER_RE.source, mjsHelpers.VALID_PEER_CONTAINER_RE.source);
     assert.equal(tsHelpers.resolvePackageRoot(), REPO_ROOT);
 
