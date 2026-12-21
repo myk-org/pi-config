@@ -1132,18 +1132,24 @@ def _resolve_existing_path_from_coms_slug(
     mount_cache: dict[str, Any | None] | None = None,
 ) -> str | None:
     """Resolve a COMS ``__``-separated slug against actual host directories without splitting literal ``__`` names."""
-    parts = [p for p in base_slug.split("__") if p]
-    if not parts:
+    if not base_slug:
         return None
+    slug_len = len(base_slug)
+    sep_positions = [i for i in range(1, slug_len - 2) if base_slug[i : i + 2] == "__"]
 
-    def _walk(cur: Path, idx: int) -> Path | None:
-        if idx == len(parts):
+    def _walk(cur: Path, pos: int) -> Path | None:
+        if pos == slug_len:
             if _unavailable_network_mount(cur, mount_cache=mount_cache) is not None:
                 return None
             return cur if cur.is_dir() else None
-        for end in range(len(parts), idx, -1):
-            seg = "__".join(parts[idx:end])
-            if seg in (".", "..") or os.sep in seg or "/" in seg:
+        candidates: list[tuple[int, int]] = [(slug_len, slug_len)]
+        for end in reversed(sep_positions):
+            if end <= pos:
+                break
+            candidates.append((end, end + 2))
+        for end, next_pos in candidates:
+            seg = base_slug[pos:end]
+            if not seg or seg in (".", "..") or os.sep in seg or "/" in seg or "\x00" in seg:
                 continue
             nxt = cur / seg
             mount = _unavailable_network_mount(nxt, mount_cache=mount_cache)
@@ -1158,7 +1164,7 @@ def _resolve_existing_path_from_coms_slug(
                 continue
             try:
                 if nxt.is_dir():
-                    found = _walk(nxt, end)
+                    found = _walk(nxt, next_pos)
                     if found is not None:
                         return found
             except OSError:

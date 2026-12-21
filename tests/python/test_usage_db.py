@@ -1428,6 +1428,91 @@ def test_coms_slug_preserves_literal_double_underscore_dir(tmp_path: Path) -> No
     assert missing_pn == "nonexistent__alice__demo__tools"
 
 
+@pytest.mark.parametrize(
+    ("rel_parts", "expected_name", "expected_slug_fragment"),
+    [
+        pytest.param(("prefix_", "child"), "child", "prefix___child", id="trailing-underscore-parent"),
+        pytest.param(("prefix", "_child"), "_child", "prefix___child", id="leading-underscore-child"),
+        pytest.param(
+            ("prefix_", "_child"), "_child", "prefix____child", id="adjacent-trailing-and-leading-underscores"
+        ),
+        pytest.param(
+            ("pi-pytest-iso-abc_", "demo__tools"),
+            "demo__tools",
+            "pi-pytest-iso-abc___demo__tools",
+            id="literal-double-underscore-under-trailing-underscore-parent",
+        ),
+    ],
+)
+def test_coms_slug_resolves_underscore_boundary_dirs(
+    tmp_path: Path,
+    rel_parts: tuple[str, ...],
+    expected_name: str,
+    expected_slug_fragment: str,
+) -> None:
+    real_dir = tmp_path.joinpath(*rel_parts)
+    real_dir.mkdir(parents=True)
+    slug = str(real_dir).lstrip("/").replace("/", "__")
+
+    assert expected_slug_fragment in slug
+    assert usage_db._resolve_existing_path_from_coms_slug(slug) == str(real_dir)
+    assert usage_db._project_from_coms_slug(slug) == (str(real_dir), expected_name)
+
+
+def test_coms_slug_backtracks_when_trailing_underscore_prefix_lacks_child(tmp_path: Path) -> None:
+    (tmp_path / "prefix_").mkdir()
+    real_dir = tmp_path / "prefix" / "_child"
+    real_dir.mkdir(parents=True)
+    slug = str(real_dir).lstrip("/").replace("/", "__")
+
+    assert "prefix___child" in slug
+    assert usage_db._resolve_existing_path_from_coms_slug(slug) == str(real_dir)
+    assert usage_db._project_from_coms_slug(slug) == (str(real_dir), "_child")
+
+
+def test_coms_slug_prefers_longest_matching_segment_on_ambiguity(tmp_path: Path) -> None:
+    preferred = tmp_path / "prefix_" / "child"
+    alternate = tmp_path / "prefix" / "_child"
+    preferred.mkdir(parents=True)
+    alternate.mkdir(parents=True)
+    slug = str(preferred).lstrip("/").replace("/", "__")
+
+    assert slug == str(alternate).lstrip("/").replace("/", "__")
+    assert usage_db._resolve_existing_path_from_coms_slug(slug) == str(preferred)
+    assert usage_db._project_from_coms_slug(slug) == (str(preferred), "child")
+
+
+@pytest.mark.parametrize(
+    "slug",
+    [
+        "nonexistent__prefix___child",
+        "nonexistent__prefix____child",
+    ],
+)
+def test_project_from_coms_slug_returns_coms_fallback_for_missing_paths(slug: str) -> None:
+    assert usage_db._project_from_coms_slug(slug) == (f"coms:{slug}", slug)
+
+
+@pytest.mark.parametrize(
+    "slug",
+    [
+        "",
+        "__",
+        "____",
+        "..",
+        "{existing}__..",
+        "{existing}__.",
+        "nonexistent__prefix___child",
+        "nonexistent__prefix____child",
+    ],
+)
+def test_resolve_existing_path_from_coms_slug_returns_none_for_invalid_or_missing_slugs(
+    tmp_path: Path, slug: str
+) -> None:
+    existing_slug = str(tmp_path).lstrip("/").replace("/", "__")
+    assert usage_db._resolve_existing_path_from_coms_slug(slug.format(existing=existing_slug)) is None
+
+
 def test_default_coms_dirs_reads_global_settings_coms_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_home = tmp_path / "home"
     pi_dir = fake_home / ".pi"
