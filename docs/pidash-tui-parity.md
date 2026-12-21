@@ -20,6 +20,7 @@ This page documents the parity contract and the seamless-switch walkthrough
 | Memory status | situation report (implicit) | Memory panel | read from the same scoring/topic modules |
 | MCP servers | `/mcp` | MCP panel | both drive `pi mcp` |
 | Settings | `/pi-config-settings` | Settings page (every `settings-keys.json` key editable across Global/Project scopes with `global_only` enforcement and Copy button) | both validate and write through the live settings module |
+| `pi-ws-server` control-plane hub status | `/pi-ws status` | `SessionSidebar` header `● ws · N` pill + collapsible popover with Copy button | both read live `pi-ws-server` status (browser fetches `GET /api/daemons` `piWs` even when no session is selected) |
 
 Two invariants hold everywhere:
 
