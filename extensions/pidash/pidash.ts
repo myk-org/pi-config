@@ -2450,7 +2450,7 @@ export function registerPidash(
           const cwd = client.lastCtx?.cwd || process.cwd();
           const auth = authorizePidashBrowserSettingsMutation({
             proofToken: parsed._settingsAuth,
-            binding: buildSettingsRpcTargetBinding(sessionId, parsed.scope, parsed.key),
+            binding: buildSettingsRpcTargetBinding(getActiveSessionId(), parsed.scope, parsed.key),
             ctx: client.lastCtx,
             source: "pidash-browser-ui",
           });

@@ -30,12 +30,16 @@ import {
   mutateSetting,
   mutateSettingsTransaction,
   setSettingsAuthSecretPathForTests,
+  verifySettingsRpcAuth,
   writeAuthorizedSettingsFile,
   type SettingsMutationProof,
 } from "../../../extensions/orchestrator/settings-authority.js";
 import { applySetting } from "../../../extensions/pidash/browser-ops.js";
+import { registerPidash } from "../../../extensions/pidash/pidash.js";
 import { markBrowserDispatch } from "../../../extensions/shared/live-ctx.js";
 import { mintRemoteMachineToken, type RemoteMachineRecord } from "../../../extensions/shared/remote-machines.js";
+import { publishWsHubClient, resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
+import { createWsHubClient } from "../../../extensions/shared/ws-hub-client.js";
 import { startPiWsServer, type PiWsServerHandle } from "../../../scripts/pi-ws-server.ts";
 import { startPidashServer, type PidashServerHandle } from "../../../scripts/pidash-server.ts";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
@@ -533,6 +537,68 @@ describe("unified settings mutation authority (#1941)", () => {
     assert.equal(res.error?.code, "forbidden");
   });
 
+  it("rejects blank binding in verifySettingsRpcAuth", () => {
+    const secret = "verify-blank-binding-fixture"; // pragma: allowlist secret — fake fixture
+    const token = mintSettingsRpcAuth(testPidashBrowserProof(), {
+      action: SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET,
+      binding: buildSettingsRpcTargetBinding("sess-1", "project", "dco"),
+      secret,
+    });
+    const res = verifySettingsRpcAuth(token, {
+      action: SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET,
+      binding: "   ",
+      allowedChannels: ["pidash_browser_ui"],
+      secret,
+    });
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.match(res.error, /binding/i);
+  });
+
+  it("rejects tampered HMAC signature in verifySettingsRpcAuth", () => {
+    const secret = "verify-tampered-sig-fixture"; // pragma: allowlist secret — fake fixture
+    const binding = buildSettingsRpcTargetBinding("sess-1", "project", "dco");
+    const token = mintSettingsRpcAuth(testPidashBrowserProof(), {
+      action: SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET,
+      binding,
+      secret,
+    });
+    const parts = token.split(".");
+    const sig = parts[4]!;
+    const flipped = (sig[0] === "a" ? "b" : "a") + sig.slice(1);
+    const tampered = [...parts.slice(0, 4), flipped].join(".");
+
+    const res = verifySettingsRpcAuth(tampered, {
+      action: SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET,
+      binding,
+      allowedChannels: ["pidash_browser_ui"],
+      secret,
+    });
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.match(res.error, /signature/i);
+  });
+
+  it("rejects expired timestamp in verifySettingsRpcAuth", () => {
+    const secret = "verify-expired-ts-fixture"; // pragma: allowlist secret — fake fixture
+    const binding = buildSettingsRpcTargetBinding("sess-1", "project", "dco");
+    const issuedAt = 1_700_000_000_000;
+    const token = mintSettingsRpcAuth(testPidashBrowserProof(), {
+      action: SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET,
+      binding,
+      secret,
+      now: issuedAt,
+    });
+
+    const res = verifySettingsRpcAuth(token, {
+      action: SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET,
+      binding,
+      allowedChannels: ["pidash_browser_ui"],
+      secret,
+      now: issuedAt + 120_000,
+    });
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.match(res.error, /expired/i);
+  });
+
   it("allows read-only machines.list on loopback /ws/client without settings proof", async () => {
     const initial = makeMachine("gpu-1", true);
     const { server } = await startHubWithMachines([initial]);
@@ -930,5 +996,120 @@ describe("unified settings mutation authority (#1941)", () => {
       replayScope: "pidash-peer-e2e-test",
     });
     assert.equal(peerAuth.ok, true);
+  });
+
+  it("persists pidash settings-set when peer shares canonical hub UUID session", async () => {
+    const keyPath = join(globalDir, "test-approval-hmac.key");
+    setSettingsAuthSecretPathForTests(keyPath);
+
+    const server = await startPiWsServer({
+      port: 0,
+      bind: "127.0.0.1",
+      lockfilePath: null,
+      tokenStorePath: null,
+      comsQueuePath: null,
+    });
+    servers.push(server);
+
+    const pidash = await startPidashServer({
+      port: 0,
+      bind: "127.0.0.1",
+      piWsUrl: `ws://127.0.0.1:${server.port}/ws/client`,
+      enableDiscord: false,
+      registerSignalHandlers: false,
+      enableDebugLogFile: false,
+    });
+    pidashServers.push(pidash);
+    await pidash.waitForHubReady();
+
+    const canonicalSid = "sess-shared-uuid-1941";
+    const sharedClient = createWsHubClient({
+      url: `ws://127.0.0.1:${server.port}/ws/peer`,
+      hello: { sessionId: canonicalSid, project: "proj", cwd: projectDir, capabilities: ["session"] },
+      reconnect: false,
+    });
+    const unpub = publishWsHubClient(() => sharedClient, canonicalSid);
+    const handlers = new Map<string, Array<(...args: any[]) => any>>();
+    const fakePi: any = {
+      on: (name: string, fn: (...args: any[]) => any) => {
+        const list = handlers.get(name) ?? [];
+        list.push(fn);
+        handlers.set(name, list);
+      },
+      registerCommand: () => {},
+      events: { on: () => () => {}, emit: () => {} },
+    };
+
+    try {
+      const welcomed = new Promise<void>((resolve) => {
+        sharedClient.onWelcome(() => resolve());
+      });
+      sharedClient.connect();
+      await welcomed;
+
+      registerPidash(fakePi, {
+        probeHealthFn: async () => true,
+        fetchGitStatus: async () => ({ branch: "main", dirty: false, changes: 0 }),
+        fetchWorktreeSummary: async () => ({ worktreeCount: 0, worktreeDirtyCount: 0, inLinkedWorktree: false }),
+        periodicStatusTickMs: 60_000,
+      });
+
+      const ctx: any = {
+        cwd: projectDir,
+        hasUI: true,
+        mode: "tui",
+        isIdle: () => true,
+        model: { id: "gemini-4-neon", name: "Gemini 4 Neon", contextWindow: 128_000, reasoning: true },
+        sessionManager: {
+          getSessionId: () => canonicalSid,
+          getSessionFile: () => "",
+          getEntries: () => [],
+          getLeafId: () => null,
+          getEntryCount: () => 0,
+        },
+        ui: { notify() {}, setStatus() {}, setWidget() {}, setTheme: () => ({ success: true }), setTitle() {} },
+      };
+      for (const fn of handlers.get("session_start") ?? []) {
+        await fn({ reason: "startup" }, ctx);
+      }
+
+      const deadline = Date.now() + 10_000;
+      while (!pidash.piClients.has(canonicalSid) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.ok(pidash.piClients.has(canonicalSid));
+
+      const cookie = await fetchUiSessionCookie(pidash.port);
+      const browserWs = await openSocket(`ws://127.0.0.1:${pidash.port}/ws/browser`, {
+        Host: `127.0.0.1:${pidash.port}`,
+        Origin: `http://127.0.0.1:${pidash.port}`,
+        Cookie: cookie,
+      });
+      sockets.push(browserWs);
+      browserWs.send(JSON.stringify({ type: "watch", sessionId: canonicalSid }));
+      await waitMessage(browserWs, (m) => m.type === "session_snapshot");
+
+      const dataP = waitMessage(browserWs, (m) => m.type === "settings-data" || m.type === "settings-error");
+      browserWs.send(JSON.stringify({
+        type: "pidash-command",
+        sessionId: canonicalSid,
+        command: "settings-set",
+        scope: "project",
+        key: "dco",
+        value: true,
+      }));
+      const reply = await dataP;
+      assert.equal(reply.type, "settings-data");
+
+      clearSettingsCache();
+      assert.equal(getSetting(projectDir, "dco"), true);
+    } finally {
+      for (const fn of handlers.get("session_shutdown") ?? []) {
+        try { await fn({}, {}); } catch {}
+      }
+      unpub();
+      sharedClient.close();
+      resetSessionBridge({ all: true });
+    }
   });
 });
