@@ -28,8 +28,9 @@ export const AGENTS_MD_RECALL_MAX_CHARS = 300;
 export const AGENTS_MD_BULLET_MAX_CHARS = 160;
 /** Strict normalized IDF-weighted relevance threshold. */
 export const AGENTS_MD_RECALL_MIN_SCORE = 0.25;
+/** Maximum byte size for a project instruction file before skipping. */
+export const AGENTS_MD_MAX_FILE_BYTES = 512 * 1024;
 
-const AGENTS_MD_MAX_FILE_BYTES = 512 * 1024;
 const AGENTS_MD_CACHE_MAX_ENTRIES = 64;
 const MAX_ANCESTOR_WALK_DEPTH = 16;
 const MIN_BULLET_CHARS = 10;
@@ -80,8 +81,6 @@ export interface AgentsMdRecallResult {
   block: string;
   /** Matched bullets included in `block` (`<= 2`). */
   matched: AgentsMdRecallMatch[];
-  /** Number of candidate bullets loaded from project instruction files. */
-  candidateCount: number;
   /** Number of relevant bullets skipped by the dedup predicate. */
   dedupSkipped: number;
 }
@@ -197,12 +196,16 @@ export function parseAgentsMdBullets(raw: string, source = "AGENTS.md"): AgentsM
     const cleaned = cleanInlineMarkdown(rawBullet);
     if (cleaned.length < MIN_BULLET_CHARS) return;
 
-    const crisp = clipAtWordBoundary(cleaned, AGENTS_MD_BULLET_MAX_CHARS);
-    const key = crisp.toLowerCase();
+    // Derive dedup identity and searchable tokens from the full normalized
+    // bullet so long rules retain late-step keywords and never collide on a
+    // shared 160-char prefix; apply display length cap separately.
+    const key = cleaned.toLowerCase();
     if (seenKeys.has(key)) return;
 
-    const tokens = extractMeaningfulTokens(crisp);
+    const tokens = extractMeaningfulTokens(cleaned);
     if (tokens.size < 2) return;
+
+    const crisp = clipAtWordBoundary(cleaned, AGENTS_MD_BULLET_MAX_CHARS);
 
     const sectionTokens = new Set<string>();
     if (section) {
@@ -223,7 +226,7 @@ export function parseAgentsMdBullets(raw: string, source = "AGENTS.md"): AgentsM
   };
 
   for (const originalLine of lines) {
-    // 1. Fenced code blocks (``` or ~~~) — ignore completely.
+    // 1. Inside an open fenced code block (``` or ~~~) — ignore until matching closer.
     if (fenceChar !== null) {
       const closeMatch = originalLine.match(/^\s{0,3}(`{3,}|~{3,})\s*$/);
       if (closeMatch && closeMatch[1]![0] === fenceChar && closeMatch[1]!.length >= fenceLen) {
@@ -232,15 +235,9 @@ export function parseAgentsMdBullets(raw: string, source = "AGENTS.md"): AgentsM
       }
       continue;
     }
-    const openMatch = originalLine.match(/^\s{0,3}(`{3,}|~{3,})/);
-    if (openMatch) {
-      flushBullet();
-      fenceChar = openMatch[1]![0] as "`" | "~";
-      fenceLen = openMatch[1]!.length;
-      continue;
-    }
 
-    // 2. HTML comments (single-line or multi-line).
+    // 2. HTML comments (single-line or multi-line) BEFORE checking for fence openers,
+    // so an unmatched ``` inside a comment never swallows rules after `-->`.
     let line = originalLine;
     if (inHtmlComment) {
       const endIdx = line.indexOf("-->");
@@ -257,6 +254,15 @@ export function parseAgentsMdBullets(raw: string, source = "AGENTS.md"): AgentsM
         break;
       }
       line = line.slice(0, startIdx) + line.slice(endIdx + 3);
+    }
+
+    // 3. Fenced code block opener outside HTML comments.
+    const openMatch = line.match(/^\s{0,3}(`{3,}|~{3,})/);
+    if (openMatch) {
+      flushBullet();
+      fenceChar = openMatch[1]![0] as "`" | "~";
+      fenceLen = openMatch[1]!.length;
+      continue;
     }
 
     const trimmed = line.trim();
@@ -389,9 +395,10 @@ function readInstructionFileCached(filePath: string): AgentsMdBullet[] {
     return bullets;
   } catch (e: any) {
     parsedFileCache.delete(filePath);
-    log.debug("agents_md_read_skipped", {
+    log.error("agents_md_read_skipped", {
       filePath,
-      reason: e?.code || e?.message?.slice(0, 80) || "read_error",
+      reason: e?.code || "read_error",
+      error: e instanceof Error ? e.stack || e.message : String(e),
     });
     return [];
   }
@@ -442,12 +449,12 @@ export function recallAgentsMdBullets(options: RecallAgentsMdOptions): AgentsMdR
 
   const queryTokens = extractMeaningfulTokens(options.prompt);
   if (queryTokens.size < 2 || maxBullets <= 0 || maxChars <= 0) {
-    return { block: "", matched: [], candidateCount: 0, dedupSkipped: 0 };
+    return { block: "", matched: [], dedupSkipped: 0 };
   }
 
   const bullets = loadProjectInstructionBullets(options.cwd);
   if (bullets.length === 0) {
-    return { block: "", matched: [], candidateCount: 0, dedupSkipped: 0 };
+    return { block: "", matched: [], dedupSkipped: 0 };
   }
 
   // Document frequency across bullets for lightweight IDF weighting
@@ -462,7 +469,7 @@ export function recallAgentsMdBullets(options: RecallAgentsMdOptions): AgentsMdR
   let queryWeight = 0;
   for (const tok of queryTokens) queryWeight += idf(tok);
   if (queryWeight <= 0) {
-    return { block: "", matched: [], candidateCount: bullets.length, dedupSkipped: 0 };
+    return { block: "", matched: [], dedupSkipped: 0 };
   }
 
   const scored: Array<{ bullet: AgentsMdBullet; score: number; overlap: number }> = [];
@@ -502,7 +509,7 @@ export function recallAgentsMdBullets(options: RecallAgentsMdOptions): AgentsMdR
 
   if (scored.length === 0) {
     log.debug("agents_md_recall_no_match", { candidates: bullets.length });
-    return { block: "", matched: [], candidateCount: bullets.length, dedupSkipped: 0 };
+    return { block: "", matched: [], dedupSkipped: 0 };
   }
 
   scored.sort(
@@ -528,13 +535,13 @@ export function recallAgentsMdBullets(options: RecallAgentsMdOptions): AgentsMdR
       candidates: bullets.length,
       dedupSkipped,
     });
-    return { block: "", matched: [], candidateCount: bullets.length, dedupSkipped };
+    return { block: "", matched: [], dedupSkipped };
   }
 
   const allClaude = selected.every((m) => m.bullet.source === "CLAUDE.md");
   const header = `## Project Rules Reminder (${allClaude ? "CLAUDE.md" : "AGENTS.md"})`;
   if (header.length + 3 + MIN_RENDER_BULLET_CHARS > maxChars) {
-    return { block: "", matched: [], candidateCount: bullets.length, dedupSkipped };
+    return { block: "", matched: [], dedupSkipped };
   }
 
   let block = header;
@@ -550,7 +557,7 @@ export function recallAgentsMdBullets(options: RecallAgentsMdOptions): AgentsMdR
   }
 
   if (included.length === 0) {
-    return { block: "", matched: [], candidateCount: bullets.length, dedupSkipped };
+    return { block: "", matched: [], dedupSkipped };
   }
 
   if (block.length > maxChars) {
@@ -568,7 +575,6 @@ export function recallAgentsMdBullets(options: RecallAgentsMdOptions): AgentsMdR
   return {
     block,
     matched: included,
-    candidateCount: bullets.length,
     dedupSkipped,
   };
 }

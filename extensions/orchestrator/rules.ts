@@ -1308,7 +1308,10 @@ export function registerRules(
             });
           }
         } catch (e: any) {
-          log.debug("agents_md_recall_failed", { error: e?.message?.slice(0, 120) });
+          log.error("agents_md_recall_failed", {
+            sessionKey,
+            error: e instanceof Error ? e.stack || e.message : String(e),
+          });
         }
       }
     }

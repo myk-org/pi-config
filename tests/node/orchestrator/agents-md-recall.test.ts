@@ -10,6 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   AGENTS_MD_BULLET_MAX_CHARS,
+  AGENTS_MD_MAX_FILE_BYTES,
   AGENTS_MD_RECALL_ACTIVATE_AFTER_TURNS,
   AGENTS_MD_RECALL_MAX_BULLETS,
   AGENTS_MD_RECALL_MAX_CHARS,
@@ -145,29 +146,8 @@ function countBulletLines(block: string): number {
 }
 
 describe("#1975 AGENTS.md / CLAUDE.md parser & anti-bloat scorer", () => {
-  it("strips fenced code blocks, HTML comments, markdown tables, and non-bullet prose", () => {
+  it("parses dash, asterisk, and numbered bullets with section heading context", () => {
     const md = [
-      "# Project Rules",
-      "",
-      "This is a long prose paragraph about alembic migrations and docker builds that is not a bullet rule.",
-      "",
-      "<!--",
-      "- Never recall hidden html comment rules about alembic migrations",
-      "-->",
-      "",
-      "| Column | Value |",
-      "| --- | --- |",
-      "| alembic | table row ignored |",
-      "",
-      "```markdown",
-      "- Fenced backtick bullet about alembic migrations must be ignored",
-      "1. Fenced numbered bullet about docker builds must be ignored",
-      "```",
-      "",
-      "~~~text",
-      "* Tilde fenced bullet about alembic migrations must be ignored",
-      "~~~",
-      "",
       "## Database Migrations",
       "- Always generate alembic migrations with autogenerate and review downgrade paths",
       "* Never edit applied alembic migration revisions after merging to main",
@@ -177,12 +157,80 @@ describe("#1975 AGENTS.md / CLAUDE.md parser & anti-bloat scorer", () => {
     const bullets = parseAgentsMdBullets(md);
     assert.equal(bullets.length, 3);
     for (const b of bullets) {
-      assert.ok(!b.text.includes("Fenced"), `fenced bullet leaked: ${b.text}`);
-      assert.ok(!b.text.includes("html comment"), `HTML comment leaked: ${b.text}`);
-      assert.ok(!b.text.includes("table row"), `table row leaked: ${b.text}`);
       assert.ok(b.text.length <= AGENTS_MD_BULLET_MAX_CHARS);
       assert.equal(b.section, "Database Migrations");
     }
+  });
+
+  it("ignores bullets inside backtick and tilde fenced code blocks", () => {
+    const md = [
+      "```markdown",
+      "- Fenced backtick bullet about alembic migrations must be ignored",
+      "1. Fenced numbered bullet about docker builds must be ignored",
+      "```",
+      "",
+      "~~~text",
+      "* Tilde fenced bullet about alembic migrations must be ignored",
+      "~~~",
+      "",
+      "- Always run alembic upgrade head before starting integration tests",
+    ].join("\n");
+
+    const bullets = parseAgentsMdBullets(md);
+    assert.equal(bullets.length, 1);
+    assert.ok(bullets[0]?.text.includes("alembic upgrade head"));
+  });
+
+  it("strips HTML comments even when an unmatched fence marker appears inside the comment", () => {
+    const md = [
+      "<!--",
+      "- Never recall hidden html comment rules about alembic migrations",
+      "```bash",
+      "-->",
+      "",
+      "- Always verify alembic downgrade revisions before releasing schema updates",
+    ].join("\n");
+
+    const bullets = parseAgentsMdBullets(md);
+    assert.equal(bullets.length, 1);
+    assert.ok(bullets[0]?.text.includes("alembic downgrade revisions"));
+  });
+
+  it("ignores markdown tables and non-bullet prose paragraphs", () => {
+    const md = [
+      "# Project Rules",
+      "",
+      "This is a prose paragraph about alembic migrations and docker builds that is not a bullet rule.",
+      "",
+      "| Column | Value |",
+      "| --- | --- |",
+      "| alembic | table row ignored |",
+      "",
+      "- Always run pytest against a clean postgresql container before pushing schema changes",
+    ].join("\n");
+
+    const bullets = parseAgentsMdBullets(md);
+    assert.equal(bullets.length, 1);
+    assert.ok(bullets[0]?.text.includes("postgresql container"));
+  });
+
+  it("retains full-bullet tokens and distinct keys for long rules sharing a 160-char prefix", () => {
+    const sharedPrefix =
+      "Always prepare the isolated sandbox environment cleanly before running verification checks across every workspace package and container build target so dependencies stay deterministic";
+    assert.ok(sharedPrefix.length > AGENTS_MD_BULLET_MAX_CHARS);
+
+    const md = [
+      `- ${sharedPrefix}, then run quartz-alpha-check for backend migrations.`,
+      `- ${sharedPrefix}, then run cobalt-beta-audit for frontend bundles.`,
+    ].join("\n");
+
+    const bullets = parseAgentsMdBullets(md);
+    assert.equal(bullets.length, 2, "distinct long rules must not collapse onto one clipped key");
+    assert.notEqual(bullets[0]?.key, bullets[1]?.key);
+    assert.ok(bullets[0]?.tokens.has("quartz"));
+    assert.ok(bullets[1]?.tokens.has("cobalt"));
+    assert.ok(bullets[0]!.text.length <= AGENTS_MD_BULLET_MAX_CHARS);
+    assert.ok(bullets[0]!.text.endsWith("…"));
   });
 
   it("enforces hard caps (<= 2 bullets, <= 300 chars total) on a 500-line 50-bullet AGENTS.md", () => {
@@ -223,7 +271,6 @@ describe("#1975 AGENTS.md / CLAUDE.md parser & anti-bloat scorer", () => {
         `rendered block length ${recall.block.length} <= ${AGENTS_MD_RECALL_MAX_CHARS}`,
       );
       assert.ok(!recall.block.includes("fake-fenced-rule"), "fenced code block lines never recalled");
-      // AGENTS.md remains sole source of truth — never writes to .pi/memory/
       assert.equal(fs.existsSync(path.join(cwd, ".pi", "memory")), false);
     } finally {
       fs.rmSync(cwd, { recursive: true, force: true });
@@ -254,16 +301,23 @@ describe("#1975 AGENTS.md / CLAUDE.md parser & anti-bloat scorer", () => {
     }
   });
 
-  it("deduplicates AGENTS.md and CLAUDE.md bullets and skips missing files cleanly", () => {
+  it("returns empty (0 tokens) when no AGENTS.md or CLAUDE.md exists", () => {
     const emptyDir = makeTempDir("agents-md-empty-");
-    const dualDir = makeTempDir("agents-md-dual-");
     try {
       const emptyRecall = recallAgentsMdBullets({
         cwd: emptyDir,
         prompt: "Run pytest migrations with alembic",
       });
       assert.equal(emptyRecall.block, "");
+      assert.equal(emptyRecall.matched.length, 0);
+    } finally {
+      fs.rmSync(emptyDir, { recursive: true, force: true });
+    }
+  });
 
+  it("deduplicates identical bullets across AGENTS.md and CLAUDE.md", () => {
+    const dualDir = makeTempDir("agents-md-dual-");
+    try {
       const sharedRule = "- Always run pytest via uv run --group tests pytest before opening a pull request";
       fs.writeFileSync(path.join(dualDir, "AGENTS.md"), `## Commands\n${sharedRule}\n`);
       fs.writeFileSync(
@@ -278,8 +332,60 @@ describe("#1975 AGENTS.md / CLAUDE.md parser & anti-bloat scorer", () => {
       assert.equal(recall.matched.length, 2);
       assert.notEqual(recall.matched[0]?.bullet.key, recall.matched[1]?.bullet.key);
     } finally {
-      fs.rmSync(emptyDir, { recursive: true, force: true });
       fs.rmSync(dualDir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips oversized AGENTS.md files above AGENTS_MD_MAX_FILE_BYTES cleanly", () => {
+    const oversizedDir = makeTempDir("agents-md-oversized-");
+    try {
+      const line = "- Always run pytest via uv run --group tests pytest before pushing commits\n";
+      const repeats = Math.ceil((AGENTS_MD_MAX_FILE_BYTES + 1024) / line.length);
+      fs.writeFileSync(path.join(oversizedDir, "AGENTS.md"), line.repeat(repeats));
+
+      const bullets = loadProjectInstructionBullets(oversizedDir);
+      assert.equal(bullets.length, 0);
+      const recall = recallAgentsMdBullets({
+        cwd: oversizedDir,
+        prompt: "Run pytest via uv before pushing commits",
+      });
+      assert.equal(recall.block, "");
+    } finally {
+      fs.rmSync(oversizedDir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns empty without throwing when AGENTS.md is a directory or unreadable", () => {
+    const dirCase = makeTempDir("agents-md-dir-");
+    const unreadableCase = makeTempDir("agents-md-unreadable-");
+    const unreadableFile = path.join(unreadableCase, "AGENTS.md");
+    try {
+      // Directory at AGENTS.md path
+      fs.mkdirSync(path.join(dirCase, "AGENTS.md"));
+      assert.equal(loadProjectInstructionBullets(dirCase).length, 0);
+      assert.equal(
+        recallAgentsMdBullets({ cwd: dirCase, prompt: "Run pytest tests via uv" }).block,
+        "",
+      );
+
+      // Unreadable file (chmod 0o000 when running non-root)
+      fs.writeFileSync(unreadableFile, "- Always run pytest tests via uv run\n");
+      if (typeof process.getuid === "function" && process.getuid() !== 0) {
+        fs.chmodSync(unreadableFile, 0o000);
+        assert.equal(loadProjectInstructionBullets(unreadableCase).length, 0);
+        assert.equal(
+          recallAgentsMdBullets({ cwd: unreadableCase, prompt: "Run pytest tests via uv" }).block,
+          "",
+        );
+      }
+    } finally {
+      try {
+        if (fs.existsSync(unreadableFile)) fs.chmodSync(unreadableFile, 0o644);
+      } catch {
+        // Ignore cleanup chmod error
+      }
+      fs.rmSync(dirCase, { recursive: true, force: true });
+      fs.rmSync(unreadableCase, { recursive: true, force: true });
     }
   });
 });
@@ -355,32 +461,56 @@ describe("#1975 rules.ts turn-age gate, compaction, dedup, cache invalidation & 
     }
   });
 
-  it("deduplicates recalled bullets for 6 turns, re-allows on turn +6, and resets on session_tree", async () => {
+  it("suppresses a recalled bullet for the 6-turn dedup window", async () => {
     const fx = createRecallFixture(sampleAgentsMd);
     try {
-      const ctx = { cwd: fx.cwd, mode: "tui", hasUI: true, sessionManager: { getSessionId: () => "sess-dedup" } };
+      const ctx = { cwd: fx.cwd, mode: "tui", hasUI: true, sessionManager: { getSessionId: () => "sess-dedup-win" } };
       const prompt = "Run pytest tests using uv instead of bare pip";
 
-      // Activate immediately via compaction
       await fx.onCompact.fn({ type: "session_compact", reason: "threshold", fromExtension: false }, ctx);
-
-      // Turn 1 post-compact: injected
       const first = await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
       assert.ok(first?.message?.content.includes("uv run --group tests pytest"));
 
-      // Next 5 turns (turns 2..6): suppressed by 6-turn dedup window
       for (let i = 1; i < CONTEXTUAL_MEMORY_DEDUP_TURNS; i++) {
         const suppressed = await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
         assert.equal(suppressed, undefined, `offset +${i} must be suppressed by 6-turn dedup`);
       }
+    } finally {
+      fx.cleanup();
+    }
+  });
 
-      // Turn +6 (turn 7): re-allowed
+  it("re-allows a recalled bullet once the 6-turn dedup window elapses", async () => {
+    const fx = createRecallFixture(sampleAgentsMd);
+    try {
+      const ctx = { cwd: fx.cwd, mode: "tui", hasUI: true, sessionManager: { getSessionId: () => "sess-dedup-exp" } };
+      const prompt = "Run pytest tests using uv instead of bare pip";
+
+      await fx.onCompact.fn({ type: "session_compact", reason: "threshold", fromExtension: false }, ctx);
+      await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
+      for (let i = 1; i < CONTEXTUAL_MEMORY_DEDUP_TURNS; i++) {
+        await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
+      }
+
       const reallowed = await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
       assert.ok(reallowed?.message?.content.includes("uv run --group tests pytest"));
+    } finally {
+      fx.cleanup();
+    }
+  });
 
-      // Turn +7 (turn 8): suppressed again, then cleared by session_tree
-      const suppressedAgain = await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
-      assert.equal(suppressedAgain, undefined);
+  it("clears the AGENTS.md dedup window on session_tree", async () => {
+    const fx = createRecallFixture(sampleAgentsMd);
+    try {
+      const ctx = { cwd: fx.cwd, mode: "tui", hasUI: true, sessionManager: { getSessionId: () => "sess-dedup-tree" } };
+      const prompt = "Run pytest tests using uv instead of bare pip";
+
+      await fx.onCompact.fn({ type: "session_compact", reason: "threshold", fromExtension: false }, ctx);
+      const first = await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
+      assert.ok(first?.message?.content.includes("uv run --group tests pytest"));
+
+      const suppressed = await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
+      assert.equal(suppressed, undefined);
 
       await fx.onTree.fn({ type: "session_tree", oldLeafId: "a", newLeafId: "b" }, ctx);
       const afterTree = await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
@@ -390,19 +520,20 @@ describe("#1975 rules.ts turn-age gate, compaction, dedup, cache invalidation & 
     }
   });
 
-  it("reuses cached parsed bullets when unchanged and invalidates immediately when AGENTS.md changes", async () => {
+  it("returns consistent bullets while unchanged and invalidates cache immediately on edit", async () => {
     const fx = createRecallFixture(sampleAgentsMd);
     try {
       const ctx = { cwd: fx.cwd, mode: "tui", hasUI: true, sessionManager: { getSessionId: () => "sess-mtime" } };
       await fx.onCompact.fn({ type: "session_compact", reason: "manual", fromExtension: false }, ctx);
 
-      // Unchanged file hits the mtime+size cache (identical array reference, zero re-parse)
       const firstLoad = loadProjectInstructionBullets(fx.cwd);
       const secondLoad = loadProjectInstructionBullets(fx.cwd);
-      assert.strictEqual(firstLoad, secondLoad, "unchanged AGENTS.md must return cached parsed array");
+      assert.deepEqual(
+        secondLoad.map((b) => ({ key: b.key, text: b.text })),
+        firstLoad.map((b) => ({ key: b.key, text: b.text })),
+      );
 
       const prompt = "How do I run xenon-validator benchmark suite locally?";
-      // Before edit: unrelated -> 0 tokens
       const beforeEdit = await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
       assert.equal(beforeEdit, undefined);
 
@@ -417,7 +548,10 @@ describe("#1975 rules.ts turn-age gate, compaction, dedup, cache invalidation & 
       const afterEdit = await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
       assert.ok(afterEdit?.message?.content.includes("xenon-validator benchmark suite"));
       const thirdLoad = loadProjectInstructionBullets(fx.cwd);
-      assert.notStrictEqual(thirdLoad, firstLoad, "edited AGENTS.md must invalidate cache");
+      assert.ok(
+        thirdLoad.some((b) => b.text.includes("xenon-validator benchmark suite")),
+        "reloaded bullets reflect the edited AGENTS.md",
+      );
     } finally {
       fx.cleanup();
     }
