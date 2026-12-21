@@ -46,16 +46,20 @@ export function getProjectStateDbPath(cwd: string): string {
   return join(getProjectDataDir(cwd), STATE_DB_FILENAME);
 }
 
+/** True when running inside a containerized Podman COMS peer (including
+ *  subagent children whose `PI_COMS_SUPERVISED_PEER` was intentionally
+ *  scrubbed while `PI_PODMAN_PEER` / `PI_COMS_CONTAINER_NAME` remain set). */
+export function isInsidePodmanPeerContainer(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.PI_PODMAN_PEER === "1" || Boolean(env.PI_COMS_CONTAINER_NAME?.trim());
+}
+
 /** Per-worktree state DB under `<worktree-root>/.pi/data/state.db`
  *  (or container-local `<worktree-root>/.pi/run/state.db` inside a containerized
- *  supervised Podman peer where `<worktree-root>/.pi/data` is bind-mounted `:rw`
- *  from the main checkout's shared project SQLite store).
+ *  Podman peer and its subagents where `<worktree-root>/.pi/data` is bind-mounted
+ *  `:rw` from the main checkout's shared project SQLite store).
  *  Preserves worktree/peer isolation for per-branch state like `pi-config-review-state`. */
 export function getWorktreeStateDbPath(cwd: string): string {
-  const subdir =
-    process.env.PI_COMS_SUPERVISED_PEER === "1" && Boolean(process.env.PI_COMS_CONTAINER_NAME)
-      ? "run"
-      : "data";
+  const subdir = isInsidePodmanPeerContainer() ? "run" : "data";
   const dir = join(resolveWorktreeRoot(cwd), ".pi", subdir);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   return join(dir, STATE_DB_FILENAME);
