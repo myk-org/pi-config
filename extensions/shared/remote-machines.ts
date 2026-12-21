@@ -22,7 +22,7 @@ import {
 } from "./lan-host.js";
 import { IMAGE_REPO } from "./podman-image-target.js";
 
-/** Minimum Pi version required on remote native machines (matches `MIN_PI_VERSION` in `pi-version.ts`). */
+/** Minimum Pi version required for remote Podman peer images (matches `MIN_PI_VERSION` in `pi-version.ts`). */
 export const REMOTE_MIN_PI_VERSION = "1.8.0";
 
 export interface RemoteMachinesLogger {
@@ -32,7 +32,13 @@ export interface RemoteMachinesLogger {
   error?(...args: unknown[]): void;
 }
 
-export type RemoteMachineBackend = "podman" | "native";
+export type RemoteMachineBackend = "podman";
+
+/** Consistent fail-closed security error when a remote machine specifies a non-Podman backend. */
+export function formatUnsupportedRemoteBackendError(alias: string, backend: unknown): string {
+  const rendered = typeof backend === "string" ? `"${backend}"` : String(backend);
+  return `Machine "${alias}": unsandboxed remote backend ${rendered} is disabled for security; remote machines require backend "podman".`;
+}
 
 export type RexMissingEnd = "none" | "local" | "remote" | "both";
 
@@ -77,18 +83,12 @@ export interface RedactedRemoteMachineRecord {
 }
 
 export interface BuildRemoteAttachOptions {
-  /** Container name when `machine.backend === "podman"`. */
+  /** Container name on the remote Podman host. */
   containerName?: string;
-  /** Remote workspace directory when `machine.backend === "native"`. */
-  workspaceDir?: string;
 }
 
 export interface RemoteMachineProbeVersions {
   podman?: string | null;
-  node?: string | null;
-  pi?: string | null;
-  git?: string | null;
-  uv?: string | null;
 }
 
 export type RemotePodmanImageSyncMethod = "already_present" | "remote_build";
@@ -116,11 +116,11 @@ export interface RemoteMachineProbeResult {
   reverseHubOk: boolean;
   hubProbeUrl: string;
   versions: RemoteMachineProbeVersions;
-  /** Resolved content-hashed target image tag (e.g. `localhost/pi-peer:<hash>`) for `podman` backend. */
+  /** Resolved content-hashed target image tag (e.g. `localhost/pi-peer:<hash>`). */
   targetImage?: string | null;
-  /** Whether `targetImage` exists on the remote Podman host (`podman` backend only). */
+  /** Whether `targetImage` exists on the remote Podman host. */
   imagePresent?: boolean;
-  /** Existing `localhost/pi-peer:*` tags found on the remote Podman host (`podman` backend only). */
+  /** Existing `localhost/pi-peer:*` tags found on the remote Podman host. */
   remoteImages?: string[];
   errors: string[];
   latencyMs: number;
@@ -504,8 +504,9 @@ export function normalizeRemoteMachineEntry(
     if (trimmedId) identityFile = trimmedId;
   }
 
-  if (obj.backend !== "podman" && obj.backend !== "native") {
-    return { ok: false, error: `Machine "${aliasCheck.value}": backend must be "podman" or "native"` };
+  const rawBackend = obj.backend === undefined ? "podman" : obj.backend;
+  if (rawBackend !== "podman") {
+    return { ok: false, error: formatUnsupportedRemoteBackendError(aliasCheck.value, rawBackend) };
   }
 
   const rawMaxPeers = obj.maxPeers === undefined ? DEFAULT_REMOTE_MAX_PEERS : obj.maxPeers;
@@ -563,7 +564,7 @@ export function normalizeRemoteMachineEntry(
       port: rawPort,
       user,
       ...(identityFile ? { identityFile } : {}),
-      backend: obj.backend,
+      backend: "podman",
       maxPeers: rawMaxPeers,
       enabled,
       tokenHash,

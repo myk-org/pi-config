@@ -26,12 +26,12 @@ import { createLogger } from "./logger.js";
 import {
   DEFAULT_SSH_PORT,
   REMOTE_MIN_PI_VERSION,
+  formatUnsupportedRemoteBackendError,
   parseRemoteWsUrl,
   shellQuotePosix,
   validateExplicitRemotePodmanImage,
   type BuildRemoteAttachOptions,
   type ProvisionRemoteHubConfigResult,
-  type RemoteMachineBackend,
   type RemoteMachineProbeResult,
   type RemoteMachineProbeVersions,
   type RemoteMachineRecord,
@@ -1354,7 +1354,7 @@ export async function rexExecScript(
 // ── Rex Reverse Hub Tunnel (`rex forward share`) ────────────────────
 
 export interface StartRexForwardOptions {
-  /** Bind address on remote server (`"127.0.0.1"` for native, `"*"` for Podman containers). */
+  /** Bind address on remote server (default `"*"` for Podman containers). */
   bindAddress?: string;
   /** Local hub host on this machine (default `"127.0.0.1"`). */
   localHubHost?: string;
@@ -1391,9 +1391,12 @@ export async function startRexForwardShare(
   if (!Number.isInteger(localHubPort) || localHubPort < 1 || localHubPort > 65535) {
     throw new Error(`Invalid local hub port for rex forward share: ${localHubPort}`);
   }
+  if ((machine.backend as unknown) !== "podman") {
+    throw new Error(formatUnsupportedRemoteBackendError(machine.host, machine.backend));
+  }
   const bin = deps.rexBin ?? REX_DEFAULT_BIN;
   const target = formatRexSshTarget(machine);
-  const bindAddress = opts.bindAddress ?? (machine.backend === "podman" ? "*" : "127.0.0.1");
+  const bindAddress = opts.bindAddress ?? "*";
   const localHost = opts.localHubHost ?? "127.0.0.1";
   const bearerToken = typeof opts.allowedBearerToken === "string" ? opts.allowedBearerToken.trim() : "";
 
@@ -1549,22 +1552,17 @@ export function buildRexAttachPlan(
   machine: Pick<RemoteMachineRecord, "host" | "port" | "user" | "backend">,
   opts: BuildRexAttachPlanOptions = {},
 ): RexAttachPlan {
+  if ((machine.backend as unknown) !== "podman") {
+    throw new Error(formatUnsupportedRemoteBackendError(machine.host, machine.backend));
+  }
   const target = formatRexSshTarget(machine);
   const remoteRexArgs: string[] = ["-S", target, "run", "--focus=true"];
 
-  if (machine.backend === "podman") {
-    const container = (opts.containerName ?? "").trim();
-    if (!container || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(container)) {
-      throw new Error(`Invalid container name for podman Rex attach: "${opts.containerName ?? ""}"`);
-    }
-    remoteRexArgs.push("--", "podman", "exec", "-it", container, "bash");
-  } else {
-    const ws = (opts.workspaceDir ?? "").trim();
-    if (ws && !CONTROL_CHAR_RE.test(ws)) {
-      remoteRexArgs.push("--cwd", ws);
-    }
-    remoteRexArgs.push("--", "/bin/sh", "-l");
+  const container = (opts.containerName ?? "").trim();
+  if (!container || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(container)) {
+    throw new Error(`Invalid container name for podman Rex attach: "${opts.containerName ?? ""}"`);
   }
+  remoteRexArgs.push("--", "podman", "exec", "-it", container, "bash");
   assertNoRexSecretEnvFlags(remoteRexArgs);
   const rexRemoteCommand = formatRexCommand(REX_DEFAULT_BIN, remoteRexArgs);
 
@@ -1647,12 +1645,6 @@ export async function executeRexAttach(
 
 // ── Rex Preflight Probe & Hub Config Provisioning ───────────────────
 
-function extractSemverToken(raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  const match = /\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/.exec(raw);
-  return match ? match[1]! : null;
-}
-
 function parseKeyValues(stdout: string): Map<string, string> {
   const map = new Map<string, string>();
   for (const line of stdout.split(/\r?\n/)) {
@@ -1664,26 +1656,17 @@ function parseKeyValues(stdout: string): Map<string, string> {
 }
 
 function buildRexRemoteProbeScript(
-  backend: RemoteMachineBackend,
   hubProbeUrl: string,
   podmanImage: string,
   skipDirectHubCheck: boolean,
 ): string {
   const quotedUrl = shellQuotePosix(hubProbeUrl);
   const quotedImage = shellQuotePosix(podmanImage);
-  const backendLines =
-    backend === "podman"
-      ? [
-          'printf "PODMAN_VER=%s\\n" "$(podman --version 2>/dev/null | head -n 1 || true)"',
-          `if command -v podman >/dev/null 2>&1 && podman image exists ${quotedImage} >/dev/null 2>&1; then printf "PODMAN_IMAGE_OK=1\\n"; else printf "PODMAN_IMAGE_OK=0\\n"; fi`,
-          'if command -v podman >/dev/null 2>&1; then printf "REMOTE_IMAGES=%s\\n" "$(podman images --format \'{{.Repository}}:{{.Tag}}\' localhost/pi-peer 2>/dev/null | tr \'\\r\\n\' \',\' | sed \'s/,$//\')"; fi',
-        ]
-      : [
-          'printf "NODE_VER=%s\\n" "$(node -v 2>/dev/null | head -n 1 || true)"',
-          'printf "PI_VER=%s\\n" "$(pi --version 2>/dev/null | head -n 1 || true)"',
-          'printf "GIT_VER=%s\\n" "$(git --version 2>/dev/null | head -n 1 || true)"',
-          'printf "UV_VER=%s\\n" "$(uv --version 2>/dev/null | head -n 1 || true)"',
-        ];
+  const backendLines = [
+    'printf "PODMAN_VER=%s\\n" "$(podman --version 2>/dev/null | head -n 1 || true)"',
+    `if command -v podman >/dev/null 2>&1 && podman image exists ${quotedImage} >/dev/null 2>&1; then printf "PODMAN_IMAGE_OK=1\\n"; else printf "PODMAN_IMAGE_OK=0\\n"; fi`,
+    'if command -v podman >/dev/null 2>&1; then printf "REMOTE_IMAGES=%s\\n" "$(podman images --format \'{{.Repository}}:{{.Tag}}\' localhost/pi-peer 2>/dev/null | tr \'\\r\\n\' \',\' | sed \'s/,$//\')"; fi',
+  ];
 
   const reverseProbe = skipDirectHubCheck
     ? ['printf "HUB_RC=0\\n"', 'printf "HUB_BODY={\\"ok\\":true,\\"via\\":\\"rex_forward\\"}\\n"']
@@ -1705,9 +1688,10 @@ function buildRexRemoteProbeScript(
 
 /**
  * Run bidirectional remote machine preflight strictly over Rex (NEVER falls back to SSH):
- * 1. Verifies BOTH local `rex` CLI and remote `rex server` (`whoami --json`).
- * 2. Verifies remote runtime tools (`podman` + image, or `node`/`pi`/`git`/`uv`).
- * 3. Verifies reverse hub connectivity (allowing loopback hub via Rex `forward share` reverse tunneling).
+ * 1. Rejects non-Podman backends fail-closed (remote machines require Podman).
+ * 2. Verifies BOTH local `rex` CLI and remote `rex server` (`whoami --json`).
+ * 3. Verifies remote `podman` and content-hashed `localhost/pi-peer:<hash>` image (zero host Node/Pi/Git checks).
+ * 4. Verifies reverse hub connectivity (allowing loopback hub via Rex `forward share` reverse tunneling).
  */
 export async function probeRemoteMachineViaRex(
   machine: RemoteMachineRecord,
@@ -1715,17 +1699,31 @@ export async function probeRemoteMachineViaRex(
   deps: RexDeps & { minPiVersion?: string; podmanImage?: string } = {},
 ): Promise<RemoteMachineProbeResult> {
   const startedAt = Date.now();
-  const minPiVersion = deps.minPiVersion ?? REMOTE_MIN_PI_VERSION;
   const podmanImage = (deps.podmanImage || "").trim();
   const versions: RemoteMachineProbeVersions = {};
   const errors: string[] = [];
+
+  if ((machine.backend as unknown) !== "podman") {
+    return {
+      ok: false,
+      alias: machine.alias,
+      backend: "podman",
+      rexOk: false,
+      backendOk: false,
+      reverseHubOk: false,
+      hubProbeUrl,
+      versions,
+      errors: [formatUnsupportedRemoteBackendError(machine.alias, machine.backend)],
+      latencyMs: Date.now() - startedAt,
+    };
+  }
 
   const bothEnds = await probeRexBothEnds(machine, deps);
   if (!bothEnds.ok) {
     return {
       ok: false,
       alias: machine.alias,
-      backend: machine.backend,
+      backend: "podman",
       rexStatus: bothEnds,
       rexOk: false,
       backendOk: false,
@@ -1737,11 +1735,11 @@ export async function probeRemoteMachineViaRex(
     };
   }
 
-  if (machine.backend === "podman" && !podmanImage) {
+  if (!podmanImage) {
     return {
       ok: false,
       alias: machine.alias,
-      backend: machine.backend,
+      backend: "podman",
       rexStatus: bothEnds,
       rexOk: true,
       backendOk: false,
@@ -1763,14 +1761,14 @@ export async function probeRemoteMachineViaRex(
     isLoopbackHub = false;
   }
 
-  const probeScript = buildRexRemoteProbeScript(machine.backend, hubProbeUrl, podmanImage, isLoopbackHub);
+  const probeScript = buildRexRemoteProbeScript(hubProbeUrl, podmanImage, isLoopbackHub);
   const execRes = await rexExecScript(machine, probeScript, { label: `probe-${machine.alias}` }, deps);
   if (!execRes.ok) {
     errors.push(execRes.error);
     return {
       ok: false,
       alias: machine.alias,
-      backend: machine.backend,
+      backend: "podman",
       rexStatus: bothEnds,
       rexOk: true,
       backendOk: false,
@@ -1784,38 +1782,14 @@ export async function probeRemoteMachineViaRex(
 
   const kv = parseKeyValues(execRes.stdout);
   let backendOk = true;
-  if (machine.backend === "podman") {
-    const podmanVer = kv.get("PODMAN_VER") || null;
-    versions.podman = podmanVer;
-    if (!podmanVer) {
-      backendOk = false;
-      errors.push(`Remote machine "${machine.alias}" (podman backend): "podman" was not found on PATH.`);
-    } else if (kv.get("PODMAN_IMAGE_OK") !== "1") {
-      backendOk = false;
-      errors.push(`Remote machine "${machine.alias}" (podman backend): image "${podmanImage}" not found.`);
-    }
-  } else {
-    versions.node = kv.get("NODE_VER") || null;
-    versions.pi = kv.get("PI_VER") || null;
-    versions.git = kv.get("GIT_VER") || null;
-    versions.uv = kv.get("UV_VER") || null;
-    if (!versions.node) {
-      backendOk = false;
-      errors.push(`Remote machine "${machine.alias}" (native backend): "node" was not found on PATH.`);
-    }
-    if (!versions.pi) {
-      backendOk = false;
-      errors.push(
-        `Remote machine "${machine.alias}" (native backend): "pi" was not found on PATH (requires >= ${minPiVersion}).`,
-      );
-    } else if (!extractSemverToken(versions.pi)) {
-      backendOk = false;
-      errors.push(`Remote machine "${machine.alias}" (native backend): could not parse pi version "${versions.pi}".`);
-    }
-    if (!versions.git) {
-      backendOk = false;
-      errors.push(`Remote machine "${machine.alias}" (native backend): "git" was not found on PATH.`);
-    }
+  const podmanVer = kv.get("PODMAN_VER") || null;
+  versions.podman = podmanVer;
+  if (!podmanVer) {
+    backendOk = false;
+    errors.push(`Remote machine "${machine.alias}" (podman backend): "podman" was not found on PATH.`);
+  } else if (kv.get("PODMAN_IMAGE_OK") !== "1") {
+    backendOk = false;
+    errors.push(`Remote machine "${machine.alias}" (podman backend): image "${podmanImage}" not found.`);
   }
 
   const hubRc = Number(kv.get("HUB_RC") ?? "1");
@@ -1832,23 +1806,18 @@ export async function probeRemoteMachineViaRex(
   }
 
   const remoteImagesRaw = kv.get("REMOTE_IMAGES") ?? "";
-  const remoteImages =
-    machine.backend === "podman" && remoteImagesRaw
-      ? parsePeerImageLines(remoteImagesRaw.replaceAll(",", "\n"))
-      : undefined;
+  const remoteImages = remoteImagesRaw
+    ? parsePeerImageLines(remoteImagesRaw.replaceAll(",", "\n"))
+    : undefined;
 
   return {
     ok: backendOk && reverseHubOk && errors.length === 0,
     alias: machine.alias,
-    backend: machine.backend,
+    backend: "podman",
     rexStatus: bothEnds,
-    ...(machine.backend === "podman" && podmanImage
-      ? {
-          targetImage: podmanImage,
-          imagePresent: kv.get("PODMAN_IMAGE_OK") === "1",
-          ...(remoteImages ? { remoteImages } : {}),
-        }
-      : {}),
+    targetImage: podmanImage,
+    imagePresent: kv.get("PODMAN_IMAGE_OK") === "1",
+    ...(remoteImages ? { remoteImages } : {}),
     rexOk: true,
     backendOk,
     reverseHubOk,
@@ -1886,12 +1855,12 @@ export async function syncRemotePodmanImageViaRex(
   const startedAt = Date.now();
   const logger = deps.logger ?? defaultLog;
 
-  if (machine.backend !== "podman") {
+  if ((machine.backend as unknown) !== "podman") {
     return {
       ok: false,
       alias: machine.alias,
       targetImage: null,
-      error: `Remote machine "${machine.alias}" uses runtime backend "${machine.backend}", not "podman".`,
+      error: formatUnsupportedRemoteBackendError(machine.alias, machine.backend),
       durationMs: Date.now() - startedAt,
     };
   }

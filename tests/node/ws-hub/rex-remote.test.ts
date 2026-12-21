@@ -415,7 +415,7 @@ describe("Rex-only enforcement", () => {
   });
 
   it("tears down remote peer strictly via rex send-key then block close", async () => {
-    const machine = makeMachine({ backend: "native" });
+    const machine = makeMachine({ backend: "podman" });
     const rexCalls: string[][] = [];
     const runRex: RexRunner = async (_bin, args) => {
       rexCalls.push([...args]);
@@ -1822,5 +1822,72 @@ describe("remote Rex peer kill planning", () => {
     assert.deepEqual(killCalls, [
       { entry, machine: machineRec, opts: { localHubHttpBaseUrl } },
     ]);
+  });
+});
+
+describe("Rex remote Podman-only fail-closed (#1962)", () => {
+  it("rejects backend: 'native' in probeRemoteMachineViaRex without invoking rex", async () => {
+    let rexCalled = false;
+    const legacyNative = {
+      ...makeMachine({ alias: "legacy-native" }),
+      backend: "native" as unknown as "podman",
+    };
+    const res = await probeRemoteMachineViaRex(legacyNative, "http://127.0.0.1:19192/api/health", {
+      podmanImage: "localhost/pi-peer:abc123",
+      runRex: async () => {
+        rexCalled = true;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.backendOk, false);
+    assert.equal(rexCalled, false);
+    assert.match(res.errors[0] ?? "", /unsandboxed remote backend "native" is disabled.*podman/i);
+  });
+
+  it("probeRemoteMachineViaRex checks podman only and never probes remote host node/pi/git/uv", async () => {
+    const scripts: string[] = [];
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args[0] === "version") return { exitCode: 0, stdout: "rex 0.9.0\n", stderr: "" };
+      if (args.includes("whoami")) return { exitCode: 0, stdout: '{"api_rev":1,"version":"0.9.0"}\n', stderr: "" };
+      if (args.includes("run")) {
+        const cIdx = args.indexOf("-c");
+        if (cIdx >= 0 && typeof args[cIdx + 1] === "string") {
+          scripts.push(args[cIdx + 1]!);
+        }
+        return { exitCode: 0, stdout: '{"block_id":"blk-probe"}\n', stderr: "" };
+      }
+      if (args.includes("capture")) {
+        return {
+          exitCode: 0,
+          stdout: "REX_OK=1\nPODMAN_VER=podman version 5.2.0\nPODMAN_IMAGE_OK=1\nREMOTE_IMAGES=localhost/pi-peer:abc123\nHUB_RC=0\nHUB_BODY={\"ok\":true}\n",
+          stderr: "",
+        };
+      }
+      if (args.includes("block") && args.includes("call")) {
+        return { exitCode: 0, stdout: '{"running":false,"last_exit":0}\n', stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+    const res = await probeRemoteMachineViaRex(makeMachine(), "http://127.0.0.1:19192/api/health", {
+      podmanImage: "localhost/pi-peer:abc123",
+      runRex,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.versions.podman, "podman version 5.2.0");
+    assert.equal(scripts.length, 1);
+    assert.match(scripts[0]!, /PODMAN_VER=/);
+    assert.doesNotMatch(scripts[0]!, /NODE_VER=|PI_VER=|GIT_VER=|UV_VER=/);
+  });
+
+  it("rejects backend: 'native' fail-closed in startRexForwardShare", async () => {
+    const legacyNative = {
+      ...makeMachine({ alias: "legacy-native" }),
+      backend: "native" as unknown as "podman",
+    };
+    await assert.rejects(
+      () => startRexForwardShare(legacyNative, 19192, { allowedBearerToken: "tok" }),
+      /unsandboxed remote backend "native" is disabled.*podman/i,
+    );
   });
 });

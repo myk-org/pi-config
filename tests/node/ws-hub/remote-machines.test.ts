@@ -14,6 +14,8 @@ import { WebSocket } from "ws";
 import {
   collectPlatformSafeConfigBundle,
   mintRemoteMachineToken,
+  normalizeRemoteMachineEntry,
+  normalizeRemoteMachinesList,
   parseRemoteWsUrl,
   resolveHubProbeUrlForRemote,
   verifyMachineToken,
@@ -554,10 +556,14 @@ describe("Rex builders, platform-safe config bundle, remote-hub daemon guard, an
     assert.ok(podmanAttach.includes("podman exec -it pi-peer-demo-worker bash"));
     assert.equal(podmanAttach.includes("ssh -F"), false);
 
-    const nativeMachine: RemoteMachineRecord = makeMachine({ backend: "native", host: "100.64.0.10", port: 22, user: "bob" }).machine;
-    const nativeAttach = buildRexAttachPlan(nativeMachine, { workspaceDir: "/srv/my'repo dir", env: {} }).command;
-    assert.ok(nativeAttach.startsWith("rex -S ssh://bob@100.64.0.10 run --focus=true"));
-    assert.equal(nativeAttach.includes("ssh -F"), false);
+    const legacyNativeMachine = {
+      ...makeMachine({ host: "100.64.0.10", port: 22, user: "bob" }).machine,
+      backend: "native" as unknown as "podman",
+    };
+    assert.throws(
+      () => buildRexAttachPlan(legacyNativeMachine, { containerName: "pi-peer-demo-worker", env: {} }),
+      /unsandboxed remote backend "native" is disabled.*podman/i,
+    );
   });
 
   it("collectPlatformSafeConfigBundle includes safe config files (auth.json 0o600) and excludes .env, ~/.ssh, node_modules, and symlinks", () => {
@@ -1077,47 +1083,46 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
     assert.ok(launchCall.stdin.includes(":/home/peer/.pi/agent:rw"));
     assert.ok(launchCall.stdin.includes("command -v wget"));
 
-    // Verify native runtime sync copies _runtime files via rex cp
-    const nativeMachine = makeMachine({ alias: "cpu-box", backend: "native", maxPeers: 2 }).machine;
-    let sawNativeRuntime = false;
+    // Verify legacy native remote machines are rejected fail-closed without calling Rex or minting a token
+    const legacyNativeMachine = {
+      ...makeMachine({ alias: "cpu-box", maxPeers: 2 }).machine,
+      backend: "native" as unknown as "podman",
+    };
+    let nativeProbeCalled = false;
+    let nativeMintCalled = false;
+    let nativeRexCalled = false;
     const nativeRes = await spawnRemoteSupervisedPeer({
       ...baseArgs,
       cname: "native-1",
       machineAlias: "cpu-box",
-      machines: [nativeMachine],
+      machines: [legacyNativeMachine],
       deps: {
-        probeRemoteMachine: async () => ({
-          ok: true,
-          alias: "cpu-box",
-          backend: "native",
-          rexOk: true,
-          backendOk: true,
-          reverseHubOk: true,
-          hubProbeUrl: "http://10.0.0.1:19192/api/health",
-          versions: {},
-          errors: [],
-          latencyMs: 1,
-        }),
+        probeRemoteMachine: async () => {
+          nativeProbeCalled = true;
+          throw new Error("should not probe native backend");
+        },
         resolveGitSpec: () => ({ ok: true, spec: { httpsUrl: "https://github.com/org/repo.git", branch: "main", headSha: "abc" } }),
         resolveGithubToken: () => "",
-        mintToken: async () => ({ tokenId: "tok-2", token: "raw-native-token" }),
+        mintToken: async () => {
+          nativeMintCalled = true;
+          return { tokenId: "tok-2", token: "raw-native-token" };
+        },
         revokeToken: async () => true,
         collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
         upsertSupervision: async () => true,
         rexDeps: {
-          runRex: makeMockRex((args) => {
-            if (args.includes("cp") && args.includes("-r")) {
-              const srcDir = args[args.length - 2] ?? "";
-              if (srcDir && fs.existsSync(path.join(srcDir, "_runtime", "scripts", "podman-peer-image.mjs"))) {
-                sawNativeRuntime = true;
-              }
-            }
-          }),
+          runRex: async () => {
+            nativeRexCalled = true;
+            return { exitCode: 0, stdout: "", stderr: "" };
+          },
         },
       },
     });
-    assert.equal(nativeRes.ok, true);
-    assert.equal(sawNativeRuntime, true);
+    assert.equal(nativeRes.ok, false);
+    assert.match(nativeRes.message, /unsandboxed remote backend "native" is disabled.*podman/i);
+    assert.equal(nativeProbeCalled, false);
+    assert.equal(nativeMintCalled, false);
+    assert.equal(nativeRexCalled, false);
 
     // Verify post-launch failure cleans up remote container and revokes token
     let revokedOnFail = false;
@@ -2561,5 +2566,197 @@ describe("remote_machines_enabled master toggle", () => {
     assert.equal(await closeCodePromise, 4003);
     assert.equal(rpcCalls, 0);
     assert.deepEqual(receivedAfterDisable, []);
+  });
+});
+
+describe("remote-machines Podman-only fail-closed (#1962)", () => {
+  it("rejects backend !== 'podman' in normalizeRemoteMachineEntry and defaults omitted backend to 'podman'", () => {
+    const { tokenHash } = mintRemoteMachineToken();
+    const base = {
+      alias: "gpu-box",
+      host: "100.64.0.12",
+      port: 22,
+      user: "dev",
+      tokenHash,
+    };
+
+    const nativeRes = normalizeRemoteMachineEntry({ ...base, backend: "native" });
+    assert.equal(nativeRes.ok, false);
+    if (!nativeRes.ok) {
+      assert.match(nativeRes.error, /unsandboxed remote backend "native" is disabled.*podman/i);
+    }
+
+    for (const invalidBackend of ["docker", "", null, 42]) {
+      const badRes = normalizeRemoteMachineEntry({ ...base, backend: invalidBackend });
+      assert.equal(badRes.ok, false);
+      if (!badRes.ok) {
+        assert.match(badRes.error, /unsandboxed remote backend .* is disabled.*podman/i);
+      }
+    }
+
+    const omittedRes = normalizeRemoteMachineEntry(base);
+    assert.equal(omittedRes.ok, true);
+    if (omittedRes.ok) {
+      assert.equal(omittedRes.value.backend, "podman");
+    }
+
+    const podmanRes = normalizeRemoteMachineEntry({ ...base, backend: "podman" });
+    assert.equal(podmanRes.ok, true);
+    if (podmanRes.ok) {
+      assert.equal(podmanRes.value.backend, "podman");
+    }
+  });
+
+  it("rejects legacy native entries in strict mode and drops them in lenient mode in normalizeRemoteMachinesList", () => {
+    const { tokenHash } = mintRemoteMachineToken();
+    const list = [
+      { alias: "podman-box", host: "100.64.0.12", port: 22, user: "dev", backend: "podman", tokenHash },
+      { alias: "native-box", host: "100.64.0.13", port: 22, user: "dev", backend: "native", tokenHash },
+    ];
+
+    const strictRes = normalizeRemoteMachinesList(list, { mode: "strict" });
+    assert.equal(strictRes.ok, false);
+    if (!strictRes.ok) {
+      assert.match(strictRes.error, /unsandboxed remote backend "native" is disabled.*podman/i);
+    }
+
+    const warnings: string[] = [];
+    const lenientRes = normalizeRemoteMachinesList(list, {
+      mode: "lenient",
+      logger: { warn: (msg) => warnings.push(String(msg)) },
+    });
+    assert.equal(lenientRes.ok, true);
+    if (lenientRes.ok) {
+      assert.deepEqual(lenientRes.value.map((m) => m.alias), ["podman-box"]);
+    }
+    assert.ok(warnings.some((w) => w.includes("remote_machine_entry_skipped")));
+  });
+
+  it("rejects backend: 'native' fail-closed in machines.add and defaults omitted backend to 'podman'", async () => {
+    let machines: RemoteMachineRecord[] = [];
+    const server = await startServer({
+      machinesOptions: {
+        isEnabled: () => true,
+        loadMachines: () => machines,
+        saveMachines: (next) => {
+          machines = next;
+          return { ok: true };
+        },
+        provisionMachineFn: async () => ({
+          ok: true,
+          remoteSettingsPath: "/home/dev/.pi/pi-config-settings.json",
+          hubWsUrl: "ws://10.0.0.1:19192",
+        }),
+      },
+    });
+    const nowIso = new Date().toISOString();
+    server.sessionsHandler.onPeerHello?.({
+      sessionId: "tui-podman-only",
+      project: "proj",
+      cwd: process.cwd(),
+      machine: "local",
+      backend: "native",
+      status: "idle",
+      capabilities: [],
+      supervised: false,
+      connectedAt: nowIso,
+      lastSeenAt: nowIso,
+    });
+    const tuiCtx = {
+      callerRole: "peer" as const,
+      callerSessionId: "tui-podman-only",
+      remoteCaller: false,
+      isLoopback: true,
+      broadcastEvent: () => {},
+      callPeerRpc: async () => { throw new Error("unused"); },
+      forwardToPeer: async () => { throw new Error("unused"); },
+    };
+
+    await assert.rejects(
+      async () =>
+        await server.machinesHandler.onRpc!(tuiCtx, {
+          type: "rpc.request",
+          msgId: "add-native-1",
+          domain: "machines",
+          method: "machines.add",
+          params: {
+            alias: "native-box",
+            host: "100.64.0.20",
+            user: "dev",
+            backend: "native",
+            _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+              action: "machines.add",
+              binding: buildSettingsRpcSessionBinding("tui-podman-only"),
+            }),
+          },
+        }),
+      (err: any) =>
+        err?.code === "invalid_request" &&
+        /unsandboxed remote backend "native" is disabled.*podman/i.test(String(err?.message)),
+    );
+    assert.equal(machines.length, 0);
+
+    const added: any = await server.machinesHandler.onRpc!(tuiCtx, {
+      type: "rpc.request",
+      msgId: "add-default-podman-1",
+      domain: "machines",
+      method: "machines.add",
+      params: {
+        alias: "podman-box",
+        host: "100.64.0.21",
+        user: "dev",
+        _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+          action: "machines.add",
+          binding: buildSettingsRpcSessionBinding("tui-podman-only"),
+        }),
+      },
+    });
+    assert.equal(added.ok, true);
+    assert.equal(added.machine.backend, "podman");
+    assert.equal(added.machine.port, 22);
+    assert.equal(machines.length, 1);
+    assert.equal(machines[0]?.backend, "podman");
+  });
+
+  it("rejects legacy native records fail-closed in machines.probe, machines.attach, and machines.sync_image", async () => {
+    const legacyNative = {
+      ...makeMachine({ alias: "legacy-native" }).machine,
+      backend: "native" as unknown as "podman",
+    };
+    let probeFnCalled = false;
+    const handler = createMachinesHandler({
+      isEnabled: () => true,
+      loadMachines: () => [legacyNative],
+      probeMachineFn: async () => {
+        probeFnCalled = true;
+        throw new Error("should not run probeFn for native machine");
+      },
+    });
+    const ctx = {
+      callerRole: "client" as const,
+      callerSessionId: "client-1",
+      remoteCaller: false,
+      isLoopback: true,
+      broadcastEvent: () => {},
+      callPeerRpc: async () => { throw new Error("unused"); },
+      forwardToPeer: async () => { throw new Error("unused"); },
+    };
+
+    for (const method of ["machines.probe", "machines.attach", "machines.sync_image"] as const) {
+      await assert.rejects(
+        async () =>
+          await handler.onRpc!(ctx, {
+            type: "rpc.request",
+            msgId: `req-${method}`,
+            domain: "machines",
+            method,
+            params: { alias: "legacy-native", containerName: "pi-peer-demo-w1" },
+          }),
+        (err: any) =>
+          err?.code === "invalid_request" &&
+          /unsandboxed remote backend "native" is disabled.*podman/i.test(String(err?.message)),
+      );
+    }
+    assert.equal(probeFnCalled, false);
   });
 });

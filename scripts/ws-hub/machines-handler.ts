@@ -39,6 +39,7 @@ import {
   DEFAULT_REMOTE_MAX_PEERS,
   DEFAULT_SSH_PORT,
   buildRemoteMachineImageStatusView,
+  formatUnsupportedRemoteBackendError,
   mintRemoteMachineToken,
   normalizeRemoteMachineEntry,
   normalizeRemoteMachinesList,
@@ -271,35 +272,47 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
   const probeFn =
     opts.probeMachineFn ??
     (async (machine: RemoteMachineRecord, hubProbeUrl: string) => {
-      let podmanImage: string | undefined;
-      if (machine.backend === "podman") {
-        try {
-          const baseImage = defaultLoadPodmanBaseImage();
-          const targetImg = await resolvePeerImageFn({
-            ...(baseImage ? { baseImage } : {}),
-            minVersion: MIN_PI_VERSION,
-          });
-          podmanImage = targetImg.tag;
-        } catch (err: unknown) {
-          const detail = err instanceof Error ? err.message : String(err);
-          return {
-            ok: false,
-            alias: machine.alias,
-            backend: machine.backend,
-            rexOk: false,
-            backendOk: false,
-            reverseHubOk: false,
-            hubProbeUrl,
-            versions: {},
-            errors: [`Failed to resolve content-hashed Podman peer image for Rex probe on "${machine.alias}": ${detail}`],
-            latencyMs: 0,
-          };
-        }
+      if ((machine.backend as unknown) !== "podman") {
+        return {
+          ok: false,
+          alias: machine.alias,
+          backend: "podman" as const,
+          rexOk: false,
+          backendOk: false,
+          reverseHubOk: false,
+          hubProbeUrl,
+          versions: {},
+          errors: [formatUnsupportedRemoteBackendError(machine.alias, machine.backend)],
+          latencyMs: 0,
+        };
+      }
+      let podmanImage: string;
+      try {
+        const baseImage = defaultLoadPodmanBaseImage();
+        const targetImg = await resolvePeerImageFn({
+          ...(baseImage ? { baseImage } : {}),
+          minVersion: MIN_PI_VERSION,
+        });
+        podmanImage = targetImg.tag;
+      } catch (err: unknown) {
+        const detail = err instanceof Error ? err.message : String(err);
+        return {
+          ok: false,
+          alias: machine.alias,
+          backend: "podman" as const,
+          rexOk: false,
+          backendOk: false,
+          reverseHubOk: false,
+          hubProbeUrl,
+          versions: {},
+          errors: [`Failed to resolve content-hashed Podman peer image for Rex probe on "${machine.alias}": ${detail}`],
+          latencyMs: 0,
+        };
       }
       return await probeRemoteMachineViaRex(machine, hubProbeUrl, {
         ...rexDeps,
         minPiVersion: MIN_PI_VERSION,
-        ...(podmanImage ? { podmanImage } : {}),
+        podmanImage,
       });
     });
   const syncImageFn =
@@ -504,19 +517,15 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     const targetTag =
       listOpts.targetTag !== undefined
         ? listOpts.targetTag
-        : machines.some((m) => m.backend === "podman")
+        : machines.length > 0
           ? resolveTargetImageTag()
           : null;
     return machines.map((m) => ({
       ...redactRemoteMachine(m, { remoteCaller: listOpts.remoteCaller }),
       activePeers: peerCounts.get(m.alias) ?? 0,
-      ...(m.backend === "podman"
-        ? {
-            imageStatus: buildRemoteMachineImageStatusView(m.alias, targetTag, persistedStatuses, {
-              remoteCaller: listOpts.remoteCaller,
-            }),
-          }
-        : {}),
+      imageStatus: buildRemoteMachineImageStatusView(m.alias, targetTag, persistedStatuses, {
+        remoteCaller: listOpts.remoteCaller,
+      }),
     }));
   }
 
@@ -530,10 +539,10 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     if (!machine) {
       throw makeRpcError("not_found", `Remote machine "${aliasCheck.value}" not found`);
     }
-    if (machine.backend !== "podman") {
+    if ((machine.backend as unknown) !== "podman") {
       throw makeRpcError(
         "invalid_request",
-        `Remote machine "${machine.alias}" uses backend "${machine.backend}", not "podman".`,
+        formatUnsupportedRemoteBackendError(machine.alias, machine.backend),
       );
     }
 
@@ -953,13 +962,19 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           if (!machine) {
             throw makeRpcError("not_found", `Remote machine "${aliasCheck.value}" not found`);
           }
+          if ((machine.backend as unknown) !== "podman") {
+            throw makeRpcError(
+              "invalid_request",
+              formatUnsupportedRemoteBackendError(machine.alias, machine.backend),
+            );
+          }
           const bind = opts.getHubBind?.() ?? "127.0.0.1";
           const port = opts.getHubPort?.() ?? 19192;
           const probeTarget = resolveHubProbeUrlForRemote({ bind, port });
           const hubProbeUrl = probeTarget.ok ? probeTarget.probeUrl : `http://${bind}:${port}/api/health`;
           const probeStartedAt = new Date().toISOString();
           const probeRes = await probeFn(machine, hubProbeUrl);
-          if (machine.backend === "podman") {
+          {
             const prev = readRemoteMachineImageStatuses(opts.imageStatusPath)[machine.alias];
             const resolvedTarget = probeRes.targetImage ?? resolveTargetImageTag() ?? prev?.targetImage ?? null;
             const supersededBySync =
@@ -1074,6 +1089,12 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           if (!machine) {
             throw makeRpcError("not_found", `Remote machine "${aliasCheck.value}" not found`);
           }
+          if ((machine.backend as unknown) !== "podman") {
+            throw makeRpcError(
+              "invalid_request",
+              formatUnsupportedRemoteBackendError(machine.alias, machine.backend),
+            );
+          }
           const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
           const liveRexBlock = isRemote
             ? null
@@ -1083,7 +1104,6 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
               });
           const plan = buildRexAttachPlan(machine, {
             containerName: typeof p.containerName === "string" ? p.containerName : undefined,
-            workspaceDir: typeof p.workspaceDir === "string" ? p.workspaceDir : undefined,
             preferMode: p.preferMode === "window" ? "window" : "split",
             rexBlock: liveRexBlock,
             remoteCaller: isRemote,
