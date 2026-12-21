@@ -2721,6 +2721,189 @@ describe("Rex native detached blocks, 0-window pi-peers session, hosts registry 
     assert.equal(stored.length, 1);
     clearRexHostsCache({ runRex });
   });
+
+  function makeInPlaceRenameFixture() {
+    const oldMachine = makeMachine({ alias: "mediaserver", user: "dev", host: "192.168.10.44", port: 22 });
+    const renamedMachine = makeMachine({ alias: "storage-box", user: "dev", host: "192.168.10.44", port: 22 });
+    const registry = makeHostRegistryFixture([
+      {
+        id: "host:uuid-1",
+        label: "mediaserver",
+        endpoints: ["ssh://dev@192.168.10.44"],
+        managed_by: REX_HOST_MANAGED_BY,
+        custom_meta: "keep-me",
+      },
+    ]);
+    return { oldMachine, renamedMachine, ...registry };
+  }
+
+  it("syncRexHostEntry reuses existing id on in-place rename (#2006)", async () => {
+    const { renamedMachine, runRex } = makeInPlaceRenameFixture();
+    const res = await syncRexHostEntry(renamedMachine, { runRex, previousAlias: "mediaserver" });
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.created, false);
+      assert.equal(res.renamedInPlace, true);
+      assert.equal(res.host.id, "host:uuid-1");
+      assert.equal(res.host.label, "storage-box");
+      assert.equal(res.host["custom_meta"], "keep-me");
+    }
+    clearRexHostsCache({ runRex });
+  });
+
+  it("syncRexHostEntry updates stored host registry with a single hosts.put on in-place rename (#2006)", async () => {
+    const { renamedMachine, stored, seenMethods, runRex } = makeInPlaceRenameFixture();
+    const res = await syncRexHostEntry(renamedMachine, { runRex, previousAlias: "mediaserver" });
+    assert.equal(res.ok, true);
+    assert.equal(seenMethods.filter((m) => m === "hosts.put").length, 1);
+    assert.equal(seenMethods.filter((m) => m === "hosts.remove").length, 0);
+    assert.equal(stored.length, 1);
+    assert.equal(stored[0]?.["id"], "host:uuid-1");
+    assert.equal(stored[0]?.["label"], "storage-box");
+    clearRexHostsCache({ runRex });
+  });
+
+  it("syncRexHostEntry refreshes resolveRexServerTarget cache after in-place rename (#2006)", async () => {
+    const { oldMachine, renamedMachine, runRex } = makeInPlaceRenameFixture();
+    assert.equal(await resolveRexServerTarget(oldMachine, { runRex, refresh: true }), "mediaserver");
+    const res = await syncRexHostEntry(renamedMachine, { runRex, previousAlias: "mediaserver" });
+    assert.equal(res.ok, true);
+    assert.equal(await resolveRexServerTarget(renamedMachine, { runRex }), "storage-box");
+    assert.equal(await resolveRexServerTarget(oldMachine, { runRex }), "ssh://dev@192.168.10.44");
+    clearRexHostsCache({ runRex });
+  });
+
+  it("syncRexHostEntry routes rexRunBlock via renamed alias after in-place rename (#2006)", async () => {
+    const { oldMachine, renamedMachine, seenTargets, runRex } = makeInPlaceRenameFixture();
+    assert.equal(await resolveRexServerTarget(oldMachine, { runRex, refresh: true }), "mediaserver");
+    const res = await syncRexHostEntry(renamedMachine, { runRex, previousAlias: "mediaserver" });
+    assert.equal(res.ok, true);
+    seenTargets.length = 0;
+    const renamedRun = await rexRunBlock(renamedMachine, ["echo", "renamed"], { label: "renamed-op" }, { runRex });
+    const oldRun = await rexRunBlock(oldMachine, ["echo", "old"], { label: "old-op" }, { runRex });
+    assert.equal(renamedRun.ok, true);
+    assert.equal(oldRun.ok, true);
+    assert.equal(seenTargets.includes("storage-box"), true);
+    assert.equal(seenTargets.includes("ssh://dev@192.168.10.44"), true);
+    assert.equal(seenTargets.includes("mediaserver"), false);
+    clearRexHostsCache({ runRex });
+  });
+
+  it("syncRexHostEntry performs case-only rename in place preserving id (#2006)", async () => {
+    const machine = makeMachine({ alias: "MediaServer", user: "dev", host: "192.168.10.44", port: 22 });
+    const { seenMethods, runRex } = makeHostRegistryFixture([
+      {
+        id: "host:uuid-case",
+        label: "mediaserver",
+        endpoints: ["ssh://dev@192.168.10.44"],
+        managed_by: REX_HOST_MANAGED_BY,
+      },
+    ]);
+    const res = await syncRexHostEntry(machine, { runRex, previousAlias: "mediaserver" });
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.created, false);
+      assert.equal(res.renamedInPlace, true);
+      assert.equal(res.host.id, "host:uuid-case");
+      assert.equal(res.host.label, "MediaServer");
+    }
+    assert.equal(seenMethods.filter((m) => m === "hosts.put").length, 1);
+    assert.equal(seenMethods.filter((m) => m === "hosts.remove").length, 0);
+    clearRexHostsCache({ runRex });
+  });
+
+  it("syncRexHostEntry refuses to overwrite a user-owned Rex host at target label even when previousAlias is managed (#2006)", async () => {
+    const machine = makeMachine({ alias: "storage-box", user: "dev", host: "192.168.10.44", port: 22 });
+    const { stored, seenMethods, runRex } = makeHostRegistryFixture([
+      {
+        id: "host:managed-1",
+        label: "mediaserver",
+        endpoints: ["ssh://dev@192.168.10.44"],
+        managed_by: REX_HOST_MANAGED_BY,
+      },
+      {
+        id: "host:user-1",
+        label: "storage-box",
+        endpoints: ["storage-box.tail1234.ts.net"],
+        added_from: "rex-app",
+      },
+    ]);
+    const res = await syncRexHostEntry(machine, { runRex, previousAlias: "mediaserver" });
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.match(res.error, /user-managed Rex host/i);
+    }
+    assert.equal(seenMethods.filter((m) => m === "hosts.put").length, 0);
+    assert.equal(seenMethods.filter((m) => m === "hosts.remove").length, 0);
+    assert.equal(stored.length, 2);
+    assert.deepEqual(stored[0], {
+      id: "host:managed-1",
+      label: "mediaserver",
+      endpoints: ["ssh://dev@192.168.10.44"],
+      managed_by: REX_HOST_MANAGED_BY,
+    });
+    assert.deepEqual(stored[1], {
+      id: "host:user-1",
+      label: "storage-box",
+      endpoints: ["storage-box.tail1234.ts.net"],
+      added_from: "rex-app",
+    });
+    clearRexHostsCache({ runRex });
+  });
+
+  it("syncRexHostEntry refuses to hijack a user-owned Rex host at previousAlias (#2006)", async () => {
+    const machine = makeMachine({ alias: "storage-box", user: "dev", host: "192.168.10.44", port: 22 });
+    const { stored, runRex } = makeHostRegistryFixture([
+      {
+        id: "host:user-prev",
+        label: "mediaserver",
+        endpoints: ["mediaserver.tail1234.ts.net"],
+        added_from: "rex-app",
+      },
+    ]);
+    const res = await syncRexHostEntry(machine, { runRex, previousAlias: "mediaserver" });
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.created, true);
+      assert.equal(res.renamedInPlace, false);
+      assert.notEqual(res.host.id, "host:user-prev");
+      assert.equal(res.host.label, "storage-box");
+    }
+    assert.equal(stored.length, 2);
+    assert.deepEqual(stored[0], {
+      id: "host:user-prev",
+      label: "mediaserver",
+      endpoints: ["mediaserver.tail1234.ts.net"],
+      added_from: "rex-app",
+    });
+    clearRexHostsCache({ runRex });
+  });
+
+  it("syncRexHostEntry updates existing managed target entry when target alias already exists (#2006)", async () => {
+    const machine = makeMachine({ alias: "storage-box", user: "dev", host: "192.168.10.44", port: 22 });
+    const { runRex } = makeHostRegistryFixture([
+      {
+        id: "host:old-1",
+        label: "mediaserver",
+        endpoints: ["ssh://dev@192.168.10.44"],
+        managed_by: REX_HOST_MANAGED_BY,
+      },
+      {
+        id: "host:target-2",
+        label: "storage-box",
+        endpoints: ["ssh://dev@192.168.10.99"],
+        managed_by: REX_HOST_MANAGED_BY,
+      },
+    ]);
+    const res = await syncRexHostEntry(machine, { runRex, previousAlias: "mediaserver" });
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.created, false);
+      assert.equal(res.renamedInPlace, false);
+      assert.equal(res.host.id, "host:target-2");
+    }
+    clearRexHostsCache({ runRex });
+  });
 });
 
 describe("Remote Podman peer directory teardown cleanup (#2004)", () => {

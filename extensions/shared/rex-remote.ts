@@ -203,7 +203,7 @@ export type ListRexHostsResult =
   | { ok: false; hosts: []; command: string; exitCode: number; stderr: string; error: string };
 
 export type SyncRexHostResult =
-  | { ok: true; host: RexHostEntry; hash: string | null; created: boolean; command: string }
+  | { ok: true; host: RexHostEntry; hash: string | null; created: boolean; renamedInPlace: boolean; command: string }
   | { ok: false; command: string; exitCode: number; stderr: string; error: string };
 
 export type RemoveRexHostResult =
@@ -1841,12 +1841,15 @@ export function findMatchingRexRemoteHost(
  */
 export async function syncRexHostEntry(
   machine: Pick<RemoteMachineRecord, "alias" | "user" | "host" | "port">,
-  deps: RexDeps & { hostId?: string | null } = {},
+  deps: RexDeps & { hostId?: string | null; previousAlias?: string | null } = {},
 ): Promise<SyncRexHostResult> {
   const log = deps.logger ?? defaultLog;
   const bin = deps.rexBin ?? REX_DEFAULT_BIN;
   const runRex = deps.runRex ?? defaultRunRex;
   const label = machine.alias.trim();
+  const labelLower = label.toLowerCase();
+  const prevAlias = typeof deps.previousAlias === "string" ? deps.previousAlias.trim() : "";
+  const prevAliasLower = prevAlias.toLowerCase();
   if (!label || CONTROL_CHAR_RE.test(label) || label.length > 64) {
     const msg = `Invalid Rex host label: "${machine.alias}"`;
     log.warn?.("rex_host_sync_invalid_label", { alias: machine.alias });
@@ -1872,13 +1875,13 @@ export async function syncRexHostEntry(
     };
   }
 
-  const existing = listRes.hosts.find((h) => h.label.toLowerCase() === label.toLowerCase());
-  if (existing && !isPiConfigManagedRexHost(existing)) {
+  const existingAtTarget = listRes.hosts.find((h) => h.label.toLowerCase() === labelLower);
+  if (existingAtTarget && !isPiConfigManagedRexHost(existingAtTarget)) {
     const detail = `Rex host label "${label}" is already owned by a user-managed Rex host entry; refusing to overwrite it.`;
     log.warn?.("rex_host_sync_unowned_collision", {
       alias: label,
-      existingId: existing.id ?? null,
-      source: existing.source ?? null,
+      existingId: existingAtTarget.id ?? null,
+      source: existingAtTarget.source ?? null,
     });
     return {
       ok: false,
@@ -1889,9 +1892,35 @@ export async function syncRexHostEntry(
     };
   }
 
+  let sourceEntry: RexHostEntry | undefined = existingAtTarget;
+  let renamedInPlace = false;
+  if (!existingAtTarget && prevAlias.length > 0 && prevAliasLower !== labelLower) {
+    const prevEntry = listRes.hosts.find((h) => h.label.toLowerCase() === prevAliasLower);
+    if (prevEntry && !isPiConfigManagedRexHost(prevEntry)) {
+      log.warn?.("rex_host_sync_previous_unowned", {
+        previousAlias: prevAlias,
+        alias: label,
+        existingId: prevEntry.id ?? null,
+        source: prevEntry.source ?? null,
+      });
+    } else if (prevEntry && typeof prevEntry.id === "string" && prevEntry.id.trim().length > 0) {
+      sourceEntry = prevEntry;
+      renamedInPlace = true;
+    }
+  } else if (
+    existingAtTarget &&
+    prevAlias.length > 0 &&
+    prevAlias !== label &&
+    prevAliasLower === labelLower &&
+    typeof existingAtTarget.id === "string" &&
+    existingAtTarget.id.trim().length > 0
+  ) {
+    renamedInPlace = true;
+  }
+
   const preservedFields: Record<string, unknown> = {};
-  if (existing) {
-    for (const [k, v] of Object.entries(existing)) {
+  if (sourceEntry) {
+    for (const [k, v] of Object.entries(sourceEntry)) {
       if (k === "source" || k === "updated_at") continue;
       preservedFields[k] = v;
     }
@@ -1903,7 +1932,7 @@ export async function syncRexHostEntry(
     added_from: typeof preservedFields.added_from === "string" && preservedFields.added_from ? preservedFields.added_from : REX_HOST_MANAGED_BY,
     managed_by: REX_HOST_MANAGED_BY,
     ...(hostId ? { host_id: hostId } : {}),
-    ...(existing?.id ? { id: existing.id } : {}),
+    ...(sourceEntry?.id ? { id: sourceEntry.id } : {}),
   };
 
   const args = ["api", "call", "hosts.put", JSON.stringify({ host: hostPayload })] as const;
@@ -1949,15 +1978,20 @@ export async function syncRexHostEntry(
 
   // Refresh in-memory host caches for this runner.
   rexHostsByRunner.delete(runRex);
+  if (renamedInPlace && prevAlias && prevAliasLower !== storedEntry.label.toLowerCase()) {
+    deleteSyncedRexHost(runRex, prevAlias);
+  }
   recordSyncedRexHost(runRex, storedEntry.label, endpoint);
   log.info?.("rex_host_synced", {
     alias: storedEntry.label,
     endpoint,
     id: storedEntry.id ?? null,
     hostId: storedEntry.host_id ?? null,
-    created: !existing?.id,
+    created: !sourceEntry?.id,
+    renamedInPlace,
+    ...(renamedInPlace ? { previousAlias: prevAlias } : {}),
   });
-  return { ok: true, host: storedEntry, hash, created: !existing?.id, command };
+  return { ok: true, host: storedEntry, hash, created: !sourceEntry?.id, renamedInPlace, command };
 }
 
 /**

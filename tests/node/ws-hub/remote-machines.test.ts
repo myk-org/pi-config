@@ -23,10 +23,13 @@ import {
   type RemoteMachineRecord,
 } from "../../../extensions/shared/remote-machines.ts";
 import {
+  REX_HOST_MANAGED_BY,
   buildRexAttachPlan,
   buildRexMachineConnectCommand,
+  clearRexHostsCache,
   probeRemoteMachineViaRex,
   provisionRemoteHubConfigViaRex,
+  type RexDeps,
   type RexRunner,
 } from "../../../extensions/shared/rex-remote.ts";
 import {
@@ -77,7 +80,7 @@ import {
   type StartPiWsServerOptions,
 } from "../../../scripts/pi-ws-server.ts";
 import { parseWsHubMessage, type WsHubSessionRecord } from "../../../extensions/shared/ws-hub-protocol.ts";
-import { createMachinesHandler } from "../../../scripts/ws-hub/machines-handler.ts";
+import { createMachinesHandler, type MachinesHandlerOptions } from "../../../scripts/ws-hub/machines-handler.ts";
 
 const servers: PiWsServerHandle[] = [];
 const pidiffServers: PidiffServerHandle[] = [];
@@ -3746,6 +3749,8 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
       updateSyncTimeoutMs?: number;
       provisionDelayMs?: number;
       rexHostRegistrySync?: boolean;
+      rexDeps?: RexDeps;
+      probeMachineFn?: MachinesHandlerOptions["probeMachineFn"];
       syncRexHostFn?: (machine: RemoteMachineRecord, hostId?: string | null) => Promise<void>;
       removeRexHostFn?: (alias: string) => Promise<void>;
     } = {},
@@ -3781,6 +3786,8 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
       },
       sessionsHandler: fakeSessionsHandler,
       rexHostRegistrySync: extraOpts.rexHostRegistrySync ?? false,
+      ...(extraOpts.rexDeps ? { rexDeps: extraOpts.rexDeps } : {}),
+      ...(extraOpts.probeMachineFn ? { probeMachineFn: extraOpts.probeMachineFn } : {}),
       ...(extraOpts.syncRexHostFn ? { syncRexHostFn: extraOpts.syncRexHostFn } : {}),
       ...(extraOpts.removeRexHostFn ? { removeRexHostFn: extraOpts.removeRexHostFn } : {}),
       ...(extraOpts.poolActiveByAlias
@@ -4348,6 +4355,440 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
     assert.equal(res2.ok, true);
     assert.equal(state.list[0]?.alias, "box-c");
     assert.deepEqual(Array.from(liveRexHosts), ["box-c"]);
+  });
+
+  function makeInMemoryRexRegistry(initialHosts: Array<Record<string, unknown>>) {
+    const stored: Array<Record<string, unknown>> = initialHosts.map((h) => ({ ...h }));
+    const putCalls: Array<Record<string, unknown>> = [];
+    const removeCalls: Array<{ id?: string }> = [];
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args[0] === "api" && args[1] === "call") {
+        const method = args[2] ?? "";
+        if (method === "hosts.list") {
+          return { exitCode: 0, stdout: JSON.stringify({ hosts: stored, hash: "hash-1" }), stderr: "" };
+        }
+        if (method === "hosts.put") {
+          const body = JSON.parse(args[3] ?? "{}") as { host: Record<string, unknown> };
+          putCalls.push({ ...body.host });
+          const id = typeof body.host["id"] === "string" ? body.host["id"] : `host:id-${stored.length + 1}`;
+          const rec = { ...body.host, id, updated_at: "2026-12-21T00:00:00Z" };
+          const idx = stored.findIndex((h) => h["id"] === id);
+          if (idx >= 0) stored[idx] = rec;
+          else stored.push(rec);
+          return { exitCode: 0, stdout: JSON.stringify({ host: rec, hash: "hash-2" }), stderr: "" };
+        }
+        if (method === "hosts.remove") {
+          const body = JSON.parse(args[3] ?? "{}") as { id?: string };
+          removeCalls.push({ ...body });
+          const idx = stored.findIndex((h) => h["id"] === body.id);
+          const removed = idx >= 0;
+          if (idx >= 0) stored.splice(idx, 1);
+          return { exitCode: 0, stdout: JSON.stringify({ removed, hash: "hash-3" }), stderr: "" };
+        }
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+    return { stored, putCalls, removeCalls, runRex };
+  }
+
+  function setupRexSyncRpcFixture(
+    initialHosts: Array<Record<string, unknown>>,
+    opts: {
+      alias?: string;
+      probeMachineFn?: NonNullable<Parameters<typeof setupUpdateHandler>[1]>["probeMachineFn"];
+    } = {},
+  ) {
+    const rec = makeMachine({
+      alias: opts.alias ?? "box-idle",
+      user: "dev",
+      host: "192.168.10.44",
+      port: 22,
+      maxPeers: 4,
+    });
+    const registry = makeInMemoryRexRegistry(initialHosts);
+    const { handler, secret, tuiCtx } = setupUpdateHandler([rec.machine], {
+      rexHostRegistrySync: true,
+      rexDeps: { runRex: registry.runRex },
+      ...(opts.probeMachineFn ? { probeMachineFn: opts.probeMachineFn } : {}),
+    });
+    const auth = (action: string) =>
+      mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+        action,
+        binding: buildSettingsRpcSessionBinding("tui-edit-session"),
+        secret,
+      });
+    const callRpc = (method: string, params: Record<string, unknown>, msgId = `rpc-${method}`) =>
+      handler.onRpc!(tuiCtx, {
+        type: "rpc.request",
+        msgId,
+        domain: "machines",
+        method,
+        params,
+      }) as Promise<any>;
+    return { ...registry, auth, callRpc };
+  }
+
+  it("machines.update renames managed Rex host in place via hosts.put preserving previous id (#2006)", async () => {
+    const { stored, putCalls, runRex, auth, callRpc } = setupRexSyncRpcFixture([
+      {
+        id: "host:uuid-rename-1",
+        label: "box-idle",
+        endpoints: ["ssh://dev@192.168.10.44"],
+        managed_by: REX_HOST_MANAGED_BY,
+      },
+    ]);
+
+    const res = await callRpc(
+      "machines.update",
+      { alias: "box-idle", nextAlias: "box-idle-renamed", _settingsAuth: auth("machines.update") },
+      "upd-atomic-rename-1",
+    );
+    assert.equal(res.ok, true);
+    assert.equal(putCalls.length, 1);
+    assert.equal(putCalls[0]?.["id"], "host:uuid-rename-1");
+    assert.equal(putCalls[0]?.["label"], "box-idle-renamed");
+    assert.equal(stored.length, 1);
+    assert.equal(stored[0]?.["id"], "host:uuid-rename-1");
+    assert.equal(stored[0]?.["label"], "box-idle-renamed");
+    clearRexHostsCache({ runRex });
+  });
+
+  it("machines.update skips hosts.remove after in-place Rex host rename (#2006)", async () => {
+    const { removeCalls, runRex, auth, callRpc } = setupRexSyncRpcFixture([
+      {
+        id: "host:uuid-rename-1",
+        label: "box-idle",
+        endpoints: ["ssh://dev@192.168.10.44"],
+        managed_by: REX_HOST_MANAGED_BY,
+      },
+    ]);
+
+    const res = await callRpc(
+      "machines.update",
+      { alias: "box-idle", nextAlias: "box-idle-renamed", _settingsAuth: auth("machines.update") },
+      "upd-atomic-rename-no-remove",
+    );
+    assert.equal(res.ok, true);
+    assert.equal(removeCalls.length, 0);
+    clearRexHostsCache({ runRex });
+  });
+
+  it("machines.update rename never deletes previousAlias when target label is owned by a user-managed Rex host (#2006)", async () => {
+    const { stored, putCalls, removeCalls, runRex, auth, callRpc } = setupRexSyncRpcFixture([
+      {
+        id: "host:uuid-keep",
+        label: "box-idle",
+        endpoints: ["ssh://dev@192.168.10.44"],
+        managed_by: REX_HOST_MANAGED_BY,
+      },
+      {
+        id: "host:user-taken",
+        label: "box-taken",
+        endpoints: ["box-taken.tail1234.ts.net"],
+        added_from: "rex-app",
+      },
+    ]);
+
+    const res = await callRpc(
+      "machines.update",
+      { alias: "box-idle", nextAlias: "box-taken", _settingsAuth: auth("machines.update") },
+      "upd-atomic-rename-user-collision",
+    );
+    assert.equal(res.ok, true);
+    assert.equal(putCalls.length, 0);
+    assert.equal(removeCalls.length, 0);
+    assert.equal(stored.length, 2);
+    assert.equal(
+      stored.some((h) => h["id"] === "host:uuid-keep" && h["label"] === "box-idle"),
+      true,
+    );
+    clearRexHostsCache({ runRex });
+  });
+
+  it("machines.update reconciles a case-differing managed Rex host label in place (#2006)", async () => {
+    const { stored, putCalls, runRex, auth, callRpc } = setupRexSyncRpcFixture([
+      {
+        id: "host:uuid-case",
+        label: "Box-Idle",
+        endpoints: ["ssh://dev@192.168.10.44"],
+        managed_by: REX_HOST_MANAGED_BY,
+      },
+    ]);
+
+    const res = await callRpc(
+      "machines.update",
+      { alias: "box-idle", port: 2222, _settingsAuth: auth("machines.update") },
+      "upd-atomic-rename-case",
+    );
+    assert.equal(res.ok, true);
+    assert.equal(putCalls.length, 1);
+    assert.equal(putCalls[0]?.["id"], "host:uuid-case");
+    assert.equal(putCalls[0]?.["label"], "box-idle");
+    assert.equal(stored.length, 1);
+    assert.equal(stored[0]?.["id"], "host:uuid-case");
+    assert.equal(stored[0]?.["label"], "box-idle");
+    clearRexHostsCache({ runRex });
+  });
+
+  it("machines.update skips hosts.remove when reconciling a case-differing managed Rex host label (#2006)", async () => {
+    const { removeCalls, runRex, auth, callRpc } = setupRexSyncRpcFixture([
+      {
+        id: "host:uuid-case",
+        label: "Box-Idle",
+        endpoints: ["ssh://dev@192.168.10.44"],
+        managed_by: REX_HOST_MANAGED_BY,
+      },
+    ]);
+
+    const res = await callRpc(
+      "machines.update",
+      { alias: "box-idle", port: 2222, _settingsAuth: auth("machines.update") },
+      "upd-atomic-rename-case-no-remove",
+    );
+    assert.equal(res.ok, true);
+    assert.equal(removeCalls.length, 0);
+    clearRexHostsCache({ runRex });
+  });
+
+  it("machines.update carries retained previousAlias across a subsequent rename (#2006)", async () => {
+    const { putCalls, removeCalls, runRex, auth, callRpc } = setupRexSyncRpcFixture(
+      [
+        {
+          id: "host:uuid-orig",
+          label: "box-a",
+          endpoints: ["ssh://dev@192.168.10.44"],
+          managed_by: REX_HOST_MANAGED_BY,
+        },
+        {
+          id: "host:user-taken",
+          label: "box-b",
+          endpoints: ["box-b.tail1234.ts.net"],
+          added_from: "rex-app",
+        },
+      ],
+      { alias: "box-a" },
+    );
+
+    const res1 = await callRpc(
+      "machines.update",
+      { alias: "box-a", nextAlias: "box-b", _settingsAuth: auth("machines.update") },
+      "upd-retain-1",
+    );
+    assert.equal(res1.ok, true);
+    assert.equal(putCalls.length, 0);
+    assert.equal(removeCalls.length, 0);
+
+    const res2 = await callRpc(
+      "machines.update",
+      { alias: "box-b", nextAlias: "box-c", _settingsAuth: auth("machines.update") },
+      "upd-retain-2",
+    );
+    assert.equal(res2.ok, true);
+    assert.equal(putCalls.length, 1);
+    assert.equal(putCalls[0]?.["id"], "host:uuid-orig");
+    assert.equal(putCalls[0]?.["label"], "box-c");
+    assert.equal(removeCalls.length, 0);
+    clearRexHostsCache({ runRex });
+  });
+
+  it("machines.update retries retained previousAlias on a non-connection update once collision clears (#2006)", async () => {
+    const { stored, putCalls, removeCalls, runRex, auth, callRpc } = setupRexSyncRpcFixture(
+      [
+        {
+          id: "host:uuid-orig",
+          label: "box-a",
+          endpoints: ["ssh://dev@192.168.10.44"],
+          managed_by: REX_HOST_MANAGED_BY,
+        },
+        {
+          id: "host:user-taken",
+          label: "box-b",
+          endpoints: ["box-b.tail1234.ts.net"],
+          added_from: "rex-app",
+        },
+      ],
+      { alias: "box-a" },
+    );
+
+    const res1 = await callRpc(
+      "machines.update",
+      { alias: "box-a", nextAlias: "box-b", _settingsAuth: auth("machines.update") },
+      "upd-retain-nonconn-1",
+    );
+    assert.equal(res1.ok, true);
+    assert.equal(putCalls.length, 0);
+
+    stored.splice(stored.findIndex((h) => h["id"] === "host:user-taken"), 1);
+    clearRexHostsCache({ runRex });
+
+    const res2 = await callRpc(
+      "machines.update",
+      { alias: "box-b", maxPeers: 6, _settingsAuth: auth("machines.update") },
+      "upd-retain-nonconn-2",
+    );
+    assert.equal(res2.ok, true);
+    assert.equal(putCalls.length, 1);
+    assert.equal(putCalls[0]?.["id"], "host:uuid-orig");
+    assert.equal(putCalls[0]?.["label"], "box-b");
+    assert.equal(removeCalls.length, 0);
+    assert.equal(stored.length, 1);
+    assert.equal(stored[0]?.["label"], "box-b");
+    clearRexHostsCache({ runRex });
+  });
+
+  it("machines.probe migrates retained previousAlias in place once collision clears (#2006)", async () => {
+    const { stored, putCalls, removeCalls, runRex, auth, callRpc } = setupRexSyncRpcFixture(
+      [
+        {
+          id: "host:uuid-old",
+          label: "box-old",
+          endpoints: ["ssh://dev@192.168.10.44"],
+          managed_by: REX_HOST_MANAGED_BY,
+        },
+        {
+          id: "host:user-collide",
+          label: "box-new",
+          endpoints: ["box-new.tail1234.ts.net"],
+          added_from: "rex-app",
+        },
+      ],
+      {
+        alias: "box-old",
+        probeMachineFn: async (m, hubProbeUrl) => ({
+          ok: true,
+          alias: m.alias,
+          backend: "podman",
+          rexOk: true,
+          backendOk: true,
+          reverseHubOk: true,
+          hubProbeUrl,
+          versions: { podman: "5.4.0" },
+          rexStatus: {
+            ok: true,
+            target: `ssh://${m.user}@${m.host}`,
+            localOk: true,
+            remoteOk: true,
+            missing: "none",
+            localVersion: "rex 1.1.0-preview.1",
+            remoteVersion: "1.1.0-preview.1",
+            apiRev: 31,
+            hostId: "host:uuid-old",
+            error: null,
+          },
+          errors: [],
+          latencyMs: 5,
+        }),
+      },
+    );
+
+    await callRpc(
+      "machines.update",
+      { alias: "box-old", nextAlias: "box-new", _settingsAuth: auth("machines.update") },
+      "upd-probe-retain",
+    );
+    assert.equal(putCalls.length, 0);
+
+    stored.splice(stored.findIndex((h) => h["id"] === "host:user-collide"), 1);
+    clearRexHostsCache({ runRex });
+
+    const probeRes = await callRpc("machines.probe", { alias: "box-new" }, "probe-retry-retain");
+    assert.equal(probeRes.ok, true);
+    assert.equal(putCalls.length, 1);
+    assert.equal(putCalls[0]?.["id"], "host:uuid-old");
+    assert.equal(putCalls[0]?.["label"], "box-new");
+    assert.equal(removeCalls.length, 0);
+    clearRexHostsCache({ runRex });
+  });
+
+  it("machines.remove deletes retained previousAlias after a failed rename sync (#2006)", async () => {
+    const { stored, runRex, auth, callRpc } = setupRexSyncRpcFixture(
+      [
+        {
+          id: "host:uuid-old",
+          label: "box-old",
+          endpoints: ["ssh://dev@192.168.10.44"],
+          managed_by: REX_HOST_MANAGED_BY,
+        },
+        {
+          id: "host:user-blocked",
+          label: "box-blocked",
+          endpoints: ["box-blocked.tail1234.ts.net"],
+          added_from: "rex-app",
+        },
+      ],
+      { alias: "box-old" },
+    );
+
+    await callRpc(
+      "machines.update",
+      { alias: "box-old", nextAlias: "box-blocked", _settingsAuth: auth("machines.update") },
+      "upd-remove-retain",
+    );
+    const rmRes = await callRpc(
+      "machines.remove",
+      { alias: "box-blocked", _settingsAuth: auth("machines.remove") },
+      "rm-retained",
+    );
+    assert.equal(rmRes.ok, true);
+    assert.equal(
+      stored.some((h) => h["id"] === "host:uuid-old"),
+      false,
+      "retained previousAlias managed host must be removed when renamed machine is deleted",
+    );
+    assert.equal(
+      stored.some((h) => h["id"] === "host:user-blocked"),
+      true,
+      "user-managed colliding host must remain untouched",
+    );
+    clearRexHostsCache({ runRex });
+  });
+
+  it("machines.add clears retained previousAlias when a new machine reuses that alias (#2006)", async () => {
+    const { stored, runRex, auth, callRpc } = setupRexSyncRpcFixture(
+      [
+        {
+          id: "host:uuid-x",
+          label: "box-x",
+          endpoints: ["ssh://dev@192.168.10.44"],
+          managed_by: REX_HOST_MANAGED_BY,
+        },
+        {
+          id: "host:user-blocked",
+          label: "box-blocked",
+          endpoints: ["box-blocked.tail1234.ts.net"],
+          added_from: "rex-app",
+        },
+      ],
+      { alias: "box-x" },
+    );
+
+    await callRpc(
+      "machines.update",
+      { alias: "box-x", nextAlias: "box-blocked", _settingsAuth: auth("machines.update") },
+      "upd-x-blocked",
+    );
+    await callRpc(
+      "machines.add",
+      {
+        alias: "box-x",
+        host: "192.168.10.51",
+        user: "dev",
+        backend: "podman",
+        _settingsAuth: auth("machines.add"),
+      },
+      "add-x-reuse",
+    );
+    await callRpc(
+      "machines.remove",
+      { alias: "box-blocked", _settingsAuth: auth("machines.remove") },
+      "rm-blocked-after-reuse",
+    );
+    assert.equal(
+      stored.some((h) => h["label"] === "box-x"),
+      true,
+      "reused alias added via machines.add must not be removed when box-blocked is deleted",
+    );
+    clearRexHostsCache({ runRex });
   });
 
   async function startPidashRelayFixture(opts: { bind?: string; identityFile?: string } = {}) {
