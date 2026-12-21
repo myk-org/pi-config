@@ -637,6 +637,12 @@ export interface DaemonClientAdapter<TConnectData = void> {
   isEnabled?: (ctx?: any) => boolean;
   /** True when Pi is in remote-hub mode (`pi_ws_remote_url` set) and must never spawn/attach local daemons. */
   isRemoteHubMode?: (ctx?: any) => boolean;
+  /**
+   * When `true`, allow `connect()` in remote-hub mode so hub-backed clients (e.g. `pidash`)
+   * can register over the shared `WsHubClient` (`pi-ws-server`), while local daemon spawning
+   * remains strictly disabled. Defaults to `false` (skip connecting local daemons like `pidiff`).
+   */
+  allowRemoteHubConnect?: boolean;
   /** Unref pending and open HTTP/WebSocket sockets so optional attach-only clients never block process exit. */
   unrefSocket?: boolean;
   /** Optional readiness guard before `connect()` runs (e.g. pidiff requires `lockDir`). */
@@ -873,7 +879,7 @@ export function createDaemonClient<TConnectData = void>(
       return { port: livePort };
     }
 
-    if (!shouldAutoSpawn(ctx)) {
+    if (resolveRemoteHubMode(ctx) || !shouldAutoSpawn(ctx)) {
       adapter.log.debug("auto-spawn skipped — adapter declined spawn for ctx", { mode: ctx?.mode });
       return { port: null };
     }
@@ -954,7 +960,7 @@ export function createDaemonClient<TConnectData = void>(
   }
 
   async function connect(ctx: any, knownReadyPort?: number): Promise<void> {
-    if (resolveRemoteHubMode(ctx)) {
+    if (resolveRemoteHubMode(ctx) && adapter.allowRemoteHubConnect !== true) {
       adapter.log.info("daemon_connect_skipped_remote_hub_mode", { daemon: adapter.name });
       return;
     }
