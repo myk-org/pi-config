@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 /**
- * Guarded test runner for pre-commit hooks (`node-tests`, `sidecar-tests`, issues #1659, #1916).
+ * Guarded test runner for pre-commit hooks (`node-tests`, `sidecar-tests`, issues #1659, #1916, #2000).
  *
- * Strips ambient host/git/Podman/TMPDIR/daemon environment variables, isolates
- * HOME/XDG/TMPDIR/PATH inside an ephemeral workspace with `pkill`/`killall`
- * blocker shims, snapshots real project & global `pi-config-settings.{json,jsonc}`,
- * host daemon lockfiles/PIDs, and `.pi/run/reload.flag` before and after running
- * the target command, and fails loudly if any unit test violates host isolation.
+ * Strips ambient host/git/Podman/TMPDIR/daemon/Rex environment variables, isolates
+ * HOME/XDG (including `XDG_RUNTIME_DIR` with `0o700`)/TMPDIR/PATH inside an ephemeral
+ * workspace with `pkill`/`killall`/`rex` blocker shims, snapshots real project & global
+ * `pi-config-settings.{json,jsonc}`, host daemon lockfiles/PIDs, and `.pi/run/reload.flag`
+ * before and after running the target command, and fails loudly if any unit test violates
+ * host isolation.
  *
  * Usage:
  *   node scripts/run-guarded-tests.mjs <command> [args...]
@@ -43,6 +44,7 @@ export const STRIP_ENV_KEYS = Object.freeze([
   "TMPDIR",
   "TEMP",
   "TMP",
+  "XDG_RUNTIME_DIR",
   "GIT_INDEX_FILE",
   "GIT_PREFIX",
   "GIT_DIR",
@@ -84,9 +86,10 @@ export const STRIP_ENV_PREFIXES = Object.freeze([
   "PI_PEER_",
   "PI_PIDASH_",
   "PI_PIDIFF_",
+  "REX_",
 ]);
 
-export const BLOCKED_SHIM_COMMANDS = Object.freeze(["pkill", "killall"]);
+export const BLOCKED_SHIM_COMMANDS = Object.freeze(["pkill", "killall", "rex"]);
 
 export const DAEMON_LOCKFILE_NAMES = Object.freeze([
   "pi-ws-server.lock",
@@ -105,23 +108,28 @@ export function createIsolationWorkspace(tmpBase) {
   const xdgConfigHome = path.join(isoRoot, "xdg-config");
   const xdgDataHome = path.join(isoRoot, "xdg-data");
   const xdgCacheHome = path.join(isoRoot, "xdg-cache");
+  const xdgRuntimeDir = path.join(isoRoot, "xdg-runtime");
   const tmpDir = path.join(isoRoot, "tmp");
   const shimBinDir = path.join(isoRoot, "bin");
 
   for (const dir of [homeDir, piConfigDir, xdgConfigHome, xdgDataHome, xdgCacheHome, tmpDir, shimBinDir]) {
     fs.mkdirSync(dir, { recursive: true });
   }
+  fs.mkdirSync(xdgRuntimeDir, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") {
+    fs.chmodSync(xdgRuntimeDir, 0o700);
+  }
 
   for (const cmd of BLOCKED_SHIM_COMMANDS) {
     if (process.platform === "win32") {
       const shimPath = path.join(shimBinDir, `${cmd}.cmd`);
-      const script = `@echo off\r\necho BLOCKED BY TEST ISOLATION: '%~0' is disabled inside unit tests (inject a stub instead of killing host processes). 1>&2\r\nexit /b 126\r\n`;
+      const script = `@echo off\r\necho BLOCKED BY TEST ISOLATION: '%~0' is disabled inside unit tests (inject a stub instead of invoking host processes or daemons). 1>&2\r\nexit /b 126\r\n`;
       fs.writeFileSync(shimPath, script, "utf8");
     } else {
       const shimPath = path.join(shimBinDir, cmd);
       const script =
         `#!/bin/sh\n` +
-        `echo "BLOCKED BY TEST ISOLATION: '$0' is disabled inside unit tests (inject a stub instead of killing host processes)." >&2\n` +
+        `echo "BLOCKED BY TEST ISOLATION: '$0' is disabled inside unit tests (inject a stub instead of invoking host processes or daemons)." >&2\n` +
         `exit 126\n`;
       fs.writeFileSync(shimPath, script, { encoding: "utf8", mode: 0o755 });
       fs.chmodSync(shimPath, 0o755);
@@ -143,6 +151,7 @@ export function createIsolationWorkspace(tmpBase) {
     xdgConfigHome,
     xdgDataHome,
     xdgCacheHome,
+    xdgRuntimeDir,
     tmpDir,
     shimBinDir,
     cleanup,
@@ -369,6 +378,9 @@ export function buildGuardedEnv(baseEnv = process.env, isolation = null) {
     env.XDG_CONFIG_HOME = isolation.xdgConfigHome;
     env.XDG_DATA_HOME = isolation.xdgDataHome;
     env.XDG_CACHE_HOME = isolation.xdgCacheHome;
+    if (isolation.xdgRuntimeDir) {
+      env.XDG_RUNTIME_DIR = isolation.xdgRuntimeDir;
+    }
     env.PI_CONFIG_DIR = isolation.piConfigDir;
     env.TMPDIR = isolation.tmpDir;
     if (process.platform === "win32") {

@@ -178,6 +178,7 @@ async function startServer(opts: StartPiWsServerOptions = {}): Promise<PiWsServe
     ...opts,
     machinesOptions: {
       isEnabled: () => true,
+      rexHostRegistrySync: false,
       ...opts.machinesOptions,
     },
   });
@@ -1737,6 +1738,7 @@ describe("per-machine provisioning, auth revocation, remote-hub guard, and remot
 
     const handler = createMachinesHandler({
       isEnabled: () => true,
+      rexHostRegistrySync: false,
       loadMachines: () => machines,
       saveMachines: (next) => {
         machines = next;
@@ -1783,6 +1785,7 @@ describe("per-machine provisioning, auth revocation, remote-hub guard, and remot
 
     const handler = createMachinesHandler({
       isEnabled: () => true,
+      rexHostRegistrySync: false,
       loadMachines: () => machines,
       saveMachines: (next) => {
         machines = next;
@@ -1829,6 +1832,7 @@ describe("per-machine provisioning, auth revocation, remote-hub guard, and remot
 
     const handler = createMachinesHandler({
       isEnabled: () => true,
+      rexHostRegistrySync: false,
       loadMachines: () => machines,
       saveMachines: (next) => {
         machines = next;
@@ -2389,6 +2393,7 @@ describe("remote_machines_enabled master toggle", () => {
   it("rejects machines.add RPC with disabled error when remote machines are disabled", async () => {
     const handler = createMachinesHandler({
       isEnabled: () => false,
+      rexHostRegistrySync: false,
       loadMachines: () => [],
       saveMachines: () => ({ ok: true }),
     });
@@ -3109,6 +3114,7 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
     let probeFnCalled = false;
     const handler = createMachinesHandler({
       isEnabled: () => true,
+      rexHostRegistrySync: false,
       loadMachines: () => [legacyNative],
       probeMachineFn: async () => {
         probeFnCalled = true;
@@ -3331,6 +3337,7 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
     let machines: RemoteMachineRecord[] = [];
     const handler = createMachinesHandler({
       isEnabled: () => true,
+      rexHostRegistrySync: true,
       loadMachines: () => machines,
       saveMachines: (next) => {
         machines = next;
@@ -3532,6 +3539,315 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
     })) as any;
     assert.equal(addRes.ok, true);
     assert.equal(rexCalled, false);
+  });
+
+  it("machines-handler fails closed on Rex host registry sync under PI_TEST_ISOLATED=1 unless opted in with a mock (#2000)", async () => {
+    const prevIsolated = process.env.PI_TEST_ISOLATED;
+    const prevPath = process.env.PATH;
+    process.env.PI_TEST_ISOLATED = "1";
+
+    const trapDir = makeTmpDir("pi-2000-rex-trap-");
+    const trapMarker = path.join(trapDir, "rex-was-invoked.txt");
+    const trapRexBin = path.join(trapDir, "rex");
+    const customRexMarker = path.join(trapDir, "custom-rex-invoked.txt");
+    const customRexBin = path.join(trapDir, "fake-custom-rex");
+
+    fs.writeFileSync(
+      trapRexBin,
+      `#!/bin/sh\necho "$@" >> "${trapMarker}"\necho '{"hosts":[],"hash":"h"}'\nexit 0\n`,
+      { encoding: "utf8", mode: 0o755 },
+    );
+    fs.chmodSync(trapRexBin, 0o755);
+    fs.writeFileSync(
+      customRexBin,
+      `#!/bin/sh\necho "$@" >> "${customRexMarker}"\necho '{"hosts":[],"host":{"id":"host:custom-1","label":"custom-bin-box","endpoints":["ssh://dev@192.168.10.74"]},"hash":"h"}'\nexit 0\n`,
+      { encoding: "utf8", mode: 0o755 },
+    );
+    fs.chmodSync(customRexBin, 0o755);
+
+    const authSecret = "test-rex-iso-fail-closed"; // pragma: allowlist secret
+    const localSessionBinding = buildSettingsRpcSessionBinding("tui-iso-fail-closed");
+    const rpcCtx = {
+      callerRole: "peer" as const,
+      callerSessionId: "tui-iso-fail-closed",
+      remoteCaller: false,
+      isLoopback: true,
+      token: null,
+      remoteMachine: null,
+      broadcastEvent: () => {},
+      callPeerRpc: async () => { throw new Error("unused"); },
+      forwardToPeer: async () => { throw new Error("unused"); },
+    };
+
+    try {
+      // Prepend a trap `rex` binary on PATH so any unintended default-`rex` invocation is immediately detected.
+      process.env.PATH = `${trapDir}${path.delimiter}${prevPath ?? ""}`;
+
+      // 1. No rexHostRegistrySync and no rexDeps -> skips live rex
+      {
+        let machines: RemoteMachineRecord[] = [];
+        const handler = createMachinesHandler({
+          isEnabled: () => true,
+          loadMachines: () => machines,
+          saveMachines: (next) => { machines = next; return { ok: true }; },
+          settingsAuthSecret: authSecret,
+          getHubBind: () => "10.0.0.1",
+          getHubPort: () => 19192,
+          ensureHubToken: () => "pihub_iso_1",
+          provisionMachineFn: async (_m, hubWsUrl) => ({
+            ok: true,
+            remoteSettingsPath: "/home/dev/.pi/pi-config-settings.json",
+            hubWsUrl,
+          }),
+        });
+        const addRes = (await handler.onRpc!(rpcCtx, {
+          type: "rpc.request",
+          msgId: "iso-1-add",
+          domain: "machines",
+          method: "machines.add",
+          params: {
+            alias: "iso-default-box",
+            host: "192.168.10.71",
+            port: 22,
+            user: "dev",
+            backend: "podman",
+            _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+              action: "machines.add",
+              binding: localSessionBinding,
+              secret: authSecret,
+            }),
+          },
+        })) as any;
+        assert.equal(addRes.ok, true);
+        const rmRes = (await handler.onRpc!(rpcCtx, {
+          type: "rpc.request",
+          msgId: "iso-1-rm",
+          domain: "machines",
+          method: "machines.remove",
+          params: {
+            alias: "iso-default-box",
+            _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+              action: "machines.remove",
+              binding: localSessionBinding,
+              secret: authSecret,
+            }),
+          },
+        })) as any;
+        assert.equal(rmRes.ok, true);
+        assert.equal(fs.existsSync(trapMarker), false, "must never spawn default rex when PI_TEST_ISOLATED=1");
+      }
+
+      // 2. rexHostRegistrySync: true WITHOUT mocked runRex or custom rexBin -> still skips live rex
+      {
+        let machines: RemoteMachineRecord[] = [];
+        const handler = createMachinesHandler({
+          isEnabled: () => true,
+          rexHostRegistrySync: true,
+          loadMachines: () => machines,
+          saveMachines: (next) => { machines = next; return { ok: true }; },
+          settingsAuthSecret: authSecret,
+          getHubBind: () => "10.0.0.1",
+          getHubPort: () => 19192,
+          ensureHubToken: () => "pihub_iso_2",
+          provisionMachineFn: async (_m, hubWsUrl) => ({
+            ok: true,
+            remoteSettingsPath: "/home/dev/.pi/pi-config-settings.json",
+            hubWsUrl,
+          }),
+        });
+        const addRes = (await handler.onRpc!(rpcCtx, {
+          type: "rpc.request",
+          msgId: "iso-2-add",
+          domain: "machines",
+          method: "machines.add",
+          params: {
+            alias: "iso-optin-nomock-box",
+            host: "192.168.10.72",
+            port: 22,
+            user: "dev",
+            backend: "podman",
+            _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+              action: "machines.add",
+              binding: localSessionBinding,
+              secret: authSecret,
+            }),
+          },
+        })) as any;
+        assert.equal(addRes.ok, true);
+        assert.equal(fs.existsSync(trapMarker), false, "rexHostRegistrySync: true without mock must still skip default rex under PI_TEST_ISOLATED=1");
+      }
+
+      // 3. rexHostRegistrySync omitted even WITH mocked rexDeps.runRex -> still skips under PI_TEST_ISOLATED=1
+      {
+        let machines: RemoteMachineRecord[] = [];
+        let mockCalls = 0;
+        const handler = createMachinesHandler({
+          isEnabled: () => true,
+          loadMachines: () => machines,
+          saveMachines: (next) => { machines = next; return { ok: true }; },
+          settingsAuthSecret: authSecret,
+          getHubBind: () => "10.0.0.1",
+          getHubPort: () => 19192,
+          ensureHubToken: () => "pihub_iso_3",
+          provisionMachineFn: async (_m, hubWsUrl) => ({
+            ok: true,
+            remoteSettingsPath: "/home/dev/.pi/pi-config-settings.json",
+            hubWsUrl,
+          }),
+          rexDeps: {
+            runRex: async () => {
+              mockCalls += 1;
+              return { exitCode: 0, stdout: JSON.stringify({ hosts: [], hash: "h" }), stderr: "" };
+            },
+          },
+        });
+        const addRes = (await handler.onRpc!(rpcCtx, {
+          type: "rpc.request",
+          msgId: "iso-3-add",
+          domain: "machines",
+          method: "machines.add",
+          params: {
+            alias: "iso-mock-nooptin-box",
+            host: "192.168.10.73",
+            port: 22,
+            user: "dev",
+            backend: "podman",
+            _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+              action: "machines.add",
+              binding: localSessionBinding,
+              secret: authSecret,
+            }),
+          },
+        })) as any;
+        assert.equal(addRes.ok, true);
+        assert.equal(mockCalls, 0);
+      }
+
+      // 4. rexHostRegistrySync: true + mocked rexDeps.runRex -> runs sync & remove
+      {
+        let machines: RemoteMachineRecord[] = [];
+        const calledMethods: string[] = [];
+        const stored: Array<{ id: string; label: string; endpoints: string[]; managed_by: string }> = [];
+        const handler = createMachinesHandler({
+          isEnabled: () => true,
+          rexHostRegistrySync: true,
+          loadMachines: () => machines,
+          saveMachines: (next) => { machines = next; return { ok: true }; },
+          settingsAuthSecret: authSecret,
+          getHubBind: () => "10.0.0.1",
+          getHubPort: () => 19192,
+          ensureHubToken: () => "pihub_iso_4",
+          provisionMachineFn: async (_m, hubWsUrl) => ({
+            ok: true,
+            remoteSettingsPath: "/home/dev/.pi/pi-config-settings.json",
+            hubWsUrl,
+          }),
+          rexDeps: {
+            runRex: async (_bin, args) => {
+              const method = args[2] ?? "";
+              calledMethods.push(method);
+              if (method === "hosts.list") {
+                return { exitCode: 0, stdout: JSON.stringify({ hosts: stored, hash: "h" }), stderr: "" };
+              }
+              if (method === "hosts.put") {
+                const body = JSON.parse(args[3] ?? "{}") as { host: { label: string; endpoints: string[] } };
+                const entry = { id: "host:iso-4", label: body.host.label, endpoints: body.host.endpoints, managed_by: "pi-config" };
+                stored.push(entry);
+                return { exitCode: 0, stdout: JSON.stringify({ host: entry, hash: "h" }), stderr: "" };
+              }
+              if (method === "hosts.remove") {
+                stored.length = 0;
+                return { exitCode: 0, stdout: JSON.stringify({ removed: true, hash: "h" }), stderr: "" };
+              }
+              return { exitCode: 0, stdout: "", stderr: "" };
+            },
+          },
+        });
+        const addRes = (await handler.onRpc!(rpcCtx, {
+          type: "rpc.request",
+          msgId: "iso-4-add",
+          domain: "machines",
+          method: "machines.add",
+          params: {
+            alias: "iso-mocked-box",
+            host: "192.168.10.74",
+            port: 22,
+            user: "dev",
+            backend: "podman",
+            _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+              action: "machines.add",
+              binding: localSessionBinding,
+              secret: authSecret,
+            }),
+          },
+        })) as any;
+        assert.equal(addRes.ok, true);
+        const rmRes = (await handler.onRpc!(rpcCtx, {
+          type: "rpc.request",
+          msgId: "iso-4-rm",
+          domain: "machines",
+          method: "machines.remove",
+          params: {
+            alias: "iso-mocked-box",
+            _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+              action: "machines.remove",
+              binding: localSessionBinding,
+              secret: authSecret,
+            }),
+          },
+        })) as any;
+        assert.equal(rmRes.ok, true);
+        assert.ok(calledMethods.includes("hosts.put"), "expected mocked hosts.put when opted in with runRex");
+        assert.ok(calledMethods.includes("hosts.remove"), "expected mocked hosts.remove when opted in with runRex");
+      }
+
+      // 5. rexHostRegistrySync: true + explicit non-default rexDeps.rexBin -> runs custom binary
+      if (process.platform !== "win32") {
+        let machines: RemoteMachineRecord[] = [];
+        const handler = createMachinesHandler({
+          isEnabled: () => true,
+          rexHostRegistrySync: true,
+          loadMachines: () => machines,
+          saveMachines: (next) => { machines = next; return { ok: true }; },
+          settingsAuthSecret: authSecret,
+          getHubBind: () => "10.0.0.1",
+          getHubPort: () => 19192,
+          ensureHubToken: () => "pihub_iso_5",
+          provisionMachineFn: async (_m, hubWsUrl) => ({
+            ok: true,
+            remoteSettingsPath: "/home/dev/.pi/pi-config-settings.json",
+            hubWsUrl,
+          }),
+          rexDeps: { rexBin: customRexBin },
+        });
+        const addRes = (await handler.onRpc!(rpcCtx, {
+          type: "rpc.request",
+          msgId: "iso-5-add",
+          domain: "machines",
+          method: "machines.add",
+          params: {
+            alias: "custom-bin-box",
+            host: "192.168.10.75",
+            port: 22,
+            user: "dev",
+            backend: "podman",
+            _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+              action: "machines.add",
+              binding: localSessionBinding,
+              secret: authSecret,
+            }),
+          },
+        })) as any;
+        assert.equal(addRes.ok, true);
+        assert.equal(fs.existsSync(customRexMarker), true, "expected explicit custom rexBin to run when opted in");
+        assert.equal(fs.existsSync(trapMarker), false, "default trap rex must still never be invoked");
+      }
+    } finally {
+      if (prevIsolated === undefined) delete process.env.PI_TEST_ISOLATED;
+      else process.env.PI_TEST_ISOLATED = prevIsolated;
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+    }
   });
 });
 
@@ -4177,6 +4493,9 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
         ensureHubToken: () => "pihub_test_static_token",
         loadHubToken: () => "pihub_test_static_token",
         rexHostRegistrySync: false,
+        rexDeps: {
+          runRex: async () => ({ exitCode: 1, stdout: "", stderr: "mocked in test" }),
+        },
       },
     });
     const clientToken = server.tokenStore.mint({ role: "client" }).token;

@@ -67,6 +67,7 @@ import {
   type SyncRemoteRexResult,
 } from "../../extensions/shared/remote-machines.ts";
 import {
+  REX_DEFAULT_BIN,
   buildRexAttachPlan,
   executeRexAttach,
   probeLocalRex,
@@ -147,7 +148,12 @@ export interface MachinesHandlerOptions {
   getPoolCapacity?: () => PeerPoolCapacityBreakdown;
   /** Optional injectable Rex runner/env deps (tests). */
   rexDeps?: RexDeps;
-  /** Explicitly disable automatic local Rex host registry sync (defaults to `true`). */
+  /**
+   * Control automatic local Rex host registry sync. Defaults to `true` in production and
+   * fails closed (disabled) under `PI_TEST_ISOLATED=1` unless explicitly set to `true`
+   * alongside an injected mock (`syncRexHostFn`/`removeRexHostFn`, `rexDeps.runRex`, or a
+   * non-default `rexDeps.rexBin`).
+   */
   rexHostRegistrySync?: boolean;
   /** Optional override for local Rex host registry sync (tests). */
   syncRexHostFn?: (machine: RemoteMachineRecord, hostId?: string | null) => Promise<void>;
@@ -373,12 +379,26 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     opts.provisionMachineFn ??
     ((machine: RemoteMachineRecord, hubWsUrl: string, hubToken: string) =>
       provisionRemoteHubConfigViaRex(machine, hubWsUrl, hubToken, rexDeps));
+  const hasInjectedRexRunner =
+    typeof opts.rexDeps?.runRex === "function" ||
+    (typeof opts.rexDeps?.rexBin === "string" &&
+      opts.rexDeps.rexBin.trim().length > 0 &&
+      opts.rexDeps.rexBin.trim() !== REX_DEFAULT_BIN);
   const syncRexHostBestEffort = async (
     machine: RemoteMachineRecord,
     hostId?: string | null,
   ): Promise<void> => {
     if (opts.rexHostRegistrySync === false) {
       log.debug("remote_machine_rex_host_sync_disabled", { alias: machine.alias });
+      return;
+    }
+    const hasExplicitMock = typeof opts.syncRexHostFn === "function" || hasInjectedRexRunner;
+    if (process.env.PI_TEST_ISOLATED === "1" && (opts.rexHostRegistrySync !== true || !hasExplicitMock)) {
+      log.debug("remote_machine_rex_host_sync_skipped_isolated", {
+        alias: machine.alias,
+        explicitOptIn: opts.rexHostRegistrySync === true,
+        hasExplicitMock,
+      });
       return;
     }
     try {
@@ -404,6 +424,15 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
   const removeRexHostBestEffort = async (alias: string): Promise<void> => {
     if (opts.rexHostRegistrySync === false) {
       log.debug("remote_machine_rex_host_remove_disabled", { alias });
+      return;
+    }
+    const hasExplicitMock = typeof opts.removeRexHostFn === "function" || hasInjectedRexRunner;
+    if (process.env.PI_TEST_ISOLATED === "1" && (opts.rexHostRegistrySync !== true || !hasExplicitMock)) {
+      log.debug("remote_machine_rex_host_remove_skipped_isolated", {
+        alias,
+        explicitOptIn: opts.rexHostRegistrySync === true,
+        hasExplicitMock,
+      });
       return;
     }
     try {

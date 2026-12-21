@@ -13,9 +13,9 @@
 - Python tests: `uv run --group tests pytest`
 - Docsite tests (`packages/pi-docsite/`): `uv run --group docs --group tests pytest packages/pi-docsite/tests` and
   `node scripts/run-guarded-tests.mjs node --import tsx --test --test-concurrency=4 "packages/pi-docsite/tests/js/**/*.test.ts"`
-- Node tests (guarded — ephemeral `HOME`/`XDG_*`/`PI_CONFIG_DIR`/`TMPDIR`, `PI_TEST_ISOLATED=1`,
-  scrubbed `PI_WS_*`/`PI_STATUSPAGE_*`/`PI_COMS_*`/`PI_PEER_*`/`PI_PIDASH_*`/`PI_PIDIFF_*`,
-  `pkill`/`killall` exit-126 shims, and real settings/daemon PID/`reload.flag` tripwires):
+- Node tests (guarded — ephemeral `HOME`/`XDG_*` incl. `0o700` `XDG_RUNTIME_DIR`/`PI_CONFIG_DIR`/`TMPDIR`,
+  `PI_TEST_ISOLATED=1`, scrubbed `PI_WS_*`/`PI_STATUSPAGE_*`/`PI_COMS_*`/`PI_PEER_*`/`PI_PIDASH_*`/`PI_PIDIFF_*`/`REX_*`,
+  `pkill`/`killall`/`rex` exit-126 shims, and real settings/daemon PID/`reload.flag` tripwires):
   `node scripts/run-guarded-tests.mjs node --import tsx --test --test-concurrency=4 "tests/node/**/*.test.ts"`
 - Sidecar TS tests (required for `extensions/{providers,shared}/`):
   `node scripts/run-guarded-tests.mjs node --import tsx --test --test-concurrency=4 "packages/pi-sidecar/tests/test_ts/*.test.ts"`
