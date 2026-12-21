@@ -20,21 +20,30 @@ import {
 } from "../../../extensions/shared/remote-machines.ts";
 import {
   REX_INSTALL_DOCS_URL,
+  REX_PEERS_SESSION_LABEL,
+  REX_TERMINAL_SHELL_FLAVOR,
   assertNoRexSecretEnvFlags,
   buildRexAttachPlan,
   buildRexMachineConnectCommand,
+  buildRexNewBlockPayload,
   buildRexRunArgs,
+  clearRexHostsCache,
+  clearRexPeersSessionCache,
   createRexIdentityFileEnv,
   createScopedRexHubProxy,
+  ensureRexPeersSession,
   executeRexAttach,
   extractRexBlockId,
   formatRexFailureMessage,
   formatRexSshTarget,
+  listRexHosts,
   probeLocalRex,
   probeRemoteMachineViaRex,
   probeRemoteRex,
   probeRexBothEnds,
   provisionRemoteHubConfigViaRex,
+  removeRexHostEntry,
+  resolveRexServerTarget,
   rexBlockProcessStatus,
   rexCaptureBlock,
   rexCloseBlock,
@@ -43,6 +52,7 @@ import {
   rexRunBlock,
   startRexForwardShare,
   syncRemotePodmanImageViaRex,
+  syncRexHostEntry,
   type RexRunner,
 } from "../../../extensions/shared/rex-remote.ts";
 import {
@@ -319,13 +329,21 @@ describe("Rex-only enforcement", () => {
       seenArgs.push([...args]);
       if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
       if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
-      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_ids: ["blk-probe-1"] }), stderr: "" };
-      if (args.includes("capture")) {
-        return {
-          exitCode: 0,
-          stdout: 'REX_OK=1\nPODMAN_VER=podman 5.4.0\nPODMAN_IMAGE_OK=1\nHUB_RC=0\nHUB_BODY={"ok":true}\n',
-          stderr: "",
-        };
+      if (args.includes("session.list")) return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }), stderr: "" };
+      if (args.includes("session.new_block")) return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-probe-1", revision: 0 }), stderr: "" };
+      if (args.includes("wait")) return { exitCode: 0, stdout: JSON.stringify({ exit_code: 0 }), stderr: "" };
+      if (args.includes("block.method")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { method?: string };
+        if (payload.method === "process") return { exitCode: 0, stdout: JSON.stringify({ last_exit: { exit_code: 0 } }), stderr: "" };
+        if (payload.method === "format") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              content: 'REX_OK=1\nPODMAN_VER=podman 5.4.0\nPODMAN_IMAGE_OK=1\nHUB_RC=0\nHUB_BODY={"ok":true}',
+            }),
+            stderr: "",
+          };
+        }
       }
       return { exitCode: 0, stdout: "", stderr: "" };
     };
@@ -464,29 +482,40 @@ describe("Rex transport operations", () => {
     );
   });
 
-  it("launches persistent block via rex run --focus=false --keep-open --json", async () => {
+  it("launches persistent detached block via session.new_block in 0-window pi-peers (zero rex run tabs)", async () => {
     const machine = makeMachine();
-    let seenArgs: string[] = [];
+    const seenCalls: string[][] = [];
     const runRex: RexRunner = async (_bin, args) => {
-      seenArgs = [...args];
-      return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-101", session_id: "s-1" }), stderr: "" };
+      seenCalls.push([...args]);
+      if (args.includes("session.list")) {
+        return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers-1", label: "pi-peers" }] }), stderr: "" };
+      }
+      if (args.includes("session.new_block")) {
+        return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-101", revision: 0 }), stderr: "" };
+      }
+      return { exitCode: 1, stdout: "", stderr: "unexpected" };
     };
-    const res = await rexRunBlock(machine, ["echo", "hi"], { label: "peer-a" }, { runRex });
+    const res = await rexRunBlock(machine, ["echo", "hi"], { label: "peer-a", idempotencyKey: "idem-1" }, { runRex });
     assert.equal(res.ok, true);
-    if (res.ok) assert.equal(res.blockId, "blk-101");
-    assert.deepEqual(seenArgs, [
-      "-S",
-      "ssh://dev@10.0.0.42",
-      "run",
-      "--focus=false",
-      "--keep-open",
-      "--label",
-      "peer-a",
-      "--json",
-      "--",
-      "echo",
-      "hi",
-    ]);
+    if (res.ok) {
+      assert.equal(res.blockId, "blk-101");
+      assert.equal(res.sessionId, "session:pi-peers-1");
+      assert.equal(res.windowId, null);
+    }
+    assert.equal(seenCalls.some((c) => c.includes("run")), false);
+    const newBlockCall = seenCalls.find((c) => c.includes("session.new_block"))!;
+    assert.deepEqual(newBlockCall.slice(0, 5), ["-S", "ssh://dev@10.0.0.42", "api", "call", "session.new_block"]);
+    const payload = JSON.parse(newBlockCall[5]!);
+    assert.deepEqual(payload, {
+      session_id: "session:pi-peers-1",
+      flavor: REX_TERMINAL_SHELL_FLAVOR,
+      label: "peer-a",
+      idempotency_key: "idem-1",
+      options: {
+        command: ["echo", "hi"],
+        exit: { on_completion: false },
+      },
+    });
   });
 
   it("extractRexBlockId extracts first entry from rex 1.0.1 block_ids array", () => {
@@ -497,26 +526,30 @@ describe("Rex transport operations", () => {
     assert.equal(blockId, "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc");
   });
 
-  it("rexRunBlock parses pretty-printed multi-line rex 1.0.1 run --json block_ids and window_id", async () => {
+  it("rexRunBlock parses pretty-printed multi-line session.new_block JSON output", async () => {
     const machine = makeMachine();
-    const runRex: RexRunner = async () => ({
-      exitCode: 0,
-      stdout: [
-        "{",
-        '  "block_ids": [',
-        '    "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc"',
-        "  ],",
-        '  "window_id": "window:01a29645-8d92-748c-a4e6-1b4a19f5314a"',
-        "}",
-        "",
-      ].join("\n"),
-      stderr: "",
-    });
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args.includes("session.list")) {
+        return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers-2", label: "pi-peers" }] }), stderr: "" };
+      }
+      return {
+        exitCode: 0,
+        stdout: [
+          "{",
+          '  "block_id": "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc",',
+          '  "revision": 0',
+          "}",
+          "",
+        ].join("\n"),
+        stderr: "",
+      };
+    };
     const res = await rexRunBlock(machine, ["echo", "hi"], { label: "peer-a" }, { runRex });
     assert.equal(res.ok, true);
     if (res.ok) {
       assert.equal(res.blockId, "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc");
-      assert.equal(res.windowId, "window:01a29645-8d92-748c-a4e6-1b4a19f5314a");
+      assert.equal(res.sessionId, "session:pi-peers-2");
+      assert.equal(res.windowId, null);
     }
   });
 
@@ -723,25 +756,41 @@ describe("Rex transport operations", () => {
     const { repoDir, agentDir } = setupIsolatedSettings("pi-rex-podman-hash-");
     const machine = makeMachine({ backend: "podman" });
     const seenRexArgs: string[][] = [];
+    const blockScripts = new Map<string, string>();
+    let blockSeq = 0;
     const runRex: RexRunner = async (_bin, args) => {
       seenRexArgs.push([...args]);
       if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
       if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
       if (args.includes("cp")) return { exitCode: 0, stdout: "", stderr: "" };
-      if (args.includes("block") && args.includes("close")) return { exitCode: 0, stdout: "", stderr: "" };
-      if (args.includes("capture")) {
-        const prev = seenRexArgs[seenRexArgs.length - 2] ?? [];
-        const script = prev[prev.length - 1] ?? "";
-        if (script.includes("PODMAN_VER")) {
-          return { exitCode: 0, stdout: 'REX_OK=1\nPODMAN_VER=podman 5.4.0\nPODMAN_IMAGE_OK=1\nHUB_RC=0\nHUB_BODY={"ok":true}\n', stderr: "" };
-        }
-        if (script.includes("REMOTE_HOME")) {
-          return { exitCode: 0, stdout: "REMOTE_HOME=/home/dev\n", stderr: "" };
-        }
-        return { exitCode: 0, stdout: "", stderr: "" };
+      if (args.includes("session.list")) {
+        return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }), stderr: "" };
       }
-      if (args.includes("run")) {
-        return { exitCode: 0, stdout: JSON.stringify({ block_ids: ["blk-peer-42"] }), stderr: "" };
+      if (args.includes("session.new_block")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { options?: { command?: string[] }; idempotency_key?: string };
+        const script = payload.options?.command?.[2] ?? "";
+        const bid = script.includes("podman run") ? "blk-peer-42" : `blk-op-${++blockSeq}`;
+        blockScripts.set(bid, script);
+        return { exitCode: 0, stdout: JSON.stringify({ block_id: bid, revision: 0 }), stderr: "" };
+      }
+      if (args.includes("wait")) {
+        return { exitCode: 0, stdout: JSON.stringify({ exit_code: 0 }), stderr: "" };
+      }
+      if (args.includes("block.method")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { block_id?: string; method?: string };
+        if (payload.method === "process") {
+          return { exitCode: 0, stdout: JSON.stringify({ last_exit: { exit_code: 0 } }), stderr: "" };
+        }
+        if (payload.method === "format") {
+          const script = blockScripts.get(payload.block_id ?? "") ?? "";
+          if (script.includes("PODMAN_VER")) {
+            return { exitCode: 0, stdout: JSON.stringify({ content: 'REX_OK=1\nPODMAN_VER=podman 5.4.0\nPODMAN_IMAGE_OK=1\nHUB_RC=0\nHUB_BODY={"ok":true}' }), stderr: "" };
+          }
+          if (script.includes("REMOTE_HOME")) {
+            return { exitCode: 0, stdout: JSON.stringify({ content: "REMOTE_HOME=/home/dev" }), stderr: "" };
+          }
+          return { exitCode: 0, stdout: JSON.stringify({ content: "" }), stderr: "" };
+        }
       }
       return { exitCode: 0, stdout: "", stderr: "" };
     };
@@ -783,6 +832,15 @@ describe("Rex transport operations", () => {
     if (res.ok) {
       assert.equal(res.rexBlockId, "blk-peer-42");
     }
+    // Zero `rex run` calls (all detached via session.new_block)
+    assert.equal(seenRexArgs.some((argv) => argv.includes("run")), false);
+    const peerLaunchCall = seenRexArgs.find(
+      (argv) => argv.includes("session.new_block") && (argv[argv.length - 1] ?? "").includes("podman run"),
+    );
+    assert.ok(peerLaunchCall);
+    const peerLaunchPayload = JSON.parse(peerLaunchCall![peerLaunchCall!.length - 1]!);
+    assert.match(peerLaunchPayload.idempotency_key ?? "", /^pi-peer:/);
+    assert.equal("env" in (peerLaunchPayload.options ?? {}), false);
     for (const argv of seenRexArgs) {
       const dd = argv.indexOf("--");
       const rexFlags = dd >= 0 ? argv.slice(0, dd) : argv;
@@ -803,17 +861,29 @@ describe("Rex transport operations", () => {
     fs.writeFileSync(path.join(fakePkg, "scripts", "install_sources.py"), "");
     const machine = makeMachine({ backend: "podman" });
     const seenArgs: string[][] = [];
+    const blockScripts = new Map<string, string>();
+    let seq = 0;
     const runRex: RexRunner = async (_bin, args) => {
       seenArgs.push([...args]);
       if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
       if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
       if (args.includes("cp")) return { exitCode: 0, stdout: "", stderr: "" };
-      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_ids: ["blk-bld-1"] }), stderr: "" };
-      if (args.includes("capture")) {
-        const prev = seenArgs[seenArgs.length - 2] ?? [];
-        const script = prev[prev.length - 1] ?? "";
-        if (script.includes("IMAGE_EXISTS")) return { exitCode: 0, stdout: "IMAGE_EXISTS=0\n", stderr: "" };
-        if (script.includes("podman build")) return { exitCode: 0, stdout: "BUILD_OK=1\n", stderr: "" };
+      if (args.includes("session.list")) return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }), stderr: "" };
+      if (args.includes("session.new_block")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { options?: { command?: string[] } };
+        const bid = `blk-bld-${++seq}`;
+        blockScripts.set(bid, payload.options?.command?.[2] ?? "");
+        return { exitCode: 0, stdout: JSON.stringify({ block_id: bid, revision: 0 }), stderr: "" };
+      }
+      if (args.includes("wait")) return { exitCode: 0, stdout: JSON.stringify({ exit_code: 0 }), stderr: "" };
+      if (args.includes("block.method")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { block_id?: string; method?: string };
+        if (payload.method === "process") return { exitCode: 0, stdout: JSON.stringify({ last_exit: { exit_code: 0 } }), stderr: "" };
+        if (payload.method === "format") {
+          const script = blockScripts.get(payload.block_id ?? "") ?? "";
+          if (script.includes("IMAGE_EXISTS")) return { exitCode: 0, stdout: JSON.stringify({ content: "IMAGE_EXISTS=0" }), stderr: "" };
+          if (script.includes("podman build")) return { exitCode: 0, stdout: JSON.stringify({ content: "BUILD_OK=1" }), stderr: "" };
+        }
       }
       return { exitCode: 0, stdout: "", stderr: "" };
     };
@@ -1250,13 +1320,19 @@ describe("Rex hardening helpers", () => {
     assert.match(msg, /rex server install ssh:\/\/dev@10\.0\.0\.42/);
   });
 
-  it("captures stdout via rexExecScript closing its ephemeral block", async () => {
+  it("captures stdout via rexExecScript closing its ephemeral detached block", async () => {
     const machine = makeMachine();
     const calls: string[][] = [];
     const runRex: RexRunner = async (_bin, args) => {
       calls.push([...args]);
-      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-ephem-1" }), stderr: "" };
-      if (args.includes("capture")) return { exitCode: 0, stdout: "HELLO=world\n", stderr: "" };
+      if (args.includes("session.list")) return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }), stderr: "" };
+      if (args.includes("session.new_block")) return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-ephem-1", revision: 0 }), stderr: "" };
+      if (args.includes("wait")) return { exitCode: 0, stdout: JSON.stringify({ exit_code: 0 }), stderr: "" };
+      if (args.includes("block.method")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { method?: string };
+        if (payload.method === "process") return { exitCode: 0, stdout: JSON.stringify({ last_exit: { exit_code: 0 } }), stderr: "" };
+        if (payload.method === "format") return { exitCode: 0, stdout: JSON.stringify({ content: "HELLO=world" }), stderr: "" };
+      }
       return { exitCode: 0, stdout: "", stderr: "" };
     };
     const res = await rexExecScript(machine, "echo HELLO=world", { label: "test" }, { runRex });
@@ -1265,26 +1341,31 @@ describe("Rex hardening helpers", () => {
       assert.equal(res.stdout, "HELLO=world");
       assert.equal(res.blockId, "blk-ephem-1");
     }
-    assert.equal(calls.some((c) => c.includes("block") && c.includes("close")), true);
+    assert.equal(calls.some((c) => c.includes("run")), false);
+    assert.equal(calls.some((c) => c.includes("block.close")), true);
   });
 
-  it("rexExecScript extracts block_ids from pretty-printed multi-line JSON with trailing text, captures output, and closes exact block ID", async () => {
+  it("rexExecScript extracts block_id from pretty-printed multi-line JSON with trailing text, captures via block.method format, and closes via block.close", async () => {
     const machine = makeMachine();
     const calls: string[][] = [];
     const prettyOutputWithTrailing = [
       "{",
-      '  "block_ids": [',
-      '    "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc"',
-      "  ],",
-      '  "window_id": "window:01a29645-8d92-748c-a4e6-1b4a19f5314a"',
+      '  "block_id": "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc",',
+      '  "revision": 0',
       "}",
       "warning: trailing diagnostic text",
       "",
     ].join("\n");
     const runRex: RexRunner = async (_bin, args) => {
       calls.push([...args]);
-      if (args.includes("run")) return { exitCode: 0, stdout: prettyOutputWithTrailing, stderr: "" };
-      if (args.includes("capture")) return { exitCode: 0, stdout: "REX_OK=1\n", stderr: "" };
+      if (args.includes("session.list")) return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }), stderr: "" };
+      if (args.includes("session.new_block")) return { exitCode: 0, stdout: prettyOutputWithTrailing, stderr: "" };
+      if (args.includes("wait")) return { exitCode: 0, stdout: JSON.stringify({ exit_code: 0 }), stderr: "" };
+      if (args.includes("block.method")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { method?: string };
+        if (payload.method === "process") return { exitCode: 0, stdout: JSON.stringify({ last_exit: { exit_code: 0 } }), stderr: "" };
+        if (payload.method === "format") return { exitCode: 0, stdout: JSON.stringify({ content: "REX_OK=1" }), stderr: "" };
+      }
       return { exitCode: 0, stdout: "", stderr: "" };
     };
     const res = await rexExecScript(machine, "echo REX_OK=1", { label: "probe" }, { runRex });
@@ -1293,28 +1374,44 @@ describe("Rex hardening helpers", () => {
       assert.equal(res.blockId, "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc");
       assert.equal(res.stdout, "REX_OK=1");
     }
-    assert.deepEqual(
-      calls.find((c) => c.includes("capture")),
-      ["-S", "ssh://dev@10.0.0.42", "capture", "-b", "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc", "--trim"],
-    );
-    assert.deepEqual(
-      calls.find((c) => c.includes("block") && c.includes("close")),
-      ["-S", "ssh://dev@10.0.0.42", "block", "close", "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc"],
-    );
+    const formatCall = calls.find((c) => c.includes("block.method") && (c[c.length - 1] ?? "").includes('"format"'));
+    assert.ok(formatCall);
+    assert.deepEqual(JSON.parse(formatCall![formatCall!.length - 1]!), {
+      session_id: "session:pi-peers",
+      block_id: "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc",
+      method: "format",
+      args: { format: "text", trim: true, unwrap: true },
+    });
+    const closeCall = calls.find((c) => c.includes("block.close"));
+    assert.ok(closeCall);
+    assert.deepEqual(JSON.parse(closeCall![closeCall!.length - 1]!), {
+      session_id: "session:pi-peers",
+      block_id: "block:01a29645-8d7c-713e-846b-b0fc3e3e9dfc",
+    });
   });
 
-  it("fails loud in rexExecScript when rex run omits block_id", async () => {
-    const machine = makeMachine();
-    const runRex: RexRunner = async () => ({ exitCode: 0, stdout: "{}", stderr: "" });
-    const res = await rexExecScript(machine, "echo ok", {}, { runRex });
-    assert.equal(res.ok, false);
-    if (!res.ok) assert.match(res.error, /Missing or invalid block_id/);
-  });
-
-  it("fails loud in rexExecScript when rex capture fails", async () => {
+  it("fails loud in rexExecScript when session.new_block omits block_id", async () => {
     const machine = makeMachine();
     const runRex: RexRunner = async (_bin, args) => {
-      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_ids: ["blk-cap-err"] }), stderr: "" };
+      if (args.includes("session.list")) return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }), stderr: "" };
+      return { exitCode: 0, stdout: "{}", stderr: "" };
+    };
+    const res = await rexExecScript(machine, "echo ok", {}, { runRex });
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.match(res.error, /Missing block_id/);
+  });
+
+  it("fails loud in rexExecScript when capture fails (after format + capture fallback)", async () => {
+    const machine = makeMachine();
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args.includes("session.list")) return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }), stderr: "" };
+      if (args.includes("session.new_block")) return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-cap-err", revision: 0 }), stderr: "" };
+      if (args.includes("wait")) return { exitCode: 0, stdout: JSON.stringify({ exit_code: 0 }), stderr: "" };
+      if (args.includes("block.method")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { method?: string };
+        if (payload.method === "process") return { exitCode: 0, stdout: JSON.stringify({ last_exit: { exit_code: 0 } }), stderr: "" };
+        if (payload.method === "format") return { exitCode: 1, stdout: "", stderr: "format refused" };
+      }
       if (args.includes("capture")) return { exitCode: 1, stdout: "", stderr: "capture refused" };
       return { exitCode: 0, stdout: "", stderr: "" };
     };
@@ -1331,8 +1428,14 @@ describe("Rex hardening helpers", () => {
       if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
       if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
       if (args.includes("cp")) return { exitCode: 0, stdout: "", stderr: "" };
-      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_ids: ["blk-sync-1"] }), stderr: "" };
-      if (args.includes("capture")) return { exitCode: 0, stdout: "REMOTE_SETTINGS_PATH=/home/dev/.pi/pi-config-settings.json\n", stderr: "" };
+      if (args.includes("session.list")) return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }), stderr: "" };
+      if (args.includes("session.new_block")) return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-sync-1", revision: 0 }), stderr: "" };
+      if (args.includes("wait")) return { exitCode: 0, stdout: JSON.stringify({ exit_code: 0 }), stderr: "" };
+      if (args.includes("block.method")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { method?: string };
+        if (payload.method === "process") return { exitCode: 0, stdout: JSON.stringify({ last_exit: { exit_code: 0 } }), stderr: "" };
+        if (payload.method === "format") return { exitCode: 0, stdout: JSON.stringify({ content: "REMOTE_SETTINGS_PATH=/home/dev/.pi/pi-config-settings.json" }), stderr: "" };
+      }
       return { exitCode: 0, stdout: "", stderr: "" };
     };
     const res = await provisionRemoteHubConfigViaRex(machine, "ws://10.0.0.1:19192", "pihub_tok_123", { runRex });
@@ -1350,8 +1453,14 @@ describe("Rex hardening helpers", () => {
       if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
       if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
       if (args.includes("cp")) return { exitCode: 0, stdout: "", stderr: "" };
-      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_ids: ["blk-sync-2"] }), stderr: "" };
-      if (args.includes("capture")) return { exitCode: 0, stdout: "", stderr: "" };
+      if (args.includes("session.list")) return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }), stderr: "" };
+      if (args.includes("session.new_block")) return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-sync-2", revision: 0 }), stderr: "" };
+      if (args.includes("wait")) return { exitCode: 0, stdout: JSON.stringify({ exit_code: 0 }), stderr: "" };
+      if (args.includes("block.method")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { method?: string };
+        if (payload.method === "process") return { exitCode: 0, stdout: JSON.stringify({ last_exit: { exit_code: 0 } }), stderr: "" };
+        if (payload.method === "format") return { exitCode: 0, stdout: JSON.stringify({ content: "" }), stderr: "" };
+      }
       return { exitCode: 0, stdout: "", stderr: "" };
     };
     const res = await provisionRemoteHubConfigViaRex(machine, "ws://10.0.0.1:19192", "pihub_tok_123", { runRex });
@@ -1425,13 +1534,18 @@ describe("Rex hardening helpers", () => {
       if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
       if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
       if (args.includes("cp")) return { exitCode: 0, stdout: "", stderr: "" };
-      if (args.includes("run")) {
-        const s = args[args.length - 1] ?? "";
+      if (args.includes("session.list")) return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }), stderr: "" };
+      if (args.includes("session.new_block")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { options?: { command?: string[] } };
+        const s = payload.options?.command?.[2] ?? "";
         runScripts.push(s);
-        return { exitCode: 0, stdout: JSON.stringify({ block_ids: [s.includes("REMOTE_HOME") ? "blk-h" : "blk-p"] }), stderr: "" };
+        return { exitCode: 0, stdout: JSON.stringify({ block_id: s.includes("REMOTE_HOME") ? "blk-h" : "blk-p", revision: 0 }), stderr: "" };
       }
-      if (args.includes("capture")) {
-        return { exitCode: 0, stdout: args.includes("blk-h") ? "REMOTE_HOME=/home/dev\n" : "", stderr: "" };
+      if (args.includes("wait")) return { exitCode: 0, stdout: JSON.stringify({ exit_code: 0 }), stderr: "" };
+      if (args.includes("block.method")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { block_id?: string; method?: string };
+        if (payload.method === "process") return { exitCode: 0, stdout: JSON.stringify({ last_exit: { exit_code: 0 } }), stderr: "" };
+        if (payload.method === "format") return { exitCode: 0, stdout: JSON.stringify({ content: payload.block_id === "blk-h" ? "REMOTE_HOME=/home/dev" : "" }), stderr: "" };
       }
       return { exitCode: 0, stdout: "", stderr: "" };
     };
@@ -1851,22 +1965,28 @@ describe("Rex remote Podman-only fail-closed (#1962)", () => {
     const runRex: RexRunner = async (_bin, args) => {
       if (args[0] === "version") return { exitCode: 0, stdout: "rex 0.9.0\n", stderr: "" };
       if (args.includes("whoami")) return { exitCode: 0, stdout: '{"api_rev":1,"version":"0.9.0"}\n', stderr: "" };
-      if (args.includes("run")) {
-        const cIdx = args.indexOf("-c");
-        if (cIdx >= 0 && typeof args[cIdx + 1] === "string") {
-          scripts.push(args[cIdx + 1]!);
+      if (args.includes("session.list")) return { exitCode: 0, stdout: '{"sessions":[{"session_id":"session:pi-peers","label":"pi-peers"}]}\n', stderr: "" };
+      if (args.includes("session.new_block")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { options?: { command?: string[] } };
+        if (typeof payload.options?.command?.[2] === "string") {
+          scripts.push(payload.options.command[2]!);
         }
-        return { exitCode: 0, stdout: '{"block_id":"blk-probe"}\n', stderr: "" };
+        return { exitCode: 0, stdout: '{"block_id":"blk-probe","revision":0}\n', stderr: "" };
       }
-      if (args.includes("capture")) {
-        return {
-          exitCode: 0,
-          stdout: "REX_OK=1\nPODMAN_VER=podman version 5.2.0\nPODMAN_IMAGE_OK=1\nREMOTE_IMAGES=localhost/pi-peer:abc123\nHUB_RC=0\nHUB_BODY={\"ok\":true}\n",
-          stderr: "",
-        };
-      }
-      if (args.includes("block") && args.includes("call")) {
-        return { exitCode: 0, stdout: '{"running":false,"last_exit":0}\n', stderr: "" };
+      if (args.includes("wait")) return { exitCode: 0, stdout: '{"exit_code":0}\n', stderr: "" };
+      if (args.includes("block.method")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { method?: string };
+        if (payload.method === "process") return { exitCode: 0, stdout: '{"last_exit":{"exit_code":0}}\n', stderr: "" };
+        if (payload.method === "format") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              content:
+                "REX_OK=1\nPODMAN_VER=podman version 5.2.0\nPODMAN_IMAGE_OK=1\nREMOTE_IMAGES=localhost/pi-peer:abc123\nHUB_RC=0\nHUB_BODY={\"ok\":true}",
+            }),
+            stderr: "",
+          };
+        }
       }
       return { exitCode: 0, stdout: "", stderr: "" };
     };
@@ -1901,5 +2021,293 @@ describe("Rex remote Podman-only fail-closed (#1962)", () => {
       () => buildRexAttachPlan(legacyNative, { containerName: "pi-peer-demo-w1", env: {} }),
       /Machine "legacy-native": unsandboxed remote backend "native" is disabled.*podman/i,
     );
+  });
+});
+
+describe("Rex native detached blocks, 0-window pi-peers session, and hosts registry (#1979)", () => {
+  it("ensureRexPeersSession lazily creates ONE 0-window pi-peers session (omitting initial_windows), caches it, and coalesces concurrent callers", async () => {
+    const machine = makeMachine();
+    let listCalls = 0;
+    let createCalls = 0;
+    let createPayload: Record<string, unknown> | null = null;
+    let releaseList!: () => void;
+    const listGate = new Promise<void>((r) => {
+      releaseList = r;
+    });
+
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args.includes("session.list")) {
+        listCalls++;
+        await listGate;
+        return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:general", label: "General" }] }), stderr: "" };
+      }
+      if (args.includes("session.create")) {
+        createCalls++;
+        createPayload = JSON.parse(args[args.length - 1] ?? "{}");
+        return { exitCode: 0, stdout: JSON.stringify({ session_id: "session:pi-peers-new" }), stderr: "" };
+      }
+      return { exitCode: 1, stdout: "", stderr: `unexpected: ${args.join(" ")}` };
+    };
+
+    const p1 = ensureRexPeersSession(machine, { runRex });
+    const p2 = ensureRexPeersSession(machine, { runRex });
+    const p3 = ensureRexPeersSession(machine, { runRex });
+    releaseList();
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+    assert.equal(r3.ok, true);
+    if (r1.ok && r2.ok && r3.ok) {
+      assert.equal(r1.sessionId, "session:pi-peers-new");
+      assert.equal(r2.sessionId, "session:pi-peers-new");
+      assert.equal(r3.sessionId, "session:pi-peers-new");
+      assert.equal(r1.created, true);
+    }
+    assert.equal(listCalls, 1);
+    assert.equal(createCalls, 1);
+    assert.ok(createPayload);
+    assert.equal(createPayload!["label"], REX_PEERS_SESSION_LABEL);
+    assert.equal("initial_windows" in createPayload!, false);
+    assert.equal(typeof createPayload!["idempotency_key"], "string");
+    assert.ok(String(createPayload!["idempotency_key"]).length > 0);
+
+    // Subsequent call hits in-memory cache with zero Rex invocations
+    const r4 = await ensureRexPeersSession(machine, { runRex });
+    assert.equal(r4.ok, true);
+    if (r4.ok) {
+      assert.equal(r4.sessionId, "session:pi-peers-new");
+      assert.equal(r4.created, false);
+    }
+    assert.equal(listCalls, 1);
+    assert.equal(createCalls, 1);
+    clearRexPeersSessionCache({ runRex });
+  });
+
+  it("ensureRexPeersSession recovers cleanly from session.create conflict by re-listing", async () => {
+    const machine = makeMachine();
+    let listCount = 0;
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args.includes("session.list")) {
+        listCount++;
+        const sessions =
+          listCount === 1 ? [] : [{ session_id: "session:raced-pi-peers", label: "pi-peers" }];
+        return { exitCode: 0, stdout: JSON.stringify({ sessions }), stderr: "" };
+      }
+      if (args.includes("session.create")) {
+        return { exitCode: 1, stdout: "", stderr: "conflict: session already exists" };
+      }
+      return { exitCode: 1, stdout: "", stderr: "unexpected" };
+    };
+
+    const res = await ensureRexPeersSession(machine, { runRex });
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.sessionId, "session:raced-pi-peers");
+      assert.equal(res.created, false);
+    }
+    assert.equal(listCount, 2);
+  });
+
+  it("buildRexNewBlockPayload maps keepOpen to exit.on_completion and rejects --env secrets", () => {
+    const keepOpenPayload = buildRexNewBlockPayload("session:1", ["echo", "a"], {
+      label: "op-1",
+      cwd: "/tmp",
+      shell: "none",
+      idempotencyKey: "key-1",
+      keepOpen: true,
+    });
+    assert.deepEqual(keepOpenPayload, {
+      session_id: "session:1",
+      flavor: REX_TERMINAL_SHELL_FLAVOR,
+      label: "op-1",
+      idempotency_key: "key-1",
+      options: {
+        command: ["echo", "a"],
+        shell: "none",
+        cwd: "/tmp",
+        exit: { on_completion: false },
+      },
+    });
+
+    const autoClosePayload = buildRexNewBlockPayload("session:1", ["true"], { keepOpen: false });
+    assert.equal(autoClosePayload.options.exit.on_completion, true);
+    assert.equal("env" in autoClosePayload.options, false);
+
+    assert.throws(() =>
+      buildRexNewBlockPayload("session:1", ["id"], { extraFlags: ["--env", "PI_WS_TOKEN=secret"] }),
+    );
+  });
+
+  it("rexRunBlock with opts.wait uses native rex wait + block.method process for exact exit code and retries stale session_not_found once", async () => {
+    const machine = makeMachine();
+    const calls: string[][] = [];
+    let newBlockAttempts = 0;
+
+    const runRex: RexRunner = async (_bin, args) => {
+      calls.push([...args]);
+      if (args.includes("session.list")) {
+        const sid = newBlockAttempts === 0 ? "session:stale" : "session:fresh";
+        return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: sid, label: "pi-peers" }] }), stderr: "" };
+      }
+      if (args.includes("session.new_block")) {
+        newBlockAttempts++;
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { session_id?: string };
+        if (payload.session_id === "session:stale") {
+          return { exitCode: 3, stdout: "", stderr: "session_not_found: session disappeared after server restart" };
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ block_id: "block:wait-42", revision: 0 }), stderr: "" };
+      }
+      if (args.includes("wait")) {
+        return { exitCode: 42, stdout: JSON.stringify({ exit_code: 42, error: "exit status 42" }), stderr: "" };
+      }
+      if (args.includes("block.method")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { method?: string };
+        if (payload.method === "process") {
+          return { exitCode: 0, stdout: JSON.stringify({ last_exit: { exit_code: 42, error: "exit status 42" } }), stderr: "" };
+        }
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+
+    const res = await rexRunBlock(
+      machine,
+      ["/bin/sh", "-c", "exit 42"],
+      { wait: true, label: "fail-42", idempotencyKey: "wait-idem-42", timeoutMs: 15_000 },
+      { runRex },
+    );
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.equal(res.exitCode, 42);
+      assert.equal(res.blockId, "block:wait-42");
+      assert.equal(res.sessionId, "session:fresh");
+    }
+    assert.equal(newBlockAttempts, 2);
+    assert.equal(calls.some((c) => c.includes("run")), false);
+    const waitCall = calls.find((c) => c.includes("wait"));
+    assert.deepEqual(waitCall, [
+      "-S",
+      "ssh://dev@10.0.0.42",
+      "wait",
+      "-s",
+      "session:fresh",
+      "block:wait-42",
+      "--for",
+      "15s",
+      "--json",
+    ]);
+    const procCall = calls.find((c) => c.includes("block.method") && (c[c.length - 1] ?? "").includes('"process"'));
+    assert.ok(procCall);
+  });
+
+  it("rexCaptureBlock falls back to rex capture when block.method format fails", async () => {
+    const machine = makeMachine();
+    const calls: string[][] = [];
+    const runRex: RexRunner = async (_bin, args) => {
+      calls.push([...args]);
+      if (args.includes("block.method")) {
+        return { exitCode: 1, stdout: "", stderr: "too_large" };
+      }
+      if (args.includes("capture")) {
+        return { exitCode: 0, stdout: "fallback-line-1\nfallback-line-2\n", stderr: "" };
+      }
+      return { exitCode: 1, stdout: "", stderr: "unexpected" };
+    };
+
+    const res = await rexCaptureBlock(machine, "blk-fb", { sessionId: "session:pi-peers", tailLines: 1 }, { runRex });
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.text, "fallback-line-2");
+    }
+    assert.equal(calls.some((c) => c.includes("block.method")), true);
+    assert.equal(calls.some((c) => c.includes("capture")), true);
+  });
+
+  it("syncRexHostEntry / listRexHosts / removeRexHostEntry sync hosts.put & hosts.remove and resolveRexServerTarget routes by native host label", async () => {
+    const machine = makeMachine({ alias: "mediaserver", user: "dev", host: "192.168.10.44", port: 22 });
+    const stored: Array<Record<string, unknown>> = [];
+    const seenTargets: string[] = [];
+
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args[0] === "-S") seenTargets.push(args[1] ?? "");
+      if (args[0] === "api" && args[1] === "call" && args[2] === "hosts.list") {
+        return { exitCode: 0, stdout: JSON.stringify({ hosts: stored, hash: "hash-1" }), stderr: "" };
+      }
+      if (args[0] === "api" && args[1] === "call" && args[2] === "hosts.put") {
+        const body = JSON.parse(args[3] ?? "{}") as { host: Record<string, unknown> };
+        const id = typeof body.host.id === "string" ? body.host.id : `host:id-${stored.length + 1}`;
+        const rec = { ...body.host, id, updated_at: "2026-12-21T00:00:00Z" };
+        const idx = stored.findIndex((h) => h.id === id);
+        if (idx >= 0) stored[idx] = rec;
+        else stored.push(rec);
+        return { exitCode: 0, stdout: JSON.stringify({ host: rec, hash: "hash-2" }), stderr: "" };
+      }
+      if (args[0] === "api" && args[1] === "call" && args[2] === "hosts.remove") {
+        const body = JSON.parse(args[3] ?? "{}") as { id?: string };
+        const idx = stored.findIndex((h) => h.id === body.id);
+        const removed = idx >= 0;
+        if (idx >= 0) stored.splice(idx, 1);
+        return { exitCode: 0, stdout: JSON.stringify({ removed, hash: "hash-3" }), stderr: "" };
+      }
+      if (args.includes("session.list")) {
+        return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }), stderr: "" };
+      }
+      if (args.includes("session.new_block")) {
+        return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-routed", revision: 0 }), stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+
+    // Unregistered initially -> falls back to ssh:// target
+    assert.equal(await resolveRexServerTarget(machine, { runRex, refresh: true }), "ssh://dev@192.168.10.44");
+
+    // First sync creates host entry
+    const sync1 = await syncRexHostEntry(machine, { runRex });
+    assert.equal(sync1.ok, true);
+    if (sync1.ok) {
+      assert.equal(sync1.created, true);
+      assert.equal(sync1.host.label, "mediaserver");
+      assert.deepEqual(sync1.host.endpoints, ["ssh://dev@192.168.10.44"]);
+    }
+
+    // Add unknown custom field to verify preservation on re-sync
+    stored[0]!["custom_meta"] = "keep-me";
+    const sync2 = await syncRexHostEntry(machine, { runRex, hostId: "remote-host-42" });
+    assert.equal(sync2.ok, true);
+    if (sync2.ok) {
+      assert.equal(sync2.created, false);
+      assert.equal(sync2.host.id, "host:id-1");
+      assert.equal(sync2.host.host_id, "remote-host-42");
+      assert.equal(sync2.host["custom_meta"], "keep-me");
+    }
+
+    // Registered host with matching endpoint resolves by native label
+    assert.equal(await resolveRexServerTarget(machine, { runRex, refresh: true }), "mediaserver");
+
+    // Subsequent rexRunBlock routes using native host label `-S mediaserver`
+    const runRes = await rexRunBlock(machine, ["echo", "routed"], { label: "routed-op" }, { runRex });
+    assert.equal(runRes.ok, true);
+    assert.equal(seenTargets.includes("mediaserver"), true);
+
+    // Per-machine identityFile override bypasses host label and falls back to raw ssh:// target
+    const withIdentity = { ...machine, identityFile: "/home/dev/.ssh/custom_ed25519" };
+    assert.equal(await resolveRexServerTarget(withIdentity, { runRex, refresh: true }), "ssh://dev@192.168.10.44");
+
+    // Changed port/endpoint mismatches stored host -> falls back safely to raw ssh:// target
+    const changedPort = { ...machine, port: 2222 };
+    assert.equal(await resolveRexServerTarget(changedPort, { runRex, refresh: true }), "ssh://dev@192.168.10.44:2222");
+
+    // listRexHosts returns the stored entry
+    const listed = await listRexHosts({ runRex });
+    assert.equal(listed.ok, true);
+    assert.equal(listed.hosts.length, 1);
+
+    // removeRexHostEntry removes by id
+    const rmRes = await removeRexHostEntry("mediaserver", { runRex });
+    assert.equal(rmRes.ok, true);
+    assert.equal(rmRes.removed, true);
+    assert.equal(stored.length, 0);
+    assert.equal(await resolveRexServerTarget(machine, { runRex, refresh: true }), "ssh://dev@192.168.10.44");
+    clearRexHostsCache({ runRex });
   });
 });
