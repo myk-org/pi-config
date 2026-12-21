@@ -402,7 +402,7 @@ describe("pure collectors: pr-retro.ts & review-learning.ts (#1974)", () => {
     assert.equal(parsed[2]!.text, "Third valid standing lesson");
   });
 
-  it("distillRetroLessons enqueues to learning-candidates.jsonl without touching topics/*.md or promotions.md", () => {
+  it("distillRetroLessons enqueues to learning-candidates.jsonl without touching topics/*.md or promotions.md", async () => {
     const cwd = createRepo("pr-retro-pure-collector-");
     const markdown = [
       "## Summary",
@@ -417,11 +417,7 @@ describe("pure collectors: pr-retro.ts & review-learning.ts (#1974)", () => {
       "```",
     ].join("\n");
 
-    const res = distillRetroLessons(cwd, {
-      prNumber: 1974,
-      repoSlug: "myk-org/pi-config",
-      markdown,
-    });
+    const res = await distillRetroLessons(cwd, 1974, "myk-org/pi-config", markdown);
     assert.equal(res.skipped, false);
     assert.equal(res.queued, 1);
 
@@ -495,6 +491,10 @@ describe("pure collectors: pr-retro.ts & review-learning.ts (#1974)", () => {
           "```",
         ].join("\n"),
       });
+
+      for (let i = 0; i < 40 && readLearningCandidates(cwd).length === 0; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
 
       const queued = readLearningCandidates(cwd);
       assert.equal(queued.length, 1);

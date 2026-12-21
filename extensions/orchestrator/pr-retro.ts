@@ -33,6 +33,7 @@ import {
   type LearningCandidateCategory,
   type LearningCandidateDestination,
 } from "./learning-queue.js";
+import { entryHash } from "./memory-scoring.js";
 import { getSetting } from "./project-settings.js";
 import { getProjectDataDir } from "./utils.js";
 
@@ -42,7 +43,16 @@ const log = createLogger("pr-retro");
 export const RETRO_STATE_FILE = "pr-retro-state.json";
 export const MAX_RETRO_LESSONS = 3;
 export const MAX_RETRO_LESSON_TEXT_CHARS = 100;
+export const RETRO_PROMOTION_MIN_PRS = 2;
+export const MAX_RETRO_STATE_ENTRIES = 500;
 const MAX_RETRO_FIELD_CHARS = 120;
+const STATE_LOCK_STALE_MS = 30_000;
+const STATE_LOCK_RETRIES = 40;
+const STATE_LOCK_WAIT_MS = 25;
+const DISTILL_LOCK_STALE_MS = 60_000;
+const DISTILL_LOCK_RETRIES = 120;
+const DISTILL_LOCK_WAIT_MS = 25;
+
 export const COLLECTOR_SCRIPT_PATH = fileURLToPath(
   new URL("../../scripts/pr-retro-collect.mjs", import.meta.url),
 );
@@ -64,7 +74,7 @@ export interface DistillRetroResult {
   parsed: number;
   queued: number;
   duplicates: number;
-  failed: number;
+  rejected: number;
 }
 
 const VALID_RETRO_CATEGORIES = new Set<RetroLessonCategory>(["mistake", "lesson", "pattern"]);
@@ -302,14 +312,16 @@ export function detectMergedPrFromSubagent(input: unknown, resultText: string): 
 
 export function isAlreadyRetroedOnDisk(cwd: string, key: string, prNumber?: number | null): boolean {
   const dataDir = getProjectDataDir(cwd);
+  let parsedState: RetroStateFile | null = null;
   try {
     const statePath = path.join(dataDir, RETRO_STATE_FILE);
     if (fs.existsSync(statePath)) {
-      const parsed = JSON.parse(fs.readFileSync(statePath, "utf-8"));
-      const entry = parsed?.retroed?.[key];
+      parsedState = JSON.parse(fs.readFileSync(statePath, "utf-8")) as RetroStateFile;
+      const entry = parsedState?.retroed?.[key];
       if (entry) {
         const status = typeof entry.status === "string" ? entry.status : "completed";
         if (status === "completed" || status.startsWith("skipped_")) return true;
+        if (status === "distill_failed") return false;
       }
     }
   } catch (err: unknown) {
@@ -321,9 +333,18 @@ export function isAlreadyRetroedOnDisk(cwd: string, key: string, prNumber?: numb
   if (typeof prNumber === "number" && Number.isInteger(prNumber) && prNumber > 0) {
     try {
       const reportPath = path.join(dataDir, "retros", `pr-${prNumber}.md`);
-      if (fs.existsSync(reportPath) && fs.statSync(reportPath).size > 0) return true;
+      if (fs.existsSync(reportPath) && fs.statSync(reportPath).size > 0) {
+        // If the saved report carries structured lessons that have not been distilled yet,
+        // keep the PR retryable so distillation can resume from disk without re-running the LLM.
+        const reportContent = fs.readFileSync(reportPath, "utf-8");
+        const hasUndistilledLessons =
+          parseRetroLessons(reportContent).length > 0 &&
+          !(parsedState?.distilled && Object.prototype.hasOwnProperty.call(parsedState.distilled, key));
+        if (hasUndistilledLessons) return false;
+        return true;
+      }
     } catch {
-      /* ignore stat errors */
+      /* ignore stat/read errors */
     }
   }
   return false;
@@ -442,50 +463,333 @@ export function parseRetroLessons(markdown: string): RetroLesson[] {
   return lessons;
 }
 
-/**
- * Pure collector (issue #1974): parse standing lessons from a PR retro report and
- * enqueue them into `.pi/memory/learning-candidates.jsonl` for Dream to synthesize
- * into `topics/*.md` and `promotions.md` (never writes directly to topic files or
- * `promotions.md`). Fail-soft: never throws.
- */
-export function distillRetroLessons(
-  cwd: string,
-  params: { prNumber: number; repoSlug?: string | null; markdown: string },
-): DistillRetroResult {
-  const lessons = parseRetroLessons(params.markdown);
-  if (lessons.length === 0) {
-    return { skipped: true, reason: "no_lessons", parsed: 0, queued: 0, duplicates: 0, failed: 0 };
-  }
+interface RetroStateFile {
+  version: number;
+  retroed: Record<string, Record<string, unknown>>;
+  distilled?: Record<string, Record<string, unknown>>;
+  lessonPrs?: Record<string, string[]>;
+  [k: string]: unknown;
+}
 
-  const validPr = Number.isInteger(params.prNumber) && params.prNumber > 0;
-  const pr = validPr
-    ? (params.repoSlug ? `${params.repoSlug}#${params.prNumber}` : `#${params.prNumber}`)
-    : undefined;
-  let queued = 0;
-  let duplicates = 0;
-  let failed = 0;
+function syncSleepMs(ms: number): void {
+  const buf = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(buf, 0, 0, ms);
+}
 
-  for (const lesson of lessons) {
-    const status = appendLearningCandidate(cwd, {
-      source: "pr-retro",
-      pr,
-      category: lesson.category,
-      text: lesson.text,
-      ...(lesson.trigger ? { trigger: lesson.trigger } : {}),
-      ...(lesson.action ? { action: lesson.action } : {}),
-      destination: lesson.destination ?? "memory",
+function readRetroStateFile(dataDir: string): RetroStateFile {
+  const filePath = path.join(dataDir, RETRO_STATE_FILE);
+  if (!fs.existsSync(filePath)) return { version: 1, retroed: {} };
+  try {
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf-8"));
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      const obj = raw as Record<string, unknown>;
+      return {
+        ...obj,
+        version: 1,
+        retroed:
+          obj.retroed && typeof obj.retroed === "object" && !Array.isArray(obj.retroed)
+            ? { ...(obj.retroed as Record<string, Record<string, unknown>>) }
+            : {},
+        ...(obj.distilled && typeof obj.distilled === "object" && !Array.isArray(obj.distilled)
+          ? { distilled: { ...(obj.distilled as Record<string, Record<string, unknown>>) } }
+          : {}),
+        ...(obj.lessonPrs && typeof obj.lessonPrs === "object" && !Array.isArray(obj.lessonPrs)
+          ? { lessonPrs: { ...(obj.lessonPrs as Record<string, string[]>) } }
+          : {}),
+      };
+    }
+  } catch (err: unknown) {
+    log.warn("retro_state_read_failed", {
+      dataDir,
+      error: String((err as Error)?.message ?? err).slice(0, 160),
     });
-    if (status === "queued") queued += 1;
-    else if (status === "duplicate") duplicates += 1;
-    else failed += 1;
   }
+  return { version: 1, retroed: {} };
+}
 
-  if (failed > 0) {
-    log.warn("pr_retro_lessons_enqueue_partial", { pr, parsed: lessons.length, queued, duplicates, failed });
-  } else {
-    log.info("pr_retro_lessons_queued", { pr, parsed: lessons.length, queued, duplicates });
+function withRetroStateLock<T>(dataDir: string, fn: () => T): T {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const lockDir = path.join(dataDir, `.${RETRO_STATE_FILE}.lock`);
+  let acquired = false;
+  for (let attempt = 0; attempt < STATE_LOCK_RETRIES; attempt += 1) {
+    try {
+      fs.mkdirSync(lockDir);
+      acquired = true;
+      break;
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+      try {
+        const st = fs.statSync(lockDir);
+        if (Date.now() - st.mtimeMs > STATE_LOCK_STALE_MS) {
+          fs.rmSync(lockDir, { recursive: true, force: true });
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      syncSleepMs(STATE_LOCK_WAIT_MS);
+    }
   }
-  return { skipped: false, parsed: lessons.length, queued, duplicates, failed };
+  if (!acquired) {
+    throw new Error(`Timed out acquiring state lock: ${lockDir}`);
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      fs.rmSync(lockDir, { recursive: true, force: true });
+    } catch {
+      /* best-effort lock cleanup */
+    }
+  }
+}
+
+function writeRetroStateAtomic(dataDir: string, state: RetroStateFile): void {
+  const filePath = path.join(dataDir, RETRO_STATE_FILE);
+  const tmpPath = path.join(
+    dataDir,
+    `.${RETRO_STATE_FILE}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`,
+  );
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2) + "\n", "utf-8");
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      /* best-effort cleanup */
+    }
+    throw err;
+  }
+}
+
+async function withRetroDistillLockAsync<T>(dataDir: string, fn: () => Promise<T>): Promise<T> {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const lockDir = path.join(dataDir, ".pr-retro-distill.lock");
+  let acquired = false;
+  for (let attempt = 0; attempt < DISTILL_LOCK_RETRIES; attempt += 1) {
+    try {
+      fs.mkdirSync(lockDir);
+      acquired = true;
+      break;
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+      try {
+        const st = fs.statSync(lockDir);
+        if (Date.now() - st.mtimeMs > DISTILL_LOCK_STALE_MS) {
+          fs.rmSync(lockDir, { recursive: true, force: true });
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      await new Promise((r) => setTimeout(r, DISTILL_LOCK_WAIT_MS));
+    }
+  }
+  if (!acquired) {
+    throw new Error(`Timed out acquiring distillation lock: ${lockDir}`);
+  }
+  try {
+    return await fn();
+  } finally {
+    try {
+      fs.rmSync(lockDir, { recursive: true, force: true });
+    } catch {
+      /* best-effort lock cleanup */
+    }
+  }
+}
+
+function tryRecordDistillFailed(cwd: string, key: string): void {
+  try {
+    const dataDir = getProjectDataDir(cwd);
+    withRetroStateLock(dataDir, () => {
+      const state = readRetroStateFile(dataDir);
+      state.retroed[key] = {
+        at: new Date().toISOString(),
+        status: "distill_failed",
+      };
+      writeRetroStateAtomic(dataDir, state);
+    });
+  } catch (err: unknown) {
+    log.warn("pr_retro_record_distill_failed_error", {
+      key,
+      error: String((err as Error)?.message ?? err).slice(0, 160),
+    });
+  }
+}
+
+function resolveCandidateDestination(
+  lesson: RetroLesson,
+  distinctPrCount: number,
+): RetroLessonDestination {
+  if (distinctPrCount >= RETRO_PROMOTION_MIN_PRS) {
+    if (lesson.destination === "enforcement" || lesson.destination === "project_rule") {
+      return lesson.destination;
+    }
+    return lesson.trigger && lesson.action ? "enforcement" : "project_rule";
+  }
+  return lesson.destination ?? "memory";
+}
+
+/**
+ * Pure collector (issues #1968, #1974): parse standing lessons from a PR retro
+ * report, record distinct-PR recurrence in `.pi/data/pr-retro-state.json`, and
+ * enqueue compact candidates into `.pi/memory/learning-candidates.jsonl` for
+ * Dream (`extensions/orchestrator/dreaming.ts`) to synthesize into `topics/*.md`
+ * and `promotions.md` (NEVER writes directly to `topics/*.md` or `promotions.md`).
+ *
+ * Serialized via `.pr-retro-distill.lock` and idempotent per `<repo>#<prNumber>`
+ * so concurrent runs and retries never double-count. Fail-soft: never throws.
+ */
+export async function distillRetroLessons(
+  cwd: string,
+  prNumber: number,
+  repoSlug: string | null,
+  markdown: string,
+): Promise<DistillRetroResult> {
+  const empty: DistillRetroResult = {
+    skipped: false,
+    parsed: 0,
+    queued: 0,
+    duplicates: 0,
+    rejected: 0,
+  };
+
+  try {
+    if (!Number.isInteger(prNumber) || prNumber <= 0) {
+      return { ...empty, skipped: true, reason: "invalid_pr_number" };
+    }
+
+    const lessons = parseRetroLessons(markdown);
+    if (lessons.length === 0) {
+      return { ...empty, reason: "no_lessons" };
+    }
+
+    const normalizedRepo = repoSlug?.trim() || "local";
+    const prKey = `${normalizedRepo}#${prNumber}`;
+    const dataDir = getProjectDataDir(cwd);
+
+    return await withRetroDistillLockAsync(dataDir, async () => {
+      const existingState = readRetroStateFile(dataDir);
+      if (existingState.distilled && Object.prototype.hasOwnProperty.call(existingState.distilled, prKey)) {
+        log.debug("pr_retro_already_distilled", { prKey });
+        return { ...empty, skipped: true, reason: "already_distilled", parsed: lessons.length };
+      }
+
+      // Compute distinct-PR recurrence counts and persist `lessonPrs` under state lock
+      // before enqueueing so retries never lose recurrence evidence.
+      const recurrenceCounts = new Map<string, number>();
+      withRetroStateLock(dataDir, () => {
+        const state = readRetroStateFile(dataDir);
+        const lessonPrs = state.lessonPrs ? { ...state.lessonPrs } : {};
+
+        for (const lesson of lessons) {
+          const hash = entryHash(`- [${lesson.category}] ${lesson.text}`);
+          const prSet = new Set<string>(
+            Array.isArray(lessonPrs[hash])
+              ? lessonPrs[hash]!.filter((v): v is string => typeof v === "string")
+              : [],
+          );
+          prSet.add(prKey);
+          const distinctPrs = [...prSet];
+          lessonPrs[hash] = distinctPrs;
+          recurrenceCounts.set(hash, distinctPrs.length);
+        }
+
+        const lessonKeys = Object.keys(lessonPrs);
+        if (lessonKeys.length > MAX_RETRO_STATE_ENTRIES) {
+          const excess = lessonKeys.length - MAX_RETRO_STATE_ENTRIES;
+          for (const oldKey of lessonKeys.slice(0, excess)) {
+            if (!recurrenceCounts.has(oldKey)) {
+              delete lessonPrs[oldKey];
+            }
+          }
+        }
+
+        state.lessonPrs = lessonPrs;
+        writeRetroStateAtomic(dataDir, state);
+      });
+
+      const result: DistillRetroResult = {
+        skipped: false,
+        parsed: lessons.length,
+        queued: 0,
+        duplicates: 0,
+        rejected: 0,
+      };
+
+      for (let i = 0; i < lessons.length; i += 1) {
+        const lesson = lessons[i]!;
+        const hash = entryHash(`- [${lesson.category}] ${lesson.text}`);
+        const evidenceCount = recurrenceCounts.get(hash) ?? 1;
+        const destination = resolveCandidateDestination(lesson, evidenceCount);
+        const derivedFrom = `pr-retro:pr-${prNumber};${normalizedRepo};${hash}`;
+
+        const status = appendLearningCandidate(cwd, {
+          source: "pr-retro",
+          pr: prKey,
+          category: lesson.category,
+          text: lesson.text,
+          ...(lesson.trigger ? { trigger: lesson.trigger } : {}),
+          ...(lesson.action ? { action: lesson.action } : {}),
+          destination,
+          evidenceCount,
+          derivedFrom,
+        });
+
+        if (status === "queued") result.queued += 1;
+        else if (status === "duplicate") result.duplicates += 1;
+        else {
+          result.rejected += 1;
+          log.warn("pr_retro_lesson_enqueue_failed", {
+            prKey,
+            category: lesson.category,
+            text: lesson.text,
+            status,
+          });
+        }
+      }
+
+      if (result.rejected > 0 && result.queued === 0 && result.duplicates === 0) {
+        throw new Error(`Failed to enqueue retro lessons for ${prKey}`);
+      }
+
+      // Mark PR distillation complete only after enqueueing succeeds.
+      withRetroStateLock(dataDir, () => {
+        const state = readRetroStateFile(dataDir);
+        const distilled = state.distilled ? { ...state.distilled } : {};
+        distilled[prKey] = {
+          at: new Date().toISOString(),
+          parsed: result.parsed,
+          queued: result.queued,
+          duplicates: result.duplicates,
+          rejected: result.rejected,
+        };
+        const distilledKeys = Object.keys(distilled);
+        if (distilledKeys.length > MAX_RETRO_STATE_ENTRIES) {
+          const sorted = distilledKeys.sort((a, b) =>
+            String(distilled[a]?.at ?? "").localeCompare(String(distilled[b]?.at ?? "")),
+          );
+          for (const oldKey of sorted.slice(0, distilledKeys.length - MAX_RETRO_STATE_ENTRIES)) {
+            delete distilled[oldKey];
+          }
+        }
+        state.distilled = distilled;
+        writeRetroStateAtomic(dataDir, state);
+      });
+
+      log.info("pr_retro_lessons_queued", { prKey, ...result });
+      return result;
+    });
+  } catch (err: unknown) {
+    log.warn("pr_retro_distill_failed", {
+      prNumber,
+      repoSlug,
+      error: String((err as Error)?.message ?? err).slice(0, 200),
+    });
+    return { ...empty, skipped: true, reason: "error" };
+  }
 }
 
 function writeRetroReportAtomic(cwd: string, prNumber: number, markdown: string): string {
@@ -603,6 +907,43 @@ export function registerPrRetro(
       }
 
       triggered.add(key);
+
+      // Resume distillation directly from an existing report when an earlier run wrote the
+      // report but failed distillation (zero extra LLM calls).
+      if (detected.prNumber !== null) {
+        const existingReportPath = path.join(getProjectDataDir(cwd), "retros", `pr-${detected.prNumber}.md`);
+        if (fs.existsSync(existingReportPath)) {
+          log.info("pr_retro_resume_distill_from_report", { key, prNumber: detected.prNumber });
+          void (async () => {
+            try {
+              const savedMarkdown = fs.readFileSync(existingReportPath, "utf-8");
+              const distillResult = await distillRetroLessons(cwd, detected.prNumber!, repoSlug, savedMarkdown);
+              if (distillResult.reason === "error") {
+                triggered.delete(key);
+                tryRecordDistillFailed(cwd, key);
+                log.warn("pr_retro_resume_distill_failed", { key, prNumber: detected.prNumber });
+                return;
+              }
+              await runCollector({
+                collectorPath,
+                cwd,
+                prNumber: detected.prNumber,
+                repo: repoSlug,
+                markDone: true,
+              });
+            } catch (err: unknown) {
+              triggered.delete(key);
+              log.warn("pr_retro_resume_distill_error", {
+                key,
+                prNumber: detected.prNumber,
+                error: String((err as Error)?.message ?? err).slice(0, 160),
+              });
+            }
+          })();
+          return;
+        }
+      }
+
       log.info("pr_retro_collect_start", { tool: toolName, key, prNumber: detected.prNumber });
 
       void (async () => {
@@ -655,27 +996,32 @@ export function registerPrRetro(
                 try {
                   const reportPath = writeRetroReportAtomic(cwd, resolvedPr, text);
                   log.info("pr_retro_report_written", { key, prNumber: resolvedPr, reportPath });
-                  try {
-                    distillRetroLessons(cwd, { prNumber: resolvedPr, repoSlug, markdown: text });
-                  } catch (distillErr: unknown) {
-                    log.warn("pr_retro_distill_failed", {
-                      key,
-                      prNumber: resolvedPr,
-                      error: String((distillErr as Error)?.message ?? distillErr).slice(0, 160),
-                    });
-                  }
-                  void runCollector({
-                    collectorPath,
-                    cwd,
-                    prNumber: resolvedPr,
-                    repo: repoSlug,
-                    markDone: true,
-                  }).catch((err: unknown) => {
-                    log.warn("pr_retro_mark_done_failed", {
-                      key,
-                      error: String((err as Error)?.message ?? err).slice(0, 160),
-                    });
-                  });
+                  void (async () => {
+                    const distillResult = await distillRetroLessons(cwd, resolvedPr, repoSlug, text);
+                    if (distillResult.reason === "error") {
+                      triggered.delete(key);
+                      tryRecordDistillFailed(cwd, key);
+                      log.warn("pr_retro_distill_incomplete_skip_mark_done", {
+                        key,
+                        prNumber: resolvedPr,
+                      });
+                      return;
+                    }
+                    try {
+                      await runCollector({
+                        collectorPath,
+                        cwd,
+                        prNumber: resolvedPr,
+                        repo: repoSlug,
+                        markDone: true,
+                      });
+                    } catch (err: unknown) {
+                      log.warn("pr_retro_mark_done_failed", {
+                        key,
+                        error: String((err as Error)?.message ?? err).slice(0, 160),
+                      });
+                    }
+                  })();
                 } catch (err: unknown) {
                   triggered.delete(key);
                   log.warn("pr_retro_report_write_failed", {

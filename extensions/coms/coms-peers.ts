@@ -1285,6 +1285,8 @@ export interface PeerSlotCapacitySnapshot {
   available: boolean;
   activeCount: number;
   maxPeers: number;
+  /** Optional per-target capacity evaluator for pinned waitlisted requests (`"local"` or remote alias). */
+  checkTarget?: (machine?: string) => { available: boolean; activeCount: number; maxPeers: number };
 }
 
 export interface PendingPeerWaitRequest {
@@ -1292,6 +1294,7 @@ export interface PendingPeerWaitRequest {
   project?: string | null;
   cwd?: string | null;
   model?: string | null;
+  machine?: string | null;
   sessionId?: string | null;
 }
 
@@ -1314,9 +1317,11 @@ function formatPendingPeerLabel(entry: string | PendingPeerWaitMetadata): string
   const details: string[] = [];
   const project = entry.project ? sanitizePeerText(entry.project.trim(), 64) : "";
   const model = entry.model ? sanitizePeerText(entry.model.trim(), 80) : "";
+  const machine = entry.machine ? sanitizePeerText(entry.machine.trim(), 64) : "";
   const cwd = entry.cwd ? sanitizePeerText(entry.cwd.trim(), 120) : "";
   if (project) details.push(`project: ${project}`);
   if (model) details.push(`model: ${model}`);
+  if (machine) details.push(`machine: ${machine}`);
   if (cwd) details.push(`cwd: ${cwd}`);
   return details.length > 0 ? `${name} (${details.join(", ")})` : name;
 }
@@ -1387,6 +1392,7 @@ function normalizePendingRequest(
   const project = sanitizePeerText((rawObj.project ?? "").trim(), 64);
   const cwd = sanitizePeerText((rawObj.cwd ?? "").trim(), 200);
   const model = sanitizePeerText((rawObj.model ?? "").trim(), 80);
+  const machine = sanitizePeerText((rawObj.machine ?? "").trim(), 64);
   const key = `${project}::${name}`;
   return {
     key,
@@ -1395,6 +1401,7 @@ function normalizePendingRequest(
       ...(project ? { project } : {}),
       ...(cwd ? { cwd } : {}),
       ...(model ? { model } : {}),
+      ...(machine ? { machine } : {}),
       requestedAt: nowMs,
     },
   };
@@ -1406,6 +1413,7 @@ function toPublicPendingMetadata(entry: PendingPeerWaitEntry): PendingPeerWaitMe
     ...(entry.project ? { project: entry.project } : {}),
     ...(entry.cwd ? { cwd: entry.cwd } : {}),
     ...(entry.model ? { model: entry.model } : {}),
+    ...(entry.machine ? { machine: entry.machine } : {}),
   };
 }
 
@@ -1579,33 +1587,72 @@ export function createPeerSlotWaitlist(options: PeerSlotWaitlistOptions): PeerSl
       return false;
     }
 
-    if (!cap.available) {
-      checking = false;
-      return false;
+    let readyKeys: string[];
+    let readyEntries: PendingPeerWaitEntry[];
+    let notifyActiveCount = cap.activeCount;
+    let notifyMaxPeers = cap.maxPeers;
+
+    if (cap.checkTarget && pendingEntries.size > 0) {
+      readyKeys = [];
+      readyEntries = [];
+      for (const [k, entry] of pendingEntries) {
+        const targetRes = cap.checkTarget(entry.machine);
+        if (targetRes.available) {
+          readyKeys.push(k);
+          readyEntries.push(entry);
+        }
+      }
+      if (readyEntries.length === 0) {
+        checking = false;
+        return false;
+      }
+      const uniqueTargets = new Set(readyEntries.map((e) => e.machine ?? ""));
+      if (uniqueTargets.size === 1) {
+        const soleTarget = [...uniqueTargets][0] || undefined;
+        const targetRes = cap.checkTarget(soleTarget);
+        notifyActiveCount = targetRes.activeCount;
+        notifyMaxPeers = targetRes.maxPeers;
+      }
+    } else {
+      if (!cap.available) {
+        checking = false;
+        return false;
+      }
+      readyKeys = [...pendingEntries.keys()];
+      readyEntries = [...pendingEntries.values()];
     }
 
-    const pendingRequests = [...pendingEntries.values()].map(toPublicPendingMetadata);
+    const pendingRequests = readyEntries.map(toPublicPendingMetadata);
     const names = pendingRequests.map((p) => p.name);
     const message = formatPeerSlotAvailableMessage({
-      activeCount: cap.activeCount,
-      maxPeers: cap.maxPeers,
+      activeCount: notifyActiveCount,
+      maxPeers: notifyMaxPeers,
       pendingRequests,
     });
 
-    // Clear waitlist and stop all handles BEFORE notifying so notifications fire strictly once.
-    clearInternal(true);
+    // Clear ONLY ready entries BEFORE notifying so notifications fire strictly once
+    // and still-blocked pinned waiters remain registered on the waitlist (#1970).
+    for (const k of readyKeys) {
+      pendingEntries.delete(k);
+    }
+    if (pendingEntries.size === 0) {
+      clearInternal(true);
+    } else {
+      syncWaiterToHub();
+    }
     checking = false;
 
     logger.info("coms_peer_slot_available_notified", {
       reason,
-      activeCount: cap.activeCount,
-      maxPeers: cap.maxPeers,
+      activeCount: notifyActiveCount,
+      maxPeers: notifyMaxPeers,
       pendingNames: names,
+      remainingWaiters: pendingEntries.size,
     });
     try {
       options.onSlotAvailable({
-        activeCount: cap.activeCount,
-        maxPeers: cap.maxPeers,
+        activeCount: notifyActiveCount,
+        maxPeers: notifyMaxPeers,
         pendingNames: names,
         pendingRequests,
         message,
@@ -1776,6 +1823,19 @@ export interface RemoteMachinePeerLimitResult {
   maxPeers: number;
   message: string;
 }
+
+export {
+  buildOrderedSpawnCandidates,
+  computePeerPoolCapacity,
+  formatPoolCapacityBreakdown,
+  hasEligiblePoolCapacity,
+  normalizePeerPlacementPreference,
+  type PeerPlacementPreference,
+  type PeerPoolCapacityBreakdown,
+  type PeerPoolMachineCapacity,
+  type PeerSpawnCandidate,
+  type PoolCapacitySide,
+} from "../shared/remote-machines.js";
 
 /** Enforce `machine.maxPeers` before spawning a new remote peer onto `machine.alias`. */
 export function checkRemoteMachinePeerLimit(args: {

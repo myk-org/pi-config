@@ -24,6 +24,8 @@ import {
   resolveLocalProbeHost,
 } from "../extensions/shared/lan-host.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
+import { getSetting } from "../extensions/orchestrator/project-settings.ts";
+import { normalizePeerPlacementPreference } from "../extensions/shared/remote-machines.ts";
 import {
   DEFAULT_PI_WS_PORT,
   MAX_WS_HUB_FRAME_BYTES,
@@ -264,6 +266,7 @@ function isAllowedHostHeader(
     (pathname === "/ws/peer" ||
       pathname === "/ws/client" ||
       pathname === "/api/coms/peers" ||
+      pathname === "/api/coms/capacity" ||
       pathname === "/api/machines" ||
       pathname === "/api/machines/sync-image")
   ) {
@@ -319,6 +322,25 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   const comsHandler = createComsHandler({
     hub,
     queueStorePath: opts.comsQueuePath !== undefined ? opts.comsQueuePath : lockfilePath === null ? null : undefined,
+    getPoolConfig: () => {
+      let localMax = 5;
+      try {
+        const rawMax = Number(getSetting(process.cwd(), "coms_max_concurrent_peers"));
+        if (Number.isInteger(rawMax) && rawMax >= 0) localMax = rawMax;
+      } catch { /* default 5 */ }
+      let placementPreference: "local" | "remote" = "local";
+      try {
+        placementPreference = normalizePeerPlacementPreference(
+          getSetting(process.cwd(), "coms_peer_placement_preference"),
+        );
+      } catch { /* default "local" */ }
+      return {
+        localMax,
+        remoteMachinesEnabled: machinesHandlerRef ? machinesHandlerRef.isEnabled() : false,
+        machines: machinesHandlerRef ? machinesHandlerRef.getMachines() : [],
+        placementPreference,
+      };
+    },
   });
   const confirmHandler = createConfirmHandler({ hub });
   let actualPort = requestedPort;
@@ -335,6 +357,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         }
       : {}),
     sessionsHandler,
+    getPoolCapacity: () => comsHandler.getPoolCapacity(),
     getHubBind: () => bind,
     getHubPort: () => actualPort,
     disconnectPeersByMachine: (alias, reason) => hub.disconnectPeersByMachine(alias, reason),

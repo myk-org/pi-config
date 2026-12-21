@@ -318,11 +318,16 @@ export interface ActiveSupervisedPeer {
   project: string;
   pid: number | null;
   container: string | null;
+  /** Target machine: `"local"` (or omitted for legacy callers) or remote machine alias. */
+  machine?: string | null;
+  remote?: boolean;
 }
 
 export interface SpawnSlotReservation {
   name: string;
   project: string;
+  /** Target machine: `"local"` (default when absent) or remote machine alias. */
+  machine?: string;
   ownerPid?: number | null;
   ownerSessionId?: string | null;
   token: string;
@@ -360,6 +365,8 @@ export interface PendingPeerWaitMetadata {
   project?: string;
   cwd?: string;
   model?: string;
+  /** Explicit pinned target (`"local"` or remote alias); omitted when unpinned (any eligible pool). */
+  machine?: string;
 }
 
 export interface SpawnSlotWaiter {
@@ -381,13 +388,13 @@ export interface SpawnSlotWaiter {
  */
 export function listActiveSupervisedPeers(
   records: readonly SupervisionRecord[],
-  liveRows: readonly Pick<RegistryRow, "project" | "name" | "pid" | "hostPid" | "container" | "piSessionId">[] = [],
+  liveRows: readonly Pick<RegistryRow, "project" | "name" | "pid" | "hostPid" | "container" | "piSessionId" | "machine" | "remote">[] = [],
   options: {
     isSupervisorAlive?: (pid: number) => boolean;
   } = {},
 ): ActiveSupervisedPeer[] {
   const isSupervisorAlive = options.isSupervisorAlive ?? isSupervisorProcess;
-  const liveByKey = new Map<string, Pick<RegistryRow, "project" | "name" | "pid" | "hostPid" | "container" | "piSessionId">>();
+  const liveByKey = new Map<string, Pick<RegistryRow, "project" | "name" | "pid" | "hostPid" | "container" | "piSessionId" | "machine" | "remote">>();
   for (const row of liveRows) {
     liveByKey.set(`${row.project}::${row.name}`, row);
   }
@@ -403,6 +410,12 @@ export function listActiveSupervisedPeers(
     const retired = Boolean(rec.stoppedAt || rec.exitedAt || rec.failedAt);
     const recContainer = typeof rec.container === "string" && rec.container.trim() ? rec.container.trim() : null;
     const liveRow = liveByKey.get(key);
+    const isRemote = liveRow?.remote === true || rec.remote === true;
+    const machine = isRemote
+      ? ((typeof liveRow?.machine === "string" && liveRow.machine.trim()) ||
+         (typeof rec.machine === "string" && rec.machine.trim()) ||
+         "local")
+      : "local";
 
     if (liveRow) {
       const rowContainer = typeof liveRow.container === "string" && liveRow.container.trim() ? liveRow.container.trim() : null;
@@ -414,13 +427,19 @@ export function listActiveSupervisedPeers(
           (rec.childPid === liveRow.pid || rec.childPid === liveRow.hostPid)) ||
         (typeof liveRow.piSessionId === "string" &&
           liveRow.piSessionId.trim().length > 0 &&
-          (rec.piSessionId === liveRow.piSessionId || rec.session === liveRow.piSessionId));
+          (rec.piSessionId === liveRow.piSessionId || rec.session === liveRow.piSessionId)) ||
+        (rec.remote === true &&
+          !retired &&
+          liveRow.remote === true &&
+          (!rec.machine || !liveRow.machine || rec.machine === liveRow.machine));
       if (matchesInstance || (!retired && Number.isInteger(rec.pid) && (rec.pid as number) > 0 && isSupervisorAlive(rec.pid as number))) {
         active.set(key, {
           name,
           project,
           pid: typeof rec.pid === "number" && Number.isInteger(rec.pid) && rec.pid > 0 ? rec.pid : null,
           container: rowContainer ?? recContainer,
+          machine,
+          ...(isRemote ? { remote: true } : {}),
         });
         continue;
       }
@@ -432,6 +451,8 @@ export function listActiveSupervisedPeers(
         project,
         pid: rec.pid,
         container: recContainer,
+        machine,
+        ...(isRemote ? { remote: true } : {}),
       });
     }
   }
