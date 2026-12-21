@@ -468,31 +468,64 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     }
   };
   let rexHostRegistryQueue: Promise<void> = Promise.resolve();
+  const pendingRexPreviousAliasByAlias = new Map<string, string>();
+  const clearPendingRexPreviousAliasMatching = (alias: string): void => {
+    const lower = alias.trim().toLowerCase();
+    for (const [key, retained] of pendingRexPreviousAliasByAlias.entries()) {
+      if (retained.trim().toLowerCase() === lower) {
+        pendingRexPreviousAliasByAlias.delete(key);
+      }
+    }
+  };
   const reconcileRexHostUpdateBestEffort = (update: {
     previousAlias: string;
     nextAlias: string;
+    hostId?: string | null;
   }): Promise<void> => {
     const task = rexHostRegistryQueue.then(async () => {
       const latestMachines = loadMachines();
       const latestTarget = latestMachines.find((m) => m.alias === update.nextAlias);
       const isRename = update.previousAlias !== update.nextAlias;
-      const isSameCaseInsensitiveAlias =
-        update.previousAlias.trim().toLowerCase() === update.nextAlias.trim().toLowerCase();
+      const inheritedPrev = pendingRexPreviousAliasByAlias.get(update.previousAlias) ?? null;
+      if (isRename) {
+        pendingRexPreviousAliasByAlias.delete(update.previousAlias);
+      }
+      const candidatePrevAlias = isRename
+        ? (inheritedPrev ?? update.previousAlias)
+        : (pendingRexPreviousAliasByAlias.get(update.nextAlias) ?? null);
+      const prevStillInUse =
+        candidatePrevAlias !== null &&
+        latestMachines.some((m) => m.alias.trim().toLowerCase() === candidatePrevAlias.trim().toLowerCase());
+      const effectivePrevAlias =
+        candidatePrevAlias &&
+        !prevStillInUse &&
+        candidatePrevAlias.trim().toLowerCase() !== update.nextAlias.trim().toLowerCase()
+          ? candidatePrevAlias
+          : null;
       let syncResult: { ok: boolean; renamedInPlace: boolean } | null = null;
       if (latestTarget) {
-        syncResult = await syncRexHostBestEffort(
-          latestTarget,
-          isRename ? { previousAlias: update.previousAlias } : undefined,
-        );
+        syncResult = await syncRexHostBestEffort(latestTarget, {
+          ...(update.hostId ? { hostId: update.hostId } : {}),
+          ...(effectivePrevAlias
+            ? { previousAlias: effectivePrevAlias }
+            : isRename
+              ? { previousAlias: update.previousAlias }
+              : {}),
+        });
       }
-      if (
-        isRename &&
-        !isSameCaseInsensitiveAlias &&
-        syncResult?.renamedInPlace !== true &&
-        (syncResult === null || syncResult.ok) &&
-        !latestMachines.some((m) => m.alias.trim().toLowerCase() === update.previousAlias.trim().toLowerCase())
-      ) {
-        await removeRexHostBestEffort(update.previousAlias);
+      if (syncResult && !syncResult.ok) {
+        if (effectivePrevAlias) {
+          pendingRexPreviousAliasByAlias.set(update.nextAlias, effectivePrevAlias);
+          log.debug("remote_machine_rex_host_rename_retained", {
+            alias: update.nextAlias,
+            previousAlias: effectivePrevAlias,
+          });
+        }
+        return;
+      }
+      pendingRexPreviousAliasByAlias.delete(update.nextAlias);
+      if (effectivePrevAlias && syncResult?.renamedInPlace !== true) {
+        await removeRexHostBestEffort(effectivePrevAlias);
       }
     });
     rexHostRegistryQueue = task.catch(() => {});
@@ -1312,7 +1345,16 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           if (probeRes.rexStatus) {
             rexStatusByAlias.set(machine.alias, probeRes.rexStatus);
           }
-          await syncRexHostBestEffort(machine, { hostId: probeRes.rexStatus?.hostId ?? null });
+          const probedHostId = probeRes.rexStatus?.hostId ?? null;
+          if (pendingRexPreviousAliasByAlias.has(machine.alias)) {
+            await reconcileRexHostUpdateBestEffort({
+              previousAlias: machine.alias,
+              nextAlias: machine.alias,
+              hostId: probedHostId,
+            });
+          } else {
+            await syncRexHostBestEffort(machine, { hostId: probedHostId });
+          }
           {
             const prev = readRemoteMachineImageStatuses(opts.imageStatusPath)[machine.alias];
             const resolvedTarget = probeRes.targetImage ?? resolveTargetImageTag() ?? prev?.targetImage ?? null;
@@ -1572,6 +1614,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           if (!saved.ok) {
             throw makeRpcError("persist_failed", saved.error);
           }
+          clearPendingRexPreviousAliasMatching(normalized.value.alias);
           await syncRexHostBestEffort(normalized.value);
           const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
           const hubToken = ensureHubTokenFn();
@@ -1656,7 +1699,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           if (!saved.ok) {
             throw makeRpcError("persist_failed", saved.error);
           }
-          if (renamed || connectionChanged) {
+          if (renamed || connectionChanged || pendingRexPreviousAliasByAlias.has(existing.alias)) {
             await reconcileRexHostUpdateBestEffort({
               previousAlias: existing.alias,
               nextAlias: normalized.value.alias,
@@ -1805,7 +1848,14 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           if (!saved.ok) {
             throw makeRpcError("persist_failed", saved.error);
           }
-          await syncRexHostBestEffort(next[latestIdx]!);
+          if (pendingRexPreviousAliasByAlias.has(next[latestIdx]!.alias)) {
+            await reconcileRexHostUpdateBestEffort({
+              previousAlias: next[latestIdx]!.alias,
+              nextAlias: next[latestIdx]!.alias,
+            });
+          } else {
+            await syncRexHostBestEffort(next[latestIdx]!);
+          }
           return {
             ok: true,
             alias: machine.alias,
@@ -1831,7 +1881,18 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           if (!saved.ok) {
             throw makeRpcError("persist_failed", saved.error);
           }
+          await rexHostRegistryQueue;
+          const retainedPrevAlias = pendingRexPreviousAliasByAlias.get(aliasCheck.value) ?? null;
+          pendingRexPreviousAliasByAlias.delete(aliasCheck.value);
+          clearPendingRexPreviousAliasMatching(aliasCheck.value);
           await removeRexHostBestEffort(aliasCheck.value);
+          if (
+            retainedPrevAlias &&
+            retainedPrevAlias.trim().toLowerCase() !== aliasCheck.value.trim().toLowerCase() &&
+            !next.some((m) => m.alias.trim().toLowerCase() === retainedPrevAlias.trim().toLowerCase())
+          ) {
+            await removeRexHostBestEffort(retainedPrevAlias);
+          }
           rexStatusByAlias.delete(aliasCheck.value);
           const revokedTokens = opts.revokeTokensByMachine?.(aliasCheck.value) ?? 0;
           const disconnectedPeers = opts.disconnectPeersByMachine?.(aliasCheck.value, "Remote machine removed") ?? 0;
@@ -1915,6 +1976,12 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           const saved = saveMachines(next, authProof);
           if (!saved.ok) {
             throw makeRpcError("persist_failed", saved.error);
+          }
+          if (pendingRexPreviousAliasByAlias.has(updated.alias)) {
+            await reconcileRexHostUpdateBestEffort({
+              previousAlias: updated.alias,
+              nextAlias: updated.alias,
+            });
           }
           const revokedTokens = opts.revokeTokensByMachine?.(aliasCheck.value) ?? 0;
           const disconnectExisting = p.disconnectExisting !== false;
