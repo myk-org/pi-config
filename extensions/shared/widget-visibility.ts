@@ -623,11 +623,12 @@ function renderComsHeaderLine(
   };
 
   // Try progressively narrower combinations while keeping exact safeWidth column alignment:
-  // 1) hint + counts + breakdown, 2) hint + counts, 3) counts, 4) hint, 5) bare.
+  // 1) hint + counts + breakdown, 2) counts + breakdown, 3) hint + counts, 4) counts, 5) hint, 6) bare.
   const hasHint = Boolean(hintLabel);
   const rawCandidates: Array<{ showHint: boolean; showCounts: boolean; showBreakdown: boolean }> = [
     { showHint: hasHint, showCounts: hasCounts, showBreakdown: hasBreakdown },
-    ...(hasCounts && hasBreakdown ? [{ showHint: hasHint, showCounts: true, showBreakdown: false }] : []),
+    ...(hasCounts && hasBreakdown ? [{ showHint: false, showCounts: true, showBreakdown: true }] : []),
+    ...(hasHint && hasCounts ? [{ showHint: true, showCounts: true, showBreakdown: false }] : []),
     ...(hasCounts ? [{ showHint: false, showCounts: true, showBreakdown: false }] : []),
     ...(hasHint ? [{ showHint: true, showCounts: false, showBreakdown: false }] : []),
     { showHint: false, showCounts: false, showBreakdown: false },

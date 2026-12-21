@@ -1002,7 +1002,7 @@ describe("ComsPanel (#1481)", () => {
     assert.equal(view.container.textContent.includes("⚙"), false);
   });
 
-  it("renders local/remote peer breakdown alongside busy summary and omits it at 0 peers (#1984)", async () => {
+  it("renders ComsPanel local/remote peer breakdown alongside busy summary (#1984)", async () => {
     const view = await mountPanel(ComsPanel);
     const makePeer = (name: string, opts: { remote?: boolean; busy?: boolean } = {}) => ({
       name,
@@ -1021,8 +1021,8 @@ describe("ComsPanel (#1481)", () => {
     const cases: Array<{
       label: string;
       peers: ReturnType<typeof makePeer>[];
-      expectedBusy: string | null;
-      expectedLocation: string | null;
+      expectedBusy: string;
+      expectedLocation: string;
     }> = [
       {
         label: "mixed 1 local + 4 remote",
@@ -1052,12 +1052,6 @@ describe("ComsPanel (#1481)", () => {
         expectedBusy: "· 0 busy / 3",
         expectedLocation: "· 0 local · 3 remote",
       },
-      {
-        label: "0 peers omits location and busy summaries",
-        peers: [],
-        expectedBusy: null,
-        expectedLocation: null,
-      },
     ];
 
     for (const c of cases) {
@@ -1066,16 +1060,26 @@ describe("ComsPanel (#1481)", () => {
         self: { name: "feature-manager", project: "pi-config" },
         peers: c.peers,
       });
-      const busyEl = getByTestId("coms-panel-busy-summary");
-      const locEl = getByTestId("coms-panel-location-summary");
-      if (c.expectedLocation === null) {
-        assert.equal(locEl, undefined, `${c.label}: omits location summary`);
-        assert.equal(busyEl, undefined, `${c.label}: omits busy summary`);
-      } else {
-        assert.equal(busyEl?.textContent.trim(), c.expectedBusy, `${c.label}: busy summary`);
-        assert.equal(locEl?.textContent.trim(), c.expectedLocation, `${c.label}: location summary`);
-      }
+      assert.equal(getByTestId("coms-panel-busy-summary")?.textContent.trim(), c.expectedBusy, `${c.label}: busy summary`);
+      assert.equal(
+        getByTestId("coms-panel-location-summary")?.textContent.trim(),
+        c.expectedLocation,
+        `${c.label}: location summary`,
+      );
     }
+  });
+
+  it("omits ComsPanel peer breakdown summaries at 0 peers (#1984)", async () => {
+    const view = await mountPanel(ComsPanel);
+    await view.emit({
+      type: "coms-peers",
+      self: { name: "feature-manager", project: "pi-config" },
+      peers: [],
+    });
+    const getByTestId = (id: string) =>
+      elements(view.container, "span").find((s) => s.getAttribute("data-testid") === id);
+    assert.equal(getByTestId("coms-panel-location-summary"), undefined);
+    assert.equal(getByTestId("coms-panel-busy-summary"), undefined);
   });
 });
 
