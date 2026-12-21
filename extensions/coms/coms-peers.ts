@@ -12,7 +12,7 @@ import * as http from "node:http";
 import * as https from "node:https";
 import * as os from "node:os";
 import * as path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import stripJsonComments from "strip-json-comments";
 import { formatWorkloadSuffix, type PeerWorkloadCounts } from "./coms-workload.js";
 import { sanitizePeerText } from "./peer-text.js";
@@ -2164,6 +2164,8 @@ export interface RemotePodmanLaunchScriptOptions {
   hostQodoDir?: string | null;
   /** Optional validated remote peer base dir (`<remoteHome>/.pi/remote-peers/<safeSlug>`) removed on exit/signal. */
   peerBaseDir?: string | null;
+  /** Optional launch instance ID written to `<peerBaseDir>/.peer-owner` and checked before teardown removal. */
+  instanceId?: string | null;
   /** @deprecated Unused — `/opt/entrypoint.sh` reads `PI_PEER_*` from `--env-file`. Kept optional for caller compatibility. */
   piArgs?: readonly string[];
   probeUrl: string;
@@ -2175,23 +2177,36 @@ export interface RemotePodmanLaunchScriptOptions {
 }
 
 /**
- * Build a validated remote peer slug (`<cname>@<project>`) safe for use as a single
- * directory segment under `$HOME/.pi/remote-peers/`. Returns `null` if empty or if
- * it contains `/`, `\`, or `..`.
+ * Build a validated, collision-resistant remote peer slug safe for use as a single
+ * directory segment under `$HOME/.pi/remote-peers/`.
+ * - Rejects empty strings, `.`, `..`, path separators (`/`, `\`), and control characters.
+ * - Preserves lossless `<cname>@<project>` when both components contain only `[A-Za-z0-9._-]`
+ *   (including interior consecutive dots such as `agent..blue`, which cannot traverse paths).
+ * - Appends a deterministic `@@<sha256-12>` suffix whenever lossy sanitization is needed
+ *   (e.g. `a?b` vs `a_b`, spaces, or `@`) so distinct identities never share a directory.
  */
 export function buildSafeRemotePeerSlug(cname: string, project: string): string | null {
-  const safeSlug = `${cname}@${project}`.replace(/[^A-Za-z0-9._@-]/g, "_");
+  const cleanName = typeof cname === "string" ? cname.trim() : "";
+  const cleanProject = typeof project === "string" ? project.trim() : "";
   if (
-    !safeSlug ||
-    safeSlug === "." ||
-    safeSlug === ".." ||
-    safeSlug.includes("/") ||
-    safeSlug.includes("\\") ||
-    safeSlug.includes("..")
+    !cleanName ||
+    !cleanProject ||
+    cleanName === "." ||
+    cleanName === ".." ||
+    cleanProject === "." ||
+    cleanProject === ".." ||
+    /[\/\\\x00-\x1f]/.test(cleanName) ||
+    /[\/\\\x00-\x1f]/.test(cleanProject)
   ) {
     return null;
   }
-  return safeSlug;
+  const isLossless = /^[A-Za-z0-9._-]+$/.test(cleanName) && /^[A-Za-z0-9._-]+$/.test(cleanProject);
+  if (isLossless) {
+    return `${cleanName}@${cleanProject}`;
+  }
+  const sanitized = `${cleanName}@${cleanProject}`.replace(/[^A-Za-z0-9._@-]/g, "_");
+  const digest = createHash("sha256").update(`${cleanName}\0${cleanProject}`).digest("hex").slice(0, 12);
+  return `${sanitized}@@${digest}`;
 }
 
 /**
@@ -2207,15 +2222,7 @@ export function validateRemotePeerBaseDir(dir: string | null | undefined): strin
   const parent = path.posix.dirname(normalized);
   const slug = path.posix.basename(normalized);
   if (parent === "/.pi/remote-peers" || !parent.endsWith("/.pi/remote-peers")) return null;
-  if (
-    !slug ||
-    slug === "." ||
-    slug === ".." ||
-    slug.includes("/") ||
-    slug.includes("\\") ||
-    slug.includes("..") ||
-    !/^[A-Za-z0-9._@-]+$/.test(slug)
-  ) {
+  if (!slug || slug === "." || slug === ".." || !/^[A-Za-z0-9._@-]+$/.test(slug)) {
     return null;
   }
   return normalized;
@@ -2311,12 +2318,49 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
   if (opts.globalGitignorePath) rootChownTargets.push(shellQuotePosix(opts.globalGitignorePath));
   if (opts.hostQodoDir) rootChownTargets.push(shellQuotePosix(opts.hostQodoDir));
 
+  const validatedPeerBaseDir =
+    opts.peerBaseDir !== undefined
+      ? validateRemotePeerBaseDir(opts.peerBaseDir)
+      : path.posix.dirname(opts.workspaceDir) === path.posix.dirname(opts.agentDir)
+        ? validateRemotePeerBaseDir(path.posix.dirname(opts.workspaceDir))
+        : null;
+  const cleanInstanceId =
+    typeof opts.instanceId === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(opts.instanceId.trim())
+      ? opts.instanceId.trim()
+      : null;
+  const ownerMarkerPath = validatedPeerBaseDir && cleanInstanceId ? `${validatedPeerBaseDir}/.peer-owner` : null;
+
+  const cleanupSteps: string[] = [];
+  if (opts.hostQodoDir && (!validatedPeerBaseDir || !opts.hostQodoDir.startsWith(`${validatedPeerBaseDir}/`))) {
+    cleanupSteps.push(buildRemoteDirRemoveSnippet(shellQuotePosix(opts.hostQodoDir)));
+  }
+  if (validatedPeerBaseDir) {
+    cleanupSteps.push(buildRemoteDirRemoveSnippet(shellQuotePosix(validatedPeerBaseDir)));
+  }
+  const hasCleanupSteps = cleanupSteps.length > 0;
+  const ownerGuard =
+    ownerMarkerPath && cleanInstanceId
+      ? `if [ "$(cat ${shellQuotePosix(ownerMarkerPath)} 2>/dev/null || true)" != ${shellQuotePosix(cleanInstanceId)} ]; then return 0; fi; `
+      : "";
+  const cleanupDirFnLine = hasCleanupSteps
+    ? `cleanup_remote_peer_dir() { if podman inspect -f "{{.Id}}" -- ${quotedContainer} >/dev/null 2>&1; then return 0; fi; ${ownerGuard}${cleanupSteps.join("; ")}; }`
+    : `cleanup_remote_peer_dir() { :; }`;
+
   const baseLines = [
     "set -eu",
     `ENV_FILE=${shellQuotePosix(opts.envFile)}`,
     `trap 'rm -f -- "$ENV_FILE"' EXIT`,
+    cleanupDirFnLine,
+    ...(ownerMarkerPath && cleanInstanceId && validatedPeerBaseDir
+      ? [
+          `mkdir -p -- ${shellQuotePosix(validatedPeerBaseDir)}`,
+          `printf '%s\\n' ${shellQuotePosix(cleanInstanceId)} > ${shellQuotePosix(ownerMarkerPath)}`,
+          `chmod 600 ${shellQuotePosix(ownerMarkerPath)} 2>/dev/null || true`,
+        ]
+      : []),
     `if ! podman image exists ${quotedImage} >/dev/null 2>&1; then`,
     `  printf 'Podman image %s not found on remote host. Build with: podman build -t %s -f Containerfile.peer --build-arg PI_VERSION=%s .\\n' ${quotedImage} ${quotedImage} ${shellQuotePosix(MIN_PI_VERSION)} >&2`,
+    `  cleanup_remote_peer_dir`,
     `  exit 1`,
     `fi`,
     `podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true`,
@@ -2329,25 +2373,12 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
     `if [ -r /sys/fs/selinux/enforce ] && [ "$(cat /sys/fs/selinux/enforce 2>/dev/null || true)" = "1" ]; then`,
     `  set -- "$@" --security-opt label=disable`,
     `fi`,
-    `CID=$(podman run -d "$@" ${sharedRunArgs.slice(2).map(shellQuotePosix).join(" ")})`,
+    `if ! CID=$(podman run -d "$@" ${sharedRunArgs.slice(2).map(shellQuotePosix).join(" ")}); then`,
+    `  cleanup_remote_peer_dir`,
+    `  exit 1`,
+    `fi`,
     `rm -f -- "$ENV_FILE"`,
   ];
-
-  const validatedPeerBaseDir =
-    opts.peerBaseDir !== undefined
-      ? validateRemotePeerBaseDir(opts.peerBaseDir)
-      : path.posix.dirname(opts.workspaceDir) === path.posix.dirname(opts.agentDir)
-        ? validateRemotePeerBaseDir(path.posix.dirname(opts.workspaceDir))
-        : null;
-
-  const cleanupSteps: string[] = [];
-  if (opts.hostQodoDir && (!validatedPeerBaseDir || !opts.hostQodoDir.startsWith(`${validatedPeerBaseDir}/`))) {
-    cleanupSteps.push(buildRemoteDirRemoveSnippet(shellQuotePosix(opts.hostQodoDir)));
-  }
-  if (validatedPeerBaseDir) {
-    cleanupSteps.push(buildRemoteDirRemoveSnippet(shellQuotePosix(validatedPeerBaseDir)));
-  }
-  const teardownCleanupCmd = cleanupSteps.length > 0 ? `; ${cleanupSteps.join("; ")}` : "";
 
   if (!leaseEnabled) {
     // Hub lease disabled (0): skip the hub-disconnect kill watchdog so the container survives
@@ -2357,12 +2388,13 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
       ...baseLines,
       `podman logs -f "$CID" &`,
       `LOG_PID=$!`,
-      `cleanup_rex_podman() { kill "$LOG_PID" 2>/dev/null || true; podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true${teardownCleanupCmd}; }`,
+      `cleanup_rex_podman() { kill "$LOG_PID" 2>/dev/null || true; podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true; cleanup_remote_peer_dir; }`,
       `trap 'cleanup_rex_podman; exit 130' INT TERM HUP`,
       `RC=$(podman wait "$CID" 2>/dev/null || echo 1)`,
       `case "$RC" in ''|*[!0-9]*) RC=0 ;; esac`,
       `kill "$LOG_PID" 2>/dev/null || true`,
-      `podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true${teardownCleanupCmd}`,
+      `podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true`,
+      `cleanup_remote_peer_dir`,
       `exit "$RC"`,
     ].join("\n");
   }
@@ -2376,12 +2408,13 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
     `WATCH_PID=$!`,
     `podman logs -f "$CID" &`,
     `LOG_PID=$!`,
-    `cleanup_rex_podman() { kill "$WATCH_PID" "$LOG_PID" 2>/dev/null || true; podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true${teardownCleanupCmd}; }`,
+    `cleanup_rex_podman() { kill "$WATCH_PID" "$LOG_PID" 2>/dev/null || true; podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true; cleanup_remote_peer_dir; }`,
     `trap 'cleanup_rex_podman; exit 130' INT TERM HUP`,
     `RC=$(podman wait "$CID" 2>/dev/null || echo 1)`,
     `case "$RC" in ''|*[!0-9]*) RC=0 ;; esac`,
     `kill "$WATCH_PID" "$LOG_PID" 2>/dev/null || true`,
-    `podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true${teardownCleanupCmd}`,
+    `podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true`,
+    `cleanup_remote_peer_dir`,
     `exit "$RC"`,
   ].join("\n");
 }
@@ -2670,6 +2703,7 @@ async function syncPodmanParityArtifactsViaRex(
     gitIdentity: HostGitIdentity;
     globalGitignoreSourcePath: string | null;
     qodoFiles: readonly StagedQodoAuthFile[];
+    ownerInstanceId?: string | null;
   },
   rexDeps: RexDeps,
 ): Promise<SyncedRemotePodmanArtifacts> {
@@ -2723,9 +2757,12 @@ async function syncPodmanParityArtifactsViaRex(
       hasHostQodo = true;
     }
 
+    const ownerMarkerWrite = opts.ownerInstanceId
+      ? ` && printf '%s\\n' ${shellQuotePosix(opts.ownerInstanceId)} > ${shellQuotePosix(`${absRemoteBase}/.peer-owner`)} && chmod 600 ${shellQuotePosix(`${absRemoteBase}/.peer-owner`)}`
+      : "";
     const cleanRes = await rexExecScript(
       machine,
-      `mkdir -p ${shellQuotePosix(absRemoteBase)} && chmod 700 ${shellQuotePosix(absRemoteBase)} && rm -rf -- ${shellQuotePosix(remoteGitconfigSeed)} ${shellQuotePosix(remoteGlobalGitignore)} ${shellQuotePosix(remoteHostQodoDir)}`,
+      `mkdir -p ${shellQuotePosix(absRemoteBase)} && chmod 700 ${shellQuotePosix(absRemoteBase)}${ownerMarkerWrite} && rm -rf -- ${shellQuotePosix(remoteGitconfigSeed)} ${shellQuotePosix(remoteGlobalGitignore)} ${shellQuotePosix(remoteHostQodoDir)}`,
       { label: "prepare-parity-artifacts", captureOutput: false },
       rexDeps,
     );
@@ -2984,6 +3021,7 @@ async function spawnRemotePeerViaRex(
 
   let launchedBlockId: string | null = null;
   let launchedContainerName: string | null = null;
+  let spawnInstanceId = "";
   let absRemoteBase = "";
   let absRemoteEnvFile = "";
   let envFileWritten = false;
@@ -2998,6 +3036,7 @@ async function spawnRemotePeerViaRex(
     const hubLeaseMs =
       Number.isFinite(rawHubLeaseMs) && rawHubLeaseMs > 0 ? Math.max(1_000, Math.floor(rawHubLeaseMs)) : 0;
     const instanceId = randomUUID();
+    spawnInstanceId = instanceId;
     const containerName = buildPeerContainerName(project, cname);
 
     // 1. Resolve concrete remote $HOME via Rex
@@ -3064,7 +3103,7 @@ async function spawnRemotePeerViaRex(
     const parityArtifacts: SyncedRemotePodmanArtifacts = await syncPodmanParityArtifactsViaRex(
       machine,
       absRemoteBase,
-      { gitIdentity, globalGitignoreSourcePath, qodoFiles },
+      { gitIdentity, globalGitignoreSourcePath, qodoFiles, ownerInstanceId: instanceId },
       rexDeps,
     );
     stagedHostQodoDir = parityArtifacts.hostQodoDir;
@@ -3206,6 +3245,7 @@ async function spawnRemotePeerViaRex(
       globalGitignorePath: parityArtifacts.globalGitignorePath,
       hostQodoDir: parityArtifacts.hostQodoDir,
       peerBaseDir: absRemoteBase,
+      instanceId,
       // Use host-reachable probe URL for the remote host-side watchdog (never host.containers.internal,
       // which only resolves inside the Podman container).
       probeUrl: forwardHandle ? forwardHandle.probeUrl : effectiveProbeUrl,
@@ -3318,16 +3358,19 @@ async function spawnRemotePeerViaRex(
     if (launchedBlockId) {
       await rexCloseBlock(machine, launchedBlockId, { sendCtrlC: true }, rexDeps).catch(() => {});
     }
+    let containerRemovedOrGone = true;
     if (launchedContainerName && isValidPeerContainerName(launchedContainerName)) {
-      await rexExecScript(
+      const quotedLaunchedContainer = shellQuotePosix(launchedContainerName);
+      const rmRes = await rexExecScript(
         machine,
-        `podman rm -f -- ${shellQuotePosix(launchedContainerName)} >/dev/null 2>&1 || true`,
+        `podman rm -f -- ${quotedLaunchedContainer} >/dev/null 2>&1 || ! podman inspect -f "{{.Id}}" -- ${quotedLaunchedContainer} >/dev/null 2>&1`,
         { label: "cleanup-container", captureOutput: false },
         rexDeps,
-      ).catch(() => {});
+      ).catch(() => ({ ok: false }));
+      containerRemovedOrGone = rmRes.ok;
     }
     const validatedRemoteBase = validateRemotePeerBaseDir(absRemoteBase);
-    if (validatedRemoteBase) {
+    if (validatedRemoteBase && containerRemovedOrGone) {
       const cleanupParts: string[] = [];
       if (envFileWritten && absRemoteEnvFile) {
         cleanupParts.push(`rm -f -- ${shellQuotePosix(absRemoteEnvFile)} >/dev/null 2>&1 || true`);
@@ -3335,14 +3378,18 @@ async function spawnRemotePeerViaRex(
       if (stagedHostQodoDir) {
         cleanupParts.push(`rm -rf -- ${shellQuotePosix(stagedHostQodoDir)} >/dev/null 2>&1 || true`);
       }
-      cleanupParts.push(buildRemoteDirRemoveSnippet(shellQuotePosix(validatedRemoteBase)));
+      const ownerMarker = `${validatedRemoteBase}/.peer-owner`;
+      const dirRemoveCmd = spawnInstanceId
+        ? `if [ ! -f ${shellQuotePosix(ownerMarker)} ] || [ "$(cat ${shellQuotePosix(ownerMarker)} 2>/dev/null || true)" = ${shellQuotePosix(spawnInstanceId)} ]; then ${buildRemoteDirRemoveSnippet(shellQuotePosix(validatedRemoteBase))}; fi`
+        : buildRemoteDirRemoveSnippet(shellQuotePosix(validatedRemoteBase));
+      cleanupParts.push(dirRemoveCmd);
       await rexExecScript(
         machine,
         cleanupParts.join("; "),
         { label: "cleanup-remote-peer-dir", captureOutput: false },
         rexDeps,
       ).catch(() => {});
-    } else {
+    } else if (!validatedRemoteBase) {
       if (envFileWritten && absRemoteEnvFile) {
         await rexExecScript(
           machine,
@@ -3531,7 +3578,7 @@ export async function killRemoteSupervisedPeer(
         });
       }
       const peerDirCleanup = safeSlug
-        ? `; if [ -n "\${HOME:-}" ] && [ "$HOME" != "/" ]; then ${buildRemoteDirRemoveSnippet(`"$HOME/.pi/remote-peers/${safeSlug}"`)}; fi`
+        ? `; if [ "$_rc" -eq 0 ] || ! podman inspect -f "{{.Id}}" -- ${shellQuotePosix(validContainer)} >/dev/null 2>&1; then if [ -n "\${HOME:-}" ] && [ "$HOME" != "/" ]; then ${buildRemoteDirRemoveSnippet(`"$HOME/.pi/remote-peers/${safeSlug}"`)}; fi; fi`
         : "";
       const rmRes = await rexExecScript(
         machine,

@@ -675,7 +675,7 @@ export function executePeerKillEntry(
                 "/bin/sh",
                 [
                     "-c",
-                    'podman rm -f -- "$1" >/dev/null 2>&1 || true; rm -rf -- "$2" 2>/dev/null || podman unshare rm -rf -- "$2" >/dev/null 2>&1 || true',
+                    'if podman rm -f -- "$1" >/dev/null 2>&1 || ! podman inspect -f "{{.Id}}" -- "$1" >/dev/null 2>&1; then rm -rf -- "$2" 2>/dev/null || podman unshare rm -rf -- "$2" >/dev/null 2>&1 || true; fi',
                     "_",
                     containerName,
                     sandboxDir,

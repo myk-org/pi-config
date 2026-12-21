@@ -2735,52 +2735,91 @@ describe("Remote Podman peer directory teardown cleanup (#2004)", () => {
     agentDir: "/home/worker/.pi/remote-peers/w1@demo/agent",
     hostQodoDir: "/home/worker/.pi/remote-peers/w1@demo/host-qodo",
     peerBaseDir: "/home/worker/.pi/remote-peers/w1@demo",
+    instanceId: "inst-2004-aaa",
     probeUrl: "http://10.0.0.42:45123/api/health",
   };
 
-  it("buildSafeRemotePeerSlug and validateRemotePeerBaseDir accept valid paths and reject traversal or outside paths", () => {
+  it("buildSafeRemotePeerSlug preserves lossless slugs including interior consecutive dots", () => {
     assert.equal(buildSafeRemotePeerSlug("worker-1", "demo"), "worker-1@demo");
-    assert.equal(buildSafeRemotePeerSlug("bad..peer", "demo"), null);
-    assert.equal(buildSafeRemotePeerSlug("worker", "proj..escape"), null);
+    assert.equal(buildSafeRemotePeerSlug("agent..blue", "demo"), "agent..blue@demo");
+  });
 
+  it("buildSafeRemotePeerSlug disambiguates colliding sanitized project identities with a deterministic hash", () => {
+    const plain = buildSafeRemotePeerSlug("w1", "a_b");
+    const qmark = buildSafeRemotePeerSlug("w1", "a?b");
+    const bang = buildSafeRemotePeerSlug("w1", "a!b");
+    assert.equal(plain, "w1@a_b");
+    assert.ok(qmark && qmark.includes("@@"));
+    assert.ok(bang && bang.includes("@@"));
+    assert.notEqual(qmark, plain);
+    assert.notEqual(qmark, bang);
+    assert.equal(buildSafeRemotePeerSlug("w1", "a?b"), qmark);
+  });
+
+  it("buildSafeRemotePeerSlug rejects traversal components or path separators", () => {
+    assert.equal(buildSafeRemotePeerSlug("..", "demo"), null);
+    assert.equal(buildSafeRemotePeerSlug(".", "demo"), null);
+    assert.equal(buildSafeRemotePeerSlug("worker", ".."), null);
+    assert.equal(buildSafeRemotePeerSlug("a/b", "demo"), null);
+    assert.equal(buildSafeRemotePeerSlug("worker", "a\\b"), null);
+    assert.equal(buildSafeRemotePeerSlug("", "demo"), null);
+  });
+
+  it("validateRemotePeerBaseDir accepts valid direct children under .pi/remote-peers", () => {
     assert.equal(
       validateRemotePeerBaseDir("/home/worker/.pi/remote-peers/worker-1@demo"),
       "/home/worker/.pi/remote-peers/worker-1@demo",
     );
+    assert.equal(
+      validateRemotePeerBaseDir("/home/worker/.pi/remote-peers/agent..blue@demo"),
+      "/home/worker/.pi/remote-peers/agent..blue@demo",
+    );
+    const hashed = buildSafeRemotePeerSlug("w1", "a?b")!;
+    assert.equal(
+      validateRemotePeerBaseDir(`/home/worker/.pi/remote-peers/${hashed}`),
+      `/home/worker/.pi/remote-peers/${hashed}`,
+    );
+  });
+
+  it("validateRemotePeerBaseDir rejects traversal, nested, or outside paths", () => {
     assert.equal(validateRemotePeerBaseDir("/home/worker/.pi/remote-peers/.."), null);
+    assert.equal(validateRemotePeerBaseDir("/home/worker/.pi/remote-peers/."), null);
     assert.equal(validateRemotePeerBaseDir("/home/worker/.pi/remote-peers/a/b"), null);
     assert.equal(validateRemotePeerBaseDir("/home/worker/.pi/remote-peers"), null);
     assert.equal(validateRemotePeerBaseDir("/.pi/remote-peers/worker@demo"), null);
     assert.equal(validateRemotePeerBaseDir("/tmp/worker@demo"), null);
-    assert.equal(validateRemotePeerBaseDir("/home/worker/.pi/remote-peers/w..1@demo"), null);
   });
 
-  it("buildRemotePodmanLaunchScript removes validated remote peer directory with podman unshare fallback when hubLeaseMs is 0", () => {
+  it("buildRemotePodmanLaunchScript gates peer dir cleanup on container absence and owner marker when hubLeaseMs is 0", () => {
     const script = buildRemotePodmanLaunchScript({ ...baseLaunchOpts, hubLeaseMs: 0 });
     const expectedRm =
       "rm -rf -- '/home/worker/.pi/remote-peers/w1@demo' 2>/dev/null || podman unshare rm -rf -- '/home/worker/.pi/remote-peers/w1@demo' >/dev/null 2>&1 || true";
+    const helperLine = script.split("\n").find((line) => line.startsWith("cleanup_remote_peer_dir()"));
+    assert.ok(helperLine, "expected cleanup_remote_peer_dir helper");
+    assert.ok(helperLine.includes(`if podman inspect -f "{{.Id}}" -- 'pi-peer-demo-w1-deadbeef' >/dev/null 2>&1; then return 0; fi`));
+    assert.ok(helperLine.includes(`'/home/worker/.pi/remote-peers/w1@demo/.peer-owner'`));
+    assert.ok(helperLine.includes(`'inst-2004-aaa'`));
+    assert.ok(helperLine.includes(expectedRm));
+
     const trapLine = script.split("\n").find((line) => line.startsWith("cleanup_rex_podman()"));
-    assert.ok(trapLine, "expected cleanup_rex_podman signal handler");
-    assert.ok(trapLine.includes("podman rm -f -- 'pi-peer-demo-w1-deadbeef'"));
-    assert.ok(trapLine.includes(expectedRm));
-    assert.ok(
-      trapLine.indexOf("podman rm -f -- 'pi-peer-demo-w1-deadbeef'") < trapLine.indexOf(expectedRm),
-      "peer dir removal must run after podman rm -f in signal handler",
-    );
-    const waitIdx = script.indexOf('RC=$(podman wait "$CID"');
-    assert.ok(waitIdx > 0);
-    const exitTail = script.slice(waitIdx);
-    assert.ok(exitTail.includes(expectedRm), "normal exit must remove validated remote peer directory");
+    assert.ok(trapLine && trapLine.includes("podman rm -f -- 'pi-peer-demo-w1-deadbeef'"));
+    assert.ok(trapLine.indexOf("podman rm -f -- 'pi-peer-demo-w1-deadbeef'") < trapLine.indexOf("cleanup_remote_peer_dir"));
+    const exitTail = script.slice(script.indexOf('RC=$(podman wait "$CID"'));
+    assert.ok(exitTail.includes("cleanup_remote_peer_dir"));
   });
 
-  it("buildRemotePodmanLaunchScript removes validated remote peer directory with podman unshare fallback when hubLeaseMs is positive", () => {
+  it("buildRemotePodmanLaunchScript invokes cleanup_remote_peer_dir on early image or podman run failure", () => {
+    const script = buildRemotePodmanLaunchScript({ ...baseLaunchOpts, hubLeaseMs: 0 });
+    assert.match(script, /if ! podman image exists[\s\S]*?cleanup_remote_peer_dir\n  exit 1\nfi/);
+    assert.match(script, /if ! CID=\$\(podman run -d[\s\S]*?cleanup_remote_peer_dir\n  exit 1\nfi/);
+  });
+
+  it("buildRemotePodmanLaunchScript invokes cleanup_remote_peer_dir when hubLeaseMs is positive", () => {
     const script = buildRemotePodmanLaunchScript({ ...baseLaunchOpts, hubLeaseMs: 60_000 });
-    const expectedRm =
-      "rm -rf -- '/home/worker/.pi/remote-peers/w1@demo' 2>/dev/null || podman unshare rm -rf -- '/home/worker/.pi/remote-peers/w1@demo' >/dev/null 2>&1 || true";
     const trapLine = script.split("\n").find((line) => line.startsWith("cleanup_rex_podman()"));
-    assert.ok(trapLine && trapLine.includes(expectedRm));
+    assert.ok(trapLine && trapLine.includes("cleanup_remote_peer_dir"));
     const exitTail = script.slice(script.indexOf('RC=$(podman wait "$CID"'));
-    assert.ok(exitTail.includes(expectedRm));
+    assert.ok(exitTail.includes("cleanup_remote_peer_dir"));
   });
 
   it("buildRemotePodmanLaunchScript refuses to emit peer directory deletion for invalid or outside peerBaseDir", () => {
@@ -2796,7 +2835,7 @@ describe("Remote Podman peer directory teardown cleanup (#2004)", () => {
     }
   });
 
-  it("killRemoteSupervisedPeer removes $HOME/.pi/remote-peers/<safeSlug> with podman unshare fallback after podman rm -f", async () => {
+  it("killRemoteSupervisedPeer gates peer directory cleanup on container removal with podman unshare fallback", async () => {
     const machine = makeMachine({ backend: "podman" });
     const execScripts: string[] = [];
     const runRex: RexRunner = async (_bin, args) => {
@@ -2836,6 +2875,7 @@ describe("Remote Podman peer directory teardown cleanup (#2004)", () => {
     assert.ok(killScript, "expected podman rm -f command");
     const expectedRm =
       'rm -rf -- "$HOME/.pi/remote-peers/worker-1@proj" 2>/dev/null || podman unshare rm -rf -- "$HOME/.pi/remote-peers/worker-1@proj" >/dev/null 2>&1 || true';
+    assert.ok(killScript.includes(`if [ "$_rc" -eq 0 ] || ! podman inspect -f "{{.Id}}" -- '${container}' >/dev/null 2>&1; then`));
     assert.ok(killScript.includes('[ -n "${HOME:-}" ] && [ "$HOME" != "/" ]'));
     assert.ok(killScript.includes(expectedRm));
     assert.ok(killScript.indexOf(`podman rm -f -- '${container}'`) < killScript.indexOf(expectedRm));
@@ -2866,7 +2906,7 @@ describe("Remote Podman peer directory teardown cleanup (#2004)", () => {
     const container = buildPeerContainerName("proj", "worker-1");
     await killRemoteSupervisedPeer(
       {
-        name: "bad..name",
+        name: "..",
         project: "proj",
         signalPid: null,
         remote: true,
