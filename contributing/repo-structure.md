@@ -84,7 +84,8 @@ pi-config/
 │   │   ├── review-learning.ts      # Distill addressed review findings into memory lessons after `reviews address` (issue #918)
 │   │   ├── pr-retro.ts             # Opt-in post-merge PR retrospective trigger + standing lesson distillation & recurrence promotion (#1343, #1968)
 │   │   ├── rule-placeholders.ts     # Rule assembly: frontmatter gates/scoping (alwaysApply/globs/tools/keywords/enabled), {{IF}}/{{IFNOT}} conditionals, {{REVIEW_LOOP_MAX_CYCLES}}
-│   │   ├── rules.ts                 # Cache-stable rule + pinned memory injection (before_agent_start), scoped lazy rule delivery (tool_call/tool_result), pre/post-compaction hooks
+│   │   ├── agents-md-recall.ts      # Pure TS mtime-cached parser & IDF-weighted scorer for hard-capped (<=2 bullets, <=300 chars) turn-time AGENTS.md/CLAUDE.md recall in long/post-compaction sessions (#1975)
+│   │   ├── rules.ts                 # Cache-stable rule + pinned memory injection (before_agent_start), scoped lazy rule delivery (tool_call/tool_result), turn-time AGENTS.md recall, pre/post-compaction hooks
 │   │   ├── session-search.ts            # Keyword search over past conversation summaries (SQLite-backed via state-db.ts)
 │   │   ├── session-spill.ts             # Session JSONL spill writer (<session-dir>/local/<N>.log) & content-addressed blob store (~/.pi/blobs/<sha256>) (#1420)
 │   │   ├── pre-compaction-elision.ts    # Deterministic zero-LLM-cost mechanical elision of old bulky tool results (`turn_end` + `context`), emergency >=90% tightening (#1762), & old tool-result image pruning (`session_kept_images`, #1421, #1577)

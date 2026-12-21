@@ -239,3 +239,13 @@ A few constraints from the loader worth keeping in mind:
 Rule files are read from disk on every `before_agent_start` hook, so **editing a rule file does not require a new pi session** — the next agent start picks up the new content.
 
 Settings are cached in memory, but the cache is invalidated by an `mtime` check on the settings files at most once every 30 seconds. So a settings change that gates a rule can take up to roughly 30 seconds to be reflected, and an immediate check may still see the old value. If a rule you just toggled on does not appear, wait and retry rather than restarting.
+
+## Turn-time `AGENTS.md` / `CLAUDE.md` bullet recall
+
+Although project instructions (`AGENTS.md` / `CLAUDE.md`) sit near the top of the system prompt, long sessions and post-compaction transcripts suffer attention decay. Rather than copying `AGENTS.md` into `.pi/memory/` (which creates drift and token bloat), `extensions/orchestrator/agents-md-recall.ts` provides zero-LLM, read-only turn-time recall directly from the nearest project `AGENTS.md` / `CLAUDE.md` (#1975):
+
+- **Single source of truth & instant cache invalidation:** Parses bullet (`- `, `* `) and numbered (`1. `) rules directly from `AGENTS.md` (and `CLAUDE.md` if present, deduplicated, stripping fenced code blocks, HTML comments, markdown tables, and non-bullet prose) with an in-memory cache keyed by file path, mtime, and size. Never writes to `.pi/memory/`.
+- **Session-age gate:** Inactive (`0` tokens) on turns `1..10` of a fresh session. Activates only when `turnCount > 10` or immediately after `session_compact` has fired in the session.
+- **Strict anti-bloat caps:** Injects **at most 2 matching bullets** and **at most 300 characters total** (`## Project Rules Reminder (AGENTS.md)`) inside the bottom dynamic `orchestrator-turn-context` message so the static system-prompt prefix cache remains untouched. Unrelated prompts fail the normalized IDF-weighted keyword threshold and inject `0` tokens.
+- **6-turn deduplication:** Reuses `rules.ts`'s 6-turn dedup window (`CONTEXTUAL_MEMORY_DEDUP_TURNS = 6`, reset on `session_start`, `session_compact`, and `session_tree`) so bullets never repeat on consecutive turns.
+- **Session scope:** Active on main interactive sessions and supervised COMS peers (`PI_COMS_SUPERVISED_PEER=1`); skipped (`0` tokens) on subagents (`PI_SUBAGENT_CHILD=1`) and oneshot invocations (`pi -p`, `--print`, `--mode json`).
