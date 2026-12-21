@@ -29,12 +29,15 @@ import logging
 import os
 import platform
 import re
+import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -44,12 +47,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import questionary
-from questionary import Choice
-
 try:
     from install_sources import (
         PI_CONFIG_NPM,
+        PI_INSTALLER_URL,
         PI_VERTEX_NPM,
         QODO_BIN_DIR_REL,
         QODO_INSTALLER_SHA256,
@@ -60,6 +61,7 @@ try:
         RTK_BIN_DIR_REL,
         RTK_GITHUB_REPO,
         RTK_LIBEXEC_DIR_REL,
+        UV_INSTALLER_URL,
         create_logger,
         is_pi_pkg_installed,
         pi_config_pi_cmd,
@@ -72,6 +74,8 @@ except ModuleNotFoundError:
     _PI_VERTEX_GIT = "git:github.com/myk-org/pi-config/packages/pi-vertex-claude"
     PI_VERTEX_NPM = "npm:@myk-org/pi-vertex-claude"
     PI_CONFIG_NPM = "npm:pi-orchestrator-config"
+    UV_INSTALLER_URL = "https://astral.sh/uv/install.sh"
+    PI_INSTALLER_URL = "https://pi.dev/install.sh"
     QODO_INSTALLER_URL = (
         "https://get.qodo.ai/installers/bd546a0fc51ac4bb32486c9f766870ba0dedef27bf0472bb1e15ffdede52acf8/install.sh"
     )
@@ -150,6 +154,57 @@ _QODO_STRIPPED_ENV_VARS = frozenset({
     "QODO_AUTH_URL",
     "QODO_VERSION",
 })
+_PREREQ_HINTS = {
+    "node": "Install: https://nodejs.org or nvm install 22",
+    "git": "Install: dnf install git / apt install git / brew install git",
+    "pi": "Install: curl -fsSL https://pi.dev/install.sh | sh",
+    "uv": "Install: curl -LsSf https://astral.sh/uv/install.sh | sh",
+}
+_POSIX_WHICH_SHIM = r"""#!/bin/sh
+set -f
+all=0
+silent=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --) shift; break ;;
+        -a) all=1; shift ;;
+        -s) silent=1; shift ;;
+        -as|-sa) all=1; silent=1; shift ;;
+        -?*) shift ;;
+        *) break ;;
+    esac
+done
+[ "$#" -gt 0 ] || exit 1
+status=0
+for name in "$@"; do
+    found=0
+    case "$name" in
+        "") ;;
+        */*)
+            if [ -f "$name" ] && [ -x "$name" ]; then
+                [ "$silent" -eq 1 ] || printf '%s\n' "$name"
+                found=1
+            fi
+            ;;
+        *)
+            old_ifs=$IFS
+            IFS=:
+            for dir in $PATH; do
+                [ -n "$dir" ] || dir=.
+                cand="${dir%/}/$name"
+                if [ -f "$cand" ] && [ -x "$cand" ]; then
+                    [ "$silent" -eq 1 ] || printf '%s\n' "$cand"
+                    found=1
+                    [ "$all" -eq 1 ] || break
+                fi
+            done
+            IFS=$old_ifs
+            ;;
+    esac
+    [ "$found" -eq 1 ] || status=1
+done
+exit "$status"
+"""
 
 
 class _CommandFailedError(RuntimeError):
@@ -187,6 +242,22 @@ class Step:
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────
+
+
+def _load_questionary() -> Any:
+    """Import questionary lazily for interactive TUI prompts."""
+    try:
+        import questionary
+    except ModuleNotFoundError:
+        log.error("questionary package is missing; required for interactive mode")
+        print()
+        print(f"  {RED}{BOLD}Interactive mode requires the 'questionary' package.{RESET}")
+        print("  Run via uv (installs dependencies automatically):")
+        print("    uv run scripts/install.py")
+        print("  Or run non-interactively without questionary:")
+        print("    python3 scripts/install.py --all")
+        sys.exit(1)
+    return questionary
 
 
 def _run_quiet(cmd: list[str]) -> str:
@@ -246,15 +317,53 @@ def _validate_npm_prefix(raw: str) -> tuple[Path, bool]:
     return resolved, os.access(writable_parent, os.W_OK)
 
 
+def _pi_standalone_node_bin_dir() -> Path:
+    """Return pi's standalone Node bin directory (honoring XDG_DATA_HOME when set)."""
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg_data) if xdg_data else HOME / ".local/share"
+    return base / "pi-node/current/bin"
+
+
 def _trusted_home_tool_bin_dirs() -> tuple[Path, ...]:
     """Standard user-owned tool bin directories that remain valid even when cwd is $HOME."""
     home = HOME.resolve()
-    return (
+    dirs: list[Path] = [
         (home / ".local/bin").resolve(),
         (home / ".npm-global/bin").resolve(),
         (home / QODO_BIN_DIR_REL).resolve(),
         (home / "go/bin").resolve(),
-    )
+        (home / ".pi/agent/bin").resolve(),
+        (home / ".local/share/pi-node/current/bin").resolve(),
+    ]
+    for env_var, suffix in (
+        ("PI_CODING_AGENT_DIR", "bin"),
+        ("XDG_DATA_HOME", "pi-node/current/bin"),
+    ):
+        raw = os.environ.get(env_var, "").strip()
+        if raw:
+            candidate = Path(raw)
+            if candidate.is_absolute():
+                dirs.append((candidate / suffix).resolve())
+    return tuple(dirs)
+
+
+def _probe_node() -> bool:
+    """Return True when Node.js >= 22 is available on PATH or in pi's standalone Node dir."""
+    node_cmd: str | None = "node" if shutil.which("node") else None
+    if node_cmd is None:
+        safe_dir = _validate_safe_tool_bin_dir(_pi_standalone_node_bin_dir())
+        if safe_dir is not None:
+            candidate = safe_dir / "node"
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                _prepend_to_path(safe_dir)
+                node_cmd = str(candidate)
+    if node_cmd is None:
+        return False
+    ver = _run_quiet([node_cmd, "--version"]).lstrip("v")
+    try:
+        return int(ver.split(".")[0]) >= 22
+    except ValueError:
+        return False
 
 
 def _validate_safe_tool_bin_dir(raw: str | Path) -> Path | None:
@@ -567,6 +676,23 @@ def _find_agent_browser() -> str | None:
     return _find_npm_bin("agent-browser")
 
 
+@contextmanager
+def _linux_which_shim_env() -> Generator[dict[str, str] | None]:
+    """Provide a temporary POSIX ``which`` shim on Linux hosts lacking ``which``."""
+    if SYSTEM != "Linux" or shutil.which("which") is not None:
+        yield None
+        return
+    with tempfile.TemporaryDirectory(prefix="pi-which-shim-") as shim_dir:
+        shim_path = Path(shim_dir) / "which"
+        shim_path.write_text(_POSIX_WHICH_SHIM, encoding="utf-8")
+        shim_path.chmod(0o700)
+        log.info("using temporary POSIX which shim dir=%s", shim_dir)
+        env = os.environ.copy()
+        current_path = env.get("PATH", "")
+        env["PATH"] = f"{shim_dir}{os.pathsep}{current_path}" if current_path else shim_dir
+        yield env
+
+
 def install_browser() -> None:
     agent_browser = _find_agent_browser()
     if not agent_browser:
@@ -574,12 +700,14 @@ def install_browser() -> None:
         agent_browser = _find_agent_browser()
     if not agent_browser:
         raise RuntimeError("agent-browser not found on PATH; install agent-browser first")
-    result = subprocess.run(
-        [agent_browser, "install", "--with-deps"],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
+    with _linux_which_shim_env() as env:
+        result = subprocess.run(
+            [agent_browser, "install", "--with-deps"],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            env=env,
+        )
     if result.returncode != 0:
         raise _CommandFailedError("agent-browser install --with-deps failed", result.stderr or result.stdout)
 
@@ -1167,57 +1295,378 @@ def install_rex() -> None:
     log.info("rex installation verified bin=%s", rex_bin)
 
 
+def _find_podman_bin() -> str | None:
+    found = shutil.which("podman")
+    if found:
+        return found
+    safe_dir = _validate_safe_tool_bin_dir(HOME / ".local/bin")
+    if safe_dir is None:
+        return None
+    candidate = safe_dir / "podman"
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return None
+
+
+def _podman_manual_hint() -> str:
+    if SYSTEM == "Darwin":
+        return "install manually: brew install podman (or https://podman.io/docs/installation)"
+    if SYSTEM == "Linux":
+        return "install manually: dnf/apt install podman (or https://podman.io/docs/installation)"
+    return "install manually: https://podman.io/docs/installation"
+
+
+def _podman_install_cmd() -> list[str] | None:
+    if SYSTEM != "Linux":
+        return None
+    pkg_cmd: list[str] | None = None
+    if shutil.which("dnf"):
+        pkg_cmd = ["dnf", "install", "-y", "podman"]
+    elif shutil.which("apt-get"):
+        pkg_cmd = ["apt-get", "install", "-y", "podman"]
+    if not pkg_cmd:
+        return None
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return pkg_cmd
+    if shutil.which("sudo"):
+        try:
+            probe = subprocess.run(["sudo", "-n", "true"], capture_output=True, text=True, timeout=5)
+            if probe.returncode == 0:
+                return ["sudo", "-n", *pkg_cmd]
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    return None
+
+
+def install_podman() -> None:
+    cmd = _podman_install_cmd()
+    if not cmd:
+        raise RuntimeError(f"Cannot install podman automatically; {_podman_manual_hint()}")
+    env = os.environ | ({"DEBIAN_FRONTEND": "noninteractive"} if "apt-get" in cmd else {})
+    if "apt-get" in cmd:
+        sudo_prefix = cmd[:2] if cmd[:2] == ["sudo", "-n"] else []
+        update_cmd = [*sudo_prefix, "apt-get", "update"]
+        update_res = subprocess.run(update_cmd, capture_output=True, text=True, timeout=300, env=env)
+        if update_res.returncode != 0:
+            raise _OptionalToolUnavailableError(f"apt-get update failed; {_podman_manual_hint()}")
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=env)
+    if result.returncode != 0:
+        raise _OptionalToolUnavailableError(f"{' '.join(cmd)} failed; {_podman_manual_hint()}")
+    podman_bin = _find_podman_bin()
+    if not podman_bin:
+        raise RuntimeError("podman binary not found on PATH after installation")
+    probe = subprocess.run([podman_bin, "--version"], capture_output=True, text=True, timeout=15)
+    if probe.returncode != 0:
+        raise _CommandFailedError("podman --version verification failed", probe.stderr or probe.stdout)
+    log.info("podman installation verified bin=%s", podman_bin)
+
+
+# ── Prerequisites Auto-Install (uv, pi) ───────────────────────────────────
+
+
+def _find_uv_bin() -> str | None:
+    found = shutil.which("uv")
+    if found:
+        return found
+    raw_dirs: list[str | Path] = []
+    xdg_bin = os.environ.get("XDG_BIN_HOME", "").strip()
+    if xdg_bin:
+        raw_dirs.append(xdg_bin)
+    raw_dirs.append(HOME / ".local/bin")
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    if xdg_data:
+        raw_dirs.append(Path(xdg_data).parent / "bin")
+    for raw_dir in raw_dirs:
+        safe_dir = _validate_safe_tool_bin_dir(raw_dir)
+        if safe_dir is None:
+            continue
+        candidate = safe_dir / "uv"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def install_uv() -> None:
+    if SYSTEM not in {"Linux", "Darwin"}:
+        raise RuntimeError(f"uv automatic installation is unsupported on {SYSTEM}")
+    if not shutil.which("sh"):
+        raise RuntimeError("sh not found on PATH")
+    if not (shutil.which("curl") or shutil.which("wget")):
+        raise RuntimeError("uv installer requires curl or wget")
+
+    script_bytes = _https_get(UV_INSTALLER_URL, timeout=60, max_bytes=2 * 1024 * 1024)
+    env = os.environ.copy() | {"HOME": str(HOME)}
+    with tempfile.TemporaryDirectory(prefix="pi-uv-install-") as tmp_raw:
+        script_path = Path(tmp_raw) / "install.sh"
+        script_path.write_bytes(script_bytes)
+        script_path.chmod(0o700)
+        result = subprocess.run(
+            ["sh", str(script_path)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=300,
+            env=env,
+        )
+    if result.returncode != 0:
+        raise _CommandFailedError("uv installer failed", result.stderr or result.stdout)
+
+    default_bin_dir = HOME / ".local/bin"
+    _prepend_to_path(default_bin_dir)
+    uv_bin = _find_uv_bin()
+    if not uv_bin:
+        raise RuntimeError(f"uv binary not found in {default_bin_dir} after installation")
+    uv_bin_dir = Path(uv_bin).parent
+    if uv_bin_dir != default_bin_dir:
+        _prepend_to_path(uv_bin_dir)
+    probe = subprocess.run([uv_bin, "--version"], capture_output=True, text=True, timeout=15)
+    if probe.returncode != 0:
+        raise _CommandFailedError("uv --version verification failed", probe.stderr or probe.stdout)
+    log.info("uv installation verified bin=%s version=%s", uv_bin, probe.stdout.strip())
+
+
+def _find_pi_bin() -> str | None:
+    found = shutil.which("pi")
+    if found:
+        return found
+    raw_dirs: list[str | Path] = [HOME / ".local/bin"]
+    pi_agent_dir = os.environ.get("PI_CODING_AGENT_DIR", "").strip()
+    if pi_agent_dir:
+        raw_dirs.append(Path(pi_agent_dir) / "bin")
+    raw_dirs.append(HOME / ".pi/agent/bin")
+    for raw_dir in raw_dirs:
+        safe_dir = _validate_safe_tool_bin_dir(raw_dir)
+        if safe_dir is None:
+            continue
+        candidate = safe_dir / "pi"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def _run_pi_installer_with_pty(
+    script_path: Path, env: dict[str, str], *, timeout: int = 300
+) -> subprocess.CompletedProcess[str]:
+    """Run pi.dev/install.sh with a controlling PTY so its standalone Node prompt accepts [Y/n]."""
+    import fcntl
+    import pty
+    import termios
+
+    cmd = ["sh", str(script_path)]
+    master_fd, slave_fd = pty.openpty()
+    stop_event = threading.Event()
+    responder: threading.Thread | None = None
+
+    def _attach_ctty() -> None:
+        os.setsid()
+        fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+        # Keep slave_fd open in the child so master_fd stays alive until exit.
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            pass_fds=(slave_fd,),
+            preexec_fn=_attach_ctty,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        slave_fd = -1
+
+        def _respond() -> None:
+            buf = ""
+            while not stop_event.is_set():
+                try:
+                    readable, _, _ = select.select([master_fd], [], [], 0.1)
+                except (OSError, ValueError):
+                    break
+                if not readable:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk.decode("utf-8", errors="replace")
+                reply: bytes | None = None
+                if "Install them now" in buf:
+                    reply = b"y\n"
+                elif "Choose an action:" in buf and "Do nothing" in buf:
+                    reply = b"y"
+                elif "to your PATH in" in buf:
+                    reply = b"y\n"
+                elif "Start pi now?" in buf:
+                    reply = b"n\n"
+                if reply is not None:
+                    buf = ""
+                    try:
+                        os.write(master_fd, reply)
+                    except OSError:
+                        break
+                elif len(buf) > 4096:
+                    buf = buf[-4096:]
+
+        responder = threading.Thread(target=_respond, daemon=True)
+        responder.start()
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                proc.kill()
+            try:
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            raise
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    finally:
+        stop_event.set()
+        if responder is not None:
+            responder.join(timeout=2)
+        for fd in (master_fd, slave_fd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+def _run_pi_installer(script_path: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    if os.name == "posix":
+        return _run_pi_installer_with_pty(script_path, env)
+    return subprocess.run(
+        ["sh", str(script_path)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        env=env,
+    )
+
+
+def install_pi() -> None:
+    if SYSTEM not in {"Linux", "Darwin"}:
+        raise RuntimeError(f"pi automatic installation is unsupported on {SYSTEM}")
+    if not shutil.which("sh"):
+        raise RuntimeError("sh not found on PATH")
+    if not shutil.which("curl"):
+        raise RuntimeError("pi installer requires curl")
+
+    script_bytes = _https_get(PI_INSTALLER_URL, timeout=60, max_bytes=2 * 1024 * 1024)
+    env = os.environ.copy() | {"HOME": str(HOME)}
+    with tempfile.TemporaryDirectory(prefix="pi-pi-install-") as tmp_raw:
+        script_path = Path(tmp_raw) / "install.sh"
+        script_path.write_bytes(script_bytes)
+        script_path.chmod(0o700)
+        result = _run_pi_installer(script_path, env)
+    if result.returncode != 0:
+        raise _CommandFailedError("pi installer failed", result.stderr or result.stdout)
+
+    _prepend_to_path(HOME / ".local/bin")
+    pi_bin = _find_pi_bin()
+    if not pi_bin:
+        raise RuntimeError("pi binary not found after installation")
+    _prepend_to_path(Path(pi_bin).parent)
+    standalone_node_dir = _pi_standalone_node_bin_dir()
+    standalone_node = standalone_node_dir / "node"
+    if standalone_node.is_file() and os.access(standalone_node, os.X_OK):
+        _prepend_to_path(standalone_node_dir)
+
+    probe = subprocess.run([pi_bin, "--version"], capture_output=True, text=True, timeout=15)
+    if probe.returncode != 0:
+        raise _CommandFailedError("pi --version verification failed", probe.stderr or probe.stdout)
+    log.info("pi installation verified bin=%s version=%s", pi_bin, probe.stdout.strip())
+
+
 # ── Prerequisites ──────────────────────────────────────────────────────────
 
 
-def check_prereqs() -> dict[str, bool]:
+def check_prereqs(auto_all: bool | None = None) -> dict[str, bool]:
+    is_all = ALL_MODE if auto_all is None else auto_all
     prereqs: dict[str, bool] = {}
 
-    # Node.js >= 22
-    node_path = shutil.which("node")
-    if node_path:
-        ver = _run_quiet(["node", "--version"]).lstrip("v")
-        try:
-            prereqs["node"] = int(ver.split(".")[0]) >= 22
-        except ValueError:
-            prereqs["node"] = False
-    else:
-        prereqs["node"] = False
-
+    prereqs["node"] = _probe_node()
     prereqs["git"] = shutil.which("git") is not None
-    prereqs["pi"] = shutil.which("pi") is not None
-    prereqs["uv"] = shutil.which("uv") is not None
+
+    pi_in_path = shutil.which("pi")
+    pi_bin = pi_in_path or _find_pi_bin()
+    if pi_bin and not pi_in_path:
+        _prepend_to_path(Path(pi_bin).parent)
+    prereqs["pi"] = pi_bin is not None
+
+    uv_in_path = shutil.which("uv")
+    uv_bin = uv_in_path or _find_uv_bin()
+    if uv_bin and not uv_in_path:
+        _prepend_to_path(Path(uv_bin).parent)
+    prereqs["uv"] = uv_bin is not None
+
+    if not prereqs["uv"]:
+        print()
+        print("  ⏳ Installing uv...", end="", flush=True)
+        try:
+            install_uv()
+            prereqs["uv"] = True
+            print(f"\r\033[2K  {GREEN}✓{RESET} uv installed")
+        except Exception as exc:
+            log.warning("uv auto-install failed error=%s", exc)
+            print(f"\r\033[2K  {RED}✗{RESET} uv auto-install failed ({exc})")
+
+    if not prereqs["pi"]:
+        print()
+        print("  ⏳ Installing pi...", end="", flush=True)
+        try:
+            install_pi()
+            prereqs["pi"] = True
+            prereqs["node"] = _probe_node()
+            print(f"\r\033[2K  {GREEN}✓{RESET} pi installed")
+        except Exception as exc:
+            log.warning("pi auto-install failed error=%s", exc)
+            print(f"\r\033[2K  {RED}✗{RESET} pi auto-install failed ({exc})")
 
     # Display results
     print()
     print("  Prerequisites:")
 
-    hints = {
-        "node": "Install: https://nodejs.org or nvm install 22",
-        "git": "Install: apt install git / brew install git",
-        "pi": "Install: npm install -g @earendil-works/pi-coding-agent",
-        "uv": "Install: curl -LsSf https://astral.sh/uv/install.sh | sh",
-    }
-
     for name, present in prereqs.items():
         icon = "✓" if present else "✗"
         color = GREEN if present else RED
-        hint = f"  ({hints[name]})" if not present else ""
+        hint = f"  ({_PREREQ_HINTS[name]})" if not present else ""
         print(f"  {color}  {icon}{RESET} {name}{hint}")
 
     # pi is the only hard requirement — nothing works without it
     if not prereqs["pi"]:
         print()
         print(f"  {RED}{BOLD}Cannot continue without pi.{RESET}")
-        print("  Install: npm install -g @earendil-works/pi-coding-agent")
+        print(f"  {_PREREQ_HINTS['pi']}")
         sys.exit(1)
 
     # node, uv, git are soft — warn and continue with limited features
     if not all(prereqs.values()):
         print()
-        answer = questionary.confirm("Some prerequisites missing. Continue with limited features?").ask()
-        if answer is None or not answer:
-            sys.exit(1)
+        if is_all:
+            print(f"  {DIM}⚠  Some prerequisites missing. Dependent tools will be skipped.{RESET}")
+        else:
+            questionary = _load_questionary()
+            answer = questionary.confirm("Some prerequisites missing. Continue with limited features?").ask()
+            if answer is None or not answer:
+                sys.exit(1)
 
     return prereqs
 
@@ -1419,10 +1868,14 @@ def build_steps(prereqs: dict[str, bool]) -> list[Step]:
     else:
         rex_disabled = ""
 
+    podman_installed = bool(_find_podman_bin())
+    podman_cmd = None if podman_installed else _podman_install_cmd()
+    podman_disabled = "" if (podman_installed or podman_cmd) else _podman_manual_hint()
+
     step6 = Step(
         "🛠️",
         "Workflow CLI Tools",
-        "Optional CLIs for reviews, output compaction, remote machines, and GitHub workflows",
+        "Optional CLIs for reviews, output compaction, remote machines, containers, and GitHub workflows",
         [
             Tool(
                 "qodo",
@@ -1453,6 +1906,14 @@ def build_steps(prereqs: dict[str, bool]) -> list[Step]:
                 disabled=rex_disabled,
                 install_fn=install_rex,
             ),
+            Tool(
+                "podman",
+                "Rootless container engine for isolated Podman peer sandboxes",
+                installed=podman_installed,
+                disabled=podman_disabled,
+                install_cmd=" ".join(podman_cmd) if podman_cmd else "",
+                install_fn=install_podman if podman_cmd else None,
+            ),
         ],
     )
 
@@ -1476,17 +1937,6 @@ def run_step(step_idx: int, step: Step) -> list[Tool]:
     """Run one interactive step, return list of selected tools to install."""
     print_step_header(step_idx + 1, step.icon, step.title, step.description)
 
-    choices: list[Choice] = []
-    for tool in step.tools:
-        label = f"{tool.name} — {tool.description}"
-
-        if tool.disabled:
-            choices.append(Choice(label, checked=False, disabled=tool.disabled))
-        elif tool.installed:
-            choices.append(Choice(label, checked=True, disabled=tool.installed_label))
-        else:
-            choices.append(Choice(label, checked=True))
-
     # If all choices are disabled (all installed/disabled), skip the prompt
     has_selectable = any(not tool.installed and not tool.disabled for tool in step.tools)
     if not has_selectable:
@@ -1498,6 +1948,18 @@ def run_step(step_idx: int, step: Step) -> list[Tool]:
                 print(f"  {DIM}⊘ {tool.name} — {tool.description} ({tool.disabled}){RESET}")
         print()
         return []
+
+    questionary = _load_questionary()
+    choices: list[Any] = []
+    for tool in step.tools:
+        label = f"{tool.name} — {tool.description}"
+
+        if tool.disabled:
+            choices.append(questionary.Choice(label, checked=False, disabled=tool.disabled))
+        elif tool.installed:
+            choices.append(questionary.Choice(label, checked=True, disabled=tool.installed_label))
+        else:
+            choices.append(questionary.Choice(label, checked=True))
 
     result = questionary.checkbox(
         "Select tools:",
@@ -1741,6 +2203,7 @@ def main() -> None:
 
     # Confirm
     if not ALL_MODE:
+        questionary = _load_questionary()
         answer = questionary.confirm("Proceed with installation?").ask()
         if answer is None or not answer:
             print()
@@ -1766,48 +2229,7 @@ def main() -> None:
 
 def check_prereqs_quiet() -> dict[str, bool]:
     """Check prerequisites without interactive prompts (for --all mode)."""
-    prereqs: dict[str, bool] = {}
-
-    node_path = shutil.which("node")
-    if node_path:
-        ver = _run_quiet(["node", "--version"]).lstrip("v")
-        try:
-            prereqs["node"] = int(ver.split(".")[0]) >= 22
-        except ValueError:
-            prereqs["node"] = False
-    else:
-        prereqs["node"] = False
-
-    prereqs["git"] = shutil.which("git") is not None
-    prereqs["pi"] = shutil.which("pi") is not None
-    prereqs["uv"] = shutil.which("uv") is not None
-
-    hints = {
-        "node": "Install: https://nodejs.org or nvm install 22",
-        "git": "Install: apt install git / brew install git",
-        "pi": "Install: npm install -g @earendil-works/pi-coding-agent",
-        "uv": "Install: curl -LsSf https://astral.sh/uv/install.sh | sh",
-    }
-
-    print()
-    print("  Prerequisites:")
-    for name, present in prereqs.items():
-        icon = "✓" if present else "✗"
-        color = GREEN if present else RED
-        hint = f"  ({hints[name]})" if not present else ""
-        print(f"  {color}  {icon}{RESET} {name}{hint}")
-
-    if not prereqs["pi"]:
-        print()
-        print(f"  {RED}{BOLD}Cannot continue without pi.{RESET}")
-        print("  Install: npm install -g @earendil-works/pi-coding-agent")
-        sys.exit(1)
-
-    if not all(prereqs.values()):
-        print()
-        print(f"  {DIM}⚠  Some prerequisites missing. Dependent tools will be skipped.{RESET}")
-
-    return prereqs
+    return check_prereqs(auto_all=True)
 
 
 if __name__ == "__main__":
