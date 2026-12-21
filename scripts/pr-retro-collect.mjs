@@ -162,8 +162,14 @@ export function loadRetroState(dataDir) {
   if (!existsSync(filePath)) return { version: 1, retroed: {} };
   try {
     const raw = JSON.parse(readFileSync(filePath, "utf-8"));
-    if (raw && typeof raw === "object" && raw.retroed && typeof raw.retroed === "object") {
-      return { version: 1, retroed: { ...raw.retroed } };
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      return {
+        ...raw,
+        version: 1,
+        retroed: raw.retroed && typeof raw.retroed === "object" && !Array.isArray(raw.retroed)
+          ? { ...raw.retroed }
+          : {},
+      };
     }
   } catch (err) {
     log.warn("load_retro_state_failed", { filePath, error: String(err?.message ?? err).slice(0, 160) });

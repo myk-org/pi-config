@@ -353,6 +353,28 @@ flag candidates while reorganizing memory.
 
 The queue is stored in `.pi/memory/promotions.md` with statuses of `proposed`, `applied`, or `rejected`.
 
+#### Post-merge PR retrospective distillation (`pr-retro.ts`)
+
+When `pr_retro_on_merge` is enabled (strictly opt-in, default `false`), the read-only `PR_RETRO_AGENT`
+(`tools: ["read"]`) can append an optional fenced ```` ```pr-retro-lessons ```` JSON array block (0–3 standing
+cross-PR process, workflow, tooling, testing, or integration lessons, `<=100` chars each — excluding PR-specific stats
+and line-level review comments already covered by `review-learning.ts`) at the end of `.pi/data/retros/pr-<N>.md` in
+the same LLM call.
+
+In the trusted TypeScript `onComplete` boundary (`parseRetroLessons` / `distillRetroLessons` in
+`extensions/orchestrator/pr-retro.ts`):
+
+- The parser validates the schema strictly, caps output to 3 lessons, trims text to `<=100` chars, strips
+  ANSI/control/delimiter markers, drops prompt-injection directives, and fails safely on missing or malformed JSON.
+- Valid lessons are persisted through `addMemoryEntry()` with provenance `derivedFrom: "pr-retro:pr-<N>;<owner>/<repo>"`
+  and `informs: ["pr-retro"]`, reusing duplicate detection and auto-reinforcement without auto-arming live enforcement
+  triggers from untrusted PR telemetry.
+- Distillation state (`distilled` and `lessonPrs`) is tracked idempotently in `.pi/data/pr-retro-state.json` under the
+  shared state lock so retries and re-runs never double-count.
+- When a `pr-retro:*` lesson is observed across `>= 2` distinct PRs, a `status: proposed` `PromotionCandidate` is
+  enqueued into `.pi/memory/promotions.md` (defaulting to `enforcement` when `trigger` + `action` are present, otherwise
+  `project_rule`, or `skill` when specified) — never auto-editing `AGENTS.md` or `rules/`.
+
 A few important boundaries keep this safe:
 
 - enforcement auto-application is limited to high-confidence cases
