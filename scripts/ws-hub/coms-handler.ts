@@ -280,6 +280,8 @@ export interface ComsHandlerOptions {
   getPoolConfig?: () => ComsPoolConfig;
   /** Grace window (ms) before offline replies for an unconnected sender may fall back to another local orchestrator on the same project (default 25_000ms). */
   replyFallbackGraceMs?: number;
+  /** Optional observer called whenever supervision records are added, updated, re-adopted, or stopped. */
+  onSupervisionChanged?: () => void;
 }
 
 export interface ComsDomainHandler extends WsHubDomainHandler {
@@ -2251,6 +2253,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       retired: !isNowActive,
       record: { ...nextRecord },
     });
+    opts.onSupervisionChanged?.();
     if (wasActive && !isNowActive) {
       emitSlotReleased("supervision_retired");
     }
@@ -2340,6 +2343,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       retired: true,
       record: { ...existing },
     });
+    opts.onSupervisionChanged?.();
     if (wasActive || slotReleased) {
       emitSlotReleased("supervision_stopped");
     }

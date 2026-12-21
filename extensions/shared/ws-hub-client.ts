@@ -35,9 +35,10 @@ const DEFAULT_HEARTBEAT_MS = 30_000;
 /**
  * Read a hub-refreshed WebSocket endpoint pointer (`$PI_CODING_AGENT_DIR/ws-hub-endpoint.json`)
  * written by `pi-ws-server` when recreating loopback `rex forward share` tunnels after hub restart/reboot.
- * Rejects symlinks, embedded credentials, and non-`ws://`/`wss://` URLs.
+ * Rejects symlinks, oversized files (>4096B), embedded credentials, non-`ws://`/`wss://` URLs,
+ * and overrides whose `instanceId` does not match `expectedInstanceId`.
  */
-export function readWsHubEndpointOverride(agentDir?: string): string | null {
+export function readWsHubEndpointOverride(agentDir?: string, expectedInstanceId?: string): string | null {
   const dir = typeof agentDir === "string" ? agentDir.trim() : "";
   if (!dir) return null;
   const filePath = path.join(dir, WS_HUB_ENDPOINT_OVERRIDE_FILENAME);
@@ -45,6 +46,9 @@ export function readWsHubEndpointOverride(agentDir?: string): string | null {
     const st = fs.lstatSync(filePath);
     if (!st.isFile() || st.size > 4096) return null;
     const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    const expected = typeof expectedInstanceId === "string" ? expectedInstanceId.trim() : "";
+    const fileInstanceId = typeof raw?.instanceId === "string" ? raw.instanceId.trim() : "";
+    if (expected && fileInstanceId && fileInstanceId !== expected) return null;
     const candidate = typeof raw?.wsUrl === "string" ? raw.wsUrl.trim() : "";
     if (!candidate) return null;
     const parsed = new URL(candidate);

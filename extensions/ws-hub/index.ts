@@ -884,7 +884,10 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     const connectedClient = createWsHubClient({
       url,
       ...(isPodmanPeer || isRemoteHubMode(cwd)
-        ? { resolveUrl: () => readWsHubEndpointOverride(resolvePiAgentDir()) }
+        ? {
+            resolveUrl: () =>
+              readWsHubEndpointOverride(resolvePiAgentDir(), (process.env.PI_COMS_INSTANCE_ID || "").trim() || undefined),
+          }
         : {}),
       token: resolvedToken,
       ...(isSupervisedPeer && Boolean(resolvedToken)

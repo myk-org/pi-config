@@ -2547,7 +2547,7 @@ async function syncConfigBundleViaRex(
 
     const prepRes = await rexExecScript(
       machine,
-      `mkdir -p ${shellQuotePosix(path.posix.dirname(remoteAgentDir))} && chmod 700 ${shellQuotePosix(path.posix.dirname(remoteAgentDir))}`,
+      `mkdir -p ${shellQuotePosix(path.posix.dirname(remoteAgentDir))} && chmod 700 ${shellQuotePosix(path.posix.dirname(remoteAgentDir))} && rm -f -- ${shellQuotePosix(`${remoteAgentDir}/ws-hub-endpoint.json`)}`,
       { label: "prepare-agent-dir" },
       rexDeps,
     );

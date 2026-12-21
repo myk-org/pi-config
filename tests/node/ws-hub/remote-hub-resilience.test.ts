@@ -1378,4 +1378,311 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
     const msEntry = machinesJson.machines.find((m) => m.alias === "mediaserver");
     assert.equal(msEntry?.activePeers, 1);
   });
+
+  it("readWsHubEndpointOverride rejects symlinks, oversized files, non-ws schemes, embedded credentials, and mismatched instanceId", () => {
+    const dir = makeTmpDir("pi-1976-ep-guards-");
+    const targetFile = path.join(dir, WS_HUB_ENDPOINT_OVERRIDE_FILENAME);
+
+    // Valid override with matching instanceId succeeds.
+    fs.writeFileSync(
+      targetFile,
+      JSON.stringify({ wsUrl: "ws://host.containers.internal:45123/ws/peer", instanceId: "inst-1" }),
+      { mode: 0o600 },
+    );
+    assert.equal(readWsHubEndpointOverride(dir, "inst-1"), "ws://host.containers.internal:45123/ws/peer");
+
+    // Mismatched instanceId is rejected (re-spawned peer never dials previous instance's tunnel).
+    assert.equal(readWsHubEndpointOverride(dir, "inst-2"), null);
+
+    // Non-ws/wss schemes rejected.
+    fs.writeFileSync(targetFile, JSON.stringify({ wsUrl: "http://host.containers.internal:45123/ws/peer" }));
+    assert.equal(readWsHubEndpointOverride(dir), null);
+    fs.writeFileSync(targetFile, JSON.stringify({ wsUrl: "file:///etc/passwd" }));
+    assert.equal(readWsHubEndpointOverride(dir), null);
+
+    // Embedded credentials rejected.
+    fs.writeFileSync(
+      targetFile,
+      JSON.stringify({ wsUrl: "ws://user:secret@host.containers.internal:45123/ws/peer" }), // pragma: allowlist secret
+    );
+    assert.equal(readWsHubEndpointOverride(dir), null);
+
+    // Oversized (>4096 bytes) file rejected.
+    fs.writeFileSync(
+      targetFile,
+      JSON.stringify({ wsUrl: "ws://host.containers.internal:45123/ws/peer", pad: "x".repeat(4200) }),
+    );
+    assert.equal(readWsHubEndpointOverride(dir), null);
+
+    // Symlink rejected.
+    const realJson = path.join(dir, "real-endpoint.json");
+    fs.writeFileSync(realJson, JSON.stringify({ wsUrl: "ws://host.containers.internal:45123/ws/peer" }));
+    fs.unlinkSync(targetFile);
+    fs.symlinkSync(realJson, targetFile);
+    assert.equal(readWsHubEndpointOverride(dir), null);
+  });
+
+  it("createScopedRexHubProxy with verifyBearerToken rejects invalid and missing bearer tokens while admitting valid tokens", async () => {
+    const tmp = makeTmpDir("pi-1976-proxy-auth-");
+    const hub = await startTestHub({
+      tokenStorePath: path.join(tmp, "tokens.json"),
+      comsQueuePath: path.join(tmp, "coms.json"),
+      machine: makeMachine("mediaserver"),
+    });
+    const validMint = hub.tokenStore.mint({
+      role: "peer",
+      machine: "mediaserver",
+      remote: true,
+      label: "remote-rex:mediaserver:w1@proj-a",
+    });
+    const otherMachineMint = hub.tokenStore.mint({
+      role: "peer",
+      machine: "other-box",
+      remote: true,
+      label: "remote-rex:other-box:w2@proj-a",
+    });
+
+    const proxy = await createScopedRexHubProxy({
+      targetPort: hub.port,
+      verifyBearerToken: (raw) => {
+        const verified = hub.tokenStore.verify(raw, "peer");
+        return Boolean(verified && verified.remote === true && verified.machine === "mediaserver");
+      },
+    });
+    cleanupCallbacks.push(() => proxy.close());
+
+    const attemptUpgrade = (authHeader?: string): Promise<number> =>
+      new Promise((resolve, reject) => {
+        const sock = net.connect({ host: "127.0.0.1", port: proxy.port }, () => {
+          const lines = [
+            "GET /ws/peer HTTP/1.1",
+            `Host: 127.0.0.1:${proxy.port}`,
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+            "Sec-WebSocket-Version: 13",
+            ...(authHeader ? [`Authorization: ${authHeader}`] : []),
+            "",
+            "",
+          ];
+          sock.write(lines.join("\r\n"));
+        });
+        let raw = "";
+        sock.on("data", (chunk) => {
+          raw += chunk.toString("utf8");
+          const match = /^HTTP\/1\.1\s+(\d{3})/.exec(raw);
+          if (match) {
+            sock.destroy();
+            resolve(Number(match[1]));
+          }
+        });
+        sock.on("error", reject);
+      });
+
+    assert.equal(await attemptUpgrade(undefined), 403);
+    assert.equal(await attemptUpgrade("Bearer invalid-token-value"), 403);
+    assert.equal(await attemptUpgrade(`Bearer ${otherMachineMint.token}`), 403);
+    assert.equal(await attemptUpgrade(`Bearer ${validMint.token}`), 101);
+  });
+
+  it("exercises default production startForwardFn and pushEndpointFn, recovers on tunnel exit, and closes tunnel when last peer stops", async () => {
+    const tmp = makeTmpDir("pi-1976-prod-fwd-");
+    const tokenStorePath = path.join(tmp, "tokens.json");
+    const comsQueuePath = path.join(tmp, "coms.json");
+    const machine = makeMachine("mediaserver");
+
+    // Pre-seed persisted COMS supervision state for a rex-forwarded peer.
+    fs.writeFileSync(
+      comsQueuePath,
+      JSON.stringify({
+        version: 1,
+        queues: {},
+        replyQueues: {},
+        seenMsgIds: [],
+        replyRoutes: [],
+        knownPeers: [],
+        supervisionRecords: [
+          {
+            cname: "prod-worker",
+            project: "proj-prod",
+            cwd: "/workspace",
+            instanceId: "inst-prod-1",
+            remote: true,
+            machine: "mediaserver",
+            remoteBackend: "podman",
+            remoteAgentDir: "/home/peer/.pi/remote-peers/prod-worker/agent",
+            usedRexForward: true,
+            container: buildPeerContainerName("proj-prod", "prod-worker"),
+            startedAt: new Date().toISOString(),
+          },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+
+    const spawnedForwards: Array<{
+      args: readonly string[];
+      emitter: EventEmitter;
+      stdout: EventEmitter;
+      killed: boolean;
+    }> = [];
+    const copiedOverrides: Array<{ remoteDest: string; mode: number; payload: Record<string, unknown> }> = [];
+
+    const hub = await startPiWsServer({
+      port: 0,
+      bind: "127.0.0.1",
+      lockfilePath: null,
+      tokenStorePath,
+      comsQueuePath,
+      registerSignalHandlers: false,
+      machinesOptions: {
+        isEnabled: () => true,
+        loadMachines: () => [machine],
+      },
+      remoteForwardReconnect: {
+        retryDelayMs: 25,
+        maxRetries: 3,
+        spawnForward: (_bin, args) => {
+          const emitter = new EventEmitter();
+          const stdout = new EventEmitter();
+          const stderr = new EventEmitter();
+          const record = { args, emitter, stdout, killed: false };
+          spawnedForwards.push(record);
+          const fwdPort = 46000 + spawnedForwards.length;
+          setTimeout(() => {
+            stdout.emit("data", Buffer.from(`Forwarding: http://10.0.0.42:${fwdPort}\n`));
+          }, 5);
+          return Object.assign(emitter, {
+            stdout: stdout as any,
+            stderr: stderr as any,
+            kill: () => {
+              record.killed = true;
+              emitter.emit("close", 0);
+              return true;
+            },
+          }) as any;
+        },
+        rexDeps: {
+          runRex: async (_bin, args) => {
+            const cpIdx = args.indexOf("cp");
+            if (cpIdx !== -1) {
+              const localSrc = args[args.length - 2]!;
+              const remoteDest = args[args.length - 1]!;
+              const mode = fs.statSync(localSrc).mode & 0o777;
+              const payload = JSON.parse(fs.readFileSync(localSrc, "utf8")) as Record<string, unknown>;
+              copiedOverrides.push({ remoteDest, mode, payload });
+            }
+            return { exitCode: 0, stdout: "", stderr: "" };
+          },
+          env: {},
+        },
+      },
+    });
+    servers.push(hub);
+
+    // Production default startForwardFn + pushEndpointFn execute and write 0o600 ws-hub-endpoint.json with instanceId.
+    await waitFor(() => copiedOverrides.length === 1, 3_000, 15);
+    assert.ok(spawnedForwards[0]!.args.includes("--bind"));
+    assert.ok(spawnedForwards[0]!.args.includes("*"));
+    assert.equal(copiedOverrides[0]!.mode, 0o600);
+    assert.equal(copiedOverrides[0]!.remoteDest, ":/home/peer/.pi/remote-peers/prod-worker/agent/ws-hub-endpoint.json");
+    assert.equal(copiedOverrides[0]!.payload.wsUrl, "ws://host.containers.internal:46001/ws/peer");
+    assert.equal(copiedOverrides[0]!.payload.instanceId, "inst-prod-1");
+
+    // Simulate unexpected Rex tunnel process exit -> hub automatically spawns a replacement forward and re-pushes override!
+    spawnedForwards[0]!.emitter.emit("close", 1);
+    await waitFor(() => spawnedForwards.length === 2 && copiedOverrides.length === 2, 3_000, 15);
+    assert.equal(copiedOverrides[1]!.payload.wsUrl, "ws://host.containers.internal:46002/ws/peer");
+
+    // Mark the last peer on mediaserver stopped -> hub immediately tears down the recreated forward!
+    const stopRes = await fetch(`http://127.0.0.1:${hub.port}/api/coms/supervision/stop`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "prod-worker", project: "proj-prod" }),
+    });
+    assert.equal(stopRes.status, 200);
+    await waitFor(() => spawnedForwards[1]!.killed === true, 2_000, 15);
+  });
+
+  it("retries loopback forward creation and endpoint push after transient post-reboot failures", async () => {
+    const tmp = makeTmpDir("pi-1976-fwd-retry-");
+    const tokenStorePath = path.join(tmp, "tokens.json");
+    const comsQueuePath = path.join(tmp, "coms.json");
+    const machine = makeMachine("mediaserver");
+
+    fs.writeFileSync(
+      comsQueuePath,
+      JSON.stringify({
+        version: 1,
+        queues: {},
+        replyQueues: {},
+        seenMsgIds: [],
+        replyRoutes: [],
+        knownPeers: [],
+        supervisionRecords: [
+          {
+            cname: "retry-worker",
+            project: "proj-retry",
+            cwd: "/workspace",
+            instanceId: "inst-retry-1",
+            remote: true,
+            machine: "mediaserver",
+            remoteBackend: "podman",
+            remoteAgentDir: "/home/peer/.pi/remote-peers/retry-worker/agent",
+            usedRexForward: true,
+            container: buildPeerContainerName("proj-retry", "retry-worker"),
+            startedAt: new Date().toISOString(),
+          },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+
+    let startAttempts = 0;
+    let pushAttempts = 0;
+    let closedCount = 0;
+    const hub = await startPiWsServer({
+      port: 0,
+      bind: "127.0.0.1",
+      lockfilePath: null,
+      tokenStorePath,
+      comsQueuePath,
+      registerSignalHandlers: false,
+      machinesOptions: {
+        isEnabled: () => true,
+        loadMachines: () => [machine],
+      },
+      remoteForwardReconnect: {
+        retryDelayMs: 25,
+        maxRetries: 4,
+        startForward: async () => {
+          startAttempts++;
+          if (startAttempts === 1) throw new Error("rex server not ready yet");
+          return {
+            sharedUrl: "http://10.0.0.42:47001",
+            host: "10.0.0.42",
+            port: 47001,
+            wsPeerUrl: "ws://10.0.0.42:47001/ws/peer",
+            probeUrl: "http://10.0.0.42:47001/api/health",
+            containerWsPeerUrl: "ws://host.containers.internal:47001/ws/peer",
+            containerProbeUrl: "http://host.containers.internal:47001/api/health",
+            command: "rex forward share",
+            close: () => {
+              closedCount++;
+            },
+          };
+        },
+        pushEndpointOverride: async () => {
+          pushAttempts++;
+          return pushAttempts >= 2;
+        },
+      },
+    });
+    servers.push(hub);
+
+    await waitFor(() => startAttempts === 2 && pushAttempts === 2, 3_000, 15);
+    await hub.stop();
+    servers.pop();
+    assert.equal(closedCount, 1);
+  });
 });

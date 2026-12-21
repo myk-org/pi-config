@@ -1460,6 +1460,8 @@ export interface StartRexForwardOptions {
   allowedBearerToken?: string;
   /** Optional constant-time verifier (alternative to raw `allowedBearerToken` when recreating forwards on hub restart). */
   verifyBearerToken?: (rawToken: string) => boolean;
+  /** Optional callback fired when a running forward process exits unexpectedly after setup. */
+  onExit?: (code: number | null) => void;
   timeoutMs?: number;
   /** Injectable process spawner for unit tests. */
   spawnForward?: (
@@ -1528,8 +1530,10 @@ export async function startRexForwardShare(
     let stdoutBuf = "";
     let stderrBuf = "";
     let settled = false;
+    let closedByCaller = false;
 
     const cleanup = () => {
+      closedByCaller = true;
       try {
         child.kill("SIGTERM");
       } catch {
@@ -1611,6 +1615,17 @@ export async function startRexForwardShare(
     child.on("close", (code: number | null) => {
       if (!settled) {
         fail(code ?? 1, stderrBuf.trim() || "rex forward share exited before printing a forwarded URL");
+        return;
+      }
+      scopedProxy?.close();
+      idShim.cleanup();
+      if (!closedByCaller) {
+        (deps.logger ?? defaultLog).warn?.("rex_forward_share_exited", { target, code });
+        try {
+          opts.onExit?.(code);
+        } catch {
+          /* ignore */
+        }
       }
     });
   });
