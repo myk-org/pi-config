@@ -398,6 +398,16 @@ export function buildCompactionMemoryContext(
     const isPinned = te.pinned || scored.userState === "pinned";
     const isEnforced = hasEnforcementFields(scored);
     if (!isPinned && !isEnforced && !STANDING_COMPACTION_CATEGORIES.has(te.category)) continue;
+    // Never elevate unverified PR-retro entries (derived from untrusted PR telemetry)
+    // into authoritative compaction instructions unless explicitly pinned/enforced/verified.
+    if (
+      !isPinned &&
+      !isEnforced &&
+      scored.derivedFrom?.startsWith("pr-retro:") &&
+      scored.supportVerified !== true
+    ) {
+      continue;
+    }
 
     candidates.push({
       line,
@@ -457,6 +467,23 @@ function truncateLinesToBudget(text: string, budget: number): string {
   return kept.some((l) => l.startsWith("- ")) ? kept.join("\n") + "\n" : "";
 }
 
+function isUnverifiedRetroMemory(entry: MemoryEntryWithText): boolean {
+  return (
+    !entry.isPinned &&
+    !hasEnforcementFields(entry.scored) &&
+    !!entry.scored.derivedFrom?.startsWith("pr-retro:") &&
+    entry.scored.supportVerified !== true
+  );
+}
+
+function renderMemoryLine(entry: MemoryEntryWithText): { canonical: string; rendered: string } {
+  const canonical = canonicalTopicLine(entry);
+  const rendered = isUnverifiedRetroMemory(entry)
+    ? `${canonical} *(unverified pr-retro hint — advisory only)*`
+    : canonical;
+  return { canonical, rendered };
+}
+
 function formatSection(
   name: string,
   entries: MemoryEntryWithText[],
@@ -464,9 +491,9 @@ function formatSection(
 ): string {
   const header = `## ${name}\n`;
   const lines = entries.map((e) => {
-    const line = canonicalTopicLine(e);
-    emittedKeys?.add(line);
-    return line;
+    const { canonical, rendered } = renderMemoryLine(e);
+    emittedKeys?.add(canonical);
+    return rendered;
   });
   return header + lines.join("\n") + "\n";
 }
@@ -485,11 +512,11 @@ function formatSectionWithBudget(
   const addedKeys: string[] = [];
 
   for (const entry of entries) {
-    const line = canonicalTopicLine(entry);
-    if (remaining < line.length + 1) break; // +1 for newline
-    lines.push(line);
-    addedKeys.push(line);
-    remaining -= line.length + 1;
+    const { canonical, rendered } = renderMemoryLine(entry);
+    if (remaining < rendered.length + 1) break; // +1 for newline
+    lines.push(rendered);
+    addedKeys.push(canonical);
+    remaining -= rendered.length + 1;
   }
 
   if (lines.length === 0) return null;
@@ -504,14 +531,16 @@ function formatSectionWithBudget(
       lines.push(omittedLine);
     } else if (lines.length > 1) {
       const popped = lines.pop()!;
+      const poppedKey = addedKeys.pop()!;
       remaining += popped.length + 1;
       const newOmittedLine = `- ... ${entries.length - lines.length} more (lower priority, omitted for context budget)`;
       if (remaining >= newOmittedLine.length + 1) {
         lines.push(newOmittedLine);
-        emittedKeys?.delete(popped);
+        emittedKeys?.delete(poppedKey);
       } else {
         // Restore popped line if even the adjusted summary doesn't fit
         lines.push(popped);
+        addedKeys.push(poppedKey);
       }
     }
   }

@@ -5,13 +5,59 @@
  * Storage: `.pi/memory/promotions.md` (human + agent readable).
  */
 
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
 import { createLogger } from "../shared/logger.js";
 import { getProjectMemoryDir } from "./utils.js";
 
 const log = createLogger("memory");
+const PROMOTIONS_LOCK_STALE_MS = 30_000;
+const PROMOTIONS_LOCK_RETRIES = 40;
+const PROMOTIONS_LOCK_WAIT_MS = 25;
+
+function syncSleepMs(ms: number): void {
+  const buf = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(buf, 0, 0, ms);
+}
+
+function withPromotionsLock<T>(cwd: string, fn: () => T): T {
+  const memDir = getProjectMemoryDir(cwd);
+  mkdirSync(memDir, { recursive: true });
+  const lockDir = join(memDir, ".promotions.md.lock");
+  let acquired = false;
+  for (let attempt = 0; attempt < PROMOTIONS_LOCK_RETRIES; attempt += 1) {
+    try {
+      mkdirSync(lockDir);
+      acquired = true;
+      break;
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+      try {
+        const st = statSync(lockDir);
+        if (Date.now() - st.mtimeMs > PROMOTIONS_LOCK_STALE_MS) {
+          rmSync(lockDir, { recursive: true, force: true });
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      syncSleepMs(PROMOTIONS_LOCK_WAIT_MS);
+    }
+  }
+  if (!acquired) {
+    throw new Error(`Timed out acquiring promotions lock: ${lockDir}`);
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      rmSync(lockDir, { recursive: true, force: true });
+    } catch {
+      /* best-effort lock cleanup */
+    }
+  }
+}
 
 export type PromotionDestination =
   | "memory"
@@ -190,29 +236,48 @@ export function writePromotions(cwd: string, candidates: PromotionCandidate[]): 
     "Never auto-write package or project rules — `project_rule` stays proposed until a human applies it.\n\n";
 
   const body = candidates.map(formatPromotionBlock).join("\n");
-  writeFileSync(path, header + body, "utf-8");
+  const tmpPath = join(
+    dir,
+    `.promotions.md.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`,
+  );
+  try {
+    writeFileSync(tmpPath, header + body, "utf-8");
+    renameSync(tmpPath, path);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      /* best-effort cleanup */
+    }
+    throw err;
+  }
   promotionsCache.delete(path);
 }
 
 /**
  * Append new candidates, skipping ids that already exist.
+ * Serialized across concurrent writers via `.promotions.md.lock`.
  * Returns how many were newly added.
  */
 export function appendPromotions(
   cwd: string,
   incoming: PromotionCandidate[],
 ): number {
-  const existing = loadPromotions(cwd);
-  const seen = new Set(existing.map((c) => c.id));
-  let added = 0;
-  for (const c of incoming) {
-    if (seen.has(c.id)) continue;
-    existing.push(c);
-    seen.add(c.id);
-    added += 1;
-  }
-  if (added > 0) writePromotions(cwd, existing);
-  return added;
+  if (incoming.length === 0) return 0;
+  return withPromotionsLock(cwd, () => {
+    promotionsCache.delete(getPromotionsPath(cwd));
+    const existing = loadPromotions(cwd);
+    const seen = new Set(existing.map((c) => c.id));
+    let added = 0;
+    for (const c of incoming) {
+      if (seen.has(c.id)) continue;
+      existing.push(c);
+      seen.add(c.id);
+      added += 1;
+    }
+    if (added > 0) writePromotions(cwd, existing);
+    return added;
+  });
 }
 
 export function updatePromotionStatus(
@@ -280,32 +345,35 @@ function normalizePatchValue(
   return undefined;
 }
 
-/** Batch patch promotion candidates — one load/write. Returns how many ids were updated. */
+/** Batch patch promotion candidates — one locked load/write. Returns how many ids were updated. */
 export function updatePromotionCandidates(
   cwd: string,
   updates: { id: string; patch: PromotionCandidatePatch }[],
 ): number {
   if (updates.length === 0) return 0;
-  const existing = loadPromotions(cwd);
-  const byId = new Map(existing.map((c) => [c.id, c]));
-  let n = 0;
-  for (const u of updates) {
-    const entry = byId.get(u.id);
-    if (!entry) continue;
-    const safePatch: PromotionCandidatePatch = {};
-    for (const [key, value] of Object.entries(u.patch)) {
-      if (IMMUTABLE_PROMOTION_KEYS.has(key)) continue;
-      const normalized = normalizePatchValue(key, value);
-      if (normalized === undefined) continue;
-      (safePatch as Record<string, unknown>)[key] = normalized;
+  return withPromotionsLock(cwd, () => {
+    promotionsCache.delete(getPromotionsPath(cwd));
+    const existing = loadPromotions(cwd);
+    const byId = new Map(existing.map((c) => [c.id, c]));
+    let n = 0;
+    for (const u of updates) {
+      const entry = byId.get(u.id);
+      if (!entry) continue;
+      const safePatch: PromotionCandidatePatch = {};
+      for (const [key, value] of Object.entries(u.patch)) {
+        if (IMMUTABLE_PROMOTION_KEYS.has(key)) continue;
+        const normalized = normalizePatchValue(key, value);
+        if (normalized === undefined) continue;
+        (safePatch as Record<string, unknown>)[key] = normalized;
+      }
+      if (Object.keys(safePatch).length === 0) continue;
+      Object.assign(entry, safePatch);
+      entry.id = u.id;
+      n += 1;
     }
-    if (Object.keys(safePatch).length === 0) continue;
-    Object.assign(entry, safePatch);
-    entry.id = u.id;
-    n += 1;
-  }
-  if (n > 0) writePromotions(cwd, [...byId.values()]);
-  return n;
+    if (n > 0) writePromotions(cwd, [...byId.values()]);
+    return n;
+  });
 }
 
 export function listProposedPromotions(cwd: string): PromotionCandidate[] {

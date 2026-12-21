@@ -194,6 +194,7 @@ export function isAlreadyRetroed(state, key, dataDir = null, prNumber = null) {
     const entry = state.retroed[key];
     const status = typeof entry?.status === "string" ? entry.status : "completed";
     if (status === "completed" || status.startsWith("skipped_")) return true;
+    if (status === "distill_failed") return false;
   }
   if (dataDir && prNumber !== null && hasRetroReport(dataDir, prNumber)) {
     return true;
