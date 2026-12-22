@@ -62,6 +62,42 @@ function toRelativePosixImport(fromDir, targetFile) {
   return rel;
 }
 
+function stripSpecifierQuery(specifier) {
+  const qIdx = specifier.indexOf("?");
+  const hIdx = specifier.indexOf("#");
+  let cut = -1;
+  if (qIdx >= 0 && hIdx >= 0) cut = Math.min(qIdx, hIdx);
+  else if (qIdx >= 0) cut = qIdx;
+  else if (hIdx >= 0) cut = hIdx;
+  return cut >= 0 ? specifier.slice(0, cut) : specifier;
+}
+
+function appendBuildVersionQuery(specifier, buildId) {
+  const hashIdx = specifier.indexOf("#");
+  const base = hashIdx >= 0 ? specifier.slice(0, hashIdx) : specifier;
+  const hash = hashIdx >= 0 ? specifier.slice(hashIdx) : "";
+  const sep = base.includes("?") ? "&" : "?";
+  return `${base}${sep}v=${buildId}${hash}`;
+}
+
+function listFilesRecursive(rootDir) {
+  const results = [];
+  function walk(dirAbs) {
+    const entries = fs.readdirSync(dirAbs, { withFileTypes: true });
+    entries.sort((a, b) => compareCodeUnits(a.name, b.name));
+    for (const entry of entries) {
+      const fullPath = path.join(dirAbs, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+      } else if (entry.isFile()) {
+        results.push(fullPath);
+      }
+    }
+  }
+  walk(rootDir);
+  return results;
+}
+
 function isStaticStringNode(node) {
   return ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node);
 }
@@ -320,6 +356,57 @@ function rewriteEmittedJsFile(emittedAbs, opts) {
   fs.writeFileSync(emittedAbs, rewritten, "utf8");
 }
 
+function computeBuildId(stagingDir) {
+  const hash = crypto.createHash("sha256");
+  const files = listFilesRecursive(stagingDir)
+    .filter((abs) => abs.endsWith(".js") || abs.endsWith(".mjs") || abs.endsWith(".cjs"))
+    .map((abs) => ({ abs, rel: toPosix(path.relative(stagingDir, abs)) }))
+    .sort((a, b) => compareCodeUnits(a.rel, b.rel));
+
+  for (const { abs, rel } of files) {
+    hash.update(rel, "utf8");
+    hash.update("\0");
+    hash.update(fs.readFileSync(abs));
+    hash.update("\0");
+  }
+  return hash.digest("hex").slice(0, 12);
+}
+
+function appendBuildIdToStagedFile(fileAbs, stagingDir, buildId) {
+  const sourceText = fs.readFileSync(fileAbs, "utf8");
+  const sf = ts.createSourceFile(fileAbs, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const specs = extractModuleSpecifiers(sf, { includeTypeOnly: true });
+  const fileDir = path.dirname(fileAbs);
+  const edits = [];
+
+  for (const { node, specifier } of specs) {
+    if (!isRelativeSpecifier(specifier)) continue;
+
+    const cleanSpecifier = stripSpecifierQuery(specifier);
+    const resolved = path.resolve(fileDir, cleanSpecifier);
+    if (!isWithinDir(stagingDir, resolved)) continue;
+    if (!resolved.endsWith(".js") && !resolved.endsWith(".mjs")) continue;
+
+    const nextSpecifier = appendBuildVersionQuery(specifier, buildId);
+    if (nextSpecifier !== specifier) {
+      edits.push({
+        start: node.getStart(sf),
+        end: node.getEnd(),
+        replacement: JSON.stringify(nextSpecifier),
+      });
+    }
+  }
+
+  if (edits.length === 0) return;
+
+  edits.sort((a, b) => b.start - a.start);
+  let rewritten = sourceText;
+  for (const edit of edits) {
+    rewritten = rewritten.slice(0, edit.start) + edit.replacement + rewritten.slice(edit.end);
+  }
+  fs.writeFileSync(fileAbs, rewritten, "utf8");
+}
+
 function validateEmittedJsFiles(emittedFiles, stagingDir) {
   const errors = [];
 
@@ -332,12 +419,13 @@ function validateEmittedJsFiles(emittedFiles, stagingDir) {
     for (const { specifier, line } of specs) {
       if (!isRelativeSpecifier(specifier)) continue;
 
-      if (specifier.endsWith(".ts")) {
+      const cleanSpecifier = stripSpecifierQuery(specifier);
+      if (cleanSpecifier.endsWith(".ts")) {
         errors.push(`${relFile}:${line} — relative specifier still ends with ".ts": ${specifier}`);
         continue;
       }
 
-      const resolved = path.resolve(path.dirname(emittedAbs), specifier);
+      const resolved = path.resolve(path.dirname(emittedAbs), cleanSpecifier);
       let existsAsFile = false;
       try {
         existsAsFile = fs.statSync(resolved).isFile();
@@ -357,23 +445,132 @@ function validateEmittedJsFiles(emittedFiles, stagingDir) {
   }
 }
 
-function buildIndexModuleSource(extensions) {
-  const imports = extensions.map((name, idx) => `import ext${idx} from ${JSON.stringify(`./${name}/index.js`)};`);
-  const factoryNames = extensions.map((_, idx) => `  ext${idx},`);
+function buildIndexModuleSource(extensions, { hasInstallLogger = true, hasPiVersion = false } = {}) {
+  const extensionLines = extensions.map((name) => `  ${JSON.stringify(name)},`);
+  const piVersionImport = hasPiVersion
+    ? ['import { VERSION as PI_CODING_AGENT_VERSION } from "@earendil-works/pi-coding-agent";']
+    : [];
+  const loggerPrelude = hasInstallLogger
+    ? [
+        'import { createLogger } from "./shared/install-logger.mjs";',
+        "",
+        'const log = createLogger("extensions-barrel");',
+      ]
+    : ["", "const log = { error() {} };"];
+  const piVersionBridge = hasPiVersion
+    ? [
+        "  try {",
+        "    const piVerMod = await import(`./shared/pi-version.js${q}`);",
+        '    if (typeof piVerMod?.setLoaderPiVersion === "function" && PI_CODING_AGENT_VERSION) {',
+        "      piVerMod.setLoaderPiVersion(PI_CODING_AGENT_VERSION);",
+        "    }",
+        "  } catch {",
+        "    // Optional fallback: PI_PACKAGE_DIR / argv[1] / ambient require still apply.",
+        "  }",
+        "",
+      ]
+    : [];
+
   return [
-    ...imports,
+    'import { readFileSync } from "node:fs";',
+    ...piVersionImport,
+    ...loggerPrelude,
     "",
-    "const FACTORIES = [",
-    ...factoryNames,
+    "export const EXTENSIONS = [",
+    ...extensionLines,
     "];",
     "",
+    "function readBuildQuery() {",
+    "  try {",
+    '    const raw = readFileSync(new URL("./build-id.json", import.meta.url), "utf8");',
+    "    const parsed = JSON.parse(raw);",
+    '    if (typeof parsed?.buildId === "string" && parsed.buildId.length > 0) {',
+    "      return `?v=${encodeURIComponent(parsed.buildId)}`;",
+    "    }",
+    "  } catch {",
+    "    // Missing or unreadable build-id.json falls back to unversioned specifiers.",
+    "  }",
+    '  return "";',
+    "}",
+    "",
     "export default async function registerAllExtensions(pi) {",
-    "  for (const factory of FACTORIES) {",
-    "    await factory(pi);",
+    "  const q = readBuildQuery();",
+    ...piVersionBridge,
+    "  const failures = [];",
+    "  for (const name of EXTENSIONS) {",
+    "    try {",
+    "      const mod = await import(`./${name}/index.js${q}`);",
+    "      const factory = mod?.default;",
+    '      if (typeof factory === "function") {',
+    "        await factory(pi);",
+    "      }",
+    "    } catch (err) {",
+    "      failures.push({ name, err });",
+    '      log.error("extension_load_failed", {',
+    "        extension: name,",
+    "        error: err instanceof Error ? err.message : String(err),",
+    "      });",
+    "    }",
+    "  }",
+    "",
+    "  if (failures.length === EXTENSIONS.length && failures.length > 0) {",
+    "    throw failures[0].err;",
     "  }",
     "}",
     "",
   ].join("\n");
+}
+
+function atomicPublishFile(stagedAbs, destAbs, token) {
+  const destDir = path.dirname(destAbs);
+  fs.mkdirSync(destDir, { recursive: true });
+  const tmpDest = path.join(destDir, `.${path.basename(destAbs)}.tmp-${token}`);
+  try {
+    fs.copyFileSync(stagedAbs, tmpDest);
+    fs.renameSync(tmpDest, destAbs);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpDest)) fs.unlinkSync(tmpDest);
+    } catch {
+      // Best-effort temp cleanup.
+    }
+    throw err;
+  }
+}
+
+function pruneStaleFiles(outDir, publishedRelSet) {
+  function walk(dirAbs) {
+    let entries;
+    try {
+      entries = fs.readdirSync(dirAbs, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith(".")) continue;
+      const fullPath = path.join(dirAbs, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+        try {
+          if (fs.readdirSync(fullPath).length === 0) {
+            fs.rmdirSync(fullPath);
+          }
+        } catch {
+          // Best-effort empty dir cleanup.
+        }
+      } else {
+        const rel = toPosix(path.relative(outDir, fullPath));
+        if (!publishedRelSet.has(rel)) {
+          try {
+            fs.unlinkSync(fullPath);
+          } catch {
+            // Best-effort stale file cleanup.
+          }
+        }
+      }
+    }
+  }
+  walk(outDir);
 }
 
 export async function buildExtensions({ repoRoot = DEFAULT_REPO_ROOT, outDir } = {}) {
@@ -398,11 +595,7 @@ export async function buildExtensions({ repoRoot = DEFAULT_REPO_ROOT, outDir } =
 
   const token = `${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
   const stagingDir = path.join(outParent, `.${outBase}.staging-${token}`);
-  const backupDir = path.join(outParent, `.${outBase}.backup-${token}`);
   const stagingScriptsDir = path.join(stagingDir, "_scripts");
-
-  let movedExistingToBackup = false;
-  let swappedIntoPlace = false;
 
   try {
     fs.mkdirSync(stagingDir, { recursive: true });
@@ -451,6 +644,7 @@ export async function buildExtensions({ repoRoot = DEFAULT_REPO_ROOT, outDir } =
       emittedEntries.push({ emittedAbs: path.join(stagingScriptsDir, relJs), origAbs, isScript: true });
     }
 
+    // Pass 1: rewrite .ts and transitive scripts/ specifiers into staged .js/_scripts/ paths.
     for (const entry of emittedEntries) {
       rewriteEmittedJsFile(entry.emittedAbs, {
         isScript: entry.isScript,
@@ -463,36 +657,51 @@ export async function buildExtensions({ repoRoot = DEFAULT_REPO_ROOT, outDir } =
       });
     }
 
-    validateEmittedJsFiles(
-      emittedEntries.map((entry) => entry.emittedAbs),
-      stagingDir,
+    // Deterministic content hash over all staged .js/.mjs/.cjs files before ?v=<buildId> tagging.
+    const buildId = computeBuildId(stagingDir);
+
+    // Pass 2: append ?v=<buildId> to relative .js/.mjs imports inside stagingDir for /reload cache-busting.
+    const stagedModuleFiles = listFilesRecursive(stagingDir).filter(
+      (abs) => abs.endsWith(".js") || abs.endsWith(".mjs"),
+    );
+    for (const fileAbs of stagedModuleFiles) {
+      appendBuildIdToStagedFile(fileAbs, stagingDir, buildId);
+    }
+
+    validateEmittedJsFiles(stagedModuleFiles, stagingDir);
+
+    const hasInstallLogger = fs.existsSync(path.join(stagingDir, "shared", "install-logger.mjs"));
+    const hasPiVersion = fs.existsSync(path.join(stagingDir, "shared", "pi-version.js"));
+    fs.writeFileSync(path.join(stagingDir, "package.json"), '{\n  "type": "module"\n}\n', "utf8");
+    fs.writeFileSync(
+      path.join(stagingDir, "index.mjs"),
+      buildIndexModuleSource(extensions, { hasInstallLogger, hasPiVersion }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(stagingDir, "build-id.json"),
+      `${JSON.stringify({ buildId }, null, 2)}\n`,
+      "utf8",
     );
 
-    fs.writeFileSync(path.join(stagingDir, "package.json"), '{\n  "type": "module"\n}\n', "utf8");
-    fs.writeFileSync(path.join(stagingDir, "index.mjs"), buildIndexModuleSource(extensions), "utf8");
+    // Zero-gap atomic in-place publish: non-entrypoints -> index.mjs -> build-id.json (commit point) -> prune stale.
+    const stagedRels = listFilesRecursive(stagingDir)
+      .map((abs) => toPosix(path.relative(stagingDir, abs)))
+      .sort(compareCodeUnits);
+    const publishedRelSet = new Set(stagedRels);
+    const nonEntrypointRels = stagedRels.filter((rel) => rel !== "index.mjs" && rel !== "build-id.json");
 
-    // Atomically swap stagingDir into resolvedOutDir with rollback on failure.
-    try {
-      if (fs.existsSync(resolvedOutDir)) {
-        fs.renameSync(resolvedOutDir, backupDir);
-        movedExistingToBackup = true;
-      }
-      fs.renameSync(stagingDir, resolvedOutDir);
-      swappedIntoPlace = true;
-    } catch (swapErr) {
-      if (movedExistingToBackup && !swappedIntoPlace && fs.existsSync(backupDir) && !fs.existsSync(resolvedOutDir)) {
-        try {
-          fs.renameSync(backupDir, resolvedOutDir);
-        } catch (rollbackErr) {
-          log.error("swap_rollback_failed", {
-            outDir: resolvedOutDir,
-            backupDir,
-            error: rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr),
-          });
-        }
-      }
-      throw swapErr;
+    fs.mkdirSync(resolvedOutDir, { recursive: true });
+    for (const rel of nonEntrypointRels) {
+      atomicPublishFile(path.join(stagingDir, rel), path.join(resolvedOutDir, rel), token);
     }
+    atomicPublishFile(path.join(stagingDir, "index.mjs"), path.join(resolvedOutDir, "index.mjs"), token);
+    atomicPublishFile(
+      path.join(stagingDir, "build-id.json"),
+      path.join(resolvedOutDir, "build-id.json"),
+      token,
+    );
+    pruneStaleFiles(resolvedOutDir, publishedRelSet);
 
     const durationMs = Date.now() - startedAt;
     const compiledCount = extensionTsFiles.length + scriptTsFiles.length;
@@ -501,6 +710,7 @@ export async function buildExtensions({ repoRoot = DEFAULT_REPO_ROOT, outDir } =
 
     log.info("build_extensions_complete", {
       outDir: resolvedOutDir,
+      buildId,
       extensions: extensions.length,
       compiledCount,
       scriptCount,
@@ -510,6 +720,7 @@ export async function buildExtensions({ repoRoot = DEFAULT_REPO_ROOT, outDir } =
 
     return {
       outDir: resolvedOutDir,
+      buildId,
       extensions,
       compiledCount,
       scriptCount,
@@ -523,16 +734,6 @@ export async function buildExtensions({ repoRoot = DEFAULT_REPO_ROOT, outDir } =
       }
     } catch {
       // Best-effort staging cleanup.
-    }
-    // Only discard backupDir once the target output directory is safely in place.
-    if (swappedIntoPlace || fs.existsSync(resolvedOutDir)) {
-      try {
-        if (fs.existsSync(backupDir)) {
-          fs.rmSync(backupDir, { recursive: true, force: true });
-        }
-      } catch {
-        // Best-effort backup cleanup.
-      }
     }
   }
 }

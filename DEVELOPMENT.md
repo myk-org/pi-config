@@ -30,6 +30,13 @@ This compiles `extensions/**/*.ts` -> `extensions-dist/**/*.js` plus a single
 `extensions-dist/index.mjs` barrel (gitignored). `development/deploy-extensions.sh` and
 `development/deploy-all.sh` run this build automatically.
 
+> **Note:** `development/deploy-extensions.sh` deploys `extensions-dist/` atomically in place and
+> syncs `package.json`'s `pi` manifest (including cache-busted `build-id.json` so `/reload` picks up
+> newly deployed code). If you later switch back to an older pre-#2042 branch whose
+> `deploy-extensions.sh` predates `extensions-dist/`, run `pi update npm:pi-orchestrator-config`
+> (or remove `$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/extensions-dist` and restore
+> `pi.extensions` to `["./extensions"]`) so Pi reloads raw `.ts` sources.
+
 ## Local Deployment (`development/deploy-*.sh`)
 
 Local contributor scripts under `development/` copy repository edits into the npm-installed

@@ -34,6 +34,7 @@ export interface PiVersionDetectionOptions {
 
 let cachedVersion: string | null | undefined = undefined;
 let testVersionResolver: (() => string | null) | null = null;
+let loaderModuleVersion: string | null = null;
 
 function normalizeSemverCandidate(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -77,21 +78,30 @@ function readPiVersionFromEntrypoint(argv1: string): string | null {
 /**
  * Read `VERSION` from the `@earendil-works/pi-coding-agent` module injected by
  * Pi's extension loader (`jiti` `_aliases` in Node mode, `VIRTUAL_MODULES` in
- * compiled binaries).
+ * compiled binaries, or via `setLoaderPiVersion()` from an async ESM bridge).
  *
  * Intentionally does NOT use Node's `createRequire(import.meta.url)` or
  * extension-relative disk probes, which would read `pi-config`'s own local
  * `node_modules` copy instead of the running Pi host process. Under native ESM
- * (outside Pi's loader), ambient `require` is undefined and this returns `null`.
+ * without an ambient `require`, falls back to `loaderModuleVersion`.
  */
 function readPiLoaderModuleVersion(): string | null {
-  if (typeof require !== "function") return null;
-  try {
-    const mod = require(PI_PACKAGE_NAME) as { VERSION?: unknown } | undefined;
-    return normalizeSemverCandidate(mod?.VERSION);
-  } catch {
-    return null;
+  if (typeof require === "function") {
+    try {
+      const mod = require(PI_PACKAGE_NAME) as { VERSION?: unknown } | undefined;
+      const version = normalizeSemverCandidate(mod?.VERSION);
+      if (version) return version;
+    } catch {
+      // Fall through to ESM-bridged loaderModuleVersion.
+    }
   }
+  return loaderModuleVersion;
+}
+
+/** Register Pi's `VERSION` from an async ESM loader bridge (for native ESM entrypoints). */
+export function setLoaderPiVersion(version: unknown): void {
+  loaderModuleVersion = normalizeSemverCandidate(version);
+  cachedVersion = undefined;
 }
 
 /**
@@ -164,6 +174,7 @@ export function getPiVersion(options?: PiVersionDetectionOptions): string | null
 export function resetPiVersionCache(): void {
   cachedVersion = undefined;
   testVersionResolver = null;
+  loaderModuleVersion = null;
 }
 
 /** Override runtime Pi version resolution in unit tests; pass `null` to restore. */
