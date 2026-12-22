@@ -553,11 +553,12 @@ describe("openCronStatusOverlay scope filter, persist toggle, add and edit (#139
     };
     const { ctx, stats } = makeCtx([
       "e",
-      ...replaceField("Updated prompt"), // 0: task
-      "j", ...replaceField("15m"),       // 1: schedule
+      ...replaceField("Updated prompt"),    // 0: task
+      "j", ...replaceField("15m"),          // 1: schedule
       "j", ...replaceField("Updated desc"), // 2: description
-      "j", ...replaceField(""),          // 3: model (clear)
-      "\x13",                            // Ctrl+S Explicit Save
+      "j",                                  // 3: scope (skip)
+      "j", ...replaceField(""),             // 4: model (clear)
+      "\x13",                               // Ctrl+S Explicit Save
     ]);
     await openCronStatusOverlay(ctx, {
       listTasks: () => [existing],
@@ -580,6 +581,192 @@ describe("openCronStatusOverlay scope filter, persist toggle, add and edit (#139
         },
       ],
     ]);
+  });
+
+  it("appends typed text to the end of a prefilled Edit field", async () => {
+    const edited: Array<[string, any]> = [];
+    const existing = {
+      ...row({ id: "1", description: "Old desc", task: "Old prompt", intervalMs: 60_000 }),
+      isLocal: true,
+    };
+    const { ctx, stats } = makeCtx([
+      "e",
+      "j", "j",             // 0: task -> 1: schedule -> 2: description
+      ...editField(" v2"),  // append without clearing — verifies Input.setValue cursor at end
+      "\x13",
+    ]);
+    await openCronStatusOverlay(ctx, {
+      listTasks: () => [existing],
+      removeTask: () => true,
+      togglePaused: () => ({ ok: true, paused: false }),
+      editTask: (id, patch) => {
+        edited.push([id, patch]);
+        return { ok: true, id };
+      },
+    });
+    assert.equal(stats.customCalls, 1);
+    assert.deepEqual(edited, [["session:1", { description: "Old desc v2" }]]);
+  });
+
+  it("keeps Add form open with inline error when addTask fails", async () => {
+    const added: any[] = [];
+    const keys = [
+      "n",
+      ...editField("Check CI"),                     // 0: task
+      "j", ...editField("10m"),                     // 1: schedule
+      "j", ...editField("CI watch"),                // 2: description
+      "j", " ",                                     // 3: scope (session -> project)
+      "j", ...editField("bad/model"),               // 4: model
+      "\x13",                                       // first Ctrl+S -> addTask fails
+      ...replaceField("google/gemini-2.5-flash"),   // fix model while drafts stay intact
+      "\x13",                                       // second Ctrl+S -> succeeds
+    ];
+    const firstSaveIdx = keys.indexOf("\x13");
+    const { ctx, frames, notifications, stats } = makeCtx(keys);
+    await openCronStatusOverlay(ctx, {
+      listTasks: () => [],
+      removeTask: () => true,
+      togglePaused: () => ({ ok: true, paused: false }),
+      addTask: (input) => {
+        added.push(input);
+        if (input.model === "bad/model") {
+          return { ok: false, error: "unknown model" };
+        }
+        return { ok: true, id: "persist:new-1" };
+      },
+    });
+    assert.equal(stats.customCalls, 1);
+    assert.match(frames[firstSaveIdx + 1], /Could not create cron: unknown model/);
+    assert.deepEqual(added, [
+      {
+        scope: "project",
+        task: "Check CI",
+        description: "CI watch",
+        model: "bad/model",
+        interval_seconds: 600,
+      },
+      {
+        scope: "project",
+        task: "Check CI",
+        description: "CI watch",
+        model: "google/gemini-2.5-flash",
+        interval_seconds: 600,
+      },
+    ]);
+    assert.deepEqual(notifications.at(-1), { message: "Created cron persist:new-1.", level: "info" });
+  });
+
+  it("keeps Edit form open with inline error when editTask fails", async () => {
+    const edited: Array<[string, any]> = [];
+    const existing = {
+      ...row({ id: "1", description: "Old desc", task: "Old prompt", intervalMs: 60_000, model: "google/gemini-2.5-flash" }),
+      isLocal: true,
+    };
+    const keys = [
+      "e",
+      "j", "j", "j", "j",                           // 4: model
+      ...replaceField("bad/model"),
+      "\x13",                                       // first Ctrl+S -> editTask fails
+      ...replaceField("anthropic/claude-sonnet-4-5"),
+      "\x13",                                       // second Ctrl+S -> succeeds
+    ];
+    const firstSaveIdx = keys.indexOf("\x13");
+    const { ctx, frames, notifications, stats } = makeCtx(keys);
+    await openCronStatusOverlay(ctx, {
+      listTasks: () => [existing],
+      removeTask: () => true,
+      togglePaused: () => ({ ok: true, paused: false }),
+      editTask: (id, patch) => {
+        edited.push([id, patch]);
+        if (patch.model === "bad/model") {
+          return { ok: false, error: "unknown model" };
+        }
+        return { ok: true, id };
+      },
+    });
+    assert.equal(stats.customCalls, 1);
+    assert.match(frames[firstSaveIdx + 1], /Could not update cron: unknown model/);
+    assert.deepEqual(edited, [
+      ["session:1", { model: "bad/model" }],
+      ["session:1", { model: "anthropic/claude-sonnet-4-5" }],
+    ]);
+    assert.deepEqual(notifications.at(-1), { message: "Updated cron session:1.", level: "info" });
+  });
+
+  it("changes cron scope via the Edit form Scope selector", async () => {
+    const edited: Array<[string, any]> = [];
+    const scopeCalls: Array<[string, string]> = [];
+    const existing = {
+      ...row({ id: "1", description: "Old desc", task: "Old prompt", intervalMs: 60_000 }),
+      isLocal: true,
+    };
+    const { ctx, notifications, stats } = makeCtx([
+      "e",
+      "j", "j", "j", // 3: scope
+      " ",           // session -> project
+      "\x13",
+    ]);
+    await openCronStatusOverlay(ctx, {
+      listTasks: () => [existing],
+      removeTask: () => true,
+      togglePaused: () => ({ ok: true, paused: false }),
+      editTask: (id, patch) => {
+        edited.push([id, patch]);
+        return { ok: true, id };
+      },
+      setScope: (id, scope) => {
+        scopeCalls.push([id, scope]);
+        return { ok: true, scope, id: "persist:1" };
+      },
+    });
+    assert.equal(stats.customCalls, 1);
+    assert.deepEqual(edited, []);
+    assert.deepEqual(scopeCalls, [["session:1", "project"]]);
+    assert.deepEqual(notifications, [{ message: "Updated cron persist:1.", level: "info" }]);
+  });
+
+  it("retains saved field baseline when setScope fails after editTask succeeds", async () => {
+    const edited: Array<[string, any]> = [];
+    const scopeCalls: Array<[string, string]> = [];
+    const existing = {
+      ...row({ id: "1", description: "Old desc", task: "Old prompt", intervalMs: 60_000 }),
+      isLocal: true,
+    };
+    const keys = [
+      "e",
+      "j", "j", ...replaceField("New desc"), // 2: description
+      "j", " ",                              // 3: scope (session -> project)
+      "\x13",                                // first Ctrl+S: editTask succeeds, setScope fails
+      "\x13",                                // second Ctrl+S: retries only setScope with returned id
+    ];
+    const firstSaveIdx = keys.indexOf("\x13");
+    const { ctx, frames, notifications, stats } = makeCtx(keys);
+    let failScopeOnce = true;
+    await openCronStatusOverlay(ctx, {
+      listTasks: () => [existing],
+      removeTask: () => true,
+      togglePaused: () => ({ ok: true, paused: false }),
+      editTask: (id, patch) => {
+        edited.push([id, patch]);
+        return { ok: true, id: "session:1-rev2" };
+      },
+      setScope: (id, scope) => {
+        scopeCalls.push([id, scope]);
+        if (failScopeOnce) {
+          failScopeOnce = false;
+          return { ok: false, scope: "session", id, error: "disk full" };
+        }
+        return { ok: true, scope, id: "persist:1-rev2" };
+      },
+    });
+    assert.equal(stats.customCalls, 1);
+    assert.match(frames[firstSaveIdx + 1], /Could not update cron scope: disk full/);
+    assert.deepEqual(edited, [["session:1", { description: "New desc" }]]);
+    assert.deepEqual(scopeCalls, [
+      ["session:1-rev2", "project"],
+      ["session:1-rev2", "project"],
+    ]);
+    assert.deepEqual(notifications.at(-1), { message: "Updated cron persist:1-rev2.", level: "info" });
   });
 
   it("validates add form fields in-place before creating the cron", async () => {
@@ -708,29 +895,28 @@ describe("openCronStatusOverlay scope filter, persist toggle, add and edit (#139
     }
   });
 
-  it("confirms single cron deletion in-overlay and cancels on n or Esc", async () => {
+  it("cancels single cron deletion on n or Esc without removing", async () => {
     const removed: string[] = [];
-    const removedAfterCancels: number[] = [];
-    const keys = [
+    const { ctx, notifications, stats } = makeCtx([
       "x", "n",    // cancel via n
       "x", "\x1b", // cancel via Esc
-      "x", "y",    // confirm delete
-    ];
-    let customCalls = 0;
-    const notifications: Array<{ message: string; level: string | undefined }> = [];
-    const ctx = fakeCommandCtx({
-      notify: (message: string, level?: "info" | "warning" | "error") => notifications.push({ message, level }),
-      custom: (<T,>(factory: FakeCustomFactory<T>) => {
-        customCalls += 1;
-        return fakeCustom(factory, [...keys, "close"], {
-          onKey: (_k, delivered) => {
-            if (delivered === 2 || delivered === 4) {
-              removedAfterCancels.push(removed.length);
-            }
-          },
-        });
-      }) satisfies ExtensionUIContext["custom"],
+    ]);
+    await openCronStatusOverlay(ctx, {
+      listTasks: () => [row({ id: "1", description: "target" }), row({ id: "2" })],
+      removeTask: (id) => {
+        removed.push(id);
+        return true;
+      },
+      togglePaused: () => ({ ok: true, paused: false }),
     });
+    assert.equal(stats.customCalls, 1);
+    assert.deepEqual(removed, []);
+    assert.deepEqual(notifications, []);
+  });
+
+  it("confirms single cron deletion in-overlay on y", async () => {
+    const removed: string[] = [];
+    const { ctx, notifications, stats } = makeCtx(["x", "y"]);
     await openCronStatusOverlay(ctx, {
       listTasks: () => [row({ id: "1", description: "target" }), row({ id: "2" })].filter((r) => !removed.includes(r.id)),
       removeTask: (id) => {
@@ -739,15 +925,14 @@ describe("openCronStatusOverlay scope filter, persist toggle, add and edit (#139
       },
       togglePaused: () => ({ ok: true, paused: false }),
     });
-    assert.equal(customCalls, 1);
-    assert.deepEqual(removedAfterCancels, [0, 0], "n and Esc cancel without calling removeTask");
+    assert.equal(stats.customCalls, 1);
     assert.deepEqual(removed, ["session:1"]);
     assert.deepEqual(notifications, [{ message: "Removed cron #session:1.", level: "info" }]);
   });
 
-  it("cancels bulk deletion on Esc without calling removeTask and preserves selection", async () => {
+  it("does not call removeTask when bulk cron deletion is cancelled on Esc", async () => {
     const removed: string[] = [];
-    const { ctx, frames, stats } = makeCtx([" ", "j", " ", "x", "\x1b"]);
+    const { ctx, stats } = makeCtx([" ", "j", " ", "x", "\x1b"]);
     await openCronStatusOverlay(ctx, {
       listTasks: () => [row({ id: "1" }), row({ id: "2" }), row({ id: "3" })],
       removeTask: (id) => {
@@ -758,6 +943,57 @@ describe("openCronStatusOverlay scope filter, persist toggle, add and edit (#139
     });
     assert.equal(stats.customCalls, 1);
     assert.deepEqual(removed, []);
+  });
+
+  it("preserves multi-selection when bulk cron deletion is cancelled on Esc", async () => {
+    const { ctx, frames, stats } = makeCtx([" ", "j", " ", "x", "\x1b"]);
+    await openCronStatusOverlay(ctx, {
+      listTasks: () => [row({ id: "1" }), row({ id: "2" }), row({ id: "3" })],
+      removeTask: () => true,
+      togglePaused: () => ({ ok: true, paused: false }),
+    });
+    assert.equal(stats.customCalls, 1);
     assert.match(frames.at(-1) ?? "", /2 selected/, "bulk cancel preserves selection on list");
+  });
+
+  it("cancels cron deletion from detail view on Esc returning to detail", async () => {
+    const removed: string[] = [];
+    const { ctx, frames, stats } = makeCtx(["\r", "x", "\x1b", "\x1b"]);
+    await openCronStatusOverlay(ctx, {
+      listTasks: () => [row({ id: "1", description: "target", task: "Check CI", intervalMs: 60_000 })],
+      removeTask: (id) => {
+        removed.push(id);
+        return true;
+      },
+      togglePaused: () => ({ ok: true, paused: false }),
+    });
+    assert.equal(stats.customCalls, 1);
+    assert.deepEqual(removed, []);
+    assert.match(frames[3], /Esc back/, "first Esc returns from confirm to detail view");
+    assert.match(frames[3], /Check CI/, "detail view body stays visible");
+    assert.match(frames[4], /Esc close/, "second Esc returns from detail view to list");
+  });
+
+  it("confirms cron deletion from detail view on y returning to list", async () => {
+    const removed: string[] = [];
+    const { ctx, frames, notifications, stats } = makeCtx(["\r", "x", "y"]);
+    await openCronStatusOverlay(ctx, {
+      listTasks: () =>
+        [
+          row({ id: "1", description: "target", task: "Check CI", intervalMs: 60_000 }),
+          row({ id: "2", description: "survivor", task: "Keep running", intervalMs: 60_000 }),
+        ].filter((r) => !removed.includes(r.id)),
+      removeTask: (id) => {
+        removed.push(id);
+        return true;
+      },
+      togglePaused: () => ({ ok: true, paused: false }),
+    });
+    assert.equal(stats.customCalls, 1);
+    assert.deepEqual(removed, ["session:1"]);
+    assert.deepEqual(notifications, [{ message: "Removed cron #session:1.", level: "info" }]);
+    assert.match(frames.at(-1) ?? "", /Removed cron #session:1\./);
+    assert.match(frames.at(-1) ?? "", /survivor/);
+    assert.match(frames.at(-1) ?? "", /Esc close/);
   });
 });

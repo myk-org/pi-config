@@ -24,14 +24,20 @@ import {
 import {
   bulkRemove,
   bulkResultMessage,
+  DEFAULT_NOTICE_MS,
   InOverlayConfirmView,
   InOverlayFormView,
   matchesOverlayKey,
-  openListDetailOverlay,
+  OVERLAY_OPTS,
+  OverlayListDashboard,
   OverlayScrollDetail,
+  type OverlayListSpec,
   type OverlayNotify,
+  type OverlaySelection,
+  type OverlayStackComponent,
   type OverlayViewContext,
 } from "./overlay-dashboard.js";
+import { hasInteractiveTui } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 
 const log = createLogger("cron_status_ui");
@@ -205,7 +211,7 @@ function pushAddCronForm(
           const parsedSched = parseCronScheduleInput(String(values.schedule ?? ""));
           if (!parsedSched.ok) {
             childCtx.notify(parsedSched.error, "warning");
-            return;
+            return parsedSched.error;
           }
           const scope: "session" | "project" =
             String(values.scope ?? "session") === "project" ? "project" : "session";
@@ -217,10 +223,10 @@ function pushAddCronForm(
             ...parsedSched.schedule,
           });
           if (!res.ok) {
+            const errorMessage = `Could not create cron: ${res.error}`;
             log.warn("cron_overlay_add_failed", { error: res.error });
-            childCtx.notify(`Could not create cron: ${res.error}`, "warning");
-            childCtx.pop();
-            return;
+            childCtx.notify(errorMessage, "warning");
+            return errorMessage;
           }
           log.info("cron_overlay_added", { id: res.id, scope });
           childCtx.notify(`Created cron ${res.id}.`, "info");
@@ -242,6 +248,14 @@ function pushEditCronForm(
   const editTask = deps.editTask;
   if (!editTask) return;
   const currentSched = formatCronScheduleInput(task);
+  const initialScope: "session" | "project" = isPersistedCronView(task) ? "project" : "session";
+  let activeId = task.id;
+  let baselineTask = task.task;
+  let baselineDesc = task.description;
+  let baselineSched = currentSched;
+  let baselineModel = task.model ?? "";
+  let baselineScope: "session" | "project" = initialScope;
+
   viewCtx.stack.push(
     (childCtx) =>
       new InOverlayFormView(childCtx.theme, {
@@ -278,6 +292,17 @@ function pushEditCronForm(
             placeholder: "Short description",
           },
           {
+            key: "scope",
+            label: "Scope",
+            type: "select",
+            value: initialScope,
+            disabled: !deps.setScope,
+            options: [
+              { value: "session", label: "session", description: "this session only" },
+              { value: "project", label: "project", description: "persist across sessions" },
+            ],
+          },
+          {
             key: "model",
             label: "Model",
             type: "text",
@@ -291,38 +316,162 @@ function pushEditCronForm(
           const parsedSched = parseCronScheduleInput(nextSchedRaw);
           if (!parsedSched.ok) {
             childCtx.notify(parsedSched.error, "warning");
-            return;
+            return parsedSched.error;
           }
           const nextDesc = String(values.description ?? "").trim();
           const nextModel = String(values.model ?? "").trim();
+          const nextScope: "session" | "project" =
+            String(values.scope ?? baselineScope) === "project" ? "project" : "session";
 
           const patch: CronEditInput = {};
-          if (nextDesc !== task.description) patch.description = nextDesc;
-          if (nextTask !== task.task) patch.task = nextTask;
-          if (nextSchedRaw !== currentSched) Object.assign(patch, parsedSched.schedule);
-          if (nextModel !== (task.model ?? "")) patch.model = nextModel;
+          if (nextDesc !== baselineDesc) patch.description = nextDesc;
+          if (nextTask !== baselineTask) patch.task = nextTask;
+          if (nextSchedRaw !== baselineSched) Object.assign(patch, parsedSched.schedule);
+          if (nextModel !== baselineModel) patch.model = nextModel;
+          const scopeChanged = Boolean(deps.setScope) && nextScope !== baselineScope;
 
-          if (Object.keys(patch).length === 0) {
-            log.debug("cron_overlay_edit_unchanged", { id: task.id });
+          if (Object.keys(patch).length === 0 && !scopeChanged) {
+            log.debug("cron_overlay_edit_unchanged", { id: activeId });
             childCtx.pop();
             return;
           }
-          const res = editTask(task.id, patch);
-          if (!res.ok) {
-            log.warn("cron_overlay_edit_failed", { id: task.id, error: res.error });
-            childCtx.notify(`Could not update cron: ${res.error}`, "warning");
-            childCtx.pop();
-            return;
+          if (Object.keys(patch).length > 0) {
+            const res = editTask(activeId, patch);
+            if (!res.ok) {
+              const errorMessage = `Could not update cron: ${res.error}`;
+              log.warn("cron_overlay_edit_failed", { id: activeId, error: res.error });
+              childCtx.notify(errorMessage, "warning");
+              return errorMessage;
+            }
+            activeId = res.id;
+            baselineTask = nextTask;
+            baselineDesc = nextDesc;
+            baselineSched = nextSchedRaw;
+            baselineModel = nextModel;
           }
-          log.info("cron_overlay_edited", { id: res.id });
-          childCtx.notify(`Updated cron ${res.id}.`, "info");
+          if (scopeChanged && deps.setScope) {
+            const scopeRes = deps.setScope(activeId, nextScope);
+            if (!scopeRes.ok) {
+              const errorMessage = scopeRes.error
+                ? `Could not update cron scope: ${scopeRes.error}`
+                : `Could not move #${task.taskId} to ${nextScope === "project" ? "project" : "session"}.`;
+              log.warn("cron_overlay_edit_scope_failed", {
+                id: activeId,
+                targetScope: nextScope,
+                error: scopeRes.error,
+              });
+              childCtx.notify(errorMessage, "warning");
+              return errorMessage;
+            }
+            activeId = scopeRes.id;
+            baselineScope = nextScope;
+          }
+          log.info("cron_overlay_edited", { id: activeId, scope: baselineScope });
+          childCtx.notify(`Updated cron ${activeId}.`, "info");
           childCtx.pop();
         },
         onCancel: () => {
-          log.debug("cron_overlay_edit_cancelled", { id: task.id });
+          log.debug("cron_overlay_edit_cancelled", { id: activeId });
           childCtx.pop();
         },
       }),
+  );
+}
+
+function pushDeleteSingleCronConfirm(
+  deps: CronStatusUiDeps,
+  task: CronStatusTaskView,
+  viewCtx: OverlayViewContext,
+  onRemoved?: () => void,
+): void {
+  viewCtx.stack.push(
+    (childCtx) =>
+      new InOverlayConfirmView(childCtx.theme, {
+        title: `Delete cron #${task.taskId}`,
+        message: [
+          `Remove cron #${task.taskId} (${task.description})?`,
+          `Schedule: ${formatCronSchedule(task)}`,
+        ],
+        destructive: true,
+        confirmLabel: "Delete",
+        cancelLabel: "Cancel",
+        onConfirm: () => {
+          let removed = false;
+          let errorMsg: string | undefined;
+          try {
+            removed = deps.removeTask(task.id);
+          } catch (err) {
+            errorMsg = err instanceof Error ? err.message : String(err);
+          }
+          if (removed) {
+            log.info("cron_overlay_removed", { id: task.id });
+            childCtx.notify(`Removed cron #${task.taskId}.`, "info");
+          } else {
+            log.warn("cron_overlay_remove_failed", { id: task.id, error: errorMsg });
+            childCtx.notify(
+              errorMsg
+                ? `Could not remove cron #${task.taskId}: ${errorMsg}`
+                : `Could not remove cron #${task.taskId}.`,
+              "warning",
+            );
+          }
+          childCtx.pop();
+          if (removed) onRemoved?.();
+        },
+        onCancel: () => {
+          log.debug("cron_overlay_remove_cancelled", { id: task.id });
+          childCtx.pop();
+        },
+      }),
+  );
+}
+
+function createCronDetail(
+  deps: CronStatusUiDeps,
+  task: CronStatusTaskView,
+  detailCtx: OverlayViewContext,
+): OverlayStackComponent {
+  const rowId = task.id;
+  return new OverlayScrollDetail(
+    detailCtx.tui,
+    detailCtx.theme,
+    {
+      footerHints: "↑↓/jk scroll · x remove · Esc back",
+      onX: () => {
+        const current = deps.listTasks().find((x) => x.id === rowId);
+        if (!current) return true;
+        pushDeleteSingleCronConfirm(deps, current, detailCtx, () => detailCtx.pop());
+        return false;
+      },
+      getHeader: (t) => {
+        const current = deps.listTasks().find((x) => x.id === rowId);
+        if (!current) return t.fg("error", "Task removed.");
+        const session = current.sessionLabel
+          ? t.fg("dim", ` · ${current.sessionLabel}`)
+          : "";
+        return (
+          `${t.fg("warning", "■")} ` +
+          t.fg(
+            "accent",
+            t.bold(`#${current.taskId} · ${current.description}`),
+          ) +
+          t.fg("muted", ` · ${formatCronSchedule(current)}`) +
+          session
+        );
+      },
+      getBodyLines: (t) => {
+        const current = deps.listTasks().find((x) => x.id === rowId);
+        if (!current) {
+          return [t.fg("error", "Task removed."), t.fg("dim", "Esc back")];
+        }
+        const lines = cronDetailRows(current).map(
+          ([label, value]) => `${t.fg("muted", label.padEnd(9))}  ${value}`,
+        );
+        lines.push("", t.fg("muted", "Task"), current.task);
+        return lines;
+      },
+    },
+    () => detailCtx.pop(),
   );
 }
 
@@ -337,236 +486,186 @@ export async function openCronStatusOverlay(
   ctx: ExtensionCommandContext,
   deps: CronStatusUiDeps,
 ): Promise<void> {
+  if (!hasInteractiveTui(ctx)) return;
   let scopeFilter: CronScopeFilter = "all";
-  const allowEmpty = Boolean(deps.addTask) || deps.listTasks().length > 0;
+  const initialTasks = deps.listTasks();
+  const allowEmpty = Boolean(deps.addTask) || initialTasks.length > 0;
+  if (!allowEmpty) {
+    ctx.ui.notify(deps.emptyMessage ?? "No scheduled tasks.", "info");
+    return;
+  }
 
-  await openListDetailOverlay(ctx, {
-    emptyMessage: deps.emptyMessage ?? "No scheduled tasks.",
-    allowEmpty,
-    pushDetailInPlace: true,
-    listSpec: {
-      title: deps.title ?? "Cron tasks",
-      countLabel: (tasks) =>
-        `${tasks.length} task${tasks.length === 1 ? "" : "s"}`,
-      borderTitle:
-        deps.borderTitle ??
-        ((tasks) => `scheduled · ${tasks.length} · ${scopeFilter}`),
-      emptyBody: () =>
-        scopeFilter === "all"
-          ? "No scheduled tasks. Press n to add."
-          : `No ${scopeFilter} cron tasks. Press f to switch scope or n to add.`,
-      footerHints: CRON_FOOTER_HINTS,
-      listItems: () => filterCronTasksByScope(deps.listTasks(), scopeFilter),
-      rowParts: (task, theme) => {
-        const now = Date.now();
-        const quietBadge = formatCronQuietBadge(task);
-        const rightParts = [
-          // An active row keeps today's text; only a paused row gains a state label.
-          ...(task.paused ? [theme.fg("warning", cronStateLabel(task))] : []),
-          ...(quietBadge ? [theme.fg("dim", quietBadge)] : []),
-          theme.fg("muted", formatCronSchedule(task)),
-          theme.fg("dim", formatLastRunLabel(task, now)),
-          theme.fg("muted", formatNextRunLabel(task, now)),
-        ];
-        if (task.sessionLabel) {
-          rightParts.unshift(theme.fg("dim", task.sessionLabel));
-        }
-        return {
-          glyph: theme.fg("warning", "■"),
-          title: task.description,
-          idLabel: theme.fg("dim", `#${task.taskId}`),
-          rightParts,
-        };
-      },
-      onKey: (key, task, selected, notify, viewCtx) => {
-        if (matchesOverlayKey(key, "f")) {
-          scopeFilter = nextCronScopeFilter(scopeFilter);
-          log.debug("cron_overlay_scope_filter", { scopeFilter });
-          return "redraw";
-        }
-        if (matchesOverlayKey(key, "n")) {
-          if (!deps.addTask || !viewCtx) return false;
-          if (selected.length > 0) {
-            notify("Add works without a selection — clear the selection (Esc) first.", "warning");
-            return "redraw";
-          }
-          pushAddCronForm(deps, scopeFilter, viewCtx);
-          return;
-        }
-        if (matchesOverlayKey(key, "e")) {
-          if (!deps.editTask || !viewCtx) return false;
-          if (selected.length > 0) {
-            notify("Edit works on one cron — clear the selection (Esc) first.", "warning");
-            return "redraw";
-          }
-          if (!task) return false;
-          pushEditCronForm(deps, task, viewCtx);
-          return;
-        }
-        if (matchesOverlayKey(key, "t")) {
-          if (!deps.setScope) return false;
-          if (selected.length > 0) {
-            setGroupScope(deps, selected, notify);
-            return "redraw";
-          }
-          if (!task) return false;
-          const targetScope = isPersistedCronView(task) ? "session" : "project";
-          const res = deps.setScope(task.id, targetScope);
-          log.info("cron_overlay_toggle_scope", { id: task.id, targetScope, ok: res.ok });
-          if (!res.ok) {
-            notify(
-              res.error || `Could not move #${task.taskId} to ${targetScope === "project" ? "persist" : "session"}.`,
-              "warning",
-            );
-          } else {
-            notify(
-              `Moved #${task.taskId} to ${targetScope === "project" ? "persist" : "session"}.`,
-              "info",
-            );
-          }
-          return "redraw";
-        }
-        if (!matchesOverlayKey(key, "p")) return false;
+  const selection: OverlaySelection<string> = { index: 0 };
+  const forwardNotify: OverlayNotify = (msg, level = "info") => {
+    try {
+      ctx.ui?.notify?.(msg, level);
+    } catch {}
+  };
+
+  const listSpec: OverlayListSpec<string, CronStatusTaskView> = {
+    title: deps.title ?? "Cron tasks",
+    countLabel: (tasks) =>
+      `${tasks.length} task${tasks.length === 1 ? "" : "s"}`,
+    borderTitle:
+      deps.borderTitle ??
+      ((tasks) => `scheduled · ${tasks.length} · ${scopeFilter}`),
+    emptyBody: () =>
+      scopeFilter === "all"
+        ? "No scheduled tasks. Press n to add."
+        : `No ${scopeFilter} cron tasks. Press f to switch scope or n to add.`,
+    footerHints: CRON_FOOTER_HINTS,
+    listItems: () => filterCronTasksByScope(deps.listTasks(), scopeFilter),
+    rowParts: (task, theme) => {
+      const now = Date.now();
+      const quietBadge = formatCronQuietBadge(task);
+      const rightParts = [
+        // An active row keeps today's text; only a paused row gains a state label.
+        ...(task.paused ? [theme.fg("warning", cronStateLabel(task))] : []),
+        ...(quietBadge ? [theme.fg("dim", quietBadge)] : []),
+        theme.fg("muted", formatCronSchedule(task)),
+        theme.fg("dim", formatLastRunLabel(task, now)),
+        theme.fg("muted", formatNextRunLabel(task, now)),
+      ];
+      if (task.sessionLabel) {
+        rightParts.unshift(theme.fg("dim", task.sessionLabel));
+      }
+      return {
+        glyph: theme.fg("warning", "■"),
+        title: task.description,
+        idLabel: theme.fg("dim", `#${task.taskId}`),
+        rightParts,
+      };
+    },
+    onKey: (key, task, selected, notify, viewCtx) => {
+      if (matchesOverlayKey(key, "f")) {
+        scopeFilter = nextCronScopeFilter(scopeFilter);
+        log.debug("cron_overlay_scope_filter", { scopeFilter });
+        return "redraw";
+      }
+      if (matchesOverlayKey(key, "n")) {
+        if (!deps.addTask || !viewCtx) return false;
         if (selected.length > 0) {
-          setGroupPaused(deps, selected, notify);
-          // Stays open: the rows must flip between `⏸ paused` and the active text in place.
+          notify("Add works without a selection — clear the selection (Esc) first.", "warning");
+          return "redraw";
+        }
+        pushAddCronForm(deps, scopeFilter, viewCtx);
+        return;
+      }
+      if (matchesOverlayKey(key, "e")) {
+        if (!deps.editTask || !viewCtx) return false;
+        if (selected.length > 0) {
+          notify("Edit works on one cron — clear the selection (Esc) first.", "warning");
           return "redraw";
         }
         if (!task) return false;
-        const result = deps.togglePaused(task.id);
-        log.debug("cron_overlay_pause_key", { id: task.id, paused: !!task.paused, ok: result.ok });
-        // A failed write must not show a green state: the row would claim a pause the store never
-        // accepted, and a follow-up `p` would then read the wrong starting state.
-        if (!result.ok) notify(`Could not save the pause state of #${task.taskId}.`, "warning");
-        // Stays open: the row must flip between `⏸ paused` and the active text in place.
-        return "redraw";
-      },
-      onX: (task, _notify, viewCtx) => {
-        if (!viewCtx) {
-          deps.removeTask(task.id);
-          return;
+        pushEditCronForm(deps, task, viewCtx);
+        return;
+      }
+      if (matchesOverlayKey(key, "t")) {
+        if (!deps.setScope) return false;
+        if (selected.length > 0) {
+          setGroupScope(deps, selected, notify);
+          return "redraw";
         }
-        viewCtx.stack.push(
-          (childCtx) =>
-            new InOverlayConfirmView(childCtx.theme, {
-              title: `Delete cron #${task.taskId}`,
-              message: [
-                `Remove cron #${task.taskId} (${task.description})?`,
-                `Schedule: ${formatCronSchedule(task)}`,
-              ],
-              destructive: true,
-              confirmLabel: "Delete",
-              cancelLabel: "Cancel",
-              onConfirm: () => {
-                let removed = false;
-                let errorMsg: string | undefined;
-                try {
-                  removed = deps.removeTask(task.id);
-                } catch (err) {
-                  errorMsg = err instanceof Error ? err.message : String(err);
-                }
-                if (removed) {
-                  log.info("cron_overlay_removed", { id: task.id });
-                  childCtx.notify(`Removed cron #${task.taskId}.`, "info");
-                } else {
-                  log.warn("cron_overlay_remove_failed", { id: task.id, error: errorMsg });
-                  childCtx.notify(
-                    errorMsg
-                      ? `Could not remove cron #${task.taskId}: ${errorMsg}`
-                      : `Could not remove cron #${task.taskId}.`,
-                    "warning",
-                  );
-                }
-                childCtx.pop();
-              },
-              onCancel: () => {
-                log.debug("cron_overlay_remove_cancelled", { id: task.id });
-                childCtx.pop();
-              },
-            }),
-        );
-      },
-      selectable: true,
-      onXSelected: (rows, notify, viewCtx) => {
-        const runBulkRemove = (targetNotify: OverlayNotify): void => {
-          // Each removal is persisted on its own: a rejected id must be named, never counted, and a
-          // throw on one row (store lock timeout) must not leave the rest of the selection behind.
-          const { failed, errors } = bulkRemove(rows, (row) => deps.removeTask(row.id));
-          const names = failed.map((row) => `#${row.taskId}`);
-          log.info("cron_overlay_bulk_remove", { selected: rows.length, failed: names.length, errors });
-          targetNotify(
-            bulkResultMessage("removed", "cron", rows.length, names),
-            names.length === 0 ? "info" : "warning",
+        if (!task) return false;
+        const targetScope = isPersistedCronView(task) ? "session" : "project";
+        const res = deps.setScope(task.id, targetScope);
+        log.info("cron_overlay_toggle_scope", { id: task.id, targetScope, ok: res.ok });
+        if (!res.ok) {
+          notify(
+            res.error || `Could not move #${task.taskId} to ${targetScope === "project" ? "persist" : "session"}.`,
+            "warning",
           );
-        };
-        if (!viewCtx) {
-          runBulkRemove(notify);
-          return;
+        } else {
+          notify(
+            `Moved #${task.taskId} to ${targetScope === "project" ? "persist" : "session"}.`,
+            "info",
+          );
         }
-        const preview = rows.slice(0, 6).map((r) => `  • #${r.taskId} — ${r.description}`);
-        if (rows.length > 6) {
-          preview.push(`  … and ${rows.length - 6} more`);
-        }
-        const countLabel = `${rows.length} cron${rows.length === 1 ? "" : "s"}`;
-        viewCtx.stack.push(
-          (childCtx) =>
-            new InOverlayConfirmView(childCtx.theme, {
-              title: `Delete ${countLabel}`,
-              message: [`Remove ${countLabel}?`, "", ...preview],
-              destructive: true,
-              confirmLabel: "Delete",
-              cancelLabel: "Cancel",
-              onConfirm: () => {
-                runBulkRemove(childCtx.notify);
-                childCtx.clearSelection();
-                childCtx.pop();
-              },
-              onCancel: () => {
-                log.debug("cron_overlay_bulk_remove_cancelled", { selected: rows.length });
-                childCtx.pop();
-              },
-            }),
-        );
-      },
+        return "redraw";
+      }
+      if (!matchesOverlayKey(key, "p")) return false;
+      if (selected.length > 0) {
+        setGroupPaused(deps, selected, notify);
+        // Stays open: the rows must flip between `⏸ paused` and the active text in place.
+        return "redraw";
+      }
+      if (!task) return false;
+      const result = deps.togglePaused(task.id);
+      log.debug("cron_overlay_pause_key", { id: task.id, paused: !!task.paused, ok: result.ok });
+      // A failed write must not show a green state: the row would claim a pause the store never
+      // accepted, and a follow-up `p` would then read the wrong starting state.
+      if (!result.ok) notify(`Could not save the pause state of #${task.taskId}.`, "warning");
+      // Stays open: the row must flip between `⏸ paused` and the active text in place.
+      return "redraw";
     },
-    createDetail: (task, tui, theme, done) => {
-      const rowId = task.id;
-      return new OverlayScrollDetail(
-        tui,
-        theme,
-        {
-          footerHints: "↑↓/jk scroll · x remove · Esc back",
-          onX: () => deps.removeTask(rowId),
-          getHeader: (t) => {
-            const current = deps.listTasks().find((x) => x.id === rowId);
-            if (!current) return t.fg("error", "Task removed.");
-            const session = current.sessionLabel
-              ? t.fg("dim", ` · ${current.sessionLabel}`)
-              : "";
-            return (
-              `${t.fg("warning", "■")} ` +
-              t.fg(
-                "accent",
-                t.bold(`#${current.taskId} · ${current.description}`),
-              ) +
-              t.fg("muted", ` · ${formatCronSchedule(current)}`) +
-              session
-            );
-          },
-          getBodyLines: (t) => {
-            const current = deps.listTasks().find((x) => x.id === rowId);
-            if (!current) {
-              return [t.fg("error", "Task removed."), t.fg("dim", "Esc back")];
-            }
-            const lines = cronDetailRows(current).map(
-              ([label, value]) => `${t.fg("muted", label.padEnd(9))}  ${value}`,
-            );
-            lines.push("", t.fg("muted", "Task"), current.task);
-            return lines;
-          },
-        },
-        done,
+    onX: (task, _notify, viewCtx) => {
+      if (!viewCtx) {
+        deps.removeTask(task.id);
+        return;
+      }
+      pushDeleteSingleCronConfirm(deps, task, viewCtx);
+    },
+    selectable: true,
+    onXSelected: (rows, notify, viewCtx) => {
+      const runBulkRemove = (targetNotify: OverlayNotify): void => {
+        // Each removal is persisted on its own: a rejected id must be named, never counted, and a
+        // throw on one row (store lock timeout) must not leave the rest of the selection behind.
+        const { failed, errors } = bulkRemove(rows, (row) => deps.removeTask(row.id));
+        const names = failed.map((row) => `#${row.taskId}`);
+        log.info("cron_overlay_bulk_remove", { selected: rows.length, failed: names.length, errors });
+        targetNotify(
+          bulkResultMessage("removed", "cron", rows.length, names),
+          names.length === 0 ? "info" : "warning",
+        );
+      };
+      if (!viewCtx) {
+        runBulkRemove(notify);
+        return;
+      }
+      const preview = rows.slice(0, 6).map((r) => `  • #${r.taskId} — ${r.description}`);
+      if (rows.length > 6) {
+        preview.push(`  … and ${rows.length - 6} more`);
+      }
+      const countLabel = `${rows.length} cron${rows.length === 1 ? "" : "s"}`;
+      viewCtx.stack.push(
+        (childCtx) =>
+          new InOverlayConfirmView(childCtx.theme, {
+            title: `Delete ${countLabel}`,
+            message: [`Remove ${countLabel}?`, "", ...preview],
+            destructive: true,
+            confirmLabel: "Delete",
+            cancelLabel: "Cancel",
+            onConfirm: () => {
+              runBulkRemove(childCtx.notify);
+              childCtx.clearSelection();
+              childCtx.pop();
+            },
+            onCancel: () => {
+              log.debug("cron_overlay_bulk_remove_cancelled", { selected: rows.length });
+              childCtx.pop();
+            },
+          }),
       );
     },
-  });
+  };
+
+  log.debug("cron_overlay_open", { count: initialTasks.length, allowEmpty });
+  await ctx.ui.custom<string | null>(
+    (tui, theme, keybindings, done) =>
+      new OverlayListDashboard(
+        tui,
+        theme,
+        keybindings,
+        listSpec,
+        selection,
+        done,
+        [],
+        allowEmpty,
+        forwardNotify,
+        DEFAULT_NOTICE_MS,
+        (task, detailCtx) => createCronDetail(deps, task, detailCtx),
+      ),
+    OVERLAY_OPTS,
+  );
 }

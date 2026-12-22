@@ -314,7 +314,7 @@ describe("d in /tasks closes the focused task (#1090)", () => {
 		assert.match(screens.at(-1) ?? "", /run the Discord test/);
 	});
 
-	it("creates a user-assigned task via the in-overlay Add form, and Esc cancels without creating", async () => {
+	it("creates a user-assigned task via the in-overlay Add form", async () => {
 		// mine: true defaults Assignee to "user".
 		const { ctx, openedCount } = makeTasksCtx([["n", "\r", "new owner step", "\r", "\x13", "close"]]);
 		const store = new TaskStore();
@@ -332,7 +332,9 @@ describe("d in /tasks closes the focused task (#1090)", () => {
 		await openTasksOverlay(toggleCtx, tasksOverlayDeps(toggleStore));
 		assert.equal(toggleOpened(), 1);
 		assert.equal(toggleStore.list().find((t) => t.subject === "toggled owner step")?.assignee, "user");
+	});
 
+	it("discards Add form on Esc without creating a task", async () => {
 		// Esc in nav mode discards the form without creating a task.
 		const { ctx: cancelCtx, openedCount: cancelOpened } = makeTasksCtx([["n", "\r", "new step", "\r", "\x1b", "close"]]);
 		const cancelStore = new TaskStore();

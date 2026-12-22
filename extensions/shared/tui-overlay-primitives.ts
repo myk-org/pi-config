@@ -619,8 +619,14 @@ export interface InOverlayFormOptions {
   validateForm?: (
     values: Readonly<Record<string, FormFieldValue>>,
   ) => string | null | undefined;
-  /** Called once all fields pass validation on Explicit Save (`Ctrl+S`, `s`, or Save row). */
-  onSave: (values: Record<string, FormFieldValue>) => void;
+  /**
+   * Called once all fields pass validation on Explicit Save (`Ctrl+S`, `s`, or Save row).
+   * Returning a non-empty error string keeps the form open and displays it as the inline
+   * form error banner without discarding user drafts.
+   */
+  onSave:
+    | ((values: Record<string, FormFieldValue>) => string | null | undefined | void)
+    | ((values: Record<string, FormFieldValue>) => void);
   /** Called on `Esc` (outside field edit), `Ctrl+C`, or Cancel row. */
   onCancel: () => void;
   /** Optional override for navigation-mode footer hints. */
@@ -873,7 +879,10 @@ export class InOverlayFormView implements Component {
       title: this.options.title,
       dirty: this.isDirty(),
     });
-    this.options.onSave({ ...this.values });
+    const saveError = this.options.onSave({ ...this.values });
+    if (typeof saveError === "string" && saveError.length > 0) {
+      this.formError = saveError;
+    }
   }
 
   handleInput(data: string): void {

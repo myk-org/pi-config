@@ -691,14 +691,23 @@ describe("openTasksOverlay first task (#1089)", () => {
 });
 
 describe("openTasksOverlay Add form (InOverlayFormView)", () => {
-	it("blocks Ctrl+S on blank Subject with ⚠ Required, then creates task after fixing Subject", async () => {
-		const { ctx, openedCount, frameLog, lastFrames, notifications } = makeTasksCtx([
+	it("blocks Ctrl+S on blank Subject with ⚠ Required", async () => {
+		const { ctx, openedCount, frameLog } = makeTasksCtx([["n", "\x13", "\x1b", "close"]]);
+		const memory = inMemoryStore([task({ id: "1", subject: "existing" })]);
+		await openTasksOverlay(ctx, tasksOverlayDeps(memory.store));
+		assert.equal(openedCount(), 1);
+		assert.ok(frameLog.some((f) => /⚠ Required/.test(f)), "blank Subject blocks Ctrl+S with ⚠ Required");
+		assert.deepEqual(memory.created, []);
+		assert.equal(memory.tasks.length, 1);
+	});
+
+	it("creates task after fixing a blank Subject validation error", async () => {
+		const { ctx, openedCount, lastFrames, notifications } = makeTasksCtx([
 			["n", "\x13", "\r", "ship overlay form", "\r", "\x13", "close"],
 		]);
 		const memory = inMemoryStore([task({ id: "1", subject: "existing" })]);
 		await openTasksOverlay(ctx, tasksOverlayDeps(memory.store));
 		assert.equal(openedCount(), 1);
-		assert.ok(frameLog.some((f) => /⚠ Required/.test(f)), "blank Subject blocks Ctrl+S with ⚠ Required");
 		const created = memory.tasks.find((t) => t.subject === "ship overlay form");
 		assert.ok(created, "task created after fixing Subject and pressing Ctrl+S");
 		assert.equal(created.assignee, "llm");
@@ -706,13 +715,12 @@ describe("openTasksOverlay Add form (InOverlayFormView)", () => {
 		assert.match(lastFrames[0], /ship overlay form/);
 
 		// With mine: true, default Assignee is "user".
-		const { ctx: mineCtx, openedCount: mineOpened, frameLog: mineFrames } = makeTasksCtx([
+		const { ctx: mineCtx, openedCount: mineOpened } = makeTasksCtx([
 			["n", "\x13", "\r", "owner follow-up", "\r", "\x13", "close"],
 		]);
 		const mineMemory = inMemoryStore([task({ id: "1", subject: "existing", assignee: "user" })]);
 		await openTasksOverlay(mineCtx, tasksOverlayDeps(mineMemory.store), { mine: true });
 		assert.equal(mineOpened(), 1);
-		assert.ok(mineFrames.some((f) => /⚠ Required/.test(f)));
 		assert.equal(mineMemory.tasks.find((t) => t.subject === "owner follow-up")?.assignee, "user");
 	});
 
