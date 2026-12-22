@@ -69,7 +69,7 @@ function makeTarget(tag = "localhost/pi-peer:8f00d03ffecf"): TargetPeerImage {
   const hash = tag.split(":")[1] ?? "8f00d03ffecf";
   return {
     baseImage: "registry.fedoraproject.org/fedora:45",
-    piVersion: "1.10.0",
+    piVersion: "1.11.0",
     hash,
     tag,
     containerfilePath: "/repo/Containerfile.peer",
@@ -82,14 +82,14 @@ describe("remote Podman content-hashed image resolution (#1930)", () => {
   it("resolves deterministic content-hashed localhost/pi-peer:<hash> tag", async () => {
     const target = await resolveTargetPeerImageAsync({
       baseImage: "registry.fedoraproject.org/fedora:45",
-      piVersion: "1.10.0",
+      piVersion: "1.11.0",
       containerfileContent: "FROM fedora:45\n",
       installPyContent: "print('ok')\n",
       installSourcesContent: "SOURCES = []\n",
     });
     const expectedHash = computePeerImageHash({
       baseImage: "registry.fedoraproject.org/fedora:45",
-      piVersion: "1.10.0",
+      piVersion: "1.11.0",
       containerfileContent: "FROM fedora:45\n",
       installPyContent: "print('ok')\n",
       installSourcesContent: "SOURCES = []\n",
@@ -291,7 +291,7 @@ describe("syncRemotePodmanImageViaRex (#1930)", () => {
     assert.equal(res.method, "remote_build");
     assert.match(buildScript, /podman build --format docker -t 'localhost\/pi-peer:8f00d03ffecf'/);
     assert.match(buildScript, /--build-arg BASE_IMAGE='registry\.fedoraproject\.org\/fedora:45'/);
-    assert.match(buildScript, /--build-arg PI_VERSION='1\.10\.0'/);
+    assert.match(buildScript, /--build-arg PI_VERSION='1\.11\.0'/);
     assert.match(buildScript, /podman image exists 'localhost\/pi-peer:8f00d03ffecf'/);
   });
 

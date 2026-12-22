@@ -186,7 +186,7 @@ describe("Podman TS/MJS parity & plain-Node compatibility (#1568)", () => {
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "pi-1568-async-"));
     const prevPkgDir = process.env.PI_PACKAGE_DIR;
     try {
-      const baseOpts = { homeDir: tmpHome, piVersion: "1.8.0", containerfileContent: "FROM fedora:45\n", installPyContent: "#\n", installSourcesContent: "#\n" };
+      const baseOpts = { homeDir: tmpHome, piVersion: "1.11.0", containerfileContent: "FROM fedora:45\n", installPyContent: "#\n", installSourcesContent: "#\n" };
       assert.deepEqual(await tsHelpers.resolveTargetPeerImageAsync(baseOpts), await mjsHelpers.resolveTargetPeerImageAsync(baseOpts));
 
       const okExec = async (_cmd: string, args: string[]) => ({ stdout: args[0] === "--version" ? "podman version 5.0.0\n" : "" });
@@ -230,14 +230,14 @@ describe("Podman TS/MJS parity & plain-Node compatibility (#1568)", () => {
       // clearCachedHostPiVersion refreshes version
       const pkgDir = path.join(tmpHome, "pkg");
       fs.mkdirSync(pkgDir, { recursive: true });
-      fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "1.8.0" }));
+      fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "1.11.0" }));
       process.env.PI_PACKAGE_DIR = pkgDir;
       tsHelpers.clearCachedHostPiVersion();
-      assert.equal(await tsHelpers.detectHostPiVersionAsync(), "1.8.0");
-      fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "1.8.2" }));
-      assert.equal(await tsHelpers.detectHostPiVersionAsync(), "1.8.0");
+      assert.equal(await tsHelpers.detectHostPiVersionAsync(), "1.11.0");
+      fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "1.11.2" }));
+      assert.equal(await tsHelpers.detectHostPiVersionAsync(), "1.11.0");
       tsHelpers.clearCachedHostPiVersion();
-      assert.equal(await tsHelpers.detectHostPiVersionAsync(), "1.8.2");
+      assert.equal(await tsHelpers.detectHostPiVersionAsync(), "1.11.2");
     } finally {
       tsHelpers.clearCachedHostPiVersion();
       if (prevPkgDir === undefined) delete process.env.PI_PACKAGE_DIR;

@@ -19,7 +19,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 /** Matches `MIN_PI_VERSION` in `pi-version.ts` without introducing a `logger.ts` -> `project-settings.ts` import cycle. */
-const DEFAULT_MIN_PI_VERSION = "1.8.0";
+const DEFAULT_MIN_PI_VERSION = "1.11.0";
 
 export const DEFAULT_BASE_IMAGE = "registry.fedoraproject.org/fedora:45";
 export const IMAGE_REPO = "localhost/pi-peer";

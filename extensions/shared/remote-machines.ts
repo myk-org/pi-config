@@ -23,7 +23,7 @@ import {
 import { IMAGE_REPO } from "./podman-image-target.js";
 
 /** Minimum Pi version required for remote Podman peer images (matches `MIN_PI_VERSION` in `pi-version.ts`). */
-export const REMOTE_MIN_PI_VERSION = "1.8.0";
+export const REMOTE_MIN_PI_VERSION = "1.11.0";
 
 export interface RemoteMachinesLogger {
   debug?(...args: unknown[]): void;
