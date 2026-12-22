@@ -291,8 +291,8 @@ describe("inferRexReleaseChannel", () => {
   });
 });
 
-describe("parseRexVersionOutput, evaluateRexApiCompatibility & probeLocalRex", () => {
-  it("parses verbatim live rex 1.1.0-preview.1 output including api revision and range", () => {
+describe("parseRexVersionOutput", () => {
+  it("parses live rex 1.1.0-preview.1 version metadata", () => {
     const stdout = [
       "rex 1.1.0-preview.1",
       "commit: 02a71f8d80f447056db11c4e078819b9c95f2077", // pragma: allowlist secret
@@ -309,7 +309,7 @@ describe("parseRexVersionOutput, evaluateRexApiCompatibility & probeLocalRex", (
     });
   });
 
-  it("parses verbatim live rex 1.1.0-preview.2 output including api revision and range", () => {
+  it("parses live rex 1.1.0-preview.2 version metadata", () => {
     const stdout = [
       "rex 1.1.0-preview.2",
       "commit: be7e4dfeaaa349aba882553a7f6ea50d7ee983e2", // pragma: allowlist secret
@@ -326,7 +326,7 @@ describe("parseRexVersionOutput, evaluateRexApiCompatibility & probeLocalRex", (
     });
   });
 
-  it("returns null API range fields when api line is omitted or range is inverted", () => {
+  it("returns null API fields when the api line is omitted", () => {
     assert.deepEqual(parseRexVersionOutput("rex 1.0.1\n"), {
       version: "rex 1.0.1",
       normalizedVersion: "1.0.1",
@@ -334,7 +334,9 @@ describe("parseRexVersionOutput, evaluateRexApiCompatibility & probeLocalRex", (
       supportedApiMin: null,
       supportedApiMax: null,
     });
+  });
 
+  it("ignores inverted supported API ranges", () => {
     const inverted = parseRexVersionOutput("rex 1.1.0-preview.1\napi: revision 57 (supports 60 to 10)\n");
     assert.equal(inverted.version, "rex 1.1.0-preview.1");
     assert.equal(inverted.normalizedVersion, "1.1.0-preview.1");
@@ -342,8 +344,10 @@ describe("parseRexVersionOutput, evaluateRexApiCompatibility & probeLocalRex", (
     assert.equal(inverted.supportedApiMin, null);
     assert.equal(inverted.supportedApiMax, null);
   });
+});
 
-  it("evaluates API compatibility across compatible, outdated, and unknown bounds", () => {
+describe("evaluateRexApiCompatibility", () => {
+  it("classifies remote API revisions against local supported bounds", () => {
     const cases: Array<
       [{ supportedApiMin: number | null; supportedApiMax: number | null }, number | null | undefined, string]
     > = [
@@ -359,8 +363,10 @@ describe("parseRexVersionOutput, evaluateRexApiCompatibility & probeLocalRex", (
       assert.equal(evaluateRexApiCompatibility(local, remoteApiRev), expected);
     }
   });
+});
 
-  it("probeLocalRex populates apiRev and supported API range while preserving line-1 version", async () => {
+describe("probeLocalRex", () => {
+  it("exposes parsed API range metadata alongside line-1 version", async () => {
     const runRex: RexRunner = async () => ({
       exitCode: 0,
       stdout: [
@@ -929,10 +935,47 @@ describe("syncRemoteRexViaRex outcomes", () => {
     assert.match(res.userAction?.command ?? "", /systemctl --user restart --no-block rex\.service/);
   });
 
-  it("restarts and succeeds when upgraded disk binary has compatible apiRev despite version string difference", async () => {
+  it("returns up_to_date without mutating remote when remote apiRev is already within local range", async () => {
     const machine = makeMachine();
     const { runRex, state } = createScriptedRexRunner({
       localVersionStdout: "rex 1.1.0-preview.1\napi: revision 57 (supports 0 to 57)\n",
+      whoamiQueue: [{ ok: true, version: "1.0.1", apiRev: 31 }],
+    });
+
+    const res = await syncRemoteRexViaRex(machine, { pollIntervalMs: 0 }, { runRex });
+    assert.equal(res.ok, true);
+    assert.equal(res.status, "up_to_date");
+    assert.equal(res.reason, "up_to_date");
+    assert.equal(res.restarted, false);
+    assert.equal(state.inspectRan, false);
+    assert.equal(state.upgradeRan, false);
+    assert.equal(state.restartRan, false);
+  });
+
+  it("emits NEW_REX_VER and NEW_REX_API probes in the upgrade script", async () => {
+    const machine = makeMachine();
+    const { runRex, state } = createScriptedRexRunner({
+      localVersionStdout: "rex 1.1.0-preview.1\napi: revision 57 (supports 35 to 57)\n",
+      whoamiQueue: [
+        { ok: true, version: "1.0.1", apiRev: 31 },
+        { ok: true, version: "1.1.0-preview.1-patch", apiRev: 55 },
+      ],
+      inspectOutput: makeInspectOutput(),
+      upgradeHandler: () => ({
+        exitCode: 0,
+        captureStdout: "NEW_REX_VER=rex 1.1.0-preview.1-patch\nNEW_REX_API=api: revision 55 (supports 0 to 55)\n",
+      }),
+    });
+
+    await syncRemoteRexViaRex(machine, { pollIntervalMs: 0 }, { runRex });
+    assert.match(state.upgradeScript, /NEW_REX_VER=/);
+    assert.match(state.upgradeScript, /NEW_REX_API=/);
+  });
+
+  it("syncs into a compatible upgraded disk binary whose version string differs from local", async () => {
+    const machine = makeMachine();
+    const { runRex, state } = createScriptedRexRunner({
+      localVersionStdout: "rex 1.1.0-preview.1\napi: revision 57 (supports 35 to 57)\n",
       whoamiQueue: [
         { ok: true, version: "1.0.1", apiRev: 31 },
         { ok: true, version: "1.1.0-preview.1-patch", apiRev: 55 },
@@ -951,14 +994,37 @@ describe("syncRemoteRexViaRex outcomes", () => {
     assert.equal(res.restarted, true);
     assert.equal(state.restartRan, true);
     assert.equal(res.remoteVersionAfter, "1.1.0-preview.1-patch");
-    assert.match(state.upgradeScript, /NEW_REX_VER=/);
-    assert.match(state.upgradeScript, /NEW_REX_API=/);
   });
 
-  it("returns local_outdated and skips restart when upstream channel installs newer API revision than local supports", async () => {
+  it("does not downgrade into an older compatible binary left on disk", async () => {
     const machine = makeMachine();
     const { runRex, state } = createScriptedRexRunner({
-      localVersionStdout: "rex 1.1.0-preview.1\napi: revision 57 (supports 0 to 57)\n",
+      localVersionStdout: "rex 1.1.0-preview.1\napi: revision 57 (supports 35 to 57)\n",
+      whoamiQueue: [
+        { ok: true, version: "1.0.5", apiRev: 34 },
+        { ok: true, version: "1.1.0-preview.1", apiRev: 57 },
+      ],
+      inspectOutput: makeInspectOutput({
+        REX_DISK_VER: "rex 1.0.1",
+        REX_DISK_API: "api: revision 31 (supports 0 to 31)",
+      }),
+      upgradeHandler: () => ({
+        exitCode: 0,
+        captureStdout: "NEW_REX_VER=rex 1.1.0-preview.1\nNEW_REX_API=api: revision 57 (supports 0 to 57)\n",
+      }),
+    });
+
+    const res = await syncRemoteRexViaRex(machine, { pollIntervalMs: 0 }, { runRex });
+    assert.equal(res.ok, true);
+    assert.equal(res.status, "synced");
+    assert.equal(state.upgradeRan, true);
+    assert.equal(res.remoteVersionAfter, "1.1.0-preview.1");
+  });
+
+  it("skips restart with local_outdated when upstream installs an above-range API revision", async () => {
+    const machine = makeMachine();
+    const { runRex, state } = createScriptedRexRunner({
+      localVersionStdout: "rex 1.1.0-preview.1\napi: revision 57 (supports 35 to 57)\n",
       whoamiQueue: [{ ok: true, version: "1.0.1", apiRev: 31 }],
       inspectOutput: makeInspectOutput(),
       upgradeHandler: () => ({
@@ -979,7 +1045,29 @@ describe("syncRemoteRexViaRex outcomes", () => {
     assert.ok(res.userAction?.command && res.userAction.command.trim().length > 0);
   });
 
-  it("returns local_outdated immediately without inspect, upgrade, or restart when remote server API is already ahead", async () => {
+  it("skips reinstalling when inspect finds an above-range binary already on disk", async () => {
+    const machine = makeMachine();
+    const { runRex, state } = createScriptedRexRunner({
+      localVersionStdout: "rex 1.1.0-preview.1\napi: revision 57 (supports 35 to 57)\n",
+      whoamiQueue: [{ ok: true, version: "1.0.1", apiRev: 31 }],
+      inspectOutput: makeInspectOutput({
+        REX_DISK_VER: "rex 1.1.0-preview.2",
+        REX_DISK_API: "api: revision 64 (supports 0 to 64)",
+      }),
+    });
+
+    const res = await syncRemoteRexViaRex(machine, { pollIntervalMs: 0 }, { runRex });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, "user_action_required");
+    assert.equal(res.reason, "local_outdated");
+    assert.equal(res.restarted, false);
+    assert.equal(state.inspectRan, true);
+    assert.equal(state.upgradeRan, false);
+    assert.equal(state.restartRan, false);
+    assert.equal(res.remoteVersionAfter, "1.1.0-preview.2");
+  });
+
+  it("returns local_outdated immediately when the running remote API is already ahead", async () => {
     const machine = makeMachine();
     const { runRex, state } = createScriptedRexRunner({
       localVersionStdout: "rex 1.1.0-preview.1\napi: revision 57 (supports 0 to 57)\n",
@@ -1254,14 +1342,86 @@ describe("ws-hub machines.sync_rex RPC", () => {
     assert.deepEqual(callFlags, [false, true]);
   });
 
-  it("preserves local_outdated userAction on refreshed rexStatus when restart was skipped and running remote still probes compatible", async () => {
+  it("preserves local_outdated userAction on refreshed rexStatus while remote remains mismatched", async () => {
     const localOutdatedAction = {
-      title: "Local hub Rex is outdated (supports API 0..57, remote requires 64)",
+      title: "Local hub Rex is outdated (supports API 35..57, remote requires 64)",
       reason: "local_outdated" as const,
       summary: "Upgraded remote binary requires newer local hub Rex; skipped remote restart.",
       steps: ["Upgrade Rex on the local hub host"],
       command:
         'TMP=$(mktemp /tmp/rex-install.XXXXXX.sh) && curl -fsSL https://pkgs.superlogical.com/rex/install.sh -o "$TMP" && sh "$TMP" --channel preview; rm -f -- "$TMP"',
+    };
+    const { handler } = setupHandlerFixture({
+      enabled: true,
+      syncRexFn: async (m): Promise<SyncRemoteRexResult> => ({
+        ok: false,
+        alias: m.alias,
+        target: `ssh://${m.user}@${m.host}`,
+        status: "user_action_required",
+        reason: "local_outdated",
+        localVersion: "1.1.0-preview.1",
+        remoteVersionBefore: "1.0.1",
+        remoteVersionAfter: "1.1.0-preview.2",
+        channel: "preview",
+        restarted: false,
+        userAction: localOutdatedAction,
+        error: localOutdatedAction.summary,
+        durationMs: 20,
+      }),
+      probeRexBothEndsFn: async (m): Promise<RexBothEndsProbeResult> => ({
+        ok: false,
+        target: `ssh://${m.user}@${m.host}`,
+        localOk: true,
+        remoteOk: true,
+        missing: "none",
+        localVersion: "rex 1.1.0-preview.1",
+        remoteVersion: "1.0.1",
+        localNormalizedVersion: "1.1.0-preview.1",
+        remoteNormalizedVersion: "1.0.1",
+        versionMismatch: true,
+        channel: "preview",
+        userAction: {
+          title: "Rex version mismatch",
+          reason: "version_mismatch",
+          summary: "Remote is older than local minimum.",
+          steps: ["Sync Rex"],
+          command: `rex server install --channel preview ssh://${m.user}@${m.host}`,
+        },
+        apiRev: 31,
+        localApiRev: 57,
+        localSupportedApiMin: 35,
+        localSupportedApiMax: 57,
+        hostId: "srv-1",
+        command: `rex -S ssh://${m.user}@${m.host} whoami --json`,
+        exitCode: 0,
+        stderr: "",
+        error: "Rex API revision mismatch",
+      }),
+    });
+
+    const res = (await handler.onRpc!(makeRpcCtx(), {
+      type: "rpc.request",
+      msgId: "lo",
+      domain: "machines",
+      method: "machines.sync_rex",
+      params: { alias: "mediaserver" },
+    })) as SyncRemoteRexResult;
+
+    assert.equal(res.status, "user_action_required");
+    assert.equal(res.reason, "local_outdated");
+    assert.equal(res.rexStatus?.ok, false);
+    assert.equal(res.rexStatus?.userAction?.reason, "local_outdated");
+    assert.equal(res.rexStatus?.userAction?.command, localOutdatedAction.command);
+    assert.equal(handler.listMachines({ remoteCaller: false })[0]?.rexStatus?.userAction?.reason, "local_outdated");
+  });
+
+  it("does not attach local_outdated userAction onto a healthy refreshed probe", async () => {
+    const localOutdatedAction = {
+      title: "Local hub Rex is outdated",
+      reason: "local_outdated" as const,
+      summary: "Upgrade Rex on the local hub host.",
+      steps: ["Upgrade Rex"],
+      command: "rex version",
     };
     const { handler } = setupHandlerFixture({
       enabled: true,
@@ -1307,18 +1467,14 @@ describe("ws-hub machines.sync_rex RPC", () => {
 
     const res = (await handler.onRpc!(makeRpcCtx(), {
       type: "rpc.request",
-      msgId: "lo",
+      msgId: "lo-ok",
       domain: "machines",
       method: "machines.sync_rex",
       params: { alias: "mediaserver" },
     })) as SyncRemoteRexResult;
 
-    assert.equal(res.status, "user_action_required");
-    assert.equal(res.reason, "local_outdated");
     assert.equal(res.rexStatus?.ok, true);
-    assert.equal(res.rexStatus?.userAction?.reason, "local_outdated");
-    assert.equal(res.rexStatus?.userAction?.command, localOutdatedAction.command);
-    assert.equal(handler.listMachines({ remoteCaller: false })[0]?.rexStatus?.userAction?.reason, "local_outdated");
+    assert.equal(res.rexStatus?.userAction, null);
   });
 });
 

@@ -893,9 +893,8 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     }
     try {
       const bothEnds = await probeRexBothEndsFn(machine);
-      // Preserve more specific userAction from syncRes when mismatch persists (e.g. sudo_password_required / active_peers)
-      // or when sync skipped remote restart because the upgraded binary requires a newer local hub (local_outdated).
-      if (syncRes.userAction && ((!bothEnds.ok && bothEnds.versionMismatch) || syncRes.reason === "local_outdated")) {
+      // Preserve more specific userAction from syncRes when mismatch persists (e.g. sudo_password_required / active_peers / local_outdated).
+      if (!bothEnds.ok && bothEnds.versionMismatch && syncRes.userAction) {
         return { ...bothEnds, userAction: syncRes.userAction };
       }
       return bothEnds;

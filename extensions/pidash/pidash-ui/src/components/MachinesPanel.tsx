@@ -324,6 +324,14 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
           }));
           if (ev.rexStatus.ok) {
             setPendingForceRestartByAlias((prev) => ({ ...prev, [ev.alias]: undefined }));
+            if (!ev.syncResult) {
+              setRexSyncResultByAlias((prev) => {
+                if (!(ev.alias in prev)) return prev;
+                const next = { ...prev };
+                delete next[ev.alias];
+                return next;
+              });
+            }
           }
         }
         if (ev.syncResult && typeof ev.syncResult === "object") {
@@ -530,6 +538,12 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
       const machineStatus = res.data?.machine as RemoteMachineRexStatusSummary | undefined;
       if (machineStatus) {
         setRexStatusByAlias((prev) => ({ ...prev, [alias]: machineStatus }));
+        setRexSyncResultByAlias((prev) => {
+          if (!(alias in prev)) return prev;
+          const next = { ...prev };
+          delete next[alias];
+          return next;
+        });
         notify(
           machineStatus.ok
             ? `Rex ready on both ends for ${alias}`
@@ -1221,11 +1235,15 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
 
           {machines.map((m) => {
             const rexStatus = rexStatusByAlias[m.alias] ?? m.rexStatus ?? null;
-            const syncResult = rexSyncResultByAlias[m.alias] ?? null;
-            const versionMismatch = Boolean(rexStatus?.versionMismatch || m.versionMismatch);
+            const syncResult = rexStatus?.ok ? null : (rexSyncResultByAlias[m.alias] ?? null);
+            const versionMismatch = Boolean(rexStatus ? rexStatus.versionMismatch : m.versionMismatch);
             const channel = rexStatus?.channel ?? m.channel ?? syncResult?.channel;
-            const userAction = syncResult?.userAction ?? rexStatus?.userAction ?? m.userAction ?? null;
-            const isLocalOutdated = userAction?.reason === "local_outdated" || syncResult?.reason === "local_outdated";
+            const userAction = rexStatus?.ok
+              ? null
+              : (syncResult?.userAction ?? rexStatus?.userAction ?? m.userAction ?? null);
+            const isLocalOutdated =
+              !rexStatus?.ok &&
+              (userAction?.reason === "local_outdated" || syncResult?.reason === "local_outdated");
             const userActionOpen = openUserActionByAlias[m.alias] === true;
             const forceRestartPrompt = pendingForceRestartByAlias[m.alias];
             const livePeers = Array.isArray(m.livePeers) ? m.livePeers : [];

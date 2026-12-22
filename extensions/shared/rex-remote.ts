@@ -4883,8 +4883,17 @@ export async function syncRemoteRexViaRex(
   }
 
   const remoteNormBefore = normalizeRexVersion(remote.version);
-  if (localNorm && remoteNormBefore && localNorm === remoteNormBefore) {
-    logger.info?.("rex_sync_up_to_date", { alias: machine.alias, target, version: localNorm, channel });
+  const remoteApiCompat = evaluateRexApiCompatibility(local, remote.apiRev);
+  if ((localNorm && remoteNormBefore && localNorm === remoteNormBefore) || remoteApiCompat === "compatible") {
+    logger.info?.("rex_sync_up_to_date", {
+      alias: machine.alias,
+      target,
+      localVersion: localNorm,
+      remoteVersion: remoteNormBefore,
+      remoteApiRev: remote.apiRev,
+      apiCompatible: remoteApiCompat === "compatible",
+      channel,
+    });
     return {
       ok: true,
       alias: machine.alias,
@@ -4902,7 +4911,7 @@ export async function syncRemoteRexViaRex(
     };
   }
 
-  if (evaluateRexApiCompatibility(local, remote.apiRev) === "local_outdated") {
+  if (remoteApiCompat === "local_outdated") {
     const remoteChannel = remoteNormBefore ? inferRexReleaseChannel(remoteNormBefore) : channel;
     const userAction = buildLocalOutdatedUserAction({
       target,
@@ -5065,10 +5074,57 @@ export async function syncRemoteRexViaRex(
     [inspectKv.get("REX_DISK_VER") ?? "", inspectKv.get("REX_DISK_API") ?? ""].filter(Boolean).join("\n"),
   );
   const diskBeforeCompat = evaluateRexApiCompatibility(local, diskBeforeParsed.apiRev);
+  if (diskBeforeCompat === "local_outdated") {
+    const upgradeChannel = diskNormBefore ? inferRexReleaseChannel(diskNormBefore) : channel;
+    const userAction = buildLocalOutdatedUserAction({
+      target,
+      alias: machine.alias,
+      localVersion: localNorm,
+      localSupportedApiMin: local.supportedApiMin!,
+      localSupportedApiMax: local.supportedApiMax!,
+      remoteVersion: diskNormBefore,
+      remoteApiRev: diskBeforeParsed.apiRev!,
+      channel: upgradeChannel,
+      context: "sync_upstream_ahead",
+    });
+    logger.warn?.("rex_sync_local_outdated", {
+      alias: machine.alias,
+      target,
+      localVersion: localNorm,
+      localApiRev: local.apiRev,
+      localSupportedApiMin: local.supportedApiMin,
+      localSupportedApiMax: local.supportedApiMax,
+      actualOnDisk: diskNormBefore,
+      remoteApiRev: diskBeforeParsed.apiRev,
+      installKind,
+      channel: upgradeChannel,
+      context: "disk_already_ahead",
+    });
+    return {
+      ok: false,
+      alias: machine.alias,
+      target,
+      status: "user_action_required",
+      reason: "local_outdated",
+      localVersion: localNorm,
+      remoteVersionBefore: remoteNormBefore,
+      remoteVersionAfter: diskNormBefore,
+      channel,
+      installKind,
+      restarted: false,
+      userAction,
+      error: userAction.summary,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+  const diskIsNewerCompatible = Boolean(
+    diskBeforeCompat === "compatible" &&
+      remote.apiRev != null &&
+      diskBeforeParsed.apiRev != null &&
+      diskBeforeParsed.apiRev > remote.apiRev,
+  );
   const alreadyUpgradedOnDisk = Boolean(
-    diskNormBefore &&
-      ((localNorm && diskNormBefore === localNorm) ||
-        (diskNormBefore !== remoteNormBefore && diskBeforeCompat === "compatible")),
+    diskNormBefore && ((localNorm && diskNormBefore === localNorm) || diskIsNewerCompatible),
   );
   const remoteChannel = inferRexReleaseChannel(remoteNormBefore);
   let expectedDiskVer: string | null = alreadyUpgradedOnDisk ? diskNormBefore : localNorm;
