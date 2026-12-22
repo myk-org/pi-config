@@ -3120,4 +3120,87 @@ describe("Remote Podman peer directory teardown cleanup (#2004)", () => {
     assert.ok(killScript);
     assert.equal(killScript.includes("remote-peers"), false, "must never delete remote-peers path for unsafe slug");
   });
+
+  it("probeRemoteMachineViaRex reports automatic rex forward share fallback on direct reverse hub probe failure (#2017)", async () => {
+    const machine = makeMachine({ alias: "e2e-fedora-vm", backend: "podman" });
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args[0] === "version") {
+        return { exitCode: 0, stdout: "rex 1.0.1\napi: revision 1 (supports 1 to 1)\n", stderr: "" };
+      }
+      if (args.includes("whoami")) {
+        return { exitCode: 0, stdout: JSON.stringify({ version: "1.0.1", api_revision: 1 }), stderr: "" };
+      }
+      if (args.includes("session.list")) {
+        return { exitCode: 0, stdout: JSON.stringify({ sessions: [{ session_id: "session:pi-peers", label: "pi-peers" }] }), stderr: "" };
+      }
+      if (args.includes("session.new_block")) {
+        return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-probe-2017", revision: 0 }), stderr: "" };
+      }
+      if (args.includes("wait")) {
+        return { exitCode: 0, stdout: JSON.stringify({ exit_code: 0 }), stderr: "" };
+      }
+      if (args.includes("block.method")) {
+        const payload = JSON.parse(args[args.length - 1] ?? "{}") as { method?: string };
+        if (payload.method === "process") {
+          return { exitCode: 0, stdout: JSON.stringify({ last_exit: { exit_code: 0 } }), stderr: "" };
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            content: [
+              "REX_OK=1",
+              "PODMAN_VER=podman version 6.1.3",
+              "PODMAN_IMAGE_OK=1",
+              "REMOTE_IMAGES=localhost/pi-peer:8f00d03ffecf",
+              "HUB_RC=7",
+              "HUB_BODY=",
+            ].join("\n"),
+          }),
+          stderr: "",
+        };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+
+    const res = await probeRemoteMachineViaRex(machine, "http://192.168.10.198:19192/api/health", {
+      podmanImage: "localhost/pi-peer:8f00d03ffecf",
+      runRex,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.rexOk, true);
+    assert.equal(res.backendOk, true);
+    assert.equal(res.reverseHubOk, false);
+    assert.equal(res.imagePresent, true);
+    assert.deepEqual(res.errors, [
+      'Direct reverse hub probe from "e2e-fedora-vm" to http://192.168.10.198:19192/api/health failed (rc=7); peer spawns automatically fall back to a scoped `rex forward share` reverse tunnel.',
+    ]);
+  });
+
+  it("startRexForwardShare targets 127.0.0.1 scoped proxy port even when localHubHost is a non-loopback IP", async () => {
+    const machine = makeMachine({ backend: "podman" });
+    let seenArgs: string[] = [];
+    const handle = await startRexForwardShare(machine, 19192, {
+      bindAddress: "*",
+      localHubHost: "192.168.10.198",
+      allowedBearerToken: "piws_scoped_tok",
+      spawnForward: (_bin, args) => {
+        seenArgs = [...args];
+        const child = new EventEmitter() as any;
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.kill = () => {};
+        queueMicrotask(() => {
+          child.stdout.emit("data", "http://192.168.122.65:45200\n");
+        });
+        return child;
+      },
+    });
+    try {
+      const targetUrl = seenArgs[seenArgs.length - 1] ?? "";
+      assert.match(targetUrl, /^http:\/\/127\.0\.0\.1:\d+$/);
+      assert.notEqual(targetUrl, "http://127.0.0.1:19192");
+    } finally {
+      handle.close();
+    }
+  });
 });

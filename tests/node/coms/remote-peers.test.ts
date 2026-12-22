@@ -1560,6 +1560,291 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
   });
 });
 
+describe("spawnRemoteSupervisedPeer rex forward share fallback (#2017)", () => {
+  function makeStubForwardHandle(onClose?: () => void) {
+    return {
+      sharedUrl: "http://192.168.122.65:44123",
+      host: "192.168.122.65",
+      port: 44123,
+      wsPeerUrl: "ws://192.168.122.65:44123/ws/peer",
+      probeUrl: "http://192.168.122.65:44123/api/health",
+      containerWsPeerUrl: "ws://host.containers.internal:44123/ws/peer",
+      containerProbeUrl: "http://host.containers.internal:44123/api/health",
+      command: "rex -S gpu-box forward share --bind * http://127.0.0.1:41234",
+      close: () => {
+        onClose?.();
+      },
+    };
+  }
+
+  it("falls back to scoped rex forward share on 0.0.0.0 hub when direct reverseHubOk is false and image is present", async () => {
+    const machine = makeMachine({ backend: "podman" });
+    const rexCalls: CapturedRexCall[] = [];
+    let forwardCalls = 0;
+    let seenForwardOpts: Record<string, unknown> | undefined;
+    let persistedRecord: Record<string, unknown> | undefined;
+
+    const args = makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", rexCalls, {
+      remoteMachinesEnabled: true,
+      hubBind: "0.0.0.0",
+      hubPort: 19192,
+      deps: {
+        probeRemoteMachine: async (m, url) => ({
+          ok: false,
+          alias: m.alias,
+          backend: "podman",
+          rexOk: true,
+          backendOk: true,
+          reverseHubOk: false,
+          imagePresent: true,
+          hubProbeUrl: url,
+          versions: { podman: "podman version 6.1.3" },
+          errors: [
+            `Direct reverse hub probe from "${m.alias}" to ${url} failed (rc=7); peer spawns automatically fall back to a scoped \`rex forward share\` reverse tunnel.`,
+          ],
+          latencyMs: 15,
+        }),
+        startRexForward: async (_m, _port, opts) => {
+          forwardCalls++;
+          seenForwardOpts = opts as Record<string, unknown>;
+          return makeStubForwardHandle();
+        },
+        upsertSupervision: async (rec) => {
+          persistedRecord = rec as unknown as Record<string, unknown>;
+          return true;
+        },
+      },
+    });
+
+    const res = await spawnRemoteSupervisedPeer(args);
+    assert.equal(res.ok, true, res.message);
+    assert.equal(forwardCalls, 1);
+    assert.equal(seenForwardOpts?.bindAddress, "*");
+    assert.equal(seenForwardOpts?.localHubHost, "127.0.0.1");
+    assert.equal(seenForwardOpts?.allowedBearerToken, "piws_secret_token");
+    assert.equal(persistedRecord?.usedRexForward, true);
+
+    const peerEnvCall = rexCalls.find((c) => c.remoteCmd.includes("peer.env"));
+    assert.ok(peerEnvCall?.stdinData.includes("PI_WS_URL=ws://host.containers.internal:44123/ws/peer"));
+    const launchCall = rexCalls.find((c) => c.stdinData.includes("podman run -d"));
+    assert.ok(launchCall?.stdinData.includes("--add-host=host.containers.internal:host-gateway"));
+  });
+
+  it("auto-syncs missing Podman image AND falls back to rex forward share when both imagePresent and reverseHubOk are false", async () => {
+    const machine = makeMachine({ backend: "podman" });
+    const rexCalls: CapturedRexCall[] = [];
+    let syncCalls = 0;
+    let forwardCalls = 0;
+    let persistedRecord: Record<string, unknown> | undefined;
+
+    const args = makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", rexCalls, {
+      remoteMachinesEnabled: true,
+      hubBind: "0.0.0.0",
+      hubPort: 19192,
+      autoSyncPodmanImage: true,
+      deps: {
+        probeRemoteMachine: async (m, url) => ({
+          ok: false,
+          alias: m.alias,
+          backend: "podman",
+          rexOk: true,
+          backendOk: false,
+          reverseHubOk: false,
+          imagePresent: false,
+          hubProbeUrl: url,
+          versions: { podman: "podman version 6.1.3" },
+          errors: [
+            `Remote machine "${m.alias}" (podman backend): image "localhost/pi-peer:8f00d03ffecf" not found.`,
+            `Direct reverse hub probe from "${m.alias}" to ${url} failed (rc=7); peer spawns automatically fall back to a scoped \`rex forward share\` reverse tunnel.`,
+          ],
+          latencyMs: 18,
+        }),
+        syncRemotePodmanImage: async () => {
+          syncCalls++;
+          return {
+            ok: true,
+            alias: machine.alias,
+            targetImage: "localhost/pi-peer:8f00d03ffecf",
+            method: "remote_build",
+            durationMs: 25,
+          };
+        },
+        startRexForward: async () => {
+          forwardCalls++;
+          return makeStubForwardHandle();
+        },
+        upsertSupervision: async (rec) => {
+          persistedRecord = rec as unknown as Record<string, unknown>;
+          return true;
+        },
+      },
+    });
+
+    const res = await spawnRemoteSupervisedPeer(args);
+    assert.equal(res.ok, true, res.message);
+    assert.equal(syncCalls, 1);
+    assert.equal(forwardCalls, 1);
+    assert.equal(persistedRecord?.usedRexForward, true);
+  });
+
+  it("fails closed without calling startRexForward when probe.rexOk is false", async () => {
+    const machine = makeMachine({ backend: "podman" });
+    const rexCalls: CapturedRexCall[] = [];
+    let forwardCalls = 0;
+
+    const args = makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", rexCalls, {
+      remoteMachinesEnabled: true,
+      hubBind: "0.0.0.0",
+      deps: {
+        probeRemoteMachine: async (m, url) => ({
+          ok: false,
+          alias: m.alias,
+          backend: "podman",
+          rexOk: false,
+          backendOk: false,
+          reverseHubOk: false,
+          hubProbeUrl: url,
+          versions: {},
+          errors: ["Rex both-ends probe failed"],
+          latencyMs: 5,
+        }),
+        startRexForward: async () => {
+          forwardCalls++;
+          return makeStubForwardHandle();
+        },
+      },
+    });
+
+    const res = await spawnRemoteSupervisedPeer(args);
+    assert.equal(res.ok, false);
+    assert.equal(forwardCalls, 0);
+  });
+
+  it("fails closed without calling startRexForward when remote podman version is missing", async () => {
+    const machine = makeMachine({ backend: "podman" });
+    const rexCalls: CapturedRexCall[] = [];
+    let forwardCalls = 0;
+
+    const args = makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", rexCalls, {
+      remoteMachinesEnabled: true,
+      hubBind: "0.0.0.0",
+      deps: {
+        probeRemoteMachine: async (m, url) => ({
+          ok: false,
+          alias: m.alias,
+          backend: "podman",
+          rexOk: true,
+          backendOk: false,
+          reverseHubOk: false,
+          imagePresent: false,
+          hubProbeUrl: url,
+          versions: { podman: null },
+          errors: [
+            `Remote machine "${m.alias}" (podman backend): "podman" was not found on PATH.`,
+            `Direct reverse hub probe from "${m.alias}" to ${url} failed (rc=7).`,
+          ],
+          latencyMs: 8,
+        }),
+        startRexForward: async () => {
+          forwardCalls++;
+          return makeStubForwardHandle();
+        },
+      },
+    });
+
+    const res = await spawnRemoteSupervisedPeer(args);
+    assert.equal(res.ok, false);
+    assert.equal(forwardCalls, 0);
+  });
+
+  it("fails closed without calling syncRemotePodmanImage or startRexForward when imagePresent is false and autoSyncPodmanImage is false", async () => {
+    const machine = makeMachine({ backend: "podman" });
+    const rexCalls: CapturedRexCall[] = [];
+    let syncCalls = 0;
+    let forwardCalls = 0;
+
+    const args = makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", rexCalls, {
+      remoteMachinesEnabled: true,
+      hubBind: "0.0.0.0",
+      autoSyncPodmanImage: false,
+      deps: {
+        probeRemoteMachine: async (m, url) => ({
+          ok: false,
+          alias: m.alias,
+          backend: "podman",
+          rexOk: true,
+          backendOk: false,
+          reverseHubOk: false,
+          imagePresent: false,
+          hubProbeUrl: url,
+          versions: { podman: "podman version 6.1.3" },
+          errors: [
+            `Remote machine "${m.alias}" (podman backend): image "localhost/pi-peer:8f00d03ffecf" not found.`,
+            `Direct reverse hub probe from "${m.alias}" to ${url} failed (rc=7).`,
+          ],
+          latencyMs: 9,
+        }),
+        syncRemotePodmanImage: async () => {
+          syncCalls++;
+          return {
+            ok: true,
+            alias: machine.alias,
+            targetImage: "localhost/pi-peer:8f00d03ffecf",
+            method: "remote_build",
+            durationMs: 10,
+          };
+        },
+        startRexForward: async () => {
+          forwardCalls++;
+          return makeStubForwardHandle();
+        },
+      },
+    });
+
+    const res = await spawnRemoteSupervisedPeer(args);
+    assert.equal(res.ok, false);
+    assert.equal(syncCalls, 0);
+    assert.equal(forwardCalls, 0);
+  });
+
+  it("fails closed without calling startRexForward when probe reports unexpected errors beyond reverseHubOk", async () => {
+    const machine = makeMachine({ backend: "podman" });
+    const rexCalls: CapturedRexCall[] = [];
+    let forwardCalls = 0;
+
+    const args = makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", rexCalls, {
+      remoteMachinesEnabled: true,
+      hubBind: "0.0.0.0",
+      deps: {
+        probeRemoteMachine: async (m, url) => ({
+          ok: false,
+          alias: m.alias,
+          backend: "podman",
+          rexOk: true,
+          backendOk: true,
+          reverseHubOk: false,
+          imagePresent: true,
+          hubProbeUrl: url,
+          versions: { podman: "podman version 6.1.3" },
+          errors: [
+            `Direct reverse hub probe from "${m.alias}" to ${url} failed (rc=7).`,
+            "Unexpected remote preflight error",
+          ],
+          latencyMs: 9,
+        }),
+        startRexForward: async () => {
+          forwardCalls++;
+          return makeStubForwardHandle();
+        },
+      },
+    });
+
+    const res = await spawnRemoteSupervisedPeer(args);
+    assert.equal(res.ok, false);
+    assert.equal(forwardCalls, 0);
+  });
+});
+
 describe("buildRemotePodmanLaunchScript reload loop (#2013)", () => {
   interface RemoteReloadHarnessOptions {
     waitPlan: readonly string[];
