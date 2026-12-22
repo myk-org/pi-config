@@ -2141,15 +2141,19 @@ export class PiProviderRuntime implements ProviderRuntime {
         logger.error(`[sidecar] INTERNAL_RUNTIME_DISPOSE_FAILED:`, err);
       }
     }
-    try {
-      await ownedModelRuntime.dispose();
-      runtimeLog.debug("Owned ModelRuntime disposed", { orphan });
-    } catch (err) {
-      if (orphan) {
-        logger.warn(`[sidecar] MODEL_RUNTIME_ORPHAN_DISPOSE_FAILED:`, err);
-      } else {
-        logger.error(`[sidecar] MODEL_RUNTIME_DISPOSE_FAILED:`, err);
+    if (typeof ownedModelRuntime.dispose === "function") {
+      try {
+        await ownedModelRuntime.dispose();
+        runtimeLog.debug("Owned ModelRuntime disposed", { orphan });
+      } catch (err) {
+        if (orphan) {
+          logger.warn(`[sidecar] MODEL_RUNTIME_ORPHAN_DISPOSE_FAILED:`, err);
+        } else {
+          logger.error(`[sidecar] MODEL_RUNTIME_DISPOSE_FAILED:`, err);
+        }
       }
+    } else {
+      runtimeLog.debug("Owned ModelRuntime lacks dispose(); skipping", { orphan });
     }
   }
 

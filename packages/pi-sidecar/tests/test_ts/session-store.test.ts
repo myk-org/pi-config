@@ -254,14 +254,12 @@ describe("SessionStore (in-memory runtime adapter)", () => {
     }
   });
 
-  it("PiProviderRuntime.dispose() disposes its owned ModelRuntime even when internalRuntime.dispose() throws and leaves caller-provided ModelRuntime untouched", async () => {
+  it("PiProviderRuntime.dispose() disposes its owned ModelRuntime even when internalRuntime.dispose() throws", async () => {
     const dir = makeTempDir("sidecar-owned-model-dispose-");
     const origError = logger.error;
     const errorLogs: string[] = [];
     let ownedModelRuntime: ModelRuntime | undefined;
-    let callerModelRuntime: ModelRuntime | undefined;
     let ownedModelDisposeCalls = 0;
-    let callerModelDisposeCalls = 0;
 
     logger.error = (...args: unknown[]) => {
       errorLogs.push(args.map(String).join(" "));
@@ -296,7 +294,22 @@ describe("SessionStore (in-memory runtime adapter)", () => {
         errorLogs.some((line) => line.includes("INTERNAL_RUNTIME_DISPOSE_FAILED")),
         "internalRuntime.dispose() failure must be logged",
       );
+    } finally {
+      logger.error = origError;
+      try {
+        await ownedModelRuntime?.dispose();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
 
+  it("PiProviderRuntime.dispose() leaves caller-provided ModelRuntime untouched", async () => {
+    const dir = makeTempDir("sidecar-caller-model-dispose-");
+    let callerModelRuntime: ModelRuntime | undefined;
+    let callerModelDisposeCalls = 0;
+
+    try {
       callerModelRuntime = await ModelRuntime.create({ modelsPath: null, authPath: join(dir, "caller-auth.json"), refreshOnCreate: false });
       const origCallerDispose = callerModelRuntime.dispose.bind(callerModelRuntime);
       callerModelRuntime.dispose = async () => {
@@ -313,15 +326,58 @@ describe("SessionStore (in-memory runtime adapter)", () => {
         "caller-provided preconfigured ModelRuntime must not be disposed by PiProviderRuntime.dispose()",
       );
     } finally {
+      try {
+        await callerModelRuntime?.dispose();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("PiProviderRuntime.dispose() handles an owned ModelRuntime without dispose() (Pi 1.8-1.10)", async () => {
+    const dir = makeTempDir("sidecar-legacy-model-dispose-");
+    const origError = logger.error;
+    const errorLogs: string[] = [];
+    let origDispose: (() => Promise<void>) | undefined;
+    let internalDisposeCalls = 0;
+
+    logger.error = (...args: unknown[]) => {
+      errorLogs.push(args.map(String).join(" "));
+    };
+    try {
+      const legacyModelRuntime = await ModelRuntime.create({
+        modelsPath: null,
+        authPath: join(dir, "legacy-auth.json"),
+        refreshOnCreate: false,
+      });
+      origDispose = legacyModelRuntime.dispose.bind(legacyModelRuntime);
+      Object.defineProperty(legacyModelRuntime, "dispose", { value: undefined, configurable: true });
+
+      const piRuntime = new PiProviderRuntime({
+        createInternalRuntime: async () => ({
+          services: { modelRuntime: legacyModelRuntime },
+          diagnostics: [],
+          takeUnreportedDiagnostics: () => [],
+          dispose: async () => {
+            internalDisposeCalls += 1;
+          },
+        }),
+      });
+      await piRuntime.getProviders();
+      await assert.doesNotReject(() => piRuntime.dispose());
+
+      assert.equal(internalDisposeCalls, 1, "internalRuntime.dispose() must still run");
+      assert.equal(
+        errorLogs.some((line) => line.includes("MODEL_RUNTIME_DISPOSE_FAILED")),
+        false,
+        "missing ModelRuntime.dispose() must not log MODEL_RUNTIME_DISPOSE_FAILED",
+      );
+    } finally {
       logger.error = origError;
       try {
-        await ownedModelRuntime?.dispose();
+        await origDispose?.();
       } finally {
-        try {
-          await callerModelRuntime?.dispose();
-        } finally {
-          rmSync(dir, { recursive: true, force: true });
-        }
+        rmSync(dir, { recursive: true, force: true });
       }
     }
   });

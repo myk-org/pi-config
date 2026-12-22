@@ -5,6 +5,7 @@ import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SHELL_COMMAND_ENV_VAR, type ModelRegistry, type ModelRuntime } from "@earendil-works/pi-coding-agent";
 import installOpenAiCompatibleDiscovery from "../../../extensions/openai-compatible-discovery/index.js";
+import { getPiLogPath, setGlobalSessionId, setLogLevelPin } from "../../../extensions/shared/file-logger.js";
 import {
   DISCOVERED_MODEL_LABEL,
   DISCOVERED_MODEL_RANK,
@@ -721,6 +722,61 @@ describe("OpenAI-compatible provider discovery", { concurrency: false }, () => {
     assert.equal(discovered.label, DISCOVERED_MODEL_LABEL);
     assert.ok(pinned.rank! < discovered.rank!);
     assert.ok(defaultStatic.rank! < discovered.rank!);
+  });
+
+  it("logs static model counts during startup discovery", async () => {
+    const logHome = makeTempDir("openai-compatible-discovery-log-home-");
+    const prevHome = process.env.HOME;
+    const prevUserProfile = process.env.USERPROFILE;
+    const prevGlobalSid = globalThis.__piConfigSessionId;
+    const prevEnvSid = process.env.__PI_CONFIG_SESSION_ID;
+    try {
+      process.env.HOME = logHome;
+      process.env.USERPROFILE = logHome;
+      setLogLevelPin("openai-compatible-discovery", "debug");
+      setGlobalSessionId(`openai-compatible-discovery-debug-${process.pid}-${Date.now()}`);
+      const logPath = getPiLogPath("openai-compatible-discovery");
+      assert.ok(logPath, "expected openai-compatible-discovery log path");
+
+      globalThis.fetch = async () => new Response(JSON.stringify({ data: [{ id: "discovered" }] }));
+      await setup({
+        staticModels: [
+          { id: "static" },
+          { id: "gatekeeper", type: "classifier", api: "openai-decisions", contextWindow: 8192 },
+          { id: "painter", type: "image", api: "openai-images" },
+        ],
+      });
+
+      const lines = readFileSync(logPath, "utf8").trim().split("\n");
+      const parseDebugPayload = (marker: string): Record<string, unknown> => {
+        const prefix = `[debug] [openai-compatible-discovery] ${marker} `;
+        const line = lines.find((entry) => entry.includes(prefix));
+        assert.ok(line, `expected debug log line containing ${prefix}`);
+        return JSON.parse(line.slice(line.indexOf(prefix) + prefix.length));
+      };
+
+      assert.deepEqual(parseDebugPayload("preserved non-chat static models"), {
+        provider: "gateway",
+        totalCount: 3,
+        nonChatCount: 2,
+      });
+      assert.deepEqual(parseDebugPayload("prepared static models"), {
+        totalCount: 3,
+        chatCount: 1,
+        nonChatCount: 2,
+      });
+    } finally {
+      setLogLevelPin("openai-compatible-discovery", null);
+      if (prevGlobalSid === undefined) delete globalThis.__piConfigSessionId;
+      else globalThis.__piConfigSessionId = prevGlobalSid;
+      if (prevEnvSid === undefined) delete process.env.__PI_CONFIG_SESSION_ID;
+      else process.env.__PI_CONFIG_SESSION_ID = prevEnvSid;
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = prevUserProfile;
+      rmSync(logHome, { recursive: true, force: true });
+    }
   });
 });
 
