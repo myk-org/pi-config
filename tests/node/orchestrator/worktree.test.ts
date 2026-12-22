@@ -932,7 +932,12 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
     assert.equal(res.selectCalls, 0);
     assert.deepEqual(copied, ["/repo/.worktrees/clean-wt"]);
     assert.equal(removed, true);
-    assert.doesNotMatch(listAfterRemove, /clean-wt/, "list refreshes live after in-overlay remove");
+    const listBodyAfterRemove = listAfterRemove
+      .split("\n")
+      .filter((line) => line.startsWith("│"))
+      .join("\n");
+    assert.doesNotMatch(listBodyAfterRemove, /clean-wt/, "list refreshes live after in-overlay remove");
+    assert.match(listAfterRemove, /Removed worktree.*clean-wt/, "inline removal confirmation persists on list");
     assert.ok(res.notifications.some((n) => n.msg.includes("Copied worktree path")));
     assert.ok(res.notifications.some((n) => n.msg.includes("Pruned 1 stale worktree")));
     assert.ok(res.notifications.some((n) => n.msg.includes("Removed worktree")));
@@ -1381,39 +1386,41 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
   });
 
   describe("openWorktreeOverlay in-overlay Cancel / Force remove prompts (#1750, #2030)", () => {
-    it("list view 'd' on dirty worktree pushes in-overlay Cancel / Force remove choice and only runs --force on Force remove", async () => {
-      const gitRemoveCalls: string[][] = [];
+    const makeDirtyRunner = (wtName: string, statusLine: string, onRemoved: () => void, gitRemoveCalls: string[][]): GitAsyncRunner => {
       let dirtyRemoved = false;
-      const runner: GitAsyncRunner = async (args, cwd) => {
+      return async (args, cwd) => {
         if (args[0] === "worktree" && args[1] === "list") {
           const base = "worktree /repo\nHEAD aaaa\nbranch refs/heads/main\n";
-          const dirty = "\nworktree /repo/.worktrees/dirty-wt\nHEAD bbbb\nbranch refs/heads/feat/dirty\n";
+          const dirty = `\nworktree /repo/.worktrees/${wtName}\nHEAD bbbb\nbranch refs/heads/feat/${wtName}\n`;
           return { stdout: dirtyRemoved ? base : base + dirty, stderr: "", code: 0 };
         }
+        if (args[0] === "log") return { stdout: "wip", stderr: "", code: 0 };
         if (args[0] === "status") {
-          return { stdout: cwd === "/repo/.worktrees/dirty-wt" ? " M a.ts\n?? b.ts\n" : "", stderr: "", code: 0 };
+          return { stdout: cwd === `/repo/.worktrees/${wtName}` ? statusLine : "", stderr: "", code: 0 };
         }
         if (args[0] === "worktree" && args[1] === "remove") {
           gitRemoveCalls.push(args);
-          if (args.includes("--force")) dirtyRemoved = true;
+          if (args.includes("--force")) {
+            dirtyRemoved = true;
+            onRemoved();
+          }
           return { stdout: "", stderr: "", code: 0 };
         }
         return { stdout: "", stderr: "", code: 0 };
       };
+    };
+
+    it("defaults list view dirty-worktree force-remove choice to Cancel with zero git calls on Enter", async () => {
+      const gitRemoveCalls: string[][] = [];
+      let dirtyRemoved = false;
+      const runner = makeDirtyRunner("dirty-wt", " M a.ts\n?? b.ts\n", () => { dirtyRemoved = true; }, gitRemoveCalls);
 
       let choiceFrame = "";
       const res = await driveWorktreeOverlay({ runner }, async (comp, render) => {
         comp.handleInput?.("j"); // dirty-wt
-        // First press 'd': default choice is Cancel -> pressing Enter cancels with 0 git calls
         comp.handleInput?.("d");
         choiceFrame = render();
-        comp.handleInput?.("\r");
-        await flushOverlayAsync();
-        assert.equal(gitRemoveCalls.length, 0, "default Enter on force-remove choice must cancel");
-
-        // Second press 'd': choose Force remove ('f' shortcut)
-        comp.handleInput?.("d");
-        comp.handleInput?.("f");
+        comp.handleInput?.("\r"); // default choice is Cancel
         await flushOverlayAsync();
       });
 
@@ -1424,20 +1431,70 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
       assert.match(choiceFrame, /dirty-wt/);
       assert.match(choiceFrame, /2 uncommitted changes/);
       assert.match(choiceFrame, /Cancel/);
-      assert.equal(gitRemoveCalls.length, 1);
-      assert.deepEqual(gitRemoveCalls[0], ["worktree", "remove", "--force", "/repo/.worktrees/dirty-wt"]);
+      assert.equal(gitRemoveCalls.length, 0);
+      assert.equal(dirtyRemoved, false);
+    });
+
+    it("runs git worktree remove --force when Force remove is chosen for a dirty worktree in list view", async () => {
+      const gitRemoveCalls: string[][] = [];
+      let dirtyRemoved = false;
+      const runner = makeDirtyRunner("dirty-wt", " M a.ts\n?? b.ts\n", () => { dirtyRemoved = true; }, gitRemoveCalls);
+
+      const res = await driveWorktreeOverlay({ runner }, async (comp) => {
+        comp.handleInput?.("j"); // dirty-wt
+        comp.handleInput?.("d");
+        comp.handleInput?.("f"); // Force remove shortcut
+        await flushOverlayAsync();
+      });
+
+      assert.equal(res.customCalls, 1, "must never exit/reopen ctx.ui.custom");
+      assert.equal(res.confirmCalls, 0);
+      assert.equal(res.selectCalls, 0);
+      assert.deepEqual(gitRemoveCalls, [["worktree", "remove", "--force", "/repo/.worktrees/dirty-wt"]]);
       assert.equal(dirtyRemoved, true);
       assert.ok(res.notifications.some((n) => n.level === "info" && n.msg.includes("Removed worktree")));
     });
 
-    it("list view 'd' pushes in-overlay Cancel / Force remove when non-force git remove fails with --force error, and never prompts on hard-blocked", async () => {
+    it("warns inline without opening a prompt when list view 'd' targets a hard-blocked locked worktree", async () => {
+      const gitRemoveCalls: string[][] = [];
+      const runner: GitAsyncRunner = async (args) => {
+        if (args[0] === "worktree" && args[1] === "list") {
+          return {
+            stdout:
+              "worktree /repo\nHEAD aaaa\nbranch refs/heads/main\n\n" +
+              "worktree /repo/.worktrees/locked-wt\nHEAD cccc\nbranch refs/heads/feat/locked\nlocked CI\n",
+            stderr: "",
+            code: 0,
+          };
+        }
+        if (args[0] === "status") return { stdout: "", stderr: "", code: 0 };
+        if (args[0] === "worktree" && args[1] === "remove") {
+          gitRemoveCalls.push(args);
+          return { stdout: "", stderr: "", code: 0 };
+        }
+        return { stdout: "", stderr: "", code: 0 };
+      };
+
+      const res = await driveWorktreeOverlay({ runner }, async (comp, render) => {
+        comp.handleInput?.("j"); // locked-wt
+        comp.handleInput?.("d");
+        await flushOverlayAsync();
+        assert.doesNotMatch(render(), /Remove worktree\?|Force remove/);
+      });
+
+      assert.equal(res.customCalls, 1);
+      assert.equal(res.confirmCalls, 0);
+      assert.equal(res.selectCalls, 0);
+      assert.deepEqual(gitRemoveCalls, []);
+      assert.ok(res.notifications.some((n) => n.level === "warning" && /locked/i.test(n.msg)));
+    });
+
+    it("escalates to in-overlay Force remove choice when non-force git remove fails with --force error", async () => {
       const gitRemoveCalls: string[][] = [];
       let wtRemoved = false;
       const runner: GitAsyncRunner = async (args) => {
         if (args[0] === "worktree" && args[1] === "list") {
-          const base =
-            "worktree /repo\nHEAD aaaa\nbranch refs/heads/main\n\n" +
-            "worktree /repo/.worktrees/locked-wt\nHEAD cccc\nbranch refs/heads/feat/locked\nlocked CI\n";
+          const base = "worktree /repo\nHEAD aaaa\nbranch refs/heads/main\n";
           const raceWt = "\nworktree /repo/.worktrees/race-wt\nHEAD bbbb\nbranch refs/heads/feat/race\n";
           return { stdout: wtRemoved ? base : base + raceWt, stderr: "", code: 0 };
         }
@@ -1459,14 +1516,7 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
 
       let forceFrame = "";
       const res = await driveWorktreeOverlay({ runner }, async (comp, render) => {
-        // Row 1: locked-wt (hard-blocked) -> warn inline, never push prompt
-        comp.handleInput?.("j");
-        comp.handleInput?.("d");
-        await flushOverlayAsync();
-        assert.doesNotMatch(render(), /Remove worktree\?|Force remove/);
-
-        // Row 2: race-wt (clean pre-check -> confirm -> git --force error -> in-overlay Force remove choice)
-        comp.handleInput?.("j");
+        comp.handleInput?.("j"); // race-wt
         comp.handleInput?.("d");
         assert.match(render(), /Remove worktree\?/);
         comp.handleInput?.("y");
@@ -1480,7 +1530,6 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
       assert.equal(res.customCalls, 1);
       assert.equal(res.confirmCalls, 0);
       assert.equal(res.selectCalls, 0);
-      assert.ok(res.notifications.some((n) => n.level === "warning" && /locked/i.test(n.msg)));
       assert.match(forceFrame, /race-wt/);
       assert.match(forceFrame, /use --force/);
       assert.deepEqual(gitRemoveCalls, [
@@ -1490,43 +1539,19 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
       assert.equal(wtRemoved, true);
     });
 
-    it("detail view 'd' on dirty worktree pushes in-overlay Cancel / Force remove choice and respects user choice", async () => {
+    it("cancels detail view dirty-worktree force-remove choice on Esc without removing", async () => {
       const gitRemoveCalls: string[][] = [];
       let dirtyRemoved = false;
-      const runner: GitAsyncRunner = async (args, cwd) => {
-        if (args[0] === "worktree" && args[1] === "list") {
-          const base = "worktree /repo\nHEAD aaaa\nbranch refs/heads/main\n";
-          const dirty = "\nworktree /repo/.worktrees/dirty-detail\nHEAD bbbb\nbranch refs/heads/feat/detail\n";
-          return { stdout: dirtyRemoved ? base : base + dirty, stderr: "", code: 0 };
-        }
-        if (args[0] === "log") return { stdout: "wip", stderr: "", code: 0 };
-        if (args[0] === "status") {
-          return { stdout: cwd === "/repo/.worktrees/dirty-detail" ? " M file.ts\n" : "", stderr: "", code: 0 };
-        }
-        if (args[0] === "worktree" && args[1] === "remove") {
-          gitRemoveCalls.push(args);
-          if (args.includes("--force")) dirtyRemoved = true;
-          return { stdout: "", stderr: "", code: 0 };
-        }
-        return { stdout: "", stderr: "", code: 0 };
-      };
+      const runner = makeDirtyRunner("dirty-detail", " M file.ts\n", () => { dirtyRemoved = true; }, gitRemoveCalls);
 
       let choiceFrame = "";
       const res = await driveWorktreeOverlay({ runner }, async (comp, render) => {
         comp.handleInput?.("j"); // dirty-detail
         comp.handleInput?.("\r"); // open detail in-place
         await flushOverlayAsync();
-
-        // First 'd': Esc cancels force-remove choice and stays in detail view
         comp.handleInput?.("d");
         choiceFrame = render();
-        comp.handleInput?.("\x1b");
-        await flushOverlayAsync();
-        assert.equal(gitRemoveCalls.length, 0);
-
-        // Second 'd': choose Force remove ('f') -> removes and pops back to list
-        comp.handleInput?.("d");
-        comp.handleInput?.("f");
+        comp.handleInput?.("\x1b"); // cancel force choice
         await flushOverlayAsync();
       });
 
@@ -1537,8 +1562,32 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
       assert.match(choiceFrame, /1 uncommitted change/);
       assert.match(choiceFrame, /Cancel/);
       assert.match(choiceFrame, /Force remove/);
+      assert.equal(gitRemoveCalls.length, 0);
+      assert.equal(dirtyRemoved, false);
+    });
+
+    it("force-removes dirty worktree from detail view with inline list confirmation on pop", async () => {
+      const gitRemoveCalls: string[][] = [];
+      let dirtyRemoved = false;
+      const runner = makeDirtyRunner("dirty-detail", " M file.ts\n", () => { dirtyRemoved = true; }, gitRemoveCalls);
+
+      let listFrameAfterPop = "";
+      const res = await driveWorktreeOverlay({ runner }, async (comp, render) => {
+        comp.handleInput?.("j"); // dirty-detail
+        comp.handleInput?.("\r"); // open detail in-place
+        await flushOverlayAsync();
+        comp.handleInput?.("d");
+        comp.handleInput?.("f"); // Force remove
+        await flushOverlayAsync();
+        listFrameAfterPop = render();
+      });
+
+      assert.equal(res.customCalls, 1);
+      assert.equal(res.confirmCalls, 0);
+      assert.equal(res.selectCalls, 0);
       assert.deepEqual(gitRemoveCalls, [["worktree", "remove", "--force", "/repo/.worktrees/dirty-detail"]]);
       assert.equal(dirtyRemoved, true);
+      assert.match(listFrameAfterPop, /Removed worktree/, "removal confirmation persists as inline list banner after detail pops");
       assert.ok(res.notifications.some((n) => n.level === "info" && n.msg.includes("Removed worktree")));
     });
 
@@ -1584,6 +1633,156 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
         false,
         `cancelling force prompt must never claim removal, got: ${JSON.stringify(res.notifications)}`,
       );
+    });
+
+    it("prevents overlapping list removal with a concurrent detail removal on the same worktree", async () => {
+      let releaseRemove!: () => void;
+      const removeGate = new Promise<void>((r) => { releaseRemove = r; });
+      const gitRemoveCalls: string[][] = [];
+      let removed = false;
+      const runner: GitAsyncRunner = async (args) => {
+        if (args[0] === "worktree" && args[1] === "list") {
+          const base = "worktree /repo\nHEAD aaaa\nbranch refs/heads/main\n";
+          const wt = "\nworktree /repo/.worktrees/slow-wt\nHEAD bbbb\nbranch refs/heads/feat/slow\n";
+          return { stdout: removed ? base : base + wt, stderr: "", code: 0 };
+        }
+        if (args[0] === "log") return { stdout: "init", stderr: "", code: 0 };
+        if (args[0] === "status") return { stdout: "", stderr: "", code: 0 };
+        if (args[0] === "worktree" && args[1] === "remove") {
+          gitRemoveCalls.push(args);
+          await removeGate;
+          removed = true;
+          return { stdout: "", stderr: "", code: 0 };
+        }
+        return { stdout: "", stderr: "", code: 0 };
+      };
+
+      const res = await driveWorktreeOverlay({ runner }, async (comp, render) => {
+        comp.handleInput?.("j"); // slow-wt
+        comp.handleInput?.("d"); // open confirm
+        comp.handleInput?.("y"); // start background list removal (blocked on removeGate)
+        await flushOverlayAsync();
+        comp.handleInput?.("\r"); // push detail view while list removal is still running
+        await flushOverlayAsync();
+        comp.handleInput?.("d"); // attempt second removal from detail view
+        assert.doesNotMatch(render(), /Remove worktree\?/, "detail 'd' must not open a second confirm while list removal is in flight");
+        releaseRemove();
+        await flushOverlayAsync();
+      });
+
+      assert.equal(gitRemoveCalls.length, 1, "only one git worktree remove must execute");
+      assert.ok(res.notifications.some((n) => n.msg.includes("already in progress")));
+    });
+
+    it("renders an error with retry guidance when initial detail load rejects", async () => {
+      const runner: GitAsyncRunner = async (args) => {
+        if (args[0] === "worktree" && args[1] === "list") {
+          return {
+            stdout: "worktree /repo\nHEAD aaaa\nbranch refs/heads/main\n\nworktree /repo/.worktrees/err-wt\nHEAD bbbb\nbranch refs/heads/feat/err\n",
+            stderr: "",
+            code: 0,
+          };
+        }
+        if (args[0] === "log") throw new Error("git log boom");
+        if (args[0] === "status") return { stdout: "", stderr: "", code: 0 };
+        return { stdout: "", stderr: "", code: 0 };
+      };
+
+      let detailFrame = "";
+      await driveWorktreeOverlay({ runner }, async (comp, render) => {
+        comp.handleInput?.("j");
+        comp.handleInput?.("\r");
+        await flushOverlayAsync();
+        detailFrame = render();
+      });
+
+      assert.doesNotMatch(detailFrame, /Loading worktree details/);
+      assert.match(detailFrame, /Failed to load worktree details: git log boom/);
+      assert.match(detailFrame, /Press r to retry/);
+    });
+
+    it("ignores stale initial detail results when a newer detail refresh finishes first", async () => {
+      let releaseInitialLog!: (val: { stdout: string; stderr: string; code: number }) => void;
+      const initialLogPromise = new Promise<{ stdout: string; stderr: string; code: number }>((r) => {
+        releaseInitialLog = r;
+      });
+      let logCallCount = 0;
+      const runner: GitAsyncRunner = async (args) => {
+        if (args[0] === "worktree" && args[1] === "list") {
+          return {
+            stdout: "worktree /repo\nHEAD aaaa\nbranch refs/heads/main\n\nworktree /repo/.worktrees/race-det\nHEAD bbbb\nbranch refs/heads/feat/det\n",
+            stderr: "",
+            code: 0,
+          };
+        }
+        if (args[0] === "log") {
+          logCallCount++;
+          if (logCallCount === 1) return initialLogPromise;
+          return { stdout: "fresh refreshed commit", stderr: "", code: 0 };
+        }
+        if (args[0] === "status") return { stdout: "", stderr: "", code: 0 };
+        return { stdout: "", stderr: "", code: 0 };
+      };
+
+      let finalFrame = "";
+      await driveWorktreeOverlay({ runner }, async (comp, render) => {
+        comp.handleInput?.("j");
+        comp.handleInput?.("\r"); // starts slow initial log load (call #1)
+        await flushOverlayAsync(2);
+        comp.handleInput?.("r"); // triggers fast refresh log load (call #2)
+        await flushOverlayAsync();
+        assert.match(render(), /fresh refreshed commit/);
+        releaseInitialLog({ stdout: "stale initial commit", stderr: "", code: 0 });
+        await flushOverlayAsync();
+        finalFrame = render();
+      });
+
+      assert.match(finalFrame, /fresh refreshed commit/);
+      assert.doesNotMatch(finalFrame, /stale initial commit/);
+    });
+
+    it("shows empty-state message in list overlay when repository disappears on refresh", async () => {
+      let vanished = false;
+      const runner: GitAsyncRunner = async (args) => {
+        if (args[0] === "worktree" && args[1] === "list") {
+          return vanished
+            ? { stdout: "", stderr: "fatal: not a git repository", code: 128 }
+            : { stdout: "worktree /repo\nHEAD aaaa\nbranch refs/heads/main\n", stderr: "", code: 0 };
+        }
+        return { stdout: "", stderr: "", code: 0 };
+      };
+
+      let frameAfterVanish = "";
+      await driveWorktreeOverlay({ runner }, async (comp, render) => {
+        vanished = true;
+        comp.handleInput?.("r");
+        await flushOverlayAsync();
+        frameAfterVanish = render();
+      });
+
+      assert.match(frameAfterVanish, /Not in a git repository \(no worktrees found\)\./);
+    });
+
+    it("surfaces an inline error notice when a list refresh operation rejects", async () => {
+      let listCalls = 0;
+      const runner: GitAsyncRunner = async (args) => {
+        if (args[0] === "worktree" && args[1] === "list") {
+          listCalls++;
+          if (listCalls > 1) throw new Error("git binary missing");
+          return { stdout: "worktree /repo\nHEAD aaaa\nbranch refs/heads/main\n", stderr: "", code: 0 };
+        }
+        return { stdout: "", stderr: "", code: 0 };
+      };
+
+      let frameAfterFail = "";
+      const res = await driveWorktreeOverlay({ runner }, async (comp, render) => {
+        comp.handleInput?.("r");
+        await flushOverlayAsync();
+        frameAfterFail = render();
+      });
+
+      assert.match(frameAfterFail, /Worktree refresh failed: git binary missing/);
+      assert.ok(res.notifications.some((n) => n.level === "error" && n.msg.includes("git binary missing")));
     });
   });
 });

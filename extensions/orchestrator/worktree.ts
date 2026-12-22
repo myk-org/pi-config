@@ -6,7 +6,7 @@
 import { lstatSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
-import { hyperlink, isKeyRelease, truncateToWidth, type TUI, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
+import { hyperlink, isKeyRelease, truncateToWidth, type TUI } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { hasInteractiveTui, isBrowserDispatch, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createLogger, type Logger } from "../shared/logger.js";
@@ -24,14 +24,19 @@ import {
   DEFAULT_NOTICE_MS,
   InOverlayChoiceView,
   InOverlayConfirmView,
+  OVERLAY_OPTS,
+  OverlayListDashboard,
   OverlayScrollDetail,
   bulkResultMessage,
   matchesOverlayKey,
   openListDetailOverlay,
+  selectionIndexFor,
+  type OverlayListSpec,
   type OverlayNotice,
   type OverlayNoticeLevel,
   type OverlayNotify,
   type OverlayRowParts,
+  type OverlaySelection,
   type OverlayStackComponent,
   type OverlayViewContext,
 } from "./overlay-dashboard.js";
@@ -160,6 +165,18 @@ export async function loadWorktreeViews(
 ): Promise<WorktreeView[]> {
   const res = await loadWorktreeViewsChecked(cwd, deps, forceRefresh, opts);
   return res.views;
+}
+
+async function loadWorktreeViewsOrThrow(
+  cwd: string,
+  deps: Pick<WorktreeDeps, "runGitAsync" | "readLivePeers" | "inspectLivePeers" | "fetchOpenPrs"> = {},
+  opts: { forceRefreshPrs?: boolean; strictPeers?: boolean } = {},
+): Promise<WorktreeView[]> {
+  const checked = await loadWorktreeViewsChecked(cwd, deps, true, opts);
+  if (!checked.ok) {
+    throw new Error(checked.error || "Failed to list worktrees");
+  }
+  return checked.views;
 }
 
 export interface WorktreeDetailInfo {
@@ -991,6 +1008,7 @@ interface WorktreeRemoveFlowOutcome {
   executedAny: boolean;
   singleOk: boolean;
   needsRefresh: boolean;
+  notice?: OverlayNotice;
 }
 
 async function runWorktreeRemoveFlow(options: {
@@ -1021,7 +1039,7 @@ async function runWorktreeRemoveFlow(options: {
             .map((b) => `${displayWorktreePath(b.wt.path, ctx.cwd)} (${b.reason})`)
             .join("; ")}`;
     notify(msg, "warning");
-    return { executedAny: false, singleOk: false, needsRefresh: false };
+    return { executedAny: false, singleOk: false, needsRefresh: false, notice: { message: msg, level: "warning" } };
   }
 
   if (removable.length > 0) {
@@ -1099,31 +1117,34 @@ async function runWorktreeRemoveFlow(options: {
     return { executedAny: false, singleOk: false, needsRefresh: needsRefreshAfterCancel };
   }
 
+  let notice: OverlayNotice | undefined;
   if (isSingleTarget) {
     if (singleResult) {
-      notify(singleResult.message, singleResult.ok ? "info" : "warning");
+      const level: OverlayNoticeLevel = singleResult.ok ? "info" : "warning";
+      notice = { message: singleResult.message, level };
+      notify(singleResult.message, level);
     }
   } else {
     const total = targets.length;
     log.info("worktree_bulk_remove", { total, failed: failed.length });
-    notify(
-      bulkResultMessage("removed", "worktree", total, failed),
-      failed.length === 0 ? "info" : "warning",
-    );
+    const message = bulkResultMessage("removed", "worktree", total, failed);
+    const level: OverlayNoticeLevel = failed.length === 0 ? "info" : "warning";
+    notice = { message, level };
+    notify(message, level);
   }
 
-  return { executedAny, singleOk: !!singleResult?.ok, needsRefresh: true };
+  return { executedAny, singleOk: !!singleResult?.ok, needsRefresh: true, notice };
 }
 
 class WorktreeDetailView implements OverlayStackComponent {
   private currentWt: WorktreeView;
   private detail: WorktreeDetailInfo | null = null;
+  private detailError: string | null = null;
+  private detailLoadGen = 0;
   private readonly scrollDetail: OverlayScrollDetail;
-  private activePrompt: { component: OverlayStackComponent; onPop?: () => void } | null = null;
   private notice: OverlayNotice | undefined;
   private noticeTimer: ReturnType<typeof setTimeout> | undefined;
   private disposed = false;
-  private busy = false;
   private rowsProvider: () => number;
 
   constructor(
@@ -1135,8 +1156,11 @@ class WorktreeDetailView implements OverlayStackComponent {
     private readonly tui: TUI,
     private readonly theme: Theme,
     private readonly done: (value: null) => void,
+    private readonly pushPrompt: PushOverlayPrompt,
+    private readonly busyState: { active: boolean },
     private readonly onViewsUpdated: (views: WorktreeView[]) => void,
-    private readonly track: (promise: Promise<void>) => void,
+    private readonly setListNotice: (message: string, level: OverlayNoticeLevel) => void,
+    private readonly track: (promise: Promise<void>, onError?: (errMsg: string) => void) => void,
   ) {
     this.currentWt = wt;
     this.rowsProvider = () => this.tui.terminal.rows || 30;
@@ -1150,10 +1174,16 @@ class WorktreeDetailView implements OverlayStackComponent {
           const tagStr = tags ? ` ${t.fg("dim", tags)}` : "";
           return `${t.fg("accent", t.bold(formatWorktreeLabel(this.currentWt)))}${tagStr}`;
         },
-        getBodyLines: (t) =>
-          this.detail
-            ? buildWorktreeDetailLines(this.currentWt, this.detail, t)
-            : [t.fg("dim", "Loading worktree details…")],
+        getBodyLines: (t) => {
+          if (this.detail) return buildWorktreeDetailLines(this.currentWt, this.detail, t);
+          if (this.detailError) {
+            return [
+              t.fg("error", `Failed to load worktree details: ${this.detailError}`),
+              t.fg("dim", "Press r to retry."),
+            ];
+          }
+          return [t.fg("dim", "Loading worktree details…")];
+        },
         onKey: (key) => this.handleDetailKey(key),
       },
       done,
@@ -1163,7 +1193,6 @@ class WorktreeDetailView implements OverlayStackComponent {
 
   setRowsProvider(getRows: () => number): void {
     this.rowsProvider = getRows;
-    this.activePrompt?.component.setRowsProvider?.(getRows);
   }
 
   private readonly emitNotice: OverlayNotify = (message, level: OverlayNoticeLevel = "info") => {
@@ -1194,46 +1223,40 @@ class WorktreeDetailView implements OverlayStackComponent {
     this.notice = undefined;
   }
 
-  private readonly pushPrompt: PushOverlayPrompt = (factory, onPop) => {
-    if (this.disposed) return false;
-    if (this.activePrompt) {
-      const prev = this.activePrompt;
-      this.activePrompt = null;
-      prev.component.dispose?.();
-      prev.onPop?.();
-    }
-    const entry: { component: OverlayStackComponent; onPop?: () => void } = {
-      component: null as unknown as OverlayStackComponent,
-      onPop,
-    };
-    const pop = (): void => {
-      if (this.activePrompt !== entry) return;
-      this.activePrompt = null;
-      entry.component.dispose?.();
-      entry.onPop?.();
-      if (!this.disposed) {
-        this.invalidate();
-        this.tui.requestRender(true);
-      }
-    };
-    const component = factory(this.theme, pop);
-    component.setRowsProvider?.(this.rowsProvider);
-    entry.component = component;
-    this.activePrompt = entry;
-    this.invalidate();
-    this.tui.requestRender(true);
-    return true;
-  };
-
   private async loadDetailFor(wt: WorktreeView): Promise<void> {
+    const gen = ++this.detailLoadGen;
     try {
       const loaded = await loadWorktreeDetail(wt, this.runner);
-      if (this.disposed || !isLiveExtensionCtx(this.ctx) || this.currentWt.path !== wt.path) return;
+      if (
+        gen !== this.detailLoadGen ||
+        this.disposed ||
+        !isLiveExtensionCtx(this.ctx) ||
+        this.currentWt.path !== wt.path
+      ) {
+        return;
+      }
       this.detail = loaded;
+      this.detailError = null;
       this.invalidate();
       this.tui.requestRender(true);
     } catch (e: any) {
-      log.warn("worktree_detail_load_failed", { path: wt.path, error: e?.message || String(e) });
+      const errMsg = e?.message || String(e);
+      log.warn("worktree_detail_load_failed", { path: wt.path, error: errMsg });
+      if (
+        gen !== this.detailLoadGen ||
+        this.disposed ||
+        !isLiveExtensionCtx(this.ctx) ||
+        this.currentWt.path !== wt.path
+      ) {
+        return;
+      }
+      this.detailError = errMsg;
+      if (this.detail) {
+        this.emitNotice(`Failed to refresh worktree details: ${errMsg}`, "error");
+      } else {
+        this.invalidate();
+        this.tui.requestRender(true);
+      }
     }
   }
 
@@ -1254,21 +1277,25 @@ class WorktreeDetailView implements OverlayStackComponent {
             this.emitNotice(`Copy unavailable (${res.error}) — path: ${targetPath}`, "warning");
           }
         })(),
+        (errMsg) => this.emitNotice(`Copy failed: ${errMsg}`, "error"),
       );
       return "redraw";
     }
 
     if (matchesOverlayKey(key, "r")) {
-      if (this.busy) {
+      if (this.busyState.active) {
         this.emitNotice("Worktree operation already in progress…", "info");
         return "redraw";
       }
       const targetPath = this.currentWt.path;
-      this.busy = true;
+      this.busyState.active = true;
+      if (!this.detail) {
+        this.detailError = null;
+      }
       this.track(
         (async () => {
           try {
-            const fresh = await loadWorktreeViews(this.ctx.cwd, this.deps, true, {
+            const fresh = await loadWorktreeViewsOrThrow(this.ctx.cwd, this.deps, {
               forceRefreshPrs: true,
               strictPeers: true,
             });
@@ -1277,61 +1304,58 @@ class WorktreeDetailView implements OverlayStackComponent {
             if (this.disposed) return;
             const match = fresh.find((w) => w.path === targetPath);
             if (!match) {
+              this.setListNotice(`Worktree no longer exists: ${displayWorktreePath(targetPath, this.ctx.cwd)}`, "warning");
               this.done(null);
               return;
             }
             this.currentWt = match;
-            this.detail = await loadWorktreeDetail(match, this.runner);
-            if (!this.disposed && isLiveExtensionCtx(this.ctx)) {
-              this.invalidate();
-              this.tui.requestRender(true);
-            }
+            await this.loadDetailFor(match);
           } finally {
-            this.busy = false;
+            this.busyState.active = false;
           }
         })(),
+        (errMsg) => this.emitNotice(`Worktree refresh failed: ${errMsg}`, "error"),
       );
       return "redraw";
     }
 
     if (matchesOverlayKey(key, "p")) {
-      if (this.busy) {
+      if (this.busyState.active) {
         this.emitNotice("Worktree operation already in progress…", "info");
         return "redraw";
       }
       const targetPath = this.currentWt.path;
-      this.busy = true;
+      this.busyState.active = true;
       this.track(
         (async () => {
           try {
             const pruned = await runWorktreePrune(this.ctx.cwd, this.deps);
             if (!isLiveExtensionCtx(this.ctx)) return;
-            this.emitNotice(pruned.message, pruned.ok ? "info" : "warning");
-            const fresh = await loadWorktreeViews(this.ctx.cwd, this.deps, true, { strictPeers: true });
+            const pruneLevel: OverlayNoticeLevel = pruned.ok ? "info" : "warning";
+            this.emitNotice(pruned.message, pruneLevel);
+            const fresh = await loadWorktreeViewsOrThrow(this.ctx.cwd, this.deps, { strictPeers: true });
             if (!isLiveExtensionCtx(this.ctx)) return;
             this.onViewsUpdated(fresh);
             if (this.disposed) return;
             const match = fresh.find((w) => w.path === targetPath);
             if (!match) {
+              this.setListNotice(pruned.message, pruneLevel);
               this.done(null);
               return;
             }
             this.currentWt = match;
-            this.detail = await loadWorktreeDetail(match, this.runner);
-            if (!this.disposed && isLiveExtensionCtx(this.ctx)) {
-              this.invalidate();
-              this.tui.requestRender(true);
-            }
+            await this.loadDetailFor(match);
           } finally {
-            this.busy = false;
+            this.busyState.active = false;
           }
         })(),
+        (errMsg) => this.emitNotice(`Worktree prune failed: ${errMsg}`, "error"),
       );
       return "redraw";
     }
 
     if (matchesOverlayKey(key, "d")) {
-      if (this.busy) {
+      if (this.busyState.active) {
         this.emitNotice("Worktree operation already in progress…", "info");
         return "redraw";
       }
@@ -1341,7 +1365,7 @@ class WorktreeDetailView implements OverlayStackComponent {
         this.emitNotice(guard.reason, "warning");
         return "redraw";
       }
-      this.busy = true;
+      this.busyState.active = true;
       this.track(
         (async () => {
           try {
@@ -1354,29 +1378,25 @@ class WorktreeDetailView implements OverlayStackComponent {
               isActive: () => !this.disposed,
             });
             if (!outcome.needsRefresh || !isLiveExtensionCtx(this.ctx)) return;
-            const fresh = await loadWorktreeViews(this.ctx.cwd, this.deps, true, { strictPeers: true });
+            const fresh = await loadWorktreeViewsOrThrow(this.ctx.cwd, this.deps, { strictPeers: true });
             if (!isLiveExtensionCtx(this.ctx)) return;
             this.onViewsUpdated(fresh);
             if (this.disposed) return;
-            if (outcome.singleOk) {
-              this.done(null);
-              return;
-            }
             const match = fresh.find((w) => w.path === wt.path);
-            if (!match) {
+            if (outcome.singleOk || !match) {
+              if (outcome.notice) {
+                this.setListNotice(outcome.notice.message, outcome.notice.level);
+              }
               this.done(null);
               return;
             }
             this.currentWt = match;
-            this.detail = await loadWorktreeDetail(match, this.runner);
-            if (!this.disposed && isLiveExtensionCtx(this.ctx)) {
-              this.invalidate();
-              this.tui.requestRender(true);
-            }
+            await this.loadDetailFor(match);
           } finally {
-            this.busy = false;
+            this.busyState.active = false;
           }
         })(),
+        (errMsg) => this.emitNotice(`Worktree remove failed: ${errMsg}`, "error"),
       );
       return "redraw";
     }
@@ -1386,29 +1406,11 @@ class WorktreeDetailView implements OverlayStackComponent {
 
   handleInput(data: string): void {
     if (isKeyRelease(data)) return;
-    if (this.activePrompt) {
-      this.activePrompt.component.handleInput?.(data);
-      if (!this.disposed) {
-        this.invalidate();
-        this.tui.requestRender(true);
-      }
-      return;
-    }
     this.clearNotice();
     this.scrollDetail.handleInput(data);
   }
 
-  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-    if (this.activePrompt) {
-      return this.activePrompt.component.handleMouse?.(event);
-    }
-    return undefined;
-  }
-
   render(width: number): string[] {
-    if (this.activePrompt) {
-      return [...this.activePrompt.component.render(width)];
-    }
     const lines = [...this.scrollDetail.render(width)];
     if (this.notice && lines.length < this.rowsProvider()) {
       const color =
@@ -1430,18 +1432,12 @@ class WorktreeDetailView implements OverlayStackComponent {
 
   invalidate(): void {
     this.scrollDetail.invalidate();
-    this.activePrompt?.component.invalidate();
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     this.clearNotice();
-    if (this.activePrompt) {
-      const prompt = this.activePrompt;
-      this.activePrompt = null;
-      prompt.component.dispose?.();
-    }
     this.scrollDetail.dispose();
   }
 }
@@ -1452,26 +1448,27 @@ export async function openWorktreeOverlay(
   deps: WorktreeDeps = {},
 ): Promise<void> {
   if (!hasInteractiveTui(ctx)) return;
-  const openOverlay = deps.openOverlay ?? openListDetailOverlay;
   const runner = deps.runGitAsync ?? runGitAsync;
   const copyFn = deps.copyToClipboard ?? copyTextToClipboard;
+  const emptyMessage = "Not in a git repository (no worktrees found).";
 
   let views = await loadWorktreeViews(ctx.cwd, deps, true, { strictPeers: true });
   if (!isLiveExtensionCtx(ctx)) return;
   if (views.length === 0) {
-    safeNotify(ctx, "Not in a git repository (no worktrees found).", "info");
+    safeNotify(ctx, emptyMessage, "info");
     return;
   }
 
   const initialSelectionId: string | undefined = views.find((w) => w.isCurrent)?.id ?? views[0]?.id;
   let overlayClosed = false;
-  let listBusy = false;
+  // Shared across list and detail views so a background list removal cannot overlap with detail `d`/`r`/`p`.
+  const busyState = { active: false };
   const inFlight = new Set<Promise<void>>();
-  const track = (promise: Promise<void>): void => {
+  const track = (promise: Promise<void>, onError?: (errMsg: string) => void): void => {
     const wrapped = promise.catch((err: unknown) => {
-      log.warn("worktree_overlay_async_failed", {
-        error: err instanceof Error ? err.message : String(err),
-      });
+      const errMsg = err instanceof Error ? err.message : String(err);
+      log.warn("worktree_overlay_async_failed", { error: errMsg });
+      onError?.(errMsg);
     });
     inFlight.add(wrapped);
     void wrapped.finally(() => {
@@ -1482,133 +1479,188 @@ export async function openWorktreeOverlay(
   const pushOnViewStack = (viewCtx: OverlayViewContext): PushOverlayPrompt => (factory, onPop) =>
     viewCtx.stack.push((childCtx) => factory(childCtx.theme, childCtx.pop), onPop ? { onPop } : undefined);
 
+  const listSpec: OverlayListSpec<string, WorktreeView> = {
+    title: "Worktrees",
+    countLabel: (items) => {
+      const linked = countLinkedWorktrees(items);
+      return `${items.length} worktree${items.length === 1 ? "" : "s"} (${linked} linked)`;
+    },
+    borderTitle: (items) => {
+      const linked = countLinkedWorktrees(items);
+      const dirty = items.filter((w) => (w.dirty?.total ?? 0) > 0).length;
+      return `worktrees · ${linked} linked${dirty > 0 ? ` · ${dirty} dirty` : ""}`;
+    },
+    emptyBody: emptyMessage,
+    footerHints: "↑↓/jk navigate · Space select · d/x remove · p prune · r refresh · Enter detail · Esc close",
+    listItems: () => views,
+    rowParts: (wt, theme) => buildWorktreeRowParts(wt, ctx.cwd, theme),
+    selectable: true,
+    onKey: (key, wt, selected, notify, viewCtx) => {
+      if (matchesOverlayKey(key, "d") || matchesOverlayKey(key, "x")) {
+        const targets = selected.length > 0 ? [...selected] : wt ? [wt] : [];
+        if (targets.length === 0) return false;
+        if (busyState.active) {
+          notify("Worktree operation already in progress…", "info");
+          return "redraw";
+        }
+        if (!viewCtx) return false;
+        busyState.active = true;
+        track(
+          (async () => {
+            try {
+              const outcome = await runWorktreeRemoveFlow({
+                ctx,
+                deps,
+                targets,
+                pushPrompt: pushOnViewStack(viewCtx),
+                notify,
+                isActive: () => !overlayClosed,
+              });
+              if (!outcome.needsRefresh || !isLiveExtensionCtx(ctx)) return;
+              if (outcome.executedAny) {
+                viewCtx.clearSelection();
+              }
+              const fresh = await loadWorktreeViewsOrThrow(ctx.cwd, deps, { strictPeers: true });
+              if (!isLiveExtensionCtx(ctx)) return;
+              views = fresh;
+              if (!overlayClosed) {
+                viewCtx.stack.refresh();
+              }
+            } finally {
+              busyState.active = false;
+            }
+          })(),
+          (errMsg) => notify(`Worktree remove failed: ${errMsg}`, "error"),
+        );
+        return "redraw";
+      }
+      if (matchesOverlayKey(key, "r")) {
+        if (busyState.active) {
+          notify("Worktree operation already in progress…", "info");
+          return "redraw";
+        }
+        busyState.active = true;
+        track(
+          (async () => {
+            try {
+              const fresh = await loadWorktreeViewsOrThrow(ctx.cwd, deps, {
+                forceRefreshPrs: true,
+                strictPeers: true,
+              });
+              if (!isLiveExtensionCtx(ctx)) return;
+              views = fresh;
+              if (!overlayClosed) {
+                viewCtx?.stack.refresh();
+              }
+            } finally {
+              busyState.active = false;
+            }
+          })(),
+          (errMsg) => notify(`Worktree refresh failed: ${errMsg}`, "error"),
+        );
+        return "redraw";
+      }
+      if (matchesOverlayKey(key, "p")) {
+        if (busyState.active) {
+          notify("Worktree operation already in progress…", "info");
+          return "redraw";
+        }
+        busyState.active = true;
+        track(
+          (async () => {
+            try {
+              const pruned = await runWorktreePrune(ctx.cwd, deps);
+              if (!isLiveExtensionCtx(ctx)) return;
+              notify(pruned.message, pruned.ok ? "info" : "warning");
+              const fresh = await loadWorktreeViewsOrThrow(ctx.cwd, deps, { strictPeers: true });
+              if (!isLiveExtensionCtx(ctx)) return;
+              views = fresh;
+              if (!overlayClosed) {
+                viewCtx?.stack.refresh();
+              }
+            } finally {
+              busyState.active = false;
+            }
+          })(),
+          (errMsg) => notify(`Worktree prune failed: ${errMsg}`, "error"),
+        );
+        return "redraw";
+      }
+      return false;
+    },
+  };
+
   try {
-    await openOverlay<string, WorktreeView>(ctx, {
-      emptyMessage: "Not in a git repository (no worktrees found).",
-      initialSelectionId,
-      pushDetailInPlace: true,
-      listSpec: {
-        title: "Worktrees",
-        countLabel: (items) => {
-          const linked = countLinkedWorktrees(items);
-          return `${items.length} worktree${items.length === 1 ? "" : "s"} (${linked} linked)`;
-        },
-        borderTitle: (items) => {
-          const linked = countLinkedWorktrees(items);
-          const dirty = items.filter((w) => (w.dirty?.total ?? 0) > 0).length;
-          return `worktrees · ${linked} linked${dirty > 0 ? ` · ${dirty} dirty` : ""}`;
-        },
-        footerHints: "↑↓/jk navigate · Space select · d/x remove · p prune · r refresh · Enter detail · Esc close",
-        listItems: () => views,
-        rowParts: (wt, theme) => buildWorktreeRowParts(wt, ctx.cwd, theme),
-        selectable: true,
-        onKey: (key, wt, selected, notify, viewCtx) => {
-          if (matchesOverlayKey(key, "d") || matchesOverlayKey(key, "x")) {
-            const targets = selected.length > 0 ? [...selected] : wt ? [wt] : [];
-            if (targets.length === 0) return false;
-            if (listBusy) {
-              notify("Worktree operation already in progress…", "info");
-              return "redraw";
-            }
-            if (!viewCtx) return false;
-            listBusy = true;
-            track(
-              (async () => {
-                try {
-                  const outcome = await runWorktreeRemoveFlow({
-                    ctx,
-                    deps,
-                    targets,
-                    pushPrompt: pushOnViewStack(viewCtx),
-                    notify,
-                    isActive: () => !overlayClosed,
-                  });
-                  if (!outcome.needsRefresh || !isLiveExtensionCtx(ctx)) return;
-                  if (outcome.executedAny) {
-                    viewCtx.clearSelection();
-                  }
-                  const fresh = await loadWorktreeViews(ctx.cwd, deps, true, { strictPeers: true });
-                  if (!isLiveExtensionCtx(ctx)) return;
-                  views = fresh;
-                  if (!overlayClosed) {
-                    viewCtx.stack.refresh();
-                  }
-                } finally {
-                  listBusy = false;
-                }
-              })(),
-            );
-            return "redraw";
-          }
-          if (matchesOverlayKey(key, "r")) {
-            if (listBusy) {
-              notify("Worktree operation already in progress…", "info");
-              return "redraw";
-            }
-            listBusy = true;
-            track(
-              (async () => {
-                try {
-                  const fresh = await loadWorktreeViews(ctx.cwd, deps, true, {
-                    forceRefreshPrs: true,
-                    strictPeers: true,
-                  });
-                  if (!isLiveExtensionCtx(ctx)) return;
-                  views = fresh;
-                  if (!overlayClosed) {
-                    viewCtx?.stack.refresh();
-                  }
-                } finally {
-                  listBusy = false;
-                }
-              })(),
-            );
-            return "redraw";
-          }
-          if (matchesOverlayKey(key, "p")) {
-            if (listBusy) {
-              notify("Worktree operation already in progress…", "info");
-              return "redraw";
-            }
-            listBusy = true;
-            track(
-              (async () => {
-                try {
-                  const pruned = await runWorktreePrune(ctx.cwd, deps);
-                  if (!isLiveExtensionCtx(ctx)) return;
-                  notify(pruned.message, pruned.ok ? "info" : "warning");
-                  const fresh = await loadWorktreeViews(ctx.cwd, deps, true, { strictPeers: true });
-                  if (!isLiveExtensionCtx(ctx)) return;
-                  views = fresh;
-                  if (!overlayClosed) {
-                    viewCtx?.stack.refresh();
-                  }
-                } finally {
-                  listBusy = false;
-                }
-              })(),
-            );
-            return "redraw";
-          }
-          return false;
-        },
-      },
-      createDetail: (wt, tui, theme, done) =>
-        new WorktreeDetailView(
-          ctx,
-          deps,
-          runner,
-          copyFn,
-          wt,
+    if (deps.openOverlay) {
+      await deps.openOverlay<string, WorktreeView>(ctx, {
+        emptyMessage,
+        initialSelectionId,
+        pushDetailInPlace: true,
+        listSpec,
+        createDetail: (wt, tui, theme, done) =>
+          new WorktreeDetailView(
+            ctx,
+            deps,
+            runner,
+            copyFn,
+            wt,
+            tui,
+            theme,
+            done,
+            () => false,
+            busyState,
+            (fresh) => {
+              views = fresh;
+            },
+            () => {},
+            track,
+          ),
+      });
+    } else {
+      const selection: OverlaySelection<string> = {
+        index: selectionIndexFor(views, initialSelectionId),
+        ...(initialSelectionId !== undefined ? { id: initialSelectionId } : {}),
+      };
+      const forwardNotify: OverlayNotify = (msg, level = "info") => {
+        safeNotify(ctx, msg, level);
+      };
+      await ctx.ui.custom<string | null>((tui, theme, keybindings, done) => {
+        let dash!: OverlayListDashboard<string, WorktreeView>;
+        dash = new OverlayListDashboard<string, WorktreeView>(
           tui,
           theme,
+          keybindings,
+          listSpec,
+          selection,
           done,
-          (fresh) => {
-            views = fresh;
-          },
-          track,
-        ),
-    });
+          [],
+          true,
+          forwardNotify,
+          DEFAULT_NOTICE_MS,
+          (wt, viewCtx) =>
+            new WorktreeDetailView(
+              ctx,
+              deps,
+              runner,
+              copyFn,
+              wt,
+              viewCtx.tui,
+              viewCtx.theme,
+              viewCtx.pop,
+              pushOnViewStack(viewCtx),
+              busyState,
+              (fresh) => {
+                views = fresh;
+              },
+              (message, level) => {
+                dash.setNotice(message, level);
+              },
+              track,
+            ),
+        );
+        return dash;
+      }, OVERLAY_OPTS);
+    }
   } finally {
     overlayClosed = true;
     if (inFlight.size > 0) {

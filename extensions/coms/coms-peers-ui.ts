@@ -312,6 +312,27 @@ function triggerBulkPeerRevive(
   });
 }
 
+function formatPeerSendNotes(
+  stoppedPicked: readonly Row[],
+  missing: readonly string[],
+): {
+  nameOf: (id: string) => string;
+  stoppedNames: string;
+  goneNote: string;
+  stoppedNote: string;
+} {
+  const nameOf = (id: string): string =>
+    sanitizePeerText(id.split("\0")[0].slice(id.indexOf(":") + 1), 40) || "unknown peer";
+  const goneNote = missing.length > 0
+    ? ` · ${missing.length} peer${missing.length === 1 ? "" : "s"} left before sending: ${missing.map(nameOf).join(", ")}`
+    : "";
+  const stoppedNames = stoppedPicked.map((r) => sanitizePeerText(r.name, 40)).join(", ");
+  const stoppedNote = stoppedPicked.length > 0
+    ? ` · skipped ${stoppedPicked.length} stopped peer${stoppedPicked.length === 1 ? "" : "s"} (${stoppedNames} — press r to revive)`
+    : "";
+  return { nameOf, stoppedNames, goneNote, stoppedNote };
+}
+
 async function deliverPeerMessages(options: {
   tellPeer: NonNullable<ComsPeersOverlayDeps["tellPeer"]>;
   pickedCount: number;
@@ -326,15 +347,7 @@ async function deliverPeerMessages(options: {
   if (!first) return;
 
   const total = targets.length + missing.length + stoppedPicked.length;
-  const nameOf = (id: string): string =>
-    sanitizePeerText(id.split("\0")[0].slice(id.indexOf(":") + 1), 40) || "unknown peer";
-  const goneNote = missing.length > 0
-    ? ` · ${missing.length} peer${missing.length === 1 ? "" : "s"} left before sending: ${missing.map(nameOf).join(", ")}`
-    : "";
-  const stoppedNames = stoppedPicked.map((r) => sanitizePeerText(r.name, 40)).join(", ");
-  const stoppedNote = stoppedPicked.length > 0
-    ? ` · skipped ${stoppedPicked.length} stopped peer${stoppedPicked.length === 1 ? "" : "s"} (${stoppedNames} — press r to revive)`
-    : "";
+  const { goneNote, stoppedNote } = formatPeerSendNotes(stoppedPicked, missing);
 
   // One request per peer. Only a stated `ok` counts as delivered; a failure keeps its reason.
   let sent = 0;
@@ -489,15 +502,7 @@ export async function openComsPeersOverlay(
     const total = targets.length + missing.length + stoppedPicked.length;
     if (total === 0) return false;
 
-    const nameOf = (id: string): string =>
-      sanitizePeerText(id.split("\0")[0].slice(id.indexOf(":") + 1), 40) || "unknown peer";
-    const goneNote = missing.length > 0
-      ? ` · ${missing.length} peer${missing.length === 1 ? "" : "s"} left before sending: ${missing.map(nameOf).join(", ")}`
-      : "";
-    const stoppedNames = stoppedPicked.map((r) => sanitizePeerText(r.name, 40)).join(", ");
-    const stoppedNote = stoppedPicked.length > 0
-      ? ` · skipped ${stoppedPicked.length} stopped peer${stoppedPicked.length === 1 ? "" : "s"} (${stoppedNames} — press r to revive)`
-      : "";
+    const { nameOf, stoppedNames, goneNote, stoppedNote } = formatPeerSendNotes(stoppedPicked, missing);
 
     if (targets.length === 0 && stoppedPicked.length > 0 && missing.length === 0) {
       notify(
