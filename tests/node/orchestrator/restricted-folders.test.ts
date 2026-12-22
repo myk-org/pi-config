@@ -27,6 +27,7 @@ import {
   clearRestrictedFoldersFloor,
   clearSessionApprovals,
   evaluateRestrictedFolderAccess,
+  expandReadToolPathCandidates,
   forgetApprovals,
   getApprovalHmacKeyPath,
   grantCoversPath,
@@ -35,6 +36,7 @@ import {
   listSessionApprovals,
   loadRestrictedFolders,
   matchRestrictedFolder,
+  normalizeToolPath,
   restoreRestrictedFoldersFloorForTests,
   setApprovalHmacKeyPathForTests,
   snapshotRestrictedFoldersFloorForTests,
@@ -153,7 +155,8 @@ describe("restricted_folders schema, agent-edit protection & tamper-resistant fl
     const direct = evaluateFileWritePolicy(projSettings, cwd);
     assert.ok(direct?.block);
     assert.match(direct!.reason, /restricted folders/i);
-    assert.ok(evaluateFileWritePolicy(`@${projSettings}`, cwd)?.block);
+    // Pi 1.11.0 (#12758 / #2026) preserves leading `@` literally instead of stripping it.
+    assert.equal(evaluateFileWritePolicy(`@${projSettings}`, cwd), undefined);
   });
 
   it("blocks fragmented bash edits to restricted_folders", async () => {
@@ -278,7 +281,7 @@ describe("restricted_folders schema, agent-edit protection & tamper-resistant fl
 });
 
 describe("path boundary & symlink-safe matching (#1416)", () => {
-  it("enforces path boundaries, ~ expansion, relative paths, @ prefixes, and Unicode space normalization", () => {
+  it("enforces path boundaries, ~ expansion, relative paths, and literal @ / Unicode spaces", () => {
     assert.equal(isPathInsideFolder("/a/foo", "/a/foo"), true);
     assert.equal(isPathInsideFolder("/a/foo/bar.txt", "/a/foo"), true);
     assert.equal(isPathInsideFolder("/a/foobar", "/a/foo"), false);
@@ -290,7 +293,16 @@ describe("path boundary & symlink-safe matching (#1416)", () => {
     const fakeHome = path.join(root, "home");
     const workspace = path.join(root, "workspace");
     const spaceDir = path.join(root, "my secrets");
-    for (const d of [fooDir, foobarDir, path.join(fakeHome, ".ssh"), path.join(workspace, "secrets"), spaceDir]) {
+    const unicodeSpaceDir = path.join(root, "my\u00A0secrets");
+    for (const d of [
+      fooDir,
+      foobarDir,
+      path.join(fakeHome, ".ssh"),
+      path.join(workspace, "secrets"),
+      path.join(workspace, "@secrets"),
+      spaceDir,
+      unicodeSpaceDir,
+    ]) {
       fs.mkdirSync(d, { recursive: true });
     }
 
@@ -298,9 +310,11 @@ describe("path boundary & symlink-safe matching (#1416)", () => {
     assert.equal(matchRestrictedFolder(path.join(foobarDir, "safe.txt"), root, [fooDir]), null);
     assert.ok(matchRestrictedFolder("~/.ssh/id_rsa", root, ["~/.ssh"], false, fakeHome));
     assert.ok(matchRestrictedFolder("secrets/api.env", workspace, ["secrets"], false, root));
-    assert.ok(matchRestrictedFolder("@~/.ssh/id_rsa", root, ["~/.ssh"], false, fakeHome));
-    assert.ok(matchRestrictedFolder("@secrets/api.env", workspace, ["secrets"], false, fakeHome));
-    assert.ok(matchRestrictedFolder(path.join(root, "my\u00A0secrets", "k.txt"), root, [spaceDir]));
+    assert.equal(matchRestrictedFolder("@~/.ssh/id_rsa", root, ["~/.ssh"], false, fakeHome), null);
+    assert.equal(matchRestrictedFolder("@secrets/api.env", workspace, ["secrets"], false, fakeHome), null);
+    assert.ok(matchRestrictedFolder("@secrets/api.env", workspace, ["@secrets"], false, fakeHome));
+    assert.equal(matchRestrictedFolder(path.join(root, "my\u00A0secrets", "k.txt"), root, [spaceDir]), null);
+    assert.ok(matchRestrictedFolder(path.join(root, "my\u00A0secrets", "k.txt"), root, [unicodeSpaceDir]));
   });
 
   it("detects symlinks pointing to existing, non-existent, dangling, and inner-traversing restricted paths", () => {
@@ -355,7 +369,7 @@ describe("headless fail-closed & bash operand protection (#1416)", () => {
 
     for (const call of [
       { toolName: "read", input: { path: path.join(restricted, "a.txt") }, cwd: work },
-      { toolName: "read", input: { path: `@${path.join(restricted, "a.txt")}` }, cwd: work },
+      { toolName: "read", input: { path: path.relative(work, path.join(restricted, "a.txt")) }, cwd: work },
       { toolName: "write", input: { path: path.join(restricted, "b.txt") }, cwd: work },
       { toolName: "edit", input: { path: path.join(restricted, "a.txt") }, cwd: work },
       { toolName: "grep", input: { pattern: "x", path: restricted }, cwd: work },
@@ -687,5 +701,179 @@ describe("registerEnforcement integration (#1416)", () => {
     assert.equal(listPersistentApprovals(cwd).length, 0);
     assert.ok(notifications.some((m) => m.includes("Cleared 0 session approval(s) and 1 persistent approval(s)")));
     assert.ok((await callTool({ type: "tool_call", toolName: "read", input: { path: secretFile } }, { cwd, hasUI: false, ui: {} }))?.block);
+  });
+});
+
+describe("Pi 1.11.0 path normalization & read-side fallback candidates (#2026)", () => {
+  it("normalizeToolPath preserves leading @ and Unicode spaces while trimming outer ASCII whitespace", () => {
+    const cases: Array<[string, string]> = [
+      ["@types/global.d.ts", "@types/global.d.ts"],
+      ["@.pi/pi-config-settings.json", "@.pi/pi-config-settings.json"],
+      ["my\u00A0file.txt", "my\u00A0file.txt"],
+      ["  @types/global.d.ts  ", "@types/global.d.ts"],
+      [" \t my\u00A0file.txt \n ", "my\u00A0file.txt"],
+    ];
+    for (const [input, expected] of cases) {
+      assert.equal(normalizeToolPath(input), expected, JSON.stringify(input));
+    }
+  });
+
+  it("expandReadToolPathCandidates emits literal-first fallbacks and short-circuits on existing literal", () => {
+    assert.deepEqual(expandReadToolPathCandidates("src/index.ts"), ["src/index.ts"]);
+    assert.deepEqual(expandReadToolPathCandidates("@types/global.d.ts"), ["@types/global.d.ts"]);
+    assert.deepEqual(expandReadToolPathCandidates("my\u00A0secrets/k.txt"), [
+      "my\u00A0secrets/k.txt",
+      "my secrets/k.txt",
+    ]);
+
+    const amPm = expandReadToolPathCandidates("Screenshot 10 AM.png");
+    assert.equal(amPm[0], "Screenshot 10 AM.png");
+    assert.ok(amPm.includes("Screenshot 10\u202FAM.png"));
+
+    const apos = expandReadToolPathCandidates("O'Brien.txt");
+    assert.equal(apos[0], "O'Brien.txt");
+    assert.ok(apos.includes("O\u2019Brien.txt"));
+
+    const nfc = expandReadToolPathCandidates("caf\u00E9.txt");
+    assert.equal(nfc[0], "caf\u00E9.txt");
+    assert.ok(nfc.includes("cafe\u0301.txt"));
+
+    const combined = expandReadToolPathCandidates("caf\u00E9's.txt");
+    assert.ok(combined.includes("cafe\u0301\u2019s.txt"));
+
+    // With baseCwd: stop at literal when literal exists on disk, fall through on ENOENT
+    const dir = trackTempDir("rf-candidates-");
+    fs.mkdirSync(path.join(dir, "my\u00A0secrets"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "my secrets"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "my\u00A0secrets", "exists.txt"), "literal");
+    fs.writeFileSync(path.join(dir, "my secrets", "fallback.txt"), "ascii");
+
+    assert.deepEqual(expandReadToolPathCandidates("my\u00A0secrets/exists.txt", dir), [
+      "my\u00A0secrets/exists.txt",
+    ]);
+    assert.deepEqual(expandReadToolPathCandidates("my\u00A0secrets/fallback.txt", dir), [
+      "my\u00A0secrets/fallback.txt",
+      "my secrets/fallback.txt",
+    ]);
+  });
+
+  it("enforces read-side fallbacks and literal write/prefix semantics in evaluateRestrictedFolderAccess", async () => {
+    const root = trackTempDir("rf-2026-");
+    const asciiDir = path.join(root, "my secrets");
+    const amPmDir = path.join(root, "shot 10\u202FAM.d");
+    const typesDir = path.join(root, "types");
+    const atTypesDir = path.join(root, "@types");
+    for (const d of [asciiDir, amPmDir, typesDir, atTypesDir]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+    fs.writeFileSync(path.join(asciiDir, "k.txt"), "secret");
+    fs.writeFileSync(path.join(amPmDir, "secret.txt"), "screenshot-secret");
+    fs.writeFileSync(path.join(atTypesDir, "global.d.ts"), "export {};");
+
+    const dbPath = path.join(root, "state.db");
+    const hmacKeyPath = path.join(root, ".approval-hmac-key");
+
+    // 1. read/edit/ls/grep/find with Unicode-spaced path when literal is missing and ASCII-spaced dir is restricted -> blocked
+    for (const call of [
+      { toolName: "read", input: { path: "my\u00A0secrets/k.txt" } },
+      { toolName: "edit", input: { path: "my\u00A0secrets/k.txt" } },
+      { toolName: "ls", input: { path: "my\u00A0secrets" } },
+      { toolName: "grep", input: { pattern: "secret", path: "my\u00A0secrets" } },
+      { toolName: "find", input: { pattern: "*.txt", path: "my\u00A0secrets" } },
+    ]) {
+      const res = await evaluateRestrictedFolderAccess({
+        ...call,
+        cwd: root,
+        ui: null,
+        restrictedFolders: [asciiDir],
+        dbPath,
+        hmacKeyPath,
+      });
+      assert.ok(res?.block, `${call.toolName} via Unicode-space fallback must be blocked`);
+    }
+
+    // 2. read with macOS AM/PM fallback when literal doesn't exist and narrow-NBSP dir is restricted -> blocked
+    const amPmRes = await evaluateRestrictedFolderAccess({
+      toolName: "read",
+      input: { path: "shot 10 AM.d/secret.txt" },
+      cwd: root,
+      ui: null,
+      restrictedFolders: [amPmDir],
+      dbPath,
+      hmacKeyPath,
+    });
+    assert.ok(amPmRes?.block, "read via macOS AM/PM narrow-NBSP fallback must be blocked");
+
+    // 3. write to literal Unicode-spaced path when ONLY ASCII-spaced dir is restricted -> allowed
+    assert.equal(
+      await evaluateRestrictedFolderAccess({
+        toolName: "write",
+        input: { path: "my\u00A0secrets/k.txt" },
+        cwd: root,
+        ui: null,
+        restrictedFolders: [asciiDir],
+        dbPath,
+        hmacKeyPath,
+      }),
+      undefined,
+    );
+
+    // 4. write and read targeting literal Unicode-spaced restricted folder -> blocked
+    const unicodeDir = path.join(root, "my\u00A0secrets");
+    fs.mkdirSync(unicodeDir, { recursive: true });
+    fs.writeFileSync(path.join(unicodeDir, "benign.txt"), "ok");
+    for (const toolName of ["write", "read"]) {
+      const res = await evaluateRestrictedFolderAccess({
+        toolName,
+        input: { path: "my\u00A0secrets/k.txt" },
+        cwd: root,
+        ui: null,
+        restrictedFolders: [unicodeDir],
+        dbPath,
+        hmacKeyPath,
+      });
+      assert.ok(res?.block, `${toolName} targeting literal Unicode-spaced restricted folder must be blocked`);
+    }
+
+    // 5. read targeting existing benign literal Unicode-spaced file when ONLY ASCII-spaced dir is restricted -> allowed
+    assert.equal(
+      await evaluateRestrictedFolderAccess({
+        toolName: "read",
+        input: { path: "my\u00A0secrets/benign.txt" },
+        cwd: root,
+        ui: null,
+        restrictedFolders: [asciiDir],
+        dbPath,
+        hmacKeyPath,
+      }),
+      undefined,
+    );
+
+    // 6. read/write targeting @types/global.d.ts: allowed when `types` is restricted, blocked when `@types` is restricted
+    for (const toolName of ["read", "write"]) {
+      assert.equal(
+        await evaluateRestrictedFolderAccess({
+          toolName,
+          input: { path: "@types/global.d.ts" },
+          cwd: root,
+          ui: null,
+          restrictedFolders: [typesDir],
+          dbPath,
+          hmacKeyPath,
+        }),
+        undefined,
+        `${toolName} @types/global.d.ts should be allowed when only types is restricted`,
+      );
+      const blocked = await evaluateRestrictedFolderAccess({
+        toolName,
+        input: { path: "@types/global.d.ts" },
+        cwd: root,
+        ui: null,
+        restrictedFolders: [atTypesDir],
+        dbPath,
+        hmacKeyPath,
+      });
+      assert.ok(blocked?.block, `${toolName} @types/global.d.ts must be blocked when @types is restricted`);
+    }
   });
 });

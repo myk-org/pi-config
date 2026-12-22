@@ -6,8 +6,9 @@
  * - Covers `read`, `write`, `edit`, `grep`, `find`, `ls`, and `bash` (effective `cwd`,
  *   `cd`/`pushd` targets — including failing closed / prompting on unresolved shell
  *   expansions — and path-like file operands such as `cat ~/.ssh/id_rsa`).
- * - Normalizes paths identically to Pi's file tools (strips leading `@`, normalizes
- *   Unicode spaces, expands `~`, resolves relative segments against `cwd`).
+ * - Normalizes paths identically to Pi 1.11.0's file tools (preserves literal `@` and
+ *   Unicode spaces for `write`; checks literal path plus read-side fallback variants for
+ *   `read`/`edit`/`grep`/`find`/`ls`; expands `~`, resolves relative segments against `cwd`).
  * - Resolves symlinks in BOTH directions (including symlinked parents of non-existent
  *   paths, dangling symlinks, and nested paths beneath a symlink inside a restricted
  *   folder such as `/restricted/link/child`) and enforces strict path-boundary prefix
@@ -403,6 +404,8 @@ export function forgetApprovals(
 // ── Path Canonicalization & Boundary-Safe Matching ─────────────────────────
 
 const UNICODE_SPACES_RE = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+const NARROW_NO_BREAK_SPACE = "\u202F";
+const MACOS_AM_PM_SPACE_RE = / (AM|PM)\./gi;
 
 function stripTrailingSeparators(p: string): string {
   let out = p;
@@ -413,18 +416,14 @@ function stripTrailingSeparators(p: string): string {
 }
 
 /**
- * Normalize a tool path identically to Pi's `resolveToCwd`/`expandPath`:
- * replace Unicode space characters with ASCII spaces and strip a single leading `@`.
+ * Normalize a tool path identically to Pi 1.11.0's `resolveToCwd`/`expandPath`:
+ * trim outer whitespace while preserving literal `@` prefixes and Unicode spaces.
  */
 export function normalizeToolPath(rawPath: string): string {
-  let out = rawPath.trim().replace(UNICODE_SPACES_RE, " ");
-  if (out.startsWith("@")) {
-    out = out.slice(1);
-  }
-  return out;
+  return rawPath.trim();
 }
 
-/** Normalize tool syntax (`@`, unicode spaces) and expand leading `~` or `~/` to `homeDir`. */
+/** Trim outer whitespace and expand leading `~`, `~/`, or `~\` to `homeDir` (preserving literal `@` and Unicode spaces). */
 export function expandHomePath(rawPath: string, homeDir = homedir()): string {
   const normalized = normalizeToolPath(rawPath);
   if (normalized === "~") return homeDir;
@@ -432,6 +431,69 @@ export function expandHomePath(rawPath: string, homeDir = homedir()): string {
     return join(homeDir, normalized.slice(2));
   }
   return normalized;
+}
+
+function macOsPathVariants(filePath: string): string[] {
+  const decomposed = filePath.normalize("NFD");
+  return [
+    filePath,
+    filePath.replace(MACOS_AM_PM_SPACE_RE, `${NARROW_NO_BREAK_SPACE}$1.`),
+    decomposed,
+    filePath.replace(/'/g, "\u2019"),
+    decomposed.replace(/'/g, "\u2019"),
+  ];
+}
+
+/**
+ * Expand a read-side tool path into the ordered candidate paths Pi 1.11.0's
+ * `readCandidates` / `findExisting(..., localEntry)` probes before falling back.
+ * When `baseCwd` is provided, stops after the first candidate whose `lstatSync`
+ * succeeds or fails with a non-ENOENT error.
+ */
+export function expandReadToolPathCandidates(
+  rawPath: string,
+  baseCwd?: string,
+  homeDir = homedir(),
+): string[] {
+  const literal = normalizeToolPath(rawPath);
+  if (!literal) return [];
+
+  const seen = new Set<string>();
+  const all: string[] = [];
+  const add = (candidate: string) => {
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      all.push(candidate);
+    }
+  };
+
+  for (const variant of macOsPathVariants(literal)) {
+    add(variant);
+  }
+  const plainSpace = literal.replace(UNICODE_SPACES_RE, " ");
+  if (plainSpace !== literal) {
+    for (const variant of macOsPathVariants(plainSpace)) {
+      add(variant);
+    }
+  }
+
+  if (all.length <= 1 || !baseCwd) {
+    return all;
+  }
+
+  const reachable: string[] = [];
+  for (const candidate of all) {
+    reachable.push(candidate);
+    try {
+      lstatSync(resolve(baseCwd, expandHomePath(candidate, homeDir)));
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        break;
+      }
+    }
+  }
+  return reachable;
 }
 
 const MAX_SYMLINK_HOPS = 40;
@@ -476,7 +538,7 @@ function resolveRealPathWithDangling(absPath: string): string {
   }
 }
 
-/** Resolve `@`/unicode spaces/`~`, relative segments against `baseCwd`, and symlinked ancestors (including dangling symlinks). */
+/** Resolve `~`, relative segments against `baseCwd`, and symlinked ancestors (including dangling symlinks), preserving literal `@` and Unicode spaces. */
 export function resolveCanonicalPath(rawPath: string, baseCwd: string, homeDir = homedir()): string {
   const expanded = expandHomePath(rawPath, homeDir);
   const absolute = resolve(baseCwd, expanded);
@@ -1547,37 +1609,64 @@ export function extractToolTargets(
   env?: NodeJS.ProcessEnv,
 ): ExtractedToolTargets {
   switch (toolName) {
-    case "read":
-    case "write":
-    case "edit": {
+    case "write": {
       const p = typeof input.path === "string" ? normalizeToolPath(input.path) : "";
       return {
         targets: p ? [{ path: p, isDirectoryHint: false }] : [],
         unresolved: [],
       };
     }
-    case "ls": {
-      const raw = typeof input.path === "string" ? normalizeToolPath(input.path) : "";
-      const p = raw !== "" ? raw : cwd;
+    case "read":
+    case "edit": {
+      const candidates =
+        typeof input.path === "string" ? expandReadToolPathCandidates(input.path, cwd, homeDir) : [];
+      if (candidates.length > 1) {
+        defaultLog.debug("read_tool_path_candidates_expanded", {
+          toolName,
+          candidateCount: candidates.length,
+        });
+      }
       return {
-        targets: [{ path: p, isDirectoryHint: true }],
+        targets: candidates.map((p) => ({ path: p, isDirectoryHint: false })),
+        unresolved: [],
+      };
+    }
+    case "ls": {
+      const expanded =
+        typeof input.path === "string" ? expandReadToolPathCandidates(input.path, cwd, homeDir) : [];
+      const candidates = expanded.length > 0 ? expanded : [cwd];
+      if (candidates.length > 1) {
+        defaultLog.debug("read_tool_path_candidates_expanded", {
+          toolName,
+          candidateCount: candidates.length,
+        });
+      }
+      return {
+        targets: candidates.map((p) => ({ path: p, isDirectoryHint: true })),
         unresolved: [],
       };
     }
     case "grep":
     case "find": {
-      const raw = typeof input.path === "string" ? normalizeToolPath(input.path) : "";
-      const p = raw !== "" ? raw : cwd;
-      // grep on a single existing file is NOT a recursive directory search.
-      const singleFile = toolName === "grep" && isExistingRegularFile(p, cwd, homeDir);
+      const expanded =
+        typeof input.path === "string" ? expandReadToolPathCandidates(input.path, cwd, homeDir) : [];
+      const candidates = expanded.length > 0 ? expanded : [cwd];
+      if (candidates.length > 1) {
+        defaultLog.debug("read_tool_path_candidates_expanded", {
+          toolName,
+          candidateCount: candidates.length,
+        });
+      }
       return {
-        targets: [
-          {
+        targets: candidates.map((p) => {
+          // grep on a single existing file is NOT a recursive directory search.
+          const singleFile = toolName === "grep" && isExistingRegularFile(p, cwd, homeDir);
+          return {
             path: p,
             isDirectoryHint: !singleFile,
             isRecursiveSearch: !singleFile,
-          },
-        ],
+          };
+        }),
         unresolved: [],
       };
     }

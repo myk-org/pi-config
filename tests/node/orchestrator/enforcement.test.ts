@@ -83,6 +83,7 @@ import { getPiLogPath, setGlobalSessionId, setLogLevelPin } from "../../../exten
 import { isolatedGitEnv, withIsolatedHome } from "../helpers/isolated-env.js";
 import { makeFileTempDir, makeTempDir } from "../helpers/temp-dirs.js";
 import { commitTrailerModelId, formatReviewStateSummary, registerEnforcement } from "../../../extensions/orchestrator/enforcement.js";
+import { setApprovalHmacKeyPathForTests } from "../../../extensions/orchestrator/restricted-folders.js";
 import { registerSecretObfuscation } from "../../../extensions/orchestrator/secret-obfuscation.js";
 import {
   clearSettingsCache,
@@ -3081,6 +3082,112 @@ describe("pinned symlinked skill reads in registerEnforcement (#1753)", () => {
       assert.match(finalText, /Auto-enforced:.*token=\$\$GHTOKEN_[a-f0-9]{10}\$\$/s);
     } finally {
       cleanup();
+    }
+  });
+});
+
+describe("Pi 1.11.0 literal @ and Unicode-space fallback guards in registerEnforcement (#2026)", () => {
+  it("handles literal @ settings writes, edit/write Unicode-space symlink fallbacks, and read HMAC key fallbacks", async () => {
+    const root = makeTempDir("enf-pi-1-11-");
+    const home = join(root, "home");
+    const repo = join(root, "repo");
+    mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+    mkdirSync(join(repo, ".pi"), { recursive: true });
+
+    const settingsFile = join(repo, ".pi", "pi-config-settings.json");
+    writeFileSync(settingsFile, "{}\n");
+    const hmacKeyFile = join(repo, ".test-approval-hmac-key");
+    writeFileSync(hmacKeyFile, "0123456789abcdef\n");
+
+    symlinkSync(settingsFile, join(repo, "my link"));
+    symlinkSync(hmacKeyFile, join(repo, "my key"));
+
+    const restoreHome = withIsolatedHome(home);
+    const prevChild = process.env.PI_SUBAGENT_CHILD;
+    delete process.env.PI_SUBAGENT_CHILD;
+    setGlobalSettingsPath(null);
+    setApprovalHmacKeyPathForTests(hmacKeyFile);
+    clearSettingsCache();
+
+    const hooks = new Map<string, Function[]>();
+    const piMock: any = {
+      on: (name: string, handler: Function) => {
+        const arr = hooks.get(name) ?? [];
+        arr.push(handler);
+        hooks.set(name, arr);
+      },
+      registerTool: () => {},
+      registerCommand: () => {},
+      getAllTools: () => [],
+      getCommands: () => [],
+    };
+    registerEnforcement(piMock, false);
+
+    const ctx = {
+      cwd: repo,
+      hasUI: false,
+      sessionManager: { getSessionId: () => "enf-2026-session" },
+    };
+    const callTool = async (event: Record<string, unknown>) => {
+      for (const h of hooks.get("tool_call") ?? []) {
+        const res = await h(event, ctx);
+        if (res) return res;
+      }
+      return undefined;
+    };
+
+    try {
+      // 1. write to @.pi/pi-config-settings.json is NOT falsely blocked, while .pi/pi-config-settings.json IS blocked
+      assert.equal(
+        await callTool({
+          type: "tool_call",
+          toolName: "write",
+          input: { path: "@.pi/pi-config-settings.json", content: "{}\n" },
+        }),
+        undefined,
+      );
+      const directSettings = await callTool({
+        type: "tool_call",
+        toolName: "write",
+        input: { path: ".pi/pi-config-settings.json", content: "{}\n" },
+      });
+      assert.ok(directSettings?.block);
+      assert.match(directSettings.reason, /pi-config-settings/);
+
+      // 2. edit on missing `my\u00A0link` falls back to `my link -> .pi/pi-config-settings.json` and IS blocked;
+      //    write on missing `my\u00A0link` is literal and NOT blocked
+      const editFallback = await callTool({
+        type: "tool_call",
+        toolName: "edit",
+        input: { path: "my\u00A0link", oldText: "{}", newText: "{}" },
+      });
+      assert.ok(editFallback?.block);
+      assert.match(editFallback.reason, /pi-config-settings/);
+
+      assert.equal(
+        await callTool({
+          type: "tool_call",
+          toolName: "write",
+          input: { path: "my\u00A0link", content: "literal\n" },
+        }),
+        undefined,
+      );
+
+      // 3. read on missing `my\u00A0key` falls back to `my key -> .approval-hmac-key` and IS blocked
+      const readKeyFallback = await callTool({
+        type: "tool_call",
+        toolName: "read",
+        input: { path: "my\u00A0key" },
+      });
+      assert.ok(readKeyFallback?.block);
+      assert.match(readKeyFallback.reason, /\.approval-hmac-key/);
+    } finally {
+      setApprovalHmacKeyPathForTests(null);
+      setGlobalSettingsPath(null);
+      if (prevChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
+      else process.env.PI_SUBAGENT_CHILD = prevChild;
+      restoreHome();
+      clearSettingsCache();
     }
   });
 });

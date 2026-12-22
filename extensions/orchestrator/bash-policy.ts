@@ -10865,10 +10865,15 @@ export function evaluateFileWritePolicy(
   filePath: string,
   cwd: string,
 ): { block: true; reason: string } | undefined {
-  const normalizedPath = filePath.trim().replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ");
-  const cleanPath = normalizedPath.startsWith("@") ? normalizedPath.slice(1) : normalizedPath;
+  const trimmed = filePath.trim();
+  const expanded =
+    trimmed === "~"
+      ? homedir()
+      : trimmed.startsWith("~/") || trimmed.startsWith("~\\")
+        ? join(homedir(), trimmed.slice(2))
+        : trimmed;
   const toReal = (p: string): string => realpathNearestExisting(p) ?? p;
-  const resolved = resolve(cwd, cleanPath);
+  const resolved = resolve(cwd, expanded);
   const realResolved = toReal(resolved);
   const settingsTargets = getProtectedSettingsTargets(cwd);
   if (settingsTargets.has(resolved) || settingsTargets.has(realResolved)) {

@@ -90,6 +90,51 @@ describe("evaluateFileWritePolicy", () => {
 
     assert.equal(evaluateFileWritePolicy("src/index.ts", dir), undefined);
   });
+
+  it("preserves literal @ prefixes and Unicode spaces while expanding ~ and resolving real symlinks (#2026)", () => {
+    const dir = makeTempDir("pi-bash-policy-fw-2026-");
+    mkdirSync(join(dir, ".pi"), { recursive: true });
+    mkdirSync(join(dir, ".git"), { recursive: true });
+    const settingsFile = join(dir, ".pi", "pi-config-settings.json");
+    const gitConfigFile = join(dir, ".git", "config");
+    writeFileSync(settingsFile, "{}\n");
+    writeFileSync(gitConfigFile, "[user]\n\tname = test\n");
+
+    // Leading @ is literal (not stripped)
+    for (const literalAtPath of ["@.pi/pi-config-settings.json", "@.git/config", "@types/global.d.ts"]) {
+      assert.equal(evaluateFileWritePolicy(literalAtPath, dir), undefined, literalAtPath);
+    }
+
+    // Literal @-prefixed symlinks pointing to protected targets ARE blocked via realpath
+    mkdirSync(join(dir, "@.pi"), { recursive: true });
+    symlinkSync(settingsFile, join(dir, "@.pi", "pi-config-settings.json"));
+    symlinkSync(settingsFile, join(dir, "@settings-link"));
+    assert.ok(evaluateFileWritePolicy("@.pi/pi-config-settings.json", dir)?.block);
+    assert.ok(evaluateFileWritePolicy("@settings-link", dir)?.block);
+
+    // Unicode-spaced path is NOT collapsed to ASCII space
+    symlinkSync(settingsFile, join(dir, "my link"));
+    assert.ok(evaluateFileWritePolicy("my link", dir)?.block);
+    assert.equal(evaluateFileWritePolicy("my\u00A0link", dir), undefined);
+
+    // Literal Unicode-spaced symlink pointing to protected targets IS blocked
+    symlinkSync(settingsFile, join(dir, "my\u00A0link"));
+    assert.ok(evaluateFileWritePolicy("my\u00A0link", dir)?.block);
+
+    const gitDir = makeTempDir("pi-bash-policy-fw-git-2026-");
+    mkdirSync(join(gitDir, ".git"), { recursive: true });
+    const gitCfg = join(gitDir, ".git", "config");
+    writeFileSync(gitCfg, "[user]\n\tname = test\n");
+    symlinkSync(gitCfg, join(gitDir, "my\u00A0link"));
+    const unicodeGitRes = evaluateFileWritePolicy("my\u00A0link", gitDir);
+    assert.ok(unicodeGitRes?.block);
+    assert.match(unicodeGitRes.reason, /Git identity config/);
+
+    // Tilde expansion still blocks ~/.gitconfig
+    const homeGitRes = evaluateFileWritePolicy("~/.gitconfig", dir);
+    assert.ok(homeGitRes?.block);
+    assert.match(homeGitRes.reason, /Git identity config/);
+  });
 });
 
 describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () => {
