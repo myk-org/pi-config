@@ -850,11 +850,16 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
   const rexStatusByAlias = new Map<string, RemoteMachineRexStatus>();
 
   function buildDerivedRexStatusFromSync(syncRes: SyncRemoteRexResult): RemoteMachineRexStatus {
-    const versionMismatch = Boolean(
-      syncRes.localVersion &&
-        syncRes.remoteVersionAfter &&
-        syncRes.localVersion !== syncRes.remoteVersionAfter,
-    );
+    const versionMismatch =
+      syncRes.ok === true
+        ? false
+        : syncRes.reason === "local_outdated" ||
+          syncRes.reason === "version_still_mismatched" ||
+          Boolean(
+            syncRes.localVersion &&
+              syncRes.remoteVersionAfter &&
+              syncRes.localVersion !== syncRes.remoteVersionAfter,
+          );
     return {
       ok: syncRes.ok,
       target: syncRes.target,
@@ -888,7 +893,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     }
     try {
       const bothEnds = await probeRexBothEndsFn(machine);
-      // Preserve more specific userAction from syncRes when mismatch persists (e.g. sudo_password_required / active_peers).
+      // Preserve more specific userAction from syncRes when mismatch persists (e.g. sudo_password_required / active_peers / local_outdated).
       if (!bothEnds.ok && bothEnds.versionMismatch && syncRes.userAction) {
         return { ...bothEnds, userAction: syncRes.userAction };
       }

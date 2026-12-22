@@ -178,6 +178,182 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
     );
   });
 
+  function sampleLocalOutdatedMachine() {
+    const localUpgradeCmd =
+      'TMP=$(mktemp /tmp/rex-install.XXXXXX.sh) && curl -fsSL https://pkgs.superlogical.com/rex/install.sh -o "$TMP" && sh "$TMP" --channel preview; rm -f -- "$TMP"';
+    const localOutdatedAction = {
+      title: "Local hub Rex is outdated (supports API 0..57, remote requires 64)",
+      reason: "local_outdated",
+      summary: "Upgrade Rex on the local hub host to restore compatibility.",
+      steps: ["Upgrade Rex on the local hub host (preview channel)", "Verify both ends are compatible"],
+      command: localUpgradeCmd,
+    };
+    return sampleMachinesResponse({
+      versionMismatch: true,
+      channel: "preview",
+      userAction: localOutdatedAction,
+      rexStatus: {
+        ok: false,
+        target: "ssh://myakove@192.168.10.44",
+        localOk: true,
+        remoteOk: true,
+        missing: "none",
+        localVersion: "rex 1.1.0-preview.1",
+        remoteVersion: "1.1.0-preview.2",
+        localNormalizedVersion: "1.1.0-preview.1",
+        remoteNormalizedVersion: "1.1.0-preview.2",
+        versionMismatch: true,
+        channel: "preview",
+        apiRev: 64,
+        localApiRev: 57,
+        localSupportedApiMin: 0,
+        localSupportedApiMax: 57,
+        userAction: localOutdatedAction,
+        error: "Local hub Rex is outdated",
+      },
+    });
+  }
+
+  it("hides Sync Rex behind the Hub Rex outdated badge when local_outdated (#2015)", async () => {
+    const view = await mountMachinesPanel(sampleLocalOutdatedMachine());
+
+    const badge = elements(view.container, "span").find(
+      (el) => el.getAttribute("data-testid") === "rex-mismatch-badge-mediaserver",
+    );
+    assert.ok(badge, "outdated badge should render");
+    assert.match(badge!.textContent, /Hub Rex outdated/);
+
+    const syncBtn = elements(view.container, "button").find(
+      (el) => el.getAttribute("data-testid") === "remote-machine-sync-rex-btn",
+    );
+    assert.equal(syncBtn, undefined, "Sync Rex button must be hidden when local hub is outdated");
+
+    const checkBtn = elements(view.container, "button").find((el) => /Check Rex/.test(el.textContent));
+    assert.ok(checkBtn, "Check Rex button must stay visible");
+  });
+
+  it("shows collapsible local_outdated User Action with copy controls (#2015)", async () => {
+    const view = await mountMachinesPanel(sampleLocalOutdatedMachine());
+
+    const toggleBtn = elements(view.container, "button").find(
+      (el) => el.getAttribute("data-testid") === "rex-user-action-toggle-mediaserver",
+    );
+    assert.ok(toggleBtn, "local_outdated user action toggle should render");
+    assert.equal(toggleBtn!.getAttribute("aria-expanded"), "false", "user action starts collapsed");
+
+    const userActionBox = elements(view.container, "div").find(
+      (el) => el.getAttribute("data-testid") === "rex-user-action-mediaserver",
+    )!;
+    assert.ok(
+      elements(userActionBox, "button").some((b) => /^Copy$/i.test(b.textContent.trim())),
+      "collapsed local_outdated User Action must include a Copy button",
+    );
+
+    await act(async () => {
+      toggleBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    assert.equal(toggleBtn!.getAttribute("aria-expanded"), "true");
+    assert.match(userActionBox.textContent, /Upgrade Rex on the local hub host to restore compatibility\./);
+    assert.match(userActionBox.textContent, /--channel preview/);
+    assert.ok(
+      elements(userActionBox, "button").some((b) => /Copy command/i.test(b.textContent)),
+      "expanded local_outdated User Action must include a Copy command button",
+    );
+  });
+
+  it("clears stale local_outdated state once Check Rex returns a healthy probe (#2015)", async () => {
+    const view = await mountMachinesPanel();
+    const syncBtn = elements(view.container, "button").find(
+      (el) => el.getAttribute("data-testid") === "remote-machine-sync-rex-btn",
+    )!;
+
+    await act(async () => {
+      syncBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await view.emit({
+      type: "machines-action-result",
+      requestId: view.sent[0].requestId,
+      action: "sync_rex",
+      ok: true,
+      data: {
+        ok: false,
+        alias: "mediaserver",
+        target: "ssh://myakove@192.168.10.44",
+        status: "user_action_required",
+        reason: "local_outdated",
+        localVersion: "1.1.0-preview.1",
+        remoteVersionBefore: "1.0.1",
+        remoteVersionAfter: "1.1.0-preview.2",
+        channel: "preview",
+        restarted: false,
+        userAction: {
+          title: "Local hub Rex is outdated",
+          reason: "local_outdated",
+          summary: "Upgrade Rex on the local hub host.",
+          steps: ["Upgrade local Rex"],
+          command: "rex version",
+        },
+        durationMs: 12,
+      },
+    });
+
+    assert.equal(
+      elements(view.container, "button").find((el) => el.getAttribute("data-testid") === "remote-machine-sync-rex-btn"),
+      undefined,
+      "Sync Rex should be hidden after local_outdated sync result",
+    );
+
+    const checkBtn = elements(view.container, "button").find((el) => /Check Rex/.test(el.textContent))!;
+    await act(async () => {
+      checkBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const checkReq = view.sent[view.sent.length - 1];
+    assert.equal(checkReq.action, "rex_status");
+
+    await view.emit({
+      type: "machines-action-result",
+      requestId: checkReq.requestId,
+      action: "rex_status",
+      ok: true,
+      data: {
+        ok: true,
+        machine: {
+          ok: true,
+          target: "ssh://myakove@192.168.10.44",
+          localOk: true,
+          remoteOk: true,
+          missing: "none",
+          localVersion: "rex 1.1.0-preview.2",
+          remoteVersion: "1.1.0-preview.2",
+          localNormalizedVersion: "1.1.0-preview.2",
+          remoteNormalizedVersion: "1.1.0-preview.2",
+          versionMismatch: false,
+          channel: "preview",
+          apiRev: 64,
+          localApiRev: 64,
+          localSupportedApiMin: 0,
+          localSupportedApiMax: 64,
+          userAction: null,
+          error: null,
+        },
+      },
+    });
+
+    assert.equal(
+      elements(view.container, "span").find(
+        (el) => el.getAttribute("data-testid") === "rex-mismatch-badge-mediaserver",
+      ),
+      undefined,
+      "outdated badge must clear after healthy Check Rex probe",
+    );
+    assert.ok(
+      elements(view.container, "button").find(
+        (el) => el.getAttribute("data-testid") === "remote-machine-sync-rex-btn",
+      ),
+      "Sync Rex button must reappear after healthy Check Rex probe",
+    );
+  });
+
   it("handles active_peers restart_required with explicit Force Restart confirmation and re-calls sync_rex with forceRestart: true", async () => {
     const view = await mountMachinesPanel();
     const syncBtn = elements(view.container, "button").find(
