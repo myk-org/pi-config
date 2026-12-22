@@ -753,6 +753,19 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const [srcRoot, dstRoot] = process.argv.slice(2);
+const BUILD_ID_DIR_RE = /^[0-9a-f]{12}$/;
+const KEEP_PREVIOUS_BUILDS = 2;
+
+const readBuildId = (dir) => {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(dir, "build-id.json"), "utf8"));
+    return typeof parsed?.buildId === "string" && BUILD_ID_DIR_RE.test(parsed.buildId)
+      ? parsed.buildId
+      : "";
+  } catch {
+    return "";
+  }
+};
 
 try {
   if (!fs.lstatSync(dstRoot).isDirectory()) {
@@ -763,15 +776,35 @@ try {
 }
 fs.mkdirSync(dstRoot, { recursive: true });
 
+const srcActiveBuildId = readBuildId(srcRoot);
+let hasSrcActiveBuildDir = false;
+if (srcActiveBuildId) {
+  try {
+    hasSrcActiveBuildDir = fs.statSync(path.join(srcRoot, srcActiveBuildId)).isDirectory();
+  } catch {
+    hasSrcActiveBuildDir = false;
+  }
+}
+
 const srcFiles = new Set();
 const srcDirs = new Set([""]);
 const collect = (relDir, activeRealDirs) => {
   const absDir = relDir ? path.join(srcRoot, ...relDir.split("/")) : srcRoot;
   for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+    if (entry.name.startsWith(".")) continue;
     const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
     const abs = path.join(absDir, entry.name);
     const st = fs.statSync(abs);
     if (st.isDirectory()) {
+      // Only deploy the active <buildId>/ from srcRoot; retain previous builds from dstRoot history.
+      if (
+        relDir === "" &&
+        hasSrcActiveBuildDir &&
+        BUILD_ID_DIR_RE.test(entry.name) &&
+        entry.name !== srcActiveBuildId
+      ) {
+        continue;
+      }
       const real = fs.realpathSync(abs);
       if (activeRealDirs.has(real)) {
         throw new Error(`Symlink cycle detected in extensions-dist: ${rel}`);
@@ -810,6 +843,8 @@ const ensureDir = (absDir) => {
   fs.mkdirSync(absDir, { recursive: true });
 };
 
+const prevActiveBuildId = readBuildId(dstRoot);
+
 let tmpSeq = 0;
 for (const rel of ordered) {
   const src = path.join(srcRoot, ...rel.split("/"));
@@ -840,12 +875,57 @@ for (const rel of ordered) {
   }
 }
 
+if (hasSrcActiveBuildDir) {
+  try {
+    const now = new Date();
+    fs.utimesSync(path.join(dstRoot, srcActiveBuildId), now, now);
+  } catch {
+    // Best-effort mtime refresh.
+  }
+}
+
+// Re-read build-id.json before pruning so the active build on disk is never deleted,
+// and retain up to KEEP_PREVIOUS_BUILDS recent previous <buildId>/ dirs for running sessions.
+const activeBuildId = readBuildId(dstRoot);
+const retainedBuildDirs = new Set();
+if (activeBuildId) retainedBuildDirs.add(activeBuildId);
+if (hasSrcActiveBuildDir) retainedBuildDirs.add(srcActiveBuildId);
+
+const previousBuildCandidates = [];
+for (const entry of fs.readdirSync(dstRoot, { withFileTypes: true })) {
+  if (!entry.isDirectory() || !BUILD_ID_DIR_RE.test(entry.name) || retainedBuildDirs.has(entry.name)) {
+    continue;
+  }
+  try {
+    const st = fs.statSync(path.join(dstRoot, entry.name));
+    previousBuildCandidates.push({
+      name: entry.name,
+      mtimeMs: st.mtimeMs,
+      isPrevActive: entry.name === prevActiveBuildId,
+    });
+  } catch {
+    // Directory vanished concurrently.
+  }
+}
+previousBuildCandidates.sort((a, b) => {
+  if (a.isPrevActive !== b.isPrevActive) return a.isPrevActive ? -1 : 1;
+  if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
+  return a.name < b.name ? 1 : a.name > b.name ? -1 : 0;
+});
+for (const candidate of previousBuildCandidates.slice(0, KEEP_PREVIOUS_BUILDS)) {
+  retainedBuildDirs.add(candidate.name);
+}
+
 const prune = (relDir) => {
   const absDir = relDir ? path.join(dstRoot, ...relDir.split("/")) : dstRoot;
   for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+    if (entry.name.startsWith(".")) continue;
     const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
     const abs = path.join(absDir, entry.name);
     if (entry.isDirectory()) {
+      if (relDir === "" && retainedBuildDirs.has(entry.name) && !srcDirs.has(entry.name)) {
+        continue;
+      }
       prune(rel);
       if (!srcDirs.has(rel) && fs.readdirSync(abs).length === 0) {
         fs.rmdirSync(abs);

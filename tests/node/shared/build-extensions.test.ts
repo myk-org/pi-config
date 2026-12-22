@@ -25,6 +25,7 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 interface BuildExtensionsOptions {
   repoRoot?: string;
   outDir?: string;
+  keepPreviousBuilds?: number;
 }
 
 interface BuildExtensionsResult {
@@ -249,15 +250,21 @@ describe("buildExtensions — real repo build into isolated temp dir (#2042)", (
     assert.equal(secondBuild.buildId, buildResult.buildId);
   });
 
-  it("exports EXTENSIONS in alphabetical order from index.mjs", async () => {
+  it("exports EXTENSIONS in alphabetical order from <buildId>/barrel.mjs", async () => {
     assert.deepEqual(buildResult.extensions, [...EXPECTED_EXTENSIONS]);
-    const indexPath = path.join(outDir, "index.mjs");
-    assert.ok(fs.existsSync(indexPath), "outDir/index.mjs must exist");
+    const barrelPath = path.join(outDir, buildResult.buildId, "barrel.mjs");
+    assert.ok(fs.existsSync(barrelPath), "outDir/<buildId>/barrel.mjs must exist");
 
-    const loaded = (await import(pathToFileURL(indexPath).href)) as { EXTENSIONS?: unknown };
-    assert.deepEqual(loaded.EXTENSIONS, [...EXPECTED_EXTENSIONS]);
+    const barrelMod = (await import(pathToFileURL(barrelPath).href)) as { EXTENSIONS?: unknown };
+    assert.deepEqual(barrelMod.EXTENSIONS, [...EXPECTED_EXTENSIONS]);
     const sorted = [...EXPECTED_EXTENSIONS].sort();
-    assert.deepEqual(loaded.EXTENSIONS, sorted);
+    assert.deepEqual(barrelMod.EXTENSIONS, sorted);
+
+    // index.mjs stays version-invariant and delegates EXTENSIONS ownership to <buildId>/barrel.mjs.
+    const indexMod = (await import(pathToFileURL(path.join(outDir, "index.mjs")).href)) as {
+      EXTENSIONS?: unknown;
+    };
+    assert.equal(indexMod.EXTENSIONS, undefined);
   });
 
   it("emits all 10 <buildId>/<ext>/index.js entrypoints", () => {
@@ -305,7 +312,7 @@ describe("buildExtensions — real repo build into isolated temp dir (#2042)", (
     }
   });
 
-  it("loads index.mjs via native Node ESM and registers extensions", async () => {
+  it("registers extensions when index.mjs is loaded via native Node ESM", async () => {
     const fakePiPkgDir = makeTempDir("ext-dist-pi-pkg-");
     writeTextFile(
       path.join(fakePiPkgDir, "package.json"),
@@ -392,14 +399,17 @@ describe("buildExtensions — real repo build into isolated temp dir (#2042)", (
     });
   });
 
-  it("resolves package root from staged <buildId>/shared/podman-image-target.js and package-root.js", async () => {
+  it("resolves package root from staged <buildId>/shared/podman-image-target.js", async () => {
     const podmanMod = (await import(
       pathToFileURL(path.join(outDir, buildResult.buildId, "shared", "podman-image-target.js")).href,
     )) as { resolvePackageRoot: () => string };
+    assert.equal(podmanMod.resolvePackageRoot(), stageRoot);
+  });
+
+  it("resolves package root from staged <buildId>/shared/package-root.js", async () => {
     const pkgRootMod = (await import(
       pathToFileURL(path.join(outDir, buildResult.buildId, "shared", "package-root.js")).href,
     )) as { resolvePackageRoot: () => string };
-    assert.equal(podmanMod.resolvePackageRoot(), stageRoot);
     assert.equal(pkgRootMod.resolvePackageRoot(), stageRoot);
   });
 
@@ -434,7 +444,7 @@ describe("buildExtensions — real repo build into isolated temp dir (#2042)", (
     assert.ok(fs.existsSync(expectedStatuspageServer));
   });
 
-  it("resolves package agents/, rules/, and async-runner from staged <buildId>/orchestrator/", async () => {
+  it("discovers package agents from staged <buildId>/orchestrator/agents.js", async () => {
     const agentsMod = (await import(
       pathToFileURL(path.join(outDir, buildResult.buildId, "orchestrator", "agents.js")).href,
     )) as { discoverAgents: (cwd: string, scope?: string) => { agents: Array<{ source: string; filePath: string }> } };
@@ -446,14 +456,18 @@ describe("buildExtensions — real repo build into isolated temp dir (#2042)", (
       pkgAgents.every((a) => a.filePath.startsWith(path.join(stageRoot, "agents") + path.sep)),
       `expected all package agents under ${path.join(stageRoot, "agents")}`,
     );
+  });
 
+  it("resolves async-runner.js from staged <buildId>/orchestrator/async-agents.js", async () => {
     const asyncAgentsMod = (await import(
       pathToFileURL(path.join(outDir, buildResult.buildId, "orchestrator", "async-agents.js")).href,
     )) as { resolveAsyncRunnerPath: () => string };
     const expectedRunner = path.join(outDir, buildResult.buildId, "orchestrator", "async-runner.js");
     assert.equal(asyncAgentsMod.resolveAsyncRunnerPath(), expectedRunner);
     assert.ok(fs.existsSync(expectedRunner));
+  });
 
+  it("resolves package rules directory from staged <buildId>/orchestrator/rules.js", () => {
     const rulesFileUrl = pathToFileURL(path.join(outDir, buildResult.buildId, "orchestrator", "rules.js")).href;
     const expectedRulesDir = path.join(stageRoot, "rules");
     assert.equal(path.join(resolvePackageRoot(rulesFileUrl), "rules"), expectedRulesDir);
@@ -473,7 +487,7 @@ describe("buildExtensions — real repo build into isolated temp dir (#2042)", (
 });
 
 describe("extensions/ vs extensions-dist/<buildId>/ relative-path parity (#2042, #2048)", () => {
-  it("resolveUiSourceDir returns identical UI source dirs from extensions/ and extensions-dist/<buildId>/", () => {
+  it("resolveUiSourceDir matches source path from extensions-dist/<buildId>/", () => {
     const fakeRoot = makeTempDir("ui-parity-");
     const fakeBuildId = "aaaa11112222";
     const cases = [
@@ -496,7 +510,7 @@ describe("extensions/ vs extensions-dist/<buildId>/ relative-path parity (#2042,
     }
   });
 
-  it("resolveAsyncRunnerPath prefers compiled async-runner.js and falls back to async-runner.ts", () => {
+  it("resolveAsyncRunnerPath prefers compiled async-runner.js over async-runner.ts", () => {
     const cases = [
       { label: "js-only (precompiled)", files: ["async-runner.js"], expected: "async-runner.js" },
       { label: "both js and ts", files: ["async-runner.js", "async-runner.ts"], expected: "async-runner.js" },
@@ -523,7 +537,7 @@ describe("extensions/ vs extensions-dist/<buildId>/ relative-path parity (#2042,
     );
   });
 
-  it("setLoaderPiVersion supplies Priority 3 fallback when PI_PACKAGE_DIR and argv[1] have no Pi package", () => {
+  it("setLoaderPiVersion supplies Priority 3 fallback when other version sources are absent", () => {
     const noPiEntrypoint = path.join(makeTempDir("no-pi-argv-"), "entry.js");
     try {
       resetPiVersionCache();
@@ -598,17 +612,23 @@ describe("buildExtensions — synthetic mini-repo fixtures (#2042)", () => {
     return { miniRepo, outDir };
   }
 
-  it("rewrites relative .ts imports to .js and compiles transitive scripts into <buildId>/_scripts/ without ?v query strings", async () => {
+  it("rewrites relative .ts imports to .js without ?v query strings", async () => {
     const { miniRepo, outDir } = createMiniRepoFixture();
     const result = await runBuildExtensions({ repoRoot: miniRepo, outDir });
 
     assert.deepEqual(result.extensions, ["alpha", "beta"]);
-    assert.equal(result.scriptCount, 2);
-    assert.equal(result.helperCount, 1);
-
     const compiledBeta = fs.readFileSync(path.join(outDir, result.buildId, "beta", "index.js"), "utf8");
     assert.match(compiledBeta, /"\.\.\/_scripts\/bridge\.js"/);
     assert.doesNotMatch(compiledBeta, /\?v=/);
+  });
+
+  it("compiles transitive scripts into <buildId>/_scripts/", async () => {
+    const { miniRepo, outDir } = createMiniRepoFixture();
+    const result = await runBuildExtensions({ repoRoot: miniRepo, outDir });
+
+    assert.equal(result.scriptCount, 2);
+    assert.equal(result.helperCount, 1);
+
     const compiledBridge = fs.readFileSync(path.join(outDir, result.buildId, "_scripts", "bridge.js"), "utf8");
     assert.match(compiledBridge, /"\.\.\/shared\/format\.js"/);
     assert.match(compiledBridge, /"\.\/nested-dep\.js"/);
@@ -627,7 +647,7 @@ describe("buildExtensions — synthetic mini-repo fixtures (#2042)", () => {
     assert.deepEqual(pi.seen, ["alpha:helper-mjs", "beta:helper-mjs:from-script"]);
   });
 
-  it("isolates per-extension import and factory failures so healthy extensions still register", async () => {
+  it("isolates per-extension failures so healthy extensions still register", async () => {
     const miniRepo = makeTempDir("mini-isolate-");
     const outDir = path.join(miniRepo, "extensions-dist");
 
@@ -649,12 +669,99 @@ describe("buildExtensions — synthetic mini-repo fixtures (#2042)", () => {
       default: (pi: Record<string, unknown>) => Promise<void>;
     };
     const stub = createStubExtensionApi();
-    await mod.default(stub.api);
+    const stderrLines: string[] = [];
+    const origWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      stderrLines.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      await mod.default(stub.api);
+    } finally {
+      process.stderr.write = origWrite;
+    }
 
     assert.deepEqual(stub.commands, ["gamma-ok"]);
+    const events = stderrLines
+      .join("")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { event?: string; extension?: string });
+    assert.deepEqual(
+      events.map((e) => `${e.event}:${e.extension}`),
+      ["extension_load_failed:alpha", "extension_load_failed:beta"],
+    );
   });
 
-  it("rethrows when every extension fails to load or register", async () => {
+  it("falls back to structured stderr JSON without caching a no-op logger when install-logger.mjs fails", async () => {
+    const miniRepo = makeTempDir("mini-logger-fallback-");
+    const outDir = path.join(miniRepo, "extensions-dist");
+
+    writeTextFile(
+      path.join(miniRepo, "extensions", "shared", "install-logger.mjs"),
+      'throw new Error("broken install logger");\n',
+    );
+    writeTextFile(
+      path.join(miniRepo, "extensions", "alpha", "index.ts"),
+      'export default function () { throw new Error("alpha boom"); }\n',
+    );
+    writeTextFile(
+      path.join(miniRepo, "extensions", "beta", "index.ts"),
+      'export default function (pi: { registerCommand: (name: string) => void }) { pi.registerCommand("beta-ok"); }\n',
+    );
+
+    await runBuildExtensions({ repoRoot: miniRepo, outDir });
+    const indexUrl = pathToFileURL(path.join(outDir, "index.mjs")).href;
+    const mod = (await import(indexUrl)) as {
+      default: (pi: Record<string, unknown>) => Promise<void>;
+    };
+
+    const captured: string[] = [];
+    const origWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      captured.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return true;
+    }) as typeof process.stderr.write;
+
+    try {
+      const stub1 = createStubExtensionApi();
+      await mod.default(stub1.api);
+      assert.deepEqual(stub1.commands, ["beta-ok"]);
+
+      // Second call must STILL log to stderr (fallback was not cached as a silent no-op).
+      const stub2 = createStubExtensionApi();
+      await mod.default(stub2.api);
+      assert.deepEqual(stub2.commands, ["beta-ok"]);
+    } finally {
+      process.stderr.write = origWrite;
+    }
+
+    const barrelCacheKey = Symbol.for("pi-config.extensionsDistBarrelCache");
+    const cacheMap = (globalThis as Record<symbol, unknown>)[barrelCacheKey] as Map<
+      string,
+      { log: unknown }
+    >;
+    const cacheEntry = cacheMap.get(pathToFileURL(outDir + path.sep).href);
+    assert.equal(cacheEntry?.log, null, "failed install-logger.mjs must not cache a no-op logger");
+
+    const parsed = captured
+      .join("")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { event?: string; extension?: string; error?: string });
+    const loadFailures = parsed.filter((e) => e.event === "extension_load_failed");
+    assert.equal(loadFailures.length, 2, "both load attempts must emit structured stderr JSON");
+    assert.equal(loadFailures[0]?.extension, "alpha");
+    assert.match(loadFailures[0]?.error ?? "", /alpha boom/);
+    assert.ok(
+      parsed.some((e) => e.event === "logger_init_failed" && /broken install logger/.test(e.error ?? "")),
+      "expected logger_init_failed event on stderr",
+    );
+  });
+
+  it("rethrows when every extension fails to load", async () => {
     const miniRepo = makeTempDir("mini-all-fail-");
     const outDir = path.join(miniRepo, "extensions-dist");
 
@@ -673,58 +780,173 @@ describe("buildExtensions — synthetic mini-repo fixtures (#2042)", () => {
     };
     const stub = createStubExtensionApi();
 
-    await assert.rejects(() => mod.default(stub.api), /alpha total failure/);
+    const origWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = (() => true) as typeof process.stderr.write;
+    try {
+      await assert.rejects(() => mod.default(stub.api), /alpha total failure/);
+    } finally {
+      process.stderr.write = origWrite;
+    }
   });
 
-  it("prunes stale files and updates index.mjs and build-id.json on in-place rebuild", async () => {
-    const miniRepo = makeTempDir("mini-rebuild-");
+  it("retains the immediately previous <buildId>/ directory across rebuilds so running sessions can lazy-import from it", async () => {
+    const miniRepo = makeTempDir("mini-retain-");
     const outDir = path.join(miniRepo, "extensions-dist");
 
     writeTextFile(
-      path.join(miniRepo, "extensions", "shared", "stale-helper.ts"),
-      'export const STALE = "v1";\n',
+      path.join(miniRepo, "extensions", "shared", "lazy-mod.ts"),
+      'export const LAZY_VERSION = "v1";\n',
     );
+    writeTextFile(
+      path.join(miniRepo, "extensions", "alpha", "index.ts"),
+      'export default function (pi: { seen: string[] }) { pi.seen.push("v1"); }\n',
+    );
+    const v1 = await runBuildExtensions({ repoRoot: miniRepo, outDir });
+
+    writeTextFile(
+      path.join(miniRepo, "extensions", "shared", "lazy-mod.ts"),
+      'export const LAZY_VERSION = "v2";\n',
+    );
+    const v2 = await runBuildExtensions({ repoRoot: miniRepo, outDir });
+    assert.notEqual(v2.buildId, v1.buildId);
+
+    // Default keepPreviousBuilds = 1 keeps v1 on disk so a running session's lazy import still resolves.
+    assert.ok(fs.existsSync(path.join(outDir, v1.buildId, "shared", "lazy-mod.js")));
+    const lazyV1 = (await import(
+      pathToFileURL(path.join(outDir, v1.buildId, "shared", "lazy-mod.js")).href,
+    )) as { LAZY_VERSION: string };
+    assert.equal(lazyV1.LAZY_VERSION, "v1");
+
+    // A third build retains v2 (immediately previous active) and prunes v1.
+    writeTextFile(
+      path.join(miniRepo, "extensions", "shared", "lazy-mod.ts"),
+      'export const LAZY_VERSION = "v3";\n',
+    );
+    const v3 = await runBuildExtensions({ repoRoot: miniRepo, outDir });
+    assert.notEqual(v3.buildId, v2.buildId);
+    assert.equal(fs.existsSync(path.join(outDir, v1.buildId)), false, "2nd-oldest build must be pruned");
+    assert.ok(fs.existsSync(path.join(outDir, v2.buildId, "shared", "lazy-mod.js")), "previous build must be retained");
+    assert.ok(fs.existsSync(path.join(outDir, v3.buildId, "shared", "lazy-mod.js")), "active build must exist");
+  });
+
+  it("prunes all previous <buildId>/ directories when keepPreviousBuilds is 0", async () => {
+    const miniRepo = makeTempDir("mini-prune-all-");
+    const outDir = path.join(miniRepo, "extensions-dist");
+
     writeTextFile(
       path.join(miniRepo, "extensions", "alpha", "index.ts"),
       'export default function (pi: { seen: string[] }) { pi.seen.push("alpha-v1"); }\n',
     );
-    writeTextFile(
-      path.join(miniRepo, "extensions", "legacy", "index.ts"),
-      'import { STALE } from "../shared/stale-helper.ts";\nexport default function (pi: { seen: string[] }) { pi.seen.push(STALE); }\n',
-    );
-
     const v1 = await runBuildExtensions({ repoRoot: miniRepo, outDir });
-    assert.ok(fs.existsSync(path.join(outDir, v1.buildId, "legacy", "index.js")));
-    assert.ok(fs.existsSync(path.join(outDir, v1.buildId, "shared", "stale-helper.js")));
+    writeTextFile(path.join(outDir, "stale-root.mjs"), "// stale\n");
 
-    // Remove legacy extension and stale helper, update alpha, and rebuild in place.
-    fs.rmSync(path.join(miniRepo, "extensions", "legacy"), { recursive: true, force: true });
-    fs.rmSync(path.join(miniRepo, "extensions", "shared", "stale-helper.ts"), { force: true });
     writeTextFile(
       path.join(miniRepo, "extensions", "alpha", "index.ts"),
       'export default function (pi: { seen: string[] }) { pi.seen.push("alpha-v2"); }\n',
     );
-
-    const v2 = await runBuildExtensions({ repoRoot: miniRepo, outDir });
+    const v2 = await runBuildExtensions({ repoRoot: miniRepo, outDir, keepPreviousBuilds: 0 });
     assert.notEqual(v2.buildId, v1.buildId);
-    assert.equal(fs.existsSync(path.join(outDir, v1.buildId)), false, "old <buildId>/ directory must be pruned");
-    assert.equal(fs.existsSync(path.join(outDir, v2.buildId, "legacy", "index.js")), false);
-    assert.equal(fs.existsSync(path.join(outDir, v2.buildId, "shared", "stale-helper.js")), false);
+    assert.equal(fs.existsSync(path.join(outDir, v1.buildId)), false, "previous build must be pruned when keepPreviousBuilds=0");
+    assert.equal(fs.existsSync(path.join(outDir, "stale-root.mjs")), false, "stale root file must be pruned");
     assert.ok(fs.existsSync(path.join(outDir, v2.buildId, "alpha", "index.js")));
 
     const buildIdDoc = JSON.parse(fs.readFileSync(path.join(outDir, "build-id.json"), "utf8")) as {
       buildId?: string;
     };
     assert.deepEqual(buildIdDoc, { buildId: v2.buildId });
+  });
 
-    const mod = (await import(`${pathToFileURL(path.join(outDir, "index.mjs")).href}?v2`)) as {
-      EXTENSIONS: string[];
+  it("picks up a newly added extension on reload through the cached index.mjs URL", async () => {
+    const miniRepo = makeTempDir("mini-add-ext-");
+    const outDir = path.join(miniRepo, "extensions-dist");
+
+    writeTextFile(
+      path.join(miniRepo, "extensions", "alpha", "index.ts"),
+      'export default function (pi: { seen: string[] }) { pi.seen.push("alpha"); }\n',
+    );
+
+    const v1 = await runBuildExtensions({ repoRoot: miniRepo, outDir });
+    const indexUrl = pathToFileURL(path.join(outDir, "index.mjs")).href;
+    const mod1 = (await import(indexUrl)) as {
       default: (pi: { seen: string[] }) => Promise<void>;
     };
-    assert.deepEqual(mod.EXTENSIONS, ["alpha"]);
-    const pi = { seen: [] as string[] };
-    await mod.default(pi);
-    assert.deepEqual(pi.seen, ["alpha-v2"]);
+    const pi1 = { seen: [] as string[] };
+    await mod1.default(pi1);
+    assert.deepEqual(pi1.seen, ["alpha"]);
+
+    // Add a brand new extension "gamma" and rebuild in place.
+    writeTextFile(
+      path.join(miniRepo, "extensions", "gamma", "index.ts"),
+      'export default function (pi: { seen: string[] }) { pi.seen.push("gamma"); }\n',
+    );
+    const v2 = await runBuildExtensions({ repoRoot: miniRepo, outDir });
+    assert.notEqual(v2.buildId, v1.buildId);
+
+    // Re-importing the exact same index.mjs URL hits Node's ESM cache, yet must load v2's barrel.mjs with gamma.
+    const mod2 = (await import(indexUrl)) as {
+      default: (pi: { seen: string[] }) => Promise<void>;
+    };
+    assert.equal(mod2, mod1, "index.mjs itself must come from Node's ESM cache");
+
+    const pi2 = { seen: [] as string[] };
+    await mod2.default(pi2);
+    assert.deepEqual(pi2.seen, ["alpha", "gamma"]);
+  });
+
+  it("serializes concurrent builds under lock without deleting the active build-id.json directory", async () => {
+    const repoA = makeTempDir("mini-conc-a-");
+    const repoB = makeTempDir("mini-conc-b-");
+    const sharedOutDir = path.join(makeTempDir("mini-conc-out-"), "extensions-dist");
+
+    writeTextFile(
+      path.join(repoA, "extensions", "alpha", "index.ts"),
+      'export default function (pi: { seen: string[] }) { pi.seen.push("build-A"); }\n',
+    );
+    writeTextFile(
+      path.join(repoB, "extensions", "alpha", "index.ts"),
+      'export default function (pi: { seen: string[] }) { pi.seen.push("build-B"); }\n',
+    );
+
+    const [resA, resB] = await Promise.all([
+      runBuildExtensions({ repoRoot: repoA, outDir: sharedOutDir, keepPreviousBuilds: 0 }),
+      runBuildExtensions({ repoRoot: repoB, outDir: sharedOutDir, keepPreviousBuilds: 0 }),
+    ]);
+
+    const activeDoc = JSON.parse(
+      fs.readFileSync(path.join(sharedOutDir, "build-id.json"), "utf8"),
+    ) as { buildId: string };
+    assert.ok(
+      activeDoc.buildId === resA.buildId || activeDoc.buildId === resB.buildId,
+      "active build-id.json must match one of the concurrent builds",
+    );
+    assert.ok(
+      fs.existsSync(path.join(sharedOutDir, activeDoc.buildId, "barrel.mjs")),
+      "active build-id.json directory must never be deleted by a concurrent build",
+    );
+    assert.ok(
+      fs.existsSync(path.join(sharedOutDir, activeDoc.buildId, "alpha", "index.js")),
+      "active build entrypoint must exist on disk",
+    );
+
+    const lockPath = path.join(path.dirname(sharedOutDir), ".extensions-dist.build.lock");
+    assert.equal(fs.existsSync(lockPath), false, "build lockfile must be cleaned up after completion");
+  });
+
+  it("reclaims a stale dead-PID build lockfile before publishing", async () => {
+    const miniRepo = makeTempDir("mini-stale-lock-");
+    const outDir = path.join(miniRepo, "extensions-dist");
+    const lockPath = path.join(miniRepo, ".extensions-dist.build.lock");
+
+    writeTextFile(
+      path.join(miniRepo, "extensions", "alpha", "index.ts"),
+      'export default function () { return "ok"; }\n',
+    );
+    // PID 99999999 is guaranteed non-existent on Linux/macOS.
+    writeTextFile(lockPath, JSON.stringify({ pid: 99_999_999, token: "dead-owner" }));
+
+    const result = await runBuildExtensions({ repoRoot: miniRepo, outDir });
+    assert.ok(fs.existsSync(path.join(outDir, result.buildId, "alpha", "index.js")));
+    assert.equal(fs.existsSync(lockPath), false, "stale lockfile must be reclaimed and unlinked");
   });
 
   it("preserves existing outDir when a subsequent build fails validation", async () => {
@@ -895,7 +1117,49 @@ describe("Pi loadExtensions L1/L2/L3 reload regression in simulated npm user ins
     return hits;
   }
 
-  it("loads cleanly across L1 (initial), L2 (same-buildId /reload), and L3 (new-buildId /reload) with zero split-cache errors", async () => {
+  let expectedComsTools: string[] = [];
+
+  before(async () => {
+    await withIsolatedExtensionLoadEnv({ piPackageDir: undefined }, async () => {
+      try {
+        resetPiVersionCache();
+        setLoaderPiVersion(PI_CODING_AGENT_VERSION);
+        const sourceComs = (await import(
+          pathToFileURL(path.join(REPO_ROOT, "extensions", "coms", "index.ts")).href,
+        )) as { default: (pi: Record<string, unknown>) => void };
+        const stub = createStubExtensionApi();
+        sourceComs.default(stub.api);
+        expectedComsTools = stub.tools.filter((name) => name.startsWith("coms_")).sort();
+        assert.ok(expectedComsTools.length > 0, "expected source extensions/coms/index.ts to register coms_* tools");
+      } finally {
+        resetPiVersionCache();
+      }
+    });
+  });
+
+  type BarrelCacheEntry = {
+    buildId: string;
+    register: unknown;
+    factories: Map<string, unknown>;
+  };
+
+  async function withSimulatedNpmSession(
+    fn: (ctx: {
+      simPkgDir: string;
+      simOutDir: string;
+      indexPath: string;
+      fakeCwd: string;
+      fakeHome: string;
+      fakeAgentDir: string;
+      distUrl: string;
+      getCacheEntry: () => BarrelCacheEntry | undefined;
+      assertHealthyLoad: (
+        label: string,
+        res: Awaited<ReturnType<typeof discoverAndLoadExtensions>>,
+        expectedBuildId: string,
+      ) => BarrelCacheEntry;
+    }) => Promise<void>,
+  ): Promise<void> {
     const simPkgDir = stageSimulatedNpmInstall();
     const simOutDir = path.join(simPkgDir, "extensions-dist");
     const fakeCwd = makeTempDir("npm-reload-cwd-");
@@ -923,62 +1187,78 @@ describe("Pi loadExtensions L1/L2/L3 reload regression in simulated npm user ins
     const barrelCacheKey = Symbol.for("pi-config.extensionsDistBarrelCache");
     const distUrl = pathToFileURL(simOutDir + path.sep).href;
 
+    const getCacheEntry = (): BarrelCacheEntry | undefined => {
+      const cacheMap = (globalThis as Record<symbol, unknown>)[barrelCacheKey] as
+        | Map<string, BarrelCacheEntry>
+        | undefined;
+      return cacheMap instanceof Map ? cacheMap.get(distUrl) : undefined;
+    };
+
+    const assertHealthyLoad = (
+      label: string,
+      res: Awaited<ReturnType<typeof discoverAndLoadExtensions>>,
+      expectedBuildId: string,
+    ): BarrelCacheEntry => {
+      assert.deepEqual(res.errors, [], `${label}: expected zero loadExtensions errors`);
+      assert.equal(res.extensions.length, 1, `${label}: expected barrel extension to load`);
+      const ext = res.extensions[0]!;
+      const comsTools = [...ext.tools.keys()].filter((name) => name.startsWith("coms_")).sort();
+      assert.deepEqual(
+        comsTools,
+        expectedComsTools,
+        `${label}: COMS tools must match source extensions/coms/index.ts exactly`,
+      );
+      for (const cmd of [
+        "coms",
+        "pidash",
+        "pidiff",
+        "tasks",
+        "statuspage",
+        "pi-ws",
+        "reload-flag",
+        "pi-config-settings",
+      ]) {
+        assert.ok(ext.commands.has(cmd), `${label}: expected command "${cmd}" to be registered`);
+      }
+      for (const tool of ["subagent", "ask_user", "daemon_manage"]) {
+        assert.ok(ext.tools.has(tool), `${label}: expected tool "${tool}" to be registered`);
+      }
+      assert.deepEqual(
+        countExtensionLoadFailures(fakeHome),
+        [],
+        `${label}: expected zero extension_load_failed log entries`,
+      );
+      const entry = getCacheEntry();
+      assert.ok(entry, `${label}: expected barrel cache entry for ${distUrl}`);
+      assert.equal(entry.buildId, expectedBuildId, `${label}: barrel cache buildId mismatch`);
+      assert.equal(typeof entry.register, "function", `${label}: barrel cache register function missing`);
+      assert.equal(
+        entry.factories.size,
+        EXPECTED_EXTENSIONS.length,
+        `${label}: expected all ${EXPECTED_EXTENSIONS.length} extension factories cached`,
+      );
+      for (const name of EXPECTED_EXTENSIONS) {
+        assert.equal(
+          typeof entry.factories.get(name),
+          "function",
+          `${label}: extension "${name}" factory must be registered`,
+        );
+      }
+      return entry;
+    };
+
     try {
-      const v1 = await runBuildExtensions({ repoRoot: REPO_ROOT, outDir: simOutDir });
-      assert.ok(fs.existsSync(path.join(simOutDir, v1.buildId, "coms", "index.js")));
-
-      const assertHealthyLoad = (
-        label: string,
-        res: Awaited<ReturnType<typeof discoverAndLoadExtensions>>,
-      ) => {
-        assert.deepEqual(res.errors, [], `${label}: expected zero loadExtensions errors`);
-        assert.equal(res.extensions.length, 1, `${label}: expected barrel extension to load`);
-        const ext = res.extensions[0]!;
-        const comsTools = [...ext.tools.keys()].filter((name) => name.startsWith("coms_"));
-        assert.ok(
-          comsTools.length >= 20,
-          `${label}: expected >= 20 coms tools registered (got ${comsTools.length}: ${comsTools.join(", ")})`,
-        );
-        for (const cmd of ["coms", "pidash", "pidiff", "tasks", "statuspage", "pi-ws"]) {
-          assert.ok(ext.commands.has(cmd), `${label}: expected command "${cmd}" to be registered`);
-        }
-        assert.deepEqual(
-          countExtensionLoadFailures(fakeHome),
-          [],
-          `${label}: expected zero extension_load_failed log entries`,
-        );
-      };
-
-      // L1: Initial load via Pi's real discoverAndLoadExtensions -> loadExtensions() (jiti moduleCache: false + alias).
-      const resL1 = await discoverAndLoadExtensions([indexPath], fakeCwd, fakeAgentDir);
-      assertHealthyLoad("L1", resL1);
-
-      const cacheMap = (globalThis as Record<symbol, unknown>)[barrelCacheKey] as Map<
-        string,
-        { buildId: string; factories: Map<string, unknown> }
-      >;
-      assert.ok(cacheMap instanceof Map, "expected barrel cache map on globalThis");
-      const entryL1 = cacheMap.get(distUrl);
-      assert.equal(entryL1?.buildId, v1.buildId);
-      assert.equal(entryL1?.factories.size, EXPECTED_EXTENSIONS.length);
-
-      // L2: Plain /reload (same buildId) — must reuse cached factories with zero re-import / split-cache error.
-      const resL2 = await discoverAndLoadExtensions([indexPath], fakeCwd, fakeAgentDir);
-      assertHealthyLoad("L2", resL2);
-      assert.equal(cacheMap.get(distUrl), entryL1, "L2 must reuse existing barrel cache entry for same buildId");
-
-      // L3: Post-deploy /reload (new content-addressed buildId) — must load fresh module graph cleanly.
-      const v2SrcRoot = createModifiedSourceTreeForRebuild();
-      const v2 = await runBuildExtensions({ repoRoot: v2SrcRoot, outDir: simOutDir });
-      assert.notEqual(v2.buildId, v1.buildId, "L3 rebuild must produce a distinct buildId");
-      assert.equal(fs.existsSync(path.join(simOutDir, v1.buildId)), false, "old v1 buildId dir must be pruned");
-      assert.ok(fs.existsSync(path.join(simOutDir, v2.buildId, "coms", "index.js")));
-
-      const resL3 = await discoverAndLoadExtensions([indexPath], fakeCwd, fakeAgentDir);
-      assertHealthyLoad("L3", resL3);
-      const entryL3 = cacheMap.get(distUrl);
-      assert.equal(entryL3?.buildId, v2.buildId, "L3 must advance barrel cache to new buildId");
-      assert.notEqual(entryL3, entryL1, "L3 must replace barrel cache entry for new buildId");
+      await fn({
+        simPkgDir,
+        simOutDir,
+        indexPath,
+        fakeCwd,
+        fakeHome,
+        fakeAgentDir,
+        distUrl,
+        getCacheEntry,
+        assertHealthyLoad,
+      });
     } finally {
       resetPiVersionCache();
       for (const [key, prev] of savedEnv) {
@@ -987,6 +1267,51 @@ describe("Pi loadExtensions L1/L2/L3 reload regression in simulated npm user ins
       }
       restoreHome();
     }
+  }
+
+  it("registers all 10 extensions with exact COMS tool parity on L1 initial load", async () => {
+    await withSimulatedNpmSession(async ({ simOutDir, indexPath, fakeCwd, fakeAgentDir, assertHealthyLoad }) => {
+      const v1 = await runBuildExtensions({ repoRoot: REPO_ROOT, outDir: simOutDir });
+      assert.ok(fs.existsSync(path.join(simOutDir, v1.buildId, "barrel.mjs")));
+      assert.ok(fs.existsSync(path.join(simOutDir, v1.buildId, "coms", "index.js")));
+
+      const resL1 = await discoverAndLoadExtensions([indexPath], fakeCwd, fakeAgentDir);
+      assertHealthyLoad("L1", resL1, v1.buildId);
+    });
+  });
+
+  it("reuses cached barrel factories with zero split-cache errors on L2 same-buildId reload", async () => {
+    await withSimulatedNpmSession(async ({ simOutDir, indexPath, fakeCwd, fakeAgentDir, assertHealthyLoad }) => {
+      const v1 = await runBuildExtensions({ repoRoot: REPO_ROOT, outDir: simOutDir });
+
+      const resL1 = await discoverAndLoadExtensions([indexPath], fakeCwd, fakeAgentDir);
+      const entryL1 = assertHealthyLoad("L1", resL1, v1.buildId);
+
+      const resL2 = await discoverAndLoadExtensions([indexPath], fakeCwd, fakeAgentDir);
+      const entryL2 = assertHealthyLoad("L2", resL2, v1.buildId);
+      assert.equal(entryL2, entryL1, "L2 must reuse existing barrel cache entry for same buildId");
+    });
+  });
+
+  it("loads fresh module graph across all 10 extensions on L3 new-buildId reload", async () => {
+    await withSimulatedNpmSession(async ({ simOutDir, indexPath, fakeCwd, fakeAgentDir, assertHealthyLoad }) => {
+      const v1 = await runBuildExtensions({ repoRoot: REPO_ROOT, outDir: simOutDir });
+      const resL1 = await discoverAndLoadExtensions([indexPath], fakeCwd, fakeAgentDir);
+      const entryL1 = assertHealthyLoad("L1", resL1, v1.buildId);
+
+      const v2SrcRoot = createModifiedSourceTreeForRebuild();
+      const v2 = await runBuildExtensions({ repoRoot: v2SrcRoot, outDir: simOutDir });
+      assert.notEqual(v2.buildId, v1.buildId, "L3 rebuild must produce a distinct buildId");
+      assert.ok(
+        fs.existsSync(path.join(simOutDir, v1.buildId, "coms", "index.js")),
+        "previous v1 buildId dir must be retained for live sessions",
+      );
+      assert.ok(fs.existsSync(path.join(simOutDir, v2.buildId, "coms", "index.js")));
+
+      const resL3 = await discoverAndLoadExtensions([indexPath], fakeCwd, fakeAgentDir);
+      const entryL3 = assertHealthyLoad("L3", resL3, v2.buildId);
+      assert.notEqual(entryL3, entryL1, "L3 must replace barrel cache entry for new buildId");
+    });
   });
 });
 
@@ -1023,11 +1348,15 @@ describe("package.json & .gitignore sync for pre-compiled extensions (#2042)", (
     });
   });
 
-  it("includes extensions-dist/ in package.json files and wires build:extensions into scripts", () => {
+  it("includes extensions-dist/ in package.json files", () => {
     const pkg = readRepoPackageJson();
     assert.ok(Array.isArray(pkg.files) && pkg.files.includes("extensions-dist/"));
+  });
+
+  it("wires build:extensions into package.json scripts with --prune-all in prepack", () => {
+    const pkg = readRepoPackageJson();
     assert.match(pkg.scripts?.["build:extensions"] ?? "", /scripts\/build-extensions\.mjs/);
-    assert.match(pkg.scripts?.prepack ?? "", /\bbuild:extensions\b/);
+    assert.match(pkg.scripts?.prepack ?? "", /\bbuild:extensions\s+--\s+--prune-all\b/);
     assert.match(pkg.scripts?.prepack ?? "", /\bbuild:extension-uis\b/);
   });
 

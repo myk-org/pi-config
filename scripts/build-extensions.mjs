@@ -26,6 +26,11 @@ const ts = (() => {
 const log = createLogger("build-extensions");
 
 const DEFAULT_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const BUILD_ID_DIR_RE = /^[0-9a-f]{12}$/;
+const DEFAULT_KEEP_PREVIOUS_BUILDS = 1;
+const BUILD_LOCK_TIMEOUT_MS = 30_000;
+const BUILD_LOCK_POLL_MS = 25;
+const BUILD_LOCK_CORRUPT_GRACE_MS = 100;
 const SKIP_DIR_NAMES = new Set(["node_modules", "dist", ".git"]);
 const SKIP_EXTENSION_SUBDIRS = new Set([
   "pidash/pidash-ui",
@@ -403,8 +408,102 @@ function validateEmittedJsFiles(emittedFiles, stagingDir) {
   }
 }
 
-function buildIndexModuleSource(extensions, { hasInstallLogger = true, hasPiVersion = false } = {}) {
+function buildBarrelModuleSource(extensions, { hasInstallLogger = true } = {}) {
   const extensionLines = extensions.map((name) => `  ${JSON.stringify(name)},`);
+  const loggerLoaderBody = hasInstallLogger
+    ? [
+        "async function resolveLogger(cacheEntry, loadModule) {",
+        "  if (cacheEntry.log) return cacheEntry.log;",
+        "  try {",
+        '    const mod = await loadModule("shared/install-logger.mjs");',
+        '    if (typeof mod?.createLogger === "function") {',
+        '      cacheEntry.log = mod.createLogger("extensions-barrel");',
+        "      return cacheEntry.log;",
+        "    }",
+        "  } catch (err) {",
+        "    writeFallbackError({",
+        "      ts: new Date().toISOString(),",
+        '      level: "error",',
+        '      component: "extensions-barrel",',
+        '      event: "logger_init_failed",',
+        "      error: err instanceof Error ? err.message : String(err),",
+        "    });",
+        "  }",
+        "  // Do not cache a silent no-op logger; emit structured JSON to stderr and retry later.",
+        "  return createStderrFallbackLogger();",
+        "}",
+      ]
+    : [
+        "async function resolveLogger() {",
+        "  return createStderrFallbackLogger();",
+        "}",
+      ];
+
+  return [
+    "export const EXTENSIONS = [",
+    ...extensionLines,
+    "];",
+    "",
+    "function writeFallbackError(payload) {",
+    "  try {",
+    '    process.stderr.write(`${JSON.stringify(payload)}\\n`);',
+    "  } catch {",
+    "    // Ignore broken-pipe or closed-stderr failures.",
+    "  }",
+    "}",
+    "",
+    "function createStderrFallbackLogger() {",
+    "  return {",
+    "    error(event, data = {}) {",
+    "      writeFallbackError({",
+    "        ts: new Date().toISOString(),",
+    '        level: "error",',
+    '        component: "extensions-barrel",',
+    "        event,",
+    "        ...data,",
+    "      });",
+    "    },",
+    "  };",
+    "}",
+    "",
+    ...loggerLoaderBody,
+    "",
+    "export default async function registerBuildExtensions(",
+    "  pi,",
+    "  cacheEntry = { factories: new Map(), log: null },",
+    "  loadModule = (relPath) => import(`./${relPath}`),",
+    ") {",
+    "  const failures = [];",
+    "  for (const name of EXTENSIONS) {",
+    "    try {",
+    "      let factory = cacheEntry.factories.get(name);",
+    "      if (factory === undefined) {",
+    "        const mod = await loadModule(`${name}/index.js`);",
+    '        factory = typeof mod?.default === "function" ? mod.default : null;',
+    "        cacheEntry.factories.set(name, factory);",
+    "      }",
+    '      if (typeof factory === "function") {',
+    "        await factory(pi);",
+    "      }",
+    "    } catch (err) {",
+    "      failures.push({ name, err });",
+    "      const log = await resolveLogger(cacheEntry, loadModule);",
+    '      log.error("extension_load_failed", {',
+    "        extension: name,",
+    "        error: err instanceof Error ? err.message : String(err),",
+    "      });",
+    "    }",
+    "  }",
+    "",
+    "  if (failures.length === EXTENSIONS.length && failures.length > 0) {",
+    "    throw failures[0].err;",
+    "  }",
+    "}",
+    "",
+  ].join("\n");
+}
+
+function buildIndexModuleSource({ hasPiVersion = false } = {}) {
   const piVersionImport = hasPiVersion
     ? ['import { VERSION as PI_CODING_AGENT_VERSION } from "@earendil-works/pi-coding-agent";']
     : [];
@@ -421,29 +520,6 @@ function buildIndexModuleSource(extensions, { hasInstallLogger = true, hasPiVers
         "",
       ]
     : [];
-  const loggerLoaderBody = hasInstallLogger
-    ? [
-        "async function resolveLogger(cacheEntry, buildId) {",
-        "  if (cacheEntry.log) return cacheEntry.log;",
-        "  try {",
-        "    const mod = await import(`./${buildId}/shared/install-logger.mjs`);",
-        '    if (typeof mod?.createLogger === "function") {',
-        '      cacheEntry.log = mod.createLogger("extensions-barrel");',
-        "      return cacheEntry.log;",
-        "    }",
-        "  } catch {",
-        "    // Fall through to silent logger when helper is unavailable.",
-        "  }",
-        "  cacheEntry.log = { error() {} };",
-        "  return cacheEntry.log;",
-        "}",
-      ]
-    : [
-        "async function resolveLogger(cacheEntry) {",
-        "  if (!cacheEntry.log) cacheEntry.log = { error() {} };",
-        "  return cacheEntry.log;",
-        "}",
-      ];
 
   return [
     'import { readFileSync } from "node:fs";',
@@ -452,10 +528,6 @@ function buildIndexModuleSource(extensions, { hasInstallLogger = true, hasPiVers
     ...piVersionSymbolLine,
     'const BARREL_CACHE_KEY = Symbol.for("pi-config.extensionsDistBarrelCache");',
     'const DIST_DIR_URL = new URL("./", import.meta.url).href;',
-    "",
-    "export const EXTENSIONS = [",
-    ...extensionLines,
-    "];",
     "",
     "function readBuildId() {",
     "  try {",
@@ -484,13 +556,11 @@ function buildIndexModuleSource(extensions, { hasInstallLogger = true, hasPiVers
     "  }",
     "  let entry = byDist.get(DIST_DIR_URL);",
     "  if (!entry || entry.buildId !== buildId) {",
-    "    entry = { buildId, factories: new Map(), log: null };",
+    "    entry = { buildId, register: null, factories: new Map(), log: null };",
     "    byDist.set(DIST_DIR_URL, entry);",
     "  }",
     "  return entry;",
     "}",
-    "",
-    ...loggerLoaderBody,
     "",
     "export default async function registerAllExtensions(pi) {",
     "  const buildId = readBuildId();",
@@ -500,34 +570,176 @@ function buildIndexModuleSource(extensions, { hasInstallLogger = true, hasPiVers
     "",
     ...piVersionBridge,
     "  const cache = getBarrelCache(buildId);",
-    "  const failures = [];",
-    "  for (const name of EXTENSIONS) {",
-    "    try {",
-    "      let factory = cache.factories.get(name);",
-    "      if (factory === undefined) {",
-    "        const mod = await import(`./${buildId}/${name}/index.js`);",
-    '        factory = typeof mod?.default === "function" ? mod.default : null;',
-    "        cache.factories.set(name, factory);",
-    "      }",
-    '      if (typeof factory === "function") {',
-    "        await factory(pi);",
-    "      }",
-    "    } catch (err) {",
-    "      failures.push({ name, err });",
-    "      const log = await resolveLogger(cache, buildId);",
-    '      log.error("extension_load_failed", {',
-    "        extension: name,",
-    "        error: err instanceof Error ? err.message : String(err),",
-    "      });",
+    '  if (typeof cache.register !== "function") {',
+    "    const barrelMod = await import(`./${buildId}/barrel.mjs`);",
+    '    if (typeof barrelMod?.default !== "function") {',
+    "      throw new Error(`Invalid extensions-dist/${buildId}/barrel.mjs`);",
     "    }",
+    "    cache.register = barrelMod.default;",
     "  }",
-    "",
-    "  if (failures.length === EXTENSIONS.length && failures.length > 0) {",
-    "    throw failures[0].err;",
-    "  }",
+    "  // Keep dynamic import() inside index.mjs so jiti's peer-dep alias map stays active",
+    "  // even when <buildId>/barrel.mjs itself is loaded natively by Node.",
+    "  const loadModule = (relPath) => import(`./${buildId}/${relPath}`);",
+    "  await cache.register(pi, cache, loadModule);",
     "}",
     "",
   ].join("\n");
+}
+
+function isPidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function readBuildLockOwner(lockPath) {
+  try {
+    const raw = fs.readFileSync(lockPath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (Number.isSafeInteger(parsed?.pid) && typeof parsed?.token === "string") {
+      return { pid: parsed.pid, token: parsed.token };
+    }
+  } catch {
+    // Missing, unreadable, or partially written lock file.
+  }
+  return null;
+}
+
+function tryReclaimStaleLock(lockPath, token, expectedToken) {
+  const claimPath = `${lockPath}.claim-${token}`;
+  try {
+    fs.renameSync(lockPath, claimPath);
+  } catch {
+    return;
+  }
+  const claimed = readBuildLockOwner(claimPath);
+  const canDelete =
+    expectedToken === null
+      ? claimed === null
+      : claimed !== null && claimed.token === expectedToken && !isPidAlive(claimed.pid);
+  if (canDelete) {
+    try {
+      fs.unlinkSync(claimPath);
+    } catch {
+      // Already removed.
+    }
+  } else {
+    try {
+      fs.renameSync(claimPath, lockPath);
+    } catch {
+      // Another writer already holds the lock path.
+    }
+  }
+}
+
+async function acquireBuildLock(lockPath, token) {
+  const deadline = Date.now() + BUILD_LOCK_TIMEOUT_MS;
+  while (true) {
+    try {
+      const fd = fs.openSync(lockPath, "wx", 0o600);
+      try {
+        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, token }), "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      return () => {
+        try {
+          if (readBuildLockOwner(lockPath)?.token === token) {
+            fs.unlinkSync(lockPath);
+          }
+        } catch {
+          // Best-effort unlock.
+        }
+      };
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+
+      const owner = readBuildLockOwner(lockPath);
+      if (owner) {
+        if (!isPidAlive(owner.pid)) {
+          tryReclaimStaleLock(lockPath, token, owner.token);
+          continue;
+        }
+      } else {
+        try {
+          const st = fs.statSync(lockPath);
+          if (Date.now() - st.mtimeMs > BUILD_LOCK_CORRUPT_GRACE_MS) {
+            tryReclaimStaleLock(lockPath, token, null);
+            continue;
+          }
+        } catch {
+          continue;
+        }
+      }
+
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for extension build lock: ${lockPath}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, BUILD_LOCK_POLL_MS));
+    }
+  }
+}
+
+function readActiveBuildId(outDir) {
+  try {
+    const raw = fs.readFileSync(path.join(outDir, "build-id.json"), "utf8");
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.buildId === "string" && BUILD_ID_DIR_RE.test(parsed.buildId)) {
+      return parsed.buildId;
+    }
+  } catch {
+    // Missing or invalid build-id.json.
+  }
+  return "";
+}
+
+function selectRetainedBuildDirs(
+  outDir,
+  { activeBuildId, publishedBuildId, prevActiveBuildId, keepPreviousBuilds },
+) {
+  const retained = new Set();
+  if (activeBuildId) retained.add(activeBuildId);
+  if (publishedBuildId) retained.add(publishedBuildId);
+  if (keepPreviousBuilds <= 0) return retained;
+
+  let entries;
+  try {
+    entries = fs.readdirSync(outDir, { withFileTypes: true });
+  } catch {
+    return retained;
+  }
+
+  const candidates = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !BUILD_ID_DIR_RE.test(entry.name) || retained.has(entry.name)) {
+      continue;
+    }
+    try {
+      const st = fs.statSync(path.join(outDir, entry.name));
+      candidates.push({
+        name: entry.name,
+        mtimeMs: st.mtimeMs,
+        isPrevActive: entry.name === prevActiveBuildId,
+      });
+    } catch {
+      // Directory vanished concurrently.
+    }
+  }
+
+  candidates.sort((a, b) => {
+    if (a.isPrevActive !== b.isPrevActive) return a.isPrevActive ? -1 : 1;
+    if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
+    return compareCodeUnits(b.name, a.name);
+  });
+
+  for (const candidate of candidates.slice(0, keepPreviousBuilds)) {
+    retained.add(candidate.name);
+  }
+  return retained;
 }
 
 function atomicPublishFile(stagedAbs, destAbs, token) {
@@ -547,7 +759,7 @@ function atomicPublishFile(stagedAbs, destAbs, token) {
   }
 }
 
-function pruneStaleFiles(outDir, publishedRelSet) {
+function pruneStaleFiles(outDir, publishedRelSet, retainedBuildDirs, publishedBuildId) {
   function walk(dirAbs) {
     let entries;
     try {
@@ -555,10 +767,15 @@ function pruneStaleFiles(outDir, publishedRelSet) {
     } catch {
       return;
     }
+    const isRoot = dirAbs === outDir;
     for (const entry of entries) {
       if (entry.name.startsWith(".")) continue;
       const fullPath = path.join(dirAbs, entry.name);
       if (entry.isDirectory()) {
+        if (isRoot && retainedBuildDirs.has(entry.name) && entry.name !== publishedBuildId) {
+          // Preserve retained previous builds and any active build referenced by build-id.json.
+          continue;
+        }
         walk(fullPath);
         try {
           if (fs.readdirSync(fullPath).length === 0) {
@@ -582,10 +799,17 @@ function pruneStaleFiles(outDir, publishedRelSet) {
   walk(outDir);
 }
 
-export async function buildExtensions({ repoRoot = DEFAULT_REPO_ROOT, outDir } = {}) {
+export async function buildExtensions({
+  repoRoot = DEFAULT_REPO_ROOT,
+  outDir,
+  keepPreviousBuilds = DEFAULT_KEEP_PREVIOUS_BUILDS,
+} = {}) {
   const startedAt = Date.now();
   const resolvedRepoRoot = path.resolve(repoRoot);
   const resolvedOutDir = outDir ? path.resolve(outDir) : path.join(resolvedRepoRoot, "extensions-dist");
+  const normalizedKeepPrevious = Number.isFinite(keepPreviousBuilds)
+    ? Math.max(0, Math.floor(keepPreviousBuilds))
+    : DEFAULT_KEEP_PREVIOUS_BUILDS;
   const extensionsDir = path.join(resolvedRepoRoot, "extensions");
   const scriptsDir = path.join(resolvedRepoRoot, "scripts");
 
@@ -606,6 +830,7 @@ export async function buildExtensions({ repoRoot = DEFAULT_REPO_ROOT, outDir } =
   const stagingDir = path.join(outParent, `.${outBase}.staging-${token}`);
   const contentStagingDir = path.join(stagingDir, "__content__");
   const stagingScriptsDir = path.join(contentStagingDir, "_scripts");
+  const lockPath = path.join(outParent, `.${outBase}.build.lock`);
 
   try {
     fs.mkdirSync(contentStagingDir, { recursive: true });
@@ -667,7 +892,16 @@ export async function buildExtensions({ repoRoot = DEFAULT_REPO_ROOT, outDir } =
       });
     }
 
-    // Deterministic content hash over all staged .js/.mjs/.cjs files; move into extensions-dist/<buildId>/.
+    const hasInstallLogger = fs.existsSync(path.join(contentStagingDir, "shared", "install-logger.mjs"));
+    const hasPiVersion = fs.existsSync(path.join(contentStagingDir, "shared", "pi-version.js"));
+    fs.writeFileSync(
+      path.join(contentStagingDir, "barrel.mjs"),
+      buildBarrelModuleSource(extensions, { hasInstallLogger }),
+      "utf8",
+    );
+
+    // Deterministic content hash over all staged .js/.mjs/.cjs files (including barrel.mjs);
+    // move into extensions-dist/<buildId>/.
     const buildId = computeBuildId(contentStagingDir);
     const buildDir = path.join(stagingDir, buildId);
     fs.renameSync(contentStagingDir, buildDir);
@@ -677,12 +911,10 @@ export async function buildExtensions({ repoRoot = DEFAULT_REPO_ROOT, outDir } =
     );
     validateEmittedJsFiles(stagedModuleFiles, stagingDir);
 
-    const hasInstallLogger = fs.existsSync(path.join(buildDir, "shared", "install-logger.mjs"));
-    const hasPiVersion = fs.existsSync(path.join(buildDir, "shared", "pi-version.js"));
     fs.writeFileSync(path.join(stagingDir, "package.json"), '{\n  "type": "module"\n}\n', "utf8");
     fs.writeFileSync(
       path.join(stagingDir, "index.mjs"),
-      buildIndexModuleSource(extensions, { hasInstallLogger, hasPiVersion }),
+      buildIndexModuleSource({ hasPiVersion }),
       "utf8",
     );
     fs.writeFileSync(
@@ -691,24 +923,49 @@ export async function buildExtensions({ repoRoot = DEFAULT_REPO_ROOT, outDir } =
       "utf8",
     );
 
-    // Zero-gap atomic in-place publish: non-entrypoints -> index.mjs -> build-id.json (commit point) -> prune stale.
+    // Serialize publish + prune per outDir so concurrent builds never interleave or erase an active build.
     const stagedRels = listFilesRecursive(stagingDir)
       .map((abs) => toPosix(path.relative(stagingDir, abs)))
       .sort(compareCodeUnits);
     const publishedRelSet = new Set(stagedRels);
     const nonEntrypointRels = stagedRels.filter((rel) => rel !== "index.mjs" && rel !== "build-id.json");
 
-    fs.mkdirSync(resolvedOutDir, { recursive: true });
-    for (const rel of nonEntrypointRels) {
-      atomicPublishFile(path.join(stagingDir, rel), path.join(resolvedOutDir, rel), token);
+    const releaseLock = await acquireBuildLock(lockPath, token);
+    try {
+      fs.mkdirSync(resolvedOutDir, { recursive: true });
+      const prevActiveBuildId = readActiveBuildId(resolvedOutDir);
+
+      for (const rel of nonEntrypointRels) {
+        atomicPublishFile(path.join(stagingDir, rel), path.join(resolvedOutDir, rel), token);
+      }
+      atomicPublishFile(path.join(stagingDir, "index.mjs"), path.join(resolvedOutDir, "index.mjs"), token);
+      atomicPublishFile(
+        path.join(stagingDir, "build-id.json"),
+        path.join(resolvedOutDir, "build-id.json"),
+        token,
+      );
+
+      // Refresh mtime on the published <buildId>/ dir so retention reflects publish order.
+      try {
+        const now = new Date();
+        fs.utimesSync(path.join(resolvedOutDir, buildId), now, now);
+      } catch {
+        // Best-effort mtime refresh.
+      }
+
+      // Re-read build-id.json right before pruning so the active build on disk is NEVER deleted.
+      const activeBuildId = readActiveBuildId(resolvedOutDir);
+      const retainedBuildDirs = selectRetainedBuildDirs(resolvedOutDir, {
+        activeBuildId,
+        publishedBuildId: buildId,
+        prevActiveBuildId,
+        keepPreviousBuilds: normalizedKeepPrevious,
+      });
+
+      pruneStaleFiles(resolvedOutDir, publishedRelSet, retainedBuildDirs, buildId);
+    } finally {
+      releaseLock();
     }
-    atomicPublishFile(path.join(stagingDir, "index.mjs"), path.join(resolvedOutDir, "index.mjs"), token);
-    atomicPublishFile(
-      path.join(stagingDir, "build-id.json"),
-      path.join(resolvedOutDir, "build-id.json"),
-      token,
-    );
-    pruneStaleFiles(resolvedOutDir, publishedRelSet);
 
     const durationMs = Date.now() - startedAt;
     const compiledCount = extensionTsFiles.length + scriptTsFiles.length;
@@ -755,7 +1012,10 @@ function isDirectExecution() {
 }
 
 if (isDirectExecution()) {
-  buildExtensions().catch((err) => {
+  const pruneAll = process.argv.slice(2).includes("--prune-all");
+  buildExtensions({
+    keepPreviousBuilds: pruneAll ? 0 : DEFAULT_KEEP_PREVIOUS_BUILDS,
+  }).catch((err) => {
     const message = err instanceof Error ? err.message : String(err);
     log.error("build_extensions_failed", { error: message });
     process.stderr.write(`build-extensions failed: ${message}\n`);

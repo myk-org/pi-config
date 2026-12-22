@@ -260,7 +260,7 @@ def test_package_json_files_field_and_prepack_ship_pidash_pidiff() -> None:
     for glob in NPM_FILES_FORBIDDEN_TREES:
         assert glob not in files
     scripts = json.loads((REPO / "package.json").read_text())["scripts"]
-    assert scripts["prepack"] == "npm run build:extensions && npm run build:extension-uis"
+    assert scripts["prepack"] == "npm run build:extensions -- --prune-all && npm run build:extension-uis"
     assert "build-extensions.mjs" in scripts["build:extensions"]
     assert "build-extension-uis.sh" in scripts["build:extension-uis"]
     assert "prepublishOnly" not in scripts
