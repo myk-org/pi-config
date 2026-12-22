@@ -445,16 +445,15 @@ function macOsPathVariants(filePath: string): string[] {
 }
 
 /**
- * Expand a read-side tool path into the ordered candidate paths Pi 1.11.0's
- * `readCandidates` / `findExisting(..., localEntry)` probes before falling back.
- * When `baseCwd` is provided, stops after the first candidate whose `lstatSync`
- * succeeds or fails with a non-ENOENT error.
+ * Expand a read-side tool path into all ordered, deduplicated candidate spellings
+ * Pi 1.11.0's `readCandidates` / `findExisting(..., localEntry)` may probe
+ * (literal + macOS variants, plus plain-space fallback + its macOS variants).
+ *
+ * Pure and deterministic (zero filesystem I/O): always returns every candidate
+ * without check-time `lstatSync` probing, preventing dangling-symlink,
+ * non-ENOENT, and TOCTOU bypasses where a later candidate resolves at tool execution.
  */
-export function expandReadToolPathCandidates(
-  rawPath: string,
-  baseCwd?: string,
-  homeDir = homedir(),
-): string[] {
+export function expandReadToolPathCandidates(rawPath: string): string[] {
   const literal = normalizeToolPath(rawPath);
   if (!literal) return [];
 
@@ -477,23 +476,7 @@ export function expandReadToolPathCandidates(
     }
   }
 
-  if (all.length <= 1 || !baseCwd) {
-    return all;
-  }
-
-  const reachable: string[] = [];
-  for (const candidate of all) {
-    reachable.push(candidate);
-    try {
-      lstatSync(resolve(baseCwd, expandHomePath(candidate, homeDir)));
-      break;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
-        break;
-      }
-    }
-  }
-  return reachable;
+  return all;
 }
 
 const MAX_SYMLINK_HOPS = 40;
@@ -1596,8 +1579,9 @@ export function extractToolTargetPaths(
   homeDir = homedir(),
   restrictedFolders: readonly string[] = [],
   env?: NodeJS.ProcessEnv,
+  log: Logger = defaultLog,
 ): ExtractedTarget[] {
-  return extractToolTargets(toolName, input, cwd, homeDir, restrictedFolders, env).targets;
+  return extractToolTargets(toolName, input, cwd, homeDir, restrictedFolders, env, log).targets;
 }
 
 export function extractToolTargets(
@@ -1607,6 +1591,7 @@ export function extractToolTargets(
   homeDir = homedir(),
   restrictedFolders: readonly string[] = [],
   env?: NodeJS.ProcessEnv,
+  log: Logger = defaultLog,
 ): ExtractedToolTargets {
   switch (toolName) {
     case "write": {
@@ -1619,9 +1604,9 @@ export function extractToolTargets(
     case "read":
     case "edit": {
       const candidates =
-        typeof input.path === "string" ? expandReadToolPathCandidates(input.path, cwd, homeDir) : [];
+        typeof input.path === "string" ? expandReadToolPathCandidates(input.path) : [];
       if (candidates.length > 1) {
-        defaultLog.debug("read_tool_path_candidates_expanded", {
+        log.debug("read_tool_path_candidates_expanded", {
           toolName,
           candidateCount: candidates.length,
         });
@@ -1633,10 +1618,10 @@ export function extractToolTargets(
     }
     case "ls": {
       const expanded =
-        typeof input.path === "string" ? expandReadToolPathCandidates(input.path, cwd, homeDir) : [];
+        typeof input.path === "string" ? expandReadToolPathCandidates(input.path) : [];
       const candidates = expanded.length > 0 ? expanded : [cwd];
       if (candidates.length > 1) {
-        defaultLog.debug("read_tool_path_candidates_expanded", {
+        log.debug("read_tool_path_candidates_expanded", {
           toolName,
           candidateCount: candidates.length,
         });
@@ -1649,10 +1634,10 @@ export function extractToolTargets(
     case "grep":
     case "find": {
       const expanded =
-        typeof input.path === "string" ? expandReadToolPathCandidates(input.path, cwd, homeDir) : [];
+        typeof input.path === "string" ? expandReadToolPathCandidates(input.path) : [];
       const candidates = expanded.length > 0 ? expanded : [cwd];
       if (candidates.length > 1) {
-        defaultLog.debug("read_tool_path_candidates_expanded", {
+        log.debug("read_tool_path_candidates_expanded", {
           toolName,
           candidateCount: candidates.length,
         });
@@ -1770,6 +1755,7 @@ export function checkRestrictedFolderStageA(params: {
     home,
     folders,
     params.env,
+    log,
   );
 
   // Always protect the approval signing key even when no restricted_folders are configured.

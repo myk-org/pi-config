@@ -91,8 +91,8 @@ describe("evaluateFileWritePolicy", () => {
     assert.equal(evaluateFileWritePolicy("src/index.ts", dir), undefined);
   });
 
-  it("preserves literal @ prefixes and Unicode spaces while expanding ~ and resolving real symlinks (#2026)", () => {
-    const dir = makeTempDir("pi-bash-policy-fw-2026-");
+  it("preserves literal @ prefixes while blocking @-prefixed symlinks to protected configs via realpath (#2026)", () => {
+    const dir = makeTempDir("pi-bash-policy-fw-at-2026-");
     mkdirSync(join(dir, ".pi"), { recursive: true });
     mkdirSync(join(dir, ".git"), { recursive: true });
     const settingsFile = join(dir, ".pi", "pi-config-settings.json");
@@ -100,24 +100,27 @@ describe("evaluateFileWritePolicy", () => {
     writeFileSync(settingsFile, "{}\n");
     writeFileSync(gitConfigFile, "[user]\n\tname = test\n");
 
-    // Leading @ is literal (not stripped)
     for (const literalAtPath of ["@.pi/pi-config-settings.json", "@.git/config", "@types/global.d.ts"]) {
       assert.equal(evaluateFileWritePolicy(literalAtPath, dir), undefined, literalAtPath);
     }
 
-    // Literal @-prefixed symlinks pointing to protected targets ARE blocked via realpath
     mkdirSync(join(dir, "@.pi"), { recursive: true });
     symlinkSync(settingsFile, join(dir, "@.pi", "pi-config-settings.json"));
     symlinkSync(settingsFile, join(dir, "@settings-link"));
     assert.ok(evaluateFileWritePolicy("@.pi/pi-config-settings.json", dir)?.block);
     assert.ok(evaluateFileWritePolicy("@settings-link", dir)?.block);
+  });
 
-    // Unicode-spaced path is NOT collapsed to ASCII space
+  it("preserves literal Unicode spaces without collapsing while blocking literal Unicode-spaced symlinks to settings and .git/config (#2026)", () => {
+    const dir = makeTempDir("pi-bash-policy-fw-unicode-2026-");
+    mkdirSync(join(dir, ".pi"), { recursive: true });
+    const settingsFile = join(dir, ".pi", "pi-config-settings.json");
+    writeFileSync(settingsFile, "{}\n");
+
     symlinkSync(settingsFile, join(dir, "my link"));
     assert.ok(evaluateFileWritePolicy("my link", dir)?.block);
     assert.equal(evaluateFileWritePolicy("my\u00A0link", dir), undefined);
 
-    // Literal Unicode-spaced symlink pointing to protected targets IS blocked
     symlinkSync(settingsFile, join(dir, "my\u00A0link"));
     assert.ok(evaluateFileWritePolicy("my\u00A0link", dir)?.block);
 
@@ -129,8 +132,10 @@ describe("evaluateFileWritePolicy", () => {
     const unicodeGitRes = evaluateFileWritePolicy("my\u00A0link", gitDir);
     assert.ok(unicodeGitRes?.block);
     assert.match(unicodeGitRes.reason, /Git identity config/);
+  });
 
-    // Tilde expansion still blocks ~/.gitconfig
+  it("expands leading ~/ to block ~/.gitconfig (#2026)", () => {
+    const dir = makeTempDir("pi-bash-policy-fw-tilde-2026-");
     const homeGitRes = evaluateFileWritePolicy("~/.gitconfig", dir);
     assert.ok(homeGitRes?.block);
     assert.match(homeGitRes.reason, /Git identity config/);

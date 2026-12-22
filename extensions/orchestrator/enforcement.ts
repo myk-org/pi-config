@@ -344,7 +344,7 @@ export function registerEnforcement(
       if (filePath) {
         const candidates =
           toolUsed === "edit"
-            ? expandReadToolPathCandidates(filePath, ctx.cwd)
+            ? expandReadToolPathCandidates(filePath)
             : (() => {
                 const literal = normalizeToolPath(filePath);
                 return literal ? [literal] : [];
@@ -403,7 +403,7 @@ export function registerEnforcement(
       isToolCallEventType("ls", event)
     ) {
       const targetPath: string | undefined = (event as any).input?.path;
-      if (targetPath && expandReadToolPathCandidates(targetPath, ctx.cwd).some((c) => isProtectedApprovalKeyPath(c, ctx.cwd))) {
+      if (targetPath && expandReadToolPathCandidates(targetPath).some((c) => isProtectedApprovalKeyPath(c, ctx.cwd))) {
         return {
           block: true,
           reason: "⛔ Direct access to .approval-hmac-key is blocked. Approval integrity keys are managed exclusively by the enforcement system.",
@@ -511,7 +511,7 @@ export function registerEnforcement(
     if (matchedPinnedSkillRead && isToolCallEventType("read", event)) {
       const pin: LoadedSkillFilePin = matchedPinnedSkillRead;
       const readCandidates =
-        typeof event.input.path === "string" ? expandReadToolPathCandidates(event.input.path, ctx.cwd) : [];
+        typeof event.input.path === "string" ? expandReadToolPathCandidates(event.input.path) : [];
       const recheckedCanons = readCandidates.map((c) => resolveCanonicalPath(c, ctx.cwd));
       const recheckedCanon = recheckedCanons.includes(pin.canonicalTarget)
         ? pin.canonicalTarget

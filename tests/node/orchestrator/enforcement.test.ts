@@ -3087,7 +3087,7 @@ describe("pinned symlinked skill reads in registerEnforcement (#1753)", () => {
 });
 
 describe("Pi 1.11.0 literal @ and Unicode-space fallback guards in registerEnforcement (#2026)", () => {
-  it("handles literal @ settings writes, edit/write Unicode-space symlink fallbacks, and read HMAC key fallbacks", async () => {
+  function setupEnforcementPi1110Harness() {
     const root = makeTempDir("enf-pi-1-11-");
     const home = join(root, "home");
     const repo = join(root, "repo");
@@ -3098,9 +3098,6 @@ describe("Pi 1.11.0 literal @ and Unicode-space fallback guards in registerEnfor
     writeFileSync(settingsFile, "{}\n");
     const hmacKeyFile = join(repo, ".test-approval-hmac-key");
     writeFileSync(hmacKeyFile, "0123456789abcdef\n");
-
-    symlinkSync(settingsFile, join(repo, "my link"));
-    symlinkSync(hmacKeyFile, join(repo, "my key"));
 
     const restoreHome = withIsolatedHome(home);
     const prevChild = process.env.PI_SUBAGENT_CHILD;
@@ -3135,9 +3132,21 @@ describe("Pi 1.11.0 literal @ and Unicode-space fallback guards in registerEnfor
       }
       return undefined;
     };
+    const cleanup = () => {
+      setApprovalHmacKeyPathForTests(null);
+      setGlobalSettingsPath(null);
+      if (prevChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
+      else process.env.PI_SUBAGENT_CHILD = prevChild;
+      restoreHome();
+      clearSettingsCache();
+    };
 
+    return { repo, settingsFile, hmacKeyFile, callTool, cleanup };
+  }
+
+  it("allows write to literal @.pi/pi-config-settings.json while blocking .pi/pi-config-settings.json", async () => {
+    const { callTool, cleanup } = setupEnforcementPi1110Harness();
     try {
-      // 1. write to @.pi/pi-config-settings.json is NOT falsely blocked, while .pi/pi-config-settings.json IS blocked
       assert.equal(
         await callTool({
           type: "tool_call",
@@ -3153,9 +3162,15 @@ describe("Pi 1.11.0 literal @ and Unicode-space fallback guards in registerEnfor
       });
       assert.ok(directSettings?.block);
       assert.match(directSettings.reason, /pi-config-settings/);
+    } finally {
+      cleanup();
+    }
+  });
 
-      // 2. edit on missing `my\u00A0link` falls back to `my link -> .pi/pi-config-settings.json` and IS blocked;
-      //    write on missing `my\u00A0link` is literal and NOT blocked
+  it("blocks edit on my\\u00A0link when my link points to .pi/pi-config-settings.json (including with dangling symlink) while allowing literal write to my\\u00A0link", async () => {
+    const { repo, settingsFile, callTool, cleanup } = setupEnforcementPi1110Harness();
+    symlinkSync(settingsFile, join(repo, "my link"));
+    try {
       const editFallback = await callTool({
         type: "tool_call",
         toolName: "edit",
@@ -3173,7 +3188,23 @@ describe("Pi 1.11.0 literal @ and Unicode-space fallback guards in registerEnfor
         undefined,
       );
 
-      // 3. read on missing `my\u00A0key` falls back to `my key -> .approval-hmac-key` and IS blocked
+      symlinkSync(join(repo, "missing-target"), join(repo, "my\u00A0link"));
+      const editWithDangling = await callTool({
+        type: "tool_call",
+        toolName: "edit",
+        input: { path: "my\u00A0link", oldText: "{}", newText: "{}" },
+      });
+      assert.ok(editWithDangling?.block);
+      assert.match(editWithDangling.reason, /pi-config-settings/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("blocks read on my\\u00A0key when my key points to overridden .approval-hmac-key (including with dangling symlink)", async () => {
+    const { repo, hmacKeyFile, callTool, cleanup } = setupEnforcementPi1110Harness();
+    symlinkSync(hmacKeyFile, join(repo, "my key"));
+    try {
       const readKeyFallback = await callTool({
         type: "tool_call",
         toolName: "read",
@@ -3181,13 +3212,17 @@ describe("Pi 1.11.0 literal @ and Unicode-space fallback guards in registerEnfor
       });
       assert.ok(readKeyFallback?.block);
       assert.match(readKeyFallback.reason, /\.approval-hmac-key/);
+
+      symlinkSync(join(repo, "missing-target"), join(repo, "my\u00A0key"));
+      const readWithDangling = await callTool({
+        type: "tool_call",
+        toolName: "read",
+        input: { path: "my\u00A0key" },
+      });
+      assert.ok(readWithDangling?.block);
+      assert.match(readWithDangling.reason, /\.approval-hmac-key/);
     } finally {
-      setApprovalHmacKeyPathForTests(null);
-      setGlobalSettingsPath(null);
-      if (prevChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
-      else process.env.PI_SUBAGENT_CHILD = prevChild;
-      restoreHome();
-      clearSettingsCache();
+      cleanup();
     }
   });
 });

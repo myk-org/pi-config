@@ -4870,7 +4870,7 @@ function collectOutsideTargets(
   switch (toolName) {
     case "read":
       if (typeof input.path === "string") {
-        for (const candidate of expandReadToolPathCandidates(input.path, cwd, homeDir)) {
+        for (const candidate of expandReadToolPathCandidates(input.path)) {
           checkPath(candidate, false, "pi-internal");
         }
       }
@@ -4880,7 +4880,7 @@ function collectOutsideTargets(
       break;
     case "edit":
       if (typeof input.path === "string") {
-        for (const candidate of expandReadToolPathCandidates(input.path, cwd, homeDir)) {
+        for (const candidate of expandReadToolPathCandidates(input.path)) {
           checkPath(candidate, false, "none");
         }
       }
@@ -4889,7 +4889,7 @@ function collectOutsideTargets(
     case "grep":
     case "find":
       if (typeof input.path === "string" && input.path.trim() !== "") {
-        for (const candidate of expandReadToolPathCandidates(input.path, cwd, homeDir)) {
+        for (const candidate of expandReadToolPathCandidates(input.path)) {
           checkPath(candidate, true, "installed-skill-or-bundled");
         }
       }
