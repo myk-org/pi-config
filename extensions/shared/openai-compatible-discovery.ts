@@ -53,6 +53,10 @@ const PI_STATIC_MODEL_DEFAULTS = {
   maxTokens: 16_384,
 } as const;
 
+export const STATIC_MODEL_RANK = 0;
+export const DISCOVERED_MODEL_RANK = 1;
+export const DISCOVERED_MODEL_LABEL = "discovered";
+
 function positiveFiniteNumber(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0
     ? value
@@ -272,10 +276,12 @@ function getPiShellConfig(): PiShellConfig {
   throw new Error("No bash shell found");
 }
 
+const DEFAULT_SHELL_COMMAND_ENV_VAR = "PI_BASH_COMMAND";
+
 type PiShellConfig = {
   shell: string;
   args: readonly string[];
-  commandTransport?: "argv" | "stdin";
+  commandTransport?: "argv" | "stdin" | "env";
 };
 export interface OpenAiCompatibleHeaderResolutionOptions {
   platform?: NodeJS.Platform;
@@ -311,18 +317,46 @@ async function resolvePiConfigCommand(
   if ((options.platform ?? process.platform) !== "win32")
     return executeDefault();
   try {
-    const shellConfig = options.getShellConfig
-      ? options.getShellConfig()
-      : await import("@earendil-works/pi-coding-agent")
-          .then(({ getShellConfig }) => getShellConfig())
-          .catch(() => getPiShellConfig());
+    let shellConfig: PiShellConfig;
+    let shellCommandEnvVar: string | undefined;
+    if (options.getShellConfig) {
+      shellConfig = options.getShellConfig();
+    } else {
+      const piModule = await import("@earendil-works/pi-coding-agent").catch(
+        () => undefined,
+      );
+      shellCommandEnvVar = piModule?.SHELL_COMMAND_ENV_VAR;
+      try {
+        shellConfig = piModule?.getShellConfig
+          ? piModule.getShellConfig()
+          : getPiShellConfig();
+      } catch {
+        shellConfig = getPiShellConfig();
+      }
+    }
     const { shell, args, commandTransport } = shellConfig;
-    const commandFromStdin = commandTransport === "stdin";
+    const transport = commandTransport ?? "argv";
+    const commandFromStdin = transport === "stdin";
+    const commandEnvVar =
+      transport === "env"
+        ? (shellCommandEnvVar
+            ?? (options.getShellConfig
+              ? await import("@earendil-works/pi-coding-agent")
+                  .then((mod) => mod.SHELL_COMMAND_ENV_VAR)
+                  .catch(() => undefined)
+              : undefined)
+            ?? DEFAULT_SHELL_COMMAND_ENV_VAR)
+        : DEFAULT_SHELL_COMMAND_ENV_VAR;
+    log.debug("resolving Windows config command", { transport });
     const result = (options.spawnSync ?? spawnSync)(
       shell,
-      commandFromStdin ? args : [...args, command],
+      transport === "argv" ? [...args, command] : args,
       {
         encoding: "utf8",
+        env:
+          transport === "env"
+            ? { ...process.env, ...(options.env ?? {}), [commandEnvVar]: command }
+            : undefined,
         input: commandFromStdin ? command : undefined,
         timeout: 10_000,
         stdio: [commandFromStdin ? "pipe" : "ignore", "pipe", "ignore"],
@@ -554,6 +588,8 @@ export function materializeOpenAiCompatibleModels(
         record.maxTokens,
         plausibleTokenCount(record.max_output_tokens, PI_STATIC_MODEL_DEFAULTS.maxTokens),
       ),
+      rank: DISCOVERED_MODEL_RANK,
+      label: DISCOVERED_MODEL_LABEL,
     };
     // A record whose every supplied component is valid published real prices —
     // zeros included — which pi-ai's catalog cannot vouch for, since these models

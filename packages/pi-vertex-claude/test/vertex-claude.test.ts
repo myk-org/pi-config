@@ -334,6 +334,13 @@ describe("vertex-claude helpers", () => {
 
 describe("1M context window support", () => {
 	describe("buildModels", () => {
+		const savedVertexClaude1m = process.env.VERTEX_CLAUDE_1M;
+
+		afterEach(() => {
+			if (savedVertexClaude1m === undefined) delete process.env.VERTEX_CLAUDE_1M;
+			else process.env.VERTEX_CLAUDE_1M = savedVertexClaude1m;
+		});
+
 		it("should return only base models when VERTEX_CLAUDE_1M is not set", () => {
 			delete process.env.VERTEX_CLAUDE_1M;
 			const models = buildModels();
@@ -351,7 +358,6 @@ describe("1M context window support", () => {
 			const models = buildModels();
 			const has1m = models.some((m) => m.id.endsWith("-1m"));
 			expect(has1m).toBe(false);
-			delete process.env.VERTEX_CLAUDE_1M;
 		});
 
 		it("should add -1m variants when VERTEX_CLAUDE_1M=true", () => {
@@ -363,7 +369,6 @@ describe("1M context window support", () => {
 			expect(oneM.map((m) => m.id)).toContain("claude-opus-4-6-1m");
 			expect(oneM.map((m) => m.id)).toContain("claude-sonnet-4-6-1m");
 			expect(oneM.map((m) => m.id)).not.toContain("claude-opus-4-8-1m");
-			delete process.env.VERTEX_CLAUDE_1M;
 		});
 
 		it("-1m variants should have contextWindow of 1000000", () => {
@@ -373,7 +378,6 @@ describe("1M context window support", () => {
 			for (const model of oneM) {
 				expect(model.contextWindow).toBe(1000000);
 			}
-			delete process.env.VERTEX_CLAUDE_1M;
 		});
 
 		it("-1m variants should have '(Vertex 1M)' in name", () => {
@@ -384,7 +388,6 @@ describe("1M context window support", () => {
 				expect(model.name).toContain("(Vertex 1M)");
 				expect(model.name).not.toContain("(Vertex)");
 			}
-			delete process.env.VERTEX_CLAUDE_1M;
 		});
 
 		it("-1m variants should preserve other properties from base model", () => {
@@ -398,7 +401,6 @@ describe("1M context window support", () => {
 			expect(opus1m!.maxTokens).toBe(opusBase!.maxTokens);
 			expect(opus1m!.reasoning).toBe(opusBase!.reasoning);
 			expect(opus1m!.input).toEqual(opusBase!.input);
-			delete process.env.VERTEX_CLAUDE_1M;
 		});
 
 		it("should only create -1m variants for eligible models (opus-4-6, sonnet-4-6)", () => {
@@ -408,7 +410,57 @@ describe("1M context window support", () => {
 			expect(oneM).toHaveLength(2);
 			const ids = oneM.map((m) => m.id).sort();
 			expect(ids).toEqual(["claude-opus-4-6-1m", "claude-sonnet-4-6-1m"]);
+		});
+
+		it("assigns rank 0 without label to current flagship models (#2024)", () => {
 			delete process.env.VERTEX_CLAUDE_1M;
+			const models = buildModels();
+			for (const id of ["claude-opus-4-8", "claude-opus-4-6", "claude-sonnet-4-6"]) {
+				const entry = models.find((m) => m.id === id);
+				expect(entry, `missing flagship model ${id}`).toBeDefined();
+				expect(entry!.rank).toBe(0);
+				expect(entry!.label).toBeUndefined();
+			}
+		});
+
+		it("assigns 1M context label with rank 1 to -1m variants (#2024)", () => {
+			process.env.VERTEX_CLAUDE_1M = "true";
+			const models = buildModels();
+			const legacyModels = models.filter((m) => /@202[45]\d{4}$/.test(m.id));
+			expect(legacyModels.length).toBeGreaterThan(0);
+			const minLegacyRank = Math.min(...legacyModels.map((m) => m.rank));
+
+			for (const baseId of ["claude-opus-4-6", "claude-sonnet-4-6"]) {
+				const base = models.find((m) => m.id === baseId);
+				const variant = models.find((m) => m.id === `${baseId}-1m`);
+				expect(base, `missing base model ${baseId}`).toBeDefined();
+				expect(variant, `missing -1m variant for ${baseId}`).toBeDefined();
+				expect(variant!.label).toBe("1M context");
+				expect(variant!.rank).toBe(1);
+				expect(variant!.rank).toBeGreaterThan(base!.rank);
+				expect(variant!.rank).toBeLessThan(minLegacyRank);
+			}
+		});
+
+		it("marks dated 2024/2025 snapshots as legacy with rank 2 (#2024)", () => {
+			process.env.VERTEX_CLAUDE_1M = "true";
+			const models = buildModels();
+			const flagshipRanks = models
+				.filter((m) => !m.id.includes("@") && !m.id.endsWith("-1m"))
+				.map((m) => m.rank);
+			const oneMRanks = models.filter((m) => m.id.endsWith("-1m")).map((m) => m.rank);
+			const datedSnapshots = models.filter((m) => /@202[45]\d{4}$/.test(m.id));
+
+			expect(datedSnapshots.length).toBeGreaterThan(0);
+			expect(datedSnapshots.length + flagshipRanks.length + oneMRanks.length).toBe(models.length);
+
+			for (const snapshot of datedSnapshots) {
+				expect(snapshot.label).toBe("legacy");
+				expect(snapshot.rank).toBe(2);
+				for (const rank of [...flagshipRanks, ...oneMRanks]) {
+					expect(snapshot.rank).toBeGreaterThan(rank);
+				}
+			}
 		});
 	});
 
