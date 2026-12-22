@@ -43,6 +43,23 @@ interface AddMachineDraft {
   identityFile: string;
 }
 
+const DEFAULT_REX_IMPORT_MAX_PEERS = 2;
+const MAX_REMOTE_MAX_PEERS = 128;
+
+interface RexImportPromptHost {
+  label: string;
+  alias: string;
+  host: string;
+  port: number;
+  user: string;
+  maxPeers: string;
+}
+
+interface RexImportPromptState {
+  hosts: RexImportPromptHost[];
+  error: string | null;
+}
+
 const EMPTY_ADD_DRAFT: AddMachineDraft = {
   alias: "",
   host: "",
@@ -159,7 +176,11 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
   const [rexDiscoveryOpen, setRexDiscoveryOpen] = useState(false);
   const [rexDiscovering, setRexDiscovering] = useState(false);
   const [rexImporting, setRexImporting] = useState(false);
+  const [rexImportPrompt, setRexImportPrompt] = useState<RexImportPromptState | null>(null);
   const [togglingAlias, setTogglingAlias] = useState<string | null>(null);
+  const [enablePromptAlias, setEnablePromptAlias] = useState<string | null>(null);
+  const [enableMaxPeersDraft, setEnableMaxPeersDraft] = useState<string>("");
+  const [enablePromptError, setEnablePromptError] = useState<string | null>(null);
   const [addFormOpen, setAddFormOpen] = useState(false);
   const [addDraft, setAddDraft] = useState<AddMachineDraft>(EMPTY_ADD_DRAFT);
   const [addSaving, setAddSaving] = useState(false);
@@ -376,47 +397,61 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
     [sendRaw],
   );
 
-  const discoverRexHosts = useCallback(async () => {
-    if (!sendRaw) return;
+  const discoverRexHosts = useCallback(async (): Promise<RexDiscoverySummary | null> => {
+    if (!sendRaw) return null;
     setRexDiscovering(true);
     try {
       const res = await callMachineAction("discover_rex", {});
       if (res.ok && res.data && typeof res.data === "object") {
-        setRexDiscovery({
+        const summary: RexDiscoverySummary = {
           ok: Boolean(res.data.ok),
           hosts: Array.isArray(res.data.hosts) ? (res.data.hosts as DiscoveredRexHostSummary[]) : [],
           importableCount: typeof res.data.importableCount === "number" ? res.data.importableCount : 0,
           ...(typeof res.data.usedFallback === "boolean" ? { usedFallback: res.data.usedFallback } : {}),
           ...(typeof res.data.error === "string" ? { error: res.data.error } : {}),
-        });
-      } else {
-        setRexDiscovery({
-          ok: false,
-          hosts: [],
-          importableCount: 0,
-          error: res.error || "Failed to discover Rex hosts",
-        });
+        };
+        setRexDiscovery(summary);
+        return summary;
       }
+      const errSummary: RexDiscoverySummary = {
+        ok: false,
+        hosts: [],
+        importableCount: 0,
+        error: res.error || "Failed to discover Rex hosts",
+      };
+      setRexDiscovery(errSummary);
+      return errSummary;
     } finally {
       setRexDiscovering(false);
     }
   }, [callMachineAction, sendRaw]);
 
   const importFromRex = useCallback(
-    async (optsArg: { aliases?: string[]; silentIfNone?: boolean; auto?: boolean } = {}) => {
-      if (!sendRaw) return;
+    async (
+      optsArg: {
+        aliases?: string[];
+        silentIfNone?: boolean;
+        auto?: boolean;
+        maxPeers?: number;
+        maxPeersByAlias?: Record<string, number>;
+      } = {},
+    ): Promise<{ ok: boolean; error?: string }> => {
+      if (!sendRaw) return { ok: false, error: "Not connected" };
       setRexImporting(true);
       try {
         const params: Record<string, unknown> = {
           ...(optsArg.aliases ? { aliases: optsArg.aliases } : {}),
           ...(optsArg.auto ? { auto: true } : {}),
+          ...(optsArg.maxPeers !== undefined ? { maxPeers: optsArg.maxPeers } : {}),
+          ...(optsArg.maxPeersByAlias !== undefined ? { maxPeersByAlias: optsArg.maxPeersByAlias } : {}),
         };
         const res = await callMachineAction("import_rex", params);
         if (!res.ok || !res.data?.ok) {
+          const errMsg = res.data?.error || res.error || "Rex import failed";
           if (!optsArg.silentIfNone) {
-            notify(res.data?.error || res.error || "Rex import failed", "error");
+            notify(errMsg, "error");
           }
-          return;
+          return { ok: false, error: errMsg };
         }
         const imported = Array.isArray(res.data.imported) ? res.data.imported : [];
         const skipped = Array.isArray(res.data.skipped) ? res.data.skipped : [];
@@ -434,12 +469,108 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
           );
           void discoverRexHosts();
         }
+        return { ok: true };
       } finally {
         setRexImporting(false);
       }
     },
     [callMachineAction, discoverRexHosts, loadMachines, notify, sendRaw],
   );
+
+  const openSingleRexImportPrompt = (h: DiscoveredRexHostSummary) => {
+    setRexImportPrompt({
+      hosts: [
+        {
+          label: h.label,
+          alias: h.alias,
+          host: h.host,
+          port: h.port,
+          user: h.user,
+          maxPeers: String(DEFAULT_REX_IMPORT_MAX_PEERS),
+        },
+      ],
+      error: null,
+    });
+  };
+
+  const openBulkRexImportPrompt = async () => {
+    const disc = await discoverRexHosts();
+    if (!disc) return;
+    if (!disc.ok) {
+      notify(disc.error || "Failed to discover Rex hosts", "error");
+      return;
+    }
+    const seenAliases = new Set<string>();
+    const importable = disc.hosts.filter((h) => {
+      if (!h.importable) return false;
+      const key = h.alias.trim().toLowerCase();
+      if (seenAliases.has(key)) return false;
+      seenAliases.add(key);
+      return true;
+    });
+    if (importable.length === 0) {
+      if (disc.hosts.length === 0) {
+        notify("No remote Rex machines discovered");
+      } else {
+        const alreadyConfiguredCount = disc.hosts.filter((h) => h.alreadyConfigured).length;
+        const otherSkippedCount = disc.hosts.length - alreadyConfiguredCount;
+        const detail =
+          alreadyConfiguredCount > 0 && otherSkippedCount > 0
+            ? `${alreadyConfiguredCount} already configured, ${otherSkippedCount} skipped`
+            : alreadyConfiguredCount > 0
+              ? `${alreadyConfiguredCount} already configured`
+              : `${otherSkippedCount} skipped`;
+        notify(`No new remote Rex machines to import (${detail})`);
+      }
+      return;
+    }
+    setRexImportPrompt({
+      hosts: importable.map((h) => ({
+        label: h.label,
+        alias: h.alias,
+        host: h.host,
+        port: h.port,
+        user: h.user,
+        maxPeers: String(DEFAULT_REX_IMPORT_MAX_PEERS),
+      })),
+      error: null,
+    });
+  };
+
+  const submitRexImportPrompt = async () => {
+    if (!rexImportPrompt) return;
+    const maxPeersByAlias: Record<string, number> = {};
+    const aliases: string[] = [];
+    for (const h of rexImportPrompt.hosts) {
+      const parsed = Number(h.maxPeers.trim());
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > MAX_REMOTE_MAX_PEERS) {
+        setRexImportPrompt((prev) =>
+          prev
+            ? {
+                ...prev,
+                error: `Max peers for ${h.label} must be an integer between 1 and ${MAX_REMOTE_MAX_PEERS}.`,
+              }
+            : prev,
+        );
+        return;
+      }
+      maxPeersByAlias[h.alias] = parsed;
+      aliases.push(h.label);
+    }
+    setRexImportPrompt((prev) => (prev ? { ...prev, error: null } : prev));
+    const outcome = await importFromRex({
+      aliases,
+      maxPeersByAlias,
+      silentIfNone: false,
+    });
+    if (outcome.ok) {
+      setRexImportPrompt(null);
+    } else {
+      setRexImportPrompt((prev) =>
+        prev ? { ...prev, error: outcome.error || "Rex import failed" } : prev,
+      );
+    }
+  };
 
   // Auto-import remote-only Rex hosts (disabled by default) once per open when enabled.
   useEffect(() => {
@@ -454,9 +585,20 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
 
   const toggleMachineEnabled = async (m: RemoteMachineSummary) => {
     if (!sendRaw) return;
+    const nextEnabled = !m.enabled;
+    if (nextEnabled && m.rexImported === true && m.maxPeersConfirmed !== true) {
+      if (editingAlias === m.alias) {
+        setEditingAlias(null);
+        setEditDraft(null);
+        setEditError(null);
+      }
+      setEnablePromptAlias(m.alias);
+      setEnableMaxPeersDraft(String(m.maxPeers));
+      setEnablePromptError(null);
+      return;
+    }
     setTogglingAlias(m.alias);
     try {
-      const nextEnabled = !m.enabled;
       const res = await callMachineAction("machines_update", {
         alias: m.alias,
         enabled: nextEnabled,
@@ -466,6 +608,36 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
         return;
       }
       notify(`${nextEnabled ? "Enabled" : "Disabled"} ${m.alias}`);
+      void loadMachines();
+    } finally {
+      setTogglingAlias(null);
+    }
+  };
+
+  const submitEnableWithMaxPeers = async (m: RemoteMachineSummary) => {
+    if (!sendRaw) return;
+    const parsedMaxPeers = Number(enableMaxPeersDraft.trim());
+    if (!Number.isInteger(parsedMaxPeers) || parsedMaxPeers < 1 || parsedMaxPeers > MAX_REMOTE_MAX_PEERS) {
+      setEnablePromptError(`Max peers must be an integer between 1 and ${MAX_REMOTE_MAX_PEERS}.`);
+      return;
+    }
+    setTogglingAlias(m.alias);
+    setEnablePromptError(null);
+    try {
+      const res = await callMachineAction("machines_update", {
+        alias: m.alias,
+        enabled: true,
+        maxPeers: parsedMaxPeers,
+      });
+      if (!res.ok) {
+        const msg = res.error || `Failed to enable ${m.alias}`;
+        setEnablePromptError(msg);
+        notify(msg, "error");
+        return;
+      }
+      setEnablePromptAlias(null);
+      setEnablePromptError(null);
+      notify(`Enabled ${m.alias} (maxPeers=${parsedMaxPeers})`);
       void loadMachines();
     } finally {
       setTogglingAlias(null);
@@ -673,6 +845,10 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
   };
 
   const startEditMachine = (m: RemoteMachineSummary) => {
+    if (enablePromptAlias === m.alias) {
+      setEnablePromptAlias(null);
+      setEnablePromptError(null);
+    }
     setEditingAlias(m.alias);
     setEditError(null);
     setEditDraft({
@@ -972,15 +1148,108 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
               <button
                 type="button"
                 data-testid="remote-machines-import-rex-btn"
-                disabled={rexImporting}
-                onClick={() => void importFromRex({ silentIfNone: false })}
+                disabled={rexImporting || rexDiscovering}
+                onClick={() => void openBulkRexImportPrompt()}
                 className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 text-[9.5px] font-medium text-cyan-700 dark:text-cyan-300 disabled:opacity-50"
                 title="Discover & import remote Rex hosts (disabled by default)"
               >
-                <Download className={cn("h-2.5 w-2.5", rexImporting && "animate-bounce")} />
-                <span>{rexImporting ? "Importing…" : "Import from Rex"}</span>
+                <Download className={cn("h-2.5 w-2.5", (rexImporting || rexDiscovering) && "animate-bounce")} />
+                <span>{rexImporting ? "Importing…" : rexDiscovering ? "Scanning…" : "Import from Rex"}</span>
               </button>
             </div>
+          )}
+
+          {enabled && sendRaw && rexImportPrompt && (
+            <form
+              data-testid="rex-import-max-peers-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void submitRexImportPrompt();
+              }}
+              className="rounded border border-cyan-500/40 bg-cyan-500/5 p-1.5 space-y-1.5 text-[9.5px] min-w-0"
+            >
+              <div className="flex items-center justify-between gap-1">
+                <span className="font-medium text-foreground">
+                  Import from Rex — set max peers ({rexImportPrompt.hosts.length} host
+                  {rexImportPrompt.hosts.length === 1 ? "" : "s"})
+                </span>
+                <span className="text-[9px] text-muted-foreground">1–{MAX_REMOTE_MAX_PEERS}</span>
+              </div>
+              <div className="space-y-1">
+                {rexImportPrompt.hosts.map((h) => (
+                  <label
+                    key={h.alias}
+                    className="flex items-center justify-between gap-2 rounded border border-border/60 bg-background/70 px-1.5 py-1 min-w-0"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="font-medium text-foreground truncate">{h.label}</div>
+                      <div className="font-mono text-[9px] text-muted-foreground truncate">
+                        {h.user}@{h.host}:{h.port}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <span className="text-[9px] text-muted-foreground">Max peers</span>
+                      <input
+                        type="number"
+                        aria-label={`Max peers for ${h.label}`}
+                        data-testid={`rex-import-max-peers-input-${h.alias}`}
+                        min={1}
+                        max={MAX_REMOTE_MAX_PEERS}
+                        value={h.maxPeers}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setRexImportPrompt((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  error: null,
+                                  hosts: prev.hosts.map((item) =>
+                                    item.alias === h.alias ? { ...item, maxPeers: val } : item,
+                                  ),
+                                }
+                              : prev,
+                          );
+                        }}
+                        className="w-16 px-1.5 py-0.5 rounded border border-border bg-background text-foreground font-mono text-[10px]"
+                      />
+                    </div>
+                  </label>
+                ))}
+              </div>
+              {rexImportPrompt.error && (
+                <div
+                  data-testid="rex-import-max-peers-error"
+                  className="rounded border border-red-500/40 bg-red-500/10 p-1.5 text-red-600 dark:text-red-300 flex items-start justify-between gap-1.5 min-w-0"
+                >
+                  <span className="whitespace-pre-wrap break-words flex-1">{rexImportPrompt.error}</span>
+                  <CopyButton
+                    text={rexImportPrompt.error}
+                    label="Copy"
+                    title="Copy Rex import error"
+                    onCopied={() => notify("Copied Rex import error")}
+                  />
+                </div>
+              )}
+              <div className="flex items-center justify-end gap-1">
+                <button
+                  type="button"
+                  data-testid="rex-import-max-peers-cancel-btn"
+                  disabled={rexImporting}
+                  onClick={() => setRexImportPrompt(null)}
+                  className="px-2 py-0.5 rounded border border-border bg-background hover:bg-muted text-foreground disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  data-testid="rex-import-max-peers-submit-btn"
+                  disabled={rexImporting}
+                  className="px-2 py-0.5 rounded border border-cyan-500/40 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-700 dark:text-cyan-300 font-medium disabled:opacity-50"
+                >
+                  {rexImporting ? "Importing…" : "Import"}
+                </button>
+              </div>
+            </form>
           )}
 
           {enabled && sendRaw && addFormOpen && (
@@ -1208,7 +1477,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                                 type="button"
                                 data-testid={`rex-discovery-import-btn-${h.label}`}
                                 disabled={rexImporting}
-                                onClick={() => void importFromRex({ aliases: [h.label], silentIfNone: false })}
+                                onClick={() => openSingleRexImportPrompt(h)}
                                 className="px-1 py-0 rounded border border-cyan-500/40 bg-cyan-500/15 hover:bg-cyan-500/25 text-[8.5px] font-medium text-cyan-700 dark:text-cyan-300 disabled:opacity-50"
                               >
                                 Import
@@ -1442,6 +1711,66 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                     onCopied={() => notify(`Copied Rex command for ${m.alias}`)}
                   />
                 </div>
+
+                {enablePromptAlias === m.alias && !m.enabled && (
+                  <form
+                    data-testid={`remote-machine-enable-form-${m.alias}`}
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void submitEnableWithMaxPeers(m);
+                    }}
+                    className="rounded border border-green-500/40 bg-green-500/5 p-1.5 space-y-1.5 text-[9.5px] min-w-0"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium text-foreground">
+                        Confirm max peers before enabling {m.alias}
+                      </span>
+                      <input
+                        type="number"
+                        aria-label={`Confirm max peers for ${m.alias}`}
+                        data-testid={`enable-machine-max-peers-${m.alias}`}
+                        min={1}
+                        max={MAX_REMOTE_MAX_PEERS}
+                        value={enableMaxPeersDraft}
+                        onChange={(e) => {
+                          setEnableMaxPeersDraft(e.target.value);
+                          setEnablePromptError(null);
+                        }}
+                        className="w-16 px-1.5 py-0.5 rounded border border-border bg-background text-foreground font-mono text-[10px]"
+                      />
+                    </div>
+                    {enablePromptError && (
+                      <div
+                        data-testid={`enable-machine-error-${m.alias}`}
+                        className="text-red-500 dark:text-red-400 break-words"
+                      >
+                        {enablePromptError}
+                      </div>
+                    )}
+                    <div className="flex items-center justify-end gap-1">
+                      <button
+                        type="button"
+                        data-testid={`enable-machine-cancel-btn-${m.alias}`}
+                        disabled={togglingAlias === m.alias}
+                        onClick={() => {
+                          setEnablePromptAlias(null);
+                          setEnablePromptError(null);
+                        }}
+                        className="px-2 py-0.5 rounded border border-border bg-background hover:bg-muted text-foreground disabled:opacity-50"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        data-testid={`enable-machine-confirm-btn-${m.alias}`}
+                        disabled={togglingAlias === m.alias}
+                        className="px-2 py-0.5 rounded border border-green-500/40 bg-green-500/15 hover:bg-green-500/25 text-green-700 dark:text-green-300 font-medium disabled:opacity-50"
+                      >
+                        {togglingAlias === m.alias ? "Enabling…" : "Enable"}
+                      </button>
+                    </div>
+                  </form>
+                )}
 
                 {editingAlias === m.alias && editDraft && (
                   <form

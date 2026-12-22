@@ -19,6 +19,7 @@ import { hasInteractiveTui } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import {
   DEFAULT_REMOTE_MAX_PEERS,
+  DEFAULT_REX_IMPORT_MAX_PEERS,
   DEFAULT_SSH_PORT,
   MAX_REMOTE_MAX_PEERS,
   validateRemoteMachineAlias,
@@ -120,6 +121,26 @@ export interface ImportRexSkippedEntry {
   reason: string;
 }
 
+export interface DiscoveredRexHostOption {
+  label: string;
+  alias: string;
+  host: string;
+  port: number;
+  user: string;
+  importable: boolean;
+  alreadyConfigured: boolean;
+  matchedAlias: string | null;
+  reason: string | null;
+}
+
+export type DiscoverRexHostsOutcome =
+  | {
+      ok: true;
+      hosts: DiscoveredRexHostOption[];
+      importableCount: number;
+    }
+  | { ok: false; error: string };
+
 export type ImportRexOutcome =
   | {
       ok: true;
@@ -142,7 +163,13 @@ export interface MachineRexPeerInspectView {
 export interface ComsMachinesOverlayDeps {
   listMachines: () => RemoteMachineView[] | Promise<RemoteMachineView[]>;
   getPoolCapacity?: () => PeerPoolCapacityBreakdown | null | Promise<PeerPoolCapacityBreakdown | null>;
-  importFromRex?: (opts?: { aliases?: string[]; auto?: boolean }) => Promise<ImportRexOutcome>;
+  discoverRexHosts?: () => Promise<DiscoverRexHostsOutcome>;
+  importFromRex?: (opts?: {
+    aliases?: string[];
+    auto?: boolean;
+    maxPeers?: number;
+    maxPeersByAlias?: Record<string, number>;
+  }) => Promise<ImportRexOutcome>;
   /** Bounded timeout (ms) for auto-importing Rex hosts on overlay open (default 3_000). */
   autoImportTimeoutMs?: number;
   addMachine: (input: AddRemoteMachineInput) => Promise<AddMachineOutcome>;
@@ -822,7 +849,86 @@ export async function openComsMachinesOverlay(
         pendingNotice = { message: "Importing from Rex is unavailable in this environment.", level: "warning" };
         continue;
       }
-      const res = await deps.importFromRex({ auto: false });
+      let importOpts: {
+        aliases?: string[];
+        auto: false;
+        maxPeersByAlias?: Record<string, number>;
+      } = { auto: false };
+
+      if (deps.discoverRexHosts) {
+        const disc = await deps.discoverRexHosts();
+        if (!disc.ok) {
+          log.warn("coms_machines_discover_rex_failed", { error: disc.error });
+          pendingNotice = { message: sanitizePeerText(disc.error, 240), level: "error" };
+          continue;
+        }
+        const seenAliases = new Set<string>();
+        const importable = disc.hosts.filter((h) => {
+          if (!h.importable) return false;
+          const key = h.alias.trim().toLowerCase();
+          if (seenAliases.has(key)) return false;
+          seenAliases.add(key);
+          return true;
+        });
+        if (importable.length === 0) {
+          if (disc.hosts.length === 0) {
+            pendingNotice = { message: "No remote Rex machines discovered.", level: "info" };
+          } else {
+            const alreadyConfiguredCount = disc.hosts.filter((h) => h.alreadyConfigured).length;
+            const otherSkippedCount = disc.hosts.length - alreadyConfiguredCount;
+            const detail =
+              alreadyConfiguredCount > 0 && otherSkippedCount > 0
+                ? `${alreadyConfiguredCount} already configured, ${otherSkippedCount} skipped`
+                : alreadyConfiguredCount > 0
+                  ? `${alreadyConfiguredCount} already configured`
+                  : `${otherSkippedCount} skipped`;
+            pendingNotice = {
+              message: `No new remote Rex machines to import (${detail}).`,
+              level: "info",
+            };
+          }
+          continue;
+        }
+        const maxPeersByAlias: Record<string, number> = {};
+        const aliasesToImport: string[] = [];
+        let aborted = false;
+        for (const host of importable) {
+          const displayLabel = sanitizePeerText(host.label || host.alias, 40);
+          const target = `${sanitizePeerText(host.user, 32)}@${sanitizePeerText(host.host, 64)}:${host.port}`;
+          let parsedMaxPeers: number | null = null;
+          for (;;) {
+            const rawMaxPeers = await ctx.ui.input(
+              `Import Rex host "${displayLabel}" (${target}) — max peers [default: ${DEFAULT_REX_IMPORT_MAX_PEERS}]`,
+              `${DEFAULT_REX_IMPORT_MAX_PEERS} (Enter for default)`,
+            );
+            if (rawMaxPeers === undefined) {
+              pendingNotice = { message: "Rex import cancelled.", level: "info" };
+              aborted = true;
+              break;
+            }
+            const candidate = rawMaxPeers.trim()
+              ? Number(rawMaxPeers.trim())
+              : DEFAULT_REX_IMPORT_MAX_PEERS;
+            if (Number.isInteger(candidate) && candidate >= 1 && candidate <= MAX_REMOTE_MAX_PEERS) {
+              parsedMaxPeers = candidate;
+              break;
+            }
+            try {
+              ctx.ui.notify(
+                `maxPeers must be an integer between 1 and ${MAX_REMOTE_MAX_PEERS}.`,
+                "error",
+              );
+            } catch {}
+          }
+          if (aborted || parsedMaxPeers === null) break;
+          maxPeersByAlias[host.alias] = parsedMaxPeers;
+          aliasesToImport.push(host.label);
+        }
+        if (aborted) continue;
+        importOpts = { auto: false, aliases: aliasesToImport, maxPeersByAlias };
+      }
+
+      const res = await deps.importFromRex(importOpts);
       if (!res.ok) {
         log.warn("coms_machines_import_rex_failed", { error: res.error });
         pendingNotice = { message: sanitizePeerText(res.error, 240), level: "error" };
@@ -1048,6 +1154,62 @@ export async function openComsMachinesOverlay(
 
     if (pending.kind === "toggle") {
       const nextEnabled = !pending.machine.enabled;
+      if (nextEnabled && pending.machine.rexImported === true && pending.machine.maxPeersConfirmed !== true) {
+        const displayLabel = sanitizePeerText(pending.machine.alias, 40);
+        let parsedMaxPeers: number | null = null;
+        for (;;) {
+          const rawMaxPeers = await ctx.ui.input(
+            `Enable "${displayLabel}" — max peers [current: ${pending.machine.maxPeers}]`,
+            `${pending.machine.maxPeers} (Enter to keep)`,
+          );
+          if (rawMaxPeers === undefined) {
+            pendingNotice = { message: `Enable cancelled for "${displayLabel}".`, level: "info" };
+            break;
+          }
+          const candidate = rawMaxPeers.trim() ? Number(rawMaxPeers.trim()) : pending.machine.maxPeers;
+          if (Number.isInteger(candidate) && candidate >= 1 && candidate <= MAX_REMOTE_MAX_PEERS) {
+            parsedMaxPeers = candidate;
+            break;
+          }
+          try {
+            ctx.ui.notify(
+              `maxPeers must be an integer between 1 and ${MAX_REMOTE_MAX_PEERS}.`,
+              "error",
+            );
+          } catch {}
+        }
+        if (parsedMaxPeers === null) {
+          continue;
+        }
+        if (deps.updateMachine) {
+          const updateRes = await deps.updateMachine({
+            alias: pending.machine.alias,
+            maxPeers: parsedMaxPeers,
+            enabled: true,
+          });
+          if (!updateRes.ok) {
+            log.warn("coms_machines_enable_update_failed", {
+              alias: pending.machine.alias,
+              maxPeers: parsedMaxPeers,
+              error: updateRes.error,
+            });
+            pendingNotice = { message: sanitizePeerText(updateRes.error, 180), level: "error" };
+          } else {
+            pendingNotice = {
+              message: `Machine "${updateRes.machine.alias}" enabled (maxPeers=${updateRes.machine.maxPeers}).`,
+              level: "info",
+            };
+          }
+          continue;
+        }
+        if (parsedMaxPeers !== pending.machine.maxPeers) {
+          pendingNotice = {
+            message: "Updating maxPeers is unavailable in this environment.",
+            level: "warning",
+          };
+          continue;
+        }
+      }
       const res = await deps.setMachineEnabled(pending.machine.alias, nextEnabled);
       if (!res.ok) {
         pendingNotice = { message: sanitizePeerText(res.error, 180), level: "error" };
