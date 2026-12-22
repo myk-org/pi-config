@@ -7,6 +7,7 @@
  */
 
 import { createLogger } from "../shared/logger.js";
+import { wrapFooterHints } from "../shared/tui-overlay-primitives.js";
 import {
   DEFAULT_BRIDGE_SESSION_KEY,
   publishedWsHubClient,
@@ -1405,7 +1406,22 @@ export class SettingsOverlay implements Component {
     lines.push(truncateToWidth(`  ${headerLeft}  ${scopeBadge}  ${modeSummary}`, width));
 
     const divider = theme.fg("border", "│");
-    const bodyHeight = Math.max(6, rows - (this.statusBanner ? 7 : 6));
+    const legendContent = `${theme.fg("success", "P")}=${theme.fg("dim", "project")}  ${theme.fg("warning", "E")}=${theme.fg("dim", "env")}  ${theme.fg("accent", "G")}=${theme.fg("dim", "global")}  ${theme.fg("dim", "D")}=${theme.fg("dim", "default")}`;
+    const legendLines = wrapFooterHints(legendContent, width, {
+      indent: "  ",
+      continuationIndent: "  ",
+      separator: "  ",
+    });
+    const hintsText = this.focusPane === "sidebar"
+      ? `↑↓/jk category · →/l/Enter items · / search · Tab: ${otherScope} · Esc close`
+      : `← sidebar · ↑↓ navigate · Type to search all · Tab: ${otherScope} · Enter edit · Del remove · Esc close`;
+    const hintLines = wrapFooterHints(hintsText, width, {
+      indent: "  ",
+      continuationIndent: "  ",
+      style: (s) => theme.fg("dim", s),
+    });
+    const footerLineCount = legendLines.length + hintLines.length;
+    const bodyHeight = Math.max(6, rows - (4 + (this.statusBanner ? 1 : 0) + footerLineCount));
 
     if (state.hasActiveSubmenu || innerWidth < 50) {
       // Submenu open (or ultra-narrow terminal): full inner width for comfortable editing
@@ -1488,12 +1504,8 @@ export class SettingsOverlay implements Component {
     }
 
     // ── Footer legend + context-aware hints ──
-    const legend = `  ${theme.fg("success", "P")}=${theme.fg("dim", "project")}  ${theme.fg("warning", "E")}=${theme.fg("dim", "env")}  ${theme.fg("accent", "G")}=${theme.fg("dim", "global")}  ${theme.fg("dim", "D")}=${theme.fg("dim", "default")}`;
-    lines.push(truncateToWidth(legend, width));
-    const hints = this.focusPane === "sidebar"
-      ? `  ↑↓/jk category · →/l/Enter items · / search · Tab: ${otherScope} · Esc close`
-      : `  ← sidebar · ↑↓ navigate · Type to search all · Tab: ${otherScope} · Enter edit · Del remove · Esc close`;
-    lines.push(truncateToWidth(theme.fg("dim", hints), width));
+    lines.push(...legendLines);
+    lines.push(...hintLines);
 
     this.cachedLines = lines;
     this.cachedWidth = width;
