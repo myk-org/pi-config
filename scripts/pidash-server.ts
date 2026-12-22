@@ -254,6 +254,8 @@ export interface CreateRexPeerLogsRefresherDeps {
     machine?: string | null;
     rexBlockId?: string | null;
     stoppedAt?: string | null;
+    exitedAt?: string | null;
+    failedAt?: string | null;
   }>;
   fetchPeerLogs: (
     alias: string,
@@ -283,7 +285,7 @@ export function createRexPeerLogsRefresher(deps: CreateRexPeerLogsRefresherDeps)
         const records = deps.getSupervisionRecords().slice();
         for (const rec of records) {
           if (!deps.isConnected()) break;
-          if (rec.remote !== true || !rec.machine || !rec.rexBlockId || rec.stoppedAt) {
+          if (rec.remote !== true || !rec.machine || !rec.rexBlockId || rec.stoppedAt || rec.exitedAt || rec.failedAt) {
             continue;
           }
           let logRes: Awaited<ReturnType<CreateRexPeerLogsRefresherDeps["fetchPeerLogs"]>> = null;
@@ -302,7 +304,9 @@ export function createRexPeerLogsRefresher(deps: CreateRexPeerLogsRefresherDeps)
                 r.remote === true &&
                 r.machine === rec.machine &&
                 r.rexBlockId === rec.rexBlockId &&
-                !r.stoppedAt,
+                !r.stoppedAt &&
+                !r.exitedAt &&
+                !r.failedAt,
             );
           if (!stillActive) continue;
           const cacheKey = `${rec.machine}::${rec.rexBlockId}`;
@@ -320,7 +324,7 @@ export function createRexPeerLogsRefresher(deps: CreateRexPeerLogsRefresherDeps)
         if (deps.isConnected()) {
           const currentActiveKeys = new Set<string>();
           for (const r of deps.getSupervisionRecords()) {
-            if (r.remote === true && r.machine && r.rexBlockId && !r.stoppedAt) {
+            if (r.remote === true && r.machine && r.rexBlockId && !r.stoppedAt && !r.exitedAt && !r.failedAt) {
               currentActiveKeys.add(`${r.machine}::${r.rexBlockId}`);
             }
           }

@@ -2185,9 +2185,11 @@ describe("remote Rex peer kill planning", () => {
         data: { name: "e2e-rex-1937", project: "demo", error: "ws shutdown timed out" },
       },
     ]);
-    assert.deepEqual(killCalls, [
-      { entry, machine: machineRec, opts: { localHubHttpBaseUrl } },
-    ]);
+    assert.equal(killCalls.length, 1);
+    assert.equal(killCalls[0]!.entry, entry);
+    assert.equal(killCalls[0]!.machine, machineRec);
+    assert.equal(killCalls[0]!.opts?.localHubHttpBaseUrl, localHubHttpBaseUrl);
+    assert.equal(typeof killCalls[0]!.opts?.markStoppedFn, "function");
   });
 });
 
