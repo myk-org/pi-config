@@ -61,15 +61,20 @@ import { REMOTE_MACHINES_DISABLED_HINT, clearSettingsCache, ensurePiWsHubToken, 
 import { authorizeInteractiveTuiSettingsMutation, buildSettingsRpcSessionBinding, mintSettingsRpcAuth, mutateSetting } from "../orchestrator/settings-authority.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
 import {
+    DEFAULT_REX_IMPORT_MAX_PEERS,
     buildRemoteMachineImageStatusView,
+    clearDismissedRexHosts,
     computePeerPoolCapacity,
     findRemoteMachineForTeardown,
     hasEligiblePoolCapacity,
+    isDismissedRexHost,
     mintRemoteMachineToken,
     normalizePeerPlacementPreference,
     normalizeRemoteMachineEntry,
     normalizeRemoteMachinesList,
+    readDismissedRexHosts,
     readRemoteMachineImageStatuses,
+    recordDismissedRexHost,
     redactRemoteMachine,
     resolveHubProbeUrlForRemote,
     updateRemoteMachineImageStatus,
@@ -84,6 +89,9 @@ import {
 } from "../shared/remote-machines.js";
 import {
     DEFAULT_REX_SYNC_RPC_TIMEOUT_MS,
+    annotateDiscoveredRexHosts,
+    discoverRemoteRexHosts,
+    findMatchingRexRemoteHost,
     probeRemoteMachineViaRex,
     provisionRemoteHubConfigViaRex,
     syncRemotePodmanImageViaRex,
@@ -2774,6 +2782,151 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             getHubToken,
             getHubWsUrl,
             getPodmanTargetImage,
+            importFromRex: async (opts) => {
+                const isAuto = opts?.auto === true;
+                const hub = getHub();
+                if (hub) {
+                    try {
+                        const res = await hub.rpc<{
+                            ok: boolean;
+                            imported?: any[];
+                            skipped?: any[];
+                            poolCapacity?: PeerPoolCapacityBreakdown;
+                            error?: string;
+                        }>(
+                            "machines",
+                            "import_rex",
+                            {
+                                ...(opts?.aliases ? { aliases: opts.aliases } : {}),
+                                ...(isAuto ? { auto: true } : {}),
+                                _settingsAuth: mintSettingsRpcAuth(tuiProof, {
+                                    action: "machines.import_rex",
+                                    binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
+                                }),
+                            },
+                            { timeoutMs: isAuto ? 4_000 : 25_000 },
+                        );
+                        if (res?.ok) {
+                            return {
+                                ok: true,
+                                imported: Array.isArray(res.imported) ? res.imported : [],
+                                skipped: Array.isArray(res.skipped) ? res.skipped : [],
+                                ...(res.poolCapacity ? { poolCapacity: res.poolCapacity } : {}),
+                            };
+                        }
+                        return { ok: false, error: res?.error || "Rex import failed" };
+                    } catch (err) {
+                        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+                    }
+                }
+                const disc = await discoverRemoteRexHosts({
+                    logger: log,
+                    ...(isAuto ? { timeoutMs: 4_000 } : {}),
+                });
+                if (!disc.ok) {
+                    return { ok: false, error: disc.error };
+                }
+                clearSettingsCache();
+                const current = readConfiguredRemoteMachines(cwd);
+                const dismissed = readDismissedRexHosts();
+                const annotated = annotateDiscoveredRexHosts(disc.hosts, current);
+                const aliasFilter = opts?.aliases ? new Set(opts.aliases.map((a) => a.trim().toLowerCase())) : null;
+                const newlyAdded: RemoteMachineRecord[] = [];
+                const importedForClear: Array<{
+                    id?: string | null;
+                    hostId?: string | null;
+                    label?: string | null;
+                    alias?: string | null;
+                    host?: string | null;
+                    port?: number | null;
+                }> = [];
+                const skipped: Array<{ label: string; alias: string; matchedAlias: string | null; reason: string }> = [];
+                const nowIso = new Date().toISOString();
+                for (let i = 0; i < annotated.length; i++) {
+                    const entry = annotated[i]!;
+                    const rawHost = disc.hosts[i]!;
+                    if (aliasFilter && !aliasFilter.has(entry.label.toLowerCase()) && !aliasFilter.has(entry.alias.toLowerCase())) {
+                        continue;
+                    }
+                    if (!entry.importable) {
+                        skipped.push({
+                            label: entry.label,
+                            alias: entry.alias,
+                            matchedAlias: entry.matchedAlias,
+                            reason: entry.reason ?? "already_configured",
+                        });
+                        continue;
+                    }
+                    if (
+                        isAuto &&
+                        isDismissedRexHost(
+                            {
+                                id: entry.id,
+                                hostId: entry.hostId,
+                                label: entry.label,
+                                alias: entry.alias,
+                                host: entry.host,
+                                port: entry.port,
+                            },
+                            dismissed,
+                        )
+                    ) {
+                        skipped.push({ label: entry.label, alias: entry.alias, matchedAlias: null, reason: "dismissed" });
+                        continue;
+                    }
+                    const batchCheck = annotateDiscoveredRexHosts([rawHost], newlyAdded)[0]!;
+                    if (!batchCheck.importable) {
+                        skipped.push({
+                            label: entry.label,
+                            alias: entry.alias,
+                            matchedAlias: batchCheck.matchedAlias,
+                            reason: batchCheck.reason ?? "already_configured",
+                        });
+                        continue;
+                    }
+                    const { tokenHash } = mintRemoteMachineToken();
+                    const normalized = normalizeRemoteMachineEntry({
+                        alias: entry.alias,
+                        host: entry.host,
+                        port: entry.port,
+                        user: entry.user,
+                        backend: "podman",
+                        maxPeers: DEFAULT_REX_IMPORT_MAX_PEERS,
+                        enabled: false,
+                        tokenHash,
+                        createdAt: nowIso,
+                        ...(entry.id ? { rexId: entry.id } : {}),
+                        ...(entry.hostId ? { rexHostId: entry.hostId } : {}),
+                        rexLabel: entry.label,
+                        rexImported: true,
+                    });
+                    if (!normalized.ok) {
+                        skipped.push({ label: entry.label, alias: entry.alias, matchedAlias: null, reason: normalized.error });
+                        continue;
+                    }
+                    newlyAdded.push(normalized.value);
+                    importedForClear.push({
+                        id: entry.id,
+                        hostId: entry.hostId,
+                        label: entry.label,
+                        alias: entry.alias,
+                        host: entry.host,
+                        port: entry.port,
+                    });
+                }
+                if (newlyAdded.length > 0) {
+                    const saved = mutateSetting(tuiProof, cwd, "global", "remote_machines", [...current, ...newlyAdded]);
+                    if (!saved.ok) return { ok: false, error: saved.error };
+                    if (!isAuto) {
+                        clearDismissedRexHosts(importedForClear, undefined, log);
+                    }
+                }
+                return {
+                    ok: true,
+                    imported: newlyAdded.map((m) => redactRemoteMachine(m, { remoteCaller: false })),
+                    skipped,
+                };
+            },
             inspectRexPeers: async (alias: string) => {
                 const hub = getHub();
                 return inspectRexPeersForMachine({
@@ -2819,11 +2972,6 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         return { ok: false, error: err instanceof Error ? err.message : String(err) };
                     }
                 }
-                clearSettingsCache();
-                const current = readConfiguredRemoteMachines(cwd);
-                if (current.some((m) => m.alias === input.alias)) {
-                    return { ok: false, error: `Remote machine "${input.alias}" already exists` };
-                }
                 const { plaintextToken, tokenHash } = mintRemoteMachineToken();
                 const normalized = normalizeRemoteMachineEntry({
                     ...input,
@@ -2832,6 +2980,36 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     createdAt: new Date().toISOString(),
                 });
                 if (!normalized.ok) return { ok: false, error: normalized.error };
+                const rexDisc = await discoverRemoteRexHosts({ logger: log });
+                const isStatelessUnsupported =
+                    !rexDisc.ok &&
+                    /\bnot_supported\b|without a state directory/i.test(`${rexDisc.stderr} ${rexDisc.error}`);
+                if (!rexDisc.ok && !rexDisc.isolated && !isStatelessUnsupported) {
+                    return {
+                        ok: false,
+                        error: `Cannot verify whether "${normalized.value.alias}" already exists in Rex because Rex host discovery failed: ${rexDisc.error}. Ensure local rex server is reachable and retry.`,
+                    };
+                }
+                if (rexDisc.ok && rexDisc.hosts.length > 0) {
+                    const rexMatch = findMatchingRexRemoteHost(normalized.value, rexDisc.hosts);
+                    if (rexMatch) {
+                        const rexHost = rexMatch.host;
+                        const rexEndpoint = `${rexHost.user}@${rexHost.host}:${rexHost.port}`;
+                        const matchDesc =
+                            rexMatch.matchedBy === "label"
+                                ? `label "${rexHost.label}"`
+                                : `endpoint "${rexEndpoint}"`;
+                        return {
+                            ok: false,
+                            error: `Remote machine already exists in Rex (${matchDesc} — Rex host "${rexHost.label}" at ${rexEndpoint}). Use or enable the existing imported Rex machine in Remote Machines (/coms-machines or PiDash Machines) instead of adding a duplicate.`,
+                        };
+                    }
+                }
+                clearSettingsCache();
+                const current = readConfiguredRemoteMachines(cwd);
+                if (current.some((m) => m.alias === normalized.value.alias)) {
+                    return { ok: false, error: `Remote machine "${normalized.value.alias}" already exists` };
+                }
                 const saved = mutateSetting(tuiProof, cwd, "global", "remote_machines", [...current, normalized.value]);
                 if (!saved.ok) return { ok: false, error: saved.error };
                 const hubToken = ensurePiWsHubToken(cwd);

@@ -17,6 +17,7 @@ const log = createLogger("SettingsPanel");
 
 interface Props {
   sendCmd: (command: string, extra?: Record<string, unknown>) => void;
+  sendRaw?: (data: object) => void;
   onMessage: (handler: (data: any) => void) => () => void;
   notify: (msg: string, level?: string) => void;
   cwd?: string;
@@ -54,7 +55,7 @@ function sourceBadgeMeta(source: SettingsKey["source"]): { label: string; classN
 
 /** #968 G + #1473 — full /pi-config-settings parity: left category sidebar,
  *  cross-category search, strict project/global scopes, and Copy value button. */
-export function SettingsPanel({ sendCmd, onMessage, notify, cwd, onOpenRemoteMachines }: Props) {
+export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpenRemoteMachines }: Props) {
   const [scope, setScope] = useState<"project" | "global">("project");
   const [data, setData] = useState<SettingsData | null>(null);
   const [draft, setDraft] = useState<Draft>({});
@@ -84,6 +85,8 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd, onOpenRemoteMac
   const settingsChainRef = useRef<string[] | null>(null);
   const hasLoadedRef = useRef<boolean>(false);
   const ancestorRefreshNeededRef = useRef<boolean>(false);
+  const rexAutoImportAttemptedRef = useRef<boolean>(false);
+  const pendingRexImportReqIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     return () => {
@@ -232,8 +235,37 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd, onOpenRemoteMac
           notify(`Settings error (${ev.key}): ${ev.error}`, "error");
         }
       }
+      if (
+        ev?.type === "machines-action-result" &&
+        typeof ev.requestId === "string" &&
+        ev.requestId === pendingRexImportReqIdRef.current
+      ) {
+        pendingRexImportReqIdRef.current = null;
+        if (ev.ok === true && ev.data?.ok === true && Array.isArray(ev.data.imported) && ev.data.imported.length > 0) {
+          const count = ev.data.imported.length;
+          log.info("settings_panel_rex_auto_imported", { count });
+          notify(
+            `Imported ${count} remote Rex machine${count === 1 ? "" : "s"} (disabled) — open Remote Machines to enable`,
+          );
+          sendCmd("settings-get", { scope });
+        }
+      }
     });
   }, [sendCmd, onMessage, scope, notify, cwd]);
+
+  const remoteMachinesEnabled = useMemo(() => {
+    const def = data?.keys?.find((k) => k.key === "remote_machines_enabled");
+    return def?.effective === true;
+  }, [data]);
+
+  // Non-blocking best-effort Rex auto-import on every Settings open when remote_machines_enabled is true (#2007).
+  useEffect(() => {
+    if (!remoteMachinesEnabled || !sendRaw || rexAutoImportAttemptedRef.current) return;
+    rexAutoImportAttemptedRef.current = true;
+    const requestId = `settings-import-rex-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    pendingRexImportReqIdRef.current = requestId;
+    sendRaw({ type: "machines-action", requestId, action: "import_rex", params: { auto: true } });
+  }, [remoteMachinesEnabled, sendRaw]);
 
   const categories = useMemo(() => {
     if (!data) return [];
@@ -609,7 +641,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd, onOpenRemoteMac
                       <div className="font-mono text-foreground break-words">{remoteSummary.text}</div>
                       <div className="flex items-center justify-between flex-wrap gap-1.5 text-[10px] text-muted-foreground">
                         <span>
-                          Manage &amp; edit via{" "}
+                          Manage, import from Rex &amp; edit via{" "}
                           {onOpenRemoteMachines ? (
                             <button
                               type="button"

@@ -261,6 +261,31 @@ export interface PeerPoolCapacitySummary {
   placementPreference: PeerPlacementPreference;
 }
 
+export interface DiscoveredRexHostSummary {
+  label: string;
+  alias: string;
+  host: string;
+  port: number;
+  user: string;
+  endpoints: string[];
+  source: string | null;
+  managedBy: string | null;
+  addedFrom: string | null;
+  from: string | null;
+  alreadyConfigured: boolean;
+  matchedAlias: string | null;
+  importable: boolean;
+  reason: string | null;
+}
+
+export interface RexDiscoverySummary {
+  ok: boolean;
+  hosts: DiscoveredRexHostSummary[];
+  importableCount: number;
+  usedFallback?: boolean;
+  error?: string | null;
+}
+
 export interface RemoteMachineSummary {
   alias: string;
   host: string;
@@ -272,6 +297,7 @@ export interface RemoteMachineSummary {
   rexInstallCommand?: string;
   rexCommand?: string;
   rexStatus?: RemoteMachineRexStatusSummary | null;
+  rexImported?: boolean;
   versionMismatch?: boolean;
   channel?: RexReleaseChannel;
   userAction?: RexUserAction | null;

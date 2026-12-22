@@ -1086,6 +1086,14 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
         },
         resolveGitSpec: () => ({ ok: true, spec: { httpsUrl: "https://github.com/org/repo.git", branch: "main", headSha: "abc" } }),
         resolveGithubToken: () => "ghp_secret",
+        syncPiConfig: async (_m, remoteHome) => ({
+          ok: true,
+          remoteDir: `${remoteHome}/.pi/remote-runtime/pi-orchestrator-config-0123456789abcdef`,
+          entrypointPath: `${remoteHome}/.pi/remote-runtime/pi-orchestrator-config-0123456789abcdef/scripts/podman-peer-entrypoint.sh`,
+          hash: "0123456789abcdef",
+          cached: true,
+          fileCount: 42,
+        }),
         mintToken: async () => ({ tokenId: "tok-1", token: "raw-peer-token" }),
         revokeToken: async () => true,
         collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
@@ -1104,7 +1112,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
 
     releaseFirstProbe();
     const r1 = await p1;
-    assert.equal(r1.ok, true);
+    assert.equal(r1.ok, true, r1.message);
 
     const envWrite = rexCalls.find((c) => c.cmd.includes("peer.env"));
     assert.ok(envWrite);
@@ -1185,6 +1193,14 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
         }),
         resolveGitSpec: () => ({ ok: true, spec: { httpsUrl: "https://github.com/org/repo.git", branch: "main", headSha: "abc" } }),
         resolveGithubToken: () => "",
+        syncPiConfig: async (_m, remoteHome) => ({
+          ok: true,
+          remoteDir: `${remoteHome}/.pi/remote-runtime/pi-orchestrator-config-0123456789abcdef`,
+          entrypointPath: `${remoteHome}/.pi/remote-runtime/pi-orchestrator-config-0123456789abcdef/scripts/podman-peer-entrypoint.sh`,
+          hash: "0123456789abcdef",
+          cached: true,
+          fileCount: 42,
+        }),
         mintToken: async () => ({ tokenId: "tok-fail", token: "raw-fail" }),
         revokeToken: async (_url, id) => {
           if (id === "tok-fail") revokedOnFail = true;

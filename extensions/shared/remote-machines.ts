@@ -138,6 +138,14 @@ export interface RemoteMachineRecord {
   tokenHash: string;
   verifySourceIp?: boolean;
   createdAt: string;
+  /** Optional Rex native host ID (`host:<uuid>`) when imported from Rex (#2007). */
+  rexId?: string;
+  /** Optional Rex server `host_id` when imported from Rex (#2007). */
+  rexHostId?: string;
+  /** Original Rex host label (before alias sanitization) when imported from Rex (#2007). */
+  rexLabel?: string;
+  /** True when imported from a user-owned Rex host entry (never pushed back via `hosts.put`). */
+  rexImported?: boolean;
 }
 
 /** Validated Rex/SSH connection coordinates needed exclusively to stop an already-running remote peer. */
@@ -158,6 +166,10 @@ export interface RedactedRemoteMachineRecord {
   hasToken: boolean;
   verifySourceIp?: boolean;
   createdAt: string;
+  rexId?: string;
+  rexHostId?: string;
+  rexLabel?: string;
+  rexImported?: boolean;
 }
 
 export interface BuildRemoteAttachOptions {
@@ -225,6 +237,8 @@ export const REMOTE_MACHINE_ALIAS_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 export const REMOTE_MACHINE_TOKEN_HASH_RE = /^sha256:([0-9a-f]{64})$/i;
 export const DEFAULT_SSH_PORT = 22;
 export const DEFAULT_REMOTE_MAX_PEERS = 4;
+/** Default maxPeers assigned to machines auto-imported from Rex (disabled by default, editable via machines.update). */
+export const DEFAULT_REX_IMPORT_MAX_PEERS = 2;
 export const MAX_REMOTE_MAX_PEERS = 128;
 export const DEFAULT_REMOTE_PROBE_TIMEOUT_MS = 20_000;
 export const DEFAULT_REMOTE_HUB_LEASE_MS = 0;
@@ -234,6 +248,144 @@ const SAFE_PODMAN_IMAGE_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,255}$/;
 
 export function resolveRemoteMachineImageStatusPath(homeDir?: string): string {
   return path.join(homeDir ?? os.homedir(), ".pi", "run", "remote-machine-images");
+}
+
+export interface DismissedRexHostEntry {
+  rexId?: string;
+  rexHostId?: string;
+  rexLabel?: string;
+  alias?: string;
+  host?: string;
+  port?: number;
+  dismissedAt: string;
+}
+
+/** Default path for storing dismissed auto-imported Rex hosts so removed entries do not re-appear on next open. */
+export function resolveDismissedRexHostsPath(homeDir?: string): string {
+  return path.join(homeDir ?? os.homedir(), ".pi", "run", "remote-machines-rex-dismissed.json");
+}
+
+export function readDismissedRexHosts(
+  filePath: string = resolveDismissedRexHostsPath(),
+): DismissedRexHostEntry[] {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is DismissedRexHostEntry =>
+        Boolean(item) && typeof item === "object" && !Array.isArray(item),
+    );
+  } catch {
+    return [];
+  }
+}
+
+function writeDismissedRexHosts(
+  entries: readonly DismissedRexHostEntry[],
+  filePath: string,
+  logger?: RemoteMachinesLogger,
+): void {
+  try {
+    const dir = path.dirname(filePath);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    fs.writeFileSync(tmpPath, `${JSON.stringify(entries, null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(tmpPath, filePath);
+  } catch (err: unknown) {
+    logger?.debug?.("dismissed_rex_hosts_write_failed", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+function normalizeDismissedHostKey(rawHost: string | undefined): string {
+  if (!rawHost) return "";
+  const trimmed = rawHost.trim().toLowerCase();
+  return trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
+}
+
+export function isDismissedRexHost(
+  candidate: {
+    id?: string | null;
+    hostId?: string | null;
+    label?: string | null;
+    alias?: string | null;
+    host?: string | null;
+    port?: number | null;
+  },
+  dismissed: readonly DismissedRexHostEntry[],
+): boolean {
+  const cId = candidate.id?.trim() || "";
+  const cHostId = candidate.hostId?.trim().toLowerCase() || "";
+  const cLabel = candidate.label?.trim().toLowerCase() || "";
+  const cAlias = candidate.alias?.trim().toLowerCase() || "";
+  const cHost = normalizeDismissedHostKey(candidate.host ?? undefined);
+  const cPort = typeof candidate.port === "number" ? candidate.port : null;
+
+  return dismissed.some((d) => {
+    if (cId && d.rexId && d.rexId === cId) return true;
+    if (cHostId && d.rexHostId && d.rexHostId.toLowerCase() === cHostId) return true;
+    if (cLabel && d.rexLabel && d.rexLabel.toLowerCase() === cLabel) return true;
+    if (cAlias && d.alias && d.alias.toLowerCase() === cAlias) return true;
+    if (cHost && cPort !== null && d.host && d.port === cPort && normalizeDismissedHostKey(d.host) === cHost) {
+      return true;
+    }
+    return false;
+  });
+}
+
+export function recordDismissedRexHost(
+  machine: Pick<RemoteMachineRecord, "alias" | "host" | "port" | "rexId" | "rexHostId" | "rexLabel">,
+  filePath: string = resolveDismissedRexHostsPath(),
+  logger?: RemoteMachinesLogger,
+): void {
+  const current = readDismissedRexHosts(filePath);
+  const nextEntry: DismissedRexHostEntry = {
+    ...(machine.rexId ? { rexId: machine.rexId } : {}),
+    ...(machine.rexHostId ? { rexHostId: machine.rexHostId } : {}),
+    ...(machine.rexLabel ? { rexLabel: machine.rexLabel } : {}),
+    alias: machine.alias,
+    host: machine.host,
+    port: machine.port,
+    dismissedAt: new Date().toISOString(),
+  };
+  const filtered = current.filter(
+    (d) =>
+      !isDismissedRexHost(
+        {
+          id: machine.rexId ?? null,
+          hostId: machine.rexHostId ?? null,
+          label: machine.rexLabel ?? null,
+          alias: machine.alias,
+          host: machine.host,
+          port: machine.port,
+        },
+        [d],
+      ),
+  );
+  filtered.push(nextEntry);
+  writeDismissedRexHosts(filtered, filePath, logger);
+}
+
+export function clearDismissedRexHosts(
+  candidates: ReadonlyArray<{
+    id?: string | null;
+    hostId?: string | null;
+    label?: string | null;
+    alias?: string | null;
+    host?: string | null;
+    port?: number | null;
+  }>,
+  filePath: string = resolveDismissedRexHostsPath(),
+  logger?: RemoteMachinesLogger,
+): void {
+  if (candidates.length === 0) return;
+  const current = readDismissedRexHosts(filePath);
+  if (current.length === 0) return;
+  const remaining = current.filter((d) => !candidates.some((c) => isDismissedRexHost(c, [d])));
+  if (remaining.length !== current.length) {
+    writeDismissedRexHosts(remaining, filePath, logger);
+  }
 }
 
 function resolveStatusDir(statusPath: string): string {
@@ -634,6 +786,41 @@ export function normalizeRemoteMachineEntry(
     return { ok: false, error: `Machine "${aliasCheck.value}": createdAt must be a non-empty ISO timestamp` };
   }
 
+  let rexId: string | undefined;
+  if (obj.rexId !== undefined && obj.rexId !== null && obj.rexId !== "") {
+    if (typeof obj.rexId !== "string" || CONTROL_CHAR_RE.test(obj.rexId) || obj.rexId.trim().length > 128) {
+      return { ok: false, error: `Machine "${aliasCheck.value}": rexId must be a valid string (<= 128 chars)` };
+    }
+    const trimmed = obj.rexId.trim();
+    if (trimmed) rexId = trimmed;
+  }
+
+  let rexHostId: string | undefined;
+  if (obj.rexHostId !== undefined && obj.rexHostId !== null && obj.rexHostId !== "") {
+    if (typeof obj.rexHostId !== "string" || CONTROL_CHAR_RE.test(obj.rexHostId) || obj.rexHostId.trim().length > 128) {
+      return { ok: false, error: `Machine "${aliasCheck.value}": rexHostId must be a valid string (<= 128 chars)` };
+    }
+    const trimmed = obj.rexHostId.trim();
+    if (trimmed) rexHostId = trimmed;
+  }
+
+  let rexLabel: string | undefined;
+  if (obj.rexLabel !== undefined && obj.rexLabel !== null && obj.rexLabel !== "") {
+    if (typeof obj.rexLabel !== "string" || CONTROL_CHAR_RE.test(obj.rexLabel) || obj.rexLabel.trim().length > 64) {
+      return { ok: false, error: `Machine "${aliasCheck.value}": rexLabel must be a valid string (<= 64 chars)` };
+    }
+    const trimmed = obj.rexLabel.trim();
+    if (trimmed) rexLabel = trimmed;
+  }
+
+  let rexImported: boolean | undefined;
+  if (obj.rexImported !== undefined) {
+    if (typeof obj.rexImported !== "boolean") {
+      return { ok: false, error: `Machine "${aliasCheck.value}": rexImported must be a boolean` };
+    }
+    if (obj.rexImported) rexImported = true;
+  }
+
   return {
     ok: true,
     value: {
@@ -648,6 +835,10 @@ export function normalizeRemoteMachineEntry(
       tokenHash,
       ...(verifySourceIp !== undefined ? { verifySourceIp } : {}),
       createdAt,
+      ...(rexId ? { rexId } : {}),
+      ...(rexHostId ? { rexHostId } : {}),
+      ...(rexLabel ? { rexLabel } : {}),
+      ...(rexImported ? { rexImported: true } : {}),
     },
   };
 }
@@ -750,6 +941,10 @@ export function redactRemoteMachine(
     hasToken: Boolean(machine.tokenHash),
     ...(machine.verifySourceIp !== undefined ? { verifySourceIp: machine.verifySourceIp } : {}),
     createdAt: machine.createdAt,
+    ...(!opts.remoteCaller && machine.rexId ? { rexId: machine.rexId } : {}),
+    ...(!opts.remoteCaller && machine.rexHostId ? { rexHostId: machine.rexHostId } : {}),
+    ...(!opts.remoteCaller && machine.rexLabel ? { rexLabel: machine.rexLabel } : {}),
+    ...(machine.rexImported ? { rexImported: true } : {}),
   };
 }
 

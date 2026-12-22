@@ -258,6 +258,8 @@ export interface PidashApiDeps {
     };
     machines?: Record<string, RemoteMachineRexStatus>;
   } | null;
+  getRexDiscovery?: () => PidashRexDiscoverySummary | null;
+  fetchRexDiscovery?: () => Promise<PidashRexDiscoverySummary | null>;
   getRexPeerLogs?: () => Record<
     string,
     {
@@ -767,6 +769,31 @@ export interface PidashMachineLivePeerView {
   exitStatus?: { running: boolean; lastExit: number | null; pid: number | null } | null;
 }
 
+export interface PidashRexDiscoveredHostSummary {
+  label: string;
+  alias: string;
+  host: string;
+  port: number;
+  user: string;
+  endpoints: string[];
+  source: string | null;
+  managedBy: string | null;
+  addedFrom: string | null;
+  from: string | null;
+  alreadyConfigured: boolean;
+  matchedAlias: string | null;
+  importable: boolean;
+  reason: string | null;
+}
+
+export interface PidashRexDiscoverySummary {
+  ok: boolean;
+  hosts: PidashRexDiscoveredHostSummary[];
+  importableCount: number;
+  usedFallback?: boolean;
+  error?: string | null;
+}
+
 export interface PidashMachineView extends RedactedRemoteMachineRecord {
   activePeers: number;
   rexTarget: string;
@@ -780,12 +807,51 @@ export interface PidashMachineView extends RedactedRemoteMachineRecord {
   imageStatus?: RemoteMachineImageStatus;
 }
 
+function redactRexDiscoverySummary(
+  discovery: PidashRexDiscoverySummary | null | undefined,
+  remoteCaller?: boolean,
+): PidashRexDiscoverySummary | null {
+  if (!discovery) return null;
+  const hosts: PidashRexDiscoveredHostSummary[] = Array.isArray(discovery.hosts)
+    ? discovery.hosts.map((h) => ({
+        label: h.label,
+        alias: h.alias,
+        host: h.host,
+        port: h.port,
+        user: h.user,
+        endpoints: remoteCaller ? [] : Array.isArray(h.endpoints) ? [...h.endpoints] : [],
+        source: remoteCaller ? null : (h.source ?? null),
+        managedBy: h.managedBy ?? null,
+        addedFrom: remoteCaller ? null : (h.addedFrom ?? null),
+        from: h.from ?? null,
+        alreadyConfigured: Boolean(h.alreadyConfigured),
+        matchedAlias: h.matchedAlias ?? null,
+        importable: Boolean(h.importable),
+        reason: h.reason ?? null,
+      }))
+    : [];
+  return {
+    ok: Boolean(discovery.ok),
+    hosts,
+    importableCount: typeof discovery.importableCount === "number"
+      ? discovery.importableCount
+      : hosts.filter((h) => h.importable).length,
+    ...(!remoteCaller && discovery.usedFallback !== undefined ? { usedFallback: discovery.usedFallback } : {}),
+    ...(!remoteCaller && discovery.error ? { error: discovery.error } : {}),
+  };
+}
+
 export function collectMachines(
   deps: PidashApiDeps,
   cwd: string,
-  opts: { remoteCaller?: boolean; poolCapacity?: PeerPoolCapacityBreakdown | null } = {},
+  opts: {
+    remoteCaller?: boolean;
+    poolCapacity?: PeerPoolCapacityBreakdown | null;
+    rexDiscovery?: PidashRexDiscoverySummary | null;
+  } = {},
 ): {
   enabled: boolean;
+  rexImportSupported: boolean;
   count: number;
   podmanTargetImage: string | null;
   machines: PidashMachineView[];
@@ -793,6 +859,7 @@ export function collectMachines(
   remote: PoolCapacitySide;
   total: PoolCapacitySide;
   placementPreference: PeerPlacementPreference;
+  rexDiscovery?: PidashRexDiscoverySummary | null;
   hubToken?: string;
   hubWsUrl?: string | null;
   inRex?: boolean;
@@ -981,10 +1048,14 @@ export function collectMachines(
     });
   })();
 
+  const rawRexDiscovery = opts.rexDiscovery !== undefined ? opts.rexDiscovery : (deps.getRexDiscovery?.() ?? null);
+  const rexDiscovery = redactRexDiscoverySummary(rawRexDiscovery, opts.remoteCaller);
+
   if (opts.remoteCaller) {
     // NEVER expose pi_ws_hub_token, local $REX_BLOCK, or local Rex status to non-loopback HTTP callers.
     return {
       enabled,
+      rexImportSupported: true,
       count: machines.length,
       podmanTargetImage,
       machines,
@@ -992,6 +1063,7 @@ export function collectMachines(
       remote: poolCapacity.remote,
       total: poolCapacity.total,
       placementPreference: poolCapacity.placementPreference,
+      ...(rexDiscovery ? { rexDiscovery } : {}),
     };
   }
   const hubBind = String(getSetting(cwd, "pi_ws_bind") || DEFAULT_BIND_ADDRESS);
@@ -1000,6 +1072,7 @@ export function collectMachines(
   const inRex = Boolean(activeLocalRexBlock);
   return {
     enabled,
+    rexImportSupported: true,
     count: machines.length,
     podmanTargetImage,
     machines,
@@ -1007,6 +1080,7 @@ export function collectMachines(
     remote: poolCapacity.remote,
     total: poolCapacity.total,
     placementPreference: poolCapacity.placementPreference,
+    ...(rexDiscovery ? { rexDiscovery } : {}),
     ...(enabled ? { hubToken: getPiWsHubToken(cwd) } : {}),
     hubWsUrl: probeTarget.ok ? probeTarget.wsUrl : null,
     inRex,
@@ -4156,11 +4230,18 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
           sendJson(res, 400, { error: cwdCheck.error });
           return;
         }
-        const hubPoolCapacity = deps.fetchPoolCapacity ? await deps.fetchPoolCapacity().catch(() => null) : null;
+        const [hubPoolCapacity, rexDiscovery] = await Promise.all([
+          deps.fetchPoolCapacity ? deps.fetchPoolCapacity().catch(() => null) : Promise.resolve(null),
+          deps.fetchRexDiscovery ? deps.fetchRexDiscovery().catch(() => null) : Promise.resolve(undefined),
+        ]);
         sendJson(
           res,
           200,
-          collectMachines(deps, cwdCheck.cwd, { remoteCaller: nonLoopbackCaller, poolCapacity: hubPoolCapacity }),
+          collectMachines(deps, cwdCheck.cwd, {
+            remoteCaller: nonLoopbackCaller,
+            poolCapacity: hubPoolCapacity,
+            ...(rexDiscovery !== undefined ? { rexDiscovery } : {}),
+          }),
         );
         return;
       }

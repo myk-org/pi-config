@@ -127,11 +127,14 @@ export function authorizeBrowserMachinesAction(opts: {
   if (isRemoteBrowser && opts.rpcMethod === "attach" && opts.params.execute === true) {
     return { ok: false, error: "Executing local Rex attach is only allowed from loopback browsers." };
   }
-  if (opts.rpcMethod === "update" || isRemoteBrowser) {
+  if (opts.rpcMethod === "update" || opts.rpcMethod === "import_rex" || opts.rpcMethod === "add" || isRemoteBrowser) {
     const relayAuth = authorizePidashServerBrowserRelay({
       hasValidOrigin: opts.uiAuth?.hasValidOrigin === true,
       hasValidUiSession: opts.uiAuth?.hasValidUiSession === true,
-      source: opts.rpcMethod === "update" ? "pidash-server-machines-update" : `pidash-server-machines-${opts.rpcMethod}`,
+      source:
+        opts.rpcMethod === "update"
+          ? "pidash-server-machines-update"
+          : `pidash-server-machines-${opts.rpcMethod}`,
     });
     if (!relayAuth.ok) {
       return { ok: false, error: relayAuth.error };
@@ -654,6 +657,9 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     "sync_rex",
     "update",
     "machines_update",
+    "discover_rex",
+    "import_rex",
+    "add",
   ]);
   const rexStatusCache: {
     local?: {
@@ -665,6 +671,49 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     };
     machines: Record<string, RemoteMachineRexStatus>;
   } = { machines: {} };
+  const REX_DISCOVERY_CACHE_TTL_MS = 30_000;
+  type RexDiscoveryCacheEntry = {
+    ok: boolean;
+    hosts: any[];
+    importableCount: number;
+    usedFallback?: boolean;
+    error?: string | null;
+  };
+  let rexDiscoveryCache: RexDiscoveryCacheEntry | null = null;
+  let rexDiscoveryFetchedAt = 0;
+  let rexDiscoveryInFlight: Promise<RexDiscoveryCacheEntry | null> | null = null;
+
+  function refreshRexDiscoveryFromHub(): Promise<RexDiscoveryCacheEntry | null> {
+    if (!hubClient.isConnected()) return Promise.resolve(rexDiscoveryCache);
+    if (rexDiscoveryInFlight) return rexDiscoveryInFlight;
+    const task = hubClient
+      .rpc<{
+        ok?: boolean;
+        hosts?: any[];
+        importableCount?: number;
+        usedFallback?: boolean;
+        error?: string;
+      }>("machines", "discover_rex", {}, { timeoutMs: 4_000 })
+      .then((res) => {
+        if (res && typeof res === "object") {
+          rexDiscoveryCache = {
+            ok: Boolean(res.ok),
+            hosts: Array.isArray(res.hosts) ? res.hosts : [],
+            importableCount: typeof res.importableCount === "number" ? res.importableCount : 0,
+            ...(typeof res.usedFallback === "boolean" ? { usedFallback: res.usedFallback } : {}),
+            ...(typeof res.error === "string" ? { error: res.error } : {}),
+          };
+          rexDiscoveryFetchedAt = Date.now();
+        }
+        return rexDiscoveryCache;
+      })
+      .catch(() => rexDiscoveryCache)
+      .finally(() => {
+        if (rexDiscoveryInFlight === task) rexDiscoveryInFlight = null;
+      });
+    rexDiscoveryInFlight = task;
+    return task;
+  }
   const rexPeerLogsCache: Record<string, RexPeerLogsCacheEntry> = {};
   let rexRefreshInFlight = false;
 
@@ -770,7 +819,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     }
     const { isRemoteBrowser, relayProof } = access;
     let rpcParams: Record<string, unknown> = params;
-    if (rpcMethod === "update") {
+    if (rpcMethod === "update" || rpcMethod === "add") {
       if (!relayProof || !relayProof.ok) {
         sendReply({ ok: false, error: "Forbidden: missing browser UI authorization proof" });
         return;
@@ -781,34 +830,125 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
         sendReply({ ok: false, error: aliasCheck.error });
         return;
       }
+      const authAction = rpcMethod === "add" ? "machines.add" : "machines.update";
       let settingsAuth: string;
       try {
         settingsAuth = mintSettingsRpcAuth(relayProof.proof, {
-          action: "machines.update",
+          action: authAction,
           binding: buildSettingsRpcTargetBinding("machines", "global", aliasCheck.value),
           secret: opts.settingsAuthSecret,
         });
       } catch (err: any) {
         const errMsg = err instanceof Error ? err.message : String(err);
-        serverLog.warn("pidash_browser_machines_update_auth_mint_failed", {
+        serverLog.warn("pidash_browser_machines_auth_mint_failed", {
+          action: authAction,
           alias: aliasCheck.value,
           error: errMsg,
         });
-        sendReply({ ok: false, error: "Failed to authorize remote machine update" });
+        sendReply({ ok: false, error: `Failed to authorize remote machine ${rpcMethod}` });
         return;
       }
       rpcParams = { ...cleanParams, alias: aliasCheck.value, _settingsAuth: settingsAuth };
+    } else if (rpcMethod === "import_rex") {
+      if (!relayProof || !relayProof.ok) {
+        sendReply({ ok: false, error: "Forbidden: missing browser UI authorization proof" });
+        return;
+      }
+      const { _settingsAuth: _stripped, ...cleanParams } = params;
+      let settingsAuth: string;
+      try {
+        settingsAuth = mintSettingsRpcAuth(relayProof.proof, {
+          action: "machines.import_rex",
+          binding: buildSettingsRpcTargetBinding("machines", "global", "import_rex"),
+          secret: opts.settingsAuthSecret,
+        });
+      } catch (err: any) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        serverLog.warn("pidash_browser_machines_import_rex_auth_mint_failed", {
+          error: errMsg,
+        });
+        sendReply({ ok: false, error: "Failed to authorize Rex machine import" });
+        return;
+      }
+      rpcParams = { ...cleanParams, _settingsAuth: settingsAuth };
     }
     const rpcTimeoutMs = rpcMethod === "sync_rex" ? DEFAULT_REX_SYNC_RPC_TIMEOUT_MS : 25_000;
     void hubClient
       .rpc("machines", rpcMethod, rpcParams, { timeoutMs: rpcTimeoutMs })
       .then((data: any) => {
-        if (rpcMethod === "update") {
+        if (rpcMethod === "update" || rpcMethod === "add" || rpcMethod === "import_rex") {
           clearSettingsCache();
+          rexDiscoveryFetchedAt = 0;
         }
-        const safeData =
-          rpcMethod === "update" && isRemoteBrowser ? redactMachinesUpdateDataForRemote(data) : data;
-        if (rpcMethod === "rex_status") {
+        let safeData = data;
+        if (isRemoteBrowser && data && typeof data === "object" && !Array.isArray(data)) {
+          if (rpcMethod === "update") {
+            safeData = redactMachinesUpdateDataForRemote(data);
+          } else if (rpcMethod === "add") {
+            const { plaintextToken: _pt, hubToken: _ht, ...restAdd } = data as Record<string, unknown>;
+            const safeMachine =
+              restAdd.machine && typeof restAdd.machine === "object" && !Array.isArray(restAdd.machine)
+                ? (() => {
+                    const { identityFile: _id, rexId: _rid, rexHostId: _rhid, ...restM } = restAdd.machine as Record<string, unknown>;
+                    return restM;
+                  })()
+                : restAdd.machine;
+            const safeProv =
+              restAdd.provisioning && typeof restAdd.provisioning === "object" && !Array.isArray(restAdd.provisioning)
+                ? (() => {
+                    const { remoteSettingsPath: _rp, ...restP } = restAdd.provisioning as Record<string, unknown>;
+                    return restP;
+                  })()
+                : restAdd.provisioning;
+            safeData = { ...restAdd, machine: safeMachine, provisioning: safeProv };
+          } else if (rpcMethod === "discover_rex" && Array.isArray(data.hosts)) {
+            safeData = {
+              ...data,
+              error: undefined,
+              hosts: data.hosts.map((h: any) => ({
+                label: h.label,
+                alias: h.alias,
+                host: h.host,
+                port: h.port,
+                user: h.user,
+                endpoints: [],
+                source: null,
+                managedBy: h.managedBy ?? null,
+                addedFrom: null,
+                from: h.from ?? null,
+                alreadyConfigured: Boolean(h.alreadyConfigured),
+                matchedAlias: h.matchedAlias ?? null,
+                importable: Boolean(h.importable),
+                reason: h.reason ?? null,
+              })),
+            };
+          } else if (rpcMethod === "import_rex") {
+            const redactList = (arr: unknown) =>
+              Array.isArray(arr)
+                ? arr.map((m: any) => {
+                    if (!m || typeof m !== "object") return m;
+                    const { identityFile: _id, rexId: _rid, rexHostId: _rhid, ...rest } = m as Record<string, unknown>;
+                    return rest;
+                  })
+                : arr;
+            safeData = {
+              ...data,
+              error: undefined,
+              imported: redactList(data.imported),
+              machines: redactList(data.machines),
+            };
+          }
+        }
+        if (rpcMethod === "discover_rex" && data && typeof data === "object") {
+          rexDiscoveryCache = {
+            ok: Boolean(data.ok),
+            hosts: Array.isArray(data.hosts) ? data.hosts : [],
+            importableCount: typeof data.importableCount === "number" ? data.importableCount : 0,
+            ...(typeof data.usedFallback === "boolean" ? { usedFallback: data.usedFallback } : {}),
+            ...(typeof data.error === "string" ? { error: data.error } : {}),
+          };
+          rexDiscoveryFetchedAt = Date.now();
+        } else if (rpcMethod === "rex_status") {
           if (data?.local && typeof data.local.ok === "boolean") {
             rexStatusCache.local = {
               ok: data.local.ok,
@@ -1073,6 +1213,18 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     getStartupError: () => getStartupError(),
     getDiscordStatus: (cwd?: string | null) => discordBotHandle?.getStatus(cwd) ?? null,
     getRexStatus: () => (rexStatusCache.local || Object.keys(rexStatusCache.machines).length > 0 ? rexStatusCache : null),
+    getRexDiscovery: () => rexDiscoveryCache,
+    fetchRexDiscovery: async () => {
+      if (!hubClient.isConnected()) return rexDiscoveryCache;
+      const age = Date.now() - rexDiscoveryFetchedAt;
+      if (rexDiscoveryCache !== null) {
+        if (age >= REX_DISCOVERY_CACHE_TTL_MS) {
+          void refreshRexDiscoveryFromHub();
+        }
+        return rexDiscoveryCache;
+      }
+      return await refreshRexDiscoveryFromHub();
+    },
     getRexPeerLogs: () => (Object.keys(rexPeerLogsCache).length > 0 ? rexPeerLogsCache : null),
   };
 

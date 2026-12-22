@@ -4,19 +4,45 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+STAGE_ROOT="${REPO_DIR}/.pi/tmp/ui-build.$$"
+UI_DIRS=(
+  extensions/pidash/pidash-ui
+  extensions/pidiff/pidiff-ui
+)
+
+cleanup() {
+  rm -rf "${STAGE_ROOT}"
+}
+trap cleanup EXIT
 
 build_ui() {
   local ui_dir="$1"
+  local ui_name="${ui_dir//\//_}"
+  local staging_dir="${STAGE_ROOT}/${ui_name}.staging"
+  local old_dir="${STAGE_ROOT}/${ui_name}.old"
   echo "Building ${ui_dir}..." >&2
   cd "${REPO_DIR}/${ui_dir}"
   if [ ! -d node_modules ]; then
     npm install --production=false >&2
   fi
-  npm run build >&2
+  mkdir -p "${STAGE_ROOT}"
+  rm -rf "${staging_dir}" "${old_dir}"
+  npm run build -- --outDir "${staging_dir}" --emptyOutDir >&2
+  if [ -e dist ] || [ -L dist ]; then
+    mv dist "${old_dir}"
+  fi
+  if ! mv "${staging_dir}" dist; then
+    if [ -e "${old_dir}" ] || [ -L "${old_dir}" ]; then
+      mv "${old_dir}" dist
+    fi
+    return 1
+  fi
+  rm -rf "${old_dir}"
 }
 
-build_ui extensions/pidash/pidash-ui
-build_ui extensions/pidiff/pidiff-ui
+for ui_dir in "${UI_DIRS[@]}"; do
+  build_ui "${ui_dir}"
+done
 
 echo "UI builds complete." >&2
 echo "  ${REPO_DIR}/extensions/pidash/pidash-ui/dist/index.html" >&2
