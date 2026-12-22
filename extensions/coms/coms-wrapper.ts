@@ -61,7 +61,6 @@ import { REMOTE_MACHINES_DISABLED_HINT, clearSettingsCache, ensurePiWsHubToken, 
 import { authorizeInteractiveTuiSettingsMutation, buildSettingsRpcSessionBinding, mintSettingsRpcAuth, mutateSetting } from "../orchestrator/settings-authority.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
 import {
-    DEFAULT_REX_IMPORT_MAX_PEERS,
     buildRemoteMachineImageStatusView,
     clearDismissedRexHosts,
     computePeerPoolCapacity,
@@ -72,11 +71,13 @@ import {
     normalizePeerPlacementPreference,
     normalizeRemoteMachineEntry,
     normalizeRemoteMachinesList,
+    normalizeRexImportMaxPeersOptions,
     readDismissedRexHosts,
     readRemoteMachineImageStatuses,
     recordDismissedRexHost,
     redactRemoteMachine,
     resolveHubProbeUrlForRemote,
+    resolveRexImportMaxPeers,
     updateRemoteMachineImageStatus,
     validateRemoteMachineAlias,
     type PeerPoolCapacityBreakdown,
@@ -2782,6 +2783,45 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             getHubToken,
             getHubWsUrl,
             getPodmanTargetImage,
+            discoverRexHosts: async () => {
+                const hub = getHub();
+                if (hub) {
+                    try {
+                        const res = await hub.rpc<{
+                            ok: boolean;
+                            hosts?: any[];
+                            importableCount?: number;
+                            error?: string;
+                        }>("machines", "discover_rex", {}, { timeoutMs: 10_000 });
+                        if (res?.ok) {
+                            const hosts = Array.isArray(res.hosts) ? res.hosts : [];
+                            return {
+                                ok: true as const,
+                                hosts,
+                                importableCount:
+                                    typeof res.importableCount === "number"
+                                        ? res.importableCount
+                                        : hosts.filter((h: any) => h?.importable).length,
+                            };
+                        }
+                        return { ok: false as const, error: res?.error || "Rex host discovery failed" };
+                    } catch (err) {
+                        return { ok: false as const, error: err instanceof Error ? err.message : String(err) };
+                    }
+                }
+                const disc = await discoverRemoteRexHosts({ logger: log });
+                if (!disc.ok) {
+                    return { ok: false as const, error: disc.error };
+                }
+                clearSettingsCache();
+                const current = readConfiguredRemoteMachines(cwd);
+                const annotated = annotateDiscoveredRexHosts(disc.hosts, current);
+                return {
+                    ok: true as const,
+                    hosts: annotated,
+                    importableCount: annotated.filter((h) => h.importable).length,
+                };
+            },
             importFromRex: async (opts) => {
                 const isAuto = opts?.auto === true;
                 const hub = getHub();
@@ -2799,6 +2839,8 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                             {
                                 ...(opts?.aliases ? { aliases: opts.aliases } : {}),
                                 ...(isAuto ? { auto: true } : {}),
+                                ...(opts?.maxPeers !== undefined ? { maxPeers: opts.maxPeers } : {}),
+                                ...(opts?.maxPeersByAlias !== undefined ? { maxPeersByAlias: opts.maxPeersByAlias } : {}),
                                 _settingsAuth: mintSettingsRpcAuth(tuiProof, {
                                     action: "machines.import_rex",
                                     binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
@@ -2818,6 +2860,13 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     } catch (err) {
                         return { ok: false, error: err instanceof Error ? err.message : String(err) };
                     }
+                }
+                const maxPeersOpts = normalizeRexImportMaxPeersOptions({
+                    maxPeers: opts?.maxPeers,
+                    maxPeersByAlias: opts?.maxPeersByAlias,
+                });
+                if (!maxPeersOpts.ok) {
+                    return { ok: false, error: maxPeersOpts.error };
                 }
                 const disc = await discoverRemoteRexHosts({
                     logger: log,
@@ -2885,13 +2934,17 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         continue;
                     }
                     const { tokenHash } = mintRemoteMachineToken();
+                    const resolvedMaxPeers = resolveRexImportMaxPeers(
+                        { alias: entry.alias, label: entry.label },
+                        maxPeersOpts.value,
+                    );
                     const normalized = normalizeRemoteMachineEntry({
                         alias: entry.alias,
                         host: entry.host,
                         port: entry.port,
                         user: entry.user,
                         backend: "podman",
-                        maxPeers: DEFAULT_REX_IMPORT_MAX_PEERS,
+                        maxPeers: resolvedMaxPeers.maxPeers,
                         enabled: false,
                         tokenHash,
                         createdAt: nowIso,
@@ -2899,6 +2952,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         ...(entry.hostId ? { rexHostId: entry.hostId } : {}),
                         rexLabel: entry.label,
                         rexImported: true,
+                        ...(!isAuto && resolvedMaxPeers.explicit ? { maxPeersConfirmed: true } : {}),
                     });
                     if (!normalized.ok) {
                         skipped.push({ label: entry.label, alias: entry.alias, matchedAlias: null, reason: normalized.error });
@@ -3070,6 +3124,13 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     tokenHash: existing.tokenHash,
                     verifySourceIp: existing.verifySourceIp,
                     createdAt: existing.createdAt,
+                    ...(existing.rexId ? { rexId: existing.rexId } : {}),
+                    ...(existing.rexHostId ? { rexHostId: existing.rexHostId } : {}),
+                    ...(existing.rexLabel ? { rexLabel: existing.rexLabel } : {}),
+                    ...(existing.rexImported ? { rexImported: true } : {}),
+                    ...((input.maxPeers !== undefined && existing.rexImported) || existing.maxPeersConfirmed
+                        ? { maxPeersConfirmed: true }
+                        : {}),
                 });
                 if (!normalized.ok) return { ok: false, error: normalized.error };
                 const renamed = normalized.value.alias !== existing.alias;

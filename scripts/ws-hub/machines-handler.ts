@@ -38,9 +38,7 @@ import {
 } from "../../extensions/shared/podman-image-target.ts";
 import {
   DEFAULT_REMOTE_MAX_PEERS,
-  DEFAULT_REX_IMPORT_MAX_PEERS,
   DEFAULT_SSH_PORT,
-  MAX_REMOTE_MAX_PEERS,
   buildRemoteMachineImageStatusView,
   clearDismissedRexHosts,
   computePeerPoolCapacity,
@@ -50,11 +48,13 @@ import {
   normalizePeerPlacementPreference,
   normalizeRemoteMachineEntry,
   normalizeRemoteMachinesList,
+  normalizeRexImportMaxPeersOptions,
   readDismissedRexHosts,
   readRemoteMachineImageStatuses,
   recordDismissedRexHost,
   redactRemoteMachine,
   resolveHubProbeUrlForRemote,
+  resolveRexImportMaxPeers,
   updateRemoteMachineImageStatus,
   validateRemoteMachineAlias,
   verifyMachineSourceIp,
@@ -1665,20 +1665,12 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
             }
             aliasFilter = new Set(p.aliases.map((a) => (a as string).trim().toLowerCase()));
           }
-          let importMaxPeers = DEFAULT_REX_IMPORT_MAX_PEERS;
-          if (p.maxPeers !== undefined) {
-            if (
-              typeof p.maxPeers !== "number" ||
-              !Number.isInteger(p.maxPeers) ||
-              p.maxPeers < 1 ||
-              p.maxPeers > MAX_REMOTE_MAX_PEERS
-            ) {
-              throw makeRpcError(
-                "invalid_request",
-                `maxPeers must be an integer between 1 and ${MAX_REMOTE_MAX_PEERS}`,
-              );
-            }
-            importMaxPeers = p.maxPeers;
+          const maxPeersOpts = normalizeRexImportMaxPeersOptions({
+            maxPeers: p.maxPeers,
+            maxPeersByAlias: p.maxPeersByAlias,
+          });
+          if (!maxPeersOpts.ok) {
+            throw makeRpcError("invalid_request", maxPeersOpts.error);
           }
           const isAutoImport = p.auto === true;
           const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
@@ -1767,13 +1759,17 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
               continue;
             }
             const { tokenHash } = mintRemoteMachineToken();
+            const resolvedMaxPeers = resolveRexImportMaxPeers(
+              { alias: entry.alias, label: entry.label },
+              maxPeersOpts.value,
+            );
             const normalized = normalizeRemoteMachineEntry({
               alias: entry.alias,
               host: entry.host,
               port: entry.port,
               user: entry.user,
               backend: "podman",
-              maxPeers: importMaxPeers,
+              maxPeers: resolvedMaxPeers.maxPeers,
               enabled: false,
               tokenHash,
               createdAt: nowIso,
@@ -1781,6 +1777,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
               ...(entry.hostId ? { rexHostId: entry.hostId } : {}),
               rexLabel: entry.label,
               rexImported: true,
+              ...(!isAutoImport && resolvedMaxPeers.explicit ? { maxPeersConfirmed: true } : {}),
             });
             if (!normalized.ok) {
               skipped.push({
@@ -1985,6 +1982,9 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
             ...(existing.rexHostId ? { rexHostId: existing.rexHostId } : {}),
             ...(existing.rexLabel ? { rexLabel: existing.rexLabel } : {}),
             ...(existing.rexImported ? { rexImported: true } : {}),
+            ...((p.maxPeers !== undefined && existing.rexImported) || existing.maxPeersConfirmed
+              ? { maxPeersConfirmed: true }
+              : {}),
           });
           if (!normalized.ok) {
             throw makeRpcError("invalid_request", normalized.error);

@@ -863,8 +863,199 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
     await act(async () => {
       importOneBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
+    assert.equal(view.sent.length, 0, "clicking per-host Import should open maxPeers prompt before submitting");
+
+    const promptForm = elements(view.container, "form").find(
+      (el) => el.getAttribute("data-testid") === "rex-import-max-peers-form",
+    )!;
+    assert.ok(promptForm, "inline maxPeers import prompt should render");
+    const maxPeersInput = elements(promptForm, "input").find(
+      (el) => el.getAttribute("data-testid") === "rex-import-max-peers-input-studio",
+    )!;
+    assert.equal((maxPeersInput as any).value, "2", "should default to DEFAULT_REX_IMPORT_MAX_PEERS (2)");
+
+    // Invalid bound stays inline and does not submit
+    await act(async () => {
+      setInputValue(maxPeersInput, "0");
+    });
+    await act(async () => {
+      const reactPropsKey = Object.keys(promptForm).find((k) => k.startsWith("__reactProps$"));
+      assert.ok(reactPropsKey);
+      (promptForm as any)[reactPropsKey!].onSubmit({ preventDefault: () => {} });
+    });
+    assert.equal(view.sent.length, 0, "invalid maxPeers must not submit import_rex");
+    const errEl = elements(promptForm, "div").find(
+      (el) => el.getAttribute("data-testid") === "rex-import-max-peers-error",
+    );
+    assert.ok(errEl && /between 1 and 128/.test(errEl.textContent));
+
+    // Valid value submits aliases + maxPeersByAlias
+    await act(async () => {
+      setInputValue(maxPeersInput, "6");
+    });
+    await act(async () => {
+      const reactPropsKey = Object.keys(promptForm).find((k) => k.startsWith("__reactProps$"));
+      (promptForm as any)[reactPropsKey!].onSubmit({ preventDefault: () => {} });
+    });
+    assert.equal(view.sent.length, 1);
     assert.equal(view.sent[0].action, "import_rex");
-    assert.deepEqual(view.sent[0].params, { aliases: ["Studio"] });
+    assert.deepEqual(view.sent[0].params, {
+      aliases: ["Studio"],
+      maxPeersByAlias: { studio: 6 },
+    });
+  });
+
+  it("prompts per-host maxPeers on bulk Import from Rex and supports Cancel cleanly (#2027)", async () => {
+    const view = await mountMachinesPanel();
+    const bulkBtn = elements(view.container, "button").find(
+      (el) => el.getAttribute("data-testid") === "remote-machines-import-rex-btn",
+    )!;
+    await act(async () => {
+      bulkBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    assert.equal(view.sent.length, 1);
+    assert.equal(view.sent[0].action, "discover_rex");
+
+    await view.emit({
+      type: "machines-action-result",
+      requestId: view.sent[0].requestId,
+      action: "discover_rex",
+      ok: true,
+      data: {
+        ok: true,
+        importableCount: 2,
+        hosts: [
+          {
+            label: "Studio",
+            alias: "studio",
+            host: "10.0.0.5",
+            port: 22,
+            user: "alice",
+            endpoints: [],
+            source: null,
+            managedBy: null,
+            addedFrom: null,
+            from: "home",
+            alreadyConfigured: false,
+            matchedAlias: null,
+            importable: true,
+            reason: null,
+          },
+          {
+            label: "GPU Box",
+            alias: "gpu-box",
+            host: "10.0.0.6",
+            port: 2222,
+            user: "bob",
+            endpoints: [],
+            source: null,
+            managedBy: null,
+            addedFrom: null,
+            from: "home",
+            alreadyConfigured: false,
+            matchedAlias: null,
+            importable: true,
+            reason: null,
+          },
+        ],
+      },
+    });
+
+    const promptForm = elements(view.container, "form").find(
+      (el) => el.getAttribute("data-testid") === "rex-import-max-peers-form",
+    )!;
+    assert.ok(promptForm, "bulk import prompt should open after discover_rex");
+    const studioInput = elements(promptForm, "input").find(
+      (el) => el.getAttribute("data-testid") === "rex-import-max-peers-input-studio",
+    )!;
+    const gpuInput = elements(promptForm, "input").find(
+      (el) => el.getAttribute("data-testid") === "rex-import-max-peers-input-gpu-box",
+    )!;
+    await act(async () => {
+      setInputValue(studioInput, "8");
+      setInputValue(gpuInput, "4");
+    });
+
+    // Cancel aborts without calling import_rex
+    const cancelBtn = elements(promptForm, "button").find(
+      (el) => el.getAttribute("data-testid") === "rex-import-max-peers-cancel-btn",
+    )!;
+    await act(async () => {
+      cancelBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    assert.equal(view.sent.length, 1, "Cancel must not dispatch import_rex");
+
+    // Trigger again and submit both hosts with distinct maxPeers
+    await act(async () => {
+      bulkBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await view.emit({
+      type: "machines-action-result",
+      requestId: view.sent[1].requestId,
+      action: "discover_rex",
+      ok: true,
+      data: {
+        ok: true,
+        importableCount: 2,
+        hosts: [
+          {
+            label: "Studio",
+            alias: "studio",
+            host: "10.0.0.5",
+            port: 22,
+            user: "alice",
+            endpoints: [],
+            source: null,
+            managedBy: null,
+            addedFrom: null,
+            from: "home",
+            alreadyConfigured: false,
+            matchedAlias: null,
+            importable: true,
+            reason: null,
+          },
+          {
+            label: "GPU Box",
+            alias: "gpu-box",
+            host: "10.0.0.6",
+            port: 2222,
+            user: "bob",
+            endpoints: [],
+            source: null,
+            managedBy: null,
+            addedFrom: null,
+            from: "home",
+            alreadyConfigured: false,
+            matchedAlias: null,
+            importable: true,
+            reason: null,
+          },
+        ],
+      },
+    });
+    const form2 = elements(view.container, "form").find(
+      (el) => el.getAttribute("data-testid") === "rex-import-max-peers-form",
+    )!;
+    const studioInput2 = elements(form2, "input").find(
+      (el) => el.getAttribute("data-testid") === "rex-import-max-peers-input-studio",
+    )!;
+    const gpuInput2 = elements(form2, "input").find(
+      (el) => el.getAttribute("data-testid") === "rex-import-max-peers-input-gpu-box",
+    )!;
+    await act(async () => {
+      setInputValue(studioInput2, "8");
+      setInputValue(gpuInput2, "4");
+    });
+    await act(async () => {
+      const reactPropsKey = Object.keys(form2).find((k) => k.startsWith("__reactProps$"));
+      (form2 as any)[reactPropsKey!].onSubmit({ preventDefault: () => {} });
+    });
+    assert.equal(view.sent.length, 3);
+    assert.equal(view.sent[2].action, "import_rex");
+    assert.deepEqual(view.sent[2].params, {
+      aliases: ["Studio", "GPU Box"],
+      maxPeersByAlias: { studio: 8, "gpu-box": 4 },
+    });
   });
 
   it("surfaces duplicate-on-add Rex error cleanly inside + Add machine form with Copy button (#2007)", async () => {
@@ -919,15 +1110,64 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
     );
   });
 
-  it("toggles Enable directly on a disabled rex-imported machine card (#2007)", async () => {
+  it("prompts/confirms maxPeers before enabling an unconfirmed disabled rex-imported machine (#2027)", async () => {
     const view = await mountMachinesPanel(
-      sampleMachinesResponse({ alias: "studio", enabled: false, rexImported: true }),
+      sampleMachinesResponse({ alias: "studio", maxPeers: 2, enabled: false, rexImported: true }),
     );
     const badge = elements(view.container, "span").find(
       (el) => el.getAttribute("data-testid") === "rex-imported-badge-studio",
     );
     assert.ok(badge, "rex-imported badge should render");
 
+    const toggleBtn = elements(view.container, "button").find(
+      (el) => el.getAttribute("data-testid") === "remote-machine-toggle-enabled-btn-studio",
+    )!;
+    assert.equal(toggleBtn.textContent.trim(), "Enable");
+    await act(async () => {
+      toggleBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    assert.equal(view.sent.length, 0, "clicking Enable on unconfirmed rexImported machine should prompt first");
+
+    const enableForm = elements(view.container, "form").find(
+      (el) => el.getAttribute("data-testid") === "remote-machine-enable-form-studio",
+    )!;
+    assert.ok(enableForm, "inline enable maxPeers confirm form should render");
+    const maxInput = elements(enableForm, "input").find(
+      (el) => el.getAttribute("data-testid") === "enable-machine-max-peers-studio",
+    )!;
+    assert.equal((maxInput as any).value, "2", "should prefill current machine.maxPeers");
+
+    // Invalid value fails inline without sending RPC
+    await act(async () => {
+      setInputValue(maxInput, "200");
+    });
+    await act(async () => {
+      const reactPropsKey = Object.keys(enableForm).find((k) => k.startsWith("__reactProps$"));
+      (enableForm as any)[reactPropsKey!].onSubmit({ preventDefault: () => {} });
+    });
+    assert.equal(view.sent.length, 0);
+    const errEl = elements(enableForm, "div").find(
+      (el) => el.getAttribute("data-testid") === "enable-machine-error-studio",
+    );
+    assert.ok(errEl && /between 1 and 128/.test(errEl.textContent));
+
+    // Valid value submits machines_update with enabled: true + updated maxPeers
+    await act(async () => {
+      setInputValue(maxInput, "6");
+    });
+    await act(async () => {
+      const reactPropsKey = Object.keys(enableForm).find((k) => k.startsWith("__reactProps$"));
+      (enableForm as any)[reactPropsKey!].onSubmit({ preventDefault: () => {} });
+    });
+    assert.equal(view.sent.length, 1);
+    assert.equal(view.sent[0].action, "machines_update");
+    assert.deepEqual(view.sent[0].params, { alias: "studio", enabled: true, maxPeers: 6 });
+  });
+
+  it("toggles Enable directly on a disabled rex-imported machine when maxPeersConfirmed is true (#2007, #2027)", async () => {
+    const view = await mountMachinesPanel(
+      sampleMachinesResponse({ alias: "studio", enabled: false, rexImported: true, maxPeersConfirmed: true }),
+    );
     const toggleBtn = elements(view.container, "button").find(
       (el) => el.getAttribute("data-testid") === "remote-machine-toggle-enabled-btn-studio",
     )!;
