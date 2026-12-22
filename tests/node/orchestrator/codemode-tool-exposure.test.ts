@@ -52,7 +52,6 @@ function createMockPi(opts: {
     registerTool: (tool: any) => {
       registered.set(tool.name, tool);
     },
-    registerPendingNamespace: () => {},
     registerCommand: () => {},
     registerShortcut: () => {},
     registerFlag: () => {},

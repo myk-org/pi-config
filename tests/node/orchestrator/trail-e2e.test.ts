@@ -60,7 +60,6 @@ function mockPi() {
       events: { emit() {} },
       on(event: string, handler: Handler) { handlers.set(event, [...(handlers.get(event) ?? []), handler]); },
       registerTool(tool: Tool) { tools.set(tool.name, tool); },
-      registerPendingNamespace() {},
     },
     handlers,
     tools,

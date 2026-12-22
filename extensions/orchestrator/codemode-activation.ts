@@ -229,17 +229,17 @@ function activateFallbackExtensionTools(
   return toActivate.length;
 }
 
+/** Detect Pi 1.10+ built-in `codemode` tool without relying on `reachesTools` returning `"all"`. */
+function isRegisteredCodemodeTool(tool: { name?: unknown; exposure?: unknown } | null | undefined): boolean {
+  return tool?.name === CODEMODE_TOOL_NAME && tool?.exposure !== "hidden";
+}
+
 /**
  * Scoped fallback activation for tools registered asynchronously after `session_start`
  * (e.g. Trail's background probe). Only considers tools in `toolNames` when `codemode`
  * is absent or excluded and neither `codemode` nor `tool_search` is active, so unrelated
  * tools disabled at runtime are never re-enabled (#1749).
  */
-/** Detect Pi 1.10+ built-in `codemode` tool without relying on `reachesTools` returning `"all"`. */
-function isRegisteredCodemodeTool(tool: { name?: unknown; exposure?: unknown } | null | undefined): boolean {
-  return tool?.name === CODEMODE_TOOL_NAME && tool?.exposure !== "hidden";
-}
-
 export function activateLateFallbackTools(
   pi: ExtensionAPI,
   toolNames: readonly string[],

@@ -6,7 +6,6 @@ import { execFileSync } from "node:child_process";
 import type { NormalizedBuildSystemPromptOptions } from "@earendil-works/pi-coding-agent";
 import { dirname, join } from "node:path";
 import * as trail from "../../../extensions/orchestrator/trail.js";
-import { TOOL_NAMESPACES } from "../../../extensions/shared/tool-namespaces.js";
 import { getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { isolatedGitEnv, withIsolatedHome } from "../helpers/isolated-env.js";
@@ -20,15 +19,13 @@ function mockPi() {
   const handlers = new Map<string, Handler[]>();
   const tools = new Map<string, Tool>();
   const emitted: Array<{ event: string; data: any }> = [];
-  const pendingNamespaces: Array<{ namespace: any; ready: Promise<unknown> }> = [];
   return {
     pi: {
       events: { emit(event: string, data: any) { emitted.push({ event, data }); } },
       on(event: string, handler: Handler) { handlers.set(event, [...(handlers.get(event) ?? []), handler]); },
       registerTool(tool: Tool) { tools.set(tool.name, tool); },
-      registerPendingNamespace(namespace: any, ready: Promise<unknown>) { pendingNamespaces.push({ namespace, ready }); },
     },
-    handlers, tools, emitted, pendingNamespaces,
+    handlers, tools, emitted,
   };
 }
 function runner(results: Array<{ stdout?: string; stderr?: string; code?: number }> = []) {
@@ -563,14 +560,13 @@ describe("Trail inverted search gate targetsTrailMap (#1735)", () => {
   });
 });
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
-}
-
 describe("Trail non-blocking startup, fail-open syncing, and -- option terminator (#1749)", () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  }
 
   it("returns from session_start immediately before slow executable or graph settles", async () => {
     const root = mapRoot([{ id: "a", name: "authenticate", path: "src/auth.ts" }]);
@@ -767,7 +763,6 @@ describe("Trail non-blocking startup, fail-open syncing, and -- option terminato
         events: { emit() {} },
         on(event: string, handler: Handler) { handlers.set(event, [...(handlers.get(event) ?? []), handler]); },
         registerTool(tool: any) { registeredTools.set(tool.name, tool); },
-        registerPendingNamespace() {},
         getAllTools: () => [...registeredTools.values()],
         getActiveTools: () => [...activeTools],
         setActiveTools: (next: string[]) => { activeTools = [...next]; },
@@ -812,7 +807,6 @@ describe("Trail non-blocking startup, fail-open syncing, and -- option terminato
         events: { emit() {} },
         on(event: string, handler: Handler) { handlers.set(event, [...(handlers.get(event) ?? []), handler]); },
         registerTool(tool: any) { registeredTools.set(tool.name, tool); },
-        registerPendingNamespace() {},
         getAllTools: () => [...registeredTools.values()],
         getActiveTools: () => [...activeTools],
         setActiveTools: (next: string[]) => { activeTools = [...next]; },
@@ -921,148 +915,6 @@ describe("Trail non-blocking startup, fail-open syncing, and -- option terminato
 
       await r.tools.get("trail_file_api")!.execute("5", { path: "src/auth.ts" });
       assert.deepEqual(r.calls[4]?.args, ["skeleton", "--", "src/auth.ts"]);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-});
-
-describe("Pending namespace registration during async session_start (#2020)", () => {
-  it("registers TOOL_NAMESPACES.trail synchronously on interactive startup and resolves once tools are ready", async () => {
-    const root = mapRoot([{ id: "a", name: "authenticate", path: "src/auth.ts" }]);
-    const execGate = deferred<boolean>();
-    try {
-      const r = register({
-        worktree: () => root,
-        executable: () => execGate.promise,
-        graph: async () => "fresh" as const,
-        results: [{ stdout: "auth hit" }],
-      });
-      const c = ctx(root);
-      const startReturn = r.handlers.get("session_start")![0]({ reason: "startup" }, c);
-      assert.equal(startReturn, undefined, "interactive session_start returns immediately");
-      assert.equal(r.pendingNamespaces.length, 1);
-      assert.deepEqual(r.pendingNamespaces[0]!.namespace, TOOL_NAMESPACES.trail);
-      assert.equal(r.tools.size, 0, "tools are not yet registered while probe is pending");
-
-      let settled = false;
-      const ready = r.pendingNamespaces[0]!.ready.then(() => { settled = true; });
-      await new Promise((res) => setTimeout(res, 10));
-      assert.equal(settled, false, "pending namespace stays pending until probe & registration finish");
-
-      execGate.resolve(true);
-      await ready;
-      assert.equal(settled, true);
-      assert.ok(r.tools.has("trail_find_code"), "trail tools must be registered when ready resolves");
-
-      const out = await r.tools.get("trail_find_code")!.execute("1", { query: "authenticate" });
-      assert.equal(out.content[0]!.text, "auth hit");
-      await r.whenReady();
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it("rejects the pending namespace with a clear reason when the trail binary is unavailable", async () => {
-    const root = mapRoot([{ id: "a", name: "authenticate", path: "src/auth.ts" }]);
-    const execGate = deferred<boolean>();
-    let unhandled: unknown = null;
-    const onUnhandled = (err: unknown) => { unhandled = err; };
-    process.on("unhandledRejection", onUnhandled);
-    try {
-      const r = register({
-        worktree: () => root,
-        executable: () => execGate.promise,
-      });
-      r.handlers.get("session_start")![0]({ reason: "startup" }, ctx(root));
-      assert.equal(r.pendingNamespaces.length, 1);
-      const { ready } = r.pendingNamespaces[0]!;
-
-      execGate.resolve(false);
-      await r.whenReady();
-      await assert.rejects(ready, /trail.*not found|unavailable/i);
-      assert.equal(r.tools.size, 0);
-      await new Promise((res) => setTimeout(res, 10));
-      assert.equal(unhandled, null, "must not emit unhandledRejection");
-    } finally {
-      process.off("unhandledRejection", onUnhandled);
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it("rejects the pending namespace with a clear reason when cwd is not a git worktree", async () => {
-    const wtGate = deferred<string | null>();
-    let unhandled: unknown = null;
-    const onUnhandled = (err: unknown) => { unhandled = err; };
-    process.on("unhandledRejection", onUnhandled);
-    try {
-      const r = register({ worktree: () => wtGate.promise });
-      r.handlers.get("session_start")![0]({ reason: "startup" }, ctx("/not-a-repo"));
-      assert.equal(r.pendingNamespaces.length, 1);
-      const { ready } = r.pendingNamespaces[0]!;
-
-      wtGate.resolve(null);
-      await r.whenReady();
-      await assert.rejects(ready, /not a git worktree/i);
-      assert.equal(r.tools.size, 0);
-      await new Promise((res) => setTimeout(res, 10));
-      assert.equal(unhandled, null, "must not emit unhandledRejection");
-    } finally {
-      process.off("unhandledRejection", onUnhandled);
-    }
-  });
-
-  it("rejects superseded pending namespace on re-entry and on session_shutdown", async () => {
-    const root = mapRoot([{ id: "a", name: "authenticate", path: "src/auth.ts" }]);
-    const firstGate = deferred<boolean>();
-    const secondGate = deferred<boolean>();
-    const thirdGate = deferred<boolean>();
-    let probeCall = 0;
-    try {
-      const r = register({
-        worktree: () => root,
-        executable: () => {
-          probeCall++;
-          if (probeCall === 1) return firstGate.promise;
-          if (probeCall === 2) return secondGate.promise;
-          return thirdGate.promise;
-        },
-        graph: async () => "fresh" as const,
-      });
-
-      // First interactive startup hangs on firstGate; re-entry supersedes it immediately
-      r.handlers.get("session_start")![0]({ reason: "startup" }, ctx(root));
-      const firstReady = r.pendingNamespaces[0]!.ready;
-      r.handlers.get("session_start")![0]({ reason: "reload" }, ctx(root));
-      assert.equal(r.pendingNamespaces.length, 2);
-      await assert.rejects(firstReady, /superseded|cancelled/i);
-
-      // Replacement resolves cleanly while stale firstGate resolves later without harm
-      secondGate.resolve(true);
-      await r.pendingNamespaces[1]!.ready;
-      await r.whenReady();
-      firstGate.resolve(false);
-      assert.ok(r.tools.has("trail_find_code"));
-
-      // Subsequent session_start cancelled by session_shutdown rejects immediately
-      r.handlers.get("session_start")![0]({ reason: "new" }, ctx(root));
-      assert.equal(r.pendingNamespaces.length, 3);
-      const thirdReady = r.pendingNamespaces[2]!.ready;
-      r.handlers.get("session_shutdown")![0]({}, ctx(root));
-      await assert.rejects(thirdReady, /session shutdown/i);
-      thirdGate.resolve(true);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it("does not register a pending namespace during synchronous non-interactive startup", async () => {
-    const root = mapRoot([{ id: "a", name: "authenticate", path: "src/auth.ts" }]);
-    try {
-      const r = register({ worktree: () => root, graph: async () => "fresh" as const });
-      await r.handlers.get("session_start")![0]({ reason: "startup" }, { ...ctx(root), mode: "print" });
-      assert.equal(r.pendingNamespaces.length, 0);
-      assert.ok(r.tools.has("trail_find_code"));
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

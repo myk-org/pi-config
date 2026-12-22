@@ -1343,7 +1343,7 @@ export function createTrailIntegration(options: Options) {
   // telemetry into ~/.pi/logs/trail, which is the G1-G3 measurement source for #978.
   const log = options.logger ?? createLogger("trail");
   const child = process.env.PI_SUBAGENT_CHILD === "1";
-  const state = { generation: 0, root: "", checkedCwd: "", store: "", dirtySignal: "", pendingChildDirty: null as string | null, pendingParentDirty: null as string | null, enabled: false, initPending: false, init: undefined as Promise<void> | undefined, cancelPending: undefined as ((reason: Error) => void) | undefined, toolsRegistered: false, events: undefined as ExtensionAPI["events"] | undefined, value: "stale" as TrailState, nodeCount: 0, tokenSavings: 0, trailReads: 0, sourceReads: 0, repoMapShown: false, dirty: false, buildAttempted: false, warmed: false, coldAttempts: 0, refresh: undefined as Promise<boolean> | undefined, mapPaths: new Set<string>(), mapDirs: new Set<string>(), deliveredHits: new Set<string>(), ctx: undefined as any, gate: { active: false, retrieved: false, pointers: new Set<string>() } };
+  const state = { generation: 0, root: "", checkedCwd: "", store: "", dirtySignal: "", pendingChildDirty: null as string | null, pendingParentDirty: null as string | null, enabled: false, initPending: false, init: undefined as Promise<void> | undefined, toolsRegistered: false, events: undefined as ExtensionAPI["events"] | undefined, value: "stale" as TrailState, nodeCount: 0, tokenSavings: 0, trailReads: 0, sourceReads: 0, repoMapShown: false, dirty: false, buildAttempted: false, warmed: false, coldAttempts: 0, refresh: undefined as Promise<boolean> | undefined, mapPaths: new Set<string>(), mapDirs: new Set<string>(), deliveredHits: new Set<string>(), ctx: undefined as any, gate: { active: false, retrieved: false, pointers: new Set<string>() } };
   const publishSavings = () => {
     if (child || !state.events) return;
     state.events.emit("pidash:trail-savings", { tokenSavings: state.tokenSavings });
@@ -1501,9 +1501,6 @@ export function createTrailIntegration(options: Options) {
     }
   };
   const invalidate = (ctx: any, reason: string) => {
-    const cancel = state.cancelPending;
-    state.cancelPending = undefined;
-    cancel?.(new Error(`Trail startup cancelled (${reason}).`));
     state.generation++; state.ctx = ctx; state.enabled = false; state.initPending = false; state.init = undefined; state.value = "absent"; state.root = ""; state.checkedCwd = ""; state.store = ""; state.dirtySignal = ""; state.pendingChildDirty = null; state.pendingParentDirty = null; state.refresh = undefined; state.dirty = false; state.buildAttempted = false; state.warmed = false; state.coldAttempts = 0; state.nodeCount = 0; state.tokenSavings = 0; state.mapPaths = new Set(); state.mapDirs = new Set(["."]); state.deliveredHits.clear(); state.repoMapShown = false; state.gate = { active: false, retrieved: false, pointers: new Set<string>() };
     clearSlot("trail", ctx); publishSavings(); log.info("session_invalidated", { reason });
   };
@@ -1633,9 +1630,6 @@ export function createTrailIntegration(options: Options) {
       // interactive sessions return immediately while probing in the background (#1749).
       const interactive = !child && ctx?.mode !== "print" && ctx?.mode !== "json" && !isPiOneshotInvocation();
       const probe = !child && (isEligibleTrailStartup(event, ctx) || ["new", "reload", "resume", "fork"].includes(event?.reason));
-      const prevCancel = state.cancelPending;
-      state.cancelPending = undefined;
-      prevCancel?.(new Error("Trail startup superseded by a new session transition."));
       const generation = ++state.generation;
       state.refresh = undefined; state.dirty = false; state.buildAttempted = false; state.warmed = false; state.coldAttempts = 0;
       state.root = ""; state.checkedCwd = ""; state.store = ""; state.dirtySignal = ""; state.pendingChildDirty = null; state.pendingParentDirty = null; state.tokenSavings = 0;
@@ -1646,33 +1640,6 @@ export function createTrailIntegration(options: Options) {
       // interactive even on slow filesystems (NFS) without flashing error-red (#1749).
       setState("syncing");
       const stale = () => state.generation !== generation;
-      let pendingSettled = false;
-      let resolvePending!: () => void;
-      let rejectPending!: (reason: Error) => void;
-      const readyPromise = new Promise<void>((resolve, reject) => {
-        resolvePending = () => {
-          if (pendingSettled) return;
-          pendingSettled = true;
-          if (state.cancelPending === rejectPending) state.cancelPending = undefined;
-          log.debug("pending_namespace_settled", { namespace: TOOL_NAMESPACES.trail.name, generation, outcome: "resolved" });
-          resolve();
-        };
-        rejectPending = (reason: Error) => {
-          if (pendingSettled) return;
-          pendingSettled = true;
-          if (state.cancelPending === rejectPending) state.cancelPending = undefined;
-          log.debug("pending_namespace_settled", { namespace: TOOL_NAMESPACES.trail.name, generation, outcome: "rejected", reason: reason.message });
-          reject(reason);
-        };
-      });
-      // Prevent Node unhandledRejection when callers or test mocks don't attach a catch handler,
-      // while preserving rejection for consumers awaiting readyPromise via Pi's pending-namespace registry.
-      readyPromise.catch(() => {});
-      if (interactive) {
-        state.cancelPending = rejectPending;
-        pi.registerPendingNamespace(TOOL_NAMESPACES.trail, readyPromise);
-        log.debug("pending_namespace_registered", { namespace: TOOL_NAMESPACES.trail.name, generation });
-      }
       let initPromise!: Promise<void>;
       initPromise = (async () => {
         try {
@@ -1685,10 +1652,9 @@ export function createTrailIntegration(options: Options) {
           } else {
             wt = await tryResolveWorktreeRootAsync(ctx.cwd);
           }
-          if (stale()) { rejectPending(new Error("Trail startup cancelled.")); log.info("session_start_cancelled", { stage: "worktree" }); return; }
+          if (stale()) { log.info("session_start_cancelled", { stage: "worktree" }); return; }
           if (!wt) {
             state.initPending = false;
-            rejectPending(new Error("Trail is unavailable: current directory is not a git worktree."));
             invalidate(ctx, "not_a_worktree");
             setState("absent");
             log.info("session_start_exit", { decision: "not_a_worktree", cwd: ctx.cwd });
@@ -1697,15 +1663,14 @@ export function createTrailIntegration(options: Options) {
           const root = options.worktree
             ? (wt === ctx.cwd ? wt : ((await tryResolveWorktreeRootAsync(ctx.cwd)) ?? ctx.cwd))
             : wt;
-          if (stale()) { rejectPending(new Error("Trail startup cancelled.")); log.info("session_start_cancelled", { stage: "root" }); return; }
+          if (stale()) { log.info("session_start_cancelled", { stage: "root" }); return; }
           state.root = root; state.checkedCwd = ctx.cwd;
           // The binary is the real gate: missing -> failed, no tools registered.
           if (probe) {
             const executable = await available();
-            if (stale() || state.root !== root) { rejectPending(new Error("Trail startup cancelled.")); log.info("session_start_cancelled", { stage: "executable" }); return; }
+            if (stale() || state.root !== root) { log.info("session_start_cancelled", { stage: "executable" }); return; }
             if (!executable) {
               state.initPending = false; state.enabled = false; setState("failed");
-              rejectPending(new Error("Trail is unavailable: 'trail' binary was not found on PATH."));
               log.info("session_start_exit", { decision: "unavailable" });
               return;
             }
@@ -1722,12 +1687,11 @@ export function createTrailIntegration(options: Options) {
           const savingsPromise = initSavingsAsync(ctx, root, generation);
           const mapWarm = options.graph ? loadMapAsync(root, generation) : undefined;
           const status = await graph(root);
-          if (stale() || state.root !== root) { rejectPending(new Error("Trail startup cancelled.")); log.info("session_start_cancelled", { stage: "graph" }); return; }
+          if (stale() || state.root !== root) { log.info("session_start_cancelled", { stage: "graph" }); return; }
           state.initPending = false;
           // Never cold-build here: the first `trail ask` seeds a worktree from the
           // main checkout and repairs the branch diff by itself.
           setState(status === "fresh" ? "ready" : "absent");
-          resolvePending();
           if (!child && state.pendingParentDirty) {
             const deferredSource = state.pendingParentDirty;
             state.pendingParentDirty = null;
@@ -1739,15 +1703,11 @@ export function createTrailIntegration(options: Options) {
           if (stale() || state.root !== root) return;
           log.info("session_start_exit", { decision: status, probe, nodes: state.nodeCount, map: mapDir });
         } catch (error: any) {
-          if (stale()) { rejectPending(new Error("Trail startup cancelled.")); return; }
+          if (stale()) return;
           state.initPending = false; state.enabled = false; setState("failed");
-          const err = error instanceof Error ? error : new Error(String(error));
-          rejectPending(err);
-          log.error("session_start_failed", err);
+          log.error("session_start_failed", error instanceof Error ? error : new Error(String(error)));
         }
       })().finally(() => {
-        if (!pendingSettled) rejectPending(new Error("Trail startup ended without registering tools."));
-        if (state.cancelPending === rejectPending) state.cancelPending = undefined;
         if (!stale()) state.initPending = false;
         if (state.init === initPromise) state.init = undefined;
       });
@@ -1981,9 +1941,6 @@ export function createTrailIntegration(options: Options) {
       // Bump the generation so an in-flight startup init or refresh continuation
       // (resolving across a reload/quit) aborts instead of mutating state and
       // touching the now-stale ctx (reload crash postmortem, PR #950; #1749).
-      const cancel = state.cancelPending;
-      state.cancelPending = undefined;
-      cancel?.(new Error("Trail startup cancelled (session shutdown)."));
       state.generation++;
       state.enabled = false;
       state.value = "absent";

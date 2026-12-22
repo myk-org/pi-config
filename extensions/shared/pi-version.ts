@@ -9,9 +9,8 @@ declare const require: NodeRequire | undefined;
 /**
  * Minimum pi version required by this pi-config version.
  *
- * 1.11.0: `pi.registerPendingNamespace()` async tool namespaces, Pi 1.10+
- * `codemode` `reachesTools` semantics, Pi 1.11 path/runtime APIs, and
- * `ExtensionAPI` guarantees (no pre-floor compatibility shims).
+ * 1.11.0: Pi 1.10+ `codemode` `reachesTools` semantics, Pi 1.11 path/runtime
+ * APIs, and `ExtensionAPI` guarantees (no pre-floor compatibility shims).
  */
 export const MIN_PI_VERSION = "1.11.0";
 
