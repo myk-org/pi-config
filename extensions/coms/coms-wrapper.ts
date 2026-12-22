@@ -58,7 +58,8 @@ import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { REMOTE_MACHINES_DISABLED_HINT, clearSettingsCache, ensurePiWsHubToken, getCachedSettingsLayers, getSetting, isRemoteMachinesEnabled, resolveEffectiveOutsideCwdAccess } from "../orchestrator/project-settings.js";
-import { authorizeInteractiveTuiSettingsMutation, buildSettingsRpcSessionBinding, mintSettingsRpcAuth, mutateSetting } from "../orchestrator/settings-authority.js";
+import { authorizeInteractiveTuiSettingsMutation, buildSettingsRpcSessionBinding, mintSettingsRpcAuth, mutateSetting, type SettingsMutationProof } from "../orchestrator/settings-authority.js";
+import type { OpenRemoteMachinesEventPayload } from "../orchestrator/settings-tui.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
 import {
     buildRemoteMachineImageStatusView,
@@ -139,9 +140,11 @@ import {
 } from "./coms-peers.js";
 import { openComsPeersOverlay, type RevivePeerOutcome } from "./coms-peers-ui.js";
 import {
+    createComsMachinesComponent,
     formatComsMachinesPlainText,
     openComsMachinesOverlay,
     type AddRemoteMachineInput,
+    type ComsMachinesOverlayDeps,
     type MachineRexPeerInspectView,
     type RemoteMachineView,
     type UpdateMachineSyncResult,
@@ -2650,12 +2653,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         handler: comsCmdHandler,
     });
 
-    const comsMachinesCmdHandler = async (_args: string, ctx: any) => {
-        const cwd = ctx?.cwd || liveCtx?.cwd || process.cwd();
-        if (!isRemoteMachinesEnabled(cwd)) {
-            ctx?.ui?.notify?.(REMOTE_MACHINES_DISABLED_HINT, "warning");
-            return;
-        }
+    const buildComsMachinesReadDeps = (cwd: string) => {
         const getHub = () => {
             const client = runtime.getWsHubClient();
             return client?.isConnected() ? client : null;
@@ -2759,26 +2757,33 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             return getHubOrFallbackPoolCapacity(cwd, snap?.poolCapacity ?? null).capacity;
         };
 
-        if (!hasInteractiveTui(ctx) || isBrowserDispatch(ctx)) {
-            const [machines, hubToken, hubWsUrl, podmanTargetImage, poolCapacity] = await Promise.all([
-                listMachines(),
-                getHubToken(),
-                getHubWsUrl(),
-                getPodmanTargetImage(),
-                getPoolCapacity(),
-            ]);
-            try { ctx?.ui?.notify?.(formatComsMachinesPlainText(machines, hubToken, hubWsUrl, podmanTargetImage, poolCapacity), "info"); } catch {}
-            return;
-        }
+        return {
+            getHub,
+            listMachines,
+            provisionLocally,
+            getHubToken,
+            getHubWsUrl,
+            getPodmanTargetImage,
+            getPoolCapacity,
+        };
+    };
 
-        const tuiAuth = authorizeInteractiveTuiSettingsMutation(ctx, "coms-machines");
-        if (!tuiAuth.ok) {
-            try { ctx?.ui?.notify?.(tuiAuth.error, "error"); } catch {}
-            return;
-        }
-        const tuiProof = tuiAuth.proof;
+    const buildComsMachinesOverlayDeps = (
+        _ctx: any,
+        cwd: string,
+        tuiProof: SettingsMutationProof,
+    ): ComsMachinesOverlayDeps => {
+        const {
+            getHub,
+            listMachines,
+            provisionLocally,
+            getHubToken,
+            getHubWsUrl,
+            getPodmanTargetImage,
+            getPoolCapacity,
+        } = buildComsMachinesReadDeps(cwd);
 
-        await openComsMachinesOverlay(ctx, {
+        return {
             listMachines,
             getPoolCapacity,
             getHubToken,
@@ -3474,7 +3479,37 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 if (!saved.ok) return { ok: false, error: saved.error };
                 return { ok: true, alias, revokedTokens: 0, disconnectedPeers: 0 };
             },
-        });
+        };
+    };
+
+    const comsMachinesCmdHandler = async (_args: string, ctx: any) => {
+        const cwd = ctx?.cwd || liveCtx?.cwd || process.cwd();
+        if (!isRemoteMachinesEnabled(cwd)) {
+            ctx?.ui?.notify?.(REMOTE_MACHINES_DISABLED_HINT, "warning");
+            return;
+        }
+
+        if (!hasInteractiveTui(ctx) || isBrowserDispatch(ctx)) {
+            const { listMachines, getHubToken, getHubWsUrl, getPodmanTargetImage, getPoolCapacity } =
+                buildComsMachinesReadDeps(cwd);
+            const [machines, hubToken, hubWsUrl, podmanTargetImage, poolCapacity] = await Promise.all([
+                listMachines(),
+                getHubToken(),
+                getHubWsUrl(),
+                getPodmanTargetImage(),
+                getPoolCapacity(),
+            ]);
+            try { ctx?.ui?.notify?.(formatComsMachinesPlainText(machines, hubToken, hubWsUrl, podmanTargetImage, poolCapacity), "info"); } catch {}
+            return;
+        }
+
+        const tuiAuth = authorizeInteractiveTuiSettingsMutation(ctx, "coms-machines");
+        if (!tuiAuth.ok) {
+            try { ctx?.ui?.notify?.(tuiAuth.error, "error"); } catch {}
+            return;
+        }
+
+        await openComsMachinesOverlay(ctx, buildComsMachinesOverlayDeps(ctx, cwd, tuiAuth.proof));
     };
 
     pi.registerCommand("coms-machines", {
@@ -4864,8 +4899,38 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             });
             if (typeof unsub === "function") unsubs.push(unsub);
             const openMachinesUnsub = pi.events?.on?.("coms:open-machines-overlay", (raw: unknown) => {
-                const req = raw as { ctx?: any; handled?: boolean; done?: Promise<void> } | null;
+                const req = raw as OpenRemoteMachinesEventPayload | null;
                 if (!req || typeof req !== "object" || !req.ctx) return;
+                if (req.embed) {
+                    const cwd = req.ctx?.cwd || liveCtx?.cwd || process.cwd();
+                    if (!isRemoteMachinesEnabled(cwd)) {
+                        req.handled = true;
+                        req.error = REMOTE_MACHINES_DISABLED_HINT;
+                        req.errorLevel = "warning";
+                        return;
+                    }
+                    const tuiAuth = authorizeInteractiveTuiSettingsMutation(req.ctx, "coms-machines");
+                    if (!tuiAuth.ok) {
+                        req.handled = true;
+                        req.error = tuiAuth.error;
+                        req.errorLevel = "error";
+                        return;
+                    }
+                    const deps = buildComsMachinesOverlayDeps(req.ctx, cwd, tuiAuth.proof);
+                    req.component = createComsMachinesComponent(
+                        req.embed.tui,
+                        req.embed.theme,
+                        req.embed.keybindings,
+                        deps,
+                        {
+                            onClose: req.embed.onClose,
+                            onMutated: req.embed.onMutated,
+                            embedded: true,
+                        },
+                    );
+                    req.handled = true;
+                    return;
+                }
                 req.handled = true;
                 req.done = comsMachinesCmdHandler("", req.ctx);
             });
