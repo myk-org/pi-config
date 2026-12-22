@@ -10,6 +10,7 @@ import { backTarget, buildDrilldownRows, buildPeerInfoRow, itemIdLabel, logDetai
 import { sanitizePeerText } from "./peer-text.js";
 import type { DescribeResult } from "./coms-describe.js";
 import {
+  InOverlayInputView,
   OVERLAY_OPTS,
   OverlayScrollDetail,
   bulkResultMessage,
@@ -17,6 +18,7 @@ import {
   openListDetailOverlay,
   type OverlayNotice,
   type OverlayNotify,
+  type OverlayViewContext,
 } from "../orchestrator/overlay-dashboard.js";
 import {
   OverlayActivityView,
@@ -310,6 +312,93 @@ function triggerBulkPeerRevive(
   });
 }
 
+function formatPeerSendNotes(
+  stoppedPicked: readonly Row[],
+  missing: readonly string[],
+): {
+  nameOf: (id: string) => string;
+  stoppedNames: string;
+  goneNote: string;
+  stoppedNote: string;
+} {
+  const nameOf = (id: string): string =>
+    sanitizePeerText(id.split("\0")[0].slice(id.indexOf(":") + 1), 40) || "unknown peer";
+  const goneNote = missing.length > 0
+    ? ` · ${missing.length} peer${missing.length === 1 ? "" : "s"} left before sending: ${missing.map(nameOf).join(", ")}`
+    : "";
+  const stoppedNames = stoppedPicked.map((r) => sanitizePeerText(r.name, 40)).join(", ");
+  const stoppedNote = stoppedPicked.length > 0
+    ? ` · skipped ${stoppedPicked.length} stopped peer${stoppedPicked.length === 1 ? "" : "s"} (${stoppedNames} — press r to revive)`
+    : "";
+  return { nameOf, stoppedNames, goneNote, stoppedNote };
+}
+
+async function deliverPeerMessages(options: {
+  tellPeer: NonNullable<ComsPeersOverlayDeps["tellPeer"]>;
+  pickedCount: number;
+  targets: readonly Row[];
+  stoppedPicked: readonly Row[];
+  missing: readonly string[];
+  text: string;
+  notify: OverlayNotify;
+}): Promise<void> {
+  const { tellPeer, pickedCount, targets, stoppedPicked, missing, text, notify } = options;
+  const first = buildTellRequest(targets[0], text);
+  if (!first) return;
+
+  const total = targets.length + missing.length + stoppedPicked.length;
+  const { goneNote, stoppedNote } = formatPeerSendNotes(stoppedPicked, missing);
+
+  // One request per peer. Only a stated `ok` counts as delivered; a failure keeps its reason.
+  let sent = 0;
+  const failed: string[] = [];
+  const failures: string[] = [];
+  for (const target of targets) {
+    const request = buildTellRequest(target, text);
+    if (!request) continue;
+    const name = sanitizePeerText(target.name, 40);
+    // ONE event and ONE level for every non-delivery, whatever produced it (#1084 finding 3).
+    const fail = (code: string, reason: string): void => {
+      failed.push(name);
+      failures.push(reason);
+      log.error("overlay_tell_failed", { name: request.target, code, peers: targets.length });
+    };
+    try {
+      const result = await tellPeer(request);
+      if (result.ok) sent += 1;
+      else fail(result.code, result.reason);
+    } catch (err) {
+      fail("threw", err instanceof Error ? err.message : String(err));
+    }
+  }
+  log.info("overlay_tell_peer", {
+    selected: pickedCount,
+    unique: targets.length,
+    sent,
+    failed: failed.length,
+    missing: missing.length,
+    chars: first.prompt.length,
+  });
+
+  // ONE line for the whole send: per-peer notifies would bury the failures. The count is stated
+  // ("sent 1 of 3") whenever the selection did not fully arrive, so a partial send (including
+  // mixed selections containing stopped peers) cannot read as full success.
+  const hasPartial = missing.length > 0 || failed.length > 0 || stoppedPicked.length > 0;
+  const sentPart = hasPartial ? `sent ${sent} of ${total}` : `sent ${sent} peer${sent === 1 ? "" : "s"}`;
+  // One failing peer keeps its reason (that is what the user acts on); several get names only.
+  const reason = failed.length === 1 && failures[0] ? ` (${failures[0]})` : "";
+  const failurePart = failed.length > 0 ? ` · failed ${failed.length}: ${failed.join(", ")}${reason}` : "";
+  const summary = !hasPartial
+    ? `📡 ${sentPart}`
+    : `⚠️ ${sentPart}${failurePart}${goneNote}${stoppedNote}`;
+  const level = failed.length > 0 || missing.length > 0
+    ? "error"
+    : stoppedPicked.length > 0
+      ? "warning"
+      : "info";
+  notify(sanitizePeerText(summary, 200), level);
+}
+
 export async function openComsPeersOverlay(
   ctx: ExtensionCommandContext,
   deps: ComsPeersOverlayDeps,
@@ -374,9 +463,8 @@ export async function openComsPeersOverlay(
   };
   const toRows = (): Row[] => toRowsForScope(projectScope);
 
-  // `m` needs the whole terminal for a text dialog, `q` opens the inbound queue overlay, `2` opens
-  // the Activity Log tab, and Enter navigates a level deeper, so the list closes and re-opens.
-  const composeQueue: Array<{ rows: Row[]; missing: readonly string[] }> = [];
+  // `q` opens the inbound queue overlay, `2` opens the Activity Log tab, and Enter navigates a
+  // level deeper; `m` pushes an in-overlay `InOverlayInputView` without closing `/coms`.
   // The ticks belong to the USER, not to one dashboard instance: entering a drilldown re-opens the
   // list with a fresh instance, so the selection survives here instead (a `Set` the overlay seeds
   // and reports back into). Same reason `reselectPeer` exists for the cursor.
@@ -385,6 +473,117 @@ export async function openComsPeersOverlay(
   let queueRequested = false;
   // #1084: Esc from the drilldown returns to the peer list focused on the peer it came from.
   let reselectPeer: string | undefined;
+  const inFlightSends = new Set<Promise<void>>();
+  const trackSend = (promise: Promise<void>): void => {
+    const wrapped = promise.catch((err: unknown) => {
+      log.warn("overlay_tell_unexpected_error", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+    inFlightSends.add(wrapped);
+    void wrapped.finally(() => {
+      inFlightSends.delete(wrapped);
+    });
+  };
+
+  const openComposeInOverlay = (
+    pickedRows: readonly Row[],
+    missingIds: readonly string[],
+    notify: OverlayNotify,
+    viewCtx?: OverlayViewContext,
+  ): "pushed" | "redraw" | false => {
+    const tellPeer = deps.tellPeer;
+    if (!tellPeer) return false;
+    // Dedupe by id, keeping row order: the same peer twice must be sent to once, not twice.
+    const uniqueRows = [...new Map(pickedRows.map((row) => [row.id, row])).values()];
+    const stoppedPicked = uniqueRows.filter((row) => row.stopped);
+    const targets = uniqueRows.filter((row) => !row.stopped);
+    const missing = [...new Set(missingIds)];
+    const total = targets.length + missing.length + stoppedPicked.length;
+    if (total === 0) return false;
+
+    const { nameOf, stoppedNames, goneNote, stoppedNote } = formatPeerSendNotes(stoppedPicked, missing);
+
+    if (targets.length === 0 && stoppedPicked.length > 0 && missing.length === 0) {
+      notify(
+        `Cannot message stopped peer${stoppedPicked.length === 1 ? "" : "s"} (${stoppedNames}) — press r to revive first.`,
+        "warning",
+      );
+      return "redraw";
+    }
+
+    // Everyone left before composing: say nothing was sent, do not open input.
+    if (targets.length === 0) {
+      log.warn("overlay_tell_nothing_sent", {
+        selected: total,
+        missing: missing.length,
+        stopped: stoppedPicked.length,
+      });
+      notify(
+        sanitizePeerText(
+          `⚠️ nothing sent · Esc closes; reopen /coms to reset selection${goneNote}${stoppedNote}`,
+          160,
+        ),
+        "error",
+      );
+      return "redraw";
+    }
+
+    if (!viewCtx) return false;
+
+    const title = targets.length === 1
+      ? `Message ${sanitizePeerText(targets[0].name, 40)} (sent as you)`
+      : `Message ${targets.length} peers (sent as you)`;
+    const contextLines: string[] = [];
+    if (targets.length > 1) {
+      contextLines.push(`Recipients: ${targets.map((t) => sanitizePeerText(t.name, 40)).join(", ")}`);
+    }
+    if (stoppedPicked.length > 0) {
+      contextLines.push(`Skipping stopped: ${stoppedNames}`);
+    }
+    if (missing.length > 0) {
+      contextLines.push(`Departed before sending: ${missing.map(nameOf).join(", ")}`);
+    }
+
+    const pushed = viewCtx.stack.push(({ theme, pop }) =>
+      new InOverlayInputView(theme, {
+        title,
+        message: contextLines.length > 0 ? contextLines : undefined,
+        label: "Message",
+        placeholder: "one line to the peer",
+        footerHints: "Enter send · Esc cancel",
+        onSubmit: (text) => {
+          const first = buildTellRequest(targets[0], text);
+          if (!first) {
+            log.debug("overlay_tell_cancelled", { count: targets.length });
+            pop();
+            return;
+          }
+          // A nonempty send consumes the ticks, even when delivery fails. Cancel/back keeps them.
+          log.debug("overlay_selection_consumed", { count: selectedIds.size, targets: targets.length });
+          selectedIds.clear();
+          viewCtx.clearSelection();
+          pop();
+          trackSend(
+            deliverPeerMessages({
+              tellPeer,
+              pickedCount: pickedRows.length,
+              targets,
+              stoppedPicked,
+              missing,
+              text,
+              notify,
+            }),
+          );
+        },
+        onCancel: () => {
+          log.debug("overlay_tell_cancelled", { count: targets.length });
+          pop();
+        },
+      }),
+    );
+    return pushed ? "pushed" : false;
+  };
 
   let activeTab: OverlayActivityTab = "roster";
   let activityFilter: ActivityFilter = "all";
@@ -405,8 +604,9 @@ export async function openComsPeersOverlay(
     "Esc close",
   ].join(" · ");
 
-  for (;;) {
-    if (activeTab === "activity") {
+  try {
+    for (;;) {
+      if (activeTab === "activity") {
       const initialNotice = pendingNotice;
       pendingNotice = undefined;
       const activityResult = await ctx.ui.custom<OverlayActivityResult>(
@@ -548,7 +748,7 @@ export async function openComsPeersOverlay(
           };
         },
         rowTooltip: (row, theme) => buildComsPeerRowTooltip(row, deps.heartbeatAgeSeconds, theme, deps.listMachines?.()),
-        onKey: (key, row, selected, notify) => {
+        onKey: (key, row, selected, notify, viewCtx) => {
           if (matchesOverlayKey(key, "2")) {
             if (row) reselectPeer = row.id;
             switchToActivity = true;
@@ -557,6 +757,14 @@ export async function openComsPeersOverlay(
           }
           if (matchesOverlayKey(key, "1")) {
             return "redraw";
+          }
+          if (matchesOverlayKey(key, "m") && deps.tellPeer) {
+            const pickedRows = selectedIds.size > 0 ? [...selected] : (row ? [row] : []);
+            const missingIds = selectedIds.size > 0
+              ? [...selectedIds].filter((id) => !selected.some((r) => r.id === id))
+              : [];
+            const outcome = openComposeInOverlay(pickedRows, missingIds, notify, viewCtx);
+            return outcome === "redraw" ? "redraw" : false;
           }
           if (matchesOverlayKey(key, "r") && deps.revivePeer) {
             if (selected.length > 0) {
@@ -615,8 +823,6 @@ export async function openComsPeersOverlay(
           for (const id of ids) selectedIds.add(String(id));
           log.debug("overlay_selection_changed", { count: selectedIds.size });
         },
-        // Compose acts on the selection (the overlay hands over every selected row).
-        onCompose: deps.tellPeer ? (rows, missingIds) => { composeQueue.push({ rows, missing: missingIds }); } : undefined,
         // #1084: Enter walks INTO the peer instead of opening a wall of text.
         onSelect: (row) => { peerQueue.push(row); },
       },
@@ -640,96 +846,11 @@ export async function openComsPeersOverlay(
       continue;
     }
 
-    const picked = composeQueue.pop();
-    if (!picked || !deps.tellPeer) return;
-    // Dedupe by id, keeping row order: the same peer twice must be sent to once, not twice.
-    const uniqueRows = [...new Map(picked.rows.map((row) => [row.id, row])).values()];
-    const stoppedPicked = uniqueRows.filter((row) => row.stopped);
-    const targets = uniqueRows.filter((row) => !row.stopped);
-    const missing = [...new Set(picked.missing)];
-    const total = targets.length + missing.length + stoppedPicked.length;
-    const nameOf = (id: string): string => sanitizePeerText(id.split("\0")[0].slice(id.indexOf(":") + 1), 40) || "unknown peer";
-    const goneNote = missing.length > 0
-      ? ` · ${missing.length} peer${missing.length === 1 ? "" : "s"} left before sending: ${missing.map(nameOf).join(", ")}`
-      : "";
-    const stoppedNames = stoppedPicked.map((r) => sanitizePeerText(r.name, 40)).join(", ");
-    const stoppedNote = stoppedPicked.length > 0
-      ? ` · skipped ${stoppedPicked.length} stopped peer${stoppedPicked.length === 1 ? "" : "s"} (${stoppedNames} — press r to revive)`
-      : "";
-
-    if (targets.length === 0 && stoppedPicked.length > 0 && missing.length === 0) {
-      pendingNotice = {
-        message: `Cannot message stopped peer${stoppedPicked.length === 1 ? "" : "s"} (${stoppedNames}) — press r to revive first.`,
-        level: "warning",
-      };
-      continue;
-    }
-
-    // Everyone left before the dialog opened: say nothing was sent, do not ask for text.
-    if (targets.length === 0) {
-      log.warn("overlay_tell_nothing_sent", { selected: total, missing: missing.length, stopped: stoppedPicked.length });
-      try { ctx.ui.notify(sanitizePeerText(`⚠️ nothing sent · Esc closes; reopen /coms to reset selection${goneNote}${stoppedNote}`, 160), "error"); } catch {}
-      continue;
-    }
-
-    const title = targets.length === 1
-      ? `Message ${sanitizePeerText(targets[0].name, 40)} (sent as you)`
-      : `Message ${targets.length} peers (sent as you)`;
-    const text = await ctx.ui.input(title, "one line to the peer");
-    const first = buildTellRequest(targets[0], text ?? "");
-    if (!first) {
-      log.debug("overlay_tell_cancelled", { count: targets.length });
-      continue;
-    }
-
-    // A nonempty send consumes the ticks, even when delivery fails. Cancel/back keeps them.
-    log.debug("overlay_selection_consumed", { count: selectedIds.size, targets: targets.length });
-    selectedIds.clear();
-
-    // One request per peer. Only a stated `ok` counts as delivered; a failure keeps its reason.
-    let sent = 0;
-    const failed: string[] = [];
-    const failures: string[] = [];
-    const failCodes: string[] = [];
-    for (const target of targets) {
-      const request = buildTellRequest(target, text ?? "");
-      if (!request) continue;
-      const name = sanitizePeerText(target.name, 40);
-      // ONE event and ONE level for every non-delivery, whatever produced it (#1084 finding 3).
-      const fail = (code: string, reason: string): void => {
-        failed.push(name);
-        failures.push(reason);
-        failCodes.push(code);
-        log.error("overlay_tell_failed", { name: request.target, code, peers: targets.length });
-      };
-      try {
-        const result = await deps.tellPeer(request);
-        if (result.ok) sent += 1;
-        else fail(result.code, result.reason);
-      } catch (err) {
-        fail("threw", err instanceof Error ? err.message : String(err));
-      }
-    }
-    log.info("overlay_tell_peer", { selected: picked.rows.length, unique: targets.length, sent, failed: failed.length, missing: missing.length, chars: first.prompt.length });
-
-    // ONE line for the whole send: per-peer notifies would bury the failures. The count is stated
-    // ("sent 1 of 3") whenever the selection did not fully arrive, so a partial send (including
-    // mixed selections containing stopped peers) cannot read as full success.
-    const hasPartial = missing.length > 0 || failed.length > 0 || stoppedPicked.length > 0;
-    const sentPart = hasPartial ? `sent ${sent} of ${total}` : `sent ${sent} peer${sent === 1 ? "" : "s"}`;
-    {
-      // One failing peer keeps its reason (that is what the user acts on); several get names only.
-      const reason = failed.length === 1 && failures[0] ? ` (${failures[0]})` : "";
-      const failurePart = failed.length > 0 ? ` · failed ${failed.length}: ${failed.join(", ")}${reason}` : "";
-      const summary = !hasPartial
-        ? `📡 ${sentPart}`
-        : `⚠️ ${sentPart}${failurePart}${goneNote}${stoppedNote}`;
-      const level = failed.length > 0 || missing.length > 0
-        ? "error"
-        : stoppedPicked.length > 0
-          ? "warning"
-          : "info";
-      try { ctx.ui.notify(sanitizePeerText(summary, 200), level); } catch {}
+    return;
+  }
+  } finally {
+    if (inFlightSends.size > 0) {
+      await Promise.allSettled([...inFlightSends]);
     }
   }
 }
@@ -896,6 +1017,7 @@ async function openSectionOverlay(
   log.debug("drilldown_section_open", { peer: row.name, section: section.section ?? "status", items: section.items.length });
   await openOverlay<string, DrilldownItem>(ctx, {
     emptyMessage: `${section.label}: nothing to show.`,
+    pushDetailInPlace: true,
     listSpec: {
       title,
       countLabel: (items) => `${items.length} item${items.length === 1 ? "" : "s"}`,
