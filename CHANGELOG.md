@@ -1,5 +1,35 @@
 # Changelog
 
+## [8.11.0] - 2026-12-22
+
+- **`pi-ws-server` Control-Plane Hub & Full Consumer Migration** — Introduce `pi-ws-server` with
+  bearer token auth and pluggable RPC handlers as the sole source of truth for live runtime state
+  (#1904), migrating PiDash/async/crons (#1905), PiDiff (#1906), cross-session tasks (#1907),
+  Discord & Status Page (#1908), COMS & Podman peers (#1909), peer/session reload (#1910), spawn
+  slots/waitlists/supervision (#1940), and task stall-checks (#1938), while removing legacy
+  wsHub/UDS shims (#1939) and invoking `myk-pi-tools` via `uvx` everywhere (#1963).
+- **Rex-Native Remote Machine Pool & Podman Peers** — Add remote machine pools and Podman-only
+  remote peer spawning (#1914, #1965, #1966) over Rex (#1937, #1987) with combined local+remote
+  capacity and placement preference (#1973, #1992), machine editing (#1982), auto-import of
+  remote-only Rex hosts with duplicate-on-add guard (#2010), in-place host renames (#2009),
+  hub-host sleep/reboot survival (#1990), content-hashed image auto-sync (#1932), Rex
+  `api_revision` compatibility & sync (#1961, #2016), automatic scoped `rex forward share`
+  fallback and hub-restart tunnel recovery for firewalled/NAT hosts (#2018), exit-75 `--continue`
+  remote peer reloads with async-subagent deferral (#2014), and full teardown directory cleanup
+  (#2005).
+- **Unified Dream Synthesizer, Contextual Recall & Security** — Unify `pr-retro` and
+  `review-learning` collectors into the Dream synthesizer (#1972, #1980), add hard-capped
+  turn-time `AGENTS.md`/`CLAUDE.md` bullet recall (#1978), add `protected_branches_exclude`
+  (#1950), enforce unified authorized settings mutations (#1947), persist bridged subagent
+  `Always allow` approvals (#1999), harden AFK/subagent isolation (#1957), prevent `>32KB` memory
+  prompt blackouts (#1967), and enforce the 4-layer mechanical test-isolation harness (#1925,
+  #2003).
+- **Fedora 45 Standalone Installer & Reliability Fixes** — Fix Fedora 45 `which` shim for
+  `agent-browser Chromium`, lazy `questionary`, official `pi.dev/install.sh` &
+  `astral.sh/uv/install.sh` auto-install, optional `podman`, and non-interactive `--all` (#2012),
+  plus COMS client rebinding (#2002), sender attribution/async deferral (#1996), PiDash InfoBar &
+  sidebar polish (#1989, #1993), and Status Page fixes (#1911, #1912, #1954, #1998).
+
 ## [8.10.1] - 2026-12-18
 
 - **Safe Foreign-Exec Wrappers & Stage-B Decision Model Authority** — Resolve safe dynamic
