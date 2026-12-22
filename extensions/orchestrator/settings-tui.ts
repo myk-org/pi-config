@@ -30,6 +30,7 @@ import {
   SettingsList,
   matchesKey,
   Key,
+  stripTerminalSequences,
   truncateToWidth,
   visibleWidth,
 } from "@earendil-works/pi-tui";
@@ -1437,25 +1438,9 @@ export class SettingsOverlay implements Component {
       );
 
       const bodyStartY = lines.length;
-      let bodyLines: readonly string[];
-      if (state.hasActiveSubmenu) {
-        const rawSubmenuLines = this.settingsList.render(innerWidth);
-        if (rawSubmenuLines.length <= bodyHeight) {
-          bodyLines = rawSubmenuLines;
-        } else {
-          // Drop blank spacer lines first so wrapped submenu footer hints stay visible on short terminals.
-          const compacted = rawSubmenuLines.filter((line) => line.trim().length > 0);
-          if (compacted.length <= bodyHeight) {
-            bodyLines = compacted;
-          } else {
-            const tailKeep = Math.min(3, Math.floor(bodyHeight / 2));
-            const headKeep = Math.max(0, bodyHeight - tailKeep);
-            bodyLines = [...compacted.slice(0, headKeep), ...compacted.slice(compacted.length - tailKeep)];
-          }
-        }
-      } else {
-        bodyLines = this.renderRightPaneLines(innerWidth, bodyHeight, isSearchMode, 1, bodyStartY);
-      }
+      const bodyLines = state.hasActiveSubmenu
+        ? fitSubmenuLines(this.settingsList.render(innerWidth), bodyHeight)
+        : this.renderRightPaneLines(innerWidth, bodyHeight, isSearchMode, 1, bodyStartY);
 
       for (let i = 0; i < bodyHeight; i++) {
         lines.push(divider + padAnsi(bodyLines[i] ?? "", innerWidth) + divider);
@@ -1532,6 +1517,72 @@ export class SettingsOverlay implements Component {
     this.cachedWidth = undefined;
     this.cachedLines = undefined;
   }
+}
+
+/**
+ * Fit submenu output into `bodyHeight` while preserving:
+ * 1. The submenu title line at the top,
+ * 2. A scroll window centered around the active selection (`❯` / `→`) so middle rows never vanish,
+ * 3. The trailing wrapped footer hints after the last blank separator line.
+ */
+export function fitSubmenuLines(
+  rawSubmenuLines: readonly string[],
+  bodyHeight: number,
+): readonly string[] {
+  if (bodyHeight <= 0) return [];
+  if (rawSubmenuLines.length <= bodyHeight) return rawSubmenuLines;
+
+  // First try dropping blank spacer lines — preserves every content + wrapped footer line on compact forms.
+  const compacted = rawSubmenuLines.filter((line) => line.trim().length > 0);
+  if (compacted.length <= bodyHeight) return compacted;
+
+  // Identify trailing footer block (lines after the last blank line, else last 1–2 lines).
+  let lastBlankIdx = -1;
+  for (let i = rawSubmenuLines.length - 1; i >= 0; i--) {
+    if (rawSubmenuLines[i].trim().length === 0) {
+      lastBlankIdx = i;
+      break;
+    }
+  }
+  const maxFooter = Math.min(3, Math.max(1, Math.floor(bodyHeight / 2)));
+  let footerLines: string[];
+  let bodyContent: string[];
+  if (lastBlankIdx >= 0 && lastBlankIdx < rawSubmenuLines.length - 1) {
+    const rawFooter = rawSubmenuLines
+      .slice(lastBlankIdx + 1)
+      .filter((line) => line.trim().length > 0);
+    footerLines = rawFooter.slice(Math.max(0, rawFooter.length - maxFooter));
+    bodyContent = rawSubmenuLines
+      .slice(0, lastBlankIdx)
+      .filter((line) => line.trim().length > 0);
+  } else {
+    const fallbackFooterCount = Math.min(2, maxFooter);
+    footerLines = compacted.slice(compacted.length - fallbackFooterCount);
+    bodyContent = compacted.slice(0, compacted.length - fallbackFooterCount);
+  }
+
+  const head = bodyHeight > footerLines.length + 1 && bodyContent.length > 0
+    ? [bodyContent[0]]
+    : [];
+  const scrollable = bodyContent.slice(head.length);
+  const middleBudget = Math.max(0, bodyHeight - head.length - footerLines.length);
+
+  if (middleBudget === 0 || scrollable.length === 0) {
+    return [...head, ...footerLines].slice(0, bodyHeight);
+  }
+
+  const selectedIdx = scrollable.findIndex((line) => {
+    const plain = stripTerminalSequences(line);
+    return /^\s*[❯→]/.test(plain);
+  });
+  let start = 0;
+  if (scrollable.length > middleBudget && selectedIdx >= 0) {
+    start = Math.min(
+      Math.max(0, selectedIdx - Math.floor(middleBudget / 2)),
+      scrollable.length - middleBudget,
+    );
+  }
+  return [...head, ...scrollable.slice(start, start + middleBudget), ...footerLines];
 }
 
 // ── Background Rex auto-import when opening Settings ────────────

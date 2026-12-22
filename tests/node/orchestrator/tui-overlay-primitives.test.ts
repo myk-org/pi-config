@@ -16,7 +16,7 @@ import {
 } from "../../../extensions/orchestrator/overlay-dashboard.ts";
 import { OverlayActivityView } from "../../../extensions/orchestrator/overlay-activity-log.ts";
 import { QaListOverlay } from "../../../extensions/orchestrator/qa-overlay.ts";
-import { SettingsOverlay } from "../../../extensions/orchestrator/settings-tui.ts";
+import { fitSubmenuLines, SettingsOverlay } from "../../../extensions/orchestrator/settings-tui.ts";
 import {
   AgentOverridesSubmenu,
   InputSubmenu,
@@ -354,6 +354,20 @@ describe("overlay footer multiline wiring", () => {
     const lines = overlay.render(22);
     const joined = lines.join("\n");
     assert.ok(joined.includes("Esc: cancel") || joined.includes("Esc cancel"), `submenu footer clipped:\n${joined}`);
+  });
+
+  it("fitSubmenuLines keeps the selected middle row and wrapped footer visible in long submenus", () => {
+    const agents = Array.from({ length: 30 }, (_, i) => `agent-${String(i).padStart(2, "0")}`);
+    const submenu = new AgentOverridesSubmenu("Agent Overrides", {}, agents, fakeTheme(), () => {}, [], []);
+    // Navigate down 18 rows into the middle of the list
+    for (let i = 0; i < 18; i++) submenu.handleInput("\x1b[B");
+    const raw = submenu.render(42);
+    const fitted = fitSubmenuLines(raw, 10);
+    assert.equal(fitted.length, 10);
+    const joined = fitted.join("\n");
+    assert.ok(joined.includes("Agent Overrides"), "submenu header stays visible");
+    assert.ok(joined.includes("❯ agent-18"), `selected middle agent hidden:\n${joined}`);
+    assert.ok(joined.includes("Esc close"), `wrapped footer hidden:\n${joined}`);
   });
 });
 
