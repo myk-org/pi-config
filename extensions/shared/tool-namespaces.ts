@@ -5,7 +5,7 @@ import type { ToolAnnotations, ToolNamespace } from "@earendil-works/pi-coding-a
  *
  * Grouping related tools under compact namespaces lets Pi's `codemode` tool render
  * them under shared headings within its inline token budget and expose longer guidance
- * on demand via `describeNamespace(name)`.
+ * on demand via `api(name)`.
  */
 export const TOOL_NAMESPACES = {
   memory: {
@@ -13,7 +13,7 @@ export const TOOL_NAMESPACES = {
     description:
       "Project memory search, reflection, topics, storage, reinforcement, editing, removal, consolidation, and dreaming.",
     instructions:
-      'Call via codemode (`await tools.memory_search(...)`). Use `memory_search` / `memory_reflect` before answering questions about past decisions; `memory_add` for standing one-line rules; `memory_edit` / `memory_remove` to fix stale entries. Rare admin tools (`memory_consolidate`, `memory_dream`) are deferred — discover via `searchTools` or `describeNamespace("memory")`.',
+      'Call via codemode (`await tools.memory_search(...)`). Use `memory_search` / `memory_reflect` before answering questions about past decisions; `memory_add` for standing one-line rules; `memory_edit` / `memory_remove` to fix stale entries. Rare admin tools (`memory_consolidate`, `memory_dream`) are deferred — discover via `api("memory")` or `api({ query: "..." })`.',
   },
   coms: {
     name: "coms",
@@ -39,7 +39,7 @@ export const TOOL_NAMESPACES = {
     description:
       "Session diagnostics, async subagent status, git worktrees, daemons, scheduled crons, model discovery, settings inspection, past session search, skill adoption, and review status.",
     instructions:
-      'Call via codemode (`await tools.session_status({})`, `await tools.async_status({})`, `await tools.list_models({})`, `await tools.settings_get({})`). Rare admin tools (`skill_adopt`, `review_status`) are deferred — discover via `searchTools` or `describeNamespace("runtime")`.',
+      'Call via codemode (`await tools.session_status({})`, `await tools.async_status({})`, `await tools.list_models({})`, `await tools.settings_get({})`). Rare admin tools (`skill_adopt`, `review_status`) are deferred — discover via `api("runtime")` or `api({ query: "..." })`.',
   },
 } as const satisfies Record<string, ToolNamespace>;
 

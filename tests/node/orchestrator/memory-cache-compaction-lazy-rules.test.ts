@@ -1369,6 +1369,7 @@ describe("#1685: Multi-handler before_agent_start composition & prompt-cache sta
         extHandlers.set(event, list);
       },
       registerTool() {},
+      registerPendingNamespace() {},
       registerCommand() {},
       registerMessageRenderer() {},
       sendMessage() {},

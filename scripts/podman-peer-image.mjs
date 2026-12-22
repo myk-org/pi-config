@@ -139,7 +139,7 @@ const execFileAsync = promisify(execFile);
 export const DEFAULT_BASE_IMAGE = "registry.fedoraproject.org/fedora:45";
 export const IMAGE_REPO = "localhost/pi-peer";
 /** Kept in sync with `extensions/shared/pi-version.ts`. */
-export const MIN_PI_VERSION = "1.8.0";
+export const MIN_PI_VERSION = "1.11.0";
 export const MAX_SANDBOX_BACKUPS = 3;
 export const PROJECT_PI_RESOURCE_DIRS = ["skills", "agents", "prompts", "rules"];
 

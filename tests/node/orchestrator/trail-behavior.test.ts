@@ -27,6 +27,7 @@ function mockPi() {
       events: { emit(event: string, data: any) { emitted.push({ event, data }); } },
       on(event: string, handler: Handler) { handlers.set(event, [...(handlers.get(event) ?? []), handler]); },
       registerTool(tool: Tool) { tools.set(tool.name, tool); },
+      registerPendingNamespace() {},
     },
     handlers, tools, emitted,
   };

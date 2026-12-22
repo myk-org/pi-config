@@ -52,6 +52,7 @@ function createMockPi(opts: {
     registerTool: (tool: any) => {
       registered.set(tool.name, tool);
     },
+    registerPendingNamespace: () => {},
     registerCommand: () => {},
     registerShortcut: () => {},
     registerFlag: () => {},
@@ -351,7 +352,7 @@ describe("Pi 1.6 tool exposure, namespaces, and annotations (#1451)", () => {
 
 describe("session_start codemode auto-activation (#1451)", () => {
   const sampleFallbackTools = [
-    { name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => "all" },
+    { name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => [] },
     { name: "TaskCreate", exposure: "codemode", namespace: TOOL_NAMESPACES.tasks },
     { name: "memory_search", exposure: "codemode", namespace: TOOL_NAMESPACES.memory },
     { name: "memory_dream", exposure: "deferred", namespace: TOOL_NAMESPACES.memory },
@@ -364,7 +365,7 @@ describe("session_start codemode auto-activation (#1451)", () => {
 
   it("activates codemode on session_start when registered and inactive", async () => {
     const { pi, getActive, getSetActiveCalls, emit } = createMockPi({
-      initialTools: [{ name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => "all" }],
+      initialTools: [{ name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => [] }],
       initialActive: ["read", "bash"],
     });
 
@@ -377,7 +378,7 @@ describe("session_start codemode auto-activation (#1451)", () => {
 
   it("does not call setActiveTools redundantly when codemode is already active", () => {
     const { pi, getSetActiveCalls } = createMockPi({
-      initialTools: [{ name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => "all" }],
+      initialTools: [{ name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => [] }],
       initialActive: ["read", "bash", CODEMODE_TOOL_NAME],
     });
 
@@ -401,7 +402,7 @@ describe("session_start codemode auto-activation (#1451)", () => {
 
   it("skips codemode activation when defaultTools contains -codemode", () => {
     const { pi, getActive, getSetActiveCalls } = createMockPi({
-      initialTools: [{ name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => "all" }],
+      initialTools: [{ name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => [] }],
       initialActive: ["read", "bash"],
       settings: { defaultTools: ["-codemode"] },
     });
@@ -499,7 +500,7 @@ describe("session_start codemode auto-activation (#1451)", () => {
   it("keeps gated COMS tools out of activeTools when codemode is active", () => {
     const { pi, getActive } = createMockPi({
       initialTools: [
-        { name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => "all" },
+        { name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => [] },
         { name: "coms_send", exposure: "codemode" },
       ],
       initialActive: ["read", "bash", CODEMODE_TOOL_NAME],
@@ -512,7 +513,7 @@ describe("session_start codemode auto-activation (#1451)", () => {
   it("activates gated COMS tools directly when codemode is registered but inactive", () => {
     const { pi, getActive } = createMockPi({
       initialTools: [
-        { name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => "all" },
+        { name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => [] },
         { name: "coms_send", exposure: "codemode" },
       ],
       initialActive: ["read", "bash"],
@@ -535,7 +536,7 @@ describe("session_start codemode auto-activation (#1451)", () => {
   it("demotes transiently activated gated COMS tools once ensureCodemodeActive activates codemode", () => {
     const { pi, getActive } = createMockPi({
       initialTools: [
-        { name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => "all" },
+        { name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => [] },
         { name: "coms_send", exposure: "codemode", namespace: TOOL_NAMESPACES.coms },
       ],
       initialActive: ["read", "bash"],
@@ -550,7 +551,7 @@ describe("session_start codemode auto-activation (#1451)", () => {
   it("preserves gated COMS tools explicitly selected via --tools allowlist when codemode activates", () => {
     const { pi, getActive } = createMockPi({
       initialTools: [
-        { name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => "all" },
+        { name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => [] },
         { name: "coms_send", exposure: "codemode", namespace: TOOL_NAMESPACES.coms },
       ],
       initialActive: ["read", "coms_send"],
@@ -563,7 +564,7 @@ describe("session_start codemode auto-activation (#1451)", () => {
   it("preserves gated COMS tools explicitly selected via defaultTools settings when codemode activates", () => {
     const { pi, getActive } = createMockPi({
       initialTools: [
-        { name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => "all" },
+        { name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => [] },
         { name: "coms_send", exposure: "codemode", namespace: TOOL_NAMESPACES.coms },
       ],
       initialActive: ["read", "bash", "coms_send"],
@@ -576,7 +577,7 @@ describe("session_start codemode auto-activation (#1451)", () => {
 
   it("activates codemode cleanly when --tools explicitly includes codemode with zero MCP servers", () => {
     const { pi, getActive } = createMockPi({
-      initialTools: [{ name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => "all" }],
+      initialTools: [{ name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => [] }],
       initialActive: ["read", "write", "edit", "bash"],
     });
 
@@ -587,7 +588,7 @@ describe("session_start codemode auto-activation (#1451)", () => {
 
   it("lets explicit CLI --tools allowlist containing codemode override defaultTools: ['-codemode']", () => {
     const allowlist = createMockPi({
-      initialTools: [{ name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => "all" }],
+      initialTools: [{ name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => [] }],
       initialActive: ["read", "bash"],
       settings: { defaultTools: ["-codemode"] },
     });
@@ -600,7 +601,7 @@ describe("session_start codemode auto-activation (#1451)", () => {
 
   it("lets explicit CLI --tools +codemode modifier override defaultTools: ['-codemode']", () => {
     const modifier = createMockPi({
-      initialTools: [{ name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => "all" }],
+      initialTools: [{ name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => [] }],
       initialActive: ["read", "bash"],
       settings: { defaultTools: ["-codemode"] },
     });
@@ -609,5 +610,31 @@ describe("session_start codemode auto-activation (#1451)", () => {
       { activated: true, reason: "activated" },
     );
     assert.deepEqual(modifier.getActive(), ["read", "bash", CODEMODE_TOOL_NAME]);
+  });
+
+  it("activates codemode when reachesTools is omitted and skips when exposure is hidden (#2021)", () => {
+    const omitted = createMockPi({
+      initialTools: [{ name: CODEMODE_TOOL_NAME, exposure: "model-only" }],
+      initialActive: ["read", "bash"],
+    });
+    assert.deepEqual(ensureCodemodeActive(omitted.pi, ["node", "pi"]), {
+      activated: true,
+      reason: "activated",
+    });
+    assert.deepEqual(omitted.getActive(), ["read", "bash", CODEMODE_TOOL_NAME]);
+
+    const hidden = createMockPi({
+      initialTools: [
+        { name: CODEMODE_TOOL_NAME, exposure: "hidden", reachesTools: () => [] },
+        { name: "trail_find_code", exposure: "codemode", namespace: TOOL_NAMESPACES.trail },
+      ],
+      initialActive: ["read", "bash"],
+    });
+    assert.deepEqual(ensureCodemodeActive(hidden.pi, ["node", "pi"]), {
+      activated: false,
+      reason: "not_registered",
+      fallbackCount: 1,
+    });
+    assert.deepEqual(hidden.getActive(), ["read", "bash", "trail_find_code"]);
   });
 });

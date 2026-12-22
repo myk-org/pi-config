@@ -267,7 +267,7 @@ The orchestrator auto-activates Pi's built-in `codemode` tool on `session_start`
 |---|---|---|
 | `model-only` | `ask_user`, `subagent` | Declared top-level to the LLM; never callable from inside QuickJS `codemode` scripts |
 | `codemode` | `memory` (7), `coms` (20), `tasks` (7), `trail` (7), `runtime` (7) | Called via `codemode` (`await tools.<name>(args)`, batchable with `Promise.allSettled`), grouped under named namespaces |
-| `deferred` | `skill_adopt`, `memory_dream`, `memory_consolidate`, `review_status` | 0 top-level and 0 inline tokens; callable via `codemode` and discoverable via `searchTools()` / `describeNamespace()` |
+| `deferred` | `skill_adopt`, `memory_dream`, `memory_consolidate`, `review_status` | 0 top-level and 0 inline tokens; callable via `codemode` and discoverable via `api(...)` |
 
 ### coms_* (20 tools, `coms` namespace)
 

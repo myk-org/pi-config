@@ -235,6 +235,11 @@ function activateFallbackExtensionTools(
  * is absent or excluded and neither `codemode` nor `tool_search` is active, so unrelated
  * tools disabled at runtime are never re-enabled (#1749).
  */
+/** Detect Pi 1.10+ built-in `codemode` tool without relying on `reachesTools` returning `"all"`. */
+function isRegisteredCodemodeTool(tool: { name?: unknown; exposure?: unknown } | null | undefined): boolean {
+  return tool?.name === CODEMODE_TOOL_NAME && tool?.exposure !== "hidden";
+}
+
 export function activateLateFallbackTools(
   pi: ExtensionAPI,
   toolNames: readonly string[],
@@ -259,12 +264,7 @@ export function activateLateFallbackTools(
     }
 
     const codemodeExcluded = isCodemodeExcluded(pi, parsedArgv);
-    const codemodeTool = safeAllTools.find(
-      (tool: any) =>
-        tool?.name === CODEMODE_TOOL_NAME &&
-        tool?.exposure !== "hidden" &&
-        (tool?.reachesTools === undefined || typeof tool?.reachesTools === "function"),
-    );
+    const codemodeTool = safeAllTools.find(isRegisteredCodemodeTool);
 
     if (!codemodeExcluded && codemodeTool) {
       return 0;
@@ -307,12 +307,7 @@ export function ensureCodemodeActive(
       return { activated: false, reason: "excluded", ...(fallbackCount > 0 ? { fallbackCount } : {}) };
     }
 
-    const codemodeTool = safeAllTools.find(
-      (tool: any) =>
-        tool?.name === CODEMODE_TOOL_NAME &&
-        tool?.exposure !== "hidden" &&
-        (tool?.reachesTools === undefined || typeof tool?.reachesTools === "function"),
-    );
+    const codemodeTool = safeAllTools.find(isRegisteredCodemodeTool);
 
     if (!codemodeTool) {
       log.debug("codemode_auto_activate_skipped", { reason: "not_registered" });

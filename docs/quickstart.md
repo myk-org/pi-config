@@ -6,11 +6,11 @@ Get pi-config installed, configure your project, start the local daemons, and ru
 
 - Node.js (>= 22; the Pi standalone installer can install Node.js 22.19+ when needed)
 - Git installed and configured
-- `pi` >= 1.8.0 (install with `curl -fsSL https://pi.dev/install.sh | sh`)
+- `pi` >= 1.11.0 (install with `curl -fsSL https://pi.dev/install.sh | sh`)
 - `uv` (Python package manager; auto-installed by `scripts/install.py` on Linux and macOS)
 
 > [!NOTE]
-> pi-config requires pi **1.8.0 or newer**, because the orchestrator and sidecar rely on Pi 1.8.0 APIs natively without pre-floor compatibility shims. On an older version, pi-config surfaces an upgrade error on session start.
+> pi-config requires pi **1.11.0 or newer**, because the orchestrator and sidecar rely on Pi 1.11.0 APIs natively without pre-floor compatibility shims. On an older version, pi-config surfaces an upgrade error on session start.
 >
 > The official standalone installer (`https://pi.dev/install.sh`) pins dependencies, enables `pi update`, and can install Node.js 22.19+ when needed, avoiding root-owned global npm prefix permission errors.
 
@@ -155,7 +155,7 @@ export PI_SELF_UPDATE_COMMAND="mise use -g npm:{packageName}@{version}"
 ## Troubleshooting
 
 - **"Cannot continue without pi":** Run `curl -fsSL https://pi.dev/install.sh | sh`, confirm `pi` is on your `PATH`, then re-run the installer.
-- **"pi-config requires Pi >= 1.8.0, but Pi X is installed":** Run `pi update` (or `curl -fsSL https://pi.dev/install.sh | sh`), then restart Pi.
+- **"pi-config requires Pi >= 1.11.0, but Pi X is installed":** Run `pi update` (or `curl -fsSL https://pi.dev/install.sh | sh`), then restart Pi.
 - **Daemon fails to start:** Confirm `pidash_enable` / `pidiff_enable` are not set to `false`. Run `/pidash status` or `/pidiff status`. For pidash failures, check `~/.pi/pidash-server.log`.
 - **pidash says TUI-only:** Start daemons from an interactive `pi` session, not a headless/CLI-only mode.
 - **Pre-commit / formatting failures:** Run `prek run --all-files` to apply fixes, then retry the commit.
