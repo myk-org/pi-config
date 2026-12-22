@@ -13,14 +13,33 @@ import {
   isKeyRelease,
   Key,
   matchesKey,
-  parseKey,
   truncateToWidth,
   visibleWidth,
   wrapTextWithAnsi,
-  type KeyId,
 } from "@earendil-works/pi-tui";
 import { hasInteractiveTui } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
+import {
+  borderSegment,
+  InOverlayChoiceView,
+  InOverlayConfirmView,
+  InOverlayFormView,
+  InOverlayInputView,
+  matchesOverlayKey,
+  normalizeOverlayKey,
+  padAnsi,
+  wrapFooterHints,
+  type FormFieldDef,
+  type FormFieldType,
+  type FormFieldValue,
+  type FormSelectOption,
+  type InOverlayChoiceOptions,
+  type InOverlayConfirmOptions,
+  type InOverlayFormOptions,
+  type InOverlayInputOptions,
+  type OverlayChoiceOption,
+  type WrapFooterHintsOptions,
+} from "../shared/tui-overlay-primitives.js";
 import {
   dismissTooltip,
   showTooltip,
@@ -39,6 +58,28 @@ import {
 } from "./overlay-dashboard-utils.js";
 
 const log = createLogger("overlay-dashboard");
+
+export {
+  borderSegment,
+  InOverlayChoiceView,
+  InOverlayConfirmView,
+  InOverlayFormView,
+  InOverlayInputView,
+  matchesOverlayKey,
+  normalizeOverlayKey,
+  padAnsi,
+  wrapFooterHints,
+  type FormFieldDef,
+  type FormFieldType,
+  type FormFieldValue,
+  type FormSelectOption,
+  type InOverlayChoiceOptions,
+  type InOverlayConfirmOptions,
+  type InOverlayFormOptions,
+  type InOverlayInputOptions,
+  type OverlayChoiceOption,
+  type WrapFooterHintsOptions,
+};
 
 export {
   bulkRemove,
@@ -67,33 +108,43 @@ export interface OverlayNotice {
 
 export type OverlayNotify = (message: string, level?: OverlayNoticeLevel) => void;
 
-/**
- * Normalize a raw terminal input sequence into a single-key string when possible.
- * Handles plain characters, Kitty CSI-u (including NumLock/CapsLock lock bits and
- * non-Latin base layout keys), and xterm modifyOtherKeys. Shift+letter normalizes
- * to uppercase ("X"); unrecognized sequences pass through unchanged.
- */
-export function normalizeOverlayKey(data: string): string {
-  if (!data || isKeyRelease(data)) return "";
-  const parsed = parseKey(data);
-  if (!parsed) return data;
-  const shiftedLetter = /^shift\+([a-z])$/.exec(parsed);
-  if (shiftedLetter) return shiftedLetter[1].toUpperCase();
-  return parsed;
+export interface OverlayStackComponent extends Component {
+  handleMouse?(event: TuiMouseEvent): TuiMouseEventResult | undefined;
+  dispose?(): void;
+  /** Optional terminal-row provider hook wired automatically when pushed onto a dashboard stack. */
+  setRowsProvider?(getRows: () => number): void;
 }
 
-/**
- * Match a raw terminal input sequence against a single-key overlay binding.
- * Lowercase "x" matches unshifted x; uppercase "X" matches Shift+x.
- * Supports legacy input, Kitty CSI-u (including NumLock/CapsLock and non-Latin
- * base layout keys), and modifyOtherKeys. Ignores key release events.
- */
-export function matchesOverlayKey(data: string, key: string): boolean {
-  if (!data || !key || isKeyRelease(data)) return false;
-  if (key.length === 1 && key >= "A" && key <= "Z") {
-    return matchesKey(data, `shift+${key.toLowerCase()}` as KeyId);
-  }
-  return matchesKey(data, key as KeyId);
+export interface OverlayViewStack {
+  /** Push a child view onto the active overlay stack (renders on top, receives all input/mouse). Returns false if view/factory yielded nullish. */
+  push(
+    view:
+      | OverlayStackComponent
+      | null
+      | undefined
+      | ((ctx: OverlayViewContext) => OverlayStackComponent | null | undefined),
+    options?: { onPop?: () => void },
+  ): boolean;
+  /** Pop the top child view (calling its dispose() and onPop()), refreshing the underlying view. */
+  pop(): boolean;
+  /** Pop all pushed child views back to the root list dashboard. */
+  popToRoot(): void;
+  /** Number of currently pushed child views (0 when the root list is active). */
+  readonly depth: number;
+  /** Invalidate and request an immediate re-render of the active overlay. */
+  refresh(): void;
+}
+
+export interface OverlayViewContext {
+  tui: TUI;
+  theme: Theme;
+  keybindings: KeybindingsManager;
+  notify: OverlayNotify;
+  stack: OverlayViewStack;
+  /** Clear multi-selection rows (useful after confirming a destructive bulk action). */
+  clearSelection: () => void;
+  /** Idempotent callback that pops this specific view from the stack. */
+  pop: () => void;
 }
 
 export const OVERLAY_OPTS = {
@@ -135,7 +186,7 @@ export interface OverlayListSpec<
   /** Optional hover/click tooltip builder for each rendered row. */
   rowTooltip?: (item: TItem, theme: Theme) => TooltipContent | null | undefined;
   /** Optional destructive/action key (x). */
-  onX?: (item: TItem, notify: OverlayNotify) => void;
+  onX?: (item: TItem, notify: OverlayNotify, viewCtx?: OverlayViewContext) => void;
   /** Opt-in multi-select: Space toggles the focused row; `x` then acts on the whole selection. */
   selectable?: boolean;
   /** The dashboard owns no selection a caller can keep: a re-opened list would start empty and
@@ -144,9 +195,9 @@ export interface OverlayListSpec<
    *  `initialSelectionIds`; nothing here knows what the rows mean. */
   onSelectionChange?: (ids: TId[]) => void;
   /** Called instead of onX while the multi-select set is non-empty. */
-  onXSelected?: (items: TItem[], notify: OverlayNotify) => void;
+  onXSelected?: (items: TItem[], notify: OverlayNotify, viewCtx?: OverlayViewContext) => void;
   /** Optional bulk-action key (a) — destructive, so callers should confirm first. */
-  onKillAll?: (notify: OverlayNotify) => void;
+  onKillAll?: (notify: OverlayNotify, viewCtx?: OverlayViewContext) => void;
   /** Optional compose key (m): the caller needs the whole terminal for a text dialog, so the
    *  list closes and can be re-opened once the composed text is handled. Compose acts on the
    *  SELECTION, like `x`: every multi-selected row, or just the focused one when nothing is
@@ -161,17 +212,19 @@ export interface OverlayListSpec<
    *  refreshes and clears the multi-selection, false means the key was not handled and the
    *  built-in keys below still see it. `selected` is the Space-picked set (empty when nothing
    *  is selected), so an action that only makes sense on one row can refuse instead of silently
-   *  acting on the focused one. */
+   *  acting on the focused one. Callers may also push a child view via `viewCtx?.stack.push(...)`
+   *  to stay inside the active overlay with zero exit/reopen flicker. */
   onKey?: (
     key: string,
     item: TItem | undefined,
     selected: readonly TItem[],
     notify: OverlayNotify,
-  ) => "close" | "redraw" | "redraw-clear" | false;
+    viewCtx?: OverlayViewContext,
+  ) => "close" | "redraw" | "redraw-clear" | false | void;
   /** Enter hands the item back to the caller instead of opening a detail pane: a caller that
    *  navigates a level deeper opens its own overlay and re-opens this list when that one closes,
    *  which is what makes Esc walk back one level at a time. */
-  onSelect?: (item: TItem) => void;
+  onSelect?: (item: TItem, viewCtx?: OverlayViewContext) => void;
 }
 
 export interface OverlayDetailSpec {
@@ -194,23 +247,6 @@ export interface OverlayDetailSpec {
   onDispose?: () => void;
 }
 
-export function padAnsi(text: string, width: number): string {
-  const truncated = truncateToWidth(text, width);
-  return truncated + " ".repeat(Math.max(0, width - visibleWidth(truncated)));
-}
-
-export function borderSegment(theme: Theme, width: number, title: string): string {
-  const label = title
-    ? ` ${truncateToWidth(title, Math.max(0, width - 3))} `
-    : "";
-  const labelWidth = visibleWidth(label);
-  return (
-    theme.fg("border", "─") +
-    (label ? theme.fg("text", label) : "") +
-    theme.fg("border", "─".repeat(Math.max(0, width - 1 - labelWidth)))
-  );
-}
-
 /** Join left + right columns with gap, truncated to width. */
 export function splitRow(left: string, right: string, width: number): string {
   const rightWidth = visibleWidth(right);
@@ -218,6 +254,11 @@ export function splitRow(left: string, right: string, width: number): string {
   const leftTruncated = truncateToWidth(left, leftMax);
   const gap = Math.max(2, width - visibleWidth(leftTruncated) - rightWidth);
   return truncateToWidth(leftTruncated + " ".repeat(gap) + right, width);
+}
+
+interface OverlayViewStackEntry {
+  component: OverlayStackComponent;
+  onPop?: () => void;
 }
 
 export class OverlayListDashboard<
@@ -235,6 +276,11 @@ export class OverlayListDashboard<
   private noticeTimer: ReturnType<typeof setTimeout> | undefined;
   /** Maps overlay-local row `y` -> rendered item for mouse hover/click tooltips. */
   private renderedRowItems = new Map<number, TItem>();
+  /** In-overlay child views stacked on top of the root list (zero exit/reopen). */
+  private readonly viewStackEntries: OverlayViewStackEntry[] = [];
+
+  /** Controller for pushing/popping child views within this active overlay session. */
+  readonly viewStack: OverlayViewStack;
 
   constructor(
     private tui: TUI,
@@ -249,9 +295,140 @@ export class OverlayListDashboard<
     private readonly keepOpenWhenEmpty = false,
     private readonly onNotify?: OverlayNotify,
     private readonly noticeTimeoutMs: number = DEFAULT_NOTICE_MS,
+    private readonly onEnterPush?: (
+      item: TItem,
+      viewCtx: OverlayViewContext,
+    ) => OverlayStackComponent | null | undefined,
   ) {
     this.multi = new Set(initialMulti);
-    this.ticker = setInterval(() => { this.invalidate(); this.tui.requestRender(); }, 1000);
+    const self = this;
+    this.viewStack = {
+      push: (view, opts) => this.pushView(view, opts),
+      pop: () => this.popView(),
+      popToRoot: () => this.popToRoot(),
+      get depth(): number {
+        return self.viewStackEntries.length;
+      },
+      refresh: () => {
+        this.invalidate();
+        this.tui.requestRender(true);
+      },
+    };
+    this.ticker = setInterval(() => {
+      if (this.viewStackEntries.length === 0) {
+        this.invalidate();
+        this.tui.requestRender();
+      }
+    }, 1000);
+  }
+
+  /** Number of child views currently stacked above the root list dashboard. */
+  get viewDepth(): number {
+    return this.viewStackEntries.length;
+  }
+
+  private clearMultiSelection(): void {
+    if (this.multi.size > 0) {
+      this.multi.clear();
+      this.spec.onSelectionChange?.([]);
+    }
+  }
+
+  private pruneVanishedSelection(): void {
+    if (this.multi.size === 0) return;
+    const visible = new Set(this.items().map((item) => item.id));
+    let pruned = false;
+    for (const id of [...this.multi]) {
+      if (!visible.has(id)) {
+        this.multi.delete(id);
+        pruned = true;
+      }
+    }
+    if (pruned) this.spec.onSelectionChange?.([...this.multi]);
+  }
+
+  private makeViewContext(popSelf?: () => void): OverlayViewContext {
+    return {
+      tui: this.tui,
+      theme: this.theme,
+      keybindings: this.keybindings,
+      notify: this.emitNotice,
+      stack: this.viewStack,
+      clearSelection: () => this.clearMultiSelection(),
+      pop: popSelf ?? (() => { this.popView(); }),
+    };
+  }
+
+  private removeStackEntry(entry: OverlayViewStackEntry): boolean {
+    const idx = this.viewStackEntries.lastIndexOf(entry);
+    if (idx < 0) return false;
+    this.viewStackEntries.splice(idx, 1);
+    try {
+      entry.component.dispose?.();
+    } catch (err) {
+      log.warn("overlay_stack_dispose_failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    try {
+      entry.onPop?.();
+    } catch (err) {
+      log.warn("overlay_stack_on_pop_failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    if (!this.closed) {
+      if (this.viewStackEntries.length === 0) {
+        this.pruneVanishedSelection();
+      }
+      this.invalidate();
+      this.tui.requestRender(true);
+    }
+    log.debug("overlay_view_popped", { depth: this.viewStackEntries.length });
+    return true;
+  }
+
+  /** Push a child component onto the active overlay stack without closing `ctx.ui.custom`. */
+  pushView(
+    view:
+      | OverlayStackComponent
+      | null
+      | undefined
+      | ((ctx: OverlayViewContext) => OverlayStackComponent | null | undefined),
+    options?: { onPop?: () => void },
+  ): boolean {
+    if (this.closed) return false;
+    const entry: OverlayViewStackEntry = {
+      component: null as unknown as OverlayStackComponent,
+      onPop: options?.onPop,
+    };
+    const popThis = (): void => {
+      this.removeStackEntry(entry);
+    };
+    const resolved = typeof view === "function" ? view(this.makeViewContext(popThis)) : view;
+    if (!resolved) return false;
+    dismissTooltip();
+    resolved.setRowsProvider?.(() => this.tui.terminal.rows || 30);
+    entry.component = resolved;
+    this.viewStackEntries.push(entry);
+    log.debug("overlay_view_pushed", { depth: this.viewStackEntries.length });
+    this.invalidate();
+    this.tui.requestRender(true);
+    return true;
+  }
+
+  /** Pop the top child view and refresh the underlying view seamlessly. */
+  popView(): boolean {
+    if (this.viewStackEntries.length === 0) return false;
+    const top = this.viewStackEntries[this.viewStackEntries.length - 1];
+    return this.removeStackEntry(top);
+  }
+
+  /** Pop all stacked child views back to the root list dashboard. */
+  popToRoot(): void {
+    while (this.viewStackEntries.length > 0) {
+      this.popView();
+    }
   }
 
   /** Show an inline status/warning banner inside the fullscreen overlay. */
@@ -311,6 +488,16 @@ export class OverlayListDashboard<
       clearTimeout(this.noticeTimer);
       this.noticeTimer = undefined;
     }
+    while (this.viewStackEntries.length > 0) {
+      const entry = this.viewStackEntries.pop()!;
+      try {
+        entry.component.dispose?.();
+      } catch (err) {
+        log.debug("overlay_stack_cleanup_dispose_failed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     dismissTooltip();
     return true;
   }
@@ -324,7 +511,12 @@ export class OverlayListDashboard<
   }
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-    if (this.closed || !this.spec.rowTooltip) return undefined;
+    if (this.closed) return undefined;
+    if (this.viewStackEntries.length > 0) {
+      const top = this.viewStackEntries[this.viewStackEntries.length - 1];
+      return top.component.handleMouse?.(event);
+    }
+    if (!this.spec.rowTooltip) return undefined;
     const insideContentX = event.x >= 1 && event.x < Math.max(1, event.width - 1);
     const item = insideContentX ? this.renderedRowItems.get(event.y) : undefined;
     const triggerWidth = Math.max(1, event.width - 2);
@@ -405,6 +597,15 @@ export class OverlayListDashboard<
 
   handleInput(data: string): void {
     if (isKeyRelease(data)) return;
+    if (this.viewStackEntries.length > 0) {
+      const top = this.viewStackEntries[this.viewStackEntries.length - 1];
+      top.component.handleInput?.(data);
+      if (!this.closed) {
+        this.invalidate();
+        this.tui.requestRender(true);
+      }
+      return;
+    }
     dismissTooltip();
     const items = this.items();
     reconcileSelection(this.selection, items);
@@ -432,7 +633,12 @@ export class OverlayListDashboard<
       matchesKey(data, Key.enter)
     ) {
       const item = items[this.selection.index];
-      if (item) this.close(item.id);
+      if (item) {
+        if (this.onEnterPush && this.pushView((viewCtx) => this.onEnterPush!(item, viewCtx))) {
+          return;
+        }
+        this.close(item.id);
+      }
       return;
     }
     if (
@@ -477,6 +683,7 @@ export class OverlayListDashboard<
       items[this.selection.index],
       selected,
       this.emitNotice,
+      this.makeViewContext(),
     );
     if (action === "close") {
       log.debug("list_key_action", { key: normalizedKey, outcome: "close" });
@@ -486,24 +693,17 @@ export class OverlayListDashboard<
     if (action === "redraw" || action === "redraw-clear") {
       if (this.notice === prevNotice) this.clearNotice();
       if (action === "redraw-clear") {
-        if (this.multi.size > 0) {
-          this.multi.clear();
-          this.spec.onSelectionChange?.([]);
-        }
-      } else if (this.multi.size > 0) {
-        const visible = new Set(this.items().map((item) => item.id));
-        let pruned = false;
-        for (const id of [...this.multi]) {
-          if (!visible.has(id)) {
-            this.multi.delete(id);
-            pruned = true;
-          }
-        }
-        if (pruned) this.spec.onSelectionChange?.([...this.multi]);
+        this.clearMultiSelection();
+      } else {
+        this.pruneVanishedSelection();
       }
       log.debug("list_key_action", { key: normalizedKey, outcome: action });
       this.invalidate();
       this.tui.requestRender(true);
+      return;
+    }
+    if (this.viewStackEntries.length > 0) {
+      // onKey pushed a child view onto the stack — stop before built-in list keys see this press.
       return;
     }
     if (this.spec.selectable && matchesOverlayKey(data, Key.space)) {
@@ -525,12 +725,13 @@ export class OverlayListDashboard<
     ) {
       log.debug("list_kill_all_key", { key: normalizedKey, selected: this.multi.size });
       this.clearNotice();
-      // Cleared for the same reason the x path clears it: killing marks jobs failed, so the
-      // stale ids would survive and a following `x` would act on them (or on nothing) instead
-      // of on the newly focused running row.
-      this.multi.clear();
-      this.spec.onSelectionChange?.([]);
-      this.spec.onKillAll(this.emitNotice);
+      this.spec.onKillAll(this.emitNotice, this.makeViewContext());
+      if (this.viewStackEntries.length === 0) {
+        // Cleared for the same reason the x path clears it: killing marks jobs failed, so the
+        // stale ids would survive and a following `x` would act on them (or on nothing) instead
+        // of on the newly focused running row.
+        this.clearMultiSelection();
+      }
       this.invalidate();
       this.tui.requestRender(true);
       return;
@@ -551,26 +752,28 @@ export class OverlayListDashboard<
     }
     if (matchesOverlayKey(data, "x")) {
       this.clearNotice();
-      if (this.multi.size > 0) {
-        // Cleared unconditionally: killed jobs disappear, and stale ids would leak.
-        this.multi.clear();
-        this.spec.onSelectionChange?.([]);
-      }
       if (selected.length > 0) {
         log.debug("list_multi_x", { count: selected.length });
-        this.spec.onXSelected?.(selected, this.emitNotice);
-        if (this.items().length === 0 && !this.keepOpenWhenEmpty) {
-          this.close(null);
-          return;
+        this.spec.onXSelected?.(selected, this.emitNotice, this.makeViewContext());
+        if (this.viewStackEntries.length === 0) {
+          // Cleared unconditionally when acting synchronously: killed jobs disappear, and stale ids would leak.
+          this.clearMultiSelection();
+          if (this.items().length === 0 && !this.keepOpenWhenEmpty) {
+            this.close(null);
+            return;
+          }
         }
         this.invalidate();
         this.tui.requestRender(true);
         return;
       }
+      if (this.multi.size > 0) {
+        this.clearMultiSelection();
+      }
       const item = items[this.selection.index];
       if (item) {
-        this.spec.onX?.(item, this.emitNotice);
-        if (this.items().length === 0 && !this.keepOpenWhenEmpty) {
+        this.spec.onX?.(item, this.emitNotice, this.makeViewContext());
+        if (this.viewStackEntries.length === 0 && this.items().length === 0 && !this.keepOpenWhenEmpty) {
           this.close(null);
           return;
         }
@@ -581,6 +784,10 @@ export class OverlayListDashboard<
   }
 
   render(width: number): string[] {
+    if (this.viewStackEntries.length > 0) {
+      const top = this.viewStackEntries[this.viewStackEntries.length - 1];
+      return [...top.component.render(width)];
+    }
     if (this.cachedLines && this.cachedWidth === width) return this.cachedLines;
 
     const theme = this.theme;
@@ -589,8 +796,14 @@ export class OverlayListDashboard<
     const selectedCount = this.selectedItems(items).length;
     log.debug("list_render", { items: items.length, focused: this.selection.index, multi: selectedCount });
 
+    const footerLines = wrapFooterHints(this.footerText(selectedCount), width, {
+      indent: "  ",
+      continuationIndent: "  ",
+      style: (s) => theme.fg("dim", s),
+    });
     const rows = this.tui.terminal.rows || 30;
-    const bodyHeight = Math.max(5, rows - (this.notice ? 6 : 5));
+    // header(1) + borders(2) + notice(0|1) + footer(N) + 1 breathing row
+    const bodyHeight = Math.max(5, rows - (4 + (this.notice ? 1 : 0) + footerLines.length));
     const innerWidth = Math.max(0, width - 2);
     const lines: string[] = [];
 
@@ -646,7 +859,7 @@ export class OverlayListDashboard<
       lines.push(truncateToWidth(theme.fg(color, `  ${prefix} ${this.notice.message}`), width));
     }
 
-    lines.push(truncateToWidth(theme.fg("dim", `  ${this.footerText(selectedCount)}`), width));
+    lines.push(...footerLines);
 
     this.cachedLines = lines;
     this.cachedWidth = width;
@@ -739,6 +952,8 @@ export class OverlayListDashboard<
   invalidate(): void {
     this.cachedWidth = undefined;
     this.cachedLines = undefined;
+    const top = this.viewStackEntries[this.viewStackEntries.length - 1];
+    top?.component?.invalidate();
   }
 }
 
@@ -886,7 +1101,11 @@ export class OverlayScrollDetail implements Component {
 
     const theme = this.theme;
     const header = this.spec.getHeader(theme);
-    const footer = theme.fg("dim", this.spec.footerHints);
+    const footerLines = wrapFooterHints(this.spec.footerHints, width, {
+      indent: "",
+      continuationIndent: "  ",
+      style: (s) => theme.fg("dim", s),
+    });
     const sep = theme.fg("border", "─".repeat(Math.max(1, width)));
 
     const body = this.spec.getBodyLines(theme);
@@ -930,7 +1149,7 @@ export class OverlayScrollDetail implements Component {
       : [theme.fg("dim", this.spec.emptyBody ?? "(empty)")];
 
     const rows = this.tui.terminal.rows || 30;
-    const viewHeight = Math.max(6, rows - 8);
+    const viewHeight = Math.max(6, rows - (7 + footerLines.length));
     this.maxScroll = Math.max(0, wrapped.length - viewHeight);
     if (this.following && this.spec.followTail) {
       this.scrollOffset = this.maxScroll;
@@ -948,7 +1167,7 @@ export class OverlayScrollDetail implements Component {
       sep,
       ...visible,
       sep,
-      truncateToWidth(footer, width),
+      ...footerLines,
     ];
     this.cachedWidth = width;
     return this.cachedLines;
@@ -983,13 +1202,16 @@ export async function openListDetailOverlay<
     /** Optional inline banner shown immediately when the list first opens (e.g. outcome of a
      *  dialog-backed bulk action). Cleared after the first open so detail round-trips do not replay it. */
     initialNotice?: OverlayNotice;
+    /** Opt-in: push `createDetail` onto the dashboard's in-overlay view-stack inside the SAME
+     *  `ctx.ui.custom` session instead of exiting and re-opening on every Enter/Esc. */
+    pushDetailInPlace?: boolean;
     /** Omitted by a list whose Enter navigates deeper (`listSpec.onSelect`). */
     createDetail?: (
       item: TItem,
       tui: TUI,
       theme: Theme,
       done: (value: null) => void,
-    ) => Component;
+    ) => OverlayStackComponent;
   },
 ): Promise<void> {
   if (!hasInteractiveTui(ctx)) return;
@@ -1015,6 +1237,10 @@ export async function openListDetailOverlay<
     } catch {}
   };
   let pendingNotice = options.initialNotice;
+  const inPlaceDetail =
+    options.pushDetailInPlace === true &&
+    enterAction({ onSelect: options.listSpec.onSelect, createDetail: options.createDetail }) === "detail" &&
+    typeof options.createDetail === "function";
 
   while (true) {
     const items = options.listSpec.listItems();
@@ -1036,6 +1262,11 @@ export async function openListDetailOverlay<
           multiIds,
           options.allowEmpty === true,
           forwardNotify,
+          DEFAULT_NOTICE_MS,
+          inPlaceDetail
+            ? (item, viewCtx) =>
+                options.createDetail!(item, viewCtx.tui, viewCtx.theme, () => viewCtx.pop())
+            : undefined,
         );
         if (pendingNotice) {
           dash.setNotice(pendingNotice.message, pendingNotice.level);

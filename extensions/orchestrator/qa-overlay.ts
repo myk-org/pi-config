@@ -41,6 +41,7 @@ import {
   padAnsi,
   reconcileSelection,
   splitRow,
+  wrapFooterHints,
   type OverlaySelection,
 } from "./overlay-dashboard.js";
 import { getSetting } from "./project-settings.js";
@@ -1170,8 +1171,29 @@ export class QaListOverlay implements Component {
     const items = this.visiblePairs();
     reconcileSelection(this.selection, items);
 
+    let footer: string;
+    if (this.filtering) {
+      footer = "Type to filter · ↑↓ select · Enter open · Backspace erase · Esc clear";
+    } else {
+      const parts = ["↑↓/jk select"];
+      parts.push(this.filterQuery ? "/ edit filter" : "/ filter");
+      if (this.hasOtherBranches) {
+        parts.push(this.scope === "all" ? "b active branch" : "b all branches");
+      }
+      parts.push("Enter read");
+      parts.push("r quote");
+      if (this.canNavigateTree) parts.push("g jump");
+      parts.push(this.filterQuery ? "Esc clear filter" : "Esc close");
+      footer = parts.join(" · ");
+    }
+    const footerLines = wrapFooterHints(footer, width, {
+      indent: "  ",
+      continuationIndent: "  ",
+      style: (s) => theme.fg("dim", s),
+    });
+
     const rows = this.tui.terminal.rows || 30;
-    const bodyHeight = Math.max(5, rows - 5);
+    const bodyHeight = Math.max(5, rows - (4 + footerLines.length));
     const innerWidth = Math.max(0, width - 2);
     const lines: string[] = [];
 
@@ -1222,22 +1244,7 @@ export class QaListOverlay implements Component {
         theme.fg("border", "╯"),
     );
 
-    let footer: string;
-    if (this.filtering) {
-      footer = "Type to filter · ↑↓ select · Enter open · Backspace erase · Esc clear";
-    } else {
-      const parts = ["↑↓/jk select"];
-      parts.push(this.filterQuery ? "/ edit filter" : "/ filter");
-      if (this.hasOtherBranches) {
-        parts.push(this.scope === "all" ? "b active branch" : "b all branches");
-      }
-      parts.push("Enter read");
-      parts.push("r quote");
-      if (this.canNavigateTree) parts.push("g jump");
-      parts.push(this.filterQuery ? "Esc clear filter" : "Esc close");
-      footer = parts.join(" · ");
-    }
-    lines.push(truncateToWidth(theme.fg("dim", `  ${footer}`), width));
+    lines.push(...footerLines);
 
     this.cachedLines = lines;
     this.cachedWidth = width;
