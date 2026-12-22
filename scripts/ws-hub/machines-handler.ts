@@ -44,6 +44,7 @@ import {
   computePeerPoolCapacity,
   formatUnsupportedRemoteBackendError,
   isDismissedRexHost,
+  mergeRemoteMachineUpdate,
   mintRemoteMachineToken,
   normalizePeerPlacementPreference,
   normalizeRemoteMachineEntry,
@@ -1966,25 +1967,16 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
             throw makeRpcError("not_found", `Remote machine "${aliasCheck.value}" not found`);
           }
           const existing = current[idx]!;
-          const normalized = normalizeRemoteMachineEntry({
-            alias: p.nextAlias !== undefined ? p.nextAlias : existing.alias,
-            host: p.host !== undefined ? p.host : existing.host,
-            port: p.port !== undefined ? p.port : existing.port,
-            user: p.user !== undefined ? p.user : existing.user,
-            identityFile: p.identityFile !== undefined ? p.identityFile : existing.identityFile,
-            backend: p.backend !== undefined ? p.backend : existing.backend,
-            maxPeers: p.maxPeers !== undefined ? p.maxPeers : existing.maxPeers,
-            enabled: p.enabled !== undefined ? p.enabled : existing.enabled,
-            tokenHash: existing.tokenHash,
-            verifySourceIp: p.verifySourceIp !== undefined ? p.verifySourceIp : existing.verifySourceIp,
-            createdAt: existing.createdAt,
-            ...(existing.rexId ? { rexId: existing.rexId } : {}),
-            ...(existing.rexHostId ? { rexHostId: existing.rexHostId } : {}),
-            ...(existing.rexLabel ? { rexLabel: existing.rexLabel } : {}),
-            ...(existing.rexImported ? { rexImported: true } : {}),
-            ...((p.maxPeers !== undefined && existing.rexImported) || existing.maxPeersConfirmed
-              ? { maxPeersConfirmed: true }
-              : {}),
+          const normalized = mergeRemoteMachineUpdate(existing, {
+            nextAlias: p.nextAlias,
+            host: p.host,
+            port: p.port,
+            user: p.user,
+            identityFile: p.identityFile,
+            backend: p.backend,
+            maxPeers: p.maxPeers,
+            enabled: p.enabled,
+            verifySourceIp: p.verifySourceIp,
           });
           if (!normalized.ok) {
             throw makeRpcError("invalid_request", normalized.error);

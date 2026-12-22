@@ -13,6 +13,7 @@ import * as path from "node:path";
 import {
   DEFAULT_REX_IMPORT_MAX_PEERS,
   MAX_REMOTE_MAX_PEERS,
+  mergeRemoteMachineUpdate,
   mintRemoteMachineToken,
   normalizeRexImportMaxPeersOptions,
   resolveRexImportMaxPeers,
@@ -1706,245 +1707,10 @@ describe("PiDash /api/machines & browser action auth parity (#2007)", () => {
 });
 
 describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
-  it("normalizes and resolves scalar maxPeers and case-insensitive maxPeersByAlias with strict bounds", () => {
-    const ok = normalizeRexImportMaxPeersOptions({
-      maxPeers: 5,
-      maxPeersByAlias: { MediaServer: 8, "GPU-Box": 3 },
-    });
-    assert.equal(ok.ok, true);
-    if (!ok.ok) return;
-    assert.deepEqual(
-      resolveRexImportMaxPeers({ alias: "mediaserver", label: "MediaServer" }, ok.value),
-      { maxPeers: 8, explicit: true },
-    );
-    assert.deepEqual(
-      resolveRexImportMaxPeers({ alias: "gpu-box", label: "GPU Box" }, ok.value),
-      { maxPeers: 3, explicit: true },
-    );
-    assert.deepEqual(
-      resolveRexImportMaxPeers({ alias: "other", label: "Other" }, ok.value),
-      { maxPeers: 5, explicit: true },
-    );
-
-    const defaultsOnly = normalizeRexImportMaxPeersOptions({});
-    assert.equal(defaultsOnly.ok, true);
-    if (!defaultsOnly.ok) return;
-    assert.deepEqual(
-      resolveRexImportMaxPeers({ alias: "other", label: "Other" }, defaultsOnly.value),
-      { maxPeers: DEFAULT_REX_IMPORT_MAX_PEERS, explicit: false },
-    );
-
-    for (const bad of [0, -1, MAX_REMOTE_MAX_PEERS + 1, 2.5, "4", null]) {
-      const res = normalizeRexImportMaxPeersOptions({ maxPeers: bad });
-      assert.equal(res.ok, false, `expected invalid scalar maxPeers ${String(bad)} to fail`);
-    }
-    for (const badMap of [
-      null,
-      [],
-      "studio:4",
-      { "": 4 },
-      { studio: 0 },
-      { studio: MAX_REMOTE_MAX_PEERS + 1 },
-      { studio: 1.5 },
-      { Studio: 4, studio: 6 },
-    ]) {
-      const res = normalizeRexImportMaxPeersOptions({ maxPeersByAlias: badMap });
-      assert.equal(res.ok, false, `expected invalid maxPeersByAlias ${JSON.stringify(badMap)} to fail`);
-    }
-  });
-
-  it("applies per-host maxPeersByAlias (case-insensitive alias/label) and scalar fallback in machines.import_rex", async () => {
-    const runRex: RexRunner = async (_bin, args) => {
-      if (args[0] === "hosts" && args[1] === "list") {
-        return {
-          exitCode: 0,
-          stderr: "",
-          stdout: JSON.stringify({
-            hosts: [
-              {
-                id: "host:media-1",
-                label: "MediaServer",
-                endpoints: ["ssh://alice@192.168.10.44:22"],
-                host_id: "hid-media",
-                from: "home",
-              },
-              {
-                id: "host:gpu-2",
-                label: "GPU Node",
-                endpoints: ["ssh://bob@192.168.10.45:2222"],
-                host_id: "hid-gpu",
-                from: "home",
-              },
-              {
-                id: "host:dev-3",
-                label: "DevBox",
-                endpoints: ["ssh://carol@192.168.10.46:22"],
-                host_id: "hid-dev",
-                from: "home",
-              },
-            ],
-          }),
-        };
-      }
-      if (args[2] === "server.status") {
-        return { exitCode: 0, stderr: "", stdout: JSON.stringify({ host_id: "hid-local" }) };
-      }
-      return { exitCode: 1, stdout: "", stderr: "unexpected" };
-    };
-
-    let stored: RemoteMachineRecord[] = [];
-    const tmpDismissed = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rex-maxpeers-")), "dismissed.json");
-    tmpDirs.push(path.dirname(tmpDismissed));
-    const handler = createMachinesHandler({
-      isEnabled: () => true,
-      loadMachines: () => stored,
-      saveMachines: (next) => {
-        stored = next;
-        return { ok: true };
-      },
-      settingsAuthSecret: SECRET,
-      rexDeps: { runRex },
-      rexHostRegistrySync: true,
-      rexDismissedPath: tmpDismissed,
-    });
-
-    const { ctx } = makeRpcCtx();
-    const impRes = (await handler.onRpc!(ctx, {
-      type: "rpc.request",
-      msgId: "2027-1",
-      domain: "machines",
-      method: "machines.import_rex",
-      params: {
-        maxPeers: 4,
-        maxPeersByAlias: {
-          MEDIASERVER: 10, // case-insensitive alias match
-          "gpu node": 6, // case-insensitive label match
-        },
-        _settingsAuth: makeTuiAuth("machines.import_rex"),
-      },
-    })) as any;
-
-    assert.equal(impRes.ok, true);
-    assert.equal(impRes.imported.length, 3);
-    const byAlias = new Map<string, any>(impRes.imported.map((m: any) => [m.alias, m]));
-    assert.equal(byAlias.get("mediaserver")?.maxPeers, 10);
-    assert.equal(byAlias.get("mediaserver")?.maxPeersConfirmed, true);
-    assert.equal(byAlias.get("gpu-node")?.maxPeers, 6);
-    assert.equal(byAlias.get("gpu-node")?.maxPeersConfirmed, true);
-    assert.equal(byAlias.get("devbox")?.maxPeers, 4);
-    assert.equal(byAlias.get("devbox")?.maxPeersConfirmed, true);
-
-    // Invalid maxPeersByAlias fails closed with invalid_request
-    await assert.rejects(
-      async () => {
-        await handler.onRpc!(ctx, {
-          type: "rpc.request",
-          msgId: "2027-2",
-          domain: "machines",
-          method: "machines.import_rex",
-          params: {
-            maxPeersByAlias: { mediaserver: 0 },
-            _settingsAuth: makeTuiAuth("machines.import_rex"),
-          },
-        });
-      },
-      /maxPeersByAlias\["mediaserver"\] must be an integer between 1 and 128/,
-    );
-  });
-
-  it("leaves maxPeersConfirmed unset on auto:true import and sets it on machines.update with maxPeers", async () => {
-    const runRex: RexRunner = async (_bin, args) => {
-      if (args[0] === "hosts" && args[1] === "list") {
-        return {
-          exitCode: 0,
-          stderr: "",
-          stdout: JSON.stringify({
-            hosts: [
-              {
-                id: "host:auto-1",
-                label: "AutoBox",
-                endpoints: ["ssh://alice@10.0.0.50:22"],
-                host_id: "hid-auto",
-                from: "home",
-              },
-            ],
-          }),
-        };
-      }
-      if (args[2] === "server.status") {
-        return { exitCode: 0, stderr: "", stdout: JSON.stringify({ host_id: "hid-local" }) };
-      }
-      return { exitCode: 1, stdout: "", stderr: "unexpected" };
-    };
-
-    let stored: RemoteMachineRecord[] = [];
-    const tmpDismissed = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rex-auto-confirm-")), "dismissed.json");
-    tmpDirs.push(path.dirname(tmpDismissed));
-    const handler = createMachinesHandler({
-      isEnabled: () => true,
-      loadMachines: () => stored,
-      saveMachines: (next) => {
-        stored = next;
-        return { ok: true };
-      },
-      settingsAuthSecret: SECRET,
-      rexDeps: { runRex },
-      rexHostRegistrySync: true,
-      rexDismissedPath: tmpDismissed,
-    });
-
-    const { ctx } = makeRpcCtx();
-    const autoRes = (await handler.onRpc!(ctx, {
-      type: "rpc.request",
-      msgId: "auto-1",
-      domain: "machines",
-      method: "machines.import_rex",
-      params: { auto: true, _settingsAuth: makeTuiAuth("machines.import_rex") },
-    })) as any;
-    assert.equal(autoRes.ok, true);
-    assert.equal(autoRes.imported[0]?.maxPeers, DEFAULT_REX_IMPORT_MAX_PEERS);
-    assert.equal(autoRes.imported[0]?.maxPeersConfirmed, undefined);
-
-    const updRes = (await handler.onRpc!(ctx, {
-      type: "rpc.request",
-      msgId: "upd-1",
-      domain: "machines",
-      method: "machines.update",
-      params: {
-        alias: "autobox",
-        maxPeers: 8,
-        enabled: true,
-        _settingsAuth: makeTuiAuth("machines.update"),
-      },
-    })) as any;
-    assert.equal(updRes.ok, true);
-    assert.equal(updRes.machine.maxPeers, 8);
-    assert.equal(updRes.machine.enabled, true);
-    assert.equal(updRes.machine.maxPeersConfirmed, true);
-    assert.equal(stored[0]?.maxPeersConfirmed, true);
-  });
-
-  it("TUI /coms-machines manual R discovers importable hosts, prompts per-host maxPeers, and forwards maxPeersByAlias", async () => {
-    const prompts: string[] = [];
-    const answers: Array<string | undefined> = ["", "6"]; // Enter -> default 2 for studio, 6 for gpu-node
-    let ansIdx = 0;
-    const importCalls: any[] = [];
-    let overlayPass = 0;
-
-    const fakeCtx: any = {
-      hasUI: true,
-      ui: {
-        notify: () => {},
-        input: async (title: string) => {
-          prompts.push(title);
-          return answers[ansIdx++];
-        },
-        confirm: async () => false,
-        custom: async () => null,
-      },
-    };
-
-    const deps: ComsMachinesOverlayDeps = {
+  function makeStubOverlayDeps(
+    overrides: Partial<ComsMachinesOverlayDeps> = {},
+  ): ComsMachinesOverlayDeps {
+    return {
       listMachines: () => [],
       addMachine: async () => ({ ok: false, error: "" }),
       probeMachine: async () => ({
@@ -1962,6 +1728,287 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
       setMachineEnabled: async () => ({ ok: false, error: "" }),
       rotateMachineToken: async () => ({ ok: false, error: "" }),
       removeMachine: async () => ({ ok: false, error: "" }),
+      ...overrides,
+    };
+  }
+
+  function makeRexImportHandler(hosts: Array<Record<string, unknown>>) {
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args[0] === "hosts" && args[1] === "list") {
+        return { exitCode: 0, stderr: "", stdout: JSON.stringify({ hosts }) };
+      }
+      if (args[2] === "server.status") {
+        return { exitCode: 0, stderr: "", stdout: JSON.stringify({ host_id: "hid-local" }) };
+      }
+      return { exitCode: 1, stdout: "", stderr: "unexpected" };
+    };
+    let stored: RemoteMachineRecord[] = [];
+    const tmpDismissed = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rex-maxpeers-")), "dismissed.json");
+    tmpDirs.push(path.dirname(tmpDismissed));
+    const handler = createMachinesHandler({
+      isEnabled: () => true,
+      loadMachines: () => stored,
+      saveMachines: (next) => {
+        stored = next;
+        return { ok: true };
+      },
+      settingsAuthSecret: SECRET,
+      rexDeps: { runRex },
+      rexHostRegistrySync: true,
+      rexDismissedPath: tmpDismissed,
+    });
+    return { handler, getStored: () => stored };
+  }
+
+  it("resolves case-insensitive alias or label matches from maxPeersByAlias", () => {
+    const parsed = normalizeRexImportMaxPeersOptions({
+      maxPeers: 5,
+      maxPeersByAlias: { MediaServer: 8, "GPU Box": 3 },
+    });
+    assert.equal(parsed.ok, true);
+    if (!parsed.ok) return;
+    assert.deepEqual(
+      resolveRexImportMaxPeers({ alias: "mediaserver", label: "MediaServer" }, parsed.value),
+      { maxPeers: 8, explicit: true },
+    );
+    assert.deepEqual(
+      resolveRexImportMaxPeers({ alias: "gpu-box", label: "GPU Box" }, parsed.value),
+      { maxPeers: 3, explicit: true },
+    );
+  });
+
+  it("falls back to scalar maxPeers when a host is absent from maxPeersByAlias", () => {
+    const parsed = normalizeRexImportMaxPeersOptions({
+      maxPeers: 5,
+      maxPeersByAlias: { MediaServer: 8 },
+    });
+    assert.equal(parsed.ok, true);
+    if (!parsed.ok) return;
+    assert.deepEqual(
+      resolveRexImportMaxPeers({ alias: "other", label: "Other" }, parsed.value),
+      { maxPeers: 5, explicit: true },
+    );
+  });
+
+  it("falls back to DEFAULT_REX_IMPORT_MAX_PEERS with explicit=false when omitted", () => {
+    const defaultsOnly = normalizeRexImportMaxPeersOptions({});
+    assert.equal(defaultsOnly.ok, true);
+    if (!defaultsOnly.ok) return;
+    assert.deepEqual(
+      resolveRexImportMaxPeers({ alias: "other", label: "Other" }, defaultsOnly.value),
+      { maxPeers: DEFAULT_REX_IMPORT_MAX_PEERS, explicit: false },
+    );
+  });
+
+  it("rejects out-of-range or non-integer scalar maxPeers", () => {
+    for (const bad of [0, -1, MAX_REMOTE_MAX_PEERS + 1, 2.5, "4", null]) {
+      const res = normalizeRexImportMaxPeersOptions({ maxPeers: bad });
+      assert.equal(res.ok, false, `expected invalid scalar maxPeers ${String(bad)} to fail`);
+    }
+  });
+
+  it("rejects malformed, out-of-range, or conflicting maxPeersByAlias maps", () => {
+    for (const badMap of [
+      null,
+      [],
+      "studio:4",
+      { "": 4 },
+      { studio: 0 },
+      { studio: MAX_REMOTE_MAX_PEERS + 1 },
+      { studio: 1.5 },
+      { Studio: 4, studio: 6 },
+    ]) {
+      const res = normalizeRexImportMaxPeersOptions({ maxPeersByAlias: badMap });
+      assert.equal(res.ok, false, `expected invalid maxPeersByAlias ${JSON.stringify(badMap)} to fail`);
+    }
+  });
+
+  it("preserves Rex identity metadata when mergeRemoteMachineUpdate edits a Rex-imported record", () => {
+    const existing = makeConfiguredMachine({
+      alias: "mediaserver",
+      maxPeers: 2,
+      enabled: false,
+      rexId: "host:media-1",
+      rexHostId: "hid-media",
+      rexLabel: "MediaServer",
+      rexImported: true,
+    });
+    const updated = mergeRemoteMachineUpdate(existing, { maxPeers: 8, enabled: true });
+    assert.equal(updated.ok, true);
+    if (!updated.ok) return;
+    assert.equal(updated.value.maxPeers, 8);
+    assert.equal(updated.value.enabled, true);
+    assert.equal(updated.value.rexId, "host:media-1");
+    assert.equal(updated.value.rexHostId, "hid-media");
+    assert.equal(updated.value.rexLabel, "MediaServer");
+    assert.equal(updated.value.rexImported, true);
+    assert.equal(updated.value.maxPeersConfirmed, true);
+  });
+
+  it("applies per-host maxPeersByAlias overrides in machines.import_rex", async () => {
+    const { handler } = makeRexImportHandler([
+      {
+        id: "host:media-1",
+        label: "MediaServer",
+        endpoints: ["ssh://alice@192.168.10.44:22"],
+        host_id: "hid-media",
+        from: "home",
+      },
+      {
+        id: "host:gpu-2",
+        label: "GPU Node",
+        endpoints: ["ssh://bob@192.168.10.45:2222"],
+        host_id: "hid-gpu",
+        from: "home",
+      },
+      {
+        id: "host:dev-3",
+        label: "DevBox",
+        endpoints: ["ssh://carol@192.168.10.46:22"],
+        host_id: "hid-dev",
+        from: "home",
+      },
+    ]);
+
+    const { ctx } = makeRpcCtx();
+    const impRes = (await handler.onRpc!(ctx, {
+      type: "rpc.request",
+      msgId: "2027-1",
+      domain: "machines",
+      method: "machines.import_rex",
+      params: {
+        maxPeers: 4,
+        maxPeersByAlias: {
+          MEDIASERVER: 10,
+          "gpu node": 6,
+        },
+        _settingsAuth: makeTuiAuth("machines.import_rex"),
+      },
+    })) as any;
+
+    assert.equal(impRes.ok, true);
+    assert.equal(impRes.imported.length, 3);
+    const byAlias = new Map<string, any>(impRes.imported.map((m: any) => [m.alias, m]));
+    assert.equal(byAlias.get("mediaserver")?.maxPeers, 10);
+    assert.equal(byAlias.get("mediaserver")?.maxPeersConfirmed, true);
+    assert.equal(byAlias.get("gpu-node")?.maxPeers, 6);
+    assert.equal(byAlias.get("gpu-node")?.maxPeersConfirmed, true);
+    assert.equal(byAlias.get("devbox")?.maxPeers, 4);
+    assert.equal(byAlias.get("devbox")?.maxPeersConfirmed, true);
+  });
+
+  it("rejects out-of-range maxPeersByAlias values in machines.import_rex", async () => {
+    const { handler } = makeRexImportHandler([
+      {
+        id: "host:media-1",
+        label: "MediaServer",
+        endpoints: ["ssh://alice@192.168.10.44:22"],
+        host_id: "hid-media",
+        from: "home",
+      },
+    ]);
+    const { ctx } = makeRpcCtx();
+    await assert.rejects(
+      async () => {
+        await handler.onRpc!(ctx, {
+          type: "rpc.request",
+          msgId: "2027-2",
+          domain: "machines",
+          method: "machines.import_rex",
+          params: {
+            maxPeersByAlias: { mediaserver: 0 },
+            _settingsAuth: makeTuiAuth("machines.import_rex"),
+          },
+        });
+      },
+      /maxPeersByAlias\["mediaserver"\] must be an integer between 1 and 128/,
+    );
+  });
+
+  it("leaves maxPeersConfirmed unset on auto:true machines.import_rex", async () => {
+    const { handler } = makeRexImportHandler([
+      {
+        id: "host:auto-1",
+        label: "AutoBox",
+        endpoints: ["ssh://alice@10.0.0.50:22"],
+        host_id: "hid-auto",
+        from: "home",
+      },
+    ]);
+    const { ctx } = makeRpcCtx();
+    const autoRes = (await handler.onRpc!(ctx, {
+      type: "rpc.request",
+      msgId: "auto-1",
+      domain: "machines",
+      method: "machines.import_rex",
+      params: { auto: true, _settingsAuth: makeTuiAuth("machines.import_rex") },
+    })) as any;
+    assert.equal(autoRes.ok, true);
+    assert.equal(autoRes.imported[0]?.maxPeers, DEFAULT_REX_IMPORT_MAX_PEERS);
+    assert.equal(autoRes.imported[0]?.maxPeersConfirmed, undefined);
+  });
+
+  it("sets maxPeersConfirmed on machines.update for a rexImported machine", async () => {
+    const { handler, getStored } = makeRexImportHandler([
+      {
+        id: "host:auto-1",
+        label: "AutoBox",
+        endpoints: ["ssh://alice@10.0.0.50:22"],
+        host_id: "hid-auto",
+        from: "home",
+      },
+    ]);
+    const { ctx } = makeRpcCtx();
+    await handler.onRpc!(ctx, {
+      type: "rpc.request",
+      msgId: "auto-seed",
+      domain: "machines",
+      method: "machines.import_rex",
+      params: { auto: true, _settingsAuth: makeTuiAuth("machines.import_rex") },
+    });
+
+    const updRes = (await handler.onRpc!(ctx, {
+      type: "rpc.request",
+      msgId: "upd-1",
+      domain: "machines",
+      method: "machines.update",
+      params: {
+        alias: "autobox",
+        maxPeers: 8,
+        enabled: true,
+        _settingsAuth: makeTuiAuth("machines.update"),
+      },
+    })) as any;
+    assert.equal(updRes.ok, true);
+    assert.equal(updRes.machine.maxPeers, 8);
+    assert.equal(updRes.machine.enabled, true);
+    assert.equal(updRes.machine.maxPeersConfirmed, true);
+    assert.equal(getStored()[0]?.maxPeersConfirmed, true);
+    assert.equal(getStored()[0]?.rexId, "host:auto-1");
+    assert.equal(getStored()[0]?.rexImported, true);
+  });
+
+  it("TUI /coms-machines manual R forwards per-host maxPeersByAlias from user prompts", async () => {
+    const prompts: string[] = [];
+    const answers: Array<string | undefined> = ["", "6"];
+    let ansIdx = 0;
+    const importCalls: any[] = [];
+    let overlayPass = 0;
+
+    const fakeCtx: any = {
+      hasUI: true,
+      ui: {
+        notify: () => {},
+        input: async (title: string) => {
+          prompts.push(title);
+          return answers[ansIdx++];
+        },
+        confirm: async () => false,
+        custom: async () => null,
+      },
+    };
+
+    const deps = makeStubOverlayDeps({
       discoverRexHosts: async () => ({
         ok: true,
         importableCount: 2,
@@ -2044,7 +2091,7 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
         }
         return null;
       }) as any,
-    };
+    });
 
     await openComsMachinesOverlay(fakeCtx, deps);
     assert.equal(prompts.length, 2);
@@ -2060,38 +2107,22 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
     ]);
   });
 
-  it("TUI /coms-machines manual R cancels cleanly on Esc and rejects out-of-range maxPeers", async () => {
-    const runWithAnswer = async (answer: string | undefined) => {
-      const importCalls: any[] = [];
-      const notices: Array<{ message?: string; level?: string }> = [];
-      let pass = 0;
-      const fakeCtx: any = {
-        hasUI: true,
-        ui: {
-          notify: () => {},
-          input: async () => answer,
-          confirm: async () => false,
-          custom: async () => null,
-        },
-      };
-      await openComsMachinesOverlay(fakeCtx, {
-        listMachines: () => [],
-        addMachine: async () => ({ ok: false, error: "" }),
-        probeMachine: async () => ({
-          ok: true,
-          alias: "a",
-          backend: "podman",
-          rexOk: true,
-          backendOk: true,
-          reverseHubOk: true,
-          hubProbeUrl: "",
-          versions: {},
-          errors: [],
-          latencyMs: 0,
-        }),
-        setMachineEnabled: async () => ({ ok: false, error: "" }),
-        rotateMachineToken: async () => ({ ok: false, error: "" }),
-        removeMachine: async () => ({ ok: false, error: "" }),
+  it("TUI /coms-machines manual R cancels cleanly on Esc", async () => {
+    const importCalls: any[] = [];
+    const notices: Array<{ message?: string; level?: string }> = [];
+    let pass = 0;
+    const fakeCtx: any = {
+      hasUI: true,
+      ui: {
+        notify: () => {},
+        input: async () => undefined,
+        confirm: async () => false,
+        custom: async () => null,
+      },
+    };
+    await openComsMachinesOverlay(
+      fakeCtx,
+      makeStubOverlayDeps({
         discoverRexHosts: async () => ({
           ok: true,
           importableCount: 1,
@@ -2119,26 +2150,148 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
           if (pass === 1) cfg.listSpec.onKey("R", undefined);
           return null;
         }) as any,
-      });
-      return { importCalls, notices };
-    };
+      }),
+    );
 
-    const cancelled = await runWithAnswer(undefined);
-    assert.deepEqual(cancelled.importCalls, [{ auto: true }]);
-    assert.match(cancelled.notices[1]?.message ?? "", /Rex import cancelled/);
-
-    const invalid = await runWithAnswer("999");
-    assert.deepEqual(invalid.importCalls, [{ auto: true }]);
-    assert.equal(invalid.notices[1]?.level, "error");
-    assert.match(invalid.notices[1]?.message ?? "", /integer between 1 and 128/);
+    assert.deepEqual(importCalls, [{ auto: true }]);
+    assert.match(notices[1]?.message ?? "", /Rex import cancelled/);
   });
 
-  it("TUI /coms-machines prompts maxPeers on first enable of auto-imported rexImported machine and skips prompt once confirmed", async () => {
-    const prompts: string[] = [];
-    const updates: any[] = [];
-    const toggles: Array<{ alias: string; enabled: boolean }> = [];
-    const notices: Array<{ message?: string; level?: string }> = [];
+  it("TUI /coms-machines manual R re-prompts invalid maxPeers without discarding earlier host answers", async () => {
+    const importCalls: any[] = [];
+    const uiErrors: string[] = [];
+    const answers: Array<string | undefined> = ["5", "999", "4"];
+    let ansIdx = 0;
+    let pass = 0;
+    const fakeCtx: any = {
+      hasUI: true,
+      ui: {
+        notify: (msg: string, level: string) => {
+          if (level === "error") uiErrors.push(msg);
+        },
+        input: async () => answers[ansIdx++],
+        confirm: async () => false,
+        custom: async () => null,
+      },
+    };
+    await openComsMachinesOverlay(
+      fakeCtx,
+      makeStubOverlayDeps({
+        discoverRexHosts: async () => ({
+          ok: true,
+          importableCount: 2,
+          hosts: [
+            {
+              label: "Studio",
+              alias: "studio",
+              host: "10.0.0.5",
+              port: 22,
+              user: "alice",
+              importable: true,
+              alreadyConfigured: false,
+              matchedAlias: null,
+              reason: null,
+            },
+            {
+              label: "GPU Node",
+              alias: "gpu-node",
+              host: "10.0.0.6",
+              port: 2222,
+              user: "bob",
+              importable: true,
+              alreadyConfigured: false,
+              matchedAlias: null,
+              reason: null,
+            },
+          ],
+        }),
+        importFromRex: async (opts) => {
+          importCalls.push(opts);
+          return { ok: true, imported: [], skipped: [] };
+        },
+        openOverlay: (async (_ctx: any, cfg: any) => {
+          pass++;
+          if (pass === 1) cfg.listSpec.onKey("R", undefined);
+          return null;
+        }) as any,
+      }),
+    );
 
+    assert.equal(uiErrors.length, 1);
+    assert.match(uiErrors[0]!, /integer between 1 and 128/);
+    assert.deepEqual(importCalls, [
+      { auto: true },
+      {
+        auto: false,
+        aliases: ["Studio", "GPU Node"],
+        maxPeersByAlias: { studio: 5, "gpu-node": 4 },
+      },
+    ]);
+  });
+
+  it("TUI /coms-machines manual R distinguishes already-configured from other skipped hosts", async () => {
+    const notices: Array<{ message?: string; level?: string }> = [];
+    let pass = 0;
+    const fakeCtx: any = {
+      hasUI: true,
+      ui: {
+        notify: () => {},
+        input: async () => undefined,
+        confirm: async () => false,
+        custom: async () => null,
+      },
+    };
+    await openComsMachinesOverlay(
+      fakeCtx,
+      makeStubOverlayDeps({
+        discoverRexHosts: async () => ({
+          ok: true,
+          importableCount: 0,
+          hosts: [
+            {
+              label: "Configured",
+              alias: "configured",
+              host: "10.0.0.5",
+              port: 22,
+              user: "alice",
+              importable: false,
+              alreadyConfigured: true,
+              matchedAlias: "configured",
+              reason: "already_configured",
+            },
+            {
+              label: "Unsupported",
+              alias: "unsupported",
+              host: "10.0.0.6",
+              port: 22,
+              user: "bob",
+              importable: false,
+              alreadyConfigured: false,
+              matchedAlias: null,
+              reason: "invalid_alias",
+            },
+          ],
+        }),
+        importFromRex: async () => ({ ok: true, imported: [], skipped: [] }),
+        openOverlay: (async (_ctx: any, cfg: any) => {
+          pass++;
+          notices.push({ message: cfg.initialNotice?.message, level: cfg.initialNotice?.level });
+          if (pass === 1) cfg.listSpec.onKey("R", undefined);
+          return null;
+        }) as any,
+      }),
+    );
+
+    assert.equal(
+      notices[1]?.message,
+      "No new remote Rex machines to import (1 already configured, 1 skipped).",
+    );
+  });
+
+  it("TUI /coms-machines cancels first enable of unconfirmed rexImported host on Esc", async () => {
+    const updates: any[] = [];
+    const toggles: any[] = [];
+    const notices: Array<{ message?: string; level?: string }> = [];
     const unconfirmedMachine: any = {
       alias: "mediaserver",
       host: "192.168.10.44",
@@ -2152,90 +2305,154 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
       rexImported: true,
       activePeers: 0,
     };
-    const confirmedMachine: any = {
-      ...unconfirmedMachine,
-      alias: "confirmed-box",
-      maxPeers: 6,
-      maxPeersConfirmed: true,
-    };
-
-    const answers: Array<string | undefined> = [undefined, "8"]; // 1st press Esc (cancel), 2nd press "8" (enable)
-    let ansIdx = 0;
     let pass = 0;
+    const fakeCtx: any = {
+      hasUI: true,
+      ui: {
+        notify: () => {},
+        input: async () => undefined,
+        confirm: async () => false,
+        custom: async () => null,
+      },
+    };
+    await openComsMachinesOverlay(
+      fakeCtx,
+      makeStubOverlayDeps({
+        listMachines: () => [unconfirmedMachine],
+        updateMachine: async (input) => {
+          updates.push(input);
+          return { ok: true, machine: { ...unconfirmedMachine, enabled: true } };
+        },
+        setMachineEnabled: async (alias, enabled) => {
+          toggles.push({ alias, enabled });
+          return { ok: true, machine: { ...unconfirmedMachine, enabled }, disconnectedPeers: 0 };
+        },
+        openOverlay: (async (_ctx: any, cfg: any) => {
+          pass++;
+          notices.push({ message: cfg.initialNotice?.message, level: cfg.initialNotice?.level });
+          if (pass === 1) cfg.listSpec.onKey("e", cfg.listSpec.listItems()[0]);
+          return null;
+        }) as any,
+      }),
+    );
 
+    assert.equal(updates.length, 0);
+    assert.equal(toggles.length, 0);
+    assert.match(notices[1]?.message ?? "", /Enable cancelled/);
+  });
+
+  it("TUI /coms-machines prompts maxPeers on first enable of unconfirmed rexImported host", async () => {
+    const prompts: string[] = [];
+    const updates: any[] = [];
+    const notices: Array<{ message?: string; level?: string }> = [];
+    const unconfirmedMachine: any = {
+      alias: "mediaserver",
+      host: "192.168.10.44",
+      port: 22,
+      user: "alice",
+      backend: "podman",
+      maxPeers: 2,
+      enabled: false,
+      hasToken: true,
+      createdAt: "2026-12-22T00:00:00.000Z",
+      rexImported: true,
+      activePeers: 0,
+    };
+    let pass = 0;
     const fakeCtx: any = {
       hasUI: true,
       ui: {
         notify: () => {},
         input: async (title: string) => {
           prompts.push(title);
-          return answers[ansIdx++];
+          return "8";
         },
         confirm: async () => false,
         custom: async () => null,
       },
     };
-
-    await openComsMachinesOverlay(fakeCtx, {
-      listMachines: () => [unconfirmedMachine, confirmedMachine],
-      addMachine: async () => ({ ok: false, error: "" }),
-      updateMachine: async (input) => {
-        updates.push(input);
-        return {
-          ok: true,
-          machine: {
-            ...unconfirmedMachine,
-            maxPeers: input.maxPeers ?? unconfirmedMachine.maxPeers,
-            enabled: input.enabled ?? true,
-            maxPeersConfirmed: true,
-          },
-        };
-      },
-      probeMachine: async () => ({
-        ok: true,
-        alias: "a",
-        backend: "podman",
-        rexOk: true,
-        backendOk: true,
-        reverseHubOk: true,
-        hubProbeUrl: "",
-        versions: {},
-        errors: [],
-        latencyMs: 0,
+    await openComsMachinesOverlay(
+      fakeCtx,
+      makeStubOverlayDeps({
+        listMachines: () => [unconfirmedMachine],
+        updateMachine: async (input) => {
+          updates.push(input);
+          return {
+            ok: true,
+            machine: {
+              ...unconfirmedMachine,
+              maxPeers: input.maxPeers ?? unconfirmedMachine.maxPeers,
+              enabled: input.enabled ?? true,
+              maxPeersConfirmed: true,
+            },
+          };
+        },
+        openOverlay: (async (_ctx: any, cfg: any) => {
+          pass++;
+          notices.push({ message: cfg.initialNotice?.message, level: cfg.initialNotice?.level });
+          if (pass === 1) cfg.listSpec.onKey("e", cfg.listSpec.listItems()[0]);
+          return null;
+        }) as any,
       }),
-      setMachineEnabled: async (alias, enabled) => {
-        toggles.push({ alias, enabled });
-        return {
-          ok: true,
-          machine: { ...confirmedMachine, alias, enabled },
-          disconnectedPeers: 0,
-        };
-      },
-      rotateMachineToken: async () => ({ ok: false, error: "" }),
-      removeMachine: async () => ({ ok: false, error: "" }),
-      openOverlay: (async (_ctx: any, cfg: any) => {
-        pass++;
-        notices.push({ message: cfg.initialNotice?.message, level: cfg.initialNotice?.level });
-        const rows = cfg.listSpec.listItems();
-        if (pass === 1) {
-          // Cancel on first enable prompt
-          cfg.listSpec.onKey("e", rows[0]);
-        } else if (pass === 2) {
-          // Confirm with maxPeers=8
-          cfg.listSpec.onKey("e", rows[0]);
-        } else if (pass === 3) {
-          // Already-confirmed rexImported machine toggles directly without prompting
-          cfg.listSpec.onKey("e", rows[1]);
-        }
-        return null;
-      }) as any,
-    });
+    );
 
-    assert.equal(prompts.length, 2, "should prompt twice for unconfirmed machine and zero times for confirmed machine");
+    assert.equal(prompts.length, 1);
     assert.match(prompts[0]!, /Enable "mediaserver" — max peers \[current: 2\]/);
     assert.deepEqual(updates, [{ alias: "mediaserver", maxPeers: 8, enabled: true }]);
+    assert.match(notices[1]?.message ?? "", /enabled \(maxPeers=8\)/);
+  });
+
+  it("TUI /coms-machines skips maxPeers prompt when enabling already-confirmed rexImported host", async () => {
+    const prompts: string[] = [];
+    const toggles: Array<{ alias: string; enabled: boolean }> = [];
+    const confirmedMachine: any = {
+      alias: "confirmed-box",
+      host: "192.168.10.44",
+      port: 22,
+      user: "alice",
+      backend: "podman",
+      maxPeers: 6,
+      enabled: false,
+      hasToken: true,
+      createdAt: "2026-12-22T00:00:00.000Z",
+      rexImported: true,
+      maxPeersConfirmed: true,
+      activePeers: 0,
+    };
+    let pass = 0;
+    const fakeCtx: any = {
+      hasUI: true,
+      ui: {
+        notify: () => {},
+        input: async (title: string) => {
+          prompts.push(title);
+          return "99";
+        },
+        confirm: async () => false,
+        custom: async () => null,
+      },
+    };
+    await openComsMachinesOverlay(
+      fakeCtx,
+      makeStubOverlayDeps({
+        listMachines: () => [confirmedMachine],
+        setMachineEnabled: async (alias, enabled) => {
+          toggles.push({ alias, enabled });
+          return {
+            ok: true,
+            machine: { ...confirmedMachine, alias, enabled },
+            disconnectedPeers: 0,
+          };
+        },
+        openOverlay: (async (_ctx: any, cfg: any) => {
+          pass++;
+          if (pass === 1) cfg.listSpec.onKey("e", cfg.listSpec.listItems()[0]);
+          return null;
+        }) as any,
+      }),
+    );
+
+    assert.equal(prompts.length, 0);
     assert.deepEqual(toggles, [{ alias: "confirmed-box", enabled: true }]);
-    assert.match(notices[1]?.message ?? "", /Enable cancelled/);
-    assert.match(notices[2]?.message ?? "", /enabled \(maxPeers=8\)/);
   });
 });

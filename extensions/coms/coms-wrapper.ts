@@ -67,6 +67,7 @@ import {
     findRemoteMachineForTeardown,
     hasEligiblePoolCapacity,
     isDismissedRexHost,
+    mergeRemoteMachineUpdate,
     mintRemoteMachineToken,
     normalizePeerPlacementPreference,
     normalizeRemoteMachineEntry,
@@ -3112,25 +3113,14 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 const idx = current.findIndex((m) => m.alias === input.alias);
                 if (idx === -1) return { ok: false, error: `Remote machine "${input.alias}" not found` };
                 const existing = current[idx]!;
-                const normalized = normalizeRemoteMachineEntry({
-                    alias: input.nextAlias !== undefined ? input.nextAlias : existing.alias,
-                    host: input.host !== undefined ? input.host : existing.host,
-                    port: input.port !== undefined ? input.port : existing.port,
-                    user: input.user !== undefined ? input.user : existing.user,
-                    identityFile: input.identityFile !== undefined ? input.identityFile : existing.identityFile,
-                    backend: existing.backend,
-                    maxPeers: input.maxPeers !== undefined ? input.maxPeers : existing.maxPeers,
-                    enabled: input.enabled !== undefined ? input.enabled : existing.enabled,
-                    tokenHash: existing.tokenHash,
-                    verifySourceIp: existing.verifySourceIp,
-                    createdAt: existing.createdAt,
-                    ...(existing.rexId ? { rexId: existing.rexId } : {}),
-                    ...(existing.rexHostId ? { rexHostId: existing.rexHostId } : {}),
-                    ...(existing.rexLabel ? { rexLabel: existing.rexLabel } : {}),
-                    ...(existing.rexImported ? { rexImported: true } : {}),
-                    ...((input.maxPeers !== undefined && existing.rexImported) || existing.maxPeersConfirmed
-                        ? { maxPeersConfirmed: true }
-                        : {}),
+                const normalized = mergeRemoteMachineUpdate(existing, {
+                    nextAlias: input.nextAlias,
+                    host: input.host,
+                    port: input.port,
+                    user: input.user,
+                    identityFile: input.identityFile,
+                    maxPeers: input.maxPeers,
+                    enabled: input.enabled,
                 });
                 if (!normalized.ok) return { ok: false, error: normalized.error };
                 const renamed = normalized.value.alias !== existing.alias;

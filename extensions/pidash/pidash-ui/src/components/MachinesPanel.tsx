@@ -509,11 +509,19 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
       return true;
     });
     if (importable.length === 0) {
-      notify(
-        disc.hosts.length > 0
-          ? `No new remote Rex machines to import (${disc.hosts.length} already configured)`
-          : "No remote Rex machines discovered",
-      );
+      if (disc.hosts.length === 0) {
+        notify("No remote Rex machines discovered");
+      } else {
+        const alreadyConfiguredCount = disc.hosts.filter((h) => h.alreadyConfigured).length;
+        const otherSkippedCount = disc.hosts.length - alreadyConfiguredCount;
+        const detail =
+          alreadyConfiguredCount > 0 && otherSkippedCount > 0
+            ? `${alreadyConfiguredCount} already configured, ${otherSkippedCount} skipped`
+            : alreadyConfiguredCount > 0
+              ? `${alreadyConfiguredCount} already configured`
+              : `${otherSkippedCount} skipped`;
+        notify(`No new remote Rex machines to import (${detail})`);
+      }
       return;
     }
     setRexImportPrompt({

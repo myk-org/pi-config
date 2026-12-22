@@ -871,13 +871,22 @@ export async function openComsMachinesOverlay(
           return true;
         });
         if (importable.length === 0) {
-          pendingNotice =
-            disc.hosts.length > 0
-              ? {
-                  message: `No new remote Rex machines to import (${disc.hosts.length} already configured).`,
-                  level: "info",
-                }
-              : { message: "No remote Rex machines discovered.", level: "info" };
+          if (disc.hosts.length === 0) {
+            pendingNotice = { message: "No remote Rex machines discovered.", level: "info" };
+          } else {
+            const alreadyConfiguredCount = disc.hosts.filter((h) => h.alreadyConfigured).length;
+            const otherSkippedCount = disc.hosts.length - alreadyConfiguredCount;
+            const detail =
+              alreadyConfiguredCount > 0 && otherSkippedCount > 0
+                ? `${alreadyConfiguredCount} already configured, ${otherSkippedCount} skipped`
+                : alreadyConfiguredCount > 0
+                  ? `${alreadyConfiguredCount} already configured`
+                  : `${otherSkippedCount} skipped`;
+            pendingNotice = {
+              message: `No new remote Rex machines to import (${detail}).`,
+              level: "info",
+            };
+          }
           continue;
         }
         const maxPeersByAlias: Record<string, number> = {};
@@ -886,29 +895,32 @@ export async function openComsMachinesOverlay(
         for (const host of importable) {
           const displayLabel = sanitizePeerText(host.label || host.alias, 40);
           const target = `${sanitizePeerText(host.user, 32)}@${sanitizePeerText(host.host, 64)}:${host.port}`;
-          const rawMaxPeers = await ctx.ui.input(
-            `Import Rex host "${displayLabel}" (${target}) — max peers [default: ${DEFAULT_REX_IMPORT_MAX_PEERS}]`,
-            `${DEFAULT_REX_IMPORT_MAX_PEERS} (Enter for default)`,
-          );
-          if (rawMaxPeers === undefined) {
-            pendingNotice = { message: "Rex import cancelled.", level: "info" };
-            aborted = true;
-            break;
+          let parsedMaxPeers: number | null = null;
+          for (;;) {
+            const rawMaxPeers = await ctx.ui.input(
+              `Import Rex host "${displayLabel}" (${target}) — max peers [default: ${DEFAULT_REX_IMPORT_MAX_PEERS}]`,
+              `${DEFAULT_REX_IMPORT_MAX_PEERS} (Enter for default)`,
+            );
+            if (rawMaxPeers === undefined) {
+              pendingNotice = { message: "Rex import cancelled.", level: "info" };
+              aborted = true;
+              break;
+            }
+            const candidate = rawMaxPeers.trim()
+              ? Number(rawMaxPeers.trim())
+              : DEFAULT_REX_IMPORT_MAX_PEERS;
+            if (Number.isInteger(candidate) && candidate >= 1 && candidate <= MAX_REMOTE_MAX_PEERS) {
+              parsedMaxPeers = candidate;
+              break;
+            }
+            try {
+              ctx.ui.notify(
+                `maxPeers must be an integer between 1 and ${MAX_REMOTE_MAX_PEERS}.`,
+                "error",
+              );
+            } catch {}
           }
-          const parsedMaxPeers = rawMaxPeers.trim()
-            ? Number(rawMaxPeers.trim())
-            : DEFAULT_REX_IMPORT_MAX_PEERS;
-          if (
-            !Number.isInteger(parsedMaxPeers) ||
-            parsedMaxPeers < 1 ||
-            parsedMaxPeers > MAX_REMOTE_MAX_PEERS
-          ) {
-            const msg = `maxPeers must be an integer between 1 and ${MAX_REMOTE_MAX_PEERS}.`;
-            try { ctx.ui.notify(msg, "error"); } catch {}
-            pendingNotice = { message: msg, level: "error" };
-            aborted = true;
-            break;
-          }
+          if (aborted || parsedMaxPeers === null) break;
           maxPeersByAlias[host.alias] = parsedMaxPeers;
           aliasesToImport.push(host.label);
         }
@@ -1144,19 +1156,29 @@ export async function openComsMachinesOverlay(
       const nextEnabled = !pending.machine.enabled;
       if (nextEnabled && pending.machine.rexImported === true && pending.machine.maxPeersConfirmed !== true) {
         const displayLabel = sanitizePeerText(pending.machine.alias, 40);
-        const rawMaxPeers = await ctx.ui.input(
-          `Enable "${displayLabel}" — max peers [current: ${pending.machine.maxPeers}]`,
-          `${pending.machine.maxPeers} (Enter to keep)`,
-        );
-        if (rawMaxPeers === undefined) {
-          pendingNotice = { message: `Enable cancelled for "${displayLabel}".`, level: "info" };
-          continue;
+        let parsedMaxPeers: number | null = null;
+        for (;;) {
+          const rawMaxPeers = await ctx.ui.input(
+            `Enable "${displayLabel}" — max peers [current: ${pending.machine.maxPeers}]`,
+            `${pending.machine.maxPeers} (Enter to keep)`,
+          );
+          if (rawMaxPeers === undefined) {
+            pendingNotice = { message: `Enable cancelled for "${displayLabel}".`, level: "info" };
+            break;
+          }
+          const candidate = rawMaxPeers.trim() ? Number(rawMaxPeers.trim()) : pending.machine.maxPeers;
+          if (Number.isInteger(candidate) && candidate >= 1 && candidate <= MAX_REMOTE_MAX_PEERS) {
+            parsedMaxPeers = candidate;
+            break;
+          }
+          try {
+            ctx.ui.notify(
+              `maxPeers must be an integer between 1 and ${MAX_REMOTE_MAX_PEERS}.`,
+              "error",
+            );
+          } catch {}
         }
-        const parsedMaxPeers = rawMaxPeers.trim() ? Number(rawMaxPeers.trim()) : pending.machine.maxPeers;
-        if (!Number.isInteger(parsedMaxPeers) || parsedMaxPeers < 1 || parsedMaxPeers > MAX_REMOTE_MAX_PEERS) {
-          const msg = `maxPeers must be an integer between 1 and ${MAX_REMOTE_MAX_PEERS}.`;
-          try { ctx.ui.notify(msg, "error"); } catch {}
-          pendingNotice = { message: msg, level: "error" };
+        if (parsedMaxPeers === null) {
           continue;
         }
         if (deps.updateMachine) {

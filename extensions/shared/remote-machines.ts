@@ -339,6 +339,50 @@ export function resolveRexImportMaxPeers(
     explicit: opts.hasExplicitScalar,
   };
 }
+
+export interface RemoteMachineUpdatePatch {
+  nextAlias?: unknown;
+  host?: unknown;
+  port?: unknown;
+  user?: unknown;
+  identityFile?: unknown;
+  backend?: unknown;
+  maxPeers?: unknown;
+  enabled?: unknown;
+  verifySourceIp?: unknown;
+}
+
+/**
+ * Merge a partial update onto an existing `RemoteMachineRecord` while preserving
+ * immutable token/creation fields, Rex import identity (`rexId`, `rexHostId`, `rexLabel`,
+ * `rexImported`), and setting `maxPeersConfirmed` when `maxPeers` is explicitly updated
+ * on a Rex-imported machine (#2027).
+ */
+export function mergeRemoteMachineUpdate(
+  existing: RemoteMachineRecord,
+  patch: RemoteMachineUpdatePatch,
+): { ok: true; value: RemoteMachineRecord } | { ok: false; error: string } {
+  return normalizeRemoteMachineEntry({
+    alias: patch.nextAlias !== undefined ? patch.nextAlias : existing.alias,
+    host: patch.host !== undefined ? patch.host : existing.host,
+    port: patch.port !== undefined ? patch.port : existing.port,
+    user: patch.user !== undefined ? patch.user : existing.user,
+    identityFile: patch.identityFile !== undefined ? patch.identityFile : existing.identityFile,
+    backend: patch.backend !== undefined ? patch.backend : existing.backend,
+    maxPeers: patch.maxPeers !== undefined ? patch.maxPeers : existing.maxPeers,
+    enabled: patch.enabled !== undefined ? patch.enabled : existing.enabled,
+    tokenHash: existing.tokenHash,
+    verifySourceIp: patch.verifySourceIp !== undefined ? patch.verifySourceIp : existing.verifySourceIp,
+    createdAt: existing.createdAt,
+    ...(existing.rexId ? { rexId: existing.rexId } : {}),
+    ...(existing.rexHostId ? { rexHostId: existing.rexHostId } : {}),
+    ...(existing.rexLabel ? { rexLabel: existing.rexLabel } : {}),
+    ...(existing.rexImported ? { rexImported: true } : {}),
+    ...((patch.maxPeers !== undefined && existing.rexImported) || existing.maxPeersConfirmed
+      ? { maxPeersConfirmed: true }
+      : {}),
+  });
+}
 export const DEFAULT_REMOTE_PROBE_TIMEOUT_MS = 20_000;
 export const DEFAULT_REMOTE_HUB_LEASE_MS = 0;
 
