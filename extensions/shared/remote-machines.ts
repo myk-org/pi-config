@@ -44,9 +44,20 @@ export type RexMissingEnd = "none" | "local" | "remote" | "both";
 
 export type RexReleaseChannel = "stable" | "preview" | "snapshot";
 
+export type RexUserActionReason =
+  | "version_mismatch"
+  | "local_outdated"
+  | "active_peers"
+  | "sudo_password_required"
+  | "unsupported_platform"
+  | "manual_restart_required"
+  | "version_still_mismatched"
+  | "restart_failed"
+  | (string & {});
+
 export interface RexUserAction {
   title: string;
-  reason: string;
+  reason: RexUserActionReason;
   summary: string;
   steps: string[];
   command: string;
@@ -61,6 +72,9 @@ export interface RemoteMachineRexStatus {
   localVersion: string | null;
   remoteVersion: string | null;
   apiRev: number | null;
+  localApiRev?: number | null;
+  localSupportedApiMin?: number | null;
+  localSupportedApiMax?: number | null;
   hostId?: string | null;
   error: string | null;
   versionMismatch?: boolean;
@@ -80,6 +94,7 @@ export type RexSyncStatus =
 export type RexSyncReason =
   | "up_to_date"
   | "synced"
+  | "local_outdated"
   | "active_peers"
   | "manual_restart_required"
   | "sudo_password_required"

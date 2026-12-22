@@ -248,7 +248,16 @@ export interface PidashApiDeps {
   sidecarPort?: number;
   statuspagePort?: number;
   piWsPort?: number;
-  getRexStatus?: () => { local?: { ok: boolean; version: string | null }; machines?: Record<string, RemoteMachineRexStatus> } | null;
+  getRexStatus?: () => {
+    local?: {
+      ok: boolean;
+      version: string | null;
+      apiRev?: number | null;
+      supportedApiMin?: number | null;
+      supportedApiMax?: number | null;
+    };
+    machines?: Record<string, RemoteMachineRexStatus>;
+  } | null;
   getRexPeerLogs?: () => Record<
     string,
     {
@@ -787,7 +796,13 @@ export function collectMachines(
   hubToken?: string;
   hubWsUrl?: string | null;
   inRex?: boolean;
-  localRex?: { ok: boolean; version: string | null } | null;
+  localRex?: {
+    ok: boolean;
+    version: string | null;
+    apiRev?: number | null;
+    supportedApiMin?: number | null;
+    supportedApiMax?: number | null;
+  } | null;
 } {
   // Stat-verify global settings once per request so cross-process `pi-ws-server` edits
   // are visible with 0ms staleness without clearing unrelated project-trust caches.

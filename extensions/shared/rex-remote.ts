@@ -86,6 +86,117 @@ export function inferRexReleaseChannel(version: string | null | undefined): RexR
   return "stable";
 }
 
+export interface ParsedRexVersionOutput {
+  version: string | null;
+  normalizedVersion: string | null;
+  apiRev: number | null;
+  supportedApiMin: number | null;
+  supportedApiMax: number | null;
+}
+
+function parseNonNegativeSafeInt(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+/** Parse multi-line `rex version` stdout including optional `api: revision <N> (supports <min> to <max>)`. */
+export function parseRexVersionOutput(stdout: string | null | undefined): ParsedRexVersionOutput {
+  if (typeof stdout !== "string") {
+    return { version: null, normalizedVersion: null, apiRev: null, supportedApiMin: null, supportedApiMax: null };
+  }
+  const lines = stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0) {
+    return { version: null, normalizedVersion: null, apiRev: null, supportedApiMin: null, supportedApiMax: null };
+  }
+
+  const firstLine = lines[0]!;
+  const version = /^api\s*:/i.test(firstLine) ? null : firstLine;
+  const normalizedVersion = normalizeRexVersion(version);
+
+  let apiRev: number | null = null;
+  let supportedApiMin: number | null = null;
+  let supportedApiMax: number | null = null;
+
+  const apiLine = lines.find((line) => /^api\s*:/i.test(line));
+  if (apiLine) {
+    const revMatch = apiLine.match(/\brevision\s+(-?\d+)\b/i);
+    apiRev = parseNonNegativeSafeInt(revMatch?.[1]);
+
+    const rangeMatch = apiLine.match(/\(\s*supports\s+(-?\d+)\s+to\s+(-?\d+)\s*\)/i);
+    if (rangeMatch) {
+      const min = parseNonNegativeSafeInt(rangeMatch[1]);
+      const max = parseNonNegativeSafeInt(rangeMatch[2]);
+      if (min !== null && max !== null && min <= max) {
+        supportedApiMin = min;
+        supportedApiMax = max;
+      }
+    }
+  }
+
+  return { version, normalizedVersion, apiRev, supportedApiMin, supportedApiMax };
+}
+
+export type RexApiCompatibility = "compatible" | "local_outdated" | "remote_outdated" | "unknown";
+
+/** Evaluate API revision compatibility between the local hub Rex CLI and a remote Rex server. */
+export function evaluateRexApiCompatibility(
+  local: Pick<RexLocalProbeResult, "supportedApiMin" | "supportedApiMax">,
+  remoteApiRev: number | null | undefined,
+): RexApiCompatibility {
+  if (
+    local.supportedApiMin == null ||
+    local.supportedApiMax == null ||
+    !Number.isFinite(local.supportedApiMin) ||
+    !Number.isFinite(local.supportedApiMax) ||
+    local.supportedApiMin > local.supportedApiMax ||
+    remoteApiRev == null ||
+    !Number.isFinite(remoteApiRev)
+  ) {
+    return "unknown";
+  }
+  if (remoteApiRev > local.supportedApiMax) return "local_outdated";
+  if (remoteApiRev < local.supportedApiMin) return "remote_outdated";
+  return "compatible";
+}
+
+function buildLocalOutdatedUserAction(opts: {
+  target: string;
+  alias?: string;
+  localVersion: string | null;
+  localSupportedApiMin: number;
+  localSupportedApiMax: number;
+  remoteVersion: string | null;
+  remoteApiRev: number;
+  channel: RexReleaseChannel;
+  context: "probe" | "sync_upstream_ahead";
+}): RexUserAction {
+  const upgradeChannel = opts.channel;
+  const hostLabel = opts.alias ? `${opts.alias} (${opts.target})` : opts.target;
+  const localVerLabel = opts.localVersion ?? "unknown";
+  const remoteVerLabel = opts.remoteVersion ?? "newer version";
+  const localUpgradeCmd = `TMP=$(mktemp /tmp/rex-install.XXXXXX.sh) && curl -fsSL ${REX_INSTALLER_URL} -o "$TMP" && sh "$TMP" --channel ${upgradeChannel}; rm -f -- "$TMP"`;
+  const verifyCmd = `rex version && rex -S ${opts.target} whoami --json`;
+  const summary =
+    opts.context === "sync_upstream_ahead"
+      ? `Upgraded remote Rex on ${hostLabel} to ${remoteVerLabel} (API revision ${opts.remoteApiRev}), which is newer than the local hub Rex ${localVerLabel} (supports API ${opts.localSupportedApiMin}..${opts.localSupportedApiMax}). Skipped remote restart so the running remote server stays reachable; upgrade Rex on the local hub host first.`
+      : `Local hub Rex ${localVerLabel} supports API revisions ${opts.localSupportedApiMin}..${opts.localSupportedApiMax}, while remote ${hostLabel} runs Rex ${remoteVerLabel} (API revision ${opts.remoteApiRev}). Upgrade Rex on the local hub host to restore compatibility.`;
+  return {
+    title: `Local hub Rex is outdated (supports API ${opts.localSupportedApiMin}..${opts.localSupportedApiMax}, remote requires ${opts.remoteApiRev})`,
+    reason: "local_outdated",
+    summary,
+    steps: [
+      `Upgrade Rex on the local hub host (${upgradeChannel} channel): ${localUpgradeCmd}`,
+      `Restart the local Rex server if one is running (e.g. systemctl --user restart rex.service or rex server stop && rex server start).`,
+      `Verify both ends are compatible: ${verifyCmd}`,
+    ],
+    command: localUpgradeCmd,
+  };
+}
+
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const SAFE_BLOCK_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
@@ -162,6 +273,9 @@ export interface RexNewBlockPayload {
 export interface RexLocalProbeResult {
   ok: boolean;
   version: string | null;
+  apiRev: number | null;
+  supportedApiMin: number | null;
+  supportedApiMax: number | null;
   command: string;
   exitCode: number;
   stderr: string;
@@ -808,6 +922,7 @@ export async function probeLocalRex(deps: RexDeps = {}): Promise<RexLocalProbeRe
   const command = formatRexCommand(bin, args);
   const res = await runRex(bin, args, { timeoutMs: deps.timeoutMs ?? 8_000, env: deps.env });
   const rawOk = res.exitCode === 0 && !res.notFound;
+  const parsed = parseRexVersionOutput(res.stdout);
   const firstLine = res.stdout.trim().split(/\r?\n/)[0]?.trim() || null;
   const combinedLower = `${res.stdout}\n${res.stderr}`.toLowerCase();
   const isSuperlogicalRex =
@@ -822,11 +937,26 @@ export async function probeLocalRex(deps: RexDeps = {}): Promise<RexLocalProbeRe
     : res.stderr.trim();
   const notFound = Boolean(res.notFound) || res.exitCode === 127 || wrongBinary;
   const exitCode = wrongBinary ? 1 : res.exitCode;
+  const apiRev = ok ? parsed.apiRev : null;
+  const supportedApiMin = ok ? parsed.supportedApiMin : null;
+  const supportedApiMax = ok ? parsed.supportedApiMax : null;
   const log = deps.logger ?? defaultLog;
-  log.debug?.("rex_local_probe", { ok, version: firstLine, exitCode, notFound, wrongBinary });
+  log.debug?.("rex_local_probe", {
+    ok,
+    version: parsed.version ?? firstLine,
+    apiRev,
+    supportedApiMin,
+    supportedApiMax,
+    exitCode,
+    notFound,
+    wrongBinary,
+  });
   return {
     ok,
-    version: ok ? firstLine : null,
+    version: ok ? parsed.version : null,
+    apiRev,
+    supportedApiMin,
+    supportedApiMax,
     command,
     exitCode,
     stderr,
@@ -920,6 +1050,149 @@ export async function probeRexBothEnds(
       const localNormalizedVersion = normalizeRexVersion(local.version);
       const remoteNormalizedVersion = normalizeRexVersion(remote.version);
       const channel = inferRexReleaseChannel(localNormalizedVersion);
+      const apiCompat = evaluateRexApiCompatibility(local, remote.apiRev);
+      const localApiFields = {
+        localApiRev: local.apiRev,
+        localSupportedApiMin: local.supportedApiMin,
+        localSupportedApiMax: local.supportedApiMax,
+      };
+
+      if (apiCompat === "compatible") {
+        if (localNormalizedVersion && remoteNormalizedVersion && localNormalizedVersion !== remoteNormalizedVersion) {
+          (deps.logger ?? defaultLog).debug?.("rex_both_ends_version_diff_api_compatible", {
+            target,
+            localVersion: localNormalizedVersion,
+            remoteVersion: remoteNormalizedVersion,
+            localApiRev: local.apiRev,
+            localSupportedApiMin: local.supportedApiMin,
+            localSupportedApiMax: local.supportedApiMax,
+            remoteApiRev: remote.apiRev,
+            channel,
+          });
+        }
+        return {
+          ok: true,
+          target,
+          localOk: true,
+          remoteOk: true,
+          missing: "none",
+          localVersion: local.version,
+          remoteVersion: remote.version,
+          localNormalizedVersion,
+          remoteNormalizedVersion,
+          versionMismatch: false,
+          channel,
+          userAction: null,
+          apiRev: remote.apiRev,
+          ...localApiFields,
+          hostId: remote.hostId,
+          command: remote.command,
+          exitCode: 0,
+          stderr: "",
+          error: null,
+        };
+      }
+
+      if (apiCompat === "local_outdated") {
+        const remoteChannel = remoteNormalizedVersion ? inferRexReleaseChannel(remoteNormalizedVersion) : channel;
+        const userAction = buildLocalOutdatedUserAction({
+          target,
+          alias: machine.alias,
+          localVersion: localNormalizedVersion,
+          localSupportedApiMin: local.supportedApiMin!,
+          localSupportedApiMax: local.supportedApiMax!,
+          remoteVersion: remoteNormalizedVersion,
+          remoteApiRev: remote.apiRev!,
+          channel: remoteChannel,
+          context: "probe",
+        });
+        const error = [
+          `Local hub Rex is outdated for ${target}: local=${localNormalizedVersion ?? "unknown"} (supports API ${local.supportedApiMin}..${local.supportedApiMax}), remote=${remoteNormalizedVersion ?? "unknown"} (API revision ${remote.apiRev}).`,
+          `Upgrade Rex on the local hub host (${remoteChannel} channel): ${userAction.command}`,
+        ].join("\n");
+        (deps.logger ?? defaultLog).warn?.("rex_both_ends_local_outdated", {
+          target,
+          localVersion: localNormalizedVersion,
+          remoteVersion: remoteNormalizedVersion,
+          localApiRev: local.apiRev,
+          localSupportedApiMin: local.supportedApiMin,
+          localSupportedApiMax: local.supportedApiMax,
+          remoteApiRev: remote.apiRev,
+          channel: remoteChannel,
+        });
+        return {
+          ok: false,
+          target,
+          localOk: true,
+          remoteOk: true,
+          missing: "none",
+          localVersion: local.version,
+          remoteVersion: remote.version,
+          localNormalizedVersion,
+          remoteNormalizedVersion,
+          versionMismatch: true,
+          channel: remoteChannel,
+          userAction,
+          apiRev: remote.apiRev,
+          ...localApiFields,
+          hostId: remote.hostId,
+          command: remote.command,
+          exitCode: 0,
+          stderr: "",
+          error,
+        };
+      }
+
+      if (apiCompat === "remote_outdated") {
+        const installCmd = `rex server install --channel ${channel} ${target}`;
+        const userAction: RexUserAction = {
+          title: `Rex version mismatch (local ${localNormalizedVersion ?? "unknown"} vs remote ${remoteNormalizedVersion ?? "unknown"})`,
+          reason: "version_mismatch",
+          summary: `Local hub runs Rex ${localNormalizedVersion ?? "unknown"} (${channel}, supports API ${local.supportedApiMin}..${local.supportedApiMax}) while remote ${target} runs older Rex ${remoteNormalizedVersion ?? "unknown"} (API revision ${remote.apiRev}). Sync or upgrade remote Rex so both ends are compatible.`,
+          steps: [
+            `Click "Sync Rex" in PiDash (or press u in /coms-machines) to upgrade and restart remote Rex automatically.`,
+            `Or run from the local hub: ${installCmd}`,
+            `Verify both ends match: rex -S ${target} whoami --json`,
+          ],
+          command: installCmd,
+        };
+        const error = [
+          `Rex API revision mismatch on ${target}: local=${localNormalizedVersion ?? "unknown"} (${channel}, supports API ${local.supportedApiMin}..${local.supportedApiMax}), remote=${remoteNormalizedVersion ?? "unknown"} (API revision ${remote.apiRev}).`,
+          `Run Sync Rex (machines.sync_rex) or upgrade remote Rex: ${installCmd}`,
+        ].join("\n");
+        (deps.logger ?? defaultLog).warn?.("rex_both_ends_version_mismatch", {
+          target,
+          localVersion: localNormalizedVersion,
+          remoteVersion: remoteNormalizedVersion,
+          localApiRev: local.apiRev,
+          localSupportedApiMin: local.supportedApiMin,
+          localSupportedApiMax: local.supportedApiMax,
+          channel,
+          apiRev: remote.apiRev,
+        });
+        return {
+          ok: false,
+          target,
+          localOk: true,
+          remoteOk: true,
+          missing: "none",
+          localVersion: local.version,
+          remoteVersion: remote.version,
+          localNormalizedVersion,
+          remoteNormalizedVersion,
+          versionMismatch: true,
+          channel,
+          userAction,
+          apiRev: remote.apiRev,
+          ...localApiFields,
+          hostId: remote.hostId,
+          command: remote.command,
+          exitCode: 0,
+          stderr: "",
+          error,
+        };
+      }
+
       const versionMismatch = Boolean(
         localNormalizedVersion &&
           remoteNormalizedVersion &&
@@ -963,6 +1236,7 @@ export async function probeRexBothEnds(
           channel,
           userAction,
           apiRev: remote.apiRev,
+          ...localApiFields,
           hostId: remote.hostId,
           command: remote.command,
           exitCode: 0,
@@ -984,6 +1258,7 @@ export async function probeRexBothEnds(
         channel,
         userAction: null,
         apiRev: remote.apiRev,
+        ...localApiFields,
         hostId: remote.hostId,
         command: remote.command,
         exitCode: 0,
@@ -1014,6 +1289,9 @@ export async function probeRexBothEnds(
       localVersion: local.version,
       remoteVersion: null,
       apiRev: null,
+      localApiRev: local.apiRev,
+      localSupportedApiMin: local.supportedApiMin,
+      localSupportedApiMax: local.supportedApiMax,
       command: remote.command,
       exitCode: remote.exitCode,
       stderr: remote.stderr,
@@ -1058,6 +1336,9 @@ export async function probeRexBothEnds(
     localVersion: null,
     remoteVersion: null,
     apiRev: null,
+    localApiRev: null,
+    localSupportedApiMin: null,
+    localSupportedApiMax: null,
     command: local.command,
     exitCode: local.exitCode,
     stderr: local.stderr,
@@ -3677,7 +3958,12 @@ function buildRemoteRexInspectScript(): string {
     '  fi',
     'fi',
     'REX_DISK_VER=""',
-    'if [ -n "$REX_BIN" ]; then REX_DISK_VER=$("$REX_BIN" version 2>/dev/null | head -n 1 || true); fi',
+    'REX_DISK_API=""',
+    'if [ -n "$REX_BIN" ]; then',
+    '  REX_DISK_OUT=$("$REX_BIN" version 2>/dev/null || true)',
+    '  REX_DISK_VER=$(printf "%s\\n" "$REX_DISK_OUT" | head -n 1 || true)',
+    '  REX_DISK_API=$(printf "%s\\n" "$REX_DISK_OUT" | sed -n \'/^[[:space:]]*[Aa][Pp][Ii]:/{p;q;}\' || true)',
+    'fi',
     'IS_USER_LOCAL=0',
     'if [ -n "$REX_REAL_BIN" ]; then',
     '  case "$REX_REAL_BIN" in',
@@ -3717,6 +4003,7 @@ function buildRemoteRexInspectScript(): string {
     'printf "REX_BIN=%s\\n" "$REX_BIN"',
     'printf "REX_REAL_BIN=%s\\n" "$REX_REAL_BIN"',
     'printf "REX_DISK_VER=%s\\n" "$REX_DISK_VER"',
+    'printf "REX_DISK_API=%s\\n" "$REX_DISK_API"',
     'printf "IS_USER_LOCAL=%s\\n" "$IS_USER_LOCAL"',
     'printf "PKG_KIND=%s\\n" "$PKG_KIND"',
     'printf "PKG_MGR=%s\\n" "$PKG_MGR"',
@@ -3727,6 +4014,16 @@ function buildRemoteRexInspectScript(): string {
     'printf "HAS_SYSTEMD_RUN=%s\\n" "$HAS_SYSTEMD_RUN"',
     'printf "HAS_DOWNLOADER=%s\\n" "$HAS_DOWNLOADER"',
   ].join("\n");
+}
+
+function buildPostUpgradeVersionLines(versionCmd: string): string[] {
+  return [
+    `NEW_REX_OUT=$(${versionCmd})`,
+    'NEW_REX_VER=$(printf "%s\\n" "$NEW_REX_OUT" | head -n 1 || true)',
+    'NEW_REX_API=$(printf "%s\\n" "$NEW_REX_OUT" | sed -n \'/^[[:space:]]*[Aa][Pp][Ii]:/{p;q;}\' || true)',
+    'printf "NEW_REX_VER=%s\\n" "$NEW_REX_VER"',
+    'printf "NEW_REX_API=%s\\n" "$NEW_REX_API"',
+  ];
 }
 
 function buildInstallerDownloadAndExecLines(
@@ -3746,8 +4043,7 @@ function buildInstallerDownloadAndExecLines(
     `elif command -v wget >/dev/null 2>&1; then wget -qO "$TMP" ${quotedUrl};`,
     'else echo "Neither curl nor wget is available on remote host" >&2; exit 127; fi',
     `${execCmd} "$TMP"${flagsPart} --channel ${quotedChannel}`,
-    `NEW_REX_VER=$(${versionProbeExpr})`,
-    'printf "NEW_REX_VER=%s\\n" "$NEW_REX_VER"',
+    ...buildPostUpgradeVersionLines(versionProbeExpr),
   ].join("\n");
 }
 
@@ -3900,6 +4196,48 @@ export async function syncRemoteRexViaRex(
     };
   }
 
+  if (evaluateRexApiCompatibility(local, remote.apiRev) === "local_outdated") {
+    const remoteChannel = remoteNormBefore ? inferRexReleaseChannel(remoteNormBefore) : channel;
+    const userAction = buildLocalOutdatedUserAction({
+      target,
+      alias: machine.alias,
+      localVersion: localNorm,
+      localSupportedApiMin: local.supportedApiMin!,
+      localSupportedApiMax: local.supportedApiMax!,
+      remoteVersion: remoteNormBefore,
+      remoteApiRev: remote.apiRev!,
+      channel: remoteChannel,
+      context: "probe",
+    });
+    logger.warn?.("rex_sync_local_outdated", {
+      alias: machine.alias,
+      target,
+      localVersion: localNorm,
+      localApiRev: local.apiRev,
+      localSupportedApiMin: local.supportedApiMin,
+      localSupportedApiMax: local.supportedApiMax,
+      remoteVersion: remoteNormBefore,
+      remoteApiRev: remote.apiRev,
+      channel: remoteChannel,
+      context: "probe",
+    });
+    return {
+      ok: false,
+      alias: machine.alias,
+      target,
+      status: "user_action_required",
+      reason: "local_outdated",
+      localVersion: localNorm,
+      remoteVersionBefore: remoteNormBefore,
+      remoteVersionAfter: remoteNormBefore,
+      channel,
+      restarted: false,
+      userAction,
+      error: userAction.summary,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
   const activePeers = Array.from(
     new Set((opts.activePeerNames ?? []).map((p) => String(p).trim()).filter(Boolean)),
   );
@@ -4017,8 +4355,17 @@ export async function syncRemoteRexViaRex(
     channel,
   });
 
-  const alreadyUpgradedOnDisk = Boolean(localNorm && diskNormBefore && diskNormBefore === localNorm);
+  const diskBeforeParsed = parseRexVersionOutput(
+    [inspectKv.get("REX_DISK_VER") ?? "", inspectKv.get("REX_DISK_API") ?? ""].filter(Boolean).join("\n"),
+  );
+  const diskBeforeCompat = evaluateRexApiCompatibility(local, diskBeforeParsed.apiRev);
+  const alreadyUpgradedOnDisk = Boolean(
+    diskNormBefore &&
+      ((localNorm && diskNormBefore === localNorm) ||
+        (diskNormBefore !== remoteNormBefore && diskBeforeCompat === "compatible")),
+  );
   const remoteChannel = inferRexReleaseChannel(remoteNormBefore);
+  let expectedDiskVer: string | null = alreadyUpgradedOnDisk ? diskNormBefore : localNorm;
 
   if (!alreadyUpgradedOnDisk) {
     let upgradeScript: string | null = null;
@@ -4059,7 +4406,7 @@ export async function syncRemoteRexViaRex(
         channel,
         "sh",
         "--user",
-        '"$HOME/.local/bin/rex" version 2>/dev/null | head -n 1 || rex version 2>/dev/null | head -n 1 || true',
+        '"$HOME/.local/bin/rex" version 2>/dev/null || rex version 2>/dev/null || true',
       );
     } else if (installKind === "rpm" || installKind === "deb") {
       if (!canSudo) {
@@ -4138,22 +4485,20 @@ export async function syncRemoteRexViaRex(
           channel,
           `${sudoPrefix}sh`,
           "",
-          'rex version 2>/dev/null | head -n 1 || true',
+          'rex version 2>/dev/null || true',
         );
       } else if (installKind === "rpm") {
         upgradeScript = [
           "set -eu",
           `${sudoPrefix}dnf upgrade -y --refresh rex`,
-          'NEW_REX_VER=$(rex version 2>/dev/null | head -n 1 || true)',
-          'printf "NEW_REX_VER=%s\\n" "$NEW_REX_VER"',
+          ...buildPostUpgradeVersionLines('rex version 2>/dev/null || true'),
         ].join("\n");
       } else {
         upgradeScript = [
           "set -eu",
           `${sudoPrefix}apt-get update`,
           `${sudoPrefix}apt-get install -y rex`,
-          'NEW_REX_VER=$(rex version 2>/dev/null | head -n 1 || true)',
-          'printf "NEW_REX_VER=%s\\n" "$NEW_REX_VER"',
+          ...buildPostUpgradeVersionLines('rex version 2>/dev/null || true'),
         ].join("\n");
       }
     } else {
@@ -4221,8 +4566,72 @@ export async function syncRemoteRexViaRex(
     }
 
     const upgradeKv = parseKeyValues(upgradeRes.stdout);
+    const newDiskParsed = parseRexVersionOutput(
+      [upgradeKv.get("NEW_REX_VER") ?? "", upgradeKv.get("NEW_REX_API") ?? ""].filter(Boolean).join("\n"),
+    );
     const diskAfter = normalizeRexVersion(upgradeKv.get("NEW_REX_VER"));
-    if (localNorm && (!diskAfter || diskAfter !== localNorm)) {
+    const diskCompat = evaluateRexApiCompatibility(local, newDiskParsed.apiRev);
+    if (diskCompat === "compatible") {
+      if (localNorm && diskAfter && diskAfter !== localNorm) {
+        logger.debug?.("rex_sync_disk_version_diff_api_compatible", {
+          alias: machine.alias,
+          target,
+          localVersion: localNorm,
+          actualOnDisk: diskAfter,
+          localApiRev: local.apiRev,
+          localSupportedApiMin: local.supportedApiMin,
+          localSupportedApiMax: local.supportedApiMax,
+          remoteApiRev: newDiskParsed.apiRev,
+          installKind,
+        });
+      }
+      expectedDiskVer = diskAfter ?? localNorm;
+    } else if (diskCompat === "local_outdated") {
+      const upgradeChannel = diskAfter ? inferRexReleaseChannel(diskAfter) : channel;
+      const userAction = buildLocalOutdatedUserAction({
+        target,
+        alias: machine.alias,
+        localVersion: localNorm,
+        localSupportedApiMin: local.supportedApiMin!,
+        localSupportedApiMax: local.supportedApiMax!,
+        remoteVersion: diskAfter,
+        remoteApiRev: newDiskParsed.apiRev!,
+        channel: upgradeChannel,
+        context: "sync_upstream_ahead",
+      });
+      logger.warn?.("rex_sync_local_outdated", {
+        alias: machine.alias,
+        target,
+        localVersion: localNorm,
+        localApiRev: local.apiRev,
+        localSupportedApiMin: local.supportedApiMin,
+        localSupportedApiMax: local.supportedApiMax,
+        actualOnDisk: diskAfter,
+        remoteApiRev: newDiskParsed.apiRev,
+        installKind,
+        channel: upgradeChannel,
+        context: "sync_upstream_ahead",
+      });
+      return {
+        ok: false,
+        alias: machine.alias,
+        target,
+        status: "user_action_required",
+        reason: "local_outdated",
+        localVersion: localNorm,
+        remoteVersionBefore: remoteNormBefore,
+        remoteVersionAfter: diskAfter,
+        channel,
+        installKind,
+        restarted: false,
+        userAction,
+        error: userAction.summary,
+        durationMs: Date.now() - startedAt,
+      };
+    } else if (
+      diskCompat === "remote_outdated" ||
+      (diskCompat === "unknown" && localNorm && (!diskAfter || diskAfter !== localNorm))
+    ) {
       const installCmd = `rex server install --channel ${channel} ${target}`;
       const userAction: RexUserAction = {
         title: `On-disk Rex version still mismatches on ${machine.alias}`,
@@ -4240,6 +4649,7 @@ export async function syncRemoteRexViaRex(
         target,
         expected: localNorm,
         actualOnDisk: diskAfter,
+        remoteApiRev: newDiskParsed.apiRev,
         installKind,
       });
       return {
@@ -4345,13 +4755,21 @@ export async function syncRemoteRexViaRex(
     if (polled.ok) {
       const polledNorm = normalizeRexVersion(polled.version);
       lastSeenRemoteVer = polledNorm;
-      if (localNorm && polledNorm && polledNorm === localNorm) {
+      const exactMatch = Boolean(localNorm && polledNorm && polledNorm === localNorm);
+      const compatibleUpgradedMatch = Boolean(
+        evaluateRexApiCompatibility(local, polled.apiRev) === "compatible" &&
+          polledNorm &&
+          expectedDiskVer &&
+          polledNorm === expectedDiskVer,
+      );
+      if (exactMatch || compatibleUpgradedMatch) {
         logger.info?.("rex_sync_completed", {
           alias: machine.alias,
           target,
           localVersion: localNorm,
           remoteVersionBefore: remoteNormBefore,
           remoteVersionAfter: polledNorm,
+          remoteApiRev: polled.apiRev,
           installKind,
           attempts,
           durationMs: Date.now() - startedAt,

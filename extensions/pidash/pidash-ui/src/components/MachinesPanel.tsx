@@ -333,9 +333,11 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
         notify(
           machineStatus.ok
             ? `Rex ready on both ends for ${alias}`
-            : machineStatus.versionMismatch
-              ? `Rex version mismatch on ${alias} (local ${machineStatus.localNormalizedVersion ?? "?"} vs remote ${machineStatus.remoteNormalizedVersion ?? "?"})`
-              : `Rex missing (${machineStatus.missing}) for ${alias}`,
+            : machineStatus.userAction?.reason === "local_outdated"
+              ? `Local hub Rex is outdated for ${alias} — upgrade Rex on the local hub host`
+              : machineStatus.versionMismatch
+                ? `Rex version mismatch on ${alias} (local ${machineStatus.localNormalizedVersion ?? "?"} vs remote ${machineStatus.remoteNormalizedVersion ?? "?"})`
+                : `Rex missing (${machineStatus.missing}) for ${alias}`,
           machineStatus.ok ? "info" : "error",
         );
       }
@@ -751,6 +753,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
             const versionMismatch = Boolean(rexStatus?.versionMismatch || m.versionMismatch);
             const channel = rexStatus?.channel ?? m.channel ?? syncResult?.channel;
             const userAction = syncResult?.userAction ?? rexStatus?.userAction ?? m.userAction ?? null;
+            const isLocalOutdated = userAction?.reason === "local_outdated" || syncResult?.reason === "local_outdated";
             const userActionOpen = openUserActionByAlias[m.alias] === true;
             const forceRestartPrompt = pendingForceRestartByAlias[m.alias];
             const livePeers = Array.isArray(m.livePeers) ? m.livePeers : [];
@@ -770,19 +773,21 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                     title={m.enabled ? "Enabled" : "Disabled"}
                   />
                   <span className="font-medium text-foreground truncate flex-1">{m.alias}</span>
-                  {versionMismatch && (
+                  {(versionMismatch || isLocalOutdated) && (
                     <span
                       data-testid={`rex-mismatch-badge-${m.alias}`}
                       className="inline-flex items-center gap-0.5 px-1 py-0 rounded border border-amber-500/40 bg-amber-500/15 text-[9px] text-amber-700 dark:text-amber-300 shrink-0"
                       title={
-                        rexStatus?.localNormalizedVersion && rexStatus?.remoteNormalizedVersion
-                          ? `Local Rex ${rexStatus.localNormalizedVersion} vs remote ${rexStatus.remoteNormalizedVersion}`
-                          : "Rex version mismatch"
+                        isLocalOutdated
+                          ? "Remote Rex API revision is newer than the local hub host supports — upgrade Rex on the local hub host"
+                          : rexStatus?.localNormalizedVersion && rexStatus?.remoteNormalizedVersion
+                            ? `Local Rex ${rexStatus.localNormalizedVersion} vs remote ${rexStatus.remoteNormalizedVersion}`
+                            : "Rex version mismatch"
                       }
                     >
                       <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
                       <span>
-                        Rex mismatch
+                        {isLocalOutdated ? "Hub Rex outdated" : "Rex mismatch"}
                         {channel ? ` · ${channel}` : ""}
                       </span>
                     </span>
@@ -887,7 +892,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                       <span>{syncingAlias === m.alias ? "Syncing…" : "Sync image"}</span>
                     </button>
                   )}
-                  {enabled && sendRaw && (
+                  {enabled && sendRaw && !isLocalOutdated && (
                     <button
                       type="button"
                       data-testid="remote-machine-sync-rex-btn"
@@ -1183,7 +1188,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                       "rounded border px-1.5 py-1 text-[9.5px] space-y-0.5 break-words whitespace-pre-wrap",
                       rexStatus.ok
                         ? "border-green-500/30 bg-green-500/10 text-green-700 dark:text-green-300"
-                        : versionMismatch
+                        : versionMismatch || isLocalOutdated
                           ? "border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200"
                           : "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300",
                     )}

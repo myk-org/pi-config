@@ -656,7 +656,13 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     "machines_update",
   ]);
   const rexStatusCache: {
-    local?: { ok: boolean; version: string | null };
+    local?: {
+      ok: boolean;
+      version: string | null;
+      apiRev?: number | null;
+      supportedApiMin?: number | null;
+      supportedApiMax?: number | null;
+    };
     machines: Record<string, RemoteMachineRexStatus>;
   } = { machines: {} };
   const rexPeerLogsCache: Record<string, RexPeerLogsCacheEntry> = {};
@@ -689,10 +695,24 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
         .catch(() => null);
       if (!listRes || listRes.enabled !== true) return;
       const localRes = await hubClient
-        .rpc<{ local?: { ok?: boolean; version?: string | null } }>("machines", "rex_status", {})
+        .rpc<{
+          local?: {
+            ok?: boolean;
+            version?: string | null;
+            apiRev?: number | null;
+            supportedApiMin?: number | null;
+            supportedApiMax?: number | null;
+          };
+        }>("machines", "rex_status", {})
         .catch(() => null);
       if (localRes?.local && typeof localRes.local.ok === "boolean") {
-        rexStatusCache.local = { ok: localRes.local.ok, version: localRes.local.version ?? null };
+        rexStatusCache.local = {
+          ok: localRes.local.ok,
+          version: localRes.local.version ?? null,
+          ...(localRes.local.apiRev !== undefined ? { apiRev: localRes.local.apiRev } : {}),
+          ...(localRes.local.supportedApiMin !== undefined ? { supportedApiMin: localRes.local.supportedApiMin } : {}),
+          ...(localRes.local.supportedApiMax !== undefined ? { supportedApiMax: localRes.local.supportedApiMax } : {}),
+        };
       }
       const machines = Array.isArray(listRes.machines) ? listRes.machines : [];
       for (const m of machines) {
@@ -790,7 +810,13 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
           rpcMethod === "update" && isRemoteBrowser ? redactMachinesUpdateDataForRemote(data) : data;
         if (rpcMethod === "rex_status") {
           if (data?.local && typeof data.local.ok === "boolean") {
-            rexStatusCache.local = { ok: data.local.ok, version: data.local.version ?? null };
+            rexStatusCache.local = {
+              ok: data.local.ok,
+              version: data.local.version ?? null,
+              ...(data.local.apiRev !== undefined ? { apiRev: data.local.apiRev } : {}),
+              ...(data.local.supportedApiMin !== undefined ? { supportedApiMin: data.local.supportedApiMin } : {}),
+              ...(data.local.supportedApiMax !== undefined ? { supportedApiMax: data.local.supportedApiMax } : {}),
+            };
           }
           if (data?.machine && typeof params.alias === "string") {
             rexStatusCache.machines[params.alias] = data.machine as RemoteMachineRexStatus;

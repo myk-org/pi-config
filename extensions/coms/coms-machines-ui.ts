@@ -183,9 +183,15 @@ export function formatComsMachinesPlainText(
     const imgSummary = m.imageStatus
       ? ` · img:${m.imageStatus.syncState}${m.imageStatus.targetImage ? ` (${sanitizePeerText(m.imageStatus.targetImage, 64)})` : ""}`
       : "";
-    const rexMismatchSummary = m.rexStatus?.versionMismatch
-      ? ` · rex:mismatch (${sanitizePeerText(m.rexStatus.localNormalizedVersion ?? "?", 32)}!=${sanitizePeerText(m.rexStatus.remoteNormalizedVersion ?? "?", 32)})`
-      : "";
+    const localVer = sanitizePeerText(m.rexStatus?.localNormalizedVersion ?? "?", 32);
+    const remoteVer = sanitizePeerText(m.rexStatus?.remoteNormalizedVersion ?? "?", 32);
+    const isLocalOutdated = m.rexStatus?.userAction?.reason === "local_outdated";
+    const rexMismatchSummary =
+      m.rexStatus?.versionMismatch || isLocalOutdated
+        ? isLocalOutdated
+          ? ` · rex:hub-outdated (local ${localVer} vs remote ${remoteVer})`
+          : ` · rex:mismatch (${localVer}!=${remoteVer})`
+        : "";
     const userActionSuffix =
       m.rexStatus?.userAction?.command
         ? `\n    action: ${m.rexStatus.userAction.title} — ${m.rexStatus.userAction.command}`
@@ -216,16 +222,22 @@ function formatRexUserActionLines(action: RexUserAction): string[] {
 }
 
 function formatProbeSummaryLines(res: RemoteMachineProbeResult): string[] {
+  const localApiSuffix =
+    res.rexStatus?.localApiRev != null
+      ? res.rexStatus.localSupportedApiMin != null && res.rexStatus.localSupportedApiMax != null
+        ? ` · api rev ${res.rexStatus.localApiRev} (${res.rexStatus.localSupportedApiMin}..${res.rexStatus.localSupportedApiMax})`
+        : ` · api rev ${res.rexStatus.localApiRev}`
+      : "";
   const lines: string[] = [
     `Machine     ${sanitizePeerText(res.alias, 32)} (${res.backend} · rex)`,
     `Overall     ${res.ok ? "OK — ready for remote spawns" : "FAILED"}`,
     ...(res.rexStatus
       ? [
-          `Rex local   ${res.rexStatus.localOk ? `ok (${sanitizePeerText(res.rexStatus.localVersion ?? "installed", 40)})` : "MISSING"}`,
-          `Rex remote  ${res.rexStatus.remoteOk === true ? `ok (${sanitizePeerText(res.rexStatus.remoteVersion ?? "connected", 40)}${res.rexStatus.apiRev ? ` · api rev ${res.rexStatus.apiRev}` : ""})` : res.rexStatus.remoteOk === false ? "MISSING/UNREACHABLE" : "not probed (local rex missing)"}`,
+          `Rex local   ${res.rexStatus.localOk ? `ok (${sanitizePeerText(res.rexStatus.localVersion ?? "installed", 40)}${localApiSuffix})` : "MISSING"}`,
+          `Rex remote  ${res.rexStatus.remoteOk === true ? `ok (${sanitizePeerText(res.rexStatus.remoteVersion ?? "connected", 40)}${res.rexStatus.apiRev != null ? ` · api rev ${res.rexStatus.apiRev}` : ""})` : res.rexStatus.remoteOk === false ? "MISSING/UNREACHABLE" : "not probed (local rex missing)"}`,
           ...(res.rexStatus.versionMismatch
             ? [
-                `Rex match   MISMATCH (local ${sanitizePeerText(res.rexStatus.localNormalizedVersion ?? "?", 40)} vs remote ${sanitizePeerText(res.rexStatus.remoteNormalizedVersion ?? "?", 40)}${res.rexStatus.channel ? ` · channel ${res.rexStatus.channel}` : ""})`,
+                `Rex match   ${res.rexStatus.userAction?.reason === "local_outdated" ? "LOCAL HUB OUTDATED" : "MISMATCH"} (local ${sanitizePeerText(res.rexStatus.localNormalizedVersion ?? "?", 40)} vs remote ${sanitizePeerText(res.rexStatus.remoteNormalizedVersion ?? "?", 40)}${res.rexStatus.channel ? ` · channel ${res.rexStatus.channel}` : ""})`,
               ]
             : []),
         ]
@@ -392,7 +404,7 @@ async function showMachineDetailModal(
       if (rexSt.versionMismatch) {
         rows.push([
           "Rex match",
-          `MISMATCH (local ${sanitizePeerText(rexSt.localNormalizedVersion ?? "?", 40)} vs remote ${sanitizePeerText(rexSt.remoteNormalizedVersion ?? "?", 40)}${rexSt.channel ? ` · ${rexSt.channel}` : ""})`,
+          `${rexSt.userAction?.reason === "local_outdated" ? "LOCAL HUB OUTDATED" : "MISMATCH"} (local ${sanitizePeerText(rexSt.localNormalizedVersion ?? "?", 40)} vs remote ${sanitizePeerText(rexSt.remoteNormalizedVersion ?? "?", 40)}${rexSt.channel ? ` · ${rexSt.channel}` : ""})`,
         ]);
       }
       if (rexSt.userAction) {
@@ -653,7 +665,14 @@ export async function openComsMachinesOverlay(
               row.enabled ? theme.fg("success", "enabled") : theme.fg("muted", "disabled"),
               theme.fg("accent", "🐳 podman"),
               theme.fg("dim", `peers:${row.activePeers}/${row.maxPeers}`),
-              ...(rexSt?.versionMismatch ? [theme.fg("warning", "rex:mismatch")] : []),
+              ...(rexSt?.versionMismatch || rexSt?.userAction?.reason === "local_outdated"
+                ? [
+                    theme.fg(
+                      "warning",
+                      rexSt.userAction?.reason === "local_outdated" ? "rex:hub-outdated" : "rex:mismatch",
+                    ),
+                  ]
+                : []),
               ...(imgBadge ? [imgBadge] : []),
               ...(probe ? [probe.ok ? theme.fg("success", "probe:ok") : theme.fg("error", "probe:fail")] : []),
             ],

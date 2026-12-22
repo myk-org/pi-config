@@ -178,6 +178,87 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
     );
   });
 
+  it("renders Hub Rex outdated badge, hides Sync Rex, keeps Check Rex, and shows collapsible local_outdated User Action (#2015)", async () => {
+    const localUpgradeCmd =
+      'TMP=$(mktemp /tmp/rex-install.XXXXXX.sh) && curl -fsSL https://pkgs.superlogical.com/rex/install.sh -o "$TMP" && sh "$TMP" --channel preview; rm -f -- "$TMP"';
+    const localOutdatedAction = {
+      title: "Local hub Rex is outdated (supports API 0..57, remote requires 64)",
+      reason: "local_outdated",
+      summary: "Upgrade Rex on the local hub host to restore compatibility.",
+      steps: ["Upgrade Rex on the local hub host (preview channel)", "Verify both ends are compatible"],
+      command: localUpgradeCmd,
+    };
+    const view = await mountMachinesPanel(
+      sampleMachinesResponse({
+        versionMismatch: true,
+        channel: "preview",
+        userAction: localOutdatedAction,
+        rexStatus: {
+          ok: false,
+          target: "ssh://myakove@192.168.10.44",
+          localOk: true,
+          remoteOk: true,
+          missing: "none",
+          localVersion: "rex 1.1.0-preview.1",
+          remoteVersion: "1.1.0-preview.2",
+          localNormalizedVersion: "1.1.0-preview.1",
+          remoteNormalizedVersion: "1.1.0-preview.2",
+          versionMismatch: true,
+          channel: "preview",
+          apiRev: 64,
+          localApiRev: 57,
+          localSupportedApiMin: 0,
+          localSupportedApiMax: 57,
+          userAction: localOutdatedAction,
+          error: "Local hub Rex is outdated",
+        },
+      }),
+    );
+
+    const badge = elements(view.container, "span").find(
+      (el) => el.getAttribute("data-testid") === "rex-mismatch-badge-mediaserver",
+    );
+    assert.ok(badge, "outdated badge should render");
+    assert.match(badge!.textContent, /Hub Rex outdated/);
+
+    const syncBtn = elements(view.container, "button").find(
+      (el) => el.getAttribute("data-testid") === "remote-machine-sync-rex-btn",
+    );
+    assert.equal(syncBtn, undefined, "Sync Rex button must be hidden when local hub is outdated");
+
+    const checkBtn = elements(view.container, "button").find((el) => /Check Rex/.test(el.textContent));
+    assert.ok(checkBtn, "Check Rex button must stay visible");
+
+    const toggleBtn = elements(view.container, "button").find(
+      (el) => el.getAttribute("data-testid") === "rex-user-action-toggle-mediaserver",
+    );
+    assert.ok(toggleBtn, "local_outdated user action toggle should render");
+    assert.equal(toggleBtn!.getAttribute("aria-expanded"), "false", "user action starts collapsed");
+
+    const userActionBox = elements(view.container, "div").find(
+      (el) => el.getAttribute("data-testid") === "rex-user-action-mediaserver",
+    )!;
+    assert.ok(
+      elements(userActionBox, "button").some((b) => /^Copy$/i.test(b.textContent.trim())),
+      "collapsed local_outdated User Action must include a Copy button",
+    );
+
+    await act(async () => {
+      toggleBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    assert.equal(toggleBtn!.getAttribute("aria-expanded"), "true");
+    assert.match(userActionBox.textContent, /Upgrade Rex on the local hub host to restore compatibility\./);
+    assert.match(userActionBox.textContent, /--channel preview/);
+    assert.ok(
+      elements(userActionBox, "button").some((b) => /^Copy$/i.test(b.textContent.trim())),
+      "expanded local_outdated User Action must include a Copy button",
+    );
+    assert.ok(
+      elements(userActionBox, "button").some((b) => /Copy command/i.test(b.textContent)),
+      "expanded local_outdated User Action must include a Copy command button",
+    );
+  });
+
   it("handles active_peers restart_required with explicit Force Restart confirmation and re-calls sync_rex with forceRestart: true", async () => {
     const view = await mountMachinesPanel();
     const syncBtn = elements(view.container, "button").find(
