@@ -33,7 +33,6 @@ import select
 import shlex
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tarfile
@@ -1764,92 +1763,51 @@ def _pi_settings_path() -> Path:
     return HOME / ".pi/agent/settings.json"
 
 
-def _ensure_pi_package_registered(source: str) -> None:
-    """Verify ``source`` is persisted in pi ``settings.json["packages"]``, repairing if absent."""
+def _verify_pi_package_registered(source: str, command: str = "") -> None:
+    """Verify ``source`` is registered in pi ``settings.json["packages"]`` without modifying the file."""
     settings_path = _pi_settings_path()
-    exists = settings_path.exists()
-    raw_text = ""
-    if exists:
-        try:
-            raw_text = settings_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            log.error("failed to read %s while verifying %s: %s", settings_path, source, exc)
-            raise _CommandFailedError(
-                f"Failed to read {settings_path} while verifying {source}: {exc}",
-                f"Fix {settings_path} ({exc}) and re-run: pi install {source}",
-            ) from exc
-        if is_pi_pkg_installed(raw_text, source):
-            log.debug("verified pi package in settings.json source=%s path=%s", source, settings_path)
-            return
+    cmd_desc = command.strip() or f"pi install {source}"
 
-    log.warning("pi install exited 0 but %s missing from %s; persisting package entry", source, settings_path)
-    if not exists or not raw_text.lstrip("\ufeff").strip():
-        data: dict[str, Any] = {}
-    else:
-        parsed = parse_settings_json(raw_text)
-        if parsed is None:
-            log.error("%s is missing from %s and settings.json is not valid JSON", source, settings_path)
-            raise _CommandFailedError(
-                f"{source} is missing from {settings_path} and settings.json is not valid JSON",
-                f"Fix {settings_path} and re-run: pi install {source}",
-            )
-        existing_packages = parsed.get("packages")
-        if "packages" in parsed and not isinstance(existing_packages, list):
-            log.error("%s could not be persisted because 'packages' in %s is not a list", source, settings_path)
-            raise _CommandFailedError(
-                f"{source} could not be persisted because 'packages' in {settings_path} is not a list",
-                f"Fix {settings_path} and re-run: pi install {source}",
-            )
-        data = dict(parsed)
-
-    packages = list(data.get("packages") or [])
-    packages.append(source)
-    data["packages"] = packages
-
-    payload = json.dumps(data, indent=2) + "\n"
-    target_path = settings_path
-    try:
-        if settings_path.is_symlink():
-            target_path = settings_path.resolve()
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        existing_mode = stat.S_IMODE(target_path.stat().st_mode) if target_path.exists() else None
-        fd, tmp_name = tempfile.mkstemp(prefix=".settings-", dir=target_path.parent)
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            if existing_mode is not None:
-                os.chmod(tmp_path, existing_mode)
-            os.replace(tmp_path, target_path)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
-    except OSError as exc:
-        log.error("failed to persist %s to %s: %s", source, settings_path, exc)
+    if not settings_path.exists():
+        log.error("%s exited 0 but %s does not exist; package %s is not registered", cmd_desc, settings_path, source)
         raise _CommandFailedError(
-            f"Failed to persist {source} to {settings_path}: {exc}",
-            f"Check permissions on {target_path.parent} ({exc}) and re-run: pi install {source}",
-        ) from exc
-
-    try:
-        re_read = settings_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        log.error("failed to re-read %s after persisting %s: %s", settings_path, source, exc)
-        raise _CommandFailedError(
-            f"Failed to re-read {settings_path} after persisting {source}: {exc}",
-            f"Verify {settings_path} contains {source} or re-run: pi install {source}",
-        ) from exc
-
-    if not is_pi_pkg_installed(re_read, source):
-        log.error("persisted %s to %s but verification still failed", source, settings_path)
-        raise _CommandFailedError(
-            f"{source} is still missing from {settings_path} after persistence",
-            f"Verify {settings_path} contains {source} or re-run: pi install {source}",
+            f"{source} is not registered: {settings_path} does not exist",
+            f"Verify PI_CODING_AGENT_DIR / {settings_path} and run: pi install {source}",
         )
 
-    log.info("persisted missing pi package entry source=%s path=%s", source, settings_path)
+    try:
+        raw_text = settings_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        log.error("%s exited 0 but failed to read %s while verifying %s: %s", cmd_desc, settings_path, source, exc)
+        raise _CommandFailedError(
+            f"Failed to read {settings_path} while verifying {source}: {exc}",
+            f"Fix {settings_path} ({exc}) and run: pi install {source}",
+        ) from exc
+
+    if is_pi_pkg_installed(raw_text, source):
+        log.debug("verified pi package in settings.json source=%s path=%s", source, settings_path)
+        return
+
+    parsed = parse_settings_json(raw_text)
+    if parsed is None:
+        log.error("%s exited 0 but %s is not valid JSON while verifying %s", cmd_desc, settings_path, source)
+        raise _CommandFailedError(
+            f"{source} is not registered in {settings_path}: settings.json is not valid JSON",
+            f"Fix {settings_path} and run: pi install {source}",
+        )
+
+    if "packages" in parsed and not isinstance(parsed.get("packages"), list):
+        log.error("%s exited 0 but 'packages' in %s is not a list while verifying %s", cmd_desc, settings_path, source)
+        raise _CommandFailedError(
+            f"{source} is not registered in {settings_path}: 'packages' is not a list",
+            f"Fix {settings_path} and run: pi install {source}",
+        )
+
+    log.error('%s exited 0 but %s is missing from %s["packages"]', cmd_desc, source, settings_path)
+    raise _CommandFailedError(
+        f"{source} is missing from {settings_path}['packages'] after '{cmd_desc}' exited 0",
+        f"Verify PI_CODING_AGENT_DIR and run: pi install {source}",
+    )
 
 
 # ── Step Definitions ───────────────────────────────────────────────────────
@@ -2230,7 +2188,7 @@ def install_all(selections: list[Tool]) -> tuple[int, int, list[Tool]]:
             )
             if result.returncode == 0:
                 if tool.verify_pi_package:
-                    _ensure_pi_package_registered(tool.verify_pi_package)
+                    _verify_pi_package_registered(tool.verify_pi_package, tool.install_cmd)
                 print(f"\r\033[2K  {GREEN}✓{RESET} {tool.name}")
                 installed += 1
             else:

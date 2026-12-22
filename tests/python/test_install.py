@@ -7,6 +7,7 @@ import json
 import logging
 import multiprocessing
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -2104,10 +2105,23 @@ def test_install_cli_runs_without_questionary(flag: str, tmp_path: Path) -> None
     home.mkdir()
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for name in ("pi", "rtk"):
-        stub = bin_dir / name
-        stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        stub.chmod(0o755)
+    rtk_stub = bin_dir / "rtk"
+    rtk_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    rtk_stub.chmod(0o755)
+    pi_stub = bin_dir / "pi"
+    pi_stub.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" -I -S -c \'\n'
+        "import json, os, pathlib, sys\n"
+        'if len(sys.argv) >= 3 and sys.argv[1] == "install":\n'
+        '    p = pathlib.Path(os.environ["HOME"]) / ".pi/agent/settings.json"\n'
+        "    p.parent.mkdir(parents=True, exist_ok=True)\n"
+        '    d = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {"packages": []}\n'
+        '    d.setdefault("packages", []).append(sys.argv[2])\n'
+        '    p.write_text(json.dumps(d), encoding="utf-8")\n'
+        '\' "$@"\n',
+        encoding="utf-8",
+    )
+    pi_stub.chmod(0o755)
 
     # -I -S isolates from user env and site-packages so questionary cannot be imported.
     env = {"HOME": str(home), "PATH": str(bin_dir), "TMPDIR": str(tmp_path)}
@@ -3009,7 +3023,13 @@ def test_build_steps_reads_settings_from_pi_coding_agent_dir(
     assert step1_tools["pi-web-access"].installed is True
 
 
+def _strip_ansi(text: str) -> str:
+    return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
+
+
+@pytest.mark.parametrize("use_custom_agent_dir", [False, True])
 def test_install_all_verifies_pi_package_happy_path(
+    use_custom_agent_dir: bool,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -3018,13 +3038,22 @@ def test_install_all_verifies_pi_package_happy_path(
     _stub_questionary()
     install = importlib.import_module("install")
     home = tmp_path / "home"
-    settings_path = home / ".pi/agent/settings.json"
+    home.mkdir()
     monkeypatch.setattr(install, "HOME", home)
+    if use_custom_agent_dir:
+        custom_dir = tmp_path / "custom-agent"
+        monkeypatch.setenv("PI_CODING_AGENT_DIR", str(custom_dir))
+        settings_path = custom_dir / "settings.json"
+    else:
+        settings_path = home / ".pi/agent/settings.json"
     expected_content = '{\n  "theme": "dark",\n  "packages": ["npm:pi-orchestrator-config"]\n}\n'
+    written_inode: int | None = None
 
     def fake_run(cmd: str, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal written_inode
         settings_path.parent.mkdir(parents=True, exist_ok=True)
         settings_path.write_text(expected_content, encoding="utf-8")
+        written_inode = settings_path.stat().st_ino
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     monkeypatch.setattr(install.subprocess, "run", fake_run)
@@ -3040,15 +3069,16 @@ def test_install_all_verifies_pi_package_happy_path(
     with caplog.at_level(logging.INFO, logger="install"):
         ok, fail, failed_tools = install.install_all([tool])
 
-    out = capsys.readouterr().out
+    plain = _strip_ansi(capsys.readouterr().out)
     assert (ok, fail, failed_tools) == (1, 0, [])
-    assert "✓" in out and "pi-config" in out
+    assert "✓ pi-config" in plain
     assert settings_path.read_text(encoding="utf-8") == expected_content
+    assert settings_path.stat().st_ino == written_inode
     assert not any(rec.levelno >= logging.WARNING for rec in caplog.records)
 
 
-@pytest.mark.parametrize("scenario", ["existing_empty_packages", "missing_file", "custom_agent_dir"])
-def test_install_all_repairs_missing_pi_package_entry(
+@pytest.mark.parametrize("scenario", ["existing_empty_packages", "missing_file", "custom_agent_dir_overrides_home"])
+def test_install_all_fails_without_mutating_missing_pi_package_entry(
     scenario: str,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -3061,23 +3091,83 @@ def test_install_all_repairs_missing_pi_package_entry(
     home.mkdir()
     monkeypatch.setattr(install, "HOME", home)
 
-    if scenario == "custom_agent_dir":
+    changelog = {json.dumps({"source": PI_CONFIG_NPM, "scope": "user"}): "8.11.0"}
+    raw_content = json.dumps({"theme": "dark", "extensionChangelogVersions": changelog, "packages": []})
+
+    if scenario == "custom_agent_dir_overrides_home":
+        home_settings = home / ".pi/agent/settings.json"
+        home_settings.parent.mkdir(parents=True, exist_ok=True)
+        home_settings.write_text(json.dumps({"packages": [PI_CONFIG_NPM]}), encoding="utf-8")
         custom_dir = tmp_path / "custom-agent"
         monkeypatch.setenv("PI_CODING_AGENT_DIR", str(custom_dir))
         settings_path = custom_dir / "settings.json"
     else:
         settings_path = home / ".pi/agent/settings.json"
 
-    changelog = {json.dumps({"source": PI_CONFIG_NPM, "scope": "user"}): "8.11.0"}
-    if scenario in {"existing_empty_packages", "custom_agent_dir"}:
+    before_inode: int | None = None
+    before_bytes: bytes | None = None
+    if scenario != "missing_file":
         settings_path.parent.mkdir(parents=True, exist_ok=True)
-        settings_path.write_text(
-            json.dumps({"theme": "dark", "extensionChangelogVersions": changelog, "packages": []}),
-            encoding="utf-8",
-        )
-        if os.name == "posix":
-            settings_path.chmod(0o600)
+        settings_path.write_text(raw_content, encoding="utf-8")
+        before_bytes = settings_path.read_bytes()
+        before_inode = settings_path.stat().st_ino
 
+    monkeypatch.setattr(
+        install.subprocess,
+        "run",
+        lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+    )
+    install_cmd = f"pi install {PI_CONFIG_NPM}"
+    tool = install.Tool(
+        "pi-config",
+        "Orchestrator",
+        installed=False,
+        disabled="",
+        install_cmd=install_cmd,
+        verify_pi_package=PI_CONFIG_NPM,
+    )
+
+    with caplog.at_level(logging.ERROR, logger="install"):
+        ok, fail, failed_tools = install.install_all([tool])
+
+    plain = _strip_ansi(capsys.readouterr().out)
+    assert (ok, fail, failed_tools) == (0, 1, [tool])
+    assert "✗ pi-config — failed" in plain
+    assert "✓" not in plain
+    if scenario == "missing_file":
+        assert not settings_path.exists()
+    else:
+        assert settings_path.read_bytes() == before_bytes
+        assert settings_path.stat().st_ino == before_inode
+    error_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.ERROR]
+    assert any(install_cmd in msg and str(settings_path) in msg for msg in error_messages)
+
+
+@pytest.mark.parametrize(
+    "install_cmd",
+    [
+        f"pi update {PI_CONFIG_NPM}",
+        f"pi uninstall {PI_CONFIG_GIT}",
+    ],
+)
+def test_install_all_missing_pi_package_cites_actual_command(
+    install_cmd: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    home = tmp_path / "home"
+    settings_path = home / ".pi/agent/settings.json"
+    settings_path.parent.mkdir(parents=True)
+    raw_content = json.dumps({"theme": "dark", "packages": []})
+    settings_path.write_text(raw_content, encoding="utf-8")
+    before_bytes = settings_path.read_bytes()
+    before_inode = settings_path.stat().st_ino
+
+    monkeypatch.setattr(install, "HOME", home)
     monkeypatch.setattr(
         install.subprocess,
         "run",
@@ -3088,25 +3178,28 @@ def test_install_all_repairs_missing_pi_package_entry(
         "Orchestrator",
         installed=False,
         disabled="",
-        install_cmd=f"pi install {PI_CONFIG_NPM}",
+        install_cmd=install_cmd,
         verify_pi_package=PI_CONFIG_NPM,
     )
 
-    with caplog.at_level(logging.INFO, logger="install"):
+    with caplog.at_level(logging.ERROR, logger="install"):
         ok, fail, failed_tools = install.install_all([tool])
 
-    out = capsys.readouterr().out
-    assert (ok, fail, failed_tools) == (1, 0, [])
-    assert "✓" in out and "pi-config" in out
-    repaired = json.loads(settings_path.read_text(encoding="utf-8"))
-    assert repaired["packages"] == [PI_CONFIG_NPM]
-    if scenario in {"existing_empty_packages", "custom_agent_dir"}:
-        assert repaired["theme"] == "dark"
-        assert repaired["extensionChangelogVersions"] == changelog
-        if os.name == "posix":
-            assert stat.S_IMODE(settings_path.stat().st_mode) == 0o600
-    assert any(rec.levelno == logging.WARNING for rec in caplog.records)
-    assert any(rec.levelno == logging.INFO for rec in caplog.records)
+    plain = _strip_ansi(capsys.readouterr().out)
+    assert (ok, fail, failed_tools) == (0, 1, [tool])
+    assert "✗ pi-config — failed" in plain
+    assert "✓" not in plain
+    assert "pi install exited 0" not in plain
+    assert settings_path.read_bytes() == before_bytes
+    assert settings_path.stat().st_ino == before_inode
+    error_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.ERROR]
+    assert any(f"{install_cmd} exited 0" in msg for msg in error_messages)
+    assert all("pi install exited 0" not in msg for msg in error_messages)
+
+    with pytest.raises(install._CommandFailedError) as exc_info:
+        install._verify_pi_package_registered(PI_CONFIG_NPM, install_cmd)
+    assert install_cmd in str(exc_info.value)
+    assert "pi install exited 0" not in str(exc_info.value)
 
 
 @pytest.mark.parametrize("raw_content", ["{not-json", '{"packages": "corrupt"}'])
@@ -3123,27 +3216,32 @@ def test_install_all_fails_without_overwriting_corrupt_settings(
     settings_path = home / ".pi/agent/settings.json"
     settings_path.parent.mkdir(parents=True)
     settings_path.write_text(raw_content, encoding="utf-8")
+    before_bytes = settings_path.read_bytes()
+    before_inode = settings_path.stat().st_ino
     monkeypatch.setattr(install, "HOME", home)
     monkeypatch.setattr(
         install.subprocess,
         "run",
         lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
     )
+    install_cmd = f"pi install {PI_CONFIG_NPM}"
     tool = install.Tool(
         "pi-config",
         "Orchestrator",
         installed=False,
         disabled="",
-        install_cmd=f"pi install {PI_CONFIG_NPM}",
+        install_cmd=install_cmd,
         verify_pi_package=PI_CONFIG_NPM,
     )
 
     with caplog.at_level(logging.ERROR, logger="install"):
         ok, fail, failed_tools = install.install_all([tool])
 
-    out = capsys.readouterr().out
+    plain = _strip_ansi(capsys.readouterr().out)
     assert (ok, fail, failed_tools) == (0, 1, [tool])
-    assert "✓" not in out
-    assert "✗" in out
-    assert settings_path.read_text(encoding="utf-8") == raw_content
-    assert any(rec.levelno == logging.ERROR for rec in caplog.records)
+    assert "✓" not in plain
+    assert "✗ pi-config — failed" in plain
+    assert settings_path.read_bytes() == before_bytes
+    assert settings_path.stat().st_ino == before_inode
+    error_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.ERROR]
+    assert any(install_cmd in msg for msg in error_messages)
