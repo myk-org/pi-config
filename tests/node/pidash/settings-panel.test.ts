@@ -957,4 +957,74 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
       "Copy button must remain visible for remote_machines",
     );
   });
+
+  it("auto-imports remote Rex machines on open when remote_machines_enabled is true and refreshes Settings (#2007)", async () => {
+    const rawSent: any[] = [];
+    const view = await mountWithPayload(
+      {
+        type: "settings-data",
+        scope: "project",
+        keys: [
+          {
+            key: "remote_machines_enabled",
+            type: "bool",
+            default: false,
+            effective: true,
+            source: "G",
+            globalOnly: true,
+            description: "Enable remote machines",
+            group: "Remote Machines",
+          },
+        ],
+      },
+      { sendRaw: (data: object) => rawSent.push(data) },
+    );
+
+    assert.equal(rawSent.length, 1);
+    assert.equal(rawSent[0].type, "machines-action");
+    assert.equal(rawSent[0].action, "import_rex");
+    assert.deepEqual(rawSent[0].params, { auto: true });
+
+    const sentBefore = view.sent.length;
+    await view.emit({
+      type: "machines-action-result",
+      requestId: rawSent[0].requestId,
+      action: "import_rex",
+      ok: true,
+      data: {
+        ok: true,
+        imported: [{ alias: "studio", host: "10.0.0.5", port: 22, user: "alice", enabled: false }],
+        skipped: [],
+      },
+    });
+
+    assert.equal(view.sent.length, sentBefore + 1);
+    assert.deepEqual(view.sent.at(-1), { command: "settings-get", extra: { scope: "project" } });
+    assert.ok(view.notices.some((n) => /Imported 1 remote Rex machine \(disabled\)/.test(n.msg)));
+  });
+
+  it("skips Rex auto-import on open when remote_machines_enabled is false (#2007)", async () => {
+    const rawSent: any[] = [];
+    await mountWithPayload(
+      {
+        type: "settings-data",
+        scope: "project",
+        keys: [
+          {
+            key: "remote_machines_enabled",
+            type: "bool",
+            default: false,
+            effective: false,
+            source: "D",
+            globalOnly: true,
+            description: "Enable remote machines",
+            group: "Remote Machines",
+          },
+        ],
+      },
+      { sendRaw: (data: object) => rawSent.push(data) },
+    );
+
+    assert.equal(rawSent.length, 0);
+  });
 });

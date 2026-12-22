@@ -13,8 +13,10 @@ import {
   buildSettingRowTooltip,
   getSettingsListState,
   openSettingsTui,
+  triggerSettingsRexAutoImport,
   type OpenRemoteMachinesEventPayload,
 } from "../../../extensions/orchestrator/settings-tui.js";
+import { publishWsHubClient } from "../../../extensions/shared/session-bridge.js";
 import {
   formatValue,
   parseRawValue,
@@ -42,6 +44,7 @@ import {
 } from "../../../extensions/orchestrator/project-settings.js";
 import {
   testMutateSetting as updateSetting,
+  testTuiSettingsProof,
   testWriteSettingsFile as writeSettingsFile,
 } from "../helpers/settings-auth.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -738,5 +741,126 @@ describe("remote_machines settings TUI submenu (#1895)", () => {
       formatValue("pi_ws_remote_token", "pihub_secret_remote_1234", SETTINGS_KEYS.pi_ws_remote_token),
       "••••1234",
     );
+  });
+
+  it("refreshAfterExternalChange updates banner, preserves selection, refreshes values, and requests render (#2007)", async () => {
+    const { initTheme } = await import("@earendil-works/pi-coding-agent");
+    initTheme();
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+    let renderCalls = 0;
+    const overlay = new SettingsOverlay(
+      { terminal: { rows: 30 }, requestRender: () => { renderCalls++; } } as any,
+      mockTheme as any,
+      projectDir,
+      undefined,
+      "global",
+      () => {},
+      () => {},
+    );
+    // Select the second item in the first category
+    overlay.handleInput("\x1b[B");
+    const beforeState = getSettingsListState((overlay as any).settingsList);
+    const selectedBefore = beforeState.displayItems[beforeState.selectedIndex]?.id;
+    assert.ok(selectedBefore, "should have a selected item before refresh");
+
+    renderCalls = 0;
+    overlay.refreshAfterExternalChange("Imported 2 remote Rex machines (disabled)", "info");
+    assert.equal(renderCalls, 1);
+    const rendered = stripAnsi(overlay.render(120).join("\n"));
+    assert.match(rendered, /Imported 2 remote Rex machines \(disabled\)/);
+    const afterState = getSettingsListState((overlay as any).settingsList);
+    assert.equal(afterState.displayItems[afterState.selectedIndex]?.id, selectedBefore);
+
+    // Calling without banner text keeps existing banner and still rebuilds/renders cleanly
+    overlay.refreshAfterExternalChange();
+    assert.equal(renderCalls, 2);
+    const renderedNoBanner = stripAnsi(overlay.render(120).join("\n"));
+    assert.match(renderedNoBanner, /Imported 2 remote Rex machines \(disabled\)/);
+  });
+
+  it("refreshAfterExternalChange defers rebuild while a submenu is active until submenu closes (#2007)", async () => {
+    const { initTheme } = await import("@earendil-works/pi-coding-agent");
+    initTheme();
+    const overlay = new SettingsOverlay(
+      { terminal: { rows: 30 }, requestRender: () => {} } as any,
+      mockTheme as any,
+      projectDir,
+      undefined,
+      "project",
+      () => {},
+      () => {},
+    );
+    // Search for a string_list setting and open its submenu with Enter
+    for (const ch of "dangerous_command_allowlist") overlay.handleInput(ch);
+    overlay.handleInput("\r");
+    assert.equal(
+      getSettingsListState((overlay as any).settingsList).hasActiveSubmenu,
+      true,
+      "submenu should be open",
+    );
+
+    const listBefore = (overlay as any).settingsList;
+    overlay.refreshAfterExternalChange("Imported 1 remote Rex machine (disabled)", "info");
+    assert.equal(
+      (overlay as any).settingsList,
+      listBefore,
+      "must not rebuild SettingsList while submenu is active",
+    );
+    assert.equal(
+      getSettingsListState((overlay as any).settingsList).hasActiveSubmenu,
+      true,
+      "submenu must stay open after deferred external refresh",
+    );
+
+    // Close submenu with Esc -> triggers deferred rebuild
+    overlay.handleInput("\x1b");
+    assert.equal(
+      getSettingsListState((overlay as any).settingsList).hasActiveSubmenu,
+      false,
+      "submenu should close on Esc",
+    );
+    assert.notEqual(
+      (overlay as any).settingsList,
+      listBefore,
+      "deferred rebuild should run once submenu closes",
+    );
+  });
+
+  it("triggerSettingsRexAutoImport resolves session-keyed publishedWsHubClient via command ctx (#2007)", async () => {
+    writeFileSync(join(globalDir, "pi-config-settings.json"), JSON.stringify({ remote_machines_enabled: true }), "utf8");
+    clearSettingsCache();
+
+    const sessionId = "sess-bridge-key-2007";
+    const rpcCalls: Array<{ domain: string; method: string; params: any }> = [];
+    const unpublish = publishWsHubClient(
+      () =>
+        ({
+          isConnected: () => true,
+          getSessionId: () => sessionId,
+          rpc: async (domain: string, method: string, params: any) => {
+            rpcCalls.push({ domain, method, params });
+            return { ok: true, imported: [{ alias: "studio", enabled: false }] };
+          },
+        }) as any,
+      sessionId,
+    );
+    try {
+      let imported = 0;
+      const count = await triggerSettingsRexAutoImport({
+        cwd: projectDir,
+        ctx: { sessionManager: { getSessionId: () => sessionId } },
+        authProof: testTuiSettingsProof("settings-tui-bridge-test"),
+        onImported: (n) => {
+          imported = n;
+        },
+      });
+      assert.equal(count, 1);
+      assert.equal(imported, 1);
+      assert.equal(rpcCalls.length, 1);
+      assert.equal(rpcCalls[0]!.method, "import_rex");
+      assert.equal(rpcCalls[0]!.params.auto, true);
+    } finally {
+      unpublish();
+    }
   });
 });

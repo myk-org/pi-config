@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, ChevronDown, ChevronRight, Download, Pencil, RefreshCw, Server, Terminal } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, Download, Pencil, Plus, RefreshCw, Server, Terminal } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type {
+  DiscoveredRexHostSummary,
   PeerPoolCapacitySummary,
   RemoteMachineLivePeer,
   RemoteMachineRexStatusSummary,
   RemoteMachineRexSyncResult,
   RemoteMachineSummary,
+  RexDiscoverySummary,
   RexUserAction,
 } from "@/types";
 import { CopyButton } from "@/components/CopyButton";
@@ -30,6 +32,38 @@ interface EditMachineDraft {
   identityFile: string;
   clearIdentityFile: boolean;
   enabled: boolean;
+}
+
+interface AddMachineDraft {
+  alias: string;
+  host: string;
+  port: string;
+  user: string;
+  maxPeers: string;
+  identityFile: string;
+}
+
+const EMPTY_ADD_DRAFT: AddMachineDraft = {
+  alias: "",
+  host: "",
+  port: "22",
+  user: "",
+  maxPeers: "4",
+  identityFile: "",
+};
+
+function formatRexDiscoveryCopyText(discovery: RexDiscoverySummary | null): string {
+  if (!discovery) return "No Rex host discovery data loaded.";
+  if (!discovery.ok) return discovery.error ? `Rex discovery failed: ${discovery.error}` : "Rex discovery unavailable.";
+  if (discovery.hosts.length === 0) return "No remote Rex hosts discovered.";
+  return discovery.hosts
+    .map((h) => {
+      const status = h.alreadyConfigured ? `configured as ${h.matchedAlias ?? h.alias}` : "importable";
+      const fromPart = h.from ? ` · from:${h.from}` : "";
+      const srcPart = h.source ? ` · source:${h.source}` : "";
+      return `${h.label} (${h.user}@${h.host}:${h.port}${fromPart}${srcPart}) — ${status}`;
+    })
+    .join("\n");
 }
 
 interface PeerLogState {
@@ -118,8 +152,18 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
   const sectionRef = useRef<HTMLDivElement | null>(null);
   const toggleBtnRef = useRef<HTMLButtonElement | null>(null);
   const [enabled, setEnabled] = useState(true);
+  const [rexImportSupported, setRexImportSupported] = useState(false);
   const [inRex, setInRex] = useState(false);
   const [machines, setMachines] = useState<RemoteMachineSummary[]>([]);
+  const [rexDiscovery, setRexDiscovery] = useState<RexDiscoverySummary | null>(null);
+  const [rexDiscoveryOpen, setRexDiscoveryOpen] = useState(false);
+  const [rexDiscovering, setRexDiscovering] = useState(false);
+  const [rexImporting, setRexImporting] = useState(false);
+  const [togglingAlias, setTogglingAlias] = useState<string | null>(null);
+  const [addFormOpen, setAddFormOpen] = useState(false);
+  const [addDraft, setAddDraft] = useState<AddMachineDraft>(EMPTY_ADD_DRAFT);
+  const [addSaving, setAddSaving] = useState(false);
+  const [addError, setAddError] = useState<string | null>(null);
   const [poolCapacity, setPoolCapacity] = useState<PeerPoolCapacitySummary | null>(null);
   const [podmanTargetImage, setPodmanTargetImage] = useState<string | null>(null);
   const [hubToken, setHubToken] = useState<string | null>(null);
@@ -146,6 +190,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
   const pendingReqsRef = useRef<Map<string, (res: any) => void>>(new Map());
   const loadSeqRef = useRef(0);
   const loadAbortRef = useRef<AbortController | null>(null);
+  const autoImportedOnOpenRef = useRef(false);
 
   const loadMachines = useCallback(async () => {
     loadAbortRef.current?.abort();
@@ -164,9 +209,13 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
       const data = await res.json();
       if (seq !== loadSeqRef.current) return;
       setEnabled(typeof data?.enabled === "boolean" ? data.enabled : true);
+      setRexImportSupported(data?.rexImportSupported === true);
       setInRex(data?.inRex === true);
       const list = Array.isArray(data?.machines) ? (data.machines as RemoteMachineSummary[]) : [];
       setMachines(list);
+      if (data?.rexDiscovery && typeof data.rexDiscovery === "object") {
+        setRexDiscovery(data.rexDiscovery as RexDiscoverySummary);
+      }
       if (
         data?.local &&
         typeof data.local.active === "number" &&
@@ -318,6 +367,157 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
     },
     [sendRaw],
   );
+
+  const discoverRexHosts = useCallback(async () => {
+    if (!sendRaw) return;
+    setRexDiscovering(true);
+    try {
+      const res = await callMachineAction("discover_rex", {});
+      if (res.ok && res.data && typeof res.data === "object") {
+        setRexDiscovery({
+          ok: Boolean(res.data.ok),
+          hosts: Array.isArray(res.data.hosts) ? (res.data.hosts as DiscoveredRexHostSummary[]) : [],
+          importableCount: typeof res.data.importableCount === "number" ? res.data.importableCount : 0,
+          ...(typeof res.data.usedFallback === "boolean" ? { usedFallback: res.data.usedFallback } : {}),
+          ...(typeof res.data.error === "string" ? { error: res.data.error } : {}),
+        });
+      } else {
+        setRexDiscovery({
+          ok: false,
+          hosts: [],
+          importableCount: 0,
+          error: res.error || "Failed to discover Rex hosts",
+        });
+      }
+    } finally {
+      setRexDiscovering(false);
+    }
+  }, [callMachineAction, sendRaw]);
+
+  const importFromRex = useCallback(
+    async (optsArg: { aliases?: string[]; silentIfNone?: boolean; auto?: boolean } = {}) => {
+      if (!sendRaw) return;
+      setRexImporting(true);
+      try {
+        const params: Record<string, unknown> = {
+          ...(optsArg.aliases ? { aliases: optsArg.aliases } : {}),
+          ...(optsArg.auto ? { auto: true } : {}),
+        };
+        const res = await callMachineAction("import_rex", params);
+        if (!res.ok || !res.data?.ok) {
+          if (!optsArg.silentIfNone) {
+            notify(res.data?.error || res.error || "Rex import failed", "error");
+          }
+          return;
+        }
+        const imported = Array.isArray(res.data.imported) ? res.data.imported : [];
+        const skipped = Array.isArray(res.data.skipped) ? res.data.skipped : [];
+        if (imported.length > 0) {
+          notify(
+            `Imported ${imported.length} remote Rex machine${imported.length === 1 ? "" : "s"} (disabled) — click Enable to activate`,
+          );
+          void loadMachines();
+          void discoverRexHosts();
+        } else if (!optsArg.silentIfNone) {
+          notify(
+            skipped.length > 0
+              ? `No new remote Rex machines to import (${skipped.length} already configured)`
+              : "No remote Rex machines discovered",
+          );
+          void discoverRexHosts();
+        }
+      } finally {
+        setRexImporting(false);
+      }
+    },
+    [callMachineAction, discoverRexHosts, loadMachines, notify, sendRaw],
+  );
+
+  // Auto-import remote-only Rex hosts (disabled by default) once per open when enabled.
+  useEffect(() => {
+    if (!open) {
+      autoImportedOnOpenRef.current = false;
+      return;
+    }
+    if (!enabled || !rexImportSupported || !sendRaw || autoImportedOnOpenRef.current) return;
+    autoImportedOnOpenRef.current = true;
+    void importFromRex({ silentIfNone: true, auto: true });
+  }, [open, enabled, rexImportSupported, sendRaw, importFromRex]);
+
+  const toggleMachineEnabled = async (m: RemoteMachineSummary) => {
+    if (!sendRaw) return;
+    setTogglingAlias(m.alias);
+    try {
+      const nextEnabled = !m.enabled;
+      const res = await callMachineAction("machines_update", {
+        alias: m.alias,
+        enabled: nextEnabled,
+      });
+      if (!res.ok) {
+        notify(res.error || `Failed to ${nextEnabled ? "enable" : "disable"} ${m.alias}`, "error");
+        return;
+      }
+      notify(`${nextEnabled ? "Enabled" : "Disabled"} ${m.alias}`);
+      void loadMachines();
+    } finally {
+      setTogglingAlias(null);
+    }
+  };
+
+  const submitAddMachine = async () => {
+    const alias = addDraft.alias.trim().toLowerCase();
+    const host = addDraft.host.trim();
+    const user = addDraft.user.trim();
+    const parsedPort = Number(addDraft.port.trim());
+    const parsedMaxPeers = Number(addDraft.maxPeers.trim());
+    if (!alias) {
+      setAddError("Alias is required.");
+      return;
+    }
+    if (!host) {
+      setAddError("Host is required.");
+      return;
+    }
+    if (!user) {
+      setAddError("SSH user is required.");
+      return;
+    }
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      setAddError("Port must be an integer between 1 and 65535.");
+      return;
+    }
+    if (!Number.isInteger(parsedMaxPeers) || parsedMaxPeers < 1 || parsedMaxPeers > 128) {
+      setAddError("Max peers must be an integer between 1 and 128.");
+      return;
+    }
+    const identityFile = addDraft.identityFile.trim();
+    setAddSaving(true);
+    setAddError(null);
+    try {
+      const res = await callMachineAction("add", {
+        alias,
+        host,
+        port: parsedPort,
+        user,
+        backend: "podman",
+        maxPeers: parsedMaxPeers,
+        ...(identityFile ? { identityFile } : {}),
+      });
+      if (!res.ok) {
+        const msg = res.error || `Failed to add ${alias}`;
+        setAddError(msg);
+        notify(msg, "error");
+        return;
+      }
+      setAddFormOpen(false);
+      setAddDraft(EMPTY_ADD_DRAFT);
+      setAddError(null);
+      notify(`Added remote machine ${alias}`);
+      void loadMachines();
+    } finally {
+      setAddSaving(false);
+    }
+  };
 
   const checkRexStatus = async (alias: string) => {
     setCheckingRexAlias(alias);
@@ -739,9 +939,281 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
             </div>
           )}
 
+          {enabled && sendRaw && (
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <button
+                type="button"
+                data-testid="remote-machines-add-btn"
+                onClick={() => {
+                  setAddFormOpen((prev) => !prev);
+                  setAddError(null);
+                }}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-primary/40 bg-primary/10 hover:bg-primary/20 text-[9.5px] font-medium text-primary"
+              >
+                <Plus className="h-2.5 w-2.5" />
+                <span>{addFormOpen ? "Close Add" : "+ Add machine"}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="remote-machines-import-rex-btn"
+                disabled={rexImporting}
+                onClick={() => void importFromRex({ silentIfNone: false })}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 text-[9.5px] font-medium text-cyan-700 dark:text-cyan-300 disabled:opacity-50"
+                title="Discover & import remote Rex hosts (disabled by default)"
+              >
+                <Download className={cn("h-2.5 w-2.5", rexImporting && "animate-bounce")} />
+                <span>{rexImporting ? "Importing…" : "Import from Rex"}</span>
+              </button>
+            </div>
+          )}
+
+          {enabled && sendRaw && addFormOpen && (
+            <form
+              data-testid="remote-machine-add-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void submitAddMachine();
+              }}
+              className="rounded border border-border bg-muted/25 p-1.5 space-y-1.5 text-[9.5px] min-w-0"
+            >
+              <div className="flex items-center justify-between gap-1">
+                <span className="font-medium text-foreground">Add Remote Machine</span>
+                <span className="text-[9px] text-muted-foreground">🐳 podman · rex</span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <label className="space-y-0.5 min-w-0">
+                  <span className="text-muted-foreground block">Alias</span>
+                  <input
+                    type="text"
+                    aria-label="New machine alias"
+                    data-testid="add-machine-alias"
+                    placeholder="e.g. gpu-box"
+                    value={addDraft.alias}
+                    onChange={(e) => setAddDraft((prev) => ({ ...prev, alias: e.target.value }))}
+                    className="w-full px-1.5 py-0.5 rounded border border-border bg-background text-foreground font-mono text-[10px]"
+                  />
+                </label>
+                <label className="space-y-0.5 min-w-0">
+                  <span className="text-muted-foreground block">Host</span>
+                  <input
+                    type="text"
+                    aria-label="New machine host"
+                    data-testid="add-machine-host"
+                    placeholder="e.g. 100.64.0.12"
+                    value={addDraft.host}
+                    onChange={(e) => setAddDraft((prev) => ({ ...prev, host: e.target.value }))}
+                    className="w-full px-1.5 py-0.5 rounded border border-border bg-background text-foreground font-mono text-[10px]"
+                  />
+                </label>
+                <label className="space-y-0.5 min-w-0">
+                  <span className="text-muted-foreground block">Port</span>
+                  <input
+                    type="number"
+                    aria-label="New machine port"
+                    data-testid="add-machine-port"
+                    min={1}
+                    max={65535}
+                    value={addDraft.port}
+                    onChange={(e) => setAddDraft((prev) => ({ ...prev, port: e.target.value }))}
+                    className="w-full px-1.5 py-0.5 rounded border border-border bg-background text-foreground font-mono text-[10px]"
+                  />
+                </label>
+                <label className="space-y-0.5 min-w-0">
+                  <span className="text-muted-foreground block">SSH User</span>
+                  <input
+                    type="text"
+                    aria-label="New machine SSH user"
+                    data-testid="add-machine-user"
+                    placeholder="e.g. alice"
+                    value={addDraft.user}
+                    onChange={(e) => setAddDraft((prev) => ({ ...prev, user: e.target.value }))}
+                    className="w-full px-1.5 py-0.5 rounded border border-border bg-background text-foreground font-mono text-[10px]"
+                  />
+                </label>
+                <label className="space-y-0.5 min-w-0">
+                  <span className="text-muted-foreground block">Max Peers</span>
+                  <input
+                    type="number"
+                    aria-label="New machine max peers"
+                    data-testid="add-machine-max-peers"
+                    min={1}
+                    max={128}
+                    value={addDraft.maxPeers}
+                    onChange={(e) => setAddDraft((prev) => ({ ...prev, maxPeers: e.target.value }))}
+                    className="w-full px-1.5 py-0.5 rounded border border-border bg-background text-foreground font-mono text-[10px]"
+                  />
+                </label>
+                <label className="space-y-0.5 min-w-0">
+                  <span className="text-muted-foreground block">Identity File (optional)</span>
+                  <input
+                    type="text"
+                    aria-label="New machine identity file"
+                    data-testid="add-machine-identity-file"
+                    placeholder="ssh-agent / default"
+                    value={addDraft.identityFile}
+                    onChange={(e) => setAddDraft((prev) => ({ ...prev, identityFile: e.target.value }))}
+                    className="w-full px-1.5 py-0.5 rounded border border-border bg-background text-foreground font-mono text-[10px]"
+                  />
+                </label>
+              </div>
+              {addError && (
+                <div
+                  data-testid="remote-machine-add-error"
+                  className="rounded border border-red-500/40 bg-red-500/10 p-1.5 text-red-600 dark:text-red-300 space-y-1 min-w-0"
+                >
+                  <div className="flex items-start justify-between gap-1.5 min-w-0">
+                    <span className="whitespace-pre-wrap break-words flex-1">{addError}</span>
+                    <CopyButton
+                      text={addError}
+                      label="Copy"
+                      title="Copy add machine error"
+                      onCopied={() => notify("Copied add error")}
+                    />
+                  </div>
+                </div>
+              )}
+              <div className="flex items-center justify-end gap-1">
+                <button
+                  type="button"
+                  data-testid="add-machine-cancel-btn"
+                  disabled={addSaving}
+                  onClick={() => {
+                    setAddFormOpen(false);
+                    setAddError(null);
+                  }}
+                  className="px-2 py-0.5 rounded border border-border bg-background hover:bg-muted text-foreground disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  data-testid="add-machine-submit-btn"
+                  disabled={addSaving}
+                  className="px-2 py-0.5 rounded border border-primary/40 bg-primary/15 hover:bg-primary/25 text-primary font-medium disabled:opacity-50"
+                >
+                  {addSaving ? "Adding…" : "Add"}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {(rexDiscovery || (enabled && sendRaw)) && (
+            <div
+              data-testid="rex-discovery-section"
+              className="rounded border border-border bg-card/80 text-[10px] min-w-0"
+            >
+              <div className="flex items-center justify-between gap-1 px-1.5 py-1 min-w-0">
+                <button
+                  type="button"
+                  data-testid="rex-discovery-toggle"
+                  aria-expanded={rexDiscoveryOpen}
+                  onClick={() => {
+                    const next = !rexDiscoveryOpen;
+                    setRexDiscoveryOpen(next);
+                    if (next && !rexDiscovery && sendRaw) {
+                      void discoverRexHosts();
+                    }
+                  }}
+                  className="flex items-center gap-1 flex-1 min-w-0 text-left font-medium text-foreground hover:text-primary"
+                >
+                  {rexDiscoveryOpen ? (
+                    <ChevronDown className="h-3 w-3 shrink-0" />
+                  ) : (
+                    <ChevronRight className="h-3 w-3 shrink-0" />
+                  )}
+                  <span className="truncate">
+                    Rex Discovery
+                    {rexDiscovery
+                      ? ` (${rexDiscovery.importableCount} importable / ${rexDiscovery.hosts.length} remote)`
+                      : ""}
+                  </span>
+                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  <CopyButton
+                    text={formatRexDiscoveryCopyText(rexDiscovery)}
+                    label="Copy"
+                    title="Copy discovered Rex hosts summary"
+                    onCopied={() => notify("Copied Rex discovery summary")}
+                  />
+                  {sendRaw && (
+                    <button
+                      type="button"
+                      data-testid="rex-discovery-scan-btn"
+                      disabled={rexDiscovering}
+                      onClick={() => void discoverRexHosts()}
+                      className="p-0.5 rounded text-muted-foreground hover:text-foreground hover:bg-muted/60 disabled:opacity-50"
+                      title="Scan Rex remote hosts"
+                      aria-label="Scan Rex remote hosts"
+                    >
+                      <RefreshCw className={cn("h-2.5 w-2.5", rexDiscovering && "animate-spin")} />
+                    </button>
+                  )}
+                </div>
+              </div>
+              {rexDiscoveryOpen && (
+                <div className="px-2 pb-1.5 pt-1 border-t border-border/60 space-y-1 text-[9.5px] min-w-0">
+                  {rexDiscovering && <div className="text-muted-foreground">Scanning remote Rex hosts…</div>}
+                  {!rexDiscovering && rexDiscovery && !rexDiscovery.ok && (
+                    <div className="text-amber-700 dark:text-amber-300 break-words whitespace-pre-wrap">
+                      {rexDiscovery.error || "Rex host discovery unavailable."}
+                    </div>
+                  )}
+                  {!rexDiscovering && rexDiscovery?.ok && rexDiscovery.hosts.length === 0 && (
+                    <div className="text-muted-foreground">No remote Rex hosts discovered.</div>
+                  )}
+                  {!rexDiscovering &&
+                    rexDiscovery?.ok &&
+                    rexDiscovery.hosts.map((h) => (
+                      <div
+                        key={`${h.label}-${h.host}-${h.port}`}
+                        data-testid={`rex-discovery-row-${h.label}`}
+                        className="rounded border border-border/60 bg-background/60 p-1 space-y-0.5 min-w-0"
+                      >
+                        <div className="flex items-center justify-between gap-1 flex-wrap min-w-0">
+                          <span className="font-medium text-foreground break-all">{h.label}</span>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {h.from && (
+                              <span className="px-1 py-0 rounded border border-border bg-muted/50 text-[8.5px] text-muted-foreground">
+                                {h.from}
+                              </span>
+                            )}
+                            <span
+                              className={cn(
+                                "px-1 py-0 rounded border text-[8.5px]",
+                                h.alreadyConfigured
+                                  ? "border-border bg-muted text-muted-foreground"
+                                  : "border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300",
+                              )}
+                            >
+                              {h.alreadyConfigured ? `configured (${h.matchedAlias ?? h.alias})` : "importable"}
+                            </span>
+                            {enabled && sendRaw && h.importable && (
+                              <button
+                                type="button"
+                                data-testid={`rex-discovery-import-btn-${h.label}`}
+                                disabled={rexImporting}
+                                onClick={() => void importFromRex({ aliases: [h.label], silentIfNone: false })}
+                                className="px-1 py-0 rounded border border-cyan-500/40 bg-cyan-500/15 hover:bg-cyan-500/25 text-[8.5px] font-medium text-cyan-700 dark:text-cyan-300 disabled:opacity-50"
+                              >
+                                Import
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        <div className="font-mono text-[9px] text-muted-foreground break-all">
+                          {h.user}@{h.host}:{h.port}
+                          {h.source ? ` · ${h.source}` : ""}
+                        </div>
+                      </div>
+                    ))}
+                </div>
+              )}
+            </div>
+          )}
+
           {!error && machines.length === 0 && (
             <div className="text-[10px] text-muted-foreground py-1">
-              No remote machines configured. Use <code>/coms-machines</code> in Pi TUI to add one (requires Rex on both ends).
+              No remote machines configured. Use <strong>+ Add machine</strong>, <strong>Import from Rex</strong>, or <code>/coms-machines</code> in Pi TUI (requires Rex on both ends).
             </div>
           )}
 
@@ -790,6 +1262,14 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                   <span className="px-1 py-0 rounded border border-border text-[9px] text-cyan-700 dark:text-cyan-400 shrink-0">
                     🐳 podman
                   </span>
+                  {m.rexImported && (
+                    <span
+                      data-testid={`rex-imported-badge-${m.alias}`}
+                      className="px-1 py-0 rounded border border-cyan-500/30 bg-cyan-500/10 text-[9px] text-cyan-700 dark:text-cyan-300 shrink-0"
+                    >
+                      rex-imported
+                    </span>
+                  )}
                   <span
                     className={cn(
                       "px-1 py-0 rounded border text-[9px] shrink-0",
@@ -861,6 +1341,23 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                 )}
 
                 <div className="flex items-center justify-end gap-1 flex-wrap min-w-0">
+                  {enabled && sendRaw && (
+                    <button
+                      type="button"
+                      data-testid={`remote-machine-toggle-enabled-btn-${m.alias}`}
+                      disabled={togglingAlias === m.alias}
+                      onClick={() => void toggleMachineEnabled(m)}
+                      className={cn(
+                        "px-1.5 py-0.5 rounded border text-[9.5px] disabled:opacity-50",
+                        m.enabled
+                          ? "border-border bg-background hover:bg-muted text-foreground"
+                          : "border-green-500/40 bg-green-500/10 hover:bg-green-500/20 text-green-700 dark:text-green-300 font-medium",
+                      )}
+                      title={m.enabled ? `Disable remote machine ${m.alias}` : `Enable remote machine ${m.alias}`}
+                    >
+                      {togglingAlias === m.alias ? "…" : m.enabled ? "Disable" : "Enable"}
+                    </button>
+                  )}
                   {enabled && sendRaw && (
                     <button
                       type="button"

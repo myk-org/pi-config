@@ -102,7 +102,7 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
     };
   }
 
-  async function mountMachinesPanel(apiPayload = sampleMachinesResponse()) {
+  async function mountMachinesPanel(apiPayload: Record<string, unknown> = sampleMachinesResponse()) {
     const { container } = installReactDomShim();
     globalThis.fetch = (async () => ({
       ok: true,
@@ -603,5 +603,164 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
     );
     assert.equal(formAfterCancel, undefined, "Cancel should close the inline edit form");
     assert.equal(view.sent.length, 0);
+  });
+
+  it("auto-imports remote Rex hosts once on open when rexImportSupported is true and toasts disabled count (#2007)", async () => {
+    const view = await mountMachinesPanel({
+      ...sampleMachinesResponse(),
+      rexImportSupported: true,
+    });
+    assert.equal(view.sent.length, 1);
+    assert.equal(view.sent[0].type, "machines-action");
+    assert.equal(view.sent[0].action, "import_rex");
+    assert.deepEqual(view.sent[0].params, { auto: true });
+
+    await view.emit({
+      type: "machines-action-result",
+      requestId: view.sent[0].requestId,
+      action: "import_rex",
+      ok: true,
+      data: {
+        ok: true,
+        imported: [{ alias: "studio", host: "10.0.0.5", port: 22, user: "alice", enabled: false }],
+        skipped: [],
+      },
+    });
+
+    assert.ok(
+      view.notices.some((n) => /Imported 1 remote Rex machine \(disabled\)/.test(n.msg)),
+      "should toast newly imported disabled Rex machines",
+    );
+  });
+
+  it("renders collapsible-by-default Rex Discovery with Copy button and per-host Import alongside Import from Rex (#2007)", async () => {
+    const view = await mountMachinesPanel({
+      ...sampleMachinesResponse(),
+      rexDiscovery: {
+        ok: true,
+        importableCount: 1,
+        hosts: [
+          {
+            label: "Studio",
+            alias: "studio",
+            host: "studio.tail1234.ts.net",
+            port: 2222,
+            user: "alice",
+            endpoints: ["ssh://alice@studio.tail1234.ts.net:2222"],
+            source: "init.lua:4",
+            managedBy: null,
+            addedFrom: null,
+            from: "home",
+            alreadyConfigured: false,
+            matchedAlias: null,
+            importable: true,
+            reason: null,
+          },
+        ],
+      },
+    });
+
+    const section = elements(view.container, "div").find(
+      (el) => el.getAttribute("data-testid") === "rex-discovery-section",
+    )!;
+    assert.ok(section, "Rex Discovery section should render");
+    const toggle = elements(section, "button").find(
+      (el) => el.getAttribute("data-testid") === "rex-discovery-toggle",
+    )!;
+    assert.equal(toggle.getAttribute("aria-expanded"), "false", "Rex Discovery starts collapsed");
+    assert.ok(
+      elements(section, "button").some((b) => /Copy/i.test(b.textContent)),
+      "collapsed Rex Discovery header must include a visible Copy button",
+    );
+
+    await act(async () => {
+      toggle.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    assert.equal(toggle.getAttribute("aria-expanded"), "true");
+    const row = elements(section, "div").find((el) => el.getAttribute("data-testid") === "rex-discovery-row-Studio");
+    assert.ok(row, "expanded Rex Discovery row should render");
+    assert.match(row!.textContent, /alice@studio\.tail1234\.ts\.net:2222/);
+
+    const importOneBtn = elements(section, "button").find(
+      (el) => el.getAttribute("data-testid") === "rex-discovery-import-btn-Studio",
+    )!;
+    await act(async () => {
+      importOneBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    assert.equal(view.sent[0].action, "import_rex");
+    assert.deepEqual(view.sent[0].params, { aliases: ["Studio"] });
+  });
+
+  it("surfaces duplicate-on-add Rex error cleanly inside + Add machine form with Copy button (#2007)", async () => {
+    const view = await mountMachinesPanel();
+    const addBtn = elements(view.container, "button").find(
+      (el) => el.getAttribute("data-testid") === "remote-machines-add-btn",
+    )!;
+    await act(async () => {
+      addBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    const form = elements(view.container, "form").find(
+      (el) => el.getAttribute("data-testid") === "remote-machine-add-form",
+    )!;
+    assert.ok(form, "+ Add machine form should open");
+    const aliasInput = elements(form, "input").find((el) => el.getAttribute("data-testid") === "add-machine-alias")!;
+    const hostInput = elements(form, "input").find((el) => el.getAttribute("data-testid") === "add-machine-host")!;
+    const userInput = elements(form, "input").find((el) => el.getAttribute("data-testid") === "add-machine-user")!;
+    await act(async () => {
+      setInputValue(aliasInput, "studio");
+      setInputValue(hostInput, "studio.tail1234.ts.net");
+      setInputValue(userInput, "alice");
+    });
+    await act(async () => {
+      const reactPropsKey = Object.keys(form).find((k) => k.startsWith("__reactProps$"));
+      assert.ok(reactPropsKey);
+      (form as any)[reactPropsKey!].onSubmit({ preventDefault: () => {} });
+    });
+
+    assert.equal(view.sent.length, 1);
+    assert.equal(view.sent[0].action, "add");
+
+    const dupMsg =
+      'Remote machine already exists in Rex (label "Studio" — Rex host "Studio" at alice@studio.tail1234.ts.net:22). Use or enable the existing imported Rex machine instead of adding a duplicate.';
+    await view.emit({
+      type: "machines-action-result",
+      requestId: view.sent[0].requestId,
+      action: "add",
+      ok: false,
+      error: dupMsg,
+    });
+
+    const errBox = elements(form, "div").find(
+      (el) => el.getAttribute("data-testid") === "remote-machine-add-error",
+    )!;
+    assert.ok(errBox, "duplicate-on-add error should render inside the add form");
+    assert.match(errBox.textContent, /already exists in Rex/);
+    assert.match(errBox.textContent, /Studio/);
+    assert.ok(
+      elements(errBox, "button").some((b) => /Copy/i.test(b.textContent)),
+      "add error banner should include a Copy button",
+    );
+  });
+
+  it("toggles Enable directly on a disabled rex-imported machine card (#2007)", async () => {
+    const view = await mountMachinesPanel(
+      sampleMachinesResponse({ alias: "studio", enabled: false, rexImported: true }),
+    );
+    const badge = elements(view.container, "span").find(
+      (el) => el.getAttribute("data-testid") === "rex-imported-badge-studio",
+    );
+    assert.ok(badge, "rex-imported badge should render");
+
+    const toggleBtn = elements(view.container, "button").find(
+      (el) => el.getAttribute("data-testid") === "remote-machine-toggle-enabled-btn-studio",
+    )!;
+    assert.equal(toggleBtn.textContent.trim(), "Enable");
+    await act(async () => {
+      toggleBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    assert.equal(view.sent.length, 1);
+    assert.equal(view.sent[0].action, "machines_update");
+    assert.deepEqual(view.sent[0].params, { alias: "studio", enabled: true });
   });
 });

@@ -175,6 +175,7 @@ export function SidePanel({ session, activeTab, onTabChange, onClose, send, onMe
         {activeTab === "settings" && (
           <SettingsPanel
             sendCmd={sendCmd}
+            sendRaw={send}
             onMessage={onMessage}
             notify={notify}
             cwd={session.cwd}
