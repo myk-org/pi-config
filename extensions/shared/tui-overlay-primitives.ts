@@ -215,6 +215,19 @@ function ansiSeqLength(str: string, pos: number): number {
   return 0;
 }
 
+function applySgrString(state: SgrState, text: string): void {
+  let i = 0;
+  while (i < text.length) {
+    const len = ansiSeqLength(text, i);
+    if (len > 0) {
+      applySgrSequence(state, text.slice(i, i + len));
+      i += len;
+    } else {
+      i++;
+    }
+  }
+}
+
 interface HintSegment {
   /** Raw text of this segment (may contain ANSI sequences). */
   raw: string;
@@ -407,11 +420,18 @@ export function wrapFooterHints(
         currentPendingSep = seg.sepAfter;
       } else {
         // Single segment exceeds full line budget: fall back to ANSI-aware word/char wrap.
-        const wrappedSeg = wrapTextWithAnsi(seg.sgrBefore + seg.raw, freshBudget);
+        // Use the tighter of first/continuation budgets so continuation lines never spill past `maxWidth`.
+        const wrapBudget = out.length === 0 ? Math.min(firstBudget, contBudget) : contBudget;
+        const wrappedSeg = wrapTextWithAnsi(seg.sgrBefore + seg.raw, wrapBudget);
+        const segState = createSgrState();
+        applySgrString(segState, seg.sgrBefore);
         for (const wl of wrappedSeg) {
+          const open = sgrToAnsi(segState);
+          applySgrString(segState, wl);
+          const needsClose = sgrToAnsi(segState).length > 0;
           const indent = out.length === 0 ? firstIndent : contIndent;
-          const safe = visibleWidth(wl) > freshBudget ? truncateToWidth(wl, freshBudget, "") : wl;
-          out.push(indent + (style ? style(safe) : safe));
+          const body = `${open}${wl}${needsClose ? "\x1b[0m" : ""}`;
+          out.push(indent + (style ? style(body) : body));
         }
       }
     }
@@ -429,9 +449,26 @@ interface OverlayFrameSpec {
   headerRight?: string;
   borderTitle?: string;
   bodyLines: string[];
+  /** Actionable control lines pinned to the bottom of the body viewport (never clipped by long messages). */
+  pinnedBottomLines?: string[];
   footerHints: string;
   banner?: { text: string; level: "info" | "warning" | "error" };
   maxRows: number;
+}
+
+/**
+ * Compute body row height so the full frame (`header + borders + body + banner + footer`)
+ * fits inside `maxRows` even on short terminals while keeping 1 breathing row on normal screens.
+ */
+function computeOverlayBodyHeight(
+  maxRows: number,
+  bannerCount: number,
+  footerLineCount: number,
+): number {
+  const fixedChrome = 3 + bannerCount + footerLineCount;
+  const withBreathing = maxRows - (fixedChrome + 1);
+  if (withBreathing >= 4) return withBreathing;
+  return Math.max(1, maxRows - fixedChrome);
 }
 
 function renderOverlayFrame(
@@ -447,11 +484,7 @@ function renderOverlayFrame(
     style: (s) => theme.fg("dim", s),
   });
   const bannerCount = spec.banner ? 1 : 0;
-  // header(1) + borders(2) + banner(0|1) + footer(N) + 1 breathing row
-  const bodyHeight = Math.max(
-    4,
-    spec.maxRows - (4 + bannerCount + footerLines.length),
-  );
+  const bodyHeight = computeOverlayBodyHeight(spec.maxRows, bannerCount, footerLines.length);
 
   const lines: string[] = [];
   const headerLeft = theme.fg("accent", theme.bold(spec.title));
@@ -475,7 +508,25 @@ function renderOverlayFrame(
   );
 
   const divider = theme.fg("border", "│");
-  const visibleBody = spec.bodyLines.slice(0, bodyHeight);
+  const pinned = spec.pinnedBottomLines ?? [];
+  let visibleBody: string[];
+  if (pinned.length > 0) {
+    const keptPinned = pinned.length <= bodyHeight ? pinned : pinned.slice(pinned.length - bodyHeight);
+    const topBudget = Math.max(0, bodyHeight - keptPinned.length);
+    let keptTop: string[];
+    if (spec.bodyLines.length <= topBudget) {
+      keptTop = spec.bodyLines;
+    } else if (topBudget === 0) {
+      keptTop = [];
+    } else if (topBudget === 1) {
+      keptTop = [theme.fg("dim", "  …")];
+    } else {
+      keptTop = [...spec.bodyLines.slice(0, topBudget - 1), theme.fg("dim", "  …")];
+    }
+    visibleBody = [...keptTop, ...keptPinned];
+  } else {
+    visibleBody = spec.bodyLines.slice(0, bodyHeight);
+  }
   for (let i = 0; i < bodyHeight; i++) {
     lines.push(divider + padAnsi(visibleBody[i] ?? "", innerWidth) + divider);
   }
@@ -613,6 +664,7 @@ export class InOverlayFormView implements Component {
   private focusedIndex = 0;
   private editingIndex = -1;
   private editInput: Input | null = null;
+  private fallbackGetRows: (() => number) | undefined;
 
   constructor(
     private readonly theme: Theme,
@@ -629,6 +681,15 @@ export class InOverlayFormView implements Component {
       title: options.title,
       fields: options.fields.length,
     });
+  }
+
+  /** Set a fallback terminal-row provider (automatically wired by `OverlayListDashboard.pushView`). */
+  setRowsProvider(getRows: () => number): void {
+    this.fallbackGetRows = getRows;
+  }
+
+  private resolveRows(): number {
+    return this.options.getRows?.() ?? this.fallbackGetRows?.() ?? 30;
   }
 
   private get saveRowIndex(): number {
@@ -694,6 +755,13 @@ export class InOverlayFormView implements Component {
         } else if (field.max !== undefined && num > field.max) {
           err = `Maximum: ${field.max}`;
         }
+      }
+    }
+
+    if (!err && field.type === "select") {
+      const opts = normalizeSelectOptions(field.options);
+      if (opts.length > 0 && !opts.some((o) => o.value === String(val ?? ""))) {
+        err = "Must be one of the available options";
       }
     }
 
@@ -938,7 +1006,7 @@ export class InOverlayFormView implements Component {
       : (this.options.footerHints ??
           "↑↓/jk navigate · Enter edit · Ctrl+S / s save · Esc discard");
 
-    const rows = this.options.getRows?.() ?? 30;
+    const rows = this.resolveRows();
     const footerLineCount = wrapFooterHints(footerHints, safeWidth, {
       indent: "  ",
       continuationIndent: "  ",
@@ -946,7 +1014,7 @@ export class InOverlayFormView implements Component {
     const banner = this.formError
       ? { text: this.formError, level: "error" as const }
       : undefined;
-    const bodyHeight = Math.max(4, rows - (4 + (banner ? 1 : 0) + footerLineCount));
+    const bodyHeight = computeOverlayBodyHeight(rows, banner ? 1 : 0, footerLineCount);
 
     // Build per-row rendered line blocks so scrolling always keeps the focused row in view.
     const rowBlocks: { rowIndex: number; lines: string[] }[] = [];
@@ -980,8 +1048,17 @@ export class InOverlayFormView implements Component {
         blockLines.push(
           truncateToWidth(` ${dirtyDot}${cursor} ${labelPadded} ${t.fg("accent", "(editing)")}`, innerWidth),
         );
-        for (const il of this.editInput.render(inputWidth)) {
-          blockLines.push(truncateToWidth(`     ${il}`, innerWidth));
+        if (field.secret) {
+          // Never render cleartext secret characters on screen during inline editing.
+          const secretLen = this.editInput.getValue().length;
+          const masked = secretLen > 0
+            ? `${t.fg("text", "•".repeat(secretLen))}${t.fg("accent", "▌")}`
+            : `${t.fg("accent", "▌")}${field.placeholder ? t.fg("dim", ` ${field.placeholder}`) : ""}`;
+          blockLines.push(truncateToWidth(`     > ${masked}`, innerWidth));
+        } else {
+          for (const il of this.editInput.render(inputWidth)) {
+            blockLines.push(truncateToWidth(`     ${il}`, innerWidth));
+          }
         }
       } else {
         const valueStr = this.formatFieldValue(field);
@@ -1103,6 +1180,7 @@ export class InOverlayConfirmView implements Component {
   private selectedConfirm: boolean;
   private readonly tokenInput: Input | null;
   private error = "";
+  private fallbackGetRows: (() => number) | undefined;
 
   constructor(
     private readonly theme: Theme,
@@ -1125,6 +1203,11 @@ export class InOverlayConfirmView implements Component {
       destructive: !!options.destructive,
       typedToken: !!options.confirmToken,
     });
+  }
+
+  /** Set a fallback terminal-row provider (automatically wired by `OverlayListDashboard.pushView`). */
+  setRowsProvider(getRows: () => number): void {
+    this.fallbackGetRows = getRows;
   }
 
   private submitToken(): void {
@@ -1197,28 +1280,28 @@ export class InOverlayConfirmView implements Component {
     const t = this.theme;
     const safeWidth = Math.max(10, width);
     const innerWidth = Math.max(10, safeWidth - 2);
-    const bodyLines: string[] = [];
+    const messageLines: string[] = [];
+    const controlLines: string[] = [];
 
     for (const msgLine of toMessageLines(this.options.message)) {
       for (const wl of wrapTextWithAnsi(msgLine, Math.max(10, innerWidth - 4))) {
-        bodyLines.push(`  ${t.fg("text", wl)}`);
+        messageLines.push(`  ${t.fg("text", wl)}`);
       }
     }
-    bodyLines.push("");
+    if (messageLines.length > 0) messageLines.push("");
 
     if (this.tokenInput && this.options.confirmToken) {
-      bodyLines.push(
+      controlLines.push(
         truncateToWidth(
           `  ${t.fg("warning", `Type "${this.options.confirmToken}" to confirm:`)}`,
           innerWidth,
         ),
       );
-      bodyLines.push("");
       for (const il of this.tokenInput.render(Math.max(10, innerWidth - 4))) {
-        bodyLines.push(truncateToWidth(`  ${il}`, innerWidth));
+        controlLines.push(truncateToWidth(`  ${il}`, innerWidth));
       }
       if (this.error) {
-        bodyLines.push(truncateToWidth(`  ${t.fg("error", `⚠ ${this.error}`)}`, innerWidth));
+        controlLines.push(truncateToWidth(`  ${t.fg("error", `⚠ ${this.error}`)}`, innerWidth));
       }
     } else {
       const confirmLabel = this.options.confirmLabel ?? "Confirm";
@@ -1230,7 +1313,7 @@ export class InOverlayConfirmView implements Component {
       const cancelBtn = !this.selectedConfirm
         ? `${t.fg("accent", "❯")} ${t.fg("accent", t.bold(`[ ${cancelLabel} ]`))}`
         : `  ${t.fg("dim", `[ ${cancelLabel} ]`)}`;
-      bodyLines.push(truncateToWidth(`  ${confirmBtn}    ${cancelBtn}`, innerWidth));
+      controlLines.push(truncateToWidth(`  ${confirmBtn}    ${cancelBtn}`, innerWidth));
     }
 
     const defaultHints = this.tokenInput
@@ -1240,9 +1323,10 @@ export class InOverlayConfirmView implements Component {
     return renderOverlayFrame(t, safeWidth, {
       title: this.options.title,
       borderTitle: this.options.destructive ? "Confirm destructive action" : "Confirm",
-      bodyLines,
+      bodyLines: messageLines,
+      pinnedBottomLines: controlLines,
       footerHints: this.options.footerHints ?? defaultHints,
-      maxRows: this.options.getRows?.() ?? 30,
+      maxRows: this.options.getRows?.() ?? this.fallbackGetRows?.() ?? 30,
     });
   }
 
@@ -1276,6 +1360,7 @@ export interface InOverlayChoiceOptions<TValue = string> {
  */
 export class InOverlayChoiceView<TValue = string> implements Component {
   private selectedIndex = 0;
+  private fallbackGetRows: (() => number) | undefined;
 
   constructor(
     private readonly theme: Theme,
@@ -1297,6 +1382,11 @@ export class InOverlayChoiceView<TValue = string> implements Component {
       title: options.title,
       options: options.options.length,
     });
+  }
+
+  /** Set a fallback terminal-row provider (automatically wired by `OverlayListDashboard.pushView`). */
+  setRowsProvider(getRows: () => number): void {
+    this.fallbackGetRows = getRows;
   }
 
   private moveSelection(delta: 1 | -1): void {
@@ -1355,27 +1445,30 @@ export class InOverlayChoiceView<TValue = string> implements Component {
     const t = this.theme;
     const safeWidth = Math.max(10, width);
     const innerWidth = Math.max(10, safeWidth - 2);
-    const bodyLines: string[] = [];
+    const footerHints = this.options.footerHints ?? "↑↓/jk select · Enter choose · Esc cancel";
+    const footerCount = wrapFooterHints(footerHints, safeWidth, {
+      indent: "  ",
+      continuationIndent: "  ",
+    }).length;
+    const rows = this.options.getRows?.() ?? this.fallbackGetRows?.() ?? 30;
+    const maxBody = computeOverlayBodyHeight(rows, 0, footerCount);
 
-    const msgLines = toMessageLines(this.options.message);
-    for (const msgLine of msgLines) {
+    const messageLines: string[] = [];
+    for (const msgLine of toMessageLines(this.options.message)) {
       for (const wl of wrapTextWithAnsi(msgLine, Math.max(10, innerWidth - 4))) {
-        bodyLines.push(`  ${t.fg("dim", wl)}`);
+        messageLines.push(`  ${t.fg("dim", wl)}`);
       }
     }
-    if (msgLines.length > 0) bodyLines.push("");
+    if (messageLines.length > 0) messageLines.push("");
 
+    const optionLines: string[] = [];
     if (this.options.options.length === 0) {
-      bodyLines.push(`  ${t.fg("dim", "(no options)")}`);
+      optionLines.push(`  ${t.fg("dim", "(no options)")}`);
     } else {
-      const footerHints = this.options.footerHints ?? "↑↓/jk select · Enter choose · Esc cancel";
-      const footerCount = wrapFooterHints(footerHints, safeWidth, {
-        indent: "  ",
-        continuationIndent: "  ",
-      }).length;
-      const rows = this.options.getRows?.() ?? 30;
-      const maxBody = Math.max(4, rows - (4 + footerCount));
-      const listHeight = Math.max(1, maxBody - bodyLines.length);
+      // Reserve space so options remain visible even when `message` is long.
+      const minListRows = Math.min(this.options.options.length, Math.max(1, Math.ceil(maxBody / 2)));
+      const msgBudget = Math.max(0, maxBody - minListRows);
+      const listHeight = Math.max(1, maxBody - Math.min(messageLines.length, msgBudget));
       let start = 0;
       if (this.options.options.length > listHeight) {
         start = Math.min(
@@ -1395,16 +1488,17 @@ export class InOverlayChoiceView<TValue = string> implements Component {
             ? t.fg("accent", opt.label)
             : t.fg("text", opt.label);
         const desc = opt.description ? ` ${t.fg("dim", `— ${opt.description}`)}` : "";
-        bodyLines.push(truncateToWidth(`  ${cursor} ${badge}${label}${desc}`, innerWidth));
+        optionLines.push(truncateToWidth(`  ${cursor} ${badge}${label}${desc}`, innerWidth));
       }
     }
 
     return renderOverlayFrame(t, safeWidth, {
       title: this.options.title,
       borderTitle: "Choose",
-      bodyLines,
-      footerHints: this.options.footerHints ?? "↑↓/jk select · Enter choose · Esc cancel",
-      maxRows: this.options.getRows?.() ?? 30,
+      bodyLines: messageLines,
+      pinnedBottomLines: optionLines,
+      footerHints,
+      maxRows: rows,
     });
   }
 
@@ -1435,6 +1529,7 @@ export interface InOverlayInputOptions {
 export class InOverlayInputView implements Component {
   private readonly input: Input;
   private error = "";
+  private fallbackGetRows: (() => number) | undefined;
 
   constructor(
     private readonly theme: Theme,
@@ -1451,6 +1546,11 @@ export class InOverlayInputView implements Component {
     this.input.onSubmit = () => this.submit();
     this.input.onEscape = () => this.options.onCancel();
     log.debug("input_view_init", { title: options.title });
+  }
+
+  /** Set a fallback terminal-row provider (automatically wired by `OverlayListDashboard.pushView`). */
+  setRowsProvider(getRows: () => number): void {
+    this.fallbackGetRows = getRows;
   }
 
   getValue(): string {
@@ -1489,32 +1589,34 @@ export class InOverlayInputView implements Component {
     const t = this.theme;
     const safeWidth = Math.max(10, width);
     const innerWidth = Math.max(10, safeWidth - 2);
-    const bodyLines: string[] = [];
+    const messageLines: string[] = [];
+    const controlLines: string[] = [];
 
     const msgLines = toMessageLines(this.options.message);
     for (const msgLine of msgLines) {
       for (const wl of wrapTextWithAnsi(msgLine, Math.max(10, innerWidth - 4))) {
-        bodyLines.push(`  ${t.fg("dim", wl)}`);
+        messageLines.push(`  ${t.fg("dim", wl)}`);
       }
     }
-    if (msgLines.length > 0) bodyLines.push("");
+    if (msgLines.length > 0) messageLines.push("");
 
     if (this.options.label) {
-      bodyLines.push(truncateToWidth(`  ${t.fg("text", this.options.label)}`, innerWidth));
+      controlLines.push(truncateToWidth(`  ${t.fg("text", this.options.label)}`, innerWidth));
     }
     for (const il of this.input.render(Math.max(10, innerWidth - 4))) {
-      bodyLines.push(truncateToWidth(`  ${il}`, innerWidth));
+      controlLines.push(truncateToWidth(`  ${il}`, innerWidth));
     }
     if (this.error) {
-      bodyLines.push(truncateToWidth(`  ${t.fg("error", `⚠ ${this.error}`)}`, innerWidth));
+      controlLines.push(truncateToWidth(`  ${t.fg("error", `⚠ ${this.error}`)}`, innerWidth));
     }
 
     return renderOverlayFrame(t, safeWidth, {
       title: this.options.title,
       borderTitle: this.options.label ?? "Input",
-      bodyLines,
+      bodyLines: messageLines,
+      pinnedBottomLines: controlLines,
       footerHints: this.options.footerHints ?? "Enter submit · Esc cancel",
-      maxRows: this.options.getRows?.() ?? 30,
+      maxRows: this.options.getRows?.() ?? this.fallbackGetRows?.() ?? 30,
     });
   }
 

@@ -111,14 +111,20 @@ export type OverlayNotify = (message: string, level?: OverlayNoticeLevel) => voi
 export interface OverlayStackComponent extends Component {
   handleMouse?(event: TuiMouseEvent): TuiMouseEventResult | undefined;
   dispose?(): void;
+  /** Optional terminal-row provider hook wired automatically when pushed onto a dashboard stack. */
+  setRowsProvider?(getRows: () => number): void;
 }
 
 export interface OverlayViewStack {
-  /** Push a child view onto the active overlay stack (renders on top, receives all input/mouse). */
+  /** Push a child view onto the active overlay stack (renders on top, receives all input/mouse). Returns false if view/factory yielded nullish. */
   push(
-    view: OverlayStackComponent | ((ctx: OverlayViewContext) => OverlayStackComponent),
+    view:
+      | OverlayStackComponent
+      | null
+      | undefined
+      | ((ctx: OverlayViewContext) => OverlayStackComponent | null | undefined),
     options?: { onPop?: () => void },
-  ): void;
+  ): boolean;
   /** Pop the top child view (calling its dispose() and onPop()), refreshing the underlying view. */
   pop(): boolean;
   /** Pop all pushed child views back to the root list dashboard. */
@@ -384,11 +390,14 @@ export class OverlayListDashboard<
 
   /** Push a child component onto the active overlay stack without closing `ctx.ui.custom`. */
   pushView(
-    view: OverlayStackComponent | ((ctx: OverlayViewContext) => OverlayStackComponent),
+    view:
+      | OverlayStackComponent
+      | null
+      | undefined
+      | ((ctx: OverlayViewContext) => OverlayStackComponent | null | undefined),
     options?: { onPop?: () => void },
-  ): void {
-    if (this.closed) return;
-    dismissTooltip();
+  ): boolean {
+    if (this.closed) return false;
     const entry: OverlayViewStackEntry = {
       component: null as unknown as OverlayStackComponent,
       onPop: options?.onPop,
@@ -396,11 +405,16 @@ export class OverlayListDashboard<
     const popThis = (): void => {
       this.removeStackEntry(entry);
     };
-    entry.component = typeof view === "function" ? view(this.makeViewContext(popThis)) : view;
+    const resolved = typeof view === "function" ? view(this.makeViewContext(popThis)) : view;
+    if (!resolved) return false;
+    dismissTooltip();
+    resolved.setRowsProvider?.(() => this.tui.terminal.rows || 30);
+    entry.component = resolved;
     this.viewStackEntries.push(entry);
     log.debug("overlay_view_pushed", { depth: this.viewStackEntries.length });
     this.invalidate();
     this.tui.requestRender(true);
+    return true;
   }
 
   /** Pop the top child view and refresh the underlying view seamlessly. */
@@ -620,18 +634,8 @@ export class OverlayListDashboard<
     ) {
       const item = items[this.selection.index];
       if (item) {
-        if (this.onEnterPush) {
-          this.pushView((viewCtx) => {
-            const child = this.onEnterPush!(item, viewCtx);
-            return child as OverlayStackComponent;
-          });
-          // Guard if callback returned nullish — pop immediately and fall through.
-          const top = this.viewStackEntries[this.viewStackEntries.length - 1];
-          if (top && !top.component) {
-            this.viewStackEntries.pop();
-          } else {
-            return;
-          }
+        if (this.onEnterPush && this.pushView((viewCtx) => this.onEnterPush!(item, viewCtx))) {
+          return;
         }
         this.close(item.id);
       }
@@ -949,7 +953,7 @@ export class OverlayListDashboard<
     this.cachedWidth = undefined;
     this.cachedLines = undefined;
     const top = this.viewStackEntries[this.viewStackEntries.length - 1];
-    top?.component.invalidate();
+    top?.component?.invalidate();
   }
 }
 

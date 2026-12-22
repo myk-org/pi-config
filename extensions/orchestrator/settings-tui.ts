@@ -1437,9 +1437,25 @@ export class SettingsOverlay implements Component {
       );
 
       const bodyStartY = lines.length;
-      const bodyLines = state.hasActiveSubmenu
-        ? this.settingsList.render(innerWidth)
-        : this.renderRightPaneLines(innerWidth, bodyHeight, isSearchMode, 1, bodyStartY);
+      let bodyLines: readonly string[];
+      if (state.hasActiveSubmenu) {
+        const rawSubmenuLines = this.settingsList.render(innerWidth);
+        if (rawSubmenuLines.length <= bodyHeight) {
+          bodyLines = rawSubmenuLines;
+        } else {
+          // Drop blank spacer lines first so wrapped submenu footer hints stay visible on short terminals.
+          const compacted = rawSubmenuLines.filter((line) => line.trim().length > 0);
+          if (compacted.length <= bodyHeight) {
+            bodyLines = compacted;
+          } else {
+            const tailKeep = Math.min(3, Math.floor(bodyHeight / 2));
+            const headKeep = Math.max(0, bodyHeight - tailKeep);
+            bodyLines = [...compacted.slice(0, headKeep), ...compacted.slice(compacted.length - tailKeep)];
+          }
+        }
+      } else {
+        bodyLines = this.renderRightPaneLines(innerWidth, bodyHeight, isSearchMode, 1, bodyStartY);
+      }
 
       for (let i = 0; i < bodyHeight; i++) {
         lines.push(divider + padAnsi(bodyLines[i] ?? "", innerWidth) + divider);
