@@ -26,8 +26,10 @@ import {
     acquireWsHubAutostartLease,
     cancelWsHubSpawnWaiter,
     fetchWsHubComsSnapshot,
+    fetchWsHubSupervisionRecords,
     isRegistryRowAlive,
     isValidProjectNamespace,
+    markWsHubSupervisionStopped,
     registerWsHubSpawnWaiter,
     releaseWsHubAutostartLease,
     releaseWsHubSpawnSlot,
@@ -95,8 +97,10 @@ import {
     annotateDiscoveredRexHosts,
     discoverRemoteRexHosts,
     findMatchingRexRemoteHost,
+    isRexBlockNotFoundError,
     probeRemoteMachineViaRex,
     provisionRemoteHubConfigViaRex,
+    summarizeRexPeerError,
     syncRemotePodmanImageViaRex,
     syncRemoteRexViaRex,
 } from "../shared/rex-remote.js";
@@ -165,17 +169,28 @@ const AUTO_START_LOCK_POLL_MS = 25;
 const AUTO_START_LOCK_TIMEOUT_MS = 3_000;
 
 const MAX_INSPECTED_REX_PEERS = 6;
+const MAX_INSPECTED_REX_ATTEMPTS = MAX_INSPECTED_REX_PEERS * 2;
+
+export interface InspectRexPeerSupervisionRecord {
+    cname?: string;
+    project?: string;
+    remote?: boolean;
+    machine?: string | null;
+    rexBlockId?: string | null;
+    stoppedAt?: string | null;
+    exitedAt?: string | null;
+    failedAt?: string | null;
+}
 
 export interface InspectRexPeersForMachineDeps {
     alias: string;
-    records: ReadonlyArray<{
-        cname?: string;
-        project?: string;
-        remote?: boolean;
-        machine?: string | null;
-        rexBlockId?: string | null;
-        stoppedAt?: string | null;
-    }>;
+    records?: ReadonlyArray<InspectRexPeerSupervisionRecord>;
+    /** Authoritative async hub supervision fetcher (preferred over `records` when supplied). */
+    fetchRecords?: () => Promise<ReadonlyArray<InspectRexPeerSupervisionRecord> | null>;
+    /** Currently-connected live COMS peer keys (`${project}::${name}`) on this machine, prioritized first. */
+    livePeerKeys?: ReadonlySet<string>;
+    /** Best-effort hub reconciliation callback when a non-live peer's Rex block is gone (`block target ... not found`). */
+    markStopped?: (params: { name: string; project: string; expectedRexBlockId: string }) => Promise<boolean> | boolean;
     hubRpc?: <T>(
         domain: "machines",
         action: string,
@@ -184,31 +199,75 @@ export interface InspectRexPeersForMachineDeps {
     ) => Promise<T>;
     findMachine: (alias: string) => RemoteMachineRecord | undefined;
     inspectDirect?: typeof inspectRemotePeerViaRex;
-    logger?: { warn?: (event: string, data?: Record<string, unknown>) => void };
+    logger?: {
+        debug?: (event: string, data?: Record<string, unknown>) => void;
+        warn?: (event: string, data?: Record<string, unknown>) => void;
+    };
 }
 
 /**
  * Inspect active Rex-supervised peers for a remote machine alias (capped at 6),
- * preferring the hub `machines.peer_logs` RPC and falling back to direct Rex inspection.
+ * preferring authoritative `pi-ws-server` supervision records + `machines.peer_logs` RPC,
+ * prioritizing live connected peers, reconciling gone Rex blocks, and summarizing CLI errors.
  */
 export async function inspectRexPeersForMachine(
     deps: InspectRexPeersForMachineDeps,
 ): Promise<MachineRexPeerInspectView[]> {
-    const activeRecords = deps.records.filter(
+    let sourceRecords: ReadonlyArray<InspectRexPeerSupervisionRecord> = deps.records ?? [];
+    if (deps.fetchRecords) {
+        try {
+            const fetched = await deps.fetchRecords();
+            if (Array.isArray(fetched)) sourceRecords = fetched;
+        } catch (err: unknown) {
+            deps.logger?.warn?.("coms_rex_peer_inspect_fetch_records_failed", {
+                alias: deps.alias,
+                error: err instanceof Error ? err.message : String(err),
+            });
+        }
+    }
+    const activeRecords = sourceRecords.filter(
         (r) =>
             r.remote === true &&
             r.machine === deps.alias &&
             typeof r.rexBlockId === "string" &&
             r.rexBlockId.trim().length > 0 &&
-            !r.stoppedAt,
+            !r.stoppedAt &&
+            !r.exitedAt &&
+            !r.failedAt,
     );
+    const livePeerKeys = deps.livePeerKeys;
+    const orderedRecords =
+        livePeerKeys && livePeerKeys.size > 0
+            ? [...activeRecords].sort((a, b) => {
+                  const aProj = typeof a.project === "string" && a.project.trim() ? a.project.trim() : "default";
+                  const bProj = typeof b.project === "string" && b.project.trim() ? b.project.trim() : "default";
+                  const aLive = livePeerKeys.has(`${aProj}::${String(a.cname ?? "").trim()}`) ? 1 : 0;
+                  const bLive = livePeerKeys.has(`${bProj}::${String(b.cname ?? "").trim()}`) ? 1 : 0;
+                  return bLive - aLive;
+              })
+            : activeRecords;
+
     const inspectDirect = deps.inspectDirect ?? inspectRemotePeerViaRex;
     const results: MachineRexPeerInspectView[] = [];
-    for (const rec of activeRecords.slice(0, MAX_INSPECTED_REX_PEERS)) {
+    let attempts = 0;
+
+    for (const rec of orderedRecords) {
+        if (results.length >= MAX_INSPECTED_REX_PEERS || attempts >= MAX_INSPECTED_REX_ATTEMPTS) break;
         const name = typeof rec.cname === "string" ? rec.cname.trim() : "";
         if (!name) continue;
         const project = typeof rec.project === "string" && rec.project.trim() ? rec.project.trim() : "default";
         const blockId = rec.rexBlockId!.trim();
+        attempts++;
+
+        let captureOk = false;
+        let captureText: string | null = null;
+        let captureError: string | null = null;
+        let processOk = false;
+        let running: boolean | null = null;
+        let lastExit: number | null = null;
+        let processError: string | null = null;
+        let inspectedViaHub = false;
+
         if (deps.hubRpc) {
             try {
                 const res = await deps.hubRpc<{
@@ -216,20 +275,14 @@ export async function inspectRexPeersForMachine(
                     capture?: { ok?: boolean; text?: string; error?: string };
                     process?: { ok?: boolean; running?: boolean; lastExit?: number | null; error?: string };
                 }>("machines", "peer_logs", { alias: deps.alias, blockId, tailLines: 20 }, { timeoutMs: 12_000 });
-                results.push({
-                    name,
-                    project,
-                    rexBlockId: blockId,
-                    running: res?.process?.ok ? Boolean(res.process.running) : null,
-                    lastExit: res?.process?.ok && typeof res.process.lastExit === "number" ? res.process.lastExit : null,
-                    scrollbackTail: res?.capture?.ok ? String(res.capture.text ?? "") : null,
-                    error: !res?.capture?.ok
-                        ? (res?.capture?.error ?? null)
-                        : !res?.process?.ok
-                          ? (res?.process?.error ?? null)
-                          : null,
-                });
-                continue;
+                captureOk = Boolean(res?.capture?.ok);
+                captureText = captureOk ? String(res?.capture?.text ?? "") : null;
+                captureError = !captureOk ? (res?.capture?.error ?? null) : null;
+                processOk = Boolean(res?.process?.ok);
+                running = processOk ? Boolean(res?.process?.running) : null;
+                lastExit = processOk && typeof res?.process?.lastExit === "number" ? res.process.lastExit : null;
+                processError = !processOk ? (res?.process?.error ?? null) : null;
+                inspectedViaHub = true;
             } catch (err: unknown) {
                 deps.logger?.warn?.("coms_rex_peer_inspect_hub_rpc_failed", {
                     alias: deps.alias,
@@ -238,17 +291,67 @@ export async function inspectRexPeersForMachine(
                 });
             }
         }
-        const machineRec = deps.findMachine(deps.alias);
-        if (!machineRec) continue;
-        const inspected = await inspectDirect(machineRec, blockId, { tailLines: 20 }, { logger: log });
+
+        if (!inspectedViaHub) {
+            const machineRec = deps.findMachine(deps.alias);
+            if (!machineRec) continue;
+            const inspected = await inspectDirect(machineRec, blockId, { tailLines: 20 }, { logger: log });
+            captureOk = inspected.capture.ok;
+            captureText = inspected.capture.ok ? inspected.capture.text : null;
+            captureError = !inspected.capture.ok ? inspected.capture.error : null;
+            processOk = inspected.process.ok;
+            running = inspected.process.ok ? inspected.process.running : null;
+            lastExit = inspected.process.ok ? inspected.process.lastExit : null;
+            processError = !inspected.process.ok ? inspected.process.error : null;
+        }
+
+        const blockGone =
+            running !== true &&
+            (isRexBlockNotFoundError(captureError) || isRexBlockNotFoundError(processError));
+        const hasKnownLiveness = livePeerKeys !== undefined;
+        const isLive = hasKnownLiveness && livePeerKeys.has(`${project}::${name}`);
+
+        if (blockGone && hasKnownLiveness && !isLive) {
+            if (deps.markStopped) {
+                try {
+                    const marked = await deps.markStopped({ name, project, expectedRexBlockId: blockId });
+                    if (!marked) {
+                        deps.logger?.warn?.("coms_rex_peer_gone_block_mark_stopped_failed", {
+                            alias: deps.alias,
+                            name,
+                            project,
+                            blockId,
+                        });
+                    }
+                } catch (err: unknown) {
+                    deps.logger?.warn?.("coms_rex_peer_gone_block_mark_stopped_error", {
+                        alias: deps.alias,
+                        name,
+                        project,
+                        blockId,
+                        error: err instanceof Error ? err.message : String(err),
+                    });
+                }
+            }
+            deps.logger?.debug?.("coms_rex_peer_gone_block_reconciled", {
+                alias: deps.alias,
+                name,
+                project,
+                blockId,
+            });
+            continue;
+        }
+
+        const rawError = !captureOk ? captureError : !processOk ? processError : null;
+        const summarizedError = rawError ? (summarizeRexPeerError(rawError) || rawError) : null;
         results.push({
             name,
             project,
             rexBlockId: blockId,
-            running: inspected.process.ok ? inspected.process.running : null,
-            lastExit: inspected.process.ok ? inspected.process.lastExit : null,
-            scrollbackTail: inspected.capture.ok ? inspected.capture.text : null,
-            error: !inspected.capture.ok ? inspected.capture.error : !inspected.process.ok ? inspected.process.error : null,
+            running,
+            lastExit,
+            scrollbackTail: captureText,
+            error: summarizedError,
         });
     }
     return results;
@@ -262,22 +365,60 @@ export interface RunRemotePeerKillDeps {
         isConnected: () => boolean;
         rpc: (
             domain: "coms",
-            action: "shutdown",
+            action: "shutdown" | "supervision.mark_stopped" | string,
             params: Record<string, unknown>,
             opts?: { targetSessionId?: string; timeoutMs?: number },
         ) => Promise<unknown>;
     } | null;
     localHubHttpBaseUrl: string | null;
+    wsHubToken?: string | null;
+    onSupervisionStopped?: (params: { name: string; project: string; stoppedAt: string }) => void;
     killRemote?: typeof killRemoteSupervisedPeer;
-    logger?: { debug?: (event: string, data?: Record<string, unknown>) => void };
+    logger?: {
+        debug?: (event: string, data?: Record<string, unknown>) => void;
+        warn?: (event: string, data?: Record<string, unknown>) => void;
+    };
+}
+
+/**
+ * Return an updated supervision-record list with `stoppedAt` set on the matching active
+ * `(project, cname)` entry (optionally guarded by `expectedRexBlockId` so a revived peer
+ * using a newer Rex block is never retired). Returns the original array reference when unchanged.
+ */
+export function markSupervisionRecordStoppedInList<
+    T extends {
+        cname?: string;
+        project?: string;
+        rexBlockId?: string | null;
+        stoppedAt?: string | null;
+    },
+>(
+    records: readonly T[],
+    params: { name: string; project: string; stoppedAt: string; expectedRexBlockId?: string },
+): T[] {
+    const targetProj = params.project || "default";
+    const expectedBlock = params.expectedRexBlockId?.trim() || undefined;
+    let changed = false;
+    const next = records.map((rec) => {
+        if (rec?.cname !== params.name || (rec.project ?? "default") !== targetProj || rec.stoppedAt) {
+            return rec;
+        }
+        if (expectedBlock && (typeof rec.rexBlockId !== "string" || rec.rexBlockId.trim() !== expectedBlock)) {
+            return rec;
+        }
+        changed = true;
+        return { ...rec, stoppedAt: params.stoppedAt };
+    });
+    return changed ? next : (records as T[]);
 }
 
 /**
  * Stop a remote supervised peer: attempt a best-effort graceful WS shutdown RPC
- * when connected, then always fall through to Rex kill + token revocation.
+ * when connected, then always fall through to Rex kill + token revocation +
+ * authenticated hub `supervision.mark_stopped` reconciliation.
  */
 export async function runRemotePeerKill(deps: RunRemotePeerKillDeps): Promise<void> {
-    const { entry, machineRec, liveRow, activeHub, localHubHttpBaseUrl } = deps;
+    const { entry, machineRec, liveRow, activeHub, localHubHttpBaseUrl, wsHubToken } = deps;
     if (activeHub?.isConnected() && liveRow?.comsSessionId) {
         try {
             await activeHub.rpc(
@@ -298,8 +439,52 @@ export async function runRemotePeerKill(deps: RunRemotePeerKillDeps): Promise<vo
             });
         }
     }
+
+    const markStoppedFn = async (params: { name: string; project: string; stoppedAt?: string }): Promise<boolean> => {
+        const stoppedAt = params.stoppedAt ?? new Date().toISOString();
+        let marked = false;
+        if (activeHub?.isConnected()) {
+            try {
+                const res = (await activeHub.rpc(
+                    "coms",
+                    "supervision.mark_stopped",
+                    { name: params.name, project: params.project, stoppedAt },
+                    { timeoutMs: 3_000 },
+                )) as { ok?: boolean } | null | undefined;
+                marked = res?.ok === true;
+            } catch (err) {
+                deps.logger?.warn?.("coms_peer_kill_remote_mark_stopped_rpc_failed", {
+                    name: params.name,
+                    project: params.project,
+                    error: err instanceof Error ? err.message : String(err),
+                });
+            }
+        }
+        if (!marked && localHubHttpBaseUrl) {
+            marked = await markWsHubSupervisionStopped(
+                { name: params.name, project: params.project, stoppedAt },
+                {
+                    wsHubUrl: localHubHttpBaseUrl,
+                    ...(wsHubToken ? { wsHubToken } : {}),
+                },
+            );
+        }
+        if (marked) {
+            deps.onSupervisionStopped?.({ name: params.name, project: params.project, stoppedAt });
+        } else if (activeHub?.isConnected() || localHubHttpBaseUrl) {
+            deps.logger?.warn?.("coms_peer_kill_remote_mark_stopped_failed", {
+                name: params.name,
+                project: params.project,
+                machine: entry.machine ?? null,
+            });
+        }
+        return marked;
+    };
+
     await (deps.killRemote ?? killRemoteSupervisedPeer)(entry, machineRec, {
         localHubHttpBaseUrl,
+        ...(wsHubToken ? { wsHubToken } : {}),
+        markStoppedFn,
     });
 }
 
@@ -2989,9 +3174,74 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             },
             inspectRexPeers: async (alias: string) => {
                 const hub = getHub();
+                const snap = await fetchHubSnapshot();
+                const hubRecords = snap
+                    ? snap.supervisionRecords
+                    : await fetchWsHubSupervisionRecords({
+                          wsHubUrl: options.wsHubUrl,
+                          wsHubToken: options.wsHubToken,
+                      });
+                const livePeerKeys = snap
+                    ? new Set<string>(
+                          snap.rows
+                              .filter((row) => row.remote === true && row.machine === alias)
+                              .map((row) => `${row.project}::${row.name}`),
+                      )
+                    : undefined;
+                const markStopped = snap
+                    ? async (params: { name: string; project: string; expectedRexBlockId: string }): Promise<boolean> => {
+                          const stoppedAt = new Date().toISOString();
+                          let ok = false;
+                          if (hub) {
+                              try {
+                                  const res = await hub.rpc<{ ok?: boolean }>(
+                                      "coms",
+                                      "supervision.mark_stopped",
+                                      {
+                                          name: params.name,
+                                          project: params.project,
+                                          stoppedAt,
+                                          expectedRexBlockId: params.expectedRexBlockId,
+                                      },
+                                      { timeoutMs: 3_000 },
+                                  );
+                                  ok = res?.ok === true;
+                              } catch (err) {
+                                  log.warn("coms_rex_peer_reconcile_mark_stopped_rpc_failed", {
+                                      alias,
+                                      name: params.name,
+                                      project: params.project,
+                                      error: err instanceof Error ? err.message : String(err),
+                                  });
+                              }
+                          }
+                          if (!ok) {
+                              ok = await markWsHubSupervisionStopped(
+                                  {
+                                      name: params.name,
+                                      project: params.project,
+                                      stoppedAt,
+                                      expectedRexBlockId: params.expectedRexBlockId,
+                                  },
+                                  { wsHubUrl: options.wsHubUrl, wsHubToken: options.wsHubToken },
+                              );
+                          }
+                          if (ok) {
+                              markCachedSupervisionStopped(
+                                  params.name,
+                                  params.project,
+                                  stoppedAt,
+                                  params.expectedRexBlockId,
+                              );
+                          }
+                          return ok;
+                      }
+                    : undefined;
                 return inspectRexPeersForMachine({
                     alias,
-                    records: readSupervisionRecords(),
+                    records: hubRecords ?? [],
+                    ...(livePeerKeys !== undefined ? { livePeerKeys } : {}),
+                    ...(markStopped ? { markStopped } : {}),
                     ...(hub ? { hubRpc: hub.rpc.bind(hub) } : {}),
                     findMachine: (a) => readConfiguredRemoteMachines(cwd).find((m) => m.alias === a),
                     logger: log,
@@ -3799,6 +4049,20 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     // ── PC-wide peer inventory & coordination (100% via pi-ws-server) ───
     const readSupervisionRecords = (): SupervisionRecord[] => cachedSupervisionRecords;
 
+    const markCachedSupervisionStopped = (
+        name: string,
+        project: string,
+        stoppedAt: string,
+        expectedRexBlockId?: string,
+    ): void => {
+        cachedSupervisionRecords = markSupervisionRecordStoppedInList(cachedSupervisionRecords, {
+            name,
+            project,
+            stoppedAt,
+            ...(expectedRexBlockId ? { expectedRexBlockId } : {}),
+        });
+    };
+
     const attachCreatedBy = (rows: RegistryRow[], records = readSupervisionRecords()): RegistryRow[] =>
         attachSupervisionMeta(rows, records);
 
@@ -4604,6 +4868,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     liveRow,
                     activeHub,
                     localHubHttpBaseUrl,
+                    wsHubToken: hubConn?.token ?? options.wsHubToken ?? null,
+                    onSupervisionStopped: ({ name, project, stoppedAt }) => {
+                        markCachedSupervisionStopped(name, project, stoppedAt);
+                    },
                     logger: log,
                 });
                 remoteKillPromises.push(remoteWork);

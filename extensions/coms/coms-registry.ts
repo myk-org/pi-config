@@ -539,7 +539,7 @@ export async function setWsHubSupervisionSession(
 }
 
 export async function markWsHubSupervisionStopped(
-	params: { name: string; project: string; stoppedAt?: string },
+	params: { name: string; project: string; stoppedAt?: string; expectedRexBlockId?: string },
 	opts?: WsHubComsConnectionOpts,
 ): Promise<boolean> {
 	const res = await wsHubHttpJson<{ ok?: boolean; updated?: boolean }>(

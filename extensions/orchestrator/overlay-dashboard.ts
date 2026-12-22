@@ -232,7 +232,7 @@ export interface OverlayDetailSpec {
   /** Stick scroll to bottom as body grows (live logs). */
   followTail?: boolean;
   getHeader: (theme: Theme) => string;
-  getBodyLines: (theme: Theme) => string[];
+  getBodyLines: (theme: Theme, width?: number) => string[];
   emptyBody?: string;
   /** Return true to close after action. */
   onX?: () => boolean | void;
@@ -1108,7 +1108,7 @@ export class OverlayScrollDetail implements Component {
     });
     const sep = theme.fg("border", "─".repeat(Math.max(1, width)));
 
-    const body = this.spec.getBodyLines(theme);
+    const body = this.spec.getBodyLines(theme, width);
     const wrapWidth = Math.max(10, width - 2);
     if (
       this.wrappedWidth !== width ||

@@ -16,7 +16,7 @@ import type {
   KeybindingsManager,
   Theme,
 } from "@earendil-works/pi-coding-agent";
-import type { TUI, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
+import { wrapTextWithAnsi, type TUI, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import {
   DEFAULT_NOTICE_MS,
   InOverlayConfirmView,
@@ -55,7 +55,7 @@ import {
   type SyncRemotePodmanImageResult,
   type SyncRemoteRexResult,
 } from "../shared/remote-machines.js";
-import { buildRexMachineConnectCommand } from "../shared/rex-remote.js";
+import { buildRexMachineConnectCommand, summarizeRexPeerError } from "../shared/rex-remote.js";
 import { sanitizePeerText } from "./peer-text.js";
 
 const log = createLogger("coms-machines-ui");
@@ -381,7 +381,41 @@ function formatProbeSummaryLines(res: RemoteMachineProbeResult): string[] {
   return lines;
 }
 
-function buildMachineDetailRows(
+const DETAIL_LABEL_WIDTH = 11;
+const DETAIL_GUTTER = "  ";
+const DETAIL_PREFIX_WIDTH = DETAIL_LABEL_WIDTH + DETAIL_GUTTER.length;
+const DETAIL_HANGING_INDENT = " ".repeat(DETAIL_PREFIX_WIDTH);
+
+/**
+ * Format `[label, value]` machine detail rows wrapped to `width` (matching `OverlayScrollDetail`'s
+ * inner `width - 2` wrap budget) with a 13-space hanging indent under the value column.
+ */
+export function formatMachineDetailRows(
+  rows: ReadonlyArray<[string, string]>,
+  theme: Pick<Theme, "fg">,
+  width?: number,
+): string[] {
+  const effectiveWidth =
+    typeof width === "number" && Number.isFinite(width) && width > 0 ? Math.floor(width) : 80;
+  const wrapBudget = Math.max(10, effectiveWidth - 2);
+  const valueWidth = Math.max(1, wrapBudget - DETAIL_PREFIX_WIDTH);
+  const lines: string[] = [];
+  for (const [label, value] of rows) {
+    const prefix = `${theme.fg("muted", label.padEnd(DETAIL_LABEL_WIDTH))}${DETAIL_GUTTER}`;
+    const wrapped = wrapTextWithAnsi(value, valueWidth);
+    if (wrapped.length === 0) {
+      lines.push(prefix);
+      continue;
+    }
+    lines.push(`${prefix}${wrapped[0]}`);
+    for (let i = 1; i < wrapped.length; i++) {
+      lines.push(`${DETAIL_HANGING_INDENT}${wrapped[i]}`);
+    }
+  }
+  return lines;
+}
+
+export function buildMachineDetailRows(
   machine: RemoteMachineView,
   hubToken: string,
   hubWsUrl: string | null,
@@ -406,7 +440,8 @@ function buildMachineDetailRows(
         `${sanitizePeerText(peer.name, 32)} (${sanitizePeerText(peer.project, 32)}) · block ${sanitizePeerText(peer.rexBlockId, 32)} · ${statusStr}`,
       ]);
       if (peer.error) {
-        rexPeerLines.push(["Peer err", sanitizePeerText(peer.error, 200)]);
+        const summary = summarizeRexPeerError(peer.error) || peer.error;
+        rexPeerLines.push(["Peer err", sanitizePeerText(summary, 200)]);
       } else if (peer.scrollbackTail) {
         const tailLines = peer.scrollbackTail.split(/\r?\n/).slice(-12);
         for (let i = 0; i < tailLines.length; i++) {
@@ -993,15 +1028,19 @@ export function createComsMachinesComponent(
         footerHints: "↑↓/jk scroll · Esc back",
         getHeader: (t) =>
           t.fg("accent", t.bold(`Remote machine · ${sanitizePeerText(machine.alias, 32)}`)),
-        getBodyLines: (t) =>
-          buildMachineDetailRows(
-            machine,
-            hubToken,
-            hubWsUrl,
-            probeCache.get(machine.alias),
-            rexPeers,
-            loadingPeers,
-          ).map(([label, value]) => `${t.fg("muted", label.padEnd(11))}  ${value}`),
+        getBodyLines: (t, width) =>
+          formatMachineDetailRows(
+            buildMachineDetailRows(
+              machine,
+              hubToken,
+              hubWsUrl,
+              probeCache.get(machine.alias),
+              rexPeers,
+              loadingPeers,
+            ),
+            t,
+            width,
+          ),
         onDispose: () => {
           detailMounted = false;
         },
