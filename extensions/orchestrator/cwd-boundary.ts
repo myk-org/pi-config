@@ -58,6 +58,7 @@ import {
 } from "./settings-authority.js";
 import {
   expandHomePath,
+  expandReadToolPathCandidates,
   isPathInsideFolder,
   normalizeToolPath,
   resolveCanonicalPath,
@@ -4868,17 +4869,29 @@ function collectOutsideTargets(
 
   switch (toolName) {
     case "read":
-      if (typeof input.path === "string") checkPath(input.path, false, "pi-internal");
+      if (typeof input.path === "string") {
+        for (const candidate of expandReadToolPathCandidates(input.path)) {
+          checkPath(candidate, false, "pi-internal");
+        }
+      }
       break;
     case "write":
-    case "edit":
       if (typeof input.path === "string") checkPath(input.path, false, "none");
+      break;
+    case "edit":
+      if (typeof input.path === "string") {
+        for (const candidate of expandReadToolPathCandidates(input.path)) {
+          checkPath(candidate, false, "none");
+        }
+      }
       break;
     case "ls":
     case "grep":
     case "find":
       if (typeof input.path === "string" && input.path.trim() !== "") {
-        checkPath(input.path, true, "installed-skill-or-bundled");
+        for (const candidate of expandReadToolPathCandidates(input.path)) {
+          checkPath(candidate, true, "installed-skill-or-bundled");
+        }
       }
       break;
     case "bash": {

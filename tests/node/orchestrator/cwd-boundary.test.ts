@@ -13,6 +13,7 @@ import {
   CWD_CHOICE_ALWAYS_ALLOW_SYMLINK,
   CWD_CHOICE_DENY,
   evaluateCwdBoundaryAccess,
+  evaluateCwdBoundaryStageAForFileTools,
   findEscapingSymlinkInCwd,
   isBundledPiConfigAssetPath,
   isInstalledSkillPath,
@@ -3019,6 +3020,155 @@ describe("cwd-boundary bridged parent allowlist persistence (#1991)", () => {
     } finally {
       if (prevChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
       else process.env.PI_SUBAGENT_CHILD = prevChild;
+    }
+  });
+});
+
+describe("Pi 1.11.0 @-prefix and Unicode-space path handling in evaluateCwdBoundaryStageAForFileTools (#2026)", () => {
+  function setupPi1110CwdFixture() {
+    const sandbox = setupSandbox();
+    const baseOpts = {
+      cwd: sandbox.repo,
+      mode: "deny" as const,
+      homeDir: sandbox.home,
+      allowlists: { outsidePaths: [] as string[], outsideSymlinks: [] as string[] },
+      ui: null,
+    };
+    return { ...sandbox, baseOpts };
+  }
+
+  it("allows @types/global.d.ts for read and write even when types is an escaping symlink", async () => {
+    const { repo, sibling, baseOpts } = setupPi1110CwdFixture();
+    mkdirSync(join(repo, "@types"), { recursive: true });
+    writeFileSync(join(repo, "@types", "global.d.ts"), "export {};\n");
+    symlinkSync(sibling, join(repo, "types"));
+
+    for (const toolName of ["read", "write"] as const) {
+      assert.equal(
+        await evaluateCwdBoundaryStageAForFileTools({
+          ...baseOpts,
+          toolName,
+          input: { path: "@types/global.d.ts" },
+        }),
+        undefined,
+        `${toolName} @types/global.d.ts must be allowed`,
+      );
+    }
+  });
+
+  it("blocks literal @escape escaping symlink for both read and write", async () => {
+    const { repo, sibling, baseOpts } = setupPi1110CwdFixture();
+    symlinkSync(sibling, join(repo, "@escape"));
+
+    for (const toolName of ["read", "write"] as const) {
+      const res = await evaluateCwdBoundaryStageAForFileTools({
+        ...baseOpts,
+        toolName,
+        input: { path: "@escape/secret.txt" },
+      });
+      assert.ok(res?.block, `${toolName} through literal @escape symlink must be blocked`);
+    }
+  });
+
+  it("blocks read, edit, ls, grep, and find when Unicode-spaced my\\u00A0link falls back to escaping symlink my link even with benign file or dangling symlink (TOCTOU-safe)", async () => {
+    const { repo, sibling, baseOpts } = setupPi1110CwdFixture();
+    symlinkSync(sibling, join(repo, "my link"));
+    const calls = [
+      { toolName: "read", input: { path: "my\u00A0link" } },
+      { toolName: "edit", input: { path: "my\u00A0link" } },
+      { toolName: "ls", input: { path: "my\u00A0link" } },
+      { toolName: "grep", input: { pattern: "outside", path: "my\u00A0link" } },
+      { toolName: "find", input: { pattern: "*.txt", path: "my\u00A0link" } },
+    ];
+
+    // Literal my\u00A0link missing
+    for (const call of calls) {
+      const res = await evaluateCwdBoundaryStageAForFileTools({ ...baseOpts, ...call });
+      assert.ok(res?.block, `${call.toolName} via Unicode-spaced fallback to escaping symlink must be blocked`);
+    }
+
+    // Benign file at literal my\u00A0link must NOT bypass fallback check
+    const literalPath = join(repo, "my\u00A0link");
+    writeFileSync(literalPath, "benign\n");
+    for (const call of calls) {
+      const res = await evaluateCwdBoundaryStageAForFileTools({ ...baseOpts, ...call });
+      assert.ok(res?.block, `${call.toolName} with benign file at literal path must remain blocked (TOCTOU-safe)`);
+    }
+
+    // Dangling symlink at literal my\u00A0link must NOT bypass fallback check
+    unlinkSync(literalPath);
+    symlinkSync(join(repo, "missing-target"), literalPath);
+    for (const call of calls) {
+      const res = await evaluateCwdBoundaryStageAForFileTools({ ...baseOpts, ...call });
+      assert.ok(res?.block, `${call.toolName} with dangling symlink at literal path must remain blocked (TOCTOU-safe)`);
+    }
+  });
+
+  it("blocks write and read on a literal Unicode-spaced escaping symlink my\\u00A0link", async () => {
+    const { repo, sibling, baseOpts } = setupPi1110CwdFixture();
+    symlinkSync(join(sibling, "secret.txt"), join(repo, "my\u00A0link"));
+
+    for (const toolName of ["write", "read"] as const) {
+      const res = await evaluateCwdBoundaryStageAForFileTools({
+        ...baseOpts,
+        toolName,
+        input: { path: "my\u00A0link" },
+      });
+      assert.ok(res?.block, `${toolName} through literal Unicode-spaced escaping symlink must be blocked`);
+    }
+  });
+
+  it("allows write to literal my\\u00A0link when only my link is an escaping symlink", async () => {
+    const { repo, sibling, baseOpts } = setupPi1110CwdFixture();
+    symlinkSync(sibling, join(repo, "my link"));
+
+    assert.equal(
+      await evaluateCwdBoundaryStageAForFileTools({
+        ...baseOpts,
+        toolName: "write",
+        input: { path: "my\u00A0link" },
+      }),
+      undefined,
+    );
+  });
+
+  it("blocks read(shot 10 AM.txt) when macOS AM/PM fallback shot 10\\u202FAM.txt is an escaping symlink", async () => {
+    const { repo, sibling, baseOpts } = setupPi1110CwdFixture();
+    symlinkSync(join(sibling, "secret.txt"), join(repo, "shot 10\u202FAM.txt"));
+
+    const amPmRes = await evaluateCwdBoundaryStageAForFileTools({
+      ...baseOpts,
+      toolName: "read",
+      input: { path: "shot 10 AM.txt" },
+    });
+    assert.ok(amPmRes?.block, "read via macOS AM/PM fallback to escaping symlink must be blocked");
+  });
+
+  it("allows benign workspace reads of Unicode-spaced files and relative reads inside apostrophe or Unicode-spaced workspaces without mutating cwd", async () => {
+    const { dir, repo, baseOpts } = setupPi1110CwdFixture();
+    const notesPath = join(repo, "my\u00A0notes.txt");
+    writeFileSync(notesPath, "ok\n");
+
+    for (const target of ["my\u00A0notes.txt", notesPath]) {
+      const res = await evaluateCwdBoundaryStageAForFileTools({
+        ...baseOpts,
+        toolName: "read",
+        input: { path: target },
+      });
+      assert.equal(res, undefined, `benign Unicode-spaced workspace read (${target}) must be allowed`);
+    }
+
+    for (const dirName of ["O'Brien-proj", "my\u00A0proj"]) {
+      const projDir = join(dir, dirName);
+      mkdirSync(join(projDir, "src"), { recursive: true });
+      writeFileSync(join(projDir, "src", "app.ts"), "export {};\n");
+      const res = await evaluateCwdBoundaryStageAForFileTools({
+        ...baseOpts,
+        cwd: projDir,
+        toolName: "read",
+        input: { path: "src/app.ts" },
+      });
+      assert.equal(res, undefined, `relative read inside ${dirName} must be allowed without mutating cwd`);
     }
   });
 });

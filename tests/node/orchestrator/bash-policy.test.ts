@@ -90,6 +90,56 @@ describe("evaluateFileWritePolicy", () => {
 
     assert.equal(evaluateFileWritePolicy("src/index.ts", dir), undefined);
   });
+
+  it("preserves literal @ prefixes while blocking @-prefixed symlinks to protected configs via realpath (#2026)", () => {
+    const dir = makeTempDir("pi-bash-policy-fw-at-2026-");
+    mkdirSync(join(dir, ".pi"), { recursive: true });
+    mkdirSync(join(dir, ".git"), { recursive: true });
+    const settingsFile = join(dir, ".pi", "pi-config-settings.json");
+    const gitConfigFile = join(dir, ".git", "config");
+    writeFileSync(settingsFile, "{}\n");
+    writeFileSync(gitConfigFile, "[user]\n\tname = test\n");
+
+    for (const literalAtPath of ["@.pi/pi-config-settings.json", "@.git/config", "@types/global.d.ts"]) {
+      assert.equal(evaluateFileWritePolicy(literalAtPath, dir), undefined, literalAtPath);
+    }
+
+    mkdirSync(join(dir, "@.pi"), { recursive: true });
+    symlinkSync(settingsFile, join(dir, "@.pi", "pi-config-settings.json"));
+    symlinkSync(settingsFile, join(dir, "@settings-link"));
+    assert.ok(evaluateFileWritePolicy("@.pi/pi-config-settings.json", dir)?.block);
+    assert.ok(evaluateFileWritePolicy("@settings-link", dir)?.block);
+  });
+
+  it("preserves literal Unicode spaces without collapsing while blocking literal Unicode-spaced symlinks to settings and .git/config (#2026)", () => {
+    const dir = makeTempDir("pi-bash-policy-fw-unicode-2026-");
+    mkdirSync(join(dir, ".pi"), { recursive: true });
+    const settingsFile = join(dir, ".pi", "pi-config-settings.json");
+    writeFileSync(settingsFile, "{}\n");
+
+    symlinkSync(settingsFile, join(dir, "my link"));
+    assert.ok(evaluateFileWritePolicy("my link", dir)?.block);
+    assert.equal(evaluateFileWritePolicy("my\u00A0link", dir), undefined);
+
+    symlinkSync(settingsFile, join(dir, "my\u00A0link"));
+    assert.ok(evaluateFileWritePolicy("my\u00A0link", dir)?.block);
+
+    const gitDir = makeTempDir("pi-bash-policy-fw-git-2026-");
+    mkdirSync(join(gitDir, ".git"), { recursive: true });
+    const gitCfg = join(gitDir, ".git", "config");
+    writeFileSync(gitCfg, "[user]\n\tname = test\n");
+    symlinkSync(gitCfg, join(gitDir, "my\u00A0link"));
+    const unicodeGitRes = evaluateFileWritePolicy("my\u00A0link", gitDir);
+    assert.ok(unicodeGitRes?.block);
+    assert.match(unicodeGitRes.reason, /Git identity config/);
+  });
+
+  it("expands leading ~/ to block ~/.gitconfig (#2026)", () => {
+    const dir = makeTempDir("pi-bash-policy-fw-tilde-2026-");
+    const homeGitRes = evaluateFileWritePolicy("~/.gitconfig", dir);
+    assert.ok(homeGitRes?.block);
+    assert.match(homeGitRes.reason, /Git identity config/);
+  });
 });
 
 describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () => {
