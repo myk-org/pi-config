@@ -25,10 +25,20 @@ import {
 import { handlePidashBrowserSessionReload } from "../../../scripts/pidash-session-state.ts";
 import { createWsHubClient, type WsHubClient } from "../../../extensions/shared/ws-hub-client.ts";
 import { WS_HUB_PEER_RELOAD_EXIT_CODE } from "../../../extensions/shared/ws-hub-protocol.ts";
-import { publishWsHubClient, resetSessionBridge } from "../../../extensions/shared/session-bridge.ts";
+import {
+  publishWorkloadSources,
+  publishWsHubClient,
+  resetSessionBridge,
+  type WorkloadAgent,
+} from "../../../extensions/shared/session-bridge.ts";
+import {
+  clearLogLevelCache,
+  getPiLogPath,
+  setGlobalSessionId,
+} from "../../../extensions/shared/file-logger.ts";
 import { registerWsHub } from "../../../extensions/ws-hub/index.ts";
 import { registerComs } from "../../../extensions/coms/coms-wrapper.ts";
-import { isolatedChildEnv } from "../helpers/isolated-env.ts";
+import { isolatedChildEnv, withIsolatedHome } from "../helpers/isolated-env.ts";
 
 const servers: PiWsServerHandle[] = [];
 const clients: WsHubClient[] = [];
@@ -1349,5 +1359,435 @@ if (count === 0) {
     assert.equal(msg.requestId, "req-1");
     assert.equal(msg.results.length, 1);
     assert.equal(reloadCount, 1);
+  });
+});
+
+describe("session.reload async subagent deferral (#2013)", () => {
+  async function waitUntil(predicate: () => boolean, timeoutMs = 1500): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (predicate()) return;
+      await sleep(15);
+    }
+  }
+
+  function makeRunningAgent(
+    id: string,
+    overrides: Partial<WorkloadAgent> = {},
+  ): WorkloadAgent {
+    return {
+      id,
+      agent: "worker",
+      task: `async task ${id}`,
+      status: "running",
+      startedAt: Date.now(),
+      ...overrides,
+    };
+  }
+
+  async function setupAsyncReloadSession(opts: {
+    sessionId: string;
+    mode: "supervised" | "interactive";
+    agents?: WorkloadAgent[];
+    idle?: boolean;
+    reloadDispatchDelayMs?: number;
+    pendingReloadPollMs?: number;
+    pendingReloadIdleGraceMs?: number;
+  }) {
+    const hub = await startHub();
+    const cwd = makeTmpDir(`pi-ws-reload-async-${opts.sessionId}-`);
+    const { pi, commands, sentUserMessages, emit } = createFakePi();
+
+    withSavedEnv({
+      PI_WS_URL: `ws://127.0.0.1:${hub.port}/ws/peer`,
+      PI_SUBAGENT_CHILD: undefined,
+      PI_ONESHOT: undefined,
+      PI_COMS_SUPERVISED_PEER: opts.mode === "supervised" ? "1" : undefined,
+      PI_COMS_SUPERVISED: undefined,
+      ...(opts.mode === "supervised"
+        ? { PI_PEER_CNAME: opts.sessionId, PI_PEER_PROJECT: "proj-async" }
+        : {}),
+    });
+
+    const exitCodes: number[] = [];
+    registerWsHub(pi, {
+      reloadDispatchDelayMs: opts.reloadDispatchDelayMs ?? 5,
+      pendingReloadPollMs: opts.pendingReloadPollMs ?? 15,
+      pendingReloadIdleGraceMs: opts.pendingReloadIdleGraceMs ?? 25,
+      stopProcessFn: () => false,
+      ...(opts.mode === "supervised"
+        ? { onSupervisedReloadExit: (code) => exitCodes.push(code) }
+        : {}),
+    });
+
+    let agents: WorkloadAgent[] = [...(opts.agents ?? [])];
+    let idle = opts.idle ?? true;
+    let reloadCalled = false;
+    const unregisterWorkload = publishWorkloadSources(
+      { agents: () => agents, crons: () => [] },
+      opts.sessionId,
+    );
+    const ctx = {
+      cwd,
+      hasUI: true,
+      mode: opts.mode === "supervised" ? "rpc" : "tui",
+      isIdle: () => idle,
+      sessionManager: { getSessionId: () => opts.sessionId },
+      ...(opts.mode === "interactive"
+        ? {
+            waitForIdle: async () => {},
+            reload: async () => {
+              reloadCalled = true;
+              return true;
+            },
+          }
+        : {}),
+    };
+
+    await emit("session_start", { reason: "startup" }, ctx);
+    await sleep(100);
+
+    return {
+      hub,
+      ctx,
+      commands,
+      sentUserMessages,
+      exitCodes,
+      emit,
+      setAgents(next: WorkloadAgent[]) {
+        agents = next;
+      },
+      setIdle(next: boolean) {
+        idle = next;
+      },
+      isReloadCalled() {
+        return reloadCalled;
+      },
+      async cleanup() {
+        unregisterWorkload();
+        await emit("session_shutdown", {}, ctx);
+      },
+    };
+  }
+
+  it("queues supervised session.reload when idle with a running non-fireAndForget async subagent", async () => {
+    const sessionId = "sess-async-sup-queue";
+    const session = await setupAsyncReloadSession({
+      sessionId,
+      mode: "supervised",
+      agents: [makeRunningAgent("async-job-1")],
+    });
+
+    try {
+      const res = await httpJson(session.hub.port, "POST", "/api/reload", {
+        body: { sessionId },
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.results.length, 1);
+      assert.equal(res.body.results[0].ok, true);
+      assert.equal(res.body.results[0].queued, true);
+      assert.equal(res.body.results[0].mode, "supervisor-restart");
+
+      await sleep(80);
+      assert.deepEqual(session.exitCodes, []);
+    } finally {
+      await session.cleanup();
+    }
+  });
+
+  it("dispatches queued supervised reload exit 75 once running non-fireAndForget async subagent finishes", async () => {
+    const sessionId = "sess-async-sup-finish";
+    const running = makeRunningAgent("async-job-2");
+    const session = await setupAsyncReloadSession({
+      sessionId,
+      mode: "supervised",
+      agents: [running],
+    });
+
+    try {
+      const res = await httpJson(session.hub.port, "POST", "/api/reload", {
+        body: { sessionId },
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.results[0].queued, true);
+
+      session.setAgents([{ ...running, status: "complete", delivered: true }]);
+      await waitUntil(() => session.exitCodes.length > 0);
+      assert.deepEqual(session.exitCodes, [WS_HUB_PEER_RELOAD_EXIT_CODE]);
+    } finally {
+      await session.cleanup();
+    }
+  });
+
+  it("keeps queued supervised reload pending across agent_end while a non-fireAndForget async subagent is still running", async () => {
+    const sessionId = "sess-async-sup-agent-end";
+    const session = await setupAsyncReloadSession({
+      sessionId,
+      mode: "supervised",
+      idle: false,
+      agents: [makeRunningAgent("async-job-3")],
+    });
+
+    try {
+      await session.emit("agent_start", {}, session.ctx);
+
+      const res = await httpJson(session.hub.port, "POST", "/api/reload", {
+        body: { sessionId },
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.results[0].queued, true);
+      assert.equal(res.body.results[0].mode, "supervisor-restart");
+
+      session.setIdle(true);
+      await session.emit("agent_end", {}, session.ctx);
+      await sleep(80);
+      assert.deepEqual(session.exitCodes, []);
+
+      session.setIdle(false);
+      await session.emit("agent_start", {}, session.ctx);
+      session.setAgents([]);
+      session.setIdle(true);
+      await session.emit("agent_end", {}, session.ctx);
+
+      await waitUntil(() => session.exitCodes.length > 0);
+      assert.deepEqual(session.exitCodes, [WS_HUB_PEER_RELOAD_EXIT_CODE]);
+    } finally {
+      await session.cleanup();
+    }
+  });
+
+  it("logs pi_ws_session_reload_deferred_async with runningAsyncAgents when agent_end defers for active async subagents", async () => {
+    const sessionId = "sess-async-defer-log";
+    const restoreHome = withIsolatedHome(makeTmpDir("pi-ws-reload-async-log-home-"));
+    const prevSessionId = (globalThis as any).__piConfigSessionId as string | undefined;
+    const prevSessionIdEnv = process.env.__PI_CONFIG_SESSION_ID;
+    const prevParentSessionId = process.env.__PI_PARENT_SESSION_ID;
+    const prevLogLevel = process.env.PI_LOG_WS_HUB;
+    let session: Awaited<ReturnType<typeof setupAsyncReloadSession>> | null = null;
+
+    try {
+      delete process.env.__PI_PARENT_SESSION_ID;
+      process.env.PI_LOG_WS_HUB = "info";
+      clearLogLevelCache();
+      setGlobalSessionId(sessionId);
+
+      session = await setupAsyncReloadSession({
+        sessionId,
+        mode: "supervised",
+        idle: false,
+        agents: [makeRunningAgent("async-job-log")],
+      });
+
+      await session.emit("agent_start", {}, session.ctx);
+
+      const res = await httpJson(session.hub.port, "POST", "/api/reload", {
+        body: { sessionId },
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.results[0].queued, true);
+
+      session.setIdle(true);
+      await session.emit("agent_end", {}, session.ctx);
+
+      const logPath = getPiLogPath("ws-hub");
+      assert.ok(logPath, "expected ws-hub log path");
+      const content = fs.readFileSync(logPath, "utf8");
+      assert.ok(
+        content.includes("pi_ws_session_reload_deferred_async"),
+        `expected deferred async log event in ${logPath}`,
+      );
+      assert.ok(
+        content.includes('"runningAsyncAgents":1'),
+        `expected runningAsyncAgents count in ${logPath}`,
+      );
+    } finally {
+      if (session) await session.cleanup();
+      if (prevSessionId === undefined) {
+        delete (globalThis as any).__piConfigSessionId;
+        if (prevSessionIdEnv === undefined) delete process.env.__PI_CONFIG_SESSION_ID;
+        else process.env.__PI_CONFIG_SESSION_ID = prevSessionIdEnv;
+      } else {
+        setGlobalSessionId(prevSessionId);
+      }
+      if (prevParentSessionId === undefined) delete process.env.__PI_PARENT_SESSION_ID;
+      else process.env.__PI_PARENT_SESSION_ID = prevParentSessionId;
+      if (prevLogLevel === undefined) delete process.env.PI_LOG_WS_HUB;
+      else process.env.PI_LOG_WS_HUB = prevLogLevel;
+      clearLogLevelCache();
+      restoreHome();
+    }
+  });
+
+  it("queues interactive session.reload when idle with a running non-fireAndForget async subagent", async () => {
+    const sessionId = "sess-async-tui-queue";
+    const session = await setupAsyncReloadSession({
+      sessionId,
+      mode: "interactive",
+      agents: [makeRunningAgent("async-job-4")],
+    });
+
+    try {
+      const res = await httpJson(session.hub.port, "POST", "/api/reload", {
+        body: { sessionId },
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.results.length, 1);
+      assert.equal(res.body.results[0].ok, true);
+      assert.equal(res.body.results[0].queued, true);
+      assert.equal(res.body.results[0].mode, "reload");
+
+      await sleep(80);
+      assert.equal(session.sentUserMessages.length, 0);
+    } finally {
+      await session.cleanup();
+    }
+  });
+
+  it("dispatches queued /ws-reload once running non-fireAndForget async subagent finishes", async () => {
+    const sessionId = "sess-async-tui-finish";
+    const running = makeRunningAgent("async-job-5");
+    const session = await setupAsyncReloadSession({
+      sessionId,
+      mode: "interactive",
+      agents: [running],
+    });
+
+    try {
+      const res = await httpJson(session.hub.port, "POST", "/api/reload", {
+        body: { sessionId },
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.results[0].queued, true);
+
+      session.setAgents([{ ...running, status: "complete", delivered: true }]);
+      await waitUntil(() => session.sentUserMessages.length > 0);
+      assert.equal(session.sentUserMessages.length, 1);
+      assert.equal(session.sentUserMessages[0].content, "/ws-reload");
+      assert.equal(session.sentUserMessages[0].opts?.deliverAs, "followUp");
+    } finally {
+      await session.cleanup();
+    }
+  });
+
+  it("requeues scheduled supervised reload exit if an async subagent starts during reloadDispatchDelayMs", async () => {
+    const sessionId = "sess-async-sup-requeue-delay";
+    const session = await setupAsyncReloadSession({
+      sessionId,
+      mode: "supervised",
+      reloadDispatchDelayMs: 60,
+    });
+
+    try {
+      const res = await httpJson(session.hub.port, "POST", "/api/reload", {
+        body: { sessionId },
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.results[0].ok, true);
+      assert.equal(res.body.results[0].queued, false);
+      assert.equal(res.body.results[0].mode, "supervisor-restart");
+
+      session.setAgents([makeRunningAgent("async-job-delay-race")]);
+      await sleep(100);
+      assert.deepEqual(session.exitCodes, []);
+
+      session.setAgents([]);
+      await waitUntil(() => session.exitCodes.length > 0);
+      assert.deepEqual(session.exitCodes, [WS_HUB_PEER_RELOAD_EXIT_CODE]);
+    } finally {
+      await session.cleanup();
+    }
+  });
+
+  it("requeues /ws-reload command and re-arms watch when an async subagent starts before command execution", async () => {
+    const sessionId = "sess-async-tui-cmd-requeue";
+    const session = await setupAsyncReloadSession({
+      sessionId,
+      mode: "interactive",
+    });
+
+    try {
+      const res = await httpJson(session.hub.port, "POST", "/api/reload", {
+        body: { sessionId },
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.results[0].ok, true);
+      assert.equal(res.body.results[0].queued, false);
+      assert.equal(res.body.results[0].mode, "reload");
+
+      await waitUntil(() => session.sentUserMessages.length === 1);
+      assert.equal(session.sentUserMessages[0].content, "/ws-reload");
+
+      session.setAgents([makeRunningAgent("async-job-cmd-race")]);
+      const wsReloadHandler = session.commands.get("ws-reload");
+      assert.ok(wsReloadHandler, "/ws-reload command should be registered");
+      await wsReloadHandler!("", session.ctx);
+      assert.equal(session.isReloadCalled(), false);
+
+      session.setAgents([]);
+      await waitUntil(() => session.sentUserMessages.length >= 2);
+      assert.equal(session.sentUserMessages.length, 2);
+      assert.equal(session.sentUserMessages[1].content, "/ws-reload");
+      assert.equal(session.sentUserMessages[1].opts?.deliverAs, "followUp");
+    } finally {
+      await session.cleanup();
+    }
+  });
+
+  it("does not block session.reload for fireAndForget async subagents", async () => {
+    const sessionId = "sess-async-faf";
+    const session = await setupAsyncReloadSession({
+      sessionId,
+      mode: "supervised",
+      agents: [
+        makeRunningAgent("async-job-faf", {
+          agent: "dreamer",
+          task: "silent background task",
+          fireAndForget: true,
+        }),
+      ],
+    });
+
+    try {
+      const res = await httpJson(session.hub.port, "POST", "/api/reload", {
+        body: { sessionId },
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.results.length, 1);
+      assert.equal(res.body.results[0].ok, true);
+      assert.equal(res.body.results[0].reloaded, true);
+      assert.equal(res.body.results[0].queued, false);
+      assert.equal(res.body.results[0].mode, "supervisor-restart");
+
+      await waitUntil(() => session.exitCodes.length > 0);
+      assert.deepEqual(session.exitCodes, [WS_HUB_PEER_RELOAD_EXIT_CODE]);
+    } finally {
+      await session.cleanup();
+    }
+  });
+
+  it("bypasses running non-fireAndForget async subagents when session.reload has force: true", async () => {
+    const sessionId = "sess-async-force";
+    const session = await setupAsyncReloadSession({
+      sessionId,
+      mode: "supervised",
+      agents: [makeRunningAgent("async-job-force")],
+    });
+
+    try {
+      const res = await httpJson(session.hub.port, "POST", "/api/reload", {
+        body: { sessionId, force: true },
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.results.length, 1);
+      assert.equal(res.body.results[0].ok, true);
+      assert.equal(res.body.results[0].reloaded, true);
+      assert.equal(res.body.results[0].queued, false);
+      assert.equal(res.body.results[0].mode, "supervisor-restart");
+
+      await waitUntil(() => session.exitCodes.length > 0);
+      assert.deepEqual(session.exitCodes, [WS_HUB_PEER_RELOAD_EXIT_CODE]);
+    } finally {
+      await session.cleanup();
+    }
   });
 });

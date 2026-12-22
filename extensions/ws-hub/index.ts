@@ -52,6 +52,7 @@ import {
 } from "../shared/ws-hub-protocol.js";
 import {
   DEFAULT_BRIDGE_SESSION_KEY,
+  countRunningAsyncAgents,
   notifyWsHubClientChanged,
   publishWsHubClient,
   publishedWsHubRpcHandlers,
@@ -75,6 +76,8 @@ const RESPAWN_PROBE_DELAY_MS = 1500;
 const RESPAWN_COOLDOWN_MS = 5000;
 const DEFAULT_RELOAD_DISPATCH_DELAY_MS = 25;
 const DEFAULT_WAIT_FOR_IDLE_TIMEOUT_MS = 15_000;
+const DEFAULT_PENDING_RELOAD_POLL_MS = 250;
+const DEFAULT_PENDING_RELOAD_IDLE_GRACE_MS = 500;
 
 export interface WsHubExtensionOptions {
   /** Override brief wait before probing `/api/health` after unexpected disconnect (default 1500ms). */
@@ -97,6 +100,10 @@ export interface WsHubExtensionOptions {
   reloadDispatchDelayMs?: number;
   /** Optional override for bounded `ctx.waitForIdle()` timeout inside `/ws-reload` (default 15s). */
   waitForIdleTimeoutMs?: number;
+  /** Optional override for pending reload poll interval while waiting on async subagents (default 250ms). */
+  pendingReloadPollMs?: number;
+  /** Optional override for idle grace window before draining a queued reload after async subagents finish (default 500ms). */
+  pendingReloadIdleGraceMs?: number;
 }
 
 export interface PiWsLockInfo {
@@ -366,6 +373,11 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
   const doSupervisedReloadExit = opts.onSupervisedReloadExit ?? ((code: number) => process.exit(code));
   const reloadDispatchDelayMs = opts.reloadDispatchDelayMs ?? DEFAULT_RELOAD_DISPATCH_DELAY_MS;
   const waitForIdleTimeoutMs = opts.waitForIdleTimeoutMs ?? DEFAULT_WAIT_FOR_IDLE_TIMEOUT_MS;
+  const pendingReloadPollMs = Math.max(10, opts.pendingReloadPollMs ?? DEFAULT_PENDING_RELOAD_POLL_MS);
+  const pendingReloadIdleGraceMs = Math.max(
+    0,
+    opts.pendingReloadIdleGraceMs ?? DEFAULT_PENDING_RELOAD_IDLE_GRACE_MS,
+  );
 
   let client: WsHubClient | null = null;
   let activeSessionId: string | null = null;
@@ -386,6 +398,8 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
   let wsReloadDispatched = false;
   let pendingSupervisedReload = false;
   let reloadDispatchTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingReloadWatchTimer: ReturnType<typeof setInterval> | null = null;
+  let pendingReloadIdleSinceMs: number | null = null;
 
   function clearRespawnTimer(): void {
     if (respawnTimer) {
@@ -401,6 +415,14 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     }
   }
 
+  function clearPendingReloadWatch(): void {
+    if (pendingReloadWatchTimer) {
+      clearInterval(pendingReloadWatchTimer);
+      pendingReloadWatchTimer = null;
+    }
+    pendingReloadIdleSinceMs = null;
+  }
+
   function isSupervisedPeerMode(): boolean {
     return (
       process.env.PI_COMS_SUPERVISED_PEER === "1" ||
@@ -408,13 +430,86 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     );
   }
 
-  function isSessionCurrentlyBusy(ctx?: any): boolean {
+  function resolveReloadSessionKey(ctx?: any): string {
+    const resolved = resolveBridgeSessionKey(ctx);
+    return resolved !== DEFAULT_BRIDGE_SESSION_KEY ? resolved : bridgeSessionKey;
+  }
+
+  function isTurnCurrentlyBusy(ctx?: any): boolean {
     if (typeof ctx?.isIdle === "function") {
       try {
         return !ctx.isIdle();
       } catch {}
     }
     return sessionBusy;
+  }
+
+  function countPendingAsyncAgents(ctx?: any): number {
+    return countRunningAsyncAgents(resolveReloadSessionKey(ctx));
+  }
+
+  function isSessionCurrentlyBusy(ctx?: any): boolean {
+    return isTurnCurrentlyBusy(ctx) || countPendingAsyncAgents(ctx) > 0;
+  }
+
+  function scheduleSupervisedReloadExit(force: boolean): void {
+    clearReloadDispatchTimer();
+    reloadDispatchTimer = setTimeout(() => {
+      reloadDispatchTimer = null;
+      if (!force && isSessionCurrentlyBusy(lastCtx)) {
+        pendingSupervisedReload = true;
+        armPendingReloadWatch();
+        log.info("pi_ws_session_reload_requeued_busy", {
+          sessionId: activeSessionId,
+          mode: "supervisor-restart",
+          runningAsyncAgents: countPendingAsyncAgents(lastCtx),
+        });
+        return;
+      }
+      triggerSupervisedPeerReloadExit();
+    }, reloadDispatchDelayMs);
+  }
+
+  function tryDrainPendingReload(ctx?: any): boolean {
+    if (disposed || (!pendingSupervisedReload && (!pendingInteractiveReload || wsReloadDispatched))) {
+      clearPendingReloadWatch();
+      return false;
+    }
+    if (isSessionCurrentlyBusy(ctx ?? lastCtx)) {
+      return false;
+    }
+    clearPendingReloadWatch();
+    if (pendingSupervisedReload) {
+      pendingSupervisedReload = false;
+      scheduleSupervisedReloadExit(false);
+      return true;
+    }
+    if (pendingInteractiveReload && !wsReloadDispatched) {
+      dispatchInteractiveWsReload();
+      return true;
+    }
+    return false;
+  }
+
+  function armPendingReloadWatch(): void {
+    if (disposed || pendingReloadWatchTimer) return;
+    pendingReloadIdleSinceMs = null;
+    pendingReloadWatchTimer = setInterval(() => {
+      if (disposed || (!pendingSupervisedReload && (!pendingInteractiveReload || wsReloadDispatched))) {
+        clearPendingReloadWatch();
+        return;
+      }
+      if (isSessionCurrentlyBusy(lastCtx)) {
+        pendingReloadIdleSinceMs = null;
+        return;
+      }
+      const now = Date.now();
+      pendingReloadIdleSinceMs ??= now;
+      if (now - pendingReloadIdleSinceMs >= pendingReloadIdleGraceMs) {
+        tryDrainPendingReload(lastCtx);
+      }
+    }, pendingReloadPollMs);
+    pendingReloadWatchTimer.unref?.();
   }
 
   function dispatchInteractiveWsReload(): void {
@@ -465,23 +560,23 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
 
   registerExtensionRpc("session", "reload", async (params) => {
     const force = params?.force === true;
-    const busy = isSessionCurrentlyBusy(lastCtx);
+    const runningAsyncAgents = countPendingAsyncAgents(lastCtx);
+    const busy = isTurnCurrentlyBusy(lastCtx) || runningAsyncAgents > 0;
 
     if (isSupervisedPeerMode()) {
       if (busy && !force) {
         pendingSupervisedReload = true;
+        armPendingReloadWatch();
         log.info("pi_ws_session_reload_queued", {
           sessionId: activeSessionId,
           mode: "supervisor-restart",
+          runningAsyncAgents,
         });
         return { ok: true, reloaded: true, queued: true, mode: "supervisor-restart" };
       }
       pendingSupervisedReload = false;
-      clearReloadDispatchTimer();
-      reloadDispatchTimer = setTimeout(() => {
-        reloadDispatchTimer = null;
-        triggerSupervisedPeerReloadExit();
-      }, reloadDispatchDelayMs);
+      clearPendingReloadWatch();
+      scheduleSupervisedReloadExit(force);
       log.info("pi_ws_session_reload_scheduled", {
         sessionId: activeSessionId,
         mode: "supervisor-restart",
@@ -496,17 +591,30 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
 
     if (busy && !force) {
       pendingInteractiveReload = { force: false };
+      armPendingReloadWatch();
       log.info("pi_ws_session_reload_queued", {
         sessionId: activeSessionId,
         mode: "reload",
+        runningAsyncAgents,
       });
       return { ok: true, reloaded: true, queued: true, mode: "reload" };
     }
 
     pendingInteractiveReload = { force };
+    clearPendingReloadWatch();
     clearReloadDispatchTimer();
     reloadDispatchTimer = setTimeout(() => {
       reloadDispatchTimer = null;
+      if (!force && isSessionCurrentlyBusy(lastCtx)) {
+        pendingInteractiveReload = { force: false };
+        armPendingReloadWatch();
+        log.info("pi_ws_session_reload_requeued_busy", {
+          sessionId: activeSessionId,
+          mode: "reload",
+          runningAsyncAgents: countPendingAsyncAgents(lastCtx),
+        });
+        return;
+      }
       dispatchInteractiveWsReload();
     }, reloadDispatchDelayMs);
     log.info("pi_ws_session_reload_scheduled", {
@@ -522,6 +630,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       description: "Internal — ws-hub session reload bridge (reloads extensions cleanly in CommandContext when idle)",
       handler: async (_args: string, ctx: any) => {
         const force = pendingInteractiveReload?.force === true;
+        let requeued = false;
         try {
           if (!force && typeof ctx?.waitForIdle === "function") {
             let timer: ReturnType<typeof setTimeout> | null = null;
@@ -538,8 +647,17 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
             }
           }
           if (disposed) return;
-          if (!force && typeof ctx?.isIdle === "function" && !ctx.isIdle()) {
-            log.warn("pi_ws_reload_command_still_busy", { sessionId: activeSessionId });
+          if (!force && isSessionCurrentlyBusy(ctx)) {
+            if (pendingInteractiveReload) {
+              requeued = true;
+              wsReloadDispatched = false;
+              armPendingReloadWatch();
+            }
+            log.warn("pi_ws_reload_command_still_busy", {
+              sessionId: activeSessionId,
+              requeued,
+              runningAsyncAgents: countPendingAsyncAgents(ctx),
+            });
             return;
           }
           if (typeof ctx?.reload === "function") {
@@ -555,7 +673,9 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
           });
         } finally {
           wsReloadDispatched = false;
-          pendingInteractiveReload = null;
+          if (!requeued) {
+            pendingInteractiveReload = null;
+          }
         }
       },
     });
@@ -1250,6 +1370,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     pendingSupervisedReload = false;
     clearRespawnTimer();
     clearReloadDispatchTimer();
+    clearPendingReloadWatch();
     const reason = (event as any)?.reason ?? "startup";
     if (reason === "new") {
       fallbackSessionId = null;
@@ -1293,6 +1414,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
   pi.on("agent_start", (_event, ctx) => {
     lastCtx = ctx;
     sessionBusy = true;
+    pendingReloadIdleSinceMs = null;
     if (client) {
       const branch = getGitBranch(currentCwd(ctx)) || undefined;
       client.updateSession({ status: "working", ...(branch ? { branch } : {}) });
@@ -1306,15 +1428,14 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       const branch = getGitBranch(currentCwd(ctx)) || undefined;
       client.updateSession({ status: "idle", ...(branch ? { branch } : {}) });
     }
-    if (pendingSupervisedReload) {
-      pendingSupervisedReload = false;
-      clearReloadDispatchTimer();
-      reloadDispatchTimer = setTimeout(() => {
-        reloadDispatchTimer = null;
-        triggerSupervisedPeerReloadExit();
-      }, reloadDispatchDelayMs);
-    } else if (pendingInteractiveReload && !wsReloadDispatched) {
-      dispatchInteractiveWsReload();
+    if (pendingSupervisedReload || (pendingInteractiveReload && !wsReloadDispatched)) {
+      if (!tryDrainPendingReload(ctx)) {
+        armPendingReloadWatch();
+        log.info("pi_ws_session_reload_deferred_async", {
+          sessionId: activeSessionId,
+          runningAsyncAgents: countPendingAsyncAgents(ctx),
+        });
+      }
     }
   });
 
@@ -1326,6 +1447,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     pendingSupervisedReload = false;
     clearRespawnTimer();
     clearReloadDispatchTimer();
+    clearPendingReloadWatch();
     inFlightConnect = null;
     lastHealth = null;
     fallbackSessionId = null;
