@@ -46,6 +46,7 @@ export interface SessionReloadParams {
   force?: boolean;
   includeSessions?: boolean;
   excludeSessionId?: string;
+  includeSessionId?: string;
   timeoutMs?: number;
 }
 
@@ -98,6 +99,7 @@ export function parseSessionReloadParams(raw: Record<string, unknown> | undefine
     force: p.force === true,
     ...(typeof includeRaw === "boolean" ? { includeSessions: includeRaw } : {}),
     excludeSessionId: cleanStr(p.excludeSessionId),
+    includeSessionId: cleanStr(p.includeSessionId),
     ...(typeof p.timeoutMs === "number" && Number.isFinite(p.timeoutMs) && p.timeoutMs > 0
       ? { timeoutMs: p.timeoutMs }
       : {}),
@@ -143,16 +145,17 @@ export function createSessionsHandler(opts: SessionsHandlerOptions = {}): Sessio
     const rawTarget = cleanStr(params.target);
     const project = cleanStr(params.project);
     const excludeSessionId = cleanStr(params.excludeSessionId);
+    const includeSessionId = cleanStr(params.includeSessionId);
     const targetIsAll = rawTarget === "all" || rawTarget === "*";
     const target = targetIsAll ? undefined : rawTarget;
     const all = params.all === true || targetIsAll;
     const force = params.force === true;
     const includeSessions = params.includeSessions;
 
-    if (!sessionId && !name && !target && !all && !project) {
+    if (!sessionId && !name && !target && !all && !project && !includeSessionId) {
       throw makeRpcError(
         "invalid_request",
-        "Specify target, sessionId, name, project, or all: true for session.reload",
+        "Specify target, sessionId, includeSessionId, name, project, or all: true for session.reload",
       );
     }
 
@@ -183,6 +186,11 @@ export function createSessionsHandler(opts: SessionsHandlerOptions = {}): Sessio
     const matched: WsHubSessionRecord[] = [];
     for (const record of sessions.values()) {
       if (excludeSessionId && record.sessionId === excludeSessionId) continue;
+      if (includeSessionId && record.sessionId === includeSessionId) {
+        if (record.subagentChild === true) return refuseSubagent(record);
+        matched.push(record);
+        continue;
+      }
       if (sessionId) {
         if (record.sessionId === sessionId && matchesProject(record)) {
           if (record.subagentChild === true) return refuseSubagent(record);
@@ -274,6 +282,7 @@ export function createSessionsHandler(opts: SessionsHandlerOptions = {}): Sessio
       force,
       all,
       project: project ?? null,
+      ...(includeSessionId ? { includeSessionId } : {}),
     });
 
     return { ok: true, results };

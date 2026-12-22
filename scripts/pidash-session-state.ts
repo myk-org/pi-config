@@ -540,6 +540,10 @@ export function handlePidashBrowserSessionReload(opts: {
     typeof parsed?.excludeSessionId === "string" && parsed.excludeSessionId.trim()
       ? parsed.excludeSessionId.trim()
       : undefined;
+  const includeSessionId =
+    typeof parsed?.includeSessionId === "string" && parsed.includeSessionId.trim()
+      ? parsed.includeSessionId.trim()
+      : undefined;
 
   const reply = (payload: Record<string, unknown>) => {
     try {
@@ -569,8 +573,13 @@ export function handlePidashBrowserSessionReload(opts: {
     return;
   }
 
-  if (!sessionId && !name && !all && !project) {
-    reply({ ok: false, sessionId, name, message: "Specify sessionId, name, project, or all: true." });
+  if (includeSessionId && piClients.get(includeSessionId)?.session?.subagentChild === true) {
+    reply({ ok: false, sessionId: sessionId ?? includeSessionId, name, message: SUBAGENT_READ_ONLY_REASON });
+    return;
+  }
+
+  if (!sessionId && !name && !all && !project && !includeSessionId) {
+    reply({ ok: false, sessionId, name, message: "Specify sessionId, includeSessionId, name, project, or all: true." });
     return;
   }
 
@@ -582,6 +591,7 @@ export function handlePidashBrowserSessionReload(opts: {
     ...(force ? { force: true } : {}),
     ...(includeSessions !== undefined ? { includeSessions } : {}),
     ...(excludeSessionId ? { excludeSessionId } : {}),
+    ...(includeSessionId ? { includeSessionId } : {}),
   };
 
   void postReload(rpcParams).then((res) => {
