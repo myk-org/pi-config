@@ -17,6 +17,7 @@ import stripJsonComments from "strip-json-comments";
 import { formatWorkloadSuffix, type PeerWorkloadCounts } from "./coms-workload.js";
 import { sanitizePeerText } from "./peer-text.js";
 import { createLogger } from "../shared/logger.js";
+import { resolveLocalProbeHost } from "../shared/lan-host.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
 import {
   DEFAULT_REMOTE_HUB_LEASE_MS,
@@ -2882,8 +2883,8 @@ async function spawnRemotePeerViaRex(
     }
   }
 
-  // Resolve hub connectivity: direct LAN URL if non-loopback, otherwise Rex `forward share` reverse tunnel
-  // fronted by a per-peer token-authenticating local proxy (`createScopedRexHubProxy`).
+  // Resolve hub connectivity: direct LAN URL if non-loopback and reachable, otherwise Rex `forward share`
+  // reverse tunnel fronted by a per-peer token-authenticating local proxy (`createScopedRexHubProxy`).
   const directHub = resolveHubProbeUrlForRemote({ bind: args.hubBind, port: args.hubPort });
   const preflightUrl = directHub.ok ? directHub.probeUrl : `http://127.0.0.1:${args.hubPort}/api/health`;
   const probeFn =
@@ -2892,16 +2893,32 @@ async function spawnRemotePeerViaRex(
       probeRemoteMachineViaRex(m, url, { ...rexDeps, minPiVersion: MIN_PI_VERSION, podmanImage }));
   const probe = await probeFn(machine, preflightUrl);
 
-  // Auto-build content-hashed Podman image natively on the remote host via Rex when probe reports image missing.
-  const onlyImageMissing =
-    !probe.ok &&
+  const needsRexForward = !directHub.ok || !probe.reverseHubOk;
+  // Recoverable preflight conditions (strictly fail-closed on missing Rex, missing Podman,
+  // non-image backend errors, disabled auto-sync, or any extra unexpected probe errors):
+  // 1. Missing content-hashed Podman image when auto-sync is enabled.
+  // 2. Direct reverse hub probe failure (automatically recovered via scoped `rex forward share`).
+  const missingImageRecoverable =
+    !probe.backendOk &&
     probe.rexOk &&
-    probe.reverseHubOk &&
     Boolean(probe.versions.podman) &&
     probe.imagePresent === false &&
     args.autoSyncPodmanImage !== false;
+  const reverseHubRecoverable =
+    probe.rexOk &&
+    Boolean(probe.versions.podman) &&
+    !probe.reverseHubOk;
+  const expectedRecoverableErrors =
+    (missingImageRecoverable ? 1 : 0) + (reverseHubRecoverable ? 1 : 0);
+  const canRecoverPreflight =
+    !probe.ok &&
+    probe.rexOk &&
+    Boolean(probe.versions.podman) &&
+    (probe.backendOk || missingImageRecoverable) &&
+    expectedRecoverableErrors > 0 &&
+    probe.errors.length <= expectedRecoverableErrors;
 
-  if (!probe.ok && !onlyImageMissing) {
+  if (!probe.ok && !canRecoverPreflight) {
     return {
       ok: false,
       pid: null,
@@ -2909,7 +2926,7 @@ async function spawnRemotePeerViaRex(
     };
   }
 
-  if (onlyImageMissing) {
+  if (missingImageRecoverable) {
     const syncFn = args.deps?.syncRemotePodmanImage ?? syncRemotePodmanImageViaRex;
     updateRemoteMachineImageStatus(machine.alias, {
       targetImage: podmanImage,
@@ -2987,10 +3004,18 @@ async function spawnRemotePeerViaRex(
   let effectiveWsPeerUrl: string;
   let usedRexForward = false;
 
-  if (directHub.ok) {
+  if (!needsRexForward && directHub.ok) {
     effectiveProbeUrl = directHub.probeUrl;
     effectiveWsPeerUrl = directHub.wsPeerUrl;
   } else {
+    if (directHub.ok && !probe.reverseHubOk) {
+      remotePeerLog.info("remote_peer_rex_forward_fallback", {
+        alias: machine.alias,
+        cname,
+        project,
+        directProbeUrl: directHub.probeUrl,
+      });
+    }
     try {
       const startForward = args.deps?.startRexForward ?? startRexForwardShare;
       forwardHandle = await startForward(
@@ -2998,6 +3023,7 @@ async function spawnRemotePeerViaRex(
         args.hubPort,
         {
           bindAddress: "*",
+          localHubHost: resolveLocalProbeHost(args.hubBind),
           allowedBearerToken: minted.token,
         },
         rexDeps,
@@ -3428,7 +3454,7 @@ async function spawnRemotePeerViaRex(
  * 1. Resolves enabled machine, verifies `backend === "podman"` fail-closed, & enforces `machine.maxPeers`.
  * 2. Runs Rex both-ends + remote Podman preflight (`probeRemoteMachineViaRex`), auto-building
  *    missing content-hashed Podman images via `syncRemotePodmanImageViaRex` and opening a
- *    scoped-auth `rex forward share` reverse tunnel if hub bind is loopback.
+ *    scoped-auth `rex forward share` reverse tunnel if hub bind is loopback or direct reverse hub probe fails.
  * 3. Mints a revocable per-peer WS bearer token (`remote: true`, `machine: alias`).
  * 4. Syncs the platform-safe config bundle (`auth.json` `0o600`, no `node_modules`/binaries/keys).
  * 5. Clones the git repo via HTTPS + `GITHUB_TOKEN` (stdin `0o600` env, never in argv).

@@ -1698,4 +1698,100 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
     servers.pop();
     assert.equal(closedCount, 1);
   });
+
+  it("recreates scoped rex forward on restart for 0.0.0.0 hub when active peer usedRexForward fallback (#2017)", async () => {
+    const tmp = makeTmpDir("pi-2017-nonloopback-fwd-");
+    const tokenStorePath = path.join(tmp, "tokens.json");
+    const comsQueuePath = path.join(tmp, "coms.json");
+    const machine = makeMachine("e2e-fedora-vm");
+
+    fs.writeFileSync(
+      comsQueuePath,
+      JSON.stringify({
+        version: 1,
+        queues: {},
+        replyQueues: {},
+        seenMsgIds: [],
+        replyRoutes: [],
+        knownPeers: [],
+        supervisionRecords: [
+          {
+            cname: "fallback-worker",
+            project: "proj-fallback",
+            cwd: "/workspace",
+            instanceId: "inst-fallback-1",
+            remote: true,
+            machine: "e2e-fedora-vm",
+            remoteBackend: "podman",
+            remoteAgentDir: "/home/peer/.pi/remote-peers/fallback-worker/agent",
+            usedRexForward: true,
+            container: buildPeerContainerName("proj-fallback", "fallback-worker"),
+            startedAt: new Date().toISOString(),
+          },
+          {
+            cname: "direct-worker",
+            project: "proj-fallback",
+            cwd: "/workspace",
+            instanceId: "inst-direct-1",
+            remote: true,
+            machine: "e2e-fedora-vm",
+            remoteBackend: "podman",
+            remoteAgentDir: "/home/peer/.pi/remote-peers/direct-worker/agent",
+            usedRexForward: false,
+            container: buildPeerContainerName("proj-fallback", "direct-worker"),
+            startedAt: new Date().toISOString(),
+          },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+
+    const startedMachines: string[] = [];
+    const pushedAgentDirs: string[] = [];
+    let closedCount = 0;
+
+    const hub = await startPiWsServer({
+      port: 0,
+      bind: "0.0.0.0",
+      lockfilePath: null,
+      tokenStorePath,
+      comsQueuePath,
+      registerSignalHandlers: false,
+      machinesOptions: {
+        isEnabled: () => true,
+        loadMachines: () => [machine],
+      },
+      remoteForwardReconnect: {
+        startForward: async (m) => {
+          startedMachines.push(m.alias);
+          return {
+            sharedUrl: "http://192.168.122.65:47002",
+            host: "192.168.122.65",
+            port: 47002,
+            wsPeerUrl: "ws://192.168.122.65:47002/ws/peer",
+            probeUrl: "http://192.168.122.65:47002/api/health",
+            containerWsPeerUrl: "ws://host.containers.internal:47002/ws/peer",
+            containerProbeUrl: "http://host.containers.internal:47002/api/health",
+            command: "rex forward share",
+            close: () => {
+              closedCount++;
+            },
+          };
+        },
+        pushEndpointOverride: async (_m, remoteAgentDir) => {
+          pushedAgentDirs.push(remoteAgentDir);
+          return true;
+        },
+      },
+    });
+    servers.push(hub);
+
+    await waitFor(() => startedMachines.length === 1 && pushedAgentDirs.length === 1, 3_000, 15);
+    assert.deepEqual(startedMachines, ["e2e-fedora-vm"]);
+    assert.deepEqual(pushedAgentDirs, ["/home/peer/.pi/remote-peers/fallback-worker/agent"]);
+
+    await hub.stop();
+    servers.pop();
+    assert.equal(closedCount, 1);
+  });
 });

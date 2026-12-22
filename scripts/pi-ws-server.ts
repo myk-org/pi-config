@@ -1086,7 +1086,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   };
 
   const reconcileMachineLoopbackForward = async (alias: string): Promise<void> => {
-    if (stopped || !isLoopbackBindAddress(bind) || !machinesHandler.isEnabled()) return;
+    if (stopped || !machinesHandler.isEnabled()) return;
     const activeByMachine = getActiveForwardRecordsByMachine();
     const recs = activeByMachine.get(alias);
     if (!recs || recs.length === 0) {
@@ -1188,7 +1188,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   };
 
   const reconcileLoopbackRemoteForwards = async (): Promise<void> => {
-    if (stopped || !isLoopbackBindAddress(bind) || !machinesHandler.isEnabled()) return;
+    if (stopped || !machinesHandler.isEnabled()) return;
     const activeByMachine = getActiveForwardRecordsByMachine();
     for (const alias of activeByMachine.keys()) {
       if (stopped) break;

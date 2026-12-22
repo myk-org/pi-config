@@ -691,6 +691,7 @@ export async function createScopedRexHubProxy(opts: {
     return false;
   };
 
+  const hostHeader = `${targetHost.includes(":") ? `[${targetHost}]` : targetHost}:${targetPort}`;
   const sockets = new Set<net.Socket>();
   const server = http.createServer((req, res) => {
     const method = (req.method || "GET").toUpperCase();
@@ -717,7 +718,7 @@ export async function createScopedRexHubProxy(opts: {
         port: targetPort,
         path: "/api/health",
         method: "GET",
-        headers: { Host: `${targetHost}:${targetPort}` },
+        headers: { Host: hostHeader },
         timeout: 5_000,
       },
       (upRes) => {
@@ -761,7 +762,7 @@ export async function createScopedRexHubProxy(opts: {
     const upstream = net.connect({ host: targetHost, port: targetPort }, () => {
       sockets.add(upstream);
       upstream.on("close", () => sockets.delete(upstream));
-      const headerLines: string[] = [`GET /ws/peer HTTP/1.1`, `Host: ${targetHost}:${targetPort}`];
+      const headerLines: string[] = [`GET /ws/peer HTTP/1.1`, `Host: ${hostHeader}`];
       for (let i = 0; i < req.rawHeaders.length; i += 2) {
         const name = req.rawHeaders[i]!;
         const value = req.rawHeaders[i + 1] ?? "";
@@ -3474,7 +3475,9 @@ export async function startRexForwardShare(
     forwardTargetPort = scopedProxy.port;
   }
 
-  const localUrl = `http://${localHost}:${forwardTargetPort}`;
+  const forwardTargetHost = scopedProxy ? "127.0.0.1" : localHost;
+  const formattedForwardHost = forwardTargetHost.includes(":") ? `[${forwardTargetHost}]` : forwardTargetHost;
+  const localUrl = `http://${formattedForwardHost}:${forwardTargetPort}`;
   const args = ["-S", serverTarget, "forward", "share", "--bind", bindAddress, localUrl];
   const displayCmd = formatRexCommand(bin, args);
   const timeoutMs = opts.timeoutMs ?? deps.timeoutMs ?? 15_000;
@@ -3871,7 +3874,7 @@ export async function probeRemoteMachineViaRex(
     reverseHubOk = true;
   } else {
     errors.push(
-      `Reverse hub probe from "${machine.alias}" to ${hubProbeUrl} failed (rc=${hubRc}). Rex can tunnel loopback hubs via \`rex forward share\`.`,
+      `Direct reverse hub probe from "${machine.alias}" to ${hubProbeUrl} failed (rc=${hubRc}); peer spawns automatically fall back to a scoped \`rex forward share\` reverse tunnel.`,
     );
   }
 
