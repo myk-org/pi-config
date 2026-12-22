@@ -2561,6 +2561,33 @@ describe("session.reload self / --self and includeSessionId (#2045)", () => {
     assert.deepEqual(events, ["peer:start", "peer:end", "self:start"]);
   });
 
+  it("reloadSessions with sessionId plus name reloads the linked peer session", async () => {
+    const hub = await startHub();
+    const linkedPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-linked-peer",
+      project: "proj-linked",
+      cwd: "/tmp/proj-linked",
+      cname: "linked-peer",
+      supervised: true,
+    });
+
+    let rpcCalls = 0;
+    linkedPeer.handleRpc("session", "reload", async () => {
+      rpcCalls += 1;
+      return { ok: true, reloaded: true, mode: "supervisor-restart" };
+    });
+
+    const res = await hub.sessionsHandler.reloadSessions({
+      sessionId: "sess-linked-peer",
+      name: "linked-peer",
+      project: "proj-linked",
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.results.length, 1);
+    assert.equal(res.results[0].sessionId, "sess-linked-peer");
+    assert.equal(rpcCalls, 1);
+  });
+
   it("handlePidashBrowserSessionReload forwards includeSessionId in payload", async () => {
     const sent: any[] = [];
     const forwardedPayloads: Array<Record<string, unknown>> = [];

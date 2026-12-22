@@ -228,7 +228,7 @@ export function createSessionsHandler(opts: SessionsHandlerOptions = {}): Sessio
       }
     }
 
-    if (name && !nameMatched) {
+    if (!sessionId && name && !nameMatched) {
       matched.length = 0;
     }
 
