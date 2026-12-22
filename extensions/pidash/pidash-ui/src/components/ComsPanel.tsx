@@ -18,6 +18,8 @@ interface Props {
   /** Sessions known to this daemon — used to jump from a coms peer to its session. */
   sessions?: SessionInfo[];
   onWatch?: (s: SessionInfo) => void;
+  sessionId?: string;
+  sessionActive?: boolean;
 }
 
 function peerKey(p: Pick<ComsPeer, "name" | "project">): string {
@@ -61,7 +63,7 @@ function formatQueueItemCopyText(item: ComsQueueItem): string {
 }
 
 /** #968 C / #1481 — coms peer list with scope toggle, supervised Kill, inbound queue, and Copy buttons. */
-export function ComsPanel({ sendCmd, sendRaw, onMessage, notify, sessions = [], onWatch }: Props) {
+export function ComsPanel({ sendCmd, sendRaw, onMessage, notify, sessions = [], onWatch, sessionId, sessionActive }: Props) {
   const [scope, setScope] = useState<ComsScope>("project");
   const [rawPeers, setRawPeers] = useState<ComsPeer[]>([]);
   const [ownProject, setOwnProject] = useState<string>("");
@@ -74,6 +76,7 @@ export function ComsPanel({ sendCmd, sendRaw, onMessage, notify, sessions = [], 
   const [killingKey, setKillingKey] = useState<string | null>(null);
   const [reloadingKey, setReloadingKey] = useState<string | null>(null);
   const [reloadingAll, setReloadingAll] = useState(false);
+  const [reloadingSelf, setReloadingSelf] = useState(false);
   const [queueItems, setQueueItems] = useState<ComsQueueItem[]>([]);
   const [queueOpen, setQueueOpen] = useState(false);
   const [expandedQueueIds, setExpandedQueueIds] = useState<Set<string>>(() => new Set());
@@ -176,6 +179,7 @@ export function ComsPanel({ sendCmd, sendRaw, onMessage, notify, sessions = [], 
       if (ev.type === "session-reload-result") {
         setReloadingKey(null);
         setReloadingAll(false);
+        setReloadingSelf(false);
         if (typeof ev.message === "string" && ev.message) {
           notify(ev.message, ev.ok ? "info" : "error");
         }
@@ -228,16 +232,33 @@ export function ComsPanel({ sendCmd, sendRaw, onMessage, notify, sessions = [], 
     });
   };
 
-  const reloadAllPeers = () => {
+  const reloadSelf = () => {
+    if (!sendRaw || !sessionId) return;
+    setReloadingSelf(true);
+    log.debug("coms_self_reload_dispatched", { sessionId });
+    sendRaw({
+      type: "session-reload",
+      sessionId,
+      requestId: `reload-self-${Date.now()}`,
+    });
+  };
+
+  const reloadAllPeers = (includeSelf = false) => {
     if (!sendRaw) return;
     const targetProject = scopeRef.current === "project" ? (ownProject || self?.project || undefined) : undefined;
+    const withSelf = Boolean(includeSelf && sessionId);
     setReloadingAll(true);
-    log.debug("coms_peers_reload_all_dispatched", { scope: scopeRef.current, project: targetProject ?? null });
+    log.debug("coms_peers_reload_all_dispatched", {
+      scope: scopeRef.current,
+      project: targetProject ?? null,
+      includeSelf: withSelf,
+    });
     sendRaw({
       type: "session-reload",
       all: true,
       includeSessions: false,
       ...(targetProject ? { project: targetProject } : {}),
+      ...(withSelf ? { includeSessionId: sessionId } : {}),
       requestId: `reload-all-${Date.now()}`,
     });
   };
@@ -314,18 +335,44 @@ export function ComsPanel({ sendCmd, sendRaw, onMessage, notify, sessions = [], 
             </span>
           )}
         </div>
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-1 shrink-0 flex-wrap">
+          {sendRaw && sessionId && sessionActive && (
+            <button
+              type="button"
+              data-testid="coms-reload-self-btn"
+              disabled={reloadingSelf || reloadingAll}
+              className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] rounded border border-border bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-50 shrink-0"
+              onClick={reloadSelf}
+              title="Reload this session via pi-ws-server"
+            >
+              <RotateCw className={cn("h-2.5 w-2.5", reloadingSelf && "animate-spin")} />
+              <span>{reloadingSelf ? "Reloading…" : "Reload self"}</span>
+            </button>
+          )}
           {sendRaw && peers.length > 0 && (
             <button
               type="button"
               data-testid="coms-reload-all-btn"
-              disabled={reloadingAll}
+              disabled={reloadingAll || reloadingSelf}
               className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] rounded border border-border bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-50 shrink-0"
-              onClick={reloadAllPeers}
+              onClick={() => reloadAllPeers(false)}
               title="Reload all connected peers in current scope via pi-ws-server"
             >
               <RotateCw className={cn("h-2.5 w-2.5", reloadingAll && "animate-spin")} />
               <span>{reloadingAll ? "Reloading…" : "Reload all"}</span>
+            </button>
+          )}
+          {sendRaw && peers.length > 0 && sessionId && sessionActive && (
+            <button
+              type="button"
+              data-testid="coms-reload-all-self-btn"
+              disabled={reloadingAll || reloadingSelf}
+              className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] rounded border border-border bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-50 shrink-0"
+              onClick={() => reloadAllPeers(true)}
+              title="Reload all connected peers in current scope plus this session via pi-ws-server"
+            >
+              <RotateCw className={cn("h-2.5 w-2.5", reloadingAll && "animate-spin")} />
+              <span>{reloadingAll ? "Reloading…" : "Reload all + self"}</span>
             </button>
           )}
           <button

@@ -1796,7 +1796,47 @@ describe("session.reload async subagent deferral (#2013)", () => {
 });
 
 describe("session.reload self / --self and includeSessionId (#2045)", () => {
-  it("coms_peer_reload with { self: true } alone reloads only the unnamed caller session and forwards force: true", async () => {
+  function setupComsReloadHarness(
+    hubPort: number,
+    client: Awaited<ReturnType<typeof connectPeerClient>>,
+    sessionId?: string,
+    cwd = "/tmp/proj-c",
+  ) {
+    withSavedEnv({
+      ...(sessionId === undefined ? { PI_SESSION_ID: undefined } : {}),
+      PI_SUBAGENT_CHILD: undefined,
+      PI_COMS_SUPERVISED_PEER: undefined,
+    });
+
+    const { pi, tools, commands } = createFakePi();
+    registerComs(pi, {
+      wsHubUrl: `ws://127.0.0.1:${hubPort}/ws/peer`,
+      allowSubagentChild: true,
+      registerSignalHandlers: false,
+    });
+    publishWsHubClient(() => client, sessionId);
+
+    const notices: Array<{ msg: string; level: string }> = [];
+    const ctx = {
+      cwd,
+      hasUI: true,
+      ui: {
+        notify(msg: string, level: string) {
+          notices.push({ msg, level });
+        },
+      },
+      sessionManager: sessionId ? { getSessionId: () => sessionId } : {},
+    };
+
+    const reloadTool = tools.get("coms_peer_reload");
+    assert.ok(reloadTool, "coms_peer_reload tool should be registered");
+    const reloadCmd = commands.get("reload-peers");
+    assert.ok(reloadCmd, "/reload-peers command should be registered");
+
+    return { reloadTool, reloadCmd: reloadCmd!, ctx, notices };
+  }
+
+  it("coms_peer_reload with { self: true } reloads only the unnamed caller session", async () => {
     const hub = await startHub();
     const selfClient = await connectPeerClient(hub.port, {
       sessionId: "sess-self-only-caller",
@@ -1821,42 +1861,46 @@ describe("session.reload self / --self and includeSessionId (#2045)", () => {
       return { ok: true, reloaded: true, mode: "supervisor-restart" };
     });
 
-    withSavedEnv({
-      PI_SUBAGENT_CHILD: undefined,
-      PI_COMS_SUPERVISED_PEER: undefined,
-    });
-
-    const { pi, tools } = createFakePi();
-    registerComs(pi, {
-      wsHubUrl: `ws://127.0.0.1:${hub.port}/ws/peer`,
-      allowSubagentChild: true,
-      registerSignalHandlers: false,
-    });
-    publishWsHubClient(() => selfClient, "sess-self-only-caller");
-
-    const ctx = {
-      cwd: "/tmp/proj-c",
-      hasUI: true,
-      ui: { notify() {} },
-      sessionManager: { getSessionId: () => "sess-self-only-caller" },
-    };
-
-    const reloadTool = tools.get("coms_peer_reload");
-    assert.ok(reloadTool, "coms_peer_reload tool should be registered");
-
-    const resDefault = await reloadTool.execute("t-self-1", { self: true }, undefined, undefined, ctx);
-    assert.equal(resDefault.details.ok, true);
-    assert.equal(resDefault.isError, undefined);
+    const { reloadTool, ctx } = setupComsReloadHarness(hub.port, selfClient, "sess-self-only-caller");
+    const res = await reloadTool.execute("t-self-1", { self: true }, undefined, undefined, ctx);
+    assert.equal(res.details.ok, true);
+    assert.equal(res.isError, undefined);
     assert.deepEqual(received, [{ id: "self", force: false }]);
+  });
 
-    received.length = 0;
-    const resForce = await reloadTool.execute("t-self-2", { self: true, force: true }, undefined, undefined, ctx);
-    assert.equal(resForce.details.ok, true);
-    assert.equal(resForce.isError, undefined);
+  it("coms_peer_reload with { self: true, force: true } forwards force flag to caller session", async () => {
+    const hub = await startHub();
+    const selfClient = await connectPeerClient(hub.port, {
+      sessionId: "sess-self-force-caller",
+      project: "tmp__proj-c",
+      cwd: "/tmp/proj-c",
+    });
+    const peerClient = await connectPeerClient(hub.port, {
+      sessionId: "sess-self-force-peer",
+      project: "tmp__proj-c",
+      cwd: "/tmp/proj-c",
+      cname: "helper",
+      supervised: true,
+    });
+
+    const received: Array<{ id: string; force: boolean }> = [];
+    selfClient.handleRpc("session", "reload", async (params) => {
+      received.push({ id: "self", force: Boolean(params?.force) });
+      return { ok: true, reloaded: true, mode: "reload" };
+    });
+    peerClient.handleRpc("session", "reload", async (params) => {
+      received.push({ id: "helper", force: Boolean(params?.force) });
+      return { ok: true, reloaded: true, mode: "supervisor-restart" };
+    });
+
+    const { reloadTool, ctx } = setupComsReloadHarness(hub.port, selfClient, "sess-self-force-caller");
+    const res = await reloadTool.execute("t-self-force", { self: true, force: true }, undefined, undefined, ctx);
+    assert.equal(res.details.ok, true);
+    assert.equal(res.isError, undefined);
     assert.deepEqual(received, [{ id: "self", force: true }]);
   });
 
-  it("coms_peer_reload with { all: true, self: true } reloads unnamed caller and same-project peer in a single hub RPC", async () => {
+  it("coms_peer_reload with { all: true, self: true } reloads unnamed caller alongside same-project peers", async () => {
     const hub = await startHub();
     const selfClient = await connectPeerClient(hub.port, {
       sessionId: "sess-all-self-caller",
@@ -1901,48 +1945,18 @@ describe("session.reload self / --self and includeSessionId (#2045)", () => {
       return { ok: true, reloaded: true, mode: "supervisor-restart" };
     });
 
-    const origRpc = selfClient.rpc.bind(selfClient);
-    const dispatchedReloadParams: Array<Record<string, unknown> | undefined> = [];
-    (selfClient as any).rpc = (domain: string, method: string, params?: Record<string, unknown>, opts?: any) => {
-      if (domain === "session" && method === "reload") {
-        dispatchedReloadParams.push(params);
-      }
-      return origRpc(domain as any, method, params, opts);
-    };
-
-    withSavedEnv({
-      PI_SUBAGENT_CHILD: undefined,
-      PI_COMS_SUPERVISED_PEER: undefined,
-    });
-
-    const { pi, tools } = createFakePi();
-    registerComs(pi, {
-      wsHubUrl: `ws://127.0.0.1:${hub.port}/ws/peer`,
-      allowSubagentChild: true,
-      registerSignalHandlers: false,
-    });
-    publishWsHubClient(() => selfClient, "sess-all-self-caller");
-
-    const ctx = {
-      cwd: "/tmp/proj-c",
-      hasUI: true,
-      ui: { notify() {} },
-      sessionManager: { getSessionId: () => "sess-all-self-caller" },
-    };
-
-    const reloadTool = tools.get("coms_peer_reload");
-    assert.ok(reloadTool, "coms_peer_reload tool should be registered");
-
+    const { reloadTool, ctx } = setupComsReloadHarness(hub.port, selfClient, "sess-all-self-caller");
     const toolRes = await reloadTool.execute("t-all-self", { all: true, self: true }, undefined, undefined, ctx);
     assert.equal(toolRes.details.ok, true);
     assert.equal(toolRes.isError, undefined);
-    assert.equal(dispatchedReloadParams.length, 1, "should dispatch a single session.reload hub RPC");
-    assert.equal(dispatchedReloadParams[0]?.includeSessionId, "sess-all-self-caller");
-    assert.equal(dispatchedReloadParams[0]?.includeSessions, false);
-    assert.deepEqual(reloaded.sort(), ["sess-all-self-caller", "sess-all-self-peer"]);
+    assert.deepEqual(
+      toolRes.details.results.map((r: any) => r.sessionId).sort(),
+      ["sess-all-self-caller", "sess-all-self-peer"],
+    );
+    assert.deepEqual(reloaded, ["sess-all-self-peer", "sess-all-self-caller"]);
   });
 
-  it("coms_peer_reload with { name, self: true } reloads both named peer and caller session only", async () => {
+  it("coms_peer_reload with { name, self: true } reloads the named peer alongside caller session", async () => {
     const hub = await startHub();
     const selfClient = await connectPeerClient(hub.port, {
       sessionId: "sess-name-self-caller",
@@ -1979,36 +1993,47 @@ describe("session.reload self / --self and includeSessionId (#2045)", () => {
       return { ok: true, reloaded: true, mode: "supervisor-restart" };
     });
 
-    withSavedEnv({
-      PI_SUBAGENT_CHILD: undefined,
-      PI_COMS_SUPERVISED_PEER: undefined,
-    });
-
-    const { pi, tools } = createFakePi();
-    registerComs(pi, {
-      wsHubUrl: `ws://127.0.0.1:${hub.port}/ws/peer`,
-      allowSubagentChild: true,
-      registerSignalHandlers: false,
-    });
-    publishWsHubClient(() => selfClient, "sess-name-self-caller");
-
-    const ctx = {
-      cwd: "/tmp/proj-c",
-      hasUI: true,
-      ui: { notify() {} },
-      sessionManager: { getSessionId: () => "sess-name-self-caller" },
-    };
-
-    const reloadTool = tools.get("coms_peer_reload");
-    assert.ok(reloadTool, "coms_peer_reload tool should be registered");
-
+    const { reloadTool, ctx } = setupComsReloadHarness(hub.port, selfClient, "sess-name-self-caller");
     const toolRes = await reloadTool.execute("t-name-self", { name: "alpha", self: true }, undefined, undefined, ctx);
     assert.equal(toolRes.details.ok, true);
     assert.equal(toolRes.isError, undefined);
     assert.deepEqual(reloaded.sort(), ["alpha", "lead"]);
   });
 
-  it("/reload-peers --self reloads only self without auto-defaulting all: true", async () => {
+  it("coms_peer_reload with mistyped name + self: true fails without reloading caller session", async () => {
+    const hub = await startHub();
+    const selfClient = await connectPeerClient(hub.port, {
+      sessionId: "sess-typo-tool-caller",
+      project: "tmp__proj-c",
+      cwd: "/tmp/proj-c",
+      cname: "lead",
+    });
+    const alphaPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-typo-tool-alpha",
+      project: "tmp__proj-c",
+      cwd: "/tmp/proj-c",
+      cname: "alpha",
+      supervised: true,
+    });
+
+    const reloaded: string[] = [];
+    selfClient.handleRpc("session", "reload", async () => {
+      reloaded.push("lead");
+      return { ok: true, reloaded: true, mode: "reload" };
+    });
+    alphaPeer.handleRpc("session", "reload", async () => {
+      reloaded.push("alpha");
+      return { ok: true, reloaded: true, mode: "supervisor-restart" };
+    });
+
+    const { reloadTool, ctx } = setupComsReloadHarness(hub.port, selfClient, "sess-typo-tool-caller");
+    const toolRes = await reloadTool.execute("t-typo-self", { name: "typo", self: true }, undefined, undefined, ctx);
+    assert.equal(toolRes.details.ok, false);
+    assert.equal(toolRes.isError, true);
+    assert.deepEqual(reloaded, []);
+  });
+
+  it("/reload-peers --self reloads only caller session without defaulting to all", async () => {
     const hub = await startHub();
     const selfClient = await connectPeerClient(hub.port, {
       sessionId: "sess-cmd-self-only",
@@ -2033,63 +2058,37 @@ describe("session.reload self / --self and includeSessionId (#2045)", () => {
       return { ok: true, reloaded: true, mode: "supervisor-restart" };
     });
 
-    withSavedEnv({
-      PI_SUBAGENT_CHILD: undefined,
-      PI_COMS_SUPERVISED_PEER: undefined,
-    });
-
-    const { pi, commands } = createFakePi();
-    registerComs(pi, {
-      wsHubUrl: `ws://127.0.0.1:${hub.port}/ws/peer`,
-      allowSubagentChild: true,
-      registerSignalHandlers: false,
-    });
-    publishWsHubClient(() => selfClient, "sess-cmd-self-only");
-
-    const notices: Array<{ msg: string; level: string }> = [];
-    const ctx = {
-      cwd: "/tmp/proj-c",
-      hasUI: true,
-      ui: {
-        notify(msg: string, level: string) {
-          notices.push({ msg, level });
-        },
-      },
-      sessionManager: { getSessionId: () => "sess-cmd-self-only" },
-    };
-
-    const cmd = commands.get("reload-peers");
-    assert.ok(cmd, "/reload-peers command should be registered");
-    await cmd!("--self", ctx);
+    const { reloadCmd, ctx, notices } = setupComsReloadHarness(hub.port, selfClient, "sess-cmd-self-only");
+    await reloadCmd("--self", ctx);
 
     assert.deepEqual(reloaded, ["self"]);
     assert.equal(notices.length, 1);
     assert.equal(notices[0].level, "info");
   });
 
-  it("/reload-peers all --self and /reload-peers <peer> --self reload targets plus self", async () => {
+  it("/reload-peers all --self reloads same-project peers alongside caller session", async () => {
     const hub = await startHub();
     const selfClient = await connectPeerClient(hub.port, {
-      sessionId: "sess-cmd-combo-caller",
+      sessionId: "sess-cmd-all-self-caller",
       project: "tmp__proj-c",
       cwd: "/tmp/proj-c",
     });
     const alphaPeer = await connectPeerClient(hub.port, {
-      sessionId: "sess-cmd-combo-alpha",
+      sessionId: "sess-cmd-all-self-alpha",
       project: "tmp__proj-c",
       cwd: "/tmp/proj-c",
       cname: "alpha",
       supervised: true,
     });
     const betaPeer = await connectPeerClient(hub.port, {
-      sessionId: "sess-cmd-combo-beta",
+      sessionId: "sess-cmd-all-self-beta",
       project: "tmp__proj-c",
       cwd: "/tmp/proj-c",
       cname: "beta",
       supervised: true,
     });
     const foreignPeer = await connectPeerClient(hub.port, {
-      sessionId: "sess-cmd-combo-foreign",
+      sessionId: "sess-cmd-all-self-foreign",
       project: "other-proj",
       cwd: "/tmp/other-proj",
       cname: "gamma",
@@ -2114,41 +2113,56 @@ describe("session.reload self / --self and includeSessionId (#2045)", () => {
       return { ok: true, reloaded: true, mode: "supervisor-restart" };
     });
 
-    withSavedEnv({
-      PI_SUBAGENT_CHILD: undefined,
-      PI_COMS_SUPERVISED_PEER: undefined,
-    });
-
-    const { pi, commands } = createFakePi();
-    registerComs(pi, {
-      wsHubUrl: `ws://127.0.0.1:${hub.port}/ws/peer`,
-      allowSubagentChild: true,
-      registerSignalHandlers: false,
-    });
-    publishWsHubClient(() => selfClient, "sess-cmd-combo-caller");
-
-    const ctx = {
-      cwd: "/tmp/proj-c",
-      hasUI: true,
-      ui: { notify() {} },
-      sessionManager: { getSessionId: () => "sess-cmd-combo-caller" },
-    };
-
-    const cmd = commands.get("reload-peers");
-    assert.ok(cmd, "/reload-peers command should be registered");
-
-    await cmd!("all --self", ctx);
+    const { reloadCmd, ctx } = setupComsReloadHarness(hub.port, selfClient, "sess-cmd-all-self-caller");
+    await reloadCmd("all --self", ctx);
     assert.deepEqual(reloaded.sort(), ["alpha", "beta", "self"]);
+  });
 
-    reloaded.length = 0;
-    await cmd!("alpha --self", ctx);
+  it("/reload-peers <peer> --self reloads the named peer alongside caller session", async () => {
+    const hub = await startHub();
+    const selfClient = await connectPeerClient(hub.port, {
+      sessionId: "sess-cmd-peer-self-caller",
+      project: "tmp__proj-c",
+      cwd: "/tmp/proj-c",
+    });
+    const alphaPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-cmd-peer-self-alpha",
+      project: "tmp__proj-c",
+      cwd: "/tmp/proj-c",
+      cname: "alpha",
+      supervised: true,
+    });
+    const betaPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-cmd-peer-self-beta",
+      project: "tmp__proj-c",
+      cwd: "/tmp/proj-c",
+      cname: "beta",
+      supervised: true,
+    });
+
+    const reloaded: string[] = [];
+    selfClient.handleRpc("session", "reload", async () => {
+      reloaded.push("self");
+      return { ok: true, reloaded: true, mode: "reload" };
+    });
+    alphaPeer.handleRpc("session", "reload", async () => {
+      reloaded.push("alpha");
+      return { ok: true, reloaded: true, mode: "supervisor-restart" };
+    });
+    betaPeer.handleRpc("session", "reload", async () => {
+      reloaded.push("beta");
+      return { ok: true, reloaded: true, mode: "supervisor-restart" };
+    });
+
+    const { reloadCmd, ctx } = setupComsReloadHarness(hub.port, selfClient, "sess-cmd-peer-self-caller");
+    await reloadCmd("alpha --self", ctx);
     assert.deepEqual(reloaded.sort(), ["alpha", "self"]);
   });
 
-  it("coms_peer_reload returns error and dispatches zero RPCs when selfSessionId is missing or no target is given", async () => {
+  it("coms_peer_reload with { self: true } fails when current session ID cannot be resolved", async () => {
     const hub = await startHub();
     const peer = await connectPeerClient(hub.port, {
-      sessionId: "sess-err-peer",
+      sessionId: "sess-err-missing-sid-peer",
       project: "tmp__proj-c",
       cwd: "/tmp/proj-c",
       cname: "helper",
@@ -2161,54 +2175,41 @@ describe("session.reload self / --self and includeSessionId (#2045)", () => {
       return { ok: true, reloaded: true, mode: "supervisor-restart" };
     });
 
-    withSavedEnv({
-      PI_SESSION_ID: undefined,
-      PI_SUBAGENT_CHILD: undefined,
-      PI_COMS_SUPERVISED_PEER: undefined,
-    });
-
-    const { pi, tools } = createFakePi();
-    registerComs(pi, {
-      wsHubUrl: `ws://127.0.0.1:${hub.port}/ws/peer`,
-      allowSubagentChild: true,
-      registerSignalHandlers: false,
-    });
-    publishWsHubClient(() => peer);
-
-    const ctx = {
-      cwd: "/tmp/proj-c",
-      hasUI: true,
-      ui: { notify() {} },
-      sessionManager: {},
-    };
-
-    const reloadTool = tools.get("coms_peer_reload");
-    assert.ok(reloadTool, "coms_peer_reload tool should be registered");
-
-    const cases: Array<[string, Record<string, unknown>, RegExp]> = [
-      ["missing selfSessionId with self:true", { self: true }, /Cannot resolve current session ID to reload self\./],
-      [
-        "missing selfSessionId with all:true and self:true",
-        { all: true, self: true },
-        /Cannot resolve current session ID to reload self\./,
-      ],
-      [
-        "no name, all, or self",
-        {},
-        /Specify peer `name`, `all: true`, or `self: true`/,
-      ],
-    ];
-
-    for (const [label, params, pattern] of cases) {
-      const res = await reloadTool.execute(`t-err-${label}`, params, undefined, undefined, ctx);
-      assert.equal(res.details.ok, false, label);
-      assert.equal(res.isError, true, label);
-      assert.match(res.content[0].text, pattern, label);
+    const { reloadTool, ctx } = setupComsReloadHarness(hub.port, peer, undefined);
+    for (const params of [{ self: true }, { all: true, self: true }]) {
+      const res = await reloadTool.execute("t-err-missing-sid", params, undefined, undefined, ctx);
+      assert.equal(res.details.ok, false);
+      assert.equal(res.isError, true);
+      assert.match(res.content[0].text, /Cannot resolve current session ID to reload self\./);
     }
     assert.equal(reloadRpcCalls, 0);
   });
 
-  it("coms_peer_reload with { all: true, self: false } excludes the caller session", async () => {
+  it("coms_peer_reload fails when none of name, all, or self is provided", async () => {
+    const hub = await startHub();
+    const peer = await connectPeerClient(hub.port, {
+      sessionId: "sess-err-no-target-peer",
+      project: "tmp__proj-c",
+      cwd: "/tmp/proj-c",
+      cname: "helper",
+      supervised: true,
+    });
+
+    let reloadRpcCalls = 0;
+    peer.handleRpc("session", "reload", async () => {
+      reloadRpcCalls += 1;
+      return { ok: true, reloaded: true, mode: "supervisor-restart" };
+    });
+
+    const { reloadTool, ctx } = setupComsReloadHarness(hub.port, peer, "sess-err-no-target-peer");
+    const res = await reloadTool.execute("t-err-no-target", {}, undefined, undefined, ctx);
+    assert.equal(res.details.ok, false);
+    assert.equal(res.isError, true);
+    assert.match(res.content[0].text, /Specify peer `name`, `all: true`, or `self: true`/);
+    assert.equal(reloadRpcCalls, 0);
+  });
+
+  it("coms_peer_reload with { all: true, self: false } excludes caller session", async () => {
     const hub = await startHub();
     const selfClient = await connectPeerClient(hub.port, {
       sessionId: "sess-self-false-caller",
@@ -2234,35 +2235,13 @@ describe("session.reload self / --self and includeSessionId (#2045)", () => {
       return { ok: true, reloaded: true, mode: "supervisor-restart" };
     });
 
-    withSavedEnv({
-      PI_SUBAGENT_CHILD: undefined,
-      PI_COMS_SUPERVISED_PEER: undefined,
-    });
-
-    const { pi, tools } = createFakePi();
-    registerComs(pi, {
-      wsHubUrl: `ws://127.0.0.1:${hub.port}/ws/peer`,
-      allowSubagentChild: true,
-      registerSignalHandlers: false,
-    });
-    publishWsHubClient(() => selfClient, "sess-self-false-caller");
-
-    const ctx = {
-      cwd: "/tmp/proj-c",
-      hasUI: true,
-      ui: { notify() {} },
-      sessionManager: { getSessionId: () => "sess-self-false-caller" },
-    };
-
-    const reloadTool = tools.get("coms_peer_reload");
-    assert.ok(reloadTool, "coms_peer_reload tool should be registered");
-
+    const { reloadTool, ctx } = setupComsReloadHarness(hub.port, selfClient, "sess-self-false-caller");
     const res = await reloadTool.execute("t-self-false", { all: true, self: false }, undefined, undefined, ctx);
     assert.equal(res.details.ok, true);
     assert.deepEqual(reloaded, ["helper"]);
   });
 
-  it("POST /api/reload includeSessionId includes unnamed session without duplicating an already-matched named session", async () => {
+  it("POST /api/reload with includeSessionId includes unnamed session once alongside all peers", async () => {
     const hub = await startHub();
     const unnamedSelf = await connectPeerClient(hub.port, {
       sessionId: "sess-inc-unnamed",
@@ -2298,7 +2277,7 @@ describe("session.reload self / --self and includeSessionId (#2045)", () => {
       });
     }
 
-    const resWithUnnamed = await httpJson(hub.port, "POST", "/api/reload", {
+    const res = await httpJson(hub.port, "POST", "/api/reload", {
       body: {
         all: true,
         project: "proj-inc",
@@ -2306,38 +2285,65 @@ describe("session.reload self / --self and includeSessionId (#2045)", () => {
         includeSessionId: "sess-inc-unnamed",
       },
     });
-    assert.equal(resWithUnnamed.status, 200);
-    assert.equal(resWithUnnamed.body.ok, true);
+    assert.equal(res.status, 200);
+    assert.equal(res.body.ok, true);
     assert.deepEqual(
-      resWithUnnamed.body.results.map((r: any) => r.sessionId).sort(),
+      res.body.results.map((r: any) => r.sessionId).sort(),
       ["sess-inc-named", "sess-inc-unnamed"],
     );
     assert.equal(counts.get("sess-inc-unnamed"), 1);
     assert.equal(counts.get("sess-inc-named"), 1);
     assert.equal(counts.get("sess-inc-other-unnamed"), 0);
-
-    counts.set("sess-inc-unnamed", 0);
-    counts.set("sess-inc-named", 0);
-
-    const resWithNamed = await httpJson(hub.port, "POST", "/api/reload", {
-      body: {
-        all: true,
-        project: "proj-inc",
-        includeSessions: false,
-        includeSessionId: "sess-inc-named",
-      },
-    });
-    assert.equal(resWithNamed.status, 200);
-    assert.equal(resWithNamed.body.ok, true);
-    assert.deepEqual(
-      resWithNamed.body.results.map((r: any) => r.sessionId),
-      ["sess-inc-named"],
-    );
-    assert.equal(counts.get("sess-inc-named"), 1, "named session matching both all:true and includeSessionId must only be reloaded once");
-    assert.equal(counts.get("sess-inc-unnamed"), 0);
   });
 
-  it("POST /api/reload refuses includeSessionId targeting a subagentChild and dispatches zero reload RPCs", async () => {
+  it("POST /api/reload with includeSessionId deduplicates a named session already matching all", async () => {
+    const hub = await startHub();
+    const unnamedPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-dedup-unnamed",
+      project: "proj-dedup",
+      cwd: "/tmp/proj-dedup",
+    });
+    const namedPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-dedup-named",
+      project: "proj-dedup",
+      cwd: "/tmp/proj-dedup",
+      cname: "alpha",
+      supervised: true,
+    });
+
+    const counts = new Map<string, number>([
+      ["sess-dedup-unnamed", 0],
+      ["sess-dedup-named", 0],
+    ]);
+    for (const [id, client] of [
+      ["sess-dedup-unnamed", unnamedPeer],
+      ["sess-dedup-named", namedPeer],
+    ] as const) {
+      client.handleRpc("session", "reload", async () => {
+        counts.set(id, (counts.get(id) ?? 0) + 1);
+        return { ok: true, reloaded: true, mode: "reload" };
+      });
+    }
+
+    const res = await httpJson(hub.port, "POST", "/api/reload", {
+      body: {
+        all: true,
+        project: "proj-dedup",
+        includeSessions: false,
+        includeSessionId: "sess-dedup-named",
+      },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.ok, true);
+    assert.deepEqual(
+      res.body.results.map((r: any) => r.sessionId),
+      ["sess-dedup-named"],
+    );
+    assert.equal(counts.get("sess-dedup-named"), 1);
+    assert.equal(counts.get("sess-dedup-unnamed"), 0);
+  });
+
+  it("POST /api/reload with includeSessionId targeting a subagentChild refuses without reloading peers", async () => {
     const hub = await startHub();
     const regularPeer = await connectPeerClient(hub.port, {
       sessionId: "sess-inc-sub-regular",
@@ -2381,7 +2387,7 @@ describe("session.reload self / --self and includeSessionId (#2045)", () => {
     assert.equal(subagentCalls, 0);
   });
 
-  it("POST /api/reload with name, foreign project, and includeSessionId reloads both cross-project targets", async () => {
+  it("POST /api/reload with name + project + includeSessionId reloads cross-project targets", async () => {
     const hub = await startHub();
     const callerInProjA = await connectPeerClient(hub.port, {
       sessionId: "sess-xproj-caller",
@@ -2439,7 +2445,123 @@ describe("session.reload self / --self and includeSessionId (#2045)", () => {
     assert.deepEqual(reloaded.sort(), ["sess-xproj-caller", "sess-xproj-target"]);
   });
 
-  it("handlePidashBrowserSessionReload forwards includeSessionId and refuses subagentChild includeSessionId", async () => {
+  it("reloadSessions with mistyped name + includeSessionId returns zero matches", async () => {
+    const hub = await startHub();
+    const selfPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-typo-self",
+      project: "proj-typo",
+      cwd: "/tmp/proj-typo",
+      cname: "self-peer",
+    });
+    const otherPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-typo-other",
+      project: "proj-typo",
+      cwd: "/tmp/proj-typo",
+      cname: "real-peer",
+      supervised: true,
+    });
+
+    const called: string[] = [];
+    selfPeer.handleRpc("session", "reload", async () => {
+      called.push("sess-typo-self");
+      return { ok: true, reloaded: true, mode: "reload" };
+    });
+    otherPeer.handleRpc("session", "reload", async () => {
+      called.push("sess-typo-other");
+      return { ok: true, reloaded: true, mode: "supervisor-restart" };
+    });
+
+    const mistyped = await hub.sessionsHandler.reloadSessions({
+      name: "does-not-exist",
+      project: "proj-typo",
+      includeSessionId: "sess-typo-self",
+    });
+    assert.equal(mistyped.ok, true);
+    assert.deepEqual(mistyped.results, []);
+    assert.deepEqual(called, []);
+  });
+
+  it("reloadSessions with caller cname + includeSessionId reloads caller once", async () => {
+    const hub = await startHub();
+    const selfPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-cname-self",
+      project: "proj-cname",
+      cwd: "/tmp/proj-cname",
+      cname: "self-peer",
+    });
+    const otherPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-cname-other",
+      project: "proj-cname",
+      cwd: "/tmp/proj-cname",
+      cname: "real-peer",
+      supervised: true,
+    });
+
+    const called: string[] = [];
+    selfPeer.handleRpc("session", "reload", async () => {
+      called.push("sess-cname-self");
+      return { ok: true, reloaded: true, mode: "reload" };
+    });
+    otherPeer.handleRpc("session", "reload", async () => {
+      called.push("sess-cname-other");
+      return { ok: true, reloaded: true, mode: "supervisor-restart" };
+    });
+
+    const res = await hub.sessionsHandler.reloadSessions({
+      name: "self-peer",
+      project: "proj-cname",
+      includeSessionId: "sess-cname-self",
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(
+      res.results.map((r) => r.sessionId),
+      ["sess-cname-self"],
+    );
+    assert.deepEqual(called, ["sess-cname-self"]);
+  });
+
+  it("reloadSessions with includeSessionId settles peer reloads before dispatching to self", async () => {
+    const hub = await startHub();
+    const selfPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-order-self",
+      project: "proj-order",
+      cwd: "/tmp/proj-order",
+      cname: "caller",
+    });
+    const slowPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-order-peer",
+      project: "proj-order",
+      cwd: "/tmp/proj-order",
+      cname: "worker",
+      supervised: true,
+    });
+
+    const events: string[] = [];
+    slowPeer.handleRpc("session", "reload", async () => {
+      events.push("peer:start");
+      await new Promise((r) => setTimeout(r, 40));
+      events.push("peer:end");
+      return { ok: true, reloaded: true, mode: "supervisor-restart" };
+    });
+    selfPeer.handleRpc("session", "reload", async () => {
+      events.push("self:start");
+      return { ok: true, reloaded: true, mode: "reload" };
+    });
+
+    const res = await hub.sessionsHandler.reloadSessions({
+      all: true,
+      project: "proj-order",
+      includeSessionId: "sess-order-self",
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(
+      res.results.map((r) => r.sessionId),
+      ["sess-order-peer", "sess-order-self"],
+    );
+    assert.deepEqual(events, ["peer:start", "peer:end", "self:start"]);
+  });
+
+  it("handlePidashBrowserSessionReload forwards includeSessionId in payload", async () => {
     const sent: any[] = [];
     const forwardedPayloads: Array<Record<string, unknown>> = [];
 
@@ -2484,7 +2606,9 @@ describe("session.reload self / --self and includeSessionId (#2045)", () => {
     assert.equal(sent[0].type, "session-reload-result");
     assert.equal(sent[0].requestId, "req-inc-forward");
     assert.equal(sent[0].ok, true);
+  });
 
+  it("handlePidashBrowserSessionReload refuses subagentChild includeSessionId", () => {
     const subSent: any[] = [];
     let subPostCalled = false;
     const piClients = new Map<string, any>([
