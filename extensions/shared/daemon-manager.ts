@@ -21,6 +21,7 @@ import { Type } from "typebox";
 import { createLogger, type Logger } from "./logger.js";
 import { TOOL_NAMESPACES } from "./tool-namespaces.js";
 import { findJitiPath } from "./find-jiti.js";
+import { resolvePackageRoot } from "./package-root.js";
 import { DEFAULT_BIND_ADDRESS, formatHostForUrl, resolveReachableUrl } from "./lan-host.js";
 import { hasInteractiveTui, isHeadlessChildSession, isLiveExtensionCtx } from "./live-ctx.js";
 import { buildUiDist } from "../../scripts/serve-ui.ts";
@@ -94,8 +95,10 @@ export function resolveUiSourceDir(callerUrl: string, uiDirName: string): string
   const callerDir = path.dirname(fileURLToPath(callerUrl));
   const sibling = path.resolve(callerDir, uiDirName);
   if (fs.existsSync(sibling)) return sibling;
-  if (path.basename(path.dirname(callerDir)) === "extensions-dist") {
-    return path.resolve(callerDir, "..", "..", "extensions", path.basename(callerDir), uiDirName);
+  const parentName = path.basename(path.dirname(callerDir));
+  const grandParentName = path.basename(path.dirname(path.dirname(callerDir)));
+  if (parentName === "extensions-dist" || grandParentName === "extensions-dist") {
+    return path.resolve(resolvePackageRoot(callerUrl), "extensions", path.basename(callerDir), uiDirName);
   }
   return sibling;
 }
@@ -133,10 +136,7 @@ export function spawnDaemon(opts: SpawnOptions): void {
     opts.log(`remote_hub_mode: skipping local daemon spawn (${opts.serverScript})`);
     return;
   }
-  const serverPath = path.resolve(
-    path.dirname(fileURLToPath(import.meta.url)),
-    "..", "..", "scripts", opts.serverScript,
-  );
+  const serverPath = path.resolve(resolvePackageRoot(import.meta.url), "scripts", opts.serverScript);
 
   const jitiPath = (opts.resolveJiti ?? findJitiPath)();
   opts.log(`jiti path: ${jitiPath || "NOT FOUND"}`);

@@ -20,12 +20,12 @@
 import { execFile } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isHeadlessChildSession } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { isPiOneshotInvocation } from "../shared/oneshot.js";
+import { resolvePackageRoot } from "../shared/package-root.js";
 import type { AgentConfig } from "./agents.js";
 import { getOriginUrl, parseRemoteRepo } from "./git-helpers.js";
 import {
@@ -53,8 +53,10 @@ const DISTILL_LOCK_STALE_MS = 60_000;
 const DISTILL_LOCK_RETRIES = 120;
 const DISTILL_LOCK_WAIT_MS = 25;
 
-export const COLLECTOR_SCRIPT_PATH = fileURLToPath(
-  new URL("../../scripts/pr-retro-collect.mjs", import.meta.url),
+export const COLLECTOR_SCRIPT_PATH = path.resolve(
+  resolvePackageRoot(import.meta.url),
+  "scripts",
+  "pr-retro-collect.mjs",
 );
 
 export type RetroLessonCategory = LearningCandidateCategory;

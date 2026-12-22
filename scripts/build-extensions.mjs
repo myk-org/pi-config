@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 /**
- * Pre-compiled ESM extension build pipeline (Issue #2042).
+ * Pre-compiled ESM extension build pipeline (Issues #2042, #2048).
  *
  * Transpiles `extensions/` (plus transitively imported `scripts/*.ts`) 1:1 into
- * `extensions-dist/` via esbuild, rewrites relative specifiers via the TypeScript
- * AST, validates every relative specifier resolves on disk, copies `.mjs`/`.cjs`
- * runtime helpers, and writes `extensions-dist/index.mjs` + `package.json`.
+ * content-addressed `extensions-dist/<buildId>/` via esbuild, rewrites relative
+ * specifiers via the TypeScript AST, validates every relative specifier resolves
+ * on disk, copies `.mjs`/`.cjs` runtime helpers, and writes `extensions-dist/index.mjs`,
+ * `package.json`, and `build-id.json` (atomic commit point).
  */
 
 import * as crypto from "node:crypto";
@@ -25,6 +26,11 @@ const ts = (() => {
 const log = createLogger("build-extensions");
 
 const DEFAULT_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const BUILD_ID_DIR_RE = /^[0-9a-f]{12}$/;
+const DEFAULT_KEEP_PREVIOUS_BUILDS = 1;
+const BUILD_LOCK_TIMEOUT_MS = 30_000;
+const BUILD_LOCK_POLL_MS = 25;
+const BUILD_LOCK_CORRUPT_GRACE_MS = 100;
 const SKIP_DIR_NAMES = new Set(["node_modules", "dist", ".git"]);
 const SKIP_EXTENSION_SUBDIRS = new Set([
   "pidash/pidash-ui",
@@ -70,14 +76,6 @@ function stripSpecifierQuery(specifier) {
   else if (qIdx >= 0) cut = qIdx;
   else if (hIdx >= 0) cut = hIdx;
   return cut >= 0 ? specifier.slice(0, cut) : specifier;
-}
-
-function appendBuildVersionQuery(specifier, buildId) {
-  const hashIdx = specifier.indexOf("#");
-  const base = hashIdx >= 0 ? specifier.slice(0, hashIdx) : specifier;
-  const hash = hashIdx >= 0 ? specifier.slice(hashIdx) : "";
-  const sep = base.includes("?") ? "&" : "?";
-  return `${base}${sep}v=${buildId}${hash}`;
 }
 
 function listFilesRecursive(rootDir) {
@@ -372,41 +370,6 @@ function computeBuildId(stagingDir) {
   return hash.digest("hex").slice(0, 12);
 }
 
-function appendBuildIdToStagedFile(fileAbs, stagingDir, buildId) {
-  const sourceText = fs.readFileSync(fileAbs, "utf8");
-  const sf = ts.createSourceFile(fileAbs, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
-  const specs = extractModuleSpecifiers(sf, { includeTypeOnly: true });
-  const fileDir = path.dirname(fileAbs);
-  const edits = [];
-
-  for (const { node, specifier } of specs) {
-    if (!isRelativeSpecifier(specifier)) continue;
-
-    const cleanSpecifier = stripSpecifierQuery(specifier);
-    const resolved = path.resolve(fileDir, cleanSpecifier);
-    if (!isWithinDir(stagingDir, resolved)) continue;
-    if (!resolved.endsWith(".js") && !resolved.endsWith(".mjs")) continue;
-
-    const nextSpecifier = appendBuildVersionQuery(specifier, buildId);
-    if (nextSpecifier !== specifier) {
-      edits.push({
-        start: node.getStart(sf),
-        end: node.getEnd(),
-        replacement: JSON.stringify(nextSpecifier),
-      });
-    }
-  }
-
-  if (edits.length === 0) return;
-
-  edits.sort((a, b) => b.start - a.start);
-  let rewritten = sourceText;
-  for (const edit of edits) {
-    rewritten = rewritten.slice(0, edit.start) + edit.replacement + rewritten.slice(edit.end);
-  }
-  fs.writeFileSync(fileAbs, rewritten, "utf8");
-}
-
 function validateEmittedJsFiles(emittedFiles, stagingDir) {
   const errors = [];
 
@@ -445,67 +408,86 @@ function validateEmittedJsFiles(emittedFiles, stagingDir) {
   }
 }
 
-function buildIndexModuleSource(extensions, { hasInstallLogger = true, hasPiVersion = false } = {}) {
+function buildBarrelModuleSource(extensions, { hasInstallLogger = true } = {}) {
   const extensionLines = extensions.map((name) => `  ${JSON.stringify(name)},`);
-  const piVersionImport = hasPiVersion
-    ? ['import { VERSION as PI_CODING_AGENT_VERSION } from "@earendil-works/pi-coding-agent";']
-    : [];
-  const loggerPrelude = hasInstallLogger
+  const loggerLoaderBody = hasInstallLogger
     ? [
-        'import { createLogger } from "./shared/install-logger.mjs";',
-        "",
-        'const log = createLogger("extensions-barrel");',
-      ]
-    : ["", "const log = { error() {} };"];
-  const piVersionBridge = hasPiVersion
-    ? [
+        "async function resolveLogger(cacheEntry, loadModule) {",
+        "  if (cacheEntry.log) return cacheEntry.log;",
         "  try {",
-        "    const piVerMod = await import(`./shared/pi-version.js${q}`);",
-        '    if (typeof piVerMod?.setLoaderPiVersion === "function" && PI_CODING_AGENT_VERSION) {',
-        "      piVerMod.setLoaderPiVersion(PI_CODING_AGENT_VERSION);",
+        '    const mod = await loadModule("shared/install-logger.mjs");',
+        '    if (typeof mod?.createLogger === "function") {',
+        '      cacheEntry.log = mod.createLogger("extensions-barrel");',
+        "      return cacheEntry.log;",
         "    }",
-        "  } catch {",
-        "    // Optional fallback: PI_PACKAGE_DIR / argv[1] / ambient require still apply.",
+        "  } catch (err) {",
+        "    writeFallbackError({",
+        "      ts: new Date().toISOString(),",
+        '      level: "error",',
+        '      component: "extensions-barrel",',
+        '      event: "logger_init_failed",',
+        "      error: err instanceof Error ? err.message : String(err),",
+        "    });",
         "  }",
-        "",
+        "  // Do not cache a silent no-op logger; emit structured JSON to stderr and retry later.",
+        "  return createStderrFallbackLogger();",
+        "}",
       ]
-    : [];
+    : [
+        "async function resolveLogger() {",
+        "  return createStderrFallbackLogger();",
+        "}",
+      ];
 
   return [
-    'import { readFileSync } from "node:fs";',
-    ...piVersionImport,
-    ...loggerPrelude,
-    "",
     "export const EXTENSIONS = [",
     ...extensionLines,
     "];",
     "",
-    "function readBuildQuery() {",
+    "function writeFallbackError(payload) {",
     "  try {",
-    '    const raw = readFileSync(new URL("./build-id.json", import.meta.url), "utf8");',
-    "    const parsed = JSON.parse(raw);",
-    '    if (typeof parsed?.buildId === "string" && parsed.buildId.length > 0) {',
-    "      return `?v=${encodeURIComponent(parsed.buildId)}`;",
-    "    }",
+    '    process.stderr.write(`${JSON.stringify(payload)}\\n`);',
     "  } catch {",
-    "    // Missing or unreadable build-id.json falls back to unversioned specifiers.",
+    "    // Ignore broken-pipe or closed-stderr failures.",
     "  }",
-    '  return "";',
     "}",
     "",
-    "export default async function registerAllExtensions(pi) {",
-    "  const q = readBuildQuery();",
-    ...piVersionBridge,
+    "function createStderrFallbackLogger() {",
+    "  return {",
+    "    error(event, data = {}) {",
+    "      writeFallbackError({",
+    "        ts: new Date().toISOString(),",
+    '        level: "error",',
+    '        component: "extensions-barrel",',
+    "        event,",
+    "        ...data,",
+    "      });",
+    "    },",
+    "  };",
+    "}",
+    "",
+    ...loggerLoaderBody,
+    "",
+    "export default async function registerBuildExtensions(",
+    "  pi,",
+    "  cacheEntry = { factories: new Map(), log: null },",
+    "  loadModule = (relPath) => import(`./${relPath}`),",
+    ") {",
     "  const failures = [];",
     "  for (const name of EXTENSIONS) {",
     "    try {",
-    "      const mod = await import(`./${name}/index.js${q}`);",
-    "      const factory = mod?.default;",
+    "      let factory = cacheEntry.factories.get(name);",
+    "      if (factory === undefined) {",
+    "        const mod = await loadModule(`${name}/index.js`);",
+    '        factory = typeof mod?.default === "function" ? mod.default : null;',
+    "        cacheEntry.factories.set(name, factory);",
+    "      }",
     '      if (typeof factory === "function") {',
     "        await factory(pi);",
     "      }",
     "    } catch (err) {",
     "      failures.push({ name, err });",
+    "      const log = await resolveLogger(cacheEntry, loadModule);",
     '      log.error("extension_load_failed", {',
     "        extension: name,",
     "        error: err instanceof Error ? err.message : String(err),",
@@ -519,6 +501,245 @@ function buildIndexModuleSource(extensions, { hasInstallLogger = true, hasPiVers
     "}",
     "",
   ].join("\n");
+}
+
+function buildIndexModuleSource({ hasPiVersion = false } = {}) {
+  const piVersionImport = hasPiVersion
+    ? ['import { VERSION as PI_CODING_AGENT_VERSION } from "@earendil-works/pi-coding-agent";']
+    : [];
+  const piVersionSymbolLine = hasPiVersion
+    ? ['const LOADER_PI_VERSION_KEY = Symbol.for("pi-config.loaderPiVersion");']
+    : [];
+  const piVersionBridge = hasPiVersion
+    ? [
+        "  // Publish Pi's host VERSION before importing any extension so both native ESM",
+        "  // and jiti CJS copies of pi-version.js always observe the exact running version.",
+        '  if (typeof PI_CODING_AGENT_VERSION === "string" && PI_CODING_AGENT_VERSION.length > 0) {',
+        "    globalThis[LOADER_PI_VERSION_KEY] = PI_CODING_AGENT_VERSION;",
+        "  }",
+        "",
+      ]
+    : [];
+
+  return [
+    'import { readFileSync } from "node:fs";',
+    ...piVersionImport,
+    "",
+    ...piVersionSymbolLine,
+    'const BARREL_CACHE_KEY = Symbol.for("pi-config.extensionsDistBarrelCache");',
+    'const DIST_DIR_URL = new URL("./", import.meta.url).href;',
+    "",
+    "function readBuildId() {",
+    "  try {",
+    '    const raw = readFileSync(new URL("./build-id.json", import.meta.url), "utf8");',
+    "    const parsed = JSON.parse(raw);",
+    "    if (",
+    '      typeof parsed?.buildId === "string" &&',
+    "      parsed.buildId.length > 0 &&",
+    '      !/[\\\\/]/.test(parsed.buildId) &&',
+    '      parsed.buildId !== "." &&',
+    '      parsed.buildId !== ".."',
+    "    ) {",
+    "      return parsed.buildId;",
+    "    }",
+    "  } catch {",
+    "    // Missing or unreadable build-id.json.",
+    "  }",
+    '  return "";',
+    "}",
+    "",
+    "function getBarrelCache(buildId) {",
+    "  let byDist = globalThis[BARREL_CACHE_KEY];",
+    "  if (!(byDist instanceof Map)) {",
+    "    byDist = new Map();",
+    "    globalThis[BARREL_CACHE_KEY] = byDist;",
+    "  }",
+    "  let entry = byDist.get(DIST_DIR_URL);",
+    "  if (!entry || entry.buildId !== buildId) {",
+    "    entry = { buildId, register: null, factories: new Map(), log: null };",
+    "    byDist.set(DIST_DIR_URL, entry);",
+    "  }",
+    "  return entry;",
+    "}",
+    "",
+    "export default async function registerAllExtensions(pi) {",
+    "  const buildId = readBuildId();",
+    "  if (!buildId) {",
+    '    throw new Error("Missing or invalid extensions-dist/build-id.json");',
+    "  }",
+    "",
+    ...piVersionBridge,
+    "  const cache = getBarrelCache(buildId);",
+    '  if (typeof cache.register !== "function") {',
+    "    const barrelMod = await import(`./${buildId}/barrel.mjs`);",
+    '    if (typeof barrelMod?.default !== "function") {',
+    "      throw new Error(`Invalid extensions-dist/${buildId}/barrel.mjs`);",
+    "    }",
+    "    cache.register = barrelMod.default;",
+    "  }",
+    "  // Keep dynamic import() inside index.mjs so jiti's peer-dep alias map stays active",
+    "  // even when <buildId>/barrel.mjs itself is loaded natively by Node.",
+    "  const loadModule = (relPath) => import(`./${buildId}/${relPath}`);",
+    "  await cache.register(pi, cache, loadModule);",
+    "}",
+    "",
+  ].join("\n");
+}
+
+function isPidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function readBuildLockOwner(lockPath) {
+  try {
+    const raw = fs.readFileSync(lockPath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (Number.isSafeInteger(parsed?.pid) && typeof parsed?.token === "string") {
+      return { pid: parsed.pid, token: parsed.token };
+    }
+  } catch {
+    // Missing, unreadable, or partially written lock file.
+  }
+  return null;
+}
+
+function tryReclaimStaleLock(lockPath, token, expectedToken) {
+  const claimPath = `${lockPath}.claim-${token}`;
+  try {
+    fs.renameSync(lockPath, claimPath);
+  } catch {
+    return;
+  }
+  const claimed = readBuildLockOwner(claimPath);
+  const canDelete =
+    expectedToken === null
+      ? claimed === null
+      : claimed !== null && claimed.token === expectedToken && !isPidAlive(claimed.pid);
+  if (canDelete) {
+    try {
+      fs.unlinkSync(claimPath);
+    } catch {
+      // Already removed.
+    }
+  } else {
+    try {
+      fs.renameSync(claimPath, lockPath);
+    } catch {
+      // Another writer already holds the lock path.
+    }
+  }
+}
+
+async function acquireBuildLock(lockPath, token) {
+  const deadline = Date.now() + BUILD_LOCK_TIMEOUT_MS;
+  while (true) {
+    try {
+      const fd = fs.openSync(lockPath, "wx", 0o600);
+      try {
+        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, token }), "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      return () => {
+        try {
+          if (readBuildLockOwner(lockPath)?.token === token) {
+            fs.unlinkSync(lockPath);
+          }
+        } catch {
+          // Best-effort unlock.
+        }
+      };
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+
+      const owner = readBuildLockOwner(lockPath);
+      if (owner) {
+        if (!isPidAlive(owner.pid)) {
+          tryReclaimStaleLock(lockPath, token, owner.token);
+          continue;
+        }
+      } else {
+        try {
+          const st = fs.statSync(lockPath);
+          if (Date.now() - st.mtimeMs > BUILD_LOCK_CORRUPT_GRACE_MS) {
+            tryReclaimStaleLock(lockPath, token, null);
+            continue;
+          }
+        } catch {
+          continue;
+        }
+      }
+
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for extension build lock: ${lockPath}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, BUILD_LOCK_POLL_MS));
+    }
+  }
+}
+
+function readActiveBuildId(outDir) {
+  try {
+    const raw = fs.readFileSync(path.join(outDir, "build-id.json"), "utf8");
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.buildId === "string" && BUILD_ID_DIR_RE.test(parsed.buildId)) {
+      return parsed.buildId;
+    }
+  } catch {
+    // Missing or invalid build-id.json.
+  }
+  return "";
+}
+
+function selectRetainedBuildDirs(
+  outDir,
+  { activeBuildId, publishedBuildId, prevActiveBuildId, keepPreviousBuilds },
+) {
+  const retained = new Set();
+  if (activeBuildId) retained.add(activeBuildId);
+  if (publishedBuildId) retained.add(publishedBuildId);
+  if (keepPreviousBuilds <= 0) return retained;
+
+  let entries;
+  try {
+    entries = fs.readdirSync(outDir, { withFileTypes: true });
+  } catch {
+    return retained;
+  }
+
+  const candidates = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !BUILD_ID_DIR_RE.test(entry.name) || retained.has(entry.name)) {
+      continue;
+    }
+    try {
+      const st = fs.statSync(path.join(outDir, entry.name));
+      candidates.push({
+        name: entry.name,
+        mtimeMs: st.mtimeMs,
+        isPrevActive: entry.name === prevActiveBuildId,
+      });
+    } catch {
+      // Directory vanished concurrently.
+    }
+  }
+
+  candidates.sort((a, b) => {
+    if (a.isPrevActive !== b.isPrevActive) return a.isPrevActive ? -1 : 1;
+    if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
+    return compareCodeUnits(b.name, a.name);
+  });
+
+  for (const candidate of candidates.slice(0, keepPreviousBuilds)) {
+    retained.add(candidate.name);
+  }
+  return retained;
 }
 
 function atomicPublishFile(stagedAbs, destAbs, token) {
@@ -538,7 +759,7 @@ function atomicPublishFile(stagedAbs, destAbs, token) {
   }
 }
 
-function pruneStaleFiles(outDir, publishedRelSet) {
+function pruneStaleFiles(outDir, publishedRelSet, retainedBuildDirs, publishedBuildId) {
   function walk(dirAbs) {
     let entries;
     try {
@@ -546,10 +767,15 @@ function pruneStaleFiles(outDir, publishedRelSet) {
     } catch {
       return;
     }
+    const isRoot = dirAbs === outDir;
     for (const entry of entries) {
       if (entry.name.startsWith(".")) continue;
       const fullPath = path.join(dirAbs, entry.name);
       if (entry.isDirectory()) {
+        if (isRoot && retainedBuildDirs.has(entry.name) && entry.name !== publishedBuildId) {
+          // Preserve retained previous builds and any active build referenced by build-id.json.
+          continue;
+        }
         walk(fullPath);
         try {
           if (fs.readdirSync(fullPath).length === 0) {
@@ -573,10 +799,17 @@ function pruneStaleFiles(outDir, publishedRelSet) {
   walk(outDir);
 }
 
-export async function buildExtensions({ repoRoot = DEFAULT_REPO_ROOT, outDir } = {}) {
+export async function buildExtensions({
+  repoRoot = DEFAULT_REPO_ROOT,
+  outDir,
+  keepPreviousBuilds = DEFAULT_KEEP_PREVIOUS_BUILDS,
+} = {}) {
   const startedAt = Date.now();
   const resolvedRepoRoot = path.resolve(repoRoot);
   const resolvedOutDir = outDir ? path.resolve(outDir) : path.join(resolvedRepoRoot, "extensions-dist");
+  const normalizedKeepPrevious = Number.isFinite(keepPreviousBuilds)
+    ? Math.max(0, Math.floor(keepPreviousBuilds))
+    : DEFAULT_KEEP_PREVIOUS_BUILDS;
   const extensionsDir = path.join(resolvedRepoRoot, "extensions");
   const scriptsDir = path.join(resolvedRepoRoot, "scripts");
 
@@ -595,15 +828,17 @@ export async function buildExtensions({ repoRoot = DEFAULT_REPO_ROOT, outDir } =
 
   const token = `${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
   const stagingDir = path.join(outParent, `.${outBase}.staging-${token}`);
-  const stagingScriptsDir = path.join(stagingDir, "_scripts");
+  const contentStagingDir = path.join(stagingDir, "__content__");
+  const stagingScriptsDir = path.join(contentStagingDir, "_scripts");
+  const lockPath = path.join(outParent, `.${outBase}.build.lock`);
 
   try {
-    fs.mkdirSync(stagingDir, { recursive: true });
+    fs.mkdirSync(contentStagingDir, { recursive: true });
 
     await esbuild.build({
       entryPoints: extensionTsFiles,
       outbase: extensionsDir,
-      outdir: stagingDir,
+      outdir: contentStagingDir,
       format: "esm",
       platform: "node",
       target: "node22",
@@ -629,7 +864,7 @@ export async function buildExtensions({ repoRoot = DEFAULT_REPO_ROOT, outDir } =
     // Copy .mjs/.cjs helpers before specifier validation so imports targeting them exist on disk.
     for (const helperAbs of helperFiles) {
       const rel = path.relative(extensionsDir, helperAbs);
-      const destAbs = path.join(stagingDir, rel);
+      const destAbs = path.join(contentStagingDir, rel);
       fs.mkdirSync(path.dirname(destAbs), { recursive: true });
       fs.copyFileSync(helperAbs, destAbs);
     }
@@ -637,45 +872,49 @@ export async function buildExtensions({ repoRoot = DEFAULT_REPO_ROOT, outDir } =
     const emittedEntries = [];
     for (const origAbs of extensionTsFiles) {
       const relJs = `${path.relative(extensionsDir, origAbs).slice(0, -3)}.js`;
-      emittedEntries.push({ emittedAbs: path.join(stagingDir, relJs), origAbs, isScript: false });
+      emittedEntries.push({ emittedAbs: path.join(contentStagingDir, relJs), origAbs, isScript: false });
     }
     for (const origAbs of scriptTsFiles) {
       const relJs = `${path.relative(scriptsDir, origAbs).slice(0, -3)}.js`;
       emittedEntries.push({ emittedAbs: path.join(stagingScriptsDir, relJs), origAbs, isScript: true });
     }
 
-    // Pass 1: rewrite .ts and transitive scripts/ specifiers into staged .js/_scripts/ paths.
+    // Rewrite .ts and transitive scripts/ specifiers into staged .js/_scripts/ paths.
     for (const entry of emittedEntries) {
       rewriteEmittedJsFile(entry.emittedAbs, {
         isScript: entry.isScript,
         origAbs: entry.origAbs,
         extensionsDir,
         scriptsDir,
-        stagingDir,
+        stagingDir: contentStagingDir,
         stagingScriptsDir,
         compiledScriptSet,
       });
     }
 
-    // Deterministic content hash over all staged .js/.mjs/.cjs files before ?v=<buildId> tagging.
-    const buildId = computeBuildId(stagingDir);
+    const hasInstallLogger = fs.existsSync(path.join(contentStagingDir, "shared", "install-logger.mjs"));
+    const hasPiVersion = fs.existsSync(path.join(contentStagingDir, "shared", "pi-version.js"));
+    fs.writeFileSync(
+      path.join(contentStagingDir, "barrel.mjs"),
+      buildBarrelModuleSource(extensions, { hasInstallLogger }),
+      "utf8",
+    );
 
-    // Pass 2: append ?v=<buildId> to relative .js/.mjs imports inside stagingDir for /reload cache-busting.
-    const stagedModuleFiles = listFilesRecursive(stagingDir).filter(
+    // Deterministic content hash over all staged .js/.mjs/.cjs files (including barrel.mjs);
+    // move into extensions-dist/<buildId>/.
+    const buildId = computeBuildId(contentStagingDir);
+    const buildDir = path.join(stagingDir, buildId);
+    fs.renameSync(contentStagingDir, buildDir);
+
+    const stagedModuleFiles = listFilesRecursive(buildDir).filter(
       (abs) => abs.endsWith(".js") || abs.endsWith(".mjs"),
     );
-    for (const fileAbs of stagedModuleFiles) {
-      appendBuildIdToStagedFile(fileAbs, stagingDir, buildId);
-    }
-
     validateEmittedJsFiles(stagedModuleFiles, stagingDir);
 
-    const hasInstallLogger = fs.existsSync(path.join(stagingDir, "shared", "install-logger.mjs"));
-    const hasPiVersion = fs.existsSync(path.join(stagingDir, "shared", "pi-version.js"));
     fs.writeFileSync(path.join(stagingDir, "package.json"), '{\n  "type": "module"\n}\n', "utf8");
     fs.writeFileSync(
       path.join(stagingDir, "index.mjs"),
-      buildIndexModuleSource(extensions, { hasInstallLogger, hasPiVersion }),
+      buildIndexModuleSource({ hasPiVersion }),
       "utf8",
     );
     fs.writeFileSync(
@@ -684,24 +923,49 @@ export async function buildExtensions({ repoRoot = DEFAULT_REPO_ROOT, outDir } =
       "utf8",
     );
 
-    // Zero-gap atomic in-place publish: non-entrypoints -> index.mjs -> build-id.json (commit point) -> prune stale.
+    // Serialize publish + prune per outDir so concurrent builds never interleave or erase an active build.
     const stagedRels = listFilesRecursive(stagingDir)
       .map((abs) => toPosix(path.relative(stagingDir, abs)))
       .sort(compareCodeUnits);
     const publishedRelSet = new Set(stagedRels);
     const nonEntrypointRels = stagedRels.filter((rel) => rel !== "index.mjs" && rel !== "build-id.json");
 
-    fs.mkdirSync(resolvedOutDir, { recursive: true });
-    for (const rel of nonEntrypointRels) {
-      atomicPublishFile(path.join(stagingDir, rel), path.join(resolvedOutDir, rel), token);
+    const releaseLock = await acquireBuildLock(lockPath, token);
+    try {
+      fs.mkdirSync(resolvedOutDir, { recursive: true });
+      const prevActiveBuildId = readActiveBuildId(resolvedOutDir);
+
+      for (const rel of nonEntrypointRels) {
+        atomicPublishFile(path.join(stagingDir, rel), path.join(resolvedOutDir, rel), token);
+      }
+      atomicPublishFile(path.join(stagingDir, "index.mjs"), path.join(resolvedOutDir, "index.mjs"), token);
+      atomicPublishFile(
+        path.join(stagingDir, "build-id.json"),
+        path.join(resolvedOutDir, "build-id.json"),
+        token,
+      );
+
+      // Refresh mtime on the published <buildId>/ dir so retention reflects publish order.
+      try {
+        const now = new Date();
+        fs.utimesSync(path.join(resolvedOutDir, buildId), now, now);
+      } catch {
+        // Best-effort mtime refresh.
+      }
+
+      // Re-read build-id.json right before pruning so the active build on disk is NEVER deleted.
+      const activeBuildId = readActiveBuildId(resolvedOutDir);
+      const retainedBuildDirs = selectRetainedBuildDirs(resolvedOutDir, {
+        activeBuildId,
+        publishedBuildId: buildId,
+        prevActiveBuildId,
+        keepPreviousBuilds: normalizedKeepPrevious,
+      });
+
+      pruneStaleFiles(resolvedOutDir, publishedRelSet, retainedBuildDirs, buildId);
+    } finally {
+      releaseLock();
     }
-    atomicPublishFile(path.join(stagingDir, "index.mjs"), path.join(resolvedOutDir, "index.mjs"), token);
-    atomicPublishFile(
-      path.join(stagingDir, "build-id.json"),
-      path.join(resolvedOutDir, "build-id.json"),
-      token,
-    );
-    pruneStaleFiles(resolvedOutDir, publishedRelSet);
 
     const durationMs = Date.now() - startedAt;
     const compiledCount = extensionTsFiles.length + scriptTsFiles.length;
@@ -748,7 +1012,10 @@ function isDirectExecution() {
 }
 
 if (isDirectExecution()) {
-  buildExtensions().catch((err) => {
+  const pruneAll = process.argv.slice(2).includes("--prune-all");
+  buildExtensions({
+    keepPreviousBuilds: pruneAll ? 0 : DEFAULT_KEEP_PREVIOUS_BUILDS,
+  }).catch((err) => {
     const message = err instanceof Error ? err.message : String(err);
     log.error("build_extensions_failed", { error: message });
     process.stderr.write(`build-extensions failed: ${message}\n`);
