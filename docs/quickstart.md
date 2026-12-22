@@ -30,13 +30,7 @@ uv run scripts/install.py --all
 
 ### 1. Install pi-config and tooling
 
-Install the pi package (no git clone needed):
-
-```bash
-pi install npm:pi-orchestrator-config
-```
-
-To get everything at once, including the pi package, `prek`, `agent-browser`, `trail` (`@trailhq/trail-code`), agent-browser Chromium, the git-excludes setup, and optional workflow CLI tools (`qodo`, `rtk` with SHA-256 verification and `RTK_TELEMETRY_DISABLED=1`, `gh`, `rex`, and `podman` on Linux via `dnf`/`apt-get`), run the interactive installer instead. Users who want LSP diagnostics can install community Pi packages such as `pi-lens` from [pi.dev/packages](https://pi.dev/packages) via `pi install`:
+Run the interactive installer (recommended). It registers `npm:pi-orchestrator-config` and verifies `settings.json["packages"]`, configures global git excludes, and offers `prek`, `agent-browser`, `trail` (`@trailhq/trail-code`), agent-browser Chromium, and optional workflow CLI tools (`qodo`, `rtk` with SHA-256 verification and `RTK_TELEMETRY_DISABLED=1`, `gh`, `rex`, and `podman` on Linux via `dnf`/`apt-get`). Users who want LSP diagnostics can install community Pi packages such as `pi-lens` from [pi.dev/packages](https://pi.dev/packages) via `pi install`:
 
 ```bash
 uv run https://raw.githubusercontent.com/myk-org/pi-config/main/scripts/install.py
@@ -52,6 +46,12 @@ uv run scripts/install.py --all   # from a pi-config checkout
 > On Linux and macOS, `scripts/install.py` auto-installs missing `uv` (`https://astral.sh/uv/install.sh`) and `pi` (`https://pi.dev/install.sh`, which pins dependencies, enables `pi update`, and can install Node.js 22.19+ when needed) over HTTPS to a `0o700` temp file. If `pi` still cannot be installed, the installer exits.
 >
 > In `--all` mode, missing soft prerequisites (`git`, `node`, `uv`) log a warning and let installation continue with limited features without interactive prompts or `questionary`. Only `prek` requires `uv` during installation; `myk-pi-tools` runs on demand via `uvx myk-pi-tools@latest`, and the other steps require Node.js.
+
+**Pi package only (manual):** if you already have `pi` installed and want only the pi package with no git clone:
+
+```bash
+pi install npm:pi-orchestrator-config
+```
 
 When it finishes, start a session:
 
@@ -116,9 +116,9 @@ This chains a scout pass (find relevant code) into a planner pass (implementatio
 
 | Mode | Command | Behavior |
 |------|---------|----------|
-| Pi package only | `pi install npm:pi-orchestrator-config` | Extensions, agents, prompts, skills, rules — nothing else |
-| Interactive | `uv run scripts/install.py` | Step through packages and confirm |
+| Interactive (recommended) | `uv run https://raw.githubusercontent.com/myk-org/pi-config/main/scripts/install.py` | Auto-install missing `uv`/`pi`, register and verify `npm:pi-orchestrator-config`, configure git excludes, and step through optional tools (`uv run scripts/install.py` from a checkout) |
 | Non-interactive | `uv run scripts/install.py --all` | Auto-install missing `uv`/`pi`, select available tools (including `podman` on Linux via `dnf`/`apt-get`), and warn and continue on missing soft prerequisites without `questionary` |
+| Pi package only (manual) | `pi install npm:pi-orchestrator-config` | Extensions, agents, prompts, skills, rules — nothing else |
 
 The installer can also add `.pi/` and `.worktrees/` to your global git excludes file so local agent data is not committed.
 

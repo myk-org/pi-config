@@ -208,6 +208,41 @@ Forked from [disler/pi-vs-claude-code](https://github.com/disler/pi-vs-claude-co
 
 ## Installation
 
+### Interactive Installer (Recommended)
+
+Run the interactive installer directly with `uv` (downloads the script only; packages still come from npm/PyPI). On Linux and
+macOS, it auto-installs missing `uv` (`https://astral.sh/uv/install.sh`) and `pi` (`https://pi.dev/install.sh`, which pins
+dependencies, enables `pi update`, and can install Node.js 22.19+ when needed) over HTTPS to a `0o700` temp file:
+
+```bash
+uv run https://raw.githubusercontent.com/myk-org/pi-config/main/scripts/install.py
+```
+
+From a local checkout:
+
+```bash
+uv run scripts/install.py         # interactive
+uv run scripts/install.py --all   # non-interactive (CI)
+```
+
+In one step, the installer registers `npm:pi-orchestrator-config` and verifies `settings.json["packages"]`, configures global
+git excludes, and offers the optional tools below:
+
+- **Pi Packages.** `pi-config`, `pi-vertex-claude`, `pi-web-access`.
+- **Python Tools.** `prek`.
+- **npm Packages.** `agent-browser`, `trail-code` (`@trailhq/trail-code`).
+- **Browser Automation.** `agent-browser` Chromium (`agent-browser install --with-deps`).
+- **Environment Setup.** Gitignore configuration.
+- **Workflow CLI Tools.** Optional `qodo` (SHA-256 verified official installer into `~/.qodo/bin`), `rtk` (SHA-256 verified release tarball
+  into `~/.local/bin`, `RTK_TELEMETRY_DISABLED=1`), `gh` (skipped when already installed; manual hint when no package manager is
+  available), `rex` (Rex server and CLI for remote peers), and `podman` (rootless container engine for isolated peer sandboxes,
+  selectable interactively and included in `--all` on Linux via `dnf`/`apt-get` when running as root or with passwordless `sudo`).
+
+In `--all` mode, the installer skips interactive prompts and `questionary`. If soft prerequisites (`git`, `node`, `uv`)
+are missing, it prints a warning and continues with limited features.
+
+### Manual / Pi-package-only install
+
 Install `pi` with the official standalone installer. It pins dependencies, enables `pi update`, and can install Node.js 22.19+ when needed:
 
 ```bash
@@ -222,42 +257,7 @@ pi install npm:@myk-org/pi-vertex-claude   # optional Vertex Claude models
 pi install npm:pi-web-access               # optional web search/fetch
 ```
 
-Or run the interactive installer (downloads the script only; packages still come from npm/PyPI). On Linux and macOS,
-it auto-installs missing `uv` (`https://astral.sh/uv/install.sh`) and `pi` (`https://pi.dev/install.sh`) over HTTPS to
-a `0o700` temp file:
-
-```bash
-uv run https://raw.githubusercontent.com/myk-org/pi-config/main/scripts/install.py
-```
-
-If you already have the **dev** clone:
-
-```bash
-uv run scripts/install.py
-```
-
-The installer covers:
-
-- **Pi Packages.** `pi-config`, `pi-vertex-claude`, `pi-web-access`.
-- **Python Tools.** `prek`.
-- **npm Packages.** `agent-browser`, `trail-code` (`@trailhq/trail-code`).
-- **Browser Automation.** `agent-browser` Chromium (`agent-browser install --with-deps`).
-- **Environment Setup.** Gitignore configuration.
-- **Workflow CLI Tools.** Optional `qodo` (SHA-256 verified official installer into `~/.qodo/bin`), `rtk` (SHA-256 verified release tarball
-  into `~/.local/bin`, `RTK_TELEMETRY_DISABLED=1`), `gh` (skipped when already installed; manual hint when no package manager is
-  available), `rex` (Rex server and CLI for remote peers), and `podman` (rootless container engine for isolated peer sandboxes,
-  selectable interactively and included in `--all` on Linux via `dnf`/`apt-get` when running as root or with passwordless `sudo`).
-
 If you want LSP diagnostics, install a dedicated community Pi package (such as `pi-lens`) from [pi.dev/packages](https://pi.dev/packages) via `pi install`.
-
-For non-interactive (CI) usage:
-
-```bash
-uv run scripts/install.py --all
-```
-
-In `--all` mode, the installer skips interactive prompts and `questionary`. If soft prerequisites (`git`, `node`, `uv`)
-are missing, it prints a warning and continues with limited features.
 
 Need container isolation for parallel worker peers? Enable opt-in rootless Podman sandboxes for supervised COMS peers
 (`coms_peer_sandbox: "podman"`, built from `Containerfile.peer`) — see

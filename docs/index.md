@@ -1,3 +1,3 @@
 ---
-install_command: pi install npm:pi-orchestrator-config
+install_command: uv run https://raw.githubusercontent.com/myk-org/pi-config/main/scripts/install.py
 ---
