@@ -52,6 +52,7 @@ try:
         PI_CONFIG_NPM,
         PI_INSTALLER_URL,
         PI_VERTEX_NPM,
+        PI_WEB_ACCESS_NPM,
         QODO_BIN_DIR_REL,
         QODO_INSTALLER_SHA256,
         QODO_INSTALLER_URL,
@@ -63,7 +64,10 @@ try:
         RTK_LIBEXEC_DIR_REL,
         UV_INSTALLER_URL,
         create_logger,
+        extract_package_sources,
         is_pi_pkg_installed,
+        is_quoted_package_source,
+        parse_settings_json,
         pi_config_pi_cmd,
         should_migrate_pi_config_to_npm,
         should_migrate_vertex_to_npm,
@@ -74,6 +78,7 @@ except ModuleNotFoundError:
     _PI_VERTEX_GIT = "git:github.com/myk-org/pi-config/packages/pi-vertex-claude"
     PI_VERTEX_NPM = "npm:@myk-org/pi-vertex-claude"
     PI_CONFIG_NPM = "npm:pi-orchestrator-config"
+    PI_WEB_ACCESS_NPM = "npm:pi-web-access"
     UV_INSTALLER_URL = "https://astral.sh/uv/install.sh"
     PI_INSTALLER_URL = "https://pi.dev/install.sh"
     QODO_INSTALLER_URL = (
@@ -90,11 +95,89 @@ except ModuleNotFoundError:
     REX_DOCS_URL = "https://www.superlogical.com/rex/docs/installation"
     REX_BIN_DIR_REL = ".local/bin"
 
+    _JSONC_COMMENT_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*[\s\S]*?\*/')
+    _JSONC_TRAILING_COMMA_RE = re.compile(r'"(?:\\.|[^"\\])*"|,(?=\s*[}\]])')
+
     def create_logger(name: str = "install") -> logging.Logger:
         return logging.getLogger(name)
 
+    def _keep_string_literal(match: re.Match[str]) -> str:
+        token = match.group(0)
+        return token if token.startswith('"') else ""
+
+    def parse_settings_json(settings_text: str) -> dict[str, Any] | None:
+        cleaned = settings_text.lstrip("\ufeff")
+        if not cleaned.strip():
+            return None
+        cleaned = _JSONC_COMMENT_RE.sub(_keep_string_literal, cleaned)
+        cleaned = _JSONC_TRAILING_COMMA_RE.sub(_keep_string_literal, cleaned)
+        try:
+            data = json.loads(cleaned)
+        except (json.JSONDecodeError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def extract_package_sources(settings_text: str) -> list[str]:
+        data = parse_settings_json(settings_text)
+        if data is None:
+            return []
+        packages = data.get("packages")
+        if not isinstance(packages, list):
+            return []
+        sources: list[str] = []
+        for item in packages:
+            if isinstance(item, str) and item:
+                sources.append(item)
+            elif isinstance(item, dict):
+                source = item.get("source")
+                if isinstance(source, str) and source:
+                    sources.append(source)
+        return sources
+
+    def _strip_source_ref(spec: str) -> str:
+        if spec.startswith("npm:"):
+            body = spec[4:]
+            if body.startswith("@"):
+                slash = body.find("/")
+                if slash != -1:
+                    at = body.find("@", slash + 1)
+                    if at != -1:
+                        return f"npm:{body[:at]}"
+                return spec
+            at = body.find("@")
+            return f"npm:{body[:at]}" if at != -1 else spec
+        if spec.startswith("git:") or "://" in spec:
+            slash = spec.rfind("/")
+            if slash != -1:
+                at = spec.find("@", slash + 1)
+                if at != -1:
+                    spec = spec[:at]
+            if spec.endswith(".git"):
+                spec = spec[:-4]
+            return spec
+        return spec
+
+    def _package_source_matches(source: str, name: str) -> bool:
+        if not source or not name:
+            return False
+        base = _strip_source_ref(source)
+        if source == name or base == name:
+            return True
+        if ":" not in name:
+            if base.startswith("npm:"):
+                return base == f"npm:{name}"
+            return base.endswith(f"/{name}")
+        return False
+
     def is_pi_pkg_installed(settings_text: str, name: str) -> bool:
-        return bool(name) and name in settings_text
+        found = bool(name) and any(_package_source_matches(src, name) for src in extract_package_sources(settings_text))
+        log.debug("pi package marker=%s found=%s", name, found)
+        return found
+
+    def is_quoted_package_source(settings_text: str, source: str) -> bool:
+        found = bool(source) and any(src == source for src in extract_package_sources(settings_text))
+        log.debug("quoted package source=%s found=%s", source, found)
+        return found
 
     def should_migrate_vertex_to_npm(settings_text: str) -> bool:
         return is_pi_pkg_installed(settings_text, _PI_VERTEX_GIT)
@@ -108,7 +191,7 @@ except ModuleNotFoundError:
         return f"pi {'update' if installed else 'install'} {PI_VERTEX_NPM}"
 
     def should_migrate_pi_config_to_npm(settings_text: str) -> bool:
-        return f'"{_PI_CONFIG_GIT}"' in settings_text
+        return is_quoted_package_source(settings_text, _PI_CONFIG_GIT)
 
     def pi_config_pi_cmd(installed: bool, settings_text: str = "") -> str:
         if should_migrate_pi_config_to_npm(settings_text):
@@ -231,6 +314,7 @@ class Tool:
     install_cmd: str = ""
     install_fn: Any = None  # optional callable, used instead of install_cmd
     installed_label: str = "installed"
+    verify_pi_package: str = ""
 
 
 @dataclass
@@ -1671,6 +1755,61 @@ def check_prereqs(auto_all: bool | None = None) -> dict[str, bool]:
     return prereqs
 
 
+def _pi_settings_path() -> Path:
+    """Return the active pi ``settings.json`` path, respecting ``PI_CODING_AGENT_DIR``."""
+    agent_dir = os.environ.get("PI_CODING_AGENT_DIR", "").strip()
+    if agent_dir:
+        return Path(agent_dir).expanduser() / "settings.json"
+    return HOME / ".pi/agent/settings.json"
+
+
+def _verify_pi_package_registered(source: str, command: str = "") -> None:
+    """Verify ``source`` is registered in pi ``settings.json["packages"]`` without modifying the file."""
+    settings_path = _pi_settings_path()
+    cmd_desc = command.strip() or f"pi install {source}"
+
+    if not settings_path.exists():
+        log.error("%s exited 0 but %s does not exist; package %s is not registered", cmd_desc, settings_path, source)
+        raise _CommandFailedError(
+            f"{source} is not registered: {settings_path} does not exist",
+            f"Verify PI_CODING_AGENT_DIR / {settings_path} and run: pi install {source}",
+        )
+
+    try:
+        raw_text = settings_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        log.error("%s exited 0 but failed to read %s while verifying %s: %s", cmd_desc, settings_path, source, exc)
+        raise _CommandFailedError(
+            f"Failed to read {settings_path} while verifying {source}: {exc}",
+            f"Fix {settings_path} ({exc}) and run: pi install {source}",
+        ) from exc
+
+    if is_pi_pkg_installed(raw_text, source):
+        log.debug("verified pi package in settings.json source=%s path=%s", source, settings_path)
+        return
+
+    parsed = parse_settings_json(raw_text)
+    if parsed is None:
+        log.error("%s exited 0 but %s is not valid JSON while verifying %s", cmd_desc, settings_path, source)
+        raise _CommandFailedError(
+            f"{source} is not registered in {settings_path}: settings.json is not valid JSON",
+            f"Fix {settings_path} and run: pi install {source}",
+        )
+
+    if "packages" in parsed and not isinstance(parsed.get("packages"), list):
+        log.error("%s exited 0 but 'packages' in %s is not a list while verifying %s", cmd_desc, settings_path, source)
+        raise _CommandFailedError(
+            f"{source} is not registered in {settings_path}: 'packages' is not a list",
+            f"Fix {settings_path} and run: pi install {source}",
+        )
+
+    log.error('%s exited 0 but %s is missing from %s["packages"]', cmd_desc, source, settings_path)
+    raise _CommandFailedError(
+        f"{source} is missing from {settings_path}['packages'] after '{cmd_desc}' exited 0",
+        f"Verify PI_CODING_AGENT_DIR and run: pi install {source}",
+    )
+
+
 # ── Step Definitions ───────────────────────────────────────────────────────
 
 
@@ -1681,7 +1820,7 @@ def build_steps(prereqs: dict[str, bool]) -> list[Step]:
     pi_dis = "" if has["pi"] else "requires pi"
 
     try:
-        settings_text = (HOME / ".pi/agent/settings.json").read_text()
+        settings_text = _pi_settings_path().read_text(encoding="utf-8")
     except (FileNotFoundError, OSError, UnicodeDecodeError, ValueError):
         settings_text = ""
 
@@ -1708,6 +1847,7 @@ def build_steps(prereqs: dict[str, bool]) -> list[Step]:
                 installed=pi_cfg,
                 disabled=pi_dis,
                 install_cmd=pi_config_pi_cmd(pi_cfg, settings_text),
+                verify_pi_package=PI_CONFIG_NPM,
             ),
             Tool(
                 "pi-vertex-claude",
@@ -1715,13 +1855,15 @@ def build_steps(prereqs: dict[str, bool]) -> list[Step]:
                 installed=pi_vtx,
                 disabled=pi_dis,
                 install_cmd=vertex_pi_cmd(pi_vtx, settings_text),
+                verify_pi_package=PI_VERTEX_NPM,
             ),
             Tool(
                 "pi-web-access",
                 "Web search · fetch · librarian skills",
                 installed=pi_web,
                 disabled=pi_dis,
-                install_cmd="pi install npm:pi-web-access",
+                install_cmd=f"pi install {PI_WEB_ACCESS_NPM}",
+                verify_pi_package=PI_WEB_ACCESS_NPM,
             ),
         ],
     )
@@ -2045,6 +2187,8 @@ def install_all(selections: list[Tool]) -> tuple[int, int, list[Tool]]:
                 timeout=300,
             )
             if result.returncode == 0:
+                if tool.verify_pi_package:
+                    _verify_pi_package_registered(tool.verify_pi_package, tool.install_cmd)
                 print(f"\r\033[2K  {GREEN}✓{RESET} {tool.name}")
                 installed += 1
             else:
