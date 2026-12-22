@@ -68,16 +68,17 @@ describe("subagent extension integration", () => {
     const cwd = makeTempDir("sidecar-ext-default-");
     const faux = fauxProvider({ provider: "test-ext-default", models: [{ id: "local" }] });
     const runtime = await ModelRuntime.create({ modelsPath: null, authPath: join(cwd, "auth.json"), refreshOnCreate: false });
-    runtime.registerNativeProvider(faux.provider);
-    const piRuntime = new PiProviderRuntime({ modelRuntime: runtime });
-    let created: CreatedRuntimeSession | undefined;
-    const origCreateSession = piRuntime.createSession.bind(piRuntime);
-    piRuntime.createSession = async (input) => {
-      created = await origCreateSession(input);
-      return created;
-    };
-    const store = new SessionStore({ runtime: piRuntime });
+    let store: SessionStore | undefined;
     try {
+      runtime.registerNativeProvider(faux.provider);
+      const piRuntime = new PiProviderRuntime({ modelRuntime: runtime });
+      let created: CreatedRuntimeSession | undefined;
+      const origCreateSession = piRuntime.createSession.bind(piRuntime);
+      piRuntime.createSession = async (input) => {
+        created = await origCreateSession(input);
+        return created;
+      };
+      store = new SessionStore({ runtime: piRuntime });
       await store.create({
         provider: "test-ext-default",
         model: "local",
@@ -90,8 +91,15 @@ describe("subagent extension integration", () => {
       assert.equal(defaultExts.length, 0, "default session must not load Vertex or Subagent extensions");
       assert.ok(!defaultSession.getActiveToolNames().includes("subagent"));
     } finally {
-      await store.disposeAll();
-      rmSync(cwd, { recursive: true, force: true });
+      try {
+        await store?.disposeAll();
+      } finally {
+        try {
+          await runtime.dispose();
+        } finally {
+          rmSync(cwd, { recursive: true, force: true });
+        }
+      }
     }
   });
 
@@ -99,17 +107,18 @@ describe("subagent extension integration", () => {
     const cwd = makeTempDir("sidecar-ext-cache-");
     const faux = fauxProvider({ provider: "test-ext-cache", models: [{ id: "local" }] });
     const runtime = await ModelRuntime.create({ modelsPath: null, authPath: join(cwd, "auth.json"), refreshOnCreate: false });
-    runtime.registerNativeProvider(faux.provider);
-    const piRuntime = new PiProviderRuntime({ modelRuntime: runtime });
-    const createdSessions: CreatedRuntimeSession[] = [];
-    const origCreateSession = piRuntime.createSession.bind(piRuntime);
-    piRuntime.createSession = async (input) => {
-      const result = await origCreateSession(input);
-      createdSessions.push(result);
-      return result;
-    };
-    const store = new SessionStore({ runtime: piRuntime });
+    let store: SessionStore | undefined;
     try {
+      runtime.registerNativeProvider(faux.provider);
+      const piRuntime = new PiProviderRuntime({ modelRuntime: runtime });
+      const createdSessions: CreatedRuntimeSession[] = [];
+      const origCreateSession = piRuntime.createSession.bind(piRuntime);
+      piRuntime.createSession = async (input) => {
+        const result = await origCreateSession(input);
+        createdSessions.push(result);
+        return result;
+      };
+      store = new SessionStore({ runtime: piRuntime });
       const logMessages: string[] = [];
       const origLog = logger.log;
       logger.log = (...args: unknown[]) => {
@@ -144,8 +153,15 @@ describe("subagent extension integration", () => {
         logger.log = origLog;
       }
     } finally {
-      await store.disposeAll();
-      rmSync(cwd, { recursive: true, force: true });
+      try {
+        await store?.disposeAll();
+      } finally {
+        try {
+          await runtime.dispose();
+        } finally {
+          rmSync(cwd, { recursive: true, force: true });
+        }
+      }
     }
   });
 });

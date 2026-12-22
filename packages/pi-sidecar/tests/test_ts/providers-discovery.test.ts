@@ -110,7 +110,17 @@ describe("SessionStore provider discovery", () => {
     runtime.registerNativeProvider(ambient.provider);
     store = new SessionStore({ runtime: new PiProviderRuntime({ modelRuntime: runtime }) });
   });
-  after(async () => { await store?.disposeAll(); rmSync(dir, { recursive: true, force: true }); });
+  after(async () => {
+    try {
+      await store?.disposeAll();
+    } finally {
+      try {
+        await runtime?.dispose();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
 
   it("lists extension-registered IDs even with no models", async () => {
     const providers = await store.getProviders();

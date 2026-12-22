@@ -3,14 +3,18 @@ import assert from "node:assert/strict";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 
 import { join } from "node:path";
-import type { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { SHELL_COMMAND_ENV_VAR, type ModelRegistry, type ModelRuntime } from "@earendil-works/pi-coding-agent";
 import installOpenAiCompatibleDiscovery from "../../../extensions/openai-compatible-discovery/index.js";
 import {
+  DISCOVERED_MODEL_LABEL,
+  DISCOVERED_MODEL_RANK,
   findEligibleOpenAiCompatibleProviderConfigs,
   findEligibleOpenAiCompatibleProviderConfigsResult,
   formatOpenAiCompatibleDiscoverySummary,
   materializeOpenAiCompatibleModels,
   redactOpenAiCompatibleDiagnostic,
+  resolveStaticOpenAiCompatibleHeaders,
+  STATIC_MODEL_RANK,
 } from "../../../extensions/shared/openai-compatible-discovery.js";
 import { isPricingKnown, isPricingUnknown } from "../../../extensions/shared/pricing-provenance.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -27,17 +31,22 @@ describe("OpenAI-compatible provider discovery", { concurrency: false }, () => {
   const originalFetch = globalThis.fetch;
   const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
   let agentDir: string;
+  const runtimes: ModelRuntime[] = [];
 
   beforeEach(() => {
     agentDir = makeTempDir("openai-compatible-discovery-agent-");
     process.env.PI_CODING_AGENT_DIR = agentDir;
   });
 
-  afterEach(() => {
-    globalThis.fetch = originalFetch;
-    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
-    rmSync(agentDir, { recursive: true, force: true });
+  afterEach(async () => {
+    try {
+      await Promise.all(runtimes.splice(0).map((runtime) => runtime.dispose()));
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+      rmSync(agentDir, { recursive: true, force: true });
+    }
   });
 
   async function setup(options: {
@@ -48,6 +57,8 @@ describe("OpenAI-compatible provider discovery", { concurrency: false }, () => {
     headers?: Record<string, string>;
     discoverModelCapabilities?: boolean;
     staticModels?: Array<Record<string, unknown>>;
+    classifierModelOverrides?: Record<string, Record<string, unknown>>;
+    imageModelOverrides?: Record<string, Record<string, unknown>>;
     beforeStart?: (runtime: ModelRuntime) => void;
     onRegister?: (handlers: Map<string, (...args: any[]) => any>, registry: ModelRegistry) => void;
     detachedRefreshSignal?: boolean;
@@ -63,6 +74,8 @@ describe("OpenAI-compatible provider discovery", { concurrency: false }, () => {
         discoverModelCapabilities: options.discoverModelCapabilities,
         headers: options.headers,
         models: options.staticModels ?? [{ id: "static" }],
+        ...(options.classifierModelOverrides ? { classifierModelOverrides: options.classifierModelOverrides } : {}),
+        ...(options.imageModelOverrides ? { imageModelOverrides: options.imageModelOverrides } : {}),
       },
     } }));
     const { ModelRegistry, ModelRuntime } = await import("./pi-model-runtime.mts");
@@ -72,6 +85,7 @@ describe("OpenAI-compatible provider discovery", { concurrency: false }, () => {
       modelsStorePath: join(agentDir, "model-cache"),
       refreshOnCreate: false,
     });
+    runtimes.push(runtime);
     options.beforeStart?.(runtime);
     const registry = new ModelRegistry(runtime);
     const handlers = new Map<string, (...args: any[]) => any>();
@@ -562,6 +576,152 @@ describe("OpenAI-compatible provider discovery", { concurrency: false }, () => {
       assert.deepEqual(appended, [], `reason=${reason} should still refresh models without duplicating summary`);
     }
   });
+
+  it("preserves non-chat model entries across discovery refresh lifecycles", async () => {
+    let response = new Response(JSON.stringify({ data: [{ id: "discovered-v1" }] }));
+    globalThis.fetch = async () => response.clone();
+    const { runtime, registry } = await setup({
+      staticModels: [
+        { id: "static" },
+        { id: "gatekeeper", type: "classifier", api: "openai-decisions", contextWindow: 8192 },
+        { id: "painter", type: "image", api: "openai-images" },
+      ],
+    });
+
+    const assertNonChatPreserved = (phase: string) => {
+      const classifiers = registry.getModelsOfType("classifier", "gateway");
+      const images = registry.getModelsOfType("image", "gateway");
+      assert.deepEqual(
+        classifiers.map((model) => ({ id: model.id, api: model.api, contextWindow: model.contextWindow })),
+        [{ id: "gatekeeper", api: "openai-decisions", contextWindow: 8192 }],
+        `classifier entry missing after ${phase}`,
+      );
+      assert.deepEqual(
+        images.map((model) => ({ id: model.id, api: model.api })),
+        [{ id: "painter", api: "openai-images" }],
+        `image entry missing after ${phase}`,
+      );
+    };
+
+    assert.deepEqual(modelIds(registry), ["static", "discovered-v1"]);
+    assertNonChatPreserved("startup");
+
+    response = new Response(JSON.stringify({ data: [{ id: "discovered-v2" }] }));
+    await runtime.refresh({ providers: ["gateway"], allowNetwork: true, force: true });
+    assert.deepEqual(modelIds(registry), ["static", "discovered-v2"]);
+    assertNonChatPreserved("network refresh");
+
+    await runtime.refresh({ providers: ["gateway"], allowNetwork: false, force: true });
+    assert.deepEqual(modelIds(registry), ["static", "discovered-v2"]);
+    assertNonChatPreserved("offline refresh");
+
+    response = new Response("unavailable", { status: 503 });
+    await runtime.refresh({ providers: ["gateway"], allowNetwork: true, force: true });
+    assert.deepEqual(modelIds(registry), ["static", "discovered-v2"]);
+    assertNonChatPreserved("failed network refresh");
+  });
+
+  it("keeps non-chat model overrides applied after discovery refresh", async () => {
+    globalThis.fetch = async () => new Response(JSON.stringify({ data: [{ id: "discovered" }] }));
+    const { runtime, registry } = await setup({
+      staticModels: [
+        { id: "static" },
+        { id: "gatekeeper", type: "classifier", name: "Raw Classifier", api: "openai-decisions", contextWindow: 8192 },
+        { id: "painter", type: "image", name: "Raw Image", api: "openai-images", output: ["image"] },
+      ],
+      classifierModelOverrides: {
+        gatekeeper: { name: "Tuned Classifier", contextWindow: 16_384 },
+      },
+      imageModelOverrides: {
+        painter: { name: "Tuned Image", output: ["text", "image"] },
+      },
+    });
+
+    await runtime.refresh({ providers: ["gateway"], allowNetwork: true, force: true });
+
+    const [classifier] = registry.getModelsOfType("classifier", "gateway");
+    const [image] = registry.getModelsOfType("image", "gateway");
+    assert.equal(classifier?.name, "Tuned Classifier");
+    assert.equal(classifier?.contextWindow, 16_384);
+    assert.equal(image?.name, "Tuned Image");
+    assert.deepEqual(image?.output, ["text", "image"]);
+  });
+
+  it("prevents colliding /v1/models IDs from registering non-chat models as chat", async () => {
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      data: [{ id: "gatekeeper" }, { id: "painter" }, { id: "fresh-chat" }],
+    }));
+    const { registry } = await setup({
+      staticModels: [
+        { id: "static" },
+        { id: "gatekeeper", type: "classifier", api: "openai-decisions", contextWindow: 8192 },
+        { id: "painter", type: "image", api: "openai-images" },
+      ],
+    });
+
+    assert.deepEqual(modelIds(registry), ["static", "fresh-chat"]);
+    assert.deepEqual(registry.getModelsOfType("classifier", "gateway").map((model) => model.id), ["gatekeeper"]);
+    assert.deepEqual(registry.getModelsOfType("image", "gateway").map((model) => model.id), ["painter"]);
+  });
+
+  it("ranks static chat models ahead of discovered models", async () => {
+    globalThis.fetch = async () => new Response(JSON.stringify({ data: [{ id: "discovered-chat" }] }));
+    const { registry } = await setup({ staticModels: [{ id: "static-chat" }] });
+
+    const staticModel = registry.find("gateway", "static-chat")!;
+    const discoveredModel = registry.find("gateway", "discovered-chat")!;
+    assert.equal(STATIC_MODEL_RANK, 0);
+    assert.equal(staticModel.rank, STATIC_MODEL_RANK);
+    assert.equal(discoveredModel.rank, DISCOVERED_MODEL_RANK);
+    assert.equal(discoveredModel.label, DISCOVERED_MODEL_LABEL);
+    assert.ok(staticModel.rank! < discoveredModel.rank!);
+  });
+
+  it("preserves explicit static model rank metadata through discovery", async () => {
+    globalThis.fetch = async () => new Response(JSON.stringify({ data: [{ id: "discovered-chat" }] }));
+    const { registry } = await setup({
+      beforeStart: (runtime) => {
+        runtime.registerProvider("gateway", {
+          models: [
+            {
+              id: "pinned-static",
+              name: "Pinned Static",
+              api: "openai-completions",
+              reasoning: false,
+              input: ["text"],
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+              contextWindow: 128_000,
+              maxTokens: 16_384,
+              rank: -1,
+              label: "pinned",
+            },
+            {
+              id: "default-static",
+              name: "Default Static",
+              api: "openai-completions",
+              reasoning: false,
+              input: ["text"],
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+              contextWindow: 128_000,
+              maxTokens: 16_384,
+            },
+          ],
+        });
+      },
+    });
+
+    const pinned = registry.find("gateway", "pinned-static")!;
+    const defaultStatic = registry.find("gateway", "default-static")!;
+    const discovered = registry.find("gateway", "discovered-chat")!;
+    assert.equal(pinned.rank, -1);
+    assert.equal(pinned.label, "pinned");
+    assert.equal(defaultStatic.rank, STATIC_MODEL_RANK);
+    assert.equal(defaultStatic.label, undefined);
+    assert.equal(discovered.rank, DISCOVERED_MODEL_RANK);
+    assert.equal(discovered.label, DISCOVERED_MODEL_LABEL);
+    assert.ok(pinned.rank! < discovered.rank!);
+    assert.ok(defaultStatic.rank! < discovered.rank!);
+  });
 });
 
 describe("OpenAI-compatible discovery helpers", () => {
@@ -685,5 +845,95 @@ describe("OpenAI-compatible discovery helpers", () => {
     assert.deepEqual(materializeOpenAiCompatibleModels(
       [{ id: "x" }, { id: "x" }, { id: " x " }, { id: "" }], "https://gateway.example/v1", "generic",
     ).map((model) => model.id), ["x", " x ", ""]);
+  });
+
+  it("assigns discovered rank metadata during model materialization", () => {
+    const [model] = materializeOpenAiCompatibleModels(
+      [{ id: "discovered-a" }],
+      "https://gateway.example/v1",
+      "arbitrary",
+    );
+    assert.equal(DISCOVERED_MODEL_RANK, 1);
+    assert.equal(DISCOVERED_MODEL_LABEL, "discovered");
+    assert.equal(model.rank, DISCOVERED_MODEL_RANK);
+    assert.equal(model.label, DISCOVERED_MODEL_LABEL);
+  });
+
+  it("resolves Windows command headers via env transport", async () => {
+    let captured: { shell: string; args: readonly string[]; options: Record<string, unknown> } | undefined;
+    const headers = await resolveStaticOpenAiCompatibleHeaders(
+      { "X-Token": "!print-token --flag" },
+      {
+        platform: "win32",
+        getShellConfig: () => ({
+          shell: "C:\\Program Files\\Git\\bin\\bash.exe",
+          args: ["-c", "runner"],
+          commandTransport: "env",
+        }),
+        spawnSync: (shell, args, options) => {
+          captured = { shell, args, options };
+          return { status: 0, stdout: "  env-value\r\n" };
+        },
+      },
+    );
+
+    assert.deepEqual(headers, { "X-Token": "env-value" });
+    assert.equal(captured?.shell, "C:\\Program Files\\Git\\bin\\bash.exe");
+    assert.deepEqual(captured?.args, ["-c", "runner"]);
+    assert.equal((captured?.options.env as Record<string, string>)[SHELL_COMMAND_ENV_VAR], "print-token --flag");
+    assert.equal(captured?.options.input, undefined);
+    assert.deepEqual(captured?.options.stdio, ["ignore", "pipe", "ignore"]);
+  });
+
+  it("resolves Windows command headers via stdin transport", async () => {
+    let captured: { shell: string; args: readonly string[]; options: Record<string, unknown> } | undefined;
+    const headers = await resolveStaticOpenAiCompatibleHeaders(
+      { "X-Token": "!print-token --stdin" },
+      {
+        platform: "win32",
+        getShellConfig: () => ({
+          shell: "C:\\Windows\\System32\\bash.exe",
+          args: ["-s"],
+          commandTransport: "stdin",
+        }),
+        spawnSync: (shell, args, options) => {
+          captured = { shell, args, options };
+          return { status: 0, stdout: " stdin-value \n" };
+        },
+      },
+    );
+
+    assert.deepEqual(headers, { "X-Token": "stdin-value" });
+    assert.deepEqual(captured?.args, ["-s"]);
+    assert.equal(captured?.options.input, "print-token --stdin");
+    assert.equal(captured?.options.env, undefined);
+    assert.deepEqual(captured?.options.stdio, ["pipe", "pipe", "ignore"]);
+  });
+
+  it("resolves Windows command headers via argv transport by default", async () => {
+    for (const commandTransport of ["argv", undefined] as const) {
+      let captured: { shell: string; args: readonly string[]; options: Record<string, unknown> } | undefined;
+      const headers = await resolveStaticOpenAiCompatibleHeaders(
+        { "X-Token": "!print-token --argv" },
+        {
+          platform: "win32",
+          getShellConfig: () => ({
+            shell: "C:\\Program Files\\Git\\bin\\bash.exe",
+            args: ["-c"],
+            ...(commandTransport ? { commandTransport } : {}),
+          }),
+          spawnSync: (shell, args, options) => {
+            captured = { shell, args, options };
+            return { status: 0, stdout: " argv-value\n" };
+          },
+        },
+      );
+
+      assert.deepEqual(headers, { "X-Token": "argv-value" }, `transport=${String(commandTransport)}`);
+      assert.deepEqual(captured?.args, ["-c", "print-token --argv"], `transport=${String(commandTransport)}`);
+      assert.equal(captured?.options.env, undefined, `transport=${String(commandTransport)}`);
+      assert.equal(captured?.options.input, undefined, `transport=${String(commandTransport)}`);
+      assert.deepEqual(captured?.options.stdio, ["ignore", "pipe", "ignore"], `transport=${String(commandTransport)}`);
+    }
   });
 });

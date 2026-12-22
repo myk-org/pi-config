@@ -208,6 +208,7 @@ describe("SessionStore (in-memory runtime adapter)", () => {
 
   it("disposeAll() disposes a runtime created while shutdown awaits runtimeInit", async () => {
     let runtimeDisposed = false;
+    let modelRuntimeDisposed = false;
     let releaseInit!: (handle: InternalRuntimeHandle) => void;
     const initGate = new Promise<InternalRuntimeHandle>((resolve) => {
       releaseInit = resolve;
@@ -223,8 +224,14 @@ describe("SessionStore (in-memory runtime adapter)", () => {
     assert.equal(store.disposed, true);
 
     const dir = makeTempDir("sidecar-init-dispose-");
+    let modelRuntime: ModelRuntime | undefined;
     try {
-      const modelRuntime = await ModelRuntime.create({ modelsPath: null, authPath: join(dir, "auth.json"), refreshOnCreate: false });
+      modelRuntime = await ModelRuntime.create({ modelsPath: null, authPath: join(dir, "auth.json"), refreshOnCreate: false });
+      const origDispose = modelRuntime.dispose.bind(modelRuntime);
+      modelRuntime.dispose = async () => {
+        modelRuntimeDisposed = true;
+        await origDispose();
+      };
       releaseInit({
         services: { modelRuntime },
         diagnostics: [],
@@ -237,8 +244,85 @@ describe("SessionStore (in-memory runtime adapter)", () => {
       await disposePromise;
       await assert.rejects(pendingProviders, (err: any) => err?.statusCode === 503);
       assert.equal(runtimeDisposed, true, "runtime created during awaited init must be disposed");
+      assert.equal(modelRuntimeDisposed, true, "owned ModelRuntime created during awaited init must be disposed");
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      try {
+        await modelRuntime?.dispose();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("PiProviderRuntime.dispose() disposes its owned ModelRuntime even when internalRuntime.dispose() throws and leaves caller-provided ModelRuntime untouched", async () => {
+    const dir = makeTempDir("sidecar-owned-model-dispose-");
+    const origError = logger.error;
+    const errorLogs: string[] = [];
+    let ownedModelRuntime: ModelRuntime | undefined;
+    let callerModelRuntime: ModelRuntime | undefined;
+    let ownedModelDisposeCalls = 0;
+    let callerModelDisposeCalls = 0;
+
+    logger.error = (...args: unknown[]) => {
+      errorLogs.push(args.map(String).join(" "));
+    };
+    try {
+      ownedModelRuntime = await ModelRuntime.create({ modelsPath: null, authPath: join(dir, "owned-auth.json"), refreshOnCreate: false });
+      const origOwnedDispose = ownedModelRuntime.dispose.bind(ownedModelRuntime);
+      ownedModelRuntime.dispose = async () => {
+        ownedModelDisposeCalls += 1;
+        await origOwnedDispose();
+      };
+
+      const ownedPiRuntime = new PiProviderRuntime({
+        createInternalRuntime: async () => ({
+          services: { modelRuntime: ownedModelRuntime! },
+          diagnostics: [],
+          takeUnreportedDiagnostics: () => [],
+          dispose: async () => {
+            throw new Error("synthetic internal runtime dispose failure");
+          },
+        }),
+      });
+      await ownedPiRuntime.getProviders();
+      await ownedPiRuntime.dispose();
+
+      assert.equal(
+        ownedModelDisposeCalls,
+        1,
+        "owned ModelRuntime must still be disposed when internalRuntime.dispose() throws",
+      );
+      assert.ok(
+        errorLogs.some((line) => line.includes("INTERNAL_RUNTIME_DISPOSE_FAILED")),
+        "internalRuntime.dispose() failure must be logged",
+      );
+
+      callerModelRuntime = await ModelRuntime.create({ modelsPath: null, authPath: join(dir, "caller-auth.json"), refreshOnCreate: false });
+      const origCallerDispose = callerModelRuntime.dispose.bind(callerModelRuntime);
+      callerModelRuntime.dispose = async () => {
+        callerModelDisposeCalls += 1;
+        await origCallerDispose();
+      };
+
+      const callerPiRuntime = new PiProviderRuntime({ modelRuntime: callerModelRuntime });
+      await callerPiRuntime.dispose();
+
+      assert.equal(
+        callerModelDisposeCalls,
+        0,
+        "caller-provided preconfigured ModelRuntime must not be disposed by PiProviderRuntime.dispose()",
+      );
+    } finally {
+      logger.error = origError;
+      try {
+        await ownedModelRuntime?.dispose();
+      } finally {
+        try {
+          await callerModelRuntime?.dispose();
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
     }
   });
 

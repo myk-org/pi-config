@@ -1441,12 +1441,7 @@ export class PiProviderRuntime implements ProviderRuntime {
         // dispose() may have run while we were creating — never leave an
         // orphaned registrar runtime alive past shutdown.
         if (this._disposed) {
-          try {
-            await runtime.dispose();
-            logger.warn(`[sidecar] INTERNAL_RUNTIME_ORPHAN_DISPOSED: created during shutdown`);
-          } catch (err) {
-            logger.warn(`[sidecar] INTERNAL_RUNTIME_ORPHAN_DISPOSE_FAILED:`, err);
-          }
+          await this.disposeOwnedRuntime(runtime, true);
           return;
         }
         this.internalRuntime = runtime;
@@ -2124,9 +2119,45 @@ export class PiProviderRuntime implements ProviderRuntime {
   }
 
   /**
-   * Dispose the internal registrar runtime after all user sessions are gone.
-   * Sets `_disposed = true` immediately, awaits any in-flight `runtimeInit`,
-   * then tears down `internalRuntime` and clears all SDK refs. Idempotent.
+   * Dispose an owned `AgentSessionRuntime` and its `ModelRuntime` independently.
+   * `AgentSessionRuntime.dispose()` only settles credential writes — calling
+   * `modelRuntime.dispose()` also aborts its lifetime so in-flight catalog
+   * refreshes and auth resolution stop cleanly.
+   */
+  private async disposeOwnedRuntime(runtime: InternalRuntimeHandle, orphan: boolean): Promise<void> {
+    const ownedModelRuntime = runtime.services.modelRuntime;
+    try {
+      await runtime.dispose();
+      if (orphan) {
+        logger.warn(`[sidecar] INTERNAL_RUNTIME_ORPHAN_DISPOSED: created during shutdown`);
+      } else {
+        logger.info(`[sidecar] INTERNAL_RUNTIME_DISPOSED: ok=true`);
+      }
+    } catch (err) {
+      // Best-effort: still dispose ownedModelRuntime and clear refs so shutdown finishes.
+      if (orphan) {
+        logger.warn(`[sidecar] INTERNAL_RUNTIME_ORPHAN_DISPOSE_FAILED:`, err);
+      } else {
+        logger.error(`[sidecar] INTERNAL_RUNTIME_DISPOSE_FAILED:`, err);
+      }
+    }
+    try {
+      await ownedModelRuntime.dispose();
+      runtimeLog.debug("Owned ModelRuntime disposed", { orphan });
+    } catch (err) {
+      if (orphan) {
+        logger.warn(`[sidecar] MODEL_RUNTIME_ORPHAN_DISPOSE_FAILED:`, err);
+      } else {
+        logger.error(`[sidecar] MODEL_RUNTIME_DISPOSE_FAILED:`, err);
+      }
+    }
+  }
+
+  /**
+   * Dispose the internal registrar runtime (and its owned `ModelRuntime`) after
+   * all user sessions are gone. Sets `_disposed = true` immediately, awaits any
+   * in-flight `runtimeInit`, then tears down `internalRuntime` and clears all
+   * SDK refs. Idempotent.
    */
   async dispose(): Promise<void> {
     this._disposed = true;
@@ -2144,14 +2175,9 @@ export class PiProviderRuntime implements ProviderRuntime {
     }
 
     if (this.internalRuntime) {
-      try {
-        await this.internalRuntime.dispose();
-        logger.info(`[sidecar] INTERNAL_RUNTIME_DISPOSED: ok=true`);
-      } catch (err) {
-        // Best-effort: clear refs even if dispose throws so shutdown can finish.
-        logger.error(`[sidecar] INTERNAL_RUNTIME_DISPOSE_FAILED:`, err);
-      }
+      const runtime = this.internalRuntime;
       this.internalRuntime = undefined;
+      await this.disposeOwnedRuntime(runtime, false);
     }
     this.modelRuntime = undefined;
     this.modelRegistry = undefined;
