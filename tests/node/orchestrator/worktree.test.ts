@@ -47,7 +47,7 @@ import {
   type WorktreePeerInfo,
   type WorktreeView,
 } from "../../../extensions/orchestrator/worktree-helpers.js";
-import { fakeTheme, fakeTui } from "../helpers/fake-tui.js";
+import { fakeKeybindings, fakeTheme, fakeTui } from "../helpers/fake-tui.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -780,11 +780,85 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
     assert.doesNotMatch(plainTable, /\s-\s+clean/);
   });
 
-  it("drives openWorktreeOverlay detail actions: c copy, d blocked on current, d confirmed remove, p prune", async () => {
+  const flushOverlayAsync = async (turns = 8): Promise<void> => {
+    for (let i = 0; i < turns; i++) {
+      await new Promise<void>((r) => setImmediate(r));
+    }
+  };
+
+  const driveWorktreeOverlay = async (
+    options: {
+      cwd?: string;
+      runner: GitAsyncRunner;
+      copyToClipboard?: (text: string) => Promise<{ ok: boolean; method?: string; error?: string }>;
+      readLivePeers?: () => WorktreePeerInfo[];
+    },
+    script: (
+      comp: { handleInput?: (d: string) => void; render: (w: number) => string[] },
+      render: () => string,
+    ) => Promise<void>,
+  ) => {
+    const notifications: Array<{ msg: string; level: string }> = [];
+    let customCalls = 0;
+    let confirmCalls = 0;
+    let selectCalls = 0;
+    let scriptError: unknown;
+    const theme = fakeTheme();
+    const tui = fakeTui({ rows: 24 });
+    const kb = fakeKeybindings();
+    const ctx: any = {
+      hasUI: true,
+      cwd: options.cwd ?? "/repo",
+      ui: {
+        theme,
+        notify: (msg: string, level: string) => notifications.push({ msg, level }),
+        confirm: async () => {
+          confirmCalls++;
+          throw new Error("ctx.ui.confirm must not be called by /worktree in-overlay flows");
+        },
+        select: async () => {
+          selectCalls++;
+          throw new Error("ctx.ui.select must not be called by /worktree in-overlay flows");
+        },
+        custom: async (factory: any) => {
+          customCalls++;
+          return new Promise<any>((resolve) => {
+            let settled = false;
+            const comp = factory(tui, theme, kb, (val: any) => {
+              if (settled) return;
+              settled = true;
+              comp.dispose?.();
+              resolve(val);
+            });
+            void (async () => {
+              try {
+                await script(comp, () => comp.render(100).join("\n"));
+              } catch (err) {
+                scriptError = err;
+              } finally {
+                for (let i = 0; i < 6 && !settled; i++) {
+                  comp.handleInput?.("\x1b");
+                  await flushOverlayAsync(2);
+                }
+              }
+            })();
+          });
+        },
+      },
+    };
+    await openWorktreeOverlay(ctx, {
+      runGitAsync: options.runner,
+      readLivePeers: options.readLivePeers ?? (() => []),
+      fetchOpenPrs: async () => new Map(),
+      ...(options.copyToClipboard ? { copyToClipboard: options.copyToClipboard } : {}),
+    });
+    if (scriptError) throw scriptError;
+    return { notifications, customCalls, confirmCalls, selectCalls };
+  };
+
+  it("drives openWorktreeOverlay detail actions in a single overlay: c copy, p prune, d in-overlay confirm remove", async () => {
     let removed = false;
     const copied: string[] = [];
-    const notifications: Array<{ msg: string; level: string }> = [];
-    const confirms: string[] = [];
 
     const runner: GitAsyncRunner = async (args) => {
       if (args[0] === "worktree" && args[1] === "list") {
@@ -814,66 +888,57 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
       return { stdout: "", code: 0 };
     };
 
-    // Drive list: first open selects clean-wt, second open exits
-    let listOpens = 0;
-    const fakeOpenOverlay: any = async (_ctx: any, opts: any) => {
-      listOpens++;
-      if (listOpens === 1) {
-        const items = opts.listSpec.listItems();
-        assert.equal(items.length, 2);
-        opts.listSpec.onSelect(items[1]); // Enter on clean-wt
-      }
-    };
-
-    // Drive detail: 1st open press 'c' (copy), 2nd open press 'p' (prune), 3rd open press 'd' (remove)
-    const detailKeys = ["c", "p", "d"];
-    const theme = fakeTheme();
-    const tui = fakeTui();
-    const ctx: any = {
-      hasUI: true,
-      cwd: "/repo",
-      ui: {
-        theme,
-        notify: (msg: string, level: string) => notifications.push({ msg, level }),
-        confirm: async (title: string) => {
-          confirms.push(title);
-          return true;
-        },
-        custom: async (factory: any) => {
-          let resolveDone!: () => void;
-          const p = new Promise<void>((r) => { resolveDone = r; });
-          const comp = factory(tui, theme, {}, () => resolveDone());
-          const key = detailKeys.shift() ?? "\x1b";
-          comp.handleInput(key);
-          comp.dispose?.();
-          await p;
-          return null;
+    let confirmFrame = "";
+    let listAfterRemove = "";
+    const res = await driveWorktreeOverlay(
+      {
+        runner,
+        copyToClipboard: async (text) => {
+          copied.push(text);
+          return { ok: true, method: "test" };
         },
       },
-    };
+      async (comp, render) => {
+        // Focus clean-wt (2nd row) and push detail in-place
+        comp.handleInput?.("j");
+        comp.handleInput?.("\r");
+        await flushOverlayAsync();
 
-    await openWorktreeOverlay(ctx, {
-      runGitAsync: runner,
-      readLivePeers: () => [],
-      fetchOpenPrs: async () => new Map(),
-      copyToClipboard: async (text) => {
-        copied.push(text);
-        return { ok: true, method: "test" };
+        // Copy path & prune inside detail view without exiting overlay
+        comp.handleInput?.("c");
+        await flushOverlayAsync();
+        comp.handleInput?.("p");
+        await flushOverlayAsync();
+
+        // Press 'd' -> pushes InOverlayConfirmView (default Cancel); verify Esc cancels, then re-open & confirm 'y'
+        comp.handleInput?.("d");
+        confirmFrame = render();
+        assert.match(confirmFrame, /Remove worktree\?/);
+        assert.match(confirmFrame, /clean-wt/);
+        // Default Enter cancels (destructive: true)
+        comp.handleInput?.("\r");
+        await flushOverlayAsync();
+        assert.equal(removed, false, "default Enter on destructive confirm must cancel");
+
+        comp.handleInput?.("d");
+        comp.handleInput?.("y");
+        await flushOverlayAsync();
+        listAfterRemove = render();
       },
-      openOverlay: fakeOpenOverlay,
-    });
+    );
 
+    assert.equal(res.customCalls, 1, "must stay in a single ctx.ui.custom overlay");
+    assert.equal(res.confirmCalls, 0);
+    assert.equal(res.selectCalls, 0);
     assert.deepEqual(copied, ["/repo/.worktrees/clean-wt"]);
-    assert.deepEqual(confirms, ["Remove worktree?"]);
     assert.equal(removed, true);
-    assert.ok(notifications.some((n) => n.msg.includes("Copied worktree path")));
-    assert.ok(notifications.some((n) => n.msg.includes("Pruned 1 stale worktree")));
-    assert.ok(notifications.some((n) => n.msg.includes("Removed worktree")));
+    assert.doesNotMatch(listAfterRemove, /clean-wt/, "list refreshes live after in-overlay remove");
+    assert.ok(res.notifications.some((n) => n.msg.includes("Copied worktree path")));
+    assert.ok(res.notifications.some((n) => n.msg.includes("Pruned 1 stale worktree")));
+    assert.ok(res.notifications.some((n) => n.msg.includes("Removed worktree")));
   });
 
   it("refuses 'd' in detail view on current/dirty/peer worktrees without prompting confirm", async () => {
-    const notifications: Array<{ msg: string; level: string }> = [];
-    let confirmCalls = 0;
     const runner: GitAsyncRunner = async (args) => {
       if (args[0] === "worktree" && args[1] === "list") return { stdout: SAMPLE_PORCELAIN, code: 0 };
       if (args[0] === "log") return { stdout: "wip", code: 0 };
@@ -881,99 +946,48 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
       return { stdout: "", code: 0 };
     };
 
-    let listOpens = 0;
-    const fakeOpenOverlay: any = async (_ctx: any, opts: any) => {
-      listOpens++;
-      if (listOpens === 1) {
-        const items = opts.listSpec.listItems();
-        opts.listSpec.onSelect(items[1]); // feat-a is [current]
-      }
-    };
-
-    const theme = fakeTheme();
-    const tui = fakeTui();
-    const ctx: any = {
-      hasUI: true,
-      cwd: "/repo/.worktrees/feat-a",
-      ui: {
-        theme,
-        notify: (msg: string, level: string) => notifications.push({ msg, level }),
-        confirm: async () => {
-          confirmCalls++;
-          return true;
-        },
-        custom: async (factory: any) => {
-          let resolveDone!: () => void;
-          const p = new Promise<void>((r) => { resolveDone = r; });
-          const comp = factory(tui, theme, {}, () => resolveDone());
-          comp.handleInput("d");
-          comp.handleInput("\x1b");
-          comp.dispose?.();
-          await p;
-          return null;
-        },
+    const res = await driveWorktreeOverlay(
+      { cwd: "/repo/.worktrees/feat-a", runner },
+      async (comp, render) => {
+        // Initial selection is already feat-a ([current]); press Enter to open detail
+        comp.handleInput?.("\r");
+        await flushOverlayAsync();
+        comp.handleInput?.("d");
+        await flushOverlayAsync();
+        assert.doesNotMatch(render(), /Remove worktree\?/, "must not push confirm view for current worktree");
       },
-    };
+    );
 
-    await openWorktreeOverlay(ctx, {
-      runGitAsync: runner,
-      readLivePeers: () => [],
-      fetchOpenPrs: async () => new Map(),
-      openOverlay: fakeOpenOverlay,
-    });
-
-    assert.equal(confirmCalls, 0);
-    assert.ok(notifications.some((n) => n.level === "warning" && n.msg.includes("current session")));
+    assert.equal(res.customCalls, 1);
+    assert.equal(res.confirmCalls, 0);
+    assert.ok(res.notifications.some((n) => n.level === "warning" && n.msg.includes("current session")));
   });
 
   it("uses best-effort OSC 52 wording when clipboard falls back to terminal sequence", async () => {
-    const notifications: Array<{ msg: string; level: string }> = [];
     const runner: GitAsyncRunner = async (args) => {
       if (args[0] === "worktree" && args[1] === "list") return { stdout: SAMPLE_PORCELAIN, code: 0 };
       if (args[0] === "log") return { stdout: "init", code: 0 };
       if (args[0] === "status") return { stdout: "", code: 0 };
       return { stdout: "", code: 0 };
     };
-    let listOpens = 0;
-    const fakeOpenOverlay: any = async (_ctx: any, opts: any) => {
-      listOpens++;
-      if (listOpens === 1) opts.listSpec.onSelect(opts.listSpec.listItems()[1]);
-    };
-    const detailKeys = ["c", "\x1b"];
-    const theme = fakeTheme();
-    const tui = fakeTui();
-    const ctx: any = {
-      hasUI: true,
-      cwd: "/repo",
-      ui: {
-        theme,
-        notify: (msg: string, level: string) => notifications.push({ msg, level }),
-        custom: async (factory: any) => {
-          let resolveDone!: () => void;
-          const p = new Promise<void>((r) => { resolveDone = r; });
-          const comp = factory(tui, theme, {}, () => resolveDone());
-          comp.handleInput(detailKeys.shift() ?? "\x1b");
-          comp.dispose?.();
-          await p;
-          return null;
-        },
+    const res = await driveWorktreeOverlay(
+      { runner, copyToClipboard: async () => ({ ok: true, method: "osc52" }) },
+      async (comp) => {
+        comp.handleInput?.("j"); // feat-a
+        comp.handleInput?.("\r");
+        await flushOverlayAsync();
+        comp.handleInput?.("c");
+        await flushOverlayAsync();
       },
-    };
-    await openWorktreeOverlay(ctx, {
-      runGitAsync: runner,
-      readLivePeers: () => [],
-      fetchOpenPrs: async () => new Map(),
-      copyToClipboard: async () => ({ ok: true, method: "osc52" }),
-      openOverlay: fakeOpenOverlay,
-    });
+    );
+    assert.equal(res.customCalls, 1);
     assert.ok(
-      notifications.some((n) => n.msg.includes("OSC 52") && n.msg.includes("/repo/.worktrees/feat-a")),
-      `expected OSC 52 wording with path, got: ${JSON.stringify(notifications)}`,
+      res.notifications.some((n) => n.msg.includes("OSC 52") && n.msg.includes("/repo/.worktrees/feat-a")),
+      `expected OSC 52 wording with path, got: ${JSON.stringify(res.notifications)}`,
     );
   });
 
   it("handles Kitty CSI-u keys for list r/p and detail c/d/p/r in openWorktreeOverlay (#1391)", async () => {
-    const notifications: Array<{ msg: string; level: string }> = [];
     const copied: string[] = [];
     let pruneCount = 0;
     const runner: GitAsyncRunner = async (args) => {
@@ -986,52 +1000,33 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
       if (args[0] === "status") return { stdout: "", code: 0 };
       return { stdout: "", code: 0 };
     };
-    let listOpens = 0;
-    const fakeOpenOverlay: any = async (_ctx: any, opts: any) => {
-      listOpens++;
-      const items = opts.listSpec.listItems();
-      if (listOpens === 1) {
-        assert.equal(opts.listSpec.onKey("\x1b[112;129u", items[0], []), "close"); // Kitty p + NumLock
-      } else if (listOpens === 2) {
-        opts.listSpec.onSelect(items[1]);
-      }
-    };
-    const detailKeys = ["\x1b[1489::99u", "\x1b[114;129u", "\x1b"]; // non-Latin 'c', Kitty 'r' + NumLock, Esc
-    const theme = fakeTheme();
-    const tui = fakeTui();
-    const ctx: any = {
-      hasUI: true,
-      cwd: "/repo",
-      ui: {
-        theme,
-        notify: (msg: string, level: string) => notifications.push({ msg, level }),
-        custom: async (factory: any) => {
-          let resolveDone!: () => void;
-          const p = new Promise<void>((r) => { resolveDone = r; });
-          const comp = factory(tui, theme, {}, () => resolveDone());
-          comp.handleInput(detailKeys.shift() ?? "\x1b");
-          comp.dispose?.();
-          await p;
-          return null;
+    const res = await driveWorktreeOverlay(
+      {
+        runner,
+        copyToClipboard: async (text) => {
+          copied.push(text);
+          return { ok: true, method: "test" };
         },
       },
-    };
-    await openWorktreeOverlay(ctx, {
-      runGitAsync: runner,
-      readLivePeers: () => [],
-      fetchOpenPrs: async () => new Map(),
-      copyToClipboard: async (text) => {
-        copied.push(text);
-        return { ok: true, method: "test" };
+      async (comp) => {
+        comp.handleInput?.("\x1b[112;129u"); // Kitty p + NumLock in list view
+        await flushOverlayAsync();
+        comp.handleInput?.("j"); // feat-a
+        comp.handleInput?.("\r"); // detail view
+        await flushOverlayAsync();
+        comp.handleInput?.("\x1b[1489::99u"); // non-Latin 'c'
+        await flushOverlayAsync();
+        comp.handleInput?.("\x1b[114;129u"); // Kitty 'r' + NumLock
+        await flushOverlayAsync();
       },
-      openOverlay: fakeOpenOverlay,
-    });
+    );
+    assert.equal(res.customCalls, 1);
     assert.equal(pruneCount, 1);
     assert.deepEqual(copied, ["/repo/.worktrees/feat-a"]);
   });
 
-  it("exits overlay remove branch cleanly when ctx.ui.confirm throws on stale context", async () => {
-    let confirmAttempted = false;
+  it("aborts pending in-overlay remove prompt cleanly if the overlay is disposed mid-confirmation", async () => {
+    const gitRemoveCalls: string[][] = [];
     const runner: GitAsyncRunner = async (args) => {
       if (args[0] === "worktree" && args[1] === "list") {
         return {
@@ -1039,35 +1034,37 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
           code: 0,
         };
       }
+      if (args[0] === "worktree" && args[1] === "remove") {
+        gitRemoveCalls.push(args);
+        return { stdout: "", code: 0 };
+      }
       if (args[0] === "log") return { stdout: "clean", code: 0 };
       if (args[0] === "status") return { stdout: "", code: 0 };
       return { stdout: "", code: 0 };
     };
-    let listOpens = 0;
-    const fakeOpenOverlay: any = async (_ctx: any, opts: any) => {
-      listOpens++;
-      if (listOpens === 1) opts.listSpec.onSelect(opts.listSpec.listItems()[1]);
-    };
     const theme = fakeTheme();
-    const tui = fakeTui();
+    const tui = fakeTui({ rows: 24 });
+    const kb = fakeKeybindings();
+    let customCalls = 0;
     const ctx: any = {
       hasUI: true,
       cwd: "/repo",
       ui: {
         theme,
         notify: () => {},
-        confirm: async () => {
-          confirmAttempted = true;
-          throw new Error("stale extension context");
-        },
         custom: async (factory: any) => {
-          let resolveDone!: () => void;
-          const p = new Promise<void>((r) => { resolveDone = r; });
-          const comp = factory(tui, theme, {}, () => resolveDone());
-          comp.handleInput("d");
-          comp.dispose?.();
-          await p;
-          return null;
+          customCalls++;
+          return new Promise<any>((resolve) => {
+            const comp = factory(tui, theme, kb, (val: any) => {
+              comp.dispose?.();
+              resolve(val);
+            });
+            comp.handleInput?.("j");
+            comp.handleInput?.("d");
+            // Simulate abrupt overlay teardown while confirm prompt is open
+            comp.dispose?.();
+            resolve(null);
+          });
         },
       },
     };
@@ -1075,9 +1072,9 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
       runGitAsync: runner,
       readLivePeers: () => [],
       fetchOpenPrs: async () => new Map(),
-      openOverlay: fakeOpenOverlay,
     });
-    assert.equal(confirmAttempted, true);
+    assert.equal(customCalls, 1);
+    assert.deepEqual(gitRemoveCalls, []);
   });
 
   describe("copyTextToClipboard & runClipboardCommand", () => {
@@ -1228,10 +1225,8 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
       assert.ok(sentMessages[0].includes(`[#1323](${prUrl})`));
     });
 
-    it("removes multiple Space-selected clean worktrees via guarded multi-select d/x", async () => {
+    it("removes multiple Space-selected clean worktrees via in-overlay confirm in a single overlay", async () => {
       const removedPaths: string[] = [];
-      const confirmPrompts: string[] = [];
-      const notified: Array<{ msg: string; level: string }> = [];
       let viewsList = [
         { path: "/repo", head: "aaaa", branch: "main", isMain: true, isCurrent: true, detached: false, bare: false, locked: false, prunable: false },
         { path: "/repo/.worktrees/w1", head: "bbbb", branch: "feat/1", isMain: false, isCurrent: false, detached: false, bare: false, locked: false, prunable: false },
@@ -1252,37 +1247,22 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
         }
         return { stdout: "", stderr: "", code: 0 };
       };
-      let openCount = 0;
-      const ctx: any = {
-        hasUI: true,
-        cwd: "/repo",
-        mode: "tui",
-        ui: {
-          notify: (msg: string, level: string) => notified.push({ msg, level }),
-          confirm: async (title: string) => {
-            confirmPrompts.push(title);
-            return true;
-          },
-        },
-      };
-      await openWorktreeOverlay(ctx, {
-        runGitAsync: runner,
-        readLivePeers: () => [],
-        fetchOpenPrs: async () => new Map(),
-        openOverlay: (async (_c: any, opts: any) => {
-          openCount++;
-          if (openCount === 1) {
-            const items = opts.listSpec.listItems();
-            const w1 = items.find((i: any) => i.path === "/repo/.worktrees/w1")!;
-            const w2 = items.find((i: any) => i.path === "/repo/.worktrees/w2")!;
-            const res = opts.listSpec.onKey?.("x", w1, [w1, w2]);
-            assert.equal(res, "close");
-          }
-        }) as any,
+      let confirmFrame = "";
+      const res = await driveWorktreeOverlay({ runner }, async (comp, render) => {
+        comp.handleInput?.("j"); // w1
+        comp.handleInput?.(" "); // select w1
+        comp.handleInput?.("j"); // w2
+        comp.handleInput?.(" "); // select w2
+        comp.handleInput?.("x");
+        confirmFrame = render();
+        comp.handleInput?.("y");
+        await flushOverlayAsync();
       });
-      assert.deepEqual(confirmPrompts, ["Remove 2 worktrees?"]);
+      assert.equal(res.customCalls, 1);
+      assert.equal(res.confirmCalls, 0);
+      assert.match(confirmFrame, /Remove 2 worktrees\?/);
       assert.deepEqual(removedPaths, ["/repo/.worktrees/w1", "/repo/.worktrees/w2"]);
-      assert.match(notified.at(-1)?.msg ?? "", /removed 2 worktrees/i);
+      assert.match(res.notifications.at(-1)?.msg ?? "", /removed 2 worktrees/i);
     });
   });
 
@@ -1400,11 +1380,9 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
     }
   });
 
-  describe("openWorktreeOverlay Cancel / Force remove prompts (#1750)", () => {
-    it("list view 'd' on dirty worktree shows Cancel / Force remove select and only runs --force on Force remove", async () => {
+  describe("openWorktreeOverlay in-overlay Cancel / Force remove prompts (#1750, #2030)", () => {
+    it("list view 'd' on dirty worktree pushes in-overlay Cancel / Force remove choice and only runs --force on Force remove", async () => {
       const gitRemoveCalls: string[][] = [];
-      const selectCalls: Array<{ title: string; choices: string[] }> = [];
-      const notifications: Array<{ msg: string; level: string }> = [];
       let dirtyRemoved = false;
       const runner: GitAsyncRunner = async (args, cwd) => {
         if (args[0] === "worktree" && args[1] === "list") {
@@ -1423,53 +1401,37 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
         return { stdout: "", stderr: "", code: 0 };
       };
 
-      const selectAnswers = ["Cancel", "Force remove"];
-      let listOpens = 0;
-      const ctx: any = {
-        hasUI: true,
-        cwd: "/repo",
-        ui: {
-          notify: (msg: string, level: string) => notifications.push({ msg, level }),
-          confirm: async () => {
-            throw new Error("confirm should not be called for pre-checked dirty worktree");
-          },
-          select: async (title: string, choices: string[]) => {
-            selectCalls.push({ title, choices });
-            return selectAnswers.shift();
-          },
-        },
-      };
+      let choiceFrame = "";
+      const res = await driveWorktreeOverlay({ runner }, async (comp, render) => {
+        comp.handleInput?.("j"); // dirty-wt
+        // First press 'd': default choice is Cancel -> pressing Enter cancels with 0 git calls
+        comp.handleInput?.("d");
+        choiceFrame = render();
+        comp.handleInput?.("\r");
+        await flushOverlayAsync();
+        assert.equal(gitRemoveCalls.length, 0, "default Enter on force-remove choice must cancel");
 
-      await openWorktreeOverlay(ctx, {
-        runGitAsync: runner,
-        readLivePeers: () => [],
-        fetchOpenPrs: async () => new Map(),
-        openOverlay: (async (_c: any, opts: any) => {
-          listOpens++;
-          if (listOpens === 1 || listOpens === 2) {
-            const items = opts.listSpec.listItems();
-            const dirtyItem = items.find((w: any) => w.path === "/repo/.worktrees/dirty-wt");
-            assert.ok(dirtyItem);
-            opts.listSpec.onKey("d", dirtyItem, []);
-          }
-        }) as any,
+        // Second press 'd': choose Force remove ('f' shortcut)
+        comp.handleInput?.("d");
+        comp.handleInput?.("f");
+        await flushOverlayAsync();
       });
 
-      assert.equal(selectCalls.length, 2);
-      assert.deepEqual(selectCalls[0].choices, ["Cancel", "Force remove"]);
-      assert.match(selectCalls[0].title, /dirty-wt/);
-      assert.match(selectCalls[0].title, /2 uncommitted changes/);
-      // First press chose Cancel (0 git calls); second chose Force remove (1 --force call)
+      assert.equal(res.customCalls, 1, "must never exit/reopen ctx.ui.custom");
+      assert.equal(res.confirmCalls, 0);
+      assert.equal(res.selectCalls, 0);
+      assert.match(choiceFrame, /Force remove/);
+      assert.match(choiceFrame, /dirty-wt/);
+      assert.match(choiceFrame, /2 uncommitted changes/);
+      assert.match(choiceFrame, /Cancel/);
       assert.equal(gitRemoveCalls.length, 1);
       assert.deepEqual(gitRemoveCalls[0], ["worktree", "remove", "--force", "/repo/.worktrees/dirty-wt"]);
       assert.equal(dirtyRemoved, true);
-      assert.ok(notifications.some((n) => n.level === "info" && n.msg.includes("Removed worktree")));
+      assert.ok(res.notifications.some((n) => n.level === "info" && n.msg.includes("Removed worktree")));
     });
 
-    it("list view 'd' prompts Cancel / Force remove when non-force git remove fails with --force error, and never prompts on hard-blocked", async () => {
+    it("list view 'd' pushes in-overlay Cancel / Force remove when non-force git remove fails with --force error, and never prompts on hard-blocked", async () => {
       const gitRemoveCalls: string[][] = [];
-      const selectCalls: Array<{ title: string; choices: string[] }> = [];
-      const notifications: Array<{ msg: string; level: string }> = [];
       let wtRemoved = false;
       const runner: GitAsyncRunner = async (args) => {
         if (args[0] === "worktree" && args[1] === "list") {
@@ -1495,41 +1457,32 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
         return { stdout: "", stderr: "", code: 0 };
       };
 
-      let listOpens = 0;
-      const ctx: any = {
-        hasUI: true,
-        cwd: "/repo",
-        ui: {
-          notify: (msg: string, level: string) => notifications.push({ msg, level }),
-          confirm: async () => true,
-          select: async (title: string, choices: string[]) => {
-            selectCalls.push({ title, choices });
-            return "Force remove";
-          },
-        },
-      };
+      let forceFrame = "";
+      const res = await driveWorktreeOverlay({ runner }, async (comp, render) => {
+        // Row 1: locked-wt (hard-blocked) -> warn inline, never push prompt
+        comp.handleInput?.("j");
+        comp.handleInput?.("d");
+        await flushOverlayAsync();
+        assert.doesNotMatch(render(), /Remove worktree\?|Force remove/);
 
-      await openWorktreeOverlay(ctx, {
-        runGitAsync: runner,
-        readLivePeers: () => [],
-        fetchOpenPrs: async () => new Map(),
-        openOverlay: (async (_c: any, opts: any) => {
-          listOpens++;
-          const items = opts.listSpec.listItems();
-          if (listOpens === 1) {
-            // Hard-blocked locked worktree: must warn and never invoke select
-            opts.listSpec.onKey("d", items.find((w: any) => w.path === "/repo/.worktrees/locked-wt"), []);
-          } else if (listOpens === 2) {
-            // Clean pre-check that fails git remove with --force error -> prompts select -> runs --force
-            opts.listSpec.onKey("d", items.find((w: any) => w.path === "/repo/.worktrees/race-wt"), []);
-          }
-        }) as any,
+        // Row 2: race-wt (clean pre-check -> confirm -> git --force error -> in-overlay Force remove choice)
+        comp.handleInput?.("j");
+        comp.handleInput?.("d");
+        assert.match(render(), /Remove worktree\?/);
+        comp.handleInput?.("y");
+        await flushOverlayAsync();
+        forceFrame = render();
+        comp.handleInput?.("j"); // move from Cancel to Force remove
+        comp.handleInput?.("\r");
+        await flushOverlayAsync();
       });
 
-      assert.ok(notifications.some((n) => n.level === "warning" && /locked/i.test(n.msg)));
-      assert.equal(selectCalls.length, 1);
-      assert.match(selectCalls[0].title, /race-wt/);
-      assert.match(selectCalls[0].title, /use --force/);
+      assert.equal(res.customCalls, 1);
+      assert.equal(res.confirmCalls, 0);
+      assert.equal(res.selectCalls, 0);
+      assert.ok(res.notifications.some((n) => n.level === "warning" && /locked/i.test(n.msg)));
+      assert.match(forceFrame, /race-wt/);
+      assert.match(forceFrame, /use --force/);
       assert.deepEqual(gitRemoveCalls, [
         ["worktree", "remove", "/repo/.worktrees/race-wt"],
         ["worktree", "remove", "--force", "/repo/.worktrees/race-wt"],
@@ -1537,10 +1490,8 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
       assert.equal(wtRemoved, true);
     });
 
-    it("detail view 'd' on dirty worktree shows Cancel / Force remove select and respects user choice", async () => {
+    it("detail view 'd' on dirty worktree pushes in-overlay Cancel / Force remove choice and respects user choice", async () => {
       const gitRemoveCalls: string[][] = [];
-      const selectCalls: Array<{ title: string; choices: string[] }> = [];
-      const notifications: Array<{ msg: string; level: string }> = [];
       let dirtyRemoved = false;
       const runner: GitAsyncRunner = async (args, cwd) => {
         if (args[0] === "worktree" && args[1] === "list") {
@@ -1560,61 +1511,39 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
         return { stdout: "", stderr: "", code: 0 };
       };
 
-      let listOpens = 0;
-      const detailKeys = ["d", "d"];
-      const selectAnswers = ["Cancel", "Force remove"];
-      const theme = fakeTheme();
-      const tui = fakeTui();
-      const ctx: any = {
-        hasUI: true,
-        cwd: "/repo",
-        ui: {
-          theme,
-          notify: (msg: string, level: string) => notifications.push({ msg, level }),
-          confirm: async () => {
-            throw new Error("confirm should not be called for dirty worktree in detail view");
-          },
-          select: async (title: string, choices: string[]) => {
-            selectCalls.push({ title, choices });
-            return selectAnswers.shift();
-          },
-          custom: async (factory: any) => {
-            let resolveDone!: () => void;
-            const p = new Promise<void>((r) => { resolveDone = r; });
-            const comp = factory(tui, theme, {}, () => resolveDone());
-            comp.handleInput(detailKeys.shift() ?? "\x1b");
-            comp.dispose?.();
-            await p;
-            return null;
-          },
-        },
-      };
+      let choiceFrame = "";
+      const res = await driveWorktreeOverlay({ runner }, async (comp, render) => {
+        comp.handleInput?.("j"); // dirty-detail
+        comp.handleInput?.("\r"); // open detail in-place
+        await flushOverlayAsync();
 
-      await openWorktreeOverlay(ctx, {
-        runGitAsync: runner,
-        readLivePeers: () => [],
-        fetchOpenPrs: async () => new Map(),
-        openOverlay: (async (_c: any, opts: any) => {
-          listOpens++;
-          if (listOpens === 1) {
-            const items = opts.listSpec.listItems();
-            opts.listSpec.onSelect(items.find((w: any) => w.path === "/repo/.worktrees/dirty-detail"));
-          }
-        }) as any,
+        // First 'd': Esc cancels force-remove choice and stays in detail view
+        comp.handleInput?.("d");
+        choiceFrame = render();
+        comp.handleInput?.("\x1b");
+        await flushOverlayAsync();
+        assert.equal(gitRemoveCalls.length, 0);
+
+        // Second 'd': choose Force remove ('f') -> removes and pops back to list
+        comp.handleInput?.("d");
+        comp.handleInput?.("f");
+        await flushOverlayAsync();
       });
 
-      assert.equal(selectCalls.length, 2);
-      assert.deepEqual(selectCalls[0].choices, ["Cancel", "Force remove"]);
-      assert.match(selectCalls[0].title, /dirty-detail/);
-      assert.match(selectCalls[0].title, /1 uncommitted change/);
+      assert.equal(res.customCalls, 1);
+      assert.equal(res.confirmCalls, 0);
+      assert.equal(res.selectCalls, 0);
+      assert.match(choiceFrame, /dirty-detail/);
+      assert.match(choiceFrame, /1 uncommitted change/);
+      assert.match(choiceFrame, /Cancel/);
+      assert.match(choiceFrame, /Force remove/);
       assert.deepEqual(gitRemoveCalls, [["worktree", "remove", "--force", "/repo/.worktrees/dirty-detail"]]);
       assert.equal(dirtyRemoved, true);
-      assert.ok(notifications.some((n) => n.level === "info" && n.msg.includes("Removed worktree")));
+      assert.ok(res.notifications.some((n) => n.level === "info" && n.msg.includes("Removed worktree")));
     });
 
-    it("cancelling force prompt after clean-to-dirty race does not report worktree as removed (#1750)", async () => {
+    it("cancelling in-overlay force prompt after clean-to-dirty race does not report worktree as removed (#1750)", async () => {
       const gitRemoveCalls: string[][] = [];
-      const notifications: Array<{ msg: string; level: string }> = [];
       const runner: GitAsyncRunner = async (args) => {
         if (args[0] === "worktree" && args[1] === "list") {
           return {
@@ -1637,35 +1566,23 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
         return { stdout: "", stderr: "", code: 0 };
       };
 
-      let listOpens = 0;
-      const ctx: any = {
-        hasUI: true,
-        cwd: "/repo",
-        ui: {
-          notify: (msg: string, level: string) => notifications.push({ msg, level }),
-          confirm: async () => true,
-          select: async () => "Cancel",
-        },
-      };
-
-      await openWorktreeOverlay(ctx, {
-        runGitAsync: runner,
-        readLivePeers: () => [],
-        fetchOpenPrs: async () => new Map(),
-        openOverlay: (async (_c: any, opts: any) => {
-          listOpens++;
-          if (listOpens === 1) {
-            const items = opts.listSpec.listItems();
-            opts.listSpec.onKey("d", items.find((w: any) => w.path === "/repo/.worktrees/race-cancel"), []);
-          }
-        }) as any,
+      const res = await driveWorktreeOverlay({ runner }, async (comp) => {
+        comp.handleInput?.("j"); // race-cancel
+        comp.handleInput?.("d");
+        comp.handleInput?.("y"); // confirm normal remove
+        await flushOverlayAsync();
+        comp.handleInput?.("c"); // Cancel on in-overlay Force remove choice
+        await flushOverlayAsync();
       });
 
+      assert.equal(res.customCalls, 1);
+      assert.equal(res.confirmCalls, 0);
+      assert.equal(res.selectCalls, 0);
       assert.deepEqual(gitRemoveCalls, [["worktree", "remove", "/repo/.worktrees/race-cancel"]]);
       assert.equal(
-        notifications.some((n) => /removed/i.test(n.msg)),
+        res.notifications.some((n) => /removed/i.test(n.msg)),
         false,
-        `cancelling force prompt must never claim removal, got: ${JSON.stringify(notifications)}`,
+        `cancelling force prompt must never claim removal, got: ${JSON.stringify(res.notifications)}`,
       );
     });
   });
