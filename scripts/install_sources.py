@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
+from typing import Any
 
 PI_CONFIG_GIT = "git:github.com/myk-org/pi-config"
 PI_VERTEX_GIT = "git:github.com/myk-org/pi-config/packages/pi-vertex-claude"
@@ -13,6 +16,7 @@ PI_VERTEX_NPM = "npm:@myk-org/pi-vertex-claude"
 # Preferred source since 4.3.7 — pi-config itself installs from npm, not a
 # git clone under ~/.pi (that tree is package-managed, not a scratch checkout).
 PI_CONFIG_NPM = "npm:pi-orchestrator-config"
+PI_WEB_ACCESS_NPM = "npm:pi-web-access"
 UV_INSTALLER_URL = "https://astral.sh/uv/install.sh"
 PI_INSTALLER_URL = "https://pi.dev/install.sh"
 QODO_INSTALLER_URL = (
@@ -79,10 +83,92 @@ def create_logger(name: str = "install") -> logging.Logger:
 
 log = create_logger("install")
 
+_JSONC_COMMENT_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*[\s\S]*?\*/')
+_JSONC_TRAILING_COMMA_RE = re.compile(r'"(?:\\.|[^"\\])*"|,(?=\s*[}\]])')
+
+
+def _keep_string_literal(match: re.Match[str]) -> str:
+    token = match.group(0)
+    return token if token.startswith('"') else ""
+
+
+def parse_settings_json(settings_text: str) -> dict[str, Any] | None:
+    """Parse pi ``settings.json`` (tolerating JSONC comments and trailing commas).
+
+    Returns ``None`` on empty/blank input, invalid JSON, or non-dict top-level
+    values (fail closed).
+    """
+    cleaned = settings_text.lstrip("\ufeff")
+    if not cleaned.strip():
+        return None
+    cleaned = _JSONC_COMMENT_RE.sub(_keep_string_literal, cleaned)
+    cleaned = _JSONC_TRAILING_COMMA_RE.sub(_keep_string_literal, cleaned)
+    try:
+        data = json.loads(cleaned)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def extract_package_sources(settings_text: str) -> list[str]:
+    """Return package source strings from top-level ``packages`` in ``settings.json``."""
+    data = parse_settings_json(settings_text)
+    if data is None:
+        return []
+    packages = data.get("packages")
+    if not isinstance(packages, list):
+        return []
+    sources: list[str] = []
+    for item in packages:
+        if isinstance(item, str) and item:
+            sources.append(item)
+        elif isinstance(item, dict):
+            source = item.get("source")
+            if isinstance(source, str) and source:
+                sources.append(source)
+    return sources
+
+
+def _strip_source_ref(spec: str) -> str:
+    if spec.startswith("npm:"):
+        body = spec[4:]
+        if body.startswith("@"):
+            slash = body.find("/")
+            if slash != -1:
+                at = body.find("@", slash + 1)
+                if at != -1:
+                    return f"npm:{body[:at]}"
+            return spec
+        at = body.find("@")
+        return f"npm:{body[:at]}" if at != -1 else spec
+    if spec.startswith("git:") or "://" in spec:
+        slash = spec.rfind("/")
+        if slash != -1:
+            at = spec.find("@", slash + 1)
+            if at != -1:
+                spec = spec[:at]
+        if spec.endswith(".git"):
+            spec = spec[:-4]
+        return spec
+    return spec
+
+
+def _package_source_matches(source: str, name: str) -> bool:
+    if not source or not name:
+        return False
+    base = _strip_source_ref(source)
+    if source == name or base == name:
+        return True
+    if ":" not in name:
+        if base.startswith("npm:"):
+            return base == f"npm:{name}"
+        return base.endswith(f"/{name}")
+    return False
+
 
 def is_pi_pkg_installed(settings_text: str, name: str) -> bool:
-    """True when ``name`` appears in pi ``settings.json`` text."""
-    found = bool(name) and name in settings_text
+    """True when ``name`` matches a top-level ``packages`` entry in pi ``settings.json``."""
+    found = bool(name) and any(_package_source_matches(src, name) for src in extract_package_sources(settings_text))
     log.debug("pi package marker=%s found=%s", name, found)
     return found
 
@@ -123,13 +209,12 @@ def vertex_pi_cmd(installed: bool, settings_text: str = "") -> str:
 
 
 def is_quoted_package_source(settings_text: str, source: str) -> bool:
-    """True when settings.json lists ``source`` as a JSON string (quoted).
+    """True when top-level ``packages`` in ``settings.json`` lists ``source`` exactly.
 
-    Quoted match keeps ``git:…/pi-config`` from colliding with
-    ``git:…/pi-config/packages/pi-vertex-claude``.
+    Exact entry matching keeps ``git:…/pi-config`` from colliding with
+    ``git:…/pi-config/packages/pi-vertex-claude`` and ignores non-package keys.
     """
-    token = f'"{source}"'
-    found = token in settings_text
+    found = bool(source) and any(src == source for src in extract_package_sources(settings_text))
     log.debug("quoted package source=%s found=%s", source, found)
     return found
 
