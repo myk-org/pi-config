@@ -2422,9 +2422,53 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
     assert.match(afterCancel, /Enable cancelled/);
   });
 
-  it("TUI /coms-machines prompts maxPeers in-overlay on first enable, validates inline, and enables on valid input", async () => {
+  it("TUI /coms-machines shows inline validation error for out-of-range maxPeers on first enable", async () => {
     const updates: any[] = [];
     let invalidRender = "";
+    const unconfirmedMachine: any = {
+      alias: "mediaserver",
+      host: "192.168.10.44",
+      port: 22,
+      user: "alice",
+      backend: "podman",
+      maxPeers: 2,
+      enabled: false,
+      hasToken: true,
+      createdAt: "2026-12-22T00:00:00.000Z",
+      rexImported: true,
+      activePeers: 0,
+    };
+
+    const { customCalls, inputCalls } = await driveSingleMachinesOverlay(
+      makeStubOverlayDeps({
+        listMachines: () => [unconfirmedMachine],
+        updateMachine: async (input) => {
+          updates.push(input);
+          return { ok: true, machine: { ...unconfirmedMachine, enabled: true } };
+        },
+      }),
+      async (comp, renderText) => {
+        comp.handleInput?.("e");
+        assert.match(renderText(), /Enable "mediaserver" — max peers/);
+
+        sendKeys(comp, "999");
+        comp.handleInput?.("\r");
+        invalidRender = renderText();
+
+        comp.handleInput?.("\x1b");
+        comp.handleInput?.("\x1b");
+      },
+    );
+
+    assert.equal(customCalls, 1);
+    assert.equal(inputCalls, 0);
+    assert.equal(updates.length, 0, "updateMachine must not be called for invalid maxPeers");
+    assert.match(invalidRender, /Enable "mediaserver" — max peers/);
+    assert.match(invalidRender, /⚠.*integer between 1 and 128/);
+  });
+
+  it("TUI /coms-machines enables unconfirmed rexImported host with submitted maxPeers", async () => {
+    const updates: any[] = [];
     let afterEnable = "";
     let currentMachine: any = {
       alias: "mediaserver",
@@ -2458,14 +2502,6 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
         comp.handleInput?.("e");
         assert.match(renderText(), /Enable "mediaserver" — max peers/);
 
-        // Invalid input 999 shows inline validation error without closing
-        sendKeys(comp, "999");
-        comp.handleInput?.("\r");
-        invalidRender = renderText();
-        assert.equal(updates.length, 0, "updateMachine must not be called for invalid maxPeers");
-
-        // Replace with valid "8" and submit
-        comp.handleInput?.("\x15");
         sendKeys(comp, "8");
         comp.handleInput?.("\r");
         await flushAsync();
@@ -2477,8 +2513,6 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
 
     assert.equal(customCalls, 1);
     assert.equal(inputCalls, 0);
-    assert.match(invalidRender, /Enable "mediaserver" — max peers/);
-    assert.match(invalidRender, /⚠.*integer between 1 and 128/);
     assert.deepEqual(updates, [{ alias: "mediaserver", maxPeers: 8, enabled: true }]);
     assert.match(afterEnable, /enabled \(maxPeers=8\)/);
   });

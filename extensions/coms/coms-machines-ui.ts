@@ -212,6 +212,7 @@ export interface ComsMachinesComponentOptions {
   onClose: () => void;
   onMutated?: () => void;
   embedded?: boolean;
+  autoImportOnOpen?: boolean;
   initialMachines?: RemoteMachineView[];
   initialHubToken?: string;
   initialHubWsUrl?: string | null;
@@ -219,6 +220,10 @@ export interface ComsMachinesComponentOptions {
   initialSelectionId?: string;
   initialNotice?: OverlayNotice;
   noticeTimeoutMs?: number;
+}
+
+export interface ComsMachinesComponent extends OverlayStackComponent {
+  refresh(): void;
 }
 
 type MachineRow = RemoteMachineView & { id: string };
@@ -821,7 +826,7 @@ export function createComsMachinesComponent(
   keybindings: KeybindingsManager | undefined,
   deps: ComsMachinesOverlayDeps,
   options: ComsMachinesComponentOptions,
-): OverlayStackComponent {
+): ComsMachinesComponent {
   const safeKeybindings: KeybindingsManager =
     keybindings && typeof keybindings.matches === "function"
       ? keybindings
@@ -834,8 +839,17 @@ export function createComsMachinesComponent(
   let poolCapacity: PeerPoolCapacityBreakdown | null = options.initialPoolCapacity ?? null;
   let hasLoadedOnce = false;
   let disposed = false;
+  let dataVersion = 0;
   let inFlightAction: string | null = null;
+  let autoImportTimer: ReturnType<typeof setTimeout> | null = null;
   let fallbackGetRows: (() => number) | undefined;
+
+  const clearAutoImportTimer = (): void => {
+    if (autoImportTimer) {
+      clearTimeout(autoImportTimer);
+      autoImportTimer = null;
+    }
+  };
 
   const getRows = (): number => fallbackGetRows?.() ?? (tui.terminal.rows || 30);
 
@@ -871,7 +885,7 @@ export function createComsMachinesComponent(
       if (typeof tokRes === "string") hubToken = tokRes;
       else if (isPromiseLike<string>(tokRes)) pendingInitialToken = tokRes;
     } catch (err) {
-      log.debug("coms_machines_sync_token_failed", {
+      log.warn("coms_machines_sync_token_failed", {
         error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -883,7 +897,7 @@ export function createComsMachinesComponent(
       if (wsRes === null || typeof wsRes === "string") hubWsUrl = wsRes;
       else if (isPromiseLike<string | null>(wsRes)) pendingInitialWsUrl = wsRes;
     } catch (err) {
-      log.debug("coms_machines_sync_ws_url_failed", {
+      log.warn("coms_machines_sync_ws_url_failed", {
         error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -898,7 +912,7 @@ export function createComsMachinesComponent(
         poolCapacity = poolRes;
       }
     } catch (err) {
-      log.debug("coms_machines_sync_pool_failed", {
+      log.warn("coms_machines_sync_pool_failed", {
         error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -935,6 +949,7 @@ export function createComsMachinesComponent(
   };
 
   const refreshData = async (preferredSelectionId?: string): Promise<void> => {
+    const requestVersion = ++dataVersion;
     try {
       const [nextMachines, nextHubToken, nextHubWsUrl, nextPoolCapacity] = await Promise.all([
         deps.listMachines(),
@@ -942,7 +957,7 @@ export function createComsMachinesComponent(
         deps.getHubWsUrl ? deps.getHubWsUrl() : Promise.resolve(hubWsUrl),
         deps.getPoolCapacity ? deps.getPoolCapacity() : Promise.resolve(poolCapacity),
       ]);
-      if (disposed) return;
+      if (disposed || requestVersion !== dataVersion) return;
       rows = nextMachines.map((m) => ({ ...m, id: m.alias }));
       hubToken = nextHubToken;
       hubWsUrl = nextHubWsUrl;
@@ -955,7 +970,7 @@ export function createComsMachinesComponent(
       dashboard.invalidate();
       tui.requestRender(true);
     } catch (err) {
-      if (disposed) return;
+      if (disposed || requestVersion !== dataVersion) return;
       hasLoadedOnce = true;
       const msg = err instanceof Error ? err.message : String(err);
       log.warn("coms_machines_refresh_failed", { error: msg });
@@ -1062,8 +1077,8 @@ export function createComsMachinesComponent(
     if (!guardInFlight(`adding "${input.alias}"`)) return;
     try {
       const res = await deps.addMachine(input);
-      if (disposed) return;
       if (!res.ok) {
+        if (disposed) return;
         log.warn("coms_machines_add_failed", { alias: input.alias, error: res.error });
         setNoticeSafe(sanitizePeerText(res.error, 300), "error");
         return;
@@ -1073,9 +1088,10 @@ export function createComsMachinesComponent(
         host: res.machine.host,
         port: res.machine.port,
       });
+      options.onMutated?.();
+      if (disposed) return;
       await refreshData(res.machine.alias);
       if (disposed) return;
-      options.onMutated?.();
       if (res.provisioning?.ok) {
         setNoticeSafe(
           `Added ${res.machine.alias} — remote ~/.pi/pi-config-settings.json auto-configured via Rex to connect to ${res.provisioning.hubWsUrl} (just run pi on ${res.machine.host}!).`,
@@ -1110,8 +1126,8 @@ export function createComsMachinesComponent(
     if (!guardInFlight(`updating "${machine.alias}"`)) return;
     try {
       const res = await deps.updateMachine(input);
-      if (disposed) return;
       if (!res.ok) {
+        if (disposed) return;
         log.warn("coms_machines_update_failed", { alias: input.alias, error: res.error });
         setNoticeSafe(sanitizePeerText(res.error, 200), "error");
         return;
@@ -1124,9 +1140,10 @@ export function createComsMachinesComponent(
         prevAlias: machine.alias,
         maxPeers: res.machine.maxPeers,
       });
+      options.onMutated?.();
+      if (disposed) return;
       await refreshData(res.machine.alias);
       if (disposed) return;
-      options.onMutated?.();
       if (res.sync?.attempted && res.sync.ok) {
         setNoticeSafe(
           `Updated ${res.machine.alias} (${res.machine.user}@${res.machine.host}:${res.machine.port}, maxPeers=${res.machine.maxPeers}) — remote ~/.pi/pi-config-settings.json synced via Rex to ${res.sync.hubWsUrl}.`,
@@ -1157,8 +1174,8 @@ export function createComsMachinesComponent(
     if (!guardInFlight(`removing "${machine.alias}"`)) return;
     try {
       const res = await deps.removeMachine(machine.alias);
-      if (disposed) return;
       if (!res.ok) {
+        if (disposed) return;
         log.warn("coms_machines_remove_failed", { alias: machine.alias, error: res.error });
         setNoticeSafe(sanitizePeerText(res.error, 180), "error");
         return;
@@ -1170,9 +1187,10 @@ export function createComsMachinesComponent(
         revokedTokens: res.revokedTokens,
         disconnectedPeers: res.disconnectedPeers,
       });
+      options.onMutated?.();
+      if (disposed) return;
       await refreshData();
       if (disposed) return;
-      options.onMutated?.();
       setNoticeSafe(
         `Removed remote machine "${res.alias}" (revoked ${res.revokedTokens} token(s), disconnected ${res.disconnectedPeers} peer(s)).`,
         "info",
@@ -1191,8 +1209,8 @@ export function createComsMachinesComponent(
     if (!guardInFlight(`rotating token for "${machine.alias}"`)) return;
     try {
       const res = await deps.rotateMachineToken(machine.alias);
-      if (disposed) return;
       if (!res.ok) {
+        if (disposed) return;
         log.warn("coms_machines_rotate_failed", { alias: machine.alias, error: res.error });
         setNoticeSafe(sanitizePeerText(res.error, 180), "error");
         return;
@@ -1201,9 +1219,10 @@ export function createComsMachinesComponent(
         alias: res.machine.alias,
         disconnectedPeers: res.disconnectedPeers,
       });
+      options.onMutated?.();
+      if (disposed) return;
       await refreshData(res.machine.alias);
       if (disposed) return;
-      options.onMutated?.();
       const disc =
         res.disconnectedPeers > 0 ? ` (disconnected ${res.disconnectedPeers} active peer(s))` : "";
       if (res.provisioning?.ok) {
@@ -1233,8 +1252,8 @@ export function createComsMachinesComponent(
     if (!guardInFlight(`${nextEnabled ? "enabling" : "disabling"} "${machine.alias}"`)) return;
     try {
       const res = await deps.setMachineEnabled(machine.alias, nextEnabled);
-      if (disposed) return;
       if (!res.ok) {
+        if (disposed) return;
         log.warn("coms_machines_toggle_failed", {
           alias: machine.alias,
           enabled: nextEnabled,
@@ -1248,9 +1267,10 @@ export function createComsMachinesComponent(
         enabled: nextEnabled,
         disconnectedPeers: res.disconnectedPeers,
       });
+      options.onMutated?.();
+      if (disposed) return;
       await refreshData(res.machine.alias);
       if (disposed) return;
-      options.onMutated?.();
       const disc = res.disconnectedPeers > 0 ? ` · disconnected ${res.disconnectedPeers} peer(s)` : "";
       setNoticeSafe(
         `Machine "${res.machine.alias}" ${nextEnabled ? "enabled" : "disabled"}${disc}.`,
@@ -1285,8 +1305,8 @@ export function createComsMachinesComponent(
         maxPeers: parsedMaxPeers,
         enabled: true,
       });
-      if (disposed) return;
       if (!updateRes.ok) {
+        if (disposed) return;
         log.warn("coms_machines_enable_update_failed", {
           alias: machine.alias,
           maxPeers: parsedMaxPeers,
@@ -1299,9 +1319,10 @@ export function createComsMachinesComponent(
         alias: updateRes.machine.alias,
         maxPeers: updateRes.machine.maxPeers,
       });
+      options.onMutated?.();
+      if (disposed) return;
       await refreshData(updateRes.machine.alias);
       if (disposed) return;
-      options.onMutated?.();
       setNoticeSafe(
         `Machine "${updateRes.machine.alias}" enabled (maxPeers=${updateRes.machine.maxPeers}).`,
         "info",
@@ -1325,8 +1346,8 @@ export function createComsMachinesComponent(
     if (!guardInFlight("importing Rex machines")) return;
     try {
       const res = await deps.importFromRex(importOpts);
-      if (disposed) return;
       if (!res.ok) {
+        if (disposed) return;
         log.warn("coms_machines_import_rex_failed", { error: res.error });
         setNoticeSafe(sanitizePeerText(res.error, 240), "error");
         return;
@@ -1337,14 +1358,16 @@ export function createComsMachinesComponent(
           count,
           aliases: res.imported.map((m) => m.alias),
         });
+        options.onMutated?.();
+        if (disposed) return;
         await refreshData(res.imported[0]?.alias);
         if (disposed) return;
-        options.onMutated?.();
         setNoticeSafe(
           `Imported ${count} remote Rex machine${count === 1 ? "" : "s"} (disabled) — press 'e' to enable`,
           "info",
         );
       } else if (res.skipped.length > 0) {
+        if (disposed) return;
         await refreshData();
         if (disposed) return;
         setNoticeSafe(
@@ -1352,6 +1375,7 @@ export function createComsMachinesComponent(
           "info",
         );
       } else {
+        if (disposed) return;
         await refreshData();
         if (disposed) return;
         setNoticeSafe("No remote Rex machines discovered.", "info");
@@ -1894,6 +1918,7 @@ export function createComsMachinesComponent(
     selection,
     () => {
       disposed = true;
+      clearAutoImportTimer();
       options.onClose();
     },
     [],
@@ -1909,6 +1934,7 @@ export function createComsMachinesComponent(
 
   // Complete any asynchronous initial loads kicked off when initial values were omitted.
   if (pendingInitialMachines || pendingInitialToken || pendingInitialWsUrl || pendingInitialPool) {
+    const initialVersion = dataVersion;
     void Promise.all([
       pendingInitialMachines ?? Promise.resolve(null),
       pendingInitialToken ?? Promise.resolve(null),
@@ -1916,7 +1942,7 @@ export function createComsMachinesComponent(
       pendingInitialPool ?? Promise.resolve(undefined),
     ])
       .then(([loadedMachines, loadedToken, loadedWsUrl, loadedPool]) => {
-        if (disposed) return;
+        if (disposed || dataVersion !== initialVersion) return;
         if (loadedMachines !== null) {
           rows = loadedMachines.map((m) => ({ ...m, id: m.alias }));
           hasLoadedOnce = true;
@@ -1935,12 +1961,51 @@ export function createComsMachinesComponent(
         tui.requestRender(true);
       })
       .catch((err) => {
-        if (disposed) return;
+        if (disposed || dataVersion !== initialVersion) return;
         hasLoadedOnce = true;
         const msg = err instanceof Error ? err.message : String(err);
         log.warn("coms_machines_initial_load_failed", { error: msg });
         setNoticeSafe(`Failed to load remote machines: ${sanitizePeerText(msg, 180)}`, "error");
       });
+  }
+
+  if (options.autoImportOnOpen && deps.importFromRex) {
+    const importFromRex = deps.importFromRex;
+    const autoTimeoutMs =
+      typeof deps.autoImportTimeoutMs === "number" && deps.autoImportTimeoutMs > 0
+        ? deps.autoImportTimeoutMs
+        : 3_000;
+    void (async () => {
+      try {
+        const autoRes = await Promise.race([
+          importFromRex({ auto: true }),
+          new Promise<null>((resolve) => {
+            autoImportTimer = setTimeout(() => resolve(null), autoTimeoutMs);
+          }),
+        ]);
+        if (autoRes && autoRes.ok && autoRes.imported.length > 0) {
+          options.onMutated?.();
+          if (disposed) return;
+          const count = autoRes.imported.length;
+          await refreshData(autoRes.imported[0]?.alias);
+          if (disposed) return;
+          setNoticeSafe(
+            `Imported ${count} remote Rex machine${count === 1 ? "" : "s"} (disabled) — press 'e' to enable`,
+            "info",
+          );
+        } else if (autoRes === null) {
+          log.debug("coms_machines_auto_import_rex_timed_out", { timeoutMs: autoTimeoutMs });
+        } else if (!autoRes.ok) {
+          log.debug("coms_machines_auto_import_rex_skipped", { error: autoRes.error });
+        }
+      } catch (err) {
+        log.debug("coms_machines_auto_import_rex_error", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        clearAutoImportTimer();
+      }
+    })();
   }
 
   return {
@@ -1959,11 +2024,29 @@ export function createComsMachinesComponent(
     setRowsProvider(fn: () => number): void {
       fallbackGetRows = fn;
     },
+    refresh(): void {
+      if (!disposed) void refreshData();
+    },
     dispose(): void {
       disposed = true;
+      clearAutoImportTimer();
       dashboard.dispose();
     },
   };
+}
+
+async function safeOverlayLookup<T>(
+  fn: (() => T | Promise<T>) | undefined,
+  fallback: T,
+  event: string,
+): Promise<T> {
+  if (!fn) return fallback;
+  try {
+    return await fn();
+  } catch (err) {
+    log.warn(event, { error: err instanceof Error ? err.message : String(err) });
+    return fallback;
+  }
 }
 
 export async function openComsMachinesOverlay(
@@ -1973,10 +2056,10 @@ export async function openComsMachinesOverlay(
   if (!hasInteractiveTui(ctx)) {
     const [machines, hubToken, hubWsUrl, podmanTargetImage, poolCapacity] = await Promise.all([
       deps.listMachines(),
-      deps.getHubToken ? deps.getHubToken() : Promise.resolve(""),
-      deps.getHubWsUrl ? deps.getHubWsUrl() : Promise.resolve(null),
+      safeOverlayLookup(deps.getHubToken, "", "coms_machines_open_token_failed"),
+      safeOverlayLookup(deps.getHubWsUrl, null, "coms_machines_open_ws_url_failed"),
       deps.getPodmanTargetImage ? deps.getPodmanTargetImage() : Promise.resolve(null),
-      deps.getPoolCapacity ? deps.getPoolCapacity() : Promise.resolve(null),
+      safeOverlayLookup(deps.getPoolCapacity, null, "coms_machines_open_pool_failed"),
     ]);
     try {
       ctx.ui?.notify?.(
@@ -2026,9 +2109,9 @@ export async function openComsMachinesOverlay(
 
   const [machines, hubToken, hubWsUrl, poolCapacity] = await Promise.all([
     deps.listMachines(),
-    deps.getHubToken ? deps.getHubToken() : Promise.resolve(""),
-    deps.getHubWsUrl ? deps.getHubWsUrl() : Promise.resolve(null),
-    deps.getPoolCapacity ? deps.getPoolCapacity() : Promise.resolve(null),
+    safeOverlayLookup(deps.getHubToken, "", "coms_machines_open_token_failed"),
+    safeOverlayLookup(deps.getHubWsUrl, null, "coms_machines_open_ws_url_failed"),
+    safeOverlayLookup(deps.getPoolCapacity, null, "coms_machines_open_pool_failed"),
   ]);
 
   log.debug("coms_machines_overlay_open", { count: machines.length, hasHubToken: !!hubToken });

@@ -113,8 +113,12 @@ export interface EmbeddedRemoteMachinesContext {
   onMutated?: () => void;
 }
 
+export interface EmbeddedOverlayComponent extends OverlayStackComponent {
+  refresh?(): void;
+}
+
 export type RemoteMachinesViewFactoryResult =
-  | { component: OverlayStackComponent }
+  | { component: EmbeddedOverlayComponent }
   | { error: string; level?: "warning" | "error" };
 
 export interface OpenRemoteMachinesEventPayload {
@@ -122,7 +126,7 @@ export interface OpenRemoteMachinesEventPayload {
   handled?: boolean;
   done?: Promise<void>;
   embed?: EmbeddedRemoteMachinesContext;
-  component?: OverlayStackComponent;
+  component?: EmbeddedOverlayComponent;
   error?: string;
   errorLevel?: "warning" | "error";
 }
@@ -737,7 +741,8 @@ export class SettingsOverlay implements Component {
   private createRemoteMachinesView?: (embed: EmbeddedRemoteMachinesContext) => RemoteMachinesViewFactoryResult;
   private onOpenRemoteMachines?: (state: SettingsOverlayResumeState) => void;
   private authProof: SettingsMutationProof | undefined;
-  private embeddedView: { component: OverlayStackComponent; mutated: boolean } | null = null;
+  private embeddedView: { component: EmbeddedOverlayComponent; mutated: boolean } | null = null;
+  private disposed = false;
   private searchInput: Input;
   private settingsList!: SettingsList;
   private currentItems: SettingItem[];
@@ -773,7 +778,10 @@ export class SettingsOverlay implements Component {
     const rawIdx = options?.initialCategoryIndex ?? 0;
     this.categoryIndex = Math.max(0, Math.min(this.categories.length - 1, rawIdx));
     this.focusPane = "items";
-    this.done = done;
+    this.done = (value: undefined) => {
+      this.disposed = true;
+      done(value);
+    };
     this.notify = notify;
     this.onSettingChanged = onSettingChanged;
     this.createRemoteMachinesView = options?.createRemoteMachinesView;
@@ -823,7 +831,14 @@ export class SettingsOverlay implements Component {
         keybindings: this.keybindings,
         onClose: () => this.closeEmbeddedRemoteMachines(),
         onMutated: () => {
-          if (this.embeddedView) this.embeddedView.mutated = true;
+          if (this.embeddedView) {
+            this.embeddedView.mutated = true;
+          } else {
+            this.onSettingChanged?.("remote_machines");
+            if (!this.disposed) {
+              this.refreshAfterExternalChange();
+            }
+          }
         },
       });
       if ("component" in res) {
@@ -920,6 +935,7 @@ export class SettingsOverlay implements Component {
     }
     const state = getSettingsListState(this.settingsList);
     if (this.embeddedView || state.hasActiveSubmenu) {
+      this.embeddedView?.component.refresh?.();
       this.pendingExternalRefresh = true;
       this.invalidate();
       this.tui.requestRender();
@@ -1072,6 +1088,7 @@ export class SettingsOverlay implements Component {
   }
 
   dispose(): void {
+    this.disposed = true;
     if (this.embeddedView) {
       const { component } = this.embeddedView;
       this.embeddedView = null;

@@ -4926,6 +4926,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                             onClose: req.embed.onClose,
                             onMutated: req.embed.onMutated,
                             embedded: true,
+                            autoImportOnOpen: true,
                         },
                     );
                     req.handled = true;

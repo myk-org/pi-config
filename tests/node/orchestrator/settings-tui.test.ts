@@ -776,19 +776,9 @@ describe("remote_machines settings TUI submenu (#1895)", () => {
     );
   });
 
-  it("openSettingsTui embeds real createComsMachinesComponent and pops stacked views before returning to Settings", async () => {
-    const { initTheme } = await import("@earendil-works/pi-coding-agent");
-    initTheme();
+  async function createRealEmbeddedMachinesPiStub() {
     const { createComsMachinesComponent } = await import("../../../extensions/coms/coms-machines-ui.js");
-
-    let openCount = 0;
-    let renderedList = "";
-    let renderedAddForm = "";
-    let renderedBackInList = "";
-    let renderedBackInSettings = "";
-    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
-
-    const piStub = {
+    return {
       events: {
         emit: (channel: string, data: unknown) => {
           if (channel !== OPEN_REMOTE_MACHINES_EVENT) return;
@@ -831,6 +821,73 @@ describe("remote_machines settings TUI submenu (#1895)", () => {
         },
       },
     } as any;
+  }
+
+  async function runOpenRemoteMachinesEvent(
+    handleEvent: (payload: OpenRemoteMachinesEventPayload) => void,
+  ): Promise<{ openCount: number; hasEmbeddedAfterEnter: boolean | undefined; renderedBanner: string }> {
+    const { initTheme } = await import("@earendil-works/pi-coding-agent");
+    initTheme();
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+    let openCount = 0;
+    let renderedBanner = "";
+    let hasEmbeddedAfterEnter: boolean | undefined;
+
+    const piStub = {
+      events: {
+        emit: (channel: string, data: unknown) => {
+          if (channel === OPEN_REMOTE_MACHINES_EVENT) {
+            handleEvent(data as OpenRemoteMachinesEventPayload);
+          }
+        },
+      },
+    } as any;
+
+    const ctxStub = {
+      cwd: projectDir,
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        notify: () => {},
+        custom: async (factory: any) => {
+          openCount++;
+          await new Promise<void>((resolve) => {
+            const comp = factory(
+              { terminal: { rows: 30 }, requestRender: () => {} },
+              mockTheme,
+              { matches: () => false },
+              () => resolve(),
+            ) as SettingsOverlay;
+            try {
+              comp.handleInput("\t");
+              for (const ch of "remote_machines") comp.handleInput(ch);
+              comp.handleInput("\r");
+
+              hasEmbeddedAfterEnter = comp.hasEmbeddedView;
+              renderedBanner = stripAnsi(comp.render(140).join("\n"));
+
+              comp.handleInput("\x1b");
+              comp.handleInput("\x1b");
+            } finally {
+              comp.dispose?.();
+            }
+          });
+        },
+      },
+    } as any;
+
+    await openSettingsTui(ctxStub, piStub);
+    return { openCount, hasEmbeddedAfterEnter, renderedBanner };
+  }
+
+  it("openSettingsTui mounts embedded createComsMachinesComponent without exiting overlay", async () => {
+    const { initTheme } = await import("@earendil-works/pi-coding-agent");
+    initTheme();
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+    const piStub = await createRealEmbeddedMachinesPiStub();
+
+    let openCount = 0;
+    let renderedList = "";
 
     const ctxStub = {
       cwd: projectDir,
@@ -854,6 +911,54 @@ describe("remote_machines settings TUI submenu (#1895)", () => {
 
               assert.equal(comp.hasEmbeddedView, true);
               renderedList = stripAnsi(comp.render(120).join("\n"));
+
+              comp.handleInput("\x1b");
+              comp.handleInput("\x1b");
+              comp.handleInput("\x1b");
+            } finally {
+              comp.dispose?.();
+            }
+          });
+        },
+      },
+    } as any;
+
+    await openSettingsTui(ctxStub, piStub);
+    assert.equal(openCount, 1);
+    assert.match(renderedList, /Remote machines \(Rex\)/);
+    assert.match(renderedList, /Esc back/);
+  });
+
+  it("Esc pops stacked Add form back to embedded Remote Machines list before returning to Settings", async () => {
+    const { initTheme } = await import("@earendil-works/pi-coding-agent");
+    initTheme();
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+    const piStub = await createRealEmbeddedMachinesPiStub();
+
+    let openCount = 0;
+    let renderedAddForm = "";
+    let renderedBackInList = "";
+    let renderedBackInSettings = "";
+
+    const ctxStub = {
+      cwd: projectDir,
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        notify: () => {},
+        custom: async (factory: any) => {
+          openCount++;
+          await new Promise<void>((resolve) => {
+            const comp = factory(
+              { terminal: { rows: 36 }, requestRender: () => {} },
+              mockTheme,
+              { matches: () => false },
+              () => resolve(),
+            ) as SettingsOverlay;
+            try {
+              comp.handleInput("\t");
+              for (const ch of "remote_machines") comp.handleInput(ch);
+              comp.handleInput("\r");
 
               // Press 'a' to push in-overlay Add remote machine form.
               comp.handleInput("a");
@@ -883,92 +988,147 @@ describe("remote_machines settings TUI submenu (#1895)", () => {
 
     await openSettingsTui(ctxStub, piStub);
     assert.equal(openCount, 1);
-    assert.match(renderedList, /Remote machines \(Rex\)/);
-    assert.match(renderedList, /Esc back/);
     assert.match(renderedAddForm, /Add remote machine/);
     assert.match(renderedBackInList, /Remote machines \(Rex\)/);
     assert.doesNotMatch(renderedBackInList, /Add remote machine/);
     assert.match(renderedBackInSettings, /remote_machines/);
   });
 
-  it("openSettingsTui stays open and shows inline status banner when remote machines event is unhandled or errors", async () => {
+  it("openSettingsTui shows unavailable warning banner when remote machines event is unhandled", async () => {
+    const { openCount, hasEmbeddedAfterEnter, renderedBanner } = await runOpenRemoteMachinesEvent(() => {});
+    assert.equal(openCount, 1);
+    assert.equal(hasEmbeddedAfterEnter, false);
+    assert.match(renderedBanner, /⚠.*Remote machines manager unavailable/);
+  });
+
+  it("openSettingsTui shows inline warning banner when remote machines event returns disabled error", async () => {
+    const { openCount, hasEmbeddedAfterEnter, renderedBanner } = await runOpenRemoteMachinesEvent((payload) => {
+      payload.handled = true;
+      payload.error = "Remote machines are disabled — enable remote_machines_enabled first";
+      payload.errorLevel = "warning";
+    });
+    assert.equal(openCount, 1);
+    assert.equal(hasEmbeddedAfterEnter, false);
+    assert.match(renderedBanner, /⚠.*Remote machines are disabled/);
+  });
+
+  it("openSettingsTui shows inline error banner when remote machines event returns auth error", async () => {
+    const { openCount, hasEmbeddedAfterEnter, renderedBanner } = await runOpenRemoteMachinesEvent((payload) => {
+      payload.handled = true;
+      payload.error = "Hub authentication failed — invalid pi_ws_hub_token";
+      payload.errorLevel = "error";
+    });
+    assert.equal(openCount, 1);
+    assert.equal(hasEmbeddedAfterEnter, false);
+    assert.match(renderedBanner, /✖.*Hub authentication failed/);
+  });
+
+  it("refreshAfterExternalChange calls refresh on an open embedded Remote Machines view", async () => {
     const { initTheme } = await import("@earendil-works/pi-coding-agent");
     initTheme();
+    let refreshCalls = 0;
+
+    const overlay = new SettingsOverlay(
+      { terminal: { rows: 30 }, requestRender: () => {} } as any,
+      mockTheme as any,
+      projectDir,
+      undefined,
+      "global",
+      () => {},
+      () => {},
+      undefined,
+      {
+        createRemoteMachinesView: () => ({
+          component: {
+            render: () => ["Embedded Remote Machines Mock"],
+            handleInput: () => {},
+            invalidate: () => {},
+            refresh: () => { refreshCalls += 1; },
+            dispose: () => {},
+          },
+        }),
+      },
+    );
+
+    try {
+      for (const ch of "remote_machines") overlay.handleInput(ch);
+      overlay.handleInput("\r");
+      assert.equal(overlay.hasEmbeddedView, true);
+
+      overlay.refreshAfterExternalChange("Imported 1 host", "info");
+      assert.equal(refreshCalls, 1);
+    } finally {
+      overlay.dispose?.();
+    }
+  });
+
+  it("emits orchestrator:settings-changed when embedded onMutated fires after Esc returned to Settings", async () => {
+    const { initTheme } = await import("@earendil-works/pi-coding-agent");
+    initTheme();
+    const { mintRemoteMachineToken } = await import("../../../extensions/shared/remote-machines.js");
     const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
 
-    const cases: Array<{
-      name: string;
-      handleEvent: (payload: OpenRemoteMachinesEventPayload) => void;
-      expectedBanner: RegExp;
-    }> = [
+    const changedKeys: string[] = [];
+    let capturedEmbed: OpenRemoteMachinesEventPayload["embed"] | undefined;
+
+    const overlay = new SettingsOverlay(
+      { terminal: { rows: 30 }, requestRender: () => {} } as any,
+      mockTheme as any,
+      projectDir,
+      undefined,
+      "global",
+      () => {},
+      () => {},
+      (key) => changedKeys.push(key),
       {
-        name: "unhandled",
-        handleEvent: () => {},
-        expectedBanner: /Remote machines manager unavailable/,
+        createRemoteMachinesView: (embed) => {
+          capturedEmbed = embed;
+          return {
+            component: {
+              render: () => ["Embedded Remote Machines Mock"],
+              handleInput: (key: string) => {
+                if (key === "\x1b") embed.onClose();
+              },
+              invalidate: () => {},
+              dispose: () => {},
+            },
+          };
+        },
       },
-      {
-        name: "handled warning error",
-        handleEvent: (payload) => {
-          payload.handled = true;
-          payload.error = "Remote machines hub offline — check pi-ws-server";
-          payload.errorLevel = "warning";
-        },
-        expectedBanner: /Remote machines hub offline/,
-      },
-    ];
+    );
 
-    for (const tc of cases) {
-      let openCount = 0;
-      let renderedBanner = "";
-      let hasEmbeddedAfterEnter: boolean | undefined;
+    try {
+      for (const ch of "remote_machines") overlay.handleInput(ch);
+      overlay.handleInput("\r");
+      assert.equal(overlay.hasEmbeddedView, true);
 
-      const piStub = {
-        events: {
-          emit: (channel: string, data: unknown) => {
-            if (channel === OPEN_REMOTE_MACHINES_EVENT) {
-              tc.handleEvent(data as OpenRemoteMachinesEventPayload);
-            }
-          },
-        },
-      } as any;
+      // Press Esc while an async save is still in flight -> closes embedded view back to Settings.
+      overlay.handleInput("\x1b");
+      assert.equal(overlay.hasEmbeddedView, false);
+      assert.deepEqual(changedKeys, []);
 
-      const ctxStub = {
-        cwd: projectDir,
-        hasUI: true,
-        mode: "tui",
-        ui: {
-          notify: () => {},
-          custom: async (factory: any) => {
-            openCount++;
-            await new Promise<void>((resolve) => {
-              const comp = factory(
-                { terminal: { rows: 30 }, requestRender: () => {} },
-                mockTheme,
-                { matches: () => false },
-                () => resolve(),
-              ) as SettingsOverlay;
-              try {
-                comp.handleInput("\t");
-                for (const ch of "remote_machines") comp.handleInput(ch);
-                comp.handleInput("\r");
+      // Simulate the in-flight save persisting a machine and invoking onMutated after Esc.
+      const { tokenHash } = mintRemoteMachineToken();
+      const saved = updateSetting(projectDir, "global", "remote_machines", [{
+        alias: "late-box",
+        host: "100.64.0.99",
+        port: 22,
+        user: "dev",
+        backend: "podman",
+        maxPeers: 2,
+        enabled: true,
+        tokenHash,
+        createdAt: new Date().toISOString(),
+      }]);
+      assert.equal(saved.ok, true);
 
-                hasEmbeddedAfterEnter = comp.hasEmbeddedView;
-                renderedBanner = stripAnsi(comp.render(140).join("\n"));
+      capturedEmbed?.onMutated?.();
 
-                comp.handleInput("\x1b");
-                comp.handleInput("\x1b");
-              } finally {
-                comp.dispose?.();
-              }
-            });
-          },
-        },
-      } as any;
-
-      await openSettingsTui(ctxStub, piStub);
-      assert.equal(openCount, 1, `expected single open for case "${tc.name}"`);
-      assert.equal(hasEmbeddedAfterEnter, false, `expected hasEmbeddedView=false for case "${tc.name}"`);
-      assert.match(renderedBanner, tc.expectedBanner, `expected status banner for case "${tc.name}"`);
+      assert.deepEqual(changedKeys, ["remote_machines"]);
+      const rendered = stripAnsi(overlay.render(120).join("\n"));
+      assert.match(rendered, /1 machine\(s\)/);
+    } finally {
+      overlay.dispose?.();
     }
   });
 

@@ -14,6 +14,7 @@ import {
   buildAddMachineFormFields,
   buildEditMachineFormFields,
   createAddMachineFormView,
+  createComsMachinesComponent,
   createEditMachineFormView,
   openComsMachinesOverlay,
   parseAddMachineFormValues,
@@ -744,16 +745,22 @@ async function flushAsync(turns = 8): Promise<void> {
 }
 
 describe("Add remote machine explicit-save form (#1962, #2031)", () => {
-  it("defaults SSH port to 22, omits backend field, and sets backend to 'podman' on Save row", () => {
+  it("omits backend field from Add machine form fields", () => {
     const fields = buildAddMachineFormFields("dev");
     assert.deepEqual(
       fields.map((f) => f.key),
       ["alias", "host", "port", "user", "maxPeers", "identityFile"],
     );
     assert.equal(fields.some((f) => /backend|native/i.test(f.key) || /backend|native/i.test(f.label)), false);
+  });
+
+  it("defaults SSH port to 22 in Add machine form", () => {
+    const fields = buildAddMachineFormFields("dev");
     assert.equal(fields.find((f) => f.key === "port")?.value, 22);
     assert.equal(fields.find((f) => f.key === "user")?.value, "dev");
+  });
 
+  it("sets backend to 'podman' when committing Add form via Save row", () => {
     const saved: AddRemoteMachineInput[] = [];
     let cancelled = 0;
     const form = createAddMachineFormView(fakeTheme(), {
@@ -787,7 +794,7 @@ describe("Add remote machine explicit-save form (#1962, #2031)", () => {
     });
   });
 
-  it("accepts custom valid SSH port, user, maxPeers, and identityFile and commits once on Ctrl+S", () => {
+  it("commits custom Add machine field values once on Ctrl+S", () => {
     const saved: AddRemoteMachineInput[] = [];
     const form = createAddMachineFormView(fakeTheme(), {
       defaultUser: "dev",
@@ -838,8 +845,9 @@ describe("Add remote machine explicit-save form (#1962, #2031)", () => {
       maxPeers: 8,
       identityFile: "/home/me/.ssh/id_ed25519",
     });
+  });
 
-    // Also verify parseAddMachineFormValues trims and omits empty identityFile
+  it("parseAddMachineFormValues normalizes trimmed fields with blank identityFile omitted", () => {
     assert.deepEqual(
       parseAddMachineFormValues({
         alias: " box-1 ",
@@ -860,7 +868,7 @@ describe("Add remote machine explicit-save form (#1962, #2031)", () => {
     );
   });
 
-  it("rejects invalid SSH ports and invalid aliases inline without calling onSave", () => {
+  it("rejects invalid SSH ports inline without calling onSave", () => {
     for (const badPort of ["0", "65536", "abc", "22.5"]) {
       const saved: AddRemoteMachineInput[] = [];
       const form = createAddMachineFormView(fakeTheme(), {
@@ -885,7 +893,9 @@ describe("Add remote machine explicit-save form (#1962, #2031)", () => {
       const rendered = stripAnsi(form.render(100).join("\n"));
       assert.match(rendered, /⚠/, `expected inline validation error for bad port "${badPort}"`);
     }
+  });
 
+  it("rejects invalid aliases inline without calling onSave", () => {
     for (const badAlias of ["", "Bad Alias!", "-leading-dash"]) {
       const saved: AddRemoteMachineInput[] = [];
       const form = createAddMachineFormView(fakeTheme(), {
@@ -1043,7 +1053,7 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
     return { customCallCount, inputCallCount };
   }
 
-  it("prefills all 6 edit fields and preserves unchanged fields when editing only Max Peers + Ctrl+S", () => {
+  it("prefills all 6 fields in buildEditMachineFormFields", () => {
     const existing: RemoteMachineView = {
       ...sampleMachine,
       identityFile: "/home/me/.ssh/id_ed25519",
@@ -1061,8 +1071,14 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
         { key: "identityFile", label: "SSH Identity File", value: "/home/me/.ssh/id_ed25519" },
       ],
     );
+  });
 
-    // Unchanged values omit nextAlias and identityFile
+  it("parseEditMachineFormValues omits unchanged nextAlias or identityFile", () => {
+    const existing: RemoteMachineView = {
+      ...sampleMachine,
+      identityFile: "/home/me/.ssh/id_ed25519",
+    };
+
     assert.deepEqual(
       parseEditMachineFormValues(existing, {
         alias: "gpu-box",
@@ -1080,7 +1096,13 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
         maxPeers: 4,
       },
     );
+  });
 
+  it("preserves unchanged fields when saving only edited Max Peers on Ctrl+S", () => {
+    const existing: RemoteMachineView = {
+      ...sampleMachine,
+      identityFile: "/home/me/.ssh/id_ed25519",
+    };
     const saved: UpdateRemoteMachineInput[] = [];
     const form = createEditMachineFormView(fakeTheme(), existing, {
       onSave: (input) => saved.push(input),
@@ -1106,7 +1128,55 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
     assert.equal("identityFile" in saved[0], false);
   });
 
-  it("modifies all edit fields and clears identityFile via empty value or '-'", () => {
+  it("commits updated Edit form fields on Ctrl+S", () => {
+    const saved: UpdateRemoteMachineInput[] = [];
+    const form = createEditMachineFormView(fakeTheme(), sampleMachine, {
+      onSave: (input) => saved.push(input),
+      onCancel: () => {},
+    });
+
+    // Alias
+    form.handleInput("\r");
+    form.handleInput("\x15");
+    sendKeys(form, "gpu-box-2");
+    form.handleInput("\r");
+    // Host
+    form.handleInput("\x1b[B");
+    form.handleInput("\r");
+    form.handleInput("\x15");
+    sendKeys(form, "10.0.0.99");
+    form.handleInput("\r");
+    // Port
+    form.handleInput("\x1b[B");
+    form.handleInput("\r");
+    form.handleInput("\x15");
+    sendKeys(form, "2200");
+    form.handleInput("\r");
+    // User
+    form.handleInput("\x1b[B");
+    form.handleInput("\r");
+    form.handleInput("\x15");
+    sendKeys(form, "ops");
+    form.handleInput("\r");
+    // Max Peers
+    form.handleInput("\x1b[B");
+    form.handleInput("\r");
+    form.handleInput("\x15");
+    sendKeys(form, "10");
+    form.handleInput("\x13");
+
+    assert.equal(saved.length, 1);
+    assert.deepEqual(saved[0], {
+      alias: "gpu-box",
+      nextAlias: "gpu-box-2",
+      host: "10.0.0.99",
+      port: 2200,
+      user: "ops",
+      maxPeers: 10,
+    });
+  });
+
+  it("clears identityFile when Edit form submits empty value or '-'", () => {
     const existing: RemoteMachineView = {
       ...sampleMachine,
       identityFile: "/home/me/.ssh/id_ed25519",
@@ -1119,52 +1189,14 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
         onCancel: () => {},
       });
 
-      // Alias
-      form.handleInput("\r");
-      form.handleInput("\x15");
-      sendKeys(form, "gpu-box-2");
-      form.handleInput("\r");
-      // Host
-      form.handleInput("\x1b[B");
-      form.handleInput("\r");
-      form.handleInput("\x15");
-      sendKeys(form, "10.0.0.99");
-      form.handleInput("\r");
-      // Port
-      form.handleInput("\x1b[B");
-      form.handleInput("\r");
-      form.handleInput("\x15");
-      sendKeys(form, "2200");
-      form.handleInput("\r");
-      // User
-      form.handleInput("\x1b[B");
-      form.handleInput("\r");
-      form.handleInput("\x15");
-      sendKeys(form, "ops");
-      form.handleInput("\r");
-      // Max Peers
-      form.handleInput("\x1b[B");
-      form.handleInput("\r");
-      form.handleInput("\x15");
-      sendKeys(form, "10");
-      form.handleInput("\r");
-      // SSH Identity File -> clear via empty or "-" then Ctrl+S
-      form.handleInput("\x1b[B");
+      for (let i = 0; i < 5; i++) form.handleInput("\x1b[B");
       form.handleInput("\r");
       form.handleInput("\x15");
       if (clearInput) sendKeys(form, clearInput);
       form.handleInput("\x13");
 
       assert.equal(saved.length, 1, `expected single save for clearInput="${clearInput}"`);
-      assert.deepEqual(saved[0], {
-        alias: "gpu-box",
-        nextAlias: "gpu-box-2",
-        host: "10.0.0.99",
-        port: 2200,
-        user: "ops",
-        maxPeers: 10,
-        identityFile: "",
-      });
+      assert.equal(saved[0]?.identityFile, "");
     }
   });
 
@@ -1187,11 +1219,11 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
     assert.equal(saved.length, 0);
   });
 
-  it("'m' pushes Edit InOverlayFormView, saves maxPeers=8 via one updateMachine call, and stays in same overlay", async () => {
+  it("submits updated maxPeers via updateMachine on Ctrl+S from Edit form", async () => {
     const updatedInputs: UpdateRemoteMachineInput[] = [];
     let currentMachine = { ...sampleMachine };
 
-    const { customCallCount, inputCallCount } = await driveSingleOverlay(
+    await driveSingleOverlay(
       makeDeps({
         listMachines: () => [currentMachine],
         updateMachine: async (input) => {
@@ -1214,16 +1246,10 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
         sendKeys(comp, "8");
         comp.handleInput?.("\x13");
         await flushAsync();
-
-        const afterSave = renderText();
-        assert.match(afterSave, /Remote machines \(Rex\)/);
-        assert.match(afterSave, /maxPeers=8/);
         comp.handleInput?.("\x1b");
       },
     );
 
-    assert.equal(customCallCount, 1);
-    assert.equal(inputCallCount, 0);
     assert.equal(updatedInputs.length, 1);
     assert.deepEqual(updatedInputs[0], {
       alias: "gpu-box",
@@ -1234,7 +1260,70 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
     });
   });
 
-  it("'x' pushes typed-alias InOverlayConfirmView, cancels on Esc, removes on exact alias, and is no-op on empty list", async () => {
+  it("keeps the single overlay open after saving an Edit form", async () => {
+    let currentMachine = { ...sampleMachine };
+    let afterSave = "";
+
+    const { customCallCount, inputCallCount } = await driveSingleOverlay(
+      makeDeps({
+        listMachines: () => [currentMachine],
+        updateMachine: async (input) => {
+          currentMachine = { ...currentMachine, maxPeers: input.maxPeers ?? currentMachine.maxPeers };
+          return {
+            ok: true,
+            machine: currentMachine,
+            sync: { attempted: false, ok: true },
+          };
+        },
+      }),
+      async (comp, renderText) => {
+        comp.handleInput?.("m");
+        for (let i = 0; i < 4; i++) comp.handleInput?.("\x1b[B");
+        comp.handleInput?.("\r");
+        comp.handleInput?.("\x15");
+        sendKeys(comp, "8");
+        comp.handleInput?.("\x13");
+        await flushAsync();
+
+        afterSave = renderText();
+        comp.handleInput?.("\x1b");
+      },
+    );
+
+    assert.equal(customCallCount, 1);
+    assert.equal(inputCallCount, 0);
+    assert.match(afterSave, /Remote machines \(Rex\)/);
+    assert.match(afterSave, /maxPeers=8/);
+  });
+
+  it("'x' cancels machine removal confirm view on Esc", async () => {
+    const removedAliases: string[] = [];
+
+    const { customCallCount, inputCallCount } = await driveSingleOverlay(
+      makeDeps({
+        removeMachine: async (alias) => {
+          removedAliases.push(alias);
+          return { ok: true, alias, revokedTokens: 1, disconnectedPeers: 0 };
+        },
+      }),
+      async (comp, renderText) => {
+        comp.handleInput?.("x");
+        const confirmView = renderText();
+        assert.match(confirmView, /Remove remote machine/);
+        assert.match(confirmView, /Type "gpu-box" to confirm/);
+
+        comp.handleInput?.("\x1b");
+        assert.match(renderText(), /Machine removal cancelled/);
+        comp.handleInput?.("\x1b");
+      },
+    );
+
+    assert.equal(customCallCount, 1);
+    assert.equal(inputCallCount, 0);
+    assert.equal(removedAliases.length, 0);
+  });
+
+  it("'x' removes machine when exact alias is confirmed", async () => {
     const removedAliases: string[] = [];
     let machines: RemoteMachineView[] = [sampleMachine];
 
@@ -1248,33 +1337,14 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
         },
       }),
       async (comp, renderText) => {
-        // Push confirm view and cancel with Esc
-        comp.handleInput?.("x");
-        const confirmView = renderText();
-        assert.match(confirmView, /Remove remote machine/);
-        assert.match(confirmView, /Type "gpu-box" to confirm/);
-
-        comp.handleInput?.("\x1b");
-        assert.match(renderText(), /Machine removal cancelled/);
-        assert.equal(removedAliases.length, 0);
-
-        // Push confirm view again and type exact alias + Enter
         comp.handleInput?.("x");
         sendKeys(comp, "gpu-box");
         comp.handleInput?.("\r");
         await flushAsync();
 
-        assert.deepEqual(removedAliases, ["gpu-box"]);
         const afterRemove = renderText();
         assert.match(afterRemove, /Removed remote machine "gpu-box"/);
         assert.match(afterRemove, /0 machines/);
-
-        // 'x' on empty list is a no-op (remains on list, does not open confirm)
-        comp.handleInput?.("x");
-        const afterEmptyX = renderText();
-        assert.match(afterEmptyX, /Remote machines \(Rex\)/);
-        assert.doesNotMatch(afterEmptyX, /Remove remote machine/);
-
         comp.handleInput?.("\x1b");
       },
     );
@@ -1284,7 +1354,23 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
     assert.deepEqual(removedAliases, ["gpu-box"]);
   });
 
-  it("'r' pushes InOverlayConfirmView for token rotation (Esc cancels, exact alias rotates)", async () => {
+  it("'x' is a no-op when machine list is empty", async () => {
+    const { customCallCount, inputCallCount } = await driveSingleOverlay(
+      makeDeps({ listMachines: () => [] }),
+      async (comp, renderText) => {
+        comp.handleInput?.("x");
+        const afterEmptyX = renderText();
+        assert.match(afterEmptyX, /Remote machines \(Rex\)/);
+        assert.doesNotMatch(afterEmptyX, /Remove remote machine/);
+        comp.handleInput?.("\x1b");
+      },
+    );
+
+    assert.equal(customCallCount, 1);
+    assert.equal(inputCallCount, 0);
+  });
+
+  it("'r' cancels token rotation confirm view on Esc", async () => {
     const rotatedAliases: string[] = [];
 
     const { customCallCount, inputCallCount } = await driveSingleOverlay(
@@ -1302,14 +1388,31 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
 
         comp.handleInput?.("\x1b");
         assert.match(renderText(), /Token rotation cancelled/);
-        assert.equal(rotatedAliases.length, 0);
+        comp.handleInput?.("\x1b");
+      },
+    );
 
+    assert.equal(customCallCount, 1);
+    assert.equal(inputCallCount, 0);
+    assert.equal(rotatedAliases.length, 0);
+  });
+
+  it("'r' rotates bearer token when exact alias is confirmed", async () => {
+    const rotatedAliases: string[] = [];
+
+    const { customCallCount, inputCallCount } = await driveSingleOverlay(
+      makeDeps({
+        rotateMachineToken: async (alias) => {
+          rotatedAliases.push(alias);
+          return { ok: true, machine: sampleMachine, disconnectedPeers: 1 };
+        },
+      }),
+      async (comp, renderText) => {
         comp.handleInput?.("r");
         sendKeys(comp, "gpu-box");
         comp.handleInput?.("\r");
         await flushAsync();
 
-        assert.deepEqual(rotatedAliases, ["gpu-box"]);
         assert.match(renderText(), /Rotated token for "gpu-box"/);
         comp.handleInput?.("\x1b");
       },
@@ -1320,7 +1423,7 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
     assert.deepEqual(rotatedAliases, ["gpu-box"]);
   });
 
-  it("'Enter' pushes OverlayScrollDetail with async inspectRexPeers update and Esc pops back to list", async () => {
+  it("'Enter' loads async inspectRexPeers output into machine detail view", async () => {
     const inspectCalls: string[] = [];
 
     const { customCallCount, inputCallCount } = await driveSingleOverlay(
@@ -1348,11 +1451,24 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
         assert.match(initialDetail, /10\.0\.0\.42/);
 
         await flushAsync();
-        const loadedDetail = renderText();
-        assert.match(loadedDetail, /worker-alpha/);
+        assert.match(renderText(), /worker-alpha/);
         assert.deepEqual(inspectCalls, ["gpu-box"]);
+        comp.handleInput?.("\x1b");
+        comp.handleInput?.("\x1b");
+      },
+    );
 
-        // Esc pops back to list without closing overlay
+    assert.equal(customCallCount, 1);
+    assert.equal(inputCallCount, 0);
+  });
+
+  it("Esc pops machine detail view back to list within single overlay", async () => {
+    const { customCallCount, inputCallCount } = await driveSingleOverlay(
+      makeDeps(),
+      async (comp, renderText) => {
+        comp.handleInput?.("\r");
+        assert.match(renderText(), /10\.0\.0\.42/);
+
         comp.handleInput?.("\x1b");
         assert.match(renderText(), /Remote machines \(Rex\)/);
         comp.handleInput?.("\x1b");
@@ -1363,7 +1479,7 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
     assert.equal(inputCallCount, 0);
   });
 
-  it("'t' pushes OverlayScrollDetail for hub token and Esc pops back to list without closing overlay", async () => {
+  it("'t' opens hub token detail view inside single overlay", async () => {
     const { customCallCount, inputCallCount } = await driveSingleOverlay(
       makeDeps({
         getHubToken: () => "pihub_visible_9999",
@@ -1374,6 +1490,23 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
         const tokenView = renderText();
         assert.match(tokenView, /Hub Token/);
         assert.match(tokenView, /pihub_visible_9999/);
+        comp.handleInput?.("\x1b");
+        comp.handleInput?.("\x1b");
+      },
+    );
+
+    assert.equal(customCallCount, 1);
+    assert.equal(inputCallCount, 0);
+  });
+
+  it("Esc pops hub token detail view back to machine list", async () => {
+    const { customCallCount, inputCallCount } = await driveSingleOverlay(
+      makeDeps({
+        getHubToken: () => "pihub_visible_9999",
+      }),
+      async (comp, renderText) => {
+        comp.handleInput?.("t");
+        assert.match(renderText(), /Hub Token/);
 
         comp.handleInput?.("\x1b");
         assert.match(renderText(), /Remote machines \(Rex\)/);
@@ -1385,7 +1518,7 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
     assert.equal(inputCallCount, 0);
   });
 
-  it("'p' runs probeMachine, pushes OverlayScrollDetail with probe summary, and Esc pops back showing probe:ok", async () => {
+  it("'p' runs probeMachine into probe summary detail view", async () => {
     const probeCalls: string[] = [];
 
     const { customCallCount, inputCallCount } = await driveSingleOverlay(
@@ -1400,8 +1533,24 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
         await flushAsync();
 
         assert.deepEqual(probeCalls, ["gpu-box"]);
-        const probeDetail = renderText();
-        assert.match(probeDetail, /Probe gpu-box — OK/);
+        assert.match(renderText(), /Probe gpu-box — OK/);
+        comp.handleInput?.("\x1b");
+        comp.handleInput?.("\x1b");
+      },
+    );
+
+    assert.equal(customCallCount, 1);
+    assert.equal(inputCallCount, 0);
+  });
+
+  it("Esc pops probe detail view back to list showing probe:ok", async () => {
+    const { customCallCount, inputCallCount } = await driveSingleOverlay(
+      makeDeps({
+        probeMachine: async (alias) => makeProbeOk(makeMachine({ alias })),
+      }),
+      async (comp, renderText) => {
+        comp.handleInput?.("p");
+        await flushAsync();
 
         comp.handleInput?.("\x1b");
         const listAfterProbe = renderText();
@@ -1415,7 +1564,42 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
     assert.equal(inputCallCount, 0);
   });
 
-  it("'u' with restart_required (active_peers) pushes Force Restart confirm view and calls syncRex with forceRestart=true", async () => {
+  it("'u' opens Force Restart confirm view when syncRex reports active_peers", async () => {
+    const { customCallCount, inputCallCount } = await driveSingleOverlay(
+      makeDeps({
+        syncRex: async (alias) => ({
+          ok: false,
+          alias,
+          target: "worker@10.0.0.42:2222",
+          status: "restart_required",
+          reason: "active_peers",
+          localVersion: "1.2.0",
+          remoteVersionBefore: "1.1.0",
+          remoteVersionAfter: "1.1.0",
+          channel: "stable",
+          restarted: false,
+          activePeers: ["peer-1"],
+          durationMs: 12,
+        }),
+      }),
+      async (comp, renderText) => {
+        comp.handleInput?.("u");
+        await flushAsync();
+
+        const confirmView = renderText();
+        assert.match(confirmView, /Force restart Rex/);
+        assert.match(confirmView, /peer-1/);
+        assert.match(confirmView, /Type "gpu-box" to confirm/);
+        comp.handleInput?.("\x1b");
+        comp.handleInput?.("\x1b");
+      },
+    );
+
+    assert.equal(customCallCount, 1);
+    assert.equal(inputCallCount, 0);
+  });
+
+  it("confirming Force Restart calls syncRex with forceRestart=true", async () => {
     const syncRexCalls: Array<{ alias: string; forceRestart?: boolean }> = [];
 
     const { customCallCount, inputCallCount } = await driveSingleOverlay(
@@ -1457,11 +1641,6 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
         comp.handleInput?.("u");
         await flushAsync();
 
-        const confirmView = renderText();
-        assert.match(confirmView, /Force restart Rex/);
-        assert.match(confirmView, /peer-1/);
-        assert.match(confirmView, /Type "gpu-box" to confirm/);
-
         sendKeys(comp, "gpu-box");
         comp.handleInput?.("\r");
         await flushAsync();
@@ -1479,6 +1658,195 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
 
     assert.equal(customCallCount, 1);
     assert.equal(inputCallCount, 0);
+  });
+
+  it("ignores stale initial listMachines resolution after a newer refreshData", async () => {
+    let resolveInitial!: (machines: RemoteMachineView[]) => void;
+    let listCallCount = 0;
+    const newMachine: RemoteMachineView = {
+      ...sampleMachine,
+      alias: "fresh-box",
+      host: "10.0.0.88",
+    };
+
+    const comp = createComsMachinesComponent(
+      fakeTui({ rows: 36 }),
+      fakeTheme(),
+      fakeKeybindings(),
+      makeDeps({
+        listMachines: () => {
+          listCallCount += 1;
+          if (listCallCount === 1) {
+            return new Promise<RemoteMachineView[]>((resolve) => {
+              resolveInitial = resolve;
+            });
+          }
+          return [newMachine];
+        },
+        addMachine: async () => ({ ok: true, machine: newMachine }),
+      }),
+      { onClose: () => {} },
+    );
+
+    try {
+      // Trigger addMachine -> refreshData resolves with [newMachine] before initial listMachines resolves.
+      comp.handleInput?.("a");
+      comp.handleInput?.("\r");
+      sendKeys(comp, "fresh-box");
+      comp.handleInput?.("\r");
+      comp.handleInput?.("\x1b[B");
+      comp.handleInput?.("\r");
+      sendKeys(comp, "10.0.0.88");
+      comp.handleInput?.("\x13");
+      await flushAsync();
+
+      assert.match(stripAnsi(comp.render(120).join("\n")), /fresh-box/);
+
+      // Resolve stale initial listMachines with [] and verify fresh-box is preserved.
+      resolveInitial([]);
+      await flushAsync();
+
+      const rendered = stripAnsi(comp.render(120).join("\n"));
+      assert.match(rendered, /fresh-box/);
+    } finally {
+      comp.dispose?.();
+    }
+  });
+
+  it("auto-imports Rex hosts when createComsMachinesComponent sets autoImportOnOpen", async () => {
+    const importCalls: Array<{ auto?: boolean; aliases?: string[] } | undefined> = [];
+    let mutatedCount = 0;
+    const importedMachine: RemoteMachineView = {
+      ...sampleMachine,
+      alias: "rex-studio",
+      host: "10.0.0.55",
+      enabled: false,
+      rexImported: true,
+    };
+    let machines: RemoteMachineView[] = [];
+
+    const comp = createComsMachinesComponent(
+      fakeTui({ rows: 36 }),
+      fakeTheme(),
+      fakeKeybindings(),
+      makeDeps({
+        listMachines: () => machines,
+        importFromRex: async (opts) => {
+          importCalls.push(opts);
+          machines = [importedMachine];
+          return { ok: true, imported: [importedMachine], skipped: [] };
+        },
+      }),
+      {
+        autoImportOnOpen: true,
+        initialMachines: [],
+        onMutated: () => { mutatedCount += 1; },
+        onClose: () => {},
+      },
+    );
+
+    try {
+      await flushAsync();
+      assert.deepEqual(importCalls, [{ auto: true }]);
+      assert.equal(mutatedCount, 1);
+      const rendered = stripAnsi(comp.render(140).join("\n"));
+      assert.match(rendered, /rex-studio/);
+      assert.match(rendered, /Imported 1 remote Rex machine \(disabled\)/);
+    } finally {
+      comp.dispose?.();
+    }
+  });
+
+  it("invokes onMutated when a save completes after Esc closes the component", async () => {
+    let resolveAdd!: (outcome: { ok: true; machine: RemoteMachineView }) => void;
+    let mutatedCount = 0;
+    let closedCount = 0;
+    const addedMachine: RemoteMachineView = {
+      ...sampleMachine,
+      alias: "async-box",
+      host: "10.0.0.77",
+    };
+
+    const comp = createComsMachinesComponent(
+      fakeTui({ rows: 36 }),
+      fakeTheme(),
+      fakeKeybindings(),
+      makeDeps({
+        listMachines: () => [],
+        addMachine: () =>
+          new Promise((resolve) => {
+            resolveAdd = resolve;
+          }),
+      }),
+      {
+        initialMachines: [],
+        onMutated: () => { mutatedCount += 1; },
+        onClose: () => {
+          closedCount += 1;
+          comp.dispose?.();
+        },
+      },
+    );
+
+    try {
+      comp.handleInput?.("a");
+      comp.handleInput?.("\r");
+      sendKeys(comp, "async-box");
+      comp.handleInput?.("\r");
+      comp.handleInput?.("\x1b[B");
+      comp.handleInput?.("\r");
+      sendKeys(comp, "10.0.0.77");
+      comp.handleInput?.("\x13");
+
+      // Press Esc while addMachine is still in flight to close and dispose the component.
+      comp.handleInput?.("\x1b");
+      assert.equal(closedCount, 1);
+      assert.equal(mutatedCount, 0);
+
+      resolveAdd({ ok: true, machine: addedMachine });
+      await flushAsync();
+      assert.equal(mutatedCount, 1);
+    } finally {
+      comp.dispose?.();
+    }
+  });
+
+  it("degrades cleanly when getHubToken throws during overlay open", async () => {
+    const syncComp = createComsMachinesComponent(
+      fakeTui({ rows: 36 }),
+      fakeTheme(),
+      fakeKeybindings(),
+      makeDeps({
+        getHubToken: () => {
+          throw new Error("token store unavailable");
+        },
+      }),
+      { onClose: () => {} },
+    );
+    try {
+      syncComp.handleInput?.("t");
+      assert.match(stripAnsi(syncComp.render(120).join("\n")), /\(unset\)/);
+    } finally {
+      syncComp.dispose?.();
+    }
+
+    let overlayTokenText = "";
+    const { customCallCount } = await driveSingleOverlay(
+      makeDeps({
+        getHubToken: async () => {
+          throw new Error("token lookup rejected");
+        },
+      }),
+      async (comp, renderText) => {
+        comp.handleInput?.("t");
+        overlayTokenText = renderText();
+        comp.handleInput?.("\x1b");
+        comp.handleInput?.("\x1b");
+      },
+    );
+
+    assert.equal(customCallCount, 1);
+    assert.match(overlayTokenText, /\(unset\)/);
   });
 });
 
