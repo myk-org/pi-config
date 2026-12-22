@@ -13,9 +13,9 @@ import * as fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { hyperlink } from "@earendil-works/pi-tui";
+import { resolvePackageRoot } from "../shared/package-root.js";
 import {
   registerDaemonCommand,
   subscribeDaemonSettingsChanged,
@@ -131,9 +131,7 @@ export function resolveStatuspageLockfilePath(homeDir?: string): string {
 /** Resolve path to `scripts/statuspage/statuspage_server.py`. */
 export function resolveStatuspageServerScript(): string {
   return path.resolve(
-    path.dirname(fileURLToPath(import.meta.url)),
-    "..",
-    "..",
+    resolvePackageRoot(import.meta.url),
     "scripts",
     "statuspage",
     "statuspage_server.py",

@@ -58,7 +58,7 @@ import { Type } from "typebox";
 import { existsSync, promises as fsPromises } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { resolvePackageRoot } from "../shared/package-root.js";
 import { REMOTE_MACHINES_DISABLED_HINT, clearSettingsCache, ensurePiWsHubToken, getCachedSettingsLayers, getSetting, isRemoteMachinesEnabled, resolveEffectiveOutsideCwdAccess } from "../orchestrator/project-settings.js";
 import { authorizeInteractiveTuiSettingsMutation, buildSettingsRpcSessionBinding, mintSettingsRpcAuth, mutateSetting, type SettingsMutationProof } from "../orchestrator/settings-authority.js";
 import type { OpenRemoteMachinesEventPayload } from "../orchestrator/settings-tui.js";
@@ -4487,9 +4487,8 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             return await launchRemoteOnMachine(targetMachine, slotRes.slot?.token ?? null);
         }
 
-        const here = path.dirname(fileURLToPath(import.meta.url));
         const supervisor = [
-            path.join(here, "..", "..", "scripts", "coms-peer-supervisor.mjs"),
+            path.join(resolvePackageRoot(import.meta.url), "scripts", "coms-peer-supervisor.mjs"),
             path.join(resolvePiAgentDir(), "npm", "node_modules", "pi-orchestrator-config", "scripts", "coms-peer-supervisor.mjs"),
             path.join(liveCtx?.cwd || process.cwd(), "scripts", "coms-peer-supervisor.mjs"),
         ].map(candidate => path.resolve(candidate)).find(candidate => existsSync(candidate)) ?? "";

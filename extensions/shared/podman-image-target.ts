@@ -13,8 +13,8 @@ import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { resolvePackageRoot } from "./package-root.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -59,9 +59,7 @@ export function clearCachedHostPiVersion(): void {
   cachedHostPiVersionFailure = null;
 }
 
-export function resolvePackageRoot(moduleUrl: string = import.meta.url): string {
-  return path.resolve(path.dirname(fileURLToPath(moduleUrl)), "..", "..");
-}
+export { resolvePackageRoot };
 
 export function validateBaseImage(baseImage: unknown): { ok: true; value: string } | { ok: false; error: string } {
   if (typeof baseImage !== "string" || !baseImage.trim()) {

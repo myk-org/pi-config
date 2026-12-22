@@ -1128,4 +1128,63 @@ describe("development/deploy-extensions.sh statuspage restart", () => {
     assert.deepEqual(deployedPkg.dependencies, { ws: "^8.0.0" }, "must preserve installed dependencies");
     assert.deepEqual(deployedPkg.pi, { extensions: ["./extensions"], prompts: ["./prompts"] });
   });
+
+  it("atomically deploys content-addressed extensions-dist/<buildId>/ and prunes old <oldBuildId>/ dirs (#2048)", async () => {
+    const fixture = createDeployFixture();
+    mkdirSync(join(fixture.repoDir, "scripts"), { recursive: true });
+    writeFileSync(
+      join(fixture.repoDir, "scripts", "build-extensions.mjs"),
+      [
+        'import { mkdirSync, writeFileSync } from "node:fs";',
+        'mkdirSync("extensions-dist/bbbbbbbbbbbb/coms", { recursive: true });',
+        'writeFileSync("extensions-dist/package.json", "{\\n  \\"type\\": \\"module\\"\\n}\\n", "utf8");',
+        'writeFileSync("extensions-dist/bbbbbbbbbbbb/coms/index.js", "export default function () { return \\"v2\\"; }\\n", "utf8");',
+        'writeFileSync("extensions-dist/index.mjs", "export default async function () {}\\n", "utf8");',
+        'writeFileSync("extensions-dist/build-id.json", "{\\"buildId\\":\\"bbbbbbbbbbbb\\"}\\n", "utf8");',
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(fixture.repoDir, "package.json"),
+      JSON.stringify(
+        {
+          name: "pi-orchestrator-config",
+          type: "module",
+          scripts: { "build:extensions": "node scripts/build-extensions.mjs" },
+          pi: { extensions: ["./extensions-dist/index.mjs"] },
+        },
+        null,
+        2,
+      ) + "\n",
+      "utf8",
+    );
+    // Pre-populate previous content-addressed build dir in target pkgDir.
+    mkdirSync(join(fixture.pkgDir, "extensions-dist", "aaaaaaaaaaaa", "coms"), { recursive: true });
+    writeFileSync(
+      join(fixture.pkgDir, "extensions-dist", "aaaaaaaaaaaa", "coms", "index.js"),
+      'export default function () { return "v1"; }\n',
+      "utf8",
+    );
+    writeFileSync(
+      join(fixture.pkgDir, "extensions-dist", "build-id.json"),
+      '{"buildId":"aaaaaaaaaaaa"}\n',
+      "utf8",
+    );
+
+    const res = await runDeployAsync(fixture);
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    assert.equal(
+      existsSync(join(fixture.pkgDir, "extensions-dist", "aaaaaaaaaaaa")),
+      false,
+      "old <oldBuildId>/ directory must be pruned after atomic swap",
+    );
+    assert.equal(
+      readFileSync(join(fixture.pkgDir, "extensions-dist", "bbbbbbbbbbbb", "coms", "index.js"), "utf8"),
+      'export default function () { return "v2"; }\n',
+    );
+    assert.equal(
+      readFileSync(join(fixture.pkgDir, "extensions-dist", "build-id.json"), "utf8"),
+      '{"buildId":"bbbbbbbbbbbb"}\n',
+    );
+  });
 });

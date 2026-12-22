@@ -16,6 +16,7 @@ export const MIN_PI_VERSION = "1.11.0";
 
 const PI_PACKAGE_NAME = "@earendil-works/pi-coding-agent";
 const SEMVER_RE = /^\d+(?:\.\d+){0,2}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const LOADER_PI_VERSION_KEY = Symbol.for("pi-config.loaderPiVersion");
 
 export interface PiVersionCheckResult {
   ok: boolean;
@@ -34,7 +35,19 @@ export interface PiVersionDetectionOptions {
 
 let cachedVersion: string | null | undefined = undefined;
 let testVersionResolver: (() => string | null) | null = null;
-let loaderModuleVersion: string | null = null;
+
+function readGlobalLoaderPiVersion(): string | null {
+  return normalizeSemverCandidate((globalThis as Record<symbol, unknown>)[LOADER_PI_VERSION_KEY]);
+}
+
+function writeGlobalLoaderPiVersion(version: string | null): void {
+  const g = globalThis as Record<symbol, unknown>;
+  if (version === null) {
+    delete g[LOADER_PI_VERSION_KEY];
+  } else {
+    g[LOADER_PI_VERSION_KEY] = version;
+  }
+}
 
 function normalizeSemverCandidate(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -92,15 +105,15 @@ function readPiLoaderModuleVersion(): string | null {
       const version = normalizeSemverCandidate(mod?.VERSION);
       if (version) return version;
     } catch {
-      // Fall through to ESM-bridged loaderModuleVersion.
+      // Fall through to globalThis-bridged loaderPiVersion.
     }
   }
-  return loaderModuleVersion;
+  return readGlobalLoaderPiVersion();
 }
 
 /** Register Pi's `VERSION` from an async ESM loader bridge (for native ESM entrypoints). */
 export function setLoaderPiVersion(version: unknown): void {
-  loaderModuleVersion = normalizeSemverCandidate(version);
+  writeGlobalLoaderPiVersion(normalizeSemverCandidate(version));
   cachedVersion = undefined;
 }
 
@@ -164,7 +177,7 @@ export function getPiVersion(options?: PiVersionDetectionOptions): string | null
   if (testVersionResolver !== null) {
     return normalizeSemverCandidate(testVersionResolver());
   }
-  if (cachedVersion === undefined) {
+  if (cachedVersion === undefined || (cachedVersion === null && readGlobalLoaderPiVersion() !== null)) {
     cachedVersion = detectRuntimePiVersion();
   }
   return cachedVersion;
@@ -174,7 +187,7 @@ export function getPiVersion(options?: PiVersionDetectionOptions): string | null
 export function resetPiVersionCache(): void {
   cachedVersion = undefined;
   testVersionResolver = null;
-  loaderModuleVersion = null;
+  writeGlobalLoaderPiVersion(null);
 }
 
 /** Override runtime Pi version resolution in unit tests; pass `null` to restore. */
