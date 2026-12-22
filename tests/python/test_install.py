@@ -172,9 +172,10 @@ def _package_files_field() -> list[str]:
 def _stage_npm_pack_copy(stage: Path) -> None:
     """Stage a temporary copy of packable repo entries so ``npm pack`` never writes to ``REPO``.
 
-    Gitignored ``dist/`` may be absent on a clean checkout. Write minimal
-    ``index.html`` fixtures only inside ``stage`` so ``npm pack --ignore-scripts``
-    still lists dashboard entrypoints without mutating the real repo tree.
+    Gitignored ``dist/`` and ``extensions-dist/`` may be absent on a clean
+    checkout. Write minimal fixtures only inside ``stage`` so ``npm pack
+    --ignore-scripts`` still lists dashboard and precompiled extension
+    entrypoints without mutating the real repo tree.
     """
     log = create_logger("install-test")
     stage.mkdir(parents=True, exist_ok=True)
@@ -210,6 +211,18 @@ def _stage_npm_pack_copy(stage: Path) -> None:
             continue
         path.write_text("<!doctype html><title>pack-fixture</title>\n", encoding="utf-8")
         log.debug("wrote ui dist pack fixture in stage path=%s", path)
+
+    for rel, content in (
+        ("extensions-dist/index.mjs", "export default async function registerAllExtensions() {}\n"),
+        ("extensions-dist/package.json", '{\n  "type": "module"\n}\n'),
+    ):
+        path = stage / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_file():
+            log.debug("extensions-dist file already present in stage path=%s", path)
+            continue
+        path.write_text(content, encoding="utf-8")
+        log.debug("wrote extensions-dist pack fixture in stage path=%s", path)
 
 
 def _npm_pack_paths(stage: Path) -> list[str]:
@@ -247,7 +260,8 @@ def test_package_json_files_field_and_prepack_ship_pidash_pidiff() -> None:
     for glob in NPM_FILES_FORBIDDEN_TREES:
         assert glob not in files
     scripts = json.loads((REPO / "package.json").read_text())["scripts"]
-    assert scripts["prepack"] == "npm run build:extension-uis"
+    assert scripts["prepack"] == "npm run build:extensions && npm run build:extension-uis"
+    assert "build-extensions.mjs" in scripts["build:extensions"]
     assert "build-extension-uis.sh" in scripts["build:extension-uis"]
     assert "prepublishOnly" not in scripts
 

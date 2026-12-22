@@ -47,6 +47,7 @@ NPM_FILES_REQUIRED = (
     "extensions/pidiff/pidiff-ui/src/",
     "extensions/pidash/pidash-ui/dist/",
     "extensions/pidiff/pidiff-ui/dist/",
+    "extensions-dist/",
 )
 # Whole-tree entries swallow node_modules / __pycache__ into the tarball.
 NPM_FILES_FORBIDDEN_TREES = (
@@ -69,6 +70,8 @@ NPM_PACK_REQUIRED_PATHS = (
     "extensions/pidiff/pidiff-ui/package.json",
     "extensions/shared/logger-core.mjs",
     "extensions/shared/install-logger.mjs",
+    "extensions-dist/index.mjs",
+    "extensions-dist/package.json",
 )
 NPM_PACK_FORBIDDEN_SUBSTRINGS = (
     "pidash-ui/node_modules",

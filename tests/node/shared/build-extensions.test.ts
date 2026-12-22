@@ -1,0 +1,837 @@
+import { before, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { VERSION as PI_CODING_AGENT_VERSION } from "@earendil-works/pi-coding-agent";
+import { buildExtensions } from "../../../scripts/build-extensions.mjs";
+import { resolveUiSourceDir } from "../../../extensions/shared/daemon-manager.js";
+import { resolveAsyncRunnerPath } from "../../../extensions/orchestrator/async-agents.js";
+import { PI_CONFIG_RUNTIME_DIRS } from "../../../extensions/shared/rex-remote.js";
+import {
+  getPiVersion,
+  resetPiVersionCache,
+  setLoaderPiVersion,
+} from "../../../extensions/shared/pi-version.js";
+import { makeTempDir } from "../helpers/temp-dirs.js";
+import { withIsolatedHome } from "../helpers/isolated-env.js";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+
+interface BuildExtensionsOptions {
+  repoRoot?: string;
+  outDir?: string;
+}
+
+interface BuildExtensionsResult {
+  outDir: string;
+  buildId: string;
+  extensions: string[];
+  compiledCount: number;
+  scriptCount: number;
+  helperCount: number;
+  durationMs: number;
+}
+
+// scripts/build-extensions.mjs is untyped JS (`outDir` has no default value so TS omits it from inferred options).
+const runBuildExtensions = buildExtensions as (
+  options?: BuildExtensionsOptions,
+) => Promise<BuildExtensionsResult>;
+
+const EXPECTED_EXTENSIONS = [
+  "coms",
+  "openai-compatible-discovery",
+  "orchestrator",
+  "pidash",
+  "pidiff",
+  "pitasks",
+  "providers",
+  "reload-flag",
+  "statuspage",
+  "ws-hub",
+] as const;
+
+const EXPECTED_RUNTIME_HELPERS = [
+  "shared/logger-core.mjs",
+  "shared/install-logger.mjs",
+  "shared/pi-agent-dir-parser.mjs",
+  "shared/secret-patterns.mjs",
+  "shared/podman-peer-spec.cjs",
+] as const;
+
+const EXPECTED_TRANSITIVE_SCRIPTS = [
+  "_scripts/serve-ui.js",
+  "_scripts/pidash-session-state.js",
+] as const;
+
+const EXCLUDED_UI_TREES = [
+  "pidash/pidash-ui",
+  "pidiff/pidiff-ui",
+  "shared/ui",
+] as const;
+
+interface StubExtensionApi {
+  commands: string[];
+  tools: string[];
+  flags: string[];
+  shortcuts: string[];
+  handlers: Map<string, Array<(...args: unknown[]) => unknown>>;
+  eventListeners: Map<string, Array<(...args: unknown[]) => unknown>>;
+  emittedEvents: Array<{ event: string; payload: unknown }>;
+  api: Record<string, unknown>;
+}
+
+function createStubExtensionApi(): StubExtensionApi {
+  const commands: string[] = [];
+  const tools: string[] = [];
+  const flags: string[] = [];
+  const shortcuts: string[] = [];
+  const handlers = new Map<string, Array<(...args: unknown[]) => unknown>>();
+  const eventListeners = new Map<string, Array<(...args: unknown[]) => unknown>>();
+  const emittedEvents: Array<{ event: string; payload: unknown }> = [];
+
+  const api: Record<string, unknown> = {
+    registerCommand(name: string) {
+      commands.push(name);
+    },
+    registerTool(def: { name?: string }) {
+      if (typeof def?.name === "string") tools.push(def.name);
+    },
+    registerFlag(name: string) {
+      flags.push(name);
+    },
+    registerShortcut(key: string) {
+      shortcuts.push(key);
+    },
+    on(event: string, handler: (...args: unknown[]) => unknown) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+    },
+    events: {
+      on(event: string, listener: (...args: unknown[]) => unknown) {
+        const list = eventListeners.get(event) ?? [];
+        list.push(listener);
+        eventListeners.set(event, list);
+        return () => {
+          const current = eventListeners.get(event);
+          if (!current) return;
+          const idx = current.indexOf(listener);
+          if (idx >= 0) current.splice(idx, 1);
+        };
+      },
+      off(event: string, listener: (...args: unknown[]) => unknown) {
+        const current = eventListeners.get(event);
+        if (!current) return;
+        const idx = current.indexOf(listener);
+        if (idx >= 0) current.splice(idx, 1);
+      },
+      emit(event: string, payload?: unknown) {
+        emittedEvents.push({ event, payload });
+      },
+    },
+    registerMessageRenderer() {},
+    registerEntryRenderer() {},
+    registerMarkdownTransformer() {},
+    registerProvider() {},
+    unregisterProvider() {},
+    getFlag() {
+      return undefined;
+    },
+    getCommands() {
+      return [];
+    },
+    getAllTools() {
+      return [];
+    },
+    getActiveTools() {
+      return [];
+    },
+    setActiveTools() {},
+    getThinkingLevel() {
+      return "off";
+    },
+    setThinkingLevel() {},
+    setModel() {
+      return Promise.resolve(false);
+    },
+    sendMessage() {},
+    sendUserMessage() {},
+    appendEntry() {},
+    exec() {
+      return Promise.resolve({ stdout: "", stderr: "", code: 0, killed: false });
+    },
+  };
+
+  return { commands, tools, flags, shortcuts, handlers, eventListeners, emittedEvents, api };
+}
+
+function writeTextFile(filePath: string, content: string): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, content, "utf8");
+}
+
+function stageRepoRuntimeSiblings(stageRoot: string): void {
+  fs.copyFileSync(path.join(REPO_ROOT, "package.json"), path.join(stageRoot, "package.json"));
+  fs.copyFileSync(path.join(REPO_ROOT, "settings-keys.json"), path.join(stageRoot, "settings-keys.json"));
+  for (const dirName of ["node_modules", "scripts", "agents", "rules"] as const) {
+    fs.symlinkSync(path.join(REPO_ROOT, dirName), path.join(stageRoot, dirName), "dir");
+  }
+}
+
+async function withIsolatedExtensionLoadEnv<T>(
+  options: { piPackageDir?: string },
+  fn: () => Promise<T>,
+): Promise<T> {
+  const fakeHome = makeTempDir("ext-dist-home-");
+  const restoreHome = withIsolatedHome(fakeHome);
+
+  const savedEnv = new Map<string, string | undefined>();
+  const envOverrides: Record<string, string | undefined> = {
+    PI_PACKAGE_DIR: options.piPackageDir,
+    PI_WS_LOCKFILE: path.join(fakeHome, ".pi", "pi-ws-server.lock"),
+    PI_SUBAGENT_CHILD: undefined,
+    PI_COMS_SUPERVISED_PEER: undefined,
+    PI_ONESHOT: undefined,
+    PI_WS_URL: undefined,
+    PI_WS_REMOTE_URL: undefined,
+  };
+  for (const [key, val] of Object.entries(envOverrides)) {
+    savedEnv.set(key, process.env[key]);
+    if (val === undefined) delete process.env[key];
+    else process.env[key] = val;
+  }
+
+  try {
+    return await fn();
+  } finally {
+    for (const [key, prev] of savedEnv) {
+      if (prev === undefined) delete process.env[key];
+      else process.env[key] = prev;
+    }
+    restoreHome();
+  }
+}
+
+describe("buildExtensions — real repo build into isolated temp dir (#2042)", () => {
+  let stageRoot: string;
+  let outDir: string;
+  let buildResult: BuildExtensionsResult;
+
+  before(async () => {
+    stageRoot = makeTempDir("ext-dist-");
+    stageRepoRuntimeSiblings(stageRoot);
+    outDir = path.join(stageRoot, "extensions-dist");
+    buildResult = await runBuildExtensions({ repoRoot: REPO_ROOT, outDir });
+  });
+
+  it("writes package.json with type module", () => {
+    assert.equal(buildResult.outDir, outDir);
+    const pkg = JSON.parse(fs.readFileSync(path.join(outDir, "package.json"), "utf8")) as {
+      type?: string;
+    };
+    assert.deepEqual(pkg, { type: "module" });
+  });
+
+  it("writes build-id.json with a deterministic 12-hex-char buildId", async () => {
+    assert.match(buildResult.buildId, /^[0-9a-f]{12}$/);
+    const buildIdDoc = JSON.parse(fs.readFileSync(path.join(outDir, "build-id.json"), "utf8")) as {
+      buildId?: string;
+    };
+    assert.deepEqual(buildIdDoc, { buildId: buildResult.buildId });
+
+    const secondOutDir = path.join(makeTempDir("ext-dist-det-"), "extensions-dist");
+    const secondBuild = await runBuildExtensions({ repoRoot: REPO_ROOT, outDir: secondOutDir });
+    assert.equal(secondBuild.buildId, buildResult.buildId);
+  });
+
+  it("exports EXTENSIONS in alphabetical order from index.mjs", async () => {
+    assert.deepEqual(buildResult.extensions, [...EXPECTED_EXTENSIONS]);
+    const indexPath = path.join(outDir, "index.mjs");
+    assert.ok(fs.existsSync(indexPath), "outDir/index.mjs must exist");
+
+    const loaded = (await import(pathToFileURL(indexPath).href)) as { EXTENSIONS?: unknown };
+    assert.deepEqual(loaded.EXTENSIONS, [...EXPECTED_EXTENSIONS]);
+    const sorted = [...EXPECTED_EXTENSIONS].sort();
+    assert.deepEqual(loaded.EXTENSIONS, sorted);
+  });
+
+  it("emits all 10 <ext>/index.js entrypoints", () => {
+    assert.ok(buildResult.compiledCount > EXPECTED_EXTENSIONS.length);
+    for (const ext of EXPECTED_EXTENSIONS) {
+      assert.ok(
+        fs.existsSync(path.join(outDir, ext, "index.js")),
+        `missing compiled entrypoint ${ext}/index.js`,
+      );
+    }
+  });
+
+  it("copies runtime .mjs and .cjs helpers", () => {
+    assert.ok(buildResult.helperCount >= EXPECTED_RUNTIME_HELPERS.length);
+    for (const helperRel of EXPECTED_RUNTIME_HELPERS) {
+      assert.ok(
+        fs.existsSync(path.join(outDir, helperRel)),
+        `missing copied runtime helper ${helperRel}`,
+      );
+    }
+  });
+
+  it("compiles transitive scripts into _scripts/", () => {
+    assert.ok(buildResult.scriptCount >= EXPECTED_TRANSITIVE_SCRIPTS.length);
+    for (const scriptRel of EXPECTED_TRANSITIVE_SCRIPTS) {
+      assert.ok(
+        fs.existsSync(path.join(outDir, scriptRel)),
+        `missing transitively compiled script ${scriptRel}`,
+      );
+    }
+  });
+
+  it("excludes UI source trees from extensions-dist", () => {
+    for (const excludedRel of EXCLUDED_UI_TREES) {
+      assert.equal(
+        fs.existsSync(path.join(outDir, excludedRel)),
+        false,
+        `UI source tree must be excluded from extensions-dist: ${excludedRel}`,
+      );
+    }
+  });
+
+  it("loads index.mjs via native Node ESM and registers extensions", async () => {
+    const fakePiPkgDir = makeTempDir("ext-dist-pi-pkg-");
+    writeTextFile(
+      path.join(fakePiPkgDir, "package.json"),
+      JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "99.0.0" }),
+    );
+
+    await withIsolatedExtensionLoadEnv({ piPackageDir: fakePiPkgDir }, async () => {
+      const indexUrl = `${pathToFileURL(path.join(outDir, "index.mjs")).href}?t=${Date.now()}`;
+      const loaded = (await import(indexUrl)) as { default?: unknown };
+      const registerAll = loaded.default;
+      assert.equal(typeof registerAll, "function", "index.mjs must export a default function");
+      if (typeof registerAll !== "function") {
+        assert.fail("index.mjs must export a default function");
+      }
+      assert.equal(
+        registerAll.constructor.name,
+        "AsyncFunction",
+        "index.mjs default export must be an async function",
+      );
+
+      const stub = createStubExtensionApi();
+      await (registerAll as (pi: Record<string, unknown>) => Promise<void>)(stub.api);
+
+      assert.ok(stub.commands.length > 0, "expected extensions to register slash commands");
+      assert.ok(stub.tools.length > 0, "expected extensions to register tools");
+      assert.ok(stub.handlers.size > 0, "expected extensions to register lifecycle event handlers");
+      for (const expectedCmd of ["coms", "pidash", "pidiff", "tasks", "statuspage", "pi-ws"]) {
+        assert.ok(
+          stub.commands.includes(expectedCmd),
+          `expected command "${expectedCmd}" to be registered (got: ${stub.commands.join(", ")})`,
+        );
+      }
+      for (const expectedTool of ["subagent", "ask_user", "daemon_manage"]) {
+        assert.ok(
+          stub.tools.includes(expectedTool),
+          `expected tool "${expectedTool}" to be registered (got: ${stub.tools.join(", ")})`,
+        );
+      }
+    });
+  });
+
+  it("resolves Pi VERSION via PI_CODING_AGENT_VERSION fallback when PI_PACKAGE_DIR is unset", async () => {
+    await withIsolatedExtensionLoadEnv({ piPackageDir: undefined }, async () => {
+      const piVersionUrl = `${pathToFileURL(path.join(outDir, "shared", "pi-version.js")).href}?v=${encodeURIComponent(buildResult.buildId)}`;
+      const piVerMod = (await import(piVersionUrl)) as {
+        getPiVersion: () => string | null;
+        resetPiVersionCache: () => void;
+      };
+      // Reset cached version so this test proves Priority 3 (PI_CODING_AGENT_VERSION -> setLoaderPiVersion)
+      // resolves VERSION without relying on PI_PACKAGE_DIR or argv[1].
+      piVerMod.resetPiVersionCache();
+      assert.equal(
+        piVerMod.getPiVersion(),
+        null,
+        "expected no Pi version before index.mjs bridges PI_CODING_AGENT_VERSION",
+      );
+
+      const indexUrl = `${pathToFileURL(path.join(outDir, "index.mjs")).href}?fallback=${Date.now()}`;
+      const loaded = (await import(indexUrl)) as {
+        default: (pi: Record<string, unknown>) => Promise<void>;
+      };
+      const stub = createStubExtensionApi();
+      await loaded.default(stub.api);
+
+      assert.equal(piVerMod.getPiVersion(), PI_CODING_AGENT_VERSION);
+      for (const expectedCmd of ["coms", "pidash", "pidiff", "tasks", "statuspage", "pi-ws"]) {
+        assert.ok(
+          stub.commands.includes(expectedCmd),
+          `expected command "${expectedCmd}" to register under PI_CODING_AGENT_VERSION fallback`,
+        );
+      }
+      for (const expectedTool of ["subagent", "ask_user", "daemon_manage"]) {
+        assert.ok(
+          stub.tools.includes(expectedTool),
+          `expected tool "${expectedTool}" to register under PI_CODING_AGENT_VERSION fallback`,
+        );
+      }
+    });
+  });
+
+  it("resolves package root from staged shared/podman-image-target.js", async () => {
+    const podmanMod = (await import(
+      pathToFileURL(path.join(outDir, "shared", "podman-image-target.js")).href,
+    )) as { resolvePackageRoot: () => string };
+    assert.equal(podmanMod.resolvePackageRoot(), stageRoot);
+  });
+
+  it("loads settings-keys.json from staged orchestrator/project-settings.js", async () => {
+    const repoSettingsKeys = JSON.parse(
+      fs.readFileSync(path.join(stageRoot, "settings-keys.json"), "utf8"),
+    ) as Record<string, unknown>;
+    const settingsMod = (await import(
+      pathToFileURL(path.join(outDir, "orchestrator", "project-settings.js")).href,
+    )) as { SETTINGS_KEYS: Record<string, unknown> };
+    assert.deepEqual(
+      Object.keys(settingsMod.SETTINGS_KEYS).sort(),
+      Object.keys(repoSettingsKeys).sort(),
+    );
+  });
+
+  it("resolves pr-retro collector script from staged orchestrator/pr-retro.js", async () => {
+    const prRetroMod = (await import(
+      pathToFileURL(path.join(outDir, "orchestrator", "pr-retro.js")).href,
+    )) as { COLLECTOR_SCRIPT_PATH: string };
+    const expectedPrRetroCollector = path.join(stageRoot, "scripts", "pr-retro-collect.mjs");
+    assert.equal(prRetroMod.COLLECTOR_SCRIPT_PATH, expectedPrRetroCollector);
+    assert.ok(fs.existsSync(prRetroMod.COLLECTOR_SCRIPT_PATH));
+  });
+
+  it("resolves statuspage server script from staged statuspage/statuspage.js", async () => {
+    const statuspageMod = (await import(
+      pathToFileURL(path.join(outDir, "statuspage", "statuspage.js")).href,
+    )) as { resolveStatuspageServerScript: () => string };
+    const expectedStatuspageServer = path.join(stageRoot, "scripts", "statuspage", "statuspage_server.py");
+    assert.equal(statuspageMod.resolveStatuspageServerScript(), expectedStatuspageServer);
+    assert.ok(fs.existsSync(expectedStatuspageServer));
+  });
+
+  it("skips extensions-dist/package.json to resolve package version from staged orchestrator/session-validation.js", async () => {
+    const repoPkg = JSON.parse(fs.readFileSync(path.join(stageRoot, "package.json"), "utf8")) as {
+      version: string;
+    };
+    const sessionValMod = (await import(
+      pathToFileURL(path.join(outDir, "orchestrator", "session-validation.js")).href,
+    )) as { findPackageVersion: () => string | null };
+    assert.ok(fs.existsSync(path.join(outDir, "package.json")));
+    assert.equal(sessionValMod.findPackageVersion(), repoPkg.version);
+  });
+});
+
+describe("extensions/ vs extensions-dist/ relative-path parity (#2042)", () => {
+  it("resolveUiSourceDir returns identical UI source dirs from extensions/ and extensions-dist/", () => {
+    const fakeRoot = makeTempDir("ui-parity-");
+    const cases = [
+      ["pidash", "pidash-ui"],
+      ["pidiff", "pidiff-ui"],
+    ] as const;
+
+    for (const [extName, uiDirName] of cases) {
+      const uiSourceDir = path.join(fakeRoot, "extensions", extName, uiDirName);
+      fs.mkdirSync(uiSourceDir, { recursive: true });
+      fs.mkdirSync(path.join(fakeRoot, "extensions-dist", extName), { recursive: true });
+
+      const fromSourceUrl = pathToFileURL(path.join(fakeRoot, "extensions", extName, `${extName}.ts`)).href;
+      const fromDistUrl = pathToFileURL(path.join(fakeRoot, "extensions-dist", extName, `${extName}.js`)).href;
+
+      assert.equal(resolveUiSourceDir(fromSourceUrl, uiDirName), uiSourceDir);
+      assert.equal(resolveUiSourceDir(fromDistUrl, uiDirName), uiSourceDir);
+    }
+  });
+
+  it("resolveAsyncRunnerPath prefers compiled async-runner.js and falls back to async-runner.ts", () => {
+    const cases = [
+      { label: "js-only (precompiled)", files: ["async-runner.js"], expected: "async-runner.js" },
+      { label: "both js and ts", files: ["async-runner.js", "async-runner.ts"], expected: "async-runner.js" },
+      { label: "ts-only (source checkout)", files: ["async-runner.ts"], expected: "async-runner.ts" },
+    ] as const;
+
+    for (const tc of cases) {
+      const dir = makeTempDir("async-runner-");
+      for (const file of tc.files) {
+        writeTextFile(path.join(dir, file), "// fixture\n");
+      }
+      assert.equal(
+        resolveAsyncRunnerPath(dir),
+        path.join(dir, tc.expected),
+        `case: ${tc.label}`,
+      );
+    }
+  });
+
+  it("PI_CONFIG_RUNTIME_DIRS includes extensions-dist", () => {
+    assert.ok(
+      (PI_CONFIG_RUNTIME_DIRS as readonly string[]).includes("extensions-dist"),
+      'PI_CONFIG_RUNTIME_DIRS must include "extensions-dist"',
+    );
+  });
+
+  it("setLoaderPiVersion supplies Priority 3 fallback when PI_PACKAGE_DIR and argv[1] have no Pi package", () => {
+    const noPiEntrypoint = path.join(makeTempDir("no-pi-argv-"), "entry.js");
+    try {
+      resetPiVersionCache();
+      assert.equal(getPiVersion({ packageDir: null, argv1: noPiEntrypoint }), null);
+
+      setLoaderPiVersion("1.12.0");
+      assert.equal(getPiVersion({ packageDir: null, argv1: noPiEntrypoint }), "1.12.0");
+
+      setLoaderPiVersion("not-a-semver");
+      assert.equal(getPiVersion({ packageDir: null, argv1: noPiEntrypoint }), null);
+    } finally {
+      resetPiVersionCache();
+    }
+  });
+});
+
+describe("buildExtensions — synthetic mini-repo fixtures (#2042)", () => {
+  function createMiniRepoFixture(): { miniRepo: string; outDir: string } {
+    const miniRepo = makeTempDir("mini-repo-");
+    const outDir = path.join(miniRepo, "extensions-dist");
+
+    writeTextFile(
+      path.join(miniRepo, "extensions", "shared", "tag.mjs"),
+      'export const TAG = "helper-mjs";\n',
+    );
+    writeTextFile(
+      path.join(miniRepo, "extensions", "shared", "format.ts"),
+      [
+        'import { TAG } from "./tag.mjs";',
+        "export function formatLabel(name: string): string {",
+        "  return `${name}:${TAG}`;",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    writeTextFile(
+      path.join(miniRepo, "scripts", "nested-dep.ts"),
+      'export const SCRIPT_SUFFIX = "from-script";\n',
+    );
+    writeTextFile(
+      path.join(miniRepo, "scripts", "bridge.ts"),
+      [
+        'import { formatLabel } from "../extensions/shared/format.ts";',
+        'import { SCRIPT_SUFFIX } from "./nested-dep.ts";',
+        "export function buildBanner(name: string): string {",
+        "  return `${formatLabel(name)}:${SCRIPT_SUFFIX}`;",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    writeTextFile(
+      path.join(miniRepo, "extensions", "beta", "index.ts"),
+      [
+        'import { buildBanner } from "../../scripts/bridge.ts";',
+        "export default function registerBeta(pi: { seen: string[] }): void {",
+        '  pi.seen.push(buildBanner("beta"));',
+        "}",
+        "",
+      ].join("\n"),
+    );
+    writeTextFile(
+      path.join(miniRepo, "extensions", "alpha", "index.ts"),
+      [
+        'import { formatLabel } from "../shared/format.ts";',
+        "export default function registerAlpha(pi: { seen: string[] }): void {",
+        '  pi.seen.push(formatLabel("alpha"));',
+        "}",
+        "",
+      ].join("\n"),
+    );
+
+    return { miniRepo, outDir };
+  }
+
+  it("rewrites relative .ts imports to .js and compiles transitive scripts into _scripts/", async () => {
+    const { miniRepo, outDir } = createMiniRepoFixture();
+    const result = await runBuildExtensions({ repoRoot: miniRepo, outDir });
+
+    assert.deepEqual(result.extensions, ["alpha", "beta"]);
+    assert.equal(result.scriptCount, 2);
+    assert.equal(result.helperCount, 1);
+
+    const compiledBeta = fs.readFileSync(path.join(outDir, "beta", "index.js"), "utf8");
+    assert.match(compiledBeta, new RegExp(`\\.\\.\\/_scripts\\/bridge\\.js\\?v=${result.buildId}`));
+    const compiledBridge = fs.readFileSync(path.join(outDir, "_scripts", "bridge.js"), "utf8");
+    assert.match(compiledBridge, new RegExp(`\\.\\.\\/shared\\/format\\.js\\?v=${result.buildId}`));
+    assert.match(compiledBridge, new RegExp(`\\.\\/nested-dep\\.js\\?v=${result.buildId}`));
+  });
+
+  it("executes generated index.mjs to register synthetic extensions in alphabetical order", async () => {
+    const { miniRepo, outDir } = createMiniRepoFixture();
+    await runBuildExtensions({ repoRoot: miniRepo, outDir });
+
+    const mod = (await import(pathToFileURL(path.join(outDir, "index.mjs")).href)) as {
+      default: (pi: { seen: string[] }) => Promise<void>;
+    };
+    const pi = { seen: [] as string[] };
+    await mod.default(pi);
+    assert.deepEqual(pi.seen, ["alpha:helper-mjs", "beta:helper-mjs:from-script"]);
+  });
+
+  it("isolates per-extension import and factory failures so healthy extensions still register", async () => {
+    const miniRepo = makeTempDir("mini-isolate-");
+    const outDir = path.join(miniRepo, "extensions-dist");
+
+    writeTextFile(
+      path.join(miniRepo, "extensions", "alpha", "index.ts"),
+      'throw new Error("alpha import failure");\n',
+    );
+    writeTextFile(
+      path.join(miniRepo, "extensions", "beta", "index.ts"),
+      'export default function () {\n  throw new Error("beta factory failure");\n}\n',
+    );
+    writeTextFile(
+      path.join(miniRepo, "extensions", "gamma", "index.ts"),
+      'export default function (pi: { registerCommand: (name: string) => void }) {\n  pi.registerCommand("gamma-ok");\n}\n',
+    );
+
+    await runBuildExtensions({ repoRoot: miniRepo, outDir });
+    const mod = (await import(pathToFileURL(path.join(outDir, "index.mjs")).href)) as {
+      default: (pi: Record<string, unknown>) => Promise<void>;
+    };
+    const stub = createStubExtensionApi();
+    await mod.default(stub.api);
+
+    assert.deepEqual(stub.commands, ["gamma-ok"]);
+  });
+
+  it("rethrows when every extension fails to load or register", async () => {
+    const miniRepo = makeTempDir("mini-all-fail-");
+    const outDir = path.join(miniRepo, "extensions-dist");
+
+    writeTextFile(
+      path.join(miniRepo, "extensions", "alpha", "index.ts"),
+      'throw new Error("alpha total failure");\n',
+    );
+    writeTextFile(
+      path.join(miniRepo, "extensions", "beta", "index.ts"),
+      'export default function () {\n  throw new Error("beta total failure");\n}\n',
+    );
+
+    await runBuildExtensions({ repoRoot: miniRepo, outDir });
+    const mod = (await import(pathToFileURL(path.join(outDir, "index.mjs")).href)) as {
+      default: (pi: Record<string, unknown>) => Promise<void>;
+    };
+    const stub = createStubExtensionApi();
+
+    await assert.rejects(() => mod.default(stub.api), /alpha total failure/);
+  });
+
+  it("prunes stale files and updates index.mjs and build-id.json on in-place rebuild", async () => {
+    const miniRepo = makeTempDir("mini-rebuild-");
+    const outDir = path.join(miniRepo, "extensions-dist");
+
+    writeTextFile(
+      path.join(miniRepo, "extensions", "shared", "stale-helper.ts"),
+      'export const STALE = "v1";\n',
+    );
+    writeTextFile(
+      path.join(miniRepo, "extensions", "alpha", "index.ts"),
+      'export default function (pi: { seen: string[] }) { pi.seen.push("alpha-v1"); }\n',
+    );
+    writeTextFile(
+      path.join(miniRepo, "extensions", "legacy", "index.ts"),
+      'import { STALE } from "../shared/stale-helper.ts";\nexport default function (pi: { seen: string[] }) { pi.seen.push(STALE); }\n',
+    );
+
+    const v1 = await runBuildExtensions({ repoRoot: miniRepo, outDir });
+    assert.ok(fs.existsSync(path.join(outDir, "legacy", "index.js")));
+    assert.ok(fs.existsSync(path.join(outDir, "shared", "stale-helper.js")));
+
+    // Remove legacy extension and stale helper, update alpha, and rebuild in place.
+    fs.rmSync(path.join(miniRepo, "extensions", "legacy"), { recursive: true, force: true });
+    fs.rmSync(path.join(miniRepo, "extensions", "shared", "stale-helper.ts"), { force: true });
+    writeTextFile(
+      path.join(miniRepo, "extensions", "alpha", "index.ts"),
+      'export default function (pi: { seen: string[] }) { pi.seen.push("alpha-v2"); }\n',
+    );
+
+    const v2 = await runBuildExtensions({ repoRoot: miniRepo, outDir });
+    assert.notEqual(v2.buildId, v1.buildId);
+    assert.equal(fs.existsSync(path.join(outDir, "legacy", "index.js")), false);
+    assert.equal(fs.existsSync(path.join(outDir, "legacy")), false);
+    assert.equal(fs.existsSync(path.join(outDir, "shared", "stale-helper.js")), false);
+
+    const buildIdDoc = JSON.parse(fs.readFileSync(path.join(outDir, "build-id.json"), "utf8")) as {
+      buildId?: string;
+    };
+    assert.deepEqual(buildIdDoc, { buildId: v2.buildId });
+
+    const mod = (await import(`${pathToFileURL(path.join(outDir, "index.mjs")).href}?v2`)) as {
+      EXTENSIONS: string[];
+      default: (pi: { seen: string[] }) => Promise<void>;
+    };
+    assert.deepEqual(mod.EXTENSIONS, ["alpha"]);
+    const pi = { seen: [] as string[] };
+    await mod.default(pi);
+    assert.deepEqual(pi.seen, ["alpha-v2"]);
+  });
+
+  it("preserves existing outDir when a subsequent build fails validation", async () => {
+    const cases = [
+      {
+        label: "unresolved relative import",
+        mutate(repoDir: string) {
+          writeTextFile(
+            path.join(repoDir, "extensions", "alpha", "index.ts"),
+            'import { ghost } from "./does-not-exist.js";\nexport default function () { return ghost; }\n',
+          );
+        },
+        errorPattern: /unresolved relative specifier/i,
+      },
+      {
+        label: "no <ext>/index.ts entrypoints",
+        mutate(repoDir: string) {
+          fs.rmSync(path.join(repoDir, "extensions", "alpha"), { recursive: true, force: true });
+          writeTextFile(
+            path.join(repoDir, "extensions", "shared", "only-helper.ts"),
+            "export const value = 1;\n",
+          );
+        },
+        errorPattern: /No extension entrypoints/i,
+      },
+    ] as const;
+
+    for (const tc of cases) {
+      const miniRepo = makeTempDir("mini-fail-");
+      const outDir = path.join(miniRepo, "extensions-dist");
+      writeTextFile(
+        path.join(miniRepo, "extensions", "alpha", "index.ts"),
+        'export default function () { return "v1-good"; }\n',
+      );
+
+      const v1 = await runBuildExtensions({ repoRoot: miniRepo, outDir });
+      const prevIndex = fs.readFileSync(path.join(outDir, "index.mjs"), "utf8");
+      const prevBuildId = fs.readFileSync(path.join(outDir, "build-id.json"), "utf8");
+      const prevAlpha = fs.readFileSync(path.join(outDir, "alpha", "index.js"), "utf8");
+
+      tc.mutate(miniRepo);
+
+      await assert.rejects(
+        () => runBuildExtensions({ repoRoot: miniRepo, outDir }),
+        tc.errorPattern,
+        `expected rejection for case: ${tc.label}`,
+      );
+
+      assert.equal(fs.readFileSync(path.join(outDir, "index.mjs"), "utf8"), prevIndex);
+      assert.equal(fs.readFileSync(path.join(outDir, "build-id.json"), "utf8"), prevBuildId);
+      assert.equal(fs.readFileSync(path.join(outDir, "alpha", "index.js"), "utf8"), prevAlpha);
+      assert.equal(
+        (JSON.parse(prevBuildId) as { buildId: string }).buildId,
+        v1.buildId,
+      );
+
+      const strayDirs = fs
+        .readdirSync(miniRepo)
+        .filter((name) => name.includes(".staging-") || name.includes(".backup-"));
+      assert.deepEqual(strayDirs, [], `no stray staging/backup dirs after failure (${tc.label})`);
+    }
+  });
+
+  it("busts Node ESM cache across rebuilds when re-importing the same index.mjs URL", async () => {
+    const miniRepo = makeTempDir("mini-reload-");
+    const outDir = path.join(miniRepo, "extensions-dist");
+
+    writeTextFile(
+      path.join(miniRepo, "extensions", "shared", "version-tag.ts"),
+      'export const VERSION_TAG = "v1";\n',
+    );
+    writeTextFile(
+      path.join(miniRepo, "extensions", "alpha", "index.ts"),
+      [
+        'import { VERSION_TAG } from "../shared/version-tag.ts";',
+        "export default function registerAlpha(pi: { tags: string[] }): void {",
+        "  pi.tags.push(VERSION_TAG);",
+        "}",
+        "",
+      ].join("\n"),
+    );
+
+    const v1 = await runBuildExtensions({ repoRoot: miniRepo, outDir });
+    const indexUrl = pathToFileURL(path.join(outDir, "index.mjs")).href;
+
+    const mod1 = (await import(indexUrl)) as {
+      default: (pi: { tags: string[] }) => Promise<void>;
+    };
+    const pi1 = { tags: [] as string[] };
+    await mod1.default(pi1);
+    assert.deepEqual(pi1.tags, ["v1"]);
+
+    // Edit shared helper to return "v2" and rebuild into the same outDir.
+    writeTextFile(
+      path.join(miniRepo, "extensions", "shared", "version-tag.ts"),
+      'export const VERSION_TAG = "v2";\n',
+    );
+    const v2 = await runBuildExtensions({ repoRoot: miniRepo, outDir });
+    assert.notEqual(v2.buildId, v1.buildId);
+
+    // Re-import the exact same index.mjs URL (hitting Node's ESM cache, simulating Pi /reload).
+    const mod2 = (await import(indexUrl)) as {
+      default: (pi: { tags: string[] }) => Promise<void>;
+    };
+    assert.equal(mod2, mod1, "index.mjs itself must come from Node's ESM cache");
+
+    const pi2 = { tags: [] as string[] };
+    await mod2.default(pi2);
+    assert.deepEqual(pi2.tags, ["v2"]);
+  });
+});
+
+describe("package.json & .gitignore sync for pre-compiled extensions (#2042)", () => {
+  function readRepoPackageJson(): {
+    files?: string[];
+    scripts?: Record<string, string>;
+    pi?: {
+      extensions?: string[];
+      prompts?: string[];
+      skills?: string[];
+      changelogPath?: string;
+    };
+  } {
+    return JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as {
+      files?: string[];
+      scripts?: Record<string, string>;
+      pi?: {
+        extensions?: string[];
+        prompts?: string[];
+        skills?: string[];
+        changelogPath?: string;
+      };
+    };
+  }
+
+  it("declares ./extensions-dist/index.mjs in package.json pi manifest", () => {
+    const pkg = readRepoPackageJson();
+    assert.deepEqual(pkg.pi, {
+      changelogPath: "./CHANGELOG.md",
+      extensions: ["./extensions-dist/index.mjs"],
+      prompts: ["./prompts"],
+      skills: ["./skills"],
+    });
+  });
+
+  it("includes extensions-dist/ in package.json files and wires build:extensions into scripts", () => {
+    const pkg = readRepoPackageJson();
+    assert.ok(Array.isArray(pkg.files) && pkg.files.includes("extensions-dist/"));
+    assert.match(pkg.scripts?.["build:extensions"] ?? "", /scripts\/build-extensions\.mjs/);
+    assert.match(pkg.scripts?.prepack ?? "", /\bbuild:extensions\b/);
+    assert.match(pkg.scripts?.prepack ?? "", /\bbuild:extension-uis\b/);
+  });
+
+  it("ignores extensions-dist/ in .gitignore", () => {
+    const gitignoreLines = fs
+      .readFileSync(path.join(REPO_ROOT, ".gitignore"), "utf8")
+      .split(/\r?\n/)
+      .map((line) => line.trim());
+    assert.ok(gitignoreLines.includes("extensions-dist/"), ".gitignore must ignore extensions-dist/");
+  });
+});
