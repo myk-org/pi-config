@@ -412,6 +412,12 @@ export function resolveJitiCliPath(
   return { path: jitiCliPath, probes: jitiProbes };
 }
 
+export function resolveAsyncRunnerPath(moduleDir = path.dirname(fileURLToPath(import.meta.url))): string {
+  const compiledRunner = path.join(moduleDir, "async-runner.js");
+  if (fs.existsSync(compiledRunner)) return compiledRunner;
+  return path.join(moduleDir, "async-runner.ts");
+}
+
 const PR_BASE_TTL_MS = 25_000;
 const PR_NO_PR_TTL_MS = 2_000;
 const PR_BASE_CACHE_MAX = 50;
@@ -2028,7 +2034,7 @@ export function registerAsyncAgents(
     let effectiveModel: string | undefined;
     let configPath: string;
     let jitiCliPath: string | null | undefined;
-    let jitiProbes: string[];
+    let jitiProbes: string[] = [];
     let runnerPath: string;
     let startedAt: number;
     const liveParentSessionId =
@@ -2106,11 +2112,13 @@ export function registerAsyncAgents(
       }), { mode: 0o600 });
 
       // Find the runner script
-      runnerPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "async-runner.ts");
+      runnerPath = resolveAsyncRunnerPath();
 
-      const resolvedJiti = resolveJitiCliPath();
-      jitiCliPath = resolvedJiti.path;
-      jitiProbes = resolvedJiti.probes;
+      if (!runnerPath.endsWith(".js")) {
+        const resolvedJiti = resolveJitiCliPath();
+        jitiCliPath = resolvedJiti.path;
+        jitiProbes = resolvedJiti.probes;
+      }
     } catch (err) {
       issuedConfirmBridge?.revoke();
       throw err;
@@ -2118,7 +2126,7 @@ export function registerAsyncAgents(
 
     // Fail fast with a self-explanatory error instead of spawning a child that
     // cannot load TypeScript (bare node dies on ".js"→".ts" specifiers).
-    if (!jitiCliPath && !runtime.spawnProcess) {
+    if (!runnerPath.endsWith(".js") && !jitiCliPath && !runtime.spawnProcess) {
       issuedConfirmBridge?.revoke();
       log.error(`async-spawn: ${id} — no jiti-cli.mjs found. Probes:\n  ${(jitiProbes.slice(-14)).join("\n  ")}`);
       // Clean up the artifacts we already created — nothing will consume them.

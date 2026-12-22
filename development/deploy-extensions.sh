@@ -650,6 +650,12 @@ sys.exit(1)
 PYEOF
 }
 
+# Build pre-compiled extensions-dist/ when invoked standalone (deploy-all.sh
+# builds once up front and exports EXTENSIONS_DIST_BUILT=1).
+if [ -f "$REPO_DIR/scripts/build-extensions.mjs" ] && [ -z "${EXTENSIONS_DIST_BUILT:-}" ]; then
+  npm --prefix "$REPO_DIR" run build:extensions
+fi
+
 # Settings key definitions & Containerfile.peer (repo root)
 cp -- "$REPO_DIR/settings-keys.json" "$PI_PKG_DIR/settings-keys.json"
 if [ -f "$REPO_DIR/Containerfile.peer" ]; then
@@ -736,6 +742,53 @@ for dir in orchestrator coms acpx-provider cli-provider providers \
 done
 rm -rf -- "$PI_PKG_DIR/extensions/litellm-discovery"
 prune_ts "$PI_PKG_DIR/scripts/ws-hub" "$REPO_DIR/scripts/ws-hub"
+
+# Deploy pre-compiled extensions-dist/ cleanly via a sibling staging dir so
+# deleted modules never linger and partial copies never corrupt the target.
+if [ -d "$REPO_DIR/extensions-dist" ]; then
+  (
+    stage_dir="$(mktemp -d "$PI_PKG_DIR/.extensions-dist.stage.XXXXXXXXXX")"
+    trap 'rm -rf -- "$stage_dir"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    cp -RL -- "$REPO_DIR/extensions-dist" "$stage_dir/next"
+    if [ -e "$PI_PKG_DIR/extensions-dist" ] || [ -L "$PI_PKG_DIR/extensions-dist" ]; then
+      mv -- "$PI_PKG_DIR/extensions-dist" "$stage_dir/prev"
+    fi
+    if ! mv -- "$stage_dir/next" "$PI_PKG_DIR/extensions-dist"; then
+      if [ -e "$stage_dir/prev" ] || [ -L "$stage_dir/prev" ]; then
+        mv -- "$stage_dir/prev" "$PI_PKG_DIR/extensions-dist" || true
+      fi
+      exit 1
+    fi
+  )
+fi
+
+# Sync the "pi" manifest field into the installed package.json atomically so
+# existing npm installs switch over to ./extensions-dist/index.mjs immediately
+# while preserving installed version/dependencies.
+if [ -f "$REPO_DIR/package.json" ] && [ -f "$PI_PKG_DIR/package.json" ] && [ -f "$REPO_DIR/scripts/build-extensions.mjs" ]; then
+  (
+    pkg_tmp="$(mktemp "$PI_PKG_DIR/.package.json.XXXXXXXXXX")"
+    trap 'rm -f -- "$pkg_tmp"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    node -e '
+      const fs = require("node:fs");
+      const [srcPath, dstPath, tmpPath] = process.argv.slice(1);
+      const src = JSON.parse(fs.readFileSync(srcPath, "utf8"));
+      const dst = JSON.parse(fs.readFileSync(dstPath, "utf8"));
+      if (src && typeof src === "object" && Object.prototype.hasOwnProperty.call(src, "pi")) {
+        dst.pi = src.pi;
+      }
+      fs.writeFileSync(tmpPath, JSON.stringify(dst, null, 2) + "\n", "utf8");
+      fs.chmodSync(tmpPath, fs.statSync(dstPath).mode & 0o777);
+    ' "$REPO_DIR/package.json" "$PI_PKG_DIR/package.json" "$pkg_tmp"
+    mv -f -- "$pkg_tmp" "$PI_PKG_DIR/package.json"
+  )
+fi
 
 # Restart the host statuspage_server.py so it serves the freshly deployed
 # sources. Runs BEFORE the reload-flag block so it also fires when

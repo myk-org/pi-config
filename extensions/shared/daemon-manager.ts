@@ -90,11 +90,18 @@ export function checkHealth(
 
 // ── UI build ────────────────────────────────────────────────────────
 
+export function resolveUiSourceDir(callerUrl: string, uiDirName: string): string {
+  const callerDir = path.dirname(fileURLToPath(callerUrl));
+  const sibling = path.resolve(callerDir, uiDirName);
+  if (fs.existsSync(sibling)) return sibling;
+  if (path.basename(path.dirname(callerDir)) === "extensions-dist") {
+    return path.resolve(callerDir, "..", "..", "extensions", path.basename(callerDir), uiDirName);
+  }
+  return sibling;
+}
+
 export function ensureUiBuilt(callerUrl: string, uiDirName: string, onLog: (msg: string) => void): void {
-  const uiDir = path.resolve(
-    path.dirname(fileURLToPath(callerUrl)),
-    uiDirName,
-  );
+  const uiDir = resolveUiSourceDir(callerUrl, uiDirName);
   if (fs.existsSync(path.join(uiDir, "dist"))) return;
   buildUiDist(uiDir, uiDirName, onLog);
 }

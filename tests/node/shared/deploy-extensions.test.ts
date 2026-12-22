@@ -8,6 +8,7 @@ import { makeTempDir } from "../helpers/temp-dirs.js";
 import { isolatedChildEnv } from "../helpers/isolated-env.js";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+const DEPLOY_ALL_SRC = join(REPO_ROOT, "development", "deploy-all.sh");
 const DEPLOY_EXT_SRC = join(REPO_ROOT, "development", "deploy-extensions.sh");
 
 // Resolve the Python interpreter ONCE via uv — the same resolution the deploy
@@ -927,5 +928,141 @@ describe("development/deploy-extensions.sh statuspage restart", () => {
     assert.equal(res.status, 0, res.stderr || res.stdout);
     assert.equal(existsSync(staleCjs), false, "must prune stale .cjs files absent from source");
     assert.equal(existsSync(staleDcts), false, "must prune stale .d.cts files absent from source");
+  });
+
+  it("builds and cleanly deploys extensions-dist and syncs package.json pi field (#2042)", async () => {
+    const fixture = createDeployFixture();
+    const buildCountFile = join(fixture.repoDir, "build-count.log");
+    mkdirSync(join(fixture.repoDir, "scripts"), { recursive: true });
+    writeFileSync(
+      join(fixture.repoDir, "scripts", "build-extensions.mjs"),
+      [
+        'import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";',
+        `appendFileSync(${JSON.stringify(buildCountFile)}, "built\\n", "utf8");`,
+        'mkdirSync("extensions-dist/sub", { recursive: true });',
+        'writeFileSync("extensions-dist/index.mjs", "export default function () {}\\n", "utf8");',
+        'writeFileSync("extensions-dist/sub/mod.mjs", "export const ok = true;\\n", "utf8");',
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(fixture.repoDir, "package.json"),
+      JSON.stringify(
+        {
+          name: "pi-orchestrator-config",
+          version: "9.9.9-dev",
+          type: "module",
+          scripts: { "build:extensions": "node scripts/build-extensions.mjs" },
+          pi: { extensions: ["./extensions-dist/index.mjs"], prompts: ["./prompts"] },
+        },
+        null,
+        2,
+      ) + "\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(fixture.pkgDir, "package.json"),
+      JSON.stringify(
+        {
+          name: "pi-orchestrator-config",
+          version: "8.11.0",
+          dependencies: { ws: "^8.0.0" },
+          pi: { extensions: ["./extensions"] },
+        },
+        null,
+        2,
+      ) + "\n",
+      "utf8",
+    );
+    // Pre-populate stale module in target extensions-dist to verify clean swap.
+    mkdirSync(join(fixture.pkgDir, "extensions-dist"), { recursive: true });
+    const staleDist = join(fixture.pkgDir, "extensions-dist", "stale.mjs");
+    writeFileSync(staleDist, "// stale\n", "utf8");
+
+    const res = await runDeployAsync(fixture);
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    assert.equal(readFileSync(buildCountFile, "utf8").trim().split("\n").length, 1);
+    assert.equal(existsSync(staleDist), false, "stale files in extensions-dist must not linger");
+    assert.equal(
+      readFileSync(join(fixture.pkgDir, "extensions-dist", "index.mjs"), "utf8"),
+      "export default function () {}\n",
+    );
+    assert.equal(
+      readFileSync(join(fixture.pkgDir, "extensions-dist", "sub", "mod.mjs"), "utf8"),
+      "export const ok = true;\n",
+    );
+    const deployedPkg = JSON.parse(readFileSync(join(fixture.pkgDir, "package.json"), "utf8")) as Record<string, unknown>;
+    assert.equal(deployedPkg.version, "8.11.0", "must preserve installed package version");
+    assert.deepEqual(deployedPkg.dependencies, { ws: "^8.0.0" }, "must preserve installed dependencies");
+    assert.deepEqual(deployedPkg.pi, { extensions: ["./extensions-dist/index.mjs"], prompts: ["./prompts"] });
+
+    // Running again with EXTENSIONS_DIST_BUILT=1 must skip rebuilding.
+    const resSkip = await runDeployAsync(
+      fixture,
+      isolatedChildEnv(fixture.homeDir, { RELOAD_FLAG_DEFERRED: "1", EXTENSIONS_DIST_BUILT: "1" }),
+    );
+    assert.equal(resSkip.status, 0, resSkip.stderr || resSkip.stdout);
+    assert.equal(readFileSync(buildCountFile, "utf8").trim().split("\n").length, 1);
+  });
+
+  it("deploy-all.sh builds extensions-dist once before deploy-extensions.sh (#2042)", () => {
+    const fixture = createDeployFixture();
+    const devDir = join(fixture.repoDir, "development");
+    copyFileSync(DEPLOY_ALL_SRC, join(devDir, "deploy-all.sh"));
+    for (const sub of [
+      "deploy-python.sh",
+      "deploy-agents.sh",
+      "deploy-prompts.sh",
+      "deploy-rules.sh",
+      "deploy-skills.sh",
+      "deploy-pidash.sh",
+      "deploy-pidiff.sh",
+    ]) {
+      writeFileSync(join(devDir, sub), "#!/bin/bash\nexit 0\n", { mode: 0o755 });
+    }
+    const buildCountFile = join(fixture.repoDir, "build-count.log");
+    mkdirSync(join(fixture.repoDir, "scripts"), { recursive: true });
+    writeFileSync(
+      join(fixture.repoDir, "scripts", "build-extensions.mjs"),
+      [
+        'import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";',
+        `appendFileSync(${JSON.stringify(buildCountFile)}, "built\\n", "utf8");`,
+        'mkdirSync("extensions-dist", { recursive: true });',
+        'writeFileSync("extensions-dist/index.mjs", "export default function () {}\\n", "utf8");',
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(fixture.repoDir, "package.json"),
+      JSON.stringify(
+        {
+          name: "pi-orchestrator-config",
+          type: "module",
+          scripts: { "build:extensions": "node scripts/build-extensions.mjs" },
+          pi: { extensions: ["./extensions-dist/index.mjs"] },
+        },
+        null,
+        2,
+      ) + "\n",
+      "utf8",
+    );
+
+    const res = spawnSync("bash", [join(devDir, "deploy-all.sh")], {
+      cwd: fixture.repoDir,
+      env: isolatedChildEnv(fixture.homeDir),
+      encoding: "utf8",
+    });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    assert.equal(
+      readFileSync(buildCountFile, "utf8").trim().split("\n").length,
+      1,
+      "deploy-all.sh must build extensions-dist exactly once",
+    );
+    assert.equal(
+      readFileSync(join(fixture.pkgDir, "extensions-dist", "index.mjs"), "utf8"),
+      "export default function () {}\n",
+    );
+    const deployedPkg = JSON.parse(readFileSync(join(fixture.pkgDir, "package.json"), "utf8")) as Record<string, unknown>;
+    assert.deepEqual(deployedPkg.pi, { extensions: ["./extensions-dist/index.mjs"] });
   });
 });

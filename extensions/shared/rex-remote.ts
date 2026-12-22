@@ -4224,6 +4224,7 @@ export async function provisionRemoteHubConfigViaRex(
 export const PI_CONFIG_RUNTIME_FILES = ["package.json", "settings-keys.json", "CHANGELOG.md"] as const;
 export const PI_CONFIG_RUNTIME_DIRS = [
   "extensions",
+  "extensions-dist",
   "scripts",
   "rules",
   "agents",
