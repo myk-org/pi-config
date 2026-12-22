@@ -900,18 +900,22 @@ describe("real TuiMainScreen + Kitty protocol integration (#1391)", () => {
     setKittyProtocolActive(true);
     try {
       const tasks = makeRealTuiTasks();
-      const scripts = [
-        ["\x1b[32;129u", "\x1b[106;65u", "\x1b[32;129u", "\r"], // select both with NumLock/CapsLock, Enter detail
-        ["\x1b[27;129u"],                                        // Esc back from detail
-        ["\x1b[27;129u", "\x1b[27u"],                            // first Esc clears selection, second Esc closes
+      const keys = [
+        "\x1b[32;129u", // Space (select #1) with NumLock
+        "\x1b[106;65u", // j (focus #2) with CapsLock
+        "\x1b[32;129u", // Space (select #2) with NumLock
+        "\r",           // Enter detail in-place
+        "\x1b[27;129u", // Esc back from detail
+        "\x1b[27;129u", // first Esc clears selection
+        "\x1b[27u",     // final Esc closes overlay
       ];
-      const framesByOpen: string[][] = [];
+      let capturedFrames: string[] = [];
       let openIdx = 0;
       const custom = (<T,>(factory: FakeCustomFactory<T>, opts?: unknown) => {
-        const idx = openIdx++;
-        return runWithRealTui(factory, scripts[idx] ?? ["\x1b"], opts as { overlay?: boolean; overlayOptions?: unknown })
+        openIdx++;
+        return runWithRealTui(factory, keys, opts as { overlay?: boolean; overlayOptions?: unknown })
           .then(({ result, frames }) => {
-            framesByOpen[idx] = frames;
+            capturedFrames = frames;
             return result;
           });
       }) satisfies ExtensionUIContext["custom"];
@@ -923,8 +927,11 @@ describe("real TuiMainScreen + Kitty protocol integration (#1391)", () => {
         createTask: () => "3",
         updateTaskSubject: () => true,
       });
-      assert.match(framesByOpen[0][2], /2 selected/, "both rows selected before entering detail");
-      assert.doesNotMatch(framesByOpen[2][0], /2 selected/, "first Kitty Esc after returning from detail cleared the preserved selection");
+      assert.equal(openIdx, 1, "single ctx.ui.custom session with zero exit/reopen");
+      assert.match(capturedFrames[2], /2 selected/, "both rows selected before entering detail");
+      assert.match(capturedFrames[3], /Esc back/, "detail view renders on Enter");
+      assert.match(capturedFrames[4], /2 selected/, "selection preserved after Esc from detail");
+      assert.doesNotMatch(capturedFrames[5], /2 selected/, "next Kitty Esc clears selection before final Esc closes");
     } finally {
       setKittyProtocolActive(prevKitty);
     }

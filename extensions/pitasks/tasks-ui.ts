@@ -1,24 +1,27 @@
 /**
  * tasks-ui.ts — /tasks fullscreen list → detail overlay.
  *
- * Same shared component as /cron and /async (openListDetailOverlay +
- * OverlayScrollDetail), so j/k, Enter, x and Esc mean the same thing everywhere.
+ * Single `ctx.ui.custom` session hosting `OverlayListDashboard` + in-overlay stacked views
+ * (`OverlayScrollDetail`, `InOverlayFormView`, `InOverlayInputView`), so j/k, Enter, x, Esc,
+ * add, edit, and completion-note flows stay inside one overlay with zero exit/reopen flicker.
  */
 import type { ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
-import { DynamicBorder } from "@earendil-works/pi-coding-agent";
-import { Container, Input, Text } from "@earendil-works/pi-tui";
 import {
+	DEFAULT_NOTICE_MS,
+	InOverlayFormView,
+	InOverlayInputView,
+	OVERLAY_OPTS,
+	OverlayListDashboard,
+	OverlayScrollDetail,
 	bulkRemove,
 	bulkResultMessage,
 	matchesOverlayKey,
-	openListDetailOverlay,
-	OverlayScrollDetail,
 	type OverlayNotice,
 	type OverlayNotify,
+	type OverlayViewContext,
 } from "../orchestrator/overlay-dashboard.js";
 import type { Task } from "./types.js";
 import {
-	TASKS_EMPTY_MESSAGE,
 	bulkTaskCompletionPrompt,
 	openTaskBlockers,
 	planTaskCompose,
@@ -31,6 +34,7 @@ import {
 	toTaskRowView,
 	type TasksUiDeps,
 } from "./tasks-view.js";
+import { hasInteractiveTui } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import type { TooltipContent } from "../shared/tui-tooltip.js";
 
@@ -102,36 +106,6 @@ function detailHeader(task: Task, theme: Theme, taskById: Map<string, Task>): st
 		theme.fg("muted", ` · ${task.owner || "unassigned"}`) +
 		(row.blocked ? theme.fg("warning", " · ⛔ blocked") : "")
 	);
-}
-
-/** The subject/note dialogs share one input dialog: Enter accepts, Esc cancels. */
-async function promptLine(
-	ctx: ExtensionCommandContext,
-	prompt: { title: string; placeholder: string; initialValue?: string },
-): Promise<string | undefined> {
-	if (typeof ctx.ui.custom !== "function") return ctx.ui.input(prompt.title, prompt.initialValue ?? "");
-	return ctx.ui.custom<string | undefined>((tui, theme, _keybindings, done) => {
-		const input = new Input({ placeholder: prompt.placeholder });
-		// Bracketed paste puts the cursor AFTER the prefilled subject; setValue alone would leave it
-		// at 0, so the next keystroke would land in front of the name being edited.
-		if (prompt.initialValue) input.handleInput(`\x1b[200~${prompt.initialValue}\x1b[201~`);
-		input.onSubmit = (value: string) => done(value);
-		input.onEscape = () => done(undefined);
-		const container = new Container();
-		container.addChild(new DynamicBorder((s: string) => theme.fg("accent", s)));
-		container.addChild(new Text(theme.fg("accent", prompt.title), 1, 0));
-		container.addChild(input);
-		container.addChild(new Text(theme.fg("dim", "enter save · esc cancel"), 1, 0));
-		container.addChild(new DynamicBorder((s: string) => theme.fg("accent", s)));
-		let focused = false;
-		return {
-			set focused(value: boolean) { focused = value; input.focused = value; },
-			get focused(): boolean { return focused; },
-			render: (width: number) => container.render(width),
-			invalidate: () => container.invalidate(),
-			handleInput: (data: string) => { input.handleInput(data); tui.requestRender(); },
-		};
-	});
 }
 
 const TASKS_LIST_HINTS = "Space select · x del · n add · e edit · s start · d done · u undo · f mine/all · Enter · Esc close";
@@ -295,80 +269,145 @@ function applyBulkTaskReopen(
 	};
 }
 
-/** Open the task list overlay; loops list → detail until the list is closed. `mine` starts the
+/** Open the task list overlay in a single `ctx.ui.custom` session. `mine` starts the
  *  overlay on the owner's rows only; `f` toggles the same filter in place (#1090). */
 export async function openTasksOverlay(
 	ctx: ExtensionCommandContext,
 	deps: TasksUiDeps,
 	opts: { mine?: boolean } = {},
 ): Promise<void> {
-	let initialTasks: Task[] | null = deps.listTasks();
+	if (!hasInteractiveTui(ctx)) return;
+	const initialTasks = deps.listTasks();
 	if (log.isDebugEnabled()) log.debug("tasks_overlay_open", { tasks: initialTasks.length, mine: !!opts.mine });
 	let mineOnly = opts.mine ?? false;
-	// `n`/`e`/user-`d` need the whole terminal for the input dialog, so the list closes and the loop
-	// below re-opens it — which also re-reads the store, so the new/edited row is never a stale snapshot.
-	const queue: Array<
-		| { kind: "add" }
-		| { kind: "edit"; task: Task }
-		| { kind: "complete"; task: Task }
-		| { kind: "bulk-complete"; tasks: readonly Task[] }
-	> = [];
-	// Preserved across dialog cancel (e.g. Esc in bulk-complete note prompt); cleared once consumed.
-	let reselectIds: string[] = [];
-	let pendingNotice: OverlayNotice | undefined;
-	// An empty board has no row to press `n` on, so the create dialog opens directly — once, so a
-	// cancelled dialog returns the terminal instead of reopening forever (issue #1089).
-	let offeredFirstTask = false;
 	let taskById = new Map<string, Task>();
+	const selection: { index: number; id?: string } = { index: 0 };
+	const forwardNotify: OverlayNotify = (msg, level = "info") => {
+		try {
+			ctx.ui?.notify?.(msg, level);
+		} catch {}
+	};
 
-	for (;;) {
-		const currentTasks = initialTasks ?? deps.listTasks();
-		initialTasks = null;
-		if (currentTasks.length === 0) {
-			if (offeredFirstTask) return;
-			log.debug("tasks_overlay_empty_board", { offeredFirstTask });
-			offeredFirstTask = true;
-			queue.push({ kind: "add" });
-		} else {
-			const noticeForOpen = pendingNotice;
-			pendingNotice = undefined;
-			await openListDetailOverlay(ctx, {
-				emptyMessage: mineOnly ? "No tasks assigned to you." : TASKS_EMPTY_MESSAGE,
-				allowEmpty: true,
-				initialSelectionIds: reselectIds,
-				initialNotice: noticeForOpen,
-				listSpec: {
+	const pushAddForm = (
+		stack: OverlayViewContext["stack"],
+		onCancelOverride?: () => void,
+	): void => {
+		stack.push((childCtx) =>
+			new InOverlayFormView(childCtx.theme, {
+				title: "New task",
+				subtitle: "Explicit Save · Ctrl+S / s to save · Esc to discard",
+				saveLabel: "Create Task",
+				fields: [
+					{
+						key: "subject",
+						label: "Subject",
+						type: "text",
+						value: "",
+						required: true,
+						placeholder: "one line: the task subject",
+						validate: (val) => (String(val ?? "").trim() ? undefined : "Subject cannot be empty"),
+					},
+					{
+						key: "assignee",
+						label: "Assignee",
+						type: "select",
+						value: mineOnly ? "user" : "llm",
+						options: [
+							{ value: "llm", label: "llm", description: "agent task" },
+							{ value: "user", label: "you", description: "assigned to you" },
+						],
+					},
+				],
+				onSave: (values) => {
+					const subject = String(values.subject ?? "").trim();
+					if (!subject) {
+						log.debug("tasks_overlay_compose_skipped", { reason: "blank" });
+						childCtx.pop();
+						return;
+					}
+					const assignee = values.assignee === "user" ? "user" : "llm";
+					const createdId = deps.createTask(subject, assignee);
+					log.info("tasks_overlay_created", { taskId: createdId, assignee });
+					childCtx.notify(`Created task #${createdId}.`, "info");
+					childCtx.pop();
+				},
+				onCancel: () => {
+					log.debug("tasks_overlay_compose_skipped", { reason: "cancelled" });
+					if (onCancelOverride) onCancelOverride();
+					else childCtx.pop();
+				},
+			}),
+		);
+	};
+
+	const createDetail = (task: Task, viewCtx: OverlayViewContext): OverlayScrollDetail => {
+		const taskId = task.id;
+		const snapshot = () => {
+			const byId = new Map(deps.listTasks().map((t) => [t.id, t]));
+			return { live: byId.get(taskId), byId };
+		};
+		return new OverlayScrollDetail(
+			viewCtx.tui,
+			viewCtx.theme,
+			{
+				footerHints: "↑↓/jk scroll · x delete · Esc back",
+				onX: () => deps.deleteTask(taskId),
+				getHeader: (t) => {
+					const { live, byId } = snapshot();
+					if (!live) return t.fg("error", "Task deleted.");
+					return detailHeader(live, t, byId);
+				},
+				getBodyLines: (t) => {
+					const { live, byId } = snapshot();
+					if (!live) {
+						return [t.fg("error", "Task deleted."), t.fg("dim", "Esc back")];
+					}
+					return taskDetailRows(live, (id) => byId.get(id)).map(
+						([label, value]) => `${t.fg("muted", label.padEnd(11))}  ${value}`,
+					);
+				},
+			},
+			() => viewCtx.pop(),
+		);
+	};
+
+	await ctx.ui.custom<string | null>(
+		(tui, theme, keybindings, done) => {
+			const dashboard = new OverlayListDashboard<string, Task>(
+				tui,
+				theme,
+				keybindings,
+				{
 					emptyBody: () =>
 						mineOnly
 							? "No tasks assigned to you. Press f for all or n to add."
 							: "No tasks. Press n to add.",
-					title: mineOnly ? "Tasks · mine" : "Tasks",
+					get title(): string {
+						return mineOnly ? "Tasks · mine" : "Tasks";
+					},
 					countLabel: (tasks) => `${tasks.length} task${tasks.length === 1 ? "" : "s"}`,
 					borderTitle: (tasks) => {
-						const done = tasks.filter((t) => t.status === "completed").length;
-						return `tasks · ${done} done / ${tasks.length}${mineOnly ? " · mine" : ""}`;
+						const doneCount = tasks.filter((t) => t.status === "completed").length;
+						return `tasks · ${doneCount} done / ${tasks.length}${mineOnly ? " · mine" : ""}`;
 					},
 					footerHints: TASKS_LIST_HINTS,
 					selectedFooterHints: TASKS_SELECTED_HINTS,
-					onSelectionChange: (ids) => {
-						reselectIds = ids.map(String);
-					},
 					listItems: () => {
 						const allTasks = deps.listTasks();
 						taskById = new Map(allTasks.map((t) => [t.id, t]));
 						return selectTaskRows(allTasks, { mine: mineOnly });
 					},
-					rowParts: (task, theme) => {
+					rowParts: (task, t) => {
 						const row = toTaskRowView(task, (id) => taskById.get(id));
 						return {
-							glyph: theme.fg(glyphColor(task.status), row.glyph),
+							glyph: t.fg(glyphColor(task.status), row.glyph),
 							title: row.label,
 							idLabel: "",
-							rightParts: row.blocked ? [theme.fg("warning", "⛔ blocked")] : [],
+							rightParts: row.blocked ? [t.fg("warning", "⛔ blocked")] : [],
 						};
 					},
-					rowTooltip: (task, theme) => buildTaskRowTooltip(task, (id) => taskById.get(id), theme),
-					onKey: (key, task, selected, notify) => {
+					rowTooltip: (task, t) => buildTaskRowTooltip(task, (id) => taskById.get(id), t),
+					onKey: (key, task, selected, notify, viewCtx) => {
 						if (matchesOverlayKey(key, "f")) {
 							mineOnly = !mineOnly;
 							log.debug("tasks_overlay_filter", { mine: mineOnly });
@@ -410,11 +449,45 @@ export async function openTasksOverlay(
 							if (intent === "done") {
 								const open = selected.filter((t) => t.status !== "completed");
 								if (open.some((t) => t.assignee === "user")) {
-									// Open ONE shared optional-note dialog for the whole batch (Esc cancels
-									// without modifying tasks or losing selection).
-									queue.push({ kind: "bulk-complete", tasks: [...selected] });
-									log.debug("tasks_overlay_bulk_complete_prompt", { selected: selected.length, open: open.length });
-									return "close";
+									if (!viewCtx) return false;
+									const selectedSnapshot = [...selected];
+									const prompt = bulkTaskCompletionPrompt(open.length);
+									log.debug("tasks_overlay_bulk_complete_prompt", {
+										selected: selectedSnapshot.length,
+										open: open.length,
+									});
+									viewCtx.stack.push((childCtx) =>
+										new InOverlayInputView(childCtx.theme, {
+											title: prompt.title,
+											label: "Completion note (optional)",
+											placeholder: prompt.placeholder,
+											onSubmit: (value) => {
+												const plan = planTaskCompletion(value);
+												if (plan.kind === "complete") {
+													// Re-read live task snapshots so concurrent completions/deletions during the prompt are accounted for accurately.
+													const liveById = new Map(deps.listTasks().map((t) => [t.id, t]));
+													const liveSelected = selectedSnapshot.map((t) => liveById.get(t.id) ?? t);
+													const { notice, clearSelection } = applyBulkTaskCompletion(deps, liveSelected, plan.note);
+													if (clearSelection) childCtx.clearSelection();
+													childCtx.notify(notice.message, notice.level);
+												} else {
+													log.debug("tasks_overlay_bulk_completion_skipped", {
+														reason: plan.reason,
+														selected: selectedSnapshot.length,
+													});
+												}
+												childCtx.pop();
+											},
+											onCancel: () => {
+												log.debug("tasks_overlay_bulk_completion_skipped", {
+													reason: "cancelled",
+													selected: selectedSnapshot.length,
+												});
+												childCtx.pop();
+											},
+										}),
+									);
+									return;
 								}
 								const { notice, clearSelection } = applyBulkTaskCompletion(deps, selected);
 								notify(notice.message, notice.level);
@@ -430,28 +503,99 @@ export async function openTasksOverlay(
 							);
 							return "redraw";
 						}
-						if (intent === "add") queue.push({ kind: "add" });
-						else if (intent === "edit") {
-							if (!task) return false;
-							queue.push({ kind: "edit", task });
-						} else {
-							if (!task) return false;
-							// `completeTask` drops a note for a task it finds already done, so never prompt for one.
-							if (task.status === "completed") {
-								log.debug("tasks_overlay_complete_unchanged", { taskId: task.id });
-								notify(`Task #${task.id} is already completed.`, "info");
-								return "redraw";
-							}
-							// The owner closes their own task with an optional note; the agent's task just closes.
-							if (task.assignee === "user") queue.push({ kind: "complete", task });
-							else {
-								log.info("tasks_overlay_complete", { taskId: task.id });
-								deps.completeTask(task.id, { by: "user" });
-								return "redraw";
-							}
+						if (intent === "add") {
+							if (!viewCtx) return false;
+							log.debug("tasks_overlay_key", { intent, taskId: task?.id });
+							pushAddForm(viewCtx.stack);
+							return;
 						}
-						log.debug("tasks_overlay_key", { intent, taskId: task?.id });
-						return "close";
+						if (intent === "edit") {
+							if (!task || !viewCtx) return false;
+							log.debug("tasks_overlay_key", { intent, taskId: task.id });
+							const prompt = taskComposePrompt({ id: task.id, subject: task.subject });
+							viewCtx.stack.push((childCtx) =>
+								new InOverlayInputView(childCtx.theme, {
+									title: prompt.title,
+									label: "Subject",
+									initialValue: prompt.initialValue,
+									placeholder: "one line: the task subject",
+									validate: (val) => (val.trim() ? undefined : "Subject cannot be empty"),
+									onSubmit: (value) => {
+										const plan = planTaskCompose(value, { id: task.id, subject: task.subject });
+										if (plan.kind === "rename") {
+											const updated = deps.updateTaskSubject(plan.id, plan.subject);
+											log.info("tasks_overlay_renamed", { taskId: plan.id, updated });
+											if (updated) childCtx.notify(`Updated task #${plan.id}.`, "info");
+											else childCtx.notify(`No task #${plan.id}.`, "warning");
+										} else if (plan.kind === "skip") {
+											log.debug("tasks_overlay_compose_skipped", {
+												reason: plan.reason,
+												taskId: task.id,
+											});
+										}
+										childCtx.pop();
+									},
+									onCancel: () => {
+										log.debug("tasks_overlay_compose_skipped", {
+											reason: "cancelled",
+											taskId: task.id,
+										});
+										childCtx.pop();
+									},
+								}),
+							);
+							return;
+						}
+						if (!task) return false;
+						// `completeTask` drops a note for a task it finds already done, so never prompt for one.
+						if (task.status === "completed") {
+							log.debug("tasks_overlay_complete_unchanged", { taskId: task.id });
+							notify(`Task #${task.id} is already completed.`, "info");
+							return "redraw";
+						}
+						// The owner closes their own task with an optional note; the agent's task just closes.
+						if (task.assignee === "user") {
+							if (!viewCtx) return false;
+							log.debug("tasks_overlay_key", { intent, taskId: task.id });
+							const prompt = taskCompletionPrompt(task);
+							viewCtx.stack.push((childCtx) =>
+								new InOverlayInputView(childCtx.theme, {
+									title: prompt.title,
+									label: "Completion note (optional)",
+									placeholder: prompt.placeholder,
+									onSubmit: (value) => {
+										const plan = planTaskCompletion(value);
+										if (plan.kind === "complete") {
+											log.info("tasks_overlay_complete_by_user", { taskId: task.id });
+											const ok = deps.completeTask(task.id, {
+												by: "user",
+												...(plan.note ? { note: plan.note } : {}),
+											});
+											if (!ok) {
+												childCtx.notify(`Could not complete task #${task.id}.`, "warning");
+											}
+										} else {
+											log.debug("tasks_overlay_completion_skipped", {
+												reason: plan.reason,
+												taskId: task.id,
+											});
+										}
+										childCtx.pop();
+									},
+									onCancel: () => {
+										log.debug("tasks_overlay_completion_skipped", {
+											reason: "cancelled",
+											taskId: task.id,
+										});
+										childCtx.pop();
+									},
+								}),
+							);
+							return;
+						}
+						log.info("tasks_overlay_complete", { taskId: task.id });
+						deps.completeTask(task.id, { by: "user" });
+						return "redraw";
 					},
 					onX: (task) => {
 						log.info("tasks_overlay_delete", { taskId: task.id });
@@ -471,87 +615,27 @@ export async function openTasksOverlay(
 						);
 					},
 				},
-				createDetail: (task, tui, theme, done) => {
-					const taskId = task.id;
-					const snapshot = () => {
-						const byId = new Map(deps.listTasks().map((t) => [t.id, t]));
-						return { live: byId.get(taskId), byId };
-					};
-					return new OverlayScrollDetail(
-						tui,
-						theme,
-						{
-							footerHints: "↑↓/jk scroll · x delete · Esc back",
-							onX: () => deps.deleteTask(taskId),
-							getHeader: (t) => {
-								const { live, byId } = snapshot();
-								if (!live) return t.fg("error", "Task deleted.");
-								return detailHeader(live, t, byId);
-							},
-							getBodyLines: (t) => {
-								const { live, byId } = snapshot();
-								if (!live) {
-									return [t.fg("error", "Task deleted."), t.fg("dim", "Esc back")];
-								}
-								return taskDetailRows(live, (id) => byId.get(id)).map(
-									([label, value]) => `${t.fg("muted", label.padEnd(11))}  ${value}`,
-								);
-							},
-						},
-						done,
-					);
-				},
-			});
-		}
+				selection,
+				done,
+				[],
+				true,
+				forwardNotify,
+				DEFAULT_NOTICE_MS,
+				(task, viewCtx) => createDetail(task, viewCtx),
+			);
 
-		const request = queue.pop();
-		if (!request) return;
-		if (request.kind === "bulk-complete") {
-			const openCount = request.tasks.filter((t) => t.status !== "completed").length;
-			const note = await promptLine(ctx, bulkTaskCompletionPrompt(openCount));
-			const plan = planTaskCompletion(note);
-			if (plan.kind === "skip") {
-				log.debug("tasks_overlay_bulk_completion_skipped", { reason: plan.reason, selected: request.tasks.length });
-				continue;
+			// An empty board has no row to press `n` on, so push the Add form directly inside
+			// this same overlay session (#1089). Cancelling it closes cleanly with zero reopen loops.
+			if (initialTasks.length === 0) {
+				log.debug("tasks_overlay_empty_board");
+				pushAddForm(dashboard.viewStack, () => {
+					dashboard.dispose();
+					done(null);
+				});
 			}
-			// Re-read live task snapshots so concurrent completions/deletions during the prompt are accounted for accurately.
-			const liveById = new Map(deps.listTasks().map((t) => [t.id, t]));
-			const liveSelected = request.tasks.map((t) => liveById.get(t.id) ?? t);
-			const { notice, clearSelection } = applyBulkTaskCompletion(deps, liveSelected, plan.note);
-			if (clearSelection) reselectIds = [];
-			pendingNotice = notice;
-			try { ctx.ui?.notify?.(notice.message, notice.level); } catch {}
-			continue;
-		}
-		if (request.kind === "complete") {
-			const note = await promptLine(ctx, taskCompletionPrompt(request.task));
-			const plan = planTaskCompletion(note);
-			if (plan.kind === "skip") {
-				log.debug("tasks_overlay_completion_skipped", { reason: plan.reason, taskId: request.task.id });
-				continue;
-			}
-			log.info("tasks_overlay_complete_by_user", { taskId: request.task.id });
-			deps.completeTask(request.task.id, { by: "user", ...(plan.note ? { note: plan.note } : {}) });
-			continue;
-		}
-		const editing = request.kind === "edit" ? request.task : undefined;
-		const text = await promptLine(ctx, {
-			...taskComposePrompt(editing && { id: editing.id, subject: editing.subject }),
-			placeholder: "one line: the task subject",
-		});
-		const plan = planTaskCompose(text, editing && { id: editing.id, subject: editing.subject });
-		if (plan.kind === "skip") {
-			log.debug("tasks_overlay_compose_skipped", { reason: plan.reason, taskId: editing?.id });
-			continue;
-		}
-		if (plan.kind === "create") {
-			const choice = await promptLine(ctx, { title: "Who is this task for?", placeholder: "you or llm" });
-			const assignee = choice?.trim().toLowerCase();
-			if (assignee !== "you" && assignee !== "llm") {
-				log.debug("tasks_overlay_assignee_cancelled");
-				continue;
-			}
-			deps.createTask(plan.subject, assignee === "you" ? "user" : "llm");
-		} else deps.updateTaskSubject(plan.id, plan.subject);
-	}
+
+			return dashboard;
+		},
+		OVERLAY_OPTS,
+	);
 }

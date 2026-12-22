@@ -314,36 +314,53 @@ describe("d in /tasks closes the focused task (#1090)", () => {
 		assert.match(screens.at(-1) ?? "", /run the Discord test/);
 	});
 
-	it("creates a user-assigned task after the assignee prompt, and Esc cancels without creating", async () => {
-		const { ctx } = makeTasksCtx([["n"], ["new owner step", "\n"], ["you", "\n"]]);
+	it("creates a user-assigned task via the in-overlay Add form", async () => {
+		// mine: true defaults Assignee to "user".
+		const { ctx, openedCount } = makeTasksCtx([["n", "\r", "new owner step", "\r", "\x13", "close"]]);
 		const store = new TaskStore();
 		store.create("agent step", "", createdBy);
 		await openTasksOverlay(ctx, tasksOverlayDeps(store), { mine: true });
-		assert.equal(store.list().find(t => t.subject === "new owner step")?.assignee, "user");
+		assert.equal(openedCount(), 1);
+		assert.equal(store.list().find((t) => t.subject === "new owner step")?.assignee, "user");
 
-		const { ctx: cancelCtx } = makeTasksCtx([["n"], ["new step", "\n"], ["\x1b"]]);
+		// mine: false defaults Assignee to "llm"; toggling Field 1 switches to "user" ("you").
+		const { ctx: toggleCtx, openedCount: toggleOpened } = makeTasksCtx([
+			["n", "\r", "toggled owner step", "\r", "j", " ", "\x13", "close"],
+		]);
+		const toggleStore = new TaskStore();
+		toggleStore.create("agent step", "", createdBy);
+		await openTasksOverlay(toggleCtx, tasksOverlayDeps(toggleStore));
+		assert.equal(toggleOpened(), 1);
+		assert.equal(toggleStore.list().find((t) => t.subject === "toggled owner step")?.assignee, "user");
+	});
+
+	it("discards Add form on Esc without creating a task", async () => {
+		// Esc in nav mode discards the form without creating a task.
+		const { ctx: cancelCtx, openedCount: cancelOpened } = makeTasksCtx([["n", "\r", "new step", "\r", "\x1b", "close"]]);
 		const cancelStore = new TaskStore();
 		cancelStore.create("existing", "", createdBy);
 		await openTasksOverlay(cancelCtx, tasksOverlayDeps(cancelStore));
+		assert.equal(cancelOpened(), 1);
 		assert.equal(cancelStore.list().length, 1);
 	});
 
 	it("persists the optional note, completes without one on an empty line, and writes nothing on Esc", async () => {
-		const { ctx, openedCount } = makeTasksCtx([["d"], ["merged #1088", "\n"]]);
+		const { ctx, openedCount } = makeTasksCtx([["d", "merged #1088", "\r", "close"]]);
 		const { deps, writes } = completionDeps("user");
 		await openTasksOverlay(ctx, deps);
-		assert.equal(openedCount(), 3, "the note dialog opened once, then the list re-opened");
+		assert.equal(openedCount(), 1, "the note input runs inside the single overlay session");
 		assert.deepEqual(writes, [["5", { status: "completed", completedBy: "user", completionNote: "merged #1088" }]]);
 
-		const { ctx: blankCtx } = makeTasksCtx([["d"], ["\n"]]);
+		const { ctx: blankCtx, openedCount: blankOpened } = makeTasksCtx([["d", "\r", "close"]]);
 		const blank = completionDeps("user");
 		await openTasksOverlay(blankCtx, blank.deps);
+		assert.equal(blankOpened(), 1);
 		assert.deepEqual(blank.writes, [["5", { status: "completed", completedBy: "user" }]]);
 
-		const { ctx: escCtx, openedCount: escOpened } = makeTasksCtx([["d"], ["\x1b"]]);
+		const { ctx: escCtx, openedCount: escOpened } = makeTasksCtx([["d", "\x1b", "close"]]);
 		const esc = completionDeps("user");
 		await openTasksOverlay(escCtx, esc.deps);
-		assert.equal(escOpened(), 3);
+		assert.equal(escOpened(), 1);
 		assert.deepEqual(esc.writes, []);
 	});
 
@@ -409,10 +426,11 @@ describe("d in /tasks closes the focused task (#1090)", () => {
 			updateTaskSubject: () => true,
 			completeTask: () => true,
 		};
-		// Enter detail pane, press x to delete the only task, Esc back to the empty unfiltered list, then close.
-		const { ctx, screens } = makeTasksCtx([["\r"], ["x", "\x1b"], ["close"]]);
+		// Enter detail pane, press x to delete the only task (pops back to empty unfiltered list), then close.
+		const { ctx, openedCount, screens } = makeTasksCtx([["\r", "x", "close"]]);
 		await openTasksOverlay(ctx, deps);
-		const emptyUnfiltered = screens.at(-2) ?? "";
+		assert.equal(openedCount(), 1);
+		const emptyUnfiltered = screens.at(-1) ?? "";
 		assert.match(emptyUnfiltered, /No tasks\. Press n to add\./);
 		assert.doesNotMatch(emptyUnfiltered, /assigned to you/);
 	});

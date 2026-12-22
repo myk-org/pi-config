@@ -603,6 +603,50 @@ describe("InOverlayFormView (Explicit Save)", () => {
     const rendered = form.render(80);
     assert.ok(rendered.length <= 6, `expected <= 6 lines on 6-row terminal, got ${rendered.length}`);
   });
+
+  it("keeps form open with inline error banner when onSave returns an error string", () => {
+    const saved: Array<Record<string, unknown>> = [];
+    let cancelled = 0;
+    const form = new InOverlayFormView(fakeTheme(), {
+      title: "Edit Cron",
+      fields: [
+        { key: "model", label: "Model", type: "text", value: "default/model" },
+        { key: "desc", label: "Desc", type: "text", value: "keep me" },
+      ],
+      onSave: (vals) => {
+        saved.push(vals);
+        if (vals.model === "bad/model") return "Backend rejected model";
+        return undefined;
+      },
+      onCancel: () => { cancelled++; },
+    });
+
+    // Edit model to a failing value and attempt Explicit Save
+    form.handleInput("\r");
+    form.handleInput("\x15"); // clear field
+    sendText(form, "bad/model");
+    form.handleInput("\r");
+    form.handleInput("\x13");
+
+    assert.equal(saved.length, 1);
+    assert.equal(cancelled, 0);
+    assert.ok(form.render(60).join("\n").includes("Backend rejected model"), "renders onSave error banner");
+    assert.deepEqual(form.getValues(), { model: "bad/model", desc: "keep me" }, "draft values stay intact");
+    assert.equal(form.isDirty(), true);
+
+    // Editing a field clears the error banner
+    form.handleInput("\r");
+    form.handleInput("\x15");
+    sendText(form, "good/model");
+    form.handleInput("\r");
+    assert.ok(!form.render(60).join("\n").includes("Backend rejected model"), "editing clears prior save error");
+
+    // Next save succeeds
+    form.handleInput("\x13");
+    assert.equal(saved.length, 2);
+    assert.deepEqual(saved[1], { model: "good/model", desc: "keep me" });
+    assert.ok(!form.render(60).join("\n").includes("Backend rejected model"));
+  });
 });
 
 // ── 4. InOverlayConfirmView, InOverlayChoiceView, InOverlayInputView ─
