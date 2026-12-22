@@ -3,7 +3,6 @@
  */
 
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { Container, Input, Text } from "@earendil-works/pi-tui";
 import {
   cronDetailRows,
   cronStateLabel,
@@ -25,10 +24,13 @@ import {
 import {
   bulkRemove,
   bulkResultMessage,
+  InOverlayConfirmView,
+  InOverlayFormView,
   matchesOverlayKey,
   openListDetailOverlay,
   OverlayScrollDetail,
   type OverlayNotify,
+  type OverlayViewContext,
 } from "./overlay-dashboard.js";
 import { createLogger } from "../shared/logger.js";
 
@@ -87,31 +89,6 @@ export interface CronStatusUiDeps {
   borderTitle?: (tasks: readonly CronStatusTaskView[]) => string;
 }
 
-async function promptLine(
-  ctx: ExtensionCommandContext,
-  prompt: { title: string; placeholder: string; initialValue?: string },
-): Promise<string | undefined> {
-  if (typeof ctx.ui.custom !== "function") return ctx.ui.input(prompt.title, prompt.initialValue ?? "");
-  return ctx.ui.custom<string | undefined>((tui, theme, _keybindings, done) => {
-    const input = new Input({ placeholder: prompt.placeholder });
-    if (prompt.initialValue) input.handleInput(`\x1b[200~${prompt.initialValue}\x1b[201~`);
-    input.onSubmit = (value: string) => done(value);
-    input.onEscape = () => done(undefined);
-    const container = new Container();
-    container.addChild(new Text(theme.fg("accent", prompt.title), 1, 0));
-    container.addChild(input);
-    container.addChild(new Text(theme.fg("dim", "enter save · esc cancel"), 1, 0));
-    let focused = false;
-    return {
-      set focused(value: boolean) { focused = value; input.focused = value; },
-      get focused(): boolean { return focused; },
-      render: (width: number) => container.render(width),
-      invalidate: () => container.invalidate(),
-      handleInput: (data: string) => { input.handleInput(data); tui.requestRender(); },
-    };
-  });
-}
-
 /**
  * `p` on a selection sets ONE state for the whole group: any active row means "pause them all",
  * otherwise "resume them all". A per-row toggle would leave a mixed group behind with no way to
@@ -163,323 +140,433 @@ function setGroupScope(
   );
 }
 
-async function runAddCronDialog(
-  ctx: ExtensionCommandContext,
+function pushAddCronForm(
   deps: CronStatusUiDeps,
   scopeFilter: CronScopeFilter,
-): Promise<void> {
-  if (!deps.addTask) return;
-  const taskRaw = await promptLine(ctx, {
-    title: "New cron — prompt or /command",
-    placeholder: "e.g. Check open PRs for review comments",
-  });
-  if (taskRaw === undefined) return;
-  const task = taskRaw.trim();
-  if (!task) {
-    ctx.ui.notify("Cron task cannot be empty.", "warning");
-    return;
-  }
-
-  const schedRaw = await promptLine(ctx, {
-    title: "New cron — schedule",
-    placeholder: "e.g. 5m, 2h, 30s, or 09:30",
-  });
-  if (schedRaw === undefined) return;
-  const parsedSched = parseCronScheduleInput(schedRaw);
-  if (!parsedSched.ok) {
-    ctx.ui.notify(parsedSched.error, "warning");
-    return;
-  }
-
-  const descRaw = await promptLine(ctx, {
-    title: "New cron — description (optional)",
-    placeholder: "Enter to use task text",
-  });
-  if (descRaw === undefined) return;
-
-  const defaultPersist = scopeFilter === "persist";
-  const scopeRaw = await promptLine(ctx, {
-    title: defaultPersist ? "Persist across sessions? (Y/n)" : "Persist across sessions? (y/N)",
-    placeholder: "y = persist in project, n = session only",
-    initialValue: defaultPersist ? "y" : "n",
-  });
-  if (scopeRaw === undefined) return;
-  const trimmedScope = scopeRaw.trim().toLowerCase();
-  const scope: "session" | "project" =
-    trimmedScope === ""
-      ? (defaultPersist ? "project" : "session")
-      : trimmedScope.startsWith("y") || trimmedScope === "persist" || trimmedScope === "project"
-        ? "project"
-        : "session";
-
-  const modelRaw = await promptLine(ctx, {
-    title: "New cron — model override (optional)",
-    placeholder: "Enter to inherit, or provider/model-id",
-  });
-  if (modelRaw === undefined) return;
-
-  const res = deps.addTask({
-    scope,
-    task,
-    description: descRaw.trim() || undefined,
-    model: modelRaw.trim() || undefined,
-    ...parsedSched.schedule,
-  });
-  if (!res.ok) {
-    log.warn("cron_overlay_add_failed", { error: res.error });
-    ctx.ui.notify(`Could not create cron: ${res.error}`, "warning");
-    return;
-  }
-  log.info("cron_overlay_added", { id: res.id, scope });
-  ctx.ui.notify(`Created cron ${res.id}.`, "info");
+  viewCtx: OverlayViewContext,
+): void {
+  const addTask = deps.addTask;
+  if (!addTask) return;
+  viewCtx.stack.push(
+    (childCtx) =>
+      new InOverlayFormView(childCtx.theme, {
+        title: "New cron task",
+        subtitle: "Explicit Save · Ctrl+S / s to save · Esc to discard",
+        saveLabel: "Create Cron",
+        fields: [
+          {
+            key: "task",
+            label: "Prompt / Command",
+            type: "text",
+            value: "",
+            required: true,
+            placeholder: "e.g. Check open PRs for review comments",
+            validate: (val) => (String(val ?? "").trim() ? undefined : "Cron task cannot be empty."),
+          },
+          {
+            key: "schedule",
+            label: "Schedule",
+            type: "text",
+            value: "",
+            required: true,
+            placeholder: "e.g. 5m, 2h, 30s, or 09:30",
+            validate: (val) => {
+              const parsed = parseCronScheduleInput(String(val ?? ""));
+              return parsed.ok ? undefined : parsed.error;
+            },
+          },
+          {
+            key: "description",
+            label: "Description",
+            type: "text",
+            value: "",
+            placeholder: "Optional — defaults to prompt text",
+          },
+          {
+            key: "scope",
+            label: "Scope",
+            type: "select",
+            value: scopeFilter === "persist" ? "project" : "session",
+            options: [
+              { value: "session", label: "session", description: "this session only" },
+              { value: "project", label: "project", description: "persist across sessions" },
+            ],
+          },
+          {
+            key: "model",
+            label: "Model",
+            type: "text",
+            value: "",
+            placeholder: "Optional — provider/model-id or leave empty to inherit",
+          },
+        ],
+        onSave: (values) => {
+          const task = String(values.task ?? "").trim();
+          const parsedSched = parseCronScheduleInput(String(values.schedule ?? ""));
+          if (!parsedSched.ok) {
+            childCtx.notify(parsedSched.error, "warning");
+            return;
+          }
+          const scope: "session" | "project" =
+            String(values.scope ?? "session") === "project" ? "project" : "session";
+          const res = addTask({
+            scope,
+            task,
+            description: String(values.description ?? "").trim() || undefined,
+            model: String(values.model ?? "").trim() || undefined,
+            ...parsedSched.schedule,
+          });
+          if (!res.ok) {
+            log.warn("cron_overlay_add_failed", { error: res.error });
+            childCtx.notify(`Could not create cron: ${res.error}`, "warning");
+            childCtx.pop();
+            return;
+          }
+          log.info("cron_overlay_added", { id: res.id, scope });
+          childCtx.notify(`Created cron ${res.id}.`, "info");
+          childCtx.pop();
+        },
+        onCancel: () => {
+          log.debug("cron_overlay_add_cancelled");
+          childCtx.pop();
+        },
+      }),
+  );
 }
 
-async function runEditCronDialog(
-  ctx: ExtensionCommandContext,
+function pushEditCronForm(
   deps: CronStatusUiDeps,
   task: CronStatusTaskView,
-): Promise<void> {
-  if (!deps.editTask) return;
-  const descRaw = await promptLine(ctx, {
-    title: `Edit #${task.taskId} — description`,
-    placeholder: "Short description",
-    initialValue: task.description,
-  });
-  if (descRaw === undefined) return;
-
-  const taskRaw = await promptLine(ctx, {
-    title: `Edit #${task.taskId} — prompt or /command`,
-    placeholder: "Task prompt or /command",
-    initialValue: task.task,
-  });
-  if (taskRaw === undefined) return;
-
+  viewCtx: OverlayViewContext,
+): void {
+  const editTask = deps.editTask;
+  if (!editTask) return;
   const currentSched = formatCronScheduleInput(task);
-  const schedRaw = await promptLine(ctx, {
-    title: `Edit #${task.taskId} — schedule`,
-    placeholder: "e.g. 5m, 2h, 30s, or 09:30",
-    initialValue: currentSched,
-  });
-  if (schedRaw === undefined) return;
-  const parsedSched = parseCronScheduleInput(schedRaw);
-  if (!parsedSched.ok) {
-    ctx.ui.notify(parsedSched.error, "warning");
-    return;
-  }
+  viewCtx.stack.push(
+    (childCtx) =>
+      new InOverlayFormView(childCtx.theme, {
+        title: `Edit #${task.taskId}`,
+        subtitle: "Explicit Save · Ctrl+S / s to save · Esc to discard",
+        saveLabel: "Save Changes",
+        fields: [
+          {
+            key: "task",
+            label: "Prompt / Command",
+            type: "text",
+            value: task.task,
+            required: true,
+            placeholder: "Task prompt or /command",
+            validate: (val) => (String(val ?? "").trim() ? undefined : "Cron task cannot be empty."),
+          },
+          {
+            key: "schedule",
+            label: "Schedule",
+            type: "text",
+            value: currentSched,
+            required: true,
+            placeholder: "e.g. 5m, 2h, 30s, or 09:30",
+            validate: (val) => {
+              const parsed = parseCronScheduleInput(String(val ?? ""));
+              return parsed.ok ? undefined : parsed.error;
+            },
+          },
+          {
+            key: "description",
+            label: "Description",
+            type: "text",
+            value: task.description,
+            placeholder: "Short description",
+          },
+          {
+            key: "model",
+            label: "Model",
+            type: "text",
+            value: task.model ?? "",
+            placeholder: "provider/model-id or empty to inherit",
+          },
+        ],
+        onSave: (values) => {
+          const nextTask = String(values.task ?? "").trim();
+          const nextSchedRaw = String(values.schedule ?? "").trim();
+          const parsedSched = parseCronScheduleInput(nextSchedRaw);
+          if (!parsedSched.ok) {
+            childCtx.notify(parsedSched.error, "warning");
+            return;
+          }
+          const nextDesc = String(values.description ?? "").trim();
+          const nextModel = String(values.model ?? "").trim();
 
-  const modelRaw = await promptLine(ctx, {
-    title: `Edit #${task.taskId} — model (empty clears)`,
-    placeholder: "provider/model-id or empty to inherit",
-    initialValue: task.model ?? "",
-  });
-  if (modelRaw === undefined) return;
+          const patch: CronEditInput = {};
+          if (nextDesc !== task.description) patch.description = nextDesc;
+          if (nextTask !== task.task) patch.task = nextTask;
+          if (nextSchedRaw !== currentSched) Object.assign(patch, parsedSched.schedule);
+          if (nextModel !== (task.model ?? "")) patch.model = nextModel;
 
-  const patch: CronEditInput = {};
-  const nextDesc = descRaw.trim();
-  if (nextDesc !== task.description) patch.description = nextDesc;
-  const nextTask = taskRaw.trim();
-  if (nextTask !== task.task) patch.task = nextTask;
-  if (schedRaw.trim() !== currentSched) Object.assign(patch, parsedSched.schedule);
-  const nextModel = modelRaw.trim();
-  if (nextModel !== (task.model ?? "")) patch.model = nextModel;
-
-  if (Object.keys(patch).length === 0) {
-    log.debug("cron_overlay_edit_unchanged", { id: task.id });
-    return;
-  }
-  const res = deps.editTask(task.id, patch);
-  if (!res.ok) {
-    log.warn("cron_overlay_edit_failed", { id: task.id, error: res.error });
-    ctx.ui.notify(`Could not update cron: ${res.error}`, "warning");
-    return;
-  }
-  log.info("cron_overlay_edited", { id: res.id });
-  ctx.ui.notify(`Updated cron ${res.id}.`, "info");
+          if (Object.keys(patch).length === 0) {
+            log.debug("cron_overlay_edit_unchanged", { id: task.id });
+            childCtx.pop();
+            return;
+          }
+          const res = editTask(task.id, patch);
+          if (!res.ok) {
+            log.warn("cron_overlay_edit_failed", { id: task.id, error: res.error });
+            childCtx.notify(`Could not update cron: ${res.error}`, "warning");
+            childCtx.pop();
+            return;
+          }
+          log.info("cron_overlay_edited", { id: res.id });
+          childCtx.notify(`Updated cron ${res.id}.`, "info");
+          childCtx.pop();
+        },
+        onCancel: () => {
+          log.debug("cron_overlay_edit_cancelled", { id: task.id });
+          childCtx.pop();
+        },
+      }),
+  );
 }
 
 const CRON_FOOTER_HINTS =
   "Space select · n add · e edit · p pause · t persist · x delete · f scope · Enter view · Esc close";
 
 /**
- * Open fullscreen cron list. Loops list → detail / dialogs until closed.
+ * Open fullscreen cron list. Keeps list, detail, add/edit forms, and delete confirmations
+ * inside a single `ctx.ui.custom` overlay session.
  */
 export async function openCronStatusOverlay(
   ctx: ExtensionCommandContext,
   deps: CronStatusUiDeps,
 ): Promise<void> {
   let scopeFilter: CronScopeFilter = "all";
-  let reselectId: string | undefined;
+  const allowEmpty = Boolean(deps.addTask) || deps.listTasks().length > 0;
 
-  for (;;) {
-    const queue: Array<{ kind: "add" } | { kind: "edit"; task: CronStatusTaskView }> = [];
-    const allowEmpty = Boolean(deps.addTask) || deps.listTasks().length > 0;
-
-    await openListDetailOverlay(ctx, {
-      emptyMessage: deps.emptyMessage ?? "No scheduled tasks.",
-      allowEmpty,
-      initialSelectionId: reselectId,
-      listSpec: {
-        title: deps.title ?? "Cron tasks",
-        countLabel: (tasks) =>
-          `${tasks.length} task${tasks.length === 1 ? "" : "s"}`,
-        borderTitle:
-          deps.borderTitle ??
-          ((tasks) => `scheduled · ${tasks.length} · ${scopeFilter}`),
-        emptyBody: () =>
-          scopeFilter === "all"
-            ? "No scheduled tasks. Press n to add."
-            : `No ${scopeFilter} cron tasks. Press f to switch scope or n to add.`,
-        footerHints: CRON_FOOTER_HINTS,
-        listItems: () => filterCronTasksByScope(deps.listTasks(), scopeFilter),
-        rowParts: (task, theme) => {
-          const now = Date.now();
-          const quietBadge = formatCronQuietBadge(task);
-          const rightParts = [
-            // An active row keeps today's text; only a paused row gains a state label.
-            ...(task.paused ? [theme.fg("warning", cronStateLabel(task))] : []),
-            ...(quietBadge ? [theme.fg("dim", quietBadge)] : []),
-            theme.fg("muted", formatCronSchedule(task)),
-            theme.fg("dim", formatLastRunLabel(task, now)),
-            theme.fg("muted", formatNextRunLabel(task, now)),
-          ];
-          if (task.sessionLabel) {
-            rightParts.unshift(theme.fg("dim", task.sessionLabel));
-          }
-          return {
-            glyph: theme.fg("warning", "■"),
-            title: task.description,
-            idLabel: theme.fg("dim", `#${task.taskId}`),
-            rightParts,
-          };
-        },
-        onKey: (key, task, selected, notify) => {
-          if (task) reselectId = task.id;
-          if (matchesOverlayKey(key, "f")) {
-            scopeFilter = nextCronScopeFilter(scopeFilter);
-            log.debug("cron_overlay_scope_filter", { scopeFilter });
-            return "redraw";
-          }
-          if (matchesOverlayKey(key, "n")) {
-            if (!deps.addTask) return false;
-            if (selected.length > 0) {
-              notify("Add works without a selection — clear the selection (Esc) first.", "warning");
-              return "redraw";
-            }
-            queue.push({ kind: "add" });
-            return "close";
-          }
-          if (matchesOverlayKey(key, "e")) {
-            if (!deps.editTask) return false;
-            if (selected.length > 0) {
-              notify("Edit works on one cron — clear the selection (Esc) first.", "warning");
-              return "redraw";
-            }
-            if (!task) return false;
-            queue.push({ kind: "edit", task });
-            return "close";
-          }
-          if (matchesOverlayKey(key, "t")) {
-            if (!deps.setScope) return false;
-            if (selected.length > 0) {
-              setGroupScope(deps, selected, notify);
-              return "redraw";
-            }
-            if (!task) return false;
-            const targetScope = isPersistedCronView(task) ? "session" : "project";
-            const res = deps.setScope(task.id, targetScope);
-            log.info("cron_overlay_toggle_scope", { id: task.id, targetScope, ok: res.ok });
-            if (!res.ok) {
-              notify(
-                res.error || `Could not move #${task.taskId} to ${targetScope === "project" ? "persist" : "session"}.`,
-                "warning",
-              );
-            } else {
-              reselectId = res.id;
-              notify(
-                `Moved #${task.taskId} to ${targetScope === "project" ? "persist" : "session"}.`,
-                "info",
-              );
-            }
-            return "redraw";
-          }
-          if (!matchesOverlayKey(key, "p")) return false;
+  await openListDetailOverlay(ctx, {
+    emptyMessage: deps.emptyMessage ?? "No scheduled tasks.",
+    allowEmpty,
+    pushDetailInPlace: true,
+    listSpec: {
+      title: deps.title ?? "Cron tasks",
+      countLabel: (tasks) =>
+        `${tasks.length} task${tasks.length === 1 ? "" : "s"}`,
+      borderTitle:
+        deps.borderTitle ??
+        ((tasks) => `scheduled · ${tasks.length} · ${scopeFilter}`),
+      emptyBody: () =>
+        scopeFilter === "all"
+          ? "No scheduled tasks. Press n to add."
+          : `No ${scopeFilter} cron tasks. Press f to switch scope or n to add.`,
+      footerHints: CRON_FOOTER_HINTS,
+      listItems: () => filterCronTasksByScope(deps.listTasks(), scopeFilter),
+      rowParts: (task, theme) => {
+        const now = Date.now();
+        const quietBadge = formatCronQuietBadge(task);
+        const rightParts = [
+          // An active row keeps today's text; only a paused row gains a state label.
+          ...(task.paused ? [theme.fg("warning", cronStateLabel(task))] : []),
+          ...(quietBadge ? [theme.fg("dim", quietBadge)] : []),
+          theme.fg("muted", formatCronSchedule(task)),
+          theme.fg("dim", formatLastRunLabel(task, now)),
+          theme.fg("muted", formatNextRunLabel(task, now)),
+        ];
+        if (task.sessionLabel) {
+          rightParts.unshift(theme.fg("dim", task.sessionLabel));
+        }
+        return {
+          glyph: theme.fg("warning", "■"),
+          title: task.description,
+          idLabel: theme.fg("dim", `#${task.taskId}`),
+          rightParts,
+        };
+      },
+      onKey: (key, task, selected, notify, viewCtx) => {
+        if (matchesOverlayKey(key, "f")) {
+          scopeFilter = nextCronScopeFilter(scopeFilter);
+          log.debug("cron_overlay_scope_filter", { scopeFilter });
+          return "redraw";
+        }
+        if (matchesOverlayKey(key, "n")) {
+          if (!deps.addTask || !viewCtx) return false;
           if (selected.length > 0) {
-            setGroupPaused(deps, selected, notify);
-            // Stays open: the rows must flip between `⏸ paused` and the active text in place.
+            notify("Add works without a selection — clear the selection (Esc) first.", "warning");
+            return "redraw";
+          }
+          pushAddCronForm(deps, scopeFilter, viewCtx);
+          return;
+        }
+        if (matchesOverlayKey(key, "e")) {
+          if (!deps.editTask || !viewCtx) return false;
+          if (selected.length > 0) {
+            notify("Edit works on one cron — clear the selection (Esc) first.", "warning");
             return "redraw";
           }
           if (!task) return false;
-          const result = deps.togglePaused(task.id);
-          log.debug("cron_overlay_pause_key", { id: task.id, paused: !!task.paused, ok: result.ok });
-          // A failed write must not show a green state: the row would claim a pause the store never
-          // accepted, and a follow-up `p` would then read the wrong starting state.
-          if (!result.ok) notify(`Could not save the pause state of #${task.taskId}.`, "warning");
-          // Stays open: the row must flip between `⏸ paused` and the active text in place.
+          pushEditCronForm(deps, task, viewCtx);
+          return;
+        }
+        if (matchesOverlayKey(key, "t")) {
+          if (!deps.setScope) return false;
+          if (selected.length > 0) {
+            setGroupScope(deps, selected, notify);
+            return "redraw";
+          }
+          if (!task) return false;
+          const targetScope = isPersistedCronView(task) ? "session" : "project";
+          const res = deps.setScope(task.id, targetScope);
+          log.info("cron_overlay_toggle_scope", { id: task.id, targetScope, ok: res.ok });
+          if (!res.ok) {
+            notify(
+              res.error || `Could not move #${task.taskId} to ${targetScope === "project" ? "persist" : "session"}.`,
+              "warning",
+            );
+          } else {
+            notify(
+              `Moved #${task.taskId} to ${targetScope === "project" ? "persist" : "session"}.`,
+              "info",
+            );
+          }
           return "redraw";
-        },
-        onX: (task) => {
+        }
+        if (!matchesOverlayKey(key, "p")) return false;
+        if (selected.length > 0) {
+          setGroupPaused(deps, selected, notify);
+          // Stays open: the rows must flip between `⏸ paused` and the active text in place.
+          return "redraw";
+        }
+        if (!task) return false;
+        const result = deps.togglePaused(task.id);
+        log.debug("cron_overlay_pause_key", { id: task.id, paused: !!task.paused, ok: result.ok });
+        // A failed write must not show a green state: the row would claim a pause the store never
+        // accepted, and a follow-up `p` would then read the wrong starting state.
+        if (!result.ok) notify(`Could not save the pause state of #${task.taskId}.`, "warning");
+        // Stays open: the row must flip between `⏸ paused` and the active text in place.
+        return "redraw";
+      },
+      onX: (task, _notify, viewCtx) => {
+        if (!viewCtx) {
           deps.removeTask(task.id);
-        },
-        selectable: true,
-        onXSelected: (rows, notify) => {
+          return;
+        }
+        viewCtx.stack.push(
+          (childCtx) =>
+            new InOverlayConfirmView(childCtx.theme, {
+              title: `Delete cron #${task.taskId}`,
+              message: [
+                `Remove cron #${task.taskId} (${task.description})?`,
+                `Schedule: ${formatCronSchedule(task)}`,
+              ],
+              destructive: true,
+              confirmLabel: "Delete",
+              cancelLabel: "Cancel",
+              onConfirm: () => {
+                let removed = false;
+                let errorMsg: string | undefined;
+                try {
+                  removed = deps.removeTask(task.id);
+                } catch (err) {
+                  errorMsg = err instanceof Error ? err.message : String(err);
+                }
+                if (removed) {
+                  log.info("cron_overlay_removed", { id: task.id });
+                  childCtx.notify(`Removed cron #${task.taskId}.`, "info");
+                } else {
+                  log.warn("cron_overlay_remove_failed", { id: task.id, error: errorMsg });
+                  childCtx.notify(
+                    errorMsg
+                      ? `Could not remove cron #${task.taskId}: ${errorMsg}`
+                      : `Could not remove cron #${task.taskId}.`,
+                    "warning",
+                  );
+                }
+                childCtx.pop();
+              },
+              onCancel: () => {
+                log.debug("cron_overlay_remove_cancelled", { id: task.id });
+                childCtx.pop();
+              },
+            }),
+        );
+      },
+      selectable: true,
+      onXSelected: (rows, notify, viewCtx) => {
+        const runBulkRemove = (targetNotify: OverlayNotify): void => {
           // Each removal is persisted on its own: a rejected id must be named, never counted, and a
           // throw on one row (store lock timeout) must not leave the rest of the selection behind.
           const { failed, errors } = bulkRemove(rows, (row) => deps.removeTask(row.id));
           const names = failed.map((row) => `#${row.taskId}`);
           log.info("cron_overlay_bulk_remove", { selected: rows.length, failed: names.length, errors });
-          notify(
+          targetNotify(
             bulkResultMessage("removed", "cron", rows.length, names),
             names.length === 0 ? "info" : "warning",
           );
-        },
-      },
-      createDetail: (task, tui, theme, done) => {
-        const rowId = task.id;
-        return new OverlayScrollDetail(
-          tui,
-          theme,
-          {
-            footerHints: "↑↓/jk scroll · x remove · Esc back",
-            onX: () => deps.removeTask(rowId),
-            getHeader: (t) => {
-              const current = deps.listTasks().find((x) => x.id === rowId);
-              if (!current) return t.fg("error", "Task removed.");
-              const session = current.sessionLabel
-                ? t.fg("dim", ` · ${current.sessionLabel}`)
-                : "";
-              return (
-                `${t.fg("warning", "■")} ` +
-                t.fg(
-                  "accent",
-                  t.bold(`#${current.taskId} · ${current.description}`),
-                ) +
-                t.fg("muted", ` · ${formatCronSchedule(current)}`) +
-                session
-              );
-            },
-            getBodyLines: (t) => {
-              const current = deps.listTasks().find((x) => x.id === rowId);
-              if (!current) {
-                return [t.fg("error", "Task removed."), t.fg("dim", "Esc back")];
-              }
-              const lines = cronDetailRows(current).map(
-                ([label, value]) => `${t.fg("muted", label.padEnd(9))}  ${value}`,
-              );
-              lines.push("", t.fg("muted", "Task"), current.task);
-              return lines;
-            },
-          },
-          done,
+        };
+        if (!viewCtx) {
+          runBulkRemove(notify);
+          return;
+        }
+        const preview = rows.slice(0, 6).map((r) => `  • #${r.taskId} — ${r.description}`);
+        if (rows.length > 6) {
+          preview.push(`  … and ${rows.length - 6} more`);
+        }
+        const countLabel = `${rows.length} cron${rows.length === 1 ? "" : "s"}`;
+        viewCtx.stack.push(
+          (childCtx) =>
+            new InOverlayConfirmView(childCtx.theme, {
+              title: `Delete ${countLabel}`,
+              message: [`Remove ${countLabel}?`, "", ...preview],
+              destructive: true,
+              confirmLabel: "Delete",
+              cancelLabel: "Cancel",
+              onConfirm: () => {
+                runBulkRemove(childCtx.notify);
+                childCtx.clearSelection();
+                childCtx.pop();
+              },
+              onCancel: () => {
+                log.debug("cron_overlay_bulk_remove_cancelled", { selected: rows.length });
+                childCtx.pop();
+              },
+            }),
         );
       },
-    });
-
-    const req = queue.pop();
-    if (!req) return;
-    if (req.kind === "add") {
-      await runAddCronDialog(ctx, deps, scopeFilter);
-    } else {
-      await runEditCronDialog(ctx, deps, req.task);
-    }
-  }
+    },
+    createDetail: (task, tui, theme, done) => {
+      const rowId = task.id;
+      return new OverlayScrollDetail(
+        tui,
+        theme,
+        {
+          footerHints: "↑↓/jk scroll · x remove · Esc back",
+          onX: () => deps.removeTask(rowId),
+          getHeader: (t) => {
+            const current = deps.listTasks().find((x) => x.id === rowId);
+            if (!current) return t.fg("error", "Task removed.");
+            const session = current.sessionLabel
+              ? t.fg("dim", ` · ${current.sessionLabel}`)
+              : "";
+            return (
+              `${t.fg("warning", "■")} ` +
+              t.fg(
+                "accent",
+                t.bold(`#${current.taskId} · ${current.description}`),
+              ) +
+              t.fg("muted", ` · ${formatCronSchedule(current)}`) +
+              session
+            );
+          },
+          getBodyLines: (t) => {
+            const current = deps.listTasks().find((x) => x.id === rowId);
+            if (!current) {
+              return [t.fg("error", "Task removed."), t.fg("dim", "Esc back")];
+            }
+            const lines = cronDetailRows(current).map(
+              ([label, value]) => `${t.fg("muted", label.padEnd(9))}  ${value}`,
+            );
+            lines.push("", t.fg("muted", "Task"), current.task);
+            return lines;
+          },
+        },
+        done,
+      );
+    },
+  });
 }
