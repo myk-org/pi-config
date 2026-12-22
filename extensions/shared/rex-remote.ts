@@ -563,7 +563,7 @@ export function summarizeRexPeerError(error: string | null | undefined): string 
   if (/Missing on BOTH|Missing on LOCAL|Missing or unreachable on REMOTE/i.test(trimmed)) {
     return "Rex server missing or unreachable";
   }
-  if (/permission denied|publickey|authentication failed/i.test(trimmed)) {
+  if (/permission denied\s*\([^)]*(?:publickey|password|keyboard-interactive|gssapi)|ssh[^.\n]*permission denied|publickey|authentication failed/i.test(trimmed)) {
     return "SSH/Rex unreachable (authentication failed)";
   }
   if (/connection refused/i.test(trimmed)) {

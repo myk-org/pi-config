@@ -21,6 +21,7 @@ import {
 import { killRemoteSupervisedPeer, type KillPlanEntry } from "../../../extensions/coms/coms-peers.js";
 import {
   inspectRexPeersForMachine,
+  markSupervisionRecordStoppedInList,
   runRemotePeerKill,
   type InspectRexPeerSupervisionRecord,
 } from "../../../extensions/coms/coms-wrapper.js";
@@ -32,6 +33,7 @@ import {
   formatRexFailureMessage,
   summarizeRexPeerError,
 } from "../../../extensions/shared/rex-remote.js";
+import { createComsHandler } from "../../../scripts/ws-hub/coms-handler.js";
 import { fakeKeybindings, fakeTheme, fakeTui } from "../helpers/fake-tui.js";
 
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*m/g;
@@ -209,11 +211,10 @@ function collectRowLines(plainLines: readonly string[], labelPrefix: string): st
 }
 
 describe("runRemotePeerKill & killRemoteSupervisedPeer hub supervision stop cleanup (#2044)", () => {
-  it("invokes activeHub.rpc('coms', 'supervision.mark_stopped', ...) when connected and calls onSupervisionStopped", async () => {
+  it("invokes activeHub.rpc('coms', 'supervision.mark_stopped', ...) when hub is connected", async () => {
     const entry = makeKillEntry();
     const machineRec = makeTeardownTarget();
     const rpcCalls: Array<{ domain: string; action: string; params: Record<string, unknown> }> = [];
-    const stoppedCallbacks: Array<{ name: string; project: string; stoppedAt: string }> = [];
 
     await runRemotePeerKill({
       entry,
@@ -227,9 +228,6 @@ describe("runRemotePeerKill & killRemoteSupervisedPeer hub supervision stop clea
       },
       localHubHttpBaseUrl: "http://127.0.0.1:1",
       wsHubToken: "tok_should_not_need_http",
-      onSupervisionStopped: (params) => {
-        stoppedCallbacks.push(params);
-      },
       killRemote: async (calledEntry, _machine, opts) => {
         assert.equal(typeof opts?.markStoppedFn, "function");
         const ok = await opts!.markStoppedFn!({
@@ -248,12 +246,43 @@ describe("runRemotePeerKill & killRemoteSupervisedPeer hub supervision stop clea
     assert.equal(rpcCalls[0]!.params.project, entry.project);
     assert.equal(typeof rpcCalls[0]!.params.stoppedAt, "string");
     assert.equal(Number.isNaN(Date.parse(String(rpcCalls[0]!.params.stoppedAt))), false);
+  });
+
+  it("calls onSupervisionStopped with the hub stoppedAt timestamp after RPC succeeds", async () => {
+    const entry = makeKillEntry();
+    const stoppedCallbacks: Array<{ name: string; project: string; stoppedAt: string }> = [];
+    let rpcStoppedAt = "";
+
+    await runRemotePeerKill({
+      entry,
+      machineRec: makeTeardownTarget(),
+      activeHub: {
+        isConnected: () => true,
+        rpc: async (_domain, _action, params) => {
+          rpcStoppedAt = String(params.stoppedAt ?? "");
+          return { ok: true, updated: true };
+        },
+      },
+      localHubHttpBaseUrl: "http://127.0.0.1:1",
+      wsHubToken: "tok_should_not_need_http",
+      onSupervisionStopped: (params) => {
+        stoppedCallbacks.push(params);
+      },
+      killRemote: async (calledEntry, _machine, opts) => {
+        const ok = await opts!.markStoppedFn!({
+          name: calledEntry.name,
+          project: calledEntry.project,
+        });
+        assert.equal(ok, true);
+        return true;
+      },
+    });
 
     assert.deepEqual(stoppedCallbacks, [
       {
         name: entry.name,
         project: entry.project,
-        stoppedAt: String(rpcCalls[0]!.params.stoppedAt),
+        stoppedAt: rpcStoppedAt,
       },
     ]);
   });
@@ -434,8 +463,158 @@ describe("runRemotePeerKill & killRemoteSupervisedPeer hub supervision stop clea
   });
 });
 
+describe("markSupervisionRecordStoppedInList (#2044)", () => {
+  it("sets stoppedAt on the matching active (project, cname) record while normalizing missing project to 'default'", () => {
+    const cases: Array<{
+      label: string;
+      records: InspectRexPeerSupervisionRecord[];
+      params: { name: string; project: string; stoppedAt: string };
+      matchIndex: number;
+    }> = [
+      {
+        label: "explicit project",
+        records: [
+          { cname: "peer-a", project: "demo", rexBlockId: "block:01A" },
+          { cname: "peer-b", project: "demo", rexBlockId: "block:01B" },
+          { cname: "peer-a", project: "other", rexBlockId: "block:01C" },
+        ],
+        params: { name: "peer-a", project: "demo", stoppedAt: "2026-04-19T10:00:00.000Z" },
+        matchIndex: 0,
+      },
+      {
+        label: "missing project normalized to default",
+        records: [
+          { cname: "peer-default", rexBlockId: "block:01DEF" },
+          { cname: "peer-other", project: "demo", rexBlockId: "block:01OTH" },
+        ],
+        params: { name: "peer-default", project: "", stoppedAt: "2026-04-19T10:05:00.000Z" },
+        matchIndex: 0,
+      },
+    ];
+
+    for (const tc of cases) {
+      const updated = markSupervisionRecordStoppedInList(tc.records, tc.params);
+      assert.notStrictEqual(updated, tc.records, tc.label);
+      assert.equal(updated[tc.matchIndex]!.stoppedAt, tc.params.stoppedAt, tc.label);
+      for (let i = 0; i < tc.records.length; i++) {
+        if (i === tc.matchIndex) continue;
+        assert.strictEqual(updated[i], tc.records[i], `${tc.label}: untouched index ${i}`);
+      }
+    }
+  });
+
+  it("preserves an existing stoppedAt timestamp without overwriting it", () => {
+    const records: InspectRexPeerSupervisionRecord[] = [
+      {
+        cname: "peer-stopped",
+        project: "demo",
+        rexBlockId: "block:01STOP",
+        stoppedAt: "2026-04-18T09:00:00.000Z",
+      },
+    ];
+
+    const updated = markSupervisionRecordStoppedInList(records, {
+      name: "peer-stopped",
+      project: "demo",
+      stoppedAt: "2026-04-19T12:00:00.000Z",
+    });
+
+    assert.strictEqual(updated, records);
+    assert.equal(updated[0]!.stoppedAt, "2026-04-18T09:00:00.000Z");
+  });
+
+  it("updates the matching record when expectedRexBlockId matches rec.rexBlockId", () => {
+    const records: InspectRexPeerSupervisionRecord[] = [
+      { cname: "peer-a", project: "demo", rexBlockId: "block:01MATCH" },
+      { cname: "peer-b", project: "demo", rexBlockId: "block:01OTHER" },
+    ];
+
+    const updated = markSupervisionRecordStoppedInList(records, {
+      name: "peer-a",
+      project: "demo",
+      stoppedAt: "2026-04-19T11:00:00.000Z",
+      expectedRexBlockId: "block:01MATCH",
+    });
+
+    assert.notStrictEqual(updated, records);
+    assert.equal(updated[0]!.stoppedAt, "2026-04-19T11:00:00.000Z");
+    assert.strictEqual(updated[1], records[1]);
+  });
+
+  it("leaves a revived peer record untouched when expectedRexBlockId mismatches rec.rexBlockId", () => {
+    const records: InspectRexPeerSupervisionRecord[] = [
+      { cname: "peer-revived", project: "demo", rexBlockId: "block:01NEW" },
+    ];
+
+    const updated = markSupervisionRecordStoppedInList(records, {
+      name: "peer-revived",
+      project: "demo",
+      stoppedAt: "2026-04-19T11:30:00.000Z",
+      expectedRexBlockId: "block:01OLD",
+    });
+
+    assert.strictEqual(updated, records);
+    assert.equal(updated[0]!.stoppedAt, undefined);
+  });
+});
+
 describe("inspectRexPeersForMachine hub SoT, live priority, reconciliation & error summaries (#2044)", () => {
-  it("prefers authoritative fetchRecords over stale records, filters stopped/exited/failed, and prioritizes livePeerKeys", async () => {
+  function okPeerLogsRpc(inspectedBlocks?: string[]) {
+    return async <T>(_domain: "machines", action: string, params: Record<string, unknown>) => {
+      assert.equal(action, "peer_logs");
+      inspectedBlocks?.push(String(params.blockId));
+      return {
+        ok: true,
+        capture: { ok: true, text: `tail for ${String(params.blockId)}` },
+        process: { ok: true, running: true, lastExit: null },
+      } as T;
+    };
+  }
+
+  function makeGoneBlockInspection(opts: {
+    cname: string;
+    blockId: string;
+    livePeerKeys?: ReadonlySet<string>;
+  }) {
+    const rawNotFound = formatRexFailureMessage({
+      action: "capture",
+      target: "mediaserver",
+      command: `rex -S mediaserver capture ${opts.blockId} --tail 20`,
+      exitCode: 1,
+      stderr: `Error: block target "${opts.blockId}" not found`,
+    });
+    const markedCalls: Array<{ name: string; project: string; expectedRexBlockId: string }> = [];
+
+    const run = () =>
+      inspectRexPeersForMachine({
+        alias: "mediaserver",
+        fetchRecords: async () => [
+          {
+            cname: opts.cname,
+            project: "demo",
+            remote: true,
+            machine: "mediaserver",
+            rexBlockId: opts.blockId,
+          },
+        ],
+        ...(opts.livePeerKeys !== undefined ? { livePeerKeys: opts.livePeerKeys } : {}),
+        markStopped: async (params) => {
+          markedCalls.push(params);
+          return true;
+        },
+        findMachine: () => makeMachineRecord(),
+        hubRpc: async <T>() =>
+          ({
+            ok: true,
+            capture: { ok: false, error: rawNotFound },
+            process: { ok: false, error: rawNotFound },
+          }) as T,
+      });
+
+    return { markedCalls, run };
+  }
+
+  it("prefers authoritative fetchRecords over stale records", async () => {
     const staleRecords: InspectRexPeerSupervisionRecord[] = [
       {
         cname: "stale-cached-peer",
@@ -447,11 +626,38 @@ describe("inspectRexPeersForMachine hub SoT, live priority, reconciliation & err
     ];
     const authoritativeRecords: InspectRexPeerSupervisionRecord[] = [
       {
-        cname: "nonlive-active",
+        cname: "fresh-hub-peer",
         project: "demo",
         remote: true,
         machine: "mediaserver",
-        rexBlockId: "block:01NONLIVE",
+        rexBlockId: "block:01FRESH",
+      },
+    ];
+
+    const inspectedBlocks: string[] = [];
+    const results = await inspectRexPeersForMachine({
+      alias: "mediaserver",
+      records: staleRecords,
+      fetchRecords: async () => authoritativeRecords,
+      findMachine: () => makeMachineRecord(),
+      hubRpc: okPeerLogsRpc(inspectedBlocks),
+    });
+
+    assert.deepEqual(inspectedBlocks, ["block:01FRESH"]);
+    assert.deepEqual(
+      results.map((r) => ({ name: r.name, rexBlockId: r.rexBlockId, running: r.running })),
+      [{ name: "fresh-hub-peer", rexBlockId: "block:01FRESH", running: true }],
+    );
+  });
+
+  it("excludes retired supervision records (stopped, exited, failed) from inspection", async () => {
+    const records: InspectRexPeerSupervisionRecord[] = [
+      {
+        cname: "active-peer",
+        project: "demo",
+        remote: true,
+        machine: "mediaserver",
+        rexBlockId: "block:01ACTIVE",
       },
       {
         cname: "stopped-peer",
@@ -477,6 +683,32 @@ describe("inspectRexPeersForMachine hub SoT, live priority, reconciliation & err
         rexBlockId: "block:01FAILED",
         failedAt: "2026-04-18T10:02:00.000Z",
       },
+    ];
+
+    const inspectedBlocks: string[] = [];
+    const results = await inspectRexPeersForMachine({
+      alias: "mediaserver",
+      fetchRecords: async () => records,
+      findMachine: () => makeMachineRecord(),
+      hubRpc: okPeerLogsRpc(inspectedBlocks),
+    });
+
+    assert.deepEqual(inspectedBlocks, ["block:01ACTIVE"]);
+    assert.deepEqual(
+      results.map((r) => r.name),
+      ["active-peer"],
+    );
+  });
+
+  it("prioritizes livePeerKeys ahead of non-live active peers", async () => {
+    const records: InspectRexPeerSupervisionRecord[] = [
+      {
+        cname: "nonlive-active",
+        project: "demo",
+        remote: true,
+        machine: "mediaserver",
+        rexBlockId: "block:01NONLIVE",
+      },
       {
         cname: "live-connected",
         project: "demo",
@@ -489,19 +721,10 @@ describe("inspectRexPeersForMachine hub SoT, live priority, reconciliation & err
     const inspectedBlocks: string[] = [];
     const results = await inspectRexPeersForMachine({
       alias: "mediaserver",
-      records: staleRecords,
-      fetchRecords: async () => authoritativeRecords,
+      fetchRecords: async () => records,
       livePeerKeys: new Set(["demo::live-connected"]),
       findMachine: () => makeMachineRecord(),
-      hubRpc: async <T>(_domain: "machines", action: string, params: Record<string, unknown>) => {
-        assert.equal(action, "peer_logs");
-        inspectedBlocks.push(String(params.blockId));
-        return {
-          ok: true,
-          capture: { ok: true, text: `tail for ${String(params.blockId)}` },
-          process: { ok: true, running: true, lastExit: null },
-        } as T;
-      },
+      hubRpc: okPeerLogsRpc(inspectedBlocks),
     });
 
     assert.deepEqual(inspectedBlocks, ["block:01LIVE", "block:01NONLIVE"]);
@@ -514,88 +737,87 @@ describe("inspectRexPeersForMachine hub SoT, live priority, reconciliation & err
     );
   });
 
-  it("reconciles gone block for non-live peer via markStopped and omits it from results", async () => {
-    const rawNotFound = formatRexFailureMessage({
-      action: "capture",
-      target: "mediaserver",
-      command: "rex -S mediaserver capture block:01DEAD --tail 20",
-      exitCode: 1,
-      stderr: 'Error: block target "block:01DEAD" not found',
-    });
-    const markedCalls: Array<{ name: string; project: string }> = [];
-
-    const results = await inspectRexPeersForMachine({
-      alias: "mediaserver",
-      fetchRecords: async () => [
-        {
-          cname: "dead-peer",
-          project: "demo",
-          remote: true,
-          machine: "mediaserver",
-          rexBlockId: "block:01DEAD",
-        },
-      ],
+  it("reconciles gone block for non-live peer via markStopped with expectedRexBlockId", async () => {
+    const { markedCalls, run } = makeGoneBlockInspection({
+      cname: "dead-peer",
+      blockId: "block:01DEAD",
       livePeerKeys: new Set(),
-      markStopped: async (params) => {
-        markedCalls.push(params);
-        return true;
-      },
-      findMachine: () => makeMachineRecord(),
-      hubRpc: async <T>() =>
-        ({
-          ok: true,
-          capture: { ok: false, error: rawNotFound },
-          process: { ok: false, error: rawNotFound },
-        }) as T,
     });
 
-    assert.deepEqual(markedCalls, [{ name: "dead-peer", project: "demo" }]);
+    await run();
+
+    assert.deepEqual(markedCalls, [
+      { name: "dead-peer", project: "demo", expectedRexBlockId: "block:01DEAD" },
+    ]);
+  });
+
+  it("omits reconciled non-live gone-block peer from inspection results", async () => {
+    const { run } = makeGoneBlockInspection({
+      cname: "dead-peer",
+      blockId: "block:01DEAD",
+      livePeerKeys: new Set(),
+    });
+
+    const results = await run();
+
     assert.deepEqual(results, []);
   });
 
-  it("does NOT markStopped a live peer with gone block and returns concise 'Rex block exited or not found' error", async () => {
-    const rawNotFound = formatRexFailureMessage({
-      action: "capture",
-      target: "mediaserver",
-      command: "rex -S mediaserver capture block:01LIVE --tail 20",
-      exitCode: 1,
-      stderr: 'Error: block target "block:01LIVE" not found',
-    });
-    const markedCalls: Array<{ name: string; project: string }> = [];
-
-    const results = await inspectRexPeersForMachine({
-      alias: "mediaserver",
-      fetchRecords: async () => [
-        {
-          cname: "live-peer",
-          project: "demo",
-          remote: true,
-          machine: "mediaserver",
-          rexBlockId: "block:01LIVE",
-        },
-      ],
+  it("does not invoke markStopped when a live peer has a gone Rex block", async () => {
+    const { markedCalls, run } = makeGoneBlockInspection({
+      cname: "live-peer",
+      blockId: "block:01LIVE",
       livePeerKeys: new Set(["demo::live-peer"]),
-      markStopped: async (params) => {
-        markedCalls.push(params);
-        return true;
-      },
-      findMachine: () => makeMachineRecord(),
-      hubRpc: async <T>() =>
-        ({
-          ok: true,
-          capture: { ok: false, error: rawNotFound },
-          process: { ok: false, error: rawNotFound },
-        }) as T,
     });
+
+    await run();
 
     assert.deepEqual(markedCalls, []);
+  });
+
+  it("returns concise 'Rex block exited or not found' error for a live peer with a gone Rex block", async () => {
+    const { run } = makeGoneBlockInspection({
+      cname: "live-peer",
+      blockId: "block:01LIVE",
+      livePeerKeys: new Set(["demo::live-peer"]),
+    });
+
+    const results = await run();
+
     assert.equal(results.length, 1);
     assert.equal(results[0]!.error, "Rex block exited or not found");
     assert.equal(results[0]!.error!.includes("Command:"), false);
     assert.equal(results[0]!.error!.includes("Stderr:"), false);
   });
 
-  it("summarizes verbose formatRexFailureMessage errors cleanly via summarizeRexPeerError and inspectRexPeersForMachine", async () => {
+  it("skips markStopped for a gone Rex block when livePeerKeys is undefined", async () => {
+    const { markedCalls, run } = makeGoneBlockInspection({
+      cname: "unknown-liveness-peer",
+      blockId: "block:01UNK",
+      livePeerKeys: undefined,
+    });
+
+    await run();
+
+    assert.deepEqual(markedCalls, []);
+  });
+
+  it("returns concise 'Rex block exited or not found' error for a gone Rex block when livePeerKeys is undefined", async () => {
+    const { run } = makeGoneBlockInspection({
+      cname: "unknown-liveness-peer",
+      blockId: "block:01UNK",
+      livePeerKeys: undefined,
+    });
+
+    const results = await run();
+
+    assert.equal(results.length, 1);
+    assert.equal(results[0]!.error, "Rex block exited or not found");
+    assert.equal(results[0]!.error!.includes("Command:"), false);
+    assert.equal(results[0]!.error!.includes("Stderr:"), false);
+  });
+
+  it("summarizes verbose formatRexFailureMessage errors via summarizeRexPeerError", () => {
     const cases = [
       {
         label: "timeout",
@@ -628,6 +850,36 @@ describe("inspectRexPeersForMachine hub SoT, live priority, reconciliation & err
       assert.equal(directSummary.includes("Command:"), false, tc.label);
       assert.equal(directSummary.includes("Stderr:"), false, tc.label);
       assert.equal(directSummary.includes("https://"), false, tc.label);
+    }
+  });
+
+  it("surfaces summarized Rex errors from inspectRexPeersForMachine without verbose CLI framing", async () => {
+    const cases = [
+      {
+        label: "timeout",
+        stderr: "ETIMEDOUT waiting for remote rex server",
+        expected: "Rex inspection timed out",
+      },
+      {
+        label: "ssh connection refused",
+        stderr: "ssh: connect to host 10.0.0.5 port 22: Connection refused",
+        expected: "SSH/Rex unreachable (connection refused)",
+      },
+      {
+        label: "generic stderr",
+        stderr: "Error: podman socket temporarily busy on mediaserver",
+        expected: "podman socket temporarily busy on mediaserver",
+      },
+    ] as const;
+
+    for (const tc of cases) {
+      const verbose = formatRexFailureMessage({
+        action: "capture",
+        target: "mediaserver",
+        command: "rex -S mediaserver capture block:01ERR --tail 20",
+        exitCode: 1,
+        stderr: tc.stderr,
+      });
 
       const inspected = await inspectRexPeersForMachine({
         alias: "mediaserver",
@@ -653,6 +905,188 @@ describe("inspectRexPeersForMachine hub SoT, live priority, reconciliation & err
       assert.equal(inspected[0]!.error, tc.expected, `inspectRexPeersForMachine (${tc.label})`);
       assert.equal(inspected[0]!.error!.includes("Command:"), false, tc.label);
       assert.equal(inspected[0]!.error!.includes("https://"), false, tc.label);
+    }
+  });
+
+  it("surfaces filesystem permission denied stderr without misclassifying as SSH auth failure", () => {
+    const verbose = formatRexFailureMessage({
+      action: "capture",
+      target: "mediaserver",
+      command: "rex -S mediaserver capture block:01PERM --tail 20",
+      exitCode: 1,
+      stderr: "Error: open /var/lib/foo: permission denied",
+    });
+
+    const summary = summarizeRexPeerError(verbose);
+    assert.notEqual(summary, "SSH/Rex unreachable (authentication failed)");
+    assert.equal(summary, "open /var/lib/foo: permission denied");
+  });
+
+  it("maps genuine SSH authentication failure to 'SSH/Rex unreachable (authentication failed)'", () => {
+    const verbose = formatRexFailureMessage({
+      action: "capture",
+      target: "mediaserver",
+      command: "rex -S mediaserver capture block:01AUTH --tail 20",
+      exitCode: 255,
+      stderr: "Permission denied (publickey,password).",
+    });
+
+    assert.equal(summarizeRexPeerError(verbose), "SSH/Rex unreachable (authentication failed)");
+  });
+});
+
+describe("createComsHandler supervision.mark_stopped expectedRexBlockId guard (#2044)", () => {
+  async function seedActivePeerWithSlot() {
+    const fakeHub: any = {
+      getSessions: () => [],
+      isPeerConnected: () => false,
+      invokePeerRpc: async () => ({ ok: true }),
+      broadcastEvent() {},
+      broadcastEventToPeers() {},
+    };
+    const handler = createComsHandler({ hub: fakeHub, queueStorePath: null });
+    const hostCtx: any = {
+      callerRole: "client",
+      callerSessionId: "host-session",
+      isLoopback: true,
+      remoteCaller: false,
+      broadcastEvent() {},
+      callPeerRpc: async () => ({}),
+      forwardToPeer: async () => ({}),
+    };
+
+    await handler.onRpc!(hostCtx, {
+      type: "rpc.request",
+      msgId: "u1",
+      domain: "coms",
+      method: "supervision.upsert",
+      params: {
+        record: {
+          cname: "peer-revived",
+          project: "demo",
+          remote: true,
+          machine: "mediaserver",
+          rexBlockId: "block:01NEW",
+        },
+      },
+    });
+
+    const slotRes: any = await handler.onRpc!(hostCtx, {
+      type: "rpc.request",
+      msgId: "s1",
+      domain: "coms",
+      method: "slot.reserve",
+      params: {
+        name: "peer-revived",
+        project: "demo",
+        machine: "mediaserver",
+        maxConcurrentPeers: 4,
+      },
+    });
+    assert.equal(slotRes.allowed, true);
+    const slotToken = String(slotRes.slot.token);
+    return { handler, hostCtx, slotToken };
+  }
+
+  it("keeps revived supervision record active when supervision.mark_stopped has mismatched expectedRexBlockId", async () => {
+    const { handler, hostCtx } = await seedActivePeerWithSlot();
+    try {
+      const res: any = await handler.onRpc!(hostCtx, {
+        type: "rpc.request",
+        msgId: "m1",
+        domain: "coms",
+        method: "supervision.mark_stopped",
+        params: {
+          name: "peer-revived",
+          project: "demo",
+          expectedRexBlockId: "block:01OLD",
+        },
+      });
+
+      assert.deepEqual(res, { ok: true, updated: false });
+      const records = handler.getSupervisionRecords({ project: "demo" });
+      assert.equal(records.length, 1);
+      assert.equal(records[0]!.rexBlockId, "block:01NEW");
+      assert.equal(records[0]!.stoppedAt, undefined);
+    } finally {
+      handler.close?.();
+    }
+  });
+
+  it("preserves matching spawn slot when supervision.mark_stopped has mismatched expectedRexBlockId", async () => {
+    const { handler, hostCtx, slotToken } = await seedActivePeerWithSlot();
+    try {
+      await handler.onRpc!(hostCtx, {
+        type: "rpc.request",
+        msgId: "m2",
+        domain: "coms",
+        method: "supervision.mark_stopped",
+        params: {
+          name: "peer-revived",
+          project: "demo",
+          expectedRexBlockId: "block:01OLD",
+        },
+      });
+
+      const snapshot = handler.getCoordinationSnapshot({ project: "demo" });
+      assert.equal(
+        snapshot.spawnSlots.some((slot) => slot.token === slotToken),
+        true,
+      );
+    } finally {
+      handler.close?.();
+    }
+  });
+
+  it("sets stoppedAt on supervision.mark_stopped when expectedRexBlockId matches", async () => {
+    const { handler, hostCtx } = await seedActivePeerWithSlot();
+    try {
+      const stoppedAt = "2026-04-19T12:00:00.000Z";
+      const res: any = await handler.onRpc!(hostCtx, {
+        type: "rpc.request",
+        msgId: "m3",
+        domain: "coms",
+        method: "supervision.mark_stopped",
+        params: {
+          name: "peer-revived",
+          project: "demo",
+          expectedRexBlockId: "block:01NEW",
+          stoppedAt,
+        },
+      });
+
+      assert.deepEqual(res, { ok: true, updated: true });
+      const records = handler.getSupervisionRecords({ project: "demo" });
+      assert.equal(records.length, 1);
+      assert.equal(records[0]!.stoppedAt, stoppedAt);
+    } finally {
+      handler.close?.();
+    }
+  });
+
+  it("retains in-flight replacement spawn slot when supervision.mark_stopped matches expectedRexBlockId", async () => {
+    const { handler, hostCtx, slotToken } = await seedActivePeerWithSlot();
+    try {
+      await handler.onRpc!(hostCtx, {
+        type: "rpc.request",
+        msgId: "m4",
+        domain: "coms",
+        method: "supervision.mark_stopped",
+        params: {
+          name: "peer-revived",
+          project: "demo",
+          expectedRexBlockId: "block:01NEW",
+          stoppedAt: "2026-04-19T12:00:00.000Z",
+        },
+      });
+
+      const snapshot = handler.getCoordinationSnapshot({ project: "demo" });
+      assert.equal(
+        snapshot.spawnSlots.some((slot) => slot.token === slotToken),
+        true,
+      );
+    } finally {
+      handler.close?.();
     }
   });
 });
@@ -769,7 +1203,7 @@ describe("Machine detail rows formatting and OverlayScrollDetail wrapping (#2044
     }
   }
 
-  it("formatMachineDetailRows(buildMachineDetailRows(...)) wraps cleanly at 80 and 100 columns", () => {
+  it("wraps formatMachineDetailRows(buildMachineDetailRows(...)) cleanly at 80/100 columns", () => {
     const machine = makeMachineView();
     const rows = buildMachineDetailRows(
       machine,
@@ -790,7 +1224,7 @@ describe("Machine detail rows formatting and OverlayScrollDetail wrapping (#2044
     }
   });
 
-  it("createComsMachinesComponent detail view (Enter -> OverlayScrollDetail) wraps cleanly at 80 and 100 columns", async () => {
+  it("wraps createComsMachinesComponent detail view (Enter -> OverlayScrollDetail) cleanly at 80/100 columns", async () => {
     const machine = makeMachineView();
     const comp = createComsMachinesComponent(
       fakeTui({ rows: 80 }),

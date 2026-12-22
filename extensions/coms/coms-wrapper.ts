@@ -190,7 +190,7 @@ export interface InspectRexPeersForMachineDeps {
     /** Currently-connected live COMS peer keys (`${project}::${name}`) on this machine, prioritized first. */
     livePeerKeys?: ReadonlySet<string>;
     /** Best-effort hub reconciliation callback when a non-live peer's Rex block is gone (`block target ... not found`). */
-    markStopped?: (params: { name: string; project: string }) => Promise<boolean> | boolean;
+    markStopped?: (params: { name: string; project: string; expectedRexBlockId: string }) => Promise<boolean> | boolean;
     hubRpc?: <T>(
         domain: "machines",
         action: string,
@@ -308,12 +308,13 @@ export async function inspectRexPeersForMachine(
         const blockGone =
             running !== true &&
             (isRexBlockNotFoundError(captureError) || isRexBlockNotFoundError(processError));
-        const isLive = livePeerKeys?.has(`${project}::${name}`) === true;
+        const hasKnownLiveness = livePeerKeys !== undefined;
+        const isLive = hasKnownLiveness && livePeerKeys.has(`${project}::${name}`);
 
-        if (blockGone && !isLive) {
+        if (blockGone && hasKnownLiveness && !isLive) {
             if (deps.markStopped) {
                 try {
-                    const marked = await deps.markStopped({ name, project });
+                    const marked = await deps.markStopped({ name, project, expectedRexBlockId: blockId });
                     if (!marked) {
                         deps.logger?.warn?.("coms_rex_peer_gone_block_mark_stopped_failed", {
                             alias: deps.alias,
@@ -377,6 +378,38 @@ export interface RunRemotePeerKillDeps {
         debug?: (event: string, data?: Record<string, unknown>) => void;
         warn?: (event: string, data?: Record<string, unknown>) => void;
     };
+}
+
+/**
+ * Return an updated supervision-record list with `stoppedAt` set on the matching active
+ * `(project, cname)` entry (optionally guarded by `expectedRexBlockId` so a revived peer
+ * using a newer Rex block is never retired). Returns the original array reference when unchanged.
+ */
+export function markSupervisionRecordStoppedInList<
+    T extends {
+        cname?: string;
+        project?: string;
+        rexBlockId?: string | null;
+        stoppedAt?: string | null;
+    },
+>(
+    records: readonly T[],
+    params: { name: string; project: string; stoppedAt: string; expectedRexBlockId?: string },
+): T[] {
+    const targetProj = params.project || "default";
+    const expectedBlock = params.expectedRexBlockId?.trim() || undefined;
+    let changed = false;
+    const next = records.map((rec) => {
+        if (rec?.cname !== params.name || (rec.project ?? "default") !== targetProj || rec.stoppedAt) {
+            return rec;
+        }
+        if (expectedBlock && (typeof rec.rexBlockId !== "string" || rec.rexBlockId.trim() !== expectedBlock)) {
+            return rec;
+        }
+        changed = true;
+        return { ...rec, stoppedAt: params.stoppedAt };
+    });
+    return changed ? next : (records as T[]);
 }
 
 /**
@@ -3148,49 +3181,67 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                           wsHubUrl: options.wsHubUrl,
                           wsHubToken: options.wsHubToken,
                       });
-                const livePeerKeys = new Set<string>();
-                for (const row of snap?.rows ?? []) {
-                    if (row.remote === true && row.machine === alias) {
-                        livePeerKeys.add(`${row.project}::${row.name}`);
-                    }
-                }
-                const markStopped = async (params: { name: string; project: string }): Promise<boolean> => {
-                    const stoppedAt = new Date().toISOString();
-                    let ok = false;
-                    if (hub) {
-                        try {
-                            const res = await hub.rpc<{ ok?: boolean }>(
-                                "coms",
-                                "supervision.mark_stopped",
-                                { name: params.name, project: params.project, stoppedAt },
-                                { timeoutMs: 3_000 },
-                            );
-                            ok = res?.ok === true;
-                        } catch (err) {
-                            log.warn("coms_rex_peer_reconcile_mark_stopped_rpc_failed", {
-                                alias,
-                                name: params.name,
-                                project: params.project,
-                                error: err instanceof Error ? err.message : String(err),
-                            });
-                        }
-                    }
-                    if (!ok) {
-                        ok = await markWsHubSupervisionStopped(
-                            { name: params.name, project: params.project, stoppedAt },
-                            { wsHubUrl: options.wsHubUrl, wsHubToken: options.wsHubToken },
-                        );
-                    }
-                    if (ok) {
-                        markCachedSupervisionStopped(params.name, params.project, stoppedAt);
-                    }
-                    return ok;
-                };
+                const livePeerKeys = snap
+                    ? new Set<string>(
+                          snap.rows
+                              .filter((row) => row.remote === true && row.machine === alias)
+                              .map((row) => `${row.project}::${row.name}`),
+                      )
+                    : undefined;
+                const markStopped = snap
+                    ? async (params: { name: string; project: string; expectedRexBlockId: string }): Promise<boolean> => {
+                          const stoppedAt = new Date().toISOString();
+                          let ok = false;
+                          if (hub) {
+                              try {
+                                  const res = await hub.rpc<{ ok?: boolean }>(
+                                      "coms",
+                                      "supervision.mark_stopped",
+                                      {
+                                          name: params.name,
+                                          project: params.project,
+                                          stoppedAt,
+                                          expectedRexBlockId: params.expectedRexBlockId,
+                                      },
+                                      { timeoutMs: 3_000 },
+                                  );
+                                  ok = res?.ok === true;
+                              } catch (err) {
+                                  log.warn("coms_rex_peer_reconcile_mark_stopped_rpc_failed", {
+                                      alias,
+                                      name: params.name,
+                                      project: params.project,
+                                      error: err instanceof Error ? err.message : String(err),
+                                  });
+                              }
+                          }
+                          if (!ok) {
+                              ok = await markWsHubSupervisionStopped(
+                                  {
+                                      name: params.name,
+                                      project: params.project,
+                                      stoppedAt,
+                                      expectedRexBlockId: params.expectedRexBlockId,
+                                  },
+                                  { wsHubUrl: options.wsHubUrl, wsHubToken: options.wsHubToken },
+                              );
+                          }
+                          if (ok) {
+                              markCachedSupervisionStopped(
+                                  params.name,
+                                  params.project,
+                                  stoppedAt,
+                                  params.expectedRexBlockId,
+                              );
+                          }
+                          return ok;
+                      }
+                    : undefined;
                 return inspectRexPeersForMachine({
                     alias,
                     records: hubRecords ?? [],
-                    livePeerKeys,
-                    markStopped,
+                    ...(livePeerKeys !== undefined ? { livePeerKeys } : {}),
+                    ...(markStopped ? { markStopped } : {}),
                     ...(hub ? { hubRpc: hub.rpc.bind(hub) } : {}),
                     findMachine: (a) => readConfiguredRemoteMachines(cwd).find((m) => m.alias === a),
                     logger: log,
@@ -3998,17 +4049,18 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     // ── PC-wide peer inventory & coordination (100% via pi-ws-server) ───
     const readSupervisionRecords = (): SupervisionRecord[] => cachedSupervisionRecords;
 
-    const markCachedSupervisionStopped = (name: string, project: string, stoppedAt: string): void => {
-        const targetProj = project || "default";
-        let changed = false;
-        const next = cachedSupervisionRecords.map((rec) => {
-            if (rec?.cname === name && (rec.project ?? "default") === targetProj && !rec.stoppedAt) {
-                changed = true;
-                return { ...rec, stoppedAt };
-            }
-            return rec;
+    const markCachedSupervisionStopped = (
+        name: string,
+        project: string,
+        stoppedAt: string,
+        expectedRexBlockId?: string,
+    ): void => {
+        cachedSupervisionRecords = markSupervisionRecordStoppedInList(cachedSupervisionRecords, {
+            name,
+            project,
+            stoppedAt,
+            ...(expectedRexBlockId ? { expectedRexBlockId } : {}),
         });
-        if (changed) cachedSupervisionRecords = next;
     };
 
     const attachCreatedBy = (rows: RegistryRow[], records = readSupervisionRecords()): RegistryRow[] =>
