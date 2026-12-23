@@ -2628,6 +2628,37 @@ function isSkillContentAdopted(content: string): boolean {
   return match !== null && match[1].split(/\r?\n/).some((line) => SKILL_MAINTENANCE_MARKER_RE.test(line));
 }
 
+export function isSkillRequireBeforeWork(content: string): boolean {
+  const match = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content);
+  if (!match) return false;
+  let result = false;
+  for (const line of match[1].split(/\r?\n/)) {
+    const keyMatch = /^require-before-work[ \t]*:[ \t]*(.*)$/.exec(line);
+    if (!keyMatch) continue;
+    const raw = keyMatch[1].trim();
+    let val: string;
+    if (raw.startsWith('"') || raw.startsWith("'")) {
+      const quote = raw[0];
+      const closeIdx = raw.indexOf(quote, 1);
+      if (closeIdx === -1) {
+        result = false;
+        continue;
+      }
+      const trailing = raw.slice(closeIdx + 1).trim();
+      if (trailing !== "" && !trailing.startsWith("#")) {
+        result = false;
+        continue;
+      }
+      val = raw.slice(1, closeIdx);
+    } else {
+      const commentIdx = raw.search(/[ \t]+#/);
+      val = (commentIdx >= 0 ? raw.slice(0, commentIdx) : raw).trim();
+    }
+    result = val.toLowerCase() === "true";
+  }
+  return result;
+}
+
 function isPackageSkillRealPath(realFile: string, realPackageSkillsDir: string): boolean {
   const normalized = realFile.replace(/\\/g, "/");
   if (
@@ -2667,6 +2698,7 @@ export function collectSkills(deps: PidashApiDeps, cwd: string) {
       origin: "top-level" | "package";
       adoptable: boolean;
       adopted: boolean;
+      requireBeforeWork: boolean;
     }
   >();
 
@@ -2684,7 +2716,7 @@ export function collectSkills(deps: PidashApiDeps, cwd: string) {
       let content: string;
       try {
         if (!fs.statSync(skillFile).isFile()) continue;
-        content = fs.readFileSync(skillFile, "utf8");
+        content = readFrontmatterPrefix(skillFile);
       } catch {
         continue;
       }
@@ -2692,12 +2724,14 @@ export function collectSkills(deps: PidashApiDeps, cwd: string) {
       const isPkg = root.origin === "package" || isPackageSkillRealPath(realSkillFile, realPackageSkillsDir);
       const adoptable = !isPkg;
       const adopted = adoptable && isSkillContentAdopted(content);
+      const requireBeforeWork = isSkillRequireBeforeWork(content);
       byName.set(entry.name, {
         name: entry.name,
         scope: root.scope,
         origin: isPkg ? "package" : "top-level",
         adoptable,
         adopted,
+        requireBeforeWork,
       });
     }
   }
@@ -2705,15 +2739,18 @@ export function collectSkills(deps: PidashApiDeps, cwd: string) {
   const loaded = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
   const adopted = loaded.filter((s) => s.adopted).map((s) => s.name);
   const unmarkedAdoptable = loaded.filter((s) => s.adoptable && !s.adopted).map((s) => s.name);
+  const requireBeforeWorkNames = loaded.filter((s) => s.requireBeforeWork).map((s) => s.name);
 
   return {
     cwd,
     total: loaded.length,
     adoptedCount: adopted.length,
     unmarkedAdoptableCount: unmarkedAdoptable.length,
+    requireBeforeWorkCount: requireBeforeWorkNames.length,
     loaded,
     adopted,
     unmarkedAdoptable,
+    requireBeforeWork: requireBeforeWorkNames,
   };
 }
 

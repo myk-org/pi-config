@@ -27,6 +27,8 @@ let DiscordStatusSection: any;
 let formatDiscordStatusCopyText: any;
 let DecisionModelSection: any;
 let formatDecisionModelCopyText: any;
+let SkillsSection: any;
+let formatSkillsCopyText: any;
 
 before(async () => {
   vite = await createServer({
@@ -44,6 +46,7 @@ before(async () => {
   ({ SessionSidebar } = await vite.ssrLoadModule("/src/components/SessionSidebar.tsx"));
   ({ DiscordStatusSection, formatDiscordStatusCopyText } = await vite.ssrLoadModule("/src/components/DiscordStatusSection.tsx"));
   ({ DecisionModelSection, formatDecisionModelCopyText } = await vite.ssrLoadModule("/src/components/DecisionModelSection.tsx"));
+  ({ SkillsSection, formatSkillsCopyText } = await vite.ssrLoadModule("/src/components/SkillsSection.tsx"));
 });
 after(() => vite.close());
 
@@ -2088,6 +2091,226 @@ describe("DecisionModelSection (#1857, #1858)", () => {
       });
       assert.equal(callCount, 2);
       assert.match(container.textContent ?? "", /on \(2\)/);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
+describe("SkillsSection (#2058)", () => {
+  const sampleSkillsPayload = () => ({
+    cwd: "/repo/demo",
+    total: 3,
+    adoptedCount: 1,
+    unmarkedAdoptableCount: 1,
+    requireBeforeWorkCount: 1,
+    loaded: [
+      {
+        name: "team-workflow",
+        scope: "project",
+        origin: "top-level",
+        adoptable: true,
+        adopted: true,
+        requireBeforeWork: true,
+      },
+      {
+        name: "lint-guide",
+        scope: "user",
+        origin: "top-level",
+        adoptable: true,
+        adopted: false,
+        requireBeforeWork: false,
+      },
+      {
+        name: "release-checklist-with-a-very-long-untruncated-identifier",
+        scope: "package",
+        origin: "package",
+        adoptable: false,
+        adopted: false,
+        requireBeforeWork: false,
+      },
+    ],
+    adopted: ["team-workflow"],
+    unmarkedAdoptable: ["lint-guide"],
+    requireBeforeWork: ["team-workflow"],
+  });
+
+  it("formatSkillsCopyText returns fallback when skills data is null", () => {
+    assert.equal(formatSkillsCopyText(null), "Skills data unavailable");
+  });
+
+  it("formatSkillsCopyText serializes skills payload as pretty JSON", () => {
+    const sample = sampleSkillsPayload();
+    const formatted = formatSkillsCopyText(sample);
+    assert.deepEqual(JSON.parse(formatted), sample);
+    assert.ok(formatted.includes("\n"));
+  });
+
+  it("passes activeCwd query parameter to /api/skills", async () => {
+    const { container } = installReactDomShim();
+    const origFetch = globalThis.fetch;
+    const requestedUrls: string[] = [];
+
+    globalThis.fetch = (async (url: string | URL) => {
+      requestedUrls.push(String(url));
+      return { ok: true, json: async () => sampleSkillsPayload() };
+    }) as any;
+
+    try {
+      const root = createRoot(container);
+      mounted.push(root);
+      await act(async () => {
+        root.render(createElement(SkillsSection, { activeCwd: "/repo/demo" }));
+      });
+      assert.equal(requestedUrls[0], "/api/skills?cwd=%2Frepo%2Fdemo");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("renders collapsed by default with visible Copy button", async () => {
+    const { container } = installReactDomShim();
+    const copied = installClipboardSpy();
+    const origFetch = globalThis.fetch;
+    const payload = sampleSkillsPayload();
+
+    globalThis.fetch = (async () => ({ ok: true, json: async () => payload })) as any;
+
+    try {
+      const root = createRoot(container);
+      mounted.push(root);
+      await act(async () => {
+        root.render(createElement(SkillsSection, { activeCwd: "/repo/demo" }));
+      });
+
+      const section = elements(container, "div").find((d) => d.getAttribute("data-section") === "skills-status");
+      assert.ok(section, "expected data-section='skills-status' root");
+
+      const toggle = elements(container, "button").find((b) => b.getAttribute("aria-expanded") !== null);
+      assert.equal(toggle?.getAttribute("aria-expanded"), "false");
+      assert.ok(toggle?.textContent.includes("Skills"));
+      assert.ok(toggle?.textContent.includes("3 · 1 req"));
+
+      assert.equal(
+        elements(container, "div").find((d) => d.getAttribute("data-skills-details") === "true"),
+        undefined,
+      );
+
+      const copyBtn = elements(container, "button").find((b) => b.getAttribute("title") === "Copy skills JSON");
+      assert.ok(copyBtn, "expected visible Copy button on SkillsSection");
+      await clickEl(copyBtn);
+      assert.equal(copied.length, 1);
+      assert.deepEqual(JSON.parse(copied[0]), payload);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("expands to render full untruncated skills list with require-before-work badges", async () => {
+    const { container } = installReactDomShim();
+    const origFetch = globalThis.fetch;
+    const payload = sampleSkillsPayload();
+
+    globalThis.fetch = (async () => ({ ok: true, json: async () => payload })) as any;
+
+    try {
+      const root = createRoot(container);
+      mounted.push(root);
+      await act(async () => {
+        root.render(createElement(SkillsSection, { activeCwd: "/repo/demo" }));
+      });
+
+      const toggle = elements(container, "button").find((b) => b.getAttribute("aria-expanded") !== null);
+      await clickEl(toggle);
+
+      const details = elements(container, "div").find((d) => d.getAttribute("data-skills-details") === "true");
+      assert.ok(details, "expected expanded skills details");
+      const text = details.textContent ?? "";
+      assert.match(text, /Total:\s*3/);
+      assert.match(text, /Adopted:\s*1/);
+      assert.match(text, /Require before work:\s*1/);
+      assert.ok(text.includes("team-workflow"));
+      assert.ok(text.includes("lint-guide"));
+      assert.ok(text.includes("release-checklist-with-a-very-long-untruncated-identifier"));
+
+      const rbwBadges = elements(details, "span").filter((s) => s.getAttribute("data-badge") === "require-before-work");
+      assert.equal(rbwBadges.length, 1);
+      assert.equal(rbwBadges[0].textContent.trim(), "require-before-work");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("ignores stale out-of-order /api/skills responses after activeCwd changes", async () => {
+    const { container } = installReactDomShim();
+    const origFetch = globalThis.fetch;
+    let resolveFirst!: (val: any) => void;
+    let call = 0;
+
+    globalThis.fetch = (async () => {
+      call += 1;
+      if (call === 1) {
+        return await new Promise((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          cwd: "/repo/new",
+          total: 0,
+          adoptedCount: 0,
+          unmarkedAdoptableCount: 0,
+          requireBeforeWorkCount: 0,
+          loaded: [],
+          adopted: [],
+          unmarkedAdoptable: [],
+          requireBeforeWork: [],
+        }),
+      };
+    }) as any;
+
+    try {
+      const root = createRoot(container);
+      mounted.push(root);
+      await act(async () => {
+        root.render(createElement(SkillsSection, { activeCwd: "/repo/old" }));
+      });
+      await act(async () => {
+        root.render(createElement(SkillsSection, { activeCwd: "/repo/new" }));
+      });
+      await act(async () => {
+        resolveFirst({
+          ok: true,
+          json: async () => ({
+            cwd: "/repo/old",
+            total: 9,
+            adoptedCount: 0,
+            unmarkedAdoptableCount: 9,
+            requireBeforeWorkCount: 4,
+            loaded: [
+              {
+                name: "stale-workflow",
+                scope: "project",
+                origin: "top-level",
+                adoptable: true,
+                adopted: false,
+                requireBeforeWork: true,
+              },
+            ],
+            adopted: [],
+            unmarkedAdoptable: ["stale-workflow"],
+            requireBeforeWork: ["stale-workflow"],
+          }),
+        });
+      });
+
+      const toggle = elements(container, "button").find((b) => b.getAttribute("aria-expanded") !== null);
+      assert.ok(toggle);
+      assert.ok(!toggle.textContent.includes("req"), "stale response must not overwrite badge");
+      await clickEl(toggle);
+      assert.ok(container.textContent.includes("No skills loaded"));
+      assert.ok(!container.textContent.includes("stale-workflow"));
     } finally {
       globalThis.fetch = origFetch;
     }
