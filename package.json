@@ -16,6 +16,7 @@
   ],
   "files": [
     "CHANGELOG.md",
+    "extensions-dist/",
     "extensions/providers/",
     "extensions/openai-compatible-discovery/",
     "extensions/shared/",
@@ -92,23 +93,25 @@
     "ws": "^8.0.0"
   },
   "devDependencies": {
-    "@earendil-works/pi-agent-core": "^1.8.0",
-    "@earendil-works/pi-ai": "^1.8.0",
-    "@earendil-works/pi-coding-agent": "^1.8.0",
-    "@earendil-works/pi-tui": "^1.8.0",
+    "@earendil-works/pi-agent-core": "^1.11.0",
+    "@earendil-works/pi-ai": "^1.11.0",
+    "@earendil-works/pi-coding-agent": "^1.11.0",
+    "@earendil-works/pi-tui": "^1.11.0",
     "@types/node": "^22.20.1",
+    "esbuild": "^0.28.2",
     "jsdom": "^30.1.1",
     "tsx": "^4.0.0",
     "typescript": "^6.0.3"
   },
   "scripts": {
+    "build:extensions": "node scripts/build-extensions.mjs",
     "build:extension-uis": "bash scripts/build-extension-uis.sh",
     "check:arch": "node scripts/check-architecture.mjs",
     "check:test-isolation": "node scripts/check-test-isolation.mjs",
     "typecheck": "tsc -p tsconfig.typecheck.json && tsc -p tsconfig.tests.json && tsc -p packages/pi-vertex-claude/tsconfig.json && tsc -p packages/pi-sidecar/tsconfig.json && tsc -p extensions/shared/ui/tsconfig.json && tsc -p extensions/pidiff/pidiff-ui/tsconfig.json && tsc -p extensions/pidash/pidash-ui/tsconfig.json",
     "typecheck:tests": "tsc -p tsconfig.tests.json",
     "test:podman-e2e": "PI_PODMAN_E2E=1 npx tsx --test tests/node/coms/podman-sandbox-e2e.test.ts",
-    "prepack": "npm run build:extension-uis"
+    "prepack": "npm run build:extensions -- --prune-all && npm run build:extension-uis"
   },
   "allowScripts": {
     "onnxruntime-node": true,
@@ -123,7 +126,7 @@
   "pi": {
     "changelogPath": "./CHANGELOG.md",
     "extensions": [
-      "./extensions"
+      "./extensions-dist/index.mjs"
     ],
     "prompts": [
       "./prompts"

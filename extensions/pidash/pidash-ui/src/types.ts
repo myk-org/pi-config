@@ -298,6 +298,7 @@ export interface RemoteMachineSummary {
   rexCommand?: string;
   rexStatus?: RemoteMachineRexStatusSummary | null;
   rexImported?: boolean;
+  maxPeersConfirmed?: boolean;
   versionMismatch?: boolean;
   channel?: RexReleaseChannel;
   userAction?: RexUserAction | null;

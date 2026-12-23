@@ -9,15 +9,14 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import { getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "../shared/logger.js";
+import { resolvePackageRoot } from "../shared/package-root.js";
 import { isThinkingLevel, type ThinkingLevel } from "../shared/thinking-levels.js";
 
 const log = createLogger("agents");
 
-const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
-const PACKAGE_AGENTS_DIR = path.resolve(MODULE_DIR, "..", "..", "agents");
+const PACKAGE_AGENTS_DIR = path.resolve(resolvePackageRoot(import.meta.url), "agents");
 
 export type AgentScope = "user" | "project" | "both";
 

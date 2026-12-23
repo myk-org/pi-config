@@ -177,7 +177,7 @@ describe("Peer image validation & content-hash tags", () => {
   });
 
   it("enforces MIN_PI_VERSION and reports actionable pi update guidance", () => {
-    assert.equal(detectHostPiVersion({ execFileSync: () => "1.8.2\n" }), "1.8.2");
+    assert.equal(detectHostPiVersion({ execFileSync: () => "1.11.2\n" }), "1.11.2");
     assert.throws(
       () => detectHostPiVersion({ execFileSync: () => "1.6.1\n", minVersion: MIN_PI_VERSION }),
       /below required minimum.*pi update/,
@@ -739,7 +739,7 @@ describe("File-locked background pre-warm & image resolution", () => {
     const logPath = path.join(dir, "podman-build.log");
 
     startBackgroundPeerImageBuild({
-      homeDir: dir, lockPath, statusPath, logPath, packageRoot: REPO_ROOT, piVersion: "1.8.0",
+      homeDir: dir, lockPath, statusPath, logPath, packageRoot: REPO_ROOT, piVersion: MIN_PI_VERSION,
       execFileSync: (_cmd: string, args: string[]) => {
         if (args[0] === "--version") return "podman version 6.2.0";
         if (args[0] === "image") throw new Error("not found");
@@ -754,7 +754,7 @@ describe("File-locked background pre-warm & image resolution", () => {
 
     let spawned = 0;
     const fallback = resolveImageForSpawn({
-      homeDir: makeTempDir("pi-fb-"), packageRoot: REPO_ROOT, piVersion: "1.8.0",
+      homeDir: makeTempDir("pi-fb-"), packageRoot: REPO_ROOT, piVersion: MIN_PI_VERSION,
       execFileSync: (_cmd: string, args: string[]) => {
         if (args[0] === "--version") return "podman version 6.2.0";
         if (args[0] === "image") throw new Error("not found");
@@ -768,7 +768,7 @@ describe("File-locked background pre-warm & image resolution", () => {
     assert.equal(spawned, 1);
 
     const cold = resolveImageForSpawn({
-      homeDir: makeTempDir("pi-cold-"), packageRoot: REPO_ROOT, piVersion: "1.8.0",
+      homeDir: makeTempDir("pi-cold-"), packageRoot: REPO_ROOT, piVersion: MIN_PI_VERSION,
       execFileSync: (_cmd: string, args: string[]) => {
         if (args[0] === "--version") return "podman version 6.2.0";
         if (args[0] === "image") throw new Error("not found");
@@ -780,7 +780,7 @@ describe("File-locked background pre-warm & image resolution", () => {
     assert.equal(cold.imageTag, null);
 
     const asyncRes = await resolveImageForSpawnAsync({
-      homeDir: makeTempDir("pi-async-"), packageRoot: REPO_ROOT, piVersion: "1.8.0",
+      homeDir: makeTempDir("pi-async-"), packageRoot: REPO_ROOT, piVersion: MIN_PI_VERSION,
       execFile: async (_cmd: string, args: string[]) => ({ stdout: args[0] === "--version" ? "podman version 6.2.0" : "" }),
     });
     assert.equal(asyncRes.action, "run");
@@ -995,7 +995,7 @@ describe("Podman supervisor container ID lifecycle & CLI symlink entrypoint", ()
       execFileSync(
         process.execPath,
         [path.join(linkedRepo, "scripts", "podman-peer-image.mjs"), "build", "--base-image", "registry.fedoraproject.org/fedora:latest",
-         "--pi-version", "1.8.0", "--lock-path", path.join(tmpDir, "b.lock"), "--status-path", path.join(tmpDir, "s.json"), "--log-path", path.join(tmpDir, "b.log")],
+         "--pi-version", MIN_PI_VERSION, "--lock-path", path.join(tmpDir, "b.lock"), "--status-path", path.join(tmpDir, "s.json"), "--log-path", path.join(tmpDir, "b.log")],
         { stdio: "ignore", timeout: 10_000 },
       );
     } catch (err: any) { exitCode = err?.status ?? 1; }

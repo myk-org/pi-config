@@ -538,6 +538,49 @@ export function formatRexFailureMessage(opts: {
   return lines.join("\n");
 }
 
+const REX_BLOCK_NOT_FOUND_RE = /block\s+target\s+["']?[^"'\s]+["']?\s+not\s+found|block\s+not\s+found/i;
+
+/** Return true when a Rex error string indicates the target block no longer exists. */
+export function isRexBlockNotFoundError(error: string | null | undefined): boolean {
+  if (typeof error !== "string" || !error.trim()) return false;
+  return REX_BLOCK_NOT_FOUND_RE.test(error);
+}
+
+/**
+ * Condense a verbose Rex CLI error (e.g. `formatRexFailureMessage` output with `Command:` / `Stderr:`
+ * and install instructions) into a single human-readable summary suitable for TUI detail rows.
+ */
+export function summarizeRexPeerError(error: string | null | undefined): string {
+  if (typeof error !== "string") return "";
+  const trimmed = error.trim();
+  if (!trimmed) return "";
+  if (isRexBlockNotFoundError(trimmed)) {
+    return "Rex block exited or not found";
+  }
+  if (/timed?\s*out|ETIMEDOUT/i.test(trimmed)) {
+    return "Rex inspection timed out";
+  }
+  if (/Missing on BOTH|Missing on LOCAL|Missing or unreachable on REMOTE/i.test(trimmed)) {
+    return "Rex server missing or unreachable";
+  }
+  if (/permission denied\s*\([^)]*(?:publickey|password|keyboard-interactive|gssapi)|ssh[^.\n]*permission denied|publickey|authentication failed/i.test(trimmed)) {
+    return "SSH/Rex unreachable (authentication failed)";
+  }
+  if (/connection refused/i.test(trimmed)) {
+    return "SSH/Rex unreachable (connection refused)";
+  }
+  if (/no route to host|could not resolve hostname|host is down|network is unreachable|connection closed|broken pipe/i.test(trimmed)) {
+    return "SSH/Rex unreachable (host not reachable)";
+  }
+  const stderrMatch = trimmed.match(/Stderr:\s*([^\n]+)/i);
+  if (stderrMatch?.[1]) {
+    const cleaned = stderrMatch[1].replace(/^Error:\s*/i, "").replace(/\s+/g, " ").trim();
+    if (cleaned) return cleaned.slice(0, 140);
+  }
+  const firstLine = (trimmed.split(/\r?\n/, 1)[0] ?? trimmed).replace(/\s+/g, " ").trim();
+  return firstLine.slice(0, 140);
+}
+
 // ── Security Guard: Zero Secrets in `rex --env` ─────────────────────
 
 /**
@@ -4224,6 +4267,7 @@ export async function provisionRemoteHubConfigViaRex(
 export const PI_CONFIG_RUNTIME_FILES = ["package.json", "settings-keys.json", "CHANGELOG.md"] as const;
 export const PI_CONFIG_RUNTIME_DIRS = [
   "extensions",
+  "extensions-dist",
   "scripts",
   "rules",
   "agents",

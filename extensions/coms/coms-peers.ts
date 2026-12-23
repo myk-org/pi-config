@@ -3589,6 +3589,7 @@ export async function killRemoteSupervisedPeer(
   machine: RemoteMachineTeardownTarget | undefined,
   opts: {
     localHubHttpBaseUrl?: string | null;
+    wsHubToken?: string | null;
     rexDeps?: RexDeps;
     revokeTokenFn?: typeof revokeHubRemotePeerToken;
     markStoppedFn?: (params: { name: string; project: string; stoppedAt?: string }) => Promise<boolean> | boolean;
@@ -3662,17 +3663,33 @@ export async function killRemoteSupervisedPeer(
     }
   }
 
+  let markedStopped = true;
   try {
     if (opts.markStoppedFn) {
-      await opts.markStoppedFn({ name: entry.name, project: entry.project });
+      markedStopped = Boolean(await opts.markStoppedFn({ name: entry.name, project: entry.project }));
     } else if (opts.localHubHttpBaseUrl) {
-      await markWsHubSupervisionStopped(
+      markedStopped = await markWsHubSupervisionStopped(
         { name: entry.name, project: entry.project },
-        { wsHubUrl: opts.localHubHttpBaseUrl },
+        {
+          wsHubUrl: opts.localHubHttpBaseUrl,
+          ...(opts.wsHubToken ? { wsHubToken: opts.wsHubToken } : {}),
+        },
       );
     }
-  } catch {
-    /* best-effort */
+  } catch (err) {
+    remotePeerLog.warn("remote_peer_supervision_mark_stopped_error", {
+      name: entry.name,
+      project: entry.project,
+      machine: machine?.alias ?? entry.machine ?? null,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+  if (!markedStopped) {
+    remotePeerLog.warn("remote_peer_supervision_mark_stopped_failed", {
+      name: entry.name,
+      project: entry.project,
+      machine: machine?.alias ?? entry.machine ?? null,
+    });
   }
 
   return stopped;

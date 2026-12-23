@@ -650,6 +650,12 @@ sys.exit(1)
 PYEOF
 }
 
+# Build pre-compiled extensions-dist/ when invoked standalone (deploy-all.sh
+# builds once up front and exports EXTENSIONS_DIST_BUILT=1).
+if [ -f "$REPO_DIR/scripts/build-extensions.mjs" ] && [ -z "${EXTENSIONS_DIST_BUILT:-}" ]; then
+  npm --prefix "$REPO_DIR" run build:extensions
+fi
+
 # Settings key definitions & Containerfile.peer (repo root)
 cp -- "$REPO_DIR/settings-keys.json" "$PI_PKG_DIR/settings-keys.json"
 if [ -f "$REPO_DIR/Containerfile.peer" ]; then
@@ -736,6 +742,269 @@ for dir in orchestrator coms acpx-provider cli-provider providers \
 done
 rm -rf -- "$PI_PKG_DIR/extensions/litellm-discovery"
 prune_ts "$PI_PKG_DIR/scripts/ws-hub" "$REPO_DIR/scripts/ws-hub"
+
+# Deploy pre-compiled extensions-dist/ in place with zero missing-entrypoint
+# window: atomically replace every module/helper/package.json first, then
+# index.mjs, then build-id.json last (commit point), and prune stale entries.
+if [ -d "$REPO_DIR/extensions-dist" ]; then
+  node - "$REPO_DIR/extensions-dist" "$PI_PKG_DIR/extensions-dist" <<'NODEEOF'
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const [srcRoot, dstRoot] = process.argv.slice(2);
+const BUILD_ID_DIR_RE = /^[0-9a-f]{12}$/;
+const KEEP_PREVIOUS_BUILDS = 2;
+
+const readBuildId = (dir) => {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(dir, "build-id.json"), "utf8"));
+    return typeof parsed?.buildId === "string" && BUILD_ID_DIR_RE.test(parsed.buildId)
+      ? parsed.buildId
+      : "";
+  } catch {
+    return "";
+  }
+};
+
+try {
+  if (!fs.lstatSync(dstRoot).isDirectory()) {
+    fs.unlinkSync(dstRoot);
+  }
+} catch (err) {
+  if (!err || err.code !== "ENOENT") throw err;
+}
+fs.mkdirSync(dstRoot, { recursive: true });
+
+const srcActiveBuildId = readBuildId(srcRoot);
+let hasSrcActiveBuildDir = false;
+if (srcActiveBuildId) {
+  try {
+    hasSrcActiveBuildDir = fs.statSync(path.join(srcRoot, srcActiveBuildId)).isDirectory();
+  } catch {
+    hasSrcActiveBuildDir = false;
+  }
+}
+
+const srcFiles = new Set();
+const srcDirs = new Set([""]);
+const collect = (relDir, activeRealDirs) => {
+  const absDir = relDir ? path.join(srcRoot, ...relDir.split("/")) : srcRoot;
+  for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+    if (entry.name.startsWith(".")) continue;
+    const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
+    const abs = path.join(absDir, entry.name);
+    const st = fs.statSync(abs);
+    if (st.isDirectory()) {
+      // Only deploy the active <buildId>/ from srcRoot; retain previous builds from dstRoot history.
+      if (
+        relDir === "" &&
+        hasSrcActiveBuildDir &&
+        BUILD_ID_DIR_RE.test(entry.name) &&
+        entry.name !== srcActiveBuildId
+      ) {
+        continue;
+      }
+      const real = fs.realpathSync(abs);
+      if (activeRealDirs.has(real)) {
+        throw new Error(`Symlink cycle detected in extensions-dist: ${rel}`);
+      }
+      srcDirs.add(rel);
+      activeRealDirs.add(real);
+      collect(rel, activeRealDirs);
+      activeRealDirs.delete(real);
+    } else if (st.isFile()) {
+      srcFiles.add(rel);
+    }
+  }
+};
+collect("", new Set([fs.realpathSync(srcRoot)]));
+
+const ordered = [];
+for (const rel of [...srcFiles].sort()) {
+  if (rel !== "index.mjs" && rel !== "build-id.json") ordered.push(rel);
+}
+if (srcFiles.has("index.mjs")) ordered.push("index.mjs");
+if (srcFiles.has("build-id.json")) ordered.push("build-id.json");
+
+const ensureDir = (absDir) => {
+  const rel = path.relative(dstRoot, absDir);
+  if (rel && rel !== ".") {
+    let cur = dstRoot;
+    for (const part of rel.split(path.sep)) {
+      cur = path.join(cur, part);
+      try {
+        if (!fs.lstatSync(cur).isDirectory()) fs.unlinkSync(cur);
+      } catch (err) {
+        if (!err || err.code !== "ENOENT") throw err;
+      }
+    }
+  }
+  fs.mkdirSync(absDir, { recursive: true });
+};
+
+const prevActiveBuildId = readBuildId(dstRoot);
+
+let tmpSeq = 0;
+for (const rel of ordered) {
+  const src = path.join(srcRoot, ...rel.split("/"));
+  const dest = path.join(dstRoot, ...rel.split("/"));
+  const destDir = path.dirname(dest);
+  ensureDir(destDir);
+  try {
+    if (fs.lstatSync(dest).isDirectory()) {
+      fs.rmSync(dest, { recursive: true, force: true });
+    }
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") throw err;
+  }
+  const tmp = path.join(
+    destDir,
+    `.${path.basename(dest)}.tmp.${process.pid}.${tmpSeq++}.${crypto.randomBytes(4).toString("hex")}`,
+  );
+  try {
+    fs.copyFileSync(src, tmp);
+    fs.renameSync(tmp, dest);
+  } catch (err) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+if (hasSrcActiveBuildDir) {
+  try {
+    const now = new Date();
+    fs.utimesSync(path.join(dstRoot, srcActiveBuildId), now, now);
+  } catch {
+    // Best-effort mtime refresh.
+  }
+}
+
+// Re-read build-id.json before pruning so the active build on disk is never deleted,
+// and retain up to KEEP_PREVIOUS_BUILDS recent previous <buildId>/ dirs for running sessions.
+const activeBuildId = readBuildId(dstRoot);
+const retainedBuildDirs = new Set();
+if (activeBuildId) retainedBuildDirs.add(activeBuildId);
+if (hasSrcActiveBuildDir) retainedBuildDirs.add(srcActiveBuildId);
+
+const previousBuildCandidates = [];
+for (const entry of fs.readdirSync(dstRoot, { withFileTypes: true })) {
+  if (!entry.isDirectory() || !BUILD_ID_DIR_RE.test(entry.name) || retainedBuildDirs.has(entry.name)) {
+    continue;
+  }
+  try {
+    const st = fs.statSync(path.join(dstRoot, entry.name));
+    previousBuildCandidates.push({
+      name: entry.name,
+      mtimeMs: st.mtimeMs,
+      isPrevActive: entry.name === prevActiveBuildId,
+    });
+  } catch {
+    // Directory vanished concurrently.
+  }
+}
+previousBuildCandidates.sort((a, b) => {
+  if (a.isPrevActive !== b.isPrevActive) return a.isPrevActive ? -1 : 1;
+  if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
+  return a.name < b.name ? 1 : a.name > b.name ? -1 : 0;
+});
+for (const candidate of previousBuildCandidates.slice(0, KEEP_PREVIOUS_BUILDS)) {
+  retainedBuildDirs.add(candidate.name);
+}
+
+const prune = (relDir) => {
+  const absDir = relDir ? path.join(dstRoot, ...relDir.split("/")) : dstRoot;
+  for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+    if (entry.name.startsWith(".")) continue;
+    const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
+    const abs = path.join(absDir, entry.name);
+    if (entry.isDirectory()) {
+      if (relDir === "" && retainedBuildDirs.has(entry.name) && !srcDirs.has(entry.name)) {
+        continue;
+      }
+      prune(rel);
+      if (!srcDirs.has(rel) && fs.readdirSync(abs).length === 0) {
+        fs.rmdirSync(abs);
+      }
+    } else if (!srcFiles.has(rel)) {
+      fs.rmSync(abs, { force: true });
+    }
+  }
+};
+prune("");
+NODEEOF
+fi
+
+# Sync the "pi" manifest field into the installed package.json atomically so
+# existing npm installs switch over to ./extensions-dist/index.mjs immediately
+# while preserving installed version/dependencies. When deploying a repo/branch
+# without scripts/build-extensions.mjs, revert any extensions-dist manifest
+# entry back to ./extensions and clean up stale extensions-dist/.
+if [ -f "$REPO_DIR/scripts/build-extensions.mjs" ]; then
+  if [ -f "$REPO_DIR/package.json" ] && [ -f "$PI_PKG_DIR/package.json" ]; then
+    (
+      pkg_tmp="$(mktemp "$PI_PKG_DIR/.package.json.XXXXXXXXXX")"
+      trap 'rm -f -- "$pkg_tmp"' EXIT
+      trap 'exit 129' HUP
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
+      node -e '
+        const fs = require("node:fs");
+        const [srcPath, dstPath, tmpPath] = process.argv.slice(1);
+        const src = JSON.parse(fs.readFileSync(srcPath, "utf8"));
+        const dst = JSON.parse(fs.readFileSync(dstPath, "utf8"));
+        if (src && typeof src === "object" && Object.prototype.hasOwnProperty.call(src, "pi")) {
+          dst.pi = src.pi;
+        }
+        fs.writeFileSync(tmpPath, JSON.stringify(dst, null, 2) + "\n", "utf8");
+        fs.chmodSync(tmpPath, fs.statSync(dstPath).mode & 0o777);
+      ' "$REPO_DIR/package.json" "$PI_PKG_DIR/package.json" "$pkg_tmp"
+      mv -f -- "$pkg_tmp" "$PI_PKG_DIR/package.json"
+    )
+  fi
+else
+  if [ -f "$PI_PKG_DIR/package.json" ]; then
+    node - "$PI_PKG_DIR/package.json" "$PI_PKG_DIR/extensions-dist" <<'NODEEOF'
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const [pkgPath, distDir] = process.argv.slice(2);
+const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+const pi = pkg && typeof pkg === "object" && pkg.pi && typeof pkg.pi === "object" && !Array.isArray(pkg.pi)
+  ? pkg.pi
+  : null;
+const exts = pi ? pi.extensions : undefined;
+const matchesDist = (val) => typeof val === "string" && /(^|[\\/])extensions-dist([\\/]|$)/.test(val);
+const refsDist = Array.isArray(exts) ? exts.some(matchesDist) : matchesDist(exts);
+
+if (refsDist) {
+  pi.extensions = ["./extensions"];
+  const tmpPath = path.join(
+    path.dirname(pkgPath),
+    `.package.json.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`,
+  );
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(pkg, null, 2) + "\n", "utf8");
+    fs.chmodSync(tmpPath, fs.statSync(pkgPath).mode & 0o777);
+    fs.renameSync(tmpPath, pkgPath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+  fs.rmSync(distDir, { recursive: true, force: true });
+}
+NODEEOF
+  fi
+fi
 
 # Restart the host statuspage_server.py so it serves the freshly deployed
 # sources. Runs BEFORE the reload-flag block so it also fires when

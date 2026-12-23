@@ -69,6 +69,11 @@ echo ""
 echo ""
 "$SCRIPT_DIR/deploy-skills.sh"
 echo ""
+if [ -f "$REPO_DIR/scripts/build-extensions.mjs" ]; then
+  npm --prefix "$REPO_DIR" run build:extensions
+  export EXTENSIONS_DIST_BUILT=1
+  echo ""
+fi
 "$SCRIPT_DIR/deploy-extensions.sh"
 echo ""
 "$SCRIPT_DIR/deploy-pidash.sh"

@@ -7,6 +7,7 @@
  */
 
 import { createLogger } from "../shared/logger.js";
+import { wrapFooterHints } from "../shared/tui-overlay-primitives.js";
 import {
   DEFAULT_BRIDGE_SESSION_KEY,
   publishedWsHubClient,
@@ -20,7 +21,7 @@ import {
   triggerRectFromMouseEvent,
   type TooltipContent,
 } from "../shared/tui-tooltip.js";
-import type { ExtensionAPI, ExtensionCommandContext, ModelRegistry, Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, KeybindingsManager, ModelRegistry, Theme } from "@earendil-works/pi-coding-agent";
 import { getSettingsListTheme } from "@earendil-works/pi-coding-agent";
 import {
   Input,
@@ -29,6 +30,7 @@ import {
   SettingsList,
   matchesKey,
   Key,
+  stripTerminalSequences,
   truncateToWidth,
   visibleWidth,
 } from "@earendil-works/pi-tui";
@@ -85,6 +87,7 @@ import {
   OVERLAY_OPTS,
   borderSegment,
   padAnsi,
+  type OverlayStackComponent,
 } from "./overlay-dashboard.js";
 import {
   InputSubmenu,
@@ -102,10 +105,30 @@ log.debug("settings-tui module loaded");
 /** Event emitted by `/pi-config-settings` to launch the interactive Remote Machines overlay owned by `coms`. */
 export const OPEN_REMOTE_MACHINES_EVENT = "coms:open-machines-overlay";
 
+export interface EmbeddedRemoteMachinesContext {
+  tui: TUI;
+  theme: Theme;
+  keybindings: KeybindingsManager | undefined;
+  onClose: () => void;
+  onMutated?: () => void;
+}
+
+export interface EmbeddedOverlayComponent extends OverlayStackComponent {
+  refresh?(): void;
+}
+
+export type RemoteMachinesViewFactoryResult =
+  | { component: EmbeddedOverlayComponent }
+  | { error: string; level?: "warning" | "error" };
+
 export interface OpenRemoteMachinesEventPayload {
   ctx: ExtensionCommandContext;
   handled?: boolean;
   done?: Promise<void>;
+  embed?: EmbeddedRemoteMachinesContext;
+  component?: EmbeddedOverlayComponent;
+  error?: string;
+  errorLevel?: "warning" | "error";
 }
 
 export interface SettingsOverlayResumeState {
@@ -695,6 +718,8 @@ export interface SettingsOverlayOptions {
   initialSearchQuery?: string;
   initialSelectedId?: string;
   initialStatusBanner?: { text: string; level: "warning" | "error" | "info" };
+  keybindings?: KeybindingsManager;
+  createRemoteMachinesView?: (embed: EmbeddedRemoteMachinesContext) => RemoteMachinesViewFactoryResult;
   onOpenRemoteMachines?: (state: SettingsOverlayResumeState) => void;
   /** Non-forgeable interactive TUI authorization proof required for persisting changes. */
   authProof?: SettingsMutationProof;
@@ -703,6 +728,7 @@ export interface SettingsOverlayOptions {
 export class SettingsOverlay implements Component {
   private tui: TUI;
   private theme: Theme;
+  private keybindings: KeybindingsManager | undefined;
   private cwd: string;
   private modelRegistry: ModelRegistry | undefined;
   private editScope: SettingsScope;
@@ -712,8 +738,11 @@ export class SettingsOverlay implements Component {
   private done: (value: undefined) => void;
   private notify: (msg: string, level: "info" | "error") => void;
   private onSettingChanged?: (key: string) => void;
+  private createRemoteMachinesView?: (embed: EmbeddedRemoteMachinesContext) => RemoteMachinesViewFactoryResult;
   private onOpenRemoteMachines?: (state: SettingsOverlayResumeState) => void;
   private authProof: SettingsMutationProof | undefined;
+  private embeddedView: { component: EmbeddedOverlayComponent; mutated: boolean } | null = null;
+  private disposed = false;
   private searchInput: Input;
   private settingsList!: SettingsList;
   private currentItems: SettingItem[];
@@ -741,6 +770,7 @@ export class SettingsOverlay implements Component {
   ) {
     this.tui = tui;
     this.theme = theme;
+    this.keybindings = options?.keybindings;
     this.cwd = cwd;
     this.modelRegistry = modelRegistry;
     this.editScope = initialScope;
@@ -748,9 +778,13 @@ export class SettingsOverlay implements Component {
     const rawIdx = options?.initialCategoryIndex ?? 0;
     this.categoryIndex = Math.max(0, Math.min(this.categories.length - 1, rawIdx));
     this.focusPane = "items";
-    this.done = done;
+    this.done = (value: undefined) => {
+      this.disposed = true;
+      done(value);
+    };
     this.notify = notify;
     this.onSettingChanged = onSettingChanged;
+    this.createRemoteMachinesView = options?.createRemoteMachinesView;
     this.onOpenRemoteMachines = options?.onOpenRemoteMachines;
     this.authProof = options?.authProof;
     this.searchInput = new Input();
@@ -779,11 +813,75 @@ export class SettingsOverlay implements Component {
     };
   }
 
+  public get hasEmbeddedView(): boolean {
+    return this.embeddedView !== null;
+  }
+
   private handleOpenRemoteMachines = (): void => {
     if (!this.onOpenRemoteMachines) return;
     this.invalidate();
     this.onOpenRemoteMachines(this.captureResumeState());
   };
+
+  private openEmbeddedRemoteMachines(): void {
+    if (this.createRemoteMachinesView) {
+      const res = this.createRemoteMachinesView({
+        tui: this.tui,
+        theme: this.theme,
+        keybindings: this.keybindings,
+        onClose: () => this.closeEmbeddedRemoteMachines(),
+        onMutated: () => {
+          if (this.embeddedView) {
+            this.embeddedView.mutated = true;
+          } else {
+            this.onSettingChanged?.("remote_machines");
+            if (!this.disposed) {
+              this.refreshAfterExternalChange();
+            }
+          }
+        },
+      });
+      if ("component" in res) {
+        dismissTooltip();
+        this.clearStatusBanner();
+        res.component.setRowsProvider?.(() => this.tui.terminal.rows || 30);
+        this.embeddedView = { component: res.component, mutated: false };
+        log.debug("settings_embedded_remote_machines_opened");
+        this.invalidate();
+        this.tui.requestRender(true);
+      } else {
+        this.setStatusBanner(res.error, res.level ?? "warning");
+        this.invalidate();
+        this.tui.requestRender(true);
+      }
+    } else if (this.onOpenRemoteMachines) {
+      this.handleOpenRemoteMachines();
+    }
+  }
+
+  private closeEmbeddedRemoteMachines(): void {
+    if (!this.embeddedView) return;
+    const { component, mutated } = this.embeddedView;
+    this.embeddedView = null;
+    try {
+      component.dispose?.();
+    } catch { /* ignore */ }
+    clearSettingsCache();
+    this.allSearchItemsCache = null;
+    this.pendingExternalRefresh = false;
+    const state = getSettingsListState(this.settingsList);
+    const selectedId = state.displayItems[state.selectedIndex]?.id;
+    this.rebuild();
+    if (selectedId) {
+      this.settingsList.selectItem(selectedId);
+    }
+    if (mutated) {
+      this.onSettingChanged?.("remote_machines");
+    }
+    log.debug("settings_embedded_remote_machines_closed", { mutated });
+    this.invalidate();
+    this.tui.requestRender(true);
+  }
 
   private get searchQuery(): string {
     return this.searchInput.getValue().trim();
@@ -811,7 +909,9 @@ export class SettingsOverlay implements Component {
           categories: this.categories,
           showCategoryTag: true,
           getAvailableAgents: () => (this.cachedAvailableAgents ??= getAvailableAgentNames(this.cwd)),
-          onOpenRemoteMachines: this.onOpenRemoteMachines ? this.handleOpenRemoteMachines : undefined,
+          onOpenRemoteMachines: (this.createRemoteMachinesView || this.onOpenRemoteMachines)
+            ? () => this.openEmbeddedRemoteMachines()
+            : undefined,
         },
       );
     }
@@ -834,7 +934,8 @@ export class SettingsOverlay implements Component {
       this.setStatusBanner(bannerText, level);
     }
     const state = getSettingsListState(this.settingsList);
-    if (state.hasActiveSubmenu) {
+    if (this.embeddedView || state.hasActiveSubmenu) {
+      this.embeddedView?.component.refresh?.();
       this.pendingExternalRefresh = true;
       this.invalidate();
       this.tui.requestRender();
@@ -969,7 +1070,9 @@ export class SettingsOverlay implements Component {
           categories: this.categories,
           showCategoryTag: false,
           getAvailableAgents: () => (this.cachedAvailableAgents ??= getAvailableAgentNames(this.cwd)),
-          onOpenRemoteMachines: this.onOpenRemoteMachines ? this.handleOpenRemoteMachines : undefined,
+          onOpenRemoteMachines: (this.createRemoteMachinesView || this.onOpenRemoteMachines)
+            ? () => this.openEmbeddedRemoteMachines()
+            : undefined,
         },
       );
       this.settingsList = this.createSettingsList(this.currentItems, false);
@@ -985,11 +1088,22 @@ export class SettingsOverlay implements Component {
   }
 
   dispose(): void {
+    this.disposed = true;
+    if (this.embeddedView) {
+      const { component } = this.embeddedView;
+      this.embeddedView = null;
+      try {
+        component.dispose?.();
+      } catch { /* ignore */ }
+    }
     this.tooltipSnapshot = null;
     dismissTooltip();
   }
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (this.embeddedView) {
+      return this.embeddedView.component.handleMouse?.(event);
+    }
     const state = getSettingsListState(this.settingsList);
     if (state.hasActiveSubmenu) {
       dismissTooltip();
@@ -1065,6 +1179,12 @@ export class SettingsOverlay implements Component {
   }
 
   handleInput(data: string): void {
+    if (this.embeddedView) {
+      this.embeddedView.component.handleInput?.(data);
+      this.invalidate();
+      this.tui.requestRender();
+      return;
+    }
     dismissTooltip();
     // While a submenu (e.g. StringListSubmenu) is open, its local edits exist
     // ONLY in the submenu component — rebuilding would silently drop them.
@@ -1214,6 +1334,10 @@ export class SettingsOverlay implements Component {
         this.setStatusBanner(msg, "warning");
         this.invalidate();
         this.tui.requestRender();
+        return;
+      }
+      if (selectedItem?.id === "remote_machines" && (this.createRemoteMachinesView || this.onOpenRemoteMachines)) {
+        this.openEmbeddedRemoteMachines();
         return;
       }
       this.clearStatusBanner();
@@ -1380,6 +1504,10 @@ export class SettingsOverlay implements Component {
   }
 
   render(width: number): string[] {
+    if (this.embeddedView) {
+      this.renderedSettingRows.clear();
+      return [...this.embeddedView.component.render(width)];
+    }
     if (this.cachedLines && this.cachedWidth === width) return this.cachedLines;
 
     this.renderedSettingRows.clear();
@@ -1405,7 +1533,22 @@ export class SettingsOverlay implements Component {
     lines.push(truncateToWidth(`  ${headerLeft}  ${scopeBadge}  ${modeSummary}`, width));
 
     const divider = theme.fg("border", "│");
-    const bodyHeight = Math.max(6, rows - (this.statusBanner ? 7 : 6));
+    const legendContent = `${theme.fg("success", "P")}=${theme.fg("dim", "project")}  ${theme.fg("warning", "E")}=${theme.fg("dim", "env")}  ${theme.fg("accent", "G")}=${theme.fg("dim", "global")}  ${theme.fg("dim", "D")}=${theme.fg("dim", "default")}`;
+    const legendLines = wrapFooterHints(legendContent, width, {
+      indent: "  ",
+      continuationIndent: "  ",
+      separator: "  ",
+    });
+    const hintsText = this.focusPane === "sidebar"
+      ? `↑↓/jk category · →/l/Enter items · / search · Tab: ${otherScope} · Esc close`
+      : `← sidebar · ↑↓ navigate · Type to search all · Tab: ${otherScope} · Enter edit · Del remove · Esc close`;
+    const hintLines = wrapFooterHints(hintsText, width, {
+      indent: "  ",
+      continuationIndent: "  ",
+      style: (s) => theme.fg("dim", s),
+    });
+    const footerLineCount = legendLines.length + hintLines.length;
+    const bodyHeight = Math.max(6, rows - (4 + (this.statusBanner ? 1 : 0) + footerLineCount));
 
     if (state.hasActiveSubmenu || innerWidth < 50) {
       // Submenu open (or ultra-narrow terminal): full inner width for comfortable editing
@@ -1422,7 +1565,7 @@ export class SettingsOverlay implements Component {
 
       const bodyStartY = lines.length;
       const bodyLines = state.hasActiveSubmenu
-        ? this.settingsList.render(innerWidth)
+        ? fitSubmenuLines(this.settingsList.render(innerWidth), bodyHeight)
         : this.renderRightPaneLines(innerWidth, bodyHeight, isSearchMode, 1, bodyStartY);
 
       for (let i = 0; i < bodyHeight; i++) {
@@ -1488,12 +1631,8 @@ export class SettingsOverlay implements Component {
     }
 
     // ── Footer legend + context-aware hints ──
-    const legend = `  ${theme.fg("success", "P")}=${theme.fg("dim", "project")}  ${theme.fg("warning", "E")}=${theme.fg("dim", "env")}  ${theme.fg("accent", "G")}=${theme.fg("dim", "global")}  ${theme.fg("dim", "D")}=${theme.fg("dim", "default")}`;
-    lines.push(truncateToWidth(legend, width));
-    const hints = this.focusPane === "sidebar"
-      ? `  ↑↓/jk category · →/l/Enter items · / search · Tab: ${otherScope} · Esc close`
-      : `  ← sidebar · ↑↓ navigate · Type to search all · Tab: ${otherScope} · Enter edit · Del remove · Esc close`;
-    lines.push(truncateToWidth(theme.fg("dim", hints), width));
+    lines.push(...legendLines);
+    lines.push(...hintLines);
 
     this.cachedLines = lines;
     this.cachedWidth = width;
@@ -1503,7 +1642,74 @@ export class SettingsOverlay implements Component {
   invalidate(): void {
     this.cachedWidth = undefined;
     this.cachedLines = undefined;
+    this.embeddedView?.component.invalidate?.();
   }
+}
+
+/**
+ * Fit submenu output into `bodyHeight` while preserving:
+ * 1. The submenu title line at the top,
+ * 2. A scroll window centered around the active selection (`❯` / `→`) so middle rows never vanish,
+ * 3. The trailing wrapped footer hints after the last blank separator line.
+ */
+export function fitSubmenuLines(
+  rawSubmenuLines: readonly string[],
+  bodyHeight: number,
+): readonly string[] {
+  if (bodyHeight <= 0) return [];
+  if (rawSubmenuLines.length <= bodyHeight) return rawSubmenuLines;
+
+  // First try dropping blank spacer lines — preserves every content + wrapped footer line on compact forms.
+  const compacted = rawSubmenuLines.filter((line) => line.trim().length > 0);
+  if (compacted.length <= bodyHeight) return compacted;
+
+  // Identify trailing footer block (lines after the last blank line, else last 1–2 lines).
+  let lastBlankIdx = -1;
+  for (let i = rawSubmenuLines.length - 1; i >= 0; i--) {
+    if (rawSubmenuLines[i].trim().length === 0) {
+      lastBlankIdx = i;
+      break;
+    }
+  }
+  const maxFooter = Math.min(3, Math.max(1, Math.floor(bodyHeight / 2)));
+  let footerLines: string[];
+  let bodyContent: string[];
+  if (lastBlankIdx >= 0 && lastBlankIdx < rawSubmenuLines.length - 1) {
+    const rawFooter = rawSubmenuLines
+      .slice(lastBlankIdx + 1)
+      .filter((line) => line.trim().length > 0);
+    footerLines = rawFooter.slice(Math.max(0, rawFooter.length - maxFooter));
+    bodyContent = rawSubmenuLines
+      .slice(0, lastBlankIdx)
+      .filter((line) => line.trim().length > 0);
+  } else {
+    const fallbackFooterCount = Math.min(2, maxFooter);
+    footerLines = compacted.slice(compacted.length - fallbackFooterCount);
+    bodyContent = compacted.slice(0, compacted.length - fallbackFooterCount);
+  }
+
+  const head = bodyHeight > footerLines.length + 1 && bodyContent.length > 0
+    ? [bodyContent[0]]
+    : [];
+  const scrollable = bodyContent.slice(head.length);
+  const middleBudget = Math.max(0, bodyHeight - head.length - footerLines.length);
+
+  if (middleBudget === 0 || scrollable.length === 0) {
+    return [...head, ...footerLines].slice(0, bodyHeight);
+  }
+
+  const selectedIdx = scrollable.findIndex((line) => {
+    const plain = stripTerminalSequences(line);
+    return /^\s*[❯→]/.test(plain);
+  });
+  let start = 0;
+  if (scrollable.length > middleBudget && selectedIdx >= 0) {
+    start = Math.min(
+      Math.max(0, selectedIdx - Math.floor(middleBudget / 2)),
+      scrollable.length - middleBudget,
+    );
+  }
+  return [...head, ...scrollable.slice(start, start + middleBudget), ...footerLines];
 }
 
 // ── Background Rex auto-import when opening Settings ────────────
@@ -1581,11 +1787,6 @@ export async function openSettingsTui(ctx: ExtensionCommandContext, pi?: Extensi
 
   const cwd = ctx.cwd;
   const modelRegistry = ctx.modelRegistry;
-  let resumeState: SettingsOverlayResumeState = {
-    editScope: "project",
-    categoryIndex: 0,
-    searchQuery: "",
-  };
   let initialStatusBanner: { text: string; level: "warning" | "error" | "info" } | undefined;
 
   // One backup per visit, not per keystroke-saved value.
@@ -1610,69 +1811,56 @@ export async function openSettingsTui(ctx: ExtensionCommandContext, pi?: Extensi
       },
     });
 
-    for (;;) {
-      // Clear cached settings so TUI always shows fresh values on open and return
-      clearSettingsCache();
-      let pendingRemoteMachines: SettingsOverlayResumeState | null = null;
-      await ctx.ui.custom<undefined>(
-        (tui, theme, _kb, done) => {
-          const overlay = new SettingsOverlay(
-            tui,
-            theme,
-            cwd,
-            modelRegistry,
-            resumeState.editScope,
-            (val) => {
-              activeOverlay = null;
-              done(val);
+    // Clear cached settings so TUI always shows fresh values on open
+    clearSettingsCache();
+    await ctx.ui.custom<undefined>(
+      (tui, theme, kb, done) => {
+        const overlay = new SettingsOverlay(
+          tui,
+          theme,
+          cwd,
+          modelRegistry,
+          "project",
+          (val) => {
+            activeOverlay = null;
+            done(val);
+          },
+          (msg, level) => ctx.ui.notify(msg, level),
+          (key) => {
+            try { pi?.events?.emit?.("orchestrator:settings-changed", { key, cwd }); } catch {}
+          },
+          {
+            initialStatusBanner,
+            keybindings: kb,
+            authProof: auth.proof,
+            createRemoteMachinesView: (embed) => {
+              const req: OpenRemoteMachinesEventPayload = { ctx, embed };
+              try {
+                pi?.events?.emit?.(OPEN_REMOTE_MACHINES_EVENT, req);
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                return { error: `Remote machines error: ${msg}`, level: "error" };
+              }
+              if (req.handled && req.component) {
+                return { component: req.component };
+              }
+              if (req.handled && req.error) {
+                return { error: req.error, level: req.errorLevel ?? "warning" };
+              }
+              return {
+                error: "Remote machines manager unavailable — enable the coms extension or run /coms-machines",
+                level: "warning",
+              };
             },
-            (msg, level) => ctx.ui.notify(msg, level),
-            (key) => {
-              try { pi?.events?.emit?.("orchestrator:settings-changed", { key, cwd }); } catch {}
-            },
-            {
-              initialCategoryIndex: resumeState.categoryIndex,
-              initialSearchQuery: resumeState.searchQuery,
-              initialSelectedId: resumeState.selectedId,
-              initialStatusBanner,
-              authProof: auth.proof,
-              onOpenRemoteMachines: (state) => {
-                pendingRemoteMachines = state;
-                activeOverlay = null;
-                done(undefined);
-              },
-            },
-          );
-          activeOverlay = overlay;
-          return overlay;
-        },
-        OVERLAY_OPTS,
-      );
-      activeOverlay = null;
-      initialStatusBanner = undefined;
-      if (!pendingRemoteMachines) {
-        overlayClosed = true;
-        break;
-      }
-
-      resumeState = pendingRemoteMachines;
-      const req: OpenRemoteMachinesEventPayload = { ctx };
-      try { pi?.events?.emit?.(OPEN_REMOTE_MACHINES_EVENT, req); } catch {}
-      if (req.handled && req.done) {
-        try {
-          await req.done;
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          initialStatusBanner = { text: `Remote machines error: ${msg}`, level: "error" };
-        }
-        try { pi?.events?.emit?.("orchestrator:settings-changed", { key: "remote_machines", cwd }); } catch {}
-      } else {
-        initialStatusBanner = {
-          text: "Remote machines manager unavailable — enable the coms extension or run /coms-machines",
-          level: "warning",
-        };
-      }
-    }
+          },
+        );
+        activeOverlay = overlay;
+        return overlay;
+      },
+      OVERLAY_OPTS,
+    );
+    activeOverlay = null;
+    overlayClosed = true;
   } finally {
     dismissTooltip();
     endSettingsEditSession();

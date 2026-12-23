@@ -1081,6 +1081,91 @@ describe("ComsPanel (#1481)", () => {
     assert.equal(getByTestId("coms-panel-location-summary"), undefined);
     assert.equal(getByTestId("coms-panel-busy-summary"), undefined);
   });
+
+  it("dispatches session-reload for self from ComsPanel Reload self button", async () => {
+    const rawSent: any[] = [];
+    const view = await mountPanel(ComsPanel, {
+      sendRaw: (payload: object) => rawSent.push(payload),
+      sessionId: "sess-coms-self",
+      sessionActive: true,
+    });
+    const findBtn = (id: string) =>
+      elements(view.container, "button").find((b) => b.getAttribute("data-testid") === id);
+
+    assert.ok(findBtn("coms-reload-self-btn"));
+    assert.equal(findBtn("coms-reload-all-btn"), undefined);
+    assert.equal(findBtn("coms-reload-all-self-btn"), undefined);
+
+    await clickEl(findBtn("coms-reload-self-btn"));
+    assert.equal(rawSent.length, 1);
+    assert.equal(rawSent[0].type, "session-reload");
+    assert.equal(rawSent[0].sessionId, "sess-coms-self");
+    assert.equal(findBtn("coms-reload-self-btn")?.hasAttribute("disabled"), true);
+
+    await view.emit({ type: "session-reload-result", ok: true, message: "Reloaded self" });
+    assert.equal(findBtn("coms-reload-self-btn")?.hasAttribute("disabled"), false);
+  });
+
+  it("dispatches session-reload with includeSessionId from ComsPanel Reload all + self button", async () => {
+    const rawSent: any[] = [];
+    const view = await mountPanel(ComsPanel, {
+      sendRaw: (payload: object) => rawSent.push(payload),
+      sessionId: "sess-coms-self",
+      sessionActive: true,
+    });
+    const findBtn = (id: string) =>
+      elements(view.container, "button").find((b) => b.getAttribute("data-testid") === id);
+
+    await view.emit({
+      type: "coms-peers",
+      self: { name: "lead", project: "pi-config" },
+      peers: [{ name: "worker-1", project: "pi-config", model: "m1", busy: false, queueDepth: 0, contextUsedPct: 10 }],
+    });
+    assert.ok(findBtn("coms-reload-all-self-btn"));
+
+    await clickEl(findBtn("coms-reload-all-self-btn"));
+    assert.equal(rawSent.length, 1);
+    assert.equal(rawSent[0].type, "session-reload");
+    assert.equal(rawSent[0].all, true);
+    assert.equal(rawSent[0].includeSessions, false);
+    assert.equal(rawSent[0].project, "pi-config");
+    assert.equal(rawSent[0].includeSessionId, "sess-coms-self");
+  });
+
+  it("hides self-reload buttons in SidePanel Coms tab for subagentChild sessions", async () => {
+    installLocalStorageStub();
+    const { container } = installReactDomShim();
+    const root = createRoot(container);
+    mounted.push(root);
+    const subSession: SessionInfo = {
+      sessionId: "sess-sub-coms",
+      pid: 123,
+      cwd: "/tmp/repo",
+      branch: "main",
+      model: "m1",
+      startedAt: new Date().toISOString(),
+      lastActivity: Date.now(),
+      active: true,
+      subagentChild: true,
+    };
+    await act(async () => {
+      root.render(
+        createElement(SidePanel, {
+          session: subSession,
+          sessions: [subSession],
+          activeTab: "coms",
+          onTabChange: () => {},
+          send: () => {},
+          onMessage: () => () => {},
+          onClose: () => {},
+        }),
+      );
+    });
+    const selfBtn = elements(container, "button").find(
+      (b) => b.getAttribute("data-testid") === "coms-reload-self-btn",
+    );
+    assert.equal(selfBtn, undefined);
+  });
 });
 
 describe("SessionSidebar Coms peer display name (#1481)", () => {

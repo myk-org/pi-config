@@ -42,10 +42,10 @@ import {
 } from "node:fs";
 import { cpus as osCpus, homedir, tmpdir, totalmem as osTotalmem, userInfo } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
 import stripJsonComments from "strip-json-comments";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { parseBindAddress } from "../shared/lan-host.js";
+import { resolvePackageRoot } from "../shared/package-root.js";
 import {
   mintStaticHubToken,
   normalizeRemoteMachinesList,
@@ -148,7 +148,7 @@ export interface SettingsKeyDef {
 }
 
 export const SETTINGS_KEYS: Record<string, SettingsKeyDef> = JSON.parse(
-  readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "settings-keys.json"), "utf8"),
+  readFileSync(join(resolvePackageRoot(import.meta.url), "settings-keys.json"), "utf8"),
 );
 
 /** Sentinel value displayed for empty strings in the TUI. */

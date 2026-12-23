@@ -1,5 +1,5 @@
-import type { Api, AuthResult, Model, Provider, RefreshModelsContext } from "@earendil-works/pi-ai";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { AnyModel, Api, AuthResult, Model, Provider, RefreshModelsContext } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "../shared/logger.js";
 import { assertMinPiVersionOnLoad } from "../shared/pi-version.js";
 import {
@@ -12,6 +12,7 @@ import {
   openAiCompatibleConnectionFingerprint,
   redactOpenAiCompatibleDiagnostic,
   resolveStaticOpenAiCompatibleHeaders,
+  STATIC_MODEL_RANK,
   type OpenAiCompatibleCapabilityRecord,
   type OpenAiCompatibleModelRecord,
   type ResolvedOpenAiCompatibleConnection,
@@ -48,7 +49,56 @@ function resolvedConnection(source: Provider, auth?: AuthResult, staticHeaders?:
   };
 }
 
-function combineModels(sourceProviderId: string, staticModels: readonly Model<Api>[], records: readonly OpenAiCompatibleModelRecord[], baseUrl: string): Model<Api>[] {
+function isNonChatModel(model: AnyModel): boolean {
+  return model.type === "classifier" || model.type === "image";
+}
+
+function collectStaticModels(
+  modelRegistry: {
+    getAll(): readonly Model<Api>[];
+    getModelsOfType?: (type: "classifier" | "image", provider?: string) => readonly AnyModel[];
+  },
+  providerId: string,
+  source: Provider,
+): AnyModel[] {
+  const models: AnyModel[] = typeof source.getAllModels === "function"
+    ? [...source.getAllModels()]
+    : [
+        ...modelRegistry.getAll().filter((model) => model.provider === providerId),
+        ...(modelRegistry.getModelsOfType?.("classifier", providerId) ?? []),
+        ...(modelRegistry.getModelsOfType?.("image", providerId) ?? []),
+      ];
+  const nonChatCount = models.filter(isNonChatModel).length;
+  if (nonChatCount > 0) {
+    log.debug("preserved non-chat static models", {
+      provider: providerId,
+      totalCount: models.length,
+      nonChatCount,
+    });
+  }
+  return models;
+}
+
+function prepareStaticModels(models: readonly AnyModel[]): AnyModel[] {
+  let normalizedChatCount = 0;
+  let nonChatCount = 0;
+  const prepared = models.map((model): AnyModel => {
+    if (model.type === "classifier" || model.type === "image") {
+      nonChatCount++;
+      return model;
+    }
+    normalizedChatCount++;
+    return { ...model, rank: model.rank ?? STATIC_MODEL_RANK };
+  });
+  log.debug("prepared static models", {
+    totalCount: prepared.length,
+    chatCount: normalizedChatCount,
+    nonChatCount,
+  });
+  return prepared;
+}
+
+function combineModels(sourceProviderId: string, staticModels: readonly AnyModel[], records: readonly OpenAiCompatibleModelRecord[], baseUrl: string): AnyModel[] {
   const existingIds = new Set(staticModels.map((model) => model.id));
   const discovered = materializeOpenAiCompatibleModels(records, baseUrl, sourceProviderId)
     .filter((model) => !existingIds.has(model.id));
@@ -60,14 +110,14 @@ async function refreshProviderModels(
   ctx: any,
   sourceProviderId: string,
   source: Provider,
-  staticModels: readonly Model<Api>[],
+  staticModels: readonly AnyModel[],
   refresh: RefreshModelsContext,
   appendSummary: () => boolean,
   discoverModelCapabilities: boolean,
   rawStaticHeaders: Record<string, string> | undefined,
-  snapshot: { discovered: Model<Api>[]; fingerprint?: string; generation: number },
+  snapshot: { discovered: AnyModel[]; fingerprint?: string; generation: number },
   lifecycle: { signal: AbortSignal; isCurrent: () => boolean },
-): Promise<Model<Api>[]> {
+): Promise<ProviderModelConfig[]> {
   const generation = ++snapshot.generation;
   const active = () => {
     const current = lifecycle.isCurrent();
@@ -211,9 +261,10 @@ export default function (pi: ExtensionAPI) {
         log.warn(`${id}: configured provider was not resolved`);
         continue;
       }
-      const staticModels = (ctx.modelRegistry.getAll() as Model<Api>[])
-        .filter((model) => model.provider === id);
-      const snapshot = { discovered: [] as Model<Api>[], fingerprint: undefined as string | undefined, generation: 0 };
+      const staticModels = prepareStaticModels(
+        collectStaticModels(ctx.modelRegistry, id, source),
+      );
+      const snapshot = { discovered: [] as AnyModel[], fingerprint: undefined as string | undefined, generation: 0 };
       // Registration starts an unawaited offline refresh. Its first callback signals
       // that it has acquired its generation, so the network pass can safely supersede it.
       let registrationStarted!: () => void;

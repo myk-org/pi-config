@@ -83,6 +83,7 @@ import { getPiLogPath, setGlobalSessionId, setLogLevelPin } from "../../../exten
 import { isolatedGitEnv, withIsolatedHome } from "../helpers/isolated-env.js";
 import { makeFileTempDir, makeTempDir } from "../helpers/temp-dirs.js";
 import { commitTrailerModelId, formatReviewStateSummary, registerEnforcement } from "../../../extensions/orchestrator/enforcement.js";
+import { setApprovalHmacKeyPathForTests } from "../../../extensions/orchestrator/restricted-folders.js";
 import { registerSecretObfuscation } from "../../../extensions/orchestrator/secret-obfuscation.js";
 import {
   clearSettingsCache,
@@ -3079,6 +3080,147 @@ describe("pinned symlinked skill reads in registerEnforcement (#1753)", () => {
       const finalText = currentEvent.content.map((c: any) => c.text ?? "").join("");
       assert.equal(finalText.includes(fakeToken), false, "follow-up command secret output must be redacted");
       assert.match(finalText, /Auto-enforced:.*token=\$\$GHTOKEN_[a-f0-9]{10}\$\$/s);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("Pi 1.11.0 literal @ and Unicode-space fallback guards in registerEnforcement (#2026)", () => {
+  function setupEnforcementPi1110Harness() {
+    const root = makeTempDir("enf-pi-1-11-");
+    const home = join(root, "home");
+    const repo = join(root, "repo");
+    mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+    mkdirSync(join(repo, ".pi"), { recursive: true });
+
+    const settingsFile = join(repo, ".pi", "pi-config-settings.json");
+    writeFileSync(settingsFile, "{}\n");
+    const hmacKeyFile = join(repo, ".test-approval-hmac-key");
+    writeFileSync(hmacKeyFile, "0123456789abcdef\n");
+
+    const restoreHome = withIsolatedHome(home);
+    const prevChild = process.env.PI_SUBAGENT_CHILD;
+    delete process.env.PI_SUBAGENT_CHILD;
+    setGlobalSettingsPath(null);
+    setApprovalHmacKeyPathForTests(hmacKeyFile);
+    clearSettingsCache();
+
+    const hooks = new Map<string, Function[]>();
+    const piMock: any = {
+      on: (name: string, handler: Function) => {
+        const arr = hooks.get(name) ?? [];
+        arr.push(handler);
+        hooks.set(name, arr);
+      },
+      registerTool: () => {},
+      registerCommand: () => {},
+      getAllTools: () => [],
+      getCommands: () => [],
+    };
+    registerEnforcement(piMock, false);
+
+    const ctx = {
+      cwd: repo,
+      hasUI: false,
+      sessionManager: { getSessionId: () => "enf-2026-session" },
+    };
+    const callTool = async (event: Record<string, unknown>) => {
+      for (const h of hooks.get("tool_call") ?? []) {
+        const res = await h(event, ctx);
+        if (res) return res;
+      }
+      return undefined;
+    };
+    const cleanup = () => {
+      setApprovalHmacKeyPathForTests(null);
+      setGlobalSettingsPath(null);
+      if (prevChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
+      else process.env.PI_SUBAGENT_CHILD = prevChild;
+      restoreHome();
+      clearSettingsCache();
+    };
+
+    return { repo, settingsFile, hmacKeyFile, callTool, cleanup };
+  }
+
+  it("allows write to literal @.pi/pi-config-settings.json while blocking .pi/pi-config-settings.json", async () => {
+    const { callTool, cleanup } = setupEnforcementPi1110Harness();
+    try {
+      assert.equal(
+        await callTool({
+          type: "tool_call",
+          toolName: "write",
+          input: { path: "@.pi/pi-config-settings.json", content: "{}\n" },
+        }),
+        undefined,
+      );
+      const directSettings = await callTool({
+        type: "tool_call",
+        toolName: "write",
+        input: { path: ".pi/pi-config-settings.json", content: "{}\n" },
+      });
+      assert.ok(directSettings?.block);
+      assert.match(directSettings.reason, /pi-config-settings/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("blocks edit on my\\u00A0link when my link points to .pi/pi-config-settings.json (including with dangling symlink) while allowing literal write to my\\u00A0link", async () => {
+    const { repo, settingsFile, callTool, cleanup } = setupEnforcementPi1110Harness();
+    symlinkSync(settingsFile, join(repo, "my link"));
+    try {
+      const editFallback = await callTool({
+        type: "tool_call",
+        toolName: "edit",
+        input: { path: "my\u00A0link", oldText: "{}", newText: "{}" },
+      });
+      assert.ok(editFallback?.block);
+      assert.match(editFallback.reason, /pi-config-settings/);
+
+      assert.equal(
+        await callTool({
+          type: "tool_call",
+          toolName: "write",
+          input: { path: "my\u00A0link", content: "literal\n" },
+        }),
+        undefined,
+      );
+
+      symlinkSync(join(repo, "missing-target"), join(repo, "my\u00A0link"));
+      const editWithDangling = await callTool({
+        type: "tool_call",
+        toolName: "edit",
+        input: { path: "my\u00A0link", oldText: "{}", newText: "{}" },
+      });
+      assert.ok(editWithDangling?.block);
+      assert.match(editWithDangling.reason, /pi-config-settings/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("blocks read on my\\u00A0key when my key points to overridden .approval-hmac-key (including with dangling symlink)", async () => {
+    const { repo, hmacKeyFile, callTool, cleanup } = setupEnforcementPi1110Harness();
+    symlinkSync(hmacKeyFile, join(repo, "my key"));
+    try {
+      const readKeyFallback = await callTool({
+        type: "tool_call",
+        toolName: "read",
+        input: { path: "my\u00A0key" },
+      });
+      assert.ok(readKeyFallback?.block);
+      assert.match(readKeyFallback.reason, /\.approval-hmac-key/);
+
+      symlinkSync(join(repo, "missing-target"), join(repo, "my\u00A0key"));
+      const readWithDangling = await callTool({
+        type: "tool_call",
+        toolName: "read",
+        input: { path: "my\u00A0key" },
+      });
+      assert.ok(readWithDangling?.block);
+      assert.match(readWithDangling.reason, /\.approval-hmac-key/);
     } finally {
       cleanup();
     }

@@ -133,7 +133,7 @@ for `git-expert` to commit.
 | `/statuspage [start\|stop\|restart\|status]` | Manage the built-in loopback Status Page daemon and open the repo status URL |
 | `/coms` | Zero-arg P2P coms peers TUI overlay (`1`/`2` Roster & Activity Log with `f` filter / `/` search / `Space` follow, `r` revive stopped supervised peers, `f` toggle this project/all projects, `q` local inbound queue with `Space` multi-select `x` kill, `Space` multi-select `m` message/`r` revive/`x` kill, `X` kill all, `Enter` drilldown; plain-text fallback when headless). Toggle pool widget with `alt+c` (or `alt+w` for both tasks & coms widgets) |
 | `/coms-machines` | Manage the global `remote_machines` pool (100% Rex-only and 100% Podman-only — remote hosts require only `rex server` + `podman`, zero host Node/Pi/Git/npm deps: auto-import remote-only Rex hosts as disabled on open, `R` import from Rex, list, add & auto-configure remote host with fail-closed Rex duplicate-on-add guard, edit in place, sync config, build/sync Podman image, view reusable `pi_ws_hub_token`, probe Rex both-ends/Podman/hub connectivity, enable/disable, rotate & sync, remove) |
-| `/reload-peers [name\|all]` | Explicitly reload connected COMS peers (or interactive sessions with `--sessions`) via `pi-ws-server` (`session.reload` RPC, queues until idle unless `--force`) |
+| `/reload-peers [name\|all] [--self]` | Explicitly reload connected COMS peers (or interactive sessions with `--sessions`), and/or the current session with `--self` (alone or alongside targeted peers; caller excluded by default), via `pi-ws-server` (`session.reload` RPC, queues until idle unless `--force`) |
 
 ### Inter-Agent Communication (coms)
 
@@ -158,7 +158,7 @@ and inspect or manage peers and the inbound queue via zero-arg `/coms`:
 | `coms_peer_spawn` | Start a peer: a supervised `pi --coms` process with optional registry-validated `model` (`provider/model-id` or bare `model-id` via `list_models`, zero `settings.json` mutation, preserved on `/coms` revive; local sandbox runtime controlled exclusively by global `coms_peer_sandbox`: `"off"` native or `"podman"` rootless container; combines local `coms_max_concurrent_peers` + enabled remote `maxPeers` with mechanical `coms_peer_placement_preference` `"local" \| "remote"` spillover) and optional explicit `machine` (`"local"` or alias from global `remote_machines` to pin placement; remote peers spawn strictly via **Rex server + Podman** — 100% Rex-only & Podman-only, remote hosts require only `rex server` + `podman`, zero host Node/Pi/Git/npm deps) with platform-safe config sync, HTTPS clone, per-machine cap, and configurable hub-disconnect lease (`remote_peer_hub_lease_seconds`, default `0` = survive hub-host sleep/reboot) |
 | `coms_peers` | List peers with live state — this session's project by default, `project: "*"` for the machine |
 | `coms_peer_kill` | Stop a peer by `name` (+`project` when ambiguous) or `all: true` — supervised peers only |
-| `coms_peer_reload` | Explicitly reload one peer (`name`), all connected peers (`all: true`), or also interactive sessions (`include_sessions: true`) via `pi-ws-server` (`session.reload` RPC; queues until idle unless `force: true`, excludes caller by default) |
+| `coms_peer_reload` | Explicitly reload one peer (`name`), all connected peers (`all: true`), interactive sessions (`include_sessions: true`), or this session (`self: true`, alone or alongside targeted peers; excludes caller by default) via `pi-ws-server` (`session.reload` RPC; queues until idle unless `force: true`) |
 
 Peers as processes (`/coms`, `coms_peers`, `coms_peer_kill`):
 
@@ -208,6 +208,41 @@ Forked from [disler/pi-vs-claude-code](https://github.com/disler/pi-vs-claude-co
 
 ## Installation
 
+### Interactive Installer (Recommended)
+
+Run the interactive installer directly with `uv` (downloads the script only; packages still come from npm/PyPI). On Linux and
+macOS, it auto-installs missing `uv` (`https://astral.sh/uv/install.sh`) and `pi` (`https://pi.dev/install.sh`, which pins
+dependencies, enables `pi update`, and can install Node.js 22.19+ when needed) over HTTPS to a `0o700` temp file:
+
+```bash
+uv run https://raw.githubusercontent.com/myk-org/pi-config/main/scripts/install.py
+```
+
+From a local checkout:
+
+```bash
+uv run scripts/install.py         # interactive
+uv run scripts/install.py --all   # non-interactive (CI)
+```
+
+In one step, the installer registers `npm:pi-orchestrator-config` and verifies `settings.json["packages"]`, configures global
+git excludes, and offers the optional tools below:
+
+- **Pi Packages.** `pi-config`, `pi-vertex-claude`, `pi-web-access`.
+- **Python Tools.** `prek`.
+- **npm Packages.** `agent-browser`, `trail-code` (`@trailhq/trail-code`).
+- **Browser Automation.** `agent-browser` Chromium (`agent-browser install --with-deps`).
+- **Environment Setup.** Gitignore configuration.
+- **Workflow CLI Tools.** Optional `qodo` (SHA-256 verified official installer into `~/.qodo/bin`), `rtk` (SHA-256 verified release tarball
+  into `~/.local/bin`, `RTK_TELEMETRY_DISABLED=1`), `gh` (skipped when already installed; manual hint when no package manager is
+  available), `rex` (Rex server and CLI for remote peers), and `podman` (rootless container engine for isolated peer sandboxes,
+  selectable interactively and included in `--all` on Linux via `dnf`/`apt-get` when running as root or with passwordless `sudo`).
+
+In `--all` mode, the installer skips interactive prompts and `questionary`. If soft prerequisites (`git`, `node`, `uv`)
+are missing, it prints a warning and continues with limited features.
+
+### Manual / Pi-package-only install
+
 Install `pi` with the official standalone installer. It pins dependencies, enables `pi update`, and can install Node.js 22.19+ when needed:
 
 ```bash
@@ -222,42 +257,7 @@ pi install npm:@myk-org/pi-vertex-claude   # optional Vertex Claude models
 pi install npm:pi-web-access               # optional web search/fetch
 ```
 
-Or run the interactive installer (downloads the script only; packages still come from npm/PyPI). On Linux and macOS,
-it auto-installs missing `uv` (`https://astral.sh/uv/install.sh`) and `pi` (`https://pi.dev/install.sh`) over HTTPS to
-a `0o700` temp file:
-
-```bash
-uv run https://raw.githubusercontent.com/myk-org/pi-config/main/scripts/install.py
-```
-
-If you already have the **dev** clone:
-
-```bash
-uv run scripts/install.py
-```
-
-The installer covers:
-
-- **Pi Packages.** `pi-config`, `pi-vertex-claude`, `pi-web-access`.
-- **Python Tools.** `prek`.
-- **npm Packages.** `agent-browser`, `trail-code` (`@trailhq/trail-code`).
-- **Browser Automation.** `agent-browser` Chromium (`agent-browser install --with-deps`).
-- **Environment Setup.** Gitignore configuration.
-- **Workflow CLI Tools.** Optional `qodo` (SHA-256 verified official installer into `~/.qodo/bin`), `rtk` (SHA-256 verified release tarball
-  into `~/.local/bin`, `RTK_TELEMETRY_DISABLED=1`), `gh` (skipped when already installed; manual hint when no package manager is
-  available), `rex` (Rex server and CLI for remote peers), and `podman` (rootless container engine for isolated peer sandboxes,
-  selectable interactively and included in `--all` on Linux via `dnf`/`apt-get` when running as root or with passwordless `sudo`).
-
 If you want LSP diagnostics, install a dedicated community Pi package (such as `pi-lens`) from [pi.dev/packages](https://pi.dev/packages) via `pi install`.
-
-For non-interactive (CI) usage:
-
-```bash
-uv run scripts/install.py --all
-```
-
-In `--all` mode, the installer skips interactive prompts and `questionary`. If soft prerequisites (`git`, `node`, `uv`)
-are missing, it prints a warning and continues with limited features.
 
 Need container isolation for parallel worker peers? Enable opt-in rootless Podman sandboxes for supervised COMS peers
 (`coms_peer_sandbox: "podman"`, built from `Containerfile.peer`) — see
@@ -999,7 +999,7 @@ files change. `npm run typecheck:tests` checks the test tree alone.
 
 ## Prerequisites
 
-- [pi](https://github.com/badlogic/pi-mono) (minimum version: **1.8.0**). Pidash uses Pi's `ui_prompt_start` and `ui_prompt_end` events to show prompt wait separately from agent work.
+- [pi](https://github.com/badlogic/pi-mono) (minimum version: **1.11.0**). Pidash uses Pi's `ui_prompt_start` and `ui_prompt_end` events to show prompt wait separately from agent work.
 - `gh` CLI (for GitHub operations)
 - `uv` / `uvx` (for Python execution and `uvx myk-pi-tools@latest`)
 

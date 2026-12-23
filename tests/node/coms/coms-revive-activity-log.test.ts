@@ -174,20 +174,24 @@ describe("/coms revive (`r`) overlay behavior (#1417)", () => {
     assert.equal(reviveCalls, 2);
   });
 
-  it("skips stopped peers with warning when messaging mixed selection and falls back to plain text without UI", async () => {
+  it("skips stopped peers with warning when messaging mixed selection in-overlay and falls back to plain text without UI", async () => {
     const notifications: Array<{ message: string; level?: string }> = [];
     const sent: Array<{ target: string; prompt: string }> = [];
     let opened = 0;
     const ctx = fakeCommandCtx({
       notify: (message: string, level?: "info" | "warning" | "error") => notifications.push({ message, level }),
-      input: async () => "hello team",
-      custom: ((f: FakeCustomFactory<any>) => (++opened > 1 ? Promise.resolve(null as never) : fakeCustom(f, [" ", "j", " ", "m"]))) as ExtensionUIContext["custom"],
+      input: async () => { throw new Error("ctx.ui.input must not be called"); },
+      custom: ((f: FakeCustomFactory<any>) => {
+        opened++;
+        return fakeCustom(f, [" ", "j", " ", "m", ..."hello team", "\r", "close"]);
+      }) as ExtensionUIContext["custom"],
     });
     await openComsPeersOverlay(ctx, {
       listPeers: () => [livePeer], listStoppedPeers: () => [stoppedPeer],
       tellPeer: async (req) => { sent.push({ target: req.target, prompt: req.prompt }); return { ok: true }; },
       killPeer: () => "killed", killAll: () => "killed all",
     });
+    assert.equal(opened, 1, "messaging mixed selection must stay in a single ctx.ui.custom overlay");
     assert.deepEqual(sent, [{ target: "alpha", prompt: "hello team" }]);
     assert.equal(notifications[0].level, "warning");
     assert.match(notifications[0].message, /skipped 1 stopped peer \(beta/);

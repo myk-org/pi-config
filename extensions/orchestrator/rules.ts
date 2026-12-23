@@ -12,8 +12,8 @@ const log = createLogger("rules");
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { resolvePackageRoot } from "../shared/package-root.js";
 import { formatDuration } from "./async-agents.js";
 import {
   buildCompactionMemoryContext,
@@ -48,8 +48,7 @@ import {
 import { JsonlAppendLog } from "./state-jsonl.js";
 import { getProjectDataDir, getProjectMemoryDir } from "./utils.js";
 
-const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
-const PACKAGE_RULES_DIR = path.resolve(MODULE_DIR, "..", "..", "rules");
+const PACKAGE_RULES_DIR = path.resolve(resolvePackageRoot(import.meta.url), "rules");
 const KNOWN_SETTING_KEYS = new Set(Object.keys(SETTINGS_KEYS));
 const RULE_MAX_BYTES = 128 * 1024;
 const RAW_RULE_FILE_CACHE_MAX = 128;

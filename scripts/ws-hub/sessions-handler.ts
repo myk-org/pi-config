@@ -46,6 +46,7 @@ export interface SessionReloadParams {
   force?: boolean;
   includeSessions?: boolean;
   excludeSessionId?: string;
+  includeSessionId?: string;
   timeoutMs?: number;
 }
 
@@ -98,6 +99,7 @@ export function parseSessionReloadParams(raw: Record<string, unknown> | undefine
     force: p.force === true,
     ...(typeof includeRaw === "boolean" ? { includeSessions: includeRaw } : {}),
     excludeSessionId: cleanStr(p.excludeSessionId),
+    includeSessionId: cleanStr(p.includeSessionId),
     ...(typeof p.timeoutMs === "number" && Number.isFinite(p.timeoutMs) && p.timeoutMs > 0
       ? { timeoutMs: p.timeoutMs }
       : {}),
@@ -143,16 +145,17 @@ export function createSessionsHandler(opts: SessionsHandlerOptions = {}): Sessio
     const rawTarget = cleanStr(params.target);
     const project = cleanStr(params.project);
     const excludeSessionId = cleanStr(params.excludeSessionId);
+    const includeSessionId = cleanStr(params.includeSessionId);
     const targetIsAll = rawTarget === "all" || rawTarget === "*";
     const target = targetIsAll ? undefined : rawTarget;
     const all = params.all === true || targetIsAll;
     const force = params.force === true;
     const includeSessions = params.includeSessions;
 
-    if (!sessionId && !name && !target && !all && !project) {
+    if (!sessionId && !name && !target && !all && !project && !includeSessionId) {
       throw makeRpcError(
         "invalid_request",
-        "Specify target, sessionId, name, project, or all: true for session.reload",
+        "Specify target, sessionId, includeSessionId, name, project, or all: true for session.reload",
       );
     }
 
@@ -181,8 +184,17 @@ export function createSessionsHandler(opts: SessionsHandlerOptions = {}): Sessio
     };
 
     const matched: WsHubSessionRecord[] = [];
+    let nameMatched = false;
     for (const record of sessions.values()) {
       if (excludeSessionId && record.sessionId === excludeSessionId) continue;
+      if (includeSessionId && record.sessionId === includeSessionId) {
+        if (record.subagentChild === true) return refuseSubagent(record);
+        if (name && record.cname === name && matchesProject(record)) {
+          nameMatched = true;
+        }
+        matched.push(record);
+        continue;
+      }
       if (sessionId) {
         if (record.sessionId === sessionId && matchesProject(record)) {
           if (record.subagentChild === true) return refuseSubagent(record);
@@ -197,7 +209,10 @@ export function createSessionsHandler(opts: SessionsHandlerOptions = {}): Sessio
         continue;
       }
       if (name) {
-        if (record.cname === name && matchesProject(record)) matched.push(record);
+        if (record.cname === name && matchesProject(record)) {
+          nameMatched = true;
+          matched.push(record);
+        }
         continue;
       }
       if (target) {
@@ -213,59 +228,72 @@ export function createSessionsHandler(opts: SessionsHandlerOptions = {}): Sessio
       }
     }
 
+    if (!sessionId && name && !nameMatched) {
+      matched.length = 0;
+    }
+
     const timeoutMs =
       typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
         ? Math.min(Math.max(200, params.timeoutMs), MAX_RELOAD_RPC_TIMEOUT_MS)
         : DEFAULT_RELOAD_RPC_TIMEOUT_MS;
 
-    const results = await Promise.all(
-      matched.map(async (record): Promise<SessionReloadItemResult> => {
-        const base = {
-          sessionId: record.sessionId,
-          ...(record.cname ? { cname: record.cname } : {}),
-          project: record.project,
+    const dispatchOne = async (record: WsHubSessionRecord): Promise<SessionReloadItemResult> => {
+      const base = {
+        sessionId: record.sessionId,
+        ...(record.cname ? { cname: record.cname } : {}),
+        project: record.project,
+      };
+      try {
+        const ack = await rpcCaller<Record<string, unknown> | null | undefined>(
+          record.sessionId,
+          "session",
+          "reload",
+          { force },
+          { timeoutMs },
+        );
+        const ok = ack?.ok !== false;
+        const reloaded = ack?.reloaded === true;
+        const queued = typeof ack?.queued === "boolean" ? ack.queued : undefined;
+        const mode = typeof ack?.mode === "string" && ack.mode ? ack.mode : undefined;
+        const reason = typeof ack?.reason === "string" && ack.reason ? ack.reason : undefined;
+        return {
+          ...base,
+          ok,
+          reloaded,
+          ...(queued !== undefined ? { queued } : {}),
+          ...(mode ? { mode } : {}),
+          ...(reason ? { reason } : {}),
         };
-        try {
-          const ack = await rpcCaller<Record<string, unknown> | null | undefined>(
-            record.sessionId,
-            "session",
-            "reload",
-            { force },
-            { timeoutMs },
-          );
-          const ok = ack?.ok !== false;
-          const reloaded = ack?.reloaded === true;
-          const queued = typeof ack?.queued === "boolean" ? ack.queued : undefined;
-          const mode = typeof ack?.mode === "string" && ack.mode ? ack.mode : undefined;
-          const reason = typeof ack?.reason === "string" && ack.reason ? ack.reason : undefined;
-          return {
-            ...base,
-            ok,
-            reloaded,
-            ...(queued !== undefined ? { queued } : {}),
-            ...(mode ? { mode } : {}),
-            ...(reason ? { reason } : {}),
-          };
-        } catch (err: any) {
-          const reason =
-            (typeof err?.code === "string" && err.code) ||
-            (err instanceof Error ? err.message : String(err)) ||
-            "reload_failed";
-          log.warn("session_reload_peer_rpc_failed", {
-            sessionId: record.sessionId,
-            cname: record.cname ?? null,
-            project: record.project,
-            reason,
-          });
-          return {
-            ...base,
-            ok: false,
-            reloaded: false,
-            reason,
-          };
-        }
-      }),
-    );
+      } catch (err: any) {
+        const reason =
+          (typeof err?.code === "string" && err.code) ||
+          (err instanceof Error ? err.message : String(err)) ||
+          "reload_failed";
+        log.warn("session_reload_peer_rpc_failed", {
+          sessionId: record.sessionId,
+          cname: record.cname ?? null,
+          project: record.project,
+          reason,
+        });
+        return {
+          ...base,
+          ok: false,
+          reloaded: false,
+          reason,
+        };
+      }
+    };
+
+    let results: SessionReloadItemResult[];
+    if (includeSessionId) {
+      const otherTargets = matched.filter((r) => r.sessionId !== includeSessionId);
+      const selfTargets = matched.filter((r) => r.sessionId === includeSessionId);
+      const otherResults = await Promise.all(otherTargets.map(dispatchOne));
+      const selfResults = await Promise.all(selfTargets.map(dispatchOne));
+      results = [...otherResults, ...selfResults];
+    } else {
+      results = await Promise.all(matched.map(dispatchOne));
+    }
 
     log.info("session_reload_dispatched", {
       matched: matched.length,
@@ -274,6 +302,7 @@ export function createSessionsHandler(opts: SessionsHandlerOptions = {}): Sessio
       force,
       all,
       project: project ?? null,
+      ...(includeSessionId ? { includeSessionId } : {}),
     });
 
     return { ok: true, results };

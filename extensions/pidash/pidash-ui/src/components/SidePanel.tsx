@@ -167,7 +167,18 @@ export function SidePanel({ session, activeTab, onTabChange, onClose, send, onMe
             notify={notify}
           />
         )}
-        {activeTab === "coms" && <ComsPanel sendCmd={sendCmd} sendRaw={send} onMessage={onMessage} notify={notify} sessions={sessions} onWatch={onWatch} />}
+        {activeTab === "coms" && (
+          <ComsPanel
+            sendCmd={sendCmd}
+            sendRaw={send}
+            onMessage={onMessage}
+            notify={notify}
+            sessions={sessions}
+            onWatch={onWatch}
+            sessionId={session.sessionId}
+            sessionActive={session.active && session.subagentChild !== true}
+          />
+        )}
         {activeTab === "memory" && <MemoryPanel sendCmd={sendCmd} onMessage={onMessage} notify={notify} />}
         {activeTab === "mcp" && <McpPanel sendCmd={sendCmd} onMessage={onMessage} notify={notify} />}
         {activeTab === "qa" && <QaPanel sendCmd={sendCmd} onMessage={onMessage} notify={notify} />}

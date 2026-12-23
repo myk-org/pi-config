@@ -16,7 +16,7 @@ When the user asks a question, ONLY answer it. Never modify files, run state-cha
 ## Runtime & Session Tools
 
 Extension tools live in `codemode` namespaces (`memory`, `coms`, `tasks`, `trail`, `runtime`; batchable with `Promise.allSettled`). Rare admin tools
-(`skill_adopt`, `memory_dream`, `memory_consolidate`, `review_status`) are `deferred` (`searchTools` / `describeNamespace`); `ask_user`, `subagent`, and
+(`skill_adopt`, `memory_dream`, `memory_consolidate`, `review_status`) are `deferred`; `ask_user`, `subagent`, and
 `settings_set` are direct tools. Prefer `runtime` tools (`session_status`, `async_status`, `worktree_status`, `daemon_manage`, `settings_get`) over ad-hoc shell
 commands.
 

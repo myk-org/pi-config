@@ -17,6 +17,7 @@ import type { Component } from "@earendil-works/pi-tui";
 import type { AgentOverrideEntry, AgentOverrides, SettingsKeyDef } from "./project-settings.js";
 import { createLogger } from "../shared/logger.js";
 import { isThinkingLevel, THINKING_LEVELS } from "../shared/thinking-levels.js";
+import { wrapFooterHints } from "../shared/tui-overlay-primitives.js";
 
 const stringListLog = createLogger("settings_tui");
 
@@ -57,7 +58,7 @@ export class InputSubmenu implements Component {
       lines.push(truncateToWidth(`  ${line}`, width));
     }
     lines.push("");
-    lines.push(truncateToWidth(`  ${t.fg("dim", "Enter: save · Esc: cancel")}`, width));
+    lines.push(...wrapFooterHints("Enter: save · Esc: cancel", width, { style: (s) => t.fg("dim", s) }));
     return lines;
   }
 
@@ -164,7 +165,7 @@ export class NumberInputSubmenu implements Component {
       lines.push(truncateToWidth(`  ${t.fg("error", `⚠ ${this.error}`)}`, width));
     }
     lines.push("");
-    lines.push(truncateToWidth(`  ${t.fg("dim", "Enter: save · Esc: cancel")}`, width));
+    lines.push(...wrapFooterHints("Enter: save · Esc: cancel", width, { style: (s) => t.fg("dim", s) }));
     return lines;
   }
 
@@ -249,7 +250,7 @@ export class PickerSubmenu implements Component {
       lines.push(truncateToWidth(`  ${line}`, width));
     }
     lines.push("");
-    lines.push(truncateToWidth(`  ${t.fg("dim", "↑↓ navigate · Enter select · Esc cancel · Type to filter")}`, width));
+    lines.push(...wrapFooterHints("↑↓ navigate · Enter select · Esc cancel · Type to filter", width, { style: (s) => t.fg("dim", s) }));
     return lines;
   }
 
@@ -291,7 +292,7 @@ export class SelectSubmenu implements Component {
     }
 
     lines.push("");
-    lines.push(truncateToWidth(`  ${t.fg("dim", "↑↓ navigate · Enter select · Esc cancel")}`, width));
+    lines.push(...wrapFooterHints("↑↓ navigate · Enter select · Esc cancel", width, { style: (s) => t.fg("dim", s) }));
     return lines;
   }
 
@@ -404,7 +405,7 @@ export class AgentOverridesSubmenu implements Component {
       }
 
       lines.push("");
-      lines.push(truncateToWidth(`  ${t.fg("dim", "Type to filter · ↑↓ navigate · Enter edit · d delete · Esc close")}`, width));
+      lines.push(...wrapFooterHints("Type to filter · ↑↓ navigate · Enter edit · d delete · Esc close", width, { style: (s) => t.fg("dim", s) }));
 
     } else if (this.mode === "edit-agent") {
       const agent = this.editingAgent;
@@ -429,7 +430,7 @@ export class AgentOverridesSubmenu implements Component {
       }
 
       lines.push("");
-      lines.push(truncateToWidth(`  ${t.fg("dim", "↑↓ select field · Enter edit · d delete all · Esc back")}`, width));
+      lines.push(...wrapFooterHints("↑↓ select field · Enter edit · d delete all · Esc back", width, { style: (s) => t.fg("dim", s) }));
 
     } else if (this.mode === "edit-picker" && this.pickerSubmenu) {
       return this.pickerSubmenu.render(width);
@@ -446,7 +447,7 @@ export class AgentOverridesSubmenu implements Component {
         lines.push(truncateToWidth(`  ${line}`, width));
       }
       lines.push("");
-      lines.push(truncateToWidth(`  ${t.fg("dim", "Enter: save · Esc: cancel")}`, width));
+      lines.push(...wrapFooterHints("Enter: save · Esc: cancel", width, { style: (s) => t.fg("dim", s) }));
     }
 
     return lines;
@@ -698,7 +699,7 @@ export class StringListSubmenu implements Component {
       const addText = this.selectedIndex === this.entries.length ? t.fg("accent", addLabel) : t.fg("dim", addLabel);
       lines.push(truncateToWidth(`  ${addCursor} ${addText}`, width));
       lines.push("");
-      lines.push(truncateToWidth(`  ${t.fg("dim", "↑↓ navigate · Enter edit/add · d delete · Esc save & close")}`, width));
+      lines.push(...wrapFooterHints("↑↓ navigate · Enter edit/add · d delete · Esc save & close", width, { style: (s) => t.fg("dim", s) }));
     } else {
       const verb = this.editIndex === -1 ? `Add ${itemNoun}` : `Edit ${itemNoun}`;
       lines.push(truncateToWidth(`  ${t.fg("text", verb)}`, width));
@@ -708,7 +709,7 @@ export class StringListSubmenu implements Component {
         lines.push(truncateToWidth(`  ${line}`, width));
       }
       lines.push("");
-      lines.push(truncateToWidth(`  ${t.fg("dim", "Enter: save · Esc: cancel")}`, width));
+      lines.push(...wrapFooterHints("Enter: save · Esc: cancel", width, { style: (s) => t.fg("dim", s) }));
     }
 
     return lines;

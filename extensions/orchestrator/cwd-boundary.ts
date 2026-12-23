@@ -31,9 +31,9 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
 import { formatDecisionModelAttribution } from "../shared/decision-model.js";
 import { createLogger, type Logger } from "../shared/logger.js";
+import { resolvePackageRoot } from "../shared/package-root.js";
 import {
   extractCommandSubstitutionsWithOffsets,
   findBalancedCommandSubstEnd,
@@ -58,6 +58,7 @@ import {
 } from "./settings-authority.js";
 import {
   expandHomePath,
+  expandReadToolPathCandidates,
   isPathInsideFolder,
   normalizeToolPath,
   resolveCanonicalPath,
@@ -939,7 +940,7 @@ export function resolveCwdBoundaryRoot(
   return canonicalCwd;
 }
 
-const PI_CONFIG_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const PI_CONFIG_ROOT = resolvePackageRoot(import.meta.url);
 const PI_BASH_SPILL_LOG_RE = /^\/tmp\/pi-bash-[^/]+\.log$/;
 const SAFE_DEV_PATH_RE = /^\/dev\/(null|stdin|stdout|stderr|zero|urandom|random|fd\/\d+)$/;
 
@@ -4868,17 +4869,29 @@ function collectOutsideTargets(
 
   switch (toolName) {
     case "read":
-      if (typeof input.path === "string") checkPath(input.path, false, "pi-internal");
+      if (typeof input.path === "string") {
+        for (const candidate of expandReadToolPathCandidates(input.path)) {
+          checkPath(candidate, false, "pi-internal");
+        }
+      }
       break;
     case "write":
-    case "edit":
       if (typeof input.path === "string") checkPath(input.path, false, "none");
+      break;
+    case "edit":
+      if (typeof input.path === "string") {
+        for (const candidate of expandReadToolPathCandidates(input.path)) {
+          checkPath(candidate, false, "none");
+        }
+      }
       break;
     case "ls":
     case "grep":
     case "find":
       if (typeof input.path === "string" && input.path.trim() !== "") {
-        checkPath(input.path, true, "installed-skill-or-bundled");
+        for (const candidate of expandReadToolPathCandidates(input.path)) {
+          checkPath(candidate, true, "installed-skill-or-bundled");
+        }
       }
       break;
     case "bash": {

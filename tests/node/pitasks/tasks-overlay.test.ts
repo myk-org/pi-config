@@ -303,10 +303,8 @@ describe("openTasksOverlay multi-select (#1087)", () => {
 
 	it("d opens one shared note dialog applying the note to selected user tasks, or completes without one on blank Enter", async () => {
 		// Row order from sortTaskRows: #1 (pending, user), #2 (pending, llm), #3 (pending, llm).
-		const { ctx, openedCount, notifications, frames } = makeTasksCtx([
-			[" ", "j", " ", "d"],
-			["verified live in Kitty", "\n"],
-			["close"],
+		const { ctx, openedCount, notifications, lastFrames } = makeTasksCtx([
+			[" ", "j", " ", "d", "verified live in Kitty", "\r", "close"],
 		]);
 		const tasks = [
 			task({ id: "1", status: "pending", assignee: "user", subject: "owner work" }),
@@ -335,20 +333,18 @@ describe("openTasksOverlay multi-select (#1087)", () => {
 			(batch, note) => { bulkNotices.push({ tasks: batch, note }); return true; },
 		);
 		await openTasksOverlay(ctx, deps);
-		assert.equal(openedCount(), 3, "list -> single shared note dialog -> reopened list");
+		assert.equal(openedCount(), 1, "list -> in-overlay note input -> back to list in one session");
 		assert.deepEqual(completed, [
 			{ id: "1", by: "user", note: "verified live in Kitty" },
 			{ id: "2", by: "user", note: undefined },
 		]);
 		assert.deepEqual(bulkNotices, [{ tasks: [{ id: "1", subject: "owner work" }], note: "verified live in Kitty" }]);
 		assert.deepEqual(notifications, [{ message: "completed 2 tasks", level: "info" }]);
-		assert.match(frames[2].join("\n"), /ℹ completed 2 tasks/, "reopened list shows inline completion banner");
-		assert.doesNotMatch(frames[2].join("\n"), /2 selected/, "reopened list clears selection after completion");
+		assert.match(lastFrames[0], /ℹ completed 2 tasks/, "list shows inline completion banner after note submit");
+		assert.doesNotMatch(lastFrames[0], /2 selected/, "list clears selection after completion");
 
 		const { ctx: blankCtx, openedCount: blankOpened } = makeTasksCtx([
-			[" ", "j", " ", "d"],
-			["\n"],
-			["close"],
+			[" ", "j", " ", "d", "\r", "close"],
 		]);
 		const blankTasks = [
 			task({ id: "1", status: "pending", assignee: "user", subject: "owner 1" }),
@@ -376,16 +372,14 @@ describe("openTasksOverlay multi-select (#1087)", () => {
 			(batch, note) => { blankNotices.push({ ids: batch.map((t) => t.id), note }); return true; },
 		);
 		await openTasksOverlay(blankCtx, blankDeps);
-		assert.equal(blankOpened(), 3);
+		assert.equal(blankOpened(), 1);
 		assert.deepEqual(blankCompleted, [{ id: "1", note: undefined }, { id: "2", note: undefined }]);
 		assert.deepEqual(blankNotices, [{ ids: ["1", "2"], note: undefined }]);
 	});
 
 	it("d cancels bulk user-task completion on Esc while preserving multi-selection", async () => {
-		const { ctx, openedCount, frames, notifications } = makeTasksCtx([
-			[" ", "j", " ", "d"],
-			["\x1b"],
-			["close"],
+		const { ctx, openedCount, lastFrames, notifications } = makeTasksCtx([
+			[" ", "j", " ", "d", "\x1b", "close"],
 		]);
 		const tasks = [
 			task({ id: "1", status: "pending", assignee: "user", subject: "owner 1" }),
@@ -399,10 +393,10 @@ describe("openTasksOverlay multi-select (#1087)", () => {
 			update: () => { writes++; return undefined; },
 		});
 		await openTasksOverlay(ctx, deps);
-		assert.equal(openedCount(), 3);
+		assert.equal(openedCount(), 1);
 		assert.equal(writes, 0, "Esc cancels without modifying any task");
 		assert.deepEqual(notifications, []);
-		assert.match(frames[2].join("\n"), /2 selected/, "multi-selection survives Esc cancel");
+		assert.match(lastFrames[0], /2 selected/, "multi-selection survives Esc cancel");
 	});
 
 	it("bulkTaskCompletionNotice appends a shared note to the combined owner report", () => {
@@ -422,7 +416,7 @@ describe("openTasksOverlay multi-select (#1087)", () => {
 	});
 
 	it("d sends one combined owner notice for multiple selected user tasks (#1391)", async () => {
-		const { ctx } = makeTasksCtx([[" ", "j", " ", "d"], ["\n"], ["close"]]);
+		const { ctx, openedCount } = makeTasksCtx([[" ", "j", " ", "d", "\r", "close"]]);
 		const tasks = [
 			task({ id: "1", status: "pending", assignee: "user", subject: "first owner step" }),
 			task({ id: "2", status: "pending", assignee: "user", subject: "second owner step" }),
@@ -445,6 +439,7 @@ describe("openTasksOverlay multi-select (#1087)", () => {
 			(batch) => { bulkNotices.push(batch); return true; },
 		);
 		await openTasksOverlay(ctx, deps);
+		assert.equal(openedCount(), 1);
 		assert.deepEqual(singleNotices, [], "bulk d must not fire per-task notices");
 		assert.deepEqual(bulkNotices, [[
 			{ id: "1", subject: "first owner step" },
@@ -457,8 +452,8 @@ describe("openTasksOverlay multi-select (#1087)", () => {
 		assert.match(combined.content, /#2 "second owner step"/);
 	});
 
-	it("d surfaces owner-notice submission failure in the reopened inline banner (#1391)", async () => {
-		const { ctx, notifications, frames } = makeTasksCtx([[" ", "j", " ", "d"], ["\n"], ["close"]]);
+	it("d surfaces owner-notice submission failure in the inline banner (#1391)", async () => {
+		const { ctx, openedCount, notifications, lastFrames } = makeTasksCtx([[" ", "j", " ", "d", "\r", "close"]]);
 		const tasks = [
 			task({ id: "1", status: "pending", assignee: "user", subject: "owner step" }),
 			task({ id: "2", status: "pending", assignee: "llm", subject: "agent step" }),
@@ -479,14 +474,15 @@ describe("openTasksOverlay multi-select (#1087)", () => {
 			() => false,
 		);
 		await openTasksOverlay(ctx, deps);
+		assert.equal(openedCount(), 1);
 		assert.equal(notifications.length, 1);
 		assert.equal(notifications[0].level, "warning");
 		assert.match(notifications[0].message, /completed 2 tasks — owner notice failed to submit/);
-		assert.match(frames[2].join("\n"), /⚠ completed 2 tasks — owner notice failed to submit/);
+		assert.match(lastFrames[0], /⚠ completed 2 tasks — owner notice failed to submit/);
 	});
 
 	it("d reports a concurrently deleted or throwing task as failed instead of completed (#1391)", async () => {
-		const { ctx, notifications } = makeTasksCtx([[" ", "j", " ", "d"], ["\n"], ["close"]]);
+		const { ctx, openedCount, notifications } = makeTasksCtx([[" ", "j", " ", "d", "\r", "close"]]);
 		const tasks = [
 			task({ id: "1", status: "pending", assignee: "user", subject: "vanished before lock" }),
 			task({ id: "2", status: "pending", assignee: "llm", subject: "still present" }),
@@ -509,10 +505,11 @@ describe("openTasksOverlay multi-select (#1087)", () => {
 			(batch) => { notifiedBatches.push(batch); return true; },
 		);
 		await openTasksOverlay(ctx, deps);
+		assert.equal(openedCount(), 1);
 		assert.deepEqual(notifiedBatches, [], "deleted user task must not trigger owner notice");
 		assert.deepEqual(notifications, [{ message: "completed 1 of 2 tasks — failed: #1", level: "warning" }]);
 
-		const { ctx: throwCtx, notifications: throwNotifications } = makeTasksCtx([[" ", "j", " ", "d", "close"]]);
+		const { ctx: throwCtx, openedCount: throwOpened, notifications: throwNotifications } = makeTasksCtx([[" ", "j", " ", "d", "close"]]);
 		const throwCompleted: string[] = [];
 		await openTasksOverlay(throwCtx, {
 			listTasks: () => [task({ id: "1", status: "pending" }), task({ id: "2", status: "pending" })],
@@ -525,6 +522,7 @@ describe("openTasksOverlay multi-select (#1087)", () => {
 			createTask: () => "99",
 			updateTaskSubject: () => true,
 		});
+		assert.equal(throwOpened(), 1);
 		assert.deepEqual(throwCompleted, ["2"]);
 		assert.deepEqual(throwNotifications, [{ message: "completed 1 of 2 tasks — failed: #1", level: "warning" }]);
 	});
@@ -568,10 +566,8 @@ describe("openTasksOverlay multi-select (#1087)", () => {
 	});
 
 	it("preserves multi-selection across Enter -> detail -> Esc in openTasksOverlay", async () => {
-		const { ctx, notifications } = makeTasksCtx([
-			[" ", "j", " ", "\r"],
-			["\x1b"],
-			["d", "close"],
+		const { ctx, openedCount, notifications } = makeTasksCtx([
+			[" ", "j", " ", "\r", "\x1b", "d", "close"],
 		]);
 		const completed: string[] = [];
 		await openTasksOverlay(ctx, {
@@ -584,20 +580,23 @@ describe("openTasksOverlay multi-select (#1087)", () => {
 			createTask: () => "99",
 			updateTaskSubject: () => true,
 		});
+		assert.equal(openedCount(), 1);
 		assert.deepEqual(completed, ["1", "2"]);
 		assert.deepEqual(notifications, [{ message: "completed 2 tasks", level: "info" }]);
 	});
 });
 
 /**
- * An empty board has no row to press `n` on: `openTasksOverlay` must open the create dialog
- * itself. `ctx.ui.custom` is mocked so the real list overlay and the real input dialog receive
- * the keystrokes (#1089).
+ * An empty board has no row to press `n` on: `openTasksOverlay` pushes the Add form directly
+ * inside the single overlay session (#1089). `ctx.ui.custom` is mocked so the real list overlay
+ * and stacked views receive the keystrokes.
  */
 function makeTasksCtx(opens: string[][]) {
 	const notifications: Array<{ message: string; level: string | undefined }> = [];
 	/** Rendered frame of every list that opened — the footer is asserted through what is drawn. */
 	const frames: Array<readonly string[]> = [];
+	/** Every rendered frame captured across the session (onOpen and before each key). */
+	const frameLog: string[] = [];
 	/** Last rendered frame of each open before close — captures inline feedback banners. */
 	const lastFrames: string[] = [];
 	/** How many keys each open had received when it closed — tells a key that closed the list
@@ -613,10 +612,14 @@ function makeTasksCtx(opens: string[][]) {
 			onOpen: (component) => {
 				const rendered = component.render?.(100) ?? [];
 				frames.push(rendered);
-				lastFrames[idx] = rendered.join("\n");
+				const joined = rendered.join("\n");
+				lastFrames[idx] = joined;
+				frameLog.push(joined);
 			},
 			onKey: (_key, _delivered, component) => {
-				lastFrames[idx] = (component.render?.(100) ?? []).join("\n");
+				const joined = (component.render?.(100) ?? []).join("\n");
+				lastFrames[idx] = joined;
+				frameLog.push(joined);
 			},
 			onClose: (delivered) => { closeAfterKeys.push(delivered); },
 		});
@@ -626,7 +629,7 @@ function makeTasksCtx(opens: string[][]) {
 		input: async () => undefined,
 		custom,
 	});
-	return { ctx, notifications, openedCount: () => opened, frames, lastFrames, closeAfterKeys };
+	return { ctx, notifications, openedCount: () => opened, frames, frameLog, lastFrames, closeAfterKeys };
 }
 
 function inMemoryStore(initial: Task[] = []) {
@@ -638,7 +641,19 @@ function inMemoryStore(initial: Task[] = []) {
 		store: {
 			list: () => tasks,
 			get: (id: string) => tasks.find((t) => t.id === id),
-			create: (subject: string) => { created.push(subject); const next = task({ id: String(tasks.length + 1), subject, status: "pending" }); tasks.push(next); return { id: next.id }; },
+			create: (
+				subject: string,
+				_description?: string,
+				_createdBy?: Task["createdBy"],
+				_activeForm?: string,
+				_metadata?: Record<string, any>,
+				assignee: Task["assignee"] = "llm",
+			) => {
+				created.push(subject);
+				const next = task({ id: String(tasks.length + 1), subject, status: "pending", assignee });
+				tasks.push(next);
+				return { id: next.id };
+			},
 			update: (id: string, fields: StoreUpdateFields) => {
 				const current = tasks.find((t) => t.id === id);
 				if (current && fields.status && fields.status !== "deleted") current.status = fields.status;
@@ -649,54 +664,143 @@ function inMemoryStore(initial: Task[] = []) {
 }
 
 describe("openTasksOverlay first task (#1089)", () => {
-	it("creates the first task when the board is empty, and a cancel or blank line creates nothing", async () => {
-		const { ctx, openedCount } = makeTasksCtx([["first task", "\n"], ["llm", "\n"]]);
+	it("creates the first task when the board is empty, and a cancel or blank save creates nothing", async () => {
+		const { ctx, openedCount, lastFrames } = makeTasksCtx([["\r", "first task", "\r", "\x13", "close"]]);
 		const memory = inMemoryStore();
 		await openTasksOverlay(ctx, tasksOverlayDeps(memory.store));
 		assert.deepEqual(memory.created, ["first task"]);
-		assert.equal(memory.tasks.length, 1, "the created task is visible to the next list");
-		assert.equal(openedCount(), 3, "assignee prompt precedes reopening the list");
+		assert.equal(memory.tasks.length, 1, "the created task is visible on the popped list");
+		assert.equal(memory.tasks[0].assignee, "llm");
+		assert.equal(openedCount(), 1, "empty-board form and list run in one overlay session");
+		assert.match(lastFrames[0], /first task/);
 
 		const { ctx: cancelCtx, openedCount: cancelOpened } = makeTasksCtx([["\x1b"]]);
 		const cancelled = inMemoryStore();
 		await openTasksOverlay(cancelCtx, tasksOverlayDeps(cancelled.store));
 		assert.deepEqual(cancelled.created, []);
 		assert.equal(cancelled.tasks.length, 0);
-		assert.equal(cancelOpened(), 1, "a cancel must not loop");
+		assert.equal(cancelOpened(), 1, "a cancel closes cleanly and must not loop");
 
-		const { ctx: blankCtx } = makeTasksCtx([["\n"]]);
+		const { ctx: blankCtx, openedCount: blankOpened, frameLog: blankFrames } = makeTasksCtx([["\x13", "\x1b"]]);
 		const blank = inMemoryStore();
 		await openTasksOverlay(blankCtx, tasksOverlayDeps(blank.store));
 		assert.deepEqual(blank.created, []);
+		assert.equal(blankOpened(), 1);
+		assert.ok(blankFrames.some((f) => /⚠ Required/.test(f)), "blank Ctrl+S shows inline required error");
+	});
+});
+
+describe("openTasksOverlay Add form (InOverlayFormView)", () => {
+	it("blocks Ctrl+S on blank Subject with ⚠ Required", async () => {
+		const { ctx, openedCount, frameLog } = makeTasksCtx([["n", "\x13", "\x1b", "close"]]);
+		const memory = inMemoryStore([task({ id: "1", subject: "existing" })]);
+		await openTasksOverlay(ctx, tasksOverlayDeps(memory.store));
+		assert.equal(openedCount(), 1);
+		assert.ok(frameLog.some((f) => /⚠ Required/.test(f)), "blank Subject blocks Ctrl+S with ⚠ Required");
+		assert.deepEqual(memory.created, []);
+		assert.equal(memory.tasks.length, 1);
+	});
+
+	it("creates task after fixing a blank Subject validation error", async () => {
+		const { ctx, openedCount, lastFrames, notifications } = makeTasksCtx([
+			["n", "\x13", "\r", "ship overlay form", "\r", "\x13", "close"],
+		]);
+		const memory = inMemoryStore([task({ id: "1", subject: "existing" })]);
+		await openTasksOverlay(ctx, tasksOverlayDeps(memory.store));
+		assert.equal(openedCount(), 1);
+		const created = memory.tasks.find((t) => t.subject === "ship overlay form");
+		assert.ok(created, "task created after fixing Subject and pressing Ctrl+S");
+		assert.equal(created.assignee, "llm");
+		assert.ok(notifications.some((n) => n.message === `Created task #${created.id}.`));
+		assert.match(lastFrames[0], /ship overlay form/);
+
+		// With mine: true, default Assignee is "user".
+		const { ctx: mineCtx, openedCount: mineOpened } = makeTasksCtx([
+			["n", "\x13", "\r", "owner follow-up", "\r", "\x13", "close"],
+		]);
+		const mineMemory = inMemoryStore([task({ id: "1", subject: "existing", assignee: "user" })]);
+		await openTasksOverlay(mineCtx, tasksOverlayDeps(mineMemory.store), { mine: true });
+		assert.equal(mineOpened(), 1);
+		assert.equal(mineMemory.tasks.find((t) => t.subject === "owner follow-up")?.assignee, "user");
+	});
+
+	it("discards typed Subject on Esc without creating a task and returns to the list", async () => {
+		const { ctx, openedCount, lastFrames } = makeTasksCtx([
+			["n", "\r", "discarded draft", "\r", "\x1b", "close"],
+		]);
+		const memory = inMemoryStore([task({ id: "1", subject: "keep me" })]);
+		await openTasksOverlay(ctx, tasksOverlayDeps(memory.store));
+		assert.equal(openedCount(), 1);
+		assert.deepEqual(memory.created, []);
+		assert.equal(memory.tasks.length, 1);
+		assert.match(lastFrames[0], /keep me/);
+		assert.doesNotMatch(lastFrames[0], /discarded draft/);
+	});
+
+	it("switches Assignee from llm to user (you) and saves via [ Create Task ] row", async () => {
+		// Field 0: Subject -> edit & commit; j -> Field 1: Assignee -> Space toggles llm -> user (you);
+		// j -> [ Create Task ] action row -> Enter saves and pops back to the list.
+		const { ctx, openedCount, frameLog, lastFrames } = makeTasksCtx([
+			["n", "\r", "review PR live", "\r", "j", " ", "j", "\r", "close"],
+		]);
+		const memory = inMemoryStore([task({ id: "1", subject: "agent work", assignee: "llm" })]);
+		await openTasksOverlay(ctx, tasksOverlayDeps(memory.store));
+		assert.equal(openedCount(), 1);
+		assert.ok(frameLog.some((f) => /‹ you ›/.test(f)), "Assignee select shows toggled label `you`");
+		assert.ok(frameLog.some((f) => /\[ Create Task \]/.test(f)), "explicit save row rendered");
+		const created = memory.tasks.find((t) => t.subject === "review PR live");
+		assert.ok(created);
+		assert.equal(created.assignee, "user");
+		assert.match(lastFrames[0], /\[you\] review PR live/);
 	});
 });
 
 describe("openTasksOverlay edit prefill (#1089)", () => {
-	it("opens the edit dialog on the current subject, writes nothing when unchanged, and acts on the focused row when nothing is selected", async () => {
-		// 1st open: the list, `e` on the focused row. 2nd: the subject dialog, typed onto the
-		// prefill. A placeholder-only dialog would submit " x", not "wire the overlay x".
-		const { ctx } = makeTasksCtx([["e"], [" x", "\n"]]);
+	it("opens the edit input on the current subject, writes nothing when unchanged, and acts on the focused row when nothing is selected", async () => {
+		// `e` pushes InOverlayInputView prefilled with the current subject; typing appends to it.
+		const { ctx, openedCount } = makeTasksCtx([["e", " x", "\r", "close"]]);
 		const memory = inMemoryStore([task({ id: "3", subject: "wire the overlay" })]);
 		const updates: Array<[string, string]> = [];
 		await openTasksOverlay(ctx, tasksOverlayDeps({
 			...memory.store,
 			update: (id, fields) => { if ("subject" in fields) updates.push([id, fields.subject]); },
 		}));
+		assert.equal(openedCount(), 1);
 		assert.deepEqual(updates, [["3", "wire the overlay x"]]);
 
-		const { ctx: unchangedCtx } = makeTasksCtx([["e"], ["\n"]]);
+		const { ctx: unchangedCtx, openedCount: unchangedOpened } = makeTasksCtx([["e", "\r", "close"]]);
 		const unchanged = inMemoryStore([task({ id: "3", subject: "wire the overlay" })]);
 		let writes = 0;
 		await openTasksOverlay(unchangedCtx, tasksOverlayDeps({
 			...unchanged.store,
 			update: () => { writes++; },
 		}));
+		assert.equal(unchangedOpened(), 1);
 		assert.equal(writes, 0);
 
-		const { ctx: focusedCtx, openedCount } = makeTasksCtx([["e"], ["\n"]]);
+		const { ctx: focusedCtx, openedCount: focusedOpened, frameLog: focusedFrames } = makeTasksCtx([["e", "\r", "close"]]);
 		const focused = inMemoryStore([task({ id: "3", subject: "wire the overlay" })]);
 		await openTasksOverlay(focusedCtx, tasksOverlayDeps(focused.store));
-		assert.equal(openedCount(), 3, "the edit dialog opened, then the list re-opened");
+		assert.equal(focusedOpened(), 1, "edit view and list stay in one overlay session");
+		assert.ok(focusedFrames.some((f) => /Edit #3 subject/.test(f)), "edit input opened for focused row #3");
+	});
+
+	it("shows inline error ⚠ Subject cannot be empty on blank submit and cancels on Esc without modifying task", async () => {
+		// `e` opens prefilled input -> Ctrl+U clears -> Enter triggers inline validation -> Esc pops back.
+		const { ctx, openedCount, frameLog } = makeTasksCtx([["e", "\x15", "\r", "\x1b", "close"]]);
+		const memory = inMemoryStore([task({ id: "3", subject: "wire the overlay" })]);
+		let writes = 0;
+		await openTasksOverlay(ctx, tasksOverlayDeps({
+			...memory.store,
+			update: () => { writes++; },
+		}));
+		assert.equal(openedCount(), 1);
+		assert.ok(
+			frameLog.some((f) => /⚠ Subject cannot be empty/.test(f)),
+			"blank subject submit renders inline validation error",
+		);
+		assert.equal(writes, 0, "Esc cancels without writing");
+		assert.equal(memory.tasks[0].subject, "wire the overlay");
 	});
 });
 
@@ -782,16 +886,17 @@ describe("openTasksOverlay multi-select start and done (#1392)", () => {
 		assert.match(blockedNotifications.at(-1)?.message ?? "", /open blockers/i);
 	});
 
-	it("completes all Space-selected tasks on d, opening one shared note dialog for user-assigned rows", async () => {
+	it("completes all Space-selected tasks on d, opening one shared note input for user-assigned rows", async () => {
 		// selectTaskRows sorts pending rows (#1 user, #3 llm) above in_progress (#2 llm);
-		// including a user-assigned task opens one shared optional-note dialog (blank Enter skips note).
-		const { ctx, notifications } = makeTasksCtx([[" ", "j", " ", "d"], ["\n"], ["close"]]);
+		// including a user-assigned task pushes one shared optional-note input (blank Enter skips note).
+		const { ctx, openedCount, notifications } = makeTasksCtx([[" ", "j", " ", "d", "\r", "close"]]);
 		const memory = inMemoryStore([
 			task({ id: "1", status: "pending", assignee: "user" }),
 			task({ id: "2", status: "in_progress", assignee: "llm" }),
 			task({ id: "3", status: "pending", assignee: "llm" }),
 		]);
 		await openTasksOverlay(ctx, tasksOverlayDeps(memory.store));
+		assert.equal(openedCount(), 1);
 		assert.equal(memory.tasks[0].status, "completed");
 		assert.equal(memory.tasks[2].status, "completed");
 		assert.equal(memory.tasks[1].status, "in_progress");

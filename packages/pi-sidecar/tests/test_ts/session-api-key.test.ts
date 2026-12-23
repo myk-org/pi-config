@@ -49,8 +49,15 @@ describe("session API key", () => {
     store = new SessionStore({ runtime: new PiProviderRuntime({ modelRuntime: runtime, legacyAmbientProviders }) });
   });
   after(async () => {
-    await store?.disposeAll();
-    if (cwd) rmSync(cwd, { recursive: true, force: true });
+    try {
+      await store?.disposeAll();
+    } finally {
+      try {
+        await runtime?.dispose();
+      } finally {
+        if (cwd) rmSync(cwd, { recursive: true, force: true });
+      }
+    }
   });
 
   it("keeps auth exception frames without logging credential-bearing messages", async () => {
@@ -140,8 +147,10 @@ describe("session API key", () => {
     const modelsPath = join(cwd, "models.json");
     writeFileSync(modelsPath, JSON.stringify({ providers: Object.fromEntries(ids.map((id) => [id, { modelOverrides: { local: { name: "Overlay" } } }])) }));
     const overlaidRuntime = await ModelRuntime.create({ modelsPath, authPath: join(cwd, "overlaid-auth.json"), refreshOnCreate: false });
-    const overlaidStore = new SessionStore({ runtime: new PiProviderRuntime({ modelRuntime: overlaidRuntime }) });
+    let createdOverlaidStore: SessionStore | undefined;
     try {
+      const overlaidStore = new SessionStore({ runtime: new PiProviderRuntime({ modelRuntime: overlaidRuntime }) });
+      createdOverlaidStore = overlaidStore;
       for (const provider of ids) {
         const native = fauxProvider({ provider, models: [{ id: "local" }] });
         native.provider.auth = { apiKey: makeAmbientLoginAuth(provider) };
@@ -153,8 +162,15 @@ describe("session API key", () => {
           (error: any) => error.statusCode === 400 && /session API key/.test(error.message) && !error.message.includes(secret));
       }
     } finally {
-      await overlaidStore.disposeAll();
-      rmSync(modelsPath, { force: true });
+      try {
+        await createdOverlaidStore?.disposeAll();
+      } finally {
+        try {
+          await overlaidRuntime.dispose();
+        } finally {
+          rmSync(modelsPath, { force: true });
+        }
+      }
     }
   });
 
@@ -183,15 +199,25 @@ describe("session API key", () => {
     const vertex = fauxProvider({ provider: "google-vertex-claude", models: [] });
     vertex.provider.auth = { apiKey: "$GOOGLE_CLOUD_PROJECT" } as never; // pragma: allowlist secret — synthetic env-var ref, not a credential
     const isolatedRuntime = await ModelRuntime.create({ modelsPath: null, authPath: join(cwd, "isolated-auth.json"), refreshOnCreate: false });
-    const isolatedLegacy = new WeakSet<Provider>();
-    const isolatedStore = new SessionStore({
-      runtime: new PiProviderRuntime({ modelRuntime: isolatedRuntime, legacyAmbientProviders: isolatedLegacy }),
-    });
-    snapshotLegacyAmbientProviders([{ provider: vertex.provider, extensionPath: vertexPath }], isolatedLegacy);
-    isolatedRuntime.registerNativeProvider(vertex.provider);
-    assert.equal((await isolatedStore.getProviderStatus("google-vertex-claude")).supportsSessionApiKey, false);
-    await assert.rejects(() => isolatedStore.create({ provider: "google-vertex-claude", model: "missing", systemPrompt: "hi", cwd, apiKey: secret }),
-      (error: any) => error.statusCode === 400 && /not found for provider/.test(error.message));
+    let createdIsolatedStore: SessionStore | undefined;
+    try {
+      const isolatedLegacy = new WeakSet<Provider>();
+      const isolatedStore = new SessionStore({
+        runtime: new PiProviderRuntime({ modelRuntime: isolatedRuntime, legacyAmbientProviders: isolatedLegacy }),
+      });
+      createdIsolatedStore = isolatedStore;
+      snapshotLegacyAmbientProviders([{ provider: vertex.provider, extensionPath: vertexPath }], isolatedLegacy);
+      isolatedRuntime.registerNativeProvider(vertex.provider);
+      assert.equal((await isolatedStore.getProviderStatus("google-vertex-claude")).supportsSessionApiKey, false);
+      await assert.rejects(() => isolatedStore.create({ provider: "google-vertex-claude", model: "missing", systemPrompt: "hi", cwd, apiKey: secret }),
+        (error: any) => error.statusCode === 400 && /not found for provider/.test(error.message));
+    } finally {
+      try {
+        await createdIsolatedStore?.disposeAll();
+      } finally {
+        await isolatedRuntime.dispose();
+      }
+    }
   });
 
   const registerGenericOverLegacy = () => {

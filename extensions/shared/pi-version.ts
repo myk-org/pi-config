@@ -9,14 +9,14 @@ declare const require: NodeRequire | undefined;
 /**
  * Minimum pi version required by this pi-config version.
  *
- * 1.8.0: `pi.appendUsage()` off-transcript usage accounting, native Google
- * `MALFORMED_RESPONSE` retries, and Pi 1.8 `ExtensionAPI` guarantees
- * (no pre-floor compatibility shims).
+ * 1.11.0: Pi 1.10+ `codemode` `reachesTools` semantics, Pi 1.11 path/runtime
+ * APIs, and `ExtensionAPI` guarantees (no pre-floor compatibility shims).
  */
-export const MIN_PI_VERSION = "1.8.0";
+export const MIN_PI_VERSION = "1.11.0";
 
 const PI_PACKAGE_NAME = "@earendil-works/pi-coding-agent";
 const SEMVER_RE = /^\d+(?:\.\d+){0,2}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const LOADER_PI_VERSION_KEY = Symbol.for("pi-config.loaderPiVersion");
 
 export interface PiVersionCheckResult {
   ok: boolean;
@@ -35,6 +35,19 @@ export interface PiVersionDetectionOptions {
 
 let cachedVersion: string | null | undefined = undefined;
 let testVersionResolver: (() => string | null) | null = null;
+
+function readGlobalLoaderPiVersion(): string | null {
+  return normalizeSemverCandidate((globalThis as Record<symbol, unknown>)[LOADER_PI_VERSION_KEY]);
+}
+
+function writeGlobalLoaderPiVersion(version: string | null): void {
+  const g = globalThis as Record<symbol, unknown>;
+  if (version === null) {
+    delete g[LOADER_PI_VERSION_KEY];
+  } else {
+    g[LOADER_PI_VERSION_KEY] = version;
+  }
+}
 
 function normalizeSemverCandidate(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -78,21 +91,30 @@ function readPiVersionFromEntrypoint(argv1: string): string | null {
 /**
  * Read `VERSION` from the `@earendil-works/pi-coding-agent` module injected by
  * Pi's extension loader (`jiti` `_aliases` in Node mode, `VIRTUAL_MODULES` in
- * compiled binaries).
+ * compiled binaries, or via `setLoaderPiVersion()` from an async ESM bridge).
  *
  * Intentionally does NOT use Node's `createRequire(import.meta.url)` or
  * extension-relative disk probes, which would read `pi-config`'s own local
  * `node_modules` copy instead of the running Pi host process. Under native ESM
- * (outside Pi's loader), ambient `require` is undefined and this returns `null`.
+ * without an ambient `require`, falls back to `loaderModuleVersion`.
  */
 function readPiLoaderModuleVersion(): string | null {
-  if (typeof require !== "function") return null;
-  try {
-    const mod = require(PI_PACKAGE_NAME) as { VERSION?: unknown } | undefined;
-    return normalizeSemverCandidate(mod?.VERSION);
-  } catch {
-    return null;
+  if (typeof require === "function") {
+    try {
+      const mod = require(PI_PACKAGE_NAME) as { VERSION?: unknown } | undefined;
+      const version = normalizeSemverCandidate(mod?.VERSION);
+      if (version) return version;
+    } catch {
+      // Fall through to globalThis-bridged loaderPiVersion.
+    }
   }
+  return readGlobalLoaderPiVersion();
+}
+
+/** Register Pi's `VERSION` from an async ESM loader bridge (for native ESM entrypoints). */
+export function setLoaderPiVersion(version: unknown): void {
+  writeGlobalLoaderPiVersion(normalizeSemverCandidate(version));
+  cachedVersion = undefined;
 }
 
 /**
@@ -155,7 +177,7 @@ export function getPiVersion(options?: PiVersionDetectionOptions): string | null
   if (testVersionResolver !== null) {
     return normalizeSemverCandidate(testVersionResolver());
   }
-  if (cachedVersion === undefined) {
+  if (cachedVersion === undefined || (cachedVersion === null && readGlobalLoaderPiVersion() !== null)) {
     cachedVersion = detectRuntimePiVersion();
   }
   return cachedVersion;
@@ -165,6 +187,7 @@ export function getPiVersion(options?: PiVersionDetectionOptions): string | null
 export function resetPiVersionCache(): void {
   cachedVersion = undefined;
   testVersionResolver = null;
+  writeGlobalLoaderPiVersion(null);
 }
 
 /** Override runtime Pi version resolution in unit tests; pass `null` to restore. */
@@ -235,7 +258,7 @@ export function formatMinPiVersionError(versionCheck: { installed: string | null
 }
 
 /**
- * Enforce `MIN_PI_VERSION` at extension load before registering any Pi 1.8.0+ APIs.
+ * Enforce `MIN_PI_VERSION` at extension load before registering any Pi 1.11.0+ APIs.
  * Fails closed both when installed Pi is below `MIN_PI_VERSION` and when the running
  * Pi version cannot be determined, so older installs get an actionable upgrade error
  * regardless of which standalone extension Pi loads first.

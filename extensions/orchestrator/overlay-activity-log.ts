@@ -26,6 +26,7 @@ import {
   matchesOverlayKey,
   normalizeOverlayKey,
   padAnsi,
+  wrapFooterHints,
   type OverlayNotice,
   type OverlayNoticeLevel,
   type OverlayNotify,
@@ -815,10 +816,18 @@ export class OverlayActivityView implements Component {
     });
 
     const rows = this.tui.terminal.rows || 30;
-    const extraChrome = (this.notice ? 1 : 0) + (this.searchMode || this.search ? 1 : 0);
-    const bodyHeight = Math.max(5, rows - (5 + extraChrome));
     const innerWidth = Math.max(0, width - 2);
     const compact = width < 72;
+    const footer = compact
+      ? "1 Roster · f filter · / search · Space follow · Enter open · Esc close"
+      : "1 Roster · 2 Activity · ↑↓/jk scroll · f filter (All|Errors|Tools|Messages) · / search · Space follow · Enter detail · Esc close";
+    const footerLines = wrapFooterHints(footer, width, {
+      indent: "  ",
+      continuationIndent: "  ",
+      style: (s) => theme.fg("dim", s),
+    });
+    const extraChrome = (this.notice ? 1 : 0) + (this.searchMode || this.search ? 1 : 0);
+    const bodyHeight = Math.max(5, rows - (4 + footerLines.length + extraChrome));
     const lines: string[] = [];
 
     const titleLeft = `${theme.fg("accent", theme.bold(this.spec.title))}  ${formatActivityTabBar("activity", theme)}`;
@@ -878,10 +887,7 @@ export class OverlayActivityView implements Component {
       lines.push(truncateToWidth(theme.fg(color, `  ${prefix} ${this.notice.message}`), width));
     }
 
-    const footer = compact
-      ? "1 Roster · f filter · / search · Space follow · Enter open · Esc close"
-      : "1 Roster · 2 Activity · ↑↓/jk scroll · f filter (All|Errors|Tools|Messages) · / search · Space follow · Enter detail · Esc close";
-    lines.push(truncateToWidth(theme.fg("dim", `  ${footer}`), width));
+    lines.push(...footerLines);
 
     this.cachedLines = lines;
     this.cachedWidth = width;

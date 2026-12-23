@@ -2327,16 +2327,25 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
   function markSupervisionStopped(params: Record<string, unknown>): { ok: true; updated: boolean } {
     const name = sanitizeCoordinationText(params.name ?? params.cname, 64);
     const project = sanitizeCoordinationText(params.project, 128) || "default";
+    const expectedRexBlockId = sanitizeCoordinationText(params.expectedRexBlockId, 128) || undefined;
     if (!name) {
       throw makeRpcError("invalid_params", "supervision.mark_stopped requires non-empty name");
     }
     const key = `${project}::${name}`;
     const existing = supervisionRecords.get(key);
+    if (expectedRexBlockId) {
+      const existingBlockId = typeof existing?.rexBlockId === "string" ? existing.rexBlockId.trim() : "";
+      if (!existing || existingBlockId !== expectedRexBlockId) {
+        return { ok: true, updated: false };
+      }
+    }
     let slotReleased = false;
-    for (const [tok, slot] of spawnSlots) {
-      if (slot.project === project && slot.name === name) {
-        spawnSlots.delete(tok);
-        slotReleased = true;
+    if (!expectedRexBlockId) {
+      for (const [tok, slot] of spawnSlots) {
+        if (slot.project === project && slot.name === name) {
+          spawnSlots.delete(tok);
+          slotReleased = true;
+        }
       }
     }
     if (!existing) {

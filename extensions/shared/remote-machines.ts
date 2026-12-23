@@ -23,7 +23,7 @@ import {
 import { IMAGE_REPO } from "./podman-image-target.js";
 
 /** Minimum Pi version required for remote Podman peer images (matches `MIN_PI_VERSION` in `pi-version.ts`). */
-export const REMOTE_MIN_PI_VERSION = "1.8.0";
+export const REMOTE_MIN_PI_VERSION = "1.11.0";
 
 export interface RemoteMachinesLogger {
   debug?(...args: unknown[]): void;
@@ -146,6 +146,8 @@ export interface RemoteMachineRecord {
   rexLabel?: string;
   /** True when imported from a user-owned Rex host entry (never pushed back via `hosts.put`). */
   rexImported?: boolean;
+  /** True once the user has explicitly set or confirmed `maxPeers` (omitted on silent auto-import, #2027). */
+  maxPeersConfirmed?: boolean;
 }
 
 /** Validated Rex/SSH connection coordinates needed exclusively to stop an already-running remote peer. */
@@ -170,6 +172,7 @@ export interface RedactedRemoteMachineRecord {
   rexHostId?: string;
   rexLabel?: string;
   rexImported?: boolean;
+  maxPeersConfirmed?: boolean;
 }
 
 export interface BuildRemoteAttachOptions {
@@ -240,6 +243,146 @@ export const DEFAULT_REMOTE_MAX_PEERS = 4;
 /** Default maxPeers assigned to machines auto-imported from Rex (disabled by default, editable via machines.update). */
 export const DEFAULT_REX_IMPORT_MAX_PEERS = 2;
 export const MAX_REMOTE_MAX_PEERS = 128;
+
+export interface NormalizedRexImportMaxPeers {
+  fallbackMaxPeers: number;
+  hasExplicitScalar: boolean;
+  byAlias: Map<string, number>;
+}
+
+/**
+ * Validate scalar `maxPeers` and optional per-host `maxPeersByAlias` for `machines.import_rex` (#2027).
+ * Keys in `maxPeersByAlias` match host alias or label case-insensitively.
+ */
+export function normalizeRexImportMaxPeersOptions(opts: {
+  maxPeers?: unknown;
+  maxPeersByAlias?: unknown;
+}): { ok: true; value: NormalizedRexImportMaxPeers } | { ok: false; error: string } {
+  let fallbackMaxPeers = DEFAULT_REX_IMPORT_MAX_PEERS;
+  let hasExplicitScalar = false;
+  if (opts.maxPeers !== undefined) {
+    if (
+      typeof opts.maxPeers !== "number" ||
+      !Number.isInteger(opts.maxPeers) ||
+      opts.maxPeers < 1 ||
+      opts.maxPeers > MAX_REMOTE_MAX_PEERS
+    ) {
+      return {
+        ok: false,
+        error: `maxPeers must be an integer between 1 and ${MAX_REMOTE_MAX_PEERS}`,
+      };
+    }
+    fallbackMaxPeers = opts.maxPeers;
+    hasExplicitScalar = true;
+  }
+
+  const byAlias = new Map<string, number>();
+  if (opts.maxPeersByAlias !== undefined) {
+    if (
+      !opts.maxPeersByAlias ||
+      typeof opts.maxPeersByAlias !== "object" ||
+      Array.isArray(opts.maxPeersByAlias)
+    ) {
+      return {
+        ok: false,
+        error: "maxPeersByAlias must be a plain object mapping host alias or label to maxPeers",
+      };
+    }
+    for (const [rawKey, rawVal] of Object.entries(opts.maxPeersByAlias as Record<string, unknown>)) {
+      const normKey = rawKey.trim().toLowerCase();
+      if (!normKey) {
+        return { ok: false, error: "maxPeersByAlias keys must be non-empty strings" };
+      }
+      if (
+        typeof rawVal !== "number" ||
+        !Number.isInteger(rawVal) ||
+        rawVal < 1 ||
+        rawVal > MAX_REMOTE_MAX_PEERS
+      ) {
+        return {
+          ok: false,
+          error: `maxPeersByAlias["${rawKey}"] must be an integer between 1 and ${MAX_REMOTE_MAX_PEERS}`,
+        };
+      }
+      const prev = byAlias.get(normKey);
+      if (prev !== undefined && prev !== rawVal) {
+        return {
+          ok: false,
+          error: `maxPeersByAlias has conflicting values for "${rawKey}"`,
+        };
+      }
+      byAlias.set(normKey, rawVal);
+    }
+  }
+
+  return {
+    ok: true,
+    value: { fallbackMaxPeers, hasExplicitScalar, byAlias },
+  };
+}
+
+/** Resolve effective `maxPeers` for a discovered Rex host entry (alias/label lookup -> scalar fallback -> default). */
+export function resolveRexImportMaxPeers(
+  entry: { alias: string; label: string },
+  opts: NormalizedRexImportMaxPeers,
+): { maxPeers: number; explicit: boolean } {
+  const aliasMatch = opts.byAlias.get(entry.alias.trim().toLowerCase());
+  if (aliasMatch !== undefined) {
+    return { maxPeers: aliasMatch, explicit: true };
+  }
+  const labelMatch = opts.byAlias.get(entry.label.trim().toLowerCase());
+  if (labelMatch !== undefined) {
+    return { maxPeers: labelMatch, explicit: true };
+  }
+  return {
+    maxPeers: opts.fallbackMaxPeers,
+    explicit: opts.hasExplicitScalar,
+  };
+}
+
+export interface RemoteMachineUpdatePatch {
+  nextAlias?: unknown;
+  host?: unknown;
+  port?: unknown;
+  user?: unknown;
+  identityFile?: unknown;
+  backend?: unknown;
+  maxPeers?: unknown;
+  enabled?: unknown;
+  verifySourceIp?: unknown;
+}
+
+/**
+ * Merge a partial update onto an existing `RemoteMachineRecord` while preserving
+ * immutable token/creation fields, Rex import identity (`rexId`, `rexHostId`, `rexLabel`,
+ * `rexImported`), and setting `maxPeersConfirmed` when `maxPeers` is explicitly updated
+ * on a Rex-imported machine (#2027).
+ */
+export function mergeRemoteMachineUpdate(
+  existing: RemoteMachineRecord,
+  patch: RemoteMachineUpdatePatch,
+): { ok: true; value: RemoteMachineRecord } | { ok: false; error: string } {
+  return normalizeRemoteMachineEntry({
+    alias: patch.nextAlias !== undefined ? patch.nextAlias : existing.alias,
+    host: patch.host !== undefined ? patch.host : existing.host,
+    port: patch.port !== undefined ? patch.port : existing.port,
+    user: patch.user !== undefined ? patch.user : existing.user,
+    identityFile: patch.identityFile !== undefined ? patch.identityFile : existing.identityFile,
+    backend: patch.backend !== undefined ? patch.backend : existing.backend,
+    maxPeers: patch.maxPeers !== undefined ? patch.maxPeers : existing.maxPeers,
+    enabled: patch.enabled !== undefined ? patch.enabled : existing.enabled,
+    tokenHash: existing.tokenHash,
+    verifySourceIp: patch.verifySourceIp !== undefined ? patch.verifySourceIp : existing.verifySourceIp,
+    createdAt: existing.createdAt,
+    ...(existing.rexId ? { rexId: existing.rexId } : {}),
+    ...(existing.rexHostId ? { rexHostId: existing.rexHostId } : {}),
+    ...(existing.rexLabel ? { rexLabel: existing.rexLabel } : {}),
+    ...(existing.rexImported ? { rexImported: true } : {}),
+    ...((patch.maxPeers !== undefined && existing.rexImported) || existing.maxPeersConfirmed
+      ? { maxPeersConfirmed: true }
+      : {}),
+  });
+}
 export const DEFAULT_REMOTE_PROBE_TIMEOUT_MS = 20_000;
 export const DEFAULT_REMOTE_HUB_LEASE_MS = 0;
 
@@ -821,6 +964,14 @@ export function normalizeRemoteMachineEntry(
     if (obj.rexImported) rexImported = true;
   }
 
+  let maxPeersConfirmed: boolean | undefined;
+  if (obj.maxPeersConfirmed !== undefined) {
+    if (typeof obj.maxPeersConfirmed !== "boolean") {
+      return { ok: false, error: `Machine "${aliasCheck.value}": maxPeersConfirmed must be a boolean` };
+    }
+    if (obj.maxPeersConfirmed) maxPeersConfirmed = true;
+  }
+
   return {
     ok: true,
     value: {
@@ -839,6 +990,7 @@ export function normalizeRemoteMachineEntry(
       ...(rexHostId ? { rexHostId } : {}),
       ...(rexLabel ? { rexLabel } : {}),
       ...(rexImported ? { rexImported: true } : {}),
+      ...(maxPeersConfirmed ? { maxPeersConfirmed: true } : {}),
     },
   };
 }
@@ -945,6 +1097,7 @@ export function redactRemoteMachine(
     ...(!opts.remoteCaller && machine.rexHostId ? { rexHostId: machine.rexHostId } : {}),
     ...(!opts.remoteCaller && machine.rexLabel ? { rexLabel: machine.rexLabel } : {}),
     ...(machine.rexImported ? { rexImported: true } : {}),
+    ...(machine.maxPeersConfirmed ? { maxPeersConfirmed: true } : {}),
   };
 }
 

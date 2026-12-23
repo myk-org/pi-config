@@ -52,6 +52,8 @@ import { getSetting, nearestRealPath, resolveEffectiveOutsideCwdAccess } from ".
 import {
   clearSessionApprovals as clearRestrictedFolderSessionApprovals,
   evaluateRestrictedFolderAccess,
+  expandHomePath,
+  expandReadToolPathCandidates,
   forgetApprovals,
   isProtectedApprovalKeyPath,
   loadRestrictedFolders,
@@ -340,39 +342,49 @@ export function registerEnforcement(
 
       const filePath: string | undefined = (event as any).input?.path;
       if (filePath) {
-        const cleanFilePath = normalizeToolPath(filePath);
-        if (isProtectedApprovalKeyPath(cleanFilePath, ctx.cwd)) {
-          return {
-            block: true,
-            reason: "⛔ Direct access to .approval-hmac-key is blocked. Approval integrity keys are managed exclusively by the enforcement system.",
-          };
+        const candidates =
+          toolUsed === "edit"
+            ? expandReadToolPathCandidates(filePath)
+            : (() => {
+                const literal = normalizeToolPath(filePath);
+                return literal ? [literal] : [];
+              })();
+        if (candidates.length > 0) {
+          const reviewDbPath = statePath(ctx.cwd);
+          const reviewDataDir = dirname(reviewDbPath);
+          const projectDbPath = getProjectStateDbPath(ctx.cwd);
+          const protectedStatePaths = new Set([
+            reviewDbPath,
+            `${reviewDbPath}-wal`,
+            `${reviewDbPath}-shm`,
+            projectDbPath,
+            `${projectDbPath}-wal`,
+            `${projectDbPath}-shm`,
+            nearestRealPath(reviewDbPath),
+            nearestRealPath(projectDbPath),
+            join(reviewDataDir, "pi-config-review-state.jsonl"),
+            join(reviewDataDir, "pi-config-review-state.json"),
+            join(resolveWorktreeRoot(ctx.cwd), ".pi", "run", "review-tracked"),
+          ]);
+          for (const candidate of candidates) {
+            if (isProtectedApprovalKeyPath(candidate, ctx.cwd)) {
+              return {
+                block: true,
+                reason: "⛔ Direct access to .approval-hmac-key is blocked. Approval integrity keys are managed exclusively by the enforcement system.",
+              };
+            }
+            const resolvedPath = resolve(ctx.cwd, expandHomePath(candidate));
+            const realResolvedPath = nearestRealPath(resolvedPath);
+            if (protectedStatePaths.has(resolvedPath) || protectedStatePaths.has(realResolvedPath)) {
+              return {
+                block: true,
+                reason: "⛔ Direct modification of enforcement/review state storage (state.db / pi-config-review-state) blocked. State storage is managed by the enforcement system.",
+              };
+            }
+            const writeDecision = evaluateFileWritePolicy(candidate, ctx.cwd);
+            if (writeDecision) return writeDecision;
+          }
         }
-        const resolvedPath = resolve(ctx.cwd, cleanFilePath);
-        const realResolvedPath = nearestRealPath(resolvedPath);
-        const reviewDbPath = statePath(ctx.cwd);
-        const reviewDataDir = dirname(reviewDbPath);
-        const projectDbPath = getProjectStateDbPath(ctx.cwd);
-        const protectedStatePaths = new Set([
-          reviewDbPath,
-          `${reviewDbPath}-wal`,
-          `${reviewDbPath}-shm`,
-          projectDbPath,
-          `${projectDbPath}-wal`,
-          `${projectDbPath}-shm`,
-          nearestRealPath(reviewDbPath),
-          nearestRealPath(projectDbPath),
-          join(reviewDataDir, "pi-config-review-state.jsonl"),
-          join(reviewDataDir, "pi-config-review-state.json"),
-          join(resolveWorktreeRoot(ctx.cwd), ".pi", "run", "review-tracked"),
-        ]);
-        if (protectedStatePaths.has(resolvedPath) || protectedStatePaths.has(realResolvedPath)) {
-          return {
-            block: true,
-            reason: "⛔ Direct modification of enforcement/review state storage (state.db / pi-config-review-state) blocked. State storage is managed by the enforcement system.",
-          };
-        }
-        const writeDecision = evaluateFileWritePolicy(cleanFilePath, ctx.cwd);
-        if (writeDecision) return writeDecision;
       }
 
       const restrictedWrite = await evaluateRestrictedFolderAccess({
@@ -391,7 +403,7 @@ export function registerEnforcement(
       isToolCallEventType("ls", event)
     ) {
       const targetPath: string | undefined = (event as any).input?.path;
-      if (targetPath && isProtectedApprovalKeyPath(targetPath, ctx.cwd)) {
+      if (targetPath && expandReadToolPathCandidates(targetPath).some((c) => isProtectedApprovalKeyPath(c, ctx.cwd))) {
         return {
           block: true,
           reason: "⛔ Direct access to .approval-hmac-key is blocked. Approval integrity keys are managed exclusively by the enforcement system.",
@@ -498,8 +510,12 @@ export function registerEnforcement(
     // canonical path, and register the call for post-read content + identity verification in `tool_result`.
     if (matchedPinnedSkillRead && isToolCallEventType("read", event)) {
       const pin: LoadedSkillFilePin = matchedPinnedSkillRead;
-      const cleanReadPath = typeof event.input.path === "string" ? normalizeToolPath(event.input.path) : "";
-      const recheckedCanon = cleanReadPath ? resolveCanonicalPath(cleanReadPath, ctx.cwd) : "";
+      const readCandidates =
+        typeof event.input.path === "string" ? expandReadToolPathCandidates(event.input.path) : [];
+      const recheckedCanons = readCandidates.map((c) => resolveCanonicalPath(c, ctx.cwd));
+      const recheckedCanon = recheckedCanons.includes(pin.canonicalTarget)
+        ? pin.canonicalTarget
+        : (recheckedCanons[0] ?? "");
       if (recheckedCanon !== pin.canonicalTarget || !verifyLoadedSkillPinTarget(pin)) {
         log.warn("cwd_boundary_pinned_skill_changed_before_read", {
           filePath: pin.filePath,

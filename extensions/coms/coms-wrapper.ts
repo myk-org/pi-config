@@ -26,8 +26,10 @@ import {
     acquireWsHubAutostartLease,
     cancelWsHubSpawnWaiter,
     fetchWsHubComsSnapshot,
+    fetchWsHubSupervisionRecords,
     isRegistryRowAlive,
     isValidProjectNamespace,
+    markWsHubSupervisionStopped,
     registerWsHubSpawnWaiter,
     releaseWsHubAutostartLease,
     releaseWsHubSpawnSlot,
@@ -56,27 +58,30 @@ import { Type } from "typebox";
 import { existsSync, promises as fsPromises } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { resolvePackageRoot } from "../shared/package-root.js";
 import { REMOTE_MACHINES_DISABLED_HINT, clearSettingsCache, ensurePiWsHubToken, getCachedSettingsLayers, getSetting, isRemoteMachinesEnabled, resolveEffectiveOutsideCwdAccess } from "../orchestrator/project-settings.js";
-import { authorizeInteractiveTuiSettingsMutation, buildSettingsRpcSessionBinding, mintSettingsRpcAuth, mutateSetting } from "../orchestrator/settings-authority.js";
+import { authorizeInteractiveTuiSettingsMutation, buildSettingsRpcSessionBinding, mintSettingsRpcAuth, mutateSetting, type SettingsMutationProof } from "../orchestrator/settings-authority.js";
+import type { OpenRemoteMachinesEventPayload } from "../orchestrator/settings-tui.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
 import {
-    DEFAULT_REX_IMPORT_MAX_PEERS,
     buildRemoteMachineImageStatusView,
     clearDismissedRexHosts,
     computePeerPoolCapacity,
     findRemoteMachineForTeardown,
     hasEligiblePoolCapacity,
     isDismissedRexHost,
+    mergeRemoteMachineUpdate,
     mintRemoteMachineToken,
     normalizePeerPlacementPreference,
     normalizeRemoteMachineEntry,
     normalizeRemoteMachinesList,
+    normalizeRexImportMaxPeersOptions,
     readDismissedRexHosts,
     readRemoteMachineImageStatuses,
     recordDismissedRexHost,
     redactRemoteMachine,
     resolveHubProbeUrlForRemote,
+    resolveRexImportMaxPeers,
     updateRemoteMachineImageStatus,
     validateRemoteMachineAlias,
     type PeerPoolCapacityBreakdown,
@@ -92,8 +97,10 @@ import {
     annotateDiscoveredRexHosts,
     discoverRemoteRexHosts,
     findMatchingRexRemoteHost,
+    isRexBlockNotFoundError,
     probeRemoteMachineViaRex,
     provisionRemoteHubConfigViaRex,
+    summarizeRexPeerError,
     syncRemotePodmanImageViaRex,
     syncRemoteRexViaRex,
 } from "../shared/rex-remote.js";
@@ -137,9 +144,11 @@ import {
 } from "./coms-peers.js";
 import { openComsPeersOverlay, type RevivePeerOutcome } from "./coms-peers-ui.js";
 import {
+    createComsMachinesComponent,
     formatComsMachinesPlainText,
     openComsMachinesOverlay,
     type AddRemoteMachineInput,
+    type ComsMachinesOverlayDeps,
     type MachineRexPeerInspectView,
     type RemoteMachineView,
     type UpdateMachineSyncResult,
@@ -160,17 +169,28 @@ const AUTO_START_LOCK_POLL_MS = 25;
 const AUTO_START_LOCK_TIMEOUT_MS = 3_000;
 
 const MAX_INSPECTED_REX_PEERS = 6;
+const MAX_INSPECTED_REX_ATTEMPTS = MAX_INSPECTED_REX_PEERS * 2;
+
+export interface InspectRexPeerSupervisionRecord {
+    cname?: string;
+    project?: string;
+    remote?: boolean;
+    machine?: string | null;
+    rexBlockId?: string | null;
+    stoppedAt?: string | null;
+    exitedAt?: string | null;
+    failedAt?: string | null;
+}
 
 export interface InspectRexPeersForMachineDeps {
     alias: string;
-    records: ReadonlyArray<{
-        cname?: string;
-        project?: string;
-        remote?: boolean;
-        machine?: string | null;
-        rexBlockId?: string | null;
-        stoppedAt?: string | null;
-    }>;
+    records?: ReadonlyArray<InspectRexPeerSupervisionRecord>;
+    /** Authoritative async hub supervision fetcher (preferred over `records` when supplied). */
+    fetchRecords?: () => Promise<ReadonlyArray<InspectRexPeerSupervisionRecord> | null>;
+    /** Currently-connected live COMS peer keys (`${project}::${name}`) on this machine, prioritized first. */
+    livePeerKeys?: ReadonlySet<string>;
+    /** Best-effort hub reconciliation callback when a non-live peer's Rex block is gone (`block target ... not found`). */
+    markStopped?: (params: { name: string; project: string; expectedRexBlockId: string }) => Promise<boolean> | boolean;
     hubRpc?: <T>(
         domain: "machines",
         action: string,
@@ -179,31 +199,75 @@ export interface InspectRexPeersForMachineDeps {
     ) => Promise<T>;
     findMachine: (alias: string) => RemoteMachineRecord | undefined;
     inspectDirect?: typeof inspectRemotePeerViaRex;
-    logger?: { warn?: (event: string, data?: Record<string, unknown>) => void };
+    logger?: {
+        debug?: (event: string, data?: Record<string, unknown>) => void;
+        warn?: (event: string, data?: Record<string, unknown>) => void;
+    };
 }
 
 /**
  * Inspect active Rex-supervised peers for a remote machine alias (capped at 6),
- * preferring the hub `machines.peer_logs` RPC and falling back to direct Rex inspection.
+ * preferring authoritative `pi-ws-server` supervision records + `machines.peer_logs` RPC,
+ * prioritizing live connected peers, reconciling gone Rex blocks, and summarizing CLI errors.
  */
 export async function inspectRexPeersForMachine(
     deps: InspectRexPeersForMachineDeps,
 ): Promise<MachineRexPeerInspectView[]> {
-    const activeRecords = deps.records.filter(
+    let sourceRecords: ReadonlyArray<InspectRexPeerSupervisionRecord> = deps.records ?? [];
+    if (deps.fetchRecords) {
+        try {
+            const fetched = await deps.fetchRecords();
+            if (Array.isArray(fetched)) sourceRecords = fetched;
+        } catch (err: unknown) {
+            deps.logger?.warn?.("coms_rex_peer_inspect_fetch_records_failed", {
+                alias: deps.alias,
+                error: err instanceof Error ? err.message : String(err),
+            });
+        }
+    }
+    const activeRecords = sourceRecords.filter(
         (r) =>
             r.remote === true &&
             r.machine === deps.alias &&
             typeof r.rexBlockId === "string" &&
             r.rexBlockId.trim().length > 0 &&
-            !r.stoppedAt,
+            !r.stoppedAt &&
+            !r.exitedAt &&
+            !r.failedAt,
     );
+    const livePeerKeys = deps.livePeerKeys;
+    const orderedRecords =
+        livePeerKeys && livePeerKeys.size > 0
+            ? [...activeRecords].sort((a, b) => {
+                  const aProj = typeof a.project === "string" && a.project.trim() ? a.project.trim() : "default";
+                  const bProj = typeof b.project === "string" && b.project.trim() ? b.project.trim() : "default";
+                  const aLive = livePeerKeys.has(`${aProj}::${String(a.cname ?? "").trim()}`) ? 1 : 0;
+                  const bLive = livePeerKeys.has(`${bProj}::${String(b.cname ?? "").trim()}`) ? 1 : 0;
+                  return bLive - aLive;
+              })
+            : activeRecords;
+
     const inspectDirect = deps.inspectDirect ?? inspectRemotePeerViaRex;
     const results: MachineRexPeerInspectView[] = [];
-    for (const rec of activeRecords.slice(0, MAX_INSPECTED_REX_PEERS)) {
+    let attempts = 0;
+
+    for (const rec of orderedRecords) {
+        if (results.length >= MAX_INSPECTED_REX_PEERS || attempts >= MAX_INSPECTED_REX_ATTEMPTS) break;
         const name = typeof rec.cname === "string" ? rec.cname.trim() : "";
         if (!name) continue;
         const project = typeof rec.project === "string" && rec.project.trim() ? rec.project.trim() : "default";
         const blockId = rec.rexBlockId!.trim();
+        attempts++;
+
+        let captureOk = false;
+        let captureText: string | null = null;
+        let captureError: string | null = null;
+        let processOk = false;
+        let running: boolean | null = null;
+        let lastExit: number | null = null;
+        let processError: string | null = null;
+        let inspectedViaHub = false;
+
         if (deps.hubRpc) {
             try {
                 const res = await deps.hubRpc<{
@@ -211,20 +275,14 @@ export async function inspectRexPeersForMachine(
                     capture?: { ok?: boolean; text?: string; error?: string };
                     process?: { ok?: boolean; running?: boolean; lastExit?: number | null; error?: string };
                 }>("machines", "peer_logs", { alias: deps.alias, blockId, tailLines: 20 }, { timeoutMs: 12_000 });
-                results.push({
-                    name,
-                    project,
-                    rexBlockId: blockId,
-                    running: res?.process?.ok ? Boolean(res.process.running) : null,
-                    lastExit: res?.process?.ok && typeof res.process.lastExit === "number" ? res.process.lastExit : null,
-                    scrollbackTail: res?.capture?.ok ? String(res.capture.text ?? "") : null,
-                    error: !res?.capture?.ok
-                        ? (res?.capture?.error ?? null)
-                        : !res?.process?.ok
-                          ? (res?.process?.error ?? null)
-                          : null,
-                });
-                continue;
+                captureOk = Boolean(res?.capture?.ok);
+                captureText = captureOk ? String(res?.capture?.text ?? "") : null;
+                captureError = !captureOk ? (res?.capture?.error ?? null) : null;
+                processOk = Boolean(res?.process?.ok);
+                running = processOk ? Boolean(res?.process?.running) : null;
+                lastExit = processOk && typeof res?.process?.lastExit === "number" ? res.process.lastExit : null;
+                processError = !processOk ? (res?.process?.error ?? null) : null;
+                inspectedViaHub = true;
             } catch (err: unknown) {
                 deps.logger?.warn?.("coms_rex_peer_inspect_hub_rpc_failed", {
                     alias: deps.alias,
@@ -233,17 +291,67 @@ export async function inspectRexPeersForMachine(
                 });
             }
         }
-        const machineRec = deps.findMachine(deps.alias);
-        if (!machineRec) continue;
-        const inspected = await inspectDirect(machineRec, blockId, { tailLines: 20 }, { logger: log });
+
+        if (!inspectedViaHub) {
+            const machineRec = deps.findMachine(deps.alias);
+            if (!machineRec) continue;
+            const inspected = await inspectDirect(machineRec, blockId, { tailLines: 20 }, { logger: log });
+            captureOk = inspected.capture.ok;
+            captureText = inspected.capture.ok ? inspected.capture.text : null;
+            captureError = !inspected.capture.ok ? inspected.capture.error : null;
+            processOk = inspected.process.ok;
+            running = inspected.process.ok ? inspected.process.running : null;
+            lastExit = inspected.process.ok ? inspected.process.lastExit : null;
+            processError = !inspected.process.ok ? inspected.process.error : null;
+        }
+
+        const blockGone =
+            running !== true &&
+            (isRexBlockNotFoundError(captureError) || isRexBlockNotFoundError(processError));
+        const hasKnownLiveness = livePeerKeys !== undefined;
+        const isLive = hasKnownLiveness && livePeerKeys.has(`${project}::${name}`);
+
+        if (blockGone && hasKnownLiveness && !isLive) {
+            if (deps.markStopped) {
+                try {
+                    const marked = await deps.markStopped({ name, project, expectedRexBlockId: blockId });
+                    if (!marked) {
+                        deps.logger?.warn?.("coms_rex_peer_gone_block_mark_stopped_failed", {
+                            alias: deps.alias,
+                            name,
+                            project,
+                            blockId,
+                        });
+                    }
+                } catch (err: unknown) {
+                    deps.logger?.warn?.("coms_rex_peer_gone_block_mark_stopped_error", {
+                        alias: deps.alias,
+                        name,
+                        project,
+                        blockId,
+                        error: err instanceof Error ? err.message : String(err),
+                    });
+                }
+            }
+            deps.logger?.debug?.("coms_rex_peer_gone_block_reconciled", {
+                alias: deps.alias,
+                name,
+                project,
+                blockId,
+            });
+            continue;
+        }
+
+        const rawError = !captureOk ? captureError : !processOk ? processError : null;
+        const summarizedError = rawError ? (summarizeRexPeerError(rawError) || rawError) : null;
         results.push({
             name,
             project,
             rexBlockId: blockId,
-            running: inspected.process.ok ? inspected.process.running : null,
-            lastExit: inspected.process.ok ? inspected.process.lastExit : null,
-            scrollbackTail: inspected.capture.ok ? inspected.capture.text : null,
-            error: !inspected.capture.ok ? inspected.capture.error : !inspected.process.ok ? inspected.process.error : null,
+            running,
+            lastExit,
+            scrollbackTail: captureText,
+            error: summarizedError,
         });
     }
     return results;
@@ -257,22 +365,60 @@ export interface RunRemotePeerKillDeps {
         isConnected: () => boolean;
         rpc: (
             domain: "coms",
-            action: "shutdown",
+            action: "shutdown" | "supervision.mark_stopped" | string,
             params: Record<string, unknown>,
             opts?: { targetSessionId?: string; timeoutMs?: number },
         ) => Promise<unknown>;
     } | null;
     localHubHttpBaseUrl: string | null;
+    wsHubToken?: string | null;
+    onSupervisionStopped?: (params: { name: string; project: string; stoppedAt: string }) => void;
     killRemote?: typeof killRemoteSupervisedPeer;
-    logger?: { debug?: (event: string, data?: Record<string, unknown>) => void };
+    logger?: {
+        debug?: (event: string, data?: Record<string, unknown>) => void;
+        warn?: (event: string, data?: Record<string, unknown>) => void;
+    };
+}
+
+/**
+ * Return an updated supervision-record list with `stoppedAt` set on the matching active
+ * `(project, cname)` entry (optionally guarded by `expectedRexBlockId` so a revived peer
+ * using a newer Rex block is never retired). Returns the original array reference when unchanged.
+ */
+export function markSupervisionRecordStoppedInList<
+    T extends {
+        cname?: string;
+        project?: string;
+        rexBlockId?: string | null;
+        stoppedAt?: string | null;
+    },
+>(
+    records: readonly T[],
+    params: { name: string; project: string; stoppedAt: string; expectedRexBlockId?: string },
+): T[] {
+    const targetProj = params.project || "default";
+    const expectedBlock = params.expectedRexBlockId?.trim() || undefined;
+    let changed = false;
+    const next = records.map((rec) => {
+        if (rec?.cname !== params.name || (rec.project ?? "default") !== targetProj || rec.stoppedAt) {
+            return rec;
+        }
+        if (expectedBlock && (typeof rec.rexBlockId !== "string" || rec.rexBlockId.trim() !== expectedBlock)) {
+            return rec;
+        }
+        changed = true;
+        return { ...rec, stoppedAt: params.stoppedAt };
+    });
+    return changed ? next : (records as T[]);
 }
 
 /**
  * Stop a remote supervised peer: attempt a best-effort graceful WS shutdown RPC
- * when connected, then always fall through to Rex kill + token revocation.
+ * when connected, then always fall through to Rex kill + token revocation +
+ * authenticated hub `supervision.mark_stopped` reconciliation.
  */
 export async function runRemotePeerKill(deps: RunRemotePeerKillDeps): Promise<void> {
-    const { entry, machineRec, liveRow, activeHub, localHubHttpBaseUrl } = deps;
+    const { entry, machineRec, liveRow, activeHub, localHubHttpBaseUrl, wsHubToken } = deps;
     if (activeHub?.isConnected() && liveRow?.comsSessionId) {
         try {
             await activeHub.rpc(
@@ -293,8 +439,52 @@ export async function runRemotePeerKill(deps: RunRemotePeerKillDeps): Promise<vo
             });
         }
     }
+
+    const markStoppedFn = async (params: { name: string; project: string; stoppedAt?: string }): Promise<boolean> => {
+        const stoppedAt = params.stoppedAt ?? new Date().toISOString();
+        let marked = false;
+        if (activeHub?.isConnected()) {
+            try {
+                const res = (await activeHub.rpc(
+                    "coms",
+                    "supervision.mark_stopped",
+                    { name: params.name, project: params.project, stoppedAt },
+                    { timeoutMs: 3_000 },
+                )) as { ok?: boolean } | null | undefined;
+                marked = res?.ok === true;
+            } catch (err) {
+                deps.logger?.warn?.("coms_peer_kill_remote_mark_stopped_rpc_failed", {
+                    name: params.name,
+                    project: params.project,
+                    error: err instanceof Error ? err.message : String(err),
+                });
+            }
+        }
+        if (!marked && localHubHttpBaseUrl) {
+            marked = await markWsHubSupervisionStopped(
+                { name: params.name, project: params.project, stoppedAt },
+                {
+                    wsHubUrl: localHubHttpBaseUrl,
+                    ...(wsHubToken ? { wsHubToken } : {}),
+                },
+            );
+        }
+        if (marked) {
+            deps.onSupervisionStopped?.({ name: params.name, project: params.project, stoppedAt });
+        } else if (activeHub?.isConnected() || localHubHttpBaseUrl) {
+            deps.logger?.warn?.("coms_peer_kill_remote_mark_stopped_failed", {
+                name: params.name,
+                project: params.project,
+                machine: entry.machine ?? null,
+            });
+        }
+        return marked;
+    };
+
     await (deps.killRemote ?? killRemoteSupervisedPeer)(entry, machineRec, {
         localHubHttpBaseUrl,
+        ...(wsHubToken ? { wsHubToken } : {}),
+        markStoppedFn,
     });
 }
 
@@ -2648,12 +2838,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         handler: comsCmdHandler,
     });
 
-    const comsMachinesCmdHandler = async (_args: string, ctx: any) => {
-        const cwd = ctx?.cwd || liveCtx?.cwd || process.cwd();
-        if (!isRemoteMachinesEnabled(cwd)) {
-            ctx?.ui?.notify?.(REMOTE_MACHINES_DISABLED_HINT, "warning");
-            return;
-        }
+    const buildComsMachinesReadDeps = (cwd: string) => {
         const getHub = () => {
             const client = runtime.getWsHubClient();
             return client?.isConnected() ? client : null;
@@ -2757,31 +2942,77 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             return getHubOrFallbackPoolCapacity(cwd, snap?.poolCapacity ?? null).capacity;
         };
 
-        if (!hasInteractiveTui(ctx) || isBrowserDispatch(ctx)) {
-            const [machines, hubToken, hubWsUrl, podmanTargetImage, poolCapacity] = await Promise.all([
-                listMachines(),
-                getHubToken(),
-                getHubWsUrl(),
-                getPodmanTargetImage(),
-                getPoolCapacity(),
-            ]);
-            try { ctx?.ui?.notify?.(formatComsMachinesPlainText(machines, hubToken, hubWsUrl, podmanTargetImage, poolCapacity), "info"); } catch {}
-            return;
-        }
+        return {
+            getHub,
+            listMachines,
+            provisionLocally,
+            getHubToken,
+            getHubWsUrl,
+            getPodmanTargetImage,
+            getPoolCapacity,
+        };
+    };
 
-        const tuiAuth = authorizeInteractiveTuiSettingsMutation(ctx, "coms-machines");
-        if (!tuiAuth.ok) {
-            try { ctx?.ui?.notify?.(tuiAuth.error, "error"); } catch {}
-            return;
-        }
-        const tuiProof = tuiAuth.proof;
+    const buildComsMachinesOverlayDeps = (
+        _ctx: any,
+        cwd: string,
+        tuiProof: SettingsMutationProof,
+    ): ComsMachinesOverlayDeps => {
+        const {
+            getHub,
+            listMachines,
+            provisionLocally,
+            getHubToken,
+            getHubWsUrl,
+            getPodmanTargetImage,
+            getPoolCapacity,
+        } = buildComsMachinesReadDeps(cwd);
 
-        await openComsMachinesOverlay(ctx, {
+        return {
             listMachines,
             getPoolCapacity,
             getHubToken,
             getHubWsUrl,
             getPodmanTargetImage,
+            discoverRexHosts: async () => {
+                const hub = getHub();
+                if (hub) {
+                    try {
+                        const res = await hub.rpc<{
+                            ok: boolean;
+                            hosts?: any[];
+                            importableCount?: number;
+                            error?: string;
+                        }>("machines", "discover_rex", {}, { timeoutMs: 10_000 });
+                        if (res?.ok) {
+                            const hosts = Array.isArray(res.hosts) ? res.hosts : [];
+                            return {
+                                ok: true as const,
+                                hosts,
+                                importableCount:
+                                    typeof res.importableCount === "number"
+                                        ? res.importableCount
+                                        : hosts.filter((h: any) => h?.importable).length,
+                            };
+                        }
+                        return { ok: false as const, error: res?.error || "Rex host discovery failed" };
+                    } catch (err) {
+                        return { ok: false as const, error: err instanceof Error ? err.message : String(err) };
+                    }
+                }
+                const disc = await discoverRemoteRexHosts({ logger: log });
+                if (!disc.ok) {
+                    return { ok: false as const, error: disc.error };
+                }
+                clearSettingsCache();
+                const current = readConfiguredRemoteMachines(cwd);
+                const annotated = annotateDiscoveredRexHosts(disc.hosts, current);
+                return {
+                    ok: true as const,
+                    hosts: annotated,
+                    importableCount: annotated.filter((h) => h.importable).length,
+                };
+            },
             importFromRex: async (opts) => {
                 const isAuto = opts?.auto === true;
                 const hub = getHub();
@@ -2799,6 +3030,8 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                             {
                                 ...(opts?.aliases ? { aliases: opts.aliases } : {}),
                                 ...(isAuto ? { auto: true } : {}),
+                                ...(opts?.maxPeers !== undefined ? { maxPeers: opts.maxPeers } : {}),
+                                ...(opts?.maxPeersByAlias !== undefined ? { maxPeersByAlias: opts.maxPeersByAlias } : {}),
                                 _settingsAuth: mintSettingsRpcAuth(tuiProof, {
                                     action: "machines.import_rex",
                                     binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
@@ -2818,6 +3051,13 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     } catch (err) {
                         return { ok: false, error: err instanceof Error ? err.message : String(err) };
                     }
+                }
+                const maxPeersOpts = normalizeRexImportMaxPeersOptions({
+                    maxPeers: opts?.maxPeers,
+                    maxPeersByAlias: opts?.maxPeersByAlias,
+                });
+                if (!maxPeersOpts.ok) {
+                    return { ok: false, error: maxPeersOpts.error };
                 }
                 const disc = await discoverRemoteRexHosts({
                     logger: log,
@@ -2885,13 +3125,17 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         continue;
                     }
                     const { tokenHash } = mintRemoteMachineToken();
+                    const resolvedMaxPeers = resolveRexImportMaxPeers(
+                        { alias: entry.alias, label: entry.label },
+                        maxPeersOpts.value,
+                    );
                     const normalized = normalizeRemoteMachineEntry({
                         alias: entry.alias,
                         host: entry.host,
                         port: entry.port,
                         user: entry.user,
                         backend: "podman",
-                        maxPeers: DEFAULT_REX_IMPORT_MAX_PEERS,
+                        maxPeers: resolvedMaxPeers.maxPeers,
                         enabled: false,
                         tokenHash,
                         createdAt: nowIso,
@@ -2899,6 +3143,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         ...(entry.hostId ? { rexHostId: entry.hostId } : {}),
                         rexLabel: entry.label,
                         rexImported: true,
+                        ...(!isAuto && resolvedMaxPeers.explicit ? { maxPeersConfirmed: true } : {}),
                     });
                     if (!normalized.ok) {
                         skipped.push({ label: entry.label, alias: entry.alias, matchedAlias: null, reason: normalized.error });
@@ -2929,9 +3174,74 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             },
             inspectRexPeers: async (alias: string) => {
                 const hub = getHub();
+                const snap = await fetchHubSnapshot();
+                const hubRecords = snap
+                    ? snap.supervisionRecords
+                    : await fetchWsHubSupervisionRecords({
+                          wsHubUrl: options.wsHubUrl,
+                          wsHubToken: options.wsHubToken,
+                      });
+                const livePeerKeys = snap
+                    ? new Set<string>(
+                          snap.rows
+                              .filter((row) => row.remote === true && row.machine === alias)
+                              .map((row) => `${row.project}::${row.name}`),
+                      )
+                    : undefined;
+                const markStopped = snap
+                    ? async (params: { name: string; project: string; expectedRexBlockId: string }): Promise<boolean> => {
+                          const stoppedAt = new Date().toISOString();
+                          let ok = false;
+                          if (hub) {
+                              try {
+                                  const res = await hub.rpc<{ ok?: boolean }>(
+                                      "coms",
+                                      "supervision.mark_stopped",
+                                      {
+                                          name: params.name,
+                                          project: params.project,
+                                          stoppedAt,
+                                          expectedRexBlockId: params.expectedRexBlockId,
+                                      },
+                                      { timeoutMs: 3_000 },
+                                  );
+                                  ok = res?.ok === true;
+                              } catch (err) {
+                                  log.warn("coms_rex_peer_reconcile_mark_stopped_rpc_failed", {
+                                      alias,
+                                      name: params.name,
+                                      project: params.project,
+                                      error: err instanceof Error ? err.message : String(err),
+                                  });
+                              }
+                          }
+                          if (!ok) {
+                              ok = await markWsHubSupervisionStopped(
+                                  {
+                                      name: params.name,
+                                      project: params.project,
+                                      stoppedAt,
+                                      expectedRexBlockId: params.expectedRexBlockId,
+                                  },
+                                  { wsHubUrl: options.wsHubUrl, wsHubToken: options.wsHubToken },
+                              );
+                          }
+                          if (ok) {
+                              markCachedSupervisionStopped(
+                                  params.name,
+                                  params.project,
+                                  stoppedAt,
+                                  params.expectedRexBlockId,
+                              );
+                          }
+                          return ok;
+                      }
+                    : undefined;
                 return inspectRexPeersForMachine({
                     alias,
-                    records: readSupervisionRecords(),
+                    records: hubRecords ?? [],
+                    ...(livePeerKeys !== undefined ? { livePeerKeys } : {}),
+                    ...(markStopped ? { markStopped } : {}),
                     ...(hub ? { hubRpc: hub.rpc.bind(hub) } : {}),
                     findMachine: (a) => readConfiguredRemoteMachines(cwd).find((m) => m.alias === a),
                     logger: log,
@@ -3058,18 +3368,14 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 const idx = current.findIndex((m) => m.alias === input.alias);
                 if (idx === -1) return { ok: false, error: `Remote machine "${input.alias}" not found` };
                 const existing = current[idx]!;
-                const normalized = normalizeRemoteMachineEntry({
-                    alias: input.nextAlias !== undefined ? input.nextAlias : existing.alias,
-                    host: input.host !== undefined ? input.host : existing.host,
-                    port: input.port !== undefined ? input.port : existing.port,
-                    user: input.user !== undefined ? input.user : existing.user,
-                    identityFile: input.identityFile !== undefined ? input.identityFile : existing.identityFile,
-                    backend: existing.backend,
-                    maxPeers: input.maxPeers !== undefined ? input.maxPeers : existing.maxPeers,
-                    enabled: input.enabled !== undefined ? input.enabled : existing.enabled,
-                    tokenHash: existing.tokenHash,
-                    verifySourceIp: existing.verifySourceIp,
-                    createdAt: existing.createdAt,
+                const normalized = mergeRemoteMachineUpdate(existing, {
+                    nextAlias: input.nextAlias,
+                    host: input.host,
+                    port: input.port,
+                    user: input.user,
+                    identityFile: input.identityFile,
+                    maxPeers: input.maxPeers,
+                    enabled: input.enabled,
                 });
                 if (!normalized.ok) return { ok: false, error: normalized.error };
                 const renamed = normalized.value.alias !== existing.alias;
@@ -3423,7 +3729,37 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 if (!saved.ok) return { ok: false, error: saved.error };
                 return { ok: true, alias, revokedTokens: 0, disconnectedPeers: 0 };
             },
-        });
+        };
+    };
+
+    const comsMachinesCmdHandler = async (_args: string, ctx: any) => {
+        const cwd = ctx?.cwd || liveCtx?.cwd || process.cwd();
+        if (!isRemoteMachinesEnabled(cwd)) {
+            ctx?.ui?.notify?.(REMOTE_MACHINES_DISABLED_HINT, "warning");
+            return;
+        }
+
+        if (!hasInteractiveTui(ctx) || isBrowserDispatch(ctx)) {
+            const { listMachines, getHubToken, getHubWsUrl, getPodmanTargetImage, getPoolCapacity } =
+                buildComsMachinesReadDeps(cwd);
+            const [machines, hubToken, hubWsUrl, podmanTargetImage, poolCapacity] = await Promise.all([
+                listMachines(),
+                getHubToken(),
+                getHubWsUrl(),
+                getPodmanTargetImage(),
+                getPoolCapacity(),
+            ]);
+            try { ctx?.ui?.notify?.(formatComsMachinesPlainText(machines, hubToken, hubWsUrl, podmanTargetImage, poolCapacity), "info"); } catch {}
+            return;
+        }
+
+        const tuiAuth = authorizeInteractiveTuiSettingsMutation(ctx, "coms-machines");
+        if (!tuiAuth.ok) {
+            try { ctx?.ui?.notify?.(tuiAuth.error, "error"); } catch {}
+            return;
+        }
+
+        await openComsMachinesOverlay(ctx, buildComsMachinesOverlayDeps(ctx, cwd, tuiAuth.proof));
     };
 
     pi.registerCommand("coms-machines", {
@@ -3518,6 +3854,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         params: {
             name?: string;
             all?: boolean;
+            self?: boolean;
             project?: string;
             includeSessions?: boolean;
             force?: boolean;
@@ -3527,32 +3864,52 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         const ctxRef = useCtx ?? liveCtx;
         const name = typeof params.name === "string" && params.name.trim() ? params.name.trim() : undefined;
         const all = params.all === true;
+        const self = params.self === true;
         const rawProject = typeof params.project === "string" && params.project.trim() ? params.project.trim() : undefined;
         const scopedProject =
             rawProject === "*" || rawProject?.toLowerCase() === "all"
                 ? undefined
                 : (rawProject ?? ownProject(ctxRef));
-        if (!name && !all) {
+        if (!name && !all && !self) {
             return {
                 ok: false,
                 results: [],
-                text: "Specify peer `name` or `all: true` to reload peers.",
+                text: "Specify peer `name`, `all: true`, or `self: true` to reload peers.",
             };
         }
+        const trimNonEmpty = (v: unknown): string | undefined =>
+            typeof v === "string" && v.trim() ? v.trim() : undefined;
         const selfSessionId =
-            (typeof ctxRef?.sessionManager?.getSessionId === "function" ? ctxRef.sessionManager.getSessionId() : null) ||
-            process.env.PI_SESSION_ID ||
-            runtime.getSelf()?.sessionId ||
-            undefined;
+            trimNonEmpty(typeof ctxRef?.sessionManager?.getSessionId === "function" ? ctxRef.sessionManager.getSessionId() : null) ??
+            trimNonEmpty(process.env.PI_SESSION_ID) ??
+            trimNonEmpty(runtime.getSelf()?.sessionId);
+        if (self && !selfSessionId) {
+            log.warn("coms_peer_reload_missing_self_session_id", { name: name ?? null, all });
+            return {
+                ok: false,
+                results: [],
+                text: "Cannot resolve current session ID to reload self.",
+            };
+        }
+        const selfOnly = self && !name && !all;
 
-        const rpcParams: Record<string, unknown> = {
-            ...(name ? { name } : {}),
-            ...(all ? { all: true } : {}),
-            ...(scopedProject ? { project: scopedProject } : {}),
-            includeSessions: params.includeSessions === true,
-            ...(params.force === true ? { force: true } : {}),
-            ...(selfSessionId ? { excludeSessionId: selfSessionId } : {}),
-        };
+        const rpcParams: Record<string, unknown> = selfOnly
+            ? {
+                  sessionId: selfSessionId,
+                  ...(params.force === true ? { force: true } : {}),
+              }
+            : {
+                  ...(name ? { name } : {}),
+                  ...(all ? { all: true } : {}),
+                  ...(scopedProject ? { project: scopedProject } : {}),
+                  includeSessions: params.includeSessions === true,
+                  ...(params.force === true ? { force: true } : {}),
+                  ...(self
+                      ? { includeSessionId: selfSessionId }
+                      : selfSessionId
+                        ? { excludeSessionId: selfSessionId }
+                        : {}),
+              };
 
         const bridgeKey = resolveBridgeSessionKey(ctxRef);
         const hubClient =
@@ -3579,10 +3936,12 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 };
             }
             if (response.ok === false) {
+                const results = Array.isArray(response.results) ? response.results : [];
+                const reason = response.error ?? results.find((r) => !r.ok && r.reason)?.reason ?? "unknown error";
                 return {
                     ok: false,
-                    results: [],
-                    text: `Reload failed: ${response.error ?? "unknown error"}`,
+                    results,
+                    text: `Reload failed: ${reason}`,
                 };
             }
             const results = Array.isArray(response.results) ? response.results : [];
@@ -3590,8 +3949,9 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             log.info("coms_peer_reload", {
                 name: name ?? null,
                 all,
-                project: scopedProject ?? null,
-                includeSessions: params.includeSessions === true,
+                self,
+                project: selfOnly ? null : (scopedProject ?? null),
+                includeSessions: selfOnly ? false : params.includeSessions === true,
                 force: params.force === true,
                 matched: results.length,
                 okCount: results.filter((r) => r.ok && r.reloaded).length,
@@ -3603,13 +3963,13 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             };
         } catch (err: any) {
             const msg = err instanceof Error ? err.message : String(err);
-            log.warn("coms_peer_reload_failed", { name: name ?? null, all, error: msg });
+            log.warn("coms_peer_reload_failed", { name: name ?? null, all, self, error: msg });
             return { ok: false, results: [], text: `Reload failed: ${msg}` };
         }
     };
 
     pi.registerCommand("reload-peers", {
-        description: "Reload connected COMS peers via pi-ws-server (/reload-peers [name|all] [--project <p|*>] [--sessions] [--force])",
+        description: "Reload connected COMS peers via pi-ws-server (/reload-peers [name|all] [--self] [--project <p|*>] [--sessions] [--force])",
         handler: async (args: string, ctx: any) => {
             if (isHeadlessChildSession()) {
                 log.warn("coms_reload_peers_supervised_peer_blocked", { args: (args || "").trim() || null });
@@ -3624,12 +3984,15 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             const tokens = (args || "").trim().split(/\s+/).filter(Boolean);
             let targetName: string | undefined;
             let all = false;
+            let self = false;
             let includeSessions = false;
             let force = false;
             let project: string | undefined;
             for (let i = 0; i < tokens.length; i++) {
                 const tok = tokens[i];
-                if (tok === "--sessions" || tok === "--include-sessions") {
+                if (tok === "--self") {
+                    self = true;
+                } else if (tok === "--sessions" || tok === "--include-sessions") {
                     includeSessions = true;
                 } else if (tok === "--force" || tok === "-f") {
                     force = true;
@@ -3643,12 +4006,12 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     targetName = tok;
                 }
             }
-            if (!targetName && !all) {
+            if (!targetName && !all && !self) {
                 all = true;
             }
             if (!project) project = ownProject(ctx);
             const res = await reloadPeersViaWsHub(
-                { name: targetName, all, project, includeSessions, force },
+                { name: targetName, all, self, project, includeSessions, force },
                 ctx,
             );
             if (ctx?.hasUI && typeof ctx?.ui?.notify === "function") {
@@ -3712,6 +4075,20 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
 
     // ── PC-wide peer inventory & coordination (100% via pi-ws-server) ───
     const readSupervisionRecords = (): SupervisionRecord[] => cachedSupervisionRecords;
+
+    const markCachedSupervisionStopped = (
+        name: string,
+        project: string,
+        stoppedAt: string,
+        expectedRexBlockId?: string,
+    ): void => {
+        cachedSupervisionRecords = markSupervisionRecordStoppedInList(cachedSupervisionRecords, {
+            name,
+            project,
+            stoppedAt,
+            ...(expectedRexBlockId ? { expectedRexBlockId } : {}),
+        });
+    };
 
     const attachCreatedBy = (rows: RegistryRow[], records = readSupervisionRecords()): RegistryRow[] =>
         attachSupervisionMeta(rows, records);
@@ -4137,9 +4514,8 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             return await launchRemoteOnMachine(targetMachine, slotRes.slot?.token ?? null);
         }
 
-        const here = path.dirname(fileURLToPath(import.meta.url));
         const supervisor = [
-            path.join(here, "..", "..", "scripts", "coms-peer-supervisor.mjs"),
+            path.join(resolvePackageRoot(import.meta.url), "scripts", "coms-peer-supervisor.mjs"),
             path.join(resolvePiAgentDir(), "npm", "node_modules", "pi-orchestrator-config", "scripts", "coms-peer-supervisor.mjs"),
             path.join(liveCtx?.cwd || process.cwd(), "scripts", "coms-peer-supervisor.mjs"),
         ].map(candidate => path.resolve(candidate)).find(candidate => existsSync(candidate)) ?? "";
@@ -4518,6 +4894,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     liveRow,
                     activeHub,
                     localHubHttpBaseUrl,
+                    wsHubToken: hubConn?.token ?? options.wsHubToken ?? null,
+                    onSupervisionStopped: ({ name, project, stoppedAt }) => {
+                        markCachedSupervisionStopped(name, project, stoppedAt);
+                    },
                     logger: log,
                 });
                 remoteKillPromises.push(remoteWork);
@@ -4747,17 +5127,18 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 exposure: "codemode",
                 namespace: TOOL_NAMESPACES.coms,
                 annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-                description: "Reload one or all connected COMS peers (and optionally interactive Pi sessions via include_sessions:true) over pi-ws-server. Defaults to this project; pass project:\"*\" for all projects. Excludes the caller session by default. Busy peers queue the reload until idle unless force:true.",
+                description: "Reload one or all connected COMS peers (and optionally interactive Pi sessions via include_sessions:true) over pi-ws-server. Defaults to this project; pass project:\"*\" for all projects. Excludes the caller session by default unless self:true (pass self:true alone to reload only this session). Busy peers queue the reload until idle unless force:true.",
                 parameters: Type.Object({
                     name: Type.Optional(Type.String({ description: "Peer name (cname) to reload" })),
                     all: Type.Optional(Type.Boolean({ description: "Reload all connected peers in scope" })),
+                    self: Type.Optional(Type.Boolean({ description: "Also reload this caller session (or only self when name and all are omitted; default false)" })),
                     project: Type.Optional(Type.String({ description: "Project namespace filter, or \"*\" for all projects (default: this project)" })),
                     include_sessions: Type.Optional(Type.Boolean({ description: "When all:true, also reload interactive non-peer Pi sessions (default false)" })),
                     force: Type.Optional(Type.Boolean({ description: "Force immediate reload even if target is mid-turn (default false)" })),
                 }),
                 async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx?: any) {
                     if (isHeadlessChildSession()) {
-                        log.warn("coms_peer_reload_supervised_peer_blocked", { name: params?.name ?? null, all: Boolean(params?.all) });
+                        log.warn("coms_peer_reload_supervised_peer_blocked", { name: params?.name ?? null, all: Boolean(params?.all), self: Boolean(params?.self) });
                         return {
                             content: [{ type: "text" as const, text: "Refused: coms_peer_reload is blocked inside supervised COMS peers and subagent children. Ask the host orchestrator to reload peers." }],
                             details: { ok: false, results: [], blocked: true } as { ok: boolean; results: SessionReloadResultItem[]; blocked?: boolean },
@@ -4768,6 +5149,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         {
                             name: params?.name,
                             all: params?.all === true,
+                            self: params?.self === true,
                             project: params?.project,
                             includeSessions: params?.include_sessions === true,
                             force: params?.force === true,
@@ -4777,7 +5159,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     return {
                         content: [{ type: "text" as const, text: res.text }],
                         details: { ok: res.ok, results: res.results } as { ok: boolean; results: SessionReloadResultItem[]; blocked?: boolean },
-                        ...(!res.ok && res.results.length === 0 ? { isError: true } : {}),
+                        ...(!res.ok ? { isError: true } : {}),
                     };
                 },
             });
@@ -4813,8 +5195,39 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             });
             if (typeof unsub === "function") unsubs.push(unsub);
             const openMachinesUnsub = pi.events?.on?.("coms:open-machines-overlay", (raw: unknown) => {
-                const req = raw as { ctx?: any; handled?: boolean; done?: Promise<void> } | null;
+                const req = raw as OpenRemoteMachinesEventPayload | null;
                 if (!req || typeof req !== "object" || !req.ctx) return;
+                if (req.embed) {
+                    const cwd = req.ctx?.cwd || liveCtx?.cwd || process.cwd();
+                    if (!isRemoteMachinesEnabled(cwd)) {
+                        req.handled = true;
+                        req.error = REMOTE_MACHINES_DISABLED_HINT;
+                        req.errorLevel = "warning";
+                        return;
+                    }
+                    const tuiAuth = authorizeInteractiveTuiSettingsMutation(req.ctx, "coms-machines");
+                    if (!tuiAuth.ok) {
+                        req.handled = true;
+                        req.error = tuiAuth.error;
+                        req.errorLevel = "error";
+                        return;
+                    }
+                    const deps = buildComsMachinesOverlayDeps(req.ctx, cwd, tuiAuth.proof);
+                    req.component = createComsMachinesComponent(
+                        req.embed.tui,
+                        req.embed.theme,
+                        req.embed.keybindings,
+                        deps,
+                        {
+                            onClose: req.embed.onClose,
+                            onMutated: req.embed.onMutated,
+                            embedded: true,
+                            autoImportOnOpen: true,
+                        },
+                    );
+                    req.handled = true;
+                    return;
+                }
                 req.handled = true;
                 req.done = comsMachinesCmdHandler("", req.ctx);
             });

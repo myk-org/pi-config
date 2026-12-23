@@ -63,7 +63,19 @@ const log = createLogger("pi-vertex-claude");
 // Pricing from: https://cloud.google.com/vertex-ai/generative-ai/pricing#partner-models
 // =============================================================================
 
-const VERTEX_CLAUDE_MODELS = [
+export interface VertexClaudeModel {
+	id: string;
+	name: string;
+	reasoning: boolean;
+	input: ("text" | "image")[];
+	cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
+	contextWindow: number;
+	maxTokens: number;
+	rank: number;
+	label?: string;
+}
+
+const VERTEX_CLAUDE_MODELS: VertexClaudeModel[] = [
 	{
 		id: "claude-opus-4-8",
 		name: "Claude Opus 4.8 (Vertex)",
@@ -72,6 +84,7 @@ const VERTEX_CLAUDE_MODELS = [
 		cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
 		contextWindow: 1000000,
 		maxTokens: 128000,
+		rank: 0,
 	},
 	{
 		id: "claude-opus-4-6",
@@ -81,6 +94,7 @@ const VERTEX_CLAUDE_MODELS = [
 		cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
 		contextWindow: 200000,
 		maxTokens: 128000,
+		rank: 0,
 	},
 	{
 		id: "claude-sonnet-4-6",
@@ -90,6 +104,7 @@ const VERTEX_CLAUDE_MODELS = [
 		cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
 		contextWindow: 200000,
 		maxTokens: 64000,
+		rank: 0,
 	},
 	{
 		id: "claude-opus-4-5@20251101",
@@ -99,6 +114,8 @@ const VERTEX_CLAUDE_MODELS = [
 		cost: { input: 15, output: 75, cacheRead: 1.5, cacheWrite: 18.75 },
 		contextWindow: 200000,
 		maxTokens: 32000,
+		rank: 2,
+		label: "legacy",
 	},
 	{
 		id: "claude-opus-4-1@20250805",
@@ -108,6 +125,8 @@ const VERTEX_CLAUDE_MODELS = [
 		cost: { input: 15, output: 75, cacheRead: 1.5, cacheWrite: 18.75 },
 		contextWindow: 200000,
 		maxTokens: 32000,
+		rank: 2,
+		label: "legacy",
 	},
 	{
 		id: "claude-opus-4@20250514",
@@ -117,6 +136,8 @@ const VERTEX_CLAUDE_MODELS = [
 		cost: { input: 15, output: 75, cacheRead: 1.5, cacheWrite: 18.75 },
 		contextWindow: 200000,
 		maxTokens: 32000,
+		rank: 2,
+		label: "legacy",
 	},
 	{
 		id: "claude-sonnet-4-5@20250929",
@@ -126,6 +147,8 @@ const VERTEX_CLAUDE_MODELS = [
 		cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
 		contextWindow: 200000,
 		maxTokens: 64000,
+		rank: 2,
+		label: "legacy",
 	},
 	{
 		id: "claude-sonnet-4@20250514",
@@ -135,6 +158,8 @@ const VERTEX_CLAUDE_MODELS = [
 		cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
 		contextWindow: 200000,
 		maxTokens: 64000,
+		rank: 2,
+		label: "legacy",
 	},
 	{
 		id: "claude-3-7-sonnet@20250219",
@@ -144,6 +169,8 @@ const VERTEX_CLAUDE_MODELS = [
 		cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
 		contextWindow: 200000,
 		maxTokens: 64000,
+		rank: 2,
+		label: "legacy",
 	},
 	{
 		id: "claude-haiku-4-5@20251001",
@@ -153,6 +180,8 @@ const VERTEX_CLAUDE_MODELS = [
 		cost: { input: 1, output: 5, cacheRead: 0.1, cacheWrite: 1.25 },
 		contextWindow: 200000,
 		maxTokens: 64000,
+		rank: 2,
+		label: "legacy",
 	},
 	{
 		id: "claude-3-5-sonnet-v2@20241022",
@@ -162,6 +191,8 @@ const VERTEX_CLAUDE_MODELS = [
 		cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
 		contextWindow: 200000,
 		maxTokens: 8192,
+		rank: 2,
+		label: "legacy",
 	},
 	{
 		id: "claude-3-5-haiku@20241022",
@@ -171,6 +202,8 @@ const VERTEX_CLAUDE_MODELS = [
 		cost: { input: 0.8, output: 4, cacheRead: 0.08, cacheWrite: 1 },
 		contextWindow: 200000,
 		maxTokens: 8192,
+		rank: 2,
+		label: "legacy",
 	},
 ];
 
@@ -178,7 +211,7 @@ const VERTEX_CLAUDE_MODELS = [
 const CONTEXT_1M_MODEL_IDS = new Set(["claude-opus-4-6", "claude-sonnet-4-6"]);
 const CONTEXT_1M_BETA = "context-1m-2025-08-07";
 
-export function buildModels(): typeof VERTEX_CLAUDE_MODELS {
+export function buildModels(): VertexClaudeModel[] {
 	const models = [...VERTEX_CLAUDE_MODELS];
 
 	if (process.env.VERTEX_CLAUDE_1M === "true") {
@@ -189,6 +222,8 @@ export function buildModels(): typeof VERTEX_CLAUDE_MODELS {
 					id: `${model.id}-1m`,
 					name: model.name.replace("(Vertex)", "(Vertex 1M)"),
 					contextWindow: 1000000,
+					rank: model.rank + 1,
+					label: "1M context",
 				});
 			}
 		}

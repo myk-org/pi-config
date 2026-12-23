@@ -13,13 +13,13 @@ import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { resolvePackageRoot } from "./package-root.js";
 
 const execFileAsync = promisify(execFile);
 
 /** Matches `MIN_PI_VERSION` in `pi-version.ts` without introducing a `logger.ts` -> `project-settings.ts` import cycle. */
-const DEFAULT_MIN_PI_VERSION = "1.8.0";
+const DEFAULT_MIN_PI_VERSION = "1.11.0";
 
 export const DEFAULT_BASE_IMAGE = "registry.fedoraproject.org/fedora:45";
 export const IMAGE_REPO = "localhost/pi-peer";
@@ -59,9 +59,7 @@ export function clearCachedHostPiVersion(): void {
   cachedHostPiVersionFailure = null;
 }
 
-export function resolvePackageRoot(moduleUrl: string = import.meta.url): string {
-  return path.resolve(path.dirname(fileURLToPath(moduleUrl)), "..", "..");
-}
+export { resolvePackageRoot };
 
 export function validateBaseImage(baseImage: unknown): { ok: true; value: string } | { ok: false; error: string } {
   if (typeof baseImage !== "string" || !baseImage.trim()) {

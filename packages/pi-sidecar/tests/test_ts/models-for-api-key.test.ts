@@ -36,17 +36,23 @@ const writeManifest = (dir: string, providers: Record<string, Record<string, unk
   writeFileSync(join(dir, "models.json"), JSON.stringify({ providers }));
 };
 
-/** SessionStore over a written models.json; the dir is both runtime catalog and startup trust snapshot. */
-const storeForDir = async (dir: string) => {
-  const runtime = await ModelRuntime.create({ modelsPath: join(dir, "models.json"), authPath: join(dir, "auth.json"), refreshOnCreate: false });
-  return new SessionStore({ runtime: new PiProviderRuntime({ agentDir: dir, modelRuntime: runtime }) });
-};
+const storeRuntimes = new WeakMap<SessionStore, ModelRuntime>();
 
 /** Issue 913 shape: the startup-snapshot dir differs from the runtime catalog dir. */
-const splitStore = async (manifestDir: string, runtimeDir: string) => {
+const splitStore = async (manifestDir: string, runtimeDir: string): Promise<SessionStore> => {
   const runtime = await ModelRuntime.create({ modelsPath: join(runtimeDir, "models.json"), authPath: join(runtimeDir, "auth.json"), refreshOnCreate: false });
-  return new SessionStore({ runtime: new PiProviderRuntime({ agentDir: manifestDir, modelRuntime: runtime }) });
+  try {
+    const store = new SessionStore({ runtime: new PiProviderRuntime({ agentDir: manifestDir, modelRuntime: runtime }) });
+    storeRuntimes.set(store, runtime);
+    return store;
+  } catch (error) {
+    await runtime.dispose();
+    throw error;
+  }
 };
+
+/** SessionStore over a written models.json; the dir is both runtime catalog and startup trust snapshot. */
+const storeForDir = (dir: string) => splitStore(dir, dir);
 
 /** Replace global fetch; the returned closure restores it. */
 const stubFetch = (stub: typeof fetch): (() => void) => {
@@ -60,10 +66,24 @@ const respondJson = (make: (input: RequestInfo | URL, init?: RequestInit) => unk
 const refuseOutbound = (onCall?: () => void): (() => void) =>
   stubFetch((() => { onCall?.(); throw new Error("unexpected outbound request"); }) as unknown as typeof fetch);
 
-/** Dispose the store and delete temp fixture dirs. */
-const cleanup = async (store: SessionStore, ...dirs: string[]): Promise<void> => {
-  await store.disposeAll();
-  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+/** Dispose the store, any tracked ModelRuntime, and delete temp fixture dirs. */
+const cleanup = async (
+  target: SessionStore | { store?: SessionStore; runtime?: ModelRuntime },
+  ...dirs: string[]
+): Promise<void> => {
+  const store = target instanceof SessionStore ? target : target.store;
+  const runtime = target instanceof SessionStore
+    ? storeRuntimes.get(target)
+    : (target.runtime ?? (store ? storeRuntimes.get(store) : undefined));
+  try {
+    await store?.disposeAll();
+  } finally {
+    try {
+      await runtime?.dispose();
+    } finally {
+      for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+    }
+  }
 };
 
 describe("POST /models/for-api-key", { concurrency: false }, () => {
@@ -336,23 +356,28 @@ describe("SessionStore key-scoped OpenAI-compatible discovery", { concurrency: f
   it("lists groq models only at the SDK builtin endpoint", async () => {
     const dir = makeTempDir("sidecar-839-groq-");
     const runtime = await ModelRuntime.create({ modelsPath: null, authPath: join(dir, "auth.json"), refreshOnCreate: false });
-    const store = storeForRuntime(runtime);
-    const paths: string[] = [];
-    const restore = respondJson((input) => { paths.push(String(input)); return { data: [{ id: "new-private-839" }] }; });
+    let createdStore: SessionStore | undefined;
+    let restore: (() => void) | undefined;
     try {
+      const store = storeForRuntime(runtime);
+      createdStore = store;
+      const paths: string[] = [];
+      restore = respondJson((input) => { paths.push(String(input)); return { data: [{ id: "new-private-839" }] }; });
       assert.deepEqual((await store.getModelsForApiKey("groq", keyA)).models.map((m) => m.id), ["new-private-839"]);
       assert.equal(paths.at(-1), "https://api.groq.com/openai/v1/models");
-    } finally { restore(); await cleanup(store, dir); }
+    } finally { restore?.(); await cleanup({ store: createdStore, runtime }, dir); }
   });
 
   it("returns no listing for a session-key provider without a native model-list endpoint", async () => {
     const dir = makeTempDir("sidecar-839-nolist-");
     const runtime = await ModelRuntime.create({ modelsPath: null, authPath: join(dir, "auth.json"), refreshOnCreate: false });
-    const native = fauxProvider({ provider: "key-no-list-839", models: [{ id: "static-only" }] });
-    native.provider.auth = { apiKey: { name: "Key", resolve: async () => undefined } } as never;
-    runtime.registerNativeProvider(native.provider);
-    const store = storeForRuntime(runtime);
+    let createdStore: SessionStore | undefined;
     try {
+      const native = fauxProvider({ provider: "key-no-list-839", models: [{ id: "static-only" }] });
+      native.provider.auth = { apiKey: { name: "Key", resolve: async () => undefined } } as never;
+      runtime.registerNativeProvider(native.provider);
+      const store = storeForRuntime(runtime);
+      createdStore = store;
       assert.equal((await store.getProviderStatus("key-no-list-839")).supportsSessionApiKey, true);
       assert.ok(runtime.getModels("key-no-list-839").some((model) => model.id === "static-only"));
       assert.deepEqual(await store.getModelsForApiKey("key-no-list-839", keyA), {
@@ -360,7 +385,7 @@ describe("SessionStore key-scoped OpenAI-compatible discovery", { concurrency: f
       });
       assert.equal(store.count(), 0);
     } finally {
-      await cleanup(store, dir);
+      await cleanup({ store: createdStore, runtime }, dir);
     }
   });
 
@@ -418,52 +443,61 @@ describe("SessionStore key-scoped OpenAI-compatible discovery", { concurrency: f
   it("does not include the supplied key in discovery errors", async () => {
     const dir = makeTempDir("sidecar-839-secret-");
     const runtime = await ModelRuntime.create({ modelsPath: null, authPath: join(dir, "auth.json"), refreshOnCreate: false });
-    const store = storeForRuntime(runtime);
-    const restore = respondJson(() => ({ error: `invalid ${keyA}` }), 401);
+    let createdStore: SessionStore | undefined;
+    let restore: (() => void) | undefined;
     try {
+      const store = storeForRuntime(runtime);
+      createdStore = store;
+      restore = respondJson(() => ({ error: `invalid ${keyA}` }), 401);
       await assert.rejects(() => store.create({ provider: "openai", model: "unknown-839", systemPrompt: "hi", cwd: dir, agentDir: dir, tools: [], apiKey: keyA }),
         (error: any) => { noKey(error.message, keyA); return error.statusCode === 401; });
     } finally {
-      restore();
-      await cleanup(store, dir);
+      restore?.();
+      await cleanup({ store: createdStore, runtime }, dir);
     }
   });
 
   it("marks a key-discovered model as unknown-priced on the stored session", async () => {
     const dir = makeTempDir("sidecar-839-zeroprice-");
     const runtime = await ModelRuntime.create({ modelsPath: null, authPath: join(dir, "auth.json"), refreshOnCreate: false });
-    const piRuntime = new PiProviderRuntime({ modelRuntime: runtime });
-    let created: CreatedRuntimeSession | undefined;
-    const origCreate = piRuntime.createSession.bind(piRuntime);
-    piRuntime.createSession = async (input) => {
-      created = await origCreate(input);
-      return created;
-    };
-    const store = new SessionStore({ runtime: piRuntime });
-    const restore = respondJson(() => ({ models: [
-      { name: "models/gemini-zeroprice-839", supportedGenerationMethods: ["generateContent"], inputTokenLimit: 4096, outputTokenLimit: 1024 },
-    ] }));
+    let createdStore: SessionStore | undefined;
+    let restore: (() => void) | undefined;
     try {
+      const piRuntime = new PiProviderRuntime({ modelRuntime: runtime });
+      let created: CreatedRuntimeSession | undefined;
+      const origCreate = piRuntime.createSession.bind(piRuntime);
+      piRuntime.createSession = async (input) => {
+        created = await origCreate(input);
+        return created;
+      };
+      const store = new SessionStore({ runtime: piRuntime });
+      createdStore = store;
+      restore = respondJson(() => ({ models: [
+        { name: "models/gemini-zeroprice-839", supportedGenerationMethods: ["generateContent"], inputTokenLimit: 4096, outputTokenLimit: 1024 },
+      ] }));
       const id = await store.create({ provider: "google", model: "gemini-zeroprice-839", systemPrompt: "hi", cwd: dir, agentDir: dir, tools: [], apiKey: keyA });
       assert.equal(created?.pricingKnown, false, "a key-discovered model has no catalog price, so pricing is unknown");
       store.delete(id);
-    } finally { restore(); await cleanup(store, dir); }
+    } finally { restore?.(); await cleanup({ store: createdStore, runtime }, dir); }
   });
 
   it("rejects embedding-only Google models even with native limits", async () => {
     const dir = makeTempDir("sidecar-839-embed-");
     const runtime = await ModelRuntime.create({ modelsPath: null, authPath: join(dir, "auth.json"), refreshOnCreate: false });
-    const store = storeForRuntime(runtime);
-    const restore = respondJson(() => ({ models: [
-      { name: "models/embedding-private-839", supportedGenerationMethods: ["embedContent"], inputTokenLimit: 4096, outputTokenLimit: 1024 },
-    ] }));
+    let createdStore: SessionStore | undefined;
+    let restore: (() => void) | undefined;
     try {
+      const store = storeForRuntime(runtime);
+      createdStore = store;
+      restore = respondJson(() => ({ models: [
+        { name: "models/embedding-private-839", supportedGenerationMethods: ["embedContent"], inputTokenLimit: 4096, outputTokenLimit: 1024 },
+      ] }));
       await assert.rejects(
         () => store.create({ provider: "google", model: "embedding-private-839", systemPrompt: "hi", cwd: dir, agentDir: dir, tools: [], apiKey: keyA }),
         (error: any) => error.statusCode === 400,
       );
       assert.equal(store.count(), 0);
-    } finally { restore(); await cleanup(store, dir); }
+    } finally { restore?.(); await cleanup({ store: createdStore, runtime }, dir); }
   });
 
   it("uses the local model API per key without modifying the shared catalog or cache", async () => {
@@ -480,8 +514,10 @@ describe("SessionStore key-scoped OpenAI-compatible discovery", { concurrency: f
       models: [{ id: "unverified-static", name: "Unverified" }],
     } });
     const runtime = await ModelRuntime.create({ modelsPath: join(dir, "models.json"), authPath: join(dir, "auth.json"), refreshOnCreate: false });
-    const store = storeForRuntime(runtime);
+    let createdStore: SessionStore | undefined;
     try {
+      const store = storeForRuntime(runtime);
+      createdStore = store;
       const before = (await store.getModels()).filter((model) => model.provider === "gateway.839");
       const snapshot = runtime.getAvailableSnapshot().filter((model) => model.provider === "gateway.839");
       const [a, b] = await Promise.all([
@@ -510,9 +546,12 @@ describe("SessionStore key-scoped OpenAI-compatible discovery", { concurrency: f
       noKey(JSON.stringify(runtime.getAvailableSnapshot()), keyA);
       noKey(JSON.stringify(runtime.getAvailableSnapshot()), keyB);
     } finally {
-      await store.disposeAll();
-      await close(api);
-      rmSync(dir, { recursive: true, force: true });
+      try {
+        await cleanup({ store: createdStore, runtime });
+      } finally {
+        await close(api);
+        rmSync(dir, { recursive: true, force: true });
+      }
     }
   });
 });

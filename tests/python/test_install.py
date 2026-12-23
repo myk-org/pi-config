@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import importlib
 import json
+import logging
 import multiprocessing
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -32,6 +34,7 @@ from install_sources import (  # noqa: E402
     PI_VERTEX_GIT,
     PI_VERTEX_NPM,
     PI_VERTEX_SETTINGS_MARKER,
+    PI_WEB_ACCESS_NPM,
     RETIRED_VERTEX_GIT,
     create_logger,
     is_pi_pkg_installed,
@@ -52,6 +55,7 @@ REPO = Path(__file__).resolve().parents[2]
 @pytest.fixture(autouse=True)
 def _isolate_install_module_home(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep ``install.HOME`` aligned with the per-test isolated ``HOME``."""
+    monkeypatch.delenv("PI_CODING_AGENT_DIR", raising=False)
     install = sys.modules.get("install")
     if install is not None:
         monkeypatch.setattr(install, "HOME", Path.home())
@@ -168,9 +172,10 @@ def _package_files_field() -> list[str]:
 def _stage_npm_pack_copy(stage: Path) -> None:
     """Stage a temporary copy of packable repo entries so ``npm pack`` never writes to ``REPO``.
 
-    Gitignored ``dist/`` may be absent on a clean checkout. Write minimal
-    ``index.html`` fixtures only inside ``stage`` so ``npm pack --ignore-scripts``
-    still lists dashboard entrypoints without mutating the real repo tree.
+    Gitignored ``dist/`` and ``extensions-dist/`` may be absent on a clean
+    checkout. Write minimal fixtures only inside ``stage`` so ``npm pack
+    --ignore-scripts`` still lists dashboard and precompiled extension
+    entrypoints without mutating the real repo tree.
     """
     log = create_logger("install-test")
     stage.mkdir(parents=True, exist_ok=True)
@@ -206,6 +211,18 @@ def _stage_npm_pack_copy(stage: Path) -> None:
             continue
         path.write_text("<!doctype html><title>pack-fixture</title>\n", encoding="utf-8")
         log.debug("wrote ui dist pack fixture in stage path=%s", path)
+
+    for rel, content in (
+        ("extensions-dist/index.mjs", "export default async function registerAllExtensions() {}\n"),
+        ("extensions-dist/package.json", '{\n  "type": "module"\n}\n'),
+    ):
+        path = stage / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_file():
+            log.debug("extensions-dist file already present in stage path=%s", path)
+            continue
+        path.write_text(content, encoding="utf-8")
+        log.debug("wrote extensions-dist pack fixture in stage path=%s", path)
 
 
 def _npm_pack_paths(stage: Path) -> list[str]:
@@ -243,7 +260,8 @@ def test_package_json_files_field_and_prepack_ship_pidash_pidiff() -> None:
     for glob in NPM_FILES_FORBIDDEN_TREES:
         assert glob not in files
     scripts = json.loads((REPO / "package.json").read_text())["scripts"]
-    assert scripts["prepack"] == "npm run build:extension-uis"
+    assert scripts["prepack"] == "npm run build:extensions -- --prune-all && npm run build:extension-uis"
+    assert "build-extensions.mjs" in scripts["build:extensions"]
     assert "build-extension-uis.sh" in scripts["build:extension-uis"]
     assert "prepublishOnly" not in scripts
 
@@ -904,6 +922,30 @@ def test_install_py_runs_standalone_without_install_sources(tmp_path: Path) -> N
     # Verify standalone fallback constants & helpers stay 100% in sync with install_sources.py.
     legacy_cfg = '{"packages":["git:github.com/myk-org/pi-config"]}'
     legacy_vtx = '{"packages":["git:github.com/myk-org/pi-config/packages/pi-vertex-claude"]}'
+    changelog_only = json.dumps({
+        "extensionChangelogVersions": {
+            json.dumps({"source": PI_CONFIG_NPM, "scope": "user"}): "8.11.0",
+            json.dumps({"source": PI_CONFIG_GIT, "scope": "user"}): "8.10.0",
+            json.dumps({"source": PI_VERTEX_NPM, "scope": "user"}): "2.0.0",
+            json.dumps({"source": PI_WEB_ACCESS_NPM, "scope": "user"}): "1.2.3",
+        },
+        "packages": [],
+    })
+    object_pkgs = json.dumps({
+        "packages": [
+            {"source": PI_CONFIG_NPM, "extensions": ["x.ts"]},
+            {"source": PI_WEB_ACCESS_NPM},
+            {"source": PI_CONFIG_GIT},
+        ]
+    })
+    legacy_cfg_with_changelog = json.dumps({
+        "packages": [PI_CONFIG_GIT],
+        "extensionChangelogVersions": {json.dumps({"source": PI_CONFIG_NPM, "scope": "user"}): "8.11.0"},
+    })
+    legacy_vtx_with_changelog = json.dumps({
+        "packages": [PI_VERTEX_GIT],
+        "extensionChangelogVersions": {json.dumps({"source": PI_VERTEX_NPM, "scope": "user"}): "2.0.0"},
+    })
     probe = "\n".join([
         "import importlib.util, json, sys",
         f"spec = importlib.util.spec_from_file_location('standalone_install', {str(standalone_script)!r})",
@@ -912,6 +954,10 @@ def test_install_py_runs_standalone_without_install_sources(tmp_path: Path) -> N
         "spec.loader.exec_module(mod)",
         f"legacy_cfg = {legacy_cfg!r}",
         f"legacy_vtx = {legacy_vtx!r}",
+        f"changelog_only = {changelog_only!r}",
+        f"object_pkgs = {object_pkgs!r}",
+        f"legacy_cfg_with_changelog = {legacy_cfg_with_changelog!r}",
+        f"legacy_vtx_with_changelog = {legacy_vtx_with_changelog!r}",
         "print(json.dumps({",
         "  'PI_CONFIG_NPM': mod.PI_CONFIG_NPM,",
         "  'PI_VERTEX_NPM': mod.PI_VERTEX_NPM,",
@@ -920,6 +966,15 @@ def test_install_py_runs_standalone_without_install_sources(tmp_path: Path) -> N
         "  'cfg_cmd': mod.pi_config_pi_cmd(False, legacy_cfg),",
         "  'vtx_migrate': mod.should_migrate_vertex_to_npm(legacy_vtx),",
         "  'vtx_cmd': mod.vertex_pi_cmd(False, legacy_vtx),",
+        "  'changelog_cfg_installed': mod.is_pi_pkg_installed(changelog_only, mod.PI_CONFIG_NPM),",
+        "  'changelog_vtx_installed': mod.is_pi_pkg_installed(changelog_only, mod.PI_VERTEX_NPM),",
+        "  'changelog_web_installed': mod.is_pi_pkg_installed(changelog_only, 'pi-web-access'),",
+        "  'changelog_git_quoted': mod.is_quoted_package_source(changelog_only, mod._PI_CONFIG_GIT),",
+        "  'obj_cfg_installed': mod.is_pi_pkg_installed(object_pkgs, mod.PI_CONFIG_NPM),",
+        "  'obj_web_installed': mod.is_pi_pkg_installed(object_pkgs, 'pi-web-access'),",
+        "  'obj_git_quoted': mod.is_quoted_package_source(object_pkgs, mod._PI_CONFIG_GIT),",
+        "  'cfg_migrate_with_changelog_cmd': mod.pi_config_pi_cmd(False, legacy_cfg_with_changelog),",
+        "  'vtx_migrate_with_changelog_cmd': mod.vertex_pi_cmd(False, legacy_vtx_with_changelog),",
         "}))",
     ])
     sync_proc = subprocess.run(
@@ -939,6 +994,15 @@ def test_install_py_runs_standalone_without_install_sources(tmp_path: Path) -> N
         "cfg_cmd": pi_config_pi_cmd(False, legacy_cfg),
         "vtx_migrate": should_migrate_vertex_to_npm(legacy_vtx),
         "vtx_cmd": vertex_pi_cmd(False, legacy_vtx),
+        "changelog_cfg_installed": False,
+        "changelog_vtx_installed": False,
+        "changelog_web_installed": False,
+        "changelog_git_quoted": False,
+        "obj_cfg_installed": True,
+        "obj_web_installed": True,
+        "obj_git_quoted": True,
+        "cfg_migrate_with_changelog_cmd": f"pi uninstall {PI_CONFIG_GIT} && pi install {PI_CONFIG_NPM}",
+        "vtx_migrate_with_changelog_cmd": f"pi uninstall {PI_VERTEX_GIT} && pi install {PI_VERTEX_NPM}",
     }
 
 
@@ -2055,10 +2119,23 @@ def test_install_cli_runs_without_questionary(flag: str, tmp_path: Path) -> None
     home.mkdir()
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for name in ("pi", "rtk"):
-        stub = bin_dir / name
-        stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        stub.chmod(0o755)
+    rtk_stub = bin_dir / "rtk"
+    rtk_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    rtk_stub.chmod(0o755)
+    pi_stub = bin_dir / "pi"
+    pi_stub.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" -I -S -c \'\n'
+        "import json, os, pathlib, sys\n"
+        'if len(sys.argv) >= 3 and sys.argv[1] == "install":\n'
+        '    p = pathlib.Path(os.environ["HOME"]) / ".pi/agent/settings.json"\n'
+        "    p.parent.mkdir(parents=True, exist_ok=True)\n"
+        '    d = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {"packages": []}\n'
+        '    d.setdefault("packages", []).append(sys.argv[2])\n'
+        '    p.write_text(json.dumps(d), encoding="utf-8")\n'
+        '\' "$@"\n',
+        encoding="utf-8",
+    )
+    pi_stub.chmod(0o755)
 
     # -I -S isolates from user env and site-packages so questionary cannot be imported.
     env = {"HOME": str(home), "PATH": str(bin_dir), "TMPDIR": str(tmp_path)}
@@ -2746,3 +2823,439 @@ def test_check_prereqs_auto_all_skips_questionary_when_soft_prereq_missing(
 
     assert prereqs == {"node": False, "git": False, "pi": True, "uv": True}
     assert "Some prerequisites missing. Dependent tools will be skipped." in out
+
+
+# ── Issue #2040: settings.json packages parsing & post-install verification ──
+
+
+@pytest.mark.parametrize("include_empty_packages", [True, False])
+def test_extension_changelog_versions_only_is_not_treated_as_installed(
+    include_empty_packages: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Mentions in ``extensionChangelogVersions`` alone must never mark packages installed."""
+    _stub_questionary()
+    install = importlib.import_module("install")
+    settings_obj: dict[str, Any] = {
+        "extensionChangelogVersions": {
+            json.dumps({"source": PI_CONFIG_NPM, "scope": "user"}): "8.11.0",
+            json.dumps({"source": PI_CONFIG_GIT, "scope": "user"}): "8.10.0",
+            json.dumps({"source": PI_VERTEX_NPM, "scope": "user"}): "2.0.0",
+            json.dumps({"source": PI_WEB_ACCESS_NPM, "scope": "user"}): "1.2.3",
+        },
+    }
+    if include_empty_packages:
+        settings_obj["packages"] = []
+    settings_text = json.dumps(settings_obj)
+
+    assert is_pi_pkg_installed(settings_text, PI_CONFIG_NPM) is False
+    assert is_quoted_package_source(settings_text, PI_CONFIG_GIT) is False
+    assert is_pi_pkg_installed(settings_text, PI_VERTEX_NPM) is False
+    assert is_pi_pkg_installed(settings_text, "pi-web-access") is False
+    assert pi_config_pi_cmd(False, settings_text) == f"pi install {PI_CONFIG_NPM}"
+    assert vertex_pi_cmd(False, settings_text) == f"pi install {PI_VERTEX_NPM}"
+
+    home = tmp_path / "home"
+    settings_path = home / ".pi/agent/settings.json"
+    settings_path.parent.mkdir(parents=True)
+    settings_path.write_text(settings_text, encoding="utf-8")
+    monkeypatch.setattr(install, "HOME", home)
+    monkeypatch.setattr(install, "_run_quiet", lambda _cmd: "")
+    monkeypatch.setattr(install.shutil, "which", lambda _name: None)
+
+    step1_tools = {t.name: t for t in install.build_steps(_prereqs())[0].tools}
+    assert step1_tools["pi-config"].installed is False
+    assert step1_tools["pi-config"].install_cmd == f"pi install {PI_CONFIG_NPM}"
+    assert step1_tools["pi-config"].verify_pi_package == PI_CONFIG_NPM
+    assert step1_tools["pi-vertex-claude"].installed is False
+    assert step1_tools["pi-vertex-claude"].install_cmd == f"pi install {PI_VERTEX_NPM}"
+    assert step1_tools["pi-vertex-claude"].verify_pi_package == PI_VERTEX_NPM
+    assert step1_tools["pi-web-access"].installed is False
+    assert step1_tools["pi-web-access"].install_cmd == f"pi install {PI_WEB_ACCESS_NPM}"
+    assert step1_tools["pi-web-access"].verify_pi_package == PI_WEB_ACCESS_NPM
+
+
+def test_legacy_git_migration_installs_npm_even_when_changelog_mentions_npm() -> None:
+    """Legacy git->npm migration must uninstall git AND install npm if npm is only in changelog."""
+    cfg_settings = json.dumps({
+        "packages": [PI_CONFIG_GIT],
+        "extensionChangelogVersions": {
+            json.dumps({"source": PI_CONFIG_NPM, "scope": "user"}): "8.11.0",
+        },
+    })
+    assert should_migrate_pi_config_to_npm(cfg_settings) is True
+    cfg_cmd = pi_config_pi_cmd(False, cfg_settings)
+    assert f"pi uninstall {PI_CONFIG_GIT}" in cfg_cmd
+    assert f"pi install {PI_CONFIG_NPM}" in cfg_cmd
+
+    vtx_settings = json.dumps({
+        "packages": [PI_VERTEX_GIT],
+        "extensionChangelogVersions": {
+            json.dumps({"source": PI_VERTEX_NPM, "scope": "user"}): "2.0.0",
+        },
+    })
+    assert should_migrate_vertex_to_npm(vtx_settings) is True
+    vtx_cmd = vertex_pi_cmd(False, vtx_settings)
+    assert f"pi uninstall {PI_VERTEX_GIT}" in vtx_cmd
+    assert f"pi install {PI_VERTEX_NPM}" in vtx_cmd
+
+
+@pytest.mark.parametrize(
+    ("settings_text", "name", "expected"),
+    [
+        # Object-form packages entries
+        (
+            '{"packages":[{"source":"npm:pi-orchestrator-config","extensions":["x.ts"]},{"source":"npm:pi-web-access"}]}',
+            PI_CONFIG_NPM,
+            True,
+        ),
+        (
+            '{"packages":[{"source":"npm:pi-orchestrator-config","extensions":["x.ts"]},{"source":"npm:pi-web-access"}]}',
+            "pi-web-access",
+            True,
+        ),
+        # JSONC with BOM, line/block comments, trailing commas, and URL containing //
+        (
+            "\ufeff{\n"
+            "  // line comment\n"
+            '  "packages": [\n'
+            "    /* block comment */\n"
+            '    "https://example.com/pkg",\n'
+            '    "npm:pi-orchestrator-config",\n'
+            "  ],\n"
+            "}\n",
+            PI_CONFIG_NPM,
+            True,
+        ),
+        (
+            "\ufeff{\n"
+            "  // line comment\n"
+            '  "packages": [\n'
+            "    /* block comment */\n"
+            '    "https://example.com/pkg",\n'
+            "  ],\n"
+            "}\n",
+            "https://example.com/pkg",
+            True,
+        ),
+        # Version-pinned specs match unversioned names
+        ('{"packages":["npm:pi-orchestrator-config@8.11.0"]}', PI_CONFIG_NPM, True),
+        ('{"packages":["npm:pi-web-access@1.2.3"]}', "pi-web-access", True),
+        ('{"packages":["npm:@myk-org/pi-vertex-claude@2.0.0"]}', PI_VERTEX_NPM, True),
+        # Non-matching collisions must return False
+        ('{"packages":["npm:pi-web-access-extra"]}', "pi-web-access", False),
+        ('{"packages":["npm:@other/pi-web-access"]}', "pi-web-access", False),
+        ('{"packages":["npm:pi-orchestrator-config-dev"]}', PI_CONFIG_NPM, False),
+        # Fail-closed on invalid/corrupt JSON, empty string, non-dict top-level, non-list packages
+        ("{not-json", PI_CONFIG_NPM, False),
+        ("", PI_CONFIG_NPM, False),
+        ('["npm:pi-orchestrator-config"]', PI_CONFIG_NPM, False),
+        ('{"packages":"npm:pi-orchestrator-config"}', PI_CONFIG_NPM, False),
+    ],
+)
+def test_is_pi_pkg_installed_formats_jsonc_versions_collisions_and_fail_closed(
+    settings_text: str,
+    name: str,
+    expected: bool,
+) -> None:
+    assert is_pi_pkg_installed(settings_text, name) is expected
+
+
+@pytest.mark.parametrize(
+    ("settings_text", "source", "expected"),
+    [
+        ('{"packages":[{"source":"git:github.com/myk-org/pi-config"}]}', PI_CONFIG_GIT, True),
+        (
+            '{"packages":[{"source":"git:github.com/myk-org/pi-config/packages/pi-vertex-claude"}]}',
+            PI_CONFIG_GIT,
+            False,
+        ),
+        ("{not-json", PI_CONFIG_GIT, False),
+        ("", PI_CONFIG_GIT, False),
+        ('["git:github.com/myk-org/pi-config"]', PI_CONFIG_GIT, False),
+        ('{"packages":"git:github.com/myk-org/pi-config"}', PI_CONFIG_GIT, False),
+    ],
+)
+def test_is_quoted_package_source_object_form_and_fail_closed(
+    settings_text: str,
+    source: str,
+    expected: bool,
+) -> None:
+    assert is_quoted_package_source(settings_text, source) is expected
+
+
+def test_pi_settings_path_respects_pi_coding_agent_dir_override(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(install, "HOME", home)
+    monkeypatch.setenv("HOME", str(home))
+
+    # Unset and blank values fall back to HOME/.pi/agent/settings.json
+    monkeypatch.delenv("PI_CODING_AGENT_DIR", raising=False)
+    assert install._pi_settings_path() == home / ".pi/agent/settings.json"
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", "   ")
+    assert install._pi_settings_path() == home / ".pi/agent/settings.json"
+
+    # Explicit custom directory
+    custom_dir = tmp_path / "custom-agent"
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(custom_dir))
+    assert install._pi_settings_path() == custom_dir / "settings.json"
+
+    # Tilde expansion
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", "~/custom-pi-agent")
+    assert install._pi_settings_path() == home / "custom-pi-agent/settings.json"
+
+
+def test_build_steps_reads_settings_from_pi_coding_agent_dir(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    home = tmp_path / "home"
+    default_settings = home / ".pi/agent/settings.json"
+    default_settings.parent.mkdir(parents=True)
+    default_settings.write_text(json.dumps({"packages": [PI_CONFIG_NPM]}), encoding="utf-8")
+
+    custom_dir = tmp_path / "custom-agent"
+    custom_dir.mkdir()
+    (custom_dir / "settings.json").write_text(json.dumps({"packages": [PI_WEB_ACCESS_NPM]}), encoding="utf-8")
+
+    monkeypatch.setattr(install, "HOME", home)
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(custom_dir))
+    monkeypatch.setattr(install, "_run_quiet", lambda _cmd: "")
+    monkeypatch.setattr(install.shutil, "which", lambda _name: None)
+
+    step1_tools = {t.name: t for t in install.build_steps(_prereqs())[0].tools}
+    assert step1_tools["pi-config"].installed is False
+    assert step1_tools["pi-web-access"].installed is True
+
+
+def _strip_ansi(text: str) -> str:
+    return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
+
+
+@pytest.mark.parametrize("use_custom_agent_dir", [False, True])
+def test_install_all_verifies_pi_package_happy_path(
+    use_custom_agent_dir: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(install, "HOME", home)
+    if use_custom_agent_dir:
+        custom_dir = tmp_path / "custom-agent"
+        monkeypatch.setenv("PI_CODING_AGENT_DIR", str(custom_dir))
+        settings_path = custom_dir / "settings.json"
+    else:
+        settings_path = home / ".pi/agent/settings.json"
+    expected_content = '{\n  "theme": "dark",\n  "packages": ["npm:pi-orchestrator-config"]\n}\n'
+    written_inode: int | None = None
+
+    def fake_run(cmd: str, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal written_inode
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        settings_path.write_text(expected_content, encoding="utf-8")
+        written_inode = settings_path.stat().st_ino
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(install.subprocess, "run", fake_run)
+    tool = install.Tool(
+        "pi-config",
+        "Orchestrator",
+        installed=False,
+        disabled="",
+        install_cmd=f"pi install {PI_CONFIG_NPM}",
+        verify_pi_package=PI_CONFIG_NPM,
+    )
+
+    with caplog.at_level(logging.INFO, logger="install"):
+        ok, fail, failed_tools = install.install_all([tool])
+
+    plain = _strip_ansi(capsys.readouterr().out)
+    assert (ok, fail, failed_tools) == (1, 0, [])
+    assert "✓ pi-config" in plain
+    assert settings_path.read_text(encoding="utf-8") == expected_content
+    assert settings_path.stat().st_ino == written_inode
+    assert not any(rec.levelno >= logging.WARNING for rec in caplog.records)
+
+
+@pytest.mark.parametrize("scenario", ["existing_empty_packages", "missing_file", "custom_agent_dir_overrides_home"])
+def test_install_all_fails_without_mutating_missing_pi_package_entry(
+    scenario: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(install, "HOME", home)
+
+    changelog = {json.dumps({"source": PI_CONFIG_NPM, "scope": "user"}): "8.11.0"}
+    raw_content = json.dumps({"theme": "dark", "extensionChangelogVersions": changelog, "packages": []})
+
+    if scenario == "custom_agent_dir_overrides_home":
+        home_settings = home / ".pi/agent/settings.json"
+        home_settings.parent.mkdir(parents=True, exist_ok=True)
+        home_settings.write_text(json.dumps({"packages": [PI_CONFIG_NPM]}), encoding="utf-8")
+        custom_dir = tmp_path / "custom-agent"
+        monkeypatch.setenv("PI_CODING_AGENT_DIR", str(custom_dir))
+        settings_path = custom_dir / "settings.json"
+    else:
+        settings_path = home / ".pi/agent/settings.json"
+
+    before_inode: int | None = None
+    before_bytes: bytes | None = None
+    if scenario != "missing_file":
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        settings_path.write_text(raw_content, encoding="utf-8")
+        before_bytes = settings_path.read_bytes()
+        before_inode = settings_path.stat().st_ino
+
+    monkeypatch.setattr(
+        install.subprocess,
+        "run",
+        lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+    )
+    install_cmd = f"pi install {PI_CONFIG_NPM}"
+    tool = install.Tool(
+        "pi-config",
+        "Orchestrator",
+        installed=False,
+        disabled="",
+        install_cmd=install_cmd,
+        verify_pi_package=PI_CONFIG_NPM,
+    )
+
+    with caplog.at_level(logging.ERROR, logger="install"):
+        ok, fail, failed_tools = install.install_all([tool])
+
+    plain = _strip_ansi(capsys.readouterr().out)
+    assert (ok, fail, failed_tools) == (0, 1, [tool])
+    assert "✗ pi-config — failed" in plain
+    assert "✓" not in plain
+    if scenario == "missing_file":
+        assert not settings_path.exists()
+    else:
+        assert settings_path.read_bytes() == before_bytes
+        assert settings_path.stat().st_ino == before_inode
+    error_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.ERROR]
+    assert any(install_cmd in msg and str(settings_path) in msg for msg in error_messages)
+
+
+@pytest.mark.parametrize(
+    "install_cmd",
+    [
+        f"pi update {PI_CONFIG_NPM}",
+        f"pi uninstall {PI_CONFIG_GIT}",
+    ],
+)
+def test_install_all_missing_pi_package_cites_actual_command(
+    install_cmd: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    home = tmp_path / "home"
+    settings_path = home / ".pi/agent/settings.json"
+    settings_path.parent.mkdir(parents=True)
+    raw_content = json.dumps({"theme": "dark", "packages": []})
+    settings_path.write_text(raw_content, encoding="utf-8")
+    before_bytes = settings_path.read_bytes()
+    before_inode = settings_path.stat().st_ino
+
+    monkeypatch.setattr(install, "HOME", home)
+    monkeypatch.setattr(
+        install.subprocess,
+        "run",
+        lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+    )
+    tool = install.Tool(
+        "pi-config",
+        "Orchestrator",
+        installed=False,
+        disabled="",
+        install_cmd=install_cmd,
+        verify_pi_package=PI_CONFIG_NPM,
+    )
+
+    with caplog.at_level(logging.ERROR, logger="install"):
+        ok, fail, failed_tools = install.install_all([tool])
+
+    plain = _strip_ansi(capsys.readouterr().out)
+    assert (ok, fail, failed_tools) == (0, 1, [tool])
+    assert "✗ pi-config — failed" in plain
+    assert "✓" not in plain
+    assert "pi install exited 0" not in plain
+    assert settings_path.read_bytes() == before_bytes
+    assert settings_path.stat().st_ino == before_inode
+    error_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.ERROR]
+    assert any(f"{install_cmd} exited 0" in msg for msg in error_messages)
+    assert all("pi install exited 0" not in msg for msg in error_messages)
+
+    with pytest.raises(install._CommandFailedError) as exc_info:
+        install._verify_pi_package_registered(PI_CONFIG_NPM, install_cmd)
+    assert install_cmd in str(exc_info.value)
+    assert "pi install exited 0" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("raw_content", ["{not-json", '{"packages": "corrupt"}'])
+def test_install_all_fails_without_overwriting_corrupt_settings(
+    raw_content: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    home = tmp_path / "home"
+    settings_path = home / ".pi/agent/settings.json"
+    settings_path.parent.mkdir(parents=True)
+    settings_path.write_text(raw_content, encoding="utf-8")
+    before_bytes = settings_path.read_bytes()
+    before_inode = settings_path.stat().st_ino
+    monkeypatch.setattr(install, "HOME", home)
+    monkeypatch.setattr(
+        install.subprocess,
+        "run",
+        lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+    )
+    install_cmd = f"pi install {PI_CONFIG_NPM}"
+    tool = install.Tool(
+        "pi-config",
+        "Orchestrator",
+        installed=False,
+        disabled="",
+        install_cmd=install_cmd,
+        verify_pi_package=PI_CONFIG_NPM,
+    )
+
+    with caplog.at_level(logging.ERROR, logger="install"):
+        ok, fail, failed_tools = install.install_all([tool])
+
+    plain = _strip_ansi(capsys.readouterr().out)
+    assert (ok, fail, failed_tools) == (0, 1, [tool])
+    assert "✓" not in plain
+    assert "✗ pi-config — failed" in plain
+    assert settings_path.read_bytes() == before_bytes
+    assert settings_path.stat().st_ino == before_inode
+    error_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.ERROR]
+    assert any(install_cmd in msg for msg in error_messages)
