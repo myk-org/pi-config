@@ -775,6 +775,120 @@ describe("MemoryPanel (#1481)", () => {
     assert.match(body, /Filtered Procedures:\s*8/);
     assert.match(body, /Promotions Classified:\s*5/);
   });
+
+  it("renders Efficiency Findings collapsed by default with count badge (#2066)", async () => {
+    const view = await mountPanel(MemoryPanel);
+    await view.emit({
+      type: "memory-status",
+      usagePct: 20,
+      topics: [],
+      report: "",
+      pendingOptimizationCount: 2,
+      pendingOptimizations: [
+        {
+          id: "opt111111111",
+          text: "Quiet noisy test runner",
+          targetFile: "scripts/test.sh",
+          measuredWaste: "40 KB/run",
+          suggestion: "Redirect stdout to temp log",
+          evidenceCount: 3,
+          reason: "Large output on every run",
+          created: "2026-11-28T05:00:00.000Z",
+        },
+        {
+          id: "opt222222222",
+          text: "TTY-gate deploy progress bar",
+          targetFile: "scripts/deploy.sh",
+          measuredWaste: "22 KB/run",
+          reason: "Progress bar spams non-TTY logs",
+          created: "2026-11-28T05:01:00.000Z",
+        },
+      ],
+    });
+
+    const toggle = elements(view.container, "button").find((b) => b.textContent.includes("Efficiency Findings"));
+    assert.ok(toggle, "Efficiency Findings toggle rendered");
+    assert.equal(toggle.getAttribute("aria-expanded"), "false", "collapsed by default");
+    assert.ok(toggle.textContent.includes("2"), "shows pending count badge");
+    assert.ok(
+      elements(view.container, "button").find((b) => b.getAttribute("title") === "Copy efficiency findings"),
+      "visible Copy button on Efficiency Findings section",
+    );
+
+    await clickEl(toggle);
+    assert.equal(toggle.getAttribute("aria-expanded"), "true");
+    const body = view.container.textContent ?? "";
+    assert.match(body, /Quiet noisy test runner/);
+    assert.match(body, /scripts\/test\.sh/);
+    assert.match(body, /TTY-gate deploy progress bar/);
+  });
+
+  it("dispatches memory-optimize-run when Run /optimize is clicked (#2066)", async () => {
+    const view = await mountPanel(MemoryPanel);
+    await view.emit({
+      type: "memory-status",
+      usagePct: 10,
+      topics: [],
+      report: "",
+      pendingOptimizationCount: 1,
+      pendingOptimizations: [
+        {
+          id: "opt111111111",
+          text: "Quiet noisy script",
+          reason: "Large output",
+          created: "2026-11-28T05:00:00.000Z",
+        },
+      ],
+    });
+
+    const runBtn = elements(view.container, "button").find((b) => b.textContent.includes("Run /optimize"));
+    assert.ok(runBtn, "Run /optimize button rendered");
+    await clickEl(runBtn);
+
+    assert.ok(view.sent.some((s) => s.command === "memory-optimize-run"));
+  });
+
+  it("dismisses an efficiency finding via memory-optimize-dismiss (#2066)", async () => {
+    const view = await mountPanel(MemoryPanel);
+    await view.emit({
+      type: "memory-status",
+      usagePct: 10,
+      topics: [],
+      report: "",
+      pendingOptimizationCount: 1,
+      pendingOptimizations: [
+        {
+          id: "opt111111111",
+          text: "Quiet noisy script",
+          reason: "Large output",
+          created: "2026-11-28T05:00:00.000Z",
+        },
+      ],
+    });
+
+    const toggle = elements(view.container, "button").find((b) => b.textContent.includes("Efficiency Findings"));
+    await clickEl(toggle);
+
+    const dismissBtn = elements(view.container, "button").find((b) => b.getAttribute("title") === "Dismiss finding opt111111111");
+    assert.ok(dismissBtn, "Dismiss button rendered");
+    await clickEl(dismissBtn);
+
+    const dismissCmd = view.sent.find((s) => s.command === "memory-optimize-dismiss");
+    assert.ok(dismissCmd, "sent memory-optimize-dismiss command");
+    assert.equal(dismissCmd.extra?.id, "opt111111111");
+
+    await view.emit({
+      type: "memory-optimize-dismiss-result",
+      ok: true,
+      id: "opt111111111",
+      dismissed: 1,
+      pendingOptimizations: [],
+      pendingOptimizationCount: 0,
+      message: "Dismissed 1 efficiency finding(s).",
+    });
+
+    assert.match(view.container.textContent ?? "", /No pending efficiency findings\./);
+  });
 });
 
 describe("ComsPanel (#1481)", () => {

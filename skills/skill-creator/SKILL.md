@@ -50,18 +50,22 @@ skill-maintenance: auto
 ## Rules
 
 - **name**: lowercase, hyphenated, max 64 chars
-- **description**: one line, max 1024 chars — Pi ONLY injects `name` and `description` at startup (the body stays
-  unloaded until `description` matches), so treat it as routing keywords: state what it does, include concrete
-  `Use when ...` trigger phrases/keywords the user actually types, and lead with `MANDATORY` for always-apply workflows.
+- **description**: one line, concise (≤200 chars; hard limit 1024) — Pi ONLY injects `name` and `description` on every
+  turn (the body stays unloaded until `description` matches), so keep it short and packed with concrete
+  `Use when ...` trigger phrases/keywords users actually type (lead with `MANDATORY` for always-apply workflows).
   Never put double quotes (`"`) inside the double-quoted YAML value — use single quotes (`'...'`) or plain text instead
 - **skill-maintenance**: always `auto` — opts the skill into maintenance so agents keep it true when it drifts
   (omitting it on a brand-new `.pi/skills/<name>/SKILL.md` auto-adopts on write; existing unmarked loaded skills
   — project, user-global, or symlinked shared — can be opted in with `skill_adopt(action="adopt", name="<name>")`
   or the `/adopt-skill` TUI)
-- **Body**: concrete steps, exact commands, verification
-- **No fluff**: skip background, motivation, history — just the procedure
-- **Include pitfalls**: what goes wrong and how to avoid it
-- **Include verification**: how to confirm it worked
+- **Lean body (target ≤80 lines)**: concrete steps, exact commands, pitfalls, and verification — no background,
+  motivation, or history. Split heavy reference tables, schemas, or long examples into companion files in the same
+  skill directory (loaded only when needed)
+- **Quiet, token-efficient commands & helper scripts**:
+  - Prefer quiet/summary flags on noisy CLIs so successful runs print only a short summary
+  - In helper scripts, redirect verbose build/test/deploy logs to a temp file, print a short summary on success, and
+    dump the full log only on failure
+  - TTY-gate progress bars, spinners, and live tickers with `[[ -t 2 ]]` so non-interactive runs stay clean and compact
 
 ## Where to Save
 

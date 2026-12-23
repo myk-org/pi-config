@@ -64,6 +64,7 @@ export type PromotionDestination =
   | "skill"
   | "enforcement"
   | "project_rule"
+  | "optimize"
   | "discard";
 
 export type PromotionStatus = "proposed" | "applied" | "rejected";
@@ -81,6 +82,9 @@ export interface PromotionCandidate {
   verifier?: string;
   skillName?: string;
   skillCreated?: boolean;
+  targetFile?: string;
+  measuredWaste?: string;
+  suggestion?: string;
   createdAt: string;
 }
 
@@ -89,6 +93,7 @@ const DESTINATIONS: PromotionDestination[] = [
   "skill",
   "enforcement",
   "project_rule",
+  "optimize",
   "discard",
 ];
 
@@ -130,6 +135,9 @@ export function formatPromotionBlock(c: PromotionCandidate): string {
   if (c.skillCreated !== undefined) {
     lines.push(`- skill_created: ${c.skillCreated ? "true" : "false"}`);
   }
+  if (c.targetFile) lines.push(`- target_file: ${c.targetFile}`);
+  if (c.measuredWaste) lines.push(`- measured_waste: ${c.measuredWaste}`);
+  if (c.suggestion) lines.push(`- suggestion: ${c.suggestion}`);
   return lines.join("\n") + "\n";
 }
 
@@ -178,6 +186,9 @@ export function parsePromotionsMarkdown(content: string): PromotionCandidate[] {
 
     const evidenceRaw = fields.get("evidence_count");
     const skillCreatedRaw = fields.get("skill_created");
+    const targetFile = fields.get("target_file");
+    const measuredWaste = fields.get("measured_waste");
+    const suggestion = fields.get("suggestion");
 
     results.push({
       id,
@@ -196,6 +207,9 @@ export function parsePromotionsMarkdown(content: string): PromotionCandidate[] {
         skillCreatedRaw === undefined
           ? undefined
           : skillCreatedRaw === "true",
+      ...(targetFile !== undefined ? { targetFile } : {}),
+      ...(measuredWaste !== undefined ? { measuredWaste } : {}),
+      ...(suggestion !== undefined ? { suggestion } : {}),
     });
   }
 
@@ -318,6 +332,9 @@ const STRING_PATCH_KEYS = new Set([
   "action",
   "verifier",
   "skillName",
+  "targetFile",
+  "measuredWaste",
+  "suggestion",
 ]);
 
 /** Normalize one patch entry; returns undefined to leave the stored field unchanged. */
@@ -380,12 +397,40 @@ export function listProposedPromotions(cwd: string): PromotionCandidate[] {
   return loadPromotions(cwd).filter((c) => c.status === "proposed");
 }
 
-/** Compact section for situation-report injection (~150 tokens). */
+/** Pending `destination: "optimize"` efficiency proposals (surfaced via badge, PiDash & `/optimize` only). */
+export function listProposedOptimizations(cwd: string): PromotionCandidate[] {
+  return loadPromotions(cwd).filter(
+    (c) => c.status === "proposed" && c.destination === "optimize",
+  );
+}
+
+/** Mark a promotion candidate `applied` or `rejected`. */
+export function setPromotionStatus(
+  cwd: string,
+  id: string,
+  status: "applied" | "rejected",
+): boolean {
+  return updatePromotionStatus(cwd, id, status);
+}
+
+/** Mark all currently proposed `optimize` candidates as `rejected` in one locked write. */
+export function dismissAllOptimizations(cwd: string): number {
+  const pending = listProposedOptimizations(cwd);
+  if (pending.length === 0) return 0;
+  return updatePromotionStatuses(
+    cwd,
+    pending.map((c) => ({ id: c.id, status: "rejected" as const })),
+  );
+}
+
+/** Compact section for situation-report injection (~150 tokens). Excludes `optimize` (zero normal-turn bloat). */
 export function formatPromotionsForReport(
   cwd: string,
   maxItems: number = 5,
 ): string {
-  const allProposed = listProposedPromotions(cwd);
+  const allProposed = listProposedPromotions(cwd).filter(
+    (c) => c.destination !== "optimize",
+  );
   const proposed = allProposed.slice(0, maxItems);
   if (proposed.length === 0) return "";
 

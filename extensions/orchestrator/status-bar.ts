@@ -52,6 +52,7 @@ export const SLOTS = {
   async:      "2-async",
   crons:      "3-crons",
   dream:      "3b-dream",
+  optimize:   "3c-optimize",
   git:        "4-git",
   worktrees:  "4a-worktrees",
   trail:      "4b-trail",
@@ -65,6 +66,7 @@ export type StatusBarSlot = keyof typeof SLOTS;
 export type FooterTooltipSlot =
   | "async"
   | "crons"
+  | "optimize"
   | "worktrees"
   | "ctx"
   | "pidash"
@@ -76,6 +78,7 @@ export type FooterTooltipProvider = (theme?: Theme, termRows?: number, termCols?
 const STATUS_KEY_TO_TOOLTIP_SLOT: ReadonlyMap<string, FooterTooltipSlot> = new Map([
   [SLOTS.async, "async"],
   [SLOTS.crons, "crons"],
+  [SLOTS.optimize, "optimize"],
   [SLOTS.worktrees, "worktrees"],
   ["8-diff", "pidiff"],
   ["9-pidash", "pidash"],
@@ -107,6 +110,7 @@ const slotTooltipProviders = getFooterSlotTooltipsStore().providers;
 function normalizeFooterTooltipSlot(slot: FooterTooltipSlotInput): FooterTooltipSlot | null {
   if (slot === "async") return "async";
   if (slot === "crons" || slot === "cron") return "crons";
+  if (slot === "optimize") return "optimize";
   if (slot === "worktrees" || slot === "worktree") return "worktrees";
   if (slot === "ctx") return "ctx";
   if (slot === "pidash") return "pidash";
@@ -289,6 +293,7 @@ export const LINE1_STATUS_KEYS: ReadonlySet<string> = new Set([
   SLOTS.async,
   SLOTS.crons,
   SLOTS.dream,
+  SLOTS.optimize,
   SLOTS.git,
   SLOTS.worktrees,
   SLOTS.trail,

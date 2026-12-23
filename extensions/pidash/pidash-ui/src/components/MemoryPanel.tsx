@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, RefreshCw, Sparkles } from "lucide-react";
+import { ChevronDown, ChevronRight, RefreshCw, Sparkles, X, Zap } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { createLogger } from "@/lib/create-logger";
 import { CopyButton } from "@/components/CopyButton";
-import type { MemoryStatus } from "@/types";
+import type { MemoryStatus, PendingOptimizationItem } from "@/types";
 
 const log = createLogger("MemoryPanel");
 const DREAM_RESULT_TIMEOUT_MS = 15_000;
@@ -20,6 +20,8 @@ export function MemoryPanel({ sendCmd, onMessage, notify }: Props) {
   const [refreshing, setRefreshing] = useState(false);
   const [dreaming, setDreaming] = useState(false);
   const [reportOpen, setReportOpen] = useState(true);
+  const [optimizeOpen, setOptimizeOpen] = useState(false);
+  const [dismissingId, setDismissingId] = useState<string | null>(null);
   const [lintOpen, setLintOpen] = useState(false);
   const [decisionOpen, setDecisionOpen] = useState(false);
   const pendingDreamReqRef = useRef<string | null>(null);
@@ -52,6 +54,28 @@ export function MemoryPanel({ sendCmd, onMessage, notify }: Props) {
           sendCmd("memory-status");
         } else {
           notify?.(ev.message || ev.error || "Memory dreaming failed", "error");
+        }
+      }
+      if (ev.type === "memory-optimize-dismiss-result") {
+        setDismissingId(null);
+        if (Array.isArray(ev.pendingOptimizations)) {
+          setStatus((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  pendingOptimizations: ev.pendingOptimizations as PendingOptimizationItem[],
+                  pendingOptimizationCount:
+                    typeof ev.pendingOptimizationCount === "number"
+                      ? ev.pendingOptimizationCount
+                      : ev.pendingOptimizations.length,
+                }
+              : prev,
+          );
+        }
+        if (ev.ok) {
+          notify?.(ev.message || "Dismissed efficiency finding");
+        } else {
+          notify?.(ev.message || "Failed to dismiss efficiency finding", "error");
         }
       }
     });
@@ -110,6 +134,47 @@ export function MemoryPanel({ sendCmd, onMessage, notify }: Props) {
     }
     return lines.join("\n");
   }, [status?.lint, status?.provenance]);
+
+  const pendingOptimizations = useMemo(
+    () => (Array.isArray(status?.pendingOptimizations) ? status.pendingOptimizations : []),
+    [status?.pendingOptimizations],
+  );
+  const pendingOptimizationCount =
+    typeof status?.pendingOptimizationCount === "number"
+      ? status.pendingOptimizationCount
+      : pendingOptimizations.length;
+
+  const optimizationsCopyText = useMemo(() => {
+    if (pendingOptimizations.length === 0) return "";
+    return pendingOptimizations
+      .map((item) => {
+        const lines = [`[${item.id}] ${item.text}`];
+        if (item.targetFile) lines.push(`target_file: ${item.targetFile}`);
+        if (item.measuredWaste) lines.push(`measured_waste: ${item.measuredWaste}`);
+        if (item.evidenceCount !== null && item.evidenceCount !== undefined) {
+          lines.push(`evidence_count: ${item.evidenceCount}`);
+        }
+        if (item.suggestion) lines.push(`suggestion: ${item.suggestion}`);
+        lines.push(`reason: ${item.reason}`);
+        if (item.created) lines.push(`created: ${item.created}`);
+        return lines.join("\n");
+      })
+      .join("\n\n");
+  }, [pendingOptimizations]);
+
+  const runOptimize = () => {
+    log.debug("memory_optimize_run", { count: pendingOptimizationCount });
+    sendCmd("memory-optimize-run");
+    notify?.("Sent /optimize to session");
+  };
+
+  const dismissOptimization = (id: string) => {
+    if (dismissingId) return;
+    setDismissingId(id);
+    const requestId = `opt-dismiss-${Date.now()}`;
+    log.debug("memory_optimize_dismiss", { id, requestId });
+    sendCmd("memory-optimize-dismiss", { id, requestId });
+  };
 
   const decisionCopyText = useMemo(() => {
     const dm = status?.decisionModel;
@@ -232,6 +297,101 @@ export function MemoryPanel({ sendCmd, onMessage, notify }: Props) {
             </div>
           ))}
         </div>
+      </div>
+
+      <div className="min-w-0" data-section="memory-optimizations">
+        <div className="flex items-center justify-between gap-2 mb-1">
+          <button
+            type="button"
+            aria-expanded={optimizeOpen}
+            onClick={() => setOptimizeOpen((v) => !v)}
+            className="flex items-center gap-1 text-[11px] font-medium text-foreground hover:underline min-w-0"
+          >
+            {optimizeOpen ? <ChevronDown className="h-3 w-3 shrink-0" /> : <ChevronRight className="h-3 w-3 shrink-0" />}
+            <span className="truncate">Efficiency Findings</span>
+            {pendingOptimizationCount > 0 && (
+              <span
+                className="inline-flex items-center gap-0.5 px-1.5 py-0 rounded-full text-[10px] font-semibold bg-amber-500/20 text-amber-400 border border-amber-500/40 shrink-0"
+                data-optimize-badge="true"
+              >
+                <Zap className="h-2.5 w-2.5" />
+                <span>{pendingOptimizationCount}</span>
+              </span>
+            )}
+          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            {pendingOptimizationCount > 0 && (
+              <button
+                type="button"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] rounded border border-border bg-accent/40 text-foreground hover:bg-accent"
+                onClick={runOptimize}
+                title="Run /optimize in the active session"
+              >
+                <Zap className="h-2.5 w-2.5" />
+                <span>Run /optimize</span>
+              </button>
+            )}
+            <CopyButton
+              text={optimizationsCopyText || "No pending efficiency findings."}
+              title="Copy efficiency findings"
+              onCopied={() => notify?.("Copied efficiency findings")}
+            />
+          </div>
+        </div>
+        {optimizeOpen && (
+          <div className="space-y-1.5">
+            {pendingOptimizations.length === 0 ? (
+              <div className="text-[11px] text-muted-foreground p-2 rounded-md bg-card border border-border">
+                No pending efficiency findings.
+              </div>
+            ) : (
+              pendingOptimizations.map((item) => (
+                <div
+                  key={item.id}
+                  className="p-2 rounded-md bg-card border border-border text-[11px] space-y-1 min-w-0"
+                  data-optimize-item={item.id}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="font-medium text-foreground break-words">{item.text}</span>
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] rounded border border-border bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-50 shrink-0"
+                      onClick={() => dismissOptimization(item.id)}
+                      disabled={dismissingId === item.id}
+                      title={`Dismiss finding ${item.id}`}
+                    >
+                      <X className="h-2.5 w-2.5" />
+                      <span>Dismiss</span>
+                    </button>
+                  </div>
+                  {item.targetFile && (
+                    <div className="text-[10px] text-muted-foreground break-all">
+                      Target: <span className="font-mono text-foreground">{item.targetFile}</span>
+                    </div>
+                  )}
+                  {(item.measuredWaste || (item.evidenceCount !== null && item.evidenceCount !== undefined)) && (
+                    <div className="text-[10px] text-amber-400 break-words">
+                      {item.measuredWaste ? `Waste: ${item.measuredWaste}` : ""}
+                      {item.measuredWaste && item.evidenceCount !== null && item.evidenceCount !== undefined ? " · " : ""}
+                      {item.evidenceCount !== null && item.evidenceCount !== undefined ? `Evidence: ${item.evidenceCount}×` : ""}
+                    </div>
+                  )}
+                  {item.suggestion && (
+                    <div className="text-[10px] text-muted-foreground break-words">
+                      Suggestion: {item.suggestion}
+                    </div>
+                  )}
+                  <div className="text-[10px] text-muted-foreground break-words">
+                    Reason: {item.reason}
+                  </div>
+                  <div className="text-[9px] text-muted-foreground font-mono">
+                    {item.id}{item.created ? ` · ${item.created}` : ""}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
       </div>
 
       {(status.lint || status.provenance) && (

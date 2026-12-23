@@ -14,10 +14,13 @@
 
 import { execFileSync } from "node:child_process";
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -37,9 +40,10 @@ export const MAX_STATE_ENTRIES = 500;
 export const DEFAULT_MAX_DIGEST_BYTES = 5120;
 export const LARGE_OUTPUT_THRESHOLD_BYTES = 4096;
 export const TRIVIAL_MAX_CHANGED_LINES = 20;
+export const MAX_SESSION_BYTES = 16 * 1024 * 1024;
+const SESSION_HEADER_PEEK_BYTES = 4096;
 const MAX_MATCHED_SESSIONS = 20;
 const MAX_INSPECTED_SESSIONS = 200;
-const MAX_SESSION_BYTES = 16 * 1024 * 1024;
 const SESSION_WINDOW_PAD_MS = 60 * 60 * 1000;
 const STATE_LOCK_STALE_MS = 30_000;
 const STATE_LOCK_RETRIES = 40;
@@ -378,6 +382,36 @@ function normalizeBashCommand(cmd) {
   return cmd.replace(/\s+/g, " ").trim().slice(0, 120);
 }
 
+function readExactChunk(fd, length, position) {
+  const buf = Buffer.allocUnsafe(length);
+  let offset = 0;
+  while (offset < length) {
+    const n = readSync(fd, buf, offset, length - offset, position + offset);
+    if (n <= 0) break;
+    offset += n;
+  }
+  return buf.subarray(0, offset).toString("utf-8");
+}
+
+function readSessionBounded(filePath, size, maxBytes) {
+  if (size <= maxBytes) {
+    const raw = readFileSync(filePath, "utf-8");
+    return { headerText: raw, raw, tailed: false };
+  }
+  const fd = openSync(filePath, "r");
+  try {
+    const headerText = readExactChunk(fd, Math.min(SESSION_HEADER_PEEK_BYTES, size), 0);
+    let raw = readExactChunk(fd, maxBytes, size - maxBytes);
+    // Align to the next newline boundary so we never parse a sliced leading JSONL line.
+    const nl = raw.indexOf("\n");
+    raw = nl >= 0 ? raw.slice(nl + 1) : "";
+    log.debug("session_file_tailed", { filePath, size, maxBytes });
+    return { headerText, raw, tailed: true };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
  * @param {{
  *   sessionsDir?: string,
@@ -387,6 +421,7 @@ function normalizeBashCommand(cmd) {
  *   createdAt?: string | null,
  *   mergedAt?: string | null,
  *   commitShas?: string[],
+ *   maxSessionBytes?: number,
  * }} opts
  */
 export function scanSessionLogs({
@@ -397,6 +432,7 @@ export function scanSessionLogs({
   createdAt = null,
   mergedAt = null,
   commitShas = [],
+  maxSessionBytes = MAX_SESSION_BYTES,
 }) {
   const empty = {
     sessionsScanned: 0,
@@ -444,10 +480,10 @@ export function scanSessionLogs({
       const filePath = join(dir, entry.name);
       try {
         const st = statSync(filePath);
-        if (st.size === 0 || st.size > MAX_SESSION_BYTES) continue;
+        if (st.size === 0) continue;
         if (Number.isFinite(startMs) && startMs > 0 && st.mtimeMs < startMs) continue;
         if (Number.isFinite(endMs) && st.mtimeMs > endMs && st.birthtimeMs > endMs) continue;
-        candidates.push({ filePath, mtimeMs: st.mtimeMs });
+        candidates.push({ filePath, mtimeMs: st.mtimeMs, size: st.size });
       } catch {
         continue;
       }
@@ -476,20 +512,22 @@ export function scanSessionLogs({
     ...commitShas.slice(0, 6).map((s) => String(s).slice(0, 7)),
   ].filter(Boolean);
 
-  for (const { filePath } of inspected) {
+  for (const { filePath, size } of inspected) {
     if (sessionFilesMatched >= MAX_MATCHED_SESSIONS) break;
 
+    let headerText;
     let raw;
     try {
-      raw = readFileSync(filePath, "utf-8");
+      ({ headerText, raw } = readSessionBounded(filePath, size, maxSessionBytes));
     } catch {
       continue;
     }
+    const headerLines = headerText.split("\n");
     const lines = raw.split("\n");
     // Verify session cwd belongs to repoRoot (rejects sibling repos with shared prefix)
     let sessionCwd = null;
-    for (let i = 0; i < Math.min(lines.length, 5); i += 1) {
-      const line = lines[i].trim();
+    for (let i = 0; i < Math.min(headerLines.length, 5); i += 1) {
+      const line = headerLines[i].trim();
       if (!line) continue;
       try {
         const parsed = JSON.parse(line);

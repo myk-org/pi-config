@@ -85,6 +85,8 @@ pi-config/
 │   │   ├── review-learning.ts      # Pure collector queuing chatter-filtered addressed review findings to `learning-candidates.jsonl` + read-only write-time `<review-lessons>` recall (issues #918, #1974)
 │   │   ├── pr-retro.ts             # Opt-in post-merge PR retrospective trigger + pure collector queuing standing retro lessons to `learning-candidates.jsonl` (`pr_retro_on_merge`, issues #1343, #1968, #1974)
 │   │   ├── learning-queue.ts       # Shared crash-safe locked `.pi/memory/learning-candidates.jsonl` queue (max 200 entries) drained on Dream success (issue #1974)
+│   │   ├── efficiency-collector.ts # `$0` tool_call/tool_result metadata collector + best-effort `rtk` telemetry snapshot into `.pi/memory/efficiency-candidates.jsonl` (max 200 entries) drained on Dream success (issue #2066)
+│   │   ├── optimize-command.ts     # `/optimize` + `/optimize dismiss <id|all>` slash command, persistent TUI footer `⚡N` badge (`3c-optimize`) + tooltip, and deferred `memory_optimize_resolve` tool (issue #2066)
 │   │   ├── rule-placeholders.ts     # Rule assembly: frontmatter gates/scoping (alwaysApply/globs/tools/keywords/enabled), {{IF}}/{{IFNOT}} conditionals, {{REVIEW_LOOP_MAX_CYCLES}}
 │   │   ├── agents-md-recall.ts      # Pure TS mtime-cached parser & IDF-weighted scorer for hard-capped (<=2 bullets, <=300 chars) turn-time AGENTS.md/CLAUDE.md recall in long/post-compaction sessions (#1975)
 │   │   ├── rules.ts                 # Cache-stable rule + pinned memory injection (before_agent_start), scoped lazy rule delivery (tool_call/tool_result), turn-time AGENTS.md recall, pre/post-compaction hooks

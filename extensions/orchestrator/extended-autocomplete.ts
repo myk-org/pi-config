@@ -16,6 +16,7 @@
  *   /review-handler <Tab>        → --autorabbit, --autoqodo
  *   /qodo-review <Tab>           → --autofix, --fast, --deep, --ticket
  *   /review-status <Tab>         → active worktree paths
+ *   /optimize <Tab>              → dismiss <id|all>
  *   /create-skill <Tab>          → (free-text name)
  */
 
@@ -25,6 +26,7 @@ import { fuzzyFilter } from "@earendil-works/pi-tui";
 import * as path from "node:path";
 import { createLogger } from "../shared/logger.js";
 import { listWorktreesAsync, type GitAsyncRunner } from "./git-helpers.js";
+import { optimizeArgumentCompletions } from "./optimize-command.js";
 
 const log = createLogger("autocomplete");
 
@@ -199,6 +201,8 @@ function registerCompletions(
       if (!cache?.data) return null;
       return filter(cache.data, prefix);
     },
+
+    optimize: (prefix: string) => optimizeArgumentCompletions(ctx.lastCwd || process.cwd(), prefix),
 
   };
 
