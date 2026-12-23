@@ -161,6 +161,37 @@ describe("createComsPeerRuntime live busy-agent rendering (#1509)", () => {
 		assert.match((widgetFactory(null, plainTheme).render(120) as string[])[0] ?? "", /2 peers \[2 local, 0 remote\] \(1 busy\)/);
 	});
 
+	it("renders busy without the gear icon for a busy peer in the expanded coms-pool widget", async () => {
+		const workspace = makeTempDir("coms-busy-2056-");
+		const comsDir = join(workspace, "coms");
+		mkdirSync(join(workspace, ".pi"), { recursive: true });
+		writeFileSync(join(workspace, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: comsDir, widgets_default_mode: "expanded" }));
+
+		publishTaskStore(() => ({ list: () => [] }), "sess-alpha-2056");
+		publishWorkloadSources({ agents: () => [{ id: "a1", agent: "ts-expert", name: "build", task: "fix", status: "running", startedAt: Date.now() }], crons: () => [] }, "sess-alpha-2056");
+
+		const alphaWorker = await bootPeer({ name: "alpha-worker", sessionId: "sess-alpha-2056", project: "p2056", cwd: workspace, comsDir });
+		await alphaWorker.completeTurn();
+
+		let widgetFactory: any = null;
+		await bootPeer({
+			name: "viewer",
+			sessionId: "sess-viewer-2056",
+			project: "p2056",
+			cwd: workspace,
+			comsDir,
+			hasUI: true,
+			onWidget: (id, f) => { if (id === "coms-pool") widgetFactory = f; },
+		});
+
+		assert.ok(widgetFactory, "expected coms-pool widget factory to be installed");
+		const lines = widgetFactory(null, plainTheme).render(140) as string[];
+		const peerLine = lines.find((l) => l.includes("alpha-worker")) ?? "";
+		assert.ok(peerLine.length > 0, "expected alpha-worker row in expanded coms-pool widget");
+		assert.match(peerLine, /\bbusy\b/);
+		assert.equal(peerLine.includes("⚙"), false, `busy peer row must not contain gear icon: ${peerLine}`);
+	});
+
 	it("renders [remote · <machine>] badge next to remote peers in TUI coms-pool widget", async () => {
 		const root = makeTempDir("coms-remote-widget-");
 		const comsDir = join(root, "coms");

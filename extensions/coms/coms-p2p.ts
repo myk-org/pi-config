@@ -2061,7 +2061,7 @@ export function createComsPeerRuntime(
 	}
 
 	/** Busy state is peer-visible (#924 §3): rewrite the registry entry the
-	 *  moment processingInbound flips so peers' ⚙busy indicators track the
+	 *  moment processingInbound flips so peers' busy indicators track the
 	 *  transition immediately, not on the next 30s keepalive heartbeat. */
 	function setProcessingInbound(value: boolean): void {
 		if (processingInbound === value) return;
@@ -5156,7 +5156,7 @@ Do not respond to this message.`;
 			// was one fact twice — and `unknown` must never sit next to a fabricated count.
 			const workloadPart = renderWorkloadPart(r.workload, theme);
 			const queuePart = renderQueuePart(r.queue_depth, theme);
-			const busyPart = isPeerBusy(r) ? " " + theme.fg("warning", "⚙busy") : "";
+			const busyPart = isPeerBusy(r) ? " " + theme.fg("warning", "busy") : "";
 			const progressPart = r.progress ? " " + theme.fg("dim", `⏳${r.progress}`) : "";
 			const line = " " + swatch + " " + runtimeIcon + " " + namePart + remotePart + " " + modelPart + " " + bar + pctPart + workloadPart + queuePart + busyPart + progressPart + sep + purposePart;
 			out.push(truncateToWidth(line, width));
