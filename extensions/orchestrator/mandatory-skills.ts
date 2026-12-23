@@ -436,30 +436,9 @@ function scanBalancedSubstParen(s: string, openParenIdx: number, scanDepth = 0):
   return null;
 }
 
-function scanArithmeticSubstitutions(
-  expr: string,
-  outSubs: string[],
-  scanDepth: number,
-): boolean {
-  if (scanDepth > MAX_BASH_SCAN_DEPTH) return false;
-  for (let i = 0; i < expr.length; i++) {
-    const ch = expr[i]!;
-    if (ch === "\\") {
-      const cont = skipLineContinuation(expr, i);
-      if (cont > 0) {
-        i += cont - 1;
-        continue;
-      }
-      if (i + 1 >= expr.length) return false;
-      i++;
-      continue;
-    }
-    const atom = scanShellAtom(expr, i, { outSubs, scanDepth: scanDepth + 1 });
-    if (atom === "error") return false;
-    if (atom !== null) i = atom.end;
-  }
-  return true;
-}
+// Only pure numeric/operator arithmetic cannot trigger Bash variable re-evaluation
+// (e.g. `x='a[$(touch /tmp/pwned)]'; echo $((x))`).
+const SAFE_ARITH_EXPR_RE = /^[0-9+\-*/%()&|^~<>!?:\s]+$/;
 
 function tryScanArithmeticExpansion(
   s: string,
@@ -474,7 +453,7 @@ function tryScanArithmeticExpansion(
   if (outerClose === null || innerClose !== outerClose - 1) return null;
   if (outSubs) {
     const expr = s.slice(dollarIdx + 3, innerClose);
-    if ((expr.includes("$(") || expr.includes("`")) && !scanArithmeticSubstitutions(expr, outSubs, scanDepth + 1)) {
+    if (!SAFE_ARITH_EXPR_RE.test(expr)) {
       return "error";
     }
   }

@@ -1312,6 +1312,23 @@ describe("isReadOnlyBashCommand", () => {
     assert.equal(isReadOnlyBashCommand("cat <<EOF\n'$(touch x)'\nEOF"), false);
   });
 
+  it("blocks expanding heredoc containing variable-referencing arithmetic expansion", () => {
+    assert.equal(
+      isReadOnlyBashCommand("x='a[$(touch /tmp/pwned)]'; cat <<EOF\n$((x))\nEOF"),
+      false,
+    );
+  });
+
+  it("blocks variable-referencing arithmetic expansion in top-level or double-quoted commands", () => {
+    assert.equal(isReadOnlyBashCommand("x='a[$(touch /tmp/pwned)]'; echo $((x))"), false);
+    assert.equal(isReadOnlyBashCommand('x=\'a[$(touch /tmp/pwned)]\'; echo "$((x))"'), false);
+  });
+
+  it("allows pure numeric arithmetic expansion in read-only commands", () => {
+    assert.equal(isReadOnlyBashCommand("echo $((1 + 2))"), true);
+    assert.equal(isReadOnlyBashCommand("echo $((1 << 2))"), true);
+  });
+
   it("fails closed on unclosed heredoc", () => {
     assert.equal(isReadOnlyBashCommand("cat <<'EOF'\nhello"), false);
   });
@@ -1326,14 +1343,56 @@ describe("isReadOnlyBashCommand", () => {
     assert.equal(isReadOnlyBashCommand('(rg "a|b" f'), false);
   });
 
-  it("blocks flag or redirect smuggling after escaped or ANSI-C quotes", () => {
+  it("blocks output process substitution after quoted alternation", () => {
+    assert.equal(isReadOnlyBashCommand('rg "a|b" f >(tee out)'), false);
+  });
+
+  it("blocks flag smuggling after an escaped double quote", () => {
     assert.equal(isReadOnlyBashCommand('rg "foo\\"bar" --pre=sh file'), false);
+  });
+
+  it("blocks flag smuggling after an ANSI-C escaped quote", () => {
     assert.equal(isReadOnlyBashCommand("rg $'a\\'b' --pre=sh 'tail'"), false);
+  });
+
+  it("blocks redirect smuggling after an ANSI-C escaped quote", () => {
     assert.equal(isReadOnlyBashCommand("rg $'a\\'b' > evil.txt 'tail'"), false);
+  });
+
+  it("blocks command substitution after an ANSI-C escaped quote", () => {
     assert.equal(isReadOnlyBashCommand("rg $'a\\'b' $(touch evil) 'tail'"), false);
+  });
+
+  it("blocks hex-encoded flag smuggling in ANSI-C quotes", () => {
     assert.equal(isReadOnlyBashCommand("rg $'\\x2d\\x2dpre=sh' pat src/"), false);
+  });
+
+  it("blocks flag smuggling in locale-quoted strings", () => {
     assert.equal(isReadOnlyBashCommand('rg $"--pre=sh" pat src/'), false);
+  });
+
+  it("blocks an ANSI-C heredoc-looking payload followed by mutating command", () => {
     assert.equal(isReadOnlyBashCommand("echo $'a\\'<<EOF\n' ; touch evil\nEOF"), false);
+  });
+
+  it("logs fail-closed debug reasons when rejecting unsafe bash syntax", () => {
+    inTempLogHome("sess-bash-fail-closed-debug", () => {
+      setLogLevelPin("mandatory-skills", "debug");
+      assert.equal(isReadOnlyBashCommand('rg "a|b" f >(tee out)'), false);
+      assert.equal(isReadOnlyBashCommand('rg "a|b ; touch x'), false);
+      assert.equal(isReadOnlyBashCommand("cat <<'EOF'\nhello"), false);
+      assert.equal(isReadOnlyBashCommand('(rg "a|b" f'), false);
+      assert.equal(isReadOnlyBashCommand("rg foo \\"), false);
+
+      const logPath = getPiLogPath("mandatory-skills");
+      assert.ok(logPath && fs.existsSync(logPath));
+      const logText = fs.readFileSync(logPath, "utf8");
+      assert.match(logText, /"reason":"output_process_subst"/);
+      assert.match(logText, /"reason":"unterminated_quote_or_subst"/);
+      assert.match(logText, /"reason":"invalid_or_unclosed_heredoc"/);
+      assert.match(logText, /"reason":"unclosed_subshell_paren"/);
+      assert.match(logText, /"reason":"trailing_backslash"/);
+    });
   });
 
   it("allows quoted alternation bash command through registerMandatorySkills gate while skill is unread", () => {
