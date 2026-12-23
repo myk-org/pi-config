@@ -192,6 +192,7 @@ function createFakePi() {
   const handlers = new Map<string, Array<(...args: any[]) => any>>();
   const commands = new Map<string, (args: string, ctx: any) => any>();
   const tools = new Map<string, any>();
+  const sentMessages: Array<{ message: any; opts?: any }> = [];
   const sentUserMessages: Array<{ content: string; opts?: any }> = [];
   const bus = new Map<string, Array<(data: unknown) => void>>();
 
@@ -210,11 +211,16 @@ function createFakePi() {
     registerFlag() {},
     registerMessageRenderer() {},
     registerShortcut() {},
+    getAllTools() {
+      return Array.from(tools.values());
+    },
     getActiveTools() {
       return Array.from(tools.keys());
     },
     setActiveTools() {},
-    sendMessage() {},
+    sendMessage(message: any, opts?: any) {
+      sentMessages.push({ message, opts });
+    },
     sendUserMessage(content: string, opts?: any) {
       sentUserMessages.push({ content, opts });
     },
@@ -238,16 +244,22 @@ function createFakePi() {
     pi,
     commands,
     tools,
+    sentMessages,
     sentUserMessages,
-    async emit(event: string, evObj: any, ctx: any) {
+    async emit(event: string, evObj: any, ctx?: any) {
+      let lastResult: any;
       for (const fn of handlers.get(event) ?? []) {
-        await fn(evObj, ctx);
+        const res = await fn(evObj, ctx);
+        if (res !== undefined) lastResult = res;
       }
+      return lastResult;
     },
   };
 }
 
 afterEach(async () => {
+  const noticeMap = (globalThis as Record<symbol, unknown>)[Symbol.for("pi.wsHub.reloadNotice")];
+  if (noticeMap instanceof Map) noticeMap.clear();
   for (const fn of envCleanups.splice(0).reverse()) fn();
   for (const proc of childProcs.splice(0)) {
     try { proc.kill("SIGKILL"); } catch {}
@@ -2671,5 +2683,803 @@ describe("session.reload self / --self and includeSessionId (#2045)", () => {
     assert.equal(subSent[0].ok, false);
     assert.equal(subSent[0].sessionId, "sess-browser-subagent");
     assert.equal(subSent[0].message, SUBAGENT_READ_ONLY_REASON);
+  });
+});
+
+describe("coms_peer_reload self-reload guard & post-reload continuation (#2071)", () => {
+  function setupComsGuardHarness(
+    hubPort: number,
+    client: Awaited<ReturnType<typeof connectPeerClient>>,
+    sessionId: string,
+    cwd = "/tmp/proj-2071",
+  ) {
+    withSavedEnv({
+      PI_SUBAGENT_CHILD: undefined,
+      PI_COMS_SUPERVISED_PEER: undefined,
+    });
+
+    const { pi, tools, commands, emit } = createFakePi();
+    registerComs(pi, {
+      wsHubUrl: `ws://127.0.0.1:${hubPort}/ws/peer`,
+      allowSubagentChild: true,
+      registerSignalHandlers: false,
+    });
+    publishWsHubClient(() => client, sessionId);
+
+    const notices: Array<{ msg: string; level: string }> = [];
+    const ctx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        notify(msg: string, level: string) {
+          notices.push({ msg, level });
+        },
+      },
+      sessionManager: { getSessionId: () => sessionId },
+    };
+
+    const reloadTool = tools.get("coms_peer_reload");
+    assert.ok(reloadTool, "coms_peer_reload tool should be registered");
+    const reloadCmd = commands.get("reload-peers");
+    assert.ok(reloadCmd, "/reload-peers command should be registered");
+
+    return { reloadTool, reloadCmd: reloadCmd!, emit, ctx, notices };
+  }
+
+  it("coms_peer_reload(self: true) returns selfQueued directive when caller reload queues", async () => {
+    const hub = await startHub();
+    const selfClient = await connectPeerClient(hub.port, {
+      sessionId: "sess-2071-directive",
+      project: "tmp__proj-2071",
+      cwd: "/tmp/proj-2071",
+    });
+    selfClient.handleRpc("session", "reload", async () => ({
+      ok: true,
+      reloaded: true,
+      queued: true,
+      mode: "reload",
+    }));
+
+    const { reloadTool, ctx } = setupComsGuardHarness(hub.port, selfClient, "sess-2071-directive");
+    assert.match(reloadTool.description, /end your turn immediately/i);
+
+    const res = await reloadTool.execute("t-2071-dir", { self: true }, undefined, undefined, ctx);
+    assert.equal(res.details.ok, true);
+    assert.equal(res.details.selfQueued, true);
+    assert.match(res.content[0].text, /Self-reload is queued for THIS session/);
+    assert.match(res.content[0].text, /Stop making tool calls now and finish your reply/);
+  });
+
+  it("coms_peer_reload(self: true) blocks subsequent tool calls in the same turn while queued", async () => {
+    const hub = await startHub();
+    const selfClient = await connectPeerClient(hub.port, {
+      sessionId: "sess-2071-block",
+      project: "tmp__proj-2071",
+      cwd: "/tmp/proj-2071",
+    });
+    selfClient.handleRpc("session", "reload", async () => ({
+      ok: true,
+      reloaded: true,
+      queued: true,
+      mode: "reload",
+    }));
+
+    const { reloadTool, emit, ctx } = setupComsGuardHarness(hub.port, selfClient, "sess-2071-block");
+    assert.equal(await emit("tool_call", { toolName: "bash" }, ctx), undefined);
+
+    await reloadTool.execute("t-2071-blk", { self: true }, undefined, undefined, ctx);
+
+    const bashDecision = await emit("tool_call", { toolName: "bash" }, ctx);
+    assert.equal(bashDecision?.block, true);
+    assert.match(bashDecision?.reason ?? "", /Self-reload is queued for this session/);
+
+    const codemodeDecision = await emit("tool_call", { toolName: "codemode" }, ctx);
+    assert.equal(codemodeDecision?.block, true);
+  });
+
+  it("self-reload tool_call guard clears on agent_end", async () => {
+    const hub = await startHub();
+    const selfClient = await connectPeerClient(hub.port, {
+      sessionId: "sess-2071-agent-end",
+      project: "tmp__proj-2071",
+      cwd: "/tmp/proj-2071",
+    });
+    selfClient.handleRpc("session", "reload", async () => ({
+      ok: true,
+      reloaded: true,
+      queued: true,
+      mode: "reload",
+    }));
+
+    const { reloadTool, emit, ctx } = setupComsGuardHarness(hub.port, selfClient, "sess-2071-agent-end");
+    await reloadTool.execute("t-2071-ae", { self: true }, undefined, undefined, ctx);
+    assert.equal((await emit("tool_call", { toolName: "read" }, ctx))?.block, true);
+
+    await emit("agent_end", {}, ctx);
+    assert.equal(await emit("tool_call", { toolName: "read" }, ctx), undefined);
+  });
+
+  it("self-reload tool_call guard clears on session_start", async () => {
+    const hub = await startHub();
+    const selfClient = await connectPeerClient(hub.port, {
+      sessionId: "sess-2071-sess-start",
+      project: "tmp__proj-2071",
+      cwd: "/tmp/proj-2071",
+    });
+    selfClient.handleRpc("session", "reload", async () => ({
+      ok: true,
+      reloaded: true,
+      queued: true,
+      mode: "reload",
+    }));
+
+    const { reloadTool, emit, ctx } = setupComsGuardHarness(hub.port, selfClient, "sess-2071-sess-start");
+    await reloadTool.execute("t-2071-ss", { self: true }, undefined, undefined, ctx);
+    assert.equal((await emit("tool_call", { toolName: "edit" }, ctx))?.block, true);
+
+    await emit("session_start", { reason: "reload" }, ctx);
+    assert.equal(await emit("tool_call", { toolName: "edit" }, ctx), undefined);
+  });
+
+  it("coms_peer_reload({ all: true }) without self does not arm same-turn guard", async () => {
+    const hub = await startHub();
+    const selfClient = await connectPeerClient(hub.port, {
+      sessionId: "sess-2071-other-self",
+      project: "tmp__proj-2071",
+      cwd: "/tmp/proj-2071",
+    });
+    const otherPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-2071-other-peer",
+      project: "tmp__proj-2071",
+      cwd: "/tmp/proj-2071",
+      cname: "worker-a",
+      supervised: true,
+    });
+
+    const receivedParams: Array<Record<string, unknown> | undefined> = [];
+    otherPeer.handleRpc("session", "reload", async (params) => {
+      receivedParams.push(params);
+      return { ok: true, reloaded: true, queued: true, mode: "supervisor-restart" };
+    });
+
+    const { reloadTool, emit, ctx } = setupComsGuardHarness(hub.port, selfClient, "sess-2071-other-self");
+    const res = await reloadTool.execute("t-2071-all", { all: true }, undefined, undefined, ctx);
+
+    assert.equal(res.details.ok, true);
+    assert.equal(res.details.selfQueued, undefined);
+    assert.doesNotMatch(res.content[0].text, /Self-reload is queued for THIS session/);
+    assert.equal(await emit("tool_call", { toolName: "bash" }, ctx), undefined);
+    assert.equal(receivedParams.length, 1);
+    assert.equal(receivedParams[0]?.continueAfterReload, undefined);
+  });
+
+  it("coms_peer_reload({ self: true, force: true }) does not arm same-turn guard", async () => {
+    const hub = await startHub();
+    const selfClient = await connectPeerClient(hub.port, {
+      sessionId: "sess-2071-force",
+      project: "tmp__proj-2071",
+      cwd: "/tmp/proj-2071",
+    });
+    const receivedParams: Array<Record<string, unknown> | undefined> = [];
+    selfClient.handleRpc("session", "reload", async (params) => {
+      receivedParams.push(params);
+      return { ok: true, reloaded: true, queued: false, mode: "reload" };
+    });
+
+    const { reloadTool, emit, ctx } = setupComsGuardHarness(hub.port, selfClient, "sess-2071-force");
+    const res = await reloadTool.execute("t-2071-force", { self: true, force: true }, undefined, undefined, ctx);
+
+    assert.equal(res.details.ok, true);
+    assert.equal(res.details.selfQueued, undefined);
+    assert.equal(await emit("tool_call", { toolName: "bash" }, ctx), undefined);
+    assert.equal(receivedParams[0]?.force, true);
+    assert.equal(receivedParams[0]?.continueAfterReload, true);
+  });
+
+  it("coms_peer_reload({ self: true }) does not arm same-turn guard when reload fails", async () => {
+    const hub = await startHub();
+    const selfClient = await connectPeerClient(hub.port, {
+      sessionId: "sess-2071-fail",
+      project: "tmp__proj-2071",
+      cwd: "/tmp/proj-2071",
+    });
+    selfClient.handleRpc("session", "reload", async () => ({
+      ok: false,
+      reloaded: false,
+      queued: true,
+      reason: "reload_unsupported",
+    }));
+
+    const { reloadTool, emit, ctx } = setupComsGuardHarness(hub.port, selfClient, "sess-2071-fail");
+    const res = await reloadTool.execute("t-2071-fail", { self: true }, undefined, undefined, ctx);
+
+    assert.equal(res.details.ok, false);
+    assert.equal(res.details.selfQueued, undefined);
+    assert.equal(await emit("tool_call", { toolName: "bash" }, ctx), undefined);
+  });
+
+  it("coms_peer_reload({ all: true, self: true }) forwards continueAfterReload exclusively to caller session", async () => {
+    const hub = await startHub();
+    const selfClient = await connectPeerClient(hub.port, {
+      sessionId: "sess-2071-fanout-self",
+      project: "tmp__proj-2071",
+      cwd: "/tmp/proj-2071",
+    });
+    const otherPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-2071-fanout-peer",
+      project: "tmp__proj-2071",
+      cwd: "/tmp/proj-2071",
+      cname: "worker-fanout",
+      supervised: true,
+    });
+
+    const receivedBySession = new Map<string, Record<string, unknown> | undefined>();
+    selfClient.handleRpc("session", "reload", async (params) => {
+      receivedBySession.set("sess-2071-fanout-self", params);
+      return { ok: true, reloaded: true, queued: true, mode: "reload" };
+    });
+    otherPeer.handleRpc("session", "reload", async (params) => {
+      receivedBySession.set("sess-2071-fanout-peer", params);
+      return { ok: true, reloaded: true, queued: false, mode: "supervisor-restart" };
+    });
+
+    const { reloadTool, ctx } = setupComsGuardHarness(hub.port, selfClient, "sess-2071-fanout-self");
+    const res = await reloadTool.execute("t-2071-fanout", { all: true, self: true }, undefined, undefined, ctx);
+
+    assert.equal(res.details.ok, true);
+    assert.equal(res.details.selfQueued, true);
+    assert.equal(receivedBySession.get("sess-2071-fanout-self")?.continueAfterReload, true);
+    assert.equal(receivedBySession.get("sess-2071-fanout-peer")?.continueAfterReload, undefined);
+  });
+
+  it("/reload-peers --self slash command omits continueAfterReload from peer RPC", async () => {
+    const hub = await startHub();
+    const selfClient = await connectPeerClient(hub.port, {
+      sessionId: "sess-2071-slash",
+      project: "tmp__proj-2071",
+      cwd: "/tmp/proj-2071",
+    });
+    const receivedParams: Array<Record<string, unknown> | undefined> = [];
+    selfClient.handleRpc("session", "reload", async (params) => {
+      receivedParams.push(params);
+      return { ok: true, reloaded: true, queued: true, mode: "reload" };
+    });
+
+    const { reloadCmd, emit, ctx, notices } = setupComsGuardHarness(hub.port, selfClient, "sess-2071-slash");
+    await reloadCmd("--self", ctx);
+
+    assert.equal(receivedParams.length, 1);
+    assert.equal(receivedParams[0]?.continueAfterReload, undefined);
+    assert.equal(await emit("tool_call", { toolName: "bash" }, ctx), undefined);
+    assert.doesNotMatch(notices[0]?.msg ?? "", /Stop making tool calls now/);
+  });
+
+  it("ws-hub sends followUp continuation once on reload session_start after agent-initiated self reload", async () => {
+    const hub = await startHub();
+    const cwd = makeTmpDir("pi-ws-2071-cont-");
+    const sessionId = "sess-2071-cont-live";
+    const oldHarness = createFakePi();
+    const newHarness = createFakePi();
+
+    withSavedEnv({
+      PI_WS_URL: `ws://127.0.0.1:${hub.port}/ws/peer`,
+      PI_SUBAGENT_CHILD: undefined,
+      PI_ONESHOT: undefined,
+      PI_COMS_SUPERVISED_PEER: undefined,
+    });
+
+    registerWsHub(oldHarness.pi, {
+      reloadDispatchDelayMs: 5,
+      selfReloadContinuationDelayMs: 10,
+      stopProcessFn: () => false,
+    });
+
+    let idle = false;
+    const oldCtx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      isIdle: () => idle,
+      waitForIdle: async () => {},
+      sessionManager: { getSessionId: () => sessionId },
+      reload: async () => {
+        await oldHarness.emit("session_shutdown", {}, oldCtx);
+        registerWsHub(newHarness.pi, {
+          reloadDispatchDelayMs: 5,
+          selfReloadContinuationDelayMs: 10,
+          stopProcessFn: () => false,
+        });
+        await newHarness.emit("session_start", { reason: "reload" }, newCtx);
+        return true;
+      },
+    };
+    const newCtx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      isIdle: () => true,
+      sessionManager: { getSessionId: () => sessionId },
+    };
+
+    await oldHarness.emit("session_start", { reason: "startup" }, oldCtx);
+    await sleep(100);
+    await oldHarness.emit("agent_start", {}, oldCtx);
+
+    const reloadRes = await hub.sessionsHandler.reloadSessions({
+      sessionId,
+      continueSessionId: sessionId,
+    });
+    assert.equal(reloadRes.ok, true);
+    assert.equal(reloadRes.results[0]?.queued, true);
+
+    idle = true;
+    await oldHarness.emit("agent_end", {}, oldCtx);
+    assert.equal(oldHarness.sentUserMessages.length, 1);
+    assert.equal(oldHarness.sentUserMessages[0].content, "/ws-reload");
+
+    const wsReloadCmd = oldHarness.commands.get("ws-reload");
+    assert.ok(wsReloadCmd, "/ws-reload should be registered");
+    await wsReloadCmd!("", oldCtx);
+
+    await sleep(50);
+    const contMsgs = newHarness.sentMessages.filter((m) => m.message?.customType === "ws-reload-done");
+    assert.equal(contMsgs.length, 1);
+    assert.deepEqual(contMsgs[0].opts, { triggerTurn: true, deliverAs: "followUp" });
+    assert.deepEqual(contMsgs[0].message.details, { source: "coms_peer_reload", triggerTurn: true });
+    assert.equal(contMsgs[0].message.content, "Runtime reloaded — continue pending work on the new code.");
+
+    // Subsequent manual /reload must not re-fire the consumed marker.
+    await newHarness.emit("session_start", { reason: "reload" }, newCtx);
+    await sleep(50);
+    const contMsgsAfterManual = newHarness.sentMessages.filter((m) => m.message?.customType === "ws-reload-done");
+    assert.equal(contMsgsAfterManual.length, 1);
+
+    await newHarness.emit("session_shutdown", {}, newCtx);
+  });
+
+  it("ws-hub sends non-triggering visible notice when a busy non-self interactive session reloads from outside", async () => {
+    const hub = await startHub();
+    const cwd = makeTmpDir("pi-ws-2071-busy-other-");
+    const sessionId = "sess-2071-busy-other";
+    const oldHarness = createFakePi();
+    const newHarness = createFakePi();
+
+    withSavedEnv({
+      PI_WS_URL: `ws://127.0.0.1:${hub.port}/ws/peer`,
+      PI_SUBAGENT_CHILD: undefined,
+      PI_ONESHOT: undefined,
+      PI_COMS_SUPERVISED_PEER: undefined,
+    });
+
+    registerWsHub(oldHarness.pi, {
+      reloadDispatchDelayMs: 5,
+      selfReloadContinuationDelayMs: 10,
+      stopProcessFn: () => false,
+    });
+
+    let idle = false;
+    const newCtx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      isIdle: () => true,
+      sessionManager: { getSessionId: () => sessionId },
+    };
+    const oldCtx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      isIdle: () => idle,
+      waitForIdle: async () => {},
+      sessionManager: { getSessionId: () => sessionId },
+      reload: async () => {
+        await oldHarness.emit("session_shutdown", {}, oldCtx);
+        registerWsHub(newHarness.pi, {
+          reloadDispatchDelayMs: 5,
+          selfReloadContinuationDelayMs: 10,
+          stopProcessFn: () => false,
+        });
+        await newHarness.emit("session_start", { reason: "reload" }, newCtx);
+        return true;
+      },
+    };
+
+    await oldHarness.emit("session_start", { reason: "startup" }, oldCtx);
+    await sleep(100);
+    await oldHarness.emit("agent_start", {}, oldCtx);
+
+    const res = await httpJson(hub.port, "POST", "/api/reload", { body: { sessionId } });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.results[0]?.queued, true);
+
+    idle = true;
+    await oldHarness.emit("agent_end", {}, oldCtx);
+    await oldHarness.commands.get("ws-reload")!("", oldCtx);
+    await sleep(50);
+
+    const noticeMsgs = newHarness.sentMessages.filter((m) => m.message?.customType === "ws-reload-done");
+    assert.equal(noticeMsgs.length, 1);
+    assert.deepEqual(noticeMsgs[0].opts, { triggerTurn: false });
+    assert.equal(noticeMsgs[0].message.display, true);
+    assert.equal(noticeMsgs[0].message.content, "Runtime reloaded (extensions refreshed).");
+    await newHarness.emit("session_shutdown", {}, newCtx);
+  });
+
+  it("ws-hub preserves pending self-reload continuation across a second reload within the delay window", async () => {
+    const hub = await startHub();
+    const cwd = makeTmpDir("pi-ws-2071-double-reload-");
+    const sessionId = "sess-2071-double-reload";
+    const firstHarness = createFakePi();
+    const secondHarness = createFakePi();
+    const thirdHarness = createFakePi();
+
+    withSavedEnv({
+      PI_WS_URL: `ws://127.0.0.1:${hub.port}/ws/peer`,
+      PI_SUBAGENT_CHILD: undefined,
+      PI_ONESHOT: undefined,
+      PI_COMS_SUPERVISED_PEER: undefined,
+    });
+
+    registerWsHub(firstHarness.pi, {
+      reloadDispatchDelayMs: 5,
+      selfReloadContinuationDelayMs: 80,
+      stopProcessFn: () => false,
+    });
+
+    const secondCtx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      isIdle: () => true,
+      sessionManager: { getSessionId: () => sessionId },
+    };
+    const thirdCtx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      isIdle: () => true,
+      sessionManager: { getSessionId: () => sessionId },
+    };
+    const firstCtx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      isIdle: () => true,
+      waitForIdle: async () => {},
+      sessionManager: { getSessionId: () => sessionId },
+      reload: async () => {
+        await firstHarness.emit("session_shutdown", {}, firstCtx);
+        registerWsHub(secondHarness.pi, {
+          reloadDispatchDelayMs: 5,
+          selfReloadContinuationDelayMs: 80,
+          stopProcessFn: () => false,
+        });
+        await secondHarness.emit("session_start", { reason: "reload" }, secondCtx);
+        return true;
+      },
+    };
+
+    await firstHarness.emit("session_start", { reason: "startup" }, firstCtx);
+    await sleep(100);
+
+    await hub.sessionsHandler.reloadSessions({ sessionId, continueSessionId: sessionId });
+    await sleep(25);
+    await firstHarness.commands.get("ws-reload")!("", firstCtx);
+
+    // Before the 80ms delay elapses, simulate a second reload (e.g. manual /reload) replacing secondHarness.
+    await sleep(15);
+    await secondHarness.emit("session_shutdown", {}, secondCtx);
+    registerWsHub(thirdHarness.pi, {
+      reloadDispatchDelayMs: 5,
+      selfReloadContinuationDelayMs: 20,
+      stopProcessFn: () => false,
+    });
+    await thirdHarness.emit("session_start", { reason: "reload" }, thirdCtx);
+
+    await sleep(110);
+    const secondMsgs = secondHarness.sentMessages.filter((m) => m.message?.customType === "ws-reload-done");
+    const thirdMsgs = thirdHarness.sentMessages.filter((m) => m.message?.customType === "ws-reload-done");
+    assert.equal(secondMsgs.length, 0);
+    assert.equal(thirdMsgs.length, 1);
+    assert.deepEqual(thirdMsgs[0].opts, { triggerTurn: true, deliverAs: "followUp" });
+    assert.equal(thirdMsgs[0].message.content, "Runtime reloaded — continue pending work on the new code.");
+
+    await thirdHarness.emit("session_shutdown", {}, thirdCtx);
+  });
+
+  it("ws-hub skips reload notice on manual reload without ws-hub marker", async () => {
+    const cwd = makeTmpDir("pi-ws-2071-manual-");
+    const harness = createFakePi();
+
+    withSavedEnv({
+      PI_WS_DISABLE: "1",
+      PI_SUBAGENT_CHILD: undefined,
+      PI_ONESHOT: undefined,
+      PI_COMS_SUPERVISED_PEER: undefined,
+    });
+
+    registerWsHub(harness.pi, {
+      reloadDispatchDelayMs: 5,
+      selfReloadContinuationDelayMs: 10,
+      stopProcessFn: () => false,
+    });
+
+    const ctx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      isIdle: () => true,
+      sessionManager: { getSessionId: () => "sess-2071-manual" },
+    };
+
+    await harness.emit("session_start", { reason: "reload" }, ctx);
+    await sleep(50);
+
+    const contMsgs = harness.sentMessages.filter((m) => m.message?.customType === "ws-reload-done");
+    assert.equal(contMsgs.length, 0);
+    await harness.emit("session_shutdown", {}, ctx);
+  });
+
+  it("ws-hub sends non-triggering visible notice when an idle non-self session reloads via POST /api/reload", async () => {
+    const hub = await startHub();
+    const cwd = makeTmpDir("pi-ws-2071-pidash-");
+    const sessionId = "sess-2071-pidash";
+    const oldHarness = createFakePi();
+    const newHarness = createFakePi();
+
+    withSavedEnv({
+      PI_WS_URL: `ws://127.0.0.1:${hub.port}/ws/peer`,
+      PI_SUBAGENT_CHILD: undefined,
+      PI_ONESHOT: undefined,
+      PI_COMS_SUPERVISED_PEER: undefined,
+    });
+
+    registerWsHub(oldHarness.pi, {
+      reloadDispatchDelayMs: 5,
+      selfReloadContinuationDelayMs: 10,
+      stopProcessFn: () => false,
+    });
+
+    const newCtx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      isIdle: () => true,
+      sessionManager: { getSessionId: () => sessionId },
+    };
+    const oldCtx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      isIdle: () => true,
+      waitForIdle: async () => {},
+      sessionManager: { getSessionId: () => sessionId },
+      reload: async () => {
+        await oldHarness.emit("session_shutdown", {}, oldCtx);
+        registerWsHub(newHarness.pi, {
+          reloadDispatchDelayMs: 5,
+          selfReloadContinuationDelayMs: 10,
+          stopProcessFn: () => false,
+        });
+        await newHarness.emit("session_start", { reason: "reload" }, newCtx);
+        return true;
+      },
+    };
+
+    await oldHarness.emit("session_start", { reason: "startup" }, oldCtx);
+    await sleep(100);
+
+    const res = await httpJson(hub.port, "POST", "/api/reload", { body: { sessionId } });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.results[0]?.queued, false);
+    await sleep(30);
+
+    await oldHarness.commands.get("ws-reload")!("", oldCtx);
+    await sleep(50);
+
+    const noticeMsgs = newHarness.sentMessages.filter((m) => m.message?.customType === "ws-reload-done");
+    assert.equal(noticeMsgs.length, 1);
+    assert.deepEqual(noticeMsgs[0].opts, { triggerTurn: false });
+    assert.equal(noticeMsgs[0].message.display, true);
+    assert.equal(noticeMsgs[0].message.content, "Runtime reloaded (extensions refreshed).");
+    await newHarness.emit("session_shutdown", {}, newCtx);
+  });
+
+  it("ws-hub clears reload notice marker when ctx.reload refuses", async () => {
+    const hub = await startHub();
+    const cwd = makeTmpDir("pi-ws-2071-refuse-");
+    const sessionId = "sess-2071-refuse";
+    const harness = createFakePi();
+
+    withSavedEnv({
+      PI_WS_URL: `ws://127.0.0.1:${hub.port}/ws/peer`,
+      PI_SUBAGENT_CHILD: undefined,
+      PI_ONESHOT: undefined,
+      PI_COMS_SUPERVISED_PEER: undefined,
+    });
+
+    registerWsHub(harness.pi, {
+      reloadDispatchDelayMs: 5,
+      selfReloadContinuationDelayMs: 10,
+      stopProcessFn: () => false,
+    });
+
+    const ctx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      isIdle: () => true,
+      waitForIdle: async () => {},
+      reload: async () => false,
+      sessionManager: { getSessionId: () => sessionId },
+    };
+
+    await harness.emit("session_start", { reason: "startup" }, ctx);
+    await sleep(100);
+
+    await hub.sessionsHandler.reloadSessions({ sessionId, continueSessionId: sessionId });
+    await sleep(30);
+
+    await harness.commands.get("ws-reload")!("", ctx);
+    await harness.emit("session_start", { reason: "reload" }, ctx);
+    await sleep(50);
+
+    const contMsgs = harness.sentMessages.filter((m) => m.message?.customType === "ws-reload-done");
+    assert.equal(contMsgs.length, 0);
+    await harness.emit("session_shutdown", {}, ctx);
+  });
+
+  it("ws-hub clears reload notice marker when ctx.reload throws", async () => {
+    const hub = await startHub();
+    const cwd = makeTmpDir("pi-ws-2071-throw-");
+    const sessionId = "sess-2071-throw";
+    const harness = createFakePi();
+
+    withSavedEnv({
+      PI_WS_URL: `ws://127.0.0.1:${hub.port}/ws/peer`,
+      PI_SUBAGENT_CHILD: undefined,
+      PI_ONESHOT: undefined,
+      PI_COMS_SUPERVISED_PEER: undefined,
+    });
+
+    registerWsHub(harness.pi, {
+      reloadDispatchDelayMs: 5,
+      selfReloadContinuationDelayMs: 10,
+      stopProcessFn: () => false,
+    });
+
+    const ctx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      isIdle: () => true,
+      waitForIdle: async () => {},
+      reload: async () => {
+        throw new Error("reload failed");
+      },
+      sessionManager: { getSessionId: () => sessionId },
+    };
+
+    await harness.emit("session_start", { reason: "startup" }, ctx);
+    await sleep(100);
+
+    await hub.sessionsHandler.reloadSessions({ sessionId, continueSessionId: sessionId });
+    await sleep(30);
+
+    await harness.commands.get("ws-reload")!("", ctx);
+    await harness.emit("session_start", { reason: "reload" }, ctx);
+    await sleep(50);
+
+    const contMsgs = harness.sentMessages.filter((m) => m.message?.customType === "ws-reload-done");
+    assert.equal(contMsgs.length, 0);
+    await harness.emit("session_shutdown", {}, ctx);
+  });
+
+  it("ws-hub skips expired reload notice marker beyond TTL", async () => {
+    const cwd = makeTmpDir("pi-ws-2071-ttl-");
+    const sessionId = "sess-2071-ttl";
+    const harness = createFakePi();
+
+    withSavedEnv({
+      PI_WS_DISABLE: "1",
+      PI_SUBAGENT_CHILD: undefined,
+      PI_ONESHOT: undefined,
+      PI_COMS_SUPERVISED_PEER: undefined,
+    });
+
+    const sym = Symbol.for("pi.wsHub.reloadNotice");
+    const g = globalThis as Record<symbol, unknown>;
+    const map = new Map<string, { requestedAt: number; triggerTurn: boolean; source: string }>([
+      [sessionId, { requestedAt: Date.now() - 120_000, triggerTurn: true, source: "coms_peer_reload" }],
+    ]);
+    g[sym] = map;
+
+    registerWsHub(harness.pi, {
+      reloadDispatchDelayMs: 5,
+      selfReloadContinuationDelayMs: 10,
+      stopProcessFn: () => false,
+    });
+
+    const ctx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      isIdle: () => true,
+      sessionManager: { getSessionId: () => sessionId },
+    };
+
+    await harness.emit("session_start", { reason: "reload" }, ctx);
+    await sleep(50);
+
+    const contMsgs = harness.sentMessages.filter((m) => m.message?.customType === "ws-reload-done");
+    assert.equal(contMsgs.length, 0);
+    assert.equal(map.has(sessionId), false);
+    await harness.emit("session_shutdown", {}, ctx);
+  });
+
+  it("supervised peer restart with PI_PEER_RELOADED=1 emits visible reload notice once without triggering a turn", async () => {
+    const cwd = makeTmpDir("pi-ws-2071-sup-reloaded-");
+    const harness = createFakePi();
+
+    withSavedEnv({
+      PI_WS_DISABLE: "1",
+      PI_COMS_SUPERVISED_PEER: "1",
+      PI_PEER_RELOADED: "1",
+      PI_SUBAGENT_CHILD: undefined,
+      PI_ONESHOT: undefined,
+    });
+
+    registerWsHub(harness.pi, {
+      reloadDispatchDelayMs: 5,
+      selfReloadContinuationDelayMs: 10,
+      stopProcessFn: () => false,
+    });
+
+    const ctx = {
+      cwd,
+      hasUI: false,
+      mode: "rpc",
+      isIdle: () => true,
+      sessionManager: { getSessionId: () => "sess-2071-sup-reloaded" },
+    };
+
+    await harness.emit("session_start", { reason: "startup" }, ctx);
+    assert.equal(process.env.PI_PEER_RELOADED, undefined);
+
+    const firstMsgs = harness.sentMessages.filter((m) => m.message?.customType === "ws-reload-done");
+    assert.equal(firstMsgs.length, 1);
+    assert.deepEqual(firstMsgs[0].opts, { triggerTurn: false });
+    assert.equal(firstMsgs[0].message.display, true);
+    assert.equal(firstMsgs[0].message.content, "Runtime reloaded (extensions refreshed).");
+
+    // Subsequent session_start in the same process must not repeat the notice.
+    await harness.emit("session_start", { reason: "resume" }, ctx);
+    const secondMsgs = harness.sentMessages.filter((m) => m.message?.customType === "ws-reload-done");
+    assert.equal(secondMsgs.length, 1);
+    await harness.emit("session_shutdown", {}, ctx);
+  });
+
+  it("buildPodmanRunArgs sets PI_PEER_RELOADED=1 only when reloaded is true", () => {
+    const dir = makeTmpDir("pi-podman-reloaded-flag-");
+    const baseOpts = {
+      containerName: "pi-peer-test-reloaded",
+      imageTag: "localhost/pi-peer:test",
+      uid: 1000,
+      gid: 1000,
+      piConfigDir: dir,
+      agentDir: dir,
+      entrypointPath: path.join(dir, "entrypoint.sh"),
+      workspacePath: dir,
+      comsDir: dir,
+      cname: "worker-rel",
+      project: "proj-rel",
+    };
+
+    const initialArgs = buildPodmanRunArgs(baseOpts);
+    assert.equal(initialArgs.includes("PI_PEER_RELOADED=1"), false);
+
+    const reloadArgs = buildPodmanRunArgs({ ...baseOpts, reloaded: true });
+    assert.equal(reloadArgs.includes("PI_PEER_RELOADED=1"), true);
   });
 });
