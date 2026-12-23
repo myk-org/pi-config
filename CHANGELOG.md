@@ -1,5 +1,23 @@
 # Changelog
 
+## [8.13.0] - 2026-12-23
+
+- **`/release --auto` Non-Interactive Releases** — Add `--auto` flag to `/release` (and
+  `/release` slash autocomplete) to auto-decide semver bumps from conventional commits and skip
+  approval prompts in both scoped and lockstep modes while preserving `unmapped_changes` checks
+  and `--dry-run` safety (#2063).
+- **Decision Model Provider & Model Pickers** — Add selectable provider and classifier-filtered
+  model pickers (plus atomic paired-model clearing and custom-input fallback) for
+  `decision_model_provider` and `decision_model_id` in `/pi-config-settings`, `settings_set`,
+  PiDash `SettingsPanel`, and `GET /api/settings` (#2061).
+- **Opt-In `require-before-work: true` Skill Gate** — Enforce reading skills that declare
+  `require-before-work: true` in `SKILL.md` frontmatter before work-starting tools (with symlink
+  realpath matching, partial-read coverage, compaction reset, zero-token Q&A pass-through,
+  `/api/skills` metadata, and collapsible PiDash `SkillsSection`) (#2059).
+- **Plain COMS Peer Busy Indicator** — Remove the gear icon (`⚙`) from the COMS peers TUI widget,
+  `formatBusyStr`, and PiDash `ComsPanel` so busy peers render cleanly across all terminals
+  (#2057).
+
 ## [8.12.1] - 2026-12-23
 
 - **Presence-Only AFK Prompt & Reminders** — Remove merge, release, publishing, and
