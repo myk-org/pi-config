@@ -1,5 +1,30 @@
 # Changelog
 
+## [8.12.0] - 2026-12-23
+
+- **In-Overlay TUI Overhaul & Explicit-Save Forms** — Add multiline wrapped overlay footers and
+  reusable in-overlay primitives (`InOverlayFormView`, `InOverlayConfirmView`,
+  `InOverlayChoiceView`, `InOverlayInputView`) (#2035), embed Remote Machines directly inside
+  `/pi-config-settings` and replace `/coms-machines` 6-step wizards (#2039), replace `/cron` and
+  `/tasks` sequential wizards with Explicit-Save forms (#2038), eliminate exit-and-reopen loops in
+  `/worktree` and `/coms` overlays (#2037), and prompt for `maxPeers` on remote Rex import and
+  first enable (#2036).
+- **Pre-Compiled Native ESM Extensions & Fast Startup** — Pre-compile extensions into
+  content-addressed `extensions-dist/<buildId>/` with a single version-invariant barrel entrypoint
+  cutting startup 8–10× and `statx()` syscalls by 93–97% (#2043), with serialized builds,
+  previous-build retention, atomic barrel switchover, and split-cache `/reload` fixes (#2051).
+- **COMS Self-Reload & Remote Machine Detail Polish** — Add `self: true` to `coms_peer_reload` and
+  `--self` to `/reload-peers` (standalone and composable with `all`/`name`) plus PiDash self-reload
+  controls (#2047), and fix Remote Machine detail views to read live peers from `pi-ws-server` SoT,
+  authenticate `supervision.mark_stopped` on kill, summarize gone Rex block errors, and wrap long
+  rows cleanly (#2046).
+- **Pi 1.11.0 Compatibility & Installer Reliability** — Bump `MIN_PI_VERSION` to `1.11.0` (#2033),
+  align `@`-prefix and Unicode-space path normalization (#2029), adopt Pi 1.11 `commandTransport:
+  "env"`, `ModelRuntime.dispose()`, non-chat `models.json` preservation, and model `label`/`rank`
+  metadata (#2034), parse JSON `settings.json["packages"]` and verify post-install registration in
+  `scripts/install.py` (#2041), and promote `scripts/install.py` as the primary install option in
+  `README.md` and docs (#2050).
+
 ## [8.11.0] - 2026-12-22
 
 - **`pi-ws-server` Control-Plane Hub & Full Consumer Migration** — Introduce `pi-ws-server` with
