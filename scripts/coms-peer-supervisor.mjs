@@ -1067,6 +1067,7 @@ function scrubPeerEnv() {
   delete env.PI_PEER_PURPOSE;
   delete env.PI_PEER_CNAME;
   delete env.PI_PEER_PROJECT;
+  delete env.PI_PEER_RELOADED;
   // Mark only the spawned child process as a supervised headless COMS peer so interactive-only
   // tools like ask_user stay disabled on the peer without touching the spawner's environment.
   env.PI_COMS_SUPERVISED_PEER = "1";
@@ -1624,6 +1625,7 @@ async function startPodmanPeer() {
       purpose,
       ...(resumeSession ? { session: resumeSession } : {}),
       ...(isReload && !resumeSession ? { continueSession: true } : {}),
+      ...(isReload ? { reloaded: true } : {}),
       ...(peerProvider ? { provider: peerProvider } : {}),
       ...(peerModel ? { model: peerModel } : {}),
       parentSessionId: parentSessionId || undefined,
@@ -1952,10 +1954,11 @@ function startNativePeer() {
 
   const spawnNativeChild = ({ isReload, resumeSession }) => {
     const spawnArgs = buildNativeArgs({ isReload, resumeSession });
+    const childEnv = isReload ? { ...env, PI_PEER_RELOADED: "1" } : env;
     childExited = false;
     let nextChild;
     try {
-      nextChild = spawn("pi", spawnArgs, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+      nextChild = spawn("pi", spawnArgs, { cwd, env: childEnv, stdio: ["pipe", "pipe", "pipe"] });
     } catch (error) {
       log.error("native_peer_start_failed", { cname, isReload, error: error?.message ?? String(error) });
       process.exit(1);

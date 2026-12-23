@@ -2171,11 +2171,13 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     };
 
     let widgetShortcutEpoch = 0;
+    let selfReloadQueuedForTurn = false;
 
     // Single session_start handler: awaits prior shutdown teardown, prunes stale registry entries,
     // handles reload reactivation (honoring explicit coms_stop and coms_auto_start=false), resets
     // state on fresh startup/new/resume/fork, and supports both `pi --coms` and `coms_auto_start`.
     pi.on("session_start", async (evt: any, ctx: any) => {
+        selfReloadQueuedForTurn = false;
         const startEpoch = ++widgetShortcutEpoch;
         while (pendingShutdown) {
             try { await pendingShutdown; } catch { /* already logged */ }
@@ -2441,6 +2443,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     });
 
     pi.on("session_shutdown", async (evt: any, ctx: any) => {
+        selfReloadQueuedForTurn = false;
         widgetShortcutEpoch++;
         setWidgetShortcutActive("widget_coms_shortcut", false, onComsWidgetShortcut);
         const run = (async () => {
@@ -2474,6 +2477,29 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         });
         pendingShutdown = tracked;
         await tracked;
+    });
+
+    pi.on("agent_end", () => {
+        if (selfReloadQueuedForTurn) {
+            selfReloadQueuedForTurn = false;
+            log.debug("coms_self_reload_turn_guard_cleared", { reason: "agent_end" });
+        }
+    });
+
+    pi.on("tool_call", (event: any) => {
+        if (!selfReloadQueuedForTurn) return;
+        const toolName =
+            typeof event?.toolName === "string"
+                ? event.toolName
+                : typeof event?.name === "string"
+                  ? event.name
+                  : "unknown";
+        log.info("coms_self_reload_tool_call_blocked", { toolName });
+        return {
+            block: true,
+            reason:
+                "⛔ Self-reload is queued for this session and waiting for your turn to end. Do NOT run more tools on the stale runtime — end your turn now so the reload executes immediately (you will be resumed automatically on the reloaded runtime).",
+        };
     });
 
     // Activation flag: `pi --coms --cname x --project y` starts the peer at session start, so a
@@ -3834,7 +3860,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         });
     };
 
-    const formatReloadResults = (results: SessionReloadResultItem[]): string => {
+    const SELF_RELOAD_QUEUED_DIRECTIVE =
+        "⚠️ Self-reload is queued for THIS session and will NOT execute until you end this turn (idle). Stop making tool calls now and finish your reply — the reload will run immediately once idle and you will be resumed automatically on the new runtime.";
+
+    const formatReloadResults = (results: SessionReloadResultItem[], selfQueued = false): string => {
         if (results.length === 0) {
             return "No matching connected peers or sessions found to reload.";
         }
@@ -3847,7 +3876,8 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         const okCount = results.filter((r) => r.ok && r.reloaded).length;
         const failCount = results.length - okCount;
         const header = `Reload requested for ${results.length} target(s): ${okCount} accepted${failCount > 0 ? `, ${failCount} failed` : ""}.`;
-        return `${header}\n${lines.join("\n")}`;
+        const body = `${header}\n${lines.join("\n")}`;
+        return selfQueued ? `${body}\n\n${SELF_RELOAD_QUEUED_DIRECTIVE}` : body;
     };
 
     const reloadPeersViaWsHub = async (
@@ -3858,13 +3888,15 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             project?: string;
             includeSessions?: boolean;
             force?: boolean;
+            agentInitiated?: boolean;
         },
         useCtx?: any,
-    ): Promise<{ ok: boolean; results: SessionReloadResultItem[]; text: string }> => {
+    ): Promise<{ ok: boolean; results: SessionReloadResultItem[]; text: string; selfQueued: boolean }> => {
         const ctxRef = useCtx ?? liveCtx;
         const name = typeof params.name === "string" && params.name.trim() ? params.name.trim() : undefined;
         const all = params.all === true;
         const self = params.self === true;
+        const agentInitiated = params.agentInitiated === true;
         const rawProject = typeof params.project === "string" && params.project.trim() ? params.project.trim() : undefined;
         const scopedProject =
             rawProject === "*" || rawProject?.toLowerCase() === "all"
@@ -3875,6 +3907,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 ok: false,
                 results: [],
                 text: "Specify peer `name`, `all: true`, or `self: true` to reload peers.",
+                selfQueued: false,
             };
         }
         const trimNonEmpty = (v: unknown): string | undefined =>
@@ -3889,6 +3922,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 ok: false,
                 results: [],
                 text: "Cannot resolve current session ID to reload self.",
+                selfQueued: false,
             };
         }
         const selfOnly = self && !name && !all;
@@ -3897,6 +3931,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             ? {
                   sessionId: selfSessionId,
                   ...(params.force === true ? { force: true } : {}),
+                  ...(agentInitiated ? { continueSessionId: selfSessionId } : {}),
               }
             : {
                   ...(name ? { name } : {}),
@@ -3905,7 +3940,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                   includeSessions: params.includeSessions === true,
                   ...(params.force === true ? { force: true } : {}),
                   ...(self
-                      ? { includeSessionId: selfSessionId }
+                      ? {
+                            includeSessionId: selfSessionId,
+                            ...(agentInitiated ? { continueSessionId: selfSessionId } : {}),
+                        }
                       : selfSessionId
                         ? { excludeSessionId: selfSessionId }
                         : {}),
@@ -3933,6 +3971,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     ok: false,
                     results: [],
                     text: "pi-ws-server is not connected or reachable; cannot reload peers.",
+                    selfQueued: false,
                 };
             }
             if (response.ok === false) {
@@ -3942,10 +3981,21 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     ok: false,
                     results,
                     text: `Reload failed: ${reason}`,
+                    selfQueued: false,
                 };
             }
             const results = Array.isArray(response.results) ? response.results : [];
             const anyOk = results.some((r) => r.ok && r.reloaded);
+            const selfQueued = Boolean(
+                self &&
+                    selfSessionId &&
+                    params.force !== true &&
+                    results.some((r) => r.sessionId === selfSessionId && r.ok === true && r.queued === true),
+            );
+            if (agentInitiated && selfQueued) {
+                selfReloadQueuedForTurn = true;
+                log.info("coms_self_reload_turn_guard_armed", { sessionId: selfSessionId });
+            }
             log.info("coms_peer_reload", {
                 name: name ?? null,
                 all,
@@ -3953,18 +4003,20 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 project: selfOnly ? null : (scopedProject ?? null),
                 includeSessions: selfOnly ? false : params.includeSessions === true,
                 force: params.force === true,
+                selfQueued,
                 matched: results.length,
                 okCount: results.filter((r) => r.ok && r.reloaded).length,
             });
             return {
                 ok: results.length > 0 && anyOk,
                 results,
-                text: formatReloadResults(results),
+                text: formatReloadResults(results, agentInitiated && selfQueued),
+                selfQueued,
             };
         } catch (err: any) {
             const msg = err instanceof Error ? err.message : String(err);
             log.warn("coms_peer_reload_failed", { name: name ?? null, all, self, error: msg });
-            return { ok: false, results: [], text: `Reload failed: ${msg}` };
+            return { ok: false, results: [], text: `Reload failed: ${msg}`, selfQueued: false };
         }
     };
 
@@ -5127,11 +5179,11 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 exposure: "codemode",
                 namespace: TOOL_NAMESPACES.coms,
                 annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-                description: "Reload one or all connected COMS peers (and optionally interactive Pi sessions via include_sessions:true) over pi-ws-server. Defaults to this project; pass project:\"*\" for all projects. Excludes the caller session by default unless self:true (pass self:true alone to reload only this session). Busy peers queue the reload until idle unless force:true.",
+                description: "Reload one or all connected COMS peers (and optionally interactive Pi sessions via include_sessions:true) over pi-ws-server. Defaults to this project; pass project:\"*\" for all projects. Excludes the caller session by default unless self:true (pass self:true alone to reload only this session). Busy peers queue the reload until idle unless force:true. When self:true queues a reload of THIS session until idle, you MUST end your turn immediately (subsequent tool calls in the same turn are blocked) so the reload executes before more work; you will be resumed automatically on the new runtime.",
                 parameters: Type.Object({
                     name: Type.Optional(Type.String({ description: "Peer name (cname) to reload" })),
                     all: Type.Optional(Type.Boolean({ description: "Reload all connected peers in scope" })),
-                    self: Type.Optional(Type.Boolean({ description: "Also reload this caller session (or only self when name and all are omitted; default false)" })),
+                    self: Type.Optional(Type.Boolean({ description: "Also reload this caller session (or only self when name and all are omitted; default false). Queues until idle — end your turn immediately so reload runs; you will be resumed automatically on the new runtime." })),
                     project: Type.Optional(Type.String({ description: "Project namespace filter, or \"*\" for all projects (default: this project)" })),
                     include_sessions: Type.Optional(Type.Boolean({ description: "When all:true, also reload interactive non-peer Pi sessions (default false)" })),
                     force: Type.Optional(Type.Boolean({ description: "Force immediate reload even if target is mid-turn (default false)" })),
@@ -5141,7 +5193,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         log.warn("coms_peer_reload_supervised_peer_blocked", { name: params?.name ?? null, all: Boolean(params?.all), self: Boolean(params?.self) });
                         return {
                             content: [{ type: "text" as const, text: "Refused: coms_peer_reload is blocked inside supervised COMS peers and subagent children. Ask the host orchestrator to reload peers." }],
-                            details: { ok: false, results: [], blocked: true } as { ok: boolean; results: SessionReloadResultItem[]; blocked?: boolean },
+                            details: { ok: false, results: [], blocked: true } as { ok: boolean; results: SessionReloadResultItem[]; blocked?: boolean; selfQueued?: boolean },
                             isError: true,
                         };
                     }
@@ -5153,12 +5205,17 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                             project: params?.project,
                             includeSessions: params?.include_sessions === true,
                             force: params?.force === true,
+                            agentInitiated: true,
                         },
                         ctx ?? liveCtx,
                     );
                     return {
                         content: [{ type: "text" as const, text: res.text }],
-                        details: { ok: res.ok, results: res.results } as { ok: boolean; results: SessionReloadResultItem[]; blocked?: boolean },
+                        details: {
+                            ok: res.ok,
+                            results: res.results,
+                            ...(res.selfQueued ? { selfQueued: true } : {}),
+                        } as { ok: boolean; results: SessionReloadResultItem[]; blocked?: boolean; selfQueued?: boolean },
                         ...(!res.ok ? { isError: true } : {}),
                     };
                 },
