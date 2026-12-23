@@ -66,8 +66,8 @@ const FIND_MUTATING_FLAGS = new Set([
 ]);
 
 const GIT_GLOBAL_VALUE_FLAGS = new Set([
-  "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix",
-  "--config-env", "--exec-path", "--list-cmds",
+  "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix",
+  "--list-cmds",
 ]);
 
 const GIT_GLOBAL_INFO_FLAGS = new Set([
@@ -319,25 +319,282 @@ function isReadOnlyFind(args: readonly string[]): boolean {
   return !args.some((arg) => FIND_MUTATING_FLAGS.has(arg));
 }
 
-function isReadOnlySed(args: readonly string[]): boolean {
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
-    if (arg === "--") break;
-    if (arg === "-e" || arg === "--expression" || arg === "-f" || arg === "--file") {
+const SED_NO_ARG_COMMANDS = new Set(["p", "P", "d", "D", "n", "N", "h", "H", "g", "G", "x", "=", "z", "F"]);
+const SED_SAFE_S_FLAGS = /^[0-9gpiImM \t]$/;
+
+function scanSedDelimited(script: string, start: number, delim: string, isRegex: boolean): number {
+  let i = start;
+  let inBracket = false;
+  let bracketStart = -1;
+  while (i < script.length) {
+    const ch = script[i]!;
+    if (ch === "\\" && i + 1 < script.length) {
+      i += 2;
+      continue;
+    }
+    if (isRegex) {
+      if (inBracket) {
+        if (
+          ch === "[" &&
+          i + 1 < script.length &&
+          (script[i + 1] === ":" || script[i + 1] === "." || script[i + 1] === "=")
+        ) {
+          const closeIdx = script.indexOf(`${script[i + 1]!}]`, i + 2);
+          if (closeIdx === -1) return -1;
+          i = closeIdx + 2;
+          continue;
+        }
+        if (ch === "]" && i > bracketStart) inBracket = false;
+        i++;
+        continue;
+      }
+      if (ch === "[") {
+        inBracket = true;
+        bracketStart = i + 1;
+        if (bracketStart < script.length && script[bracketStart] === "^") bracketStart++;
+        i++;
+        continue;
+      }
+    }
+    if (ch === delim) return i + 1;
+    if (ch === "\n") return -1;
+    i++;
+  }
+  return -1;
+}
+
+function isSafeSedScript(script: string): boolean {
+  let i = 0;
+  const len = script.length;
+
+  const skipSpaces = (): void => {
+    while (i < len && (script[i] === " " || script[i] === "\t")) i++;
+  };
+
+  const scanAddress = (): boolean => {
+    skipSpaces();
+    if (i >= len) return false;
+    const ch = script[i]!;
+    if (ch === "$") {
+      i++;
+      return true;
+    }
+    if (ch >= "0" && ch <= "9") {
+      while (i < len && script[i]! >= "0" && script[i]! <= "9") i++;
+      if (i < len && script[i] === "~") {
+        i++;
+        while (i < len && script[i]! >= "0" && script[i]! <= "9") i++;
+      }
+      return true;
+    }
+    if (ch === "/" || (ch === "\\" && i + 1 < len)) {
+      const delim = ch === "/" ? "/" : script[i + 1]!;
+      if (delim === "\n") return false;
+      const next = scanSedDelimited(script, ch === "/" ? i + 1 : i + 2, delim, true);
+      if (next === -1) return false;
+      i = next;
+      while (i < len && (script[i] === "I" || script[i] === "M")) i++;
+      return true;
+    }
+    return false;
+  };
+
+  while (i < len) {
+    skipSpaces();
+    if (i >= len) break;
+
+    const ch = script[i]!;
+    if (ch === ";" || ch === "\n" || ch === "\r" || ch === "{" || ch === "}") {
       i++;
       continue;
     }
-    if (arg.startsWith("-e") || arg.startsWith("-f") || arg.startsWith("--expression=") || arg.startsWith("--file=")) {
+    if (ch === "#") {
+      while (i < len && script[i] !== "\n") i++;
       continue;
     }
-    if (arg === "-i" || arg === "--in-place" || arg.startsWith("--in-place=")) {
+
+    if (scanAddress()) {
+      skipSpaces();
+      if (i < len && script[i] === ",") {
+        i++;
+        skipSpaces();
+        if (i < len && (script[i] === "+" || script[i] === "~")) {
+          i++;
+          if (i >= len || script[i]! < "0" || script[i]! > "9") return false;
+          while (i < len && script[i]! >= "0" && script[i]! <= "9") i++;
+        } else if (!scanAddress()) {
+          return false;
+        }
+      }
+      skipSpaces();
+      while (i < len && script[i] === "!") {
+        i++;
+        skipSpaces();
+      }
+    } else if (ch === "/" || ch === "\\") {
       return false;
     }
-    if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 1) {
-      if (/^-[^=]*i/.test(arg)) return false;
+
+    if (i >= len) break;
+    const cmd = script[i]!;
+    if (cmd === "{" || cmd === "}" || cmd === ";" || cmd === "\n" || cmd === "\r") {
+      i++;
+      continue;
     }
+    if (cmd === "#") {
+      while (i < len && script[i] !== "\n") i++;
+      continue;
+    }
+
+    if (cmd === "e" || cmd === "w" || cmd === "W") return false;
+
+    if (cmd === "s") {
+      i++;
+      if (i >= len) return false;
+      const delim = script[i]!;
+      if (delim === "\n" || delim === "\\") return false;
+      const afterPat = scanSedDelimited(script, i + 1, delim, true);
+      if (afterPat === -1) return false;
+      const afterRep = scanSedDelimited(script, afterPat, delim, false);
+      if (afterRep === -1) return false;
+      i = afterRep;
+      while (i < len) {
+        const fc = script[i]!;
+        if (fc === ";" || fc === "\n" || fc === "\r" || fc === "}") break;
+        if (!SED_SAFE_S_FLAGS.test(fc)) return false;
+        i++;
+      }
+      continue;
+    }
+
+    if (cmd === "y") {
+      i++;
+      if (i >= len) return false;
+      const delim = script[i]!;
+      if (delim === "\n" || delim === "\\") return false;
+      const afterSrc = scanSedDelimited(script, i + 1, delim, false);
+      if (afterSrc === -1) return false;
+      const afterDst = scanSedDelimited(script, afterSrc, delim, false);
+      if (afterDst === -1) return false;
+      i = afterDst;
+      continue;
+    }
+
+    if (SED_NO_ARG_COMMANDS.has(cmd)) {
+      i++;
+      continue;
+    }
+
+    if (cmd === "q" || cmd === "Q" || cmd === "l") {
+      i++;
+      skipSpaces();
+      while (i < len && script[i]! >= "0" && script[i]! <= "9") i++;
+      continue;
+    }
+
+    if (cmd === ":" || cmd === "b" || cmd === "t" || cmd === "T" || cmd === "v") {
+      i++;
+      while (i < len && script[i] !== ";" && script[i] !== "\n" && script[i] !== "\r" && script[i] !== "}") i++;
+      continue;
+    }
+
+    if (cmd === "r" || cmd === "R") {
+      i++;
+      while (i < len && script[i] !== "\n") i++;
+      continue;
+    }
+
+    if (cmd === "a" || cmd === "i" || cmd === "c") {
+      i++;
+      while (i < len) {
+        if (script[i] === "\\" && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (script[i] === "\n") {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+
+    // Fail closed on unverified sed commands
+    return false;
   }
+
   return true;
+}
+
+function isReadOnlySed(args: readonly string[]): boolean {
+  const scripts: string[] = [];
+  let firstPositional: string | undefined;
+  let endOfOpts = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (endOfOpts) {
+      if (firstPositional === undefined) firstPositional = arg;
+      continue;
+    }
+    if (arg === "--") {
+      endOfOpts = true;
+      continue;
+    }
+    if (
+      arg === "-i" || arg === "--in-place" || arg.startsWith("--in-place=") ||
+      arg === "-f" || arg === "--file" || arg.startsWith("--file=")
+    ) {
+      return false;
+    }
+    if (arg === "-e" || arg === "--expression") {
+      if (i + 1 >= args.length) return false;
+      scripts.push(args[++i]!);
+      continue;
+    }
+    if (arg.startsWith("--expression=")) {
+      scripts.push(arg.slice("--expression=".length));
+      continue;
+    }
+    if (arg === "--line-length") {
+      if (i + 1 >= args.length) return false;
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--")) {
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      for (let j = 1; j < arg.length; j++) {
+        const ch = arg[j]!;
+        if (ch === "i" || ch === "f") return false;
+        if (ch === "e") {
+          if (j + 1 < arg.length) {
+            scripts.push(arg.slice(j + 1));
+          } else {
+            if (i + 1 >= args.length) return false;
+            scripts.push(args[++i]!);
+          }
+          break;
+        }
+        if (ch === "l") {
+          if (j + 1 === arg.length) {
+            if (i + 1 >= args.length) return false;
+            i++;
+          }
+          break;
+        }
+      }
+      continue;
+    }
+    if (firstPositional === undefined) firstPositional = arg;
+  }
+
+  if (scripts.length === 0 && firstPositional !== undefined) {
+    scripts.push(firstPositional);
+  }
+  return scripts.every(isSafeSedScript);
 }
 
 function isReadOnlyGitBranch(args: readonly string[]): boolean {
@@ -493,13 +750,10 @@ function isReadOnlyGit(args: readonly string[]): boolean {
     if (
       GIT_GLOBAL_BOOL_FLAGS.has(flag) ||
       flag.startsWith("-C") ||
-      flag.startsWith("-c") ||
       flag.startsWith("--git-dir=") ||
       flag.startsWith("--work-tree=") ||
       flag.startsWith("--namespace=") ||
       flag.startsWith("--super-prefix=") ||
-      flag.startsWith("--config-env=") ||
-      flag.startsWith("--exec-path=") ||
       flag.startsWith("--list-cmds=") ||
       flag.startsWith("--attr-source=")
     ) {
@@ -512,6 +766,20 @@ function isReadOnlyGit(args: readonly string[]): boolean {
   const sub = args[i]!;
   const subArgs = args.slice(i + 1);
 
+  for (const arg of subArgs) {
+    if (arg === "--") break;
+    if (
+      arg === "--output" || arg.startsWith("--output=") ||
+      arg === "--ext-diff" ||
+      arg === "--textconv" ||
+      arg === "--open-files-in-pager" || arg.startsWith("--open-files-in-pager=") ||
+      (sub === "grep" && (arg === "-O" || (arg.startsWith("-") && !arg.startsWith("--") && /^-[a-zA-Z]*O/.test(arg)))) ||
+      (sub === "help" && (arg === "-w" || arg === "--web" || (arg.startsWith("-") && !arg.startsWith("--") && /^-[a-zA-Z]*w/.test(arg))))
+    ) {
+      return false;
+    }
+  }
+
   if (sub === "symbolic-ref") return isReadOnlyGitSymbolicRef(subArgs);
   if (GIT_READ_ONLY_SUBCOMMANDS.has(sub)) return true;
   if (sub === "branch") return isReadOnlyGitBranch(subArgs);
@@ -521,14 +789,24 @@ function isReadOnlyGit(args: readonly string[]): boolean {
   return false;
 }
 
+function hasGhWebFlag(args: readonly string[]): boolean {
+  for (const arg of args) {
+    if (arg === "--") break;
+    if (arg === "-w" || arg === "--web") return true;
+    if (arg.startsWith("-") && !arg.startsWith("--") && /^-[a-zA-Z]*w/.test(arg)) return true;
+  }
+  return false;
+}
+
 function isReadOnlyGh(args: readonly string[]): boolean {
   if (args.length === 0) return false;
   const sub = args[0]!;
-  if (sub === "status" || sub === "search") return true;
+  if (sub === "status" || sub === "search") return !hasGhWebFlag(args.slice(1));
 
   const allowedSecond = GH_READ_ONLY_PAIRS[sub];
   if (allowedSecond) {
-    return args.length >= 2 && allowedSecond.has(args[1]!);
+    if (args.length < 2 || !allowedSecond.has(args[1]!)) return false;
+    return !hasGhWebFlag(args.slice(2));
   }
 
   if (sub === "api") {
@@ -565,14 +843,104 @@ function isReadOnlyGh(args: readonly string[]): boolean {
   return false;
 }
 
+function isReadOnlyBuiltinCommand(cmd: string, args: readonly string[]): boolean {
+  if (cmd === "rg") {
+    for (const arg of args) {
+      if (arg === "--") break;
+      if (
+        arg === "--pre" || arg.startsWith("--pre=") ||
+        arg === "--pre-glob" || arg.startsWith("--pre-glob=") ||
+        arg === "--generate" || arg.startsWith("--generate=")
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (cmd === "ag" || cmd === "ack") {
+    for (const arg of args) {
+      if (arg === "--") break;
+      if (arg === "--pager" || arg.startsWith("--pager=")) return false;
+    }
+    return true;
+  }
+  if (cmd === "less" || cmd === "more") {
+    for (const arg of args) {
+      if (arg === "--") break;
+      if (arg.startsWith("+")) return false;
+      if (
+        arg === "-o" || arg === "-O" || arg === "-k" ||
+        arg === "--log-file" || arg.startsWith("--log-file=") ||
+        arg === "--LOG-FILE" || arg.startsWith("--LOG-FILE=") ||
+        arg === "--lesskey-file" || arg.startsWith("--lesskey-file=")
+      ) {
+        return false;
+      }
+      if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 1 && /[oOk]/.test(arg.slice(1))) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return true;
+}
+
 function isReadOnlyExtraCommand(cmd: string, args: readonly string[]): boolean {
-  if (cmd === "sort") {
+  if (cmd === "tree") {
     for (const arg of args) {
       if (arg === "--") break;
       if (arg === "-o" || arg === "--output" || arg.startsWith("--output=")) return false;
       if (arg.startsWith("-") && !arg.startsWith("--") && /^-[a-zA-Z]*o/.test(arg)) return false;
     }
     return true;
+  }
+  if (cmd === "sort") {
+    for (const arg of args) {
+      if (arg === "--") break;
+      if (
+        arg === "-o" || arg === "--output" || arg.startsWith("--output=") ||
+        arg === "--compress-program" || arg.startsWith("--compress-program=")
+      ) {
+        return false;
+      }
+      if (arg.startsWith("-") && !arg.startsWith("--") && /^-[a-zA-Z]*o/.test(arg)) return false;
+    }
+    return true;
+  }
+  if (cmd === "uniq") {
+    let positional = 0;
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i]!;
+      if (arg === "--") {
+        positional += args.length - i - 1;
+        break;
+      }
+      if (arg === "-") {
+        positional++;
+        continue;
+      }
+      if (
+        arg === "-f" || arg === "--skip-fields" ||
+        arg === "-s" || arg === "--skip-chars" ||
+        arg === "-w" || arg === "--check-chars"
+      ) {
+        i++;
+        continue;
+      }
+      if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 2) {
+        for (let j = 1; j < arg.length; j++) {
+          const ch = arg[j]!;
+          if (ch === "f" || ch === "s" || ch === "w") {
+            if (j + 1 === arg.length) i++;
+            break;
+          }
+        }
+        continue;
+      }
+      if (arg.startsWith("-")) continue;
+      positional++;
+    }
+    return positional <= 1;
   }
   if (cmd === "yq") {
     for (const arg of args) {
@@ -772,7 +1140,7 @@ function isReadOnlyStatement(stmt: string): boolean {
     }
 
     const args = tokens.slice(idx + 1);
-    if (READ_ONLY_COMMANDS.has(cmd)) return true;
+    if (READ_ONLY_COMMANDS.has(cmd)) return isReadOnlyBuiltinCommand(cmd, args);
     if (EXTRA_READ_ONLY_COMMANDS.has(cmd)) return isReadOnlyExtraCommand(cmd, args);
     if (cmd === "find") return isReadOnlyFind(args);
     if (cmd === "sed") return isReadOnlySed(args);
