@@ -52,25 +52,29 @@ describe("prompts/afk.md (#1513)", () => {
 
     assert.match(body, /Do not call `ask_user`/);
     assert.match(body, /Do not ask me anything in your reply either/);
-    assert.match(body, /Keep going with what you were already doing/);
+    assert.match(body, /Keep going with your current work under your existing project rules and permissions/);
     assert.match(body, /list whatever you needed to ask me/);
   });
 
-  it("preserves approval gates for destructive or externally visible actions", () => {
+  it("defers steps requiring interactive user approval without bypassing them", () => {
     const raw = readFileSync(AFK_PROMPT_PATH, "utf8");
     const { body } = parseFrontmatter<{ description?: string }>(raw);
 
-    assert.match(body, /Never bypass approval gates/i);
-    assert.match(body, /destructive or externally visible actions/i);
-    assert.match(body, /Defer that gated step/i);
+    assert.match(body, /requires interactive user approval/i);
+    assert.match(body, /defer that step/i);
   });
 
-  it("forbids bare global AFK presence from authorizing unattended merges", () => {
+  it("stays presence-only with no workflow-specific or permission-change wording", () => {
     const raw = readFileSync(AFK_PROMPT_PATH, "utf8");
     const { body } = parseFrontmatter<{ description?: string }>(raw);
 
     assert.match(body, /Global away presence/i);
-    assert.match(body, /gh pr merge/i);
+    assert.doesNotMatch(body, /gh pr merge/i);
+    assert.doesNotMatch(body, /\breleases?\b/i);
+    assert.doesNotMatch(body, /\bpublishing\b/i);
+    assert.doesNotMatch(body, /protected branches/i);
+    assert.doesNotMatch(body, /filing issues/i);
+    assert.doesNotMatch(body, /elevated/i);
   });
 
   it("scopes extra AFK instructions strictly to the originating session", () => {
@@ -78,7 +82,7 @@ describe("prompts/afk.md (#1513)", () => {
     const { body } = parseFrontmatter<{ description?: string }>(raw);
 
     assert.match(body, /strictly to this session/i);
-    assert.match(body, /revoked immediately/i);
+    assert.match(body, /cleared immediately/i);
   });
 
   it("documents the --local session-scoped AFK flag", () => {

@@ -6,7 +6,7 @@
  *   so `scripts/pidash-api.ts` and `extensions/orchestrator/afk-state.ts` share one
  *   authoritative reader/writer.
  * - Strictly presence-only schema: NEVER persists, parses, or broadcasts extra `/afk`
- *   instructions or elevated permissions (such as auto-merge authority).
+ *   instructions.
  * - Atomic `0o600` temp+rename writes so concurrent sessions never observe partial JSON
  *   and inode changes are immediately visible to `statSync` freshness checks.
  */
@@ -43,7 +43,7 @@ export type AfkScope = "global" | "local";
 
 /**
  * Presence-only payload persisted in `~/.pi/afk.json`.
- * Never carries free-form `/afk` instructions or elevated permissions.
+ * Never carries free-form `/afk` instructions.
  */
 export interface GlobalAfkPresence {
   version: typeof GLOBAL_AFK_SCHEMA_VERSION;

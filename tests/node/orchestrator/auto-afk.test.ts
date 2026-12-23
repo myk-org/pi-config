@@ -9,6 +9,11 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import {
   AFK_SCOPED_EPISODE_REVOKED_ENTRY_TYPE,
   activateAfk,
+  buildAfkAskUserSkippedMessage,
+  buildAfkAskUserTimeoutMessage,
+  buildAfkBeforeAgentStartReminder,
+  buildAfkDeferredApprovalNote,
+  buildAfkReturnRevocationNotice,
   deactivateAfk,
   getAfkState,
   isAfkActive,
@@ -919,7 +924,10 @@ describe("global AFK presence and --local isolation (#1784)", () => {
     const reminderB = await b.fire("before_agent_start", { prompt: "Async job done" }, ctxB.ctx);
     assert.equal(reminderB?.message?.customType, "afk-active-reminder");
     assert.doesNotMatch(reminderB?.message?.content ?? "", /merge ready PRs/i);
-    assert.match(reminderB?.message?.content ?? "", /never grants elevated permissions/i);
+    assert.match(
+      reminderB?.message?.content ?? "",
+      /AFK only means the user is away and does not change your normal project rules or permissions/i,
+    );
   });
 
   it("transforms /afk --local <msg> to /afk <msg>", async () => {
@@ -1030,7 +1038,7 @@ describe("global AFK presence and --local isolation (#1784)", () => {
     const revocationA = await a.fire("before_agent_start", { prompt: "Async completion" }, ctxA.ctx);
     assert.equal(revocationA?.message?.customType, "afk-return-revocation");
     assert.equal(revocationA?.message?.display, false);
-    assert.match(revocationA?.message?.content ?? "", /immediately revoked/i);
+    assert.match(revocationA?.message?.content ?? "", /AFK-only instructions passed via `\/afk` are cleared/i);
     assert.equal(await a.fire("before_agent_start", { prompt: "Next turn" }, ctxA.ctx), undefined);
   });
 
@@ -1071,7 +1079,7 @@ describe("global AFK presence and --local isolation (#1784)", () => {
 
     const msgA = await a.fire("before_agent_start", { prompt: "Cron tick" }, ctxA.ctx);
     assert.ok(msgA?.message?.content);
-    assert.match(msgA.message.content, /immediately revoked/i);
+    assert.match(msgA.message.content, /AFK-only instructions passed via `\/afk` are cleared/i);
     assert.match(msgA.message.content, /AFK mode active/i);
   });
 
@@ -1086,7 +1094,7 @@ describe("global AFK presence and --local isolation (#1784)", () => {
 
     const rev = await a.fire("before_agent_start", { prompt: "I am back directly here" }, ctxA.ctx);
     assert.equal(rev?.message?.customType, "afk-return-revocation");
-    assert.match(rev?.message?.content ?? "", /immediately revoked/i);
+    assert.match(rev?.message?.content ?? "", /AFK-only instructions passed via `\/afk` are cleared/i);
   });
 
   it("steers a currently running turn immediately when another session clears global AFK", async () => {
@@ -1290,7 +1298,10 @@ describe("global AFK presence and --local isolation (#1784)", () => {
     const resB = await b.tools.get("ask_user").execute("c2", { question: "Merge?" }, undefined, undefined, ctxB.ctx);
     assert.equal(ctxB.wasCustomCalled(), false);
     assert.match(resB.content[0].text, /AFK mode is active/);
-    assert.match(resB.content[0].text, /never grants elevated permissions/i);
+    assert.match(
+      resB.content[0].text,
+      /AFK only means the user is away and does not change your normal project rules or permissions/i,
+    );
     timers.restore();
   });
 
@@ -1450,7 +1461,7 @@ describe("global AFK presence and --local isolation (#1784)", () => {
 
     const rev = await a2.fire("before_agent_start", { prompt: "Continue" }, ctxA2.ctx);
     assert.equal(rev?.message?.customType, "afk-return-revocation");
-    assert.match(rev?.message?.content ?? "", /immediately revoked/i);
+    assert.match(rev?.message?.content ?? "", /AFK-only instructions passed via `\/afk` are cleared/i);
   });
 
   it("steers global return revocation even after originating session switched to /afk --local", async () => {
@@ -1471,7 +1482,7 @@ describe("global AFK presence and --local isolation (#1784)", () => {
     assert.equal(a.sentMessages.length, 1);
     assert.equal(a.sentMessages[0].message.customType, "afk-return-revocation");
     assert.deepEqual(a.sentMessages[0].options, { deliverAs: "steer" });
-    assert.match(a.sentMessages[0].message.content, /earlier global `\/afk` instructions/i);
+    assert.match(a.sentMessages[0].message.content, /earlier global `\/afk` session instructions are cleared/i);
     assert.match(a.sentMessages[0].message.content, /\/afk --local` mode remains active/i);
     assert.equal(getAfkState(ctxA.ctx).afkScope, "local");
   });
@@ -1500,7 +1511,8 @@ describe("global AFK presence and --local isolation (#1784)", () => {
     // Stale tool_call proposed in that in-flight turn must be blocked
     const blocked = await a.fire("tool_call", { toolName: "bash", input: { command: "gh pr merge 1" } }, ctxA.ctx);
     assert.equal(blocked?.block, true);
-    assert.match(blocked?.reason ?? "", /immediately revoked/i);
+    assert.match(blocked?.reason ?? "", /AFK-only instructions passed via `\/afk` are cleared/i);
+    assert.doesNotMatch(blocked?.reason ?? "", /stale AFK authority|elevated permissions/i);
 
     // An unrelated earlier turn_start before revocation delivery must NOT lift the block
     await a.fire("turn_start", {}, ctxA.ctx);
@@ -1667,5 +1679,39 @@ describe("global AFK presence and --local isolation (#1784)", () => {
     );
     const allowed = await a.fire("tool_call", { toolName: "bash", input: { command: "git status" } }, ctxA.ctx);
     assert.equal(allowed, undefined);
+  });
+
+  it("omits workflow and elevated-permission wording from all AFK message builders (#2053)", () => {
+    const manualGlobal = { afkActive: true, afkReason: "manual" as const, afkScope: "global" as const };
+    const autoGlobal = {
+      afkActive: true,
+      afkReason: "auto" as const,
+      afkScope: "global" as const,
+      timeoutMinutes: 5,
+    };
+    const cases: Array<[string, string]> = [
+      ["buildAfkBeforeAgentStartReminder(manual)", buildAfkBeforeAgentStartReminder(manualGlobal)],
+      ["buildAfkBeforeAgentStartReminder(auto)", buildAfkBeforeAgentStartReminder(autoGlobal)],
+      ["buildAfkAskUserSkippedMessage(manual)", buildAfkAskUserSkippedMessage("Continue?", manualGlobal)],
+      ["buildAfkAskUserTimeoutMessage", buildAfkAskUserTimeoutMessage("Continue?", 5)],
+      ["buildAfkDeferredApprovalNote(manual)", buildAfkDeferredApprovalNote(manualGlobal)],
+      ["buildAfkDeferredApprovalNote(auto)", buildAfkDeferredApprovalNote(autoGlobal)],
+      ["buildAfkReturnRevocationNotice(global)", buildAfkReturnRevocationNotice()],
+      ["buildAfkReturnRevocationNotice(localStillActive)", buildAfkReturnRevocationNotice({ localStillActive: true })],
+    ];
+    const forbidden = [
+      /gh pr merge/i,
+      /unattended merges/i,
+      /elevated permissions/i,
+      /\bpublishing\b/i,
+      /protected branches/i,
+      /\breleases?\b/i,
+    ];
+
+    for (const [label, message] of cases) {
+      for (const pattern of forbidden) {
+        assert.doesNotMatch(message, pattern, `${label} must not match ${pattern}`);
+      }
+    }
   });
 });
