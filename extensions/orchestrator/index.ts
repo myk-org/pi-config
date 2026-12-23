@@ -72,7 +72,7 @@ import { registerOptimizeCommand, PROMOTIONS_CHANGED_EVENT } from "./optimize-co
 import {
   dismissAllOptimizations,
   listProposedOptimizations,
-  setPromotionStatus,
+  resolveProposedOptimizations,
   type PromotionCandidate,
 } from "./promotion-queue.js";
 import { registerSecretObfuscation } from "./secret-obfuscation.js";
@@ -288,10 +288,7 @@ export default function (pi: ExtensionAPI) {
       if (id.toLowerCase() === "all") {
         dismissed = dismissAllOptimizations(cwd);
       } else {
-        const match = listProposedOptimizations(cwd).find((c) => c.id === id);
-        if (match && setPromotionStatus(cwd, match.id, "rejected")) {
-          dismissed = 1;
-        }
+        dismissed = resolveProposedOptimizations(cwd, [{ id, status: "rejected" }]);
       }
       if (dismissed > 0) {
         pi.events.emit(PROMOTIONS_CHANGED_EVENT, { cwd });
@@ -322,6 +319,30 @@ export default function (pi: ExtensionAPI) {
         dismissed: 0,
         message: e?.message || "Failed to dismiss efficiency finding.",
       });
+    }
+  });
+
+  pi.events.on(PROMOTIONS_CHANGED_EVENT, (data: unknown) => {
+    const payload = (typeof data === "object" && data !== null ? data : {}) as { cwd?: unknown };
+    const cwd = typeof payload.cwd === "string" && payload.cwd ? payload.cwd : process.cwd();
+    try {
+      const pendingOptimizations = listProposedOptimizations(cwd).map((c) => ({
+        id: c.id,
+        text: c.text,
+        targetFile: c.targetFile ?? null,
+        measuredWaste: c.measuredWaste ?? null,
+        suggestion: c.suggestion ?? null,
+        evidenceCount: c.evidenceCount ?? null,
+        reason: c.reason,
+        created: c.createdAt,
+      }));
+      pi.events.emit("pidash:memory-optimizations-changed", {
+        cwd,
+        pendingOptimizations,
+        pendingOptimizationCount: pendingOptimizations.length,
+      });
+    } catch (e: any) {
+      log.warn("pidash_memory_optimizations_changed_failed", { error: e?.message });
     }
   });
 

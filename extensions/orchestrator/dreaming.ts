@@ -685,12 +685,13 @@ export function buildDreamPrompt(
     `   skill-maintenance: auto\n` +
     `   ---\n` +
     `   Pi only loads name+description at startup (body stays hidden until matched), so keep description\n` +
-    `   concise (≤200 chars) packed with concrete trigger keywords/phrases users actually type (lead with\n` +
-    `   MANDATORY if always-apply). Never put double quotes inside the double-quoted YAML description —\n` +
-    `   use single quotes or drop quotes. Keep SKILL.md bodies token-efficient (target ≤80 lines; offload\n` +
-    `   heavy reference tables/examples to companion files in the same skill dir). Helper scripts and\n` +
-    `   commands in skills must stay quiet/summary-only: log verbose output to a temp file, print a short\n` +
-    `   summary on success and the full log only on failure, and TTY-gate progress tickers with [[ -t 2 ]].\n` +
+    `   at most 200 characters (hard cap — shorten before writing) packed with concrete trigger\n` +
+    `   keywords/phrases users actually type (lead with MANDATORY if always-apply). Never put double quotes\n` +
+    `   inside the double-quoted YAML description — use single quotes or drop quotes. Keep SKILL.md bodies\n` +
+    `   at most 80 lines (hard cap — move overflow reference tables/examples into companion files in the\n` +
+    `   same skill dir before saving). Helper scripts and commands in skills must stay quiet/summary-only:\n` +
+    `   log verbose output to a temp file, print a short summary on success and the full log only on failure,\n` +
+    `   and TTY-gate progress tickers with [[ -t 2 ]].\n` +
     `8. Write current ISO timestamp to ${topicsDir}/../.dream-watermark.\n` +
     `9. Promotions: append candidates to ${topicsDir}/../promotions.md:\n` +
     `   ### <12-char-id>\n` +
@@ -978,6 +979,10 @@ export function registerDreaming(
         : undefined;
     const sessionFile = lastSessionFile || ctxSessionFile || undefined;
 
+    // Best-effort non-blocking $0 rtk telemetry snapshot (never stalls Dream startup, and
+    // refreshes efficiency-candidates.jsonl in the background even for idle projects).
+    void collectRtkTelemetrySnapshot(cwd).catch(() => {});
+
     // Cheap $0 idle skip before calling decision model or spawning dream worker (#1899).
     // Applies to both decision_model_enabled: true and decision_model_enabled: false.
     if (!runOpts?.force && !hasDreamActivitySinceWatermark(cwd, sessionFile)) {
@@ -1036,7 +1041,6 @@ export function registerDreaming(
               : `Skipped background memory consolidation (trivial session delta — watermark advanced). ${preGate.attribution ?? ""}`.trim(),
           };
         }
-        await collectRtkTelemetrySnapshot(cwd);
         return spawnDreamWorkerSync(cwd, sessionFile, preGate.attribution);
       } catch (err) {
         log.warn("dream_pre_gate_unexpected_error", {
@@ -1064,21 +1068,6 @@ export function registerDreaming(
     lastSessionFile?: string,
     runOpts?: { force?: boolean },
   ): Promise<DreamRunOutcome> {
-    if (!dreamInFlight) {
-      const dmConfig = resolveDecisionModelConfig(cwd, opts?.decisionOpts?.config, opts?.decisionOpts?.env);
-      const willSkipPreGate = Boolean(runOpts?.force) || !dmConfig.enabled;
-      if (willSkipPreGate) {
-        const ctxSessionFile =
-          !lastCtx?.cwd || path.resolve(lastCtx.cwd) === path.resolve(cwd)
-            ? lastCtx?.sessionManager?.getSessionFile?.()
-            : undefined;
-        const sessionFile = lastSessionFile || ctxSessionFile || undefined;
-        if (runOpts?.force || hasDreamActivitySinceWatermark(cwd, sessionFile)) {
-          // Best-effort $0 rtk telemetry snapshot before building Dream prompt.
-          await collectRtkTelemetrySnapshot(cwd);
-        }
-      }
-    }
     return await runDreamSyncOrAsync(cwd, lastSessionFile, runOpts);
   }
 

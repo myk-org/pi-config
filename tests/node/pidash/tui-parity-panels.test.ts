@@ -889,6 +889,37 @@ describe("MemoryPanel (#1481)", () => {
 
     assert.match(view.container.textContent ?? "", /No pending efficiency findings\./);
   });
+
+  it("updates Efficiency Findings live when memory-optimizations-changed arrives (#2066)", async () => {
+    const view = await mountPanel(MemoryPanel);
+    await view.emit({
+      type: "memory-status",
+      usagePct: 10,
+      topics: [],
+      report: "",
+      pendingOptimizationCount: 1,
+      pendingOptimizations: [
+        {
+          id: "opt111111111",
+          text: "Quiet noisy script",
+          reason: "Large output",
+          created: "2026-11-28T05:00:00.000Z",
+        },
+      ],
+    });
+
+    const toggle = elements(view.container, "button").find((b) => b.textContent.includes("Efficiency Findings"));
+    await clickEl(toggle);
+    assert.match(view.container.textContent ?? "", /Quiet noisy script/);
+
+    await view.emit({
+      type: "memory-optimizations-changed",
+      pendingOptimizations: [],
+      pendingOptimizationCount: 0,
+    });
+
+    assert.match(view.container.textContent ?? "", /No pending efficiency findings\./);
+  });
 });
 
 describe("ComsPanel (#1481)", () => {

@@ -42,6 +42,7 @@ export const LARGE_OUTPUT_THRESHOLD_BYTES = 4096;
 export const TRIVIAL_MAX_CHANGED_LINES = 20;
 export const MAX_SESSION_BYTES = 16 * 1024 * 1024;
 const SESSION_HEADER_PEEK_BYTES = 4096;
+const SESSION_SCAN_CHUNK_BYTES = 64 * 1024;
 const MAX_MATCHED_SESSIONS = 20;
 const MAX_INSPECTED_SESSIONS = 200;
 const SESSION_WINDOW_PAD_MS = 60 * 60 * 1000;
@@ -393,6 +394,31 @@ function readExactChunk(fd, length, position) {
   return buf.subarray(0, offset).toString("utf-8");
 }
 
+function fileContainsAnyToken(filePath, tokens) {
+  if (!tokens.length) return true;
+  const maxTokenLen = tokens.reduce((m, t) => Math.max(m, t.length), 0);
+  const overlapLen = Math.max(0, maxTokenLen - 1);
+  const buf = Buffer.allocUnsafe(SESSION_SCAN_CHUNK_BYTES);
+  const fd = openSync(filePath, "r");
+  try {
+    let carry = "";
+    let position = 0;
+    while (true) {
+      const n = readSync(fd, buf, 0, SESSION_SCAN_CHUNK_BYTES, position);
+      if (n <= 0) break;
+      position += n;
+      const windowStr = carry + buf.subarray(0, n).toString("utf-8");
+      if (tokens.some((tok) => windowStr.includes(tok))) {
+        return true;
+      }
+      carry = overlapLen > 0 ? windowStr.slice(-overlapLen) : "";
+    }
+    return false;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function readSessionBounded(filePath, size, maxBytes) {
   if (size <= maxBytes) {
     const raw = readFileSync(filePath, "utf-8");
@@ -517,8 +543,9 @@ export function scanSessionLogs({
 
     let headerText;
     let raw;
+    let tailed;
     try {
-      ({ headerText, raw } = readSessionBounded(filePath, size, maxSessionBytes));
+      ({ headerText, raw, tailed } = readSessionBounded(filePath, size, maxSessionBytes));
     } catch {
       continue;
     }
@@ -543,7 +570,9 @@ export function scanSessionLogs({
 
     sessionsScanned += 1;
     const mentionsPr =
-      matchTokens.length === 0 || matchTokens.some((tok) => raw.includes(tok));
+      matchTokens.length === 0 ||
+      matchTokens.some((tok) => raw.includes(tok)) ||
+      (tailed && fileContainsAnyToken(filePath, matchTokens));
     if (!mentionsPr) continue;
 
     sessionFilesMatched += 1;

@@ -124,4 +124,52 @@ describe("pr-retro-collect oversized session tailing", () => {
     assert.equal(stats.sessionsScanned, 0);
     assert.equal(stats.sessionFilesMatched, 0);
   });
+
+  it("attributes oversized sessions when PR mention appears only before the tail window", () => {
+    const repoRoot = makeTempDir("pi-retro-repo-");
+    const sessionsDir = makeTempDir("pi-retro-sessions-");
+    const projectSessionDir = path.join(sessionsDir, `${encodeSessionDirPrefix(repoRoot)}--`);
+    fs.mkdirSync(projectSessionDir, { recursive: true });
+
+    const header = JSON.stringify({ type: "session", cwd: repoRoot });
+    const earlyPrMention = JSON.stringify({
+      type: "message",
+      message: {
+        role: "user",
+        content: [{ type: "text", text: "Please review PR #4242 before wrapping up" }],
+      },
+    });
+    const fillerLine = JSON.stringify({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "z".repeat(400) }],
+      },
+    });
+    const tailToolCall = JSON.stringify({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", name: "bash", arguments: { command: "npm test" } }],
+      },
+    });
+
+    const sessionFile = path.join(projectSessionDir, "early-mention.jsonl");
+    fs.writeFileSync(
+      sessionFile,
+      [header, earlyPrMention, ...Array.from({ length: 40 }, () => fillerLine), tailToolCall].join("\n") + "\n",
+      "utf-8",
+    );
+
+    const stats = scanSessionLogs({
+      sessionsDir,
+      repoRoot,
+      prNumber: 4242,
+      maxSessionBytes: 4 * 1024,
+    });
+
+    assert.equal(stats.sessionsScanned, 1);
+    assert.equal(stats.sessionFilesMatched, 1);
+    assert.equal(stats.toolCounts.bash, 1);
+  });
 });

@@ -78,6 +78,20 @@ export function MemoryPanel({ sendCmd, onMessage, notify }: Props) {
           notify?.(ev.message || "Failed to dismiss efficiency finding", "error");
         }
       }
+      if (ev.type === "memory-optimizations-changed" && Array.isArray(ev.pendingOptimizations)) {
+        setStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                pendingOptimizations: ev.pendingOptimizations as PendingOptimizationItem[],
+                pendingOptimizationCount:
+                  typeof ev.pendingOptimizationCount === "number"
+                    ? ev.pendingOptimizationCount
+                    : ev.pendingOptimizations.length,
+              }
+            : prev,
+        );
+      }
     });
     return () => {
       clearDreamTimer();

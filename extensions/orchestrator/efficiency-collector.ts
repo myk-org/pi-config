@@ -27,7 +27,6 @@ export const EFFICIENCY_CANDIDATES_FILE = "efficiency-candidates.jsonl";
 export const EFFICIENCY_CANDIDATES_MAX_ENTRIES = 200;
 export const LARGE_OUTPUT_THRESHOLD_BYTES = 15_000;
 export const SLOW_TOOL_THRESHOLD_MS = 120_000;
-export const REPEATED_COMMAND_FAIL_MIN = 2;
 export const REPEATED_COMMAND_RUN_MIN = 3;
 
 const COMMAND_HEAD_MAX_CHARS = 120;
@@ -430,13 +429,16 @@ function parseRtkGainJson(raw: string): Array<{ commandHead: string; summary: st
 }
 
 function parseRtkFailuresText(raw: string): Array<{ commandHead: string; summary: string; failures?: number }> {
+  if (/\bno\s+(?:parse\s+)?failures\b/i.test(raw)) return [];
   const items: Array<{ commandHead: string; summary: string; failures?: number }> = [];
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    // Skip table headers/dividers/empty status lines
-    if (/^(?:[-=─│┌┐└┘├┤┬┴┼]+|command\b|no\s+failures|total\b|rtk\b)/i.test(trimmed)) continue;
+    // Skip table headers/dividers/empty status lines and English prose hints
+    if (/^(?:[-=─│┌┐└┘├┤┬┴┼]+|command\b|no\s+(?:parse\s+)?failures|this\s+means\b|total\b|rtk\b)/i.test(trimmed)) continue;
     const countMatch = trimmed.match(/(\d+)\s*(?:x|failures?|failed|errors?)/i);
+    const hasColumns = /\s{2,}|\t|\|/.test(trimmed);
+    if (!countMatch && !hasColumns) continue;
     const failures = countMatch ? Number(countMatch[1]) : undefined;
     const cmdPart = trimmed.split(/\s{2,}|\t|\|/)[0]?.trim() || trimmed.slice(0, 60);
     if (!cmdPart) continue;
@@ -523,8 +525,7 @@ interface InflightToolCall {
 interface SessionCommandStats {
   count: number;
   failures: number;
-  emittedRun: boolean;
-  emittedFail: boolean;
+  emitted: boolean;
 }
 
 /**
@@ -564,7 +565,7 @@ export function registerEfficiencyCollector(
       const commandHead = extractCommandHead(tool, event?.input, ctx?.cwd);
       inflight.set(callId, { tool, commandHead, startedAtMs: nowMs() });
     } catch (err) {
-      log.debug("efficiency_tool_call_hook_error", { reason: errMsg(err) });
+      log.warn("efficiency_tool_call_hook_error", { reason: errMsg(err) });
     }
   });
 
@@ -616,37 +617,39 @@ export function registerEfficiencyCollector(
         }
       }
 
-      // 3. Repeated or repeatedly failing command in one session (deduped per session)
-      if (sessionStats.size >= MAX_SESSION_COMMAND_TRACK && !sessionStats.has(commandHead)) {
-        const oldestKey = sessionStats.keys().next().value;
-        if (oldestKey !== undefined) sessionStats.delete(oldestKey);
-      }
-      const stat = sessionStats.get(commandHead) ?? {
-        count: 0,
-        failures: 0,
-        emittedRun: false,
-        emittedFail: false,
-      };
-      stat.count += 1;
-      if (event?.isError === true) stat.failures += 1;
-      sessionStats.set(commandHead, stat);
+      // 3. Repeated/flapping bash command in one session (>=3x, deduped once per command per session).
+      // Restrict to concrete bash command heads so ordinary tool use (TaskUpdate, grep, read, etc.)
+      // never spams efficiency-candidates.jsonl or wakes paid Dream runs.
+      const isTrackableBashCommand =
+        tool === "bash" && commandHead.startsWith("bash: ") && commandHead !== "bash: <redacted>";
+      if (isTrackableBashCommand) {
+        if (sessionStats.size >= MAX_SESSION_COMMAND_TRACK && !sessionStats.has(commandHead)) {
+          const oldestKey = sessionStats.keys().next().value;
+          if (oldestKey !== undefined) sessionStats.delete(oldestKey);
+        }
+        const stat = sessionStats.get(commandHead) ?? {
+          count: 0,
+          failures: 0,
+          emitted: false,
+        };
+        stat.count += 1;
+        if (event?.isError === true) stat.failures += 1;
+        sessionStats.set(commandHead, stat);
 
-      const shouldEmitFail = stat.failures >= REPEATED_COMMAND_FAIL_MIN && !stat.emittedFail;
-      const shouldEmitRun = stat.count >= REPEATED_COMMAND_RUN_MIN && !stat.emittedRun;
-      if (shouldEmitFail || shouldEmitRun) {
-        if (shouldEmitFail) stat.emittedFail = true;
-        if (shouldEmitRun) stat.emittedRun = true;
-        appendEfficiencyCandidate(cwd, {
-          kind: "repeated_command",
-          tool,
-          commandHead,
-          count: stat.count,
-          failures: stat.failures,
-          ts,
-        });
+        if (stat.count >= REPEATED_COMMAND_RUN_MIN && !stat.emitted) {
+          stat.emitted = true;
+          appendEfficiencyCandidate(cwd, {
+            kind: "repeated_command",
+            tool,
+            commandHead,
+            count: stat.count,
+            failures: stat.failures,
+            ts,
+          });
+        }
       }
     } catch (err) {
-      log.debug("efficiency_tool_result_hook_error", { reason: errMsg(err) });
+      log.warn("efficiency_tool_result_hook_error", { reason: errMsg(err) });
     }
   });
 }

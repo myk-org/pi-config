@@ -1084,6 +1084,24 @@ export function classifyMcpReconnectNotification(
  * Forward a live-session MCP reconnect to the running Pi session's built-in `/mcp` command.
  * Supports reconnecting a single named server or `"all"` (every enabled server from `mcpList`).
  */
+export function dispatchOptimizeCommand(
+  pi: Pick<ExtensionAPI, "sendUserMessage">,
+): boolean {
+  if (typeof pi?.sendUserMessage !== "function") return false;
+  try {
+    pi.sendUserMessage("/optimize", {
+      expandPromptTemplates: true,
+      deliverAs: "followUp",
+    });
+    return true;
+  } catch (err: any) {
+    log.warn("pidash_memory_optimize_run_failed", {
+      error: err?.message ?? String(err),
+    });
+    return false;
+  }
+}
+
 export async function runLiveMcpReconnect(opts: {
   server?: string;
   cwd: string;
@@ -2220,9 +2238,7 @@ export function registerPidash(
         }
         if (parsed.command === "memory-optimize-run") {
           log.info("pidash_memory_optimize_run");
-          if (typeof pi.sendUserMessage === "function") {
-            pi.sendUserMessage("/optimize", { deliverAs: "followUp" });
-          }
+          dispatchOptimizeCommand(pi);
         }
 
         // ── #1597: Human Q&A reader parity (qa-list / qa-jump) ──────
@@ -3589,6 +3605,9 @@ export function registerPidash(
     });
     pi.events.on("pidash:memory-optimize-dismiss-result", (data: unknown) => {
       client.send({ type: "memory-optimize-dismiss-result", ...(data as any) });
+    });
+    pi.events.on("pidash:memory-optimizations-changed", (data: unknown) => {
+      client.send({ type: "memory-optimizations-changed", ...(data as any) });
     });
 
     // Forward per-turn snapshot undo/redo results to browser & Discord (#1845)

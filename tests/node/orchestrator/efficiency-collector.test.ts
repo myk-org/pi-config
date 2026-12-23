@@ -167,14 +167,33 @@ describe("efficiency-collector", () => {
     }
   });
 
-  it("records a repeated_command candidate once when a command fails twice in one session", () => {
+  it("does not emit repeated_command after only two failed runs", () => {
     const cwd = makeTempRepo();
     const { pi, emit } = createMockPi();
     withSubagentChildEnv(undefined, () => {
       registerEfficiencyCollector(pi);
     });
 
-    for (let i = 1; i <= 3; i++) {
+    for (let i = 1; i <= 2; i++) {
+      emit("tool_call", { toolCallId: `f${i}`, toolName: "bash", input: { command: "pytest tests/unit" } }, { cwd });
+      emit(
+        "tool_result",
+        { toolCallId: `f${i}`, toolName: "bash", isError: true, content: [{ type: "text", text: "FAILED" }] },
+        { cwd },
+      );
+    }
+
+    assert.equal(readQueued(cwd).length, 0);
+  });
+
+  it("records a single repeated_command with failure count once a failing bash command reaches three runs", () => {
+    const cwd = makeTempRepo();
+    const { pi, emit } = createMockPi();
+    withSubagentChildEnv(undefined, () => {
+      registerEfficiencyCollector(pi);
+    });
+
+    for (let i = 1; i <= 4; i++) {
       emit("tool_call", { toolCallId: `f${i}`, toolName: "bash", input: { command: "pytest tests/unit" } }, { cwd });
       emit(
         "tool_result",
@@ -184,11 +203,26 @@ describe("efficiency-collector", () => {
     }
 
     const queued = readQueued(cwd).filter((c) => c.kind === "repeated_command");
-    assert.equal(queued.length, 2); // once on 2nd failure, once on 3rd run
+    assert.equal(queued.length, 1);
     if (queued[0]!.kind === "repeated_command") {
-      assert.equal(queued[0]!.failures, 2);
-      assert.equal(queued[0]!.count, 2);
+      assert.equal(queued[0]!.count, 3);
+      assert.equal(queued[0]!.failures, 3);
     }
+  });
+
+  it("does not emit repeated_command for ordinary non-bash tools", () => {
+    const cwd = makeTempRepo();
+    const { pi, emit } = createMockPi();
+    withSubagentChildEnv(undefined, () => {
+      registerEfficiencyCollector(pi);
+    });
+
+    for (let i = 1; i <= 5; i++) {
+      emit("tool_call", { toolCallId: `t${i}`, toolName: "TaskUpdate", input: { taskId: String(i) } }, { cwd });
+      emit("tool_result", { toolCallId: `t${i}`, toolName: "TaskUpdate", content: [{ type: "text", text: "ok" }] }, { cwd });
+    }
+
+    assert.equal(readQueued(cwd).length, 0);
   });
 
   it("records a slow_tool candidate when tool wall time exceeds 120 seconds", () => {
@@ -316,6 +350,20 @@ describe("efficiency-collector", () => {
     const queued = readQueued(cwd);
     assert.equal(queued.length, 1);
     assert.equal(queued[0]!.kind, "rtk_telemetry");
+  });
+
+  it("ignores rtk no-parse-failures banner without appending candidates", async () => {
+    const cwd = makeTempRepo();
+    const count = await collectRtkTelemetrySnapshot(cwd, {
+      execFn: async (_cmd, args) => {
+        if (args.includes("--failures")) {
+          return "No parse failures recorded.\nThis means all commands parsed successfully (or fallback hasn't triggered yet).\n";
+        }
+        return null;
+      },
+    });
+    assert.equal(count, 0);
+    assert.equal(hasPendingEfficiencyCandidates(cwd), false);
   });
 
   it("returns zero gracefully when rtk is unavailable", async () => {

@@ -413,14 +413,51 @@ export function setPromotionStatus(
   return updatePromotionStatus(cwd, id, status);
 }
 
-/** Mark all currently proposed `optimize` candidates as `rejected` in one locked write. */
+/**
+ * Atomically transition currently-`proposed` `optimize` candidates under lock.
+ * Ignores non-`optimize` items and entries already marked `applied` or `rejected`
+ * so stale callers can never overwrite an intervening decision.
+ * Returns how many items were actually modified.
+ */
+export function resolveProposedOptimizations(
+  cwd: string,
+  updates: ReadonlyArray<{ id: string; status: "applied" | "rejected" }>,
+): number {
+  if (updates.length === 0) return 0;
+  return withPromotionsLock(cwd, () => {
+    promotionsCache.delete(getPromotionsPath(cwd));
+    const existing = loadPromotions(cwd);
+    const byId = new Map(existing.map((c) => [c.id, c]));
+    let modified = 0;
+    for (const u of updates) {
+      if (u.status !== "applied" && u.status !== "rejected") continue;
+      const entry = byId.get(u.id);
+      if (!entry || entry.destination !== "optimize" || entry.status !== "proposed") {
+        continue;
+      }
+      entry.status = u.status;
+      modified += 1;
+    }
+    if (modified > 0) writePromotions(cwd, [...byId.values()]);
+    return modified;
+  });
+}
+
+/** Mark all currently proposed `optimize` candidates as `rejected` in one atomic locked pass. */
 export function dismissAllOptimizations(cwd: string): number {
-  const pending = listProposedOptimizations(cwd);
-  if (pending.length === 0) return 0;
-  return updatePromotionStatuses(
-    cwd,
-    pending.map((c) => ({ id: c.id, status: "rejected" as const })),
-  );
+  return withPromotionsLock(cwd, () => {
+    promotionsCache.delete(getPromotionsPath(cwd));
+    const existing = loadPromotions(cwd);
+    let modified = 0;
+    for (const entry of existing) {
+      if (entry.destination === "optimize" && entry.status === "proposed") {
+        entry.status = "rejected";
+        modified += 1;
+      }
+    }
+    if (modified > 0) writePromotions(cwd, existing);
+    return modified;
+  });
 }
 
 /** Compact section for situation-report injection (~150 tokens). Excludes `optimize` (zero normal-turn bloat). */
