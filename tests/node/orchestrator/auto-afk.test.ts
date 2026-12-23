@@ -1681,7 +1681,7 @@ describe("global AFK presence and --local isolation (#1784)", () => {
     assert.equal(allowed, undefined);
   });
 
-  it("omits workflow and elevated-permission wording from all AFK message builders (#2053)", () => {
+  function collectAfkBuilderMessages(): Array<[string, string]> {
     const manualGlobal = { afkActive: true, afkReason: "manual" as const, afkScope: "global" as const };
     const autoGlobal = {
       afkActive: true,
@@ -1689,7 +1689,7 @@ describe("global AFK presence and --local isolation (#1784)", () => {
       afkScope: "global" as const,
       timeoutMinutes: 5,
     };
-    const cases: Array<[string, string]> = [
+    return [
       ["buildAfkBeforeAgentStartReminder(manual)", buildAfkBeforeAgentStartReminder(manualGlobal)],
       ["buildAfkBeforeAgentStartReminder(auto)", buildAfkBeforeAgentStartReminder(autoGlobal)],
       ["buildAfkAskUserSkippedMessage(manual)", buildAfkAskUserSkippedMessage("Continue?", manualGlobal)],
@@ -1699,19 +1699,31 @@ describe("global AFK presence and --local isolation (#1784)", () => {
       ["buildAfkReturnRevocationNotice(global)", buildAfkReturnRevocationNotice()],
       ["buildAfkReturnRevocationNotice(localStillActive)", buildAfkReturnRevocationNotice({ localStillActive: true })],
     ];
+  }
+
+  it("omits workflow wording from AFK message builders (#2053)", () => {
     const forbidden = [
       /gh pr merge/i,
       /unattended merges/i,
-      /elevated permissions/i,
       /\bpublishing\b/i,
       /protected branches/i,
       /\breleases?\b/i,
     ];
 
-    for (const [label, message] of cases) {
+    for (const [label, message] of collectAfkBuilderMessages()) {
       for (const pattern of forbidden) {
-        assert.doesNotMatch(message, pattern, `${label} must not match ${pattern}`);
+        assert.doesNotMatch(message, pattern, `${label} must not contain workflow wording (${pattern})`);
       }
+    }
+  });
+
+  it("omits elevated-permission wording from AFK message builders (#2053)", () => {
+    for (const [label, message] of collectAfkBuilderMessages()) {
+      assert.doesNotMatch(
+        message,
+        /elevated permissions/i,
+        `${label} must not contain elevated-permission wording`,
+      );
     }
   });
 });
