@@ -26,7 +26,7 @@
  *
  * Safety invariant: Auto-AFK ALWAYS discards/denies timed-out prompts and fails closed on
  * subsequent approval prompts while AFK — never auto-approving gated or destructive actions.
- * Global away presence NEVER authorizes merges, releases, or other elevated actions.
+ * Global away presence is presence-only: it keeps work moving without bothering the user and does not change normal project rules or permissions.
  */
 
 import * as crypto from "node:crypto";
@@ -1313,12 +1313,8 @@ export function startAutoAfkTimer(
 const AFK_POLICY_LINES =
   "- Do not call `ask_user` while AFK.\n" +
   "- Do not ask the user anything in your reply either, and do not stop or wait on routine work.\n" +
-  "- Global AFK presence only means the user is away — it never grants elevated permissions " +
-  "(such as `gh pr merge`, releases, publishing, or destructive/external actions).\n" +
-  "- Never bypass approval gates or run destructive or externally visible actions unattended " +
-  "(such as releases, publishing, merging, pushing to protected branches, or filing issues). " +
-  "Defer that gated step and continue any independent work.\n" +
-  "- List this deferred question/decision (and any other deferred items) for when the user returns.";
+  "- Keep going with your current work — AFK only means the user is away and does not change your normal project rules or permissions.\n" +
+  "- If an action requires interactive user approval, defer that step, continue any independent work, and list deferred items for when the user returns.";
 
 export function buildAfkAskUserTimeoutMessage(question: string, minutes: number): string {
   const unit = minutes === 1 ? "minute" : "minutes";
@@ -1376,15 +1372,15 @@ export function buildAfkReturnRevocationNotice(opts?: { localStillActive?: boole
     return (
       "[Global AFK mode ended — user has returned elsewhere]\n" +
       "Global AFK presence was cleared by real user activity in another interactive session.\n" +
-      "- Any earlier global `/afk` instructions or elevated permissions (such as unattended merges) are immediately revoked.\n" +
-      "- Your current session-local `/afk --local` mode remains active until the user messages this session directly (still never bypassing approval gates or destructive action guards)."
+      "- Any earlier global `/afk` session instructions are cleared.\n" +
+      "- Your current session-local `/afk --local` mode remains active until the user messages this session directly (still deferring interactive approval prompts)."
     );
   }
   return (
     "[AFK mode ended — user has returned]\n" +
     "Global AFK presence was cleared by real user activity in an interactive session.\n" +
-    "- Any AFK-only instructions or elevated permissions granted via `/afk` (such as unattended merges) are immediately revoked.\n" +
-    "- Resume normal interactive approval rules and present any deferred questions or decisions."
+    "- Any AFK-only instructions passed via `/afk` are cleared.\n" +
+    "- Resume normal interactive prompting and present any deferred questions or decisions."
   );
 }
 
@@ -1487,9 +1483,9 @@ export function registerAfkState(pi: ExtensionAPI): void {
       return {
         block: true,
         reason:
-          "AFK mode ended — user has returned. Blocked tool call proposed under stale AFK authority. " +
-          "Any AFK-only instructions or elevated permissions granted via `/afk` are immediately revoked. " +
-          "Resume normal interactive approval rules and present deferred decisions to the user.",
+          "AFK mode ended — user has returned. Blocked tool call proposed before the session processed user return. " +
+          "Any AFK-only instructions passed via `/afk` are cleared. " +
+          "Resume normal interactive prompting and present any deferred questions or decisions to the user.",
       };
     }
   });
