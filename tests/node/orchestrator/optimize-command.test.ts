@@ -104,13 +104,15 @@ function createFakePi() {
   };
 }
 
-function createMockCtx(cwd: string) {
+function createMockCtx(cwd: string, opts?: { hasUI?: boolean; confirmResult?: boolean }) {
   const slots = new Map<string, string | undefined>();
   const notifications: Array<{ msg: string; level?: string }> = [];
+  const confirmCalls: Array<{ title: string; body: string }> = [];
+  const hasUI = opts?.hasUI ?? true;
   const ctx: any = {
     cwd,
     mode: "tui",
-    hasUI: true,
+    hasUI,
     ui: {
       theme: {
         fg: (_color: string, text: string) => text,
@@ -121,9 +123,17 @@ function createMockCtx(cwd: string) {
       notify(msg: string, level?: string) {
         notifications.push({ msg, level });
       },
+      ...(opts?.confirmResult !== undefined
+        ? {
+            async confirm(title: string, body: string) {
+              confirmCalls.push({ title, body });
+              return opts.confirmResult!;
+            },
+          }
+        : {}),
     },
   };
-  return { ctx, slots, notifications };
+  return { ctx, slots, notifications, confirmCalls };
 }
 
 afterEach(() => {
@@ -313,14 +323,14 @@ describe("/optimize slash command", () => {
     assert.equal(slots.get(SLOTS.optimize), "⚡1");
   });
 
-  it("resolves findings via memory_optimize_resolve tool", async () => {
+  it("resolves findings via memory_optimize_resolve tool when user confirms", async () => {
     const cwd = makeTempRepo();
     const first = makeOptimizeCandidate({ text: "First waste" });
     const second = makeOptimizeCandidate({ text: "Second waste" });
     appendPromotions(cwd, [first, second]);
 
     const { pi, tools, emitLifecycle } = createFakePi();
-    const { ctx, slots } = createMockCtx(cwd);
+    const { ctx, slots, confirmCalls } = createMockCtx(cwd, { confirmResult: true });
 
     withSubagentChildEnv(undefined, () => {
       registerOptimizeCommand(pi);
@@ -336,6 +346,8 @@ describe("/optimize slash command", () => {
       ctx,
     );
 
+    assert.equal(confirmCalls.length, 1);
+    assert.ok(confirmCalls[0]!.body.includes(first.id));
     assert.equal(res.details.updated, 1);
     assert.equal(res.details.remaining, 1);
     assert.equal(slots.get(SLOTS.optimize), "⚡1");
@@ -373,38 +385,73 @@ describe("/optimize slash command", () => {
     assert.equal(prompt.split("</untrusted_efficiency_findings>").length, 2);
   });
 
-  it("blocks marking applied in memory_optimize_resolve until ask_user completes after /optimize", async () => {
+  it("blocks marking applied in memory_optimize_resolve when user declines confirmation", async () => {
     const cwd = makeTempRepo();
     const finding = makeOptimizeCandidate({ text: "Noisy script" });
     appendPromotions(cwd, [finding]);
 
-    const { pi, commands, tools, emitLifecycle } = createFakePi();
-    const { ctx } = createMockCtx(cwd);
+    const { pi, tools } = createFakePi();
+    const { ctx, confirmCalls } = createMockCtx(cwd, { confirmResult: false });
     withSubagentChildEnv(undefined, () => {
       registerOptimizeCommand(pi);
     });
-    await commands.get("optimize").handler("", ctx);
 
     const blocked = await tools.get("memory_optimize_resolve").execute(
-      "call-blocked",
+      "call-declined",
+      { resolutions: [{ id: finding.id, status: "applied" }] },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(confirmCalls.length, 1);
+    assert.equal(blocked.details.blocked, true);
+    assert.equal(blocked.details.reason, "user_declined");
+    assert.equal(loadPromotions(cwd).find((c) => c.id === finding.id)?.status, "proposed");
+  });
+
+  it("blocks marking applied in memory_optimize_resolve when no interactive confirm UI exists", async () => {
+    const cwd = makeTempRepo();
+    const finding = makeOptimizeCandidate({ text: "Noisy script headless" });
+    appendPromotions(cwd, [finding]);
+
+    const { pi, tools } = createFakePi();
+    const { ctx } = createMockCtx(cwd, { hasUI: false });
+    withSubagentChildEnv(undefined, () => {
+      registerOptimizeCommand(pi);
+    });
+
+    const blocked = await tools.get("memory_optimize_resolve").execute(
+      "call-headless",
       { resolutions: [{ id: finding.id, status: "applied" }] },
       undefined,
       undefined,
       ctx,
     );
     assert.equal(blocked.details.blocked, true);
+    assert.equal(blocked.details.reason, "user_approval_required");
     assert.equal(loadPromotions(cwd).find((c) => c.id === finding.id)?.status, "proposed");
+  });
 
-    emitLifecycle("tool_result", { toolName: "ask_user", isError: false }, ctx);
-    const allowed = await tools.get("memory_optimize_resolve").execute(
-      "call-allowed",
-      { resolutions: [{ id: finding.id, status: "applied" }] },
+  it("allows marking rejected in memory_optimize_resolve without interactive apply confirmation", async () => {
+    const cwd = makeTempRepo();
+    const finding = makeOptimizeCandidate({ text: "Dismissible finding" });
+    appendPromotions(cwd, [finding]);
+
+    const { pi, tools } = createFakePi();
+    const { ctx } = createMockCtx(cwd, { hasUI: false });
+    withSubagentChildEnv(undefined, () => {
+      registerOptimizeCommand(pi);
+    });
+
+    const res = await tools.get("memory_optimize_resolve").execute(
+      "call-reject",
+      { resolutions: [{ id: finding.id, status: "rejected" }] },
       undefined,
       undefined,
       ctx,
     );
-    assert.equal(allowed.details.updated, 1);
-    assert.equal(loadPromotions(cwd).find((c) => c.id === finding.id)?.status, "applied");
+    assert.equal(res.details.updated, 1);
+    assert.equal(loadPromotions(cwd).find((c) => c.id === finding.id)?.status, "rejected");
   });
 
   it("returns null from buildOptimizeTooltipContent when list is empty", () => {

@@ -79,7 +79,7 @@ export function buildOptimizePrompt(pending: readonly PromotionCandidate[]): str
     "Workflow (required):",
     "1. Inspect each referenced file, script, skill, or config directly to verify the waste is real and still present.",
     "2. Present a concise, ranked summary with verified impact, estimated token/time savings, and concrete fix for each real finding (flag any stale or false positives).",
-    "3. Call `ask_user` to get explicit user approval for which items to apply vs. dismiss — NEVER mutate scripts, repo code, `rtk` config, prompts, or `rules/` before explicit user approval (`memory_optimize_resolve` blocks marking items `applied` until `ask_user` completes).",
+    "3. Call `ask_user` to get explicit user approval for which items to apply vs. dismiss — NEVER mutate scripts, repo code, `rtk` config, prompts, or `rules/` before explicit user approval (`memory_optimize_resolve` also prompts direct UI confirmation before marking any item `applied`).",
     "4. After applying approved fixes and/or dismissing declined items, call `memory_optimize_resolve` with `{ resolutions: [{ id, status: 'applied' | 'rejected' }] }` so `.pi/memory/promotions.md` and the TUI/PiDash badge update immediately.",
   ].join("\n");
 }
@@ -185,7 +185,6 @@ export function registerOptimizeCommand(pi: ExtensionAPI): void {
   let lastCwd = "";
   let lastCtx: any = null;
   let initialized = false;
-  let optimizeAwaitingUserApproval = false;
 
   const notifyPromotionsChanged = (cwd: string): void => {
     refreshOptimizeBadge(cwd, lastCtx);
@@ -217,7 +216,6 @@ export function registerOptimizeCommand(pi: ExtensionAPI): void {
     lastCtx = ctx;
     if (ctx?.cwd) lastCwd = ctx.cwd;
     initialized = true;
-    optimizeAwaitingUserApproval = false;
     ensurePromotionsSubscription();
     if (lastCwd) refreshOptimizeBadge(lastCwd, ctx);
   });
@@ -225,14 +223,7 @@ export function registerOptimizeCommand(pi: ExtensionAPI): void {
   pi.on("session_tree", (_event, ctx) => {
     lastCtx = ctx;
     if (ctx?.cwd) lastCwd = ctx.cwd;
-    optimizeAwaitingUserApproval = false;
     if (lastCwd) refreshOptimizeBadge(lastCwd, ctx);
-  });
-
-  pi.on("tool_result", (event: any) => {
-    if (event?.toolName === "ask_user" && event?.isError !== true) {
-      optimizeAwaitingUserApproval = false;
-    }
   });
 
   pi.on("before_agent_start", (_event, ctx) => {
@@ -309,7 +300,6 @@ export function registerOptimizeCommand(pi: ExtensionAPI): void {
       }
 
       log.info("optimize_command_dispatch", { cwd, count: pending.length });
-      optimizeAwaitingUserApproval = true;
       const prompt = buildOptimizePrompt(pending);
       pi.sendUserMessage(prompt, { deliverAs: "followUp" });
     },
@@ -338,18 +328,69 @@ export function registerOptimizeCommand(pi: ExtensionAPI): void {
       const cwd = ctx?.cwd || lastCwd || process.cwd();
       lastCwd = cwd;
       const resolutions = params.resolutions ?? [];
-      if (optimizeAwaitingUserApproval && resolutions.some((r) => r.status === "applied")) {
-        log.warn("memory_optimize_resolve_blocked_unapproved", { cwd });
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: "Blocked: obtain explicit user approval via `ask_user` before marking efficiency findings as `applied`.",
+      const pendingById = new Map(listProposedOptimizations(cwd).map((c) => [c.id, c]));
+      const appliedTargets = resolutions
+        .filter((r) => r.status === "applied")
+        .map((r) => pendingById.get(r.id))
+        .filter((item): item is PromotionCandidate => item !== undefined);
+
+      if (appliedTargets.length > 0) {
+        const confirmFn = ctx?.hasUI ? ctx?.ui?.confirm : undefined;
+        if (typeof confirmFn !== "function") {
+          log.warn("memory_optimize_resolve_blocked_no_ui", { cwd, count: appliedTargets.length });
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: "Blocked: interactive user confirmation is required before marking efficiency findings as `applied`.",
+              },
+            ],
+            details: {
+              blocked: true,
+              reason: "user_approval_required",
+              updated: 0,
+              remaining: pendingById.size,
             },
-          ],
-          details: { blocked: true, reason: "user_approval_required", updated: 0, remaining: listProposedOptimizations(cwd).length },
-        };
+          };
+        }
+        const summaryLines = appliedTargets
+          .map((item) => {
+            const target = item.targetFile ? ` (${item.targetFile})` : "";
+            return `• [${item.id}] ${item.text}${target}`;
+          })
+          .join("\n");
+        let confirmed = false;
+        try {
+          confirmed = (await confirmFn(
+            `Mark ${appliedTargets.length} efficiency finding(s) as applied?`,
+            summaryLines,
+          )) === true;
+        } catch (err) {
+          log.warn("memory_optimize_resolve_confirm_error", {
+            cwd,
+            error: String((err as Error)?.message ?? err).slice(0, 120),
+          });
+          confirmed = false;
+        }
+        if (!confirmed) {
+          log.info("memory_optimize_resolve_declined", { cwd, count: appliedTargets.length });
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: "Declined by user: efficiency findings were not marked as `applied`.",
+              },
+            ],
+            details: {
+              blocked: true,
+              reason: "user_declined",
+              updated: 0,
+              remaining: listProposedOptimizations(cwd).length,
+            },
+          };
+        }
       }
+
       const updated = resolveProposedOptimizations(cwd, resolutions);
       notifyPromotionsChanged(cwd);
       const remaining = listProposedOptimizations(cwd).length;
