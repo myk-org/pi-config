@@ -703,8 +703,21 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
   const isStatuspageEnabled = (ctx?: any): boolean => Boolean(getSetting(getSpCwd(ctx), "statuspage_enable"));
   const resolveConfiguredPort = (ctx?: any): number =>
     Number(getSetting(getSpCwd(ctx), "statuspage_port")) || DEFAULT_STATUSPAGE_PORT;
-  const resolveConfiguredBind = (ctx?: any): string =>
-    parseBindAddress(getSetting(getSpCwd(ctx), "statuspage_bind")) ?? DEFAULT_BIND_ADDRESS;
+  // Match `statuspage_server.py` bind precedence: PI_WS_BIND/global pi_ws_bind first,
+  // then legacy PI_STATUSPAGE_BIND/statuspage_bind, so a hub reachable by remote Pi
+  // sessions does not silently bind its Status Page to loopback only.
+  const resolveConfiguredBind = (ctx?: any): string => {
+    const cwd = getSpCwd(ctx);
+    const wsBind = resolveSetting(cwd, "pi_ws_bind");
+    if (wsBind && wsBind.source !== "D") {
+      return parseBindAddress(wsBind.value) ?? DEFAULT_BIND_ADDRESS;
+    }
+    const statuspageBind = resolveSetting(cwd, "statuspage_bind");
+    if (statuspageBind && statuspageBind.source !== "D") {
+      return parseBindAddress(statuspageBind.value) ?? DEFAULT_BIND_ADDRESS;
+    }
+    return DEFAULT_BIND_ADDRESS;
+  };
   // Forward an explicit env override (PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES) to the daemon;
   // leave global-file/default unset so statuspage_server.py hot-reloads ~/.pi/pi-config-settings.json live.
   const resolveRefreshIntervalOverride = (ctx?: any): number | null => {
@@ -1429,7 +1442,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
 
   const unsubSettingsWatch = subscribeDaemonSettingsChanged(
     pi,
-    new Set(["statuspage_bind", "statuspage_port", "statuspage_enable"]),
+    new Set(["pi_ws_bind", "statuspage_bind", "statuspage_port", "statuspage_enable"]),
     async ({ keys, cwd }) => {
       const ctx = lastCtx;
       if (isHeadlessChildSession() || (ctx != null && !hasInteractiveTui(ctx))) return;
@@ -1447,7 +1460,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
 
       const nextBind = resolveConfiguredBind(effectiveCtx);
       const nextPort = resolveConfiguredPort(effectiveCtx);
-      const needsRestart = keys.has("statuspage_bind") || keys.has("statuspage_port");
+      const needsRestart = keys.has("pi_ws_bind") || keys.has("statuspage_bind") || keys.has("statuspage_port");
       const res = needsRestart
         ? await executeAction("restart", effectiveCtx, { notifyProgress: false })
         : await startDaemon(effectiveCtx, false);

@@ -88,6 +88,8 @@ describe("extensions/statuspage", () => {
   let origEnvEnable: string | undefined;
   let origEnvPort: string | undefined;
   let origEnvRemoteUrl: string | undefined;
+  let origEnvWsBind: string | undefined;
+  let origEnvStatuspageBind: string | undefined;
   let origSubagent: string | undefined;
   let origSupervisedPeer: string | undefined;
 
@@ -96,11 +98,15 @@ describe("extensions/statuspage", () => {
     origEnvEnable = process.env.PI_STATUSPAGE_ENABLE;
     origEnvPort = process.env.PI_STATUSPAGE_PORT;
     origEnvRemoteUrl = process.env.PI_WS_REMOTE_URL;
+    origEnvWsBind = process.env.PI_WS_BIND;
+    origEnvStatuspageBind = process.env.PI_STATUSPAGE_BIND;
     origSubagent = process.env.PI_SUBAGENT_CHILD;
     origSupervisedPeer = process.env.PI_COMS_SUPERVISED_PEER;
     delete process.env.PI_STATUSPAGE_ENABLE;
     delete process.env.PI_STATUSPAGE_PORT;
     delete process.env.PI_WS_REMOTE_URL;
+    delete process.env.PI_WS_BIND;
+    delete process.env.PI_STATUSPAGE_BIND;
     delete process.env.PI_SUBAGENT_CHILD;
     delete process.env.PI_COMS_SUPERVISED_PEER;
     setGlobalSettingsPath(path.join(tmpDir, "global-settings.json"));
@@ -114,6 +120,10 @@ describe("extensions/statuspage", () => {
     else process.env.PI_STATUSPAGE_PORT = origEnvPort;
     if (origEnvRemoteUrl === undefined) delete process.env.PI_WS_REMOTE_URL;
     else process.env.PI_WS_REMOTE_URL = origEnvRemoteUrl;
+    if (origEnvWsBind === undefined) delete process.env.PI_WS_BIND;
+    else process.env.PI_WS_BIND = origEnvWsBind;
+    if (origEnvStatuspageBind === undefined) delete process.env.PI_STATUSPAGE_BIND;
+    else process.env.PI_STATUSPAGE_BIND = origEnvStatuspageBind;
     if (origSubagent === undefined) delete process.env.PI_SUBAGENT_CHILD;
     else process.env.PI_SUBAGENT_CHILD = origSubagent;
     if (origSupervisedPeer === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
@@ -2004,6 +2014,32 @@ describe("extensions/statuspage", () => {
     } finally {
       onShutdown();
     }
+  });
+
+  it("binds the statuspage daemon to pi_ws_bind when statuspage_bind is unset", async () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "global-settings.json"),
+      JSON.stringify({ statuspage_enable: true, pi_ws_bind: "0.0.0.0" }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const { pi, handlers } = makeFakePi();
+    let spawnedBind: string | undefined;
+    registerStatuspage(pi, {
+      lockfilePath: path.join(tmpDir, "bind-sp.lock"),
+      probeHealthFn: async () => null,
+      waitReadyFn: async () => false,
+      resolveRepoRootFn: (cwd) => cwd,
+      spawnServerFn: (_port, _root, _lock, bind) => {
+        spawnedBind = bind;
+      },
+    });
+
+    const { ctx } = makeFakeCtx("/workspace/acme-app");
+    handlers.get("session_start")![0]({ reason: "startup" }, ctx);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(spawnedBind, "0.0.0.0");
   });
 
   it("resolves the remote hub statuspage host from pi_ws_remote_url", () => {
