@@ -2160,24 +2160,36 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     return { ok: true, acquired: true, project, token, expiresAt };
   }
 
-  function renewAutostartLease(params: Record<string, unknown>): { ok: true; renewed: boolean; expiresAt?: number } {
+  function renewAutostartLease(
+    params: Record<string, unknown>,
+    callerSessionId?: string | null,
+  ): { ok: true; renewed: boolean; expiresAt?: number } {
     const project = sanitizeCoordinationText(params.project, 256);
     const token = sanitizeCoordinationText(params.token, 128);
     if (!project || !token) return { ok: true, renewed: false };
     const existing = autostartLeases.get(project);
     if (!existing || existing.token !== token) return { ok: true, renewed: false };
+    if (callerSessionId && existing.ownerSessionId && existing.ownerSessionId !== callerSessionId) {
+      return { ok: true, renewed: false };
+    }
     const ttlMs = clampTtl(params.ttlMs, MIN_AUTOSTART_LEASE_MS, MAX_AUTOSTART_LEASE_MS, DEFAULT_AUTOSTART_LEASE_MS);
     existing.expiresAt = now() + ttlMs;
     log.debug("coms_autostart_lease_renewed", { project, ttlMs });
     return { ok: true, renewed: true, expiresAt: existing.expiresAt };
   }
 
-  function releaseAutostartLease(params: Record<string, unknown>): { ok: true; released: boolean } {
+  function releaseAutostartLease(
+    params: Record<string, unknown>,
+    callerSessionId?: string | null,
+  ): { ok: true; released: boolean } {
     const project = sanitizeCoordinationText(params.project, 256);
     const token = sanitizeCoordinationText(params.token, 128);
     if (!project || !token) return { ok: true, released: false };
     const existing = autostartLeases.get(project);
     if (!existing || existing.token !== token) return { ok: true, released: false };
+    if (callerSessionId && existing.ownerSessionId && existing.ownerSessionId !== callerSessionId) {
+      return { ok: true, released: false };
+    }
     autostartLeases.delete(project);
     log.debug("coms_autostart_lease_released", { project });
     return { ok: true, released: true };
@@ -2628,24 +2640,43 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
         return true;
       }
 
-      const rejectNonLoopbackOrUnauthAutostart = (endpointName: string): boolean => {
-        if (!ctx.remoteCaller && ctx.token?.role !== "peer") return false;
-        if (ctx.token && (ctx.token.remote === true || ctx.token.tokenId === "static-hub-token")) {
-          return false;
+      type HttpAutostartAuth = { ok: true; sessionId: string | null } | { ok: false };
+      const authorizeHttpAutostart = (
+        body: Record<string, unknown>,
+        endpointName: string,
+      ): HttpAutostartAuth => {
+        if (ctx.isLoopback && !ctx.remoteCaller) return { ok: true, sessionId: null };
+        const sessionId = sanitizeCoordinationText(body.sessionId, 256);
+        const sessionSecret = typeof body.sessionSecret === "string" ? body.sessionSecret : ""; // pragma: allowlist secret
+        if (
+          !sessionId ||
+          !sessionSecret ||
+          hub.verifyPeerSessionSecret?.(sessionId, sessionSecret) !== true
+        ) {
+          sendJson(res, 403, {
+            error: `${endpointName} requires a live session-bound identity`,
+          });
+          return { ok: false };
         }
-        sendJson(res, 403, { error: `${endpointName} is restricted to loopback or authorized remote machine clients` });
-        return true;
+        const card = peersBySession.get(sessionId)?.card;
+        const base = baseSessions.get(sessionId);
+        if (card?.supervised || base?.supervised) {
+          sendJson(res, 403, { error: `${endpointName} is not available to supervised peers` });
+          return { ok: false };
+        }
+        return { ok: true, sessionId };
       };
 
       if (method === "POST" && url.pathname === "/api/coms/autostart/acquire") {
-        if (rejectNonLoopbackOrUnauthAutostart("COMS autostart lease")) return true;
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, { error: bodyRes.error });
           return true;
         }
+        const auth = authorizeHttpAutostart(bodyRes.data, "COMS autostart lease");
+        if (!auth.ok) return true;
         try {
-          sendJson(res, 200, acquireAutostartLease(bodyRes.data, null));
+          sendJson(res, 200, acquireAutostartLease(bodyRes.data, auth.sessionId));
         } catch (err: any) {
           sendJson(res, 400, { ok: false, error: err?.message ?? String(err), code: err?.code ?? "invalid_params" });
         }
@@ -2653,14 +2684,15 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       }
 
       if (method === "POST" && url.pathname === "/api/coms/autostart/renew") {
-        if (rejectNonLoopbackOrUnauthAutostart("COMS autostart lease renewal")) return true;
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, { error: bodyRes.error });
           return true;
         }
+        const auth = authorizeHttpAutostart(bodyRes.data, "COMS autostart lease renewal");
+        if (!auth.ok) return true;
         try {
-          sendJson(res, 200, renewAutostartLease(bodyRes.data));
+          sendJson(res, 200, renewAutostartLease(bodyRes.data, auth.sessionId));
         } catch (err: any) {
           sendJson(res, 400, { ok: false, error: err?.message ?? String(err), code: err?.code ?? "invalid_params" });
         }
@@ -2668,14 +2700,15 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       }
 
       if (method === "POST" && url.pathname === "/api/coms/autostart/release") {
-        if (rejectNonLoopbackOrUnauthAutostart("COMS autostart lease release")) return true;
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, { error: bodyRes.error });
           return true;
         }
+        const auth = authorizeHttpAutostart(bodyRes.data, "COMS autostart lease release");
+        if (!auth.ok) return true;
         try {
-          sendJson(res, 200, releaseAutostartLease(bodyRes.data));
+          sendJson(res, 200, releaseAutostartLease(bodyRes.data, auth.sessionId));
         } catch (err: any) {
           sendJson(res, 400, { ok: false, error: err?.message ?? String(err), code: err?.code ?? "invalid_params" });
         }
@@ -3158,13 +3191,13 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
         case "autostart.renew":
         case "coms.autostart.renew": {
           requireAutostartCaller(ctx, "coms.autostart.renew");
-          return renewAutostartLease(params);
+          return renewAutostartLease(params, callerSid);
         }
 
         case "autostart.release":
         case "coms.autostart.release": {
           requireAutostartCaller(ctx, "coms.autostart.release");
-          return releaseAutostartLease(params);
+          return releaseAutostartLease(params, callerSid);
         }
 
         case "supervision.upsert":

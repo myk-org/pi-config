@@ -39,6 +39,7 @@ import {
     setWsHubSupervisionSession,
     wsHubPeersToRegistryRows,
     type RegistryEntry,
+    type WsHubAutostartLeaseResult,
 } from "./coms-registry.js";
 import { isPeerBusy, type SpawnSlotReservation, type SpawnSlotWaiter, type SupervisionRecord } from "./coms-registry-core.js";
 import {
@@ -521,7 +522,7 @@ function hasExplicitCliProjectFlag(argv: string[] = process.argv): boolean {
 
 type AutoStartProjectLockResult =
     | { ok: true; release: () => Promise<void> }
-    | { ok: false; reason: "hub_unavailable" | "timeout" };
+    | { ok: false; reason: "hub_unavailable" | "timeout" | "auth_rejected" };
 
 async function acquireAutoStartProjectLock(
     project: string,
@@ -537,7 +538,14 @@ async function acquireAutoStartProjectLock(
     const leaseTtlMs = Math.max(timeoutMs + 2_000, 10_000);
     const httpOpts = { wsHubUrl: wsOpts.wsHubUrl, wsHubToken: wsOpts.wsHubToken };
 
-    const acquireOnce = async (): Promise<{ acquired: boolean; token?: string; expiresAt?: number } | null> => {
+    const resolveIdentity = (): { sessionId?: string; sessionSecret?: string } => {
+        const client = wsOpts.getWsHubClient?.() ?? null;
+        const sessionId = client?.getSessionId?.()?.trim() || undefined;
+        const sessionSecret = client?.getSessionSecret?.()?.trim() || undefined;
+        return sessionId && sessionSecret ? { sessionId, sessionSecret } : {};
+    };
+
+    const acquireOnce = async (): Promise<WsHubAutostartLeaseResult | null> => {
         const liveClient = wsOpts.getWsHubClient?.() ?? null;
         if (liveClient?.isConnected()) {
             try {
@@ -562,12 +570,15 @@ async function acquireAutoStartProjectLock(
             }
         }
         return await acquireWsHubAutostartLease(
-            { project, ownerPid: process.pid, ttlMs: leaseTtlMs },
+            { project, ownerPid: process.pid, ttlMs: leaseTtlMs, ...resolveIdentity() },
             httpOpts,
         );
     };
 
-    const renewOnce = async (token: string): Promise<void> => {
+    const renewOnce = async (
+        token: string,
+        identity: { sessionId?: string; sessionSecret?: string },
+    ): Promise<void> => {
         const liveClient = wsOpts.getWsHubClient?.() ?? null;
         if (liveClient?.isConnected()) {
             try {
@@ -575,10 +586,13 @@ async function acquireAutoStartProjectLock(
                 return;
             } catch { /* fall back to HTTP */ }
         }
-        await renewWsHubAutostartLease({ project, token, ttlMs: leaseTtlMs }, httpOpts);
+        await renewWsHubAutostartLease({ project, token, ttlMs: leaseTtlMs, ...identity }, httpOpts);
     };
 
-    const releaseOnce = async (token: string): Promise<void> => {
+    const releaseOnce = async (
+        token: string,
+        identity: { sessionId?: string; sessionSecret?: string },
+    ): Promise<void> => {
         const liveClient = wsOpts.getWsHubClient?.() ?? null;
         if (liveClient?.isConnected()) {
             try {
@@ -586,7 +600,7 @@ async function acquireAutoStartProjectLock(
                 return;
             } catch { /* fall back to HTTP */ }
         }
-        await releaseWsHubAutostartLease({ project, token }, httpOpts);
+        await releaseWsHubAutostartLease({ project, token, ...identity }, httpOpts);
     };
 
     while (true) {
@@ -595,11 +609,20 @@ async function acquireAutoStartProjectLock(
             log.warn("coms_auto_start_lock_hub_unavailable", { project });
             return { ok: false, reason: "hub_unavailable" };
         }
+        if (res.authRejected) {
+            log.error("coms_auto_start_lock_auth_rejected", {
+                project,
+                status: res.authStatus ?? null,
+                error: res.authError ?? null,
+            });
+            return { ok: false, reason: "auth_rejected" };
+        }
         if (res.acquired && res.token) {
             const token = res.token;
+            const leaseIdentity = resolveIdentity();
             const renewIntervalMs = Math.max(1_000, Math.floor(leaseTtlMs / 3));
             const renewTimer = setInterval(() => {
-                void renewOnce(token).catch(() => {});
+                void renewOnce(token, leaseIdentity).catch(() => {});
             }, renewIntervalMs);
             renewTimer.unref?.();
             return {
@@ -607,7 +630,7 @@ async function acquireAutoStartProjectLock(
                 release: async () => {
                     clearInterval(renewTimer);
                     try {
-                        await releaseOnce(token);
+                        await releaseOnce(token, leaseIdentity);
                     } catch { /* best-effort */ }
                 },
             };
@@ -1558,6 +1581,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     let settingsChangedUnsubscribe: (() => void) | null = null;
     let autoStartEpoch = 0;
     let autoStartInFlight: Promise<void> | null = null;
+    let autoStartInFlightEpoch: number | null = null;
     let autoStartWsUnsubs: Array<() => void> = [];
     let autoStartWelcomeUnsub: (() => void) | null = null;
     let podmanBuildPollTimer: ReturnType<typeof setInterval> | null = null;
@@ -2404,13 +2428,12 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         }
     };
 
-    const runAutoStartForSession = (
+    const startAutoStartRun = (
         evt: any,
         ctx: any,
         epoch: number,
         trigger: "startup" | "ws_hub_ready",
     ): Promise<void> => {
-        if (autoStartInFlight) return autoStartInFlight;
         const run = (async () => {
             if (epoch !== autoStartEpoch || active || activation || extra.stoppedByUser === true) return;
             if (!shouldAutoStartComs(evt, ctx)) return;
@@ -2451,8 +2474,27 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 options.autoStartLockTimeoutMs,
             );
             if (!lockRes.ok) {
-                log.warn("coms_auto_start_lock_unavailable", { project, cwd, reason: lockRes.reason, trigger });
-                if (lockRes.reason === "hub_unavailable" && epoch === autoStartEpoch && !active && extra.stoppedByUser !== true) {
+                if (lockRes.reason === "auth_rejected") {
+                    log.error("coms_auto_start_lock_auth_rejected", {
+                        project,
+                        cwd,
+                        reason: lockRes.reason,
+                        trigger,
+                    });
+                } else {
+                    log.warn("coms_auto_start_lock_unavailable", {
+                        project,
+                        cwd,
+                        reason: lockRes.reason,
+                        trigger,
+                    });
+                }
+                if (
+                    (lockRes.reason === "hub_unavailable" || lockRes.reason === "auth_rejected") &&
+                    epoch === autoStartEpoch &&
+                    !active &&
+                    extra.stoppedByUser !== true
+                ) {
                     armDeferredAutoStart(evt, ctx, epoch);
                 }
                 persistCurrentState();
@@ -2462,6 +2504,23 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             let hubUnavailableFailure = false;
             const triedNames = new Set<string>();
             const baseName = deriveAutoStartBaseName(cwd);
+            const abortIfSuperseded = async (result: { ok: boolean }): Promise<boolean> => {
+                if (epoch === autoStartEpoch && extra.stoppedByUser !== true) return false;
+                if (result.ok) {
+                    try {
+                        await runtime.stop({ reason: "stale_auto_start" });
+                    } catch (err) {
+                        log.warn("coms_auto_start_stale_stop_failed", {
+                            error: err instanceof Error ? err.message : String(err),
+                        });
+                    }
+                    active = false;
+                    syncComsActive(false, ctx);
+                    syncComsActiveTools(pi, gatedTools, false);
+                    persistCurrentState();
+                }
+                return true;
+            };
             try {
                 if (epoch !== autoStartEpoch || active || extra.stoppedByUser === true) return;
                 const explicitCname = pi.getFlag("cname");
@@ -2469,6 +2528,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     const cname = explicitCname.trim();
                     const flagParts = ["--cname", cname, "--project", project, ...optionalCliFlags];
                     const result = await activateComs(flagParts, ctx, "auto", optionalOverrides);
+                    if (await abortIfSuperseded(result)) return;
                     if (result.ok) {
                         started = true;
                         log.info("coms_auto_started", { name: cname, project, reason: evt?.reason, trigger });
@@ -2525,6 +2585,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         }
                         const flagParts = ["--cname", candidate, "--project", project, ...optionalCliFlags];
                         const result = await activateComs(flagParts, ctx, "auto", optionalOverrides);
+                        if (await abortIfSuperseded(result)) break;
                         if (result.ok) {
                             started = true;
                             log.info("coms_auto_started", { name: candidate, project, reason: evt?.reason, trigger });
@@ -2559,11 +2620,44 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 }
                 persistCurrentState();
             }
-        })().finally(() => {
-            if (autoStartInFlight === run) autoStartInFlight = null;
-        });
+        })();
         autoStartInFlight = run;
+        autoStartInFlightEpoch = epoch;
+        void run.finally(() => {
+            if (autoStartInFlight === run) {
+                autoStartInFlight = null;
+                autoStartInFlightEpoch = null;
+            }
+        });
         return run;
+    };
+
+    const runAutoStartForSession = (
+        evt: any,
+        ctx: any,
+        epoch: number,
+        trigger: "startup" | "ws_hub_ready",
+    ): Promise<void> => {
+        if (autoStartInFlight) {
+            if (autoStartInFlightEpoch === epoch) return autoStartInFlight;
+            const prior = autoStartInFlight;
+            const queued = prior
+                .catch(() => {})
+                .then(() => {
+                    if (epoch !== autoStartEpoch) return;
+                    return startAutoStartRun(evt, ctx, epoch, trigger);
+                });
+            autoStartInFlight = queued;
+            autoStartInFlightEpoch = epoch;
+            void queued.finally(() => {
+                if (autoStartInFlight === queued) {
+                    autoStartInFlight = null;
+                    autoStartInFlightEpoch = null;
+                }
+            });
+            return queued;
+        }
+        return startAutoStartRun(evt, ctx, epoch, trigger);
     };
 
     // Single session_start handler: awaits prior shutdown teardown, prunes stale registry entries,
@@ -2844,6 +2938,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         entry: ComsActivationOrigin,
         directOverrides?: Partial<ComsPeerFlagOverrides>,
     ): Promise<{ ok: boolean; message: string }> => {
+        const activationAutoStartEpoch = autoStartEpoch;
         // Captured before the stale-claim branch can clear it: only a reload keeps the restored flags.
         const restoredFromReload = active === true;
         if (active) {
@@ -2884,6 +2979,20 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 flags: mapToFlagOverrides(flagValues),
                 origin: entry,
             });
+            if (extra.stoppedByUser === true && autoStartEpoch !== activationAutoStartEpoch) {
+                try {
+                    await runtime.stop({ reason: "stop" });
+                } catch (err) {
+                    log.warn("coms_stop_during_activation_failed", {
+                        error: err instanceof Error ? err.message : String(err),
+                    });
+                }
+                active = false;
+                syncComsActive(false, ctx);
+                syncComsActiveTools(pi, gatedTools, false);
+                persistCurrentState();
+                return { ok: false, message: "📡 coms start canceled — coms was stopped" };
+            }
             if (!activationVerified(self, process.platform, existsSync)) {
                 log.error("coms_activation_unverified", { name: self?.name ?? null, endpoint: self?.endpoint ?? null });
                 syncComsActive(false, ctx);
@@ -4416,18 +4525,25 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             async execute(_id?: string, _params?: any, _signal?: any, _onUpdate?: any, ctx?: any) {
                 autoStartEpoch++;
                 clearDeferredAutoStart();
-                if (!active) {
-                    extra = { ...extra, stoppedByUser: true };
-                    persistCurrentState();
-                    return { content: [{ type: "text" as const, text: "coms is not active." }], details: { ok: true, active: false } };
+                extra = { ...extra, stoppedByUser: true };
+                persistCurrentState();
+                const pending = autoStartInFlight ?? activation;
+                if (pending) {
+                    try { await pending; } catch { /* activation errors are logged by the caller */ }
                 }
-                try { await runtime.stop({ reason: "stop" }); } catch (e: unknown) { log.warn("coms_stop shutdown threw", e instanceof Error ? e.message : String(e)); }
+                const hadActive = active || runtime.isActive();
+                if (hadActive) {
+                    try { await runtime.stop({ reason: "stop" }); } catch (e: unknown) { log.warn("coms_stop shutdown threw", e instanceof Error ? e.message : String(e)); }
+                }
                 active = false;
                 extra = { ...extra, stoppedByUser: true };
                 syncComsActive(false, ctx);
                 syncComsActiveTools(pi, gatedTools, false);
                 persistCurrentState();
-                return { content: [{ type: "text" as const, text: "coms stopped for this session." }], details: { ok: true, active: false } };
+                return {
+                    content: [{ type: "text" as const, text: hadActive ? "coms stopped for this session." : "coms is not active." }],
+                    details: { ok: true, active: false },
+                };
             },
         });
         gatedTools.add("coms_stop");
@@ -5477,7 +5593,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     }
                     const scope = resolveKillScope({ name: params?.name, project: params?.project, all: params?.all }, ownProject(), log);
                     if (scope.refused) return { content: [{ type: "text" as const, text: scope.refused }], details: { ok: false, killed: 0 } as { ok: boolean; killed: number; blocked?: boolean } };
-                    const hubRows = await fetchHubRows(scope.project ?? undefined, { throwOnAuthError: true });
+                    const hubRows = await fetchHubRows(scope.project ?? undefined);
                     const result = await killPeersAsync(scope, hubRows);
                     if (result.pendingRemoteKills) await result.pendingRemoteKills;
                     if (result.killedEntries.length > 0) {

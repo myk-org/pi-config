@@ -352,7 +352,7 @@ export async function fetchWsHubComsSnapshot(
 	});
 	if (res && (res.status === 401 || res.status === 403)) {
 		const serverError = typeof res.body?.error === "string" ? res.body.error : undefined;
-		log.warn("coms_ws_hub_http_auth_rejected", {
+		log.error("coms_ws_hub_http_auth_rejected", {
 			path: `/api/coms/peers${qs}`,
 			status: res.status,
 			error: serverError ?? null,
@@ -485,10 +485,19 @@ export async function cancelWsHubSpawnWaiter(
 	return Boolean(res && res.status === 200 && res.body?.ok);
 }
 
+export interface WsHubAutostartLeaseResult {
+	acquired: boolean;
+	token?: string;
+	expiresAt?: number;
+	authRejected?: boolean;
+	authStatus?: number;
+	authError?: string;
+}
+
 export async function acquireWsHubAutostartLease(
-	params: { project: string; ownerPid?: number; ttlMs?: number },
+	params: { project: string; ownerPid?: number; ttlMs?: number; sessionId?: string; sessionSecret?: string },
 	opts?: WsHubComsConnectionOpts,
-): Promise<{ acquired: boolean; token?: string; expiresAt?: number } | null> {
+): Promise<WsHubAutostartLeaseResult | null> {
 	const res = await wsHubHttpJson<{ ok?: boolean; acquired?: boolean; token?: string; expiresAt?: number; error?: string }>(
 		"POST",
 		"/api/coms/autostart/acquire",
@@ -496,12 +505,18 @@ export async function acquireWsHubAutostartLease(
 		opts,
 	);
 	if (res && (res.status === 401 || res.status === 403)) {
-		log.warn("coms_ws_hub_http_auth_rejected", {
+		const serverError = typeof res.body?.error === "string" ? res.body.error : undefined;
+		log.error("coms_ws_hub_http_auth_rejected", {
 			path: "/api/coms/autostart/acquire",
 			status: res.status,
-			error: typeof res.body?.error === "string" ? res.body.error : null,
+			error: serverError ?? null,
 		});
-		return null;
+		return {
+			acquired: false,
+			authRejected: true,
+			authStatus: res.status,
+			...(serverError ? { authError: serverError } : {}),
+		};
 	}
 	if (!res || res.status !== 200 || !res.body?.ok) return null;
 	return {
@@ -512,7 +527,7 @@ export async function acquireWsHubAutostartLease(
 }
 
 export async function renewWsHubAutostartLease(
-	params: { project: string; token: string; ttlMs?: number },
+	params: { project: string; token: string; ttlMs?: number; sessionId?: string; sessionSecret?: string },
 	opts?: WsHubComsConnectionOpts,
 ): Promise<boolean> {
 	const res = await wsHubHttpJson<{ ok?: boolean; renewed?: boolean }>(
@@ -525,7 +540,7 @@ export async function renewWsHubAutostartLease(
 }
 
 export async function releaseWsHubAutostartLease(
-	params: { project: string; token: string },
+	params: { project: string; token: string; sessionId?: string; sessionSecret?: string },
 	opts?: WsHubComsConnectionOpts,
 ): Promise<boolean> {
 	const res = await wsHubHttpJson<{ ok?: boolean; released?: boolean }>(
