@@ -385,3 +385,78 @@ describe("Shell search classification and unindexedSearch exemptions", () => {
     }
   });
 });
+
+describe("Trail parallel tool_call gate (#2075)", () => {
+  async function armGate(root: string) {
+    const r = register({ results: [{ stdout: ASK_OUTPUT }] });
+    const c = await start(r, ctx(root));
+    await r.handlers.get("before_agent_start")![0](promptEvent("locate the authentication implementation"), c);
+    return { r, c };
+  }
+
+  it("allows parallel bash search while trail_find_code is in flight", async () => {
+    const root = mapRoot(NODES);
+    try {
+      const { r, c } = await armGate(root);
+      assert.equal(await toolCall(r, c, { toolName: "trail_find_code", toolCallId: "trail-bash-parallel", input: { query: "authenticate" } }), undefined);
+      assert.equal(await toolCall(r, c, { toolName: "bash", input: { command: "rg authenticate src" } }), undefined);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("allows parallel indexed read while trail_find_code is in flight", async () => {
+    const root = mapRoot(NODES);
+    try {
+      const { r, c } = await armGate(root);
+      assert.equal(await toolCall(r, c, { toolName: "trail_find_code", toolCallId: "trail-read-parallel", input: { query: "authenticate" } }), undefined);
+      assert.equal(await toolCall(r, c, { toolName: "read", input: { path: "src/other.ts" } }), undefined);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("blocks blind bash search when no trail tool is in flight", async () => {
+    const root = mapRoot(NODES);
+    try {
+      const { r, c } = await armGate(root);
+      assert.equal(blocked(await toolCall(r, c, { toolName: "bash", input: { command: "rg authenticate src" } })), true);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("re-blocks later searches after an errored trail_find_code settles", async () => {
+    const root = mapRoot(NODES);
+    try {
+      const { r, c } = await armGate(root);
+      assert.equal(await toolCall(r, c, { toolName: "trail_find_code", toolCallId: "trail-error", input: { query: "authenticate" } }), undefined);
+      assert.equal(await toolCall(r, c, { toolName: "bash", input: { command: "rg authenticate src" } }), undefined);
+      await toolResult(r, c, { toolName: "trail_find_code", toolCallId: "trail-error", input: { query: "authenticate" }, content: toolText("err"), isError: true });
+      assert.equal(blocked(await toolCall(r, c, { toolName: "bash", input: { command: "rg authenticate src" } })), true);
+      assert.equal(blocked(await toolCall(r, c, { toolName: "read", input: { path: "src/other.ts" } })), true);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("resets orphaned in-flight trail counter on agent_end", async () => {
+    const root = mapRoot(NODES);
+    try {
+      const { r, c } = await armGate(root);
+      assert.equal(await toolCall(r, c, { toolName: "trail_find_code", toolCallId: "trail-orphan", input: { query: "authenticate" } }), undefined);
+      await r.handlers.get("agent_end")![0]({}, c);
+      assert.equal(blocked(await toolCall(r, c, { toolName: "bash", input: { command: "rg authenticate src" } })), true);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("ignores a late errored trail result from a previous gate", async () => {
+    const root = mapRoot(NODES);
+    try {
+      const r = register({ results: [{ stdout: ASK_OUTPUT }, { stdout: ASK_OUTPUT }] });
+      const c = await start(r, ctx(root));
+      await r.handlers.get("before_agent_start")![0](promptEvent("locate the authentication implementation"), c);
+      assert.equal(await toolCall(r, c, { toolName: "trail_find_code", toolCallId: "trail-old", input: { query: "authenticate" } }), undefined);
+
+      await r.handlers.get("before_agent_start")![0](promptEvent("locate the session validator"), c);
+      assert.equal(await toolCall(r, c, { toolName: "trail_find_code", toolCallId: "trail-new", input: { query: "authenticate" } }), undefined);
+      await toolResult(r, c, { toolName: "trail_find_code", toolCallId: "trail-old", input: { query: "authenticate" }, content: toolText("err"), isError: true });
+      assert.equal(await toolCall(r, c, { toolName: "bash", input: { command: "rg authenticate src" } }), undefined);
+
+      await toolResult(r, c, { toolName: "trail_find_code", toolCallId: "trail-new", input: { query: "authenticate" }, content: toolText("err"), isError: true });
+      assert.equal(blocked(await toolCall(r, c, { toolName: "bash", input: { command: "rg authenticate src" } })), true);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
