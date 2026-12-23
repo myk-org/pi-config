@@ -47,6 +47,8 @@ export interface SessionReloadParams {
   includeSessions?: boolean;
   excludeSessionId?: string;
   includeSessionId?: string;
+  continueSessionId?: string;
+  continueAfterReload?: boolean;
   timeoutMs?: number;
 }
 
@@ -100,6 +102,8 @@ export function parseSessionReloadParams(raw: Record<string, unknown> | undefine
     ...(typeof includeRaw === "boolean" ? { includeSessions: includeRaw } : {}),
     excludeSessionId: cleanStr(p.excludeSessionId),
     includeSessionId: cleanStr(p.includeSessionId),
+    continueSessionId: cleanStr(p.continueSessionId),
+    ...(p.continueAfterReload === true ? { continueAfterReload: true } : {}),
     ...(typeof p.timeoutMs === "number" && Number.isFinite(p.timeoutMs) && p.timeoutMs > 0
       ? { timeoutMs: p.timeoutMs }
       : {}),
@@ -146,6 +150,9 @@ export function createSessionsHandler(opts: SessionsHandlerOptions = {}): Sessio
     const project = cleanStr(params.project);
     const excludeSessionId = cleanStr(params.excludeSessionId);
     const includeSessionId = cleanStr(params.includeSessionId);
+    const continueSessionId =
+      cleanStr(params.continueSessionId) ??
+      (params.continueAfterReload === true ? (includeSessionId ?? sessionId) : undefined);
     const targetIsAll = rawTarget === "all" || rawTarget === "*";
     const target = targetIsAll ? undefined : rawTarget;
     const all = params.all === true || targetIsAll;
@@ -244,11 +251,12 @@ export function createSessionsHandler(opts: SessionsHandlerOptions = {}): Sessio
         project: record.project,
       };
       try {
+        const shouldContinue = Boolean(continueSessionId && record.sessionId === continueSessionId);
         const ack = await rpcCaller<Record<string, unknown> | null | undefined>(
           record.sessionId,
           "session",
           "reload",
-          { force },
+          { force, ...(shouldContinue ? { continueAfterReload: true } : {}) },
           { timeoutMs },
         );
         const ok = ack?.ok !== false;
@@ -303,6 +311,7 @@ export function createSessionsHandler(opts: SessionsHandlerOptions = {}): Sessio
       all,
       project: project ?? null,
       ...(includeSessionId ? { includeSessionId } : {}),
+      ...(continueSessionId ? { continueSessionId } : {}),
     });
 
     return { ok: true, results };

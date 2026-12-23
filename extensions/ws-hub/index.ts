@@ -30,7 +30,7 @@ import {
   resolveLocalProbeHost,
   resolveReachableUrl,
 } from "../shared/lan-host.js";
-import { hasInteractiveTui, isHeadlessChildSession } from "../shared/live-ctx.js";
+import { hasInteractiveTui, isHeadlessChildSession, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
 import { resolvePiAgentDir } from "../shared/pi-agent-dir.js";
@@ -78,6 +78,76 @@ const DEFAULT_RELOAD_DISPATCH_DELAY_MS = 25;
 const DEFAULT_WAIT_FOR_IDLE_TIMEOUT_MS = 15_000;
 const DEFAULT_PENDING_RELOAD_POLL_MS = 250;
 const DEFAULT_PENDING_RELOAD_IDLE_GRACE_MS = 500;
+const DEFAULT_SELF_RELOAD_CONTINUATION_DELAY_MS = 250;
+const WS_RELOAD_NOTICE_TTL_MS = 60_000;
+const WS_RELOAD_NOTICE_KEY = Symbol.for("pi.wsHub.reloadNotice");
+
+interface WsReloadNoticeEntry {
+  requestedAt: number;
+  triggerTurn: boolean;
+  source: "coms_peer_reload" | "ws_reload";
+}
+
+function getWsReloadNoticeMap(): Map<string, WsReloadNoticeEntry> {
+  const g = globalThis as Record<symbol, unknown>;
+  let map = g[WS_RELOAD_NOTICE_KEY] as Map<string, WsReloadNoticeEntry> | undefined;
+  if (!(map instanceof Map)) {
+    map = new Map<string, WsReloadNoticeEntry>();
+    g[WS_RELOAD_NOTICE_KEY] = map;
+  }
+  return map;
+}
+
+function pruneExpiredWsReloadNotices(map: Map<string, WsReloadNoticeEntry>, now = Date.now()): void {
+  for (const [sid, entry] of map) {
+    if (!entry || typeof entry.requestedAt !== "number" || now - entry.requestedAt > WS_RELOAD_NOTICE_TTL_MS) {
+      map.delete(sid);
+    }
+  }
+}
+
+function markWsReloadNotice(
+  sessionId: string,
+  opts: { triggerTurn: boolean; source: "coms_peer_reload" | "ws_reload" },
+): void {
+  const now = Date.now();
+  const map = getWsReloadNoticeMap();
+  pruneExpiredWsReloadNotices(map, now);
+  const existing = map.get(sessionId);
+  const mergedTriggerTurn = Boolean(existing?.triggerTurn || opts.triggerTurn);
+  const mergedSource: "coms_peer_reload" | "ws_reload" =
+    existing?.source === "coms_peer_reload" || opts.source === "coms_peer_reload"
+      ? "coms_peer_reload"
+      : "ws_reload";
+  map.set(sessionId, { requestedAt: now, triggerTurn: mergedTriggerTurn, source: mergedSource });
+}
+
+function clearWsReloadNotice(sessionId: string | null | undefined): void {
+  if (!sessionId) return;
+  getWsReloadNoticeMap().delete(sessionId);
+}
+
+function peekWsReloadNotice(sessionId: string | null | undefined): WsReloadNoticeEntry | null {
+  if (!sessionId) return null;
+  const now = Date.now();
+  const map = getWsReloadNoticeMap();
+  pruneExpiredWsReloadNotices(map, now);
+  const entry = map.get(sessionId);
+  if (!entry || typeof entry.requestedAt !== "number") return null;
+  return entry;
+}
+
+function consumeWsReloadNotice(sessionId: string | null | undefined): WsReloadNoticeEntry | null {
+  if (!sessionId) return null;
+  const now = Date.now();
+  const map = getWsReloadNoticeMap();
+  const entry = map.get(sessionId);
+  map.delete(sessionId);
+  pruneExpiredWsReloadNotices(map, now);
+  if (!entry || typeof entry.requestedAt !== "number") return null;
+  if (now - entry.requestedAt > WS_RELOAD_NOTICE_TTL_MS) return null;
+  return entry;
+}
 
 export interface WsHubExtensionOptions {
   /** Override brief wait before probing `/api/health` after unexpected disconnect (default 1500ms). */
@@ -104,6 +174,8 @@ export interface WsHubExtensionOptions {
   pendingReloadPollMs?: number;
   /** Optional override for idle grace window before draining a queued reload after async subagents finish (default 500ms). */
   pendingReloadIdleGraceMs?: number;
+  /** Optional override for post-reload continuation follow-up delay after agent-initiated self reload (default 250ms). */
+  selfReloadContinuationDelayMs?: number;
 }
 
 export interface PiWsLockInfo {
@@ -378,6 +450,10 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     0,
     opts.pendingReloadIdleGraceMs ?? DEFAULT_PENDING_RELOAD_IDLE_GRACE_MS,
   );
+  const selfReloadContinuationDelayMs = Math.max(
+    0,
+    opts.selfReloadContinuationDelayMs ?? DEFAULT_SELF_RELOAD_CONTINUATION_DELAY_MS,
+  );
 
   let client: WsHubClient | null = null;
   let activeSessionId: string | null = null;
@@ -394,8 +470,13 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
   let registeredHandlerUnsubs: Array<() => void> = [];
   let inFlightConnect: Promise<WsHubClient | null> | null = null;
   let sessionBusy = false;
-  let pendingInteractiveReload: { force: boolean } | null = null;
+  let pendingInteractiveReload: {
+    force: boolean;
+    triggerTurn: boolean;
+    source: "coms_peer_reload" | "ws_reload";
+  } | null = null;
   let wsReloadDispatched = false;
+  let wsReloadInFlight = false;
   let pendingSupervisedReload = false;
   let reloadDispatchTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingReloadWatchTimer: ReturnType<typeof setInterval> | null = null;
@@ -606,6 +687,15 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     }
   }
 
+  let selfReloadContinuationTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearSelfReloadContinuationTimer(): void {
+    if (selfReloadContinuationTimer) {
+      clearTimeout(selfReloadContinuationTimer);
+      selfReloadContinuationTimer = null;
+    }
+  }
+
   function clearRespawnTimer(): void {
     if (respawnTimer) {
       clearTimeout(respawnTimer);
@@ -765,6 +855,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
 
   registerExtensionRpc("session", "reload", async (params) => {
     const force = params?.force === true;
+    const continueAfterReload = params?.continueAfterReload === true;
     const runningAsyncAgents = countPendingAsyncAgents(lastCtx);
     const busy = isTurnCurrentlyBusy(lastCtx) || runningAsyncAgents > 0;
 
@@ -794,24 +885,32 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       return { ok: false, reloaded: false, reason: "reload_unsupported" };
     }
 
+    const nextTriggerTurn = continueAfterReload || pendingInteractiveReload?.triggerTurn === true;
+    const nextSource: "coms_peer_reload" | "ws_reload" =
+      continueAfterReload || pendingInteractiveReload?.source === "coms_peer_reload"
+        ? "coms_peer_reload"
+        : "ws_reload";
+
     if (busy && !force) {
-      pendingInteractiveReload = { force: false };
+      pendingInteractiveReload = { force: false, triggerTurn: nextTriggerTurn, source: nextSource };
       armPendingReloadWatch();
       log.info("pi_ws_session_reload_queued", {
         sessionId: activeSessionId,
         mode: "reload",
         runningAsyncAgents,
+        continueAfterReload,
+        triggerTurn: nextTriggerTurn,
       });
       return { ok: true, reloaded: true, queued: true, mode: "reload" };
     }
 
-    pendingInteractiveReload = { force };
+    pendingInteractiveReload = { force, triggerTurn: nextTriggerTurn, source: nextSource };
     clearPendingReloadWatch();
     clearReloadDispatchTimer();
     reloadDispatchTimer = setTimeout(() => {
       reloadDispatchTimer = null;
       if (!force && isSessionCurrentlyBusy(lastCtx)) {
-        pendingInteractiveReload = { force: false };
+        pendingInteractiveReload = { force: false, triggerTurn: nextTriggerTurn, source: nextSource };
         armPendingReloadWatch();
         log.info("pi_ws_session_reload_requeued_busy", {
           sessionId: activeSessionId,
@@ -826,6 +925,8 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       sessionId: activeSessionId,
       mode: "reload",
       force,
+      continueAfterReload,
+      triggerTurn: nextTriggerTurn,
     });
     return { ok: true, reloaded: true, queued: false, mode: "reload" };
   });
@@ -834,8 +935,12 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     pi.registerCommand("ws-reload", {
       description: "Internal — ws-hub session reload bridge (reloads extensions cleanly in CommandContext when idle)",
       handler: async (_args: string, ctx: any) => {
-        const force = pendingInteractiveReload?.force === true;
+        const pending = pendingInteractiveReload;
+        const force = pending?.force === true;
+        const triggerTurn = pending?.triggerTurn === true;
+        const source = pending?.source ?? "ws_reload";
         let requeued = false;
+        let markedNoticeSessionId: string | null = null;
         try {
           if (!force && typeof ctx?.waitForIdle === "function") {
             let timer: ReturnType<typeof setTimeout> | null = null;
@@ -866,9 +971,29 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
             return;
           }
           if (typeof ctx?.reload === "function") {
-            const res = await ctx.reload();
-            if (res === false) {
-              log.warn("pi_ws_reload_command_refused", { sessionId: activeSessionId });
+            const targetSessionId = resolveCtxSessionId(ctx) ?? activeSessionId;
+            if (pending && targetSessionId) {
+              markWsReloadNotice(targetSessionId, { triggerTurn, source });
+              markedNoticeSessionId = targetSessionId;
+            }
+            wsReloadInFlight = true;
+            try {
+              const res = await ctx.reload();
+              if (res === false) {
+                if (markedNoticeSessionId) {
+                  clearWsReloadNotice(markedNoticeSessionId);
+                  markedNoticeSessionId = null;
+                }
+                log.warn("pi_ws_reload_command_refused", { sessionId: activeSessionId });
+              }
+            } catch (reloadErr) {
+              if (markedNoticeSessionId) {
+                clearWsReloadNotice(markedNoticeSessionId);
+                markedNoticeSessionId = null;
+              }
+              throw reloadErr;
+            } finally {
+              wsReloadInFlight = false;
             }
           }
         } catch (err: any) {
@@ -1579,7 +1704,12 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     clearRespawnTimer();
     clearReloadDispatchTimer();
     clearPendingReloadWatch();
+    clearSelfReloadContinuationTimer();
     const reason = (event as any)?.reason ?? "startup";
+    const startSessionId = resolveCtxSessionId(ctx) ?? activeSessionId;
+    if (reason !== "reload") {
+      clearWsReloadNotice(startSessionId);
+    }
     if (reason === "new") {
       fallbackSessionId = null;
     }
@@ -1608,6 +1738,83 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
         pi.sendMessage({ customType: "pi-ws-status", content, display: true }, { triggerTurn: false });
       } catch (err: any) {
         log.warn("pi_ws_status_message_failed", { error: err?.message ?? String(err) });
+      }
+    }
+    if (reason === "reload" && !disposed) {
+      const noticeSid = resolveCtxSessionId(ctx) ?? activeSessionId ?? startSessionId;
+      const pendingNotice = peekWsReloadNotice(noticeSid);
+      if (pendingNotice) {
+        const capturedCtx = ctx;
+        const capturedSessionId = noticeSid;
+        selfReloadContinuationTimer = setTimeout(() => {
+          selfReloadContinuationTimer = null;
+          if (disposed || !isLiveExtensionCtx(capturedCtx)) {
+            log.debug("pi_ws_reload_notice_skipped_stale", {
+              sessionId: capturedSessionId,
+              disposed,
+            });
+            return;
+          }
+          const delivered = consumeWsReloadNotice(capturedSessionId);
+          if (!delivered) return;
+          try {
+            if (delivered.triggerTurn) {
+              pi.sendMessage(
+                {
+                  customType: "ws-reload-done",
+                  content: "Runtime reloaded — continue pending work on the new code.",
+                  display: true,
+                  details: { source: delivered.source, triggerTurn: true },
+                },
+                { triggerTurn: true, deliverAs: "followUp" },
+              );
+            } else {
+              pi.sendMessage(
+                {
+                  customType: "ws-reload-done",
+                  content: "Runtime reloaded (extensions refreshed).",
+                  display: true,
+                  details: { source: delivered.source, triggerTurn: false },
+                },
+                { triggerTurn: false },
+              );
+            }
+            log.info("pi_ws_reload_notice_sent", {
+              sessionId: capturedSessionId,
+              source: delivered.source,
+              triggerTurn: delivered.triggerTurn,
+            });
+          } catch (err: any) {
+            log.error("pi_ws_reload_notice_failed", {
+              sessionId: capturedSessionId,
+              source: delivered.source,
+              triggerTurn: delivered.triggerTurn,
+              error: err?.message ?? String(err),
+            });
+          }
+        }, selfReloadContinuationDelayMs);
+        selfReloadContinuationTimer.unref?.();
+      }
+    }
+    if (process.env.PI_PEER_RELOADED === "1" && !disposed) {
+      delete process.env.PI_PEER_RELOADED;
+      const peerSessionId = resolveCtxSessionId(ctx) ?? activeSessionId ?? startSessionId;
+      try {
+        pi.sendMessage(
+          {
+            customType: "ws-reload-done",
+            content: "Runtime reloaded (extensions refreshed).",
+            display: true,
+            details: { source: "supervised_peer_reload", triggerTurn: false },
+          },
+          { triggerTurn: false },
+        );
+        log.info("pi_ws_supervised_peer_reload_notice_sent", { sessionId: peerSessionId });
+      } catch (err: any) {
+        log.warn("pi_ws_supervised_peer_reload_notice_failed", {
+          sessionId: peerSessionId,
+          error: err?.message ?? String(err),
+        });
       }
     }
   });
@@ -1680,6 +1887,11 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     clearRespawnTimer();
     clearReloadDispatchTimer();
     clearPendingReloadWatch();
+    const hadPendingNoticeTimer = selfReloadContinuationTimer !== null;
+    clearSelfReloadContinuationTimer();
+    if (!wsReloadInFlight && !hadPendingNoticeTimer) {
+      clearWsReloadNotice(activeSessionId ?? resolveCtxSessionId(lastCtx));
+    }
     inFlightConnect = null;
     lastHealth = null;
     fallbackSessionId = null;
