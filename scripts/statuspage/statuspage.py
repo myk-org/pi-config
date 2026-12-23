@@ -4301,8 +4301,34 @@ def _local_has_unpushed_commits(repo_path: str, local_sha: str, pr_head: str) ->
     if rc == 0:
         return False
     if rc == 1:
+        shallow_rc, shallow_out, _shallow_err = run(["git", "-C", repo_path, "rev-parse", "--is-shallow-repository"])
+        if shallow_rc != 0:
+            log.warning(
+                "unpushed check inconclusive: could not determine shallow state repo=%s rc=%s",
+                repo_path,
+                shallow_rc,
+            )
+            return False
+        if shallow_out.strip().lower() == "true":
+            reverse_rc, _reverse_out, _reverse_err = run([
+                "git",
+                "-C",
+                repo_path,
+                "merge-base",
+                "--is-ancestor",
+                pr_head,
+                local_sha,
+            ])
+            if reverse_rc == 0:
+                return True
+            log.warning(
+                "unpushed check skipped in shallow repository: local=%s pr_head=%s",
+                local_sha,
+                pr_head,
+            )
+            return False
         return True
-    log.debug(
+    log.warning(
         "unpushed check inconclusive: merge-base local=%s pr_head=%s rc=%s",
         local_sha,
         pr_head,
@@ -4414,10 +4440,18 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
         # The PR's GitHub head is authoritative; local remote-tracking refs can be stale or absent.
         remote_sha = (pr_head or origin_sha) if pr is not None else None
         branch_on_remote = origin_sha is not None or bool(pr_head)
+        unpushed_head = pr_head or (origin_sha or "")
         unpushed = bool(
             pr is not None
             and pr_effective_state not in {"MERGED", "CLOSED"}
-            and _local_has_unpushed_commits(repo_path, wt_sha, pr_head)
+            and _local_has_unpushed_commits(repo_path, wt_sha, unpushed_head)
+        )
+        stale = bool(
+            pr is not None
+            and pr_effective_state not in {"MERGED", "CLOSED"}
+            and unpushed_head
+            and wt_sha != unpushed_head
+            and not unpushed
         )
         if not branch_on_remote:
             reason = "excluded: branch not on remote"
@@ -4440,6 +4474,7 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
             "pr_state": pr_effective_state if pr else None,
             "pr_head": pr_head_raw,
             "unpushed": unpushed,
+            "stale": stale,
             "reason": reason,
             "dirty": dirty,
             "changed_files": changed_files,

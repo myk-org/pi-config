@@ -1637,6 +1637,7 @@ def test_native_stage_members_stale_worktree_is_not_unpushed(tmp_path: Path, mon
     assert member["local_sha"] == wt_sha
     assert member["remote_sha"] == pr_head
     assert member["unpushed"] is False
+    assert member["stale"] is True
     assert member["reason"] == "active"
 
 
@@ -1732,7 +1733,32 @@ def test_native_stage_members_falls_back_to_origin_when_pr_head_is_missing(
 
     assert member["remote_sha"] == head
     assert member["unpushed"] is False
+    assert member["stale"] is False
     assert member["reason"] == "active"
+
+
+def test_native_stage_members_falls_back_to_origin_for_unpushed_when_pr_head_is_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a PR head, the origin ref can still prove the local worktree has unpushed commits."""
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    wt_dir, _wt_sha = _add_native_worktree(repo_dir, "feat/origin-fallback-ahead", "wt-origin-fallback-ahead")
+    local_sha = _commit_in_worktree(wt_dir, "local.txt", "local only\n", "local commit not on origin")
+    _git_run(repo_dir, "update-ref", "refs/remotes/origin/feat/origin-fallback-ahead", head)
+
+    member = _native_member_for_branch(
+        repo_dir,
+        monkeypatch,
+        "feat/origin-fallback-ahead",
+        [_pr_summary(2084, "feat/origin-fallback-ahead", "")],
+    )
+
+    assert member["local_sha"] == local_sha
+    assert member["remote_sha"] == head
+    assert member["unpushed"] is True
+    assert member["stale"] is False
+    assert member["reason"] == "excluded: unpushed commits"
 
 
 def _native_stage_pr_head_ready_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
@@ -1748,6 +1774,7 @@ def _native_stage_pr_head_ready_payload(tmp_path: Path, monkeypatch: pytest.Monk
     )
     assert member["local_sha"] != member["remote_sha"]
     assert member["unpushed"] is False
+    assert member["stale"] is True
     assert member["reason"] == "active"
 
     out_dir = tmp_path / "out"
@@ -1821,6 +1848,46 @@ def test_native_stage_pr_head_passes_verify_statuspage(tmp_path: Path, monkeypat
 
     _rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-verify", data)
     assert verify_rc == 0
+
+
+def test_local_has_unpushed_commits_shallow_clone_does_not_block(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Shallow ancestry is inconclusive, so it must not create a false unpushed blocker."""
+
+    def fake_run(cmd: list[str], timeout: int = 120, stdin: str | None = None, cwd: str | None = None) -> Any:
+        _ = timeout, stdin, cwd
+        if "cat-file" in cmd:
+            return 0, "", ""
+        if "merge-base" in cmd:
+            return 1, "", ""
+        if "rev-parse" in cmd and "--is-shallow-repository" in cmd:
+            return 0, "true\n", ""
+        return 1, "", ""
+
+    monkeypatch.setattr(sp, "run", fake_run)
+    with caplog.at_level(logging.WARNING, logger="statuspage"):
+        assert sp._local_has_unpushed_commits("/repo", "1" * 40, "2" * 40) is False
+    assert any("shallow repository" in rec.getMessage() for rec in caplog.records)
+
+
+def test_local_has_unpushed_commits_warns_on_ancestry_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Unexpected git ancestry failures are surfaced at warning level and fail open."""
+
+    def fake_run(cmd: list[str], timeout: int = 120, stdin: str | None = None, cwd: str | None = None) -> Any:
+        _ = timeout, stdin, cwd
+        if "cat-file" in cmd:
+            return 0, "", ""
+        if "merge-base" in cmd:
+            return 128, "", "fatal: bad revision"
+        return 1, "", ""
+
+    monkeypatch.setattr(sp, "run", fake_run)
+    with caplog.at_level(logging.WARNING, logger="statuspage"):
+        assert sp._local_has_unpushed_commits("/repo", "1" * 40, "2" * 40) is False
+    assert any("merge-base" in rec.getMessage() for rec in caplog.records)
 
 
 @contextlib.contextmanager
