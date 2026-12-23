@@ -62,6 +62,7 @@ import { readGlobalAfkPresence, resolveGlobalAfkFilePath } from "../extensions/s
 import { createLogger } from "../extensions/shared/logger.ts";
 import { extractAgentDirFromArgv, normalizeAgentDir } from "../extensions/shared/pi-agent-dir-parser.mjs";
 import { MIN_PI_VERSION, getPiVersion } from "../extensions/shared/pi-version.ts";
+import { hasRequireBeforeWork, readFrontmatterBlock } from "../extensions/shared/skill-frontmatter.ts";
 import { tryResolveTargetPeerImageSync } from "../extensions/shared/podman-image-target.ts";
 import {
   buildRemoteMachineImageStatusView,
@@ -2624,40 +2625,11 @@ export function collectTrail(cwd: string, sessionParam: string | null = null) {
 }
 
 function isSkillContentAdopted(content: string): boolean {
-  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content);
+  const match = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content);
   return match !== null && match[1].split(/\r?\n/).some((line) => SKILL_MAINTENANCE_MARKER_RE.test(line));
 }
 
-export function isSkillRequireBeforeWork(content: string): boolean {
-  const match = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content);
-  if (!match) return false;
-  let result = false;
-  for (const line of match[1].split(/\r?\n/)) {
-    const keyMatch = /^require-before-work[ \t]*:[ \t]*(.*)$/.exec(line);
-    if (!keyMatch) continue;
-    const raw = keyMatch[1].trim();
-    let val: string;
-    if (raw.startsWith('"') || raw.startsWith("'")) {
-      const quote = raw[0];
-      const closeIdx = raw.indexOf(quote, 1);
-      if (closeIdx === -1) {
-        result = false;
-        continue;
-      }
-      const trailing = raw.slice(closeIdx + 1).trim();
-      if (trailing !== "" && !trailing.startsWith("#")) {
-        result = false;
-        continue;
-      }
-      val = raw.slice(1, closeIdx);
-    } else {
-      const commentIdx = raw.search(/[ \t]+#/);
-      val = (commentIdx >= 0 ? raw.slice(0, commentIdx) : raw).trim();
-    }
-    result = val.toLowerCase() === "true";
-  }
-  return result;
-}
+export { hasRequireBeforeWork as isSkillRequireBeforeWork };
 
 function isPackageSkillRealPath(realFile: string, realPackageSkillsDir: string): boolean {
   const normalized = realFile.replace(/\\/g, "/");
@@ -2716,7 +2688,7 @@ export function collectSkills(deps: PidashApiDeps, cwd: string) {
       let content: string;
       try {
         if (!fs.statSync(skillFile).isFile()) continue;
-        content = readFrontmatterPrefix(skillFile);
+        content = readFrontmatterBlock(skillFile);
       } catch {
         continue;
       }
@@ -2724,7 +2696,7 @@ export function collectSkills(deps: PidashApiDeps, cwd: string) {
       const isPkg = root.origin === "package" || isPackageSkillRealPath(realSkillFile, realPackageSkillsDir);
       const adoptable = !isPkg;
       const adopted = adoptable && isSkillContentAdopted(content);
-      const requireBeforeWork = isSkillRequireBeforeWork(content);
+      const requireBeforeWork = hasRequireBeforeWork(content);
       byName.set(entry.name, {
         name: entry.name,
         scope: root.scope,

@@ -60,7 +60,7 @@ pi-config/
 │   │   ├── cron.ts                   # /cron scheduled tasks and session/project scope handling
 │   │   ├── dreaming.ts              # Background memory consolidation (inspired by OpenClaw) + memory_dream tool
 │   │   ├── skill-maintenance.ts     # /adopt-skill + skill_adopt tool, marked-skill write guard, in-turn nudge, provenance + one-line notice, silent procedure-candidates.jsonl Dreaming queue (#1582, #1636)
-│   │   ├── mandatory-skills.ts      # Opt-in mandatory skill gate (`require-before-work: true` frontmatter, work-starting tool block until read via canonical `realpath`, exemptions, and session/compaction resets; #2058)
+│   │   ├── mandatory-skills.ts      # Opt-in mandatory skill gate (`require-before-work: true` frontmatter, work-starting + mutating bash block until full instruction line coverage is read via canonical `realpath`, exemptions, cached discovery, and session/compaction resets; #2058)
 │   │   ├── bash-policy.ts           # Deep bash enforcement policy — unified shell lexing/scanning, DANGEROUS_RULES, Stage-A deterministic mechanics (`evaluateBashStageA`) and Stage-B static checks (`evaluateBashStageBStatic`, `handleDecisionFlaggedDangerousBash`)
 │   │   ├── bash-decision-stage.ts   # 2-stage bash security coordinator (Stage A deterministic context + escaping-symlink map; Stage B 1-call bundled 5-question decision model with automatic static fallback & attribution) (#1856, #1927)
 │   │   ├── enforcement.ts           # Thin enforcement hook adapter over bash-decision-stage.ts, bash-policy.ts, restricted-folders.ts, cwd-boundary.ts, tool-permissions.ts, enforcement-rules.ts, and pi-config-review-state.ts
@@ -193,6 +193,7 @@ pi-config/
 │   │   ├── file-lock.ts             # Shared cross-process file/dir locking + syncSleep
 │   │   ├── pi-agent-dir.ts          # resolvePiAgentDir, extractAgentDirFromArgv, normalizeAgentDir, withPropagatedPiAgentDirEnv helpers (Pi 1.7.0 `--agent-dir` + `PI_CODING_AGENT_DIR`, used by restore-default-model, last-thinking-level, session-search, openai-compatible-discovery, subagent-child-spec, coms-wrapper)
 │   │   ├── pi-version.ts            # Shared process-authoritative MIN_PI_VERSION floor check, semver comparison, per-process caching, and assertMinPiVersionOnLoad() guard across all standalone extensions
+│   │   ├── skill-frontmatter.ts     # Shared zero-dep (`node:fs` only) chunked YAML frontmatter reader (`readFrontmatterBlock`, up to 256 KiB), `hasRequireBeforeWork`, and `getSkillInstructionLineRange` shared by `mandatory-skills.ts` and `scripts/pidash-api.ts` (#2058)
 │   │   ├── pi-upstream-workarounds.ts # Temporary Pi 1.7.0 workarounds (non-overflow HTTP/quota/TPM compaction guard + codemode unfinished-call warning notice; TODO(pi-upstream) revert tags, #1578)
 │   │   ├── pi-agent-dir-parser.mjs  # Shared value-aware `--agent-dir` argv parser & tilde/path normalizer (consumed by pi-agent-dir.ts and scripts/coms-peer-supervisor.mjs; typed via pi-agent-dir-parser.d.mts)
 │   │   ├── redaction-spans.ts       # Bounded span-based redaction utilities (`addRedactionSpan`, `collectRegexMatches`, `renderRedactionSpans`, surrogate-pair-safe advance) shared by secret-obfuscation & skill-maintenance (#1582)
@@ -212,6 +213,7 @@ pi-config/
 │   │   ├── ws-hub-protocol.ts       # Shared pi-ws-server wire protocol types, frame validation, and remote-caller redaction (#1889)
 │   │   ├── ws-hub-client.ts         # Reconnecting WsHub WebSocket client for `/ws/peer` and `/ws/client` (hello handshake, session updates, RPC, events) (#1889)
 │   │   ├── thinking-levels.ts       # Zero-dependency canonical Pi thinking levels (`THINKING_LEVELS`, `ThinkingLevel`, `isThinkingLevel`) shared across settings, frontmatter, subagents, providers, and TUI (#1657)
+│   │   ├── skill-frontmatter.ts     # Shared zero-dep YAML frontmatter block reader & `require-before-work` parser shared by `mandatory-skills.ts` and `scripts/pidash-api.ts` (#2058)
 │   │   ├── widget-visibility.ts     # Shared collapse/expand widget state (expanded/collapsed, header-always-visible), globalThis reload persistence, shortcut validation/registration, and ui:toggle-all-widgets bridge
 │   │   └── ui/                      # Shared UI components, canonical dark theme CSS (`theme-tokens.css` shared by pidash-ui, pidiff-ui, and statuspage), and browser helpers (cn, createBrowserLogger, useSharedWebSocket)
 │   └── providers/                  # Default model restore, thinking-level persistence & opt-in backup-model failover extension

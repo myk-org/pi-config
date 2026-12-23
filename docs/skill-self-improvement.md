@@ -119,10 +119,13 @@ require-before-work: true
 - **Zero-cost no-op when unused:** if no loaded skill sets `require-before-work: true`, the gate exits
   immediately without blocking any tool.
 - **Blocks work-starting tools until read:** once one or more loaded skills opt in, `edit`, `write`,
-  `subagent`, `TaskCreate`, and `TaskBulkCreate` are blocked until every opted-in skill has been
-  successfully read via `read` in the current session.
-- **Symlink-safe and failure-safe:** reads are matched against the skill file's canonical `realpath` so
-  symlinked paths unlock reliably; failed or errored `read` calls never unlock the gate.
+  mutating `bash` commands, `subagent`, `TaskCreate`, and `TaskBulkCreate` are blocked until every
+  opted-in skill has been read in full via `read` in the current session (read-only `bash` commands
+  remain unblocked).
+- **Symlink-safe, full-read, and failure-safe:** reads are matched against the skill file's canonical
+  `realpath` so symlinked paths unlock reliably; partial or truncated `read` calls must cover the
+  skill's full instructions (across one or more reads) before unlocking, and failed or errored `read`
+  calls never unlock the gate.
 
 ### Exemptions
 

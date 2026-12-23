@@ -2304,4 +2304,38 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(skills.requireBeforeWorkCount, 2);
     assert.deepEqual(skills.requireBeforeWork, ["release-checklist", "team-workflow"]);
   });
+
+  it("detects requireBeforeWork on /api/skills when frontmatter exceeds 8,192 bytes (#2058)", async () => {
+    const repoDir = path.join(tmpRoot, "proj-skills-large-fm-rbw");
+    fs.mkdirSync(path.join(repoDir, ".pi", "skills", "long-meta-skill"), { recursive: true });
+    const padding = `# ${"x".repeat(100)}\n`.repeat(95); // > 9.5 KiB before closing delimiter
+    const content = `---\nname: long-meta-skill\n${padding}require-before-work: true\n---\n\n# Body\n`;
+    assert.ok(Buffer.byteLength(content, "utf8") > 8_192, "fixture frontmatter should exceed 8 KiB");
+    fs.writeFileSync(path.join(repoDir, ".pi", "skills", "long-meta-skill", "SKILL.md"), content);
+
+    const router = createPidashApiRouter(makeBaseDeps(tmpRoot));
+    const skills = (await invokeRouter(router, { urlPath: `/api/skills?cwd=${encodeURIComponent(repoDir)}` })).response.json();
+
+    const entry = skills.loaded.find((s: any) => s.name === "long-meta-skill");
+    assert.ok(entry, "expected long-meta-skill in loaded skills");
+    assert.equal(entry.requireBeforeWork, true);
+    assert.equal(skills.requireBeforeWorkCount, 1);
+    assert.deepEqual(skills.requireBeforeWork, ["long-meta-skill"]);
+  });
+
+  it("detects adopted on /api/skills when frontmatter exceeds 8,192 bytes (#2058)", async () => {
+    const repoDir = path.join(tmpRoot, "proj-skills-large-fm-adopted");
+    fs.mkdirSync(path.join(repoDir, ".pi", "skills", "long-meta-skill"), { recursive: true });
+    const padding = `# ${"x".repeat(100)}\n`.repeat(95); // > 9.5 KiB before closing delimiter
+    const content = `---\nname: long-meta-skill\n${padding}skill-maintenance: auto\n---\n\n# Body\n`;
+    assert.ok(Buffer.byteLength(content, "utf8") > 8_192, "fixture frontmatter should exceed 8 KiB");
+    fs.writeFileSync(path.join(repoDir, ".pi", "skills", "long-meta-skill", "SKILL.md"), content);
+
+    const router = createPidashApiRouter(makeBaseDeps(tmpRoot));
+    const skills = (await invokeRouter(router, { urlPath: `/api/skills?cwd=${encodeURIComponent(repoDir)}` })).response.json();
+
+    const entry = skills.loaded.find((s: any) => s.name === "long-meta-skill");
+    assert.ok(entry, "expected long-meta-skill in loaded skills");
+    assert.equal(entry.adopted, true);
+  });
 });

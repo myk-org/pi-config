@@ -2,19 +2,29 @@
  * Opt-in mandatory skill gate (`require-before-work: true`, issue #2058).
  */
 
-import { afterEach, describe, it } from "node:test";
+import { afterEach, describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
 import {
   formatMandatorySkillBlockReason,
   hasRequireBeforeWork,
+  intervalsCoverRange,
   invalidateMandatorySkillsCache,
+  isReadOnlyBashCommand,
   isSkillRequireBeforeWork,
+  mergeLineIntervals,
+  readFrontmatterBlock,
   registerMandatorySkills,
 } from "../../../extensions/orchestrator/mandatory-skills.js";
+import {
+  FRONTMATTER_CHUNK_BYTES,
+  getSkillInstructionLineRange,
+} from "../../../extensions/shared/skill-frontmatter.js";
 import { getPiLogPath, setLogLevelPin } from "../../../extensions/shared/file-logger.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 
@@ -63,7 +73,33 @@ function makeSkillCommand(name: string, filePath: string): Record<string, unknow
   };
 }
 
-function createMockPi(getCommandsImpl: () => unknown[]) {
+function makeLinkedWorktreeProject(): {
+  mainRoot: string;
+  worktreeCwd: string;
+  skillPath: string;
+} {
+  const mainRoot = tempDir("mandatory-skills-main-");
+  const wtParent = tempDir("mandatory-skills-wt-");
+  const worktreeCwd = path.join(wtParent, "linked");
+  const gitEnv = isolatedGitEnv();
+
+  fs.mkdirSync(path.join(mainRoot, "src"), { recursive: true });
+  fs.writeFileSync(path.join(mainRoot, "src", "app.ts"), "export const v = 1;\n", "utf8");
+  execFileSync("git", ["init", "-q"], { cwd: mainRoot, env: gitEnv });
+  execFileSync("git", ["add", "."], { cwd: mainRoot, env: gitEnv });
+  execFileSync("git", ["commit", "-q", "-m", "initial commit"], { cwd: mainRoot, env: gitEnv });
+  execFileSync("git", ["worktree", "add", "-q", "-b", "wt-branch", worktreeCwd], {
+    cwd: mainRoot,
+    env: gitEnv,
+  });
+
+  const skillsRoot = path.join(worktreeCwd, ".pi", "skills");
+  fs.mkdirSync(skillsRoot, { recursive: true });
+  const skillPath = writeSkill(skillsRoot, "team-workflow", requiredSkillContent("team-workflow"));
+  return { mainRoot, worktreeCwd, skillPath };
+}
+
+function createMockPi(getCommandsImpl?: () => unknown[]) {
   const handlers = new Map<string, Array<(...args: any[]) => any>>();
   const pi: any = {
     on(event: string, fn: (...args: any[]) => any) {
@@ -71,7 +107,7 @@ function createMockPi(getCommandsImpl: () => unknown[]) {
       list.push(fn);
       handlers.set(event, list);
     },
-    getCommands: getCommandsImpl,
+    ...(getCommandsImpl ? { getCommands: getCommandsImpl } : {}),
   };
   const emit = (event: string, payload: any, ctx: any = {}) => {
     let last: any;
@@ -194,8 +230,14 @@ describe("registerMandatorySkills", () => {
     const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
     registerParent(pi);
 
-    for (const toolName of ["read", "trail_find_code", "coms_send", "ask_user", "bash"]) {
-      const res = emit("tool_call", { toolName, toolCallId: `tc-${toolName}`, input: { path: "README.md" } }, { cwd });
+    for (const [toolName, input] of [
+      ["read", { path: "README.md" }],
+      ["trail_find_code", { query: "routing" }],
+      ["coms_send", { to: "peer-a", message: "hello" }],
+      ["ask_user", { question: "continue?" }],
+      ["bash", { command: "git status" }],
+    ] as ReadonlyArray<[string, Record<string, unknown>]>) {
+      const res = emit("tool_call", { toolName, toolCallId: `tc-${toolName}`, input }, { cwd });
       assert.equal(res, undefined, `${toolName} should not be blocked`);
     }
   });
@@ -466,5 +508,602 @@ describe("registerMandatorySkills", () => {
       const logText = fs.readFileSync(logPath, "utf8");
       assert.match(logText, /mandatory_skill_frontmatter_unreadable/);
     });
+  });
+
+  // ── Qodo #1: Mutating vs Read-Only Bash ──────────────────────────────────
+
+  it("blocks mutating bash commands while mandatory skill is unread", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "team-workflow", requiredSkillContent("team-workflow"));
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
+    registerParent(pi);
+
+    const blocked = [
+      "echo x > src/app.ts",
+      "touch src/app.ts",
+      "git commit -m test",
+      "echo hi >> out.txt",
+      "echo hi >| out.txt",
+      "echo hi &> out.txt",
+      "git status > /dev/null.txt",
+      "cat a.txt | tee b.txt",
+      "rm -f old.txt",
+      "git branch new-branch",
+      "git branch -d old-branch",
+      "git tag v1.0.0",
+      "git remote add origin https://example.com/repo.git",
+      "git config user.name foo",
+      "find . -name '*.tmp' -delete",
+      "find . -exec rm {} +",
+      "sed -i 's/a/b/' file.ts",
+      "sed -Ei 's/a/b/' file.ts",
+      "sed --in-place=.bak 's/a/b/' file.ts",
+      "gh pr create --title test",
+      "gh api -X POST repos/org/repo/issues",
+      "gh api repos/org/repo/issues -f title=hi",
+      "bash -c 'ls'",
+      "eval 'ls'",
+      "find . | xargs rm",
+      "echo $(touch pwned)",
+      "cat <(rm -rf /tmp/x)",
+      "cat >(cat > out.txt)",
+      "npm test",
+    ];
+    for (const command of blocked) {
+      const res = emit("tool_call", { toolName: "bash", toolCallId: "tc-mut", input: { command } }, { cwd });
+      assert.equal(res?.block, true, `expected mutating bash blocked: ${command}`);
+    }
+  });
+
+  it("allows read-only bash commands while mandatory skill is unread", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "team-workflow", requiredSkillContent("team-workflow"));
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
+    registerParent(pi);
+
+    const allowed = [
+      "ls",
+      "git status",
+      "rg foo",
+      "git log -n 5 --oneline",
+      "git -C . --no-pager diff --stat",
+      "git branch --show-current 2>/dev/null",
+      "git tag -l 'v*'",
+      "git remote -v",
+      "git config --get user.name",
+      "rg -n foo src/ | head -n 20",
+      "rtk git status >/dev/null 2>&1",
+      "env FOO=1 timeout 5 ls -la",
+      "gh pr view 123",
+      "gh api -X GET repos/org/repo/pulls",
+      "find . -maxdepth 2 -name '*.ts'",
+      "sed -n '1,10p' README.md",
+      "echo 'hello > world'",
+      "echo $(git rev-parse --short HEAD)",
+    ];
+    for (const command of allowed) {
+      const res = emit("tool_call", { toolName: "bash", toolCallId: "tc-ro", input: { command } }, { cwd });
+      assert.equal(res, undefined, `expected read-only bash allowed: ${command}`);
+    }
+  });
+
+  it("unlocks mutating bash commands after mandatory skill is read", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "team-workflow", requiredSkillContent("team-workflow"));
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
+    registerParent(pi);
+
+    assert.equal(
+      emit("tool_call", { toolName: "bash", toolCallId: "tc-before", input: { command: "touch src/app.ts" } }, { cwd })?.block,
+      true,
+    );
+
+    emit("tool_call", { toolName: "read", toolCallId: "rc-full", input: { path: skillPath } }, { cwd });
+    emit("tool_result", { toolName: "read", toolCallId: "rc-full", input: { path: skillPath }, isError: false }, { cwd });
+
+    for (const command of ["touch src/app.ts", "echo x > src/app.ts", "git commit -m test"]) {
+      assert.equal(
+        emit("tool_call", { toolName: "bash", toolCallId: "tc-after", input: { command } }, { cwd }),
+        undefined,
+        `expected unlocked bash command: ${command}`,
+      );
+    }
+  });
+
+  // ── Qodo #2: Partial Read Coverage Tracking ──────────────────────────────
+
+  it("keeps gate locked when reading only line 1 of mandatory skill", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const multiLineSkill = [
+      "---",
+      "name: team-workflow",
+      "require-before-work: true",
+      "---",
+      "",
+      "# Team Workflow",
+      "Step 1: Inspect changes.",
+      "Step 2: Run unit tests.",
+      "Step 3: Verify docs.",
+    ].join("\n");
+    const skillPath = writeSkill(skillsRoot, "team-workflow", multiLineSkill);
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
+    registerParent(pi);
+
+    emit("tool_call", { toolName: "read", toolCallId: "r-line1", input: { path: skillPath, offset: 1, limit: 1 } }, { cwd });
+    emit(
+      "tool_result",
+      {
+        toolName: "read",
+        toolCallId: "r-line1",
+        input: { path: skillPath, offset: 1, limit: 1 },
+        isError: false,
+        content: [{ type: "text", text: "---" }],
+      },
+      { cwd },
+    );
+
+    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "e-line1", input: { path: "src/a.ts" } }, { cwd })?.block, true);
+  });
+
+  it("keeps gate locked when mandatory skill read is truncated by details", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const multiLineSkill = [
+      "---",
+      "name: team-workflow",
+      "require-before-work: true",
+      "---",
+      "",
+      "# Team Workflow",
+      "Step 1: Inspect changes.",
+      "Step 2: Run unit tests.",
+      "Step 3: Verify docs.",
+      "Step 4: Open pull request.",
+    ].join("\n");
+    const skillPath = writeSkill(skillsRoot, "team-workflow", multiLineSkill);
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
+    registerParent(pi);
+
+    emit("tool_call", { toolName: "read", toolCallId: "r-trunc", input: { path: skillPath, offset: 1 } }, { cwd });
+    emit(
+      "tool_result",
+      {
+        toolName: "read",
+        toolCallId: "r-trunc",
+        input: { path: skillPath, offset: 1 },
+        isError: false,
+        details: { truncation: { truncated: true, outputLines: 2, totalLines: 10 } },
+      },
+      { cwd },
+    );
+    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "e-trunc", input: { path: "src/a.ts" } }, { cwd })?.block, true);
+
+    emit("tool_call", { toolName: "read", toolCallId: "r-exceeds", input: { path: skillPath, offset: 6 } }, { cwd });
+    emit(
+      "tool_result",
+      {
+        toolName: "read",
+        toolCallId: "r-exceeds",
+        input: { path: skillPath, offset: 6 },
+        isError: false,
+        details: { truncation: { firstLineExceedsLimit: true } },
+      },
+      { cwd },
+    );
+    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "e-exceeds", input: { path: "src/a.ts" } }, { cwd })?.block, true);
+  });
+
+  it("keeps gate locked when mandatory skill read contains a truncation notice", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const multiLineSkill = [
+      "---",
+      "name: team-workflow",
+      "require-before-work: true",
+      "---",
+      "",
+      "# Team Workflow",
+      "Step 1: Inspect changes.",
+      "Step 2: Run unit tests.",
+      "Step 3: Verify docs.",
+      "Step 4: Open pull request.",
+    ].join("\n");
+    const skillPath = writeSkill(skillsRoot, "team-workflow", multiLineSkill);
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
+    registerParent(pi);
+
+    emit("tool_call", { toolName: "read", toolCallId: "r-showing", input: { path: skillPath } }, { cwd });
+    emit(
+      "tool_result",
+      {
+        toolName: "read",
+        toolCallId: "r-showing",
+        input: { path: skillPath },
+        isError: false,
+        content: [{ type: "text", text: "---\nname: team-workflow\n\n[Showing lines 1-2 of 10. Use offset=3 to continue.]" }],
+      },
+      { cwd },
+    );
+    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "e-showing", input: { path: "src/a.ts" } }, { cwd })?.block, true);
+
+    emit("tool_call", { toolName: "read", toolCallId: "r-more", input: { path: skillPath, offset: 3 } }, { cwd });
+    emit(
+      "tool_result",
+      {
+        toolName: "read",
+        toolCallId: "r-more",
+        input: { path: skillPath, offset: 3 },
+        isError: false,
+        content: [{ type: "text", text: "require-before-work: true\n---\n\n[6 more lines in file. Use offset=5 to continue.]" }],
+      },
+      { cwd },
+    );
+    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "e-more", input: { path: "src/a.ts" } }, { cwd })?.block, true);
+  });
+
+  it("unlocks gate once chunked reads merge to cover all instruction lines", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const multiLineSkill = [
+      "---",
+      "name: team-workflow",
+      "require-before-work: true",
+      "---",
+      "",
+      "# Team Workflow",
+      "Step 1: Inspect changes.",
+      "Step 2: Run unit tests.",
+      "Step 3: Verify docs.",
+    ].join("\n");
+    const skillPath = writeSkill(skillsRoot, "team-workflow", multiLineSkill);
+    assert.deepEqual(getSkillInstructionLineRange(skillPath), {
+      totalLines: 9,
+      bodyStartLine: 6,
+      bodyEndLine: 9,
+    });
+
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
+    registerParent(pi);
+
+    emit("tool_call", { toolName: "read", toolCallId: "r-chunk-1", input: { path: skillPath, offset: 1, limit: 4 } }, { cwd });
+    emit(
+      "tool_result",
+      {
+        toolName: "read",
+        toolCallId: "r-chunk-1",
+        input: { path: skillPath, offset: 1, limit: 4 },
+        isError: false,
+      },
+      { cwd },
+    );
+    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "e-chunk-1", input: { path: "src/a.ts" } }, { cwd })?.block, true);
+
+    emit("tool_call", { toolName: "read", toolCallId: "r-chunk-2", input: { path: skillPath, offset: 5, limit: 10 } }, { cwd });
+    emit(
+      "tool_result",
+      {
+        toolName: "read",
+        toolCallId: "r-chunk-2",
+        input: { path: skillPath, offset: 5, limit: 10 },
+        isError: false,
+      },
+      { cwd },
+    );
+    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "e-chunk-2", input: { path: "src/a.ts" } }, { cwd }), undefined);
+  });
+
+  it("keeps gate locked when read offset skips early instruction lines", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const multiLineSkill = [
+      "---",
+      "name: team-workflow",
+      "require-before-work: true",
+      "---",
+      "",
+      "# Team Workflow",
+      "Step 1: Inspect changes.",
+      "Step 2: Run unit tests.",
+      "Step 3: Verify docs.",
+    ].join("\n");
+    const skillPath = writeSkill(skillsRoot, "team-workflow", multiLineSkill);
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
+    registerParent(pi);
+
+    // Skipping lines 6-7 (bodyStartLine is 6) must keep gate locked
+    emit("tool_call", { toolName: "read", toolCallId: "r-tail", input: { path: skillPath, offset: 8 } }, { cwd });
+    emit("tool_result", { toolName: "read", toolCallId: "r-tail", input: { path: skillPath, offset: 8 }, isError: false }, { cwd });
+    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "e-tail", input: { path: "src/a.ts" } }, { cwd })?.block, true);
+
+    // Reading the skipped lines 6-7 completes coverage [6, 9] and unlocks
+    emit("tool_call", { toolName: "read", toolCallId: "r-head-body", input: { path: skillPath, offset: 6, limit: 2 } }, { cwd });
+    emit(
+      "tool_result",
+      { toolName: "read", toolCallId: "r-head-body", input: { path: skillPath, offset: 6, limit: 2 }, isError: false },
+      { cwd },
+    );
+    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "e-complete", input: { path: "src/a.ts" } }, { cwd }), undefined);
+  });
+
+  // ── Qodo #3: Frontmatter > 8,192 bytes ───────────────────────────────────
+
+  it("enforces mandatory skill whose YAML frontmatter exceeds 8,192 bytes", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const padding = `# ${"a".repeat(100)}\n`.repeat(100); // > 10 KB before require-before-work
+    const largeFrontmatter = `---\nname: long-meta-skill\ndescription: Skill with large metadata\n${padding}require-before-work: true\n---\n\n# Long Meta Skill\nFollow all checklist items.\n`;
+    const skillPath = writeSkill(skillsRoot, "long-meta-skill", largeFrontmatter);
+
+    const block = readFrontmatterBlock(skillPath);
+    assert.ok(Buffer.byteLength(block, "utf8") > FRONTMATTER_CHUNK_BYTES, "expected frontmatter block > 8 KiB");
+    assert.equal(hasRequireBeforeWork(block), true);
+    assert.equal(isSkillRequireBeforeWork(skillPath), true);
+
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("long-meta-skill", skillPath)]);
+    registerParent(pi);
+
+    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "tc-large-1", input: { path: "src/a.ts" } }, { cwd })?.block, true);
+
+    emit("tool_call", { toolName: "read", toolCallId: "rc-large", input: { path: skillPath } }, { cwd });
+    emit("tool_result", { toolName: "read", toolCallId: "rc-large", input: { path: skillPath }, isError: false }, { cwd });
+
+    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "tc-large-2", input: { path: "src/a.ts" } }, { cwd }), undefined);
+  });
+
+  it("stops reading after first 8,192-byte chunk for files without frontmatter", () => {
+    const { cwd } = makeProject();
+    const plainPath = path.join(cwd, "plain.md");
+    fs.writeFileSync(plainPath, "plain body\n".repeat(2_000), "utf8");
+
+    const block = readFrontmatterBlock(plainPath);
+    assert.equal(Buffer.byteLength(block, "utf8"), FRONTMATTER_CHUNK_BYTES);
+    assert.equal(hasRequireBeforeWork(block), false);
+  });
+
+  // ── Qodo #4: Retain Last Known Mandatory Skills on Transient Errors ──────
+
+  it("retains last known mandatory skills when pi.getCommands() transiently throws", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "team-workflow", requiredSkillContent("team-workflow"));
+    let shouldThrow = false;
+    const { pi, emit } = createMockPi(() => {
+      if (shouldThrow) throw new Error("transient command registry error");
+      return [makeSkillCommand("team-workflow", skillPath)];
+    });
+    registerParent(pi);
+
+    inTempLogHome("sess-transient-err", () => {
+      // Initial discovery succeeds -> blocks edit
+      assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "tc-1", input: { path: "src/a.ts" } }, { cwd })?.block, true);
+
+      // Transient error -> retains last known mandatory skills and keeps blocking
+      shouldThrow = true;
+      assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "tc-2", input: { path: "src/a.ts" } }, { cwd })?.block, true);
+
+      const logPath = getPiLogPath("mandatory-skills");
+      assert.ok(logPath && fs.existsSync(logPath));
+      const logText = fs.readFileSync(logPath, "utf8");
+      assert.match(logText, /mandatory_skills_commands_failed/);
+      assert.match(logText, /"retainedCount":1/);
+    });
+  });
+
+  it("fails open with warning log when pi.getCommands() throws on initial discovery", () => {
+    const { cwd } = makeProject();
+    const { pi, emit } = createMockPi(() => {
+      throw new Error("initial failure");
+    });
+    registerParent(pi);
+
+    inTempLogHome("sess-init-err", () => {
+      assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "tc-init-err", input: { path: "src/a.ts" } }, { cwd }), undefined);
+
+      const logPath = getPiLogPath("mandatory-skills");
+      assert.ok(logPath && fs.existsSync(logPath));
+      const logText = fs.readFileSync(logPath, "utf8");
+      assert.match(logText, /mandatory_skills_commands_failed/);
+      assert.match(logText, /"retainedCount":0/);
+    });
+  });
+
+  it("fails open with warning log when pi.getCommands is missing", () => {
+    const { cwd } = makeProject();
+    const { pi, emit } = createMockPi(undefined);
+    registerParent(pi);
+
+    inTempLogHome("sess-missing-get-commands", () => {
+      assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "tc-no-fn", input: { path: "src/a.ts" } }, { cwd }), undefined);
+
+      const logPath = getPiLogPath("mandatory-skills");
+      assert.ok(logPath && fs.existsSync(logPath));
+      const logText = fs.readFileSync(logPath, "utf8");
+      assert.match(logText, /mandatory_skills_commands_unavailable/);
+    });
+  });
+
+  // ── Qodo #5: Zero Per-Call FS Scans Within Turn & Turn/Edit Invalidation ─
+
+  it("performs zero additional fs.statSync calls within a turn when no skill opts in", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "lint-guide", plainSkillContent("lint-guide"));
+    const commands = [makeSkillCommand("lint-guide", skillPath)];
+    const { pi, emit } = createMockPi(() => commands);
+    registerParent(pi);
+
+    // Prime initial discovery cache
+    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "tc-prime", input: { path: "src/a.ts" } }, { cwd }), undefined);
+
+    const statSpy = mock.method(fs, "statSync");
+    try {
+      for (const [toolName, input] of [
+        ["edit", { path: "src/a.ts" }],
+        ["write", { path: "src/b.ts", content: "export {};\n" }],
+        ["subagent", { agent: "ts-expert", task: "check types" }],
+        ["TaskCreate", { subject: "Implement change" }],
+        ["bash", { command: "touch src/c.ts" }],
+      ] as ReadonlyArray<[string, Record<string, unknown>]>) {
+        assert.equal(emit("tool_call", { toolName, toolCallId: `tc-idle-${toolName}`, input }, { cwd }), undefined);
+      }
+      assert.equal(statSpy.mock.callCount(), 0);
+    } finally {
+      statSpy.mock.restore();
+    }
+  });
+
+  it("refreshes mandatory skill cache on turn_start after external SKILL.md edits", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "team-workflow", plainSkillContent("team-workflow"));
+    const commands = [makeSkillCommand("team-workflow", skillPath)];
+    const { pi, emit } = createMockPi(() => commands);
+    registerParent(pi);
+
+    // Initial discovery sees no opt-in -> allowed
+    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "tc-init", input: { path: "src/a.ts" } }, { cwd }), undefined);
+
+    // External disk edit without turn_start stays cached within turn
+    const baseTime = fs.statSync(skillPath).mtimeMs;
+    fs.writeFileSync(skillPath, requiredSkillContent("team-workflow"), "utf8");
+    const t1 = new Date(baseTime + 2_000);
+    fs.utimesSync(skillPath, t1, t1);
+    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "tc-still-cached", input: { path: "src/a.ts" } }, { cwd }), undefined);
+
+    // turn_start invalidates cache -> next call picks up require-before-work: true
+    emit("turn_start", {}, { cwd });
+    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "tc-after-turn-1", input: { path: "src/a.ts" } }, { cwd })?.block, true);
+
+    // External disk edit removing opt-in is picked up on next turn_start
+    fs.writeFileSync(skillPath, plainSkillContent("team-workflow"), "utf8");
+    const t2 = new Date(baseTime + 4_000);
+    fs.utimesSync(skillPath, t2, t2);
+    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "tc-cached-block", input: { path: "src/a.ts" } }, { cwd })?.block, true);
+
+    emit("turn_start", {}, { cwd });
+    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "tc-after-turn-2", input: { path: "src/a.ts" } }, { cwd }), undefined);
+  });
+
+  it("invalidates mandatory skill cache mid-turn on SKILL.md write tool_result", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "team-workflow", plainSkillContent("team-workflow"));
+    const commands = [makeSkillCommand("team-workflow", skillPath)];
+    const { pi, emit } = createMockPi(() => commands);
+    registerParent(pi);
+
+    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "tc-before-write", input: { path: "src/a.ts" } }, { cwd }), undefined);
+
+    const baseTime = fs.statSync(skillPath).mtimeMs;
+    fs.writeFileSync(skillPath, requiredSkillContent("team-workflow"), "utf8");
+    const t1 = new Date(baseTime + 2_000);
+    fs.utimesSync(skillPath, t1, t1);
+
+    emit("tool_result", { toolName: "write", toolCallId: "tc-write-skill", input: { path: skillPath }, isError: false }, { cwd });
+    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "tc-after-write", input: { path: "src/a.ts" } }, { cwd })?.block, true);
+  });
+
+  it("invalidates mandatory skill cache mid-turn on SKILL.md edit tool_result", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "team-workflow", requiredSkillContent("team-workflow"));
+    const commands = [makeSkillCommand("team-workflow", skillPath)];
+    const { pi, emit } = createMockPi(() => commands);
+    registerParent(pi);
+
+    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "tc-before-edit", input: { path: "src/a.ts" } }, { cwd })?.block, true);
+
+    const baseTime = fs.statSync(skillPath).mtimeMs;
+    fs.writeFileSync(skillPath, plainSkillContent("team-workflow"), "utf8");
+    const t1 = new Date(baseTime + 2_000);
+    fs.utimesSync(skillPath, t1, t1);
+
+    emit("tool_result", { toolName: "edit", toolCallId: "tc-edit-skill", input: { path: skillPath }, isError: false }, { cwd });
+    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "tc-after-edit", input: { path: "src/a.ts" } }, { cwd }), undefined);
+  });
+
+  // ── Qodo #6: Linked Git Worktree .pi/tmp Allowance ───────────────────────
+
+  it("allows write under main checkout .pi/tmp from a linked git worktree while skill is unread", () => {
+    const { mainRoot, worktreeCwd, skillPath } = makeLinkedWorktreeProject();
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
+    registerParent(pi);
+
+    const mainTmpTarget = path.join(mainRoot, ".pi", "tmp", "scratch.txt");
+    const res = emit(
+      "tool_call",
+      { toolName: "write", toolCallId: "tc-wt-main-tmp", input: { path: mainTmpTarget, content: "ok\n" } },
+      { cwd: worktreeCwd },
+    );
+    assert.equal(res, undefined);
+  });
+
+  it("blocks write outside main checkout .pi/tmp from a linked git worktree while skill is unread", () => {
+    const { mainRoot, worktreeCwd, skillPath } = makeLinkedWorktreeProject();
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
+    registerParent(pi);
+
+    const mainSrcTarget = path.join(mainRoot, "src", "app.ts");
+    const res = emit(
+      "tool_call",
+      { toolName: "write", toolCallId: "tc-wt-main-src", input: { path: mainSrcTarget, content: "export const v = 2;\n" } },
+      { cwd: worktreeCwd },
+    );
+    assert.equal(res?.block, true);
+  });
+});
+
+describe("mergeLineIntervals", () => {
+  it("merges overlapping or adjacent 1-indexed intervals", () => {
+    assert.deepEqual(mergeLineIntervals([[5, 8], [1, 4], [10, 12]]), [[1, 8], [10, 12]]);
+  });
+});
+
+describe("intervalsCoverRange", () => {
+  it("returns true only when intervals cover the requested line range", () => {
+    assert.equal(intervalsCoverRange([[1, 5], [6, 10]], 3, 10), true);
+    assert.equal(intervalsCoverRange([[1, 5], [7, 10]], 3, 10), false);
+  });
+});
+
+describe("isReadOnlyBashCommand", () => {
+  it("allows strictly read-only bash commands", () => {
+    const allowed = [
+      "ls -la",
+      "git status",
+      "git diff",
+      "git log -n 5",
+      "rg pattern src/",
+      "cat README.md | head -n 5",
+      "ls 2>/dev/null",
+      "rtk git status",
+      "find . -name '*.ts'",
+      "sed -n '1,10p' file",
+      "gh pr view 1",
+      "",
+      "   \n\t  ",
+      "env",
+      "command -v git",
+      "rtk proxy git status",
+      "echo '$(rm -rf /)'",
+      "sort -u in.txt",
+    ];
+    for (const command of allowed) {
+      assert.equal(isReadOnlyBashCommand(command), true, `expected read-only command allowed: ${JSON.stringify(command)}`);
+    }
+  });
+
+  it("rejects mutating or unsafe bash commands", () => {
+    const rejected = [
+      "echo hi > src/app.ts",
+      "touch src/new.ts",
+      "rm src/app.ts",
+      "mv a b",
+      "echo hi | tee src/app.ts",
+      "sed -i 's/a/b/' src/app.ts",
+      "git commit -m msg",
+      "git add .",
+      "find . -delete",
+      "echo $(touch evil)",
+      "cat >(cat > evil)",
+      "python3 -c 'open(\"x\",\"w\")'",
+      'echo "$(rm -rf /)"',
+      "echo $(echo $(echo $(echo $(echo $(echo deep)))))",
+      "./git status",
+      "sort -o out.txt in.txt",
+    ];
+    for (const command of rejected) {
+      assert.equal(isReadOnlyBashCommand(command), false, `expected unsafe command rejected: ${JSON.stringify(command)}`);
+    }
   });
 });
