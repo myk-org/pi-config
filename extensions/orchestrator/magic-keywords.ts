@@ -8,8 +8,9 @@
  *   prompts.
  * - Single-turn thinking override: raises effort to the model's highest supported
  *   level (`ultrathink`) or lowers it to the lowest supported level (`chillax`,
- *   never raising or enabling thinking when off), restoring the previous level on
- *   `turn_end` / `agent_end` / error / abort.
+ *   never raising or enabling thinking when off); stays active across multi-tool
+ *   turns and restores the previous level on `agent_end` (or terminal `turn_end`
+ *   error/abort).
  * - Zero prompt-cache impact: returns `undefined` when no keyword matches, and
  *   delivers any careful-reasoning notice as a hidden per-turn custom message
  *   instead of mutating the cached system prompt prefix.
@@ -529,10 +530,16 @@ export function registerMagicKeywords(pi: ExtensionAPI): void {
   });
 
   pi.on("turn_end", (event, ctx) => {
-    const outcome = (event as any)?.outcome as string | undefined;
-    const willContinue = (event as any)?.continue === true;
-    if (outcome === "aborted" || outcome === "error" || !willContinue) {
-      restoreOverride(ctx, `turn_end:${outcome ?? "completed"}`);
+    // Pi's TurnEndEvent starts with `continue: false` and `outcome: "completed"`
+    // on normal multi-tool turns, so only restore here on terminal abort/error;
+    // normal completion restores on `agent_end` (#2065).
+    const stopReason =
+      event?.message && "stopReason" in event.message && typeof event.message.stopReason === "string"
+        ? event.message.stopReason
+        : undefined;
+    const terminalReason = stopReason ?? (typeof event?.outcome === "string" ? event.outcome : undefined);
+    if (terminalReason === "aborted" || terminalReason === "error") {
+      restoreOverride(ctx, `turn_end:${terminalReason}`);
     }
   });
 

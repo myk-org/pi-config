@@ -67,6 +67,14 @@ import { registerMarkdownTransformer } from "./markdown-transformer.js";
 import { registerTrail } from "./trail.js";
 import { registerReviewLearning } from "./review-learning.js";
 import { registerPrRetro } from "./pr-retro.js";
+import { registerEfficiencyCollector } from "./efficiency-collector.js";
+import { registerOptimizeCommand, PROMOTIONS_CHANGED_EVENT } from "./optimize-command.js";
+import {
+  dismissAllOptimizations,
+  listProposedOptimizations,
+  resolveProposedOptimizations,
+  type PromotionCandidate,
+} from "./promotion-queue.js";
 import { registerSecretObfuscation } from "./secret-obfuscation.js";
 import { registerUntrustedContentFencing } from "./untrusted-content.js";
 import { registerSessionSpill } from "./session-spill.js";
@@ -197,6 +205,17 @@ export default function (pi: ExtensionAPI) {
       const provenance = summarizeMemoryProvenance(cwd);
       const dmConfig = resolveDecisionModelConfig(cwd);
       const dmStats = getDecisionModelStats();
+      const mapOptimization = (c: PromotionCandidate) => ({
+        id: c.id,
+        text: c.text,
+        targetFile: c.targetFile ?? null,
+        measuredWaste: c.measuredWaste ?? null,
+        suggestion: c.suggestion ?? null,
+        evidenceCount: c.evidenceCount ?? null,
+        reason: c.reason,
+        created: c.createdAt,
+      });
+      const pendingOptimizations = listProposedOptimizations(cwd).map(mapOptimization);
       pi.events.emit("pidash:memory-status", {
         ...(requestId ? { requestId } : {}),
         topics,
@@ -204,6 +223,8 @@ export default function (pi: ExtensionAPI) {
         report,
         lint,
         provenance,
+        pendingOptimizations,
+        pendingOptimizationCount: pendingOptimizations.length,
         decisionModel: {
           enabled: dmConfig.enabled,
           provider: dmConfig.provider,
@@ -211,7 +232,10 @@ export default function (pi: ExtensionAPI) {
           telemetry: dmStats.memoryTelemetry,
         },
       });
-      log.info("pidash_memory_status_sent", { topics: topics.length });
+      log.info("pidash_memory_status_sent", {
+        topics: topics.length,
+        pendingOptimizations: pendingOptimizations.length,
+      });
     } catch (e: any) {
       log.warn("pidash_memory_status_failed", { error: e?.message });
       pi.events.emit("pidash:memory-status", {
@@ -219,8 +243,106 @@ export default function (pi: ExtensionAPI) {
         topics: [],
         usagePct: null,
         report: "",
+        pendingOptimizations: [],
+        pendingOptimizationCount: 0,
         error: e?.message,
       });
+    }
+  });
+
+  pi.events.on("pidash:memory-optimize-dismiss-request", (data: unknown) => {
+    const payload = (typeof data === "object" && data !== null ? data : {}) as {
+      cwd?: unknown;
+      id?: unknown;
+      requestId?: unknown;
+    };
+    const requestId = typeof payload.requestId === "string" ? payload.requestId : undefined;
+    const id = typeof payload.id === "string" ? payload.id.trim() : "";
+    const cwd = typeof payload.cwd === "string" && payload.cwd ? payload.cwd : process.cwd();
+    const serializePending = () =>
+      listProposedOptimizations(cwd).map((c) => ({
+        id: c.id,
+        text: c.text,
+        targetFile: c.targetFile ?? null,
+        measuredWaste: c.measuredWaste ?? null,
+        suggestion: c.suggestion ?? null,
+        evidenceCount: c.evidenceCount ?? null,
+        reason: c.reason,
+        created: c.createdAt,
+      }));
+    try {
+      if (!id) {
+        const pendingOptimizations = serializePending();
+        pi.events.emit("pidash:memory-optimize-dismiss-result", {
+          ...(requestId ? { requestId } : {}),
+          ok: false,
+          id: "",
+          dismissed: 0,
+          pendingOptimizations,
+          pendingOptimizationCount: pendingOptimizations.length,
+          message: "Optimization finding id is required.",
+        });
+        return;
+      }
+      let dismissed = 0;
+      if (id.toLowerCase() === "all") {
+        dismissed = dismissAllOptimizations(cwd);
+      } else {
+        dismissed = resolveProposedOptimizations(cwd, [{ id, status: "rejected" }]);
+      }
+      if (dismissed > 0) {
+        pi.events.emit(PROMOTIONS_CHANGED_EVENT, { cwd });
+      }
+      const pendingOptimizations = serializePending();
+      const ok = dismissed > 0 || id.toLowerCase() === "all";
+      log.info("pidash_memory_optimize_dismiss", { cwd, id, dismissed, remaining: pendingOptimizations.length });
+      pi.events.emit("pidash:memory-optimize-dismiss-result", {
+        ...(requestId ? { requestId } : {}),
+        ok,
+        id,
+        dismissed,
+        pendingOptimizations,
+        pendingOptimizationCount: pendingOptimizations.length,
+        message:
+          dismissed > 0
+            ? `Dismissed ${dismissed} efficiency finding(s).`
+            : id.toLowerCase() === "all"
+              ? "No pending efficiency findings to dismiss."
+              : `No pending efficiency finding with id "${id}".`,
+      });
+    } catch (e: any) {
+      log.warn("pidash_memory_optimize_dismiss_failed", { error: e?.message });
+      pi.events.emit("pidash:memory-optimize-dismiss-result", {
+        ...(requestId ? { requestId } : {}),
+        ok: false,
+        id,
+        dismissed: 0,
+        message: e?.message || "Failed to dismiss efficiency finding.",
+      });
+    }
+  });
+
+  pi.events.on(PROMOTIONS_CHANGED_EVENT, (data: unknown) => {
+    const payload = (typeof data === "object" && data !== null ? data : {}) as { cwd?: unknown };
+    const cwd = typeof payload.cwd === "string" && payload.cwd ? payload.cwd : process.cwd();
+    try {
+      const pendingOptimizations = listProposedOptimizations(cwd).map((c) => ({
+        id: c.id,
+        text: c.text,
+        targetFile: c.targetFile ?? null,
+        measuredWaste: c.measuredWaste ?? null,
+        suggestion: c.suggestion ?? null,
+        evidenceCount: c.evidenceCount ?? null,
+        reason: c.reason,
+        created: c.createdAt,
+      }));
+      pi.events.emit("pidash:memory-optimizations-changed", {
+        cwd,
+        pendingOptimizations,
+        pendingOptimizationCount: pendingOptimizations.length,
+      });
+    } catch (e: any) {
+      log.warn("pidash_memory_optimizations_changed_failed", { error: e?.message });
     }
   });
 
@@ -583,6 +705,8 @@ export default function (pi: ExtensionAPI) {
   registerMemoryTools(pi);
   registerReviewLearning(pi);
   registerPrRetro(pi, spawnAsyncAgent);
+  registerEfficiencyCollector(pi);
+  registerOptimizeCommand(pi);
   registerTmpCleanup(pi);
   registerSessionSearch(pi);
   registerSettingsTui(pi);

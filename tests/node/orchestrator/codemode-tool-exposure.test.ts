@@ -13,6 +13,7 @@ import { registerAskUser } from "../../../extensions/orchestrator/ask-user.js";
 import { registerSubagentTool } from "../../../extensions/orchestrator/subagent-tool.js";
 import { registerMemoryTools } from "../../../extensions/orchestrator/memory-tools.js";
 import { registerDreaming } from "../../../extensions/orchestrator/dreaming.js";
+import { registerOptimizeCommand } from "../../../extensions/orchestrator/optimize-command.js";
 import { registerSkillMaintenance } from "../../../extensions/orchestrator/skill-maintenance.js";
 import { registerEnforcement } from "../../../extensions/orchestrator/enforcement.js";
 import { registerStatus } from "../../../extensions/orchestrator/status.js";
@@ -155,6 +156,7 @@ describe("Pi 1.6 tool exposure, namespaces, and annotations (#1451)", () => {
     withSubagentChildEnv(undefined, () => {
       registerMemoryTools(pi);
       registerDreaming(pi, () => ({ id: "1" }));
+      registerOptimizeCommand(pi);
     });
 
     const ro: ToolAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
@@ -168,6 +170,7 @@ describe("Pi 1.6 tool exposure, namespaces, and annotations (#1451)", () => {
       memory_remove: { exposure: "codemode", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false } },
       memory_consolidate: { exposure: "deferred", annotations: ro },
       memory_dream: { exposure: "deferred", annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } },
+      memory_optimize_resolve: { exposure: "deferred", annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
     };
 
     for (const [name, spec] of Object.entries(expected)) {

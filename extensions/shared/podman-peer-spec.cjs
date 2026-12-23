@@ -1266,6 +1266,9 @@ function buildPodmanRunArgs(opts) {
   } else if (opts.continueSession === true) {
     envFlags.push("-e", "PI_PEER_CONTINUE=1");
   }
+  if (opts.reloaded === true) {
+    envFlags.push("-e", "PI_PEER_RELOADED=1");
+  }
   const hasProvider = opts.provider !== undefined && opts.provider !== null && opts.provider !== "";
   const hasModel = opts.model !== undefined && opts.model !== null && opts.model !== "";
   if (hasProvider !== hasModel) {
