@@ -39,9 +39,11 @@ import { createLogger } from "../shared/logger.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
 import {
   clearSettingsCache,
+  getGlobalSettingsPath,
   getRemoteHubConfig,
   getSetting,
   isRemoteHubMode,
+  readSettingsFile,
   resolveSetting,
 } from "../orchestrator/project-settings.js";
 import {
@@ -136,6 +138,7 @@ export interface StatuspageRegisterOptions {
     lockfilePath: string,
     bind?: string,
     refreshIntervalMinutes?: number | null,
+    remoteReadOnly?: boolean,
   ) => void;
   stopPidFn?: (pid: number) => boolean;
   registerRepoFn?: (
@@ -638,11 +641,15 @@ function defaultSpawnServer(
   lockfilePath: string,
   bind = DEFAULT_BIND_ADDRESS,
   refreshIntervalMinutes?: number | null,
+  remoteReadOnly = false,
 ): void {
   const serverScript = resolveStatuspageServerScript();
   const logFile = path.join(path.dirname(lockfilePath), "statuspage-server.log");
   fs.mkdirSync(path.dirname(logFile), { recursive: true });
   const args = [serverScript, "--hub", "--port", String(port), "--bind", bind, "--lockfile", lockfilePath];
+  if (remoteReadOnly) {
+    args.push("--remote-read-only");
+  }
   if (repoRoot) {
     args.push("--repo-dir", repoRoot);
   }
@@ -706,18 +713,44 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
   // Match `statuspage_server.py` bind precedence: PI_WS_BIND/global pi_ws_bind first,
   // then legacy PI_STATUSPAGE_BIND/statuspage_bind, so a hub reachable by remote Pi
   // sessions does not silently bind its Status Page to loopback only.
-  const resolveConfiguredBind = (ctx?: any): string => {
+  //
+  // `resolveSetting` reports an explicitly stored default as source "D", so inspect
+  // the raw global file to distinguish an absent key from an explicit loopback bind
+  // (the Python server treats key presence as authoritative).
+  const resolveConfiguredBindInfo = (
+    ctx?: any,
+  ): { bind: string; remoteReadOnly: boolean } => {
     const cwd = getSpCwd(ctx);
-    const wsBind = resolveSetting(cwd, "pi_ws_bind");
-    if (wsBind && wsBind.source !== "D") {
-      return parseBindAddress(wsBind.value) ?? DEFAULT_BIND_ADDRESS;
+    const wsEnv = resolveSetting(cwd, "pi_ws_bind");
+    if (wsEnv?.source === "E") {
+      return {
+        bind: parseBindAddress(wsEnv.value) ?? DEFAULT_BIND_ADDRESS,
+        remoteReadOnly: true,
+      };
     }
-    const statuspageBind = resolveSetting(cwd, "statuspage_bind");
-    if (statuspageBind && statuspageBind.source !== "D") {
-      return parseBindAddress(statuspageBind.value) ?? DEFAULT_BIND_ADDRESS;
+    const globalSettings = readSettingsFile(getGlobalSettingsPath());
+    if (globalSettings && Object.prototype.hasOwnProperty.call(globalSettings, "pi_ws_bind")) {
+      return {
+        bind: parseBindAddress(globalSettings.pi_ws_bind) ?? DEFAULT_BIND_ADDRESS,
+        remoteReadOnly: true,
+      };
     }
-    return DEFAULT_BIND_ADDRESS;
+    const statuspageEnv = resolveSetting(cwd, "statuspage_bind");
+    if (statuspageEnv?.source === "E") {
+      return {
+        bind: parseBindAddress(statuspageEnv.value) ?? DEFAULT_BIND_ADDRESS,
+        remoteReadOnly: false,
+      };
+    }
+    if (globalSettings && Object.prototype.hasOwnProperty.call(globalSettings, "statuspage_bind")) {
+      return {
+        bind: parseBindAddress(globalSettings.statuspage_bind) ?? DEFAULT_BIND_ADDRESS,
+        remoteReadOnly: false,
+      };
+    }
+    return { bind: DEFAULT_BIND_ADDRESS, remoteReadOnly: false };
   };
+  const resolveConfiguredBind = (ctx?: any): string => resolveConfiguredBindInfo(ctx).bind;
   // Forward an explicit env override (PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES) to the daemon;
   // leave global-file/default unset so statuspage_server.py hot-reloads ~/.pi/pi-config-settings.json live.
   const resolveRefreshIntervalOverride = (ctx?: any): number | null => {
@@ -1025,13 +1058,21 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
 
     const repoRoot = resolveEligibleRepoRoot(cwd);
     const configuredPort = resolveConfiguredPort(ctx);
-    const configuredBind = resolveConfiguredBind(ctx);
+    const bindInfo = resolveConfiguredBindInfo(ctx);
+    const configuredBind = bindInfo.bind;
     const refreshOverride = resolveRefreshIntervalOverride(ctx);
     if (notifyProgress && ctx?.hasUI && isLiveExtensionCtx(ctx)) {
       const displayHost = configuredBind.includes(":") ? `[${configuredBind}]` : configuredBind;
       ctx.ui.notify(`Starting statuspage on ${displayHost}:${configuredPort}…`, "info");
     }
-    spawnServer(configuredPort, repoRoot, lockfilePath, configuredBind, refreshOverride);
+    spawnServer(
+      configuredPort,
+      repoRoot,
+      lockfilePath,
+      configuredBind,
+      refreshOverride,
+      bindInfo.remoteReadOnly,
+    );
     const ready = await waitReady(configuredPort, STARTUP_WAIT_SECONDS);
     if (isStale()) return { ok: false, running: false, port: null, text: "statuspage start superseded." };
     if (!ready) {
@@ -1461,6 +1502,15 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
       const nextBind = resolveConfiguredBind(effectiveCtx);
       const nextPort = resolveConfiguredPort(effectiveCtx);
       const needsRestart = keys.has("pi_ws_bind") || keys.has("statuspage_bind") || keys.has("statuspage_port");
+      if (isRemoteHubMode(effectiveCtx.cwd || cwd)) {
+        // Remote-hub mode never restarts a local daemon; refresh the hub link now
+        // instead of clearing it and waiting for the next liveness poll.
+        if (ctx && hasInteractiveTui(ctx)) {
+          if (!livenessTimer) startExternalSync(ctx, sessionGen);
+          void syncExternalStatus(sessionGen);
+        }
+        return;
+      }
       const res = needsRestart
         ? await executeAction("restart", effectiveCtx, { notifyProgress: false })
         : await startDaemon(effectiveCtx, false);

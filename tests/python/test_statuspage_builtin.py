@@ -1540,6 +1540,7 @@ def _running_demo_statuspage_server(
     *,
     bind_addr: str = "0.0.0.0",
     handler_cls: Any = None,
+    remote_read_only: bool = False,
 ) -> Generator[tuple[int, Path]]:
     out_dir = tmp_path / "out"
     out_dir.mkdir(exist_ok=True)
@@ -1554,6 +1555,7 @@ def _running_demo_statuspage_server(
         multi_repo=False,
         stop_event=stop_event,
         hub_mode=False,
+        remote_read_only=remote_read_only,
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -1730,6 +1732,55 @@ def test_statuspage_server_bind_admission_and_loopback_guards(tmp_path: Path, mo
             resp.read()
             conn.close()
             assert resp.status == 200, f"expected 200 for loopback Host={ok_host} Origin={ok_origin}, got {resp.status}"
+
+
+def test_statuspage_server_remote_read_only_blocks_mutations(tmp_path: Path) -> None:
+    """Implicit pi_ws_bind exposure permits remote reads but rejects mutations."""
+
+    def _remote_setup(handler_self: Any) -> None:
+        handler_self.client_address = ("192.168.1.50", 54321)
+        sp_srv.StatusPageHandler.setup(handler_self)
+
+    remote_handler_cls = type("_RemoteClientHandler", (sp_srv.StatusPageHandler,), {"setup": _remote_setup})
+
+    with _running_demo_statuspage_server(
+        tmp_path,
+        bind_addr="0.0.0.0",
+        handler_cls=remote_handler_cls,
+        remote_read_only=True,
+    ) as (port, _out_dir):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "GET",
+            "/status.json",
+            headers={"Host": f"203.0.113.5:{port}", "Origin": f"http://203.0.113.5:{port}"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 200
+
+        for method, path, body in (
+            ("POST", "/refresh", b"{}"),
+            ("POST", "/api/repos", b"{}"),
+            ("DELETE", "/api/repos/demo", None),
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                method,
+                path,
+                body=body,
+                headers={
+                    "Host": f"203.0.113.5:{port}",
+                    "Origin": f"http://203.0.113.5:{port}",
+                    "Content-Type": "application/json",
+                },
+            )
+            resp = conn.getresponse()
+            payload = json.loads(resp.read().decode("utf-8"))
+            conn.close()
+            assert resp.status == 403, f"expected 403 on {method} {path}, got {resp.status}"
+            assert payload["error"] == "read-only remote status page"
 
 
 def test_statuspage_server_remote_origin_out_dir_and_file_allowlist_guards(tmp_path: Path) -> None:
