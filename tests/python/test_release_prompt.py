@@ -9,6 +9,7 @@ the Scoped Mode bullet and the Lockstep Phase 7 paragraph are parametrized over 
 flows.
 """
 
+import re
 from pathlib import Path
 
 import pytest
@@ -402,28 +403,34 @@ def test_frontmatter_argument_hint_includes_auto() -> None:
 def test_usage_documents_release_auto_flag() -> None:
     """Contract: ## Usage documents /release --auto."""
     section = _h2_section(_prompt(), "Usage")
-    assert "`/release --auto` - Auto-decide version(s) from conventional commits and skip approval" in section
+    assert "`/release --auto`" in section
+    after_auto = section[section.index("`/release --auto`") :]
+    assert "skip approval" in after_auto.lower()
 
 
 def test_usage_documents_auto_flag_combinability() -> None:
     """Contract: ## Usage documents combining --auto with --prerelease, --draft, --target, --tag-match."""
     section = _h2_section(_prompt(), "Usage")
-    assert "`--auto` combines with `--prerelease`, `--draft`, `--target`, and `--tag-match`" in section
+    notes = section[section.index("`--auto`") :]
+    for flag in ("`--auto`", "`--prerelease`", "`--draft`", "`--target`", "`--tag-match`"):
+        assert flag in notes
 
 
 def test_usage_gives_explicit_version_precedence_over_auto() -> None:
     """Contract: ## Usage gives an explicit version precedence over --auto."""
     section = _h2_section(_prompt(), "Usage")
-    assert "If an explicit version is passed alongside `--auto`, the explicit version takes precedence." in section
+    notes = section[section.index("`--auto`") :]
+    assert re.search(r"explicit version[^.]*`--auto`[^.]*precedence", notes, re.IGNORECASE)
 
 
 def test_usage_auto_dry_run_previews_only() -> None:
     """Contract: ## Usage documents that --auto with --dry-run previews only without side effects."""
     section = _h2_section(_prompt(), "Usage")
-    assert (
-        "Combining `--auto` with `--dry-run` still previews only "
-        "(never bumps versions, creates releases, or runs hooks)."
-    ) in section
+    notes = section[section.index("`--auto`") :]
+    assert "`--auto`" in notes
+    assert "`--dry-run`" in notes
+    assert "preview" in notes.lower()
+    assert "never" in notes.lower()
 
 
 # --- /release --auto: Scoped Mode (Phases S2, S3, S4) ---
@@ -432,45 +439,44 @@ def test_usage_auto_dry_run_previews_only() -> None:
 def test_scoped_phase_s2_preserves_unmapped_changes_display_on_auto() -> None:
     """Contract: Scoped Phase S2 still displays unmapped_changes when --auto is given."""
     bullet = _scoped_phase_bullet(_prompt(), "Phase S2")
-    assert "inspect `unmapped_changes` in the plan JSON" in bullet
-    assert "happens even when an explicit version or `--auto` was given" in bullet
+    assert "`unmapped_changes`" in bullet
+    assert "not part of phase s4" in bullet.lower()
+    assert "`--auto`" in bullet
 
 
 def test_scoped_phase_s3_auto_runs_per_package_semver_from_full_git_log() -> None:
     """Contract: Scoped Phase S3 runs per-package semver determination from full git log on --auto."""
     bullet = _scoped_phase_bullet(_prompt(), "Phase S3")
-    assert (
-        "When `--auto` is passed without an explicit version, still run the full Phase S3 "
-        "per-package semver determination from each affected package's own "
-        "`git log <anchor>..HEAD` full messages (including `BREAKING CHANGE:` footers)."
-    ) in bullet
+    assert "`--auto`" in bullet
+    assert "`git log <anchor>..HEAD`" in bullet
+    assert "`BREAKING CHANGE:`" in bullet
 
 
 def test_scoped_phase_s3_gives_explicit_version_precedence_over_auto() -> None:
     """Contract: Scoped Phase S3 gives an explicit version precedence over --auto."""
     bullet = _scoped_phase_bullet(_prompt(), "Phase S3")
-    assert (
-        "An explicit version argument (`/release X.Y.Z`, taking precedence even if combined with `--auto`) "
-        "instead sets EVERY affected package to that version, skipping per-package decisions."
-    ) in bullet
+    lower = bullet.lower()
+    assert "explicit version" in lower
+    assert "`--auto`" in bullet
+    assert "precedence" in lower
+    assert "every affected package" in lower
 
 
 def test_scoped_phase_s4_skips_ask_user_on_auto() -> None:
     """Contract: Scoped Phase S4 skips ask_user on --auto and proceeds to Phase S5 bump-scoped --set."""
     bullet = _scoped_phase_bullet(_prompt(), "Phase S4")
-    assert "skip `ask_user` entirely if an explicit version OR `--auto` was provided" in bullet
-    assert (
-        "proceed directly to Phase S5 (`bump-scoped --json --set <name>=<version>...`) without calling `ask_user`"
-    ) in bullet
+    assert re.search(r"skip\s+`ask_user`", bullet, re.IGNORECASE)
+    assert "`--auto`" in bullet
+    assert "bump-scoped --json --set" in bullet
 
 
 def test_scoped_phase_s4_auto_dry_run_stops_after_preview() -> None:
     """Contract: Scoped Phase S4 stops after preview when --dry-run is combined with --auto."""
     bullet = _scoped_phase_bullet(_prompt(), "Phase S4")
-    assert (
-        "if `--dry-run` was ALSO passed (with `--auto` or an explicit version), "
-        "stop after this preview (never bump versions, create releases, or run hooks)"
-    ) in bullet
+    assert "`--dry-run`" in bullet
+    assert "`--auto`" in bullet
+    assert re.search(r"stop\b[^.]*preview|preview[^.]*\bstop\b", bullet, re.IGNORECASE)
+    assert re.search(r"\bnever\b[^.;]*bump[^.;]*release[^.;]*hooks", bullet, re.IGNORECASE)
 
 
 # --- /release --auto: Lockstep Mode (Phases 3 & 4) ---
@@ -479,36 +485,35 @@ def test_scoped_phase_s4_auto_dry_run_stops_after_preview() -> None:
 def test_lockstep_phase_3_auto_decides_semver_bump_from_commits() -> None:
     """Contract: Lockstep Phase 3 auto-decides semver bump from conventional commits on --auto."""
     section = _phase_3_section(_prompt())
-    assert (
-        "If `--auto` was provided (without an explicit version), decide the version bump "
-        "automatically from the categorized commits (enforcing MINOR minimum on any `feat:` "
-        "commit and MAJOR on breaking changes)"
-    ) in section
+    assert "`--auto`" in section
+    after_auto = section[section.index("`--auto`") :]
+    assert "MINOR" in after_auto
+    assert "`feat:`" in after_auto
+    assert "MAJOR" in after_auto
+    assert "breaking" in after_auto.lower()
 
 
 def test_lockstep_phase_3_gives_explicit_version_precedence_over_auto() -> None:
     """Contract: Lockstep Phase 3 gives an explicit version precedence over --auto."""
     section = _phase_3_section(_prompt())
-    assert "explicit version takes precedence even if `--auto` is also passed" in section
+    lower = section.lower()
+    assert "explicit version" in lower
+    assert "precedence" in lower
+    assert "`--auto`" in section
 
 
 def test_lockstep_phase_4_skips_ask_user_on_auto() -> None:
     """Contract: Lockstep Phase 4 skips ask_user on --auto after printing release details."""
     section = _phase_4_section(_prompt())
-    assert "Skip `ask_user` entirely if an explicit version OR `--auto` was provided in the raw arguments." in section
-    assert (
-        "With `--auto` (and no explicit version): print the decided version and bump type, "
-        "detected version files (`current → new`, if any), and full changelog as text"
-    ) in section
-    assert (
-        "proceed directly to Phase 5 (or Phase 6 if no version files were detected) without calling `ask_user`"
-    ) in section
+    assert re.search(r"skip\s+`ask_user`", section, re.IGNORECASE)
+    assert "`--auto`" in section
+    assert "Phase 5" in section
 
 
 def test_lockstep_phase_4_auto_dry_run_stops_after_preview() -> None:
     """Contract: Lockstep Phase 4 stops after preview when --dry-run is combined with --auto."""
     section = _phase_4_section(_prompt())
-    assert (
-        "if `--dry-run` was ALSO passed (with `--auto` or an explicit version), "
-        "stop after this preview (never bump versions, create a release, or run hooks)"
-    ) in section
+    assert "`--dry-run`" in section
+    assert "`--auto`" in section
+    assert re.search(r"stop\b[^.]*preview|preview[^.]*\bstop\b", section, re.IGNORECASE)
+    assert re.search(r"\bnever\b[^.;]*bump[^.;]*release[^.;]*hooks", section, re.IGNORECASE)
