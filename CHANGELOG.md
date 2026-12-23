@@ -1,5 +1,13 @@
 # Changelog
 
+## [8.12.1] - 2026-12-23
+
+- **Presence-Only AFK Prompt & Reminders** — Remove merge, release, publishing, and
+  elevated-permission workflow instructions from `prompts/afk.md`, `afk-state.ts`, and
+  `afk-presence.ts` so `/afk` acts strictly as an away-presence signal (continue current work under
+  normal project rules and permissions, skip `ask_user`, and defer interactive approval prompts)
+  (#2054).
+
 ## [8.12.0] - 2026-12-23
 
 - **In-Overlay TUI Overhaul & Explicit-Save Forms** — Add multiline wrapped overlay footers and
