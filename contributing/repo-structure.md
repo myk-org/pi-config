@@ -60,7 +60,7 @@ pi-config/
 │   │   ├── cron.ts                   # /cron scheduled tasks and session/project scope handling
 │   │   ├── dreaming.ts              # Background memory consolidation (inspired by OpenClaw) + memory_dream tool
 │   │   ├── skill-maintenance.ts     # /adopt-skill + skill_adopt tool, marked-skill write guard, in-turn nudge, provenance + one-line notice, silent procedure-candidates.jsonl Dreaming queue (#1582, #1636)
-│   │   ├── mandatory-skills.ts      # Opt-in mandatory skill gate (`require-before-work: true` frontmatter, work-starting + mutating bash block until full instruction line coverage is read via canonical `realpath`, exemptions, cached discovery, and session/compaction resets; #2058)
+│   │   ├── mandatory-skills.ts      # Opt-in mandatory skill gate (`require-before-work: true` frontmatter, positive work-starting tools + issue/PR/branch/commit/push bash triggers until full instruction line coverage is read via canonical `realpath`, exemptions, cached discovery, and session/compaction resets; #2058, #2068)
 │   │   ├── bash-policy.ts           # Deep bash enforcement policy — unified shell lexing/scanning, DANGEROUS_RULES, Stage-A deterministic mechanics (`evaluateBashStageA`) and Stage-B static checks (`evaluateBashStageBStatic`, `handleDecisionFlaggedDangerousBash`)
 │   │   ├── bash-decision-stage.ts   # 2-stage bash security coordinator (Stage A deterministic context + escaping-symlink map; Stage B 1-call bundled 5-question decision model with automatic static fallback & attribution) (#1856, #1927)
 │   │   ├── enforcement.ts           # Thin enforcement hook adapter over bash-decision-stage.ts, bash-policy.ts, restricted-folders.ts, cwd-boundary.ts, tool-permissions.ts, enforcement-rules.ts, and pi-config-review-state.ts

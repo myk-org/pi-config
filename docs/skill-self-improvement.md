@@ -118,10 +118,11 @@ require-before-work: true
 
 - **Zero-cost no-op when unused:** if no loaded skill sets `require-before-work: true`, the gate exits
   immediately without blocking any tool.
-- **Blocks work-starting tools until read:** once one or more loaded skills opt in, `edit`, `write`,
-  mutating `bash` commands, `subagent`, `TaskCreate`, and `TaskBulkCreate` are blocked until every
-  opted-in skill has been read in full via `read` in the current session (read-only `bash` commands
-  remain unblocked).
+- **Blocks work-starting actions until read:** once one or more loaded skills opt in, `edit`, `write`,
+  `subagent`, `TaskCreate`, `TaskBulkCreate`, and positive work-starting `bash` commands (GitHub/GitLab
+  issue/PR/MR creation via `gh`/`glab` and git branch/worktree creation, commit, or push via `git`) are
+  blocked until every opted-in skill has been read in full via `read` in the current session. Unrelated
+  CLIs (such as `rex`, `rg`, `uv`, `podman`, `kubectl`) and read-only commands are never blocked.
 - **Symlink-safe, full-read, and failure-safe:** reads are matched against the skill file's canonical
   `realpath` so symlinked paths unlock reliably; partial or truncated `read` calls must cover the
   skill's full instructions (across one or more reads) before unlocking, and failed or errored `read`
@@ -133,7 +134,7 @@ The gate only restricts work-starting tools and leaves exploration, communicatio
 unblocked:
 
 - Pure Q&A turns (no tool calls)
-- `read`, `trail_*`, `coms_*`, `ask_user`, and read-only `bash` commands
+- `read`, `trail_*`, `coms_*`, `ask_user`, and all non-work `bash` commands (read-only tools and unrelated CLIs like `rex`)
 - `write` calls under `.pi/tmp/`
 - `edit` or `write` targeting an opted-in mandatory skill's own `SKILL.md` (prevents self-edit deadlocks)
 - Subagent workers running with `PI_SUBAGENT_CHILD=1` (automatically bypassed)

@@ -13,8 +13,8 @@ import {
   hasRequireBeforeWork,
   intervalsCoverRange,
   invalidateMandatorySkillsCache,
-  isReadOnlyBashCommand,
   isSkillRequireBeforeWork,
+  isWorkStartingBashCommand,
   mergeLineIntervals,
   readFrontmatterBlock,
   registerMandatorySkills,
@@ -510,104 +510,99 @@ describe("registerMandatorySkills", () => {
     });
   });
 
-  // ── Qodo #1: Mutating vs Read-Only Bash ──────────────────────────────────
+  // ── Positive work-starting bash gate ─────────────────────────────────────
 
-  it("blocks mutating bash commands while mandatory skill is unread", () => {
+  it("blocks work-starting bash commands while mandatory skill is unread", () => {
     const { cwd, skillsRoot } = makeProject();
     const skillPath = writeSkill(skillsRoot, "team-workflow", requiredSkillContent("team-workflow"));
     const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
     registerParent(pi);
 
     const blocked = [
-      "echo x > src/app.ts",
-      "touch src/app.ts",
-      "git commit -m test",
-      "echo hi >> out.txt",
-      "echo hi >| out.txt",
-      "echo hi &> out.txt",
-      "git status > /dev/null.txt",
-      "cat a.txt | tee b.txt",
-      "rm -f old.txt",
-      "git branch new-branch",
-      "git branch -d old-branch",
-      "git tag v1.0.0",
-      "git remote add origin https://example.com/repo.git",
-      "git config user.name foo",
-      "find . -name '*.tmp' -delete",
-      "find . -exec rm {} +",
-      "sed -i 's/a/b/' file.ts",
-      "sed -Ei 's/a/b/' file.ts",
-      "sed --in-place=.bak 's/a/b/' file.ts",
+      "gh issue create --title bug",
       "gh pr create --title test",
-      "gh api -X POST repos/org/repo/issues",
-      "gh api repos/org/repo/issues -f title=hi",
-      "bash -c 'ls'",
-      "eval 'ls'",
-      "find . | xargs rm",
-      "echo $(touch pwned)",
-      "cat <(rm -rf /tmp/x)",
-      "cat >(cat > out.txt)",
-      "rg --pre touch pattern file",
-      "git diff --output=out.patch",
-      "tree -o out.txt",
-      "git -c core.pager='touch pwned' status",
-      "uniq in.txt out.txt",
-      "sort --compress-program=sh in.txt",
-      "npm test",
+      "glab issue create --title bug",
+      "glab mr create --title test",
+      "git checkout -b fix/x",
+      "git checkout -B fix/x",
+      "git checkout --orphan empty",
+      "git -C /repo switch -c feat/x",
+      "git switch -C feat/x",
+      "git switch --create feat/x",
+      "git switch --force-create feat/x",
+      "git switch --orphan empty",
+      "git worktree add ../wt -b feat/x",
+      'git commit -m "x"',
+      "git push",
+      'git status && git commit -m "x"',
+      "rtk git push",
+      "echo $(git commit -m x)",
     ];
     for (const command of blocked) {
-      const res = emit("tool_call", { toolName: "bash", toolCallId: "tc-mut", input: { command } }, { cwd });
-      assert.equal(res?.block, true, `expected mutating bash blocked: ${command}`);
+      const res = emit("tool_call", { toolName: "bash", toolCallId: "tc-work", input: { command } }, { cwd });
+      assert.equal(res?.block, true, `expected work-starting bash blocked: ${command}`);
     }
   });
 
-  it("allows read-only bash commands while mandatory skill is unread", () => {
+  it("allows non-work bash commands while mandatory skill is unread", () => {
     const { cwd, skillsRoot } = makeProject();
     const skillPath = writeSkill(skillsRoot, "team-workflow", requiredSkillContent("team-workflow"));
     const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
     registerParent(pi);
 
     const allowed = [
-      "ls",
+      "which rex && rex --help",
+      "rex sessions",
+      "rex api list",
+      "rex split --direction right",
+      'rg -n "SLOTS|dream" extensions/ | head -n 5',
+      "rg 'a|b;c&d' file",
+      "rtk gain --project --format json",
+      "uv run pytest",
+      "podman ps",
+      "kubectl get pods",
       "git status",
-      "rg foo",
-      "git log -n 5 --oneline",
-      "git -C . --no-pager diff --stat",
-      "git branch --show-current 2>/dev/null",
-      "git tag -l 'v*'",
-      "git remote -v",
-      "git config --get user.name",
-      "rg -n foo src/ | head -n 20",
-      "rtk git status >/dev/null 2>&1",
-      "env FOO=1 timeout 5 ls -la",
+      'git log --grep="git commit"',
+      'echo "gh issue create"',
+      "gh issue create --help",
+      "git checkout main",
+      "git switch main",
+      "git worktree list",
       "gh pr view 123",
-      "gh api -X GET repos/org/repo/pulls",
-      "find . -maxdepth 2 -name '*.ts'",
-      "sed -n '1,10p' README.md",
-      "echo 'hello > world'",
-      "echo $(git rev-parse --short HEAD)",
+      "glab mr list",
     ];
     for (const command of allowed) {
-      const res = emit("tool_call", { toolName: "bash", toolCallId: "tc-ro", input: { command } }, { cwd });
-      assert.equal(res, undefined, `expected read-only bash allowed: ${command}`);
+      const res = emit("tool_call", { toolName: "bash", toolCallId: "tc-allow", input: { command } }, { cwd });
+      assert.equal(res, undefined, `expected non-work bash allowed: ${command}`);
     }
   });
 
-  it("unlocks mutating bash commands after mandatory skill is read", () => {
+  it("unlocks work-starting bash commands after mandatory skill is read", () => {
     const { cwd, skillsRoot } = makeProject();
     const skillPath = writeSkill(skillsRoot, "team-workflow", requiredSkillContent("team-workflow"));
     const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
     registerParent(pi);
 
     assert.equal(
-      emit("tool_call", { toolName: "bash", toolCallId: "tc-before", input: { command: "touch src/app.ts" } }, { cwd })?.block,
+      emit("tool_call", { toolName: "bash", toolCallId: "tc-before", input: { command: 'git commit -m "x"' } }, { cwd })?.block,
       true,
     );
 
     emit("tool_call", { toolName: "read", toolCallId: "rc-full", input: { path: skillPath } }, { cwd });
     emit("tool_result", { toolName: "read", toolCallId: "rc-full", input: { path: skillPath }, isError: false }, { cwd });
 
-    for (const command of ["touch src/app.ts", "echo x > src/app.ts", "git commit -m test", "rg --pre touch pattern file", "git diff --output=out.patch", "tree -o out.txt"]) {
+    for (const command of [
+      "gh issue create --title bug",
+      "gh pr create --title test",
+      "glab issue create --title bug",
+      "glab mr create --title test",
+      "git checkout -b fix/x",
+      "git -C /repo switch -c feat/x",
+      "git worktree add ../wt -b feat/x",
+      'git commit -m "x"',
+      "git push",
+      "rtk git push",
+    ]) {
       assert.equal(
         emit("tool_call", { toolName: "bash", toolCallId: "tc-after", input: { command } }, { cwd }),
         undefined,
@@ -1062,364 +1057,168 @@ describe("intervalsCoverRange", () => {
   });
 });
 
-describe("isReadOnlyBashCommand", () => {
-  it("allows strictly read-only bash commands", () => {
-    const allowed = [
+describe("isWorkStartingBashCommand", () => {
+  it("allows unrelated CLIs", () => {
+    for (const command of [
+      "",
+      "   \n\t  ",
+      "which rex && rex --help",
+      "rex sessions",
+      "rex api list",
+      "rex split --direction right",
+      "rtk gain --project --format json",
+      "uv run pytest",
+      "podman ps",
+      "kubectl get pods",
       "ls -la",
+      "npm test",
+    ]) {
+      assert.equal(isWorkStartingBashCommand(command), false, `expected CLI allowed: ${JSON.stringify(command)}`);
+    }
+  });
+
+  it("allows quoted alternations or quoted work-command strings", () => {
+    for (const command of [
+      'rg -n "SLOTS|dream" extensions/ | head -n 5',
+      "rg 'a|b;c&d' file",
+      "rg -n $'foo\\'bar|baz;qux' extensions/",
+      'grep -E "foo\\"bar|baz" file',
+      "rg a\\|b file",
+      'git log --grep="git commit"',
+      'echo "gh issue create"',
+      "echo '$(git commit -m x)'",
+      'echo "$(echo "a; git commit -m x")"',
+      "cat <<'EOF'\ngit commit -m x\ngh pr create\nEOF",
+    ]) {
+      assert.equal(isWorkStartingBashCommand(command), false, `expected quoted command allowed: ${JSON.stringify(command)}`);
+    }
+  });
+
+  it("allows non-work git or forge subcommands", () => {
+    for (const command of [
       "git status",
       "git diff",
       "git log -n 5",
-      "rg pattern src/",
-      "cat README.md | head -n 5",
-      "ls 2>/dev/null",
-      "rtk git status",
-      "find . -name '*.ts'",
-      "sed -n '1,10p' file",
-      "gh pr view 1",
-      "",
-      "   \n\t  ",
-      "env",
+      "git checkout main",
+      "git checkout -- -b",
+      "git switch main",
+      "git switch -",
+      "git worktree list",
+      "git worktree prune",
+      "gh pr view 123",
+      "gh issue list",
+      "glab mr list",
+      "glab issue view 5",
       "command -v git",
-      "rtk proxy git status",
-      "echo '$(rm -rf /)'",
-      "sort -u in.txt",
-      "rg -- --pre src/",
-      "ag pattern src/",
-      "ack pattern src/",
-      "less -R README.md",
-      "more README.md",
-      "tree -L 2 src/",
-      "uniq -c in.txt",
-      "uniq -f 1 in.txt",
-      "uniq --skip-fields=1 in.txt",
-      "uniq -cf 1 in.txt",
-      "uniq -- in.txt",
-      "sed 's/hello/world/g' README.md",
-      "sed -E 's/([a-z]+)/\\1/g' README.md",
-      "sed -n '/^foo/,/^bar/p' README.md",
-      "sed -e 's/a/b/p' -e '1,5d' README.md",
-      "sed -e's/i/f/g' README.md",
-      "sed 'y/abc/ABC/' README.md",
-      "git diff -- --output=file.txt",
-      "git grep pattern src/",
-      "git help log",
-      "gh pr list --json number",
-      "gh issue view 12",
-      "gh repo view",
-      "gh run list",
-      "gh workflow list",
-    ];
-    for (const command of allowed) {
-      assert.equal(isReadOnlyBashCommand(command), true, `expected read-only command allowed: ${JSON.stringify(command)}`);
+    ]) {
+      assert.equal(isWorkStartingBashCommand(command), false, `expected non-work command allowed: ${JSON.stringify(command)}`);
     }
   });
 
-  it("rejects mutating or unsafe bash commands", () => {
-    const rejected = [
-      "echo hi > src/app.ts",
-      "touch src/new.ts",
-      "rm src/app.ts",
-      "mv a b",
-      "echo hi | tee src/app.ts",
-      "sed -i 's/a/b/' src/app.ts",
-      "git commit -m msg",
-      "git add .",
-      "find . -delete",
-      "echo $(touch evil)",
-      "cat >(cat > evil)",
-      "python3 -c 'open(\"x\",\"w\")'",
-      'echo "$(rm -rf /)"',
-      "echo $(echo $(echo $(echo $(echo $(echo deep)))))",
-      "./git status",
-      "sort -o out.txt in.txt",
-      // Builtin read-only command execution / file-write flags
-      "rg --pre sh pattern src/",
-      "rg --pre=sh pattern src/",
-      "rg --pre-glob '*.txt' pattern src/",
-      "rg --pre-glob=*.txt pattern src/",
-      "rg --generate complete-bash",
-      "rg --generate=man",
-      "ag --pager 'sh -c id' pattern src/",
-      "ag --pager=sh pattern src/",
-      "ack --pager 'sh -c id' pattern src/",
-      "ack --pager=sh pattern src/",
-      "less -o out.txt README.md",
-      "less -O out.txt README.md",
-      "less -Ro out.txt README.md",
-      "less -oout.txt README.md",
-      "less --log-file out.txt README.md",
-      "less --log-file=out.txt README.md",
-      "less --LOG-FILE out.txt README.md",
-      "less --LOG-FILE=out.txt README.md",
-      "less -k evil.lesskey README.md",
-      "less --lesskey-file evil.lesskey README.md",
-      "less --lesskey-file=evil.lesskey README.md",
-      "less '+!touch pwned' README.md",
-      "more '+!touch pwned' README.md",
-      // Extra read-only command execution / file-write flags
-      "tree -o out.txt",
-      "tree -ao out.txt",
-      "tree -oout.txt",
-      "tree --output out.txt",
-      "tree --output=out.txt",
-      "sort --compress-program sh in.txt",
-      "sort --compress-program=sh in.txt",
-      "uniq in.txt out.txt",
-      "uniq -c in.txt out.txt",
-      "uniq -f 1 in.txt out.txt",
-      "uniq --skip-fields 1 in.txt out.txt",
-      "uniq -cf 1 in.txt out.txt",
-      "uniq - out.txt",
-      "uniq -- in.txt out.txt",
-      // sed external scripts and w/W/e commands
-      "sed -f evil.sed README.md",
-      "sed -fevil.sed README.md",
-      "sed -nf evil.sed README.md",
-      "sed --file evil.sed README.md",
-      "sed --file=evil.sed README.md",
-      "sed 'w out.txt' README.md",
-      "sed '1,5w out.txt' README.md",
-      "sed '1W out.txt' README.md",
-      "sed 'e' README.md",
-      "sed '1e touch pwned' README.md",
-      "sed 's/a/b/w out.txt' README.md",
-      "sed 's/a/b/gw out.txt' README.md",
-      "sed 's/a/b/e' README.md",
-      "sed 's/a/b/ge' README.md",
-      "sed '1p; w out.txt' README.md",
-      "sed -e '1p' -e 's/a/b/w out.txt' README.md",
-      "sed -ne's/a/b/e' README.md",
-      "sed --expression='e id' README.md",
-      "sed -l 80 'w out.txt' README.md",
-      // git global execution/config flags & subcommand output/exec flags
-      "git -c core.pager='sh -c id' log",
-      "git -ccore.pager=sh log",
-      "git -c diff.external=evil diff",
-      "git --config-env core.pager=PAGER log",
-      "git --config-env=core.pager=PAGER log",
-      "git --exec-path /tmp/evil status",
-      "git --exec-path=/tmp/evil status",
-      "git diff --output out.patch",
-      "git diff --output=out.patch",
-      "git log --output=out.log",
-      "git diff --ext-diff",
-      "git show --textconv HEAD:file",
-      "git grep --open-files-in-pager pattern",
-      "git grep --open-files-in-pager=sh pattern",
-      "git grep -O pattern",
-      "git help -w log",
-      "git help --web log",
-      // gh -w/--web flags on read subcommands
-      "gh pr view 123 -w",
-      "gh pr list --web",
-      "gh issue view 12 -w",
-      "gh issue list --web",
-      "gh repo view -w",
-      "gh run view 99 --web",
-      "gh workflow view ci -w",
-    ];
-    for (const command of rejected) {
-      assert.equal(isReadOnlyBashCommand(command), false, `expected unsafe command rejected: ${JSON.stringify(command)}`);
+  it("allows help or version queries for work-starting commands", () => {
+    for (const command of [
+      "gh issue create --help",
+      "gh pr create -h",
+      "glab issue create --help",
+      "glab mr create --version",
+      "git commit --help",
+      "git commit -h",
+      "git push --help",
+      "git push -V",
+      "git checkout -b fix/x --help",
+      "git checkout -b --help",
+      "git switch -c feat/x --help",
+      "git switch -c --help",
+      "git worktree add --help",
+      "git --version",
+    ]) {
+      assert.equal(isWorkStartingBashCommand(command), false, `expected help/version allowed: ${JSON.stringify(command)}`);
     }
   });
 
-  // ── Issue #2068: Quote-aware statement splitting ───────────────────────────
-
-  it("allows double-quoted alternations piped to read-only commands", () => {
-    assert.equal(isReadOnlyBashCommand('rg -n "SLOTS|dream" extensions/ | head -n 5'), true);
-    assert.equal(isReadOnlyBashCommand('grep -E "foo|bar" file'), true);
-    assert.equal(isReadOnlyBashCommand('git log --grep="a|b" --oneline -n 5'), true);
-    assert.equal(isReadOnlyBashCommand('rg -n "a;b&c&&d||e" extensions/'), true);
+  it("blocks GitHub issue or PR creation", () => {
+    assert.equal(isWorkStartingBashCommand("gh issue create --title bug"), true);
+    assert.equal(isWorkStartingBashCommand("gh pr create --title fix"), true);
+    assert.equal(isWorkStartingBashCommand('gh -R org/repo issue create --title "--help"'), true);
+    assert.equal(isWorkStartingBashCommand('gh pr create --title "--help"'), true);
   });
 
-  it("allows single-quoted shell metacharacters in read-only commands", () => {
-    assert.equal(isReadOnlyBashCommand("rg -n 'a|b;c&d' extensions/"), true);
-    assert.equal(isReadOnlyBashCommand("git log --grep='a|b;c'"), true);
-    assert.equal(isReadOnlyBashCommand("rg -n 'foo\\' extensions/"), true);
+  it("blocks GitLab issue or MR creation", () => {
+    assert.equal(isWorkStartingBashCommand("glab issue create --title bug"), true);
+    assert.equal(isWorkStartingBashCommand("glab mr create --title fix"), true);
+    assert.equal(isWorkStartingBashCommand("glab -R org/repo mr create --title fix"), true);
   });
 
-  it("allows ANSI-C quoted shell metacharacters in read-only commands", () => {
-    assert.equal(isReadOnlyBashCommand("rg -n $'foo\\'bar|baz;qux&1' extensions/"), true);
+  it("blocks git branch creation via checkout", () => {
+    assert.equal(isWorkStartingBashCommand("git checkout -b fix/x"), true);
+    assert.equal(isWorkStartingBashCommand("git checkout -B fix/x"), true);
+    assert.equal(isWorkStartingBashCommand("git checkout --orphan empty"), true);
+    assert.equal(isWorkStartingBashCommand("git -C /repo checkout -bfix/x"), true);
   });
 
-  it("allows escaped double quotes inside double-quoted alternations", () => {
-    assert.equal(isReadOnlyBashCommand('grep -E "foo\\"bar|baz" file'), true);
-    assert.equal(isReadOnlyBashCommand('rg "foo|\\\nbar" extensions/'), true);
+  it("blocks git branch creation via switch", () => {
+    assert.equal(isWorkStartingBashCommand("git -C /repo switch -c feat/x"), true);
+    assert.equal(isWorkStartingBashCommand("git switch -C feat/x"), true);
+    assert.equal(isWorkStartingBashCommand("git switch --create feat/x"), true);
+    assert.equal(isWorkStartingBashCommand("git switch --force-create=feat/x"), true);
+    assert.equal(isWorkStartingBashCommand("git switch --orphan empty"), true);
   });
 
-  it("allows unquoted backslash-escaped separators in read-only commands", () => {
-    assert.equal(isReadOnlyBashCommand("rg a\\|b file"), true);
-    assert.equal(isReadOnlyBashCommand("rg a\\;b file"), true);
-    assert.equal(isReadOnlyBashCommand("rg a\\&b file"), true);
-    assert.equal(isReadOnlyBashCommand('rg -n "SLOTS|dream" \\\n  extensions/'), true);
+  it("blocks git worktree add", () => {
+    assert.equal(isWorkStartingBashCommand("git worktree add ../wt -b feat/x"), true);
+    assert.equal(isWorkStartingBashCommand("git -C /repo worktree add ../wt"), true);
   });
 
-  it("allows |& piping from quoted alternation to a read-only command", () => {
-    assert.equal(isReadOnlyBashCommand('rg "a|b" f |& head -n 5'), true);
+  it("blocks git commit", () => {
+    assert.equal(isWorkStartingBashCommand('git commit -m "x"'), true);
+    assert.equal(isWorkStartingBashCommand('git commit -m "--help"'), true);
+    assert.equal(isWorkStartingBashCommand('git -c user.name=Test --git-dir=/repo/.git commit -m "x"'), true);
+    assert.equal(isWorkStartingBashCommand('2>/dev/null git commit -m "x"'), true);
   });
 
-  it("blocks |& piping from quoted alternation to a mutating command", () => {
-    assert.equal(isReadOnlyBashCommand('rg "a|b" f |& tee out'), false);
+  it("blocks git push", () => {
+    assert.equal(isWorkStartingBashCommand("git push"), true);
+    assert.equal(isWorkStartingBashCommand("git push -u origin feat/x"), true);
+    assert.equal(isWorkStartingBashCommand("git -C /repo push"), true);
   });
 
-  it("allows benign fd duplications after quoted alternations", () => {
-    assert.equal(isReadOnlyBashCommand('rg "a|b" f 2>&1 | head -n 5'), true);
-    assert.equal(isReadOnlyBashCommand('rg "a|b" f &>/dev/null'), true);
-    assert.equal(isReadOnlyBashCommand('rg "a|b" f >| /dev/null'), true);
-    assert.equal(isReadOnlyBashCommand('rg "a|b" f <&0'), true);
+  it("blocks work-starting commands in chains or subshells", () => {
+    assert.equal(isWorkStartingBashCommand('git status && git commit -m "x"'), true);
+    assert.equal(isWorkStartingBashCommand("git status; git push"), true);
+    assert.equal(isWorkStartingBashCommand('rg "a|b" f |& git push'), true);
+    assert.equal(isWorkStartingBashCommand('(git commit -m "x")'), true);
   });
 
-  it("blocks output redirections after quoted alternations", () => {
-    assert.equal(isReadOnlyBashCommand('rg "a|b" f &> out.txt'), false);
-    assert.equal(isReadOnlyBashCommand('rg "a|b" f &>> out.txt'), false);
-    assert.equal(isReadOnlyBashCommand('rg "a|b" f >| out.txt'), false);
-    assert.equal(isReadOnlyBashCommand('rg "a|b" f >& out.txt'), false);
+  it("blocks work-starting commands behind transparent wrappers", () => {
+    assert.equal(isWorkStartingBashCommand("rtk git push"), true);
+    assert.equal(isWorkStartingBashCommand('rtk proxy git commit -m "x"'), true);
+    assert.equal(isWorkStartingBashCommand('env FOO=1 git commit -m "x"'), true);
+    assert.equal(isWorkStartingBashCommand("timeout 10 git push"), true);
+    assert.equal(isWorkStartingBashCommand('nice -n 5 git commit -m "x"'), true);
+    assert.equal(isWorkStartingBashCommand("nohup git push"), true);
+    assert.equal(isWorkStartingBashCommand('command git commit -m "x"'), true);
+    assert.equal(isWorkStartingBashCommand("/usr/bin/git push"), true);
   });
 
-  it("blocks unquoted mutating pipe after quoted alternation", () => {
-    assert.equal(isReadOnlyBashCommand('rg "a|b" f | tee out'), false);
+  it("blocks work-starting commands inside command substitutions or expanding heredocs", () => {
+    assert.equal(isWorkStartingBashCommand("echo $(git commit -m x)"), true);
+    assert.equal(isWorkStartingBashCommand("echo `git push`"), true);
+    assert.equal(isWorkStartingBashCommand('echo "$(gh pr create --title x)"'), true);
+    assert.equal(isWorkStartingBashCommand("cat <<EOF\n$(git commit -m x)\nEOF"), true);
   });
 
-  it("blocks unquoted mutating semicolon chain after quoted alternation", () => {
-    assert.equal(isReadOnlyBashCommand('rg "a|b" f; rm -rf x'), false);
-    assert.equal(isReadOnlyBashCommand('rg "a|b" f; touch x'), false);
-    assert.equal(isReadOnlyBashCommand('rg "foo\\\\" ; touch x'), false);
-  });
-
-  it("blocks unquoted mutating logical or background chain after quoted alternation", () => {
-    assert.equal(isReadOnlyBashCommand('rg "a|b" f && rm x'), false);
-    assert.equal(isReadOnlyBashCommand('rg "a|b" f || touch x'), false);
-    assert.equal(isReadOnlyBashCommand('rg "a|b" f & touch x'), false);
-  });
-
-  it("blocks command substitution inside double-quoted alternations", () => {
-    assert.equal(isReadOnlyBashCommand('rg "a|$(touch x)" f'), false);
-    assert.equal(isReadOnlyBashCommand('rg "a|`touch x`" f'), false);
-  });
-
-  it("fails closed on unterminated quotes", () => {
-    assert.equal(isReadOnlyBashCommand('rg "a|b ; touch x'), false);
-    assert.equal(isReadOnlyBashCommand("rg 'a|b ; touch x"), false);
-    assert.equal(isReadOnlyBashCommand("rg $'a|b\\' ; touch x"), false);
-    assert.equal(isReadOnlyBashCommand('rg "a|b\\"'), false);
-  });
-
-  it("allows quoted heredoc containing shell operators", () => {
-    assert.equal(isReadOnlyBashCommand("cat <<'EOF'\nfoo | bar; rm -rf /\n$(touch x)\nEOF"), true);
-  });
-
-  it("blocks expanding heredoc containing mutating command substitution", () => {
-    assert.equal(isReadOnlyBashCommand("cat <<EOF\n'$(touch x)'\nEOF"), false);
-  });
-
-  it("blocks expanding heredoc containing variable-referencing arithmetic expansion", () => {
-    assert.equal(
-      isReadOnlyBashCommand("x='a[$(touch /tmp/pwned)]'; cat <<EOF\n$((x))\nEOF"),
-      false,
-    );
-  });
-
-  it("blocks variable-referencing arithmetic expansion in top-level or double-quoted commands", () => {
-    assert.equal(isReadOnlyBashCommand("x='a[$(touch /tmp/pwned)]'; echo $((x))"), false);
-    assert.equal(isReadOnlyBashCommand('x=\'a[$(touch /tmp/pwned)]\'; echo "$((x))"'), false);
-  });
-
-  it("allows pure numeric arithmetic expansion in read-only commands", () => {
-    assert.equal(isReadOnlyBashCommand("echo $((1 + 2))"), true);
-    assert.equal(isReadOnlyBashCommand("echo $((1 << 2))"), true);
-  });
-
-  it("fails closed on unclosed heredoc", () => {
-    assert.equal(isReadOnlyBashCommand("cat <<'EOF'\nhello"), false);
-  });
-
-  it("allows subshell grouping around read-only quoted alternations", () => {
-    assert.equal(isReadOnlyBashCommand('(rg -n "SLOTS|dream" extensions/ | head -n 5)'), true);
-  });
-
-  it("blocks subshell grouping with output redirect or mutating command", () => {
-    assert.equal(isReadOnlyBashCommand('(rg "a|b" f) > out.txt'), false);
-    assert.equal(isReadOnlyBashCommand('(rg "a|b" f; touch x)'), false);
-    assert.equal(isReadOnlyBashCommand('(rg "a|b" f'), false);
-  });
-
-  it("blocks output process substitution after quoted alternation", () => {
-    assert.equal(isReadOnlyBashCommand('rg "a|b" f >(tee out)'), false);
-  });
-
-  it("blocks flag smuggling after an escaped double quote", () => {
-    assert.equal(isReadOnlyBashCommand('rg "foo\\"bar" --pre=sh file'), false);
-  });
-
-  it("blocks flag smuggling after an ANSI-C escaped quote", () => {
-    assert.equal(isReadOnlyBashCommand("rg $'a\\'b' --pre=sh 'tail'"), false);
-  });
-
-  it("blocks redirect smuggling after an ANSI-C escaped quote", () => {
-    assert.equal(isReadOnlyBashCommand("rg $'a\\'b' > evil.txt 'tail'"), false);
-  });
-
-  it("blocks command substitution after an ANSI-C escaped quote", () => {
-    assert.equal(isReadOnlyBashCommand("rg $'a\\'b' $(touch evil) 'tail'"), false);
-  });
-
-  it("blocks hex-encoded flag smuggling in ANSI-C quotes", () => {
-    assert.equal(isReadOnlyBashCommand("rg $'\\x2d\\x2dpre=sh' pat src/"), false);
-  });
-
-  it("blocks flag smuggling in locale-quoted strings", () => {
-    assert.equal(isReadOnlyBashCommand('rg $"--pre=sh" pat src/'), false);
-  });
-
-  it("blocks an ANSI-C heredoc-looking payload followed by mutating command", () => {
-    assert.equal(isReadOnlyBashCommand("echo $'a\\'<<EOF\n' ; touch evil\nEOF"), false);
-  });
-
-  it("logs fail-closed debug reasons when rejecting unsafe bash syntax", () => {
-    inTempLogHome("sess-bash-fail-closed-debug", () => {
+  it("logs debug event when positive work-starting bash trigger matches", () => {
+    inTempLogHome("sess-work-starting-bash-debug", () => {
       setLogLevelPin("mandatory-skills", "debug");
-      assert.equal(isReadOnlyBashCommand('rg "a|b" f >(tee out)'), false);
-      assert.equal(isReadOnlyBashCommand('rg "a|b ; touch x'), false);
-      assert.equal(isReadOnlyBashCommand("cat <<'EOF'\nhello"), false);
-      assert.equal(isReadOnlyBashCommand('(rg "a|b" f'), false);
-      assert.equal(isReadOnlyBashCommand("rg foo \\"), false);
+      assert.equal(isWorkStartingBashCommand("git push"), true);
+      assert.equal(isWorkStartingBashCommand("echo $(git commit -m x)"), true);
 
       const logPath = getPiLogPath("mandatory-skills");
       assert.ok(logPath && fs.existsSync(logPath));
       const logText = fs.readFileSync(logPath, "utf8");
-      assert.match(logText, /"reason":"output_process_subst"/);
-      assert.match(logText, /"reason":"unterminated_quote_or_subst"/);
-      assert.match(logText, /"reason":"invalid_or_unclosed_heredoc"/);
-      assert.match(logText, /"reason":"unclosed_subshell_paren"/);
-      assert.match(logText, /"reason":"trailing_backslash"/);
+      assert.match(logText, /mandatory_skills_work_starting_bash/);
+      assert.match(logText, /"via":"statement"/);
+      assert.match(logText, /"via":"substitution"/);
     });
-  });
-
-  it("allows quoted alternation bash command through registerMandatorySkills gate while skill is unread", () => {
-    const { cwd, skillsRoot } = makeProject();
-    const skillPath = writeSkill(skillsRoot, "team-workflow", requiredSkillContent("team-workflow"));
-    const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
-    registerParent(pi);
-
-    const allowedRes = emit(
-      "tool_call",
-      { toolName: "bash", toolCallId: "tc-quoted-rg", input: { command: 'rg -n "SLOTS|dream" extensions/ | head -n 5' } },
-      { cwd },
-    );
-    assert.equal(allowedRes, undefined);
-  });
-
-  it("blocks mutating pipe after quoted alternation through registerMandatorySkills gate while skill is unread", () => {
-    const { cwd, skillsRoot } = makeProject();
-    const skillPath = writeSkill(skillsRoot, "team-workflow", requiredSkillContent("team-workflow"));
-    const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
-    registerParent(pi);
-
-    const blockedRes = emit(
-      "tool_call",
-      { toolName: "bash", toolCallId: "tc-quoted-rg-tee", input: { command: 'rg -n "SLOTS|dream" extensions/ | tee out.txt' } },
-      { cwd },
-    );
-    assert.equal(blockedRes?.block, true);
   });
 });
