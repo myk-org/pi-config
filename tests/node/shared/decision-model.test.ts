@@ -171,7 +171,7 @@ describe("decision-model settings schema, validation, and PiDash/terminal editab
     }
 
     assert.deepEqual(applySetting(projectDir, "project", "decision_model_enabled", true), { ok: true });
-    assert.deepEqual(applySetting(projectDir, "project", "decision_model_provider", "google"), { ok: true });
+    assert.deepEqual(applySetting(projectDir, "project", "decision_model_provider", "google"), { ok: true, clearedPairedKey: "decision_model_id" });
     assert.deepEqual(applySetting(projectDir, "project", "decision_model_id", "gemini-decision-2"), { ok: true });
     assert.deepEqual(applySetting(projectDir, "project", "decision_model_timeout_ms", 4000), { ok: true });
 

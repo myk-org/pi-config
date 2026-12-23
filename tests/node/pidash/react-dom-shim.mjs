@@ -79,6 +79,68 @@ class FakeElement extends FakeNode {
       removeProperty(name) { delete this[name]; },
     };
     this.attributes = new Map();
+    if (this.tagName === "OPTION") {
+      this._selected = false;
+      Object.defineProperty(this, "selected", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          return this._selected;
+        },
+        set(v) {
+          const next = Boolean(v);
+          this._selected = next;
+          if (next) {
+            let parent = this.parentNode;
+            while (parent && parent.tagName !== "SELECT") parent = parent.parentNode;
+            if (parent && !parent.multiple && !parent.hasAttribute("multiple")) {
+              for (const opt of parent.options) {
+                if (opt !== this) opt._selected = false;
+              }
+            }
+          }
+        },
+      });
+      Object.defineProperty(this, "value", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          return this.getAttribute("value") ?? this.textContent;
+        },
+        set(v) {
+          this.setAttribute("value", String(v));
+        },
+      });
+    } else if (this.tagName === "SELECT") {
+      this._value = undefined;
+      Object.defineProperty(this, "value", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          const selected = this.options.find((opt) => opt.selected === true);
+          if (selected) return selected.value;
+          return this._value ?? this.options[0]?.value ?? "";
+        },
+        set(v) {
+          const next = String(v);
+          this._value = next;
+          for (const opt of this.options) {
+            opt.selected = opt.value === next;
+          }
+        },
+      });
+    } else if (this.tagName === "INPUT") {
+      Object.defineProperty(this, "type", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          return this.getAttribute("type") ?? "text";
+        },
+        set(v) {
+          this.setAttribute("type", String(v));
+        },
+      });
+    }
   }
   setAttribute(name, value) { this.attributes.set(name, String(value)); }
   getAttribute(name) { return this.attributes.get(name) ?? null; }

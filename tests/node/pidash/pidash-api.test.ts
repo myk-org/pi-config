@@ -2060,6 +2060,20 @@ describe("pidash loopback /api/* surface", () => {
     }
   });
 
+  it("exposes decision model picker metadata on /api/settings (#2060)", async () => {
+    const { repoDir, router } = setupDecisionModelRouter();
+    const setRes = await invokeRouter(router, {
+      urlPath: `/api/settings?cwd=${encodeURIComponent(repoDir)}`,
+    });
+    assert.equal(setRes.response.statusCode, 200);
+    const setData = setRes.response.json();
+    assert.ok(Array.isArray(setData.pickers?.providers));
+    assert.ok(setData.pickers.providers.includes("decision_model_provider"));
+    assert.ok(Array.isArray(setData.pickers?.models));
+    assert.ok(setData.pickers.models.includes("decision_model_id"));
+    assert.equal(setData.pickers?.pairedModelKeys?.decision_model_provider, "decision_model_id");
+  });
+
   it("includes decisionModel stats on /api/status (#1857)", async () => {
     const { repoDir, router } = setupDecisionModelRouter();
     const statusRes = await invokeRouter(router, {

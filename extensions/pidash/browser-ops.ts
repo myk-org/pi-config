@@ -61,9 +61,13 @@ import {
 } from "../orchestrator/project-settings.js";
 import {
   mutateSetting,
+  mutateSettingsTransaction,
   type SettingsMutationProof,
 } from "../orchestrator/settings-authority.js";
 import {
+  DEFAULT_GOOGLE_DECISION_MODEL_ID,
+  GOOGLE_DECISION_PROVIDER,
+  PAIRED_MODEL_KEYS,
   isSecretSettingKey,
   isUnionedSecurityListKey,
   maskSettingValue,
@@ -94,12 +98,26 @@ export interface SettingsKeyPayload {
   source?: SettingSource;
 }
 
+export interface SettingsModelOption {
+  id: string;
+  provider: string;
+  name?: string;
+}
+
 export interface SettingsPayload {
   scope: SettingsScope;
   keys: SettingsKeyPayload[];
   error?: string;
   /** Cached host CPU & RAM capacity for tuning Coms sandbox/concurrency limits (#1562). */
   hostResources?: HostResources;
+  /** Sorted unique provider names derived from available models (when supplied). */
+  availableProviders?: string[];
+  /** Deduplicated normalized models available in the live session registry (when supplied). */
+  availableModels?: SettingsModelOption[];
+  /** Sorted unique provider names derived from available decision classifier models (when supplied). */
+  availableDecisionProviders?: string[];
+  /** Deduplicated normalized decision classifier models available in the live session registry (when supplied). */
+  availableDecisionModels?: SettingsModelOption[];
   /** Resolved settings file path (project scope) — lets browsers decide
    * whether a broadcast describes THEIR settings file even when their session
    * cwd is a different worktree/subdir of the same repo (Qodo R5). */
@@ -115,8 +133,96 @@ function isSettingsScope(v: unknown): v is SettingsScope {
   return v === "project" || v === "global";
 }
 
+function normalizeAvailableModels(
+  availableModels: readonly SettingsModelOption[],
+): { availableProviders: string[]; availableModels: SettingsModelOption[] } {
+  const seen = new Set<string>();
+  const providers = new Set<string>();
+  const normalized: SettingsModelOption[] = [];
+  for (const m of availableModels) {
+    const id = typeof m?.id === "string" ? m.id.trim() : "";
+    const provider = typeof m?.provider === "string" ? m.provider.trim() : "";
+    if (!id || !provider) continue;
+    const key = `${provider}/${id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    providers.add(provider);
+    const name = typeof m?.name === "string" ? m.name.trim() : "";
+    normalized.push({ id, provider, ...(name ? { name } : {}) });
+  }
+  return {
+    availableProviders: [...providers].sort((a, b) => a.localeCompare(b)),
+    availableModels: normalized,
+  };
+}
+
+function extractRegistryModelOptions(raw: readonly unknown[]): SettingsModelOption[] {
+  const models: SettingsModelOption[] = [];
+  for (const m of raw as any[]) {
+    const id = typeof m?.id === "string" ? m.id.trim() : "";
+    const providerRaw = typeof m?.provider === "string" ? m.provider : m?.provider?.name;
+    const provider = typeof providerRaw === "string" ? providerRaw.trim() : "";
+    if (!id || !provider) continue;
+    const name = typeof m?.name === "string" ? m.name.trim() : "";
+    models.push({ id, provider, ...(name ? { name } : {}) });
+  }
+  return models;
+}
+
+/** Extract chat model options from a live modelRegistry for settings payloads. */
+export function extractAvailableModelsForSettings(modelRegistry: any): SettingsModelOption[] | undefined {
+  if (!modelRegistry) return undefined;
+  try {
+    let raw: unknown;
+    if (typeof modelRegistry.getAvailable === "function") {
+      const avail = modelRegistry.getAvailable();
+      if (Array.isArray(avail) && avail.length > 0) {
+        raw = avail;
+      } else if (typeof modelRegistry.getAll === "function") {
+        const all = modelRegistry.getAll();
+        raw = Array.isArray(all) ? all : avail;
+      } else {
+        raw = avail;
+      }
+    } else if (typeof modelRegistry.getAll === "function") {
+      raw = modelRegistry.getAll();
+    }
+    if (!Array.isArray(raw)) return undefined;
+    return extractRegistryModelOptions(raw);
+  } catch (e: any) {
+    log.warn("extractAvailableModelsForSettings failed", { error: e?.message });
+    return undefined;
+  }
+}
+
+/**
+ * Extract decision classifier model options from a live modelRegistry.
+ * Always includes the built-in Google Decisions REST entry and never pulls ordinary chat models.
+ */
+export function extractAvailableDecisionModelsForSettings(modelRegistry: any): SettingsModelOption[] {
+  const entries: SettingsModelOption[] = [
+    { id: DEFAULT_GOOGLE_DECISION_MODEL_ID, provider: GOOGLE_DECISION_PROVIDER },
+  ];
+  if (typeof modelRegistry?.getModelsOfType === "function") {
+    try {
+      const classifierModels = modelRegistry.getModelsOfType("classifier");
+      if (Array.isArray(classifierModels)) {
+        entries.push(...extractRegistryModelOptions(classifierModels));
+      }
+    } catch (e: any) {
+      log.warn("extractAvailableDecisionModelsForSettings failed", { error: e?.message });
+    }
+  }
+  return normalizeAvailableModels(entries).availableModels;
+}
+
 /** Snapshot of every settings key for a scope, with the value stored in that scope's file. */
-export function buildSettingsPayload(cwd: string, scope: unknown): SettingsPayload {
+export function buildSettingsPayload(
+  cwd: string,
+  scope: unknown,
+  availableModels?: readonly SettingsModelOption[],
+  availableDecisionModels?: readonly SettingsModelOption[],
+): SettingsPayload {
   if (!isSettingsScope(scope)) return { scope: "project", keys: [], error: "invalid scope" };
   try {
     clearSettingsCache();
@@ -153,6 +259,18 @@ export function buildSettingsPayload(cwd: string, scope: unknown): SettingsPaylo
         source: resolved?.source ?? "D",
       };
     });
+    const modelMetadata =
+      availableModels !== undefined ? normalizeAvailableModels(availableModels) : undefined;
+    const decisionModelMetadata =
+      availableDecisionModels !== undefined
+        ? (() => {
+            const normalized = normalizeAvailableModels(availableDecisionModels);
+            return {
+              availableDecisionProviders: normalized.availableProviders,
+              availableDecisionModels: normalized.availableModels,
+            };
+          })()
+        : undefined;
     log.debug("settings_payload_built", { scope, keys: keys.length });
     // Resolved file path (project scope only) — identity of the settings
     // file being described, independent of the session's cwd (Qodo R5).
@@ -161,6 +279,8 @@ export function buildSettingsPayload(cwd: string, scope: unknown): SettingsPaylo
       scope,
       keys,
       hostResources: getHostResources(),
+      ...(modelMetadata ?? {}),
+      ...(decisionModelMetadata ?? {}),
       settingsPath,
       settingsRoot: settingsPath ? nearestRealPath(dirname(dirname(settingsPath))) : undefined,
       settingsChain: scope === "project" ? resolveProjectSettingsRoots(cwd) : undefined,
@@ -190,15 +310,39 @@ export function applySetting(
   scope: unknown,
   key: string,
   value: unknown,
-  opts?: { proof?: SettingsMutationProof },
-): { ok: boolean; error?: string } {
+  opts?: { proof?: SettingsMutationProof; pairedValue?: unknown },
+): { ok: boolean; error?: string; clearedPairedKey?: string; updatedPairedKey?: string } {
   if (!isSettingsScope(scope)) return { ok: false, error: "invalid scope" };
   const validationError = validateSettingValue(key, value, scope);
   if (validationError) {
     log.warn("browser_setting_rejected", { scope, key, error: validationError });
     return { ok: false, error: validationError };
   }
-  const result = mutateSetting(opts?.proof as SettingsMutationProof, cwd, scope, key, value);
+
+  const pairedModelKey = PAIRED_MODEL_KEYS[key];
+  const hasPairedValue = Boolean(
+    pairedModelKey && opts && "pairedValue" in opts && opts.pairedValue !== undefined,
+  );
+  if (hasPairedValue && pairedModelKey) {
+    const pairedValidationError = validateSettingValue(pairedModelKey, opts!.pairedValue, scope);
+    if (pairedValidationError) {
+      log.warn("browser_setting_rejected", { scope, key: pairedModelKey, error: pairedValidationError });
+      return { ok: false, error: pairedValidationError };
+    }
+  }
+
+  const result =
+    hasPairedValue && pairedModelKey
+      ? mutateSettingsTransaction(opts?.proof as SettingsMutationProof, cwd, scope, [
+          { key, value: value === null ? undefined : value },
+          { key: pairedModelKey, value: opts!.pairedValue === null ? undefined : opts!.pairedValue },
+        ])
+      : pairedModelKey
+        ? mutateSettingsTransaction(opts?.proof as SettingsMutationProof, cwd, scope, [
+            { key, value: value === null ? undefined : value, pairedModelKey },
+          ])
+        : mutateSetting(opts?.proof as SettingsMutationProof, cwd, scope, key, value);
+
   if (!result.ok) {
     if (result.reason === "forbidden") {
       log.warn("browser_setting_forbidden", { scope, key, error: result.error });
@@ -209,8 +353,23 @@ export function applySetting(
     }
     return { ok: false, error: result.error };
   }
-  log.info("browser_setting_applied", { scope, key, cleared: value === null });
-  return { ok: true };
+  if (hasPairedValue && pairedModelKey) {
+    log.info("browser_setting_applied", {
+      scope,
+      key,
+      cleared: value === null,
+      updatedPairedKey: pairedModelKey,
+    });
+    return { ok: true, updatedPairedKey: pairedModelKey };
+  }
+  const clearedPairedKey = result.clearedPairedKey;
+  log.info("browser_setting_applied", {
+    scope,
+    key,
+    cleared: value === null,
+    ...(clearedPairedKey ? { clearedPairedKey } : {}),
+  });
+  return { ok: true, ...(clearedPairedKey ? { clearedPairedKey } : {}) };
 }
 
 /**

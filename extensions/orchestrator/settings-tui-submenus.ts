@@ -179,6 +179,15 @@ export class NumberInputSubmenu implements Component {
 
 // ── Picker submenu (SelectList + search Input) ──────────────────────
 
+const CUSTOM_PICKER_SENTINEL = "\0__pi_custom_input__";
+
+export interface PickerCustomInputOption {
+  label: string;
+  description?: string;
+  hint: string;
+  initialValue?: string;
+}
+
 export class PickerSubmenu implements Component {
   private searchInput: Input;
   private selectList: SelectList;
@@ -186,6 +195,9 @@ export class PickerSubmenu implements Component {
   private label: string;
   private done: (value?: string) => void;
   private theme: Theme;
+  private customInput?: PickerCustomInputOption;
+  private customItem?: SelectItem;
+  private activeInput: InputSubmenu | null = null;
 
   constructor(
     label: string,
@@ -193,19 +205,44 @@ export class PickerSubmenu implements Component {
     theme: Theme,
     done: (value?: string) => void,
     initialValue?: string,
+    customInput?: PickerCustomInputOption,
   ) {
     this.label = label;
-    this.allItems = items;
     this.done = done;
     this.theme = theme;
+    this.customInput = customInput;
+
+    const effectiveItems: SelectItem[] = [...items];
+    const trimmedInitial = initialValue?.trim() ?? "";
+    if (trimmedInitial !== "" && !effectiveItems.some((item) => item.value === trimmedInitial)) {
+      effectiveItems.unshift({
+        value: trimmedInitial,
+        label: trimmedInitial,
+        description: "configured",
+      });
+    }
+    if (customInput) {
+      this.customItem = {
+        value: CUSTOM_PICKER_SENTINEL,
+        label: customInput.label,
+        description: customInput.description,
+      };
+      effectiveItems.push(this.customItem);
+    }
+    this.allItems = effectiveItems;
 
     this.searchInput = new Input();
-    this.selectList = new SelectList(items, Math.max(1, Math.min(items.length, 15)), getSelectListTheme());
+    this.selectList = new SelectList(
+      this.allItems,
+      Math.max(1, Math.min(this.allItems.length, 15)),
+      getSelectListTheme(),
+    );
     if (initialValue !== undefined) {
-      const idx = items.findIndex((item) => item.value === initialValue);
+      const target = trimmedInitial !== "" ? trimmedInitial : initialValue;
+      const idx = this.allItems.findIndex((item) => item.value === target);
       if (idx >= 0) this.selectList.setSelectedIndex(idx);
     }
-    this.selectList.onSelect = (item) => this.done(item.value);
+    this.selectList.onSelect = (item) => this.handleSelect(item);
     this.selectList.onCancel = () => this.done(undefined);
 
     const origHandleInput = this.searchInput.handleInput.bind(this.searchInput);
@@ -223,19 +260,41 @@ export class PickerSubmenu implements Component {
     };
   }
 
+  private handleSelect(item: SelectItem): void {
+    if (this.customInput && item.value === CUSTOM_PICKER_SENTINEL) {
+      this.activeInput = new InputSubmenu(
+        this.label,
+        this.customInput.initialValue ?? "",
+        this.customInput.hint,
+        this.theme,
+        this.done,
+      );
+      return;
+    }
+    this.done(item.value);
+  }
+
   private applyFilter(): void {
     const query = this.searchInput.getValue().trim();
     if (!query) {
-      this.selectList = new SelectList(this.allItems, Math.max(1, Math.min(this.allItems.length, 15)), getSelectListTheme());
+      this.selectList = new SelectList(
+        this.allItems,
+        Math.max(1, Math.min(this.allItems.length, 15)),
+        getSelectListTheme(),
+      );
     } else {
       const filtered = fuzzyFilter(this.allItems, query, (item) => `${item.label} ${item.description || ""}`);
+      if (this.customItem && !filtered.some((item) => item.value === CUSTOM_PICKER_SENTINEL)) {
+        filtered.push(this.customItem);
+      }
       this.selectList = new SelectList(filtered, Math.max(1, Math.min(filtered.length, 15)), getSelectListTheme());
     }
-    this.selectList.onSelect = (item) => this.done(item.value);
+    this.selectList.onSelect = (item) => this.handleSelect(item);
     this.selectList.onCancel = () => this.done(undefined);
   }
 
   render(width: number): string[] {
+    if (this.activeInput) return this.activeInput.render(width);
     const t = this.theme;
     const lines: string[] = [];
     lines.push(truncateToWidth(`  ${t.fg("accent", t.bold(this.label))}`, width));
@@ -255,10 +314,16 @@ export class PickerSubmenu implements Component {
   }
 
   handleInput(data: string): void {
+    if (this.activeInput) {
+      this.activeInput.handleInput(data);
+      return;
+    }
     this.searchInput.handleInput(data);
   }
 
-  invalidate(): void {}
+  invalidate(): void {
+    this.activeInput?.invalidate();
+  }
 }
 
 // ── Select submenu (enum values) ────────────────────────────────────

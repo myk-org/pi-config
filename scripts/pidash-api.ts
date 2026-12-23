@@ -123,6 +123,9 @@ import {
 } from "../extensions/orchestrator/project-settings.ts";
 import { loadOutsideCwdAllowlists } from "../extensions/orchestrator/cwd-boundary.ts";
 import {
+  MODEL_PICKER_KEYS,
+  PAIRED_MODEL_KEYS,
+  PROVIDER_PICKER_KEYS,
   buildSettingBreakdown,
   sanitizeSettingValueForModel,
   type SettingBreakdown,
@@ -2050,6 +2053,11 @@ export function collectSettings(
       provider: decisionModelProvider,
       modelId: decisionModelId,
       timeoutMs: clampDecisionTimeoutMs(getSetting(cwd, "decision_model_timeout_ms")),
+    },
+    pickers: {
+      providers: [...PROVIDER_PICKER_KEYS],
+      models: [...MODEL_PICKER_KEYS],
+      pairedModelKeys: { ...PAIRED_MODEL_KEYS },
     },
     settings,
   };

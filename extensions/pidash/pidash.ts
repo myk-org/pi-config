@@ -94,6 +94,8 @@ import {
   WORKTREE_DIRTY_POLL_INTERVAL_MS,
   applySetting,
   buildSettingsPayload,
+  extractAvailableDecisionModelsForSettings,
+  extractAvailableModelsForSettings,
   getWorktreeSummary,
   loadWorktreeDetailPayload,
   loadWorktreesPayload,
@@ -2488,7 +2490,12 @@ export function registerPidash(
         // ── #968 part G: settings page ──────────────────────────────
         if (parsed.command === "settings-get") {
           const cwd = client.lastCtx?.cwd || process.cwd();
-          const payload = buildSettingsPayload(cwd, parsed.scope);
+          const payload = buildSettingsPayload(
+            cwd,
+            parsed.scope,
+            extractAvailableModelsForSettings(client.lastCtx?.modelRegistry),
+            extractAvailableDecisionModelsForSettings(client.lastCtx?.modelRegistry),
+          );
           client.send({
             type: "settings-data",
             ...(typeof parsed.refreshReason === "string" ? { refreshReason: parsed.refreshReason } : {}),
@@ -2516,15 +2523,27 @@ export function registerPidash(
               parsed.scope,
               String(parsed.key),
               "value" in parsed ? parsed.value : null,
-              { proof: auth.proof },
+              {
+                proof: auth.proof,
+                ...("pairedValue" in parsed ? { pairedValue: parsed.pairedValue } : {}),
+              },
             );
             if (result.ok) {
               try { pi.events.emit("orchestrator:settings-changed", { key: String(parsed.key), cwd }); } catch {}
+              const pairedKey = result.clearedPairedKey ?? result.updatedPairedKey;
+              if (pairedKey) {
+                try { pi.events.emit("orchestrator:settings-changed", { key: pairedKey, cwd }); } catch {}
+              }
               // Broadcast fresh state to EVERY connected browser — settings
               // files are shared across sessions (same project / global scope),
               // so browsers watching other sessions must not keep stale values
               // (Qodo R3). The daemon fans settings-broadcast out to all.
-              const payload = buildSettingsPayload(cwd, parsed.scope);
+              const payload = buildSettingsPayload(
+                cwd,
+                parsed.scope,
+                extractAvailableModelsForSettings(client.lastCtx?.modelRegistry),
+                extractAvailableDecisionModelsForSettings(client.lastCtx?.modelRegistry),
+              );
               // sourceCwd lets browsers watching OTHER projects ignore a
               // project-scoped broadcast that isn't theirs (Qodo R4)
               client.send({ type: "settings-broadcast", payload: { type: "settings-data", sourceCwd: cwd, ...payload } });

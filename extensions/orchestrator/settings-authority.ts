@@ -709,7 +709,9 @@ export function authorizeWsHubSettingsMutation(
 
 function candidateSettingsFileForDenial(scope: SettingsScope, cwd: string): string {
   try {
-    return scope === "global" ? getGlobalSettingsPath() : getSettingsPath(cwd);
+    return scope === "global"
+      ? getGlobalSettingsPath({ migrate: false })
+      : getSettingsPath(cwd, { migrate: false });
   } catch {
     return "";
   }
@@ -755,11 +757,21 @@ export function mutateSettingsTransaction(
     };
   }
   if (proof.allowedKeys) {
-    const disallowed = mutations.find((m) => !proof.allowedKeys!.includes(m.key));
-    if (disallowed) {
+    let disallowedKey: string | undefined;
+    for (const m of mutations) {
+      if (!proof.allowedKeys.includes(m.key)) {
+        disallowedKey = m.key;
+        break;
+      }
+      if (m.pairedModelKey !== undefined && !proof.allowedKeys.includes(m.pairedModelKey)) {
+        disallowedKey = m.pairedModelKey;
+        break;
+      }
+    }
+    if (disallowedKey !== undefined) {
       log.warn("settings_mutation_rejected_key_scope", {
         scope,
-        key: disallowed.key,
+        key: disallowedKey,
         allowedKeys: proof.allowedKeys,
         channel: proof.channel,
         source: proof.source,
@@ -768,7 +780,7 @@ export function mutateSettingsTransaction(
         ok: false,
         reason: "forbidden",
         file: candidateSettingsFileForDenial(scope, cwd),
-        error: `Forbidden: authorization proof for "${proof.source}" is not permitted to mutate "${disallowed.key}"`,
+        error: `Forbidden: authorization proof for "${proof.source}" is not permitted to mutate "${disallowedKey}"`,
       };
     }
   }

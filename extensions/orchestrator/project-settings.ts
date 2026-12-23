@@ -664,9 +664,9 @@ export function setGlobalSettingsPath(path: string | null): void {
  * `restricted-folders`, `bash-policy`, `cwd-boundary`, `tool-permissions`) target this path so
  * saved security rules always apply and a subfolder cannot silently drop repo protections.
  */
-export function getSettingsPath(cwd: string): string {
+export function getSettingsPath(cwd: string, options?: { migrate?: boolean }): string {
   const piDir = join(resolveRepoRoot(cwd), ".pi");
-  return findSettingsFile(piDir) ?? join(piDir, SETTINGS_FILENAMES[0]);
+  return findSettingsFile(piDir, { migrate: options?.migrate }) ?? join(piDir, SETTINGS_FILENAMES[0]);
 }
 
 /**
@@ -2919,7 +2919,7 @@ function writeSettingsFile(
 }
 
 export type UpdateSettingResult =
-  | { ok: true; file: string; changed?: boolean }
+  | { ok: true; file: string; changed?: boolean; clearedPairedKey?: string }
   | {
       ok: false;
       reason: "invalid" | "corrupt" | "write_error" | "conflict" | "forbidden";
@@ -2958,6 +2958,8 @@ export interface SettingMutation {
   value: unknown;
   /** Atomic compare-and-swap guard: fail with reason="conflict" if current stored state differs. */
   expected?: { exists: boolean; value?: unknown };
+  /** Paired model key to clear atomically under the settings file lock when a provider key changes/clears. */
+  pairedModelKey?: string;
 }
 
 /**
@@ -3011,7 +3013,10 @@ function updateSettingsTransaction(
   options: { dedupeBackup?: boolean; expectedFilePath?: string; expectedRealPath?: string } = {},
 ): UpdateSettingResult {
   if (isHeadlessSettingsChildEnv()) {
-    const candidateFile = scope === "global" ? getGlobalSettingsPath() : join(resolveRepoRoot(cwd), ".pi", SETTINGS_FILENAMES[0]);
+    const candidateFile =
+      scope === "global"
+        ? getGlobalSettingsPath({ migrate: false })
+        : join(resolveRepoRoot(cwd), ".pi", SETTINGS_FILENAMES[0]);
     log.warn("settings_transaction_forbidden_headless_child", { scope, keys: mutations.map((m) => m.key) });
     return {
       ok: false,
@@ -3065,9 +3070,10 @@ function updateSettingsTransaction(
     clearing: boolean;
     validatedValue: unknown;
     expected?: { exists: boolean; value?: unknown };
+    pairedModelKey?: string;
   }> = [];
   for (const mutation of mutations) {
-    const { key, value, expected } = mutation;
+    const { key, value, expected, pairedModelKey } = mutation;
     const clearing = value === undefined || value === null;
     let validatedValue: unknown;
     if (clearing) {
@@ -3089,7 +3095,20 @@ function updateSettingsTransaction(
       }
       validatedValue = validated.value;
     }
-    prepared.push({ key, clearing, validatedValue, expected });
+    if (pairedModelKey !== undefined) {
+      if (!(pairedModelKey in SETTINGS_KEYS)) {
+        return { ok: false, reason: "invalid", file: filePath, error: `unknown setting key: ${pairedModelKey}` };
+      }
+      if (!clearing && SETTINGS_KEYS[pairedModelKey]?.global_only && scope === "project") {
+        return {
+          ok: false,
+          reason: "invalid",
+          file: filePath,
+          error: `${pairedModelKey} is global-only and cannot be set in project scope`,
+        };
+      }
+    }
+    prepared.push({ key, clearing, validatedValue, expected, pairedModelKey });
   }
 
   const dir = dirname(filePath);
@@ -3151,8 +3170,35 @@ function updateSettingsTransaction(
       }
 
       let anyChanged = false;
+      let clearedPairedKey: string | undefined;
       for (const m of prepared) {
-        if (m.clearing) {
+        if (m.pairedModelKey) {
+          if (m.clearing) {
+            if (m.key in current) {
+              delete current[m.key];
+              anyChanged = true;
+            }
+            if (m.pairedModelKey in current) {
+              delete current[m.pairedModelKey];
+              clearedPairedKey = m.pairedModelKey;
+              anyChanged = true;
+            }
+          } else {
+            const prevVal = current[m.key];
+            const sameProvider =
+              m.key in current &&
+              typeof prevVal === "string" &&
+              typeof m.validatedValue === "string" &&
+              prevVal.trim() === m.validatedValue.trim();
+            current[m.key] = m.validatedValue;
+            anyChanged = true;
+            if (!sameProvider) {
+              current[m.pairedModelKey] = "";
+              clearedPairedKey = m.pairedModelKey;
+              anyChanged = true;
+            }
+          }
+        } else if (m.clearing) {
           if (m.key in current) {
             delete current[m.key];
             anyChanged = true;
@@ -3174,7 +3220,7 @@ function updateSettingsTransaction(
         scope,
         cwd,
       });
-      return { ok: true, file: filePath, changed: true };
+      return { ok: true, file: filePath, changed: true, ...(clearedPairedKey ? { clearedPairedKey } : {}) };
     });
   } catch (error) {
     if (error instanceof SettingsFileCorruptError) {
