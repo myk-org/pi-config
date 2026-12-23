@@ -294,12 +294,10 @@ describe("magic-keywords (#1418)", () => {
         turnIndex,
         message: { role: "assistant", content: [], stopReason: "stop" },
         toolResults: [],
-        outcome: "completed",
-        continue: false,
       };
     }
 
-    function makeToolTurnEnd(turnIndex: number, extra?: { outcome?: string; continue?: boolean }) {
+    function makeToolTurnEnd(turnIndex: number) {
       return {
         type: "turn_end",
         turnIndex,
@@ -313,7 +311,6 @@ describe("magic-keywords (#1418)", () => {
             isError: false,
           },
         ],
-        ...extra,
       };
     }
 
@@ -387,7 +384,7 @@ describe("magic-keywords (#1418)", () => {
       await fire("turn_end", makeToolTurnEnd(0), ctx);
       assert.equal(getLevel(), "xhigh");
 
-      await fire("turn_end", makeToolTurnEnd(1, { outcome: "completed", continue: false }), ctx);
+      await fire("turn_end", makeToolTurnEnd(1), ctx);
       assert.equal(getLevel(), "xhigh");
 
       await fire("turn_end", makeStopTurnEnd(2), ctx);
@@ -415,7 +412,7 @@ describe("magic-keywords (#1418)", () => {
       await fire("turn_end", makeToolTurnEnd(0), ctx);
       assert.equal(getLevel(), "low");
 
-      await fire("turn_end", makeToolTurnEnd(1, { outcome: "completed", continue: false }), ctx);
+      await fire("turn_end", makeToolTurnEnd(1), ctx);
       assert.equal(getLevel(), "low");
 
       await fire("turn_end", makeStopTurnEnd(2), ctx);
@@ -552,7 +549,7 @@ describe("magic-keywords (#1418)", () => {
       await fire("before_agent_start", { messageType: "user", prompt: "ultrathink" }, ctx);
       assert.equal(getLevel(), "max");
 
-      await fire("turn_end", makeToolTurnEnd(0, { outcome: "completed", continue: false }), ctx);
+      await fire("turn_end", makeToolTurnEnd(0), ctx);
       assert.equal(getLevel(), "max");
 
       setRawLevel("low");
