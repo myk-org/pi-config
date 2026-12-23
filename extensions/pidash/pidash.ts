@@ -2523,12 +2523,16 @@ export function registerPidash(
               parsed.scope,
               String(parsed.key),
               "value" in parsed ? parsed.value : null,
-              { proof: auth.proof },
+              {
+                proof: auth.proof,
+                ...("pairedValue" in parsed ? { pairedValue: parsed.pairedValue } : {}),
+              },
             );
             if (result.ok) {
               try { pi.events.emit("orchestrator:settings-changed", { key: String(parsed.key), cwd }); } catch {}
-              if (result.clearedPairedKey) {
-                try { pi.events.emit("orchestrator:settings-changed", { key: result.clearedPairedKey, cwd }); } catch {}
+              const pairedKey = result.clearedPairedKey ?? result.updatedPairedKey;
+              if (pairedKey) {
+                try { pi.events.emit("orchestrator:settings-changed", { key: pairedKey, cwd }); } catch {}
               }
               // Broadcast fresh state to EVERY connected browser — settings
               // files are shared across sessions (same project / global scope),

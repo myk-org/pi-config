@@ -190,7 +190,7 @@ export function extractAvailableModelsForSettings(modelRegistry: any): SettingsM
     if (!Array.isArray(raw)) return undefined;
     return extractRegistryModelOptions(raw);
   } catch (e: any) {
-    log.debug("extractAvailableModelsForSettings failed", { error: e?.message });
+    log.warn("extractAvailableModelsForSettings failed", { error: e?.message });
     return undefined;
   }
 }
@@ -199,19 +199,18 @@ export function extractAvailableModelsForSettings(modelRegistry: any): SettingsM
  * Extract decision classifier model options from a live modelRegistry.
  * Always includes the built-in Google Decisions REST entry and never pulls ordinary chat models.
  */
-export function extractAvailableDecisionModelsForSettings(modelRegistry: any): SettingsModelOption[] | undefined {
-  if (!modelRegistry) return undefined;
+export function extractAvailableDecisionModelsForSettings(modelRegistry: any): SettingsModelOption[] {
   const entries: SettingsModelOption[] = [
     { id: DEFAULT_GOOGLE_DECISION_MODEL_ID, provider: GOOGLE_DECISION_PROVIDER },
   ];
-  if (typeof modelRegistry.getModelsOfType === "function") {
+  if (typeof modelRegistry?.getModelsOfType === "function") {
     try {
       const classifierModels = modelRegistry.getModelsOfType("classifier");
       if (Array.isArray(classifierModels)) {
         entries.push(...extractRegistryModelOptions(classifierModels));
       }
     } catch (e: any) {
-      log.debug("extractAvailableDecisionModelsForSettings failed", { error: e?.message });
+      log.warn("extractAvailableDecisionModelsForSettings failed", { error: e?.message });
     }
   }
   return normalizeAvailableModels(entries).availableModels;
@@ -311,8 +310,8 @@ export function applySetting(
   scope: unknown,
   key: string,
   value: unknown,
-  opts?: { proof?: SettingsMutationProof },
-): { ok: boolean; error?: string; clearedPairedKey?: string } {
+  opts?: { proof?: SettingsMutationProof; pairedValue?: unknown },
+): { ok: boolean; error?: string; clearedPairedKey?: string; updatedPairedKey?: string } {
   if (!isSettingsScope(scope)) return { ok: false, error: "invalid scope" };
   const validationError = validateSettingValue(key, value, scope);
   if (validationError) {
@@ -321,11 +320,28 @@ export function applySetting(
   }
 
   const pairedModelKey = PAIRED_MODEL_KEYS[key];
-  const result = pairedModelKey
-    ? mutateSettingsTransaction(opts?.proof as SettingsMutationProof, cwd, scope, [
-        { key, value: value === null ? undefined : value, pairedModelKey },
-      ])
-    : mutateSetting(opts?.proof as SettingsMutationProof, cwd, scope, key, value);
+  const hasPairedValue = Boolean(
+    pairedModelKey && opts && "pairedValue" in opts && opts.pairedValue !== undefined,
+  );
+  if (hasPairedValue && pairedModelKey) {
+    const pairedValidationError = validateSettingValue(pairedModelKey, opts!.pairedValue, scope);
+    if (pairedValidationError) {
+      log.warn("browser_setting_rejected", { scope, key: pairedModelKey, error: pairedValidationError });
+      return { ok: false, error: pairedValidationError };
+    }
+  }
+
+  const result =
+    hasPairedValue && pairedModelKey
+      ? mutateSettingsTransaction(opts?.proof as SettingsMutationProof, cwd, scope, [
+          { key, value: value === null ? undefined : value },
+          { key: pairedModelKey, value: opts!.pairedValue === null ? undefined : opts!.pairedValue },
+        ])
+      : pairedModelKey
+        ? mutateSettingsTransaction(opts?.proof as SettingsMutationProof, cwd, scope, [
+            { key, value: value === null ? undefined : value, pairedModelKey },
+          ])
+        : mutateSetting(opts?.proof as SettingsMutationProof, cwd, scope, key, value);
 
   if (!result.ok) {
     if (result.reason === "forbidden") {
@@ -336,6 +352,15 @@ export function applySetting(
       log.error("browser_setting_apply_failed", { scope, key, error: result.error });
     }
     return { ok: false, error: result.error };
+  }
+  if (hasPairedValue && pairedModelKey) {
+    log.info("browser_setting_applied", {
+      scope,
+      key,
+      cleared: value === null,
+      updatedPairedKey: pairedModelKey,
+    });
+    return { ok: true, updatedPairedKey: pairedModelKey };
   }
   const clearedPairedKey = result.clearedPairedKey;
   log.info("browser_setting_applied", {

@@ -371,6 +371,25 @@ describe("PiDash settings payload scope isolation (#1473)", () => {
     assert.deepEqual(models, [{ id: "gemini-decision-2", provider: "google" }]);
   });
 
+  it("extractAvailableDecisionModelsForSettings returns built-in google/gemini-decision-2 when modelRegistry is absent", () => {
+    assert.deepEqual(extractAvailableDecisionModelsForSettings(undefined), [
+      { id: "gemini-decision-2", provider: "google" },
+    ]);
+  });
+
+  it("buildSettingsPayload exposes built-in Google decision metadata when modelRegistry is absent", () => {
+    const payload = buildSettingsPayload(
+      projectDir,
+      "project",
+      extractAvailableModelsForSettings(undefined),
+      extractAvailableDecisionModelsForSettings(undefined),
+    );
+    assert.equal(payload.availableProviders, undefined);
+    assert.equal(payload.availableModels, undefined);
+    assert.deepEqual(payload.availableDecisionProviders, ["google"]);
+    assert.deepEqual(payload.availableDecisionModels, [{ id: "gemini-decision-2", provider: "google" }]);
+  });
+
   it("evaluates paired-model clearing against current disk state inside applySetting lock", () => {
     const settingsFile = join(projectDir, ".pi", "pi-config-settings.json");
     writeFileSync(
@@ -394,6 +413,49 @@ describe("PiDash settings payload scope isolation (#1473)", () => {
     const saved = JSON.parse(readFileSync(settingsFile, "utf8"));
     assert.equal(saved.decision_model_provider, "openai");
     assert.equal(saved.decision_model_id, "");
+  });
+
+  it("applySetting atomically writes decision_model_provider with pairedValue for decision_model_id", () => {
+    const settingsFile = join(projectDir, ".pi", "pi-config-settings.json");
+    writeFileSync(
+      settingsFile,
+      JSON.stringify({ decision_model_provider: "google", decision_model_id: "gemini-decision-2" }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const res = applySetting(projectDir, "project", "decision_model_provider", "openai", {
+      pairedValue: "gpt-6-luna",
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.updatedPairedKey, "decision_model_id");
+    assert.equal(res.clearedPairedKey, undefined);
+
+    const saved = JSON.parse(readFileSync(settingsFile, "utf8"));
+    assert.equal(saved.decision_model_provider, "openai");
+    assert.equal(saved.decision_model_id, "gpt-6-luna");
+  });
+
+  it("applySetting rejects invalid pairedValue without mutating decision_model_provider on disk", () => {
+    const settingsFile = join(projectDir, ".pi", "pi-config-settings.json");
+    writeFileSync(
+      settingsFile,
+      JSON.stringify({ decision_model_provider: "google", decision_model_id: "gemini-decision-2" }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const res = applySetting(projectDir, "project", "decision_model_provider", "openai", {
+      pairedValue: 123,
+    });
+    assert.equal(res.ok, false);
+    assert.ok(res.error);
+
+    const saved = JSON.parse(readFileSync(settingsFile, "utf8"));
+    assert.deepEqual(saved, {
+      decision_model_provider: "google",
+      decision_model_id: "gemini-decision-2",
+    });
   });
 
   it("does not migrate legacy pi-config-settings.jsonc when applySetting rejects missing proof", () => {
@@ -1558,6 +1620,70 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     );
   });
 
+  it("renders Google decision select pickers when chat availableModels is absent", async () => {
+    const base = decisionModelSettingsPayload({
+      provider: "google",
+      modelId: "gemini-decision-2",
+      availableDecisionProviders: ["google"],
+      availableDecisionModels: [{ id: "gemini-decision-2", provider: "google" }],
+    });
+    const view = await mountWithPayload({
+      ...base,
+      keys: [
+        ...base.keys,
+        {
+          key: "agent_provider",
+          type: "string",
+          default: "",
+          stored: "",
+          effective: "",
+          source: "D",
+          description: "Default agent provider",
+          group: "Memory",
+        },
+        {
+          key: "agent_model",
+          type: "string",
+          default: "",
+          stored: "",
+          effective: "",
+          source: "D",
+          description: "Default agent model",
+          group: "Memory",
+        },
+      ],
+    });
+
+    const providerSelect = elements(view.container, "select").find(
+      (el) => el.getAttribute("aria-label") === "decision_model_provider",
+    ) as HTMLSelectElement | undefined;
+    const modelSelect = elements(view.container, "select").find(
+      (el) => el.getAttribute("aria-label") === "decision_model_id",
+    ) as HTMLSelectElement | undefined;
+    assert.ok(providerSelect, "decision_model_provider should render a <select>");
+    assert.ok(modelSelect, "decision_model_id should render a <select>");
+    assert.deepEqual(
+      Array.from(providerSelect!.options).map((o) => o.textContent.trim()),
+      ["(default)", "google", "Custom provider…"],
+    );
+    assert.deepEqual(
+      Array.from(modelSelect!.options).map((o) => o.textContent.trim()),
+      ["(default)", "gemini-decision-2", "Custom model ID…"],
+    );
+
+    for (const chatKey of ["agent_provider", "agent_model"] as const) {
+      assert.equal(
+        elements(view.container, "select").some((el) => el.getAttribute("aria-label") === chatKey),
+        false,
+        `${chatKey} must not render <select> without chat availableModels`,
+      );
+      assert.ok(
+        elements(view.container, "input").some((el) => el.getAttribute("aria-label") === chatKey),
+        `${chatKey} must fall back to <input>`,
+      );
+    }
+  });
+
   it("optimistically clears decision_model_id when selecting a new provider (#2060)", async () => {
     const view = await mountWithPayload(decisionModelSettingsPayload());
 
@@ -1719,11 +1845,17 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     });
   });
 
-  it("chains paired provider save before bare model ID save when picking an unfiltered fallback model", async () => {
+  it("sends one atomic settings-set with pairedValue when picking an unfiltered fallback model", async () => {
     const view = await mountWithPayload(
       decisionModelSettingsPayload({
         provider: "",
         modelId: "",
+        availableDecisionProviders: ["google", "openrouter"],
+        availableDecisionModels: [
+          { id: "gemini-decision-2", provider: "google" },
+          { id: "shared-classifier", provider: "google" },
+          { id: "shared-classifier", provider: "openrouter" },
+        ],
       }),
     );
 
@@ -1733,7 +1865,7 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     assert.ok(modelSelect);
 
     await act(async () => {
-      triggerReactChange(modelSelect, "openrouter\u0000clf-openrouter-a");
+      triggerReactChange(modelSelect, "openrouter\u0000shared-classifier");
     });
 
     const setCallsBeforeAck = view.sent.filter((c) => c.command === "settings-set");
@@ -1742,23 +1874,67 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
       scope: "project",
       key: "decision_model_provider",
       value: "openrouter",
+      pairedValue: "shared-classifier",
     });
 
     await view.emit(
       decisionModelSettingsPayload({
         provider: "openrouter",
-        modelId: "",
+        modelId: "shared-classifier",
         extra: { sourceCwd: "/repo" },
       }),
     );
 
     const setCallsAfterAck = view.sent.filter((c) => c.command === "settings-set");
-    assert.equal(setCallsAfterAck.length, 2);
-    assert.deepEqual(setCallsAfterAck[1].extra, {
-      scope: "project",
-      key: "decision_model_id",
-      value: "clf-openrouter-a",
+    assert.equal(setCallsAfterAck.length, 1);
+  });
+
+  it("rolls back paired decision drafts when atomic pairedValue settings-set fails", async () => {
+    const view = await mountWithPayload(
+      decisionModelSettingsPayload({
+        provider: "",
+        modelId: "",
+        availableDecisionProviders: ["google", "openrouter"],
+        availableDecisionModels: [
+          { id: "gemini-decision-2", provider: "google" },
+          { id: "shared-classifier", provider: "openrouter" },
+        ],
+      }),
+    );
+
+    const modelSelect = elements(view.container, "select").find(
+      (el) => el.getAttribute("aria-label") === "decision_model_id",
+    ) as HTMLSelectElement;
+    assert.ok(modelSelect);
+
+    await act(async () => {
+      triggerReactChange(modelSelect, "openrouter\u0000shared-classifier");
     });
+
+    const optimisticProvider = elements(view.container, "select").find(
+      (el) => el.getAttribute("aria-label") === "decision_model_provider",
+    ) as HTMLSelectElement;
+    const optimisticModel = elements(view.container, "select").find(
+      (el) => el.getAttribute("aria-label") === "decision_model_id",
+    ) as HTMLSelectElement;
+    assert.equal(optimisticProvider.value, "openrouter");
+    assert.equal(optimisticModel.value, "shared-classifier");
+
+    await view.emit({
+      type: "settings-error",
+      scope: "project",
+      key: "decision_model_provider",
+      error: "lock held",
+    });
+
+    const rolledBackProvider = elements(view.container, "select").find(
+      (el) => el.getAttribute("aria-label") === "decision_model_provider",
+    ) as HTMLSelectElement;
+    const rolledBackModel = elements(view.container, "select").find(
+      (el) => el.getAttribute("aria-label") === "decision_model_id",
+    ) as HTMLSelectElement;
+    assert.equal(rolledBackProvider.value, "");
+    assert.equal(rolledBackModel.value, "");
   });
 
   it("omits value in settings-set when selecting default option in decision model pickers", async () => {

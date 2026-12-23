@@ -60,6 +60,7 @@ import {
   buildSettingsRpcSessionBinding,
   mintSettingsRpcAuth,
   mutateSetting,
+  mutateSettingsTransaction,
   type SettingsMutationProof,
 } from "./settings-authority.js";
 import { discoverAgents } from "./agents.js";
@@ -232,7 +233,7 @@ function getProviderModelInfo(modelRegistry: ModelRegistry | undefined): Provide
       }
     }
   } catch (e: any) {
-    log.debug("getProviderModelInfo classifier lookup failed", { error: e?.message });
+    log.warn("getProviderModelInfo classifier lookup failed", { error: e?.message });
   }
 
   const decisionProviderSet = new Set<string>();
@@ -1090,7 +1091,16 @@ export class SettingsOverlay implements Component {
           typeof parsed === "string" &&
           prevProviderVal.trim() === parsed.trim();
 
-        const result = saveChange(this.authProof, id, parsed, this.editScope, this.cwd);
+        const result =
+          pairedModelKey && !isSameProvider
+            ? mutateSettingsTransaction(
+                this.authProof as SettingsMutationProof,
+                this.cwd,
+                this.editScope,
+                [{ key: id, value: parsed, pairedModelKey }],
+                { dedupeBackup: true },
+              )
+            : saveChange(this.authProof, id, parsed, this.editScope, this.cwd);
         if (!result.ok) {
           const msg = result.reason === "corrupt"
             ? `Failed to save: settings file is corrupt (${result.file})`
@@ -1113,10 +1123,8 @@ export class SettingsOverlay implements Component {
             : String(parsed).slice(0, 60);
         log.info("settings_changed", id, this.editScope, logValue);
 
-        // When provider changes, auto-clear the paired model in the same scope
-        if (pairedModelKey && !isSameProvider) {
-          saveChange(this.authProof, pairedModelKey, "", this.editScope, this.cwd);
-          const modelItem = this.currentItems.find((i) => i.id === pairedModelKey);
+        if (result.clearedPairedKey) {
+          const modelItem = this.currentItems.find((i) => i.id === result.clearedPairedKey);
           if (modelItem) {
             refreshItem(
               modelItem,
@@ -1124,7 +1132,7 @@ export class SettingsOverlay implements Component {
               this.editScope,
               this.theme,
               isSearchMode,
-              this.getCategoryLabelFor(pairedModelKey),
+              this.getCategoryLabelFor(result.clearedPairedKey),
             );
           }
         }

@@ -1599,4 +1599,63 @@ describe("decision model pickers (#2060)", () => {
       }
     });
   });
+
+  it("SettingsOverlay leaves decision_model_provider paired state unchanged when atomic transaction fails", async () => {
+    const { initTheme } = await import("@earendil-works/pi-coding-agent");
+    initTheme();
+    await withIsolatedDirs(({ projectDir, projectFile }) => {
+      writeFileSync(
+        projectFile,
+        JSON.stringify({ decision_model_provider: "google", decision_model_id: "gemini-decision-2" }),
+        "utf8",
+      );
+      clearSettingsCache();
+
+      const lockPath = `${projectFile}.bak.lock`;
+      writeFileSync(lockPath, String(process.pid), "utf8");
+      const notifications: Array<{ msg: string; level?: string }> = [];
+
+      const reg = {
+        getModelsOfType: (type: string) =>
+          type === "classifier" ? [{ id: "clf-openrouter", provider: "openrouter" }] : [],
+      } as any;
+      const overlay = new SettingsOverlay(
+        { terminal: { rows: 30 }, requestRender: () => {} } as any,
+        stubTheme,
+        projectDir,
+        reg,
+        "project",
+        () => {},
+        (msg, level) => notifications.push({ msg, level }),
+        undefined,
+        {
+          categories: [{ label: "Decision Model", keys: ["decision_model_provider", "decision_model_id"] }],
+          authProof: testTuiSettingsProof("settings-tui-decision-model-qodo3-atomic"),
+        },
+      );
+      try {
+        // Attempt decision_model_provider change (google -> openrouter) while lock is held
+        overlay.handleInput("\r");
+        overlay.handleInput("\x1b[B");
+        overlay.handleInput("\r");
+
+        const rendered = stripAnsi(overlay.render(120).join("\n"));
+        assert.match(rendered, /Failed to write settings/);
+        assert.match(rendered, /gemini-decision-2/);
+        assert.ok(
+          notifications.some((n) => n.level === "error" && /Failed to write settings/.test(n.msg)),
+          "expected error notification on failed atomic transaction",
+        );
+
+        const projectSaved = JSON.parse(readFileSync(projectFile, "utf8"));
+        assert.deepEqual(projectSaved, {
+          decision_model_provider: "google",
+          decision_model_id: "gemini-decision-2",
+        });
+      } finally {
+        rmSync(lockPath, { force: true });
+        overlay.dispose?.();
+      }
+    });
+  });
 });

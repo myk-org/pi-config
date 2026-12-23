@@ -82,8 +82,7 @@ export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpen
     timer: ReturnType<typeof setTimeout>;
     hasSubmittedDraft: boolean;
     submittedDraft?: unknown;
-    pairedClearedKey?: string;
-    followUp?: { key: string; value: string };
+    pairedDraft?: { key: string; value: unknown };
   } | null>(null);
   // This panel's resolved project settings file path, learned from the first
   // settings-data it accepts — the durable identity of "my settings file"
@@ -122,44 +121,26 @@ export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpen
         delete next[pending.key];
         return next;
       });
-      if (pending.followUp) {
-        const { key: followKey, value: followValue } = pending.followUp;
-        log.info("setting saved — sending paired follow-up", {
-          key: pending.key,
-          followUpKey: followKey,
-          scope: pending.scope,
-        });
-        setDraftValue(followKey, followValue);
-        armPending(followKey, "save", followValue, true);
-        sendCmd("settings-set", { scope: pending.scope, key: followKey, value: followValue });
-        return;
-      }
       log.info("setting saved", { key: pending.key, kind: pending.kind, scope });
       notify(`${pending.kind === "clear" ? "Cleared" : "Saved"} ${pending.key} (${scope})`);
     } else {
       // Roll back the optimistic draft ONLY if it still equals the submitted value,
       // preserving any newer edits the user typed while the save was in flight.
-      if (pending.hasSubmittedDraft || pending.pairedClearedKey || pending.followUp) {
+      if (pending.hasSubmittedDraft || pending.pairedDraft) {
         setDraft((d) => {
           const rollbackMain =
             pending.hasSubmittedDraft &&
             pending.key in d &&
             Object.is(d[pending.key], pending.submittedDraft);
           const rollbackPaired = Boolean(
-            pending.pairedClearedKey &&
-              pending.pairedClearedKey in d &&
-              Object.is(d[pending.pairedClearedKey], ""),
+            pending.pairedDraft &&
+              pending.pairedDraft.key in d &&
+              Object.is(d[pending.pairedDraft.key], pending.pairedDraft.value),
           );
-          const rollbackFollowUp = Boolean(
-            pending.followUp &&
-              pending.followUp.key in d &&
-              Object.is(d[pending.followUp.key], pending.followUp.value),
-          );
-          if (!rollbackMain && !rollbackPaired && !rollbackFollowUp) return d;
+          if (!rollbackMain && !rollbackPaired) return d;
           const next = { ...d };
           if (rollbackMain) delete next[pending.key];
-          if (rollbackPaired && pending.pairedClearedKey) delete next[pending.pairedClearedKey];
-          if (rollbackFollowUp && pending.followUp) delete next[pending.followUp.key];
+          if (rollbackPaired && pending.pairedDraft) delete next[pending.pairedDraft.key];
           return next;
         });
       }
@@ -177,15 +158,14 @@ export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpen
     kind: "save" | "clear",
     submittedDraft?: unknown,
     hasSubmittedDraft = false,
-    pairedClearedKey?: string,
-    followUp?: { key: string; value: string },
+    pairedDraft?: { key: string; value: unknown },
   ) => {
     if (pendingOpRef.current) clearTimeout(pendingOpRef.current.timer);
     const timer = setTimeout(() => {
       log.warn("setting write timed out — no server ack", { key, kind });
       settlePending(false, "no response from server");
     }, 10000);
-    pendingOpRef.current = { key, kind, scope, timer, hasSubmittedDraft, submittedDraft, pairedClearedKey, followUp };
+    pendingOpRef.current = { key, kind, scope, timer, hasSubmittedDraft, submittedDraft, pairedDraft };
     setSavingKey(key);
   };
 
@@ -264,7 +244,6 @@ export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpen
         if (evChain && !isBroadcast) settingsChainRef.current = evChain;
         log.debug("settings payload received", { scope, keys: (ev as any).keys?.length });
         const hasPendingForScope = !isAncestorRefresh && pendingOpRef.current?.scope === scope;
-        const pendingFollowUp = hasPendingForScope ? pendingOpRef.current?.followUp : undefined;
         setData((prev) => {
           const next = ev as SettingsData;
           if (!prev) return next;
@@ -286,7 +265,7 @@ export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpen
         // or the reply acknowledging this tab's pending save — never on ancestor refreshes or
         // another tab's read-only settings-get reply.
         if (!isAncestorRefresh && (isInitialLoad || isBroadcast || hasPendingForScope)) {
-          setDraft(pendingFollowUp ? { [pendingFollowUp.key]: pendingFollowUp.value } : {});
+          setDraft({});
           setErrors({});
         }
         if (hasPendingForScope) settlePending(true);
@@ -855,30 +834,28 @@ export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpen
                           return;
                         }
                         const nextVal = e.target.value;
+                        const selectedOpt = pickerOptions!.find((o) => o.value === nextVal);
                         if (nextVal === CUSTOM_PICKER_OPTION_VALUE) {
                           setCustomInputKeys((m) => ({ ...m, [def.key]: true }));
                           setDraftValue(def.key, pickerCurrentValue);
-                          return;
-                        }
-                        if (nextVal === "") {
+                        } else if (nextVal === "") {
                           const pairedModelKey = PAIRED_MODEL_KEYS[def.key];
-                          const pairedClearedKey =
-                            pairedModelKey && pickerCurrentValue.trim() !== "" ? pairedModelKey : undefined;
+                          const pairedDraft =
+                            pairedModelKey && pickerCurrentValue.trim() !== ""
+                              ? { key: pairedModelKey, value: "" }
+                              : undefined;
                           setDraftValue(def.key, "");
-                          if (pairedClearedKey) {
-                            setDraftValue(pairedClearedKey, "");
+                          if (pairedDraft) {
+                            setDraftValue(pairedDraft.key, "");
                             log.debug("settings_picker_paired_model_cleared", {
                               key: def.key,
-                              pairedModelKey: pairedClearedKey,
+                              pairedModelKey: pairedDraft.key,
                               nextVal,
                             });
                           }
-                          armPending(def.key, "clear", "", true, pairedClearedKey);
+                          armPending(def.key, "clear", "", true, pairedDraft);
                           sendCmd("settings-set", { scope, key: def.key });
-                          return;
-                        }
-                        const selectedOpt = pickerOptions!.find((o) => o.value === nextVal);
-                        if (
+                        } else if (
                           selectedOpt?.impliedProvider &&
                           selectedOpt.modelValue !== undefined &&
                           PAIRED_PROVIDER_KEYS[def.key]
@@ -886,27 +863,34 @@ export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpen
                           const pairedProviderKey = PAIRED_PROVIDER_KEYS[def.key];
                           setDraftValue(pairedProviderKey, selectedOpt.impliedProvider);
                           setDraftValue(def.key, selectedOpt.modelValue);
-                          armPending(
-                            pairedProviderKey,
-                            "save",
-                            selectedOpt.impliedProvider,
-                            true,
-                            undefined,
-                            { key: def.key, value: selectedOpt.modelValue },
-                          );
-                          sendCmd("settings-set", { scope, key: pairedProviderKey, value: selectedOpt.impliedProvider });
-                          return;
+                          armPending(pairedProviderKey, "save", selectedOpt.impliedProvider, true, {
+                            key: def.key,
+                            value: selectedOpt.modelValue,
+                          });
+                          sendCmd("settings-set", {
+                            scope,
+                            key: pairedProviderKey,
+                            value: selectedOpt.impliedProvider,
+                            pairedValue: selectedOpt.modelValue,
+                          });
+                        } else {
+                          const pairedModelKey = PAIRED_MODEL_KEYS[def.key];
+                          const pairedDraft =
+                            pairedModelKey && nextVal.trim() !== pickerCurrentValue.trim()
+                              ? { key: pairedModelKey, value: "" }
+                              : undefined;
+                          setDraftValue(def.key, nextVal);
+                          if (pairedDraft) {
+                            setDraftValue(pairedDraft.key, "");
+                            log.debug("settings_picker_paired_model_cleared", {
+                              key: def.key,
+                              pairedModelKey: pairedDraft.key,
+                              nextVal,
+                            });
+                          }
+                          armPending(def.key, "save", nextVal, true, pairedDraft);
+                          sendCmd("settings-set", { scope, key: def.key, value: nextVal });
                         }
-                        const pairedModelKey = PAIRED_MODEL_KEYS[def.key];
-                        const pairedClearedKey =
-                          pairedModelKey && nextVal.trim() !== pickerCurrentValue.trim() ? pairedModelKey : undefined;
-                        setDraftValue(def.key, nextVal);
-                        if (pairedClearedKey) {
-                          setDraftValue(pairedClearedKey, "");
-                          log.debug("settings_picker_paired_model_cleared", { key: def.key, pairedModelKey: pairedClearedKey, nextVal });
-                        }
-                        armPending(def.key, "save", nextVal, true, pairedClearedKey);
-                        sendCmd("settings-set", { scope, key: def.key, value: nextVal });
                       }}
                       disabled={savingKey === def.key}
                       aria-disabled={editBlocked || savingKey === def.key}
