@@ -425,7 +425,17 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   hub.registerHandler(comsHandler);
   hub.registerHandler(confirmHandler);
   hub.registerHandler(machinesHandler);
-  const usageHandler = createUsageHandler({ dbPath: opts.usageDbPath });
+  const usageHandler = createUsageHandler({
+    dbPath: opts.usageDbPath,
+    sendAck: (sessionId, entryIds) => {
+      hub.sendEventToPeer(sessionId, {
+        domain: "usage",
+        event: "usage.ack",
+        sessionId,
+        payload: { entryIds },
+      });
+    },
+  });
   hub.registerHandler(usageHandler);
   for (const extraHandler of opts.handlers ?? []) {
     hub.registerHandler(extraHandler);

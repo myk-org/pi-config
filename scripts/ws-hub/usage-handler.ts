@@ -18,6 +18,7 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createLogger } from "../../extensions/shared/logger.ts";
 import type { WsHubDomainHandler, WsHubEventContext, WsHubHttpContext } from "./hub.ts";
+import { isOpaqueUsageProjectKey, redactUsagePathForRemote, redactUsageProjectKeyForRemote, usageProjectKeyDigest } from "./usage-redaction.ts";
 
 const log = createLogger("pi-ws-usage");
 
@@ -68,6 +69,8 @@ export interface UsageHandlerOptions {
   dbPath?: string | null;
   env?: NodeJS.ProcessEnv;
   now?: () => number;
+  /** Called after a successful commit with the entry IDs the peer may mark synced. */
+  sendAck?: (sessionId: string, entryIds: string[]) => void;
 }
 
 interface NormalizedUsageRecord extends UsageRecordInput {
@@ -439,6 +442,12 @@ function initSchema(db: DatabaseSync): void {
     );
     CREATE INDEX IF NOT EXISTS idx_usage_events_day ON usage_events(day);
     CREATE INDEX IF NOT EXISTS idx_usage_events_file_path ON usage_events(file_path);
+    CREATE TABLE IF NOT EXISTS usage_session_state (
+      session_id TEXT PRIMARY KEY,
+      file_path TEXT NOT NULL,
+      legacy_cutoff_ms INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS idx_usage_buckets_day ON usage_buckets(day);
     CREATE INDEX IF NOT EXISTS idx_indexed_files_project_key ON indexed_files(project_key);
     CREATE INDEX IF NOT EXISTS idx_indexed_files_session_id ON indexed_files(session_id);
@@ -563,6 +572,21 @@ function sessionKeyForPath(sessionId: string, filePath: string): string {
   return `${sessionId}#${digest}`;
 }
 
+function resolveProjectKeyFilter(
+  database: DatabaseSync,
+  raw: string,
+): { found: boolean; key: string } {
+  if (!isOpaqueUsageProjectKey(raw)) return { found: true, key: raw };
+  const rows = database.prepare("SELECT DISTINCT project_key FROM indexed_files").all() as Array<{
+    project_key?: unknown;
+  }>;
+  for (const row of rows) {
+    const key = String(row.project_key ?? "");
+    if (key && usageProjectKeyDigest(key) === raw) return { found: true, key };
+  }
+  return { found: false, key: raw };
+}
+
 function validPeriod(raw: string): raw is UsagePeriod {
   return raw === "all" || raw === "today" || raw === "7d" || raw === "30d";
 }
@@ -683,13 +707,18 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
       where.push("b.day <= ?");
       sqlParams.push(to);
     }
-    if (!hasCustomRange && cutoff) {
+    if (cutoff && (daysBack !== null ? !from && !to : !hasCustomRange)) {
       where.push("b.day >= ?");
       sqlParams.push(cutoff);
     }
     if (params.project?.trim()) {
-      where.push("f.project_key = ?");
-      sqlParams.push(params.project.trim());
+      const projectFilter = resolveProjectKeyFilter(database, params.project.trim());
+      if (!projectFilter.found) {
+        where.push("1 = 0");
+      } else {
+        where.push("f.project_key = ?");
+        sqlParams.push(projectFilter.key);
+      }
     }
     if (params.model?.trim()) {
       where.push("b.model = ?");
@@ -759,8 +788,13 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
     const scopedProject = (params.activeDaysProject ?? params.project ?? "").trim();
     const scopedSession = scopedProject ? (params.activeDaysSession ?? params.sessionId ?? "").trim() : "";
     if (scopedProject) {
-      activeDaysWhere.push("f.project_key = ?");
-      activeDaysParams.push(scopedProject);
+      const projectFilter = resolveProjectKeyFilter(database, scopedProject);
+      if (!projectFilter.found) {
+        activeDaysWhere.push("1 = 0");
+      } else {
+        activeDaysWhere.push("f.project_key = ?");
+        activeDaysParams.push(projectFilter.key);
+      }
     }
     if (scopedSession) {
       if (scopedSession.includes("#")) {
@@ -1023,7 +1057,9 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
       );
       totalSessions += sessionsOut.length;
       const pCost = roundCost(proj.cost_usd);
-      const projectKey = ctx.remoteCaller ? redactPathForRemote(proj.project_key) : proj.project_key;
+      const projectKey = ctx.remoteCaller
+        ? redactUsageProjectKeyForRemote(proj.project_key)
+        : proj.project_key;
       projectsOut.push({
         project_key: projectKey,
         project_name: proj.project_name,
@@ -1073,22 +1109,24 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
   function ingestRecords(
     records: readonly UsageRecordInput[],
     attribution: UsageRecordAttribution,
-  ): { inserted: number; duplicates: number } {
+  ): { inserted: number; duplicates: number; acceptedEntryIds: string[] } {
     const sessionId = cleanString(attribution.sessionId, 512);
-    if (!sessionId) return { inserted: 0, duplicates: 0 };
+    if (!sessionId) return { inserted: 0, duplicates: 0, acceptedEntryIds: [] };
     const nowMs = now();
     const normalized: NormalizedUsageRecord[] = [];
     for (const raw of records) {
       const rec = normalizeRecord(raw, { ...attribution, sessionId }, nowMs);
       if (rec) normalized.push(rec);
     }
-    if (normalized.length === 0) return { inserted: 0, duplicates: 0 };
+    if (normalized.length === 0) return { inserted: 0, duplicates: 0, acceptedEntryIds: [] };
 
     const database = getDb();
     const machine = cleanString(attribution.machine ?? "", 256);
     const remote = attribution.remote === true ? 1 : 0;
+    const acceptedEntryIds = normalized.map((rec) => rec.entryId);
     let inserted = 0;
     let duplicates = 0;
+    let historicalSkipped = 0;
 
     database.exec("BEGIN IMMEDIATE");
     try {
@@ -1100,7 +1138,15 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
           is_peer, parent_session_id, machine, remote, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
-      const findFile = database.prepare("SELECT path FROM indexed_files WHERE session_id = ? ORDER BY last_ts DESC LIMIT 1");
+      const selectState = database.prepare(
+        "SELECT file_path, legacy_cutoff_ms FROM usage_session_state WHERE session_id = ?",
+      );
+      const insertState = database.prepare(
+        "INSERT INTO usage_session_state (session_id, file_path, legacy_cutoff_ms, created_at) VALUES (?, ?, ?, ?)",
+      );
+      const selectSessionFiles = database.prepare(
+        "SELECT path, last_ts FROM indexed_files WHERE session_id = ? ORDER BY last_ts DESC",
+      );
       const upsertFile = database.prepare(`
         INSERT INTO indexed_files (
           path, inode, mtime_ns, size, byte_offset, prefix_hash,
@@ -1141,9 +1187,41 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
           cost_usd = cost_usd + excluded.cost_usd
       `);
 
+      const stateCache = new Map<string, { filePath: string; cutoffMs: number }>();
+      const ensureSessionState = (sid: string): { filePath: string; cutoffMs: number } => {
+        const cached = stateCache.get(sid);
+        if (cached) return cached;
+        const existing = selectState.get(sid) as { file_path?: unknown; legacy_cutoff_ms?: unknown } | undefined;
+        if (existing?.file_path) {
+          const state = {
+            filePath: String(existing.file_path),
+            cutoffMs: Number(existing.legacy_cutoff_ms ?? 0) || 0,
+          };
+          stateCache.set(sid, state);
+          return state;
+        }
+        const rows = selectSessionFiles.all(sid) as Array<{ path?: unknown; last_ts?: unknown }>;
+        const legacyRows = rows.filter((row) => !String(row.path ?? "").startsWith(USAGE_SESSION_PATH_PREFIX));
+        let filePath = sessionFilePath(sid);
+        let cutoffMs = 0;
+        if (legacyRows.length > 0) {
+          filePath = String(legacyRows[0].path ?? filePath);
+          for (const row of legacyRows) {
+            const parsed = Date.parse(String(row.last_ts ?? ""));
+            if (Number.isFinite(parsed) && parsed > cutoffMs) cutoffMs = parsed;
+          }
+        } else if (rows.length > 0) {
+          filePath = String(rows[0].path ?? filePath);
+        }
+        insertState.run(sid, filePath, cutoffMs, new Date(nowMs).toISOString());
+        const state = { filePath, cutoffMs };
+        stateCache.set(sid, state);
+        return state;
+      };
+
       for (const rec of normalized) {
-        const existing = findFile.get(rec.sessionId) as { path?: unknown } | undefined;
-        const filePath = existing?.path ? String(existing.path) : sessionFilePath(rec.sessionId);
+        const state = ensureSessionState(rec.sessionId);
+        const filePath = state.filePath;
         const { projectKey, projectName } = normalizeProject(rec.cwd, rec.project);
         const result = insertEvent.run(
           rec.sessionId,
@@ -1172,6 +1250,13 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
         );
         if (Number(result.changes) === 0) {
           duplicates++;
+          continue;
+        }
+        const recordMs = Date.parse(rec.ts);
+        if (state.cutoffMs > 0 && Number.isFinite(recordMs) && recordMs <= state.cutoffMs) {
+          // The legacy Python scanner already aggregated this turn. Keep the
+          // idempotency ledger row, but never add the bucket a second time.
+          historicalSkipped++;
           continue;
         }
         inserted++;
@@ -1216,8 +1301,14 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
       throw err;
     }
 
-    log.debug("usage_ingest_complete", { sessionId, inserted, duplicates, total: normalized.length });
-    return { inserted, duplicates };
+    log.debug("usage_ingest_complete", {
+      sessionId,
+      inserted,
+      duplicates,
+      historicalSkipped,
+      total: normalized.length,
+    });
+    return { inserted, duplicates, acceptedEntryIds };
   }
 
   function attributionFromContext(ctx: WsHubEventContext, payload: unknown): UsageRecordAttribution | null {
@@ -1241,24 +1332,45 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
 
     onEvent(ctx: WsHubEventContext, ev) {
       // Usage events are private to the hub and must never be re-broadcast.
+      // Always return true for recognized events, even on validation/write
+      // failure, so the hub cannot fall through to broadcastEvent.
       if (ev.event !== "usage.record" && ev.event !== "usage.sync_batch") return true;
-      const attribution = attributionFromContext(ctx, ev.payload);
-      if (!attribution) return true;
-      const payloadObj = safeJsonParse(ev.payload);
-      if (ev.event === "usage.record") {
-        const record = safeJsonParse(payloadObj?.record) ?? payloadObj;
-        if (record) ingestRecords([record as unknown as UsageRecordInput], attribution);
-        return true;
+      try {
+        const attribution = attributionFromContext(ctx, ev.payload);
+        if (!attribution) return true;
+        const payloadObj = safeJsonParse(ev.payload);
+        let result: { acceptedEntryIds: string[] } = { acceptedEntryIds: [] };
+        if (ev.event === "usage.record") {
+          const record = safeJsonParse(payloadObj?.record) ?? payloadObj;
+          if (record) result = ingestRecords([record as unknown as UsageRecordInput], attribution);
+        } else {
+          const rawRecords = Array.isArray(payloadObj?.records)
+            ? payloadObj!.records
+            : Array.isArray(payloadObj?.events)
+              ? payloadObj!.events
+              : Array.isArray(ev.payload)
+                ? (ev.payload as unknown[])
+                : [];
+          const bounded = rawRecords.slice(0, MAX_BATCH_RECORDS);
+          result = ingestRecords(bounded as UsageRecordInput[], attribution);
+        }
+        if (result.acceptedEntryIds.length > 0) {
+          try {
+            opts.sendAck?.(attribution.sessionId, result.acceptedEntryIds);
+          } catch (err) {
+            log.warn("usage_ack_send_failed", {
+              sessionId: attribution.sessionId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
+      } catch (err) {
+        log.error("usage_event_failed", {
+          event: ev.event,
+          sessionId: ctx.callerSessionId ?? null,
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
-      const rawRecords = Array.isArray(payloadObj?.records)
-        ? payloadObj!.records
-        : Array.isArray(payloadObj?.events)
-          ? payloadObj!.events
-          : Array.isArray(ev.payload)
-            ? (ev.payload as unknown[])
-            : [];
-      const bounded = rawRecords.slice(0, MAX_BATCH_RECORDS);
-      ingestRecords(bounded as UsageRecordInput[], attribution);
       return true;
     },
 

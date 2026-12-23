@@ -170,6 +170,7 @@ import {
   sanitizeDecisionModelStats,
   type DecisionModelRuntimeStats,
 } from "../extensions/shared/decision-model.ts";
+import { redactUsagePathForRemote, redactUsageProjectKeyForRemote } from "./ws-hub/usage-redaction.ts";
 
 const log = createLogger("pidash-api");
 
@@ -4164,14 +4165,6 @@ export function collectUsage(
   }
 }
 
-function redactUsagePathForRemote(raw: string): string {
-  const trimmed = raw.replace(/[\\/]+$/, "");
-  if (!trimmed) return raw;
-  const isAbsolute = trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/.test(trimmed);
-  if (!isAbsolute) return raw;
-  return path.posix.basename(trimmed.replaceAll("\\", "/")) || ".";
-}
-
 /** Redact host-absolute usage paths for non-loopback PiDash callers. */
 export function redactUsagePayloadForRemote<T>(payload: T): T {
   if (!payload || typeof payload !== "object") return payload;
@@ -4183,7 +4176,7 @@ export function redactUsagePayloadForRemote<T>(payload: T): T {
       ...project,
       project_key:
         typeof project?.project_key === "string"
-          ? redactUsagePathForRemote(project.project_key)
+          ? redactUsageProjectKeyForRemote(project.project_key)
           : project?.project_key,
       sessions: Array.isArray(project?.sessions)
         ? project.sessions.map((session: any) => ({

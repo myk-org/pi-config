@@ -10,6 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, it } from "node:test";
 
 import { collectUsage, createPidashApiRouter, createVersionCollector, isSkillRequireBeforeWork, PIDASH_API_ROUTES, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
+import { redactUsageProjectKeyForRemote } from "../../../scripts/ws-hub/usage-redaction.ts";
 import { DISCORD_SLASH_COMMAND_NAMES } from "../../../extensions/pidash/discord-commands.ts";
 import { createDaemonServer } from "../../../scripts/daemon-shared.ts";
 import { createAsyncAgentRegistry, registerPidashSession, type PiClient } from "../../../scripts/pidash-session-state.ts";
@@ -2416,9 +2417,10 @@ describe("pidash loopback /api/* surface", () => {
     assert.deepEqual(skills.requireBeforeWork, ["long-meta-skill"]);
   });
 
-  it("proxies /api/usage to pi-ws-server and redacts host paths for non-loopback callers", async () => {
-    const directDb = path.join(tmpRoot, "must-not-read-directly.db");
-    let captured: any = null;
+  const makeUsageProxyRouter = (
+    directDb: string,
+    onQuery?: (query: any) => void,
+  ): ReturnType<typeof createPidashApiRouter> => {
     const hubPayload = {
       period: "all",
       date_range: { from: null, to: null },
@@ -2474,23 +2476,35 @@ describe("pidash loopback /api/* surface", () => {
         },
       ],
     };
-    const router = createPidashApiRouter(
+    return createPidashApiRouter(
       makeBaseDeps(tmpRoot, {
         getBind: () => "0.0.0.0",
         usageDbPath: directDb,
         fetchUsage: async (query) => {
-          captured = query;
+          onQuery?.(query);
           return { ok: true, data: hubPayload };
         },
       }),
     );
+  };
 
+  it("proxies /api/usage to pi-ws-server", async () => {
+    const directDb = path.join(tmpRoot, "must-not-read-directly.db");
+    let captured: any = null;
+    const router = makeUsageProxyRouter(directDb, (query) => {
+      captured = query;
+    });
     const local = await invokeRouter(router, { urlPath: "/api/usage?period=7d&session_id=s1" });
     assert.equal(local.response.statusCode, 200);
     assert.equal(local.response.json().projects[0].project_key, "/home/secret/remote-proj");
     assert.equal(captured.period, "7d");
     assert.equal(captured.sessionId, "s1");
+    assert.equal(fs.existsSync(directDb), false, "PiDash must not open usage.db directly");
+  });
 
+  it("redacts host paths in /api/usage for non-loopback callers", async () => {
+    const directDb = path.join(tmpRoot, "must-not-read-directly-remote.db");
+    const router = makeUsageProxyRouter(directDb);
     const remote = await invokeRouter(router, {
       urlPath: "/api/usage?period=all",
       remoteAddress: "192.168.1.44",
@@ -2498,12 +2512,11 @@ describe("pidash loopback /api/* surface", () => {
     });
     assert.equal(remote.response.statusCode, 200);
     const body = remote.response.json();
-    assert.equal(body.projects[0].project_key, "remote-proj");
+    assert.equal(body.projects[0].project_key, redactUsageProjectKeyForRemote("/home/secret/remote-proj"));
     assert.equal(body.projects[0].sessions[0].session_cwd, "remote-proj");
     assert.equal(body.projects[0].sessions[0].machine, "mediaserver");
     assert.equal(body.projects[0].sessions[0].remote, true);
     assert.equal(remote.response.bodyText.includes("/home/secret"), false);
-    assert.equal(fs.existsSync(directDb), false, "PiDash must not open usage.db directly when hub fetch is configured");
   });
 
   it("detects adopted on /api/skills when frontmatter exceeds 8,192 bytes (#2058)", async () => {

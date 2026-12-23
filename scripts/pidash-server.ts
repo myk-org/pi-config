@@ -399,13 +399,32 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
       const transport = url.protocol === "https:" ? https : http;
       const headers: Record<string, string> = {};
       if (piWsToken) headers.Authorization = `Bearer ${piWsToken}`;
+      const maxResponseBytes = 64 * 1024 * 1024;
+      let settled = false;
+      const finish = (result: { ok: true; data: unknown } | { ok: false; status: number; error: string }) => {
+        if (settled) return;
+        settled = true;
+        resolve(result);
+      };
       const req = transport.request(url, { method: "GET", headers, timeout: 5_000 }, (res) => {
-        let body = "";
-        res.setEncoding("utf8");
-        res.on("data", (chunk: string) => {
-          if (body.length < 4 * 1024 * 1024) body += chunk;
+        const chunks: Buffer[] = [];
+        let bytes = 0;
+        let tooLarge = false;
+        res.on("data", (chunk: Buffer | string) => {
+          if (tooLarge || settled) return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          bytes += buf.length;
+          if (bytes > maxResponseBytes) {
+            tooLarge = true;
+            res.destroy();
+            finish({ ok: false, status: 502, error: "pi-ws-server /api/usage response too large" });
+            return;
+          }
+          chunks.push(buf);
         });
         res.on("end", () => {
+          if (tooLarge || settled) return;
+          const body = Buffer.concat(chunks).toString("utf8");
           let parsed: any = null;
           try {
             parsed = body ? JSON.parse(body) : null;
@@ -414,22 +433,24 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
           }
           const status = res.statusCode ?? 0;
           if (status >= 200 && status < 300 && parsed && typeof parsed === "object") {
-            resolve({ ok: true, data: parsed });
+            finish({ ok: true, data: parsed });
             return;
           }
           const message =
             parsed && typeof parsed.error === "string"
               ? parsed.error
-              : `pi-ws-server /api/usage returned HTTP ${status || "unknown"}`;
-          resolve({ ok: false, status: status || 502, error: message });
+              : status >= 200 && status < 300
+                ? "pi-ws-server /api/usage returned invalid JSON"
+                : `pi-ws-server /api/usage returned HTTP ${status || "unknown"}`;
+          finish({ ok: false, status: status >= 200 && status < 300 ? 502 : status || 502, error: message });
         });
       });
       req.on("error", (err: any) => {
-        resolve({ ok: false, status: 502, error: `pi-ws-server /api/usage unavailable: ${err?.message ?? String(err)}` });
+        finish({ ok: false, status: 502, error: `pi-ws-server /api/usage unavailable: ${err?.message ?? String(err)}` });
       });
       req.on("timeout", () => {
         req.destroy();
-        resolve({ ok: false, status: 504, error: "pi-ws-server /api/usage timed out" });
+        finish({ ok: false, status: 504, error: "pi-ws-server /api/usage timed out" });
       });
       req.end();
     });

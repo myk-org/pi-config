@@ -1023,7 +1023,10 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
                   callerConnId: conn.connId,
                   remoteCaller: meta.remoteCaller,
                   token: meta.token,
-                  machine: conn.session?.machine ?? meta.remoteMachine?.alias ?? meta.token?.machine ?? null,
+                  machine:
+                    meta.remoteMachine?.alias ??
+                    meta.token?.machine ??
+                    (meta.staticHubAuth === true ? null : (conn.session?.machine ?? null)),
                   remote:
                     conn.session?.remote === true ||
                     meta.remoteMachine != null ||

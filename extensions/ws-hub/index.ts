@@ -483,6 +483,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
   let pendingReloadIdleSinceMs: number | null = null;
   const syncedUsageEntryIds = new Map<string, Set<string>>();
   const messageUsageEntryIds = new WeakMap<object, string>();
+  let hubUsageCapability = false;
   const MAX_USAGE_SYNC_BATCH = 200;
 
   function finiteUsageInt(value: unknown): number {
@@ -509,30 +510,32 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     return new Date().toISOString();
   }
 
-  function usageEntryIdForMessage(message: any): string {
-    if (message && typeof message === "object") {
-      const mapped = messageUsageEntryIds.get(message);
-      if (mapped) return mapped;
-      const explicit =
-        (typeof message.entryId === "string" && message.entryId.trim()) ||
-        (typeof message.id === "string" && message.id.trim()) ||
-        "";
-      if (explicit) {
-        messageUsageEntryIds.set(message, explicit);
-        return explicit;
+  function findSessionEntryIdForMessage(ctx: any, message: any): string {
+    const entries =
+      typeof ctx?.sessionManager?.getEntries === "function" ? ctx.sessionManager.getEntries() : [];
+    if (!Array.isArray(entries)) return "";
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i];
+      if (entry?.type === "message" && entry.message === message && typeof entry.id === "string" && entry.id) {
+        return entry.id;
       }
     }
-    const responseId = typeof message?.responseId === "string" ? message.responseId.trim() : "";
-    if (responseId) return responseId;
-    const basis = JSON.stringify([
-      message?.timestamp ?? null,
-      message?.role ?? null,
-      message?.provider ?? null,
-      message?.model ?? null,
-      message?.usage ?? null,
-      message?.content ?? null,
-    ]);
-    return `msg:${crypto.createHash("sha256").update(basis).digest("hex").slice(0, 40)}`;
+    // Fallback for session-manager implementations that clone message objects.
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i];
+      if (
+        entry?.type === "message" &&
+        entry.message?.role === "assistant" &&
+        entry.message?.timestamp === message?.timestamp &&
+        entry.message?.provider === message?.provider &&
+        entry.message?.model === message?.model &&
+        typeof entry.id === "string" &&
+        entry.id
+      ) {
+        return entry.id;
+      }
+    }
+    return "";
   }
 
   function usageSessionName(ctx: any): string {
@@ -624,11 +627,17 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
 
   function emitUsageRecord(ctx: any, sessionId: string, record: Record<string, unknown>): boolean {
     const entryId = typeof record.entryId === "string" ? record.entryId : "";
-    if (!entryId || !client?.isConnected()) return false;
+    if (!entryId || !hubUsageCapability || !client?.isConnected()) return false;
     if (usageSyncedSet(sessionId).has(entryId)) return true;
-    const sent = client.emitEvent("usage", "usage.record", record, sessionId);
-    if (sent) usageSyncedSet(sessionId).add(entryId);
-    return sent;
+    return client.emitEvent("usage", "usage.record", record, sessionId);
+  }
+
+  function ackUsageEntries(sessionId: string, entryIds: unknown): void {
+    if (!sessionId || !Array.isArray(entryIds)) return;
+    const synced = usageSyncedSet(sessionId);
+    for (const entryId of entryIds) {
+      if (typeof entryId === "string" && entryId) synced.add(entryId);
+    }
   }
 
   function collectUsageRecords(ctx: any, sessionId: string): Array<Record<string, unknown>> {
@@ -640,8 +649,8 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     for (const entry of entries) {
       if (!entry || typeof entry !== "object") continue;
       if (entry.type === "message" && entry.message?.role === "assistant" && entry.message?.usage) {
-        const entryId = usageEntryIdForMessage(entry.message);
-        if (synced.has(entryId)) continue;
+        const entryId = typeof entry.id === "string" ? entry.id.trim() : "";
+        if (!entryId || synced.has(entryId)) continue;
         const record = buildUsageRecord(ctx, sessionId, entryId, {
           provider: entry.message.provider,
           model: entry.message.model,
@@ -666,7 +675,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
   }
 
   function syncUsageForContext(ctx: any, reason: string): void {
-    if (disposed || !client?.isConnected()) return;
+    if (disposed || !hubUsageCapability || !client?.isConnected()) return;
     const sessionId = activeSessionId || resolveCtxSessionId(ctx);
     if (!sessionId) return;
     const records = collectUsageRecords(ctx, sessionId);
@@ -676,10 +685,6 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       const chunk = records.slice(i, i + MAX_USAGE_SYNC_BATCH);
       const sent = client.emitEvent("usage", "usage.sync_batch", { sessionId, records: chunk }, sessionId);
       if (!sent) break;
-      const synced = usageSyncedSet(sessionId);
-      for (const record of chunk) {
-        if (typeof record.entryId === "string") synced.add(record.entryId);
-      }
       sentCount += chunk.length;
     }
     if (sentCount > 0) {
@@ -1400,14 +1405,27 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     for (const { domain, method, handler } of registeredRpcs.values()) {
       connectedClient.handleRpc(domain, method, handler);
     }
+    connectedClient.onEvent((ev) => {
+      if (ev.domain !== "usage" || ev.event !== "usage.ack") return;
+      const ackSessionId = ev.sessionId || activeSessionId || sessionId;
+      ackUsageEntries(ackSessionId, (ev.payload as any)?.entryIds);
+    });
     connectedClient.onWelcome((w) => {
       clearRespawnTimer();
-      log.info("pi_ws_peer_connected", { serverId: w.serverId, sessionId: w.sessionId, port, bind });
+      hubUsageCapability = Array.isArray(w.capabilities) && w.capabilities.includes("usage");
+      log.info("pi_ws_peer_connected", {
+        serverId: w.serverId,
+        sessionId: w.sessionId,
+        port,
+        bind,
+        usage: hubUsageCapability,
+      });
       const syncedSessionId = w.sessionId || sessionId;
       if (syncedSessionId) syncedUsageEntryIds.delete(syncedSessionId);
       syncUsageForContext(lastCtx ?? ctx, "welcome");
     });
     connectedClient.onDisconnect(() => {
+      hubUsageCapability = false;
       scheduleAutoRespawn(connectedClient);
     });
     connectedClient.connect();
@@ -1842,14 +1860,54 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     if (!message || message.role !== "assistant" || !message.usage) return;
     const sessionId = activeSessionId || resolveCtxSessionId(ctx);
     if (!sessionId) return;
+
+    const emitForEntry = (entryId: string): void => {
+      if (!entryId) return;
+      messageUsageEntryIds.set(message, entryId);
+      const record = buildUsageRecord(ctx, sessionId, entryId, {
+        provider: message.provider,
+        model: message.model,
+        usage: message.usage,
+        timestamp: message.timestamp,
+      });
+      if (record) emitUsageRecord(ctx, sessionId, record);
+    };
+
     const explicitEntryId =
       (typeof event?.entryId === "string" && event.entryId.trim()) ||
       (typeof event?.messageEntryId === "string" && event.messageEntryId.trim()) ||
       "";
-    if (explicitEntryId && message && typeof message === "object") {
-      messageUsageEntryIds.set(message, explicitEntryId);
+    if (explicitEntryId) {
+      emitForEntry(explicitEntryId);
+      return;
     }
-    const entryId = usageEntryIdForMessage(message);
+    const cachedEntryId = messageUsageEntryIds.get(message);
+    if (cachedEntryId) {
+      emitForEntry(cachedEntryId);
+      return;
+    }
+    const immediateEntryId = findSessionEntryIdForMessage(ctx, message);
+    if (immediateEntryId) {
+      emitForEntry(immediateEntryId);
+      return;
+    }
+    // Pi persists the assistant entry after message_end handlers return. Resolve
+    // the real entry id on the next check phase so live and replayed turns share
+    // one idempotency key (and identical messages never collapse together).
+    setImmediate(() => {
+      if (disposed) return;
+      const resolved = findSessionEntryIdForMessage(ctx, message);
+      if (resolved) emitForEntry(resolved);
+    }).unref?.();
+  });
+
+  pi.on("turn_end", (event: any, ctx: any) => {
+    const message = event?.message;
+    const entryId = typeof event?.messageEntryId === "string" ? event.messageEntryId.trim() : "";
+    if (!message || message.role !== "assistant" || !message.usage || !entryId) return;
+    const sessionId = activeSessionId || resolveCtxSessionId(ctx);
+    if (!sessionId) return;
+    messageUsageEntryIds.set(message, entryId);
     const record = buildUsageRecord(ctx, sessionId, entryId, {
       provider: message.provider,
       model: message.model,
@@ -1895,6 +1953,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     inFlightConnect = null;
     lastHealth = null;
     fallbackSessionId = null;
+    hubUsageCapability = false;
     syncedUsageEntryIds.clear();
     unsubSettings();
     unsubRemoteMachinesSettings();

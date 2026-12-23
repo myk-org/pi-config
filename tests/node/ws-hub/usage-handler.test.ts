@@ -16,6 +16,7 @@ import { afterEach, describe, it } from "node:test";
 import { createWsHubClient, type WsHubClient } from "../../../extensions/shared/ws-hub-client.ts";
 import { startPiWsServer, type PiWsServerHandle } from "../../../scripts/pi-ws-server.ts";
 import { createUsageHandler } from "../../../scripts/ws-hub/usage-handler.ts";
+import { redactUsageProjectKeyForRemote } from "../../../scripts/ws-hub/usage-redaction.ts";
 
 const servers: PiWsServerHandle[] = [];
 const clients: WsHubClient[] = [];
@@ -55,6 +56,15 @@ function httpJson(
   });
 }
 
+async function waitFor(predicate: () => boolean, timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error("waitFor timeout");
+}
+
 async function connectPeer(
   port: number,
   hello: ConstructorParameters<typeof Object>[0] & Record<string, unknown>,
@@ -77,6 +87,90 @@ async function connectPeer(
   client.connect();
   await welcomed;
   return client;
+}
+
+async function startRemoteAttributionServer(prefix: string): Promise<PiWsServerHandle> {
+  const tmp = makeTmpDir(prefix);
+  const dbPath = path.join(tmp, "usage.db");
+  const machine = {
+    alias: "mediaserver",
+    host: "127.0.0.1",
+    port: 22,
+    user: "u",
+    backend: "podman" as const,
+    maxPeers: 4,
+    enabled: true,
+    tokenHash: "x",
+    createdAt: new Date().toISOString(),
+  };
+  const server = await startPiWsServer({
+    port: 0,
+    bind: "127.0.0.1",
+    lockfilePath: null,
+    usageDbPath: dbPath,
+    hubToken: "hub-secret",
+    isLocalClient: () => false,
+    machinesOptions: {
+      isEnabled: () => true,
+      loadMachines: () => [machine],
+      loadHubToken: () => "hub-secret",
+      ensureHubToken: () => "hub-secret",
+    },
+  });
+  servers.push(server);
+  return server;
+}
+
+async function emitRemoteUsage(server: PiWsServerHandle): Promise<void> {
+  const remotePeer = await connectPeer(
+    server.port,
+    {
+      sessionId: "remote-sess-1",
+      project: "remote-proj",
+      cwd: "/home/user/remote-proj",
+      machine: "remote-host",
+      hostname: "remote-host",
+      backend: "podman",
+      supervised: true,
+      capabilities: ["session", "usage"],
+    },
+    "hub-secret",
+  );
+  remotePeer.emitEvent("usage", "usage.record", {
+    ...baseRecord({
+      sessionId: "spoofed-session",
+      entryId: "remote-entry",
+      cwd: "/home/user/remote-proj",
+      project: "remote-proj",
+      sessionName: "Remote Peer",
+      isPeer: true,
+      parentSessionId: "parent-1",
+    }),
+  });
+
+  const nativePeer = await connectPeer(
+    server.port,
+    {
+      sessionId: "remote-native-1",
+      project: "native-proj",
+      cwd: "/home/user/native-proj",
+      machine: "remote-host",
+      hostname: "remote-host",
+      backend: "native",
+      capabilities: ["session", "usage"],
+    },
+    "hub-secret",
+  );
+  nativePeer.emitEvent("usage", "usage.record", {
+    ...baseRecord({
+      entryId: "native-entry",
+      cwd: "/home/user/native-proj",
+      project: "native-proj",
+      sessionName: "Remote Native",
+      isPeer: false,
+    }),
+  });
+  await new Promise((r) => setTimeout(r, 250));
 }
 
 function baseRecord(overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -233,85 +327,30 @@ describe("pi-ws-server usage handler", () => {
     }
   });
 
-  it("stamps machine/remote from the hub connection and redacts paths for remote callers", async () => {
-    const tmp = makeTmpDir("usage-handler-remote-");
-    const dbPath = path.join(tmp, "usage.db");
-    const machine = {
-      alias: "mediaserver",
-      host: "127.0.0.1",
-      port: 22,
-      user: "u",
-      backend: "podman" as const,
-      maxPeers: 4,
-      enabled: true,
-      tokenHash: "x",
-      createdAt: new Date().toISOString(),
-    };
-    const server = await startPiWsServer({
-      port: 0,
-      bind: "127.0.0.1",
-      lockfilePath: null,
-      usageDbPath: dbPath,
-      hubToken: "hub-secret",
-      isLocalClient: () => false,
-      machinesOptions: {
-        isEnabled: () => true,
-        loadMachines: () => [machine],
-        loadHubToken: () => "hub-secret",
-        ensureHubToken: () => "hub-secret",
-      },
-    });
-    servers.push(server);
+  it("stamps hub-authenticated machine/remote on remote native and Podman usage rows", async () => {
+    const server = await startRemoteAttributionServer("usage-handler-remote-attr-");
+    await emitRemoteUsage(server);
 
-    const remotePeer = await connectPeer(
-      server.port,
-      {
-        sessionId: "remote-sess-1",
-        project: "remote-proj",
-        cwd: "/home/user/remote-proj",
-        machine: "remote-host",
-        hostname: "remote-host",
-        backend: "podman",
-        supervised: true,
-        capabilities: ["session", "usage"],
-      },
-      "hub-secret",
-    );
-    remotePeer.emitEvent("usage", "usage.record", {
-      ...baseRecord({
-        sessionId: "spoofed-session",
-        entryId: "remote-entry",
-        cwd: "/home/user/remote-proj",
-        project: "remote-proj",
-        sessionName: "Remote Peer",
-        isPeer: true,
-        parentSessionId: "parent-1",
-      }),
-    });
+    const payload = server.usageHandler.queryUsage({ period: "all" }) as any;
+    const allSessions = payload.projects.flatMap((p: any) => p.sessions);
+    const session = allSessions.find((s: any) => s.session_id === "remote-sess-1");
+    assert.ok(session, "hub must ignore spoofed payload sessionId");
+    assert.equal(session.machine, "mediaserver");
+    assert.equal(session.remote, true);
+    assert.equal(session.is_peer, true);
+    assert.equal(session.parent_session_id, "parent-1");
 
-    const nativePeer = await connectPeer(
-      server.port,
-      {
-        sessionId: "remote-native-1",
-        project: "native-proj",
-        cwd: "/home/user/native-proj",
-        machine: "remote-host",
-        hostname: "remote-host",
-        backend: "native",
-        capabilities: ["session", "usage"],
-      },
-      "hub-secret",
-    );
-    nativePeer.emitEvent("usage", "usage.record", {
-      ...baseRecord({
-        entryId: "native-entry",
-        cwd: "/home/user/native-proj",
-        project: "native-proj",
-        sessionName: "Remote Native",
-        isPeer: false,
-      }),
-    });
-    await new Promise((r) => setTimeout(r, 250));
+    const native = allSessions.find((s: any) => s.session_id === "remote-native-1");
+    assert.ok(native, "remote native session must be present");
+    assert.equal(native.machine, "mediaserver");
+    assert.equal(native.remote, true);
+    assert.equal(native.is_peer, false);
+    assert.equal(native.kinds.some((k: any) => k.kind === "assistant"), true);
+  });
+
+  it("redacts host paths for remote callers while keeping project filters round-trippable", async () => {
+    const server = await startRemoteAttributionServer("usage-handler-remote-redact-");
+    await emitRemoteUsage(server);
 
     const clientToken = server.tokenStore.mint({ role: "client" });
     const api = await httpJson(server.port, "/api/usage?period=all", {
@@ -320,20 +359,27 @@ describe("pi-ws-server usage handler", () => {
     assert.equal(api.status, 200);
     const allSessions = api.body.projects.flatMap((p: any) => p.sessions);
     const session = allSessions.find((s: any) => s.session_id === "remote-sess-1");
-    assert.ok(session, "hub must ignore spoofed payload sessionId");
-    assert.equal(session.machine, "mediaserver");
-    assert.equal(session.remote, true);
-    assert.equal(session.is_peer, true);
+    assert.ok(session);
     assert.equal(session.session_cwd, "remote-proj", "remote caller must not see host-absolute paths");
-    const remoteProject = api.body.projects.find((p: any) => p.sessions.some((s: any) => s.session_id === "remote-sess-1"));
-    assert.equal(remoteProject.project_key, "remote-proj");
+    const remoteProject = api.body.projects.find((p: any) =>
+      p.sessions.some((s: any) => s.session_id === "remote-sess-1"),
+    );
+    const opaqueProjectKey = redactUsageProjectKeyForRemote("/home/user/remote-proj");
+    assert.equal(remoteProject.project_key, opaqueProjectKey);
+    assert.equal(remoteProject.project_key.includes("/"), false);
 
-    const native = allSessions.find((s: any) => s.session_id === "remote-native-1");
-    assert.ok(native, "remote native session must be present");
-    assert.equal(native.machine, "mediaserver");
-    assert.equal(native.remote, true);
-    assert.equal(native.is_peer, false);
-    assert.equal(native.kinds.some((k: any) => k.kind === "assistant"), true);
+    const filtered = await httpJson(
+      server.port,
+      `/api/usage?period=all&project=${encodeURIComponent(opaqueProjectKey)}&active_days_project=${encodeURIComponent(opaqueProjectKey)}`,
+      { Authorization: `Bearer ${clientToken.token}` },
+    );
+    assert.equal(filtered.status, 200);
+    assert.equal(
+      filtered.body.projects.some((p: any) => p.sessions.some((s: any) => s.session_id === "remote-sess-1")),
+      true,
+      "opaque project key must round-trip through hub filters",
+    );
+    assert.deepEqual(filtered.body.active_days, ["2026-05-01"]);
   });
 
   it("exposes GET /api/usage on pi-ws-server with period/model/project/session filters", async () => {
@@ -371,4 +417,200 @@ describe("pi-ws-server usage handler", () => {
     const bad = await httpJson(server.port, "/api/usage?period=nope");
     assert.equal(bad.status, 400);
   });
+  it("does not re-count legacy scanner rows when a reconnect replays historical turns", () => {
+    const tmp = makeTmpDir("usage-handler-legacy-replay-");
+    const dbPath = path.join(tmp, "usage.db");
+    const bootstrap = createUsageHandler({ dbPath });
+    bootstrap.queryUsage({ period: "all" });
+    bootstrap.close?.();
+
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      INSERT INTO indexed_files (
+        path, inode, mtime_ns, size, byte_offset, prefix_hash,
+        project_key, project_name, session_id, session_cwd, session_name,
+        first_ts, last_ts, source_kind, is_peer, parent_session_id, machine, remote
+      ) VALUES (
+        '/old/session.jsonl', 1, 1, 10, 0, '',
+        '/workspace/alpha', 'alpha', 'sess-legacy', '/workspace/alpha', 'Legacy',
+        '2026-04-01T10:00:00.000Z', '2026-05-01T12:00:00.000Z', 'host', 0, '', 'host-a', 0
+      );
+      INSERT INTO usage_buckets (
+        file_path, day, provider, model, kind, turns,
+        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+        reasoning_tokens, total_tokens, cost_usd
+      ) VALUES (
+        '/old/session.jsonl', '2026-04-01', 'anthropic', 'claude-old', 'assistant',
+        1, 10, 5, 0, 0, 0, 15, 1.0
+      );
+    `);
+    db.close();
+
+    const handler = createUsageHandler({ dbPath });
+    try {
+      const replay = [
+        baseRecord({
+          sessionId: "sess-legacy",
+          entryId: "old-turn",
+          ts: "2026-05-01T10:00:00Z",
+          costUsd: 0.5,
+        }),
+      ];
+      const fresh = [
+        baseRecord({
+          sessionId: "sess-legacy",
+          entryId: "new-turn",
+          ts: "2026-05-02T10:00:00Z",
+          costUsd: 0.25,
+        }),
+      ];
+      handler.ingestRecords(replay as any, { sessionId: "sess-legacy", machine: "host-a", remote: false });
+      handler.ingestRecords([...replay, ...fresh] as any, {
+        sessionId: "sess-legacy",
+        machine: "host-a",
+        remote: false,
+      });
+      const payload = handler.queryUsage({ period: "all" }) as any;
+      assert.equal(payload.totals.turns, 2, "legacy turn must not be counted twice");
+      assert.equal(payload.totals.cost_usd, 1.25);
+      assert.equal(payload.projects[0].sessions.length, 1);
+      assert.equal(payload.projects[0].sessions[0].first_ts, "2026-04-01T10:00:00.000Z");
+      assert.equal(payload.projects[0].sessions[0].last_ts, "2026-05-02T10:00:00.000Z");
+    } finally {
+      handler.close?.();
+    }
+  });
+
+  it("applies the days filter to the SQL day window", () => {
+    const tmp = makeTmpDir("usage-handler-days-");
+    const dbPath = path.join(tmp, "usage.db");
+    const now = new Date();
+    const todayNoon = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12).toISOString();
+    const old = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 2, 12).toISOString();
+    const handler = createUsageHandler({ dbPath, now: () => now.getTime() });
+    try {
+      handler.ingestRecords(
+        [
+          baseRecord({ entryId: "today", ts: todayNoon, costUsd: 0.5 }),
+          baseRecord({ entryId: "old", ts: old, costUsd: 0.25 }),
+        ] as any,
+        { sessionId: "sess-usage-1", machine: "host-a", remote: false },
+      );
+      const payload = handler.queryUsage({ period: "all", days: "1" }) as any;
+      assert.equal(payload.totals.turns, 1);
+      assert.equal(payload.totals.cost_usd, 0.5);
+    } finally {
+      handler.close?.();
+    }
+  });
+
+  it("does not trust a shared-token peer's self-reported machine", async () => {
+    const tmp = makeTmpDir("usage-handler-spoof-");
+    const dbPath = path.join(tmp, "usage.db");
+    const server = await startPiWsServer({
+      port: 0,
+      bind: "127.0.0.1",
+      lockfilePath: null,
+      usageDbPath: dbPath,
+      hubToken: "hub-secret",
+      isLocalClient: () => false,
+      machinesOptions: {
+        isEnabled: () => true,
+        loadMachines: () => [],
+        loadHubToken: () => "hub-secret",
+        ensureHubToken: () => "hub-secret",
+      },
+    });
+    servers.push(server);
+
+    const peer = await connectPeer(
+      server.port,
+      {
+        sessionId: "spoofed-machine-session",
+        project: "spoofed",
+        cwd: "/tmp/spoofed",
+        machine: "spoofed-machine",
+        hostname: "spoofed-host",
+        backend: "native",
+        capabilities: ["session", "usage"],
+      },
+      "hub-secret",
+    );
+    peer.emitEvent("usage", "usage.record", {
+      ...baseRecord({ entryId: "spoof-entry", cwd: "/tmp/spoofed", project: "spoofed" }),
+    });
+    await new Promise((r) => setTimeout(r, 250));
+
+    const payload = server.usageHandler.queryUsage({ period: "all" }) as any;
+    const session = payload.projects[0].sessions[0];
+    assert.equal(session.session_id, "spoofed-machine-session");
+    assert.equal(session.remote, true);
+    assert.equal(session.machine, null);
+    assert.notEqual(session.machine, "spoofed-machine");
+    assert.notEqual(session.machine, "spoofed-host");
+  });
+
+  it("acknowledges committed usage entries to the peer", async () => {
+    const tmp = makeTmpDir("usage-handler-ack-");
+    const dbPath = path.join(tmp, "usage.db");
+    const server = await startPiWsServer({ port: 0, bind: "127.0.0.1", lockfilePath: null, usageDbPath: dbPath });
+    servers.push(server);
+    const peer = await connectPeer(server.port, {
+      sessionId: "sess-usage-1",
+      project: "alpha",
+      cwd: "/workspace/alpha",
+      machine: "host-a",
+      capabilities: ["session", "usage"],
+    });
+    const acks: string[][] = [];
+    peer.onEvent((ev) => {
+      if (ev.domain === "usage" && ev.event === "usage.ack") {
+        const ids = (ev.payload as any)?.entryIds;
+        if (Array.isArray(ids)) acks.push(ids.map(String));
+      }
+    });
+    peer.emitEvent("usage", "usage.record", baseRecord());
+    await waitFor(() => acks.length > 0, 4000);
+    assert.deepEqual(acks[0], ["entry-1"]);
+  });
+
+  it("does not broadcast private usage events when the database write fails", async () => {
+    const tmp = makeTmpDir("usage-handler-write-fail-");
+    const badDbPath = path.join(tmp, "usage-db-is-a-directory");
+    fs.mkdirSync(badDbPath);
+    const server = await startPiWsServer({
+      port: 0,
+      bind: "127.0.0.1",
+      lockfilePath: null,
+      usageDbPath: badDbPath,
+    });
+    servers.push(server);
+
+    const viewer = createWsHubClient({ url: `ws://127.0.0.1:${server.port}/ws/client`, reconnect: false });
+    clients.push(viewer);
+    const leaked: string[] = [];
+    viewer.onEvent((ev) => {
+      if (ev.domain === "usage") leaked.push(ev.event);
+    });
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("viewer welcome timeout")), 4000);
+      viewer.onWelcome(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+      viewer.connect();
+    });
+
+    const peer = await connectPeer(server.port, {
+      sessionId: "sess-write-fail",
+      project: "alpha",
+      cwd: "/workspace/alpha",
+      machine: "host-a",
+      capabilities: ["session", "usage"],
+    });
+    peer.emitEvent("usage", "usage.record", baseRecord({ sessionId: "sess-write-fail" }));
+    await new Promise((r) => setTimeout(r, 300));
+    assert.deepEqual(leaked, [], "failed usage writes must not fall through to broadcastEvent");
+  });
+
 });

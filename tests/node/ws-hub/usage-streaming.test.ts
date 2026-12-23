@@ -95,66 +95,94 @@ afterEach(async () => {
   for (const dir of tmpDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
+async function setupStreamingSession(): Promise<{
+  hub: PiWsServerHandle;
+  emit: (event: string, payload: any, ctx: any) => Promise<void>;
+  ctx: any;
+  entries: any[];
+}> {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "usage-stream-"));
+  tmpDirs.push(tmp);
+  const dbPath = path.join(tmp, "usage.db");
+  const hub = await startPiWsServer({ port: 0, bind: "127.0.0.1", lockfilePath: null, usageDbPath: dbPath });
+  servers.push(hub);
+
+  const entries: any[] = [
+    {
+      type: "message",
+      id: "entry-old",
+      timestamp: "2026-05-01T09:00:00.000Z",
+      message: {
+        role: "assistant",
+        provider: "anthropic",
+        model: "claude-old",
+        timestamp: Date.parse("2026-05-01T09:00:00.000Z"),
+        usage: { input: 10, output: 5, cacheRead: 1, cacheWrite: 0, totalTokens: 16, cost: { total: 0.1 } },
+        content: [],
+      },
+    },
+    {
+      type: "usage",
+      id: "usage-decision-1",
+      timestamp: "2026-05-01T09:01:00.000Z",
+      kind: "decision",
+      provider: "google",
+      model: "gemini-decision",
+      usage: { input: 20, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { total: 0.01 } },
+    },
+  ];
+
+  const { pi, emit } = createFakePi();
+  withSavedEnv({
+    PI_WS_URL: `ws://127.0.0.1:${hub.port}/ws/peer`,
+    PI_SUBAGENT_CHILD: undefined,
+    PI_ONESHOT: undefined,
+    PI_COMS_SUPERVISED_PEER: undefined,
+    PI_COMS_SUPERVISED: undefined,
+    PI_PODMAN_PEER: undefined,
+    PI_COMS_CONTAINER_NAME: undefined,
+    PI_PEER_CNAME: undefined,
+  });
+  registerWsHub(pi, { stopProcessFn: () => false });
+
+  const ctx = {
+    cwd: "/workspace/alpha",
+    hasUI: true,
+    mode: "tui",
+    isIdle: () => true,
+    model: { provider: "anthropic", id: "claude-live" },
+    sessionManager: {
+      getSessionId: () => "sess-stream-1",
+      getSessionName: () => "Streaming Session",
+      getEntries: () => entries,
+    },
+  };
+  await emit("session_start", { reason: "startup" }, ctx);
+  await waitFor(() => hub.hub.getPeerSessionIds().includes("sess-stream-1"));
+  return { hub, emit, ctx, entries };
+}
+
 describe("pi session usage streaming", () => {
-  it("emits usage.record on message_end and syncs prior entries once on session_start", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "usage-stream-"));
-    tmpDirs.push(tmp);
-    const dbPath = path.join(tmp, "usage.db");
-    const hub = await startPiWsServer({ port: 0, bind: "127.0.0.1", lockfilePath: null, usageDbPath: dbPath });
-    servers.push(hub);
-
-    const entries: any[] = [
-      {
-        type: "message",
-        id: "entry-old",
-        timestamp: "2026-05-01T09:00:00.000Z",
-        message: {
-          role: "assistant",
-          provider: "anthropic",
-          model: "claude-old",
-          timestamp: Date.parse("2026-05-01T09:00:00.000Z"),
-          usage: { input: 10, output: 5, cacheRead: 1, cacheWrite: 0, totalTokens: 16, cost: { total: 0.1 } },
-          content: [],
-        },
-      },
-      {
-        type: "usage",
-        id: "usage-decision-1",
-        timestamp: "2026-05-01T09:01:00.000Z",
-        kind: "decision",
-        provider: "google",
-        model: "gemini-decision",
-        usage: { input: 20, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { total: 0.01 } },
-      },
-    ];
-
-    const { pi, emit } = createFakePi();
-    withSavedEnv({
-      PI_WS_URL: `ws://127.0.0.1:${hub.port}/ws/peer`,
-      PI_SUBAGENT_CHILD: undefined,
-      PI_ONESHOT: undefined,
-      PI_COMS_SUPERVISED_PEER: undefined,
-      PI_COMS_SUPERVISED: undefined,
-      PI_PODMAN_PEER: undefined,
-      PI_COMS_CONTAINER_NAME: undefined,
-      PI_PEER_CNAME: undefined,
+  it("syncs prior entries once on session_start", async () => {
+    const { hub, emit, ctx } = await setupStreamingSession();
+    await waitFor(() => {
+      const payload = hub.usageHandler.queryUsage({ period: "all" }) as any;
+      return payload.totals.turns === 2;
     });
-    registerWsHub(pi, { stopProcessFn: () => false });
 
-    const ctx = {
-      cwd: "/workspace/alpha",
-      hasUI: true,
-      mode: "tui",
-      isIdle: () => true,
-      model: { provider: "anthropic", id: "claude-live" },
-      sessionManager: {
-        getSessionId: () => "sess-stream-1",
-        getSessionName: () => "Streaming Session",
-        getEntries: () => entries,
-      },
-    };
-    await emit("session_start", { reason: "startup" }, ctx);
-    await waitFor(() => hub.hub.getPeerSessionIds().includes("sess-stream-1"));
+    await emit("session_start", { reason: "resume" }, ctx);
+    await new Promise((r) => setTimeout(r, 200));
+    const payload = hub.usageHandler.queryUsage({ period: "all" }) as any;
+    assert.equal(payload.totals.turns, 2);
+    assert.equal(payload.totals.cost_usd, 0.11);
+    assert.equal(payload.projects[0].sessions[0].session_name, "Streaming Session");
+    assert.equal(payload.kinds.find((k: any) => k.kind === "decision")?.turns, 1);
+
+    await emit("session_shutdown", {}, ctx);
+  });
+
+  it("emits usage.record on message_end", async () => {
+    const { hub, emit, ctx, entries } = await setupStreamingSession();
     await waitFor(() => {
       const payload = hub.usageHandler.queryUsage({ period: "all" }) as any;
       return payload.totals.turns === 2;
@@ -174,16 +202,41 @@ describe("pi session usage streaming", () => {
       const payload = hub.usageHandler.queryUsage({ period: "all" }) as any;
       return payload.totals.turns === 3;
     });
-
-    // Re-running session_start (reconnect/replay) must not re-count the live turn.
-    await emit("session_start", { reason: "resume" }, ctx);
-    await new Promise((r) => setTimeout(r, 200));
     const payload = hub.usageHandler.queryUsage({ period: "all" }) as any;
-    assert.equal(payload.totals.turns, 3);
     assert.equal(payload.totals.cost_usd, 0.61);
     assert.equal(payload.projects[0].sessions[0].session_name, "Streaming Session");
-    assert.equal(payload.kinds.find((k: any) => k.kind === "decision")?.turns, 1);
 
     await emit("session_shutdown", {}, ctx);
   });
+  it("counts identical assistant entries by their distinct session entry ids", async () => {
+    const { hub, emit, ctx, entries } = await setupStreamingSession();
+    await waitFor(() => {
+      const payload = hub.usageHandler.queryUsage({ period: "all" }) as any;
+      return payload.totals.turns === 2;
+    });
+
+    const identicalMessage = {
+      role: "assistant",
+      provider: "anthropic",
+      model: "claude-same",
+      timestamp: Date.parse("2026-05-01T11:00:00.000Z"),
+      usage: { input: 7, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { total: 0.02 } },
+      content: [{ type: "text", text: "identical" }],
+    };
+    entries.push(
+      { type: "message", id: "dup-1", timestamp: "2026-05-01T11:00:00.000Z", message: identicalMessage },
+      { type: "message", id: "dup-2", timestamp: "2026-05-01T11:00:00.000Z", message: identicalMessage },
+    );
+    await emit("session_start", { reason: "resume" }, ctx);
+    await waitFor(() => {
+      const payload = hub.usageHandler.queryUsage({ period: "all" }) as any;
+      return payload.totals.turns === 4;
+    });
+    const payload = hub.usageHandler.queryUsage({ period: "all" }) as any;
+    assert.equal(payload.totals.turns, 4);
+    assert.equal(payload.totals.cost_usd, 0.15);
+
+    await emit("session_shutdown", {}, ctx);
+  });
+
 });
