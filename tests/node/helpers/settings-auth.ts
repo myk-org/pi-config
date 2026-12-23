@@ -64,6 +64,6 @@ export function testApplySetting(
   scope: unknown,
   key: string,
   value: unknown,
-): { ok: boolean; error?: string } {
+): { ok: boolean; error?: string; clearedPairedKey?: string } {
   return rawApplySetting(cwd, scope, key, value, { proof: testTuiSettingsProof("pidash-test") });
 }

@@ -541,6 +541,22 @@ export function resolveSecretPrefill(
 
 // ── Provider-filtered model items ───────────────────────────────────
 
+/** Provider setting keys mapped to their paired model setting key (auto-cleared when provider changes). */
+export const PAIRED_MODEL_KEYS: Readonly<Record<string, string>> = {
+  agent_provider: "agent_model",
+  internal_operations_provider: "internal_operations_model",
+  decision_model_provider: "decision_model_id",
+};
+
+/** Setting keys backed by a provider picker. */
+export const PROVIDER_PICKER_KEYS: ReadonlySet<string> = new Set(Object.keys(PAIRED_MODEL_KEYS));
+
+/** Setting keys backed by a model picker. */
+export const MODEL_PICKER_KEYS: ReadonlySet<string> = new Set([
+  ...Object.values(PAIRED_MODEL_KEYS),
+  "advisor_model",
+]);
+
 export type ModelSelectItem = {
   value: string;
   label: string;
@@ -550,6 +566,7 @@ export type ModelSelectItem = {
 export type ModelPickerPairedSettings = {
   agent_provider?: string;
   internal_operations_provider?: string;
+  decision_model_provider?: string;
 };
 
 /** Filter model SelectItems by provider. Returns all models if provider is empty/undefined. */
@@ -576,6 +593,11 @@ export function resolveModelPickerProvider(
     log.debug("resolveModelPickerProvider", { key, provider: p || undefined });
     return p || undefined;
   }
+  if (key === "decision_model_id") {
+    const p = paired.decision_model_provider?.trim();
+    log.debug("resolveModelPickerProvider", { key, provider: p || undefined });
+    return p || undefined;
+  }
   log.debug("resolveModelPickerProvider", { key, provider: undefined });
   return undefined;
 }
@@ -584,7 +606,7 @@ export function resolveModelPickerProvider(
  * Models shown in the settings TUI picker for a key.
  * advisor_model: formats items as explicit `provider/model-id` pairs across all providers,
  *   with a leading empty option to inherit the session model.
- * agent_model / internal_operations_model: fall back to all models when filter is empty.
+ * agent_model / internal_operations_model / decision_model_id: fall back to all models when filter is empty.
  */
 export function resolveModelPickerItems(
   key: string,

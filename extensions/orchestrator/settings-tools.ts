@@ -48,6 +48,7 @@ import {
 } from "./settings-authority.js";
 import {
   CATEGORIES,
+  PAIRED_MODEL_KEYS,
   buildSettingBreakdown,
   maskSettingValue,
   type SettingBreakdown,
@@ -72,12 +73,6 @@ export const MAX_APPROVAL_PROMPT_LINES = 200;
 export const MAX_APPROVAL_PROMPT_CHARS = 16_384;
 
 const MAX_CONFLICT_REPROMPTS = 2;
-
-/** Provider keys whose paired model key is automatically cleared on change (matching TUI behavior). */
-const PAIRED_MODEL_KEYS: Readonly<Record<string, string>> = {
-  agent_provider: "agent_model",
-  internal_operations_provider: "internal_operations_model",
-};
 
 /** Structured setting types that also accept JSON-encoded string values in `settings_set`. */
 const JSON_STRING_SETTING_TYPES: ReadonlySet<SettingsKeyDef["type"]> = new Set([

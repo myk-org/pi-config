@@ -1266,3 +1266,210 @@ describe("remote_machines settings TUI submenu (#1895)", () => {
     }
   });
 });
+
+describe("decision model pickers (#2060)", () => {
+  const stubTheme = { fg: (_c: string, s: string) => s, bold: (s: string) => s } as any;
+  const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+  const sampleModels = [
+    { value: "gemini-2.5-flash", label: "gemini-2.5-flash", description: "google" },
+    { value: "gpt-4o-mini", label: "gpt-4o-mini", description: "openai" },
+    { value: "gemini-2.5-pro", label: "gemini-2.5-pro", description: "google" },
+  ];
+
+  async function withIsolatedDirs(
+    fn: (dirs: { projectDir: string; globalDir: string; projectFile: string; globalFile: string }) => Promise<void> | void,
+  ): Promise<void> {
+    const projectDir = makeTempDir("settings-tui-dm-proj-");
+    const globalDir = makeTempDir("settings-tui-dm-global-");
+    mkdirSync(join(projectDir, ".git"), { recursive: true });
+    mkdirSync(join(projectDir, ".pi"), { recursive: true });
+    const projectFile = join(projectDir, ".pi", "pi-config-settings.json");
+    const globalFile = join(globalDir, "pi-config-settings.json");
+    setGlobalSettingsPath(globalFile);
+    clearSettingsCache();
+    try {
+      await fn({ projectDir, globalDir, projectFile, globalFile });
+    } finally {
+      setGlobalSettingsPath(null);
+      clearSettingsCache();
+      rmSync(projectDir, { recursive: true, force: true });
+      rmSync(globalDir, { recursive: true, force: true });
+    }
+  }
+
+  it("resolveModelPickerProvider returns trimmed decision_model_provider for decision_model_id", () => {
+    const cases: Array<[Record<string, string>, string]> = [
+      [{ decision_model_provider: "  google  " }, "google"],
+      [{ decision_model_provider: "openrouter" }, "openrouter"],
+    ];
+    for (const [paired, expected] of cases) {
+      assert.equal(resolveModelPickerProvider("decision_model_id", paired), expected);
+    }
+  });
+
+  it("resolveModelPickerProvider returns undefined for decision_model_id when unset or blank", () => {
+    const cases: Array<Record<string, string | undefined>> = [
+      {},
+      { decision_model_provider: "" },
+      { decision_model_provider: "   " },
+    ];
+    for (const paired of cases) {
+      assert.equal(resolveModelPickerProvider("decision_model_id", paired), undefined);
+    }
+  });
+
+  it("resolveModelKeySubmenu filters decision_model_id models by decision_model_provider", () => {
+    const submenu = resolveModelKeySubmenu("decision_model_id", sampleModels, {
+      decision_model_provider: "google",
+    });
+    assert.equal(submenu.mode, "picker");
+    assert.equal(submenu.provider, "google");
+    if (submenu.mode === "picker") {
+      assert.deepEqual(
+        submenu.models.map((m) => m.value),
+        ["gemini-2.5-flash", "gemini-2.5-pro"],
+      );
+    }
+  });
+
+  it("resolveModelKeySubmenu falls back to all models for decision_model_id when provider is unset or unmatched", () => {
+    for (const paired of [{}, { decision_model_provider: "" }, { decision_model_provider: "missing" }]) {
+      const submenu = resolveModelKeySubmenu("decision_model_id", sampleModels, paired);
+      assert.equal(submenu.mode, "picker");
+      if (submenu.mode === "picker") {
+        assert.deepEqual(
+          submenu.models.map((m) => m.value),
+          sampleModels.map((m) => m.value),
+        );
+      }
+    }
+  });
+
+  it("buildCategoryItems opens PickerSubmenu for decision_model_provider when providers exist", async () => {
+    const { initTheme } = await import("@earendil-works/pi-coding-agent");
+    initTheme();
+    await withIsolatedDirs(({ projectDir }) => {
+      const idx = CATEGORIES.findIndex((c) => c.keys.includes("decision_model_provider"));
+      assert.ok(idx >= 0, "Decision Model category should exist");
+      const reg = { getAvailable: () => [{ id: "gemini-2.5-flash", provider: "google" }] } as any;
+      const item = buildCategoryItems(idx, projectDir, "project", stubTheme, reg).find(
+        (i) => i.id === "decision_model_provider",
+      )!;
+      assert.ok(item.submenu!("", () => {}) instanceof PickerSubmenu);
+    });
+  });
+
+  it("buildCategoryItems falls back to InputSubmenu for decision_model_provider when providers are empty", async () => {
+    await withIsolatedDirs(({ projectDir }) => {
+      const idx = CATEGORIES.findIndex((c) => c.keys.includes("decision_model_provider"));
+      assert.ok(idx >= 0, "Decision Model category should exist");
+      const reg = { getAvailable: () => [] } as any;
+      const item = buildCategoryItems(idx, projectDir, "project", stubTheme, reg).find(
+        (i) => i.id === "decision_model_provider",
+      )!;
+      assert.ok(item.submenu!("", () => {}) instanceof InputSubmenu);
+    });
+  });
+
+  it("buildCategoryItems filters decision_model_id PickerSubmenu by active edit scope without leaking project provider", async () => {
+    const { initTheme } = await import("@earendil-works/pi-coding-agent");
+    initTheme();
+    await withIsolatedDirs(({ projectDir, projectFile, globalFile }) => {
+      writeFileSync(globalFile, JSON.stringify({ decision_model_provider: "openai" }), "utf8");
+      writeFileSync(projectFile, JSON.stringify({ decision_model_provider: "google" }), "utf8");
+      clearSettingsCache();
+
+      const idx = CATEGORIES.findIndex((c) => c.keys.includes("decision_model_id"));
+      assert.ok(idx >= 0, "Decision Model category should exist");
+      const reg = {
+        getAvailable: () => [
+          { id: "gemini-2.5-flash", provider: "google" },
+          { id: "gpt-4o-mini", provider: "openai" },
+        ],
+      } as any;
+
+      const projectItem = buildCategoryItems(idx, projectDir, "project", stubTheme, reg).find(
+        (i) => i.id === "decision_model_id",
+      )!;
+      const projectSubmenu = projectItem.submenu!("", () => {});
+      assert.ok(projectSubmenu instanceof PickerSubmenu);
+      const projectRendered = stripAnsi(projectSubmenu.render(100).join("\n"));
+      assert.match(projectRendered, /gemini-2\.5-flash/);
+      assert.doesNotMatch(projectRendered, /gpt-4o-mini/);
+
+      const globalItem = buildCategoryItems(idx, projectDir, "global", stubTheme, reg).find(
+        (i) => i.id === "decision_model_id",
+      )!;
+      const globalSubmenu = globalItem.submenu!("", () => {});
+      assert.ok(globalSubmenu instanceof PickerSubmenu);
+      const globalRendered = stripAnsi(globalSubmenu.render(100).join("\n"));
+      assert.match(globalRendered, /gpt-4o-mini/);
+      assert.doesNotMatch(globalRendered, /gemini-2\.5-flash/);
+    });
+  });
+
+  it("SettingsOverlay auto-clears decision_model_id in the same scope when decision_model_provider changes", async () => {
+    const { initTheme } = await import("@earendil-works/pi-coding-agent");
+    initTheme();
+    await withIsolatedDirs(({ projectDir, projectFile, globalFile }) => {
+      writeFileSync(
+        globalFile,
+        JSON.stringify({ decision_model_provider: "google", decision_model_id: "gemini-global" }),
+        "utf8",
+      );
+      writeFileSync(
+        projectFile,
+        JSON.stringify({ decision_model_provider: "google", decision_model_id: "gemini-2.5-flash" }),
+        "utf8",
+      );
+      clearSettingsCache();
+
+      const reg = {
+        getAvailable: () => [
+          { id: "gemini-2.5-flash", provider: "google" },
+          { id: "gpt-4o-mini", provider: "openai" },
+        ],
+      } as any;
+      const overlay = new SettingsOverlay(
+        { terminal: { rows: 30 }, requestRender: () => {} } as any,
+        stubTheme,
+        projectDir,
+        reg,
+        "project",
+        () => {},
+        () => {},
+        undefined,
+        {
+          categories: [{ label: "Decision Model", keys: ["decision_model_provider", "decision_model_id"] }],
+          authProof: testTuiSettingsProof("settings-tui-decision-model-2060"),
+        },
+      );
+      try {
+        assert.match(stripAnsi(overlay.render(120).join("\n")), /gemini-2\.5-flash/);
+
+        // Open decision_model_provider picker (google -> openai) and confirm selection
+        overlay.handleInput("\r");
+        overlay.handleInput("\x1b[B");
+        overlay.handleInput("\r");
+
+        const projectSaved = JSON.parse(readFileSync(projectFile, "utf8"));
+        assert.equal(projectSaved.decision_model_provider, "openai");
+        assert.equal(projectSaved.decision_model_id, "");
+
+        const globalSaved = JSON.parse(readFileSync(globalFile, "utf8"));
+        assert.equal(globalSaved.decision_model_id, "gemini-global");
+
+        const visibleModelRow = getSettingsListState((overlay as any).settingsList).displayItems.find(
+          (i) => i.id === "decision_model_id",
+        );
+        assert.equal(visibleModelRow?.currentValue, EMPTY_VALUE_SENTINEL);
+
+        const renderedAfter = stripAnsi(overlay.render(120).join("\n"));
+        assert.doesNotMatch(renderedAfter, /gemini-2\.5-flash/);
+        assert.match(renderedAfter, /\(empty\)/);
+      } finally {
+        overlay.dispose?.();
+      }
+    });
+  });
+});

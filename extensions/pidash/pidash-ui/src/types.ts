@@ -395,9 +395,17 @@ export interface HostResources {
   totalMemoryGb: number;
 }
 
+export interface SettingsModelOption {
+  id: string;
+  provider: string;
+  name?: string;
+}
+
 export interface SettingsData {
   scope: "project" | "global";
   keys: SettingsKey[];
   hostResources?: HostResources;
+  availableProviders?: string[];
+  availableModels?: SettingsModelOption[];
   error?: string;
 }

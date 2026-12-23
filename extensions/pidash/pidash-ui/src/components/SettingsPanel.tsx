@@ -3,12 +3,14 @@ import { Check, Copy, Search, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { SettingsData, SettingsKey } from "@/types";
 import {
+  PAIRED_MODEL_KEYS,
   buildSettingsCategories,
   displaySettingValue as displayValue,
   filterSettingsKeys,
   formatRemoteMachinesSummary,
   getCopyableSettingValue,
   parseTypedSetting as parseTyped,
+  resolveSettingsPickerOptions,
 } from "@/lib/settings-edit";
 import { copyTextInBrowser } from "@/lib/worktrees-panel-helpers";
 import { createLogger } from "@/lib/create-logger";
@@ -77,6 +79,7 @@ export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpen
     timer: ReturnType<typeof setTimeout>;
     hasSubmittedDraft: boolean;
     submittedDraft?: unknown;
+    pairedClearedKey?: string;
   } | null>(null);
   // This panel's resolved project settings file path, learned from the first
   // settings-data it accepts — the durable identity of "my settings file"
@@ -114,12 +117,21 @@ export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpen
     } else {
       // Roll back the optimistic draft ONLY if it still equals the submitted value,
       // preserving any newer edits the user typed while the save was in flight.
-      if (pending.hasSubmittedDraft) {
+      if (pending.hasSubmittedDraft || pending.pairedClearedKey) {
         setDraft((d) => {
-          if (!(pending.key in d)) return d;
-          if (!Object.is(d[pending.key], pending.submittedDraft)) return d;
+          const rollbackMain =
+            pending.hasSubmittedDraft &&
+            pending.key in d &&
+            Object.is(d[pending.key], pending.submittedDraft);
+          const rollbackPaired = Boolean(
+            pending.pairedClearedKey &&
+              pending.pairedClearedKey in d &&
+              Object.is(d[pending.pairedClearedKey], ""),
+          );
+          if (!rollbackMain && !rollbackPaired) return d;
           const next = { ...d };
-          delete next[pending.key];
+          if (rollbackMain) delete next[pending.key];
+          if (rollbackPaired && pending.pairedClearedKey) delete next[pending.pairedClearedKey];
           return next;
         });
       }
@@ -132,13 +144,19 @@ export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpen
     }
   };
 
-  const armPending = (key: string, kind: "save" | "clear", submittedDraft?: unknown, hasSubmittedDraft = false) => {
+  const armPending = (
+    key: string,
+    kind: "save" | "clear",
+    submittedDraft?: unknown,
+    hasSubmittedDraft = false,
+    pairedClearedKey?: string,
+  ) => {
     if (pendingOpRef.current) clearTimeout(pendingOpRef.current.timer);
     const timer = setTimeout(() => {
       log.warn("setting write timed out — no server ack", { key, kind });
       settlePending(false, "no response from server");
     }, 10000);
-    pendingOpRef.current = { key, kind, scope, timer, hasSubmittedDraft, submittedDraft };
+    pendingOpRef.current = { key, kind, scope, timer, hasSubmittedDraft, submittedDraft, pairedClearedKey };
     setSavingKey(key);
   };
 
@@ -216,7 +234,15 @@ export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpen
         if (evChain && !isBroadcast) settingsChainRef.current = evChain;
         log.debug("settings payload received", { scope, keys: (ev as any).keys?.length });
         const hasPendingForScope = !isAncestorRefresh && pendingOpRef.current?.scope === scope;
-        setData(ev as SettingsData);
+        setData((prev) => {
+          const next = ev as SettingsData;
+          if (!prev) return next;
+          return {
+            ...next,
+            availableProviders: next.availableProviders !== undefined ? next.availableProviders : prev.availableProviders,
+            availableModels: next.availableModels !== undefined ? next.availableModels : prev.availableModels,
+          };
+        });
         // Only clear unsaved drafts on initial load, an exact-chain broadcast (save on this file),
         // or the reply acknowledging this tab's pending save — never on ancestor refreshes or
         // another tab's read-only settings-get reply.
@@ -537,6 +563,17 @@ export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpen
                   : scope === "project" && def.effective !== undefined
                     ? displayValue(def.effective)
                     : displayValue(def.default);
+            const pickerCurrentValue = enumEffective.trim();
+            const pickerOptions = isEnum
+              ? null
+              : resolveSettingsPickerOptions(def.key, pickerCurrentValue, {
+                  scope,
+                  keys: data.keys,
+                  draft,
+                  availableProviders: data.availableProviders,
+                  availableModels: data.availableModels,
+                });
+            const isPicker = pickerOptions !== null;
             const badge = sourceBadgeMeta(def.source ?? (isSet ? (scope === "project" ? "P" : "G") : "D"));
             const showEffectiveUnion =
               scope === "project" &&
@@ -740,6 +777,63 @@ export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpen
                         </option>
                       ))}
                     </select>
+                  ) : isPicker ? (
+                    <select
+                      aria-label={def.key}
+                      className={cn(
+                        "flex-1 min-w-0 px-2 py-1 text-[11px] rounded bg-background border outline-none font-mono",
+                        errors[def.key] ? "border-red-500" : dirty ? "border-primary" : "border-border",
+                        editBlocked && "opacity-50 cursor-not-allowed text-muted-foreground",
+                      )}
+                      value={pickerCurrentValue}
+                      onMouseDown={(e) => {
+                        if (globalOnlyBlocked) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          log.debug("global_only picker blocked in project scope", { key: def.key });
+                          setGlobalOnlyHintKey(def.key);
+                        }
+                      }}
+                      onClick={(e) => {
+                        if (globalOnlyBlocked) {
+                          e.stopPropagation();
+                          setGlobalOnlyHintKey(def.key);
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (globalOnlyBlocked && e.key !== "Tab" && e.key !== "Escape") {
+                          e.preventDefault();
+                          log.debug("global_only picker keydown blocked in project scope", { key: def.key });
+                          setGlobalOnlyHintKey(def.key);
+                        }
+                      }}
+                      onChange={(e) => {
+                        if (globalOnlyBlocked) {
+                          setGlobalOnlyHintKey(def.key);
+                          return;
+                        }
+                        const nextVal = e.target.value;
+                        const pairedModelKey = PAIRED_MODEL_KEYS[def.key];
+                        const pairedClearedKey =
+                          pairedModelKey && nextVal.trim() !== pickerCurrentValue.trim() ? pairedModelKey : undefined;
+                        setDraftValue(def.key, nextVal);
+                        if (pairedClearedKey) {
+                          setDraftValue(pairedClearedKey, "");
+                          log.debug("settings_picker_paired_model_cleared", { key: def.key, pairedModelKey: pairedClearedKey, nextVal });
+                        }
+                        armPending(def.key, "save", nextVal, true, pairedClearedKey);
+                        sendCmd("settings-set", { scope, key: def.key, value: nextVal });
+                      }}
+                      disabled={savingKey === def.key}
+                      aria-disabled={editBlocked || savingKey === def.key}
+                      title={blockedTitle}
+                    >
+                      {pickerOptions!.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
                   ) : isJsonObject ? (
                     <textarea
                       aria-label={def.key}
@@ -862,7 +956,7 @@ export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpen
                   </div>
                 )}
 
-                {!isBool && !isEnum && !isRemoteMachines && (dirty || errors[def.key]) && (
+                {!isBool && !isEnum && !isPicker && !isRemoteMachines && (dirty || errors[def.key]) && (
                   <div className="flex items-center gap-2 justify-end flex-wrap">
                     {errors[def.key] && <span className="text-[10px] text-red-400 break-words">{errors[def.key]}</span>}
                     {dirty && !errors[def.key] && !editBlocked && (

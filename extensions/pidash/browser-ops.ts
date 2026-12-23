@@ -46,24 +46,29 @@ import {
 import {
   SETTINGS_KEYS,
   clearSettingsCache,
+  getFilePathForScope,
   getHostResources,
   getSettingsPath,
   loadGlobalSettings,
   loadProjectSettings,
   loadSettingsSourceSnapshot,
   nearestRealPath,
+  readSettingsFile,
   resolveProjectSettingsRoots,
   resolveSettingForScope,
   validateSetting,
   type HostResources,
+  type SettingMutation,
   type SettingSource,
   type SettingsScope,
 } from "../orchestrator/project-settings.js";
 import {
   mutateSetting,
+  mutateSettingsTransaction,
   type SettingsMutationProof,
 } from "../orchestrator/settings-authority.js";
 import {
+  PAIRED_MODEL_KEYS,
   isSecretSettingKey,
   isUnionedSecurityListKey,
   maskSettingValue,
@@ -94,12 +99,22 @@ export interface SettingsKeyPayload {
   source?: SettingSource;
 }
 
+export interface SettingsModelOption {
+  id: string;
+  provider: string;
+  name?: string;
+}
+
 export interface SettingsPayload {
   scope: SettingsScope;
   keys: SettingsKeyPayload[];
   error?: string;
   /** Cached host CPU & RAM capacity for tuning Coms sandbox/concurrency limits (#1562). */
   hostResources?: HostResources;
+  /** Sorted unique provider names derived from available models (when supplied). */
+  availableProviders?: string[];
+  /** Deduplicated normalized models available in the live session registry (when supplied). */
+  availableModels?: SettingsModelOption[];
   /** Resolved settings file path (project scope) — lets browsers decide
    * whether a broadcast describes THEIR settings file even when their session
    * cwd is a different worktree/subdir of the same repo (Qodo R5). */
@@ -115,8 +130,35 @@ function isSettingsScope(v: unknown): v is SettingsScope {
   return v === "project" || v === "global";
 }
 
+function normalizeAvailableModels(
+  availableModels: readonly SettingsModelOption[],
+): { availableProviders: string[]; availableModels: SettingsModelOption[] } {
+  const seen = new Set<string>();
+  const providers = new Set<string>();
+  const normalized: SettingsModelOption[] = [];
+  for (const m of availableModels) {
+    const id = typeof m?.id === "string" ? m.id.trim() : "";
+    const provider = typeof m?.provider === "string" ? m.provider.trim() : "";
+    if (!id || !provider) continue;
+    const key = `${provider}/${id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    providers.add(provider);
+    const name = typeof m?.name === "string" ? m.name.trim() : "";
+    normalized.push({ id, provider, ...(name ? { name } : {}) });
+  }
+  return {
+    availableProviders: [...providers].sort((a, b) => a.localeCompare(b)),
+    availableModels: normalized,
+  };
+}
+
 /** Snapshot of every settings key for a scope, with the value stored in that scope's file. */
-export function buildSettingsPayload(cwd: string, scope: unknown): SettingsPayload {
+export function buildSettingsPayload(
+  cwd: string,
+  scope: unknown,
+  availableModels?: readonly SettingsModelOption[],
+): SettingsPayload {
   if (!isSettingsScope(scope)) return { scope: "project", keys: [], error: "invalid scope" };
   try {
     clearSettingsCache();
@@ -153,6 +195,8 @@ export function buildSettingsPayload(cwd: string, scope: unknown): SettingsPaylo
         source: resolved?.source ?? "D",
       };
     });
+    const modelMetadata =
+      availableModels !== undefined ? normalizeAvailableModels(availableModels) : undefined;
     log.debug("settings_payload_built", { scope, keys: keys.length });
     // Resolved file path (project scope only) — identity of the settings
     // file being described, independent of the session's cwd (Qodo R5).
@@ -161,6 +205,7 @@ export function buildSettingsPayload(cwd: string, scope: unknown): SettingsPaylo
       scope,
       keys,
       hostResources: getHostResources(),
+      ...(modelMetadata ?? {}),
       settingsPath,
       settingsRoot: settingsPath ? nearestRealPath(dirname(dirname(settingsPath))) : undefined,
       settingsChain: scope === "project" ? resolveProjectSettingsRoots(cwd) : undefined,
@@ -191,14 +236,43 @@ export function applySetting(
   key: string,
   value: unknown,
   opts?: { proof?: SettingsMutationProof },
-): { ok: boolean; error?: string } {
+): { ok: boolean; error?: string; clearedPairedKey?: string } {
   if (!isSettingsScope(scope)) return { ok: false, error: "invalid scope" };
   const validationError = validateSettingValue(key, value, scope);
   if (validationError) {
     log.warn("browser_setting_rejected", { scope, key, error: validationError });
     return { ok: false, error: validationError };
   }
-  const result = mutateSetting(opts?.proof as SettingsMutationProof, cwd, scope, key, value);
+
+  let clearedPairedKey: string | undefined;
+  const pairedModelKey = PAIRED_MODEL_KEYS[key];
+  let result;
+  if (pairedModelKey) {
+    const current = readSettingsFile(getFilePathForScope(scope, cwd));
+    const mutations: SettingMutation[] = [{ key, value: value === null ? undefined : value }];
+    if (current !== null) {
+      if (value === null) {
+        if (pairedModelKey in current) {
+          mutations.push({ key: pairedModelKey, value: undefined });
+          clearedPairedKey = pairedModelKey;
+        }
+      } else {
+        const sameProvider =
+          key in current &&
+          typeof current[key] === "string" &&
+          typeof value === "string" &&
+          current[key].trim() === value.trim();
+        if (!sameProvider) {
+          mutations.push({ key: pairedModelKey, value: "" });
+          clearedPairedKey = pairedModelKey;
+        }
+      }
+    }
+    result = mutateSettingsTransaction(opts?.proof as SettingsMutationProof, cwd, scope, mutations);
+  } else {
+    result = mutateSetting(opts?.proof as SettingsMutationProof, cwd, scope, key, value);
+  }
+
   if (!result.ok) {
     if (result.reason === "forbidden") {
       log.warn("browser_setting_forbidden", { scope, key, error: result.error });
@@ -209,8 +283,13 @@ export function applySetting(
     }
     return { ok: false, error: result.error };
   }
-  log.info("browser_setting_applied", { scope, key, cleared: value === null });
-  return { ok: true };
+  log.info("browser_setting_applied", {
+    scope,
+    key,
+    cleared: value === null,
+    ...(clearedPairedKey ? { clearedPairedKey } : {}),
+  });
+  return { ok: true, ...(clearedPairedKey ? { clearedPairedKey } : {}) };
 }
 
 /**

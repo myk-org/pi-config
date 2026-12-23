@@ -102,6 +102,7 @@ import {
   removeWorktreesOp,
   runMcp,
   worktreeSummaryEqual,
+  type SettingsModelOption,
   type WorktreeSummary,
 } from "./browser-ops.js";
 import {
@@ -121,6 +122,27 @@ import {
 
 const log = createLogger("pidash");
 const debugLog = (msg: string) => log.debug(msg);
+
+function extractAvailableModelsForSettings(modelRegistry: any): SettingsModelOption[] | undefined {
+  if (!modelRegistry) return undefined;
+  try {
+    const raw = modelRegistry?.getAvailable?.() || modelRegistry?.getAll?.() || [];
+    if (!Array.isArray(raw)) return undefined;
+    const models: SettingsModelOption[] = [];
+    for (const m of raw) {
+      const id = typeof m?.id === "string" ? m.id.trim() : "";
+      const providerRaw = typeof m?.provider === "string" ? m.provider : m?.provider?.name;
+      const provider = typeof providerRaw === "string" ? providerRaw.trim() : "";
+      if (!id || !provider) continue;
+      const name = typeof m?.name === "string" ? m.name.trim() : "";
+      models.push({ id, provider, ...(name ? { name } : {}) });
+    }
+    return models;
+  } catch (e: any) {
+    log.debug("extractAvailableModelsForSettings failed", { error: e?.message });
+    return undefined;
+  }
+}
 
 /**
  * Last pushed async/cron snapshots.
@@ -2488,7 +2510,11 @@ export function registerPidash(
         // ── #968 part G: settings page ──────────────────────────────
         if (parsed.command === "settings-get") {
           const cwd = client.lastCtx?.cwd || process.cwd();
-          const payload = buildSettingsPayload(cwd, parsed.scope);
+          const payload = buildSettingsPayload(
+            cwd,
+            parsed.scope,
+            extractAvailableModelsForSettings(client.lastCtx?.modelRegistry),
+          );
           client.send({
             type: "settings-data",
             ...(typeof parsed.refreshReason === "string" ? { refreshReason: parsed.refreshReason } : {}),
@@ -2520,11 +2546,18 @@ export function registerPidash(
             );
             if (result.ok) {
               try { pi.events.emit("orchestrator:settings-changed", { key: String(parsed.key), cwd }); } catch {}
+              if (result.clearedPairedKey) {
+                try { pi.events.emit("orchestrator:settings-changed", { key: result.clearedPairedKey, cwd }); } catch {}
+              }
               // Broadcast fresh state to EVERY connected browser — settings
               // files are shared across sessions (same project / global scope),
               // so browsers watching other sessions must not keep stale values
               // (Qodo R3). The daemon fans settings-broadcast out to all.
-              const payload = buildSettingsPayload(cwd, parsed.scope);
+              const payload = buildSettingsPayload(
+                cwd,
+                parsed.scope,
+                extractAvailableModelsForSettings(client.lastCtx?.modelRegistry),
+              );
               // sourceCwd lets browsers watching OTHER projects ignore a
               // project-scoped broadcast that isn't theirs (Qodo R4)
               client.send({ type: "settings-broadcast", payload: { type: "settings-data", sourceCwd: cwd, ...payload } });

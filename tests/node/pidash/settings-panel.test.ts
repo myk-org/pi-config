@@ -21,6 +21,7 @@ import {
   buildSettingsCategories,
   filterSettingsKeys,
   getCopyableSettingValue,
+  resolveSettingsPickerOptions,
 } from "../../../extensions/pidash/pidash-ui/src/lib/settings-edit.ts";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -201,6 +202,221 @@ describe("PiDash settings payload scope isolation (#1473)", () => {
     assert.equal(globalIsolated.stored, false);
     assert.equal(globalIsolated.effective, false);
     assert.equal(globalIsolated.source, "G");
+  });
+
+  it("includes normalized deduplicated model metadata in buildSettingsPayload (#2060)", () => {
+    const payload = buildSettingsPayload(projectDir, "project", [
+      { provider: " openai ", id: " gpt-4o-mini ", name: " GPT-4o Mini " },
+      { provider: "anthropic", id: "claude-haiku-4-5", name: "  " },
+      { provider: " openai", id: "gpt-4o-mini", name: "Duplicate" },
+      { provider: "", id: "missing-provider" },
+      { provider: "google", id: "   " },
+      { provider: "anthropic", id: "claude-sonnet-4-5" },
+    ]);
+
+    assert.deepEqual(payload.availableProviders, ["anthropic", "openai"]);
+    assert.deepEqual(payload.availableModels, [
+      { id: "gpt-4o-mini", provider: "openai", name: "GPT-4o Mini" },
+      { id: "claude-haiku-4-5", provider: "anthropic" },
+      { id: "claude-sonnet-4-5", provider: "anthropic" },
+    ]);
+  });
+
+  it("atomically clears decision_model_id when decision_model_provider changes (#2060)", () => {
+    writeFileSync(
+      join(globalDir, "pi-config-settings.json"),
+      JSON.stringify({ decision_model_provider: "google", decision_model_id: "gemini-2.5-flash" }),
+      "utf8",
+    );
+    writeFileSync(
+      join(projectDir, ".pi", "pi-config-settings.json"),
+      JSON.stringify({ decision_model_provider: "anthropic", decision_model_id: "claude-haiku-4-5" }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const res = applySetting(projectDir, "project", "decision_model_provider", "openai");
+    assert.equal(res.ok, true);
+    assert.equal(res.clearedPairedKey, "decision_model_id");
+
+    const projPayload = buildSettingsPayload(projectDir, "project");
+    assert.equal(projPayload.keys.find((k) => k.key === "decision_model_provider")?.stored, "openai");
+    assert.equal(projPayload.keys.find((k) => k.key === "decision_model_id")?.stored, "");
+
+    const globalPayload = buildSettingsPayload(projectDir, "global");
+    assert.equal(globalPayload.keys.find((k) => k.key === "decision_model_id")?.stored, "gemini-2.5-flash");
+  });
+
+  it("preserves decision_model_id when saving unchanged trimmed decision_model_provider (#2060)", () => {
+    writeFileSync(
+      join(projectDir, ".pi", "pi-config-settings.json"),
+      JSON.stringify({ decision_model_provider: "anthropic", decision_model_id: "claude-haiku-4-5" }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const res = applySetting(projectDir, "project", "decision_model_provider", "  anthropic  ");
+    assert.equal(res.ok, true);
+    assert.equal(res.clearedPairedKey, undefined);
+
+    const projPayload = buildSettingsPayload(projectDir, "project");
+    assert.equal(projPayload.keys.find((k) => k.key === "decision_model_id")?.stored, "claude-haiku-4-5");
+  });
+
+  it("removes project decision_model_id when clearing decision_model_provider (#2060)", () => {
+    writeFileSync(
+      join(projectDir, ".pi", "pi-config-settings.json"),
+      JSON.stringify({ decision_model_provider: "anthropic", decision_model_id: "claude-haiku-4-5" }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const res = applySetting(projectDir, "project", "decision_model_provider", null);
+    assert.equal(res.ok, true);
+    assert.equal(res.clearedPairedKey, "decision_model_id");
+
+    const projPayload = buildSettingsPayload(projectDir, "project");
+    assert.equal(projPayload.keys.find((k) => k.key === "decision_model_provider")?.stored, undefined);
+    assert.equal(projPayload.keys.find((k) => k.key === "decision_model_id")?.stored, undefined);
+  });
+});
+
+describe("resolveSettingsPickerOptions (#2060)", () => {
+  const sampleModels = [
+    { provider: "openai", id: "gpt-4o-mini" },
+    { provider: "anthropic", id: "claude-sonnet-4-5" },
+    { provider: "anthropic", id: "claude-haiku-4-5" },
+  ];
+
+  function makeDecisionKeys(providerStored?: unknown) {
+    return [
+      {
+        key: "decision_model_provider",
+        type: "string",
+        default: "",
+        stored: providerStored,
+        effective: providerStored ?? "",
+        description: "Decision model provider",
+        group: "Memory",
+      },
+      {
+        key: "decision_model_id",
+        type: "string",
+        default: "",
+        stored: undefined,
+        effective: "",
+        description: "Decision model ID",
+        group: "Memory",
+      },
+    ];
+  }
+
+  it("returns sorted provider options with leading default entry for decision_model_provider", () => {
+    const options = resolveSettingsPickerOptions("decision_model_provider", "", {
+      scope: "project",
+      keys: makeDecisionKeys(),
+      draft: {},
+      availableProviders: ["openai", "anthropic", "openai"],
+      availableModels: sampleModels,
+    });
+    assert.deepEqual(options, [
+      { value: "", label: "(default)" },
+      { value: "anthropic", label: "anthropic" },
+      { value: "openai", label: "openai" },
+    ]);
+  });
+
+  it("preserves unknown configured provider value for decision_model_provider", () => {
+    const options = resolveSettingsPickerOptions("decision_model_provider", "custom-corp", {
+      scope: "project",
+      keys: makeDecisionKeys("custom-corp"),
+      draft: {},
+      availableProviders: ["anthropic", "openai"],
+      availableModels: sampleModels,
+    });
+    assert.deepEqual(options, [
+      { value: "", label: "(default)" },
+      { value: "anthropic", label: "anthropic" },
+      { value: "openai", label: "openai" },
+      { value: "custom-corp", label: "custom-corp (configured)" },
+    ]);
+  });
+
+  it("filters decision_model_id options by active decision_model_provider", () => {
+    const options = resolveSettingsPickerOptions("decision_model_id", "claude-haiku-4-5", {
+      scope: "project",
+      keys: makeDecisionKeys("anthropic"),
+      draft: {},
+      availableProviders: ["anthropic", "openai"],
+      availableModels: sampleModels,
+    });
+    assert.deepEqual(options, [
+      { value: "", label: "(default)" },
+      { value: "claude-haiku-4-5", label: "claude-haiku-4-5" },
+      { value: "claude-sonnet-4-5", label: "claude-sonnet-4-5" },
+    ]);
+  });
+
+  it("falls back to provider-suffixed decision_model_id options when provider is unset or unmatched", () => {
+    for (const activeProvider of ["", "unmatched-provider"]) {
+      const options = resolveSettingsPickerOptions("decision_model_id", "", {
+        scope: "project",
+        keys: makeDecisionKeys(activeProvider || undefined),
+        draft: {},
+        availableProviders: ["anthropic", "openai"],
+        availableModels: sampleModels,
+      });
+      assert.deepEqual(
+        options,
+        [
+          { value: "", label: "(default)" },
+          { value: "claude-haiku-4-5", label: "claude-haiku-4-5 (anthropic)" },
+          { value: "claude-sonnet-4-5", label: "claude-sonnet-4-5 (anthropic)" },
+          { value: "gpt-4o-mini", label: "gpt-4o-mini (openai)" },
+        ],
+        `unexpected fallback options for provider=${JSON.stringify(activeProvider)}`,
+      );
+    }
+  });
+
+  it("formats advisor_model options as provider/model-id with inherit session default", () => {
+    const options = resolveSettingsPickerOptions("advisor_model", "", {
+      scope: "project",
+      keys: [],
+      draft: {},
+      availableModels: sampleModels,
+    });
+    assert.deepEqual(options, [
+      { value: "", label: "(inherit session model)" },
+      { value: "anthropic/claude-haiku-4-5", label: "anthropic/claude-haiku-4-5" },
+      { value: "anthropic/claude-sonnet-4-5", label: "anthropic/claude-sonnet-4-5" },
+      { value: "openai/gpt-4o-mini", label: "openai/gpt-4o-mini" },
+    ]);
+  });
+
+  it("returns null for provider or model picker keys when no metadata is available", () => {
+    for (const key of ["decision_model_provider", "decision_model_id", "advisor_model"]) {
+      assert.equal(
+        resolveSettingsPickerOptions(key, "", {
+          scope: "project",
+          keys: makeDecisionKeys(),
+          draft: {},
+        }),
+        null,
+        `expected null for ${key} with undefined metadata`,
+      );
+      assert.equal(
+        resolveSettingsPickerOptions(key, "", {
+          scope: "project",
+          keys: makeDecisionKeys(),
+          draft: {},
+          availableProviders: [],
+          availableModels: [],
+        }),
+        null,
+        `expected null for ${key} with empty metadata`,
+      );
+    }
   });
 });
 
@@ -1026,5 +1242,228 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     );
 
     assert.equal(rawSent.length, 0);
+  });
+
+  function decisionModelSettingsPayload(opts: {
+    provider?: string;
+    modelId?: string;
+    includeMetadata?: boolean;
+    availableProviders?: string[];
+    availableModels?: Array<{ id: string; provider: string }>;
+    extra?: Record<string, unknown>;
+  } = {}) {
+    const provider = opts.provider ?? "anthropic";
+    const modelId = opts.modelId ?? "claude-haiku-4-5";
+    const includeMetadata = opts.includeMetadata ?? true;
+    return {
+      type: "settings-data",
+      scope: "project",
+      settingsPath: "/repo/.pi/pi-config-settings.json",
+      ...(includeMetadata
+        ? {
+            availableProviders: opts.availableProviders ?? ["anthropic", "openai"],
+            availableModels: opts.availableModels ?? [
+              { id: "claude-haiku-4-5", provider: "anthropic" },
+              { id: "claude-sonnet-4-5", provider: "anthropic" },
+              { id: "gpt-4o-mini", provider: "openai" },
+            ],
+          }
+        : {}),
+      keys: [
+        {
+          key: "decision_model_provider",
+          type: "string",
+          default: "",
+          stored: provider,
+          effective: provider,
+          source: "P",
+          description: "Provider for memory decision model",
+          group: "Memory",
+        },
+        {
+          key: "decision_model_id",
+          type: "string",
+          default: "",
+          stored: modelId,
+          effective: modelId,
+          source: "P",
+          description: "Model ID for memory decision model",
+          group: "Memory",
+        },
+      ],
+      ...(opts.extra ?? {}),
+    };
+  }
+
+  function reactSelectValue(select: HTMLSelectElement): string | undefined {
+    const reactPropsKey = Object.keys(select).find((k) => k.startsWith("__reactProps$"));
+    return reactPropsKey ? (select as any)[reactPropsKey]?.value : undefined;
+  }
+
+  it("renders provider-filtered select dropdowns when availableModels are present (#2060)", async () => {
+    const view = await mountWithPayload(decisionModelSettingsPayload());
+
+    const providerSelect = elements(view.container, "select").find(
+      (el) => el.getAttribute("aria-label") === "decision_model_provider",
+    ) as HTMLSelectElement | undefined;
+    const modelSelect = elements(view.container, "select").find(
+      (el) => el.getAttribute("aria-label") === "decision_model_id",
+    ) as HTMLSelectElement | undefined;
+
+    assert.ok(providerSelect, "decision_model_provider should render a <select>");
+    assert.ok(modelSelect, "decision_model_id should render a <select>");
+    assert.deepEqual(
+      Array.from(providerSelect!.options).map((o) => o.textContent.trim()),
+      ["(default)", "anthropic", "openai"],
+    );
+    assert.deepEqual(
+      Array.from(modelSelect!.options).map((o) => o.textContent.trim()),
+      ["(default)", "claude-haiku-4-5", "claude-sonnet-4-5"],
+    );
+  });
+
+  it("falls back to text inputs when availableModels are absent or empty (#2060)", async () => {
+    const cases = [
+      { label: "absent", payload: decisionModelSettingsPayload({ includeMetadata: false }) },
+      {
+        label: "empty",
+        payload: decisionModelSettingsPayload({ availableProviders: [], availableModels: [] }),
+      },
+    ];
+
+    for (const { label, payload } of cases) {
+      const view = await mountWithPayload(payload);
+      assert.equal(
+        elements(view.container, "select").some((el) => el.getAttribute("aria-label") === "decision_model_provider"),
+        false,
+        `${label}: decision_model_provider must not render <select>`,
+      );
+      assert.equal(
+        elements(view.container, "select").some((el) => el.getAttribute("aria-label") === "decision_model_id"),
+        false,
+        `${label}: decision_model_id must not render <select>`,
+      );
+      assert.ok(
+        elements(view.container, "input").some((el) => el.getAttribute("aria-label") === "decision_model_provider"),
+        `${label}: decision_model_provider must render <input>`,
+      );
+      assert.ok(
+        elements(view.container, "input").some((el) => el.getAttribute("aria-label") === "decision_model_id"),
+        `${label}: decision_model_id must render <input>`,
+      );
+    }
+  });
+
+  it("optimistically clears decision_model_id when selecting a new provider (#2060)", async () => {
+    const view = await mountWithPayload(decisionModelSettingsPayload());
+
+    const providerSelect = elements(view.container, "select").find(
+      (el) => el.getAttribute("aria-label") === "decision_model_provider",
+    ) as HTMLSelectElement;
+    assert.ok(providerSelect);
+
+    await act(async () => {
+      triggerReactChange(providerSelect, "openai");
+    });
+
+    const modelSelect = elements(view.container, "select").find(
+      (el) => el.getAttribute("aria-label") === "decision_model_id",
+    ) as HTMLSelectElement;
+    assert.ok(modelSelect);
+    assert.equal(reactSelectValue(modelSelect), "");
+    assert.deepEqual(
+      Array.from(modelSelect.options).map((o) => o.textContent.trim()),
+      ["(default)", "gpt-4o-mini"],
+    );
+  });
+
+  it("sends settings-set when selecting a new decision_model_provider (#2060)", async () => {
+    const view = await mountWithPayload(decisionModelSettingsPayload());
+
+    const providerSelect = elements(view.container, "select").find(
+      (el) => el.getAttribute("aria-label") === "decision_model_provider",
+    ) as HTMLSelectElement;
+    assert.ok(providerSelect);
+
+    await act(async () => {
+      triggerReactChange(providerSelect, "openai");
+    });
+
+    const saveCmd = view.sent.find((c) => c.command === "settings-set");
+    assert.ok(saveCmd);
+    assert.deepEqual(saveCmd!.extra, {
+      scope: "project",
+      key: "decision_model_provider",
+      value: "openai",
+    });
+  });
+
+  it("rolls back cleared decision_model_id draft on decision_model_provider settings-error (#2060)", async () => {
+    const view = await mountWithPayload(decisionModelSettingsPayload());
+
+    const providerSelect = elements(view.container, "select").find(
+      (el) => el.getAttribute("aria-label") === "decision_model_provider",
+    ) as HTMLSelectElement;
+    assert.ok(providerSelect);
+
+    await act(async () => {
+      triggerReactChange(providerSelect, "openai");
+    });
+
+    const clearedModelSelect = elements(view.container, "select").find(
+      (el) => el.getAttribute("aria-label") === "decision_model_id",
+    ) as HTMLSelectElement;
+    assert.equal(reactSelectValue(clearedModelSelect), "");
+
+    await view.emit({
+      type: "settings-error",
+      scope: "project",
+      key: "decision_model_provider",
+      error: "permission denied",
+    });
+
+    const rolledBackProvider = elements(view.container, "select").find(
+      (el) => el.getAttribute("aria-label") === "decision_model_provider",
+    ) as HTMLSelectElement;
+    const rolledBackModel = elements(view.container, "select").find(
+      (el) => el.getAttribute("aria-label") === "decision_model_id",
+    ) as HTMLSelectElement;
+    assert.equal(reactSelectValue(rolledBackProvider), "anthropic");
+    assert.equal(reactSelectValue(rolledBackModel), "claude-haiku-4-5");
+    assert.deepEqual(
+      Array.from(rolledBackModel.options).map((o) => o.textContent.trim()),
+      ["(default)", "claude-haiku-4-5", "claude-sonnet-4-5"],
+    );
+  });
+
+  it("preserves model picker dropdowns when a subsequent settings-data broadcast omits model metadata (#2060)", async () => {
+    const view = await mountWithPayload(decisionModelSettingsPayload());
+
+    await view.emit(
+      decisionModelSettingsPayload({
+        provider: "openai",
+        modelId: "gpt-4o-mini",
+        includeMetadata: false,
+        extra: { sourceCwd: "/repo" },
+      }),
+    );
+
+    const providerSelect = elements(view.container, "select").find(
+      (el) => el.getAttribute("aria-label") === "decision_model_provider",
+    ) as HTMLSelectElement | undefined;
+    const modelSelect = elements(view.container, "select").find(
+      (el) => el.getAttribute("aria-label") === "decision_model_id",
+    ) as HTMLSelectElement | undefined;
+
+    assert.ok(providerSelect, "decision_model_provider should remain a <select>");
+    assert.ok(modelSelect, "decision_model_id should remain a <select>");
+    assert.deepEqual(
+      Array.from(providerSelect!.options).map((o) => o.textContent.trim()),
+      ["(default)", "anthropic", "openai"],
+    );
+    assert.deepEqual(
+      Array.from(modelSelect!.options).map((o) => o.textContent.trim()),
+      ["(default)", "gpt-4o-mini"],
+    );
   });
 });

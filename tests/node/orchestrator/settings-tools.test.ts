@@ -364,6 +364,85 @@ describe("settings_set tool (#1473)", () => {
     }
   });
 
+  it("settings_set auto-clears decision_model_id when decision_model_provider changes (#2060)", async () => {
+    const settingsFile = join(projectDir, ".pi", "pi-config-settings.json");
+    writeFileSync(
+      settingsFile,
+      JSON.stringify({ decision_model_provider: "google", decision_model_id: "gemini-2.5-flash" }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const { tools } = createToolHarness();
+    const tool = tools.get("settings_set");
+    const prompts: string[] = [];
+    const res = await tool.execute(
+      "s-dm-chg",
+      { action: "set", key: "decision_model_provider", scope: "project", value: "openai" },
+      undefined,
+      undefined,
+      {
+        cwd: projectDir,
+        hasUI: true,
+        mode: "tui",
+        ui: {
+          select: async (title: string) => {
+            prompts.push(title);
+            return SETTINGS_APPROVAL_APPROVE;
+          },
+        },
+      },
+    );
+
+    assert.equal(res.isError, undefined);
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0], /Side-effect: also clears decision_model_id/);
+    const payload = JSON.parse(res.content[0].text);
+    assert.equal(payload.cleared_paired_key, "decision_model_id");
+    const onDisk = JSON.parse(readFileSync(settingsFile, "utf8"));
+    assert.equal(onDisk.decision_model_provider, "openai");
+    assert.equal(onDisk.decision_model_id, "");
+  });
+
+  it("settings_set preserves decision_model_id when decision_model_provider matches trimmed value (#2060)", async () => {
+    const settingsFile = join(projectDir, ".pi", "pi-config-settings.json");
+    writeFileSync(
+      settingsFile,
+      JSON.stringify({ decision_model_provider: "  google  ", decision_model_id: "gemini-2.5-flash" }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const { tools } = createToolHarness();
+    const tool = tools.get("settings_set");
+    const prompts: string[] = [];
+    const res = await tool.execute(
+      "s-dm-same",
+      { action: "set", key: "decision_model_provider", scope: "project", value: "google" },
+      undefined,
+      undefined,
+      {
+        cwd: projectDir,
+        hasUI: true,
+        mode: "tui",
+        ui: {
+          select: async (title: string) => {
+            prompts.push(title);
+            return SETTINGS_APPROVAL_APPROVE;
+          },
+        },
+      },
+    );
+
+    assert.equal(res.isError, undefined);
+    assert.equal(prompts.length, 1);
+    assert.doesNotMatch(prompts[0], /decision_model_id/);
+    const payload = JSON.parse(res.content[0].text);
+    assert.equal("cleared_paired_key" in payload, false);
+    const onDisk = JSON.parse(readFileSync(settingsFile, "utf8"));
+    assert.equal(onDisk.decision_model_id, "gemini-2.5-flash");
+  });
+
   it("serializes concurrent settings_set calls in FIFO order, recovers from prompt throws, and honors queued abort signals", async () => {
     writeFileSync(join(projectDir, ".pi", "pi-config-settings.json"), JSON.stringify({
       internal_operations_provider: "google",

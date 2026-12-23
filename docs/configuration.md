@@ -330,7 +330,7 @@ export PI_DECISION_MODEL_ENABLED=true
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `decision_model_provider` | string | `""` | `PI_DECISION_MODEL_PROVIDER` | Provider name for decision-model classification (for example `google`, `openrouter`, `opencode`, `openai`, `typesafe`). | Leading/trailing whitespace is trimmed. `google` routes to Google's Decisions REST endpoint with `x-goog-api-key`; other providers delegate to `ctx.modelRegistry.classify()`. Empty string causes a clean `unconfigured` fallback. |
+| `decision_model_provider` | string | `""` | `PI_DECISION_MODEL_PROVIDER` | Provider name for decision-model classification (for example `google`, `openrouter`, `opencode`, `openai`, `typesafe`). | Leading/trailing whitespace is trimmed. Selectable from the provider picker in `/pi-config-settings` and PiDash `SettingsPanel`; changing it automatically clears `decision_model_id` in the same scope. `google` routes to Google's Decisions REST endpoint with `x-goog-api-key`; other providers delegate to `ctx.modelRegistry.classify()`. Empty string causes a clean `unconfigured` fallback. |
 
 ```json
 {
@@ -346,7 +346,7 @@ export PI_DECISION_MODEL_PROVIDER="google"
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `decision_model_id` | string | `""` | `PI_DECISION_MODEL_ID` | Classifier model identifier (for example `gemini-decision-2`, `google/gemini-decision-2`, `gpt-6-luna`, `jev-latest`). | Leading/trailing whitespace is trimmed. With `provider === "google"`, an optional leading `google/` prefix is stripped before calling the Decisions REST API. Empty string causes a clean `unconfigured` fallback. |
+| `decision_model_id` | string | `""` | `PI_DECISION_MODEL_ID` | Classifier model identifier (for example `gemini-decision-2`, `google/gemini-decision-2`, `gpt-6-luna`, `jev-latest`). | Leading/trailing whitespace is trimmed. Selectable from the provider-filtered model picker in `/pi-config-settings` and PiDash `SettingsPanel` (falling back to all models when `decision_model_provider` is unset or has no matches). With `provider === "google"`, an optional leading `google/` prefix is stripped before calling the Decisions REST API. Empty string causes a clean `unconfigured` fallback. |
 
 ```json
 {

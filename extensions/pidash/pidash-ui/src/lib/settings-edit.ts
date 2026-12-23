@@ -1,8 +1,128 @@
 import { createLogger } from "./create-logger";
 import { THINKING_LEVELS } from "./model-capabilities";
-import type { SettingsKey } from "@/types";
+import type { SettingsKey, SettingsModelOption } from "@/types";
 
 const log = createLogger("settings-edit");
+
+export const PAIRED_MODEL_KEYS: Readonly<Record<string, string>> = {
+  agent_provider: "agent_model",
+  internal_operations_provider: "internal_operations_model",
+  decision_model_provider: "decision_model_id",
+};
+
+export const PROVIDER_PICKER_KEYS: ReadonlySet<string> = new Set(Object.keys(PAIRED_MODEL_KEYS));
+
+export const MODEL_PICKER_KEYS: ReadonlySet<string> = new Set([
+  ...Object.values(PAIRED_MODEL_KEYS),
+  "advisor_model",
+]);
+
+const PAIRED_PROVIDER_KEYS: Readonly<Record<string, string>> = Object.fromEntries(
+  Object.entries(PAIRED_MODEL_KEYS).map(([providerKey, modelKey]) => [modelKey, providerKey]),
+);
+
+export interface SettingsPickerOption {
+  value: string;
+  label: string;
+}
+
+/** Resolve picker options for provider/model settings keys; returns null to fall back to text input. */
+export function resolveSettingsPickerOptions(
+  key: string,
+  currentValue: string,
+  ctx: {
+    scope: "project" | "global";
+    keys: readonly SettingsKey[];
+    draft: Record<string, unknown>;
+    availableProviders?: readonly string[];
+    availableModels?: readonly SettingsModelOption[];
+  },
+): SettingsPickerOption[] | null {
+  const trimmedCurrent = currentValue.trim();
+
+  if (PROVIDER_PICKER_KEYS.has(key)) {
+    const rawProviders =
+      ctx.availableProviders && ctx.availableProviders.length > 0
+        ? ctx.availableProviders
+        : (ctx.availableModels ?? []).map((m) => m.provider);
+    const providerSet = new Set<string>();
+    for (const p of rawProviders) {
+      const trimmed = typeof p === "string" ? p.trim() : "";
+      if (trimmed) providerSet.add(trimmed);
+    }
+    const providers = [...providerSet].sort((a, b) => a.localeCompare(b));
+    if (providers.length === 0) return null;
+    const options: SettingsPickerOption[] = [
+      { value: "", label: "(default)" },
+      ...providers.map((p) => ({ value: p, label: p })),
+    ];
+    if (trimmedCurrent && !providerSet.has(trimmedCurrent)) {
+      options.push({ value: trimmedCurrent, label: `${trimmedCurrent} (configured)` });
+    }
+    return options;
+  }
+
+  if (MODEL_PICKER_KEYS.has(key)) {
+    if (!ctx.availableModels || ctx.availableModels.length === 0) return null;
+    const models = ctx.availableModels
+      .map((m) => ({
+        id: typeof m?.id === "string" ? m.id.trim() : "",
+        provider: typeof m?.provider === "string" ? m.provider.trim() : "",
+      }))
+      .filter((m) => m.id && m.provider);
+    if (models.length === 0) return null;
+
+    if (key === "advisor_model") {
+      const refs = new Set<string>();
+      for (const m of models) refs.add(`${m.provider}/${m.id}`);
+      const entries: SettingsPickerOption[] = [...refs].map((ref) => ({ value: ref, label: ref }));
+      if (trimmedCurrent && !refs.has(trimmedCurrent)) {
+        entries.push({ value: trimmedCurrent, label: `${trimmedCurrent} (configured)` });
+      }
+      entries.sort((a, b) => a.value.localeCompare(b.value));
+      return [{ value: "", label: "(inherit session model)" }, ...entries];
+    }
+
+    const pairedProviderKey = PAIRED_PROVIDER_KEYS[key];
+    let activeProvider = "";
+    if (pairedProviderKey) {
+      if (pairedProviderKey in ctx.draft) {
+        activeProvider = displaySettingValue(ctx.draft[pairedProviderKey]).trim();
+      } else {
+        const providerDef = ctx.keys.find((k) => k.key === pairedProviderKey);
+        if (providerDef) {
+          const raw =
+            providerDef.stored !== undefined
+              ? displaySettingValue(providerDef.stored)
+              : ctx.scope === "project" && providerDef.effective !== undefined
+                ? displaySettingValue(providerDef.effective)
+                : displaySettingValue(providerDef.default);
+          activeProvider = raw.trim();
+        }
+      }
+    }
+
+    const filtered = activeProvider ? models.filter((m) => m.provider === activeProvider) : [];
+    const usedProviderFilter = Boolean(activeProvider && filtered.length > 0);
+    const sourceModels = usedProviderFilter ? filtered : models;
+
+    const byId = new Map<string, SettingsPickerOption>();
+    for (const m of sourceModels) {
+      if (byId.has(m.id)) continue;
+      byId.set(m.id, {
+        value: m.id,
+        label: usedProviderFilter ? m.id : `${m.id} (${m.provider})`,
+      });
+    }
+    const entries = [...byId.values()].sort((a, b) => a.value.localeCompare(b.value));
+    if (trimmedCurrent && !byId.has(trimmedCurrent)) {
+      entries.push({ value: trimmedCurrent, label: `${trimmedCurrent} (configured)` });
+    }
+    return [{ value: "", label: "(default)" }, ...entries];
+  }
+
+  return null;
+}
 
 /** Parse a raw text draft into a typed setting value (#968 G settings page). */
 export function parseTypedSetting(raw: string, def: SettingsKey): { value: unknown; error?: string } {

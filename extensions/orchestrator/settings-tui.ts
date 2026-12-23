@@ -74,6 +74,9 @@ import {
   isSecretNoChange,
   isSecretSettingKey,
   LOCAL_VIEWABLE_TOKEN_KEYS,
+  MODEL_PICKER_KEYS,
+  PAIRED_MODEL_KEYS,
+  PROVIDER_PICKER_KEYS,
   isUnionedSecurityListKey,
   registerSettingsTuiCommand,
   resolveModelKeySubmenu,
@@ -147,6 +150,7 @@ export {
   getCategoryLabelForKey,
   isSecretSettingKey,
   maskSettingValue,
+  PAIRED_MODEL_KEYS,
   parseRawValue,
   registerSettingsTuiCommand,
   isSecretNoChange,
@@ -421,11 +425,8 @@ export function buildCategoryItems(
     };
 
     // Configure interaction based on type and key
-    const isProviderKey = key === "agent_provider" || key === "internal_operations_provider";
-    const isModelKey =
-      key === "agent_model" ||
-      key === "internal_operations_model" ||
-      key === "advisor_model";
+    const isProviderKey = PROVIDER_PICKER_KEYS.has(key);
+    const isModelKey = MODEL_PICKER_KEYS.has(key);
 
     if (isProviderKey && resolvePmInfo().providers.length > 0) {
       const pmInfo = resolvePmInfo();
@@ -441,12 +442,14 @@ export function buildCategoryItems(
         const normalizedCurrent = current === EMPTY_VALUE_SENTINEL ? "" : current.trim();
         const agentProviderVal = resolveSettingForScope(cwd, "agent_provider", editScope)?.value;
         const internalProviderVal = resolveSettingForScope(cwd, "internal_operations_provider", editScope)?.value;
+        const decisionProviderVal = resolveSettingForScope(cwd, "decision_model_provider", editScope)?.value;
         const submenu = resolveModelKeySubmenu(
           key,
           pmInfo.models,
           {
             agent_provider: typeof agentProviderVal === "string" ? agentProviderVal : "",
             internal_operations_provider: typeof internalProviderVal === "string" ? internalProviderVal : "",
+            decision_model_provider: typeof decisionProviderVal === "string" ? decisionProviderVal : "",
           },
           normalizedCurrent,
         );
@@ -1010,15 +1013,10 @@ export class SettingsOverlay implements Component {
         log.info("settings_changed", id, this.editScope, logValue);
 
         // When provider changes, auto-clear the paired model in the same scope
-        if (id === "agent_provider") {
-          saveChange(this.authProof, "agent_model", "", this.editScope, this.cwd);
-          const modelItem = this.currentItems.find((i) => i.id === "agent_model");
-          if (modelItem) {
-            refreshItem(modelItem, this.cwd, this.editScope, this.theme, isSearchMode, this.getCategoryLabelFor("agent_model"));
-          }
-        } else if (id === "internal_operations_provider") {
-          saveChange(this.authProof, "internal_operations_model", "", this.editScope, this.cwd);
-          const modelItem = this.currentItems.find((i) => i.id === "internal_operations_model");
+        const pairedModelKey = PAIRED_MODEL_KEYS[id];
+        if (pairedModelKey) {
+          saveChange(this.authProof, pairedModelKey, "", this.editScope, this.cwd);
+          const modelItem = this.currentItems.find((i) => i.id === pairedModelKey);
           if (modelItem) {
             refreshItem(
               modelItem,
@@ -1026,7 +1024,7 @@ export class SettingsOverlay implements Component {
               this.editScope,
               this.theme,
               isSearchMode,
-              this.getCategoryLabelFor("internal_operations_model"),
+              this.getCategoryLabelFor(pairedModelKey),
             );
           }
         }
