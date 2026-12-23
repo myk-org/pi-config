@@ -2218,7 +2218,7 @@ function readMemoryStateReadOnly(mainRoot: string): {
 export function collectMemory(
   cwd: string,
   deps?: PidashApiDeps,
-  opts: { remoteCaller?: boolean } = {},
+  opts: { remoteCaller?: boolean; nonLoopbackCaller?: boolean } = {},
 ) {
   const mainRoot = resolveMainRootReadOnly(cwd);
   const memoryDir = path.join(mainRoot, ".pi", "memory");
@@ -2242,10 +2242,42 @@ export function collectMemory(
 
   const promotionsPath = path.join(memoryDir, "promotions.md");
   let pendingPromotionsCount = 0;
+  let pendingOptimizations: Array<{
+    id: string;
+    text: string;
+    targetFile: string | null;
+    measuredWaste: string | null;
+    suggestion: string | null;
+    evidenceCount: number | null;
+    reason: string;
+    created: string;
+  }> = [];
   if (memoryExists && fs.existsSync(promotionsPath)) {
     try {
       const content = fs.readFileSync(promotionsPath, "utf8");
-      pendingPromotionsCount = parsePromotionsMarkdown(content).filter((c) => c.status === "proposed").length;
+      const proposed = parsePromotionsMarkdown(content).filter((c) => c.status === "proposed");
+      pendingPromotionsCount = proposed.length;
+      pendingOptimizations = proposed
+        .filter((c) => c.destination === "optimize")
+        .map((c) => {
+          let targetFile = c.targetFile ?? null;
+          if ((opts.remoteCaller || opts.nonLoopbackCaller) && targetFile && path.isAbsolute(targetFile)) {
+            const rel = path.relative(mainRoot, targetFile);
+            targetFile = rel && !rel.startsWith("..") && !path.isAbsolute(rel)
+              ? rel
+              : path.basename(targetFile);
+          }
+          return {
+            id: c.id,
+            text: c.text,
+            targetFile,
+            measuredWaste: c.measuredWaste ?? null,
+            suggestion: c.suggestion ?? null,
+            evidenceCount: c.evidenceCount ?? null,
+            reason: c.reason,
+            created: c.createdAt,
+          };
+        });
     } catch (err: any) {
       log.warn("memory_promotions_read_failed", { promotionsPath, error: String(err?.message ?? err) });
     }
@@ -2272,6 +2304,8 @@ export function collectMemory(
       intervalHours: Number(getSetting(cwd, "dream_interval_hours")),
     },
     pendingPromotionsCount,
+    pendingOptimizationCount: pendingOptimizations.length,
+    pendingOptimizations,
     pendingLearningCandidatesCount,
     lastLint,
     provenance,
@@ -4330,7 +4364,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
           return;
         }
         case "/api/memory": {
-          sendJson(res, 200, collectMemory(cwd, deps, { remoteCaller }));
+          sendJson(res, 200, collectMemory(cwd, deps, { remoteCaller, nonLoopbackCaller }));
           return;
         }
         case "/api/review": {
@@ -4383,7 +4417,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
           const crons = collectCrons(cwd, deps.getLiveCrons?.());
           const settingsAll = collectSettings(cwd, null, null, { remoteCaller: nonLoopbackCaller });
           const settingsOverrides = settingsAll.settings.filter((s) => s.source !== "D");
-          const memory = collectMemory(cwd, deps, { remoteCaller });
+          const memory = collectMemory(cwd, deps, { remoteCaller, nonLoopbackCaller });
           const review = collectReview(cwd);
           const trail = collectTrail(cwd, sessionParam);
           const skills = collectSkills(deps, cwd);

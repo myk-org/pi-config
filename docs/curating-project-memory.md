@@ -121,8 +121,19 @@ Background consolidation helps by:
 - deduplicating similar entries
 - reorganizing topic files
 - preserving pinned entries
+- synthesizing `$0` efficiency findings (`efficiency-candidates.jsonl`) into propose-only `destination: optimize` items in `.pi/memory/promotions.md`
 
 See [Background Memory Consolidation (Dreaming)](background-dreaming.html) and [Configuration & Settings](configuration.html) for details.
+
+### Review efficiency findings with `/optimize`
+
+A zero-LLM metadata collector records oversized (`>15 KB` or truncated), repeatedly failing/polled, and slow (`>120s`) tool invocations — plus best-effort `rtk` project telemetry — into `.pi/memory/efficiency-candidates.jsonl` without rewriting tool outputs or storing secrets/stdout. Dream aggregates recurring waste into propose-only `destination: optimize` entries in `.pi/memory/promotions.md`.
+
+Efficiency findings are never injected into `<project_memory>`, so normal turns pay zero extra tokens. When findings are pending:
+
+- The TUI footer shows a compact `⚡N` badge (hidden when `0`) with a hover/click tooltip.
+- PiDash exposes `pendingOptimizations` and `pendingOptimizationCount` on `GET /api/memory` and renders a collapsible **Efficiency Findings** section in `MemoryPanel` with **Copy**, **Run `/optimize`**, and **Dismiss** actions.
+- Run `/optimize` to verify each referenced file and choose via `ask_user` which optimizations to apply or dismiss, or run `/optimize dismiss <id|all>` to dismiss findings at zero LLM cost.
 
 ### Migrate older memory data into topic files
 

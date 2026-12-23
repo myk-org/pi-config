@@ -8,6 +8,7 @@ export const ICON_CONTAINER = "󰡨";
 export const ICON_GIT_CLEAN = "";
 export const ICON_GIT_DIRTY = "";
 export const ICON_DREAM = "󰖔";
+export const ICON_OPTIMIZE = "⚡";
 
 // Review loop status
 export const ICON_REVIEW_CLEAN = "✓";
