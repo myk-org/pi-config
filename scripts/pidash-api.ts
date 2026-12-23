@@ -62,6 +62,7 @@ import { readGlobalAfkPresence, resolveGlobalAfkFilePath } from "../extensions/s
 import { createLogger } from "../extensions/shared/logger.ts";
 import { extractAgentDirFromArgv, normalizeAgentDir } from "../extensions/shared/pi-agent-dir-parser.mjs";
 import { MIN_PI_VERSION, getPiVersion } from "../extensions/shared/pi-version.ts";
+import { hasRequireBeforeWork, readFrontmatterBlock } from "../extensions/shared/skill-frontmatter.ts";
 import { tryResolveTargetPeerImageSync } from "../extensions/shared/podman-image-target.ts";
 import {
   buildRemoteMachineImageStatusView,
@@ -2624,9 +2625,11 @@ export function collectTrail(cwd: string, sessionParam: string | null = null) {
 }
 
 function isSkillContentAdopted(content: string): boolean {
-  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content);
+  const match = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content);
   return match !== null && match[1].split(/\r?\n/).some((line) => SKILL_MAINTENANCE_MARKER_RE.test(line));
 }
+
+export { hasRequireBeforeWork as isSkillRequireBeforeWork };
 
 function isPackageSkillRealPath(realFile: string, realPackageSkillsDir: string): boolean {
   const normalized = realFile.replace(/\\/g, "/");
@@ -2667,6 +2670,7 @@ export function collectSkills(deps: PidashApiDeps, cwd: string) {
       origin: "top-level" | "package";
       adoptable: boolean;
       adopted: boolean;
+      requireBeforeWork: boolean;
     }
   >();
 
@@ -2684,7 +2688,7 @@ export function collectSkills(deps: PidashApiDeps, cwd: string) {
       let content: string;
       try {
         if (!fs.statSync(skillFile).isFile()) continue;
-        content = fs.readFileSync(skillFile, "utf8");
+        content = readFrontmatterBlock(skillFile);
       } catch {
         continue;
       }
@@ -2692,12 +2696,14 @@ export function collectSkills(deps: PidashApiDeps, cwd: string) {
       const isPkg = root.origin === "package" || isPackageSkillRealPath(realSkillFile, realPackageSkillsDir);
       const adoptable = !isPkg;
       const adopted = adoptable && isSkillContentAdopted(content);
+      const requireBeforeWork = hasRequireBeforeWork(content);
       byName.set(entry.name, {
         name: entry.name,
         scope: root.scope,
         origin: isPkg ? "package" : "top-level",
         adoptable,
         adopted,
+        requireBeforeWork,
       });
     }
   }
@@ -2705,15 +2711,18 @@ export function collectSkills(deps: PidashApiDeps, cwd: string) {
   const loaded = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
   const adopted = loaded.filter((s) => s.adopted).map((s) => s.name);
   const unmarkedAdoptable = loaded.filter((s) => s.adoptable && !s.adopted).map((s) => s.name);
+  const requireBeforeWorkNames = loaded.filter((s) => s.requireBeforeWork).map((s) => s.name);
 
   return {
     cwd,
     total: loaded.length,
     adoptedCount: adopted.length,
     unmarkedAdoptableCount: unmarkedAdoptable.length,
+    requireBeforeWorkCount: requireBeforeWorkNames.length,
     loaded,
     adopted,
     unmarkedAdoptable,
+    requireBeforeWork: requireBeforeWorkNames,
   };
 }
 

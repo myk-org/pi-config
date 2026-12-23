@@ -99,6 +99,57 @@ When a session completes a reusable multi-step workflow (`>= 3` distinct verifie
 - **Dreaming consolidation (Step 3c):** during background dreaming, Step 3c reads `.pi/memory/procedure-candidates.jsonl` alongside past sessions, discards one-off or task-scoped items (such as closing a single ticket or routine PR steps), and only creates/updates `.pi/skills/<name>/SKILL.md` or records a `skill` candidate in `promotions.md` for genuinely reusable recurring workflows; `onComplete` then drains the processed snapshot entries under the shared queue lock while preserving any concurrent appends.
 - **Opt-in decision-model filter & prompt-injection guard (`decision_model_enabled`):** when `decision_model_enabled: true`, `classifyAndQueueProcedureCandidate()` evaluates each procedure candidate with a 3-way `choice` (`create_new_skill` / `update_existing_skill` / `discard_noise`) plus a `prompt_injection` `bool` check against a compact summary of currently loaded skills (`pi.getCommands()` and `.pi/skills/`). Routine noise (`discard_noise`) and injection payloads are discarded immediately without writing to `procedure-candidates.jsonl` (incrementing `filteredNoiseProcedures` / `blockedInjectionWrites` on `/api/decision-model`), `update_existing_skill` records target skill context, and novel workflows (`create_new_skill`) are retained with `[decision-model: <provider>/<model> · <outcome>]` attribution. In addition, `scanSkillTextForPromptInjection()` scans candidate skill text on `tool_call` before auto-writing or patching skill files, blocking injection writes with attribution and tagging allowed writes in the turn-end notice. Any decision error or timeout falls back cleanly to the static queue and write behavior.
 
+## Mandatory Skills (`require-before-work: true`)
+
+Any loaded skill can opt into a mandatory pre-work gate by adding `require-before-work: true` to its YAML
+frontmatter. This works across every skill root Pi discovers — project `.pi/skills/`, user
+`~/.pi/agent/skills/` and `~/.agents/skills/`, and symlinked skills — with no settings key required and
+zero system-prompt auto-injection or token overhead.
+
+```markdown title=".pi/skills/team-workflow/SKILL.md"
+---
+name: team-workflow
+description: Team branch naming, commit checklist, and release steps.
+require-before-work: true
+---
+```
+
+### How the Gate Works
+
+- **Zero-cost no-op when unused:** if no loaded skill sets `require-before-work: true`, the gate exits
+  immediately without blocking any tool.
+- **Blocks work-starting tools until read:** once one or more loaded skills opt in, `edit`, `write`,
+  mutating `bash` commands, `subagent`, `TaskCreate`, and `TaskBulkCreate` are blocked until every
+  opted-in skill has been read in full via `read` in the current session (read-only `bash` commands
+  remain unblocked).
+- **Symlink-safe, full-read, and failure-safe:** reads are matched against the skill file's canonical
+  `realpath` so symlinked paths unlock reliably; partial or truncated `read` calls must cover the
+  skill's full instructions (across one or more reads) before unlocking, and failed or errored `read`
+  calls never unlock the gate.
+
+### Exemptions
+
+The gate only restricts work-starting tools and leaves exploration, communication, and self-maintenance
+unblocked:
+
+- Pure Q&A turns (no tool calls)
+- `read`, `trail_*`, `coms_*`, `ask_user`, and read-only `bash` commands
+- `write` calls under `.pi/tmp/`
+- `edit` or `write` targeting an opted-in mandatory skill's own `SKILL.md` (prevents self-edit deadlocks)
+- Subagent workers running with `PI_SUBAGENT_CHILD=1` (automatically bypassed)
+
+### Session Lifecycle
+
+Unlocked skill state resets on `session_compact`, `session_start` (including session switches and reloads),
+`session_tree`, and `session_shutdown`, ensuring compaction or branch switches cannot drop mandatory skill
+instructions.
+
+### PiDash Visibility
+
+PiDash exposes `requireBeforeWork` on `GET /api/skills` (per-skill boolean plus top-level
+`requireBeforeWork` list and `requireBeforeWorkCount`) and displays a `require-before-work` badge next to
+opted-in skills in the collapsible **Skills** sidebar section.
+
 ## Related Pages
 
 - [Background Memory Consolidation (Dreaming)](background-dreaming.html) — the dream pass, which creates

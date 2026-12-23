@@ -13,6 +13,7 @@ import { loadTheme, setTheme, type Theme } from "@/lib/theme";
 import { createLogger } from "@/lib/create-logger";
 import { DiscordStatusSection } from "@/components/DiscordStatusSection";
 import { DecisionModelSection } from "@/components/DecisionModelSection";
+import { SkillsSection } from "@/components/SkillsSection";
 import { formatSessionCostTooltip, formatSessionCostUsd } from "../../../../shared/session-usage.ts";
 import { capSessionIdSet, isSessionWaitingForInput, MAX_PERSISTED_SESSION_IDS, partitionSidebarSessions, sessionRowDisplayLabel } from "@/lib/pidash-ux-helpers";
 
@@ -1179,6 +1180,10 @@ export function SessionSidebar({
                 `${s.sessionId}:${s.decisionModelStats!.calls}:${s.decisionModelStats!.flagged}:${s.decisionModelStats!.fallbacks}:${s.decisionModelStats!.totalInputTokens}:${s.decisionModelStats!.costUsd}:${s.decisionModelStats!.lastUpdatedAt ?? ""}`,
             )
             .join("|")}
+        />
+
+        <SkillsSection
+          activeCwd={sessions.find((s) => s.sessionId === activeSessionId)?.cwd ?? null}
         />
 
         <DiscordStatusSection

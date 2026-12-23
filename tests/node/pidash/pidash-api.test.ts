@@ -9,7 +9,7 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, it } from "node:test";
 
-import { createPidashApiRouter, createVersionCollector, PIDASH_API_ROUTES, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
+import { createPidashApiRouter, createVersionCollector, isSkillRequireBeforeWork, PIDASH_API_ROUTES, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
 import { DISCORD_SLASH_COMMAND_NAMES } from "../../../extensions/pidash/discord-commands.ts";
 import { createDaemonServer } from "../../../scripts/daemon-shared.ts";
 import { createAsyncAgentRegistry, registerPidashSession, type PiClient } from "../../../scripts/pidash-session-state.ts";
@@ -2231,5 +2231,111 @@ describe("pidash loopback /api/* surface", () => {
       body.crons.map((c: any) => c.id),
       [`persist:${rawId}`],
     );
+  });
+
+  it("parses require-before-work frontmatter values strictly in isSkillRequireBeforeWork (#2058)", () => {
+    const cases: ReadonlyArray<[string, string, boolean]> = [
+      ["lowercase true", "---\nrequire-before-work: true\n---\n", true],
+      ["UTF-8 BOM with CRLF uppercase + comment", "\uFEFF---\r\nrequire-before-work: TRUE  # enforce\r\n---\r\nbody", true],
+      ["double-quoted Titlecase + comment", '---\nrequire-before-work: "True" # quoted\n---\n', true],
+      ["single-quoted true", "---\nrequire-before-work: 'true'\n---\n", true],
+      ["explicit false", "---\nrequire-before-work: false\n---\n", false],
+      ["commented out line", "---\n# require-before-work: true\n---\n", false],
+      ["indented key", "---\n  require-before-work: true\n---\n", false],
+      ["trailing text after quote", '---\nrequire-before-work: "true" extra\n---\n', false],
+      ["hash without whitespace", "---\nrequire-before-work: true#notcomment\n---\n", false],
+      ["body match after frontmatter", "---\nname: docs-guide\n---\nrequire-before-work: true\n", false],
+      ["duplicate key last false", "---\nrequire-before-work: true\nrequire-before-work: false\n---\n", false],
+      ["duplicate key last true", "---\nrequire-before-work: false\nrequire-before-work: true\n---\n", true],
+    ];
+
+    for (const [label, content, expected] of cases) {
+      assert.equal(isSkillRequireBeforeWork(content), expected, `case: ${label}`);
+    }
+  });
+
+  it("exposes requireBeforeWork boolean on each /api/skills loaded entry (#2058)", async () => {
+    const repoDir = path.join(tmpRoot, "proj-skills-rbw-entries");
+    const fixtures: ReadonlyArray<[string, string, boolean]> = [
+      ["team-workflow", "---\nname: team-workflow\nskill-maintenance: auto\nrequire-before-work: true\n---\nBody\n", true],
+      ["release-checklist", '---\nname: release-checklist\nrequire-before-work: "True" # enforce\n---\nBody\n', true],
+      ["lint-guide", "---\nname: lint-guide\nrequire-before-work: false\n---\nBody\n", false],
+      ["deploy-guide", "---\nname: deploy-guide\n# require-before-work: true\n---\nBody\n", false],
+      ["docs-guide", "---\nname: docs-guide\n---\nrequire-before-work: true\n", false],
+    ];
+
+    for (const [name, content] of fixtures) {
+      fs.mkdirSync(path.join(repoDir, ".pi", "skills", name), { recursive: true });
+      fs.writeFileSync(path.join(repoDir, ".pi", "skills", name, "SKILL.md"), content);
+    }
+
+    const router = createPidashApiRouter(makeBaseDeps(tmpRoot));
+    const skills = (await invokeRouter(router, { urlPath: `/api/skills?cwd=${encodeURIComponent(repoDir)}` })).response.json();
+
+    for (const [name, , expected] of fixtures) {
+      const entry = skills.loaded.find((s: any) => s.name === name);
+      assert.ok(entry, `expected ${name} in loaded skills`);
+      assert.equal(entry.requireBeforeWork, expected, `requireBeforeWork mismatch for ${name}`);
+    }
+  });
+
+  it("reports requireBeforeWorkCount with matching requireBeforeWork array on /api/skills (#2058)", async () => {
+    const repoDir = path.join(tmpRoot, "proj-skills-rbw-summary");
+    fs.mkdirSync(path.join(repoDir, ".pi", "skills", "team-workflow"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, ".pi", "skills", "release-checklist"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, ".pi", "skills", "lint-guide"), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(repoDir, ".pi", "skills", "team-workflow", "SKILL.md"),
+      "---\nname: team-workflow\nrequire-before-work: true # required\n---\n",
+    );
+    fs.writeFileSync(
+      path.join(repoDir, ".pi", "skills", "release-checklist", "SKILL.md"),
+      "---\nname: release-checklist\nrequire-before-work: 'true'\n---\n",
+    );
+    fs.writeFileSync(
+      path.join(repoDir, ".pi", "skills", "lint-guide", "SKILL.md"),
+      "---\nname: lint-guide\nrequire-before-work: false\n---\n",
+    );
+
+    const router = createPidashApiRouter(makeBaseDeps(tmpRoot));
+    const skills = (await invokeRouter(router, { urlPath: `/api/skills?cwd=${encodeURIComponent(repoDir)}` })).response.json();
+
+    assert.equal(skills.requireBeforeWorkCount, 2);
+    assert.deepEqual(skills.requireBeforeWork, ["release-checklist", "team-workflow"]);
+  });
+
+  it("detects requireBeforeWork on /api/skills when frontmatter exceeds 8,192 bytes (#2058)", async () => {
+    const repoDir = path.join(tmpRoot, "proj-skills-large-fm-rbw");
+    fs.mkdirSync(path.join(repoDir, ".pi", "skills", "long-meta-skill"), { recursive: true });
+    const padding = `# ${"x".repeat(100)}\n`.repeat(95); // > 9.5 KiB before closing delimiter
+    const content = `---\nname: long-meta-skill\n${padding}require-before-work: true\n---\n\n# Body\n`;
+    assert.ok(Buffer.byteLength(content, "utf8") > 8_192, "fixture frontmatter should exceed 8 KiB");
+    fs.writeFileSync(path.join(repoDir, ".pi", "skills", "long-meta-skill", "SKILL.md"), content);
+
+    const router = createPidashApiRouter(makeBaseDeps(tmpRoot));
+    const skills = (await invokeRouter(router, { urlPath: `/api/skills?cwd=${encodeURIComponent(repoDir)}` })).response.json();
+
+    const entry = skills.loaded.find((s: any) => s.name === "long-meta-skill");
+    assert.ok(entry, "expected long-meta-skill in loaded skills");
+    assert.equal(entry.requireBeforeWork, true);
+    assert.equal(skills.requireBeforeWorkCount, 1);
+    assert.deepEqual(skills.requireBeforeWork, ["long-meta-skill"]);
+  });
+
+  it("detects adopted on /api/skills when frontmatter exceeds 8,192 bytes (#2058)", async () => {
+    const repoDir = path.join(tmpRoot, "proj-skills-large-fm-adopted");
+    fs.mkdirSync(path.join(repoDir, ".pi", "skills", "long-meta-skill"), { recursive: true });
+    const padding = `# ${"x".repeat(100)}\n`.repeat(95); // > 9.5 KiB before closing delimiter
+    const content = `---\nname: long-meta-skill\n${padding}skill-maintenance: auto\n---\n\n# Body\n`;
+    assert.ok(Buffer.byteLength(content, "utf8") > 8_192, "fixture frontmatter should exceed 8 KiB");
+    fs.writeFileSync(path.join(repoDir, ".pi", "skills", "long-meta-skill", "SKILL.md"), content);
+
+    const router = createPidashApiRouter(makeBaseDeps(tmpRoot));
+    const skills = (await invokeRouter(router, { urlPath: `/api/skills?cwd=${encodeURIComponent(repoDir)}` })).response.json();
+
+    const entry = skills.loaded.find((s: any) => s.name === "long-meta-skill");
+    assert.ok(entry, "expected long-meta-skill in loaded skills");
+    assert.equal(entry.adopted, true);
   });
 });
