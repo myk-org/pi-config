@@ -999,6 +999,79 @@ describe("ComsPanel (#1481)", () => {
       ],
     });
     assert.ok(view.container.textContent.includes("0 busy / 1"));
+    const spans = elements(view.container, "span");
+    const statusDot = spans.find((s) => s.getAttribute("title") === "idle");
+    assert.ok(statusDot, "expected idle status indicator span");
+    assert.equal(statusDot.textContent, "●");
+    assert.equal(
+      spans.some((s) => {
+        const text = (s.textContent ?? "").trim();
+        return text === "busy" || text.startsWith("busy (");
+      }),
+      false,
+    );
+    assert.equal(view.container.textContent.includes("⚙"), false);
+  });
+
+  it("renders busy peer row in ComsPanel without a gear icon", async () => {
+    const view = await mountPanel(ComsPanel);
+    await view.emit({
+      type: "coms-peers",
+      self: { name: "feature-manager", project: "pi-config" },
+      peers: [
+        {
+          name: "peer-busy",
+          project: "pi-config",
+          purpose: "implementing",
+          model: "gemini-4-neon",
+          busy: true,
+          queueDepth: 0,
+          contextUsedPct: 22,
+          supervised: true,
+        },
+      ],
+    });
+    const spans = elements(view.container, "span");
+    const statusDot = spans.find((s) => s.getAttribute("title") === "busy");
+    assert.ok(statusDot, "expected busy status indicator span");
+    assert.equal(statusDot.textContent, "●");
+    assert.equal(
+      spans.some((s) => (s.textContent ?? "").trim() === "busy"),
+      true,
+    );
+    assert.equal(view.container.textContent.includes("⚙"), false);
+  });
+
+  it("omits busy badge on idle peer row in ComsPanel", async () => {
+    const view = await mountPanel(ComsPanel);
+    await view.emit({
+      type: "coms-peers",
+      self: { name: "feature-manager", project: "pi-config" },
+      peers: [
+        {
+          name: "peer-idle",
+          project: "pi-config",
+          purpose: "waiting",
+          model: "gemini-4-neon",
+          busy: false,
+          workload: { agents: 0, tasks: 0, crons: 0 },
+          queueDepth: 0,
+          contextUsedPct: 12,
+          supervised: true,
+        },
+      ],
+    });
+    const spans = elements(view.container, "span");
+    const statusDot = spans.find((s) => s.getAttribute("title") === "idle");
+    assert.ok(statusDot, "expected idle status indicator span");
+    assert.equal(statusDot.textContent, "●");
+    assert.equal(
+      spans.some((s) => {
+        const text = (s.textContent ?? "").trim();
+        return text === "busy" || text.startsWith("busy (");
+      }),
+      false,
+    );
     assert.equal(view.container.textContent.includes("⚙"), false);
   });
 
