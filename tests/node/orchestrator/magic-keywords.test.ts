@@ -288,7 +288,49 @@ describe("magic-keywords (#1418)", () => {
   });
 
   describe("registerMagicKeywords lifecycle", () => {
-    it("raises thinking for ultrathink and restores after final turn_end", async () => {
+    function makeStopTurnEnd(turnIndex = 0) {
+      return {
+        type: "turn_end",
+        turnIndex,
+        message: { role: "assistant", content: [], stopReason: "stop" },
+        toolResults: [],
+        outcome: "completed",
+        continue: false,
+      };
+    }
+
+    function makeToolTurnEnd(turnIndex: number, extra?: { outcome?: string; continue?: boolean }) {
+      return {
+        type: "turn_end",
+        turnIndex,
+        message: { role: "assistant", content: [], stopReason: "toolUse" },
+        toolResults: [
+          {
+            role: "toolResult",
+            toolCallId: `tc-${turnIndex + 1}`,
+            toolName: "bash",
+            content: [],
+            isError: false,
+          },
+        ],
+        ...extra,
+      };
+    }
+
+    function makeTerminalTurnEnd(stopReason: "error" | "aborted", turnIndex = 0) {
+      return {
+        type: "turn_end",
+        turnIndex,
+        message: { role: "assistant", content: [], stopReason },
+        toolResults: [],
+      };
+    }
+
+    function makeAgentEnd() {
+      return { type: "agent_end", messages: [] };
+    }
+
+    it("restores previous thinking level on agent_end after a single-turn ultrathink response", async () => {
       const { pi, fire, getLevel, setLevelCalls } = createMockPi("medium");
       registerMagicKeywords(pi);
       const ctx = makeCtx("s-ultra-restore");
@@ -296,7 +338,10 @@ describe("magic-keywords (#1418)", () => {
       await fire("before_agent_start", { messageType: "user", prompt: "Please ultrathink about this bug" }, ctx);
       assert.equal(getLevel(), "max");
 
-      await fire("turn_end", { outcome: "completed", continue: false }, ctx);
+      await fire("turn_end", makeStopTurnEnd(0), ctx);
+      assert.equal(getLevel(), "max");
+
+      await fire("agent_end", makeAgentEnd(), ctx);
       assert.equal(getLevel(), "medium");
       assert.deepEqual(setLevelCalls, ["max", "medium"]);
     });
@@ -325,41 +370,92 @@ describe("magic-keywords (#1418)", () => {
       assert.ok(typeof res?.message?.content === "string" && res.message.content.length > 0);
     });
 
-    it("holds thinking override across intermediate continue=true turns", async () => {
-      const { pi, fire, getLevel } = createMockPi("medium");
+    it("keeps ultrathink xhigh override active across multi-tool turns until agent_end", async () => {
+      const xhighModel = {
+        id: "claude-opus",
+        provider: "anthropic",
+        reasoning: true,
+        thinkingLevelMap: { xhigh: "xhigh" },
+      };
+      const { pi, fire, getLevel, setLevelCalls } = createMockPi("medium");
       registerMagicKeywords(pi);
-      const ctx = makeCtx("s-multi-turn");
+      const ctx = makeCtx("s-multi-turn-ultra", xhighModel);
 
       await fire("before_agent_start", { messageType: "user", prompt: "ultrathink this through" }, ctx);
-      await fire("turn_end", { outcome: "completed", continue: true }, ctx);
-      assert.equal(getLevel(), "max");
+      assert.equal(getLevel(), "xhigh");
 
-      await fire("turn_end", { outcome: "completed", continue: false }, ctx);
+      await fire("turn_end", makeToolTurnEnd(0), ctx);
+      assert.equal(getLevel(), "xhigh");
+
+      await fire("turn_end", makeToolTurnEnd(1, { outcome: "completed", continue: false }), ctx);
+      assert.equal(getLevel(), "xhigh");
+
+      await fire("turn_end", makeStopTurnEnd(2), ctx);
+      assert.equal(getLevel(), "xhigh");
+
+      await fire("agent_end", makeAgentEnd(), ctx);
       assert.equal(getLevel(), "medium");
+      assert.deepEqual(setLevelCalls, ["xhigh", "medium"]);
     });
 
-    it("restores previous thinking level on turn_end error", async () => {
-      const { pi, fire, getLevel } = createMockPi("high");
+    it("keeps chillax low override active across multi-tool turns until agent_end", async () => {
+      const lowFloorModel = {
+        id: "min-low-model",
+        provider: "google",
+        reasoning: true,
+        thinkingLevelMap: { off: null, minimal: null },
+      };
+      const { pi, fire, getLevel, setLevelCalls } = createMockPi("high");
+      registerMagicKeywords(pi);
+      const ctx = makeCtx("s-multi-turn-chillax", lowFloorModel);
+
+      await fire("before_agent_start", { messageType: "user", prompt: "chillax and fix typo" }, ctx);
+      assert.equal(getLevel(), "low");
+
+      await fire("turn_end", makeToolTurnEnd(0), ctx);
+      assert.equal(getLevel(), "low");
+
+      await fire("turn_end", makeToolTurnEnd(1, { outcome: "completed", continue: false }), ctx);
+      assert.equal(getLevel(), "low");
+
+      await fire("turn_end", makeStopTurnEnd(2), ctx);
+      assert.equal(getLevel(), "low");
+
+      await fire("agent_end", makeAgentEnd(), ctx);
+      assert.equal(getLevel(), "high");
+      assert.deepEqual(setLevelCalls, ["low", "high"]);
+    });
+
+    it("restores previous thinking level on terminal turn_end error", async () => {
+      const { pi, fire, getLevel, setLevelCalls } = createMockPi("high");
       registerMagicKeywords(pi);
       const ctx = makeCtx("s-error");
 
       await fire("before_agent_start", { messageType: "user", prompt: "chillax and fix typo" }, ctx);
       assert.equal(getLevel(), "minimal");
 
-      await fire("turn_end", { outcome: "error", continue: true }, ctx);
+      await fire("turn_end", makeTerminalTurnEnd("error"), ctx);
       assert.equal(getLevel(), "high");
+
+      await fire("agent_end", makeAgentEnd(), ctx);
+      assert.equal(getLevel(), "high");
+      assert.deepEqual(setLevelCalls, ["minimal", "high"]);
     });
 
-    it("restores previous thinking level on turn_end abort", async () => {
-      const { pi, fire, getLevel } = createMockPi("high");
+    it("restores previous thinking level on terminal turn_end abort", async () => {
+      const { pi, fire, getLevel, setLevelCalls } = createMockPi("high");
       registerMagicKeywords(pi);
       const ctx = makeCtx("s-abort");
 
       await fire("before_agent_start", { messageType: "user", prompt: "chillax and fix typo" }, ctx);
       assert.equal(getLevel(), "minimal");
 
-      await fire("turn_end", { outcome: "aborted", continue: true }, ctx);
+      await fire("turn_end", makeTerminalTurnEnd("aborted"), ctx);
       assert.equal(getLevel(), "high");
+
+      await fire("agent_end", makeAgentEnd(), ctx);
+      assert.equal(getLevel(), "high");
+      assert.deepEqual(setLevelCalls, ["minimal", "high"]);
     });
 
     it("restores previous thinking level on agent_end", async () => {
@@ -370,7 +466,7 @@ describe("magic-keywords (#1418)", () => {
       await fire("before_agent_start", { messageType: "user", prompt: "chillax and fix typo" }, ctx);
       assert.equal(getLevel(), "minimal");
 
-      await fire("agent_end", { messages: [] }, ctx);
+      await fire("agent_end", makeAgentEnd(), ctx);
       assert.equal(getLevel(), "high");
     });
 
@@ -448,7 +544,7 @@ describe("magic-keywords (#1418)", () => {
       assert.equal(getLevel(), "medium");
     });
 
-    it("does not clobber an explicit user thinking-level change made mid-turn", async () => {
+    it("preserves an explicit user thinking-level change made mid-run after a tool turn", async () => {
       const { pi, fire, getLevel, setRawLevel } = createMockPi("medium");
       registerMagicKeywords(pi);
       const ctx = makeCtx("s-user");
@@ -456,8 +552,14 @@ describe("magic-keywords (#1418)", () => {
       await fire("before_agent_start", { messageType: "user", prompt: "ultrathink" }, ctx);
       assert.equal(getLevel(), "max");
 
+      await fire("turn_end", makeToolTurnEnd(0, { outcome: "completed", continue: false }), ctx);
+      assert.equal(getLevel(), "max");
+
       setRawLevel("low");
-      await fire("turn_end", { outcome: "completed", continue: false }, ctx);
+      await fire("turn_end", makeStopTurnEnd(1), ctx);
+      assert.equal(getLevel(), "low");
+
+      await fire("agent_end", makeAgentEnd(), ctx);
       assert.equal(getLevel(), "low");
     });
 
@@ -481,7 +583,10 @@ describe("magic-keywords (#1418)", () => {
       assert.equal(getLevel(), "max");
       assert.equal(readThinkingLevelState(statePath).models[key], "medium");
 
-      await fire("turn_end", { outcome: "completed", continue: false }, ctx);
+      await fire("turn_end", makeStopTurnEnd(0), ctx);
+      assert.equal(getLevel(), "max");
+
+      await fire("agent_end", makeAgentEnd(), ctx);
       assert.equal(getLevel(), "medium");
       assert.equal(readThinkingLevelState(statePath).models[key], "medium");
     });
@@ -512,7 +617,7 @@ describe("magic-keywords (#1418)", () => {
       assert.equal(readThinkingLevelState(statePath).models[key], "max");
     });
 
-    it("defers delayed startup thinking restore during an active keyword turn and restores to it on turn_end", async () => {
+    it("restores deferred startup thinking preference on agent_end after an active keyword turn", async () => {
       const statePath = join(tmpRoot, "last-thinking-level.json");
       const key = modelThinkingKey(reasoningModel)!;
       // Persisted user preference is "high"
@@ -570,8 +675,11 @@ describe("magic-keywords (#1418)", () => {
         // Active keyword turn MUST remain at "max" (not stomped to "high")
         assert.equal(getLevel(), "max");
 
-        // When the turn completes, magic-keywords restores to the startup-restored preference ("high")
-        await fire("turn_end", { outcome: "completed", continue: false }, ctx);
+        // When the turn completes, magic-keywords restores to the startup-restored preference ("high") on agent_end
+        await fire("turn_end", makeStopTurnEnd(0), ctx);
+        assert.equal(getLevel(), "max");
+
+        await fire("agent_end", makeAgentEnd(), ctx);
         assert.equal(getLevel(), "high");
       } finally {
         if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
@@ -611,7 +719,8 @@ describe("magic-keywords (#1418)", () => {
       assert.equal(getLevel(), "low");
 
       // Ending the original turn must not overwrite otherModel's restored preference
-      await fire("turn_end", { outcome: "completed", continue: false }, ctx);
+      await fire("turn_end", makeStopTurnEnd(0), ctx);
+      await fire("agent_end", makeAgentEnd(), ctx);
       assert.equal(getLevel(), "low");
     });
   });
