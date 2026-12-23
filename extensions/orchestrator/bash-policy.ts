@@ -13665,22 +13665,28 @@ async function checkDangerousCommands(
     }
   }
 
-  const relativeRm = statements
+  const relativeRm = dangerousStatements
     .map((stmt) => ({
       stmt,
       target:
         isReadOnlyStatement(stmt) || podmanExemptStatements?.has(stmt)
           ? null
           : relativeRecursiveRmTarget(stmt, rmOpts),
+      topLevel: statements.includes(stmt),
     }))
     .find((r) => r.target !== null);
   if (relativeRm && relativeRm.target !== null) {
     enfLog.warn("recursive_rm_relative_path_blocked", { target: relativeRm.target });
     const nonLiteral = /[$`*?[\]]/.test(relativeRm.target);
-    const rewrite = nonLiteral
-      ? `Rewrite with a LITERAL full path (no variables or globs — an approval must bind to ` +
-        `one concrete folder) and re-run.`
-      : `Rewrite as rm -rf ${resolve(resolveEffectiveCwd(command, cwd), relativeRm.target)} (full path) and re-run. `;
+    // Only a top-level `rm` statement may suggest an `rm -rf <abs>` rewrite.
+    // A nested substitution is an `rm` command too, but rewriting the outer
+    // command into a direct recursive delete would be unsafe guidance.
+    const rewrite = !relativeRm.topLevel
+      ? `Rewrite the nested command with a LITERAL absolute path (no variables or globs) and re-run.`
+      : nonLiteral
+        ? `Rewrite with a LITERAL full path (no variables or globs — an approval must bind to ` +
+          `one concrete folder) and re-run.`
+        : `Rewrite as rm -rf ${resolve(resolveEffectiveCwd(command, cwd), relativeRm.target)} (full path) and re-run. `;
     return {
       block: true,
       reason:

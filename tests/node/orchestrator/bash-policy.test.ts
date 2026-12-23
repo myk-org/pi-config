@@ -263,6 +263,20 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     }
   });
 
+  it("blocks relative recursive rm inside command substitutions without an rm rewrite", async () => {
+    const dir = makeTempDir("pi-bash-policy-subst-rm-");
+    for (const command of [
+      "echo $(true; rm -rf relative)",
+      'echo "$(rm -rf relative)"',
+      "echo `rm -fr relative`",
+    ]) {
+      const res = await evaluateBashPolicy({ command, cwd: dir, ui: null });
+      assert.equal(res.action, "block", command);
+      assert.match(res.reason, /ABSOLUTE paths/, command);
+      assert.doesNotMatch(res.reason, /Rewrite as rm -rf/, command);
+    }
+  });
+
   it("never suggests an rm -rf rewrite for non-rm commands", async () => {
     const dir = makeTempDir("pi-bash-policy-rm-nonrm-");
     for (const command of [
