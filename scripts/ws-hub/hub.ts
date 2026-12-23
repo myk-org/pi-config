@@ -917,6 +917,14 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
             try { existing.ws.close(1000, "Replaced by newer connection"); } catch {}
           }
 
+          if (conn.sessionId && conn.sessionId !== msg.sessionId) {
+            const oldId = conn.sessionId;
+            const oldSecret = peerSessionSecrets.get(oldId);
+            if (oldSecret?.connId === conn.connId) {
+              peerSessionSecrets.delete(oldId);
+            }
+          }
+
           if (conn.sessionId && conn.sessionId !== msg.sessionId && peers.get(conn.sessionId) === conn) {
             const oldId = conn.sessionId;
             peers.delete(oldId);
@@ -1182,6 +1190,8 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     verifyPeerSessionSecret(sessionId: string, secret: string): boolean {
       const entry = peerSessionSecrets.get(sessionId);
       if (!entry || typeof secret !== "string" || secret.length === 0) return false; // pragma: allowlist secret
+      const peer = peers.get(sessionId);
+      if (!peer || peer.connId !== entry.connId || peer.sessionId !== sessionId) return false;
       const expected = Buffer.from(entry.secret, "utf8");
       const actual = Buffer.from(secret, "utf8");
       return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);

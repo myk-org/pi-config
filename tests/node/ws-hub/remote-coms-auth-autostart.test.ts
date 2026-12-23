@@ -458,6 +458,92 @@ describe("pi-ws-server remote COMS HTTP route authorization (#2073)", { concurre
     assert.equal(acq.body.acquired, true);
   });
 
+  it("rejects an old session secret after the socket rebinds to a new session id", async () => {
+    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const server = await startRemoteAuthServer({ machines: [rec.machine] });
+
+    const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/peer`, {
+      headers: { Authorization: `Bearer ${rec.plaintextToken}` },
+    });
+    cleanupFns.push(() => ws.close());
+    const messages: any[] = [];
+    const wakeups: Array<() => void> = [];
+    ws.on("message", (raw) => {
+      try {
+        messages.push(JSON.parse(String(raw)));
+      } catch {
+        /* ignore */
+      }
+      for (const wake of wakeups.splice(0)) wake();
+    });
+    const nextWelcome = (): Promise<any> =>
+      new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("welcome timeout")), 3_000);
+        const check = () => {
+          const idx = messages.findIndex((m) => m?.type === "welcome");
+          if (idx < 0) {
+            wakeups.push(check);
+            return;
+          }
+          const [welcome] = messages.splice(idx, 1);
+          clearTimeout(timer);
+          resolve(welcome);
+        };
+        check();
+      });
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+    const sendHello = (sessionId: string) => {
+      ws.send(
+        JSON.stringify({
+          type: "hello",
+          protocolVersion: 1,
+          sessionId,
+          project: "rebind-proj",
+          cwd: "/remote/rebind",
+          supervised: false,
+          pid: process.pid,
+          capabilities: ["session", "coms"],
+        }),
+      );
+    };
+
+    sendHello("old-session-2073");
+    const oldWelcome = await nextWelcome();
+    assert.equal(typeof oldWelcome.sessionSecret, "string");
+
+    sendHello("new-session-2073");
+    const newWelcome = await nextWelcome();
+    assert.equal(typeof newWelcome.sessionSecret, "string");
+    assert.notEqual(newWelcome.sessionSecret, oldWelcome.sessionSecret);
+
+    const rejected = await httpRequest(server.port, "POST", "/api/coms/autostart/acquire", {
+      headers: { Authorization: `Bearer ${rec.plaintextToken}` },
+      body: {
+        project: "rebind-proj",
+        ownerPid: process.pid,
+        ttlMs: 10_000,
+        sessionId: "old-session-2073",
+        sessionSecret: oldWelcome.sessionSecret,
+      },
+    });
+    assert.equal(rejected.status, 403);
+
+    const accepted = await httpRequest(server.port, "POST", "/api/coms/autostart/acquire", {
+      headers: { Authorization: `Bearer ${rec.plaintextToken}` },
+      body: {
+        project: "rebind-proj",
+        ownerPid: process.pid,
+        ttlMs: 10_000,
+        sessionId: "new-session-2073",
+        sessionSecret: newWelcome.sessionSecret,
+      },
+    });
+    assert.equal(accepted.status, 200);
+  });
+
   it("authorizes direct non-supervised remote /ws/peer session for coms.autostart.acquire RPC", async () => {
     const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine] });
