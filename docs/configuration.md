@@ -346,7 +346,7 @@ export PI_DECISION_MODEL_PROVIDER="google"
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `decision_model_id` | string | `""` | `PI_DECISION_MODEL_ID` | Classifier model identifier (for example `gemini-decision-2`, `google/gemini-decision-2`, `gpt-6-luna`, `jev-latest`). | Leading/trailing whitespace is trimmed. Selectable from the provider-filtered model picker in `/pi-config-settings` and PiDash `SettingsPanel` (falling back to all models when `decision_model_provider` is unset or has no matches). With `provider === "google"`, an optional leading `google/` prefix is stripped before calling the Decisions REST API. Empty string causes a clean `unconfigured` fallback. |
+| `decision_model_id` | string | `""` | `PI_DECISION_MODEL_ID` | Classifier model identifier (for example `gemini-decision-2`, `google/gemini-decision-2`, `gpt-6-luna`, `jev-latest`). | Leading/trailing whitespace is trimmed. Selectable from the provider-filtered model picker in `/pi-config-settings` and PiDash `SettingsPanel` (populated from classifier models plus Google's `gemini-decision-2` with custom model ID entry, falling back to text input when a non-Google provider has no matching classifier models). With `provider === "google"`, an optional leading `google/` prefix is stripped before calling the Decisions REST API. Empty string causes a clean `unconfigured` fallback. |
 
 ```json
 {

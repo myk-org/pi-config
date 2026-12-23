@@ -4,6 +4,9 @@ import type { SettingsKey, SettingsModelOption } from "@/types";
 
 const log = createLogger("settings-edit");
 
+export const CUSTOM_PICKER_OPTION_VALUE = "__pi_custom__";
+export const DEFAULT_GOOGLE_DECISION_MODEL_ID = "gemini-decision-2";
+
 export const PAIRED_MODEL_KEYS: Readonly<Record<string, string>> = {
   agent_provider: "agent_model",
   internal_operations_provider: "internal_operations_model",
@@ -17,13 +20,78 @@ export const MODEL_PICKER_KEYS: ReadonlySet<string> = new Set([
   "advisor_model",
 ]);
 
-const PAIRED_PROVIDER_KEYS: Readonly<Record<string, string>> = Object.fromEntries(
+export const PAIRED_PROVIDER_KEYS: Readonly<Record<string, string>> = Object.fromEntries(
   Object.entries(PAIRED_MODEL_KEYS).map(([providerKey, modelKey]) => [modelKey, providerKey]),
 );
 
 export interface SettingsPickerOption {
   value: string;
   label: string;
+  /** Underlying bare model ID when `value` encodes an unfiltered `(provider, id)` pair. */
+  modelValue?: string;
+  /** Provider implied by selecting an unfiltered `(provider, id)` fallback model option. */
+  impliedProvider?: string;
+  /** True for the custom-entry sentinel option that switches the field to text input. */
+  isCustom?: boolean;
+}
+
+function normalizeModelOptions(raw: readonly SettingsModelOption[] | undefined): Array<{ id: string; provider: string }> {
+  if (!raw) return [];
+  return raw
+    .map((m) => ({
+      id: typeof m?.id === "string" ? m.id.trim() : "",
+      provider: typeof m?.provider === "string" ? m.provider.trim() : "",
+    }))
+    .filter((m) => m.id && m.provider);
+}
+
+function resolveActiveProvider(
+  pairedProviderKey: string | undefined,
+  ctx: {
+    scope: "project" | "global";
+    keys: readonly SettingsKey[];
+    draft: Record<string, unknown>;
+  },
+): string {
+  if (!pairedProviderKey) return "";
+  if (pairedProviderKey in ctx.draft) {
+    return displaySettingValue(ctx.draft[pairedProviderKey]).trim();
+  }
+  const providerDef = ctx.keys.find((k) => k.key === pairedProviderKey);
+  if (!providerDef) return "";
+  const raw =
+    providerDef.stored !== undefined
+      ? displaySettingValue(providerDef.stored)
+      : ctx.scope === "project" && providerDef.effective !== undefined
+        ? displaySettingValue(providerDef.effective)
+        : displaySettingValue(providerDef.default);
+  return raw.trim();
+}
+
+function buildUnfilteredModelOptions(
+  models: readonly { id: string; provider: string }[],
+  trimmedCurrent: string,
+): SettingsPickerOption[] {
+  const byPair = new Map<string, SettingsPickerOption>();
+  for (const m of models) {
+    const pairKey = `${m.provider}\u0000${m.id}`;
+    if (byPair.has(pairKey)) continue;
+    byPair.set(pairKey, {
+      value: pairKey,
+      label: `${m.id} (${m.provider})`,
+      modelValue: m.id,
+      impliedProvider: m.provider,
+    });
+  }
+  const entries = [...byPair.values()].sort(
+    (a, b) =>
+      (a.modelValue ?? a.value).localeCompare(b.modelValue ?? b.value) ||
+      (a.impliedProvider ?? "").localeCompare(b.impliedProvider ?? ""),
+  );
+  if (trimmedCurrent && !byPair.has(trimmedCurrent)) {
+    entries.push({ value: trimmedCurrent, label: `${trimmedCurrent} (configured)` });
+  }
+  return entries;
 }
 
 /** Resolve picker options for provider/model settings keys; returns null to fall back to text input. */
@@ -36,9 +104,37 @@ export function resolveSettingsPickerOptions(
     draft: Record<string, unknown>;
     availableProviders?: readonly string[];
     availableModels?: readonly SettingsModelOption[];
+    availableDecisionProviders?: readonly string[];
+    availableDecisionModels?: readonly SettingsModelOption[];
   },
 ): SettingsPickerOption[] | null {
   const trimmedCurrent = currentValue.trim();
+
+  if (key === "decision_model_provider") {
+    if (ctx.availableDecisionProviders === undefined && ctx.availableDecisionModels === undefined) {
+      return null;
+    }
+    // Google Decisions REST works independently of the model registry.
+    const providerSet = new Set<string>(["google"]);
+    for (const p of ctx.availableDecisionProviders ?? []) {
+      const trimmed = typeof p === "string" ? p.trim() : "";
+      if (trimmed) providerSet.add(trimmed);
+    }
+    for (const m of ctx.availableDecisionModels ?? []) {
+      const trimmed = typeof m?.provider === "string" ? m.provider.trim() : "";
+      if (trimmed) providerSet.add(trimmed);
+    }
+    const providers = [...providerSet].sort((a, b) => a.localeCompare(b));
+    const options: SettingsPickerOption[] = [
+      { value: "", label: "(default)" },
+      ...providers.map((p) => ({ value: p, label: p })),
+    ];
+    if (trimmedCurrent && !providerSet.has(trimmedCurrent)) {
+      options.push({ value: trimmedCurrent, label: `${trimmedCurrent} (configured)` });
+    }
+    options.push({ value: CUSTOM_PICKER_OPTION_VALUE, label: "Custom provider…", isCustom: true });
+    return options;
+  }
 
   if (PROVIDER_PICKER_KEYS.has(key)) {
     const rawProviders =
@@ -62,14 +158,54 @@ export function resolveSettingsPickerOptions(
     return options;
   }
 
+  if (key === "decision_model_id") {
+    if (ctx.availableDecisionModels === undefined) return null;
+    const models = normalizeModelOptions(ctx.availableDecisionModels);
+    const activeProvider = resolveActiveProvider(PAIRED_PROVIDER_KEYS[key], ctx);
+
+    if (activeProvider) {
+      const filtered = models.filter((m) => m.provider === activeProvider);
+      if (activeProvider.toLowerCase() === "google") {
+        const ids = new Set<string>([DEFAULT_GOOGLE_DECISION_MODEL_ID]);
+        for (const m of filtered) ids.add(m.id);
+        const entries: SettingsPickerOption[] = [...ids]
+          .sort((a, b) => a.localeCompare(b))
+          .map((id) => ({ value: id, label: id }));
+        if (trimmedCurrent && !ids.has(trimmedCurrent)) {
+          entries.push({ value: trimmedCurrent, label: `${trimmedCurrent} (configured)` });
+        }
+        return [
+          { value: "", label: "(default)" },
+          ...entries,
+          { value: CUSTOM_PICKER_OPTION_VALUE, label: "Custom model ID…", isCustom: true },
+        ];
+      }
+      if (filtered.length === 0) return null;
+      const ids = new Set<string>();
+      for (const m of filtered) ids.add(m.id);
+      const entries: SettingsPickerOption[] = [...ids]
+        .sort((a, b) => a.localeCompare(b))
+        .map((id) => ({ value: id, label: id }));
+      if (trimmedCurrent && !ids.has(trimmedCurrent)) {
+        entries.push({ value: trimmedCurrent, label: `${trimmedCurrent} (configured)` });
+      }
+      return [{ value: "", label: "(default)" }, ...entries];
+    }
+
+    const withBuiltin = [...models];
+    if (!withBuiltin.some((m) => m.provider === "google" && m.id === DEFAULT_GOOGLE_DECISION_MODEL_ID)) {
+      withBuiltin.push({ id: DEFAULT_GOOGLE_DECISION_MODEL_ID, provider: "google" });
+    }
+    const entries = buildUnfilteredModelOptions(withBuiltin, trimmedCurrent);
+    return [
+      { value: "", label: "(default)" },
+      ...entries,
+      { value: CUSTOM_PICKER_OPTION_VALUE, label: "Custom model ID…", isCustom: true },
+    ];
+  }
+
   if (MODEL_PICKER_KEYS.has(key)) {
-    if (!ctx.availableModels || ctx.availableModels.length === 0) return null;
-    const models = ctx.availableModels
-      .map((m) => ({
-        id: typeof m?.id === "string" ? m.id.trim() : "",
-        provider: typeof m?.provider === "string" ? m.provider.trim() : "",
-      }))
-      .filter((m) => m.id && m.provider);
+    const models = normalizeModelOptions(ctx.availableModels);
     if (models.length === 0) return null;
 
     if (key === "advisor_model") {
@@ -83,41 +219,23 @@ export function resolveSettingsPickerOptions(
       return [{ value: "", label: "(inherit session model)" }, ...entries];
     }
 
-    const pairedProviderKey = PAIRED_PROVIDER_KEYS[key];
-    let activeProvider = "";
-    if (pairedProviderKey) {
-      if (pairedProviderKey in ctx.draft) {
-        activeProvider = displaySettingValue(ctx.draft[pairedProviderKey]).trim();
-      } else {
-        const providerDef = ctx.keys.find((k) => k.key === pairedProviderKey);
-        if (providerDef) {
-          const raw =
-            providerDef.stored !== undefined
-              ? displaySettingValue(providerDef.stored)
-              : ctx.scope === "project" && providerDef.effective !== undefined
-                ? displaySettingValue(providerDef.effective)
-                : displaySettingValue(providerDef.default);
-          activeProvider = raw.trim();
-        }
-      }
-    }
-
+    const activeProvider = resolveActiveProvider(PAIRED_PROVIDER_KEYS[key], ctx);
     const filtered = activeProvider ? models.filter((m) => m.provider === activeProvider) : [];
     const usedProviderFilter = Boolean(activeProvider && filtered.length > 0);
-    const sourceModels = usedProviderFilter ? filtered : models;
 
-    const byId = new Map<string, SettingsPickerOption>();
-    for (const m of sourceModels) {
-      if (byId.has(m.id)) continue;
-      byId.set(m.id, {
-        value: m.id,
-        label: usedProviderFilter ? m.id : `${m.id} (${m.provider})`,
-      });
+    if (usedProviderFilter) {
+      const ids = new Set<string>();
+      for (const m of filtered) ids.add(m.id);
+      const entries: SettingsPickerOption[] = [...ids]
+        .sort((a, b) => a.localeCompare(b))
+        .map((id) => ({ value: id, label: id }));
+      if (trimmedCurrent && !ids.has(trimmedCurrent)) {
+        entries.push({ value: trimmedCurrent, label: `${trimmedCurrent} (configured)` });
+      }
+      return [{ value: "", label: "(default)" }, ...entries];
     }
-    const entries = [...byId.values()].sort((a, b) => a.value.localeCompare(b.value));
-    if (trimmedCurrent && !byId.has(trimmedCurrent)) {
-      entries.push({ value: trimmedCurrent, label: `${trimmedCurrent} (configured)` });
-    }
+
+    const entries = buildUnfilteredModelOptions(models, trimmedCurrent);
     return [{ value: "", label: "(default)" }, ...entries];
   }
 

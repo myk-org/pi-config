@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import * as http from "node:http";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -791,6 +791,30 @@ describe("unified settings mutation authority (#1941)", () => {
     assert.equal(res.ok, true);
     clearSettingsCache();
     assert.equal(getSetting(projectDir, "dco"), true);
+  });
+
+  it("rejects mutateSettingsTransaction when pairedModelKey is outside proof allowedKeys", () => {
+    const auth = authorizeInteractiveConfirmAllowlistMutation("allowlist-test", {
+      allowedKey: "dangerous_command_allowlist",
+      confirmed: true,
+      ctx: { hasUI: true, mode: "tui" },
+    });
+    assert.equal(auth.ok, true);
+    if (!auth.ok) return;
+
+    const res = mutateSettingsTransaction(auth.proof, projectDir, "project", [
+      {
+        key: "dangerous_command_allowlist",
+        value: ["echo ok"],
+        pairedModelKey: "decision_model_id",
+      },
+    ]);
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.equal(res.reason, "forbidden");
+      assert.match(res.error ?? "", /decision_model_id/);
+    }
+    assert.equal(existsSync(join(projectDir, ".pi", "pi-config-settings.json")), false);
   });
 
   it("persists setting through applySetting with authorized PiDash browser proof", () => {

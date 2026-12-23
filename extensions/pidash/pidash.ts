@@ -94,6 +94,8 @@ import {
   WORKTREE_DIRTY_POLL_INTERVAL_MS,
   applySetting,
   buildSettingsPayload,
+  extractAvailableDecisionModelsForSettings,
+  extractAvailableModelsForSettings,
   getWorktreeSummary,
   loadWorktreeDetailPayload,
   loadWorktreesPayload,
@@ -102,7 +104,6 @@ import {
   removeWorktreesOp,
   runMcp,
   worktreeSummaryEqual,
-  type SettingsModelOption,
   type WorktreeSummary,
 } from "./browser-ops.js";
 import {
@@ -122,27 +123,6 @@ import {
 
 const log = createLogger("pidash");
 const debugLog = (msg: string) => log.debug(msg);
-
-function extractAvailableModelsForSettings(modelRegistry: any): SettingsModelOption[] | undefined {
-  if (!modelRegistry) return undefined;
-  try {
-    const raw = modelRegistry?.getAvailable?.() || modelRegistry?.getAll?.() || [];
-    if (!Array.isArray(raw)) return undefined;
-    const models: SettingsModelOption[] = [];
-    for (const m of raw) {
-      const id = typeof m?.id === "string" ? m.id.trim() : "";
-      const providerRaw = typeof m?.provider === "string" ? m.provider : m?.provider?.name;
-      const provider = typeof providerRaw === "string" ? providerRaw.trim() : "";
-      if (!id || !provider) continue;
-      const name = typeof m?.name === "string" ? m.name.trim() : "";
-      models.push({ id, provider, ...(name ? { name } : {}) });
-    }
-    return models;
-  } catch (e: any) {
-    log.debug("extractAvailableModelsForSettings failed", { error: e?.message });
-    return undefined;
-  }
-}
 
 /**
  * Last pushed async/cron snapshots.
@@ -2514,6 +2494,7 @@ export function registerPidash(
             cwd,
             parsed.scope,
             extractAvailableModelsForSettings(client.lastCtx?.modelRegistry),
+            extractAvailableDecisionModelsForSettings(client.lastCtx?.modelRegistry),
           );
           client.send({
             type: "settings-data",
@@ -2557,6 +2538,7 @@ export function registerPidash(
                 cwd,
                 parsed.scope,
                 extractAvailableModelsForSettings(client.lastCtx?.modelRegistry),
+                extractAvailableDecisionModelsForSettings(client.lastCtx?.modelRegistry),
               );
               // sourceCwd lets browsers watching OTHER projects ignore a
               // project-scoped broadcast that isn't theirs (Qodo R4)

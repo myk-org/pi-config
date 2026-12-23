@@ -66,6 +66,8 @@ import { discoverAgents } from "./agents.js";
 import {
   CATEGORIES,
   type CategoryDef,
+  DEFAULT_GOOGLE_DECISION_MODEL_ID,
+  GOOGLE_DECISION_PROVIDER,
   computeSidebarWindow,
   filterSettingsAcrossCategories,
   formatHostResourcesHint,
@@ -144,6 +146,8 @@ export interface SettingsOverlayResumeState {
 export {
   CATEGORIES,
   type CategoryDef,
+  DEFAULT_GOOGLE_DECISION_MODEL_ID,
+  GOOGLE_DECISION_PROVIDER,
   computeSidebarWindow,
   filterSettingsAcrossCategories,
   formatValue,
@@ -168,10 +172,14 @@ export type { SettingSource };
 interface ProviderModelInfo {
   providers: SelectItem[];
   models: ModelSelectItem[];
+  decisionProviders: SelectItem[];
+  decisionModels: ModelSelectItem[];
 }
 
 function getProviderModelInfo(modelRegistry: ModelRegistry | undefined): ProviderModelInfo {
-  if (!modelRegistry) return { providers: [], models: [] };
+  if (!modelRegistry) {
+    return { providers: [], models: [], decisionProviders: [], decisionModels: [] };
+  }
 
   const models = modelRegistry.getAvailable?.() || modelRegistry.getAll?.() || [];
   log.debug("getProviderModelInfo", { modelCount: models.length });
@@ -194,7 +202,48 @@ function getProviderModelInfo(modelRegistry: ModelRegistry | undefined): Provide
     description: m.provider,
   }));
 
-  return { providers, models: modelItems };
+  // Decision classifier models are strictly separated from chat models.
+  const decisionModels: ModelSelectItem[] = [];
+  const seenDecisionModels = new Set<string>();
+  const addDecisionModel = (id: string, provider: string): void => {
+    const trimmedId = id.trim();
+    const trimmedProvider = provider.trim();
+    if (!trimmedId || !trimmedProvider) return;
+    const ref = `${trimmedProvider}/${trimmedId}`;
+    if (seenDecisionModels.has(ref)) return;
+    seenDecisionModels.add(ref);
+    decisionModels.push({
+      value: trimmedId,
+      label: trimmedId,
+      description: trimmedProvider,
+    });
+  };
+
+  addDecisionModel(DEFAULT_GOOGLE_DECISION_MODEL_ID, GOOGLE_DECISION_PROVIDER);
+
+  try {
+    const classifierModels = (modelRegistry as any).getModelsOfType?.("classifier");
+    if (Array.isArray(classifierModels)) {
+      for (const m of classifierModels) {
+        const id = typeof m?.id === "string" ? m.id : "";
+        const providerRaw = typeof m?.provider === "string" ? m.provider : m?.provider?.name;
+        const provider = typeof providerRaw === "string" ? providerRaw : "";
+        addDecisionModel(id, provider);
+      }
+    }
+  } catch (e: any) {
+    log.debug("getProviderModelInfo classifier lookup failed", { error: e?.message });
+  }
+
+  const decisionProviderSet = new Set<string>();
+  for (const m of decisionModels) {
+    if (m.description) decisionProviderSet.add(m.description);
+  }
+  const decisionProviders: SelectItem[] = [...decisionProviderSet]
+    .sort((a, b) => a.localeCompare(b))
+    .map((p) => ({ value: p, label: p }));
+
+  return { providers, models: modelItems, decisionProviders, decisionModels };
 }
 
 // ── Available agent names (for agent_overrides) ─────────────────────
@@ -362,7 +411,8 @@ export function refreshItem(
 
 export interface BuildCategoryItemsOptions {
   snapshot?: SettingsSourceSnapshot;
-  getProviderModelInfo?: () => ProviderModelInfo;
+  getProviderModelInfo?: () => Pick<ProviderModelInfo, "providers" | "models"> &
+    Partial<Pick<ProviderModelInfo, "decisionProviders" | "decisionModels">>;
   getAvailableAgents?: () => string[];
   showCategoryTag?: boolean;
   categories?: readonly CategoryDef[];
@@ -387,9 +437,15 @@ export function buildCategoryItems(
   let pmInfoCache: ProviderModelInfo | undefined;
   const resolvePmInfo = (): ProviderModelInfo => {
     if (pmInfoCache === undefined) {
-      pmInfoCache = options?.getProviderModelInfo
+      const raw = options?.getProviderModelInfo
         ? options.getProviderModelInfo()
         : getProviderModelInfo(modelRegistry);
+      pmInfoCache = {
+        providers: raw.providers,
+        models: raw.models,
+        decisionProviders: raw.decisionProviders ?? [],
+        decisionModels: raw.decisionModels ?? [],
+      };
     }
     return pmInfoCache;
   };
@@ -427,15 +483,41 @@ export function buildCategoryItems(
     // Configure interaction based on type and key
     const isProviderKey = PROVIDER_PICKER_KEYS.has(key);
     const isModelKey = MODEL_PICKER_KEYS.has(key);
+    const isDecisionProviderKey = key === "decision_model_provider";
+    const isDecisionModelKey = key === "decision_model_id";
 
-    if (isProviderKey && resolvePmInfo().providers.length > 0) {
-      const pmInfo = resolvePmInfo();
+    const providerList = isProviderKey
+      ? isDecisionProviderKey
+        ? resolvePmInfo().decisionProviders
+        : resolvePmInfo().providers
+      : [];
+    const modelList = isModelKey
+      ? isDecisionModelKey
+        ? resolvePmInfo().decisionModels
+        : resolvePmInfo().models
+      : [];
+
+    if (isProviderKey && providerList.length > 0) {
       item.submenu = (current: string, done: (val?: string) => void): Component => {
         const normalizedCurrent = current === EMPTY_VALUE_SENTINEL ? "" : current.trim();
-        return new PickerSubmenu(`Select provider for ${key}`, pmInfo.providers, theme, done, normalizedCurrent);
+        const customInput = isDecisionProviderKey
+          ? {
+              label: "(custom provider…)",
+              description: "Enter a custom provider name",
+              hint: "Enter provider name (e.g. google, openrouter, typesafe; empty to clear)",
+              initialValue: normalizedCurrent,
+            }
+          : undefined;
+        return new PickerSubmenu(
+          `Select provider for ${key}`,
+          providerList,
+          theme,
+          done,
+          normalizedCurrent,
+          customInput,
+        );
       };
-    } else if (isModelKey && resolvePmInfo().models.length > 0) {
-      const pmInfo = resolvePmInfo();
+    } else if (isModelKey && modelList.length > 0) {
       // Resolve provider/models inside the callback strictly for editScope so
       // Global never picks up Project's provider and refreshes stay fresh.
       item.submenu = (current: string, done: (val?: string) => void): Component => {
@@ -445,7 +527,7 @@ export function buildCategoryItems(
         const decisionProviderVal = resolveSettingForScope(cwd, "decision_model_provider", editScope)?.value;
         const submenu = resolveModelKeySubmenu(
           key,
-          pmInfo.models,
+          modelList,
           {
             agent_provider: typeof agentProviderVal === "string" ? agentProviderVal : "",
             internal_operations_provider: typeof internalProviderVal === "string" ? internalProviderVal : "",
@@ -453,12 +535,13 @@ export function buildCategoryItems(
           },
           normalizedCurrent,
         );
-        // advisor_model: if picker list is empty, fall back to free-text input
         if (submenu.mode === "input") {
           log.debug("model picker empty — free-text fallback", { key, provider: submenu.provider });
           const hint = key === "advisor_model"
             ? "Enter provider/model-id (e.g. google/gemini-2.5-flash; empty = session model)"
-            : "Enter new value (empty to clear)";
+            : isDecisionModelKey
+              ? "Enter decision model ID (e.g. gemini-decision-2; empty to clear)"
+              : "Enter new value (empty to clear)";
           return new InputSubmenu(key, current, hint, theme, done);
         }
         if (key === "advisor_model") {
@@ -471,7 +554,16 @@ export function buildCategoryItems(
         const title = key === "advisor_model"
           ? "Select advisor model (provider/model-id)"
           : `Select model for ${key}`;
-        return new PickerSubmenu(title, submenu.models, theme, done, normalizedCurrent);
+        const customInput =
+          isDecisionModelKey && (!submenu.provider || submenu.provider.toLowerCase() === GOOGLE_DECISION_PROVIDER)
+            ? {
+                label: "(custom model ID…)",
+                description: "Enter a custom Google Decisions REST model ID",
+                hint: "Enter decision model ID (e.g. gemini-decision-2; empty to clear)",
+                initialValue: normalizedCurrent,
+              }
+            : undefined;
+        return new PickerSubmenu(title, submenu.models, theme, done, normalizedCurrent, customInput);
       };
     } else {
       switch (def.type) {
@@ -988,6 +1080,15 @@ export class SettingsOverlay implements Component {
           return;
         }
         const parsed = parsedResult.value;
+        const pairedModelKey = PAIRED_MODEL_KEYS[id];
+        const prevProviderVal = pairedModelKey
+          ? resolveSettingForScope(this.cwd, id, this.editScope)?.value
+          : undefined;
+        const isSameProvider =
+          pairedModelKey !== undefined &&
+          typeof prevProviderVal === "string" &&
+          typeof parsed === "string" &&
+          prevProviderVal.trim() === parsed.trim();
 
         const result = saveChange(this.authProof, id, parsed, this.editScope, this.cwd);
         if (!result.ok) {
@@ -1013,8 +1114,7 @@ export class SettingsOverlay implements Component {
         log.info("settings_changed", id, this.editScope, logValue);
 
         // When provider changes, auto-clear the paired model in the same scope
-        const pairedModelKey = PAIRED_MODEL_KEYS[id];
-        if (pairedModelKey) {
+        if (pairedModelKey && !isSameProvider) {
           saveChange(this.authProof, pairedModelKey, "", this.editScope, this.cwd);
           const modelItem = this.currentItems.find((i) => i.id === pairedModelKey);
           if (modelItem) {

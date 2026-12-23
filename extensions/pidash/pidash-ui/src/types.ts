@@ -407,5 +407,7 @@ export interface SettingsData {
   hostResources?: HostResources;
   availableProviders?: string[];
   availableModels?: SettingsModelOption[];
+  availableDecisionProviders?: string[];
+  availableDecisionModels?: SettingsModelOption[];
   error?: string;
 }

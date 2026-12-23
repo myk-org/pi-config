@@ -7,17 +7,23 @@
 
 import { after, afterEach, before, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path, { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import * as rootReact from "react";
 import { createServer, type ViteDevServer } from "vite";
 import * as pidashReact from "../../../extensions/pidash/pidash-ui/node_modules/react/index.js";
 import { act, createElement } from "../../../extensions/pidash/pidash-ui/node_modules/react/index.js";
-import { createRoot, type Root } from "../../../extensions/pidash/pidash-ui/node_modules/react-dom/client.js";
-import { buildSettingsPayload } from "../../../extensions/pidash/browser-ops.ts";
+import type { Root } from "../../../extensions/pidash/pidash-ui/node_modules/react-dom/client.js";
+import {
+  applySetting as rawApplySetting,
+  buildSettingsPayload,
+  extractAvailableDecisionModelsForSettings,
+  extractAvailableModelsForSettings,
+} from "../../../extensions/pidash/browser-ops.ts";
 import { testApplySetting as applySetting } from "../helpers/settings-auth.js";
 import {
+  CUSTOM_PICKER_OPTION_VALUE,
   buildSettingsCategories,
   filterSettingsKeys,
   getCopyableSettingValue,
@@ -279,13 +285,141 @@ describe("PiDash settings payload scope isolation (#1473)", () => {
     assert.equal(projPayload.keys.find((k) => k.key === "decision_model_provider")?.stored, undefined);
     assert.equal(projPayload.keys.find((k) => k.key === "decision_model_id")?.stored, undefined);
   });
+
+  it("extractAvailableModelsForSettings reads getAvailable models with string or object providers", () => {
+    const models = extractAvailableModelsForSettings({
+      getAvailable: () => [
+        { id: " gpt-4o-mini ", provider: " openai ", name: " GPT-4o Mini " },
+        { id: "claude-haiku-4-5", provider: { name: "anthropic" } },
+        { id: "", provider: "openai" },
+      ],
+    });
+    assert.deepEqual(models, [
+      { id: "gpt-4o-mini", provider: "openai", name: "GPT-4o Mini" },
+      { id: "claude-haiku-4-5", provider: "anthropic" },
+    ]);
+  });
+
+  it("extractAvailableModelsForSettings falls back to getAll when getAvailable is empty or absent", () => {
+    const cases = [
+      {
+        getAvailable: () => [],
+        getAll: () => [{ id: "gpt-4o-mini", provider: "openai" }],
+      },
+      {
+        getAll: () => [{ id: "gpt-4o-mini", provider: { name: "openai" } }],
+      },
+    ];
+    for (const reg of cases) {
+      assert.deepEqual(extractAvailableModelsForSettings(reg), [
+        { id: "gpt-4o-mini", provider: "openai" },
+      ]);
+    }
+  });
+
+  it("extractAvailableModelsForSettings returns undefined on non-array registry return", () => {
+    for (const reg of [undefined, { getAvailable: () => "not-an-array" }, { getAvailable: () => null, getAll: () => ({}) }]) {
+      assert.equal(extractAvailableModelsForSettings(reg), undefined);
+    }
+  });
+
+  it("extractAvailableModelsForSettings returns undefined when the registry throws", () => {
+    assert.equal(
+      extractAvailableModelsForSettings({
+        getAvailable: () => {
+          throw new Error("registry failure");
+        },
+      }),
+      undefined,
+    );
+  });
+
+  it("extractAvailableDecisionModelsForSettings returns classifier models plus built-in google/gemini-decision-2", () => {
+    const models = extractAvailableDecisionModelsForSettings({
+      getAvailable: () => [{ id: "gpt-4o-mini", provider: "openai" }],
+      getModelsOfType: (type: string) =>
+        type === "classifier"
+          ? [
+              { id: "clf-openrouter", provider: { name: "openrouter" } },
+              { id: "clf-typesafe", provider: "typesafe" },
+            ]
+          : [],
+    });
+    assert.deepEqual(models, [
+      { id: "gemini-decision-2", provider: "google" },
+      { id: "clf-openrouter", provider: "openrouter" },
+      { id: "clf-typesafe", provider: "typesafe" },
+    ]);
+  });
+
+  it("extractAvailableDecisionModelsForSettings excludes ordinary chat models from getAvailable", () => {
+    const models = extractAvailableDecisionModelsForSettings({
+      getAvailable: () => [
+        { id: "gpt-4o-mini", provider: "openai" },
+        { id: "gemini-2.5-pro", provider: "google" },
+      ],
+    });
+    assert.deepEqual(models, [{ id: "gemini-decision-2", provider: "google" }]);
+  });
+
+  it("extractAvailableDecisionModelsForSettings keeps google/gemini-decision-2 when getModelsOfType throws", () => {
+    const models = extractAvailableDecisionModelsForSettings({
+      getModelsOfType: () => {
+        throw new Error("classifier lookup failed");
+      },
+    });
+    assert.deepEqual(models, [{ id: "gemini-decision-2", provider: "google" }]);
+  });
+
+  it("evaluates paired-model clearing against current disk state inside applySetting lock", () => {
+    const settingsFile = join(projectDir, ".pi", "pi-config-settings.json");
+    writeFileSync(
+      settingsFile,
+      JSON.stringify({ decision_model_provider: "openai", decision_model_id: "clf-openai" }),
+      "utf8",
+    );
+    // Prime the settings cache with provider="openai"
+    buildSettingsPayload(projectDir, "project");
+
+    // Simulate concurrent on-disk update by another writer without clearing cache
+    writeFileSync(
+      settingsFile,
+      JSON.stringify({ decision_model_provider: "google", decision_model_id: "gemini-decision-2" }),
+      "utf8",
+    );
+
+    const res = applySetting(projectDir, "project", "decision_model_provider", "openai");
+    assert.equal(res.ok, true);
+    assert.equal(res.clearedPairedKey, "decision_model_id");
+    const saved = JSON.parse(readFileSync(settingsFile, "utf8"));
+    assert.equal(saved.decision_model_provider, "openai");
+    assert.equal(saved.decision_model_id, "");
+  });
+
+  it("does not migrate legacy pi-config-settings.jsonc when applySetting rejects missing proof", () => {
+    const legacyFile = join(projectDir, ".pi", "pi-config-settings.jsonc");
+    const migratedFile = join(projectDir, ".pi", "pi-config-settings.json");
+    writeFileSync(legacyFile, '{\n  // legacy comment\n  "dco": true\n}\n', "utf8");
+    clearSettingsCache();
+
+    const res = rawApplySetting(projectDir, "project", "decision_model_provider", "openai");
+    assert.equal(res.ok, false);
+    assert.match(res.error ?? "", /forbidden|proof/i);
+    assert.equal(existsSync(legacyFile), true);
+    assert.equal(existsSync(migratedFile), false);
+  });
 });
 
 describe("resolveSettingsPickerOptions (#2060)", () => {
-  const sampleModels = [
+  const sampleChatModels = [
     { provider: "openai", id: "gpt-4o-mini" },
     { provider: "anthropic", id: "claude-sonnet-4-5" },
     { provider: "anthropic", id: "claude-haiku-4-5" },
+  ];
+  const sampleDecisionModels = [
+    { provider: "google", id: "gemini-decision-2" },
+    { provider: "openrouter", id: "clf-openrouter-a" },
+    { provider: "openrouter", id: "clf-openrouter-b" },
   ];
 
   function makeDecisionKeys(providerStored?: unknown) {
@@ -316,13 +450,31 @@ describe("resolveSettingsPickerOptions (#2060)", () => {
       scope: "project",
       keys: makeDecisionKeys(),
       draft: {},
-      availableProviders: ["openai", "anthropic", "openai"],
-      availableModels: sampleModels,
+      availableDecisionProviders: ["openrouter", "google", "openrouter"],
+      availableDecisionModels: sampleDecisionModels,
     });
     assert.deepEqual(options, [
       { value: "", label: "(default)" },
-      { value: "anthropic", label: "anthropic" },
-      { value: "openai", label: "openai" },
+      { value: "google", label: "google" },
+      { value: "openrouter", label: "openrouter" },
+      { value: CUSTOM_PICKER_OPTION_VALUE, label: "Custom provider…", isCustom: true },
+    ]);
+  });
+
+  it("offers google with custom provider option for decision_model_provider when chat models omit google", () => {
+    const options = resolveSettingsPickerOptions("decision_model_provider", "", {
+      scope: "project",
+      keys: makeDecisionKeys(),
+      draft: {},
+      availableProviders: ["openai", "anthropic"],
+      availableModels: sampleChatModels,
+      availableDecisionProviders: [],
+      availableDecisionModels: [],
+    });
+    assert.deepEqual(options, [
+      { value: "", label: "(default)" },
+      { value: "google", label: "google" },
+      { value: CUSTOM_PICKER_OPTION_VALUE, label: "Custom provider…", isCustom: true },
     ]);
   });
 
@@ -331,52 +483,114 @@ describe("resolveSettingsPickerOptions (#2060)", () => {
       scope: "project",
       keys: makeDecisionKeys("custom-corp"),
       draft: {},
-      availableProviders: ["anthropic", "openai"],
-      availableModels: sampleModels,
+      availableDecisionProviders: ["google", "openrouter"],
+      availableDecisionModels: sampleDecisionModels,
     });
     assert.deepEqual(options, [
       { value: "", label: "(default)" },
-      { value: "anthropic", label: "anthropic" },
-      { value: "openai", label: "openai" },
+      { value: "google", label: "google" },
+      { value: "openrouter", label: "openrouter" },
       { value: "custom-corp", label: "custom-corp (configured)" },
+      { value: CUSTOM_PICKER_OPTION_VALUE, label: "Custom provider…", isCustom: true },
     ]);
   });
 
   it("filters decision_model_id options by active decision_model_provider", () => {
-    const options = resolveSettingsPickerOptions("decision_model_id", "claude-haiku-4-5", {
+    const options = resolveSettingsPickerOptions("decision_model_id", "clf-openrouter-a", {
       scope: "project",
-      keys: makeDecisionKeys("anthropic"),
+      keys: makeDecisionKeys("openrouter"),
       draft: {},
-      availableProviders: ["anthropic", "openai"],
-      availableModels: sampleModels,
+      availableDecisionProviders: ["google", "openrouter"],
+      availableDecisionModels: sampleDecisionModels,
     });
     assert.deepEqual(options, [
       { value: "", label: "(default)" },
-      { value: "claude-haiku-4-5", label: "claude-haiku-4-5" },
-      { value: "claude-sonnet-4-5", label: "claude-sonnet-4-5" },
+      { value: "clf-openrouter-a", label: "clf-openrouter-a" },
+      { value: "clf-openrouter-b", label: "clf-openrouter-b" },
     ]);
   });
 
-  it("falls back to provider-suffixed decision_model_id options when provider is unset or unmatched", () => {
-    for (const activeProvider of ["", "unmatched-provider"]) {
-      const options = resolveSettingsPickerOptions("decision_model_id", "", {
-        scope: "project",
-        keys: makeDecisionKeys(activeProvider || undefined),
-        draft: {},
-        availableProviders: ["anthropic", "openai"],
-        availableModels: sampleModels,
-      });
-      assert.deepEqual(
-        options,
-        [
-          { value: "", label: "(default)" },
-          { value: "claude-haiku-4-5", label: "claude-haiku-4-5 (anthropic)" },
-          { value: "claude-sonnet-4-5", label: "claude-sonnet-4-5 (anthropic)" },
-          { value: "gpt-4o-mini", label: "gpt-4o-mini (openai)" },
-        ],
-        `unexpected fallback options for provider=${JSON.stringify(activeProvider)}`,
-      );
-    }
+  it("returns null for non-Google decision_model_id with no matching classifier models", () => {
+    const options = resolveSettingsPickerOptions("decision_model_id", "", {
+      scope: "project",
+      keys: makeDecisionKeys("unmatched-provider"),
+      draft: {},
+      availableDecisionProviders: ["google", "openrouter"],
+      availableDecisionModels: sampleDecisionModels,
+    });
+    assert.equal(options, null);
+  });
+
+  it("ignores chat availableModels for decision_model_id", () => {
+    const options = resolveSettingsPickerOptions("decision_model_id", "", {
+      scope: "project",
+      keys: makeDecisionKeys("openai"),
+      draft: {},
+      availableProviders: ["openai"],
+      availableModels: sampleChatModels,
+      availableDecisionProviders: ["google"],
+      availableDecisionModels: [{ provider: "google", id: "gemini-decision-2" }],
+    });
+    assert.equal(options, null);
+  });
+
+  it("falls back to unfiltered provider-pair decision_model_id options when provider is unset", () => {
+    const options = resolveSettingsPickerOptions("decision_model_id", "", {
+      scope: "project",
+      keys: makeDecisionKeys(),
+      draft: {},
+      availableDecisionProviders: ["google", "openrouter"],
+      availableDecisionModels: sampleDecisionModels,
+    });
+    assert.deepEqual(options, [
+      { value: "", label: "(default)" },
+      {
+        value: "openrouter\u0000clf-openrouter-a",
+        label: "clf-openrouter-a (openrouter)",
+        modelValue: "clf-openrouter-a",
+        impliedProvider: "openrouter",
+      },
+      {
+        value: "openrouter\u0000clf-openrouter-b",
+        label: "clf-openrouter-b (openrouter)",
+        modelValue: "clf-openrouter-b",
+        impliedProvider: "openrouter",
+      },
+      {
+        value: "google\u0000gemini-decision-2",
+        label: "gemini-decision-2 (google)",
+        modelValue: "gemini-decision-2",
+        impliedProvider: "google",
+      },
+      { value: CUSTOM_PICKER_OPTION_VALUE, label: "Custom model ID…", isCustom: true },
+    ]);
+  });
+
+  it("preserves both providers when two providers expose the same model ID in unfiltered fallback", () => {
+    const options = resolveSettingsPickerOptions("agent_model", "", {
+      scope: "project",
+      keys: [],
+      draft: {},
+      availableModels: [
+        { provider: "openrouter", id: "shared-model" },
+        { provider: "openai", id: "shared-model" },
+      ],
+    });
+    assert.deepEqual(options, [
+      { value: "", label: "(default)" },
+      {
+        value: "openai\u0000shared-model",
+        label: "shared-model (openai)",
+        modelValue: "shared-model",
+        impliedProvider: "openai",
+      },
+      {
+        value: "openrouter\u0000shared-model",
+        label: "shared-model (openrouter)",
+        modelValue: "shared-model",
+        impliedProvider: "openrouter",
+      },
+    ]);
   });
 
   it("formats advisor_model options as provider/model-id with inherit session default", () => {
@@ -384,7 +598,7 @@ describe("resolveSettingsPickerOptions (#2060)", () => {
       scope: "project",
       keys: [],
       draft: {},
-      availableModels: sampleModels,
+      availableModels: sampleChatModels,
     });
     assert.deepEqual(options, [
       { value: "", label: "(inherit session model)" },
@@ -405,16 +619,18 @@ describe("resolveSettingsPickerOptions (#2060)", () => {
         null,
         `expected null for ${key} with undefined metadata`,
       );
+    }
+    for (const key of ["agent_provider", "agent_model", "advisor_model"]) {
       assert.equal(
         resolveSettingsPickerOptions(key, "", {
           scope: "project",
-          keys: makeDecisionKeys(),
+          keys: [],
           draft: {},
           availableProviders: [],
           availableModels: [],
         }),
         null,
-        `expected null for ${key} with empty metadata`,
+        `expected null for ${key} with empty chat metadata`,
       );
     }
   });
@@ -423,9 +639,12 @@ describe("resolveSettingsPickerOptions (#2060)", () => {
 describe("PiDash SettingsPanel global_only parity (#1491)", () => {
   let vite: ViteDevServer;
   let SettingsPanel: any;
+  let createRoot: typeof import("../../../extensions/pidash/pidash-ui/node_modules/react-dom/client.js").createRoot;
   const mounted: Root[] = [];
 
   before(async () => {
+    installReactDomShim();
+    ({ createRoot } = await import("../../../extensions/pidash/pidash-ui/node_modules/react-dom/client.js"));
     const rootInternals = (rootReact as any).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
     const pidashInternals = (pidashReact as any).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
     for (const key of ["H", "A", "T"]) {
@@ -679,12 +898,8 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
 
   function triggerReactChange(el: HTMLElement, val: string) {
     (el as any).value = val;
-    const reactPropsKey = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
-    if (reactPropsKey && typeof (el as any)[reactPropsKey]?.onChange === "function") {
-      (el as any)[reactPropsKey].onChange({ target: el, currentTarget: el });
-    } else {
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-    }
+    const eventType = el.tagName === "SELECT" ? "change" : "input";
+    el.dispatchEvent(new Event(eventType, { bubbles: true }));
   }
 
   it("toggles untrusted_tool_fencing bool in Project scope (#1854)", async () => {
@@ -926,11 +1141,7 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     );
 
     await act(async () => {
-      (select as any).value = "all";
-      const reactPropsKey = Object.keys(select!).find((k) => k.startsWith("__reactProps$"));
-      if (reactPropsKey && typeof (select as any)[reactPropsKey]?.onChange === "function") {
-        (select as any)[reactPropsKey].onChange({ target: select, currentTarget: select });
-      }
+      triggerReactChange(select!, "all");
     });
 
     const saveCmd = view.sent.find((c) => c.command === "settings-set");
@@ -969,9 +1180,7 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     ) as HTMLInputElement | undefined;
     assert.ok(modelInput);
     await act(async () => {
-      (modelInput as any).value = "unsaved-global-draft";
-      const reactPropsKey = Object.keys(modelInput!).find((k) => k.startsWith("__reactProps$"));
-      (modelInput as any)[reactPropsKey!].onChange({ target: modelInput, currentTarget: modelInput });
+      triggerReactChange(modelInput!, "unsaved-global-draft");
     });
     assert.equal(modelInput!.value, "unsaved-global-draft");
 
@@ -1009,9 +1218,7 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     assert.ok(modelInput);
 
     await act(async () => {
-      (modelInput as any).value = "pending-draft-model";
-      const reactPropsKey = Object.keys(modelInput!).find((k) => k.startsWith("__reactProps$"));
-      (modelInput as any)[reactPropsKey!].onChange({ target: modelInput, currentTarget: modelInput });
+      triggerReactChange(modelInput!, "pending-draft-model");
     });
     const saveBtn = elements(view.container, "button").find((b) => b.textContent.trim() === "Save");
     assert.ok(saveBtn);
@@ -1248,12 +1455,14 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     provider?: string;
     modelId?: string;
     includeMetadata?: boolean;
+    availableDecisionProviders?: string[];
+    availableDecisionModels?: Array<{ id: string; provider: string }>;
     availableProviders?: string[];
     availableModels?: Array<{ id: string; provider: string }>;
     extra?: Record<string, unknown>;
   } = {}) {
-    const provider = opts.provider ?? "anthropic";
-    const modelId = opts.modelId ?? "claude-haiku-4-5";
+    const provider = opts.provider ?? "openrouter";
+    const modelId = opts.modelId ?? "clf-openrouter-a";
     const includeMetadata = opts.includeMetadata ?? true;
     return {
       type: "settings-data",
@@ -1261,14 +1470,16 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
       settingsPath: "/repo/.pi/pi-config-settings.json",
       ...(includeMetadata
         ? {
-            availableProviders: opts.availableProviders ?? ["anthropic", "openai"],
-            availableModels: opts.availableModels ?? [
-              { id: "claude-haiku-4-5", provider: "anthropic" },
-              { id: "claude-sonnet-4-5", provider: "anthropic" },
-              { id: "gpt-4o-mini", provider: "openai" },
+            availableDecisionProviders: opts.availableDecisionProviders ?? ["google", "openrouter"],
+            availableDecisionModels: opts.availableDecisionModels ?? [
+              { id: "gemini-decision-2", provider: "google" },
+              { id: "clf-openrouter-a", provider: "openrouter" },
+              { id: "clf-openrouter-b", provider: "openrouter" },
             ],
           }
         : {}),
+      ...(opts.availableProviders !== undefined ? { availableProviders: opts.availableProviders } : {}),
+      ...(opts.availableModels !== undefined ? { availableModels: opts.availableModels } : {}),
       keys: [
         {
           key: "decision_model_provider",
@@ -1295,12 +1506,7 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     };
   }
 
-  function reactSelectValue(select: HTMLSelectElement): string | undefined {
-    const reactPropsKey = Object.keys(select).find((k) => k.startsWith("__reactProps$"));
-    return reactPropsKey ? (select as any)[reactPropsKey]?.value : undefined;
-  }
-
-  it("renders provider-filtered select dropdowns when availableModels are present (#2060)", async () => {
+  it("renders provider-filtered select dropdowns when decision model metadata is present (#2060)", async () => {
     const view = await mountWithPayload(decisionModelSettingsPayload());
 
     const providerSelect = elements(view.container, "select").find(
@@ -1312,46 +1518,44 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
 
     assert.ok(providerSelect, "decision_model_provider should render a <select>");
     assert.ok(modelSelect, "decision_model_id should render a <select>");
+    assert.equal(providerSelect!.value, "openrouter");
+    assert.equal(modelSelect!.value, "clf-openrouter-a");
     assert.deepEqual(
       Array.from(providerSelect!.options).map((o) => o.textContent.trim()),
-      ["(default)", "anthropic", "openai"],
+      ["(default)", "google", "openrouter", "Custom provider…"],
     );
     assert.deepEqual(
       Array.from(modelSelect!.options).map((o) => o.textContent.trim()),
-      ["(default)", "claude-haiku-4-5", "claude-sonnet-4-5"],
+      ["(default)", "clf-openrouter-a", "clf-openrouter-b"],
     );
   });
 
-  it("falls back to text inputs when availableModels are absent or empty (#2060)", async () => {
-    const cases = [
-      { label: "absent", payload: decisionModelSettingsPayload({ includeMetadata: false }) },
-      {
-        label: "empty",
-        payload: decisionModelSettingsPayload({ availableProviders: [], availableModels: [] }),
-      },
-    ];
-
-    for (const { label, payload } of cases) {
-      const view = await mountWithPayload(payload);
-      assert.equal(
-        elements(view.container, "select").some((el) => el.getAttribute("aria-label") === "decision_model_provider"),
-        false,
-        `${label}: decision_model_provider must not render <select>`,
-      );
-      assert.equal(
-        elements(view.container, "select").some((el) => el.getAttribute("aria-label") === "decision_model_id"),
-        false,
-        `${label}: decision_model_id must not render <select>`,
-      );
-      assert.ok(
-        elements(view.container, "input").some((el) => el.getAttribute("aria-label") === "decision_model_provider"),
-        `${label}: decision_model_provider must render <input>`,
-      );
-      assert.ok(
-        elements(view.container, "input").some((el) => el.getAttribute("aria-label") === "decision_model_id"),
-        `${label}: decision_model_id must render <input>`,
-      );
-    }
+  it("falls back to text inputs when decision model metadata is absent (#2060)", async () => {
+    const view = await mountWithPayload(
+      decisionModelSettingsPayload({
+        includeMetadata: false,
+        availableProviders: ["openai"],
+        availableModels: [{ id: "gpt-4o-mini", provider: "openai" }],
+      }),
+    );
+    assert.equal(
+      elements(view.container, "select").some((el) => el.getAttribute("aria-label") === "decision_model_provider"),
+      false,
+      "decision_model_provider must not render <select>",
+    );
+    assert.equal(
+      elements(view.container, "select").some((el) => el.getAttribute("aria-label") === "decision_model_id"),
+      false,
+      "decision_model_id must not render <select>",
+    );
+    assert.ok(
+      elements(view.container, "input").some((el) => el.getAttribute("aria-label") === "decision_model_provider"),
+      "decision_model_provider must render <input>",
+    );
+    assert.ok(
+      elements(view.container, "input").some((el) => el.getAttribute("aria-label") === "decision_model_id"),
+      "decision_model_id must render <input>",
+    );
   });
 
   it("optimistically clears decision_model_id when selecting a new provider (#2060)", async () => {
@@ -1363,17 +1567,17 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     assert.ok(providerSelect);
 
     await act(async () => {
-      triggerReactChange(providerSelect, "openai");
+      triggerReactChange(providerSelect, "google");
     });
 
     const modelSelect = elements(view.container, "select").find(
       (el) => el.getAttribute("aria-label") === "decision_model_id",
     ) as HTMLSelectElement;
     assert.ok(modelSelect);
-    assert.equal(reactSelectValue(modelSelect), "");
+    assert.equal(modelSelect.value, "");
     assert.deepEqual(
       Array.from(modelSelect.options).map((o) => o.textContent.trim()),
-      ["(default)", "gpt-4o-mini"],
+      ["(default)", "gemini-decision-2", "Custom model ID…"],
     );
   });
 
@@ -1386,7 +1590,7 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     assert.ok(providerSelect);
 
     await act(async () => {
-      triggerReactChange(providerSelect, "openai");
+      triggerReactChange(providerSelect, "google");
     });
 
     const saveCmd = view.sent.find((c) => c.command === "settings-set");
@@ -1394,7 +1598,7 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     assert.deepEqual(saveCmd!.extra, {
       scope: "project",
       key: "decision_model_provider",
-      value: "openai",
+      value: "google",
     });
   });
 
@@ -1407,13 +1611,13 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     assert.ok(providerSelect);
 
     await act(async () => {
-      triggerReactChange(providerSelect, "openai");
+      triggerReactChange(providerSelect, "google");
     });
 
     const clearedModelSelect = elements(view.container, "select").find(
       (el) => el.getAttribute("aria-label") === "decision_model_id",
     ) as HTMLSelectElement;
-    assert.equal(reactSelectValue(clearedModelSelect), "");
+    assert.equal(clearedModelSelect.value, "");
 
     await view.emit({
       type: "settings-error",
@@ -1428,11 +1632,11 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     const rolledBackModel = elements(view.container, "select").find(
       (el) => el.getAttribute("aria-label") === "decision_model_id",
     ) as HTMLSelectElement;
-    assert.equal(reactSelectValue(rolledBackProvider), "anthropic");
-    assert.equal(reactSelectValue(rolledBackModel), "claude-haiku-4-5");
+    assert.equal(rolledBackProvider.value, "openrouter");
+    assert.equal(rolledBackModel.value, "clf-openrouter-a");
     assert.deepEqual(
       Array.from(rolledBackModel.options).map((o) => o.textContent.trim()),
-      ["(default)", "claude-haiku-4-5", "claude-sonnet-4-5"],
+      ["(default)", "clf-openrouter-a", "clf-openrouter-b"],
     );
   });
 
@@ -1441,8 +1645,8 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
 
     await view.emit(
       decisionModelSettingsPayload({
-        provider: "openai",
-        modelId: "gpt-4o-mini",
+        provider: "google",
+        modelId: "gemini-decision-2",
         includeMetadata: false,
         extra: { sourceCwd: "/repo" },
       }),
@@ -1457,13 +1661,122 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
 
     assert.ok(providerSelect, "decision_model_provider should remain a <select>");
     assert.ok(modelSelect, "decision_model_id should remain a <select>");
+    assert.equal(providerSelect!.value, "google");
+    assert.equal(modelSelect!.value, "gemini-decision-2");
     assert.deepEqual(
       Array.from(providerSelect!.options).map((o) => o.textContent.trim()),
-      ["(default)", "anthropic", "openai"],
+      ["(default)", "google", "openrouter", "Custom provider…"],
     );
     assert.deepEqual(
       Array.from(modelSelect!.options).map((o) => o.textContent.trim()),
-      ["(default)", "gpt-4o-mini"],
+      ["(default)", "gemini-decision-2", "Custom model ID…"],
     );
+  });
+
+  it("switches decision_model_id to text input on Custom model ID selection to save a custom Google model", async () => {
+    const view = await mountWithPayload(
+      decisionModelSettingsPayload({
+        provider: "google",
+        modelId: "gemini-decision-2",
+        availableDecisionProviders: ["google"],
+        availableDecisionModels: [{ id: "gemini-decision-2", provider: "google" }],
+      }),
+    );
+
+    const modelSelect = elements(view.container, "select").find(
+      (el) => el.getAttribute("aria-label") === "decision_model_id",
+    ) as HTMLSelectElement;
+    assert.ok(modelSelect);
+
+    await act(async () => {
+      triggerReactChange(modelSelect, CUSTOM_PICKER_OPTION_VALUE);
+    });
+
+    assert.equal(
+      elements(view.container, "select").some((el) => el.getAttribute("aria-label") === "decision_model_id"),
+      false,
+    );
+    const modelInput = elements(view.container, "input").find(
+      (el) => el.getAttribute("aria-label") === "decision_model_id",
+    ) as HTMLInputElement | undefined;
+    assert.ok(modelInput, "decision_model_id should switch to an <input>");
+
+    await act(async () => {
+      triggerReactChange(modelInput!, "gemini-decision-3");
+    });
+
+    const saveBtn = elements(view.container, "button").find((b) => b.textContent.trim() === "Save");
+    assert.ok(saveBtn, "Save button should appear for dirty custom model ID");
+    await act(async () => {
+      saveBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    const saveCmd = view.sent.find((c) => c.command === "settings-set");
+    assert.deepEqual(saveCmd?.extra, {
+      scope: "project",
+      key: "decision_model_id",
+      value: "gemini-decision-3",
+    });
+  });
+
+  it("chains paired provider save before bare model ID save when picking an unfiltered fallback model", async () => {
+    const view = await mountWithPayload(
+      decisionModelSettingsPayload({
+        provider: "",
+        modelId: "",
+      }),
+    );
+
+    const modelSelect = elements(view.container, "select").find(
+      (el) => el.getAttribute("aria-label") === "decision_model_id",
+    ) as HTMLSelectElement;
+    assert.ok(modelSelect);
+
+    await act(async () => {
+      triggerReactChange(modelSelect, "openrouter\u0000clf-openrouter-a");
+    });
+
+    const setCallsBeforeAck = view.sent.filter((c) => c.command === "settings-set");
+    assert.equal(setCallsBeforeAck.length, 1);
+    assert.deepEqual(setCallsBeforeAck[0].extra, {
+      scope: "project",
+      key: "decision_model_provider",
+      value: "openrouter",
+    });
+
+    await view.emit(
+      decisionModelSettingsPayload({
+        provider: "openrouter",
+        modelId: "",
+        extra: { sourceCwd: "/repo" },
+      }),
+    );
+
+    const setCallsAfterAck = view.sent.filter((c) => c.command === "settings-set");
+    assert.equal(setCallsAfterAck.length, 2);
+    assert.deepEqual(setCallsAfterAck[1].extra, {
+      scope: "project",
+      key: "decision_model_id",
+      value: "clf-openrouter-a",
+    });
+  });
+
+  it("omits value in settings-set when selecting default option in decision model pickers", async () => {
+    for (const key of ["decision_model_provider", "decision_model_id"] as const) {
+      const view = await mountWithPayload(decisionModelSettingsPayload());
+      const select = elements(view.container, "select").find(
+        (el) => el.getAttribute("aria-label") === key,
+      ) as HTMLSelectElement;
+      assert.ok(select, `${key} should render a <select>`);
+
+      await act(async () => {
+        triggerReactChange(select, "");
+      });
+
+      const saveCmd = view.sent.find((c) => c.command === "settings-set");
+      assert.ok(saveCmd, `${key}: expected settings-set command`);
+      assert.deepEqual(saveCmd!.extra, { scope: "project", key });
+      assert.equal("value" in (saveCmd!.extra ?? {}), false, `${key}: must omit value to clear override`);
+    }
   });
 });

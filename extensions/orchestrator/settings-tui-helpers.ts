@@ -541,6 +541,10 @@ export function resolveSecretPrefill(
 
 // ── Provider-filtered model items ───────────────────────────────────
 
+/** Default built-in Google Decisions REST classifier model ID & provider. */
+export const DEFAULT_GOOGLE_DECISION_MODEL_ID = "gemini-decision-2";
+export const GOOGLE_DECISION_PROVIDER = "google";
+
 /** Provider setting keys mapped to their paired model setting key (auto-cleared when provider changes). */
 export const PAIRED_MODEL_KEYS: Readonly<Record<string, string>> = {
   agent_provider: "agent_model",
@@ -606,7 +610,8 @@ export function resolveModelPickerProvider(
  * Models shown in the settings TUI picker for a key.
  * advisor_model: formats items as explicit `provider/model-id` pairs across all providers,
  *   with a leading empty option to inherit the session model.
- * agent_model / internal_operations_model / decision_model_id: fall back to all models when filter is empty.
+ * decision_model_id: filters strictly by provider (no fallback to unrelated providers).
+ * agent_model / internal_operations_model: fall back to all models when filter is empty.
  */
 export function resolveModelPickerItems(
   key: string,
@@ -646,6 +651,12 @@ export function resolveModelPickerItems(
     log.debug("resolveModelPickerItems advisor_model", { count: qualified.length });
     return qualified;
   }
+  if (key === "decision_model_id") {
+    const trimmedProvider = provider?.trim() || undefined;
+    const result = filterModelsByProvider(allModels, trimmedProvider);
+    log.debug("resolveModelPickerItems", { key, provider: trimmedProvider, count: result.length });
+    return result;
+  }
   const filtered = filterModelsByProvider(allModels, provider);
   const result = filtered.length > 0 ? filtered : allModels;
   log.debug("resolveModelPickerItems", { key, provider, count: result.length });
@@ -664,7 +675,7 @@ export function resolveModelKeySubmenu(
 ): ModelKeySubmenu {
   const provider = resolveModelPickerProvider(key, paired);
   const models = resolveModelPickerItems(key, allModels, provider, currentValue);
-  if (key === "advisor_model" && models.length === 0) {
+  if ((key === "advisor_model" || key === "decision_model_id") && models.length === 0) {
     log.debug("resolveModelKeySubmenu", { key, mode: "input", provider });
     return { mode: "input", provider };
   }
