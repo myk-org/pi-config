@@ -1546,6 +1546,14 @@ def _add_native_worktree(repo_dir: Path, branch: str, name: str) -> tuple[Path, 
     return wt_dir, _git_run(wt_dir, "rev-parse", "HEAD")
 
 
+def _commit_in_worktree(wt_dir: Path, filename: str, content: str, message: str) -> str:
+    """Commit a file in a linked worktree and return its new HEAD sha."""
+    (wt_dir / filename).write_text(content, encoding="utf-8")
+    _git_run(wt_dir, "add", filename)
+    _git_run(wt_dir, "commit", "-m", message)
+    return _git_run(wt_dir, "rev-parse", "HEAD")
+
+
 def _native_member_for_branch(
     repo_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1591,8 +1599,8 @@ def test_native_stage_members_uses_pr_head_when_origin_ref_is_stale(
     assert member["pr"] == 2077
     assert member["pr_head"] == head
     assert member["remote_sha"] == head
+    assert member["unpushed"] is False
     assert member["reason"] == "active"
-    assert not (member["local_sha"] and member["remote_sha"] and member["local_sha"] != member["remote_sha"])
 
 
 def test_native_stage_members_uses_pr_head_when_origin_ref_is_absent(
@@ -1609,28 +1617,87 @@ def test_native_stage_members_uses_pr_head_when_origin_ref_is_absent(
     )
 
     assert member["remote_sha"] == head
+    assert member["unpushed"] is False
     assert member["reason"] == "active"
-    assert not (member["local_sha"] and member["remote_sha"] and member["local_sha"] != member["remote_sha"])
 
 
-def test_native_stage_members_marks_worktree_unpushed_when_pr_head_differs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Issue #2080 case (c): the authoritative PR head, not the local origin ref, drives unpushed state."""
+def test_native_stage_members_stale_worktree_is_not_unpushed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A worktree behind the PR head (wt_sha is an ancestor of pr_head) must not block ready."""
     repo_dir = tmp_path / "repo"
     head = _init_git_repo(repo_dir, with_stage=False)
-    _wt_dir, wt_sha = _add_native_worktree(repo_dir, "feat/pr-head-differs", "wt-pr-head-differs")
-    pr_head = _git_run(repo_dir, "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "new commit only on PR head")
-    _git_run(repo_dir, "update-ref", "refs/remotes/origin/feat/pr-head-differs", head)
+    _wt_dir, wt_sha = _add_native_worktree(repo_dir, "feat/stale-worktree", "wt-stale-worktree")
+    assert wt_sha == head
+    pr_head = _git_run(repo_dir, "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "PR head is ahead")
+    _git_run(repo_dir, "update-ref", "refs/remotes/origin/feat/stale-worktree", head)
 
     member = _native_member_for_branch(
-        repo_dir, monkeypatch, "feat/pr-head-differs", [_pr_summary(2081, "feat/pr-head-differs", pr_head)]
+        repo_dir, monkeypatch, "feat/stale-worktree", [_pr_summary(2078, "feat/stale-worktree", pr_head)]
     )
 
     assert member["local_sha"] == wt_sha
     assert member["remote_sha"] == pr_head
+    assert member["unpushed"] is False
+    assert member["reason"] == "active"
+
+
+def test_native_stage_members_marks_worktree_unpushed_when_local_is_ahead(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A local commit on top of the PR head is genuinely unpushed."""
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    wt_dir, _wt_sha = _add_native_worktree(repo_dir, "feat/local-ahead", "wt-local-ahead")
+    local_sha = _commit_in_worktree(wt_dir, "local.txt", "local only\n", "local commit not pushed")
+    _git_run(repo_dir, "update-ref", "refs/remotes/origin/feat/local-ahead", head)
+
+    member = _native_member_for_branch(
+        repo_dir, monkeypatch, "feat/local-ahead", [_pr_summary(2081, "feat/local-ahead", head)]
+    )
+
+    assert member["local_sha"] == local_sha
+    assert member["remote_sha"] == head
+    assert member["unpushed"] is True
     assert member["reason"] == "excluded: unpushed commits"
-    assert member["local_sha"] != member["remote_sha"]
+
+
+def test_native_stage_members_marks_diverged_worktree_unpushed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Diverged local and PR-head commits are unpushed even though neither is an ancestor."""
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    wt_dir, _wt_sha = _add_native_worktree(repo_dir, "feat/diverged", "wt-diverged")
+    local_sha = _commit_in_worktree(wt_dir, "local.txt", "local side\n", "local divergent commit")
+    pr_head = _git_run(repo_dir, "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "PR divergent commit")
+
+    member = _native_member_for_branch(
+        repo_dir, monkeypatch, "feat/diverged", [_pr_summary(2082, "feat/diverged", pr_head)]
+    )
+
+    assert member["local_sha"] == local_sha
+    assert member["remote_sha"] == pr_head
+    assert member["unpushed"] is True
+    assert member["reason"] == "excluded: unpushed commits"
+
+
+def test_native_stage_members_missing_pr_head_object_is_not_unpushed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Peer clones may lack the PR head object; ancestry cannot be checked and must not block."""
+    repo_dir = tmp_path / "repo"
+    _head = _init_git_repo(repo_dir, with_stage=False)
+    _wt_dir, wt_sha = _add_native_worktree(repo_dir, "feat/missing-pr-object", "wt-missing-pr-object")
+    missing_pr_head = "0" * 40
+    assert missing_pr_head != wt_sha
+
+    member = _native_member_for_branch(
+        repo_dir,
+        monkeypatch,
+        "feat/missing-pr-object",
+        [_pr_summary(2083, "feat/missing-pr-object", missing_pr_head)],
+    )
+
+    assert member["remote_sha"] == missing_pr_head
+    assert member["unpushed"] is False
+    assert member["reason"] == "active"
 
 
 def test_native_stage_members_no_pr_keeps_remote_sha_none_and_reason(
@@ -1646,6 +1713,7 @@ def test_native_stage_members_no_pr_keeps_remote_sha_none_and_reason(
 
     assert member["pr"] is None
     assert member["remote_sha"] is None
+    assert member["unpushed"] is False
     assert member["reason"] == "excluded: no pr for branch"
 
 
@@ -1663,19 +1731,23 @@ def test_native_stage_members_falls_back_to_origin_when_pr_head_is_missing(
     )
 
     assert member["remote_sha"] == head
+    assert member["unpushed"] is False
     assert member["reason"] == "active"
 
 
 def _native_stage_pr_head_ready_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    """Issue #2080: build a refresh whose worktree HEAD equals the authoritative PR head."""
+    """Issue #2080 follow-up: a behind/stale worktree must not block ready or verify."""
     repo_dir = tmp_path / "repo"
     head = _init_git_repo(repo_dir, with_stage=False)
-    _wt_dir, _wt_sha = _add_native_worktree(repo_dir, "feat/stale-ready", "wt-stale-ready")
-    stale_sha = _git_run(repo_dir, "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "stale")
-    _git_run(repo_dir, "update-ref", "refs/remotes/origin/feat/stale-ready", stale_sha)
+    _wt_dir, wt_sha = _add_native_worktree(repo_dir, "feat/stale-ready", "wt-stale-ready")
+    assert wt_sha == head
+    pr_head = _git_run(repo_dir, "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "PR head is ahead")
+    _git_run(repo_dir, "update-ref", "refs/remotes/origin/feat/stale-ready", head)
     member = _native_member_for_branch(
-        repo_dir, monkeypatch, "feat/stale-ready", [_pr_summary(2077, "feat/stale-ready", head)]
+        repo_dir, monkeypatch, "feat/stale-ready", [_pr_summary(2077, "feat/stale-ready", pr_head)]
     )
+    assert member["local_sha"] != member["remote_sha"]
+    assert member["unpushed"] is False
     assert member["reason"] == "active"
 
     out_dir = tmp_path / "out"
@@ -1692,10 +1764,10 @@ def _native_stage_pr_head_ready_payload(tmp_path: Path, monkeypatch: pytest.Monk
         if args[:2] == ["pr", "view"]:
             return {
                 "number": 2077,
-                "title": "PR head matches worktree",
+                "title": "PR head is ahead of stale worktree",
                 "url": "https://github.com/acme/demo/pull/2077",
                 "headRefName": "feat/stale-ready",
-                "headRefOid": head,
+                "headRefOid": pr_head,
                 "isDraft": False,
                 "mergeable": "MERGEABLE",
                 "mergeStateStatus": "CLEAN",

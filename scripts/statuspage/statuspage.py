@@ -4285,6 +4285,32 @@ def recently_merged(repo: str, limit: int = 8) -> list[dict[str, Any]]:
     return rows or []
 
 
+def _local_has_unpushed_commits(repo_path: str, local_sha: str, pr_head: str) -> bool:
+    """True only when ``local_sha`` has commits missing from ``pr_head`` (ahead or diverged).
+
+    A stale worktree whose HEAD is an ancestor of the PR head is not unpushed. Missing PR-head
+    objects are common in peer clones and must not block readiness, so they return False.
+    """
+    if not local_sha or not pr_head or local_sha == pr_head:
+        return False
+    rc, _out, _err = run(["git", "-C", repo_path, "cat-file", "-e", f"{pr_head}^{{commit}}"])
+    if rc != 0:
+        log.debug("unpushed check skipped: PR head object %s is not available locally", pr_head)
+        return False
+    rc, _out, _err = run(["git", "-C", repo_path, "merge-base", "--is-ancestor", local_sha, pr_head])
+    if rc == 0:
+        return False
+    if rc == 1:
+        return True
+    log.debug(
+        "unpushed check inconclusive: merge-base local=%s pr_head=%s rc=%s",
+        local_sha,
+        pr_head,
+        rc,
+    )
+    return False
+
+
 def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
     """Built-in git worktree + forge PR classifier (used when no repo active_worktrees.py exists)."""
     code, out, _ = run(["git", "-C", repo_path, "worktree", "list", "--porcelain"], timeout=20)
@@ -4354,6 +4380,7 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
                 "pr": None,
                 "pr_state": None,
                 "pr_head": None,
+                "unpushed": False,
                 "reason": "excluded: detached head",
                 "dirty": dirty,
                 "changed_files": changed_files,
@@ -4368,6 +4395,7 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
                 "pr": None,
                 "pr_state": None,
                 "pr_head": None,
+                "unpushed": False,
                 "reason": "excluded: not under .worktrees/",
                 "dirty": dirty,
                 "changed_files": changed_files,
@@ -4378,13 +4406,18 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
         pr = prs_by_branch.get(wt_branch)
         pr_head_raw = pr.get("headRefOid") if pr else None
         pr_head = str(pr_head_raw or "").strip()
-        # The PR's GitHub head is authoritative; local remote-tracking refs can be stale or absent.
-        remote_sha = (pr_head or origin_sha) if pr is not None else None
-        branch_on_remote = origin_sha is not None or bool(pr_head)
         pr_effective_state = (
             "MERGED"
             if pr and str(pr.get("mergedAt") or "").strip()
             else (str(pr.get("state") or "").strip().upper() if pr else None)
+        )
+        # The PR's GitHub head is authoritative; local remote-tracking refs can be stale or absent.
+        remote_sha = (pr_head or origin_sha) if pr is not None else None
+        branch_on_remote = origin_sha is not None or bool(pr_head)
+        unpushed = bool(
+            pr is not None
+            and pr_effective_state not in {"MERGED", "CLOSED"}
+            and _local_has_unpushed_commits(repo_path, wt_sha, pr_head)
         )
         if not branch_on_remote:
             reason = "excluded: branch not on remote"
@@ -4394,10 +4427,8 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
             reason = "excluded: pr merged"
         elif pr_effective_state == "CLOSED":
             reason = "excluded: pr closed"
-        elif remote_sha != wt_sha:
+        elif unpushed:
             reason = "excluded: unpushed commits"
-        elif pr_head and pr_head != wt_sha:
-            reason = "excluded: local head != pr head"
         else:
             reason = "active"
         members.append({
@@ -4408,6 +4439,7 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
             "pr": pr["number"] if pr else None,
             "pr_state": pr_effective_state if pr else None,
             "pr_head": pr_head_raw,
+            "unpushed": unpushed,
             "reason": reason,
             "dirty": dirty,
             "changed_files": changed_files,
@@ -5211,11 +5243,13 @@ def _run_refresh(
     by_pr = {m["pr"]: m for m in members if m.get("pr")} if not args.only else {}
 
     def _member_unpushed(member: dict[str, Any] | None) -> bool:
+        if not member:
+            return False
+        if "unpushed" in member:
+            return bool(member.get("unpushed"))
+        # Backward compatibility for snapshots/fixtures created before the explicit field.
         return bool(
-            member
-            and member.get("local_sha")
-            and member.get("remote_sha")
-            and member["local_sha"] != member["remote_sha"]
+            member.get("local_sha") and member.get("remote_sha") and member["local_sha"] != member["remote_sha"]
         )
 
     if prs:
