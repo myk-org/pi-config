@@ -1130,6 +1130,8 @@ describe("isWorkStartingBashCommand", () => {
       "git switch -c feat/x --help",
       "git switch -c --help",
       "git worktree add --help",
+      "git branch --help",
+      "gh pr new --help",
       "git --version",
     ]) {
       assert.equal(isWorkStartingBashCommand(command), false, `expected help/version allowed: ${JSON.stringify(command)}`);
@@ -1139,6 +1141,8 @@ describe("isWorkStartingBashCommand", () => {
   it("blocks GitHub issue or PR creation", () => {
     assert.equal(isWorkStartingBashCommand("gh issue create --title bug"), true);
     assert.equal(isWorkStartingBashCommand("gh pr create --title fix"), true);
+    assert.equal(isWorkStartingBashCommand("gh issue new --title bug"), true);
+    assert.equal(isWorkStartingBashCommand("gh pr new --title fix"), true);
     assert.equal(isWorkStartingBashCommand('gh -R org/repo issue create --title "--help"'), true);
     assert.equal(isWorkStartingBashCommand('gh pr create --title "--help"'), true);
   });
@@ -1146,6 +1150,8 @@ describe("isWorkStartingBashCommand", () => {
   it("blocks GitLab issue or MR creation", () => {
     assert.equal(isWorkStartingBashCommand("glab issue create --title bug"), true);
     assert.equal(isWorkStartingBashCommand("glab mr create --title fix"), true);
+    assert.equal(isWorkStartingBashCommand("glab issue new --title bug"), true);
+    assert.equal(isWorkStartingBashCommand("glab mr new --title fix"), true);
     assert.equal(isWorkStartingBashCommand("glab -R org/repo mr create --title fix"), true);
   });
 
@@ -1153,7 +1159,36 @@ describe("isWorkStartingBashCommand", () => {
     assert.equal(isWorkStartingBashCommand("git checkout -b fix/x"), true);
     assert.equal(isWorkStartingBashCommand("git checkout -B fix/x"), true);
     assert.equal(isWorkStartingBashCommand("git checkout --orphan empty"), true);
+    assert.equal(isWorkStartingBashCommand("git checkout -t origin/feat"), true);
+    assert.equal(isWorkStartingBashCommand("git checkout --track origin/feat"), true);
     assert.equal(isWorkStartingBashCommand("git -C /repo checkout -bfix/x"), true);
+  });
+
+  it("blocks git branch creation via git branch", () => {
+    assert.equal(isWorkStartingBashCommand("git branch feat/x"), true);
+    assert.equal(isWorkStartingBashCommand("git branch feat/x origin/main"), true);
+    assert.equal(isWorkStartingBashCommand("git branch -t feat/x origin/main"), true);
+    assert.equal(isWorkStartingBashCommand("git branch -c new-copy"), true);
+    assert.equal(isWorkStartingBashCommand("git branch -m new-name"), true);
+  });
+
+  it("allows git branch listing or deletion", () => {
+    for (const command of [
+      "git branch",
+      "git branch -a",
+      "git branch -r",
+      "git branch -v",
+      "git branch -l 'feat*'",
+      "git branch --list",
+      "git branch --show-current",
+      "git branch --merged main",
+      "git branch --contains HEAD",
+      "git branch -d old-branch",
+      "git branch -D old-branch",
+      "git branch --delete old-branch",
+    ]) {
+      assert.equal(isWorkStartingBashCommand(command), false, `expected non-creating git branch allowed: ${command}`);
+    }
   });
 
   it("blocks git branch creation via switch", () => {
@@ -1197,7 +1232,44 @@ describe("isWorkStartingBashCommand", () => {
     assert.equal(isWorkStartingBashCommand('nice -n 5 git commit -m "x"'), true);
     assert.equal(isWorkStartingBashCommand("nohup git push"), true);
     assert.equal(isWorkStartingBashCommand('command git commit -m "x"'), true);
+    assert.equal(isWorkStartingBashCommand("sudo -u root git push"), true);
+    assert.equal(isWorkStartingBashCommand("doas -u root git push"), true);
+    assert.equal(isWorkStartingBashCommand('exec git commit -m "x"'), true);
+    assert.equal(isWorkStartingBashCommand("stdbuf -oL git push"), true);
+    assert.equal(isWorkStartingBashCommand("echo msg | xargs -I{} git commit -m {}"), true);
     assert.equal(isWorkStartingBashCommand("/usr/bin/git push"), true);
+  });
+
+  it("blocks work-starting commands inside shell control-flow blocks", () => {
+    assert.equal(isWorkStartingBashCommand('if true; then git commit -m "x"; fi'), true);
+    assert.equal(isWorkStartingBashCommand("for i in 1; do git push; done"), true);
+    assert.equal(isWorkStartingBashCommand("case $x in a) git push ;; esac"), true);
+  });
+
+  it("allows non-work commands inside shell control-flow blocks", () => {
+    assert.equal(isWorkStartingBashCommand("if true; then echo ok; fi"), false);
+    assert.equal(isWorkStartingBashCommand("case $x in a) echo ok ;; esac"), false);
+  });
+
+  it("blocks work-starting commands inside literal eval or shell -c scripts", () => {
+    assert.equal(isWorkStartingBashCommand("bash -c 'git push'"), true);
+    assert.equal(isWorkStartingBashCommand("sh -ec 'gh issue create --title x'"), true);
+    assert.equal(isWorkStartingBashCommand('eval "git commit -m x"'), true);
+  });
+
+  it("allows non-work commands inside literal eval or shell -c scripts", () => {
+    assert.equal(isWorkStartingBashCommand("bash -c 'echo ok'"), false);
+    assert.equal(isWorkStartingBashCommand('eval "git status"'), false);
+  });
+
+  it("blocks work-starting commands in heredocs fed to shell interpreters", () => {
+    assert.equal(isWorkStartingBashCommand("bash <<'EOF'\ngit commit -m x\nEOF"), true);
+    assert.equal(isWorkStartingBashCommand("sh <<EOF\ngit push\nEOF"), true);
+    assert.equal(isWorkStartingBashCommand("sudo bash <<'EOF'\ngh pr create --title x\nEOF"), true);
+  });
+
+  it("allows non-work heredocs fed to shell interpreters", () => {
+    assert.equal(isWorkStartingBashCommand("bash <<'EOF'\necho hello\nEOF"), false);
   });
 
   it("blocks work-starting commands inside command substitutions or expanding heredocs", () => {

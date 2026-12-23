@@ -50,10 +50,28 @@ const LINE_EXCEEDS_LIMIT_NOTICE_RE = /\[Line \d+ is [^,]+, exceeds [^\]]+ limit\
 
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
+const SHELL_INTERPRETERS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
+const STATEMENT_PREFIX_KEYWORDS = new Set(["!", "time", "{", "then", "do", "else", "elif"]);
+const SUDO_VALUE_FLAGS = new Set(["-u", "-g", "-C", "-D", "-R", "-T", "-h", "-p", "-r", "-t", "-U"]);
+const XARGS_VALUE_FLAGS = new Set([
+  "-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s",
+  "--arg-file", "--delimiter", "--eof", "--replace", "--max-lines", "--max-args", "--max-procs", "--max-chars",
+]);
+
 const GIT_GLOBAL_VALUE_FLAGS = new Set([
   "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix",
   "--exec-path", "--config-env", "--list-cmds", "--attr-source",
 ]);
+const GIT_BRANCH_NON_CREATE_FLAGS = new Set([
+  "-l", "--list", "-d", "-D", "--delete", "-a", "--all", "-r", "--remotes",
+  "-v", "-vv", "--verbose", "--show-current", "--contains", "--no-contains",
+  "--merged", "--no-merged", "--points-at", "--edit-description",
+  "--unset-upstream", "-u", "--set-upstream-to",
+]);
+const GIT_BRANCH_NON_CREATE_PREFIXES = [
+  "--contains=", "--no-contains=", "--merged=", "--no-merged=",
+  "--points-at=", "--set-upstream-to=",
+];
 const GIT_COMMIT_VALUE_FLAGS = new Set([
   "-m", "--message", "-F", "--file", "-C", "--reuse-message", "-c", "--reedit-message",
   "-t", "--template", "--author", "--date", "--trailer", "--fixup", "--squash",
@@ -364,6 +382,11 @@ function splitQuotedStatements(input: string): string[] {
       prevSepOrSpace = true;
       continue;
     }
+    if (ch === ")" && subshellDepth === 0) {
+      // Unquoted `)` outside a subshell closes a `case` pattern arm before its command.
+      flush();
+      continue;
+    }
     if (ch === " " || ch === "\t") {
       current += ch;
       if (current.trim() === "!") atCommandStart = true;
@@ -503,6 +526,36 @@ function hasHelpOrVersionFlag(args: readonly string[], valueFlags: ReadonlySet<s
   return false;
 }
 
+function isWorkStartingGitBranch(subArgs: readonly string[]): boolean {
+  let nonCreating = false;
+  let positionalCount = 0;
+  let endOfOpts = false;
+
+  for (let j = 0; j < subArgs.length; j++) {
+    const arg = subArgs[j]!;
+    if (endOfOpts) {
+      positionalCount++;
+      continue;
+    }
+    if (arg === "--") {
+      endOfOpts = true;
+      continue;
+    }
+    if (arg === "--help" || arg === "-h" || arg === "--version" || arg === "-V") return false;
+    if (
+      GIT_BRANCH_NON_CREATE_FLAGS.has(arg) ||
+      GIT_BRANCH_NON_CREATE_PREFIXES.some((prefix) => arg.startsWith(prefix)) ||
+      (arg.startsWith("-") && !arg.startsWith("--") && /^-[a-zA-Z]*[ldDarv]/.test(arg))
+    ) {
+      nonCreating = true;
+      continue;
+    }
+    if (arg.startsWith("-")) continue;
+    positionalCount++;
+  }
+  return !nonCreating && positionalCount >= 1;
+}
+
 function isWorkStartingGit(args: readonly string[]): boolean {
   let i = 0;
   while (i < args.length && args[i]!.startsWith("-") && args[i] !== "-") {
@@ -528,6 +581,9 @@ function isWorkStartingGit(args: readonly string[]): boolean {
   if (sub === "push") {
     return !hasHelpOrVersionFlag(subArgs, GIT_PUSH_VALUE_FLAGS);
   }
+  if (sub === "branch") {
+    return isWorkStartingGitBranch(subArgs);
+  }
   if (sub === "worktree") {
     let j = 0;
     while (j < subArgs.length && subArgs[j]!.startsWith("-")) {
@@ -549,7 +605,9 @@ function isWorkStartingGit(args: readonly string[]): boolean {
         j++;
         continue;
       }
-      if (/^-[bB].+/.test(arg)) createsBranch = true;
+      if (arg === "-t" || arg === "--track" || arg.startsWith("--track=") || /^-[bB].+/.test(arg)) {
+        createsBranch = true;
+      }
     }
     return createsBranch;
   }
@@ -587,32 +645,32 @@ function isWorkStartingForge(cmd: "gh" | "glab", args: readonly string[]): boole
   }
   const noun = args[i];
   const verb = args[i + 1];
+  const isCreateVerb = verb === "create" || verb === "new";
   const matches =
     cmd === "gh"
-      ? (noun === "issue" || noun === "pr") && verb === "create"
-      : (noun === "issue" || noun === "mr") && verb === "create";
+      ? (noun === "issue" || noun === "pr") && isCreateVerb
+      : (noun === "issue" || noun === "mr") && isCreateVerb;
   if (!matches) return false;
   return !hasHelpOrVersionFlag(args.slice(i + 2), FORGE_CREATE_VALUE_FLAGS);
 }
 
-function isWorkStartingStatement(stmt: string): boolean {
-  const tokens = tokenizeStatement(stmt);
+function resolveUnwrappedCommand(tokens: readonly string[]): { cmd: string; args: string[] } | null {
   let idx = 0;
 
   while (idx < tokens.length) {
     const tok = tokens[idx]!;
-    if (tok === "!" || tok === "time" || tok === "{" || ENV_ASSIGN_RE.test(tok)) {
+    if (STATEMENT_PREFIX_KEYWORDS.has(tok) || ENV_ASSIGN_RE.test(tok)) {
       idx++;
       continue;
     }
     break;
   }
 
-  // Unwrap transparent command wrappers (`rtk`, `env`, `timeout`, `nice`, `nohup`, `command`, `builtin`)
+  // Unwrap transparent wrappers & launchers
   while (idx < tokens.length) {
     const raw = tokens[idx]!;
     const cmd = raw.includes("/") ? path.posix.basename(raw) : raw;
-    if (!cmd) return false;
+    if (!cmd) return null;
 
     if (cmd === "rtk") {
       idx++;
@@ -646,13 +704,48 @@ function isWorkStartingStatement(stmt: string): boolean {
           idx++;
           break;
         }
-        if (flag === "-u" || flag === "--unset" || flag === "-C" || flag === "--chdir") {
+        if (flag === "-u" || flag === "--unset" || flag === "-C" || flag === "--chdir" || flag === "-P") {
           idx += 2;
           continue;
         }
         idx++;
       }
       while (idx < tokens.length && ENV_ASSIGN_RE.test(tokens[idx]!)) idx++;
+      continue;
+    }
+
+    if (cmd === "sudo") {
+      idx++;
+      while (idx < tokens.length && tokens[idx]!.startsWith("-") && tokens[idx] !== "-") {
+        const flag = tokens[idx]!;
+        if (flag === "--") {
+          idx++;
+          break;
+        }
+        if (SUDO_VALUE_FLAGS.has(flag)) {
+          idx += 2;
+          continue;
+        }
+        idx++;
+      }
+      while (idx < tokens.length && ENV_ASSIGN_RE.test(tokens[idx]!)) idx++;
+      continue;
+    }
+
+    if (cmd === "doas") {
+      idx++;
+      while (idx < tokens.length && tokens[idx]!.startsWith("-") && tokens[idx] !== "-") {
+        const flag = tokens[idx]!;
+        if (flag === "--") {
+          idx++;
+          break;
+        }
+        if (flag === "-u") {
+          idx += 2;
+          continue;
+        }
+        idx++;
+      }
       continue;
     }
 
@@ -691,6 +784,57 @@ function isWorkStartingStatement(stmt: string): boolean {
       continue;
     }
 
+    if (cmd === "stdbuf") {
+      idx++;
+      while (idx < tokens.length && tokens[idx]!.startsWith("-") && tokens[idx] !== "-") {
+        const flag = tokens[idx]!;
+        if (flag === "--") {
+          idx++;
+          break;
+        }
+        if (flag === "-i" || flag === "-o" || flag === "-e") {
+          idx += 2;
+          continue;
+        }
+        idx++;
+      }
+      continue;
+    }
+
+    if (cmd === "xargs") {
+      idx++;
+      while (idx < tokens.length && tokens[idx]!.startsWith("-") && tokens[idx] !== "-") {
+        const flag = tokens[idx]!;
+        if (flag === "--") {
+          idx++;
+          break;
+        }
+        if (XARGS_VALUE_FLAGS.has(flag)) {
+          idx += 2;
+          continue;
+        }
+        idx++;
+      }
+      continue;
+    }
+
+    if (cmd === "exec") {
+      idx++;
+      while (idx < tokens.length && tokens[idx]!.startsWith("-") && tokens[idx] !== "-") {
+        const flag = tokens[idx]!;
+        if (flag === "--") {
+          idx++;
+          break;
+        }
+        if (flag === "-a") {
+          idx += 2;
+          continue;
+        }
+        idx++;
+      }
+      continue;
+    }
+
     if (cmd === "nohup" || cmd === "builtin") {
       idx++;
       if (tokens[idx] === "--") idx++;
@@ -705,18 +849,49 @@ function isWorkStartingStatement(stmt: string): boolean {
           idx++;
           break;
         }
-        if (/^-[pvV]+$/.test(flag) && /[vV]/.test(flag)) return false;
+        if (/^-[pvV]+$/.test(flag) && /[vV]/.test(flag)) return null;
         idx++;
       }
       continue;
     }
 
-    const args = tokens.slice(idx + 1);
-    if (cmd === "git") return isWorkStartingGit(args);
-    if (cmd === "gh" || cmd === "glab") return isWorkStartingForge(cmd, args);
-    return false;
+    return { cmd, args: tokens.slice(idx + 1) };
   }
 
+  return null;
+}
+
+function extractShellDashCScript(args: readonly string[]): string | null {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--") break;
+    if (arg === "-c" || (arg.startsWith("-") && !arg.startsWith("--") && /^-[a-zA-Z]*c/.test(arg))) {
+      return args[i + 1] ?? null;
+    }
+    if (arg === "-o" || arg === "+o") {
+      i++;
+      continue;
+    }
+    if (!arg.startsWith("-")) break;
+  }
+  return null;
+}
+
+function isWorkStartingStatement(stmt: string, depth: number): boolean {
+  const resolved = resolveUnwrappedCommand(tokenizeStatement(stmt));
+  if (!resolved) return false;
+  const { cmd, args } = resolved;
+
+  if (cmd === "git") return isWorkStartingGit(args);
+  if (cmd === "gh" || cmd === "glab") return isWorkStartingForge(cmd, args);
+  if (cmd === "eval") {
+    const script = args.join(" ").trim();
+    return script ? isWorkStartingBashCommand(script, depth + 1) : false;
+  }
+  if (SHELL_INTERPRETERS.has(cmd)) {
+    const script = extractShellDashCScript(args);
+    return script ? isWorkStartingBashCommand(script, depth + 1) : false;
+  }
   return false;
 }
 
@@ -724,9 +899,10 @@ function isWorkStartingStatement(stmt: string): boolean {
  * Positive-only check for concrete work-starting `bash` commands gated by
  * `require-before-work: true` skills.
  *
- * Returns `true` ONLY when a statement (or command substitution) invokes:
- * - Issue/PR/MR creation: `gh issue create`, `gh pr create`, `glab issue create`, `glab mr create`
- * - Git branch/worktree/commit/push work: `git checkout -b/-B/--orphan`,
+ * Returns `true` ONLY when a statement (or command substitution / shell script) invokes:
+ * - Issue/PR/MR creation: `gh issue create|new`, `gh pr create|new`,
+ *   `glab issue create|new`, `glab mr create|new`
+ * - Git branch/worktree/commit/push work: `git branch <name>`, `git checkout -b/-B/--orphan/-t/--track`,
  *   `git switch -c/-C/--create/--force-create/--orphan`, `git worktree add`,
  *   `git commit`, `git push`
  *
@@ -737,7 +913,9 @@ export function isWorkStartingBashCommand(command: string, depth = 0): boolean {
   if (!command || !command.trim()) return false;
   if (depth > MAX_BASH_RECURSION_DEPTH) return false;
 
-  const { stripped, expandedSubs } = stripHeredocBodiesPreservingOpeners(command, { omitMatchedOpeners: true });
+  const { stripped, expandedSubs, heredocs } = stripHeredocBodiesPreservingOpeners(command, {
+    omitMatchedOpeners: true,
+  });
   const substitutions = [...expandedSubs, ...extractCommandSubstitutionsPreservingQuotes(stripped)];
 
   for (const sub of substitutions) {
@@ -747,8 +925,20 @@ export function isWorkStartingBashCommand(command: string, depth = 0): boolean {
     }
   }
 
+  for (const hd of heredocs) {
+    if (!hd.body.trim()) continue;
+    const openerHasShell = splitQuotedStatements(hd.openerLine).some((s) => {
+      const resolved = resolveUnwrappedCommand(tokenizeStatement(s));
+      return resolved !== null && SHELL_INTERPRETERS.has(resolved.cmd);
+    });
+    if (openerHasShell && isWorkStartingBashCommand(hd.body, depth + 1)) {
+      log.debug("mandatory_skills_work_starting_bash", { via: "heredoc_shell", depth });
+      return true;
+    }
+  }
+
   for (const stmt of splitQuotedStatements(stripped)) {
-    if (isWorkStartingStatement(stmt)) {
+    if (isWorkStartingStatement(stmt, depth)) {
       log.debug("mandatory_skills_work_starting_bash", { via: "statement", depth });
       return true;
     }
