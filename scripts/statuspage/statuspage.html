@@ -185,6 +185,14 @@ __SHARED_THEME_CSS__
   }
   .tab-count.ready { color: var(--ok); background: var(--ok-soft); border-color: #1f4d2b; }
   .tab-count.warn { color: var(--warn); background: var(--warn-soft); border-color: #4a3a12; }
+  .tab-remote {
+    font-size: 10px; font-weight: 500; line-height: 1.2;
+    color: var(--info); background: var(--info-soft);
+    border: 1px solid rgba(88, 166, 255, 0.35);
+    border-radius: 999px; padding: 1px 6px;
+    max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    flex: 0 1 auto;
+  }
   .wrap { flex: 1 1 auto; min-width: 0; max-width: 1240px; margin: 0 auto; }
   body.has-sidebar .wrap { padding: 28px 28px 64px; }
   @media (max-width: 900px) {
@@ -2086,7 +2094,19 @@ function groupUsageProjectSessions(sessions) {
   return { nodes, orphanPeers, orphanPeersCostUsd };
 }
 
-function renderSingleRepoTab() {
+function buildRepoRemoteBadgeHtml(remoteSessions) {
+  const count = Number((remoteSessions && remoteSessions.count) || 0);
+  if (!(count > 0)) return { html: "", tip: "" };
+  const machines = Array.isArray(remoteSessions && remoteSessions.machines)
+    ? remoteSessions.machines.map((m) => String(m || "").trim()).filter(Boolean)
+    : [];
+  const label = machines.length > 1 ? `${machines[0]} +${machines.length - 1}` : (machines[0] || "remote");
+  const tip = `Active ${count === 1 ? "remote Pi session" : `${count} remote Pi sessions`}${machines.length ? ` on ${machines.join(", ")}` : ""}`;
+  const html = `<span class="tab-remote" data-repo-remote="true" data-remote-machines="${esc(machines.join(","))}" title="${esc(tip)}">⇄ ${esc(label)}</span>`;
+  return { html, tip };
+}
+
+function renderSingleRepoTab(remoteSessionsOverride) {
   const nav = document.getElementById("repo-tabs");
   if (!nav) return;
   const label = (currentData && currentData.repo) || (INITIAL && INITIAL.repo) || "Current repository";
@@ -2100,10 +2120,14 @@ function renderSingleRepoTab() {
   if (ready > 0) badges.push(`<span class="tab-count ready" title="${ready} ready for you">${ready}</span>`);
   if (notReady > 0) badges.push(`<span class="tab-count warn" title="${notReady} not ready">${notReady}</span>`);
   if (!badges.length) badges.push(`<span class="tab-count" title="0 open PRs">0</span>`);
-  nav.innerHTML = `<div class="repo-item"><button type="button" class="repo-tab${active}" data-view-tab="status" title="${esc(label)}">`
+  const remoteBadge = buildRepoRemoteBadgeHtml(
+    remoteSessionsOverride || (currentData && currentData.remote_sessions)
+  );
+  const tip = remoteBadge.tip ? `${label} · ${remoteBadge.tip}` : label;
+  nav.innerHTML = `<div class="repo-item"><button type="button" class="repo-tab${active}" data-view-tab="status" title="${esc(tip)}">`
     + `<span class="repo-dot ${dotCls}" aria-hidden="true"></span>`
     + `<span class="repo-name">${esc(label)}</span>`
-    + `<span class="tab-badges">${badges.join("")}</span>`
+    + `<span class="tab-badges">${remoteBadge.html}${badges.join("")}</span>`
     + `</button></div>`;
 }
 
@@ -2227,14 +2251,16 @@ function renderHubRepoTabs(repos) {
       if (notReady > 0) badges.push(`<span class="tab-count warn" title="${notReady} not ready">${notReady}</span>`);
       if (!badges.length) badges.push(`<span class="tab-count" title="0 open PRs">0</span>`);
       const displayName = r.label || r.name || r.slug;
-      const tip = `${displayName} — ${ready} ready for you, ${notReady} not ready (${r.path || ""})`;
+      const remoteBadge = buildRepoRemoteBadgeHtml(r.remote_sessions);
+      const baseTip = `${displayName} — ${ready} ready for you, ${notReady} not ready (${r.path || ""})`;
+      const tip = remoteBadge.tip ? `${baseTip} · ${remoteBadge.tip}` : baseTip;
       const actionHtml = buildRepoActionHtml(r.slug, displayName);
       const itemCls = confirmingRemoveSlug === r.slug ? "repo-item confirming" : "repo-item";
       return `<div class="${itemCls}" data-repo-item-slug="${esc(r.slug)}">` +
              `<button type="button" class="repo-tab${active}${idleCls}" data-repo-slug="${esc(r.slug)}" title="${esc(tip)}">` +
              `<span class="repo-dot ${dotCls}" aria-hidden="true"></span>` +
              `<span class="repo-name">${esc(displayName)}</span>` +
-             `<span class="tab-badges">${badges.join("")}</span>` +
+             `<span class="tab-badges">${remoteBadge.html}${badges.join("")}</span>` +
              `</button>${actionHtml}</div>`;
     }).join("");
   } finally {
@@ -2345,7 +2371,7 @@ async function loadRepoTabs() {
       multiRepoMode = false;
       hubReposSnapshot = null;
       hubReposSeq = ++readySourceSeq;
-      renderSingleRepoTab();
+      renderSingleRepoTab(repos.length === 1 ? repos[0].remote_sessions : undefined);
       updateFavicon();
       return;
     }

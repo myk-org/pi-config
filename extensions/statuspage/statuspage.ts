@@ -36,7 +36,13 @@ import {
 } from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
-import { clearSettingsCache, getSetting, isRemoteHubMode, resolveSetting } from "../orchestrator/project-settings.js";
+import {
+  clearSettingsCache,
+  getRemoteHubConfig,
+  getSetting,
+  isRemoteHubMode,
+  resolveSetting,
+} from "../orchestrator/project-settings.js";
 import {
   buildDaemonQrTooltip,
   clearSlot,
@@ -90,10 +96,26 @@ export interface StatuspageInfoEvent {
   slug: string | null;
 }
 
+export interface StatuspageRemoteRepoEntry {
+  slug?: string;
+  label?: string;
+  repo_path?: string;
+}
+
+export interface StatuspageRemoteTarget {
+  host: string;
+  port: number;
+  url: string;
+}
+
 export interface StatuspageRegisterOptions {
   homeDir?: string;
   lockfilePath?: string;
   probeHealthFn?: (port: number, host?: string) => Promise<StatuspageHealth | null>;
+  fetchStatuspageReposFn?: (
+    port: number,
+    host?: string,
+  ) => Promise<StatuspageRemoteRepoEntry[] | null>;
   spawnServerFn?: (
     port: number,
     repoRoot: string | null,
@@ -255,6 +277,123 @@ export function probeStatuspageHealth(port: number, host = "127.0.0.1"): Promise
             /* invalid JSON */
           }
           finish(null);
+        });
+      },
+    );
+    req.on("error", () => finish(null));
+    req.on("timeout", () => {
+      req.destroy();
+      finish(null);
+    });
+    req.end();
+  });
+}
+
+/**
+ * Resolve the remote hub's Status Page target from `pi_ws_remote_url`.
+ *
+ * The hub's HTTP status page is served on `statuspage_port` on the same host as
+ * the configured WebSocket hub URL. Returns null for malformed URLs or ports.
+ */
+export function resolveRemoteStatuspageTarget(
+  remoteHubUrl: string,
+  statuspagePort: number,
+): StatuspageRemoteTarget | null {
+  const raw = String(remoteHubUrl || "").trim();
+  if (!raw || !Number.isInteger(statuspagePort) || statuspagePort <= 0 || statuspagePort > 65535) {
+    return null;
+  }
+  try {
+    const parsed = new URL(raw);
+    if (!["ws:", "wss:", "http:", "https:"].includes(parsed.protocol)) return null;
+    const host = parsed.hostname.replace(/^\[|\]$/g, "");
+    if (!host) return null;
+    return {
+      host,
+      port: statuspagePort,
+      url: buildStatuspageRepoUrl(statuspagePort, null, host),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Find the Status Page slug for a local git repo root in a hub's `/repos.json`
+ * payload. Prefers an exact `repo_path` match, then the slugified basename
+ * (matching `statuspage_server.py` slug normalization).
+ */
+export function resolveRegisteredStatuspageSlug(
+  repos: readonly StatuspageRemoteRepoEntry[] | null | undefined,
+  repoRoot: string,
+): string | null {
+  if (!Array.isArray(repos) || !repoRoot) return null;
+  const normalizedRoot = path.resolve(repoRoot);
+  const basenameSlug = slugifyRepoLabel(path.basename(normalizedRoot));
+  let basenameMatch: string | null = null;
+  for (const entry of repos) {
+    if (!entry || typeof entry !== "object") continue;
+    const slug = typeof entry.slug === "string" ? entry.slug.trim() : "";
+    if (!slug) continue;
+    const entryPath = typeof entry.repo_path === "string" ? entry.repo_path.trim() : "";
+    if (entryPath) {
+      try {
+        if (path.resolve(entryPath) === normalizedRoot) return slug;
+      } catch {
+        /* ignore malformed path */
+      }
+    }
+    if (slug === basenameSlug && !basenameMatch) basenameMatch = slug;
+  }
+  return basenameMatch;
+}
+
+/** Fetch a Status Page hub's registered repositories (`GET /repos.json`). */
+export function fetchStatuspageRepos(
+  port: number,
+  host = "127.0.0.1",
+  timeoutMs = HEALTH_PROBE_TIMEOUT_MS,
+): Promise<StatuspageRemoteRepoEntry[] | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (repos: StatuspageRemoteRepoEntry[] | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(repos);
+    };
+    const req = http.request(
+      {
+        hostname: host,
+        port,
+        path: "/repos.json",
+        method: "GET",
+        timeout: timeoutMs,
+        agent: false,
+      },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          if (body.length < 256 * 1024) body += chunk;
+        });
+        res.on("end", () => {
+          if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+            finish(null);
+            return;
+          }
+          try {
+            const parsed = JSON.parse(body);
+            const repos = Array.isArray(parsed?.repos) ? parsed.repos : null;
+            finish(
+              repos
+                ? repos.filter((entry: unknown): entry is StatuspageRemoteRepoEntry =>
+                    Boolean(entry && typeof entry === "object"),
+                  )
+                : null,
+            );
+          } catch {
+            finish(null);
+          }
         });
       },
     );
@@ -498,6 +637,16 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
       : registerRepoWithStatuspage(port, repoRoot, label, hostOverride ?? resolveProbeHost(lastCtx));
   const resolveRoot = opts.resolveRepoRootFn ?? findGitRepoRoot;
   const sleep = opts.sleepFn ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const fetchRemoteRepos = (port: number, host?: string) =>
+    opts.fetchStatuspageReposFn
+      ? opts.fetchStatuspageReposFn(port, host)
+      : fetchStatuspageRepos(port, host ?? "127.0.0.1");
+  const resolveRemoteTarget = (cwd: string): StatuspageRemoteTarget | null => {
+    if (!isRemoteHubMode(cwd)) return null;
+    const remote = getRemoteHubConfig(cwd);
+    if (!remote?.url) return null;
+    return resolveRemoteStatuspageTarget(remote.url, resolveConfiguredPort(lastCtx));
+  };
   const watchDir =
     opts.watchDirFn ??
     ((
@@ -574,11 +723,38 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
       const portSnapshot = activePort;
       const bindSnapshot = activeBind ?? resolveConfiguredBind(ctx);
       const slugSnapshot = activeSlug;
+      const remoteHub = isRemoteHubMode(getSpCwd(ctx));
       const url = buildStatuspageRepoUrl(portSnapshot, slugSnapshot, bindSnapshot);
       const label = hyperlink("status", url);
       setSlot("statuspage", ctx.ui.theme.fg("accent", label), ctx);
       setSlotTooltip("statuspage", (theme, termRows, termCols) => {
         const urlPath = slugSnapshot ? `/?repo=${encodeURIComponent(slugSnapshot)}` : "";
+        if (remoteHub) {
+          if (!theme) {
+            return {
+              title: "status",
+              lines: [url, `Remote hub status page (${bindSnapshot}:${portSnapshot})`],
+              maxWidth: Math.max(24, Math.min(78, url.length + 4)),
+              maxLines: 2,
+            };
+          }
+          const fg = (color: Parameters<typeof theme.fg>[0], text: string): string => {
+            try {
+              return theme.fg(color, text);
+            } catch {
+              return text;
+            }
+          };
+          return {
+            title: "status",
+            lines: [
+              fg("accent", url),
+              fg("dim", `Remote hub status page (${bindSnapshot}:${portSnapshot})`),
+            ],
+            maxWidth: Math.max(24, Math.min(78, url.length + 4)),
+            maxLines: 2,
+          };
+        }
         return buildDaemonQrTooltip({
           service: "status",
           settingKey: "statuspage_bind",
@@ -912,6 +1088,65 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     externalSyncPending = false;
   }
 
+  async function syncRemoteHubStatus(
+    ctx: any,
+    expectedGen: number,
+    epoch: number,
+    target: StatuspageRemoteTarget,
+  ): Promise<void> {
+    const cwd = getSpCwd(ctx);
+    const health = await probeHealth(target.port, target.host);
+    if (shutDown || expectedGen !== sessionGen || epoch !== stateEpoch) return;
+    if (!isLiveExtensionCtx(ctx) || !hasInteractiveTui(ctx) || !isStatuspageEnabled(ctx)) return;
+
+    if (!health?.ok) {
+      if (activePort !== null) {
+        log.info("statuspage_remote_sync_cleared", {
+          host: target.host,
+          port: target.port,
+          prevPort: activePort,
+          prevBind: activeBind,
+        });
+        clearActiveState(ctx);
+      }
+      return;
+    }
+
+    const repoRoot = resolveEligibleRepoRoot(cwd);
+    let nextSlug: string | null = null;
+    if (repoRoot) {
+      const repos = await fetchRemoteRepos(target.port, target.host);
+      if (shutDown || expectedGen !== sessionGen || epoch !== stateEpoch) return;
+      nextSlug = resolveRegisteredStatuspageSlug(repos, repoRoot);
+    }
+    if (!isLiveExtensionCtx(ctx) || !hasInteractiveTui(ctx) || !isStatuspageEnabled(ctx)) return;
+
+    const nextPid = health.pid ?? null;
+    const stateChanged =
+      activePort !== target.port ||
+      activeBind !== target.host ||
+      activeSlug !== nextSlug ||
+      activeCwd !== cwd ||
+      activePid !== nextPid ||
+      activeRegFailed;
+    activePort = target.port;
+    activeBind = target.host;
+    activeSlug = nextSlug;
+    activeCwd = cwd;
+    activePid = nextPid;
+    activeRegFailed = false;
+    if (stateChanged) {
+      log.info("statuspage_remote_sync_updated", {
+        host: target.host,
+        port: target.port,
+        slug: activeSlug,
+        repoRoot: repoRoot ?? null,
+      });
+      updateTuiSlot(ctx);
+      emitInfo();
+    }
+  }
+
   async function syncExternalStatus(expectedGen: number): Promise<void> {
     if (shutDown || expectedGen !== sessionGen) return;
     const ctx = lastCtx;
@@ -928,6 +1163,15 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     const epoch = stateEpoch;
     try {
       const cwd = getSpCwd(ctx);
+      if (isRemoteHubMode(cwd)) {
+        const target = resolveRemoteTarget(cwd);
+        if (!target) {
+          if (activePort !== null) clearActiveState(ctx);
+          return;
+        }
+        await syncRemoteHubStatus(ctx, expectedGen, epoch, target);
+        return;
+      }
       const running = await detectRunning();
       if (shutDown || expectedGen !== sessionGen || epoch !== stateEpoch) return;
       if (!isLiveExtensionCtx(ctx) || !hasInteractiveTui(ctx) || !isStatuspageEnabled(ctx)) return;
@@ -1043,14 +1287,17 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     stopExternalSync();
     if (shutDown || expectedGen !== sessionGen) return;
     if (!hasInteractiveTui(ctx)) return;
-    attachLockWatcher(expectedGen);
+    const remoteHub = isRemoteHubMode(getSpCwd(ctx));
+    if (!remoteHub) {
+      attachLockWatcher(expectedGen);
+    }
     if (livenessPollMs > 0) {
       livenessTimer = setInterval(() => {
         if (shutDown || expectedGen !== sessionGen) {
           stopExternalSync();
           return;
         }
-        if (!lockWatcher && fs.existsSync(path.dirname(lockfilePath))) {
+        if (!remoteHub && !lockWatcher && fs.existsSync(path.dirname(lockfilePath))) {
           attachLockWatcher(expectedGen);
         }
         void syncExternalStatus(expectedGen);
@@ -1113,8 +1360,17 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     lastCtx = ctx;
     const cwd = getSpCwd(ctx);
     if (isRemoteHubMode(cwd)) {
-      log.info("statuspage_sync_skipped_remote_hub_mode", { cwd });
-      clearActiveState(ctx);
+      log.info("statuspage_sync_remote_hub_mode", { cwd });
+      if (!isStatuspageEnabled(ctx)) {
+        clearActiveState(ctx);
+        return;
+      }
+      if (hasInteractiveTui(ctx)) {
+        startExternalSync(ctx, gen);
+        void syncExternalStatus(gen);
+      } else {
+        clearActiveState(ctx);
+      }
       return;
     }
     if (!isStatuspageEnabled(ctx)) return;

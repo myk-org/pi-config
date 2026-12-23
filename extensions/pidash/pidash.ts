@@ -358,6 +358,32 @@ function resolvePidashConnectHost(bind: string, env: NodeJS.ProcessEnv = process
   return resolveLocalProbeHost(bind);
 }
 
+/**
+ * Build the browser-facing PiDash URL for a remote hub from `pi_ws_remote_url`.
+ *
+ * In `remote_hub_mode` the PiDash UI is served by the hub, not by a local
+ * daemon, so the link must use the remote hub host (never a local bind/LAN IP).
+ */
+export function buildPidashRemoteHubDisplayUrl(remoteHubUrl: string | null | undefined): string | null {
+  const raw = String(remoteHubUrl || "").trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (!["ws:", "wss:", "http:", "https:"].includes(parsed.protocol)) return null;
+    const host = parsed.hostname.replace(/^\[|\]$/g, "");
+    if (!host) return null;
+    const secure = parsed.protocol === "wss:" || parsed.protocol === "https:";
+    const defaultPort = secure ? 443 : 80;
+    const port = parsed.port ? Number(parsed.port) : defaultPort;
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+    const protocol = secure ? "https:" : "http:";
+    const portSuffix = port === defaultPort ? "" : `:${port}`;
+    return `${protocol}//${formatHostForUrl(host)}${portSuffix}`;
+  } catch {
+    return null;
+  }
+}
+
 function spawnDaemon(
   port: number,
   bind = DEFAULT_BIND_ADDRESS,
@@ -1451,6 +1477,11 @@ export function registerPidash(
       : resolvePidashConnectHost(getPidashBind(ctx), registrationEnv);
   };
   const getPidashDisplayUrl = (port: number, ctx?: any): string => {
+    if (isRemoteHubMode(getPidashCwd(ctx))) {
+      const remoteUrl = resolveExplicitWsHubTarget(ctx)?.url ?? getRemoteHubConfig(getPidashCwd(ctx))?.url;
+      const remoteDisplay = buildPidashRemoteHubDisplayUrl(remoteUrl);
+      if (remoteDisplay) return remoteDisplay;
+    }
     if (explicitTestHost) {
       return parseBindAddress(explicitTestHost)
         ? resolveReachableUrl({ bind: explicitTestHost, port }).url

@@ -12,6 +12,8 @@ import {
   isInsideTempDir,
   readStatuspageLockfile,
   registerStatuspage,
+  resolveRegisteredStatuspageSlug,
+  resolveRemoteStatuspageTarget,
   slugifyRepoLabel,
   type StatuspageHealth,
 } from "../../../extensions/statuspage/statuspage.ts";
@@ -82,6 +84,7 @@ describe("extensions/statuspage", () => {
   let tmpDir: string;
   let origEnvEnable: string | undefined;
   let origEnvPort: string | undefined;
+  let origEnvRemoteUrl: string | undefined;
   let origSubagent: string | undefined;
   let origSupervisedPeer: string | undefined;
 
@@ -89,10 +92,12 @@ describe("extensions/statuspage", () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "statuspage-ext-test-"));
     origEnvEnable = process.env.PI_STATUSPAGE_ENABLE;
     origEnvPort = process.env.PI_STATUSPAGE_PORT;
+    origEnvRemoteUrl = process.env.PI_WS_REMOTE_URL;
     origSubagent = process.env.PI_SUBAGENT_CHILD;
     origSupervisedPeer = process.env.PI_COMS_SUPERVISED_PEER;
     delete process.env.PI_STATUSPAGE_ENABLE;
     delete process.env.PI_STATUSPAGE_PORT;
+    delete process.env.PI_WS_REMOTE_URL;
     delete process.env.PI_SUBAGENT_CHILD;
     delete process.env.PI_COMS_SUPERVISED_PEER;
     setGlobalSettingsPath(path.join(tmpDir, "global-settings.json"));
@@ -104,6 +109,8 @@ describe("extensions/statuspage", () => {
     else process.env.PI_STATUSPAGE_ENABLE = origEnvEnable;
     if (origEnvPort === undefined) delete process.env.PI_STATUSPAGE_PORT;
     else process.env.PI_STATUSPAGE_PORT = origEnvPort;
+    if (origEnvRemoteUrl === undefined) delete process.env.PI_WS_REMOTE_URL;
+    else process.env.PI_WS_REMOTE_URL = origEnvRemoteUrl;
     if (origSubagent === undefined) delete process.env.PI_SUBAGENT_CHILD;
     else process.env.PI_SUBAGENT_CHILD = origSubagent;
     if (origSupervisedPeer === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
@@ -1991,6 +1998,187 @@ describe("extensions/statuspage", () => {
 
       assert.equal(info.port, 47145);
       assert.ok(String(statuses.get("9b-statuspage") ?? "").includes("http://127.0.0.1:47145/?repo=acme-app"));
+    } finally {
+      onShutdown();
+    }
+  });
+
+  it("resolves the remote hub statuspage host from pi_ws_remote_url", () => {
+    const target = resolveRemoteStatuspageTarget("ws://192.168.10.198:19190/ws/peer", 47145);
+    assert.deepEqual(target, {
+      host: "192.168.10.198",
+      port: 47145,
+      url: "http://192.168.10.198:47145",
+    });
+    assert.equal(resolveRemoteStatuspageTarget("ftp://192.168.10.198/ws/peer", 47145), null);
+    assert.equal(resolveRemoteStatuspageTarget("not a url", 47145), null);
+  });
+
+  it("matches a registered remote repo slug by path or basename", () => {
+    const repos = [
+      { slug: "other", repo_path: "/srv/other" },
+      { slug: "docker-compose", repo_path: "/home/myakove/docker-compose" },
+    ];
+    assert.equal(
+      resolveRegisteredStatuspageSlug(repos, "/home/myakove/docker-compose"),
+      "docker-compose",
+    );
+    assert.equal(
+      resolveRegisteredStatuspageSlug([{ slug: "docker-compose", repo_path: "/srv/mirror" }], "/home/myakove/docker-compose"),
+      "docker-compose",
+    );
+    assert.equal(resolveRegisteredStatuspageSlug([], "/home/myakove/docker-compose"), null);
+  });
+
+  it("renders the remote hub statuspage link without spawning a local daemon", async () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "global-settings.json"),
+      JSON.stringify({
+        statuspage_enable: true,
+        statuspage_port: 47145,
+        pi_ws_remote_url: "ws://192.168.10.198:19190/ws/peer",
+      }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const { pi, handlers, emitted } = makeFakePi();
+    const probeCalls: Array<{ port: number; host?: string }> = [];
+    const repoCalls: Array<{ port: number; host?: string }> = [];
+    let spawned = 0;
+    let registered = 0;
+
+    registerStatuspage(pi, {
+      lockfilePath: path.join(tmpDir, "remote-sp.lock"),
+      livenessPollMs: 0,
+      probeHealthFn: async (port, host): Promise<StatuspageHealth | null> => {
+        probeCalls.push({ port, host });
+        return { ok: true, status: "ok", port, pid: 4242, hub: true, repos: 1 };
+      },
+      fetchStatuspageReposFn: async (port, host) => {
+        repoCalls.push({ port, host });
+        return [{ slug: "docker-compose", repo_path: "/home/myakove/docker-compose" }];
+      },
+      resolveRepoRootFn: () => "/home/myakove/docker-compose",
+      spawnServerFn: () => {
+        spawned++;
+      },
+      registerRepoFn: async () => {
+        registered++;
+        return { ok: true, slug: "docker-compose" };
+      },
+    });
+
+    const { ctx, statuses } = makeFakeCtx("/home/myakove/docker-compose");
+    const onStart = handlers.get("session_start")![0];
+    const onShutdown = handlers.get("session_shutdown")![0];
+    try {
+      const infoPromise = waitForInfoEvent(pi, (d) => d?.slug === "docker-compose");
+      onStart({ reason: "startup" }, ctx);
+      const info = await infoPromise;
+
+      assert.equal(info.url, "http://192.168.10.198:47145/?repo=docker-compose");
+      assert.deepEqual(probeCalls, [{ port: 47145, host: "192.168.10.198" }]);
+      assert.deepEqual(repoCalls, [{ port: 47145, host: "192.168.10.198" }]);
+      assert.equal(spawned, 0);
+      assert.equal(registered, 0);
+      assert.ok(
+        String(statuses.get("9b-statuspage") ?? "").includes(
+          "http://192.168.10.198:47145/?repo=docker-compose",
+        ),
+      );
+      assert.ok(
+        emitted.some(
+          (e) =>
+            e.name === "statuspage:info" &&
+            (e.data as any)?.url === "http://192.168.10.198:47145/?repo=docker-compose",
+        ),
+      );
+    } finally {
+      onShutdown();
+    }
+  });
+
+  it("links the remote hub root when the current repo is not registered", async () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "global-settings.json"),
+      JSON.stringify({
+        statuspage_enable: true,
+        statuspage_port: 47145,
+        pi_ws_remote_url: "ws://192.168.10.198:19190/ws/peer",
+      }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const { pi, handlers } = makeFakePi();
+    registerStatuspage(pi, {
+      lockfilePath: path.join(tmpDir, "remote-sp.lock"),
+      livenessPollMs: 0,
+      probeHealthFn: async (port): Promise<StatuspageHealth | null> => ({
+        ok: true,
+        status: "ok",
+        port,
+        pid: 4242,
+        hub: true,
+        repos: 0,
+      }),
+      fetchStatuspageReposFn: async () => [],
+      resolveRepoRootFn: () => "/home/myakove/docker-compose",
+    });
+
+    const { ctx, statuses } = makeFakeCtx("/home/myakove/docker-compose");
+    const onStart = handlers.get("session_start")![0];
+    const onShutdown = handlers.get("session_shutdown")![0];
+    try {
+      const infoPromise = waitForInfoEvent(pi, (d) => d?.port === 47145);
+      onStart({ reason: "startup" }, ctx);
+      const info = await infoPromise;
+
+      assert.equal(info.slug, null);
+      assert.equal(info.url, "http://192.168.10.198:47145");
+      assert.ok(String(statuses.get("9b-statuspage") ?? "").includes("http://192.168.10.198:47145"));
+    } finally {
+      onShutdown();
+    }
+  });
+
+  it("clears the remote hub statuspage link when the hub statuspage becomes unreachable", async () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "global-settings.json"),
+      JSON.stringify({
+        statuspage_enable: true,
+        statuspage_port: 47145,
+        pi_ws_remote_url: "ws://192.168.10.198:19190/ws/peer",
+      }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const { pi, handlers } = makeFakePi();
+    let healthy = true;
+    registerStatuspage(pi, {
+      lockfilePath: path.join(tmpDir, "remote-sp.lock"),
+      livenessPollMs: 10,
+      probeHealthFn: async (port): Promise<StatuspageHealth | null> =>
+        healthy ? { ok: true, status: "ok", port, pid: 4242, hub: true, repos: 0 } : null,
+      fetchStatuspageReposFn: async () => [],
+      resolveRepoRootFn: () => "/home/myakove/docker-compose",
+    });
+
+    const { ctx, statuses } = makeFakeCtx("/home/myakove/docker-compose");
+    const onStart = handlers.get("session_start")![0];
+    const onShutdown = handlers.get("session_shutdown")![0];
+    try {
+      const up = waitForInfoEvent(pi, (d) => d?.port === 47145);
+      onStart({ reason: "startup" }, ctx);
+      await up;
+      assert.ok(statuses.get("9b-statuspage"));
+
+      const cleared = waitForInfoEvent(pi, (d) => d === null);
+      healthy = false;
+      await cleared;
+      assert.equal(statuses.get("9b-statuspage"), undefined);
     } finally {
       onShutdown();
     }

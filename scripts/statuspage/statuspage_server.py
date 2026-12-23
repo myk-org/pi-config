@@ -1564,10 +1564,43 @@ def _read_status_snapshot(
     return stat_key, digest, generated_at
 
 
-def _repo_summary_entry(target: RepoTarget) -> dict[str, Any]:
+def _fetch_live_ws_sessions(timeout: float = 0.75) -> list[dict[str, Any]]:
+    """Fetch live pi-ws-server sessions once per /repos.json request; fall back to [] on error."""
+    try:
+        sessions = _load_statuspage_mod()._fetch_sessions_json(timeout=timeout)
+    except Exception as exc:
+        log.debug("live ws sessions fetch failed error=%s", exc)
+        return []
+    return [s for s in sessions if isinstance(s, dict)] if isinstance(sessions, list) else []
+
+
+def _normalize_remote_sessions(raw: Any) -> dict[str, Any]:
+    """Normalize a ``remote_sessions`` payload to ``{"count": int, "machines": list[str]}``."""
+    if not isinstance(raw, dict):
+        return {"count": 0, "machines": []}
+    raw_count = raw.get("count")
+    try:
+        count = max(0, int(raw_count)) if not isinstance(raw_count, bool) and raw_count is not None else 0
+    except (TypeError, ValueError):
+        count = 0
+    raw_machines = raw.get("machines")
+    machines = (
+        sorted({m.strip() for m in raw_machines if isinstance(m, str) and m.strip()})
+        if isinstance(raw_machines, list)
+        else []
+    )
+    return {"count": count, "machines": machines}
+
+
+def _repo_summary_entry(
+    target: RepoTarget,
+    *,
+    live_sessions: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     name = target.label
     summary: dict[str, Any] = {}
     generated_at = ""
+    raw_remote_sessions: Any = None
     status_path = target.out_dir / "status.json"
     if _unavailable_network_mount(status_path) is None and status_path.is_file():
         try:
@@ -1577,8 +1610,21 @@ def _repo_summary_entry(target: RepoTarget) -> dict[str, Any]:
                 raw_summary = data.get("summary")
                 summary = raw_summary if isinstance(raw_summary, dict) else {}
                 generated_at = str(data.get("generated_at") or "")
+                raw_remote_sessions = data.get("remote_sessions")
         except (OSError, json.JSONDecodeError):
             pass
+    if live_sessions is not None:
+        remote_sessions = _normalize_remote_sessions(
+            _load_statuspage_mod().match_remote_interactive_sessions(
+                live_sessions,
+                repo_path=target.repo_path,
+                slug=target.slug,
+                label=target.label,
+                name=name,
+            )
+        )
+    else:
+        remote_sessions = _normalize_remote_sessions(raw_remote_sessions)
     return {
         "slug": target.slug,
         "label": target.label,
@@ -1586,6 +1632,7 @@ def _repo_summary_entry(target: RepoTarget) -> dict[str, Any]:
         "path": str(target.repo_path),
         "generated_at": generated_at,
         "summary": summary,
+        "remote_sessions": remote_sessions,
         "index_url": f"/r/{target.slug}/index.html",
         "status_url": f"/r/{target.slug}/status.json",
         "refresh_url": f"/r/{target.slug}/refresh",
@@ -1614,6 +1661,7 @@ def _fallback_html(target: RepoTarget | None, *, has_ready: bool | None = None) 
         "scratch": [],
         "merged": [],
         "coms_peers": [],
+        "remote_sessions": {"count": 0, "machines": []},
         "open_issues": [],
         "stage": None,
         "attention": [],
@@ -2247,12 +2295,13 @@ class StatusPageHandler(BaseHTTPRequestHandler):
         if route == "/repos.json":
             self.server.prune_stale_targets()
             targets = self.server.snapshot_targets()
+            live_sessions = _fetch_live_ws_sessions()
             self._send_json(
                 200,
                 {
                     "multi": bool(self.server.multi_repo or self.server.hub_mode),
                     "hub": bool(self.server.hub_mode),
-                    "repos": [_repo_summary_entry(t) for t in targets],
+                    "repos": [_repo_summary_entry(t, live_sessions=live_sessions) for t in targets],
                     "auto_refresh": self.server.auto_refresh.snapshot(),
                 },
             )

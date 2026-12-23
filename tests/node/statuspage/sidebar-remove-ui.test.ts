@@ -30,6 +30,7 @@ interface RepoFixture {
   name: string;
   path: string;
   summary: { open: number; qodo_approved: number; failing_check: number; ready_for_user: number };
+  remote_sessions?: { count: number; machines: string[] };
 }
 
 function makeStatusPayload(repoName: string, prNumber?: number) {
@@ -385,6 +386,89 @@ describe("Status Page hub sidebar repo removal (#1677)", () => {
       );
     } finally {
       singleCtx.dom.window.close();
+    }
+  });
+
+  it("renders compact remote machine badge with tooltip when remote_sessions count is positive", async () => {
+    const ctx = mountHubDom({
+      repos: [
+        {
+          ...repoAlpha,
+          remote_sessions: { count: 1, machines: ["mediaserver"] },
+        },
+        repoBeta,
+      ],
+      statuses: {
+        alpha: makeStatusPayload("acme/alpha", 11),
+        beta: makeStatusPayload("acme/beta", 22),
+      },
+    });
+    try {
+      await flush();
+      const doc = ctx.dom.window.document;
+      const alphaTab = doc.querySelector('.repo-tab[data-repo-slug="alpha"]');
+      assert.ok(alphaTab);
+      const badge = alphaTab.querySelector('[data-repo-remote="true"]');
+      assert.ok(badge, "expected [data-repo-remote='true'] badge on alpha repo tab");
+      assert.equal(badge.textContent.trim(), "⇄ mediaserver");
+      assert.ok(badge.getAttribute("title")?.includes("mediaserver"));
+    } finally {
+      ctx.dom.window.close();
+    }
+  });
+
+  it("omits remote machine badge when remote_sessions count is zero", async () => {
+    const ctx = mountHubDom({
+      repos: [
+        {
+          ...repoAlpha,
+          remote_sessions: { count: 0, machines: [] },
+        },
+        repoBeta,
+      ],
+      statuses: {
+        alpha: makeStatusPayload("acme/alpha", 11),
+        beta: makeStatusPayload("acme/beta", 22),
+      },
+    });
+    try {
+      await flush();
+      const doc = ctx.dom.window.document;
+      const alphaTab = doc.querySelector('.repo-tab[data-repo-slug="alpha"]');
+      assert.ok(alphaTab);
+      assert.equal(alphaTab.querySelector("[data-repo-remote]"), null);
+    } finally {
+      ctx.dom.window.close();
+    }
+  });
+
+  it("formats multi-machine remote badge with overflow count in hub sidebar", async () => {
+    const ctx = mountHubDom({
+      repos: [
+        {
+          ...repoAlpha,
+          remote_sessions: { count: 3, machines: ["alpha", "beta"] },
+        },
+        repoBeta,
+      ],
+      statuses: {
+        alpha: makeStatusPayload("acme/alpha", 11),
+        beta: makeStatusPayload("acme/beta", 22),
+      },
+    });
+    try {
+      await flush();
+      const doc = ctx.dom.window.document;
+      const alphaTab = doc.querySelector('.repo-tab[data-repo-slug="alpha"]');
+      assert.ok(alphaTab);
+      const badge = alphaTab.querySelector('[data-repo-remote="true"]');
+      assert.ok(badge, "expected multi-machine remote badge");
+      assert.equal(badge.textContent.trim(), "⇄ alpha +1");
+      const title = badge.getAttribute("title") ?? "";
+      assert.ok(title.includes("alpha"), `expected alpha in tooltip: ${title}`);
+      assert.ok(title.includes("beta"), `expected beta in tooltip: ${title}`);
+    } finally {
+      ctx.dom.window.close();
     }
   });
 });

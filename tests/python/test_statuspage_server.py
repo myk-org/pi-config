@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import http.client
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
+from collections.abc import Generator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -883,3 +887,150 @@ def test_pidash_api_base_resolves_unified_bind(tmp_path: Path, monkeypatch: pyte
 
     (global_dir / "pidash.lock").write_text(json.dumps({"port": 19191, "bind": "0.0.0.0"}), encoding="utf-8")
     assert sp._pidash_api_base() == "http://127.0.0.1:19191"
+
+
+# --- /repos.json remote interactive session enrichment (#2074) ------------------------
+
+
+def _make_git_repo_target(root: Path, slug: str) -> Any:
+    repo_dir = root / slug
+    (repo_dir / ".git").mkdir(parents=True)
+    (repo_dir / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    out_dir = root / f"out-{slug}"
+    out_dir.mkdir(parents=True)
+    return sp_srv.RepoTarget(slug=slug, label=slug, repo_path=repo_dir, out_dir=out_dir)
+
+
+@contextlib.contextmanager
+def _running_hub_statuspage_server(targets: list[Any]) -> Generator[int]:
+    stop_event = threading.Event()
+    server = sp_srv.StatusPageHTTPServer(
+        ("127.0.0.1", 0),
+        sp_srv.StatusPageHandler,
+        targets=targets,
+        multi_repo=True,
+        stop_event=stop_event,
+        hub_mode=True,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.server_port
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _get_json(port: int, path: str) -> tuple[int, dict[str, Any]]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("GET", path, headers={"Host": f"127.0.0.1:{port}"})
+        resp = conn.getresponse()
+        body = json.loads(resp.read().decode("utf-8"))
+        return resp.status, body
+    finally:
+        conn.close()
+
+
+def test_repos_json_attaches_live_remote_sessions_to_matching_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock_path = _isolate_pi_ws_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("PI_WS_TOKEN", "live-token")
+    remote_target = _make_git_repo_target(tmp_path, "remote-repo")
+    local_target = _make_git_repo_target(tmp_path, "local-repo")
+
+    ws_server = _FakePiWsServer(
+        token="live-token",
+        sessions=[
+            {
+                "sessionId": "s-remote-1",
+                "remote": True,
+                "active": True,
+                "cwd": "/srv/projects/remote-repo",
+                "machine": "mediaserver",
+            },
+            {
+                "sessionId": "s-local-1",
+                "remote": False,
+                "active": True,
+                "cwd": str(local_target.repo_path),
+                "machine": "workstation",
+            },
+        ],
+        peers_by_project={},
+    ).start()
+    try:
+        ws_server.write_lockfile(lock_path)
+        with _running_hub_statuspage_server([remote_target, local_target]) as port:
+            status, payload = _get_json(port, "/repos.json")
+    finally:
+        ws_server.stop()
+
+    assert status == 200
+    by_slug = {repo["slug"]: repo for repo in payload["repos"]}
+    assert by_slug["remote-repo"]["remote_sessions"] == {"count": 1, "machines": ["mediaserver"]}
+    assert by_slug["local-repo"]["remote_sessions"] == {"count": 0, "machines": []}
+
+
+def test_repos_json_returns_empty_remote_sessions_when_pi_ws_unreachable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock_path = _isolate_pi_ws_env(monkeypatch, tmp_path)
+    target = _make_git_repo_target(tmp_path, "demo-repo")
+
+    ws_server = _FakePiWsServer(token="live-token", sessions=[], peers_by_project={}).start()
+    try:
+        ws_server.write_lockfile(lock_path)
+        ws_server.stop()
+        with _running_hub_statuspage_server([target]) as port:
+            status, payload = _get_json(port, "/repos.json")
+    finally:
+        ws_server.stop()
+
+    assert status == 200
+    assert payload["repos"][0]["remote_sessions"] == {"count": 0, "machines": []}
+
+
+@pytest.mark.parametrize(
+    ("raw_remote_sessions", "expected"),
+    [
+        pytest.param(
+            {"count": 2, "machines": [" zeta ", "alpha", "", "alpha"]},
+            {"count": 2, "machines": ["alpha", "zeta"]},
+            id="sorts-and-deduplicates-machines",
+        ),
+        pytest.param(
+            {"count": -3, "machines": "invalid"},
+            {"count": 0, "machines": []},
+            id="clamps-invalid-values",
+        ),
+        pytest.param(
+            None,
+            {"count": 0, "machines": []},
+            id="defaults-when-missing",
+        ),
+    ],
+)
+def test_repo_summary_entry_normalizes_status_json_remote_sessions(
+    tmp_path: Path, raw_remote_sessions: Any, expected: dict[str, Any]
+) -> None:
+    target = _make_git_repo_target(tmp_path, "summary-repo")
+    status_payload: dict[str, Any] = {"repo": "acme/summary-repo", "summary": {"open": 1}}
+    if raw_remote_sessions is not None:
+        status_payload["remote_sessions"] = raw_remote_sessions
+    (target.out_dir / "status.json").write_text(json.dumps(status_payload), encoding="utf-8")
+
+    entry = sp_srv._repo_summary_entry(target)
+    assert entry["remote_sessions"] == expected
+
+
+def test_single_repo_fallback_html_includes_default_remote_sessions(tmp_path: Path) -> None:
+    target = _make_git_repo_target(tmp_path, "single-repo")
+    html = sp_srv._fallback_html(target).decode("utf-8")
+    match = re.search(r"const INITIAL = (\{.*?\});", html)
+    assert match is not None
+    initial_data = json.loads(match.group(1))
+    assert initial_data["remote_sessions"] == {"count": 0, "machines": []}

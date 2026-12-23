@@ -389,7 +389,8 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
 
     const helloInfo = peerHelloMeta.get(peerSessionId);
     const isSupervisedPodmanPeer =
-      (helloInfo?.session.backend === "podman" && helloInfo?.session.supervised === true) || ctx.remoteCaller;
+      helloInfo?.session.backend === "podman" && helloInfo?.session.supervised === true;
+    const isSupervisedPeerHello = helloInfo?.session.supervised === true;
 
     if (parsed.type === "register") {
       const socketRef: PeerSocketRef = { connId, peerSessionId };
@@ -432,7 +433,13 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
             localhostOnly: true,
             ...(stampedRemoteParsed.subagentChild !== true ? { supervisedPeer: true } : {}),
           }
-        : stampedRemoteParsed;
+        : isSupervisedPeerHello
+          ? {
+              ...stampedRemoteParsed,
+              localhostOnly: true,
+              ...(stampedRemoteParsed.subagentChild !== true ? { supervisedPeer: true } : {}),
+            }
+          : stampedRemoteParsed;
 
       const piClient = registerPidashSession(piClients, socketRef, effectiveParsed, broadcastFromStateHelper);
       if (!piClient) return;
@@ -446,7 +453,14 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
       peerSessionToRuntimeId.set(peerSessionId, runtimeSid);
       runtimeIdToPeerSession.set(runtimeSid, peerSessionId);
 
-      log.info("runtime_session_registered", { sessionId: runtimeSid, peerSessionId, cwd: piClient.session.cwd });
+      log.info("runtime_session_registered", {
+        sessionId: runtimeSid,
+        peerSessionId,
+        cwd: piClient.session.cwd,
+        remote: piClient.session.remote === true,
+        supervisedPeer: piClient.session.supervisedPeer === true,
+        container: piClient.session.container === true,
+      });
 
       if (piClient.session.subagentChild !== true) {
         if (!piClient.replaying) {
@@ -696,7 +710,7 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
     }
 
     if (parsed.type === "settings-broadcast" && parsed.payload) {
-      if (isSupervisedPodmanPeer) {
+      if (isSupervisedPodmanPeer || isSupervisedPeerHello || ctx.remoteCaller) {
         log.warn("runtime_ignored_settings_broadcast_from_podman_or_remote", { sessionId: sid });
         return;
       }

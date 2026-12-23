@@ -5543,3 +5543,178 @@ def test_qodo_review_invokes_uvx_myk_pi_tools_latest(tmp_path: Path, monkeypatch
     assert result["approved"] is True
     assert result["threads_open"] == 0
     assert result["implemented"] == 1
+
+
+# ── Remote Interactive Session Matching (#2074) ───────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("session", "repo_kwargs"),
+    [
+        pytest.param(
+            {
+                "sessionId": "s-cwd",
+                "remote": True,
+                "active": True,
+                "cwd": "/srv/work/demo-repo",
+                "machine": "mediaserver",
+            },
+            {"repo_path": "/srv/work/demo-repo"},
+            id="exact-cwd",
+        ),
+        pytest.param(
+            {
+                "sessionId": "s-slug",
+                "remote": True,
+                "active": True,
+                "project": "srv__work__demo-repo",
+                "machine": "mediaserver",
+            },
+            {"repo_path": "/srv/work/demo-repo"},
+            id="project-slug",
+        ),
+        pytest.param(
+            {
+                "sessionId": "s-base",
+                "remote": True,
+                "active": True,
+                "cwd": "/remote/home/demo-repo",
+                "machine": "mediaserver",
+            },
+            {"repo_path": "/local/src/demo-repo", "slug": "demo-repo"},
+            id="repo-basename",
+        ),
+        pytest.param(
+            {
+                "sessionId": "s-name",
+                "remote": True,
+                "active": True,
+                "project": "home__peer__demo-repo",
+                "machine": "mediaserver",
+            },
+            {"name": "acme/demo-repo"},
+            id="project-tail-from-name",
+        ),
+    ],
+)
+def test_match_remote_interactive_sessions_matches_repo_identifier(
+    session: dict[str, Any], repo_kwargs: dict[str, str]
+) -> None:
+    result = sp.match_remote_interactive_sessions([session], **repo_kwargs)
+    assert result == {"count": 1, "machines": ["mediaserver"]}
+
+
+@pytest.mark.parametrize(
+    "session",
+    [
+        pytest.param(
+            {
+                "sessionId": "s-local-false",
+                "remote": False,
+                "active": True,
+                "cwd": "/srv/demo-repo",
+                "machine": "local",
+            },
+            id="remote-false",
+        ),
+        pytest.param(
+            {"sessionId": "s-local-missing", "active": True, "cwd": "/srv/demo-repo", "machine": "local"},
+            id="remote-missing",
+        ),
+        pytest.param(
+            {
+                "sessionId": "s-supervised",
+                "remote": True,
+                "active": True,
+                "supervised": True,
+                "cwd": "/srv/demo-repo",
+                "machine": "mediaserver",
+            },
+            id="supervised-true",
+        ),
+        pytest.param(
+            {
+                "sessionId": "s-supervised-peer",
+                "remote": True,
+                "active": True,
+                "supervisedPeer": True,
+                "cwd": "/srv/demo-repo",
+                "machine": "mediaserver",
+            },
+            id="supervised-peer-true",
+        ),
+        pytest.param(
+            {
+                "sessionId": "s-subagent",
+                "remote": True,
+                "active": True,
+                "subagentChild": True,
+                "cwd": "/srv/demo-repo",
+                "machine": "mediaserver",
+            },
+            id="subagent-child-true",
+        ),
+        pytest.param(
+            {
+                "sessionId": "s-inactive",
+                "remote": True,
+                "active": False,
+                "cwd": "/srv/demo-repo",
+                "machine": "mediaserver",
+            },
+            id="inactive",
+        ),
+    ],
+)
+def test_match_remote_interactive_sessions_excludes_ineligible_sessions(session: dict[str, Any]) -> None:
+    result = sp.match_remote_interactive_sessions([session], repo_path="/srv/demo-repo")
+    assert result == {"count": 0, "machines": []}
+
+
+def test_match_remote_interactive_sessions_deduplicates_session_ids() -> None:
+    sessions = [
+        {
+            "sessionId": "s-dup",
+            "remote": True,
+            "active": True,
+            "cwd": "/srv/demo-repo",
+            "machine": "mediaserver",
+        },
+        {
+            "sessionId": "s-dup",
+            "remote": True,
+            "active": True,
+            "cwd": "/srv/demo-repo",
+            "machine": "mediaserver",
+        },
+    ]
+    result = sp.match_remote_interactive_sessions(sessions, repo_path="/srv/demo-repo")
+    assert result == {"count": 1, "machines": ["mediaserver"]}
+
+
+def test_match_remote_interactive_sessions_sorts_unique_machines() -> None:
+    sessions = [
+        {
+            "sessionId": "s-1",
+            "remote": True,
+            "active": True,
+            "cwd": "/srv/demo-repo",
+            "machine": "zeta-box",
+        },
+        {
+            "sessionId": "s-2",
+            "remote": True,
+            "active": True,
+            "cwd": "/srv/demo-repo",
+            "machine": "alpha-box",
+        },
+        {
+            "sessionId": "s-3",
+            "remote": True,
+            "active": True,
+            "cwd": "/srv/demo-repo",
+            "machine": "zeta-box",
+        },
+    ]
+    result = sp.match_remote_interactive_sessions(sessions, repo_path="/srv/demo-repo")
+    assert result == {"count": 3, "machines": ["alpha-box", "zeta-box"]}
