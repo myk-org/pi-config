@@ -1222,4 +1222,145 @@ describe("isReadOnlyBashCommand", () => {
       assert.equal(isReadOnlyBashCommand(command), false, `expected unsafe command rejected: ${JSON.stringify(command)}`);
     }
   });
+
+  // ── Issue #2068: Quote-aware statement splitting ───────────────────────────
+
+  it("allows double-quoted alternations piped to read-only commands", () => {
+    assert.equal(isReadOnlyBashCommand('rg -n "SLOTS|dream" extensions/ | head -n 5'), true);
+    assert.equal(isReadOnlyBashCommand('grep -E "foo|bar" file'), true);
+    assert.equal(isReadOnlyBashCommand('git log --grep="a|b" --oneline -n 5'), true);
+    assert.equal(isReadOnlyBashCommand('rg -n "a;b&c&&d||e" extensions/'), true);
+  });
+
+  it("allows single-quoted shell metacharacters in read-only commands", () => {
+    assert.equal(isReadOnlyBashCommand("rg -n 'a|b;c&d' extensions/"), true);
+    assert.equal(isReadOnlyBashCommand("git log --grep='a|b;c'"), true);
+    assert.equal(isReadOnlyBashCommand("rg -n 'foo\\' extensions/"), true);
+  });
+
+  it("allows ANSI-C quoted shell metacharacters in read-only commands", () => {
+    assert.equal(isReadOnlyBashCommand("rg -n $'foo\\'bar|baz;qux&1' extensions/"), true);
+  });
+
+  it("allows escaped double quotes inside double-quoted alternations", () => {
+    assert.equal(isReadOnlyBashCommand('grep -E "foo\\"bar|baz" file'), true);
+    assert.equal(isReadOnlyBashCommand('rg "foo|\\\nbar" extensions/'), true);
+  });
+
+  it("allows unquoted backslash-escaped separators in read-only commands", () => {
+    assert.equal(isReadOnlyBashCommand("rg a\\|b file"), true);
+    assert.equal(isReadOnlyBashCommand("rg a\\;b file"), true);
+    assert.equal(isReadOnlyBashCommand("rg a\\&b file"), true);
+    assert.equal(isReadOnlyBashCommand('rg -n "SLOTS|dream" \\\n  extensions/'), true);
+  });
+
+  it("allows |& piping from quoted alternation to a read-only command", () => {
+    assert.equal(isReadOnlyBashCommand('rg "a|b" f |& head -n 5'), true);
+  });
+
+  it("blocks |& piping from quoted alternation to a mutating command", () => {
+    assert.equal(isReadOnlyBashCommand('rg "a|b" f |& tee out'), false);
+  });
+
+  it("allows benign fd duplications after quoted alternations", () => {
+    assert.equal(isReadOnlyBashCommand('rg "a|b" f 2>&1 | head -n 5'), true);
+    assert.equal(isReadOnlyBashCommand('rg "a|b" f &>/dev/null'), true);
+    assert.equal(isReadOnlyBashCommand('rg "a|b" f >| /dev/null'), true);
+    assert.equal(isReadOnlyBashCommand('rg "a|b" f <&0'), true);
+  });
+
+  it("blocks output redirections after quoted alternations", () => {
+    assert.equal(isReadOnlyBashCommand('rg "a|b" f &> out.txt'), false);
+    assert.equal(isReadOnlyBashCommand('rg "a|b" f &>> out.txt'), false);
+    assert.equal(isReadOnlyBashCommand('rg "a|b" f >| out.txt'), false);
+    assert.equal(isReadOnlyBashCommand('rg "a|b" f >& out.txt'), false);
+  });
+
+  it("blocks unquoted mutating pipe after quoted alternation", () => {
+    assert.equal(isReadOnlyBashCommand('rg "a|b" f | tee out'), false);
+  });
+
+  it("blocks unquoted mutating semicolon chain after quoted alternation", () => {
+    assert.equal(isReadOnlyBashCommand('rg "a|b" f; rm -rf x'), false);
+    assert.equal(isReadOnlyBashCommand('rg "a|b" f; touch x'), false);
+    assert.equal(isReadOnlyBashCommand('rg "foo\\\\" ; touch x'), false);
+  });
+
+  it("blocks unquoted mutating logical or background chain after quoted alternation", () => {
+    assert.equal(isReadOnlyBashCommand('rg "a|b" f && rm x'), false);
+    assert.equal(isReadOnlyBashCommand('rg "a|b" f || touch x'), false);
+    assert.equal(isReadOnlyBashCommand('rg "a|b" f & touch x'), false);
+  });
+
+  it("blocks command substitution inside double-quoted alternations", () => {
+    assert.equal(isReadOnlyBashCommand('rg "a|$(touch x)" f'), false);
+    assert.equal(isReadOnlyBashCommand('rg "a|`touch x`" f'), false);
+  });
+
+  it("fails closed on unterminated quotes", () => {
+    assert.equal(isReadOnlyBashCommand('rg "a|b ; touch x'), false);
+    assert.equal(isReadOnlyBashCommand("rg 'a|b ; touch x"), false);
+    assert.equal(isReadOnlyBashCommand("rg $'a|b\\' ; touch x"), false);
+    assert.equal(isReadOnlyBashCommand('rg "a|b\\"'), false);
+  });
+
+  it("allows quoted heredoc containing shell operators", () => {
+    assert.equal(isReadOnlyBashCommand("cat <<'EOF'\nfoo | bar; rm -rf /\n$(touch x)\nEOF"), true);
+  });
+
+  it("blocks expanding heredoc containing mutating command substitution", () => {
+    assert.equal(isReadOnlyBashCommand("cat <<EOF\n'$(touch x)'\nEOF"), false);
+  });
+
+  it("fails closed on unclosed heredoc", () => {
+    assert.equal(isReadOnlyBashCommand("cat <<'EOF'\nhello"), false);
+  });
+
+  it("allows subshell grouping around read-only quoted alternations", () => {
+    assert.equal(isReadOnlyBashCommand('(rg -n "SLOTS|dream" extensions/ | head -n 5)'), true);
+  });
+
+  it("blocks subshell grouping with output redirect or mutating command", () => {
+    assert.equal(isReadOnlyBashCommand('(rg "a|b" f) > out.txt'), false);
+    assert.equal(isReadOnlyBashCommand('(rg "a|b" f; touch x)'), false);
+    assert.equal(isReadOnlyBashCommand('(rg "a|b" f'), false);
+  });
+
+  it("blocks flag or redirect smuggling after escaped or ANSI-C quotes", () => {
+    assert.equal(isReadOnlyBashCommand('rg "foo\\"bar" --pre=sh file'), false);
+    assert.equal(isReadOnlyBashCommand("rg $'a\\'b' --pre=sh 'tail'"), false);
+    assert.equal(isReadOnlyBashCommand("rg $'a\\'b' > evil.txt 'tail'"), false);
+    assert.equal(isReadOnlyBashCommand("rg $'a\\'b' $(touch evil) 'tail'"), false);
+    assert.equal(isReadOnlyBashCommand("rg $'\\x2d\\x2dpre=sh' pat src/"), false);
+    assert.equal(isReadOnlyBashCommand('rg $"--pre=sh" pat src/'), false);
+    assert.equal(isReadOnlyBashCommand("echo $'a\\'<<EOF\n' ; touch evil\nEOF"), false);
+  });
+
+  it("allows quoted alternation bash command through registerMandatorySkills gate while skill is unread", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "team-workflow", requiredSkillContent("team-workflow"));
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
+    registerParent(pi);
+
+    const allowedRes = emit(
+      "tool_call",
+      { toolName: "bash", toolCallId: "tc-quoted-rg", input: { command: 'rg -n "SLOTS|dream" extensions/ | head -n 5' } },
+      { cwd },
+    );
+    assert.equal(allowedRes, undefined);
+  });
+
+  it("blocks mutating pipe after quoted alternation through registerMandatorySkills gate while skill is unread", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "team-workflow", requiredSkillContent("team-workflow"));
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
+    registerParent(pi);
+
+    const blockedRes = emit(
+      "tool_call",
+      { toolName: "bash", toolCallId: "tc-quoted-rg-tee", input: { command: 'rg -n "SLOTS|dream" extensions/ | tee out.txt' } },
+      { cwd },
+    );
+    assert.equal(blockedRes?.block, true);
+  });
 });

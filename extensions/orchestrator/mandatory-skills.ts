@@ -18,13 +18,7 @@ import {
   readFrontmatterBlock,
   REQUIRE_BEFORE_WORK_KEY,
 } from "../shared/skill-frontmatter.js";
-import {
-  extractCommandSubstitutionsPreservingQuotes,
-  maskQuotedRegions,
-  READ_ONLY_COMMANDS,
-  splitBashStatements,
-  tokenize,
-} from "./bash-policy.js";
+import { READ_ONLY_COMMANDS } from "./bash-policy.js";
 import { expandHomePath } from "./restricted-folders.js";
 import { skillsFromCommands, type RegisteredSkillInfo } from "./skill-maintenance.js";
 import { realpathNearestExisting, resolveMainCheckoutRoot } from "./utils.js";
@@ -42,6 +36,7 @@ export {
 const FRONTMATTER_CACHE_MAX = 256;
 const PENDING_READ_CALLS_MAX = 128;
 const MAX_BASH_RECURSION_DEPTH = 4;
+const MAX_BASH_SCAN_DEPTH = 32;
 
 const WORK_STARTING_TOOLS = new Set(["edit", "write", "subagent", "TaskCreate", "TaskBulkCreate"]);
 const SKILL_EDIT_TOOLS = new Set(["write", "edit", "multi_edit"]);
@@ -228,52 +223,880 @@ function normalizeCommandName(raw: string): string | null {
   return null;
 }
 
-/** Strip unquoted `#` comments, benign plumbing redirections, and input redirections so argv stays clean. */
-function stripUnquotedPlumbing(stmt: string): string {
-  let out = "";
-  let quote: "'" | '"' | null = null;
-  for (let i = 0; i < stmt.length; i++) {
-    const ch = stmt[i]!;
-    if (quote === "'") {
-      out += ch;
-      if (ch === "'") quote = null;
+// ── Quote- and escape-aware read-only bash parsing (fail-closed) ────────────
+
+function skipLineContinuation(s: string, i: number): number {
+  if (s[i] !== "\\") return 0;
+  if (s[i + 1] === "\n") return 2;
+  if (s[i + 1] === "\r" && s[i + 2] === "\n") return 3;
+  return 0;
+}
+
+function scanAnsiCQuoteEnd(s: string, openQuoteIdx: number): number | null {
+  let i = openQuoteIdx + 1;
+  while (i < s.length) {
+    const ch = s[i]!;
+    if (ch === "\\") {
+      if (i + 1 >= s.length) return null;
+      i += 2;
       continue;
     }
-    if (quote === '"') {
-      if (ch === "\\" && i + 1 < stmt.length) {
-        out += ch + stmt[i + 1]!;
-        i++;
+    if (ch === "'") return i;
+    i++;
+  }
+  return null;
+}
+
+function decodeAnsiCEscape(s: string, backslashIdx: number): { value: string; nextIdx: number } | null {
+  if (backslashIdx + 1 >= s.length) return null;
+  const esc = s[backslashIdx + 1]!;
+  switch (esc) {
+    case "a": return { value: "\x07", nextIdx: backslashIdx + 2 };
+    case "b": return { value: "\b", nextIdx: backslashIdx + 2 };
+    case "e":
+    case "E": return { value: "\x1b", nextIdx: backslashIdx + 2 };
+    case "f": return { value: "\f", nextIdx: backslashIdx + 2 };
+    case "n": return { value: "\n", nextIdx: backslashIdx + 2 };
+    case "r": return { value: "\r", nextIdx: backslashIdx + 2 };
+    case "t": return { value: "\t", nextIdx: backslashIdx + 2 };
+    case "v": return { value: "\v", nextIdx: backslashIdx + 2 };
+    case "\\":
+    case "'":
+    case '"':
+    case "?": return { value: esc, nextIdx: backslashIdx + 2 };
+    case "x": {
+      const m = /^[0-9a-fA-F]{1,2}/.exec(s.slice(backslashIdx + 2));
+      if (!m) return { value: "\\x", nextIdx: backslashIdx + 2 };
+      return { value: String.fromCodePoint(parseInt(m[0], 16)), nextIdx: backslashIdx + 2 + m[0].length };
+    }
+    case "u":
+    case "U": {
+      const maxDigits = esc === "u" ? 4 : 8;
+      const m = new RegExp(`^[0-9a-fA-F]{1,${maxDigits}}`).exec(s.slice(backslashIdx + 2));
+      if (!m) return { value: `\\${esc}`, nextIdx: backslashIdx + 2 };
+      const cp = parseInt(m[0], 16);
+      const value = cp <= 0x10ffff ? String.fromCodePoint(cp) : `\\${esc}${m[0]}`;
+      return { value, nextIdx: backslashIdx + 2 + m[0].length };
+    }
+    case "c": {
+      if (backslashIdx + 2 >= s.length) return null;
+      return { value: String.fromCharCode(s.charCodeAt(backslashIdx + 2) & 0x1f), nextIdx: backslashIdx + 3 };
+    }
+    default: {
+      if (esc >= "0" && esc <= "7") {
+        const m = /^[0-7]{1,3}/.exec(s.slice(backslashIdx + 1))!;
+        return { value: String.fromCharCode(parseInt(m[0], 8) & 0xff), nextIdx: backslashIdx + 1 + m[0].length };
+      }
+      return { value: `\\${esc}`, nextIdx: backslashIdx + 2 };
+    }
+  }
+}
+
+function scanBacktickEnd(
+  s: string,
+  openIdx: number,
+  inDoubleQuote: boolean,
+): { close: number; inner: string } | null {
+  let inner = "";
+  let i = openIdx + 1;
+  while (i < s.length) {
+    const ch = s[i]!;
+    if (ch === "\\") {
+      const cont = skipLineContinuation(s, i);
+      if (cont > 0) {
+        i += cont;
         continue;
       }
-      out += ch;
-      if (ch === '"') quote = null;
+      if (i + 1 >= s.length) return null;
+      const next = s[i + 1]!;
+      if (next === "$" || next === "`" || next === "\\" || (inDoubleQuote && next === '"')) {
+        inner += next;
+      } else {
+        inner += "\\" + next;
+      }
+      i += 2;
       continue;
     }
-    if (ch === "\\" && i + 1 < stmt.length) {
-      out += ch + stmt[i + 1]!;
+    if (ch === "`") return { close: i, inner };
+    inner += ch;
+    i++;
+  }
+  return null;
+}
+
+interface ShellAtomOptions {
+  outSubs?: string[];
+  allowInputProcSub?: boolean;
+  allowOutputProcSub?: boolean;
+  scanDepth?: number;
+}
+
+/**
+ * Scan one quoted or substitution atom starting at `i` (`$'...'`, `'...'`, `"..."`,
+ * `$((...))`, `$(...)`, `` `...` ``, `<(...)`, `>(...)`).
+ * Returns `{ end }` (inclusive), `null` if `s[i]` is not an atom start, or `"error"`
+ * if an atom started here but was unterminated or exceeded `MAX_BASH_SCAN_DEPTH`.
+ */
+function scanShellAtom(
+  s: string,
+  i: number,
+  opts: ShellAtomOptions = {},
+): { end: number } | null | "error" {
+  const ch = s[i]!;
+  const depth = opts.scanDepth ?? 0;
+
+  if (ch === "$" && s[i + 1] === "'") {
+    const close = scanAnsiCQuoteEnd(s, i + 1);
+    return close === null ? "error" : { end: close };
+  }
+  if (ch === "'") {
+    const close = s.indexOf("'", i + 1);
+    return close === -1 ? "error" : { end: close };
+  }
+  if (ch === '"') {
+    const close = scanDoubleQuoteEnd(s, i, opts.outSubs, depth);
+    return close === null ? "error" : { end: close };
+  }
+  if (ch === "$" && s[i + 1] === "(") {
+    const arith = tryScanArithmeticExpansion(s, i, opts.outSubs, depth);
+    if (arith === "error") return "error";
+    if (arith !== null) return { end: arith };
+    const close = scanBalancedSubstParen(s, i + 1, depth);
+    if (close === null) return "error";
+    opts.outSubs?.push(s.slice(i + 2, close));
+    return { end: close };
+  }
+  if (ch === "`") {
+    const bt = scanBacktickEnd(s, i, false);
+    if (bt === null) return "error";
+    opts.outSubs?.push(bt.inner);
+    return { end: bt.close };
+  }
+  if (opts.allowInputProcSub && ch === "<" && s[i + 1] === "(") {
+    const close = scanBalancedSubstParen(s, i + 1, depth);
+    if (close === null) return "error";
+    opts.outSubs?.push(s.slice(i + 2, close));
+    return { end: close };
+  }
+  if (opts.allowOutputProcSub && ch === ">" && s[i + 1] === "(") {
+    const close = scanBalancedSubstParen(s, i + 1, depth);
+    return close === null ? "error" : { end: close };
+  }
+  return null;
+}
+
+function scanBalancedSubstParen(s: string, openParenIdx: number, scanDepth = 0): number | null {
+  if (scanDepth > MAX_BASH_SCAN_DEPTH) return null;
+  let depth = 1;
+  let i = openParenIdx + 1;
+  let prevSepOrSpace = true;
+  while (i < s.length) {
+    const ch = s[i]!;
+    if (ch === "\\") {
+      const cont = skipLineContinuation(s, i);
+      if (cont > 0) {
+        i += cont;
+        continue;
+      }
+      if (i + 1 >= s.length) return null;
+      i += 2;
+      prevSepOrSpace = false;
+      continue;
+    }
+    if (ch === "#" && prevSepOrSpace) {
+      const nl = s.indexOf("\n", i);
+      if (nl === -1) return null;
+      i = nl + 1;
+      prevSepOrSpace = true;
+      continue;
+    }
+    const atom = scanShellAtom(s, i, { allowInputProcSub: true, allowOutputProcSub: true, scanDepth: scanDepth + 1 });
+    if (atom === "error") return null;
+    if (atom !== null) {
+      i = atom.end + 1;
+      prevSepOrSpace = false;
+      continue;
+    }
+    if (ch === "(") {
+      depth++;
+      i++;
+      prevSepOrSpace = true;
+      continue;
+    }
+    if (ch === ")") {
+      depth--;
+      if (depth === 0) return i;
+      i++;
+      prevSepOrSpace = true;
+      continue;
+    }
+    prevSepOrSpace = ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === ";" || ch === "|" || ch === "&";
+    i++;
+  }
+  return null;
+}
+
+function scanArithmeticSubstitutions(
+  expr: string,
+  outSubs: string[],
+  scanDepth: number,
+): boolean {
+  if (scanDepth > MAX_BASH_SCAN_DEPTH) return false;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i]!;
+    if (ch === "\\") {
+      const cont = skipLineContinuation(expr, i);
+      if (cont > 0) {
+        i += cont - 1;
+        continue;
+      }
+      if (i + 1 >= expr.length) return false;
       i++;
       continue;
     }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      out += ch;
+    const atom = scanShellAtom(expr, i, { outSubs, scanDepth: scanDepth + 1 });
+    if (atom === "error") return false;
+    if (atom !== null) i = atom.end;
+  }
+  return true;
+}
+
+function tryScanArithmeticExpansion(
+  s: string,
+  dollarIdx: number,
+  outSubs: string[] | undefined,
+  scanDepth: number,
+): number | null | "error" {
+  if (s[dollarIdx + 1] !== "(" || s[dollarIdx + 2] !== "(") return null;
+  if (scanDepth > MAX_BASH_SCAN_DEPTH) return "error";
+  const outerClose = scanBalancedSubstParen(s, dollarIdx + 1, scanDepth + 1);
+  const innerClose = scanBalancedSubstParen(s, dollarIdx + 2, scanDepth + 1);
+  if (outerClose === null || innerClose !== outerClose - 1) return null;
+  if (outSubs) {
+    const expr = s.slice(dollarIdx + 3, innerClose);
+    if ((expr.includes("$(") || expr.includes("`")) && !scanArithmeticSubstitutions(expr, outSubs, scanDepth + 1)) {
+      return "error";
+    }
+  }
+  return outerClose;
+}
+
+function scanDoubleQuoteEnd(
+  s: string,
+  openQuoteIdx: number,
+  outSubs?: string[],
+  scanDepth = 0,
+): number | null {
+  if (scanDepth > MAX_BASH_SCAN_DEPTH) return null;
+  let i = openQuoteIdx + 1;
+  while (i < s.length) {
+    const ch = s[i]!;
+    if (ch === "\\") {
+      const cont = skipLineContinuation(s, i);
+      if (cont > 0) {
+        i += cont;
+        continue;
+      }
+      if (i + 1 >= s.length) return null;
+      i += 2;
       continue;
     }
-    if (ch === "#" && (i === 0 || stmt[i - 1] === " " || stmt[i - 1] === "\t")) {
+    if (ch === "$" && s[i + 1] === "(") {
+      const arith = tryScanArithmeticExpansion(s, i, outSubs, scanDepth + 1);
+      if (arith === "error") return null;
+      if (arith !== null) {
+        i = arith + 1;
+        continue;
+      }
+      const close = scanBalancedSubstParen(s, i + 1, scanDepth + 1);
+      if (close === null) return null;
+      outSubs?.push(s.slice(i + 2, close));
+      i = close + 1;
+      continue;
+    }
+    if (ch === "`") {
+      const bt = scanBacktickEnd(s, i, true);
+      if (bt === null) return null;
+      outSubs?.push(bt.inner);
+      i = bt.close + 1;
+      continue;
+    }
+    if (ch === '"') return i;
+    i++;
+  }
+  return null;
+}
+
+function extractExpandingHeredocSubstitutions(body: string): string[] | null {
+  const subs: string[] = [];
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i]!;
+    if (ch === "\\") {
+      const cont = skipLineContinuation(body, i);
+      if (cont > 0) {
+        i += cont - 1;
+        continue;
+      }
+      if (i + 1 < body.length) {
+        const next = body[i + 1]!;
+        if (next === "$" || next === "`" || next === "\\") {
+          i++;
+          continue;
+        }
+      }
+      continue;
+    }
+    if (ch === "$" && body[i + 1] === "(") {
+      const arith = tryScanArithmeticExpansion(body, i, subs, 1);
+      if (arith === "error") return null;
+      if (arith !== null) {
+        i = arith;
+        continue;
+      }
+      const close = scanBalancedSubstParen(body, i + 1, 1);
+      if (close === null) return null;
+      subs.push(body.slice(i + 2, close));
+      i = close;
+      continue;
+    }
+    if (ch === "`") {
+      const bt = scanBacktickEnd(body, i, false);
+      if (bt === null) return null;
+      subs.push(bt.inner);
+      i = bt.close;
+      continue;
+    }
+  }
+  return subs;
+}
+
+interface ReadOnlyHeredocSpec {
+  delim: string;
+  stripTabs: boolean;
+  expand: boolean;
+}
+
+function parseHeredocOpener(
+  s: string,
+  startIdx: number,
+): { spec: ReadOnlyHeredocSpec; endIdx: number } | null {
+  let i = startIdx + 2;
+  let stripTabs = false;
+  if (s[i] === "-") {
+    stripTabs = true;
+    i++;
+  }
+  while (i < s.length && (s[i] === " " || s[i] === "\t")) i++;
+  let delim = "";
+  let wasQuoted = false;
+  while (i < s.length) {
+    const ch = s[i]!;
+    if (/[\s;|&<>()]/.test(ch)) break;
+    if (ch === "'") {
+      const close = s.indexOf("'", i + 1);
+      if (close === -1) return null;
+      delim += s.slice(i + 1, close);
+      wasQuoted = true;
+      i = close + 1;
+      continue;
+    }
+    if (ch === '"') {
+      wasQuoted = true;
+      i++;
+      let closed = false;
+      while (i < s.length) {
+        const dc = s[i]!;
+        if (dc === "\\" && i + 1 < s.length && (s[i + 1] === '"' || s[i + 1] === "\\" || s[i + 1] === "$" || s[i + 1] === "`")) {
+          delim += s[i + 1]!;
+          i += 2;
+          continue;
+        }
+        if (dc === '"') {
+          closed = true;
+          i++;
+          break;
+        }
+        delim += dc;
+        i++;
+      }
+      if (!closed) return null;
+      continue;
+    }
+    if (ch === "\\") {
+      if (i + 1 >= s.length) return null;
+      wasQuoted = true;
+      delim += s[i + 1]!;
+      i += 2;
+      continue;
+    }
+    delim += ch;
+    i++;
+  }
+  if (!delim) return null;
+  return { spec: { delim, stripTabs, expand: !wasQuoted }, endIdx: i };
+}
+
+function stripReadOnlyHeredocs(
+  command: string,
+): { stripped: string; heredocSubs: string[] } | null {
+  if (!command.includes("<<")) return { stripped: command, heredocSubs: [] };
+  let out = "";
+  const heredocSubs: string[] = [];
+  const pending: ReadOnlyHeredocSpec[] = [];
+  let prevSepOrSpace = true;
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (ch === "\\") {
+      const cont = skipLineContinuation(command, i);
+      if (cont > 0) {
+        i += cont - 1;
+        continue;
+      }
+      if (i + 1 >= command.length) return null;
+      out += command.slice(i, i + 2);
+      i++;
+      prevSepOrSpace = false;
+      continue;
+    }
+    if (ch === "#" && prevSepOrSpace) {
+      const nl = command.indexOf("\n", i);
+      if (nl === -1) break;
+      i = nl - 1;
+      continue;
+    }
+    const atom = scanShellAtom(command, i, { allowInputProcSub: true, allowOutputProcSub: true });
+    if (atom === "error") return null;
+    if (atom !== null) {
+      out += command.slice(i, atom.end + 1);
+      i = atom.end;
+      prevSepOrSpace = false;
+      continue;
+    }
+    if (ch === "<" && command[i + 1] === "<" && command[i + 2] === "<") {
+      out += "<<<";
+      i += 2;
+      prevSepOrSpace = false;
+      continue;
+    }
+    if (ch === "<" && command[i + 1] === "<") {
+      const parsed = parseHeredocOpener(command, i);
+      if (!parsed) return null;
+      pending.push(parsed.spec);
+      out += " ";
+      i = parsed.endIdx - 1;
+      prevSepOrSpace = true;
+      continue;
+    }
+    if (ch === "\n" && pending.length > 0) {
+      out += "\n";
+      let cursor = i + 1;
+      for (const spec of pending) {
+        const lines: string[] = [];
+        let closed = false;
+        while (cursor <= command.length) {
+          if (cursor === command.length) break;
+          const nl = command.indexOf("\n", cursor);
+          const rawLine = nl === -1 ? command.slice(cursor) : command.slice(cursor, nl);
+          const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+          cursor = nl === -1 ? command.length : nl + 1;
+          const candidate = spec.stripTabs ? line.replace(/^\t+/, "") : line;
+          if (candidate === spec.delim) {
+            closed = true;
+            break;
+          }
+          lines.push(line);
+        }
+        if (!closed) return null;
+        if (spec.expand && lines.length > 0) {
+          const bodyText = lines.join("\n");
+          if (bodyText.includes("$(") || bodyText.includes("`")) {
+            const subs = extractExpandingHeredocSubstitutions(bodyText);
+            if (!subs) return null;
+            heredocSubs.push(...subs);
+          }
+        }
+      }
+      pending.length = 0;
+      i = cursor - 1;
+      prevSepOrSpace = true;
+      continue;
+    }
+    out += ch;
+    prevSepOrSpace = ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === ";" || ch === "|" || ch === "&" || ch === "(" || ch === ")";
+  }
+
+  if (pending.length > 0) return null;
+  return { stripped: out, heredocSubs };
+}
+
+/**
+ * Quote- and escape-aware statement splitter for read-only bash classification.
+ *
+ * Returns `null` (fail closed) on unterminated quotes/escapes/substitutions,
+ * unclosed heredocs, unbalanced subshell parens, or output process substitutions `>(...)`.
+ */
+function parseReadOnlyBashCommand(
+  command: string,
+): { statements: string[]; substitutions: string[] } | null {
+  const heredoc = stripReadOnlyHeredocs(command);
+  if (!heredoc) {
+    log.debug("mandatory_skills_bash_fail_closed", { reason: "invalid_or_unclosed_heredoc" });
+    return null;
+  }
+
+  const input = heredoc.stripped;
+  const statements: string[] = [];
+  const substitutions: string[] = [...heredoc.heredocSubs];
+  let current = "";
+  let atCommandStart = true;
+  let subshellDepth = 0;
+  let prevSepOrSpace = true;
+
+  const flush = (): void => {
+    const trimmed = current.trim();
+    if (trimmed) statements.push(trimmed);
+    current = "";
+    atCommandStart = true;
+    prevSepOrSpace = true;
+  };
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+
+    if (ch === "\\") {
+      const cont = skipLineContinuation(input, i);
+      if (cont > 0) {
+        i += cont - 1;
+        continue;
+      }
+      if (i + 1 >= input.length) {
+        log.debug("mandatory_skills_bash_fail_closed", { reason: "trailing_backslash" });
+        return null;
+      }
+      current += input.slice(i, i + 2);
+      i++;
+      atCommandStart = false;
+      prevSepOrSpace = false;
+      continue;
+    }
+
+    if (ch === "#" && prevSepOrSpace) {
+      const nl = input.indexOf("\n", i);
+      if (nl === -1) break;
+      i = nl - 1;
+      continue;
+    }
+
+    if (ch === ">" && input[i + 1] === "(") {
+      log.debug("mandatory_skills_bash_fail_closed", { reason: "output_process_subst" });
+      return null;
+    }
+
+    const atom = scanShellAtom(input, i, { outSubs: substitutions, allowInputProcSub: true });
+    if (atom === "error") {
+      log.debug("mandatory_skills_bash_fail_closed", { reason: "unterminated_quote_or_subst" });
+      return null;
+    }
+    if (atom !== null) {
+      current += input.slice(i, atom.end + 1);
+      i = atom.end;
+      atCommandStart = false;
+      prevSepOrSpace = false;
+      continue;
+    }
+
+    // Keep redirection operators containing `&` or `|` intact inside the statement
+    if (ch === ">" && (input[i + 1] === "&" || input[i + 1] === "|")) {
+      current += input.slice(i, i + 2);
+      i++;
+      atCommandStart = false;
+      prevSepOrSpace = false;
+      continue;
+    }
+    if (ch === "<" && input[i + 1] === "&") {
+      current += "<&";
+      i++;
+      atCommandStart = false;
+      prevSepOrSpace = false;
+      continue;
+    }
+    if (ch === "&" && input[i + 1] === ">") {
+      if (input[i + 2] === ">") {
+        current += "&>>";
+        i += 2;
+      } else {
+        current += "&>";
+        i++;
+      }
+      atCommandStart = false;
+      prevSepOrSpace = false;
+      continue;
+    }
+
+    // Unquoted statement & pipe separators
+    if (ch === "\n" || ch === "\r" || ch === ";") {
+      flush();
+      continue;
+    }
+    if (ch === "&" && input[i + 1] === "&") {
+      flush();
+      i++;
+      continue;
+    }
+    if (ch === "|" && (input[i + 1] === "|" || input[i + 1] === "&")) {
+      flush();
+      i++;
+      continue;
+    }
+    if (ch === "|" || ch === "&") {
+      flush();
+      continue;
+    }
+
+    // Strip balanced unquoted subshell grouping parens at command position
+    if (ch === "(" && atCommandStart && input[i + 1] !== "(") {
+      subshellDepth++;
+      current += " ";
+      atCommandStart = true;
+      prevSepOrSpace = true;
+      continue;
+    }
+    if (ch === ")" && subshellDepth > 0) {
+      subshellDepth--;
+      current += " ";
+      atCommandStart = false;
+      prevSepOrSpace = true;
+      continue;
+    }
+
+    if (ch === " " || ch === "\t") {
+      current += ch;
+      if (current.trim() === "!") atCommandStart = true;
+      prevSepOrSpace = true;
+      continue;
+    }
+
+    current += ch;
+    atCommandStart = false;
+    prevSepOrSpace = false;
+  }
+
+  if (subshellDepth > 0) {
+    log.debug("mandatory_skills_bash_fail_closed", { reason: "unclosed_subshell_paren" });
+    return null;
+  }
+  flush();
+  return { statements, substitutions };
+}
+
+/** Mask quoted regions, substitutions, and escaped chars so only unquoted shell operators remain. */
+function maskReadOnlyQuotedRegions(stmt: string): string | null {
+  let out = "";
+  let prevSepOrSpace = true;
+  for (let i = 0; i < stmt.length; i++) {
+    const ch = stmt[i]!;
+    if (ch === "\\") {
+      const cont = skipLineContinuation(stmt, i);
+      if (cont > 0) {
+        i += cont - 1;
+        continue;
+      }
+      if (i + 1 >= stmt.length) return null;
+      out += "_";
+      i++;
+      prevSepOrSpace = false;
+      continue;
+    }
+    if (ch === "#" && prevSepOrSpace) {
+      break;
+    }
+    const atom = scanShellAtom(stmt, i, { allowInputProcSub: true });
+    if (atom === "error") return null;
+    if (atom !== null) {
+      out += "_";
+      i = atom.end;
+      prevSepOrSpace = false;
+      continue;
+    }
+    out += ch;
+    prevSepOrSpace = ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === ";" || ch === "|" || ch === "&";
+  }
+  return out;
+}
+
+/** Quote- and escape-aware tokenizer for a single read-only statement (fail-closed on bad quotes). */
+function tokenizeReadOnlyStatement(text: string): string[] | null {
+  const tokens: string[] = [];
+  let current = "";
+  let has = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === "\\") {
+      const cont = skipLineContinuation(text, i);
+      if (cont > 0) {
+        i += cont - 1;
+        continue;
+      }
+      if (i + 1 >= text.length) return null;
+      current += text[i + 1]!;
+      has = true;
+      i++;
+      continue;
+    }
+    if (ch === "$" && text[i + 1] === "'") {
+      has = true;
+      i += 2;
+      let closed = false;
+      while (i < text.length) {
+        const sc = text[i]!;
+        if (sc === "\\") {
+          const decoded = decodeAnsiCEscape(text, i);
+          if (!decoded) return null;
+          current += decoded.value;
+          i = decoded.nextIdx;
+          continue;
+        }
+        if (sc === "'") {
+          closed = true;
+          break;
+        }
+        current += sc;
+        i++;
+      }
+      if (!closed) return null;
+      continue;
+    }
+    if (ch === "'") {
+      const close = text.indexOf("'", i + 1);
+      if (close === -1) return null;
+      current += text.slice(i + 1, close);
+      has = true;
+      i = close;
+      continue;
+    }
+    if (ch === '"' || (ch === "$" && text[i + 1] === '"')) {
+      has = true;
+      if (ch === "$") i++;
+      i++;
+      let closed = false;
+      while (i < text.length) {
+        const dc = text[i]!;
+        if (dc === "\\") {
+          const cont = skipLineContinuation(text, i);
+          if (cont > 0) {
+            i += cont;
+            continue;
+          }
+          if (i + 1 >= text.length) return null;
+          const next = text[i + 1]!;
+          if (next === '"' || next === "\\" || next === "$" || next === "`") {
+            current += next;
+            i += 2;
+            continue;
+          }
+          current += "\\";
+          i++;
+          continue;
+        }
+        if (dc === "$" && text[i + 1] === "(") {
+          const close = scanBalancedSubstParen(text, i + 1);
+          if (close === null) return null;
+          current += text.slice(i, close + 1);
+          i = close + 1;
+          continue;
+        }
+        if (dc === "`") {
+          const bt = scanBacktickEnd(text, i, true);
+          if (bt === null) return null;
+          current += text.slice(i, bt.close + 1);
+          i = bt.close + 1;
+          continue;
+        }
+        if (dc === '"') {
+          closed = true;
+          break;
+        }
+        current += dc;
+        i++;
+      }
+      if (!closed) return null;
+      continue;
+    }
+    if ((ch === "$" || ch === "<") && text[i + 1] === "(") {
+      const close = scanBalancedSubstParen(text, i + 1);
+      if (close === null) return null;
+      current += text.slice(i, close + 1);
+      has = true;
+      i = close;
+      continue;
+    }
+    if (ch === "`") {
+      const bt = scanBacktickEnd(text, i, false);
+      if (bt === null) return null;
+      current += text.slice(i, bt.close + 1);
+      has = true;
+      i = bt.close;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (has) tokens.push(current);
+      current = "";
+      has = false;
+      continue;
+    }
+    current += ch;
+    has = true;
+  }
+
+  if (has) tokens.push(current);
+  return tokens;
+}
+
+/** Strip unquoted `#` comments, benign plumbing redirections, and input redirections so argv stays clean. */
+function stripUnquotedPlumbing(stmt: string): string {
+  let out = "";
+  let prevSepOrSpace = true;
+  for (let i = 0; i < stmt.length; i++) {
+    const ch = stmt[i]!;
+    if (ch === "\\") {
+      const cont = skipLineContinuation(stmt, i);
+      if (cont > 0) {
+        i += cont - 1;
+        continue;
+      }
+      if (i + 1 < stmt.length) {
+        out += stmt.slice(i, i + 2);
+        i++;
+        prevSepOrSpace = false;
+        continue;
+      }
+    }
+    const atom = scanShellAtom(stmt, i, { allowInputProcSub: true });
+    if (atom !== null && atom !== "error") {
+      out += stmt.slice(i, atom.end + 1);
+      i = atom.end;
+      prevSepOrSpace = false;
+      continue;
+    }
+    if (ch === "#" && prevSepOrSpace) {
       break;
     }
 
     const rest = stmt.slice(i);
-    const dupMatch = /^\d*>&\d+(?=$|[\s;|&])/.exec(rest);
+    const dupMatch = /^\d*(?:>&|<&)\d+(?=$|[\s;|&])/.exec(rest);
     if (dupMatch) {
       out += " ";
       i += dupMatch[0].length - 1;
+      prevSepOrSpace = true;
       continue;
     }
     const devNullMatch = /^\d*(?:>{1,2}|&>|>\|\s*)\s*\/dev\/null(?=$|[\s;|&])/.exec(rest);
     if (devNullMatch) {
       out += " ";
       i += devNullMatch[0].length - 1;
+      prevSepOrSpace = true;
       continue;
     }
     const inRedirMatch = /^\d*<(?!<)(?!&)(?!\()/.exec(rest);
@@ -282,21 +1105,15 @@ function stripUnquotedPlumbing(stmt: string): string {
       i += inRedirMatch[0].length;
       while (i < stmt.length && (stmt[i] === " " || stmt[i] === "\t")) i++;
       // Skip the input filename token (respecting quotes)
-      let fQuote: "'" | '"' | null = null;
       while (i < stmt.length) {
         const fc = stmt[i]!;
-        if (fQuote) {
-          if (fQuote === '"' && fc === "\\" && i + 1 < stmt.length) {
-            i += 2;
-            continue;
-          }
-          if (fc === fQuote) fQuote = null;
-          i++;
-          continue;
+        const fAtom = scanShellAtom(stmt, i);
+        if (fAtom === "error") {
+          i = stmt.length;
+          break;
         }
-        if (fc === "'" || fc === '"') {
-          fQuote = fc;
-          i++;
+        if (fAtom !== null) {
+          i = fAtom.end + 1;
           continue;
         }
         if (fc === "\\" && i + 1 < stmt.length) {
@@ -307,10 +1124,12 @@ function stripUnquotedPlumbing(stmt: string): string {
         i++;
       }
       i--;
+      prevSepOrSpace = true;
       continue;
     }
 
     out += ch;
+    prevSepOrSpace = ch === " " || ch === "\t";
   }
   return out;
 }
@@ -961,7 +1780,9 @@ function isReadOnlyExtraCommand(cmd: string, args: readonly string[]): boolean {
 }
 
 function isReadOnlyStatement(stmt: string): boolean {
-  let masked = maskQuotedRegions(stmt).replace(/(^|[ \t])#[^\n]*$/, "$1");
+  const rawMasked = maskReadOnlyQuotedRegions(stmt);
+  if (rawMasked === null) return false;
+  let masked = rawMasked.replace(/(^|[ \t])#[^\n]*$/, "$1");
   if (!masked.trim()) return true;
 
   // Strip ONLY benign plumbing redirections (fd dups & /dev/null targets)
@@ -974,7 +1795,8 @@ function isReadOnlyStatement(stmt: string): boolean {
   const cleaned = stripUnquotedPlumbing(stmt).trim();
   if (!cleaned) return true;
 
-  const tokens = tokenize(cleaned);
+  const tokens = tokenizeReadOnlyStatement(cleaned);
+  if (!tokens) return false;
   let idx = 0;
 
   while (idx < tokens.length) {
@@ -1163,24 +1985,14 @@ export function isReadOnlyBashCommand(command: string, depth = 0): boolean {
   if (!command || !command.trim()) return true;
   if (depth > MAX_BASH_RECURSION_DEPTH) return false;
 
-  const maskedFull = maskQuotedRegions(command);
-  if (/>\s*\(/.test(maskedFull)) return false;
+  const parsed = parseReadOnlyBashCommand(command);
+  if (!parsed) return false;
 
-  const substitutions = extractCommandSubstitutionsPreservingQuotes(command);
-  for (const sub of substitutions) {
+  for (const sub of parsed.substitutions) {
     if (!isReadOnlyBashCommand(sub, depth + 1)) return false;
   }
 
-  // Unquoted heredocs expand substitutions even inside single quotes.
-  if (/(?:^|[\s;|&])<<-?[ \t]*[^'"\\\s<]/.test(maskedFull)) {
-    const heredocSubs = extractCommandSubstitutionsPreservingQuotes(command, false);
-    for (const sub of heredocSubs) {
-      if (!isReadOnlyBashCommand(sub, depth + 1)) return false;
-    }
-  }
-
-  const statements = splitBashStatements(command);
-  for (const stmt of statements) {
+  for (const stmt of parsed.statements) {
     if (!isReadOnlyStatement(stmt)) return false;
   }
   return true;
