@@ -1666,10 +1666,8 @@ def test_native_stage_members_falls_back_to_origin_when_pr_head_is_missing(
     assert member["reason"] == "active"
 
 
-def test_native_stage_pr_head_does_not_block_ready_and_passes_verify_statuspage(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Issue #2080: the corrected member flows through _member_unpushed into ready:/verify_statuspage."""
+def _native_stage_pr_head_ready_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Issue #2080: build a refresh whose worktree HEAD equals the authoritative PR head."""
     repo_dir = tmp_path / "repo"
     head = _init_git_repo(repo_dir, with_stage=False)
     _wt_dir, _wt_sha = _add_native_worktree(repo_dir, "feat/stale-ready", "wt-stale-ready")
@@ -1732,13 +1730,22 @@ def test_native_stage_pr_head_does_not_block_ready_and_passes_verify_statuspage(
         == 0
     )
 
-    data = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+    return json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+
+
+def test_native_stage_pr_head_does_not_block_ready(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data = _native_stage_pr_head_ready_payload(tmp_path, monkeypatch)
+
     assert len(data["prs"]) == 1
     assert data["prs"][0]["unpushed"] is False
     assert data["prs"][0]["worktree_reason"] == "active"
     assert data["prs"][0]["ready_for_user"] is True
     assert "ready: #2077" in sp.summary_lines(data)
     assert "unpushed local commits" not in sp.summary_lines(data)
+
+
+def test_native_stage_pr_head_passes_verify_statuspage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data = _native_stage_pr_head_ready_payload(tmp_path, monkeypatch)
 
     _rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-verify", data)
     assert verify_rc == 0
