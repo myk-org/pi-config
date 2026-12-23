@@ -195,7 +195,8 @@ pi-config/
 │   │   ├── file-lock.ts             # Shared cross-process file/dir locking + syncSleep
 │   │   ├── pi-agent-dir.ts          # resolvePiAgentDir, extractAgentDirFromArgv, normalizeAgentDir, withPropagatedPiAgentDirEnv helpers (Pi 1.7.0 `--agent-dir` + `PI_CODING_AGENT_DIR`, used by restore-default-model, last-thinking-level, session-search, openai-compatible-discovery, subagent-child-spec, coms-wrapper)
 │   │   ├── pi-version.ts            # Shared process-authoritative MIN_PI_VERSION floor check, semver comparison, per-process caching, and assertMinPiVersionOnLoad() guard across all standalone extensions
-│   │   ├── skill-frontmatter.ts     # Shared zero-dep (`node:fs` only) chunked YAML frontmatter reader (`readFrontmatterBlock`, up to 256 KiB), `hasRequireBeforeWork`, and `getSkillInstructionLineRange` shared by `mandatory-skills.ts` and `scripts/pidash-api.ts` (#2058)
+│   │   ├── skill-frontmatter.ts     # Shared zero-dep (`node:fs` only) chunked YAML frontmatter reader (`readFrontmatterBlock`, up to 256 KiB), `hasRequireBeforeWork`, `parseRequireBeforeWorkMode`, and `getSkillInstructionLineRange` shared by `mandatory-skills.ts` and `scripts/pidash-api.ts` (#2058, #2068)
+│   │   ├── delegated-task-guard.ts  # Cross-module globalThis Symbol guard for delegated subagent task text: `mandatory-skills.ts` registers the PR-mode publishing guard and `subagent-tool.ts` enforces it after chain `{previous}` expansion (#2068)
 │   │   ├── pi-upstream-workarounds.ts # Temporary Pi 1.7.0 workarounds (non-overflow HTTP/quota/TPM compaction guard + codemode unfinished-call warning notice; TODO(pi-upstream) revert tags, #1578)
 │   │   ├── pi-agent-dir-parser.mjs  # Shared value-aware `--agent-dir` argv parser & tilde/path normalizer (consumed by pi-agent-dir.ts and scripts/coms-peer-supervisor.mjs; typed via pi-agent-dir-parser.d.mts)
 │   │   ├── redaction-spans.ts       # Bounded span-based redaction utilities (`addRedactionSpan`, `collectRegexMatches`, `renderRedactionSpans`, surrogate-pair-safe advance) shared by secret-obfuscation & skill-maintenance (#1582)
@@ -215,7 +216,7 @@ pi-config/
 │   │   ├── ws-hub-protocol.ts       # Shared pi-ws-server wire protocol types, frame validation, and remote-caller redaction (#1889)
 │   │   ├── ws-hub-client.ts         # Reconnecting WsHub WebSocket client for `/ws/peer` and `/ws/client` (hello handshake, session updates, RPC, events) (#1889)
 │   │   ├── thinking-levels.ts       # Zero-dependency canonical Pi thinking levels (`THINKING_LEVELS`, `ThinkingLevel`, `isThinkingLevel`) shared across settings, frontmatter, subagents, providers, and TUI (#1657)
-│   │   ├── skill-frontmatter.ts     # Shared zero-dep YAML frontmatter block reader & `require-before-work` parser shared by `mandatory-skills.ts` and `scripts/pidash-api.ts` (#2058)
+│   │   ├── skill-frontmatter.ts     # Shared zero-dep YAML frontmatter block reader & `require-before-work` mode parser (`hasRequireBeforeWork`, `parseRequireBeforeWorkMode`) shared by `mandatory-skills.ts` and `scripts/pidash-api.ts` (#2058, #2068)
 │   │   ├── widget-visibility.ts     # Shared collapse/expand widget state (expanded/collapsed, header-always-visible), globalThis reload persistence, shortcut validation/registration, and ui:toggle-all-widgets bridge
 │   │   └── ui/                      # Shared UI components, canonical dark theme CSS (`theme-tokens.css` shared by pidash-ui, pidiff-ui, and statuspage), and browser helpers (cn, createBrowserLogger, useSharedWebSocket)
 │   └── providers/                  # Default model restore, thinking-level persistence & opt-in backup-model failover extension

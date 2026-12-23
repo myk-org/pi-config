@@ -13,6 +13,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "../shared/logger.js";
+import { setDelegatedTaskGuard } from "../shared/delegated-task-guard.js";
 import {
   getSkillInstructionLineRange,
   hasRequireBeforeWork,
@@ -1180,7 +1181,7 @@ export function isPrWorkStartingBashCommand(command: string, depth = 0): boolean
   return someBashCommand(command, depth, isPrWorkStartingStatement, "mandatory_skills_pr_work_starting_bash");
 }
 
-const PR_TASK_PATTERNS: readonly RegExp[] = [
+const PR_TASK_COMMAND_PATTERNS: readonly RegExp[] = [
   /\bgh(?:\s+\S+){0,4}?\s+issue\s+(?:create|new)\b/i,
   /\bgh(?:\s+\S+){0,4}?\s+pr\s+(?:create|new|merge|review|edit|close|reopen|ready|comment)\b/i,
   /\bglab(?:\s+\S+){0,4}?\s+issue\s+(?:create|new)\b/i,
@@ -1188,16 +1189,76 @@ const PR_TASK_PATTERNS: readonly RegExp[] = [
   /\bgit(?:\s+\S+){0,4}?\s+push\b/i,
 ];
 
+const PR_TASK_NL_PATTERNS: readonly RegExp[] = [
+  /\b(?:open|create|submit|file|raise|merge|close|reopen|approve|edit|update)\s+(?:a\s+|an\s+|the\s+)?(?:pull[\s-]?request|merge[\s-]?request|pr|mr|issue)\b/i,
+  /\bcomment\s+on\s+(?:a\s+|an\s+|the\s+)?(?:pull[\s-]?request|merge[\s-]?request|pr|mr|issue)\b/i,
+  /\bmark\s+(?:a\s+|an\s+|the\s+)?(?:pull[\s-]?request|merge[\s-]?request|pr|mr)\s+ready\b/i,
+  /\bpush\s+(?:the\s+|my\s+|this\s+|these\s+)?(?:branch|branches|commits?|changes)\b/i,
+  /\bpush\s+to\s+(?:origin|upstream|github|gitlab|remote)\b/i,
+];
+
+/** True when a match sits inside quotes or a negated clause ("do not run ..."). */
+function isQuotedOrNegatedTaskContext(text: string, index: number): boolean {
+  const before = text.slice(0, index);
+  let single = false;
+  let double = false;
+  let backtick = false;
+  for (let i = 0; i < before.length; i++) {
+    const ch = before[i]!;
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === "'" && !double && !backtick) {
+      const prev = i > 0 ? before[i - 1]! : "";
+      // Apostrophes inside words ("don't", "here's") are not quote delimiters.
+      if (!/[A-Za-z0-9]/.test(prev)) single = !single;
+      continue;
+    }
+    if (ch === '"' && !single && !backtick) {
+      double = !double;
+      continue;
+    }
+    if (ch === "`" && !single && !double) {
+      backtick = !backtick;
+      continue;
+    }
+  }
+  if (single || double || backtick) return true;
+
+  const clause = before.split(/[.;!?\n]|\bbut\b|\bhowever\b/i).pop() ?? before;
+  return /\b(?:do not|don't|never|avoid|without|instead of|rather than|not|no)\b/i.test(clause);
+}
+
+/** True when the matched command is immediately followed by a help/version flag. */
+function isHelpOrVersionTaskTail(text: string, endIndex: number): boolean {
+  const match = /^\s+(\S+)/.exec(text.slice(endIndex));
+  return match ? /^(?:--help|-h|--version|-V)$/i.test(match[1]!) : false;
+}
+
+function taskPatternMatches(text: string, pattern: RegExp): boolean {
+  const flags = pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`;
+  const re = new RegExp(pattern.source, flags);
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    if (isQuotedOrNegatedTaskContext(text, match.index)) continue;
+    if (isHelpOrVersionTaskTail(text, match.index + match[0].length)) continue;
+    return true;
+  }
+  return false;
+}
+
 /**
  * Detect PR/issue publishing work in a delegated `subagent` task description.
  *
- * Uses the same command set as `isPrWorkStartingBashCommand`, but matches the
- * command phrases inside natural-language task text (the delegated agent may
- * wrap them in prose). Unrelated tasks return `false`.
+ * Matches the same command set as `isPrWorkStartingBashCommand` plus explicit
+ * natural-language publishing instructions ("open a pull request", "merge the
+ * PR", "push the branch", ...). Quoted examples, negated instructions ("do not
+ * run git push"), and help/version queries are ignored.
  */
 export function isPrWorkStartingTaskText(text: string): boolean {
   if (!text || !text.trim()) return false;
-  return PR_TASK_PATTERNS.some((re) => re.test(text));
+  return [...PR_TASK_COMMAND_PATTERNS, ...PR_TASK_NL_PATTERNS].some((re) => taskPatternMatches(text, re));
 }
 
 // ── Path & tool-result helpers ──────────────────────────────────────────────
@@ -1329,10 +1390,12 @@ interface PendingReadCall {
 /** Register the opt-in mandatory skill gate on the orchestrator extension API. */
 export function registerMandatorySkills(pi: ExtensionAPI): void {
   if (process.env.PI_SUBAGENT_CHILD === "1") {
+    setDelegatedTaskGuard(null);
     log.debug("mandatory_skills_skipped_subagent_child");
     return;
   }
   if (process.env.PI_COMS_SUPERVISED_PEER === "1") {
+    setDelegatedTaskGuard(null);
     log.debug("mandatory_skills_skipped_supervised_peer");
     return;
   }
@@ -1449,6 +1512,15 @@ export function registerMandatorySkills(pi: ExtensionAPI): void {
     });
     return cachedMandatorySkills;
   };
+
+  const delegatedTaskGuard = (task: string): string | null => {
+    const prUnread = getMandatorySkills().filter(
+      (s) => s.mode === "pr" && !loadedRealPaths.has(s.realPath),
+    );
+    if (prUnread.length === 0) return null;
+    return isPrWorkStartingTaskText(task) ? formatMandatorySkillBlockReason(prUnread, "pr") : null;
+  };
+  setDelegatedTaskGuard(delegatedTaskGuard);
 
   const resetSessionState = (
     reason: string,

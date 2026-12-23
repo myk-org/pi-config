@@ -141,10 +141,12 @@ require-before-work: pr
   read in full via `read` in the current session. Unrelated CLIs (such as `rex`, `rg`, `uv`, `podman`,
   `kubectl`) and read-only commands are never blocked.
 - **Blocks only PR/issue publishing until read (`pr`):** `pr`-mode skills never block generic `edit`,
-  `write`, `subagent`, `TaskCreate`, `TaskBulkCreate`, `git branch`, `git commit`, `git checkout -b`,
+  `write`, `TaskCreate`, `TaskBulkCreate`, `git branch`, `git commit`, `git checkout -b`,
   `git worktree add`, or read-only `gh pr view/list/checks`. They hard-block only `gh issue create|new`,
   `gh pr create|new|merge|review|edit|close|reopen|ready|comment`, `glab issue create|new`,
   `glab mr create|new|merge|approve|note|close|reopen|update`, and `git push` until the skill is read.
+  `subagent` delegation is blocked only when the delegated task text is PR/issue publishing work
+  (including chain steps after `{previous}` expansion); unrelated delegation remains allowed.
 - **Symlink-safe, full-read, and failure-safe:** reads are matched against the skill file's canonical
   `realpath` so symlinked paths unlock reliably; partial or truncated `read` calls must cover the
   skill's full instructions (across one or more reads) before unlocking, and failed or errored `read`

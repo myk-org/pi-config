@@ -28,6 +28,7 @@ import {
   getSkillInstructionLineRange,
 } from "../../../extensions/shared/skill-frontmatter.js";
 import { getPiLogPath, setLogLevelPin } from "../../../extensions/shared/file-logger.js";
+import { checkDelegatedTaskGuard, setDelegatedTaskGuard } from "../../../extensions/shared/delegated-task-guard.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { withSubagentChildEnv, withSupervisedComsPeerEnv } from "../helpers/subagent-env.js";
@@ -155,6 +156,7 @@ afterEach(() => {
   while (cleanups.length > 0) cleanups.pop()!();
   invalidateMandatorySkillsCache();
   clearMandatorySkillsReloadState();
+  setDelegatedTaskGuard(null);
 });
 
 // ── Frontmatter parsing ─────────────────────────────────────────────────────
@@ -833,6 +835,7 @@ describe("registerMandatorySkills", () => {
       { agent: "github-expert", tasks: [{ task: "inspect" }, { task: "gh pr merge 1" }] },
       { agent: "git-expert", chain: [{ task: "git push origin main" }] },
       { agent: "github-expert", task: "Please use glab mr update 2 --title x" },
+      { agent: "github-expert", task: "Open a pull request for these changes" },
     ]) {
       const res = emit("tool_call", { toolName: "subagent", toolCallId: "tc-pr-sub-block", input }, { cwd });
       assert.equal(res?.block, true, `expected pr-mode subagent block: ${JSON.stringify(input)}`);
@@ -849,6 +852,9 @@ describe("registerMandatorySkills", () => {
       { agent: "worker", task: "inspect module and run tests" },
       { agent: "github-expert", task: "review the PR and summarize findings" },
       { agent: "git-expert", task: "check git status and log" },
+      { agent: "github-expert", task: "do not run git push" },
+      { agent: "github-expert", task: "gh pr merge --help" },
+      { agent: "worker", chain: [{ task: "Run {previous}" }] },
       { agent: "worker", tasks: [{ task: "run lint" }], chain: [{ task: "run typecheck" }] },
     ]) {
       const res = emit("tool_call", { toolName: "subagent", toolCallId: "tc-pr-sub-allow", input }, { cwd });
@@ -1614,6 +1620,11 @@ describe("isPrWorkStartingTaskText", () => {
       "git -C /repo push origin main",
       "First inspect, then gh pr review 5 --approve",
       "gh -R owner/repo pr edit 3",
+      "Open a pull request for these changes",
+      "create a pull request",
+      "Merge the PR once CI passes",
+      "Please push the branch",
+      "comment on the issue",
     ]) {
       assert.equal(isPrWorkStartingTaskText(text), true, `expected publishing task text: ${text}`);
     }
@@ -1623,14 +1634,45 @@ describe("isPrWorkStartingTaskText", () => {
     for (const text of [
       "inspect module",
       "run tests",
-      "review the PR",
-      "create a pull request",
+      "review the PR and summarize findings",
       "git status",
       "gh pr view 1",
       "gh pr checks 1",
+      "do not run git push",
+      "Do not open a pull request",
+      "gh pr merge --help",
+      "git push --version",
+      'The docs say "gh pr create" is the command',
     ]) {
       assert.equal(isPrWorkStartingTaskText(text), false, `expected non-publishing task text: ${text}`);
     }
+  });
+});
+
+describe("delegated task guard", () => {
+  it("blocks expanded publishing tasks while a pr-mode skill is unread", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "pr-workflow", requiredPrSkillContent("pr-workflow"));
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("pr-workflow", skillPath)]);
+    registerParent(pi);
+
+    // Chain templates are checked again after {previous} expansion.
+    assert.equal(checkDelegatedTaskGuard("Run {previous}"), null);
+    assert.match(checkDelegatedTaskGuard("Run git push origin main") ?? "", /publishing PRs\/issues/);
+
+    emit("tool_call", { toolName: "read", toolCallId: "rc-guard", input: { path: skillPath } }, { cwd });
+    emit("tool_result", { toolName: "read", toolCallId: "rc-guard", input: { path: skillPath }, isError: false }, { cwd });
+    assert.equal(checkDelegatedTaskGuard("Run git push origin main"), null);
+  });
+
+  it("does not block delegated tasks for work-mode skills", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "team-workflow", requiredSkillContent("team-workflow"));
+    const { pi } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
+    registerParent(pi);
+
+    assert.equal(checkDelegatedTaskGuard("Run git push origin main"), null);
+    assert.equal(cwd.length > 0, true);
   });
 });
 
