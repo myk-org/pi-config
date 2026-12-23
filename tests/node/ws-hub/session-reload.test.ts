@@ -3038,7 +3038,7 @@ describe("coms_peer_reload self-reload guard & post-reload continuation (#2071)"
     await newHarness.emit("session_shutdown", {}, newCtx);
   });
 
-  it("ws-hub sends triggerTurn followUp continuation when a busy non-self interactive session reloads", async () => {
+  it("ws-hub sends non-triggering visible notice when a busy non-self interactive session reloads from outside", async () => {
     const hub = await startHub();
     const cwd = makeTmpDir("pi-ws-2071-busy-other-");
     const sessionId = "sess-2071-busy-other";
@@ -3098,11 +3098,94 @@ describe("coms_peer_reload self-reload guard & post-reload continuation (#2071)"
     await oldHarness.commands.get("ws-reload")!("", oldCtx);
     await sleep(50);
 
-    const contMsgs = newHarness.sentMessages.filter((m) => m.message?.customType === "ws-reload-done");
-    assert.equal(contMsgs.length, 1);
-    assert.deepEqual(contMsgs[0].opts, { triggerTurn: true, deliverAs: "followUp" });
-    assert.equal(contMsgs[0].message.content, "Runtime reloaded — continue pending work on the new code.");
+    const noticeMsgs = newHarness.sentMessages.filter((m) => m.message?.customType === "ws-reload-done");
+    assert.equal(noticeMsgs.length, 1);
+    assert.deepEqual(noticeMsgs[0].opts, { triggerTurn: false });
+    assert.equal(noticeMsgs[0].message.display, true);
+    assert.equal(noticeMsgs[0].message.content, "Runtime reloaded (extensions refreshed).");
     await newHarness.emit("session_shutdown", {}, newCtx);
+  });
+
+  it("ws-hub preserves pending self-reload continuation across a second reload within the delay window", async () => {
+    const hub = await startHub();
+    const cwd = makeTmpDir("pi-ws-2071-double-reload-");
+    const sessionId = "sess-2071-double-reload";
+    const firstHarness = createFakePi();
+    const secondHarness = createFakePi();
+    const thirdHarness = createFakePi();
+
+    withSavedEnv({
+      PI_WS_URL: `ws://127.0.0.1:${hub.port}/ws/peer`,
+      PI_SUBAGENT_CHILD: undefined,
+      PI_ONESHOT: undefined,
+      PI_COMS_SUPERVISED_PEER: undefined,
+    });
+
+    registerWsHub(firstHarness.pi, {
+      reloadDispatchDelayMs: 5,
+      selfReloadContinuationDelayMs: 80,
+      stopProcessFn: () => false,
+    });
+
+    const secondCtx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      isIdle: () => true,
+      sessionManager: { getSessionId: () => sessionId },
+    };
+    const thirdCtx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      isIdle: () => true,
+      sessionManager: { getSessionId: () => sessionId },
+    };
+    const firstCtx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      isIdle: () => true,
+      waitForIdle: async () => {},
+      sessionManager: { getSessionId: () => sessionId },
+      reload: async () => {
+        await firstHarness.emit("session_shutdown", {}, firstCtx);
+        registerWsHub(secondHarness.pi, {
+          reloadDispatchDelayMs: 5,
+          selfReloadContinuationDelayMs: 80,
+          stopProcessFn: () => false,
+        });
+        await secondHarness.emit("session_start", { reason: "reload" }, secondCtx);
+        return true;
+      },
+    };
+
+    await firstHarness.emit("session_start", { reason: "startup" }, firstCtx);
+    await sleep(100);
+
+    await hub.sessionsHandler.reloadSessions({ sessionId, continueSessionId: sessionId });
+    await sleep(25);
+    await firstHarness.commands.get("ws-reload")!("", firstCtx);
+
+    // Before the 80ms delay elapses, simulate a second reload (e.g. manual /reload) replacing secondHarness.
+    await sleep(15);
+    await secondHarness.emit("session_shutdown", {}, secondCtx);
+    registerWsHub(thirdHarness.pi, {
+      reloadDispatchDelayMs: 5,
+      selfReloadContinuationDelayMs: 20,
+      stopProcessFn: () => false,
+    });
+    await thirdHarness.emit("session_start", { reason: "reload" }, thirdCtx);
+
+    await sleep(110);
+    const secondMsgs = secondHarness.sentMessages.filter((m) => m.message?.customType === "ws-reload-done");
+    const thirdMsgs = thirdHarness.sentMessages.filter((m) => m.message?.customType === "ws-reload-done");
+    assert.equal(secondMsgs.length, 0);
+    assert.equal(thirdMsgs.length, 1);
+    assert.deepEqual(thirdMsgs[0].opts, { triggerTurn: true, deliverAs: "followUp" });
+    assert.equal(thirdMsgs[0].message.content, "Runtime reloaded — continue pending work on the new code.");
+
+    await thirdHarness.emit("session_shutdown", {}, thirdCtx);
   });
 
   it("ws-hub skips reload notice on manual reload without ws-hub marker", async () => {

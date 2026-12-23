@@ -113,12 +113,28 @@ function markWsReloadNotice(
   const now = Date.now();
   const map = getWsReloadNoticeMap();
   pruneExpiredWsReloadNotices(map, now);
-  map.set(sessionId, { requestedAt: now, triggerTurn: opts.triggerTurn, source: opts.source });
+  const existing = map.get(sessionId);
+  const mergedTriggerTurn = Boolean(existing?.triggerTurn || opts.triggerTurn);
+  const mergedSource: "coms_peer_reload" | "ws_reload" =
+    existing?.source === "coms_peer_reload" || opts.source === "coms_peer_reload"
+      ? "coms_peer_reload"
+      : "ws_reload";
+  map.set(sessionId, { requestedAt: now, triggerTurn: mergedTriggerTurn, source: mergedSource });
 }
 
 function clearWsReloadNotice(sessionId: string | null | undefined): void {
   if (!sessionId) return;
   getWsReloadNoticeMap().delete(sessionId);
+}
+
+function peekWsReloadNotice(sessionId: string | null | undefined): WsReloadNoticeEntry | null {
+  if (!sessionId) return null;
+  const now = Date.now();
+  const map = getWsReloadNoticeMap();
+  pruneExpiredWsReloadNotices(map, now);
+  const entry = map.get(sessionId);
+  if (!entry || typeof entry.requestedAt !== "number") return null;
+  return entry;
 }
 
 function consumeWsReloadNotice(sessionId: string | null | undefined): WsReloadNoticeEntry | null {
@@ -663,32 +679,32 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       return { ok: false, reloaded: false, reason: "reload_unsupported" };
     }
 
+    const nextTriggerTurn = continueAfterReload || pendingInteractiveReload?.triggerTurn === true;
     const nextSource: "coms_peer_reload" | "ws_reload" =
       continueAfterReload || pendingInteractiveReload?.source === "coms_peer_reload"
         ? "coms_peer_reload"
         : "ws_reload";
 
     if (busy && !force) {
-      pendingInteractiveReload = { force: false, triggerTurn: true, source: nextSource };
+      pendingInteractiveReload = { force: false, triggerTurn: nextTriggerTurn, source: nextSource };
       armPendingReloadWatch();
       log.info("pi_ws_session_reload_queued", {
         sessionId: activeSessionId,
         mode: "reload",
         runningAsyncAgents,
         continueAfterReload,
-        triggerTurn: true,
+        triggerTurn: nextTriggerTurn,
       });
       return { ok: true, reloaded: true, queued: true, mode: "reload" };
     }
 
-    const nextTriggerTurn = continueAfterReload || pendingInteractiveReload?.triggerTurn === true;
     pendingInteractiveReload = { force, triggerTurn: nextTriggerTurn, source: nextSource };
     clearPendingReloadWatch();
     clearReloadDispatchTimer();
     reloadDispatchTimer = setTimeout(() => {
       reloadDispatchTimer = null;
       if (!force && isSessionCurrentlyBusy(lastCtx)) {
-        pendingInteractiveReload = { force: false, triggerTurn: true, source: nextSource };
+        pendingInteractiveReload = { force: false, triggerTurn: nextTriggerTurn, source: nextSource };
         armPendingReloadWatch();
         log.info("pi_ws_session_reload_requeued_busy", {
           sessionId: activeSessionId,
@@ -1516,8 +1532,8 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     }
     if (reason === "reload" && !disposed) {
       const noticeSid = resolveCtxSessionId(ctx) ?? activeSessionId ?? startSessionId;
-      const notice = consumeWsReloadNotice(noticeSid);
-      if (notice) {
+      const pendingNotice = peekWsReloadNotice(noticeSid);
+      if (pendingNotice) {
         const capturedCtx = ctx;
         const capturedSessionId = noticeSid;
         selfReloadContinuationTimer = setTimeout(() => {
@@ -1529,14 +1545,16 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
             });
             return;
           }
+          const delivered = consumeWsReloadNotice(capturedSessionId);
+          if (!delivered) return;
           try {
-            if (notice.triggerTurn) {
+            if (delivered.triggerTurn) {
               pi.sendMessage(
                 {
                   customType: "ws-reload-done",
                   content: "Runtime reloaded — continue pending work on the new code.",
                   display: true,
-                  details: { source: notice.source, triggerTurn: true },
+                  details: { source: delivered.source, triggerTurn: true },
                 },
                 { triggerTurn: true, deliverAs: "followUp" },
               );
@@ -1546,21 +1564,21 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
                   customType: "ws-reload-done",
                   content: "Runtime reloaded (extensions refreshed).",
                   display: true,
-                  details: { source: notice.source, triggerTurn: false },
+                  details: { source: delivered.source, triggerTurn: false },
                 },
                 { triggerTurn: false },
               );
             }
             log.info("pi_ws_reload_notice_sent", {
               sessionId: capturedSessionId,
-              source: notice.source,
-              triggerTurn: notice.triggerTurn,
+              source: delivered.source,
+              triggerTurn: delivered.triggerTurn,
             });
           } catch (err: any) {
             log.error("pi_ws_reload_notice_failed", {
               sessionId: capturedSessionId,
-              source: notice.source,
-              triggerTurn: notice.triggerTurn,
+              source: delivered.source,
+              triggerTurn: delivered.triggerTurn,
               error: err?.message ?? String(err),
             });
           }
@@ -1636,8 +1654,9 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     clearRespawnTimer();
     clearReloadDispatchTimer();
     clearPendingReloadWatch();
+    const hadPendingNoticeTimer = selfReloadContinuationTimer !== null;
     clearSelfReloadContinuationTimer();
-    if (!wsReloadInFlight) {
+    if (!wsReloadInFlight && !hadPendingNoticeTimer) {
       clearWsReloadNotice(activeSessionId ?? resolveCtxSessionId(lastCtx));
     }
     inFlightConnect = null;
