@@ -16,8 +16,10 @@ import { createLogger } from "../shared/logger.js";
 import {
   getSkillInstructionLineRange,
   hasRequireBeforeWork,
+  parseRequireBeforeWorkMode,
   readFrontmatterBlock,
   REQUIRE_BEFORE_WORK_KEY,
+  type RequireBeforeWorkMode,
 } from "../shared/skill-frontmatter.js";
 import {
   extractCommandSubstitutionsPreservingQuotes,
@@ -32,9 +34,11 @@ const errMsg = (err: unknown): string => String((err as Error)?.message ?? err).
 
 export {
   hasRequireBeforeWork,
+  parseRequireBeforeWorkMode,
   readFrontmatterBlock,
   readFrontmatterBlock as readFrontmatterPrefix,
   REQUIRE_BEFORE_WORK_KEY,
+  type RequireBeforeWorkMode,
 };
 
 const FRONTMATTER_CACHE_MAX = 256;
@@ -49,6 +53,10 @@ const MORE_LINES_NOTICE_RE = /\[(\d+) more lines in file\. Use offset=(\d+) to c
 const LINE_EXCEEDS_LIMIT_NOTICE_RE = /\[Line \d+ is [^,]+, exceeds [^\]]+ limit\./;
 
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+function isNonMainSession(): boolean {
+  return process.env.PI_SUBAGENT_CHILD === "1" || process.env.PI_COMS_SUPERVISED_PEER === "1";
+}
 
 const SHELL_INTERPRETERS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
 const STATEMENT_PREFIX_KEYWORDS = new Set(["!", "{", "if", "then", "elif", "else", "while", "until", "do"]);
@@ -88,20 +96,32 @@ const FORGE_CREATE_VALUE_FLAGS = new Set([
   "-t", "--title", "-b", "--body", "-d", "--description", "-F", "--body-file",
   "-l", "--label", "-a", "--assignee", "-r", "--reviewer", "-m", "--milestone",
   "-p", "--project", "-R", "--repo", "-T", "--template", "-B", "--base", "-H", "--head",
-  "-s", "--source-branch", "--target-branch",
+  "-s", "--source-branch", "--target-branch", "--match-head-commit", "--subject",
+  "--branch", "--search", "--state", "--limit", "--json", "--jq", "--hostname",
+  "--recover", "--cleanup", "--author",
+]);
+const GH_ISSUE_PUBLISH_VERBS = new Set(["create", "new"]);
+const GH_PR_PUBLISH_VERBS = new Set([
+  "create", "new", "merge", "review", "edit", "close", "reopen", "ready", "comment",
+]);
+const GLAB_ISSUE_PUBLISH_VERBS = new Set(["create", "new"]);
+const GLAB_MR_PUBLISH_VERBS = new Set([
+  "create", "new", "merge", "approve", "note", "close", "reopen", "update",
 ]);
 
 interface FrontmatterCacheEntry {
   mtimeMs: number;
   ctimeMs: number;
   size: number;
-  required: boolean;
+  mode: RequireBeforeWorkMode;
 }
 
 export interface MandatorySkillEntry {
   name: string;
   filePath: string;
   realPath: string;
+  /** `undefined` (legacy callers) is treated as `"work"`. */
+  mode?: RequireBeforeWorkMode;
 }
 
 export type LineInterval = readonly [start: number, end: number];
@@ -118,11 +138,11 @@ function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
   map.set(key, value);
 }
 
-/** Check (with stat-validated caching) whether a skill file opts into `require-before-work: true`. */
-export function isSkillRequireBeforeWork(
+/** Resolve a skill's `require-before-work` mode (with stat-validated caching). */
+export function isSkillRequireBeforeWorkMode(
   filePath: string,
   opts?: { alreadyResolved?: boolean },
-): boolean {
+): RequireBeforeWorkMode {
   const realPath = opts?.alreadyResolved
     ? filePath
     : (realpathNearestExisting(filePath) ?? path.resolve(filePath));
@@ -130,26 +150,34 @@ export function isSkillRequireBeforeWork(
     const stat = fs.statSync(realPath);
     const cached = frontmatterCache.get(realPath);
     if (cached && cached.mtimeMs === stat.mtimeMs && cached.ctimeMs === stat.ctimeMs && cached.size === stat.size) {
-      return cached.required;
+      return cached.mode;
     }
-    const required = hasRequireBeforeWork(readFrontmatterBlock(realPath));
+    const mode = parseRequireBeforeWorkMode(readFrontmatterBlock(realPath));
     setBounded(
       frontmatterCache,
       realPath,
-      { mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, size: stat.size, required },
+      { mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, size: stat.size, mode },
       FRONTMATTER_CACHE_MAX,
     );
-    if (cached && cached.required !== required) {
+    if (cached && cached.mode !== mode) {
       cacheGeneration += 1;
     }
-    return required;
+    return mode;
   } catch (err) {
     if (frontmatterCache.delete(realPath)) {
       cacheGeneration += 1;
     }
     log.warn("mandatory_skill_frontmatter_unreadable", { filePath, reason: errMsg(err) });
-    return false;
+    return null;
   }
+}
+
+/** Check (with stat-validated caching) whether a skill file opts into any `require-before-work` gate. */
+export function isSkillRequireBeforeWork(
+  filePath: string,
+  opts?: { alreadyResolved?: boolean },
+): boolean {
+  return isSkillRequireBeforeWorkMode(filePath, opts) !== null;
 }
 
 /** Clear the frontmatter stat cache and bump the cache generation. */
@@ -159,8 +187,15 @@ export function invalidateMandatorySkillsCache(): void {
 }
 
 /** Format the user-facing block reason listing unread mandatory skills. */
-export function formatMandatorySkillBlockReason(unread: readonly MandatorySkillEntry[]): string {
-  return `⛔ Mandatory skill not loaded yet: read ${unread.map((s) => `${s.filePath} (${s.name})`).join(", ")} first before editing, creating tasks, or delegating work.`;
+export function formatMandatorySkillBlockReason(
+  unread: readonly MandatorySkillEntry[],
+  mode: "work" | "pr" = "work",
+): string {
+  const action =
+    mode === "pr"
+      ? "before publishing PRs/issues"
+      : "before editing, creating tasks, or delegating work";
+  return `⛔ Mandatory skill not loaded yet: read ${unread.map((s) => `${s.filePath} (${s.name})`).join(", ")} first ${action}.`;
 }
 
 // ── Partial-read line interval tracking ─────────────────────────────────────
@@ -566,7 +601,7 @@ function isWorkStartingGitBranch(subArgs: readonly string[]): boolean {
   return !nonCreating && positionalCount >= 1;
 }
 
-function isWorkStartingGit(args: readonly string[]): boolean {
+function resolveGitSubcommand(args: readonly string[]): { sub: string; subArgs: string[] } | null {
   let i = 0;
   while (i < args.length && args[i]!.startsWith("-") && args[i] !== "-") {
     const flag = args[i]!;
@@ -574,16 +609,21 @@ function isWorkStartingGit(args: readonly string[]): boolean {
       i++;
       break;
     }
-    if (flag === "--help" || flag === "-h" || flag === "--version" || flag === "-v") return false;
+    if (flag === "--help" || flag === "-h" || flag === "--version" || flag === "-v") return null;
     if (GIT_GLOBAL_VALUE_FLAGS.has(flag)) {
       i += 2;
       continue;
     }
     i++;
   }
-  if (i >= args.length) return false;
-  const sub = args[i]!;
-  const subArgs = args.slice(i + 1);
+  if (i >= args.length) return null;
+  return { sub: args[i]!, subArgs: args.slice(i + 1) };
+}
+
+function isWorkStartingGit(args: readonly string[]): boolean {
+  const resolved = resolveGitSubcommand(args);
+  if (!resolved) return false;
+  const { sub, subArgs } = resolved;
 
   if (sub === "commit") {
     return !hasHelpOrVersionFlag(subArgs, GIT_COMMIT_VALUE_FLAGS);
@@ -649,11 +689,18 @@ function isWorkStartingGit(args: readonly string[]): boolean {
   return false;
 }
 
-function isWorkStartingForge(cmd: "gh" | "glab", args: readonly string[]): boolean {
+/** `pr` mode hard-blocks only `git push` (never branch/commit/worktree). */
+function isPrWorkStartingGit(args: readonly string[]): boolean {
+  const resolved = resolveGitSubcommand(args);
+  if (!resolved || resolved.sub !== "push") return false;
+  return !hasHelpOrVersionFlag(resolved.subArgs, GIT_PUSH_VALUE_FLAGS);
+}
+
+function resolveForgeInvocation(cmd: "gh" | "glab", args: readonly string[]): { noun: string; verb: string; rest: string[] } | null {
   let i = 0;
   while (i < args.length && args[i]!.startsWith("-")) {
     const flag = args[i]!;
-    if (flag === "--help" || flag === "-h" || flag === "--version" || flag === "-V") return false;
+    if (flag === "--help" || flag === "-h" || flag === "--version" || flag === "-V") return null;
     if (flag === "-R" || flag === "--repo") {
       i += 2;
       continue;
@@ -662,13 +709,36 @@ function isWorkStartingForge(cmd: "gh" | "glab", args: readonly string[]): boole
   }
   const noun = args[i];
   const verb = args[i + 1];
+  if (!noun || !verb) return null;
+  return { noun, verb, rest: args.slice(i + 2) };
+}
+
+function isWorkStartingForge(cmd: "gh" | "glab", args: readonly string[]): boolean {
+  const invocation = resolveForgeInvocation(cmd, args);
+  if (!invocation) return false;
+  const { noun, verb, rest } = invocation;
   const isCreateVerb = verb === "create" || verb === "new";
   const matches =
     cmd === "gh"
       ? (noun === "issue" || noun === "pr") && isCreateVerb
       : (noun === "issue" || noun === "mr") && isCreateVerb;
   if (!matches) return false;
-  return !hasHelpOrVersionFlag(args.slice(i + 2), FORGE_CREATE_VALUE_FLAGS);
+  return !hasHelpOrVersionFlag(rest, FORGE_CREATE_VALUE_FLAGS);
+}
+
+/** `pr` mode hard-blocks only issue/PR/MR publishing actions. */
+function isPrWorkStartingForge(cmd: "gh" | "glab", args: readonly string[]): boolean {
+  const invocation = resolveForgeInvocation(cmd, args);
+  if (!invocation) return false;
+  const { noun, verb, rest } = invocation;
+  const matches =
+    cmd === "gh"
+      ? (noun === "issue" && GH_ISSUE_PUBLISH_VERBS.has(verb)) ||
+        (noun === "pr" && GH_PR_PUBLISH_VERBS.has(verb))
+      : (noun === "issue" && GLAB_ISSUE_PUBLISH_VERBS.has(verb)) ||
+        (noun === "mr" && GLAB_MR_PUBLISH_VERBS.has(verb));
+  if (!matches) return false;
+  return !hasHelpOrVersionFlag(rest, FORGE_CREATE_VALUE_FLAGS);
 }
 
 function resolveUnwrappedCommand(initialTokens: readonly string[]): { cmd: string; args: string[] } | null {
@@ -941,9 +1011,74 @@ function isWorkStartingStatement(stmt: string, depth: number): boolean {
   return false;
 }
 
+/** `pr`-mode statement predicate: only issue/PR/MR publishing and `git push`. */
+function isPrWorkStartingStatement(stmt: string, depth: number): boolean {
+  const resolved = resolveUnwrappedCommand(tokenizeStatement(stmt));
+  if (!resolved) return false;
+  const { cmd, args } = resolved;
+
+  if (cmd === "git") return isPrWorkStartingGit(args);
+  if (cmd === "gh" || cmd === "glab") return isPrWorkStartingForge(cmd, args);
+  if (cmd === "eval") {
+    const script = args.join(" ").trim();
+    return script ? isPrWorkStartingBashCommand(script, depth + 1) : false;
+  }
+  if (SHELL_INTERPRETERS.has(cmd)) {
+    const script = extractShellDashCScript(args);
+    return script ? isPrWorkStartingBashCommand(script, depth + 1) : false;
+  }
+  return false;
+}
+
+type BashStatementPredicate = (stmt: string, depth: number) => boolean;
+
+/** Shared quote-aware traversal for work- and PR-scoped bash gate predicates. */
+function someBashCommand(
+  command: string,
+  depth: number,
+  predicate: BashStatementPredicate,
+  logEvent: string,
+): boolean {
+  if (!command || !command.trim()) return false;
+  if (depth > MAX_BASH_RECURSION_DEPTH) return false;
+
+  const { stripped, expandedSubs, heredocs } = stripHeredocBodiesPreservingOpeners(command, {
+    omitMatchedOpeners: true,
+  });
+  const substitutions = [...expandedSubs, ...extractCommandSubstitutionsPreservingQuotes(stripped)];
+
+  for (const sub of substitutions) {
+    if (someBashCommand(sub, depth + 1, predicate, logEvent)) {
+      log.debug(logEvent, { via: "substitution", depth });
+      return true;
+    }
+  }
+
+  for (const hd of heredocs) {
+    if (!hd.body.trim()) continue;
+    const openerHasShell = splitQuotedStatements(hd.openerLine).some((s) => {
+      const resolved = resolveUnwrappedCommand(tokenizeStatement(s));
+      return resolved !== null && SHELL_INTERPRETERS.has(resolved.cmd);
+    });
+    if (openerHasShell && someBashCommand(hd.body, depth + 1, predicate, logEvent)) {
+      log.debug(logEvent, { via: "heredoc_shell", depth });
+      return true;
+    }
+  }
+
+  for (const stmt of splitQuotedStatements(stripped)) {
+    if (predicate(stmt, depth)) {
+      log.debug(logEvent, { via: "statement", depth });
+      return true;
+    }
+  }
+
+  return false;
+}
+
 /**
  * Positive-only check for concrete work-starting `bash` commands gated by
- * `require-before-work: true` skills.
+ * `require-before-work: work` skills.
  *
  * Returns `true` ONLY when a statement (or command substitution / shell script) invokes:
  * - Issue/PR/MR creation: `gh issue create|new`, `gh pr create|new`,
@@ -956,41 +1091,21 @@ function isWorkStartingStatement(stmt: string, depth: number): boolean {
  * queries always return `false`.
  */
 export function isWorkStartingBashCommand(command: string, depth = 0): boolean {
-  if (!command || !command.trim()) return false;
-  if (depth > MAX_BASH_RECURSION_DEPTH) return false;
+  return someBashCommand(command, depth, isWorkStartingStatement, "mandatory_skills_work_starting_bash");
+}
 
-  const { stripped, expandedSubs, heredocs } = stripHeredocBodiesPreservingOpeners(command, {
-    omitMatchedOpeners: true,
-  });
-  const substitutions = [...expandedSubs, ...extractCommandSubstitutionsPreservingQuotes(stripped)];
-
-  for (const sub of substitutions) {
-    if (isWorkStartingBashCommand(sub, depth + 1)) {
-      log.debug("mandatory_skills_work_starting_bash", { via: "substitution", depth });
-      return true;
-    }
-  }
-
-  for (const hd of heredocs) {
-    if (!hd.body.trim()) continue;
-    const openerHasShell = splitQuotedStatements(hd.openerLine).some((s) => {
-      const resolved = resolveUnwrappedCommand(tokenizeStatement(s));
-      return resolved !== null && SHELL_INTERPRETERS.has(resolved.cmd);
-    });
-    if (openerHasShell && isWorkStartingBashCommand(hd.body, depth + 1)) {
-      log.debug("mandatory_skills_work_starting_bash", { via: "heredoc_shell", depth });
-      return true;
-    }
-  }
-
-  for (const stmt of splitQuotedStatements(stripped)) {
-    if (isWorkStartingStatement(stmt, depth)) {
-      log.debug("mandatory_skills_work_starting_bash", { via: "statement", depth });
-      return true;
-    }
-  }
-
-  return false;
+/**
+ * `pr`-mode bash gate: hard-block only PR/issue publishing actions.
+ *
+ * - `gh issue create|new`, `gh pr create|new|merge|review|edit|close|reopen|ready|comment`
+ * - `glab issue create|new`, `glab mr create|new|merge|approve|note|close|reopen|update`
+ * - `git push`
+ *
+ * Generic `git branch`, `git commit`, `git checkout -b`, `git worktree add`,
+ * and read-only `gh pr view/list/checks` are NOT blocked in `pr` mode.
+ */
+export function isPrWorkStartingBashCommand(command: string, depth = 0): boolean {
+  return someBashCommand(command, depth, isPrWorkStartingStatement, "mandatory_skills_pr_work_starting_bash");
 }
 
 // ── Path & tool-result helpers ──────────────────────────────────────────────
@@ -1125,6 +1240,10 @@ export function registerMandatorySkills(pi: ExtensionAPI): void {
     log.debug("mandatory_skills_skipped_subagent_child");
     return;
   }
+  if (process.env.PI_COMS_SUPERVISED_PEER === "1") {
+    log.debug("mandatory_skills_skipped_supervised_peer");
+    return;
+  }
 
   const loadedRealPaths = new Set<string>();
   const readIntervalsByRealPath = new Map<string, Array<[number, number]>>();
@@ -1188,8 +1307,9 @@ export function registerMandatorySkills(pi: ExtensionAPI): void {
     for (const skill of skills) {
       const realPath = realpathNearestExisting(skill.filePath) ?? path.resolve(skill.filePath);
       if (byRealPath.has(realPath)) continue;
-      if (!isSkillRequireBeforeWork(realPath, { alreadyResolved: true })) continue;
-      byRealPath.set(realPath, { name: skill.name, filePath: skill.filePath, realPath });
+      const mode = isSkillRequireBeforeWorkMode(realPath, { alreadyResolved: true });
+      if (!mode) continue;
+      byRealPath.set(realPath, { name: skill.name, filePath: skill.filePath, realPath, mode });
     }
 
     cachedMandatorySkills = [...byRealPath.values()].sort((a, b) => a.name.localeCompare(b.name));
@@ -1203,11 +1323,21 @@ export function registerMandatorySkills(pi: ExtensionAPI): void {
     return cachedMandatorySkills;
   };
 
-  const resetSessionState = (reason: string, invalidateCaches: boolean): void => {
+  const resetSessionState = (
+    reason: string,
+    invalidateCaches: boolean,
+    opts?: { preserveLoaded?: boolean },
+  ): void => {
     const previouslyLoaded = loadedRealPaths.size;
-    loadedRealPaths.clear();
-    readIntervalsByRealPath.clear();
-    pendingReadCalls.clear();
+    if (opts?.preserveLoaded) {
+      // Deploy reload: keep read coverage, but drop in-flight read calls and
+      // refresh discovery so changed skills are picked up.
+      pendingReadCalls.clear();
+    } else {
+      loadedRealPaths.clear();
+      readIntervalsByRealPath.clear();
+      pendingReadCalls.clear();
+    }
     if (invalidateCaches) {
       hasSuccessfulDiscovery = false;
       cachedMandatorySkills = [];
@@ -1218,29 +1348,32 @@ export function registerMandatorySkills(pi: ExtensionAPI): void {
       lastLiveSkills = [];
       invalidateMandatorySkillsCache();
     }
+    const logData = { reason, previouslyLoaded, preservedLoaded: opts?.preserveLoaded === true };
     if (previouslyLoaded > 0) {
-      log.info("mandatory_skills_session_reset", { reason, previouslyLoaded });
+      log.info("mandatory_skills_session_reset", logData);
     } else {
-      log.debug("mandatory_skills_session_reset", { reason, previouslyLoaded });
+      log.debug("mandatory_skills_session_reset", logData);
     }
   };
 
   pi.on("session_start", (event) => {
-    const reason =
-      typeof (event as any)?.reason === "string" && (event as any).reason
-        ? `session_start:${(event as any).reason}`
-        : "session_start";
-    resetSessionState(reason, true);
+    const rawReason = typeof (event as any)?.reason === "string" ? (event as any).reason : "";
+    const reason = rawReason ? `session_start:${rawReason}` : "session_start";
+    resetSessionState(reason, true, { preserveLoaded: rawReason === "reload" });
   });
   pi.on("session_compact", () => resetSessionState("session_compact", false));
   pi.on("session_tree", () => resetSessionState("session_tree", false));
-  pi.on("session_shutdown", () => resetSessionState("session_shutdown", true));
+  pi.on("session_shutdown", (event) => {
+    const rawReason = typeof (event as any)?.reason === "string" ? (event as any).reason : "";
+    const reason = rawReason ? `session_shutdown:${rawReason}` : "session_shutdown";
+    resetSessionState(reason, true, { preserveLoaded: rawReason === "reload" });
+  });
   pi.on("turn_start", () => {
     mandatoryCacheDirty = true;
   });
 
   pi.on("tool_call", (event, ctx) => {
-    if (process.env.PI_SUBAGENT_CHILD === "1") return;
+    if (isNonMainSession()) return;
 
     const toolName = String((event as any)?.toolName ?? "");
     if (toolName !== "read" && toolName !== "bash" && !WORK_STARTING_TOOLS.has(toolName)) return;
@@ -1272,17 +1405,25 @@ export function registerMandatorySkills(pi: ExtensionAPI): void {
     const unread = mandatory.filter((s) => !loadedRealPaths.has(s.realPath));
     if (unread.length === 0) return undefined;
 
+    const workUnread = unread.filter((s) => (s.mode ?? "work") === "work");
+    const prUnread = unread.filter((s) => s.mode === "pr");
+
     if (toolName === "bash") {
       const args = (
         typeof (event as any)?.input === "object" && (event as any)?.input !== null ? (event as any).input : {}
       ) as Record<string, unknown>;
       const command = typeof args.command === "string" ? args.command : "";
-      if (!isWorkStartingBashCommand(command)) {
-        return undefined;
-      }
-      log.info("mandatory_skill_gate_blocked", { toolName, unread: unread.map((s) => s.name) });
-      return { block: true, reason: formatMandatorySkillBlockReason(unread) };
+      const blocked: MandatorySkillEntry[] = [];
+      if (workUnread.length > 0 && isWorkStartingBashCommand(command)) blocked.push(...workUnread);
+      if (prUnread.length > 0 && isPrWorkStartingBashCommand(command)) blocked.push(...prUnread);
+      if (blocked.length === 0) return undefined;
+      const mode = blocked.some((s) => (s.mode ?? "work") === "work") ? "work" : "pr";
+      log.info("mandatory_skill_gate_blocked", { toolName, unread: blocked.map((s) => s.name) });
+      return { block: true, reason: formatMandatorySkillBlockReason(blocked, mode) };
     }
+
+    // Only `work`-mode skills block generic work-starting tools.
+    if (workUnread.length === 0) return undefined;
 
     if (toolName === "write" || toolName === "edit") {
       const target = pathFromInput((event as any)?.input);
@@ -1299,12 +1440,12 @@ export function registerMandatorySkills(pi: ExtensionAPI): void {
       }
     }
 
-    log.info("mandatory_skill_gate_blocked", { toolName, unread: unread.map((s) => s.name) });
-    return { block: true, reason: formatMandatorySkillBlockReason(unread) };
+    log.info("mandatory_skill_gate_blocked", { toolName, unread: workUnread.map((s) => s.name) });
+    return { block: true, reason: formatMandatorySkillBlockReason(workUnread) };
   });
 
   pi.on("tool_result", (event, ctx) => {
-    if (process.env.PI_SUBAGENT_CHILD === "1") return;
+    if (isNonMainSession()) return;
 
     const toolCallId = typeof (event as any)?.toolCallId === "string" ? (event as any).toolCallId : "";
     const pending = toolCallId ? pendingReadCalls.get(toolCallId) : undefined;
