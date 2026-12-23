@@ -1183,6 +1183,8 @@ describe("isWorkStartingBashCommand", () => {
       "git branch --show-current",
       "git branch --merged main",
       "git branch --contains HEAD",
+      "git branch --sort committerdate",
+      "git branch --format '%(refname:short)'",
       "git branch -d old-branch",
       "git branch -D old-branch",
       "git branch --delete old-branch",
@@ -1197,6 +1199,8 @@ describe("isWorkStartingBashCommand", () => {
     assert.equal(isWorkStartingBashCommand("git switch --create feat/x"), true);
     assert.equal(isWorkStartingBashCommand("git switch --force-create=feat/x"), true);
     assert.equal(isWorkStartingBashCommand("git switch --orphan empty"), true);
+    assert.equal(isWorkStartingBashCommand("git switch -t origin/feature"), true);
+    assert.equal(isWorkStartingBashCommand("git switch --track origin/feature"), true);
   });
 
   it("blocks git worktree add", () => {
@@ -1228,6 +1232,9 @@ describe("isWorkStartingBashCommand", () => {
     assert.equal(isWorkStartingBashCommand("rtk git push"), true);
     assert.equal(isWorkStartingBashCommand('rtk proxy git commit -m "x"'), true);
     assert.equal(isWorkStartingBashCommand('env FOO=1 git commit -m "x"'), true);
+    assert.equal(isWorkStartingBashCommand("env -S 'git push'"), true);
+    assert.equal(isWorkStartingBashCommand("env --split-string='FOO=1 git commit -m x'"), true);
+    assert.equal(isWorkStartingBashCommand("time -p git push"), true);
     assert.equal(isWorkStartingBashCommand("timeout 10 git push"), true);
     assert.equal(isWorkStartingBashCommand('nice -n 5 git commit -m "x"'), true);
     assert.equal(isWorkStartingBashCommand("nohup git push"), true);
@@ -1242,17 +1249,23 @@ describe("isWorkStartingBashCommand", () => {
 
   it("blocks work-starting commands inside shell control-flow blocks", () => {
     assert.equal(isWorkStartingBashCommand('if true; then git commit -m "x"; fi'), true);
+    assert.equal(isWorkStartingBashCommand("if git commit -m x; then echo ok; fi"), true);
+    assert.equal(isWorkStartingBashCommand("while git push; do sleep 1; done"), true);
+    assert.equal(isWorkStartingBashCommand("until gh pr create --fill; do :; done"), true);
     assert.equal(isWorkStartingBashCommand("for i in 1; do git push; done"), true);
     assert.equal(isWorkStartingBashCommand("case $x in a) git push ;; esac"), true);
   });
 
   it("allows non-work commands inside shell control-flow blocks", () => {
     assert.equal(isWorkStartingBashCommand("if true; then echo ok; fi"), false);
+    assert.equal(isWorkStartingBashCommand("time -p echo ok"), false);
     assert.equal(isWorkStartingBashCommand("case $x in a) echo ok ;; esac"), false);
   });
 
   it("blocks work-starting commands inside literal eval or shell -c scripts", () => {
     assert.equal(isWorkStartingBashCommand("bash -c 'git push'"), true);
+    assert.equal(isWorkStartingBashCommand("bash -O extglob -c 'git push'"), true);
+    assert.equal(isWorkStartingBashCommand("bash --option extglob -c 'git push'"), true);
     assert.equal(isWorkStartingBashCommand("sh -ec 'gh issue create --title x'"), true);
     assert.equal(isWorkStartingBashCommand('eval "git commit -m x"'), true);
   });

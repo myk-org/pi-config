@@ -51,12 +51,13 @@ const LINE_EXCEEDS_LIMIT_NOTICE_RE = /\[Line \d+ is [^,]+, exceeds [^\]]+ limit\
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 const SHELL_INTERPRETERS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
-const STATEMENT_PREFIX_KEYWORDS = new Set(["!", "time", "{", "then", "do", "else", "elif"]);
+const STATEMENT_PREFIX_KEYWORDS = new Set(["!", "{", "if", "then", "elif", "else", "while", "until", "do"]);
 const SUDO_VALUE_FLAGS = new Set(["-u", "-g", "-C", "-D", "-R", "-T", "-h", "-p", "-r", "-t", "-U"]);
 const XARGS_VALUE_FLAGS = new Set([
   "-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s",
   "--arg-file", "--delimiter", "--eof", "--replace", "--max-lines", "--max-args", "--max-procs", "--max-chars",
 ]);
+const SHELL_VALUE_OPTIONS = new Set(["-o", "+o", "-O", "+O", "--option", "--rcfile", "--init-file"]);
 
 const GIT_GLOBAL_VALUE_FLAGS = new Set([
   "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix",
@@ -66,11 +67,15 @@ const GIT_BRANCH_NON_CREATE_FLAGS = new Set([
   "-l", "--list", "-d", "-D", "--delete", "-a", "--all", "-r", "--remotes",
   "-v", "-vv", "--verbose", "--show-current", "--contains", "--no-contains",
   "--merged", "--no-merged", "--points-at", "--edit-description",
-  "--unset-upstream", "-u", "--set-upstream-to",
+  "--unset-upstream", "-u", "--set-upstream-to", "--sort", "--format",
+]);
+const GIT_BRANCH_VALUE_FLAGS = new Set([
+  "--contains", "--no-contains", "--merged", "--no-merged", "--points-at",
+  "-u", "--set-upstream-to", "--sort", "--format", "--color", "--column", "--abbrev",
 ]);
 const GIT_BRANCH_NON_CREATE_PREFIXES = [
   "--contains=", "--no-contains=", "--merged=", "--no-merged=",
-  "--points-at=", "--set-upstream-to=",
+  "--points-at=", "--set-upstream-to=", "--sort=", "--format=",
 ];
 const GIT_COMMIT_VALUE_FLAGS = new Set([
   "-m", "--message", "-F", "--file", "-C", "--reuse-message", "-c", "--reedit-message",
@@ -548,6 +553,11 @@ function isWorkStartingGitBranch(subArgs: readonly string[]): boolean {
       (arg.startsWith("-") && !arg.startsWith("--") && /^-[a-zA-Z]*[ldDarv]/.test(arg))
     ) {
       nonCreating = true;
+      if (GIT_BRANCH_VALUE_FLAGS.has(arg)) j++;
+      continue;
+    }
+    if (GIT_BRANCH_VALUE_FLAGS.has(arg)) {
+      j++;
       continue;
     }
     if (arg.startsWith("-")) continue;
@@ -623,7 +633,14 @@ function isWorkStartingGit(args: readonly string[]): boolean {
         j++;
         continue;
       }
-      if (arg.startsWith("--create=") || arg.startsWith("--force-create=") || /^-[cC].+/.test(arg)) {
+      if (
+        arg === "-t" ||
+        arg === "--track" ||
+        arg.startsWith("--track=") ||
+        arg.startsWith("--create=") ||
+        arg.startsWith("--force-create=") ||
+        /^-[cC].+/.test(arg)
+      ) {
         createsBranch = true;
       }
     }
@@ -654,23 +671,37 @@ function isWorkStartingForge(cmd: "gh" | "glab", args: readonly string[]): boole
   return !hasHelpOrVersionFlag(args.slice(i + 2), FORGE_CREATE_VALUE_FLAGS);
 }
 
-function resolveUnwrappedCommand(tokens: readonly string[]): { cmd: string; args: string[] } | null {
+function resolveUnwrappedCommand(initialTokens: readonly string[]): { cmd: string; args: string[] } | null {
+  let tokens = [...initialTokens];
   let idx = 0;
+  let splitExpansions = 0;
 
   while (idx < tokens.length) {
-    const tok = tokens[idx]!;
-    if (STATEMENT_PREFIX_KEYWORDS.has(tok) || ENV_ASSIGN_RE.test(tok)) {
-      idx++;
-      continue;
+    while (idx < tokens.length) {
+      const tok = tokens[idx]!;
+      if (STATEMENT_PREFIX_KEYWORDS.has(tok) || ENV_ASSIGN_RE.test(tok)) {
+        idx++;
+        continue;
+      }
+      break;
     }
-    break;
-  }
+    if (idx >= tokens.length) return null;
 
-  // Unwrap transparent wrappers & launchers
-  while (idx < tokens.length) {
     const raw = tokens[idx]!;
     const cmd = raw.includes("/") ? path.posix.basename(raw) : raw;
     if (!cmd) return null;
+
+    if (cmd === "time") {
+      idx++;
+      while (idx < tokens.length && tokens[idx]!.startsWith("-") && tokens[idx] !== "-") {
+        if (tokens[idx] === "--") {
+          idx++;
+          break;
+        }
+        idx++;
+      }
+      continue;
+    }
 
     if (cmd === "rtk") {
       idx++;
@@ -698,11 +729,25 @@ function resolveUnwrappedCommand(tokens: readonly string[]): { cmd: string; args
 
     if (cmd === "env") {
       idx++;
+      let replacedTokens = false;
       while (idx < tokens.length && tokens[idx]!.startsWith("-") && tokens[idx] !== "-") {
         const flag = tokens[idx]!;
         if (flag === "--") {
           idx++;
           break;
+        }
+        if (flag === "-S" || flag === "--split-string" || flag.startsWith("--split-string=")) {
+          const splitStr = flag.includes("=") ? flag.slice(flag.indexOf("=") + 1) : tokens[idx + 1];
+          const nextIdx = flag.includes("=") ? idx + 1 : idx + 2;
+          if (splitStr && splitExpansions < MAX_BASH_RECURSION_DEPTH) {
+            splitExpansions++;
+            tokens = [...tokenizeStatement(splitStr), ...tokens.slice(nextIdx)];
+            idx = 0;
+            replacedTokens = true;
+            break;
+          }
+          idx = nextIdx;
+          continue;
         }
         if (flag === "-u" || flag === "--unset" || flag === "-C" || flag === "--chdir" || flag === "-P") {
           idx += 2;
@@ -710,6 +755,7 @@ function resolveUnwrappedCommand(tokens: readonly string[]): { cmd: string; args
         }
         idx++;
       }
+      if (replacedTokens) continue;
       while (idx < tokens.length && ENV_ASSIGN_RE.test(tokens[idx]!)) idx++;
       continue;
     }
@@ -868,11 +914,11 @@ function extractShellDashCScript(args: readonly string[]): string | null {
     if (arg === "-c" || (arg.startsWith("-") && !arg.startsWith("--") && /^-[a-zA-Z]*c/.test(arg))) {
       return args[i + 1] ?? null;
     }
-    if (arg === "-o" || arg === "+o") {
+    if (SHELL_VALUE_OPTIONS.has(arg)) {
       i++;
       continue;
     }
-    if (!arg.startsWith("-")) break;
+    if (!arg.startsWith("-") && !arg.startsWith("+")) break;
   }
   return null;
 }
