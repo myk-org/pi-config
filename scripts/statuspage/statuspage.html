@@ -2638,6 +2638,14 @@ function sessionDisplayLabel(s) {
   return sid || "session";
 }
 
+function sessionAttributionLabel(s) {
+  const machine = String((s && s.machine) || "").trim();
+  const remote = Boolean(s && (s.remote === true || s.remote === 1 || s.remote === "true"));
+  if (!machine && !remote) return "";
+  if (remote) return machine ? `remote · ${machine}` : "remote";
+  return machine ? `local · ${machine}` : "local";
+}
+
 function shortDate(iso) {
   if (!iso) return "";
   const d = new Date(iso);
@@ -2879,7 +2887,8 @@ function renderUsageSidebarTree(raw) {
       const cKey = sessionKeyOf(peer);
       const isPeerActive = activeView === "usage" && usageSelectedProject === pKey && usageSelectedSession === cKey;
       const cLabel = sessionDisplayLabel(peer);
-      return `<button type="button" class="usage-tree-sess-btn usage-tree-peer-btn${isPeerActive ? " active" : ""}" data-usage-sess-proj="${esc(pKey)}" data-usage-sess="${esc(cKey)}" ${nestedAttr} title="${esc(`${cLabel} (${peer.session_id || cKey}) · ${fmtUsd(peer.cost_usd)}`)}">`
+      const peerAttr = sessionAttributionLabel(peer);
+      return `<button type="button" class="usage-tree-sess-btn usage-tree-peer-btn${isPeerActive ? " active" : ""}" data-usage-sess-proj="${esc(pKey)}" data-usage-sess="${esc(cKey)}" ${nestedAttr} data-usage-machine="${esc(String(peer.machine || ""))}" data-usage-remote="${peer.remote ? "1" : "0"}" title="${esc(`${cLabel} (${peer.session_id || cKey})${peerAttr ? ` · ${peerAttr}` : ""} · ${fmtUsd(peer.cost_usd)}`)}">`
         + `<span class="usage-tree-label">${esc(cLabel)}</span>`
         + `<span class="usage-tree-cost">${esc(fmtUsd(peer.cost_usd))}</span>`
         + `</button>`;
@@ -2905,13 +2914,14 @@ function renderUsageSidebarTree(raw) {
               const peersListHtml = isPeersExpanded
                 ? `<div class="usage-tree-peers" data-usage-nested-under="${esc(sKey)}">${node.peers.map((peer) => renderPeerBtn(peer, `data-usage-nested-under="${esc(sKey)}"`)).join("")}</div>`
                 : "";
+              const sAttr = sessionAttributionLabel(s);
               const sessTitle = peerCount > 0
-                ? `${sLabel} (${s.session_id || sKey}) · ${fmtUsd(s.cost_usd)} · ${peerCount} ${peerNoun} (${fmtUsd(node.peersCostUsd)})`
-                : `${sLabel} (${s.session_id || sKey}) · ${fmtUsd(s.cost_usd)}`;
+                ? `${sLabel} (${s.session_id || sKey})${sAttr ? ` · ${sAttr}` : ""} · ${fmtUsd(s.cost_usd)} · ${peerCount} ${peerNoun} (${fmtUsd(node.peersCostUsd)})`
+                : `${sLabel} (${s.session_id || sKey})${sAttr ? ` · ${sAttr}` : ""} · ${fmtUsd(s.cost_usd)}`;
               return `<div class="usage-tree-node" data-usage-parent-node="${esc(sKey)}">`
                 + `<div class="usage-tree-sess-row">`
                 + toggleHtml
-                + `<button type="button" class="usage-tree-sess-btn${isSessActive ? " active" : ""}" data-usage-sess-proj="${esc(pKey)}" data-usage-sess="${esc(sKey)}" title="${esc(sessTitle)}">`
+                + `<button type="button" class="usage-tree-sess-btn${isSessActive ? " active" : ""}" data-usage-sess-proj="${esc(pKey)}" data-usage-sess="${esc(sKey)}" data-usage-machine="${esc(String(s.machine || ""))}" data-usage-remote="${s.remote ? "1" : "0"}" title="${esc(sessTitle)}">`
                 + `<span class="usage-tree-label">${esc(sLabel)}</span>`
                 + peerBadgeHtml
                 + `<span class="usage-tree-cost">${esc(fmtUsd(s.cost_usd))}</span>`
@@ -3110,6 +3120,8 @@ function renderTop5SessionsTable(projKey, projLabel, sessions, projCost, projTok
     const share = Math.max(0, Math.min(100, calcSharePct(Number(s.cost_usd) || 0, projCost, Number(s.total_tokens) || 0, projTok)));
     const lastActive = s.last_ts ? genLocal(s.last_ts) : "—";
     const subParts = [sid];
+    const sAttr = sessionAttributionLabel(s);
+    if (sAttr) subParts.push(sAttr);
     if (s.session_cwd && s.session_cwd !== projKey) subParts.push(s.session_cwd);
     return `<tr class="usage-click-row" data-select-session="${esc(sKey)}">
       <td>
@@ -3212,6 +3224,7 @@ function renderUsageView(raw) {
       <div class="usage-meta-grid">
         <span><b>Session:</b> <code>${esc((rawSess && rawSess.session_id) || usageSelectedSession)}</code></span>
         ${rawSess && rawSess.session_cwd ? `<span><b>CWD:</b> <code>${esc(rawSess.session_cwd)}</code></span>` : ""}
+        ${rawSess && sessionAttributionLabel(rawSess) ? `<span><b>Machine:</b> <code>${esc(String(rawSess.machine || ""))}</code> · ${rawSess.remote ? "remote" : "local"}</span>` : ""}
         ${rawSess && rawSess.first_ts ? `<span><b>First:</b> ${esc(genLocal(rawSess.first_ts))}</span>` : ""}
         ${rawSess && rawSess.last_ts ? `<span><b>Last:</b> ${esc(genLocal(rawSess.last_ts))}</span>` : ""}
       </div>

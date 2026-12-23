@@ -67,6 +67,7 @@ import {
   type SessionsDomainHandler,
 } from "./ws-hub/sessions-handler.ts";
 import { createTasksHandler, type TasksDomainHandler } from "./ws-hub/tasks-handler.ts";
+import { createUsageHandler, type UsageDomainHandler } from "./ws-hub/usage-handler.ts";
 import { readGlobalPiWsBind } from "./daemon-shared.ts";
 
 const log = createLogger("pi-ws-server");
@@ -82,6 +83,8 @@ export interface StartPiWsServerOptions {
   lockfilePath?: string | null;
   tokenStorePath?: string | null;
   comsQueuePath?: string | null;
+  /** Optional usage DB path override (tests); defaults to PI_WS_USAGE_DB / PI_STATUSPAGE_USAGE_DB or ~/.pi/statuspage/usage.db. */
+  usageDbPath?: string | null;
   /** Optional override for COMS offline reply fallback grace window in ms (tests). */
   comsReplyFallbackGraceMs?: number;
   /** Optional overrides for recreating loopback `rex forward share` tunnels on startup (tests). */
@@ -133,6 +136,7 @@ export interface PiWsServerHandle {
   readonly comsHandler: ComsDomainHandler;
   readonly confirmHandler: ConfirmDomainHandler;
   readonly machinesHandler: MachinesDomainHandler;
+  readonly usageHandler: UsageDomainHandler;
   stop(): Promise<void>;
 }
 
@@ -299,7 +303,8 @@ function isAllowedHostHeader(
       pathname === "/api/coms/peers" ||
       pathname === "/api/coms/capacity" ||
       pathname === "/api/machines" ||
-      pathname === "/api/machines/sync-image")
+      pathname === "/api/machines/sync-image" ||
+      pathname === "/api/usage")
   ) {
     return true;
   }
@@ -420,6 +425,8 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   hub.registerHandler(comsHandler);
   hub.registerHandler(confirmHandler);
   hub.registerHandler(machinesHandler);
+  const usageHandler = createUsageHandler({ dbPath: opts.usageDbPath });
+  hub.registerHandler(usageHandler);
   for (const extraHandler of opts.handlers ?? []) {
     hub.registerHandler(extraHandler);
   }
@@ -1242,6 +1249,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     comsHandler,
     confirmHandler,
     machinesHandler,
+    usageHandler,
     stop,
   };
 }

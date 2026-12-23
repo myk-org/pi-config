@@ -12,12 +12,12 @@ export const MAX_WS_HUB_FRAME_BYTES = 16 * 1024 * 1024;
 /** Exit code emitted by supervised COMS peers when requesting a clean supervisor `--continue` restart on `session.reload`. */
 export const WS_HUB_PEER_RELOAD_EXIT_CODE = 75;
 
-export type WsHubDomain = "session" | "runtime" | "task" | "coms" | "diff" | "confirm" | "machines";
+export type WsHubDomain = "session" | "runtime" | "task" | "coms" | "diff" | "confirm" | "machines" | "usage";
 export type WsHubBackend = "native" | "podman";
 export type WsHubRole = "peer" | "client";
 export type WsHubSessionStatus = "idle" | "working" | "waiting_for_input";
 
-export const WS_HUB_DOMAINS: readonly WsHubDomain[] = ["session", "runtime", "task", "coms", "diff", "confirm", "machines"] as const;
+export const WS_HUB_DOMAINS: readonly WsHubDomain[] = ["session", "runtime", "task", "coms", "diff", "confirm", "machines", "usage"] as const;
 export const WS_HUB_MACHINES_SYNC_REX_METHOD = "machines.sync_rex" as const;
 export const WS_HUB_MACHINES_UPDATE_METHOD = "machines.update" as const;
 export const WS_HUB_MACHINES_CHANGED_EVENT = "machines.changed" as const;

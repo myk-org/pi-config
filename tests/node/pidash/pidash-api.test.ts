@@ -9,7 +9,7 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, it } from "node:test";
 
-import { createPidashApiRouter, createVersionCollector, isSkillRequireBeforeWork, PIDASH_API_ROUTES, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
+import { collectUsage, createPidashApiRouter, createVersionCollector, isSkillRequireBeforeWork, PIDASH_API_ROUTES, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
 import { DISCORD_SLASH_COMMAND_NAMES } from "../../../extensions/pidash/discord-commands.ts";
 import { createDaemonServer } from "../../../scripts/daemon-shared.ts";
 import { createAsyncAgentRegistry, registerPidashSession, type PiClient } from "../../../scripts/pidash-session-state.ts";
@@ -2249,7 +2249,16 @@ describe("pidash loopback /api/* surface", () => {
       db.close();
     }
 
-    const router = createPidashApiRouter(makeBaseDeps(tmpRoot, { usageDbPath: dbPath }));
+    const router = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, {
+        usageDbPath: dbPath,
+        fetchUsage: async (query) =>
+          collectUsage({ usageDbPath: dbPath } as PidashApiDeps, query.period ?? null, query.from, query.to, {
+            activeDaysProject: query.activeDaysProject,
+            activeDaysSession: query.activeDaysSession,
+          }),
+      }),
+    );
     const res = await invokeRouter(router, { urlPath: "/api/usage?period=all" });
     assert.equal(res.response.statusCode, 200);
     const data = res.response.json();
@@ -2405,6 +2414,96 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(entry.requireBeforeWork, true);
     assert.equal(skills.requireBeforeWorkCount, 1);
     assert.deepEqual(skills.requireBeforeWork, ["long-meta-skill"]);
+  });
+
+  it("proxies /api/usage to pi-ws-server and redacts host paths for non-loopback callers", async () => {
+    const directDb = path.join(tmpRoot, "must-not-read-directly.db");
+    let captured: any = null;
+    const hubPayload = {
+      period: "all",
+      date_range: { from: null, to: null },
+      active_days: [],
+      generated_at: new Date(0).toISOString(),
+      db_available: true,
+      db_stats: { files_indexed: 1, files_updated: 0, sync_ms: 0 },
+      totals: { cost_usd: 1, input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0, total_tokens: 2, cache_hit_pct: 0, turns: 1, sessions: 1, projects: 1 },
+      models: [],
+      kinds: [],
+      projects: [
+        {
+          project_key: "/home/secret/remote-proj",
+          project_name: "remote-proj",
+          cost_usd: 1,
+          total_tokens: 2,
+          input_tokens: 1,
+          output_tokens: 1,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          reasoning_tokens: 0,
+          cache_hit_pct: 0,
+          turns: 1,
+          sessions_count: 1,
+          last_ts: "2026-05-01T00:00:00Z",
+          models: [],
+          kinds: [],
+          sessions: [
+            {
+              session_key: "s1#abc",
+              session_id: "s1",
+              session_name: "Remote",
+              session_cwd: "/home/secret/remote-proj",
+              first_ts: "2026-05-01T00:00:00Z",
+              last_ts: "2026-05-01T00:00:00Z",
+              is_peer: true,
+              parent_session_id: "",
+              machine: "mediaserver",
+              remote: true,
+              turns: 1,
+              cost_usd: 1,
+              total_tokens: 2,
+              input_tokens: 1,
+              output_tokens: 1,
+              cache_read_tokens: 0,
+              cache_write_tokens: 0,
+              reasoning_tokens: 0,
+              cache_hit_pct: 0,
+              models: [],
+              kinds: [],
+            },
+          ],
+        },
+      ],
+    };
+    const router = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, {
+        getBind: () => "0.0.0.0",
+        usageDbPath: directDb,
+        fetchUsage: async (query) => {
+          captured = query;
+          return { ok: true, data: hubPayload };
+        },
+      }),
+    );
+
+    const local = await invokeRouter(router, { urlPath: "/api/usage?period=7d&session_id=s1" });
+    assert.equal(local.response.statusCode, 200);
+    assert.equal(local.response.json().projects[0].project_key, "/home/secret/remote-proj");
+    assert.equal(captured.period, "7d");
+    assert.equal(captured.sessionId, "s1");
+
+    const remote = await invokeRouter(router, {
+      urlPath: "/api/usage?period=all",
+      remoteAddress: "192.168.1.44",
+      host: "192.168.1.10:19190",
+    });
+    assert.equal(remote.response.statusCode, 200);
+    const body = remote.response.json();
+    assert.equal(body.projects[0].project_key, "remote-proj");
+    assert.equal(body.projects[0].sessions[0].session_cwd, "remote-proj");
+    assert.equal(body.projects[0].sessions[0].machine, "mediaserver");
+    assert.equal(body.projects[0].sessions[0].remote, true);
+    assert.equal(remote.response.bodyText.includes("/home/secret"), false);
+    assert.equal(fs.existsSync(directDb), false, "PiDash must not open usage.db directly when hub fetch is configured");
   });
 
   it("detects adopted on /api/skills when frontmatter exceeds 8,192 bytes (#2058)", async () => {

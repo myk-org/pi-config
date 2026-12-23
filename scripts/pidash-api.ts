@@ -248,6 +248,18 @@ export interface PidashApiDeps {
   comsDir?: string;
   homeDir?: string;
   usageDbPath?: string;
+  /** Authoritative usage query proxied to `pi-ws-server` (`GET /api/usage`). */
+  fetchUsage?: (query: {
+    period?: string | null;
+    from?: string | null;
+    to?: string | null;
+    days?: string | null;
+    project?: string | null;
+    model?: string | null;
+    sessionId?: string | null;
+    activeDaysProject?: string | null;
+    activeDaysSession?: string | null;
+  }) => Promise<{ ok: true; data: unknown } | { ok: false; status: number; error: string }>;
   packageRoot?: string;
   sidecarPort?: number;
   statuspagePort?: number;
@@ -3394,6 +3406,8 @@ export interface UsageSessionSummary {
   last_ts: string;
   is_peer: boolean;
   parent_session_id: string;
+  machine: string | null;
+  remote: boolean;
   turns: number;
   cost_usd: number;
   total_tokens: number;
@@ -3818,6 +3832,8 @@ export function collectUsage(
       const parentSessionSelect = fileCols.has("parent_session_id")
         ? "f.parent_session_id AS parent_session_id"
         : "'' AS parent_session_id";
+      const machineSelect = fileCols.has("machine") ? "f.machine AS machine" : "'' AS machine";
+      const remoteSelect = fileCols.has("remote") ? "f.remote AS remote" : "0 AS remote";
 
       const activeDays = queryUsageActiveDays(db, scopeOpts?.activeDaysProject, scopeOpts?.activeDaysSession);
 
@@ -3850,6 +3866,8 @@ export function collectUsage(
           f.last_ts AS last_ts,
           ${isPeerSelect},
           ${parentSessionSelect},
+          ${machineSelect},
+          ${remoteSelect},
           b.provider AS provider,
           b.model AS model,
           ${kindSelect},
@@ -3919,6 +3937,8 @@ export function collectUsage(
             last_ts: string;
             is_peer: boolean;
             parent_session_id: string;
+            machine: string;
+            remote: boolean;
             turns: number;
             input_tokens: number;
             output_tokens: number;
@@ -3945,6 +3965,8 @@ export function collectUsage(
       const lastTs = String(row.last_ts ?? "");
       const isPeer = Boolean(Number(row.is_peer ?? 0));
       const parentSessionId = String(row.parent_session_id ?? "");
+      const machine = String(row.machine ?? "");
+      const remote = Boolean(Number(row.remote ?? 0));
       const provider = String(row.provider ?? "unknown");
       const model = String(row.model ?? "unknown");
       const kind = String(row.kind ?? "assistant").trim() || "assistant";
@@ -4012,6 +4034,8 @@ export function collectUsage(
           last_ts: lastTs,
           is_peer: isPeer,
           parent_session_id: parentSessionId,
+          machine,
+          remote,
           turns: 0,
           input_tokens: 0,
           output_tokens: 0,
@@ -4057,6 +4081,8 @@ export function collectUsage(
           last_ts: sess.last_ts,
           is_peer: sess.is_peer,
           parent_session_id: sess.parent_session_id,
+          machine: sess.machine || null,
+          remote: sess.remote,
           turns: sess.turns,
           cost_usd: sCost,
           total_tokens: sess.total_tokens,
@@ -4136,6 +4162,40 @@ export function collectUsage(
     log.warn("usage_db_read_failed", { dbPath, error: errMsg });
     return { ok: false, status: 500, error: `Failed to read usage database: ${errMsg}` };
   }
+}
+
+function redactUsagePathForRemote(raw: string): string {
+  const trimmed = raw.replace(/[\\/]+$/, "");
+  if (!trimmed) return raw;
+  const isAbsolute = trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/.test(trimmed);
+  if (!isAbsolute) return raw;
+  return path.posix.basename(trimmed.replaceAll("\\", "/")) || ".";
+}
+
+/** Redact host-absolute usage paths for non-loopback PiDash callers. */
+export function redactUsagePayloadForRemote<T>(payload: T): T {
+  if (!payload || typeof payload !== "object") return payload;
+  const root = payload as any;
+  if (!Array.isArray(root.projects)) return payload;
+  return {
+    ...root,
+    projects: root.projects.map((project: any) => ({
+      ...project,
+      project_key:
+        typeof project?.project_key === "string"
+          ? redactUsagePathForRemote(project.project_key)
+          : project?.project_key,
+      sessions: Array.isArray(project?.sessions)
+        ? project.sessions.map((session: any) => ({
+            ...session,
+            session_cwd:
+              typeof session?.session_cwd === "string"
+                ? redactUsagePathForRemote(session.session_cwd)
+                : session?.session_cwd,
+          }))
+        : project?.sessions,
+    })),
+  } as T;
 }
 
 // ── Router factory ──────────────────────────────────────────────────
@@ -4220,22 +4280,34 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
         return;
       }
 
+      // Honor configured pi_ws_bind: when explicitly bound non-loopback, LAN callers
+      // reaching that bind receive full peer/session/cost/telemetry data (secrets/tokens/
+      // auth.json/HMAC keys are always excluded regardless of caller).
+      const nonLoopbackCaller = !isLoopbackAddress(remoteAddress);
+      const remoteCaller = loopbackOnly && nonLoopbackCaller;
+
       if (pathname === "/api/usage") {
-        const result = collectUsage(
-          deps,
-          url.searchParams.get("period"),
-          url.searchParams.get("from"),
-          url.searchParams.get("to"),
-          {
-            activeDaysProject: url.searchParams.get("active_days_project"),
-            activeDaysSession: url.searchParams.get("active_days_session"),
-          },
-        );
+        const query = {
+          period: url.searchParams.get("period") ?? url.searchParams.get("range"),
+          from: url.searchParams.get("from"),
+          to: url.searchParams.get("to"),
+          days: url.searchParams.get("days"),
+          project: url.searchParams.get("project"),
+          model: url.searchParams.get("model"),
+          sessionId: url.searchParams.get("session_id") ?? url.searchParams.get("session"),
+          activeDaysProject: url.searchParams.get("active_days_project"),
+          activeDaysSession: url.searchParams.get("active_days_session"),
+        };
+        if (!deps.fetchUsage) {
+          sendJson(res, 503, { error: "usage unavailable: pi-ws-server is not configured" });
+          return;
+        }
+        const result = await deps.fetchUsage(query);
         if (!result.ok) {
           sendJson(res, result.status, { error: result.error });
           return;
         }
-        sendJson(res, 200, result.data);
+        sendJson(res, 200, nonLoopbackCaller ? redactUsagePayloadForRemote(result.data) : result.data);
         return;
       }
 
@@ -4244,12 +4316,6 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
         sendJson(res, 200, readStatus());
         return;
       }
-
-      // Honor configured pi_ws_bind: when explicitly bound non-loopback, LAN callers
-      // reaching that bind receive full peer/session/cost/telemetry data (secrets/tokens/
-      // auth.json/HMAC keys are always excluded regardless of caller).
-      const nonLoopbackCaller = !isLoopbackAddress(remoteAddress);
-      const remoteCaller = loopbackOnly && nonLoopbackCaller;
 
       if (pathname === "/api/discord") {
         let discordCwd: string | null = null;

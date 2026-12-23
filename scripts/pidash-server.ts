@@ -356,6 +356,84 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
   });
   const piWsToken = opts.piWsToken ?? (process.env.PI_WS_TOKEN?.trim() || undefined);
   const registerSignalHandlers = opts.registerSignalHandlers ?? true;
+
+  const fetchHubUsage = (
+    query: {
+      period?: string | null;
+      from?: string | null;
+      to?: string | null;
+      days?: string | null;
+      project?: string | null;
+      model?: string | null;
+      sessionId?: string | null;
+      activeDaysProject?: string | null;
+      activeDaysSession?: string | null;
+    },
+  ): Promise<{ ok: true; data: unknown } | { ok: false; status: number; error: string }> => {
+    return new Promise((resolve) => {
+      let url: URL;
+      try {
+        url = new URL(piWsUrl);
+        url.protocol = url.protocol === "wss:" ? "https:" : "http:";
+        url.pathname = "/api/usage";
+        url.search = "";
+        url.hash = "";
+        const params: Record<string, string | null | undefined> = {
+          period: query.period,
+          from: query.from,
+          to: query.to,
+          days: query.days,
+          project: query.project,
+          model: query.model,
+          session_id: query.sessionId,
+          active_days_project: query.activeDaysProject,
+          active_days_session: query.activeDaysSession,
+        };
+        for (const [key, value] of Object.entries(params)) {
+          if (typeof value === "string" && value.trim()) url.searchParams.set(key, value.trim());
+        }
+      } catch (err: any) {
+        resolve({ ok: false, status: 500, error: `Invalid pi-ws-server URL: ${err?.message ?? String(err)}` });
+        return;
+      }
+      const transport = url.protocol === "https:" ? https : http;
+      const headers: Record<string, string> = {};
+      if (piWsToken) headers.Authorization = `Bearer ${piWsToken}`;
+      const req = transport.request(url, { method: "GET", headers, timeout: 5_000 }, (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => {
+          if (body.length < 4 * 1024 * 1024) body += chunk;
+        });
+        res.on("end", () => {
+          let parsed: any = null;
+          try {
+            parsed = body ? JSON.parse(body) : null;
+          } catch {
+            parsed = null;
+          }
+          const status = res.statusCode ?? 0;
+          if (status >= 200 && status < 300 && parsed && typeof parsed === "object") {
+            resolve({ ok: true, data: parsed });
+            return;
+          }
+          const message =
+            parsed && typeof parsed.error === "string"
+              ? parsed.error
+              : `pi-ws-server /api/usage returned HTTP ${status || "unknown"}`;
+          resolve({ ok: false, status: status || 502, error: message });
+        });
+      });
+      req.on("error", (err: any) => {
+        resolve({ ok: false, status: 502, error: `pi-ws-server /api/usage unavailable: ${err?.message ?? String(err)}` });
+      });
+      req.on("timeout", () => {
+        req.destroy();
+        resolve({ ok: false, status: 504, error: "pi-ws-server /api/usage timed out" });
+      });
+      req.end();
+    });
+  };
   const enableDiscord = opts.enableDiscord ?? true;
 
   const debugLogWriter =
@@ -1215,6 +1293,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     getSyncAgents: () => Array.from(sessionSyncAgentsMap.values()).flat(),
     getLiveCrons: () => sessionCronSnapshots.values(),
     getStartupError: () => getStartupError(),
+    fetchUsage: fetchHubUsage,
     getDiscordStatus: (cwd?: string | null) => discordBotHandle?.getStatus(cwd) ?? null,
     getRexStatus: () => (rexStatusCache.local || Object.keys(rexStatusCache.machines).length > 0 ? rexStatusCache : null),
     getRexDiscovery: () => rexDiscoveryCache,

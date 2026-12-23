@@ -3820,6 +3820,29 @@ const sampleUsage = {
     assert proc.returncode == 0, f"node harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
+def test_usage_sidebar_surfaces_remote_machine_attribution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Remote native / remote Podman sessions show hub-stamped machine attribution."""
+    _run_usage_sidebar_node_check(
+        tmp_path,
+        monkeypatch,
+        """
+  const storage = new Map([["work-status-usage-expanded-projects", JSON.stringify(["/workspace/pi-config"])]]);
+  sampleUsage.projects[0].sessions[0].machine = "host-a";
+  sampleUsage.projects[0].sessions[0].remote = false;
+  sampleUsage.projects[0].sessions[1].machine = "mediaserver";
+  sampleUsage.projects[0].sessions[1].remote = true;
+  const inst = runWithStorage(storage, { search: "" });
+  vm.runInContext('expandedUsagePeerGroups.add(usageParentPeersKey("/workspace/pi-config", "main-1"));', inst.ctx);
+  vm.runInContext("usageData = " + JSON.stringify(sampleUsage) + "; renderUsageSidebarTree(usageData);", inst.ctx);
+  const html = inst.getTreeHtml();
+  assert.ok(html.includes('data-usage-machine="mediaserver"'));
+  assert.ok(html.includes('data-usage-remote="1"'));
+  assert.ok(html.includes("remote · mediaserver"));
+  assert.ok(html.includes("local · host-a"));
+""",
+    )
+
+
 def test_usage_sidebar_nests_peers_collapsed_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Nested peer sub-trees render collapsed by default under their owning main session."""
     _run_usage_sidebar_node_check(

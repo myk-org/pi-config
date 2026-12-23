@@ -303,7 +303,7 @@ pi-config/
 │   │   ├── network_mounts.py        # Zero-blocking `/proc/mounts` network-FS detector & non-blocking TCP/subprocess reachability guard
 │   │   ├── statuspage.py            # 2-layer PR & work status generator (Universal Core + composable gates)
 │   │   ├── statuspage_server.py     # Loopback-only SSE + multi-repo Hub HTTP server with /api/health, /api/usage & lockfile
-│   │   ├── usage_db.py              # Incremental delta SQLite indexer & query engine over Pi session JSONL files (`~/.pi/statuspage/usage.db`)
+│   │   ├── usage_db.py              # Read-only query engine over `~/.pi/statuspage/usage.db` (written solely by pi-ws-server; preserves historical rows, zero local JSONL scanning)
 │   │   ├── statuspage.html          # Adaptive status page template, always-visible Usage tab (`?view=usage`), & client-side SSE renderer (inlines `extensions/shared/ui/theme-tokens.css` via `__SHARED_THEME_CSS__` and dynamic SVG favicon via `__FAVICON__`)
 │   │   ├── statuspage.render.mjs    # ESM Node SSR pre-renderer
 │   │   ├── verify_statuspage.py     # Invariant verifier (generic + strict gated repos)
@@ -317,7 +317,8 @@ pi-config/
 │   │   ├── machines-handler.ts     # Remote machines domain handler (`/api/machines`, `machines.*` RPC, SHA-256 bearer auth & source-IP verification) (#1895)
 │   │   ├── runtime-handler.ts      # Live SessionViewState, streaming deltas, async subagent registry, cron snapshots, & browser→session RPCs (#1893)
 │   │   ├── sessions-handler.ts     # Live session & peer registry domain handler
-│   │   └── tasks-handler.ts        # Cross-session `task.{create,list,get,update,delete}` RPC handler, `task.changed` events, and `GET /api/tasks` (#1890)
+│   │   ├── tasks-handler.ts        # Cross-session `task.{create,list,get,update,delete}` RPC handler, `task.changed` events, and `GET /api/tasks` (#1890)
+│   │   └── usage-handler.ts        # Sole usage.db writer: node:sqlite WAL, idempotent usage.record/usage.sync_batch, hub-stamped machine/remote, GET /api/usage (#2076)
 │   ├── serve-ui.ts                  # Shared static UI serving + auto-build for daemon servers
 │   ├── pr-retro-collect.mjs         # Deterministic $0 PR + session + check-config telemetry collector (issue #1343)
 │   ├── diagnostic-report-collect.mjs # Deterministic $0 runtime snapshot & redacted session warn/error log collector (issue #1446)
