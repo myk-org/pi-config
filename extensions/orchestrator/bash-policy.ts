@@ -8063,9 +8063,24 @@ function scanUnquotedShellSeparators(input: string): UnquotedShellSeparator[] {
  *
  * This variant keeps the same heredoc-body stripping, line-continuation
  * collapsing, and subshell-grouping-paren normalization, then splits ONLY on
- * unquoted statement/pipe separators.
+ * unquoted statement/pipe separators. With `includeSubstitutions`, command and
+ * process substitution bodies are recursively split too, so a shell hidden in
+ * `$(...)`/backticks is still classified as its own statement.
  */
-export function splitBashStatementsForClassification(command: string): string[] {
+export function splitBashStatementsForClassification(
+  command: string,
+  opts?: { includeSubstitutions?: boolean },
+): string[] {
+  return splitBashStatementsForClassificationInner(command, opts?.includeSubstitutions === true, 0);
+}
+
+const MAX_CLASSIFICATION_SUBST_DEPTH = 8;
+
+function splitBashStatementsForClassificationInner(
+  command: string,
+  includeSubstitutions: boolean,
+  depth: number,
+): string[] {
   const normalized = stripSubshellGroupingParens(
     stripHeredocBodies(command).replace(/\\\r?\n/g, " "),
   );
@@ -8080,6 +8095,15 @@ export function splitBashStatementsForClassification(command: string): string[] 
 
   const tail = normalized.slice(cursor).trim();
   if (tail) statements.push(tail);
+
+  if (includeSubstitutions && depth < MAX_CLASSIFICATION_SUBST_DEPTH) {
+    for (const stmt of [...statements]) {
+      for (const sub of extractSubshells(stmt)) {
+        statements.push(...splitBashStatementsForClassificationInner(sub, true, depth + 1));
+      }
+    }
+  }
+
   return statements;
 }
 
@@ -13579,7 +13603,8 @@ async function checkDangerousCommands(
   podmanSandbox?: { containerName: string; comsDir?: string } | null,
 ): Promise<EnforcementResult> {
   const statements = splitBashStatementsForClassification(command);
-  const dangerousRawStatements = statements.filter((stmt) => {
+  const dangerousStatements = splitBashStatementsForClassification(command, { includeSubstitutions: true });
+  const dangerousRawStatements = dangerousStatements.filter((stmt) => {
     if (isReadOnlyStatement(stmt)) return false;
     if (isNoexecSyntaxCheck(stmt)) {
       enfLog.info("dangerous_gate_noexec_syntax_check", {
@@ -13955,7 +13980,7 @@ export async function handleDecisionFlaggedDangerousBash(opts: {
   // First check whether the static dangerous-command checker matches concrete statements.
   // If so, reuse the full statement-level allowlist / Podman sandbox / `.pi/tmp` / interactive flow
   // and annotate any block reason with decision-model attribution.
-  const statements = splitBashStatementsForClassification(opts.command);
+  const statements = splitBashStatementsForClassification(opts.command, { includeSubstitutions: true });
   const staticMatched = statements.some(
     (stmt) => !isReadOnlyStatement(stmt) && !isNoexecSyntaxCheck(stmt) && DANGEROUS.some((p) => p.test(stmt)),
   );

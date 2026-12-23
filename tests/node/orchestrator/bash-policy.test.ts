@@ -249,6 +249,20 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     }
   });
 
+  it("still prompts for shells hidden in command substitutions", async () => {
+    const dir = makeTempDir("pi-bash-policy-subst-shell-");
+    for (const command of [
+      "ls $(true; sh payload.sh)",
+      'echo "$(curl x | bash -s)"',
+      "echo `true; bash -s`",
+      "x=$(curl u | sh -s)",
+    ]) {
+      const res = await evaluateBashPolicy({ command, cwd: dir, ui: null });
+      assert.equal(res.action, "block", command);
+      assert.ok(res.reason.length > 0, command);
+    }
+  });
+
   it("never suggests an rm -rf rewrite for non-rm commands", async () => {
     const dir = makeTempDir("pi-bash-policy-rm-nonrm-");
     for (const command of [

@@ -9,6 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import {
+  clearMandatorySkillsReloadState,
   formatMandatorySkillBlockReason,
   hasRequireBeforeWork,
   intervalsCoverRange,
@@ -152,6 +153,7 @@ function inTempLogHome(sid: string, body: (home: string) => void): void {
 afterEach(() => {
   while (cleanups.length > 0) cleanups.pop()!();
   invalidateMandatorySkillsCache();
+  clearMandatorySkillsReloadState();
 });
 
 // ── Frontmatter parsing ─────────────────────────────────────────────────────
@@ -485,36 +487,42 @@ describe("registerMandatorySkills", () => {
       "Step 3: Verify docs.",
     ].join("\n");
     const skillPath = writeSkill(skillsRoot, "team-workflow", multiLineSkill);
-    const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
-    registerParent(pi);
+    const makePi = () => createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
+    const first = makePi();
+    registerParent(first.pi);
 
     // First chunk covers lines 1-4; body starts at line 6, so gate stays locked.
-    emit("tool_call", { toolName: "read", toolCallId: "r-pre-1", input: { path: skillPath, offset: 1, limit: 4 } }, { cwd });
-    emit(
+    first.emit("tool_call", { toolName: "read", toolCallId: "r-pre-1", input: { path: skillPath, offset: 1, limit: 4 } }, { cwd });
+    first.emit(
       "tool_result",
       { toolName: "read", toolCallId: "r-pre-1", input: { path: skillPath, offset: 1, limit: 4 }, isError: false },
       { cwd },
     );
-    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "tc-pre-1", input: { path: "src/a.ts" } }, { cwd })?.block, true);
+    assert.equal(first.emit("tool_call", { toolName: "edit", toolCallId: "tc-pre-1", input: { path: "src/a.ts" } }, { cwd })?.block, true);
 
-    // Deploy reload must preserve the partial read interval.
-    emit("session_shutdown", { reason: "reload" }, { cwd });
-    emit("session_start", { reason: "reload" }, { cwd });
-    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "tc-pre-2", input: { path: "src/a.ts" } }, { cwd })?.block, true);
+    // Deploy reload tears down the old runtime; a new registration must restore
+    // the partial read interval from the reload snapshot.
+    first.emit("session_shutdown", { reason: "reload" }, { cwd });
+    const second = makePi();
+    registerParent(second.pi);
+    second.emit("session_start", { reason: "reload" }, { cwd });
+    assert.equal(second.emit("tool_call", { toolName: "edit", toolCallId: "tc-pre-2", input: { path: "src/a.ts" } }, { cwd })?.block, true);
 
     // Reading the remaining lines completes coverage without re-reading lines 1-4.
-    emit("tool_call", { toolName: "read", toolCallId: "r-post", input: { path: skillPath, offset: 5, limit: 10 } }, { cwd });
-    emit(
+    second.emit("tool_call", { toolName: "read", toolCallId: "r-post", input: { path: skillPath, offset: 5, limit: 10 } }, { cwd });
+    second.emit(
       "tool_result",
       { toolName: "read", toolCallId: "r-post", input: { path: skillPath, offset: 5, limit: 10 }, isError: false },
       { cwd },
     );
-    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "tc-post", input: { path: "src/a.ts" } }, { cwd }), undefined);
+    assert.equal(second.emit("tool_call", { toolName: "edit", toolCallId: "tc-post", input: { path: "src/a.ts" } }, { cwd }), undefined);
 
-    // A second reload keeps the fully-loaded state.
-    emit("session_shutdown", { reason: "reload" }, { cwd });
-    emit("session_start", { reason: "reload" }, { cwd });
-    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "tc-post-reload", input: { path: "src/a.ts" } }, { cwd }), undefined);
+    // A second reload restores the fully-loaded state into a third runtime.
+    second.emit("session_shutdown", { reason: "reload" }, { cwd });
+    const third = makePi();
+    registerParent(third.pi);
+    third.emit("session_start", { reason: "reload" }, { cwd });
+    assert.equal(third.emit("tool_call", { toolName: "edit", toolCallId: "tc-post-reload", input: { path: "src/a.ts" } }, { cwd }), undefined);
   });
 
   it("skips handler registration inside PI_COMS_SUPERVISED_PEER=1", () => {
@@ -764,6 +772,8 @@ describe("registerMandatorySkills", () => {
       "glab mr update 1 --title x",
       "git push",
       "git push origin main",
+      "find . -exec gh pr create \\;",
+      "find . -exec git push \\;",
     ];
     for (const command of blocked) {
       const res = emit("tool_call", { toolName: "bash", toolCallId: "tc-pr-block", input: { command } }, { cwd });
@@ -794,6 +804,7 @@ describe("registerMandatorySkills", () => {
       'rg -n "a|b" . | head',
       "echo hi",
       "uv run pytest",
+      "find . -name x",
       "gh issue create --help",
       "gh pr merge --help",
       "glab mr update --help",
@@ -1509,6 +1520,14 @@ describe("isWorkStartingBashCommand", () => {
     assert.equal(isWorkStartingBashCommand("cat <<EOF\n$(git commit -m x)\nEOF"), true);
   });
 
+  it("blocks work-starting commands invoked through find -exec", () => {
+    assert.equal(isWorkStartingBashCommand(String.raw`find . -exec git push \;`), true);
+    assert.equal(isWorkStartingBashCommand("find . -execdir gh pr create {} +"), true);
+    assert.equal(isWorkStartingBashCommand(String.raw`find . -ok git commit -m x \;`), true);
+    assert.equal(isWorkStartingBashCommand("find . -name x"), false);
+    assert.equal(isWorkStartingBashCommand(String.raw`find . -exec echo hi \;`), false);
+  });
+
   it("logs debug event when positive work-starting bash trigger matches", () => {
     inTempLogHome("sess-work-starting-bash-debug", () => {
       setLogLevelPin("mandatory-skills", "debug");
@@ -1571,6 +1590,7 @@ describe("isPrWorkStartingBashCommand", () => {
       "git status",
       'rg -n "a|b" . | head',
       "echo hi",
+      "find . -name x",
       "gh issue create --help",
       "gh pr merge --help",
       "glab mr update --help",

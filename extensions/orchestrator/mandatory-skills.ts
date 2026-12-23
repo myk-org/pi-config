@@ -66,6 +66,7 @@ const XARGS_VALUE_FLAGS = new Set([
   "--arg-file", "--delimiter", "--eof", "--replace", "--max-lines", "--max-args", "--max-procs", "--max-chars",
 ]);
 const SHELL_VALUE_OPTIONS = new Set(["-o", "+o", "-O", "+O", "--option", "--rcfile", "--init-file"]);
+const FIND_EXEC_FLAGS = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
 
 const GIT_GLOBAL_VALUE_FLAGS = new Set([
   "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix",
@@ -128,6 +129,38 @@ export type LineInterval = readonly [start: number, end: number];
 
 const frontmatterCache = new Map<string, FrontmatterCacheEntry>();
 let cacheGeneration = 0;
+
+interface MandatorySkillsReloadSnapshot {
+  loadedRealPaths: string[];
+  readIntervals: Array<[string, Array<[number, number]>]>;
+}
+
+interface MandatorySkillsReloadStore {
+  current: MandatorySkillsReloadSnapshot | null;
+  pending: MandatorySkillsReloadSnapshot | null;
+}
+
+// Survives `ctx.reload()` (module re-evaluation) so deploy reloads can restore
+// read coverage in the replacement extension instance.
+const RELOAD_STATE = Symbol.for("pi-config.mandatorySkillsReloadState");
+
+function reloadStore(): MandatorySkillsReloadStore {
+  const g = globalThis as unknown as Record<symbol, unknown>;
+  const existing = g[RELOAD_STATE];
+  if (existing && typeof existing === "object") {
+    return existing as MandatorySkillsReloadStore;
+  }
+  const store: MandatorySkillsReloadStore = { current: null, pending: null };
+  g[RELOAD_STATE] = store;
+  return store;
+}
+
+/** Test hook: drop any in-process reload snapshot so tests stay isolated. */
+export function clearMandatorySkillsReloadState(): void {
+  const store = reloadStore();
+  store.current = null;
+  store.pending = null;
+}
 
 function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
   if (map.has(key)) map.delete(key);
@@ -993,9 +1026,38 @@ function extractShellDashCScript(args: readonly string[]): string | null {
   return null;
 }
 
-function isWorkStartingStatement(stmt: string, depth: number): boolean {
-  const resolved = resolveUnwrappedCommand(tokenizeStatement(stmt));
-  if (!resolved) return false;
+interface ResolvedCommand {
+  cmd: string;
+  args: string[];
+}
+
+/**
+ * Resolve a statement to the command(s) it actually executes. In addition to
+ * transparent wrappers/launchers, `find -exec/-execdir/-ok/-okdir` runs its
+ * nested command, so each such nested command is returned as a candidate.
+ */
+function resolveCommandCandidates(tokens: readonly string[], depth = 0): ResolvedCommand[] {
+  const resolved = resolveUnwrappedCommand([...tokens]);
+  if (!resolved) return [];
+  if (resolved.cmd !== "find" || depth >= MAX_BASH_RECURSION_DEPTH) return [resolved];
+
+  const candidates: ResolvedCommand[] = [];
+  for (let i = 0; i < resolved.args.length; i++) {
+    if (!FIND_EXEC_FLAGS.has(resolved.args[i]!)) continue;
+    const nested: string[] = [];
+    for (let j = i + 1; j < resolved.args.length; j++) {
+      const tok = resolved.args[j]!;
+      if (tok === ";" || tok === "+") break;
+      nested.push(tok);
+    }
+    if (nested.length > 0) {
+      candidates.push(...resolveCommandCandidates(nested, depth + 1));
+    }
+  }
+  return candidates.length > 0 ? candidates : [resolved];
+}
+
+function isWorkStartingResolved(resolved: ResolvedCommand, depth: number): boolean {
   const { cmd, args } = resolved;
 
   if (cmd === "git") return isWorkStartingGit(args);
@@ -1011,10 +1073,7 @@ function isWorkStartingStatement(stmt: string, depth: number): boolean {
   return false;
 }
 
-/** `pr`-mode statement predicate: only issue/PR/MR publishing and `git push`. */
-function isPrWorkStartingStatement(stmt: string, depth: number): boolean {
-  const resolved = resolveUnwrappedCommand(tokenizeStatement(stmt));
-  if (!resolved) return false;
+function isPrWorkStartingResolved(resolved: ResolvedCommand, depth: number): boolean {
   const { cmd, args } = resolved;
 
   if (cmd === "git") return isPrWorkStartingGit(args);
@@ -1028,6 +1087,19 @@ function isPrWorkStartingStatement(stmt: string, depth: number): boolean {
     return script ? isPrWorkStartingBashCommand(script, depth + 1) : false;
   }
   return false;
+}
+
+function isWorkStartingStatement(stmt: string, depth: number): boolean {
+  return resolveCommandCandidates(tokenizeStatement(stmt)).some((resolved) =>
+    isWorkStartingResolved(resolved, depth),
+  );
+}
+
+/** `pr`-mode statement predicate: only issue/PR/MR publishing and `git push`. */
+function isPrWorkStartingStatement(stmt: string, depth: number): boolean {
+  return resolveCommandCandidates(tokenizeStatement(stmt)).some((resolved) =>
+    isPrWorkStartingResolved(resolved, depth),
+  );
 }
 
 type BashStatementPredicate = (stmt: string, depth: number) => boolean;
@@ -1249,6 +1321,41 @@ export function registerMandatorySkills(pi: ExtensionAPI): void {
   const readIntervalsByRealPath = new Map<string, Array<[number, number]>>();
   const pendingReadCalls = new Map<string, PendingReadCall>();
 
+  const snapshotState = (): MandatorySkillsReloadSnapshot => ({
+    loadedRealPaths: [...loadedRealPaths],
+    readIntervals: [...readIntervalsByRealPath.entries()].map(
+      ([realPath, intervals]): [string, Array<[number, number]>] => [
+        realPath,
+        intervals.map(([start, end]): [number, number] => [start, end]),
+      ],
+    ),
+  });
+  const syncCurrentReloadState = (): void => {
+    reloadStore().current = snapshotState();
+  };
+  const saveReloadSnapshot = (): void => {
+    const store = reloadStore();
+    store.pending = store.current ?? snapshotState();
+  };
+  const restoreReloadSnapshot = (): void => {
+    const store = reloadStore();
+    const snapshot = store.pending ?? store.current;
+    store.pending = null;
+    if (!snapshot) return;
+    for (const realPath of snapshot.loadedRealPaths) loadedRealPaths.add(realPath);
+    for (const [realPath, intervals] of snapshot.readIntervals) {
+      readIntervalsByRealPath.set(
+        realPath,
+        intervals.map(([start, end]): [number, number] => [start, end]),
+      );
+    }
+    store.current = snapshotState();
+    log.info("mandatory_skills_reload_state_restored", {
+      loaded: snapshot.loadedRealPaths.length,
+      intervals: snapshot.readIntervals.length,
+    });
+  };
+
   let hasSuccessfulDiscovery = false;
   let cachedMandatorySkills: MandatorySkillEntry[] = [];
   let mandatoryCacheDirty = true;
@@ -1337,6 +1444,7 @@ export function registerMandatorySkills(pi: ExtensionAPI): void {
       loadedRealPaths.clear();
       readIntervalsByRealPath.clear();
       pendingReadCalls.clear();
+      clearMandatorySkillsReloadState();
     }
     if (invalidateCaches) {
       hasSuccessfulDiscovery = false;
@@ -1348,6 +1456,7 @@ export function registerMandatorySkills(pi: ExtensionAPI): void {
       lastLiveSkills = [];
       invalidateMandatorySkillsCache();
     }
+    syncCurrentReloadState();
     const logData = { reason, previouslyLoaded, preservedLoaded: opts?.preserveLoaded === true };
     if (previouslyLoaded > 0) {
       log.info("mandatory_skills_session_reset", logData);
@@ -1359,14 +1468,18 @@ export function registerMandatorySkills(pi: ExtensionAPI): void {
   pi.on("session_start", (event) => {
     const rawReason = typeof (event as any)?.reason === "string" ? (event as any).reason : "";
     const reason = rawReason ? `session_start:${rawReason}` : "session_start";
-    resetSessionState(reason, true, { preserveLoaded: rawReason === "reload" });
+    const preserveLoaded = rawReason === "reload";
+    if (preserveLoaded) restoreReloadSnapshot();
+    resetSessionState(reason, true, { preserveLoaded });
   });
   pi.on("session_compact", () => resetSessionState("session_compact", false));
   pi.on("session_tree", () => resetSessionState("session_tree", false));
   pi.on("session_shutdown", (event) => {
     const rawReason = typeof (event as any)?.reason === "string" ? (event as any).reason : "";
     const reason = rawReason ? `session_shutdown:${rawReason}` : "session_shutdown";
-    resetSessionState(reason, true, { preserveLoaded: rawReason === "reload" });
+    const preserveLoaded = rawReason === "reload";
+    if (preserveLoaded) saveReloadSnapshot();
+    resetSessionState(reason, true, { preserveLoaded });
   });
   pi.on("turn_start", () => {
     mandatoryCacheDirty = true;
@@ -1525,9 +1638,11 @@ export function registerMandatorySkills(pi: ExtensionAPI): void {
     const existing = readIntervalsByRealPath.get(matched.realPath) ?? [];
     const merged = mergeLineIntervals([...existing, delivered]);
     readIntervalsByRealPath.set(matched.realPath, merged);
+    syncCurrentReloadState();
 
     if (intervalsCoverRange(merged, range.bodyStartLine, requiredEnd)) {
       loadedRealPaths.add(matched.realPath);
+      syncCurrentReloadState();
       log.info("mandatory_skill_loaded", {
         skill: matched.name,
         realPath: matched.realPath,
