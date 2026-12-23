@@ -132,6 +132,7 @@ Creates a GitHub release from commit history and optionally updates version file
 | Parameter / Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `[version]` | string | auto-detect bump | Explicit version to release. If omitted, the workflow derives the release level from commit history. |
+| `--auto` | flag | off | Auto-decides version bump(s) from conventional commits and skips the approval prompt in both lockstep and scoped modes. Combinable with `--prerelease`, `--draft`, `--target`, and `--tag-match`; `--dry-run` still previews only, and an explicit `[version]` takes precedence if both are passed. |
 | `--dry-run` | flag | off | Previews the release workflow without creating the release. |
 | `--prerelease` | flag | off | Marks the release as a prerelease. |
 | `--draft` | flag | off | Creates the release as a draft. |
@@ -145,6 +146,7 @@ Creates a GitHub release from commit history and optionally updates version file
 ```text
 /release
 /release 1.17.1
+/release --auto
 /release --dry-run
 /release --prerelease
 /release --draft

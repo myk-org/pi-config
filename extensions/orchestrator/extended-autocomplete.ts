@@ -12,7 +12,7 @@
  *   /retro <Tab>                 → recently merged PR numbers
  *   /coderabbit-rate-limit <Tab> → open PR numbers
  *   /review-local <Tab>          → git branch names
- *   /release <Tab>               → recent git tags + --dry-run, --prerelease, --draft, --target <branch>, --tag-match <pattern>
+ *   /release <Tab>               → recent git tags + --auto, --dry-run, --prerelease, --draft, --target <branch>, --tag-match <pattern>
  *   /review-handler <Tab>        → --autorabbit, --autoqodo
  *   /qodo-review <Tab>           → --autofix, --fast, --deep, --ticket
  *   /review-status <Tab>         → active worktree paths
@@ -146,6 +146,7 @@ function registerCompletions(
       const prevPart = parts.length >= 2 ? parts[parts.length - 2] : "";
 
       const RELEASE_FLAGS: AutocompleteItem[] = [
+        { value: "--auto", label: "--auto", description: "Auto-decide version(s) and skip approval" },
         { value: "--dry-run", label: "--dry-run", description: "Preview without creating" },
         { value: "--prerelease", label: "--prerelease", description: "Create prerelease" },
         { value: "--draft", label: "--draft", description: "Create draft release" },

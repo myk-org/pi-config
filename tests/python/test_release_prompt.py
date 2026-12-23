@@ -9,6 +9,7 @@ the Scoped Mode bullet and the Lockstep Phase 7 paragraph are parametrized over 
 flows.
 """
 
+import re
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,21 @@ def _flatten(text: str) -> str:
     return " ".join(text.split())
 
 
+def _frontmatter(text: str) -> str:
+    """Return the YAML frontmatter block at the top of the prompt."""
+    assert text.startswith("---\n")
+    end = text.index("\n---", 4)
+    return text[4:end]
+
+
+def _h2_section(text: str, title: str) -> str:
+    """Return one ## section, from its heading up to the next ## heading, flattened."""
+    heading = f"## {title}"
+    start = text.index(heading)
+    end = text.find("\n## ", start)
+    return _flatten(text[start : end if end != -1 else len(text)])
+
+
 def _h3_section(text: str, title: str) -> str:
     """Return one ### section, from its heading up to the next ### heading, flattened."""
     heading = f"### {title}"
@@ -43,6 +59,28 @@ def _pre_release_section(text: str) -> str:
 def _phase_1_section(text: str) -> str:
     """Return the Phase 1: Validation section, flattened."""
     return _h3_section(text, "Phase 1: Validation")
+
+
+def _phase_3_section(text: str) -> str:
+    """Return the Phase 3: Changelog Analysis & Version section, flattened."""
+    return _h3_section(text, "Phase 3: Changelog Analysis & Version")
+
+
+def _phase_4_section(text: str) -> str:
+    """Return the Phase 4: User Approval section, flattened."""
+    return _h3_section(text, "Phase 4: User Approval")
+
+
+def _scoped_phase_bullet(text: str, phase_prefix: str) -> str:
+    """Return one top-level Phase S* bullet from Scoped Mode Check, flattened."""
+    heading = "### Scoped Mode Check"
+    start = text.index(heading)
+    end = text.find("\n### ", start)
+    scoped_raw = text[start : end if end != -1 else len(text)]
+    marker = f"\n- **{phase_prefix}"
+    bullet_start = scoped_raw.index(marker) + 1
+    bullet_end = scoped_raw.find("\n- **", bullet_start)
+    return _flatten(scoped_raw[bullet_start : bullet_end if bullet_end != -1 else len(scoped_raw)])
 
 
 def _scoped_post_release_bullet(text: str) -> str:
@@ -349,3 +387,133 @@ def test_release_prompt_uses_uvx_myk_pi_tools_latest_without_bare_invocations() 
     assert "uvx --from . myk-pi-tools" in flat
     assert "myk-pi-tools release" not in flat
     assert "myk-pi-tools --version" not in flat
+
+
+# --- /release --auto: frontmatter & Usage ---
+
+
+def test_frontmatter_argument_hint_includes_auto() -> None:
+    """Contract: frontmatter argument-hint advertises [--auto]."""
+    fm = _frontmatter(_prompt())
+    hint_lines = [line for line in fm.splitlines() if line.startswith("argument-hint:")]
+    assert len(hint_lines) == 1
+    assert "[--auto]" in hint_lines[0]
+
+
+def test_usage_documents_release_auto_flag() -> None:
+    """Contract: ## Usage documents /release --auto."""
+    section = _h2_section(_prompt(), "Usage")
+    assert "`/release --auto`" in section
+    after_auto = section[section.index("`/release --auto`") :]
+    assert "skip approval" in after_auto.lower()
+
+
+def test_usage_documents_auto_flag_combinability() -> None:
+    """Contract: ## Usage documents combining --auto with --prerelease, --draft, --target, --tag-match."""
+    section = _h2_section(_prompt(), "Usage")
+    notes = section[section.index("`--auto`") :]
+    for flag in ("`--auto`", "`--prerelease`", "`--draft`", "`--target`", "`--tag-match`"):
+        assert flag in notes
+
+
+def test_usage_gives_explicit_version_precedence_over_auto() -> None:
+    """Contract: ## Usage gives an explicit version precedence over --auto."""
+    section = _h2_section(_prompt(), "Usage")
+    notes = section[section.index("`--auto`") :]
+    assert re.search(r"explicit version[^.]*`--auto`[^.]*precedence", notes, re.IGNORECASE)
+
+
+def test_usage_auto_dry_run_previews_only() -> None:
+    """Contract: ## Usage documents that --auto with --dry-run previews only without side effects."""
+    section = _h2_section(_prompt(), "Usage")
+    notes = section[section.index("`--auto`") :]
+    assert "`--auto`" in notes
+    assert "`--dry-run`" in notes
+    assert "preview" in notes.lower()
+    assert "never" in notes.lower()
+
+
+# --- /release --auto: Scoped Mode (Phases S2, S3, S4) ---
+
+
+def test_scoped_phase_s2_preserves_unmapped_changes_display_on_auto() -> None:
+    """Contract: Scoped Phase S2 still displays unmapped_changes when --auto is given."""
+    bullet = _scoped_phase_bullet(_prompt(), "Phase S2")
+    assert "`unmapped_changes`" in bullet
+    assert "not part of phase s4" in bullet.lower()
+    assert "`--auto`" in bullet
+
+
+def test_scoped_phase_s3_auto_runs_per_package_semver_from_full_git_log() -> None:
+    """Contract: Scoped Phase S3 runs per-package semver determination from full git log on --auto."""
+    bullet = _scoped_phase_bullet(_prompt(), "Phase S3")
+    assert "`--auto`" in bullet
+    assert "`git log <anchor>..HEAD`" in bullet
+    assert "`BREAKING CHANGE:`" in bullet
+
+
+def test_scoped_phase_s3_gives_explicit_version_precedence_over_auto() -> None:
+    """Contract: Scoped Phase S3 gives an explicit version precedence over --auto."""
+    bullet = _scoped_phase_bullet(_prompt(), "Phase S3")
+    lower = bullet.lower()
+    assert "explicit version" in lower
+    assert "`--auto`" in bullet
+    assert "precedence" in lower
+    assert "every affected package" in lower
+
+
+def test_scoped_phase_s4_skips_ask_user_on_auto() -> None:
+    """Contract: Scoped Phase S4 skips ask_user on --auto and proceeds to Phase S5 bump-scoped --set."""
+    bullet = _scoped_phase_bullet(_prompt(), "Phase S4")
+    assert re.search(r"skip\s+`ask_user`", bullet, re.IGNORECASE)
+    assert "`--auto`" in bullet
+    assert "bump-scoped --json --set" in bullet
+
+
+def test_scoped_phase_s4_auto_dry_run_stops_after_preview() -> None:
+    """Contract: Scoped Phase S4 stops after preview when --dry-run is combined with --auto."""
+    bullet = _scoped_phase_bullet(_prompt(), "Phase S4")
+    assert "`--dry-run`" in bullet
+    assert "`--auto`" in bullet
+    assert re.search(r"stop\b[^.]*preview|preview[^.]*\bstop\b", bullet, re.IGNORECASE)
+    assert re.search(r"\bnever\b[^.;]*bump[^.;]*release[^.;]*hooks", bullet, re.IGNORECASE)
+
+
+# --- /release --auto: Lockstep Mode (Phases 3 & 4) ---
+
+
+def test_lockstep_phase_3_auto_decides_semver_bump_from_commits() -> None:
+    """Contract: Lockstep Phase 3 auto-decides semver bump from conventional commits on --auto."""
+    section = _phase_3_section(_prompt())
+    assert "`--auto`" in section
+    after_auto = section[section.index("`--auto`") :]
+    assert "MINOR" in after_auto
+    assert "`feat:`" in after_auto
+    assert "MAJOR" in after_auto
+    assert "breaking" in after_auto.lower()
+
+
+def test_lockstep_phase_3_gives_explicit_version_precedence_over_auto() -> None:
+    """Contract: Lockstep Phase 3 gives an explicit version precedence over --auto."""
+    section = _phase_3_section(_prompt())
+    lower = section.lower()
+    assert "explicit version" in lower
+    assert "precedence" in lower
+    assert "`--auto`" in section
+
+
+def test_lockstep_phase_4_skips_ask_user_on_auto() -> None:
+    """Contract: Lockstep Phase 4 skips ask_user on --auto after printing release details."""
+    section = _phase_4_section(_prompt())
+    assert re.search(r"skip\s+`ask_user`", section, re.IGNORECASE)
+    assert "`--auto`" in section
+    assert "Phase 5" in section
+
+
+def test_lockstep_phase_4_auto_dry_run_stops_after_preview() -> None:
+    """Contract: Lockstep Phase 4 stops after preview when --dry-run is combined with --auto."""
+    section = _phase_4_section(_prompt())
+    assert "`--dry-run`" in section
+    assert "`--auto`" in section
+    assert re.search(r"stop\b[^.]*preview|preview[^.]*\bstop\b", section, re.IGNORECASE)
+    assert re.search(r"\bnever\b[^.;]*bump[^.;]*release[^.;]*hooks", section, re.IGNORECASE)

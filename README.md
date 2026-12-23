@@ -107,7 +107,7 @@ for `git-expert` to commit.
 | `/implement-and-review <task>` | worker → 5 reviewers → worker |
 | `/pr-review [number\|url]` | Fetch PR diff, check past review comments, review with guidelines, post and track comments |
 | `/issue-review` | Review a GitHub issue spec and fix it |
-| `/release [flags]` | Create GitHub release with changelog and version bumping; supports optional repo-local `.pi/prompts/pre-release.md` and `.pi/prompts/post-release.md` lifecycle hooks |
+| `/release [flags]` | Create GitHub release with changelog and version bumping (`--auto` auto-decides versions without approval); supports optional repo-local `.pi/prompts/pre-release.md` and `.pi/prompts/post-release.md` lifecycle hooks |
 | `/review-local [branch]` | Review local uncommitted or branch changes |
 | `/qodo-review [--autofix] [--fast\|--deep] [--ticket <url>] [path ...]` | Review local changes with Qodo, attach session context, and optionally autofix (max 3 cycles) |
 | `/review-handler [url] [--autorabbit] [--autoqodo] [--no-wait-rate-limit]` | Process PR review comments, fix approved items |
@@ -311,6 +311,7 @@ Add retry logic to the HTTP client in src/api.py
 ```text
 /pr-review 42
 /release --dry-run
+/release --auto
 /review-local main
 /query-db stats
 ```
@@ -831,9 +832,11 @@ sequence). Tags are **per package** (`<name>@<version>`) and cannot collide. The
 detects WHAT changed and nothing more — no proposed versions, no bump types. The next
 versions are decided by the LLM and the user in `/release` and passed as
 `--set NAME=VERSION` (without `--set` or `--version`, `bump-scoped` refuses to run).
-`/release X.Y.Z` overrides every affected package to that version. Each shipped package
-gets its own GitHub release tagged `<name>@<version>`. See the Scoped Mode Check in the
-release prompt.
+`/release --auto` lets the LLM decide per-package versions from each package's commit
+history and skip the approval prompt (while still displaying unmapped changes), and
+`/release X.Y.Z` overrides every affected package to that version (taking precedence
+over `--auto`). Each shipped package gets its own GitHub release tagged
+`<name>@<version>`. See the Scoped Mode Check in the release prompt.
 
 Without a `release-map.toml`, `release plan` reports lockstep mode and nothing else changes —
 the generic release flow is untouched.
