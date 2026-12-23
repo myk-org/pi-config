@@ -1180,6 +1180,26 @@ export function isPrWorkStartingBashCommand(command: string, depth = 0): boolean
   return someBashCommand(command, depth, isPrWorkStartingStatement, "mandatory_skills_pr_work_starting_bash");
 }
 
+const PR_TASK_PATTERNS: readonly RegExp[] = [
+  /\bgh(?:\s+\S+){0,4}?\s+issue\s+(?:create|new)\b/i,
+  /\bgh(?:\s+\S+){0,4}?\s+pr\s+(?:create|new|merge|review|edit|close|reopen|ready|comment)\b/i,
+  /\bglab(?:\s+\S+){0,4}?\s+issue\s+(?:create|new)\b/i,
+  /\bglab(?:\s+\S+){0,4}?\s+mr\s+(?:create|new|merge|approve|note|close|reopen|update)\b/i,
+  /\bgit(?:\s+\S+){0,4}?\s+push\b/i,
+];
+
+/**
+ * Detect PR/issue publishing work in a delegated `subagent` task description.
+ *
+ * Uses the same command set as `isPrWorkStartingBashCommand`, but matches the
+ * command phrases inside natural-language task text (the delegated agent may
+ * wrap them in prose). Unrelated tasks return `false`.
+ */
+export function isPrWorkStartingTaskText(text: string): boolean {
+  if (!text || !text.trim()) return false;
+  return PR_TASK_PATTERNS.some((re) => re.test(text));
+}
+
 // ── Path & tool-result helpers ──────────────────────────────────────────────
 
 function pathFromInput(input: unknown): string | null {
@@ -1533,6 +1553,30 @@ export function registerMandatorySkills(pi: ExtensionAPI): void {
       const mode = blocked.some((s) => (s.mode ?? "work") === "work") ? "work" : "pr";
       log.info("mandatory_skill_gate_blocked", { toolName, unread: blocked.map((s) => s.name) });
       return { block: true, reason: formatMandatorySkillBlockReason(blocked, mode) };
+    }
+
+    // `pr`-mode skills never block generic tools, but they do block delegating
+    // PR/issue publishing work to a subagent (which would bypass the bash gate).
+    if (toolName === "subagent" && workUnread.length === 0 && prUnread.length > 0) {
+      const input = (
+        typeof (event as any)?.input === "object" && (event as any)?.input !== null ? (event as any).input : {}
+      ) as Record<string, unknown>;
+      const taskTexts: string[] = [];
+      if (typeof input.task === "string") taskTexts.push(input.task);
+      for (const key of ["tasks", "chain"] as const) {
+        const list = input[key];
+        if (!Array.isArray(list)) continue;
+        for (const item of list) {
+          if (typeof item === "string") taskTexts.push(item);
+          else if (item && typeof item === "object" && typeof (item as any).task === "string") {
+            taskTexts.push((item as any).task);
+          }
+        }
+      }
+      if (taskTexts.some((text) => isPrWorkStartingTaskText(text))) {
+        log.info("mandatory_skill_gate_blocked", { toolName, unread: prUnread.map((s) => s.name) });
+        return { block: true, reason: formatMandatorySkillBlockReason(prUnread, "pr") };
+      }
     }
 
     // Only `work`-mode skills block generic work-starting tools.

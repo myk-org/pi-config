@@ -15,6 +15,7 @@ import {
   intervalsCoverRange,
   invalidateMandatorySkillsCache,
   isPrWorkStartingBashCommand,
+  isPrWorkStartingTaskText,
   isSkillRequireBeforeWork,
   isWorkStartingBashCommand,
   mergeLineIntervals,
@@ -733,7 +734,12 @@ describe("registerMandatorySkills", () => {
     registerParent(pi);
 
     for (const toolName of ["edit", "write", "subagent", "TaskCreate", "TaskBulkCreate"]) {
-      const input = toolName === "subagent" ? { agent: "worker", task: "x" } : { path: "src/a.ts" };
+      const input =
+        toolName === "subagent"
+          ? { agent: "worker", task: "x" }
+          : toolName === "write"
+            ? { path: "src/a.ts", content: "export {};\n" }
+            : { path: "src/a.ts" };
       assert.equal(
         emit("tool_call", { toolName, toolCallId: `tc-pr-${toolName}`, input }, { cwd }),
         undefined,
@@ -814,6 +820,61 @@ describe("registerMandatorySkills", () => {
       const res = emit("tool_call", { toolName: "bash", toolCallId: "tc-pr-allow", input: { command } }, { cwd });
       assert.equal(res, undefined, `expected pr-mode allow: ${command}`);
     }
+  });
+
+  it("blocks pr-mode subagent delegation for PR publishing task text", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "pr-workflow", requiredPrSkillContent("pr-workflow"));
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("pr-workflow", skillPath)]);
+    registerParent(pi);
+
+    for (const input of [
+      { agent: "github-expert", task: "Run gh pr create --title 'x'" },
+      { agent: "github-expert", tasks: [{ task: "inspect" }, { task: "gh pr merge 1" }] },
+      { agent: "git-expert", chain: [{ task: "git push origin main" }] },
+      { agent: "github-expert", task: "Please use glab mr update 2 --title x" },
+    ]) {
+      const res = emit("tool_call", { toolName: "subagent", toolCallId: "tc-pr-sub-block", input }, { cwd });
+      assert.equal(res?.block, true, `expected pr-mode subagent block: ${JSON.stringify(input)}`);
+    }
+  });
+
+  it("allows pr-mode subagent delegation for unrelated task text", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "pr-workflow", requiredPrSkillContent("pr-workflow"));
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("pr-workflow", skillPath)]);
+    registerParent(pi);
+
+    for (const input of [
+      { agent: "worker", task: "inspect module and run tests" },
+      { agent: "github-expert", task: "review the PR and summarize findings" },
+      { agent: "git-expert", task: "check git status and log" },
+      { agent: "worker", tasks: [{ task: "run lint" }], chain: [{ task: "run typecheck" }] },
+    ]) {
+      const res = emit("tool_call", { toolName: "subagent", toolCallId: "tc-pr-sub-allow", input }, { cwd });
+      assert.equal(res, undefined, `expected pr-mode subagent allow: ${JSON.stringify(input)}`);
+    }
+  });
+
+  it("unlocks pr-mode subagent delegation after the pr-mode skill is read", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "pr-workflow", requiredPrSkillContent("pr-workflow"));
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("pr-workflow", skillPath)]);
+    registerParent(pi);
+
+    const input = { agent: "github-expert", task: "Run gh pr create --title 'x'" };
+    assert.equal(
+      emit("tool_call", { toolName: "subagent", toolCallId: "tc-pr-sub-before", input }, { cwd })?.block,
+      true,
+    );
+
+    emit("tool_call", { toolName: "read", toolCallId: "rc-pr-sub", input: { path: skillPath } }, { cwd });
+    emit("tool_result", { toolName: "read", toolCallId: "rc-pr-sub", input: { path: skillPath }, isError: false }, { cwd });
+
+    assert.equal(
+      emit("tool_call", { toolName: "subagent", toolCallId: "tc-pr-sub-after", input }, { cwd }),
+      undefined,
+    );
   });
 
   it("unlocks pr-mode publishing commands after the pr-mode skill is read", () => {
@@ -1541,6 +1602,35 @@ describe("isWorkStartingBashCommand", () => {
       assert.match(logText, /"via":"statement"/);
       assert.match(logText, /"via":"substitution"/);
     });
+  });
+});
+
+describe("isPrWorkStartingTaskText", () => {
+  it("detects PR/issue publishing commands in delegated task text", () => {
+    for (const text of [
+      "Run gh pr create --title 'x'",
+      "Please use gh issue create to file this",
+      "glab mr merge 12",
+      "git -C /repo push origin main",
+      "First inspect, then gh pr review 5 --approve",
+      "gh -R owner/repo pr edit 3",
+    ]) {
+      assert.equal(isPrWorkStartingTaskText(text), true, `expected publishing task text: ${text}`);
+    }
+  });
+
+  it("ignores unrelated delegated task text", () => {
+    for (const text of [
+      "inspect module",
+      "run tests",
+      "review the PR",
+      "create a pull request",
+      "git status",
+      "gh pr view 1",
+      "gh pr checks 1",
+    ]) {
+      assert.equal(isPrWorkStartingTaskText(text), false, `expected non-publishing task text: ${text}`);
+    }
   });
 });
 
