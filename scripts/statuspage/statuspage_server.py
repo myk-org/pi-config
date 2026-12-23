@@ -1592,10 +1592,26 @@ def _normalize_remote_sessions(raw: Any) -> dict[str, Any]:
     return {"count": count, "machines": machines}
 
 
+def _repo_match_tokens(target: RepoTarget) -> set[str]:
+    """Return lowercased repo identity tokens used for remote-session matching."""
+    raw_tokens = (target.slug, target.label, target.repo_path.name)
+    return {str(tok or "").strip().lower() for tok in raw_tokens if str(tok or "").strip()}
+
+
+def _ambiguous_repo_tokens(targets: list[RepoTarget]) -> set[str]:
+    """Tokens shared by multiple registered repos (basename/label fallback unsafe)."""
+    counts: dict[str, int] = {}
+    for target in targets:
+        for token in _repo_match_tokens(target):
+            counts[token] = counts.get(token, 0) + 1
+    return {token for token, count in counts.items() if count > 1}
+
+
 def _repo_summary_entry(
     target: RepoTarget,
     *,
     live_sessions: list[dict[str, Any]] | None = None,
+    ambiguous_tokens: set[str] | None = None,
 ) -> dict[str, Any]:
     name = target.label
     summary: dict[str, Any] = {}
@@ -1621,6 +1637,7 @@ def _repo_summary_entry(
                 slug=target.slug,
                 label=target.label,
                 name=name,
+                ambiguous_tokens=ambiguous_tokens,
             )
         )
     else:
@@ -2296,12 +2313,20 @@ class StatusPageHandler(BaseHTTPRequestHandler):
             self.server.prune_stale_targets()
             targets = self.server.snapshot_targets()
             live_sessions = _fetch_live_ws_sessions()
+            ambiguous_tokens = _ambiguous_repo_tokens(targets)
             self._send_json(
                 200,
                 {
                     "multi": bool(self.server.multi_repo or self.server.hub_mode),
                     "hub": bool(self.server.hub_mode),
-                    "repos": [_repo_summary_entry(t, live_sessions=live_sessions) for t in targets],
+                    "repos": [
+                        _repo_summary_entry(
+                            t,
+                            live_sessions=live_sessions,
+                            ambiguous_tokens=ambiguous_tokens,
+                        )
+                        for t in targets
+                    ],
                     "auto_refresh": self.server.auto_refresh.snapshot(),
                 },
             )

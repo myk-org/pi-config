@@ -2751,8 +2751,14 @@ def match_remote_interactive_sessions(
     slug: str = "",
     label: str = "",
     name: str = "",
+    ambiguous_tokens: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Match live direct remote interactive Pi sessions belonging to a repo."""
+    """Match live direct remote interactive Pi sessions belonging to a repo.
+
+    ``ambiguous_tokens`` lets hub callers suppress basename/label fallback for
+    tokens shared by multiple registered repos (e.g. two checkouts both named
+    ``repo``), while exact path/project matches remain authoritative.
+    """
     if not isinstance(sessions, list):
         return {"count": 0, "machines": []}
 
@@ -2773,6 +2779,9 @@ def match_remote_interactive_sessions(
         tail = name_str.rsplit("/", 1)[-1].strip().lower()
         if tail:
             repo_tokens.add(tail)
+
+    if ambiguous_tokens:
+        repo_tokens = {tok for tok in repo_tokens if tok not in ambiguous_tokens}
 
     if not norm_repo_path and not repo_tokens:
         return {"count": 0, "machines": []}

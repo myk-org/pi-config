@@ -975,6 +975,49 @@ def test_repos_json_attaches_live_remote_sessions_to_matching_repo(
     assert by_slug["local-repo"]["remote_sessions"] == {"count": 0, "machines": []}
 
 
+def test_repos_json_ignores_basename_matches_for_duplicate_repo_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock_path = _isolate_pi_ws_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("PI_WS_TOKEN", "live-token")
+    target_a = _make_git_repo_target(tmp_path / "a", "repo")
+    target_b = _make_git_repo_target(tmp_path / "b", "repo")
+    target_a.slug = "repo-a"
+    target_b.slug = "repo-b"
+
+    ws_server = _FakePiWsServer(
+        token="live-token",
+        sessions=[
+            {
+                "sessionId": "s-exact",
+                "remote": True,
+                "active": True,
+                "cwd": str(target_a.repo_path),
+                "machine": "mediaserver",
+            },
+            {
+                "sessionId": "s-ambiguous",
+                "remote": True,
+                "active": True,
+                "cwd": "/remote/repo",
+                "machine": "mediaserver",
+            },
+        ],
+        peers_by_project={},
+    ).start()
+    try:
+        ws_server.write_lockfile(lock_path)
+        with _running_hub_statuspage_server([target_a, target_b]) as port:
+            status, payload = _get_json(port, "/repos.json")
+    finally:
+        ws_server.stop()
+
+    assert status == 200
+    by_slug = {repo["slug"]: repo for repo in payload["repos"]}
+    assert by_slug["repo-a"]["remote_sessions"] == {"count": 1, "machines": ["mediaserver"]}
+    assert by_slug["repo-b"]["remote_sessions"] == {"count": 0, "machines": []}
+
+
 def test_repos_json_returns_empty_remote_sessions_when_pi_ws_unreachable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

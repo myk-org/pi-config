@@ -362,9 +362,13 @@ function resolvePidashConnectHost(bind: string, env: NodeJS.ProcessEnv = process
  * Build the browser-facing PiDash URL for a remote hub from `pi_ws_remote_url`.
  *
  * In `remote_hub_mode` the PiDash UI is served by the hub, not by a local
- * daemon, so the link must use the remote hub host (never a local bind/LAN IP).
+ * daemon, so the link must use the remote hub host (never a local bind/LAN IP)
+ * and the PiDash HTTP port (never the hub's `/ws/peer` port).
  */
-export function buildPidashRemoteHubDisplayUrl(remoteHubUrl: string | null | undefined): string | null {
+export function buildPidashRemoteHubDisplayUrl(
+  remoteHubUrl: string | null | undefined,
+  displayPort?: number | null,
+): string | null {
   const raw = String(remoteHubUrl || "").trim();
   if (!raw) return null;
   try {
@@ -374,7 +378,11 @@ export function buildPidashRemoteHubDisplayUrl(remoteHubUrl: string | null | und
     if (!host) return null;
     const secure = parsed.protocol === "wss:" || parsed.protocol === "https:";
     const defaultPort = secure ? 443 : 80;
-    const port = parsed.port ? Number(parsed.port) : defaultPort;
+    const explicitDisplayPort =
+      typeof displayPort === "number" && Number.isInteger(displayPort) && displayPort > 0 && displayPort <= 65535
+        ? displayPort
+        : null;
+    const port = explicitDisplayPort ?? (parsed.port ? Number(parsed.port) : defaultPort);
     if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
     const protocol = secure ? "https:" : "http:";
     const portSuffix = port === defaultPort ? "" : `:${port}`;
@@ -1479,7 +1487,7 @@ export function registerPidash(
   const getPidashDisplayUrl = (port: number, ctx?: any): string => {
     if (isRemoteHubMode(getPidashCwd(ctx))) {
       const remoteUrl = resolveExplicitWsHubTarget(ctx)?.url ?? getRemoteHubConfig(getPidashCwd(ctx))?.url;
-      const remoteDisplay = buildPidashRemoteHubDisplayUrl(remoteUrl);
+      const remoteDisplay = buildPidashRemoteHubDisplayUrl(remoteUrl, port);
       if (remoteDisplay) return remoteDisplay;
     }
     if (explicitTestHost) {

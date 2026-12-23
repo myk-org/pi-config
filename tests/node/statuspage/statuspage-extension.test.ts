@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as http from "node:http";
 import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -8,11 +9,13 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import {
   buildStatuspageRepoUrl,
   defaultTempRoots,
+  fetchHubStatuspagePort,
   findGitRepoRoot,
   isInsideTempDir,
   readStatuspageLockfile,
   registerStatuspage,
   resolveRegisteredStatuspageSlug,
+  resolveRemoteHubHttpTarget,
   resolveRemoteStatuspageTarget,
   slugifyRepoLabel,
   type StatuspageHealth,
@@ -2004,6 +2007,11 @@ describe("extensions/statuspage", () => {
   });
 
   it("resolves the remote hub statuspage host from pi_ws_remote_url", () => {
+    assert.deepEqual(resolveRemoteHubHttpTarget("ws://192.168.10.198:19190/ws/peer"), {
+      host: "192.168.10.198",
+      port: 19190,
+      secure: false,
+    });
     const target = resolveRemoteStatuspageTarget("ws://192.168.10.198:19190/ws/peer", 47145);
     assert.deepEqual(target, {
       host: "192.168.10.198",
@@ -2014,17 +2022,40 @@ describe("extensions/statuspage", () => {
     assert.equal(resolveRemoteStatuspageTarget("not a url", 47145), null);
   });
 
+  it("discovers the hub statuspage port from pi-ws-server health", async () => {
+    const server = http.createServer((req, res) => {
+      if (req.url === "/api/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok", service: "pi-ws-server", statuspagePort: 47999 }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const address = server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    try {
+      assert.equal(await fetchHubStatuspagePort("127.0.0.1", port), 47999);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it("matches a registered remote repo slug by path or basename", () => {
     const repos = [
-      { slug: "other", repo_path: "/srv/other" },
-      { slug: "docker-compose", repo_path: "/home/myakove/docker-compose" },
+      { slug: "other", path: "/srv/other" },
+      { slug: "custom-label", path: "/home/myakove/docker-compose" },
     ];
     assert.equal(
       resolveRegisteredStatuspageSlug(repos, "/home/myakove/docker-compose"),
-      "docker-compose",
+      "custom-label",
     );
     assert.equal(
-      resolveRegisteredStatuspageSlug([{ slug: "docker-compose", repo_path: "/srv/mirror" }], "/home/myakove/docker-compose"),
+      resolveRegisteredStatuspageSlug(
+        [{ slug: "docker-compose", path: "/srv/mirror" }],
+        "/home/myakove/docker-compose",
+      ),
       "docker-compose",
     );
     assert.equal(resolveRegisteredStatuspageSlug([], "/home/myakove/docker-compose"), null);
@@ -2045,19 +2076,24 @@ describe("extensions/statuspage", () => {
     const { pi, handlers, emitted } = makeFakePi();
     const probeCalls: Array<{ port: number; host?: string }> = [];
     const repoCalls: Array<{ port: number; host?: string }> = [];
+    const discoveryCalls: Array<{ host: string; hubPort: number; secure: boolean }> = [];
     let spawned = 0;
     let registered = 0;
 
     registerStatuspage(pi, {
       lockfilePath: path.join(tmpDir, "remote-sp.lock"),
       livenessPollMs: 0,
+      fetchRemoteStatuspagePortFn: async (host, hubPort, secure) => {
+        discoveryCalls.push({ host, hubPort, secure });
+        return 47999;
+      },
       probeHealthFn: async (port, host): Promise<StatuspageHealth | null> => {
         probeCalls.push({ port, host });
         return { ok: true, status: "ok", port, pid: 4242, hub: true, repos: 1 };
       },
       fetchStatuspageReposFn: async (port, host) => {
         repoCalls.push({ port, host });
-        return [{ slug: "docker-compose", repo_path: "/home/myakove/docker-compose" }];
+        return [{ slug: "custom-label", path: "/home/myakove/docker-compose" }];
       },
       resolveRepoRootFn: () => "/home/myakove/docker-compose",
       spawnServerFn: () => {
@@ -2073,25 +2109,26 @@ describe("extensions/statuspage", () => {
     const onStart = handlers.get("session_start")![0];
     const onShutdown = handlers.get("session_shutdown")![0];
     try {
-      const infoPromise = waitForInfoEvent(pi, (d) => d?.slug === "docker-compose");
+      const infoPromise = waitForInfoEvent(pi, (d) => d?.slug === "custom-label");
       onStart({ reason: "startup" }, ctx);
       const info = await infoPromise;
 
-      assert.equal(info.url, "http://192.168.10.198:47145/?repo=docker-compose");
-      assert.deepEqual(probeCalls, [{ port: 47145, host: "192.168.10.198" }]);
-      assert.deepEqual(repoCalls, [{ port: 47145, host: "192.168.10.198" }]);
+      assert.equal(info.url, "http://192.168.10.198:47999/?repo=custom-label");
+      assert.deepEqual(discoveryCalls, [{ host: "192.168.10.198", hubPort: 19190, secure: false }]);
+      assert.deepEqual(probeCalls, [{ port: 47999, host: "192.168.10.198" }]);
+      assert.deepEqual(repoCalls, [{ port: 47999, host: "192.168.10.198" }]);
       assert.equal(spawned, 0);
       assert.equal(registered, 0);
       assert.ok(
         String(statuses.get("9b-statuspage") ?? "").includes(
-          "http://192.168.10.198:47145/?repo=docker-compose",
+          "http://192.168.10.198:47999/?repo=custom-label",
         ),
       );
       assert.ok(
         emitted.some(
           (e) =>
             e.name === "statuspage:info" &&
-            (e.data as any)?.url === "http://192.168.10.198:47145/?repo=docker-compose",
+            (e.data as any)?.url === "http://192.168.10.198:47999/?repo=custom-label",
         ),
       );
     } finally {
@@ -2115,6 +2152,7 @@ describe("extensions/statuspage", () => {
     registerStatuspage(pi, {
       lockfilePath: path.join(tmpDir, "remote-sp.lock"),
       livenessPollMs: 0,
+      fetchRemoteStatuspagePortFn: async () => 47145,
       probeHealthFn: async (port): Promise<StatuspageHealth | null> => ({
         ok: true,
         status: "ok",
@@ -2160,6 +2198,7 @@ describe("extensions/statuspage", () => {
     registerStatuspage(pi, {
       lockfilePath: path.join(tmpDir, "remote-sp.lock"),
       livenessPollMs: 10,
+      fetchRemoteStatuspagePortFn: async () => 47145,
       probeHealthFn: async (port): Promise<StatuspageHealth | null> =>
         healthy ? { ok: true, status: "ok", port, pid: 4242, hub: true, repos: 0 } : null,
       fetchStatuspageReposFn: async () => [],

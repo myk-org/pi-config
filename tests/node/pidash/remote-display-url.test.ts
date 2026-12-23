@@ -3,17 +3,17 @@ import { describe, it } from "node:test";
 import { buildPidashRemoteHubDisplayUrl } from "../../../extensions/pidash/pidash.ts";
 
 describe("PiDash remote hub display URL", () => {
-  it("uses the remote hub host for a ws:// remote URL", () => {
+  it("uses the remote hub host with the PiDash port for a ws:// remote URL", () => {
     assert.equal(
-      buildPidashRemoteHubDisplayUrl("ws://192.168.10.198:19190/ws/peer"),
+      buildPidashRemoteHubDisplayUrl("ws://192.168.10.198:19192/ws/peer", 19190),
       "http://192.168.10.198:19190",
     );
   });
 
   it("uses https for a wss:// remote URL", () => {
     assert.equal(
-      buildPidashRemoteHubDisplayUrl("wss://hub.example:8443/ws/peer"),
-      "https://hub.example:8443",
+      buildPidashRemoteHubDisplayUrl("wss://hub.example:8443/ws/peer", 19190),
+      "https://hub.example:19190",
     );
   });
 

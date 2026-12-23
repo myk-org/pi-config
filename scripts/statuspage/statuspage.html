@@ -1687,6 +1687,7 @@ function render(data) {
 let lastGenerated = null;
 let activeRepoSlug = null;
 let multiRepoMode = false;
+let singleRepoRemoteSessions = null;
 let hubMode = false;
 let activeEventSource = null;
 let currentReadyCount = null;
@@ -2106,7 +2107,7 @@ function buildRepoRemoteBadgeHtml(remoteSessions) {
   return { html, tip };
 }
 
-function renderSingleRepoTab(remoteSessionsOverride) {
+function renderSingleRepoTab() {
   const nav = document.getElementById("repo-tabs");
   if (!nav) return;
   const label = (currentData && currentData.repo) || (INITIAL && INITIAL.repo) || "Current repository";
@@ -2120,9 +2121,7 @@ function renderSingleRepoTab(remoteSessionsOverride) {
   if (ready > 0) badges.push(`<span class="tab-count ready" title="${ready} ready for you">${ready}</span>`);
   if (notReady > 0) badges.push(`<span class="tab-count warn" title="${notReady} not ready">${notReady}</span>`);
   if (!badges.length) badges.push(`<span class="tab-count" title="0 open PRs">0</span>`);
-  const remoteBadge = buildRepoRemoteBadgeHtml(
-    remoteSessionsOverride || (currentData && currentData.remote_sessions)
-  );
+  const remoteBadge = buildRepoRemoteBadgeHtml(singleRepoRemoteSessions);
   const tip = remoteBadge.tip ? `${label} · ${remoteBadge.tip}` : label;
   nav.innerHTML = `<div class="repo-item"><button type="button" class="repo-tab${active}" data-view-tab="status" title="${esc(tip)}">`
     + `<span class="repo-dot ${dotCls}" aria-hidden="true"></span>`
@@ -2350,6 +2349,7 @@ async function loadRepoTabs() {
   applySidebarTreeStates();
 
   if (loc.protocol === "file:") {
+    singleRepoRemoteSessions = null;
     renderSingleRepoTab();
     return;
   }
@@ -2357,6 +2357,7 @@ async function loadRepoTabs() {
   try {
     const res = await fetch("/repos.json?ts=" + Date.now(), { cache: "no-store" });
     if (!res.ok) {
+      singleRepoRemoteSessions = null;
       renderSingleRepoTab();
       return;
     }
@@ -2371,7 +2372,8 @@ async function loadRepoTabs() {
       multiRepoMode = false;
       hubReposSnapshot = null;
       hubReposSeq = ++readySourceSeq;
-      renderSingleRepoTab(repos.length === 1 ? repos[0].remote_sessions : undefined);
+      singleRepoRemoteSessions = repos.length === 1 ? repos[0].remote_sessions : null;
+      renderSingleRepoTab();
       updateFavicon();
       return;
     }
@@ -2428,6 +2430,7 @@ async function loadRepoTabs() {
     }
     renderHubRepoTabs(repos);
   } catch (_e) {
+    singleRepoRemoteSessions = null;
     renderSingleRepoTab();
   }
 }

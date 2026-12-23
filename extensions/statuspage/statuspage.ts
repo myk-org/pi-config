@@ -11,6 +11,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as http from "node:http";
+import * as https from "node:https";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -99,6 +100,8 @@ export interface StatuspageInfoEvent {
 export interface StatuspageRemoteRepoEntry {
   slug?: string;
   label?: string;
+  /** `/repos.json` emits `path`; older/custom payloads may use `repo_path`. */
+  path?: string;
   repo_path?: string;
 }
 
@@ -106,6 +109,12 @@ export interface StatuspageRemoteTarget {
   host: string;
   port: number;
   url: string;
+}
+
+export interface RemoteHubHttpTarget {
+  host: string;
+  port: number;
+  secure: boolean;
 }
 
 export interface StatuspageRegisterOptions {
@@ -116,6 +125,11 @@ export interface StatuspageRegisterOptions {
     port: number,
     host?: string,
   ) => Promise<StatuspageRemoteRepoEntry[] | null>;
+  fetchRemoteStatuspagePortFn?: (
+    host: string,
+    hubPort: number,
+    secure: boolean,
+  ) => Promise<number | null>;
   spawnServerFn?: (
     port: number,
     repoRoot: string | null,
@@ -318,9 +332,86 @@ export function resolveRemoteStatuspageTarget(
   }
 }
 
+/** Resolve the hub's HTTP endpoint (host/port/protocol) from `pi_ws_remote_url`. */
+export function resolveRemoteHubHttpTarget(remoteHubUrl: string): RemoteHubHttpTarget | null {
+  const raw = String(remoteHubUrl || "").trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (!["ws:", "wss:", "http:", "https:"].includes(parsed.protocol)) return null;
+    const host = parsed.hostname.replace(/^\[|\]$/g, "");
+    if (!host) return null;
+    const secure = parsed.protocol === "wss:" || parsed.protocol === "https:";
+    const port = parsed.port ? Number(parsed.port) : secure ? 443 : 80;
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+    return { host, port, secure };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Discover the hub's Status Page port from `pi-ws-server` `GET /api/health`.
+ *
+ * The hub's Status Page daemon has its own `statuspage_port`; the remote
+ * client's local setting must not be assumed to match it.
+ */
+export function fetchHubStatuspagePort(
+  host: string,
+  hubPort: number,
+  secure = false,
+  timeoutMs = HEALTH_PROBE_TIMEOUT_MS,
+): Promise<number | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (port: number | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(port);
+    };
+    const transport = secure ? https : http;
+    const req = transport.request(
+      {
+        hostname: host,
+        port: hubPort,
+        path: "/api/health",
+        method: "GET",
+        timeout: timeoutMs,
+        agent: false,
+      },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          if (body.length < 16_384) body += chunk;
+        });
+        res.on("end", () => {
+          if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+            finish(null);
+            return;
+          }
+          try {
+            const parsed = JSON.parse(body);
+            const port = Number(parsed?.statuspagePort);
+            finish(Number.isInteger(port) && port > 0 && port <= 65535 ? port : null);
+          } catch {
+            finish(null);
+          }
+        });
+      },
+    );
+    req.on("error", () => finish(null));
+    req.on("timeout", () => {
+      req.destroy();
+      finish(null);
+    });
+    req.end();
+  });
+}
+
 /**
  * Find the Status Page slug for a local git repo root in a hub's `/repos.json`
- * payload. Prefers an exact `repo_path` match, then the slugified basename
+ * payload. Prefers an exact path match, then the slugified basename
  * (matching `statuspage_server.py` slug normalization).
  */
 export function resolveRegisteredStatuspageSlug(
@@ -335,7 +426,13 @@ export function resolveRegisteredStatuspageSlug(
     if (!entry || typeof entry !== "object") continue;
     const slug = typeof entry.slug === "string" ? entry.slug.trim() : "";
     if (!slug) continue;
-    const entryPath = typeof entry.repo_path === "string" ? entry.repo_path.trim() : "";
+    const rawEntryPath =
+      typeof entry.path === "string"
+        ? entry.path
+        : typeof entry.repo_path === "string"
+          ? entry.repo_path
+          : "";
+    const entryPath = rawEntryPath.trim();
     if (entryPath) {
       try {
         if (path.resolve(entryPath) === normalizedRoot) return slug;
@@ -641,11 +738,35 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     opts.fetchStatuspageReposFn
       ? opts.fetchStatuspageReposFn(port, host)
       : fetchStatuspageRepos(port, host ?? "127.0.0.1");
-  const resolveRemoteTarget = (cwd: string): StatuspageRemoteTarget | null => {
+  const fetchRemoteStatuspagePort = (host: string, hubPort: number, secure: boolean) =>
+    opts.fetchRemoteStatuspagePortFn
+      ? opts.fetchRemoteStatuspagePortFn(host, hubPort, secure)
+      : fetchHubStatuspagePort(host, hubPort, secure);
+  const resolveRemoteTarget = async (cwd: string): Promise<StatuspageRemoteTarget | null> => {
     if (!isRemoteHubMode(cwd)) return null;
     const remote = getRemoteHubConfig(cwd);
     if (!remote?.url) return null;
-    return resolveRemoteStatuspageTarget(remote.url, resolveConfiguredPort(lastCtx));
+    const hubTarget = resolveRemoteHubHttpTarget(remote.url);
+    if (!hubTarget) return null;
+    const fallbackPort = resolveConfiguredPort(lastCtx);
+    let discoveredPort: number | null = null;
+    try {
+      discoveredPort = await fetchRemoteStatuspagePort(hubTarget.host, hubTarget.port, hubTarget.secure);
+    } catch (err: any) {
+      log.debug("statuspage_remote_port_discovery_failed", {
+        host: hubTarget.host,
+        port: hubTarget.port,
+        error: err?.message ?? String(err),
+      });
+    }
+    const statuspagePort =
+      typeof discoveredPort === "number" &&
+      Number.isInteger(discoveredPort) &&
+      discoveredPort > 0 &&
+      discoveredPort <= 65535
+        ? discoveredPort
+        : fallbackPort;
+    return resolveRemoteStatuspageTarget(remote.url, statuspagePort);
   };
   const watchDir =
     opts.watchDirFn ??
@@ -1164,7 +1285,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     try {
       const cwd = getSpCwd(ctx);
       if (isRemoteHubMode(cwd)) {
-        const target = resolveRemoteTarget(cwd);
+        const target = await resolveRemoteTarget(cwd);
         if (!target) {
           if (activePort !== null) clearActiveState(ctx);
           return;

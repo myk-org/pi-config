@@ -5671,6 +5671,28 @@ def test_match_remote_interactive_sessions_excludes_ineligible_sessions(session:
     assert result == {"count": 0, "machines": []}
 
 
+def test_match_remote_interactive_sessions_ignores_ambiguous_basename_tokens() -> None:
+    sessions = [
+        {
+            "sessionId": "s-ambiguous",
+            "remote": True,
+            "active": True,
+            "cwd": "/remote/repo",
+            "machine": "mediaserver",
+        }
+    ]
+    assert sp.match_remote_interactive_sessions(
+        sessions,
+        repo_path="/srv/a/repo",
+        ambiguous_tokens={"repo"},
+    ) == {"count": 0, "machines": []}
+    assert sp.match_remote_interactive_sessions(
+        [dict(sessions[0], cwd="/srv/a/repo")],
+        repo_path="/srv/a/repo",
+        ambiguous_tokens={"repo"},
+    ) == {"count": 1, "machines": ["mediaserver"]}
+
+
 def test_match_remote_interactive_sessions_deduplicates_session_ids() -> None:
     sessions = [
         {

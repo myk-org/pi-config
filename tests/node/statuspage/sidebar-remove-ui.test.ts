@@ -471,4 +471,36 @@ describe("Status Page hub sidebar repo removal (#1677)", () => {
       ctx.dom.window.close();
     }
   });
+
+  it("keeps the live single-repo remote badge across status renders", async () => {
+    const staleStatus = {
+      ...makeStatusPayload("acme/alpha", 11),
+      remote_sessions: { count: 9, machines: ["stale-host"] },
+    };
+    const ctx = mountHubDom({
+      repos: [
+        {
+          ...repoAlpha,
+          remote_sessions: { count: 1, machines: ["live-host"] },
+        },
+      ],
+      statuses: { alpha: staleStatus },
+      hub: false,
+    });
+    try {
+      await flush();
+      const doc = ctx.dom.window.document;
+      const badge = doc.querySelector('[data-repo-remote="true"]');
+      assert.ok(badge, "expected live remote badge on single-repo tab");
+      assert.equal(badge.textContent.trim(), "⇄ live-host");
+
+      (ctx.dom.window as any).render();
+      await flush();
+      const rerendered = doc.querySelector('[data-repo-remote="true"]');
+      assert.ok(rerendered, "expected remote badge after a status render");
+      assert.equal(rerendered.textContent.trim(), "⇄ live-host");
+    } finally {
+      ctx.dom.window.close();
+    }
+  });
 });
