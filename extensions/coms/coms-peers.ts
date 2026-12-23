@@ -2413,7 +2413,7 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
     // Keep $ENV_FILE across exit-75 reload cycles so the container restarts with --continue (PI_PEER_CONTINUE=1).
     `while true; do`,
     `if [ "$RELOAD_FLAG" -eq 1 ]; then`,
-    `  set -- "$@" -e PI_PEER_CONTINUE=1`,
+    `  set -- "$@" -e PI_PEER_CONTINUE=1 -e PI_PEER_RELOADED=1`,
     `  RELOAD_FLAG=2`,
     `fi`,
     `if ! CID=$(podman run -d "$@" ${sharedRunArgs.slice(2).map(shellQuotePosix).join(" ")}); then`,
