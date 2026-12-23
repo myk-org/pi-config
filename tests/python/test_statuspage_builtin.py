@@ -1534,6 +1534,216 @@ def test_native_stage_members_reports_changed_files_for_dirty_worktree(tmp_path:
     assert matched[0]["changed_files"] == 4
 
 
+def _add_native_worktree(repo_dir: Path, branch: str, name: str) -> tuple[Path, str]:
+    """Add a .worktrees/ checkout at the current main HEAD and return it with its HEAD sha."""
+    wt_dir = repo_dir / ".worktrees" / name
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "worktree", "add", "-b", branch, str(wt_dir), "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return wt_dir, _git_run(wt_dir, "rev-parse", "HEAD")
+
+
+def _native_member_for_branch(
+    repo_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    branch: str,
+    pr_summaries: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Run native worktree classification with a deterministic ``gh pr list`` payload."""
+    monkeypatch.setattr(
+        sp,
+        "gh_json",
+        lambda args: pr_summaries if args[:2] == ["pr", "list"] else None,
+    )
+    matched = [m for m in sp._native_stage_members(str(repo_dir), "acme/demo") if m.get("branch") == branch]
+    assert len(matched) == 1
+    return matched[0]
+
+
+def _pr_summary(number: int, branch: str, head: str, *, state: str = "OPEN", merged_at: str = "") -> dict[str, Any]:
+    return {
+        "number": number,
+        "headRefName": branch,
+        "state": state,
+        "headRefOid": head,
+        "mergedAt": merged_at,
+    }
+
+
+def test_native_stage_members_uses_pr_head_when_origin_ref_is_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #2080: a stale origin/<branch> must not hide a worktree already pushed to its PR head."""
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    _wt_dir, wt_sha = _add_native_worktree(repo_dir, "feat/stale-origin", "wt-stale-origin")
+    assert wt_sha == head
+    stale_sha = _git_run(repo_dir, "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "stale remote-tracking ref")
+    _git_run(repo_dir, "update-ref", "refs/remotes/origin/feat/stale-origin", stale_sha)
+
+    member = _native_member_for_branch(
+        repo_dir, monkeypatch, "feat/stale-origin", [_pr_summary(2077, "feat/stale-origin", head)]
+    )
+
+    assert member["pr"] == 2077
+    assert member["pr_head"] == head
+    assert member["remote_sha"] == head
+    assert member["reason"] == "active"
+    assert not (member["local_sha"] and member["remote_sha"] and member["local_sha"] != member["remote_sha"])
+
+
+def test_native_stage_members_uses_pr_head_when_origin_ref_is_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #2080: peer clones often lack origin/<branch>; the PR head still proves the branch exists."""
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    _wt_dir, wt_sha = _add_native_worktree(repo_dir, "feat/no-origin-ref", "wt-no-origin-ref")
+    assert wt_sha == head
+
+    member = _native_member_for_branch(
+        repo_dir, monkeypatch, "feat/no-origin-ref", [_pr_summary(2080, "feat/no-origin-ref", head)]
+    )
+
+    assert member["remote_sha"] == head
+    assert member["reason"] == "active"
+    assert not (member["local_sha"] and member["remote_sha"] and member["local_sha"] != member["remote_sha"])
+
+
+def test_native_stage_members_marks_worktree_unpushed_when_pr_head_differs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #2080 case (c): the authoritative PR head, not the local origin ref, drives unpushed state."""
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    _wt_dir, wt_sha = _add_native_worktree(repo_dir, "feat/pr-head-differs", "wt-pr-head-differs")
+    pr_head = _git_run(repo_dir, "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "new commit only on PR head")
+    _git_run(repo_dir, "update-ref", "refs/remotes/origin/feat/pr-head-differs", head)
+
+    member = _native_member_for_branch(
+        repo_dir, monkeypatch, "feat/pr-head-differs", [_pr_summary(2081, "feat/pr-head-differs", pr_head)]
+    )
+
+    assert member["local_sha"] == wt_sha
+    assert member["remote_sha"] == pr_head
+    assert member["reason"] == "excluded: unpushed commits"
+    assert member["local_sha"] != member["remote_sha"]
+
+
+def test_native_stage_members_no_pr_keeps_remote_sha_none_and_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #2080 case (d): no PR keeps the existing no-PR classification and remote_sha contract."""
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    _wt_dir, _wt_sha = _add_native_worktree(repo_dir, "feat/no-pr", "wt-no-pr")
+    _git_run(repo_dir, "update-ref", "refs/remotes/origin/feat/no-pr", head)
+
+    member = _native_member_for_branch(repo_dir, monkeypatch, "feat/no-pr", [])
+
+    assert member["pr"] is None
+    assert member["remote_sha"] is None
+    assert member["reason"] == "excluded: no pr for branch"
+
+
+def test_native_stage_members_falls_back_to_origin_when_pr_head_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The local remote-tracking ref remains the fallback only when the PR head is unavailable."""
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    _wt_dir, _wt_sha = _add_native_worktree(repo_dir, "feat/no-pr-head", "wt-no-pr-head")
+    _git_run(repo_dir, "update-ref", "refs/remotes/origin/feat/no-pr-head", head)
+
+    member = _native_member_for_branch(
+        repo_dir, monkeypatch, "feat/no-pr-head", [_pr_summary(2082, "feat/no-pr-head", "")]
+    )
+
+    assert member["remote_sha"] == head
+    assert member["reason"] == "active"
+
+
+def test_native_stage_pr_head_does_not_block_ready_and_passes_verify_statuspage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #2080: the corrected member flows through _member_unpushed into ready:/verify_statuspage."""
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    _wt_dir, _wt_sha = _add_native_worktree(repo_dir, "feat/stale-ready", "wt-stale-ready")
+    stale_sha = _git_run(repo_dir, "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "stale")
+    _git_run(repo_dir, "update-ref", "refs/remotes/origin/feat/stale-ready", stale_sha)
+    member = _native_member_for_branch(
+        repo_dir, monkeypatch, "feat/stale-ready", [_pr_summary(2077, "feat/stale-ready", head)]
+    )
+    assert member["reason"] == "active"
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    _stub_isolated_main_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("PI_STATUSPAGE_AI_REVIEWER", "off")
+    monkeypatch.setenv("PI_STATUSPAGE_E2E_GATE", "off")
+    monkeypatch.setattr(sp, "stage_members", lambda _p, _r: [member])
+
+    def fake_gh(args: list[str], cwd: str | None = None, **_kw: Any) -> Any:
+        _ = cwd
+        if args[:2] == ["pr", "list"] and "--author" in args:
+            return [{"number": 2077, "author": {"login": "alice"}}]
+        if args[:2] == ["pr", "view"]:
+            return {
+                "number": 2077,
+                "title": "PR head matches worktree",
+                "url": "https://github.com/acme/demo/pull/2077",
+                "headRefName": "feat/stale-ready",
+                "headRefOid": head,
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "reviewDecision": "APPROVED",
+                "updatedAt": "2026-06-01T12:00:00Z",
+                "body": "",
+                "state": "OPEN",
+                "mergedAt": None,
+                "author": {"login": "alice"},
+                "mergeCommit": None,
+                "reviews": [],
+                "comments": [],
+            }
+        if args[:2] == ["pr", "checks"]:
+            return [{"name": "ci", "state": "SUCCESS", "bucket": "pass", "link": ""}]
+        if args[:1] == ["api"]:
+            return {"check_runs": []}
+        return []
+
+    monkeypatch.setattr(sp, "_gh_json_result", lambda args, cwd=None, **kw: (fake_gh(args, cwd, **kw), ""))
+
+    assert (
+        sp.main([
+            "--repo-path",
+            str(repo_dir),
+            "--repo",
+            "acme/demo",
+            "--out",
+            str(out_dir),
+            "--skip-qodo",
+        ])
+        == 0
+    )
+
+    data = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+    assert len(data["prs"]) == 1
+    assert data["prs"][0]["unpushed"] is False
+    assert data["prs"][0]["worktree_reason"] == "active"
+    assert data["prs"][0]["ready_for_user"] is True
+    assert "ready: #2077" in sp.summary_lines(data)
+    assert "unpushed local commits" not in sp.summary_lines(data)
+
+    _rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-verify", data)
+    assert verify_rc == 0
+
+
 @contextlib.contextmanager
 def _running_demo_statuspage_server(
     tmp_path: Path,

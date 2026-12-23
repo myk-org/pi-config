@@ -4374,14 +4374,19 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
             })
             continue
         rc_rem, rem_out, _ = run(["git", "-C", repo_path, "rev-parse", "--verify", "--quiet", f"origin/{wt_branch}"])
-        remote_sha = rem_out.strip() if rc_rem == 0 else None
+        origin_sha = rem_out.strip() if rc_rem == 0 else None
         pr = prs_by_branch.get(wt_branch)
+        pr_head_raw = pr.get("headRefOid") if pr else None
+        pr_head = str(pr_head_raw or "").strip()
+        # The PR's GitHub head is authoritative; local remote-tracking refs can be stale or absent.
+        remote_sha = (pr_head or origin_sha) if pr is not None else None
+        branch_on_remote = origin_sha is not None or bool(pr_head)
         pr_effective_state = (
             "MERGED"
             if pr and str(pr.get("mergedAt") or "").strip()
             else (str(pr.get("state") or "").strip().upper() if pr else None)
         )
-        if remote_sha is None:
+        if not branch_on_remote:
             reason = "excluded: branch not on remote"
         elif pr is None:
             reason = "excluded: no pr for branch"
@@ -4391,7 +4396,7 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
             reason = "excluded: pr closed"
         elif remote_sha != wt_sha:
             reason = "excluded: unpushed commits"
-        elif pr.get("headRefOid") and pr.get("headRefOid") != wt_sha:
+        elif pr_head and pr_head != wt_sha:
             reason = "excluded: local head != pr head"
         else:
             reason = "active"
@@ -4402,7 +4407,7 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
             "remote_sha": remote_sha,
             "pr": pr["number"] if pr else None,
             "pr_state": pr_effective_state if pr else None,
-            "pr_head": pr.get("headRefOid") if pr else None,
+            "pr_head": pr_head_raw,
             "reason": reason,
             "dirty": dirty,
             "changed_files": changed_files,
