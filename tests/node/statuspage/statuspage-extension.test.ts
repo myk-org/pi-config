@@ -2132,6 +2132,44 @@ describe("extensions/statuspage", () => {
     assert.equal(spawnedReadOnly, true);
   });
 
+  it("rebinds a running loopback statuspage when pi_ws_bind is non-loopback", async () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "global-settings.json"),
+      JSON.stringify({ statuspage_enable: true, pi_ws_bind: "0.0.0.0" }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const { pi, handlers } = makeFakePi();
+    let stopped = false;
+    let stoppedPid: number | null = null;
+    let spawnedBind: string | undefined;
+    registerStatuspage(pi, {
+      lockfilePath: path.join(tmpDir, "bind-sp.lock"),
+      sleepFn: async () => {},
+      probeHealthFn: async (port): Promise<StatuspageHealth | null> =>
+        stopped
+          ? null
+          : { ok: true, status: "ok", port, bind: "127.0.0.1", pid: 4242, hub: true, repos: 0 },
+      stopPidFn: (pid) => {
+        stopped = true;
+        stoppedPid = pid;
+        return true;
+      },
+      waitReadyFn: async () => false,
+      resolveRepoRootFn: (cwd) => cwd,
+      spawnServerFn: (_port, _root, _lock, bind) => {
+        spawnedBind = bind;
+      },
+    });
+
+    const { ctx } = makeFakeCtx("/workspace/acme-app");
+    handlers.get("session_start")![0]({ reason: "startup" }, ctx);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(stoppedPid, 4242);
+    assert.equal(spawnedBind, "0.0.0.0");
+  });
+
   it("resolves the remote hub statuspage host from pi_ws_remote_url", () => {
     assert.deepEqual(resolveRemoteHubHttpTarget("ws://192.168.10.198:19190/ws/peer"), {
       host: "192.168.10.198",

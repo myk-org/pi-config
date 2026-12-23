@@ -1018,6 +1018,17 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     emitInfo();
   }
 
+  function resolveActualRunningBind(
+    running: { health: StatuspageHealth; lock: StatuspageLockInfo | null },
+    ctx?: any,
+  ): string {
+    return (
+      parseBindAddress(running.health.bind) ??
+      parseBindAddress(running.lock?.bind) ??
+      resolveDetectedBind(running, ctx)
+    );
+  }
+
   async function startDaemon(
     ctx: any,
     notifyProgress: boolean,
@@ -1036,40 +1047,61 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     }
     stateEpoch++;
     const isStale = () => shutDown || (expectedGen !== undefined && expectedGen !== sessionGen);
+    const configuredBind = resolveConfiguredBind(ctx);
     const existing = await detectRunning();
     if (isStale()) return { ok: false, running: false, port: null, text: "statuspage start superseded." };
     if (existing) {
-      const detectedBind = resolveDetectedBind(existing, ctx);
-      const reg = await ensureRegistered(existing.health.port, cwd, existing.probeHost);
-      if (isStale()) return { ok: false, running: false, port: null, text: "statuspage start superseded." };
-      stateEpoch++;
-      activePort = existing.health.port;
-      activeBind = detectedBind;
-      activeSlug = reg.ok ? reg.slug : null;
-      activeCwd = cwd;
-      activePid = existing.health.pid ?? existing.lock?.pid ?? null;
-      activeRegFailed = reg.attempted && !reg.ok;
-      updateTuiSlot(ctx);
-      emitInfo();
-      const url = buildStatuspageRepoUrl(activePort, activeSlug, activeBind);
-      const regNote = reg.attempted && !reg.ok ? " (repo registration failed; showing hub root)" : "";
-      return { ok: true, running: true, port: activePort, text: `statuspage is already running at ${url}${regNote}` };
+      const existingBind = resolveActualRunningBind(existing, ctx);
+      if (existingBind !== configuredBind && existing.health.pid) {
+        log.info("statuspage_rebind_restart", {
+          from: existingBind,
+          to: configuredBind,
+          port: existing.health.port,
+          pid: existing.health.pid,
+        });
+        stopPid(existing.health.pid);
+        try {
+          if (fs.existsSync(lockfilePath)) fs.unlinkSync(lockfilePath);
+        } catch {
+          /* ignore */
+        }
+        await sleep(300);
+        if (isStale()) return { ok: false, running: false, port: null, text: "statuspage start superseded." };
+      } else {
+        const detectedBind = resolveDetectedBind(existing, ctx);
+        const reg = await ensureRegistered(existing.health.port, cwd, existing.probeHost);
+        if (isStale()) return { ok: false, running: false, port: null, text: "statuspage start superseded." };
+        stateEpoch++;
+        activePort = existing.health.port;
+        activeBind = detectedBind;
+        activeSlug = reg.ok ? reg.slug : null;
+        activeCwd = cwd;
+        activePid = existing.health.pid ?? existing.lock?.pid ?? null;
+        activeRegFailed = reg.attempted && !reg.ok;
+        updateTuiSlot(ctx);
+        emitInfo();
+        const url = buildStatuspageRepoUrl(activePort, activeSlug, activeBind);
+        const regNote = reg.attempted && !reg.ok ? " (repo registration failed; showing hub root)" : "";
+        return { ok: true, running: true, port: activePort, text: `statuspage is already running at ${url}${regNote}` };
+      }
     }
 
     const repoRoot = resolveEligibleRepoRoot(cwd);
     const configuredPort = resolveConfiguredPort(ctx);
     const bindInfo = resolveConfiguredBindInfo(ctx);
-    const configuredBind = bindInfo.bind;
+    const configuredBindForSpawn = bindInfo.bind;
     const refreshOverride = resolveRefreshIntervalOverride(ctx);
     if (notifyProgress && ctx?.hasUI && isLiveExtensionCtx(ctx)) {
-      const displayHost = configuredBind.includes(":") ? `[${configuredBind}]` : configuredBind;
+      const displayHost = configuredBindForSpawn.includes(":")
+        ? `[${configuredBindForSpawn}]`
+        : configuredBindForSpawn;
       ctx.ui.notify(`Starting statuspage on ${displayHost}:${configuredPort}…`, "info");
     }
     spawnServer(
       configuredPort,
       repoRoot,
       lockfilePath,
-      configuredBind,
+      configuredBindForSpawn,
       refreshOverride,
       bindInfo.remoteReadOnly,
     );
@@ -1568,6 +1600,17 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
         const running = await detectRunning();
         if (shutDown || gen !== sessionGen) return;
         if (running) {
+          const configuredBind = resolveConfiguredBind(ctx);
+          const runningBind = resolveActualRunningBind(running, ctx);
+          if (allowAutoSpawn && isInteractiveTui && runningBind !== configuredBind) {
+            log.info("statuspage_session_rebind", {
+              from: runningBind,
+              to: configuredBind,
+              port: running.health.port,
+            });
+            await startDaemon(ctx, false, gen);
+            return;
+          }
           const detectedBind = resolveDetectedBind(running, ctx);
           const reg = await ensureRegistered(running.health.port, cwd, running.probeHost);
           if (shutDown || gen !== sessionGen) return;
