@@ -330,3 +330,74 @@ describe("/review-status async worktree autocomplete (#1270)", () => {
     assert.equal(execCalls.length, 0);
   });
 });
+
+describe("release command autocomplete", () => {
+  function setupReleaseAutocomplete() {
+    let sessionStartHandler: ((ev: any, ctx: any) => void) | undefined;
+    let wrapProvider: ((current: any) => any) | undefined;
+
+    const mockPi: any = {
+      registerCommand() {},
+      on(event: string, handler: any) {
+        if (event === "session_start") sessionStartHandler = handler;
+      },
+      async exec() {
+        return { code: 1, stdout: "" };
+      },
+    };
+
+    withSubagentChildEnv(undefined, () => {
+      registerExtendedAutocomplete(mockPi);
+      return undefined;
+    });
+
+    assert.ok(sessionStartHandler, "session_start handler should be registered");
+    sessionStartHandler!({}, {
+      cwd: "/repo",
+      mode: "tui",
+      ui: {
+        addAutocompleteProvider(factory: (current: any) => any) {
+          wrapProvider = factory;
+        },
+      },
+    });
+    assert.ok(wrapProvider, "addAutocompleteProvider should be called in TUI mode");
+
+    const baseProvider = {
+      getSuggestions: async () => null,
+      applyCompletion: (lines: string[], cursorLine: number, cursorCol: number) => ({
+        lines,
+        cursorLine,
+        cursorCol,
+      }),
+    };
+    const provider = wrapProvider!(baseProvider);
+
+    return {
+      suggest: (line: string) =>
+        provider.getSuggestions([line], 0, line.length, { signal: new AbortController().signal }),
+    };
+  }
+
+  it("suggests --auto alongside existing /release flags when completing /release ", async () => {
+    const h = setupReleaseAutocomplete();
+    const result = await h.suggest("/release ");
+    const values = result?.items.map((item: any) => item.value) ?? [];
+
+    assert.ok(values.includes("--auto"), "expected --auto in /release suggestions");
+    for (const flag of ["--dry-run", "--prerelease", "--draft", "--target ", "--tag-match "]) {
+      assert.ok(values.includes(flag), `expected ${flag} in /release suggestions`);
+    }
+  });
+
+  it("excludes --auto from suggestions once --auto is already present in /release --auto ", async () => {
+    const h = setupReleaseAutocomplete();
+    const result = await h.suggest("/release --auto ");
+    const values = result?.items.map((item: any) => item.value) ?? [];
+
+    assert.ok(!values.includes("--auto"), "expected --auto to be excluded once already present");
+    for (const flag of ["--dry-run", "--prerelease", "--draft", "--target ", "--tag-match "]) {
+      assert.ok(values.includes(flag), `expected ${flag} to remain available`);
+    }
+  });
+});

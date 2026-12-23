@@ -1,6 +1,6 @@
 ---
 description: Create a GitHub release with automatic changelog generation
-argument-hint: "[version]"
+argument-hint: "[version] [--auto] [--dry-run] [--prerelease] [--draft]"
 ---
 
 ## Raw Arguments
@@ -18,9 +18,13 @@ Optionally detects and updates version files before creating the release.
 
 - `/release` - Normal release (auto-detect version bump)
 - `/release 1.17.1` - Release with explicit version (skip approval)
+- `/release --auto` - Auto-decide version(s) from conventional commits and skip approval
 - `/release --dry-run` - Preview without creating
 - `/release --prerelease` - Create prerelease
 - `/release --draft` - Create draft release
+
+`--auto` combines with `--prerelease`, `--draft`, `--target`, and `--tag-match`. Combining `--auto` with `--dry-run` still previews only
+(never bumps versions, creates releases, or runs hooks). If an explicit version is passed alongside `--auto`, the explicit version takes precedence.
 
 ## Workflow
 
@@ -146,7 +150,7 @@ root only).
   that ships nowhere silently is the broken failure mode) — map the
   path (edit `release-map.toml`) or consciously accept it as
   release-inert. This display is NOT part of Phase S4 approval: it
-  happens even when an explicit version was given and even when no
+  happens even when an explicit version or `--auto` was given and even when no
   packages are affected. Then, if no packages are affected, report
   "nothing to release — no package changed since its last publish"
   (plus the unmapped list, if any) and stop.
@@ -165,24 +169,44 @@ root only).
   and apply the standard semver rules to THOSE commits (`feat:` →
   minor, `fix:` → patch, breaking → major). Read FULL messages, not
   just subjects — a `BREAKING CHANGE:` footer lives in the commit body
-  and forces major even under a `feat:`/`fix:` subject. The plan does NOT propose versions — you
-  do. An explicit version argument (`/release X.Y.Z`) instead sets EVERY
-  affected package to that version, skipping per-package decisions.
+  and forces major even under a `feat:`/`fix:` subject. The plan does
+  NOT propose versions — you do. An explicit version argument
+  (`/release X.Y.Z`, taking precedence even if combined with `--auto`)
+  instead sets EVERY affected package to that version, skipping
+  per-package decisions. When `--auto` is passed without an explicit
+  version, still run the full Phase S3 per-package semver determination
+  from each affected package's own `git log <anchor>..HEAD` full
+  messages (including `BREAKING CHANGE:` footers).
   Each package versions from ITS OWN registry history only — a package
   skipped for N releases takes the next version after its own last
   publish (e.g. 4.18.0 → 4.19.0), never a jump past the global tag
   sequence.
-- **Phase S4 — Approval:** skip the `ask_user` entirely if an explicit
-  version was provided in the raw arguments (same contract as lockstep
-  Phase 4 — the unmapped-changes display already happened in S2).
-  Otherwise: show the changelog, the per-package version
-  proposals (`current → proposed`), the plan's skipped-packages list,
-  AND any `unmapped_changes` files as text — the human validates the
-  detection on every scoped release (a package wrongly skipped is the
-  broken failure mode). Then a short `ask_user`: `Release?` with
-  options `yes`, `no`, plus one override option per package in the form
-  `<name>: <level>` (e.g. `myk-pi-tools: minor`) so the user can adjust
-  any package's level before confirming.
+- **Phase S4 — Approval:** skip `ask_user` entirely if an explicit
+  version OR `--auto` was provided in the raw arguments (Phase S2
+  `unmapped_changes` display and its error/nothing-to-release stop
+  already ran in S2). On `--dry-run` (whether combined with `--auto`,
+  an explicit version, or interactive mode), print the release preview
+  and stop — never call `ask_user`, bump versions, create releases, or
+  run hooks.
+  - With `--auto` (and no explicit version): print the decided
+    per-package versions (`current → next`), the plan's
+    skipped-packages list, and the changelog as text; if `--dry-run`
+    was ALSO passed (with `--auto` or an explicit version), stop after
+    this preview (never bump versions, create releases, or run hooks);
+    otherwise proceed directly to Phase S5
+    (`bump-scoped --json --set <name>=<version>...`) without calling
+    `ask_user`.
+  - Otherwise (interactive — neither explicit version nor `--auto`):
+    show the changelog, the per-package version proposals
+    (`current → proposed`), the plan's skipped-packages list, AND any
+    `unmapped_changes` files as text — the human validates the
+    detection on every scoped release (a package wrongly skipped is the
+    broken failure mode). If `--dry-run` was passed, stop after this
+    preview (never call `ask_user`, bump versions, create releases, or
+    run hooks). Otherwise call a short `ask_user`: `Release?` with
+    options `yes`, `no`, plus one override option per package in the
+    form `<name>: <level>` (e.g. `myk-pi-tools: minor`) so the user can
+    adjust any package's level before confirming.
 - **Phase S5 — Bump:** `uvx myk-pi-tools@latest release bump-scoped --json` with
   one `--set <name>=<version>` per affected package carrying YOUR final
   proposed versions (after any user overrides). Use `--version X.Y.Z`
@@ -308,16 +332,33 @@ Generate changelog from the categorized commits following these rules.
 
 **Version determination:**
 
-1. If the raw arguments contain an explicit version (e.g., `1.17.1`, `2.0.0`), use it directly.
-   Skip Phase 4 (User Approval) entirely — the user already told you the version.
-2. Otherwise, determine the version bump type from the commit categories and propose a version.
+1. If the raw arguments contain an explicit version (e.g., `1.17.1`, `2.0.0`), use it
+   directly — explicit version takes precedence even if `--auto` is also passed — and
+   skip Phase 4 `ask_user` entirely.
+2. If `--auto` was provided (without an explicit version), decide the version bump
+   automatically from the categorized commits (enforcing MINOR minimum on any `feat:`
+   commit and MAJOR on breaking changes) and skip Phase 4 `ask_user` entirely.
+3. Otherwise, determine the version bump type from the commit categories and propose a
+   version for Phase 4 approval.
 
 ### Phase 4: User Approval
 
-**Skip this phase entirely if an explicit version was provided in the raw arguments.**
+**Skip `ask_user` entirely if an explicit version OR `--auto` was provided in the raw arguments.**
+On `--dry-run` (whether combined with `--auto`, an explicit version, or interactive mode),
+print the release preview (version and bump type, detected version files `current → new`
+if any, and full changelog) and stop — never call `ask_user`, bump versions, create a
+release, or run hooks.
 
-Display the proposed release information. If version files were detected in Phase 2,
-include them in the approval prompt.
+With `--auto` (and no explicit version): print the decided version and bump type,
+detected version files (`current → new`, if any), and full changelog as text; if
+`--dry-run` was ALSO passed (with `--auto` or an explicit version), stop after this
+preview (never bump versions, create a release, or run hooks); otherwise proceed directly
+to Phase 5 (or Phase 6 if no version files were detected) without calling `ask_user`.
+
+**Otherwise (interactive — neither explicit version nor `--auto`):** Display the proposed
+release information. If version files were detected in Phase 2, include them in the
+approval prompt. If `--dry-run` was passed, stop after displaying the preview (never call
+`ask_user`, bump versions, create a release, or run hooks).
 
 **With version files:**
 
