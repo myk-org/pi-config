@@ -43,7 +43,8 @@ describe("coms enhancements pure helpers (#924)", () => {
 		assert.ok(summary.text.includes("1/2 sent") && summary.text.includes("✗ beta — unreachable"));
 		assert.equal(summarizeBroadcast([]).sent, 0);
 
-		assert.equal(formatBusyStr(true), " ⚙busy");
+		assert.equal(formatBusyStr(true), " busy");
+		assert.equal(formatBusyStr(true).includes("⚙"), false);
 		assert.equal(formatBusyStr(false), "");
 		assert.equal(formatBusyStr(null), "");
 	});

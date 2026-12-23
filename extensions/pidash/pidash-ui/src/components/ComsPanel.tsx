@@ -464,7 +464,7 @@ export function ComsPanel({ sendCmd, sendRaw, onMessage, notify, sessions = [], 
             >
               <div className="w-full text-left p-2 min-w-0">
                 <div className="flex items-center gap-1.5 min-w-0">
-                  <span title={busy ? busyLabel : "idle"}>{busy ? "⚙" : "●"}</span>
+                  <span className={busy ? "text-yellow-600 dark:text-yellow-400" : undefined} title={busy ? busyLabel : "idle"}>●</span>
                   <span className="font-medium text-foreground flex-1 truncate">{p.name}</span>
                   {isPeerSandboxed(p) ? (
                     <span

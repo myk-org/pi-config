@@ -1165,7 +1165,7 @@ export function selectSenderBundle<T extends { sender_session: string; priority?
 }
 
 export function formatBusyStr(busy: boolean | undefined | null): string {
-	return busy ? " ⚙busy" : "";
+	return busy ? " busy" : "";
 }
 
 /** Peer cards whose endpoint is gone.

@@ -179,7 +179,7 @@ Messaging semantics (#924):
   interrupts an in-flight turn.
 - **Broadcast** (`coms_broadcast`) fans one prompt out to several peers with a
   per-peer ✓/✗ report; partial failures are reported, never swallowed.
-- **Busy/progress** — peers show `⚙busy` while processing; a peer working on
+- **Busy/progress** — peers show `busy` while processing; a peer working on
   your message sends ~60s progress signals that annotate your pending reply.
 - **History** — every prompt, steer, and reply (both directions) is recorded
   in `~/.pi/coms/history.jsonl` (fail-soft, size-rotated) and queryable via
