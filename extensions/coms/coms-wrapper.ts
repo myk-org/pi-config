@@ -41,8 +41,16 @@ import {
     type RegistryEntry,
 } from "./coms-registry.js";
 import { isPeerBusy, type SpawnSlotReservation, type SpawnSlotWaiter, type SupervisionRecord } from "./coms-registry-core.js";
-import { publishedWsHubClient, resolveBridgeSessionKey, setComsActive, waitForPublishedWsHubClient } from "../shared/session-bridge.js";
-import { resolveWsHubConnection } from "../shared/ws-hub-client.js";
+import {
+    DEFAULT_BRIDGE_SESSION_KEY,
+    hasPublishedWsHubClientProvider,
+    onWsHubClientChanged,
+    publishedWsHubClient,
+    resolveBridgeSessionKey,
+    setComsActive,
+    waitForPublishedWsHubClient,
+} from "../shared/session-bridge.js";
+import { resolveWsHubConnection, type WsHubClient } from "../shared/ws-hub-client.js";
 import { resolvePiAgentDir, withPropagatedPiAgentDirEnv } from "../shared/pi-agent-dir.js";
 import { createLogger } from "../shared/logger.js";
 import { isPiOneshotInvocation } from "../shared/oneshot.js";
@@ -59,7 +67,7 @@ import { existsSync, promises as fsPromises } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { resolvePackageRoot } from "../shared/package-root.js";
-import { REMOTE_MACHINES_DISABLED_HINT, clearSettingsCache, ensurePiWsHubToken, getCachedSettingsLayers, getSetting, isRemoteMachinesEnabled, resolveEffectiveOutsideCwdAccess } from "../orchestrator/project-settings.js";
+import { REMOTE_MACHINES_DISABLED_HINT, clearSettingsCache, ensurePiWsHubToken, getCachedSettingsLayers, getRemoteHubConfig, getSetting, isRemoteMachinesEnabled, resolveEffectiveOutsideCwdAccess } from "../orchestrator/project-settings.js";
 import { authorizeInteractiveTuiSettingsMutation, buildSettingsRpcSessionBinding, mintSettingsRpcAuth, mutateSetting, type SettingsMutationProof } from "../orchestrator/settings-authority.js";
 import type { OpenRemoteMachinesEventPayload } from "../orchestrator/settings-tui.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
@@ -511,40 +519,102 @@ function hasExplicitCliProjectFlag(argv: string[] = process.argv): boolean {
     return false;
 }
 
+type AutoStartProjectLockResult =
+    | { ok: true; release: () => Promise<void> }
+    | { ok: false; reason: "hub_unavailable" | "timeout" };
+
 async function acquireAutoStartProjectLock(
     project: string,
-    wsOpts: { wsHubUrl?: string; wsHubToken?: string },
+    wsOpts: {
+        wsHubUrl?: string;
+        wsHubToken?: string;
+        getWsHubClient?: () => WsHubClient | null;
+    },
     timeoutMs: number = AUTO_START_LOCK_TIMEOUT_MS,
-): Promise<(() => Promise<void>) | null> {
-    if (!isValidProjectNamespace(project)) return null;
+): Promise<AutoStartProjectLockResult> {
+    if (!isValidProjectNamespace(project)) return { ok: false, reason: "hub_unavailable" };
     const deadline = Date.now() + Math.max(0, timeoutMs);
     const leaseTtlMs = Math.max(timeoutMs + 2_000, 10_000);
-    while (true) {
-        const res = await acquireWsHubAutostartLease(
+    const httpOpts = { wsHubUrl: wsOpts.wsHubUrl, wsHubToken: wsOpts.wsHubToken };
+
+    const acquireOnce = async (): Promise<{ acquired: boolean; token?: string; expiresAt?: number } | null> => {
+        const liveClient = wsOpts.getWsHubClient?.() ?? null;
+        if (liveClient?.isConnected()) {
+            try {
+                const rpcRes = await liveClient.rpc<{
+                    ok?: boolean;
+                    acquired?: boolean;
+                    token?: string;
+                    expiresAt?: number;
+                }>("coms", "autostart.acquire", { project, ownerPid: process.pid, ttlMs: leaseTtlMs }, { timeoutMs: 2_000 });
+                if (rpcRes && rpcRes.ok !== false) {
+                    return {
+                        acquired: rpcRes.acquired === true,
+                        ...(typeof rpcRes.token === "string" ? { token: rpcRes.token } : {}),
+                        ...(typeof rpcRes.expiresAt === "number" ? { expiresAt: rpcRes.expiresAt } : {}),
+                    };
+                }
+            } catch (err) {
+                log.debug("coms_auto_start_lock_rpc_fallback", {
+                    project,
+                    error: err instanceof Error ? err.message : String(err),
+                });
+            }
+        }
+        return await acquireWsHubAutostartLease(
             { project, ownerPid: process.pid, ttlMs: leaseTtlMs },
-            wsOpts,
+            httpOpts,
         );
+    };
+
+    const renewOnce = async (token: string): Promise<void> => {
+        const liveClient = wsOpts.getWsHubClient?.() ?? null;
+        if (liveClient?.isConnected()) {
+            try {
+                await liveClient.rpc("coms", "autostart.renew", { project, token, ttlMs: leaseTtlMs }, { timeoutMs: 2_000 });
+                return;
+            } catch { /* fall back to HTTP */ }
+        }
+        await renewWsHubAutostartLease({ project, token, ttlMs: leaseTtlMs }, httpOpts);
+    };
+
+    const releaseOnce = async (token: string): Promise<void> => {
+        const liveClient = wsOpts.getWsHubClient?.() ?? null;
+        if (liveClient?.isConnected()) {
+            try {
+                await liveClient.rpc("coms", "autostart.release", { project, token }, { timeoutMs: 2_000 });
+                return;
+            } catch { /* fall back to HTTP */ }
+        }
+        await releaseWsHubAutostartLease({ project, token }, httpOpts);
+    };
+
+    while (true) {
+        const res = await acquireOnce();
         if (res === null) {
             log.warn("coms_auto_start_lock_hub_unavailable", { project });
-            return null;
+            return { ok: false, reason: "hub_unavailable" };
         }
         if (res.acquired && res.token) {
             const token = res.token;
             const renewIntervalMs = Math.max(1_000, Math.floor(leaseTtlMs / 3));
             const renewTimer = setInterval(() => {
-                void renewWsHubAutostartLease({ project, token, ttlMs: leaseTtlMs }, wsOpts).catch(() => {});
+                void renewOnce(token).catch(() => {});
             }, renewIntervalMs);
             renewTimer.unref?.();
-            return async () => {
-                clearInterval(renewTimer);
-                try {
-                    await releaseWsHubAutostartLease({ project, token }, wsOpts);
-                } catch { /* best-effort */ }
+            return {
+                ok: true,
+                release: async () => {
+                    clearInterval(renewTimer);
+                    try {
+                        await releaseOnce(token);
+                    } catch { /* best-effort */ }
+                },
             };
         }
         if (Date.now() >= deadline) {
             log.warn("coms_auto_start_lock_timeout", { project });
-            return null;
+            return { ok: false, reason: "timeout" };
         }
         await new Promise<void>((resolve) => {
             const t = setTimeout(resolve, AUTO_START_LOCK_POLL_MS);
@@ -1456,6 +1526,8 @@ export interface RegisterComsOptions {
     wsHubUrl?: string;
     /** Explicit `pi-ws-server` bearer token override (primarily for isolated tests). */
     wsHubToken?: string;
+    /** Brief wait for published `ws-hub` client readiness before `coms_auto_start` falls back (default 2000ms). */
+    autoStartWsWaitMs?: number;
     /** Override orphan supervisor/container discovery for `coms_peer_kill` (primarily for isolated tests). */
     discoverOrphanPeers?: (args: {
         records: readonly any[];
@@ -1484,6 +1556,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     let cachedHistoryReader: { path: string; reader: ReturnType<typeof createTailHistoryReader> } | null = null;
     let pidashUnsubscribe: (() => void) | null = null;
     let settingsChangedUnsubscribe: (() => void) | null = null;
+    let autoStartEpoch = 0;
+    let autoStartInFlight: Promise<void> | null = null;
+    let autoStartWsUnsubs: Array<() => void> = [];
+    let autoStartWelcomeUnsub: (() => void) | null = null;
     let podmanBuildPollTimer: ReturnType<typeof setInterval> | null = null;
     let podmanReadyClearTimer: ReturnType<typeof setTimeout> | null = null;
     let pidashInterested = false;
@@ -2172,11 +2248,330 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
 
     let widgetShortcutEpoch = 0;
 
+    const resolveComsWsHubOpts = (cwdOverride?: string): { wsHubUrl?: string; wsHubToken?: string } => {
+        if (options.wsHubUrl) {
+            return { wsHubUrl: options.wsHubUrl, wsHubToken: options.wsHubToken };
+        }
+        if (process.env.PI_WS_URL?.trim() || process.env.PI_WS_HOST?.trim()) {
+            return { wsHubUrl: options.wsHubUrl, wsHubToken: options.wsHubToken };
+        }
+        const cwd = cwdOverride || liveCtx?.cwd || process.cwd();
+        const remoteCfg = getRemoteHubConfig(cwd);
+        if (remoteCfg?.url) {
+            return {
+                wsHubUrl: remoteCfg.url,
+                wsHubToken: options.wsHubToken ?? (remoteCfg.token || undefined),
+            };
+        }
+        return { wsHubUrl: options.wsHubUrl, wsHubToken: options.wsHubToken };
+    };
+
+    const getConnectedWsHubClient = (ctx?: any): WsHubClient | null => {
+        const runtimeClient = runtime.getWsHubClient();
+        if (runtimeClient?.isConnected()) return runtimeClient;
+        if (options.wsHubUrl) return null;
+        const useCtx = ctx ?? liveCtx;
+        const bridgeKey = useCtx ? resolveBridgeSessionKey(useCtx) : DEFAULT_BRIDGE_SESSION_KEY;
+        const exact = publishedWsHubClient(bridgeKey);
+        if (exact?.isConnected()) return exact;
+        if (bridgeKey !== DEFAULT_BRIDGE_SESSION_KEY) {
+            const fallback = publishedWsHubClient(DEFAULT_BRIDGE_SESSION_KEY);
+            if (fallback?.isConnected()) return fallback;
+        }
+        return null;
+    };
+
+    const waitForConnectedWsHubClient = async (ctx: any, timeoutMs: number): Promise<WsHubClient | null> => {
+        const already = getConnectedWsHubClient(ctx);
+        if (already) return already;
+        if (options.wsHubUrl) return null;
+        const bridgeKey = ctx ? resolveBridgeSessionKey(ctx) : DEFAULT_BRIDGE_SESSION_KEY;
+        if (!hasPublishedWsHubClientProvider(bridgeKey)) return null;
+        const deadline = Date.now() + Math.max(0, timeoutMs);
+        const published = await waitForPublishedWsHubClient(bridgeKey, Math.max(0, timeoutMs), ctx);
+        if (!published) return null;
+        if (published.isConnected()) return published;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return null;
+        return await new Promise<WsHubClient | null>((resolve) => {
+            let settled = false;
+            let offWelcome: (() => void) | null = null;
+            const finish = (client: WsHubClient | null) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                try { offWelcome?.(); } catch { /* ignore */ }
+                resolve(client);
+            };
+            const timer = setTimeout(() => finish(published.isConnected() ? published : null), remaining);
+            timer.unref?.();
+            offWelcome = published.onWelcome(() => finish(published));
+            if (published.isConnected()) finish(published);
+        });
+    };
+
+    const clearDeferredAutoStart = (): void => {
+        if (autoStartWelcomeUnsub) {
+            try { autoStartWelcomeUnsub(); } catch { /* ignore */ }
+            autoStartWelcomeUnsub = null;
+        }
+        for (const unsub of autoStartWsUnsubs.splice(0)) {
+            try { unsub(); } catch { /* ignore */ }
+        }
+    };
+
+    const armDeferredAutoStart = (evt: any, ctx: any, epoch: number): void => {
+        clearDeferredAutoStart();
+        const bridgeKey = ctx ? resolveBridgeSessionKey(ctx) : DEFAULT_BRIDGE_SESSION_KEY;
+        const subscribedKeys = new Set<string>([bridgeKey]);
+        if (bridgeKey !== DEFAULT_BRIDGE_SESSION_KEY) {
+            subscribedKeys.add(DEFAULT_BRIDGE_SESSION_KEY);
+        }
+
+        const triggerIfReady = (candidateClient: WsHubClient | null) => {
+            if (epoch !== autoStartEpoch || active || extra.stoppedByUser === true) {
+                clearDeferredAutoStart();
+                return;
+            }
+            if (!candidateClient) return;
+            if (candidateClient.isConnected()) {
+                void runAutoStartForSession(evt, liveCtx ?? ctx, epoch, "ws_hub_ready");
+                return;
+            }
+            if (autoStartWelcomeUnsub) {
+                try { autoStartWelcomeUnsub(); } catch { /* ignore */ }
+                autoStartWelcomeUnsub = null;
+            }
+            autoStartWelcomeUnsub = candidateClient.onWelcome(() => {
+                if (epoch !== autoStartEpoch || active || extra.stoppedByUser === true) {
+                    clearDeferredAutoStart();
+                    return;
+                }
+                void runAutoStartForSession(evt, liveCtx ?? ctx, epoch, "ws_hub_ready");
+            });
+            if (candidateClient.isConnected()) {
+                void runAutoStartForSession(evt, liveCtx ?? ctx, epoch, "ws_hub_ready");
+            }
+        };
+
+        for (const key of subscribedKeys) {
+            autoStartWsUnsubs.push(
+                onWsHubClientChanged((nextClient) => {
+                    triggerIfReady(nextClient);
+                }, key),
+            );
+        }
+
+        const onClientEvent = (data: unknown) => {
+            if (epoch !== autoStartEpoch || active || extra.stoppedByUser === true) {
+                clearDeferredAutoStart();
+                return;
+            }
+            if (!data || typeof data !== "object") return;
+            const payload = data as { client?: WsHubClient | null; sessionKey?: string; sessionId?: string };
+            const eventKey =
+                typeof payload.sessionKey === "string" && payload.sessionKey.trim()
+                    ? payload.sessionKey.trim()
+                    : typeof payload.sessionId === "string" && payload.sessionId.trim()
+                        ? payload.sessionId.trim()
+                        : "";
+            if (eventKey && !subscribedKeys.has(eventKey)) return;
+            triggerIfReady(payload.client ?? getConnectedWsHubClient(liveCtx ?? ctx));
+        };
+
+        try {
+            const offConnected = pi.events?.on?.("ws-hub:connected", onClientEvent);
+            if (typeof offConnected === "function") autoStartWsUnsubs.push(offConnected);
+            const offReady = pi.events?.on?.("ws-hub:client-ready", onClientEvent);
+            if (typeof offReady === "function") autoStartWsUnsubs.push(offReady);
+            const offChanged = pi.events?.on?.("ws-hub:client-changed", onClientEvent);
+            if (typeof offChanged === "function") autoStartWsUnsubs.push(offChanged);
+        } catch (err) {
+            log.debug("coms_auto_start_ws_event_subscribe_failed", {
+                error: err instanceof Error ? err.message : String(err),
+            });
+        }
+
+        // Close any narrow race where ws-hub published or connected while we were setting up listeners.
+        if (!options.wsHubUrl) {
+            const currentPublished =
+                publishedWsHubClient(bridgeKey) ??
+                (bridgeKey !== DEFAULT_BRIDGE_SESSION_KEY ? publishedWsHubClient(DEFAULT_BRIDGE_SESSION_KEY) : null);
+            if (currentPublished) {
+                triggerIfReady(currentPublished);
+            }
+        }
+    };
+
+    const runAutoStartForSession = (
+        evt: any,
+        ctx: any,
+        epoch: number,
+        trigger: "startup" | "ws_hub_ready",
+    ): Promise<void> => {
+        if (autoStartInFlight) return autoStartInFlight;
+        const run = (async () => {
+            if (epoch !== autoStartEpoch || active || activation || extra.stoppedByUser === true) return;
+            if (!shouldAutoStartComs(evt, ctx)) return;
+            const cwd = ctx?.cwd || process.cwd();
+            // `coms-p2p.ts` registers `--project` with default `"default"`, which `pi.getFlag("project")`
+            // returns even when `--project` was omitted on CLI. Only honor `"default"` if explicitly passed.
+            const rawFlagProject = pi.getFlag("project");
+            const trimmedFlagProject = typeof rawFlagProject === "string" ? rawFlagProject.trim() : "";
+            const explicitProject =
+                trimmedFlagProject && (trimmedFlagProject !== "default" || hasExplicitCliProjectFlag())
+                    ? trimmedFlagProject
+                    : "";
+            const project = explicitProject || cwd.replace(/^[\\/]+/, "").replace(/[\\/]+/g, "__");
+            if (!project) {
+                log.debug("coms_auto_start_skipped", { reason: "root_cwd", cwd });
+                persistCurrentState();
+                return;
+            }
+            if (trigger === "startup") {
+                const waitMs = options.autoStartWsWaitMs ?? 2_000;
+                if (waitMs > 0) {
+                    await waitForConnectedWsHubClient(ctx, waitMs);
+                }
+            }
+            if (epoch !== autoStartEpoch || active || activation || extra.stoppedByUser === true) return;
+            const { flagParts: optionalCliFlags, directOverrides: optionalOverrides } = collectCliFlagParts({
+                includeCname: false,
+                includeProject: false,
+            });
+            const registry = getRegistry(cwd);
+            const wsHttpOpts = resolveComsWsHubOpts(cwd);
+            const lockRes = await acquireAutoStartProjectLock(
+                project,
+                {
+                    ...wsHttpOpts,
+                    getWsHubClient: () => getConnectedWsHubClient(ctx),
+                },
+                options.autoStartLockTimeoutMs,
+            );
+            if (!lockRes.ok) {
+                log.warn("coms_auto_start_lock_unavailable", { project, cwd, reason: lockRes.reason, trigger });
+                if (lockRes.reason === "hub_unavailable" && epoch === autoStartEpoch && !active && extra.stoppedByUser !== true) {
+                    armDeferredAutoStart(evt, ctx, epoch);
+                }
+                persistCurrentState();
+                return;
+            }
+            let started = false;
+            let hubUnavailableFailure = false;
+            const triedNames = new Set<string>();
+            const baseName = deriveAutoStartBaseName(cwd);
+            try {
+                if (epoch !== autoStartEpoch || active || extra.stoppedByUser === true) return;
+                const explicitCname = pi.getFlag("cname");
+                if (typeof explicitCname === "string" && explicitCname.trim()) {
+                    const cname = explicitCname.trim();
+                    const flagParts = ["--cname", cname, "--project", project, ...optionalCliFlags];
+                    const result = await activateComs(flagParts, ctx, "auto", optionalOverrides);
+                    if (result.ok) {
+                        started = true;
+                        log.info("coms_auto_started", { name: cname, project, reason: evt?.reason, trigger });
+                    } else {
+                        if (
+                            result.message.includes("pi-ws-server is not running") ||
+                            result.message.includes("rejected bearer token")
+                        ) {
+                            hubUnavailableFailure = true;
+                        }
+                        log.warn("coms_auto_start_failed", { name: cname, project, message: result.message, trigger });
+                    }
+                } else {
+                    const selfSessionId = options.sessionId ?? (globalThis as any).__piConfigSessionId;
+                    for (let attempt = 0; attempt < MAX_AUTO_START_COLLISION_RETRIES; attempt++) {
+                        if (epoch !== autoStartEpoch || active || extra.stoppedByUser === true) break;
+                        const activeHub = getConnectedWsHubClient(ctx);
+                        let liveEntries: Array<RegistryEntry & { project: string }> | null = null;
+                        if (activeHub?.isConnected()) {
+                            try {
+                                const res = await activeHub.rpc<{ peers?: any[] }>("coms", "peers", { project });
+                                if (res && Array.isArray(res.peers)) {
+                                    liveEntries = res.peers
+                                        .filter((p) => p && typeof p.coms_session_id === "string" && typeof p.name === "string")
+                                        .map((p) => ({
+                                            ...p,
+                                            project: typeof p.project === "string" ? p.project : project,
+                                        }));
+                                }
+                            } catch { /* fall back to HTTP */ }
+                        }
+                        if (liveEntries === null) {
+                            liveEntries = await registry.fetchLiveEntries({
+                                project,
+                                ...wsHttpOpts,
+                            });
+                        }
+                        const candidate = await resolveAutoStartName(
+                            registry,
+                            project,
+                            baseName,
+                            typeof selfSessionId === "string" && selfSessionId ? selfSessionId : undefined,
+                            triedNames,
+                            undefined,
+                            liveEntries,
+                        );
+                        if (!candidate) {
+                            log.warn("coms_auto_start_capacity_reached", {
+                                baseName,
+                                project,
+                                maxAttempts: MAX_AUTO_START_NAME_ATTEMPTS,
+                            });
+                            break;
+                        }
+                        const flagParts = ["--cname", candidate, "--project", project, ...optionalCliFlags];
+                        const result = await activateComs(flagParts, ctx, "auto", optionalOverrides);
+                        if (result.ok) {
+                            started = true;
+                            log.info("coms_auto_started", { name: candidate, project, reason: evt?.reason, trigger });
+                            break;
+                        }
+                        if (result.message.includes("already taken by a live peer")) {
+                            triedNames.add(candidate);
+                            log.debug("coms_auto_start_name_collision_retry", { candidate, project, attempt: attempt + 1 });
+                            continue;
+                        }
+                        if (
+                            result.message.includes("pi-ws-server is not running") ||
+                            result.message.includes("rejected bearer token")
+                        ) {
+                            hubUnavailableFailure = true;
+                        }
+                        log.warn("coms_auto_start_failed", { name: candidate, project, message: result.message, trigger });
+                        break;
+                    }
+                }
+            } finally {
+                await lockRes.release();
+            }
+            if (started) {
+                clearDeferredAutoStart();
+            } else {
+                if (triedNames.size >= MAX_AUTO_START_COLLISION_RETRIES) {
+                    log.warn("coms_auto_start_exhausted", { baseName, project, attempts: triedNames.size });
+                }
+                if (hubUnavailableFailure && epoch === autoStartEpoch && !active && extra.stoppedByUser !== true) {
+                    armDeferredAutoStart(evt, ctx, epoch);
+                }
+                persistCurrentState();
+            }
+        })().finally(() => {
+            if (autoStartInFlight === run) autoStartInFlight = null;
+        });
+        autoStartInFlight = run;
+        return run;
+    };
+
     // Single session_start handler: awaits prior shutdown teardown, prunes stale registry entries,
     // handles reload reactivation (honoring explicit coms_stop and coms_auto_start=false), resets
     // state on fresh startup/new/resume/fork, and supports both `pi --coms` and `coms_auto_start`.
     pi.on("session_start", async (evt: any, ctx: any) => {
         const startEpoch = ++widgetShortcutEpoch;
+        const currentAutoStartEpoch = ++autoStartEpoch;
+        clearDeferredAutoStart();
         while (pendingShutdown) {
             try { await pendingShutdown; } catch { /* already logged */ }
         }
@@ -2339,101 +2734,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         }
 
         if (shouldAutoStartComs(evt, ctx)) {
-            const cwd = ctx?.cwd || process.cwd();
-            // `coms-p2p.ts` registers `--project` with default `"default"`, which `pi.getFlag("project")`
-            // returns even when `--project` was omitted on CLI. Only honor `"default"` if explicitly passed.
-            const rawFlagProject = pi.getFlag("project");
-            const trimmedFlagProject = typeof rawFlagProject === "string" ? rawFlagProject.trim() : "";
-            const explicitProject =
-                trimmedFlagProject && (trimmedFlagProject !== "default" || hasExplicitCliProjectFlag())
-                    ? trimmedFlagProject
-                    : "";
-            const project = explicitProject || cwd.replace(/^[\\/]+/, "").replace(/[\\/]+/g, "__");
-            if (!project) {
-                log.debug("coms_auto_start_skipped", { reason: "root_cwd", cwd });
-                persistCurrentState();
-                return;
-            }
-            const { flagParts: optionalCliFlags, directOverrides: optionalOverrides } = collectCliFlagParts({
-                includeCname: false,
-                includeProject: false,
-            });
-            const registry = getRegistry(cwd);
-            const releaseLock = await acquireAutoStartProjectLock(
-                project,
-                { wsHubUrl: options.wsHubUrl, wsHubToken: options.wsHubToken },
-                options.autoStartLockTimeoutMs,
-            );
-            if (!releaseLock) {
-                log.warn("coms_auto_start_lock_unavailable", { project, cwd });
-                persistCurrentState();
-                return;
-            }
-            let started = false;
-            const triedNames = new Set<string>();
-            const baseName = deriveAutoStartBaseName(cwd);
-            try {
-                const explicitCname = pi.getFlag("cname");
-                if (typeof explicitCname === "string" && explicitCname.trim()) {
-                    const cname = explicitCname.trim();
-                    const flagParts = ["--cname", cname, "--project", project, ...optionalCliFlags];
-                    const result = await activateComs(flagParts, ctx, "auto", optionalOverrides);
-                    if (result.ok) {
-                        started = true;
-                        log.info("coms_auto_started", { name: cname, project, reason: evt?.reason });
-                    } else {
-                        log.warn("coms_auto_start_failed", { name: cname, project, message: result.message });
-                    }
-                } else {
-                    const selfSessionId = options.sessionId ?? (globalThis as any).__piConfigSessionId;
-                    for (let attempt = 0; attempt < MAX_AUTO_START_COLLISION_RETRIES; attempt++) {
-                        const liveEntries = await registry.fetchLiveEntries({
-                            project,
-                            wsHubUrl: options.wsHubUrl,
-                            wsHubToken: options.wsHubToken,
-                        });
-                        const candidate = await resolveAutoStartName(
-                            registry,
-                            project,
-                            baseName,
-                            typeof selfSessionId === "string" && selfSessionId ? selfSessionId : undefined,
-                            triedNames,
-                            undefined,
-                            liveEntries,
-                        );
-                        if (!candidate) {
-                            log.warn("coms_auto_start_capacity_reached", {
-                                baseName,
-                                project,
-                                maxAttempts: MAX_AUTO_START_NAME_ATTEMPTS,
-                            });
-                            break;
-                        }
-                        const flagParts = ["--cname", candidate, "--project", project, ...optionalCliFlags];
-                        const result = await activateComs(flagParts, ctx, "auto", optionalOverrides);
-                        if (result.ok) {
-                            started = true;
-                            log.info("coms_auto_started", { name: candidate, project, reason: evt?.reason });
-                            break;
-                        }
-                        if (result.message.includes("already taken by a live peer")) {
-                            triedNames.add(candidate);
-                            log.debug("coms_auto_start_name_collision_retry", { candidate, project, attempt: attempt + 1 });
-                            continue;
-                        }
-                        log.warn("coms_auto_start_failed", { name: candidate, project, message: result.message });
-                        break;
-                    }
-                }
-            } finally {
-                await releaseLock();
-            }
-            if (!started) {
-                if (triedNames.size >= MAX_AUTO_START_COLLISION_RETRIES) {
-                    log.warn("coms_auto_start_exhausted", { baseName, project, attempts: triedNames.size });
-                }
-                persistCurrentState();
-            }
+            await runAutoStartForSession(evt, ctx, currentAutoStartEpoch, "startup");
             return;
         }
 
@@ -2442,6 +2743,8 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
 
     pi.on("session_shutdown", async (evt: any, ctx: any) => {
         widgetShortcutEpoch++;
+        autoStartEpoch++;
+        clearDeferredAutoStart();
         setWidgetShortcutActive("widget_coms_shortcut", false, onComsWidgetShortcut);
         const run = (async () => {
             clearPodmanBuildTimers();
@@ -2561,6 +2864,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 return { ok: false, message: "📡 coms start failed: pi-ws-server peer registration did not complete (see ~/.pi/logs/coms)." };
             }
             active = true;
+            clearDeferredAutoStart();
             const { stoppedByUser: _cleared, ...restExtra } = extra;
             extra = { ...restExtra, origin: entry, ...(self?.sessionId ? { comsSessionId: self.sessionId } : {}) };
             const peerName = String(flagValues.get("cname") ?? self?.name ?? "").trim() || undefined;
@@ -4058,7 +4362,13 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             defaultActive: false,
             parameters: Type.Object({}),
             async execute(_id?: string, _params?: any, _signal?: any, _onUpdate?: any, ctx?: any) {
-                if (!active) return { content: [{ type: "text" as const, text: "coms is not active." }], details: { ok: true, active: false } };
+                autoStartEpoch++;
+                clearDeferredAutoStart();
+                if (!active) {
+                    extra = { ...extra, stoppedByUser: true };
+                    persistCurrentState();
+                    return { content: [{ type: "text" as const, text: "coms is not active." }], details: { ok: true, active: false } };
+                }
                 try { await runtime.stop({ reason: "stop" }); } catch (e: unknown) { log.warn("coms_stop shutdown threw", e instanceof Error ? e.message : String(e)); }
                 active = false;
                 extra = { ...extra, stoppedByUser: true };
@@ -4146,7 +4456,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         hubRows?: RegistryRow[] | null,
     ): string => queryLivePeers(params, hubRows).text;
 
-    const fetchHubSnapshot = async (project?: string): Promise<{
+    const fetchHubSnapshot = async (
+        project?: string,
+        fetchOpts?: { throwOnAuthError?: boolean },
+    ): Promise<{
         rows: RegistryRow[];
         supervisionRecords: SupervisionRecord[];
         spawnSlots: SpawnSlotReservation[];
@@ -4171,7 +4484,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             activePeersByMachine?: Record<string, number>;
             poolCapacity?: PeerPoolCapacityBreakdown;
         } | null = null;
-        const activeHub = runtime.getWsHubClient();
+        const activeHub = getConnectedWsHubClient(liveCtx);
         if (activeHub?.isConnected()) {
             try {
                 const res = await activeHub.rpc<any>(
@@ -4187,8 +4500,8 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         if (rawSnap === null) {
             rawSnap = await fetchWsHubComsSnapshot({
                 project: scopedProject,
-                wsHubUrl: options.wsHubUrl,
-                wsHubToken: options.wsHubToken,
+                ...resolveComsWsHubOpts(),
+                ...(fetchOpts?.throwOnAuthError ? { throwOnAuthError: true } : {}),
             });
         }
         if (rawSnap === null) {
@@ -4251,8 +4564,11 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         };
     };
 
-    const fetchHubRows = async (project?: string): Promise<RegistryRow[] | null> => {
-        const snap = await fetchHubSnapshot(project);
+    const fetchHubRows = async (
+        project?: string,
+        fetchOpts?: { throwOnAuthError?: boolean },
+    ): Promise<RegistryRow[] | null> => {
+        const snap = await fetchHubSnapshot(project, fetchOpts);
         return snap ? snap.rows : null;
     };
 
@@ -5002,7 +5318,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     : scope.project ?? undefined;
                 const includeExplicit = params?.include_explicit === true;
                 log.debug("coms_peers_scope", { project: effectiveProject ?? null, everyProject: scope.everyProject, include_explicit: includeExplicit });
-                const hubRows = await fetchHubRows(effectiveProject);
+                const hubRows = await fetchHubRows(effectiveProject, { throwOnAuthError: true });
                 if (hubRows === null) {
                     throw new Error("pi-ws-server is not running — run /pi-ws start");
                 }
@@ -5109,7 +5425,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     }
                     const scope = resolveKillScope({ name: params?.name, project: params?.project, all: params?.all }, ownProject(), log);
                     if (scope.refused) return { content: [{ type: "text" as const, text: scope.refused }], details: { ok: false, killed: 0 } as { ok: boolean; killed: number; blocked?: boolean } };
-                    const hubRows = await fetchHubRows(scope.project ?? undefined);
+                    const hubRows = await fetchHubRows(scope.project ?? undefined, { throwOnAuthError: true });
                     const result = await killPeersAsync(scope, hubRows);
                     if (result.pendingRemoteKills) await result.pendingRemoteKills;
                     if (result.killedEntries.length > 0) {

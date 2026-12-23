@@ -543,6 +543,27 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     }
   }
 
+  /**
+   * Autostart leases coordinate peer-name selection for interactive sessions, including direct
+   * remote interactive Pi sessions (`supervised: false`) connected with a verified remote-machine
+   * or static hub token. Supervised peers (local Podman or remote) remain blocked.
+   */
+  function requireAutostartCaller(ctx: WsHubRpcContext, action: string): void {
+    if (!ctx.isLoopback || ctx.remoteCaller || isSupervisedPeerCaller(ctx)) {
+      const sid = ctx.callerSessionId;
+      const card = sid ? peersBySession.get(sid)?.card : undefined;
+      const base = sid ? baseSessions.get(sid) : undefined;
+      const explicitlySupervised = Boolean(card?.supervised || base?.supervised);
+      const isRemotePeerToken =
+        ctx.callerRole === "peer" &&
+        Boolean(ctx.token && (ctx.token.remote === true || ctx.token.tokenId === "static-hub-token"));
+      if (isRemotePeerToken && !explicitlySupervised) {
+        return;
+      }
+      throw makeRpcError("unauthorized", `${action} is restricted to local interactive sessions and host supervisors`);
+    }
+  }
+
   function clearSlotExpiryTimer(): void {
     if (slotExpiryTimer) {
       clearTimeout(slotExpiryTimer);
@@ -2607,8 +2628,17 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
         return true;
       }
 
+      const rejectNonLoopbackOrUnauthAutostart = (endpointName: string): boolean => {
+        if (!ctx.remoteCaller && ctx.token?.role !== "peer") return false;
+        if (ctx.token && (ctx.token.remote === true || ctx.token.tokenId === "static-hub-token")) {
+          return false;
+        }
+        sendJson(res, 403, { error: `${endpointName} is restricted to loopback or authorized remote machine clients` });
+        return true;
+      };
+
       if (method === "POST" && url.pathname === "/api/coms/autostart/acquire") {
-        if (rejectNonLoopback("COMS autostart lease")) return true;
+        if (rejectNonLoopbackOrUnauthAutostart("COMS autostart lease")) return true;
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, { error: bodyRes.error });
@@ -2623,7 +2653,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       }
 
       if (method === "POST" && url.pathname === "/api/coms/autostart/renew") {
-        if (rejectNonLoopback("COMS autostart lease renewal")) return true;
+        if (rejectNonLoopbackOrUnauthAutostart("COMS autostart lease renewal")) return true;
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, { error: bodyRes.error });
@@ -2638,7 +2668,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       }
 
       if (method === "POST" && url.pathname === "/api/coms/autostart/release") {
-        if (rejectNonLoopback("COMS autostart lease release")) return true;
+        if (rejectNonLoopbackOrUnauthAutostart("COMS autostart lease release")) return true;
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, { error: bodyRes.error });
@@ -3121,19 +3151,19 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
 
         case "autostart.acquire":
         case "coms.autostart.acquire": {
-          requireInteractiveOrHostCaller(ctx, "coms.autostart.acquire");
+          requireAutostartCaller(ctx, "coms.autostart.acquire");
           return acquireAutostartLease(params, callerSid);
         }
 
         case "autostart.renew":
         case "coms.autostart.renew": {
-          requireInteractiveOrHostCaller(ctx, "coms.autostart.renew");
+          requireAutostartCaller(ctx, "coms.autostart.renew");
           return renewAutostartLease(params);
         }
 
         case "autostart.release":
         case "coms.autostart.release": {
-          requireInteractiveOrHostCaller(ctx, "coms.autostart.release");
+          requireAutostartCaller(ctx, "coms.autostart.release");
           return releaseAutostartLease(params);
         }
 

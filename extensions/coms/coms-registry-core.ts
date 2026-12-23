@@ -465,3 +465,33 @@ export function listActiveSupervisedPeers(
     a.project === b.project ? a.name.localeCompare(b.name) : a.project.localeCompare(b.project),
   );
 }
+
+/** Format an actionable error message when `pi-ws-server` rejects a bearer token with HTTP 401/403. */
+export function formatWsHubAuthError(status: number, serverError?: string): string {
+  const detail =
+    typeof serverError === "string" && serverError.trim()
+      ? serverError.trim()
+      : status === 403
+        ? "Forbidden"
+        : "Unauthorized";
+  return `pi-ws-server rejected bearer token (HTTP ${status}): ${detail} — check pi_ws_remote_token / PI_WS_TOKEN`;
+}
+
+/** Typed auth error raised when `pi-ws-server` responds with HTTP 401/403 (distinct from hub-not-running). */
+export class WsHubHttpAuthError extends Error {
+  readonly status: number;
+  readonly serverError: string;
+
+  constructor(status: number, serverError?: string) {
+    const detail =
+      typeof serverError === "string" && serverError.trim()
+        ? serverError.trim()
+        : status === 403
+          ? "Forbidden"
+          : "Unauthorized";
+    super(formatWsHubAuthError(status, detail));
+    this.name = "WsHubHttpAuthError";
+    this.status = status;
+    this.serverError = detail;
+  }
+}

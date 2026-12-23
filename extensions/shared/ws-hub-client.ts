@@ -188,7 +188,7 @@ export function resolveWsHubConnection(opts?: {
   const env = opts?.env ?? process.env;
   if (env.PI_WS_DISABLE === "1" || env.PI_WS_DISABLE === "true") return null;
 
-  const token = (opts?.wsHubToken ?? env.PI_WS_TOKEN ?? "").trim() || undefined;
+  const token = (opts?.wsHubToken ?? env.PI_WS_TOKEN ?? env.PI_WS_REMOTE_TOKEN ?? "").trim() || undefined;
   const rawUrl = (opts?.wsHubUrl ?? env.PI_WS_URL ?? "").trim();
   if (rawUrl) {
     try {

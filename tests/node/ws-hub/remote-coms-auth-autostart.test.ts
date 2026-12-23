@@ -1,0 +1,885 @@
+/**
+ * Regression tests for #2073:
+ * 1. Remote machine (`pirm_...`) and static hub (`pi_ws_hub_token`) authorization on
+ *    peer-facing COMS HTTP routes (`/api/coms/peers` + `/api/coms/autostart/*`) while
+ *    keeping admin/client routes strictly blocked.
+ * 2. Honest HTTP 401/403 bearer-rejection surfacing in `coms_peers` instead of lying
+ *    that `pi-ws-server` is not running.
+ * 3. `coms_auto_start` startup race wait, delayed `ws-hub` connect retry, `/pi-ws restart`
+ *    retry, explicit `coms_stop` guard, and duplicate-start deduplication.
+ */
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as http from "node:http";
+import * as path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import WebSocket from "ws";
+
+import { registerComs, type RegisteredComs } from "../../../extensions/coms/coms-wrapper.js";
+import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
+import {
+  mintRemoteMachineToken,
+  type RemoteMachineRecord,
+} from "../../../extensions/shared/remote-machines.js";
+import {
+  publishWsHubClient,
+  publishedWsHubClient,
+  resetSessionBridge,
+} from "../../../extensions/shared/session-bridge.js";
+import { createWsHubClient, type WsHubClient } from "../../../extensions/shared/ws-hub-client.js";
+import { registerWsHub } from "../../../extensions/ws-hub/index.js";
+import { startPiWsServer, type PiWsServerHandle } from "../../../scripts/pi-ws-server.js";
+import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
+import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
+import { makeTempDir } from "../helpers/temp-dirs.js";
+
+useSupportedPiVersion();
+
+const cleanupFns: Array<() => Promise<void> | void> = [];
+const savedEnv: Record<string, string | undefined> = {};
+
+function setTestEnv(key: string, value: string | undefined): void {
+  if (!(key in savedEnv)) savedEnv[key] = process.env[key];
+  if (value === undefined) delete process.env[key];
+  else process.env[key] = value;
+}
+
+afterEach(async () => {
+  while (cleanupFns.length > 0) {
+    try {
+      await cleanupFns.pop()!();
+    } catch {
+      /* ignore */
+    }
+  }
+  for (const [key, val] of Object.entries(savedEnv)) {
+    if (val === undefined) delete process.env[key];
+    else process.env[key] = val;
+    delete savedEnv[key];
+  }
+  clearSettingsCache();
+  resetSessionBridge({ all: true });
+  delete (globalThis as any).__piConfigSessionId;
+});
+
+function makeMachine(overrides: Partial<RemoteMachineRecord> = {}): {
+  machine: RemoteMachineRecord;
+  plaintextToken: string;
+} {
+  const { plaintextToken, tokenHash } = mintRemoteMachineToken();
+  const now = new Date().toISOString();
+  return {
+    plaintextToken,
+    machine: {
+      alias: overrides.alias ?? "mediaserver",
+      host: overrides.host ?? "127.0.0.1",
+      port: overrides.port ?? 22,
+      user: overrides.user ?? "peer",
+      backend: overrides.backend ?? "podman",
+      maxPeers: overrides.maxPeers ?? 4,
+      enabled: overrides.enabled ?? true,
+      tokenHash,
+      createdAt: now,
+      ...overrides,
+    },
+  };
+}
+
+function httpRequest(
+  port: number,
+  method: "GET" | "POST" | "DELETE",
+  urlPath: string,
+  opts?: { body?: unknown; headers?: Record<string, string> },
+): Promise<{ status: number; body: any }> {
+  return new Promise((resolve, reject) => {
+    const payload = opts?.body !== undefined ? JSON.stringify(opts.body) : null;
+    const headers: Record<string, string> = { ...(opts?.headers ?? {}) };
+    if (payload !== null) {
+      headers["Content-Type"] = "application/json";
+      headers["Content-Length"] = String(Buffer.byteLength(payload, "utf8"));
+    }
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port,
+        path: urlPath,
+        method,
+        headers,
+        agent: false,
+      },
+      (res) => {
+        let raw = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => {
+          raw += chunk;
+        });
+        res.on("end", () => {
+          try {
+            resolve({ status: res.statusCode ?? 0, body: raw ? JSON.parse(raw) : {} });
+          } catch {
+            resolve({ status: res.statusCode ?? 0, body: { raw } });
+          }
+        });
+      },
+    );
+    req.on("error", reject);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
+function tryWsUpgrade(
+  port: number,
+  wsPath: "/ws/peer" | "/ws/client",
+  token?: string,
+): Promise<{ ok: true; ws: WebSocket } | { ok: false; status: number }> {
+  return new Promise((resolve, reject) => {
+    const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
+    const ws = new WebSocket(`ws://127.0.0.1:${port}${wsPath}`, { headers });
+    let settled = false;
+    ws.once("open", () => {
+      if (settled) return;
+      settled = true;
+      resolve({ ok: true, ws });
+    });
+    ws.once("unexpected-response", (_req, res) => {
+      if (settled) return;
+      settled = true;
+      resolve({ ok: false, status: res.statusCode ?? 0 });
+    });
+    ws.once("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+  });
+}
+
+async function waitFor(predicate: () => boolean | Promise<boolean>, label: string, timeoutMs = 4_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`Timed out waiting for ${label} (${timeoutMs}ms)`);
+}
+
+function createEventedFakePi(flags: Record<string, unknown> = {}) {
+  const tools = new Map<string, any>();
+  const commands = new Map<string, any>();
+  const handlers = new Map<string, Array<Function>>();
+  const eventListeners = new Map<string, Set<Function>>();
+  const customEntries: any[] = [];
+  const flagStore = new Map<string, unknown>(Object.entries(flags));
+  let activeTools: string[] = ["read", "bash"];
+
+  const pi: any = {
+    registerFlag(name: string, opts?: { default?: unknown }) {
+      if (!flagStore.has(name) && opts && "default" in opts) flagStore.set(name, opts.default);
+    },
+    getFlag: (name: string) => flagStore.get(name),
+    registerTool(tool: any) {
+      tools.set(tool.name, tool);
+      if (tool.defaultActive !== false && !activeTools.includes(tool.name)) activeTools.push(tool.name);
+    },
+    registerCommand(name: string, def: any) {
+      commands.set(name, def);
+    },
+    registerShortcut() {},
+    registerMessageRenderer() {},
+    getAllTools: () => [...tools.values()],
+    getActiveTools: () => [...activeTools],
+    setActiveTools: (next: string[]) => {
+      activeTools = [...next];
+    },
+    on(event: string, handler: Function) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+    },
+    appendEntry: (customType: string, data: any) => customEntries.push({ type: "custom", customType, data }),
+    sendMessage() {},
+    events: {
+      emit(name: string, payload?: unknown) {
+        const listeners = eventListeners.get(name);
+        if (!listeners) return;
+        for (const fn of [...listeners]) {
+          try {
+            fn(payload);
+          } catch {
+            /* ignore */
+          }
+        }
+      },
+      on(name: string, fn: Function) {
+        let listeners = eventListeners.get(name);
+        if (!listeners) {
+          listeners = new Set<Function>();
+          eventListeners.set(name, listeners);
+        }
+        listeners.add(fn);
+        return () => {
+          listeners?.delete(fn);
+        };
+      },
+    },
+  };
+
+  const fire = async (event: string, evt: any, ctx: any) => {
+    for (const fn of handlers.get(event) ?? []) {
+      await fn(evt, ctx);
+    }
+  };
+
+  return { pi, tools, commands, fire, customEntries };
+}
+
+function makeSessionCtx(cwd: string, sessionId: string, entries: any[] = []) {
+  return {
+    cwd,
+    mode: "tui",
+    hasUI: true,
+    model: { id: "test-model" },
+    ui: {
+      notify() {},
+      setStatus() {},
+      setWidget() {},
+      setTheme: () => ({ success: true }),
+      setTitle() {},
+    },
+    sessionManager: {
+      getSessionId: () => sessionId,
+      getEntries: () => entries,
+      getBranch: () => [],
+    },
+  };
+}
+
+function makeWorkspace(dirName: string, extraSettings: Record<string, unknown> = {}) {
+  const root = makeTempDir("rem-coms-2073-");
+  cleanupFns.push(() => fs.rmSync(root, { recursive: true, force: true }));
+  const workspace = path.join(root, dirName);
+  const comsDir = path.join(root, "coms");
+  fs.mkdirSync(path.join(workspace, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(workspace, ".pi", "pi-config-settings.json"),
+    JSON.stringify({ coms_dir: comsDir, ...extraSettings }),
+  );
+  cleanupFns.push(withIsolatedComsEnv(comsDir));
+  clearSettingsCache();
+  return { root, workspace, comsDir };
+}
+
+async function startRemoteAuthServer(opts: {
+  machines: RemoteMachineRecord[];
+  hubToken?: string;
+  bind?: string;
+}): Promise<PiWsServerHandle> {
+  const tmp = makeTempDir("pi-ws-2073-");
+  cleanupFns.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const server = await startPiWsServer({
+    port: 0,
+    bind: opts.bind ?? "127.0.0.1",
+    lockfilePath: null,
+    comsQueuePath: null,
+    tokenStorePath: path.join(tmp, "tokens.json"),
+    isLocalClient: () => false,
+    ...(opts.hubToken ? { hubToken: opts.hubToken } : {}),
+    machinesOptions: {
+      isEnabled: () => true,
+      loadMachines: () => opts.machines,
+    },
+  });
+  cleanupFns.push(() => server.stop());
+  return server;
+}
+
+describe("pi-ws-server remote COMS HTTP route authorization (#2073)", { concurrency: false }, () => {
+  it("authorizes pirm_ remote-machine bearer token on GET /api/coms/peers", async () => {
+    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const server = await startRemoteAuthServer({ machines: [rec.machine] });
+
+    const res = await httpRequest(server.port, "GET", "/api/coms/peers", {
+      headers: { Authorization: `Bearer ${rec.plaintextToken}` },
+    });
+    assert.equal(res.status, 200);
+    assert.ok(Array.isArray(res.body.peers));
+  });
+
+  it("authorizes pirm_ remote-machine bearer token on /api/coms/autostart lease lifecycle", async () => {
+    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const server = await startRemoteAuthServer({ machines: [rec.machine] });
+    const headers = { Authorization: `Bearer ${rec.plaintextToken}` };
+
+    const acq = await httpRequest(server.port, "POST", "/api/coms/autostart/acquire", {
+      headers,
+      body: { project: "remote-proj", ownerPid: process.pid, ttlMs: 10_000 },
+    });
+    assert.equal(acq.status, 200);
+    assert.equal(acq.body.ok, true);
+    assert.equal(acq.body.acquired, true);
+    assert.equal(typeof acq.body.token, "string");
+
+    const ren = await httpRequest(server.port, "POST", "/api/coms/autostart/renew", {
+      headers,
+      body: { project: "remote-proj", token: acq.body.token, ttlMs: 10_000 },
+    });
+    assert.equal(ren.status, 200);
+    assert.equal(ren.body.renewed, true);
+
+    const rel = await httpRequest(server.port, "POST", "/api/coms/autostart/release", {
+      headers,
+      body: { project: "remote-proj", token: acq.body.token },
+    });
+    assert.equal(rel.status, 200);
+    assert.equal(rel.body.released, true);
+  });
+
+  it("authorizes static pi_ws_hub_token on GET /api/coms/peers", async () => {
+    const hubToken = "pihub_static_coms_peers_2073"; // pragma: allowlist secret
+    const server = await startRemoteAuthServer({ machines: [], hubToken });
+
+    const res = await httpRequest(server.port, "GET", "/api/coms/peers", {
+      headers: { Authorization: `Bearer ${hubToken}` },
+    });
+    assert.equal(res.status, 200);
+    assert.ok(Array.isArray(res.body.peers));
+  });
+
+  it("authorizes static pi_ws_hub_token on /api/coms/autostart lease lifecycle", async () => {
+    const hubToken = "pihub_static_coms_autostart_2073"; // pragma: allowlist secret
+    const server = await startRemoteAuthServer({ machines: [], hubToken });
+    const headers = { Authorization: `Bearer ${hubToken}` };
+
+    const acq = await httpRequest(server.port, "POST", "/api/coms/autostart/acquire", {
+      headers,
+      body: { project: "static-proj", ownerPid: process.pid, ttlMs: 10_000 },
+    });
+    assert.equal(acq.status, 200);
+    assert.equal(acq.body.acquired, true);
+
+    const rel = await httpRequest(server.port, "POST", "/api/coms/autostart/release", {
+      headers,
+      body: { project: "static-proj", token: acq.body.token },
+    });
+    assert.equal(rel.status, 200);
+    assert.equal(rel.body.released, true);
+  });
+
+  it("authorizes non-loopback Host header on /api/coms/autostart/acquire with bearer token", async () => {
+    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const server = await startRemoteAuthServer({ machines: [rec.machine], bind: "0.0.0.0" });
+
+    const acq = await httpRequest(server.port, "POST", "/api/coms/autostart/acquire", {
+      headers: {
+        Host: `hub.tailnet.ts.net:${server.port}`,
+        Authorization: `Bearer ${rec.plaintextToken}`,
+      },
+      body: { project: "dns-proj", ownerPid: process.pid, ttlMs: 10_000 },
+    });
+    assert.equal(acq.status, 200);
+    assert.equal(acq.body.acquired, true);
+  });
+
+  it("authorizes direct non-supervised remote /ws/peer session for coms.autostart.acquire RPC", async () => {
+    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const server = await startRemoteAuthServer({ machines: [rec.machine] });
+
+    const client = createWsHubClient({
+      url: `ws://127.0.0.1:${server.port}/ws/peer`,
+      token: rec.plaintextToken,
+      hello: {
+        sessionId: "remote-main-2073",
+        project: "demo",
+        cwd: "/remote/demo",
+        supervised: false,
+        pid: process.pid,
+        capabilities: ["session", "coms"],
+      },
+      reconnect: false,
+    });
+    cleanupFns.push(() => client.close());
+    await new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("welcome timeout")), 3_000);
+      client.onWelcome(() => {
+        clearTimeout(t);
+        resolve();
+      });
+      client.connect();
+    });
+
+    const acq = await client.rpc<{ ok: boolean; acquired: boolean; token?: string }>("coms", "autostart.acquire", {
+      project: "demo",
+      ownerPid: process.pid,
+      ttlMs: 10_000,
+    });
+    assert.equal(acq.ok, true);
+    assert.equal(acq.acquired, true);
+    assert.equal(typeof acq.token, "string");
+
+    const rel = await client.rpc<{ ok: boolean; released: boolean }>("coms", "autostart.release", {
+      project: "demo",
+      token: acq.token,
+    });
+    assert.equal(rel.released, true);
+  });
+
+  it("rejects supervised remote /ws/peer session on coms.autostart.acquire RPC", async () => {
+    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const server = await startRemoteAuthServer({ machines: [rec.machine] });
+
+    const client = createWsHubClient({
+      url: `ws://127.0.0.1:${server.port}/ws/peer`,
+      token: rec.plaintextToken,
+      hello: {
+        sessionId: "remote-sup-2073",
+        project: "demo",
+        cwd: "/remote/demo",
+        supervised: true,
+        pid: process.pid,
+        capabilities: ["session", "coms"],
+      },
+      reconnect: false,
+    });
+    cleanupFns.push(() => client.close());
+    await new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("welcome timeout")), 3_000);
+      client.onWelcome(() => {
+        clearTimeout(t);
+        resolve();
+      });
+      client.connect();
+    });
+
+    await assert.rejects(
+      client.rpc("coms", "autostart.acquire", { project: "demo", ownerPid: process.pid, ttlMs: 10_000 }),
+      /restricted to local interactive sessions/i,
+    );
+  });
+
+  it("blocks pirm_ remote-machine token on /api/tokens", async () => {
+    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const server = await startRemoteAuthServer({ machines: [rec.machine] });
+
+    const res = await httpRequest(server.port, "GET", "/api/tokens", {
+      headers: { Authorization: `Bearer ${rec.plaintextToken}` },
+    });
+    assert.equal(res.status, 403);
+  });
+
+  it("blocks pirm_ remote-machine token on /ws/client", async () => {
+    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const server = await startRemoteAuthServer({ machines: [rec.machine] });
+
+    const res = await tryWsUpgrade(server.port, "/ws/client", rec.plaintextToken);
+    assert.deepEqual(res, { ok: false, status: 401 });
+  });
+
+  it("blocks static pi_ws_hub_token on /api/tokens", async () => {
+    const hubToken = "pihub_static_block_tokens_2073"; // pragma: allowlist secret
+    const server = await startRemoteAuthServer({ machines: [], hubToken });
+
+    const res = await httpRequest(server.port, "GET", "/api/tokens", {
+      headers: { Authorization: `Bearer ${hubToken}` },
+    });
+    assert.equal(res.status, 403);
+  });
+
+  it("blocks static pi_ws_hub_token on /ws/client", async () => {
+    const hubToken = "pihub_static_block_wsclient_2073"; // pragma: allowlist secret
+    const server = await startRemoteAuthServer({ machines: [], hubToken });
+
+    const res = await tryWsUpgrade(server.port, "/ws/client", hubToken);
+    assert.deepEqual(res, { ok: false, status: 401 });
+  });
+
+  it("blocks pirm_ remote-machine token on /api/coms/shutdown", async () => {
+    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const server = await startRemoteAuthServer({ machines: [rec.machine] });
+
+    const res = await httpRequest(server.port, "POST", "/api/coms/shutdown", {
+      headers: { Authorization: `Bearer ${rec.plaintextToken}` },
+      body: { target: "worker" },
+    });
+    assert.equal(res.status, 401);
+  });
+});
+
+describe("coms_peers HTTP 401/403 error surfacing (#2073)", { concurrency: false }, () => {
+  it("surfaces HTTP 401 bearer rejection honestly in coms_peers", async () => {
+    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const server = await startRemoteAuthServer({ machines: [rec.machine] });
+    const { workspace, comsDir } = makeWorkspace("auth-401-repo", { coms_auto_start: false });
+    const fake = createEventedFakePi();
+    const reg = registerComs(fake.pi, {
+      comsDir,
+      sessionId: "sess-401",
+      wsHubUrl: `ws://127.0.0.1:${server.port}/ws/peer`,
+      wsHubToken: "pirm_invalid_token_2073", // pragma: allowlist secret
+      registerSignalHandlers: false,
+    });
+    cleanupFns.push(() => reg.runtime.stop({ reason: "test_cleanup" }));
+    await fake.fire("session_start", { reason: "startup" }, makeSessionCtx(workspace, "sess-401", fake.customEntries));
+
+    await assert.rejects(
+      fake.tools.get("coms_peers").execute("call-401", { project: "*" }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /HTTP 401/);
+        assert.match(err.message, /Invalid or unauthorized bearer token/i);
+        assert.match(err.message, /pi_ws_remote_token/);
+        assert.equal(err.message.includes("is not running"), false);
+        return true;
+      },
+    );
+  });
+
+  it("surfaces HTTP 403 disabled-machine rejection honestly in coms_peers", async () => {
+    const disabled = makeMachine({ alias: "paused-box", host: "127.0.0.1", enabled: false });
+    const server = await startRemoteAuthServer({ machines: [disabled.machine] });
+    const { workspace, comsDir } = makeWorkspace("auth-403-repo", { coms_auto_start: false });
+    const fake = createEventedFakePi();
+    const reg = registerComs(fake.pi, {
+      comsDir,
+      sessionId: "sess-403",
+      wsHubUrl: `ws://127.0.0.1:${server.port}/ws/peer`,
+      wsHubToken: disabled.plaintextToken,
+      registerSignalHandlers: false,
+    });
+    cleanupFns.push(() => reg.runtime.stop({ reason: "test_cleanup" }));
+    await fake.fire("session_start", { reason: "startup" }, makeSessionCtx(workspace, "sess-403", fake.customEntries));
+
+    await assert.rejects(
+      fake.tools.get("coms_peers").execute("call-403", { project: "*" }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /HTTP 403/);
+        assert.match(err.message, /paused-box.*disabled/i);
+        assert.equal(err.message.includes("is not running"), false);
+        return true;
+      },
+    );
+  });
+
+  it("prefers connected published wsHubClient RPC over HTTP fallback in coms_peers", async () => {
+    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const server = await startRemoteAuthServer({ machines: [rec.machine] });
+    const { workspace, comsDir } = makeWorkspace("rpc-pref-repo", { coms_auto_start: false });
+    const sessionId = "sess-rpc-pref";
+
+    // Point HTTP env to a dead port so any HTTP fallback would fail; only the published WS RPC can succeed.
+    setTestEnv("PI_WS_URL", "ws://127.0.0.1:1/ws/peer");
+    setTestEnv("PI_WS_TOKEN", "pirm_wrong_http_token"); // pragma: allowlist secret
+
+    const wsClient = createWsHubClient({
+      url: `ws://127.0.0.1:${server.port}/ws/peer`,
+      token: rec.plaintextToken,
+      hello: {
+        sessionId,
+        project: "rpc-pref-repo",
+        cwd: workspace,
+        supervised: false,
+        pid: process.pid,
+        capabilities: ["session", "coms"],
+      },
+      reconnect: false,
+    });
+    cleanupFns.push(() => wsClient.close());
+    await new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("welcome timeout")), 3_000);
+      wsClient.onWelcome(() => {
+        clearTimeout(t);
+        resolve();
+      });
+      wsClient.connect();
+    });
+    const unpub = publishWsHubClient(() => wsClient, sessionId);
+    cleanupFns.push(unpub);
+
+    const fake = createEventedFakePi();
+    const reg = registerComs(fake.pi, {
+      comsDir,
+      sessionId,
+      registerSignalHandlers: false,
+    });
+    cleanupFns.push(() => reg.runtime.stop({ reason: "test_cleanup" }));
+    await fake.fire("session_start", { reason: "startup" }, makeSessionCtx(workspace, sessionId, fake.customEntries));
+
+    const res = await fake.tools.get("coms_peers").execute("call-rpc", { project: "*" });
+    assert.match(String(res.content?.[0]?.text ?? ""), /No peers/i);
+  });
+});
+
+describe("coms_auto_start delayed ws-hub readiness & reconnect retry (#2073)", { concurrency: false }, () => {
+  it("waits briefly for published ws-hub client readiness during startup auto-start", async () => {
+    setTestEnv("PI_SUBAGENT_CHILD", undefined);
+    setTestEnv("PI_COMS_SUPERVISED_PEER", undefined);
+    setTestEnv("PI_COMS_AUTO_START", undefined);
+
+    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const server = await startRemoteAuthServer({ machines: [rec.machine] });
+    const { workspace, comsDir } = makeWorkspace("wait-ready-repo");
+    const sessionId = "sess-wait-ready";
+
+    let publishedClient: WsHubClient | null = null;
+    const unpub = publishWsHubClient(
+      () => publishedClient,
+      sessionId,
+      undefined,
+      async () => {
+        await new Promise((r) => setTimeout(r, 80));
+        const client = createWsHubClient({
+          url: `ws://127.0.0.1:${server.port}/ws/peer`,
+          token: rec.plaintextToken,
+          hello: {
+            sessionId,
+            project: "wait-ready-repo",
+            cwd: workspace,
+            supervised: false,
+            pid: process.pid,
+            capabilities: ["session", "coms"],
+          },
+          reconnect: false,
+        });
+        cleanupFns.push(() => client.close());
+        publishedClient = client;
+        client.connect();
+        return client;
+      },
+    );
+    cleanupFns.push(unpub);
+
+    const fake = createEventedFakePi();
+    const reg: RegisteredComs = registerComs(fake.pi, {
+      comsDir,
+      sessionId,
+      autoStartWsWaitMs: 1_500,
+      registerSignalHandlers: false,
+    });
+    cleanupFns.push(() => reg.runtime.stop({ reason: "test_cleanup" }));
+
+    const ctx = makeSessionCtx(workspace, sessionId, fake.customEntries);
+    await fake.fire("session_start", { reason: "startup" }, ctx);
+
+    assert.equal(reg.runtime.isActive(), true);
+    assert.equal(reg.runtime.getSelf()?.name, "wait-ready-repo");
+  });
+
+  it("retries coms_auto_start automatically when ws-hub connects after startup race", async () => {
+    setTestEnv("PI_SUBAGENT_CHILD", undefined);
+    setTestEnv("PI_COMS_SUPERVISED_PEER", undefined);
+    setTestEnv("PI_COMS_AUTO_START", undefined);
+
+    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const server = await startRemoteAuthServer({ machines: [rec.machine] });
+    const { workspace, comsDir } = makeWorkspace("late-connect-repo");
+    const sessionId = "sess-late-connect";
+
+    const fake = createEventedFakePi();
+    const reg = registerComs(fake.pi, {
+      comsDir,
+      sessionId,
+      autoStartWsWaitMs: 50,
+      registerSignalHandlers: false,
+    });
+    cleanupFns.push(() => reg.runtime.stop({ reason: "test_cleanup" }));
+
+    const ctx = makeSessionCtx(workspace, sessionId, fake.customEntries);
+    // Start before ws-hub has published or connected anything.
+    await fake.fire("session_start", { reason: "startup" }, ctx);
+    assert.equal(reg.runtime.isActive(), false);
+
+    // Later ws-hub publishes and connects its client.
+    const lateClient = createWsHubClient({
+      url: `ws://127.0.0.1:${server.port}/ws/peer`,
+      token: rec.plaintextToken,
+      hello: {
+        sessionId,
+        project: "late-connect-repo",
+        cwd: workspace,
+        supervised: false,
+        pid: process.pid,
+        capabilities: ["session", "coms"],
+      },
+      reconnect: false,
+    });
+    cleanupFns.push(() => lateClient.close());
+    const unpub = publishWsHubClient(() => lateClient, sessionId);
+    cleanupFns.push(unpub);
+    lateClient.connect();
+
+    await waitFor(() => reg.runtime.isActive(), "deferred coms_auto_start activation");
+    assert.equal(reg.runtime.getSelf()?.name, "late-connect-repo");
+  });
+
+  it("retries coms_auto_start automatically after /pi-ws restart reconnects", async () => {
+    setTestEnv("PI_SUBAGENT_CHILD", undefined);
+    setTestEnv("PI_COMS_SUPERVISED_PEER", undefined);
+    setTestEnv("PI_COMS_AUTO_START", undefined);
+
+    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const server = await startRemoteAuthServer({ machines: [rec.machine] });
+    const { workspace, comsDir } = makeWorkspace("restart-retry-repo");
+    // pi_ws_remote_url and pi_ws_remote_token are global-only keys (env-backed via PI_WS_REMOTE_*).
+    setTestEnv("PI_WS_REMOTE_URL", `ws://127.0.0.1:${server.port}/ws/peer`);
+    setTestEnv("PI_WS_REMOTE_TOKEN", "pirm_bad_initial_token"); // pragma: allowlist secret
+    clearSettingsCache();
+    const sessionId = "sess-restart-retry";
+    const fake = createEventedFakePi();
+
+    // Register coms BEFORE ws-hub to mirror real extension load order race.
+    const reg = registerComs(fake.pi, {
+      comsDir,
+      sessionId,
+      autoStartWsWaitMs: 100,
+      registerSignalHandlers: false,
+    });
+    cleanupFns.push(() => reg.runtime.stop({ reason: "test_cleanup" }));
+    registerWsHub(fake.pi, {
+      startupWaitSeconds: 2,
+      probeHealthFn: async () => null,
+      spawnDaemonFn: () => {
+        throw new Error("unexpected local daemon spawn in remote-hub mode");
+      },
+      stopProcessFn: () => false,
+    });
+
+    const ctx = makeSessionCtx(workspace, sessionId, fake.customEntries);
+    cleanupFns.push(() => fake.fire("session_shutdown", { reason: "test" }, ctx));
+
+    await fake.fire("session_start", { reason: "startup" }, ctx);
+    assert.equal(reg.runtime.isActive(), false);
+
+    // Fix remote token and run /pi-ws restart.
+    setTestEnv("PI_WS_REMOTE_TOKEN", rec.plaintextToken);
+    clearSettingsCache();
+
+    const piWsCmd = fake.commands.get("pi-ws");
+    assert.ok(piWsCmd, "/pi-ws command registered");
+    await piWsCmd.handler("restart", ctx);
+
+    await waitFor(
+      () => Boolean(publishedWsHubClient(sessionId)?.isConnected()) && reg.runtime.isActive(),
+      "coms_auto_start after /pi-ws restart",
+    );
+    assert.equal(reg.runtime.getSelf()?.name, "restart-retry-repo");
+  });
+
+  it("does not re-start coms on ws-hub reconnect after explicit coms_stop", async () => {
+    setTestEnv("PI_SUBAGENT_CHILD", undefined);
+    setTestEnv("PI_COMS_SUPERVISED_PEER", undefined);
+    setTestEnv("PI_COMS_AUTO_START", undefined);
+
+    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const server = await startRemoteAuthServer({ machines: [rec.machine] });
+    const { workspace, comsDir } = makeWorkspace("explicit-stop-repo");
+    const sessionId = "sess-explicit-stop";
+
+    const fake = createEventedFakePi();
+    const reg = registerComs(fake.pi, {
+      comsDir,
+      sessionId,
+      autoStartWsWaitMs: 50,
+      registerSignalHandlers: false,
+    });
+    cleanupFns.push(() => reg.runtime.stop({ reason: "test_cleanup" }));
+
+    const ctx = makeSessionCtx(workspace, sessionId, fake.customEntries);
+    await fake.fire("session_start", { reason: "startup" }, ctx);
+    assert.equal(reg.runtime.isActive(), false);
+
+    // User explicitly stops coms before ws-hub finishes connecting.
+    await fake.tools.get("coms_stop").execute("stop-1", {}, undefined, undefined, ctx);
+
+    const lateClient = createWsHubClient({
+      url: `ws://127.0.0.1:${server.port}/ws/peer`,
+      token: rec.plaintextToken,
+      hello: {
+        sessionId,
+        project: "explicit-stop-repo",
+        cwd: workspace,
+        supervised: false,
+        pid: process.pid,
+        capabilities: ["session", "coms"],
+      },
+      reconnect: false,
+    });
+    cleanupFns.push(() => lateClient.close());
+    const unpub = publishWsHubClient(() => lateClient, sessionId);
+    cleanupFns.push(unpub);
+    await new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("welcome timeout")), 3_000);
+      lateClient.onWelcome(() => {
+        clearTimeout(t);
+        resolve();
+      });
+      lateClient.connect();
+    });
+    fake.pi.events.emit("ws-hub:connected", { sessionKey: sessionId, sessionId, client: lateClient });
+    await new Promise((r) => setTimeout(r, 150));
+
+    assert.equal(reg.runtime.isActive(), false);
+  });
+
+  it("deduplicates concurrent ws-hub readiness events during deferred coms_auto_start", async () => {
+    setTestEnv("PI_SUBAGENT_CHILD", undefined);
+    setTestEnv("PI_COMS_SUPERVISED_PEER", undefined);
+    setTestEnv("PI_COMS_AUTO_START", undefined);
+
+    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const server = await startRemoteAuthServer({ machines: [rec.machine] });
+    const { workspace, comsDir } = makeWorkspace("dedup-retry-repo");
+    const sessionId = "sess-dedup-retry";
+
+    const fake = createEventedFakePi();
+    const reg = registerComs(fake.pi, {
+      comsDir,
+      sessionId,
+      autoStartWsWaitMs: 50,
+      registerSignalHandlers: false,
+    });
+    cleanupFns.push(() => reg.runtime.stop({ reason: "test_cleanup" }));
+
+    const ctx = makeSessionCtx(workspace, sessionId, fake.customEntries);
+    await fake.fire("session_start", { reason: "startup" }, ctx);
+    assert.equal(reg.runtime.isActive(), false);
+
+    const client = createWsHubClient({
+      url: `ws://127.0.0.1:${server.port}/ws/peer`,
+      token: rec.plaintextToken,
+      hello: {
+        sessionId,
+        project: "dedup-retry-repo",
+        cwd: workspace,
+        supervised: false,
+        pid: process.pid,
+        capabilities: ["session", "coms"],
+      },
+      reconnect: false,
+    });
+    cleanupFns.push(() => client.close());
+    await new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("welcome timeout")), 3_000);
+      client.onWelcome(() => {
+        clearTimeout(t);
+        resolve();
+      });
+      client.connect();
+    });
+
+    const unpub = publishWsHubClient(() => client, sessionId);
+    cleanupFns.push(unpub);
+    // Fire all readiness events back-to-back in the same tick.
+    fake.pi.events.emit("ws-hub:client-changed", { sessionKey: sessionId, sessionId, client });
+    fake.pi.events.emit("ws-hub:client-ready", { sessionKey: sessionId, sessionId, client });
+    fake.pi.events.emit("ws-hub:connected", { sessionKey: sessionId, sessionId, client });
+
+    await waitFor(() => reg.runtime.isActive(), "deduplicated deferred auto-start");
+    assert.equal(reg.runtime.getSelf()?.name, "dedup-retry-repo");
+    const peersRes = await httpRequest(server.port, "GET", "/api/coms/peers", {
+      headers: { Authorization: `Bearer ${rec.plaintextToken}` },
+    });
+    const matching = (peersRes.body.peers ?? []).filter((p: any) => p.name === "dedup-retry-repo");
+    assert.equal(matching.length, 1);
+  });
+});
