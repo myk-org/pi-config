@@ -12,6 +12,7 @@ export declare const DEFAULT_PIDASH_PORT: number;
 export declare const DEFAULT_PIDASH_HOST: string;
 export declare const CONTAINER_GLOBAL_GITIGNORE_PATH: string;
 export declare const CONTAINER_HOST_QODO_DIR: string;
+export declare const CONTAINER_HOST_CLAUDE_DIR: string;
 export declare const MAX_SANDBOX_BACKUPS: number;
 export declare const PROJECT_PI_RESOURCE_DIRS: readonly string[];
 export declare const GLOBAL_PI_EXCLUDED_DIRS: Set<string>;
@@ -200,6 +201,10 @@ export interface HostQodoLauncher {
   relPath: string;
 }
 export declare function isMountableHostGlobalGitignore(filePath: unknown): filePath is string;
+export declare function syncClaudeLoginForPeer(
+  baseDir: string,
+  opts?: { env?: NodeJS.ProcessEnv; homeDir?: string; logger?: unknown },
+): string | null;
 export declare function isMountableHostQodoDir(dirPath: unknown): dirPath is string;
 export declare function resolveHostQodoLauncher(hostQodoDir: string | null | undefined): HostQodoLauncher | null;
 export declare function resolveHostQodoDir(

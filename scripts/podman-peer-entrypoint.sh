@@ -52,6 +52,7 @@ _normalize_tmp_env
 GITCONFIG_SEED="${PI_PEER_GITCONFIG_SEED:-/opt/gitconfig.seed}"
 HOST_GITIGNORE="${PI_PEER_GLOBAL_GITIGNORE:-/opt/gitignore.global}"
 HOST_QODO_DIR="${PI_PEER_HOST_QODO_DIR:-/opt/host-qodo}"
+HOST_CLAUDE_DIR="${PI_PEER_HOST_CLAUDE_DIR:-/opt/host-claude}"
 
 # Ensure container-local Qodo CLI bin dir is on PATH (covers cached images before rebuild too)
 case ":${PATH:-}:" in
@@ -173,6 +174,13 @@ if git rev-parse --git-dir >/dev/null 2>&1; then
       fi
     fi
   fi
+fi
+
+# 2c. Use the host's claude login. A link, not a copy, so a login renewed on the host arrives here.
+if [ -d "$HOST_CLAUDE_DIR" ]; then
+  mkdir -p "$PEER_HOME/.claude"
+  chmod 700 "$PEER_HOME/.claude"
+  ln -sfn "$HOST_CLAUDE_DIR/.credentials.json" "$PEER_HOME/.claude/.credentials.json"
 fi
 
 # Warm git index before Pi starts so initial git status reports branch immediately

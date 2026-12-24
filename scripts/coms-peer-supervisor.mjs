@@ -57,6 +57,7 @@ import {
   resolveSandboxBaseDir,
   revokeHostPiWsPeerToken,
   stageHostGlobalGitignoreForPodman,
+  syncClaudeLoginForPeer,
   upsertHostPiWsSupervisionRecord,
   validatePodmanWsHubBind,
   writeGitconfigSeed,
@@ -1143,6 +1144,7 @@ async function startPodmanPeer() {
     { logger: log },
   );
   const hostQodoDir = resolveHostQodoDir(os.homedir(), { logger: log });
+  const hostClaudeDir = syncClaudeLoginForPeer(sandboxDir, { logger: log });
   const hostQodoLauncher = hostQodoDir ? resolveHostQodoLauncher(hostQodoDir) : null;
 
   let workspacePath;
@@ -1618,6 +1620,7 @@ async function startPodmanPeer() {
       hostGlobalGitignorePath: mountableGlobalGitignorePath,
       hostQodoDir,
       hostQodoLauncher,
+      hostClaudeDir,
       workspacePath,
       comsDir: comsBase,
       cname,
@@ -1789,7 +1792,9 @@ async function startPodmanPeer() {
     pollTimer = setInterval(() => {
       if (!stopping && !reloading && hostPid && !isPidAlive(hostPid)) {
         finalize(null, null);
+        return;
       }
+      if (hostClaudeDir && !exited) syncClaudeLoginForPeer(sandboxDir, { logger: log });
     }, 5000);
     pollTimer.unref?.();
 
@@ -1809,6 +1814,7 @@ async function startPodmanPeer() {
       pidashPort,
       hostGlobalGitignore: Boolean(mountableGlobalGitignorePath),
       hostQodo: Boolean(hostQodoDir),
+      hostClaude: Boolean(hostClaudeDir),
     });
     return cid;
   };

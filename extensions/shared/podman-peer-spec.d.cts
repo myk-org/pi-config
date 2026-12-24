@@ -16,6 +16,7 @@ export declare const CONTAINER_ENTRYPOINT_PATH: string;
 export declare const CONTAINER_AGENT_DIR: string;
 export declare const CONTAINER_GLOBAL_GITIGNORE_PATH: string;
 export declare const CONTAINER_HOST_QODO_DIR: string;
+export declare const CONTAINER_HOST_CLAUDE_DIR: string;
 export declare const HOST_PACKAGES_CONTAINER_ROOT: string;
 export declare const BUNDLED_CONTAINER_PACKAGES: Set<string>;
 export declare const HOST_QODO_ALLOWLIST_FILES: readonly [
@@ -98,6 +99,7 @@ export interface PodmanRunArgsOptions {
   gitconfigSeedPath?: string | null;
   hostGlobalGitignorePath?: string | null;
   hostQodoDir?: string | null;
+  hostClaudeDir?: string | null;
   hostQodoLauncher?: { kind: "mjs" | "bin"; relPath: string } | null;
   hostGlobalMemoryDir?: string | null;
   hostGlobalDataDir?: string | null;
@@ -171,6 +173,10 @@ export declare function resolveHostGlobalGitignoreAsync(opts?: {
   logger?: PodmanSpecLogger;
 }): Promise<string | null>;
 export declare function isMountableHostGlobalGitignore(filePath: unknown): filePath is string;
+export declare function syncClaudeLoginForPeer(
+  baseDir: string,
+  opts?: { env?: NodeJS.ProcessEnv; homeDir?: string; logger?: PodmanSpecLogger },
+): string | null;
 export declare function isMountableHostQodoDir(dirPath: unknown): dirPath is string;
 export declare function resolveHostQodoLauncher(hostQodoDir: unknown): { kind: "mjs" | "bin"; relPath: string } | null;
 export declare function resolveHostQodoDir(homeDir?: string, opts?: { logger?: PodmanSpecLogger }): string | null;

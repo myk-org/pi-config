@@ -48,6 +48,8 @@ const CONTAINER_ENTRYPOINT_PATH = "/opt/entrypoint.sh";
 const CONTAINER_AGENT_DIR = "/home/peer/.pi/agent";
 const CONTAINER_GLOBAL_GITIGNORE_PATH = "/opt/gitignore.global";
 const CONTAINER_HOST_QODO_DIR = "/opt/host-qodo";
+const CONTAINER_HOST_CLAUDE_DIR = "/opt/host-claude";
+const CLAUDE_LOGIN_FILE = ".credentials.json";
 const HOST_PACKAGES_CONTAINER_ROOT = "/opt/host-packages";
 
 const BUNDLED_CONTAINER_PACKAGES = new Set([
@@ -262,6 +264,7 @@ const DEFAULT_PASSTHROUGH_ENV_KEYS = [
   "GEMINI_API_KEY",
   "OPENAI_API_KEY",
   "ANTHROPIC_API_KEY",
+  "CLAUDE_CODE_OAUTH_TOKEN",
   "OPENROUTER_API_KEY",
   "GOOGLE_CLOUD_PROJECT",
   "GOOGLE_CLOUD_LOCATION",
@@ -878,6 +881,53 @@ function collectHostQodoAuthFiles(homeDir = os.homedir(), opts = {}) {
   return collected;
 }
 
+/**
+ * The host's `claude` login for a peer container, or null without one. The refresh token stays on
+ * the host: a container that used it would replace it and sign the host out.
+ */
+function readClaudeLoginForPeer(env = process.env, homeDir = os.homedir()) {
+  const configDir = env.CLAUDE_CONFIG_DIR?.trim() || path.join(homeDir, ".claude");
+  const login = JSON.parse(fs.readFileSync(path.join(configDir, CLAUDE_LOGIN_FILE), "utf8"))?.claudeAiOauth;
+  if (typeof login?.accessToken !== "string" || !login.accessToken) return null;
+  const { refreshToken: _refreshToken, refreshTokenExpiresAt: _refreshTokenExpiresAt, ...shared } = login;
+  return `${JSON.stringify({ claudeAiOauth: shared })}\n`;
+}
+
+/**
+ * Write the host's `claude` login into `<baseDir>/host-claude` and return that directory, or null
+ * when the host is not signed in. Repeated calls follow the host: a renewed login replaces the
+ * copy (a running `claude` reads it again), a sign-out removes it.
+ */
+function syncClaudeLoginForPeer(baseDir, opts = {}) {
+  const dir = path.join(baseDir, "host-claude");
+  const file = path.join(dir, CLAUDE_LOGIN_FILE);
+  let content = null;
+  try {
+    content = readClaudeLoginForPeer(opts.env, opts.homeDir);
+  } catch (err) {
+    // A login that is being rewritten can be unreadable for a moment, so the copy is kept.
+    if (err?.code !== "ENOENT") {
+      opts.logger?.warn?.("host_claude_login_unreadable", { error: err?.code || err?.name });
+      return fs.existsSync(file) ? dir : null;
+    }
+  }
+  try {
+    if (content === null) {
+      fs.rmSync(file, { force: true });
+      return null;
+    }
+    if (fs.existsSync(file) && fs.readFileSync(file, "utf8") === content) return dir;
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(`${file}.tmp`, content, { mode: 0o600 });
+    fs.renameSync(`${file}.tmp`, file);
+    opts.logger?.info?.("host_claude_login_staged", { dir });
+    return dir;
+  } catch (err) {
+    opts.logger?.warn?.("host_claude_login_stage_failed", { dir, error: err?.message ?? String(err) });
+    return null;
+  }
+}
+
 function stageHostGlobalGitignoreForPodman(sandboxDir, hostGlobalGitignorePath, opts = {}) {
   if (!hostGlobalGitignorePath) return null;
   if (isMountableHostGlobalGitignore(hostGlobalGitignorePath)) {
@@ -1192,6 +1242,9 @@ function buildPodmanRunArgs(opts) {
   if (hasHostQodoDir) {
     args.push("-v", `${opts.hostQodoDir}:${CONTAINER_HOST_QODO_DIR}:ro`);
   }
+  if (isMountableHostQodoDir(opts.hostClaudeDir)) {
+    args.push("-v", `${opts.hostClaudeDir}:${CONTAINER_HOST_CLAUDE_DIR}:ro`);
+  }
   if (hasHostGlobalMemoryDir) {
     args.push("-v", `${opts.hostGlobalMemoryDir}:/home/peer/.pi/memory:rw`);
   }
@@ -1332,6 +1385,7 @@ module.exports = {
   CONTAINER_AGENT_DIR,
   CONTAINER_GLOBAL_GITIGNORE_PATH,
   CONTAINER_HOST_QODO_DIR,
+  CONTAINER_HOST_CLAUDE_DIR,
   HOST_PACKAGES_CONTAINER_ROOT,
   BUNDLED_CONTAINER_PACKAGES,
   HOST_QODO_ALLOWLIST_FILES,
@@ -1365,6 +1419,7 @@ module.exports = {
   resolveHostQodoLauncher,
   resolveHostQodoDir,
   collectHostQodoAuthFiles,
+  syncClaudeLoginForPeer,
   stageHostGlobalGitignoreForPodman,
   formatGitconfigSeed,
   writeGitconfigSeed,

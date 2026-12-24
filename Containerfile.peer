@@ -90,6 +90,7 @@ ENV HOME=/home/peer \
     UV_PYTHON_DOWNLOADS=automatic \
     GOTOOLCHAIN=auto \
     RTK_TELEMETRY_DISABLED=1 \
+    DISABLE_AUTOUPDATER=1 \
     PATH=/home/peer/.qodo/bin:/home/peer/.npm-global/bin:/home/peer/.local/bin:/home/peer/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 # Layer 2: full pi-config toolchain via scripts/install.py --all.
@@ -109,6 +110,12 @@ RUN --mount=type=cache,target=/home/peer/.npm,uid=1000,gid=1000,id=pi-peer-npm \
     && mv /home/peer/.pi/agent/npm/node_modules /opt/node_modules \
     && ln -s /opt/node_modules /home/peer/.pi/agent/npm/node_modules \
     && rm -rf /tmp/install.py* /home/peer/.cache/pip /home/peer/.cache/node-gyp
+
+# claude, for peers that use the pi-claude-sdk provider. The login is mounted when a peer starts,
+# never built in. The installer checks the SHA-256 of what it downloads.
+RUN curl -fsSL https://claude.ai/install.sh | bash \
+    && rm -rf /home/peer/.claude/downloads \
+    && claude --version
 
 # Layer 3: pin exact host Pi version passed via --build-arg PI_VERSION (~15s rebuild on `pi update`).
 ARG PI_VERSION

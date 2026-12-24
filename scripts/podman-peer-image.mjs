@@ -28,6 +28,7 @@ const {
   CONTAINER_ENTRYPOINT_PATH,
   CONTAINER_GLOBAL_GITIGNORE_PATH,
   CONTAINER_HOST_QODO_DIR,
+  CONTAINER_HOST_CLAUDE_DIR,
   CONTAINER_PI_CONFIG_DIR,
   DEFAULT_PASSTHROUGH_ENV_KEYS,
   DEFAULT_PIDASH_HOST,
@@ -54,6 +55,7 @@ const {
   buildPeerContainerName,
   buildPodmanRunArgs,
   collectHostQodoAuthFiles,
+  syncClaudeLoginForPeer,
   collectPodmanPassthroughEnvEntries,
   formatGitconfigSeed,
   isAllowedGlobalPiContainerMountPath,
@@ -86,6 +88,7 @@ export {
   CONTAINER_ENTRYPOINT_PATH,
   CONTAINER_GLOBAL_GITIGNORE_PATH,
   CONTAINER_HOST_QODO_DIR,
+  CONTAINER_HOST_CLAUDE_DIR,
   CONTAINER_PI_CONFIG_DIR,
   DEFAULT_PASSTHROUGH_ENV_KEYS,
   DEFAULT_PIDASH_HOST,
@@ -108,6 +111,7 @@ export {
   buildPeerContainerName,
   buildPodmanRunArgs,
   collectHostQodoAuthFiles,
+  syncClaudeLoginForPeer,
   collectPodmanPassthroughEnvEntries,
   formatGitconfigSeed,
   isAllowedGlobalPiContainerMountPath,
@@ -2306,6 +2310,8 @@ function stageHoistedNpmDependencies(hostPkgDir, npmNodeModulesRoot, stageDir, l
   while (queue.length > 0) {
     const depName = queue.shift();
     if (!depName || visited.has(depName) || PI_PROVIDED_PEER_PACKAGES.has(depName)) continue;
+    // 330 MB copies of `claude`; the image has its own.
+    if (depName.startsWith("@anthropic-ai/claude-agent-sdk-")) continue;
     if (/[\x00\\]/.test(depName) || depName.split("/").some((seg) => !seg || seg === "." || seg === "..")) continue;
     visited.add(depName);
 
