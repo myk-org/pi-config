@@ -22,20 +22,48 @@ it("asks about the full repository name when it contains a dot", () => {
   assert.deepEqual([...branches].sort(), ["main", "master", "release"]);
 });
 
-it("asks again five minutes after a failed lookup, then keeps the answer", () => {
-  let clock = 0;
-  let calls = 0;
-  const cwd = repoWithOrigin("https://github.com/acme/tool.git");
+const RETRY_MS = 5 * 60_000;
+
+/** Asks with a `gh` that fails on the first `failures` calls, at a time the test sets. */
+function lookup(cwd: string, failures: number) {
+  const state = { clock: 0, calls: 0 };
   const ask = () => [...getProtectedBranches(cwd, {
-    now: () => clock,
-    gh: () => { calls++; if (calls === 1) throw new Error("offline"); return "release\n"; },
+    now: () => state.clock,
+    gh: () => { state.calls++; if (state.calls <= failures) throw new Error("offline"); return "release\n"; },
   })].sort();
+  return { state, ask };
+}
+
+it("does not ask again within five minutes after a failed lookup", () => {
+  const { state, ask } = lookup(repoWithOrigin("https://github.com/acme/tool.git"), 1);
   assert.deepEqual(ask(), ["main", "master"]);
+  state.clock = RETRY_MS - 1;
   assert.deepEqual(ask(), ["main", "master"]);
-  assert.equal(calls, 1);
-  clock = 5 * 60_000;
-  assert.deepEqual(ask(), ["main", "master", "release"]);
-  clock *= 100;
+  assert.equal(state.calls, 1);
+});
+
+it("asks again five minutes after a failed lookup", () => {
+  const { state, ask } = lookup(repoWithOrigin("https://github.com/acme/tool.git"), 1);
   ask();
-  assert.equal(calls, 2);
+  state.clock = RETRY_MS;
+  assert.deepEqual(ask(), ["main", "master", "release"]);
+});
+
+it("keeps a successful answer for the session", () => {
+  const { state, ask } = lookup(repoWithOrigin("https://github.com/acme/tool.git"), 0);
+  ask();
+  state.clock = RETRY_MS * 100;
+  assert.deepEqual(ask(), ["main", "master", "release"]);
+  assert.equal(state.calls, 1);
+});
+
+it("reads the origin again five minutes after git could not give one", () => {
+  const cwd = makeTempDir("protected-branches-");
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, env: isolatedGitEnv(), stdio: "ignore" });
+  git("init", "-q");
+  const { state, ask } = lookup(cwd, 0);
+  assert.deepEqual(ask(), ["main", "master"]);
+  git("remote", "add", "origin", "https://github.com/acme/tool.git");
+  state.clock = RETRY_MS;
+  assert.deepEqual(ask(), ["main", "master", "release"]);
 });

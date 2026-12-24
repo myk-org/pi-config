@@ -859,7 +859,9 @@ export function getProtectedBranches(cwd?: string, deps: { gh?: GhRunner; now?: 
     return branches;
   };
   const known = ["main", "master"];
-  const target = parseRemoteRepo(getOriginUrl(cwd), { githubOnly: true });
+  const originUrl = getOriginUrl(cwd);
+  if (!originUrl) return remember(new Set(known), PROTECTED_BRANCHES_RETRY_MS); // No origin, or git failed.
+  const target = parseRemoteRepo(originUrl, { githubOnly: true });
   if (!target) return remember(new Set(known));
 
   try {
@@ -869,7 +871,7 @@ export function getProtectedBranches(cwd?: string, deps: { gh?: GhRunner; now?: 
     );
     return remember(new Set([...out.split("\n").map((b) => b.trim()).filter(Boolean), ...known]));
   } catch (err: any) {
-    gitLog.debug("protected_branches_lookup_failed", { error: String(err?.message ?? err).slice(0, 200) });
+    gitLog.warn("protected_branches_lookup_failed", { error: String(err?.message ?? err).slice(0, 200) });
     return remember(new Set(known), PROTECTED_BRANCHES_RETRY_MS);
   }
 }
