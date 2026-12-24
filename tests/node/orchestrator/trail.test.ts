@@ -186,6 +186,38 @@ describe("Trail prompt-cache stability (#1685), deduplication, repo map, and bud
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  it("does not repeat a pointer that is still in context after a reload", async () => {
+    const root = mapRoot([{ id: "a", name: "authenticate", path: "src/auth.ts" }]);
+    const hits = { stdout: JSON.stringify({ coverage: 0.9, hits: [{ title: "authenticate", pointer: "src/auth.ts:12" }] }) };
+    try {
+      const before = register({ results: [hits] });
+      const first = await before.handlers.get("before_agent_start")![0](promptEvent("where is authentication handled?"), await start(before, ctx(root)));
+      assert.match(first?.message?.content ?? "", /src\/auth\.ts:12/);
+
+      const inContext = (messages: unknown[]) => ({ ...ctx(root), sessionManager: { getSessionId: () => "reloaded", buildSessionProjection: () => ({ messages }) } });
+      const reloaded = register({ results: [hits] });
+      const kept = await start(reloaded, inContext([{ role: "custom", ...first.message }]));
+      assert.equal(await reloaded.handlers.get("before_agent_start")![0](promptEvent("where is authentication handled?"), kept), undefined);
+
+      const edited = register({ results: [hits] });
+      const stale = await start(edited, inContext([{ role: "custom", ...first.message }, { role: "toolResult", toolName: "edit", isError: false, content: [] }]));
+      assert.match((await edited.handlers.get("before_agent_start")![0](promptEvent("where is authentication handled?"), stale))?.message?.content ?? "", /src\/auth\.ts:12/);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("sends a failure note once per outage", async () => {
+    let failing = true;
+    const r = register({ graph: async () => "fresh", retrieve: async () => { if (failing) throw new Error("trail is down"); return { pointers: ["src/a.ts:1"] }; } });
+    const c = await start(r);
+    const ask = async () => (await r.handlers.get("before_agent_start")![0](promptEvent("locate the authentication implementation"), c))?.message?.content;
+    assert.match(await ask() ?? "", /trail is down/);
+    assert.equal(await ask(), undefined);
+    failing = false;
+    assert.match(await ask() ?? "", /src\/a\.ts:1/);
+    failing = true;
+    assert.match(await ask() ?? "", /trail is down/);
+  });
+
   it("fails retrieval open on timeout, preserves cold budget across failures, switches to warm after success, and re-arms on new session", async () => {
     const makeCapture = () => {
       const entries: Array<{ message: string; data: any }> = [];

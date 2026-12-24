@@ -246,6 +246,31 @@ function createContextualMemoryFixture(
 }
 
 describe("#1683 per-session deduplication of past sessions", () => {
+  it("does not repeat a past session or scoped rule still in context after a reload", async () => {
+    const fx = createPastSessionFixture([
+      { filePrefix: "2026-11-21T18-00-00-000Z", sessionId: "past-reload-1111", content: "Investigated quartz-sharding retries in background queue" },
+    ]);
+    try {
+      fs.writeFileSync(path.join(fx.pkgRulesDir, "20-py.md"), '---\nglobs: ["**/*.py"]\n---\n# Python Rule\n');
+      const prompt = "Explain quartz-sharding retries in src/worker.py";
+      let messages: unknown[] = [];
+      const ctx = {
+        cwd: fx.cwd,
+        sessionManager: { getSessionId: () => "active-reload", buildSessionProjection: () => ({ messages }) },
+      };
+      const first = await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
+      assert.match(first?.message?.content ?? "", /# Relevant Past Sessions/);
+      assert.match(first?.message?.content ?? "", /# Python Rule/);
+
+      messages = [{ role: "custom", ...first.message }];
+      await fx.onStart.fn({ reason: "reload" }, ctx);
+      const second = await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
+      assert.doesNotMatch(second?.message?.content ?? "", /# Relevant Past Sessions|# Python Rule/);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
   it("injects matching past sessions on the first turn", async () => {
     const pastSid = "past-first-11111111";
     const fx = createPastSessionFixture([
