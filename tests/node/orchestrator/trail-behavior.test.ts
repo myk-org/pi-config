@@ -460,3 +460,91 @@ describe("Trail parallel tool_call gate (#2075)", () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });
+
+describe("Trail orphaned in-flight reset and stale late results (#2083)", () => {
+  function recordingLogger() {
+    const events: Array<{ event: string; data: any }> = [];
+    const record = (event: string, data?: any): void => { events.push({ event, data: data ?? {} }); };
+    return { events, logger: { debug: record, info: record, warn: record, error: record, isDebugEnabled: () => true } };
+  }
+  const gateEvents = (events: Array<{ event: string; data: any }>) => events.filter((e) => e.event.startsWith("gate_"));
+
+  it("resets orphaned in-flight IDs on agent_end (gate_in_flight_reset), classifies the late result as stale, and keeps parallel navigation correct", async () => {
+    const root = mapRoot(NODES);
+    try {
+      const rec = recordingLogger();
+      const r = register({ logger: rec.logger, results: [{ stdout: ASK_OUTPUT }, { stdout: ASK_OUTPUT }] });
+      const c = await start(r, ctx(root));
+      await r.handlers.get("before_agent_start")![0](promptEvent("locate the authentication implementation"), c);
+      assert.equal(await toolCall(r, c, { toolName: "trail_find_code", toolCallId: "orphan-agent-end", input: { query: "authenticate" } }), undefined);
+
+      await r.handlers.get("agent_end")![0]({}, c);
+      assert.deepEqual(gateEvents(rec.events).filter((e) => e.event === "gate_in_flight_reset"), [
+        { event: "gate_in_flight_reset", data: { inFlightTrail: 1, inFlightTrailIds: 1 } },
+      ]);
+
+      // The orphaned call's late success is stale: it neither settles nor satisfies the still-armed gate
+      await toolResult(r, c, { toolName: "trail_find_code", toolCallId: "orphan-agent-end", input: { query: "authenticate" }, content: toolText(ASK_OUTPUT), isError: false });
+      assert.deepEqual(gateEvents(rec.events).filter((e) => e.event === "gate_trail_stale_result"), [
+        { event: "gate_trail_stale_result", data: { tool: "trail_find_code", callId: "orphan-agent-end", isError: false } },
+      ]);
+      assert.equal(gateEvents(rec.events).some((e) => e.event === "gate_satisfied" || e.event === "gate_trail_settled"), false);
+      assert.equal(blocked(await toolCall(r, c, { toolName: "bash", input: { command: "rg authenticate src" } })), true);
+
+      // A fresh trail call in the same armed gate restores parallel navigation, then satisfies on success
+      assert.equal(await toolCall(r, c, { toolName: "trail_find_code", toolCallId: "fresh-after-reset", input: { query: "authenticate" } }), undefined);
+      assert.equal(await toolCall(r, c, { toolName: "bash", input: { command: "rg authenticate src" } }), undefined);
+      await toolResult(r, c, { toolName: "trail_find_code", toolCallId: "fresh-after-reset", input: { query: "authenticate" }, content: toolText(ASK_OUTPUT), isError: false });
+      assert.equal(gateEvents(rec.events).some((e) => e.event === "gate_satisfied"), true);
+      assert.equal(await toolCall(r, c, { toolName: "read", input: { path: "src/other.ts" } }), undefined);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("drops orphaned in-flight IDs on session_shutdown so the late result is stale", async () => {
+    const root = mapRoot(NODES);
+    try {
+      const rec = recordingLogger();
+      const r = register({ logger: rec.logger, results: [{ stdout: ASK_OUTPUT }] });
+      const c = await start(r, ctx(root));
+      await r.handlers.get("before_agent_start")![0](promptEvent("locate the authentication implementation"), c);
+      assert.equal(await toolCall(r, c, { toolName: "trail_find_code", toolCallId: "orphan-shutdown", input: { query: "authenticate" } }), undefined);
+
+      await r.handlers.get("session_shutdown")![0]({}, c);
+      await toolResult(r, c, { toolName: "trail_find_code", toolCallId: "orphan-shutdown", input: { query: "authenticate" }, content: toolText(ASK_OUTPUT), isError: false });
+      assert.deepEqual(gateEvents(rec.events).filter((e) => e.event === "gate_trail_stale_result"), [
+        { event: "gate_trail_stale_result", data: { tool: "trail_find_code", callId: "orphan-shutdown", isError: false } },
+      ]);
+      assert.equal(gateEvents(rec.events).some((e) => e.event === "gate_satisfied" || e.event === "gate_trail_settled"), false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("a late successful stale result neither satisfies nor decrements the new gate across a turn boundary", async () => {
+    const root = mapRoot(NODES);
+    try {
+      const rec = recordingLogger();
+      const r = register({ logger: rec.logger, results: [{ stdout: ASK_OUTPUT }, { stdout: ASK_OUTPUT }] });
+      const c = await start(r, ctx(root));
+      await r.handlers.get("before_agent_start")![0](promptEvent("locate the authentication implementation"), c);
+      assert.equal(await toolCall(r, c, { toolName: "trail_find_code", toolCallId: "trail-old", input: { query: "authenticate" } }), undefined);
+
+      // New turn replaces the gate: the old callId is no longer tracked
+      await r.handlers.get("before_agent_start")![0](promptEvent("locate the session validator"), c);
+      await toolResult(r, c, { toolName: "trail_find_code", toolCallId: "trail-old", input: { query: "authenticate" }, content: toolText(ASK_OUTPUT), isError: false });
+      assert.equal(gateEvents(rec.events).some((e) => e.event === "gate_satisfied"), false);
+      assert.equal(blocked(await toolCall(r, c, { toolName: "bash", input: { command: "rg authenticate src" } })), true);
+
+      // While a new trail call is in flight, the stale result must not decrement its counter
+      assert.equal(await toolCall(r, c, { toolName: "trail_find_code", toolCallId: "trail-new", input: { query: "authenticate" } }), undefined);
+      assert.equal(await toolCall(r, c, { toolName: "bash", input: { command: "rg authenticate src" } }), undefined);
+      await toolResult(r, c, { toolName: "trail_find_code", toolCallId: "trail-old", input: { query: "authenticate" }, content: toolText(ASK_OUTPUT), isError: false });
+      assert.equal(await toolCall(r, c, { toolName: "bash", input: { command: "rg authenticate src" } }), undefined);
+
+      // Settling the new call with an error re-blocks navigation: the stale success never satisfied the gate
+      await toolResult(r, c, { toolName: "trail_find_code", toolCallId: "trail-new", input: { query: "authenticate" }, content: toolText("err"), isError: true });
+      assert.equal(gateEvents(rec.events).some((e) => e.event === "gate_satisfied"), false);
+      assert.equal(blocked(await toolCall(r, c, { toolName: "bash", input: { command: "rg authenticate src" } })), true);
+      assert.equal(blocked(await toolCall(r, c, { toolName: "read", input: { path: "src/other.ts" } })), true);
+      assert.equal(gateEvents(rec.events).filter((e) => e.event === "gate_trail_stale_result").length, 2);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
