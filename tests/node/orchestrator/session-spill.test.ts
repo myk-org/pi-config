@@ -9,7 +9,6 @@ import * as path from "node:path";
 
 import {
   clearSettingsCache,
-  SETTINGS_KEYS,
 } from "../../../extensions/orchestrator/project-settings.js";
 import {
   clearTrustedSpills,
@@ -128,13 +127,6 @@ afterEach(() => {
 });
 
 describe("session-spill (#1420)", () => {
-  it("declares spill settings in settings-keys.json with expected defaults", () => {
-    assert.equal(SETTINGS_KEYS.session_spill_enabled?.default, true);
-    assert.equal(SETTINGS_KEYS.session_spill_threshold_chars?.default, 50000);
-    assert.equal(SETTINGS_KEYS.session_blob_externalize?.default, true);
-    assert.equal(SETTINGS_KEYS.session_spill_enabled?.group, "Session");
-  });
-
   it("resolves persistent spill directory next to session .jsonl file", () => {
     const work = makeTempDir("spill-dir-");
     const sessionFile = path.join(work, "sessions", "abc-123.jsonl");

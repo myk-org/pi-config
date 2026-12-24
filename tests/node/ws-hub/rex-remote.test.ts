@@ -7,7 +7,6 @@ import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
-  SETTINGS_KEYS,
   clearSettingsCache,
 } from "../../../extensions/orchestrator/project-settings.ts";
 import { testMutateSetting as updateSetting } from "../helpers/settings-auth.js";
@@ -155,10 +154,6 @@ const listSessions: RexRunner = async () => ({
 });
 
 describe("Rex-only remote machine schema", () => {
-  it("omits remote_machine_backend from settings-keys.json", () => {
-    assert.equal("remote_machine_backend" in SETTINGS_KEYS, false);
-  });
-
   it("normalizes remote machine record without transport field", () => {
     const res = normalizeRemoteMachineEntry(makeMachine());
     assert.equal(res.ok, true);

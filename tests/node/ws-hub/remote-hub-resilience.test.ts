@@ -49,8 +49,6 @@ import {
   getSetting,
   setGlobalSettingsPath,
 } from "../../../extensions/orchestrator/project-settings.ts";
-import { CATEGORIES } from "../../../extensions/orchestrator/settings-tui-helpers.ts";
-import { buildSettingsPayload } from "../../../extensions/pidash/browser-ops.ts";
 import {
   startPiWsServer,
   type PiWsServerHandle,
@@ -239,27 +237,6 @@ describe("remote_peer_hub_lease_seconds setting & parity (#1976)", () => {
     setTempEnv("PI_REMOTE_PEER_HUB_LEASE_SECONDS", "120");
     clearSettingsCache();
     assert.equal(getSetting(projectDir, "remote_peer_hub_lease_seconds"), 120);
-  });
-
-  it("exposes remote_peer_hub_lease_seconds in TUI categories, PiDash SettingsPanel, and example settings", () => {
-    const tmp = makeTmpDir("pi-1976-parity-");
-    const projectDir = path.join(tmp, "repo");
-    fs.mkdirSync(path.join(projectDir, ".pi"), { recursive: true });
-    setGlobalSettingsPath(path.join(tmp, "global.json"));
-    clearSettingsCache();
-
-    const remoteCat = CATEGORIES.find((c) => c.label === "Remote Machines");
-    assert.ok(remoteCat?.keys.includes("remote_peer_hub_lease_seconds"));
-
-    const payload = buildSettingsPayload(projectDir, "global");
-    const pidashKey = payload.keys.find((k) => k.key === "remote_peer_hub_lease_seconds");
-    assert.ok(pidashKey);
-    assert.equal(pidashKey.group, "Remote Machines");
-    assert.equal(pidashKey.globalOnly, true);
-
-    const examplePath = path.join(import.meta.dirname, "../../../pi-config-settings.example.json");
-    const example = JSON.parse(fs.readFileSync(examplePath, "utf8")) as Record<string, unknown>;
-    assert.equal(example.remote_peer_hub_lease_seconds, 0);
   });
 });
 

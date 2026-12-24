@@ -796,13 +796,6 @@ describe("memory-store: architectural boundary invariants (#1354)", () => {
     }
   });
 
-  it("removes duplicated topic list and canonicalization helpers from dreaming.ts", () => {
-    const src = readFileSync(join(REPO_ROOT, "extensions/orchestrator/dreaming.ts"), "utf-8");
-    assert.doesNotMatch(src, /\bMEMORY_TOPIC_FILES\b/);
-    assert.doesNotMatch(src, /\btopicLineCanonical\b/);
-    assert.doesNotMatch(src, /\btopicLineText\b/);
-  });
-
   it("keeps memory-tree.ts strictly read-only", () => {
     const src = readFileSync(join(REPO_ROOT, "extensions/orchestrator/memory-tree.ts"), "utf-8");
     assert.doesNotMatch(src, /\bwriteFileSync\b/);

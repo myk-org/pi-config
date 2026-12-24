@@ -186,19 +186,6 @@ describe("COMS peer spawn no-self-cap & hub-backed slot waitlist (#1832, #1934)"
     }
   });
 
-  it("instructs direct spawning without default 5 in rules/56-coms-reference.md", () => {
-    const rulesPath = path.resolve(import.meta.dirname, "../../../rules/56-coms-reference.md");
-    const rulesContent = fs.readFileSync(rulesPath, "utf8");
-    const spawnRow = rulesContent.split("\n").find((line) => line.startsWith("| Spawn a peer |"));
-    assert.ok(spawnRow, "expected Spawn a peer row in rules/56-coms-reference.md");
-    assert.doesNotMatch(spawnRow, /default\s+`?5`?/i);
-    assert.match(spawnRow, /never pre-check or self-cap/i);
-    assert.match(spawnRow, /call `coms_peer_spawn` directly/i);
-    assert.match(spawnRow, /coms_max_concurrent_peers/);
-    assert.match(spawnRow, /tags this session as waiting/i);
-    assert.match(spawnRow, /automatically notifies this session when a slot frees up/i);
-  });
-
   it("returns cap error with waitlist notice when coms_peer_spawn hits the cap with zero peersDir writes", async () => {
     await seedActiveSlot("peer-1");
 

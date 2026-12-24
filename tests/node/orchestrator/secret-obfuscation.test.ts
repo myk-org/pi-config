@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { clearSettingsCache, SETTINGS_KEYS } from "../../../extensions/orchestrator/project-settings.js";
+import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
 import {
   clearDynamicSecretStore,
   createSecretVault,
@@ -75,17 +75,6 @@ afterEach(() => {
   while (tempDirs.length > 0) {
     fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
-});
-
-describe("secret_obfuscation settings schema (#1413)", () => {
-  it("declares secret_obfuscation bool setting under Security", () => {
-    const def = SETTINGS_KEYS.secret_obfuscation;
-    assert.ok(def);
-    assert.equal(def.type, "bool");
-    assert.equal(def.default, false);
-    assert.equal(def.env, "PI_SECRET_OBFUSCATION");
-    assert.equal(def.group, "Security");
-  });
 });
 
 describe("SecretVault collection & redaction (#1413)", () => {

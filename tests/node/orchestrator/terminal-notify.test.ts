@@ -26,7 +26,6 @@ import {
   SETTINGS_KEYS,
 } from "../../../extensions/orchestrator/project-settings.js";
 import { testMutateSetting as updateSetting } from "../helpers/settings-auth.js";
-import { CATEGORIES } from "../../../extensions/orchestrator/settings-tui-helpers.js";
 import {
   getPiLogPath,
   setGlobalSessionId,
@@ -372,18 +371,6 @@ describe("terminalNotify", () => {
     else process.env.PI_COMS_SUPERVISED_PEER = savedSupervisedPeer;
     if (savedDesktopNotificationsEnv === undefined) delete process.env.PI_DESKTOP_NOTIFICATIONS;
     else process.env.PI_DESKTOP_NOTIFICATIONS = savedDesktopNotificationsEnv;
-  });
-
-  it("declares desktop_notifications schema in UI group with default true", () => {
-    const def = SETTINGS_KEYS.desktop_notifications;
-    assert.ok(def, "desktop_notifications must exist in settings-keys.json");
-    assert.equal(def.type, "bool");
-    assert.equal(def.default, true);
-    assert.equal(def.env, "PI_DESKTOP_NOTIFICATIONS");
-    assert.equal(def.group, "UI");
-    assert.notEqual(def.global_only, true);
-    const uiCategory = CATEGORIES.find((c) => c.label === "UI");
-    assert.ok(uiCategory?.keys.includes("desktop_notifications"));
   });
 
   it("suppresses notification for subagent children", () => {

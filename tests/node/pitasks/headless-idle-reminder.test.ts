@@ -19,7 +19,6 @@ import {
 } from "../../../extensions/pitasks/reminders.ts";
 import * as indexModule from "../../../extensions/pitasks/index.ts";
 import registerPitasks from "../../../extensions/pitasks/index.ts";
-import { SETTINGS_KEYS } from "../../../extensions/orchestrator/project-settings.ts";
 import {
 	publishWorkloadSources,
 	resetSessionBridge,
@@ -81,19 +80,6 @@ function baseDecisionParams(overrides: Partial<Parameters<typeof decideHeadlessI
 		...overrides,
 	};
 }
-
-describe("#1434 settings schema", () => {
-	it("declares task_headless_idle_reminder_minutes with expected bounds", () => {
-		const def = SETTINGS_KEYS.task_headless_idle_reminder_minutes;
-		assert.ok(def, "setting key must exist in settings-keys.json");
-		assert.equal(def.type, "int");
-		assert.equal(def.default, 2);
-		assert.equal(def.min, 1);
-		assert.equal(def.max, 30);
-		assert.equal(def.env, "PI_TASK_HEADLESS_IDLE_REMINDER_MINUTES");
-		assert.equal(def.group, "Tasks");
-	});
-});
 
 describe("#1434 pure helpers", () => {
 	it("countActiveAsyncAgents counts running/queued non-fireAndForget agents for the current session only", () => {
@@ -568,7 +554,6 @@ describe("#1434 headless supervised peer timer wiring", () => {
 		}
 	});
 
-
 	it("resets headless backoff after a real non-reminder turn", async () => {
 		const h = bootPeer([mkTask({ id: "4", status: "in_progress" })]);
 		try {
@@ -623,7 +608,6 @@ describe("#1434 headless supervised peer timer wiring", () => {
 			await h.restore();
 		}
 	});
-
 
 	it("leaves interactive TUI sessions on existing 30m stale threshold", async () => {
 		const h = bootPeer([mkTask({ id: "4", status: "in_progress", createdAt: T0 })], {

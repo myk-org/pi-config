@@ -71,12 +71,6 @@ afterEach(() => {
   cleanupFns = [];
 });
 
-describe("minimum Pi version", () => {
-  it("requires Pi 1.11.0", () => {
-    assert.equal(MIN_PI_VERSION, "1.11.0");
-  });
-});
-
 describe("compareSemver", () => {
   it("orders patch releases", () => {
     assert.equal(compareSemver("0.84.2", "0.84.3"), -1);

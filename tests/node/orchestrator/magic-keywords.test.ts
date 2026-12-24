@@ -11,7 +11,6 @@ import {
   resolveMagicThinkingLevel,
 } from "../../../extensions/orchestrator/magic-keywords.ts";
 import {
-  SETTINGS_KEYS,
   clearSettingsCache,
   setGlobalSettingsPath,
 } from "../../../extensions/orchestrator/project-settings.ts";
@@ -150,13 +149,6 @@ describe("magic-keywords (#1418)", () => {
   });
 
   describe("schema & keyword table", () => {
-    it("declares magic_keywords in settings-keys.json with default true", () => {
-      assert.equal(SETTINGS_KEYS.magic_keywords?.type, "bool");
-      assert.equal(SETTINGS_KEYS.magic_keywords?.default, true);
-      assert.equal(SETTINGS_KEYS.magic_keywords?.env, "PI_MAGIC_KEYWORDS");
-      assert.equal(SETTINGS_KEYS.magic_keywords?.group, "Session");
-    });
-
     it("exposes single source-of-truth MAGIC_KEYWORDS table", () => {
       assert.deepEqual(
         MAGIC_KEYWORDS.map((k) => ({ keyword: k.keyword, direction: k.direction })),

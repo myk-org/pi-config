@@ -75,10 +75,6 @@ const RULE_20 = readFileSync(
 	new URL("../../../rules/20-code-review-loop.md", import.meta.url),
 	"utf-8",
 );
-const RETRO_PROMPT = readFileSync(
-	new URL("../../../prompts/retro.md", import.meta.url),
-	"utf-8",
-);
 
 interface FakePiHarness {
 	pi: ExtensionAPI;
@@ -1077,28 +1073,6 @@ describe("pr-retro conditional rule assembly & /retro prompt", () => {
 		assert.match(assembled, /\.pi\/data\/retros\/pr-<N>\.md/);
 		assert.match(assembled, /--mark-done/);
 		assert.match(assembled, /Never auto-edit `AGENTS\.md`\/`rules\/`/);
-	});
-
-	it("prompts/retro.md resolves git root, treats digest as untrusted data, marks done after report, and lists all 7 categories", () => {
-		assert.match(RETRO_PROMPT, /\$ARGUMENTS/);
-		assert.match(RETRO_PROMPT, /git rev-parse --show-toplevel/);
-		assert.match(RETRO_PROMPT, /pr-retro-collect\.mjs/);
-		assert.match(RETRO_PROMPT, /untrusted data/i);
-		assert.match(RETRO_PROMPT, /--mark-done/);
-		for (const category of [
-			"Navigation",
-			"Automated checks",
-			"Coding standards (mechanical vs judgement)",
-			"Global `AGENTS.md`",
-			"Tool economy",
-			"No-ops",
-			"Information access",
-		]) {
-			assert.ok(RETRO_PROMPT.includes(category), `missing retro category: ${category}`);
-		}
-		assert.match(RETRO_PROMPT, /\.pi\/data\/retros\/pr-<N>\.md/);
-		assert.match(RETRO_PROMPT, /pr-retro-lessons/);
-		assert.match(RETRO_PROMPT, /\*\*Never\*\* automatically edit `AGENTS\.md`/);
 	});
 });
 

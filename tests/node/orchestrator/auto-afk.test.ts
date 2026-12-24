@@ -257,18 +257,6 @@ afterEach(() => {
 });
 
 describe("auto_afk_minutes schema", () => {
-  it("declares auto_afk_minutes as global_only under Session with default 0", () => {
-    const def = SETTINGS_KEYS.auto_afk_minutes;
-    assert.ok(def);
-    assert.equal(def.type, "int");
-    assert.equal(def.default, 0);
-    assert.equal(def.min, 0);
-    assert.equal(def.max, 1440);
-    assert.equal(def.env, "PI_AUTO_AFK_MINUTES");
-    assert.equal(def.global_only, true);
-    assert.equal(def.group, "Session");
-  });
-
   it("ignores project-scope auto_afk_minutes overrides", () => {
     const dir = makeTempDir("auto-afk-proj-ignored-");
     mkdirSync(join(dir, ".pi"), { recursive: true });

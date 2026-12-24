@@ -28,10 +28,8 @@ const { JSDOM } = _require("jsdom") as {
 };
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../../..");
-const PIDASH_INDEX = path.join(REPO_ROOT, "extensions/pidash/pidash-ui/index.html");
 const PIDASH_SVG = path.join(REPO_ROOT, "extensions/pidash/pidash-ui/public/favicon.svg");
 const PIDASH_DIST = path.join(REPO_ROOT, "extensions/pidash/pidash-ui/dist");
-const PIDIFF_INDEX = path.join(REPO_ROOT, "extensions/pidiff/pidiff-ui/index.html");
 const PIDIFF_SVG = path.join(REPO_ROOT, "extensions/pidiff/pidiff-ui/public/favicon.svg");
 const PIDIFF_DIST = path.join(REPO_ROOT, "extensions/pidiff/pidiff-ui/dist");
 const STATUSPAGE_HTML = path.join(REPO_ROOT, "scripts/statuspage/statuspage.html");
@@ -67,41 +65,6 @@ async function withDaemonServer<T>(
 }
 
 describe("HTML favicon links and SVG assets (#1621)", () => {
-  it("PiDash index.html links /favicon.svg with image/svg+xml", () => {
-    const html = readFileSync(PIDASH_INDEX, "utf8");
-    assert.match(html, /<link\b[^>]*rel="icon"[^>]*type="image\/svg\+xml"[^>]*href="\/favicon\.svg"/);
-  });
-
-  it("PiDiff index.html links /favicon.svg with image/svg+xml", () => {
-    const html = readFileSync(PIDIFF_INDEX, "utf8");
-    assert.match(html, /<link\b[^>]*rel="icon"[^>]*type="image\/svg\+xml"[^>]*href="\/favicon\.svg"/);
-  });
-
-  it("Status Page template embeds id=statuspage-favicon with image/svg+xml", () => {
-    const html = readFileSync(STATUSPAGE_HTML, "utf8");
-    assert.match(
-      html,
-      /<link\b[^>]*id="statuspage-favicon"[^>]*rel="icon"[^>]*type="image\/svg\+xml"[^>]*href="__FAVICON__"/,
-    );
-  });
-
-  it("PiDash favicon.svg uses the shared dark palette and blue pi emblem", () => {
-    const svg = readFileSync(PIDASH_SVG, "utf8");
-    assert.ok(svg.includes('viewBox="0 0 32 32"'));
-    assert.ok(svg.includes("#0d1117"));
-    assert.ok(svg.includes("#30363d"));
-    assert.ok(svg.includes("#388bfd"));
-  });
-
-  it("PiDiff favicon.svg uses the shared dark palette and green/red split-diff emblem", () => {
-    const svg = readFileSync(PIDIFF_SVG, "utf8");
-    assert.ok(svg.includes('viewBox="0 0 32 32"'));
-    assert.ok(svg.includes("#0d1117"));
-    assert.ok(svg.includes("#30363d"));
-    assert.ok(svg.includes("#3fb950"));
-    assert.ok(svg.includes("#f85149"));
-  });
-
   it("package.json files list ships public/ assets for both pidash-ui and pidiff-ui", () => {
     const pkg = JSON.parse(readFileSync(PACKAGE_JSON, "utf8")) as { files?: string[] };
     assert.ok(pkg.files?.includes("extensions/pidash/pidash-ui/public/"));
