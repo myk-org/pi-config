@@ -30,11 +30,13 @@ commands_pre = [
 # root Node, pi-docsite browser-asset (jsdom), and pi-sidecar TypeScript test
 # suites. Uses `node --import tsx` with bounded concurrency to avoid tsx wrapper
 # / container worker contention.
+# The guarded runner keeps tests away from real resources, here as in the commit
+# hooks. The spec reporter lists failed tests last, where a shortened CI log keeps them.
 commands = [
   ["npm", "run", "check:arch"],
   ["npm", "run", "check:test-isolation"],
   ["npm", "run", "typecheck"],
-  ["sh", "-c", "if ! node -e 'Array.from(new Intl.Segmenter().segment(\"hi 👋\"))' 2>/dev/null; then ICU_DAT=$(node -p \"'icudt' + process.versions.icu.split('.')[0] + (require('node:os').endianness() === 'LE' ? 'l' : 'b') + '.dat'\"); test -f \"{env_dir}/icu/node_modules/full-icu/$ICU_DAT\" && export NODE_ICU_DATA=\"{env_dir}/icu/node_modules/full-icu\"; fi; node --import tsx --test --test-concurrency=4 'tests/node/**/*.test.ts'"],
-  ["node", "--import", "tsx", "--test", "--test-concurrency=4", "packages/pi-docsite/tests/js/**/*.test.ts"],
-  ["sh", "-c", "if ! node -e 'Array.from(new Intl.Segmenter().segment(\"hi 👋\"))' 2>/dev/null; then ICU_DAT=$(node -p \"'icudt' + process.versions.icu.split('.')[0] + (require('node:os').endianness() === 'LE' ? 'l' : 'b') + '.dat'\"); test -f \"{env_dir}/icu/node_modules/full-icu/$ICU_DAT\" && export NODE_ICU_DATA=\"{env_dir}/icu/node_modules/full-icu\"; fi; node --import tsx --test --test-concurrency=4 'packages/pi-sidecar/tests/test_ts/*.test.ts'"],
+  ["sh", "-c", "if ! node -e 'Array.from(new Intl.Segmenter().segment(\"hi 👋\"))' 2>/dev/null; then ICU_DAT=$(node -p \"'icudt' + process.versions.icu.split('.')[0] + (require('node:os').endianness() === 'LE' ? 'l' : 'b') + '.dat'\"); test -f \"{env_dir}/icu/node_modules/full-icu/$ICU_DAT\" && export NODE_ICU_DATA=\"{env_dir}/icu/node_modules/full-icu\"; fi; node scripts/run-guarded-tests.mjs node --import tsx --test --test-reporter=spec --test-concurrency=4 'tests/node/**/*.test.ts'"],
+  ["node", "scripts/run-guarded-tests.mjs", "node", "--import", "tsx", "--test", "--test-reporter=spec", "--test-concurrency=4", "packages/pi-docsite/tests/js/**/*.test.ts"],
+  ["sh", "-c", "if ! node -e 'Array.from(new Intl.Segmenter().segment(\"hi 👋\"))' 2>/dev/null; then ICU_DAT=$(node -p \"'icudt' + process.versions.icu.split('.')[0] + (require('node:os').endianness() === 'LE' ? 'l' : 'b') + '.dat'\"); test -f \"{env_dir}/icu/node_modules/full-icu/$ICU_DAT\" && export NODE_ICU_DATA=\"{env_dir}/icu/node_modules/full-icu\"; fi; node scripts/run-guarded-tests.mjs node --import tsx --test --test-reporter=spec --test-concurrency=4 'packages/pi-sidecar/tests/test_ts/*.test.ts'"],
 ]
