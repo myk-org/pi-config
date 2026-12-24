@@ -1492,11 +1492,9 @@ export PI_PROJECT_TMP_MAX_SIZE=4G
 }
 ```
 
-## Session Spill, Blob Externalization, and Pre-Compaction Elision Keys
+## Session Spill and Blob Externalization Keys
 
-Long-running sessions keep session `.jsonl` files lean by spilling oversized text `tool_result` outputs to `<sessionFile-without-.jsonl>/local/<N>.log` (falling back to `.pi/tmp/session-local/<sessionId>/` when running with `--no-session`), externalizing oversized or repeated image blocks into the content-addressed store `~/.pi/blobs/<sha256>` (plus a typed `.ext` sidecar when the MIME type is known), and mechanically eliding older bulky `toolResult` text blocks before full LLM compaction when context usage crosses a high-water threshold.
-
-Elision never rewrites user messages, assistant prose, thinking/reasoning blocks, images, small tool results, or turns inside the protected recent window; every elided block links to a recoverable spill file (reusing an existing spill file when already spilled) and preserves tool-call / tool-result pairing. Ordinary turns below the high-water threshold are never mutated so provider prompt caches stay intact.
+Long-running sessions keep session `.jsonl` files lean by spilling oversized text `tool_result` outputs to `<sessionFile-without-.jsonl>/local/<N>.log` (falling back to `.pi/tmp/session-local/<sessionId>/` when running with `--no-session`) and externalizing oversized or repeated image blocks into the content-addressed store `~/.pi/blobs/<sha256>` (plus a typed `.ext` sidecar when the MIME type is known).
 
 ### `session_spill_enabled`
 
@@ -1522,35 +1520,11 @@ Elision never rewrites user messages, assistant prose, thinking/reasoning blocks
 |---|---|---|---|---|---|
 | `session_kept_images` | integer `0`-`32` | `4` | `PI_SESSION_KEPT_IMAGES` | Post-batch target count of most recent `toolResult` image blocks kept in provider-bound context. | Prunes older `toolResult` image blocks in discrete batches in the `context` hook for prompt-cache stability: once live images reach `N + batchSlack` (where `batchSlack = min(4, max(2, N))`), the oldest excess images are replaced with `"An earlier image was removed from context. Take a new screenshot or read the file again if you need it."` back down to `N` (so up to `N + batchSlack - 1` live images may appear transiently between batch steps — e.g. up to 7 at default `4`, or 35 at `32`), and prior placeholders replay bit-for-bit until `session_kept_images` changes or the session resets. Never mutates the on-disk session JSONL or touches user-attached images. Setting `0` disables image pruning and keeps all images. |
 
-### `pre_compaction_elision`
-
-| Parameter | Type | Default | Environment variable | Description | Effect |
-|---|---|---|---|---|---|
-| `pre_compaction_elision` | boolean | `true` | `PI_PRE_COMPACTION_ELISION` | Enable deterministic zero-LLM-cost elision of old bulky tool results before compaction. | Commits `context_edit` drafts at `turn_end` (before Pi's automatic compaction threshold checks) and guards `context` once usage crosses `pre_compaction_elision_threshold_pct`, reclaiming headroom without an LLM compaction call. |
-
-### `pre_compaction_elision_threshold_pct`
-
-| Parameter | Type | Default | Environment variable | Description | Effect |
-|---|---|---|---|---|---|
-| `pre_compaction_elision_threshold_pct` | integer `30`-`95` | `70` | `PI_PRE_COMPACTION_ELISION_THRESHOLD_PCT` | High-water context usage percentage that triggers elision. | Below this threshold (with no prior elisions), the `context` hook returns without modifying messages. At or above it, trimming waits until one pass can free at least 10% of the context, then trims everything eligible at once, because each pass re-sends the conversation at the uncached price. From 90% usage the 10% rule no longer applies. Keep this value no higher than `auto_compact_threshold_pct` when that is set, or LLM compaction usually runs first; Pi warns at startup otherwise. |
-
-### `pre_compaction_elision_keep_turns`
-
-| Parameter | Type | Default | Environment variable | Description | Effect |
-|---|---|---|---|---|---|
-| `pre_compaction_elision_keep_turns` | integer `1`-`50` | `6` | `PI_PRE_COMPACTION_ELISION_KEEP_TURNS` | Number of most recent user turns kept completely intact. | Every assistant/tool exchange inside the last N user turns is never elided below 90% usage; once usage reaches both `pre_compaction_elision_threshold_pct` and `90%` emergency high-water pressure, the protected window tightens to the latest 1 user turn (and at most the last 2 assistant steps inside a single long multi-step turn) to reclaim headroom from older tool outputs during long runs. |
-
-### `pre_compaction_elision_min_chars`
-
-| Parameter | Type | Default | Environment variable | Description | Effect |
-|---|---|---|---|---|---|
-| `pre_compaction_elision_min_chars` | integer `200`-`500000` | `2000` | `PI_PRE_COMPACTION_ELISION_MIN_CHARS` | Minimum character length for an older `toolResult` text block to be elided. | Smaller older tool results stay inline untouched. |
-
 ### `auto_compact_threshold_pct`
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `auto_compact_threshold_pct` | integer `0` or `20`-`99` | `0` | `PI_AUTO_COMPACT_THRESHOLD_PCT` | Opt-in context window usage percentage that triggers LLM auto-compaction on `agent_settled`. | `0` disables percentage-based auto-compaction and leaves Pi's default token reserve (`compaction.reserveTokens`) in charge. Values `20`-`99` trigger `ctx.compact()` on `agent_settled` (Pi's final settled boundary after mechanical `pre_compaction_elision` runs on `turn_end` and any retries or queued follow-ups finish) whenever context usage reaches `>= N%`, skipping aborted runs, oneshot runs (`pi -p` / `--mode json`), and subagent children (`PI_SUBAGENT_CHILD=1`), deferring and logging `auto_compact_deferred_pending_messages` while pending follow-up/steering messages exist until they drain, and suppressing immediate repeat attempts until usage drops below the threshold, grows by at least 10 percentage points above the post-compaction floor, or the session resets. Separately, a fail-soft compaction input-budget guard (`compaction-guard.ts`) runs on `session_before_compact` across all triggers (`manual`, `threshold`, `overflow`) to keep summarization payloads within a safe input budget (`<= 65%` of `contextWindow`) so output/thinking tokens are never starved. Values `1`-`19`, `<0`, `>99`, and non-integers are rejected. |
+| `auto_compact_threshold_pct` | integer `0` or `20`-`99` | `0` | `PI_AUTO_COMPACT_THRESHOLD_PCT` | Opt-in context window usage percentage that triggers LLM auto-compaction on `agent_settled`. | `0` disables percentage-based auto-compaction and leaves Pi's default token reserve (`compaction.reserveTokens`) in charge. Values `20`-`99` trigger `ctx.compact()` on `agent_settled` (Pi's final settled boundary after any retries or queued follow-ups finish) whenever context usage reaches `>= N%`, skipping aborted runs, oneshot runs (`pi -p` / `--mode json`), and subagent children (`PI_SUBAGENT_CHILD=1`), deferring and logging `auto_compact_deferred_pending_messages` while pending follow-up/steering messages exist until they drain, and suppressing immediate repeat attempts until usage drops below the threshold, grows by at least 10 percentage points above the post-compaction floor, or the session resets. Separately, a fail-soft compaction input-budget guard (`compaction-guard.ts`) runs on `session_before_compact` across all triggers (`manual`, `threshold`, `overflow`) to keep summarization payloads within a safe input budget (`<= 65%` of `contextWindow`) so output/thinking tokens are never starved. Values `1`-`19`, `<0`, `>99`, and non-integers are rejected. |
 
 ### `auto_afk_minutes`
 
@@ -1570,10 +1544,6 @@ Elision never rewrites user messages, assistant prose, thinking/reasoning blocks
   "session_spill_threshold_chars": 50000,
   "session_blob_externalize": true,
   "session_kept_images": 4,
-  "pre_compaction_elision": true,
-  "pre_compaction_elision_threshold_pct": 70,
-  "pre_compaction_elision_keep_turns": 6,
-  "pre_compaction_elision_min_chars": 2000,
   "auto_compact_threshold_pct": 0,
   "auto_afk_minutes": 0,
   "discord_ask_delay_minutes": 1

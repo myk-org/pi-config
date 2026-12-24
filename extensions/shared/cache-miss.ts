@@ -22,8 +22,6 @@ const MAX_RESULTS = 1_000;
 interface MessageHash {
   role: string;
   hash: string;
-  /** Holds a tool result that context trimming replaced by a pointer. */
-  trimmed: boolean;
 }
 
 export interface RequestSnapshot {
@@ -97,7 +95,6 @@ function hashMessage(message: any): MessageHash {
   return {
     role: String(message?.role ?? message?.type ?? "unknown").replace(/[^\w-]/g, "").slice(0, 32),
     hash: digest(text),
-    trimmed: text.includes("[toolResult elided:"),
   };
 }
 
@@ -136,9 +133,7 @@ export function firstDifference(previous: RequestSnapshot, next: RequestSnapshot
   if (section) return `section:${section}`;
   const index = previous.messages.findIndex((message, i) => message.hash !== next.messages[i]?.hash);
   if (index === -1) return null;
-  const changed = next.messages[index];
-  if (changed?.trimmed && !previous.messages[index]!.trimmed) return "trimming";
-  return `message:${(changed ?? previous.messages[index]!).role}`;
+  return `message:${(next.messages[index] ?? previous.messages[index]!).role}`;
 }
 
 /** Survives `/reload`, which is one of the events worth measuring. */
@@ -213,7 +208,7 @@ export function finishRequest(sessionId: string, usage: RequestUsage): CacheResu
   log.info("prompt_cache_miss", {
     sessionId,
     cause,
-    ...(difference?.startsWith("message:") || difference === "trimming" ? { messageIndex: index } : {}),
+    ...(difference?.startsWith("message:") ? { messageIndex: index } : {}),
     messages: current.messages.length,
     uncachedTokens: inputTokens - cacheRead,
     inputTokens,
