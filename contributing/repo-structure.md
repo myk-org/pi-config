@@ -205,6 +205,7 @@ pi-config/
 │   │   ├── chat/                    # Platform-neutral chat bridge (`chat-events.ts`, `chat-bridge.ts`, `chat-redact.ts`, `chat-format.ts`, `chat-prompts.ts`, `chat-attachments.ts`, `chat-picker.ts`, `chat-sessions.ts`, `chat-state.ts`, `chat-types.ts`)
 │   │   ├── tool-namespaces.ts       # Shared Pi 1.6 ToolNamespace definitions (memory, coms, tasks, trail, runtime) and read-only annotation constant
 │   │   ├── compact-message-renderer.ts # Shared compact 1-line / Ctrl+O expandable TUI message renderer primitives (`extractSummaryLine`, `createCompactOneLineComponent`, `createExpandedCustomBox`)
+│   │   ├── cache-miss.ts            # Hash-only request snapshots that name the cause of a prompt-cache miss (#2093)
 │   │   ├── tui-tooltip.ts           # Shared zero-dep floating TUI hover/click-pin tooltip controller (`TuiTooltipController`, `renderTooltipBox`, `wrapHoverPreview`) with Kitty/iTerm2 inline image support & cleanup backed by Pi non-capturing overlays (#1614, #1822)
 │   │   ├── qr-unicode.ts            # Shared zero-dep QR Code Byte-mode encoder (ECC Level L, Versions 1–6, GF(256) 0x11d RS, BCH(15,5), 8-mask) with Unicode half-block ANSI and grayscale PNG renderers (#1614, #1822)
 │   │   ├── lan-host.ts              # Shared daemon bind-address validator (`parseBindAddress`), LAN IPv4 discovery (`resolveLanIpv4`), and reachable-URL builder (`resolveReachableUrl`) used by daemon servers, Discord bot, and footer QR tooltips (#1614)

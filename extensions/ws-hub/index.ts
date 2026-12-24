@@ -33,6 +33,7 @@ import {
 import { hasInteractiveTui, isHeadlessChildSession, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
+import { finishRequest, noteHistoryRewrite, recordRequest, type CacheResult } from "../shared/cache-miss.js";
 import { resolvePiAgentDir } from "../shared/pi-agent-dir.js";
 import { parseRemoteWsUrl } from "../shared/remote-machines.js";
 import {
@@ -576,6 +577,9 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
   let pendingReloadIdleSinceMs: number | null = null;
   const syncedUsageEntryIds = new Map<string, Set<string>>();
   const messageUsageEntryIds = new WeakMap<object, string>();
+  /** Prompt-cache results by usage entry id, so a later resync still carries them. */
+  const cacheResults = new Map<string, CacheResult>();
+  const MAX_CACHE_RESULTS = 1_000;
   let hubUsageCapability = false;
   const MAX_USAGE_SYNC_BATCH = 200;
 
@@ -706,6 +710,8 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     // Explicit `type: "usage"` entries carry their own kind (decision, cron,
     // etc.); message turns derive assistant/peer in the hub from `isPeer`.
     if (explicitKind) record.kind = explicitKind;
+    const cacheResult = cacheResults.get(entryId);
+    if (cacheResult) record.cacheResult = cacheResult;
     return record;
   }
 
@@ -2004,14 +2010,35 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     }
   });
 
+  /** Run cache bookkeeping; it must never disturb a request. */
+  function trackCache<T>(ctx: any, track: (sessionId: string) => T): T | null {
+    try {
+      const sessionId = activeSessionId || resolveCtxSessionId(ctx);
+      return sessionId ? track(sessionId) : null;
+    } catch (err: any) {
+      log.warn("pi_ws_cache_tracking_failed", { error: err?.message ?? String(err) });
+      return null;
+    }
+  }
+  pi.on("before_provider_request", (event, ctx) => {
+    trackCache(ctx, (sessionId) => recordRequest(sessionId, event.payload, `${ctx.model?.provider}/${ctx.model?.id}`));
+  });
+  pi.on("session_compact", (_event, ctx) => { trackCache(ctx, (sessionId) => noteHistoryRewrite(sessionId, "compaction")); });
+  pi.on("session_tree", (_event, ctx) => { trackCache(ctx, (sessionId) => noteHistoryRewrite(sessionId, "branch")); });
+
   pi.on("message_end", (event: any, ctx: any) => {
     const message = event?.message;
     if (!message || message.role !== "assistant" || !message.usage) return;
     const sessionId = activeSessionId || resolveCtxSessionId(ctx);
     if (!sessionId) return;
+    const cacheResult = trackCache(ctx, () => finishRequest(sessionId, message.usage));
 
     const emitForEntry = (entryId: string): void => {
       if (!entryId) return;
+      if (cacheResult) {
+        if (cacheResults.size >= MAX_CACHE_RESULTS) cacheResults.delete(cacheResults.keys().next().value!);
+        cacheResults.set(entryId, cacheResult);
+      }
       messageUsageEntryIds.set(message, entryId);
       const record = buildUsageRecord(ctx, sessionId, entryId, {
         provider: message.provider,

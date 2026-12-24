@@ -45,6 +45,15 @@ export interface UsageKindRow {
   share_pct: number;
 }
 
+export interface UsageCacheMisses {
+  /** Turns with an earlier request to compare against. */
+  judged: number;
+  misses: number;
+  miss_pct: number;
+  uncached_tokens: number;
+  causes: Array<{ cause: string; misses: number; uncached_tokens: number }>;
+}
+
 export interface UsageSessionRow {
   session_key?: string;
   session_id: string;
@@ -67,6 +76,7 @@ export interface UsageSessionRow {
   cache_hit_pct: number;
   models: UsageModelRow[];
   kinds?: UsageKindRow[];
+  cache_misses?: UsageCacheMisses;
 }
 
 export interface UsageProjectRow {
@@ -85,6 +95,7 @@ export interface UsageProjectRow {
   last_ts: string;
   models: UsageModelRow[];
   kinds?: UsageKindRow[];
+  cache_misses?: UsageCacheMisses;
   sessions: UsageSessionRow[];
 }
 
@@ -117,6 +128,7 @@ export interface UsageApiResponse {
   };
   models: UsageModelRow[];
   kinds?: UsageKindRow[];
+  cache_misses?: UsageCacheMisses;
   projects: UsageProjectRow[];
 }
 
@@ -352,6 +364,15 @@ function formatTotalsCopy(scopeTitle: string, rangeLabel: string, t: ScopedTotal
     `Cache Hit: ${t.cache_hit_pct.toFixed(1)}%`,
     `Activity: ${t.turns} turns, ${t.sessions} sessions, ${t.projects} projects`,
   ].join("\n");
+}
+
+function formatCacheMissesCopy(misses: UsageCacheMisses | undefined): string[] {
+  if (!misses?.judged) return [];
+  return [
+    "",
+    `Cache Misses: ${misses.misses} of ${misses.judged} turns (${misses.miss_pct.toFixed(1)}%)`,
+    ...misses.causes.map((c) => `${c.cause}: ${c.misses} | ${c.uncached_tokens.toLocaleString()} uncached tok`),
+  ];
 }
 
 function formatModelsCopy(models: UsageModelRow[]): string {
@@ -779,6 +800,7 @@ export function UsagePanel({ session, notify }: Props) {
         totals,
         models: activeSession?.models ?? [],
         kinds: activeSession?.kinds ?? [],
+        cacheMisses: activeSession?.cache_misses,
       };
     }
     if (selectedProjectKey) {
@@ -802,6 +824,7 @@ export function UsagePanel({ session, notify }: Props) {
         totals,
         models: activeProject?.models ?? [],
         kinds: activeProject?.kinds ?? [],
+        cacheMisses: activeProject?.cache_misses,
       };
     }
     return {
@@ -809,6 +832,7 @@ export function UsagePanel({ session, notify }: Props) {
       totals: data.totals,
       models: data.models,
       kinds: data.kinds ?? [],
+      cacheMisses: data.cache_misses,
     };
   }, [data, selectedProjectKey, selectedSessionId, activeProject, activeSession, projectDisplayName, sessionDisplayName]);
 
@@ -974,6 +998,7 @@ export function UsagePanel({ session, notify }: Props) {
       ].filter(Boolean);
       return [
         formatTotalsCopy(scoped.scopeTitle, activeRangeLabel, scoped.totals),
+        ...formatCacheMissesCopy(scoped.cacheMisses),
         "",
         ...metaLines,
         "",
@@ -986,6 +1011,7 @@ export function UsagePanel({ session, notify }: Props) {
       const sessions = activeProject?.sessions ?? [];
       return [
         formatTotalsCopy(scoped.scopeTitle, activeRangeLabel, scoped.totals),
+        ...formatCacheMissesCopy(scoped.cacheMisses),
         "",
         `Models (${scoped.models.length}):`,
         formatModelsCopy(scoped.models),
@@ -997,6 +1023,7 @@ export function UsagePanel({ session, notify }: Props) {
     }
     return [
       formatTotalsCopy(scoped.scopeTitle, activeRangeLabel, scoped.totals),
+      ...formatCacheMissesCopy(scoped.cacheMisses),
       "",
       `Models (${scoped.models.length}):`,
       formatModelsCopy(scoped.models),
@@ -1371,6 +1398,27 @@ export function UsagePanel({ session, notify }: Props) {
                   <span className="text-muted-foreground">Cache Hit %</span>
                   <span>{scoped.totals.cache_hit_pct.toFixed(1)}%</span>
                 </div>
+                {scoped.cacheMisses && scoped.cacheMisses.judged > 0 && (
+                  <div data-testid="usage-cache-misses" className="space-y-0.5">
+                    <div className="flex justify-between gap-2">
+                      <span className="text-muted-foreground" title="Turns where most of the repeated input was not cached">
+                        Cache Misses
+                      </span>
+                      <span>
+                        {scoped.cacheMisses.misses.toLocaleString()} of {scoped.cacheMisses.judged.toLocaleString()} turns (
+                        {scoped.cacheMisses.miss_pct.toFixed(1)}%)
+                      </span>
+                    </div>
+                    {scoped.cacheMisses.causes.slice(0, 5).map((c) => (
+                      <div key={c.cause} className="flex justify-between gap-2 pl-3 text-muted-foreground">
+                        <span className="break-all">{c.cause}</span>
+                        <span className="shrink-0">
+                          {c.misses.toLocaleString()} · {fmtTok(c.uncached_tokens)} tok
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
                 <div className="flex justify-between gap-2">
                   <span className="text-muted-foreground">Turns / Sessions / Projects</span>
                   <span>

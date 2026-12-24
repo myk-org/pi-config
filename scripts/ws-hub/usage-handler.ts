@@ -48,6 +48,8 @@ export interface UsageRecordInput {
   isPeer?: boolean;
   parentSessionId?: string;
   kind?: string;
+  /** `hit`, or why most of the repeated input was not cached; absent when it was not judged. */
+  cacheResult?: string;
   reasoningTokens?: number;
   totalTokens?: number;
 }
@@ -245,6 +247,7 @@ function normalizeRecord(
   const totalTokens = reportedTotal > 0 ? reportedTotal : inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
   const rawCost = obj.costUsd ?? obj.cost_usd ?? (safeJsonParse(obj.cost)?.total);
   const costUsd = finiteCost(rawCost);
+  const cacheResult = cleanString(obj.cacheResult, 64);
 
   return {
     sessionId,
@@ -261,6 +264,7 @@ function normalizeRecord(
     reasoningTokens,
     totalTokens,
     costUsd,
+    cacheResult: /^[a-z]+(:[\w-]+)?$/.test(cacheResult) ? cacheResult : "",
     cwd,
     project,
     sessionName,
@@ -452,6 +456,9 @@ function initSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_indexed_files_project_key ON indexed_files(project_key);
     CREATE INDEX IF NOT EXISTS idx_indexed_files_session_id ON indexed_files(session_id);
   `);
+  if (!tableColumns(db, "usage_events").has("cache_result")) {
+    db.exec("ALTER TABLE usage_events ADD COLUMN cache_result TEXT NOT NULL DEFAULT ''");
+  }
 }
 
 function resolveDbPath(opts: UsageHandlerOptions): string {
@@ -615,6 +622,44 @@ function cutoffDayForPeriod(period: UsagePeriod, nowMs: number): string | null {
   return `${String(local.getFullYear()).padStart(4, "0")}-${String(local.getMonth() + 1).padStart(2, "0")}-${String(local.getDate()).padStart(2, "0")}`;
 }
 
+export interface CacheMissCause {
+  cause: string;
+  misses: number;
+  uncached_tokens: number;
+}
+
+interface CacheResultRow {
+  file_path: string;
+  result: string;
+  turns: number;
+  uncached: number;
+}
+
+/** Prompt-cache misses of the turns that were judged, most expensive cause first. */
+function summarizeCacheResults(rows: readonly CacheResultRow[]) {
+  let judged = 0;
+  const byCause = new Map<string, CacheMissCause>();
+  for (const { result, turns, uncached } of rows) {
+    judged += turns;
+    if (result === "hit") continue;
+    const cause = byCause.get(result) ?? { cause: result, misses: 0, uncached_tokens: 0 };
+    cause.misses += turns;
+    cause.uncached_tokens += uncached;
+    byCause.set(result, cause);
+  }
+  const causes = [...byCause.values()].sort(
+    (a, b) => b.uncached_tokens - a.uncached_tokens || b.misses - a.misses || a.cause.localeCompare(b.cause),
+  );
+  const misses = causes.reduce((sum, row) => sum + row.misses, 0);
+  return {
+    judged,
+    misses,
+    miss_pct: judged > 0 ? Math.round((1000 * misses) / judged) / 10 : 0,
+    uncached_tokens: causes.reduce((sum, row) => sum + row.uncached_tokens, 0),
+    causes,
+  };
+}
+
 function emptyUsagePayload(period: UsagePeriod | "custom", from: string | null, to: string | null, nowMs: number) {
   return {
     period,
@@ -636,6 +681,7 @@ function emptyUsagePayload(period: UsagePeriod | "custom", from: string | null, 
       sessions: 0,
       projects: 0,
     },
+    cache_misses: summarizeCacheResults([]),
     models: [] as unknown[],
     kinds: [] as unknown[],
     projects: [] as unknown[],
@@ -1017,6 +1063,19 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
       return denom > 0 ? Math.round((1000 * cr) / denom) / 10 : 0;
     };
 
+    const cacheRows = database
+      .prepare(
+        `
+        SELECT b.file_path AS file_path, b.cache_result AS result, COUNT(*) AS turns,
+          TOTAL(b.input_tokens + b.cache_write_tokens) AS uncached
+        FROM usage_events b
+        JOIN indexed_files f ON f.path = b.file_path
+        ${whereSql ? `${whereSql} AND` : "WHERE"} b.cache_result <> ''
+        GROUP BY b.file_path, b.cache_result
+        `,
+      )
+      .all(...sqlParams) as unknown as CacheResultRow[];
+
     const projectsOut: Array<Record<string, unknown>> = [];
     let totalSessions = 0;
     for (const proj of projects.values()) {
@@ -1045,6 +1104,7 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
           cache_write_tokens: sess.cache_write_tokens,
           reasoning_tokens: sess.reasoning_tokens,
           cache_hit_pct: cacheHit(sess.input_tokens, sess.cache_read_tokens, sess.cache_write_tokens),
+          cache_misses: summarizeCacheResults(cacheRows.filter((row) => row.file_path === filePath)),
           models: finalizeModels(sess.models, sCost, sess.total_tokens),
           kinds: finalizeKinds(sess.kinds, sCost, sess.total_tokens),
         });
@@ -1071,6 +1131,7 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
         cache_write_tokens: proj.cache_write_tokens,
         reasoning_tokens: proj.reasoning_tokens,
         cache_hit_pct: cacheHit(proj.input_tokens, proj.cache_read_tokens, proj.cache_write_tokens),
+        cache_misses: summarizeCacheResults(cacheRows.filter((row) => proj.sessions.has(row.file_path))),
         turns: proj.turns,
         sessions_count: sessionsOut.length,
         last_ts: proj.last_ts,
@@ -1100,6 +1161,7 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
       sessions: totalSessions,
       projects: projectsOut.length,
     };
+    payload.cache_misses = summarizeCacheResults(cacheRows);
     payload.models = finalizeModels(globalModels, totalCostRounded, totalTokens);
     payload.kinds = finalizeKinds(globalKinds, totalCostRounded, totalTokens);
     payload.projects = projectsOut;
@@ -1135,8 +1197,8 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
           session_id, entry_id, file_path, ts, day, provider, model, kind,
           input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
           reasoning_tokens, total_tokens, cost_usd, cwd, project, session_name,
-          is_peer, parent_session_id, machine, remote, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          is_peer, parent_session_id, machine, remote, created_at, cache_result
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       const selectState = database.prepare(
         "SELECT file_path, legacy_cutoff_ms FROM usage_session_state WHERE session_id = ?",
@@ -1247,6 +1309,7 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
           machine,
           remote,
           new Date(nowMs).toISOString(),
+          rec.cacheResult ?? "",
         );
         if (Number(result.changes) === 0) {
           duplicates++;

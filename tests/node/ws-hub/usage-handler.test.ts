@@ -271,6 +271,34 @@ describe("pi-ws-server usage handler", () => {
     }
   });
 
+  it("reports the cache miss rate and causes for the selected period", () => {
+    const handler = createUsageHandler({ dbPath: path.join(makeTmpDir("usage-handler-cache-"), "usage.db") });
+    try {
+      const turn = (entryId: string, cacheResult: string | undefined, inputTokens: number) =>
+        baseRecord({ entryId, cacheResult, inputTokens, cacheWriteTokens: 0 }) as any;
+      handler.ingestRecords(
+        [turn("a", undefined, 1), turn("b", "hit", 1), turn("c", "hit", 1), turn("d", "tools", 500), turn("e", "section:rules", 900), turn("f", "<script>", 1)],
+        { sessionId: "sess-usage-1" },
+      );
+      const expected = {
+        judged: 4,
+        misses: 2,
+        miss_pct: 50,
+        uncached_tokens: 1400,
+        causes: [
+          { cause: "section:rules", misses: 1, uncached_tokens: 900 },
+          { cause: "tools", misses: 1, uncached_tokens: 500 },
+        ],
+      };
+      const payload = handler.queryUsage({ period: "all" }) as any;
+      assert.deepEqual(payload.cache_misses, expected);
+      assert.deepEqual(payload.projects[0].cache_misses, expected);
+      assert.deepEqual(payload.projects[0].sessions[0].cache_misses, expected);
+    } finally {
+      handler.close?.();
+    }
+  });
+
   it("preserves historical indexed_files rows and appends new usage to the same session", () => {
     const tmp = makeTmpDir("usage-handler-history-");
     const dbPath = path.join(tmp, "usage.db");

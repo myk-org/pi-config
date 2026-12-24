@@ -181,6 +181,22 @@ describe("pi session usage streaming", () => {
     await emit("session_shutdown", {}, ctx);
   });
 
+  it("records why a turn missed the prompt cache", async () => {
+    const { hub, emit, ctx, entries } = await setupStreamingSession();
+    const turn = async (id: string, tool: string, usage: object) => {
+      await emit("before_provider_request", { payload: { system: "s", tools: [{ name: tool }], messages: [{ role: "user", content: "hi" }] } }, ctx);
+      const message = { role: "assistant", provider: "anthropic", model: "claude-live", timestamp: Date.now(), usage, content: [] };
+      entries.push({ type: "message", id, message });
+      await emit("message_end", { message }, ctx);
+    };
+    await turn("cache-1", "read", { input: 10, cacheRead: 20_000 });
+    await turn("cache-2", "write", { input: 20_010, cacheRead: 0 });
+    const misses = () => (hub.usageHandler.queryUsage({ period: "all" }) as any).cache_misses;
+    await waitFor(() => misses().judged === 1);
+    assert.deepEqual(misses().causes, [{ cause: "tools", misses: 1, uncached_tokens: 20_010 }]);
+    await emit("session_shutdown", {}, ctx);
+  });
+
   it("emits usage.record on message_end", async () => {
     const { hub, emit, ctx, entries } = await setupStreamingSession();
     await waitFor(() => {
