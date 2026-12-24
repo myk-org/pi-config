@@ -33,6 +33,7 @@ import {
 import { hasInteractiveTui, isHeadlessChildSession, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
+import { finishRequest, getCacheResult, noteHistoryRewrite, recordRequest, storeCacheResult, type CacheResult } from "../shared/cache-miss.js";
 import { resolvePiAgentDir } from "../shared/pi-agent-dir.js";
 import { parseRemoteWsUrl } from "../shared/remote-machines.js";
 import {
@@ -577,6 +578,8 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
   let pendingReloadIdleSinceMs: number | null = null;
   const syncedUsageEntryIds = new Map<string, Set<string>>();
   const messageUsageEntryIds = new WeakMap<object, string>();
+  /** Prompt-cache results of messages whose entry id is not known yet. */
+  const messageCacheResults = new WeakMap<object, CacheResult>();
   let hubUsageCapability = false;
   const MAX_USAGE_SYNC_BATCH = 200;
 
@@ -661,7 +664,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     ctx: any,
     sessionId: string,
     entryId: string,
-    source: { provider?: unknown; model?: unknown; usage?: any; timestamp?: unknown; kind?: unknown },
+    source: { provider?: unknown; model?: unknown; usage?: any; timestamp?: unknown; kind?: unknown; message?: object },
   ): Record<string, unknown> | null {
     const usage = source.usage;
     if (!usage || typeof usage !== "object") return null;
@@ -707,6 +710,11 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     // Explicit `type: "usage"` entries carry their own kind (decision, cron,
     // etc.); message turns derive assistant/peer in the hub from `isPeer`.
     if (explicitKind) record.kind = explicitKind;
+    // Whichever event links the message to its entry first sends the record that the hub keeps.
+    const judged = source.message && messageCacheResults.get(source.message);
+    if (judged) storeCacheResult(sessionId, entryId, judged);
+    const cacheResult = judged ?? getCacheResult(sessionId, entryId);
+    if (cacheResult) record.cacheResult = cacheResult;
     return record;
   }
 
@@ -750,6 +758,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
           model: entry.message.model,
           usage: entry.message.usage,
           timestamp: entry.message.timestamp ?? entry.timestamp,
+          message: entry.message,
         });
         if (record) records.push(record);
       } else if (entry.type === "usage" && entry.usage) {
@@ -2009,11 +2018,29 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     }
   });
 
+  /** Run cache bookkeeping; it must never disturb a request. */
+  function trackCache<T>(ctx: any, track: (sessionId: string) => T): T | null {
+    try {
+      const sessionId = activeSessionId || resolveCtxSessionId(ctx);
+      return sessionId ? track(sessionId) : null;
+    } catch (err: any) {
+      log.warn("pi_ws_cache_tracking_failed", { error: err?.message ?? String(err) });
+      return null;
+    }
+  }
+  pi.on("before_provider_request", (event, ctx) => {
+    trackCache(ctx, (sessionId) => recordRequest(sessionId, event.payload, `${ctx.model?.provider}/${ctx.model?.id}`));
+  });
+  pi.on("session_compact", (_event, ctx) => { trackCache(ctx, (sessionId) => noteHistoryRewrite(sessionId, "compaction")); });
+  pi.on("session_tree", (_event, ctx) => { trackCache(ctx, (sessionId) => noteHistoryRewrite(sessionId, "branch")); });
+
   pi.on("message_end", (event: any, ctx: any) => {
     const message = event?.message;
     if (!message || message.role !== "assistant" || !message.usage) return;
     const sessionId = activeSessionId || resolveCtxSessionId(ctx);
     if (!sessionId) return;
+    const cacheResult = trackCache(ctx, () => finishRequest(sessionId, message.usage));
+    if (cacheResult) messageCacheResults.set(message, cacheResult);
 
     const emitForEntry = (entryId: string): void => {
       if (!entryId) return;
@@ -2023,6 +2050,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
         model: message.model,
         usage: message.usage,
         timestamp: message.timestamp,
+        message,
       });
       if (record) emitUsageRecord(ctx, sessionId, record);
     };
@@ -2067,6 +2095,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       model: message.model,
       usage: message.usage,
       timestamp: message.timestamp,
+      message,
     });
     if (record) emitUsageRecord(ctx, sessionId, record);
   });
