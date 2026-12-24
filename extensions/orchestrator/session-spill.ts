@@ -544,6 +544,10 @@ export function extractSpillPathFromDetails(details: unknown, blockIndex: number
   return null;
 }
 
+function hashImage(bytes: Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
 function mergeDetailsMetadata(
   existingDetails: unknown,
   spills: SpillMetadataEntry[],
@@ -637,7 +641,7 @@ export function processToolResultSpill(
     ) {
       try {
         const bytes = Buffer.from(block.data, "base64");
-        const sha256 = createHash("sha256").update(bytes).digest("hex");
+        const sha256 = hashImage(bytes);
         const isDuplicate = opts.seenImageHashes.has(sha256);
         const isOversized = bytes.length > imageThresholdBytes;
         opts.seenImageHashes.add(sha256);
@@ -694,10 +698,17 @@ export function processToolResultSpill(
   };
 }
 
+/** Hashes of the images that the model can still see, per session. */
+const seenImagesBySession = new Map<string, Set<string>>();
+
+/** An image left the model's context: the next read must return the image, not a file reference. */
+export function forgetSeenImage(sessionKey: string, image: ImageContent): void {
+  seenImagesBySession.get(sessionKey)?.delete(hashImage(Buffer.from(image.data, "base64")));
+}
+
 /** Register the `tool_result` spill & blob externalization middleware on the Pi extension API. */
 export function registerSessionSpill(pi: ExtensionAPI, options: RegisterSessionSpillOptions = {}): void {
   const log = options.log ?? defaultLog;
-  const seenImagesBySession = new Map<string, Set<string>>();
 
   const sessionKey = (ctx: any): string =>
     ctx?.sessionManager?.getSessionId?.() || "__default__";
@@ -716,6 +727,11 @@ export function registerSessionSpill(pi: ExtensionAPI, options: RegisterSessionS
     seenImagesBySession.set(key, new Set<string>());
     clearTrustedSpills(key);
     log.debug("session_spill_session_reset", { sessionKey: key });
+  });
+
+  // Compaction can remove any image from the context.
+  pi.on("session_compact", (_event, ctx) => {
+    seenImagesBySession.delete(sessionKey(ctx));
   });
 
   pi.on("session_shutdown", (_event, ctx) => {

@@ -15,6 +15,7 @@ import {
   extractSpillCountsFromText,
   extractSpillPathFromDetails,
   extractSpillPathFromText,
+  forgetSeenImage,
   formatSpillPreview,
   mimeToExt,
   registerSessionSpill,
@@ -505,6 +506,23 @@ describe("session-spill (#1420)", () => {
     assert.equal(dupBlob.reason, "duplicate");
     assert.ok(dupBlob.sidecarPath?.endsWith(".png"));
     assert.deepEqual(fs.readFileSync(dupBlob.sidecarPath), smallImgBytes);
+  });
+
+  it("returns an image again after it was removed from the context or the session was compacted", () => {
+    const { emit, ctx } = setupSpillFixture({ session_blob_externalize: true }, 64);
+    const image = { type: "image" as const, data: Buffer.from("small-png").toString("base64"), mimeType: "image/png" };
+    let reads = 0;
+    const read = () => emit("tool_result", makeToolResultEvent({ toolName: "read", toolCallId: `tc-${++reads}`, content: [image] }), ctx);
+
+    assert.equal(read(), undefined);
+    assert.match(read().content[0].text, /duplicate/);
+
+    forgetSeenImage(ctx.sessionManager.getSessionId(), image);
+    assert.equal(read(), undefined);
+    assert.match(read().content[0].text, /duplicate/);
+
+    emit("session_compact", {}, ctx);
+    assert.equal(read(), undefined);
   });
 
   it("externalizes oversized image payload on first sight", () => {

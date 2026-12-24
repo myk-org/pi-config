@@ -10,6 +10,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { ImageContent, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import { createLogger, type Logger } from "../shared/logger.js";
 import { getSetting } from "./project-settings.js";
+import { forgetSeenImage } from "./session-spill.js";
 
 const defaultLog = createLogger("orchestrator");
 
@@ -39,6 +40,8 @@ export interface PruneToolResultImagesOptions {
    * replayed bit-for-bit on subsequent turns so the cached prefix only shifts on batch steps.
    */
   prunedBlocks?: Set<string>;
+  /** Called for every image that this call removes for the first time. */
+  onPruned?: (image: ImageContent) => void;
 }
 
 export interface PruneToolResultImagesResult {
@@ -154,6 +157,7 @@ export function pruneOldToolResultImages(
         if (!nextContent) nextContent = msg.content.slice();
         nextContent[j] = { type: "text", text: PRUNED_IMAGE_PLACEHOLDER };
         prunedBlocks?.add(key);
+        options.onPruned?.(block);
         newlyPruned++;
       }
     }
@@ -218,6 +222,7 @@ export function registerToolResultImagePruning(pi: ExtensionAPI, options: { log?
       keptImages,
       batchSlack,
       prunedBlocks,
+      onPruned: (image) => forgetSeenImage(key, image),
     });
     if (!pruned.changed) return undefined;
     if (pruned.newlyPruned > 0) {
