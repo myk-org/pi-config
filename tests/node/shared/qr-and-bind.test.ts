@@ -78,6 +78,12 @@ const mockTheme = {
   strikethrough: (text: string) => text,
 } as unknown as Theme;
 
+/** Waits until `done()` holds; after the limit the test's own assertions report what is missing. */
+async function waitFor(done: () => unknown, limitMs = 5000): Promise<void> {
+  const deadline = Date.now() + limitMs;
+  while (!done() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+}
+
 describe("qr-unicode — zero-dep QR Code encoder (Versions 1–6, ECC Level L)", () => {
   const versionSamples: Array<{ version: number; size: number; payload: string }> = [
     { version: 1, size: 21, payload: "http://1.2.3.4:9" },          // 16 bytes -> V1 (max 17)
@@ -1096,7 +1102,7 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
       process.env.PI_PIDASH_BIND = "0.0.0.0";
       clearSettingsCache();
       pi.events.emit("pi-config:settings-changed", { key: "pidash_bind", cwd: tmp });
-      await new Promise((r) => setTimeout(r, 30));
+      await waitFor(() => notifications.some((n) => n.msg.includes("pidash rebound to")));
 
       assert.equal(stops, 1);
       assert.equal(spawns.length, 1);
@@ -1113,7 +1119,7 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
       process.env.PI_PIDASH_ENABLE = "false";
       clearSettingsCache();
       pi.events.emit("orchestrator:settings-changed", { key: "pidash_enable", cwd: tmp });
-      await new Promise((r) => setTimeout(r, 30));
+      await waitFor(() => stops === 2);
       assert.equal(stops, 2);
 
       await emitLifecycle("session_shutdown", {});
@@ -1158,7 +1164,7 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
       process.env.PI_WS_BIND = "0.0.0.0";
       clearSettingsCache();
       pi.events.emit("pi-config:settings-changed", { key: "pi_ws_bind", cwd: tmp });
-      await new Promise((r) => setTimeout(r, 30));
+      await waitFor(() => notifications.some((n) => n.msg.includes("pidiff rebound to")));
 
       assert.equal(stops, 1);
       assert.equal(spawns.length, 1);
@@ -1221,7 +1227,7 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
       process.env.PI_STATUSPAGE_PORT = "47333";
       clearSettingsCache();
       pi.events.emit("pi-config:settings-changed", { key: "statuspage_bind", cwd: tmp });
-      await new Promise((r) => setTimeout(r, 40));
+      await waitFor(() => notifications.some((n) => n.msg.includes("statuspage rebound to")));
 
       assert.deepEqual(stoppedPids, [4321]);
       assert.equal(spawns.length, 1);
@@ -1263,7 +1269,7 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
       });
 
       await emitLifecycle("session_start", { reason: "startup" }, ctx);
-      await new Promise((r) => setTimeout(r, 30));
+      await waitFor(() => statuses.get("9-pidash")?.includes(":19491"));
 
       const expectedUrl = resolveReachableUrl({ bind: "0.0.0.0", port: 19491 }).url;
       const qrTip = buildDaemonQrTooltip({ service: "pi-dash", settingKey: "pidash_bind", port: 19491, bind: "0.0.0.0" });
@@ -1302,7 +1308,7 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
       });
 
       await emitLifecycle("session_start", { reason: "startup" }, ctx);
-      await new Promise((r) => setTimeout(r, 30));
+      await waitFor(() => statuses.get("8-diff")?.includes(":19556"));
 
       const expectedUrl = resolveReachableUrl({ bind: "0.0.0.0", port: 19556 }).url;
       const qrTip = buildDaemonQrTooltip({ service: "pi-diff", settingKey: "pidiff_bind", port: 19556, bind: "0.0.0.0" });
@@ -1346,7 +1352,7 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
       });
 
       await emitLifecycle("session_start", { reason: "startup" }, ctx);
-      await new Promise((r) => setTimeout(r, 30));
+      await waitFor(() => statuses.get(SLOTS.statuspage)?.includes(":47334"));
 
       const expectedUrl = resolveReachableUrl({ bind: "0.0.0.0", port: 47334, path: "/?repo=demo" }).url;
       const qrTip = buildDaemonQrTooltip({
@@ -1422,7 +1428,7 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
     pi.events.emit("orchestrator:settings-changed", { key: "pidash_bind", cwd: "/tmp" });
     pi.events.emit("orchestrator:settings-changed", { key: "pidash_port", cwd: "/tmp" });
     pi.events.emit("orchestrator:settings-changed", { key: "pidash_enable", cwd: "/tmp" });
-    await new Promise((r) => setTimeout(r, 40));
+    await waitFor(() => batches.length > 0);
 
     assert.equal(batches.length, 1);
     assert.deepEqual(batches[0], ["pidash_bind", "pidash_enable", "pidash_port"]);
@@ -1577,7 +1583,7 @@ describe("cross-extension Symbol.for singleton sharing (isolated module graphs)"
         },
       );
       fakePi.events.emit("orchestrator:settings-changed", { key: "statuspage_bind", cwd: tmp });
-      await new Promise((r) => setTimeout(r, 20));
+      await waitFor(() => observedBind === "0.0.0.0");
       assert.equal(observedBind, "0.0.0.0");
       unsub();
     } finally {
