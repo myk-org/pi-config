@@ -205,22 +205,44 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     assert.equal(guarded.PI_SUBAGENT_NAME, undefined);
   });
 
-  it("runGuardedTests installs missing UI dependencies before the offline run", () => {
+  /** Run a fake suite in a checkout without UI dependencies and return the spawned commands. */
+  function runWithMissingUiDependencies() {
     const repo = makeTempDir("guarded-ui-deps-");
     const uiDir = path.join(repo, "extensions", "pidash", "pidash-ui");
     mkdirSync(uiDir, { recursive: true });
     writeFileSync(path.join(uiDir, "package.json"), "{}");
-    const calls: Array<{ cmd: string; offline?: string }> = [];
+    const calls: Array<{ cmd: string; args: string[]; env: NodeJS.ProcessEnv }> = [];
     runGuardedTests(["fake-cmd", "tests/node/**/*.test.ts"], {
       cwd: repo,
-      env: { PATH: process.env.PATH },
+      env: { PATH: process.env.PATH, HOME: "/caller-home", GITHUB_TOKEN: "secret", NPM_CONFIG_USERCONFIG: "/caller-home/.npmrc" },
       guardedPaths: [],
-      spawnSyncFn: (cmd: string, _args: string[], opts: { env: NodeJS.ProcessEnv }) => {
-        calls.push({ cmd, offline: opts.env.NPM_CONFIG_OFFLINE });
+      daemonLockPaths: [],
+      spawnSyncFn: (cmd: string, args: string[], opts: { env: NodeJS.ProcessEnv }) => {
+        calls.push({ cmd, args, env: opts.env });
         return { status: 0 } as any;
       },
     });
-    assert.deepEqual(calls, [{ cmd: "npm", offline: undefined }, { cmd: "fake-cmd", offline: "true" }]);
+    return calls;
+  }
+
+  it("runGuardedTests installs missing UI dependencies before the offline run", () => {
+    const calls = runWithMissingUiDependencies().map(({ cmd, env }) => ({ cmd, offline: env.NPM_CONFIG_OFFLINE }));
+    assert.deepEqual(calls, [{ cmd: "npm", offline: "false" }, { cmd: "fake-cmd", offline: "true" }]);
+  });
+
+  it("runGuardedTests hides the caller's home from the UI install", () => {
+    const [install] = runWithMissingUiDependencies();
+    assert.deepEqual(Object.entries(install!.env).filter(([, value]) => value?.includes("/caller-home")), []);
+  });
+
+  it("runGuardedTests hides the caller's secrets from the UI install", () => {
+    const [install] = runWithMissingUiDependencies();
+    assert.equal(install!.env.GITHUB_TOKEN, undefined);
+  });
+
+  it("runGuardedTests runs no package scripts in the UI install", () => {
+    const [install] = runWithMissingUiDependencies();
+    assert.ok(install!.args.includes("--ignore-scripts"));
   });
 
   it("buildGuardedEnv keeps npm offline", () => {

@@ -435,19 +435,28 @@ export function usesNodeImportTsx(cmd, args) {
 
 const UI_DIRS = ["extensions/pidash/pidash-ui", "extensions/pidiff/pidiff-ui"];
 
+/** All an install needs from the caller; everything else may hold secrets. */
+const INSTALL_ENV_KEYS = [
+  "PATH", "Path", "PATHEXT", "SystemRoot", "ComSpec", "LANG", "LC_ALL", "NODE_EXTRA_CA_CERTS",
+  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+];
+
 /**
  * Install missing UI dependencies before a run that packs the package: that test builds the UIs,
- * and npm is offline inside the guarded run. Returns false when an install failed.
+ * and npm is offline inside the guarded run. The install may use the network, but gets the
+ * temporary home and runs no package scripts. Returns false when an install failed.
  */
-function installMissingUiDependencies(cwd, args, spawn, env) {
+function installMissingUiDependencies(cwd, args, spawn, env, isolation) {
   if (!args.some((arg) => arg.includes("npm-pack-json") || /^tests\/node\/\*\*/.test(arg))) return true;
+  const allowed = Object.fromEntries(INSTALL_ENV_KEYS.filter((key) => env[key]).map((key) => [key, env[key]]));
+  const installEnv = { ...buildGuardedEnv({ ...allowed, HOME: isolation.homeDir }, isolation), NPM_CONFIG_OFFLINE: "false" };
   for (const dir of UI_DIRS) {
     const uiDir = path.join(cwd, dir);
     if (!fs.existsSync(path.join(uiDir, "package.json")) || fs.existsSync(path.join(uiDir, "node_modules"))) continue;
     log.info("guarded_tests_installing_ui_dependencies", { dir });
-    const result = spawn("npm", ["--prefix", uiDir, "install", "--no-audit", "--no-fund", "--legacy-peer-deps"], {
+    const result = spawn("npm", ["--prefix", uiDir, "install", "--ignore-scripts", "--no-audit", "--no-fund", "--legacy-peer-deps"], {
       cwd,
-      env,
+      env: installEnv,
       stdio: "inherit",
     });
     if (result.status !== 0) return false;
@@ -478,12 +487,6 @@ export function runGuardedTests(argv, options = {}) {
   if (usesNodeImportTsx(cmd, args) && !fs.existsSync(path.join(cwd, "node_modules", "tsx"))) {
     log.error("guarded_tests_missing_tsx", { cwd, mode: "node-import-tsx" });
     stderr.write("run-guarded-tests: node_modules/tsx missing — run npm install first\n");
-    return 1;
-  }
-
-  if (!installMissingUiDependencies(cwd, args, spawn, env)) {
-    log.error("guarded_tests_ui_dependencies_failed", { cwd });
-    stderr.write("run-guarded-tests: could not install the PiDash/PiDiff UI dependencies\n");
     return 1;
   }
 
@@ -519,6 +522,11 @@ export function runGuardedTests(argv, options = {}) {
   let autoAfkFile = null;
   let result;
   try {
+    if (!installMissingUiDependencies(cwd, args, spawn, env, isolation)) {
+      log.error("guarded_tests_ui_dependencies_failed", { cwd });
+      stderr.write("run-guarded-tests: could not install the PiDash/PiDiff UI dependencies\n");
+      return 1;
+    }
     const childEnv = buildGuardedEnv(env, isolation);
     autoAfkFile = !env.PI_AFK_FILE?.trim() ? childEnv.PI_AFK_FILE : null;
     result = spawn(cmd, args, { cwd, env: childEnv, stdio: options.stdio ?? "inherit" });
