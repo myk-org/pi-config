@@ -1123,40 +1123,6 @@
     "max": 32,
     "group": "Session"
   },
-  "pre_compaction_elision": {
-    "description": "Mechanically elide old bulky tool results before LLM compaction when context crosses the high-water threshold (zero LLM cost)",
-    "type": "bool",
-    "env": "PI_PRE_COMPACTION_ELISION",
-    "default": true,
-    "group": "Session"
-  },
-  "pre_compaction_elision_threshold_pct": {
-    "description": "Context window usage percentage that triggers mechanical elision of old bulky tool results",
-    "type": "int",
-    "env": "PI_PRE_COMPACTION_ELISION_THRESHOLD_PCT",
-    "default": 70,
-    "min": 30,
-    "max": 95,
-    "group": "Session"
-  },
-  "pre_compaction_elision_keep_turns": {
-    "description": "Number of most recent user turns kept completely intact during mechanical pre-compaction elision",
-    "type": "int",
-    "env": "PI_PRE_COMPACTION_ELISION_KEEP_TURNS",
-    "default": 6,
-    "min": 1,
-    "max": 50,
-    "group": "Session"
-  },
-  "pre_compaction_elision_min_chars": {
-    "description": "Minimum character length for an older tool result text block to be eligible for mechanical pre-compaction elision",
-    "type": "int",
-    "env": "PI_PRE_COMPACTION_ELISION_MIN_CHARS",
-    "default": 2000,
-    "min": 200,
-    "max": 500000,
-    "group": "Session"
-  },
   "auto_compact_threshold_pct": {
     "description": "Opt-in context window usage percentage that triggers LLM auto-compaction on agent_settled (0 disables and uses Pi's default token reserve; 20-99 triggers compaction when usage reaches >= N%)",
     "type": "int",

@@ -2,9 +2,8 @@
  * Opt-in percentage-based LLM auto-compaction trigger (issue #1486).
  *
  * Evaluates `ctx.getContextUsage()` on `agent_settled` — Pi's final settled
- * boundary after mechanical `pre_compaction_elision` (`turn_end`), retries,
- * malformed-response recovery continuations, and queued follow-up messages have
- * all finished — and triggers `ctx.compact()` when context usage reaches
+ * boundary after retries, malformed-response recovery continuations, and queued
+ * follow-up messages have all finished — and triggers `ctx.compact()` when context usage reaches
  * `>= auto_compact_threshold_pct` (default `0` = disabled; valid `0` or `20..99`).
  *
  * Guards:

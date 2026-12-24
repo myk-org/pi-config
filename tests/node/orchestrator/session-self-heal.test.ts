@@ -16,9 +16,9 @@ import {
 import {
   PRUNED_IMAGE_PLACEHOLDER,
   pruneOldToolResultImages,
-  registerPreCompactionElision,
+  registerToolResultImagePruning,
   resolveImagePruneBatchSlack,
-} from "../../../extensions/orchestrator/pre-compaction-elision.js";
+} from "../../../extensions/orchestrator/tool-result-images.js";
 import {
   createInterruptedToolResultMessage,
   findInterruptedToolCalls,
@@ -248,7 +248,6 @@ describe("pruneOldToolResultImages (#1577)", () => {
 
   it("prunes images in discrete batches in context hook to preserve prompt-cache prefixes", () => {
     const cwd = createTempProject({
-      pre_compaction_elision: false,
       session_kept_images: 2,
     });
     const { logger, entries } = createFakeLogger();
@@ -260,7 +259,7 @@ describe("pruneOldToolResultImages (#1577)", () => {
         handlers.set(event, list);
       },
     } as any;
-    registerPreCompactionElision(pi, { log: logger });
+    registerToolResultImagePruning(pi, { log: logger });
 
     const ctx = {
       cwd,
@@ -315,7 +314,6 @@ describe("pruneOldToolResultImages (#1577)", () => {
 
   it("restores older pruned images in context hook when session_kept_images increases", () => {
     const cwd = createTempProject({
-      pre_compaction_elision: false,
       session_kept_images: 2,
     });
     const handlers = new Map<string, Handler[]>();
@@ -326,7 +324,7 @@ describe("pruneOldToolResultImages (#1577)", () => {
         handlers.set(event, list);
       },
     } as any;
-    registerPreCompactionElision(pi);
+    registerToolResultImagePruning(pi);
 
     const ctx = {
       cwd,
@@ -352,7 +350,7 @@ describe("pruneOldToolResultImages (#1577)", () => {
     // Raising session_kept_images to 4 clears the stale per-session pruned set so all 4 images return
     fs.writeFileSync(
       path.join(cwd, ".pi", "pi-config-settings.json"),
-      JSON.stringify({ pre_compaction_elision: false, session_kept_images: 4 }),
+      JSON.stringify({ session_kept_images: 4 }),
       "utf-8",
     );
     clearSettingsCache();
@@ -363,7 +361,6 @@ describe("pruneOldToolResultImages (#1577)", () => {
 
   it("returns undefined in context hook when session_kept_images is 0", () => {
     const cwd = createTempProject({
-      pre_compaction_elision: true,
       session_kept_images: 0,
     });
     const handlers = new Map<string, Handler[]>();
@@ -374,7 +371,7 @@ describe("pruneOldToolResultImages (#1577)", () => {
         handlers.set(event, list);
       },
     } as any;
-    registerPreCompactionElision(pi);
+    registerToolResultImagePruning(pi);
 
     const messages: any[] = [
       makeToolResult("tc-1", [makeImg("1")]),

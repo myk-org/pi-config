@@ -38,7 +38,6 @@ describe("prompt cache miss cause", () => {
     ["a changed tool list", "tools", () => causeOf({ tools: [{ name: "write" }] })],
     ["a changed message", "message:user", () => causeOf({ messages: [user("ONE"), user("two")] })],
     ["a dropped message", "message:user", () => causeOf({ messages: [user("one")] })],
-    ["a trimmed tool result", "trimming", () => causeOf({ messages: [user("[toolResult elided: tool=bash]"), user("two")] })],
     ["another model", "model", () => causeOf(appended, { model: "p/other" })],
     ["compaction", "compaction", () => causeOf({ messages: [user("summary")] }, { before: () => noteHistoryRewrite("s", "compaction") })],
     ["a branch switch", "branch", () => causeOf({ messages: [user("other")] }, { before: () => noteHistoryRewrite("s", "branch") })],

@@ -79,7 +79,7 @@ import {
 import { registerSecretObfuscation } from "./secret-obfuscation.js";
 import { registerUntrustedContentFencing } from "./untrusted-content.js";
 import { registerSessionSpill } from "./session-spill.js";
-import { registerPreCompactionElision } from "./pre-compaction-elision.js";
+import { registerToolResultImagePruning } from "./tool-result-images.js";
 import { registerAutoCompact } from "./auto-compact.js";
 import { registerCompactionGuard } from "./compaction-guard.js";
 import { registerMagicKeywords } from "./magic-keywords.js";
@@ -734,8 +734,8 @@ export default function (pi: ExtensionAPI) {
   // Register session spill LAST among tool_result hooks so enforcement, trail,
   // review-learning, pr-retro, and skill-maintenance inspect full outputs first (#1420).
   registerSessionSpill(pi);
-  // Mechanical pre-compaction elision of old bulky tool results (#1421).
-  registerPreCompactionElision(pi);
+  // Limit on old tool-result images sent to the model (#1577).
+  registerToolResultImagePruning(pi);
   // Opt-in percentage-based LLM auto-compaction trigger on agent_settled (#1486).
   registerAutoCompact(pi);
   // Compaction input-budget guard on session_before_compact (#1762): registered after
