@@ -2979,8 +2979,9 @@ function snapshotExistingSandboxSessionParents(sandboxDir, existingParents, owne
 
 /**
  * Write host-only `sandbox-meta.json` (`0o600`, never mounted into the container)
- * so host tools like `usage_db.py` can attribute sandbox sessions to the real host project
- * and owning parent Pi session.
+ * for host-side peer attribution (legacy `usage_db.py` readers and diagnostics).
+ * Live usage is streamed to `pi-ws-server` by the peer itself; this metadata is
+ * retained for sandbox lifecycle/revive tooling.
  */
 function writeSandboxMeta(
   sandboxDir,

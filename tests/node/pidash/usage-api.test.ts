@@ -15,7 +15,7 @@ import * as pidashReact from "../../../extensions/pidash/pidash-ui/node_modules/
 import { act, createElement } from "../../../extensions/pidash/pidash-ui/node_modules/react/index.js";
 import { createRoot, type Root } from "../../../extensions/pidash/pidash-ui/node_modules/react-dom/client.js";
 
-import { createPidashApiRouter, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
+import { collectUsage, createPidashApiRouter, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
 import { buildStatuspageUsageUrl } from "../../../extensions/pidash/pidash-ui/src/lib/pidash-ux-helpers.ts";
 import type { SessionInfo } from "../../../extensions/shared/types.ts";
 import { elements, installReactDomShim, type FakeElement } from "./react-dom-shim.mjs";
@@ -50,6 +50,20 @@ function invokeRouter(
     const handled = router(new URL(opts.urlPath, "http://127.0.0.1:19190"), req, res);
     if (!handled) resolve({ handled: false, statusCode: 0, json: null });
   });
+}
+
+function hubFetchFor(dbPath: string | undefined, now: () => number = Date.now) {
+  return async (query: any) =>
+    collectUsage(
+      { usageDbPath: dbPath, now } as PidashApiDeps,
+      query.period,
+      query.from,
+      query.to,
+      {
+        activeDaysProject: query.activeDaysProject,
+        activeDaysSession: query.activeDaysSession,
+      },
+    );
 }
 
 function seedUsageDb(dbPath: string): void {
@@ -99,18 +113,21 @@ describe("pidash /api/usage loopback API (#1632)", () => {
   });
   afterEach(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
-  const makeDeps = (overrides: Partial<PidashApiDeps> = {}): PidashApiDeps => ({
-    getPort: () => 19190,
-    getPiClients: () => new Map(),
-    getBrowserCount: () => 0,
-    getAsyncAgents: () => [],
-    defaultCwd: repoDir,
-    homeDir,
-    comsDir: path.join(homeDir, ".pi", "coms"),
-    now: () => fixedNow,
-    env: {},
-    ...overrides,
-  });
+  const makeDeps = (overrides: Partial<PidashApiDeps> = {}): PidashApiDeps => {
+    const merged: PidashApiDeps = {
+      getPort: () => 19190,
+      getPiClients: () => new Map(),
+      getBrowserCount: () => 0,
+      getAsyncAgents: () => [],
+      defaultCwd: repoDir,
+      homeDir,
+      comsDir: path.join(homeDir, ".pi", "coms"),
+      now: () => fixedNow,
+      env: {},
+      ...overrides,
+    };
+    return { ...merged, fetchUsage: overrides.fetchUsage ?? hubFetchFor(merged.usageDbPath, () => fixedNow) };
+  };
 
   it("handles missing DB read-only, corrupt DB 500, auth/method guards, and non-loopback bind", async () => {
     const missingDb = path.join(homeDir, ".pi", "statuspage", "usage.db");
@@ -400,7 +417,7 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
       `);
       db.close();
 
-      const router = createPidashApiRouter({ getPort: () => 18281, getPiClients: () => new Map(), getBrowserCount: () => 0, getAsyncAgents: () => [], usageDbPath: dbPath } as unknown as PidashApiDeps);
+      const router = createPidashApiRouter({ getPort: () => 18281, getPiClients: () => new Map(), getBrowserCount: () => 0, getAsyncAgents: () => [], usageDbPath: dbPath, fetchUsage: hubFetchFor(dbPath) } as unknown as PidashApiDeps);
       const res = await invokeRouter(router, { urlPath: "/api/usage?period=all", host: "127.0.0.1:18281" });
       assert.deepEqual(res.json.kinds.map((k: any) => k.kind), ["assistant", "subagent", "advisor"]);
 
@@ -433,7 +450,7 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
       db.prepare("INSERT INTO usage_buckets VALUES (?, '2026-05-10', 'anthropic', 'claude-haiku-4-5', 'subagent', 1, 100, 50, 0, 0, 0, 150, 0.15)").run(peerFilePath);
       db.close();
 
-      const router = createPidashApiRouter({ getPort: () => 18281, getPiClients: () => new Map(), getBrowserCount: () => 0, getAsyncAgents: () => [], usageDbPath: dbPath } as unknown as PidashApiDeps);
+      const router = createPidashApiRouter({ getPort: () => 18281, getPiClients: () => new Map(), getBrowserCount: () => 0, getAsyncAgents: () => [], usageDbPath: dbPath, fetchUsage: hubFetchFor(dbPath) } as unknown as PidashApiDeps);
       const res = await invokeRouter(router, { urlPath: "/api/usage?period=all", host: "127.0.0.1:18281" });
       assert.equal(res.statusCode, 200);
       assert.equal(res.json.projects.length, 1);
@@ -572,6 +589,7 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
         getBrowserCount: () => 0,
         getAsyncAgents: () => [],
         usageDbPath: dbPath,
+        fetchUsage: hubFetchFor(dbPath),
       } as unknown as PidashApiDeps);
       const res = await invokeRouter(router, { urlPath: "/api/usage?period=all", host: "127.0.0.1:18281" });
       assert.equal(res.statusCode, 200);
@@ -593,6 +611,7 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
         getBrowserCount: () => 0,
         getAsyncAgents: () => [],
         usageDbPath: dbPath,
+        fetchUsage: hubFetchFor(dbPath),
       } as unknown as PidashApiDeps);
       const res = await invokeRouter(router, { urlPath: "/api/usage?period=all", host: "127.0.0.1:18281" });
       assert.equal(res.statusCode, 200);

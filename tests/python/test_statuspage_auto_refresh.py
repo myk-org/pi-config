@@ -224,11 +224,12 @@ def test_auto_refresh_json_float_zero_disables_refresh(tmp_path: Path) -> None:
     assert ar.snapshot()["interval_minutes"] == 0
 
 
-def test_auto_refresh_periodic_tick_syncs_usage_db(
+def test_auto_refresh_periodic_tick_does_not_scan_usage_db(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Periodic tick invokes usage_db.sync_usage_db with server usage paths."""
+    """Periodic refresh never invokes the removed local JSONL usage scanner."""
+    t1 = _make_target(tmp_path, "repo-a")
     settings_dir = tmp_path / "home_pi"
     _write_settings(settings_dir, {"statuspage_refresh_interval_minutes": 1})
 
@@ -238,18 +239,24 @@ def test_auto_refresh_periodic_tick_syncs_usage_db(
         @staticmethod
         def sync_usage_db(**kwargs: Any) -> dict[str, Any]:
             usage_calls.append(kwargs)
-            return {"files_indexed": 1, "files_updated": 1, "files_pruned": 0, "sync_ms": 1.0}
+            return {}
 
     monkeypatch.setattr(sp_srv, "_load_usage_db_mod", lambda: FakeUsageMod)
+    regen_calls: list[str] = []
+
+    def fake_regen(target: Any, **_kwargs: Any) -> tuple[int, str, str]:
+        regen_calls.append(target.slug)
+        return 0, "ok", "2026-12-14T12:00:00+00:00"
+
+    monkeypatch.setattr(sp_srv, "regenerate_target", fake_regen)
 
     ar = sp_srv.AutoRefreshManager(settings_dir=settings_dir, poll_seconds=0.02, unit_seconds=0.05)
-    server, stop_event, srv_thread, _port = _start_server(tmp_path, [], auto_refresh=ar)
+    server, stop_event, srv_thread, _port = _start_server(tmp_path, [t1], auto_refresh=ar)
     loop_thread = threading.Thread(target=sp_srv.auto_refresh_loop, args=(server,), daemon=True)
     loop_thread.start()
     try:
-        assert _wait_until(lambda: len(usage_calls) >= 1)
-        assert usage_calls[0]["db_path"] == tmp_path / "usage.db"
-        assert usage_calls[0]["sessions_dir"] == tmp_path / "sessions"
+        assert _wait_until(lambda: len(regen_calls) >= 1)
+        assert usage_calls == []
     finally:
         stop_event.set()
         loop_thread.join(timeout=2.0)

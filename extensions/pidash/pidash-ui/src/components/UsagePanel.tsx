@@ -45,6 +45,15 @@ export interface UsageKindRow {
   share_pct: number;
 }
 
+export interface UsageCacheMisses {
+  /** Turns with an earlier request to compare against. */
+  judged: number;
+  misses: number;
+  miss_pct: number;
+  uncached_tokens: number;
+  causes: Array<{ cause: string; misses: number; uncached_tokens: number }>;
+}
+
 export interface UsageSessionRow {
   session_key?: string;
   session_id: string;
@@ -54,6 +63,8 @@ export interface UsageSessionRow {
   last_ts: string;
   is_peer?: boolean;
   parent_session_id?: string;
+  machine?: string | null;
+  remote?: boolean;
   turns: number;
   cost_usd: number;
   total_tokens: number;
@@ -65,6 +76,7 @@ export interface UsageSessionRow {
   cache_hit_pct: number;
   models: UsageModelRow[];
   kinds?: UsageKindRow[];
+  cache_misses?: UsageCacheMisses;
 }
 
 export interface UsageProjectRow {
@@ -83,6 +95,7 @@ export interface UsageProjectRow {
   last_ts: string;
   models: UsageModelRow[];
   kinds?: UsageKindRow[];
+  cache_misses?: UsageCacheMisses;
   sessions: UsageSessionRow[];
 }
 
@@ -115,6 +128,7 @@ export interface UsageApiResponse {
   };
   models: UsageModelRow[];
   kinds?: UsageKindRow[];
+  cache_misses?: UsageCacheMisses;
   projects: UsageProjectRow[];
 }
 
@@ -336,6 +350,12 @@ function sessionLabel(s: UsageSessionRow): string {
   return s.session_id || "session";
 }
 
+function sessionAttribution(s: UsageSessionRow): string {
+  const machine = (s.machine || "").trim();
+  if (s.remote) return machine ? `remote · ${machine}` : "remote";
+  return machine ? `local · ${machine}` : "";
+}
+
 function formatTotalsCopy(scopeTitle: string, rangeLabel: string, t: ScopedTotals): string {
   return [
     `Pi Usage — ${scopeTitle} (${rangeLabel})`,
@@ -344,6 +364,15 @@ function formatTotalsCopy(scopeTitle: string, rangeLabel: string, t: ScopedTotal
     `Cache Hit: ${t.cache_hit_pct.toFixed(1)}%`,
     `Activity: ${t.turns} turns, ${t.sessions} sessions, ${t.projects} projects`,
   ].join("\n");
+}
+
+function formatCacheMissesCopy(misses: UsageCacheMisses | undefined): string[] {
+  if (!misses?.judged) return [];
+  return [
+    "",
+    `Cache Misses: ${misses.misses} of ${misses.judged} turns (${misses.miss_pct.toFixed(1)}%)`,
+    ...misses.causes.map((c) => `${c.cause}: ${c.misses} | ${c.uncached_tokens.toLocaleString()} uncached tok`),
+  ];
 }
 
 function formatModelsCopy(models: UsageModelRow[]): string {
@@ -370,8 +399,9 @@ function formatSessionsCopy(sessions: UsageSessionRow[]): string {
   if (!sessions.length) return "No sessions recorded.";
   return sessions
     .map((s) => {
+      const attribution = sessionAttribution(s);
       const lines = [
-        `${sessionLabel(s)} [${s.session_id}]${s.session_cwd ? ` (${s.session_cwd})` : ""}: ${fmtUsd(s.cost_usd)} | ${s.total_tokens.toLocaleString()} tok | cache ${s.cache_hit_pct.toFixed(1)}% | ${s.turns} turns`,
+        `${sessionLabel(s)} [${s.session_id}]${attribution ? ` [${attribution}]` : ""}${s.session_cwd ? ` (${s.session_cwd})` : ""}: ${fmtUsd(s.cost_usd)} | ${s.total_tokens.toLocaleString()} tok | cache ${s.cache_hit_pct.toFixed(1)}% | ${s.turns} turns`,
       ];
       for (const sm of s.models) {
         lines.push(
@@ -401,8 +431,9 @@ function formatProjectsCopy(projects: UsageProjectRow[]): string {
       if (p.sessions.length > 0) {
         lines.push(`  Sessions (${p.sessions.length}):`);
         for (const s of p.sessions) {
+          const attribution = sessionAttribution(s);
           lines.push(
-            `    - ${sessionLabel(s)} [${s.session_id}]${s.session_cwd ? ` (${s.session_cwd})` : ""}: ${fmtUsd(s.cost_usd)} | ${s.total_tokens.toLocaleString()} tok | cache ${s.cache_hit_pct.toFixed(1)}% | ${s.turns} turns`,
+            `    - ${sessionLabel(s)} [${s.session_id}]${attribution ? ` [${attribution}]` : ""}${s.session_cwd ? ` (${s.session_cwd})` : ""}: ${fmtUsd(s.cost_usd)} | ${s.total_tokens.toLocaleString()} tok | cache ${s.cache_hit_pct.toFixed(1)}% | ${s.turns} turns`,
           );
           for (const sm of s.models) {
             lines.push(
@@ -769,6 +800,7 @@ export function UsagePanel({ session, notify }: Props) {
         totals,
         models: activeSession?.models ?? [],
         kinds: activeSession?.kinds ?? [],
+        cacheMisses: activeSession?.cache_misses,
       };
     }
     if (selectedProjectKey) {
@@ -792,6 +824,7 @@ export function UsagePanel({ session, notify }: Props) {
         totals,
         models: activeProject?.models ?? [],
         kinds: activeProject?.kinds ?? [],
+        cacheMisses: activeProject?.cache_misses,
       };
     }
     return {
@@ -799,6 +832,7 @@ export function UsagePanel({ session, notify }: Props) {
       totals: data.totals,
       models: data.models,
       kinds: data.kinds ?? [],
+      cacheMisses: data.cache_misses,
     };
   }, [data, selectedProjectKey, selectedSessionId, activeProject, activeSession, projectDisplayName, sessionDisplayName]);
 
@@ -964,6 +998,7 @@ export function UsagePanel({ session, notify }: Props) {
       ].filter(Boolean);
       return [
         formatTotalsCopy(scoped.scopeTitle, activeRangeLabel, scoped.totals),
+        ...formatCacheMissesCopy(scoped.cacheMisses),
         "",
         ...metaLines,
         "",
@@ -976,6 +1011,7 @@ export function UsagePanel({ session, notify }: Props) {
       const sessions = activeProject?.sessions ?? [];
       return [
         formatTotalsCopy(scoped.scopeTitle, activeRangeLabel, scoped.totals),
+        ...formatCacheMissesCopy(scoped.cacheMisses),
         "",
         `Models (${scoped.models.length}):`,
         formatModelsCopy(scoped.models),
@@ -987,6 +1023,7 @@ export function UsagePanel({ session, notify }: Props) {
     }
     return [
       formatTotalsCopy(scoped.scopeTitle, activeRangeLabel, scoped.totals),
+      ...formatCacheMissesCopy(scoped.cacheMisses),
       "",
       `Models (${scoped.models.length}):`,
       formatModelsCopy(scoped.models),
@@ -1361,6 +1398,27 @@ export function UsagePanel({ session, notify }: Props) {
                   <span className="text-muted-foreground">Cache Hit %</span>
                   <span>{scoped.totals.cache_hit_pct.toFixed(1)}%</span>
                 </div>
+                {scoped.cacheMisses && scoped.cacheMisses.judged > 0 && (
+                  <div data-testid="usage-cache-misses" className="space-y-0.5">
+                    <div className="flex justify-between gap-2">
+                      <span className="text-muted-foreground" title="Turns where most of the repeated input was not cached">
+                        Cache Misses
+                      </span>
+                      <span>
+                        {scoped.cacheMisses.misses.toLocaleString()} of {scoped.cacheMisses.judged.toLocaleString()} turns (
+                        {scoped.cacheMisses.miss_pct.toFixed(1)}%)
+                      </span>
+                    </div>
+                    {scoped.cacheMisses.causes.slice(0, 5).map((c) => (
+                      <div key={c.cause} className="flex justify-between gap-2 pl-3 text-muted-foreground">
+                        <span className="break-all">{c.cause}</span>
+                        <span className="shrink-0">
+                          {c.misses.toLocaleString()} · {fmtTok(c.uncached_tokens)} tok
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
                 <div className="flex justify-between gap-2">
                   <span className="text-muted-foreground">Turns / Sessions / Projects</span>
                   <span>
@@ -1414,6 +1472,11 @@ export function UsagePanel({ session, notify }: Props) {
                         <span className="text-foreground font-semibold">parent:</span> {activeSession.parent_session_id}
                       </div>
                     )}
+                    {activeSession && sessionAttribution(activeSession) && (
+                      <div className="break-all">
+                        <span className="text-foreground font-semibold">machine:</span> {sessionAttribution(activeSession)}
+                      </div>
+                    )}
                     {activeSession?.session_cwd && (
                       <div className="break-all">
                         <span className="text-foreground font-semibold">cwd:</span> {activeSession.session_cwd}
@@ -1449,6 +1512,9 @@ export function UsagePanel({ session, notify }: Props) {
                           </div>
                           {s.session_name && (
                             <div className="font-mono text-[10px] text-muted-foreground break-all">{s.session_id}</div>
+                          )}
+                          {sessionAttribution(s) && (
+                            <div className="font-mono text-[10px] text-muted-foreground break-all">{sessionAttribution(s)}</div>
                           )}
                           <div className="font-mono text-[10px] text-muted-foreground flex flex-wrap gap-x-2">
                             <span>{s.turns} turns</span>
@@ -1691,6 +1757,9 @@ export function UsagePanel({ session, notify }: Props) {
                                   </div>
                                   {s.session_name && (
                                     <span className="text-[9px] text-muted-foreground/80 break-all">{s.session_id}</span>
+                                  )}
+                                  {sessionAttribution(s) && (
+                                    <span className="text-[9px] text-muted-foreground/80 break-all">{sessionAttribution(s)}</span>
                                   )}
                                 </button>
                               );

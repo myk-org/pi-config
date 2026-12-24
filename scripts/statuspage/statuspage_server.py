@@ -135,7 +135,7 @@ def _load_usage_db_mod() -> Any:
     global _USAGE_DB_MOD
     if _USAGE_DB_MOD is None:
         existing = sys.modules.get("usage_db") or sys.modules.get("statuspage_usage_db")
-        if existing is not None and callable(getattr(existing, "sync_and_query_usage", None)):
+        if existing is not None and callable(getattr(existing, "query_usage", None)):
             _USAGE_DB_MOD = existing
         else:
             spec = importlib.util.spec_from_file_location("_statuspage_usage_db", USAGE_DB_SCRIPT)
@@ -1339,7 +1339,12 @@ class AutoRefreshManager:
             return False, min(remaining, self._poll_seconds)
 
     def run_cycle(self, server: StatusPageHTTPServer) -> None:
-        """Execute one zero-LLM refresh cycle: sync usage_db + regenerate all registered repos."""
+        """Execute one zero-LLM refresh cycle: regenerate all registered repos.
+
+        Usage is written exclusively by ``pi-ws-server`` into ``usage.db``;
+        Status Page only reads that database and never scans local JSONL
+        transcripts (zero dual path).
+        """
         with self._lock:
             self._running = True
             self._next_run_at = ""
@@ -1350,18 +1355,6 @@ class AutoRefreshManager:
         targets: list[RepoTarget] = []
         log.info("auto_refresh_cycle_start interval_minutes=%d", interval_snapshot)
         try:
-            if not server.stop_event.is_set() and self.is_enabled():
-                try:
-                    usage_mod = _load_usage_db_mod()
-                    usage_mod.sync_usage_db(
-                        db_path=getattr(server, "usage_db_path", None),
-                        sessions_dir=getattr(server, "usage_sessions_dir", None),
-                        debounce_seconds=0.0,
-                    )
-                except Exception as exc:
-                    log.warning("auto_refresh_usage_db_failed error=%s", exc)
-                    errors.append("usage_db sync failed (see statuspage-server.log)")
-
             self.poll_settings()
             targets = server.snapshot_targets()
             single_repo = not server.multi_repo
@@ -2300,19 +2293,15 @@ class StatusPageHandler(BaseHTTPRequestHandler):
             active_days_project = (scope_proj_vals[0].strip() if scope_proj_vals else "") or None
             scope_sess_vals = qs.get("active_days_session")
             active_days_session = (scope_sess_vals[0].strip() if scope_sess_vals else "") or None
-            refresh_vals = qs.get("refresh")
-            force_refresh = bool(refresh_vals and refresh_vals[0].strip().lower() in ("1", "true", "yes"))
             try:
                 usage_mod = _load_usage_db_mod()
-                payload = usage_mod.sync_and_query_usage(
+                payload = usage_mod.query_usage(
                     period=period,
                     from_day=from_day,
                     to_day=to_day,
                     active_days_project=active_days_project,
                     active_days_session=active_days_session,
                     db_path=getattr(self.server, "usage_db_path", None),
-                    sessions_dir=getattr(self.server, "usage_sessions_dir", None),
-                    force=force_refresh,
                 )
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
