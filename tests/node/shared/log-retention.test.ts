@@ -220,6 +220,29 @@ describe("log rotation", () => {
     assert.equal(fs.existsSync(file), true);
   });
 
+  /** A full log with an old copy, while another process holds the rotation claim. */
+  function claimedLog(claimedAt: Date): string {
+    process.env.PI_LOG_MAX_FILE_SIZE = "1k";
+    clearLogRotationState();
+    const file = writeLines(10);
+    fs.writeFileSync(`${file}.1`, "history");
+    fs.writeFileSync(`${file}.rotate`, "");
+    fs.utimesSync(`${file}.rotate`, claimedAt, claimedAt);
+    return file;
+  }
+
+  it("keeps the old copy while another process is rotating", () => {
+    const file = claimedLog(new Date());
+    writeLines(5);
+    assert.equal(fs.readFileSync(`${file}.1`, "utf-8"), "history");
+  });
+
+  it("rotates again after a rotating process died", () => {
+    const file = claimedLog(new Date(0));
+    writeLines(5);
+    assert.notEqual(fs.readFileSync(`${file}.1`, "utf-8"), "history");
+  });
+
   it("does not rotate when disabled", () => {
     process.env.PI_LOG_MAX_FILE_SIZE = "0";
     const file = writeLines(35);

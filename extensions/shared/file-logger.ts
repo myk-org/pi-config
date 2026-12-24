@@ -366,6 +366,37 @@ export function clearLogRotationState(): void {
   appendBudget.clear();
 }
 
+/** A rotation takes microseconds; an older claim was left by a process that died. */
+const STALE_ROTATION_CLAIM_MS = 10_000;
+
+/**
+ * Rename a full log while holding `<file>.rotate`. Without it, two processes that both saw a full
+ * file could rotate twice, and the second would replace the old copy with a nearly empty one.
+ * Returns the size of the live file afterwards.
+ */
+function rotateClaimed(filePath: string, bytes: number, maxBytes: number): number {
+  const sizeOf = (file: string) => fs.statSync(file, { throwIfNoEntry: false })?.size ?? 0;
+  const claim = `${filePath}.rotate`;
+  try {
+    fs.closeSync(fs.openSync(claim, "wx"));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+    const claimedAt = fs.statSync(claim, { throwIfNoEntry: false })?.mtimeMs ?? Date.now();
+    if (Date.now() - claimedAt > STALE_ROTATION_CLAIM_MS) fs.rmSync(claim, { force: true });
+    // Another process is rotating; the next size check follows shortly.
+    return sizeOf(filePath);
+  }
+  try {
+    // Another process may have rotated it since the caller looked.
+    const size = sizeOf(filePath);
+    if (size === 0 || size + bytes <= maxBytes) return size;
+    fs.renameSync(filePath, `${filePath}.1`);
+    return 0;
+  } finally {
+    fs.rmSync(claim, { force: true });
+  }
+}
+
 /**
  * Move a full log to `<file>.1`, replacing the previous copy. The size is counted in memory;
  * several processes can share a file, so the real size is checked at least every tenth of the
@@ -381,10 +412,7 @@ function rotateIfFull(filePath: string, bytes: number): void {
       return;
     }
     let size = fs.statSync(filePath, { throwIfNoEntry: false })?.size ?? 0;
-    if (size > 0 && size + bytes > maxBytes) {
-      fs.renameSync(filePath, `${filePath}.1`);
-      size = 0;
-    }
+    if (size > 0 && size + bytes > maxBytes) size = rotateClaimed(filePath, bytes, maxBytes);
     if (appendBudget.size >= MAX_TRACKED_BUDGETS) appendBudget.clear();
     appendBudget.set(filePath, Math.max(0, Math.min(maxBytes - size, Math.ceil(maxBytes / 10)) - bytes));
   } catch (err) {

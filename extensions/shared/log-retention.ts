@@ -23,8 +23,8 @@ const LOCK_STALE_MS = 60 * 60 * 1000;
 const LIVE_WINDOW_MS = DAY_MS;
 const LOCK_FILE = ".sweep.lock";
 const STATE_FILE = ".sweep.json";
-/** `main.log`, and `main.log.1` left by rotation. */
-const LOG_FILE_RE = /\.log(\.1)?$/;
+/** `main.log`, `main.log.1` left by rotation, and `main.log.rotate` left by an interrupted one. */
+const LOG_FILE_RE = /\.log(\.1|\.rotate)?$/;
 
 export interface LogSweepResult {
   /** Epoch milliseconds when the sweep finished. */
