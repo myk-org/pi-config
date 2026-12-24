@@ -63,6 +63,48 @@ describe("daemon browser fanout helpers (#1265, #1283)", () => {
     assert.deepEqual(receivedB, ['{"raw":true}', '{"broadcast":1}']);
   });
 
+  it("responds 405 with Allow GET to POST on /api/sessions", async () => {
+    const daemon = createDaemonServer({
+      port: 0,
+      uiDir: "/nonexistent",
+      uiName: "test",
+      log: () => {},
+      registerSignalHandlers: false,
+      onPiMessage: () => {},
+      onPiClose: () => {},
+    });
+
+    await new Promise<void>((resolve) => daemon.start(resolve));
+    try {
+      const post = await fetch(`http://127.0.0.1:${daemon.getPort()}/api/sessions`, { method: "POST" });
+      assert.equal(post.status, 405);
+      assert.equal(post.headers.get("allow"), "GET");
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it("serves GET /api/sessions with an empty JSON array", async () => {
+    const daemon = createDaemonServer({
+      port: 0,
+      uiDir: "/nonexistent",
+      uiName: "test",
+      log: () => {},
+      registerSignalHandlers: false,
+      onPiMessage: () => {},
+      onPiClose: () => {},
+    });
+
+    await new Promise<void>((resolve) => daemon.start(resolve));
+    try {
+      const get = await fetch(`http://127.0.0.1:${daemon.getPort()}/api/sessions`);
+      assert.equal(get.status, 200);
+      assert.deepEqual(await get.json(), []);
+    } finally {
+      await daemon.stop();
+    }
+  });
+
   it("stop() terminates connected /ws/pi peers without hanging", async () => {
     const daemon = createDaemonServer({
       port: 0,

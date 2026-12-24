@@ -2736,12 +2736,110 @@ def _normalize_pi_ws_session(raw: dict[str, Any]) -> dict[str, Any]:
     return record
 
 
-def _fetch_sessions_json(*, repo_path: Path | str | None = None) -> list[dict[str, Any]] | None:
+def _fetch_sessions_json(*, repo_path: Path | str | None = None, timeout: float = 2.0) -> list[dict[str, Any]] | None:
     """Fetch live sessions from pi-ws-server ``/api/sessions``."""
-    ws_data = _fetch_pi_ws_json("/api/sessions", repo_path=repo_path)
+    ws_data = _fetch_pi_ws_json("/api/sessions", timeout=timeout, repo_path=repo_path)
     if isinstance(ws_data, dict) and isinstance(ws_data.get("sessions"), list):
         return [_normalize_pi_ws_session(s) for s in ws_data["sessions"] if isinstance(s, dict)]
     return None
+
+
+def match_remote_interactive_sessions(
+    sessions: list[dict[str, Any]] | None,
+    *,
+    repo_path: Path | str = "",
+    slug: str = "",
+    label: str = "",
+    name: str = "",
+    ambiguous_tokens: set[str] | None = None,
+) -> dict[str, Any]:
+    """Match live direct remote interactive Pi sessions belonging to a repo.
+
+    ``ambiguous_tokens`` lets hub callers suppress basename/label fallback for
+    tokens shared by multiple registered repos (e.g. two checkouts both named
+    ``repo``), while exact path/project matches remain authoritative.
+    """
+    if not isinstance(sessions, list):
+        return {"count": 0, "machines": []}
+
+    norm_repo_path = str(repo_path or "").strip().rstrip("/")
+    path_slug = norm_repo_path.lstrip("/").replace("/", "__") if norm_repo_path else ""
+
+    repo_tokens: set[str] = set()
+    if norm_repo_path:
+        base = norm_repo_path.rsplit("/", 1)[-1].strip().lower()
+        if base:
+            repo_tokens.add(base)
+    for raw_token in (slug, label, name):
+        tok = str(raw_token or "").strip()
+        if tok:
+            repo_tokens.add(tok.lower())
+    name_str = str(name or "").strip()
+    if "/" in name_str:
+        tail = name_str.rsplit("/", 1)[-1].strip().lower()
+        if tail:
+            repo_tokens.add(tail)
+
+    if ambiguous_tokens:
+        repo_tokens = {tok for tok in repo_tokens if tok not in ambiguous_tokens}
+
+    if not norm_repo_path and not repo_tokens:
+        return {"count": 0, "machines": []}
+
+    seen_ids: set[str] = set()
+    matched: list[dict[str, Any]] = []
+    machines: set[str] = set()
+
+    for s in sessions:
+        if not isinstance(s, dict):
+            continue
+        if (
+            s.get("remote") is not True
+            or s.get("active") is False
+            or s.get("supervised") is True
+            or s.get("supervisedPeer") is True
+            or s.get("subagentChild") is True
+        ):
+            continue
+
+        sess_cwd = str(s.get("cwd") or "").strip().rstrip("/")
+        sess_project = str(s.get("project") or "").strip()
+
+        is_match = False
+        if norm_repo_path and sess_cwd and norm_repo_path == sess_cwd:
+            is_match = True
+        elif path_slug and sess_project and path_slug == sess_project:
+            is_match = True
+        elif repo_tokens:
+            sess_tokens: set[str] = set()
+            if sess_cwd:
+                cwd_base = sess_cwd.rsplit("/", 1)[-1].strip().lower()
+                if cwd_base:
+                    sess_tokens.add(cwd_base)
+            if sess_project:
+                sess_tokens.add(sess_project.lower())
+                if "__" in sess_project:
+                    proj_tail = sess_project.split("__")[-1].strip().lower()
+                    if proj_tail:
+                        sess_tokens.add(proj_tail)
+            if repo_tokens & sess_tokens:
+                is_match = True
+
+        if not is_match:
+            continue
+
+        raw_sid = str(s.get("sessionId") or "").strip()
+        if raw_sid:
+            if raw_sid in seen_ids:
+                continue
+            seen_ids.add(raw_sid)
+
+        matched.append(s)
+        machine = str(s.get("machine") or "").strip()
+        if machine:
+            machines.add(machine)
+
+    return {"count": len(matched), "machines": sorted(machines)}
 
 
 def _pidash_api_base() -> str:
@@ -4285,6 +4383,58 @@ def recently_merged(repo: str, limit: int = 8) -> list[dict[str, Any]]:
     return rows or []
 
 
+def _local_has_unpushed_commits(repo_path: str, local_sha: str, pr_head: str) -> bool:
+    """True only when ``local_sha`` has commits missing from ``pr_head`` (ahead or diverged).
+
+    A stale worktree whose HEAD is an ancestor of the PR head is not unpushed. Missing PR-head
+    objects are common in peer clones and must not block readiness, so they return False.
+    """
+    if not local_sha or not pr_head or local_sha == pr_head:
+        return False
+    rc, _out, _err = run(["git", "-C", repo_path, "cat-file", "-e", f"{pr_head}^{{commit}}"])
+    if rc != 0:
+        log.debug("unpushed check skipped: PR head object %s is not available locally", pr_head)
+        return False
+    rc, _out, _err = run(["git", "-C", repo_path, "merge-base", "--is-ancestor", local_sha, pr_head])
+    if rc == 0:
+        return False
+    if rc == 1:
+        shallow_rc, shallow_out, _shallow_err = run(["git", "-C", repo_path, "rev-parse", "--is-shallow-repository"])
+        if shallow_rc != 0:
+            log.warning(
+                "unpushed check inconclusive: could not determine shallow state repo=%s rc=%s",
+                repo_path,
+                shallow_rc,
+            )
+            return False
+        if shallow_out.strip().lower() == "true":
+            reverse_rc, _reverse_out, _reverse_err = run([
+                "git",
+                "-C",
+                repo_path,
+                "merge-base",
+                "--is-ancestor",
+                pr_head,
+                local_sha,
+            ])
+            if reverse_rc == 0:
+                return True
+            log.warning(
+                "unpushed check skipped in shallow repository: local=%s pr_head=%s",
+                local_sha,
+                pr_head,
+            )
+            return False
+        return True
+    log.warning(
+        "unpushed check inconclusive: merge-base local=%s pr_head=%s rc=%s",
+        local_sha,
+        pr_head,
+        rc,
+    )
+    return False
+
+
 def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
     """Built-in git worktree + forge PR classifier (used when no repo active_worktrees.py exists)."""
     code, out, _ = run(["git", "-C", repo_path, "worktree", "list", "--porcelain"], timeout=20)
@@ -4354,6 +4504,7 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
                 "pr": None,
                 "pr_state": None,
                 "pr_head": None,
+                "unpushed": False,
                 "reason": "excluded: detached head",
                 "dirty": dirty,
                 "changed_files": changed_files,
@@ -4368,20 +4519,39 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
                 "pr": None,
                 "pr_state": None,
                 "pr_head": None,
+                "unpushed": False,
                 "reason": "excluded: not under .worktrees/",
                 "dirty": dirty,
                 "changed_files": changed_files,
             })
             continue
         rc_rem, rem_out, _ = run(["git", "-C", repo_path, "rev-parse", "--verify", "--quiet", f"origin/{wt_branch}"])
-        remote_sha = rem_out.strip() if rc_rem == 0 else None
+        origin_sha = rem_out.strip() if rc_rem == 0 else None
         pr = prs_by_branch.get(wt_branch)
+        pr_head_raw = pr.get("headRefOid") if pr else None
+        pr_head = str(pr_head_raw or "").strip()
         pr_effective_state = (
             "MERGED"
             if pr and str(pr.get("mergedAt") or "").strip()
             else (str(pr.get("state") or "").strip().upper() if pr else None)
         )
-        if remote_sha is None:
+        # The PR's GitHub head is authoritative; local remote-tracking refs can be stale or absent.
+        remote_sha = (pr_head or origin_sha) if pr is not None else None
+        branch_on_remote = origin_sha is not None or bool(pr_head)
+        unpushed_head = pr_head or (origin_sha or "")
+        unpushed = bool(
+            pr is not None
+            and pr_effective_state not in {"MERGED", "CLOSED"}
+            and _local_has_unpushed_commits(repo_path, wt_sha, unpushed_head)
+        )
+        stale = bool(
+            pr is not None
+            and pr_effective_state not in {"MERGED", "CLOSED"}
+            and unpushed_head
+            and wt_sha != unpushed_head
+            and not unpushed
+        )
+        if not branch_on_remote:
             reason = "excluded: branch not on remote"
         elif pr is None:
             reason = "excluded: no pr for branch"
@@ -4389,10 +4559,8 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
             reason = "excluded: pr merged"
         elif pr_effective_state == "CLOSED":
             reason = "excluded: pr closed"
-        elif remote_sha != wt_sha:
+        elif unpushed:
             reason = "excluded: unpushed commits"
-        elif pr.get("headRefOid") and pr.get("headRefOid") != wt_sha:
-            reason = "excluded: local head != pr head"
         else:
             reason = "active"
         members.append({
@@ -4402,7 +4570,9 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
             "remote_sha": remote_sha,
             "pr": pr["number"] if pr else None,
             "pr_state": pr_effective_state if pr else None,
-            "pr_head": pr.get("headRefOid") if pr else None,
+            "pr_head": pr_head_raw,
+            "unpushed": unpushed,
+            "stale": stale,
             "reason": reason,
             "dirty": dirty,
             "changed_files": changed_files,
@@ -5206,11 +5376,13 @@ def _run_refresh(
     by_pr = {m["pr"]: m for m in members if m.get("pr")} if not args.only else {}
 
     def _member_unpushed(member: dict[str, Any] | None) -> bool:
+        if not member:
+            return False
+        if "unpushed" in member:
+            return bool(member.get("unpushed"))
+        # Backward compatibility for snapshots/fixtures created before the explicit field.
         return bool(
-            member
-            and member.get("local_sha")
-            and member.get("remote_sha")
-            and member["local_sha"] != member["remote_sha"]
+            member.get("local_sha") and member.get("remote_sha") and member["local_sha"] != member["remote_sha"]
         )
 
     if prs:
@@ -5496,6 +5668,17 @@ def _run_refresh(
     forge_warning = "; ".join(dict.fromkeys(w for w in forge_warnings if w))
     is_stale = bool(forge_warning or stale_prs)
 
+    try:
+        ws_sessions = _fetch_sessions_json(repo_path=repo_path, timeout=1.0) or []
+    except Exception as exc:
+        log.debug("remote_sessions fetch failed for repo=%s error=%s", repo, exc)
+        ws_sessions = []
+    remote_sessions = match_remote_interactive_sessions(
+        ws_sessions,
+        repo_path=repo_path,
+        name=repo,
+    )
+
     payload: dict[str, Any] = {
         "fetch_started_at": fetch_started_at,
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -5525,6 +5708,7 @@ def _run_refresh(
         "worktree_health": worktree_health,
         "podman_build": podman_build,
         "daemons": daemons,
+        "remote_sessions": remote_sessions,
         "open_issues": open_issues,
         "stage": stage_data,
         "attention": pruned_attention,

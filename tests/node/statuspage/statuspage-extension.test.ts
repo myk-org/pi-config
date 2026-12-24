@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as http from "node:http";
 import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -8,10 +9,14 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import {
   buildStatuspageRepoUrl,
   defaultTempRoots,
+  fetchHubStatuspagePort,
   findGitRepoRoot,
   isInsideTempDir,
   readStatuspageLockfile,
   registerStatuspage,
+  resolveRegisteredStatuspageSlug,
+  resolveRemoteHubHttpTarget,
+  resolveRemoteStatuspageTarget,
   slugifyRepoLabel,
   type StatuspageHealth,
 } from "../../../extensions/statuspage/statuspage.ts";
@@ -82,6 +87,9 @@ describe("extensions/statuspage", () => {
   let tmpDir: string;
   let origEnvEnable: string | undefined;
   let origEnvPort: string | undefined;
+  let origEnvRemoteUrl: string | undefined;
+  let origEnvWsBind: string | undefined;
+  let origEnvStatuspageBind: string | undefined;
   let origSubagent: string | undefined;
   let origSupervisedPeer: string | undefined;
 
@@ -89,10 +97,16 @@ describe("extensions/statuspage", () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "statuspage-ext-test-"));
     origEnvEnable = process.env.PI_STATUSPAGE_ENABLE;
     origEnvPort = process.env.PI_STATUSPAGE_PORT;
+    origEnvRemoteUrl = process.env.PI_WS_REMOTE_URL;
+    origEnvWsBind = process.env.PI_WS_BIND;
+    origEnvStatuspageBind = process.env.PI_STATUSPAGE_BIND;
     origSubagent = process.env.PI_SUBAGENT_CHILD;
     origSupervisedPeer = process.env.PI_COMS_SUPERVISED_PEER;
     delete process.env.PI_STATUSPAGE_ENABLE;
     delete process.env.PI_STATUSPAGE_PORT;
+    delete process.env.PI_WS_REMOTE_URL;
+    delete process.env.PI_WS_BIND;
+    delete process.env.PI_STATUSPAGE_BIND;
     delete process.env.PI_SUBAGENT_CHILD;
     delete process.env.PI_COMS_SUPERVISED_PEER;
     setGlobalSettingsPath(path.join(tmpDir, "global-settings.json"));
@@ -104,6 +118,12 @@ describe("extensions/statuspage", () => {
     else process.env.PI_STATUSPAGE_ENABLE = origEnvEnable;
     if (origEnvPort === undefined) delete process.env.PI_STATUSPAGE_PORT;
     else process.env.PI_STATUSPAGE_PORT = origEnvPort;
+    if (origEnvRemoteUrl === undefined) delete process.env.PI_WS_REMOTE_URL;
+    else process.env.PI_WS_REMOTE_URL = origEnvRemoteUrl;
+    if (origEnvWsBind === undefined) delete process.env.PI_WS_BIND;
+    else process.env.PI_WS_BIND = origEnvWsBind;
+    if (origEnvStatuspageBind === undefined) delete process.env.PI_STATUSPAGE_BIND;
+    else process.env.PI_STATUSPAGE_BIND = origEnvStatuspageBind;
     if (origSubagent === undefined) delete process.env.PI_SUBAGENT_CHILD;
     else process.env.PI_SUBAGENT_CHILD = origSubagent;
     if (origSupervisedPeer === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
@@ -1991,6 +2011,428 @@ describe("extensions/statuspage", () => {
 
       assert.equal(info.port, 47145);
       assert.ok(String(statuses.get("9b-statuspage") ?? "").includes("http://127.0.0.1:47145/?repo=acme-app"));
+    } finally {
+      onShutdown();
+    }
+  });
+
+  it("binds the statuspage daemon to pi_ws_bind when statuspage_bind is unset", async () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "global-settings.json"),
+      JSON.stringify({ statuspage_enable: true, pi_ws_bind: "0.0.0.0" }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const { pi, handlers } = makeFakePi();
+    let spawnedBind: string | undefined;
+    let spawnedReadOnly: boolean | undefined;
+    registerStatuspage(pi, {
+      lockfilePath: path.join(tmpDir, "bind-sp.lock"),
+      probeHealthFn: async () => null,
+      waitReadyFn: async () => false,
+      resolveRepoRootFn: (cwd) => cwd,
+      spawnServerFn: (_port, _root, _lock, bind, _refresh, remoteReadOnly) => {
+        spawnedBind = bind;
+        spawnedReadOnly = remoteReadOnly;
+      },
+    });
+
+    const { ctx } = makeFakeCtx("/workspace/acme-app");
+    handlers.get("session_start")![0]({ reason: "startup" }, ctx);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(spawnedBind, "0.0.0.0");
+    assert.equal(spawnedReadOnly, true);
+  });
+
+  it("prefers pi_ws_bind over legacy statuspage_bind", async () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "global-settings.json"),
+      JSON.stringify({ statuspage_enable: true, pi_ws_bind: "0.0.0.0", statuspage_bind: "127.0.0.2" }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const { pi, handlers } = makeFakePi();
+    let spawnedBind: string | undefined;
+    let spawnedReadOnly: boolean | undefined;
+    registerStatuspage(pi, {
+      lockfilePath: path.join(tmpDir, "bind-sp.lock"),
+      probeHealthFn: async () => null,
+      waitReadyFn: async () => false,
+      resolveRepoRootFn: (cwd) => cwd,
+      spawnServerFn: (_port, _root, _lock, bind, _refresh, remoteReadOnly) => {
+        spawnedBind = bind;
+        spawnedReadOnly = remoteReadOnly;
+      },
+    });
+
+    const { ctx } = makeFakeCtx("/workspace/acme-app");
+    handlers.get("session_start")![0]({ reason: "startup" }, ctx);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(spawnedBind, "0.0.0.0");
+    assert.equal(spawnedReadOnly, true);
+  });
+
+  it("falls back to legacy statuspage_bind when pi_ws_bind is absent", async () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "global-settings.json"),
+      JSON.stringify({ statuspage_enable: true, statuspage_bind: "0.0.0.0" }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const { pi, handlers } = makeFakePi();
+    let spawnedBind: string | undefined;
+    let spawnedReadOnly: boolean | undefined;
+    registerStatuspage(pi, {
+      lockfilePath: path.join(tmpDir, "bind-sp.lock"),
+      probeHealthFn: async () => null,
+      waitReadyFn: async () => false,
+      resolveRepoRootFn: (cwd) => cwd,
+      spawnServerFn: (_port, _root, _lock, bind, _refresh, remoteReadOnly) => {
+        spawnedBind = bind;
+        spawnedReadOnly = remoteReadOnly;
+      },
+    });
+
+    const { ctx } = makeFakeCtx("/workspace/acme-app");
+    handlers.get("session_start")![0]({ reason: "startup" }, ctx);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(spawnedBind, "0.0.0.0");
+    assert.equal(spawnedReadOnly, false);
+  });
+
+  it("honors an explicit loopback pi_ws_bind over legacy statuspage_bind", async () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "global-settings.json"),
+      JSON.stringify({ statuspage_enable: true, pi_ws_bind: "127.0.0.1", statuspage_bind: "0.0.0.0" }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const { pi, handlers } = makeFakePi();
+    let spawnedBind: string | undefined;
+    let spawnedReadOnly: boolean | undefined;
+    registerStatuspage(pi, {
+      lockfilePath: path.join(tmpDir, "bind-sp.lock"),
+      probeHealthFn: async () => null,
+      waitReadyFn: async () => false,
+      resolveRepoRootFn: (cwd) => cwd,
+      spawnServerFn: (_port, _root, _lock, bind, _refresh, remoteReadOnly) => {
+        spawnedBind = bind;
+        spawnedReadOnly = remoteReadOnly;
+      },
+    });
+
+    const { ctx } = makeFakeCtx("/workspace/acme-app");
+    handlers.get("session_start")![0]({ reason: "startup" }, ctx);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(spawnedBind, "127.0.0.1");
+    assert.equal(spawnedReadOnly, true);
+  });
+
+  it("rebinds a running loopback statuspage when pi_ws_bind is non-loopback", async () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "global-settings.json"),
+      JSON.stringify({ statuspage_enable: true, pi_ws_bind: "0.0.0.0" }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const { pi, handlers } = makeFakePi();
+    let stopped = false;
+    let stoppedPid: number | null = null;
+    let spawnedBind: string | undefined;
+    registerStatuspage(pi, {
+      lockfilePath: path.join(tmpDir, "bind-sp.lock"),
+      sleepFn: async () => {},
+      probeHealthFn: async (port): Promise<StatuspageHealth | null> =>
+        stopped
+          ? null
+          : { ok: true, status: "ok", port, bind: "127.0.0.1", pid: 4242, hub: true, repos: 0 },
+      stopPidFn: (pid) => {
+        stopped = true;
+        stoppedPid = pid;
+        return true;
+      },
+      waitReadyFn: async () => false,
+      resolveRepoRootFn: (cwd) => cwd,
+      spawnServerFn: (_port, _root, _lock, bind) => {
+        spawnedBind = bind;
+      },
+    });
+
+    const { ctx } = makeFakeCtx("/workspace/acme-app");
+    handlers.get("session_start")![0]({ reason: "startup" }, ctx);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(stoppedPid, 4242);
+    assert.equal(spawnedBind, "0.0.0.0");
+  });
+
+  it("resolves the remote hub statuspage host from pi_ws_remote_url", () => {
+    assert.deepEqual(resolveRemoteHubHttpTarget("ws://192.168.10.198:19190/ws/peer"), {
+      host: "192.168.10.198",
+      port: 19190,
+      secure: false,
+    });
+    const target = resolveRemoteStatuspageTarget("ws://192.168.10.198:19190/ws/peer", 47145);
+    assert.deepEqual(target, {
+      host: "192.168.10.198",
+      port: 47145,
+      url: "http://192.168.10.198:47145",
+    });
+    assert.equal(resolveRemoteStatuspageTarget("ftp://192.168.10.198/ws/peer", 47145), null);
+    assert.equal(resolveRemoteStatuspageTarget("not a url", 47145), null);
+  });
+
+  it("discovers the hub statuspage port from pi-ws-server health", async () => {
+    const server = http.createServer((req, res) => {
+      if (req.url === "/api/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok", service: "pi-ws-server", statuspagePort: 47999 }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const address = server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    try {
+      assert.equal(await fetchHubStatuspagePort("127.0.0.1", port), 47999);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("matches a registered remote repo slug by path or basename", () => {
+    const repos = [
+      { slug: "other", path: "/srv/other" },
+      { slug: "custom-label", path: "/home/myakove/docker-compose" },
+    ];
+    assert.equal(
+      resolveRegisteredStatuspageSlug(repos, "/home/myakove/docker-compose"),
+      "custom-label",
+    );
+    assert.equal(
+      resolveRegisteredStatuspageSlug(
+        [{ slug: "docker-compose", path: "/srv/mirror" }],
+        "/home/myakove/docker-compose",
+      ),
+      "docker-compose",
+    );
+    assert.equal(resolveRegisteredStatuspageSlug([], "/home/myakove/docker-compose"), null);
+  });
+
+  it("renders the remote hub statuspage link without spawning a local daemon", async () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "global-settings.json"),
+      JSON.stringify({
+        statuspage_enable: true,
+        statuspage_port: 47145,
+        pi_ws_remote_url: "ws://192.168.10.198:19190/ws/peer",
+      }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const { pi, handlers, emitted } = makeFakePi();
+    const probeCalls: Array<{ port: number; host?: string }> = [];
+    const repoCalls: Array<{ port: number; host?: string }> = [];
+    const discoveryCalls: Array<{ host: string; hubPort: number; secure: boolean }> = [];
+    let spawned = 0;
+    let registered = 0;
+
+    registerStatuspage(pi, {
+      lockfilePath: path.join(tmpDir, "remote-sp.lock"),
+      livenessPollMs: 0,
+      fetchRemoteStatuspagePortFn: async (host, hubPort, secure) => {
+        discoveryCalls.push({ host, hubPort, secure });
+        return 47999;
+      },
+      probeHealthFn: async (port, host): Promise<StatuspageHealth | null> => {
+        probeCalls.push({ port, host });
+        return { ok: true, status: "ok", port, pid: 4242, hub: true, repos: 1 };
+      },
+      fetchStatuspageReposFn: async (port, host) => {
+        repoCalls.push({ port, host });
+        return [{ slug: "custom-label", path: "/home/myakove/docker-compose" }];
+      },
+      resolveRepoRootFn: () => "/home/myakove/docker-compose",
+      spawnServerFn: () => {
+        spawned++;
+      },
+      registerRepoFn: async () => {
+        registered++;
+        return { ok: true, slug: "docker-compose" };
+      },
+    });
+
+    const { ctx, statuses } = makeFakeCtx("/home/myakove/docker-compose");
+    const onStart = handlers.get("session_start")![0];
+    const onShutdown = handlers.get("session_shutdown")![0];
+    try {
+      const infoPromise = waitForInfoEvent(pi, (d) => d?.slug === "custom-label");
+      onStart({ reason: "startup" }, ctx);
+      const info = await infoPromise;
+
+      assert.equal(info.url, "http://192.168.10.198:47999/?repo=custom-label");
+      assert.deepEqual(discoveryCalls, [{ host: "192.168.10.198", hubPort: 19190, secure: false }]);
+      assert.deepEqual(probeCalls, [{ port: 47999, host: "192.168.10.198" }]);
+      assert.deepEqual(repoCalls, [{ port: 47999, host: "192.168.10.198" }]);
+      assert.equal(spawned, 0);
+      assert.equal(registered, 0);
+      assert.ok(
+        String(statuses.get("9b-statuspage") ?? "").includes(
+          "http://192.168.10.198:47999/?repo=custom-label",
+        ),
+      );
+      assert.ok(
+        emitted.some(
+          (e) =>
+            e.name === "statuspage:info" &&
+            (e.data as any)?.url === "http://192.168.10.198:47999/?repo=custom-label",
+        ),
+      );
+    } finally {
+      onShutdown();
+    }
+  });
+
+  it("links the remote hub root when the current repo is not registered", async () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "global-settings.json"),
+      JSON.stringify({
+        statuspage_enable: true,
+        statuspage_port: 47145,
+        pi_ws_remote_url: "ws://192.168.10.198:19190/ws/peer",
+      }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const { pi, handlers } = makeFakePi();
+    registerStatuspage(pi, {
+      lockfilePath: path.join(tmpDir, "remote-sp.lock"),
+      livenessPollMs: 0,
+      fetchRemoteStatuspagePortFn: async () => 47145,
+      probeHealthFn: async (port): Promise<StatuspageHealth | null> => ({
+        ok: true,
+        status: "ok",
+        port,
+        pid: 4242,
+        hub: true,
+        repos: 0,
+      }),
+      fetchStatuspageReposFn: async () => [],
+      resolveRepoRootFn: () => "/home/myakove/docker-compose",
+    });
+
+    const { ctx, statuses } = makeFakeCtx("/home/myakove/docker-compose");
+    const onStart = handlers.get("session_start")![0];
+    const onShutdown = handlers.get("session_shutdown")![0];
+    try {
+      const infoPromise = waitForInfoEvent(pi, (d) => d?.port === 47145);
+      onStart({ reason: "startup" }, ctx);
+      const info = await infoPromise;
+
+      assert.equal(info.slug, null);
+      assert.equal(info.url, "http://192.168.10.198:47145");
+      assert.ok(String(statuses.get("9b-statuspage") ?? "").includes("http://192.168.10.198:47145"));
+    } finally {
+      onShutdown();
+    }
+  });
+
+  it("keeps the remote status link when pi_ws_bind changes", async () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "global-settings.json"),
+      JSON.stringify({
+        statuspage_enable: true,
+        statuspage_port: 47145,
+        pi_ws_bind: "0.0.0.0",
+        pi_ws_remote_url: "ws://192.168.10.198:19190/ws/peer",
+      }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const { pi, handlers } = makeFakePi();
+    let probes = 0;
+    registerStatuspage(pi, {
+      lockfilePath: path.join(tmpDir, "remote-sp.lock"),
+      livenessPollMs: 0,
+      settingsDebounceMs: 0,
+      fetchRemoteStatuspagePortFn: async () => 47145,
+      probeHealthFn: async (port): Promise<StatuspageHealth | null> => {
+        probes++;
+        return { ok: true, status: "ok", port, pid: 4242, hub: true, repos: 0 };
+      },
+      fetchStatuspageReposFn: async () => [],
+      resolveRepoRootFn: () => "/home/myakove/docker-compose",
+    });
+
+    const { ctx, statuses } = makeFakeCtx("/home/myakove/docker-compose");
+    const onStart = handlers.get("session_start")![0];
+    const onShutdown = handlers.get("session_shutdown")![0];
+    try {
+      const up = waitForInfoEvent(pi, (d) => d?.port === 47145);
+      onStart({ reason: "startup" }, ctx);
+      await up;
+      assert.ok(statuses.get("9b-statuspage"));
+      const probesBefore = probes;
+
+      pi.events.emit("orchestrator:settings-changed", {
+        key: "pi_ws_bind",
+        cwd: "/home/myakove/docker-compose",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      assert.ok(probes > probesBefore, "expected an immediate remote statuspage re-probe");
+      assert.ok(statuses.get("9b-statuspage"));
+    } finally {
+      onShutdown();
+    }
+  });
+
+  it("clears the remote hub statuspage link when the hub statuspage becomes unreachable", async () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "global-settings.json"),
+      JSON.stringify({
+        statuspage_enable: true,
+        statuspage_port: 47145,
+        pi_ws_remote_url: "ws://192.168.10.198:19190/ws/peer",
+      }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const { pi, handlers } = makeFakePi();
+    let healthy = true;
+    registerStatuspage(pi, {
+      lockfilePath: path.join(tmpDir, "remote-sp.lock"),
+      livenessPollMs: 10,
+      fetchRemoteStatuspagePortFn: async () => 47145,
+      probeHealthFn: async (port): Promise<StatuspageHealth | null> =>
+        healthy ? { ok: true, status: "ok", port, pid: 4242, hub: true, repos: 0 } : null,
+      fetchStatuspageReposFn: async () => [],
+      resolveRepoRootFn: () => "/home/myakove/docker-compose",
+    });
+
+    const { ctx, statuses } = makeFakeCtx("/home/myakove/docker-compose");
+    const onStart = handlers.get("session_start")![0];
+    const onShutdown = handlers.get("session_shutdown")![0];
+    try {
+      const up = waitForInfoEvent(pi, (d) => d?.port === 47145);
+      onStart({ reason: "startup" }, ctx);
+      await up;
+      assert.ok(statuses.get("9b-statuspage"));
+
+      const cleared = waitForInfoEvent(pi, (d) => d === null);
+      healthy = false;
+      await cleared;
+      assert.equal(statuses.get("9b-statuspage"), undefined);
     } finally {
       onShutdown();
     }

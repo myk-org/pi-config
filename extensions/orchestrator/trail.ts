@@ -1343,7 +1343,8 @@ export function createTrailIntegration(options: Options) {
   // telemetry into ~/.pi/logs/trail, which is the G1-G3 measurement source for #978.
   const log = options.logger ?? createLogger("trail");
   const child = process.env.PI_SUBAGENT_CHILD === "1";
-  const state = { generation: 0, root: "", checkedCwd: "", store: "", dirtySignal: "", pendingChildDirty: null as string | null, pendingParentDirty: null as string | null, enabled: false, initPending: false, init: undefined as Promise<void> | undefined, toolsRegistered: false, events: undefined as ExtensionAPI["events"] | undefined, value: "stale" as TrailState, nodeCount: 0, tokenSavings: 0, trailReads: 0, sourceReads: 0, repoMapShown: false, dirty: false, buildAttempted: false, warmed: false, coldAttempts: 0, refresh: undefined as Promise<boolean> | undefined, mapPaths: new Set<string>(), mapDirs: new Set<string>(), deliveredHits: new Set<string>(), ctx: undefined as any, gate: { active: false, retrieved: false, pointers: new Set<string>() } };
+  const freshGate = () => ({ active: false, retrieved: false, inFlightTrail: 0, inFlightTrailIds: new Set<string>(), pointers: new Set<string>() });
+  const state = { generation: 0, root: "", checkedCwd: "", store: "", dirtySignal: "", pendingChildDirty: null as string | null, pendingParentDirty: null as string | null, enabled: false, initPending: false, init: undefined as Promise<void> | undefined, toolsRegistered: false, events: undefined as ExtensionAPI["events"] | undefined, value: "stale" as TrailState, nodeCount: 0, tokenSavings: 0, trailReads: 0, sourceReads: 0, repoMapShown: false, dirty: false, buildAttempted: false, warmed: false, coldAttempts: 0, refresh: undefined as Promise<boolean> | undefined, mapPaths: new Set<string>(), mapDirs: new Set<string>(), deliveredHits: new Set<string>(), ctx: undefined as any, gate: freshGate() };
   const publishSavings = () => {
     if (child || !state.events) return;
     state.events.emit("pidash:trail-savings", { tokenSavings: state.tokenSavings });
@@ -1501,7 +1502,7 @@ export function createTrailIntegration(options: Options) {
     }
   };
   const invalidate = (ctx: any, reason: string) => {
-    state.generation++; state.ctx = ctx; state.enabled = false; state.initPending = false; state.init = undefined; state.value = "absent"; state.root = ""; state.checkedCwd = ""; state.store = ""; state.dirtySignal = ""; state.pendingChildDirty = null; state.pendingParentDirty = null; state.refresh = undefined; state.dirty = false; state.buildAttempted = false; state.warmed = false; state.coldAttempts = 0; state.nodeCount = 0; state.tokenSavings = 0; state.mapPaths = new Set(); state.mapDirs = new Set(["."]); state.deliveredHits.clear(); state.repoMapShown = false; state.gate = { active: false, retrieved: false, pointers: new Set<string>() };
+    state.generation++; state.ctx = ctx; state.enabled = false; state.initPending = false; state.init = undefined; state.value = "absent"; state.root = ""; state.checkedCwd = ""; state.store = ""; state.dirtySignal = ""; state.pendingChildDirty = null; state.pendingParentDirty = null; state.refresh = undefined; state.dirty = false; state.buildAttempted = false; state.warmed = false; state.coldAttempts = 0; state.nodeCount = 0; state.tokenSavings = 0; state.mapPaths = new Set(); state.mapDirs = new Set(["."]); state.deliveredHits.clear(); state.repoMapShown = false; state.gate = freshGate();
     clearSlot("trail", ctx); publishSavings(); log.info("session_invalidated", { reason });
   };
   const invoke = async (args: string[]) => {
@@ -1634,7 +1635,7 @@ export function createTrailIntegration(options: Options) {
       state.refresh = undefined; state.dirty = false; state.buildAttempted = false; state.warmed = false; state.coldAttempts = 0;
       state.root = ""; state.checkedCwd = ""; state.store = ""; state.dirtySignal = ""; state.pendingChildDirty = null; state.pendingParentDirty = null; state.tokenSavings = 0;
       state.nodeCount = 0; state.mapPaths = new Set(); state.mapDirs = new Set(["."]);
-      state.deliveredHits.clear(); state.repoMapShown = false; state.gate = { active: false, retrieved: false, pointers: new Set<string>() };
+      state.deliveredHits.clear(); state.repoMapShown = false; state.gate = freshGate();
       state.trailReads = 0; state.sourceReads = 0; state.enabled = false; state.initPending = true;
       // Provisional state while background startup runs so Pi's TUI is immediately
       // interactive even on slow filesystems (NFS) without flashing error-red (#1749).
@@ -1717,6 +1718,17 @@ export function createTrailIntegration(options: Options) {
     pi.on("tool_call", (event: any) => {
       if (!state.enabled || !["ready", "stale"].includes(state.value) || !state.gate.active || state.gate.retrieved || !trailToolReachable()) return;
       const tool = String(event?.toolName ?? event?.name ?? "").toLowerCase();
+      if (tool.startsWith("trail_")) {
+        const callId = typeof event?.toolCallId === "string" && event.toolCallId ? event.toolCallId : null;
+        if (callId) state.gate.inFlightTrailIds.add(callId);
+        state.gate.inFlightTrail++;
+        log.debug("gate_trail_in_flight", { tool, inFlightTrail: state.gate.inFlightTrail });
+        return;
+      }
+      if (state.gate.inFlightTrail > 0) {
+        log.debug("gate_allowed", { tool, pathClass: "trail_in_flight", inFlightTrail: state.gate.inFlightTrail });
+        return;
+      }
       if (tool === "read") {
         const path = repoRelative(state.root, event?.input?.path);
         const injected = path ? [...state.gate.pointers].some(pointer => samePath(path, pointer)) : false;
@@ -1745,11 +1757,35 @@ export function createTrailIntegration(options: Options) {
     });
     pi.on("tool_result", (event: any, ctx: any) => {
       state.ctx = ctx;
-      const tool = String(event.toolName).toLowerCase();
+      const tool = String(event?.toolName ?? event?.name ?? "").toLowerCase();
+      if (tool.startsWith("trail_")) {
+        const callId = typeof event?.toolCallId === "string" && event.toolCallId ? event.toolCallId : null;
+        if (callId) {
+          if (state.gate.inFlightTrailIds.delete(callId)) {
+            if (state.gate.inFlightTrail > 0) state.gate.inFlightTrail--;
+            log.debug("gate_trail_settled", { tool, isError: Boolean(event.isError), inFlightTrail: state.gate.inFlightTrail });
+            if (!event.isError) {
+              state.gate.retrieved = true; state.gate.active = false; state.gate.inFlightTrail = 0; state.gate.inFlightTrailIds.clear();
+              log.info("gate_satisfied", { by: "tool", tool });
+            }
+          } else {
+            log.debug("gate_trail_stale_result", { tool, callId, isError: Boolean(event.isError) });
+          }
+        } else {
+          if (state.gate.inFlightTrail > 0) {
+            state.gate.inFlightTrail--;
+            log.debug("gate_trail_settled", { tool, isError: Boolean(event.isError), inFlightTrail: state.gate.inFlightTrail });
+          }
+          if (!event.isError) {
+            state.gate.retrieved = true; state.gate.active = false; state.gate.inFlightTrail = 0; state.gate.inFlightTrailIds.clear();
+            log.info("gate_satisfied", { by: "tool", tool });
+          }
+        }
+      }
       const injectedRead = tool === "read" && !event.isError && (() => { const path = repoRelative(state.root, event?.input?.path); return Boolean(path && [...state.gate.pointers].some(pointer => samePath(path, pointer))); })();
-      if (!event.isError && (tool.startsWith("trail_") || injectedRead)) {
-        state.gate.retrieved = true; state.gate.active = false;
-        log.info("gate_satisfied", { by: tool.startsWith("trail_") ? "tool" : "auto_pointer_read", tool });
+      if (injectedRead) {
+        state.gate.retrieved = true; state.gate.active = false; state.gate.inFlightTrail = 0; state.gate.inFlightTrailIds.clear();
+        log.info("gate_satisfied", { by: "auto_pointer_read", tool });
       }
       const kind = !event.isError ? classifyToolUse(event.toolName, event.input) : null;
       const savings = !event.isError ? savedTokens(toolText(event.content), log) : 0;
@@ -1783,7 +1819,7 @@ export function createTrailIntegration(options: Options) {
     });
     pi.on("before_agent_start", async (event: any, ctx: any) => {
       const started = Date.now(); state.ctx = ctx; const { query, querySource } = promptQuery(event); const generation = state.generation; const root = state.root;
-      state.gate = { active: false, retrieved: false, pointers: new Set<string>() }; const gate = state.gate;
+      state.gate = freshGate(); const gate = state.gate;
       const current = () => {
         const generationMatches = state.generation === generation; const rootMatches = state.root === root; const gateMatches = state.gate === gate;
         log.debug("retrieval_current", { generationMatches, rootMatches, gateMatches });
@@ -1932,6 +1968,13 @@ export function createTrailIntegration(options: Options) {
       finish("injected", { hits: hits.length });
       return inject(event, hits);
     });
+    pi.on("agent_end", () => {
+      if (state.gate.inFlightTrail > 0 || state.gate.inFlightTrailIds.size > 0) {
+        log.debug("gate_in_flight_reset", { inFlightTrail: state.gate.inFlightTrail, inFlightTrailIds: state.gate.inFlightTrailIds.size });
+        state.gate.inFlightTrail = 0;
+        state.gate.inFlightTrailIds.clear();
+      }
+    });
     pi.on("session_compact", () => {
       state.deliveredHits.clear();
       log.debug("session_compact_cleared_delivered_hits");
@@ -1949,6 +1992,7 @@ export function createTrailIntegration(options: Options) {
       state.refresh = undefined;
       state.pendingChildDirty = null;
       state.pendingParentDirty = null;
+      state.gate = freshGate();
       clearSlot("trail", state.ctx);
     });
   };

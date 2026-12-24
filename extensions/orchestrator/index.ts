@@ -634,7 +634,14 @@ export default function (pi: ExtensionAPI) {
   // enforcement sees arguments, obfuscate tool_result BEFORE spill/LLM, and
   // obfuscate provider-bound context without mutating static system prompts.
   const secretObfuscation = registerSecretObfuscation(pi);
+  // The mandatory skill gate must fire BEFORE enforcement on tool_call: enforcement's unconditional
+  // git commit/push git-expert block would otherwise mask the work/pr-mode gate message
+  // (issue #2068 E2E: direct `git push` never surfaced "read skill before publishing").
+  const mandatorySkills = registerMandatorySkills(pi);
   registerEnforcement(pi, IN_CONTAINER, { obfuscateToolResult: secretObfuscation.obfuscateToolResult });
+  // Read tracking must run AFTER enforcement's tool_result hook so a rejected pinned-skill
+  // read (isError replacement) never unlocks the gate.
+  mandatorySkills.registerSkillReadTracking();
   // A rejected-before-run tool call must force a retry, not end the turn silently.
   registerToolArgGuard(pi);
   // Bounded auto-recovery when a provider aborts with MALFORMED_RESPONSE (#1333).
@@ -647,7 +654,6 @@ export default function (pi: ExtensionAPI) {
   registerStatusLine(pi, IN_CONTAINER, sessionTerminalNotify);
   registerDreaming(pi, spawnAsyncAgent);
   registerSkillMaintenance(pi);
-  registerMandatorySkills(pi);
   const { getCronTasks } = registerCron(pi, spawnAsyncAgent);
   // #1083: peers report their OWN workload — session crons live only in this process, so the
   // coms extension must read them here rather than scan for them.
