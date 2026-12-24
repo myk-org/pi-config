@@ -1514,7 +1514,7 @@ Long-running sessions keep session `.jsonl` files lean by spilling oversized tex
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `session_blob_externalize` | boolean | `true` | `PI_SESSION_BLOB_EXTERNALIZE` | Enable content-addressed image externalization for tool results. | Oversized (>512 KiB decoded) or repeated image blocks in a session are deduplicated into `~/.pi/blobs/<sha256>` (with a typed `.ext` sidecar when MIME type is known) and replaced with a hash/path pointer; first-time normal-sized images remain inline so the model can view them. |
+| `session_blob_externalize` | boolean | `true` | `PI_SESSION_BLOB_EXTERNALIZE` | Enable content-addressed image externalization for tool results. | Oversized (>512 KiB decoded) or repeated image blocks in a session are deduplicated into `~/.pi/blobs/<sha256>` (with a typed `.ext` sidecar when MIME type is known) and replaced with a hash/path pointer; first-time normal-sized images remain inline so the model can view them. An image that was removed from the context (`session_kept_images`, compaction) counts as first-time again. |
 
 ### `session_kept_images`
 

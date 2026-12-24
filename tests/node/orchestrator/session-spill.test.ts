@@ -22,6 +22,7 @@ import {
   writeContentBlob,
   writeSessionSpill,
 } from "../../../extensions/orchestrator/session-spill.js";
+import { registerToolResultImagePruning } from "../../../extensions/orchestrator/tool-result-images.js";
 import type { Logger } from "../../../extensions/shared/logger.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
@@ -68,7 +69,7 @@ function createHarness(opts?: { blobDir?: string; imageThresholdBytes?: number; 
     return last;
   }
 
-  return { emit };
+  return { pi, emit };
 }
 
 function writeProjectSettings(cwd: string, settings: Record<string, unknown>): void {
@@ -97,7 +98,7 @@ function setupSpillFixture(settings: Record<string, unknown> = {}, imageThreshol
   const sessionFile = path.join(cwd, "sess.jsonl");
   writeProjectSettings(cwd, settings);
   const { logger, entries } = createFakeLogger();
-  const { emit } = createHarness({ blobDir, imageThresholdBytes, logger });
+  const { emit, pi } = createHarness({ blobDir, imageThresholdBytes, logger });
   const ctx = {
     cwd,
     sessionManager: {
@@ -105,7 +106,7 @@ function setupSpillFixture(settings: Record<string, unknown> = {}, imageThreshol
       getSessionFile: () => sessionFile,
     },
   };
-  return { cwd, blobDir, sessionFile, logger, entries, emit, ctx };
+  return { cwd, blobDir, sessionFile, logger, entries, emit, ctx, pi };
 }
 
 const ENV_VARS = [
@@ -505,6 +506,39 @@ describe("session-spill (#1420)", () => {
     assert.equal(dupBlob.reason, "duplicate");
     assert.ok(dupBlob.sidecarPath?.endsWith(".png"));
     assert.deepEqual(fs.readFileSync(dupBlob.sidecarPath), smallImgBytes);
+  });
+
+  describe("reading an image again after it left the context", () => {
+    const image = (name: string) => ({ type: "image" as const, data: Buffer.from(name).toString("base64"), mimeType: "image/png" });
+    const setup = () => {
+      const { emit, ctx, pi } = setupSpillFixture({ session_blob_externalize: true, session_kept_images: 1 }, 64);
+      registerToolResultImagePruning(pi);
+      emit("session_start", {}, ctx);
+      const messages: any[] = [];
+      const read = (name: string) => {
+        const event = makeToolResultEvent({ toolName: "read", toolCallId: `tc-${messages.length}`, content: [image(name)] });
+        const content = emit("tool_result", event, ctx)?.content ?? event.content;
+        messages.push({ role: "toolResult", toolCallId: event.toolCallId, toolName: "read", content, isError: false, timestamp: 1 });
+        return content[0].type;
+      };
+      return { emit, ctx, read, sendContext: () => emit("context", { messages }, ctx) };
+    };
+
+    it("returns the image when session_kept_images removed it", () => {
+      const { read, sendContext } = setup();
+      for (const name of ["a", "b", "c"]) assert.equal(read(name), "image");
+      assert.equal(read("a"), "text", "still visible, so only a reference");
+      sendContext(); // keeps only "c"
+      assert.equal(read("a"), "image");
+      assert.equal(read("c"), "text");
+    });
+
+    it("returns the image after a compaction", () => {
+      const { emit, ctx, read } = setup();
+      assert.equal(read("a"), "image");
+      emit("session_compact", {}, ctx);
+      assert.equal(read("a"), "image");
+    });
   });
 
   it("externalizes oversized image payload on first sight", () => {
