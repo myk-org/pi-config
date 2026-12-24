@@ -1534,6 +1534,362 @@ def test_native_stage_members_reports_changed_files_for_dirty_worktree(tmp_path:
     assert matched[0]["changed_files"] == 4
 
 
+def _add_native_worktree(repo_dir: Path, branch: str, name: str) -> tuple[Path, str]:
+    """Add a .worktrees/ checkout at the current main HEAD and return it with its HEAD sha."""
+    wt_dir = repo_dir / ".worktrees" / name
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "worktree", "add", "-b", branch, str(wt_dir), "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return wt_dir, _git_run(wt_dir, "rev-parse", "HEAD")
+
+
+def _commit_in_worktree(wt_dir: Path, filename: str, content: str, message: str) -> str:
+    """Commit a file in a linked worktree and return its new HEAD sha."""
+    (wt_dir / filename).write_text(content, encoding="utf-8")
+    _git_run(wt_dir, "add", filename)
+    _git_run(wt_dir, "commit", "-m", message)
+    return _git_run(wt_dir, "rev-parse", "HEAD")
+
+
+def _native_member_for_branch(
+    repo_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    branch: str,
+    pr_summaries: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Run native worktree classification with a deterministic ``gh pr list`` payload."""
+    monkeypatch.setattr(
+        sp,
+        "gh_json",
+        lambda args: pr_summaries if args[:2] == ["pr", "list"] else None,
+    )
+    matched = [m for m in sp._native_stage_members(str(repo_dir), "acme/demo") if m.get("branch") == branch]
+    assert len(matched) == 1
+    return matched[0]
+
+
+def _pr_summary(number: int, branch: str, head: str, *, state: str = "OPEN", merged_at: str = "") -> dict[str, Any]:
+    return {
+        "number": number,
+        "headRefName": branch,
+        "state": state,
+        "headRefOid": head,
+        "mergedAt": merged_at,
+    }
+
+
+def test_native_stage_members_uses_pr_head_when_origin_ref_is_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #2080: a stale origin/<branch> must not hide a worktree already pushed to its PR head."""
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    _wt_dir, wt_sha = _add_native_worktree(repo_dir, "feat/stale-origin", "wt-stale-origin")
+    assert wt_sha == head
+    stale_sha = _git_run(repo_dir, "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "stale remote-tracking ref")
+    _git_run(repo_dir, "update-ref", "refs/remotes/origin/feat/stale-origin", stale_sha)
+
+    member = _native_member_for_branch(
+        repo_dir, monkeypatch, "feat/stale-origin", [_pr_summary(2077, "feat/stale-origin", head)]
+    )
+
+    assert member["pr"] == 2077
+    assert member["pr_head"] == head
+    assert member["remote_sha"] == head
+    assert member["unpushed"] is False
+    assert member["reason"] == "active"
+
+
+def test_native_stage_members_uses_pr_head_when_origin_ref_is_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #2080: peer clones often lack origin/<branch>; the PR head still proves the branch exists."""
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    _wt_dir, wt_sha = _add_native_worktree(repo_dir, "feat/no-origin-ref", "wt-no-origin-ref")
+    assert wt_sha == head
+
+    member = _native_member_for_branch(
+        repo_dir, monkeypatch, "feat/no-origin-ref", [_pr_summary(2080, "feat/no-origin-ref", head)]
+    )
+
+    assert member["remote_sha"] == head
+    assert member["unpushed"] is False
+    assert member["reason"] == "active"
+
+
+def test_native_stage_members_stale_worktree_is_not_unpushed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A worktree behind the PR head (wt_sha is an ancestor of pr_head) must not block ready."""
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    _wt_dir, wt_sha = _add_native_worktree(repo_dir, "feat/stale-worktree", "wt-stale-worktree")
+    assert wt_sha == head
+    pr_head = _git_run(repo_dir, "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "PR head is ahead")
+    _git_run(repo_dir, "update-ref", "refs/remotes/origin/feat/stale-worktree", head)
+
+    member = _native_member_for_branch(
+        repo_dir, monkeypatch, "feat/stale-worktree", [_pr_summary(2078, "feat/stale-worktree", pr_head)]
+    )
+
+    assert member["local_sha"] == wt_sha
+    assert member["remote_sha"] == pr_head
+    assert member["unpushed"] is False
+    assert member["stale"] is True
+    assert member["reason"] == "active"
+
+
+def test_native_stage_members_marks_worktree_unpushed_when_local_is_ahead(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A local commit on top of the PR head is genuinely unpushed."""
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    wt_dir, _wt_sha = _add_native_worktree(repo_dir, "feat/local-ahead", "wt-local-ahead")
+    local_sha = _commit_in_worktree(wt_dir, "local.txt", "local only\n", "local commit not pushed")
+    _git_run(repo_dir, "update-ref", "refs/remotes/origin/feat/local-ahead", head)
+
+    member = _native_member_for_branch(
+        repo_dir, monkeypatch, "feat/local-ahead", [_pr_summary(2081, "feat/local-ahead", head)]
+    )
+
+    assert member["local_sha"] == local_sha
+    assert member["remote_sha"] == head
+    assert member["unpushed"] is True
+    assert member["reason"] == "excluded: unpushed commits"
+
+
+def test_native_stage_members_marks_diverged_worktree_unpushed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Diverged local and PR-head commits are unpushed even though neither is an ancestor."""
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    wt_dir, _wt_sha = _add_native_worktree(repo_dir, "feat/diverged", "wt-diverged")
+    local_sha = _commit_in_worktree(wt_dir, "local.txt", "local side\n", "local divergent commit")
+    pr_head = _git_run(repo_dir, "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "PR divergent commit")
+
+    member = _native_member_for_branch(
+        repo_dir, monkeypatch, "feat/diverged", [_pr_summary(2082, "feat/diverged", pr_head)]
+    )
+
+    assert member["local_sha"] == local_sha
+    assert member["remote_sha"] == pr_head
+    assert member["unpushed"] is True
+    assert member["reason"] == "excluded: unpushed commits"
+
+
+def test_native_stage_members_missing_pr_head_object_is_not_unpushed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Peer clones may lack the PR head object; ancestry cannot be checked and must not block."""
+    repo_dir = tmp_path / "repo"
+    _head = _init_git_repo(repo_dir, with_stage=False)
+    _wt_dir, wt_sha = _add_native_worktree(repo_dir, "feat/missing-pr-object", "wt-missing-pr-object")
+    missing_pr_head = "0" * 40
+    assert missing_pr_head != wt_sha
+
+    member = _native_member_for_branch(
+        repo_dir,
+        monkeypatch,
+        "feat/missing-pr-object",
+        [_pr_summary(2083, "feat/missing-pr-object", missing_pr_head)],
+    )
+
+    assert member["remote_sha"] == missing_pr_head
+    assert member["unpushed"] is False
+    assert member["reason"] == "active"
+
+
+def test_native_stage_members_no_pr_keeps_remote_sha_none_and_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #2080 case (d): no PR keeps the existing no-PR classification and remote_sha contract."""
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    _wt_dir, _wt_sha = _add_native_worktree(repo_dir, "feat/no-pr", "wt-no-pr")
+    _git_run(repo_dir, "update-ref", "refs/remotes/origin/feat/no-pr", head)
+
+    member = _native_member_for_branch(repo_dir, monkeypatch, "feat/no-pr", [])
+
+    assert member["pr"] is None
+    assert member["remote_sha"] is None
+    assert member["unpushed"] is False
+    assert member["reason"] == "excluded: no pr for branch"
+
+
+def test_native_stage_members_falls_back_to_origin_when_pr_head_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The local remote-tracking ref remains the fallback only when the PR head is unavailable."""
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    _wt_dir, _wt_sha = _add_native_worktree(repo_dir, "feat/no-pr-head", "wt-no-pr-head")
+    _git_run(repo_dir, "update-ref", "refs/remotes/origin/feat/no-pr-head", head)
+
+    member = _native_member_for_branch(
+        repo_dir, monkeypatch, "feat/no-pr-head", [_pr_summary(2082, "feat/no-pr-head", "")]
+    )
+
+    assert member["remote_sha"] == head
+    assert member["unpushed"] is False
+    assert member["stale"] is False
+    assert member["reason"] == "active"
+
+
+def test_native_stage_members_falls_back_to_origin_for_unpushed_when_pr_head_is_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a PR head, the origin ref can still prove the local worktree has unpushed commits."""
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    wt_dir, _wt_sha = _add_native_worktree(repo_dir, "feat/origin-fallback-ahead", "wt-origin-fallback-ahead")
+    local_sha = _commit_in_worktree(wt_dir, "local.txt", "local only\n", "local commit not on origin")
+    _git_run(repo_dir, "update-ref", "refs/remotes/origin/feat/origin-fallback-ahead", head)
+
+    member = _native_member_for_branch(
+        repo_dir,
+        monkeypatch,
+        "feat/origin-fallback-ahead",
+        [_pr_summary(2084, "feat/origin-fallback-ahead", "")],
+    )
+
+    assert member["local_sha"] == local_sha
+    assert member["remote_sha"] == head
+    assert member["unpushed"] is True
+    assert member["stale"] is False
+    assert member["reason"] == "excluded: unpushed commits"
+
+
+def _native_stage_pr_head_ready_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Issue #2080 follow-up: a behind/stale worktree must not block ready or verify."""
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    _wt_dir, wt_sha = _add_native_worktree(repo_dir, "feat/stale-ready", "wt-stale-ready")
+    assert wt_sha == head
+    pr_head = _git_run(repo_dir, "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "PR head is ahead")
+    _git_run(repo_dir, "update-ref", "refs/remotes/origin/feat/stale-ready", head)
+    member = _native_member_for_branch(
+        repo_dir, monkeypatch, "feat/stale-ready", [_pr_summary(2077, "feat/stale-ready", pr_head)]
+    )
+    assert member["local_sha"] != member["remote_sha"]
+    assert member["unpushed"] is False
+    assert member["stale"] is True
+    assert member["reason"] == "active"
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    _stub_isolated_main_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("PI_STATUSPAGE_AI_REVIEWER", "off")
+    monkeypatch.setenv("PI_STATUSPAGE_E2E_GATE", "off")
+    monkeypatch.setattr(sp, "stage_members", lambda _p, _r: [member])
+
+    def fake_gh(args: list[str], cwd: str | None = None, **_kw: Any) -> Any:
+        _ = cwd
+        if args[:2] == ["pr", "list"] and "--author" in args:
+            return [{"number": 2077, "author": {"login": "alice"}}]
+        if args[:2] == ["pr", "view"]:
+            return {
+                "number": 2077,
+                "title": "PR head is ahead of stale worktree",
+                "url": "https://github.com/acme/demo/pull/2077",
+                "headRefName": "feat/stale-ready",
+                "headRefOid": pr_head,
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "reviewDecision": "APPROVED",
+                "updatedAt": "2026-06-01T12:00:00Z",
+                "body": "",
+                "state": "OPEN",
+                "mergedAt": None,
+                "author": {"login": "alice"},
+                "mergeCommit": None,
+                "reviews": [],
+                "comments": [],
+            }
+        if args[:2] == ["pr", "checks"]:
+            return [{"name": "ci", "state": "SUCCESS", "bucket": "pass", "link": ""}]
+        if args[:1] == ["api"]:
+            return {"check_runs": []}
+        return []
+
+    monkeypatch.setattr(sp, "_gh_json_result", lambda args, cwd=None, **kw: (fake_gh(args, cwd, **kw), ""))
+
+    assert (
+        sp.main([
+            "--repo-path",
+            str(repo_dir),
+            "--repo",
+            "acme/demo",
+            "--out",
+            str(out_dir),
+            "--skip-qodo",
+        ])
+        == 0
+    )
+
+    return json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+
+
+def test_native_stage_pr_head_does_not_block_ready(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data = _native_stage_pr_head_ready_payload(tmp_path, monkeypatch)
+
+    assert len(data["prs"]) == 1
+    assert data["prs"][0]["unpushed"] is False
+    assert data["prs"][0]["worktree_reason"] == "active"
+    assert data["prs"][0]["ready_for_user"] is True
+    assert "ready: #2077" in sp.summary_lines(data)
+    assert "unpushed local commits" not in sp.summary_lines(data)
+
+
+def test_native_stage_pr_head_passes_verify_statuspage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data = _native_stage_pr_head_ready_payload(tmp_path, monkeypatch)
+
+    _rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-verify", data)
+    assert verify_rc == 0
+
+
+def test_local_has_unpushed_commits_shallow_clone_does_not_block(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Shallow ancestry is inconclusive, so it must not create a false unpushed blocker."""
+
+    def fake_run(cmd: list[str], timeout: int = 120, stdin: str | None = None, cwd: str | None = None) -> Any:
+        _ = timeout, stdin, cwd
+        if "cat-file" in cmd:
+            return 0, "", ""
+        if "merge-base" in cmd:
+            return 1, "", ""
+        if "rev-parse" in cmd and "--is-shallow-repository" in cmd:
+            return 0, "true\n", ""
+        return 1, "", ""
+
+    monkeypatch.setattr(sp, "run", fake_run)
+    with caplog.at_level(logging.WARNING, logger="statuspage"):
+        assert sp._local_has_unpushed_commits("/repo", "1" * 40, "2" * 40) is False
+    assert any("shallow repository" in rec.getMessage() for rec in caplog.records)
+
+
+def test_local_has_unpushed_commits_warns_on_ancestry_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Unexpected git ancestry failures are surfaced at warning level and fail open."""
+
+    def fake_run(cmd: list[str], timeout: int = 120, stdin: str | None = None, cwd: str | None = None) -> Any:
+        _ = timeout, stdin, cwd
+        if "cat-file" in cmd:
+            return 0, "", ""
+        if "merge-base" in cmd:
+            return 128, "", "fatal: bad revision"
+        return 1, "", ""
+
+    monkeypatch.setattr(sp, "run", fake_run)
+    with caplog.at_level(logging.WARNING, logger="statuspage"):
+        assert sp._local_has_unpushed_commits("/repo", "1" * 40, "2" * 40) is False
+    assert any("merge-base" in rec.getMessage() for rec in caplog.records)
+
+
 @contextlib.contextmanager
 def _running_demo_statuspage_server(
     tmp_path: Path,
