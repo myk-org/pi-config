@@ -230,7 +230,7 @@ uv run scripts/install.py --all   # non-interactive (CI)
 In one step, the installer registers `npm:pi-orchestrator-config` and verifies `settings.json["packages"]`, configures global
 git excludes, and offers the optional tools below:
 
-- **Pi Packages.** `pi-config`, `pi-vertex-claude`, `pi-web-access`.
+- **Pi Packages.** `pi-config`, `pi-vertex-claude`, `pi-claude-sdk` (when `claude` is installed), `pi-web-access`.
 - **Python Tools.** `prek`.
 - **npm Packages.** `agent-browser`, `trail-code` (`@trailhq/trail-code`).
 - **Browser Automation.** `agent-browser` Chromium (`agent-browser install --with-deps`).
@@ -256,6 +256,7 @@ Install from npm with no git clone of this repo (`myk-pi-tools` runs on demand v
 ```bash
 pi install npm:pi-orchestrator-config
 pi install npm:@myk-org/pi-vertex-claude   # optional Vertex Claude models
+pi install npm:@myk-org/pi-claude-sdk      # optional Claude plan models, needs a logged-in claude
 pi install npm:pi-web-access               # optional web search/fetch
 ```
 
@@ -1043,6 +1044,18 @@ Google Vertex AI Claude provider for Pi, living under `packages/pi-vertex-claude
 | `@myk-org/pi-vertex-claude` | TypeScript | npm      |
 
 See [`packages/pi-vertex-claude/README.md`](packages/pi-vertex-claude/README.md) for full documentation.
+
+### pi-claude-sdk
+
+Uses the Claude plan of your own `claude` through the official Claude Agent SDK, living under `packages/pi-claude-sdk/`.
+Sign in with `claude auth login`, or set your own token in `CLAUDE_CODE_OAUTH_TOKEN`, which is then used everywhere.
+Podman peers always need the token ([how to](docs/claude-sdk-provider.md#sign-in-with-a-token)).
+
+| Package                  | Language   | Registry |
+| ------------------------ | ---------- | -------- |
+| `@myk-org/pi-claude-sdk` | TypeScript | npm      |
+
+See [`packages/pi-claude-sdk/README.md`](packages/pi-claude-sdk/README.md) for full documentation.
 
 ## License
 

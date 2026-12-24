@@ -2306,6 +2306,8 @@ function stageHoistedNpmDependencies(hostPkgDir, npmNodeModulesRoot, stageDir, l
   while (queue.length > 0) {
     const depName = queue.shift();
     if (!depName || visited.has(depName) || PI_PROVIDED_PEER_PACKAGES.has(depName)) continue;
+    // 330 MB copies of `claude`; the image has its own.
+    if (depName.startsWith("@anthropic-ai/claude-agent-sdk-")) continue;
     if (/[\x00\\]/.test(depName) || depName.split("/").some((seg) => !seg || seg === "." || seg === "..")) continue;
     visited.add(depName);
 

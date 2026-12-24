@@ -799,6 +799,17 @@ export function projectProblem(project: string): string | null {
   return null;
 }
 
+/** Why a container cannot use the claude-sdk provider, or null when it can. The host's `claude` login
+ *  is never copied into peers, so the user has to supply a token of their own. */
+export function claudePeerLoginProblem(provider: string | null | undefined, env: NodeJS.ProcessEnv): string | null {
+  if (provider?.trim() !== "claude-sdk" || env.CLAUDE_CODE_OAUTH_TOKEN?.trim()) return null;
+  return (
+    "claude-sdk needs CLAUDE_CODE_OAUTH_TOKEN in a Podman peer, because your claude login is not copied into containers. " +
+    "Ask the user to run `claude setup-token` in their own terminal, set CLAUDE_CODE_OAUTH_TOKEN to the token it prints, and start Pi again from there. " +
+    "The token must not be pasted into this chat."
+  );
+}
+
 /** Validate a peer name and build the supervisor invocation.
  *
  *  Spawning a peer is a plain `node <supervisor> <name> …` call, which is exactly why a model could
@@ -819,6 +830,8 @@ export function buildPeerSpawn(
     cpus?: number | null;
     memory?: string | null;
     pidsLimit?: number | null;
+    /** Environment the peer is started from. Default: this process. */
+    env?: NodeJS.ProcessEnv;
   },
   logger?: { warn: (msg: string, data?: unknown) => void },
 ): { ok: true; command: string[] } | { ok: false; message: string } {
@@ -884,6 +897,8 @@ export function buildPeerSpawn(
     return refuse("partial_model_override", "coms peer spawn: provider and model must be specified together");
   }
   if (args.sandbox === "podman") {
+    const loginProblem = claudePeerLoginProblem(args.provider, args.env ?? process.env);
+    if (loginProblem) return refuse("missing_claude_token", `coms peer spawn: ${loginProblem}`);
     const image = (args.image ?? "").trim();
     if (!image || /[\x00-\x1f\s]/.test(image)) {
       return refuse("invalid_image", "coms peer spawn: podman sandbox requires a valid image tag");
@@ -2890,6 +2905,11 @@ async function spawnRemotePeerViaRex(
   }
   if (rawModel && !isValidPeerModelToken(rawModel)) {
     return { ok: false, pid: null, message: `Invalid remote peer model: "${rawModel}"` };
+  }
+  const loginProblem = claudePeerLoginProblem(rawProvider, args.deps?.hostEnv ?? process.env);
+  if (loginProblem) {
+    remotePeerLog.warn("coms_spawn_refused", { reason: "missing_claude_token", cname, project });
+    return { ok: false, pid: null, message: `Remote peer spawn: ${loginProblem}` };
   }
 
   // Resolve content-hashed localhost/pi-peer:<hash> via resolveTargetPeerImageAsync() — NEVER hardcode :latest!

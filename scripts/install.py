@@ -49,6 +49,7 @@ from typing import Any
 
 try:
     from install_sources import (
+        PI_CLAUDE_SDK_NPM,
         PI_CONFIG_NPM,
         PI_INSTALLER_URL,
         PI_VERTEX_NPM,
@@ -79,6 +80,7 @@ except ModuleNotFoundError:
     PI_VERTEX_NPM = "npm:@myk-org/pi-vertex-claude"
     PI_CONFIG_NPM = "npm:pi-orchestrator-config"
     PI_WEB_ACCESS_NPM = "npm:pi-web-access"
+    PI_CLAUDE_SDK_NPM = "npm:@myk-org/pi-claude-sdk"
     UV_INSTALLER_URL = "https://astral.sh/uv/install.sh"
     PI_INSTALLER_URL = "https://pi.dev/install.sh"
     QODO_INSTALLER_URL = (
@@ -1827,6 +1829,8 @@ def build_steps(prereqs: dict[str, bool]) -> list[Step]:
     pi_cfg = is_pi_pkg_installed(settings_text, PI_CONFIG_NPM) and not should_migrate_pi_config_to_npm(settings_text)
     pi_vtx = is_pi_pkg_installed(settings_text, PI_VERTEX_NPM) and not should_migrate_vertex_to_npm(settings_text)
     pi_web = is_pi_pkg_installed(settings_text, "pi-web-access")
+    pi_claude = is_pi_pkg_installed(settings_text, PI_CLAUDE_SDK_NPM)
+    claude_dis = pi_dis or ("" if pi_claude or shutil.which("claude") else "requires claude")
     log.debug(
         "pi package detection pi-config-ready=%s vertex-ready=%s web=%s pi-config-migrate=%s vertex-migrate=%s",
         pi_cfg,
@@ -1856,6 +1860,14 @@ def build_steps(prereqs: dict[str, bool]) -> list[Step]:
                 disabled=pi_dis,
                 install_cmd=vertex_pi_cmd(pi_vtx, settings_text),
                 verify_pi_package=PI_VERTEX_NPM,
+            ),
+            Tool(
+                "pi-claude-sdk",
+                "Claude via your Claude plan and the claude CLI",
+                installed=pi_claude,
+                disabled=claude_dis,
+                install_cmd=f"pi install {PI_CLAUDE_SDK_NPM}",
+                verify_pi_package=PI_CLAUDE_SDK_NPM,
             ),
             Tool(
                 "pi-web-access",

@@ -6,7 +6,7 @@ invariants, and local docs preview.
 ## Workspace Test Suites & Sidecar Checks
 
 - **Core suites:** `tox`, `uv run --group tests pytest`, `npx tsx --test tests/node/**/*.test.ts`, and
-  `npm run typecheck` (strict across all 7 TypeScript projects including `tests/node/**/*.ts` via
+  `npm run typecheck` (strict across all 8 TypeScript projects including `tests/node/**/*.ts` via
   `tsconfig.tests.json`; test-only: `npm run typecheck:tests`).
 - **pi-sidecar (`packages/pi-sidecar/`):** Required whenever changing `extensions/{providers,shared}/`:
   run `npx tsx --test packages/pi-sidecar/tests/test_ts/*.test.ts`, preserve shared types and re-exports
@@ -53,13 +53,17 @@ and `scripts/check-test-isolation.mjs`) so missing mocks can never touch real ho
   and UI `src/` + `dist/` (never pack the entire `extensions/pidash/` directory). `prepack` runs
   `npm run build:extension-uis`.
 - **Published installs only (npm + PyPI):** User install and runtime rely on published packages only
-  (`npm:pi-orchestrator-config`, `npm:@myk-org/pi-vertex-claude`, `npm:pi-web-access`, PyPI
+  (`npm:pi-orchestrator-config`, `npm:@myk-org/pi-vertex-claude`, `npm:@myk-org/pi-claude-sdk`, `npm:pi-web-access`, PyPI
   `myk-pi-tools`; `scripts/httpd.py` reads from `~/.pi/agent/npm/node_modules/pi-orchestrator-config`). Never
   add `pi install git:github.com/myk-org/pi-config`, `git+https` `myk-pi-tools`, or `git clone` of
   `myk-org/pi-config` in `scripts/install.py` (install and migration helpers verified by `tests/python/test_install.py`).
 - **CLI in prompts and rules:** Always reference `uvx myk-pi-tools@latest <subcommand>` in prompts and
   rules. Because `uvx` runs published PyPI, verify local CLI fixes against the working tree; release
   scripts use the local build.
+
+- **`@anthropic-ai/claude-agent-sdk` stays in `packages/pi-claude-sdk`:** Its optional platform packages each hold a
+  `claude` binary of about 330 MB. The root `overrides` keep them out of this checkout, but `overrides` do not apply to
+  users, so `pi-orchestrator-config` must never depend on the SDK.
 
 ## Docs Site Local Preview
 

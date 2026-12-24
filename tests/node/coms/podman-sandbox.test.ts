@@ -156,6 +156,9 @@ describe("Podman sandbox settings & Containerfile.peer invariants", () => {
     const layer2Match = instructions.match(/uv run \/tmp\/install\.py --all[\s\S]*?ln -s \/opt\/node_modules/);
     assert.ok(layer2Match && !/\nRUN\s/.test(layer2Match[0]), "node_modules move must stay folded in Layer 2 RUN");
 
+    // Podman 6.1 can save such a layer with /home/peer owned by root, and claude is installed after it.
+    assert.doesNotMatch(instructions.slice(instructions.indexOf("ARG PI_VERSION")), /type=cache,target=\/home\/peer/);
+
     const dnfBlock = instructions.match(/dnf install[\s\S]*?dnf clean all/);
     assert.ok(dnfBlock);
     assert.doesNotMatch(dnfBlock[0], /^\s+(?:nodejs|npm)\s*\\?$/m);

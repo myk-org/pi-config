@@ -730,6 +730,21 @@ describe("spawnRemoteSupervisedPeer Podman-only fail-closed (#1962)", () => {
   });
 });
 
+describe("spawnRemoteSupervisedPeer with claude-sdk (#2104)", () => {
+  it("is refused without the user's token before the machine is contacted", async () => {
+    const rexCalls: CapturedRexCall[] = [];
+    const result = await spawnRemoteSupervisedPeer(
+      makeSpawnArgs(makeMachine(), makeTempDir("remote-claude-home-"), "https://github.com/org/repo.git", rexCalls, {
+        remoteMachinesEnabled: true,
+        provider: "claude-sdk",
+        model: "claude-sonnet-5-6",
+        deps: { hostEnv: {} },
+      }),
+    );
+    assert.deepEqual([result.ok, /claude setup-token/.test(result.message), rexCalls.length], [false, true, 0]);
+  });
+});
+
 const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
 
 function sendKeys(comp: { handleInput?: (data: string) => void }, keys: string): void {

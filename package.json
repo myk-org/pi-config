@@ -10,6 +10,7 @@
     "node": ">=22.19.0"
   },
   "workspaces": [
+    "packages/pi-claude-sdk",
     "packages/pi-sidecar",
     "packages/pi-vertex-claude",
     "extensions/pidiff/pidiff-ui"
@@ -108,7 +109,7 @@
     "build:extension-uis": "bash scripts/build-extension-uis.sh",
     "check:arch": "node scripts/check-architecture.mjs",
     "check:test-isolation": "node scripts/check-test-isolation.mjs",
-    "typecheck": "tsc -p tsconfig.typecheck.json && tsc -p tsconfig.tests.json && tsc -p packages/pi-vertex-claude/tsconfig.json && tsc -p packages/pi-sidecar/tsconfig.json && tsc -p extensions/shared/ui/tsconfig.json && tsc -p extensions/pidiff/pidiff-ui/tsconfig.json && tsc -p extensions/pidash/pidash-ui/tsconfig.json",
+    "typecheck": "tsc -p tsconfig.typecheck.json && tsc -p tsconfig.tests.json && tsc -p packages/pi-vertex-claude/tsconfig.json && tsc -p packages/pi-claude-sdk/tsconfig.json && tsc -p packages/pi-sidecar/tsconfig.json && tsc -p extensions/shared/ui/tsconfig.json && tsc -p extensions/pidiff/pidiff-ui/tsconfig.json && tsc -p extensions/pidash/pidash-ui/tsconfig.json",
     "typecheck:tests": "tsc -p tsconfig.tests.json",
     "test:podman-e2e": "PI_PODMAN_E2E=1 npx tsx --test tests/node/coms/podman-sandbox-e2e.test.ts",
     "prepack": "npm run build:extensions -- --prune-all && npm run build:extension-uis"
@@ -121,7 +122,14 @@
   },
   "overrides": {
     "undici": ">=8.12.4 <9.0.0",
-    "protobufjs": "7.6.5"
+    "protobufjs": "7.6.5",
+    "@anthropic-ai/claude-agent-sdk-linux-x64": "npm:@anthropic-ai/claude-agent-sdk-win32-arm64@^0.3.358",
+    "@anthropic-ai/claude-agent-sdk-linux-arm64": "npm:@anthropic-ai/claude-agent-sdk-win32-arm64@^0.3.358",
+    "@anthropic-ai/claude-agent-sdk-linux-x64-musl": "npm:@anthropic-ai/claude-agent-sdk-win32-arm64@^0.3.358",
+    "@anthropic-ai/claude-agent-sdk-linux-arm64-musl": "npm:@anthropic-ai/claude-agent-sdk-win32-arm64@^0.3.358",
+    "@anthropic-ai/claude-agent-sdk-darwin-x64": "npm:@anthropic-ai/claude-agent-sdk-win32-arm64@^0.3.358",
+    "@anthropic-ai/claude-agent-sdk-darwin-arm64": "npm:@anthropic-ai/claude-agent-sdk-win32-arm64@^0.3.358",
+    "@anthropic-ai/claude-agent-sdk-win32-x64": "npm:@anthropic-ai/claude-agent-sdk-win32-arm64@^0.3.358"
   },
   "pi": {
     "changelogPath": "./CHANGELOG.md",
