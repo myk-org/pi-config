@@ -34,6 +34,13 @@ export function normalizePrecheck(value: unknown): string | undefined {
   return value.trim() || undefined;
 }
 
+/** Pi cannot see whether a slash command succeeded, so skipping one could hide a failed run. */
+export function assertPrecheckSupported(precheck: string | undefined, task: string): void {
+  if (precheck && task.trim().startsWith("/")) {
+    throw new Error('precheck is not supported when the task is a slash command; pass precheck: "" to remove it');
+  }
+}
+
 /** Throws when stored pre-check fields are malformed. Disk data is untrusted. */
 export function validatePrecheckFields(value: { precheck?: unknown; precheckState?: unknown }): void {
   if (value.precheck !== undefined && (typeof value.precheck !== "string" || !value.precheck.trim() || value.precheck.length > PRECHECK_MAX_COMMAND_CHARS)) {

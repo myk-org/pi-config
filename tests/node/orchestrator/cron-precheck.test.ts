@@ -140,13 +140,17 @@ describe("cron pre-check scheduling", () => {
     assert.equal(h.task().precheckState, undefined);
   });
 
-  it("warns the user when the pre-check of a slash command fails", async () => {
+  it("rejects a pre-check on a slash command", async () => {
+    const h = harness();
+    await h.exec({ action: "add", description: "check", task: "/report", interval_seconds: 60, precheck: "list-prs" }).catch(() => "");
+    assert.equal(h.task(), undefined);
+  });
+
+  it("rejects turning a task with a pre-check into a slash command", async () => {
     const h = harness();
     await h.add();
-    await h.exec({ action: "edit", id: `session:${h.task().id}`, task: "/report" });
-    h.state.result = { ok: false, reason: "exit code 2" };
-    await h.fire();
-    assert.match(h.notices.join("\n"), /exit code 2/);
+    await h.exec({ action: "edit", id: `session:${h.task().id}`, task: "/report" }).catch(() => "");
+    assert.equal(h.task().task, "Report new PRs");
   });
 
   it("rejects a pre-check that is too long", async () => {

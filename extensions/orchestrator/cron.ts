@@ -14,7 +14,7 @@ import { parseModelOverride } from "./parse-model-override.js";
 import { openCronStatusOverlay } from "./cron-status-ui.js";
 import { clearSlotTooltip, setSlot, setSlotTooltip } from "./status-bar.js";
 import { hasInteractiveTui, isBrowserDispatch, isHeadlessChildSession } from "../shared/live-ctx.js";
-import { acquireLeaderLock, applyCronRunOutcomeUpdate, durableCronSupported, isCronNoopOutput, isLeaderLockCurrent, isPrecheckUnchanged, normalizePrecheck, validatePrecheckFields, type CronPrecheckState, mutateDurableCronStore, readDurableCronStore, readDurableCronStoreOutcome, recordDurableCronRunOutcome, refreshLeaderLock, releaseLeaderLock, setDurableCronPaused, validateDurableCronTask, type CronLockOwner, type CronRunOutcome, type CronScope, type DurableCronTask } from "./cron-store.js";
+import { acquireLeaderLock, applyCronRunOutcomeUpdate, assertPrecheckSupported, durableCronSupported, isCronNoopOutput, isLeaderLockCurrent, isPrecheckUnchanged, normalizePrecheck, validatePrecheckFields, type CronPrecheckState, mutateDurableCronStore, readDurableCronStore, readDurableCronStoreOutcome, recordDurableCronRunOutcome, refreshLeaderLock, releaseLeaderLock, setDurableCronPaused, validateDurableCronTask, type CronLockOwner, type CronRunOutcome, type CronScope, type DurableCronTask } from "./cron-store.js";
 
 export { isCronNoopOutput, type CronRunOutcome } from "./cron-store.js";
 
@@ -123,6 +123,7 @@ function applyCronPatch<T extends CronTask | DurableCronTask>(current: T, detail
   const quiet_on_noop = details.quiet_on_noop !== undefined ? details.quiet_on_noop : current.quiet_on_noop;
 
   const precheck = details.precheck !== undefined ? normalizePrecheck(details.precheck) : current.precheck;
+  assertPrecheckSupported(precheck, taskText);
   // A different question or a different task must run once before anything can be skipped.
   const precheckState = precheck === current.precheck && taskText === current.task ? current.precheckState : undefined;
 
@@ -460,7 +461,7 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any, options: { 
       let precheckHash: string | undefined;
       let precheckFailure: string | undefined;
       const checked = { precheck: task.precheck, task: task.task };
-      if (checked.precheck) {
+      if (checked.precheck && !checked.task.trim().startsWith("/")) {
         const result = await (options.runPrecheck ?? runCronPrecheck)(checked.precheck, task.cwd, ctx);
         if (!isCurrent()) { log.debug("cron_execution_fenced", { id: qualifyCronId(task), reason: "stale_timer" }); return; }
         if (result.ok && isPrecheckUnchanged(task, result.hash)) {
@@ -489,15 +490,6 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any, options: { 
         task.precheckState = precheckHash === undefined ? undefined : { hash: precheckHash, runAt: runStartedAt };
         persist(task, "precheckState");
       };
-      /** A slash command cannot carry a note for the model, so tell the user directly. */
-      const reportSlashPrecheckFailure = () => {
-        if (precheckFailure === undefined) return;
-        try {
-          ctx?.ui?.notify?.(`Cron "${task.description}": the pre-check could not be used (${precheckFailure.slice(0, 300)}). The command ran anyway.`, "warning");
-        } catch (error: any) {
-          log.warn("cron_precheck_notify_failed", { id: qualifyCronId(task), error: error?.message || String(error) });
-        }
-      };
       const cmd = task.task.trim();
       if (cmd.startsWith("/")) {
         if (durable(task.scope) && !refreshLeaderLock(projectStore(task.cwd), owned.get(projectStore(task.cwd))!)) {
@@ -505,8 +497,6 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any, options: { 
           election(); return;
         }
         dispatchCronCommand(cmd);
-        rememberPrecheck();
-        reportSlashPrecheckFailure();
         recordCronRunOutcome({
           cronTaskId: task.id,
           runId: randomUUID(),
@@ -533,8 +523,6 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any, options: { 
           election(); return;
         }
         dispatchCronCommand(liveCmd);
-        rememberPrecheck();
-        reportSlashPrecheckFailure();
         recordCronRunOutcome({
           cronTaskId: task.id,
           runId: randomUUID(),
@@ -685,6 +673,7 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any, options: { 
     validateSchedule(details);
     if (details.quiet_on_noop !== undefined && typeof details.quiet_on_noop !== "boolean") throw new Error("quiet_on_noop must be a boolean");
     const precheck = normalizePrecheck(details.precheck);
+    assertPrecheckSupported(precheck, details.task);
     const task: CronTask = { id: randomUUID(), scope, cwd: ctx?.cwd || process.cwd(), description: details.description || details.task.slice(0, 60), task: details.task, intervalMs: details.interval_seconds !== undefined ? details.interval_seconds * 1000 : undefined, atHour: details.at_hour, atMinute: details.at_minute ?? (details.at_hour !== undefined ? 0 : undefined), model: normalizeModel(details.model), ...(details.quiet_on_noop !== undefined ? { quiet_on_noop: details.quiet_on_noop } : {}), ...(precheck ? { precheck } : {}), createdAt: Date.now(), leader: scope === "session" };
     if (!task.task || (!task.intervalMs && task.atHour === undefined)) throw new Error("task and a schedule are required");
     if (durable(scope)) mutateDurableCronStore(projectStore(task.cwd), old => [...old, task as DurableCronTask]);
