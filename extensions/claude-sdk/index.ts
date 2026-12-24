@@ -41,7 +41,7 @@ export interface Dependencies {
 	readLoginStatus: (binary: string, env: Env) => Promise<LoginStatus>;
 	loginMarker: () => string;
 	loginPollMs: number;
-	runtime: { installed(): boolean; load(): Promise<Runtime> };
+	runtime: { load(): Promise<Runtime> };
 	cache: ModelCache;
 }
 
@@ -77,8 +77,15 @@ export function claudeOptions(binary: string, env: Env): Options {
 }
 
 /** `--model claude-sdk/…`, `--provider claude-sdk`, `--list-models claude-sdk`: Pi needs the models right away. */
-function asksForProvider(argv: readonly string[]): boolean {
-	return argv.slice(2).some((arg) => /^(?:--[a-z-]+=)?claude-sdk(?:\/\S*)?$/.test(arg));
+function needsModelsNow(argv: readonly string[], known: readonly ChatModelConfig[]): boolean {
+	const args = argv.slice(2);
+	const asked = args.map((arg) => /^(?:--[a-z-]+=)?claude-sdk(?:\/(\S*))?$/.exec(arg)).find((match) => match !== null);
+	if (!asked) return false;
+	if (known.length === 0) return true;
+	const model = asked[1] ?? (args.includes("--model") ? args[args.indexOf("--model") + 1] : undefined);
+	// Pi accepts a part of the id and a thinking level after a colon.
+	const wanted = model?.split(":")[0]?.toLowerCase() ?? "";
+	return !known.some(({ id }) => id.toLowerCase().includes(wanted));
 }
 
 export function createExtension(overrides: Partial<Dependencies> = {}) {
@@ -98,6 +105,7 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 		let offered: string | undefined;
 		let stopped = false;
 		let timer: NodeJS.Timeout | undefined;
+		let checking = false;
 
 		const offer = (models: ChatModelConfig[]): void => {
 			const state = JSON.stringify(models);
@@ -113,19 +121,27 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 			offered = state;
 			log.info("provider registered", { models: models.map((model) => model.id) });
 		};
+		const withdraw = (): void => {
+			deps.cache.clear();
+			if (offered === undefined) return;
+			pi.unregisterProvider(PROVIDER);
+			offered = undefined;
+		};
 
 		const refresh = async (): Promise<"ready" | "signed-out" | "failed"> => {
 			const login = await deps.readLoginStatus(binary, env);
+			if (stopped) return "failed";
 			if (!login.ok) {
 				log.info("no usable Claude plan login", { reason: login.reason });
 				if (login.failed) return "failed";
-				deps.cache.clear();
+				withdraw();
 				return "signed-out";
 			}
 			try {
 				const { query } = await deps.runtime.load();
 				const models = toProviderModels(await discoverModels(query, options), getBuiltinModels("anthropic"));
 				if (models.length === 0) throw new Error("claude listed no models");
+				if (stopped) return "failed";
 				deps.cache.write(models);
 				offer(models);
 				return "ready";
@@ -135,17 +151,29 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 			}
 		};
 
+		/** One check at a time, so an older answer cannot replace a newer one. */
 		const refreshInBackground = async (ctx: ExtensionContext): Promise<void> => {
-			const wasOffered = offered !== undefined;
-			const marker = deps.loginMarker();
-			const result = await refresh();
-			if (stopped) return;
-			if (result !== "ready") waitForLogin(ctx, marker);
-			else if (!wasOffered) ctx.ui.notify("The models of your Claude plan are ready. Choose one under claude-sdk.", "info");
+			if (checking) return;
+			checking = true;
+			try {
+				const wasOffered = offered !== undefined;
+				const marker = deps.loginMarker();
+				const result = await refresh();
+				if (stopped) return;
+				if (result !== "ready") waitForLogin(ctx, marker);
+				if (result === "ready" && !wasOffered) {
+					ctx.ui.notify("The models of your Claude plan are ready. Choose one under claude-sdk.", "info");
+				} else if (result === "signed-out" && wasOffered) {
+					ctx.ui.notify("Claude is signed out, so its models were removed. Run `claude auth login` to get them back.", "warning");
+				}
+			} finally {
+				checking = false;
+			}
 		};
 
 		/** Checks two file dates and asks `claude` only when one changed. */
 		const waitForLogin = (ctx: ExtensionContext, before: string): void => {
+			clearInterval(timer);
 			timer = setInterval(() => {
 				if (deps.loginMarker() === before) return;
 				clearInterval(timer);
@@ -155,9 +183,10 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 		};
 		const reportFailure = (error: unknown) => log.error("the background check failed", { error: String(error) });
 
-		const known = deps.runtime.installed() ? deps.cache.read() : [];
+		// Also offered while the SDK is missing, such as after an update: the first prompt downloads it.
+		const known = deps.cache.read();
 		if (known.length > 0) offer(known);
-		else if (asksForProvider(deps.argv)) await refresh();
+		if (needsModelsNow(deps.argv, known)) await refresh();
 
 		pi.on("session_start", (_event, ctx) => {
 			// Agents and one-off prompts end soon; the sessions people work in keep the list current.

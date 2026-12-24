@@ -43,7 +43,7 @@ function dependencies(claude: ReturnType<typeof createFakeClaude>): Partial<Depe
     readLoginStatus: async (): Promise<LoginStatus> => ({ ok: true, plan: "pro" }),
     loginMarker: () => "0",
     loginPollMs: 5,
-    runtime: { installed: () => true, load: async () => claude.runtime },
+    runtime: { load: async () => claude.runtime },
     cache: memoryCache(),
   };
 }
@@ -56,18 +56,21 @@ const KNOWN = [{ id: "claude-haiku-5-5" }] as ChatModelConfig[];
 async function load(overrides: Partial<Dependencies>, claude = createFakeClaude([])) {
   const registered: string[][] = [];
   const notices: string[] = [];
+  const removed: string[] = [];
   const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
   await createExtension({ ...dependencies(claude), ...overrides })({
     registerProvider: (name: string, config: { models: ChatModelConfig[] }) => {
       assert.equal(name, PROVIDER);
       registered.push(config.models.map((model) => model.id));
     },
+    unregisterProvider: (name: string) => removed.push(name),
     on: (name: string, handler: (event: unknown, ctx: unknown) => void) => handlers.set(name, handler),
   } as unknown as ExtensionAPI);
   const stop = () => handlers.get("session_shutdown")?.({}, {});
   cleanup.push(stop);
   return {
     registered,
+    removed,
     notices,
     stop,
     start: (hasUI = true) => handlers.get("session_start")?.({}, { hasUI, ui: { notify: (text: string) => notices.push(text) } }),
@@ -88,8 +91,8 @@ describe("registration", () => {
     ["the setting is off", { enabled: () => false }],
     ["claude is not installed", { findClaude: () => undefined }],
     ["claude is logged out", { readLoginStatus: signedOut }],
-    ["the SDK does not load", { runtime: { installed: () => false, load: async () => { throw new Error("offline"); } } }],
-    ["the plan has no models", { runtime: { installed: () => true, load: async () => createFakeClaude([], []).runtime } }],
+    ["the SDK does not load", { runtime: { load: async () => { throw new Error("offline"); } } }],
+    ["the plan has no models", { runtime: { load: async () => createFakeClaude([], []).runtime } }],
   ] as Array<[string, Partial<Dependencies>]>) {
     it(`adds nothing when ${name}`, async () => {
       assert.deepEqual((await load(overrides)).registered, []);
@@ -98,13 +101,25 @@ describe("registration", () => {
 
   it("does not hold up a start that does not ask for it", async () => {
     let loads = 0;
-    const pi = await load({ argv: PLAIN_START, runtime: { installed: () => false, load: async () => { loads++; throw new Error(); } } });
+    const pi = await load({ argv: PLAIN_START, runtime: { load: async () => { loads++; throw new Error(); } } });
     assert.deepEqual([loads, pi.registered], [0, []]);
   });
 
   it("offers the models of the last start at once", async () => {
     assert.deepEqual((await load({ argv: PLAIN_START, cache: memoryCache(KNOWN) })).registered, [["claude-haiku-5-5"]]);
   });
+
+  for (const [args, checked] of [
+    [["--model", "claude-sdk/claude-opus-5-6"], true],
+    [["--provider", "claude-sdk", "--model", "claude-opus-5-6"], true],
+    [["--model", "claude-sdk/haiku:high"], false],
+    [["--provider", "claude-sdk"], false],
+  ] as const) {
+    it(`${checked ? "asks claude again" : "starts at once"} for ${args.join(" ")} when only Haiku is known`, async () => {
+      const pi = await load({ argv: [...PLAIN_START, ...args], cache: memoryCache(KNOWN) });
+      assert.equal(pi.registered.length, checked ? 2 : 1);
+    });
+  }
 
   it("adds the models to a running session after the first download", async () => {
     const pi = await load({ argv: PLAIN_START });
@@ -152,11 +167,25 @@ describe("registration", () => {
     assert.deepEqual(pi.registered, [MODEL_IDS]);
   });
 
-  it("forgets the models after a sign-out", async () => {
+  it("removes the models after a sign-out", async () => {
     const cache = memoryCache(KNOWN);
     const pi = await load({ argv: PLAIN_START, cache, readLoginStatus: signedOut });
     pi.start();
-    await pi.until(() => cache.read().length === 0);
+    await pi.until(() => pi.notices.length > 0);
+    assert.deepEqual([cache.read(), pi.removed], [[], [PROVIDER]]);
+    assert.match(pi.notices[0]!, /claude auth login/);
+  });
+
+  it("checks only once when sessions start in quick succession", async () => {
+    let checks = 0;
+    const pi = await load({
+      argv: PLAIN_START,
+      readLoginStatus: async () => { checks++; await sleep(10); return { ok: true, plan: "pro" }; },
+    });
+    pi.start();
+    pi.start();
+    await pi.until(() => pi.notices.length > 0);
+    assert.equal(checks, 1);
   });
 
   it("keeps the models when claude cannot say whether it is signed in", async () => {
@@ -179,12 +208,13 @@ describe("registration", () => {
 
   it("adds nothing to a session that has ended", async () => {
     let finish = (_status: LoginStatus) => {};
-    const pi = await load({ argv: PLAIN_START, readLoginStatus: () => new Promise((resolve) => { finish = resolve; }) });
+    const cache = memoryCache();
+    const pi = await load({ argv: PLAIN_START, cache, readLoginStatus: () => new Promise((resolve) => { finish = resolve; }) });
     pi.start();
     pi.stop();
     finish({ ok: true, plan: "pro" });
     await sleep(20);
-    assert.deepEqual([pi.registered, pi.notices], [[], []]);
+    assert.deepEqual([pi.registered, pi.notices, cache.read()], [[], [], []]);
   });
 
   it("runs the user's own binary without Claude Code's tools", () => {

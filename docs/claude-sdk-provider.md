@@ -27,6 +27,7 @@ Or start `pi` as usual and pick a model under `claude-sdk`.
 - **First start:** Pi downloads the Claude Agent SDK with npm (about 70 MB on disk) into `~/.pi/agent/claude-agent-sdk/`. This runs in the background, and a message tells you when the models are ready. Without internet, Pi works as usual and tries again at the next start.
 - **Later starts:** The models are there at once. Pi updates the list in the background.
 - **Signing in while Pi is open:** After `claude auth login`, the models appear in the open session within about a minute.
+- **Signing out:** After `claude auth logout`, the next new or resumed session removes the models and tells you so. They come back when you sign in again.
 
 To turn the provider off, set [`claude_sdk_enabled`](configuration.html) to `false`.
 

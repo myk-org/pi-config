@@ -37,12 +37,12 @@ describe("SDK download", () => {
     assert.ok(npm.calls[0]!.args.includes("--omit=optional"));
   });
 
-  it("uses the same versions as the tests and types of this repository", () => {
+  it("pins the versions of the dev dependencies", () => {
     const { devDependencies } = JSON.parse(fs.readFileSync("package.json", "utf8"));
     for (const [name, version] of Object.entries(SDK_PACKAGES)) assert.equal(devDependencies[name], version, name);
   });
 
-  it("downloads once and reuses the copy at the next start", async () => {
+  it("reuses the copy at the next start", async () => {
     const root = makeTempDir("claude-runtime-");
     const npm = fakeNpm();
     const runtime = new SdkRuntime(root, npm.run);
@@ -60,21 +60,34 @@ describe("SDK download", () => {
     assert.equal(fs.readdirSync(root).length, 1, "no partial copy is left");
   });
 
-  it("tries again after a failed download and leaves nothing behind", async () => {
+  it("leaves nothing behind after a failed download", async () => {
     const root = makeTempDir("claude-runtime-");
+    await assert.rejects(new SdkRuntime(root, async () => { throw new Error("offline"); }).load(), /offline/);
+    assert.deepEqual(fs.readdirSync(root), []);
+  });
+
+  it("tries again after a failed download", async () => {
     const npm = fakeNpm();
     let offline = true;
-    const runtime = new SdkRuntime(root, async (args, cwd) => {
+    const runtime = new SdkRuntime(makeTempDir("claude-runtime-"), async (args, cwd) => {
       if (offline) throw new Error("offline");
       await npm.run(args, cwd);
     });
     await assert.rejects(runtime.load(), /offline/);
-    assert.deepEqual(fs.readdirSync(root), []);
     offline = false;
-    await runtime.load();
+    assert.equal((await runtime.load()).query as unknown, "query");
   });
 
-  it("removes only copies that have not changed for a week", async () => {
+  it("marks an old copy as used when it is loaded", async () => {
+    const root = makeTempDir("claude-runtime-");
+    await new SdkRuntime(root, fakeNpm().run).load();
+    const copy = path.join(root, fs.readdirSync(root)[0]!);
+    fs.utimesSync(copy, 0, 0);
+    await new SdkRuntime(root, fakeNpm().run).load();
+    assert.ok(fs.statSync(copy).mtimeMs > 0);
+  });
+
+  it("removes only copies that were not used for a week", async () => {
     const root = makeTempDir("claude-runtime-");
     for (const name of ["old", "recent"]) fs.mkdirSync(path.join(root, name));
     fs.utimesSync(path.join(root, "old"), 0, 0);

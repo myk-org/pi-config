@@ -38,7 +38,7 @@ export { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 export { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 `;
 const INSTALL_TIMEOUT_MS = 5 * 60 * 1000;
-/** Another Pi may still run an older pi-config, so its copy is kept for a while. */
+/** Another Pi may still run an older pi-config, so its copy is kept while it is used. */
 const OLD_COPY_MS = 7 * 24 * 60 * 60 * 1000;
 
 export type RunNpm = (args: string[], cwd: string) => Promise<void>;
@@ -79,8 +79,18 @@ export class SdkRuntime {
 	}
 
 	async #load(): Promise<Runtime> {
-		if (!this.installed()) await this.#install();
+		if (this.installed()) this.#markUsed();
+		else await this.#install();
 		return (await import(pathToFileURL(path.join(this.#dir, ENTRY)).href)) as Runtime;
+	}
+
+	/** The date tells a newer pi-config that this copy is still in use. */
+	#markUsed(): void {
+		try {
+			fs.utimesSync(this.#dir, new Date(), new Date());
+		} catch (error) {
+			log.debug("the copy of the Claude Agent SDK was not marked as used", { error: String(error) });
+		}
 	}
 
 	/** Installs next to the final folder and renames, so two Pi processes cannot disturb each other. */
