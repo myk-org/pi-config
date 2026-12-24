@@ -15,6 +15,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# pidiff-ui is an npm workspace: the root install covers it, usually without a node_modules of its own.
+has_root_install() {
+  [ "$1" = extensions/pidiff/pidiff-ui ] && [ -d "${REPO_DIR}/node_modules/vite" ]
+}
+
 build_ui() {
   local ui_dir="$1"
   local ui_name="${ui_dir//\//_}"
@@ -22,7 +27,7 @@ build_ui() {
   local old_dir="${STAGE_ROOT}/${ui_name}.old"
   echo "Building ${ui_dir}..." >&2
   cd "${REPO_DIR}/${ui_dir}"
-  if [ ! -d node_modules ]; then
+  if [ ! -d node_modules ] && ! has_root_install "${ui_dir}"; then
     npm install --production=false >&2
   fi
   mkdir -p "${STAGE_ROOT}"
