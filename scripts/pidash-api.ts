@@ -59,6 +59,9 @@ import {
   resolveReachableUrl,
 } from "../extensions/shared/lan-host.ts";
 import { readGlobalAfkPresence, resolveGlobalAfkFilePath } from "../extensions/shared/afk-presence.ts";
+import { readLogLimits } from "../extensions/shared/file-logger.ts";
+import type { LogLimits } from "../extensions/shared/log-limits.ts";
+import { readLastLogSweep, type LogSweepResult } from "../extensions/shared/log-retention.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { extractAgentDirFromArgv, normalizeAgentDir } from "../extensions/shared/pi-agent-dir-parser.mjs";
 import { MIN_PI_VERSION, getPiVersion } from "../extensions/shared/pi-version.ts";
@@ -3062,7 +3065,13 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string, opts: { r
       status: sidecarRunning ? (sidecarBody.status as string) : "stopped",
       port: sidecarRunning ? sidecarPort : null,
     },
+    logs: await collectLogs(),
   };
+}
+
+/** Limits for `~/.pi/logs` and the result of the last daily sweep (#2091). */
+export async function collectLogs(): Promise<{ limits: LogLimits; lastSweep: LogSweepResult | null }> {
+  return { limits: readLogLimits(), lastSweep: await readLastLogSweep() };
 }
 
 /** Count HMAC-verified persistent folder and host approvals using a strictly read-only SQLite handle. */

@@ -44,6 +44,12 @@ function compactModelLabel(model: string | undefined): string {
   return trimmed.split("/").filter(Boolean).pop() || trimmed;
 }
 
+interface LogsInfo {
+  sizeMb: number;
+  sweptAt: number;
+  overLimit: boolean;
+}
+
 interface DaemonPiWsInfo {
   running: boolean;
   healthy: boolean;
@@ -161,6 +167,7 @@ export function SessionSidebar({
   const [archivedSectionOpen, setArchivedSectionOpen] = useState(false);
   const [theme, setThemeState] = useState<Theme>(() => loadTheme());
   const [daemonPiWs, setDaemonPiWs] = useState<DaemonPiWsInfo | null>(null);
+  const [logsInfo, setLogsInfo] = useState<LogsInfo | null>(null);
   const [piWsOpen, setPiWsOpen] = useState(false);
   const lastPiWsFetchAtRef = useRef<number>(0);
   const piWsFetchSeqRef = useRef<number>(0);
@@ -180,6 +187,12 @@ export function SessionSidebar({
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!mountedRef.current || seq !== piWsFetchSeqRef.current || !data) return;
+        const sweep = data?.logs?.lastSweep;
+        setLogsInfo(
+          typeof sweep?.afterBytes === "number" && typeof sweep?.at === "number"
+            ? { sizeMb: Math.round(sweep.afterBytes / (1024 * 1024)), sweptAt: sweep.at, overLimit: sweep.overLimit === true }
+            : null,
+        );
         const ws = data?.piWs;
         if (ws && typeof ws === "object") {
           setDaemonPiWs({
@@ -864,6 +877,12 @@ export function SessionSidebar({
                       </div>
                       {daemonPiWs.protocolVersion !== null && (
                         <div>protocol: <span className="text-foreground">v{daemonPiWs.protocolVersion}</span></div>
+                      )}
+                      {logsInfo && (
+                        <div data-testid="pidash-logs-size" title="Size of ~/.pi/logs after its last daily cleanup">
+                          logs: <span className="text-foreground">{logsInfo.sizeMb} MB{logsInfo.overLimit ? " (over limit)" : ""}</span>
+                          {" · "}cleaned: <span className="text-foreground">{new Date(logsInfo.sweptAt).toLocaleString()}</span>
+                        </div>
                       )}
                     </div>
                   </div>

@@ -1370,6 +1370,35 @@ mismatched OS `startToken` proves PID reuse (`reload_pending_pid_reused`).
 Keep `.pi/run` intact across retries; deleting runtime files discards recoverable requests.
 Oneshot and headless RPC sessions never touch handshake state, and linked git worktrees do not auto-reload.
 
+## Log Cleanup Keys
+
+`~/.pi/logs` is cleaned once a day, by whichever comes first: a session start or the hourly check in
+`pi-ws-server`. The cleanup trims oversized files, deletes files past the retention age, then deletes the oldest
+files until the total fits. All three settings are global only (`~/.pi/pi-config-settings.json` or an environment
+variable). Files written in the last 24 hours are never deleted for size, because they may belong to a live
+session. Symlinks are never followed.
+
+> **Upgrade note:** the first cleanup after an upgrade can delete many gigabytes of old logs. Copy anything you
+> want to keep out of `~/.pi/logs`, or set the keys below to `0` first.
+
+### `logs_retention_days`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `logs_retention_days` | integer `0`-`3650` (`global_only: true`) | `14` | `PI_LOGS_RETENTION_DAYS` | Age limit for log files. | Deletes files not written for this many days. `0` disables. An invalid value deletes nothing. |
+
+### `logs_max_size`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `logs_max_size` | string (`global_only: true`) | `"2G"` | `PI_LOGS_MAX_SIZE` | Size limit for the whole directory. Same forms as `project_tmp_max_size`. | Deletes the oldest files until the total fits. `"0"` disables. An invalid value deletes nothing. |
+
+### `log_max_file_size`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `log_max_file_size` | string (`global_only: true`) | `"50M"` | `PI_LOG_MAX_FILE_SIZE` | Size limit for one log file. Same forms as `project_tmp_max_size`. | A full file moves to `<file>.1`, replacing the previous copy. Daemon and script logs are trimmed by the daily cleanup instead. `"0"` or an invalid value disables. |
+
 ## Project Temp Cleanup Keys
 
 `.pi/tmp` is swept at session start when it grows past the size cap. Size is the only trigger and age is the

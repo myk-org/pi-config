@@ -99,6 +99,7 @@ A single-page index of every capability `pi-config` adds on top of upstream Pi, 
 - **Per-turn file snapshots (`/undo` and `/redo`).** Captures shadow git trees before mutating turns through a temporary `GIT_INDEX_FILE` so `/undo` and `/redo` revert or reapply working-tree edits without touching `.git/index`, commits, stash, or gitignored files ([Commands and Tools Reference](commands-and-tools.html)).
 - **Per-turn thinking magic keywords (`magic_keywords`).** Detects `ultrathink` or `chillax` in plain user prose to raise or lower reasoning effort for one turn and restores the previous thinking level afterward ([Configuration & Settings](configuration.html)).
 - **Bounded `.pi/tmp` cleanup.** Sweeps old entries from `.pi/tmp` asynchronously at session start only when total size exceeds `project_tmp_max_size` and entries are older than `project_tmp_retention_days` ([Configuration & Settings](configuration.html)).
+- **Bounded logs.** Cleans `~/.pi/logs` once a day by age (`logs_retention_days`) and total size (`logs_max_size`), and rotates large files (`log_max_file_size`). PiDash and `GET /api/daemons` show the size and the last cleanup ([Configuration & Settings](configuration.html#log-cleanup-keys)).
 
 ## Reviews, crons, and automation
 
