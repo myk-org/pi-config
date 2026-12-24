@@ -48,7 +48,7 @@ function describeError(kind: string | undefined, text: string): string {
 	switch (kind) {
 		case "authentication_failed":
 		case "oauth_org_not_allowed":
-			return `${text || "Claude rejected the login."} Run "claude auth login" in a terminal, then /reload.`;
+			return `${text || "Claude rejected the login."} Run "claude auth login" in a terminal, then /reload. If you set CLAUDE_CODE_OAUTH_TOKEN, it is used instead of the login: create a new one with "claude setup-token" and start Pi again with it.`;
 		case "rate_limit":
 			return text || "The usage limit of your Claude plan is reached.";
 		default:

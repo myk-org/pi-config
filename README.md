@@ -1047,8 +1047,9 @@ See [`packages/pi-vertex-claude/README.md`](packages/pi-vertex-claude/README.md)
 
 ### pi-claude-sdk
 
-Uses the Claude plan of your own, logged-in `claude` through the official Claude Agent SDK, living under `packages/pi-claude-sdk/`.
-Podman peers need a token you set yourself in `CLAUDE_CODE_OAUTH_TOKEN` ([how to](docs/claude-sdk-provider.md#set-up-your-token-for-peers)).
+Uses the Claude plan of your own `claude` through the official Claude Agent SDK, living under `packages/pi-claude-sdk/`.
+Sign in with `claude auth login`, or set your own token in `CLAUDE_CODE_OAUTH_TOKEN`, which is then used everywhere.
+Podman peers always need the token ([how to](docs/claude-sdk-provider.md#sign-in-with-a-token)).
 
 | Package                  | Language   | Registry |
 | ------------------------ | ---------- | -------- |

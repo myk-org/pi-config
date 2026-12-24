@@ -295,7 +295,7 @@ describe("failures", () => {
 
   it("says how to log in again", async () => {
     const answer = await setup([{ error: { kind: "authentication_failed", text: "" } }]).send([user("hi")]);
-    assert.match(answer.errorMessage!, /claude auth login/);
+    assert.match(answer.errorMessage!, /claude auth login.*claude setup-token/);
   });
 
   it("reports a process that died", async () => {
