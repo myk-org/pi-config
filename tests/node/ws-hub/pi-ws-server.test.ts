@@ -293,6 +293,14 @@ describe("pi-ws-server", () => {
     assert.equal((await httpJson(server.port, "GET", "/api/sessions", { headers: containerHost })).status, 403);
   });
 
+  it("advertises the hub statuspage port on /api/health", async () => {
+    const server = await startServer();
+    const res = await httpJson(server.port, "GET", "/api/health");
+    assert.equal(res.status, 200);
+    assert.ok(Number.isInteger(res.body.statuspagePort));
+    assert.ok(res.body.statuspagePort > 0 && res.body.statuspagePort <= 65535);
+  });
+
   it("broadcasts the peer session lifecycle to /ws/client", async () => {
     const server = await startServer();
     const base = `ws://127.0.0.1:${server.port}`;
@@ -560,6 +568,8 @@ describe("pi-ws-server", () => {
     assert.equal(res.body.port, server.port);
     assert.equal(res.body.bind, "127.0.0.1");
     assert.equal(res.body.pid, process.pid);
+    assert.ok(Number.isInteger(res.body.statuspagePort));
+    assert.ok(res.body.statuspagePort > 0 && res.body.statuspagePort <= 65535);
     assert.equal(res.body.sessions, 1);
     assert.equal(res.body.peers, 1);
     assert.equal(res.body.domains.session.count, 1);

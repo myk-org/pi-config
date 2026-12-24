@@ -421,6 +421,7 @@ export function SessionSidebar({
     const runningAgents = runningAsyncAgentCount(s);
     const isBusy = isSessionBusy(s);
     const containerName = s.containerName?.trim() || "";
+    const isDirectRemoteMain = Boolean(s.remote && !s.supervisedPeer && !s.container && !containerName);
     const rowKey = opts.keyPrefix ? `${opts.keyPrefix}:${s.sessionId}` : s.sessionId;
     const displayLabel = sessionRowDisplayLabel(s, { preferComsName: opts.preferComsName });
     const nestDepth: 0 | 1 | 2 = opts.nestDepth ?? (opts.nested ? 1 : 0);
@@ -506,6 +507,8 @@ export function SessionSidebar({
         data-waiting={isWaiting ? "true" : undefined}
         data-afk={s.active && s.afkActive ? "true" : undefined}
         data-supervised-peer={s.supervisedPeer ? "true" : undefined}
+        data-remote={s.remote ? "true" : undefined}
+        data-remote-main={isDirectRemoteMain ? "true" : undefined}
         data-nested-under={opts.nestedUnder}
         data-nested-under-project={opts.nestedUnderProject}
         data-nest-depth={nestDepth > 0 ? String(nestDepth) : undefined}
@@ -730,8 +733,22 @@ export function SessionSidebar({
               variant="outline"
               data-testid="sidebar-peer-remote-badge"
               data-machine={s.machine ?? ""}
-              className="text-[8px] px-1 py-0 h-3 shrink-0 border-indigo-500/40 text-indigo-700 dark:text-indigo-300"
-              title={s.machine ? `Remote machine: ${s.machine}` : "Remote session"}
+              data-remote-kind={isDirectRemoteMain ? "main" : "peer"}
+              className={cn(
+                "text-[8px] px-1 py-0 h-3 shrink-0",
+                isDirectRemoteMain
+                  ? "border-sky-500/50 bg-sky-500/10 text-sky-700 dark:text-sky-300"
+                  : "border-indigo-500/40 text-indigo-700 dark:text-indigo-300",
+              )}
+              title={
+                isDirectRemoteMain
+                  ? s.machine
+                    ? `Direct remote Pi session on ${s.machine}`
+                    : "Direct remote Pi session"
+                  : s.machine
+                    ? `Remote machine: ${s.machine}`
+                    : "Remote session"
+              }
             >
               {s.machine ? `remote · ${s.machine}` : "remote"}
             </Badge>
@@ -745,6 +762,16 @@ export function SessionSidebar({
               title={containerName ? `Podman sandbox: ${containerName}` : "Containerized session"}
             >
               {containerName ? "🐳" : "📦"}
+            </Badge>
+          ) : isDirectRemoteMain ? (
+            <Badge
+              variant="outline"
+              data-testid="sidebar-peer-runtime-badge"
+              data-runtime="remote-host"
+              className="text-[8px] px-1 py-0 h-3 shrink-0 border-sky-500/40 text-sky-700 dark:text-sky-300"
+              title={s.machine ? `Remote host: ${s.machine}` : "Remote host session"}
+            >
+              🖥️
             </Badge>
           ) : s.supervisedPeer ? (
             <Badge

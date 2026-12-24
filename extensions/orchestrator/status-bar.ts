@@ -48,6 +48,7 @@ const log = createLogger("status-bar");
 /** Slot sort-keys — alphabetical order determines left-to-right position in the bar. */
 export const SLOTS = {
   afk:        "0-afk",
+  remoteHub:  "0b-remote-hub",
   time:       "1-time",
   async:      "2-async",
   crons:      "3-crons",
@@ -64,6 +65,7 @@ export type StatusBarSlot = keyof typeof SLOTS;
 
 /** Canonical footer tooltip slots (`coms` and `tasks` remain explicitly excluded). */
 export type FooterTooltipSlot =
+  | "remoteHub"
   | "async"
   | "crons"
   | "optimize"
@@ -72,10 +74,11 @@ export type FooterTooltipSlot =
   | "pidash"
   | "pidiff"
   | "statuspage";
-export type FooterTooltipSlotInput = FooterTooltipSlot | "cron" | "worktree" | "status";
+export type FooterTooltipSlotInput = FooterTooltipSlot | "remote-hub" | "cron" | "worktree" | "status";
 export type FooterTooltipProvider = (theme?: Theme, termRows?: number, termCols?: number) => TooltipContent | null | undefined;
 
 const STATUS_KEY_TO_TOOLTIP_SLOT: ReadonlyMap<string, FooterTooltipSlot> = new Map([
+  [SLOTS.remoteHub, "remoteHub"],
   [SLOTS.async, "async"],
   [SLOTS.crons, "crons"],
   [SLOTS.optimize, "optimize"],
@@ -108,6 +111,7 @@ function getFooterSlotTooltipsStore(): FooterSlotTooltipsStore {
 const slotTooltipProviders = getFooterSlotTooltipsStore().providers;
 
 function normalizeFooterTooltipSlot(slot: FooterTooltipSlotInput): FooterTooltipSlot | null {
+  if (slot === "remoteHub" || slot === "remote-hub") return "remoteHub";
   if (slot === "async") return "async";
   if (slot === "crons" || slot === "cron") return "crons";
   if (slot === "optimize") return "optimize";
@@ -289,6 +293,7 @@ export interface FooterStatusSpan {
 /** Extension status keys rendered on Status Line 1 (workspace & activity). */
 export const LINE1_STATUS_KEYS: ReadonlySet<string> = new Set([
   SLOTS.afk,
+  SLOTS.remoteHub,
   SLOTS.time,
   SLOTS.async,
   SLOTS.crons,

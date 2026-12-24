@@ -1540,6 +1540,7 @@ def _running_demo_statuspage_server(
     *,
     bind_addr: str = "0.0.0.0",
     handler_cls: Any = None,
+    remote_read_only: bool = False,
 ) -> Generator[tuple[int, Path]]:
     out_dir = tmp_path / "out"
     out_dir.mkdir(exist_ok=True)
@@ -1554,6 +1555,7 @@ def _running_demo_statuspage_server(
         multi_repo=False,
         stop_event=stop_event,
         hub_mode=False,
+        remote_read_only=remote_read_only,
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -1730,6 +1732,55 @@ def test_statuspage_server_bind_admission_and_loopback_guards(tmp_path: Path, mo
             resp.read()
             conn.close()
             assert resp.status == 200, f"expected 200 for loopback Host={ok_host} Origin={ok_origin}, got {resp.status}"
+
+
+def test_statuspage_server_remote_read_only_blocks_mutations(tmp_path: Path) -> None:
+    """Implicit pi_ws_bind exposure permits remote reads but rejects mutations."""
+
+    def _remote_setup(handler_self: Any) -> None:
+        handler_self.client_address = ("192.168.1.50", 54321)
+        sp_srv.StatusPageHandler.setup(handler_self)
+
+    remote_handler_cls = type("_RemoteClientHandler", (sp_srv.StatusPageHandler,), {"setup": _remote_setup})
+
+    with _running_demo_statuspage_server(
+        tmp_path,
+        bind_addr="0.0.0.0",
+        handler_cls=remote_handler_cls,
+        remote_read_only=True,
+    ) as (port, _out_dir):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "GET",
+            "/status.json",
+            headers={"Host": f"203.0.113.5:{port}", "Origin": f"http://203.0.113.5:{port}"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 200
+
+        for method, path, body in (
+            ("POST", "/refresh", b"{}"),
+            ("POST", "/api/repos", b"{}"),
+            ("DELETE", "/api/repos/demo", None),
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                method,
+                path,
+                body=body,
+                headers={
+                    "Host": f"203.0.113.5:{port}",
+                    "Origin": f"http://203.0.113.5:{port}",
+                    "Content-Type": "application/json",
+                },
+            )
+            resp = conn.getresponse()
+            payload = json.loads(resp.read().decode("utf-8"))
+            conn.close()
+            assert resp.status == 403, f"expected 403 on {method} {path}, got {resp.status}"
+            assert payload["error"] == "read-only remote status page"
 
 
 def test_statuspage_server_remote_origin_out_dir_and_file_allowlist_guards(tmp_path: Path) -> None:
@@ -5543,3 +5594,200 @@ def test_qodo_review_invokes_uvx_myk_pi_tools_latest(tmp_path: Path, monkeypatch
     assert result["approved"] is True
     assert result["threads_open"] == 0
     assert result["implemented"] == 1
+
+
+# ── Remote Interactive Session Matching (#2074) ───────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("session", "repo_kwargs"),
+    [
+        pytest.param(
+            {
+                "sessionId": "s-cwd",
+                "remote": True,
+                "active": True,
+                "cwd": "/srv/work/demo-repo",
+                "machine": "mediaserver",
+            },
+            {"repo_path": "/srv/work/demo-repo"},
+            id="exact-cwd",
+        ),
+        pytest.param(
+            {
+                "sessionId": "s-slug",
+                "remote": True,
+                "active": True,
+                "project": "srv__work__demo-repo",
+                "machine": "mediaserver",
+            },
+            {"repo_path": "/srv/work/demo-repo"},
+            id="project-slug",
+        ),
+        pytest.param(
+            {
+                "sessionId": "s-base",
+                "remote": True,
+                "active": True,
+                "cwd": "/remote/home/demo-repo",
+                "machine": "mediaserver",
+            },
+            {"repo_path": "/local/src/demo-repo", "slug": "demo-repo"},
+            id="repo-basename",
+        ),
+        pytest.param(
+            {
+                "sessionId": "s-name",
+                "remote": True,
+                "active": True,
+                "project": "home__peer__demo-repo",
+                "machine": "mediaserver",
+            },
+            {"name": "acme/demo-repo"},
+            id="project-tail-from-name",
+        ),
+    ],
+)
+def test_match_remote_interactive_sessions_matches_repo_identifier(
+    session: dict[str, Any], repo_kwargs: dict[str, str]
+) -> None:
+    result = sp.match_remote_interactive_sessions([session], **repo_kwargs)
+    assert result == {"count": 1, "machines": ["mediaserver"]}
+
+
+@pytest.mark.parametrize(
+    "session",
+    [
+        pytest.param(
+            {
+                "sessionId": "s-local-false",
+                "remote": False,
+                "active": True,
+                "cwd": "/srv/demo-repo",
+                "machine": "local",
+            },
+            id="remote-false",
+        ),
+        pytest.param(
+            {"sessionId": "s-local-missing", "active": True, "cwd": "/srv/demo-repo", "machine": "local"},
+            id="remote-missing",
+        ),
+        pytest.param(
+            {
+                "sessionId": "s-supervised",
+                "remote": True,
+                "active": True,
+                "supervised": True,
+                "cwd": "/srv/demo-repo",
+                "machine": "mediaserver",
+            },
+            id="supervised-true",
+        ),
+        pytest.param(
+            {
+                "sessionId": "s-supervised-peer",
+                "remote": True,
+                "active": True,
+                "supervisedPeer": True,
+                "cwd": "/srv/demo-repo",
+                "machine": "mediaserver",
+            },
+            id="supervised-peer-true",
+        ),
+        pytest.param(
+            {
+                "sessionId": "s-subagent",
+                "remote": True,
+                "active": True,
+                "subagentChild": True,
+                "cwd": "/srv/demo-repo",
+                "machine": "mediaserver",
+            },
+            id="subagent-child-true",
+        ),
+        pytest.param(
+            {
+                "sessionId": "s-inactive",
+                "remote": True,
+                "active": False,
+                "cwd": "/srv/demo-repo",
+                "machine": "mediaserver",
+            },
+            id="inactive",
+        ),
+    ],
+)
+def test_match_remote_interactive_sessions_excludes_ineligible_sessions(session: dict[str, Any]) -> None:
+    result = sp.match_remote_interactive_sessions([session], repo_path="/srv/demo-repo")
+    assert result == {"count": 0, "machines": []}
+
+
+def test_match_remote_interactive_sessions_ignores_ambiguous_basename_tokens() -> None:
+    sessions = [
+        {
+            "sessionId": "s-ambiguous",
+            "remote": True,
+            "active": True,
+            "cwd": "/remote/repo",
+            "machine": "mediaserver",
+        }
+    ]
+    assert sp.match_remote_interactive_sessions(
+        sessions,
+        repo_path="/srv/a/repo",
+        ambiguous_tokens={"repo"},
+    ) == {"count": 0, "machines": []}
+    assert sp.match_remote_interactive_sessions(
+        [dict(sessions[0], cwd="/srv/a/repo")],
+        repo_path="/srv/a/repo",
+        ambiguous_tokens={"repo"},
+    ) == {"count": 1, "machines": ["mediaserver"]}
+
+
+def test_match_remote_interactive_sessions_deduplicates_session_ids() -> None:
+    sessions = [
+        {
+            "sessionId": "s-dup",
+            "remote": True,
+            "active": True,
+            "cwd": "/srv/demo-repo",
+            "machine": "mediaserver",
+        },
+        {
+            "sessionId": "s-dup",
+            "remote": True,
+            "active": True,
+            "cwd": "/srv/demo-repo",
+            "machine": "mediaserver",
+        },
+    ]
+    result = sp.match_remote_interactive_sessions(sessions, repo_path="/srv/demo-repo")
+    assert result == {"count": 1, "machines": ["mediaserver"]}
+
+
+def test_match_remote_interactive_sessions_sorts_unique_machines() -> None:
+    sessions = [
+        {
+            "sessionId": "s-1",
+            "remote": True,
+            "active": True,
+            "cwd": "/srv/demo-repo",
+            "machine": "zeta-box",
+        },
+        {
+            "sessionId": "s-2",
+            "remote": True,
+            "active": True,
+            "cwd": "/srv/demo-repo",
+            "machine": "alpha-box",
+        },
+        {
+            "sessionId": "s-3",
+            "remote": True,
+            "active": True,
+            "cwd": "/srv/demo-repo",
+            "machine": "zeta-box",
+        },
+    ]
+    result = sp.match_remote_interactive_sessions(sessions, repo_path="/srv/demo-repo")
+    assert result == {"count": 3, "machines": ["alpha-box", "zeta-box"]}

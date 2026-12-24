@@ -2736,12 +2736,110 @@ def _normalize_pi_ws_session(raw: dict[str, Any]) -> dict[str, Any]:
     return record
 
 
-def _fetch_sessions_json(*, repo_path: Path | str | None = None) -> list[dict[str, Any]] | None:
+def _fetch_sessions_json(*, repo_path: Path | str | None = None, timeout: float = 2.0) -> list[dict[str, Any]] | None:
     """Fetch live sessions from pi-ws-server ``/api/sessions``."""
-    ws_data = _fetch_pi_ws_json("/api/sessions", repo_path=repo_path)
+    ws_data = _fetch_pi_ws_json("/api/sessions", timeout=timeout, repo_path=repo_path)
     if isinstance(ws_data, dict) and isinstance(ws_data.get("sessions"), list):
         return [_normalize_pi_ws_session(s) for s in ws_data["sessions"] if isinstance(s, dict)]
     return None
+
+
+def match_remote_interactive_sessions(
+    sessions: list[dict[str, Any]] | None,
+    *,
+    repo_path: Path | str = "",
+    slug: str = "",
+    label: str = "",
+    name: str = "",
+    ambiguous_tokens: set[str] | None = None,
+) -> dict[str, Any]:
+    """Match live direct remote interactive Pi sessions belonging to a repo.
+
+    ``ambiguous_tokens`` lets hub callers suppress basename/label fallback for
+    tokens shared by multiple registered repos (e.g. two checkouts both named
+    ``repo``), while exact path/project matches remain authoritative.
+    """
+    if not isinstance(sessions, list):
+        return {"count": 0, "machines": []}
+
+    norm_repo_path = str(repo_path or "").strip().rstrip("/")
+    path_slug = norm_repo_path.lstrip("/").replace("/", "__") if norm_repo_path else ""
+
+    repo_tokens: set[str] = set()
+    if norm_repo_path:
+        base = norm_repo_path.rsplit("/", 1)[-1].strip().lower()
+        if base:
+            repo_tokens.add(base)
+    for raw_token in (slug, label, name):
+        tok = str(raw_token or "").strip()
+        if tok:
+            repo_tokens.add(tok.lower())
+    name_str = str(name or "").strip()
+    if "/" in name_str:
+        tail = name_str.rsplit("/", 1)[-1].strip().lower()
+        if tail:
+            repo_tokens.add(tail)
+
+    if ambiguous_tokens:
+        repo_tokens = {tok for tok in repo_tokens if tok not in ambiguous_tokens}
+
+    if not norm_repo_path and not repo_tokens:
+        return {"count": 0, "machines": []}
+
+    seen_ids: set[str] = set()
+    matched: list[dict[str, Any]] = []
+    machines: set[str] = set()
+
+    for s in sessions:
+        if not isinstance(s, dict):
+            continue
+        if (
+            s.get("remote") is not True
+            or s.get("active") is False
+            or s.get("supervised") is True
+            or s.get("supervisedPeer") is True
+            or s.get("subagentChild") is True
+        ):
+            continue
+
+        sess_cwd = str(s.get("cwd") or "").strip().rstrip("/")
+        sess_project = str(s.get("project") or "").strip()
+
+        is_match = False
+        if norm_repo_path and sess_cwd and norm_repo_path == sess_cwd:
+            is_match = True
+        elif path_slug and sess_project and path_slug == sess_project:
+            is_match = True
+        elif repo_tokens:
+            sess_tokens: set[str] = set()
+            if sess_cwd:
+                cwd_base = sess_cwd.rsplit("/", 1)[-1].strip().lower()
+                if cwd_base:
+                    sess_tokens.add(cwd_base)
+            if sess_project:
+                sess_tokens.add(sess_project.lower())
+                if "__" in sess_project:
+                    proj_tail = sess_project.split("__")[-1].strip().lower()
+                    if proj_tail:
+                        sess_tokens.add(proj_tail)
+            if repo_tokens & sess_tokens:
+                is_match = True
+
+        if not is_match:
+            continue
+
+        raw_sid = str(s.get("sessionId") or "").strip()
+        if raw_sid:
+            if raw_sid in seen_ids:
+                continue
+            seen_ids.add(raw_sid)
+
+        matched.append(s)
+        machine = str(s.get("machine") or "").strip()
+        if machine:
+            machines.add(machine)
+
+    return {"count": len(matched), "machines": sorted(machines)}
 
 
 def _pidash_api_base() -> str:
@@ -5496,6 +5594,17 @@ def _run_refresh(
     forge_warning = "; ".join(dict.fromkeys(w for w in forge_warnings if w))
     is_stale = bool(forge_warning or stale_prs)
 
+    try:
+        ws_sessions = _fetch_sessions_json(repo_path=repo_path, timeout=1.0) or []
+    except Exception as exc:
+        log.debug("remote_sessions fetch failed for repo=%s error=%s", repo, exc)
+        ws_sessions = []
+    remote_sessions = match_remote_interactive_sessions(
+        ws_sessions,
+        repo_path=repo_path,
+        name=repo,
+    )
+
     payload: dict[str, Any] = {
         "fetch_started_at": fetch_started_at,
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -5525,6 +5634,7 @@ def _run_refresh(
         "worktree_health": worktree_health,
         "podman_build": podman_build,
         "daemons": daemons,
+        "remote_sessions": remote_sessions,
         "open_issues": open_issues,
         "stage": stage_data,
         "attention": pruned_attention,
