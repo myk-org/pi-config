@@ -11,6 +11,7 @@ import type { Task } from "./types.js";
 import { TaskWidget } from "./task-widget.js";
 import { registerTaskTools } from "./task-tools.js";
 import { createLogger } from "../shared/logger.js";
+import { sendTrackedDelivery } from "../shared/queued-deliveries.js";
 import { assertMinPiVersionOnLoad } from "../shared/pi-version.js";
 import { hasInteractiveTui, isBrowserDispatch, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import {
@@ -848,7 +849,7 @@ export default function (pi: ExtensionAPI) {
 			widget.update();
 		}, (task) => {
 			try {
-				pi.sendMessage(taskCompletionNotice(task), { triggerTurn: true, deliverAs: "followUp" });
+				sendTrackedDelivery(pi, taskCompletionNotice(task), { triggerTurn: true, deliverAs: "followUp" });
 				log.info("task_completed_notice_sent", { taskId: task.id });
 				return true;
 			} catch (error) {
@@ -860,7 +861,7 @@ export default function (pi: ExtensionAPI) {
 		}, (tasks, note) => {
 			if (tasks.length === 0) return true;
 			try {
-				pi.sendMessage(bulkTaskCompletionNotice(tasks, note), { triggerTurn: true, deliverAs: "followUp" });
+				sendTrackedDelivery(pi, bulkTaskCompletionNotice(tasks, note), { triggerTurn: true, deliverAs: "followUp" });
 				log.info("task_completed_bulk_notice_sent", { taskIds: tasks.map((t) => t.id) });
 				return true;
 			} catch (error) {

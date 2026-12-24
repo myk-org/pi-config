@@ -2,7 +2,7 @@
  * Async agent infrastructure — background agent spawning, polling, result watching.
  */
 
-import { sendTrackedDelivery } from "./queued-deliveries.js";
+import { sendTrackedDelivery } from "../shared/queued-deliveries.js";
 import { createAsyncStreamParser, formatStreamChunkText } from "./async-status-parse.js";
 import { isProcessAlive, signalAndReportSurvivors } from "./async-kill-signal.js";
 import { createLogger } from "../shared/logger.js";

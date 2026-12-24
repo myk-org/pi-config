@@ -7,6 +7,7 @@
  */
 
 import { createLogger } from "../shared/logger.js";
+import { sendTrackedDelivery } from "../shared/queued-deliveries.js";
 
 const log = createLogger("rules");
 import * as fs from "node:fs";
@@ -1390,7 +1391,7 @@ export function registerRules(
           const violations = checkVerifiers(verifierEntries, turnToolResults);
 
           if (violations.length > 0) {
-            pi.sendMessage({
+            sendTrackedDelivery(pi, {
               customType: "enforcement-violation",
               content: `\u26d4 ENFORCEMENT VIOLATION \u2014 fix before continuing:\n\n${violations.map(v => `- ${v}`).join("\n")}`,
               display: true,

@@ -34,7 +34,7 @@ import {
   matchesDelivery,
   pendingDeliveries,
   type QueuedDelivery,
-} from "./queued-deliveries.js";
+} from "../shared/queued-deliveries.js";
 
 const defaultLog = createLogger("orchestrator");
 
@@ -277,6 +277,9 @@ function trailingWhitespace(text: string): number {
 class StreamLineTracker {
   private pendingLine = "";
   private pendingOversized = false;
+  /** Length and hash of what an oversized line has beyond its retained prefix. */
+  private overflowLength = 0;
+  private overflowHash = 0;
   private openFence: FenceState | null = null;
   private diffHunk: DiffHunkState | null = null;
   private inMarkdownTable = false;
@@ -323,6 +326,8 @@ class StreamLineTracker {
   reset(): void {
     this.pendingLine = "";
     this.pendingOversized = false;
+    this.overflowLength = 0;
+    this.overflowHash = 0;
     this.openFence = null;
     this.diffHunk = null;
     this.inMarkdownTable = false;
@@ -376,7 +381,11 @@ class StreamLineTracker {
   }
 
   private appendPending(chunk: string): void {
-    if (this.pendingOversized || chunk.length === 0) return;
+    if (chunk.length === 0) return;
+    if (this.pendingOversized) {
+      this.noteOverflow(chunk);
+      return;
+    }
     // Allow 1 extra char for a trailing '\r' before '\n'.
     const remaining = MAX_TRACKED_LINE_LEN + 1 - this.pendingLine.length;
     if (chunk.length > remaining) {
@@ -386,9 +395,18 @@ class StreamLineTracker {
         this.pendingLine += chunk.slice(0, prefixRoom);
       }
       this.pendingOversized = true;
+      this.noteOverflow(chunk.slice(prefixRoom));
       return;
     }
     this.pendingLine += chunk;
+  }
+
+  /** Fold dropped text into a hash, so long lines that only share a prefix stay different. */
+  private noteOverflow(chunk: string): void {
+    this.overflowLength += chunk.length;
+    for (let i = 0; i < chunk.length; i++) {
+      this.overflowHash = (Math.imul(this.overflowHash, 31) + chunk.charCodeAt(i)) | 0;
+    }
   }
 
   private clearStructuralContext(): void {
@@ -531,8 +549,11 @@ class StreamLineTracker {
       ? this.pendingLine.slice(0, -1)
       : this.pendingLine;
     const oversized = this.pendingOversized || raw.length > MAX_TRACKED_LINE_LEN;
+    const overflowKey = this.overflowLength > 0 ? `\0${this.overflowLength}:${this.overflowHash}` : "";
     this.pendingLine = "";
     this.pendingOversized = false;
+    this.overflowLength = 0;
+    this.overflowHash = 0;
 
     if (oversized) {
       if (!this.openFence) {
@@ -556,7 +577,7 @@ class StreamLineTracker {
       if (raw.trim().length > 0) {
         this.hasCommittedNonEmptyLine = true;
       }
-      return this.openFence ? null : this.noteRecurring(raw.trim());
+      return this.openFence ? null : this.noteRecurring(raw.trim() + overflowKey);
     }
 
     if (this.openFence) {
@@ -804,8 +825,9 @@ const TAIL_WINDOW: Partial<Record<RepetitionKind, number>> = {
 };
 
 /**
- * Keep the real answer and drop the loop: cut where a line of the repeated tail appears for
- * the second time. Returns null when the text does not end in the given kind of loop.
+ * Keep the real answer and drop the loop: cut where a line of the loop appears for the second
+ * time. One copy of the loop stays, because its first pass can be part of the answer. Returns
+ * null when the text does not end in the given kind of loop.
  */
 export function trimRepeatedTail(text: string, kind: RepetitionKind): string | null {
   if (kind === "whitespace_run") {
@@ -818,19 +840,36 @@ export function trimRepeatedTail(text: string, kind: RepetitionKind): string | n
   const lines: Array<{ key: string; start: number }> = [];
   let start = 0;
   for (const raw of text.split("\n")) {
-    const key = raw.trim().slice(0, MAX_TRACKED_LINE_LEN);
+    const key = raw.trim();
     if (key.length > 0) lines.push({ key, start });
     start += raw.length + 1;
   }
   // The final line may have been cut off mid-word.
-  const tail = lines.slice(-window - 1, -1);
+  const last = lines.pop();
+  if (!last) return null;
   const counts = new Map<string, number>();
-  for (const { key } of tail) counts.set(key, (counts.get(key) ?? 0) + 1);
+  for (const { key } of lines.slice(-window)) counts.set(key, (counts.get(key) ?? 0) + 1);
   if (counts.size === 0 || counts.size > RECURRING_MAX_DISTINCT) return null;
 
+  // Text after the loop is part of the reply: leave the whole block alone.
+  if ((counts.get(lines[lines.length - 1].key) ?? 0) < 2) return null;
+  if (![...counts.keys()].some((key) => key.startsWith(last.key))) return null;
+
+  // Look only inside the loop, so a line the answer itself repeats is never a cut point.
+  // The wording can drift, so step over a changed line while most of one pass is still there.
+  const isLoopPass = (from: number): boolean =>
+    from >= 0 &&
+    new Set(lines.slice(from, from + counts.size).map((line) => line.key).filter((key) => counts.has(key)))
+      .size * 2 > counts.size;
+  let first = lines.length;
+  while (first > 0) {
+    if (counts.has(lines[first - 1].key)) first -= 1;
+    else if (isLoopPass(first - counts.size)) first -= counts.size;
+    else break;
+  }
   const seen = new Set<string>();
-  for (const { key, start: at } of lines) {
-    if ((counts.get(key) ?? 0) < 2) continue;
+  for (const { key, start: at } of lines.slice(first)) {
+    if (counts.get(key)! < 2) continue;
     if (seen.has(key)) return text.slice(0, at).trimEnd();
     seen.add(key);
   }
@@ -907,17 +946,17 @@ export function registerStreamLoopGuard(
 
   pi.on("turn_start", (_event, ctx) => reset("turn_start", ctx));
   pi.on("message_start", (event, ctx) => {
-    markDeliveryStarted(pi, (event as { message?: unknown } | undefined)?.message);
+    markDeliveryStarted((event as { message?: unknown } | undefined)?.message);
     reset("message_start", ctx);
   });
   pi.on("session_start", (_event, ctx) => {
     abortState = null;
-    clearDeliveries(pi, "session_start");
+    clearDeliveries("session_start");
     reset("session_start", ctx);
   });
   pi.on("session_shutdown", () => {
     abortState = null;
-    clearDeliveries(pi, "session_shutdown");
+    clearDeliveries("session_shutdown");
     reset("session_shutdown");
   });
 
@@ -965,15 +1004,19 @@ export function registerStreamLoopGuard(
   pi.on("agent_settled", async () => {
     const state = abortState;
     abortState = null;
-    if (!state) {
+    if (state) {
+      // Skip anything Pi delivered after the loop was detected.
+      const waiting = new Set(pendingDeliveries());
+      state.resend = state.resend.filter((item) => waiting.has(item));
+    } else {
       // A user abort also clears the queue; do not resurrect those messages later.
-      clearDeliveries(pi, "agent_settled");
+      clearDeliveries("agent_settled");
       return;
     }
     try {
       if (state.resend.length > 0) {
         log.info("stream_loop_guard_resend_queued", { count: state.resend.length });
-        for (const { message, options } of state.resend) pi.sendMessage(message, options);
+        for (const item of state.resend) item.pi.sendMessage(item.message, item.options);
       } else if (state.queueIntact) {
         log.info("stream_loop_guard_restart_queue");
         await sendSystemNote(
@@ -1034,7 +1077,7 @@ export function registerStreamLoopGuard(
     const sessionKey = fromCtx !== DEFAULT_BRIDGE_SESSION_KEY ? fromCtx : currentSessionKey;
     markStreamLoopAborted(sessionKey);
     markedSessionKey = sessionKey;
-    abortState = { queued: pendingDeliveries(pi), resend: [], queueIntact: false };
+    abortState = { queued: pendingDeliveries(), resend: [], queueIntact: false };
 
     try {
       ctx.abort?.();
