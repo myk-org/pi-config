@@ -130,7 +130,8 @@ function createMockPi(getCommandsImpl?: () => unknown[]) {
 
 function registerParent(pi: any): void {
   withSubagentChildEnv(undefined, () => {
-    registerMandatorySkills(pi);
+    const mandatory = registerMandatorySkills(pi);
+    mandatory.registerSkillReadTracking();
   });
 }
 

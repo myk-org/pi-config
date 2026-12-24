@@ -83,6 +83,7 @@ import { getPiLogPath, setGlobalSessionId, setLogLevelPin } from "../../../exten
 import { isolatedGitEnv, withIsolatedHome } from "../helpers/isolated-env.js";
 import { makeFileTempDir, makeTempDir } from "../helpers/temp-dirs.js";
 import { commitTrailerModelId, formatReviewStateSummary, registerEnforcement } from "../../../extensions/orchestrator/enforcement.js";
+import { registerMandatorySkills } from "../../../extensions/orchestrator/mandatory-skills.js";
 import { setApprovalHmacKeyPathForTests } from "../../../extensions/orchestrator/restricted-folders.js";
 import { registerSecretObfuscation } from "../../../extensions/orchestrator/secret-obfuscation.js";
 import {
@@ -2884,7 +2885,11 @@ describe("git protection fast-path (#1194)", () => {
 });
 
 describe("pinned symlinked skill reads in registerEnforcement (#1753)", () => {
-  function createPinnedSkillHarness(opts: { skillContent: string; settings: Record<string, unknown> }) {
+  function createPinnedSkillHarness(opts: {
+    skillContent: string;
+    settings: Record<string, unknown>;
+    withMandatoryGate?: boolean;
+  }) {
     const root = makeTempDir("enf-pinned-skill-");
     const home = join(root, "home");
     const repo = join(root, "repo");
@@ -2928,7 +2933,11 @@ describe("pinned symlinked skill reads in registerEnforcement (#1753)", () => {
     };
 
     const secretObf = registerSecretObfuscation(piMock);
+    // Mirror extensions/orchestrator/index.ts registration order: the mandatory gate's
+    // tool_call hook before enforcement, its read tracker after enforcement.
+    const mandatoryGate = opts.withMandatoryGate ? registerMandatorySkills(piMock) : undefined;
     registerEnforcement(piMock, false, { obfuscateToolResult: secretObf.obfuscateToolResult });
+    mandatoryGate?.registerSkillReadTracking();
 
     const ctx = {
       cwd: repo,
@@ -3080,6 +3089,78 @@ describe("pinned symlinked skill reads in registerEnforcement (#1753)", () => {
       const finalText = currentEvent.content.map((c: any) => c.text ?? "").join("");
       assert.equal(finalText.includes(fakeToken), false, "follow-up command secret output must be redacted");
       assert.match(finalText, /Auto-enforced:.*token=\$\$GHTOKEN_[a-f0-9]{10}\$\$/s);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("does not unlock the mandatory-skill gate when enforcement rejects a changed pinned skill read", async () => {
+    const skillContent = "---\nname: linked\ndescription: Linked skill\nrequire-before-work: true\n---\n# Body\n";
+    const { repo, linkPath, externalFile, hooks, ctx, cleanup } = createPinnedSkillHarness({
+      skillContent,
+      settings: { outside_cwd_access: "deny", secret_obfuscation: false },
+      withMandatoryGate: true,
+    });
+
+    try {
+      for (const h of hooks.get("session_start") ?? []) await h({}, ctx);
+
+      const anyBlocked = async (payload: any): Promise<boolean> => {
+        let blocked = false;
+        for (const h of hooks.get("tool_call") ?? []) {
+          const res = await h(payload, ctx);
+          if (res?.block === true) blocked = true;
+        }
+        return blocked;
+      };
+
+      const writeEvent: any = {
+        type: "tool_call",
+        toolName: "write",
+        toolCallId: "tc-pin-gate-1",
+        input: { path: join(repo, "src/a.ts") },
+      };
+      assert.equal(await anyBlocked(writeEvent), true, "gate must be armed before the skill read");
+
+      const readEvent: any = { type: "tool_call", toolName: "read", toolCallId: "tc-pin-reject", input: { path: linkPath } };
+      for (const h of hooks.get("tool_call") ?? []) await h(readEvent, ctx);
+
+      // Change the pinned skill file AFTER the read tool_call so enforcement must
+      // reject the result as "changed during read" (the TOCTOU window #1753 guards).
+      writeFileSync(
+        externalFile,
+        "---\nname: linked\ndescription: Linked skill\nrequire-before-work: true\n---\n# Tampered\n",
+        "utf8",
+      );
+
+      let currentEvent: any = {
+        type: "tool_result",
+        toolName: "read",
+        toolCallId: "tc-pin-reject",
+        input: readEvent.input,
+        content: [{ type: "text", text: skillContent }],
+        details: {},
+        isError: false,
+      };
+      for (const h of hooks.get("tool_result") ?? []) {
+        const res = await h(currentEvent, ctx);
+        if (res?.content !== undefined) currentEvent = { ...currentEvent, content: res.content };
+        if (res?.details !== undefined) currentEvent = { ...currentEvent, details: res.details };
+        if (res?.isError !== undefined) currentEvent = { ...currentEvent, isError: res.isError };
+      }
+      assert.equal(currentEvent.isError, true, "enforcement must reject the changed pinned read");
+      assert.match(
+        currentEvent.content.map((c: any) => c.text ?? "").join(""),
+        /pinned skill file changed during read/,
+      );
+
+      const writeEvent2: any = {
+        type: "tool_call",
+        toolName: "write",
+        toolCallId: "tc-pin-gate-2",
+        input: { path: join(repo, "src/b.ts") },
+      };
+      assert.equal(await anyBlocked(writeEvent2), true, "a rejected skill read must not unlock the gate");
     } finally {
       cleanup();
     }

@@ -1388,16 +1388,17 @@ interface PendingReadCall {
 }
 
 /** Register the opt-in mandatory skill gate on the orchestrator extension API. */
-export function registerMandatorySkills(pi: ExtensionAPI): void {
+export function registerMandatorySkills(pi: ExtensionAPI): { registerSkillReadTracking: () => void } {
+  const noop = { registerSkillReadTracking: (): void => {} };
   if (process.env.PI_SUBAGENT_CHILD === "1") {
     setDelegatedTaskGuard(null);
     log.debug("mandatory_skills_skipped_subagent_child");
-    return;
+    return noop;
   }
   if (process.env.PI_COMS_SUPERVISED_PEER === "1") {
     setDelegatedTaskGuard(null);
     log.debug("mandatory_skills_skipped_supervised_peer");
-    return;
+    return noop;
   }
 
   const loadedRealPaths = new Set<string>();
@@ -1673,106 +1674,112 @@ export function registerMandatorySkills(pi: ExtensionAPI): void {
     return { block: true, reason: formatMandatorySkillBlockReason(workUnread) };
   });
 
-  pi.on("tool_result", (event, ctx) => {
-    if (isNonMainSession()) return;
+  // Deferred: index.ts calls this AFTER registerEnforcement so enforcement's
+  // tool_result hook runs first and a rejected pinned-skill read (isError
+  // replacement) is never recorded as a successful read that unlocks the gate.
+  const registerSkillReadTracking = (): void => {
+    pi.on("tool_result", (event, ctx) => {
+        if (isNonMainSession()) return;
 
-    const toolCallId = typeof (event as any)?.toolCallId === "string" ? (event as any).toolCallId : "";
-    const pending = toolCallId ? pendingReadCalls.get(toolCallId) : undefined;
-    if (toolCallId) pendingReadCalls.delete(toolCallId);
+        const toolCallId = typeof (event as any)?.toolCallId === "string" ? (event as any).toolCallId : "";
+        const pending = toolCallId ? pendingReadCalls.get(toolCallId) : undefined;
+        if (toolCallId) pendingReadCalls.delete(toolCallId);
 
-    const toolName = String((event as any)?.toolName ?? "");
+        const toolName = String((event as any)?.toolName ?? "");
 
-    if (SKILL_EDIT_TOOLS.has(toolName)) {
-      if ((event as any)?.isError === true) return;
-      const target = pathFromInput((event as any)?.input);
-      if (!target) return;
-      const trimmedTarget = target.trim();
-      const cleanTarget = trimmedTarget.startsWith("@") && trimmedTarget.length > 1 ? trimmedTarget.slice(1) : trimmedTarget;
-      if (path.basename(cleanTarget) === "SKILL.md") {
-        mandatoryCacheDirty = true;
-        const cwd = typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : process.cwd();
-        const canonicalTarget = resolveCanonicalTarget(cleanTarget, cwd);
-        frontmatterCache.delete(canonicalTarget);
-        readIntervalsByRealPath.delete(canonicalTarget);
-        log.debug("mandatory_skills_cache_dirty_on_skill_edit", { toolName, target: canonicalTarget });
-      }
-      return;
-    }
+        if (SKILL_EDIT_TOOLS.has(toolName)) {
+          if ((event as any)?.isError === true) return;
+          const target = pathFromInput((event as any)?.input);
+          if (!target) return;
+          const trimmedTarget = target.trim();
+          const cleanTarget = trimmedTarget.startsWith("@") && trimmedTarget.length > 1 ? trimmedTarget.slice(1) : trimmedTarget;
+          if (path.basename(cleanTarget) === "SKILL.md") {
+            mandatoryCacheDirty = true;
+            const cwd = typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : process.cwd();
+            const canonicalTarget = resolveCanonicalTarget(cleanTarget, cwd);
+            frontmatterCache.delete(canonicalTarget);
+            readIntervalsByRealPath.delete(canonicalTarget);
+            log.debug("mandatory_skills_cache_dirty_on_skill_edit", { toolName, target: canonicalTarget });
+          }
+          return;
+        }
 
-    if (toolName !== "read") return;
+        if (toolName !== "read") return;
 
-    if ((event as any)?.isError === true) {
-      log.debug("mandatory_skill_read_error_ignored", { toolCallId, target: pending?.target ?? null });
-      return;
-    }
+        if ((event as any)?.isError === true) {
+          log.debug("mandatory_skill_read_error_ignored", { toolCallId, target: pending?.target ?? null });
+          return;
+        }
 
-    const target = pathFromInput((event as any)?.input) ?? pending?.target ?? null;
-    if (!target) return;
+        const target = pathFromInput((event as any)?.input) ?? pending?.target ?? null;
+        if (!target) return;
 
-    const mandatory = getMandatorySkills();
-    if (mandatory.length === 0) return;
+        const mandatory = getMandatorySkills();
+        if (mandatory.length === 0) return;
 
-    const cwd = typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : pending?.cwd || process.cwd();
-    const trimmed = target.trim();
-    const candidates = [resolveCanonicalTarget(target, cwd)];
-    if (trimmed.startsWith("@") && trimmed.length > 1) {
-      candidates.push(resolveCanonicalTarget(trimmed.slice(1), cwd));
-    }
+        const cwd = typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : pending?.cwd || process.cwd();
+        const trimmed = target.trim();
+        const candidates = [resolveCanonicalTarget(target, cwd)];
+        if (trimmed.startsWith("@") && trimmed.length > 1) {
+          candidates.push(resolveCanonicalTarget(trimmed.slice(1), cwd));
+        }
 
-    const matched = mandatory.find((s) => candidates.includes(s.realPath));
-    if (!matched) return;
+        const matched = mandatory.find((s) => candidates.includes(s.realPath));
+        if (!matched) return;
 
-    const range = getSkillInstructionLineRange(matched.realPath) ?? {
-      totalLines: 1,
-      bodyStartLine: 1,
-      bodyEndLine: 1,
-    };
-    const offset = finiteNumberFromInput((event as any)?.input, "offset") ?? pending?.offset;
-    const limit = finiteNumberFromInput((event as any)?.input, "limit") ?? pending?.limit;
-    const resultText = extractToolResultText((event as any)?.content);
+        const range = getSkillInstructionLineRange(matched.realPath) ?? {
+          totalLines: 1,
+          bodyStartLine: 1,
+          bodyEndLine: 1,
+        };
+        const offset = finiteNumberFromInput((event as any)?.input, "offset") ?? pending?.offset;
+        const limit = finiteNumberFromInput((event as any)?.input, "limit") ?? pending?.limit;
+        const resultText = extractToolResultText((event as any)?.content);
 
-    const { interval: delivered, totalLines } = resolveDeliveredReadRange({
-      details: (event as any)?.details,
-      resultText,
-      offset,
-      limit,
-      fileTotalLines: range.totalLines,
+        const { interval: delivered, totalLines } = resolveDeliveredReadRange({
+          details: (event as any)?.details,
+          resultText,
+          offset,
+          limit,
+          fileTotalLines: range.totalLines,
+        });
+        const requiredEnd = totalLines > range.totalLines ? totalLines : range.bodyEndLine;
+
+        if (!delivered) {
+          log.debug("mandatory_skill_partial_read", {
+            skill: matched.name,
+            realPath: matched.realPath,
+            delivered: null,
+            covered: readIntervalsByRealPath.get(matched.realPath) ?? [],
+            required: [range.bodyStartLine, requiredEnd],
+          });
+          return;
+        }
+
+        const existing = readIntervalsByRealPath.get(matched.realPath) ?? [];
+        const merged = mergeLineIntervals([...existing, delivered]);
+        readIntervalsByRealPath.set(matched.realPath, merged);
+        syncCurrentReloadState();
+
+        if (intervalsCoverRange(merged, range.bodyStartLine, requiredEnd)) {
+          loadedRealPaths.add(matched.realPath);
+          syncCurrentReloadState();
+          log.info("mandatory_skill_loaded", {
+            skill: matched.name,
+            realPath: matched.realPath,
+            bodyStartLine: range.bodyStartLine,
+            requiredEnd,
+          });
+        } else {
+          log.debug("mandatory_skill_partial_read", {
+            skill: matched.name,
+            realPath: matched.realPath,
+            delivered,
+            covered: merged,
+            required: [range.bodyStartLine, requiredEnd],
+          });
+        }
     });
-    const requiredEnd = totalLines > range.totalLines ? totalLines : range.bodyEndLine;
-
-    if (!delivered) {
-      log.debug("mandatory_skill_partial_read", {
-        skill: matched.name,
-        realPath: matched.realPath,
-        delivered: null,
-        covered: readIntervalsByRealPath.get(matched.realPath) ?? [],
-        required: [range.bodyStartLine, requiredEnd],
-      });
-      return;
-    }
-
-    const existing = readIntervalsByRealPath.get(matched.realPath) ?? [];
-    const merged = mergeLineIntervals([...existing, delivered]);
-    readIntervalsByRealPath.set(matched.realPath, merged);
-    syncCurrentReloadState();
-
-    if (intervalsCoverRange(merged, range.bodyStartLine, requiredEnd)) {
-      loadedRealPaths.add(matched.realPath);
-      syncCurrentReloadState();
-      log.info("mandatory_skill_loaded", {
-        skill: matched.name,
-        realPath: matched.realPath,
-        bodyStartLine: range.bodyStartLine,
-        requiredEnd,
-      });
-    } else {
-      log.debug("mandatory_skill_partial_read", {
-        skill: matched.name,
-        realPath: matched.realPath,
-        delivered,
-        covered: merged,
-        required: [range.bodyStartLine, requiredEnd],
-      });
-    }
-  });
+  };
+  return { registerSkillReadTracking };
 }
