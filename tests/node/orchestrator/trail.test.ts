@@ -198,10 +198,21 @@ describe("Trail prompt-cache stability (#1685), deduplication, repo map, and bud
       const reloaded = register({ results: [hits] });
       const kept = await start(reloaded, inContext([{ role: "custom", ...first.message }]));
       assert.equal(await reloaded.handlers.get("before_agent_start")![0](promptEvent("where is authentication handled?"), kept), undefined);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
 
+  it("repeats a pointer after a reload when a file was edited since", async () => {
+    const root = mapRoot([{ id: "a", name: "authenticate", path: "src/auth.ts" }]);
+    const hits = { stdout: JSON.stringify({ coverage: 0.9, hits: [{ title: "authenticate", pointer: "src/auth.ts:12" }] }) };
+    try {
+      const before = register({ results: [hits] });
+      const first = await before.handlers.get("before_agent_start")![0](promptEvent("where is authentication handled?"), await start(before, ctx(root)));
+      const messages = [{ role: "custom", ...first.message }, { role: "toolResult", toolName: "edit", isError: false, content: [] }];
       const edited = register({ results: [hits] });
-      const stale = await start(edited, inContext([{ role: "custom", ...first.message }, { role: "toolResult", toolName: "edit", isError: false, content: [] }]));
-      assert.match((await edited.handlers.get("before_agent_start")![0](promptEvent("where is authentication handled?"), stale))?.message?.content ?? "", /src\/auth\.ts:12/);
+      const reloaded: any = { ...ctx(root), sessionManager: { getSessionId: () => "reloaded", buildSessionProjection: () => ({ messages }) } };
+      const c = await start(edited, reloaded);
+      const again = await edited.handlers.get("before_agent_start")![0](promptEvent("where is authentication handled?"), c);
+      assert.match(again?.message?.content ?? "", /src\/auth\.ts:12/);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 

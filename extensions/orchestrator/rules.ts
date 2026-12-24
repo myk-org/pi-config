@@ -553,15 +553,21 @@ export function registerRules(
     const messages = visibleMessages(ctx);
     if (messages.length === 0) return;
     const state = getSessionState(ctx);
+    const texts: string[] = [];
     for (const message of messages) {
       const isTurnContext = message.role === "custom" && message.customType === "orchestrator-turn-context";
       if (!isTurnContext && message.role !== "toolResult") continue;
       for (const key of isTurnContext ? deliveredKeys(message, "pastSessions") : []) state.injectedPastSessions.add(key);
       const text = messageText(message);
-      // Tool results carry rules only inside this block; reading a rule file is not a delivery.
-      const start = isTurnContext ? 0 : text.lastIndexOf("<scoped_rules>");
-      if (start < 0) continue;
-      for (const match of text.slice(start).matchAll(/^<!-- scoped-rule: (.+?) -->$/gm)) state.deliveredLazyRules.add(match[1]!);
+      if (text.includes("<!-- scoped-rule: ")) texts.push(text);
+    }
+    if (texts.length > 0) {
+      // Compare the whole rule: a tool can print the marker, but only the full text counts as seen.
+      const { lazyRules } = loadRuleBundle(ctx?.cwd || process.cwd(), options?.packageRulesDir, resolveBridgeSessionKey(ctx), resolveInteractiveTui(ctx));
+      for (const rule of lazyRules) {
+        const block = formatLazyRulesMarkdown([rule]);
+        if (texts.some((text) => text.includes(block))) state.deliveredLazyRules.add(rule.fileName);
+      }
     }
     log.debug("delivered_restored", { rules: state.deliveredLazyRules.size, pastSessions: state.injectedPastSessions.size });
   }
@@ -680,22 +686,20 @@ export function registerRules(
   // per-turn injections, so clear contextual/session dedup sets cleanly (#1683).
   pi.on("session_tree", async (event, ctx) => {
     const sessionKey = resolveBridgeSessionKey(ctx);
-    const state = sessionStates.get(sessionKey);
-    if (state) {
-      state.injectedContextualMemories.clear();
-      state.injectedAgentsMdBullets.clear();
-      state.injectedPastSessions.clear();
-      state.lastInjectedMemories = [];
-      state.deliveredLazyRules.clear();
-      state.pendingLazyRules.clear();
-      state.pendingLazyRulesByCallId.clear();
-      restoreDelivered(ctx);
-      log.debug("session_tree_dedup_cleared", {
-        sessionKey,
-        newLeafId: (event as any)?.newLeafId ?? null,
-        oldLeafId: (event as any)?.oldLeafId ?? null,
-      });
-    }
+    const state = getSessionState(ctx);
+    state.injectedContextualMemories.clear();
+    state.injectedAgentsMdBullets.clear();
+    state.injectedPastSessions.clear();
+    state.lastInjectedMemories = [];
+    state.deliveredLazyRules.clear();
+    state.pendingLazyRules.clear();
+    state.pendingLazyRulesByCallId.clear();
+    restoreDelivered(ctx);
+    log.debug("session_tree_dedup_cleared", {
+      sessionKey,
+      newLeafId: (event as any)?.newLeafId ?? null,
+      oldLeafId: (event as any)?.oldLeafId ?? null,
+    });
   });
 
   pi.on("session_shutdown", async (event, ctx) => {

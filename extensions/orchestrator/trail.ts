@@ -1598,7 +1598,7 @@ export function createTrailIntegration(options: Options) {
           customType: "trail-turn-context",
           content: note,
           display: false,
-          details: { notes: [noteKey] },
+          details: {},
         },
       };
     }
@@ -1606,19 +1606,16 @@ export function createTrailIntegration(options: Options) {
   };
   /** Rebuild what was delivered from the messages still in context (reload, resume, `/tree`). */
   const restoreDelivered = (ctx: any) => {
+    // Failure notes are not restored: the transcript does not show whether retrieval recovered since.
     state.deliveredHits.clear(); state.deliveredNotes.clear();
     for (const message of visibleMessages(ctx)) {
       if (message.role === "toolResult" && !message.isError && (message.toolName === "edit" || message.toolName === "write")) {
         state.deliveredHits.clear();
       } else if (message.role === "custom" && message.customType === "trail-turn-context") {
-        const hits = deliveredKeys(message, "hits");
-        // Hits prove that retrieval recovered after any earlier failure note.
-        if (hits.length) state.deliveredNotes.clear();
-        for (const key of hits) state.deliveredHits.add(key);
-        for (const key of deliveredKeys(message, "notes")) state.deliveredNotes.add(key);
+        for (const key of deliveredKeys(message, "hits")) state.deliveredHits.add(key);
       }
     }
-    log.debug("delivered_restored", { hits: state.deliveredHits.size, notes: state.deliveredNotes.size });
+    log.debug("delivered_restored", { hits: state.deliveredHits.size });
   };
   const register = (pi: ExtensionAPI) => {
     if (!options.enabled) return;
