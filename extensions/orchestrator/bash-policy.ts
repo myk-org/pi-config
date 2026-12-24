@@ -153,7 +153,6 @@ export function preprocessAnsiCQuotes(script: string): string {
 }
 
 export function tokenize(text: string): string[] {
-  enfLog.debug("tokenize", "chars", text.length);
   const tokens: string[] = [];
   let current = "";
   let quote: string | null = null;
@@ -845,9 +844,7 @@ function isGitWord(word: string): boolean {
  * `cd ~/git/proj` contains the word without running anything.
  */
 export function segmentRunsGit(segment: string): boolean {
-  const verdict = classifySegment(segment);
-  enfLog.debug("segment_runs_git", "verdict", verdict);
-  return verdict;
+  return classifySegment(segment);
 }
 
 /**
@@ -1907,7 +1904,6 @@ export function unquotedSegments(
     }
   }
   push(command.length, start, conditional);
-  enfLog.debug("shell_segments", "count", segments.length);
   return segments;
 }
 

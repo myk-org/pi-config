@@ -131,6 +131,7 @@ export class TaskWidget {
 	private metrics = new Map<string, { startedAt: number; inputTokens: number; outputTokens: number }>();
 	private tui: any;
 	private widgetRegistered = false;
+	private lastLoggedUpdate = "";
 	private disposed = false;
 	private mode: WidgetMode = "expanded";
 	private shortcutHint: string | null = null;
@@ -346,7 +347,6 @@ export class TaskWidget {
 
 	private buildWidgetLines(tui: any, theme: any): string[] {
 		const snapshot = this.store.list();
-		if (log.isDebugEnabled()) log.debug("task_widget_render", { taskCount: snapshot.length });
 		if (snapshot.length === 0) return [];
 		const taskById = new Map(snapshot.map((t) => [t.id, t]));
 		const tasks = this.sortTasks(snapshot);
@@ -441,13 +441,23 @@ export class TaskWidget {
 		return visible.some((t) => t.status !== "completed" && boundByTask.has(t.id));
 	}
 
+	/** `update()` runs on every refresh tick, so only a state that differs from the last one is logged. */
+	private logUpdateIfChanged(taskCount?: number): void {
+		if (!log.isDebugEnabled()) return;
+		const state = { disposed: this.disposed, hasUi: !!this.uiCtx, taskCount, mode: this.mode };
+		const key = JSON.stringify(state);
+		if (key === this.lastLoggedUpdate) return;
+		this.lastLoggedUpdate = key;
+		log.debug("widget_update", state);
+	}
+
 	update(): void {
 		if (this.disposed || !this.uiCtx) {
-			if (log.isDebugEnabled()) log.debug("widget_update", { disposed: this.disposed, hasUi: !!this.uiCtx });
+			this.logUpdateIfChanged();
 			return;
 		}
 		const tasks = this.store.list();
-		if (log.isDebugEnabled()) log.debug("widget_update", { disposed: this.disposed, hasUi: !!this.uiCtx, taskCount: tasks.length, mode: this.mode });
+		this.logUpdateIfChanged(tasks.length);
 		const taskById = new Map(tasks.map((t) => [t.id, t]));
 		for (const id of this.activeTaskIds) {
 			const t = taskById.get(id);

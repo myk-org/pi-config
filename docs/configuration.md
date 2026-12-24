@@ -1171,6 +1171,8 @@ Each key below is a **level string**, not a boolean. Accepted values are `off`, 
 
 A module resolves its level in this order: the `log_<module>` setting → the `PI_LOG_<MODULE>` environment variable → `info`. Lines below that level are dropped before the file is touched, and the resolved level is cached for 30 seconds.
 
+At `debug`, state that is re-read on a timer or on every render (widget updates, resolved settings, log levels) is logged only when it changes, and streamed tokens are not logged one by one. The provider stream log below is the exception.
+
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
 | `log_pitasks` | string | `info` | `PI_LOG_PITASKS` | Log level for the pitasks module. | Controls the verbosity of `~/.pi/logs/pitasks/<session-id>/main.log` — task list operations and reminder fires. |

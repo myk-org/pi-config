@@ -364,6 +364,9 @@ export function buildGuardedEnv(baseEnv = process.env, isolation = null) {
     }
   }
   env.PI_TEST_ISOLATED = "1";
+  // npm otherwise contacts its registry from tests, if only to check for a newer npm.
+  env.NPM_CONFIG_UPDATE_NOTIFIER = "false";
+  env.NPM_CONFIG_OFFLINE = "true";
 
   if (isolation) {
     const realHome = baseEnv.HOME?.trim() || os.homedir();
@@ -430,6 +433,34 @@ export function usesNodeImportTsx(cmd, args) {
   return false;
 }
 
+/** pidiff-ui is an npm workspace: the root install covers it, and its own would add a second React. */
+const PIDASH_UI_DIR = "extensions/pidash/pidash-ui";
+
+/** All an install needs from the caller; everything else may hold secrets. */
+const INSTALL_ENV_KEYS = [
+  "PATH", "Path", "PATHEXT", "SystemRoot", "ComSpec", "LANG", "LC_ALL", "NODE_EXTRA_CA_CERTS",
+  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+];
+
+/**
+ * Install missing PiDash UI dependencies before a run that packs the package: that test builds the UI,
+ * and npm is offline inside the guarded run. The install may use the network, but gets the
+ * temporary home and runs no package scripts. Returns false when an install failed.
+ */
+function installMissingUiDependencies(cwd, args, spawn, env, isolation) {
+  if (!args.some((arg) => arg.includes("npm-pack-json") || /^tests\/node\/\*\*/.test(arg))) return true;
+  const uiDir = path.join(cwd, PIDASH_UI_DIR);
+  if (!fs.existsSync(path.join(uiDir, "package.json")) || fs.existsSync(path.join(uiDir, "node_modules"))) return true;
+  const allowed = Object.fromEntries(INSTALL_ENV_KEYS.filter((key) => env[key]).map((key) => [key, env[key]]));
+  log.info("guarded_tests_installing_ui_dependencies", { dir: PIDASH_UI_DIR });
+  const result = spawn("npm", ["--prefix", uiDir, "install", "--ignore-scripts", "--no-audit", "--no-fund", "--legacy-peer-deps"], {
+    cwd,
+    env: { ...buildGuardedEnv({ ...allowed, HOME: isolation.homeDir }, isolation), NPM_CONFIG_OFFLINE: "false" },
+    stdio: "inherit",
+  });
+  return result.status === 0;
+}
+
 /** Execute `<cmd> [...args]` with isolated env and fail if any host tripwire fires. */
 export function runGuardedTests(argv, options = {}) {
   const cwd = options.cwd ?? process.cwd();
@@ -488,6 +519,11 @@ export function runGuardedTests(argv, options = {}) {
   let autoAfkFile = null;
   let result;
   try {
+    if (!installMissingUiDependencies(cwd, args, spawn, env, isolation)) {
+      log.error("guarded_tests_ui_dependencies_failed", { cwd });
+      stderr.write("run-guarded-tests: could not install the PiDash UI dependencies\n");
+      return 1;
+    }
     const childEnv = buildGuardedEnv(env, isolation);
     autoAfkFile = !env.PI_AFK_FILE?.trim() ? childEnv.PI_AFK_FILE : null;
     result = spawn(cmd, args, { cwd, env: childEnv, stdio: options.stdio ?? "inherit" });

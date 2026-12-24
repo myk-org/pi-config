@@ -486,23 +486,33 @@ const minLevelCache = new Map<string, { level: number; at: number }>();
 /** Level pinned by a test (see setLogLevelPin) — decided before settings and environment. */
 const levelPins = new Map<string, number>();
 
+/** Last reported level per logger — levels are re-resolved every 30s, usually unchanged. */
+const lastReportedLevel = new Map<string, string>();
+
+function logLevelIfChanged(context: { name: string; source: string; level: string }): void {
+  const key = `${context.source}:${context.level}`;
+  if (lastReportedLevel.get(context.name) === key) return;
+  lastReportedLevel.set(context.name, key);
+  logLevelDecision("resolved log level", context);
+}
+
 function resolveMinLevel(name: string): number {
   const settingKey = `log_${name.replace(/-/g, "_")}`;
   const resolved = resolveSetting(process.cwd(), settingKey, { audit: true });
   if (resolved && typeof resolved.value === "string" && resolved.value in LEVEL_ORDER) {
     const source = resolved.source === "E" ? "environment" : resolved.source === "D" ? "default" : "setting";
-    logLevelDecision("resolved log level", { name, source, level: resolved.value });
+    logLevelIfChanged({ name, source, level: resolved.value });
     return LEVEL_ORDER[resolved.value];
   }
 
   const envKey = `PI_LOG_${name.replace(/-/g, "_").toUpperCase()}`;
   const val = process.env[envKey];
   if (val && val in LEVEL_ORDER) {
-    logLevelDecision("resolved log level", { name, source: "environment", level: val });
+    logLevelIfChanged({ name, source: "environment", level: val });
     return LEVEL_ORDER[val];
   }
 
-  logLevelDecision("resolved log level", { name, source: "default", level: "info" });
+  logLevelIfChanged({ name, source: "default", level: "info" });
   return LEVEL_ORDER.info;
 }
 
@@ -520,6 +530,7 @@ function getMinLevel(name: string): number {
 /** Drop cached min levels (tests). No fileLog here — this is the log filter. */
 export function clearLogLevelCache(): void {
   minLevelCache.clear();
+  lastReportedLevel.clear();
 }
 
 /**

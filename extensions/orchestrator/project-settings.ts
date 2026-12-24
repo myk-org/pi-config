@@ -69,8 +69,21 @@ export interface SettingsLogger {
 const noop = (): void => {};
 let log: SettingsLogger = { debug: noop, info: noop, warn: noop, error: noop };
 
+/** Last audited result per setting key; bounded by the number of known keys. */
+const lastAuditedSetting = new Map<string, string>();
+
+/** Audit callers re-resolve every 30s per logger, so an unchanged result is logged once. */
+function logResolvedSettingIfChanged(context: { key: string } & Record<string, unknown>, value: unknown): void {
+  // The value only decides whether to log; it is never written.
+  const line = JSON.stringify([context, value]);
+  if (lastAuditedSetting.get(context.key) === line) return;
+  lastAuditedSetting.set(context.key, line);
+  log.debug("resolved setting", context);
+}
+
 /** Inject logger (wired at bootstrap by `extensions/shared/logger.ts` with bypassLevelResolution). */
 export function setSettingsLogger(logger: Partial<SettingsLogger>): void {
+  lastAuditedSetting.clear();
   log = {
     debug: logger.debug ?? noop,
     info: logger.info ?? noop,
@@ -621,6 +634,8 @@ export function migrateLegacySettingsFile(dir: string, options: FindSettingsOpti
 }
 
 export function findSettingsFile(dir: string, options: FindSettingsOptions = {}): string | null {
+  // Tests run from the real checkout: its settings must never decide a test's result.
+  if (process.env.NODE_TEST_CONTEXT !== undefined && !isInsideTempTree(dir)) return null;
   if (options.migrate !== false) {
     migrateLegacySettingsFile(dir, options);
   }
@@ -2233,7 +2248,7 @@ export function resolveSetting(
       source = "E";
       filePath = undefined;
     }
-    if (audit) log.debug("resolved setting", { key, source, value });
+    if (audit) logResolvedSettingIfChanged({ key, source, value }, value);
     return filePath ? { value, source, path: filePath } : { value, source };
   }
 
@@ -2262,7 +2277,7 @@ export function resolveSetting(
         if (i > 0) {
           logAncestorInheritanceOnce(immediateRoot, key, projectLayer.file);
         }
-        if (audit) log.debug("resolved setting", { key, source: "project", path: projectLayer.file });
+        if (audit) logResolvedSettingIfChanged({ key, source: "project", path: projectLayer.file }, projectVal);
         return { value: projectVal as AnySettingValue, source: "P", path: projectLayer.file };
       }
     }
@@ -2270,7 +2285,7 @@ export function resolveSetting(
 
   const envVal = parseEnvSetting(key, def);
   if (envVal !== undefined) {
-    if (audit) log.debug("resolved setting", { key, source: "environment" });
+    if (audit) logResolvedSettingIfChanged({ key, source: "environment" }, envVal);
     return { value: envVal as AnySettingValue, source: "E" };
   }
 
@@ -2278,14 +2293,14 @@ export function resolveSetting(
   const globalVal = (globalLayer.parsed as Record<string, unknown>)[key];
   if (globalVal !== undefined) {
     if (isDefaultSettingValue(def, globalVal)) {
-      if (audit) log.debug("resolved setting", { key, source: "default", path: globalLayer.file });
+      if (audit) logResolvedSettingIfChanged({ key, source: "default", path: globalLayer.file }, globalVal);
       return { value: cloneDefaultValue(def), source: "D" };
     }
-    if (audit) log.debug("resolved setting", { key, source: "global", path: globalLayer.file });
+    if (audit) logResolvedSettingIfChanged({ key, source: "global", path: globalLayer.file }, globalVal);
     return { value: globalVal as AnySettingValue, source: "G", path: globalLayer.file };
   }
 
-  if (audit) log.debug("resolved setting", { key, source: "default" });
+  if (audit) logResolvedSettingIfChanged({ key, source: "default" }, undefined);
   return { value: cloneDefaultValue(def), source: "D" };
 }
 

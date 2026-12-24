@@ -21,7 +21,7 @@ import {
   runGuardedTests,
   usesNodeImportTsx,
 } from "../../../scripts/run-guarded-tests.mjs";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
@@ -203,6 +203,77 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     assert.equal(guarded.PI_AGENT_NAME, undefined);
     assert.equal(guarded.PI_SUBAGENT_CHILD, undefined);
     assert.equal(guarded.PI_SUBAGENT_NAME, undefined);
+  });
+
+  /** Run a fake suite in a checkout without UI dependencies and return the spawned commands. */
+  function runWithMissingUiDependencies(ui = "pidash/pidash-ui") {
+    const repo = makeTempDir("guarded-ui-deps-");
+    const uiDir = path.join(repo, "extensions", ui);
+    mkdirSync(uiDir, { recursive: true });
+    writeFileSync(path.join(uiDir, "package.json"), "{}");
+    const calls: Array<{ cmd: string; args: string[]; env: NodeJS.ProcessEnv }> = [];
+    runGuardedTests(["fake-cmd", "tests/node/**/*.test.ts"], {
+      cwd: repo,
+      env: { PATH: process.env.PATH, HOME: "/caller-home", GITHUB_TOKEN: "secret", NPM_CONFIG_USERCONFIG: "/caller-home/.npmrc" },
+      guardedPaths: [],
+      daemonLockPaths: [],
+      spawnSyncFn: (cmd: string, args: string[], opts: { env: NodeJS.ProcessEnv }) => {
+        calls.push({ cmd, args, env: opts.env });
+        return { status: 0 } as any;
+      },
+    });
+    return calls;
+  }
+
+  it("runGuardedTests installs missing UI dependencies before the offline run", () => {
+    const calls = runWithMissingUiDependencies().map(({ cmd, env }) => ({ cmd, offline: env.NPM_CONFIG_OFFLINE }));
+    assert.deepEqual(calls, [{ cmd: "npm", offline: "false" }, { cmd: "fake-cmd", offline: "true" }]);
+  });
+
+  it("runGuardedTests leaves the pidiff-ui workspace to the root install", () => {
+    assert.deepEqual(runWithMissingUiDependencies("pidiff/pidiff-ui").map(({ cmd }) => cmd), ["fake-cmd"]);
+  });
+
+  it("runGuardedTests hides the caller's home from the UI install", () => {
+    const [install] = runWithMissingUiDependencies();
+    assert.deepEqual(Object.entries(install!.env).filter(([, value]) => value?.includes("/caller-home")), []);
+  });
+
+  it("runGuardedTests hides the caller's secrets from the UI install", () => {
+    const [install] = runWithMissingUiDependencies();
+    assert.equal(install!.env.GITHUB_TOKEN, undefined);
+  });
+
+  it("runGuardedTests runs no package scripts in the UI install", () => {
+    const [install] = runWithMissingUiDependencies();
+    assert.ok(install!.args.includes("--ignore-scripts"));
+  });
+
+  it("buildGuardedEnv keeps npm offline", () => {
+    const guarded = buildGuardedEnv({ PATH: process.env.PATH });
+    assert.equal(guarded.NPM_CONFIG_OFFLINE, "true");
+    assert.equal(guarded.NPM_CONFIG_UPDATE_NOTIFIER, "false");
+  });
+
+  it("findSettingsFile ignores settings outside the temp tree in tests", () => {
+    const inside = makeTempDir("settings-inside-temp-");
+    writeFileSync(path.join(inside, "pi-config-settings.json"), "{}");
+    // A fixture, because CI keeps the checkout itself under /tmp: only TMPDIR decides here.
+    const outside = path.join(REPO_ROOT, "tests", "node", "fixtures", "checkout-settings");
+    const moduleUrl = pathToFileURL(path.join(REPO_ROOT, "extensions/orchestrator/project-settings.ts")).href;
+    const script = `
+      const { findSettingsFile } = await import(${JSON.stringify(moduleUrl)});
+      const dirs = ${JSON.stringify([inside, outside])};
+      process.stdout.write(JSON.stringify(dirs.map((dir) => findSettingsFile(dir) !== null)));
+    `;
+    const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: inside, TMP: inside, TEMP: inside, NODE_TEST_CONTEXT: "child" };
+    delete env.PI_TEST_ISOLATED;
+    const result = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "--eval", script], {
+      cwd: REPO_ROOT,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(result.stdout, "[true,false]", result.stderr);
   });
 
   it("buildGuardedEnv assigns an isolated temporary PI_AFK_FILE when unset", () => {

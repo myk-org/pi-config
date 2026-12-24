@@ -23,7 +23,9 @@ const log = createLogger("async_agents");
 
 export function resolvePiWsClientUrl(cwd: string, env: NodeJS.ProcessEnv = process.env): string {
   const explicitUrl = env.PI_WS_URL?.trim();
-  if (explicitUrl) return explicitUrl;
+  // Remote peers get the `/ws/peer` address, but a worker never says hello there, so the hub
+  // drops every event it streams. Workers register on `/ws/client`.
+  if (explicitUrl) return explicitUrl.replace(/\/ws\/peer\/?(?=$|[?#])/, "/ws/client");
   const envHost = env.PI_WS_HOST?.trim() || "";
   const envPort = Number(env.PI_WS_PORT);
   const envBind = parseBindAddress(env.PI_WS_BIND);

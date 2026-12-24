@@ -639,7 +639,6 @@ export default function (pi: ExtensionAPI) {
 					widget.setUICtx(currentCtx.ui);
 				}
 				widget.update();
-				log.debug("tasks_widget_async_status_refreshed");
 			});
 			unsubAsyncStatus = unsub;
 			if (bus && typeof unsub === "function") unsubMap.set(bus, unsub);
