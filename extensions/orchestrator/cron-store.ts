@@ -10,9 +10,52 @@ import { createLogger } from "../shared/logger.js";
 export type CronScope = "session" | "project";
 export type CronRunOutcome = "delivered" | "noop" | "error";
 
-/** True when a completed quiet_on_noop cron worker output starts with `[NOOP]` (case-insensitive). */
+/**
+ * True when a completed quiet_on_noop cron worker output starts with `[NOOP]` (case-insensitive),
+ * optionally after Markdown characters. Never matched mid-text: "No [NOOP] - new PR" is a finding.
+ */
 export function isCronNoopOutput(output: unknown): boolean {
-  return typeof output === "string" && /^\[noop\]/i.test(output.trim());
+  return typeof output === "string" && /^[\s*_`~>#-]*\[noop\]/i.test(output);
+}
+
+export const PRECHECK_MAX_COMMAND_CHARS = 4_000;
+
+/** Output hash of the run that last started a worker, and when that run started. */
+export interface CronPrecheckState {
+  hash: string;
+  runAt: number;
+}
+
+/** Normalize the `precheck` tool parameter; `""` clears it. */
+export function normalizePrecheck(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") throw new Error("precheck must be a string");
+  if (value.length > PRECHECK_MAX_COMMAND_CHARS) throw new Error(`precheck must be at most ${PRECHECK_MAX_COMMAND_CHARS} characters`);
+  return value.trim() || undefined;
+}
+
+/** Throws when stored pre-check fields are malformed. Disk data is untrusted. */
+export function validatePrecheckFields(value: { precheck?: unknown; precheckState?: unknown }): void {
+  if (value.precheck !== undefined && (typeof value.precheck !== "string" || !value.precheck.trim() || value.precheck.length > PRECHECK_MAX_COMMAND_CHARS)) {
+    throw new Error("Invalid cron precheck");
+  }
+  const state = value.precheckState as Partial<CronPrecheckState> | undefined;
+  if (state !== undefined && (!state || typeof state.hash !== "string" || !Number.isFinite(state.runAt))) {
+    throw new Error("Invalid cron precheckState");
+  }
+}
+
+/** True when the output matches the last run that started a worker AND that run finished without an error. */
+export function isPrecheckUnchanged(
+  task: { precheckState?: CronPrecheckState; lastOutcome?: string; lastOutcomeStartedAt?: number },
+  hash: string,
+): boolean {
+  const state = task.precheckState;
+  return state !== undefined
+    && state.hash === hash
+    && task.lastOutcome !== undefined
+    && task.lastOutcome !== "error"
+    && (task.lastOutcomeStartedAt ?? 0) >= state.runAt;
 }
 
 export interface DurableCronTask {
@@ -33,6 +76,9 @@ export interface DurableCronTask {
   paused?: boolean;
   /** Suppress parent followUp chat delivery when a successful worker replies starting with `[NOOP]`. */
   quiet_on_noop?: boolean;
+  /** Shell command run first; the worker starts only when its output changed. */
+  precheck?: string;
+  precheckState?: CronPrecheckState;
   /** Number of completed/executed runs recorded for this cron. */
   runCount?: number;
   /** Outcome of the most recent completed run. */
@@ -271,6 +317,7 @@ export function validateDurableCronTask(task: unknown): asserts task is DurableC
   if ((value.lastRun !== undefined && !Number.isFinite(value.lastRun)) || (value.nextRun !== undefined && !Number.isFinite(value.nextRun))) throw new Error("Invalid durable cron timestamp");
   if (value.paused !== undefined && typeof value.paused !== "boolean") throw new Error("Invalid durable cron paused flag");
   if (value.quiet_on_noop !== undefined && typeof value.quiet_on_noop !== "boolean") throw new Error("Invalid durable cron quiet_on_noop flag");
+  validatePrecheckFields(value);
   if (value.runCount !== undefined && (!Number.isInteger(value.runCount) || value.runCount < 0)) throw new Error("Invalid durable cron runCount");
   if (value.lastOutcome !== undefined && value.lastOutcome !== "delivered" && value.lastOutcome !== "noop" && value.lastOutcome !== "error") throw new Error("Invalid durable cron lastOutcome");
   if (value.lastRunId !== undefined && (typeof value.lastRunId !== "string" || !value.lastRunId)) throw new Error("Invalid durable cron lastRunId");

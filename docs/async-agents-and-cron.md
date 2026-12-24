@@ -121,9 +121,22 @@ This is most useful for iterative review loops and repeated follow-up work. See 
 Monitoring crons often run on a short interval and find nothing to report. Set `quiet_on_noop: true` on `cron_manage(action="add")` or `cron_manage(action="edit")` to avoid interrupting your main session on clean checks:
 
 - Pi appends a short instruction to the spawned worker prompt telling it to reply with a single line starting with `[NOOP]` when nothing changed or requires attention.
-- When the worker succeeds (`complete`) and its trimmed output starts with `[NOOP]` (case-insensitive), Pi records the run in cron history (`lastRun`, `runCount`, `lastOutcome: "noop"`) and skips delivering a `followUp` chat turn.
+- When the worker succeeds (`complete`) and its output starts with `[NOOP]` (case-insensitive; Markdown characters before it are ignored), Pi records the run in cron history (`lastRun`, `runCount`, `lastOutcome: "noop"`) and skips delivering a `followUp` chat turn.
 - Any error, failure, or non-`[NOOP]` output still delivers normally so failures are never hidden.
 - `/cron` shows a `quiet` badge on quiet crons and `(noop)` / `(error)` on the last run outcome.
+
+### Skip the Model When the Monitored State Has Not Changed
+
+A quiet cron still starts a worker on every run. When a command can show the monitored state, set `precheck` on `cron_manage(action="add")` or `cron_manage(action="edit")`:
+
+> Every 10 minutes, summarize newly ready PRs. Use `gh pr list --json number,isDraft,reviewDecision` as the pre-check.
+
+- Pi runs the command in the project directory first. If it prints the same output as for the last run that finished, no worker starts and the run is recorded as `noop`.
+- If the last worker failed or never finished, the next run starts one again, so a change is not lost.
+- If the command fails, takes more than 60 seconds, prints more than 1 MB, or is blocked, the worker runs and is asked to report the problem.
+- The command goes through the same bash enforcement as a worker, with nobody to ask for approval. It does not run in an untrusted project.
+- Print only what matters. A timestamp or counter in the output counts as a change every time.
+- `/cron` shows the command in the task details, and PiDash and `/api/crons` (`hasPrecheck`) show that one is set. Pass `precheck: ""` on `edit` to remove it.
 
 ### Use Fire-and-Forget for Maintenance Jobs
 

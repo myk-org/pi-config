@@ -90,7 +90,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
   }>({ count: 0, agents: "", jobs: [] });
   const [cronTasks, setCronTasks] = useState<{
     count: number;
-    tasks: Array<{ id: string; description: string; schedule: string; lastRun?: number; nextRun?: number; leader?: boolean; paused?: boolean }>;
+    tasks: Array<{ id: string; description: string; schedule: string; lastRun?: number; nextRun?: number; leader?: boolean; paused?: boolean; has_precheck?: boolean }>;
   }>({ count: 0, tasks: [] });
   const [podmanBuild, setPodmanBuild] = useState<{ state: string; targetTag?: string | null; logPath?: string } | null>(null);
   const [daemonStatuspagePort, setDaemonStatuspagePort] = useState<number | null>(null);
@@ -550,7 +550,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
                     <div key={task.id} className="flex items-center justify-between gap-2 p-1.5 rounded bg-muted/50">
                       <div className="flex-1 min-w-0">
                         <div className="font-medium text-foreground truncate">{task.description}</div>
-                        <div className="text-muted-foreground text-[10px]">{task.schedule}</div>
+                        <div className="text-muted-foreground text-[10px]">{task.schedule}{task.has_precheck ? " · pre-check" : ""}</div>
                         <div className="text-muted-foreground text-[10px]">last: {lastRunStr} · next: {nextRunStr}{task.paused ? " · ⏸ paused" : task.leader === false ? " · waiting for leader" : ""}</div>
                       </div>
                       <div className="flex gap-1 shrink-0">
