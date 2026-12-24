@@ -418,7 +418,30 @@ export function resolveJitiCliPath(
 export function resolveAsyncRunnerPath(moduleDir = path.dirname(fileURLToPath(import.meta.url))): string {
   const compiledRunner = path.join(moduleDir, "async-runner.js");
   if (fs.existsSync(compiledRunner)) return compiledRunner;
-  return path.join(moduleDir, "async-runner.ts");
+  const sourceRunner = path.join(moduleDir, "async-runner.ts");
+  if (fs.existsSync(sourceRunner)) return sourceRunner;
+  return currentBuildFile(moduleDir, "async-runner.js") ?? sourceRunner;
+}
+
+/**
+ * Find `fileName` in the installed build. An update replaces `extensions-dist/<build>/` while
+ * open sessions keep running code from the old one, so their own folder can be gone.
+ */
+function currentBuildFile(moduleDir: string, fileName: string): string | null {
+  const distDir = path.dirname(path.dirname(moduleDir));
+  try {
+    const { buildId } = JSON.parse(fs.readFileSync(path.join(distDir, "build-id.json"), "utf8")) as { buildId?: unknown };
+    if (typeof buildId !== "string" || !/^[\w-]+$/.test(buildId)) return null;
+    const file = path.join(distDir, buildId, path.basename(moduleDir), fileName);
+    if (!fs.existsSync(file)) return null;
+    log.info("using_updated_build", { fileName, buildId });
+    return file;
+  } catch (e: any) {
+    // No file: this is no packaged install. Anything else means the update left a broken one.
+    const level = e?.code === "ENOENT" ? "debug" : "warn";
+    log[level]("updated_build_unavailable", { fileName, error: e?.message });
+    return null;
+  }
 }
 
 const PR_BASE_TTL_MS = 25_000;
@@ -719,6 +742,7 @@ export function registerAsyncAgents(
   terminalNotify: (title: string, body: string, cwd?: string) => void,
   runtime: {
     spawnProcess?: typeof spawn;
+    /** Passed in by the orchestrator: a late import fails once an update deletes this build's folder. */
     discoverAgents?: (cwd: string, scope: "both") => Pick<AgentDiscoveryResult, "agents">;
     /** Bounded window (ms) to coalesce rapid sibling completions into one followUp turn. Default: 1500ms; 0 disables buffering. */
     coalesceWindowMs?: number;
@@ -3055,8 +3079,8 @@ export function registerAsyncAgents(
 
       const cwd = options?.cwd || ctx.cwd;
       log.debug("rpc_spawn_requested", { type, customCwd: Boolean(options?.cwd) });
-      const discoverAgents = runtime.discoverAgents ?? (await import("./agents.js")).discoverAgents;
-      const discovery = discoverAgents(cwd, "both");
+      const discover = runtime.discoverAgents ?? (await import("./agents.js")).discoverAgents;
+      const discovery = discover(cwd, "both");
       const agents = discovery.agents;
 
       // Find agent by type (case-insensitive, fall back to "worker")

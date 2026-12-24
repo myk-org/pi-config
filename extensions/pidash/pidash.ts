@@ -2954,8 +2954,7 @@ export function registerPidash(
       // Ensure pi-ws-server is also up before connecting /ws/peer
       const wsPort = getPiWsPort(ctx);
       const wsHost = getPiWsHost(ctx);
-      const wsOk = await checkHealth(wsPort, wsHost, false);
-      if (!wsOk) {
+      if (!opts.spawnDaemonFn && !(await checkHealth(wsPort, wsHost, false))) {
         if (isPiWsStopMarkerPresent()) {
           log.debug("pidash_pi_ws_spawn_skipped_stop_marker", { phase: "detect", port: wsPort });
         } else {

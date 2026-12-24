@@ -655,7 +655,7 @@ export function findPackageVersion(startDir = MODULE_DIR): string | null {
 
 /** Check for pi-config version upgrades and show changelog notification. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function checkUpgradeChangelog(ctx: any): Promise<void> {
+export async function checkUpgradeChangelog(ctx: any): Promise<void> {
   log.debug("checking upgrade changelog", { operation: "checkUpgradeChangelog" });
   try {
     const currentVersion = findPackageVersion();
@@ -682,7 +682,7 @@ async function checkUpgradeChangelog(ctx: any): Promise<void> {
         }
       } else if (lastVersion !== currentVersion && hasCmd("gh")) {
         // Version changed — fetch release notes (5s timeout, no shell)
-        const tag = `v${currentVersion}`;
+        const tag = `pi-orchestrator-config@${currentVersion}`;
         const releaseUrl = `https://github.com/myk-org/pi-config/releases/tag/${tag}`;
         let notified = false;
         try {

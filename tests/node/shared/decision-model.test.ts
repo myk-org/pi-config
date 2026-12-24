@@ -1018,6 +1018,59 @@ describe("decision-model timeout, HTTP, auth, and malformed fallback guarantees 
     assert.equal(stats.snapshot().fallbacks, 2);
   });
 
+  describe("spending cap pause", () => {
+    const CAPPED = "Your billing account has exceeded its monthly spending cap.";
+
+    function googleStub() {
+      const state = { clock: 1_000_000, calls: 0 };
+      const ask = (key: string, message: string) => classifyDecision(
+        { cwd: os.tmpdir(), modelRegistry: null },
+        { state: "s", questions: { q: { type: "bool", instructions: "i", criteria: { true: "t", false: "f" } } } },
+        {
+          config: { enabled: true, provider: "google", modelId: "m" },
+          env: { GEMINI_API_KEY: key },
+          authJsonPath: path.join(os.tmpdir(), "does-not-exist-auth.json"),
+          stats: createDecisionModelStatsStore(),
+          now: () => state.clock,
+          fetchImpl: (async () => {
+            state.calls++;
+            return new Response(JSON.stringify({ error: { message } }), { status: 429 });
+          }) as typeof fetch,
+        },
+      );
+      return { state, ask };
+    }
+
+    it("sends no request while paused and returns the same failure", async () => {
+      const { state, ask } = googleStub();
+      const first = await ask("capped-a", CAPPED);
+      assert.deepEqual(await ask("capped-a", CAPPED), first);
+      assert.equal(state.calls, 1);
+    });
+
+    it("still asks with another key", async () => {
+      const { state, ask } = googleStub();
+      await ask("capped-b", CAPPED);
+      await ask("other-b", CAPPED);
+      assert.equal(state.calls, 2);
+    });
+
+    it("asks again after five minutes", async () => {
+      const { state, ask } = googleStub();
+      await ask("capped-c", CAPPED);
+      state.clock += 5 * 60_000;
+      await ask("capped-c", CAPPED);
+      assert.equal(state.calls, 2);
+    });
+
+    it("does not pause after a plain rate limit", async () => {
+      const { state, ask } = googleStub();
+      await ask("limited-d", "Too many requests per minute");
+      await ask("limited-d", "Too many requests per minute");
+      assert.equal(state.calls, 2);
+    });
+  });
+
   it("maps missing auth, HTTP 401/500, malformed JSON, and missing answers to typed fallback reasons", async () => {
     const stats = createDecisionModelStatsStore();
     const missingAuth = path.join(os.tmpdir(), "does-not-exist-auth.json");

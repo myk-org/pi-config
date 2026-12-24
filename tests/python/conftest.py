@@ -2,7 +2,8 @@
 
 Layers enforced automatically for every pytest session and test:
   1. Session-scoped host/XDG/PI_CONFIG_DIR isolation + ambient env scrubbing.
-  2. POSIX ``PATH`` blocker shims for ``pkill`` and ``killall`` (exit 126).
+  2. POSIX ``PATH`` blocker shims for tools that reach real processes, containers,
+     accounts, other machines or the desktop (exit 126).
   3. Before/after session tripwires over real host daemon lockfiles and
      ``.pi/run/reload.flag`` files that fail loudly if any test mutates them.
   4. Per-test isolated ``HOME``, XDG dirs, ``PI_CONFIG_DIR``, git config, and
@@ -32,7 +33,25 @@ DAEMON_LOCKFILE_NAMES: tuple[str, ...] = (
     "statuspage-server.lock",
 )
 
-BLOCKED_SHIM_COMMANDS: tuple[str, ...] = ("pkill", "killall")
+# Keep in step with BLOCKED_SHIM_COMMANDS in scripts/run-guarded-tests.mjs.
+BLOCKED_SHIM_COMMANDS: tuple[str, ...] = (
+    "pkill",
+    "killall",
+    "rex",
+    "podman",
+    "docker",
+    "systemctl",
+    "pi",
+    "claude",
+    "gh",
+    "qodo",
+    "ssh",
+    "scp",
+    "rsync",
+    "notify-send",
+    "xdg-open",
+    "tmux",
+)
 
 SCRUB_ENV_PREFIXES: tuple[str, ...] = (
     "PI_WS_",
@@ -63,7 +82,7 @@ _MAX_LOCKFILE_BYTES = 8192
 _BLOCKER_SHIM_SCRIPT = (
     "#!/bin/sh\n"
     "printf \"BLOCKED BY TEST ISOLATION: '%s' is disabled inside unit tests "
-    '(inject a stub instead of killing host processes).\\n" "$0" >&2\n'
+    '(inject a stub instead of calling the real tool).\\n" "$0" >&2\n'
     "exit 126\n"
 )
 
@@ -233,7 +252,7 @@ def diff_reload_flags(before: dict[str, str], after: dict[str, str]) -> list[str
 
 
 def create_blocker_shims(bin_dir: Path) -> Path:
-    """Create executable blocker shims for ``pkill`` and ``killall`` inside ``bin_dir``."""
+    """Create executable blocker shims for every blocked command inside ``bin_dir``."""
     bin_dir.mkdir(parents=True, exist_ok=True)
     for command in BLOCKED_SHIM_COMMANDS:
         shim = bin_dir / command
