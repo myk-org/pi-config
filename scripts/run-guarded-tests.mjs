@@ -597,7 +597,7 @@ export function runGuardedTests(argv, options = {}) {
     const childEnv = buildGuardedEnv(env, isolation);
     autoAfkFile = !env.PI_AFK_FILE?.trim() ? childEnv.PI_AFK_FILE : null;
     const privateNetwork = options.privateNetwork ?? (spawn === spawnSync && supportsPrivateNetwork());
-    if (!privateNetwork && spawn === spawnSync) reportReducedIsolation(stderr);
+    if (!privateNetwork && spawn === spawnSync && options.privateNetwork === undefined) reportReducedIsolation(stderr);
     const [runCmd, runArgs] = privateNetwork ? ["unshare", [...PRIVATE_NETWORK_PREFIX, cmd, ...args]] : [cmd, args];
     result = spawn(runCmd, runArgs, { cwd, env: childEnv, stdio: options.stdio ?? "inherit" });
     leftovers = stopLeftoverProcesses(isolation.isoRoot, options.leftovers);

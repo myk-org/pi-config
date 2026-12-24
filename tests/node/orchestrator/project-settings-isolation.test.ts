@@ -169,14 +169,14 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     const captureStderr = { write: (s: string) => { errOut += s; return true; } };
     const passCode = runGuardedTests(
       [process.execPath, "-e", "process.exit(0)"],
-      { cwd: fakeRepo, homeDir: fakeHome, guardedPaths, stderr: captureStderr, stdio: "ignore" },
+      { cwd: fakeRepo, homeDir: fakeHome, guardedPaths, stderr: captureStderr, stdio: "ignore", privateNetwork: false },
     );
     assert.equal(passCode, 0);
     assert.equal(errOut, "");
 
     const failCode = runGuardedTests(
       [process.execPath, "-e", `require("fs").writeFileSync(${JSON.stringify(repoSettings)}, "{}")`],
-      { cwd: fakeRepo, homeDir: fakeHome, guardedPaths, stderr: captureStderr, stdio: "ignore" },
+      { cwd: fakeRepo, homeDir: fakeHome, guardedPaths, stderr: captureStderr, stdio: "ignore", privateNetwork: false },
     );
     assert.equal(failCode, 1);
     assert.match(errOut, /mutated real settings file/);
