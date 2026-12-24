@@ -642,6 +642,7 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     const linkRes = updateSetting(repo, "project", "dco", true);
     assert.equal(linkRes.ok, false);
     assert.equal(linkRes.reason, "invalid");
+    assert.match(String(linkRes.error), /Global scope/);
     assert.equal(JSON.parse(readFileSync(fakeGlobalFile, "utf8")).dco, false);
   });
 
