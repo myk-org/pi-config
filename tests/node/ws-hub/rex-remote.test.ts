@@ -693,6 +693,33 @@ describe("Rex transport operations", () => {
     assert.equal(spawned, false);
   });
 
+  it("opens parallel forwards on one session and looks it up again later", async () => {
+    let sessionId: string | null = null;
+    let created = 0;
+    const runRex: RexRunner = async (_bin, args) => {
+      await new Promise((r) => setTimeout(r, 5));
+      if (args.includes("session.create")) sessionId = `session:${++created}`;
+      const stdout = args.includes("session.create")
+        ? { session_id: sessionId }
+        : { sessions: sessionId ? [{ session_id: sessionId, label: "pi-peers" }] : [] };
+      return { exitCode: 0, stdout: JSON.stringify(stdout), stderr: "" };
+    };
+    const used: string[] = [];
+    const start = () =>
+      startRexForwardShare(makeMachine({ backend: "podman" }), 19192, {
+        spawnForward: (_bin, args) => {
+          used.push(args[args.indexOf("--session") + 1]);
+          throw new Error("stop here");
+        },
+      }, { runRex }).catch(() => {});
+    await Promise.all([start(), start()]);
+    assert.deepEqual(used, ["session:1", "session:1"]);
+
+    sessionId = null; // closed on the remote machine; the cached id is stale
+    await start();
+    assert.equal(used[2], "session:2");
+  });
+
   it("starts rex forward share producing direct plus container host-gateway URLs", async () => {
     const machine = makeMachine({ backend: "podman" });
     let killed = false;

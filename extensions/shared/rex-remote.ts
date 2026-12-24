@@ -2581,10 +2581,13 @@ function findPiPeersSessionId(parsed: Record<string, unknown> | null): string | 
  *
  * Safe across multiple simultaneous Pi instances (zero session sprawl, in-memory cached per target
  * with concurrent-call coalescing, and clean `conflict` re-list recovery).
+ *
+ * `skipCache` lists the sessions again but still joins a call already in flight; `forceRefresh`
+ * does not join one, because that call may return the session that was just reported missing.
  */
 export async function ensureRexPeersSession(
   machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile"> & { alias?: string },
-  deps: RexDeps & { forceRefresh?: boolean; idempotencyKey?: string } = {},
+  deps: RexDeps & { forceRefresh?: boolean; skipCache?: boolean; idempotencyKey?: string } = {},
 ): Promise<EnsureRexPeersSessionResult> {
   const bin = deps.rexBin ?? REX_DEFAULT_BIN;
   const runRex = deps.runRex ?? defaultRunRex;
@@ -2592,7 +2595,7 @@ export async function ensureRexPeersSession(
   const serverTarget = await resolveTargetForRexOp(machine, deps);
   const log = deps.logger ?? defaultLog;
 
-  if (!deps.forceRefresh) {
+  if (!deps.forceRefresh && !deps.skipCache) {
     const cached = getCachedRexPeersSession(serverTarget, deps);
     if (cached) {
       return {
@@ -2649,12 +2652,12 @@ export async function ensureRexPeersSession(
       }
 
       // Use a stable target-scoped idempotency key so concurrent Pi/hub processes deduplicate into ONE `pi-peers`
-      // session; on `forceRefresh` (recovery after a destroyed session returned `session_not_found`), mint a fresh
+      // session; on `skipCache`/`forceRefresh` (recovery after a destroyed session returned `session_not_found`), mint a fresh
       // key so Rex creates a new session rather than replaying the destroyed session ID.
       const rawIdemKey =
         typeof deps.idempotencyKey === "string" && deps.idempotencyKey.trim()
           ? deps.idempotencyKey.trim()
-          : deps.forceRefresh
+          : deps.forceRefresh || deps.skipCache
             ? `pi-config:session:${REX_PEERS_SESSION_LABEL}:${crypto.randomUUID()}`
             : `pi-config:session:${REX_PEERS_SESSION_LABEL}:${serverTarget}`;
       const createPayload = {
@@ -3509,7 +3512,7 @@ export async function startRexForwardShare(
   }
 
   // Forwards are also reopened long after the first one, so the cached session may be gone.
-  const session = await ensureRexPeersSession(machine, { ...deps, forceRefresh: true });
+  const session = await ensureRexPeersSession(machine, { ...deps, skipCache: true });
   if (!session.ok) throw new Error(session.error);
 
   let scopedProxy: ScopedRexHubProxyHandle | null = null;
