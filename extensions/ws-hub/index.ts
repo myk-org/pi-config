@@ -575,6 +575,217 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
   let reloadDispatchTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingReloadWatchTimer: ReturnType<typeof setInterval> | null = null;
   let pendingReloadIdleSinceMs: number | null = null;
+  const syncedUsageEntryIds = new Map<string, Set<string>>();
+  const messageUsageEntryIds = new WeakMap<object, string>();
+  let hubUsageCapability = false;
+  const MAX_USAGE_SYNC_BATCH = 200;
+
+  function finiteUsageInt(value: unknown): number {
+    const n = typeof value === "number" ? value : Number(value);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return Math.min(1_000_000_000_000, Math.floor(n));
+  }
+
+  function finiteUsageCost(value: unknown): number {
+    const n = typeof value === "number" ? value : Number(value);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return Math.min(1_000_000_000_000, n);
+  }
+
+  function usageTimestamp(raw: unknown): string {
+    if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+      return new Date(raw > 1e11 ? raw : raw * 1000).toISOString();
+    }
+    if (typeof raw === "string" && raw.trim()) {
+      const parsed = Date.parse(raw);
+      if (Number.isFinite(parsed)) return new Date(parsed).toISOString();
+      return raw.trim();
+    }
+    return new Date().toISOString();
+  }
+
+  function findSessionEntryIdForMessage(ctx: any, message: any): string {
+    const entries =
+      typeof ctx?.sessionManager?.getEntries === "function" ? ctx.sessionManager.getEntries() : [];
+    if (!Array.isArray(entries)) return "";
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i];
+      if (entry?.type === "message" && entry.message === message && typeof entry.id === "string" && entry.id) {
+        return entry.id;
+      }
+    }
+    // Fallback for session-manager implementations that clone message objects.
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i];
+      if (
+        entry?.type === "message" &&
+        entry.message?.role === "assistant" &&
+        entry.message?.timestamp === message?.timestamp &&
+        entry.message?.provider === message?.provider &&
+        entry.message?.model === message?.model &&
+        typeof entry.id === "string" &&
+        entry.id
+      ) {
+        return entry.id;
+      }
+    }
+    return "";
+  }
+
+  function usageSessionName(ctx: any): string {
+    try {
+      const name = ctx?.sessionManager?.getSessionName?.();
+      if (typeof name === "string" && name.trim()) return name.trim();
+    } catch {
+      /* session manager unavailable */
+    }
+    return (process.env.PI_PEER_CNAME || "").trim();
+  }
+
+  function usageIsPeer(): boolean {
+    const isSubagent = process.env.PI_SUBAGENT_CHILD === "1";
+    if (isSubagent) return false;
+    const isPodmanPeer = Boolean((process.env.PI_COMS_CONTAINER_NAME || "").trim() || process.env.PI_PODMAN_PEER === "1");
+    return isPodmanPeer || isSupervisedPeerMode();
+  }
+
+  function usageParentSessionId(): string {
+    return (
+      (process.env.PI_COMS_PARENT_SESSION_ID || "").trim() ||
+      (process.env.PI_PIDASH_PARENT_SESSION_ID || "").trim() ||
+      (process.env.__PI_PARENT_SESSION_ID || "").trim()
+    );
+  }
+
+  function buildUsageRecord(
+    ctx: any,
+    sessionId: string,
+    entryId: string,
+    source: { provider?: unknown; model?: unknown; usage?: any; timestamp?: unknown; kind?: unknown },
+  ): Record<string, unknown> | null {
+    const usage = source.usage;
+    if (!usage || typeof usage !== "object") return null;
+    const cwd = currentCwd(ctx);
+    const isPeer = usageIsPeer();
+    const provider =
+      (typeof source.provider === "string" && source.provider.trim()) ||
+      (typeof ctx?.model?.provider === "string" && ctx.model.provider) ||
+      "unknown";
+    const model =
+      (typeof source.model === "string" && source.model.trim()) ||
+      (typeof ctx?.model?.id === "string" && ctx.model.id) ||
+      "unknown";
+    const inputTokens = finiteUsageInt(usage.input);
+    const outputTokens = finiteUsageInt(usage.output);
+    const cacheReadTokens = finiteUsageInt(usage.cacheRead);
+    const cacheWriteTokens = finiteUsageInt(usage.cacheWrite);
+    const costUsd = finiteUsageCost(
+      typeof usage.cost?.total === "number"
+        ? usage.cost.total
+        : typeof usage.cost === "number"
+          ? usage.cost
+          : (usage as any).costUsd,
+    );
+    const explicitKind = typeof source.kind === "string" ? source.kind.trim() : "";
+    const record: Record<string, unknown> = {
+      sessionId,
+      entryId,
+      ts: usageTimestamp(source.timestamp),
+      provider,
+      model,
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      cacheWriteTokens,
+      costUsd,
+      cwd,
+      project: resolvePeerProject(cwd),
+      sessionName: usageSessionName(ctx),
+      isPeer,
+      parentSessionId: usageParentSessionId(),
+    };
+    // Explicit `type: "usage"` entries carry their own kind (decision, cron,
+    // etc.); message turns derive assistant/peer in the hub from `isPeer`.
+    if (explicitKind) record.kind = explicitKind;
+    return record;
+  }
+
+  function usageSyncedSet(sessionId: string): Set<string> {
+    let set = syncedUsageEntryIds.get(sessionId);
+    if (!set) {
+      set = new Set();
+      syncedUsageEntryIds.set(sessionId, set);
+    }
+    return set;
+  }
+
+  function emitUsageRecord(ctx: any, sessionId: string, record: Record<string, unknown>): boolean {
+    const entryId = typeof record.entryId === "string" ? record.entryId : "";
+    if (!entryId || !hubUsageCapability || !client?.isConnected()) return false;
+    if (usageSyncedSet(sessionId).has(entryId)) return true;
+    return client.emitEvent("usage", "usage.record", record, sessionId);
+  }
+
+  function ackUsageEntries(sessionId: string, entryIds: unknown): void {
+    if (!sessionId || !Array.isArray(entryIds)) return;
+    const synced = usageSyncedSet(sessionId);
+    for (const entryId of entryIds) {
+      if (typeof entryId === "string" && entryId) synced.add(entryId);
+    }
+  }
+
+  function collectUsageRecords(ctx: any, sessionId: string): Array<Record<string, unknown>> {
+    const entries =
+      typeof ctx?.sessionManager?.getEntries === "function" ? ctx.sessionManager.getEntries() : [];
+    if (!Array.isArray(entries)) return [];
+    const synced = usageSyncedSet(sessionId);
+    const records: Array<Record<string, unknown>> = [];
+    for (const entry of entries) {
+      if (!entry || typeof entry !== "object") continue;
+      if (entry.type === "message" && entry.message?.role === "assistant" && entry.message?.usage) {
+        const entryId = typeof entry.id === "string" ? entry.id.trim() : "";
+        if (!entryId || synced.has(entryId)) continue;
+        const record = buildUsageRecord(ctx, sessionId, entryId, {
+          provider: entry.message.provider,
+          model: entry.message.model,
+          usage: entry.message.usage,
+          timestamp: entry.message.timestamp ?? entry.timestamp,
+        });
+        if (record) records.push(record);
+      } else if (entry.type === "usage" && entry.usage) {
+        const entryId = String(entry.id || "").trim();
+        if (!entryId || synced.has(entryId)) continue;
+        const record = buildUsageRecord(ctx, sessionId, entryId, {
+          provider: entry.provider,
+          model: entry.model,
+          usage: entry.usage,
+          timestamp: entry.timestamp,
+          kind: entry.kind,
+        });
+        if (record) records.push(record);
+      }
+    }
+    return records;
+  }
+
+  function syncUsageForContext(ctx: any, reason: string): void {
+    if (disposed || !hubUsageCapability || !client?.isConnected()) return;
+    const sessionId = activeSessionId || resolveCtxSessionId(ctx);
+    if (!sessionId) return;
+    const records = collectUsageRecords(ctx, sessionId);
+    if (records.length === 0) return;
+    let sentCount = 0;
+    for (let i = 0; i < records.length; i += MAX_USAGE_SYNC_BATCH) {
+      const chunk = records.slice(i, i + MAX_USAGE_SYNC_BATCH);
+      const sent = client.emitEvent("usage", "usage.sync_batch", { sessionId, records: chunk }, sessionId);
+      if (!sent) break;
+      sentCount += chunk.length;
+    }
+    if (sentCount > 0) {
+      log.debug("pi_ws_usage_sync_sent", { sessionId, reason, records: sentCount });
+    }
+  }
+
   let selfReloadContinuationTimer: ReturnType<typeof setTimeout> | null = null;
 
   function clearSelfReloadContinuationTimer(): void {
@@ -726,7 +937,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
   }
 
   const registeredRpcs = new Map<string, { domain: WsHubDomain; method: string; handler: WsHubRpcHandler }>();
-  const registeredCapabilities = new Set<WsHubDomain>(["session"]);
+  const registeredCapabilities = new Set<WsHubDomain>(["session", "usage"]);
 
   function registerExtensionRpc(domain: WsHubDomain, method: string, handler: WsHubRpcHandler): void {
     const key = `${domain}:${method}`;
@@ -1323,8 +1534,18 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     for (const { domain, method, handler } of registeredRpcs.values()) {
       connectedClient.handleRpc(domain, method, handler);
     }
+    connectedClient.onEvent((ev) => {
+      if (ev.domain !== "usage" || ev.event !== "usage.ack") return;
+      const ackSessionId = ev.sessionId || activeSessionId || sessionId;
+      ackUsageEntries(ackSessionId, (ev.payload as any)?.entryIds);
+    });
     connectedClient.onWelcome((w) => {
       clearRespawnTimer();
+      hubUsageCapability = Array.isArray(w.capabilities) && w.capabilities.includes("usage");
+      log.debug("pi_ws_usage_capability", { usage: hubUsageCapability });
+      const syncedSessionId = w.sessionId || sessionId;
+      if (syncedSessionId) syncedUsageEntryIds.delete(syncedSessionId);
+      syncUsageForContext(lastCtx ?? ctx, "welcome");
       log.info("pi_ws_peer_connected", { serverId: w.serverId, sessionId: w.sessionId, port, bind });
       try {
         pi.events?.emit("ws-hub:connected", {
@@ -1340,6 +1561,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       }
     });
     connectedClient.onDisconnect(() => {
+      hubUsageCapability = false;
       if (client === connectedClient && !disposed) {
         remoteHubDisconnected = true;
         syncRemoteHubStatusSlot(lastCtx ?? ctx);
@@ -1665,6 +1887,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     syncWsHubBridge(ctx);
     const isInteractive = Boolean(ctx?.hasUI) && !isHeadlessChildSession();
     await ensureConnectedSingleFlight(ctx);
+    syncUsageForContext(ctx, `session_start:${reason}`);
     syncRemoteHubStatusSlot(ctx);
     const health = lastHealth;
     if (isInteractive && (reason === "startup" || reason === "reload" || reason === "new")) {
@@ -1786,9 +2009,72 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     }
   });
 
+  pi.on("message_end", (event: any, ctx: any) => {
+    const message = event?.message;
+    if (!message || message.role !== "assistant" || !message.usage) return;
+    const sessionId = activeSessionId || resolveCtxSessionId(ctx);
+    if (!sessionId) return;
+
+    const emitForEntry = (entryId: string): void => {
+      if (!entryId) return;
+      messageUsageEntryIds.set(message, entryId);
+      const record = buildUsageRecord(ctx, sessionId, entryId, {
+        provider: message.provider,
+        model: message.model,
+        usage: message.usage,
+        timestamp: message.timestamp,
+      });
+      if (record) emitUsageRecord(ctx, sessionId, record);
+    };
+
+    const explicitEntryId =
+      (typeof event?.entryId === "string" && event.entryId.trim()) ||
+      (typeof event?.messageEntryId === "string" && event.messageEntryId.trim()) ||
+      "";
+    if (explicitEntryId) {
+      emitForEntry(explicitEntryId);
+      return;
+    }
+    const cachedEntryId = messageUsageEntryIds.get(message);
+    if (cachedEntryId) {
+      emitForEntry(cachedEntryId);
+      return;
+    }
+    const immediateEntryId = findSessionEntryIdForMessage(ctx, message);
+    if (immediateEntryId) {
+      emitForEntry(immediateEntryId);
+      return;
+    }
+    // Pi persists the assistant entry after message_end handlers return. Resolve
+    // the real entry id on the next check phase so live and replayed turns share
+    // one idempotency key (and identical messages never collapse together).
+    setImmediate(() => {
+      if (disposed) return;
+      const resolved = findSessionEntryIdForMessage(ctx, message);
+      if (resolved) emitForEntry(resolved);
+    }).unref?.();
+  });
+
+  pi.on("turn_end", (event: any, ctx: any) => {
+    const message = event?.message;
+    const entryId = typeof event?.messageEntryId === "string" ? event.messageEntryId.trim() : "";
+    if (!message || message.role !== "assistant" || !message.usage || !entryId) return;
+    const sessionId = activeSessionId || resolveCtxSessionId(ctx);
+    if (!sessionId) return;
+    messageUsageEntryIds.set(message, entryId);
+    const record = buildUsageRecord(ctx, sessionId, entryId, {
+      provider: message.provider,
+      model: message.model,
+      usage: message.usage,
+      timestamp: message.timestamp,
+    });
+    if (record) emitUsageRecord(ctx, sessionId, record);
+  });
+
   pi.on("agent_end", (_event, ctx) => {
     lastCtx = ctx;
     sessionBusy = false;
+    syncUsageForContext(ctx, "agent_end");
     if (client) {
       const branch = getGitBranch(currentCwd(ctx)) || undefined;
       client.updateSession({ status: "idle", ...(branch ? { branch } : {}) });
@@ -1822,6 +2108,8 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     inFlightConnect = null;
     lastHealth = null;
     fallbackSessionId = null;
+    hubUsageCapability = false;
+    syncedUsageEntryIds.clear();
     unsubSettings();
     unsubRemoteMachinesSettings();
     unregisterBridgeClient?.();

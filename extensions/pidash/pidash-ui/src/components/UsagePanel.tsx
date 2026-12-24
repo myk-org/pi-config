@@ -54,6 +54,8 @@ export interface UsageSessionRow {
   last_ts: string;
   is_peer?: boolean;
   parent_session_id?: string;
+  machine?: string | null;
+  remote?: boolean;
   turns: number;
   cost_usd: number;
   total_tokens: number;
@@ -336,6 +338,12 @@ function sessionLabel(s: UsageSessionRow): string {
   return s.session_id || "session";
 }
 
+function sessionAttribution(s: UsageSessionRow): string {
+  const machine = (s.machine || "").trim();
+  if (s.remote) return machine ? `remote · ${machine}` : "remote";
+  return machine ? `local · ${machine}` : "";
+}
+
 function formatTotalsCopy(scopeTitle: string, rangeLabel: string, t: ScopedTotals): string {
   return [
     `Pi Usage — ${scopeTitle} (${rangeLabel})`,
@@ -370,8 +378,9 @@ function formatSessionsCopy(sessions: UsageSessionRow[]): string {
   if (!sessions.length) return "No sessions recorded.";
   return sessions
     .map((s) => {
+      const attribution = sessionAttribution(s);
       const lines = [
-        `${sessionLabel(s)} [${s.session_id}]${s.session_cwd ? ` (${s.session_cwd})` : ""}: ${fmtUsd(s.cost_usd)} | ${s.total_tokens.toLocaleString()} tok | cache ${s.cache_hit_pct.toFixed(1)}% | ${s.turns} turns`,
+        `${sessionLabel(s)} [${s.session_id}]${attribution ? ` [${attribution}]` : ""}${s.session_cwd ? ` (${s.session_cwd})` : ""}: ${fmtUsd(s.cost_usd)} | ${s.total_tokens.toLocaleString()} tok | cache ${s.cache_hit_pct.toFixed(1)}% | ${s.turns} turns`,
       ];
       for (const sm of s.models) {
         lines.push(
@@ -401,8 +410,9 @@ function formatProjectsCopy(projects: UsageProjectRow[]): string {
       if (p.sessions.length > 0) {
         lines.push(`  Sessions (${p.sessions.length}):`);
         for (const s of p.sessions) {
+          const attribution = sessionAttribution(s);
           lines.push(
-            `    - ${sessionLabel(s)} [${s.session_id}]${s.session_cwd ? ` (${s.session_cwd})` : ""}: ${fmtUsd(s.cost_usd)} | ${s.total_tokens.toLocaleString()} tok | cache ${s.cache_hit_pct.toFixed(1)}% | ${s.turns} turns`,
+            `    - ${sessionLabel(s)} [${s.session_id}]${attribution ? ` [${attribution}]` : ""}${s.session_cwd ? ` (${s.session_cwd})` : ""}: ${fmtUsd(s.cost_usd)} | ${s.total_tokens.toLocaleString()} tok | cache ${s.cache_hit_pct.toFixed(1)}% | ${s.turns} turns`,
           );
           for (const sm of s.models) {
             lines.push(
@@ -1414,6 +1424,11 @@ export function UsagePanel({ session, notify }: Props) {
                         <span className="text-foreground font-semibold">parent:</span> {activeSession.parent_session_id}
                       </div>
                     )}
+                    {activeSession && sessionAttribution(activeSession) && (
+                      <div className="break-all">
+                        <span className="text-foreground font-semibold">machine:</span> {sessionAttribution(activeSession)}
+                      </div>
+                    )}
                     {activeSession?.session_cwd && (
                       <div className="break-all">
                         <span className="text-foreground font-semibold">cwd:</span> {activeSession.session_cwd}
@@ -1449,6 +1464,9 @@ export function UsagePanel({ session, notify }: Props) {
                           </div>
                           {s.session_name && (
                             <div className="font-mono text-[10px] text-muted-foreground break-all">{s.session_id}</div>
+                          )}
+                          {sessionAttribution(s) && (
+                            <div className="font-mono text-[10px] text-muted-foreground break-all">{sessionAttribution(s)}</div>
                           )}
                           <div className="font-mono text-[10px] text-muted-foreground flex flex-wrap gap-x-2">
                             <span>{s.turns} turns</span>
@@ -1691,6 +1709,9 @@ export function UsagePanel({ session, notify }: Props) {
                                   </div>
                                   {s.session_name && (
                                     <span className="text-[9px] text-muted-foreground/80 break-all">{s.session_id}</span>
+                                  )}
+                                  {sessionAttribution(s) && (
+                                    <span className="text-[9px] text-muted-foreground/80 break-all">{sessionAttribution(s)}</span>
                                   )}
                                 </button>
                               );

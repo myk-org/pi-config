@@ -110,6 +110,17 @@ export interface WsHubEventContext {
   callerConnId?: string;
   remoteCaller: boolean;
   token?: WsHubTokenMetadata | null;
+  /** Hub-authenticated machine alias from the peer's hello/connection metadata. */
+  machine?: string | null;
+  /** Hub-authenticated remote flag from the peer's hello/connection metadata. */
+  remote?: boolean;
+  /** Hub-authenticated session metadata from the peer's hello. */
+  backend?: "native" | "podman";
+  isPeer?: boolean;
+  parentSessionId?: string;
+  cwd?: string;
+  project?: string;
+  sessionName?: string;
 }
 
 export interface WsHubHttpContext {
@@ -418,10 +429,13 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     return Array.from(handlers.keys());
   }
 
-  // Omit "machines" unless the peer advertised it: pre-#1914 peers reject unknown welcome capabilities and drop the frame, breaking coms.register on hub restart.
+  // Omit newer domains unless the peer advertised them: older peers reject unknown
+  // welcome capabilities and drop the frame, breaking coms.register on hub restart.
   function getWelcomeCapabilities(advertised?: readonly WsHubDomain[]): WsHubDomain[] {
     const domains = getDomains();
-    return advertised?.includes("machines") ? domains : domains.filter((d) => d !== "machines");
+    return domains.filter(
+      (d) => (d !== "machines" && d !== "usage") || advertised?.includes(d) === true,
+    );
   }
 
   function getDomainSnapshots(ctx: { remoteCaller: boolean; isLoopback?: boolean }): Record<string, unknown> {
@@ -1028,6 +1042,21 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
                   callerConnId: conn.connId,
                   remoteCaller: meta.remoteCaller,
                   token: meta.token,
+                  machine:
+                    meta.remoteMachine?.alias ??
+                    meta.token?.machine ??
+                    (meta.staticHubAuth === true ? null : (conn.session?.machine ?? null)),
+                  remote:
+                    conn.session?.remote === true ||
+                    meta.remoteMachine != null ||
+                    meta.staticHubAuth === true ||
+                    meta.token?.remote === true,
+                  backend: conn.session?.backend,
+                  isPeer: conn.session?.backend === "podman" || conn.session?.supervised === true,
+                  parentSessionId: conn.session?.parentSessionId,
+                  cwd: conn.session?.cwd,
+                  project: conn.session?.project,
+                  sessionName: conn.session?.cname,
                 },
                 msg,
               ) === true;

@@ -356,6 +356,105 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
   });
   const piWsToken = opts.piWsToken ?? (process.env.PI_WS_TOKEN?.trim() || undefined);
   const registerSignalHandlers = opts.registerSignalHandlers ?? true;
+
+  const fetchHubUsage = (
+    query: {
+      period?: string | null;
+      from?: string | null;
+      to?: string | null;
+      days?: string | null;
+      project?: string | null;
+      model?: string | null;
+      sessionId?: string | null;
+      activeDaysProject?: string | null;
+      activeDaysSession?: string | null;
+    },
+  ): Promise<{ ok: true; data: unknown } | { ok: false; status: number; error: string }> => {
+    return new Promise((resolve) => {
+      let url: URL;
+      try {
+        url = new URL(piWsUrl);
+        url.protocol = url.protocol === "wss:" ? "https:" : "http:";
+        url.pathname = "/api/usage";
+        url.search = "";
+        url.hash = "";
+        const params: Record<string, string | null | undefined> = {
+          period: query.period,
+          from: query.from,
+          to: query.to,
+          days: query.days,
+          project: query.project,
+          model: query.model,
+          session_id: query.sessionId,
+          active_days_project: query.activeDaysProject,
+          active_days_session: query.activeDaysSession,
+        };
+        for (const [key, value] of Object.entries(params)) {
+          if (typeof value === "string" && value.trim()) url.searchParams.set(key, value.trim());
+        }
+      } catch (err: any) {
+        resolve({ ok: false, status: 500, error: `Invalid pi-ws-server URL: ${err?.message ?? String(err)}` });
+        return;
+      }
+      const transport = url.protocol === "https:" ? https : http;
+      const headers: Record<string, string> = {};
+      if (piWsToken) headers.Authorization = `Bearer ${piWsToken}`;
+      const maxResponseBytes = 64 * 1024 * 1024;
+      let settled = false;
+      const finish = (result: { ok: true; data: unknown } | { ok: false; status: number; error: string }) => {
+        if (settled) return;
+        settled = true;
+        resolve(result);
+      };
+      const req = transport.request(url, { method: "GET", headers, timeout: 5_000 }, (res) => {
+        const chunks: Buffer[] = [];
+        let bytes = 0;
+        let tooLarge = false;
+        res.on("data", (chunk: Buffer | string) => {
+          if (tooLarge || settled) return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          bytes += buf.length;
+          if (bytes > maxResponseBytes) {
+            tooLarge = true;
+            res.destroy();
+            finish({ ok: false, status: 502, error: "pi-ws-server /api/usage response too large" });
+            return;
+          }
+          chunks.push(buf);
+        });
+        res.on("end", () => {
+          if (tooLarge || settled) return;
+          const body = Buffer.concat(chunks).toString("utf8");
+          let parsed: any = null;
+          try {
+            parsed = body ? JSON.parse(body) : null;
+          } catch {
+            parsed = null;
+          }
+          const status = res.statusCode ?? 0;
+          if (status >= 200 && status < 300 && parsed && typeof parsed === "object") {
+            finish({ ok: true, data: parsed });
+            return;
+          }
+          const message =
+            parsed && typeof parsed.error === "string"
+              ? parsed.error
+              : status >= 200 && status < 300
+                ? "pi-ws-server /api/usage returned invalid JSON"
+                : `pi-ws-server /api/usage returned HTTP ${status || "unknown"}`;
+          finish({ ok: false, status: status >= 200 && status < 300 ? 502 : status || 502, error: message });
+        });
+      });
+      req.on("error", (err: any) => {
+        finish({ ok: false, status: 502, error: `pi-ws-server /api/usage unavailable: ${err?.message ?? String(err)}` });
+      });
+      req.on("timeout", () => {
+        req.destroy();
+        finish({ ok: false, status: 504, error: "pi-ws-server /api/usage timed out" });
+      });
+      req.end();
+    });
+  };
   const enableDiscord = opts.enableDiscord ?? true;
 
   const debugLogWriter =
@@ -1215,6 +1314,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     getSyncAgents: () => Array.from(sessionSyncAgentsMap.values()).flat(),
     getLiveCrons: () => sessionCronSnapshots.values(),
     getStartupError: () => getStartupError(),
+    fetchUsage: fetchHubUsage,
     getDiscordStatus: (cwd?: string | null) => discordBotHandle?.getStatus(cwd) ?? null,
     getRexStatus: () => (rexStatusCache.local || Object.keys(rexStatusCache.machines).length > 0 ? rexStatusCache : null),
     getRexDiscovery: () => rexDiscoveryCache,
