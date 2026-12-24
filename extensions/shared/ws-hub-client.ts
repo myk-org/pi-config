@@ -118,6 +118,8 @@ export interface WsHubClient {
     opts?: { targetSessionId?: string; timeoutMs?: number; msgId?: string },
   ): Promise<T>;
   handleRpc(domain: WsHubDomain, method: string, fn: WsHubRpcHandler): () => void;
+  /** Optional per-connection secret proving ownership of the WS session to peer-facing HTTP routes. */
+  getSessionSecret?(): string | null;
   onEvent(fn: (ev: WsHubEventMessage) => void): () => void;
   onWelcome(fn: (welcome: WsHubWelcomeMessage) => void): () => void;
   onClose(fn: () => void): () => void;
@@ -336,6 +338,7 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
   const rpcHandlers = new Map<string, WsHubRpcHandler>();
   const eventListeners = new Set<(ev: WsHubEventMessage) => void>();
   const welcomeListeners = new Set<(welcome: WsHubWelcomeMessage) => void>();
+  let welcomeSessionSecret: string | null = null;
   const closeListeners = new Set<() => void>();
   const disconnectListeners = new Set<() => void>();
 
@@ -454,6 +457,8 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
         break;
 
       case "welcome":
+        welcomeSessionSecret =
+          typeof msg.sessionSecret === "string" && msg.sessionSecret.trim() ? msg.sessionSecret : null; // pragma: allowlist secret
         for (const fn of welcomeListeners) {
           try { fn(msg); } catch (err: any) {
             log.warn("ws_hub_welcome_listener_error", { error: err?.message ?? String(err) });
@@ -607,6 +612,7 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
     socket.on("close", (code?: number, reason?: Buffer | string) => {
       if (ws !== socket) return;
       ws = null;
+      welcomeSessionSecret = null;
       clearHeartbeat();
       if (opts.onAuthRevoked && code === 4003) {
         closed = true;
@@ -668,6 +674,9 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
     isConnected,
     getSessionId(): string | null {
       return helloState?.sessionId ?? null;
+    },
+    getSessionSecret(): string | null {
+      return welcomeSessionSecret;
     },
     getCapabilities(): WsHubDomain[] {
       return Array.isArray(helloState?.capabilities) ? [...helloState.capabilities] : [];

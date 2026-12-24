@@ -543,6 +543,27 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     }
   }
 
+  /**
+   * Autostart leases coordinate peer-name selection for interactive sessions, including direct
+   * remote interactive Pi sessions (`supervised: false`) connected with a verified remote-machine
+   * or static hub token. Supervised peers (local Podman or remote) remain blocked.
+   */
+  function requireAutostartCaller(ctx: WsHubRpcContext, action: string): void {
+    if (!ctx.isLoopback || ctx.remoteCaller || isSupervisedPeerCaller(ctx)) {
+      const sid = ctx.callerSessionId;
+      const card = sid ? peersBySession.get(sid)?.card : undefined;
+      const base = sid ? baseSessions.get(sid) : undefined;
+      const explicitlySupervised = Boolean(card?.supervised || base?.supervised);
+      const isRemotePeerToken =
+        ctx.callerRole === "peer" &&
+        Boolean(ctx.token && (ctx.token.remote === true || ctx.token.tokenId === "static-hub-token"));
+      if (isRemotePeerToken && !explicitlySupervised) {
+        return;
+      }
+      throw makeRpcError("unauthorized", `${action} is restricted to local interactive sessions and host supervisors`);
+    }
+  }
+
   function clearSlotExpiryTimer(): void {
     if (slotExpiryTimer) {
       clearTimeout(slotExpiryTimer);
@@ -2139,24 +2160,36 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     return { ok: true, acquired: true, project, token, expiresAt };
   }
 
-  function renewAutostartLease(params: Record<string, unknown>): { ok: true; renewed: boolean; expiresAt?: number } {
+  function renewAutostartLease(
+    params: Record<string, unknown>,
+    callerSessionId?: string | null,
+  ): { ok: true; renewed: boolean; expiresAt?: number } {
     const project = sanitizeCoordinationText(params.project, 256);
     const token = sanitizeCoordinationText(params.token, 128);
     if (!project || !token) return { ok: true, renewed: false };
     const existing = autostartLeases.get(project);
     if (!existing || existing.token !== token) return { ok: true, renewed: false };
+    if (callerSessionId && existing.ownerSessionId && existing.ownerSessionId !== callerSessionId) {
+      return { ok: true, renewed: false };
+    }
     const ttlMs = clampTtl(params.ttlMs, MIN_AUTOSTART_LEASE_MS, MAX_AUTOSTART_LEASE_MS, DEFAULT_AUTOSTART_LEASE_MS);
     existing.expiresAt = now() + ttlMs;
     log.debug("coms_autostart_lease_renewed", { project, ttlMs });
     return { ok: true, renewed: true, expiresAt: existing.expiresAt };
   }
 
-  function releaseAutostartLease(params: Record<string, unknown>): { ok: true; released: boolean } {
+  function releaseAutostartLease(
+    params: Record<string, unknown>,
+    callerSessionId?: string | null,
+  ): { ok: true; released: boolean } {
     const project = sanitizeCoordinationText(params.project, 256);
     const token = sanitizeCoordinationText(params.token, 128);
     if (!project || !token) return { ok: true, released: false };
     const existing = autostartLeases.get(project);
     if (!existing || existing.token !== token) return { ok: true, released: false };
+    if (callerSessionId && existing.ownerSessionId && existing.ownerSessionId !== callerSessionId) {
+      return { ok: true, released: false };
+    }
     autostartLeases.delete(project);
     log.debug("coms_autostart_lease_released", { project });
     return { ok: true, released: true };
@@ -2607,15 +2640,43 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
         return true;
       }
 
+      type HttpAutostartAuth = { ok: true; sessionId: string | null } | { ok: false };
+      const authorizeHttpAutostart = (
+        body: Record<string, unknown>,
+        endpointName: string,
+      ): HttpAutostartAuth => {
+        if (ctx.isLoopback && !ctx.remoteCaller) return { ok: true, sessionId: null };
+        const sessionId = sanitizeCoordinationText(body.sessionId, 256);
+        const sessionSecret = typeof body.sessionSecret === "string" ? body.sessionSecret : ""; // pragma: allowlist secret
+        if (
+          !sessionId ||
+          !sessionSecret ||
+          hub.verifyPeerSessionSecret?.(sessionId, sessionSecret) !== true
+        ) {
+          sendJson(res, 403, {
+            error: `${endpointName} requires a live session-bound identity`,
+          });
+          return { ok: false };
+        }
+        const card = peersBySession.get(sessionId)?.card;
+        const base = baseSessions.get(sessionId);
+        if (card?.supervised || base?.supervised) {
+          sendJson(res, 403, { error: `${endpointName} is not available to supervised peers` });
+          return { ok: false };
+        }
+        return { ok: true, sessionId };
+      };
+
       if (method === "POST" && url.pathname === "/api/coms/autostart/acquire") {
-        if (rejectNonLoopback("COMS autostart lease")) return true;
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, { error: bodyRes.error });
           return true;
         }
+        const auth = authorizeHttpAutostart(bodyRes.data, "COMS autostart lease");
+        if (!auth.ok) return true;
         try {
-          sendJson(res, 200, acquireAutostartLease(bodyRes.data, null));
+          sendJson(res, 200, acquireAutostartLease(bodyRes.data, auth.sessionId));
         } catch (err: any) {
           sendJson(res, 400, { ok: false, error: err?.message ?? String(err), code: err?.code ?? "invalid_params" });
         }
@@ -2623,14 +2684,15 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       }
 
       if (method === "POST" && url.pathname === "/api/coms/autostart/renew") {
-        if (rejectNonLoopback("COMS autostart lease renewal")) return true;
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, { error: bodyRes.error });
           return true;
         }
+        const auth = authorizeHttpAutostart(bodyRes.data, "COMS autostart lease renewal");
+        if (!auth.ok) return true;
         try {
-          sendJson(res, 200, renewAutostartLease(bodyRes.data));
+          sendJson(res, 200, renewAutostartLease(bodyRes.data, auth.sessionId));
         } catch (err: any) {
           sendJson(res, 400, { ok: false, error: err?.message ?? String(err), code: err?.code ?? "invalid_params" });
         }
@@ -2638,14 +2700,15 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       }
 
       if (method === "POST" && url.pathname === "/api/coms/autostart/release") {
-        if (rejectNonLoopback("COMS autostart lease release")) return true;
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, { error: bodyRes.error });
           return true;
         }
+        const auth = authorizeHttpAutostart(bodyRes.data, "COMS autostart lease release");
+        if (!auth.ok) return true;
         try {
-          sendJson(res, 200, releaseAutostartLease(bodyRes.data));
+          sendJson(res, 200, releaseAutostartLease(bodyRes.data, auth.sessionId));
         } catch (err: any) {
           sendJson(res, 400, { ok: false, error: err?.message ?? String(err), code: err?.code ?? "invalid_params" });
         }
@@ -3121,20 +3184,20 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
 
         case "autostart.acquire":
         case "coms.autostart.acquire": {
-          requireInteractiveOrHostCaller(ctx, "coms.autostart.acquire");
+          requireAutostartCaller(ctx, "coms.autostart.acquire");
           return acquireAutostartLease(params, callerSid);
         }
 
         case "autostart.renew":
         case "coms.autostart.renew": {
-          requireInteractiveOrHostCaller(ctx, "coms.autostart.renew");
-          return renewAutostartLease(params);
+          requireAutostartCaller(ctx, "coms.autostart.renew");
+          return renewAutostartLease(params, callerSid);
         }
 
         case "autostart.release":
         case "coms.autostart.release": {
-          requireInteractiveOrHostCaller(ctx, "coms.autostart.release");
-          return releaseAutostartLease(params);
+          requireAutostartCaller(ctx, "coms.autostart.release");
+          return releaseAutostartLease(params, callerSid);
         }
 
         case "supervision.upsert":

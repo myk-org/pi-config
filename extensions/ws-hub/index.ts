@@ -1326,6 +1326,14 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     connectedClient.onWelcome((w) => {
       clearRespawnTimer();
       log.info("pi_ws_peer_connected", { serverId: w.serverId, sessionId: w.sessionId, port, bind });
+      try {
+        pi.events?.emit("ws-hub:connected", {
+          sessionKey: bridgeSessionKey,
+          sessionId: w.sessionId,
+          serverId: w.serverId,
+          client: connectedClient,
+        });
+      } catch {}
       if (client === connectedClient && !disposed) {
         remoteHubDisconnected = false;
         syncRemoteHubStatusSlot(lastCtx ?? ctx);

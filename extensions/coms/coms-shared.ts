@@ -873,6 +873,8 @@ export function isWsHubUnavailableError(err: unknown): boolean {
 	return err instanceof WsHubRpcError && WS_HUB_UNAVAILABLE_CODES.has(err.code);
 }
 
+export { formatWsHubAuthError, WsHubHttpAuthError } from "./coms-registry-core.js";
+
 /**
  * Auto-create tasks on a peer's task store strictly via `pi-ws-server` `task.create` RPC.
  * Fails closed with an actionable `/pi-ws start` error whenever `wsClient` is absent/disconnected,

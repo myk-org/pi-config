@@ -16,6 +16,7 @@ import type { PeerPoolCapacityBreakdown } from "../shared/remote-machines.js";
 import { resolveWsHubConnection } from "../shared/ws-hub-client.js";
 import {
 	WS_HUB_ENDPOINT_PREFIX,
+	WsHubHttpAuthError,
 	extractWsHubSessionId,
 	isFreshHeartbeat,
 	isWsHubEndpoint,
@@ -274,11 +275,16 @@ function wsHubHttpJson<T = Record<string, unknown>>(
 					if (raw.length < 1024 * 1024) raw += chunk;
 				});
 				res.on("end", () => {
+					const status = res.statusCode ?? 0;
 					try {
 						const parsed = raw ? (JSON.parse(raw) as T) : ({} as T);
-						finish({ status: res.statusCode ?? 0, body: parsed });
+						finish({ status, body: parsed });
 					} catch {
-						finish(null);
+						if (status === 401 || status === 403) {
+							finish({ status, body: { error: raw.trim() || undefined } as T });
+						} else {
+							finish(null);
+						}
 					}
 				});
 			},
@@ -333,13 +339,29 @@ function normalizeHubPeerEntries(rawPeers: unknown): Array<RegistryEntry & { pro
 /**
  * Query live COMS peers plus spawn-slot, waitlist, and supervision coordination state
  * from `pi-ws-server` (`GET /api/coms/peers`). Returns `null` when `pi-ws-server` is unreachable.
+ * When `throwOnAuthError` is true and the hub responds with HTTP 401/403, throws `WsHubHttpAuthError`
+ * instead of masking the auth failure as `null`.
  */
-export async function fetchWsHubComsSnapshot(opts?: WsHubComsConnectionOpts & { project?: string }): Promise<WsHubComsSnapshot | null> {
+export async function fetchWsHubComsSnapshot(
+	opts?: WsHubComsConnectionOpts & { project?: string; throwOnAuthError?: boolean },
+): Promise<WsHubComsSnapshot | null> {
 	const qs = opts?.project ? `?project=${encodeURIComponent(opts.project)}` : "";
 	const res = await wsHubHttpJson<Record<string, unknown>>("GET", `/api/coms/peers${qs}`, undefined, {
 		...opts,
 		timeoutMs: opts?.timeoutMs ?? 800,
 	});
+	if (res && (res.status === 401 || res.status === 403)) {
+		const serverError = typeof res.body?.error === "string" ? res.body.error : undefined;
+		log.error("coms_ws_hub_http_auth_rejected", {
+			path: `/api/coms/peers${qs}`,
+			status: res.status,
+			error: serverError ?? null,
+		});
+		if (opts?.throwOnAuthError) {
+			throw new WsHubHttpAuthError(res.status, serverError);
+		}
+		return null;
+	}
 	if (!res || res.status !== 200 || !res.body || !Array.isArray(res.body.peers)) return null;
 	const peers = normalizeHubPeerEntries(res.body.peers);
 	const spawnSlots = Array.isArray(res.body.spawnSlots) ? (res.body.spawnSlots as SpawnSlotReservation[]) : [];
@@ -463,16 +485,39 @@ export async function cancelWsHubSpawnWaiter(
 	return Boolean(res && res.status === 200 && res.body?.ok);
 }
 
+export interface WsHubAutostartLeaseResult {
+	acquired: boolean;
+	token?: string;
+	expiresAt?: number;
+	authRejected?: boolean;
+	authStatus?: number;
+	authError?: string;
+}
+
 export async function acquireWsHubAutostartLease(
-	params: { project: string; ownerPid?: number; ttlMs?: number },
+	params: { project: string; ownerPid?: number; ttlMs?: number; sessionId?: string; sessionSecret?: string },
 	opts?: WsHubComsConnectionOpts,
-): Promise<{ acquired: boolean; token?: string; expiresAt?: number } | null> {
-	const res = await wsHubHttpJson<{ ok?: boolean; acquired?: boolean; token?: string; expiresAt?: number }>(
+): Promise<WsHubAutostartLeaseResult | null> {
+	const res = await wsHubHttpJson<{ ok?: boolean; acquired?: boolean; token?: string; expiresAt?: number; error?: string }>(
 		"POST",
 		"/api/coms/autostart/acquire",
 		params,
 		opts,
 	);
+	if (res && (res.status === 401 || res.status === 403)) {
+		const serverError = typeof res.body?.error === "string" ? res.body.error : undefined;
+		log.error("coms_ws_hub_http_auth_rejected", {
+			path: "/api/coms/autostart/acquire",
+			status: res.status,
+			error: serverError ?? null,
+		});
+		return {
+			acquired: false,
+			authRejected: true,
+			authStatus: res.status,
+			...(serverError ? { authError: serverError } : {}),
+		};
+	}
 	if (!res || res.status !== 200 || !res.body?.ok) return null;
 	return {
 		acquired: res.body.acquired === true,
@@ -482,7 +527,7 @@ export async function acquireWsHubAutostartLease(
 }
 
 export async function renewWsHubAutostartLease(
-	params: { project: string; token: string; ttlMs?: number },
+	params: { project: string; token: string; ttlMs?: number; sessionId?: string; sessionSecret?: string },
 	opts?: WsHubComsConnectionOpts,
 ): Promise<boolean> {
 	const res = await wsHubHttpJson<{ ok?: boolean; renewed?: boolean }>(
@@ -495,7 +540,7 @@ export async function renewWsHubAutostartLease(
 }
 
 export async function releaseWsHubAutostartLease(
-	params: { project: string; token: string },
+	params: { project: string; token: string; sessionId?: string; sessionSecret?: string },
 	opts?: WsHubComsConnectionOpts,
 ): Promise<boolean> {
 	const res = await wsHubHttpJson<{ ok?: boolean; released?: boolean }>(

@@ -15,7 +15,7 @@ import { Type } from "typebox";
 import { assertMinPiVersionOnLoad } from "../shared/pi-version.js";
 import { applyExtensionDefaults } from "./themeMap.js";
 import {
-	buildBundledContent, buildComsPeersPayload, ulid, hexFg, isValidHex, fallbackColor, comsParseYamlFrontmatter as parseFrontmatter, nowIso, abbreviateModel, findSystemPromptPath, readFrontmatterFromArgv, readTaskSummary, buildInboundContent, renderQueuePart, formatComsResponseText, formatComsResponseType, formatComsResponseBody, formatComsResponseContent, stripComsResponsePrefix, formatComsInboundType, sanitizeComsName, createComsInboundTasks, isWsHubUnavailableError, shouldAnnouncePeerLeft, FALLBACK_PALETTE, type TasksSummary, insertInboundByPriority, shouldAcceptSteer, summarizeBroadcast, selectSenderBundle, isPeerTaskCreator, isPeerCardActive, countUnfinishedComsOriginTasks, type BroadcastTargetResult, resolvePromptOrigin, receivedPromptOrigin, type PromptOrigin, loadPitasks, summarizeTaskList, getComsOriginTask, getComsOriginTasks,
+	buildBundledContent, buildComsPeersPayload, ulid, hexFg, isValidHex, fallbackColor, comsParseYamlFrontmatter as parseFrontmatter, nowIso, abbreviateModel, findSystemPromptPath, readFrontmatterFromArgv, readTaskSummary, buildInboundContent, renderQueuePart, formatComsResponseText, formatComsResponseType, formatComsResponseBody, formatComsResponseContent, stripComsResponsePrefix, formatComsInboundType, sanitizeComsName, createComsInboundTasks, isWsHubUnavailableError, WsHubHttpAuthError, shouldAnnouncePeerLeft, FALLBACK_PALETTE, type TasksSummary, insertInboundByPriority, shouldAcceptSteer, summarizeBroadcast, selectSenderBundle, isPeerTaskCreator, isPeerCardActive, countUnfinishedComsOriginTasks, type BroadcastTargetResult, resolvePromptOrigin, receivedPromptOrigin, type PromptOrigin, loadPitasks, summarizeTaskList, getComsOriginTask, getComsOriginTasks,
 	COMS_INBOUND_CUSTOM_TYPE, COMS_RESPONSE_CUSTOM_TYPE, COMS_PEER_JOINED_CUSTOM_TYPE, COMS_PEER_LEFT_CUSTOM_TYPE, COMS_PEER_STALLED_CUSTOM_TYPE,
 	type ComsInboundDetails, type ComsResponseDetails, type ComsPeerEventDetails, type ComsPeerCard,
 } from "./coms-shared.js";
@@ -39,7 +39,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
-import { getSetting } from "../orchestrator/project-settings.js";
+import { getRemoteHubConfig, getSetting } from "../orchestrator/project-settings.js";
 import { resolvePiAgentDir } from "../shared/pi-agent-dir.js";
 import { createLogger } from "../shared/logger.js";
 import { setLogFilePrefix } from "../shared/file-logger.js";
@@ -4011,6 +4011,20 @@ export function createComsPeerRuntime(
 		unregisterHasBusyComsPeers?.();
 		unregisterHasBusyComsPeers = null;
 		busyPeersBridgeSessionKey = DEFAULT_BRIDGE_SESSION_KEY;
+		identity = null;
+		for (const unsub of wsHubRpcUnsubs.splice(0)) {
+			try { unsub(); } catch { /* ignore */ }
+		}
+		try { wsHubPeerEventOff?.(); } catch { /* ignore */ }
+		wsHubPeerEventOff = null;
+		try { wsHubWelcomeOff?.(); } catch { /* ignore */ }
+		wsHubWelcomeOff = null;
+		if (wsHubClient && wsHubClientOwned) {
+			try { wsHubClient.close(); } catch { /* ignore */ }
+		}
+		wsHubClient = null;
+		wsHubClientOwned = false;
+		wsHubActive = false;
 		for (const unsub of wsHubClientChangedUnsubs.splice(0)) {
 			try { unsub(); } catch { /* ignore */ }
 		}
@@ -4080,14 +4094,22 @@ export function createComsPeerRuntime(
 		let candidateHubClient: WsHubClient | null = null;
 		let ownedHubClient = false;
 		let wsHubUrlLabel = "shared-ws-hub";
+		let ownedAuthError: WsHubHttpAuthError | null = null;
+		let rejectOwnedAuth: ((err: WsHubHttpAuthError) => void) | null = null;
 
 		if (sharedHubClient) {
 			candidateHubClient = sharedHubClient;
 			ownedHubClient = false;
 		} else {
+			const explicitUrl = startOptions?.wsHubUrl ?? options.wsHubUrl;
+			const explicitToken = startOptions?.wsHubToken ?? options.wsHubToken;
+			const remoteCfg =
+				!explicitUrl && !process.env.PI_WS_URL?.trim() && !process.env.PI_WS_HOST?.trim()
+					? getRemoteHubConfig(cwd)
+					: null;
 			const wsTarget = resolveWsHubConnection({
-				wsHubUrl: startOptions?.wsHubUrl ?? options.wsHubUrl,
-				wsHubToken: startOptions?.wsHubToken ?? options.wsHubToken,
+				wsHubUrl: explicitUrl ?? remoteCfg?.url,
+				wsHubToken: explicitToken ?? (remoteCfg?.token || undefined),
 			});
 			let wsTargetHealthy = false;
 			if (wsTarget) {
@@ -4105,6 +4127,11 @@ export function createComsPeerRuntime(
 				candidateHubClient = createWsHubClient({
 					url: wsTarget.wsPeerUrl,
 					token: wsTarget.token,
+					onAuthRevoked: (info) => {
+						const authErr = new WsHubHttpAuthError(info.statusCode ?? 401, info.reason);
+						ownedAuthError = authErr;
+						rejectOwnedAuth?.(authErr);
+					},
 					hello: {
 						sessionId: comsSessionId,
 						project,
@@ -4495,11 +4522,24 @@ export function createComsPeerRuntime(
 			const firstWelcome = initialWelcomeDone
 				? Promise.resolve()
 				: new Promise<void>((resolve, reject) => {
-					const timer = setTimeout(() => reject(new Error("pi-ws-server welcome timeout")), 4_000);
+					if (ownedAuthError) {
+						reject(ownedAuthError);
+						return;
+					}
+					const timer = setTimeout(() => {
+						rejectOwnedAuth = null;
+						reject(new Error("pi-ws-server welcome timeout"));
+					}, 4_000);
+					rejectOwnedAuth = (authErr: WsHubHttpAuthError) => {
+						clearTimeout(timer);
+						rejectOwnedAuth = null;
+						reject(authErr);
+					};
 					localWelcomeOff = client.onWelcome(() => {
 						if (!initialWelcomeDone) {
 							initialWelcomeDone = true;
 							clearTimeout(timer);
+							rejectOwnedAuth = null;
 							resolve();
 							return;
 						}
@@ -4533,6 +4573,25 @@ export function createComsPeerRuntime(
 				localWelcomeOff = null;
 				if (ownedHubClient) {
 					client.close();
+				}
+				if (err instanceof WsHubHttpAuthError) {
+					log.error("coms_ws_hub_auth_rejected", {
+						url: wsHubUrlLabel,
+						status: err.status,
+						error: err.serverError,
+					});
+					ctx.ui?.notify?.(`📡 coms: ${err.message}`, "error");
+					throw err;
+				}
+				if (err?.code === "unauthorized") {
+					const authErr = new WsHubHttpAuthError(403, err instanceof Error ? err.message : String(err));
+					log.error("coms_ws_hub_auth_rejected", {
+						url: wsHubUrlLabel,
+						status: authErr.status,
+						error: authErr.serverError,
+					});
+					ctx.ui?.notify?.(`📡 coms: ${authErr.message}`, "error");
+					throw authErr;
 				}
 				if (err?.code === "name_taken") {
 					throw new Error(
@@ -4586,6 +4645,8 @@ export function createComsPeerRuntime(
 						if (typeof offChanged === "function") wsHubClientChangedUnsubs.push(offChanged);
 						const offReady = pi.events?.on?.("ws-hub:client-ready", onClientEvent);
 						if (typeof offReady === "function") wsHubClientChangedUnsubs.push(offReady);
+						const offConnected = pi.events?.on?.("ws-hub:connected", onClientEvent);
+						if (typeof offConnected === "function") wsHubClientChangedUnsubs.push(offConnected);
 					} catch (err) {
 						log.debug("coms_ws_hub_client_event_subscribe_failed", {
 							error: err instanceof Error ? err.message : String(err),
