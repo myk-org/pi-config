@@ -206,9 +206,9 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
   });
 
   /** Run a fake suite in a checkout without UI dependencies and return the spawned commands. */
-  function runWithMissingUiDependencies() {
+  function runWithMissingUiDependencies(ui = "pidash/pidash-ui") {
     const repo = makeTempDir("guarded-ui-deps-");
-    const uiDir = path.join(repo, "extensions", "pidash", "pidash-ui");
+    const uiDir = path.join(repo, "extensions", ui);
     mkdirSync(uiDir, { recursive: true });
     writeFileSync(path.join(uiDir, "package.json"), "{}");
     const calls: Array<{ cmd: string; args: string[]; env: NodeJS.ProcessEnv }> = [];
@@ -228,6 +228,10 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
   it("runGuardedTests installs missing UI dependencies before the offline run", () => {
     const calls = runWithMissingUiDependencies().map(({ cmd, env }) => ({ cmd, offline: env.NPM_CONFIG_OFFLINE }));
     assert.deepEqual(calls, [{ cmd: "npm", offline: "false" }, { cmd: "fake-cmd", offline: "true" }]);
+  });
+
+  it("runGuardedTests leaves the pidiff-ui workspace to the root install", () => {
+    assert.deepEqual(runWithMissingUiDependencies("pidiff/pidiff-ui").map(({ cmd }) => cmd), ["fake-cmd"]);
   });
 
   it("runGuardedTests hides the caller's home from the UI install", () => {
