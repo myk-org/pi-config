@@ -6,9 +6,10 @@ import { randomUUID } from "node:crypto";
 import type { ModelInfo, Options, Query, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { type CallToolResult, ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
-import type { QueryFunction } from "../../../packages/pi-claude-sdk/models.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { CallToolRequestSchema, type CallToolResult, ListToolsRequestSchema, ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
+import type { QueryFunction } from "../../../extensions/claude-sdk/models.js";
+import type { Runtime } from "../../../extensions/claude-sdk/runtime.js";
 
 /** One API response of the scripted model. */
 export interface Reply {
@@ -200,5 +201,6 @@ export function createFakeClaude(replies: Reply[], models: ModelInfo[] = MODELS)
     } as unknown as Query;
   };
 
-  return { query, processes, faults };
+  const runtime: Runtime = { query, McpServer, CallToolRequestSchema, ListToolsRequestSchema };
+  return { query, runtime, processes, faults };
 }

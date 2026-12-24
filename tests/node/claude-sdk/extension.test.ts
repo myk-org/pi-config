@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import {
   createAgentSession,
   DefaultResourceLoader,
@@ -10,8 +11,10 @@ import {
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import type { LoginStatus } from "../../../packages/pi-claude-sdk/environment.js";
-import { claudeOptions, createExtension, type Dependencies, PROVIDER } from "../../../packages/pi-claude-sdk/index.js";
+import type { LoginStatus } from "../../../extensions/claude-sdk/environment.js";
+import { claudeOptions, createExtension, type Dependencies, PROVIDER } from "../../../extensions/claude-sdk/index.js";
+import type { ModelCache } from "../../../extensions/claude-sdk/model-cache.js";
+import type { ChatModelConfig } from "../../../extensions/claude-sdk/models.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { createFakeClaude, type Reply } from "./fake-claude.js";
 
@@ -27,37 +30,162 @@ afterEach(() => {
   else process.env.PI_OFFLINE = savedOffline;
 });
 
-function dependencies(claude: ReturnType<typeof createFakeClaude>): Dependencies {
+function memoryCache(models: ChatModelConfig[] = []): ModelCache {
+  return { read: () => models, write: (next) => { models = next; }, clear: () => { models = []; } };
+}
+
+function dependencies(claude: ReturnType<typeof createFakeClaude>): Partial<Dependencies> {
   return {
     env: {},
+    argv: ["node", "pi", "--model", "claude-sdk/claude-opus-5-6"],
+    enabled: () => true,
     findClaude: () => "/fake/claude",
     readLoginStatus: async (): Promise<LoginStatus> => ({ ok: true, plan: "pro" }),
-    loadQuery: async () => claude.query,
+    loginMarker: () => "0",
+    loginPollMs: 5,
+    runtime: { installed: () => true, load: async () => claude.runtime },
+    cache: memoryCache(),
   };
 }
 
-describe("registration", () => {
-  async function register(overrides: Partial<Dependencies>): Promise<string[]> {
-    const names: string[] = [];
-    const pi = { registerProvider: (name: string) => names.push(name), on: () => {} } as unknown as ExtensionAPI;
-    await createExtension({ ...dependencies(createFakeClaude([])), ...overrides })(pi);
-    return names;
-  }
+const PLAIN_START = ["node", "pi"];
+const signedOut = async (): Promise<LoginStatus> => ({ ok: false, reason: "not logged in" });
+const KNOWN = [{ id: "claude-haiku-5-5" }] as ChatModelConfig[];
 
-  it("adds the provider when claude is installed with a plan login", async () => {
-    assert.deepEqual(await register({}), [PROVIDER]);
+/** Loads the extension without Pi. `start` begins a session, `until` waits for a registration or a message. */
+async function load(overrides: Partial<Dependencies>, claude = createFakeClaude([])) {
+  const registered: string[][] = [];
+  const notices: string[] = [];
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
+  await createExtension({ ...dependencies(claude), ...overrides })({
+    registerProvider: (name: string, config: { models: ChatModelConfig[] }) => {
+      assert.equal(name, PROVIDER);
+      registered.push(config.models.map((model) => model.id));
+    },
+    on: (name: string, handler: (event: unknown, ctx: unknown) => void) => handlers.set(name, handler),
+  } as unknown as ExtensionAPI);
+  const stop = () => handlers.get("session_shutdown")?.({}, {});
+  cleanup.push(stop);
+  return {
+    registered,
+    notices,
+    stop,
+    start: (hasUI = true) => handlers.get("session_start")?.({}, { hasUI, ui: { notify: (text: string) => notices.push(text) } }),
+    until: async (done: () => boolean) => {
+      for (let i = 0; i < 200 && !done(); i++) await sleep(5);
+      assert.ok(done(), "nothing happened in time");
+    },
+  };
+}
+const MODEL_IDS = ["claude-haiku-5-5", "claude-opus-5-6"];
+
+describe("registration", () => {
+  it("has the models before Pi looks for the model of the command line", async () => {
+    assert.deepEqual((await load({})).registered, [MODEL_IDS]);
   });
 
   for (const [name, overrides] of [
+    ["the setting is off", { enabled: () => false }],
     ["claude is not installed", { findClaude: () => undefined }],
-    ["claude is logged out", { readLoginStatus: async () => ({ ok: false as const, reason: "not logged in" }) }],
-    ["the SDK does not load", { loadQuery: async () => { throw new Error("missing"); } }],
-    ["the plan has no models", { loadQuery: async () => createFakeClaude([], []).query }],
+    ["claude is logged out", { readLoginStatus: signedOut }],
+    ["the SDK does not load", { runtime: { installed: () => false, load: async () => { throw new Error("offline"); } } }],
+    ["the plan has no models", { runtime: { installed: () => true, load: async () => createFakeClaude([], []).runtime } }],
   ] as Array<[string, Partial<Dependencies>]>) {
     it(`adds nothing when ${name}`, async () => {
-      assert.deepEqual(await register(overrides), []);
+      assert.deepEqual((await load(overrides)).registered, []);
     });
   }
+
+  it("does not hold up a start that does not ask for it", async () => {
+    let loads = 0;
+    const pi = await load({ argv: PLAIN_START, runtime: { installed: () => false, load: async () => { loads++; throw new Error(); } } });
+    assert.deepEqual([loads, pi.registered], [0, []]);
+  });
+
+  it("offers the models of the last start at once", async () => {
+    assert.deepEqual((await load({ argv: PLAIN_START, cache: memoryCache(KNOWN) })).registered, [["claude-haiku-5-5"]]);
+  });
+
+  it("adds the models to a running session after the first download", async () => {
+    const pi = await load({ argv: PLAIN_START });
+    pi.start();
+    await pi.until(() => pi.notices.length > 0);
+    assert.deepEqual(pi.registered, [MODEL_IDS]);
+    assert.match(pi.notices[0]!, /ready/);
+  });
+
+  it("updates a changed list without a message", async () => {
+    const pi = await load({ argv: PLAIN_START, cache: memoryCache(KNOWN) });
+    pi.start();
+    await pi.until(() => pi.registered.length === 2);
+    assert.deepEqual([pi.registered[1], pi.notices], [MODEL_IDS, []]);
+  });
+
+  it("adds the models when the user signs in while Pi runs", async () => {
+    let login = signedOut;
+    let marker = "0";
+    let checks = 0;
+    const pi = await load({
+      argv: PLAIN_START,
+      loginMarker: () => marker,
+      readLoginStatus: async () => { checks++; return login(); },
+    });
+    pi.start();
+    await sleep(40);
+    assert.deepEqual([checks, pi.registered], [1, []], "claude is not asked again before something changed");
+    login = async () => ({ ok: true, plan: "pro" });
+    marker = "1";
+    await pi.until(() => pi.notices.length > 0);
+    assert.deepEqual(pi.registered, [MODEL_IDS]);
+  });
+
+  it("keeps looking for a sign-in after a check that failed", async () => {
+    const answers: LoginStatus[] = [{ ok: false, reason: "busy", failed: true }, { ok: true, plan: "pro" }];
+    let checks = 0;
+    const pi = await load({
+      argv: PLAIN_START,
+      loginMarker: () => String(checks),
+      readLoginStatus: async () => answers[checks++]!,
+    });
+    pi.start();
+    await pi.until(() => pi.notices.length > 0);
+    assert.deepEqual(pi.registered, [MODEL_IDS]);
+  });
+
+  it("forgets the models after a sign-out", async () => {
+    const cache = memoryCache(KNOWN);
+    const pi = await load({ argv: PLAIN_START, cache, readLoginStatus: signedOut });
+    pi.start();
+    await pi.until(() => cache.read().length === 0);
+  });
+
+  it("keeps the models when claude cannot say whether it is signed in", async () => {
+    const cache = memoryCache(KNOWN);
+    const pi = await load({ argv: PLAIN_START, cache, readLoginStatus: async () => ({ ok: false, reason: "timeout", failed: true }) });
+    pi.start();
+    await sleep(20);
+    assert.equal(cache.read().length, 1);
+  });
+
+  for (const [name, env, hasUI] of [["an agent", { PI_SUBAGENT_CHILD: "1" }, true], ["a one-off prompt", {}, false]] as const) {
+    it(`starts nothing in the background for ${name}`, async () => {
+      const claude = createFakeClaude([]);
+      const pi = await load({ argv: PLAIN_START, env }, claude);
+      pi.start(hasUI);
+      await sleep(20);
+      assert.equal(claude.processes.length, 0);
+    });
+  }
+
+  it("adds nothing to a session that has ended", async () => {
+    let finish = (_status: LoginStatus) => {};
+    const pi = await load({ argv: PLAIN_START, readLoginStatus: () => new Promise((resolve) => { finish = resolve; }) });
+    pi.start();
+    pi.stop();
+    finish({ ok: true, plan: "pro" });
+    await sleep(20);
+    assert.deepEqual([pi.registered, pi.notices], [[], []]);
+  });
 
   it("runs the user's own binary without Claude Code's tools", () => {
     const options = claudeOptions("/fake/claude", {});

@@ -21,10 +21,12 @@ import type {
 	TranscriptContext,
 	Usage,
 } from "@earendil-works/pi-ai";
-import { ClaudeConversation, type ConversationSettings } from "./conversation.ts";
-import { log } from "./logger.ts";
-import type { QueryFunction } from "./models.ts";
-import { continuation, fingerprint, openingBlocks, type PromptBlock, updateBlocks } from "./transcript.ts";
+import { ClaudeConversation, type ConversationSettings } from "./conversation.js";
+import { createLogger } from "../shared/logger.js";
+import type { Runtime } from "./runtime.js";
+import { continuation, fingerprint, openingBlocks, type PromptBlock, updateBlocks } from "./transcript.js";
+
+const log = createLogger("claude-sdk");
 
 type StreamEvent = SDKPartialAssistantMessage["event"];
 type Outcome = { reason: "stop" | "length" | "toolUse" } | { reason: "error" | "aborted"; message: string };
@@ -276,12 +278,12 @@ export interface ClaudeRequestPayload {
 export class ClaudeSessions {
 	readonly #sessions = new Map<string, ClaudeConversation>();
 	readonly #all = new Set<ClaudeConversation>();
-	readonly #query: QueryFunction;
+	readonly #loadRuntime: () => Promise<Runtime>;
 	readonly #options: Options;
 	#idleTimer: NodeJS.Timeout | undefined;
 
-	constructor(query: QueryFunction, options: Options) {
-		this.#query = query;
+	constructor(loadRuntime: () => Promise<Runtime>, options: Options) {
+		this.#loadRuntime = loadRuntime;
 		this.#options = options;
 	}
 
@@ -333,6 +335,8 @@ export class ClaudeSessions {
 	): Promise<Outcome> {
 		const signal = options?.signal;
 		signal?.throwIfAborted();
+		const runtime = await this.#loadRuntime();
+		signal?.throwIfAborted();
 		const effort = options?.reasoning ? (model.thinkingLevelMap?.[options.reasoning] ?? undefined) : undefined;
 		if (effort) output.providerThinkingLevel = effort;
 		const settings: ConversationSettings = {
@@ -358,7 +362,7 @@ export class ClaudeSessions {
 		if (Array.isArray(replaced?.prompt)) prompt = replaced.prompt;
 		signal?.throwIfAborted();
 
-		const conversation = live && added ? live : this.#start(settings, options);
+		const conversation = live && added ? live : this.#start(runtime, settings, options);
 		const oneShot = this.#isOneShot(conversation);
 		if (added) {
 			try {
@@ -413,8 +417,8 @@ export class ClaudeSessions {
 		return continuation(live.seen, messages) ? live : undefined;
 	}
 
-	#start(settings: ConversationSettings, options: SimpleStreamOptions | undefined): ClaudeConversation {
-		const conversation = new ClaudeConversation(this.#query, this.#processOptions(options), settings);
+	#start(runtime: Runtime, settings: ConversationSettings, options: SimpleStreamOptions | undefined): ClaudeConversation {
+		const conversation = new ClaudeConversation(runtime, this.#processOptions(options), settings);
 		this.#all.add(conversation);
 		const id = isSideRequest(options) ? undefined : options?.sessionId;
 		const previous = id ? this.#sessions.get(id) : undefined;

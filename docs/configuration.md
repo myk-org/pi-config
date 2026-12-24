@@ -463,6 +463,18 @@ export VERTEX_CLAUDE_1M=true
 
 See [Vertex Claude Provider](vertex-claude-provider.html) for details.
 
+### `claude_sdk_enabled`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `claude_sdk_enabled` | boolean | `true` | `PI_CLAUDE_SDK_ENABLED` | Offers the models of your Claude plan as `claude-sdk/<model>`. | Only does something when `claude` is installed. `false` stops the login check and the one-time SDK download. Takes effect after `/reload`. See [Claude Agent SDK Provider](claude-sdk-provider.html). |
+
+```json
+{
+  "claude_sdk_enabled": false
+}
+```
+
 ### `backup_model_failover_enabled`
 
 | Parameter | Type | Default | Environment variable | Description | Effect |

@@ -35,7 +35,6 @@ const PUBLISHED_MANIFESTS = [
 	"package.json",
 	"packages/pi-sidecar/package.json",
 	"packages/pi-vertex-claude/package.json",
-	"packages/pi-claude-sdk/package.json",
 ];
 
 describe("published package lockfiles", () => {

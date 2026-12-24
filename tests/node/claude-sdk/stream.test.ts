@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import type { Api, AssistantMessage, AssistantMessageEvent, Message, Model, SimpleStreamOptions, Tool } from "@earendil-works/pi-ai";
-import { ClaudeSessions } from "../../../packages/pi-claude-sdk/stream.js";
+import { ClaudeSessions } from "../../../extensions/claude-sdk/stream.js";
 import { createFakeClaude, type Reply } from "./fake-claude.js";
 
 const model = {
@@ -23,7 +23,7 @@ afterEach(() => {
 /** A Pi session: `send` adds messages, runs one request and adds the answer. */
 function setup(replies: Reply[], tools: string[] = ["read"]) {
   const claude = createFakeClaude(replies);
-  const sessions = new ClaudeSessions(claude.query, {});
+  const sessions = new ClaudeSessions(async () => claude.runtime, {});
   cleanup.push(sessions);
   const messages: Message[] = [system(tools)];
   const events: AssistantMessageEvent[] = [];

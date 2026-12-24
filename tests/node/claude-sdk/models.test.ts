@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { discoverModels, toProviderModels } from "../../../packages/pi-claude-sdk/models.js";
+import { discoverModels, toProviderModels } from "../../../extensions/claude-sdk/models.js";
 import { createFakeClaude, MODELS } from "./fake-claude.js";
 
 const catalog = [{

@@ -1,8 +1,8 @@
 /** Finding the user's own `claude`, checking its login, and the environment it runs in. */
 import { execFile } from "node:child_process";
-import { accessSync, constants, statSync } from "node:fs";
+import { accessSync, constants, readFileSync, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
-import { log } from "./logger.ts";
+import { resolvePiAgentDir } from "../shared/pi-agent-dir.js";
 
 export type Env = Record<string, string | undefined>;
 
@@ -57,7 +57,7 @@ export function findClaude(env: Env, platform: string = process.platform): strin
 		.find(isExecutableFile);
 }
 
-export type LoginStatus = { ok: true; plan: string | undefined } | { ok: false; reason: string };
+export type LoginStatus = { ok: true; plan: string | undefined } | { ok: false; reason: string; /** `claude` could not say. */ failed?: true };
 
 /** Reads the answer of `claude auth status --json`. Only a claude.ai login counts, not an API key. */
 export function parseLoginStatus(output: string): LoginStatus {
@@ -82,11 +82,28 @@ export function readLoginStatus(binary: string, env: Env): Promise<LoginStatus> 
 		execFile(binary, ["auth", "status", "--json"], { env: env as NodeJS.ProcessEnv, timeout: 10_000 }, (error, stdout) => {
 			// A logged-out claude exits with 1 and still prints its status.
 			if (error && !stdout) {
-				log.warn("claude auth status failed", { error: error.message });
-				resolve({ ok: false, reason: error.message });
+				resolve({ ok: false, reason: `claude auth status failed: ${error.message.slice(0, 300)}`, failed: true });
 				return;
 			}
 			resolve(parseLoginStatus(stdout));
 		});
 	});
+}
+
+/** Changes when `claude` signs in: it then writes its login file, or on macOS its configuration. */
+export function loginMarker(env: Env, home: string): string {
+	const dir = env.CLAUDE_CONFIG_DIR?.trim();
+	return [join(dir || join(home, ".claude"), ".credentials.json"), join(dir || home, ".claude.json")]
+		.map((file) => statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0)
+		.join(" ");
+}
+
+/** The provider was a package of its own first. Where that is still installed, it offers the models. */
+export function hasStandalonePackage(agentDir = resolvePiAgentDir()): boolean {
+	try {
+		const { packages } = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8")) as { packages?: unknown };
+		return JSON.stringify(packages ?? []).includes("@myk-org/pi-claude-sdk");
+	} catch {
+		return false; // no Pi settings
+	}
 }

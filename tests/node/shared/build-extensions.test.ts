@@ -43,18 +43,11 @@ const runBuildExtensions = buildExtensions as (
   options?: BuildExtensionsOptions,
 ) => Promise<BuildExtensionsResult>;
 
-const EXPECTED_EXTENSIONS = [
-  "coms",
-  "openai-compatible-discovery",
-  "orchestrator",
-  "pidash",
-  "pidiff",
-  "pitasks",
-  "providers",
-  "reload-flag",
-  "statuspage",
-  "ws-hub",
-] as const;
+/** Every folder with an index.ts, so a new extension needs no change here. */
+const EXPECTED_EXTENSIONS = fs
+  .readdirSync("extensions")
+  .filter((name) => fs.existsSync(path.join("extensions", name, "index.ts")))
+  .sort();
 
 const EXPECTED_RUNTIME_HELPERS = [
   "shared/logger-core.mjs",
@@ -267,7 +260,7 @@ describe("buildExtensions — real repo build into isolated temp dir (#2042)", (
     assert.equal(indexMod.EXTENSIONS, undefined);
   });
 
-  it("emits all 10 <buildId>/<ext>/index.js entrypoints", () => {
+  it("emits all <buildId>/<ext>/index.js entrypoints", () => {
     assert.ok(buildResult.compiledCount > EXPECTED_EXTENSIONS.length);
     for (const ext of EXPECTED_EXTENSIONS) {
       assert.ok(
@@ -1269,7 +1262,7 @@ describe("Pi loadExtensions L1/L2/L3 reload regression in simulated npm user ins
     }
   }
 
-  it("registers all 10 extensions with exact COMS tool parity on L1 initial load", async () => {
+  it("registers all extensions with exact COMS tool parity on L1 initial load", async () => {
     await withSimulatedNpmSession(async ({ simOutDir, indexPath, fakeCwd, fakeAgentDir, assertHealthyLoad }) => {
       const v1 = await runBuildExtensions({ repoRoot: REPO_ROOT, outDir: simOutDir });
       assert.ok(fs.existsSync(path.join(simOutDir, v1.buildId, "barrel.mjs")));
@@ -1293,7 +1286,7 @@ describe("Pi loadExtensions L1/L2/L3 reload regression in simulated npm user ins
     });
   });
 
-  it("loads fresh module graph across all 10 extensions on L3 new-buildId reload", async () => {
+  it("loads fresh module graph across all extensions on L3 new-buildId reload", async () => {
     await withSimulatedNpmSession(async ({ simOutDir, indexPath, fakeCwd, fakeAgentDir, assertHealthyLoad }) => {
       const v1 = await runBuildExtensions({ repoRoot: REPO_ROOT, outDir: simOutDir });
       const resL1 = await discoverAndLoadExtensions([indexPath], fakeCwd, fakeAgentDir);

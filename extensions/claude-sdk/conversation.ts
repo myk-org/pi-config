@@ -7,13 +7,15 @@
  */
 import { randomUUID } from "node:crypto";
 import type { EffortLevel, Options, Query, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { CallToolRequestSchema, type CallToolResult, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { Tool, ToolResultMessage } from "@earendil-works/pi-ai";
-import { TOOL_TIMEOUT_MS } from "./environment.ts";
-import { log } from "./logger.ts";
-import type { QueryFunction } from "./models.ts";
-import type { PromptBlock } from "./transcript.ts";
+import { createLogger } from "../shared/logger.js";
+import { TOOL_TIMEOUT_MS } from "./environment.js";
+import type { Runtime } from "./runtime.js";
+import type { PromptBlock } from "./transcript.js";
+
+const log = createLogger("claude-sdk");
 
 const SERVER = "pi";
 const PREFIX = `mcp__${SERVER}__`;
@@ -132,11 +134,11 @@ export class ClaudeConversation {
 	#interrupted: { finished: Promise<void>; finish: () => void } | undefined;
 	#stopWatchingAbort = () => {};
 
-	constructor(query: QueryFunction, options: Options, settings: ConversationSettings) {
+	constructor(runtime: Runtime, options: Options, settings: ConversationSettings) {
 		this.#settings = settings;
 		this.#setTools(settings.tools);
-		this.#server = this.#createServer();
-		this.#query = query({
+		this.#server = this.#createServer(runtime);
+		this.#query = runtime.query({
 			prompt: this.#prompts,
 			options: {
 				...options,
@@ -284,7 +286,7 @@ export class ClaudeConversation {
 		return true;
 	}
 
-	#createServer(): McpServer {
+	#createServer({ McpServer, ListToolsRequestSchema, CallToolRequestSchema }: Runtime): McpServer {
 		const server = new McpServer({ name: SERVER, version: "1.0.0" }, { capabilities: { tools: { listChanged: true } } });
 		// The low-level handlers take JSON schemas as they are; McpServer.registerTool wants Zod.
 		server.server.setRequestHandler(ListToolsRequestSchema, () => {
