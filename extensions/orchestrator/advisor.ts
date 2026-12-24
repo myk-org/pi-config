@@ -40,6 +40,7 @@ import {
 } from "../shared/decision-model.js";
 import { isHeadlessChildSession } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
+import { buildFallbackModels, formatModelRef } from "../shared/model-fallback.js";
 import { appendSessionUsage } from "./usage-recording.js";
 import { isPiOneshotInvocation } from "../shared/oneshot.js";
 import {
@@ -343,6 +344,31 @@ export function resolveAdvisorModel(
     };
   }
   return { ok: true, model: ctxModel, source: "session" };
+}
+
+/**
+ * Models for one advisor check, in order: `advisor_model` (or the session model), then the
+ * shared fallback chain (#2107). `unavailable` tells why the first choice was left out.
+ */
+export function resolveAdvisorModels(
+  cwd: string,
+  ctxModel: Model<Api> | undefined,
+  modelRegistry: AdvisorModelRegistryLike | undefined,
+): { models: Model<Api>[]; unavailable?: Extract<AdvisorModelResolution, { ok: false }> } {
+  const first = resolveAdvisorModel(cwd, ctxModel, modelRegistry);
+  const models = first.ok ? [first.model] : [];
+  if (getSetting(cwd, "backup_model_failover_enabled") === true) {
+    const own = first.ok ? { provider: String(first.model.provider), model: first.model.id } : undefined;
+    for (const ref of buildFallbackModels({
+      own,
+      main: ctxModel ? { provider: String(ctxModel.provider), model: ctxModel.id } : undefined,
+      backups: getSetting(cwd, "backup_models"),
+    })) {
+      const next = resolveAdvisorModel(cwd, ctxModel, modelRegistry, formatModelRef(ref));
+      if (next.ok) models.push(next.model);
+    }
+  }
+  return { models, ...(first.ok ? {} : { unavailable: first }) };
 }
 
 // ── Transcript extraction & response parsing ─────────────────────────
@@ -1178,17 +1204,20 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
     }
 
     const triggerReason: "interval" | "error_loop" = errorLoopHit ? "error_loop" : "interval";
-    const resolved = resolveAdvisorModel(
+    const { models, unavailable } = resolveAdvisorModels(
       cwd,
       ctx?.model as Model<Api> | undefined,
       ctx?.modelRegistry as AdvisorModelRegistryLike | undefined,
     );
-    if (!resolved.ok) {
+    if (unavailable) {
       log.warn("advisor_model_unavailable", {
-        reason: resolved.reason,
-        requested: resolved.requested,
+        reason: unavailable.reason,
+        requested: unavailable.requested,
         triggerReason,
+        ...(models[0] ? { fallback: `${String(models[0].provider)}/${models[0].id}` } : {}),
       });
+    }
+    if (models.length === 0) {
       state.turnsSinceCheck = 0;
       if (errorLoopHit) state.turnsSinceErrorLoopCheck = 0;
       return turnEndEntriesResult;
@@ -1201,8 +1230,8 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
         : undefined);
     if (!completeFn) {
       log.warn("advisor_complete_unavailable", {
-        provider: String(resolved.model.provider),
-        model: resolved.model.id,
+        provider: String(models[0].provider),
+        model: models[0].id,
       });
       state.turnsSinceCheck = 0;
       return turnEndEntriesResult;
@@ -1231,9 +1260,9 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
     let timedOut = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
-    const model = resolved.model;
-    const provider = String(model.provider);
-    const modelId = model.id;
+    let model = models[0];
+    let provider = String(model.provider);
+    let modelId = model.id;
     const contextMeta: AdvisorContextMeta = {
       ...(snapshotGoal
         ? {
@@ -1267,7 +1296,7 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
     log.debug("advisor_check_started", {
       provider,
       model: modelId,
-      modelSource: resolved.source,
+      fallbackModels: models.length - 1,
       triggerReason,
       deltaTurns: deltaTurns.length,
       goalStatus: snapshotGoalStatus,
@@ -1466,27 +1495,68 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
           }
         }
 
-        completeDispatched = true;
-        const completePromise = Promise.resolve()
-          .then(() => completeFn(model, context, { signal: controller.signal }));
-        // Track underlying provider promise lifetime independently of the timeout race
-        // so an unresponsive provider that ignores abort cannot spawn overlapping calls.
-        void completePromise
-          .catch(() => {})
-          .finally(() => {
-            state.pendingRequests = Math.max(0, state.pendingRequests - 1);
+        const runModel = async (candidate: Model<Api>): Promise<AssistantMessage> => {
+          const attempt = new AbortController();
+          const abortAttempt = () => attempt.abort();
+          if (controller.signal.aborted) abortAttempt();
+          else controller.signal.addEventListener("abort", abortAttempt, { once: true });
+          const completePromise = Promise.resolve()
+            .then(() => completeFn(candidate, context, { signal: attempt.signal }));
+          // Track underlying provider promise lifetime independently of the timeout race
+          // so an unresponsive provider that ignores abort cannot spawn overlapping calls.
+          void completePromise
+            .catch(() => {})
+            .finally(() => {
+              state.pendingRequests = Math.max(0, state.pendingRequests - 1);
+            });
+
+          const timeoutPromise = new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              attempt.abort();
+              reject(new Error(`advisor request timed out after ${timeoutMs}ms`));
+            }, timeoutMs);
+            (timer as { unref?: () => void }).unref?.();
           });
+          try {
+            return await Promise.race([completePromise, timeoutPromise]);
+          } finally {
+            if (timer !== undefined) clearTimeout(timer);
+            controller.signal.removeEventListener("abort", abortAttempt);
+          }
+        };
 
-        const timeoutPromise = new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(() => {
-            timedOut = true;
-            controller.abort();
-            reject(new Error(`advisor request timed out after ${timeoutMs}ms`));
-          }, timeoutMs);
-          (timer as { unref?: () => void }).unref?.();
-        });
-
-        const response = await Promise.race([completePromise, timeoutPromise]);
+        completeDispatched = true;
+        let response: AssistantMessage;
+        for (let i = 0; ; i++) {
+          model = models[i];
+          provider = String(model.provider);
+          modelId = model.id;
+          timedOut = false;
+          if (i > 0) state.pendingRequests += 1;
+          const next = models[i + 1];
+          let failure: string;
+          try {
+            response = await runModel(model);
+            if (response?.stopReason !== "error" || !next) break;
+            failure = response.errorMessage || "provider error";
+            if (response.usage) {
+              appendSessionUsage(pi, { kind: "advisor", provider, model: modelId, usage: response.usage, note: triggerReason });
+            }
+          } catch (err) {
+            if (!next) throw err;
+            failure = err instanceof Error ? err.message : String(err);
+          }
+          if (state.generation !== generation || controller.signal.aborted) {
+            throw new Error("advisor check aborted");
+          }
+          log.warn("advisor_model_fallback", {
+            from: `${provider}/${modelId}`,
+            to: `${String(next.provider)}/${next.id}`,
+            triggerReason,
+            reason: failure.slice(0, 200),
+          });
+        }
         const durationMs = Date.now() - startedAt;
 
         if (state.generation !== generation || controller.signal.aborted) {

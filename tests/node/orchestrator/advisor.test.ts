@@ -369,6 +369,37 @@ describe("advisor / watchdog (#1419, #1471)", () => {
     }
   });
 
+  it("moves to the main session model on an error and on a timeout (#2107)", async () => {
+    for (const failure of ["error", "timeout"] as const) {
+      const used: string[] = [];
+      const h = createAdvisorHarness({
+        sessionId: `adv-fallback-${failure}`,
+        settings: {
+          advisor_enabled: true, advisor_interval_turns: 1, advisor_model: "google/gemini-2.5-flash",
+          backup_model_failover_enabled: true,
+        },
+        timeoutMs: 500,
+        completeFn: async (m, _c, req) => {
+          used.push(m.id);
+          if (used.length > 1) return makeAssistantResponse('{"status":"clean"}');
+          if (failure === "error") return makeAssistantResponse("", { stopReason: "error", errorMessage: "401 no login" });
+          return await new Promise<AssistantMessage>((_r, reject) =>
+            req!.signal!.addEventListener("abort", () => reject(new Error("aborted"))));
+        },
+      });
+      h.ctx.modelRegistry.find = (p: string, id: string) =>
+        [h.flashModel, h.sessionModel].find((m) => String(m.provider) === p && m.id === id);
+      const settled = h.waitSettled();
+      const keepAlive = setTimeout(() => {}, 3000);
+      await h.fire("turn_end", { turnIndex: 0, outcome: "completed", message: { content: "t" } }, h.ctx);
+      const summary = await settled;
+      clearTimeout(keepAlive);
+      assert.equal(summary.status, "clean", failure);
+      assert.equal(summary.model, "claude-opus-4-6");
+      assert.deepEqual(used, ["gemini-2.5-flash", "claude-opus-4-6"]);
+    }
+  });
+
   it("classifies triggers accurately (human vs async/cron/coms/system) and isolates human-relayed browser/review prompts", async () => {
     const cases: Array<[any, string | undefined, string]> = [
       [{ messageType: "user", prompt: "Explain how advisor works" }, undefined, "human"],

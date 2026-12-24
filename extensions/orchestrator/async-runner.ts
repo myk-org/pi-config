@@ -4,7 +4,7 @@
  * writes status + result files for the parent to poll.
  */
 
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -13,6 +13,14 @@ import { fileURLToPath } from "node:url";
 import { getSetting } from "./project-settings.js";
 import { formatHostForUrl, parseBindAddress, resolveLocalProbeHost } from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
+import {
+  formatModelRef,
+  JOB_MODEL_FALLBACK_ENV,
+  JobAttemptWatch,
+  withFallbackModelArgs,
+  type JobFallbackModel,
+  type ModelFallbackNote,
+} from "../shared/model-fallback.js";
 import { publishedWsHubClient } from "../shared/session-bridge.js";
 import { DEFAULT_PI_WS_PORT } from "../shared/ws-hub-protocol.js";
 import { extractAsyncFallbackOutput } from "./async-status-parse.js";
@@ -83,6 +91,12 @@ interface RunConfig {
   piSessionId?: string | null;
   piCommand: string;
   piArgs: string[];
+  /** Provider of `model`, for the fallback note. */
+  provider?: string;
+  /** Models to start the job on, in order, when its own model does not work (#2107). */
+  fallbackModels?: JobFallbackModel[];
+  /** How long the job may stay without output before the next model is tried (0 = no limit). */
+  firstResponseTimeoutMs?: number;
 }
 
 interface StatusPayload {
@@ -111,6 +125,13 @@ function writeJson(filePath: string, data: object): void {
   } finally {
     try { fs.unlinkSync(tmp); } catch {}
   }
+}
+
+function stopChild(proc: ChildProcess): void {
+  proc.kill("SIGTERM");
+  setTimeout(() => {
+    if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+  }, 5000).unref();
 }
 
 async function run(config: RunConfig): Promise<void> {
@@ -194,6 +215,11 @@ async function run(config: RunConfig): Promise<void> {
   // Buffer for incomplete lines across chunk boundaries
   let lineBuf = "";
 
+  const fallbackModels = [...(config.fallbackModels ?? [])];
+  let activeArgs = config.piArgs;
+  let activeModel = config.model;
+  let modelFallback: ModelFallbackNote | undefined;
+
   const processStreamEvent = (ev: any): void => {
     if (ev.type === "message_end" && ev.message?.role === "assistant") {
       for (const p of ev.message.content || []) {
@@ -201,7 +227,7 @@ async function run(config: RunConfig): Promise<void> {
       }
       if (ev.message.usage) {
         lastUsage = ev.message.usage;
-        usageAcc.add(ev.message, { model: config.model });
+        usageAcc.add(ev.message, { model: activeModel });
       }
       const stopReason = typeof ev.message.stopReason === "string" ? ev.message.stopReason : undefined;
       if (stopReason === "error" || stopReason === "aborted") {
@@ -223,11 +249,15 @@ async function run(config: RunConfig): Promise<void> {
     }
   };
 
-  const exitCode = await new Promise<number | null>((resolve) => {
-    const proc = spawn(config.piCommand, config.piArgs, {
+  const runAttempt = (watch: JobAttemptWatch, attempt: { proc?: ChildProcess; stderr: string }) =>
+    new Promise<number | null>((resolve) => {
+    const proc = spawn(config.piCommand, activeArgs, {
       cwd: config.cwd,
+      env: { ...process.env, PI_MODEL: activeModel },
       stdio: ["ignore", "pipe", "pipe"],
     });
+
+    attempt.proc = proc;
 
     // Store child PID in status file so kill paths can find it
     if (proc.pid) {
@@ -272,6 +302,7 @@ async function run(config: RunConfig): Promise<void> {
           }
 
           // Extract final output, usage, and terminal error state from stream events inline
+          watch.observe(ev);
           processStreamEvent(ev);
 
           // Forward events to pi-ws-server
@@ -288,10 +319,22 @@ async function run(config: RunConfig): Promise<void> {
     });
 
     proc.stderr.on("data", (chunk: Buffer) => {
-      outputStream.write(chunk.toString());
+      const text = chunk.toString();
+      attempt.stderr = (attempt.stderr + text).slice(-MAX_TAIL);
+      outputStream.write(text);
     });
 
     proc.on("close", (code) => {
+      // Process any remaining buffered line
+      if (lineBuf.trim()) {
+        try {
+          const ev = JSON.parse(lineBuf.trim());
+          watch.observe(ev);
+          processStreamEvent(ev);
+          sendRuntimeAsyncEvent("async.event", { id: config.id, event: ev });
+        } catch (e: any) { log.error(`final line parse failed: ${e?.message || e}`); }
+      }
+      lineBuf = "";
       resolve(code);
     });
 
@@ -301,16 +344,44 @@ async function run(config: RunConfig): Promise<void> {
     });
   });
 
-  const endedAt = Date.now();
-
-  // Process any remaining buffered line
-  if (lineBuf.trim()) {
-    try {
-      const ev = JSON.parse(lineBuf.trim());
-      processStreamEvent(ev);
-      sendRuntimeAsyncEvent("async.event", { id: config.id, event: ev });
-    } catch (e: any) { log.error(`final line parse failed: ${e?.message || e}`); }
+  let exitCode: number | null;
+  for (;;) {
+    const attempt: { proc?: ChildProcess; stderr: string } = { stderr: "" };
+    const next = fallbackModels[0];
+    const watch = new JobAttemptWatch({
+      timeoutMs: next ? config.firstResponseTimeoutMs ?? 0 : 0,
+      onSilent: () => { if (attempt.proc) stopChild(attempt.proc); },
+    });
+    exitCode = await runAttempt(watch, attempt);
+    watch.dispose();
+    const reason = next && watch.fallbackReason({
+      exitCode,
+      stopReason: lastStopReason,
+      errorMessage: lastErrorMessage,
+      stderr: attempt.stderr,
+    });
+    if (!next || !reason) break;
+    fallbackModels.shift();
+    const from = modelFallback?.to ?? formatModelRef({ provider: config.provider, model: config.model });
+    const to = formatModelRef(next);
+    log.warn("job_model_fallback", { id: config.id, agent: config.agent, from, to, reason });
+    modelFallback = {
+      from: modelFallback?.from ?? from,
+      to,
+      reason: modelFallback ? `${modelFallback.reason}; ${from}: ${reason}` : reason,
+    };
+    outputStream.write(`\n[model fallback] ${from} -> ${to}: ${reason}\n`);
+    activeArgs = withFallbackModelArgs(activeArgs, next);
+    activeModel = next.model;
+    finalOutput = "";
+    lastStopReason = undefined;
+    lastErrorMessage = undefined;
+    lastUsage = null;
+    stdoutTail = "";
+    delete status.tool;
   }
+
+  const endedAt = Date.now();
 
   let effectiveExitCode = exitCode;
   let terminalFailure = lastStopReason === "error" || lastStopReason === "aborted";
@@ -356,7 +427,7 @@ async function run(config: RunConfig): Promise<void> {
           break;
         }
         // Re-run with same session, asking for JSON
-        const retryArgs = config.piArgs.slice(0, -1); // Remove the last arg (the task)
+        const retryArgs = activeArgs.slice(0, -1); // Remove the last arg (the task)
         retryArgs.push("Your output is not valid JSON. Return ONLY a raw JSON object: {\"findings\": [...]}. No markdown fences, no text before or after.");
         let retryStopReason: string | undefined;
         let retryErrorMessage: string | undefined;
@@ -364,6 +435,8 @@ async function run(config: RunConfig): Promise<void> {
         const retryCode = await new Promise<number | null>((resolve) => {
           const retryProc = spawn(config.piCommand, retryArgs, {
             cwd: config.cwd,
+            // Nobody supervises this run's model, so the child keeps its own failover.
+            env: { ...process.env, PI_MODEL: activeModel, [JOB_MODEL_FALLBACK_ENV]: undefined },
             stdio: ["ignore", "pipe", "pipe"],
           });
           let retryBuf = "";
@@ -387,7 +460,7 @@ async function run(config: RunConfig): Promise<void> {
                   }
                   if (ev.message.usage) {
                     lastUsage = ev.message.usage;
-                    usageAcc.add(ev.message, { model: config.model });
+                    usageAcc.add(ev.message, { model: activeModel });
                   }
                   const stopReason = typeof ev.message.stopReason === "string" ? ev.message.stopReason : undefined;
                   if (stopReason === "error" || stopReason === "aborted") {
@@ -516,6 +589,7 @@ async function run(config: RunConfig): Promise<void> {
     lastUsage: lastUsage || null,
     usageRecords: usageAcc.toRecords(),
     contextWindow: config.contextWindow || 0,
+    ...(modelFallback ? { modelFallback } : {}),
   });
 }
 

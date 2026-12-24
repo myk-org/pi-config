@@ -43,6 +43,7 @@ import type {
 } from "@earendil-works/pi-ai";
 import { redactChatSecrets } from "./chat/chat-redact.ts";
 import { createLogger } from "./logger.ts";
+import { parseProviderModelSpec, type ModelRef } from "./model-fallback.ts";
 
 const log = createLogger("decision-model");
 
@@ -328,6 +329,7 @@ export interface DecisionCallOptions {
 let registeredSettingsReader: DecisionSettingsReader | null = null;
 let registeredUsageRecorder: DecisionUsageRecorder | null = null;
 let registeredPi: PiAppendUsageLike | null = null;
+let registeredFallbackModels: ((cwd: string) => readonly string[]) | null = null;
 let registeredModelRegistryGetter: (() => DecisionModelRegistryLike | null | undefined) | null = null;
 
 /**
@@ -340,7 +342,12 @@ export function registerDecisionModelRuntime(hooks: {
   appendSessionUsage?: DecisionUsageRecorder | null;
   pi?: PiAppendUsageLike | null;
   getModelRegistry?: (() => DecisionModelRegistryLike | null | undefined) | null;
+  /** `provider/model-id` specs to try after the decision model, in order (#2107). */
+  getFallbackModels?: ((cwd: string) => readonly string[]) | null;
 }): void {
+  if ("getFallbackModels" in hooks) {
+    registeredFallbackModels = hooks.getFallbackModels ?? null;
+  }
   if ("getSetting" in hooks) {
     registeredSettingsReader = hooks.getSetting ?? null;
   }
@@ -1741,16 +1748,81 @@ function looksLikeAuthError(message: string): boolean {
 
 // ── Main entry point ────────────────────────────────────────────────
 
+/** Failures of the model itself; the request is fine and another model may answer it. */
+const MODEL_FAILURES: ReadonlySet<DecisionFallbackReason> = new Set([
+  "missing_auth",
+  "model_not_found",
+  "http_error",
+  "network_error",
+  "provider_error",
+  "invalid_response",
+]);
+
+/** Fallback chain entries that can act as decision models. Chat models cannot. */
+function decisionFallbackModels(
+  cwd: string,
+  registry: DecisionModelRegistryLike | null | undefined,
+  own: DecisionModelConfig,
+): ModelRef[] {
+  if (!registeredFallbackModels || !own.enabled) return [];
+  try {
+    return registeredFallbackModels(cwd).flatMap((spec) => {
+      const ref = parseProviderModelSpec(spec);
+      if (!ref || (ref.provider === own.provider && ref.model === own.modelId)) return [];
+      const classifier =
+        registry?.getModelOfType?.("classifier", ref.provider, ref.model) ??
+        registry?.findOfType?.("classifier", ref.provider, ref.model);
+      return classifier ? [ref] : [];
+    });
+  } catch (err) {
+    log.debug("decision_model_fallbacks_unavailable", { error: sanitizeDecisionError(err) });
+    return [];
+  }
+}
+
 /**
  * Evaluate typed decision questions against redacted state using the configured
- * decision model. NEVER throws; returns `{ ok: false, fallbackReason }` on any
- * disabled state, misconfiguration, missing auth, timeout, HTTP error, or
- * malformed response so callers seamlessly fall back to static logic.
+ * decision model, then the usable entries of the shared fallback chain (#2107). All
+ * attempts share one `decision_model_timeout_ms`, so a fallback never makes a caller wait
+ * longer. NEVER throws; returns `{ ok: false, fallbackReason }` on any disabled state,
+ * misconfiguration, missing auth, timeout, HTTP error, or malformed response so callers
+ * seamlessly fall back to static logic.
  */
 export async function classifyDecision(
   ctx: DecisionCallContext | null | undefined,
   request: DecisionRequest,
   opts: DecisionCallOptions = {},
+): Promise<DecisionResult> {
+  const cwd = ctx?.cwd ?? process.cwd();
+  const config = resolveDecisionModelConfig(cwd, opts.config, opts.env ?? process.env);
+  const registry = ctx && "modelRegistry" in ctx ? ctx.modelRegistry : registeredModelRegistryGetter?.();
+  const fallbacks = decisionFallbackModels(cwd, registry, config);
+
+  let result = await classifyWithModel(ctx, request, opts);
+  let spentMs = result.latencyMs;
+  for (const next of fallbacks) {
+    if (result.ok || !MODEL_FAILURES.has(result.fallbackReason)) break;
+    const remainingMs = config.timeoutMs - spentMs;
+    if (remainingMs < MIN_DECISION_MODEL_TIMEOUT_MS) break;
+    log.warn("decision_model_next_model", {
+      from: `${result.provider}/${result.model}`,
+      to: `${next.provider}/${next.model}`,
+      reason: result.fallbackReason,
+    });
+    result = await classifyWithModel(ctx, request, {
+      ...opts,
+      config: { ...opts.config, provider: next.provider, modelId: next.model, timeoutMs: remainingMs },
+    });
+    spentMs += result.latencyMs;
+    result = { ...result, latencyMs: spentMs };
+  }
+  return result;
+}
+
+async function classifyWithModel(
+  ctx: DecisionCallContext | null | undefined,
+  request: DecisionRequest,
+  opts: DecisionCallOptions,
 ): Promise<DecisionResult> {
   const now = opts.now ?? Date.now;
   const startedAt = now();

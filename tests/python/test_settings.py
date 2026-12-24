@@ -894,6 +894,15 @@ _INT_SETTINGS = [
         True,
     ),
     (
+        "job_first_response_timeout_seconds",
+        "PI_JOB_FIRST_RESPONSE_TIMEOUT_SECONDS",
+        120,
+        (0, 30, 3600),
+        (-1, 3601, 2.5, "abc"),
+        ("-1", "3601", "2.5", "abc"),
+        True,
+    ),
+    (
         "coms_peer_sandbox_pids_limit",
         "PI_COMS_PEER_SANDBOX_PIDS_LIMIT",
         512,

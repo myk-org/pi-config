@@ -69,6 +69,7 @@ import {
 import { getSetting } from "./project-settings.js";
 import { emitIfLive, hasInteractiveTui, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { sendSystemNote } from "../shared/system-note.js";
+import { formatModelFallbackNote, type ModelFallbackNote } from "../shared/model-fallback.js";
 import {
   createCompactOneLineComponent,
   createExpandedCustomBox,
@@ -136,6 +137,8 @@ export interface AsyncJob {
   /** True once this job's usage has been appended to the parent session (guards against duplicate records). */
   usageRecorded?: boolean;
   model?: string;
+  /** Set when the job ran on another model than the configured one (#2107). */
+  modelFallback?: ModelFallbackNote;
   restoredPid?: number;
   /** Who killed this job, if it was killed. Drives the attribution suffix in delivery headers. */
   killOrigin?: AsyncKillOrigin;
@@ -792,6 +795,19 @@ export function registerAsyncAgents(
     return false;
   }
 
+  /** Remember a model fallback for the result message. Background jobs have none, so notify. */
+  function applyModelFallback(job: AsyncJob, data: { modelFallback?: ModelFallbackNote }): void {
+    const note = data?.modelFallback;
+    if (!note?.from || !note.to) return;
+    job.modelFallback = note;
+    job.model = note.to;
+    log.warn("job_model_fallback", { job: job.id, agent: job.agent, ...note });
+    const ctx = getLiveAsyncCtx();
+    if (job.fireAndForget && ctx?.hasUI) {
+      ctx.ui.notify(`${job.name || job.agent}: ${formatModelFallbackNote(note)}`, "warning");
+    }
+  }
+
   function resultOutputPath(job: Pick<AsyncJob, "agent" | "id" | "workerDir">): string {
     const workerOutputPath = path.join(job.workerDir, "output.log");
     const outputPath = job.agent.startsWith("code-reviewer-")
@@ -1246,6 +1262,7 @@ export function registerAsyncAgents(
                   const data = JSON.parse(fs.readFileSync(resultFilePath, "utf-8"));
                   job.status = data.success ? "complete" : "failed";
                   job.output = data.output;
+                  applyModelFallback(job, data);
                   job.exitCode = data.exitCode;
                   job.durationMs = data.durationMs;
                   job.updatedAt = Date.now();
@@ -1583,6 +1600,7 @@ export function registerAsyncAgents(
           try {
             const data = JSON.parse(fs.readFileSync(resultPath, "utf-8"));
             job.output = data.output;
+            applyModelFallback(job, data);
             preserveReviewerOutput(job, typeof data.output === "string" ? data.output : JSON.stringify(data.output ?? ""));
             job.exitCode = data.exitCode;
             job.durationMs = data.durationMs;
@@ -1671,7 +1689,8 @@ export function registerAsyncAgents(
           log.warn("late_reviewer_result_unapplied", { agent: job.agent, findings });
           lateReviewNote = `\n\n⚠️ Reviewer ${job.agent} produced its result AFTER the delivery timeout. It carried ${findings < 0 ? "an unparsable number of" : findings} finding(s) and the review state was NOT updated automatically — re-poll ${job.agent} to apply them.`;
         }
-        const content = `## Async Agent Result: ${displayName} ${resultStatus}${killSuffix}${lateNote}\n\nTask: ${job.task}\nDuration: ${formatDuration(duration)}\n\n${output}${autoCompleteError}${lateReviewNote}`;
+        const modelNote = job.modelFallback ? `\n${formatModelFallbackNote(job.modelFallback)}` : "";
+        const content = `## Async Agent Result: ${displayName} ${resultStatus}${killSuffix}${lateNote}\n\nTask: ${job.task}\nDuration: ${formatDuration(duration)}${modelNote}\n\n${output}${autoCompleteError}${lateReviewNote}`;
         if (job.status === "complete") {
           safeEmit("subagents:completed", { id: job.id, result: job.output || "" });
         } else {
@@ -1757,6 +1776,7 @@ export function registerAsyncAgents(
           revokeJobConfirmBridge(job);
           job.status = data.success ? "complete" : "failed";
           job.output = data.output;
+          applyModelFallback(job, data);
           job.exitCode = data.exitCode;
           job.durationMs = data.durationMs;
           recordAsyncJobUsage(job, data);
@@ -1782,6 +1802,7 @@ export function registerAsyncAgents(
       revokeJobConfirmBridge(job);
       job.status = data.success ? "complete" : "failed";
       job.output = data.output;
+      applyModelFallback(job, data);
       job.exitCode = data.exitCode;
       job.durationMs = data.durationMs;
       job.updatedAt = Date.now();
@@ -2100,6 +2121,9 @@ export function registerAsyncAgents(
         taskId: options?.taskId ?? null,
         startedAt,
         model: effectiveModel,
+        provider: spec.effectiveProvider,
+        fallbackModels: spec.fallbackModels,
+        firstResponseTimeoutMs: spec.firstResponseTimeoutMs,
         contextWindow: getLiveAsyncCtx()?.model?.contextWindow || 0,
         resultPath,
         reviewerOutputPath: agentName.startsWith("code-reviewer-")

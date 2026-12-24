@@ -108,6 +108,10 @@ that run only. A bare `model-id` keeps the normal provider resolution chain. An 
 uses the worker's own chain (`agent_overrides[worker]` → worker frontmatter →
 `agent_provider`/`agent_model`) and does not inherit the session model.
 
+With `backup_model_failover_enabled`, an agent whose model does not work or does not answer starts again on
+the main session model, then on `backup_models`, and its result says so. See
+[Model fallback](configuration.html#model-fallback-for-agents-and-internal-operations).
+
 ### Keep Background Context Between Runs
 
 If you want a background agent to remember previous work, ask Pi to persist that session:

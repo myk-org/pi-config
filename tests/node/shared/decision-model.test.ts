@@ -633,6 +633,55 @@ describe("decision-model Pi 1.10 modelRegistry.classify() delegation (#1857)", (
     assert.equal(stats.snapshot().costUsd, 0.000025);
   });
 
+  it("tries the usable models of the fallback chain within one timeout (#2107)", async () => {
+    const models = ["first/clf", "second/clf"].map((spec) => {
+      const [provider, id] = spec.split("/");
+      return { type: "classifier", provider, id, cost: { input: 0, output: 0 } } as any;
+    });
+    const used: string[] = [];
+    let clock = 0;
+    let firstCallMs = 100;
+    const call = () =>
+      classifyDecision(
+        {
+          cwd: os.tmpdir(),
+          modelRegistry: {
+            getModelOfType: (_t, provider, id) => models.find((m) => m.provider === provider && m.id === id),
+            classify: async (m) => {
+              used.push(m.provider);
+              if (m.provider === "first") {
+                clock += firstCallMs;
+                throw new Error("503 overloaded");
+              }
+              return { stopReason: "stop", answers: { q: { type: "bool", probability: 0.9 } } } as any;
+            },
+          },
+        },
+        { state: { x: 1 }, questions: { q: BOOL_Q } },
+        {
+          config: { enabled: true, provider: "first", modelId: "clf", timeoutMs: 1000 },
+          stats: createDecisionModelStatsStore(),
+          now: () => clock,
+        },
+      );
+    try {
+      registerDecisionModelRuntime({ getFallbackModels: () => ["chat/model", "first/clf", "second/clf"] });
+      const res = await call();
+      assert.equal(res.ok, true);
+      assert.equal(res.provider, "second");
+      assert.equal(res.latencyMs, 100);
+      assert.deepEqual(used, ["first", "second"], "the chat model is left out");
+
+      used.length = 0;
+      firstCallMs = 900;
+      const late = await call();
+      assert.equal(late.ok, false, "no time left: the caller uses its static rules");
+      assert.deepEqual(used, ["first"]);
+    } finally {
+      registerDecisionModelRuntime({ getFallbackModels: null });
+    }
+  });
+
   it("returns model_not_found or unsupported_registry cleanly without throwing", async () => {
     const stats = createDecisionModelStatsStore();
     const missingReg = await classifyDecision(
