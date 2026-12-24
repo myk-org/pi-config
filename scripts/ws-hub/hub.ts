@@ -29,6 +29,8 @@ import type { WsHubTokenMetadata } from "./auth.ts";
 
 const log = createLogger("pi-ws-hub");
 
+/** Not possible in a configured alias, so the label never matches a machine. */
+const UNVERIFIED_SUFFIX = " (unverified)";
 const DEFAULT_RPC_TIMEOUT_MS = 15_000;
 const MAX_RPC_TIMEOUT_MS = 60_000;
 const MAX_CONFIRM_RPC_TIMEOUT_MS = 360_000;
@@ -157,7 +159,7 @@ export interface WsHubOptions {
   maxRpcTimeoutMs?: number;
   /** Optional predicate checking whether remote machines pool is currently enabled (fail-closed on live remote sockets). */
   isRemoteMachinesEnabled?: () => boolean;
-  /** Resolve a configured `remote_machines` entry matching a static-hub-token peer's IP or hello hostname. */
+  /** Find a configured `remote_machines` entry by the hostname that a static-hub-token peer claims. */
   resolveStaticHubMachine?: (info: {
     remoteAddress?: string;
     hostname?: string;
@@ -316,16 +318,31 @@ function canReplaceExistingPeer(
   return existingLoopback && incomingLoopback;
 }
 
+/**
+ * Machine label of a peer that connected with the shared hub token but whose address matches no
+ * `remote_machines` entry. The hostname is only a claim, so a name that belongs to a configured
+ * machine gets a suffix: the peer connects, but is never taken for that machine.
+ */
+function unverifiedMachineLabel(
+  claimedHostname: string | undefined,
+  resolveMachine: WsHubOptions["resolveStaticHubMachine"],
+): string {
+  const label = sanitizeRemoteHostnameToAlias(claimedHostname);
+  const configured = [claimedHostname, label].some((hostname) => hostname && resolveMachine?.({ hostname }));
+  return configured ? `${label.slice(0, 32 - UNVERIFIED_SUFFIX.length)}${UNVERIFIED_SUFFIX}` : label;
+}
+
 function buildSessionRecord(
   msg: WsHubHelloMessage,
   meta: WsHubConnectionMeta,
+  resolveMachine?: WsHubOptions["resolveStaticHubMachine"],
 ): WsHubSessionRecord {
   const nowIso = new Date().toISOString();
   if (meta.staticHubAuth === true) {
     const matchedMachine = meta.remoteMachine ?? null;
     const machineLabel = matchedMachine
       ? matchedMachine.alias
-      : sanitizeRemoteHostnameToAlias(msg.hostname ?? msg.machine);
+      : unverifiedMachineLabel(msg.hostname?.trim() ? msg.hostname : msg.machine, resolveMachine);
     return {
       sessionId: msg.sessionId,
       project: msg.project,
@@ -889,23 +906,6 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
             return;
           }
 
-          if (meta.staticHubAuth === true && !meta.remoteMachine) {
-            const claimedHostname =
-              typeof msg.hostname === "string" && msg.hostname.trim() ? msg.hostname : msg.machine;
-            const configuredMachine = claimedHostname
-              ? opts.resolveStaticHubMachine?.({ hostname: claimedHostname }) ?? null
-              : null;
-            if (configuredMachine) {
-              log.warn("ws_hub_static_token_configured_machine_rejected", {
-                sessionId: msg.sessionId,
-                claimedHostname,
-                matchedAlias: configuredMachine.alias,
-              });
-              ws.close(4003, "Configured remote machine must authenticate with its machine token");
-              return;
-            }
-          }
-
           const existing = peers.get(msg.sessionId);
           if (existing && existing !== conn) {
             if (!canReplaceExistingPeer(existing, meta, msg.sessionId)) {
@@ -950,7 +950,13 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
             }
           }
 
-          const sessionRecord = buildSessionRecord(msg, meta);
+          const sessionRecord = buildSessionRecord(msg, meta, opts.resolveStaticHubMachine);
+          if (meta.staticHubAuth === true && !meta.remoteMachine) {
+            log.info("ws_hub_static_token_unregistered_peer", {
+              sessionId: msg.sessionId,
+              machine: sessionRecord.machine,
+            });
+          }
           conn.sessionId = msg.sessionId;
           conn.session = sessionRecord;
           peers.set(msg.sessionId, conn);

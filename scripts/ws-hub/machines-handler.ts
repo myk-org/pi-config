@@ -686,9 +686,11 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       log.warn("remote_machines_feature_disabled_auth", { kind: "static_hub_token" });
       return { ok: false, status: 403, error: REMOTE_MACHINES_DISABLED_HINT };
     }
+    // The token alone is enough to connect. Matching only finds out which machine this is, and a
+    // disabled entry (Rex import adds them disabled) does not identify the caller.
     let matchedMachine: RemoteMachineRecord | null = null;
     if (remoteAddress) {
-      const machines = loadMachines();
+      const machines = loadMachines().filter((m) => m.enabled);
       for (const m of machines) {
         if (verifyMachineSourceIp(remoteAddress, m.host)) {
           matchedMachine = m;
@@ -710,24 +712,6 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
             }
           }
         }
-      }
-    }
-    if (matchedMachine) {
-      if (!matchedMachine.enabled) {
-        log.warn("remote_machine_static_token_disabled", { alias: matchedMachine.alias });
-        return { ok: false, status: 403, error: `Remote machine "${matchedMachine.alias}" is disabled` };
-      }
-      if (!(await checkSourceIp(matchedMachine, remoteAddress))) {
-        log.warn("remote_machine_static_token_source_ip_mismatch", {
-          alias: matchedMachine.alias,
-          expectedHost: matchedMachine.host,
-          remoteAddress: remoteAddress ?? null,
-        });
-        return {
-          ok: false,
-          status: 403,
-          error: `Source IP mismatch for remote machine "${matchedMachine.alias}"`,
-        };
       }
     }
     return { ok: true, matchedMachine };

@@ -4,6 +4,7 @@
 
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -19,6 +20,7 @@ import {
   normalizeRemoteMachinesList,
   parseRemoteWsUrl,
   resolveHubProbeUrlForRemote,
+  validateRemoteMachineAlias,
   verifyMachineToken,
   type RemoteMachineRecord,
 } from "../../../extensions/shared/remote-machines.ts";
@@ -63,6 +65,7 @@ import { createDaemonClient, spawnDaemon } from "../../../extensions/shared/daem
 import { createLogger } from "../../../extensions/shared/logger.ts";
 import { publishWsHubClient } from "../../../extensions/shared/session-bridge.ts";
 import { createWsHubClient, type WsHubClient } from "../../../extensions/shared/ws-hub-client.ts";
+import { createWsHub } from "../../../scripts/ws-hub/hub.ts";
 import { registerWsHub } from "../../../extensions/ws-hub/index.ts";
 import { registerPidash } from "../../../extensions/pidash/pidash.ts";
 import { formatComsListResponse } from "../../../extensions/pidash/discord-commands.ts";
@@ -1902,58 +1905,45 @@ describe("per-machine provisioning, auth revocation, remote-hub guard, and remot
     assert.equal(verifyMachineToken(lastProvisionedToken, machines[0]!.tokenHash), true);
   });
 
-  it("verifyStaticHubToken rejects a disabled configured machine's source IP with 403", async () => {
+  it("accepts the shared hub token from a disabled machine without identifying it as that machine", async () => {
     const disabled = makeMachine({ alias: "paused-gpu", host: "10.0.0.77", enabled: false });
     const hubToken = "pihub_static_disabled_check_3333";
-
     const handler = createMachinesHandler({
       isEnabled: () => true,
       loadMachines: () => [disabled.machine],
       loadHubToken: () => hubToken,
     });
 
-    const result = await handler.verifyStaticHubToken(hubToken, "10.0.0.77");
-    assert.equal(result.ok, false);
-    if (!result.ok) {
-      assert.equal(result.status, 403);
-    }
+    assert.deepEqual(await handler.verifyStaticHubToken(hubToken, "10.0.0.77"), { ok: true, matchedMachine: null });
+    assert.equal((await handler.verifyStaticHubToken("wrong", "10.0.0.77")).ok, false);
   });
 
-  it("/ws/peer with static pi_ws_hub_token closes with 4003 when hello claims a configured machine alias from another IP", async () => {
-    const configured = makeMachine({ alias: "gpu-strict", host: "10.99.88.77", enabled: true });
-    const hubToken = "pihub_static_spoof_check_4444";
+  it("connects a shared-token peer that uses a configured machine's name, but labels it unverified", () => {
+    const { machine } = makeMachine({ alias: "gpu-strict", host: "10.99.88.77", enabled: true });
+    const { findMatchingMachine } = createMachinesHandler({ isEnabled: () => true, loadMachines: () => [machine] });
+    const hub = createWsHub({ resolveStaticHubMachine: findMatchingMachine });
+    let session: any;
+    hub.registerHandler({ domain: "session", onPeerHello: (record: any) => { session = record; } } as any);
 
-    const server = await startServer({
-      isLocalClient: () => false,
-      hubToken,
-      machinesOptions: { loadMachines: () => [configured.machine] },
+    const sent: any[] = [];
+    let closed = false;
+    const socket = Object.assign(new EventEmitter(), {
+      readyState: 1,
+      send: (raw: string) => { sent.push(JSON.parse(raw)); },
+      close: () => { closed = true; },
     });
+    hub.attachPeerSocket(socket as any, {
+      remoteCaller: true, isLoopback: false, token: null, remoteMachine: null, staticHubAuth: true,
+    } as any);
+    socket.emit("message", JSON.stringify({
+      type: "hello", role: "peer", protocolVersion: 1, sessionId: "same-name", project: "demo", cwd: "/remote/demo", hostname: "GPU-Strict",
+    }));
 
-    const conn = await connectWsPeer(server.port, hubToken);
-    assert.equal(conn.ok, true);
-    if (!conn.ok) return;
-
-    const closeCodePromise = new Promise<number>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("timed out waiting for close 4003")), 3_000);
-      conn.ws.once("close", (code) => {
-        clearTimeout(timer);
-        resolve(code);
-      });
-    });
-
-    conn.ws.send(
-      JSON.stringify({
-        type: "hello",
-        role: "peer",
-        protocolVersion: 1,
-        sessionId: "spoof-static-sess",
-        project: "demo",
-        cwd: "/remote/demo",
-        hostname: "gpu-strict",
-      }),
-    );
-
-    assert.equal(await closeCodePromise, 4003);
+    assert.equal(closed, false);
+    assert.equal(sent[0]?.type, "welcome");
+    assert.equal(session?.remote, true);
+    assert.equal(session?.machine, "gpu-strict (unverified)");
+    assert.equal(validateRemoteMachineAlias(session.machine).ok, false);
   });
 
   it("createWsHubClient fires onAuthRevoked once without reconnecting on WS close 4003", async () => {
