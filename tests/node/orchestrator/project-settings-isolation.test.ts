@@ -21,7 +21,7 @@ import {
   runGuardedTests,
   usesNodeImportTsx,
 } from "../../../scripts/run-guarded-tests.mjs";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
@@ -203,6 +203,36 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     assert.equal(guarded.PI_AGENT_NAME, undefined);
     assert.equal(guarded.PI_SUBAGENT_CHILD, undefined);
     assert.equal(guarded.PI_SUBAGENT_NAME, undefined);
+  });
+
+  it("buildGuardedEnv keeps npm offline", () => {
+    const guarded = buildGuardedEnv({ PATH: process.env.PATH });
+    assert.equal(guarded.NPM_CONFIG_OFFLINE, "true");
+    assert.equal(guarded.NPM_CONFIG_UPDATE_NOTIFIER, "false");
+  });
+
+  it("findSettingsFile ignores settings outside the temp tree in tests", () => {
+    const base = makeTempDir("settings-outside-temp-");
+    const inside = path.join(base, "tmp");
+    const outside = path.join(base, "checkout");
+    for (const dir of [inside, outside]) {
+      mkdirSync(dir);
+      writeFileSync(path.join(dir, "pi-config-settings.json"), "{}");
+    }
+    const moduleUrl = pathToFileURL(path.join(REPO_ROOT, "extensions/orchestrator/project-settings.ts")).href;
+    const script = `
+      const { findSettingsFile } = await import(${JSON.stringify(moduleUrl)});
+      const dirs = ${JSON.stringify([inside, outside])};
+      process.stdout.write(JSON.stringify(dirs.map((dir) => findSettingsFile(dir) !== null)));
+    `;
+    const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: inside, TMP: inside, TEMP: inside, NODE_TEST_CONTEXT: "child" };
+    delete env.PI_TEST_ISOLATED;
+    const result = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "--eval", script], {
+      cwd: REPO_ROOT,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(result.stdout, "[true,false]", result.stderr);
   });
 
   it("buildGuardedEnv assigns an isolated temporary PI_AFK_FILE when unset", () => {

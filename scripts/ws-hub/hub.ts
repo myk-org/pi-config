@@ -159,6 +159,8 @@ interface PeerConn {
   meta: WsHubConnectionMeta;
   sessionId: string | null;
   session?: WsHubSessionRecord | null;
+  /** Events before hello are logged once: a peer that never says hello can stream thousands. */
+  eventBeforeHelloLogged?: boolean;
 }
 
 interface ClientConn {
@@ -995,7 +997,10 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
 
         case "event": {
           if (!conn.sessionId) {
-            log.warn("ws_hub_peer_event_before_hello", { domain: msg.domain, event: msg.event });
+            if (!conn.eventBeforeHelloLogged) {
+              conn.eventBeforeHelloLogged = true;
+              log.warn("ws_hub_peer_event_before_hello", { domain: msg.domain, event: msg.event });
+            }
             break;
           }
           const handler = handlers.get(msg.domain);

@@ -3411,7 +3411,8 @@ export function registerPidash(
       let payload: any = type === "turn_end"
         ? projectTurnEndEvent(event, timestamp)
         : { type, ...event, timestamp };
-      log.debug("forwarding event", { type });
+      // Per-token updates would log one line each.
+      if (type !== "message_update" && type !== "tool_execution_update") log.debug("forwarding event", { type });
       if (["agent_start", "agent_end", "agent_settled", "ui_prompt_start", "ui_prompt_end"].includes(type)) {
         payload.activitySequence = ++activitySequence;
         if (type === "agent_start") activity = "working";

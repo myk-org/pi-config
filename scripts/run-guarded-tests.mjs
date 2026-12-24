@@ -364,6 +364,9 @@ export function buildGuardedEnv(baseEnv = process.env, isolation = null) {
     }
   }
   env.PI_TEST_ISOLATED = "1";
+  // npm otherwise contacts its registry from tests, if only to check for a newer npm.
+  env.NPM_CONFIG_UPDATE_NOTIFIER = "false";
+  env.NPM_CONFIG_OFFLINE = "true";
 
   if (isolation) {
     const realHome = baseEnv.HOME?.trim() || os.homedir();
