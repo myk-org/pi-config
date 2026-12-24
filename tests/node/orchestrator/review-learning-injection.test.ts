@@ -562,6 +562,24 @@ describe("before_agent_start injection", () => {
     assert.equal(res2?.message?.customType, "review-lessons-turn-context");
     assert.match(res2?.message?.content ?? "", /src\/worker\.py \(1×\)/);
   });
+  it("does not repeat lessons that are still in context after a reload", () => {
+    const cwd = cwdWithDb([[{ path: "src/api.py", body: "Missing redaction on the endpoint" }]]);
+    fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "src", "api.py"), "x");
+    const turn = () => ({ messageType: "user", prompt: "Fix src/api.py", systemPrompt: "BASE", systemPromptOptions: { sections: {} } });
+    const first = registerHandlers(cwd).beforeAgentStart(turn(), { cwd });
+    assert.match(first?.message?.content ?? "", /src\/api\.py \(1×\)/);
+
+    const reloaded = registerHandlers(cwd);
+    let messages: unknown[] = [{ role: "custom", ...first.message }];
+    const ctx = { cwd, sessionManager: { buildSessionProjection: () => ({ messages }) } };
+    reloaded.sessionStart({ reason: "reload" }, ctx);
+    assert.equal(reloaded.beforeAgentStart(turn(), ctx), undefined);
+
+    messages = [];
+    for (const handler of reloaded.handlers.get("session_tree") ?? []) handler({}, ctx);
+    assert.match(reloaded.beforeAgentStart(turn(), ctx)?.message?.content ?? "", /src\/api\.py \(1×\)/, "a branch without the lessons gets them again");
+  });
   it("omits already-delivered review lessons on subsequent turns until session_compact (#1685)", () => {
     const cwd = cwdWithDb([
       [

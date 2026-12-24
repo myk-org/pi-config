@@ -218,6 +218,7 @@ pi-config/
 │   │   ├── remote-machines.ts       # Remote machine pool validation, SHA-256 constant-time token hashing/verify, image-status persistence, and platform-safe config bundling (Rex-only transport, zero raw SSH) (#1895, #1928, #1930)
 │   │   ├── rex-remote.ts            # Sole required Rex server remote machine transport backend: both-ends probe, `run`/`capture`/`block call process`/`block close`/`cp`/`forward share` (scoped auth proxy), native remote Podman image builds, `identityFile` shim, and pure Rex Attach (#1928, #1930)
 │   │   ├── ws-hub-protocol.ts       # Shared pi-ws-server wire protocol types, frame validation, and remote-caller redaction (#1889)
+│   │   ├── visible-context.ts       # Injected messages still in the model's context; used to avoid repeats after `/reload` and `/tree` (#2094)
 │   │   ├── ws-hub-client.ts         # Reconnecting WsHub WebSocket client for `/ws/peer` and `/ws/client` (hello handshake, session updates, RPC, events) (#1889)
 │   │   ├── thinking-levels.ts       # Zero-dependency canonical Pi thinking levels (`THINKING_LEVELS`, `ThinkingLevel`, `isThinkingLevel`) shared across settings, frontmatter, subagents, providers, and TUI (#1657)
 │   │   ├── skill-frontmatter.ts     # Shared zero-dep YAML frontmatter block reader & `require-before-work` mode parser (`hasRequireBeforeWork`, `parseRequireBeforeWorkMode`) shared by `mandatory-skills.ts` and `scripts/pidash-api.ts` (#2058, #2068)

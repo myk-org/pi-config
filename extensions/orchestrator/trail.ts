@@ -14,6 +14,7 @@ import { Type } from "typebox";
 import { createLogger, type Logger } from "../shared/logger.js";
 import { isPiOneshotInvocation } from "../shared/oneshot.js";
 import { isLiveExtensionCtx } from "../shared/live-ctx.js";
+import { deliveredKeys, deliveryKey, visibleMessages } from "../shared/visible-context.js";
 import { findSettingsFile, getSetting, parseSettingsFile } from "./project-settings.js";
 import { clearSlot, setSlot } from "./status-bar.js";
 import { activateLateFallbackTools } from "./codemode-activation.js";
@@ -1367,7 +1368,7 @@ export function createTrailIntegration(options: Options) {
   const log = options.logger ?? createLogger("trail");
   const child = process.env.PI_SUBAGENT_CHILD === "1";
   const freshGate = () => ({ active: false, retrieved: false, inFlightTrail: 0, inFlightTrailIds: new Set<string>(), pointers: new Set<string>() });
-  const state = { generation: 0, root: "", checkedCwd: "", store: "", dirtySignal: "", pendingChildDirty: null as string | null, pendingParentDirty: null as string | null, enabled: false, initPending: false, init: undefined as Promise<void> | undefined, toolsRegistered: false, events: undefined as ExtensionAPI["events"] | undefined, value: "stale" as TrailState, nodeCount: 0, tokenSavings: 0, trailReads: 0, sourceReads: 0, repoMapShown: false, dirty: false, buildAttempted: false, warmed: false, coldAttempts: 0, refresh: undefined as Promise<boolean> | undefined, mapPaths: new Set<string>(), mapDirs: new Set<string>(), deliveredHits: new Set<string>(), ctx: undefined as any, gate: freshGate() };
+  const state = { generation: 0, root: "", checkedCwd: "", store: "", dirtySignal: "", pendingChildDirty: null as string | null, pendingParentDirty: null as string | null, enabled: false, initPending: false, init: undefined as Promise<void> | undefined, toolsRegistered: false, events: undefined as ExtensionAPI["events"] | undefined, value: "stale" as TrailState, nodeCount: 0, tokenSavings: 0, trailReads: 0, sourceReads: 0, repoMapShown: false, dirty: false, buildAttempted: false, warmed: false, coldAttempts: 0, refresh: undefined as Promise<boolean> | undefined, mapPaths: new Set<string>(), mapDirs: new Set<string>(), deliveredHits: new Set<string>(), deliveredNotes: new Set<string>(), ctx: undefined as any, gate: freshGate() };
   const publishSavings = () => {
     if (child || !state.events) return;
     state.events.emit("pidash:trail-savings", { tokenSavings: state.tokenSavings });
@@ -1572,7 +1573,7 @@ export function createTrailIntegration(options: Options) {
     hits: Hit[],
     note?: string,
     opts?: { includeMapRule?: boolean },
-  ): { systemPrompt: string } | { message: { customType: "trail-turn-context"; content: string; display: false } } | undefined => {
+  ): { systemPrompt: string } | { message: { customType: "trail-turn-context"; content: string; display: false; details: Record<string, string[]> } } | undefined => {
     const includeMapRule = opts?.includeMapRule !== false;
     const section = hits.length ? `Starting points for this task (from the Trail code map):\n${pointerText(hits)}` : note;
     const promptOptions = event?.systemPromptOptions;
@@ -1595,12 +1596,14 @@ export function createTrailIntegration(options: Options) {
     if (hits.length) {
       // Omit hits already delivered in this session (since last edit or
       // compaction) so recurring Trail pointers do not pile up in history.
-      const freshHits = hits.filter(hit => !state.deliveredHits.has(pointerText([hit])));
+      const hitKey = (hit: Hit) => deliveryKey(pointerText([hit]));
+      const freshHits = hits.filter(hit => !state.deliveredHits.has(hitKey(hit)));
       if (!freshHits.length) {
         log.debug("injection_mode", { mode: "structured", hits: hits.length, section: false, deduped: true });
         return undefined;
       }
-      for (const hit of freshHits) state.deliveredHits.add(pointerText([hit]));
+      const keys = freshHits.map(hitKey);
+      for (const key of keys) state.deliveredHits.add(key);
       const freshSection = `Starting points for this task (from the Trail code map):\n${pointerText(freshHits)}`;
       log.debug("injection_mode", { mode: "structured", hits: freshHits.length, section: true, deduped: freshHits.length < hits.length });
       return {
@@ -1608,20 +1611,39 @@ export function createTrailIntegration(options: Options) {
           customType: "trail-turn-context",
           content: freshSection,
           display: false,
+          details: { hits: keys },
         },
       };
     }
-    log.debug("injection_mode", { mode: "structured", hits: 0, section: Boolean(note) });
-    if (note) {
+    // One note per outage: it stays in context until retrieval works again.
+    const noteKey = note ? deliveryKey(note) : "";
+    const noteRepeated = Boolean(note) && state.deliveredNotes.has(noteKey);
+    log.debug("injection_mode", { mode: "structured", hits: 0, section: Boolean(note), deduped: noteRepeated });
+    if (note && !noteRepeated) {
+      state.deliveredNotes.add(noteKey);
       return {
         message: {
           customType: "trail-turn-context",
           content: note,
           display: false,
+          details: {},
         },
       };
     }
     return undefined;
+  };
+  /** Rebuild what was delivered from the messages still in context (reload, resume, `/tree`). */
+  const restoreDelivered = (ctx: any) => {
+    // Failure notes are not restored: the transcript does not show whether retrieval recovered since.
+    state.deliveredHits.clear(); state.deliveredNotes.clear();
+    for (const message of visibleMessages(ctx)) {
+      if (message.role === "toolResult" && !message.isError && (message.toolName === "edit" || message.toolName === "write")) {
+        state.deliveredHits.clear();
+      } else if (message.role === "custom" && message.customType === "trail-turn-context") {
+        for (const key of deliveredKeys(message, "hits")) state.deliveredHits.add(key);
+      }
+    }
+    log.debug("delivered_restored", { hits: state.deliveredHits.size });
   };
   const register = (pi: ExtensionAPI) => {
     if (!options.enabled) return;
@@ -1669,7 +1691,7 @@ export function createTrailIntegration(options: Options) {
       state.refresh = undefined; state.dirty = false; state.buildAttempted = false; state.warmed = false; state.coldAttempts = 0;
       state.root = ""; state.checkedCwd = ""; state.store = ""; state.dirtySignal = ""; state.pendingChildDirty = null; state.pendingParentDirty = null; state.tokenSavings = 0;
       state.nodeCount = 0; state.mapPaths = new Set(); state.mapDirs = new Set(["."]);
-      state.deliveredHits.clear(); state.repoMapShown = false; state.gate = freshGate();
+      restoreDelivered(ctx); state.repoMapShown = false; state.gate = freshGate();
       state.trailReads = 0; state.sourceReads = 0; state.enabled = false; state.initPending = true;
       // Provisional state while background startup runs so Pi's TUI is immediately
       // interactive even on slow filesystems (NFS) without flashing error-red (#1749).
@@ -1987,6 +2009,7 @@ export function createTrailIntegration(options: Options) {
         if (!result) return;
         if (result.failure) { state.gate.active = false; finish(result.failure.decision, result.failure.diagnostic ? { diagnostic: result.failure.diagnostic } : {}); return inject(event, [], result.failure.note); }
         hits = result.hits;
+        state.deliveredNotes.clear();
       } catch (error: any) { if (!current()) return; state.gate.active = false; finish("ask_error"); return inject(event, [], `[trail] Retrieval failed: ${text(error?.message, 240) ?? "unknown error"}. Call trail_find_code (describe the concept, not an identifier) for the map answer; raw navigation is available if it returns nothing relevant.`); }
       // Still no map on disk (the seed found nothing, or this was never a
       // worktree): fail open rather than blocking navigation on a map we lack.
@@ -2009,8 +2032,9 @@ export function createTrailIntegration(options: Options) {
         state.gate.inFlightTrailIds.clear();
       }
     });
+    pi.on("session_tree", (_event: any, ctx: any) => restoreDelivered(ctx));
     pi.on("session_compact", () => {
-      state.deliveredHits.clear();
+      state.deliveredHits.clear(); state.deliveredNotes.clear();
       log.debug("session_compact_cleared_delivered_hits");
     });
     pi.on("session_shutdown", (event: any) => {
