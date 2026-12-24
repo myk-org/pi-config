@@ -23,7 +23,7 @@ import { registerEnforcement } from "./enforcement.js";
 import { registerMalformedResponseRecovery } from "./malformed-response-recovery.js";
 import { registerStreamLoopGuard } from "./stream-loop-guard.js";
 import { registerToolArgGuard } from "./tool-arg-guard.js";
-import { ensureGlobalSettingsDefaults, registerProjectSettings, resolveSetting } from "./project-settings.js";
+import { ensureGlobalSettingsDefaults, getSetting, registerProjectSettings, resolveSetting } from "./project-settings.js";
 import { appendSessionUsage } from "./usage-recording.js";
 import {
   type DecisionModelRegistryLike,
@@ -87,6 +87,7 @@ import { registerSnapshots } from "./snapshots.js";
 import { registerQaOverlay } from "./qa-overlay.js";
 import { assertMinPiVersionOnLoad, ensureGitSshTimeout, isRunningInContainer, terminalNotify } from "./utils.js";
 import { createLogger } from "../shared/logger.js";
+import { buildFallbackModels, formatModelRef } from "../shared/model-fallback.js";
 import { emitIfLive, hasInteractiveTui, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createBridgedUi } from "../shared/ui-bridge.js";
 import { createSubagentConfirmBridgeServer } from "./subagent-confirm-bridge.js";
@@ -118,6 +119,10 @@ export default function (pi: ExtensionAPI) {
   let seededGlobalDefaults = false;
   let lastModelRegistry: DecisionModelRegistryLike | null = null;
   let liveSessionCtx: any | null = null;
+  const liveSessionModel = (): { provider?: string; model?: string } | undefined => {
+    const model = getLiveSessionCtx()?.model;
+    return model ? { provider: String(model.provider), model: model.id } : undefined;
+  };
   const getLiveSessionCtx = (): any | null => {
     if (!isLiveExtensionCtx(liveSessionCtx)) {
       liveSessionCtx = null;
@@ -744,6 +749,10 @@ export default function (pi: ExtensionAPI) {
     appendSessionUsage,
     pi,
     getModelRegistry: () => lastModelRegistry,
+    getFallbackModels: (cwd) =>
+      getSetting(cwd, "backup_model_failover_enabled") === true
+        ? buildFallbackModels({ main: liveSessionModel(), backups: getSetting(cwd, "backup_models") }).map(formatModelRef)
+        : [],
   });
   // Git-backed per-turn file snapshots with /undo and /redo (#1449).
   registerSnapshots(pi);

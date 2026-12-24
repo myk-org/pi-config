@@ -18,11 +18,17 @@ import {
   AFK_READONLY_PRESENCE_ENV,
 } from "../shared/afk-presence.js";
 import { createLogger } from "../shared/logger.js";
+import {
+  buildFallbackModels,
+  JOB_MODEL_FALLBACK_ENV,
+  type JobFallbackModel,
+} from "../shared/model-fallback.js";
 import { withPropagatedPiAgentDirEnv } from "../shared/pi-agent-dir.js";
 import { isThinkingLevel, type ThinkingLevel } from "../shared/thinking-levels.js";
 import type { AgentConfig } from "./agents.js";
 import { getAfkState, type SessionAfkState } from "./afk-state.js";
 import {
+  getSetting,
   getSettingDynamic,
   resolveEffectiveOutsideCwdAccess,
   SETTINGS_KEYS,
@@ -90,6 +96,10 @@ export interface SubagentChildSpec {
   effectiveProvider: string | undefined;
   /** Effective thinking level passed via `--thinking` (undefined when inheriting without explicit override). */
   effectiveThinking?: ThinkingLevel;
+  /** Models to start the job on, in order, when its own model does not work (#2107). */
+  fallbackModels: JobFallbackModel[];
+  /** How long the job may stay without output before the next model is tried (0 = no limit). */
+  firstResponseTimeoutMs: number;
   /** Pi CLI args up to (not including) `--append-system-prompt` and `Task: ...`. */
   args: string[];
   /** Resolved system prompt text (empty string when absent or empty after conditional evaluation). */
@@ -292,6 +302,36 @@ function resolveEffectiveThinkingLevel(
 }
 
 /**
+ * Models that can take over from the job's own model: the main session model, then
+ * `backup_models`. Models without a login or missing from the registry are left out.
+ */
+function resolveJobFallbackModels(opts: {
+  cwd: string;
+  own: { provider?: string; model?: string };
+  main: { provider?: string; model?: string };
+  thinking: ThinkingLevel | undefined;
+  modelRegistry: SubagentModelRegistryLike | undefined;
+}): JobFallbackModel[] {
+  if (getSetting(opts.cwd, "backup_model_failover_enabled") !== true) return [];
+  const available = opts.modelRegistry?.getAvailable?.();
+  const fallbacks: JobFallbackModel[] = [];
+  for (const ref of buildFallbackModels({
+    own: opts.own,
+    main: opts.main,
+    backups: getSetting(opts.cwd, "backup_models"),
+  })) {
+    const model = available?.find((m) => String(m.provider) === ref.provider && m.id === ref.model);
+    if (available && !model) {
+      log.debug("job_model_fallback_unavailable", { ...ref });
+      continue;
+    }
+    const thinking = model && opts.thinking ? clampThinkingLevel(model, opts.thinking) : undefined;
+    fallbacks.push({ ...ref, ...(thinking ? { thinking } : {}) });
+  }
+  return fallbacks;
+}
+
+/**
  * Assemble model/provider/thinking, Pi CLI flags, resolved system prompt, and child env
  * for either a sync or async subagent invocation.
  */
@@ -346,6 +386,16 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
     parentThinkingLevel,
     { agentName, effectiveProvider, effectiveModel },
   );
+
+  const fallbackModels = resolveJobFallbackModels({
+    cwd,
+    own: { provider: effectiveProvider, model: effectiveModel },
+    main: parentModel
+      ? { provider: String(parentModel.provider), model: parentModel.id }
+      : { provider: parentProvider, model: parentModelId },
+    thinking: effectiveThinking ?? requestedThinking ?? parentThinkingLevel,
+    modelRegistry,
+  });
 
   const args: string[] = mode === "async"
     ? ["--mode", "json", "-p", "-nc"]
@@ -416,6 +466,7 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
     ...baseEnv,
     PI_MODEL: effectiveModel || undefined,
     PI_SUBAGENT_CHILD: "1",
+    [JOB_MODEL_FALLBACK_ENV]: fallbackModels.length > 0 ? "1" : undefined,
     PI_AGENT_NAME: agentName,
     PI_SUBAGENT_NAME: normalizedDisplayName,
     ...(parentBoundaryMode !== "allow"
@@ -532,6 +583,8 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
     effectiveModel,
     effectiveProvider,
     ...(effectiveThinking !== undefined ? { effectiveThinking } : {}),
+    fallbackModels,
+    firstResponseTimeoutMs: getSetting(cwd, "job_first_response_timeout_seconds") * 1000,
     args,
     resolvedPrompt,
     env,

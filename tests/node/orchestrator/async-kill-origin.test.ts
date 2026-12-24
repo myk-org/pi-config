@@ -1,8 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 
 import { registerAsyncAgents } from "../../../extensions/orchestrator/async-agents.js";
 import { registerSubagentTool } from "../../../extensions/orchestrator/subagent-tool.js";
@@ -79,6 +80,21 @@ describe("async kill origin attribution & output.log recovery (issue #816)", () 
       writeFileSync(sPath, "{corrupt-json", "utf8");
       h.api.killAsyncAgent(jCorrupt.id, "user");
       assert.equal(readFileSync(sPath, "utf8"), "{corrupt-json");
+    } finally { h.restore(); }
+  });
+
+  it("says in the delivered result that the job ran on another model (#2107)", async () => {
+    const h = harness();
+    try {
+      const job = h.spawn();
+      const tmp = join(h.cwd, ".pi", "tmp");
+      const resultsDir = readdirSync(tmp).find((name) => name.includes("results"))!;
+      writeFileSync(join(tmp, resultsDir, `${job.id}.json`), JSON.stringify({
+        id: job.id, success: true, output: "the answer", exitCode: 0, durationMs: 10,
+        modelFallback: { from: "own/small", to: "main/big", reason: "401" },
+      }));
+      for (let i = 0; i < 100 && h.messages.length === 0; i++) await sleep(50);
+      assert.match(String(h.messages.at(-1)?.content), /Ran on main\/big instead of own\/small \(401\)\n\nthe answer/);
     } finally { h.restore(); }
   });
 

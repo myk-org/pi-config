@@ -369,6 +369,58 @@ describe("advisor / watchdog (#1419, #1471)", () => {
     }
   });
 
+  /** `advisor_model` fails in the given way; the session model gives advice. */
+  async function runAdvisorFallback(failure: "error" | "timeout" | "empty" | "ignored-abort") {
+    const used: string[] = [];
+    const h = createAdvisorHarness({
+      sessionId: `adv-fallback-${failure}`,
+      settings: {
+        advisor_enabled: true, advisor_interval_turns: 1, advisor_model: "google/gemini-2.5-flash",
+        backup_model_failover_enabled: true,
+      },
+      timeoutMs: 300,
+      completeFn: async (m, _c, req) => {
+        used.push(m.id);
+        if (used.length > 1) return makeAssistantResponse('{"status":"advise","category":"bug","note":"Check it."}');
+        if (failure === "error") return makeAssistantResponse("", { stopReason: "error", errorMessage: "401 no login" });
+        if (failure === "empty") return makeAssistantResponse("");
+        return await new Promise<AssistantMessage>((_r, reject) => {
+          if (failure === "timeout") req!.signal!.addEventListener("abort", () => reject(new Error("aborted")));
+        });
+      },
+    });
+    h.ctx.modelRegistry.find = (p: string, id: string) =>
+      [h.flashModel, h.sessionModel].find((m) => String(m.provider) === p && m.id === id);
+    const keepAlive = setTimeout(() => {}, 10_000);
+    try {
+      const settled = h.waitSettled();
+      await h.fire("turn_end", { turnIndex: 0, outcome: "completed", message: { content: "t" } }, h.ctx);
+      const summary = await settled;
+      const injected = await h.fire("before_agent_start", { messageType: "user", prompt: "next" }, h.ctx);
+      return { used, summary, note: String(injected?.message?.content ?? "") };
+    } finally {
+      clearTimeout(keepAlive);
+    }
+  }
+
+  for (const [failure, reason] of [
+    ["error", "401 no login"], ["timeout", "timed out"], ["empty", "empty response"],
+  ] as const) {
+    it(`moves to the main session model and says so in the note: ${failure} (#2107)`, async () => {
+      const { used, summary, note } = await runAdvisorFallback(failure);
+      assert.equal(summary.status, "advise");
+      assert.deepEqual(used, ["gemini-2.5-flash", "claude-opus-4-6"]);
+      assert.match(note, /Ran on \S+\/claude-opus-4-6 instead of google\/gemini-2\.5-flash/);
+      assert.ok(note.includes(reason), note);
+    });
+  }
+
+  it("does not start a second call while a timed-out one ignores its abort (#2107)", async () => {
+    const { used, summary } = await runAdvisorFallback("ignored-abort");
+    assert.equal(summary.status, "error");
+    assert.deepEqual(used, ["gemini-2.5-flash"]);
+  });
+
   it("classifies triggers accurately (human vs async/cron/coms/system) and isolates human-relayed browser/review prompts", async () => {
     const cases: Array<[any, string | undefined, string]> = [
       [{ messageType: "user", prompt: "Explain how advisor works" }, undefined, "human"],

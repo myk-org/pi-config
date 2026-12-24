@@ -268,7 +268,7 @@ export PI_ADVISOR_ENABLED=true
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `advisor_model` | string (`provider/model-id` or `""`) | `""` | `PI_ADVISOR_MODEL` | Explicit `provider/model-id` for the background advisor LLM (for example `google/gemini-2.5-flash` or `anthropic/claude-sonnet-4-5`). | Empty string inherits the active session model. Non-empty values are validated as `provider/model-id` and editable via the fuzzy model picker in `/pi-config-settings`. Invalid or unavailable models fail soft (log warning, never block the session). |
+| `advisor_model` | string (`provider/model-id` or `""`) | `""` | `PI_ADVISOR_MODEL` | Explicit `provider/model-id` for the background advisor LLM (for example `google/gemini-2.5-flash` or `anthropic/claude-sonnet-4-5`). | Empty string inherits the active session model. Non-empty values are validated as `provider/model-id` and editable via the fuzzy model picker in `/pi-config-settings`. Invalid or unavailable models fail soft (log warning, never block the session); with `backup_model_failover_enabled`, the check runs on the next model of the [fallback chain](#model-fallback-for-agents-and-internal-operations). |
 
 ```json
 {
@@ -515,6 +515,42 @@ export PI_BACKUP_MODELS="anthropic/claude-sonnet-4-5,google/gemini-2.5-pro"
 ```bash
 export PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES=10
 ```
+
+### `job_first_response_timeout_seconds`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `job_first_response_timeout_seconds` | int | `120` | `PI_JOB_FIRST_RESPONSE_TIMEOUT_SECONDS` | How long an agent or internal operation waits for the first output of its model (`0`–`3600`). | After this time the job starts again on the next model of the [fallback chain](#model-fallback-for-agents-and-internal-operations). Text, thinking and tool calls all count as output. `0` waits for the provider's own timeout. Needs `backup_model_failover_enabled`. |
+
+```json
+{
+  "job_first_response_timeout_seconds": 120
+}
+```
+
+```bash
+export PI_JOB_FIRST_RESPONSE_TIMEOUT_SECONDS=120
+```
+
+### Model fallback for agents and internal operations
+
+With `backup_model_failover_enabled: true`, work that can have its own model tries these models in order:
+
+1. Its own model, for example from `agent_overrides`, `internal_operations_model`, `advisor_model` or `decision_model_id`
+2. The current model of the main session
+3. `backup_models`, in order
+
+Models without a login are left out of steps 2 and 3.
+
+| Work | Moves to the next model when | Good to know |
+|---|---|---|
+| Agents, cron workers, and dreaming | The provider or model is unknown, the login is missing, the provider returns an error, or nothing arrives within `job_first_response_timeout_seconds` | The job starts again from its prompt. The result says which model it ran on and why. |
+| Advisor | The model is unavailable, returns an error, or does not answer in time | The observation says which model it came from and why. A call that keeps running after its time limit ends the check, so two calls never run at once. |
+| Decision model | The model is unavailable or returns an error | Only entries that are decision models themselves can take over; chat models cannot. All attempts share `decision_model_timeout_ms`. The static rules stay the last step. |
+
+A job never changes models after it produced output or ran a tool, so no work is done twice. An empty answer and a prompt that is too long for the model also count as a failure, because a later model may have more room.
+
+> **Tip:** Put models from another provider in `backup_models`. When the job's own model and all backups use one provider, only the main session model is left if that provider is down.
 
 ## Dashboard & UI Keys
 

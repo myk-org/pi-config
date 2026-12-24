@@ -418,6 +418,15 @@
     "max": 1440,
     "group": "Provider"
   },
+  "job_first_response_timeout_seconds": {
+    "description": "Seconds an agent or internal operation waits for the first output of its model before it starts again on the next model (main session model, then backup_models). Needs backup_model_failover_enabled (0 = wait for the provider timeout)",
+    "type": "int",
+    "env": "PI_JOB_FIRST_RESPONSE_TIMEOUT_SECONDS",
+    "default": 120,
+    "min": 0,
+    "max": 3600,
+    "group": "Provider"
+  },
   "sync_agent_max_seconds": {
     "description": "Max seconds for sync subagent execution before requiring async",
     "type": "int",

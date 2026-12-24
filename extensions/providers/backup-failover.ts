@@ -21,7 +21,13 @@ import type { Model } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createLogger, type Logger } from "../shared/logger.js";
-import { isDefinitelyNonOverflowError } from "../shared/pi-upstream-workarounds.js";
+import {
+  assistantMessageHasOutput,
+  isGenuineContextOverflowError,
+  isStreamedContentUpdate,
+  JOB_MODEL_FALLBACK_ENV,
+  parseProviderModelSpec,
+} from "../shared/model-fallback.js";
 import { getSetting } from "../orchestrator/project-settings.js";
 import {
   clampSavedThinkingLevel,
@@ -30,6 +36,8 @@ import {
   type RuntimeModel,
   type SavedThinkingLevel,
 } from "./last-thinking-level.js";
+
+export { assistantMessageHasOutput, isGenuineContextOverflowError, parseProviderModelSpec };
 
 const defaultLog = createLogger("providers");
 
@@ -47,32 +55,6 @@ export const IMAGE_TOKEN_ESTIMATE = 1200;
 
 /** Fallback characters-per-token divisor for conservative token estimation. */
 const CHARS_PER_TOKEN = 4;
-
-const STREAMED_CONTENT_EVENT_TYPES = new Set([
-  "text_start",
-  "text_delta",
-  "text_end",
-  "thinking_start",
-  "thinking_delta",
-  "thinking_end",
-  "toolcall_start",
-  "toolcall_delta",
-  "toolcall_end",
-]);
-
-const GENUINE_CONTEXT_OVERFLOW_PATTERNS: readonly RegExp[] = [
-  /prompt\s+is\s+too\s+long/i,
-  /context[\s_-]*length[\s_-]*exceeded/i,
-  /maximum\s+context\s+length/i,
-  /exceeds?\s+the\s+context\s+window/i,
-  /context\s+window.*exceeded/i,
-  /input\s+is\s+too\s+long/i,
-  /too\s+many\s+input\s+tokens/i,
-  /input\s+token\s+count.*exceeds/i,
-  /exceeds?\s+the\s+maximum\s+(?:number\s+of\s+)?tokens/i,
-  /request\s+too\s+large/i,
-  /\b413\s+payload\s+too\s+large\b/i,
-];
 
 const TRANSIENT_PRE_STREAM_ERROR_PATTERNS: readonly RegExp[] = [
   // HTTP 408 / 429 / 5xx (including 500, 502, 503, 504, 529 overloaded).
@@ -199,19 +181,6 @@ export type FailedErrorInput =
   | null
   | undefined;
 
-/** Parse an explicit `provider/model-id` spec (no whitespace, non-empty parts). */
-export function parseProviderModelSpec(raw: string): { provider: string; model: string } | null {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (!trimmed || /\s/.test(trimmed)) return null;
-  const slashIdx = trimmed.indexOf("/");
-  if (slashIdx <= 0 || slashIdx === trimmed.length - 1) return null;
-  const provider = trimmed.slice(0, slashIdx);
-  const model = trimmed.slice(slashIdx + 1);
-  if (!provider || !model || model.startsWith("/") || model.endsWith("/")) return null;
-  return { provider, model };
-}
-
 /** Extract a normalized error message string from heterogeneous error inputs. */
 export function extractFailedErrorMessage(failedError: FailedErrorInput): string {
   if (typeof failedError === "string") return failedError.trim();
@@ -228,22 +197,6 @@ export function extractFailedErrorMessage(failedError: FailedErrorInput): string
 }
 
 /**
- * Return `true` when `errorMessage` represents a genuine context-window overflow
- * (guarded against upstream 429/5xx/quota/TPM/RPM false positives per #1578).
- */
-export function isGenuineContextOverflowError(
-  errorMessage: string,
-  upstreamContextOverflow = false,
-): boolean {
-  if (typeof errorMessage !== "string" || errorMessage.trim().length === 0) {
-    return upstreamContextOverflow === true;
-  }
-  if (isDefinitelyNonOverflowError(errorMessage)) return false;
-  if (upstreamContextOverflow) return true;
-  return GENUINE_CONTEXT_OVERFLOW_PATTERNS.some((pattern) => pattern.test(errorMessage));
-}
-
-/**
  * Return `true` when `errorMessage` represents a transient pre-stream provider
  * or transport failure (HTTP 408/429/5xx, rate limit, overload, quota/capacity,
  * or connection/timeout failure) rather than a client/auth error or context overflow.
@@ -255,27 +208,6 @@ export function isTransientPreStreamError(
   if (typeof errorMessage !== "string" || errorMessage.trim().length === 0) return false;
   if (isGenuineContextOverflowError(errorMessage, upstreamContextOverflow)) return false;
   return TRANSIENT_PRE_STREAM_ERROR_PATTERNS.some((pattern) => pattern.test(errorMessage));
-}
-
-/** Return `true` if an assistant message already contains emitted output tokens or blocks. */
-export function assistantMessageHasOutput(message: unknown): boolean {
-  if (!message || typeof message !== "object") return false;
-  const msg = message as Record<string, unknown>;
-  const usage = msg.usage as Record<string, unknown> | undefined;
-  if (usage && typeof usage.output === "number" && Number.isFinite(usage.output) && usage.output > 0) {
-    return true;
-  }
-  const content = msg.content;
-  if (typeof content === "string") return content.trim().length > 0;
-  if (!Array.isArray(content)) return false;
-  for (const block of content) {
-    if (!block || typeof block !== "object") continue;
-    const b = block as Record<string, unknown>;
-    if (b.type === "toolCall" || b.type === "tool_use") return true;
-    if (b.type === "text" && typeof b.text === "string" && b.text.length > 0) return true;
-    if (b.type === "thinking" && typeof b.thinking === "string" && b.thinking.length > 0) return true;
-  }
-  return false;
 }
 
 function contentContainsImages(content: unknown): boolean {
@@ -648,7 +580,13 @@ export function registerBackupModelFailover(
   opts: RegisterBackupFailoverOptions = {},
 ): BackupFailoverHandle {
   const log = opts.log ?? defaultLog;
-  const getConfig = opts.getConfig ?? readFailoverConfig;
+  // The parent process moves this job to the next model. Clear the marker so a `pi` started by
+  // the job's own tools, which nobody supervises, keeps its normal failover.
+  const supervisedJob = process.env[JOB_MODEL_FALLBACK_ENV] === "1";
+  delete process.env[JOB_MODEL_FALLBACK_ENV];
+  const getConfig: (cwd: string) => BackupFailoverConfig = supervisedJob
+    ? () => ({ enabled: false, backupModels: [] })
+    : opts.getConfig ?? readFailoverConfig;
   const now = opts.now ?? Date.now;
 
   let runHadOutputOrToolEffect = false;
@@ -852,8 +790,7 @@ export function registerBackupModelFailover(
   });
 
   pi.on("message_update", (event) => {
-    const evType = (event as { assistantMessageEvent?: { type?: unknown } })?.assistantMessageEvent?.type;
-    if (typeof evType === "string" && STREAMED_CONTENT_EVENT_TYPES.has(evType)) {
+    if (isStreamedContentUpdate(event)) {
       runHadOutputOrToolEffect = true;
     }
   });

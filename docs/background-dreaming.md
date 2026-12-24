@@ -212,6 +212,8 @@ User-visible effect:
 
 Dreaming spawns the `worker` agent asynchronously. When both `internal_operations_provider` and `internal_operations_model` are set, dreaming uses that pair; otherwise the `worker` agent resolves its model through the normal subagent chain (`agent_model` → parent model).
 
+If that model does not work and `backup_model_failover_enabled` is on, dreaming continues on the main session model, then on `backup_models`. See [Model fallback](configuration.html#model-fallback-for-agents-and-internal-operations).
+
 User-visible effect:
 
 - Manual `memory_dream(action="run")` may report a failure if async LLM settings are invalid.

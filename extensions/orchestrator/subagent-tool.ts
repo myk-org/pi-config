@@ -2,7 +2,7 @@
  * Subagent tool — delegates tasks to specialist subagents.
  */
 
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -15,6 +15,13 @@ import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "../shared/logger.js";
+import {
+  formatModelRef,
+  JobAttemptWatch,
+  withFallbackModelArgs,
+  withModelFallbackNotes,
+  type ModelFallbackNote,
+} from "../shared/model-fallback.js";
 import { checkDelegatedTaskGuard } from "../shared/delegated-task-guard.js";
 import { isThinkingLevel, type ThinkingLevel } from "../shared/thinking-levels.js";
 import {
@@ -313,6 +320,8 @@ export interface SingleResult {
   step?: number;
   /** Stopped from /async-status instead of failing on its own: not an overrun, not the parent's abort. */
   stoppedByRegistry?: boolean;
+  /** Set when the agent ran on another model than the configured one (#2107). */
+  modelFallback?: ModelFallbackNote;
 }
 
 export interface SubagentDetails {
@@ -586,8 +595,8 @@ export async function runSingleAgent(
     issuedConfirmBridge?.revoke();
     throw err;
   }
-  const args = spec.args;
-  const effectiveModel = spec.effectiveModel;
+  let args = spec.args;
+  let effectiveModel = spec.effectiveModel;
 
   let tmpDir: string | null = null;
   let tmpFile: string | null = null;
@@ -656,14 +665,15 @@ export async function runSingleAgent(
     args.push(`Task: ${task}`);
 
     log.info("sync_spawn_start", agentName, "cwd", cwd, "run", syncRun.id);
-    exitCode = await new Promise<number>((resolve) => {
+    const runAttempt = (watch: JobAttemptWatch, attempt: { proc?: ChildProcess }) => new Promise<number>((resolve) => {
       const inv = getPiInvocation(args);
       const proc = spawn(inv.command, inv.args, {
         cwd: cwd,
         shell: false,
         stdio: ["ignore", "pipe", "pipe"],
-        env: spec.env,
+        env: { ...spec.env, PI_MODEL: effectiveModel },
       });
+      attempt.proc = proc;
       const streamParser = createAsyncStreamParser({ includeThinking: true, includeToolUpdates: true });
       let buf = "";
       let sawTextDelta = false;
@@ -689,6 +699,7 @@ export async function runSingleAgent(
         } catch {
           return;
         }
+        watch.observe(ev);
         appendParsedEvent(ev, true);
         if (ev.type === "message_end" && ev.message) {
           const msg = ev.message as Message;
@@ -774,6 +785,51 @@ export async function runSingleAgent(
         else signal.addEventListener("abort", () => kill("parent-signal"), { once: true });
       }
     });
+
+    const fallbackModels = [...spec.fallbackModels];
+    for (;;) {
+      const attempt: { proc?: ChildProcess } = {};
+      const next = fallbackModels.shift();
+      const watch = new JobAttemptWatch({
+        timeoutMs: next ? spec.firstResponseTimeoutMs : 0,
+        onSilent: () => {
+          attempt.proc?.kill("SIGTERM");
+          setTimeout(() => {
+            if (!exited) attempt.proc?.kill("SIGKILL");
+          }, 5000);
+        },
+      });
+      exited = false;
+      exitCode = await runAttempt(watch, attempt);
+      watch.dispose();
+      const reason = next && !parentAborted && !stoppedByRegistry
+        ? watch.fallbackReason({
+            exitCode,
+            stopReason: cur.stopReason,
+            errorMessage: cur.errorMessage,
+            stderr: cur.stderr,
+          })
+        : undefined;
+      if (!next || !reason) break;
+      const from = cur.modelFallback?.to
+        ?? formatModelRef({ provider: spec.effectiveProvider, model: spec.effectiveModel });
+      const to = formatModelRef(next);
+      log.warn("job_model_fallback", { agent: agentName, run: syncRun.id, from, to, reason });
+      cur.modelFallback = {
+        from: cur.modelFallback?.from ?? from,
+        to,
+        reason: cur.modelFallback ? `${cur.modelFallback.reason}; ${from}: ${reason}` : reason,
+      };
+      args = withFallbackModelArgs(args, next);
+      effectiveModel = next.model;
+      // The failed attempt produced nothing; keep only its usage.
+      cur.model = next.model;
+      cur.provider = next.provider;
+      cur.messages = [];
+      cur.stderr = "";
+      cur.stopReason = undefined;
+      cur.errorMessage = undefined;
+    }
 
     log.info("sync_proc_resolved", agentName, "exitCode", exitCode, "elapsed", Date.now() - startTime, "run", syncRun.id);
     cur.exitCode = exitCode;
@@ -1911,9 +1967,10 @@ export function registerSubagentTool(
       content: [
         {
           type: "text" as const,
-          text:
-            getFinalOutput(results[results.length - 1].messages) ||
-            "(no output)",
+          text: withModelFallbackNotes(
+            getFinalOutput(results[results.length - 1].messages) || "(no output)",
+            results,
+          ),
         },
       ],
       details: mkd("chain")(results),
@@ -2075,7 +2132,10 @@ export function registerSubagentTool(
       content: [
         {
           type: "text" as const,
-          text: `Parallel: ${ok}/${results.length} succeeded\n\n${summaries.join("\n\n")}`,
+          text: withModelFallbackNotes(
+            `Parallel: ${ok}/${results.length} succeeded\n\n${summaries.join("\n\n")}`,
+            results,
+          ),
         },
       ],
       details: mkd("parallel")(results),
@@ -2174,7 +2234,10 @@ export function registerSubagentTool(
         content: [
           {
             type: "text" as const,
-            text: `Agent ${r.stopReason || "failed"}: ${r.errorMessage || r.stderr || getFinalOutput(r.messages) || "(no output)"}`,
+            text: withModelFallbackNotes(
+              `Agent ${r.stopReason || "failed"}: ${r.errorMessage || r.stderr || getFinalOutput(r.messages) || "(no output)"}`,
+              [r],
+            ),
           },
         ],
         details: mkd("single")([r]),
@@ -2187,7 +2250,7 @@ export function registerSubagentTool(
     log.info("sync_execute_returning", params.agent);
     return {
       content: [
-        { type: "text" as const, text: getFinalOutput(r.messages) || "(no output)" },
+        { type: "text" as const, text: withModelFallbackNotes(getFinalOutput(r.messages) || "(no output)", [r]) },
       ],
       details: mkd("single")([r]),
     };
