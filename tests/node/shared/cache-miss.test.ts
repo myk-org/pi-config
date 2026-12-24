@@ -63,6 +63,10 @@ describe("prompt cache miss cause", () => {
     }
   });
 
+  it("does not judge a new provider by the caching of the previous one", () => {
+    assert.equal(causeOf({}, { model: "other/m" }), null);
+  });
+
   it("compares with the last answered request after a failed one", () => {
     recordRequest("s", BASE, "p/m", 0);
     finishRequest("s", HIT);
@@ -82,15 +86,28 @@ describe("request snapshot", () => {
     assert.equal(same({ ...BASE, messages: [user("one"), marked] }, BASE), null);
   });
 
-  it("reads the OpenAI and Google payload shapes", () => {
-    const shapes = [
-      (rules: string) => ({ messages: [{ role: "system", content: rules }, user("one")] }),
-      (rules: string) => ({ instructions: rules, input: [user("one")] }),
-      (rules: string) => ({ input: [{ role: "developer", content: [{ type: "input_text", text: rules }] }, user("one")] }),
-      (rules: string) => ({ config: { systemInstruction: rules }, contents: [{ role: "user", parts: [{ text: "one" }] }] }),
-    ];
-    for (const shape of shapes) assert.equal(same(shape(SYSTEM), shape(SYSTEM.replace("brief", "long"))), "section:rules");
+  it("ignores Bedrock marker blocks that move between requests", () => {
+    const text = (value: string) => ({ role: "user", content: [{ text: value }] });
+    const marked = (value: string) => ({ role: "user", content: [{ text: value }, { cachePoint: { type: "default" } }] });
+    assert.equal(same({ messages: [text("one"), marked("two")] }, { messages: [text("one"), text("two"), marked("three")] }), null);
   });
+
+  it("names a prompt section that only moved", () => {
+    const swapped = "You are Pi.\n\n<codemode>\ngithub\n</codemode>\n\n<rules>\nBe brief.\n</rules>";
+    assert.equal(same(BASE, { ...BASE, system: swapped }), "section:codemode");
+  });
+
+  const shapes: Array<[string, (rules: string) => object]> = [
+    ["OpenAI chat", (rules) => ({ messages: [{ role: "system", content: rules }, user("one")] })],
+    ["OpenAI responses", (rules) => ({ instructions: rules, input: [user("one")] })],
+    ["OpenAI developer message", (rules) => ({ input: [{ role: "developer", content: [{ type: "input_text", text: rules }] }, user("one")] })],
+    ["Google", (rules) => ({ config: { systemInstruction: rules }, contents: [{ role: "user", parts: [{ text: "one" }] }] })],
+  ];
+  for (const [name, shape] of shapes) {
+    it(`reads the ${name} payload shape`, () => {
+      assert.equal(same(shape(SYSTEM), shape(SYSTEM.replace("brief", "long"))), "section:rules");
+    });
+  }
 
   it("keeps no prompt content", () => {
     const { sections, ...rest } = snapshotRequest(BASE, "m", 0)!;

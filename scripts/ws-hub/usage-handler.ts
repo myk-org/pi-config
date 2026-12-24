@@ -1075,6 +1075,12 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
         `,
       )
       .all(...sqlParams) as unknown as CacheResultRow[];
+    const cacheRowsByFile = new Map<string, CacheResultRow[]>();
+    for (const row of cacheRows) {
+      const rows = cacheRowsByFile.get(row.file_path);
+      if (rows) rows.push(row);
+      else cacheRowsByFile.set(row.file_path, [row]);
+    }
 
     const projectsOut: Array<Record<string, unknown>> = [];
     let totalSessions = 0;
@@ -1104,7 +1110,7 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
           cache_write_tokens: sess.cache_write_tokens,
           reasoning_tokens: sess.reasoning_tokens,
           cache_hit_pct: cacheHit(sess.input_tokens, sess.cache_read_tokens, sess.cache_write_tokens),
-          cache_misses: summarizeCacheResults(cacheRows.filter((row) => row.file_path === filePath)),
+          cache_misses: summarizeCacheResults(cacheRowsByFile.get(filePath) ?? []),
           models: finalizeModels(sess.models, sCost, sess.total_tokens),
           kinds: finalizeKinds(sess.kinds, sCost, sess.total_tokens),
         });
@@ -1131,7 +1137,7 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
         cache_write_tokens: proj.cache_write_tokens,
         reasoning_tokens: proj.reasoning_tokens,
         cache_hit_pct: cacheHit(proj.input_tokens, proj.cache_read_tokens, proj.cache_write_tokens),
-        cache_misses: summarizeCacheResults(cacheRows.filter((row) => proj.sessions.has(row.file_path))),
+        cache_misses: summarizeCacheResults([...proj.sessions.keys()].flatMap((filePath) => cacheRowsByFile.get(filePath) ?? [])),
         turns: proj.turns,
         sessions_count: sessionsOut.length,
         last_ts: proj.last_ts,
@@ -1285,6 +1291,9 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
         const state = ensureSessionState(rec.sessionId);
         const filePath = state.filePath;
         const { projectKey, projectName } = normalizeProject(rec.cwd, rec.project);
+        const recordMs = Date.parse(rec.ts);
+        // The legacy Python scanner already aggregated these turns.
+        const historical = state.cutoffMs > 0 && Number.isFinite(recordMs) && recordMs <= state.cutoffMs;
         const result = insertEvent.run(
           rec.sessionId,
           rec.entryId,
@@ -1309,16 +1318,14 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
           machine,
           remote,
           new Date(nowMs).toISOString(),
-          rec.cacheResult ?? "",
+          historical ? "" : rec.cacheResult ?? "",
         );
         if (Number(result.changes) === 0) {
           duplicates++;
           continue;
         }
-        const recordMs = Date.parse(rec.ts);
-        if (state.cutoffMs > 0 && Number.isFinite(recordMs) && recordMs <= state.cutoffMs) {
-          // The legacy Python scanner already aggregated this turn. Keep the
-          // idempotency ledger row, but never add the bucket a second time.
+        if (historical) {
+          // Keep the idempotency ledger row, but never count the turn a second time.
           historicalSkipped++;
           continue;
         }

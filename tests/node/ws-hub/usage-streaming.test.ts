@@ -13,6 +13,8 @@ import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { startPiWsServer, type PiWsServerHandle } from "../../../scripts/pi-ws-server.ts";
 import { registerWsHub } from "../../../extensions/ws-hub/index.ts";
+import { clearCacheMissState, storeCacheResult } from "../../../extensions/shared/cache-miss.ts";
+import { getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.ts";
 
 const servers: PiWsServerHandle[] = [];
 const tmpDirs: string[] = [];
@@ -181,20 +183,68 @@ describe("pi session usage streaming", () => {
     await emit("session_shutdown", {}, ctx);
   });
 
-  it("records why a turn missed the prompt cache", async () => {
+  /** A cached turn, then `before`, then a turn whose repeated input was not cached. */
+  async function missCause(opts: { tool?: string; text?: string; before?: string; persistLate?: boolean }): Promise<unknown> {
+    clearCacheMissState();
     const { hub, emit, ctx, entries } = await setupStreamingSession();
-    const turn = async (id: string, tool: string, usage: object) => {
-      await emit("before_provider_request", { payload: { system: "s", tools: [{ name: tool }], messages: [{ role: "user", content: "hi" }] } }, ctx);
+    const turn = async (id: string, payload: object, usage: object) => {
+      await emit("before_provider_request", { payload }, ctx);
       const message = { role: "assistant", provider: "anthropic", model: "claude-live", timestamp: Date.now(), usage, content: [] };
-      entries.push({ type: "message", id, message });
+      const persist = () => entries.push({ type: "message", id, message });
+      if (!opts.persistLate) persist();
       await emit("message_end", { message }, ctx);
+      if (!opts.persistLate) return;
+      persist();
+      await emit("turn_end", { message, messageEntryId: id }, ctx);
     };
-    await turn("cache-1", "read", { input: 10, cacheRead: 20_000 });
-    await turn("cache-2", "write", { input: 20_010, cacheRead: 0 });
+    const payload = (tool: string, text: string) => ({ system: "s", tools: [{ name: tool }], messages: [{ role: "user", content: text }] });
+    await turn("cache-1", payload("read", "hi"), { input: 10, cacheRead: 20_000 });
+    if (opts.before) await emit(opts.before, {}, ctx);
+    await turn("cache-2", payload(opts.tool ?? "read", opts.text ?? "hi"), { input: 20_010, cacheRead: 0 });
     const misses = () => (hub.usageHandler.queryUsage({ period: "all" }) as any).cache_misses;
     await waitFor(() => misses().judged === 1);
-    assert.deepEqual(misses().causes, [{ cause: "tools", misses: 1, uncached_tokens: 20_010 }]);
     await emit("session_shutdown", {}, ctx);
+    return misses().causes[0]?.cause;
+  }
+
+  it("records why a turn missed the prompt cache", async () => {
+    assert.equal(await missCause({ tool: "write" }), "tools");
+  });
+
+  it("records the cause when Pi stores the message after message_end", async () => {
+    assert.equal(await missCause({ tool: "write", persistLate: true }), "tools");
+  });
+
+  it("names compaction as the cause", async () => {
+    assert.equal(await missCause({ text: "summary", before: "session_compact" }), "compaction");
+  });
+
+  it("names a branch switch as the cause", async () => {
+    assert.equal(await missCause({ text: "other", before: "session_tree" }), "branch");
+  });
+
+  it("keeps a result that was not sent before a reload", async () => {
+    clearCacheMissState();
+    storeCacheResult("sess-stream-1", "entry-old", "tools");
+    const { hub, emit, ctx } = await setupStreamingSession();
+    const misses = () => (hub.usageHandler.queryUsage({ period: "all" }) as any).cache_misses;
+    await waitFor(() => misses().judged === 1);
+    await emit("session_shutdown", {}, ctx);
+    assert.equal(misses().causes[0].cause, "tools");
+  });
+
+  it("logs a cache tracking failure without disturbing the request", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "usage-stream-home-"));
+    tmpDirs.push(home);
+    withSavedEnv({ HOME: undefined });
+    process.env.HOME = home;
+    setGlobalSessionId("cache-tracking-failure");
+    const { emit, ctx } = await setupStreamingSession();
+    const payload = { get messages(): never { throw new Error("broken payload"); } };
+    await emit("before_provider_request", { payload }, ctx);
+    const log = fs.readFileSync(getPiLogPath("ws-hub")!, "utf-8");
+    await emit("session_shutdown", {}, ctx);
+    assert.match(log, /pi_ws_cache_tracking_failed.*broken payload/);
   });
 
   it("emits usage.record on message_end", async () => {

@@ -1,11 +1,22 @@
 /**
- * Guards the cached prompt prefix (#2093): scripted turns, including a reload, must only append to
- * the previous request. A failure names the section or message that changed.
+ * Guards the cached prompt prefix (#2093): scripted turns of a real Pi session, including a reload,
+ * must only append to the previous provider request. A failure names the section or message that
+ * changed. The model is a stub server on the loopback interface.
  */
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
+import * as http from "node:http";
+import type { AddressInfo } from "node:net";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
+import {
+  createAgentSession,
+  DefaultResourceLoader,
+  initTheme,
+  SessionManager,
+  SettingsManager,
+  type ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
 
 import { clearRulesCache, registerRules } from "../../../extensions/orchestrator/rules.js";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.js";
@@ -15,18 +26,29 @@ import { resetSessionBridge } from "../../../extensions/shared/session-bridge.js
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const silent = { debug() {}, info() {}, warn() {}, error() {}, isDebugEnabled: () => false };
-const ENV = ["PI_SUBAGENT_CHILD", "PI_COMS_SUPERVISED_PEER", "__PI_PARENT_SESSION_ID"];
+const ENV = ["PI_SUBAGENT_CHILD", "PI_COMS_SUPERVISED_PEER", "__PI_PARENT_SESSION_ID", "PI_OFFLINE"];
 const saved = new Map(ENV.map((key) => [key, process.env[key]]));
+const cleanup: Array<() => void> = [];
+
+/** Pi reports a throwing extension and goes on, which would leave an injector out unnoticed. */
+const extensionErrors: string[] = [];
 
 let cwd: string;
 beforeEach(() => {
+  initTheme();
+  extensionErrors.length = 0;
   for (const key of ENV) delete process.env[key];
+  process.env.PI_OFFLINE = "1";
   cwd = makeTempDir("prefix-stability-");
+  const topics = path.join(cwd, ".pi", "memory", "topics");
+  fs.mkdirSync(topics, { recursive: true });
+  fs.writeFileSync(path.join(topics, "preferences.md"), "# Preferences\n\n- [preference] Always show file paths in responses\n");
   setGlobalSettingsPath(path.join(cwd, "global-settings.json"));
   clearSettingsCache();
   clearRulesCache();
 });
 afterEach(() => {
+  for (const run of cleanup.splice(0).reverse()) run();
   for (const [key, value] of saved) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
@@ -37,79 +59,124 @@ afterEach(() => {
   resetSessionBridge({ all: true });
 });
 
-/** The prompt injectors of one runtime; `/reload` creates a new set over the same transcript. */
-async function loadRuntime(reason: string, ctx: any) {
-  const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
-  const pi: any = {
-    events: { emit() {}, on: () => () => {} },
-    on: (event: string, fn: any) => handlers.set(event, [...(handlers.get(event) ?? []), fn]),
-    registerCommand() {},
-    registerTool() {},
-    sendMessage() {},
-  };
-  registerRules(pi);
-  const trail = createTrailIntegration({
-    enabled: true,
-    executable: async () => true,
-    worktree: () => cwd,
-    graph: () => "fresh" as const,
-    run: async () => ({
-      stdout: JSON.stringify({ coverage: 0.9, hits: [{ title: "auth", pointer: "src/auth.ts:12" }] }),
-      stderr: "",
-      code: 0,
-    }),
-    logger: silent,
+/** An OpenAI-compatible server that answers every request with "Done.". */
+async function startStubModel(): Promise<string> {
+  const chunk = { id: "stub", object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: "Done." }, finish_reason: "stop" }] };
+  const server = http.createServer((request, response) => {
+    request.resume();
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
   });
-  trail.register(pi);
-  const emit = async (event: string, payload: any) => {
-    const results: any[] = [];
-    for (const fn of handlers.get(event) ?? []) results.push(await fn(payload, ctx));
-    return results;
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  cleanup.push(() => { server.closeAllConnections(); server.close(); });
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+}
+
+/** A Pi session with the prompt injectors; `reload` loads them again over the same transcript. */
+async function startSession() {
+  const baseUrl = await startStubModel();
+  const requests: RequestSnapshot[] = [];
+  const prompts: string[] = [];
+  let trailStart: Promise<void> = Promise.resolve();
+  let trail!: ReturnType<typeof createTrailIntegration>;
+  const model = {
+    id: "stub", name: "stub", reasoning: false, input: ["text" as const],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200_000, maxTokens: 1_000,
   };
-  await emit("session_start", { reason });
+  const injectors = (pi: ExtensionAPI) => {
+    pi.registerProvider("stub", { baseUrl, apiKey: "stub", api: "openai-completions", models: [model] }); // pragma: allowlist secret — fake fixture
+    registerRules(pi);
+    trail = createTrailIntegration({
+      enabled: true,
+      executable: async () => { await trailStart; return true; },
+      worktree: () => cwd,
+      graph: () => "fresh" as const,
+      run: async () => ({
+        stdout: JSON.stringify({ coverage: 0.9, hits: [{ title: "auth", pointer: "src/auth.ts:12" }] }),
+        stderr: "",
+        code: 0,
+      }),
+      logger: silent,
+    });
+    trail.register(pi);
+    pi.on("before_provider_request", (event) => {
+      prompts.push(JSON.stringify((event.payload as { messages: unknown[] }).messages[0]));
+      requests.push(snapshotRequest(event.payload, "stub/stub", 0)!);
+    });
+  };
+  const agentDir = path.join(cwd, "agent");
+  const settingsManager = SettingsManager.inMemory();
+  const loader = new DefaultResourceLoader({
+    cwd, agentDir, settingsManager, extensionFactories: [injectors],
+    noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+  });
+  await loader.reload();
+  const { session } = await createAgentSession({
+    cwd, agentDir, resourceLoader: loader, settingsManager, sessionManager: SessionManager.inMemory(cwd),
+    model: { ...model, provider: "stub", api: "openai-completions", baseUrl } as any,
+  });
+  cleanup.push(() => session.dispose());
+  await session.bindExtensions({ mode: "tui", onError: (error) => { extensionErrors.push(`${error.event}: ${error.error}`); } });
   await trail.whenReady();
-  return emit;
+  return {
+    requests,
+    prompts,
+    prompt: (text: string) => session.prompt(text),
+    async reload() {
+      await session.reload();
+      await trail.whenReady();
+    },
+    /** Reload, but let Trail finish starting only when the returned function is called. */
+    async reloadWithSlowTrail() {
+      let release!: () => void;
+      trailStart = new Promise((resolve) => { release = resolve; });
+      await session.reload();
+      return async () => { release(); await trail.whenReady(); };
+    },
+  };
+}
+
+/** The first change of each request against the one before it. */
+function differences(requests: RequestSnapshot[]): Array<string | null> {
+  assert.deepEqual(extensionErrors, []);
+  return requests.slice(1).map((request, i) => firstDifference(requests[i]!, request));
 }
 
 describe("prompt prefix stability", () => {
-  it("only appends to the request across turns and a reload", async () => {
-    const topics = path.join(cwd, ".pi", "memory", "topics");
-    fs.mkdirSync(topics, { recursive: true });
-    fs.writeFileSync(path.join(topics, "preferences.md"), "# Preferences\n\n- [preference] Always show file paths in responses\n");
+  it("only appends to the request across turns", async () => {
+    const session = await startSession();
+    await session.prompt("Where is authentication handled in this project?");
+    await session.prompt("Please review the file paths it uses");
+    assert.deepEqual(differences(session.requests), [null]);
+  });
 
-    const messages: any[] = [];
-    const ctx: any = {
-      cwd,
-      hasUI: false,
-      mode: "tui",
-      isProjectTrusted: () => true,
-      ui: { setStatus() {} },
-      sessionManager: { getSessionId: () => "prefix", buildSessionProjection: () => ({ messages }) },
-    };
-    let previous: RequestSnapshot | undefined;
-    const turn = async (emit: Awaited<ReturnType<typeof loadRuntime>>, prompt: string) => {
-      const options: any = {
-        cwd, sections: {}, selectedTools: [], hiddenTools: [], toolSnippets: {}, toolGuidelines: {},
-        promptGuidelines: [], appendSystemPrompt: "", contextFiles: [], skills: [],
-      };
-      const results = await emit("before_agent_start", { type: "before_agent_start", messageType: "user", prompt, systemPrompt: "base", systemPromptOptions: options });
-      messages.push({ role: "user", content: prompt });
-      for (const result of results) if (result?.message) messages.push({ role: "custom", ...result.message });
-      const sections = { rules: options.promptGuidelines.join("\n"), ...options.sections };
-      const system = Object.entries(sections).map(([name, text]) => `<${name}>\n${text}\n</${name}>`).join("\n\n");
-      const next = snapshotRequest({ system, messages: [...messages] }, "p/m", 0)!;
-      if (previous) assert.equal(firstDifference(previous, next), null, `prefix changed at "${prompt}"`);
-      previous = next;
-      messages.push({ role: "assistant", content: "Done." });
-    };
+  it("only appends to the request after a reload", async () => {
+    const session = await startSession();
+    await session.prompt("Where is authentication handled in this project?");
+    await session.reload();
+    await session.prompt("Please review the file paths it uses");
+    assert.deepEqual(differences(session.requests), [null]);
+  });
 
-    const first = await loadRuntime("startup", ctx);
-    await turn(first, "Where is authentication handled in this project?");
-    await turn(first, "Please review the file paths it uses");
-    await first("session_shutdown", { reason: "reload" });
-    const second = await loadRuntime("reload", ctx);
-    await turn(second, "Where is authentication handled in this project?");
-    await turn(second, "ok");
-    assert.ok([...previous!.sections.keys()].includes("orchestrator_rules"), "the injectors must have run");
+  it("only appends to the request while Trail still starts after a reload", { todo: "fixed by #2098" }, async () => {
+    const session = await startSession();
+    await session.prompt("Where is authentication handled in this project?");
+    const finishTrailStart = await session.reloadWithSlowTrail();
+    await session.prompt("Please review the file paths it uses");
+    await finishTrailStart();
+    await session.prompt("ok");
+    assert.deepEqual(differences(session.requests), [null, null]);
+  });
+
+  it("covers the orchestrator rules", async () => {
+    const session = await startSession();
+    await session.prompt("Where is authentication handled in this project?");
+    assert.ok(session.requests[0]!.sections.has("orchestrator_rules"));
+  });
+
+  it("covers the Trail rule", async () => {
+    const session = await startSession();
+    await session.prompt("Where is authentication handled in this project?");
+    assert.match(session.prompts[0]!, /This project has a Trail code map/);
   });
 });

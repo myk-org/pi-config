@@ -16,6 +16,8 @@ export const MIN_CACHEABLE_TOKENS = 4_096;
 /** The default prompt cache lifetime of Anthropic and OpenAI. */
 export const CACHE_IDLE_MS = 5 * 60_000;
 const MAX_SESSIONS = 20;
+/** Per session, so an offline session can still report its results after reconnecting. */
+const MAX_RESULTS = 1_000;
 
 interface MessageHash {
   role: string;
@@ -46,13 +48,23 @@ interface SessionCacheState {
   current?: RequestSnapshot;
   /** History rewrite since the previous request. */
   rewrite?: "compaction" | "branch";
-  /** A provider that never reports cached tokens cannot miss. */
-  cachingSeen: boolean;
+  /** Providers that reported cached tokens; the others cannot miss. */
+  cachingProviders: Set<string>;
+  /** Results by session entry id, until the usage record is stored. */
+  results: Map<string, CacheResult>;
+}
+
+const isMarkerBlock = (item: any): boolean =>
+  item !== null && typeof item === "object" && "cachePoint" in item && Object.keys(item).length === 1;
+
+/** Drop Bedrock's separate cache marker blocks. */
+function withoutMarkerBlocks(value: unknown): unknown {
+  return Array.isArray(value) ? value.filter((item) => !isMarkerBlock(item)) : value;
 }
 
 /** JSON without cache markers, which move to the newest message without changing the prefix. */
 function serialize(value: unknown): string {
-  return JSON.stringify(value, (key, item) => (key === "cache_control" || key === "cachePoint" ? undefined : item)) ?? "";
+  return JSON.stringify(value, (key, item) => (key === "cache_control" ? undefined : withoutMarkerBlocks(item))) ?? "";
 }
 
 function digest(value: unknown): string {
@@ -78,10 +90,10 @@ function hashSections(system: string): Map<string, string> {
 }
 
 function hashMessage(message: any): MessageHash {
-  let content = message?.content;
+  let content = withoutMarkerBlocks(message?.content) as any;
   // A cache marker turns plain text into a one-block list.
   if (Array.isArray(content) && content.length === 1 && content[0]?.type === "text") content = content[0].text;
-  const text = serialize(content === message?.content ? message : { ...message, content });
+  const text = serialize({ ...message, content });
   return {
     role: String(message?.role ?? message?.type ?? "unknown").replace(/[^\w-]/g, "").slice(0, 32),
     hash: digest(text),
@@ -106,13 +118,22 @@ export function snapshotRequest(payload: unknown, model: string, at: number): Re
   };
 }
 
+/** Name of the first section that was changed, added, removed or moved. */
+function changedSection(previous: Array<[string, string]>, next: Array<[string, string]>): string | null {
+  const index = Array.from({ length: Math.max(previous.length, next.length) })
+    .findIndex((_, i) => previous[i]?.[0] !== next[i]?.[0] || previous[i]?.[1] !== next[i]?.[1]);
+  if (index === -1) return null;
+  const [before, after] = [previous[index]?.[0], next[index]?.[0]];
+  const removed = before !== undefined && !next.some(([name]) => name === before);
+  return (removed ? before : after ?? before)!;
+}
+
 /** First difference that breaks the cached prefix, or null when `next` only appends to `previous`. */
 export function firstDifference(previous: RequestSnapshot, next: RequestSnapshot): string | null {
   if (previous.model !== next.model) return "model";
   if (previous.tools !== next.tools) return "tools";
-  for (const name of new Set([...next.sections.keys(), ...previous.sections.keys()])) {
-    if (previous.sections.get(name) !== next.sections.get(name)) return `section:${name}`;
-  }
+  const section = changedSection([...previous.sections], [...next.sections]);
+  if (section) return `section:${section}`;
   const index = previous.messages.findIndex((message, i) => message.hash !== next.messages[i]?.hash);
   if (index === -1) return null;
   const changed = next.messages[index];
@@ -126,7 +147,7 @@ const STATE_SYMBOL = Symbol.for("pi-config.cacheMissSessions");
 function sessionState(sessionId: string): SessionCacheState {
   const host = globalThis as { [STATE_SYMBOL]?: Map<string, SessionCacheState> };
   const sessions = (host[STATE_SYMBOL] ??= new Map());
-  const state = sessions.get(sessionId) ?? { cachingSeen: false };
+  const state = sessions.get(sessionId) ?? { cachingProviders: new Set(), results: new Map() };
   // Re-insert, so the oldest unused session is dropped first.
   sessions.delete(sessionId);
   sessions.set(sessionId, state);
@@ -142,6 +163,17 @@ export function clearCacheMissState(): void {
 /** Remember the request that is about to be sent. */
 export function recordRequest(sessionId: string, payload: unknown, model: string, now: number = Date.now()): void {
   sessionState(sessionId).current = snapshotRequest(payload, model, now) ?? undefined;
+}
+
+/** Keep a result for the usage record of `entryId`; it survives a reload before that is sent. */
+export function storeCacheResult(sessionId: string, entryId: string, result: CacheResult): void {
+  const { results } = sessionState(sessionId);
+  results.set(entryId, result);
+  if (results.size > MAX_RESULTS) results.delete(results.keys().next().value!);
+}
+
+export function getCacheResult(sessionId: string, entryId: string): CacheResult | undefined {
+  return sessionState(sessionId).results.get(entryId);
 }
 
 /** Remember that compaction or `/tree` replaced the history since the last request. */
@@ -160,8 +192,9 @@ export function finishRequest(sessionId: string, usage: RequestUsage): CacheResu
   const cacheRead = usage.cacheRead ?? 0;
   const inputTokens = (usage.input ?? 0) + cacheRead + (usage.cacheWrite ?? 0);
   if (!current || inputTokens === 0) return null;
-  const cachingSeen = state.cachingSeen;
-  if (cacheRead + (usage.cacheWrite ?? 0) > 0) state.cachingSeen = true;
+  const provider = current.model.split("/", 1)[0]!;
+  const cachingSeen = state.cachingProviders.has(provider);
+  if (cacheRead + (usage.cacheWrite ?? 0) > 0) state.cachingProviders.add(provider);
   state.previous = { ...current, inputTokens };
   state.rewrite = undefined;
   if (!previous) return null;

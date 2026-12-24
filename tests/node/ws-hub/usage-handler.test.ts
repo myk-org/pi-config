@@ -271,7 +271,7 @@ describe("pi-ws-server usage handler", () => {
     }
   });
 
-  it("reports the cache miss rate and causes for the selected period", () => {
+  it("summarizes cache misses for the selected period", () => {
     const handler = createUsageHandler({ dbPath: path.join(makeTmpDir("usage-handler-cache-"), "usage.db") });
     try {
       const turn = (entryId: string, cacheResult: string | undefined, inputTokens: number) =>
@@ -445,7 +445,8 @@ describe("pi-ws-server usage handler", () => {
     const bad = await httpJson(server.port, "/api/usage?period=nope");
     assert.equal(bad.status, 400);
   });
-  it("does not re-count legacy scanner rows when a reconnect replays historical turns", () => {
+  /** A database in which the legacy scanner already counted turns up to 2026-05-01. */
+  function legacyDb(): string {
     const tmp = makeTmpDir("usage-handler-legacy-replay-");
     const dbPath = path.join(tmp, "usage.db");
     const bootstrap = createUsageHandler({ dbPath });
@@ -473,7 +474,11 @@ describe("pi-ws-server usage handler", () => {
       );
     `);
     db.close();
+    return dbPath;
+  }
 
+  it("does not re-count legacy scanner rows when a reconnect replays historical turns", () => {
+    const dbPath = legacyDb();
     const handler = createUsageHandler({ dbPath });
     try {
       const replay = [
@@ -504,6 +509,18 @@ describe("pi-ws-server usage handler", () => {
       assert.equal(payload.projects[0].sessions.length, 1);
       assert.equal(payload.projects[0].sessions[0].first_ts, "2026-04-01T10:00:00.000Z");
       assert.equal(payload.projects[0].sessions[0].last_ts, "2026-05-02T10:00:00.000Z");
+    } finally {
+      handler.close?.();
+    }
+  });
+
+  it("does not count the cache result of a replayed legacy turn", () => {
+    const handler = createUsageHandler({ dbPath: legacyDb() });
+    try {
+      const replay = baseRecord({ sessionId: "sess-legacy", entryId: "old-turn", ts: "2026-05-01T10:00:00Z", cacheResult: "tools" });
+      handler.ingestRecords([replay] as any, { sessionId: "sess-legacy", machine: "host-a", remote: false });
+      const payload = handler.queryUsage({ period: "all" }) as any;
+      assert.equal(payload.cache_misses.judged, 0);
     } finally {
       handler.close?.();
     }

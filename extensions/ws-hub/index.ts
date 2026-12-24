@@ -33,7 +33,7 @@ import {
 import { hasInteractiveTui, isHeadlessChildSession, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
-import { finishRequest, noteHistoryRewrite, recordRequest, type CacheResult } from "../shared/cache-miss.js";
+import { finishRequest, getCacheResult, noteHistoryRewrite, recordRequest, storeCacheResult, type CacheResult } from "../shared/cache-miss.js";
 import { resolvePiAgentDir } from "../shared/pi-agent-dir.js";
 import { parseRemoteWsUrl } from "../shared/remote-machines.js";
 import {
@@ -577,9 +577,8 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
   let pendingReloadIdleSinceMs: number | null = null;
   const syncedUsageEntryIds = new Map<string, Set<string>>();
   const messageUsageEntryIds = new WeakMap<object, string>();
-  /** Prompt-cache results by usage entry id, so a later resync still carries them. */
-  const cacheResults = new Map<string, CacheResult>();
-  const MAX_CACHE_RESULTS = 1_000;
+  /** Prompt-cache results of messages whose entry id is not known yet. */
+  const messageCacheResults = new WeakMap<object, CacheResult>();
   let hubUsageCapability = false;
   const MAX_USAGE_SYNC_BATCH = 200;
 
@@ -664,7 +663,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     ctx: any,
     sessionId: string,
     entryId: string,
-    source: { provider?: unknown; model?: unknown; usage?: any; timestamp?: unknown; kind?: unknown },
+    source: { provider?: unknown; model?: unknown; usage?: any; timestamp?: unknown; kind?: unknown; message?: object },
   ): Record<string, unknown> | null {
     const usage = source.usage;
     if (!usage || typeof usage !== "object") return null;
@@ -710,7 +709,10 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     // Explicit `type: "usage"` entries carry their own kind (decision, cron,
     // etc.); message turns derive assistant/peer in the hub from `isPeer`.
     if (explicitKind) record.kind = explicitKind;
-    const cacheResult = cacheResults.get(entryId);
+    // Whichever event links the message to its entry first sends the record that the hub keeps.
+    const judged = source.message && messageCacheResults.get(source.message);
+    if (judged) storeCacheResult(sessionId, entryId, judged);
+    const cacheResult = judged ?? getCacheResult(sessionId, entryId);
     if (cacheResult) record.cacheResult = cacheResult;
     return record;
   }
@@ -755,6 +757,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
           model: entry.message.model,
           usage: entry.message.usage,
           timestamp: entry.message.timestamp ?? entry.timestamp,
+          message: entry.message,
         });
         if (record) records.push(record);
       } else if (entry.type === "usage" && entry.usage) {
@@ -2032,19 +2035,17 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     const sessionId = activeSessionId || resolveCtxSessionId(ctx);
     if (!sessionId) return;
     const cacheResult = trackCache(ctx, () => finishRequest(sessionId, message.usage));
+    if (cacheResult) messageCacheResults.set(message, cacheResult);
 
     const emitForEntry = (entryId: string): void => {
       if (!entryId) return;
-      if (cacheResult) {
-        if (cacheResults.size >= MAX_CACHE_RESULTS) cacheResults.delete(cacheResults.keys().next().value!);
-        cacheResults.set(entryId, cacheResult);
-      }
       messageUsageEntryIds.set(message, entryId);
       const record = buildUsageRecord(ctx, sessionId, entryId, {
         provider: message.provider,
         model: message.model,
         usage: message.usage,
         timestamp: message.timestamp,
+        message,
       });
       if (record) emitUsageRecord(ctx, sessionId, record);
     };
@@ -2089,6 +2090,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       model: message.model,
       usage: message.usage,
       timestamp: message.timestamp,
+      message,
     });
     if (record) emitUsageRecord(ctx, sessionId, record);
   });
