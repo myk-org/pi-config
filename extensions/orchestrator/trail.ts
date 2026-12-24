@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { acquireTokenFileLock } from "../shared/file-lock.js";
-import { REDIRECT_TOKEN, skipToCommandWord, unquotedSegments, type ShellSegment } from "./bash-policy.js";
+import { REDIRECT_TOKEN, skipToCommandWord, unquotedSegments } from "./bash-policy.js";
 import type { ExtensionAPI, ToolAnnotations } from "@earendil-works/pi-coding-agent";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 import { Type } from "typebox";
@@ -254,9 +254,6 @@ async function getCachedWiringAsync(root: string, logger: Logger = log): Promise
   }
 }
 
-function wiring(root: string, logger: Logger = log): TrailWiring | null {
-  return getCachedWiring(root, logger)?.graph ?? null;
-}
 export function trailNodes(root: string, logger: Logger = log): number {
   return getCachedWiring(root, logger)?.nodeCount ?? 0;
 }
@@ -906,7 +903,6 @@ function searchCommand(command: unknown, shell: ShellKind = "bash"): { binary: s
   const parsed = searchOperands(raw.slice(index + 1), binary, shell);
   return { binary, operands: parsed.operands, directories: [], patternFromFlag: parsed.patternFromFlag, unclosedQuote, failClosed: parsed.failClosed === true, recursive: parsed.recursive === true };
 }
-function searchBinary(command: unknown, shell: ShellKind = "bash"): string | null { return searchCommand(command, shell)?.binary ?? null; }
 /** `prefix` with exactly one trailing separator — `/` must not become `//`, which made every
  *  ancestor test against the filesystem root answer false. */
 function dirPrefix(directory: string): string {

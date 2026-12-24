@@ -139,7 +139,6 @@ let lastCronStatus: Record<string, unknown> | null = null;
 // the old `pi` is stale (assertActive throws). This ref is updated
 // on each extension factory call so event listeners always use the
 // current runtime.
-let currentPiEvents: any = null;
 
 function createSharedWsHubSocketAdapter(
   sharedClient: WsHubClient,
@@ -1540,7 +1539,6 @@ export function registerPidash(
   const rpcStatusIntervalMs = opts.rpcStatusIntervalMs ?? RPC_PERIODIC_STATUS_INTERVAL_MS;
   const spawnPidashDaemon = opts.spawnDaemonFn ?? spawnDaemon;
   const stopPidashDaemon = opts.stopDaemonFn ?? (() => killDaemon("pidash-server", debugLog));
-  currentPiEvents = pi.events;
 
   const getPidashPort = (ctx?: any): number => {
     if (explicitTestPort !== null) return explicitTestPort;
@@ -1606,7 +1604,6 @@ export function registerPidash(
   let lastStatusPollAt = 0;
   let gitStatusScanSeq = 0;
   let sessionEpoch = 0;
-  let lastSessionFile = "";
   let lastSessionUsageTotals: SessionUsageTotals | null = null;
   let lastLatestTokens: TokenUsage | undefined = undefined;
   let lastUsageCacheKey: {
@@ -3104,7 +3101,6 @@ export function registerPidash(
           ? rawProjectSlug
           : undefined;
       const currentSessionFile = ctx.sessionManager?.getSessionFile?.() || ctx.sessionFile || "";
-      lastSessionFile = currentSessionFile;
       const initialUsage = readSessionUsage(ctx);
       lastSessionUsageTotals = initialUsage.sessionUsageTotals;
       lastLatestTokens = initialUsage.latestTokens;
@@ -3839,7 +3835,6 @@ export function registerPidash(
         rpcIntervalMs: rpcStatusIntervalMs,
       });
       const nextSessionFile = switchCtx.sessionManager?.getSessionFile?.() || switchCtx.sessionFile || "";
-      lastSessionFile = nextSessionFile;
       const switchUsage = readSessionUsage(switchCtx);
       lastSessionUsageTotals = switchUsage.sessionUsageTotals;
       lastLatestTokens = switchUsage.latestTokens;

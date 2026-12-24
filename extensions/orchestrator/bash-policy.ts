@@ -9,13 +9,13 @@
 import { formatDecisionModelAttribution } from "../shared/decision-model.js";
 import { createLogger } from "../shared/logger.js";
 import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, readFileSync, realpathSync, mkdirSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { execFileSync, spawnSync } from "node:child_process";
 import * as path from "node:path";
 import { basename, dirname, join, resolve } from "node:path";
 import { isValidPeerContainerName } from "../coms/podman-peer-helpers.js";
-import { escapeRegExp, getProjectDataDir, realpathNearestExisting, sanitizeModelId } from "./utils.js";
+import { escapeRegExp, realpathNearestExisting, sanitizeModelId } from "./utils.js";
 import {
   type AgentOverrides,
   getGlobalSettingsPath,

@@ -20,7 +20,6 @@ import {
   parseBindAddress,
   resolveReachableUrl,
 } from "./lan-host.js";
-import { IMAGE_REPO } from "./podman-image-target.js";
 
 /** Minimum Pi version required for remote Podman peer images (matches `MIN_PI_VERSION` in `pi-version.ts`). */
 export const REMOTE_MIN_PI_VERSION = "1.11.0";
@@ -642,7 +641,6 @@ export function validateExplicitRemotePodmanImage(raw: string): { ok: true; valu
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const SAFE_HOST_RE = /^[A-Za-z0-9._:\[\]-]{1,253}$/;
 const SAFE_USER_RE = /^[A-Za-z0-9._-]{1,64}$/;
-const SAFE_CONTAINER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const FORBIDDEN_RAW_TOKEN_FIELDS = ["token", "plaintextToken", "rawToken", "bearerToken"] as const;
 
 const BUNDLE_EXCLUDED_DIRS = new Set([

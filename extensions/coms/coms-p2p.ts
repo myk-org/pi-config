@@ -15,7 +15,7 @@ import { Type } from "typebox";
 import { assertMinPiVersionOnLoad } from "../shared/pi-version.js";
 import { applyExtensionDefaults } from "./themeMap.js";
 import {
-	buildBundledContent, buildComsPeersPayload, ulid, hexFg, isValidHex, fallbackColor, comsParseYamlFrontmatter as parseFrontmatter, nowIso, abbreviateModel, findSystemPromptPath, readFrontmatterFromArgv, readTaskSummary, buildInboundContent, renderQueuePart, formatComsResponseText, formatComsResponseType, formatComsResponseBody, formatComsResponseContent, stripComsResponsePrefix, formatComsInboundType, sanitizeComsName, createComsInboundTasks, isWsHubUnavailableError, WsHubHttpAuthError, shouldAnnouncePeerLeft, FALLBACK_PALETTE, type TasksSummary, insertInboundByPriority, shouldAcceptSteer, summarizeBroadcast, selectSenderBundle, isPeerTaskCreator, isPeerCardActive, countUnfinishedComsOriginTasks, type BroadcastTargetResult, resolvePromptOrigin, receivedPromptOrigin, type PromptOrigin, loadPitasks, summarizeTaskList, getComsOriginTask, getComsOriginTasks,
+	buildBundledContent, buildComsPeersPayload, ulid, hexFg, isValidHex, fallbackColor, nowIso, abbreviateModel, readFrontmatterFromArgv, readTaskSummary, buildInboundContent, renderQueuePart, formatComsResponseType, formatComsResponseBody, formatComsResponseContent, stripComsResponsePrefix, formatComsInboundType, sanitizeComsName, createComsInboundTasks, isWsHubUnavailableError, WsHubHttpAuthError, shouldAnnouncePeerLeft, type TasksSummary, insertInboundByPriority, shouldAcceptSteer, summarizeBroadcast, selectSenderBundle, isPeerTaskCreator, isPeerCardActive, countUnfinishedComsOriginTasks, type BroadcastTargetResult, resolvePromptOrigin, receivedPromptOrigin, type PromptOrigin, loadPitasks, summarizeTaskList, getComsOriginTask, getComsOriginTasks,
 	COMS_INBOUND_CUSTOM_TYPE, COMS_RESPONSE_CUSTOM_TYPE, COMS_PEER_JOINED_CUSTOM_TYPE, COMS_PEER_LEFT_CUSTOM_TYPE, COMS_PEER_STALLED_CUSTOM_TYPE,
 	type ComsInboundDetails, type ComsResponseDetails, type ComsPeerEventDetails, type ComsPeerCard,
 } from "./coms-shared.js";
@@ -691,13 +691,6 @@ interface TaskManageEnvelope extends Envelope {
 	fields?: any;
 }
 
-interface PresenceEnvelope extends Envelope {
-	type: "presence";
-	status: "leaving";
-	sender_name: string;
-	/** Optional shutdown reason (e.g. `"reload"`) so peers distinguish expected reloads from crashes (#1682). */
-	reason?: string;
-}
 
 /** #924 §6: mid-turn progress signal from the peer processing our prompt.
  *  msg_id references the ORIGINAL prompt's msg_id — it never fulfills the
@@ -2197,11 +2190,6 @@ export function createComsPeerRuntime(
 			const workload = ownWorkload();
 			const busy = processingInbound || isAgentBusy(busyCtx ?? ctx);
 			syncContainerBusyMarker(busy);
-			const containerName = (process.env.PI_COMS_CONTAINER_NAME || "").trim() || undefined;
-			const hostPidParsed = Number.parseInt((process.env.PI_COMS_HOST_PID || "").trim(), 10);
-			const hostPid = Number.isInteger(hostPidParsed) && hostPidParsed > 0 ? hostPidParsed : undefined;
-			const instanceId = (process.env.PI_COMS_INSTANCE_ID || "").trim() || undefined;
-			const effectivePid = hostPid ?? (containerName ? 0 : process.pid);
 			const liveProvider = (typeof ctx?.model?.provider === "string" && ctx.model.provider.trim() ? ctx.model.provider.trim() : undefined) ?? identity.provider;
 			const ctxPct = Math.round(ctx?.getContextUsage?.()?.percent ?? 0);
 			const queueDepth = getPendingInboundCount();

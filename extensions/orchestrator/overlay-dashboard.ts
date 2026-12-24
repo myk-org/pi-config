@@ -48,8 +48,6 @@ import {
   type TooltipContent,
 } from "../shared/tui-tooltip.js";
 import {
-  bulkRemove,
-  bulkResultMessage,
   enterAction,
   reconcileSelection,
   selectionIndexFor,

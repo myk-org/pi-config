@@ -381,7 +381,6 @@ async function run(config: RunConfig): Promise<void> {
     delete status.tool;
   }
 
-  const endedAt = Date.now();
 
   let effectiveExitCode = exitCode;
   let terminalFailure = lastStopReason === "error" || lastStopReason === "aborted";
