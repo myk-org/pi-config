@@ -83,6 +83,7 @@ if (!((globalThis as any).__piConfigSessionId) && process.env.__PI_CONFIG_SESSIO
 }
 
 export function setGlobalSessionId(id: string): void {
+  if ((globalThis as any).__piConfigSessionId !== id) getLiveLogs().files.clear();
   process.env[SESSION_ID_ENV_KEY] = id;
   (globalThis as any).__piConfigSessionId = id;
   flushPendingLogLines();
@@ -338,7 +339,7 @@ export function readLogLimits(): LogLimits {
   return parseLogLimits((key) => {
     const def = SETTINGS_KEYS[key];
     const env = def.env ? process.env[def.env] : undefined;
-    return env !== undefined && env !== "" ? env : (global[key] ?? def.default);
+    return env !== undefined && env !== "" ? env : key in global ? global[key] : def.default;
   });
 }
 
@@ -391,7 +392,44 @@ function rotateIfFull(filePath: string, bytes: number): void {
   }
 }
 
+/** Well below the day after which the sweep takes a file for abandoned. */
+const LIVE_LOG_TOUCH_MS = 6 * 60 * 60 * 1000;
+interface LiveLogs {
+  files: Set<string>;
+  timer?: ReturnType<typeof setInterval>;
+}
+const LIVE_LOGS_SYMBOL = Symbol.for("pi-config.liveLogs");
+
+/** Logs this process wrote in the current session, shared by all copies of this module. */
+function getLiveLogs(): LiveLogs {
+  const host = globalThis as { [LIVE_LOGS_SYMBOL]?: LiveLogs };
+  return (host[LIVE_LOGS_SYMBOL] ??= { files: new Set() });
+}
+
+/** Refresh the timestamps of this session's logs, so the sweep never takes an idle one for abandoned. */
+export function touchLiveLogs(): void {
+  const { files } = getLiveLogs();
+  const now = new Date();
+  for (const file of files) {
+    try {
+      fs.utimesSync(file, now, now);
+    } catch (err) {
+      files.delete(file);
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") recordWriteError(err);
+    }
+  }
+}
+
+function trackLiveLog(filePath: string): void {
+  const live = getLiveLogs();
+  live.files.add(filePath);
+  if (live.timer) return;
+  live.timer = setInterval(touchLiveLogs, LIVE_LOG_TOUCH_MS);
+  live.timer.unref?.();
+}
+
 function appendLine(filePath: string, line: string, testRoot?: string): void {
+  trackLiveLog(filePath);
   rotateIfFull(filePath, Buffer.byteLength(line));
   // Fast path: append directly; only mkdirSync on ENOENT so mid-process dir
   // deletions still recover without a stale dir cache or per-write mkdir syscalls.

@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { clearLogRotationState, getPiLogPath, readLogLimits, setGlobalSessionId, writeFileLogLine } from "../../../extensions/shared/file-logger.js";
+import { clearLogRotationState, getPiLogPath, readLogLimits, setGlobalSessionId, touchLiveLogs, writeFileLogLine } from "../../../extensions/shared/file-logger.js";
+import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.js";
 import { parseSize } from "../../../extensions/shared/log-limits.js";
 import { readLastLogSweep, runDailyLogSweep, sweepLogs } from "../../../extensions/shared/log-retention.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -53,12 +54,37 @@ describe("log limits", () => {
   });
 });
 
+describe("log limits from the settings file", () => {
+  afterEach(() => {
+    setGlobalSettingsPath(null);
+    clearSettingsCache();
+  });
+
+  it("treats null as invalid, not as the default", () => {
+    for (const key of ENV) delete process.env[key];
+    const file = path.join(dir, "settings.json");
+    fs.writeFileSync(file, JSON.stringify({ logs_retention_days: null, logs_max_size: null, log_max_file_size: null }));
+    setGlobalSettingsPath(file);
+    clearSettingsCache();
+    assert.deepEqual(readLogLimits(), {
+      ...OFF,
+      invalid: ["logs_retention_days", "logs_max_size", "log_max_file_size"],
+    });
+  });
+});
+
 describe("sweepLogs", () => {
   it("deletes files past the retention age and their empty directories", async () => {
     write("a/old/main.log", 10, 15);
     const recent = write("a/new/main.log", 10, 13);
     await sweepLogs(dir, { ...OFF, retentionDays: 14 }, NOW);
     assert.deepEqual([fs.existsSync(path.join(dir, "a/old")), fs.existsSync(recent)], [false, true]);
+  });
+
+  it("keeps an empty logger directory that a daemon created once", async () => {
+    write("coms-peers/old.log", 10, 15);
+    await sweepLogs(dir, { ...OFF, retentionDays: 14 }, NOW);
+    assert.deepEqual(fs.readdirSync(path.join(dir, "coms-peers")), []);
   });
 
   it("deletes oldest first until the total fits", async () => {
@@ -93,6 +119,28 @@ describe("sweepLogs", () => {
     assert.deepEqual([fs.readFileSync(file, "utf-8"), fs.statSync(`${file}.1`).size], ["next", 60]);
   });
 
+  it("loses no line written while a file is trimmed", async () => {
+    const file = write("a/daemon.log", 8 * 1024 * 1024, 0);
+    const handle = fs.openSync(file, "a");
+    let running = true;
+    let written = 0;
+    const writer = (async () => {
+      while (running) {
+        fs.writeSync(handle, `line ${written++}\n`);
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    })();
+    try {
+      await sweepLogs(dir, { ...OFF, maxFileBytes: 4 * 1024 * 1024 }, NOW);
+    } finally {
+      running = false;
+      await writer;
+      fs.closeSync(handle);
+    }
+    const text = fs.readFileSync(`${file}.1`, "utf-8") + fs.readFileSync(file, "utf-8");
+    assert.equal(text.replace(/^x+/, ""), Array.from({ length: written }, (_, i) => `line ${i}\n`).join(""));
+  });
+
   it("never follows a symlink out of the directory", async () => {
     const outside = path.join(makeTempDir("log-outside-"), "keep.log");
     fs.writeFileSync(outside, "keep");
@@ -118,6 +166,15 @@ describe("runDailyLogSweep", () => {
     const third = await runDailyLogSweep({ logsDir: dir, now: NOW + DAY });
     assert.deepEqual([first.status, second.status, third.status], ["swept", "skipped", "swept"]);
     assert.equal((await readLastLogSweep(dir))?.at, NOW + DAY);
+  });
+
+  it("does not write its state through a symlink", async () => {
+    const outside = path.join(makeTempDir("log-state-"), "keep.json");
+    fs.writeFileSync(outside, "keep");
+    fs.symlinkSync(outside, path.join(dir, ".sweep.json"));
+    write("a/old.log", 10, 100);
+    await runDailyLogSweep({ logsDir: dir, now: NOW });
+    assert.equal(fs.readFileSync(outside, "utf-8"), "keep");
   });
 
   it("deletes nothing when every value is invalid", async () => {
@@ -153,6 +210,14 @@ describe("log rotation", () => {
     assert.ok(fs.statSync(file).size <= 1024);
     assert.ok(fs.statSync(`${file}.1`).size <= 1024);
     assert.deepEqual(fs.readdirSync(path.dirname(file)).sort(), ["main.log", "main.log.1"]);
+  });
+
+  it("keeps the log of a live session that has been idle for weeks", async () => {
+    const file = writeLines(1);
+    fs.utimesSync(file, new Date(0), new Date(0));
+    touchLiveLogs();
+    await sweepLogs(path.dirname(path.dirname(path.dirname(file))), { retentionDays: 14, maxBytes: 1, maxFileBytes: 0 });
+    assert.equal(fs.existsSync(file), true);
   });
 
   it("does not rotate when disabled", () => {

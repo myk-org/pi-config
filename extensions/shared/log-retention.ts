@@ -4,10 +4,10 @@
  * timestamp keep it to one run a day per machine.
  *
  * Safe while other processes are logging: `file-logger.ts` reopens its file for every line, so
- * a deleted log is simply created again. Files written in the last day are never deleted for
- * size. Symlinks are never followed.
+ * a deleted log is simply created again. It also refreshes the timestamps of a live session's
+ * logs, so files touched in the last day are never deleted. Symlinks are never followed.
  */
-import { constants, type Dirent, type Stats } from "node:fs";
+import { constants, fstatSync, ftruncateSync, readSync, writeSync, type Dirent, type Stats } from "node:fs";
 import { promises as fsp } from "node:fs";
 import * as path from "node:path";
 import { acquireMtimeFileLock } from "./file-lock.js";
@@ -107,11 +107,19 @@ async function trimFile(file: LogFile, maxBytes: number): Promise<boolean> {
           await target.write(buffer, 0, bytesRead);
           position += bytesRead;
         }
+        // A daemon may have written meanwhile. Copy those lines and empty the file in one
+        // synchronous step, which leaves other processes almost no time to write in between.
+        for (let last = fstatSync(source.fd).size; position < last; ) {
+          const bytesRead = readSync(source.fd, buffer, 0, Math.min(buffer.length, last - position), position);
+          if (bytesRead === 0) break;
+          writeSync(target.fd, buffer, 0, bytesRead);
+          position += bytesRead;
+        }
+        ftruncateSync(source.fd, 0);
       } finally {
         await target.close();
       }
       await fsp.rename(partial, backup);
-      await source.truncate(0);
     } finally {
       await source.close();
     }
@@ -177,8 +185,10 @@ export async function sweepLogs(
   }
 
   if (deleted > 0) {
-    // rmdir only removes empty directories; the logger recreates one it still needs.
-    for (const dir of dirs.reverse()) await fsp.rmdir(dir).catch(() => {});
+    // rmdir only removes empty directories. Keep `logs/<name>`: a daemon creates it only once.
+    for (const dir of dirs.reverse()) {
+      if (path.dirname(dir) !== logsDir) await fsp.rmdir(dir).catch(() => {});
+    }
   }
 
   return {
@@ -200,6 +210,15 @@ export async function readLastLogSweep(logsDir: string = getPiLogsDir()): Promis
   } catch {
     return null;
   }
+}
+
+/** Replace the state file by rename, so an existing link is never written through. */
+async function writeSweepState(logsDir: string, result: LogSweepResult): Promise<void> {
+  const target = path.join(logsDir, STATE_FILE);
+  const partial = `${target}.tmp`;
+  await fsp.rm(partial, { force: true });
+  await fsp.writeFile(partial, JSON.stringify(result), { mode: 0o600, flag: "wx" });
+  await fsp.rename(partial, target);
 }
 
 /** Sweep unless one already ran in the last day. Never throws. */
@@ -233,7 +252,7 @@ export async function runDailyLogSweep(
       const started = Date.now();
       const result = await sweepLogs(logsDir, limits, now);
       if (opts.now !== undefined) result.at = opts.now;
-      await fsp.writeFile(path.join(logsDir, STATE_FILE), JSON.stringify(result), { mode: 0o600 });
+      await writeSweepState(logsDir, result);
       log.info("log_sweep", { ...result, elapsedMs: Date.now() - started });
       return { status: "swept", result };
     } finally {
