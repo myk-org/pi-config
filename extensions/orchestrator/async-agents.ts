@@ -438,7 +438,9 @@ function currentBuildFile(moduleDir: string, fileName: string): string | null {
     log.info("using_updated_build", { fileName, buildId });
     return file;
   } catch (e: any) {
-    log.debug("updated_build_unavailable", { fileName, error: e?.message });
+    // No file: this is no packaged install. Anything else means the update left a broken one.
+    const level = e?.code === "ENOENT" ? "debug" : "warn";
+    log[level]("updated_build_unavailable", { fileName, error: e?.message });
     return null;
   }
 }
