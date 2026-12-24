@@ -12,6 +12,9 @@ export const REQUIRE_BEFORE_WORK_KEY = "require-before-work";
 export const FRONTMATTER_CHUNK_BYTES = 8_192;
 export const FRONTMATTER_MAX_BYTES = 262_144;
 
+/** `require-before-work` gate mode: broad work gate, PR/issue publishing gate, or no gate. */
+export type RequireBeforeWorkMode = "work" | "pr" | null;
+
 const FRONTMATTER_START_RE = /^\uFEFF?---\r?\n/;
 const FRONTMATTER_RE = /^\uFEFF?---\r?\n(?:([\s\S]*?)\r?\n)?---(?:\r?\n|$)/;
 const REQUIRE_BEFORE_WORK_LINE_RE = /^require-before-work[ \t]*:[ \t]*(.*)$/;
@@ -71,40 +74,54 @@ export function readFrontmatterBlock(filePath: string): string {
   }
 }
 
-function parseRequireBeforeWorkValue(rawValue: string): boolean {
+function parseRequireBeforeWorkModeValue(rawValue: string): RequireBeforeWorkMode {
   const trimmed = rawValue.trim();
-  if (!trimmed) return false;
+  if (!trimmed) return null;
 
+  let value: string;
   if (trimmed.startsWith('"') || trimmed.startsWith("'")) {
     const quoted = QUOTED_VALUE_RE.exec(trimmed);
-    if (!quoted) return false;
-    const inner = quoted[1] ?? quoted[2] ?? "";
-    return inner.toLowerCase() === "true";
+    if (!quoted) return null;
+    value = (quoted[1] ?? quoted[2] ?? "").toLowerCase();
+  } else {
+    if (trimmed.startsWith("#")) return null;
+    value = trimmed.replace(/[ \t]+#.*$/, "").trim().toLowerCase();
   }
 
-  if (trimmed.startsWith("#")) return false;
-  const unquoted = trimmed.replace(/[ \t]+#.*$/, "").trim();
-  return unquoted.toLowerCase() === "true";
+  if (value === "true" || value === "work") return "work";
+  if (value === "pr") return "pr";
+  return null;
+}
+
+/**
+ * Parse YAML frontmatter and return the `require-before-work` gate mode
+ * (column-0, case-insensitive; last matching key wins):
+ * - `true` / `work` → `"work"` (broad work gate)
+ * - `pr` → `"pr"` (PR/issue publishing gate)
+ * - absent / `false` / invalid → `null`
+ */
+export function parseRequireBeforeWorkMode(content: string): RequireBeforeWorkMode {
+  const match = FRONTMATTER_RE.exec(content);
+  if (!match) return null;
+
+  const frontmatterBody = match[1];
+  if (!frontmatterBody) return null;
+
+  let mode: RequireBeforeWorkMode = null;
+  for (const line of frontmatterBody.split(/\r?\n/)) {
+    const kv = REQUIRE_BEFORE_WORK_LINE_RE.exec(line);
+    if (!kv) continue;
+    mode = parseRequireBeforeWorkModeValue(kv[1]!);
+  }
+  return mode;
 }
 
 /**
  * Parse YAML frontmatter and return whether column-0 `require-before-work`
- * evaluates to `true` (case-insensitive; last matching key wins).
+ * selects any gate (`true`/`work` or `pr`; last matching key wins).
  */
 export function hasRequireBeforeWork(content: string): boolean {
-  const match = FRONTMATTER_RE.exec(content);
-  if (!match) return false;
-
-  const frontmatterBody = match[1];
-  if (!frontmatterBody) return false;
-
-  let required = false;
-  for (const line of frontmatterBody.split(/\r?\n/)) {
-    const kv = REQUIRE_BEFORE_WORK_LINE_RE.exec(line);
-    if (!kv) continue;
-    required = parseRequireBeforeWorkValue(kv[1]!);
-  }
-  return required;
+  return parseRequireBeforeWorkMode(content) !== null;
 }
 
 /**

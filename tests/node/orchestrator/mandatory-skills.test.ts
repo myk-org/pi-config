@@ -9,13 +9,17 @@ import fs from "node:fs";
 import path from "node:path";
 
 import {
+  clearMandatorySkillsReloadState,
   formatMandatorySkillBlockReason,
   hasRequireBeforeWork,
   intervalsCoverRange,
   invalidateMandatorySkillsCache,
-  isReadOnlyBashCommand,
+  isPrWorkStartingBashCommand,
+  isPrWorkStartingTaskText,
   isSkillRequireBeforeWork,
+  isWorkStartingBashCommand,
   mergeLineIntervals,
+  parseRequireBeforeWorkMode,
   readFrontmatterBlock,
   registerMandatorySkills,
 } from "../../../extensions/orchestrator/mandatory-skills.js";
@@ -24,9 +28,10 @@ import {
   getSkillInstructionLineRange,
 } from "../../../extensions/shared/skill-frontmatter.js";
 import { getPiLogPath, setLogLevelPin } from "../../../extensions/shared/file-logger.js";
+import { checkDelegatedTaskGuard, setDelegatedTaskGuard } from "../../../extensions/shared/delegated-task-guard.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
-import { withSubagentChildEnv } from "../helpers/subagent-env.js";
+import { withSubagentChildEnv, withSupervisedComsPeerEnv } from "../helpers/subagent-env.js";
 
 const cleanups: Array<() => void> = [];
 
@@ -53,6 +58,10 @@ function writeSkill(root: string, name: string, content: string): string {
 
 function requiredSkillContent(name: string): string {
   return `---\nname: ${name}\ndescription: Generic required skill\nrequire-before-work: true\n---\n\n# ${name}\n`;
+}
+
+function requiredPrSkillContent(name: string): string {
+  return `---\nname: ${name}\ndescription: PR-scoped required skill\nrequire-before-work: pr\n---\n\n# ${name}\n`;
 }
 
 function plainSkillContent(name: string): string {
@@ -121,7 +130,8 @@ function createMockPi(getCommandsImpl?: () => unknown[]) {
 
 function registerParent(pi: any): void {
   withSubagentChildEnv(undefined, () => {
-    registerMandatorySkills(pi);
+    const mandatory = registerMandatorySkills(pi);
+    mandatory.registerSkillReadTracking();
   });
 }
 
@@ -146,6 +156,8 @@ function inTempLogHome(sid: string, body: (home: string) => void): void {
 afterEach(() => {
   while (cleanups.length > 0) cleanups.pop()!();
   invalidateMandatorySkillsCache();
+  clearMandatorySkillsReloadState();
+  setDelegatedTaskGuard(null);
 });
 
 // ── Frontmatter parsing ─────────────────────────────────────────────────────
@@ -156,6 +168,11 @@ describe("hasRequireBeforeWork", () => {
       ["lowercase true", "---\nname: team-workflow\nrequire-before-work: true\n---\n", true],
       ["Titlecase True", "---\nname: team-workflow\nrequire-before-work: True\n---\n", true],
       ["uppercase TRUE", "---\nname: team-workflow\nrequire-before-work: TRUE\n---\n", true],
+      ["work mode", "---\nname: team-workflow\nrequire-before-work: work\n---\n", true],
+      ["pr mode", "---\nname: team-workflow\nrequire-before-work: pr\n---\n", true],
+      ["quoted pr mode", '---\nname: team-workflow\nrequire-before-work: "pr"\n---\n', true],
+      ["pr with trailing comment", "---\nname: team-workflow\nrequire-before-work: pr # PR only\n---\n", true],
+      ["invalid mode", "---\nname: team-workflow\nrequire-before-work: maybe\n---\n", false],
       ["double-quoted true", '---\nname: team-workflow\nrequire-before-work: "true"\n---\n', true],
       ["single-quoted true", "---\nname: team-workflow\nrequire-before-work: 'true'\n---\n", true],
       ["unquoted trailing # comment", "---\nname: team-workflow\nrequire-before-work: true # enforce\n---\n", true],
@@ -178,6 +195,26 @@ describe("hasRequireBeforeWork", () => {
 
     for (const [label, content, expected] of cases) {
       assert.equal(hasRequireBeforeWork(content), expected, `case: ${label}`);
+    }
+  });
+});
+
+describe("parseRequireBeforeWorkMode", () => {
+  it("returns work, pr, or null for valid and invalid frontmatter values", () => {
+    const cases: ReadonlyArray<[string, string, "work" | "pr" | null]> = [
+      ["true", "---\nrequire-before-work: true\n---\n", "work"],
+      ["work", "---\nrequire-before-work: work\n---\n", "work"],
+      ["quoted work", '---\nrequire-before-work: "WORK"\n---\n', "work"],
+      ["pr", "---\nrequire-before-work: pr\n---\n", "pr"],
+      ["quoted pr", "---\nrequire-before-work: 'PR'\n---\n", "pr"],
+      ["false", "---\nrequire-before-work: false\n---\n", null],
+      ["invalid", "---\nrequire-before-work: maybe\n---\n", null],
+      ["absent", "---\nname: team-workflow\n---\n", null],
+      ["last key wins", "---\nrequire-before-work: pr\nrequire-before-work: true\n---\n", "work"],
+    ];
+
+    for (const [label, content, expected] of cases) {
+      assert.equal(parseRequireBeforeWorkMode(content), expected, `case: ${label}`);
     }
   });
 });
@@ -412,8 +449,10 @@ describe("registerMandatorySkills", () => {
     const lifecycleEvents: ReadonlyArray<[string, Record<string, unknown>]> = [
       ["session_compact", {}],
       ["session_start", {}],
+      ["session_start", { reason: "startup" }],
       ["session_start", { reason: "resume" }],
       ["session_start", { reason: "new" }],
+      ["session_start", { reason: "fork" }],
       ["session_tree", {}],
       ["session_shutdown", {}],
     ];
@@ -436,6 +475,86 @@ describe("registerMandatorySkills", () => {
         `expected re-blocked after ${eventName} (${JSON.stringify(payload)})`,
       );
     }
+  });
+
+  it("preserves loaded skills and read intervals across reload session_shutdown/session_start", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const multiLineSkill = [
+      "---",
+      "name: team-workflow",
+      "require-before-work: true",
+      "---",
+      "",
+      "# Team Workflow",
+      "Step 1: Inspect changes.",
+      "Step 2: Run unit tests.",
+      "Step 3: Verify docs.",
+    ].join("\n");
+    const skillPath = writeSkill(skillsRoot, "team-workflow", multiLineSkill);
+    const makePi = () => createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
+    const first = makePi();
+    registerParent(first.pi);
+
+    // First chunk covers lines 1-4; body starts at line 6, so gate stays locked.
+    first.emit("tool_call", { toolName: "read", toolCallId: "r-pre-1", input: { path: skillPath, offset: 1, limit: 4 } }, { cwd });
+    first.emit(
+      "tool_result",
+      { toolName: "read", toolCallId: "r-pre-1", input: { path: skillPath, offset: 1, limit: 4 }, isError: false },
+      { cwd },
+    );
+    assert.equal(first.emit("tool_call", { toolName: "edit", toolCallId: "tc-pre-1", input: { path: "src/a.ts" } }, { cwd })?.block, true);
+
+    // Deploy reload tears down the old runtime; a new registration must restore
+    // the partial read interval from the reload snapshot.
+    first.emit("session_shutdown", { reason: "reload" }, { cwd });
+    const second = makePi();
+    registerParent(second.pi);
+    second.emit("session_start", { reason: "reload" }, { cwd });
+    assert.equal(second.emit("tool_call", { toolName: "edit", toolCallId: "tc-pre-2", input: { path: "src/a.ts" } }, { cwd })?.block, true);
+
+    // Reading the remaining lines completes coverage without re-reading lines 1-4.
+    second.emit("tool_call", { toolName: "read", toolCallId: "r-post", input: { path: skillPath, offset: 5, limit: 10 } }, { cwd });
+    second.emit(
+      "tool_result",
+      { toolName: "read", toolCallId: "r-post", input: { path: skillPath, offset: 5, limit: 10 }, isError: false },
+      { cwd },
+    );
+    assert.equal(second.emit("tool_call", { toolName: "edit", toolCallId: "tc-post", input: { path: "src/a.ts" } }, { cwd }), undefined);
+
+    // A second reload restores the fully-loaded state into a third runtime.
+    second.emit("session_shutdown", { reason: "reload" }, { cwd });
+    const third = makePi();
+    registerParent(third.pi);
+    third.emit("session_start", { reason: "reload" }, { cwd });
+    assert.equal(third.emit("tool_call", { toolName: "edit", toolCallId: "tc-post-reload", input: { path: "src/a.ts" } }, { cwd }), undefined);
+  });
+
+  it("skips handler registration inside PI_COMS_SUPERVISED_PEER=1", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "team-workflow", requiredSkillContent("team-workflow"));
+    const { pi, handlers, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
+
+    withSupervisedComsPeerEnv("1", () => {
+      registerMandatorySkills(pi);
+    });
+
+    assert.equal(handlers.size, 0);
+    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "tc-peer", input: { path: "src/a.ts" } }, { cwd }), undefined);
+  });
+
+  it("skips tool_call enforcement when PI_COMS_SUPERVISED_PEER=1 is set at call time", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "team-workflow", requiredSkillContent("team-workflow"));
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
+    registerParent(pi);
+
+    assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "tc-main", input: { path: "src/a.ts" } }, { cwd })?.block, true);
+
+    let peerResult: unknown = "unset";
+    withSupervisedComsPeerEnv("1", () => {
+      peerResult = emit("tool_call", { toolName: "edit", toolCallId: "tc-peer-call", input: { path: "src/a.ts" } }, { cwd });
+    });
+    assert.equal(peerResult, undefined);
   });
 
   it("skips handler registration inside PI_SUBAGENT_CHILD=1", () => {
@@ -510,108 +629,280 @@ describe("registerMandatorySkills", () => {
     });
   });
 
-  // ── Qodo #1: Mutating vs Read-Only Bash ──────────────────────────────────
+  // ── Positive work-starting bash gate ─────────────────────────────────────
 
-  it("blocks mutating bash commands while mandatory skill is unread", () => {
+  it("blocks work-starting bash commands while mandatory skill is unread", () => {
     const { cwd, skillsRoot } = makeProject();
     const skillPath = writeSkill(skillsRoot, "team-workflow", requiredSkillContent("team-workflow"));
     const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
     registerParent(pi);
 
     const blocked = [
-      "echo x > src/app.ts",
-      "touch src/app.ts",
-      "git commit -m test",
-      "echo hi >> out.txt",
-      "echo hi >| out.txt",
-      "echo hi &> out.txt",
-      "git status > /dev/null.txt",
-      "cat a.txt | tee b.txt",
-      "rm -f old.txt",
-      "git branch new-branch",
-      "git branch -d old-branch",
-      "git tag v1.0.0",
-      "git remote add origin https://example.com/repo.git",
-      "git config user.name foo",
-      "find . -name '*.tmp' -delete",
-      "find . -exec rm {} +",
-      "sed -i 's/a/b/' file.ts",
-      "sed -Ei 's/a/b/' file.ts",
-      "sed --in-place=.bak 's/a/b/' file.ts",
+      "gh issue create --title bug",
       "gh pr create --title test",
-      "gh api -X POST repos/org/repo/issues",
-      "gh api repos/org/repo/issues -f title=hi",
-      "bash -c 'ls'",
-      "eval 'ls'",
-      "find . | xargs rm",
-      "echo $(touch pwned)",
-      "cat <(rm -rf /tmp/x)",
-      "cat >(cat > out.txt)",
-      "rg --pre touch pattern file",
-      "git diff --output=out.patch",
-      "tree -o out.txt",
-      "git -c core.pager='touch pwned' status",
-      "uniq in.txt out.txt",
-      "sort --compress-program=sh in.txt",
-      "npm test",
+      "glab issue create --title bug",
+      "glab mr create --title test",
+      "git checkout -b fix/x",
+      "git checkout -B fix/x",
+      "git checkout --orphan empty",
+      "git -C /repo switch -c feat/x",
+      "git switch -C feat/x",
+      "git switch --create feat/x",
+      "git switch --force-create feat/x",
+      "git switch --orphan empty",
+      "git worktree add ../wt -b feat/x",
+      'git commit -m "x"',
+      "git push",
+      'git status && git commit -m "x"',
+      "rtk git push",
+      "echo $(git commit -m x)",
     ];
     for (const command of blocked) {
-      const res = emit("tool_call", { toolName: "bash", toolCallId: "tc-mut", input: { command } }, { cwd });
-      assert.equal(res?.block, true, `expected mutating bash blocked: ${command}`);
+      const res = emit("tool_call", { toolName: "bash", toolCallId: "tc-work", input: { command } }, { cwd });
+      assert.equal(res?.block, true, `expected work-starting bash blocked: ${command}`);
     }
   });
 
-  it("allows read-only bash commands while mandatory skill is unread", () => {
+  it("allows non-work bash commands while mandatory skill is unread", () => {
     const { cwd, skillsRoot } = makeProject();
     const skillPath = writeSkill(skillsRoot, "team-workflow", requiredSkillContent("team-workflow"));
     const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
     registerParent(pi);
 
     const allowed = [
-      "ls",
+      "which rex && rex --help",
+      "rex sessions",
+      "rex api list",
+      "rex split --direction right",
+      'rg -n "SLOTS|dream" extensions/ | head -n 5',
+      "rg 'a|b;c&d' file",
+      "rtk gain --project --format json",
+      "uv run pytest",
+      "podman ps",
+      "kubectl get pods",
       "git status",
-      "rg foo",
-      "git log -n 5 --oneline",
-      "git -C . --no-pager diff --stat",
-      "git branch --show-current 2>/dev/null",
-      "git tag -l 'v*'",
-      "git remote -v",
-      "git config --get user.name",
-      "rg -n foo src/ | head -n 20",
-      "rtk git status >/dev/null 2>&1",
-      "env FOO=1 timeout 5 ls -la",
+      'git log --grep="git commit"',
+      'echo "gh issue create"',
+      "gh issue create --help",
+      "git checkout main",
+      "git switch main",
+      "git worktree list",
       "gh pr view 123",
-      "gh api -X GET repos/org/repo/pulls",
-      "find . -maxdepth 2 -name '*.ts'",
-      "sed -n '1,10p' README.md",
-      "echo 'hello > world'",
-      "echo $(git rev-parse --short HEAD)",
+      "glab mr list",
     ];
     for (const command of allowed) {
-      const res = emit("tool_call", { toolName: "bash", toolCallId: "tc-ro", input: { command } }, { cwd });
-      assert.equal(res, undefined, `expected read-only bash allowed: ${command}`);
+      const res = emit("tool_call", { toolName: "bash", toolCallId: "tc-allow", input: { command } }, { cwd });
+      assert.equal(res, undefined, `expected non-work bash allowed: ${command}`);
     }
   });
 
-  it("unlocks mutating bash commands after mandatory skill is read", () => {
+  it("unlocks work-starting bash commands after mandatory skill is read", () => {
     const { cwd, skillsRoot } = makeProject();
     const skillPath = writeSkill(skillsRoot, "team-workflow", requiredSkillContent("team-workflow"));
     const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
     registerParent(pi);
 
     assert.equal(
-      emit("tool_call", { toolName: "bash", toolCallId: "tc-before", input: { command: "touch src/app.ts" } }, { cwd })?.block,
+      emit("tool_call", { toolName: "bash", toolCallId: "tc-before", input: { command: 'git commit -m "x"' } }, { cwd })?.block,
       true,
     );
 
     emit("tool_call", { toolName: "read", toolCallId: "rc-full", input: { path: skillPath } }, { cwd });
     emit("tool_result", { toolName: "read", toolCallId: "rc-full", input: { path: skillPath }, isError: false }, { cwd });
 
-    for (const command of ["touch src/app.ts", "echo x > src/app.ts", "git commit -m test", "rg --pre touch pattern file", "git diff --output=out.patch", "tree -o out.txt"]) {
+    for (const command of [
+      "gh issue create --title bug",
+      "gh pr create --title test",
+      "glab issue create --title bug",
+      "glab mr create --title test",
+      "git checkout -b fix/x",
+      "git -C /repo switch -c feat/x",
+      "git worktree add ../wt -b feat/x",
+      'git commit -m "x"',
+      "git push",
+      "rtk git push",
+    ]) {
       assert.equal(
         emit("tool_call", { toolName: "bash", toolCallId: "tc-after", input: { command } }, { cwd }),
         undefined,
         `expected unlocked bash command: ${command}`,
+      );
+    }
+  });
+
+  it("allows generic work-starting tools while a pr-mode skill is unread", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "pr-workflow", requiredPrSkillContent("pr-workflow"));
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("pr-workflow", skillPath)]);
+    registerParent(pi);
+
+    for (const toolName of ["edit", "write", "subagent", "TaskCreate", "TaskBulkCreate"]) {
+      const input =
+        toolName === "subagent"
+          ? { agent: "worker", task: "x" }
+          : toolName === "write"
+            ? { path: "src/a.ts", content: "export {};\n" }
+            : { path: "src/a.ts" };
+      assert.equal(
+        emit("tool_call", { toolName, toolCallId: `tc-pr-${toolName}`, input }, { cwd }),
+        undefined,
+        `${toolName} should not be blocked by a pr-mode skill`,
+      );
+    }
+  });
+
+  it("blocks only PR/issue publishing bash commands while a pr-mode skill is unread", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "pr-workflow", requiredPrSkillContent("pr-workflow"));
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("pr-workflow", skillPath)]);
+    registerParent(pi);
+
+    const blocked = [
+      "gh issue create --title bug",
+      "gh issue new --title bug",
+      "gh pr create --title fix",
+      "gh pr new --title fix",
+      "gh pr merge 1",
+      "gh pr review 1 --approve",
+      "gh pr edit 1 --title x",
+      "gh pr close 1",
+      "gh pr reopen 1",
+      "gh pr ready 1",
+      "gh pr comment 1 --body hi",
+      "glab issue create --title bug",
+      "glab issue new --title bug",
+      "glab mr create --title fix",
+      "glab mr new --title fix",
+      "glab mr merge 1",
+      "glab mr approve 1",
+      "glab mr note 1 --message hi",
+      "glab mr close 1",
+      "glab mr reopen 1",
+      "glab mr update 1 --title x",
+      "git push",
+      "git push origin main",
+      "find . -exec gh pr create \\;",
+      "find . -exec git push \\;",
+    ];
+    for (const command of blocked) {
+      const res = emit("tool_call", { toolName: "bash", toolCallId: "tc-pr-block", input: { command } }, { cwd });
+      assert.equal(res?.block, true, `expected pr-mode block: ${command}`);
+    }
+  });
+
+  it("allows non-publishing bash commands while a pr-mode skill is unread", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "pr-workflow", requiredPrSkillContent("pr-workflow"));
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("pr-workflow", skillPath)]);
+    registerParent(pi);
+
+    const allowed = [
+      "gh pr view 1",
+      "gh pr list",
+      "gh pr checks 1",
+      "gh issue view 1",
+      "gh issue list",
+      "git branch",
+      "git branch -a",
+      'git commit -m "x"',
+      "git checkout -b feat/x",
+      "git switch -c feat/x",
+      "git worktree add ../wt",
+      "git status",
+      "git log --oneline",
+      'rg -n "a|b" . | head',
+      "echo hi",
+      "uv run pytest",
+      "find . -name x",
+      "gh issue create --help",
+      "gh pr merge --help",
+      "glab mr update --help",
+      "git push --help",
+    ];
+    for (const command of allowed) {
+      const res = emit("tool_call", { toolName: "bash", toolCallId: "tc-pr-allow", input: { command } }, { cwd });
+      assert.equal(res, undefined, `expected pr-mode allow: ${command}`);
+    }
+  });
+
+  it("blocks pr-mode subagent delegation for PR publishing task text", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "pr-workflow", requiredPrSkillContent("pr-workflow"));
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("pr-workflow", skillPath)]);
+    registerParent(pi);
+
+    for (const input of [
+      { agent: "github-expert", task: "Run gh pr create --title 'x'" },
+      { agent: "github-expert", tasks: [{ task: "inspect" }, { task: "gh pr merge 1" }] },
+      { agent: "git-expert", chain: [{ task: "git push origin main" }] },
+      { agent: "github-expert", task: "Please use glab mr update 2 --title x" },
+      { agent: "github-expert", task: "Open a pull request for these changes" },
+    ]) {
+      const res = emit("tool_call", { toolName: "subagent", toolCallId: "tc-pr-sub-block", input }, { cwd });
+      assert.equal(res?.block, true, `expected pr-mode subagent block: ${JSON.stringify(input)}`);
+    }
+  });
+
+  it("allows pr-mode subagent delegation for unrelated task text", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "pr-workflow", requiredPrSkillContent("pr-workflow"));
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("pr-workflow", skillPath)]);
+    registerParent(pi);
+
+    for (const input of [
+      { agent: "worker", task: "inspect module and run tests" },
+      { agent: "github-expert", task: "review the PR and summarize findings" },
+      { agent: "git-expert", task: "check git status and log" },
+      { agent: "github-expert", task: "do not run git push" },
+      { agent: "github-expert", task: "gh pr merge --help" },
+      { agent: "worker", chain: [{ task: "Run {previous}" }] },
+      { agent: "worker", tasks: [{ task: "run lint" }], chain: [{ task: "run typecheck" }] },
+    ]) {
+      const res = emit("tool_call", { toolName: "subagent", toolCallId: "tc-pr-sub-allow", input }, { cwd });
+      assert.equal(res, undefined, `expected pr-mode subagent allow: ${JSON.stringify(input)}`);
+    }
+  });
+
+  it("unlocks pr-mode subagent delegation after the pr-mode skill is read", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "pr-workflow", requiredPrSkillContent("pr-workflow"));
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("pr-workflow", skillPath)]);
+    registerParent(pi);
+
+    const input = { agent: "github-expert", task: "Run gh pr create --title 'x'" };
+    assert.equal(
+      emit("tool_call", { toolName: "subagent", toolCallId: "tc-pr-sub-before", input }, { cwd })?.block,
+      true,
+    );
+
+    emit("tool_call", { toolName: "read", toolCallId: "rc-pr-sub", input: { path: skillPath } }, { cwd });
+    emit("tool_result", { toolName: "read", toolCallId: "rc-pr-sub", input: { path: skillPath }, isError: false }, { cwd });
+
+    assert.equal(
+      emit("tool_call", { toolName: "subagent", toolCallId: "tc-pr-sub-after", input }, { cwd }),
+      undefined,
+    );
+  });
+
+  it("unlocks pr-mode publishing commands after the pr-mode skill is read", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "pr-workflow", requiredPrSkillContent("pr-workflow"));
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("pr-workflow", skillPath)]);
+    registerParent(pi);
+
+    assert.equal(
+      emit("tool_call", { toolName: "bash", toolCallId: "tc-pr-before", input: { command: "gh pr create --title fix" } }, { cwd })?.block,
+      true,
+    );
+
+    emit("tool_call", { toolName: "read", toolCallId: "rc-pr", input: { path: skillPath } }, { cwd });
+    emit("tool_result", { toolName: "read", toolCallId: "rc-pr", input: { path: skillPath }, isError: false }, { cwd });
+
+    for (const command of ["gh pr create --title fix", "gh pr merge 1", "glab mr update 1 --title x", "git push"]) {
+      assert.equal(
+        emit("tool_call", { toolName: "bash", toolCallId: "tc-pr-after", input: { command } }, { cwd }),
+        undefined,
+        `expected unlocked pr-mode command: ${command}`,
       );
     }
   });
@@ -1062,164 +1353,383 @@ describe("intervalsCoverRange", () => {
   });
 });
 
-describe("isReadOnlyBashCommand", () => {
-  it("allows strictly read-only bash commands", () => {
-    const allowed = [
-      "ls -la",
-      "git status",
-      "git diff",
-      "git log -n 5",
-      "rg pattern src/",
-      "cat README.md | head -n 5",
-      "ls 2>/dev/null",
-      "rtk git status",
-      "find . -name '*.ts'",
-      "sed -n '1,10p' file",
-      "gh pr view 1",
+describe("isWorkStartingBashCommand", () => {
+  it("allows unrelated CLIs", () => {
+    for (const command of [
       "",
       "   \n\t  ",
-      "env",
-      "command -v git",
-      "rtk proxy git status",
-      "echo '$(rm -rf /)'",
-      "sort -u in.txt",
-      "rg -- --pre src/",
-      "ag pattern src/",
-      "ack pattern src/",
-      "less -R README.md",
-      "more README.md",
-      "tree -L 2 src/",
-      "uniq -c in.txt",
-      "uniq -f 1 in.txt",
-      "uniq --skip-fields=1 in.txt",
-      "uniq -cf 1 in.txt",
-      "uniq -- in.txt",
-      "sed 's/hello/world/g' README.md",
-      "sed -E 's/([a-z]+)/\\1/g' README.md",
-      "sed -n '/^foo/,/^bar/p' README.md",
-      "sed -e 's/a/b/p' -e '1,5d' README.md",
-      "sed -e's/i/f/g' README.md",
-      "sed 'y/abc/ABC/' README.md",
-      "git diff -- --output=file.txt",
-      "git grep pattern src/",
-      "git help log",
-      "gh pr list --json number",
-      "gh issue view 12",
-      "gh repo view",
-      "gh run list",
-      "gh workflow list",
-    ];
-    for (const command of allowed) {
-      assert.equal(isReadOnlyBashCommand(command), true, `expected read-only command allowed: ${JSON.stringify(command)}`);
+      "which rex && rex --help",
+      "rex sessions",
+      "rex api list",
+      "rex split --direction right",
+      "rtk gain --project --format json",
+      "uv run pytest",
+      "podman ps",
+      "kubectl get pods",
+      "ls -la",
+      "npm test",
+    ]) {
+      assert.equal(isWorkStartingBashCommand(command), false, `expected CLI allowed: ${JSON.stringify(command)}`);
     }
   });
 
-  it("rejects mutating or unsafe bash commands", () => {
-    const rejected = [
-      "echo hi > src/app.ts",
-      "touch src/new.ts",
-      "rm src/app.ts",
-      "mv a b",
-      "echo hi | tee src/app.ts",
-      "sed -i 's/a/b/' src/app.ts",
-      "git commit -m msg",
-      "git add .",
-      "find . -delete",
-      "echo $(touch evil)",
-      "cat >(cat > evil)",
-      "python3 -c 'open(\"x\",\"w\")'",
-      'echo "$(rm -rf /)"',
-      "echo $(echo $(echo $(echo $(echo $(echo deep)))))",
-      "./git status",
-      "sort -o out.txt in.txt",
-      // Builtin read-only command execution / file-write flags
-      "rg --pre sh pattern src/",
-      "rg --pre=sh pattern src/",
-      "rg --pre-glob '*.txt' pattern src/",
-      "rg --pre-glob=*.txt pattern src/",
-      "rg --generate complete-bash",
-      "rg --generate=man",
-      "ag --pager 'sh -c id' pattern src/",
-      "ag --pager=sh pattern src/",
-      "ack --pager 'sh -c id' pattern src/",
-      "ack --pager=sh pattern src/",
-      "less -o out.txt README.md",
-      "less -O out.txt README.md",
-      "less -Ro out.txt README.md",
-      "less -oout.txt README.md",
-      "less --log-file out.txt README.md",
-      "less --log-file=out.txt README.md",
-      "less --LOG-FILE out.txt README.md",
-      "less --LOG-FILE=out.txt README.md",
-      "less -k evil.lesskey README.md",
-      "less --lesskey-file evil.lesskey README.md",
-      "less --lesskey-file=evil.lesskey README.md",
-      "less '+!touch pwned' README.md",
-      "more '+!touch pwned' README.md",
-      // Extra read-only command execution / file-write flags
-      "tree -o out.txt",
-      "tree -ao out.txt",
-      "tree -oout.txt",
-      "tree --output out.txt",
-      "tree --output=out.txt",
-      "sort --compress-program sh in.txt",
-      "sort --compress-program=sh in.txt",
-      "uniq in.txt out.txt",
-      "uniq -c in.txt out.txt",
-      "uniq -f 1 in.txt out.txt",
-      "uniq --skip-fields 1 in.txt out.txt",
-      "uniq -cf 1 in.txt out.txt",
-      "uniq - out.txt",
-      "uniq -- in.txt out.txt",
-      // sed external scripts and w/W/e commands
-      "sed -f evil.sed README.md",
-      "sed -fevil.sed README.md",
-      "sed -nf evil.sed README.md",
-      "sed --file evil.sed README.md",
-      "sed --file=evil.sed README.md",
-      "sed 'w out.txt' README.md",
-      "sed '1,5w out.txt' README.md",
-      "sed '1W out.txt' README.md",
-      "sed 'e' README.md",
-      "sed '1e touch pwned' README.md",
-      "sed 's/a/b/w out.txt' README.md",
-      "sed 's/a/b/gw out.txt' README.md",
-      "sed 's/a/b/e' README.md",
-      "sed 's/a/b/ge' README.md",
-      "sed '1p; w out.txt' README.md",
-      "sed -e '1p' -e 's/a/b/w out.txt' README.md",
-      "sed -ne's/a/b/e' README.md",
-      "sed --expression='e id' README.md",
-      "sed -l 80 'w out.txt' README.md",
-      // git global execution/config flags & subcommand output/exec flags
-      "git -c core.pager='sh -c id' log",
-      "git -ccore.pager=sh log",
-      "git -c diff.external=evil diff",
-      "git --config-env core.pager=PAGER log",
-      "git --config-env=core.pager=PAGER log",
-      "git --exec-path /tmp/evil status",
-      "git --exec-path=/tmp/evil status",
-      "git diff --output out.patch",
-      "git diff --output=out.patch",
-      "git log --output=out.log",
-      "git diff --ext-diff",
-      "git show --textconv HEAD:file",
-      "git grep --open-files-in-pager pattern",
-      "git grep --open-files-in-pager=sh pattern",
-      "git grep -O pattern",
-      "git help -w log",
-      "git help --web log",
-      // gh -w/--web flags on read subcommands
-      "gh pr view 123 -w",
-      "gh pr list --web",
-      "gh issue view 12 -w",
-      "gh issue list --web",
-      "gh repo view -w",
-      "gh run view 99 --web",
-      "gh workflow view ci -w",
-    ];
-    for (const command of rejected) {
-      assert.equal(isReadOnlyBashCommand(command), false, `expected unsafe command rejected: ${JSON.stringify(command)}`);
+  it("allows quoted alternations or quoted work-command strings", () => {
+    for (const command of [
+      'rg -n "SLOTS|dream" extensions/ | head -n 5',
+      "rg 'a|b;c&d' file",
+      "rg -n $'foo\\'bar|baz;qux' extensions/",
+      'grep -E "foo\\"bar|baz" file',
+      "rg a\\|b file",
+      'git log --grep="git commit"',
+      'echo "gh issue create"',
+      "echo '$(git commit -m x)'",
+      'echo "$(echo "a; git commit -m x")"',
+      "cat <<'EOF'\ngit commit -m x\ngh pr create\nEOF",
+    ]) {
+      assert.equal(isWorkStartingBashCommand(command), false, `expected quoted command allowed: ${JSON.stringify(command)}`);
+    }
+  });
+
+  it("allows non-work git or forge subcommands", () => {
+    for (const command of [
+      "git status",
+      "git diff",
+      "git log -n 5",
+      "git checkout main",
+      "git checkout -- -b",
+      "git switch main",
+      "git switch -",
+      "git worktree list",
+      "git worktree prune",
+      "gh pr view 123",
+      "gh issue list",
+      "glab mr list",
+      "glab issue view 5",
+      "command -v git",
+    ]) {
+      assert.equal(isWorkStartingBashCommand(command), false, `expected non-work command allowed: ${JSON.stringify(command)}`);
+    }
+  });
+
+  it("allows help or version queries for work-starting commands", () => {
+    for (const command of [
+      "gh issue create --help",
+      "gh pr create -h",
+      "glab issue create --help",
+      "glab mr create --version",
+      "git commit --help",
+      "git commit -h",
+      "git push --help",
+      "git push -V",
+      "git checkout -b fix/x --help",
+      "git checkout -b --help",
+      "git switch -c feat/x --help",
+      "git switch -c --help",
+      "git worktree add --help",
+      "git branch --help",
+      "gh pr new --help",
+      "git --version",
+    ]) {
+      assert.equal(isWorkStartingBashCommand(command), false, `expected help/version allowed: ${JSON.stringify(command)}`);
+    }
+  });
+
+  it("blocks GitHub issue or PR creation", () => {
+    assert.equal(isWorkStartingBashCommand("gh issue create --title bug"), true);
+    assert.equal(isWorkStartingBashCommand("gh pr create --title fix"), true);
+    assert.equal(isWorkStartingBashCommand("gh issue new --title bug"), true);
+    assert.equal(isWorkStartingBashCommand("gh pr new --title fix"), true);
+    assert.equal(isWorkStartingBashCommand('gh -R org/repo issue create --title "--help"'), true);
+    assert.equal(isWorkStartingBashCommand('gh pr create --title "--help"'), true);
+  });
+
+  it("blocks GitLab issue or MR creation", () => {
+    assert.equal(isWorkStartingBashCommand("glab issue create --title bug"), true);
+    assert.equal(isWorkStartingBashCommand("glab mr create --title fix"), true);
+    assert.equal(isWorkStartingBashCommand("glab issue new --title bug"), true);
+    assert.equal(isWorkStartingBashCommand("glab mr new --title fix"), true);
+    assert.equal(isWorkStartingBashCommand("glab -R org/repo mr create --title fix"), true);
+  });
+
+  it("blocks git branch creation via checkout", () => {
+    assert.equal(isWorkStartingBashCommand("git checkout -b fix/x"), true);
+    assert.equal(isWorkStartingBashCommand("git checkout -B fix/x"), true);
+    assert.equal(isWorkStartingBashCommand("git checkout --orphan empty"), true);
+    assert.equal(isWorkStartingBashCommand("git checkout -t origin/feat"), true);
+    assert.equal(isWorkStartingBashCommand("git checkout --track origin/feat"), true);
+    assert.equal(isWorkStartingBashCommand("git -C /repo checkout -bfix/x"), true);
+  });
+
+  it("blocks git branch creation via git branch", () => {
+    assert.equal(isWorkStartingBashCommand("git branch feat/x"), true);
+    assert.equal(isWorkStartingBashCommand("git branch feat/x origin/main"), true);
+    assert.equal(isWorkStartingBashCommand("git branch -t feat/x origin/main"), true);
+    assert.equal(isWorkStartingBashCommand("git branch -c new-copy"), true);
+    assert.equal(isWorkStartingBashCommand("git branch -m new-name"), true);
+  });
+
+  it("allows git branch listing or deletion", () => {
+    for (const command of [
+      "git branch",
+      "git branch -a",
+      "git branch -r",
+      "git branch -v",
+      "git branch -l 'feat*'",
+      "git branch --list",
+      "git branch --show-current",
+      "git branch --merged main",
+      "git branch --contains HEAD",
+      "git branch --sort committerdate",
+      "git branch --format '%(refname:short)'",
+      "git branch -d old-branch",
+      "git branch -D old-branch",
+      "git branch --delete old-branch",
+    ]) {
+      assert.equal(isWorkStartingBashCommand(command), false, `expected non-creating git branch allowed: ${command}`);
+    }
+  });
+
+  it("blocks git branch creation via switch", () => {
+    assert.equal(isWorkStartingBashCommand("git -C /repo switch -c feat/x"), true);
+    assert.equal(isWorkStartingBashCommand("git switch -C feat/x"), true);
+    assert.equal(isWorkStartingBashCommand("git switch --create feat/x"), true);
+    assert.equal(isWorkStartingBashCommand("git switch --force-create=feat/x"), true);
+    assert.equal(isWorkStartingBashCommand("git switch --orphan empty"), true);
+    assert.equal(isWorkStartingBashCommand("git switch -t origin/feature"), true);
+    assert.equal(isWorkStartingBashCommand("git switch --track origin/feature"), true);
+  });
+
+  it("blocks git worktree add", () => {
+    assert.equal(isWorkStartingBashCommand("git worktree add ../wt -b feat/x"), true);
+    assert.equal(isWorkStartingBashCommand("git -C /repo worktree add ../wt"), true);
+  });
+
+  it("blocks git commit", () => {
+    assert.equal(isWorkStartingBashCommand('git commit -m "x"'), true);
+    assert.equal(isWorkStartingBashCommand('git commit -m "--help"'), true);
+    assert.equal(isWorkStartingBashCommand('git -c user.name=Test --git-dir=/repo/.git commit -m "x"'), true);
+    assert.equal(isWorkStartingBashCommand('2>/dev/null git commit -m "x"'), true);
+  });
+
+  it("blocks git push", () => {
+    assert.equal(isWorkStartingBashCommand("git push"), true);
+    assert.equal(isWorkStartingBashCommand("git push -u origin feat/x"), true);
+    assert.equal(isWorkStartingBashCommand("git -C /repo push"), true);
+  });
+
+  it("blocks work-starting commands in chains or subshells", () => {
+    assert.equal(isWorkStartingBashCommand('git status && git commit -m "x"'), true);
+    assert.equal(isWorkStartingBashCommand("git status; git push"), true);
+    assert.equal(isWorkStartingBashCommand('rg "a|b" f |& git push'), true);
+    assert.equal(isWorkStartingBashCommand('(git commit -m "x")'), true);
+  });
+
+  it("blocks work-starting commands behind transparent wrappers", () => {
+    assert.equal(isWorkStartingBashCommand("rtk git push"), true);
+    assert.equal(isWorkStartingBashCommand('rtk proxy git commit -m "x"'), true);
+    assert.equal(isWorkStartingBashCommand('env FOO=1 git commit -m "x"'), true);
+    assert.equal(isWorkStartingBashCommand("env -S 'git push'"), true);
+    assert.equal(isWorkStartingBashCommand("env --split-string='FOO=1 git commit -m x'"), true);
+    assert.equal(isWorkStartingBashCommand("time -p git push"), true);
+    assert.equal(isWorkStartingBashCommand("timeout 10 git push"), true);
+    assert.equal(isWorkStartingBashCommand('nice -n 5 git commit -m "x"'), true);
+    assert.equal(isWorkStartingBashCommand("nohup git push"), true);
+    assert.equal(isWorkStartingBashCommand('command git commit -m "x"'), true);
+    assert.equal(isWorkStartingBashCommand("sudo -u root git push"), true);
+    assert.equal(isWorkStartingBashCommand("doas -u root git push"), true);
+    assert.equal(isWorkStartingBashCommand('exec git commit -m "x"'), true);
+    assert.equal(isWorkStartingBashCommand("stdbuf -oL git push"), true);
+    assert.equal(isWorkStartingBashCommand("echo msg | xargs -I{} git commit -m {}"), true);
+    assert.equal(isWorkStartingBashCommand("/usr/bin/git push"), true);
+  });
+
+  it("blocks work-starting commands inside shell control-flow blocks", () => {
+    assert.equal(isWorkStartingBashCommand('if true; then git commit -m "x"; fi'), true);
+    assert.equal(isWorkStartingBashCommand("if git commit -m x; then echo ok; fi"), true);
+    assert.equal(isWorkStartingBashCommand("while git push; do sleep 1; done"), true);
+    assert.equal(isWorkStartingBashCommand("until gh pr create --fill; do :; done"), true);
+    assert.equal(isWorkStartingBashCommand("for i in 1; do git push; done"), true);
+    assert.equal(isWorkStartingBashCommand("case $x in a) git push ;; esac"), true);
+  });
+
+  it("allows non-work commands inside shell control-flow blocks", () => {
+    assert.equal(isWorkStartingBashCommand("if true; then echo ok; fi"), false);
+    assert.equal(isWorkStartingBashCommand("time -p echo ok"), false);
+    assert.equal(isWorkStartingBashCommand("case $x in a) echo ok ;; esac"), false);
+  });
+
+  it("blocks work-starting commands inside literal eval or shell -c scripts", () => {
+    assert.equal(isWorkStartingBashCommand("bash -c 'git push'"), true);
+    assert.equal(isWorkStartingBashCommand("bash -O extglob -c 'git push'"), true);
+    assert.equal(isWorkStartingBashCommand("bash --option extglob -c 'git push'"), true);
+    assert.equal(isWorkStartingBashCommand("sh -ec 'gh issue create --title x'"), true);
+    assert.equal(isWorkStartingBashCommand('eval "git commit -m x"'), true);
+  });
+
+  it("allows non-work commands inside literal eval or shell -c scripts", () => {
+    assert.equal(isWorkStartingBashCommand("bash -c 'echo ok'"), false);
+    assert.equal(isWorkStartingBashCommand('eval "git status"'), false);
+  });
+
+  it("blocks work-starting commands in heredocs fed to shell interpreters", () => {
+    assert.equal(isWorkStartingBashCommand("bash <<'EOF'\ngit commit -m x\nEOF"), true);
+    assert.equal(isWorkStartingBashCommand("sh <<EOF\ngit push\nEOF"), true);
+    assert.equal(isWorkStartingBashCommand("sudo bash <<'EOF'\ngh pr create --title x\nEOF"), true);
+  });
+
+  it("allows non-work heredocs fed to shell interpreters", () => {
+    assert.equal(isWorkStartingBashCommand("bash <<'EOF'\necho hello\nEOF"), false);
+  });
+
+  it("blocks work-starting commands inside command substitutions or expanding heredocs", () => {
+    assert.equal(isWorkStartingBashCommand("echo $(git commit -m x)"), true);
+    assert.equal(isWorkStartingBashCommand("echo `git push`"), true);
+    assert.equal(isWorkStartingBashCommand('echo "$(gh pr create --title x)"'), true);
+    assert.equal(isWorkStartingBashCommand("cat <<EOF\n$(git commit -m x)\nEOF"), true);
+  });
+
+  it("blocks work-starting commands invoked through find -exec", () => {
+    assert.equal(isWorkStartingBashCommand(String.raw`find . -exec git push \;`), true);
+    assert.equal(isWorkStartingBashCommand("find . -execdir gh pr create {} +"), true);
+    assert.equal(isWorkStartingBashCommand(String.raw`find . -ok git commit -m x \;`), true);
+    assert.equal(isWorkStartingBashCommand("find . -name x"), false);
+    assert.equal(isWorkStartingBashCommand(String.raw`find . -exec echo hi \;`), false);
+  });
+
+  it("logs debug event when positive work-starting bash trigger matches", () => {
+    inTempLogHome("sess-work-starting-bash-debug", () => {
+      setLogLevelPin("mandatory-skills", "debug");
+      assert.equal(isWorkStartingBashCommand("git push"), true);
+      assert.equal(isWorkStartingBashCommand("echo $(git commit -m x)"), true);
+
+      const logPath = getPiLogPath("mandatory-skills");
+      assert.ok(logPath && fs.existsSync(logPath));
+      const logText = fs.readFileSync(logPath, "utf8");
+      assert.match(logText, /mandatory_skills_work_starting_bash/);
+      assert.match(logText, /"via":"statement"/);
+      assert.match(logText, /"via":"substitution"/);
+    });
+  });
+});
+
+describe("isPrWorkStartingTaskText", () => {
+  it("detects PR/issue publishing commands in delegated task text", () => {
+    for (const text of [
+      "Run gh pr create --title 'x'",
+      "Please use gh issue create to file this",
+      "glab mr merge 12",
+      "git -C /repo push origin main",
+      "First inspect, then gh pr review 5 --approve",
+      "gh -R owner/repo pr edit 3",
+      "Open a pull request for these changes",
+      "create a pull request",
+      "Merge the PR once CI passes",
+      "Please push the branch",
+      "comment on the issue",
+    ]) {
+      assert.equal(isPrWorkStartingTaskText(text), true, `expected publishing task text: ${text}`);
+    }
+  });
+
+  it("ignores unrelated delegated task text", () => {
+    for (const text of [
+      "inspect module",
+      "run tests",
+      "review the PR and summarize findings",
+      "git status",
+      "gh pr view 1",
+      "gh pr checks 1",
+      "do not run git push",
+      "Do not open a pull request",
+      "gh pr merge --help",
+      "git push --version",
+      'The docs say "gh pr create" is the command',
+    ]) {
+      assert.equal(isPrWorkStartingTaskText(text), false, `expected non-publishing task text: ${text}`);
+    }
+  });
+});
+
+describe("delegated task guard", () => {
+  it("blocks expanded publishing tasks while a pr-mode skill is unread", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "pr-workflow", requiredPrSkillContent("pr-workflow"));
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("pr-workflow", skillPath)]);
+    registerParent(pi);
+
+    // Chain templates are checked again after {previous} expansion.
+    assert.equal(checkDelegatedTaskGuard("Run {previous}"), null);
+    assert.match(checkDelegatedTaskGuard("Run git push origin main") ?? "", /publishing PRs\/issues/);
+
+    emit("tool_call", { toolName: "read", toolCallId: "rc-guard", input: { path: skillPath } }, { cwd });
+    emit("tool_result", { toolName: "read", toolCallId: "rc-guard", input: { path: skillPath }, isError: false }, { cwd });
+    assert.equal(checkDelegatedTaskGuard("Run git push origin main"), null);
+  });
+
+  it("does not block delegated tasks for work-mode skills", () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "team-workflow", requiredSkillContent("team-workflow"));
+    const { pi } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
+    registerParent(pi);
+
+    assert.equal(checkDelegatedTaskGuard("Run git push origin main"), null);
+    assert.equal(cwd.length > 0, true);
+  });
+});
+
+describe("isPrWorkStartingBashCommand", () => {
+  it("blocks PR/issue publishing actions", () => {
+    for (const command of [
+      "gh issue create --title bug",
+      "gh issue new --title bug",
+      "gh pr create --title fix",
+      "gh pr new --title fix",
+      "gh pr merge 1",
+      "gh pr review 1 --approve",
+      "gh pr edit 1 --title x",
+      "gh pr close 1",
+      "gh pr reopen 1",
+      "gh pr ready 1",
+      "gh pr comment 1 --body hi",
+      "glab issue create --title bug",
+      "glab issue new --title bug",
+      "glab mr create --title fix",
+      "glab mr new --title fix",
+      "glab mr merge 1",
+      "glab mr approve 1",
+      "glab mr note 1 --message hi",
+      "glab mr close 1",
+      "glab mr reopen 1",
+      "glab mr update 1 --title x",
+      "git push",
+      "git push origin main",
+    ]) {
+      assert.equal(isPrWorkStartingBashCommand(command), true, `expected pr-mode block: ${command}`);
+    }
+  });
+
+  it("allows generic work-starting and read-only commands", () => {
+    for (const command of [
+      "gh pr view 1",
+      "gh pr list",
+      "gh pr checks 1",
+      "gh issue view 1",
+      "git branch",
+      "git branch -a",
+      'git commit -m "x"',
+      "git checkout -b feat/x",
+      "git switch -c feat/x",
+      "git worktree add ../wt",
+      "git status",
+      'rg -n "a|b" . | head',
+      "echo hi",
+      "find . -name x",
+      "gh issue create --help",
+      "gh pr merge --help",
+      "glab mr update --help",
+      "git push --help",
+    ]) {
+      assert.equal(isPrWorkStartingBashCommand(command), false, `expected pr-mode allow: ${command}`);
     }
   });
 });

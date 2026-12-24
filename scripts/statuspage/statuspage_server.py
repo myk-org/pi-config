@@ -1564,10 +1564,59 @@ def _read_status_snapshot(
     return stat_key, digest, generated_at
 
 
-def _repo_summary_entry(target: RepoTarget) -> dict[str, Any]:
+def _fetch_live_ws_sessions(timeout: float = 0.75) -> list[dict[str, Any]]:
+    """Fetch live pi-ws-server sessions once per /repos.json request; fall back to [] on error."""
+    try:
+        sessions = _load_statuspage_mod()._fetch_sessions_json(timeout=timeout)
+    except Exception as exc:
+        log.debug("live ws sessions fetch failed error=%s", exc)
+        return []
+    return [s for s in sessions if isinstance(s, dict)] if isinstance(sessions, list) else []
+
+
+def _normalize_remote_sessions(raw: Any) -> dict[str, Any]:
+    """Normalize a ``remote_sessions`` payload to ``{"count": int, "machines": list[str]}``."""
+    if not isinstance(raw, dict):
+        return {"count": 0, "machines": []}
+    raw_count = raw.get("count")
+    try:
+        count = max(0, int(raw_count)) if not isinstance(raw_count, bool) and raw_count is not None else 0
+    except (TypeError, ValueError):
+        count = 0
+    raw_machines = raw.get("machines")
+    machines = (
+        sorted({m.strip() for m in raw_machines if isinstance(m, str) and m.strip()})
+        if isinstance(raw_machines, list)
+        else []
+    )
+    return {"count": count, "machines": machines}
+
+
+def _repo_match_tokens(target: RepoTarget) -> set[str]:
+    """Return lowercased repo identity tokens used for remote-session matching."""
+    raw_tokens = (target.slug, target.label, target.repo_path.name)
+    return {str(tok or "").strip().lower() for tok in raw_tokens if str(tok or "").strip()}
+
+
+def _ambiguous_repo_tokens(targets: list[RepoTarget]) -> set[str]:
+    """Tokens shared by multiple registered repos (basename/label fallback unsafe)."""
+    counts: dict[str, int] = {}
+    for target in targets:
+        for token in _repo_match_tokens(target):
+            counts[token] = counts.get(token, 0) + 1
+    return {token for token, count in counts.items() if count > 1}
+
+
+def _repo_summary_entry(
+    target: RepoTarget,
+    *,
+    live_sessions: list[dict[str, Any]] | None = None,
+    ambiguous_tokens: set[str] | None = None,
+) -> dict[str, Any]:
     name = target.label
     summary: dict[str, Any] = {}
     generated_at = ""
+    raw_remote_sessions: Any = None
     status_path = target.out_dir / "status.json"
     if _unavailable_network_mount(status_path) is None and status_path.is_file():
         try:
@@ -1577,8 +1626,22 @@ def _repo_summary_entry(target: RepoTarget) -> dict[str, Any]:
                 raw_summary = data.get("summary")
                 summary = raw_summary if isinstance(raw_summary, dict) else {}
                 generated_at = str(data.get("generated_at") or "")
+                raw_remote_sessions = data.get("remote_sessions")
         except (OSError, json.JSONDecodeError):
             pass
+    if live_sessions is not None:
+        remote_sessions = _normalize_remote_sessions(
+            _load_statuspage_mod().match_remote_interactive_sessions(
+                live_sessions,
+                repo_path=target.repo_path,
+                slug=target.slug,
+                label=target.label,
+                name=name,
+                ambiguous_tokens=ambiguous_tokens,
+            )
+        )
+    else:
+        remote_sessions = _normalize_remote_sessions(raw_remote_sessions)
     return {
         "slug": target.slug,
         "label": target.label,
@@ -1586,6 +1649,7 @@ def _repo_summary_entry(target: RepoTarget) -> dict[str, Any]:
         "path": str(target.repo_path),
         "generated_at": generated_at,
         "summary": summary,
+        "remote_sessions": remote_sessions,
         "index_url": f"/r/{target.slug}/index.html",
         "status_url": f"/r/{target.slug}/status.json",
         "refresh_url": f"/r/{target.slug}/refresh",
@@ -1614,6 +1678,7 @@ def _fallback_html(target: RepoTarget | None, *, has_ready: bool | None = None) 
         "scratch": [],
         "merged": [],
         "coms_peers": [],
+        "remote_sessions": {"count": 0, "machines": []},
         "open_issues": [],
         "stage": None,
         "attention": [],
@@ -1660,6 +1725,7 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
         usage_sessions_dir: Path | None = None,
         auto_refresh: AutoRefreshManager | None = None,
         settings_dir: Path | None = None,
+        remote_read_only: bool = False,
     ) -> None:
         self.targets_lock = threading.RLock()
         loaded_targets = list(targets)
@@ -1676,6 +1742,7 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
         self.auto_refresh = auto_refresh if auto_refresh is not None else AutoRefreshManager(settings_dir=settings_dir)
         self.repos_version = 0
         self.stop_event = stop_event
+        self.remote_read_only = bool(remote_read_only)
         self.out_dir = str(self.targets[0].out_dir) if self.targets else ""
         bind_host = server_address[0]
         self.bind_address = bind_host
@@ -1896,6 +1963,19 @@ class StatusPageHandler(BaseHTTPRequestHandler):
         ):
             log.warning("rejected cross-origin request origin=%s host=%s client=%s", origin, host, client_ip)
             self._send_json(403, {"error": "forbidden origin"})
+            return True
+        if (
+            getattr(self.server, "remote_read_only", False)
+            and not _is_loopback_client(client_ip)
+            and self.command not in ("GET", "HEAD")
+        ):
+            log.warning(
+                "rejected remote mutation in read-only mode method=%s path=%s client=%s",
+                self.command,
+                self.path,
+                client_ip,
+            )
+            self._send_json(403, {"error": "read-only remote status page"})
             return True
         return False
 
@@ -2247,12 +2327,21 @@ class StatusPageHandler(BaseHTTPRequestHandler):
         if route == "/repos.json":
             self.server.prune_stale_targets()
             targets = self.server.snapshot_targets()
+            live_sessions = _fetch_live_ws_sessions()
+            ambiguous_tokens = _ambiguous_repo_tokens(targets)
             self._send_json(
                 200,
                 {
                     "multi": bool(self.server.multi_repo or self.server.hub_mode),
                     "hub": bool(self.server.hub_mode),
-                    "repos": [_repo_summary_entry(t) for t in targets],
+                    "repos": [
+                        _repo_summary_entry(
+                            t,
+                            live_sessions=live_sessions,
+                            ambiguous_tokens=ambiguous_tokens,
+                        )
+                        for t in targets
+                    ],
                     "auto_refresh": self.server.auto_refresh.snapshot(),
                 },
             )
@@ -2376,6 +2465,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--bind",
         default=_resolve_default_bind(),
         help="Bind address (default: PI_WS_BIND, global pi_ws_bind, or 127.0.0.1)",
+    )
+    parser.add_argument(
+        "--remote-read-only",
+        action="store_true",
+        help="When bound non-loopback, allow remote clients to read the dashboard but reject mutations",
     )
     parser.add_argument("--out", "--out-dir", dest="out", default="", help="Output directory (single-repo mode)")
     parser.add_argument(
@@ -2680,6 +2774,7 @@ def main(argv: list[str] | None = None) -> int:
         registry_path=registry_path,
         default_skip_qodo=bool(args.skip_qodo),
         auto_refresh=AutoRefreshManager(fixed_interval_minutes=fixed_refresh_interval),
+        remote_read_only=bool(args.remote_read_only),
     )
 
     def _request_shutdown(_signum: int, _frame: Any) -> None:

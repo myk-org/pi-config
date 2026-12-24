@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { Component, OverlayHandle, OverlayOptions, TUI, TuiInputListener, TuiMouseEvent } from "@earendil-works/pi-tui";
 import {
   getOsc8LinkAtColumn,
   hyperlink,
@@ -10,13 +11,17 @@ import {
 } from "@earendil-works/pi-tui";
 import {
   SLOTS,
+  clearAllSlotTooltips,
   clearSlot,
   clearTwoLineFooter,
   createTwoLineFooterFactory,
   formatExtensionStatusLines,
+  formatExtensionStatusLinesWithSpans,
   installTwoLineFooter,
   setSlot,
+  setSlotTooltip,
 } from "../../../extensions/orchestrator/status-bar.js";
+import { disposeTooltips } from "../../../extensions/shared/tui-tooltip.js";
 import { registerStatusLine } from "../../../extensions/orchestrator/status-line.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 
@@ -584,5 +589,129 @@ describe("status-bar", () => {
       },
     };
     assert.doesNotThrow(() => clearTwoLineFooter(staleCtx));
+  });
+
+  it("renders SLOTS.remoteHub on Line 1 via formatExtensionStatusLinesWithSpans", () => {
+    const statuses = new Map<string, string>([
+      [SLOTS.afk, "AFK"],
+      [SLOTS.remoteHub, "⇄ hub.local"],
+      [SLOTS.time, "12:00"],
+      ["9-pidash", "pi-dash"],
+    ]);
+    const { lines, spans } = formatExtensionStatusLinesWithSpans(statuses, 120, "...");
+    assert.equal(lines.length, 2);
+    assert.equal(stripTerminalSequences(lines[0]), "AFK ⇄ hub.local 12:00");
+    const remoteSpan = spans.find((s) => s.key === SLOTS.remoteHub);
+    assert.ok(remoteSpan, "expected remoteHub span");
+    assert.equal(remoteSpan.lineIndex, 0);
+  });
+
+  function makeFakeTooltipTui() {
+    const overlays: Array<{ component: Component; options: OverlayOptions | undefined; hidden: boolean }> = [];
+    const listeners = new Set<TuiInputListener>();
+    const tui = {
+      terminal: { columns: 120, rows: 30 },
+      requestRender() {},
+      addInputListener(fn: TuiInputListener) {
+        listeners.add(fn);
+        return () => {
+          listeners.delete(fn);
+        };
+      },
+      removeInputListener(fn: TuiInputListener) {
+        listeners.delete(fn);
+      },
+      showOverlay(component: Component, options?: OverlayOptions): OverlayHandle {
+        const rec = { component, options, hidden: false };
+        overlays.push(rec);
+        return {
+          hide() { rec.hidden = true; },
+          setHidden(h: boolean) { rec.hidden = h; },
+          isHidden() { return rec.hidden; },
+          focus() {},
+          unfocus() {},
+          isFocused() { return false; },
+          getBounds() { return undefined; },
+        };
+      },
+    } as unknown as TUI;
+    return {
+      tui,
+      latestOverlayText: () => {
+        const active = overlays.filter((o) => !o.hidden);
+        const last = active[active.length - 1];
+        return last ? last.component.render(120).join("\n") : "";
+      },
+    };
+  }
+
+  function makeMoveEvent(x: number, y: number): TuiMouseEvent {
+    return {
+      type: "move",
+      button: "none",
+      x,
+      y,
+      screenX: x,
+      screenY: 26 + y,
+      width: 120,
+      height: 30,
+      shift: false,
+      ctrl: false,
+      alt: false,
+    };
+  }
+
+  it("wires hover tooltip resolution via setSlotTooltip for remoteHub slot", () => {
+    const fake = makeFakeTooltipTui();
+    const statuses = new Map<string, string>([[SLOTS.remoteHub, "⇄ hub.local"]]);
+    const { spans } = formatExtensionStatusLinesWithSpans(statuses, 120, "...");
+    const span = spans.find((s) => s.key === SLOTS.remoteHub);
+    assert.ok(span);
+
+    const footer = createTwoLineFooterFactory({}, makeFooterCtx())(
+      fake.tui,
+      makePlainTheme() as any,
+      makeFooterData({ branch: "main", statuses }).provider,
+    );
+    try {
+      setSlotTooltip("remoteHub", () => ({ title: "Remote WS Hub", lines: ["Status: connected"] }));
+      footer.render(120);
+      const hit = (footer as any).handleMouse?.(makeMoveEvent(span.startCol + 1, 2));
+      assert.equal(hit?.handled, true);
+      const text = fake.latestOverlayText();
+      assert.ok(text.includes("Remote WS Hub"));
+      assert.ok(text.includes("Status: connected"));
+    } finally {
+      footer.dispose();
+      clearAllSlotTooltips();
+      disposeTooltips();
+    }
+  });
+
+  it("wires hover tooltip resolution via setSlotTooltip for remote-hub alias", () => {
+    const fake = makeFakeTooltipTui();
+    const statuses = new Map<string, string>([[SLOTS.remoteHub, "⇄ alias.local"]]);
+    const { spans } = formatExtensionStatusLinesWithSpans(statuses, 120, "...");
+    const span = spans.find((s) => s.key === SLOTS.remoteHub);
+    assert.ok(span);
+
+    const footer = createTwoLineFooterFactory({}, makeFooterCtx())(
+      fake.tui,
+      makePlainTheme() as any,
+      makeFooterData({ branch: "main", statuses }).provider,
+    );
+    try {
+      setSlotTooltip("remote-hub", () => ({ title: "Remote Hub Alias", lines: ["URL: ws://alias.local:19192/ws/peer"] }));
+      footer.render(120);
+      const hit = (footer as any).handleMouse?.(makeMoveEvent(span.startCol + 1, 2));
+      assert.equal(hit?.handled, true);
+      const text = fake.latestOverlayText();
+      assert.ok(text.includes("Remote Hub Alias"));
+      assert.ok(text.includes("URL: ws://alias.local:19192/ws/peer"));
+    } finally {
+      footer.dispose();
+      clearAllSlotTooltips();
+      disposeTooltips();
+    }
   });
 });

@@ -11,6 +11,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as http from "node:http";
+import * as https from "node:https";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -36,7 +37,15 @@ import {
 } from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
-import { clearSettingsCache, getSetting, isRemoteHubMode, resolveSetting } from "../orchestrator/project-settings.js";
+import {
+  clearSettingsCache,
+  getGlobalSettingsPath,
+  getRemoteHubConfig,
+  getSetting,
+  isRemoteHubMode,
+  readSettingsFile,
+  resolveSetting,
+} from "../orchestrator/project-settings.js";
 import {
   buildDaemonQrTooltip,
   clearSlot,
@@ -90,16 +99,46 @@ export interface StatuspageInfoEvent {
   slug: string | null;
 }
 
+export interface StatuspageRemoteRepoEntry {
+  slug?: string;
+  label?: string;
+  /** `/repos.json` emits `path`; older/custom payloads may use `repo_path`. */
+  path?: string;
+  repo_path?: string;
+}
+
+export interface StatuspageRemoteTarget {
+  host: string;
+  port: number;
+  url: string;
+}
+
+export interface RemoteHubHttpTarget {
+  host: string;
+  port: number;
+  secure: boolean;
+}
+
 export interface StatuspageRegisterOptions {
   homeDir?: string;
   lockfilePath?: string;
   probeHealthFn?: (port: number, host?: string) => Promise<StatuspageHealth | null>;
+  fetchStatuspageReposFn?: (
+    port: number,
+    host?: string,
+  ) => Promise<StatuspageRemoteRepoEntry[] | null>;
+  fetchRemoteStatuspagePortFn?: (
+    host: string,
+    hubPort: number,
+    secure: boolean,
+  ) => Promise<number | null>;
   spawnServerFn?: (
     port: number,
     repoRoot: string | null,
     lockfilePath: string,
     bind?: string,
     refreshIntervalMinutes?: number | null,
+    remoteReadOnly?: boolean,
   ) => void;
   stopPidFn?: (pid: number) => boolean;
   registerRepoFn?: (
@@ -267,6 +306,206 @@ export function probeStatuspageHealth(port: number, host = "127.0.0.1"): Promise
   });
 }
 
+/**
+ * Resolve the remote hub's Status Page target from `pi_ws_remote_url`.
+ *
+ * The hub's HTTP status page is served on `statuspage_port` on the same host as
+ * the configured WebSocket hub URL. Returns null for malformed URLs or ports.
+ */
+export function resolveRemoteStatuspageTarget(
+  remoteHubUrl: string,
+  statuspagePort: number,
+): StatuspageRemoteTarget | null {
+  const raw = String(remoteHubUrl || "").trim();
+  if (!raw || !Number.isInteger(statuspagePort) || statuspagePort <= 0 || statuspagePort > 65535) {
+    return null;
+  }
+  try {
+    const parsed = new URL(raw);
+    if (!["ws:", "wss:", "http:", "https:"].includes(parsed.protocol)) return null;
+    const host = parsed.hostname.replace(/^\[|\]$/g, "");
+    if (!host) return null;
+    return {
+      host,
+      port: statuspagePort,
+      url: buildStatuspageRepoUrl(statuspagePort, null, host),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Resolve the hub's HTTP endpoint (host/port/protocol) from `pi_ws_remote_url`. */
+export function resolveRemoteHubHttpTarget(remoteHubUrl: string): RemoteHubHttpTarget | null {
+  const raw = String(remoteHubUrl || "").trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (!["ws:", "wss:", "http:", "https:"].includes(parsed.protocol)) return null;
+    const host = parsed.hostname.replace(/^\[|\]$/g, "");
+    if (!host) return null;
+    const secure = parsed.protocol === "wss:" || parsed.protocol === "https:";
+    const port = parsed.port ? Number(parsed.port) : secure ? 443 : 80;
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+    return { host, port, secure };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Discover the hub's Status Page port from `pi-ws-server` `GET /api/health`.
+ *
+ * The hub's Status Page daemon has its own `statuspage_port`; the remote
+ * client's local setting must not be assumed to match it.
+ */
+export function fetchHubStatuspagePort(
+  host: string,
+  hubPort: number,
+  secure = false,
+  timeoutMs = HEALTH_PROBE_TIMEOUT_MS,
+): Promise<number | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (port: number | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(port);
+    };
+    const transport = secure ? https : http;
+    const req = transport.request(
+      {
+        hostname: host,
+        port: hubPort,
+        path: "/api/health",
+        method: "GET",
+        timeout: timeoutMs,
+        agent: false,
+      },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          if (body.length < 16_384) body += chunk;
+        });
+        res.on("end", () => {
+          if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+            finish(null);
+            return;
+          }
+          try {
+            const parsed = JSON.parse(body);
+            const port = Number(parsed?.statuspagePort);
+            finish(Number.isInteger(port) && port > 0 && port <= 65535 ? port : null);
+          } catch {
+            finish(null);
+          }
+        });
+      },
+    );
+    req.on("error", () => finish(null));
+    req.on("timeout", () => {
+      req.destroy();
+      finish(null);
+    });
+    req.end();
+  });
+}
+
+/**
+ * Find the Status Page slug for a local git repo root in a hub's `/repos.json`
+ * payload. Prefers an exact path match, then the slugified basename
+ * (matching `statuspage_server.py` slug normalization).
+ */
+export function resolveRegisteredStatuspageSlug(
+  repos: readonly StatuspageRemoteRepoEntry[] | null | undefined,
+  repoRoot: string,
+): string | null {
+  if (!Array.isArray(repos) || !repoRoot) return null;
+  const normalizedRoot = path.resolve(repoRoot);
+  const basenameSlug = slugifyRepoLabel(path.basename(normalizedRoot));
+  let basenameMatch: string | null = null;
+  for (const entry of repos) {
+    if (!entry || typeof entry !== "object") continue;
+    const slug = typeof entry.slug === "string" ? entry.slug.trim() : "";
+    if (!slug) continue;
+    const rawEntryPath =
+      typeof entry.path === "string"
+        ? entry.path
+        : typeof entry.repo_path === "string"
+          ? entry.repo_path
+          : "";
+    const entryPath = rawEntryPath.trim();
+    if (entryPath) {
+      try {
+        if (path.resolve(entryPath) === normalizedRoot) return slug;
+      } catch {
+        /* ignore malformed path */
+      }
+    }
+    if (slug === basenameSlug && !basenameMatch) basenameMatch = slug;
+  }
+  return basenameMatch;
+}
+
+/** Fetch a Status Page hub's registered repositories (`GET /repos.json`). */
+export function fetchStatuspageRepos(
+  port: number,
+  host = "127.0.0.1",
+  timeoutMs = HEALTH_PROBE_TIMEOUT_MS,
+): Promise<StatuspageRemoteRepoEntry[] | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (repos: StatuspageRemoteRepoEntry[] | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(repos);
+    };
+    const req = http.request(
+      {
+        hostname: host,
+        port,
+        path: "/repos.json",
+        method: "GET",
+        timeout: timeoutMs,
+        agent: false,
+      },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          if (body.length < 256 * 1024) body += chunk;
+        });
+        res.on("end", () => {
+          if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+            finish(null);
+            return;
+          }
+          try {
+            const parsed = JSON.parse(body);
+            const repos = Array.isArray(parsed?.repos) ? parsed.repos : null;
+            finish(
+              repos
+                ? repos.filter((entry: unknown): entry is StatuspageRemoteRepoEntry =>
+                    Boolean(entry && typeof entry === "object"),
+                  )
+                : null,
+            );
+          } catch {
+            finish(null);
+          }
+        });
+      },
+    );
+    req.on("error", () => finish(null));
+    req.on("timeout", () => {
+      req.destroy();
+      finish(null);
+    });
+    req.end();
+  });
+}
+
 /** Register a git repository with a running Status Page hub via `POST /api/repos`. */
 export function registerRepoWithStatuspage(
   port: number,
@@ -402,11 +641,15 @@ function defaultSpawnServer(
   lockfilePath: string,
   bind = DEFAULT_BIND_ADDRESS,
   refreshIntervalMinutes?: number | null,
+  remoteReadOnly = false,
 ): void {
   const serverScript = resolveStatuspageServerScript();
   const logFile = path.join(path.dirname(lockfilePath), "statuspage-server.log");
   fs.mkdirSync(path.dirname(logFile), { recursive: true });
   const args = [serverScript, "--hub", "--port", String(port), "--bind", bind, "--lockfile", lockfilePath];
+  if (remoteReadOnly) {
+    args.push("--remote-read-only");
+  }
   if (repoRoot) {
     args.push("--repo-dir", repoRoot);
   }
@@ -467,8 +710,47 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
   const isStatuspageEnabled = (ctx?: any): boolean => Boolean(getSetting(getSpCwd(ctx), "statuspage_enable"));
   const resolveConfiguredPort = (ctx?: any): number =>
     Number(getSetting(getSpCwd(ctx), "statuspage_port")) || DEFAULT_STATUSPAGE_PORT;
-  const resolveConfiguredBind = (ctx?: any): string =>
-    parseBindAddress(getSetting(getSpCwd(ctx), "statuspage_bind")) ?? DEFAULT_BIND_ADDRESS;
+  // Match `statuspage_server.py` bind precedence: PI_WS_BIND/global pi_ws_bind first,
+  // then legacy PI_STATUSPAGE_BIND/statuspage_bind, so a hub reachable by remote Pi
+  // sessions does not silently bind its Status Page to loopback only.
+  //
+  // `resolveSetting` reports an explicitly stored default as source "D", so inspect
+  // the raw global file to distinguish an absent key from an explicit loopback bind
+  // (the Python server treats key presence as authoritative).
+  const resolveConfiguredBindInfo = (
+    ctx?: any,
+  ): { bind: string; remoteReadOnly: boolean } => {
+    const cwd = getSpCwd(ctx);
+    const wsEnv = resolveSetting(cwd, "pi_ws_bind");
+    if (wsEnv?.source === "E") {
+      return {
+        bind: parseBindAddress(wsEnv.value) ?? DEFAULT_BIND_ADDRESS,
+        remoteReadOnly: true,
+      };
+    }
+    const globalSettings = readSettingsFile(getGlobalSettingsPath());
+    if (globalSettings && Object.prototype.hasOwnProperty.call(globalSettings, "pi_ws_bind")) {
+      return {
+        bind: parseBindAddress(globalSettings.pi_ws_bind) ?? DEFAULT_BIND_ADDRESS,
+        remoteReadOnly: true,
+      };
+    }
+    const statuspageEnv = resolveSetting(cwd, "statuspage_bind");
+    if (statuspageEnv?.source === "E") {
+      return {
+        bind: parseBindAddress(statuspageEnv.value) ?? DEFAULT_BIND_ADDRESS,
+        remoteReadOnly: false,
+      };
+    }
+    if (globalSettings && Object.prototype.hasOwnProperty.call(globalSettings, "statuspage_bind")) {
+      return {
+        bind: parseBindAddress(globalSettings.statuspage_bind) ?? DEFAULT_BIND_ADDRESS,
+        remoteReadOnly: false,
+      };
+    }
+    return { bind: DEFAULT_BIND_ADDRESS, remoteReadOnly: false };
+  };
+  const resolveConfiguredBind = (ctx?: any): string => resolveConfiguredBindInfo(ctx).bind;
   // Forward an explicit env override (PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES) to the daemon;
   // leave global-file/default unset so statuspage_server.py hot-reloads ~/.pi/pi-config-settings.json live.
   const resolveRefreshIntervalOverride = (ctx?: any): number | null => {
@@ -498,6 +780,40 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
       : registerRepoWithStatuspage(port, repoRoot, label, hostOverride ?? resolveProbeHost(lastCtx));
   const resolveRoot = opts.resolveRepoRootFn ?? findGitRepoRoot;
   const sleep = opts.sleepFn ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const fetchRemoteRepos = (port: number, host?: string) =>
+    opts.fetchStatuspageReposFn
+      ? opts.fetchStatuspageReposFn(port, host)
+      : fetchStatuspageRepos(port, host ?? "127.0.0.1");
+  const fetchRemoteStatuspagePort = (host: string, hubPort: number, secure: boolean) =>
+    opts.fetchRemoteStatuspagePortFn
+      ? opts.fetchRemoteStatuspagePortFn(host, hubPort, secure)
+      : fetchHubStatuspagePort(host, hubPort, secure);
+  const resolveRemoteTarget = async (cwd: string): Promise<StatuspageRemoteTarget | null> => {
+    if (!isRemoteHubMode(cwd)) return null;
+    const remote = getRemoteHubConfig(cwd);
+    if (!remote?.url) return null;
+    const hubTarget = resolveRemoteHubHttpTarget(remote.url);
+    if (!hubTarget) return null;
+    const fallbackPort = resolveConfiguredPort(lastCtx);
+    let discoveredPort: number | null = null;
+    try {
+      discoveredPort = await fetchRemoteStatuspagePort(hubTarget.host, hubTarget.port, hubTarget.secure);
+    } catch (err: any) {
+      log.debug("statuspage_remote_port_discovery_failed", {
+        host: hubTarget.host,
+        port: hubTarget.port,
+        error: err?.message ?? String(err),
+      });
+    }
+    const statuspagePort =
+      typeof discoveredPort === "number" &&
+      Number.isInteger(discoveredPort) &&
+      discoveredPort > 0 &&
+      discoveredPort <= 65535
+        ? discoveredPort
+        : fallbackPort;
+    return resolveRemoteStatuspageTarget(remote.url, statuspagePort);
+  };
   const watchDir =
     opts.watchDirFn ??
     ((
@@ -574,11 +890,38 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
       const portSnapshot = activePort;
       const bindSnapshot = activeBind ?? resolveConfiguredBind(ctx);
       const slugSnapshot = activeSlug;
+      const remoteHub = isRemoteHubMode(getSpCwd(ctx));
       const url = buildStatuspageRepoUrl(portSnapshot, slugSnapshot, bindSnapshot);
       const label = hyperlink("status", url);
       setSlot("statuspage", ctx.ui.theme.fg("accent", label), ctx);
       setSlotTooltip("statuspage", (theme, termRows, termCols) => {
         const urlPath = slugSnapshot ? `/?repo=${encodeURIComponent(slugSnapshot)}` : "";
+        if (remoteHub) {
+          if (!theme) {
+            return {
+              title: "status",
+              lines: [url, `Remote hub status page (${bindSnapshot}:${portSnapshot})`],
+              maxWidth: Math.max(24, Math.min(78, url.length + 4)),
+              maxLines: 2,
+            };
+          }
+          const fg = (color: Parameters<typeof theme.fg>[0], text: string): string => {
+            try {
+              return theme.fg(color, text);
+            } catch {
+              return text;
+            }
+          };
+          return {
+            title: "status",
+            lines: [
+              fg("accent", url),
+              fg("dim", `Remote hub status page (${bindSnapshot}:${portSnapshot})`),
+            ],
+            maxWidth: Math.max(24, Math.min(78, url.length + 4)),
+            maxLines: 2,
+          };
+        }
         return buildDaemonQrTooltip({
           service: "status",
           settingKey: "statuspage_bind",
@@ -675,6 +1018,17 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     emitInfo();
   }
 
+  function resolveActualRunningBind(
+    running: { health: StatuspageHealth; lock: StatuspageLockInfo | null },
+    ctx?: any,
+  ): string {
+    return (
+      parseBindAddress(running.health.bind) ??
+      parseBindAddress(running.lock?.bind) ??
+      resolveDetectedBind(running, ctx)
+    );
+  }
+
   async function startDaemon(
     ctx: any,
     notifyProgress: boolean,
@@ -693,35 +1047,64 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     }
     stateEpoch++;
     const isStale = () => shutDown || (expectedGen !== undefined && expectedGen !== sessionGen);
+    const configuredBind = resolveConfiguredBind(ctx);
     const existing = await detectRunning();
     if (isStale()) return { ok: false, running: false, port: null, text: "statuspage start superseded." };
     if (existing) {
-      const detectedBind = resolveDetectedBind(existing, ctx);
-      const reg = await ensureRegistered(existing.health.port, cwd, existing.probeHost);
-      if (isStale()) return { ok: false, running: false, port: null, text: "statuspage start superseded." };
-      stateEpoch++;
-      activePort = existing.health.port;
-      activeBind = detectedBind;
-      activeSlug = reg.ok ? reg.slug : null;
-      activeCwd = cwd;
-      activePid = existing.health.pid ?? existing.lock?.pid ?? null;
-      activeRegFailed = reg.attempted && !reg.ok;
-      updateTuiSlot(ctx);
-      emitInfo();
-      const url = buildStatuspageRepoUrl(activePort, activeSlug, activeBind);
-      const regNote = reg.attempted && !reg.ok ? " (repo registration failed; showing hub root)" : "";
-      return { ok: true, running: true, port: activePort, text: `statuspage is already running at ${url}${regNote}` };
+      const existingBind = resolveActualRunningBind(existing, ctx);
+      if (existingBind !== configuredBind && existing.health.pid) {
+        log.info("statuspage_rebind_restart", {
+          from: existingBind,
+          to: configuredBind,
+          port: existing.health.port,
+          pid: existing.health.pid,
+        });
+        stopPid(existing.health.pid);
+        try {
+          if (fs.existsSync(lockfilePath)) fs.unlinkSync(lockfilePath);
+        } catch {
+          /* ignore */
+        }
+        await sleep(300);
+        if (isStale()) return { ok: false, running: false, port: null, text: "statuspage start superseded." };
+      } else {
+        const detectedBind = resolveDetectedBind(existing, ctx);
+        const reg = await ensureRegistered(existing.health.port, cwd, existing.probeHost);
+        if (isStale()) return { ok: false, running: false, port: null, text: "statuspage start superseded." };
+        stateEpoch++;
+        activePort = existing.health.port;
+        activeBind = detectedBind;
+        activeSlug = reg.ok ? reg.slug : null;
+        activeCwd = cwd;
+        activePid = existing.health.pid ?? existing.lock?.pid ?? null;
+        activeRegFailed = reg.attempted && !reg.ok;
+        updateTuiSlot(ctx);
+        emitInfo();
+        const url = buildStatuspageRepoUrl(activePort, activeSlug, activeBind);
+        const regNote = reg.attempted && !reg.ok ? " (repo registration failed; showing hub root)" : "";
+        return { ok: true, running: true, port: activePort, text: `statuspage is already running at ${url}${regNote}` };
+      }
     }
 
     const repoRoot = resolveEligibleRepoRoot(cwd);
     const configuredPort = resolveConfiguredPort(ctx);
-    const configuredBind = resolveConfiguredBind(ctx);
+    const bindInfo = resolveConfiguredBindInfo(ctx);
+    const configuredBindForSpawn = bindInfo.bind;
     const refreshOverride = resolveRefreshIntervalOverride(ctx);
     if (notifyProgress && ctx?.hasUI && isLiveExtensionCtx(ctx)) {
-      const displayHost = configuredBind.includes(":") ? `[${configuredBind}]` : configuredBind;
+      const displayHost = configuredBindForSpawn.includes(":")
+        ? `[${configuredBindForSpawn}]`
+        : configuredBindForSpawn;
       ctx.ui.notify(`Starting statuspage on ${displayHost}:${configuredPort}…`, "info");
     }
-    spawnServer(configuredPort, repoRoot, lockfilePath, configuredBind, refreshOverride);
+    spawnServer(
+      configuredPort,
+      repoRoot,
+      lockfilePath,
+      configuredBindForSpawn,
+      refreshOverride,
+      bindInfo.remoteReadOnly,
+    );
     const ready = await waitReady(configuredPort, STARTUP_WAIT_SECONDS);
     if (isStale()) return { ok: false, running: false, port: null, text: "statuspage start superseded." };
     if (!ready) {
@@ -912,6 +1295,65 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     externalSyncPending = false;
   }
 
+  async function syncRemoteHubStatus(
+    ctx: any,
+    expectedGen: number,
+    epoch: number,
+    target: StatuspageRemoteTarget,
+  ): Promise<void> {
+    const cwd = getSpCwd(ctx);
+    const health = await probeHealth(target.port, target.host);
+    if (shutDown || expectedGen !== sessionGen || epoch !== stateEpoch) return;
+    if (!isLiveExtensionCtx(ctx) || !hasInteractiveTui(ctx) || !isStatuspageEnabled(ctx)) return;
+
+    if (!health?.ok) {
+      if (activePort !== null) {
+        log.info("statuspage_remote_sync_cleared", {
+          host: target.host,
+          port: target.port,
+          prevPort: activePort,
+          prevBind: activeBind,
+        });
+        clearActiveState(ctx);
+      }
+      return;
+    }
+
+    const repoRoot = resolveEligibleRepoRoot(cwd);
+    let nextSlug: string | null = null;
+    if (repoRoot) {
+      const repos = await fetchRemoteRepos(target.port, target.host);
+      if (shutDown || expectedGen !== sessionGen || epoch !== stateEpoch) return;
+      nextSlug = resolveRegisteredStatuspageSlug(repos, repoRoot);
+    }
+    if (!isLiveExtensionCtx(ctx) || !hasInteractiveTui(ctx) || !isStatuspageEnabled(ctx)) return;
+
+    const nextPid = health.pid ?? null;
+    const stateChanged =
+      activePort !== target.port ||
+      activeBind !== target.host ||
+      activeSlug !== nextSlug ||
+      activeCwd !== cwd ||
+      activePid !== nextPid ||
+      activeRegFailed;
+    activePort = target.port;
+    activeBind = target.host;
+    activeSlug = nextSlug;
+    activeCwd = cwd;
+    activePid = nextPid;
+    activeRegFailed = false;
+    if (stateChanged) {
+      log.info("statuspage_remote_sync_updated", {
+        host: target.host,
+        port: target.port,
+        slug: activeSlug,
+        repoRoot: repoRoot ?? null,
+      });
+      updateTuiSlot(ctx);
+      emitInfo();
+    }
+  }
+
   async function syncExternalStatus(expectedGen: number): Promise<void> {
     if (shutDown || expectedGen !== sessionGen) return;
     const ctx = lastCtx;
@@ -928,6 +1370,15 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     const epoch = stateEpoch;
     try {
       const cwd = getSpCwd(ctx);
+      if (isRemoteHubMode(cwd)) {
+        const target = await resolveRemoteTarget(cwd);
+        if (!target) {
+          if (activePort !== null) clearActiveState(ctx);
+          return;
+        }
+        await syncRemoteHubStatus(ctx, expectedGen, epoch, target);
+        return;
+      }
       const running = await detectRunning();
       if (shutDown || expectedGen !== sessionGen || epoch !== stateEpoch) return;
       if (!isLiveExtensionCtx(ctx) || !hasInteractiveTui(ctx) || !isStatuspageEnabled(ctx)) return;
@@ -1043,14 +1494,17 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     stopExternalSync();
     if (shutDown || expectedGen !== sessionGen) return;
     if (!hasInteractiveTui(ctx)) return;
-    attachLockWatcher(expectedGen);
+    const remoteHub = isRemoteHubMode(getSpCwd(ctx));
+    if (!remoteHub) {
+      attachLockWatcher(expectedGen);
+    }
     if (livenessPollMs > 0) {
       livenessTimer = setInterval(() => {
         if (shutDown || expectedGen !== sessionGen) {
           stopExternalSync();
           return;
         }
-        if (!lockWatcher && fs.existsSync(path.dirname(lockfilePath))) {
+        if (!remoteHub && !lockWatcher && fs.existsSync(path.dirname(lockfilePath))) {
           attachLockWatcher(expectedGen);
         }
         void syncExternalStatus(expectedGen);
@@ -1061,7 +1515,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
 
   const unsubSettingsWatch = subscribeDaemonSettingsChanged(
     pi,
-    new Set(["statuspage_bind", "statuspage_port", "statuspage_enable"]),
+    new Set(["pi_ws_bind", "statuspage_bind", "statuspage_port", "statuspage_enable"]),
     async ({ keys, cwd }) => {
       const ctx = lastCtx;
       if (isHeadlessChildSession() || (ctx != null && !hasInteractiveTui(ctx))) return;
@@ -1079,7 +1533,16 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
 
       const nextBind = resolveConfiguredBind(effectiveCtx);
       const nextPort = resolveConfiguredPort(effectiveCtx);
-      const needsRestart = keys.has("statuspage_bind") || keys.has("statuspage_port");
+      const needsRestart = keys.has("pi_ws_bind") || keys.has("statuspage_bind") || keys.has("statuspage_port");
+      if (isRemoteHubMode(effectiveCtx.cwd || cwd)) {
+        // Remote-hub mode never restarts a local daemon; refresh the hub link now
+        // instead of clearing it and waiting for the next liveness poll.
+        if (ctx && hasInteractiveTui(ctx)) {
+          if (!livenessTimer) startExternalSync(ctx, sessionGen);
+          void syncExternalStatus(sessionGen);
+        }
+        return;
+      }
       const res = needsRestart
         ? await executeAction("restart", effectiveCtx, { notifyProgress: false })
         : await startDaemon(effectiveCtx, false);
@@ -1113,8 +1576,17 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     lastCtx = ctx;
     const cwd = getSpCwd(ctx);
     if (isRemoteHubMode(cwd)) {
-      log.info("statuspage_sync_skipped_remote_hub_mode", { cwd });
-      clearActiveState(ctx);
+      log.info("statuspage_sync_remote_hub_mode", { cwd });
+      if (!isStatuspageEnabled(ctx)) {
+        clearActiveState(ctx);
+        return;
+      }
+      if (hasInteractiveTui(ctx)) {
+        startExternalSync(ctx, gen);
+        void syncExternalStatus(gen);
+      } else {
+        clearActiveState(ctx);
+      }
       return;
     }
     if (!isStatuspageEnabled(ctx)) return;
@@ -1128,6 +1600,17 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
         const running = await detectRunning();
         if (shutDown || gen !== sessionGen) return;
         if (running) {
+          const configuredBind = resolveConfiguredBind(ctx);
+          const runningBind = resolveActualRunningBind(running, ctx);
+          if (allowAutoSpawn && isInteractiveTui && runningBind !== configuredBind) {
+            log.info("statuspage_session_rebind", {
+              from: runningBind,
+              to: configuredBind,
+              port: running.health.port,
+            });
+            await startDaemon(ctx, false, gen);
+            return;
+          }
           const detectedBind = resolveDetectedBind(running, ctx);
           const reg = await ensureRegistered(running.health.port, cwd, running.probeHost);
           if (shutDown || gen !== sessionGen) return;

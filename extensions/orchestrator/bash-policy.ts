@@ -7938,6 +7938,175 @@ export function splitBashStatements(command: string): string[] {
     .filter(Boolean);
 }
 
+interface UnquotedShellSeparator {
+  start: number;
+  end: number;
+  kind: "control" | "pipe";
+  separator: string;
+}
+
+/**
+ * Scan for UNQUOTED shell separators, honoring single quotes, double quotes
+ * (with backslash escapes), ANSI-C `$'...'`, unquoted backslash escapes,
+ * command/process substitutions, and backticks. Redirection operators that
+ * contain a would-be separator (`>&`, `<&`, `&>`, `&>>`, `>|`) are skipped.
+ *
+ * `control` separators (`\n`, `;`, `&&`, `||`, background `&`) split command
+ * chains; `pipe` separators (`|`, `|&`) split pipeline stages.
+ */
+function scanUnquotedShellSeparators(input: string): UnquotedShellSeparator[] {
+  const spans: UnquotedShellSeparator[] = [];
+  let i = 0;
+
+  while (i < input.length) {
+    const ch = input[i]!;
+
+    const cont = skipLineContinuation(input, i);
+    if (cont > 0) {
+      i += cont;
+      continue;
+    }
+
+    if (ch === "\\" && i + 1 < input.length) {
+      i += 2;
+      continue;
+    }
+
+    if (ch === "$" && input[i + 1] === "'") {
+      const close = scanAnsiCQuoteEnd(input, i + 1);
+      i = close === null ? input.length : close + 1;
+      continue;
+    }
+
+    if (ch === "'") {
+      const close = input.indexOf("'", i + 1);
+      i = close === -1 ? input.length : close + 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      const close = scanDoubleQuoteEnd(input, i);
+      i = close === null ? input.length : close + 1;
+      continue;
+    }
+
+    if ((ch === "$" || ch === "<" || ch === ">") && input[i + 1] === "(") {
+      const close = matchingSubstParenIndex(input, i + 1);
+      i = close === null ? input.length : close + 1;
+      continue;
+    }
+
+    if (ch === "`") {
+      const close = scanBacktickEnd(input, i);
+      i = close === null ? input.length : close + 1;
+      continue;
+    }
+
+    // Redirection operators that contain a would-be separator.
+    if (ch === ">" && (input[i + 1] === "&" || input[i + 1] === "|")) {
+      i += 2;
+      continue;
+    }
+    if (ch === "<" && input[i + 1] === "&") {
+      i += 2;
+      continue;
+    }
+    if (ch === "&" && input[i + 1] === ">") {
+      i += input[i + 2] === ">" ? 3 : 2;
+      continue;
+    }
+
+    if (ch === "\n" || ch === ";") {
+      spans.push({ start: i, end: i + 1, kind: "control", separator: ch });
+      i++;
+      continue;
+    }
+    if (ch === "&" && input[i + 1] === "&") {
+      spans.push({ start: i, end: i + 2, kind: "control", separator: "&&" });
+      i += 2;
+      continue;
+    }
+    if (ch === "|" && input[i + 1] === "|") {
+      spans.push({ start: i, end: i + 2, kind: "control", separator: "||" });
+      i += 2;
+      continue;
+    }
+    if (ch === "|" && input[i + 1] === "&") {
+      spans.push({ start: i, end: i + 2, kind: "pipe", separator: "|&" });
+      i += 2;
+      continue;
+    }
+    if (ch === "|") {
+      spans.push({ start: i, end: i + 1, kind: "pipe", separator: "|" });
+      i++;
+      continue;
+    }
+    if (ch === "&") {
+      spans.push({ start: i, end: i + 1, kind: "control", separator: "&" });
+      i++;
+      continue;
+    }
+
+    i++;
+  }
+
+  return spans;
+}
+
+/**
+ * Quote- and escape-aware statement split for dangerous-command classification.
+ *
+ * `splitBashStatements` deliberately splits on shell metacharacters even inside
+ * quotes (a fail-closed bias for allowlist matching). That is wrong when the
+ * goal is to identify the command a statement actually runs: a read-only
+ * `rg -n 'rm -rf|rm -fr' path` must not shatter into fake `rm` statements.
+ *
+ * This variant keeps the same heredoc-body stripping, line-continuation
+ * collapsing, and subshell-grouping-paren normalization, then splits ONLY on
+ * unquoted statement/pipe separators. With `includeSubstitutions`, command and
+ * process substitution bodies are recursively split too, so a shell hidden in
+ * `$(...)`/backticks is still classified as its own statement.
+ */
+export function splitBashStatementsForClassification(
+  command: string,
+  opts?: { includeSubstitutions?: boolean },
+): string[] {
+  return splitBashStatementsForClassificationInner(command, opts?.includeSubstitutions === true, 0);
+}
+
+const MAX_CLASSIFICATION_SUBST_DEPTH = 8;
+
+function splitBashStatementsForClassificationInner(
+  command: string,
+  includeSubstitutions: boolean,
+  depth: number,
+): string[] {
+  const normalized = stripSubshellGroupingParens(
+    stripHeredocBodies(command).replace(/\\\r?\n/g, " "),
+  );
+  const statements: string[] = [];
+  let cursor = 0;
+
+  for (const span of scanUnquotedShellSeparators(normalized)) {
+    const text = normalized.slice(cursor, span.start).trim();
+    if (text) statements.push(text);
+    cursor = span.end;
+  }
+
+  const tail = normalized.slice(cursor).trim();
+  if (tail) statements.push(tail);
+
+  if (includeSubstitutions && depth < MAX_CLASSIFICATION_SUBST_DEPTH) {
+    for (const stmt of [...statements]) {
+      for (const sub of extractSubshells(stmt)) {
+        statements.push(...splitBashStatementsForClassificationInner(sub, true, depth + 1));
+      }
+    }
+  }
+
+  return statements;
+}
+
 /**
  * User-approved allowlist for recurring legitimate dangerous-looking commands
  * (issue #949, PR #950). Entries live in the `dangerous_command_allowlist`
@@ -12941,31 +13110,14 @@ function evaluatePodmanSandboxRelaxation(
   const { home, protectedComsRoots, workspaceMountRoots } = buildPodmanProtectedRoots(comsDir, sessionCwd);
 
   const chainSpans: Array<{ start: number; end: number; separator: string }> = [];
-  const chainSepRe = /\n|;|&&|&|\|\|/g;
   let chainCursor = 0;
-  let chainMatch: RegExpExecArray | null;
-  while ((chainMatch = chainSepRe.exec(normalized)) !== null) {
-    if (chainMatch[0] === "&") {
-      const prevIdx = chainMatch.index - 1;
-      const prevCh = prevIdx >= 0 ? normalized[prevIdx] : "";
-      const nextCh = normalized[chainMatch.index + 1] ?? "";
-      // Skip `&` only when part of an unescaped redirect (`&>`, `>&`, `<&`):
-      // count backslashes before `prevIdx` so `\<&` / `\>&` stays a background `&` (#1733).
-      if (nextCh === ">") {
-        let bs = 0;
-        for (let bi = prevIdx; bi >= 0 && normalized[bi] === "\\"; bi--) bs++;
-        if (bs % 2 === 0) continue;
-      }
-      if (prevCh === ">" || prevCh === "<") {
-        let bs = 0;
-        for (let bi = prevIdx - 1; bi >= 0 && normalized[bi] === "\\"; bi--) bs++;
-        if (bs % 2 === 0) continue;
-      }
+  for (const span of scanUnquotedShellSeparators(normalized)) {
+    // Chains split on control operators only; pipeline stages are split below.
+    if (span.kind !== "control") continue;
+    if (normalized.slice(chainCursor, span.start).trim()) {
+      chainSpans.push({ start: chainCursor, end: span.start, separator: span.separator });
     }
-    if (normalized.slice(chainCursor, chainMatch.index).trim()) {
-      chainSpans.push({ start: chainCursor, end: chainMatch.index, separator: chainMatch[0] });
-    }
-    chainCursor = chainMatch.index + chainMatch[0].length;
+    chainCursor = span.end;
   }
   if (normalized.slice(chainCursor).trim()) {
     chainSpans.push({ start: chainCursor, end: normalized.length, separator: "" });
@@ -13015,18 +13167,17 @@ function evaluatePodmanSandboxRelaxation(
     }
     const chainSlice = normalized.slice(chainSpan.start, chainSpan.end);
     const stageEntries: Array<{ text: string; key: string; start: number; end: number }> = [];
-    const pipeRe = /\|/g;
     let stageCursor = 0;
-    let pipeMatch: RegExpExecArray | null;
-    while ((pipeMatch = pipeRe.exec(chainSlice)) !== null) {
+    for (const span of scanUnquotedShellSeparators(chainSlice)) {
+      if (span.kind !== "pipe") continue;
       const start = chainSpan.start + stageCursor;
-      const end = chainSpan.start + pipeMatch.index;
-      const text = chainSlice.slice(stageCursor, pipeMatch.index).trim();
+      const end = chainSpan.start + span.start;
+      const text = chainSlice.slice(stageCursor, span.start).trim();
       if (text) {
         const key = normalizedKeySource.slice(start, end).trim();
         stageEntries.push({ text, key: key || text, start, end });
       }
-      stageCursor = pipeMatch.index + pipeMatch[0].length;
+      stageCursor = span.end;
     }
     const tailStart = chainSpan.start + stageCursor;
     const tailEnd = chainSpan.end;
@@ -13451,8 +13602,9 @@ async function checkDangerousCommands(
   ui?: BashPolicyUi | null,
   podmanSandbox?: { containerName: string; comsDir?: string } | null,
 ): Promise<EnforcementResult> {
-  const statements = splitBashStatements(command);
-  const dangerousRawStatements = statements.filter((stmt) => {
+  const statements = splitBashStatementsForClassification(command);
+  const dangerousStatements = splitBashStatementsForClassification(command, { includeSubstitutions: true });
+  const dangerousRawStatements = dangerousStatements.filter((stmt) => {
     if (isReadOnlyStatement(stmt)) return false;
     if (isNoexecSyntaxCheck(stmt)) {
       enfLog.info("dangerous_gate_noexec_syntax_check", {
@@ -13513,22 +13665,28 @@ async function checkDangerousCommands(
     }
   }
 
-  const relativeRm = statements
+  const relativeRm = dangerousStatements
     .map((stmt) => ({
       stmt,
       target:
         isReadOnlyStatement(stmt) || podmanExemptStatements?.has(stmt)
           ? null
           : relativeRecursiveRmTarget(stmt, rmOpts),
+      topLevel: statements.includes(stmt),
     }))
     .find((r) => r.target !== null);
   if (relativeRm && relativeRm.target !== null) {
     enfLog.warn("recursive_rm_relative_path_blocked", { target: relativeRm.target });
     const nonLiteral = /[$`*?[\]]/.test(relativeRm.target);
-    const rewrite = nonLiteral
-      ? `Rewrite with a LITERAL full path (no variables or globs — an approval must bind to ` +
-        `one concrete folder) and re-run.`
-      : `Rewrite as rm -rf ${resolve(resolveEffectiveCwd(command, cwd), relativeRm.target)} (full path) and re-run. `;
+    // Only a top-level `rm` statement may suggest an `rm -rf <abs>` rewrite.
+    // A nested substitution is an `rm` command too, but rewriting the outer
+    // command into a direct recursive delete would be unsafe guidance.
+    const rewrite = !relativeRm.topLevel
+      ? `Rewrite the nested command with a LITERAL absolute path (no variables or globs) and re-run.`
+      : nonLiteral
+        ? `Rewrite with a LITERAL full path (no variables or globs — an approval must bind to ` +
+          `one concrete folder) and re-run.`
+        : `Rewrite as rm -rf ${resolve(resolveEffectiveCwd(command, cwd), relativeRm.target)} (full path) and re-run. `;
     return {
       block: true,
       reason:
@@ -13828,7 +13986,7 @@ export async function handleDecisionFlaggedDangerousBash(opts: {
   // First check whether the static dangerous-command checker matches concrete statements.
   // If so, reuse the full statement-level allowlist / Podman sandbox / `.pi/tmp` / interactive flow
   // and annotate any block reason with decision-model attribution.
-  const statements = splitBashStatements(opts.command);
+  const statements = splitBashStatementsForClassification(opts.command, { includeSubstitutions: true });
   const staticMatched = statements.some(
     (stmt) => !isReadOnlyStatement(stmt) && !isNoexecSyntaxCheck(stmt) && DANGEROUS.some((p) => p.test(stmt)),
   );

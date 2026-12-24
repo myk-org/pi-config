@@ -15,6 +15,7 @@ import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "../shared/logger.js";
+import { checkDelegatedTaskGuard } from "../shared/delegated-task-guard.js";
 import { isThinkingLevel, type ThinkingLevel } from "../shared/thinking-levels.js";
 import {
   appendModelUsageRecords,
@@ -1370,8 +1371,14 @@ export function registerSubagentTool(
     const spawnStep = (i: number, prev: string): { id: string; error?: string; model?: string } => {
       const s = steps[i];
       const name = stepName(i);
+      const expandedTask = withPrevious(s.task, prev);
+      const delegatedBlock = checkDelegatedTaskGuard(expandedTask);
+      if (delegatedBlock) {
+        log.warn("async_chain_step_blocked_by_mandatory_skill", { step: i + 1, agent: s.agent });
+        return { id: "", error: delegatedBlock };
+      }
       log.info("async_chain_step_spawn", { step: i + 1, total, agent: s.agent, name });
-      return spawnAsyncAgent(s.agent, withPrevious(s.task, prev), s.cwd, stepAgents(i, s.cwd), {
+      return spawnAsyncAgent(s.agent, expandedTask, s.cwd, stepAgents(i, s.cwd), {
         name,
         parentModelId,
         parentProvider,
@@ -1829,6 +1836,15 @@ export function registerSubagentTool(
     for (let i = 0; i < params.chain.length; i++) {
       const s = params.chain[i];
       const t = s.task.replace(/\{previous\}/g, prev);
+      const delegatedBlock = checkDelegatedTaskGuard(t);
+      if (delegatedBlock) {
+        log.warn("sync_chain_step_blocked_by_mandatory_skill", { step: i + 1, agent: s.agent });
+        return {
+          content: [{ type: "text" as const, text: delegatedBlock }],
+          details: mkd("chain")(results),
+          isError: true,
+        };
+      }
       const chainUpdate: OnUpdate | undefined = onUpdate
         ? (p) => {
             const c = p.details?.results[0];

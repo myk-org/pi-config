@@ -181,6 +181,22 @@ describe("sidebar peer nesting helpers (#1527)", () => {
     assert.equal(sessionRowDisplayLabel({ name: "Gemini 4 Neon", model: "Gemini 4 Neon", comsName: "peer-1", supervisedPeer: true }), "peer-1");
     assert.equal(sessionRowDisplayLabel({ name: undefined, model: "Gemini 4 Neon", comsName: "peer-1", supervisedPeer: true }), "peer-1");
   });
+
+  it("places direct remote main Pi session in top-level group nodes", () => {
+    const remoteMain = makeSession("s-remote-main", {
+      cwd: "/srv/workspace/pi-config",
+      name: "Remote Main",
+      remote: true,
+      machine: "mediaserver",
+      container: false,
+    });
+
+    const parts = partitionSidebarSessions([remoteMain], { pinnedIds: EMPTY_IDS, archivedIds: EMPTY_IDS });
+    assert.equal(parts.groups.length, 1);
+    assert.equal(parts.groups[0].name, "pi-config");
+    assert.deepEqual(parts.groups[0].nodes.map((n) => n.session.sessionId), ["s-remote-main"]);
+    assert.deepEqual(parts.groups[0].projectPeers, []);
+  });
 });
 
 describe("SessionSidebar component hierarchy (#1527)", () => {
@@ -286,6 +302,79 @@ describe("SessionSidebar component hierarchy (#1527)", () => {
     assert.equal((container.textContent ?? "").includes("peer-fb"), true);
     await render({ sessions: [parent, child, fallbackBusy, remotePeer], activeSessionId: "s-remote" });
     assert.equal((container.textContent ?? "").includes("peer-remote"), true);
+  });
+
+  it("renders direct remote main Pi session at top level with remote-host badge", async () => {
+    const remoteMain = makeSession("s-remote-main", {
+      cwd: "/srv/workspace/pi-config",
+      name: "Remote Main",
+      remote: true,
+      machine: "mediaserver",
+      container: false,
+    });
+
+    const { container } = await renderSidebar({ sessions: [remoteMain] });
+    const row = elements(container, "div").find((el) => el.getAttribute("data-session-id") === "s-remote-main");
+    assert.ok(row, "expected direct remote main row");
+    assert.equal(row.getAttribute("data-remote-main"), "true");
+    assert.equal(row.getAttribute("data-nested-under"), null);
+    assert.equal(row.getAttribute("data-nested-under-project"), null);
+
+    const remoteBadge = elements(row, "span").find(
+      (el) => el.getAttribute("data-testid") === "sidebar-peer-remote-badge",
+    );
+    assert.ok(remoteBadge, "expected remote badge");
+    assert.equal(remoteBadge.getAttribute("data-remote-kind"), "main");
+    assert.equal(remoteBadge.textContent?.trim(), "remote · mediaserver");
+
+    const runtimeBadge = elements(row, "span").find(
+      (el) => el.getAttribute("data-testid") === "sidebar-peer-runtime-badge",
+    );
+    assert.ok(runtimeBadge, "expected remote-host runtime badge");
+    assert.equal(runtimeBadge.getAttribute("data-runtime"), "remote-host");
+    assert.equal(runtimeBadge.textContent?.trim(), "🖥️");
+
+    const fullText = container.textContent ?? "";
+    assert.equal(fullText.includes("Peers (1)"), false);
+    assert.equal(fullText.includes("↳"), false);
+    assert.equal(fullText.includes("📦"), false);
+  });
+
+  it("renders containerized remote peer under Peers group with container badge", async () => {
+    const remotePeer = makeSession("s-remote-peer", {
+      cwd: "/srv/sandboxes/pi-peer-1/workspace",
+      projectRoot: "/srv/workspace/pi-config",
+      comsProject: "srv__workspace__pi-config",
+      comsName: "worker-1",
+      remote: true,
+      machine: "gpu-box",
+      container: true,
+      supervisedPeer: true,
+    });
+
+    const { container } = await renderSidebar({ sessions: [remotePeer] });
+    const fullText = container.textContent ?? "";
+    assert.equal(fullText.includes("Peers (1)"), true);
+    assert.equal(fullText.includes("↳"), true);
+
+    const row = elements(container, "div").find((el) => el.getAttribute("data-session-id") === "s-remote-peer");
+    assert.ok(row, "expected remote peer row");
+    assert.equal(row.getAttribute("data-remote-main"), null);
+
+    const remoteBadge = elements(row, "span").find(
+      (el) => el.getAttribute("data-testid") === "sidebar-peer-remote-badge",
+    );
+    assert.ok(remoteBadge, "expected remote peer badge");
+    assert.equal(remoteBadge.getAttribute("data-remote-kind"), "peer");
+    assert.equal(remoteBadge.textContent?.trim(), "remote · gpu-box");
+
+    const containerBadge = elements(row, "span").find(
+      (el) => el.getAttribute("data-testid") === "sidebar-peer-runtime-badge",
+    );
+    assert.ok(containerBadge, "expected container runtime badge");
+    assert.equal(containerBadge.getAttribute("data-runtime"), "container");
+    assert.equal(containerBadge.textContent?.trim(), "📦");
+    assert.equal((row.textContent ?? "").includes("🖥️"), false);
   });
 });
 

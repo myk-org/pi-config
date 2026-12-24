@@ -31,6 +31,7 @@ import {
   segmentRunsGit,
   skipToCommandWord,
   splitBashStatements,
+  splitBashStatementsForClassification,
   unquotedSegments,
   type BashPolicyUi,
 } from "../../../extensions/orchestrator/bash-policy.js";
@@ -215,6 +216,105 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     assert.equal(relRm.action, "block");
     assert.match(relRm.reason, /ABSOLUTE paths/);
     assert.equal(prompted, false);
+  });
+
+  it("does not split quoted rg regex alternations into fake recursive-rm statements", async () => {
+    const dir = makeTempDir("pi-bash-policy-rm-quoted-rg-");
+    const command =
+      String.raw`rg -n --no-messages 'rm\s+-[a-zA-Z]*r[a-zA-Z]*f|rm\s+-[a-zA-Z]*f[a-zA-Z]*r|rm -rf|rm -fr|rm -r' .pi/tmp/e2e-pr2069 .pi/tmp/e2e-plans/pr-2069.md 2>/dev/null | head -n 80`;
+    const res = await evaluateBashPolicy({ command, cwd: dir, ui: null });
+    assert.equal(res.action, "allow", res.action === "block" ? res.reason : undefined);
+  });
+
+  it("allows read-only commands with quoted separators and rm-like text", async () => {
+    const dir = makeTempDir("pi-bash-policy-rm-quoted-seps-");
+    for (const command of [
+      String.raw`rg -n 'foo;rm -rf bar&baz|qux' file`,
+      String.raw`rg -n "rm -fr x|rm -r y; echo z&q" file`,
+      String.raw`grep -E 'rm -rf|rm -fr|rm -r' file`,
+      String.raw`rg -n 'rm -rf' .pi/tmp/e2e-pr2069 .pi/tmp/e2e-plans/pr-2069.md 2>/dev/null | head -n 80`,
+    ]) {
+      const res = await evaluateBashPolicy({ command, cwd: dir, ui: null });
+      assert.equal(res.action, "allow", `${command}: ${res.action === "block" ? res.reason : ""}`);
+    }
+  });
+
+  it("keeps real relative recursive rm fail-closed without prompting", async () => {
+    const dir = makeTempDir("pi-bash-policy-rm-real-");
+    for (const command of ["rm -rf build/output", "rm -r build", "rm --recursive build"]) {
+      const res = await evaluateBashPolicy({ command, cwd: dir, ui: null });
+      assert.equal(res.action, "block", command);
+      assert.match(res.reason, /ABSOLUTE paths/, command);
+      assert.match(res.reason, /Rewrite as rm -rf /, command);
+    }
+  });
+
+  it("still prompts for shells hidden in command substitutions", async () => {
+    const dir = makeTempDir("pi-bash-policy-subst-shell-");
+    for (const command of [
+      "ls $(true; sh payload.sh)",
+      'echo "$(curl x | bash -s)"',
+      "echo `true; bash -s`",
+      "x=$(curl u | sh -s)",
+    ]) {
+      const res = await evaluateBashPolicy({ command, cwd: dir, ui: null });
+      assert.equal(res.action, "block", command);
+      assert.ok(res.reason.length > 0, command);
+    }
+  });
+
+  it("blocks relative recursive rm inside command substitutions without an rm rewrite", async () => {
+    const dir = makeTempDir("pi-bash-policy-subst-rm-");
+    for (const command of [
+      "echo $(true; rm -rf relative)",
+      'echo "$(rm -rf relative)"',
+      "echo `rm -fr relative`",
+    ]) {
+      const res = await evaluateBashPolicy({ command, cwd: dir, ui: null });
+      assert.equal(res.action, "block", command);
+      assert.match(res.reason, /ABSOLUTE paths/, command);
+      assert.doesNotMatch(res.reason, /Rewrite as rm -rf/, command);
+    }
+  });
+
+  it("never suggests an rm -rf rewrite for non-rm commands", async () => {
+    const dir = makeTempDir("pi-bash-policy-rm-nonrm-");
+    for (const command of [
+      String.raw`rg -n 'rm -rf|rm -fr|rm -r' file`,
+      String.raw`tee 'rm -rf build/output'`,
+      String.raw`sed 's/rm -rf build/x/' file`,
+    ]) {
+      const res = await evaluateBashPolicy({ command, cwd: dir, ui: null });
+      if (res.action === "block") {
+        assert.doesNotMatch(res.reason, /Rewrite as rm -rf/, command);
+      }
+    }
+  });
+
+  it("splits only on unquoted statement and pipe separators for classification", () => {
+    assert.deepEqual(
+      splitBashStatementsForClassification(
+        String.raw`rg -n --no-messages 'rm\s+-[a-zA-Z]*r[a-zA-Z]*f|rm -rf|rm -fr|rm -r' .pi/tmp/e2e-pr2069 2>/dev/null | head -n 80`,
+      ),
+      [
+        String.raw`rg -n --no-messages 'rm\s+-[a-zA-Z]*r[a-zA-Z]*f|rm -rf|rm -fr|rm -r' .pi/tmp/e2e-pr2069 2>/dev/null`,
+        "head -n 80",
+      ],
+    );
+    assert.deepEqual(splitBashStatementsForClassification(String.raw`rg "foo\"bar|baz" file`), [
+      String.raw`rg "foo\"bar|baz" file`,
+    ]);
+    assert.deepEqual(splitBashStatementsForClassification(`rg 'a;b&c|d' file`), [`rg 'a;b&c|d' file`]);
+    assert.deepEqual(splitBashStatementsForClassification("echo a; echo b && echo c | head"), [
+      "echo a",
+      "echo b",
+      "echo c",
+      "head",
+    ]);
+    assert.deepEqual(splitBashStatementsForClassification("cat <<'EOF'\nrm -rf /\nEOF\necho done"), [
+      "cat",
+      "echo done",
+    ]);
   });
 
   it("reuses session approval on subsequent identical dangerous runs", async () => {

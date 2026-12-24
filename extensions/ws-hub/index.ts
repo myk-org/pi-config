@@ -58,6 +58,7 @@ import {
   publishedWsHubRpcHandlers,
   resolveBridgeSessionKey,
 } from "../shared/session-bridge.js";
+import type { TooltipContent } from "../shared/tui-tooltip.js";
 import {
   clearSettingsCache,
   getPiWsHubToken,
@@ -66,6 +67,12 @@ import {
   isRemoteHubMode,
   isRemoteMachinesEnabled,
 } from "../orchestrator/project-settings.js";
+import {
+  clearSlot,
+  clearSlotTooltip,
+  setSlot,
+  setSlotTooltip,
+} from "../orchestrator/status-bar.js";
 import { tryResolveMainCheckoutRoot } from "../orchestrator/utils.js";
 
 const log = createLogger("ws-hub");
@@ -197,6 +204,91 @@ export interface PiWsHealthInfo {
   clients: number;
   domains: string[];
   protocolVersion: number;
+}
+
+export type RemoteHubConnectionState = "connected" | "connecting" | "disconnected" | "unavailable";
+
+export interface RemoteHubStatusInfo {
+  url: string | null;
+  host: string | null;
+  connected: boolean;
+  state: RemoteHubConnectionState;
+}
+
+const REMOTE_HUB_MAX_HOST_LEN = 24;
+
+function applyThemeFg(
+  theme: { fg: (color: any, text: string) => string } | undefined,
+  color: string,
+  text: string,
+): string {
+  if (!theme) return text;
+  try {
+    return theme.fg(color, text);
+  } catch {
+    return text;
+  }
+}
+
+function sanitizeRemoteHubUrlForDisplay(rawUrl: string | null): string {
+  const trimmed = (rawUrl ?? "").trim();
+  if (!trimmed) return "unconfigured / invalid";
+  try {
+    const parsed = new URL(trimmed);
+    if (!parsed.username && !parsed.password && !parsed.search && !parsed.hash) {
+      return trimmed;
+    }
+    parsed.username = "";
+    parsed.password = "";
+    parsed.search = "";
+    parsed.hash = "";
+    return parsed.toString();
+  } catch {
+    return trimmed.split(/[?#]/, 1)[0] || "unconfigured / invalid";
+  }
+}
+
+export function formatRemoteHubStatusBadge(
+  info: RemoteHubStatusInfo,
+  theme?: { fg: (color: any, text: string) => string },
+): string {
+  const rawHost = (info.host ?? "").trim();
+  const label = !rawHost
+    ? "remote"
+    : rawHost.length > REMOTE_HUB_MAX_HOST_LEN
+      ? `${rawHost.slice(0, REMOTE_HUB_MAX_HOST_LEN - 1)}…`
+      : rawHost;
+  switch (info.state) {
+    case "connected":
+      return applyThemeFg(theme, "accent", `⇄ ${label}`);
+    case "connecting":
+      return applyThemeFg(theme, "warning", `⇄ ${label}…`);
+    case "disconnected":
+      return applyThemeFg(theme, "warning", `⇄ ${label} (offline)`);
+    case "unavailable":
+      return applyThemeFg(theme, "error", "⇄ remote (!)");
+  }
+}
+
+export function buildRemoteHubFooterTooltip(
+  info: RemoteHubStatusInfo,
+  theme?: { fg: (color: any, text: string) => string },
+): TooltipContent {
+  const statusColor =
+    info.state === "connected"
+      ? "accent"
+      : info.state === "unavailable"
+        ? "error"
+        : "warning";
+  const urlDisplay = sanitizeRemoteHubUrlForDisplay(info.url);
+  return {
+    title: "Remote WS Hub",
+    lines: [
+      `${applyThemeFg(theme, "muted", "Status:")} ${applyThemeFg(theme, statusColor, info.state)}`,
+      `${applyThemeFg(theme, "muted", "Hub URL:")} ${urlDisplay}`,
+      `${applyThemeFg(theme, "muted", "Mode:")} remote_hub_mode (local daemons disabled)`,
+    ],
+  };
 }
 
 function resolveLockfilePath(): string {
@@ -462,6 +554,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
   let lastHealth: PiWsHealthInfo | null = null;
   let disposed = false;
   let userStopped = false;
+  let remoteHubDisconnected = false;
   let respawnTimer: ReturnType<typeof setTimeout> | null = null;
   let respawnInFlight: Promise<void> | null = null;
   let lastRespawnAt = 0;
@@ -846,6 +939,40 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     return (typeof ctx?.cwd === "string" && ctx.cwd) || process.cwd();
   }
 
+  function syncRemoteHubStatusSlot(ctx?: any): void {
+    const targetCtx = ctx ?? lastCtx;
+    const cwd = currentCwd(targetCtx);
+    if (!isRemoteHubMode(cwd)) {
+      clearSlot("remoteHub", targetCtx);
+      clearSlotTooltip("remoteHub");
+      return;
+    }
+    if (isHeadlessChildSession() || !targetCtx?.hasUI) return;
+
+    const remoteHub = resolveConfiguredRemoteHubTarget(cwd);
+    const connected = Boolean(remoteHub && client?.isConnected());
+    const state: RemoteHubConnectionState = !remoteHub
+      ? "unavailable"
+      : connected
+        ? "connected"
+        : remoteHubDisconnected || userStopped || !client
+          ? "disconnected"
+          : "connecting";
+    const info: RemoteHubStatusInfo = {
+      url: remoteHub?.wsPeerUrl ?? null,
+      host: remoteHub?.host ?? null,
+      connected,
+      state,
+    };
+    setSlot("remoteHub", formatRemoteHubStatusBadge(info, targetCtx?.ui?.theme), targetCtx);
+    setSlotTooltip("remoteHub", (theme) => buildRemoteHubFooterTooltip(info, theme));
+    log.debug("pi_ws_remote_hub_status_slot_synced", {
+      state: info.state,
+      host: info.host,
+      connected: info.connected,
+    });
+  }
+
   function clearAttachedRpcHandlers(): void {
     for (const unsub of registeredHandlerUnsubs.splice(0)) {
       try { unsub(); } catch {}
@@ -1109,6 +1236,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
   ): void {
     if (disposed) return;
     disconnectClient();
+    remoteHubDisconnected = false;
     syncWsHubBridge(ctx);
     const cwd = currentCwd(ctx);
     const project = resolvePeerProject(cwd);
@@ -1205,11 +1333,20 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
           client: connectedClient,
         });
       } catch {}
+      if (client === connectedClient && !disposed) {
+        remoteHubDisconnected = false;
+        syncRemoteHubStatusSlot(lastCtx ?? ctx);
+      }
     });
     connectedClient.onDisconnect(() => {
+      if (client === connectedClient && !disposed) {
+        remoteHubDisconnected = true;
+        syncRemoteHubStatusSlot(lastCtx ?? ctx);
+      }
       scheduleAutoRespawn(connectedClient);
     });
     connectedClient.connect();
+    syncRemoteHubStatusSlot(ctx);
     notifyWsHubClientChanged(connectedClient, bridgeSessionKey);
     try {
       pi.events?.emit("ws-hub:client-changed", {
@@ -1334,9 +1471,11 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
         log.warn("pi_ws_action_remote_hub_target_unavailable", { action, cwd });
         if (action === "stop") {
           userStopped = true;
+          remoteHubDisconnected = true;
           clearRespawnTimer();
           disconnectClient();
         }
+        syncRemoteHubStatusSlot(ctx ?? lastCtx);
         const text =
           "pi-ws-server: remote_hub_mode target is unavailable or invalid (check pi_ws_remote_url / PI_WS_DISABLE; local daemon disabled).";
         if (action !== "status") {
@@ -1346,6 +1485,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       }
       log.info("pi_ws_action_remote_hub_mode", { action, url: remoteHub.wsPeerUrl });
       if (action === "status") {
+        syncRemoteHubStatusSlot(ctx ?? lastCtx);
         const text = `pi-ws-server: remote_hub_mode (target ${remoteHub.wsPeerUrl}, connected=${Boolean(client?.isConnected())}; local daemon disabled).`;
         return {
           ok: true,
@@ -1357,14 +1497,17 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       }
       if (action === "stop") {
         userStopped = true;
+        remoteHubDisconnected = true;
         clearRespawnTimer();
         disconnectClient();
+        syncRemoteHubStatusSlot(ctx ?? lastCtx);
         const text = `pi-ws-server: remote_hub_mode — disconnected from ${remoteHub.wsPeerUrl} (no local daemon to stop).`;
         notify(text, "info");
         return { ok: true, running: false, connected: false, port: null, text };
       }
       // start / restart: reconnect directly to the remote hub without spawning any local daemon
       userStopped = false;
+      remoteHubDisconnected = false;
       clearRespawnTimer();
       connectPeer(ctx ?? lastCtx, remoteHub.port, resolveConfiguredBind(cwd), remoteHub.host, remoteHub.wsPeerUrl, remoteHub.token);
       const text = `pi-ws-server: remote_hub_mode — connecting to ${remoteHub.wsPeerUrl} (local daemon spawn skipped).`;
@@ -1377,6 +1520,8 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
         text,
       };
     }
+
+    syncRemoteHubStatusSlot(ctx ?? lastCtx);
 
     if (action === "status") {
       const detected = await detectRunning(cwd);
@@ -1469,7 +1614,9 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     new Set(["pi_ws_port", "pi_ws_bind", "pi_ws_remote_url", "pi_ws_remote_token"]),
     async () => {
       if (disposed || !lastCtx) return;
+      clearSettingsCache();
       await executeAction("restart", lastCtx, { notifyProgress: false });
+      syncRemoteHubStatusSlot(lastCtx);
     },
     { isDisposed: () => disposed, getCtx: () => lastCtx },
   );
@@ -1496,6 +1643,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
   pi.on("session_start", async (event, ctx) => {
     disposed = false;
     userStopped = false;
+    remoteHubDisconnected = false;
     sessionBusy = false;
     pendingInteractiveReload = null;
     wsReloadDispatched = false;
@@ -1516,6 +1664,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     syncWsHubBridge(ctx);
     const isInteractive = Boolean(ctx?.hasUI) && !isHeadlessChildSession();
     await ensureConnectedSingleFlight(ctx);
+    syncRemoteHubStatusSlot(ctx);
     const health = lastHealth;
     if (isInteractive && (reason === "startup" || reason === "reload" || reason === "new")) {
       const cwd = currentCwd(ctx);
@@ -1655,6 +1804,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
 
   pi.on("session_shutdown", () => {
     disposed = true;
+    remoteHubDisconnected = false;
     sessionBusy = false;
     pendingInteractiveReload = null;
     wsReloadDispatched = false;
@@ -1674,6 +1824,8 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     unsubRemoteMachinesSettings();
     unregisterBridgeClient?.();
     unregisterBridgeClient = null;
+    clearSlot("remoteHub", lastCtx);
+    clearSlotTooltip("remoteHub");
     disconnectClient();
   });
 }
