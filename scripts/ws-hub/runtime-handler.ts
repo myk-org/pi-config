@@ -72,6 +72,7 @@ export interface RuntimeCronTaskView {
   leader?: boolean;
   paused?: boolean;
   quiet_on_noop?: boolean;
+  has_precheck?: boolean;
   runCount?: number;
   lastOutcome?: string | null;
 }
@@ -777,6 +778,7 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
           ...(typeof t.leader === "boolean" ? { leader: t.leader } : {}),
           paused: t.paused === true,
           quiet_on_noop: t.quiet_on_noop === true,
+          has_precheck: t.has_precheck === true,
           ...(typeof t.runCount === "number" ? { runCount: t.runCount } : {}),
           ...(typeof t.lastOutcome === "string" || t.lastOutcome === null
             ? { lastOutcome: t.lastOutcome as string | null }

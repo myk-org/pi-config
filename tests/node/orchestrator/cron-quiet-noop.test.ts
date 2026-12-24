@@ -268,11 +268,14 @@ describe("isCronNoopOutput / shouldSuppressQuietNoop", () => {
     assert.equal(isCronNoopOutput("[NOOP]"), true);
     assert.equal(isCronNoopOutput("  [noop] nothing changed\n"), true);
     assert.equal(isCronNoopOutput("[Noop] 0 PRs ready"), true);
+    assert.equal(isCronNoopOutput("**[NOOP]** no changes"), true);
+    assert.equal(isCronNoopOutput("- `[NOOP]`"), true);
   });
 
   it("rejects non-prefix [NOOP] mentions or empty strings", () => {
     assert.equal(isCronNoopOutput("PR #42 ready for review"), false);
     assert.equal(isCronNoopOutput("Error: [NOOP]"), false);
+    assert.equal(isCronNoopOutput("No [NOOP] - newly ready PR"), false);
     assert.equal(isCronNoopOutput("NOOP"), false);
     assert.equal(isCronNoopOutput(""), false);
     assert.equal(isCronNoopOutput(undefined), false);

@@ -8,23 +8,24 @@ import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "../shared/logger.js";
 import { TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 import type { TooltipContent } from "../shared/tui-tooltip.js";
+import { runCronPrecheck, type CronPrecheckRunner } from "./cron-precheck.js";
 import { formatCronSchedule, formatCronStatusSlot, cronStateLabel, toCronStatusTaskView, type CronPauseResult, type CronScopeResult } from "./cron-status-format.js";
 import { parseModelOverride } from "./parse-model-override.js";
 import { openCronStatusOverlay } from "./cron-status-ui.js";
 import { clearSlotTooltip, setSlot, setSlotTooltip } from "./status-bar.js";
 import { hasInteractiveTui, isBrowserDispatch, isHeadlessChildSession } from "../shared/live-ctx.js";
-import { acquireLeaderLock, applyCronRunOutcomeUpdate, durableCronSupported, isCronNoopOutput, isLeaderLockCurrent, mutateDurableCronStore, readDurableCronStore, readDurableCronStoreOutcome, recordDurableCronRunOutcome, refreshLeaderLock, releaseLeaderLock, setDurableCronPaused, validateDurableCronTask, type CronLockOwner, type CronRunOutcome, type CronScope, type DurableCronTask } from "./cron-store.js";
+import { acquireLeaderLock, applyCronRunOutcomeUpdate, assertPrecheckSupported, durableCronSupported, isCronNoopOutput, isLeaderLockCurrent, isPrecheckUnchanged, normalizePrecheck, validatePrecheckFields, type CronPrecheckState, mutateDurableCronStore, readDurableCronStore, readDurableCronStoreOutcome, recordDurableCronRunOutcome, refreshLeaderLock, releaseLeaderLock, setDurableCronPaused, validateDurableCronTask, type CronLockOwner, type CronRunOutcome, type CronScope, type DurableCronTask } from "./cron-store.js";
 
 export { isCronNoopOutput, type CronRunOutcome } from "./cron-store.js";
 
 /** Concise instruction appended to worker prompts when `quiet_on_noop` is enabled. */
 export const CRON_QUIET_NOOP_PROMPT_SUFFIX =
-  '\n\nIf nothing changed or requires attention since the last run, reply with a single line starting with [NOOP] (optionally followed by a brief reason, e.g. "[NOOP] no changes").';
+  '\n\nIf nothing changed or requires attention since the last run, your whole reply must be one plain line that starts with [NOOP] (optionally followed by a brief reason, e.g. "[NOOP] no changes"). If there is something to report, do not write [NOOP] anywhere.';
 
-const EDITABLE_CRON_FIELDS = ["description", "task", "model", "interval_seconds", "at_hour", "at_minute", "quiet_on_noop"] as const;
+const EDITABLE_CRON_FIELDS = ["description", "task", "model", "interval_seconds", "at_hour", "at_minute", "quiet_on_noop", "precheck"] as const;
 
 const log = createLogger("cron");
-export interface CronTask { id: string; scope: CronScope; cwd: string; description: string; task: string; intervalMs?: number; atHour?: number; atMinute?: number; /** "provider/model-id" or bare "model-id"; undefined inherits the normal resolution chain. */ model?: string; /** Paused by the user: kept, never armed (issue #1087). */ paused?: boolean; /** Suppress parent followUp chat turn when a successful worker replies starting with `[NOOP]`. */ quiet_on_noop?: boolean; /** Number of completed/executed runs recorded for this cron. */ runCount?: number; /** Outcome of the most recent completed run. */ lastOutcome?: CronRunOutcome; /** Worker run id that last updated `lastOutcome`, used for idempotent/late-result reconciliation. */ lastRunId?: string; /** Start timestamp of the completed run that last updated `lastOutcome`. */ lastOutcomeStartedAt?: number; createdAt: number; lastRun?: number; nextRun?: number; leader?: boolean; }
+export interface CronTask { id: string; scope: CronScope; cwd: string; description: string; task: string; intervalMs?: number; atHour?: number; atMinute?: number; /** "provider/model-id" or bare "model-id"; undefined inherits the normal resolution chain. */ model?: string; /** Paused by the user: kept, never armed (issue #1087). */ paused?: boolean; /** Suppress parent followUp chat turn when a successful worker replies starting with `[NOOP]`. */ quiet_on_noop?: boolean; precheck?: string; precheckState?: CronPrecheckState; /** Number of completed/executed runs recorded for this cron. */ runCount?: number; /** Outcome of the most recent completed run. */ lastOutcome?: CronRunOutcome; /** Worker run id that last updated `lastOutcome`, used for idempotent/late-result reconciliation. */ lastRunId?: string; /** Start timestamp of the completed run that last updated `lastOutcome`. */ lastOutcomeStartedAt?: number; createdAt: number; lastRun?: number; nextRun?: number; leader?: boolean; }
 type Timer = ReturnType<typeof setTimeout> | ReturnType<typeof setInterval>;
 const durable = (scope: CronScope) => scope === "project";
 let sessionStore = "";
@@ -44,6 +45,7 @@ function validateSessionCronTask(task: unknown): asserts task is CronTask {
   if (value.model !== undefined && (typeof value.model !== "string" || !parseModelOverride(value.model))) throw new Error("Invalid session cron model");
   if (value.paused !== undefined && typeof value.paused !== "boolean") throw new Error("Invalid session cron paused flag");
   if (value.quiet_on_noop !== undefined && typeof value.quiet_on_noop !== "boolean") throw new Error("Invalid session cron quiet_on_noop flag");
+  validatePrecheckFields(value);
   if (value.runCount !== undefined && (!Number.isInteger(value.runCount) || value.runCount < 0)) throw new Error("Invalid session cron runCount");
   if (value.lastOutcome !== undefined && value.lastOutcome !== "delivered" && value.lastOutcome !== "noop" && value.lastOutcome !== "error") throw new Error("Invalid session cron lastOutcome");
   if (value.lastRunId !== undefined && (typeof value.lastRunId !== "string" || !value.lastRunId)) throw new Error("Invalid session cron lastRunId");
@@ -76,6 +78,8 @@ function syncTaskFields(target: CronTask, source: CronTask): void {
   target.model = source.model;
   target.paused = source.paused;
   target.quiet_on_noop = source.quiet_on_noop;
+  target.precheck = source.precheck;
+  target.precheckState = source.precheckState;
   target.runCount = source.runCount;
   target.lastOutcome = source.lastOutcome;
   target.lastRunId = source.lastRunId;
@@ -118,6 +122,11 @@ function applyCronPatch<T extends CronTask | DurableCronTask>(current: T, detail
   }
   const quiet_on_noop = details.quiet_on_noop !== undefined ? details.quiet_on_noop : current.quiet_on_noop;
 
+  const precheck = details.precheck !== undefined ? normalizePrecheck(details.precheck) : current.precheck;
+  assertPrecheckSupported(precheck, taskText);
+  // A different question or a different task must run once before anything can be skipped.
+  const precheckState = precheck === current.precheck && taskText === current.task ? current.precheckState : undefined;
+
   let intervalMs = current.intervalMs;
   let atHour = current.atHour;
   let atMinute = current.atMinute;
@@ -152,6 +161,8 @@ function applyCronPatch<T extends CronTask | DurableCronTask>(current: T, detail
     atMinute,
     model,
     ...(quiet_on_noop !== undefined ? { quiet_on_noop } : {}),
+    precheck,
+    precheckState,
     nextRun: scheduleChanged ? undefined : current.nextRun,
   };
   return { updated, scheduleChanged };
@@ -245,7 +256,7 @@ export function buildCronFooterTooltip(
   };
 }
 
-export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any): {
+export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any, options: { runPrecheck?: CronPrecheckRunner } = {}): {
   getCronTasks: () => CronTask[];
   togglePaused: (id: string) => CronPauseResult;
   setScope: (id: string, targetScope: CronScope) => CronScopeResult;
@@ -279,11 +290,11 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any): {
   const stores = () => ctx ? [{ scope: "project" as const, file: projectStore(ctx.cwd) }] : [];
   function updateStatus() {
     try { if (ctx?.hasUI) setSlot("crons", formatCronStatusSlot([...tasks.values()], ctx.ui.theme), ctx); } catch {}
-    pi.events.emit("pidash:cron-status", { count: tasks.size, tasks: [...tasks.values()].map(t => ({ id: qualifyCronId(t), scope: t.scope, description: t.description, schedule: formatCronSchedule(t), lastRun: t.lastRun, nextRun: t.nextRun, leader: t.leader, paused: t.paused === true, quiet_on_noop: t.quiet_on_noop === true, runCount: t.runCount, lastOutcome: t.lastOutcome })) });
+    pi.events.emit("pidash:cron-status", { count: tasks.size, tasks: [...tasks.values()].map(t => ({ id: qualifyCronId(t), scope: t.scope, description: t.description, schedule: formatCronSchedule(t), lastRun: t.lastRun, nextRun: t.nextRun, leader: t.leader, paused: t.paused === true, quiet_on_noop: t.quiet_on_noop === true, has_precheck: t.precheck !== undefined, runCount: t.runCount, lastOutcome: t.lastOutcome })) });
   }
   setSlotTooltip("crons", (theme) => buildCronFooterTooltip([...tasks.values()], Date.now(), theme));
   /** Persist run timestamps without clobbering peer edits, `paused`, or a changed schedule (#1089, #1381). */
-  function persist(task: CronTask, kind: "lastRun" | "nextRun"): boolean {
+  function persist(task: CronTask, kind: "lastRun" | "nextRun" | "precheckState"): boolean {
     try {
       if (task.scope === "session") { if (sessionStore) writeSessionTasks(sessionStore, [...tasks.values()].filter(t => t.scope === "session")); return true; }
       const file = projectStore(task.cwd);
@@ -295,6 +306,7 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any): {
       let scheduleMismatch = false;
       mutateDurableCronStore(file, old => old.map(t => {
         if (t.id !== task.id) return t;
+        if (kind === "precheckState") return { ...t, precheckState: task.precheckState } as DurableCronTask;
         if (kind === "lastRun") return { ...t, lastRun: task.lastRun } as DurableCronTask;
         if (!sameSchedule(t, task)) { scheduleMismatch = true; return t; }
         return { ...t, nextRun: task.nextRun } as DurableCronTask;
@@ -446,6 +458,38 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any): {
       runStartedAt = Date.now();
       task.lastRun = runStartedAt; persist(task, "lastRun"); updateStatus(); log.info("cron_execute", qualifyCronId(task));
       dispatched = true;
+      let precheckHash: string | undefined;
+      let precheckFailure: string | undefined;
+      const checked = { precheck: task.precheck, task: task.task };
+      if (checked.precheck && !checked.task.trim().startsWith("/")) {
+        const result = await (options.runPrecheck ?? runCronPrecheck)(checked.precheck, task.cwd, ctx);
+        if (!isCurrent()) { log.debug("cron_execution_fenced", { id: qualifyCronId(task), reason: "stale_timer" }); return; }
+        if (result.ok && isPrecheckUnchanged(task, result.hash)) {
+          log.info("cron_precheck_unchanged", { id: qualifyCronId(task) });
+          recordCronRunOutcome({
+            cronTaskId: task.id,
+            runId: randomUUID(),
+            startedAt: runStartedAt,
+            quietOnNoop: true,
+            text: "[NOOP] pre-check output unchanged",
+            isError: false,
+            isLate: false,
+          });
+          return;
+        }
+        if (result.ok) precheckHash = result.hash;
+        else {
+          precheckFailure = result.reason;
+          log.warn("cron_precheck_not_usable", { id: qualifyCronId(task), reason: result.reason.slice(0, 300) });
+        }
+      }
+      /** Remember the output only once the run it caused has really started. */
+      const rememberPrecheck = () => {
+        // An edit during the run already cleared the state; this hash belongs to the old text.
+        if (!task.precheck || task.precheck !== checked.precheck || task.task !== checked.task) return;
+        task.precheckState = precheckHash === undefined ? undefined : { hash: precheckHash, runAt: runStartedAt };
+        persist(task, "precheckState");
+      };
       const cmd = task.task.trim();
       if (cmd.startsWith("/")) {
         if (durable(task.scope) && !refreshLeaderLock(projectStore(task.cwd), owned.get(projectStore(task.cwd))!)) {
@@ -498,7 +542,10 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any): {
         log.warn("cron_execution_fenced", { id: qualifyCronId(task), reason: "leader_lease_lost_before_dispatch" });
         election(); return;
       }
-      const workerPrompt = quietOnNoop ? `${liveCmd}${CRON_QUIET_NOOP_PROMPT_SUFFIX}` : liveCmd;
+      const failureNote = precheckFailure === undefined
+        ? ""
+        : `\n\nThis cron's pre-check command could not be used (${precheckFailure.slice(0, 300)}). Do the task anyway, and report this problem in your reply.`;
+      const workerPrompt = `${liveCmd}${quietOnNoop && !failureNote ? CRON_QUIET_NOOP_PROMPT_SUFFIX : ""}${failureNote}`;
       const spawned = spawnAsyncAgent("worker", workerPrompt, task.cwd, agents, {
         name: `Cron: ${task.description.slice(0, 40)}`,
         cronTaskId: task.id,
@@ -516,7 +563,7 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any): {
           isError: true,
           isLate: false,
         });
-      }
+      } else rememberPrecheck();
     } catch (error: any) {
       log.error("cron_execute_failed", qualifyCronId(task), error?.message || error);
       if (dispatched) {
@@ -625,7 +672,9 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any): {
     if (durable(scope) && !durableCronSupported()) throw new Error("Persistent cron scheduling is unavailable on this platform");
     validateSchedule(details);
     if (details.quiet_on_noop !== undefined && typeof details.quiet_on_noop !== "boolean") throw new Error("quiet_on_noop must be a boolean");
-    const task: CronTask = { id: randomUUID(), scope, cwd: ctx?.cwd || process.cwd(), description: details.description || details.task.slice(0, 60), task: details.task, intervalMs: details.interval_seconds !== undefined ? details.interval_seconds * 1000 : undefined, atHour: details.at_hour, atMinute: details.at_minute ?? (details.at_hour !== undefined ? 0 : undefined), model: normalizeModel(details.model), ...(details.quiet_on_noop !== undefined ? { quiet_on_noop: details.quiet_on_noop } : {}), createdAt: Date.now(), leader: scope === "session" };
+    const precheck = normalizePrecheck(details.precheck);
+    assertPrecheckSupported(precheck, details.task);
+    const task: CronTask = { id: randomUUID(), scope, cwd: ctx?.cwd || process.cwd(), description: details.description || details.task.slice(0, 60), task: details.task, intervalMs: details.interval_seconds !== undefined ? details.interval_seconds * 1000 : undefined, atHour: details.at_hour, atMinute: details.at_minute ?? (details.at_hour !== undefined ? 0 : undefined), model: normalizeModel(details.model), ...(details.quiet_on_noop !== undefined ? { quiet_on_noop: details.quiet_on_noop } : {}), ...(precheck ? { precheck } : {}), createdAt: Date.now(), leader: scope === "session" };
     if (!task.task || (!task.intervalMs && task.atHour === undefined)) throw new Error("task and a schedule are required");
     if (durable(scope)) mutateDurableCronStore(projectStore(task.cwd), old => [...old, task as DurableCronTask]);
     tasks.set(task.id, task);
@@ -739,10 +788,11 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any): {
       cronStateLabel(t),
     ];
     if (t.quiet_on_noop) parts.push("quiet");
+    if (t.precheck) parts.push(`pre-check: ${t.precheck.replace(/\s+/g, " ").slice(0, 80)}`);
     if (t.lastOutcome) parts.push(`last: ${t.lastOutcome}`);
     return parts.join(" | ");
   }
-  pi.registerTool({ name: "cron_manage", label: "Cron Manage", exposure: "codemode", namespace: TOOL_NAMESPACES.runtime, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }, description: "Manage scheduled tasks (add, list, edit, pause, resume, remove). Use edit with id to modify an existing cron in place (preserves ID, history, and paused state; pass only changed fields, or model=\"\" to clear a pinned model). Use pause/resume with id to temporarily stop or re-arm a cron without deleting it (resume starts a fresh interval). Set persist=true on add to keep a task across Pi sessions in this project. Set model to \"provider/model-id\" (or a bare \"model-id\") to pin that cron's model. Set quiet_on_noop=true on add/edit for monitoring crons so a successful worker replying with `[NOOP]` records history silently without sending a followUp chat turn (failures and non-`[NOOP]` results always deliver).", parameters: Type.Object({ action: Type.Union([Type.Literal("add"), Type.Literal("list"), Type.Literal("edit"), Type.Literal("pause"), Type.Literal("resume"), Type.Literal("remove")]), persist: Type.Optional(Type.Boolean()), description: Type.Optional(Type.String()), task: Type.Optional(Type.String()), model: Type.Optional(Type.String()), interval_seconds: Type.Optional(Type.Number()), at_hour: Type.Optional(Type.Number()), at_minute: Type.Optional(Type.Number()), quiet_on_noop: Type.Optional(Type.Boolean({ description: "When true, instruct the worker to reply starting with [NOOP] when nothing changed, and suppress the parent followUp chat turn on successful [NOOP] replies (default: false). Failures and non-[NOOP] replies always deliver." })), id: Type.Optional(Type.String()) }), async execute(_id: string, params: any) {
+  pi.registerTool({ name: "cron_manage", label: "Cron Manage", exposure: "codemode", namespace: TOOL_NAMESPACES.runtime, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }, description: "Manage scheduled tasks (add, list, edit, pause, resume, remove). Use edit with id to modify an existing cron in place (preserves ID, history, and paused state; pass only changed fields, or model=\"\" to clear a pinned model). Use pause/resume with id to temporarily stop or re-arm a cron without deleting it (resume starts a fresh interval). Set persist=true on add to keep a task across Pi sessions in this project. Set model to \"provider/model-id\" (or a bare \"model-id\") to pin that cron's model. Set quiet_on_noop=true on add/edit for monitoring crons so a successful worker replying with `[NOOP]` records history silently without sending a followUp chat turn (failures and non-`[NOOP]` results always deliver). Set precheck on add/edit to a shell command that prints the monitored state: the worker (or slash command) then runs only when that output changed since the last finished run, so an unchanged check costs nothing.", parameters: Type.Object({ action: Type.Union([Type.Literal("add"), Type.Literal("list"), Type.Literal("edit"), Type.Literal("pause"), Type.Literal("resume"), Type.Literal("remove")]), persist: Type.Optional(Type.Boolean()), description: Type.Optional(Type.String()), task: Type.Optional(Type.String()), model: Type.Optional(Type.String()), interval_seconds: Type.Optional(Type.Number()), at_hour: Type.Optional(Type.Number()), at_minute: Type.Optional(Type.Number()), quiet_on_noop: Type.Optional(Type.Boolean({ description: "When true, instruct the worker to reply starting with [NOOP] when nothing changed, and suppress the parent followUp chat turn on successful [NOOP] replies (default: false). Failures and non-[NOOP] replies always deliver." })), precheck: Type.Optional(Type.String({ description: "Read-only shell command run first, in the project directory (60 second limit, normal bash enforcement, no approval prompts). Print only what matters: no timestamps or counters. Same output as the last finished run: skip and record a noop. A failing command starts the worker and is reported. \"\" on edit removes it." })), id: Type.Optional(Type.String()) }), async execute(_id: string, params: any) {
     const scope: CronScope = params.persist ? "project" : "session";
     try {
       if (params.action === "add" && (ctx?.mode === "print" || ctx?.mode === "json")) return { content: [{ type: "text", text: "Error: Cron scheduling is unavailable in one-shot mode." }] };

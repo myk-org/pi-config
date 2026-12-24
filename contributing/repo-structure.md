@@ -48,6 +48,7 @@ pi-config/
 │   │   ├── async-status-parse.ts    # Pure output.log JSONL → display line parser
 │   │   ├── cron-status-ui.ts        # /cron overlay (uses overlay-dashboard)
 │   │   ├── cron-status-format.ts    # Pure cron schedule / next-run display helpers
+│   │   ├── cron-precheck.ts         # Optional cron pre-check command, run under bash enforcement before a worker starts (#2095)
 │   │   ├── cron-store.ts            # Durable cron envelopes, atomic mutation, and leader locks
 │   │   ├── settings-tui.ts          # /pi-config-settings TUI overlay (scrollable left category sidebar, cross-category search, strict scope isolation)
 │   │   ├── settings-tui-helpers.ts  # Pure TUI presentation, sidebar window, cross-category search, secret masking & model-picker helpers

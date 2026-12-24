@@ -25,6 +25,8 @@ export interface CronStatusTaskView {
   paused?: boolean;
   /** Suppress parent followUp chat delivery when a successful worker replies starting with `[NOOP]`. */
   quiet_on_noop?: boolean;
+  /** Shell command that decides whether a run starts the worker. */
+  precheck?: string;
   /** Number of completed/executed runs recorded for this cron. */
   runCount?: number;
   /** Outcome of the most recent completed run. */
@@ -274,6 +276,7 @@ export function cronDetailRows(
   if (task.sessionLabel) rows.push(["Session", task.sessionLabel]);
   if (task.model) rows.push(["Model", task.model]);
   if (task.quiet_on_noop) rows.push(["Mode", "quiet on noop"]);
+  if (task.precheck) rows.push(["Pre-check", task.precheck]);
   if (task.runCount !== undefined) {
     rows.push(["Runs", `${task.runCount}${task.lastOutcome ? ` (last: ${task.lastOutcome})` : ""}`]);
   } else if (task.lastOutcome) {
@@ -298,6 +301,7 @@ export function toCronStatusTaskView(
     nextRun?: number;
     paused?: boolean;
     quiet_on_noop?: boolean;
+    precheck?: string;
     runCount?: number;
     lastOutcome?: CronRunOutcome;
   },
@@ -322,6 +326,7 @@ export function toCronStatusTaskView(
     nextRun: task.nextRun,
     paused: task.paused,
     quiet_on_noop: task.quiet_on_noop,
+    precheck: task.precheck,
     runCount: task.runCount,
     lastOutcome: task.lastOutcome,
     sessionLabel: opts.sessionLabel,

@@ -1945,6 +1945,7 @@ export function collectCrons(cwd: string, liveSnapshots?: Iterable<RuntimeCronSn
     persist: boolean;
     paused: boolean;
     quietOnNoop: boolean;
+    hasPrecheck: boolean;
     lastOutcome: string | null;
     lastRunAt: string | null;
     runCount: number;
@@ -1974,6 +1975,7 @@ export function collectCrons(cwd: string, liveSnapshots?: Iterable<RuntimeCronSn
           persist: t.scope === "project" || t.id.startsWith("persist:") || t.id.startsWith("project:"),
           paused: Boolean(t.paused),
           quietOnNoop: Boolean(t.quiet_on_noop ?? diskMatch?.quiet_on_noop),
+          hasPrecheck: Boolean(t.has_precheck ?? diskMatch?.precheck),
           lastOutcome: t.lastOutcome ?? diskMatch?.lastOutcome ?? null,
           lastRunAt: typeof t.lastRun === "number" ? new Date(t.lastRun).toISOString() : null,
           runCount: typeof t.runCount === "number" ? t.runCount : (typeof diskMatch?.runCount === "number" ? diskMatch.runCount : 0),
@@ -1998,6 +2000,7 @@ export function collectCrons(cwd: string, liveSnapshots?: Iterable<RuntimeCronSn
       persist: t.scope === "project",
       paused: Boolean(t.paused),
       quietOnNoop: Boolean(t.quiet_on_noop),
+      hasPrecheck: Boolean(t.precheck),
       lastOutcome: t.lastOutcome ?? null,
       lastRunAt: typeof t.lastRun === "number" ? new Date(t.lastRun).toISOString() : null,
       runCount: typeof t.runCount === "number" ? t.runCount : 0,
