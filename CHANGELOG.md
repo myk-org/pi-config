@@ -19,6 +19,8 @@
   prompt sections stable across reloads (#2098), and trim old tool output only when that frees 10%
   of the context (#2097).
 - **Quieter Debug Logs** — Stop writing unchanged state again and again (#2100).
+- **Remote Peers With Several Rex Sessions** — Start a remote Podman peer on a machine that runs more
+  than one Rex session, which failed before (#2108).
 - **Endless Reply Guard** — Stop replies that produce endless whitespace or repeat themselves, and
   remove the repeated tail from the context (#2096).
 - **GET-Only Session Lists** — Answer 405 to other methods on `/api/sessions` in PiDash and PiDiff
