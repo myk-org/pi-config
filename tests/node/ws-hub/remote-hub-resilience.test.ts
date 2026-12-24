@@ -1585,6 +1585,9 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
               const payload = JSON.parse(fs.readFileSync(localSrc, "utf8")) as Record<string, unknown>;
               copiedOverrides.push({ remoteDest, mode, payload });
             }
+            if (args.includes("session.list")) {
+              return { exitCode: 0, stdout: '{"sessions":[{"session_id":"session:peers","label":"pi-peers"}]}', stderr: "" };
+            }
             return { exitCode: 0, stdout: "", stderr: "" };
           },
           env: {},
