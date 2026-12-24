@@ -11,7 +11,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createLogger } from "../shared/logger.js";
-import { resolveStorePath } from "../pitasks/task-store.js";
+import { resolveStorePath, TaskStore } from "../pitasks/task-store.js";
 import { publishedTaskStore, publishedTaskTelemetryActive } from "../shared/session-bridge.js";
 
 const log = createLogger("task-lifecycle");
@@ -165,7 +165,6 @@ async function transitionTaskStatus(
   }
 
   if (!storePath) return unknownStore(label, taskId, nextStatus);
-  const { TaskStore } = await import("../pitasks/task-store.js");
   let diskStore: any;
   try {
     diskStore = new TaskStore(storePath);

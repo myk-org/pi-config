@@ -1018,6 +1018,39 @@ describe("decision-model timeout, HTTP, auth, and malformed fallback guarantees 
     assert.equal(stats.snapshot().fallbacks, 2);
   });
 
+  it("skips requests for five minutes after a spending cap error, but not after a plain rate limit", async () => {
+    let clock = 1_000_000;
+    let calls = 0;
+    const ask = (key: string, message: string) => classifyDecision(
+      { cwd: os.tmpdir(), modelRegistry: null },
+      { state: "s", questions: { q: { type: "bool", instructions: "i", criteria: { true: "t", false: "f" } } } },
+      {
+        config: { enabled: true, provider: "google", modelId: "m" },
+        env: { GEMINI_API_KEY: key },
+        authJsonPath: path.join(os.tmpdir(), "does-not-exist-auth.json"),
+        stats: createDecisionModelStatsStore(),
+        now: () => clock,
+        fetchImpl: (async () => {
+          calls++;
+          return new Response(JSON.stringify({ error: { message } }), { status: 429 });
+        }) as typeof fetch,
+      },
+    );
+    const capped = "Your billing account has exceeded its monthly spending cap.";
+    const first = await ask("capped-key", capped);
+    const second = await ask("capped-key", capped);
+    assert.equal(calls, 1);
+    assert.deepEqual(second, first, "callers see the same failure");
+    await ask("other-key", capped);
+    assert.equal(calls, 2, "another key is asked");
+    clock += 5 * 60_000;
+    await ask("capped-key", capped);
+    assert.equal(calls, 3, "asked again after the pause");
+    await ask("limited-key", "Too many requests per minute");
+    await ask("limited-key", "Too many requests per minute");
+    assert.equal(calls, 5);
+  });
+
   it("maps missing auth, HTTP 401/500, malformed JSON, and missing answers to typed fallback reasons", async () => {
     const stats = createDecisionModelStatsStore();
     const missingAuth = path.join(os.tmpdir(), "does-not-exist-auth.json");

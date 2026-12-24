@@ -28,6 +28,12 @@ import {
   getMemoryMutationSeq,
   type MemoryMutationRecord,
 } from "./memory-store.js";
+// Loaded up front: an update deletes this build's folder, so a later import would fail.
+import { checkVerifiers, loadVerifierEntries } from "./enforcement-rules.js";
+import { embedMissing, vectorSearch } from "./memory-embeddings.js";
+import { entryHash, isEntryActiveForSession, loadScores } from "./memory-scoring.js";
+import { canonicalTopicLine, readAllTopicEntries } from "./memory-tree.js";
+import { searchSessions } from "./session-search.js";
 import { classifyQueryClass, getQueryClassBias } from "./memory-query-class.js";
 import { getSetting, getSettingDynamic, SETTINGS_KEYS } from "./project-settings.js";
 import {
@@ -510,7 +516,7 @@ export function registerRules(
   getAsyncJobs?: () => Array<{ id: string; agent: string; name?: string; task: string; status: string; startedAt: number }>,
   options?: {
     packageRulesDir?: string;
-    vectorSearchFn?: typeof import("./memory-embeddings.js").vectorSearch;
+    vectorSearchFn?: typeof vectorSearch;
     argv?: string[];
   },
 ): void {
@@ -587,10 +593,8 @@ export function registerRules(
     // Skips model init entirely if all entries are already embedded
     if (!isSubagent) {
       try {
-        const { readAllTopicEntries } = await import("./memory-tree.js");
         const entries = readAllTopicEntries(ctx.cwd);
         if (entries.length > 0) {
-          const { embedMissing } = await import("./memory-embeddings.js");
           // embedMissing checks store first — only inits model if entries are actually missing
           await embedMissing(ctx.cwd, entries);
         }
@@ -865,8 +869,6 @@ export function registerRules(
       try {
         const topicsDir = path.join(getProjectMemoryDir(ctx.cwd), "topics");
         if (fs.existsSync(topicsDir)) {
-          const { readAllTopicEntries } = await import("./memory-tree.js");
-          const { loadScores } = await import("./memory-scoring.js");
           preloaded = {
             scores: loadScores(ctx.cwd),
             topicEntries: readAllTopicEntries(ctx.cwd),
@@ -904,8 +906,6 @@ export function registerRules(
       if (!preloadFailed && !loaded.failed) {
         const trackedEntries = new Map<string, TrackedSnapshotEntry>();
         if (data && emittedKeys.size > 0) {
-          const { canonicalTopicLine } = await import("./memory-tree.js");
-          const { entryHash } = await import("./memory-scoring.js");
           for (const te of data.topicEntries) {
             const canon = canonicalTopicLine(te);
             if (!emittedKeys.has(canon)) continue;
@@ -1032,8 +1032,6 @@ export function registerRules(
           const activeCanonical = new Set<string>();
           const activeById = new Map<string, { category: string; text: string }>();
           if (data) {
-            const { canonicalTopicLine } = await import("./memory-tree.js");
-            const { entryHash, isEntryActiveForSession } = await import("./memory-scoring.js");
             for (const te of data.topicEntries) {
               const canon = canonicalTopicLine(te);
               const scored = data.scores.entries[entryHash(canon)];
@@ -1123,9 +1121,7 @@ export function registerRules(
       const data = await ensurePreloaded();
       if (data && data.topicEntries.length > 0) {
         try {
-          const vectorSearch = options?.vectorSearchFn ?? (await import("./memory-embeddings.js")).vectorSearch;
-          const { canonicalTopicLine } = await import("./memory-tree.js");
-          const { entryHash, isEntryActiveForSession } = await import("./memory-scoring.js");
+          const contextualSearch = options?.vectorSearchFn ?? vectorSearch;
           let skippedPreFiltered = 0;
           const entries = data.topicEntries.filter((te) => {
             const canon = canonicalTopicLine(te);
@@ -1149,7 +1145,7 @@ export function registerRules(
                     ...entries.filter((e) => !boostCats.has(e.category)),
                   ]
                 : entries;
-            const results = await vectorSearch(ctx.cwd, prompt, searchPool, topK);
+            const results = await contextualSearch(ctx.cwd, prompt, searchPool, topK);
             const injectThreshold = Number(getSetting(ctx.cwd, "memory_inject_similarity")) || 0.65;
             const relevant: typeof results = [];
             const turnMemoryKeys = new Set<string>();
@@ -1199,7 +1195,6 @@ export function registerRules(
     // skipping session+snippet entries already injected in the active uncompacted transcript (#1683).
     if (shouldSearch) {
       try {
-        const { searchSessions } = await import("./session-search.js");
         const maxPastSessions = 3;
         // Over-fetch by already-injected count so fresh lower-ranked sessions
         // are not hidden behind entries already present in the transcript.
@@ -1407,7 +1402,6 @@ export function registerRules(
 
     // Semantic enforcement: check verifier rules against this turn's tool calls
     try {
-      const { loadVerifierEntries, checkVerifiers } = await import("./enforcement-rules.js");
       const verifierEntries = loadVerifierEntries(ctx.cwd, (ctx as any).sessionManager?.getSessionId?.());
       if (verifierEntries.length > 0) {
         const rawResults = (_event as any).toolResults;
@@ -1450,9 +1444,6 @@ export function registerRules(
     // Search for memories related to the modified files
     // (session-scoped/expired entries filtered — Qodo #19, PR #916)
     try {
-      const { vectorSearch } = await import("./memory-embeddings.js");
-      const { readAllTopicEntries } = await import("./memory-tree.js");
-      const { loadScores, entryHash, isEntryActiveForSession } = await import("./memory-scoring.js");
       const sessionId = (ctx as any).sessionManager?.getSessionId?.();
       const scores = loadScores(ctx.cwd);
       const entries = readAllTopicEntries(ctx.cwd).filter(

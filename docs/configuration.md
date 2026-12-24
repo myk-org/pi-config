@@ -370,6 +370,9 @@ export PI_DECISION_MODEL_ID="gemini-decision-2"
 }
 ```
 
+When Google reports that the billing account is over its spending cap, requests with that key are skipped for five minutes and the
+same fallback is used right away. After you raise the cap, the decision model is used again within that time.
+
 ```bash
 export PI_DECISION_MODEL_TIMEOUT_MS=2500
 ```

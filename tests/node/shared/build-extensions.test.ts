@@ -491,6 +491,22 @@ describe("extensions/ vs extensions-dist/<buildId>/ relative-path parity (#2042,
     }
   });
 
+  it("resolveAsyncRunnerPath uses the updated build when an update deleted this session's build", () => {
+    const dist = makeTempDir("updated-build-");
+    const gone = path.join(dist, "oldbuild0000", "orchestrator");
+    const missing = path.join(gone, "async-runner.ts");
+    assert.equal(resolveAsyncRunnerPath(gone), missing, "no build-id.json");
+
+    const updated = path.join(dist, "newbuild1111", "orchestrator", "async-runner.js");
+    writeTextFile(path.join(dist, "build-id.json"), JSON.stringify({ buildId: "newbuild1111" }));
+    assert.equal(resolveAsyncRunnerPath(gone), missing, "build without a runner");
+    writeTextFile(updated, "// fixture\n");
+    assert.equal(resolveAsyncRunnerPath(gone), updated);
+
+    writeTextFile(path.join(dist, "build-id.json"), JSON.stringify({ buildId: "../newbuild1111" }));
+    assert.equal(resolveAsyncRunnerPath(gone), missing, "unsafe build id");
+  });
+
   it("PI_CONFIG_RUNTIME_DIRS includes extensions-dist", () => {
     assert.ok(
       (PI_CONFIG_RUNTIME_DIRS as readonly string[]).includes("extensions-dist"),

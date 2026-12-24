@@ -34,8 +34,8 @@ function makeCron() {
   Date.now = () => clock.now;
   (global as any).setInterval = (fn: Function, delay: number) => { const timer = { fn, delay, unref() {} }; intervals.push(timer); return timer; };
   (global as any).setTimeout = (fn: Function, delay: number) => { const timer = { fn, delay, scheduledAt: Date.now(), unref() {} }; timeouts.push(timer); return timer; };
-  (global as any).clearInterval = (timer: any) => { timer.cleared = true; };
-  (global as any).clearTimeout = (timer: any) => { timer.cleared = true; };
+  (global as any).clearInterval = (timer: any) => { if (timer) timer.cleared = true; };
+  (global as any).clearTimeout = (timer: any) => { if (timer) timer.cleared = true; };
   const pi: any = {
     events: { emit(event: string, data: any) { emitted.push({ event, data }); }, on() {} },
     on(event: string, fn: Function) { handlers.set(event, [...(handlers.get(event) || []), fn]); },
