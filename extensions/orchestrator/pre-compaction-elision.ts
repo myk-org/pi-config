@@ -24,7 +24,7 @@
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { ExtensionAPI, SessionBoundaryDraft } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionBoundaryDraft } from "@earendil-works/pi-coding-agent";
 import type { ImageContent, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import { createLogger, type Logger } from "../shared/logger.js";
 import { getSetting } from "./project-settings.js";
@@ -51,6 +51,15 @@ export const EMERGENCY_ELISION_THRESHOLD_PCT = 90;
 export const EMERGENCY_KEEP_TURNS = 1;
 /** Maximum recent assistant steps kept intact inside a single long user turn under emergency pressure. */
 export const EMERGENCY_KEEP_RECENT_ASSISTANT_TURNS = 2;
+
+/**
+ * Smallest share of the current context a trimming pass must free (#2090). Rewriting an old
+ * message re-sends everything after it at the uncached price, so small passes cost more than
+ * they save. Ignored under emergency pressure, where headroom matters more than cost.
+ */
+export const MIN_ELISION_GAIN_FRACTION = 0.1;
+/** Approximate placeholder length, used to estimate the gain before writing spill files. */
+const PLACEHOLDER_ESTIMATE_CHARS = 250;
 
 /** Compute bounded discrete batch slack (`min(4, max(2, keptImages))`) for prompt-cache stability. */
 export function resolveImagePruneBatchSlack(keptImages: number): number {
@@ -95,6 +104,10 @@ export interface ElisionOptions {
   spillDir: string;
   elidedBlocks: Map<string, string>;
   allowNewElisions: boolean;
+  /** Skip new elisions unless they free at least this share of the context (default 0). */
+  minGainFraction?: number;
+  /** Context size reported by Pi, when known. */
+  contextTokens?: number;
   log?: Logger;
 }
 
@@ -278,6 +291,30 @@ function formatElidedPlaceholder(
   return `[toolResult elided: tool=${toolName} (${originalChars} chars, ${originalLines} lines) — full output saved to: ${spillPath} — use read(path, offset, limit) if needed]`;
 }
 
+/** Estimated share of the current context that eliding every eligible block would free. */
+function estimateGainFraction(
+  messages: readonly AgentMessage[],
+  protectedStartIndex: number,
+  opts: Pick<ElisionOptions, "elidedBlocks" | "minChars" | "contextTokens">,
+): number {
+  let chars = 0;
+  for (let i = 0; i < Math.min(protectedStartIndex, messages.length); i++) {
+    const msg = messages[i];
+    if (!isToolResultMessage(msg) || !Array.isArray(msg.content)) continue;
+    for (let j = 0; j < msg.content.length; j++) {
+      const block = msg.content[j];
+      if (block?.type !== "text" || typeof block.text !== "string") continue;
+      if (block.text.length < opts.minChars || isAlreadyElidedText(block.text)) continue;
+      if (opts.elidedBlocks.has(makeBlockKey(msg, i, j))) continue;
+      chars += Math.max(0, block.text.length - PLACEHOLDER_ESTIMATE_CHARS);
+    }
+  }
+  if (chars === 0) return 0;
+  // Pi's own count also covers the system prompt, tools and images, which the estimate misses.
+  const contextTokens = Math.max(1, opts.contextTokens ?? 0, estimateMessagesTokens(messages, opts.elidedBlocks));
+  return chars / CHARS_PER_TOKEN / contextTokens;
+}
+
 /**
  * Pure-ish mechanical elision pass over a message list.
  * Never mutates the input array or its elements in place; preserves all non-toolResult
@@ -290,6 +327,16 @@ export function elideStaleToolResults(
   const log = opts.log ?? defaultLog;
   const sessionKey = opts.sessionKey ?? "__default__";
   const protectedStartIndex = opts.protectedStartIndex ?? findProtectedTurnStartIndex(messages, opts.keepTurns);
+
+  let allowNewElisions = opts.allowNewElisions;
+  const minGain = opts.minGainFraction ?? 0;
+  if (allowNewElisions && minGain > 0) {
+    const gain = estimateGainFraction(messages, protectedStartIndex, opts);
+    if (gain < minGain) {
+      allowNewElisions = false;
+      if (gain > 0) log.debug("pre_compaction_elision_gain_too_small", { gain, minGain });
+    }
+  }
 
   let changed = false;
   let newlyElided = 0;
@@ -326,7 +373,7 @@ export function elideStaleToolResults(
       }
 
       if (
-        !opts.allowNewElisions ||
+        !allowNewElisions ||
         i >= protectedStartIndex ||
         block.text.length < opts.minChars ||
         isAlreadyElidedText(block.text)
@@ -534,6 +581,11 @@ function resolveContextUsagePercent(
   return null;
 }
 
+function reportedContextTokens(ctx: any): number | undefined {
+  const tokens = ctx?.getContextUsage?.()?.tokens;
+  return typeof tokens === "number" && Number.isFinite(tokens) ? tokens : undefined;
+}
+
 /** Register mechanical pre-compaction elision (`turn_end` `context_edit` + `context` fallback). */
 export function registerPreCompactionElision(
   pi: ExtensionAPI,
@@ -565,11 +617,33 @@ export function registerPreCompactionElision(
     return fresh;
   };
 
+  /**
+   * With a lower compaction threshold, LLM compaction usually runs before trimming can help. Equal
+   * values are fine: trimming runs on every turn, compaction only once the agent has settled.
+   */
+  const warnOnThresholdOrder = (reason: string | undefined, ctx: ExtensionContext): void => {
+    const cwd = ctx?.cwd || process.cwd();
+    const autoCompactPct = getSetting(cwd, "auto_compact_threshold_pct");
+    const elisionPct = getSetting(cwd, "pre_compaction_elision_threshold_pct");
+    if (!getSetting(cwd, "pre_compaction_elision") || autoCompactPct <= 0 || elisionPct <= autoCompactPct) return;
+    log.warn("pre_compaction_elision_threshold_order", { elisionPct, autoCompactPct });
+    if (reason !== "startup" || !ctx?.hasUI) return;
+    try {
+      ctx.ui.notify(
+        `Old tool output is trimmed at ${elisionPct}% context usage, but compaction already runs at ${autoCompactPct}%. Set pre_compaction_elision_threshold_pct no higher than auto_compact_threshold_pct.`,
+        "warning",
+      );
+    } catch (err) {
+      log.warn("pre_compaction_elision_threshold_notify_failed", { error: String(err) });
+    }
+  };
+
   pi.on("session_start", (_event, ctx) => {
     const key = sessionKey(ctx);
     elidedBySession.set(key, new Map<string, string>());
     prunedImagesBySession.delete(key);
     log.debug("pre_compaction_elision_session_reset", { sessionKey: key });
+    warnOnThresholdOrder(_event?.reason, ctx);
   });
 
   pi.on("session_compact", (_event, ctx) => {
@@ -615,11 +689,18 @@ export function registerPreCompactionElision(
     const elidedBlocks = getElidedBlocks(key);
     const thresholdPct = getSetting(cwd, "pre_compaction_elision_threshold_pct");
     const usagePct = resolveContextUsagePercent(messages, ctx, elidedBlocks);
-    if (usagePct === null || usagePct < thresholdPct) return undefined;
+    const crossedThreshold = usagePct !== null && usagePct >= thresholdPct;
+    // Blocks the `context` hook already elided live only in memory: commit them even below the
+    // threshold, or a reload would bring the full text back and miss the prompt cache.
+    if (!crossedThreshold && elidedBlocks.size === 0) return undefined;
 
     const keepTurns = getSetting(cwd, "pre_compaction_elision_keep_turns");
     const minChars = getSetting(cwd, "pre_compaction_elision_min_chars");
-    const protection = resolveEffectiveProtectedStartIndex(messages, keepTurns, usagePct);
+    const protection = resolveEffectiveProtectedStartIndex(
+      messages,
+      keepTurns,
+      crossedThreshold ? usagePct : null,
+    );
     const spillLoc = resolveSessionSpillDir({
       sessionFile: ctx?.sessionManager?.getSessionFile?.(),
       sessionId: ctx?.sessionManager?.getSessionId?.(),
@@ -633,7 +714,9 @@ export function registerPreCompactionElision(
       minChars,
       spillDir: spillLoc.dir,
       elidedBlocks,
-      allowNewElisions: true,
+      allowNewElisions: crossedThreshold,
+      minGainFraction: protection.emergencyTightened ? 0 : MIN_ELISION_GAIN_FRACTION,
+      contextTokens: reportedContextTokens(ctx),
       log,
     });
 
@@ -654,7 +737,7 @@ export function registerPreCompactionElision(
     if (drafts.length === 0) return undefined;
 
     log.info("pre_compaction_elision_turn_end_committed", {
-      usagePct: Math.round(usagePct * 10) / 10,
+      usagePct: usagePct !== null ? Math.round(usagePct * 10) / 10 : null,
       thresholdPct,
       effectiveKeepTurns: protection.effectiveKeepTurns,
       emergencyTightened: protection.emergencyTightened,
@@ -707,6 +790,8 @@ export function registerPreCompactionElision(
           spillDir: spillLoc.dir,
           elidedBlocks,
           allowNewElisions: crossedThreshold,
+          minGainFraction: protection.emergencyTightened ? 0 : MIN_ELISION_GAIN_FRACTION,
+          contextTokens: reportedContextTokens(ctx),
           log,
         });
 
