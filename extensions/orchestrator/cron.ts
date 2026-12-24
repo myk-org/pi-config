@@ -459,8 +459,9 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any, options: { 
       dispatched = true;
       let precheckHash: string | undefined;
       let precheckFailure: string | undefined;
-      if (task.precheck) {
-        const result = await (options.runPrecheck ?? runCronPrecheck)(task.precheck, task.cwd, ctx);
+      const checked = { precheck: task.precheck, task: task.task };
+      if (checked.precheck) {
+        const result = await (options.runPrecheck ?? runCronPrecheck)(checked.precheck, task.cwd, ctx);
         if (!isCurrent()) { log.debug("cron_execution_fenced", { id: qualifyCronId(task), reason: "stale_timer" }); return; }
         if (result.ok && isPrecheckUnchanged(task, result.hash)) {
           log.info("cron_precheck_unchanged", { id: qualifyCronId(task) });
@@ -483,9 +484,19 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any, options: { 
       }
       /** Remember the output only once the run it caused has really started. */
       const rememberPrecheck = () => {
-        if (!task.precheck) return;
+        // An edit during the run already cleared the state; this hash belongs to the old text.
+        if (!task.precheck || task.precheck !== checked.precheck || task.task !== checked.task) return;
         task.precheckState = precheckHash === undefined ? undefined : { hash: precheckHash, runAt: runStartedAt };
         persist(task, "precheckState");
+      };
+      /** A slash command cannot carry a note for the model, so tell the user directly. */
+      const reportSlashPrecheckFailure = () => {
+        if (precheckFailure === undefined) return;
+        try {
+          ctx?.ui?.notify?.(`Cron "${task.description}": the pre-check could not be used (${precheckFailure.slice(0, 300)}). The command ran anyway.`, "warning");
+        } catch (error: any) {
+          log.warn("cron_precheck_notify_failed", { id: qualifyCronId(task), error: error?.message || String(error) });
+        }
       };
       const cmd = task.task.trim();
       if (cmd.startsWith("/")) {
@@ -495,6 +506,7 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any, options: { 
         }
         dispatchCronCommand(cmd);
         rememberPrecheck();
+        reportSlashPrecheckFailure();
         recordCronRunOutcome({
           cronTaskId: task.id,
           runId: randomUUID(),
@@ -522,6 +534,7 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any, options: { 
         }
         dispatchCronCommand(liveCmd);
         rememberPrecheck();
+        reportSlashPrecheckFailure();
         recordCronRunOutcome({
           cronTaskId: task.id,
           runId: randomUUID(),

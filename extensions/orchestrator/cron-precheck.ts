@@ -10,18 +10,18 @@ import { createHash } from "node:crypto";
 
 import { createLogger } from "../shared/logger.js";
 import { evaluateBashTwoStage } from "./bash-decision-stage.js";
+import { loadEnforcedEntries, matchBashCommand } from "./enforcement-rules.js";
 import { evaluateToolPermissions } from "./tool-permissions.js";
 
 const log = createLogger("cron");
 
-const PRECHECK_TIMEOUT_MS = 60_000;
-const PRECHECK_MAX_OUTPUT_BYTES = 1024 * 1024;
+const PRECHECK_LIMITS = { timeoutMs: 60_000, maxOutputBytes: 1024 * 1024 };
 
 export type CronPrecheckResult = { ok: true; hash: string } | { ok: false; reason: string };
 
-export type CronPrecheckRunner = (command: string, cwd: string, ctx: any) => Promise<CronPrecheckResult>;
+export type CronPrecheckRunner = (command: string, cwd: string, ctx: any, limits?: typeof PRECHECK_LIMITS) => Promise<CronPrecheckResult>;
 
-function execute(command: string, cwd: string): Promise<CronPrecheckResult> {
+function execute(command: string, cwd: string, limits: typeof PRECHECK_LIMITS): Promise<CronPrecheckResult> {
   return new Promise((resolve) => {
     const child = spawn("bash", ["-c", command], { cwd, detached: true, stdio: ["ignore", "pipe", "ignore"] });
     const hash = createHash("sha256");
@@ -32,10 +32,10 @@ function execute(command: string, cwd: string): Promise<CronPrecheckResult> {
       // Negative pid: the whole group, so a pipeline does not outlive its shell.
       try { if (child.pid) process.kill(-child.pid, "SIGKILL"); } catch (error: any) { log.debug("cron_precheck_kill_failed", { code: error?.code }); }
     };
-    const timer = setTimeout(() => kill(`no result after ${PRECHECK_TIMEOUT_MS / 1000} seconds`), PRECHECK_TIMEOUT_MS);
+    const timer = setTimeout(() => kill(`no result after ${limits.timeoutMs / 1000} seconds`), limits.timeoutMs);
     child.stdout.on("data", (chunk: Buffer) => {
       bytes += chunk.length;
-      if (bytes > PRECHECK_MAX_OUTPUT_BYTES) kill("more than 1 MB of output");
+      if (bytes > limits.maxOutputBytes) kill(`more than ${limits.maxOutputBytes} bytes of output`);
       else hash.update(chunk);
     });
     child.on("error", (error) => { clearTimeout(timer); resolve({ ok: false, reason: error.message }); });
@@ -48,7 +48,7 @@ function execute(command: string, cwd: string): Promise<CronPrecheckResult> {
 }
 
 /** Run the pre-check under bash enforcement. Never throws. */
-export const runCronPrecheck: CronPrecheckRunner = async (command, cwd, ctx) => {
+export const runCronPrecheck: CronPrecheckRunner = async (command, cwd, ctx, limits = PRECHECK_LIMITS) => {
   try {
     if (typeof ctx?.isProjectTrusted === "function" && ctx.isProjectTrusted() !== true) return { ok: false, reason: "project is not trusted" };
     const decision = await evaluateBashTwoStage({
@@ -66,9 +66,13 @@ export const runCronPrecheck: CronPrecheckRunner = async (command, cwd, ctx) => 
     });
     if (decision.action === "block") return { ok: false, reason: `blocked: ${decision.reason}` };
     const effective = decision.modifiedCommand ?? command;
+    // The user's own block rules, which a worker's call meets in the `tool_call` hook.
+    const blockRules = loadEnforcedEntries(cwd, ctx?.sessionManager?.getSessionId?.()).filter((entry) => entry.action === "block");
+    const rule = matchBashCommand(blockRules, command)[0]?.rule ?? matchBashCommand(blockRules, effective)[0]?.rule;
+    if (rule) return { ok: false, reason: `blocked: ${rule.text}` };
     const denied = await evaluateToolPermissions({ toolName: "bash", input: { command: effective }, cwd, ui: undefined });
     if (denied) return { ok: false, reason: `blocked: ${denied.reason}` };
-    return await execute(effective, cwd);
+    return await execute(effective, cwd, limits);
   } catch (error: any) {
     log.warn("cron_precheck_failed", error);
     return { ok: false, reason: error?.message || String(error) };

@@ -133,8 +133,9 @@ A quiet cron still starts a worker on every run. When a command can show the mon
 
 - Pi runs the command in the project directory first. If it prints the same output as for the last run that finished, no worker starts and the run is recorded as `noop`.
 - If the last worker failed or never finished, the next run starts one again, so a change is not lost.
-- If the command fails, takes more than 60 seconds, prints more than 1 MB, or is blocked, the worker runs and is asked to report the problem.
-- The command goes through the same bash enforcement as a worker, with nobody to ask for approval. It does not run in an untrusted project.
+- When the task is a slash command, Pi cannot see whether it succeeded, so the output counts as handled once the command was sent.
+- If the command fails, takes more than 60 seconds, prints more than 1 MB, or is blocked, the worker runs and is asked to report the problem. For a slash command, Pi shows you a warning instead.
+- Use a command that only reads. It can do whatever a worker may do in bash, goes through the same enforcement including your own block rules, and has nobody to ask for approval. It does not run in an untrusted project.
 - Print only what matters. A timestamp or counter in the output counts as a change every time.
 - `/cron` shows the command in the task details, and PiDash and `/api/crons` (`hasPrecheck`) show that one is set. Pass `precheck: ""` on `edit` to remove it.
 

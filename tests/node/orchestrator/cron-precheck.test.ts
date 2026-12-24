@@ -31,7 +31,8 @@ function harness() {
   const listeners = new Map<string, Function>();
   const timers: Array<{ fn: Function; cleared?: boolean }> = [];
   const spawned: string[] = [];
-  const state = { result: hash("a") as CronPrecheckResult, now: 1_000_000 };
+  const notices: string[] = [];
+  const state = { result: hash("a") as CronPrecheckResult, now: 1_000_000, during: undefined as (() => Promise<unknown>) | undefined };
   const original = { setTimeout: global.setTimeout, clearTimeout: global.clearTimeout, setInterval: global.setInterval, clearInterval: global.clearInterval, now: Date.now };
   Date.now = () => state.now;
   (global as any).setTimeout = (fn: Function) => { const timer = { fn, unref() {} }; timers.push(timer); return timer; };
@@ -51,10 +52,10 @@ function harness() {
     cron = registerCron(
       pi,
       (_agent: string, prompt: string) => { spawned.push(prompt); return { id: `run-${spawned.length}` }; },
-      { runPrecheck: async () => state.result },
+      { runPrecheck: async () => { await state.during?.(); return state.result; } },
     );
   });
-  handlers.get("session_start")!({}, { cwd, mode: "interactive", hasUI: false, isProjectTrusted: () => true, sessionManager: { getSessionId: () => "precheck" } });
+  handlers.get("session_start")!({}, { cwd, mode: "interactive", hasUI: false, ui: { notify: (text: string) => notices.push(text) }, isProjectTrusted: () => true, sessionManager: { getSessionId: () => "precheck" } });
   cleanup.push(() => {
     handlers.get("session_shutdown")!({ reason: "quit" });
     global.setTimeout = original.setTimeout; global.clearTimeout = original.clearTimeout;
@@ -65,6 +66,7 @@ function harness() {
   return {
     state,
     spawned,
+    notices,
     exec,
     task: () => cron.getCronTasks()[0]!,
     add: () => exec({ action: "add", description: "check", task: "Report new PRs", interval_seconds: 60, quiet_on_noop: true, precheck: "list-prs" }),
@@ -127,6 +129,33 @@ describe("cron pre-check scheduling", () => {
     assert.equal(h.spawned.length, 2);
   });
 
+  it("does not reuse a result that was checked before an edit", async () => {
+    const h = harness();
+    await h.add();
+    h.state.during = async () => {
+      h.state.during = undefined;
+      await h.exec({ action: "edit", id: `session:${h.task().id}`, precheck: "list-issues" });
+    };
+    await h.fire();
+    assert.equal(h.task().precheckState, undefined);
+  });
+
+  it("warns the user when the pre-check of a slash command fails", async () => {
+    const h = harness();
+    await h.add();
+    await h.exec({ action: "edit", id: `session:${h.task().id}`, task: "/report" });
+    h.state.result = { ok: false, reason: "exit code 2" };
+    await h.fire();
+    assert.match(h.notices.join("\n"), /exit code 2/);
+  });
+
+  it("rejects a pre-check that is too long", async () => {
+    const h = harness();
+    await h.add();
+    await h.exec({ action: "edit", id: `session:${h.task().id}`, precheck: "x".repeat(4_001) }).catch(() => "");
+    assert.equal(h.task().precheck, "list-prs");
+  });
+
   it("removes the pre-check when edited to an empty string", async () => {
     const h = harness();
     await h.add();
@@ -154,6 +183,31 @@ describe("runCronPrecheck", () => {
     const result = await runCronPrecheck(`touch ${marker}; git commit --no-verify -m x`, cwd, ctx);
     assert.match(result.ok ? "" : result.reason, /^blocked: /);
     assert.equal(fs.existsSync(marker), false);
+  });
+
+  it("does not run a command that a user's block rule matches", async () => {
+    const now = new Date().toISOString();
+    const memory = path.join(cwd, ".pi", "memory");
+    fs.mkdirSync(path.join(memory, "topics"), { recursive: true });
+    const entry = {
+      class: "lesson", score: 1, evidenceCount: 1, cue: "explicit", firstSeen: now, lastReinforced: now,
+      userState: "auto", lifecycle: "active", trigger: "bash_contains touch", action: "block",
+    };
+    fs.writeFileSync(path.join(memory, "memory-scores.jsonl"), `${JSON.stringify({ version: 1, entries: { abc: entry }, lastRebuild: now })}\n`);
+    const marker = path.join(cwd, "ran");
+    const result = await runCronPrecheck(`touch ${marker}`, cwd, ctx);
+    assert.match(result.ok ? "" : result.reason, /^blocked: /);
+    assert.equal(fs.existsSync(marker), false);
+  });
+
+  it("stops a command that takes too long", async () => {
+    const result = await runCronPrecheck("sleep 30", cwd, ctx, { timeoutMs: 50, maxOutputBytes: 100 });
+    assert.deepEqual(result, { ok: false, reason: "no result after 0.05 seconds" });
+  });
+
+  it("stops a command that prints too much", async () => {
+    const result = await runCronPrecheck("echo 12345678901", cwd, ctx, { timeoutMs: 10_000, maxOutputBytes: 10 });
+    assert.deepEqual(result, { ok: false, reason: "more than 10 bytes of output" });
   });
 
   it("does not run in an untrusted project", async () => {
