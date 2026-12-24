@@ -99,12 +99,20 @@ When a session completes a reusable multi-step workflow (`>= 3` distinct verifie
 - **Dreaming consolidation (Step 3c):** during background dreaming, Step 3c reads `.pi/memory/procedure-candidates.jsonl` alongside past sessions, discards one-off or task-scoped items (such as closing a single ticket or routine PR steps), and only creates/updates `.pi/skills/<name>/SKILL.md` or records a `skill` candidate in `promotions.md` for genuinely reusable recurring workflows; `onComplete` then drains the processed snapshot entries under the shared queue lock while preserving any concurrent appends.
 - **Opt-in decision-model filter & prompt-injection guard (`decision_model_enabled`):** when `decision_model_enabled: true`, `classifyAndQueueProcedureCandidate()` evaluates each procedure candidate with a 3-way `choice` (`create_new_skill` / `update_existing_skill` / `discard_noise`) plus a `prompt_injection` `bool` check against a compact summary of currently loaded skills (`pi.getCommands()` and `.pi/skills/`). Routine noise (`discard_noise`) and injection payloads are discarded immediately without writing to `procedure-candidates.jsonl` (incrementing `filteredNoiseProcedures` / `blockedInjectionWrites` on `/api/decision-model`), `update_existing_skill` records target skill context, and novel workflows (`create_new_skill`) are retained with `[decision-model: <provider>/<model> · <outcome>]` attribution. In addition, `scanSkillTextForPromptInjection()` scans candidate skill text on `tool_call` before auto-writing or patching skill files, blocking injection writes with attribution and tagging allowed writes in the turn-end notice. Any decision error or timeout falls back cleanly to the static queue and write behavior.
 
-## Mandatory Skills (`require-before-work: true`)
+## Mandatory Skills (`require-before-work`)
 
-Any loaded skill can opt into a mandatory pre-work gate by adding `require-before-work: true` to its YAML
-frontmatter. This works across every skill root Pi discovers — project `.pi/skills/`, user
-`~/.pi/agent/skills/` and `~/.agents/skills/`, and symlinked skills — with no settings key required and
-zero system-prompt auto-injection or token overhead.
+Any loaded skill can opt into a mandatory gate by adding `require-before-work` to its YAML frontmatter.
+Two modes are supported:
+
+- `require-before-work: true` (or `work`) — the broad work gate: blocks `edit`, `write`, `subagent`,
+  `TaskCreate`, `TaskBulkCreate`, and work-starting `bash` commands until the skill is read.
+- `require-before-work: pr` — the PR/issue publishing gate: blocks only `gh`/`glab` issue/PR/MR
+  publishing actions and `git push` until the skill is read, while leaving generic edits, writes,
+  tasks, branches, and commits alone.
+
+This works across every skill root Pi discovers — project `.pi/skills/`, user `~/.pi/agent/skills/` and
+`~/.agents/skills/`, and symlinked skills — with no settings key required and zero system-prompt
+auto-injection or token overhead.
 
 ```markdown title=".pi/skills/team-workflow/SKILL.md"
 ---
@@ -114,14 +122,31 @@ require-before-work: true
 ---
 ```
 
+```markdown title=".pi/skills/pr-workflow/SKILL.md"
+---
+name: pr-workflow
+description: PR publishing checklist.
+require-before-work: pr
+---
+```
+
 ### How the Gate Works
 
-- **Zero-cost no-op when unused:** if no loaded skill sets `require-before-work: true`, the gate exits
+- **Zero-cost no-op when unused:** if no loaded skill sets `require-before-work`, the gate exits
   immediately without blocking any tool.
-- **Blocks work-starting tools until read:** once one or more loaded skills opt in, `edit`, `write`,
-  mutating `bash` commands, `subagent`, `TaskCreate`, and `TaskBulkCreate` are blocked until every
-  opted-in skill has been read in full via `read` in the current session (read-only `bash` commands
-  remain unblocked).
+- **Blocks work-starting actions until read (`true`/`work`):** once one or more loaded skills opt into
+  the broad mode, `edit`, `write`, `subagent`, `TaskCreate`, `TaskBulkCreate`, and positive
+  work-starting `bash` commands (GitHub/GitLab issue/PR/MR creation via `gh`/`glab` and git
+  branch/worktree creation, commit, or push via `git`) are blocked until every opted-in skill has been
+  read in full via `read` in the current session. Unrelated CLIs (such as `rex`, `rg`, `uv`, `podman`,
+  `kubectl`) and read-only commands are never blocked.
+- **Blocks only PR/issue publishing until read (`pr`):** `pr`-mode skills never block generic `edit`,
+  `write`, `TaskCreate`, `TaskBulkCreate`, `git branch`, `git commit`, `git checkout -b`,
+  `git worktree add`, or read-only `gh pr view/list/checks`. They hard-block only `gh issue create|new`,
+  `gh pr create|new|merge|review|edit|close|reopen|ready|comment`, `glab issue create|new`,
+  `glab mr create|new|merge|approve|note|close|reopen|update`, and `git push` until the skill is read.
+  `subagent` delegation is blocked only when the delegated task text is PR/issue publishing work
+  (including chain steps after `{previous}` expansion); unrelated delegation remains allowed.
 - **Symlink-safe, full-read, and failure-safe:** reads are matched against the skill file's canonical
   `realpath` so symlinked paths unlock reliably; partial or truncated `read` calls must cover the
   skill's full instructions (across one or more reads) before unlocking, and failed or errored `read`
@@ -133,16 +158,20 @@ The gate only restricts work-starting tools and leaves exploration, communicatio
 unblocked:
 
 - Pure Q&A turns (no tool calls)
-- `read`, `trail_*`, `coms_*`, `ask_user`, and read-only `bash` commands
+- `read`, `trail_*`, `coms_*`, `ask_user`, and all non-work `bash` commands (read-only tools and unrelated CLIs like `rex`)
 - `write` calls under `.pi/tmp/`
 - `edit` or `write` targeting an opted-in mandatory skill's own `SKILL.md` (prevents self-edit deadlocks)
 - Subagent workers running with `PI_SUBAGENT_CHILD=1` (automatically bypassed)
+- Supervised COMS peers/agents running with `PI_COMS_SUPERVISED_PEER=1` (automatically bypassed; the
+  interactive main session is never skipped)
 
 ### Session Lifecycle
 
-Unlocked skill state resets on `session_compact`, `session_start` (including session switches and reloads),
-`session_tree`, and `session_shutdown`, ensuring compaction or branch switches cannot drop mandatory skill
-instructions.
+Unlocked skill state resets on `session_compact`, `session_start` with `startup`/`new`/`resume`/`fork`,
+`session_tree`, and `session_shutdown` (non-`reload`), ensuring compaction or branch switches cannot
+drop mandatory skill instructions. Deploy reloads (`session_shutdown`/`session_start` with
+`reason: "reload"`) preserve `loadedRealPaths` and partial-read intervals while still refreshing skill
+discovery caches, so a deploy reload never forces a re-read.
 
 ### PiDash Visibility
 

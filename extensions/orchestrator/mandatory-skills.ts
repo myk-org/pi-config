@@ -4,7 +4,8 @@
  * Skills that opt in via YAML frontmatter (`require-before-work: true`) must be
  * read completely (covering all instruction lines after frontmatter) in the
  * current session before work-starting tools (`edit`, `write`, `subagent`,
- * `TaskCreate`, `TaskBulkCreate`) or mutating `bash` commands are allowed to
+ * `TaskCreate`, `TaskBulkCreate`) or work-starting `bash` commands (issue/PR/MR
+ * creation, git branch/worktree creation, git commit, git push) are allowed to
  * proceed.
  */
 
@@ -12,18 +13,18 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "../shared/logger.js";
+import { setDelegatedTaskGuard } from "../shared/delegated-task-guard.js";
 import {
   getSkillInstructionLineRange,
   hasRequireBeforeWork,
+  parseRequireBeforeWorkMode,
   readFrontmatterBlock,
   REQUIRE_BEFORE_WORK_KEY,
+  type RequireBeforeWorkMode,
 } from "../shared/skill-frontmatter.js";
 import {
   extractCommandSubstitutionsPreservingQuotes,
-  maskQuotedRegions,
-  READ_ONLY_COMMANDS,
-  splitBashStatements,
-  tokenize,
+  stripHeredocBodiesPreservingOpeners,
 } from "./bash-policy.js";
 import { expandHomePath } from "./restricted-folders.js";
 import { skillsFromCommands, type RegisteredSkillInfo } from "./skill-maintenance.js";
@@ -34,14 +35,16 @@ const errMsg = (err: unknown): string => String((err as Error)?.message ?? err).
 
 export {
   hasRequireBeforeWork,
+  parseRequireBeforeWorkMode,
   readFrontmatterBlock,
   readFrontmatterBlock as readFrontmatterPrefix,
   REQUIRE_BEFORE_WORK_KEY,
+  type RequireBeforeWorkMode,
 };
 
 const FRONTMATTER_CACHE_MAX = 256;
 const PENDING_READ_CALLS_MAX = 128;
-const MAX_BASH_RECURSION_DEPTH = 4;
+const MAX_BASH_RECURSION_DEPTH = 6;
 
 const WORK_STARTING_TOOLS = new Set(["edit", "write", "subagent", "TaskCreate", "TaskBulkCreate"]);
 const SKILL_EDIT_TOOLS = new Set(["write", "edit", "multi_edit"]);
@@ -52,76 +55,113 @@ const LINE_EXCEEDS_LIMIT_NOTICE_RE = /\[Line \d+ is [^,]+, exceeds [^\]]+ limit\
 
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
-const EXTRA_READ_ONLY_COMMANDS = new Set([
-  "pwd", "which", "whereis", "type", "stat", "file", "realpath", "readlink",
-  "dirname", "basename", "tree", "du", "df", "id", "whoami", "uname", "date",
-  "test", "[", "[[", "true", "false", "sort", "uniq", "cut", "tr", "paste",
-  "nl", "rev", "diff", "cmp", "comm", "md5sum", "sha1sum", "sha256sum",
-  "shasum", "cksum", "jq", "yq", "ps", "pgrep", "uptime", "printenv",
-]);
+function isNonMainSession(): boolean {
+  return process.env.PI_SUBAGENT_CHILD === "1" || process.env.PI_COMS_SUPERVISED_PEER === "1";
+}
 
-const FIND_MUTATING_FLAGS = new Set([
-  "-delete", "-exec", "-execdir", "-ok", "-okdir",
-  "-fprint", "-fprint0", "-fprintf", "-fls",
+const SHELL_INTERPRETERS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
+const STATEMENT_PREFIX_KEYWORDS = new Set(["!", "{", "if", "then", "elif", "else", "while", "until", "do"]);
+const SUDO_VALUE_FLAGS = new Set(["-u", "-g", "-C", "-D", "-R", "-T", "-h", "-p", "-r", "-t", "-U"]);
+const XARGS_VALUE_FLAGS = new Set([
+  "-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s",
+  "--arg-file", "--delimiter", "--eof", "--replace", "--max-lines", "--max-args", "--max-procs", "--max-chars",
 ]);
+const SHELL_VALUE_OPTIONS = new Set(["-o", "+o", "-O", "+O", "--option", "--rcfile", "--init-file"]);
+const FIND_EXEC_FLAGS = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
 
 const GIT_GLOBAL_VALUE_FLAGS = new Set([
-  "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix",
-  "--list-cmds",
+  "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix",
+  "--exec-path", "--config-env", "--list-cmds", "--attr-source",
 ]);
-
-const GIT_GLOBAL_INFO_FLAGS = new Set([
-  "--version", "-v", "--help", "-h", "--html-path", "--man-path", "--info-path",
+const GIT_BRANCH_NON_CREATE_FLAGS = new Set([
+  "-l", "--list", "-d", "-D", "--delete", "-a", "--all", "-r", "--remotes",
+  "-v", "-vv", "--verbose", "--show-current", "--contains", "--no-contains",
+  "--merged", "--no-merged", "--points-at", "--edit-description",
+  "--unset-upstream", "-u", "--set-upstream-to", "--sort", "--format",
 ]);
-
-const GIT_GLOBAL_BOOL_FLAGS = new Set([
-  "-p", "--paginate", "-P", "--no-pager", "--bare", "--no-replace-objects",
-  "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs",
-  "--icase-pathspecs", "--no-optional-locks", "--no-lazy-fetch", "--no-advice",
+const GIT_BRANCH_VALUE_FLAGS = new Set([
+  "--contains", "--no-contains", "--merged", "--no-merged", "--points-at",
+  "-u", "--set-upstream-to", "--sort", "--format", "--color", "--column", "--abbrev",
 ]);
-
-const GIT_READ_ONLY_SUBCOMMANDS = new Set([
-  "status", "log", "diff", "show", "rev-parse", "rev-list", "ls-files",
-  "ls-tree", "cat-file", "describe", "shortlog", "blame", "grep",
-  "merge-base", "name-rev", "for-each-ref", "show-ref", "symbolic-ref",
-  "check-ignore", "check-attr", "count-objects", "var", "version", "help",
+const GIT_BRANCH_NON_CREATE_PREFIXES = [
+  "--contains=", "--no-contains=", "--merged=", "--no-merged=",
+  "--points-at=", "--set-upstream-to=", "--sort=", "--format=",
+];
+const GIT_COMMIT_VALUE_FLAGS = new Set([
+  "-m", "--message", "-F", "--file", "-C", "--reuse-message", "-c", "--reedit-message",
+  "-t", "--template", "--author", "--date", "--trailer", "--fixup", "--squash",
+  "--cleanup", "--pathspec-from-file",
 ]);
-
-const GIT_CONFIG_READ_FLAGS = new Set([
-  "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l",
+const GIT_PUSH_VALUE_FLAGS = new Set(["-o", "--push-option", "--repo", "--receive-pack", "--exec"]);
+const GIT_WORKTREE_ADD_VALUE_FLAGS = new Set(["-b", "-B", "--reason"]);
+const FORGE_CREATE_VALUE_FLAGS = new Set([
+  "-t", "--title", "-b", "--body", "-d", "--description", "-F", "--body-file",
+  "-l", "--label", "-a", "--assignee", "-r", "--reviewer", "-m", "--milestone",
+  "-p", "--project", "-R", "--repo", "-T", "--template", "-B", "--base", "-H", "--head",
+  "-s", "--source-branch", "--target-branch", "--match-head-commit", "--subject",
+  "--branch", "--search", "--state", "--limit", "--json", "--jq", "--hostname",
+  "--recover", "--cleanup", "--author",
 ]);
-
-const GIT_CONFIG_MUTATING_FLAGS = new Set([
-  "--add", "--replace-all", "--unset", "--unset-all", "--rename-section",
-  "--remove-section", "--edit", "-e", "--set", "--set-all",
+const GH_ISSUE_PUBLISH_VERBS = new Set(["create", "new"]);
+const GH_PR_PUBLISH_VERBS = new Set([
+  "create", "new", "merge", "review", "edit", "close", "reopen", "ready", "comment",
 ]);
-
-const GH_READ_ONLY_PAIRS: Record<string, ReadonlySet<string>> = {
-  auth: new Set(["status"]),
-  pr: new Set(["view", "list", "status", "diff", "checks"]),
-  issue: new Set(["view", "list", "status"]),
-  repo: new Set(["view", "list"]),
-  run: new Set(["view", "list"]),
-  workflow: new Set(["list", "view"]),
-};
+const GLAB_ISSUE_PUBLISH_VERBS = new Set(["create", "new"]);
+const GLAB_MR_PUBLISH_VERBS = new Set([
+  "create", "new", "merge", "approve", "note", "close", "reopen", "update",
+]);
 
 interface FrontmatterCacheEntry {
   mtimeMs: number;
   ctimeMs: number;
   size: number;
-  required: boolean;
+  mode: RequireBeforeWorkMode;
 }
 
 export interface MandatorySkillEntry {
   name: string;
   filePath: string;
   realPath: string;
+  /** `undefined` (legacy callers) is treated as `"work"`. */
+  mode?: RequireBeforeWorkMode;
 }
 
 export type LineInterval = readonly [start: number, end: number];
 
 const frontmatterCache = new Map<string, FrontmatterCacheEntry>();
 let cacheGeneration = 0;
+
+interface MandatorySkillsReloadSnapshot {
+  loadedRealPaths: string[];
+  readIntervals: Array<[string, Array<[number, number]>]>;
+}
+
+interface MandatorySkillsReloadStore {
+  current: MandatorySkillsReloadSnapshot | null;
+  pending: MandatorySkillsReloadSnapshot | null;
+}
+
+// Survives `ctx.reload()` (module re-evaluation) so deploy reloads can restore
+// read coverage in the replacement extension instance.
+const RELOAD_STATE = Symbol.for("pi-config.mandatorySkillsReloadState");
+
+function reloadStore(): MandatorySkillsReloadStore {
+  const g = globalThis as unknown as Record<symbol, unknown>;
+  const existing = g[RELOAD_STATE];
+  if (existing && typeof existing === "object") {
+    return existing as MandatorySkillsReloadStore;
+  }
+  const store: MandatorySkillsReloadStore = { current: null, pending: null };
+  g[RELOAD_STATE] = store;
+  return store;
+}
+
+/** Test hook: drop any in-process reload snapshot so tests stay isolated. */
+export function clearMandatorySkillsReloadState(): void {
+  const store = reloadStore();
+  store.current = null;
+  store.pending = null;
+}
 
 function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
   if (map.has(key)) map.delete(key);
@@ -132,11 +172,11 @@ function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
   map.set(key, value);
 }
 
-/** Check (with stat-validated caching) whether a skill file opts into `require-before-work: true`. */
-export function isSkillRequireBeforeWork(
+/** Resolve a skill's `require-before-work` mode (with stat-validated caching). */
+export function isSkillRequireBeforeWorkMode(
   filePath: string,
   opts?: { alreadyResolved?: boolean },
-): boolean {
+): RequireBeforeWorkMode {
   const realPath = opts?.alreadyResolved
     ? filePath
     : (realpathNearestExisting(filePath) ?? path.resolve(filePath));
@@ -144,26 +184,34 @@ export function isSkillRequireBeforeWork(
     const stat = fs.statSync(realPath);
     const cached = frontmatterCache.get(realPath);
     if (cached && cached.mtimeMs === stat.mtimeMs && cached.ctimeMs === stat.ctimeMs && cached.size === stat.size) {
-      return cached.required;
+      return cached.mode;
     }
-    const required = hasRequireBeforeWork(readFrontmatterBlock(realPath));
+    const mode = parseRequireBeforeWorkMode(readFrontmatterBlock(realPath));
     setBounded(
       frontmatterCache,
       realPath,
-      { mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, size: stat.size, required },
+      { mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, size: stat.size, mode },
       FRONTMATTER_CACHE_MAX,
     );
-    if (cached && cached.required !== required) {
+    if (cached && cached.mode !== mode) {
       cacheGeneration += 1;
     }
-    return required;
+    return mode;
   } catch (err) {
     if (frontmatterCache.delete(realPath)) {
       cacheGeneration += 1;
     }
     log.warn("mandatory_skill_frontmatter_unreadable", { filePath, reason: errMsg(err) });
-    return false;
+    return null;
   }
+}
+
+/** Check (with stat-validated caching) whether a skill file opts into any `require-before-work` gate. */
+export function isSkillRequireBeforeWork(
+  filePath: string,
+  opts?: { alreadyResolved?: boolean },
+): boolean {
+  return isSkillRequireBeforeWorkMode(filePath, opts) !== null;
 }
 
 /** Clear the frontmatter stat cache and bump the cache generation. */
@@ -173,8 +221,15 @@ export function invalidateMandatorySkillsCache(): void {
 }
 
 /** Format the user-facing block reason listing unread mandatory skills. */
-export function formatMandatorySkillBlockReason(unread: readonly MandatorySkillEntry[]): string {
-  return `⛔ Mandatory skill not loaded yet: read ${unread.map((s) => `${s.filePath} (${s.name})`).join(", ")} first before editing, creating tasks, or delegating work.`;
+export function formatMandatorySkillBlockReason(
+  unread: readonly MandatorySkillEntry[],
+  mode: "work" | "pr" = "work",
+): string {
+  const action =
+    mode === "pr"
+      ? "before publishing PRs/issues"
+      : "before editing, creating tasks, or delegating work";
+  return `⛔ Mandatory skill not loaded yet: read ${unread.map((s) => `${s.filePath} (${s.name})`).join(", ")} first ${action}.`;
 }
 
 // ── Partial-read line interval tracking ─────────────────────────────────────
@@ -216,794 +271,554 @@ export function intervalsCoverRange(
   return merged.some(([a, b]) => a <= start && b >= end);
 }
 
-// ── Strict read-only bash classification ────────────────────────────────────
+// ── Positive work-starting bash detection (quote- & escape-aware) ───────────
 
-function normalizeCommandName(raw: string): string | null {
-  if (!raw) return null;
-  if (!raw.includes("/")) return raw;
-  // Allow only standard system binary paths so `./git` or `/tmp/ls` fails closed.
-  if (/^\/(?:usr\/(?:local\/)?|opt\/homebrew\/)?bin\/[^/]+$/.test(raw)) {
-    return path.posix.basename(raw);
-  }
-  return null;
+function skipLineContinuation(s: string, i: number): number {
+  if (s[i] !== "\\") return 0;
+  if (s[i + 1] === "\n") return 2;
+  if (s[i + 1] === "\r" && s[i + 2] === "\n") return 3;
+  return 0;
 }
 
-/** Strip unquoted `#` comments, benign plumbing redirections, and input redirections so argv stays clean. */
-function stripUnquotedPlumbing(stmt: string): string {
-  let out = "";
-  let quote: "'" | '"' | null = null;
-  for (let i = 0; i < stmt.length; i++) {
-    const ch = stmt[i]!;
-    if (quote === "'") {
-      out += ch;
-      if (ch === "'") quote = null;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === "\\" && i + 1 < stmt.length) {
-        out += ch + stmt[i + 1]!;
-        i++;
-        continue;
-      }
-      out += ch;
-      if (ch === '"') quote = null;
-      continue;
-    }
-    if (ch === "\\" && i + 1 < stmt.length) {
-      out += ch + stmt[i + 1]!;
-      i++;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      out += ch;
-      continue;
-    }
-    if (ch === "#" && (i === 0 || stmt[i - 1] === " " || stmt[i - 1] === "\t")) {
-      break;
-    }
-
-    const rest = stmt.slice(i);
-    const dupMatch = /^\d*>&\d+(?=$|[\s;|&])/.exec(rest);
-    if (dupMatch) {
-      out += " ";
-      i += dupMatch[0].length - 1;
-      continue;
-    }
-    const devNullMatch = /^\d*(?:>{1,2}|&>|>\|\s*)\s*\/dev\/null(?=$|[\s;|&])/.exec(rest);
-    if (devNullMatch) {
-      out += " ";
-      i += devNullMatch[0].length - 1;
-      continue;
-    }
-    const inRedirMatch = /^\d*<(?!<)(?!&)(?!\()/.exec(rest);
-    if (inRedirMatch) {
-      out += " ";
-      i += inRedirMatch[0].length;
-      while (i < stmt.length && (stmt[i] === " " || stmt[i] === "\t")) i++;
-      // Skip the input filename token (respecting quotes)
-      let fQuote: "'" | '"' | null = null;
-      while (i < stmt.length) {
-        const fc = stmt[i]!;
-        if (fQuote) {
-          if (fQuote === '"' && fc === "\\" && i + 1 < stmt.length) {
-            i += 2;
-            continue;
-          }
-          if (fc === fQuote) fQuote = null;
-          i++;
-          continue;
-        }
-        if (fc === "'" || fc === '"') {
-          fQuote = fc;
-          i++;
-          continue;
-        }
-        if (fc === "\\" && i + 1 < stmt.length) {
-          i += 2;
-          continue;
-        }
-        if (/[\s;|&]/.test(fc)) break;
-        i++;
-      }
-      i--;
-      continue;
-    }
-
-    out += ch;
-  }
-  return out;
-}
-
-function isReadOnlyFind(args: readonly string[]): boolean {
-  return !args.some((arg) => FIND_MUTATING_FLAGS.has(arg));
-}
-
-const SED_NO_ARG_COMMANDS = new Set(["p", "P", "d", "D", "n", "N", "h", "H", "g", "G", "x", "=", "z", "F"]);
-const SED_SAFE_S_FLAGS = /^[0-9gpiImM \t]$/;
-
-function scanSedDelimited(script: string, start: number, delim: string, isRegex: boolean): number {
-  let i = start;
-  let inBracket = false;
-  let bracketStart = -1;
-  while (i < script.length) {
-    const ch = script[i]!;
-    if (ch === "\\" && i + 1 < script.length) {
+function scanAnsiCQuoteEnd(s: string, openQuoteIdx: number): number {
+  let i = openQuoteIdx + 1;
+  while (i < s.length) {
+    if (s[i] === "\\" && i + 1 < s.length) {
       i += 2;
       continue;
     }
-    if (isRegex) {
-      if (inBracket) {
-        if (
-          ch === "[" &&
-          i + 1 < script.length &&
-          (script[i + 1] === ":" || script[i + 1] === "." || script[i + 1] === "=")
-        ) {
-          const closeIdx = script.indexOf(`${script[i + 1]!}]`, i + 2);
-          if (closeIdx === -1) return -1;
-          i = closeIdx + 2;
-          continue;
-        }
-        if (ch === "]" && i > bracketStart) inBracket = false;
-        i++;
-        continue;
-      }
-      if (ch === "[") {
-        inBracket = true;
-        bracketStart = i + 1;
-        if (bracketStart < script.length && script[bracketStart] === "^") bracketStart++;
-        i++;
-        continue;
-      }
-    }
-    if (ch === delim) return i + 1;
-    if (ch === "\n") return -1;
+    if (s[i] === "'") return i;
     i++;
   }
-  return -1;
+  return s.length - 1;
 }
 
-function isSafeSedScript(script: string): boolean {
-  let i = 0;
-  const len = script.length;
+function scanSubstParenEnd(s: string, openParenIdx: number, depth = 0): number {
+  if (depth > MAX_BASH_RECURSION_DEPTH * 4) return s.length - 1;
+  let parens = 1;
+  let i = openParenIdx + 1;
+  while (i < s.length) {
+    const ch = s[i]!;
+    if (ch === "\\" && i + 1 < s.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === "$" && s[i + 1] === "'") {
+      i = scanAnsiCQuoteEnd(s, i + 1) + 1;
+      continue;
+    }
+    if (ch === "'") {
+      const close = s.indexOf("'", i + 1);
+      i = close === -1 ? s.length : close + 1;
+      continue;
+    }
+    if (ch === '"') {
+      i = scanDoubleQuoteEnd(s, i, depth + 1) + 1;
+      continue;
+    }
+    if (ch === "(") parens++;
+    else if (ch === ")") {
+      parens--;
+      if (parens === 0) return i;
+    }
+    i++;
+  }
+  return s.length - 1;
+}
 
-  const skipSpaces = (): void => {
-    while (i < len && (script[i] === " " || script[i] === "\t")) i++;
+function scanDoubleQuoteEnd(s: string, openQuoteIdx: number, depth = 0): number {
+  let i = openQuoteIdx + 1;
+  while (i < s.length) {
+    const ch = s[i]!;
+    if (ch === "\\") {
+      const cont = skipLineContinuation(s, i);
+      i += cont > 0 ? cont : Math.min(2, s.length - i);
+      continue;
+    }
+    if (ch === "$" && s[i + 1] === "(") {
+      i = scanSubstParenEnd(s, i + 1, depth + 1) + 1;
+      continue;
+    }
+    if (ch === '"') return i;
+    i++;
+  }
+  return s.length - 1;
+}
+
+/** Split a bash command into statements, splitting only on unquoted separators. */
+function splitQuotedStatements(input: string): string[] {
+  const statements: string[] = [];
+  let current = "";
+  let atCommandStart = true;
+  let subshellDepth = 0;
+  let prevSepOrSpace = true;
+
+  const flush = (): void => {
+    const trimmed = current.trim();
+    if (trimmed) statements.push(trimmed);
+    current = "";
+    atCommandStart = true;
+    prevSepOrSpace = true;
   };
 
-  const scanAddress = (): boolean => {
-    skipSpaces();
-    if (i >= len) return false;
-    const ch = script[i]!;
-    if (ch === "$") {
-      i++;
-      return true;
-    }
-    if (ch >= "0" && ch <= "9") {
-      while (i < len && script[i]! >= "0" && script[i]! <= "9") i++;
-      if (i < len && script[i] === "~") {
-        i++;
-        while (i < len && script[i]! >= "0" && script[i]! <= "9") i++;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (ch === "\\") {
+      const cont = skipLineContinuation(input, i);
+      if (cont > 0) {
+        i += cont - 1;
+        continue;
       }
-      return true;
+      current += input.slice(i, i + 2);
+      i++;
+      atCommandStart = false;
+      prevSepOrSpace = false;
+      continue;
     }
-    if (ch === "/" || (ch === "\\" && i + 1 < len)) {
-      const delim = ch === "/" ? "/" : script[i + 1]!;
-      if (delim === "\n") return false;
-      const next = scanSedDelimited(script, ch === "/" ? i + 1 : i + 2, delim, true);
-      if (next === -1) return false;
-      i = next;
-      while (i < len && (script[i] === "I" || script[i] === "M")) i++;
-      return true;
+    if (ch === "#" && prevSepOrSpace) {
+      const nl = input.indexOf("\n", i);
+      if (nl === -1) break;
+      i = nl - 1;
+      continue;
     }
-    return false;
-  };
-
-  while (i < len) {
-    skipSpaces();
-    if (i >= len) break;
-
-    const ch = script[i]!;
-    if (ch === ";" || ch === "\n" || ch === "\r" || ch === "{" || ch === "}") {
+    if (ch === "$" && input[i + 1] === "'") {
+      const end = scanAnsiCQuoteEnd(input, i + 1);
+      current += input.slice(i, end + 1);
+      i = end;
+      atCommandStart = false;
+      prevSepOrSpace = false;
+      continue;
+    }
+    if (ch === "'") {
+      const close = input.indexOf("'", i + 1);
+      const end = close === -1 ? input.length - 1 : close;
+      current += input.slice(i, end + 1);
+      i = end;
+      atCommandStart = false;
+      prevSepOrSpace = false;
+      continue;
+    }
+    if (ch === '"') {
+      const end = scanDoubleQuoteEnd(input, i);
+      current += input.slice(i, end + 1);
+      i = end;
+      atCommandStart = false;
+      prevSepOrSpace = false;
+      continue;
+    }
+    if ((ch === "$" || ch === "<" || ch === ">") && input[i + 1] === "(") {
+      const end = scanSubstParenEnd(input, i + 1);
+      current += input.slice(i, end + 1);
+      i = end;
+      atCommandStart = false;
+      prevSepOrSpace = false;
+      continue;
+    }
+    if ((ch === ">" && (input[i + 1] === "&" || input[i + 1] === "|")) || (ch === "<" && input[i + 1] === "&")) {
+      current += input.slice(i, i + 2);
+      i++;
+      atCommandStart = false;
+      prevSepOrSpace = false;
+      continue;
+    }
+    if (ch === "&" && input[i + 1] === ">") {
+      const len = input[i + 2] === ">" ? 3 : 2;
+      current += input.slice(i, i + len);
+      i += len - 1;
+      atCommandStart = false;
+      prevSepOrSpace = false;
+      continue;
+    }
+    if (ch === "\n" || ch === "\r" || ch === ";") {
+      flush();
+      continue;
+    }
+    if ((ch === "&" && input[i + 1] === "&") || (ch === "|" && (input[i + 1] === "|" || input[i + 1] === "&"))) {
+      flush();
       i++;
       continue;
     }
-    if (ch === "#") {
-      while (i < len && script[i] !== "\n") i++;
+    if (ch === "|" || ch === "&") {
+      flush();
       continue;
     }
-
-    if (scanAddress()) {
-      skipSpaces();
-      if (i < len && script[i] === ",") {
-        i++;
-        skipSpaces();
-        if (i < len && (script[i] === "+" || script[i] === "~")) {
-          i++;
-          if (i >= len || script[i]! < "0" || script[i]! > "9") return false;
-          while (i < len && script[i]! >= "0" && script[i]! <= "9") i++;
-        } else if (!scanAddress()) {
-          return false;
-        }
-      }
-      skipSpaces();
-      while (i < len && script[i] === "!") {
-        i++;
-        skipSpaces();
-      }
-    } else if (ch === "/" || ch === "\\") {
-      return false;
-    }
-
-    if (i >= len) break;
-    const cmd = script[i]!;
-    if (cmd === "{" || cmd === "}" || cmd === ";" || cmd === "\n" || cmd === "\r") {
-      i++;
+    if (ch === "(" && atCommandStart && input[i + 1] !== "(") {
+      subshellDepth++;
+      current += " ";
+      atCommandStart = true;
+      prevSepOrSpace = true;
       continue;
     }
-    if (cmd === "#") {
-      while (i < len && script[i] !== "\n") i++;
+    if (ch === ")" && subshellDepth > 0) {
+      subshellDepth--;
+      current += " ";
+      atCommandStart = false;
+      prevSepOrSpace = true;
       continue;
     }
-
-    if (cmd === "e" || cmd === "w" || cmd === "W") return false;
-
-    if (cmd === "s") {
-      i++;
-      if (i >= len) return false;
-      const delim = script[i]!;
-      if (delim === "\n" || delim === "\\") return false;
-      const afterPat = scanSedDelimited(script, i + 1, delim, true);
-      if (afterPat === -1) return false;
-      const afterRep = scanSedDelimited(script, afterPat, delim, false);
-      if (afterRep === -1) return false;
-      i = afterRep;
-      while (i < len) {
-        const fc = script[i]!;
-        if (fc === ";" || fc === "\n" || fc === "\r" || fc === "}") break;
-        if (!SED_SAFE_S_FLAGS.test(fc)) return false;
-        i++;
-      }
+    if (ch === ")" && subshellDepth === 0) {
+      // Unquoted `)` outside a subshell closes a `case` pattern arm before its command.
+      flush();
       continue;
     }
-
-    if (cmd === "y") {
-      i++;
-      if (i >= len) return false;
-      const delim = script[i]!;
-      if (delim === "\n" || delim === "\\") return false;
-      const afterSrc = scanSedDelimited(script, i + 1, delim, false);
-      if (afterSrc === -1) return false;
-      const afterDst = scanSedDelimited(script, afterSrc, delim, false);
-      if (afterDst === -1) return false;
-      i = afterDst;
+    if (ch === " " || ch === "\t") {
+      current += ch;
+      if (current.trim() === "!") atCommandStart = true;
+      prevSepOrSpace = true;
       continue;
     }
-
-    if (SED_NO_ARG_COMMANDS.has(cmd)) {
-      i++;
-      continue;
-    }
-
-    if (cmd === "q" || cmd === "Q" || cmd === "l") {
-      i++;
-      skipSpaces();
-      while (i < len && script[i]! >= "0" && script[i]! <= "9") i++;
-      continue;
-    }
-
-    if (cmd === ":" || cmd === "b" || cmd === "t" || cmd === "T" || cmd === "v") {
-      i++;
-      while (i < len && script[i] !== ";" && script[i] !== "\n" && script[i] !== "\r" && script[i] !== "}") i++;
-      continue;
-    }
-
-    if (cmd === "r" || cmd === "R") {
-      i++;
-      while (i < len && script[i] !== "\n") i++;
-      continue;
-    }
-
-    if (cmd === "a" || cmd === "i" || cmd === "c") {
-      i++;
-      while (i < len) {
-        if (script[i] === "\\" && i + 1 < len) {
-          i += 2;
-          continue;
-        }
-        if (script[i] === "\n") {
-          i++;
-          break;
-        }
-        i++;
-      }
-      continue;
-    }
-
-    // Fail closed on unverified sed commands
-    return false;
+    current += ch;
+    atCommandStart = false;
+    prevSepOrSpace = false;
   }
 
-  return true;
+  flush();
+  return statements;
 }
 
-function isReadOnlySed(args: readonly string[]): boolean {
-  const scripts: string[] = [];
-  let firstPositional: string | undefined;
-  let endOfOpts = false;
+/** Quote- and escape-aware tokenizer for a single statement, stripping redirections. */
+function tokenizeStatement(stmt: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let has = false;
+  let skipNextRedirTarget = false;
 
+  const pushToken = (): void => {
+    if (!has) return;
+    if (skipNextRedirTarget) skipNextRedirTarget = false;
+    else tokens.push(current);
+    current = "";
+    has = false;
+  };
+
+  for (let i = 0; i < stmt.length; i++) {
+    const ch = stmt[i]!;
+    if (ch === "\\") {
+      const cont = skipLineContinuation(stmt, i);
+      if (cont > 0) {
+        i += cont - 1;
+        continue;
+      }
+      if (i + 1 < stmt.length) {
+        current += stmt[i + 1]!;
+        has = true;
+        i++;
+      }
+      continue;
+    }
+    if (ch === "#" && !has) break;
+
+    if (ch === "$" && stmt[i + 1] === "'") {
+      has = true;
+      const end = scanAnsiCQuoteEnd(stmt, i + 1);
+      for (let j = i + 2; j < end; j++) {
+        if (stmt[j] === "\\" && j + 1 < end) {
+          current += stmt[j + 1]!;
+          j++;
+        } else {
+          current += stmt[j]!;
+        }
+      }
+      i = end;
+      continue;
+    }
+    if (ch === "'") {
+      const close = stmt.indexOf("'", i + 1);
+      const end = close === -1 ? stmt.length : close;
+      current += stmt.slice(i + 1, end);
+      has = true;
+      i = end;
+      continue;
+    }
+    if (ch === '"' || (ch === "$" && stmt[i + 1] === '"')) {
+      has = true;
+      if (ch === "$") i++;
+      i++;
+      while (i < stmt.length) {
+        const dc = stmt[i]!;
+        if (dc === "\\") {
+          const cont = skipLineContinuation(stmt, i);
+          if (cont > 0) {
+            i += cont;
+            continue;
+          }
+          if (i + 1 < stmt.length) {
+            const next = stmt[i + 1]!;
+            if (next === '"' || next === "\\" || next === "$" || next === "`") {
+              current += next;
+              i += 2;
+              continue;
+            }
+          }
+          current += "\\";
+          i++;
+          continue;
+        }
+        if (dc === '"') break;
+        current += dc;
+        i++;
+      }
+      continue;
+    }
+    if (!has || /^\d+$/.test(current)) {
+      const rest = stmt.slice(i);
+      const dupMatch = /^(?:>&|<&)\d+-?(?=$|\s)/.exec(rest);
+      if (dupMatch) {
+        current = "";
+        has = false;
+        i += dupMatch[0].length - 1;
+        continue;
+      }
+      const redirMatch = /^(?:&>>|&>|>>|>\||<<<|<>|>|<)/.exec(rest);
+      if (redirMatch) {
+        current = "";
+        has = false;
+        i += redirMatch[0].length - 1;
+        skipNextRedirTarget = true;
+        continue;
+      }
+    }
+    if (/\s/.test(ch)) {
+      pushToken();
+      continue;
+    }
+    current += ch;
+    has = true;
+  }
+
+  pushToken();
+  return tokens;
+}
+
+function hasHelpOrVersionFlag(args: readonly string[], valueFlags: ReadonlySet<string>): boolean {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
+    if (arg === "--") return false;
+    if (arg === "--help" || arg === "-h" || arg === "--version" || arg === "-V") return true;
+    if (valueFlags.has(arg)) i++;
+  }
+  return false;
+}
+
+function isWorkStartingGitBranch(subArgs: readonly string[]): boolean {
+  let nonCreating = false;
+  let positionalCount = 0;
+  let endOfOpts = false;
+
+  for (let j = 0; j < subArgs.length; j++) {
+    const arg = subArgs[j]!;
     if (endOfOpts) {
-      if (firstPositional === undefined) firstPositional = arg;
+      positionalCount++;
       continue;
     }
     if (arg === "--") {
       endOfOpts = true;
       continue;
     }
+    if (arg === "--help" || arg === "-h" || arg === "--version" || arg === "-V") return false;
     if (
-      arg === "-i" || arg === "--in-place" || arg.startsWith("--in-place=") ||
-      arg === "-f" || arg === "--file" || arg.startsWith("--file=")
+      GIT_BRANCH_NON_CREATE_FLAGS.has(arg) ||
+      GIT_BRANCH_NON_CREATE_PREFIXES.some((prefix) => arg.startsWith(prefix)) ||
+      (arg.startsWith("-") && !arg.startsWith("--") && /^-[a-zA-Z]*[ldDarv]/.test(arg))
     ) {
-      return false;
-    }
-    if (arg === "-e" || arg === "--expression") {
-      if (i + 1 >= args.length) return false;
-      scripts.push(args[++i]!);
+      nonCreating = true;
+      if (GIT_BRANCH_VALUE_FLAGS.has(arg)) j++;
       continue;
     }
-    if (arg.startsWith("--expression=")) {
-      scripts.push(arg.slice("--expression=".length));
-      continue;
-    }
-    if (arg === "--line-length") {
-      if (i + 1 >= args.length) return false;
-      i++;
-      continue;
-    }
-    if (arg.startsWith("--")) {
-      continue;
-    }
-    if (arg.startsWith("-") && arg.length > 1) {
-      for (let j = 1; j < arg.length; j++) {
-        const ch = arg[j]!;
-        if (ch === "i" || ch === "f") return false;
-        if (ch === "e") {
-          if (j + 1 < arg.length) {
-            scripts.push(arg.slice(j + 1));
-          } else {
-            if (i + 1 >= args.length) return false;
-            scripts.push(args[++i]!);
-          }
-          break;
-        }
-        if (ch === "l") {
-          if (j + 1 === arg.length) {
-            if (i + 1 >= args.length) return false;
-            i++;
-          }
-          break;
-        }
-      }
-      continue;
-    }
-    if (firstPositional === undefined) firstPositional = arg;
-  }
-
-  if (scripts.length === 0 && firstPositional !== undefined) {
-    scripts.push(firstPositional);
-  }
-  return scripts.every(isSafeSedScript);
-}
-
-function isReadOnlyGitBranch(args: readonly string[]): boolean {
-  let hasListFlag = false;
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
-    if (arg === "--") {
-      return hasListFlag || i === args.length - 1;
-    }
-    if (arg === "-l" || arg === "--list") {
-      hasListFlag = true;
-      continue;
-    }
-    if (
-      arg === "-a" || arg === "--all" ||
-      arg === "-r" || arg === "--remotes" ||
-      arg === "-v" || arg === "-vv" || arg === "--verbose" ||
-      arg === "--show-current" ||
-      arg === "-i" || arg === "--ignore-case" ||
-      arg === "--color" || arg === "--no-color" ||
-      arg === "--column" || arg === "--no-column" ||
-      arg === "--abbrev" || arg === "--no-abbrev" ||
-      arg.startsWith("--contains=") ||
-      arg.startsWith("--no-contains=") ||
-      arg.startsWith("--merged=") ||
-      arg.startsWith("--no-merged=") ||
-      arg.startsWith("--points-at=") ||
-      arg.startsWith("--sort=") ||
-      arg.startsWith("--format=") ||
-      arg.startsWith("--color=") ||
-      arg.startsWith("--abbrev=") ||
-      arg.startsWith("--column=")
-    ) {
-      continue;
-    }
-    if (
-      arg === "--contains" || arg === "--no-contains" ||
-      arg === "--merged" || arg === "--no-merged" ||
-      arg === "--points-at" || arg === "--sort" || arg === "--format"
-    ) {
-      if (i + 1 < args.length && !args[i + 1]!.startsWith("-")) i++;
-      continue;
-    }
-    if (/^-[arvli]+$/.test(arg)) {
-      if (arg.includes("l")) hasListFlag = true;
-      continue;
-    }
-    if (arg.startsWith("-")) return false;
-    if (!hasListFlag) return false;
-  }
-  return true;
-}
-
-function isReadOnlyGitTag(args: readonly string[]): boolean {
-  let hasListOrVerify = false;
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
-    if (arg === "--") {
-      return hasListOrVerify || i === args.length - 1;
-    }
-    if (arg === "-l" || arg === "--list" || arg === "-v" || arg === "--verify") {
-      hasListOrVerify = true;
-      continue;
-    }
-    if (arg === "-n" || /^-n\d+$/.test(arg)) {
-      hasListOrVerify = true;
-      if (arg === "-n" && i + 1 < args.length && /^\d+$/.test(args[i + 1]!)) i++;
-      continue;
-    }
-    if (
-      arg === "-i" || arg === "--ignore-case" ||
-      arg === "--color" || arg === "--no-color" ||
-      arg === "--column" || arg === "--no-column" ||
-      arg.startsWith("--contains=") ||
-      arg.startsWith("--no-contains=") ||
-      arg.startsWith("--merged=") ||
-      arg.startsWith("--no-merged=") ||
-      arg.startsWith("--points-at=") ||
-      arg.startsWith("--sort=") ||
-      arg.startsWith("--format=") ||
-      arg.startsWith("--color=") ||
-      arg.startsWith("--column=")
-    ) {
-      continue;
-    }
-    if (
-      arg === "--contains" || arg === "--no-contains" ||
-      arg === "--merged" || arg === "--no-merged" ||
-      arg === "--points-at" || arg === "--sort" || arg === "--format"
-    ) {
-      if (i + 1 < args.length && !args[i + 1]!.startsWith("-")) i++;
-      continue;
-    }
-    if (arg.startsWith("-")) return false;
-    if (!hasListOrVerify) return false;
-  }
-  return true;
-}
-
-function isReadOnlyGitRemote(args: readonly string[]): boolean {
-  if (args.length === 0) return true;
-  const first = args[0]!;
-  if (first === "-v" || first === "--verbose") return args.length === 1;
-  return first === "get-url" || first === "show";
-}
-
-function isReadOnlyGitConfig(args: readonly string[]): boolean {
-  let hasExplicitReadFlag = false;
-  let hasShowOrigin = false;
-  let positionalCount = 0;
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
-    if (GIT_CONFIG_MUTATING_FLAGS.has(arg)) return false;
-    if (GIT_CONFIG_READ_FLAGS.has(arg)) {
-      hasExplicitReadFlag = true;
-      continue;
-    }
-    if (arg === "--show-origin" || arg === "--show-scope") {
-      hasShowOrigin = true;
-      continue;
-    }
-    if (arg === "-f" || arg === "--file" || arg === "--blob" || arg === "--type" || arg === "--default") {
-      i++;
+    if (GIT_BRANCH_VALUE_FLAGS.has(arg)) {
+      j++;
       continue;
     }
     if (arg.startsWith("-")) continue;
     positionalCount++;
   }
-  if (hasExplicitReadFlag) return true;
-  if (hasShowOrigin && positionalCount <= 1) return true;
-  return false;
+  return !nonCreating && positionalCount >= 1;
 }
 
-function isReadOnlyGitSymbolicRef(args: readonly string[]): boolean {
-  let positional = 0;
-  for (const arg of args) {
-    if (arg === "-d" || arg === "--delete" || arg === "-m") return false;
-    if (arg.startsWith("-")) continue;
-    positional++;
-  }
-  return positional <= 1;
-}
-
-function isReadOnlyGit(args: readonly string[]): boolean {
+function resolveGitSubcommand(args: readonly string[]): { sub: string; subArgs: string[] } | null {
   let i = 0;
-  while (i < args.length && args[i]!.startsWith("-")) {
+  while (i < args.length && args[i]!.startsWith("-") && args[i] !== "-") {
     const flag = args[i]!;
-    if (GIT_GLOBAL_INFO_FLAGS.has(flag)) return true;
+    if (flag === "--") {
+      i++;
+      break;
+    }
+    if (flag === "--help" || flag === "-h" || flag === "--version" || flag === "-v") return null;
     if (GIT_GLOBAL_VALUE_FLAGS.has(flag)) {
       i += 2;
       continue;
     }
-    if (
-      GIT_GLOBAL_BOOL_FLAGS.has(flag) ||
-      flag.startsWith("-C") ||
-      flag.startsWith("--git-dir=") ||
-      flag.startsWith("--work-tree=") ||
-      flag.startsWith("--namespace=") ||
-      flag.startsWith("--super-prefix=") ||
-      flag.startsWith("--list-cmds=") ||
-      flag.startsWith("--attr-source=")
-    ) {
-      i += 1;
+    i++;
+  }
+  if (i >= args.length) return null;
+  return { sub: args[i]!, subArgs: args.slice(i + 1) };
+}
+
+function isWorkStartingGit(args: readonly string[]): boolean {
+  const resolved = resolveGitSubcommand(args);
+  if (!resolved) return false;
+  const { sub, subArgs } = resolved;
+
+  if (sub === "commit") {
+    return !hasHelpOrVersionFlag(subArgs, GIT_COMMIT_VALUE_FLAGS);
+  }
+  if (sub === "push") {
+    return !hasHelpOrVersionFlag(subArgs, GIT_PUSH_VALUE_FLAGS);
+  }
+  if (sub === "branch") {
+    return isWorkStartingGitBranch(subArgs);
+  }
+  if (sub === "worktree") {
+    let j = 0;
+    while (j < subArgs.length && subArgs[j]!.startsWith("-")) {
+      const flag = subArgs[j]!;
+      if (flag === "--help" || flag === "-h" || flag === "--version" || flag === "-V") return false;
+      j++;
+    }
+    return subArgs[j] === "add" && !hasHelpOrVersionFlag(subArgs.slice(j + 1), GIT_WORKTREE_ADD_VALUE_FLAGS);
+  }
+  if (sub === "checkout") {
+    let createsBranch = false;
+    for (let j = 0; j < subArgs.length; j++) {
+      const arg = subArgs[j]!;
+      if (arg === "--") break;
+      if (arg === "--help" || arg === "-h" || arg === "--version" || arg === "-V") return false;
+      if (arg === "-b" || arg === "-B" || arg === "--orphan") {
+        if (subArgs[j + 1] === "--help" || subArgs[j + 1] === "-h") return false;
+        createsBranch = true;
+        j++;
+        continue;
+      }
+      if (arg === "-t" || arg === "--track" || arg.startsWith("--track=") || /^-[bB].+/.test(arg)) {
+        createsBranch = true;
+      }
+    }
+    return createsBranch;
+  }
+  if (sub === "switch") {
+    let createsBranch = false;
+    for (let j = 0; j < subArgs.length; j++) {
+      const arg = subArgs[j]!;
+      if (arg === "--") break;
+      if (arg === "--help" || arg === "-h" || arg === "--version" || arg === "-V") return false;
+      if (arg === "-c" || arg === "-C" || arg === "--create" || arg === "--force-create" || arg === "--orphan") {
+        if (subArgs[j + 1] === "--help" || subArgs[j + 1] === "-h") return false;
+        createsBranch = true;
+        j++;
+        continue;
+      }
+      if (
+        arg === "-t" ||
+        arg === "--track" ||
+        arg.startsWith("--track=") ||
+        arg.startsWith("--create=") ||
+        arg.startsWith("--force-create=") ||
+        /^-[cC].+/.test(arg)
+      ) {
+        createsBranch = true;
+      }
+    }
+    return createsBranch;
+  }
+  return false;
+}
+
+/** `pr` mode hard-blocks only `git push` (never branch/commit/worktree). */
+function isPrWorkStartingGit(args: readonly string[]): boolean {
+  const resolved = resolveGitSubcommand(args);
+  if (!resolved || resolved.sub !== "push") return false;
+  return !hasHelpOrVersionFlag(resolved.subArgs, GIT_PUSH_VALUE_FLAGS);
+}
+
+function resolveForgeInvocation(cmd: "gh" | "glab", args: readonly string[]): { noun: string; verb: string; rest: string[] } | null {
+  let i = 0;
+  while (i < args.length && args[i]!.startsWith("-")) {
+    const flag = args[i]!;
+    if (flag === "--help" || flag === "-h" || flag === "--version" || flag === "-V") return null;
+    if (flag === "-R" || flag === "--repo") {
+      i += 2;
       continue;
     }
-    return false;
+    i++;
   }
-  if (i >= args.length) return false;
-  const sub = args[i]!;
-  const subArgs = args.slice(i + 1);
-
-  for (const arg of subArgs) {
-    if (arg === "--") break;
-    if (
-      arg === "--output" || arg.startsWith("--output=") ||
-      arg === "--ext-diff" ||
-      arg === "--textconv" ||
-      arg === "--open-files-in-pager" || arg.startsWith("--open-files-in-pager=") ||
-      (sub === "grep" && (arg === "-O" || (arg.startsWith("-") && !arg.startsWith("--") && /^-[a-zA-Z]*O/.test(arg)))) ||
-      (sub === "help" && (arg === "-w" || arg === "--web" || (arg.startsWith("-") && !arg.startsWith("--") && /^-[a-zA-Z]*w/.test(arg))))
-    ) {
-      return false;
-    }
-  }
-
-  if (sub === "symbolic-ref") return isReadOnlyGitSymbolicRef(subArgs);
-  if (GIT_READ_ONLY_SUBCOMMANDS.has(sub)) return true;
-  if (sub === "branch") return isReadOnlyGitBranch(subArgs);
-  if (sub === "tag") return isReadOnlyGitTag(subArgs);
-  if (sub === "remote") return isReadOnlyGitRemote(subArgs);
-  if (sub === "config") return isReadOnlyGitConfig(subArgs);
-  return false;
+  const noun = args[i];
+  const verb = args[i + 1];
+  if (!noun || !verb) return null;
+  return { noun, verb, rest: args.slice(i + 2) };
 }
 
-function hasGhWebFlag(args: readonly string[]): boolean {
-  for (const arg of args) {
-    if (arg === "--") break;
-    if (arg === "-w" || arg === "--web") return true;
-    if (arg.startsWith("-") && !arg.startsWith("--") && /^-[a-zA-Z]*w/.test(arg)) return true;
-  }
-  return false;
+function isWorkStartingForge(cmd: "gh" | "glab", args: readonly string[]): boolean {
+  const invocation = resolveForgeInvocation(cmd, args);
+  if (!invocation) return false;
+  const { noun, verb, rest } = invocation;
+  const isCreateVerb = verb === "create" || verb === "new";
+  const matches =
+    cmd === "gh"
+      ? (noun === "issue" || noun === "pr") && isCreateVerb
+      : (noun === "issue" || noun === "mr") && isCreateVerb;
+  if (!matches) return false;
+  return !hasHelpOrVersionFlag(rest, FORGE_CREATE_VALUE_FLAGS);
 }
 
-function isReadOnlyGh(args: readonly string[]): boolean {
-  if (args.length === 0) return false;
-  const sub = args[0]!;
-  if (sub === "status" || sub === "search") return !hasGhWebFlag(args.slice(1));
-
-  const allowedSecond = GH_READ_ONLY_PAIRS[sub];
-  if (allowedSecond) {
-    if (args.length < 2 || !allowedSecond.has(args[1]!)) return false;
-    return !hasGhWebFlag(args.slice(2));
-  }
-
-  if (sub === "api") {
-    for (let i = 1; i < args.length; i++) {
-      const arg = args[i]!;
-      if (arg === "--") break;
-      if (arg === "-X" || arg === "--method") {
-        const method = args[i + 1];
-        if (!method || method.toUpperCase() !== "GET") return false;
-        i++;
-        continue;
-      }
-      if (arg.startsWith("--method=")) {
-        if (arg.slice("--method=".length).toUpperCase() !== "GET") return false;
-        continue;
-      }
-      if (arg.startsWith("-X") && arg.length > 2) {
-        if (arg.slice(2).toUpperCase() !== "GET") return false;
-        continue;
-      }
-      if (
-        arg === "-f" || arg === "-F" ||
-        arg === "--field" || arg === "--raw-field" || arg === "--input" ||
-        arg.startsWith("--field=") || arg.startsWith("--raw-field=") || arg.startsWith("--input=") ||
-        (arg.startsWith("-f") && arg.length > 2) ||
-        (arg.startsWith("-F") && arg.length > 2)
-      ) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  return false;
+/** `pr` mode hard-blocks only issue/PR/MR publishing actions. */
+function isPrWorkStartingForge(cmd: "gh" | "glab", args: readonly string[]): boolean {
+  const invocation = resolveForgeInvocation(cmd, args);
+  if (!invocation) return false;
+  const { noun, verb, rest } = invocation;
+  const matches =
+    cmd === "gh"
+      ? (noun === "issue" && GH_ISSUE_PUBLISH_VERBS.has(verb)) ||
+        (noun === "pr" && GH_PR_PUBLISH_VERBS.has(verb))
+      : (noun === "issue" && GLAB_ISSUE_PUBLISH_VERBS.has(verb)) ||
+        (noun === "mr" && GLAB_MR_PUBLISH_VERBS.has(verb));
+  if (!matches) return false;
+  return !hasHelpOrVersionFlag(rest, FORGE_CREATE_VALUE_FLAGS);
 }
 
-function isReadOnlyBuiltinCommand(cmd: string, args: readonly string[]): boolean {
-  if (cmd === "rg") {
-    for (const arg of args) {
-      if (arg === "--") break;
-      if (
-        arg === "--pre" || arg.startsWith("--pre=") ||
-        arg === "--pre-glob" || arg.startsWith("--pre-glob=") ||
-        arg === "--generate" || arg.startsWith("--generate=")
-      ) {
-        return false;
-      }
-    }
-    return true;
-  }
-  if (cmd === "ag" || cmd === "ack") {
-    for (const arg of args) {
-      if (arg === "--") break;
-      if (arg === "--pager" || arg.startsWith("--pager=")) return false;
-    }
-    return true;
-  }
-  if (cmd === "less" || cmd === "more") {
-    for (const arg of args) {
-      if (arg === "--") break;
-      if (arg.startsWith("+")) return false;
-      if (
-        arg === "-o" || arg === "-O" || arg === "-k" ||
-        arg === "--log-file" || arg.startsWith("--log-file=") ||
-        arg === "--LOG-FILE" || arg.startsWith("--LOG-FILE=") ||
-        arg === "--lesskey-file" || arg.startsWith("--lesskey-file=")
-      ) {
-        return false;
-      }
-      if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 1 && /[oOk]/.test(arg.slice(1))) {
-        return false;
-      }
-    }
-    return true;
-  }
-  return true;
-}
-
-function isReadOnlyExtraCommand(cmd: string, args: readonly string[]): boolean {
-  if (cmd === "tree") {
-    for (const arg of args) {
-      if (arg === "--") break;
-      if (arg === "-o" || arg === "--output" || arg.startsWith("--output=")) return false;
-      if (arg.startsWith("-") && !arg.startsWith("--") && /^-[a-zA-Z]*o/.test(arg)) return false;
-    }
-    return true;
-  }
-  if (cmd === "sort") {
-    for (const arg of args) {
-      if (arg === "--") break;
-      if (
-        arg === "-o" || arg === "--output" || arg.startsWith("--output=") ||
-        arg === "--compress-program" || arg.startsWith("--compress-program=")
-      ) {
-        return false;
-      }
-      if (arg.startsWith("-") && !arg.startsWith("--") && /^-[a-zA-Z]*o/.test(arg)) return false;
-    }
-    return true;
-  }
-  if (cmd === "uniq") {
-    let positional = 0;
-    for (let i = 0; i < args.length; i++) {
-      const arg = args[i]!;
-      if (arg === "--") {
-        positional += args.length - i - 1;
-        break;
-      }
-      if (arg === "-") {
-        positional++;
-        continue;
-      }
-      if (
-        arg === "-f" || arg === "--skip-fields" ||
-        arg === "-s" || arg === "--skip-chars" ||
-        arg === "-w" || arg === "--check-chars"
-      ) {
-        i++;
-        continue;
-      }
-      if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 2) {
-        for (let j = 1; j < arg.length; j++) {
-          const ch = arg[j]!;
-          if (ch === "f" || ch === "s" || ch === "w") {
-            if (j + 1 === arg.length) i++;
-            break;
-          }
-        }
-        continue;
-      }
-      if (arg.startsWith("-")) continue;
-      positional++;
-    }
-    return positional <= 1;
-  }
-  if (cmd === "yq") {
-    for (const arg of args) {
-      if (arg === "--") break;
-      if (arg === "-i" || arg === "--inplace" || arg.startsWith("--inplace=")) return false;
-      if (arg.startsWith("-") && !arg.startsWith("--") && /^-[a-zA-Z]*i/.test(arg)) return false;
-    }
-    return true;
-  }
-  if (cmd === "date") {
-    for (const arg of args) {
-      if (arg === "--") break;
-      if (arg === "-s" || arg === "--set" || arg.startsWith("--set=")) return false;
-    }
-    return true;
-  }
-  return true;
-}
-
-function isReadOnlyStatement(stmt: string): boolean {
-  let masked = maskQuotedRegions(stmt).replace(/(^|[ \t])#[^\n]*$/, "$1");
-  if (!masked.trim()) return true;
-
-  // Strip ONLY benign plumbing redirections (fd dups & /dev/null targets)
-  masked = masked
-    .replace(/\d*>&\d+(?=$|[\s;|&])/g, " ")
-    .replace(/\d*(?:>{1,2}|&>|>\|\s*)\s*\/dev\/null(?=$|[\s;|&])/g, " ");
-
-  if (masked.includes(">")) return false;
-
-  const cleaned = stripUnquotedPlumbing(stmt).trim();
-  if (!cleaned) return true;
-
-  const tokens = tokenize(cleaned);
+function resolveUnwrappedCommand(initialTokens: readonly string[]): { cmd: string; args: string[] } | null {
+  let tokens = [...initialTokens];
   let idx = 0;
+  let splitExpansions = 0;
 
   while (idx < tokens.length) {
-    const tok = tokens[idx]!;
-    if (tok === "!" || ENV_ASSIGN_RE.test(tok)) {
-      idx++;
-      continue;
+    while (idx < tokens.length) {
+      const tok = tokens[idx]!;
+      if (STATEMENT_PREFIX_KEYWORDS.has(tok) || ENV_ASSIGN_RE.test(tok)) {
+        idx++;
+        continue;
+      }
+      break;
     }
-    break;
-  }
-  if (idx >= tokens.length) return true;
+    if (idx >= tokens.length) return null;
 
-  // Unwrap transparent wrappers (`rtk`, `env`, `timeout`, `nice`, `nohup`, `command`, `builtin`)
-  while (idx < tokens.length) {
-    const cmd = normalizeCommandName(tokens[idx]!);
-    if (!cmd) return false;
+    const raw = tokens[idx]!;
+    const cmd = raw.includes("/") ? path.posix.basename(raw) : raw;
+    if (!cmd) return null;
 
-    if (cmd === "rtk") {
+    if (cmd === "time") {
       idx++;
-      let sawEndOfOpts = false;
       while (idx < tokens.length && tokens[idx]!.startsWith("-") && tokens[idx] !== "-") {
         if (tokens[idx] === "--") {
-          sawEndOfOpts = true;
           idx++;
           break;
         }
         idx++;
       }
-      if (!sawEndOfOpts && idx < tokens.length && (tokens[idx] === "proxy" || tokens[idx] === "bypass")) {
+      continue;
+    }
+
+    if (cmd === "rtk") {
+      idx++;
+      let sawEnd = false;
+      while (idx < tokens.length && tokens[idx]!.startsWith("-") && tokens[idx] !== "-") {
+        if (tokens[idx] === "--") {
+          sawEnd = true;
+          idx++;
+          break;
+        }
+        idx++;
+      }
+      if (!sawEnd && idx < tokens.length && (tokens[idx] === "proxy" || tokens[idx] === "bypass")) {
         idx++;
         while (idx < tokens.length && tokens[idx]!.startsWith("-") && tokens[idx] !== "-") {
           if (tokens[idx] === "--") {
@@ -1013,11 +828,43 @@ function isReadOnlyStatement(stmt: string): boolean {
           idx++;
         }
       }
-      if (idx >= tokens.length) return false;
       continue;
     }
 
     if (cmd === "env") {
+      idx++;
+      let replacedTokens = false;
+      while (idx < tokens.length && tokens[idx]!.startsWith("-") && tokens[idx] !== "-") {
+        const flag = tokens[idx]!;
+        if (flag === "--") {
+          idx++;
+          break;
+        }
+        if (flag === "-S" || flag === "--split-string" || flag.startsWith("--split-string=")) {
+          const splitStr = flag.includes("=") ? flag.slice(flag.indexOf("=") + 1) : tokens[idx + 1];
+          const nextIdx = flag.includes("=") ? idx + 1 : idx + 2;
+          if (splitStr && splitExpansions < MAX_BASH_RECURSION_DEPTH) {
+            splitExpansions++;
+            tokens = [...tokenizeStatement(splitStr), ...tokens.slice(nextIdx)];
+            idx = 0;
+            replacedTokens = true;
+            break;
+          }
+          idx = nextIdx;
+          continue;
+        }
+        if (flag === "-u" || flag === "--unset" || flag === "-C" || flag === "--chdir" || flag === "-P") {
+          idx += 2;
+          continue;
+        }
+        idx++;
+      }
+      if (replacedTokens) continue;
+      while (idx < tokens.length && ENV_ASSIGN_RE.test(tokens[idx]!)) idx++;
+      continue;
+    }
+
+    if (cmd === "sudo") {
       idx++;
       while (idx < tokens.length && tokens[idx]!.startsWith("-") && tokens[idx] !== "-") {
         const flag = tokens[idx]!;
@@ -1025,30 +872,30 @@ function isReadOnlyStatement(stmt: string): boolean {
           idx++;
           break;
         }
-        if (
-          flag === "-S" || flag === "--split-string" ||
-          flag.startsWith("--split-string=") || /^-[a-zA-Z]*S/.test(flag)
-        ) {
-          return false;
-        }
-        if (flag === "-u" || flag === "--unset" || flag === "-C" || flag === "--chdir") {
+        if (SUDO_VALUE_FLAGS.has(flag)) {
           idx += 2;
           continue;
         }
-        if (
-          flag === "-i" || flag === "--ignore-environment" ||
-          flag === "-0" || flag === "--null" ||
-          flag === "-v" || flag === "--debug" ||
-          flag.startsWith("--unset=") || flag.startsWith("--chdir=") ||
-          /^-[i0v]+$/.test(flag)
-        ) {
-          idx++;
-          continue;
-        }
-        return false;
+        idx++;
       }
       while (idx < tokens.length && ENV_ASSIGN_RE.test(tokens[idx]!)) idx++;
-      if (idx >= tokens.length) return true; // bare `env` (prints environment)
+      continue;
+    }
+
+    if (cmd === "doas") {
+      idx++;
+      while (idx < tokens.length && tokens[idx]!.startsWith("-") && tokens[idx] !== "-") {
+        const flag = tokens[idx]!;
+        if (flag === "--") {
+          idx++;
+          break;
+        }
+        if (flag === "-u") {
+          idx += 2;
+          continue;
+        }
+        idx++;
+      }
       continue;
     }
 
@@ -1064,21 +911,9 @@ function isReadOnlyStatement(stmt: string): boolean {
           idx += 2;
           continue;
         }
-        if (
-          flag === "--preserve-status" || flag === "--foreground" ||
-          flag === "-v" || flag === "--verbose" ||
-          flag.startsWith("--kill-after=") || flag.startsWith("--signal=") ||
-          /^-[ks].+/.test(flag)
-        ) {
-          idx++;
-          continue;
-        }
-        return false;
+        idx++;
       }
-      // Consume duration operand
-      if (idx >= tokens.length) return false;
-      idx++;
-      if (idx >= tokens.length) return false;
+      idx++; // duration operand
       continue;
     }
 
@@ -1094,96 +929,336 @@ function isReadOnlyStatement(stmt: string): boolean {
           idx += 2;
           continue;
         }
-        if (flag.startsWith("--adjustment=") || /^-n?-?\d+$/.test(flag)) {
-          idx++;
-          continue;
-        }
-        return false;
+        idx++;
       }
-      if (idx >= tokens.length) return false;
       continue;
     }
 
-    if (cmd === "nohup") {
+    if (cmd === "stdbuf") {
       idx++;
-      if (tokens[idx] === "--") idx++;
-      if (idx >= tokens.length) return false;
-      continue;
-    }
-
-    if (cmd === "command") {
-      idx++;
-      let isLookupOnly = false;
       while (idx < tokens.length && tokens[idx]!.startsWith("-") && tokens[idx] !== "-") {
         const flag = tokens[idx]!;
         if (flag === "--") {
           idx++;
           break;
         }
-        if (/^-[pvV]+$/.test(flag)) {
-          if (/[vV]/.test(flag)) isLookupOnly = true;
-          idx++;
+        if (flag === "-i" || flag === "-o" || flag === "-e") {
+          idx += 2;
           continue;
         }
-        return false;
+        idx++;
       }
-      if (isLookupOnly) return true;
-      if (idx >= tokens.length) return false;
       continue;
     }
 
-    if (cmd === "builtin") {
+    if (cmd === "xargs") {
+      idx++;
+      while (idx < tokens.length && tokens[idx]!.startsWith("-") && tokens[idx] !== "-") {
+        const flag = tokens[idx]!;
+        if (flag === "--") {
+          idx++;
+          break;
+        }
+        if (XARGS_VALUE_FLAGS.has(flag)) {
+          idx += 2;
+          continue;
+        }
+        idx++;
+      }
+      continue;
+    }
+
+    if (cmd === "exec") {
+      idx++;
+      while (idx < tokens.length && tokens[idx]!.startsWith("-") && tokens[idx] !== "-") {
+        const flag = tokens[idx]!;
+        if (flag === "--") {
+          idx++;
+          break;
+        }
+        if (flag === "-a") {
+          idx += 2;
+          continue;
+        }
+        idx++;
+      }
+      continue;
+    }
+
+    if (cmd === "nohup" || cmd === "builtin") {
       idx++;
       if (tokens[idx] === "--") idx++;
-      if (idx >= tokens.length) return false;
       continue;
     }
 
-    const args = tokens.slice(idx + 1);
-    if (READ_ONLY_COMMANDS.has(cmd)) return isReadOnlyBuiltinCommand(cmd, args);
-    if (EXTRA_READ_ONLY_COMMANDS.has(cmd)) return isReadOnlyExtraCommand(cmd, args);
-    if (cmd === "find") return isReadOnlyFind(args);
-    if (cmd === "sed") return isReadOnlySed(args);
-    if (cmd === "git") return isReadOnlyGit(args);
-    if (cmd === "gh") return isReadOnlyGh(args);
-    return false;
+    if (cmd === "command") {
+      idx++;
+      while (idx < tokens.length && tokens[idx]!.startsWith("-") && tokens[idx] !== "-") {
+        const flag = tokens[idx]!;
+        if (flag === "--") {
+          idx++;
+          break;
+        }
+        if (/^-[pvV]+$/.test(flag) && /[vV]/.test(flag)) return null;
+        idx++;
+      }
+      continue;
+    }
+
+    return { cmd, args: tokens.slice(idx + 1) };
+  }
+
+  return null;
+}
+
+function extractShellDashCScript(args: readonly string[]): string | null {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--") break;
+    if (arg === "-c" || (arg.startsWith("-") && !arg.startsWith("--") && /^-[a-zA-Z]*c/.test(arg))) {
+      return args[i + 1] ?? null;
+    }
+    if (SHELL_VALUE_OPTIONS.has(arg)) {
+      i++;
+      continue;
+    }
+    if (!arg.startsWith("-") && !arg.startsWith("+")) break;
+  }
+  return null;
+}
+
+interface ResolvedCommand {
+  cmd: string;
+  args: string[];
+}
+
+/**
+ * Resolve a statement to the command(s) it actually executes. In addition to
+ * transparent wrappers/launchers, `find -exec/-execdir/-ok/-okdir` runs its
+ * nested command, so each such nested command is returned as a candidate.
+ */
+function resolveCommandCandidates(tokens: readonly string[], depth = 0): ResolvedCommand[] {
+  const resolved = resolveUnwrappedCommand([...tokens]);
+  if (!resolved) return [];
+  if (resolved.cmd !== "find" || depth >= MAX_BASH_RECURSION_DEPTH) return [resolved];
+
+  const candidates: ResolvedCommand[] = [];
+  for (let i = 0; i < resolved.args.length; i++) {
+    if (!FIND_EXEC_FLAGS.has(resolved.args[i]!)) continue;
+    const nested: string[] = [];
+    for (let j = i + 1; j < resolved.args.length; j++) {
+      const tok = resolved.args[j]!;
+      if (tok === ";" || tok === "+") break;
+      nested.push(tok);
+    }
+    if (nested.length > 0) {
+      candidates.push(...resolveCommandCandidates(nested, depth + 1));
+    }
+  }
+  return candidates.length > 0 ? candidates : [resolved];
+}
+
+function isWorkStartingResolved(resolved: ResolvedCommand, depth: number): boolean {
+  const { cmd, args } = resolved;
+
+  if (cmd === "git") return isWorkStartingGit(args);
+  if (cmd === "gh" || cmd === "glab") return isWorkStartingForge(cmd, args);
+  if (cmd === "eval") {
+    const script = args.join(" ").trim();
+    return script ? isWorkStartingBashCommand(script, depth + 1) : false;
+  }
+  if (SHELL_INTERPRETERS.has(cmd)) {
+    const script = extractShellDashCScript(args);
+    return script ? isWorkStartingBashCommand(script, depth + 1) : false;
+  }
+  return false;
+}
+
+function isPrWorkStartingResolved(resolved: ResolvedCommand, depth: number): boolean {
+  const { cmd, args } = resolved;
+
+  if (cmd === "git") return isPrWorkStartingGit(args);
+  if (cmd === "gh" || cmd === "glab") return isPrWorkStartingForge(cmd, args);
+  if (cmd === "eval") {
+    const script = args.join(" ").trim();
+    return script ? isPrWorkStartingBashCommand(script, depth + 1) : false;
+  }
+  if (SHELL_INTERPRETERS.has(cmd)) {
+    const script = extractShellDashCScript(args);
+    return script ? isPrWorkStartingBashCommand(script, depth + 1) : false;
+  }
+  return false;
+}
+
+function isWorkStartingStatement(stmt: string, depth: number): boolean {
+  return resolveCommandCandidates(tokenizeStatement(stmt)).some((resolved) =>
+    isWorkStartingResolved(resolved, depth),
+  );
+}
+
+/** `pr`-mode statement predicate: only issue/PR/MR publishing and `git push`. */
+function isPrWorkStartingStatement(stmt: string, depth: number): boolean {
+  return resolveCommandCandidates(tokenizeStatement(stmt)).some((resolved) =>
+    isPrWorkStartingResolved(resolved, depth),
+  );
+}
+
+type BashStatementPredicate = (stmt: string, depth: number) => boolean;
+
+/** Shared quote-aware traversal for work- and PR-scoped bash gate predicates. */
+function someBashCommand(
+  command: string,
+  depth: number,
+  predicate: BashStatementPredicate,
+  logEvent: string,
+): boolean {
+  if (!command || !command.trim()) return false;
+  if (depth > MAX_BASH_RECURSION_DEPTH) return false;
+
+  const { stripped, expandedSubs, heredocs } = stripHeredocBodiesPreservingOpeners(command, {
+    omitMatchedOpeners: true,
+  });
+  const substitutions = [...expandedSubs, ...extractCommandSubstitutionsPreservingQuotes(stripped)];
+
+  for (const sub of substitutions) {
+    if (someBashCommand(sub, depth + 1, predicate, logEvent)) {
+      log.debug(logEvent, { via: "substitution", depth });
+      return true;
+    }
+  }
+
+  for (const hd of heredocs) {
+    if (!hd.body.trim()) continue;
+    const openerHasShell = splitQuotedStatements(hd.openerLine).some((s) => {
+      const resolved = resolveUnwrappedCommand(tokenizeStatement(s));
+      return resolved !== null && SHELL_INTERPRETERS.has(resolved.cmd);
+    });
+    if (openerHasShell && someBashCommand(hd.body, depth + 1, predicate, logEvent)) {
+      log.debug(logEvent, { via: "heredoc_shell", depth });
+      return true;
+    }
+  }
+
+  for (const stmt of splitQuotedStatements(stripped)) {
+    if (predicate(stmt, depth)) {
+      log.debug(logEvent, { via: "statement", depth });
+      return true;
+    }
   }
 
   return false;
 }
 
 /**
- * Strictly classify whether a bash command is read-only (fail closed).
+ * Positive-only check for concrete work-starting `bash` commands gated by
+ * `require-before-work: work` skills.
  *
- * Rejects output redirections (except descriptor dups and `/dev/null`), output
- * process substitutions `>(...)`, mutating command substitutions, shells/eval/xargs/tee,
- * mutating `find`/`sed`/`git`/`gh` invocations, and any unknown command.
+ * Returns `true` ONLY when a statement (or command substitution / shell script) invokes:
+ * - Issue/PR/MR creation: `gh issue create|new`, `gh pr create|new`,
+ *   `glab issue create|new`, `glab mr create|new`
+ * - Git branch/worktree/commit/push work: `git branch <name>`, `git checkout -b/-B/--orphan/-t/--track`,
+ *   `git switch -c/-C/--create/--force-create/--orphan`, `git worktree add`,
+ *   `git commit`, `git push`
+ *
+ * Unrelated CLIs, read-only tools, quoted arguments, and `--help`/`--version`
+ * queries always return `false`.
  */
-export function isReadOnlyBashCommand(command: string, depth = 0): boolean {
-  if (!command || !command.trim()) return true;
-  if (depth > MAX_BASH_RECURSION_DEPTH) return false;
+export function isWorkStartingBashCommand(command: string, depth = 0): boolean {
+  return someBashCommand(command, depth, isWorkStartingStatement, "mandatory_skills_work_starting_bash");
+}
 
-  const maskedFull = maskQuotedRegions(command);
-  if (/>\s*\(/.test(maskedFull)) return false;
+/**
+ * `pr`-mode bash gate: hard-block only PR/issue publishing actions.
+ *
+ * - `gh issue create|new`, `gh pr create|new|merge|review|edit|close|reopen|ready|comment`
+ * - `glab issue create|new`, `glab mr create|new|merge|approve|note|close|reopen|update`
+ * - `git push`
+ *
+ * Generic `git branch`, `git commit`, `git checkout -b`, `git worktree add`,
+ * and read-only `gh pr view/list/checks` are NOT blocked in `pr` mode.
+ */
+export function isPrWorkStartingBashCommand(command: string, depth = 0): boolean {
+  return someBashCommand(command, depth, isPrWorkStartingStatement, "mandatory_skills_pr_work_starting_bash");
+}
 
-  const substitutions = extractCommandSubstitutionsPreservingQuotes(command);
-  for (const sub of substitutions) {
-    if (!isReadOnlyBashCommand(sub, depth + 1)) return false;
-  }
+const PR_TASK_COMMAND_PATTERNS: readonly RegExp[] = [
+  /\bgh(?:\s+\S+){0,4}?\s+issue\s+(?:create|new)\b/i,
+  /\bgh(?:\s+\S+){0,4}?\s+pr\s+(?:create|new|merge|review|edit|close|reopen|ready|comment)\b/i,
+  /\bglab(?:\s+\S+){0,4}?\s+issue\s+(?:create|new)\b/i,
+  /\bglab(?:\s+\S+){0,4}?\s+mr\s+(?:create|new|merge|approve|note|close|reopen|update)\b/i,
+  /\bgit(?:\s+\S+){0,4}?\s+push\b/i,
+];
 
-  // Unquoted heredocs expand substitutions even inside single quotes.
-  if (/(?:^|[\s;|&])<<-?[ \t]*[^'"\\\s<]/.test(maskedFull)) {
-    const heredocSubs = extractCommandSubstitutionsPreservingQuotes(command, false);
-    for (const sub of heredocSubs) {
-      if (!isReadOnlyBashCommand(sub, depth + 1)) return false;
+const PR_TASK_NL_PATTERNS: readonly RegExp[] = [
+  /\b(?:open|create|submit|file|raise|merge|close|reopen|approve|edit|update)\s+(?:a\s+|an\s+|the\s+)?(?:pull[\s-]?request|merge[\s-]?request|pr|mr|issue)\b/i,
+  /\bcomment\s+on\s+(?:a\s+|an\s+|the\s+)?(?:pull[\s-]?request|merge[\s-]?request|pr|mr|issue)\b/i,
+  /\bmark\s+(?:a\s+|an\s+|the\s+)?(?:pull[\s-]?request|merge[\s-]?request|pr|mr)\s+ready\b/i,
+  /\bpush\s+(?:the\s+|my\s+|this\s+|these\s+)?(?:branch|branches|commits?|changes)\b/i,
+  /\bpush\s+to\s+(?:origin|upstream|github|gitlab|remote)\b/i,
+];
+
+/** True when a match sits inside quotes or a negated clause ("do not run ..."). */
+function isQuotedOrNegatedTaskContext(text: string, index: number): boolean {
+  const before = text.slice(0, index);
+  let single = false;
+  let double = false;
+  let backtick = false;
+  for (let i = 0; i < before.length; i++) {
+    const ch = before[i]!;
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === "'" && !double && !backtick) {
+      const prev = i > 0 ? before[i - 1]! : "";
+      // Apostrophes inside words ("don't", "here's") are not quote delimiters.
+      if (!/[A-Za-z0-9]/.test(prev)) single = !single;
+      continue;
+    }
+    if (ch === '"' && !single && !backtick) {
+      double = !double;
+      continue;
+    }
+    if (ch === "`" && !single && !double) {
+      backtick = !backtick;
+      continue;
     }
   }
+  if (single || double || backtick) return true;
 
-  const statements = splitBashStatements(command);
-  for (const stmt of statements) {
-    if (!isReadOnlyStatement(stmt)) return false;
+  const clause = before.split(/[.;!?\n]|\bbut\b|\bhowever\b/i).pop() ?? before;
+  return /\b(?:do not|don't|never|avoid|without|instead of|rather than|not|no)\b/i.test(clause);
+}
+
+/** True when the matched command is immediately followed by a help/version flag. */
+function isHelpOrVersionTaskTail(text: string, endIndex: number): boolean {
+  const match = /^\s+(\S+)/.exec(text.slice(endIndex));
+  return match ? /^(?:--help|-h|--version|-V)$/i.test(match[1]!) : false;
+}
+
+function taskPatternMatches(text: string, pattern: RegExp): boolean {
+  const flags = pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`;
+  const re = new RegExp(pattern.source, flags);
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    if (isQuotedOrNegatedTaskContext(text, match.index)) continue;
+    if (isHelpOrVersionTaskTail(text, match.index + match[0].length)) continue;
+    return true;
   }
-  return true;
+  return false;
+}
+
+/**
+ * Detect PR/issue publishing work in a delegated `subagent` task description.
+ *
+ * Matches the same command set as `isPrWorkStartingBashCommand` plus explicit
+ * natural-language publishing instructions ("open a pull request", "merge the
+ * PR", "push the branch", ...). Quoted examples, negated instructions ("do not
+ * run git push"), and help/version queries are ignored.
+ */
+export function isPrWorkStartingTaskText(text: string): boolean {
+  if (!text || !text.trim()) return false;
+  return [...PR_TASK_COMMAND_PATTERNS, ...PR_TASK_NL_PATTERNS].some((re) => taskPatternMatches(text, re));
 }
 
 // ── Path & tool-result helpers ──────────────────────────────────────────────
@@ -1313,15 +1388,57 @@ interface PendingReadCall {
 }
 
 /** Register the opt-in mandatory skill gate on the orchestrator extension API. */
-export function registerMandatorySkills(pi: ExtensionAPI): void {
+export function registerMandatorySkills(pi: ExtensionAPI): { registerSkillReadTracking: () => void } {
+  const noop = { registerSkillReadTracking: (): void => {} };
   if (process.env.PI_SUBAGENT_CHILD === "1") {
+    setDelegatedTaskGuard(null);
     log.debug("mandatory_skills_skipped_subagent_child");
-    return;
+    return noop;
+  }
+  if (process.env.PI_COMS_SUPERVISED_PEER === "1") {
+    setDelegatedTaskGuard(null);
+    log.debug("mandatory_skills_skipped_supervised_peer");
+    return noop;
   }
 
   const loadedRealPaths = new Set<string>();
   const readIntervalsByRealPath = new Map<string, Array<[number, number]>>();
   const pendingReadCalls = new Map<string, PendingReadCall>();
+
+  const snapshotState = (): MandatorySkillsReloadSnapshot => ({
+    loadedRealPaths: [...loadedRealPaths],
+    readIntervals: [...readIntervalsByRealPath.entries()].map(
+      ([realPath, intervals]): [string, Array<[number, number]>] => [
+        realPath,
+        intervals.map(([start, end]): [number, number] => [start, end]),
+      ],
+    ),
+  });
+  const syncCurrentReloadState = (): void => {
+    reloadStore().current = snapshotState();
+  };
+  const saveReloadSnapshot = (): void => {
+    const store = reloadStore();
+    store.pending = store.current ?? snapshotState();
+  };
+  const restoreReloadSnapshot = (): void => {
+    const store = reloadStore();
+    const snapshot = store.pending ?? store.current;
+    store.pending = null;
+    if (!snapshot) return;
+    for (const realPath of snapshot.loadedRealPaths) loadedRealPaths.add(realPath);
+    for (const [realPath, intervals] of snapshot.readIntervals) {
+      readIntervalsByRealPath.set(
+        realPath,
+        intervals.map(([start, end]): [number, number] => [start, end]),
+      );
+    }
+    store.current = snapshotState();
+    log.info("mandatory_skills_reload_state_restored", {
+      loaded: snapshot.loadedRealPaths.length,
+      intervals: snapshot.readIntervals.length,
+    });
+  };
 
   let hasSuccessfulDiscovery = false;
   let cachedMandatorySkills: MandatorySkillEntry[] = [];
@@ -1381,8 +1498,9 @@ export function registerMandatorySkills(pi: ExtensionAPI): void {
     for (const skill of skills) {
       const realPath = realpathNearestExisting(skill.filePath) ?? path.resolve(skill.filePath);
       if (byRealPath.has(realPath)) continue;
-      if (!isSkillRequireBeforeWork(realPath, { alreadyResolved: true })) continue;
-      byRealPath.set(realPath, { name: skill.name, filePath: skill.filePath, realPath });
+      const mode = isSkillRequireBeforeWorkMode(realPath, { alreadyResolved: true });
+      if (!mode) continue;
+      byRealPath.set(realPath, { name: skill.name, filePath: skill.filePath, realPath, mode });
     }
 
     cachedMandatorySkills = [...byRealPath.values()].sort((a, b) => a.name.localeCompare(b.name));
@@ -1396,11 +1514,31 @@ export function registerMandatorySkills(pi: ExtensionAPI): void {
     return cachedMandatorySkills;
   };
 
-  const resetSessionState = (reason: string, invalidateCaches: boolean): void => {
+  const delegatedTaskGuard = (task: string): string | null => {
+    const prUnread = getMandatorySkills().filter(
+      (s) => s.mode === "pr" && !loadedRealPaths.has(s.realPath),
+    );
+    if (prUnread.length === 0) return null;
+    return isPrWorkStartingTaskText(task) ? formatMandatorySkillBlockReason(prUnread, "pr") : null;
+  };
+  setDelegatedTaskGuard(delegatedTaskGuard);
+
+  const resetSessionState = (
+    reason: string,
+    invalidateCaches: boolean,
+    opts?: { preserveLoaded?: boolean },
+  ): void => {
     const previouslyLoaded = loadedRealPaths.size;
-    loadedRealPaths.clear();
-    readIntervalsByRealPath.clear();
-    pendingReadCalls.clear();
+    if (opts?.preserveLoaded) {
+      // Deploy reload: keep read coverage, but drop in-flight read calls and
+      // refresh discovery so changed skills are picked up.
+      pendingReadCalls.clear();
+    } else {
+      loadedRealPaths.clear();
+      readIntervalsByRealPath.clear();
+      pendingReadCalls.clear();
+      clearMandatorySkillsReloadState();
+    }
     if (invalidateCaches) {
       hasSuccessfulDiscovery = false;
       cachedMandatorySkills = [];
@@ -1411,29 +1549,37 @@ export function registerMandatorySkills(pi: ExtensionAPI): void {
       lastLiveSkills = [];
       invalidateMandatorySkillsCache();
     }
+    syncCurrentReloadState();
+    const logData = { reason, previouslyLoaded, preservedLoaded: opts?.preserveLoaded === true };
     if (previouslyLoaded > 0) {
-      log.info("mandatory_skills_session_reset", { reason, previouslyLoaded });
+      log.info("mandatory_skills_session_reset", logData);
     } else {
-      log.debug("mandatory_skills_session_reset", { reason, previouslyLoaded });
+      log.debug("mandatory_skills_session_reset", logData);
     }
   };
 
   pi.on("session_start", (event) => {
-    const reason =
-      typeof (event as any)?.reason === "string" && (event as any).reason
-        ? `session_start:${(event as any).reason}`
-        : "session_start";
-    resetSessionState(reason, true);
+    const rawReason = typeof (event as any)?.reason === "string" ? (event as any).reason : "";
+    const reason = rawReason ? `session_start:${rawReason}` : "session_start";
+    const preserveLoaded = rawReason === "reload";
+    if (preserveLoaded) restoreReloadSnapshot();
+    resetSessionState(reason, true, { preserveLoaded });
   });
   pi.on("session_compact", () => resetSessionState("session_compact", false));
   pi.on("session_tree", () => resetSessionState("session_tree", false));
-  pi.on("session_shutdown", () => resetSessionState("session_shutdown", true));
+  pi.on("session_shutdown", (event) => {
+    const rawReason = typeof (event as any)?.reason === "string" ? (event as any).reason : "";
+    const reason = rawReason ? `session_shutdown:${rawReason}` : "session_shutdown";
+    const preserveLoaded = rawReason === "reload";
+    if (preserveLoaded) saveReloadSnapshot();
+    resetSessionState(reason, true, { preserveLoaded });
+  });
   pi.on("turn_start", () => {
     mandatoryCacheDirty = true;
   });
 
   pi.on("tool_call", (event, ctx) => {
-    if (process.env.PI_SUBAGENT_CHILD === "1") return;
+    if (isNonMainSession()) return;
 
     const toolName = String((event as any)?.toolName ?? "");
     if (toolName !== "read" && toolName !== "bash" && !WORK_STARTING_TOOLS.has(toolName)) return;
@@ -1465,17 +1611,49 @@ export function registerMandatorySkills(pi: ExtensionAPI): void {
     const unread = mandatory.filter((s) => !loadedRealPaths.has(s.realPath));
     if (unread.length === 0) return undefined;
 
+    const workUnread = unread.filter((s) => (s.mode ?? "work") === "work");
+    const prUnread = unread.filter((s) => s.mode === "pr");
+
     if (toolName === "bash") {
       const args = (
         typeof (event as any)?.input === "object" && (event as any)?.input !== null ? (event as any).input : {}
       ) as Record<string, unknown>;
       const command = typeof args.command === "string" ? args.command : "";
-      if (isReadOnlyBashCommand(command)) {
-        return undefined;
-      }
-      log.info("mandatory_skill_gate_blocked", { toolName, unread: unread.map((s) => s.name) });
-      return { block: true, reason: formatMandatorySkillBlockReason(unread) };
+      const blocked: MandatorySkillEntry[] = [];
+      if (workUnread.length > 0 && isWorkStartingBashCommand(command)) blocked.push(...workUnread);
+      if (prUnread.length > 0 && isPrWorkStartingBashCommand(command)) blocked.push(...prUnread);
+      if (blocked.length === 0) return undefined;
+      const mode = blocked.some((s) => (s.mode ?? "work") === "work") ? "work" : "pr";
+      log.info("mandatory_skill_gate_blocked", { toolName, unread: blocked.map((s) => s.name) });
+      return { block: true, reason: formatMandatorySkillBlockReason(blocked, mode) };
     }
+
+    // `pr`-mode skills never block generic tools, but they do block delegating
+    // PR/issue publishing work to a subagent (which would bypass the bash gate).
+    if (toolName === "subagent" && workUnread.length === 0 && prUnread.length > 0) {
+      const input = (
+        typeof (event as any)?.input === "object" && (event as any)?.input !== null ? (event as any).input : {}
+      ) as Record<string, unknown>;
+      const taskTexts: string[] = [];
+      if (typeof input.task === "string") taskTexts.push(input.task);
+      for (const key of ["tasks", "chain"] as const) {
+        const list = input[key];
+        if (!Array.isArray(list)) continue;
+        for (const item of list) {
+          if (typeof item === "string") taskTexts.push(item);
+          else if (item && typeof item === "object" && typeof (item as any).task === "string") {
+            taskTexts.push((item as any).task);
+          }
+        }
+      }
+      if (taskTexts.some((text) => isPrWorkStartingTaskText(text))) {
+        log.info("mandatory_skill_gate_blocked", { toolName, unread: prUnread.map((s) => s.name) });
+        return { block: true, reason: formatMandatorySkillBlockReason(prUnread, "pr") };
+      }
+    }
+
+    // Only `work`-mode skills block generic work-starting tools.
+    if (workUnread.length === 0) return undefined;
 
     if (toolName === "write" || toolName === "edit") {
       const target = pathFromInput((event as any)?.input);
@@ -1492,108 +1670,116 @@ export function registerMandatorySkills(pi: ExtensionAPI): void {
       }
     }
 
-    log.info("mandatory_skill_gate_blocked", { toolName, unread: unread.map((s) => s.name) });
-    return { block: true, reason: formatMandatorySkillBlockReason(unread) };
+    log.info("mandatory_skill_gate_blocked", { toolName, unread: workUnread.map((s) => s.name) });
+    return { block: true, reason: formatMandatorySkillBlockReason(workUnread) };
   });
 
-  pi.on("tool_result", (event, ctx) => {
-    if (process.env.PI_SUBAGENT_CHILD === "1") return;
+  // Deferred: index.ts calls this AFTER registerEnforcement so enforcement's
+  // tool_result hook runs first and a rejected pinned-skill read (isError
+  // replacement) is never recorded as a successful read that unlocks the gate.
+  const registerSkillReadTracking = (): void => {
+    pi.on("tool_result", (event, ctx) => {
+        if (isNonMainSession()) return;
 
-    const toolCallId = typeof (event as any)?.toolCallId === "string" ? (event as any).toolCallId : "";
-    const pending = toolCallId ? pendingReadCalls.get(toolCallId) : undefined;
-    if (toolCallId) pendingReadCalls.delete(toolCallId);
+        const toolCallId = typeof (event as any)?.toolCallId === "string" ? (event as any).toolCallId : "";
+        const pending = toolCallId ? pendingReadCalls.get(toolCallId) : undefined;
+        if (toolCallId) pendingReadCalls.delete(toolCallId);
 
-    const toolName = String((event as any)?.toolName ?? "");
+        const toolName = String((event as any)?.toolName ?? "");
 
-    if (SKILL_EDIT_TOOLS.has(toolName)) {
-      if ((event as any)?.isError === true) return;
-      const target = pathFromInput((event as any)?.input);
-      if (!target) return;
-      const trimmedTarget = target.trim();
-      const cleanTarget = trimmedTarget.startsWith("@") && trimmedTarget.length > 1 ? trimmedTarget.slice(1) : trimmedTarget;
-      if (path.basename(cleanTarget) === "SKILL.md") {
-        mandatoryCacheDirty = true;
-        const cwd = typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : process.cwd();
-        const canonicalTarget = resolveCanonicalTarget(cleanTarget, cwd);
-        frontmatterCache.delete(canonicalTarget);
-        readIntervalsByRealPath.delete(canonicalTarget);
-        log.debug("mandatory_skills_cache_dirty_on_skill_edit", { toolName, target: canonicalTarget });
-      }
-      return;
-    }
+        if (SKILL_EDIT_TOOLS.has(toolName)) {
+          if ((event as any)?.isError === true) return;
+          const target = pathFromInput((event as any)?.input);
+          if (!target) return;
+          const trimmedTarget = target.trim();
+          const cleanTarget = trimmedTarget.startsWith("@") && trimmedTarget.length > 1 ? trimmedTarget.slice(1) : trimmedTarget;
+          if (path.basename(cleanTarget) === "SKILL.md") {
+            mandatoryCacheDirty = true;
+            const cwd = typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : process.cwd();
+            const canonicalTarget = resolveCanonicalTarget(cleanTarget, cwd);
+            frontmatterCache.delete(canonicalTarget);
+            readIntervalsByRealPath.delete(canonicalTarget);
+            log.debug("mandatory_skills_cache_dirty_on_skill_edit", { toolName, target: canonicalTarget });
+          }
+          return;
+        }
 
-    if (toolName !== "read") return;
+        if (toolName !== "read") return;
 
-    if ((event as any)?.isError === true) {
-      log.debug("mandatory_skill_read_error_ignored", { toolCallId, target: pending?.target ?? null });
-      return;
-    }
+        if ((event as any)?.isError === true) {
+          log.debug("mandatory_skill_read_error_ignored", { toolCallId, target: pending?.target ?? null });
+          return;
+        }
 
-    const target = pathFromInput((event as any)?.input) ?? pending?.target ?? null;
-    if (!target) return;
+        const target = pathFromInput((event as any)?.input) ?? pending?.target ?? null;
+        if (!target) return;
 
-    const mandatory = getMandatorySkills();
-    if (mandatory.length === 0) return;
+        const mandatory = getMandatorySkills();
+        if (mandatory.length === 0) return;
 
-    const cwd = typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : pending?.cwd || process.cwd();
-    const trimmed = target.trim();
-    const candidates = [resolveCanonicalTarget(target, cwd)];
-    if (trimmed.startsWith("@") && trimmed.length > 1) {
-      candidates.push(resolveCanonicalTarget(trimmed.slice(1), cwd));
-    }
+        const cwd = typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : pending?.cwd || process.cwd();
+        const trimmed = target.trim();
+        const candidates = [resolveCanonicalTarget(target, cwd)];
+        if (trimmed.startsWith("@") && trimmed.length > 1) {
+          candidates.push(resolveCanonicalTarget(trimmed.slice(1), cwd));
+        }
 
-    const matched = mandatory.find((s) => candidates.includes(s.realPath));
-    if (!matched) return;
+        const matched = mandatory.find((s) => candidates.includes(s.realPath));
+        if (!matched) return;
 
-    const range = getSkillInstructionLineRange(matched.realPath) ?? {
-      totalLines: 1,
-      bodyStartLine: 1,
-      bodyEndLine: 1,
-    };
-    const offset = finiteNumberFromInput((event as any)?.input, "offset") ?? pending?.offset;
-    const limit = finiteNumberFromInput((event as any)?.input, "limit") ?? pending?.limit;
-    const resultText = extractToolResultText((event as any)?.content);
+        const range = getSkillInstructionLineRange(matched.realPath) ?? {
+          totalLines: 1,
+          bodyStartLine: 1,
+          bodyEndLine: 1,
+        };
+        const offset = finiteNumberFromInput((event as any)?.input, "offset") ?? pending?.offset;
+        const limit = finiteNumberFromInput((event as any)?.input, "limit") ?? pending?.limit;
+        const resultText = extractToolResultText((event as any)?.content);
 
-    const { interval: delivered, totalLines } = resolveDeliveredReadRange({
-      details: (event as any)?.details,
-      resultText,
-      offset,
-      limit,
-      fileTotalLines: range.totalLines,
+        const { interval: delivered, totalLines } = resolveDeliveredReadRange({
+          details: (event as any)?.details,
+          resultText,
+          offset,
+          limit,
+          fileTotalLines: range.totalLines,
+        });
+        const requiredEnd = totalLines > range.totalLines ? totalLines : range.bodyEndLine;
+
+        if (!delivered) {
+          log.debug("mandatory_skill_partial_read", {
+            skill: matched.name,
+            realPath: matched.realPath,
+            delivered: null,
+            covered: readIntervalsByRealPath.get(matched.realPath) ?? [],
+            required: [range.bodyStartLine, requiredEnd],
+          });
+          return;
+        }
+
+        const existing = readIntervalsByRealPath.get(matched.realPath) ?? [];
+        const merged = mergeLineIntervals([...existing, delivered]);
+        readIntervalsByRealPath.set(matched.realPath, merged);
+        syncCurrentReloadState();
+
+        if (intervalsCoverRange(merged, range.bodyStartLine, requiredEnd)) {
+          loadedRealPaths.add(matched.realPath);
+          syncCurrentReloadState();
+          log.info("mandatory_skill_loaded", {
+            skill: matched.name,
+            realPath: matched.realPath,
+            bodyStartLine: range.bodyStartLine,
+            requiredEnd,
+          });
+        } else {
+          log.debug("mandatory_skill_partial_read", {
+            skill: matched.name,
+            realPath: matched.realPath,
+            delivered,
+            covered: merged,
+            required: [range.bodyStartLine, requiredEnd],
+          });
+        }
     });
-    const requiredEnd = totalLines > range.totalLines ? totalLines : range.bodyEndLine;
-
-    if (!delivered) {
-      log.debug("mandatory_skill_partial_read", {
-        skill: matched.name,
-        realPath: matched.realPath,
-        delivered: null,
-        covered: readIntervalsByRealPath.get(matched.realPath) ?? [],
-        required: [range.bodyStartLine, requiredEnd],
-      });
-      return;
-    }
-
-    const existing = readIntervalsByRealPath.get(matched.realPath) ?? [];
-    const merged = mergeLineIntervals([...existing, delivered]);
-    readIntervalsByRealPath.set(matched.realPath, merged);
-
-    if (intervalsCoverRange(merged, range.bodyStartLine, requiredEnd)) {
-      loadedRealPaths.add(matched.realPath);
-      log.info("mandatory_skill_loaded", {
-        skill: matched.name,
-        realPath: matched.realPath,
-        bodyStartLine: range.bodyStartLine,
-        requiredEnd,
-      });
-    } else {
-      log.debug("mandatory_skill_partial_read", {
-        skill: matched.name,
-        realPath: matched.realPath,
-        delivered,
-        covered: merged,
-        required: [range.bodyStartLine, requiredEnd],
-      });
-    }
-  });
+  };
+  return { registerSkillReadTracking };
 }
