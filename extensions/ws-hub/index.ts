@@ -1541,16 +1541,11 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     connectedClient.onWelcome((w) => {
       clearRespawnTimer();
       hubUsageCapability = Array.isArray(w.capabilities) && w.capabilities.includes("usage");
-      log.info("pi_ws_peer_connected", {
-        serverId: w.serverId,
-        sessionId: w.sessionId,
-        port,
-        bind,
-        usage: hubUsageCapability,
-      });
+      log.debug("pi_ws_usage_capability", { usage: hubUsageCapability });
       const syncedSessionId = w.sessionId || sessionId;
       if (syncedSessionId) syncedUsageEntryIds.delete(syncedSessionId);
       syncUsageForContext(lastCtx ?? ctx, "welcome");
+      log.info("pi_ws_peer_connected", { serverId: w.serverId, sessionId: w.sessionId, port, bind });
       if (client === connectedClient && !disposed) {
         remoteHubDisconnected = false;
         syncRemoteHubStatusSlot(lastCtx ?? ctx);
