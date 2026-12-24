@@ -7,19 +7,17 @@ the `__version__` scan found one of them, so the package looked version-tracked
 while its manifest was invisible to detection, and a release would have published
 a wheel labelled 4.6.5 under a 4.7.0 tag.
 
-These tests assert the contract, so a later packaging change that reintroduces a
-second version source fails here rather than at release time.
+Building the wheel and reading its version checks the contract, so a packaging change
+that reintroduces a second version source fails here rather than at release time.
 """
 
 import os
 import re
-import tomllib
 from pathlib import Path
 
 import pytest
 
 PKG = Path(__file__).resolve().parents[2] / "packages" / "pi-docsite"
-ATTR = "pi_docsite.__version__"
 # Capture the pre-isolation host uv cache before conftest.py redirects HOME/XDG_CACHE_HOME
 # so `uv build --offline` reuses already-cached build backend wheels without hitting PyPI.
 _HOST_UV_CACHE_DIR = Path(
@@ -39,32 +37,6 @@ def _declared_version() -> str:
     match = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', source, re.MULTILINE)
     assert match, "no __version__ assignment in pi_docsite/__init__.py"
     return match.group(1)
-
-
-def _pyproject() -> dict:
-    with (PKG / "pyproject.toml").open("rb") as fh:
-        return tomllib.load(fh)
-
-
-def test_pyproject_does_not_pin_a_version() -> None:
-    """A static `version =` here is the second source of truth this removed."""
-    project = _pyproject()["project"]
-
-    assert "version" not in project, "version must come from the package, not the manifest"
-    assert "version" in project["dynamic"]
-
-
-def test_pyproject_reads_the_version_from_the_package() -> None:
-    dynamic = _pyproject()["tool"]["setuptools"]["dynamic"]
-
-    assert dynamic["version"]["attr"] == ATTR
-
-
-def test_package_exposes_a_version() -> None:
-    """The source the manifest reads has to actually exist, and be semver."""
-    version = _declared_version()
-
-    assert version.count(".") == 2, f"expected a semver, got {version!r}"
 
 
 def test_wheel_metadata_matches_the_package(tmp_path: Path) -> None:

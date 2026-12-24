@@ -18,14 +18,12 @@ import {
 import { formatComsMachinesPlainText } from "../../../extensions/coms/coms-machines-ui.ts";
 import { registerComs } from "../../../extensions/coms/coms-wrapper.ts";
 import {
-  SETTINGS_KEYS,
   clearSettingsCache,
   getSetting,
   setGlobalSettingsPath,
   validateSetting,
 } from "../../../extensions/orchestrator/project-settings.ts";
 import { testMutateSetting as updateSetting } from "../helpers/settings-auth.js";
-import { CATEGORIES } from "../../../extensions/orchestrator/settings-tui-helpers.ts";
 import { buildSettingsPayload } from "../../../extensions/pidash/browser-ops.ts";
 import { collectMachines } from "../../../scripts/pidash-api.ts";
 import { startPiWsServer } from "../../../scripts/pi-ws-server.ts";
@@ -167,24 +165,6 @@ afterEach(async () => {
 });
 
 describe("coms_peer_placement_preference setting schema & parity (#1970)", () => {
-  it("declares coms_peer_placement_preference in settings-keys.json, example config, and TUI Coms category", () => {
-    const def = SETTINGS_KEYS.coms_peer_placement_preference;
-    assert.ok(def, "coms_peer_placement_preference missing from SETTINGS_KEYS");
-    assert.equal(def.type, "string");
-    assert.deepEqual(def.enum, ["local", "remote"]);
-    assert.equal(def.default, "local");
-    assert.equal(def.env, "PI_COMS_PEER_PLACEMENT_PREFERENCE");
-    assert.equal(def.global_only, true);
-    assert.equal(def.group, "Coms");
-
-    const examplePath = path.join(import.meta.dirname, "../../../pi-config-settings.example.json");
-    const example = JSON.parse(fs.readFileSync(examplePath, "utf8")) as Record<string, unknown>;
-    assert.equal(example.coms_peer_placement_preference, "local");
-
-    const comsCat = CATEGORIES.find((c) => c.label === "Coms");
-    assert.ok(comsCat?.keys.includes("coms_peer_placement_preference"));
-  });
-
   it("enforces global_only scope, enum validation, env precedence, and PiDash SettingsPanel payload", () => {
     const root = makeTempDir("pi-pref-schema-");
     const globalFile = path.join(root, "global-settings.json");

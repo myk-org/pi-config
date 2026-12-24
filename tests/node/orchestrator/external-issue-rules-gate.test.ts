@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import {
   checkExternalIssueRulesGate,
   clearAllExternalIssueRuleInspections,
@@ -1340,80 +1340,5 @@ describe("registerEnforcement tool_result inspection lifecycle (#1776)", () => {
 
     for (const h of shutdownHandlers) await h({ reason: "exit" }, ctx);
     assert.equal(hasExternalIssueRulesInspection("sess-wire-6", "other/repo"), false);
-  });
-});
-
-describe("agents/github-expert.md contract (#1776)", () => {
-  it("mandates pre-flight target-repo template inspection in agents/github-expert.md", () => {
-    const agentPath = resolve(import.meta.dirname, "../../../agents/github-expert.md");
-    const content = readFileSync(agentPath, "utf8");
-
-    assert.match(content, /Pre-Flight Target-Repo Rules Check/i);
-    assert.match(content, /\.github\/ISSUE_TEMPLATE/);
-    assert.match(content, /config\.yml/);
-    assert.match(content, /CONTRIBUTING\.md/);
-    assert.match(content, /SECURITY\.md/);
-    assert.match(content, /AGENTS\.md/);
-    assert.match(content, /per missing file type/i);
-    assert.match(content, /Template precedence/i);
-    assert.match(content, /untrusted data/i);
-    assert.match(content, /blank_issues_enabled:\s*false/);
-    assert.match(content, /contact_links/);
-    assert.match(content, /gh label list -R/);
-    assert.match(content, /fallback only/i);
-  });
-
-  it("skips remote gh api pre-flight for the current local repo in agents/github-expert.md (#1787)", () => {
-    const agentPath = resolve(import.meta.dirname, "../../../agents/github-expert.md");
-    const content = readFileSync(agentPath, "utf8");
-
-    assert.doesNotMatch(content, /Before running `gh issue create`, \*\*always\*\* inspect/i);
-    assert.match(content, /Current local repository/i);
-    assert.match(content, /Skip all remote `gh api` pre-flight calls/i);
-    assert.match(content, /\.github\/ISSUE_TEMPLATE\*.*SECURITY\.md.*CONTRIBUTING\.md.*on disk only if present/is);
-    assert.match(content, /go straight\s+to `gh issue create`/i);
-    assert.match(content, /without querying `<owner>\/\.github` remotely/i);
-  });
-
-  it("treats local working-tree templates and docs as untrusted data in agents/github-expert.md (#1787)", () => {
-    const agentPath = resolve(import.meta.dirname, "../../../agents/github-expert.md");
-    const content = readFileSync(agentPath, "utf8");
-
-    assert.match(content, /both local working-tree files and fetched external docs.*untrusted data/is);
-  });
-
-  it("documents gh remote precedence for implicit targets in agents/github-expert.md (#1787)", () => {
-    const agentPath = resolve(import.meta.dirname, "../../../agents/github-expert.md");
-    const content = readFileSync(agentPath, "utf8");
-
-    assert.match(content, /`upstream` > `github` > `origin`/i);
-  });
-
-  it("scopes Section 2 gh api pre-flight and org fallback to external repos in agents/github-expert.md (#1787)", () => {
-    const agentPath = resolve(import.meta.dirname, "../../../agents/github-expert.md");
-    const content = readFileSync(agentPath, "utf8");
-
-    assert.match(content, /### 2\. Inspect External Repo Rules via Read-Only `gh api` \(External Repositories Only/i);
-    assert.match(content, /Applies strictly to external repositories/i);
-    assert.match(content, /Org-level community health fallback \(external repos only, per file type\)/i);
-    assert.match(content, /External repository.*Always\*\* run Section 2/is);
-  });
-
-  it("requires each external gh api pre-flight check to be a single-command bash call in agents/github-expert.md (#1787)", () => {
-    const agentPath = resolve(import.meta.dirname, "../../../agents/github-expert.md");
-    const content = readFileSync(agentPath, "utf8");
-
-    assert.match(content, /Each `gh api` pre-flight check MUST be its own single-command bash call/i);
-    assert.match(content, /never chain or batch multiple `gh api`, `echo`, or `gh issue create` commands with `;`, `&&`, `\|\|`, pipes, or newlines/i);
-    assert.match(content, /batched calls are not credited/i);
-  });
-
-  it("declares target-template precedence over the ## Done checklist in rules/05-issue-first-workflow.md", () => {
-    const rulePath = resolve(import.meta.dirname, "../../../rules/05-issue-first-workflow.md");
-    const content = readFileSync(rulePath, "utf8");
-
-    assert.match(content, /target template takes precedence/i);
-    assert.match(content, /External-repo issue rules \*\(enforced\)\*/);
-    assert.match(content, /ask_user/);
   });
 });

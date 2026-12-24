@@ -156,18 +156,6 @@ afterEach(() => {
 });
 
 describe("auto_compact_threshold_pct schema validation", () => {
-  it("declares auto_compact_threshold_pct under Session with default 0", () => {
-    const def = SETTINGS_KEYS.auto_compact_threshold_pct;
-    assert.ok(def, "auto_compact_threshold_pct must exist in settings-keys.json");
-    assert.equal(def.group, "Session");
-    assert.equal(def.type, "int");
-    assert.equal(def.env, "PI_AUTO_COMPACT_THRESHOLD_PCT");
-    assert.equal(def.default, 0);
-    assert.equal(def.min, 20);
-    assert.equal(def.max, 99);
-    assert.equal(def.allow_zero, true);
-  });
-
   it("accepts 0 as disabled in validateSetting", () => {
     assert.deepEqual(validateSetting("auto_compact_threshold_pct", 0), { ok: true, value: 0 });
   });

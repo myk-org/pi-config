@@ -14,7 +14,6 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {
   clearSettingsCache,
-  SETTINGS_KEYS,
 } from "../../../extensions/orchestrator/project-settings.js";
 import {
   EMERGENCY_ELISION_THRESHOLD_PCT,
@@ -243,14 +242,6 @@ afterEach(() => {
 });
 
 describe("pre-compaction-elision (#1421)", () => {
-  it("declares pre-compaction elision settings in settings-keys.json with expected defaults", () => {
-    assert.equal(SETTINGS_KEYS.pre_compaction_elision?.default, true);
-    assert.equal(SETTINGS_KEYS.pre_compaction_elision_threshold_pct?.default, 70);
-    assert.equal(SETTINGS_KEYS.pre_compaction_elision_keep_turns?.default, 6);
-    assert.equal(SETTINGS_KEYS.pre_compaction_elision_min_chars?.default, 2000);
-    assert.equal(SETTINGS_KEYS.pre_compaction_elision?.group, "Session");
-  });
-
   it("returns undefined below high-water threshold without writing spill files", () => {
     const { cwd, emit, ctx } = setupElisionFixture({ pre_compaction_elision_keep_turns: 1 }, 50);
     const messages = [

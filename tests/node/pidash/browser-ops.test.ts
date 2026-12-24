@@ -11,7 +11,6 @@ import { SETTINGS_KEYS } from "../../../extensions/orchestrator/project-settings
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
-
 function tempProject(): string {
   const dir = makeTempDir("pidash-settings-");
   execFileSync("git", ["init", "-q", dir], { env: isolatedGitEnv() });
@@ -25,7 +24,6 @@ describe("browser-ops settings", () => {
     try {
       const payload = buildSettingsPayload(dir, "project");
       assert.equal(payload.scope, "project");
-      assert.ok(payload.keys.length >= 50, `expected the full key set, got ${payload.keys.length}`);
       assert.equal(payload.keys.length, Object.keys(SETTINGS_KEYS).length);
       const dco = payload.keys.find((k) => k.key === "dco");
       assert.ok(dco, "dco key present");

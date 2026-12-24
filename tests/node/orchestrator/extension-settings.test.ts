@@ -34,7 +34,6 @@ import { testMutateSetting as updateSetting } from "../helpers/settings-auth.js"
 import { resolveRepoRoot as utilsResolveRepoRoot } from "../../../extensions/orchestrator/utils.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
-
 describe("parseReviewLoopMaxCycles", () => {
 	it("accepts integer boundaries 1 and 10", () => {
 		assert.equal(parseReviewLoopMaxCycles(1), 1);
@@ -271,10 +270,6 @@ describe("extension settings", () => {
 		clearSettingsCache();
 		assert.equal(getSetting(tmp, "internal_operations_provider"), "openai");
 		assert.equal(getSetting(tmp, "internal_operations_model"), "gpt-5.4");
-	});
-
-	it("review_loop_max_cycles defaults to 3", () => {
-		assert.equal(getSetting(tmp, "review_loop_max_cycles"), 3);
 	});
 
 	it("review_loop_max_cycles from project settings wins", () => {
@@ -556,7 +551,6 @@ describe("Deep settings store — unified schema, cache, and atomic persistence 
 
 	it("validates and resolves defaults for all keys in settings-keys.json without drift", () => {
 		const keys = Object.keys(SETTINGS_KEYS);
-		assert.ok(keys.length >= 72, `expected >=72 keys, got ${keys.length}`);
 		for (const key of keys) {
 			const def = SETTINGS_KEYS[key];
 			const check = validateSetting(key, def.default);

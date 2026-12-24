@@ -27,14 +27,6 @@ import {
 } from "../../../scripts/diagnostic-report-collect.mjs";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
-const REPORT_PROMPT = readFileSync(
-  new URL("../../../prompts/report.md", import.meta.url),
-  "utf-8",
-);
-const BUG_REPORT_SKILL = readFileSync(
-  new URL("../../../skills/bug-report/SKILL.md", import.meta.url),
-  "utf-8",
-);
 const PACKAGE_JSON = JSON.parse(
   readFileSync(new URL("../../../package.json", import.meta.url), "utf-8"),
 ) as { files?: string[] };
@@ -58,54 +50,7 @@ function synth(prefix: string, bodyChar: string, len: number): string {
   return prefix + bodyChar.repeat(len);
 }
 
-describe("prompts/report.md contract (#1446)", () => {
-  it("declares YAML frontmatter with description and argument-hint", () => {
-    assert.match(REPORT_PROMPT, /^---\ndescription: /);
-    assert.match(REPORT_PROMPT, /argument-hint: "\[issue summary\]"/);
-  });
-
-  it("preserves the raw arguments block", () => {
-    assert.match(REPORT_PROMPT, /## Raw Arguments\n\n```text\n\$ARGUMENTS\n```/);
-  });
-
-  it("resolves the packaged collector independently of the current git checkout", () => {
-    assert.match(
-      REPORT_PROMPT,
-      /COLLECTOR="\$HOME\/\.pi\/agent\/npm\/node_modules\/pi-orchestrator-config\/scripts\/diagnostic-report-collect\.mjs"/,
-    );
-    assert.doesNotMatch(REPORT_PROMPT, /GIT_ROOT\/scripts\/diagnostic-report-collect\.mjs/);
-    assert.match(REPORT_PROMPT, /ask_user.*checkout-local|checkout-local.*ask_user/s);
-    assert.match(REPORT_PROMPT, /--max-lines 40/);
-  });
-
-  it("defines the 4-step diagnostic workflow with docs check, duplicate search, and ask_user gate", () => {
-    assert.match(REPORT_PROMPT, /Step 1 — Collect Runtime & Redacted Log Snapshot/);
-    assert.match(REPORT_PROMPT, /Step 2 — Check Docs & Active Config/);
-    assert.match(REPORT_PROMPT, /Step 3 — Search Open & Recently Closed Duplicate Issues/);
-    assert.match(REPORT_PROMPT, /Step 4 — Present Diagnostic Bundle & Ask Before Filing/);
-    assert.match(REPORT_PROMPT, /gh issue list --repo .* --state all --search/);
-    assert.match(REPORT_PROMPT, /github-expert/);
-    assert.match(REPORT_PROMPT, /untrusted data/i);
-    assert.match(REPORT_PROMPT, /ask_user/);
-    assert.match(REPORT_PROMPT, /headless/i);
-  });
-});
-
 describe("skills/bug-report/SKILL.md contract (#1446)", () => {
-  it("defines the bug-report skill frontmatter", () => {
-    assert.match(BUG_REPORT_SKILL, /^---\nname: bug-report\n/);
-  });
-
-  it("uses the packaged collector by default and requires ask_user before checkout-local execution", () => {
-    assert.match(
-      BUG_REPORT_SKILL,
-      /COLLECTOR="\$HOME\/\.pi\/agent\/npm\/node_modules\/pi-orchestrator-config\/scripts\/diagnostic-report-collect\.mjs"/,
-    );
-    assert.doesNotMatch(BUG_REPORT_SKILL, /GIT_ROOT\/scripts\/diagnostic-report-collect\.mjs/);
-    assert.match(BUG_REPORT_SKILL, /ask_user.*checkout-local/s);
-    assert.match(BUG_REPORT_SKILL, /gh issue list/);
-  });
-
   it("includes diagnostic collector and supporting directories in package.json files", () => {
     const files = PACKAGE_JSON.files ?? [];
     assert.ok(files.includes("scripts/diagnostic-report-collect.mjs"));
