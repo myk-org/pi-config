@@ -500,6 +500,8 @@ export PI_BACKUP_MODEL_FAILOVER_ENABLED=true
 |---|---|---|---|---|---|
 | `backup_models` | string[] | `[]` | `PI_BACKUP_MODELS` | Ordered list of `provider/model-id` backup candidates used when `backup_model_failover_enabled` is `true`. | Evaluated in configured order. Skips models unavailable in the registry (or missing auth), skips text-only models when the conversation contains images, skips candidates whose `contextWindow` cannot fit the estimated context strictly below 90%, and clamps thinking level safely for the selected backup model (without overwriting saved per-model thinking preferences). Interactive sessions display a warning notification on failover; structured events (`backup_model_failover_selected`, `backup_model_failover_skipped`, `backup_model_failover_exhausted`) log under `providers`. |
 
+In `/pi-config-settings`, press `Enter` on `＋ add model`, then pick a provider and one of its models. Repeat to add more. `Enter` on an entry changes it and `d` deletes it. For a model that is not in the list, choose `(type provider/model-id…)` in the provider list.
+
 ```json
 {
   "backup_model_failover_enabled": true,

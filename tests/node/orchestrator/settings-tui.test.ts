@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SettingsList } from "@earendil-works/pi-tui";
-import { InputSubmenu, PickerSubmenu, StringListSubmenu } from "../../../extensions/orchestrator/settings-tui-submenus.js";
+import { InputSubmenu, ModelListSubmenu, PickerSubmenu, StringListSubmenu } from "../../../extensions/orchestrator/settings-tui-submenus.js";
 import {
   OPEN_REMOTE_MACHINES_EVENT,
   SettingsOverlay,
@@ -431,6 +431,68 @@ describe("command guard, model pickers, submenus, and lazy metadata (#1267, #149
     assert.equal(getSettingsListState(list).hasActiveSubmenu, true);
     list.handleInput(ESC);
     assert.equal(getSettingsListState(list).hasActiveSubmenu, false);
+  });
+
+  describe("backup model list", () => {
+    const ENTER = "\r";
+    const ESC = "\x1b";
+    const UP = "\x1b[A";
+    const DOWN = "\x1b[B";
+    const theme: any = { fg: (_c: string, s: string) => s, bold: (s: string) => s };
+    const providers = [{ value: "anthropic", label: "anthropic" }, { value: "google", label: "google" }];
+    const models = [
+      { value: "claude-a", label: "claude-a", description: "anthropic" },
+      { value: "gemini-a", label: "gemini-a", description: "google" },
+      { value: "gemini-b", label: "gemini-b", description: "google" },
+    ];
+    /** Send keys (or typed text) and return the saved list, `undefined` when nothing was saved. */
+    const edit = (entries: string[], keys: string[], items = { providers, models }) => {
+      let saved: string | undefined = "open";
+      const menu = new ModelListSubmenu("Backup models", entries, items.providers, items.models, theme, (v) => { saved = v; });
+      for (const key of keys) {
+        if (key.startsWith("\x1b") || key === ENTER) menu.handleInput(key);
+        else for (const ch of key) menu.handleInput(ch);
+      }
+      return { saved: saved === undefined || saved === "open" ? saved : JSON.parse(saved), screen: () => menu.render(100).join("\n") };
+    };
+
+    it("adds several models with the provider and model pickers", () => {
+      const { saved } = edit([], [ENTER, "google", ENTER, "gemini-b", ENTER, ENTER, "anthropic", ENTER, ENTER, ESC]);
+      assert.deepEqual(saved, ["google/gemini-b", "anthropic/claude-a"]);
+    });
+
+    it("offers only the models of the picked provider", () => {
+      // Filtering for another provider's model finds nothing, so Enter picks nothing.
+      const { saved } = edit([], [ENTER, "google", ENTER, "claude-a", ENTER, ESC, ESC, ESC]);
+      assert.equal(saved, undefined);
+    });
+
+    it("changes an entry in place and deletes another", () => {
+      const { saved } = edit(["google/gemini-a", "anthropic/claude-a"], [ENTER, ENTER, DOWN, ENTER, DOWN, "d", ESC]);
+      assert.deepEqual(saved, ["google/gemini-b"]);
+    });
+
+    it("keeps an entry whose provider is not available", () => {
+      const { saved } = edit(["other/model-x"], [ENTER, ENTER, ENTER, ESC]);
+      assert.equal(saved, undefined);
+    });
+
+    it("accepts a typed reference and refuses an invalid or repeated one", () => {
+      const typed = [ENTER, UP, ENTER];
+      assert.deepEqual(edit([], [...typed, "other/model-x", ENTER, ESC]).saved, ["other/model-x"]);
+      assert.match(edit([], [...typed, "no-slash", ENTER]).screen(), /not a provider\/model-id/);
+      assert.match(edit(["google/gemini-a"], [DOWN, ENTER, "google", ENTER, ENTER]).screen(), /already in the list/);
+    });
+
+    it("asks for the text when no models are known", () => {
+      const { saved } = edit([], [ENTER, "other/model-x", ENTER, ESC], { providers: [], models: [] });
+      assert.deepEqual(saved, ["other/model-x"]);
+    });
+
+    it("goes back one step at a time and saves nothing without a change", () => {
+      const { saved } = edit(["google/gemini-a"], [ENTER, ENTER, ESC, ESC, ESC]);
+      assert.equal(saved, undefined);
+    });
   });
 
   it("uses preloaded snapshot, lazy metadata callbacks, single getAvailable call, and skips emit on no-op delete", async () => {
