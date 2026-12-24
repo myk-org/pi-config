@@ -2994,6 +2994,15 @@ export function validateProjectSettingsWriteTarget(
   const writeRoot = resolveRepoRoot(cwd);
   const piDir = join(writeRoot, ".pi");
   const candidateFile = join(piDir, SETTINGS_FILENAMES[0]);
+  // In the home folder (or when `.pi` links to it), both scopes are the same file.
+  const isGlobalFolder = nearestRealPath(piDir) === nearestRealPath(dirname(getGlobalSettingsPath({ migrate: false })));
+  if (isGlobalFolder || isGlobalSettingsFileAlias(candidateFile)) {
+    return {
+      ok: false,
+      file: candidateFile,
+      error: "this folder uses the global settings file, so it has no project settings. Change the setting in the Global scope",
+    };
+  }
   const allowedRoots = resolveProjectSettingsRoots(cwd, process.env, { verifyFresh: true });
   const realWriteRoot = nearestRealPath(writeRoot);
   if (allowedRoots.length === 0 || !allowedRoots.some((r) => nearestRealPath(r) === realWriteRoot)) {
@@ -3001,13 +3010,6 @@ export function validateProjectSettingsWriteTarget(
       ok: false,
       file: candidateFile,
       error: "project settings target is outside active directory boundary",
-    };
-  }
-  if (isGlobalSettingsFileAlias(candidateFile)) {
-    return {
-      ok: false,
-      file: candidateFile,
-      error: "refusing to overwrite global settings file from project scope",
     };
   }
   // Never write through a `.pi` symlink pointing outside the repository root (e.g. another project).
