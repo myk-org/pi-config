@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, it } from "node:test";
-import { childEnvironment, findClaude, parseLoginStatus, readLoginStatus } from "../../../packages/pi-claude-sdk/environment.js";
+import { childEnvironment, findClaude, parseLoginStatus, readLoginStatus } from "../../../extensions/claude-sdk/environment.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 function writeScript(dir: string, name: string, body = "exit 0", mode = 0o755): string {

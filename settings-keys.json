@@ -461,6 +461,13 @@
     "default": false,
     "group": "Provider"
   },
+  "claude_sdk_enabled": {
+    "description": "Offer the models of your Claude plan as claude-sdk when the claude CLI is installed and signed in",
+    "type": "bool",
+    "env": "PI_CLAUDE_SDK_ENABLED",
+    "default": true,
+    "group": "Provider"
+  },
   "sidecar_log_level": {
     "description": "Log level for pi-sidecar server",
     "type": "string",

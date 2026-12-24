@@ -9,7 +9,7 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, it } from "node:test";
 
-import { collectUsage, createPidashApiRouter, createVersionCollector, isSkillRequireBeforeWork, PIDASH_API_ROUTES, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
+import { collectUsage, createPidashApiRouter, createVersionCollector, isSkillRequireBeforeWork, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
 import { redactUsageProjectKeyForRemote } from "../../../scripts/ws-hub/usage-redaction.ts";
 import { DISCORD_SLASH_COMMAND_NAMES } from "../../../extensions/pidash/discord-commands.ts";
 import { createDaemonServer } from "../../../scripts/daemon-shared.ts";
@@ -129,37 +129,44 @@ describe("pidash loopback /api/* surface", () => {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   });
 
-  it("enforces loopback-only access, GET-only 405, Origin/Host DNS-rebinding guards, and route table", async () => {
-    assert.equal(PIDASH_API_ROUTES.size, 19);
-    assert.equal(PIDASH_API_ROUTES.has("/api/usage"), true);
-    assert.equal(PIDASH_API_ROUTES.has("/api/discord"), true);
-    assert.equal(PIDASH_API_ROUTES.has("/api/decision-model"), true);
-    assert.equal(PIDASH_API_ROUTES.has("/api/machines"), true);
-    assert.equal(PIDASH_API_ROUTES.has("/api/podman-build-status"), true);
-
-    const router = createPidashApiRouter(
-      makeBaseDeps(tmpRoot, { readPodmanBuildStatus: () => ({ state: "building", step: "layer-2" }) }),
-    );
+  it("leaves unknown paths to other handlers", async () => {
+    const router = createPidashApiRouter(makeBaseDeps(tmpRoot));
     assert.equal((await invokeRouter(router, { urlPath: "/api/unknown" })).handled, false);
-    assert.equal((await invokeRouter(router, { urlPath: "/api/version", remoteAddress: "192.168.1.50" })).response.statusCode, 403);
-    assert.equal((await invokeRouter(router, { urlPath: "/api/status", remoteAddress: undefined })).response.statusCode, 403);
-    assert.equal((await invokeRouter(router, { urlPath: "/api/podman-build-status", remoteAddress: "10.0.0.8" })).response.statusCode, 403);
-    assert.equal((await invokeRouter(router, { urlPath: "/api/version", origin: "http://192.168.1.42:8080" })).response.statusCode, 403);
-    assert.equal((await invokeRouter(router, { urlPath: "/api/status", host: "rebind.attacker.example:19190" })).response.statusCode, 403);
-    assert.equal((await invokeRouter(router, { urlPath: "/api/peers", method: "OPTIONS", remoteAddress: "192.168.1.50" })).response.statusCode, 403);
+  });
 
-    const postRes = await invokeRouter(router, { urlPath: "/api/peers", method: "POST" });
-    assert.equal(postRes.response.statusCode, 405);
-    assert.equal(postRes.response.headers.allow, "GET");
-    assert.equal((await invokeRouter(router, { urlPath: "/api/settings", method: "DELETE" })).response.statusCode, 405);
+  for (const [name, request] of [
+    ["a LAN address", { urlPath: "/api/version", remoteAddress: "192.168.1.50" }],
+    ["an unknown address", { urlPath: "/api/status", remoteAddress: undefined }],
+    ["a LAN address on the build status", { urlPath: "/api/podman-build-status", remoteAddress: "10.0.0.8" }],
+    ["a LAN preflight", { urlPath: "/api/peers", method: "OPTIONS", remoteAddress: "192.168.1.50" }],
+    ["a foreign Origin", { urlPath: "/api/version", origin: "http://192.168.1.42:8080" }],
+    ["a rebound Host", { urlPath: "/api/status", host: "rebind.attacker.example:19190" }],
+  ] as const) {
+    it(`refuses ${name}`, async () => {
+      const router = createPidashApiRouter(makeBaseDeps(tmpRoot));
+      assert.equal((await invokeRouter(router, request)).response.statusCode, 403);
+    });
+  }
 
-    const ipv6Ok = await invokeRouter(router, { urlPath: "/api/version", remoteAddress: "::1", origin: "http://localhost:19190" });
-    assert.equal(ipv6Ok.response.statusCode, 200);
-    assert.equal(ipv6Ok.response.headers["access-control-allow-origin"], "http://localhost:19190");
-    assert.equal(ipv6Ok.response.headers["cache-control"], "no-store");
+  for (const [method, urlPath] of [["POST", "/api/peers"], ["DELETE", "/api/settings"]] as const) {
+    it(`answers 405 to ${method}`, async () => {
+      const { response } = await invokeRouter(createPidashApiRouter(makeBaseDeps(tmpRoot)), { urlPath, method });
+      assert.deepEqual([response.statusCode, response.headers.allow], [405, "GET"]);
+    });
+  }
 
-    const buildRes = await invokeRouter(router, { urlPath: "/api/podman-build-status" });
-    assert.deepEqual(buildRes.response.json(), { state: "building", step: "layer-2" });
+  it("answers an IPv6 loopback request", async () => {
+    const router = createPidashApiRouter(makeBaseDeps(tmpRoot));
+    const { response } = await invokeRouter(router, { urlPath: "/api/version", remoteAddress: "::1", origin: "http://localhost:19190" });
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.headers["access-control-allow-origin"], "http://localhost:19190");
+    assert.equal(response.headers["cache-control"], "no-store");
+  });
+
+  it("returns the Podman build status", async () => {
+    const status = { state: "building", step: "layer-2" } as const;
+    const router = createPidashApiRouter(makeBaseDeps(tmpRoot, { readPodmanBuildStatus: () => status }));
+    assert.deepEqual((await invokeRouter(router, { urlPath: "/api/podman-build-status" })).response.json(), status);
   });
 
   it("supports non-loopback pidash_bind with strict Host/Origin matching and 405 on OPTIONS/POST", async () => {

@@ -3259,27 +3259,3 @@ def test_install_all_fails_without_overwriting_corrupt_settings(
     assert settings_path.stat().st_ino == before_inode
     error_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.ERROR]
     assert any(install_cmd in msg for msg in error_messages)
-
-
-@pytest.mark.parametrize(
-    ("claude_path", "packages", "expected"),
-    [
-        (None, [], "requires claude"),
-        ("/fake/claude", [], ""),
-        (None, ["npm:@myk-org/pi-claude-sdk"], ""),
-    ],
-)
-def test_claude_sdk_provider_is_offered_only_with_claude(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, claude_path: str | None, packages: list[str], expected: str
-) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
-    settings_path = tmp_path / ".pi/agent/settings.json"
-    settings_path.parent.mkdir(parents=True)
-    settings_path.write_text(json.dumps({"packages": packages}), encoding="utf-8")
-    monkeypatch.setattr(install, "HOME", tmp_path)
-    monkeypatch.setattr(install, "_run_quiet", lambda _cmd: "")
-    monkeypatch.setattr(install.shutil, "which", lambda name: claude_path if name == "claude" else None)
-
-    tools = {tool.name: tool for tool in install.build_steps(_prereqs())[0].tools}
-    assert tools["pi-claude-sdk"].disabled == expected

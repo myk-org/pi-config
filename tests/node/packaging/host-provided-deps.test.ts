@@ -44,7 +44,6 @@ interface Manifest {
 const PACKAGES: PackageUnderTest[] = [
 	{ manifest: "package.json", sources: ["extensions", "scripts"] },
 	{ manifest: "packages/pi-vertex-claude/package.json", sources: ["packages/pi-vertex-claude"] },
-	{ manifest: "packages/pi-claude-sdk/package.json", sources: ["packages/pi-claude-sdk"] },
 ];
 
 /** Bare specifiers imported by a package's TypeScript sources. */

@@ -33,6 +33,7 @@
   "async_poll_interval_ms": 3000,
   "async_phantom_timeout_ms": 30000,
   "vertex_claude_1m": false,
+  "claude_sdk_enabled": true,
   "sidecar_log_level": "info",
   "enforcement_allowed_commands": "",
   "enforcement_loop_sleep_threshold_s": 60,

@@ -188,7 +188,7 @@ const DEFAULT_SIDECAR_PORT = 9100;
 const MEMORY_SCORING_STORE_KEY = "memory-scoring";
 const MEMORY_LINT_STORE_KEY = "memory-lint";
 
-export const PIDASH_API_ROUTES: ReadonlySet<string> = new Set([
+const PIDASH_API_ROUTES: ReadonlySet<string> = new Set([
   "/api/peers",
   "/api/worktrees",
   "/api/tasks",

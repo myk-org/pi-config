@@ -13,19 +13,23 @@ Use the models of your Claude plan (Pro, Max, Team) in Pi. The provider starts t
 | `claude auth login` | Works | Does not work: the login is not copied into containers |
 | [`CLAUDE_CODE_OAUTH_TOKEN`](#sign-in-with-a-token) | Works, and is used instead of the login when both exist | Required |
 
-Without `claude` or a sign-in, the provider stays off and nothing else changes.
+The provider is part of pi-config, so there is nothing to install. Without `claude`, it stays off and downloads nothing.
 
 ## Quick Example
 
 ```bash
 claude auth login
-pi install npm:@myk-org/pi-claude-sdk
 pi --model claude-sdk/claude-sonnet-5-6
 ```
 
-The interactive installer (`uv run scripts/install.py`) also offers **pi-claude-sdk** when it finds `claude`.
+Or start `pi` as usual and pick a model under `claude-sdk`.
 
-> **Note:** The Agent SDK package brings its own copy of `claude` (about 330 MB). npm downloads it, but this provider always starts yours.
+- **First start:** Pi downloads the Claude Agent SDK with npm (about 70 MB on disk) into `~/.pi/agent/claude-agent-sdk/`. This runs in the background, and a message tells you when the models are ready. Without internet, Pi works as usual and tries again at the next start.
+- **Later starts:** The models are there at once. Pi updates the list in the background.
+- **Signing in while Pi is open:** After `claude auth login`, the models appear in the open session within about a minute.
+- **Signing out:** After `claude auth logout`, the next new or resumed session removes the models and tells you so. They come back when you sign in again.
+
+To turn the provider off, set [`claude_sdk_enabled`](configuration.html) to `false`.
 
 ## Models
 
@@ -39,7 +43,7 @@ Use `claude-sdk` with one of these ids wherever a setting takes a provider/model
 
 ## How it works
 
-1. When Pi starts, the provider finds `claude`, asks `claude auth status` whether it is signed in with a plan, and reads the model list. No prompt is sent.
+1. When Pi starts, the provider offers the models it knows from the last start. In the background it asks `claude auth status` whether you are signed in with a plan, and reads the current model list. No prompt is sent.
 2. The first message of a session starts one `claude` process, which stays for the session. Later requests send only what is new, so Claude's prompt cache keeps working.
 3. Claude gets Pi's system prompt and Pi's tools. Your global and project skills are part of that prompt, and agents run through Pi's `subagent` tool, as with any other provider. Claude Code's own tools, skills, agents, settings, hooks, MCP servers, memory, and compaction are off. Every tool call runs in Pi, with Pi's checks and display.
 4. A new process gets the earlier conversation as text. This happens after a compaction, a branch or a resumed session.
@@ -82,7 +86,7 @@ For Podman peers that use `claude-sdk`, local or remote, the token is the only w
 Every peer started from then on gets the token. Peers that are already running need to be stopped and started again. Repeat the steps when the token expires after a year.
 
 - Without the token, starting a Podman peer with `claude-sdk` is refused with a message that names these steps.
-- The peer image already has `claude`. The provider is copied from the host when it is installed there.
+- The peer image already has `claude`. A new peer that uses `claude-sdk` downloads the Agent SDK when it starts, which needs internet.
 - Every `claude` you start from that shell uses the token too, instead of its stored login.
 
 > **Warning:** Treat the token like a password. Do not commit it, put it in Pi's settings files, or paste it into a chat. pi-config passes it to every Podman peer you start, whatever provider the peer uses, and anything that runs in a peer can read it and use your plan until it expires.
@@ -94,7 +98,7 @@ Every peer started from then on gets the token. Peers that are already running n
 | `PI_CLAUDE_SDK_BINARY` | `claude` on `PATH` | Full path of another `claude` |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Passed on, for a login kept in another folder |
 | `CLAUDE_CODE_OAUTH_TOKEN` | — | Your token from `claude setup-token`, used instead of the login. Optional on your machine, required in Podman peers. pi-config never creates or saves it |
-| `PI_LOG_PI_CLAUDE_SDK` | `info` | Level of `~/.pi/logs/pi-claude-sdk/` (`debug`, `info`, `warn`, `error`, `off`) |
+| `PI_LOG_CLAUDE_SDK` | `info` | Level of `~/.pi/logs/claude-sdk/` (`debug`, `info`, `warn`, `error`, `off`) |
 
 ## Limits
 
@@ -104,9 +108,9 @@ Every peer started from then on gets the token. Peers that are already running n
 
 | Symptom | Fix |
 | --- | --- |
-| No `claude-sdk` models | Run `claude auth status`. `loggedIn` must be `true`, and `authMethod` must be `claude.ai` or `oauth_token`. Then `/reload` in Pi |
-| Still none | Read the newest file in `~/.pi/logs/pi-claude-sdk/`; it says why the provider stayed off |
-| "Run claude auth login" | The login expired: sign in again, then `/reload`. If you use a token, [create a new one](#sign-in-with-a-token) |
+| No `claude-sdk` models | Run `claude auth status`. `loggedIn` must be `true`, and `authMethod` must be `claude.ai` or `oauth_token`. Check that `claude_sdk_enabled` is not `false` |
+| Still none | Read the newest file in `~/.pi/logs/claude-sdk/`; it says why the provider stayed off, for example a failed download |
+| "Run claude auth login" | The login expired: sign in again. If you use a token, [create a new one](#sign-in-with-a-token) |
 | "claude-sdk needs CLAUDE_CODE_OAUTH_TOKEN" when starting a peer | [Sign in with a token](#sign-in-with-a-token) |
 | No `claude-sdk` models inside a peer | The token was not set when Pi started, or it has expired. Create and set a new one, then start the peer again |
 | Usage limit message | Your plan's limit is reached. Wait for the reset or choose another provider |

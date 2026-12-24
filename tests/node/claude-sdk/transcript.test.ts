@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { AssistantMessage, Message, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
-import { continuation, fingerprint, openingBlocks, type PromptBlock, updateBlocks } from "../../../packages/pi-claude-sdk/transcript.js";
+import { continuation, fingerprint, openingBlocks, type PromptBlock, updateBlocks } from "../../../extensions/claude-sdk/transcript.js";
 
 const user = (content: UserMessage["content"]): UserMessage => ({ role: "user", content, timestamp: 1 });
 const assistant = (...content: AssistantMessage["content"]) => ({ role: "assistant", content, timestamp: 1 }) as AssistantMessage;

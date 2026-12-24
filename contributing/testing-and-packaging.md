@@ -53,7 +53,7 @@ and `scripts/check-test-isolation.mjs`) so missing mocks can never touch real ho
   and UI `src/` + `dist/` (never pack the entire `extensions/pidash/` directory). `prepack` runs
   `npm run build:extension-uis`.
 - **Published installs only (npm + PyPI):** User install and runtime rely on published packages only
-  (`npm:pi-orchestrator-config`, `npm:@myk-org/pi-vertex-claude`, `npm:@myk-org/pi-claude-sdk`, `npm:pi-web-access`, PyPI
+  (`npm:pi-orchestrator-config`, `npm:@myk-org/pi-vertex-claude`, `npm:pi-web-access`, PyPI
   `myk-pi-tools`; `scripts/httpd.py` reads from `~/.pi/agent/npm/node_modules/pi-orchestrator-config`). Never
   add `pi install git:github.com/myk-org/pi-config`, `git+https` `myk-pi-tools`, or `git clone` of
   `myk-org/pi-config` in `scripts/install.py` (install and migration helpers verified by `tests/python/test_install.py`).
@@ -61,9 +61,11 @@ and `scripts/check-test-isolation.mjs`) so missing mocks can never touch real ho
   rules. Because `uvx` runs published PyPI, verify local CLI fixes against the working tree; release
   scripts use the local build.
 
-- **`@anthropic-ai/claude-agent-sdk` stays in `packages/pi-claude-sdk`:** Its optional platform packages each hold a
-  `claude` binary of about 330 MB. The root `overrides` keep them out of this checkout, but `overrides` do not apply to
-  users, so `pi-orchestrator-config` must never depend on the SDK.
+- **`@anthropic-ai/claude-agent-sdk` is only a dev dependency:** Its optional platform packages each hold a `claude`
+  binary of about 330 MB. The root `overrides` keep them out of this checkout, but `overrides` do not apply to users, so
+  `pi-orchestrator-config` must never depend on the SDK. `extensions/claude-sdk/runtime.ts` downloads it without them for
+  users who have `claude`. Runtime code imports only types from it. `SDK_PACKAGES` and `devDependencies` must name the
+  same versions (tested).
 
 ## Docs Site Local Preview
 

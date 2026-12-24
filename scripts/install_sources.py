@@ -17,7 +17,6 @@ PI_VERTEX_NPM = "npm:@myk-org/pi-vertex-claude"
 # git clone under ~/.pi (that tree is package-managed, not a scratch checkout).
 PI_CONFIG_NPM = "npm:pi-orchestrator-config"
 PI_WEB_ACCESS_NPM = "npm:pi-web-access"
-PI_CLAUDE_SDK_NPM = "npm:@myk-org/pi-claude-sdk"
 UV_INSTALLER_URL = "https://astral.sh/uv/install.sh"
 PI_INSTALLER_URL = "https://pi.dev/install.sh"
 QODO_INSTALLER_URL = (

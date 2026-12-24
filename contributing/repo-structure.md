@@ -172,6 +172,15 @@ pi-config/
 │   │   ├── diff-ops.ts              # Peer-side hardened git diff/status/file/worktrees/commits executor (#1892)
 │   │   ├── lockfile.ts              # Dedicated pidiff PID, port-probe, `.pi/run` lockfile, server-PID, and spawn-lock module
 │   │   └── pidiff-ui/               # React diff viewer UI (@pierre/diffs + @pierre/trees; deep DiffSessionController in src/lib/diff-session-controller.ts)
+│   ├── claude-sdk/                  # Claude plan provider (claude-sdk/<model>), through the user's own claude
+│   │   ├── index.ts                 # Registers the models, refreshes them and waits for a sign-in in the background
+│   │   ├── runtime.ts               # Downloads the Claude Agent SDK once, without its own copy of claude
+│   │   ├── model-cache.ts           # Model list of the last start
+│   │   ├── environment.ts           # Finds claude, checks its login, builds its environment
+│   │   ├── models.ts                # Reads the plan's models from claude
+│   │   ├── conversation.ts          # One live claude process, Pi's tools offered over in-process MCP
+│   │   ├── transcript.ts            # What a live or new process still has to be told
+│   │   └── stream.ts                # Claude's messages to Pi's stream events, process lifecycle
 │   ├── openai-compatible-discovery/ # Config-gated /v1/models discovery on configured providers
 │   │   └── index.ts                 # Augments the source provider in Pi's ordinary model picker
 │   ├── statuspage/                  # Built-in loopback PR & work Status Page extension (standalone)
@@ -369,13 +378,6 @@ pi-config/
 │       │   └── vertex-claude.integration.test.ts
 │       ├── package.json               # @myk-org/pi-vertex-claude (npm workspace package)
 │       └── vitest.config.ts           # Test config
-│   └── pi-claude-sdk/                 # Claude plan provider (@myk-org/pi-claude-sdk, tests in tests/node/claude-sdk/)
-│       ├── index.ts                   # Registers the provider when claude is installed and logged in
-│       ├── environment.ts             # Finds claude, checks its login, builds its environment
-│       ├── models.ts                  # Reads the plan's models from claude
-│       ├── conversation.ts            # One live claude process, Pi's tools offered over in-process MCP
-│       ├── transcript.ts              # What a live or new process still has to be told
-│       └── stream.ts                  # Claude's messages to Pi's stream events, process lifecycle
 ├── .coderabbit.yaml                 # CodeRabbit CLI config (assertive profile, linter selection)
 ├── Containerfile.peer               # 3-layer Fedora 45 rootless Podman sandbox image for opt-in COMS peers
 ├── README.md                        # Project README

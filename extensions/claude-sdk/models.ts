@@ -6,7 +6,7 @@ import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 export type QueryFunction = (params: { prompt: AsyncIterable<SDKUserMessage>; options?: Options }) => Query;
 
 /** Pi names only the union of chat, image and classifier models. */
-type ChatModelConfig = Extract<ProviderModelConfig, { thinkingLevelMap?: unknown }>;
+export type ChatModelConfig = Extract<ProviderModelConfig, { thinkingLevelMap?: unknown }>;
 type CatalogModel = Pick<Model<Api>, "id" | "name" | "cost" | "contextWindow" | "maxTokens" | "input">;
 
 const DISCOVERY_TIMEOUT_MS = 15_000;

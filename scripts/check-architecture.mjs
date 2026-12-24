@@ -105,6 +105,7 @@ const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx",
 const DECLARATION_SUFFIXES = [".d.ts", ".d.mts", ".d.cts"];
 
 export const HIGHER_EXTENSION_DIRS = new Set([
+  "claude-sdk",
   "orchestrator",
   "coms",
   "pidash",
