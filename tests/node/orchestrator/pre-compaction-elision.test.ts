@@ -182,10 +182,11 @@ function setupElisionFixture(settings: Record<string, unknown>, usagePercent = 7
   const { logger, entries } = createFakeLogger();
   const { emit } = createHarness({ logger });
   let percent = usagePercent;
+  let tokens: number | null = null;
   const ctx = {
     cwd,
     sessionManager: { getSessionId: () => "sess-elide", getSessionFile: () => sessionFile },
-    getContextUsage: () => ({ tokens: percent * 1000, contextWindow: 100_000, percent }),
+    getContextUsage: () => ({ tokens, contextWindow: 100_000, percent }),
   };
   return {
     cwd,
@@ -196,6 +197,9 @@ function setupElisionFixture(settings: Record<string, unknown>, usagePercent = 7
     ctx,
     setPercent: (p: number) => {
       percent = p;
+    },
+    setTokens: (t: number) => {
+      tokens = t;
     },
   };
 }
@@ -359,7 +363,7 @@ describe("pre-compaction-elision (#1421)", () => {
     const ctx = {
       cwd,
       sessionManager: { getSessionId: () => "s3", getSessionFile: () => sessionFile },
-      getContextUsage: () => ({ tokens: 80_000, contextWindow: 100_000, percent: 80 }),
+      getContextUsage: () => ({ tokens: null, contextWindow: 100_000, percent: 80 }),
     };
 
     const fullOriginal = Array.from({ length: 150 }, (_, i) => `full-line-${i} ${"Q".repeat(25)}`).join("\n");
@@ -541,7 +545,7 @@ describe("pre-compaction-elision (#1421)", () => {
     const ctx = {
       cwd,
       sessionManager: { getSessionId: () => "s-fail", getSessionFile: () => `${blockingFile}.jsonl` },
-      getContextUsage: () => ({ tokens: 85_000, contextWindow: 100_000, percent: 85 }),
+      getContextUsage: () => ({ tokens: null, contextWindow: 100_000, percent: 85 }),
     };
 
     assert.equal(emit("context", { type: "context", messages }, ctx), undefined);
@@ -664,6 +668,12 @@ describe("pre-compaction-elision (#1421)", () => {
     assert.equal(emit("context", { type: "context", messages: gainTranscript(3_000) }, ctx), undefined);
   });
 
+  it("measures the gain against the context size Pi reports", () => {
+    const { emit, ctx, setTokens } = setupElisionFixture({}, 75);
+    setTokens(500_000);
+    assert.equal(emit("turn_end", turnEnd(gainTranscript(30_000)), ctx), undefined);
+  });
+
   it("trims every eligible block in one pass once the gain is large enough", () => {
     const { emit, ctx } = setupElisionFixture({}, 75);
     const messages = [
@@ -695,6 +705,7 @@ describe("pre-compaction-elision (#1421)", () => {
   for (const [name, autoCompact, expected] of [
     ["warns when compaction runs before trimming", 60, 1],
     ["stays quiet when trimming runs before compaction", 80, 0],
+    ["stays quiet when both thresholds are equal", 70, 0],
     ["stays quiet when percentage compaction is off", 0, 0],
   ] as const) {
     it(name, () => {
@@ -704,6 +715,14 @@ describe("pre-compaction-elision (#1421)", () => {
       assert.equal(notices.length, expected);
     });
   }
+
+  it("logs a failed threshold notice", () => {
+    const { emit, ctx, entries } = setupElisionFixture({ auto_compact_threshold_pct: 60 });
+    const notify = () => { throw new Error("no terminal"); };
+    emit("session_start", { reason: "startup" }, { ...ctx, hasUI: true, ui: { notify } });
+    const entry = entries.find((e) => e.args[0] === "pre_compaction_elision_threshold_notify_failed");
+    assert.equal(entry?.level, "warn");
+  });
 
   it("engages emergency high-water tightening at >= 90% to tighten keepTurns from 6 down to 1", () => {
     const { emit, ctx, entries, setPercent } = setupElisionFixture(
@@ -785,7 +804,7 @@ describe("pre-compaction-elision (#1421)", () => {
       cwd,
       model: { contextWindow: 100_000 },
       sessionManager: { getSessionId: () => sm.getSessionId(), getSessionFile: () => sessionFile },
-      getContextUsage: () => ({ tokens: 92_000, contextWindow: 100_000, percent: 92 }),
+      getContextUsage: () => ({ tokens: null, contextWindow: 100_000, percent: 92 }),
     };
 
     const boundaryResult = emit(

@@ -1450,7 +1450,7 @@ Elision never rewrites user messages, assistant prose, thinking/reasoning blocks
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `pre_compaction_elision_threshold_pct` | integer `30`-`95` | `70` | `PI_PRE_COMPACTION_ELISION_THRESHOLD_PCT` | High-water context usage percentage that triggers elision. | Below this threshold (with no prior elisions), the `context` hook returns without modifying messages. At or above it, trimming waits until one pass can free at least 10% of the context, then trims everything eligible at once, because each pass re-sends the conversation at the uncached price. From 90% usage the 10% rule no longer applies. Keep this value below `auto_compact_threshold_pct` when that is set, or LLM compaction always runs first; Pi warns at startup otherwise. |
+| `pre_compaction_elision_threshold_pct` | integer `30`-`95` | `70` | `PI_PRE_COMPACTION_ELISION_THRESHOLD_PCT` | High-water context usage percentage that triggers elision. | Below this threshold (with no prior elisions), the `context` hook returns without modifying messages. At or above it, trimming waits until one pass can free at least 10% of the context, then trims everything eligible at once, because each pass re-sends the conversation at the uncached price. From 90% usage the 10% rule no longer applies. Keep this value no higher than `auto_compact_threshold_pct` when that is set, or LLM compaction usually runs first; Pi warns at startup otherwise. |
 
 ### `pre_compaction_elision_keep_turns`
 
