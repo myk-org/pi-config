@@ -5,6 +5,7 @@
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as net from "node:net";
@@ -1098,7 +1099,9 @@ fs.appendFileSync(countFile, JSON.stringify({ run: count + 1, args }) + "\\n");
 if (count === 0) {
   setTimeout(() => process.exit(${WS_HUB_PEER_RELOAD_EXIT_CODE}), 40);
 } else {
-  setInterval(() => {}, 1000);
+  // End with the supervisor, so a failed test leaves no process behind.
+  const parent = process.ppid;
+  setInterval(() => { if (process.ppid !== parent) process.exit(0); }, 200);
 }
 `,
       { mode: 0o755 },
@@ -1134,7 +1137,9 @@ if (count === 0) {
     assert.equal(lines.length, 2, "supervisor should restart child once after exit code 75");
     assert.equal(lines[0].args.includes("--continue"), false);
     assert.equal(lines[1].args.includes("--continue"), true);
+    const exited = once(sup, "exit");
     sup.kill("SIGTERM");
+    await exited;
   });
 
   it("coms_peer_reload tool scopes to ownProject by default and excludes caller session", async () => {
