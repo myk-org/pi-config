@@ -112,10 +112,12 @@ RUN --mount=type=cache,target=/home/peer/.npm,uid=1000,gid=1000,id=pi-peer-npm \
     && rm -rf /tmp/install.py* /home/peer/.cache/pip /home/peer/.cache/node-gyp
 
 # Layer 3: pin exact host Pi version passed via --build-arg PI_VERSION (short rebuild on `pi update`).
+# The npm cache is mounted outside the home: with a cache mount directly in /home/peer, Podman 6.1
+# saves a layer that only changes subfolders with /home/peer owned by root.
 ARG PI_VERSION
-RUN --mount=type=cache,target=/home/peer/.npm,uid=1000,gid=1000,id=pi-peer-npm \
+RUN --mount=type=cache,target=/tmp/npm-cache,uid=1000,gid=1000,id=pi-peer-npm \
     test -n "$PI_VERSION" || (echo "ERROR: --build-arg PI_VERSION is required" >&2 && exit 1) \
-    && npm install -g "@earendil-works/pi-coding-agent@${PI_VERSION}"
+    && npm install -g --cache /tmp/npm-cache "@earendil-works/pi-coding-agent@${PI_VERSION}"
 
 # claude, for peers that use the pi-claude-sdk provider. It signs in with the user's own
 # CLAUDE_CODE_OAUTH_TOKEN; no login is built in. It stays below ARG PI_VERSION, so every `pi update`
