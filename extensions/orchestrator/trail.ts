@@ -387,6 +387,19 @@ export function classifyToolUse(name: unknown, input?: any): "trail" | "source" 
   return head.split("/").pop()!.toLowerCase() === "trail" ? "trail" : null;
 }
 const MAP_RULE = "This project has a Trail code map. Start every code exploration with trail_find_code (describe the concept, not an identifier) before read/grep/find/glob or shell searches; it returns ranked file:line hits with source inlined.";
+/**
+ * Sessions whose prompt already carries MAP_RULE. Dropping it for one turn (a reload, a sync, a
+ * missing map) and adding it back changes the system prompt twice and misses the whole prompt
+ * cache each time (#2089). On `globalThis` because `/reload` re-evaluates this module.
+ */
+const RULE_SESSIONS_SYMBOL = Symbol.for("pi-config.trailRuleSessions");
+function ruleSessions(): Set<string> {
+  const host = globalThis as { [RULE_SESSIONS_SYMBOL]?: Set<string> };
+  return (host[RULE_SESSIONS_SYMBOL] ??= new Set());
+}
+function ruleSessionKey(ctx: any): string {
+  try { return String(ctx?.sessionManager?.getSessionId?.() ?? ""); } catch { return ""; }
+}
 const BUILD_NOTE = "[trail] This project has no code map yet. A bounded background `trail build` is starting now; trail_find_code (and the other trail_* tools) will return ranked file:line hits once it lands. This turn runs without the navigation gate — navigate the source directly.";
 const SYNCING_NOTE = "[trail] Code map initialization/sync is still running in the background. This turn runs without the navigation gate — navigate the source directly.";
 function isPromiseLike<T>(value: T | PromiseLike<T>): value is PromiseLike<T> {
@@ -1503,6 +1516,8 @@ export function createTrailIntegration(options: Options) {
   };
   const invalidate = (ctx: any, reason: string) => {
     state.generation++; state.ctx = ctx; state.enabled = false; state.initPending = false; state.init = undefined; state.value = "absent"; state.root = ""; state.checkedCwd = ""; state.store = ""; state.dirtySignal = ""; state.pendingChildDirty = null; state.pendingParentDirty = null; state.refresh = undefined; state.dirty = false; state.buildAttempted = false; state.warmed = false; state.coldAttempts = 0; state.nodeCount = 0; state.tokenSavings = 0; state.mapPaths = new Set(); state.mapDirs = new Set(["."]); state.deliveredHits.clear(); state.repoMapShown = false; state.gate = freshGate();
+    // Trail does not apply here any more, so its rule must not stay in the prompt.
+    ruleSessions().delete(ruleSessionKey(ctx));
     clearSlot("trail", ctx); publishSavings(); log.info("session_invalidated", { reason });
   };
   const invoke = async (args: string[]) => {
@@ -1548,7 +1563,8 @@ export function createTrailIntegration(options: Options) {
     note?: string,
     opts?: { includeMapRule?: boolean },
   ): { systemPrompt: string } | { message: { customType: "trail-turn-context"; content: string; display: false } } | undefined => {
-    const includeMapRule = opts?.includeMapRule !== false;
+    const ruleKey = ruleSessionKey(state.ctx);
+    const includeMapRule = opts?.includeMapRule !== false || ruleSessions().has(ruleKey);
     const section = hits.length ? `Starting points for this task (from the Trail code map):\n${pointerText(hits)}` : note;
     const promptOptions = event?.systemPromptOptions;
     // A forced prompt replaces the whole system prompt, so the structured options
@@ -1561,6 +1577,7 @@ export function createTrailIntegration(options: Options) {
       return { systemPrompt: base ? `${base}\n\n${guidance}` : guidance };
     }
     if (includeMapRule) {
+      if (ruleKey) ruleSessions().add(ruleKey);
       const add = (list: string[] | undefined, rule: string) => (list ?? []).includes(rule) ? [...(list ?? [])] : [...(list ?? []), rule];
       promptOptions.promptGuidelines = add(promptOptions.promptGuidelines, MAP_RULE);
     }
@@ -1894,7 +1911,7 @@ export function createTrailIntegration(options: Options) {
             return inject(event, [], BUILD_NOTE);
           } else {
             finish("graph_absent");
-            return;
+            return inject(event, [], undefined, { includeMapRule: false });
           }
         }
       }
@@ -1979,7 +1996,9 @@ export function createTrailIntegration(options: Options) {
       state.deliveredHits.clear();
       log.debug("session_compact_cleared_delivered_hits");
     });
-    pi.on("session_shutdown", () => {
+    pi.on("session_shutdown", (event: any) => {
+      // A reload keeps the session, and with it the rule already in its prompt.
+      if (event?.reason !== "reload") ruleSessions().delete(ruleSessionKey(state.ctx));
       log.info("session_shutdown", { state: state.value, dirty: state.dirty, trailReads: state.trailReads, sourceReads: state.sourceReads, tokenSavings: state.tokenSavings });
       // Bump the generation so an in-flight startup init or refresh continuation
       // (resolving across a reload/quit) aborts instead of mutating state and

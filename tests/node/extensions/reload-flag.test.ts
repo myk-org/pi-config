@@ -35,9 +35,10 @@ interface Registered {
   messages: { customType: string; content: string; details?: any; options?: any }[];
 }
 
-function register(): Registered {
+function register(getPendingNamespaces: () => any[] = () => []): Registered {
   const reg: Registered = { handlers: new Map(), commands: new Map(), sent: [], messages: [] };
   const pi = {
+    getPendingNamespaces,
     on: (name: string, fn: Handler) => reg.handlers.set(name, fn),
     registerCommand: (name: string, opts: { handler: CommandHandler }) => reg.commands.set(name, opts.handler),
     sendUserMessage: (text: string, options?: any) => { reg.sent.push({ text, options }); },
@@ -164,6 +165,48 @@ describe("reload-flag", () => {
       await new Promise((r) => setTimeout(r, 350));
       assert.equal(reg2.messages.length, 0);
       await reg.handlers.get("session_shutdown")!({}, undefined);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("holds the reload continuation until pending MCP servers have settled", async () => {
+    let connect!: () => void;
+    const ready = new Promise<void>((resolve) => { connect = resolve; });
+    let pending: any[] = [{ namespace: { name: "mcp__docs" }, ready }];
+    const reg = register(() => pending);
+    const cwd = makeCwd();
+    try {
+      const ctx = makeCtx(cwd, { count: 0 });
+      writeFileSync(reloadPendingPath(cwd), JSON.stringify({ nonce: "nonce-mcp", owner: `${process.pid}:test-session` }));
+      await reg.handlers.get("session_start")!({ reason: "reload" }, ctx);
+      await new Promise((r) => setTimeout(r, 350));
+      assert.equal(reg.messages.length, 0);
+      pending = [];
+      connect();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(reg.messages.length, 1);
+    } finally {
+      await reg.handlers.get("session_shutdown")!({}, undefined);
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("drops a reload continuation when the session closes while MCP servers connect", async () => {
+    let connect!: () => void;
+    const ready = new Promise<void>((resolve) => { connect = resolve; });
+    let pending: any[] = [{ namespace: { name: "mcp__docs" }, ready }];
+    const reg = register(() => pending);
+    const cwd = makeCwd();
+    try {
+      writeFileSync(reloadPendingPath(cwd), JSON.stringify({ nonce: "nonce-gone", owner: `${process.pid}:test-session` }));
+      await reg.handlers.get("session_start")!({ reason: "reload" }, makeCtx(cwd, { count: 0 }));
+      await new Promise((r) => setTimeout(r, 350));
+      await reg.handlers.get("session_shutdown")!({}, undefined);
+      pending = [];
+      connect();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(reg.messages.length, 0);
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }

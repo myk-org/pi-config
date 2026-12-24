@@ -288,7 +288,7 @@ instead of assuming sole ownership.
 | `session_shutdown` | `extensions/pidash/pidash.ts` | Clears pending bridged UI requests, sends `session_shutdown` (`reason`, `targetSessionFile`) to daemon, sets `shuttingDown = true`, stops timers/heartbeat/reconnect, closes WS. | — |
 | `session_shutdown` | `extensions/pidiff/pidiff.ts` | Sets `shuttingDown = true`, stops reconnect/heartbeat, closes WS. | Server auto-exits when last session disconnects. |
 | `session_shutdown` | `extensions/pitasks/index.ts` | Sets `shuttingDown = true`, clears `turnTaskRefs`, GC/reminder intervals, toggle-all subscription; deactivates widget and closes store. | — |
-| `session_shutdown` | `extensions/reload-flag/index.ts` | Stops flag watcher; atomically releases owned `reload.pending` lock; cancels pending `continuationTimer`. | Preserves `reload.pending` when `event.reason === "reload"`. |
+| `session_shutdown` | `extensions/reload-flag/index.ts` | Stops flag watcher; atomically releases owned `reload.pending` lock; cancels a pending continuation, including one still waiting for MCP servers. | Preserves `reload.pending` when `event.reason === "reload"`. |
 
 ### Load-Order Caveats & Bridge Coordination
 

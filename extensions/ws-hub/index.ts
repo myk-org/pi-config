@@ -59,6 +59,7 @@ import {
   resolveBridgeSessionKey,
 } from "../shared/session-bridge.js";
 import type { TooltipContent } from "../shared/tui-tooltip.js";
+import { waitForMcpSettled } from "../shared/mcp-settle.js";
 import {
   clearSettingsCache,
   getPiWsHubToken,
@@ -1685,8 +1686,9 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       if (pendingNotice) {
         const capturedCtx = ctx;
         const capturedSessionId = noticeSid;
-        selfReloadContinuationTimer = setTimeout(() => {
+        selfReloadContinuationTimer = setTimeout(async () => {
           selfReloadContinuationTimer = null;
+          if (!disposed && pendingNotice.triggerTurn) await waitForMcpSettled(pi);
           if (disposed || !isLiveExtensionCtx(capturedCtx)) {
             log.debug("pi_ws_reload_notice_skipped_stale", {
               sessionId: capturedSessionId,
