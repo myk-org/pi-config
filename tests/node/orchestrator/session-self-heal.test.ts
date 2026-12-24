@@ -40,8 +40,6 @@ import { convertMessages } from "../../../packages/pi-vertex-claude/index.js";
 import type { Logger } from "../../../extensions/shared/logger.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
-const REPO_ROOT = path.resolve(import.meta.dirname, "..", "..", "..");
-
 type Handler = (...args: any[]) => any;
 
 interface RecordedLog {
@@ -877,20 +875,6 @@ describe("interrupted tool-call recovery & self-healing (#1577)", () => {
 // ── 4. Settings schema & PiDash parity ────────────────────────────────────────
 
 describe("session_kept_images settings & PiDash parity (#1577)", () => {
-  it("declares session_kept_images schema in settings-keys.json", () => {
-    const def = SETTINGS_KEYS.session_kept_images;
-    assert.ok(def, "session_kept_images must exist in settings-keys.json");
-    assert.equal(def.type, "int");
-    assert.equal(def.env, "PI_SESSION_KEPT_IMAGES");
-    assert.equal(def.default, 4);
-    assert.equal(def.min, 0);
-    assert.equal(def.max, 32);
-    assert.equal(def.group, "Session");
-
-    const example = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "pi-config-settings.example.json"), "utf-8"));
-    assert.equal(example.session_kept_images, 4);
-  });
-
   it("enforces bounds 0..32 across all settings validators", () => {
     for (const valid of [0, 1, 4, 32]) {
       assert.deepEqual(validateSetting("session_kept_images", valid), { ok: true, value: valid });

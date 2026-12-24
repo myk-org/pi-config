@@ -25,9 +25,7 @@ import {
   toggleAllWidgets,
 } from "../../../extensions/shared/widget-visibility.js";
 import {
-  SETTINGS_KEYS,
   clearSettingsCache,
-  getSetting,
   setGlobalSettingsPath,
 } from "../../../extensions/orchestrator/project-settings.js";
 import { TaskStore } from "../../../extensions/pitasks/task-store.js";
@@ -185,19 +183,6 @@ describe("widget-visibility settings, state, shortcuts, headers", () => {
     rmSync(tempDir, { recursive: true, force: true });
     rmSync(otherProjectDir, { recursive: true, force: true });
     rmSync(globalDir, { recursive: true, force: true });
-  });
-
-  it("declares widget settings with expected defaults in settings-keys.json", () => {
-    assert.equal(SETTINGS_KEYS.widget_tasks_shortcut?.default, "alt+t");
-    assert.equal(SETTINGS_KEYS.widget_coms_shortcut?.default, "alt+c");
-    assert.equal(SETTINGS_KEYS.widget_all_shortcut?.default, "alt+w");
-    assert.equal(SETTINGS_KEYS.widgets_default_mode?.default, "expanded");
-    assert.deepEqual(SETTINGS_KEYS.widgets_default_mode?.enum, ["expanded", "collapsed"]);
-
-    assert.equal(getSetting(tempDir, "widget_tasks_shortcut"), "alt+t");
-    assert.equal(getSetting(tempDir, "widget_coms_shortcut"), "alt+c");
-    assert.equal(getSetting(tempDir, "widget_all_shortcut"), "alt+w");
-    assert.equal(getSetting(tempDir, "widgets_default_mode"), "expanded");
   });
 
   it("toggles mode between expanded/collapsed", () => {

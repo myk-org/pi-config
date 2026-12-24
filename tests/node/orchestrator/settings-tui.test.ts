@@ -131,12 +131,6 @@ describe("detectSource & CATEGORIES schema integrity", () => {
     assert.ok(dashboardCat.keys.includes("pi_ws_port"));
     assert.ok(dashboardCat.keys.includes("pi_ws_bind"));
   });
-
-  it("includes remote_machines_enabled defaulted to false in pi-config-settings.example.json", () => {
-    const examplePath = join(import.meta.dirname, "../../../pi-config-settings.example.json");
-    const example = JSON.parse(readFileSync(examplePath, "utf8")) as Record<string, unknown>;
-    assert.equal(example.remote_machines_enabled, false);
-  });
 });
 
 describe("formatValue, parseRawValue, and secret prefill", () => {

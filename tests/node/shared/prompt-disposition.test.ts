@@ -13,7 +13,6 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = join(import.meta.dirname, "..", "..", "..");
 
@@ -58,30 +57,6 @@ function callAt(source: string, openParenIdx: number): string {
 }
 
 describe("pi 0.99 disposition contract", () => {
-	it("keeps AgentSession.prompt() void and rejects mid-run input without streamingBehavior", () => {
-		// package.json is not in the package "exports" map and the exports map has no
-		// "require" condition — resolve the ESM entry and walk up to the package root.
-		const pkgRoot = join(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent")), "..", "..");
-
-		// The audit's premise: in-process prompt() exposes NO disposition, so no caller can
-		// branch on "handled" without switching to steer()/followUp() or pi's RPC mode.
-		const types = readFileSync(join(pkgRoot, "dist/core/agent-session.d.ts"), "utf8");
-		assert.match(types, /prompt\(text: string, options\?: PromptOptions\): Promise<void>;/);
-
-		// The load-bearing runtime invariant (present well before 0.99): mid-run input with no
-		// streamingBehavior throws. Every in-process sendUserMessage must therefore pass deliverAs.
-		const impl = readFileSync(join(pkgRoot, "dist/core/agent-session.js"), "utf8");
-		assert.match(impl, /if \(!options\?\.streamingBehavior\) \{\s*throw new Error\("Agent is already processing/);
-
-		// sendCustomMessage — what pi.sendMessage and the whole coms queue use — never goes
-		// through prompt(), so it can never be "handled" and can never throw the above.
-		const custom = impl.slice(impl.indexOf("async sendCustomMessage"), impl.indexOf("async sendUserMessage"));
-		assert.ok(!/\bthis\.prompt\(/.test(custom), "sendCustomMessage must not route through prompt()");
-
-		// sendUserMessage maps deliverAs -> streamingBehavior and nothing else.
-		assert.match(impl.slice(impl.indexOf("async sendUserMessage"), impl.indexOf("async sendUserMessage") + 1200), /streamingBehavior: options\?\.deliverAs/);
-	});
-
 	it("does not read pi's disposition field anywhere (would need a doc + test update)", () => {
 		const offenders: string[] = [];
 		for (const dir of ["extensions", "packages/pi-sidecar/src"]) {

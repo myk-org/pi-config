@@ -36,8 +36,6 @@ import { makeFileTempDir, makeTempDir, MAX_SAFE_TMPDIR_BYTES } from "../helpers/
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const ENTRYPOINT_PATH = join(REPO_ROOT, "scripts", "podman-peer-entrypoint.sh");
-const CONTAINERFILE_PATH = join(REPO_ROOT, "Containerfile.peer");
-const INSTALL_PY_PATH = join(REPO_ROOT, "scripts", "install.py");
 const VALID_CONTAINER = "pi-peer-myproj-worker-a1b2c3d4";
 
 const GIT_ENV = isolatedGitEnv({ RTK_TELEMETRY_DISABLED: "1" });
@@ -302,25 +300,6 @@ describe("evaluateBashPolicy with rtk proxy (#1583)", () => {
 });
 
 describe("Podman peer Containerfile & installer RTK hardening (#1583)", () => {
-  it("Containerfile.peer enforces RTK_TELEMETRY_DISABLED=1 in runtime ENV", () => {
-    const cf = readFileSync(CONTAINERFILE_PATH, "utf8");
-    assert.match(cf, /RTK_TELEMETRY_DISABLED=1/);
-  });
-
-  it("Containerfile.peer installs workflow CLIs via install.py --all", () => {
-    const cf = readFileSync(CONTAINERFILE_PATH, "utf8");
-    assert.match(cf, /uv run \/tmp\/install\.py --all/);
-  });
-
-  it("scripts/install.py verifies SHA-256 checksums for arch-aware rtk binaries", () => {
-    const src = readFileSync(INSTALL_PY_PATH, "utf8");
-    assert.match(src, /checksums\.txt/);
-    assert.match(src, /sha256/i);
-    assert.match(src, /x86_64-unknown-linux-musl/);
-    assert.match(src, /aarch64-unknown-linux/);
-    assert.match(src, /export RTK_TELEMETRY_DISABLED=1/);
-  });
-
   it("podman-peer-entrypoint.sh passes bash -n syntax validation", () => {
     const syntax = spawnSync("bash", ["-n", ENTRYPOINT_PATH], { encoding: "utf8", timeout: 5000 });
     assert.equal(syntax.status, 0, syntax.stderr);

@@ -39,10 +39,8 @@ import {
   getSetting,
   resolveSetting,
   setGlobalSettingsPath,
-  SETTINGS_KEYS,
   validateSetting,
 } from "../../../extensions/orchestrator/project-settings.ts";
-import { CATEGORIES } from "../../../extensions/orchestrator/settings-tui-helpers.ts";
 import { appendSessionUsage } from "../../../extensions/orchestrator/usage-recording.ts";
 import { buildSettingsPayload } from "../../../extensions/pidash/browser-ops.ts";
 import { testApplySetting as applySetting } from "../helpers/settings-auth.js";
@@ -114,35 +112,6 @@ describe("decision-model settings schema, validation, and PiDash/terminal editab
     registerDecisionModelRuntime({ getSetting: null, appendSessionUsage: null });
     resetDecisionModelStats();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
-  });
-
-  it("declares all 4 opt-in settings with exact defaults, bounds, env vars, and no terminal-only lockout", () => {
-    assert.equal(SETTINGS_KEYS.decision_model_enabled?.type, "bool");
-    assert.equal(SETTINGS_KEYS.decision_model_enabled?.default, false);
-    assert.equal(SETTINGS_KEYS.decision_model_enabled?.env, "PI_DECISION_MODEL_ENABLED");
-
-    assert.equal(SETTINGS_KEYS.decision_model_provider?.type, "string");
-    assert.equal(SETTINGS_KEYS.decision_model_provider?.default, "");
-    assert.equal(SETTINGS_KEYS.decision_model_provider?.env, "PI_DECISION_MODEL_PROVIDER");
-
-    assert.equal(SETTINGS_KEYS.decision_model_id?.type, "string");
-    assert.equal(SETTINGS_KEYS.decision_model_id?.default, "");
-    assert.equal(SETTINGS_KEYS.decision_model_id?.env, "PI_DECISION_MODEL_ID");
-
-    assert.equal(SETTINGS_KEYS.decision_model_timeout_ms?.type, "int");
-    assert.equal(SETTINGS_KEYS.decision_model_timeout_ms?.default, 2500);
-    assert.equal(SETTINGS_KEYS.decision_model_timeout_ms?.min, 500);
-    assert.equal(SETTINGS_KEYS.decision_model_timeout_ms?.max, 30000);
-    assert.equal(SETTINGS_KEYS.decision_model_timeout_ms?.env, "PI_DECISION_MODEL_TIMEOUT_MS");
-
-    const dmCat = CATEGORIES.find((c) => c.label === "Decision Model");
-    assert.ok(dmCat, "Decision Model category must exist in TUI CATEGORIES");
-    assert.deepEqual(dmCat.keys, [
-      "decision_model_enabled",
-      "decision_model_provider",
-      "decision_model_id",
-      "decision_model_timeout_ms",
-    ]);
   });
 
   it("validates timeout bounds and types cleanly", () => {

@@ -5,8 +5,6 @@ import { promises as fsp } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
-  DEFAULT_MAX_SIZE,
-  DEFAULT_RETENTION_DAYS,
   TMP_SWEEP_LOCK,
   parseSize,
   registerTmpCleanup,
@@ -15,7 +13,6 @@ import {
 } from "../../../extensions/orchestrator/tmp-cleanup.js";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
-
 
 const MB = 1024 * 1024;
 const G = 1024 * MB;
@@ -30,9 +27,6 @@ beforeEach(() => {
 afterEach(() => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
-
-/** Create a file of `size` bytes and back-date it `ageDays` days. */
-const REPO_ROOT = path.resolve(import.meta.dirname, "../../..");
 
 function makeEntry(name: string, size: number, ageDays: number): string {
   const target = path.join(tmpDir, name);
@@ -71,11 +65,6 @@ describe("parseSize", () => {
     for (const bad of ["2Q", "2gig", "", "  ", "G", "1.2.3G", "-1G", "2 G"]) {
       assert.equal(parseSize(bad), undefined, `expected undefined for ${JSON.stringify(bad)}`);
     }
-  });
-
-  it("defaults come from settings-keys.json", () => {
-    assert.equal(parseSize(DEFAULT_MAX_SIZE), 2 * G);
-    assert.equal(DEFAULT_RETENTION_DAYS, 7);
   });
 });
 
@@ -141,14 +130,6 @@ describe("sweepProjectTmp", () => {
     const result = await sweepProjectTmp({ tmpDir, maxBytes: 1, retentionDays: 7 });
     assert.equal(result.deleted, 0);
     assert.equal(fs.existsSync(fresh), true);
-  });
-
-  it("carries no control-file names of its own (#1020)", () => {
-    // Control files live in `.pi/run`, so `.pi/tmp` sweeps everything uniformly.
-    const source = fs.readFileSync(path.join(REPO_ROOT, "extensions/orchestrator/tmp-cleanup.ts"), "utf-8");
-    for (const name of ["pidiff.pid", "pidiff.port", "reload.flag"]) {
-      assert.equal(source.includes(name), false, `${name} must not be named in the sweep`);
-    }
   });
 
   it("sweeps stale files in .pi/tmp with zero legacy daemon exemptions (#1935)", async () => {

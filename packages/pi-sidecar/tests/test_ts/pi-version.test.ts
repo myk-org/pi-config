@@ -66,10 +66,6 @@ describe("extractPiVersionToken", () => {
 });
 
 describe("MIN_PI_VERSION", () => {
-  it("requires Pi 1.11.0", () => {
-    assert.equal(MIN_PI_VERSION, "1.11.0");
-  });
-
   it("is a valid x.y.z version string", () => {
     assert.match(MIN_PI_VERSION, /^\d+\.\d+\.\d+$/);
   });

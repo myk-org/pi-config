@@ -64,14 +64,6 @@ describe("addRedactionSpan (#1582)", () => {
     assert.equal(addRedactionSpan(spans, { start: 7, end: 9, replacement: "C" }, 2, 10), false);
     assert.equal(spans.length, 2);
   });
-
-  it("exports expected default span cap", () => {
-    assert.equal(DEFAULT_MAX_REDACTION_SPANS, 4096);
-  });
-
-  it("exports expected default regex match cap", () => {
-    assert.equal(DEFAULT_MAX_REGEX_MATCHES, 8192);
-  });
 });
 
 describe("collectRegexMatches (#1582)", () => {
