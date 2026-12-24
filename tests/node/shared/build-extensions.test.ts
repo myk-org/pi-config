@@ -19,6 +19,7 @@ import {
 } from "../../../extensions/shared/pi-version.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { withIsolatedHome } from "../helpers/isolated-env.js";
+import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 
@@ -428,6 +429,49 @@ describe("buildExtensions — real repo build into isolated temp dir (#2042)", (
     assert.ok(fs.existsSync(expectedRunner));
   });
 
+  it("runs a due cron after an update deleted the build the session loaded", async () => {
+    const oldBuild = path.join(outDir, "oldbuild0000");
+    fs.cpSync(path.join(outDir, buildResult.buildId), oldBuild, { recursive: true });
+    const { registerCron } = (await import(
+      pathToFileURL(path.join(oldBuild, "orchestrator", "cron.js")).href,
+    )) as typeof import("../../../extensions/orchestrator/cron.js");
+    // Everything loaded at startup is in place before the update.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    fs.rmSync(oldBuild, { recursive: true });
+
+    const cwd = makeTempDir("cron-after-update-");
+    const handlers = new Map<string, Function>();
+    let tool: any;
+    let started!: (prompt: string) => void;
+    const spawned = new Promise<string>((resolve) => { started = resolve; });
+    const pi: any = {
+      events: { emit() {}, on() {} },
+      on: (event: string, fn: Function) => handlers.set(event, fn),
+      registerTool: (spec: any) => { tool = spec; },
+      registerCommand() {},
+      sendUserMessage() {},
+    };
+    withSubagentChildEnv(undefined, () => {
+      registerCron(pi, (_agent: string, prompt: string) => { started(prompt); return { id: "run-1" }; });
+    });
+    const realSetTimeout = global.setTimeout;
+    let fire: Function | undefined;
+    (global as any).setTimeout = (fn: Function) => { fire = fn; return { unref() {} }; };
+    try {
+      handlers.get("session_start")!({}, { cwd, mode: "interactive", hasUI: false, ui: { notify() {} }, isProjectTrusted: () => true, sessionManager: { getSessionId: () => "after-update" } });
+      await tool.execute("call", { action: "add", description: "check", task: "Report new PRs", interval_seconds: 60 });
+    } finally {
+      global.setTimeout = realSetTimeout;
+    }
+    try {
+      await fire!();
+      const result = await Promise.race([spawned, new Promise((resolve) => setTimeout(resolve, 2000, "no worker started"))]);
+      assert.match(String(result), /Report new PRs/);
+    } finally {
+      handlers.get("session_shutdown")!({ reason: "quit" });
+    }
+  });
+
   it("resolves package rules directory from staged <buildId>/orchestrator/rules.js", () => {
     const rulesFileUrl = pathToFileURL(path.join(outDir, buildResult.buildId, "orchestrator", "rules.js")).href;
     const expectedRulesDir = path.join(stageRoot, "rules");
@@ -489,6 +533,22 @@ describe("extensions/ vs extensions-dist/<buildId>/ relative-path parity (#2042,
         `case: ${tc.label}`,
       );
     }
+  });
+
+  it("resolveAsyncRunnerPath uses the updated build when an update deleted this session's build", () => {
+    const dist = makeTempDir("updated-build-");
+    const gone = path.join(dist, "oldbuild0000", "orchestrator");
+    const missing = path.join(gone, "async-runner.ts");
+    assert.equal(resolveAsyncRunnerPath(gone), missing, "no build-id.json");
+
+    const updated = path.join(dist, "newbuild1111", "orchestrator", "async-runner.js");
+    writeTextFile(path.join(dist, "build-id.json"), JSON.stringify({ buildId: "newbuild1111" }));
+    assert.equal(resolveAsyncRunnerPath(gone), missing, "build without a runner");
+    writeTextFile(updated, "// fixture\n");
+    assert.equal(resolveAsyncRunnerPath(gone), updated);
+
+    writeTextFile(path.join(dist, "build-id.json"), JSON.stringify({ buildId: "../newbuild1111" }));
+    assert.equal(resolveAsyncRunnerPath(gone), missing, "unsafe build id");
   });
 
   it("PI_CONFIG_RUNTIME_DIRS includes extensions-dist", () => {

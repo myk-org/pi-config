@@ -25,6 +25,8 @@ export const CRON_QUIET_NOOP_PROMPT_SUFFIX =
 const EDITABLE_CRON_FIELDS = ["description", "task", "model", "interval_seconds", "at_hour", "at_minute", "quiet_on_noop", "precheck"] as const;
 
 const log = createLogger("cron");
+/** Loaded at startup: an update deletes this build's folder, so importing it when a cron runs would fail. */
+const agentsModule = import("./agents.js");
 export interface CronTask { id: string; scope: CronScope; cwd: string; description: string; task: string; intervalMs?: number; atHour?: number; atMinute?: number; /** "provider/model-id" or bare "model-id"; undefined inherits the normal resolution chain. */ model?: string; /** Paused by the user: kept, never armed (issue #1087). */ paused?: boolean; /** Suppress parent followUp chat turn when a successful worker replies starting with `[NOOP]`. */ quiet_on_noop?: boolean; precheck?: string; precheckState?: CronPrecheckState; /** Number of completed/executed runs recorded for this cron. */ runCount?: number; /** Outcome of the most recent completed run. */ lastOutcome?: CronRunOutcome; /** Worker run id that last updated `lastOutcome`, used for idempotent/late-result reconciliation. */ lastRunId?: string; /** Start timestamp of the completed run that last updated `lastOutcome`. */ lastOutcomeStartedAt?: number; createdAt: number; lastRun?: number; nextRun?: number; leader?: boolean; }
 type Timer = ReturnType<typeof setTimeout> | ReturnType<typeof setInterval>;
 const durable = (scope: CronScope) => scope === "project";
@@ -508,7 +510,7 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any, options: { 
         });
         return;
       }
-      const { discoverAgents } = await import("./agents.js");
+      const { discoverAgents } = await agentsModule;
       if (!isCurrent()) { log.debug("cron_execution_fenced", { id: qualifyCronId(task), reason: "stale_timer" }); return; }
       const stateAfterDiscovery = storedTaskState(task);
       if (stateAfterDiscovery !== "active") {

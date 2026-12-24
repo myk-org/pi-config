@@ -1746,6 +1746,15 @@ function looksLikeAuthError(message: string): boolean {
   );
 }
 
+/** How long to skip requests for a key whose billing account is over its spending limit. */
+const SPENDING_CAP_PAUSE_MS = 5 * 60_000;
+const spendingCapPauses = new Map<string, { until: number; error: string }>();
+
+/** Unlike a rate limit, a spending cap does not clear by itself, so asking again only adds delay. */
+function isSpendingCapError(status: number, message: string): boolean {
+  return status === 429 && /spending (?:cap|limit)/i.test(message);
+}
+
 // ── Main entry point ────────────────────────────────────────────────
 
 /** Failures of the model itself; the request is fine and another model may answer it. */
@@ -1959,6 +1968,12 @@ async function classifyWithModel(
           );
         }
 
+        const pause = spendingCapPauses.get(apiKey);
+        if (pause && now() < pause.until) {
+          return fail("http_error", pause.error, true, undefined, provider, googleModelId);
+        }
+        spendingCapPauses.delete(apiKey);
+
         const endpoint = opts.googleEndpoint ?? GOOGLE_DECISIONS_ENDPOINT;
         // Safety assertion: API key must never travel in URL query string.
         const parsedUrl = new URL(endpoint);
@@ -2044,6 +2059,9 @@ async function classifyWithModel(
           }
           const reason: DecisionFallbackReason =
             response.status === 401 || response.status === 403 ? "missing_auth" : "http_error";
+          if (isSpendingCapError(response.status, errDetail)) {
+            spendingCapPauses.set(apiKey, { until: now() + SPENDING_CAP_PAUSE_MS, error: errDetail });
+          }
           return fail(reason, errDetail, true, undefined, provider, googleModelId);
         }
 

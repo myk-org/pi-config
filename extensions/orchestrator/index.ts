@@ -17,6 +17,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { registerAfkState } from "./afk-state.js";
 import { registerAskUser } from "./ask-user.js";
+import { discoverAgents } from "./agents.js";
 import { registerAsyncAgents } from "./async-agents.js";
 import { registerDreaming } from "./dreaming.js";
 import { registerEnforcement } from "./enforcement.js";
@@ -629,6 +630,7 @@ export default function (pi: ExtensionAPI) {
       : undefined;
   const { spawnAsyncAgent, killAsyncAgent, getAsyncJobs, getPendingAsyncJobs } = registerAsyncAgents(pi, sessionTerminalNotify, {
     confirmBridge: subagentConfirmBridge,
+    discoverAgents,
   });
   registerSubagentTool(pi, spawnAsyncAgent, killAsyncAgent, {
     confirmBridge: subagentConfirmBridge,
