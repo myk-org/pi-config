@@ -8,7 +8,6 @@ const REPO = join(dirname(fileURLToPath(import.meta.url)), "../../..");
 
 describe("shared dark theme CSS tokens parity (#1612)", () => {
   describe("extensions/shared/ui/theme-tokens.css", () => {
-
     it("ships extensions/shared/ and scripts/statuspage/ in package.json files", () => {
       const pkg = JSON.parse(readFileSync(join(REPO, "package.json"), "utf8")) as { files?: string[] };
       assert.ok(Array.isArray(pkg.files), "package.json must declare files");
@@ -18,6 +17,14 @@ describe("shared dark theme CSS tokens parity (#1612)", () => {
   });
 
   describe("cross-app theme wiring", () => {
+    // The bundle check below is skipped without dist/, so the sources are checked too.
+    it("imports the shared dark tokens in PiDash and PiDiff", () => {
+      for (const ui of ["extensions/pidash/pidash-ui", "extensions/pidiff/pidiff-ui"]) {
+        const css = readFileSync(join(REPO, ui, "src/styles.css"), "utf8");
+        assert.match(css, /@import\s+"[^"]*shared\/ui\/theme-tokens\.css"/, `${ui} must import the shared dark tokens`);
+      }
+    });
+
     it("embeds shared dark tokens in built PiDash and PiDiff CSS bundles when dist/ is present", async () => {
       for (const rel of ["extensions/pidash/pidash-ui/dist", "extensions/pidiff/pidiff-ui/dist"]) {
         const uiDist = join(REPO, rel);

@@ -7,12 +7,13 @@ the `__version__` scan found one of them, so the package looked version-tracked
 while its manifest was invisible to detection, and a release would have published
 a wheel labelled 4.6.5 under a 4.7.0 tag.
 
-Building the wheel and reading its version checks the contract, so a packaging change
-that reintroduces a second version source fails here rather than at release time.
+These tests assert the contract, so a later packaging change that reintroduces a
+second version source fails here rather than at release time.
 """
 
 import os
 import re
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -37,6 +38,14 @@ def _declared_version() -> str:
     match = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', source, re.MULTILINE)
     assert match, "no __version__ assignment in pi_docsite/__init__.py"
     return match.group(1)
+
+
+def test_pyproject_does_not_pin_a_version() -> None:
+    """A static `version =` that matches today would pass the wheel test and drift later."""
+    with (PKG / "pyproject.toml").open("rb") as fh:
+        project = tomllib.load(fh)["project"]
+
+    assert "version" not in project, "version must come from the package, not the manifest"
 
 
 def test_wheel_metadata_matches_the_package(tmp_path: Path) -> None:
