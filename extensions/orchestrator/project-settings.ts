@@ -73,8 +73,9 @@ let log: SettingsLogger = { debug: noop, info: noop, warn: noop, error: noop };
 const lastAuditedSetting = new Map<string, string>();
 
 /** Audit callers re-resolve every 30s per logger, so an unchanged result is logged once. */
-function logResolvedSettingIfChanged(context: { key: string } & Record<string, unknown>): void {
-  const line = JSON.stringify(context);
+function logResolvedSettingIfChanged(context: { key: string } & Record<string, unknown>, value: unknown): void {
+  // The value only decides whether to log; it is never written.
+  const line = JSON.stringify([context, value]);
   if (lastAuditedSetting.get(context.key) === line) return;
   lastAuditedSetting.set(context.key, line);
   log.debug("resolved setting", context);
@@ -2247,7 +2248,7 @@ export function resolveSetting(
       source = "E";
       filePath = undefined;
     }
-    if (audit) logResolvedSettingIfChanged({ key, source, value });
+    if (audit) logResolvedSettingIfChanged({ key, source, value }, value);
     return filePath ? { value, source, path: filePath } : { value, source };
   }
 
@@ -2276,7 +2277,7 @@ export function resolveSetting(
         if (i > 0) {
           logAncestorInheritanceOnce(immediateRoot, key, projectLayer.file);
         }
-        if (audit) logResolvedSettingIfChanged({ key, source: "project", path: projectLayer.file });
+        if (audit) logResolvedSettingIfChanged({ key, source: "project", path: projectLayer.file }, projectVal);
         return { value: projectVal as AnySettingValue, source: "P", path: projectLayer.file };
       }
     }
@@ -2284,7 +2285,7 @@ export function resolveSetting(
 
   const envVal = parseEnvSetting(key, def);
   if (envVal !== undefined) {
-    if (audit) logResolvedSettingIfChanged({ key, source: "environment" });
+    if (audit) logResolvedSettingIfChanged({ key, source: "environment" }, envVal);
     return { value: envVal as AnySettingValue, source: "E" };
   }
 
@@ -2292,14 +2293,14 @@ export function resolveSetting(
   const globalVal = (globalLayer.parsed as Record<string, unknown>)[key];
   if (globalVal !== undefined) {
     if (isDefaultSettingValue(def, globalVal)) {
-      if (audit) logResolvedSettingIfChanged({ key, source: "default", path: globalLayer.file });
+      if (audit) logResolvedSettingIfChanged({ key, source: "default", path: globalLayer.file }, globalVal);
       return { value: cloneDefaultValue(def), source: "D" };
     }
-    if (audit) logResolvedSettingIfChanged({ key, source: "global", path: globalLayer.file });
+    if (audit) logResolvedSettingIfChanged({ key, source: "global", path: globalLayer.file }, globalVal);
     return { value: globalVal as AnySettingValue, source: "G", path: globalLayer.file };
   }
 
-  if (audit) logResolvedSettingIfChanged({ key, source: "default" });
+  if (audit) logResolvedSettingIfChanged({ key, source: "default" }, undefined);
   return { value: cloneDefaultValue(def), source: "D" };
 }
 

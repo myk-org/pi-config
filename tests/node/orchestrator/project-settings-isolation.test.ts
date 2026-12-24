@@ -205,6 +205,24 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     assert.equal(guarded.PI_SUBAGENT_NAME, undefined);
   });
 
+  it("runGuardedTests installs missing UI dependencies before the offline run", () => {
+    const repo = makeTempDir("guarded-ui-deps-");
+    const uiDir = path.join(repo, "extensions", "pidash", "pidash-ui");
+    mkdirSync(uiDir, { recursive: true });
+    writeFileSync(path.join(uiDir, "package.json"), "{}");
+    const calls: Array<{ cmd: string; offline?: string }> = [];
+    runGuardedTests(["fake-cmd", "tests/node/**/*.test.ts"], {
+      cwd: repo,
+      env: { PATH: process.env.PATH },
+      guardedPaths: [],
+      spawnSyncFn: (cmd: string, _args: string[], opts: { env: NodeJS.ProcessEnv }) => {
+        calls.push({ cmd, offline: opts.env.NPM_CONFIG_OFFLINE });
+        return { status: 0 } as any;
+      },
+    });
+    assert.deepEqual(calls, [{ cmd: "npm", offline: undefined }, { cmd: "fake-cmd", offline: "true" }]);
+  });
+
   it("buildGuardedEnv keeps npm offline", () => {
     const guarded = buildGuardedEnv({ PATH: process.env.PATH });
     assert.equal(guarded.NPM_CONFIG_OFFLINE, "true");
@@ -212,13 +230,10 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
   });
 
   it("findSettingsFile ignores settings outside the temp tree in tests", () => {
-    const base = makeTempDir("settings-outside-temp-");
-    const inside = path.join(base, "tmp");
-    const outside = path.join(base, "checkout");
-    for (const dir of [inside, outside]) {
-      mkdirSync(dir);
-      writeFileSync(path.join(dir, "pi-config-settings.json"), "{}");
-    }
+    const inside = makeTempDir("settings-inside-temp-");
+    writeFileSync(path.join(inside, "pi-config-settings.json"), "{}");
+    // A fixture, because CI keeps the checkout itself under /tmp: only TMPDIR decides here.
+    const outside = path.join(REPO_ROOT, "tests", "node", "fixtures", "checkout-settings");
     const moduleUrl = pathToFileURL(path.join(REPO_ROOT, "extensions/orchestrator/project-settings.ts")).href;
     const script = `
       const { findSettingsFile } = await import(${JSON.stringify(moduleUrl)});

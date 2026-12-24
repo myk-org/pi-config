@@ -104,6 +104,18 @@ describe("hot path logging", () => {
     assert.equal(messages.length, 2);
   });
 
+  it("logs an audited setting again when only its value changed", () => {
+    const project = makeTempDir("hot-path-log-project-");
+    mkdirSync(join(project, ".pi"));
+    const messages: unknown[] = [];
+    setSettingsLogger({ debug: (_msg, context) => messages.push(context) });
+    for (const level of ["debug", "warn"]) {
+      writeFileSync(join(project, ".pi", SETTINGS_FILE), JSON.stringify({ log_coms: level }));
+      resolveSetting(project, "log_coms", { audit: true, verifyFresh: true });
+    }
+    assert.equal(messages.length, 2);
+  });
+
   it("logs a resolved level once while it stays the same", (t) => {
     t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
     const reported: unknown[] = [];
