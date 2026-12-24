@@ -2,6 +2,7 @@
  * Async agent infrastructure — background agent spawning, polling, result watching.
  */
 
+import { sendTrackedDelivery } from "./queued-deliveries.js";
 import { createAsyncStreamParser, formatStreamChunkText } from "./async-status-parse.js";
 import { isProcessAlive, signalAndReportSurvivors } from "./async-kill-signal.js";
 import { createLogger } from "../shared/logger.js";
@@ -1501,7 +1502,7 @@ export function registerAsyncAgents(
     const details = buildCombinedAsyncResultDetails(batch);
 
     try {
-      pi.sendMessage({
+      sendTrackedDelivery(pi, {
         customType: "async-agent-result",
         content,
         display: true,
