@@ -631,6 +631,80 @@ describe("pre-compaction-elision (#1421)", () => {
     );
   });
 
+  /** One old result of `oldChars` next to 40K characters of protected conversation. */
+  function gainTranscript(oldChars: number) {
+    return [
+      makeUser("turn 1"),
+      makeAssistant({ toolCallId: "tc-old" }),
+      makeToolResult({ toolCallId: "tc-old", text: "o".repeat(oldChars) }),
+      makeUser("turn 2"),
+      makeAssistant({ text: "p".repeat(40_000) }),
+      makeUser("turn 3"),
+      makeAssistant({ text: "done" }),
+    ];
+  }
+  const turnEnd = (messages: any[]) => ({
+    type: "turn_end",
+    entries: [],
+    context: {
+      contextEntries: messages.map((message, i) => ({
+        sourceEntry: { type: "message", id: `e${i}`, message },
+        messages: [message],
+      })),
+    },
+  });
+
+  it("skips a turn_end pass that would free less than 10% of the context", () => {
+    const { emit, ctx } = setupElisionFixture({}, 75);
+    assert.equal(emit("turn_end", turnEnd(gainTranscript(3_000)), ctx), undefined);
+  });
+
+  it("skips a context pass that would free less than 10% of the context", () => {
+    const { emit, ctx } = setupElisionFixture({}, 75);
+    assert.equal(emit("context", { type: "context", messages: gainTranscript(3_000) }, ctx), undefined);
+  });
+
+  it("trims every eligible block in one pass once the gain is large enough", () => {
+    const { emit, ctx } = setupElisionFixture({}, 75);
+    const messages = [
+      ...gainTranscript(3_000).slice(0, 3),
+      makeUser("turn 1b"),
+      makeAssistant({ toolCallId: "tc-old-2" }),
+      makeToolResult({ toolCallId: "tc-old-2", text: "q".repeat(9_000) }),
+      ...gainTranscript(0).slice(3),
+    ];
+    const res = emit("turn_end", turnEnd(messages), ctx);
+    assert.deepEqual(res.entries.map((e: any) => e.targetId), ["e2", "e5"]);
+  });
+
+  it("ignores the minimum gain under emergency pressure", () => {
+    const { emit, ctx } = setupElisionFixture({}, EMERGENCY_ELISION_THRESHOLD_PCT);
+    const res = emit("turn_end", turnEnd(gainTranscript(3_000)), ctx);
+    assert.equal(res.entries.length, 1);
+  });
+
+  it("commits a block elided by the context hook even after usage dropped", () => {
+    const { emit, ctx, setPercent } = setupElisionFixture({}, 75);
+    const messages = gainTranscript(30_000);
+    const elided = emit("context", { type: "context", messages }, ctx).messages[2].content;
+    setPercent(40);
+    const res = emit("turn_end", turnEnd(messages), ctx);
+    assert.deepEqual(res.entries, [{ type: "context_edit", targetId: "e2", replacement: { content: elided } }]);
+  });
+
+  for (const [name, autoCompact, expected] of [
+    ["warns when compaction runs before trimming", 60, 1],
+    ["stays quiet when trimming runs before compaction", 80, 0],
+    ["stays quiet when percentage compaction is off", 0, 0],
+  ] as const) {
+    it(name, () => {
+      const { emit, ctx } = setupElisionFixture({ auto_compact_threshold_pct: autoCompact });
+      const notices: string[] = [];
+      emit("session_start", { reason: "startup" }, { ...ctx, hasUI: true, ui: { notify: (text: string) => notices.push(text) } });
+      assert.equal(notices.length, expected);
+    });
+  }
+
   it("engages emergency high-water tightening at >= 90% to tighten keepTurns from 6 down to 1", () => {
     const { emit, ctx, entries, setPercent } = setupElisionFixture(
       { pre_compaction_elision_keep_turns: 6, pre_compaction_elision_min_chars: 500 },
