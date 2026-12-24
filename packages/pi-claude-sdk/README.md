@@ -1,0 +1,26 @@
+# Claude Agent SDK Provider for Pi
+
+Use the models of your Claude plan in [Pi](https://pi.dev). The provider runs your own, unmodified `claude` through the
+official [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview). You sign in with `claude` itself; the
+provider never reads, stores, or sends your credentials.
+
+```bash
+claude auth login
+pi install npm:@myk-org/pi-claude-sdk
+pi --model claude-sdk/claude-sonnet-5-6
+```
+
+- The provider appears only when `claude` is on `PATH` (or named by `PI_CLAUDE_SDK_BINARY`) and signed in with a plan.
+- The model list comes from your plan: `pi --list-models claude-sdk`.
+- Pi keeps its own system prompt, tools, and compaction. Claude Code's tools and settings are off.
+- Usage counts against your plan's limits.
+- The Agent SDK brings its own copy of `claude` (about 330 MB) that npm downloads and this provider does not use.
+
+Anthropic's rules for plans in other tools can change. Read
+[Legal and compliance](https://code.claude.com/docs/en/legal-and-compliance) before you rely on this.
+
+Full documentation: [Claude Agent SDK Provider](https://github.com/myk-org/pi-config/blob/main/docs/claude-sdk-provider.md).
+
+## License
+
+MIT

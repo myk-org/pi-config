@@ -366,6 +366,13 @@ pi-config/
 │       │   └── vertex-claude.integration.test.ts
 │       ├── package.json               # @myk-org/pi-vertex-claude (npm workspace package)
 │       └── vitest.config.ts           # Test config
+│   └── pi-claude-sdk/                 # Claude plan provider (@myk-org/pi-claude-sdk, tests in tests/node/claude-sdk/)
+│       ├── index.ts                   # Registers the provider when claude is installed and logged in
+│       ├── environment.ts             # Finds claude, checks its login, builds its environment
+│       ├── models.ts                  # Reads the plan's models from claude
+│       ├── conversation.ts            # One live claude process, Pi's tools offered over in-process MCP
+│       ├── transcript.ts              # What a live or new process still has to be told
+│       └── stream.ts                  # Claude's messages to Pi's stream events, process lifecycle
 ├── .coderabbit.yaml                 # CodeRabbit CLI config (assertive profile, linter selection)
 ├── Containerfile.peer               # 3-layer Fedora 45 rootless Podman sandbox image for opt-in COMS peers
 ├── README.md                        # Project README
