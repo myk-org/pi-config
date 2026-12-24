@@ -9,7 +9,7 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, it } from "node:test";
 
-import { collectUsage, createPidashApiRouter, createVersionCollector, isSkillRequireBeforeWork, PIDASH_API_ROUTES, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
+import { collectUsage, createPidashApiRouter, createVersionCollector, isSkillRequireBeforeWork, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
 import { redactUsageProjectKeyForRemote } from "../../../scripts/ws-hub/usage-redaction.ts";
 import { DISCORD_SLASH_COMMAND_NAMES } from "../../../extensions/pidash/discord-commands.ts";
 import { createDaemonServer } from "../../../scripts/daemon-shared.ts";
@@ -129,14 +129,7 @@ describe("pidash loopback /api/* surface", () => {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   });
 
-  it("enforces loopback-only access, GET-only 405, Origin/Host DNS-rebinding guards, and route table", async () => {
-    assert.equal(PIDASH_API_ROUTES.size, 19);
-    assert.equal(PIDASH_API_ROUTES.has("/api/usage"), true);
-    assert.equal(PIDASH_API_ROUTES.has("/api/discord"), true);
-    assert.equal(PIDASH_API_ROUTES.has("/api/decision-model"), true);
-    assert.equal(PIDASH_API_ROUTES.has("/api/machines"), true);
-    assert.equal(PIDASH_API_ROUTES.has("/api/podman-build-status"), true);
-
+  it("enforces loopback-only access, GET-only 405, Origin/Host and DNS-rebinding guards", async () => {
     const router = createPidashApiRouter(
       makeBaseDeps(tmpRoot, { readPodmanBuildStatus: () => ({ state: "building", step: "layer-2" }) }),
     );

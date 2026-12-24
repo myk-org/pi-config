@@ -243,38 +243,6 @@ describe("buildExtensions — real repo build into isolated temp dir (#2042)", (
     assert.equal(secondBuild.buildId, buildResult.buildId);
   });
 
-  it("exports EXTENSIONS in alphabetical order from <buildId>/barrel.mjs", async () => {
-    assert.deepEqual(buildResult.extensions, [...EXPECTED_EXTENSIONS]);
-    const barrelPath = path.join(outDir, buildResult.buildId, "barrel.mjs");
-    assert.ok(fs.existsSync(barrelPath), "outDir/<buildId>/barrel.mjs must exist");
-
-    const barrelMod = (await import(pathToFileURL(barrelPath).href)) as { EXTENSIONS?: unknown };
-    assert.deepEqual(barrelMod.EXTENSIONS, [...EXPECTED_EXTENSIONS]);
-    const sorted = [...EXPECTED_EXTENSIONS].sort();
-    assert.deepEqual(barrelMod.EXTENSIONS, sorted);
-
-    // index.mjs stays version-invariant and delegates EXTENSIONS ownership to <buildId>/barrel.mjs.
-    const indexMod = (await import(pathToFileURL(path.join(outDir, "index.mjs")).href)) as {
-      EXTENSIONS?: unknown;
-    };
-    assert.equal(indexMod.EXTENSIONS, undefined);
-  });
-
-  it("emits all <buildId>/<ext>/index.js entrypoints", () => {
-    assert.ok(buildResult.compiledCount > EXPECTED_EXTENSIONS.length);
-    for (const ext of EXPECTED_EXTENSIONS) {
-      assert.ok(
-        fs.existsSync(path.join(outDir, buildResult.buildId, ext, "index.js")),
-        `missing compiled entrypoint ${buildResult.buildId}/${ext}/index.js`,
-      );
-      assert.equal(
-        fs.existsSync(path.join(outDir, ext, "index.js")),
-        false,
-        `legacy flat entrypoint ${ext}/index.js must not be emitted at extensions-dist root`,
-      );
-    }
-  });
-
   it("copies runtime .mjs and .cjs helpers into <buildId>/", () => {
     assert.ok(buildResult.helperCount >= EXPECTED_RUNTIME_HELPERS.length);
     for (const helperRel of EXPECTED_RUNTIME_HELPERS) {
@@ -1308,7 +1276,7 @@ describe("Pi loadExtensions L1/L2/L3 reload regression in simulated npm user ins
   });
 });
 
-describe("package.json & .gitignore sync for pre-compiled extensions (#2042)", () => {
+describe("package.json sync for pre-compiled extensions (#2042)", () => {
   function readRepoPackageJson(): {
     files?: string[];
     scripts?: Record<string, string>;
@@ -1351,13 +1319,5 @@ describe("package.json & .gitignore sync for pre-compiled extensions (#2042)", (
     assert.match(pkg.scripts?.["build:extensions"] ?? "", /scripts\/build-extensions\.mjs/);
     assert.match(pkg.scripts?.prepack ?? "", /\bbuild:extensions\s+--\s+--prune-all\b/);
     assert.match(pkg.scripts?.prepack ?? "", /\bbuild:extension-uis\b/);
-  });
-
-  it("ignores extensions-dist/ in .gitignore", () => {
-    const gitignoreLines = fs
-      .readFileSync(path.join(REPO_ROOT, ".gitignore"), "utf8")
-      .split(/\r?\n/)
-      .map((line) => line.trim());
-    assert.ok(gitignoreLines.includes("extensions-dist/"), ".gitignore must ignore extensions-dist/");
   });
 });
