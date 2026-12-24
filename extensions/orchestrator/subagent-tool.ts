@@ -16,10 +16,10 @@ import type { Api, Message, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "../shared/logger.js";
 import {
-  formatModelFallbackNote,
   formatModelRef,
   JobAttemptWatch,
   withFallbackModelArgs,
+  withModelFallbackNotes,
   type ModelFallbackNote,
 } from "../shared/model-fallback.js";
 import { checkDelegatedTaskGuard } from "../shared/delegated-task-guard.js";
@@ -438,14 +438,6 @@ function formatToolCall(
       );
     }
   }
-}
-
-/** Put the model fallback note above an agent's text for the tool result. */
-function withModelFallbackNote(text: string, ...results: SingleResult[]): string {
-  const notes = results.flatMap((r) =>
-    r.modelFallback ? [`${r.agent}: ${formatModelFallbackNote(r.modelFallback)}`] : [],
-  );
-  return notes.length > 0 ? `${notes.join("\n")}\n\n${text}` : text;
 }
 
 function getFinalOutput(messages: Message[]): string {
@@ -1975,9 +1967,9 @@ export function registerSubagentTool(
       content: [
         {
           type: "text" as const,
-          text: withModelFallbackNote(
+          text: withModelFallbackNotes(
             getFinalOutput(results[results.length - 1].messages) || "(no output)",
-            ...results,
+            results,
           ),
         },
       ],
@@ -2140,9 +2132,9 @@ export function registerSubagentTool(
       content: [
         {
           type: "text" as const,
-          text: withModelFallbackNote(
+          text: withModelFallbackNotes(
             `Parallel: ${ok}/${results.length} succeeded\n\n${summaries.join("\n\n")}`,
-            ...results,
+            results,
           ),
         },
       ],
@@ -2242,9 +2234,9 @@ export function registerSubagentTool(
         content: [
           {
             type: "text" as const,
-            text: withModelFallbackNote(
+            text: withModelFallbackNotes(
               `Agent ${r.stopReason || "failed"}: ${r.errorMessage || r.stderr || getFinalOutput(r.messages) || "(no output)"}`,
-              r,
+              [r],
             ),
           },
         ],
@@ -2258,7 +2250,7 @@ export function registerSubagentTool(
     log.info("sync_execute_returning", params.agent);
     return {
       content: [
-        { type: "text" as const, text: withModelFallbackNote(getFinalOutput(r.messages) || "(no output)", r) },
+        { type: "text" as const, text: withModelFallbackNotes(getFinalOutput(r.messages) || "(no output)", [r]) },
       ],
       details: mkd("single")([r]),
     };

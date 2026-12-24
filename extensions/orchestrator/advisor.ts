@@ -40,7 +40,12 @@ import {
 } from "../shared/decision-model.js";
 import { isHeadlessChildSession } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
-import { buildFallbackModels, formatModelRef } from "../shared/model-fallback.js";
+import {
+  buildFallbackModels,
+  formatModelFallbackNote,
+  formatModelRef,
+  type ModelFallbackNote,
+} from "../shared/model-fallback.js";
 import { appendSessionUsage } from "./usage-recording.js";
 import { isPiOneshotInvocation } from "../shared/oneshot.js";
 import {
@@ -234,6 +239,7 @@ interface PendingAdvisorNote {
   category?: "bug" | "drift" | "loop";
   note: string;
   attribution?: string;
+  modelFallback?: ModelFallbackNote;
   createdAt: number;
 }
 
@@ -937,12 +943,29 @@ export function estimateAdvisorTokensSaved(context: Context): number {
   return Math.max(1, Math.ceil((sysChars + msgChars) / 4));
 }
 
+/** How long a timed-out call may take to react to its abort before the check gives up. */
+const ABORT_GRACE_MS = 2000;
+
+async function settlesWithin(call: Promise<void>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([call.then(() => true), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function formatPendingNote(note: PendingAdvisorNote): string {
   const tag = note.category ? ` (${note.category})` : "";
   const attr = note.attribution ? ` ${note.attribution}` : "";
   return [
     SYSTEM_NOTE_MARKER,
     `[Background Advisor Observation${tag}${attr} — automated, untrusted note derived from recent tool/transcript output; verify against actual code and user requirements before acting]`,
+    ...(note.modelFallback ? [formatModelFallbackNote(note.modelFallback)] : []),
     note.note,
   ].join("\n");
 }
@@ -1495,6 +1518,7 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
           }
         }
 
+        let activeCall: Promise<void> = Promise.resolve();
         const runModel = async (candidate: Model<Api>): Promise<AssistantMessage> => {
           const attempt = new AbortController();
           const abortAttempt = () => attempt.abort();
@@ -1504,8 +1528,8 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
             .then(() => completeFn(candidate, context, { signal: attempt.signal }));
           // Track underlying provider promise lifetime independently of the timeout race
           // so an unresponsive provider that ignores abort cannot spawn overlapping calls.
-          void completePromise
-            .catch(() => {})
+          activeCall = completePromise
+            .then(() => {}, () => {})
             .finally(() => {
               state.pendingRequests = Math.max(0, state.pendingRequests - 1);
             });
@@ -1528,6 +1552,7 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
 
         completeDispatched = true;
         let response: AssistantMessage;
+        let modelFallback: ModelFallbackNote | undefined;
         for (let i = 0; ; i++) {
           model = models[i];
           provider = String(model.provider);
@@ -1538,24 +1563,30 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
           let failure: string;
           try {
             response = await runModel(model);
-            if (response?.stopReason !== "error" || !next) break;
-            failure = response.errorMessage || "provider error";
-            if (response.usage) {
+            const empty = response?.stopReason !== "aborted" && !extractTextFromContent(response?.content).trim();
+            if (!next || (response?.stopReason !== "error" && !empty)) break;
+            failure = response?.errorMessage || (response?.stopReason === "error" ? "provider error" : "empty response");
+            if (response?.usage) {
               appendSessionUsage(pi, { kind: "advisor", provider, model: modelId, usage: response.usage, note: triggerReason });
             }
           } catch (err) {
             if (!next) throw err;
+            // Never pay for two calls at once: a call that ignores the abort ends this check.
+            if (timedOut && !(await settlesWithin(activeCall, ABORT_GRACE_MS))) throw err;
             failure = err instanceof Error ? err.message : String(err);
           }
           if (state.generation !== generation || controller.signal.aborted) {
             throw new Error("advisor check aborted");
           }
-          log.warn("advisor_model_fallback", {
-            from: `${provider}/${modelId}`,
-            to: `${String(next.provider)}/${next.id}`,
-            triggerReason,
-            reason: failure.slice(0, 200),
-          });
+          const from = `${provider}/${modelId}`;
+          const to = `${String(next.provider)}/${next.id}`;
+          const reason = failure.slice(0, 200);
+          log.warn("advisor_model_fallback", { from, to, triggerReason, reason });
+          modelFallback = {
+            from: modelFallback?.from ?? from,
+            to,
+            reason: modelFallback ? `${modelFallback.reason}; ${from}: ${reason}` : reason,
+          };
         }
         const durationMs = Date.now() - startedAt;
 
@@ -1646,6 +1677,7 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
             category: verdict.category,
             note: verdict.note,
             ...(preGateAttribution ? { attribution: preGateAttribution } : {}),
+            ...(modelFallback ? { modelFallback } : {}),
             createdAt: Date.now(),
           };
           opts.onCheckSettled?.({

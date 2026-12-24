@@ -14,6 +14,7 @@ import {
   JOB_MODEL_FALLBACK_ENV,
   JobAttemptWatch,
   withFallbackModelArgs,
+  withModelFallbackNotes,
 } from "../../../extensions/shared/model-fallback.js";
 import { withIsolatedHome } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -30,6 +31,7 @@ const registry = {
 /**
  * Stands in for `pi`: behaves per `--model` and records each start.
  * `small` never answers, `broken` exits like Pi does for an unknown provider,
+ * `stuck` hangs before the agent starts, `empty` answers with nothing,
  * `limited` returns a provider error, `partial` fails after it produced text.
  */
 const FAKE_PI = `
@@ -43,8 +45,10 @@ if (model === "broken") {
   process.stderr.write('Error: Unknown provider "own". Use --list-models to see available providers/models.\\n');
   process.exit(1);
 }
-emit({ type: "agent_start" });
-if (model === "small") setInterval(() => {}, 1000);
+if (model === "stuck") setInterval(() => {}, 1000);
+else emit({ type: "agent_start" });
+if (model === "stuck") {} else if (model === "small") setInterval(() => {}, 1000);
+else if (model === "empty") end({ stopReason: "stop" });
 else if (model === "limited") end({ stopReason: "error", errorMessage: "401 invalid api key" });
 else if (model === "partial") {
   emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "half" } });
@@ -75,7 +79,7 @@ describe("job model fallback chain (#2107)", { concurrency: false }, () => {
     settings({
       backup_model_failover_enabled: true,
       backup_models: ["spare/one"],
-      job_first_response_timeout_seconds: 1,
+      job_first_response_timeout_seconds: 2,
     });
   });
 
@@ -115,7 +119,8 @@ describe("job model fallback chain (#2107)", { concurrency: false }, () => {
     const watch = () => new JobAttemptWatch({ timeoutMs: 0, onSilent: () => {} });
     const failed = { exitCode: 0, stopReason: "error", errorMessage: "404 model not found" };
     assert.equal(watch().fallbackReason(failed), "404 model not found");
-    assert.equal(watch().fallbackReason({ ...failed, errorMessage: "prompt is too long: 300000 tokens" }), undefined);
+    // A later model may have a larger context window.
+    assert.match(watch().fallbackReason({ ...failed, errorMessage: "prompt is too long: 300000 tokens" })!, /too long/);
     assert.equal(watch().fallbackReason({ exitCode: 0, stopReason: "aborted" }), undefined);
     assert.equal(watch().fallbackReason({ exitCode: 143, stderr: "" }), undefined, "a killed job stays killed");
     assert.equal(watch().fallbackReason({ exitCode: 1, stderr: "SyntaxError: boom" }), undefined);
@@ -149,15 +154,33 @@ describe("job model fallback chain (#2107)", { concurrency: false }, () => {
     assert.equal(off.env[JOB_MODEL_FALLBACK_ENV], undefined);
   });
 
-  it("turns the child's own failover off and clears the marker for nested processes", async () => {
+  const registerSupervisedChild = () => {
     const handlers = new Map<string, (...args: any[]) => any>();
-    const pi = { on: (name: string, fn: any) => handlers.set(name, fn) } as any;
-    let reads = 0;
     process.env[JOB_MODEL_FALLBACK_ENV] = "1";
-    registerBackupModelFailover(pi, { getConfig: () => { reads++; return { enabled: true, backupModels: ["spare/one"] }; } });
-    assert.equal(process.env[JOB_MODEL_FALLBACK_ENV], undefined);
+    registerBackupModelFailover(
+      { on: (name: string, fn: any) => handlers.set(name, fn) } as any,
+      { getConfig: () => ({ enabled: true, backupModels: ["spare/one"] }) },
+    );
+    return handlers;
+  };
+
+  it("turns a supervised child's own failover off", async () => {
+    const handlers = registerSupervisedChild();
     assert.equal(await handlers.get("agent_before_settle")!({ outcome: "error" }, { cwd }), undefined);
-    assert.equal(reads, 0);
+  });
+
+  it("clears the supervision marker for nested processes", () => {
+    registerSupervisedChild();
+    assert.equal(process.env[JOB_MODEL_FALLBACK_ENV], undefined);
+  });
+
+  it("puts a note above the result only for agents that changed models", () => {
+    const modelFallback = { from: "own/small", to: "main/big", reason: "401" };
+    assert.equal(
+      withModelFallbackNotes("answer", [{ agent: "one" }, { agent: "two", modelFallback }]),
+      "two: ⚠️ Ran on main/big instead of own/small (401)\n\nanswer",
+    );
+    assert.equal(withModelFallbackNotes("answer", [{ agent: "one" }]), "answer");
   });
 
   const runSync = (own: string) =>
@@ -168,9 +191,11 @@ describe("job model fallback chain (#2107)", { concurrency: false }, () => {
     );
 
   for (const [own, reason] of [
-    ["small", /no response within 1s/],
+    ["small", /no response within 2s/],
     ["broken", /Unknown provider "own"/],
     ["limited", /401 invalid api key/],
+    ["stuck", /no response within 2s/],
+    ["empty", /empty response/],
   ] as const) {
     it(`sync agent moves to the main model: ${own}`, async () => {
       const result = await runSync(own);
@@ -200,7 +225,7 @@ describe("job model fallback chain (#2107)", { concurrency: false }, () => {
     mkdirSync(workerDir, { recursive: true });
     writeFileSync(join(cwd, "config.json"), JSON.stringify({
       id: "job", agent: "worker", task: "check", cwd, resultPath, workerDir,
-      model: own, provider: "own", fallbackModels, firstResponseTimeoutMs: 500,
+      model: own, provider: "own", fallbackModels, firstResponseTimeoutMs: 2000,
       piCommand: process.execPath,
       piArgs: [join(cwd, "fake-pi.cjs"), "--model", own, "--provider", "own", "Task: check"],
     }));

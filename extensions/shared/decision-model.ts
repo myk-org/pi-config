@@ -1793,6 +1793,7 @@ export async function classifyDecision(
   request: DecisionRequest,
   opts: DecisionCallOptions = {},
 ): Promise<DecisionResult> {
+  const now = opts.now ?? Date.now;
   const cwd = ctx?.cwd ?? process.cwd();
   const config = resolveDecisionModelConfig(cwd, opts.config, opts.env ?? process.env);
   const registry = ctx && "modelRegistry" in ctx ? ctx.modelRegistry : registeredModelRegistryGetter?.();
@@ -1812,17 +1813,19 @@ export async function classifyDecision(
     result = await classifyWithModel(ctx, request, {
       ...opts,
       config: { ...opts.config, provider: next.provider, modelId: next.model, timeoutMs: remainingMs },
-    });
+    }, now() + remainingMs);
     spentMs += result.latencyMs;
     result = { ...result, latencyMs: spentMs };
   }
   return result;
 }
 
+/** `deadline` (in `opts.now` time) also counts the checks and redaction before the request. */
 async function classifyWithModel(
   ctx: DecisionCallContext | null | undefined,
   request: DecisionRequest,
   opts: DecisionCallOptions,
+  deadline?: number,
 ): Promise<DecisionResult> {
   const now = opts.now ?? Date.now;
   const startedAt = now();
@@ -1913,7 +1916,10 @@ async function classifyWithModel(
 
     const provider = config.provider.toLowerCase();
     const timeoutMs = config.timeoutMs;
-    const guard = createTimeoutGuard(timeoutMs, opts.signal);
+    const guard = createTimeoutGuard(
+      deadline === undefined ? timeoutMs : Math.max(1, deadline - now()),
+      opts.signal,
+    );
 
     try {
       if (provider === "google") {

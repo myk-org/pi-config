@@ -545,10 +545,10 @@ Models without a login are left out of steps 2 and 3.
 | Work | Moves to the next model when | Good to know |
 |---|---|---|
 | Agents, cron workers, and dreaming | The provider or model is unknown, the login is missing, the provider returns an error, or nothing arrives within `job_first_response_timeout_seconds` | The job starts again from its prompt. The result says which model it ran on and why. |
-| Advisor | The model is unavailable, returns an error, or does not answer in time | The change is written to `~/.pi/logs/advisor/`. |
+| Advisor | The model is unavailable, returns an error, or does not answer in time | The observation says which model it came from and why. A call that keeps running after its time limit ends the check, so two calls never run at once. |
 | Decision model | The model is unavailable or returns an error | Only entries that are decision models themselves can take over; chat models cannot. All attempts share `decision_model_timeout_ms`. The static rules stay the last step. |
 
-A job never changes models after it produced output or ran a tool, so no work is done twice. A prompt that is too long for the model does not count as a model failure.
+A job never changes models after it produced output or ran a tool, so no work is done twice. An empty answer and a prompt that is too long for the model also count as a failure, because a later model may have more room.
 
 > **Tip:** Put models from another provider in `backup_models`. When the job's own model and all backups use one provider, only the main session model is left if that provider is down.
 

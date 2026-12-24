@@ -186,26 +186,30 @@ export interface JobAttemptEnd {
 
 /**
  * Follows one subagent process through its JSON events and decides whether the job may start
- * again on another model. `onSilent` runs when no output arrived within `timeoutMs` after the
- * agent started; process start-up and Pi's own retries before that point are not output.
+ * again on another model. Create it right before the process starts. `onSilent` runs when the
+ * agent does not start within `timeoutMs`, or when no output arrives within `timeoutMs` after it
+ * started. Pi's own retries are not output.
  */
 export class JobAttemptWatch {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private producedOutput = false;
   private silent = false;
+  private started = false;
   private readonly timeoutMs: number;
   private readonly onSilent: () => void;
 
   constructor(opts: { timeoutMs: number; onSilent: () => void }) {
     this.timeoutMs = opts.timeoutMs;
     this.onSilent = opts.onSilent;
+    this.arm();
   }
 
   observe(event: unknown): void {
     if (!event || typeof event !== "object" || this.producedOutput) return;
     const ev = event as { type?: unknown; message?: { role?: unknown } };
     if (ev.type === "agent_start") {
-      this.arm();
+      if (!this.started) this.arm();
+      this.started = true;
       return;
     }
     if (
@@ -219,7 +223,8 @@ export class JobAttemptWatch {
   }
 
   private arm(): void {
-    if (this.timer || this.timeoutMs <= 0) return;
+    this.dispose();
+    if (this.timeoutMs <= 0) return;
     this.timer = setTimeout(() => {
       this.silent = true;
       this.onSilent();
@@ -236,9 +241,9 @@ export class JobAttemptWatch {
     if (this.producedOutput) return undefined;
     if (this.silent) return `no response within ${Math.round(this.timeoutMs / 1000)}s`;
     if (end.stopReason === "error") {
-      const message = (end.errorMessage ?? "").trim();
-      return isGenuineContextOverflowError(message) ? undefined : shortReason(message || "provider error");
+      return shortReason(end.errorMessage?.trim() || "provider error");
     }
+    if (end.stopReason === "stop") return "empty response";
     if (end.exitCode !== 0 && !end.stopReason) {
       for (const pattern of MODEL_SETUP_ERROR_PATTERNS) {
         const match = pattern.exec(end.stderr ?? "");
@@ -255,4 +260,15 @@ function shortReason(text: string): string {
 
 export function formatModelFallbackNote(note: ModelFallbackNote): string {
   return `⚠️ Ran on ${note.to} instead of ${note.from} (${note.reason})`;
+}
+
+/** Put the notes of agents that ran on another model above a tool result. */
+export function withModelFallbackNotes(
+  text: string,
+  results: ReadonlyArray<{ agent: string; modelFallback?: ModelFallbackNote }>,
+): string {
+  const notes = results.flatMap((r) =>
+    r.modelFallback ? [`${r.agent}: ${formatModelFallbackNote(r.modelFallback)}`] : [],
+  );
+  return notes.length > 0 ? `${notes.join("\n")}\n\n${text}` : text;
 }
