@@ -64,7 +64,6 @@ import {
   buildPeerContainerName,
   buildPodmanRunArgs,
   collectHostQodoAuthFiles,
-  syncClaudeLoginForPeer,
   collectPodmanPassthroughEnvEntries,
   formatGitconfigSeed,
   isValidPeerContainerName,
@@ -800,6 +799,17 @@ export function projectProblem(project: string): string | null {
   return null;
 }
 
+/** Why a container cannot use the claude-sdk provider, or null when it can. The host's `claude` login
+ *  is never copied into peers, so the user has to supply a token of their own. */
+export function claudePeerLoginProblem(provider: string | null | undefined, env: NodeJS.ProcessEnv): string | null {
+  if (provider?.trim() !== "claude-sdk" || env.CLAUDE_CODE_OAUTH_TOKEN?.trim()) return null;
+  return (
+    "claude-sdk needs CLAUDE_CODE_OAUTH_TOKEN in a Podman peer, because your claude login is not copied into containers. " +
+    "Ask the user to run `claude setup-token` in their own terminal, set CLAUDE_CODE_OAUTH_TOKEN to the token it prints, and start Pi again from there. " +
+    "The token must not be pasted into this chat."
+  );
+}
+
 /** Validate a peer name and build the supervisor invocation.
  *
  *  Spawning a peer is a plain `node <supervisor> <name> …` call, which is exactly why a model could
@@ -820,6 +830,8 @@ export function buildPeerSpawn(
     cpus?: number | null;
     memory?: string | null;
     pidsLimit?: number | null;
+    /** Environment the peer is started from. Default: this process. */
+    env?: NodeJS.ProcessEnv;
   },
   logger?: { warn: (msg: string, data?: unknown) => void },
 ): { ok: true; command: string[] } | { ok: false; message: string } {
@@ -885,6 +897,8 @@ export function buildPeerSpawn(
     return refuse("partial_model_override", "coms peer spawn: provider and model must be specified together");
   }
   if (args.sandbox === "podman") {
+    const loginProblem = claudePeerLoginProblem(args.provider, args.env ?? process.env);
+    if (loginProblem) return refuse("missing_claude_token", `coms peer spawn: ${loginProblem}`);
     const image = (args.image ?? "").trim();
     if (!image || /[\x00-\x1f\s]/.test(image)) {
       return refuse("invalid_image", "coms peer spawn: podman sandbox requires a valid image tag");
@@ -2165,8 +2179,6 @@ export interface RemotePodmanLaunchScriptOptions {
   globalGitignorePath?: string | null;
   /** Optional staged host Qodo auth dir on remote host mounted at `/opt/host-qodo:ro`. */
   hostQodoDir?: string | null;
-  /** Optional staged `claude` login dir on remote host mounted at `/opt/host-claude:ro`. */
-  hostClaudeDir?: string | null;
   /** Optional validated remote peer base dir (`<remoteHome>/.pi/remote-peers/<safeSlug>`) removed on exit/signal. */
   peerBaseDir?: string | null;
   /** Optional launch instance ID written to `<peerBaseDir>/.peer-owner` and checked before teardown removal. */
@@ -2312,7 +2324,6 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
     gitconfigSeedPath: opts.gitconfigSeedPath ?? null,
     hostGlobalGitignorePath: opts.globalGitignorePath ?? null,
     hostQodoDir: opts.hostQodoDir ?? null,
-    hostClaudeDir: opts.hostClaudeDir ?? null,
     workspacePath: opts.workspaceDir,
     containerWorkspacePath: "/workspace",
     agentDir: opts.agentDir,
@@ -2325,7 +2336,6 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
   if (opts.gitconfigSeedPath) rootChownTargets.push(shellQuotePosix(opts.gitconfigSeedPath));
   if (opts.globalGitignorePath) rootChownTargets.push(shellQuotePosix(opts.globalGitignorePath));
   if (opts.hostQodoDir) rootChownTargets.push(shellQuotePosix(opts.hostQodoDir));
-  if (opts.hostClaudeDir) rootChownTargets.push(shellQuotePosix(opts.hostClaudeDir));
 
   const validatedPeerBaseDir =
     opts.peerBaseDir !== undefined
@@ -2593,7 +2603,6 @@ export interface SpawnRemotePeerArgs {
     resolveGitIdentity?: (cwd: string) => HostGitIdentity;
     resolveGlobalGitignore?: () => string | null;
     collectHostQodoFiles?: () => StagedQodoAuthFile[];
-    syncClaudeLogin?: typeof syncClaudeLoginForPeer;
     hostEnv?: NodeJS.ProcessEnv;
   };
 }
@@ -2733,7 +2742,6 @@ interface SyncedRemotePodmanArtifacts {
   gitconfigSeedPath: string;
   globalGitignorePath: string | null;
   hostQodoDir: string | null;
-  hostClaudeDir: string | null;
 }
 
 /**
@@ -2747,8 +2755,6 @@ async function syncPodmanParityArtifactsViaRex(
     gitIdentity: HostGitIdentity;
     globalGitignoreSourcePath: string | null;
     qodoFiles: readonly StagedQodoAuthFile[];
-    /** Writes the host's `claude` login into the stage dir; null when not signed in. */
-    stageClaudeLogin: (stageDir: string) => string | null;
     ownerInstanceId?: string | null;
   },
   rexDeps: RexDeps,
@@ -2757,7 +2763,6 @@ async function syncPodmanParityArtifactsViaRex(
   const remoteGitconfigSeed = `${absRemoteBase}/gitconfig.seed`;
   const remoteGlobalGitignore = `${absRemoteBase}/gitignore.global`;
   const remoteHostQodoDir = `${absRemoteBase}/host-qodo`;
-  const remoteHostClaudeDir = `${absRemoteBase}/host-claude`;
 
   try {
     const localPaths: string[] = [];
@@ -2803,15 +2808,13 @@ async function syncPodmanParityArtifactsViaRex(
       localPaths.push(localQodoDir);
       hasHostQodo = true;
     }
-    const localClaudeDir = opts.stageClaudeLogin(stageDir);
-    if (localClaudeDir) localPaths.push(localClaudeDir);
 
     const ownerMarkerWrite = opts.ownerInstanceId
       ? ` && printf '%s\\n' ${shellQuotePosix(opts.ownerInstanceId)} > ${shellQuotePosix(`${absRemoteBase}/.peer-owner`)} && chmod 600 ${shellQuotePosix(`${absRemoteBase}/.peer-owner`)}`
       : "";
     const cleanRes = await rexExecScript(
       machine,
-      `mkdir -p ${shellQuotePosix(absRemoteBase)} && chmod 700 ${shellQuotePosix(absRemoteBase)}${ownerMarkerWrite} && rm -rf -- ${shellQuotePosix(remoteGitconfigSeed)} ${shellQuotePosix(remoteGlobalGitignore)} ${shellQuotePosix(remoteHostQodoDir)} ${shellQuotePosix(remoteHostClaudeDir)}`,
+      `mkdir -p ${shellQuotePosix(absRemoteBase)} && chmod 700 ${shellQuotePosix(absRemoteBase)}${ownerMarkerWrite} && rm -rf -- ${shellQuotePosix(remoteGitconfigSeed)} ${shellQuotePosix(remoteGlobalGitignore)} ${shellQuotePosix(remoteHostQodoDir)}`,
       { label: "prepare-parity-artifacts", captureOutput: false },
       rexDeps,
     );
@@ -2835,10 +2838,6 @@ async function syncPodmanParityArtifactsViaRex(
           `if [ -f ${shellQuotePosix(`${remoteHostQodoDir}/auth.key`)} ]; then chmod 600 ${shellQuotePosix(`${remoteHostQodoDir}/auth.key`)}; fi`,
         );
       }
-      if (localClaudeDir) {
-        chmodLines.push(`chmod 700 ${shellQuotePosix(remoteHostClaudeDir)}`);
-        chmodLines.push(`chmod 600 ${shellQuotePosix(`${remoteHostClaudeDir}/.credentials.json`)}`);
-      }
       const chmodRes = await rexExecScript(
         machine,
         chmodLines.join(" && "),
@@ -2849,12 +2848,12 @@ async function syncPodmanParityArtifactsViaRex(
         throw new Error(chmodRes.error);
       }
     } catch (err) {
-      // Remove any partially copied credentials immediately before propagating.
-      if (hasHostQodo || localClaudeDir) {
+      // Remove any partially copied host-qodo credentials immediately before propagating.
+      if (hasHostQodo) {
         await rexExecScript(
           machine,
-          `rm -rf -- ${shellQuotePosix(remoteHostQodoDir)} ${shellQuotePosix(remoteHostClaudeDir)}`,
-          { label: "cleanup-host-logins-partial", captureOutput: false },
+          `rm -rf -- ${shellQuotePosix(remoteHostQodoDir)}`,
+          { label: "cleanup-host-qodo-partial", captureOutput: false },
           rexDeps,
         ).catch(() => undefined);
       }
@@ -2865,7 +2864,6 @@ async function syncPodmanParityArtifactsViaRex(
       gitconfigSeedPath: remoteGitconfigSeed,
       globalGitignorePath: hasGlobalGitignore ? remoteGlobalGitignore : null,
       hostQodoDir: hasHostQodo ? remoteHostQodoDir : null,
-      hostClaudeDir: localClaudeDir ? remoteHostClaudeDir : null,
     };
   } finally {
     try {
@@ -2907,6 +2905,11 @@ async function spawnRemotePeerViaRex(
   }
   if (rawModel && !isValidPeerModelToken(rawModel)) {
     return { ok: false, pid: null, message: `Invalid remote peer model: "${rawModel}"` };
+  }
+  const loginProblem = claudePeerLoginProblem(rawProvider, args.deps?.hostEnv ?? process.env);
+  if (loginProblem) {
+    remotePeerLog.warn("coms_spawn_refused", { reason: "missing_claude_token", cname, project });
+    return { ok: false, pid: null, message: `Remote peer spawn: ${loginProblem}` };
   }
 
   // Resolve content-hashed localhost/pi-peer:<hash> via resolveTargetPeerImageAsync() — NEVER hardcode :latest!
@@ -3182,18 +3185,7 @@ async function spawnRemotePeerViaRex(
     const parityArtifacts: SyncedRemotePodmanArtifacts = await syncPodmanParityArtifactsViaRex(
       machine,
       absRemoteBase,
-      {
-        gitIdentity,
-        globalGitignoreSourcePath,
-        qodoFiles,
-        stageClaudeLogin: (stageDir) =>
-          (args.deps?.syncClaudeLogin ?? syncClaudeLoginForPeer)(stageDir, {
-            env: hostEnv,
-            homeDir: hostEnv.HOME || os.homedir(),
-            logger: remotePeerLog,
-          }),
-        ownerInstanceId: instanceId,
-      },
+      { gitIdentity, globalGitignoreSourcePath, qodoFiles, ownerInstanceId: instanceId },
       rexDeps,
     );
     stagedHostQodoDir = parityArtifacts.hostQodoDir;
@@ -3334,7 +3326,6 @@ async function spawnRemotePeerViaRex(
       gitconfigSeedPath: parityArtifacts.gitconfigSeedPath,
       globalGitignorePath: parityArtifacts.globalGitignorePath,
       hostQodoDir: parityArtifacts.hostQodoDir,
-      hostClaudeDir: parityArtifacts.hostClaudeDir,
       peerBaseDir: absRemoteBase,
       instanceId,
       // Use host-reachable probe URL for the remote host-side watchdog (never host.containers.internal,
@@ -3426,7 +3417,6 @@ async function spawnRemotePeerViaRex(
       piConfigCached,
       hasGlobalGitignore: Boolean(parityArtifacts?.globalGitignorePath),
       hasHostQodo: Boolean(parityArtifacts?.hostQodoDir),
-      hasHostClaude: Boolean(parityArtifacts?.hostClaudeDir),
     });
 
     const leaseSummary =

@@ -730,6 +730,21 @@ describe("spawnRemoteSupervisedPeer Podman-only fail-closed (#1962)", () => {
   });
 });
 
+describe("spawnRemoteSupervisedPeer with claude-sdk (#2104)", () => {
+  it("is refused without the user's token before the machine is contacted", async () => {
+    const rexCalls: CapturedRexCall[] = [];
+    const result = await spawnRemoteSupervisedPeer(
+      makeSpawnArgs(makeMachine(), makeTempDir("remote-claude-home-"), "https://github.com/org/repo.git", rexCalls, {
+        remoteMachinesEnabled: true,
+        provider: "claude-sdk",
+        model: "claude-sonnet-5-6",
+        deps: { hostEnv: {} },
+      }),
+    );
+    assert.deepEqual([result.ok, /claude setup-token/.test(result.message), rexCalls.length], [false, true, 0]);
+  });
+});
+
 const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
 
 function sendKeys(comp: { handleInput?: (data: string) => void }, keys: string): void {
@@ -1952,12 +1967,6 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
     fs.writeFileSync(hostGitignore, "*.swp\n.DS_Store\n", { mode: 0o644 });
     fs.writeFileSync(path.join(hostQodoDir, "auth.key"), "qodo_secret_auth_key\n", { mode: 0o600 });
     fs.writeFileSync(path.join(hostQodoDir, "config.json"), '{"org":"acme"}\n', { mode: 0o644 });
-    fs.mkdirSync(path.join(hostRoot, ".claude"), { mode: 0o700 });
-    fs.writeFileSync(
-      path.join(hostRoot, ".claude", ".credentials.json"),
-      JSON.stringify({ claudeAiOauth: { accessToken: "claude_access_1958", refreshToken: "claude_refresh_1958" } }), // pragma: allowlist secret
-      { mode: 0o600 },
-    );
 
     let capturedAgentSettings = "";
     let capturedTrustJson = "";
@@ -1965,7 +1974,6 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
     let capturedGitignore = "";
     let capturedQodoAuthKey = "";
     let capturedQodoAuthMode = 0;
-    let capturedClaudeLogin = "";
     let capturedPeerEnv = "";
     const allRexArgvs: string[][] = [];
     const allRunScripts: string[] = [];
@@ -1995,9 +2003,6 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
           if (path.basename(src) === "host-qodo" && fs.existsSync(path.join(src, "auth.key"))) {
             capturedQodoAuthKey = fs.readFileSync(path.join(src, "auth.key"), "utf8");
             capturedQodoAuthMode = fs.statSync(path.join(src, "auth.key")).mode & 0o777;
-          }
-          if (path.basename(src) === "host-claude") {
-            capturedClaudeLogin = fs.readFileSync(path.join(src, ".credentials.json"), "utf8");
           }
         }
         return { exitCode: 0, stdout: "", stderr: "" };
@@ -2034,7 +2039,6 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
       "custom_secret_1958",
       "piws_secret_token",
       "qodo_secret_auth_key",
-      "claude_access_1958",
     ];
 
     const res = await spawnRemoteSupervisedPeer({
@@ -2147,8 +2151,6 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
     assert.equal(capturedGitignore, "*.swp\n.DS_Store\n");
     assert.equal(capturedQodoAuthKey, "qodo_secret_auth_key\n");
     assert.equal(capturedQodoAuthMode, 0o600);
-    // The claude login goes along without the refresh token, which only the host may use.
-    assert.deepEqual(JSON.parse(capturedClaudeLogin), { claudeAiOauth: { accessToken: "claude_access_1958" } }); // pragma: allowlist secret
 
     // 5. Launch script reuses buildPodmanRunArgs() directly with exact local Podman paths and /opt/entrypoint.sh
     const launchScript = allRunScripts.find((s) => s.includes("podman run")) ?? "";
@@ -2157,7 +2159,6 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
     assert.ok(launchScript.includes("/home/worker/.pi/remote-peers/parity-peer@demo/gitconfig.seed:/opt/gitconfig.seed:ro"));
     assert.ok(launchScript.includes("/home/worker/.pi/remote-peers/parity-peer@demo/gitignore.global:/opt/gitignore.global:ro"));
     assert.ok(launchScript.includes("/home/worker/.pi/remote-peers/parity-peer@demo/host-qodo:/opt/host-qodo:ro"));
-    assert.ok(launchScript.includes("/home/worker/.pi/remote-peers/parity-peer@demo/host-claude:/opt/host-claude:ro"));
     assert.ok(launchScript.includes("/home/worker/.pi/remote-peers/parity-peer@demo/workspace:/workspace:rw"));
     assert.ok(launchScript.includes("/home/worker/.pi/remote-peers/parity-peer@demo/agent:/home/peer/.pi/agent:rw"));
     assert.match(launchScript, /'-w' '\/workspace' '--env-file' '\/home\/worker\/\.pi\/remote-peers\/parity-peer@demo\/peer\.env' 'localhost\/pi-peer:8f00d03ffecf' '\/opt\/entrypoint\.sh'\)/);

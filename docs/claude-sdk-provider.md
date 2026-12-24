@@ -9,6 +9,8 @@ Use the models of your Claude plan (Pro, Max, Team) in Pi. The provider starts t
 
 Without both, the provider stays off and nothing else changes.
 
+For [Podman peers](inter-agent-communication.html) you also need a token that you create and set yourself. See [Set up your token for peers](#set-up-your-token-for-peers).
+
 ## Quick Example
 
 ```bash
@@ -40,28 +42,44 @@ Use `claude-sdk` with one of these ids wherever a setting takes a provider/model
 
 ## Your account and Anthropic's terms
 
-- You sign in with `claude` itself. The provider never reads, stores, or sends your credentials. Only pi-config copies the login, and only into your own [Podman peers](#podman-peers).
+- You sign in with `claude` itself. The provider never reads, stores, or sends your credentials. pi-config does not copy your login into [Podman peers](#set-up-your-token-for-peers) either.
 - Usage counts against your plan's limits. The prices Pi shows are what the same tokens would cost on the API, not a bill.
 - `ANTHROPIC_*` variables (API keys, gateways) and the Vertex and Bedrock switches are not passed on, so requests cannot end up on another account by accident.
 
+What Anthropic's terms say about this, as of December 2026:
+
+- You may sign in to the unmodified Claude Code binary with your own Claude subscription ([Legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)). This provider runs exactly that binary.
+- Third-party developers may not offer claude.ai login or its rate limits in their products without Anthropic's prior approval ([Agent SDK overview](https://code.claude.com/docs/en/agent-sdk/overview)), and may not collect, store, or pass on your Claude credentials. This provider has no such approval. That is why you sign in and create tokens yourself.
+
 Anthropic's rules for plans in other tools can change. Read [Legal and compliance](https://code.claude.com/docs/en/legal-and-compliance) and [Using the Agent SDK with your Claude plan](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan) before you rely on this. For shared or commercial use, use an API key or the [Vertex provider](vertex-claude-provider.html).
 
-## Podman peers
+## Set up your token for peers
 
-[Podman peers](inter-agent-communication.html) can use the provider too:
+Podman peers, local and remote, cannot see the `claude` login on your host, and pi-config does not copy it. You give them a token of your own instead. This is needed only for peers that use `claude-sdk`. Pi on the host and peers without a container use your normal `claude` login.
 
-- The peer image has `claude`, installed with Anthropic's official installer.
-- The provider is copied from the host when it is installed there.
-- When a peer starts, it gets your login from `~/.claude/.credentials.json`, read-only and without the refresh token. That token renews the login, and a container that used it could sign your host out.
+1. In your own terminal, create a token and approve it in the browser. It uses your Claude plan and is valid for one year:
 
-The login a peer gets lasts a few hours. `claude` on the host renews its own login when you use it, and local peers get the renewed one automatically. Two cases need a long-lived token instead:
+   ```bash
+   claude setup-token
+   ```
 
-- peers that run while nobody uses `claude` on the host, and peers on remote machines
-- a macOS host, where the login is in the Keychain and not in a file
+2. `claude` prints the token once and does not save it. Set it in the shell that starts Pi:
 
-Create one with `claude setup-token` and start Pi with it in `CLAUDE_CODE_OAUTH_TOKEN`. It is passed on to peers.
+   ```bash
+   export CLAUDE_CODE_OAUTH_TOKEN="<your token>"
+   ```
 
-> **Warning:** Anything that runs in a peer can read the login it was given and use your plan until it expires.
+   To keep it, put this line in your shell profile or load it from your password manager.
+
+3. Start Pi from that shell. A Pi that was already running does not see the token.
+
+Every peer started from then on gets the token. Peers that are already running need to be stopped and started again. Repeat the steps when the token expires after a year.
+
+- Without the token, starting a Podman peer with `claude-sdk` is refused with a message that names these steps.
+- The peer image already has `claude`. The provider is copied from the host when it is installed there.
+- While the variable is set, `claude` on your host uses the token too, instead of its stored login.
+
+> **Warning:** Treat the token like a password. Do not commit it, put it in Pi's settings files, or paste it into a chat. pi-config passes it to every Podman peer you start, whatever provider the peer uses, and anything that runs in a peer can read it and use your plan until it expires.
 
 ## Environment variables
 
@@ -69,7 +87,7 @@ Create one with `claude setup-token` and start Pi with it in `CLAUDE_CODE_OAUTH_
 | --- | --- | --- |
 | `PI_CLAUDE_SDK_BINARY` | `claude` on `PATH` | Full path of another `claude` |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Passed on, for a login kept in another folder |
-| `CLAUDE_CODE_OAUTH_TOKEN` | — | Long-lived login from `claude setup-token`, also passed to Podman peers |
+| `CLAUDE_CODE_OAUTH_TOKEN` | — | Your token from `claude setup-token`. Required for Podman peers, optional on the host. pi-config never creates or saves it |
 | `PI_LOG_PI_CLAUDE_SDK` | `info` | Level of `~/.pi/logs/pi-claude-sdk/` (`debug`, `info`, `warn`, `error`, `off`) |
 
 ## Limits
@@ -83,4 +101,6 @@ Create one with `claude setup-token` and start Pi with it in `CLAUDE_CODE_OAUTH_
 | No `claude-sdk` models | Run `claude auth status`. It must show a `claude.ai` login. Then `/reload` in Pi |
 | Still none | Read the newest file in `~/.pi/logs/pi-claude-sdk/`; it says why the provider stayed off |
 | "Run claude auth login" | The login expired. Sign in again, then `/reload` |
+| "claude-sdk needs CLAUDE_CODE_OAUTH_TOKEN" when starting a peer | [Set up your token for peers](#set-up-your-token-for-peers) |
+| No `claude-sdk` models inside a peer | The token was not set when Pi started, or it has expired. Create and set a new one, then start the peer again |
 | Usage limit message | Your plan's limit is reached. Wait for the reset or choose another provider |

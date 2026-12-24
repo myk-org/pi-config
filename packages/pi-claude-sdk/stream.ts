@@ -361,7 +361,12 @@ export class ClaudeSessions {
 		const conversation = live && added ? live : this.#start(settings, options);
 		const oneShot = this.#isOneShot(conversation);
 		if (added) {
-			await conversation.update(settings);
+			try {
+				await conversation.update(settings);
+			} catch (error) {
+				this.#drop(conversation); // it may still have the old model or effort
+				throw error;
+			}
 			signal?.throwIfAborted();
 		}
 

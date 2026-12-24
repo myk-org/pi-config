@@ -60,15 +60,27 @@ function createPromptQueue(): PromptQueue {
 	};
 }
 
-/** Claude Code replaces other characters in tool names, so the names are mapped back afterwards. */
-function claudeToolName(name: string): string {
-	return name.replace(/[^a-zA-Z0-9_-]/g, "_");
+/**
+ * Pi's tools by the name Claude gets. Claude Code replaces other characters in tool names, so
+ * `web.search` becomes `web_search`, or `web_search_2` when Pi also has a `web_search`.
+ */
+function byClaudeName(tools: readonly Tool[]): Map<string, Tool> {
+	const taken = new Set(tools.map((tool) => tool.name));
+	const named = new Map<string, Tool>();
+	for (const tool of tools) {
+		const base = tool.name.replace(/[^a-zA-Z0-9_-]/g, "_");
+		let name = base;
+		if (name !== tool.name) for (let count = 2; taken.has(name); count++) name = `${base}_${count}`;
+		taken.add(name);
+		named.set(name, tool);
+	}
+	return named;
 }
 
-function toMcpTool(tool: Tool) {
+function toMcpTool([name, tool]: [string, Tool]) {
 	const schema = JSON.parse(JSON.stringify(tool.parameters ?? {})) as Record<string, unknown>;
 	return {
-		name: claudeToolName(tool.name),
+		name,
 		description: tool.description,
 		inputSchema: { ...schema, type: "object" as const },
 		// Without this Claude Code saves a large result to a file, which the model cannot open here.
@@ -262,12 +274,13 @@ export class ClaudeConversation {
 
 	/** Returns whether the tools changed. */
 	#setTools(tools: readonly Tool[]): boolean {
-		const list = tools.map(toMcpTool);
+		const named = byClaudeName(tools);
+		const list = [...named].map(toMcpTool);
 		const state = JSON.stringify(list);
 		if (state === this.#toolState) return false;
 		this.#toolState = state;
 		this.#toolList = list;
-		this.#toolNames = new Map(tools.map((tool) => [claudeToolName(tool.name), tool.name]));
+		this.#toolNames = new Map([...named].map(([name, tool]) => [name, tool.name]));
 		return true;
 	}
 
@@ -282,7 +295,7 @@ export class ClaudeConversation {
 		server.server.setRequestHandler(CallToolRequestSchema, (request, extra) => {
 			const id = (request.params._meta as Record<string, unknown> | undefined)?.["claudecode/toolUseId"];
 			if (typeof id !== "string") {
-				log.error("claude sent a tool call without its id", { tool: request.params.name });
+				log.warn("claude sent a tool call without its id", { tool: request.params.name });
 				return { content: [{ type: "text", text: "The call had no id, so Pi could not run it." }], isError: true };
 			}
 			const ready = this.#results.get(id);

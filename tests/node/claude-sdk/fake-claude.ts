@@ -45,6 +45,8 @@ const USAGE = { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 0, 
 
 export function createFakeClaude(replies: Reply[], models: ModelInfo[] = MODELS) {
   const processes: FakeProcess[] = [];
+  /** When set, a model change fails with this error. */
+  const faults: { setModel?: Error } = {};
 
   const query: QueryFunction = ({ prompt, options = {} }) => {
     const state: FakeProcess = { options, prompts: [], toolNames: [], toolResults: [], changes: [], interrupts: 0, closed: false };
@@ -181,7 +183,10 @@ export function createFakeClaude(replies: Reply[], models: ModelInfo[] = MODELS)
         }
       },
       initializationResult: async () => ({ models }),
-      setModel: async (model: string) => { state.changes.push(`model ${model}`); },
+      setModel: async (model: string) => {
+        if (faults.setModel) throw faults.setModel;
+        state.changes.push(`model ${model}`);
+      },
       applyFlagSettings: async (settings: { effortLevel?: string | null }) => { state.changes.push(`effort ${settings.effortLevel}`); },
       interrupt: async () => {
         state.interrupts++;
@@ -195,5 +200,5 @@ export function createFakeClaude(replies: Reply[], models: ModelInfo[] = MODELS)
     } as unknown as Query;
   };
 
-  return { query, processes };
+  return { query, processes, faults };
 }

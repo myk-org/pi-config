@@ -111,17 +111,18 @@ RUN --mount=type=cache,target=/home/peer/.npm,uid=1000,gid=1000,id=pi-peer-npm \
     && ln -s /opt/node_modules /home/peer/.pi/agent/npm/node_modules \
     && rm -rf /tmp/install.py* /home/peer/.cache/pip /home/peer/.cache/node-gyp
 
-# claude, for peers that use the pi-claude-sdk provider. The login is mounted when a peer starts,
-# never built in. The installer checks the SHA-256 of what it downloads.
-RUN curl -fsSL https://claude.ai/install.sh | bash \
-    && rm -rf /home/peer/.claude/downloads \
-    && claude --version
-
-# Layer 3: pin exact host Pi version passed via --build-arg PI_VERSION (~15s rebuild on `pi update`).
+# Layer 3: pin exact host Pi version passed via --build-arg PI_VERSION (short rebuild on `pi update`).
 ARG PI_VERSION
 RUN --mount=type=cache,target=/home/peer/.npm,uid=1000,gid=1000,id=pi-peer-npm \
     test -n "$PI_VERSION" || (echo "ERROR: --build-arg PI_VERSION is required" >&2 && exit 1) \
     && npm install -g "@earendil-works/pi-coding-agent@${PI_VERSION}"
+
+# claude, for peers that use the pi-claude-sdk provider. It signs in with the user's own
+# CLAUDE_CODE_OAUTH_TOKEN; no login is built in. It stays below ARG PI_VERSION, so every `pi update`
+# also brings the current claude, whose own updater is off. The installer checks the SHA-256 of what it downloads.
+RUN curl -fsSL https://claude.ai/install.sh | bash \
+    && rm -rf /home/peer/.claude/downloads \
+    && claude --version
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD pgrep -f "pi --mode rpc" >/dev/null || exit 1

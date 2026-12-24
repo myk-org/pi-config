@@ -14,6 +14,8 @@ pi --model claude-sdk/claude-sonnet-5-6
 - The model list comes from your plan: `pi --list-models claude-sdk`.
 - Pi keeps its own system prompt, tools, and compaction. Claude Code's tools and settings are off.
 - Usage counts against your plan's limits.
+- pi-config's Podman peers need a token you set yourself: run `claude setup-token` and start Pi with it in
+  `CLAUDE_CODE_OAUTH_TOKEN`. Your login is never copied into containers.
 - The Agent SDK brings its own copy of `claude` (about 330 MB) that npm downloads and this provider does not use.
 
 Anthropic's rules for plans in other tools can change. Read

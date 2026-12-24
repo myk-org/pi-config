@@ -113,6 +113,12 @@ describe("tools", () => {
     assert.equal((answer.content[0] as { name: string }).name, "web.search");
   });
 
+  it("keeps two tools apart whose names Claude would see as the same", async () => {
+    const calls = ["web_search", "web_search_2"].map((name, index) => ({ id: `t${index}`, name }));
+    const answer = await setup([{ tools: calls }], ["web.search", "web_search"]).send([user("hi")]);
+    assert.deepEqual(answer.content.map((block) => (block as { name: string }).name), ["web_search", "web.search"]);
+  });
+
   it("gives Pi's result to the waiting call", async () => {
     const pi = setup([{ tools: [read] }, { text: "done" }]);
     await pi.send([user("hi")]);
@@ -155,6 +161,16 @@ describe("a longer conversation", () => {
     await pi.send([user("one")]);
     await pi.send([user("two")], {}, { ...model, id: "claude-haiku-5-5" });
     assert.deepEqual([pi.processes.length, pi.processes[0]!.changes], [1, ["model claude-haiku-5-5"]]);
+  });
+
+  it("starts a new process after a failed model change", async () => {
+    const pi = setup([]);
+    const other = { ...model, id: "claude-haiku-5-5" };
+    await pi.send([user("one")]);
+    pi.faults.setModel = new Error("no");
+    await pi.request([...pi.messages, user("two")], {}, other);
+    await pi.request([...pi.messages, user("two")], {}, other);
+    assert.deepEqual(pi.processes.map((entry) => [entry.options.model, entry.closed]), [[model.id, true], [other.id, false]]);
   });
 
   it("changes the effort without a restart", async () => {
