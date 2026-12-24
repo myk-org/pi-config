@@ -642,7 +642,26 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     const linkRes = updateSetting(repo, "project", "dco", true);
     assert.equal(linkRes.ok, false);
     assert.equal(linkRes.reason, "invalid");
+    assert.match(String(linkRes.error), /Global scope/);
     assert.equal(JSON.parse(readFileSync(fakeGlobalFile, "utf8")).dco, false);
+  });
+
+  it("points to the Global scope when a project setting is saved in the home folder", () => {
+    const fakeHome = makeTempDir("pi-inherit-write-home-");
+    const prevHome = process.env.HOME;
+    try {
+      process.env.HOME = fakeHome;
+      setGlobalSettingsPath(null);
+      clearSettingsCache();
+      const res = updateSetting(fakeHome, "project", "dco", true);
+      assert.equal(res.ok, false);
+      assert.match(String(res.error), /global settings file.*Global scope/);
+      assert.equal(existsSync(join(fakeHome, ".pi")), false);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      clearSettingsCache();
+    }
   });
 
   it("rejects prototype keys such as constructor in PI_OUTSIDE_CWD_ACCESS for buildSettingBreakdown", () => {
