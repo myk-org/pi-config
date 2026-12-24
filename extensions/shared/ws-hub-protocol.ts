@@ -90,6 +90,8 @@ export interface WsHubWelcomeMessage {
   role: WsHubRole;
   sessionId?: string;
   capabilities: WsHubDomain[];
+  /** Per-connection secret proving ownership of `sessionId` to peer-facing HTTP routes (peer role only). */
+  sessionSecret?: string;
 }
 
 export interface WsHubSessionUpdateMessage {
@@ -255,6 +257,13 @@ export function parseWsHubMessage(raw: string): WsHubMessage | null {
         capabilities: caps,
       };
       if (typeof parsed.sessionId === "string") msg.sessionId = parsed.sessionId;
+      if (
+        typeof parsed.sessionSecret === "string" && // pragma: allowlist secret
+        parsed.sessionSecret.trim().length > 0 && // pragma: allowlist secret
+        parsed.sessionSecret.length <= 256 // pragma: allowlist secret
+      ) {
+        msg.sessionSecret = parsed.sessionSecret; // pragma: allowlist secret
+      }
       return msg;
     }
 

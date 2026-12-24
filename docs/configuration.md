@@ -1171,6 +1171,8 @@ Each key below is a **level string**, not a boolean. Accepted values are `off`, 
 
 A module resolves its level in this order: the `log_<module>` setting → the `PI_LOG_<MODULE>` environment variable → `info`. Lines below that level are dropped before the file is touched, and the resolved level is cached for 30 seconds.
 
+At `debug`, state that is re-read on a timer or on every render (widget updates, resolved settings, log levels) is logged only when it changes, and streamed tokens are not logged one by one. The provider stream log below is the exception.
+
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
 | `log_pitasks` | string | `info` | `PI_LOG_PITASKS` | Log level for the pitasks module. | Controls the verbosity of `~/.pi/logs/pitasks/<session-id>/main.log` — task list operations and reminder fires. |
@@ -1370,6 +1372,35 @@ mismatched OS `startToken` proves PID reuse (`reload_pending_pid_reused`).
 Keep `.pi/run` intact across retries; deleting runtime files discards recoverable requests.
 Oneshot and headless RPC sessions never touch handshake state, and linked git worktrees do not auto-reload.
 
+## Log Cleanup Keys
+
+`~/.pi/logs` is cleaned once a day, by whichever comes first: a session start or the hourly check in
+`pi-ws-server`. The cleanup trims oversized files, deletes files past the retention age, then deletes the oldest
+files until the total fits. All three settings are global only (`~/.pi/pi-config-settings.json` or an environment
+variable). Files written in the last 24 hours are never deleted for size, because they may belong to a live
+session. Symlinks are never followed.
+
+> **Upgrade note:** the first cleanup after an upgrade can delete many gigabytes of old logs. Copy anything you
+> want to keep out of `~/.pi/logs`, or set the keys below to `0` first.
+
+### `logs_retention_days`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `logs_retention_days` | integer `0`-`3650` (`global_only: true`) | `14` | `PI_LOGS_RETENTION_DAYS` | Age limit for log files. | Deletes files not written for this many days. `0` disables. An invalid value deletes nothing. |
+
+### `logs_max_size`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `logs_max_size` | string (`global_only: true`) | `"2G"` | `PI_LOGS_MAX_SIZE` | Size limit for the whole directory. Same forms as `project_tmp_max_size`. | Deletes the oldest files until the total fits. `"0"` disables. An invalid value deletes nothing. |
+
+### `log_max_file_size`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `log_max_file_size` | string (`global_only: true`) | `"50M"` | `PI_LOG_MAX_FILE_SIZE` | Size limit for one log file. Same forms as `project_tmp_max_size`. | A full file moves to `<file>.1`, replacing the previous copy. Daemon and script logs are trimmed by the daily cleanup instead. `"0"` or an invalid value disables. |
+
 ## Project Temp Cleanup Keys
 
 `.pi/tmp` is swept at session start when it grows past the size cap. Size is the only trigger and age is the
@@ -1450,7 +1481,7 @@ Elision never rewrites user messages, assistant prose, thinking/reasoning blocks
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `pre_compaction_elision_threshold_pct` | integer `30`-`95` | `70` | `PI_PRE_COMPACTION_ELISION_THRESHOLD_PCT` | High-water context usage percentage that triggers elision. | Below this threshold (with no prior elisions), the `context` hook returns without modifying messages. |
+| `pre_compaction_elision_threshold_pct` | integer `30`-`95` | `70` | `PI_PRE_COMPACTION_ELISION_THRESHOLD_PCT` | High-water context usage percentage that triggers elision. | Below this threshold (with no prior elisions), the `context` hook returns without modifying messages. At or above it, trimming waits until one pass can free at least 10% of the context, then trims everything eligible at once, because each pass re-sends the conversation at the uncached price. From 90% usage the 10% rule no longer applies. Keep this value no higher than `auto_compact_threshold_pct` when that is set, or LLM compaction usually runs first; Pi warns at startup otherwise. |
 
 ### `pre_compaction_elision_keep_turns`
 

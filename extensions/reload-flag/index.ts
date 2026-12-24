@@ -64,6 +64,7 @@ import { createLogger } from "../shared/logger.js";
 import { isPiOneshotInvocation, shouldSkipOneshotRegister } from "../shared/oneshot.js";
 import { assertMinPiVersionOnLoad } from "../shared/pi-version.js";
 import { isLiveExtensionCtx } from "../shared/live-ctx.js";
+import { waitForMcpSettled } from "../shared/mcp-settle.js";
 import { resolveProcessStartToken } from "../orchestrator/cron-store.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { execFileSync } from "node:child_process";
@@ -658,6 +659,8 @@ export default function (pi: ExtensionAPI) {
   // session_shutdown can cancel it — if the session closes inside the 250ms
   // delay, the callback must never fire into a dead/replaced session.
   let continuationTimer: ReturnType<typeof setTimeout> | null = null;
+  // Bumped on session start and shutdown so a continuation still waiting for MCP is dropped.
+  let continuationRun = 0;
 
   const resetRetryBackoff = () => {
     retryDelayMs = RELOAD_RETRY_INITIAL_MS;
@@ -868,6 +871,7 @@ export default function (pi: ExtensionAPI) {
     deferredWhileBusy = false;
     seenFlagNonce = null;
     resetRetryBackoff();
+    continuationRun++;
     if (continuationTimer !== null) {
       clearTimeout(continuationTimer);
       continuationTimer = null;
@@ -922,8 +926,14 @@ export default function (pi: ExtensionAPI) {
           // can keep working with NO human in the loop. Manual /reload (no
           // pending nonce) never sends this. Deferred briefly so the rebuilt
           // session is fully idle before the turn is triggered.
-          const fire = () => {
+          const run = continuationRun;
+          const fire = async () => {
             continuationTimer = null;
+            await waitForMcpSettled(pi);
+            if (run !== continuationRun) {
+              log.debug("reload_continuation_cancelled", { nonce });
+              return;
+            }
             try {
               pi.sendMessage(
                 {
@@ -942,7 +952,7 @@ export default function (pi: ExtensionAPI) {
               log.error("reload_continuation_failed", { error: String(e) });
             }
           };
-          continuationTimer = setTimeout(fire, 250);
+          continuationTimer = setTimeout(() => void fire(), 250);
           (continuationTimer as unknown as { unref: () => void }).unref();
         } else {
           // Neither an unreadable record nor a different owner proves this
@@ -1041,6 +1051,7 @@ export default function (pi: ExtensionAPI) {
     deferredWhileBusy = false;
     // Cancel a pending reload continuation (Qodo PR #950 R8): firing into a
     // closed/replaced session would inject a turn nobody asked for.
+    continuationRun++;
     if (continuationTimer !== null) {
       clearTimeout(continuationTimer);
       continuationTimer = null;

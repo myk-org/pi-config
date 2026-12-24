@@ -7,6 +7,7 @@
  */
 
 import { createLogger } from "../shared/logger.js";
+import { sendTrackedDelivery } from "../shared/queued-deliveries.js";
 
 const log = createLogger("rules");
 import * as fs from "node:fs";
@@ -38,6 +39,7 @@ import {
 } from "./rule-placeholders.js";
 import { isComsActive, resolveBridgeSessionKey } from "../shared/session-bridge.js";
 import { isPiOneshotInvocation } from "../shared/oneshot.js";
+import { deliveredKeys, deliveryKey, messageText, visibleMessages } from "../shared/visible-context.js";
 // TODO(pi-upstream): revert once @earendil-works/pi-ai fixes NON_OVERFLOW_PATTERNS upstream (#1578).
 import { shouldCancelSpuriousOverflowCompaction } from "../shared/pi-upstream-workarounds.js";
 import {
@@ -431,7 +433,7 @@ interface RulesSessionState {
   injectedContextualMemories: Map<string, number>;
   /** Canonical AGENTS.md/CLAUDE.md bullet key → turn index when last recalled (#1975). */
   injectedAgentsMdBullets: Map<string, number>;
-  /** Keys (`${sessionId}\0${sanitizedSnippet}`) of past-session entries already injected in the active uncompacted transcript. */
+  /** `deliveryKey` of `${sessionId}\0${sanitizedSnippet}` for past-session entries already injected in the active uncompacted transcript. */
   injectedPastSessions: Set<string>;
   /** Contextual memories injected on the most recent turn (for turn_end usage telemetry). */
   lastInjectedMemories: { text: string; category: string; similarity: number }[];
@@ -547,10 +549,35 @@ export function registerRules(
     return key;
   }
 
+  /** Mark rules and past sessions that are still in context as delivered (reload, resume, `/tree`). */
+  function restoreDelivered(ctx: any): void {
+    const messages = visibleMessages(ctx);
+    if (messages.length === 0) return;
+    const state = getSessionState(ctx);
+    const texts: string[] = [];
+    for (const message of messages) {
+      const isTurnContext = message.role === "custom" && message.customType === "orchestrator-turn-context";
+      if (!isTurnContext && message.role !== "toolResult") continue;
+      for (const key of isTurnContext ? deliveredKeys(message, "pastSessions") : []) state.injectedPastSessions.add(key);
+      const text = messageText(message);
+      if (text.includes("<!-- scoped-rule: ")) texts.push(text);
+    }
+    if (texts.length > 0) {
+      // Compare the whole rule: a tool can print the marker, but only the full text counts as seen.
+      const { lazyRules } = loadRuleBundle(ctx?.cwd || process.cwd(), options?.packageRulesDir, resolveBridgeSessionKey(ctx), resolveInteractiveTui(ctx));
+      for (const rule of lazyRules) {
+        const block = formatLazyRulesMarkdown([rule]);
+        if (texts.some((text) => text.includes(block))) state.deliveredLazyRules.add(rule.fileName);
+      }
+    }
+    log.debug("delivered_restored", { rules: state.deliveredLazyRules.size, pastSessions: state.injectedPastSessions.size });
+  }
+
   // Run full rebuild on session start (once per session, not every turn)
   pi.on("session_start", async (_event, ctx) => {
     rebuildDone = false;
     resetSessionState(ctx);
+    if (!isSubagent) restoreDelivered(ctx);
     try {
       rebuildAndOrganize(ctx.cwd);
       rebuildDone = true;
@@ -660,21 +687,20 @@ export function registerRules(
   // per-turn injections, so clear contextual/session dedup sets cleanly (#1683).
   pi.on("session_tree", async (event, ctx) => {
     const sessionKey = resolveBridgeSessionKey(ctx);
-    const state = sessionStates.get(sessionKey);
-    if (state) {
-      state.injectedContextualMemories.clear();
-      state.injectedAgentsMdBullets.clear();
-      state.injectedPastSessions.clear();
-      state.lastInjectedMemories = [];
-      state.deliveredLazyRules.clear();
-      state.pendingLazyRules.clear();
-      state.pendingLazyRulesByCallId.clear();
-      log.debug("session_tree_dedup_cleared", {
-        sessionKey,
-        newLeafId: (event as any)?.newLeafId ?? null,
-        oldLeafId: (event as any)?.oldLeafId ?? null,
-      });
-    }
+    const state = getSessionState(ctx);
+    state.injectedContextualMemories.clear();
+    state.injectedAgentsMdBullets.clear();
+    state.injectedPastSessions.clear();
+    state.lastInjectedMemories = [];
+    state.deliveredLazyRules.clear();
+    state.pendingLazyRules.clear();
+    state.pendingLazyRulesByCallId.clear();
+    restoreDelivered(ctx);
+    log.debug("session_tree_dedup_cleared", {
+      sessionKey,
+      newLeafId: (event as any)?.newLeafId ?? null,
+      oldLeafId: (event as any)?.oldLeafId ?? null,
+    });
   });
 
   pi.on("session_shutdown", async (event, ctx) => {
@@ -858,6 +884,7 @@ export function registerRules(
     // `queryClass: "general"` so mid-session memory writes and per-prompt query-class
     // shifts never invalidate the cached system-prompt prefix (#1414).
     const dynamicBlocks: string[] = [];
+    let deliveredPastSessions: string[] = [];
     const updatedThisTurnKeys = new Set<string>();
     let memories = "";
     let emittedMemoryKeys: ReadonlySet<string> = new Set<string>();
@@ -1187,7 +1214,7 @@ export function registerRules(
         let skippedSessions = 0;
         for (const r of sessionResults) {
           const sanitizedSnippet = r.snippet.replace(/[`$]/g, "");
-          const key = `${r.sessionId}\0${sanitizedSnippet}`;
+          const key = deliveryKey(`${r.sessionId}\0${sanitizedSnippet}`);
           if (state.injectedPastSessions.has(key) || turnSessionKeys.has(key)) {
             skippedSessions += 1;
             continue;
@@ -1212,6 +1239,7 @@ export function registerRules(
             for (const key of turnSessionKeys) {
               state.injectedPastSessions.add(key);
             }
+            deliveredPastSessions = [...turnSessionKeys];
           }
           log.info("context_injected", "session_history");
           const sessionContext = "# Relevant Past Sessions\n\n" +
@@ -1332,6 +1360,7 @@ export function registerRules(
             customType: "orchestrator-turn-context",
             content: dynamicContent,
             display: false,
+            details: { pastSessions: deliveredPastSessions },
           },
         };
       }
@@ -1390,7 +1419,7 @@ export function registerRules(
           const violations = checkVerifiers(verifierEntries, turnToolResults);
 
           if (violations.length > 0) {
-            pi.sendMessage({
+            sendTrackedDelivery(pi, {
               customType: "enforcement-violation",
               content: `\u26d4 ENFORCEMENT VIOLATION \u2014 fix before continuing:\n\n${violations.map(v => `- ${v}`).join("\n")}`,
               display: true,

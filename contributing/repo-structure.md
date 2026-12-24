@@ -48,6 +48,7 @@ pi-config/
 │   │   ├── async-status-parse.ts    # Pure output.log JSONL → display line parser
 │   │   ├── cron-status-ui.ts        # /cron overlay (uses overlay-dashboard)
 │   │   ├── cron-status-format.ts    # Pure cron schedule / next-run display helpers
+│   │   ├── cron-precheck.ts         # Optional cron pre-check command, run under bash enforcement before a worker starts (#2095)
 │   │   ├── cron-store.ts            # Durable cron envelopes, atomic mutation, and leader locks
 │   │   ├── settings-tui.ts          # /pi-config-settings TUI overlay (scrollable left category sidebar, cross-category search, strict scope isolation)
 │   │   ├── settings-tui-helpers.ts  # Pure TUI presentation, sidebar window, cross-category search, secret masking & model-picker helpers
@@ -76,7 +77,7 @@ pi-config/
 │   │   ├── git-helpers.ts           # Git, PR, and worktree query utilities
 │   │   ├── icons.ts                 # Shared Nerd Font icon constants
 │   │   ├── malformed-response-recovery.ts # Bounded auto-retry on MALFORMED_RESPONSE provider stop reasons (#1333)
-│   │   ├── stream-loop-guard.ts     # Abort runaway streaming repetition loops and missing-`<EOS>` hallucinated role-turn continuations via message_update (#1374, #1867)
+│   │   ├── stream-loop-guard.ts     # Abort runaway streaming repetition loops and missing-`<EOS>` hallucinated role-turn continuations via message_update; trim them from context and resume the queue (#1374, #1867, #2088)
 │   │   ├── markdown-transformer.ts  # Display-only markdown transforms (memory badges, coms headers, review findings, settings, task/async status)
 │   │   ├── parse-model-override.ts  # Parse provider/model-id override strings for subagent model param
 │   │   ├── pi-config-review-state.ts # Review state machine (review loop enforcement)
@@ -181,6 +182,7 @@ pi-config/
 │   ├── reload-flag/                 # Agent-triggered extension reload (deploy → flag → ctx.reload → done marker)
 │   │   └── index.ts                 # Watches .pi/run/reload.flag; nonce handshake via reload.pending/reload.done
 │   ├── shared/                      # Shared extension utilities
+│   │   ├── queued-deliveries.ts     # Ledger of extension messages still in Pi's queue, re-sent when a guard abort clears it (#2088)
 │   │   ├── oneshot.ts               # Argv oneshot helpers (`pi -p` / `--mode json` skip register)
 │   │   ├── provider-stream-log.ts   # Shared provider_stream_event hook (#848; gated on log_providers=debug)
 │   │   ├── resolve-binary.ts        # In-process PATH binary resolution
@@ -191,9 +193,12 @@ pi-config/
 │   │   ├── session-usage.ts         # Shared zero-dep cumulative session usage & USD cost scanner (`scanSessionUsage`, `formatSessionCostUsd`, `formatSessionCostTooltip`, wire normalizers) used by TUI footer (`status-bar.ts`), `pidash.ts`, `pidash-session-state.ts`, and `pidash-ui` (#1769)
 │   │   ├── afk-presence.ts          # Shared zero-dep global AFK presence (`~/.pi/afk.json`, `PI_AFK_FILE`, atomic `0o600` writes, strict presence-only whitelist, `/afk --local` parser) used by `afk-state.ts` and `scripts/pidash-api.ts` (#1784)
 │   │   ├── live-ctx.ts              # isLiveExtensionCtx / hasInteractiveTui / resolveSessionStartCtx / firstLiveExtensionCtx
+│   │   ├── mcp-settle.ts            # Bounded wait for pending MCP servers before an automatic post-reload turn (#2089)
 │   │   ├── session-bridge.ts        # Unified per-session globalThis[Symbol.for(...)] Map bridge (taskStore, workload, malformedRecovery, comsActive, streamLoopAborted) with auto-pruning (#1364, #1374)
 │   │   ├── file-lock.ts             # Shared cross-process file/dir locking + syncSleep
 │   │   ├── pi-agent-dir.ts          # resolvePiAgentDir, extractAgentDirFromArgv, normalizeAgentDir, withPropagatedPiAgentDirEnv helpers (Pi 1.7.0 `--agent-dir` + `PI_CODING_AGENT_DIR`, used by restore-default-model, last-thinking-level, session-search, openai-compatible-discovery, subagent-child-spec, coms-wrapper)
+│   │   ├── log-limits.ts            # Raw readers and size parsing for the `~/.pi/logs` limits; an invalid value deletes nothing (#2091)
+│   │   ├── log-retention.ts         # Daily `~/.pi/logs` sweep by age, file size and total size (#2091)
 │   │   ├── pi-version.ts            # Shared process-authoritative MIN_PI_VERSION floor check, semver comparison, per-process caching, and assertMinPiVersionOnLoad() guard across all standalone extensions
 │   │   ├── skill-frontmatter.ts     # Shared zero-dep (`node:fs` only) chunked YAML frontmatter reader (`readFrontmatterBlock`, up to 256 KiB), `hasRequireBeforeWork`, `parseRequireBeforeWorkMode`, and `getSkillInstructionLineRange` shared by `mandatory-skills.ts` and `scripts/pidash-api.ts` (#2058, #2068)
 │   │   ├── delegated-task-guard.ts  # Cross-module globalThis Symbol guard for delegated subagent task text: `mandatory-skills.ts` registers the PR-mode publishing guard and `subagent-tool.ts` enforces it after chain `{previous}` expansion (#2068)
@@ -215,6 +220,7 @@ pi-config/
 │   │   ├── remote-machines.ts       # Remote machine pool validation, SHA-256 constant-time token hashing/verify, image-status persistence, and platform-safe config bundling (Rex-only transport, zero raw SSH) (#1895, #1928, #1930)
 │   │   ├── rex-remote.ts            # Sole required Rex server remote machine transport backend: both-ends probe, `run`/`capture`/`block call process`/`block close`/`cp`/`forward share` (scoped auth proxy), native remote Podman image builds, `identityFile` shim, and pure Rex Attach (#1928, #1930)
 │   │   ├── ws-hub-protocol.ts       # Shared pi-ws-server wire protocol types, frame validation, and remote-caller redaction (#1889)
+│   │   ├── visible-context.ts       # Injected messages still in the model's context; used to avoid repeats after `/reload` and `/tree` (#2094)
 │   │   ├── ws-hub-client.ts         # Reconnecting WsHub WebSocket client for `/ws/peer` and `/ws/client` (hello handshake, session updates, RPC, events) (#1889)
 │   │   ├── thinking-levels.ts       # Zero-dependency canonical Pi thinking levels (`THINKING_LEVELS`, `ThinkingLevel`, `isThinkingLevel`) shared across settings, frontmatter, subagents, providers, and TUI (#1657)
 │   │   ├── skill-frontmatter.ts     # Shared zero-dep YAML frontmatter block reader & `require-before-work` mode parser (`hasRequireBeforeWork`, `parseRequireBeforeWorkMode`) shared by `mandatory-skills.ts` and `scripts/pidash-api.ts` (#2058, #2068)

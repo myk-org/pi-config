@@ -23,6 +23,7 @@ import {
   parseBindAddress,
   resolveLocalProbeHost,
 } from "../extensions/shared/lan-host.ts";
+import { runDailyLogSweep } from "../extensions/shared/log-retention.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { getSetting } from "../extensions/orchestrator/project-settings.ts";
 import { normalizePeerPlacementPreference, type RemoteMachineRecord } from "../extensions/shared/remote-machines.ts";
@@ -71,6 +72,9 @@ import { createUsageHandler, type UsageDomainHandler } from "./ws-hub/usage-hand
 import { readGlobalPiWsBind } from "./daemon-shared.ts";
 
 const log = createLogger("pi-ws-server");
+
+/** How often to ask whether the daily log sweep is due. */
+const LOG_SWEEP_CHECK_MS = 60 * 60 * 1000;
 const _require = createRequire(import.meta.url);
 const { WebSocketServer } = _require("ws");
 
@@ -121,6 +125,8 @@ export interface StartPiWsServerOptions {
   serverId?: string;
   handlers?: WsHubDomainHandler[];
   registerSignalHandlers?: boolean;
+  /** Run the daily `~/.pi/logs` sweep (the real daemon only). */
+  sweepLogs?: boolean;
   isLocalClient?: (req: IncomingMessage, bind: string) => boolean;
   /** Optional explicit static hub token override (tests); defaults to global `pi_ws_hub_token`. */
   hubToken?: string;
@@ -291,6 +297,16 @@ function isContainerHostHeader(hostHeader: string | undefined): boolean {
   return extractHostnameFromHostHeader(hostHeader) === "host.containers.internal";
 }
 
+function isPeerAuthorizedComsHttpRoute(method: string, pathname: string): boolean {
+  return (
+    (method === "GET" && pathname === "/api/coms/peers") ||
+    (method === "POST" &&
+      (pathname === "/api/coms/autostart/acquire" ||
+        pathname === "/api/coms/autostart/renew" ||
+        pathname === "/api/coms/autostart/release"))
+  );
+}
+
 function isAllowedHostHeader(
   hostHeader: string | undefined,
   bind: string,
@@ -311,6 +327,9 @@ function isAllowedHostHeader(
     (pathname === "/ws/peer" ||
       pathname === "/ws/client" ||
       pathname === "/api/coms/peers" ||
+      pathname === "/api/coms/autostart/acquire" ||
+      pathname === "/api/coms/autostart/renew" ||
+      pathname === "/api/coms/autostart/release" ||
       pathname === "/api/coms/capacity" ||
       pathname === "/api/machines" ||
       pathname === "/api/machines/sync-image" ||
@@ -475,11 +494,13 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   function authorizeRequestSyncOrAsync(
     req: IncomingMessage,
     requiredRole?: WsHubRole,
+    allowRemotePeerHttpAuth = false,
   ): AuthorizeResult | Promise<AuthorizeResult> {
     const isLocal = checkLocal(req, bind);
     const isContainerHost = isContainerHostHeader(req.headers.host);
     const hasAuthHeader = typeof req.headers.authorization === "string" && req.headers.authorization.trim().length > 0;
     const rawBearer = extractBearerToken(req);
+    const allowPeerMachineAuth = requiredRole === "peer" || allowRemotePeerHttpAuth;
 
     if (hasAuthHeader) {
       if (!rawBearer) {
@@ -488,8 +509,9 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       const verified = tokenStore.verify(rawBearer, requiredRole);
       if (verified) {
         if (verified.remote === true && verified.machine) {
-          // Remote-machine peer tokens MUST ONLY authenticate `/ws/peer` sessions, NEVER HTTP routes or `/ws/client`.
-          if (requiredRole !== "peer") {
+          // Remote-machine peer tokens are authorized ONLY for `/ws/peer` and peer-facing COMS HTTP routes
+          // (never admin/client/token-minting/shutdown routes or `/ws/client`).
+          if (!allowPeerMachineAuth) {
             return {
               ok: false,
               status: 403,
@@ -525,8 +547,8 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       }
 
       // Accept hashed remote-machine bearer tokens AND the static reusable `pi_ws_hub_token`
-      // strictly for `/ws/peer` sessions (NEVER HTTP routes or `/ws/client`).
-      if (requiredRole === "peer") {
+      // strictly for `/ws/peer` sessions and peer-facing COMS HTTP routes (NEVER admin routes or `/ws/client`).
+      if (allowPeerMachineAuth) {
         return machinesHandler
           .verifyBearerToken(rawBearer, req.socket.remoteAddress)
           .then(async (machineAuth): Promise<AuthorizeResult> => {
@@ -594,8 +616,9 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   async function authorizeRequest(
     req: IncomingMessage,
     requiredRole?: WsHubRole,
+    allowRemotePeerHttpAuth = false,
   ): Promise<AuthorizeResult> {
-    return await authorizeRequestSyncOrAsync(req, requiredRole);
+    return await authorizeRequestSyncOrAsync(req, requiredRole, allowRemotePeerHttpAuth);
   }
 
   const server = http.createServer(async (req, res) => {
@@ -812,7 +835,8 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     }
 
     // Delegate remaining routes to registered domain handlers after auth.
-    const auth = await authorizeRequest(req);
+    const allowRemotePeerHttpAuth = isPeerAuthorizedComsHttpRoute(method, url.pathname);
+    const auth = await authorizeRequest(req, undefined, allowRemotePeerHttpAuth);
     if (!auth.ok) {
       sendJson(res, auth.status, { error: auth.error });
       return;
@@ -1230,6 +1254,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   const stop = async (): Promise<void> => {
     if (stopped) return;
     stopped = true;
+    clearInterval(logSweepTimer);
     log.info("ws_server_stopping", { port: actualPort, bind, pid: process.pid });
     for (const alias of Array.from(forwardRetryTimersByMachine.keys())) {
       clearMachineRetryTimer(alias);
@@ -1247,6 +1272,14 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       cleanupLockfile(lockfilePath, process.pid);
     }
   };
+
+  // Sessions can stay open for weeks, so the daemon keeps the daily log sweep going (#2091).
+  let logSweepTimer: ReturnType<typeof setInterval> | undefined;
+  if (opts.sweepLogs) {
+    void runDailyLogSweep();
+    logSweepTimer = setInterval(() => void runDailyLogSweep(), LOG_SWEEP_CHECK_MS);
+    logSweepTimer.unref();
+  }
 
   if (opts.registerSignalHandlers) {
     const onSignal = (sig: string) => {
@@ -1331,6 +1364,7 @@ if (isDirectExecution()) {
     bind: cli.bind,
     lockfilePath: cli.lockfilePath,
     registerSignalHandlers: true,
+    sweepLogs: true,
   }).catch(async (err: any) => {
     if (err?.code === "EADDRINUSE") {
       const targetPort = cli.port ?? DEFAULT_PI_WS_PORT;

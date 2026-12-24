@@ -64,6 +64,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isHeadlessChildSession } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
+import { deliveredKeys, deliveryKey, visibleMessages } from "../shared/visible-context.js";
 import { getSetting } from "./project-settings.js";
 import { type AgentScope, discoverAgentByName } from "./agents.js";
 import { checkSyncLimit } from "./sync-limit.js";
@@ -1307,8 +1308,10 @@ export function collectPathFindings(
   return findings;
 }
 
+const REVIEW_LESSONS_MESSAGE = "review-lessons-turn-context";
+
 function findingDeliveryKey(finding: PathFindings): string {
-  return `${finding.path}\0${finding.text}`;
+  return deliveryKey(`${finding.path}\0${finding.text}`);
 }
 
 function formatFindingsBlockWithDelivered(
@@ -1742,7 +1745,19 @@ export function createReviewLearning(options: ReviewLearningOptions = {}) {
       recall.checkedPaths.clear();
       recall.fullBlockInjected = false;
     };
-    pi.on("session_start", resetRecall);
+    /** Rebuild from the messages still in context, so a reload or `/tree` does not repeat lessons. */
+    const restoreRecall = (_event: any, ctx: any) => {
+      resetRecall();
+      for (const message of visibleMessages(ctx)) {
+        if (message.role !== "custom" || message.customType !== REVIEW_LESSONS_MESSAGE) continue;
+        for (const path of deliveredKeys(message, "paths")) recall.injectedPaths.add(path);
+        for (const key of deliveredKeys(message, "findings")) recall.injectedFindings.add(key);
+        recall.fullBlockInjected = true;
+      }
+      log.debug("recall_restored", { findings: recall.injectedFindings.size });
+    };
+    pi.on("session_start", restoreRecall);
+    pi.on("session_tree", restoreRecall);
     pi.on("session_compact", resetRecall);
 
     // Part A — address-fire distillation watcher (first among tool_result
@@ -1821,9 +1836,13 @@ export function createReviewLearning(options: ReviewLearningOptions = {}) {
         if (deliverAsTurnMessage) {
           return {
             message: {
-              customType: "review-lessons-turn-context",
+              customType: REVIEW_LESSONS_MESSAGE,
               content: block,
               display: false,
+              details: {
+                paths: [...new Set(delivered.map((finding) => finding.path))],
+                findings: delivered.map(findingDeliveryKey),
+              },
             },
           };
         }

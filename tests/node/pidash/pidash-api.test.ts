@@ -649,7 +649,7 @@ describe("pidash loopback /api/* surface", () => {
       JSON.stringify({
         version: 1,
         tasks: [
-          { id: "c1", scope: "project", cwd: projDir, description: "Check CI", task: "SECRET_CRON", intervalMs: 300_000, createdAt: now, paused: false, quiet_on_noop: true, lastOutcome: "noop" },
+          { id: "c1", scope: "project", cwd: projDir, description: "Check CI", task: "SECRET_CRON", intervalMs: 300_000, createdAt: now, paused: false, quiet_on_noop: true, precheck: "echo SECRET_PRECHECK", lastOutcome: "noop" },
           { id: "c2", scope: "project", cwd: projDir, description: "Paused", task: "SECRET_2", intervalMs: 600_000, createdAt: now, paused: true },
         ],
       }),
@@ -658,6 +658,8 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(cronsRes.response.json().active, 1);
     assert.equal(cronsRes.response.json().paused, 1);
     assert.equal(cronsRes.response.bodyText.includes("SECRET_CRON"), false);
+    assert.deepEqual(cronsRes.response.json().crons.map((c: any) => c.hasPrecheck), [true, false]);
+    assert.equal(cronsRes.response.bodyText.includes("SECRET_PRECHECK"), false);
   });
 
   it("redacts secrets, filters overrides/categories, and resolves env precedence on /api/settings", async () => {

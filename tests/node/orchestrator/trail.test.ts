@@ -186,6 +186,49 @@ describe("Trail prompt-cache stability (#1685), deduplication, repo map, and bud
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  it("does not repeat a pointer that is still in context after a reload", async () => {
+    const root = mapRoot([{ id: "a", name: "authenticate", path: "src/auth.ts" }]);
+    const hits = { stdout: JSON.stringify({ coverage: 0.9, hits: [{ title: "authenticate", pointer: "src/auth.ts:12" }] }) };
+    try {
+      const before = register({ results: [hits] });
+      const first = await before.handlers.get("before_agent_start")![0](promptEvent("where is authentication handled?"), await start(before, ctx(root)));
+      assert.match(first?.message?.content ?? "", /src\/auth\.ts:12/);
+
+      const inContext = (messages: unknown[]) => ({ ...ctx(root), sessionManager: { getSessionId: () => "reloaded", buildSessionProjection: () => ({ messages }) } });
+      const reloaded = register({ results: [hits] });
+      const kept = await start(reloaded, inContext([{ role: "custom", ...first.message }]));
+      assert.equal(await reloaded.handlers.get("before_agent_start")![0](promptEvent("where is authentication handled?"), kept), undefined);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("repeats a pointer after a reload when a file was edited since", async () => {
+    const root = mapRoot([{ id: "a", name: "authenticate", path: "src/auth.ts" }]);
+    const hits = { stdout: JSON.stringify({ coverage: 0.9, hits: [{ title: "authenticate", pointer: "src/auth.ts:12" }] }) };
+    try {
+      const before = register({ results: [hits] });
+      const first = await before.handlers.get("before_agent_start")![0](promptEvent("where is authentication handled?"), await start(before, ctx(root)));
+      const messages = [{ role: "custom", ...first.message }, { role: "toolResult", toolName: "edit", isError: false, content: [] }];
+      const edited = register({ results: [hits] });
+      const reloaded: any = { ...ctx(root), sessionManager: { getSessionId: () => "reloaded", buildSessionProjection: () => ({ messages }) } };
+      const c = await start(edited, reloaded);
+      const again = await edited.handlers.get("before_agent_start")![0](promptEvent("where is authentication handled?"), c);
+      assert.match(again?.message?.content ?? "", /src\/auth\.ts:12/);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("sends a failure note once per outage", async () => {
+    let failing = true;
+    const r = register({ graph: async () => "fresh", retrieve: async () => { if (failing) throw new Error("trail is down"); return { pointers: ["src/a.ts:1"] }; } });
+    const c = await start(r);
+    const ask = async () => (await r.handlers.get("before_agent_start")![0](promptEvent("locate the authentication implementation"), c))?.message?.content;
+    assert.match(await ask() ?? "", /trail is down/);
+    assert.equal(await ask(), undefined);
+    failing = false;
+    assert.match(await ask() ?? "", /src\/a\.ts:1/);
+    failing = true;
+    assert.match(await ask() ?? "", /trail is down/);
+  });
+
   it("fails retrieval open on timeout, preserves cold budget across failures, switches to warm after success, and re-arms on new session", async () => {
     const makeCapture = () => {
       const entries: Array<{ message: string; data: any }> = [];
@@ -596,6 +639,110 @@ describe("Trail non-blocking startup, fail-open syncing, and -- option terminato
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  async function guidelines(r: ReturnType<typeof register>, c: ReturnType<typeof ctx>, prompt = "locate authentication handler"): Promise<string[] | undefined> {
+    const ev = promptEvent(prompt);
+    await r.handlers.get("before_agent_start")![0](ev, c);
+    return ev.systemPromptOptions.promptGuidelines;
+  }
+  const hit = () => ({ stdout: JSON.stringify({ coverage: 0.9, hits: [{ title: "a", pointer: "src/a.ts:1" }] }) });
+
+  it("keeps the map rule in the prompt while a reloaded session is still syncing", async () => {
+    const root = mapRoot([{ id: "a", name: "a", path: "src/a.ts" }]);
+    try {
+      const c = ctx(root);
+      const before = register({ worktree: () => root, graph: async () => "fresh", results: [hit()] });
+      await start(before, c);
+      const ready = await guidelines(before, c);
+      assert.equal(ready?.length, 1);
+      await before.handlers.get("session_shutdown")![0]({ reason: "reload" }, c);
+
+      const gate = deferred<boolean>();
+      const after = register({ worktree: () => root, executable: () => gate.promise, graph: async () => "fresh" });
+      await after.handlers.get("session_start")![0]({ reason: "reload" }, c);
+      assert.deepEqual(await guidelines(after, c), ready);
+      gate.resolve(true);
+      await after.whenReady();
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  /** Reload a session while its startup probe is held back, and return the new runtime. */
+  async function reloadWhileStarting(root: string, executableBefore: boolean): Promise<ReturnType<typeof register>> {
+    const c = ctx(root);
+    const before = register({ worktree: () => root, executable: async () => executableBefore, graph: async () => "fresh" });
+    await start(before, c);
+    await before.handlers.get("session_shutdown")![0]({ reason: "reload" }, c);
+    const gate = deferred<boolean>();
+    const after = register({ worktree: () => root, executable: () => gate.promise, graph: async () => "fresh" });
+    await after.handlers.get("session_start")![0]({ reason: "reload" }, c);
+    return after;
+  }
+
+  it("keeps the tools registered while a reloaded session is still syncing", async () => {
+    const root = mapRoot([{ id: "a", name: "a", path: "src/a.ts" }]);
+    try {
+      assert.ok((await reloadWhileStarting(root, true)).tools.has("trail_find_code"));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("registers no tools early when the session had none", async () => {
+    const root = mapRoot([{ id: "a", name: "a", path: "src/a.ts" }]);
+    try {
+      assert.equal((await reloadWhileStarting(root, false)).tools.size, 0);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("keeps the map rule in the prompt when the map disappears", async () => {
+    let status = "fresh";
+    const r = register({ graph: async () => status, results: [hit()] });
+    const c = await start(r);
+    const ready = await guidelines(r, c);
+    assert.equal(ready?.length, 1);
+    await r.handlers.get("session_shutdown")![0]({ reason: "reload" }, c);
+    status = "absent";
+    await r.handlers.get("session_start")![0]({ reason: "reload" }, c);
+    await r.whenReady();
+    assert.deepEqual(await guidelines(r, c, "ok"), ready);
+  });
+
+  it("keeps the map rule after a turn with a forced system prompt", async () => {
+    let status = "fresh";
+    const r = register({ graph: async () => status, results: [hit()] });
+    const c = await start(r);
+    const forced = promptEvent("locate authentication handler");
+    (forced.systemPromptOptions as any).forceSystemPrompt = "forced";
+    await r.handlers.get("before_agent_start")![0](forced, c);
+    status = "absent";
+    await r.handlers.get("session_start")![0]({ reason: "reload" }, c);
+    await r.whenReady();
+    assert.equal((await guidelines(r, c, "ok"))?.length, 1);
+  });
+
+  it("drops the map rule while syncing once Trail turned out to be unavailable", async () => {
+    let available = async () => true;
+    const r = register({ executable: () => available(), graph: async () => "fresh", results: [hit()] });
+    const c = await start(r);
+    assert.equal((await guidelines(r, c))?.length, 1);
+    available = async () => false;
+    await r.handlers.get("session_start")![0]({ reason: "reload" }, c);
+    await r.whenReady();
+    const gate = deferred<boolean>();
+    available = () => gate.promise;
+    await r.handlers.get("session_start")![0]({ reason: "reload" }, c);
+    assert.deepEqual((await guidelines(r, c)) ?? [], []);
+    gate.resolve(false);
+    await r.whenReady();
+  });
+
+  it("drops the map rule once Trail is disabled for the session", async () => {
+    let enabled = true;
+    const r = register({ setting: () => enabled, graph: async () => "fresh", results: [hit()] });
+    const c = await start(r);
+    assert.equal((await guidelines(r, c))?.length, 1);
+    enabled = false;
+    await r.handlers.get("session_start")![0]({ reason: "reload" }, c);
+    assert.deepEqual(await guidelines(r, c), []);
   });
 
   it("fails open in before_agent_start without MAP_RULE while startup probe is syncing", async () => {

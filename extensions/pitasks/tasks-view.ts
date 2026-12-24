@@ -27,9 +27,7 @@ export interface TaskRowView {
 
 /** The ONE assignee tag: `/tasks`, the widget, the drilldown and TaskList all read it here. */
 export function taskAssigneeTag(task: { assignee?: string }): string {
-	const tag = task.assignee === "user" ? "[you]" : "[llm]";
-	if (log.isDebugEnabled()) log.debug("task_assignee_tag", { tag });
-	return tag;
+	return task.assignee === "user" ? "[you]" : "[llm]";
 }
 
 export function taskStatusGlyph(status: string): string {
@@ -46,12 +44,10 @@ export interface TaskRowSource {
 }
 
 export function openTaskBlockers(task: TaskRowSource, get: (id: string) => TaskRowSource | undefined): string[] {
-	const blockers = (task.blockedBy ?? []).filter((id) => {
+	return (task.blockedBy ?? []).filter((id) => {
 		const blocker = get(id);
 		return blocker && blocker.status !== "completed" && blocker.status !== "deleted";
 	});
-	if (log.isDebugEnabled()) log.debug("task_open_blockers", { taskId: task.id, count: blockers.length });
-	return blockers;
 }
 
 export function toTaskRowView(task: TaskRowSource, get?: (id: string) => TaskRowSource | undefined): TaskRowView {

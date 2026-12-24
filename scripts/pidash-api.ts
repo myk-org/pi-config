@@ -59,6 +59,9 @@ import {
   resolveReachableUrl,
 } from "../extensions/shared/lan-host.ts";
 import { readGlobalAfkPresence, resolveGlobalAfkFilePath } from "../extensions/shared/afk-presence.ts";
+import { readLogLimits } from "../extensions/shared/file-logger.ts";
+import type { LogLimits } from "../extensions/shared/log-limits.ts";
+import { readLastLogSweep, type LogSweepResult } from "../extensions/shared/log-retention.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { extractAgentDirFromArgv, normalizeAgentDir } from "../extensions/shared/pi-agent-dir-parser.mjs";
 import { MIN_PI_VERSION, getPiVersion } from "../extensions/shared/pi-version.ts";
@@ -1955,6 +1958,7 @@ export function collectCrons(cwd: string, liveSnapshots?: Iterable<RuntimeCronSn
     persist: boolean;
     paused: boolean;
     quietOnNoop: boolean;
+    hasPrecheck: boolean;
     lastOutcome: string | null;
     lastRunAt: string | null;
     runCount: number;
@@ -1984,6 +1988,7 @@ export function collectCrons(cwd: string, liveSnapshots?: Iterable<RuntimeCronSn
           persist: t.scope === "project" || t.id.startsWith("persist:") || t.id.startsWith("project:"),
           paused: Boolean(t.paused),
           quietOnNoop: Boolean(t.quiet_on_noop ?? diskMatch?.quiet_on_noop),
+          hasPrecheck: Boolean(t.has_precheck ?? diskMatch?.precheck),
           lastOutcome: t.lastOutcome ?? diskMatch?.lastOutcome ?? null,
           lastRunAt: typeof t.lastRun === "number" ? new Date(t.lastRun).toISOString() : null,
           runCount: typeof t.runCount === "number" ? t.runCount : (typeof diskMatch?.runCount === "number" ? diskMatch.runCount : 0),
@@ -2008,6 +2013,7 @@ export function collectCrons(cwd: string, liveSnapshots?: Iterable<RuntimeCronSn
       persist: t.scope === "project",
       paused: Boolean(t.paused),
       quietOnNoop: Boolean(t.quiet_on_noop),
+      hasPrecheck: Boolean(t.precheck),
       lastOutcome: t.lastOutcome ?? null,
       lastRunAt: typeof t.lastRun === "number" ? new Date(t.lastRun).toISOString() : null,
       runCount: typeof t.runCount === "number" ? t.runCount : 0,
@@ -3075,7 +3081,13 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string, opts: { r
       status: sidecarRunning ? (sidecarBody.status as string) : "stopped",
       port: sidecarRunning ? sidecarPort : null,
     },
+    logs: await collectLogs(),
   };
+}
+
+/** Limits for `~/.pi/logs` and the result of the last daily sweep (#2091). */
+export async function collectLogs(): Promise<{ limits: LogLimits; lastSweep: LogSweepResult | null }> {
+  return { limits: readLogLimits(), lastSweep: await readLastLogSweep() };
 }
 
 /** Count HMAC-verified persistent folder and host approvals using a strictly read-only SQLite handle. */

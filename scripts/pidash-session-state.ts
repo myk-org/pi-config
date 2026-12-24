@@ -1051,11 +1051,6 @@ export function trimViewStateMessages(
   }
   state.messages = kept;
   state.indexById = nextIndex;
-  log.debug("viewState messages trimmed", {
-    dropped: droppedIndices.size,
-    remaining: kept.length,
-    maxMessages,
-  });
   return droppedIndices.size;
 }
 

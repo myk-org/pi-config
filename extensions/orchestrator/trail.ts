@@ -14,6 +14,7 @@ import { Type } from "typebox";
 import { createLogger, type Logger } from "../shared/logger.js";
 import { isPiOneshotInvocation } from "../shared/oneshot.js";
 import { isLiveExtensionCtx } from "../shared/live-ctx.js";
+import { deliveredKeys, deliveryKey, visibleMessages } from "../shared/visible-context.js";
 import { findSettingsFile, getSetting, parseSettingsFile } from "./project-settings.js";
 import { clearSlot, setSlot } from "./status-bar.js";
 import { activateLateFallbackTools } from "./codemode-activation.js";
@@ -387,6 +388,29 @@ export function classifyToolUse(name: unknown, input?: any): "trail" | "source" 
   return head.split("/").pop()!.toLowerCase() === "trail" ? "trail" : null;
 }
 const MAP_RULE = "This project has a Trail code map. Start every code exploration with trail_find_code (describe the concept, not an identifier) before read/grep/find/glob or shell searches; it returns ranked file:line hits with source inlined.";
+/**
+ * What each session's prompt already carries: MAP_RULE and the trail_* tools. Dropping one for a
+ * turn (a reload, a sync, a missing map) and adding it back changes the prompt twice and misses
+ * the whole prompt cache each time (#2089). On `globalThis` because `/reload` re-evaluates this
+ * module.
+ */
+type PromptPart = "rule" | "tools";
+const PROMPT_PARTS_SYMBOL = Symbol.for("pi-config.trailPromptParts");
+function promptParts(): Map<string, Set<PromptPart>> {
+  const host = globalThis as { [PROMPT_PARTS_SYMBOL]?: Map<string, Set<PromptPart>> };
+  return (host[PROMPT_PARTS_SYMBOL] ??= new Map());
+}
+function promptSessionKey(ctx: any): string {
+  try { return String(ctx?.sessionManager?.getSessionId?.() ?? ""); } catch { return ""; }
+}
+function promptHas(ctx: any, part: PromptPart): boolean {
+  return promptParts().get(promptSessionKey(ctx))?.has(part) === true;
+}
+function keepInPrompt(ctx: any, part: PromptPart): void {
+  const key = promptSessionKey(ctx);
+  if (key) promptParts().set(key, (promptParts().get(key) ?? new Set()).add(part));
+}
+function forgetPromptParts(ctx: any): void { promptParts().delete(promptSessionKey(ctx)); }
 const BUILD_NOTE = "[trail] This project has no code map yet. A bounded background `trail build` is starting now; trail_find_code (and the other trail_* tools) will return ranked file:line hits once it lands. This turn runs without the navigation gate — navigate the source directly.";
 const SYNCING_NOTE = "[trail] Code map initialization/sync is still running in the background. This turn runs without the navigation gate — navigate the source directly.";
 function isPromiseLike<T>(value: T | PromiseLike<T>): value is PromiseLike<T> {
@@ -1344,7 +1368,7 @@ export function createTrailIntegration(options: Options) {
   const log = options.logger ?? createLogger("trail");
   const child = process.env.PI_SUBAGENT_CHILD === "1";
   const freshGate = () => ({ active: false, retrieved: false, inFlightTrail: 0, inFlightTrailIds: new Set<string>(), pointers: new Set<string>() });
-  const state = { generation: 0, root: "", checkedCwd: "", store: "", dirtySignal: "", pendingChildDirty: null as string | null, pendingParentDirty: null as string | null, enabled: false, initPending: false, init: undefined as Promise<void> | undefined, toolsRegistered: false, events: undefined as ExtensionAPI["events"] | undefined, value: "stale" as TrailState, nodeCount: 0, tokenSavings: 0, trailReads: 0, sourceReads: 0, repoMapShown: false, dirty: false, buildAttempted: false, warmed: false, coldAttempts: 0, refresh: undefined as Promise<boolean> | undefined, mapPaths: new Set<string>(), mapDirs: new Set<string>(), deliveredHits: new Set<string>(), ctx: undefined as any, gate: freshGate() };
+  const state = { generation: 0, root: "", checkedCwd: "", store: "", dirtySignal: "", pendingChildDirty: null as string | null, pendingParentDirty: null as string | null, enabled: false, initPending: false, init: undefined as Promise<void> | undefined, toolsRegistered: false, events: undefined as ExtensionAPI["events"] | undefined, value: "stale" as TrailState, nodeCount: 0, tokenSavings: 0, trailReads: 0, sourceReads: 0, repoMapShown: false, dirty: false, buildAttempted: false, warmed: false, coldAttempts: 0, refresh: undefined as Promise<boolean> | undefined, mapPaths: new Set<string>(), mapDirs: new Set<string>(), deliveredHits: new Set<string>(), deliveredNotes: new Set<string>(), ctx: undefined as any, gate: freshGate() };
   const publishSavings = () => {
     if (child || !state.events) return;
     state.events.emit("pidash:trail-savings", { tokenSavings: state.tokenSavings });
@@ -1503,6 +1527,8 @@ export function createTrailIntegration(options: Options) {
   };
   const invalidate = (ctx: any, reason: string) => {
     state.generation++; state.ctx = ctx; state.enabled = false; state.initPending = false; state.init = undefined; state.value = "absent"; state.root = ""; state.checkedCwd = ""; state.store = ""; state.dirtySignal = ""; state.pendingChildDirty = null; state.pendingParentDirty = null; state.refresh = undefined; state.dirty = false; state.buildAttempted = false; state.warmed = false; state.coldAttempts = 0; state.nodeCount = 0; state.tokenSavings = 0; state.mapPaths = new Set(); state.mapDirs = new Set(["."]); state.deliveredHits.clear(); state.repoMapShown = false; state.gate = freshGate();
+    // Trail does not apply here any more, so its rule and tools must not stay in the prompt.
+    forgetPromptParts(ctx);
     clearSlot("trail", ctx); publishSavings(); log.info("session_invalidated", { reason });
   };
   const invoke = async (args: string[]) => {
@@ -1547,32 +1573,37 @@ export function createTrailIntegration(options: Options) {
     hits: Hit[],
     note?: string,
     opts?: { includeMapRule?: boolean },
-  ): { systemPrompt: string } | { message: { customType: "trail-turn-context"; content: string; display: false } } | undefined => {
+  ): { systemPrompt: string } | { message: { customType: "trail-turn-context"; content: string; display: false; details: Record<string, string[]> } } | undefined => {
     const includeMapRule = opts?.includeMapRule !== false;
     const section = hits.length ? `Starting points for this task (from the Trail code map):\n${pointerText(hits)}` : note;
     const promptOptions = event?.systemPromptOptions;
+    // Once a session carries the rule it keeps it (#2089).
+    const withMapRule = includeMapRule || promptHas(state.ctx, "rule");
+    if (withMapRule) keepInPrompt(state.ctx, "rule");
     // A forced prompt replaces the whole system prompt, so the structured options
     // are dropped by Pi: the guidance has to be appended to that string instead.
     if (!promptOptions || promptOptions.forceSystemPrompt !== undefined) {
-      const guidance = [includeMapRule ? MAP_RULE : undefined, section].filter(Boolean).join("\n\n");
+      const guidance = [withMapRule ? MAP_RULE : undefined, section].filter(Boolean).join("\n\n");
       if (!guidance) return undefined;
       const base = typeof event?.systemPrompt === "string" ? event.systemPrompt : "";
-      log.warn("injection_mode", { mode: "system_prompt", hits: hits.length, section: Boolean(section), includeMapRule });
+      log.warn("injection_mode", { mode: "system_prompt", hits: hits.length, section: Boolean(section), includeMapRule: withMapRule });
       return { systemPrompt: base ? `${base}\n\n${guidance}` : guidance };
     }
-    if (includeMapRule) {
+    if (withMapRule) {
       const add = (list: string[] | undefined, rule: string) => (list ?? []).includes(rule) ? [...(list ?? [])] : [...(list ?? []), rule];
       promptOptions.promptGuidelines = add(promptOptions.promptGuidelines, MAP_RULE);
     }
     if (hits.length) {
       // Omit hits already delivered in this session (since last edit or
       // compaction) so recurring Trail pointers do not pile up in history.
-      const freshHits = hits.filter(hit => !state.deliveredHits.has(pointerText([hit])));
+      const hitKey = (hit: Hit) => deliveryKey(pointerText([hit]));
+      const freshHits = hits.filter(hit => !state.deliveredHits.has(hitKey(hit)));
       if (!freshHits.length) {
         log.debug("injection_mode", { mode: "structured", hits: hits.length, section: false, deduped: true });
         return undefined;
       }
-      for (const hit of freshHits) state.deliveredHits.add(pointerText([hit]));
+      const keys = freshHits.map(hitKey);
+      for (const key of keys) state.deliveredHits.add(key);
       const freshSection = `Starting points for this task (from the Trail code map):\n${pointerText(freshHits)}`;
       log.debug("injection_mode", { mode: "structured", hits: freshHits.length, section: true, deduped: freshHits.length < hits.length });
       return {
@@ -1580,20 +1611,39 @@ export function createTrailIntegration(options: Options) {
           customType: "trail-turn-context",
           content: freshSection,
           display: false,
+          details: { hits: keys },
         },
       };
     }
-    log.debug("injection_mode", { mode: "structured", hits: 0, section: Boolean(note) });
-    if (note) {
+    // One note per outage: it stays in context until retrieval works again.
+    const noteKey = note ? deliveryKey(note) : "";
+    const noteRepeated = Boolean(note) && state.deliveredNotes.has(noteKey);
+    log.debug("injection_mode", { mode: "structured", hits: 0, section: Boolean(note), deduped: noteRepeated });
+    if (note && !noteRepeated) {
+      state.deliveredNotes.add(noteKey);
       return {
         message: {
           customType: "trail-turn-context",
           content: note,
           display: false,
+          details: {},
         },
       };
     }
     return undefined;
+  };
+  /** Rebuild what was delivered from the messages still in context (reload, resume, `/tree`). */
+  const restoreDelivered = (ctx: any) => {
+    // Failure notes are not restored: the transcript does not show whether retrieval recovered since.
+    state.deliveredHits.clear(); state.deliveredNotes.clear();
+    for (const message of visibleMessages(ctx)) {
+      if (message.role === "toolResult" && !message.isError && (message.toolName === "edit" || message.toolName === "write")) {
+        state.deliveredHits.clear();
+      } else if (message.role === "custom" && message.customType === "trail-turn-context") {
+        for (const key of deliveredKeys(message, "hits")) state.deliveredHits.add(key);
+      }
+    }
+    log.debug("delivered_restored", { hits: state.deliveredHits.size });
   };
   const register = (pi: ExtensionAPI) => {
     if (!options.enabled) return;
@@ -1613,6 +1663,12 @@ export function createTrailIntegration(options: Options) {
       tool("trail_repo_map", "Show a compact graph-based repository map.", Type.Object({ max_dirs: Type.Optional(Type.Integer({ minimum: 1, maximum: 30 })) }), p => ["map", "--max-dirs", String(p.max_dirs ?? 16)], () => { if (state.initPending || !state.enabled || !state.root || !trusted(state.ctx)) return null; if (!state.repoMapShown) { state.repoMapShown = true; return null; } log.info("repo_map_capped", { root: state.root }); return "[trail] The repository map was already shown in this session. Use trail_find_code to search for the concept you need instead of re-orienting."; });
       if (!child) { tool("trail_refresh", "Rebuild the local Trail graph.", Type.Object({}), () => ["build"], undefined, { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }); tool("trail_blast_radius", "Find dependencies affected by the local diff.", Type.Object({ depth: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })) }), p => ["blast", "--depth", String(p.depth ?? 2)]); }
       return registered;
+    };
+    const registerAndActivateTools = (): void => {
+      const registeredNames = registerTools();
+      // Activate only newly registered trail_* tools in fallback mode so
+      // unrelated tools disabled at runtime are never re-enabled (#1749).
+      if (registeredNames.length > 0) activateLateFallbackTools(pi, registeredNames);
     };
     const trailToolReachable = (): boolean => {
       if (!state.toolsRegistered) return false;
@@ -1635,11 +1691,13 @@ export function createTrailIntegration(options: Options) {
       state.refresh = undefined; state.dirty = false; state.buildAttempted = false; state.warmed = false; state.coldAttempts = 0;
       state.root = ""; state.checkedCwd = ""; state.store = ""; state.dirtySignal = ""; state.pendingChildDirty = null; state.pendingParentDirty = null; state.tokenSavings = 0;
       state.nodeCount = 0; state.mapPaths = new Set(); state.mapDirs = new Set(["."]);
-      state.deliveredHits.clear(); state.repoMapShown = false; state.gate = freshGate();
+      restoreDelivered(ctx); state.repoMapShown = false; state.gate = freshGate();
       state.trailReads = 0; state.sourceReads = 0; state.enabled = false; state.initPending = true;
       // Provisional state while background startup runs so Pi's TUI is immediately
       // interactive even on slow filesystems (NFS) without flashing error-red (#1749).
       setState("syncing");
+      // The session's prompt already lists the tools. Until startup finishes, they say so.
+      if (promptHas(ctx, "tools")) registerAndActivateTools();
       const stale = () => state.generation !== generation;
       let initPromise!: Promise<void>;
       initPromise = (async () => {
@@ -1672,17 +1730,14 @@ export function createTrailIntegration(options: Options) {
             if (stale() || state.root !== root) { log.info("session_start_cancelled", { stage: "executable" }); return; }
             if (!executable) {
               state.initPending = false; state.enabled = false; setState("failed");
+              forgetPromptParts(ctx);
               log.info("session_start_exit", { decision: "unavailable" });
               return;
             }
           }
           state.enabled = true;
-          const registeredNames = registerTools();
-          // Activate only newly registered trail_* tools in fallback mode so
-          // unrelated tools disabled at runtime are never re-enabled (#1749).
-          if (registeredNames.length > 0) {
-            activateLateFallbackTools(pi, registeredNames);
-          }
+          registerAndActivateTools();
+          keepInPrompt(ctx, "tools");
           // Run savings restore and map warm-up concurrently with graph status so
           // slow NFS I/O never stalls tool registration or TUI readiness.
           const savingsPromise = initSavingsAsync(ctx, root, generation);
@@ -1706,6 +1761,7 @@ export function createTrailIntegration(options: Options) {
         } catch (error: any) {
           if (stale()) return;
           state.initPending = false; state.enabled = false; setState("failed");
+          forgetPromptParts(ctx);
           log.error("session_start_failed", error instanceof Error ? error : new Error(String(error)));
         }
       })().finally(() => {
@@ -1894,7 +1950,7 @@ export function createTrailIntegration(options: Options) {
             return inject(event, [], BUILD_NOTE);
           } else {
             finish("graph_absent");
-            return;
+            return inject(event, [], undefined, { includeMapRule: false });
           }
         }
       }
@@ -1953,6 +2009,7 @@ export function createTrailIntegration(options: Options) {
         if (!result) return;
         if (result.failure) { state.gate.active = false; finish(result.failure.decision, result.failure.diagnostic ? { diagnostic: result.failure.diagnostic } : {}); return inject(event, [], result.failure.note); }
         hits = result.hits;
+        state.deliveredNotes.clear();
       } catch (error: any) { if (!current()) return; state.gate.active = false; finish("ask_error"); return inject(event, [], `[trail] Retrieval failed: ${text(error?.message, 240) ?? "unknown error"}. Call trail_find_code (describe the concept, not an identifier) for the map answer; raw navigation is available if it returns nothing relevant.`); }
       // Still no map on disk (the seed found nothing, or this was never a
       // worktree): fail open rather than blocking navigation on a map we lack.
@@ -1975,11 +2032,14 @@ export function createTrailIntegration(options: Options) {
         state.gate.inFlightTrailIds.clear();
       }
     });
+    pi.on("session_tree", (_event: any, ctx: any) => restoreDelivered(ctx));
     pi.on("session_compact", () => {
-      state.deliveredHits.clear();
+      state.deliveredHits.clear(); state.deliveredNotes.clear();
       log.debug("session_compact_cleared_delivered_hits");
     });
-    pi.on("session_shutdown", () => {
+    pi.on("session_shutdown", (event: any) => {
+      // A reload keeps the session, and with it the rule and tools already in its prompt.
+      if (event?.reason !== "reload") forgetPromptParts(state.ctx);
       log.info("session_shutdown", { state: state.value, dirty: state.dirty, trailReads: state.trailReads, sourceReads: state.sourceReads, tokenSavings: state.tokenSavings });
       // Bump the generation so an in-flight startup init or refresh continuation
       // (resolving across a reload/quit) aborts instead of mutating state and

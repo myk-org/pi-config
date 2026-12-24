@@ -170,6 +170,8 @@ interface PeerConn {
   meta: WsHubConnectionMeta;
   sessionId: string | null;
   session?: WsHubSessionRecord | null;
+  /** Events before hello are logged once: a peer that never says hello can stream thousands. */
+  eventBeforeHelloLogged?: boolean;
 }
 
 interface ClientConn {
@@ -214,6 +216,8 @@ export interface WsHub {
   hasPeer(sessionId: string): boolean;
   isPeerConnected(sessionId: string): boolean;
   getPeerSessionIds(): string[];
+  /** Verify the per-connection secret delivered to a `/ws/peer` session's welcome frame. */
+  verifyPeerSessionSecret?(sessionId: string, secret: string): boolean;
   disconnectPeersByMachine(machineAlias: string, reason?: string): number;
   disconnectAllRemotePeers(reason?: string): number;
   handleHttpRoute(url: URL, req: IncomingMessage, res: ServerResponse, ctx: WsHubHttpContext): Promise<boolean>;
@@ -382,6 +386,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
 
   const handlers = new Map<WsHubDomain, WsHubDomainHandler>();
   const peers = new Map<string, PeerConn>();
+  const peerSessionSecrets = new Map<string, { connId: string; secret: string }>();
   const allPeerSockets = new Set<PeerConn>();
   const clients = new Set<ClientConn>();
   const hubPendingRpcs = new Map<string, HubPendingRpc>();
@@ -928,6 +933,14 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
             try { existing.ws.close(1000, "Replaced by newer connection"); } catch {}
           }
 
+          if (conn.sessionId && conn.sessionId !== msg.sessionId) {
+            const oldId = conn.sessionId;
+            const oldSecret = peerSessionSecrets.get(oldId);
+            if (oldSecret?.connId === conn.connId) {
+              peerSessionSecrets.delete(oldId);
+            }
+          }
+
           if (conn.sessionId && conn.sessionId !== msg.sessionId && peers.get(conn.sessionId) === conn) {
             const oldId = conn.sessionId;
             peers.delete(oldId);
@@ -941,6 +954,8 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
           conn.sessionId = msg.sessionId;
           conn.session = sessionRecord;
           peers.set(msg.sessionId, conn);
+          const sessionSecret = crypto.randomBytes(32).toString("base64url");
+          peerSessionSecrets.set(msg.sessionId, { connId: conn.connId, secret: sessionSecret });
           for (const handler of handlers.values()) {
             try {
               handler.onPeerHello?.(sessionRecord, meta);
@@ -959,6 +974,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
             role: "peer",
             sessionId: msg.sessionId,
             capabilities: getWelcomeCapabilities(msg.capabilities),
+            sessionSecret,
           });
           log.info("ws_hub_peer_registered", { sessionId: msg.sessionId, project: msg.project });
           break;
@@ -1009,7 +1025,10 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
 
         case "event": {
           if (!conn.sessionId) {
-            log.warn("ws_hub_peer_event_before_hello", { domain: msg.domain, event: msg.event });
+            if (!conn.eventBeforeHelloLogged) {
+              conn.eventBeforeHelloLogged = true;
+              log.warn("ws_hub_peer_event_before_hello", { domain: msg.domain, event: msg.event });
+            }
             break;
           }
           const handler = handlers.get(msg.domain);
@@ -1073,6 +1092,10 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
       conn.session = null;
       if (sessionId && peers.get(sessionId) === conn) {
         peers.delete(sessionId);
+        const secretEntry = peerSessionSecrets.get(sessionId);
+        if (secretEntry?.connId === conn.connId) {
+          peerSessionSecrets.delete(sessionId);
+        }
         failForwardedForTarget(sessionId, "peer_offline", `Peer session "${sessionId}" disconnected`);
         for (const handler of handlers.values()) {
           try {
@@ -1197,6 +1220,16 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     hasPeer: isPeerConnected,
     isPeerConnected,
     getPeerSessionIds: () => Array.from(peers.keys()),
+
+    verifyPeerSessionSecret(sessionId: string, secret: string): boolean {
+      const entry = peerSessionSecrets.get(sessionId);
+      if (!entry || typeof secret !== "string" || secret.length === 0) return false; // pragma: allowlist secret
+      const peer = peers.get(sessionId);
+      if (!peer || peer.connId !== entry.connId || peer.sessionId !== sessionId) return false;
+      const expected = Buffer.from(entry.secret, "utf8");
+      const actual = Buffer.from(secret, "utf8");
+      return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+    },
 
     disconnectPeersByMachine(machineAlias: string, reason = "Remote machine revoked or token rotated"): number {
       const safeReason =

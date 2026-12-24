@@ -142,7 +142,6 @@ function isProcessRunning(pid: number): boolean {
 
 function normalizeTask(t: any): Task {
 	const now = Date.now();
-	if (log.isDebugEnabled()) log.debug("task_normalized", { taskId: t.id, hasTelemetry: !!t.telemetry });
 	const { completionNote, completedBy, ...rest } = t ?? {};
 	return {
 		...rest,

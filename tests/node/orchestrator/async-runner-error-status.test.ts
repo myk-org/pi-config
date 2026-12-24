@@ -566,6 +566,12 @@ describe("async-runner sessionId and PI_WS_HOST resolution (#1893)", () => {
     assert.equal(url, "ws://host.containers.internal:19444/ws/client");
   });
 
+  it("resolvePiWsClientUrl turns a peer endpoint into the client endpoint", () => {
+    const dir = makeTempDir("async-runner-ws-peer-url-");
+    tempDirs.push(dir);
+    assert.equal(resolvePiWsClientUrl(dir, { PI_WS_URL: "ws://10.0.0.5:19555/ws/peer" }), "ws://10.0.0.5:19555/ws/client");
+  });
+
   it("resolvePiWsClientUrl prefers explicit PI_WS_URL over PI_WS_HOST", () => {
     const dir = makeTempDir("async-runner-ws-url-");
     tempDirs.push(dir);

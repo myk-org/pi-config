@@ -60,6 +60,7 @@ import {
   resolveBridgeSessionKey,
 } from "../shared/session-bridge.js";
 import type { TooltipContent } from "../shared/tui-tooltip.js";
+import { waitForMcpSettled } from "../shared/mcp-settle.js";
 import {
   clearSettingsCache,
   getPiWsHubToken,
@@ -1550,16 +1551,19 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     connectedClient.onWelcome((w) => {
       clearRespawnTimer();
       hubUsageCapability = Array.isArray(w.capabilities) && w.capabilities.includes("usage");
-      log.info("pi_ws_peer_connected", {
-        serverId: w.serverId,
-        sessionId: w.sessionId,
-        port,
-        bind,
-        usage: hubUsageCapability,
-      });
+      log.debug("pi_ws_usage_capability", { usage: hubUsageCapability });
       const syncedSessionId = w.sessionId || sessionId;
       if (syncedSessionId) syncedUsageEntryIds.delete(syncedSessionId);
       syncUsageForContext(lastCtx ?? ctx, "welcome");
+      log.info("pi_ws_peer_connected", { serverId: w.serverId, sessionId: w.sessionId, port, bind });
+      try {
+        pi.events?.emit("ws-hub:connected", {
+          sessionKey: bridgeSessionKey,
+          sessionId: w.sessionId,
+          serverId: w.serverId,
+          client: connectedClient,
+        });
+      } catch {}
       if (client === connectedClient && !disposed) {
         remoteHubDisconnected = false;
         syncRemoteHubStatusSlot(lastCtx ?? ctx);
@@ -1922,8 +1926,9 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       if (pendingNotice) {
         const capturedCtx = ctx;
         const capturedSessionId = noticeSid;
-        selfReloadContinuationTimer = setTimeout(() => {
+        selfReloadContinuationTimer = setTimeout(async () => {
           selfReloadContinuationTimer = null;
+          if (!disposed && pendingNotice.triggerTurn) await waitForMcpSettled(pi);
           if (disposed || !isLiveExtensionCtx(capturedCtx)) {
             log.debug("pi_ws_reload_notice_skipped_stale", {
               sessionId: capturedSessionId,

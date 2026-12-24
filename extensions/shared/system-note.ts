@@ -12,6 +12,7 @@
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "./logger.js";
+import { sendTrackedDelivery } from "./queued-deliveries.js";
 
 const log = createLogger("system-note");
 
@@ -39,7 +40,8 @@ export async function sendSystemNote(
 ): Promise<void> {
   const body = text.startsWith(SYSTEM_NOTE_MARKER) ? text : `${SYSTEM_NOTE_MARKER}\n${text}`;
   log.debug("send_system_note", { customType: options.customType, chars: body.length });
-  await pi.sendMessage(
+  await sendTrackedDelivery(
+    pi,
     {
       customType: options.customType,
       content: body,

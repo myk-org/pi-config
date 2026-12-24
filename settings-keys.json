@@ -994,6 +994,32 @@
     "max": 365,
     "group": "Cleanup"
   },
+  "logs_retention_days": {
+    "description": "Delete files in ~/.pi/logs not written for this many days (0 disables). An invalid value deletes nothing.",
+    "type": "int",
+    "env": "PI_LOGS_RETENTION_DAYS",
+    "default": 14,
+    "min": 0,
+    "max": 3650,
+    "global_only": true,
+    "group": "Cleanup"
+  },
+  "logs_max_size": {
+    "description": "Delete the oldest files in ~/.pi/logs until it is under this size. Accepts 2G, 2048M, 1.5G; a bare number is MB. '0' disables. An unparsable value deletes nothing.",
+    "type": "string",
+    "env": "PI_LOGS_MAX_SIZE",
+    "default": "2G",
+    "global_only": true,
+    "group": "Cleanup"
+  },
+  "log_max_file_size": {
+    "description": "Rotate a log file in ~/.pi/logs at this size, keeping one old copy. Accepts 50M, 1G; a bare number is MB. '0' disables. An unparsable value disables rotation.",
+    "type": "string",
+    "env": "PI_LOG_MAX_FILE_SIZE",
+    "default": "50M",
+    "global_only": true,
+    "group": "Cleanup"
+  },
   "settings_backup_count": {
     "description": "Previous versions of a settings file kept next to it before each write (0 disables backups)",
     "type": "int",
