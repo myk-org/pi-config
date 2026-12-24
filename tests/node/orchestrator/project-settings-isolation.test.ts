@@ -20,6 +20,8 @@ import {
   collectGuardedSettingsPaths,
   runGuardedTests,
   usesNodeImportTsx,
+  findLeftoverProcesses,
+  supportsPrivateNetwork,
 } from "../../../scripts/run-guarded-tests.mjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -714,5 +716,47 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
       assert.equal(exitCode, 1, `expected exit 1 when reload.flag is ${tc.name}`);
       assert.match(errOut, /mutated real \.pi\/run\/reload\.flag/);
     }
+  });
+
+  it("runs the command in a private network when the machine supports it", () => {
+    const seen: string[][] = [];
+    const run = (privateNetwork: boolean) => runGuardedTests(["fake-cmd", "arg"], {
+      cwd: makeTempDir("private-net-"),
+      env: { PATH: process.env.PATH },
+      guardedPaths: [],
+      daemonLockPaths: [],
+      reloadFlagPaths: [],
+      privateNetwork,
+      spawnSyncFn: (c: string, a: string[]) => { seen.push([c, ...a]); return { status: 0 } as any; },
+    });
+    assert.equal(run(true), 0);
+    assert.equal(run(false), 0);
+    assert.equal(seen[0]![0], "unshare");
+    assert.ok(seen[0]!.includes("--net"));
+    assert.deepEqual(seen[0]!.slice(-2), ["fake-cmd", "arg"]);
+    assert.deepEqual(seen[1], ["fake-cmd", "arg"]);
+  });
+
+  it("uses a private network only on Linux and only when the probe succeeds", () => {
+    const probe = (status: number | null) => (() => ({ status })) as any;
+    assert.equal(supportsPrivateNetwork("linux", probe(0)), true);
+    assert.equal(supportsPrivateNetwork("linux", probe(1)), false);
+    assert.equal(supportsPrivateNetwork("linux", probe(null)), false);
+    assert.equal(supportsPrivateNetwork("darwin", probe(0)), false);
+  });
+
+  it("finds only live processes that belong to the test workspace", () => {
+    const proc = makeTempDir("fake-proc-");
+    const add = (pid: string, home: string, cmdline: string) => {
+      mkdirSync(path.join(proc, pid));
+      writeFileSync(path.join(proc, pid, "environ"), `PATH=/bin\0HOME=${home}\0`);
+      writeFileSync(path.join(proc, pid, "cmdline"), cmdline);
+    };
+    add("900001", "/tmp/pi-test-iso-a/home", "node\0server.ts\0");
+    add("900002", "/tmp/pi-test-iso-ab/home", "node\0other-run.ts\0");
+    add("900003", "/home/user", "node\0real.ts\0");
+    add("900004", "/tmp/pi-test-iso-a/home", "");
+    assert.deepEqual(findLeftoverProcesses("/tmp/pi-test-iso-a", proc), [{ pid: 900001, command: "node server.ts" }]);
+    assert.deepEqual(findLeftoverProcesses("/tmp/pi-test-iso-a", path.join(proc, "missing")), []);
   });
 });

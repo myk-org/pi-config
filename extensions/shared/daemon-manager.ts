@@ -128,6 +128,14 @@ export interface SpawnOptions {
   resolveJiti?: () => string | undefined;
   /** Explicit remote-hub mode flag (skips local daemon spawn cleanly). */
   remoteHubMode?: boolean;
+  /** Override environment checked for test isolation (tests). */
+  testEnv?: NodeJS.ProcessEnv;
+  /** Override command runner (tests). */
+  exec?: (cmd: string) => void;
+}
+
+function isTestProcessEnv(env: NodeJS.ProcessEnv): boolean {
+  return Boolean(env.NODE_TEST_CONTEXT) || env.PI_TEST_ISOLATED === "1";
 }
 
 export function spawnDaemon(opts: SpawnOptions): void {
@@ -149,6 +157,13 @@ export function spawnDaemon(opts: SpawnOptions): void {
     return;
   }
 
+  // A daemon outlives the test that started it and keeps its port, so tests never start a real one.
+  if (isTestProcessEnv(opts.testEnv ?? process.env) || (!opts.exec && isTestProcessEnv(process.env))) {
+    log.warn("spawn_daemon_skipped_in_test_context", { serverScript: opts.serverScript });
+    opts.log(`spawn_daemon_skipped_in_test_context: ${opts.serverScript}`);
+    return;
+  }
+
   const nodeCmd = process.execPath;
   const serverArgs = `"${jitiPath}" "${serverPath}"${opts.extraArgs ? ` ${opts.extraArgs}` : ""}`;
   const cmd = `nohup "${nodeCmd}" ${serverArgs} > "${opts.logFile}" 2>&1 &`;
@@ -156,10 +171,8 @@ export function spawnDaemon(opts: SpawnOptions): void {
   log.info("spawning daemon script=%s jiti=%s", opts.serverScript, jitiPath);
 
   try {
-    execSync(cmd, {
-      stdio: "ignore",
-      env: { ...process.env, ...(opts.env || {}) },
-    });
+    if (opts.exec) opts.exec(cmd);
+    else execSync(cmd, { stdio: "ignore", env: { ...process.env, ...(opts.env || {}) } });
   } catch (e: any) {
     log.error("spawn error: %s", e.message);
     opts.log(`spawn error: ${e.message}`);
@@ -171,10 +184,6 @@ export interface KillDaemonOptions {
   env?: NodeJS.ProcessEnv;
   /** Override command runner (tests). */
   exec?: (cmd: string) => void;
-}
-
-function isTestProcessEnv(env: NodeJS.ProcessEnv): boolean {
-  return Boolean(env.NODE_TEST_CONTEXT) || env.PI_TEST_ISOLATED === "1";
 }
 
 export function killDaemon(
