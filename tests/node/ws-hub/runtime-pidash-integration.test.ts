@@ -938,12 +938,8 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
     assert.equal(daemons.pidash.bind, "0.0.0.0");
   });
 
-  /** Port of an in-process hub, so these tests never probe or start one on the user's real ports. */
-  async function startLocalHubPort(dir: string): Promise<number> {
-    const hub = await startPiWsServer({ port: 0, bind: "127.0.0.1", lockfilePath: path.join(dir, "pi-ws-server.lock") });
-    cleanups.push(() => hub.stop());
-    return hub.port;
-  }
+  /** Nothing listens here, so these tests open no server and never reach the user's PiDash. */
+  const CLOSED_PORT = 1;
 
   it("registerPidash prefers explicit pi_ws_bind over legacy pidash_bind when spawning", async () => {
     const dir = makeTmpDir("pidash-bind-precedence-");
@@ -962,9 +958,8 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
 
     const spawns: Array<{ port: number; bind: string }> = [];
     const { pi, handlers } = createBarePidashPi();
-    const port = await startLocalHubPort(dir);
     registerPidash(pi, {
-      port,
+      port: CLOSED_PORT,
       host: "127.0.0.1",
       probeHealthDetailsFn: async () => ({ running: false, bind: null }),
       spawnDaemonFn: (port, bind) => { spawns.push({ port, bind }); },
@@ -986,7 +981,7 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
       await fn({ reason: "startup" }, ctx);
     }
     await waitUntil(() => spawns.length === 1, "pidash spawned with pi_ws_bind");
-    assert.deepEqual(spawns, [{ port, bind: "0.0.0.0" }]);
+    assert.deepEqual(spawns, [{ port: CLOSED_PORT, bind: "0.0.0.0" }]);
   });
 
   it("restarts pidash daemon when pi_ws_port changes in settings", async () => {
@@ -1004,7 +999,7 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
     let spawns = 0;
     const { pi, events, handlers } = createBarePidashPi();
     registerPidash(pi, {
-      port: await startLocalHubPort(dir),
+      port: CLOSED_PORT,
       host: "127.0.0.1",
       settingsDebounceMs: 10,
       restartWaitMs: 10,

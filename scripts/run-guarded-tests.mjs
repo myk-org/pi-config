@@ -482,6 +482,14 @@ export function supportsPrivateNetwork(platform = process.platform, spawn = spaw
   return probe.status === 0;
 }
 
+/** Say which protections this machine cannot give, so nobody relies on them. */
+function reportReducedIsolation(stderr) {
+  const missing = ["no private network: tests could reach real ports (needs Linux with unshare, ip, setpriv and user namespaces)"];
+  if (!fs.existsSync("/proc/self/environ")) missing.push("no /proc: a process left behind by a test is not detected");
+  log.warn("guarded_tests_reduced_isolation", { platform: process.platform, missing });
+  for (const line of missing) stderr.write(`run-guarded-tests: warning: ${line}\n`);
+}
+
 /** Find live processes whose environment points into `isoRoot`: only a test can have started them. */
 export function findLeftoverProcesses(isoRoot, procDir = "/proc") {
   let pids;
@@ -505,16 +513,16 @@ export function findLeftoverProcesses(isoRoot, procDir = "/proc") {
 }
 
 /** Stop what the tests left running. A process that ends on its own within the grace time is no leak. */
-function stopLeftoverProcesses(isoRoot, graceMs = 2000) {
+function stopLeftoverProcesses(isoRoot, { graceMs = 2000, find = findLeftoverProcesses, kill = process.kill } = {}) {
   const deadline = Date.now() + graceMs;
-  let left = findLeftoverProcesses(isoRoot);
+  let left = find(isoRoot);
   while (left.length > 0 && Date.now() < deadline) {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
-    left = findLeftoverProcesses(isoRoot);
+    left = find(isoRoot);
   }
   for (const { pid } of left) {
     try {
-      process.kill(pid, "SIGKILL");
+      kill(pid, "SIGKILL");
     } catch {
       // Already gone.
     }
@@ -589,10 +597,10 @@ export function runGuardedTests(argv, options = {}) {
     const childEnv = buildGuardedEnv(env, isolation);
     autoAfkFile = !env.PI_AFK_FILE?.trim() ? childEnv.PI_AFK_FILE : null;
     const privateNetwork = options.privateNetwork ?? (spawn === spawnSync && supportsPrivateNetwork());
-    if (!privateNetwork) log.debug("guarded_tests_without_private_network", { platform: process.platform });
+    if (!privateNetwork && spawn === spawnSync) reportReducedIsolation(stderr);
     const [runCmd, runArgs] = privateNetwork ? ["unshare", [...PRIVATE_NETWORK_PREFIX, cmd, ...args]] : [cmd, args];
     result = spawn(runCmd, runArgs, { cwd, env: childEnv, stdio: options.stdio ?? "inherit" });
-    leftovers = stopLeftoverProcesses(isolation.isoRoot, options.leftoverGraceMs);
+    leftovers = stopLeftoverProcesses(isolation.isoRoot, options.leftovers);
   } finally {
     if (autoAfkFile) {
       try {

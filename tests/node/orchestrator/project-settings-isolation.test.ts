@@ -737,12 +737,38 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     assert.deepEqual(seen[1], ["fake-cmd", "arg"]);
   });
 
-  it("uses a private network only on Linux and only when the probe succeeds", () => {
-    const probe = (status: number | null) => (() => ({ status })) as any;
-    assert.equal(supportsPrivateNetwork("linux", probe(0)), true);
-    assert.equal(supportsPrivateNetwork("linux", probe(1)), false);
-    assert.equal(supportsPrivateNetwork("linux", probe(null)), false);
-    assert.equal(supportsPrivateNetwork("darwin", probe(0)), false);
+  const networkProbe = (status: number | null) => (() => ({ status })) as any;
+
+  it("uses no private network outside Linux", () => {
+    assert.equal(supportsPrivateNetwork("darwin", networkProbe(0)), false);
+  });
+
+  it("follows the probe result on Linux", () => {
+    assert.equal(supportsPrivateNetwork("linux", networkProbe(0)), true);
+    assert.equal(supportsPrivateNetwork("linux", networkProbe(1)), false);
+    assert.equal(supportsPrivateNetwork("linux", networkProbe(null)), false);
+  });
+
+  it("stops a process the tests left behind, then fails the run", () => {
+    const killed: Array<[number, string]> = [];
+    let errOut = "";
+    const exitCode = runGuardedTests(["fake-cmd"], {
+      cwd: makeTempDir("leftover-"),
+      env: { PATH: process.env.PATH },
+      guardedPaths: [],
+      daemonLockPaths: [],
+      reloadFlagPaths: [],
+      stderr: { write: (s: string) => { errOut += s; return true; } },
+      spawnSyncFn: () => ({ status: 0 }) as any,
+      leftovers: {
+        graceMs: 0,
+        find: () => [{ pid: 900001, command: "node server.ts" }],
+        kill: (pid: number, signal: string) => { killed.push([pid, signal]); },
+      },
+    });
+    assert.equal(exitCode, 1);
+    assert.deepEqual(killed, [[900001, "SIGKILL"]]);
+    assert.match(errOut, /left process[\s\S]*900001: node server\.ts/);
   });
 
   it("finds only live processes that belong to the test workspace", () => {

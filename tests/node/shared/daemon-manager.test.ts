@@ -226,15 +226,19 @@ describe("spawnDaemon", () => {
     }
   });
 
-  it("skips an injected runner under a test env and runs it otherwise", () => {
+  it("skips an injected runner under a test env", () => {
     const cmds: string[] = [];
     const exec = (cmd: string) => { cmds.push(cmd); };
     spawnWith({ testEnv: { NODE_TEST_CONTEXT: "child-v8" }, exec });
     spawnWith({ testEnv: { PI_TEST_ISOLATED: "1" }, exec });
     assert.deepEqual(cmds, []);
-    spawnWith({ testEnv: {}, exec });
+  });
+
+  it("runs an injected runner outside a test env", () => {
+    const cmds: string[] = [];
+    spawnWith({ testEnv: {}, exec: (cmd) => { cmds.push(cmd); } });
     assert.equal(cmds.length, 1);
-    assert.match(cmds[0]!, /jiti-cli\.mjs" ".*scripts\/pi-ws-server\.ts"/);
+    assert.match(cmds[0]!, /jiti-cli\.mjs" ".*scripts[\\/]pi-ws-server\.ts"/);
   });
 });
 
