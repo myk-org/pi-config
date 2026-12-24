@@ -948,6 +948,12 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
     }
 
     if (url.pathname === "/api/sessions") {
+      // Strict GET-only policy: any other method must fail closed with 405 (matches pidash-api).
+      if (req.method !== "GET") {
+        res.writeHead(405, { "Content-Type": "application/json", Allow: "GET" });
+        res.end(JSON.stringify({ error: "Method Not Allowed: only GET is supported" }));
+        return;
+      }
       const isLocal = checkLocalClient(req.socket?.remoteAddress, listenAddress, req.socket?.localAddress);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
