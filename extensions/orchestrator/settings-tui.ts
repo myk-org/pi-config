@@ -101,6 +101,7 @@ import {
   PickerSubmenu,
   AgentOverridesSubmenu,
   StringListSubmenu,
+  ModelListSubmenu,
   SelectSubmenu,
 } from "./settings-tui-submenus.js";
 
@@ -634,6 +635,10 @@ export function buildCategoryItems(
               ? (raw[key] as string[]).filter((e): e is string => typeof e === "string")
               : [];
             log.debug("settings_string_list_open", key, editScope, scopeList.length);
+            if (key === "backup_models") {
+              const { providers, models } = resolvePmInfo();
+              return new ModelListSubmenu("Backup models", scopeList, providers, models, theme, done);
+            }
             const listTitle =
               key === "restricted_folders"
                 ? `${key} — folders`

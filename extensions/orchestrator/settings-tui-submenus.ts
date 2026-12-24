@@ -14,6 +14,7 @@ import {
   fuzzyFilter,
 } from "@earendil-works/pi-tui";
 import type { Component } from "@earendil-works/pi-tui";
+import { parseAdvisorModelSpec } from "./project-settings.js";
 import type { AgentOverrideEntry, AgentOverrides, SettingsKeyDef } from "./project-settings.js";
 import { createLogger } from "../shared/logger.js";
 import { isThinkingLevel, THINKING_LEVELS } from "../shared/thinking-levels.js";
@@ -833,4 +834,144 @@ export class StringListSubmenu implements Component {
   }
 
   invalidate(): void {}
+}
+
+// ── Model list submenu (backup_models) ──────────────────────────────
+
+const MODEL_REF_HINT = "Enter provider/model-id (e.g. google/gemini-2.5-flash)";
+
+/**
+ * Edits an ordered list of `provider/model-id` entries. Enter on an entry (or on the trailing
+ * "add" row) opens the provider picker, then the model picker of that provider. `d` deletes,
+ * Esc commits the list (done receives JSON). Any other reference can still be typed.
+ */
+export class ModelListSubmenu implements Component {
+  private entries: string[];
+  private dirty = false;
+  private selectedIndex = 0;
+  private error = "";
+  private active: InputSubmenu | PickerSubmenu | null = null;
+
+  constructor(
+    private readonly label: string,
+    currentEntries: string[],
+    private readonly providers: SelectItem[],
+    private readonly models: SelectItem[],
+    private readonly theme: Theme,
+    private readonly done: (value?: string) => void,
+  ) {
+    this.entries = [...currentEntries];
+  }
+
+  render(width: number): string[] {
+    if (this.active) return this.active.render(width);
+    const t = this.theme;
+    const row = (text: string, index: number, color: "text" | "dim"): string => {
+      const selected = index === this.selectedIndex;
+      return truncateToWidth(`  ${selected ? t.fg("accent", "❯") : " "} ${t.fg(selected ? "accent" : color, text)}`, width);
+    };
+    const lines: string[] = [
+      truncateToWidth(`  ${t.fg("accent", t.bold(this.label))}`, width),
+      truncateToWidth(`  ${t.fg("dim", "Tried in this order. Add as many as you need.")}`, width),
+      "",
+      ...this.entries.map((entry, i) => row(`${i + 1}. ${entry}`, i, "text")),
+      row("＋ add model", this.entries.length, "dim"),
+    ];
+    if (this.error) lines.push("", truncateToWidth(`  ${t.fg("error", `⚠ ${this.error}`)}`, width));
+    lines.push("", ...wrapFooterHints("↑↓ navigate · Enter change/add · d delete · Esc save & close", width, { style: (s) => t.fg("dim", s) }));
+    return lines;
+  }
+
+  handleInput(data: string): void {
+    if (this.active) {
+      this.active.handleInput(data);
+      return;
+    }
+    this.error = "";
+    const rowCount = this.entries.length + 1;
+    if (matchesKey(data, Key.escape)) {
+      // Without edits nothing is written.
+      this.done(this.dirty ? JSON.stringify(this.entries) : undefined);
+    } else if (matchesKey(data, Key.up)) {
+      this.selectedIndex = (this.selectedIndex - 1 + rowCount) % rowCount;
+    } else if (matchesKey(data, Key.down)) {
+      this.selectedIndex = (this.selectedIndex + 1) % rowCount;
+    } else if (matchesKey(data, Key.enter)) {
+      this.pickProvider();
+    } else if (data === "d" && this.selectedIndex < this.entries.length) {
+      this.entries.splice(this.selectedIndex, 1);
+      this.dirty = true;
+    }
+  }
+
+  /** The entry being changed, or null when a new one is added. */
+  private get current(): { provider: string; model: string } | null {
+    return parseAdvisorModelSpec(this.entries[this.selectedIndex] ?? "");
+  }
+
+  private pickProvider(): void {
+    if (this.providers.length === 0) {
+      this.active = new InputSubmenu(this.label, this.entries[this.selectedIndex] ?? "", MODEL_REF_HINT, this.theme, (val) => this.commit(val));
+      return;
+    }
+    this.active = new PickerSubmenu(
+      "Select provider for the backup model",
+      this.providers,
+      this.theme,
+      (val) => {
+        const isProvider = val !== undefined
+          && (val === this.current?.provider || this.providers.some((p) => p.value === val));
+        if (isProvider) this.pickModel(val);
+        else this.commit(val); // cancelled, or a full reference was typed
+      },
+      this.current?.provider ?? "",
+      {
+        label: "(type provider/model-id…)",
+        description: "Enter a model that is not in the list",
+        hint: MODEL_REF_HINT,
+        initialValue: this.entries[this.selectedIndex] ?? "",
+      },
+    );
+  }
+
+  private pickModel(provider: string): void {
+    const configured = this.current?.provider === provider ? this.current.model : "";
+    this.active = new PickerSubmenu(
+      `Select ${provider} model`,
+      this.models.filter((m) => m.description === provider),
+      this.theme,
+      (val) => {
+        if (val === undefined) this.pickProvider();
+        else this.commit(`${provider}/${val}`);
+      },
+      configured,
+    );
+  }
+
+  private commit(val: string | undefined): void {
+    this.active = null;
+    const typed = val?.trim() ?? "";
+    if (!typed) return;
+    const spec = parseAdvisorModelSpec(typed);
+    if (!spec) {
+      this.error = `"${typed}" is not a provider/model-id`;
+      return;
+    }
+    const entry = `${spec.provider}/${spec.model}`;
+    const existing = this.entries.indexOf(entry);
+    if (existing === this.selectedIndex) return;
+    if (existing >= 0) {
+      this.error = `${entry} is already in the list`;
+      return;
+    }
+    const adding = this.selectedIndex === this.entries.length;
+    this.entries[this.selectedIndex] = entry;
+    this.dirty = true;
+    // Stay on the "add" row, so the next model is one Enter away.
+    if (adding) this.selectedIndex = this.entries.length;
+  }
+
+  invalidate(): void {
+    this.active?.invalidate();
+  }
 }
