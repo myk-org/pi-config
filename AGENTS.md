@@ -15,7 +15,8 @@
   `node scripts/run-guarded-tests.mjs node --import tsx --test --test-concurrency=4 "packages/pi-docsite/tests/js/**/*.test.ts"`
 - Node tests (guarded — ephemeral `HOME`/`XDG_*` incl. `0o700` `XDG_RUNTIME_DIR`/`PI_CONFIG_DIR`/`TMPDIR`,
   `PI_TEST_ISOLATED=1`, scrubbed `PI_WS_*`/`PI_STATUSPAGE_*`/`PI_COMS_*`/`PI_PEER_*`/`PI_PIDASH_*`/`PI_PIDIFF_*`/`REX_*`,
-  `pkill`/`killall`/`rex` exit-126 shims, and real settings/daemon PID/`reload.flag` tripwires):
+  exit-126 shims for real tools (`pkill`, `podman`, `gh`, `pi`, `ssh`, …), a private network on Linux, a leftover-process check,
+  and real settings/daemon PID/`reload.flag` tripwires). Unit tests MUST NEVER use a real resource (port, process, file, service, account):
   `node scripts/run-guarded-tests.mjs node --import tsx --test --test-concurrency=4 "tests/node/**/*.test.ts"`
 - Sidecar TS tests (required for `extensions/{providers,shared}/`):
   `node scripts/run-guarded-tests.mjs node --import tsx --test --test-concurrency=4 "packages/pi-sidecar/tests/test_ts/*.test.ts"`

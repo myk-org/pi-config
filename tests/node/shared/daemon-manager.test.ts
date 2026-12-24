@@ -205,6 +205,41 @@ describe("spawnDaemon", () => {
     assert.ok(logs.some((m) => m.includes("jiti-cli.mjs not found")));
     assert.ok(!logs.some((m) => m.startsWith("spawning daemon:")));
   });
+
+  function spawnWith(opts: { testEnv?: NodeJS.ProcessEnv; exec?: (cmd: string) => void }): string[] {
+    const logs: string[] = [];
+    spawnDaemon({
+      serverScript: "pi-ws-server.ts",
+      logFile: join(tmpdir(), "spawn-guard-test.log"),
+      log: (msg) => logs.push(msg),
+      resolveJiti: () => "/fake/jiti-cli.mjs",
+      ...opts,
+    });
+    return logs;
+  }
+
+  it("never starts a real daemon inside a test process, even with an empty env override", () => {
+    for (const testEnv of [undefined, {}]) {
+      const logs = spawnWith({ testEnv });
+      assert.ok(logs.some((m) => m.includes("spawn_daemon_skipped_in_test_context")));
+      assert.ok(!logs.some((m) => m.startsWith("spawning daemon:")));
+    }
+  });
+
+  it("skips an injected runner under a test env", () => {
+    const cmds: string[] = [];
+    const exec = (cmd: string) => { cmds.push(cmd); };
+    spawnWith({ testEnv: { NODE_TEST_CONTEXT: "child-v8" }, exec });
+    spawnWith({ testEnv: { PI_TEST_ISOLATED: "1" }, exec });
+    assert.deepEqual(cmds, []);
+  });
+
+  it("runs an injected runner outside a test env", () => {
+    const cmds: string[] = [];
+    spawnWith({ testEnv: {}, exec: (cmd) => { cmds.push(cmd); } });
+    assert.equal(cmds.length, 1);
+    assert.match(cmds[0]!, /jiti-cli\.mjs" ".*scripts[\\/]pi-ws-server\.ts"/);
+  });
 });
 
 describe("killDaemon", () => {

@@ -7,7 +7,8 @@
  * workspace with `pkill`/`killall`/`rex` blocker shims, snapshots real project & global
  * `pi-config-settings.{json,jsonc}`, host daemon lockfiles/PIDs, and `.pi/run/reload.flag`
  * before and after running the target command, and fails loudly if any unit test violates
- * host isolation.
+ * host isolation. On Linux the command also runs in a private network (no real port or
+ * outside host is reachable), and a process a test leaves behind is stopped and fails the run.
  *
  * Usage:
  *   node scripts/run-guarded-tests.mjs <command> [args...]
@@ -89,7 +90,14 @@ export const STRIP_ENV_PREFIXES = Object.freeze([
   "REX_",
 ]);
 
-export const BLOCKED_SHIM_COMMANDS = Object.freeze(["pkill", "killall", "rex"]);
+/** Tools that reach real processes, containers, accounts, other machines or the desktop. */
+export const BLOCKED_SHIM_COMMANDS = Object.freeze([
+  "pkill", "killall", "rex",
+  "podman", "docker", "systemctl",
+  "pi", "claude", "gh", "qodo",
+  "ssh", "scp", "rsync",
+  "notify-send", "xdg-open", "tmux",
+]);
 
 export const DAEMON_LOCKFILE_NAMES = Object.freeze([
   "pi-ws-server.lock",
@@ -461,6 +469,67 @@ function installMissingUiDependencies(cwd, args, spawn, env, isolation) {
   return result.status === 0;
 }
 
+/** Brings up loopback inside the new network, then drops the extra rights before running the command. */
+const PRIVATE_NETWORK_PREFIX = Object.freeze([
+  "--user", "--map-current-user", "--net", "--keep-caps",
+  "sh", "-c", 'ip link set lo up && exec setpriv --inh-caps=-all --ambient-caps=-all "$@"', "sh",
+]);
+
+/** Return true when this machine lets the current user run a command in a private network. */
+export function supportsPrivateNetwork(platform = process.platform, spawn = spawnSync) {
+  if (platform !== "linux") return false;
+  const probe = spawn("unshare", [...PRIVATE_NETWORK_PREFIX, "true"], { stdio: "ignore", timeout: 5000 });
+  return probe.status === 0;
+}
+
+/** Say which protections this machine cannot give, so nobody relies on them. */
+function reportReducedIsolation(stderr) {
+  const missing = ["no private network: tests could reach real ports (needs Linux with unshare, ip, setpriv and user namespaces)"];
+  if (!fs.existsSync("/proc/self/environ")) missing.push("no /proc: a process left behind by a test is not detected");
+  log.warn("guarded_tests_reduced_isolation", { platform: process.platform, missing });
+  for (const line of missing) stderr.write(`run-guarded-tests: warning: ${line}\n`);
+}
+
+/** Find live processes whose environment points into `isoRoot`: only a test can have started them. */
+export function findLeftoverProcesses(isoRoot, procDir = "/proc") {
+  let pids;
+  try {
+    pids = fs.readdirSync(procDir).filter((name) => /^\d+$/.test(name) && Number(name) !== process.pid);
+  } catch {
+    return []; // No /proc on this platform.
+  }
+  const found = [];
+  for (const pid of pids) {
+    try {
+      const vars = fs.readFileSync(path.join(procDir, pid, "environ"), "utf8").split("\0");
+      if (!vars.some((entry) => entry.slice(entry.indexOf("=") + 1).startsWith(`${isoRoot}${path.sep}`))) continue;
+      const command = fs.readFileSync(path.join(procDir, pid, "cmdline"), "utf8").replaceAll("\0", " ").trim();
+      if (command) found.push({ pid: Number(pid), command }); // A zombie has no command line.
+    } catch {
+      // The process ended, or belongs to another user.
+    }
+  }
+  return found;
+}
+
+/** Stop what the tests left running. A process that ends on its own within the grace time is no leak. */
+function stopLeftoverProcesses(isoRoot, { graceMs = 2000, find = findLeftoverProcesses, kill = process.kill } = {}) {
+  const deadline = Date.now() + graceMs;
+  let left = find(isoRoot);
+  while (left.length > 0 && Date.now() < deadline) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    left = find(isoRoot);
+  }
+  for (const { pid } of left) {
+    try {
+      kill(pid, "SIGKILL");
+    } catch {
+      // Already gone.
+    }
+  }
+  return left;
+}
+
 /** Execute `<cmd> [...args]` with isolated env and fail if any host tripwire fires. */
 export function runGuardedTests(argv, options = {}) {
   const cwd = options.cwd ?? process.cwd();
@@ -518,6 +587,7 @@ export function runGuardedTests(argv, options = {}) {
 
   let autoAfkFile = null;
   let result;
+  let leftovers = [];
   try {
     if (!installMissingUiDependencies(cwd, args, spawn, env, isolation)) {
       log.error("guarded_tests_ui_dependencies_failed", { cwd });
@@ -526,7 +596,11 @@ export function runGuardedTests(argv, options = {}) {
     }
     const childEnv = buildGuardedEnv(env, isolation);
     autoAfkFile = !env.PI_AFK_FILE?.trim() ? childEnv.PI_AFK_FILE : null;
-    result = spawn(cmd, args, { cwd, env: childEnv, stdio: options.stdio ?? "inherit" });
+    const privateNetwork = options.privateNetwork ?? (spawn === spawnSync && supportsPrivateNetwork());
+    if (!privateNetwork && spawn === spawnSync && options.privateNetwork === undefined) reportReducedIsolation(stderr);
+    const [runCmd, runArgs] = privateNetwork ? ["unshare", [...PRIVATE_NETWORK_PREFIX, cmd, ...args]] : [cmd, args];
+    result = spawn(runCmd, runArgs, { cwd, env: childEnv, stdio: options.stdio ?? "inherit" });
+    leftovers = stopLeftoverProcesses(isolation.isoRoot, options.leftovers);
   } finally {
     if (autoAfkFile) {
       try {
@@ -574,6 +648,15 @@ export function runGuardedTests(argv, options = {}) {
     stderr.write("ERROR: unit tests mutated real .pi/run/reload.flag!\n");
     for (const item of reloadFlagChanges) {
       stderr.write(`  ${item.path}: ${item.before} -> ${item.after}\n`);
+    }
+  }
+
+  if (leftovers.length > 0) {
+    tripwireTripped = true;
+    log.error("guarded_tests_leftover_processes", { leftovers });
+    stderr.write("ERROR: unit tests left process(es) running (now stopped)!\n");
+    for (const { pid, command } of leftovers) {
+      stderr.write(`  ${pid}: ${command.slice(0, 300)}\n`);
     }
   }
 
