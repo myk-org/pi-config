@@ -147,6 +147,13 @@ afterEach(() => {
   }
 });
 
+/** A Rex server with several sessions, where Rex cannot pick one itself. */
+const listSessions: RexRunner = async () => ({
+  exitCode: 0,
+  stdout: JSON.stringify({ sessions: [{ session_id: "session:own", label: "work" }, { session_id: "session:peers", label: "pi-peers" }] }),
+  stderr: "",
+});
+
 describe("Rex-only remote machine schema", () => {
   it("omits remote_machine_backend from settings-keys.json", () => {
     assert.equal("remote_machine_backend" in SETTINGS_KEYS, false);
@@ -674,6 +681,18 @@ describe("Rex transport operations", () => {
     assert.deepEqual(seenArgs, ["-S", "ssh://dev@10.0.0.42", "cp", "-r", "/tmp/a", "/tmp/b", ":/home/dev/ws"]);
   });
 
+  it("does not open a forward when the remote sessions cannot be listed", async () => {
+    let spawned = false;
+    const forward = startRexForwardShare(makeMachine({ backend: "podman" }), 19192, {
+      spawnForward: () => {
+        spawned = true;
+        throw new Error("not expected");
+      },
+    }, { runRex: async () => ({ exitCode: 1, stdout: "", stderr: "no route to host" }) });
+    await assert.rejects(forward, /no route to host/);
+    assert.equal(spawned, false);
+  });
+
   it("starts rex forward share producing direct plus container host-gateway URLs", async () => {
     const machine = makeMachine({ backend: "podman" });
     let killed = false;
@@ -692,8 +711,10 @@ describe("Rex transport operations", () => {
         });
         return child;
       },
-    });
-    assert.deepEqual(seenArgs, ["-S", "ssh://dev@10.0.0.42", "forward", "share", "--bind", "*", "http://127.0.0.1:19192"]);
+    }, { runRex: listSessions });
+    assert.deepEqual(seenArgs, [
+      "-S", "ssh://dev@10.0.0.42", "forward", "share", "--session", "session:peers", "--bind", "*", "http://127.0.0.1:19192",
+    ]);
     assert.equal(handle.wsPeerUrl, "ws://10.0.0.42:45123/ws/peer");
     assert.equal(handle.containerWsPeerUrl, "ws://host.containers.internal:45123/ws/peer");
     assert.equal(handle.containerProbeUrl, "http://host.containers.internal:45123/api/health");
@@ -3196,7 +3217,7 @@ describe("Remote Podman peer directory teardown cleanup (#2004)", () => {
         });
         return child;
       },
-    });
+    }, { runRex: listSessions });
     try {
       const targetUrl = seenArgs[seenArgs.length - 1] ?? "";
       assert.match(targetUrl, /^http:\/\/127\.0\.0\.1:\d+$/);

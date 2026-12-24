@@ -3474,7 +3474,9 @@ export interface StartRexForwardOptions {
 
 /**
  * Open a reverse hub tunnel on a remote Rex server via:
- *   `rex -S ssh://<target> forward share --bind <bindAddress> http://127.0.0.1:<port>`
+ *   `rex -S ssh://<target> forward share --session <pi-peers> --bind <bindAddress> http://127.0.0.1:<port>`
+ *
+ * The session is always named: Rex refuses to pick one when the machine has several (#2106).
  *
  * When `opts.allowedBearerToken` is supplied (required for `--bind '*'`), fronts the local
  * `pi-ws-server` with `createScopedRexHubProxy` so remote network clients can NEVER gain
@@ -3506,6 +3508,10 @@ export async function startRexForwardShare(
     );
   }
 
+  // Forwards are also reopened long after the first one, so the cached session may be gone.
+  const session = await ensureRexPeersSession(machine, { ...deps, forceRefresh: true });
+  if (!session.ok) throw new Error(session.error);
+
   let scopedProxy: ScopedRexHubProxyHandle | null = null;
   let forwardTargetPort = localHubPort;
   if (bearerToken || verifyBearerToken) {
@@ -3521,7 +3527,7 @@ export async function startRexForwardShare(
   const forwardTargetHost = scopedProxy ? "127.0.0.1" : localHost;
   const formattedForwardHost = forwardTargetHost.includes(":") ? `[${forwardTargetHost}]` : forwardTargetHost;
   const localUrl = `http://${formattedForwardHost}:${forwardTargetPort}`;
-  const args = ["-S", serverTarget, "forward", "share", "--bind", bindAddress, localUrl];
+  const args = ["-S", serverTarget, "forward", "share", "--session", session.sessionId, "--bind", bindAddress, localUrl];
   const displayCmd = formatRexCommand(bin, args);
   const timeoutMs = opts.timeoutMs ?? deps.timeoutMs ?? 15_000;
   const idShim = createRexIdentityFileEnv(machine, deps.env);
