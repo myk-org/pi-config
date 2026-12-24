@@ -624,6 +624,32 @@ describe("Trail non-blocking startup, fail-open syncing, and -- option terminato
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  /** Reload a session while its startup probe is held back, and return the new runtime. */
+  async function reloadWhileStarting(root: string, executableBefore: boolean): Promise<ReturnType<typeof register>> {
+    const c = ctx(root);
+    const before = register({ worktree: () => root, executable: async () => executableBefore, graph: async () => "fresh" });
+    await start(before, c);
+    await before.handlers.get("session_shutdown")![0]({ reason: "reload" }, c);
+    const gate = deferred<boolean>();
+    const after = register({ worktree: () => root, executable: () => gate.promise, graph: async () => "fresh" });
+    await after.handlers.get("session_start")![0]({ reason: "reload" }, c);
+    return after;
+  }
+
+  it("keeps the tools registered while a reloaded session is still syncing", async () => {
+    const root = mapRoot([{ id: "a", name: "a", path: "src/a.ts" }]);
+    try {
+      assert.ok((await reloadWhileStarting(root, true)).tools.has("trail_find_code"));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("registers no tools early when the session had none", async () => {
+    const root = mapRoot([{ id: "a", name: "a", path: "src/a.ts" }]);
+    try {
+      assert.equal((await reloadWhileStarting(root, false)).tools.size, 0);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("keeps the map rule in the prompt when the map disappears", async () => {
     let status = "fresh";
     const r = register({ graph: async () => status, results: [hit()] });

@@ -388,18 +388,28 @@ export function classifyToolUse(name: unknown, input?: any): "trail" | "source" 
 }
 const MAP_RULE = "This project has a Trail code map. Start every code exploration with trail_find_code (describe the concept, not an identifier) before read/grep/find/glob or shell searches; it returns ranked file:line hits with source inlined.";
 /**
- * Sessions whose prompt already carries MAP_RULE. Dropping it for one turn (a reload, a sync, a
- * missing map) and adding it back changes the system prompt twice and misses the whole prompt
- * cache each time (#2089). On `globalThis` because `/reload` re-evaluates this module.
+ * What each session's prompt already carries: MAP_RULE and the trail_* tools. Dropping one for a
+ * turn (a reload, a sync, a missing map) and adding it back changes the prompt twice and misses
+ * the whole prompt cache each time (#2089). On `globalThis` because `/reload` re-evaluates this
+ * module.
  */
-const RULE_SESSIONS_SYMBOL = Symbol.for("pi-config.trailRuleSessions");
-function ruleSessions(): Set<string> {
-  const host = globalThis as { [RULE_SESSIONS_SYMBOL]?: Set<string> };
-  return (host[RULE_SESSIONS_SYMBOL] ??= new Set());
+type PromptPart = "rule" | "tools";
+const PROMPT_PARTS_SYMBOL = Symbol.for("pi-config.trailPromptParts");
+function promptParts(): Map<string, Set<PromptPart>> {
+  const host = globalThis as { [PROMPT_PARTS_SYMBOL]?: Map<string, Set<PromptPart>> };
+  return (host[PROMPT_PARTS_SYMBOL] ??= new Map());
 }
-function ruleSessionKey(ctx: any): string {
+function promptSessionKey(ctx: any): string {
   try { return String(ctx?.sessionManager?.getSessionId?.() ?? ""); } catch { return ""; }
 }
+function promptHas(ctx: any, part: PromptPart): boolean {
+  return promptParts().get(promptSessionKey(ctx))?.has(part) === true;
+}
+function keepInPrompt(ctx: any, part: PromptPart): void {
+  const key = promptSessionKey(ctx);
+  if (key) promptParts().set(key, (promptParts().get(key) ?? new Set()).add(part));
+}
+function forgetPromptParts(ctx: any): void { promptParts().delete(promptSessionKey(ctx)); }
 const BUILD_NOTE = "[trail] This project has no code map yet. A bounded background `trail build` is starting now; trail_find_code (and the other trail_* tools) will return ranked file:line hits once it lands. This turn runs without the navigation gate — navigate the source directly.";
 const SYNCING_NOTE = "[trail] Code map initialization/sync is still running in the background. This turn runs without the navigation gate — navigate the source directly.";
 function isPromiseLike<T>(value: T | PromiseLike<T>): value is PromiseLike<T> {
@@ -1516,8 +1526,8 @@ export function createTrailIntegration(options: Options) {
   };
   const invalidate = (ctx: any, reason: string) => {
     state.generation++; state.ctx = ctx; state.enabled = false; state.initPending = false; state.init = undefined; state.value = "absent"; state.root = ""; state.checkedCwd = ""; state.store = ""; state.dirtySignal = ""; state.pendingChildDirty = null; state.pendingParentDirty = null; state.refresh = undefined; state.dirty = false; state.buildAttempted = false; state.warmed = false; state.coldAttempts = 0; state.nodeCount = 0; state.tokenSavings = 0; state.mapPaths = new Set(); state.mapDirs = new Set(["."]); state.deliveredHits.clear(); state.repoMapShown = false; state.gate = freshGate();
-    // Trail does not apply here any more, so its rule must not stay in the prompt.
-    ruleSessions().delete(ruleSessionKey(ctx));
+    // Trail does not apply here any more, so its rule and tools must not stay in the prompt.
+    forgetPromptParts(ctx);
     clearSlot("trail", ctx); publishSavings(); log.info("session_invalidated", { reason });
   };
   const invoke = async (args: string[]) => {
@@ -1567,9 +1577,8 @@ export function createTrailIntegration(options: Options) {
     const section = hits.length ? `Starting points for this task (from the Trail code map):\n${pointerText(hits)}` : note;
     const promptOptions = event?.systemPromptOptions;
     // Once a session carries the rule it keeps it (#2089).
-    const ruleKey = ruleSessionKey(state.ctx);
-    const withMapRule = includeMapRule || ruleSessions().has(ruleKey);
-    if (withMapRule && ruleKey) ruleSessions().add(ruleKey);
+    const withMapRule = includeMapRule || promptHas(state.ctx, "rule");
+    if (withMapRule) keepInPrompt(state.ctx, "rule");
     // A forced prompt replaces the whole system prompt, so the structured options
     // are dropped by Pi: the guidance has to be appended to that string instead.
     if (!promptOptions || promptOptions.forceSystemPrompt !== undefined) {
@@ -1633,6 +1642,12 @@ export function createTrailIntegration(options: Options) {
       if (!child) { tool("trail_refresh", "Rebuild the local Trail graph.", Type.Object({}), () => ["build"], undefined, { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }); tool("trail_blast_radius", "Find dependencies affected by the local diff.", Type.Object({ depth: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })) }), p => ["blast", "--depth", String(p.depth ?? 2)]); }
       return registered;
     };
+    const registerAndActivateTools = (): void => {
+      const registeredNames = registerTools();
+      // Activate only newly registered trail_* tools in fallback mode so
+      // unrelated tools disabled at runtime are never re-enabled (#1749).
+      if (registeredNames.length > 0) activateLateFallbackTools(pi, registeredNames);
+    };
     const trailToolReachable = (): boolean => {
       if (!state.toolsRegistered) return false;
       if (typeof pi.getActiveTools !== "function") return true;
@@ -1659,6 +1674,8 @@ export function createTrailIntegration(options: Options) {
       // Provisional state while background startup runs so Pi's TUI is immediately
       // interactive even on slow filesystems (NFS) without flashing error-red (#1749).
       setState("syncing");
+      // The session's prompt already lists the tools. Until startup finishes, they say so.
+      if (promptHas(ctx, "tools")) registerAndActivateTools();
       const stale = () => state.generation !== generation;
       let initPromise!: Promise<void>;
       initPromise = (async () => {
@@ -1691,18 +1708,14 @@ export function createTrailIntegration(options: Options) {
             if (stale() || state.root !== root) { log.info("session_start_cancelled", { stage: "executable" }); return; }
             if (!executable) {
               state.initPending = false; state.enabled = false; setState("failed");
-              ruleSessions().delete(ruleSessionKey(ctx));
+              forgetPromptParts(ctx);
               log.info("session_start_exit", { decision: "unavailable" });
               return;
             }
           }
           state.enabled = true;
-          const registeredNames = registerTools();
-          // Activate only newly registered trail_* tools in fallback mode so
-          // unrelated tools disabled at runtime are never re-enabled (#1749).
-          if (registeredNames.length > 0) {
-            activateLateFallbackTools(pi, registeredNames);
-          }
+          registerAndActivateTools();
+          keepInPrompt(ctx, "tools");
           // Run savings restore and map warm-up concurrently with graph status so
           // slow NFS I/O never stalls tool registration or TUI readiness.
           const savingsPromise = initSavingsAsync(ctx, root, generation);
@@ -1726,7 +1739,7 @@ export function createTrailIntegration(options: Options) {
         } catch (error: any) {
           if (stale()) return;
           state.initPending = false; state.enabled = false; setState("failed");
-          ruleSessions().delete(ruleSessionKey(ctx));
+          forgetPromptParts(ctx);
           log.error("session_start_failed", error instanceof Error ? error : new Error(String(error)));
         }
       })().finally(() => {
@@ -2001,8 +2014,8 @@ export function createTrailIntegration(options: Options) {
       log.debug("session_compact_cleared_delivered_hits");
     });
     pi.on("session_shutdown", (event: any) => {
-      // A reload keeps the session, and with it the rule already in its prompt.
-      if (event?.reason !== "reload") ruleSessions().delete(ruleSessionKey(state.ctx));
+      // A reload keeps the session, and with it the rule and tools already in its prompt.
+      if (event?.reason !== "reload") forgetPromptParts(state.ctx);
       log.info("session_shutdown", { state: state.value, dirty: state.dirty, trailReads: state.trailReads, sourceReads: state.sourceReads, tokenSavings: state.tokenSavings });
       // Bump the generation so an in-flight startup init or refresh continuation
       // (resolving across a reload/quit) aborts instead of mutating state and
