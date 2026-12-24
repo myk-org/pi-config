@@ -1137,7 +1137,7 @@ if (count === 0) {
     assert.equal(lines.length, 2, "supervisor should restart child once after exit code 75");
     assert.equal(lines[0].args.includes("--continue"), false);
     assert.equal(lines[1].args.includes("--continue"), true);
-    const exited = once(sup, "exit");
+    const exited = once(sup, "exit", { signal: AbortSignal.timeout(10_000) });
     sup.kill("SIGTERM");
     await exited;
   });
