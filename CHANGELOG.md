@@ -1,5 +1,17 @@
 # Changelog
 
+## [8.15.0] - 2026-12-24
+
+- **Built-In Claude Plan Provider** — The `claude-sdk` provider is now part of pi-config, so there is
+  nothing extra to install. If `claude` is installed and signed in to a plan, its models appear by
+  themselves. After a first download of the Agent SDK they are there at once, and signing in while Pi
+  is open works too. Turn it off with `claude_sdk_enabled`. You can remove `@myk-org/pi-claude-sdk`:
+  while it is installed, the built-in provider stays off (#2114).
+- **Model Fallback For Agents And Internal Work** — With `backup_model_failover_enabled`, agents, cron
+  workers, dreaming and the advisor no longer fail when their own model is down or does not answer.
+  They move on to the model of the main session and then to `backup_models`, and the result says so.
+  The new `job_first_response_timeout_seconds` (120) sets how long to wait for a first answer (#2111).
+
 ## [8.14.0] - 2026-12-24
 
 - **Claude Plan Provider** — Use a Claude subscription in Pi through the Claude Agent SDK with the
