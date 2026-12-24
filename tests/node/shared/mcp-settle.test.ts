@@ -34,12 +34,7 @@ describe("waitForMcpSettled", () => {
   });
 
   it("gives up after the limit", async () => {
-    const keepAlive = setTimeout(() => {}, 5_000);
-    try {
-      await waitForMcpSettled(fakePi([new Promise<void>(() => {})]), 10);
-    } finally {
-      clearTimeout(keepAlive);
-    }
+    await waitForMcpSettled(fakePi([new Promise<void>(() => {})]), 10);
   });
 
   it("does not reject when the runtime is stale", async () => {

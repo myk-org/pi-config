@@ -637,6 +637,35 @@ describe("Trail non-blocking startup, fail-open syncing, and -- option terminato
     assert.deepEqual(await guidelines(r, c, "ok"), ready);
   });
 
+  it("keeps the map rule after a turn with a forced system prompt", async () => {
+    let status = "fresh";
+    const r = register({ graph: async () => status, results: [hit()] });
+    const c = await start(r);
+    const forced = promptEvent("locate authentication handler");
+    (forced.systemPromptOptions as any).forceSystemPrompt = "forced";
+    await r.handlers.get("before_agent_start")![0](forced, c);
+    status = "absent";
+    await r.handlers.get("session_start")![0]({ reason: "reload" }, c);
+    await r.whenReady();
+    assert.equal((await guidelines(r, c, "ok"))?.length, 1);
+  });
+
+  it("drops the map rule while syncing once Trail turned out to be unavailable", async () => {
+    let available = async () => true;
+    const r = register({ executable: () => available(), graph: async () => "fresh", results: [hit()] });
+    const c = await start(r);
+    assert.equal((await guidelines(r, c))?.length, 1);
+    available = async () => false;
+    await r.handlers.get("session_start")![0]({ reason: "reload" }, c);
+    await r.whenReady();
+    const gate = deferred<boolean>();
+    available = () => gate.promise;
+    await r.handlers.get("session_start")![0]({ reason: "reload" }, c);
+    assert.deepEqual((await guidelines(r, c)) ?? [], []);
+    gate.resolve(false);
+    await r.whenReady();
+  });
+
   it("drops the map rule once Trail is disabled for the session", async () => {
     let enabled = true;
     const r = register({ setting: () => enabled, graph: async () => "fresh", results: [hit()] });

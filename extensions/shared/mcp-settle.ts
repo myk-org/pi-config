@@ -21,7 +21,6 @@ export async function waitForMcpSettled(
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<"timeout">((resolve) => {
     timer = setTimeout(() => resolve("timeout"), maxMs);
-    timer.unref?.();
   });
   try {
     for (;;) {
@@ -34,14 +33,14 @@ export async function waitForMcpSettled(
         return "settled" as const;
       });
       if ((await Promise.race([settled, deadline])) === "timeout") {
-        log.info("mcp_settle_timeout", { maxMs, pending: pending.length });
+        log.warn("mcp_settle_timeout", { maxMs, pending: pending.length });
         return;
       }
     }
     log.debug("mcp_settled", { elapsedMs: Date.now() - started });
   } catch (err) {
     // Advisory wait: a stale runtime must not stop the caller.
-    log.debug("mcp_settle_failed", { error: String(err) });
+    log.warn("mcp_settle_failed", { error: String(err) });
   } finally {
     clearTimeout(timer);
   }

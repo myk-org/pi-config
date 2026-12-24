@@ -1563,21 +1563,23 @@ export function createTrailIntegration(options: Options) {
     note?: string,
     opts?: { includeMapRule?: boolean },
   ): { systemPrompt: string } | { message: { customType: "trail-turn-context"; content: string; display: false } } | undefined => {
-    const ruleKey = ruleSessionKey(state.ctx);
-    const includeMapRule = opts?.includeMapRule !== false || ruleSessions().has(ruleKey);
+    const includeMapRule = opts?.includeMapRule !== false;
     const section = hits.length ? `Starting points for this task (from the Trail code map):\n${pointerText(hits)}` : note;
     const promptOptions = event?.systemPromptOptions;
+    // Once a session carries the rule it keeps it (#2089).
+    const ruleKey = ruleSessionKey(state.ctx);
+    const withMapRule = includeMapRule || ruleSessions().has(ruleKey);
+    if (withMapRule && ruleKey) ruleSessions().add(ruleKey);
     // A forced prompt replaces the whole system prompt, so the structured options
     // are dropped by Pi: the guidance has to be appended to that string instead.
     if (!promptOptions || promptOptions.forceSystemPrompt !== undefined) {
-      const guidance = [includeMapRule ? MAP_RULE : undefined, section].filter(Boolean).join("\n\n");
+      const guidance = [withMapRule ? MAP_RULE : undefined, section].filter(Boolean).join("\n\n");
       if (!guidance) return undefined;
       const base = typeof event?.systemPrompt === "string" ? event.systemPrompt : "";
-      log.warn("injection_mode", { mode: "system_prompt", hits: hits.length, section: Boolean(section), includeMapRule });
+      log.warn("injection_mode", { mode: "system_prompt", hits: hits.length, section: Boolean(section), includeMapRule: withMapRule });
       return { systemPrompt: base ? `${base}\n\n${guidance}` : guidance };
     }
-    if (includeMapRule) {
-      if (ruleKey) ruleSessions().add(ruleKey);
+    if (withMapRule) {
       const add = (list: string[] | undefined, rule: string) => (list ?? []).includes(rule) ? [...(list ?? [])] : [...(list ?? []), rule];
       promptOptions.promptGuidelines = add(promptOptions.promptGuidelines, MAP_RULE);
     }
@@ -1689,6 +1691,7 @@ export function createTrailIntegration(options: Options) {
             if (stale() || state.root !== root) { log.info("session_start_cancelled", { stage: "executable" }); return; }
             if (!executable) {
               state.initPending = false; state.enabled = false; setState("failed");
+              ruleSessions().delete(ruleSessionKey(ctx));
               log.info("session_start_exit", { decision: "unavailable" });
               return;
             }
@@ -1723,6 +1726,7 @@ export function createTrailIntegration(options: Options) {
         } catch (error: any) {
           if (stale()) return;
           state.initPending = false; state.enabled = false; setState("failed");
+          ruleSessions().delete(ruleSessionKey(ctx));
           log.error("session_start_failed", error instanceof Error ? error : new Error(String(error)));
         }
       })().finally(() => {
