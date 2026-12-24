@@ -1,5 +1,45 @@
 # Changelog
 
+## [8.14.0] - 2026-12-24
+
+- **Claude Plan Provider** — Use a Claude subscription in Pi through the Claude Agent SDK with the
+  new optional package `@myk-org/pi-claude-sdk` (provider `claude-sdk`). The `claude` binary is now
+  part of the Podman peer image, and peers sign in with `CLAUDE_CODE_OAUTH_TOKEN` (#2105).
+- **Prompt Cache Miss Reasons** — Store with each usage record why a request missed the prompt
+  cache, using hashes only and no prompt text (#2103).
+- **Cron Pre-Check** — Add an optional `precheck` command per cron. When its output is the same as
+  on the last successful run, no worker starts and no model is called (#2102).
+- **Log Limits** — Limit `~/.pi/logs` with `logs_retention_days` (14), `logs_max_size` (2G) and
+  `log_max_file_size` (50M). Older logs are deleted on the first run after the update (#2099).
+- **Single Usage Writer** — Make `pi-ws-server` the only writer of `usage.db`, with writes that are
+  safe to retry and a machine name stamped by the hub (#2082).
+- **Efficiency Collector & `/optimize`** — Record large outputs, repeated commands and slow tools
+  without model calls, and review them with `/optimize` or during dreaming (#2070).
+- **Fewer Tokens Sent** — Do not send context again that the model still has (#2101), keep system
+  prompt sections stable across reloads (#2098), and trim old tool output only when that frees 10%
+  of the context (#2097).
+- **Quieter Debug Logs** — Stop writing unchanged state again and again (#2100).
+- **Remote Peers With Several Rex Sessions** — Start a remote Podman peer on a machine that runs more
+  than one Rex session, which failed before (#2108).
+- **Endless Reply Guard** — Stop replies that produce endless whitespace or repeat themselves, and
+  remove the repeated tail from the context (#2096).
+- **GET-Only Session Lists** — Answer 405 to other methods on `/api/sessions` in PiDash and PiDiff
+  (#2086).
+- **Status Page Unpushed Detection** — Compare with the PR head, so an old or missing local branch
+  reference no longer reports unpushed commits (#2081).
+- **Remote Main Sessions** — Show directly started remote Pi sessions as main sessions in all UIs
+  instead of as Podman peers (#2079).
+- **Remote COMS Auto-Start** — Fix sign-in over WebSocket and HTTP, and wait for the hub at startup
+  (#2078).
+- **Parallel Calls With Trail** — Stop cancelling parallel tool calls while a `trail_*` call is
+  running (#2077).
+- **COMS Self-Reload** — End the turn after a queued self-reload and notify the reloaded sessions
+  (#2072).
+- **Mandatory Skill Triggers** — Ask for `require-before-work` skills only on commands that start
+  work, with the modes `true`/`work` and `pr` (#2069).
+- **Thinking Override** — Keep the thinking level override across turns with several tool calls
+  (#2067).
+
 ## [8.13.0] - 2026-12-23
 
 - **`/release --auto` Non-Interactive Releases** — Add `--auto` flag to `/release` (and
