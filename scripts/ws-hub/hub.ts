@@ -29,7 +29,8 @@ import type { WsHubTokenMetadata } from "./auth.ts";
 
 const log = createLogger("pi-ws-hub");
 
-const UNVERIFIED_SUFFIX = "-unverified";
+/** Not possible in a configured alias, so the label never matches a machine. */
+const UNVERIFIED_SUFFIX = " (unverified)";
 const DEFAULT_RPC_TIMEOUT_MS = 15_000;
 const MAX_RPC_TIMEOUT_MS = 60_000;
 const MAX_CONFIRM_RPC_TIMEOUT_MS = 360_000;
