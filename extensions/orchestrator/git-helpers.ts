@@ -840,45 +840,37 @@ export function scheduleOpenPrStatusRefresh(opts: {
 }
 
 // Cache protected branches per repo (fetched once per session)
-const protectedBranchesCache = new Map<string, Set<string>>();
+const protectedBranchesCache = new Map<string, { branches: Set<string>; expiresAt: number }>();
+/** After a failed lookup (offline, timeout) only main/master are known, so ask again soon. */
+const PROTECTED_BRANCHES_RETRY_MS = 5 * 60_000;
 
-export function getProtectedBranches(cwd?: string): Set<string> {
+type GhRunner = (args: string[], cwd: string | undefined) => string;
+const runGh: GhRunner = (args, cwd) =>
+  execFileSync("gh", args, { cwd, timeout: 10000, encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"] });
+
+export function getProtectedBranches(cwd?: string, deps: { gh?: GhRunner; now?: () => number } = {}): Set<string> {
+  const now = deps.now ?? Date.now;
   const repoKey = cwd || process.cwd();
-  if (protectedBranchesCache.has(repoKey)) return protectedBranchesCache.get(repoKey)!;
+  const cached = protectedBranchesCache.get(repoKey);
+  if (cached && now() < cached.expiresAt) return cached.branches;
 
-  const fallback = new Set(["main", "master"]);
-
-  // Single git call for remote URL instead of calling isGithubRepo() + runGit()
-  const remote = runGit(["remote", "get-url", "origin"], cwd);
-  if (remote.code !== 0 || !remote.stdout.toLowerCase().includes("github.com")) {
-    protectedBranchesCache.set(repoKey, fallback);
-    return fallback;
-  }
-
-  const match = remote.stdout.match(/github\.com[:/]([^/]+\/[^/.]+)/);
-  if (!match) {
-    protectedBranchesCache.set(repoKey, fallback);
-    return fallback;
-  }
-
-  const repo = match[1];
-  try {
-    const out = execFileSync(
-      "gh",
-      ["api", `repos/${repo}/branches`, "--paginate", "--jq", ".[] | select(.protected==true) | .name"],
-      { cwd, timeout: 10000, encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"] },
-    );
-    const branches = new Set(
-      out.split("\n").map((b) => b.trim()).filter(Boolean),
-    );
-    // Always include main/master as fallback
-    branches.add("main");
-    branches.add("master");
-    protectedBranchesCache.set(repoKey, branches);
+  const remember = (branches: Set<string>, ttlMs = Infinity): Set<string> => {
+    protectedBranchesCache.set(repoKey, { branches, expiresAt: now() + ttlMs });
     return branches;
-  } catch {
-    protectedBranchesCache.set(repoKey, fallback);
-    return fallback;
+  };
+  const known = ["main", "master"];
+  const target = parseRemoteRepo(getOriginUrl(cwd), { githubOnly: true });
+  if (!target) return remember(new Set(known));
+
+  try {
+    const out = (deps.gh ?? runGh)(
+      ["api", `repos/${target.owner}/${target.repo}/branches`, "--paginate", "--jq", ".[] | select(.protected==true) | .name"],
+      cwd,
+    );
+    return remember(new Set([...out.split("\n").map((b) => b.trim()).filter(Boolean), ...known]));
+  } catch (err: any) {
+    gitLog.debug("protected_branches_lookup_failed", { error: String(err?.message ?? err).slice(0, 200) });
+    return remember(new Set(known), PROTECTED_BRANCHES_RETRY_MS);
   }
 }
 

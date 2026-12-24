@@ -12,7 +12,7 @@
 
 import { createHash } from "node:crypto";
 import * as path from "node:path";
-import { createLogger, type Logger } from "../shared/logger.ts";
+import { createLogger } from "../shared/logger.ts";
 import type { DiscordChannelCleanup } from "./discord-config.ts";
 import {
   buildPromptEmbed,

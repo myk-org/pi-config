@@ -33,7 +33,6 @@ import {
   type SettingMutation,
   type SettingsKeyDef,
   type SettingsScope,
-  cloneDefaultValue,
   getEffectiveSettingsLayers,
   getFilePathForScope,
   isOrderSensitiveDeepEqual,

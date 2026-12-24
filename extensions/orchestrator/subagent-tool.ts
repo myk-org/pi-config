@@ -7,9 +7,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { createRequire } from "node:module";
 
-const require = createRequire(import.meta.url);
 
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
@@ -95,7 +93,6 @@ async function getTaskStore(sessionId?: string): Promise<any> {
   return store;
 }
 import { autoMarkInProgress, autoCompleteTask, resolveTaskStorePath, type AsyncKillOrigin } from "./async-agents.js";
-import { getSetting } from "./project-settings.js";
 import { checkSyncLimit } from "./sync-limit.js";
 import {
   addSubagentModelOverrideSessionGrant,

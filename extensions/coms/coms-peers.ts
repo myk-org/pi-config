@@ -14,7 +14,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import stripJsonComments from "strip-json-comments";
-import { formatWorkloadSuffix, type PeerWorkloadCounts } from "./coms-workload.js";
+import { formatWorkloadSuffix } from "./coms-workload.js";
 import { sanitizePeerText } from "./peer-text.js";
 import { createLogger } from "../shared/logger.js";
 import { resolveLocalProbeHost } from "../shared/lan-host.js";
@@ -1806,8 +1806,6 @@ const remotePeerLog = createLogger("coms-remote-peers");
 /** In-flight remote peer spawns per machine alias to prevent concurrent bursts from exceeding `maxPeers`. */
 const inFlightRemoteSpawns = new Map<string, number>();
 
-/** In-flight remote Podman image syncs keyed by `alias::targetTag` to deduplicate parallel spawns. */
-const inFlightRemoteImageSyncs = new Map<string, Promise<SyncRemotePodmanImageResult>>();
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const PODMAN_CONTAINER_AGENT_DIR = "/home/peer/.pi/agent";

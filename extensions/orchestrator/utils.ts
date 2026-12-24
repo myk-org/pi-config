@@ -621,16 +621,19 @@ export function tryResolveWorktreeRoot(cwd: string): string | null {
   const cached = worktreeRootCache.get(key);
   if (cached !== undefined) return cached === "" ? null : cached;
   let root: string | null = null;
+  let timedOut = false;
   try {
     const toplevel = execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd, encoding: "utf-8", timeout: 3000, stdio: ["ignore", "pipe", "ignore"] }).trim();
     if (toplevel && !toplevel.startsWith("fatal")) root = path.resolve(toplevel);
   } catch (e: any) {
     // Expected whenever the cwd is not a git repo, so this is a debug line in a
     // file log — never console.*, which would dump it into the chat transcript.
-    log.debug("resolveWorktreeRoot", { cwd: key, reason: e?.message?.slice(0, 200) });
+    timedOut = e?.code === "ETIMEDOUT";
+    log.debug("resolveWorktreeRoot", { cwd: key, timedOut, reason: e?.message?.slice(0, 200) });
   }
   // "" is the not-a-worktree sentinel; resolveWorktreeRoot maps it back to cwd.
-  worktreeRootCache.set(key, root ?? "");
+  // A timeout says nothing about the directory, so the next call asks again.
+  if (!timedOut) worktreeRootCache.set(key, root ?? "");
   return root;
 }
 

@@ -87,7 +87,6 @@ import {
     normalizeRexImportMaxPeersOptions,
     readDismissedRexHosts,
     readRemoteMachineImageStatuses,
-    recordDismissedRexHost,
     redactRemoteMachine,
     resolveHubProbeUrlForRemote,
     resolveRexImportMaxPeers,
