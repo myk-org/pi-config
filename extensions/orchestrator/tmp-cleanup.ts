@@ -16,6 +16,8 @@ import { promises as fsp } from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { acquireMtimeFileLock } from "../shared/file-lock.js";
+import { parseSize } from "../shared/log-limits.js";
+import { runDailyLogSweep } from "../shared/log-retention.js";
 import { createLogger } from "../shared/logger.js";
 import { isPiOneshotInvocation } from "../shared/oneshot.js";
 import {
@@ -29,6 +31,8 @@ import {
 } from "./project-settings.js";
 import { getProjectRunDir, getProjectTmpDir } from "./utils.js";
 
+export { parseSize };
+
 const log = createLogger("tmp_cleanup");
 
 const MB = 1024 * 1024;
@@ -41,38 +45,6 @@ export const DEFAULT_RETENTION_DAYS = Number(SETTINGS_KEYS.project_tmp_retention
 export const TMP_SWEEP_LOCK = ".tmp-sweep.lock";
 /** A crashed sweep would otherwise block every later session forever. */
 const LOCK_STALE_MS = 60 * 60 * 1000;
-
-/** Accepted suffixes. A bare number is MB (`2048` = 2G). */
-const UNITS: Record<string, number> = {
-  "": MB,
-  b: 1,
-  k: 1024,
-  kb: 1024,
-  kib: 1024,
-  m: MB,
-  mb: MB,
-  mib: MB,
-  g: 1024 * MB,
-  gb: 1024 * MB,
-  gib: 1024 * MB,
-  t: 1024 * 1024 * MB,
-  tb: 1024 * 1024 * MB,
-  tib: 1024 * 1024 * MB,
-};
-
-/**
- * Parse a size setting (`2G`, `2GiB`, `2048M`, `1.5G`, bare `2048` = MB, `0` = off).
- * Returns undefined for anything else — callers must then delete nothing: a bad
- * value may only ever clean less, never more.
- */
-export function parseSize(raw: string | number | null | undefined): number | undefined {
-  const match = /^(\d+(?:\.\d+)?)([a-z]*)$/.exec(String(raw ?? "").trim().toLowerCase());
-  if (!match) return undefined;
-  const unit = UNITS[match[2]];
-  if (unit === undefined) return undefined;
-  const value = Number(match[1]);
-  return Number.isFinite(value) ? Math.round(value * unit) : undefined;
-}
 
 export interface TmpSweepResult {
   beforeMb: number;
@@ -360,6 +332,8 @@ export function registerTmpCleanup(pi: ExtensionAPI): void {
       } catch (error: any) {
         log.warn("tmp_sweep_failed", { error: error?.message });
       }
+      // Also run from pi-ws-server; whoever comes first does the day's sweep (#2091).
+      if (process.env.PI_SUBAGENT_CHILD !== "1") await runDailyLogSweep();
     });
   });
 }

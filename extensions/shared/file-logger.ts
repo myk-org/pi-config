@@ -14,7 +14,14 @@ import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { nearestRealPath, resolveSetting } from "../orchestrator/project-settings.js";
+import {
+  getGlobalSettingsPath,
+  nearestRealPath,
+  readSettingsObject,
+  resolveSetting,
+  SETTINGS_KEYS,
+} from "../orchestrator/project-settings.js";
+import { parseLogLimits, type LogLimits } from "./log-limits.js";
 import { formatErr, oneLine } from "./logger-core.mjs";
 
 var logLevelDecision: (message: string, context: object) => void;
@@ -76,6 +83,7 @@ if (!((globalThis as any).__piConfigSessionId) && process.env.__PI_CONFIG_SESSIO
 }
 
 export function setGlobalSessionId(id: string): void {
+  if ((globalThis as any).__piConfigSessionId !== id) getLiveLogs().files.clear();
   process.env[SESSION_ID_ENV_KEY] = id;
   (globalThis as any).__piConfigSessionId = id;
   flushPendingLogLines();
@@ -321,7 +329,136 @@ function recordWriteError(err: unknown): void {
     err instanceof Error ? err.message : String(err);
 }
 
+/**
+ * Current `~/.pi/logs` limits, in the `Env > Global > Default` order of a `global_only` setting.
+ * Read raw: the settings getter replaces an invalid value with the default, which would delete
+ * logs the user tried to keep.
+ */
+export function readLogLimits(): LogLimits {
+  const global = readSettingsObject(getGlobalSettingsPath()) as Record<string, unknown>;
+  return parseLogLimits((key) => {
+    const def = SETTINGS_KEYS[key];
+    const env = def.env ? process.env[def.env] : undefined;
+    return env !== undefined && env !== "" ? env : key in global ? global[key] : def.default;
+  });
+}
+
+/** Re-read the limit this often; also bounds how long a changed setting takes to apply. */
+const MAX_FILE_BYTES_CACHE_MS = 30_000;
+let maxFileBytesCache = { value: 0, at: 0 };
+/** Bytes this process may still append to a file before checking its real size. */
+const appendBudget = new Map<string, number>();
+const MAX_TRACKED_BUDGETS = 1_000;
+
+function getMaxFileBytes(): number {
+  const now = Date.now();
+  if (now - maxFileBytesCache.at >= MAX_FILE_BYTES_CACHE_MS) {
+    // Stamp first: reading settings may log, which re-enters this function.
+    maxFileBytesCache = { value: maxFileBytesCache.value, at: now };
+    maxFileBytesCache.value = readLogLimits().maxFileBytes;
+  }
+  return maxFileBytesCache.value;
+}
+
+/** Drop the cached size limit and per-file budgets (tests). */
+export function clearLogRotationState(): void {
+  maxFileBytesCache = { value: 0, at: 0 };
+  appendBudget.clear();
+}
+
+/** A rotation takes microseconds; an older claim was left by a process that died. */
+const STALE_ROTATION_CLAIM_MS = 10_000;
+
+/**
+ * Rename a full log while holding `<file>.rotate`. Without it, two processes that both saw a full
+ * file could rotate twice, and the second would replace the old copy with a nearly empty one.
+ * Returns the size of the live file afterwards.
+ */
+function rotateClaimed(filePath: string, bytes: number, maxBytes: number): number {
+  const sizeOf = (file: string) => fs.statSync(file, { throwIfNoEntry: false })?.size ?? 0;
+  const claim = `${filePath}.rotate`;
+  try {
+    fs.closeSync(fs.openSync(claim, "wx"));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+    const claimedAt = fs.statSync(claim, { throwIfNoEntry: false })?.mtimeMs ?? Date.now();
+    if (Date.now() - claimedAt > STALE_ROTATION_CLAIM_MS) fs.rmSync(claim, { force: true });
+    // Another process is rotating; the next size check follows shortly.
+    return sizeOf(filePath);
+  }
+  try {
+    // Another process may have rotated it since the caller looked.
+    const size = sizeOf(filePath);
+    if (size === 0 || size + bytes <= maxBytes) return size;
+    fs.renameSync(filePath, `${filePath}.1`);
+    return 0;
+  } finally {
+    fs.rmSync(claim, { force: true });
+  }
+}
+
+/**
+ * Move a full log to `<file>.1`, replacing the previous copy. The size is counted in memory;
+ * several processes can share a file, so the real size is checked at least every tenth of the
+ * limit. Failure to rotate never blocks logging.
+ */
+function rotateIfFull(filePath: string, bytes: number): void {
+  try {
+    const maxBytes = getMaxFileBytes();
+    if (maxBytes <= 0) return;
+    const budget = appendBudget.get(filePath);
+    if (budget !== undefined && budget >= bytes) {
+      appendBudget.set(filePath, budget - bytes);
+      return;
+    }
+    let size = fs.statSync(filePath, { throwIfNoEntry: false })?.size ?? 0;
+    if (size > 0 && size + bytes > maxBytes) size = rotateClaimed(filePath, bytes, maxBytes);
+    if (appendBudget.size >= MAX_TRACKED_BUDGETS) appendBudget.clear();
+    appendBudget.set(filePath, Math.max(0, Math.min(maxBytes - size, Math.ceil(maxBytes / 10)) - bytes));
+  } catch (err) {
+    recordWriteError(err);
+  }
+}
+
+/** Well below the day after which the sweep takes a file for abandoned. */
+const LIVE_LOG_TOUCH_MS = 6 * 60 * 60 * 1000;
+interface LiveLogs {
+  files: Set<string>;
+  timer?: ReturnType<typeof setInterval>;
+}
+const LIVE_LOGS_SYMBOL = Symbol.for("pi-config.liveLogs");
+
+/** Logs this process wrote in the current session, shared by all copies of this module. */
+function getLiveLogs(): LiveLogs {
+  const host = globalThis as { [LIVE_LOGS_SYMBOL]?: LiveLogs };
+  return (host[LIVE_LOGS_SYMBOL] ??= { files: new Set() });
+}
+
+/** Refresh the timestamps of this session's logs, so the sweep never takes an idle one for abandoned. */
+export function touchLiveLogs(): void {
+  const { files } = getLiveLogs();
+  const now = new Date();
+  for (const file of files) {
+    try {
+      fs.utimesSync(file, now, now);
+    } catch (err) {
+      files.delete(file);
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") recordWriteError(err);
+    }
+  }
+}
+
+function trackLiveLog(filePath: string): void {
+  const live = getLiveLogs();
+  live.files.add(filePath);
+  if (live.timer) return;
+  live.timer = setInterval(touchLiveLogs, LIVE_LOG_TOUCH_MS);
+  live.timer.unref?.();
+}
+
 function appendLine(filePath: string, line: string, testRoot?: string): void {
+  trackLiveLog(filePath);
+  rotateIfFull(filePath, Buffer.byteLength(line));
   // Fast path: append directly; only mkdirSync on ENOENT so mid-process dir
   // deletions still recover without a stale dir cache or per-write mkdir syscalls.
   try {

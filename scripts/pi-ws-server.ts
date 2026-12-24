@@ -23,6 +23,7 @@ import {
   parseBindAddress,
   resolveLocalProbeHost,
 } from "../extensions/shared/lan-host.ts";
+import { runDailyLogSweep } from "../extensions/shared/log-retention.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { getSetting } from "../extensions/orchestrator/project-settings.ts";
 import { normalizePeerPlacementPreference, type RemoteMachineRecord } from "../extensions/shared/remote-machines.ts";
@@ -70,6 +71,9 @@ import { createTasksHandler, type TasksDomainHandler } from "./ws-hub/tasks-hand
 import { readGlobalPiWsBind } from "./daemon-shared.ts";
 
 const log = createLogger("pi-ws-server");
+
+/** How often to ask whether the daily log sweep is due. */
+const LOG_SWEEP_CHECK_MS = 60 * 60 * 1000;
 const _require = createRequire(import.meta.url);
 const { WebSocketServer } = _require("ws");
 
@@ -118,6 +122,8 @@ export interface StartPiWsServerOptions {
   serverId?: string;
   handlers?: WsHubDomainHandler[];
   registerSignalHandlers?: boolean;
+  /** Run the daily `~/.pi/logs` sweep (the real daemon only). */
+  sweepLogs?: boolean;
   isLocalClient?: (req: IncomingMessage, bind: string) => boolean;
   /** Optional explicit static hub token override (tests); defaults to global `pi_ws_hub_token`. */
   hubToken?: string;
@@ -1213,6 +1219,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   const stop = async (): Promise<void> => {
     if (stopped) return;
     stopped = true;
+    clearInterval(logSweepTimer);
     log.info("ws_server_stopping", { port: actualPort, bind, pid: process.pid });
     for (const alias of Array.from(forwardRetryTimersByMachine.keys())) {
       clearMachineRetryTimer(alias);
@@ -1230,6 +1237,14 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       cleanupLockfile(lockfilePath, process.pid);
     }
   };
+
+  // Sessions can stay open for weeks, so the daemon keeps the daily log sweep going (#2091).
+  let logSweepTimer: ReturnType<typeof setInterval> | undefined;
+  if (opts.sweepLogs) {
+    void runDailyLogSweep();
+    logSweepTimer = setInterval(() => void runDailyLogSweep(), LOG_SWEEP_CHECK_MS);
+    logSweepTimer.unref();
+  }
 
   if (opts.registerSignalHandlers) {
     const onSignal = (sig: string) => {
@@ -1313,6 +1328,7 @@ if (isDirectExecution()) {
     bind: cli.bind,
     lockfilePath: cli.lockfilePath,
     registerSignalHandlers: true,
+    sweepLogs: true,
   }).catch(async (err: any) => {
     if (err?.code === "EADDRINUSE") {
       const targetPort = cli.port ?? DEFAULT_PI_WS_PORT;
