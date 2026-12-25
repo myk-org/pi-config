@@ -8,7 +8,7 @@
  * untouched, and `compaction.enabled: false` still turns compaction off.
  */
 
-import type { SettingsManager } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "../shared/logger.js";
 import { getSetting } from "./project-settings.js";
 
@@ -21,6 +21,8 @@ const log = createLogger("orchestrator");
 export const MIN_COMPACT_LIMIT_TOKENS = 100_000;
 
 const ORIGINAL = Symbol.for("pi-config.autoCompact.originalReserveTokens");
+/** Set by `shared/host-pi.ts`: the class of the running Pi. */
+const HOST_SETTINGS_MANAGER = Symbol.for("pi-config.hostSettingsManager");
 
 type CompactModel = { contextWindow?: number; api?: string } | undefined;
 
@@ -42,26 +44,43 @@ export function resolveReserveTokens(cwd: string, model: CompactModel, piReserve
 }
 
 /**
- * Make Pi's own compaction check use the configured limit. The class is a parameter, because the
- * status bar and COMS peers load this file, and importing Pi adds its signal handlers to them.
+ * Make Pi's own compaction check use the configured limit.
+ *
+ * Prebuilt extensions import their own copy of Pi, and a patch there never reaches the running
+ * Pi, so `shared/host-pi.ts` publishes the right class. `imported` serves a source checkout, where
+ * Pi loads this file itself. It is a parameter because the status bar and COMS peers load this
+ * file, and importing Pi adds its signal handlers to them.
  */
-export function registerAutoCompact(settingsManager: typeof SettingsManager): void {
-  const proto = settingsManager.prototype as any;
+export function registerAutoCompact(pi: ExtensionAPI, imported: typeof SettingsManager): void {
+  const host = (globalThis as any)[HOST_SETTINGS_MANAGER] ?? imported;
+  const proto = host.prototype as any;
+  let cwd = process.cwd();
+  // After a failed summary the context is still over the limit. Without this, every following turn
+  // of the run would pay for one more failing summary.
+  let failedInThisRun = false;
+  pi.on("session_start", (_event, ctx) => {
+    cwd = ctx.sessionManager.getCwd();
+    failedInThisRun = false;
+  });
+  pi.on("agent_start", () => {
+    failedInThisRun = false;
+  });
+  pi.on("session_compact_failed", (event) => {
+    if (event.reason === "threshold") failedInThisRun = true;
+  });
+
   // A reload runs this again: always wrap Pi's function, never an earlier wrapper.
   const original = proto[ORIGINAL] ?? proto.getCompactionReserveTokens;
-  if (typeof original !== "function") {
-    log.warn("auto_compact_unavailable", { reason: "Pi has no getCompactionReserveTokens" });
-    return;
-  }
   proto[ORIGINAL] = original;
   proto.getCompactionReserveTokens = function (model?: CompactModel): number {
     const piReserve = original.call(this, model);
+    if (failedInThisRun) return piReserve;
     try {
-      return resolveReserveTokens(process.cwd(), model, piReserve);
+      return resolveReserveTokens(cwd, model, piReserve);
     } catch (error) {
       log.warn("auto_compact_limit_failed", { error: String(error) });
       return piReserve;
     }
   };
-  log.debug("auto_compact_registered");
+  log.debug("auto_compact_registered", { host: host !== imported });
 }

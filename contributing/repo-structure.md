@@ -210,6 +210,7 @@ pi-config/
 │   │   ├── pi-agent-dir.ts          # resolvePiAgentDir, extractAgentDirFromArgv, normalizeAgentDir, withPropagatedPiAgentDirEnv helpers (Pi 1.7.0 `--agent-dir` + `PI_CODING_AGENT_DIR`, used by restore-default-model, last-thinking-level, session-search, openai-compatible-discovery, subagent-child-spec, coms-wrapper)
 │   │   ├── log-limits.ts            # Raw readers and size parsing for the `~/.pi/logs` limits; an invalid value deletes nothing (#2091)
 │   │   ├── log-retention.ts         # Daily `~/.pi/logs` sweep by age, file size and total size (#2091)
+│   │   ├── host-pi.ts               # First Pi entry: publishes the running Pi's `SettingsManager` to the prebuilt extensions, which import a separate copy of Pi
 │   │   ├── pi-version.ts            # Shared process-authoritative MIN_PI_VERSION floor check, semver comparison, per-process caching, and assertMinPiVersionOnLoad() guard across all standalone extensions
 │   │   ├── skill-frontmatter.ts     # Shared zero-dep (`node:fs` only) chunked YAML frontmatter reader (`readFrontmatterBlock`, up to 256 KiB), `hasRequireBeforeWork`, `parseRequireBeforeWorkMode`, and `getSkillInstructionLineRange` shared by `mandatory-skills.ts` and `scripts/pidash-api.ts` (#2058, #2068)
 │   │   ├── delegated-task-guard.ts  # Cross-module globalThis Symbol guard for delegated subagent task text: `mandatory-skills.ts` registers the PR-mode publishing guard and `subagent-tool.ts` enforces it after chain `{previous}` expansion (#2068)

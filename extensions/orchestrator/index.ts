@@ -737,7 +737,7 @@ export default function (pi: ExtensionAPI) {
   // Limit on old tool-result images sent to the model (#1577).
   registerToolResultImagePruning(pi);
   // Make Pi compact at auto_compact_threshold_tokens / _pct, also during a long run (#1486).
-  registerAutoCompact(SettingsManager);
+  registerAutoCompact(pi, SettingsManager);
   // Compaction input-budget guard on session_before_compact (#1762): registered after
   // registerRules() so spurious-overflow cancellation and standing-memory prepending run first.
   registerCompactionGuard(pi);

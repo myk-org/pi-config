@@ -1543,7 +1543,8 @@ Long-running sessions keep session `.jsonl` files lean by spilling oversized tex
 
 The lower of the two limits applies, but never less than 100,000 tokens. With both off, or for a model with a small window, Pi's own limit
 (`compaction.reserveTokens`) applies. The limits change the reserve that Pi reads for its own check, so compaction also starts between the turns
-of a long run, in one-shot runs and in subagents. `compaction.enabled: false` in Pi's settings still turns automatic compaction off.
+of a long run, in one-shot runs and in subagents. After a failed summary the limit pauses until the next run, so a long run does not pay for
+the same failure on every turn. `compaction.enabled: false` in Pi's settings still turns automatic compaction off.
 
 A compaction input-budget guard (`compaction-guard.ts`) keeps every summarization request within 65% of the model's window.
 
