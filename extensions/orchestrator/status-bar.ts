@@ -26,6 +26,7 @@ import {
   type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import { isLiveExtensionCtx } from "../shared/live-ctx.js";
+import { resolveReserveTokens } from "./auto-compact.js";
 import { createLogger } from "../shared/logger.js";
 import { isPiOneshotInvocation } from "../shared/oneshot.js";
 import {
@@ -832,6 +833,7 @@ export function createTwoLineFooterFactory(
             if (typeof settings?.compaction?.reserveTokens === "number") {
               reserveTokens = settings.compaction.reserveTokens;
             }
+            reserveTokens = resolveReserveTokens(cwd, model, reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS);
           }
         } catch (e: unknown) {
           log.debug("footer_render_ctx_unavailable", { error: String(e) });

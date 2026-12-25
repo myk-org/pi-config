@@ -1111,12 +1111,22 @@
     "group": "Session"
   },
   "auto_compact_threshold_pct": {
-    "description": "Opt-in context window usage percentage that triggers LLM auto-compaction on agent_settled (0 disables and uses Pi's default token reserve; 20-99 triggers compaction when usage reaches >= N%)",
+    "description": "Compact when the context reaches this percentage of the model's window (0 disables; the lower of this and auto_compact_threshold_tokens applies)",
     "type": "int",
     "env": "PI_AUTO_COMPACT_THRESHOLD_PCT",
     "default": 0,
     "min": 20,
     "max": 99,
+    "allow_zero": true,
+    "group": "Session"
+  },
+  "auto_compact_threshold_tokens": {
+    "description": "Compact when the context reaches this many tokens (0 disables). Every turn pays for the whole context, so a lower limit costs less",
+    "type": "int",
+    "env": "PI_AUTO_COMPACT_THRESHOLD_TOKENS",
+    "default": 200000,
+    "min": 100000,
+    "max": 2000000,
     "allow_zero": true,
     "group": "Session"
   },
