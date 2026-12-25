@@ -8214,6 +8214,16 @@ export function normalizeDangerousStatement(stmt: string): string {
   return s;
 }
 
+/** The statement plus its other spelling: `bash ./dir/x.sh` and `bash dir/x.sh` always run the
+ *  same file, so an approval of one covers the other. The path must contain a slash (`bash x.sh`
+ *  may also search PATH) and be plain text (no quotes, variables or other shell syntax). */
+function sameScriptSpellings(stmt: string): string[] {
+  const m = /^((?:\S*\/)?(?:ba|da|z|k)?sh )(\.\/)?(?!-)((?:[\w.-]+\/)+[\w.-]+(?:\s[\s\S]*)?)$/.exec(stmt);
+  // A path that still starts with `./` (`././x`) is left alone: only one spelling is folded.
+  if (!m || m[3]!.startsWith("./")) return [stmt];
+  return [stmt, m[2] ? `${m[1]}${m[3]}` : `${m[1]}./${m[3]}`];
+}
+
 /**
  * True for shell statements that read their SCRIPT from stdin — a bare
  * `bash`/`sh`/`zsh` (optionally with flags, wrappers like sudo/nohup/env,
@@ -8287,7 +8297,7 @@ export function hasDangerousSessionApproval(sessionId: string | null, statement:
   // Touch: an active session must not be the next bucket evicted.
   store.delete(sessionId);
   store.set(sessionId, set);
-  return set.has(normalizeDangerousStatement(statement));
+  return sameScriptSpellings(normalizeDangerousStatement(statement)).some((s) => set.has(s));
 }
 
 /** Drop this session's grants (session end / new / fork / resume). Called
@@ -8507,11 +8517,16 @@ export function matchDangerousAllowlist(lists: DangerousAllowlists, command: str
   // settings entry can never approve it. The gate already refuses to offer
   // persistent approval for such statements.
   if (isStdinFedShellStatement(command)) return null;
+  const spellings = sameScriptSpellings(command);
+  const covers = (entry: string): boolean => {
+    const re = allowlistGlobToRegExp(entry);
+    return spellings.some((s) => re.test(s));
+  };
   if (lists.project) {
-    const p = lists.project.find((e) => allowlistGlobToRegExp(e).test(command));
+    const p = lists.project.find(covers);
     if (p) return { entry: p, source: "project" };
   }
-  const g = lists.global.find((e) => allowlistGlobToRegExp(e).test(command));
+  const g = lists.global.find(covers);
   return g ? { entry: g, source: "global" } : null;
 }
 
