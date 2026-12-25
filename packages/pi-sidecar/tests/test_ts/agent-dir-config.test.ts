@@ -1,6 +1,6 @@
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import {
@@ -10,6 +10,7 @@ import {
   readSettingsSeed,
   resolveInternalAgentDir,
 } from "../../src/sessions.js";
+import { privateDefaultAgentDir } from "../../src/provider-runtime.js";
 import { createLogger } from "../../src/logger.js";
 import { makeTempDir } from "./helpers/temp-dirs.js";
 
@@ -85,6 +86,27 @@ describe("resolveInternalAgentDir", () => {
     withAgentDirEnv(undefined, () => {
       assert.equal(resolveInternalAgentDir(), "/tmp/pi-sidecar-agent");
     });
+  });
+});
+
+describe("privateDefaultAgentDir", () => {
+  it("uses the default folder only when no other user can have written to it", () => {
+    const base = makeTempDir("sidecar-default-");
+    const dir = join(base, "agent");
+    const isPrivate = (path: string) => (statSync(path).mode & 0o777) === 0o700;
+    assert.equal(privateDefaultAgentDir(dir), dir);
+    assert.ok(isPrivate(dir));
+    assert.equal(privateDefaultAgentDir(dir), dir, "an own folder is used again");
+
+    symlinkSync(dir, join(base, "link"));
+    const replaced = [privateDefaultAgentDir(join(base, "link"))];
+    if (process.getuid!() !== 0) replaced.push(privateDefaultAgentDir(dir, process.getuid!() + 1));
+    chmodSync(dir, 0o777);
+    replaced.push(privateDefaultAgentDir(dir));
+    for (const path of replaced) {
+      assert.ok(![dir, join(base, "link")].includes(path) && isPrivate(path));
+      rmSync(path, { recursive: true });
+    }
   });
 });
 

@@ -393,6 +393,7 @@ export function buildGuardedEnv(baseEnv = process.env, isolation = null) {
       env.XDG_RUNTIME_DIR = isolation.xdgRuntimeDir;
     }
     env.PI_CONFIG_DIR = isolation.piConfigDir;
+    env.PI_SIDECAR_AGENT_DIR = path.join(isolation.homeDir, "sidecar-agent"); // The default is a real folder in /tmp.
     env.TMPDIR = isolation.tmpDir;
     if (process.platform === "win32") {
       env.TEMP = isolation.tmpDir;

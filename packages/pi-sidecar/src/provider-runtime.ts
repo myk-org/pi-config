@@ -1,5 +1,6 @@
-import { accessSync, existsSync, readFileSync, statSync } from "node:fs";
+import { accessSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -715,6 +716,26 @@ export function resolveInternalAgentDir(explicit?: string): string {
 }
 
 /**
+ * The default agent dir has a fixed name in `/tmp`, and code is loaded from it (`extensions/`,
+ * commands in `models.json`). Use it only when no other user can have put files there: it belongs
+ * to this user or to root, and nobody else may write to it. Otherwise return a new private folder.
+ * Exported for tests.
+ */
+export function privateDefaultAgentDir(dir = INTERNAL_AGENT_DIR, uid = process.getuid?.()): string {
+  try {
+    mkdirSync(dir, { mode: 0o700 });
+    return dir;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+  }
+  const st = lstatSync(dir);
+  if (st.isDirectory() && (uid === undefined || ((st.uid === uid || st.uid === 0) && (st.mode & 0o022) === 0))) return dir;
+  const fresh = mkdtempSync(join(tmpdir(), "pi-sidecar-agent-"));
+  agentDirLog.warn(`Default agent dir can be written by other users; using a new private one: ignored=${dir}, dir=${fresh}`);
+  return fresh;
+}
+
+/**
  * Ambient-marker value on `apiKey`; string apiKeys cannot carry it (undefined).
  *
  * Marker mechanism (issue #919): an ambient-auth provider (e.g. ADC) opts out
@@ -1265,7 +1286,8 @@ export class PiProviderRuntime implements ProviderRuntime {
   private refreshModelsJsonDiagnostic: AgentSessionRuntimeDiagnostic | null | undefined = undefined;
 
   constructor(options?: PiProviderRuntimeOptions) {
-    this.agentDir = resolveInternalAgentDir(options?.agentDir);
+    const agentDir = resolveInternalAgentDir(options?.agentDir);
+    this.agentDir = agentDir === INTERNAL_AGENT_DIR ? privateDefaultAgentDir() : agentDir;
     this.settingsSeed = readSettingsSeed(this.agentDir);
     this.trustedKeyScopedProviders = readTrustedKeyScopedProviders(this.agentDir);
     this.legacyAmbientProviders = options?.legacyAmbientProviders ?? new WeakSet<Provider>();
