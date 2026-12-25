@@ -1437,6 +1437,8 @@ describe("container exec namespace path handling (#1746)", () => {
       { name: "multipass exec", command: "multipass exec primary -- ls /tmp" },
       { name: "limactl shell", command: "limactl shell default df -h /tmp" },
       { name: "vagrant ssh -c command", command: "vagrant ssh -c 'df -h /dev/shm /tmp'" },
+      { name: "rex remote run", command: "rex -S build-host run --wait --json --cwd /home/dev -- node /home/dev/t.mjs" },
+      { name: "rex remote run by address", command: "rex run --server=ssh://dev@build-host --focus=false -- sh -c 'cat /tmp/a'" },
     ];
 
     for (const tc of allowed) {
@@ -1457,6 +1459,12 @@ describe("container exec namespace path handling (#1746)", () => {
       { name: "docker run --mount spaced host source", command: "docker run --mount type=bind,source=/etc,target=/mnt alpine ls /mnt" },
       { name: "docker run --mount= host source", command: "docker run --mount=type=bind,src=/etc,dst=/mnt alpine ls /mnt" },
       { name: "docker run --cidfile host path", command: "docker run --cidfile /tmp/cid alpine ls /tmp" },
+      { name: "rex run on the local server", command: "rex run --wait -- cat /etc/hosts" },
+      { name: "rex run on a loopback server", command: "rex -S ssh://dev@localhost run -- cat /etc/hosts" },
+      { name: "rex run on a server socket of this machine", command: "rex -S /run/user/1000/rex.sock run -- cat /etc/hosts" },
+      { name: "rex run on an unknown server", command: 'rex -S "$HOST" run -- cat /etc/hosts' },
+      { name: "local command after a remote run", command: "rex -S build-host run -- ls /tmp; cat /etc/hosts" },
+      { name: "server of another command", command: "rex run -- cat /etc/hosts; rex -S build-host run -- ls" },
       { name: "kubectl --kubeconfig host path", command: "kubectl --kubeconfig /tmp/kube exec mypod -- ls /tmp" },
       { name: "kubectl exec -f host pod spec", command: "kubectl exec -f /tmp/pod.yaml -- ls /tmp" },
       { name: "oc --client-key= host key", command: "oc --client-key=/tmp/key.pem exec mypod -- ls /tmp" },
@@ -3152,6 +3160,8 @@ describe("scanBashOutsideCwdTargets false positives (#2137)", () => {
     "for d in x y; do ls ~/.pi/logs/$d; done",
     "ssh u@h 'ls; cd /workspace'",
     "ssh u@h 'cd /workspace && ls'",
+    'ssh u@h "find . -name \\"*x*\\"; cd /workspace && ls"',
+    "rex -S build-host run -- sh -c 'ls; cd /workspace && ls'",
     `for p in '/mnt/' 'abc'; do echo "$p: $(git grep -n -E "$p" -- tests | wc -l) lines"; done`,
   ]) {
     it(`allows: ${command}`, () => assert.deepEqual(reported(command), []));
@@ -3165,6 +3175,8 @@ describe("scanBashOutsideCwdTargets false positives (#2137)", () => {
     'for k in a b; do echo hi > "/x/$k"; done',
     "for d in $(ls); do cat ~/.pi/logs/$d; done",
     'ssh u@h "ls"; cat /etc/shadow',
+    'echo "a\\""; cat /etc/shadow; echo "b"',
+    "rex run -- sh -c 'ls; cd /workspace && ls'",
     'ssh u@h "ls" > /etc/foo',
     'ssh u@h "echo $(cat /etc/shadow)"',
     'g(){ cat "$1"; }; g /etc/shadow',

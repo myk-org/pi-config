@@ -1757,12 +1757,13 @@ export function findBalancedCommandSubstEnd(text: string, startDollar: number): 
 export function unquotedSegments(
   command: string,
   options?: {
+    /** `\\"` does not end a double-quoted string (default). Not so in PowerShell. */
     doubleQuoteEscapes?: boolean;
     backslashEscapes?: boolean;
     preserveCommandSubstitutions?: boolean;
   },
 ): ShellSegment[] {
-  const doubleQuoteEscapes = options?.doubleQuoteEscapes ?? false;
+  const doubleQuoteEscapes = options?.doubleQuoteEscapes ?? true;
   const backslashEscapes = options?.backslashEscapes ?? true;
   const preserveCommandSubstitutions = options?.preserveCommandSubstitutions ?? false;
   const segments: ShellSegment[] = [];
@@ -4469,7 +4470,7 @@ function extractNestedShellScriptsForRemoteExec(cmd: string): string[] {
     const trimmed = sub.trim();
     if (trimmed) scripts.push(trimmed);
   }
-  for (const seg of unquotedSegments(normalized, { doubleQuoteEscapes: true })) {
+  for (const seg of unquotedSegments(normalized)) {
     const trimmedSeg = seg.text.trim().replace(/^[({]+\s*/, "").replace(/\s*[)}]+$/, "");
     if (!trimmedSeg) continue;
     const pipeTokens = tokenizeRemotePipeSegment(trimmedSeg);
@@ -8911,7 +8912,7 @@ export function withMktempPaths(command: string, cwd: string): string {
   if (!RM_PATTERN.test(command) || !command.includes("mktemp")) return command;
   const script = stripHeredocBodiesPreservingOpeners(command).stripped;
   let result = command;
-  for (const seg of unquotedSegments(script, { doubleQuoteEscapes: true, preserveCommandSubstitutions: true })) {
+  for (const seg of unquotedSegments(script, { preserveCommandSubstitutions: true })) {
     const temp = mktempAssignment(script, seg.start);
     if (!temp) continue;
     const path = resolve(cwd, temp.template);

@@ -2131,6 +2131,39 @@ const VAGRANT_GLOBAL_SPEC: ForeignExecSpec = {
   failClosedOnUnknownFlag: true,
 };
 
+const REX_GLOBAL_VALUE_FLAGS = ["-S", "--server", "-C", "--client", "--timeout", "--color"];
+const REX_GLOBAL_BOOL_FLAGS = ["--autostart", "-v", "--verbose"];
+/** `rex -S SERVER run [flags] -- COMMAND`: the command and its `--cwd` belong to the server. */
+const REX_REMOTE_SPEC: ForeignExecSpec = {
+  nonPathFlags: new Set(REX_GLOBAL_VALUE_FLAGS),
+  boolFlags: new Set(REX_GLOBAL_BOOL_FLAGS),
+  subcommands: {
+    run: {
+      nonPathFlags: new Set([
+        ...REX_GLOBAL_VALUE_FLAGS, "--split", "--ratio", "-b", "--block", "-s", "--session", "-w", "--window",
+        "-H", "--host", "-c", "--cwd", "--shell", "--env", "--label",
+      ]),
+      boolFlags: new Set([...REX_GLOBAL_BOOL_FLAGS, "--keep-open", "--interactive", "--focus", "--json", "--wait"]),
+      doubleDashEntersForeign: true,
+      failClosedOnUnknownFlag: true,
+    },
+  },
+  failClosedOnUnknownFlag: true,
+};
+
+/** Whether rex is told to use another machine's server. Its default server is the local one. */
+function rexNamesRemoteServer(args: readonly string[]): boolean {
+  for (const [i, arg] of args.entries()) {
+    if (arg === "--" || /^[;&|]/.test(arg)) return false;
+    const inline = /^--server=(.*)$/s.exec(arg);
+    if (!inline && arg !== "-S" && arg !== "--server") continue;
+    const server = stripOuterQuotes(inline ? inline[1]! : (args[i + 1] ?? ""));
+    // A socket path, a loopback address or an unknown value can be this machine.
+    return /^[A-Za-z0-9]/.test(server) && !/[$`]|localhost|^local$|^unix:|(?:^|[/@])127\.|\[?::1/.test(server);
+  }
+  return false;
+}
+
 const FOREIGN_EXEC_SPECS: Readonly<Record<string, ForeignExecSpec>> = {
   docker: CONTAINER_GLOBAL_SPEC,
   podman: CONTAINER_GLOBAL_SPEC,
@@ -3403,7 +3436,7 @@ function usesArgumentsOnlyInUrls(
   ) {
     return false;
   }
-  return unquotedSegments(body, { doubleQuoteEscapes: true }).every((seg) => {
+  return unquotedSegments(body).every((seg) => {
     const toks = tokenizeBashForCwdScan(seg.text);
     const fetches = (toks[0]?.text === "curl" || toks[0]?.text === "wget") && !functionNames.has(toks[0].text);
     return toks.every((tok) => {
@@ -3522,10 +3555,7 @@ export function scanBashOutsideCwdTargets(
     vars.set("PWD", sessionCwd);
   }
 
-  const segments = unquotedSegments(command, {
-    doubleQuoteEscapes: true,
-    preserveCommandSubstitutions: true,
-  });
+  const segments = unquotedSegments(command, { preserveCommandSubstitutions: true });
 
   // Scan once per combination of literal loop values, so each path is checked as it really expands.
   if (!scope.loopValues && depth <= 1) {
@@ -3848,7 +3878,9 @@ export function scanBashOutsideCwdTargets(
     const segCommand = resolveWriteSegmentCommand(scannedTokens.map((tok) => tok.text));
     const segArgsAreNotLocalCode =
       segCommand !== null &&
-      (Object.hasOwn(FOREIGN_EXEC_SPECS, segCommand.word) || TEXT_OUTPUT_BINARIES.has(segCommand.word)) &&
+      (Object.hasOwn(FOREIGN_EXEC_SPECS, segCommand.word) ||
+        TEXT_OUTPUT_BINARIES.has(segCommand.word) ||
+        (segCommand.word === "rex" && rexNamesRemoteServer(segCommand.tokens.slice(segCommand.idx + 1)))) &&
       !functionNames.has(segCommand.word) &&
       isTrustedCommandInvocation(
         segCommand.tokens[segCommand.idx]!.replace(/^[({]+/, ""),
@@ -4054,6 +4086,9 @@ export function scanBashOutsideCwdTargets(
           callsFunction = isFunctionCall;
           cmdBase = isFunctionCall ? "" : base;
           foreignExecStage = trustedCmd ? (FOREIGN_EXEC_SPECS[base] ?? null) : null;
+          if (trustedCmd && base === "rex" && rexNamesRemoteServer(scannedTokens.slice(tokIdx + 1).map((t) => t.text))) {
+            foreignExecStage = REX_REMOTE_SPEC;
+          }
           // Local/untrusted executables (e.g. `./cat`, `./env`, `./python3`, `/tmp/cat`) must NEVER
           // inherit reader/runner readExecOnly exemptions based on basename alone (#1780).
           const expandedArgv0 = expandKnownVars(unqArgv0, vars, dynamicVars);
