@@ -155,7 +155,9 @@ export function createTasksHandler(opts: TasksHandlerOptions): TasksDomainHandle
         return tasks;
       }
     } catch (err: any) {
-      log.warn("ws_tasks_live_fetch_fallback", {
+      // Sessions without the task tools (headless ones, some peers) have no tasks to list.
+      const level = err?.code === "method_not_found" ? "debug" : "warn";
+      log[level]("ws_tasks_live_fetch_fallback", {
         sessionId,
         code: err?.code,
         error: err?.message ?? String(err),

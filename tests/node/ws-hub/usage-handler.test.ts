@@ -271,6 +271,27 @@ describe("pi-ws-server usage handler", () => {
     }
   });
 
+  it("counts the turns that a forked session copied only once", () => {
+    const handler = createUsageHandler({ dbPath: null });
+    try {
+      const turn = (entryId: string, ts: string) => baseRecord({ entryId, ts, costUsd: 1, cacheResult: "tools" }) as any;
+      const copied = turn("0a1b2c3d", "2026-05-01T10:00:00.000Z");
+      handler.ingestRecords([copied], { sessionId: "sess-usage-1" });
+      const fork = [copied, turn("1a1b2c3d", "2026-05-01T11:00:00.000Z")];
+      handler.ingestRecords(fork, { sessionId: "sess-fork" });
+      handler.ingestRecords(fork, { sessionId: "sess-fork" });
+      // The same id at another time is another turn.
+      handler.ingestRecords([turn("0a1b2c3d", "2026-05-02T10:00:00.000Z")], { sessionId: "sess-other" });
+
+      const payload = handler.queryUsage({ period: "all" }) as any;
+      assert.equal(payload.totals.turns, 3);
+      assert.equal(payload.totals.cost_usd, 3);
+      assert.equal(payload.cache_misses.judged, 3);
+    } finally {
+      handler.close?.();
+    }
+  });
+
   it("summarizes cache misses for the selected period", () => {
     const handler = createUsageHandler({ dbPath: path.join(makeTmpDir("usage-handler-cache-"), "usage.db") });
     try {

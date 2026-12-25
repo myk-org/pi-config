@@ -906,7 +906,11 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
           "runtime.subagent_event",
           { type: "subagent_event", sessionId: sid, session: piClient.session, event: parsed },
           sid,
-          (meta) => (meta.remoteCaller && isProtectedSession(sid) ? "drop" : "full"),
+          (meta) => {
+            if (!meta.remoteCaller) return "full";
+            if (isProtectedSession(sid)) return "drop";
+            return { payload: { type: "subagent_event", sessionId: sid, session: redactRuntimeSessionForRemote(piClient.session as unknown as Record<string, unknown>), event: parsed } };
+          },
         );
       }
     } else if (!piClient.replaying) {
@@ -1225,7 +1229,11 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
           "runtime.subagent_removed",
           { type: "subagent_removed", sessionId: runtimeSid, session: piClient.session },
           runtimeSid,
-          (meta) => (meta.remoteCaller && isProtectedSession(runtimeSid) ? "drop" : "full"),
+          (meta) => {
+            if (!meta.remoteCaller) return "full";
+            if (isProtectedSession(runtimeSid)) return "drop";
+            return { payload: { type: "subagent_removed", sessionId: runtimeSid, session: redactRuntimeSessionForRemote(piClient.session as unknown as Record<string, unknown>) } };
+          },
         );
       }
     },

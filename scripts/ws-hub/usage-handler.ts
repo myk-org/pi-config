@@ -446,6 +446,7 @@ function initSchema(db: DatabaseSync): void {
     );
     CREATE INDEX IF NOT EXISTS idx_usage_events_day ON usage_events(day);
     CREATE INDEX IF NOT EXISTS idx_usage_events_file_path ON usage_events(file_path);
+    CREATE INDEX IF NOT EXISTS idx_usage_events_entry_id ON usage_events(entry_id);
     CREATE TABLE IF NOT EXISTS usage_session_state (
       session_id TEXT PRIMARY KEY,
       file_path TEXT NOT NULL,
@@ -1179,6 +1180,7 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
     let inserted = 0;
     let duplicates = 0;
     let historicalSkipped = 0;
+    let copiedSkipped = 0;
 
     database.exec("BEGIN IMMEDIATE");
     try {
@@ -1189,6 +1191,12 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
           reasoning_tokens, total_tokens, cost_usd, cwd, project, session_name,
           is_peer, parent_session_id, machine, remote, created_at, cache_result
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      // `/fork` and `/clone` copy the entries of a session, with their ids and times, into a new session.
+      const selectCopied = database.prepare(`
+        SELECT 1 FROM usage_events
+        WHERE entry_id = ? AND ts = ? AND provider = ? AND model = ? AND kind = ? AND total_tokens = ? AND session_id <> ?
+        LIMIT 1
       `);
       const selectState = database.prepare(
         "SELECT file_path, legacy_cutoff_ms FROM usage_session_state WHERE session_id = ?",
@@ -1278,6 +1286,9 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
         const recordMs = Date.parse(rec.ts);
         // The legacy Python scanner already aggregated these turns.
         const historical = state.cutoffMs > 0 && Number.isFinite(recordMs) && recordMs <= state.cutoffMs;
+        const copied = selectCopied.get(
+          rec.entryId, rec.ts, rec.provider, rec.model, rec.kind, rec.totalTokens, rec.sessionId,
+        ) !== undefined;
         const result = insertEvent.run(
           rec.sessionId,
           rec.entryId,
@@ -1302,7 +1313,7 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
           machine,
           remote,
           new Date(nowMs).toISOString(),
-          historical ? "" : rec.cacheResult ?? "",
+          historical || copied ? "" : rec.cacheResult ?? "",
         );
         if (Number(result.changes) === 0) {
           duplicates++;
@@ -1311,6 +1322,10 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
         if (historical) {
           // Keep the idempotency ledger row, but never count the turn a second time.
           historicalSkipped++;
+          continue;
+        }
+        if (copied) {
+          copiedSkipped++;
           continue;
         }
         inserted++;
@@ -1360,6 +1375,7 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
       inserted,
       duplicates,
       historicalSkipped,
+      copiedSkipped,
       total: normalized.length,
     });
     return { inserted, duplicates, acceptedEntryIds };
