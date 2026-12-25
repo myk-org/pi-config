@@ -1,6 +1,7 @@
 """Review handler CLI commands."""
 
 import sys
+from pathlib import Path
 
 import click
 
@@ -90,6 +91,43 @@ def reviews_poll(
         review_url, source=source, output_dir=output_dir, exit_on_rate_limit=exit_on_rate_limit, brief=brief
     )
     sys.exit(exit_code)
+
+
+@reviews.command("items")
+@click.argument("json_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+def reviews_items(json_path: Path) -> None:
+    """Print every fetched review item as Markdown tables, numbered for the user's choices.
+
+    JSON_PATH: The file that `reviews fetch` wrote
+    """
+    from myk_pi_tools.reviews.tables import print_items
+
+    print_items(json_path)
+
+
+@reviews.command("outcome")
+@click.argument("pr_number", type=int)
+def reviews_outcome(pr_number: int) -> None:
+    """Print how the review of a PR ended: findings answered without a code change, and open ones."""
+    from myk_pi_tools.reviews.tables import print_outcome
+
+    print_outcome(pr_number)
+
+
+@reviews.command("waiver")
+@click.argument("review_url", required=False, default="")
+@click.option("--output-dir", required=True, help="Directory for the reviews JSON file")
+def reviews_waiver(review_url: str, output_dir: str) -> None:
+    """Check whether the review loop may end without a rate-limited CodeRabbit.
+
+    Reads the PR freshly and prints JSON: `waive`, the `failed` checks, and the
+    `next` step (exit, fix-coderabbit-findings, poll-qodo, wait-for-coderabbit).
+
+    REVIEW_URL: Optional PR or review URL (default: the PR of the current branch)
+    """
+    from myk_pi_tools.reviews.waiver import run
+
+    sys.exit(run(review_url, output_dir=output_dir))
 
 
 @reviews.command("address")
