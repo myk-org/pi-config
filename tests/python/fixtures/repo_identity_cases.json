@@ -1,0 +1,20 @@
+[
+  ["https://github.com/example-org/example-repo.git", "github.com/example-org/example-repo"],
+  ["https://user:$TOKEN@github.com/example-org/example-repo.git", "github.com/example-org/example-repo"],
+  ["https://$TOKEN@github.com/example-org/example-repo", "github.com/example-org/example-repo"],
+  ["https://github.com/example-org/example-repo.git?token=$TOKEN#part", "github.com/example-org/example-repo"],
+  ["git@github.com:example-org/example-repo.git", "github.com/example-org/example-repo"],
+  ["ssh://git@ssh.github.com:443/example-org/example-repo.git", "github.com/example-org/example-repo"],
+  ["ssh://git@git.example.com:2222/team/sub/example-repo.git", "git.example.com/team/sub/example-repo"],
+  ["https://git.example.com:8443/team/example-repo/", "git.example.com:8443/team/example-repo"],
+  ["https://git.example.com:443/team/example-repo", "git.example.com/team/example-repo"],
+  ["http://GIT.example.com/Team/Example-Repo.git", "git.example.com/Team/Example-Repo"],
+  ["build-host:/srv/git/example-repo.git", "build-host/srv/git/example-repo"],
+  ["https://git.example.com/user:$TOKEN@other/example-repo", ""],
+  ["/srv/git/example-repo.git", ""],
+  ["../example-repo", ""],
+  ["file:///srv/git/example-repo.git", ""],
+  ["https://github.com/", ""],
+  ["ext::sh -c something", ""],
+  ["", ""]
+]

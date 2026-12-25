@@ -6,6 +6,8 @@ import { execFile, execFileSync, execSync } from "node:child_process";
 import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { createLogger } from "../shared/logger.js";
+import { findNetworkMount } from "../shared/network-mounts.js";
+import { isValidRepoOrigin, type WsHubRepoState } from "../shared/ws-hub-protocol.js";
 
 const gitLog = createLogger("git-helpers");
 
@@ -538,6 +540,62 @@ export function parseRemoteRepo(
   const owner = segments.pop()!;
   if (!/^[\w.-]+$/.test(owner) || !/^[\w.-]+$/.test(repo)) return null;
   return { owner, repo };
+}
+
+/**
+ * Repo identity from a Git remote URL: `host/path`, without scheme, credentials, query, or `.git`.
+ * Returns `null` for a local-path remote or any form that cannot be reduced safely.
+ * Mirrored by `repo_identity_from_remote_url` in `scripts/statuspage/statuspage.py` (shared test cases).
+ */
+export function repoIdentityFromRemoteUrl(remoteUrl: string): string | null {
+  let raw = remoteUrl.trim();
+  if (!raw.includes("://")) {
+    const scp = /^(?:[^/\s]*@)?([^@:/\s]{2,}):(.+)$/.exec(raw);
+    if (!scp) return null;
+    raw = `ssh://${scp[1]}/${scp[2]!.replace(/^\/+/, "")}`;
+  }
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  const isHttp = url.protocol === "https:" || url.protocol === "http:";
+  if (!isHttp && url.protocol !== "ssh:" && url.protocol !== "git:") return null;
+  // An SSH port says nothing about the repo; an HTTP port can be another server.
+  const host = (isHttp ? url.host : url.hostname).toLowerCase().replace(/^ssh\.github\.com$/, "github.com");
+  const repoPath = url.pathname.replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "");
+  const identity = `${host}/${repoPath}`;
+  return isValidRepoOrigin(identity) ? identity : null;
+}
+
+/**
+ * Collect the repo identity and worktree state that a session reports to `pi-ws-server`.
+ * The worktree list is empty when `cwd` is not a local Git repo. Returns `null` when Git failed (keep the last state).
+ */
+export async function collectRepoState(
+  cwd: string,
+  runner: GitAsyncRunner = runGitAsync,
+  networkMountOf: (target: string) => string | null = findNetworkMount,
+): Promise<WsHubRepoState | null> {
+  if (networkMountOf(cwd)) return { worktrees: [] };
+  const localRunner: GitAsyncRunner = async (args, dir) =>
+    dir && networkMountOf(dir) ? { stdout: "", code: 1 } : runner(args, dir);
+  const listed = await listWorktreesCheckedAsync(cwd, { includeDirty: true, forceRefresh: true, runGitAsync: localRunner });
+  if (!listed.ok) return null;
+  if (listed.entries.length === 0) return { worktrees: [] };
+  const remote = await localRunner(["remote", "get-url", "origin"], cwd);
+  const origin = remote.code === 0 ? repoIdentityFromRemoteUrl(remote.stdout) : null;
+  return {
+    ...(origin ? { origin } : {}),
+    worktrees: listed.entries.map((wt) => ({
+      path: wt.path,
+      branch: wt.branch,
+      head: wt.head,
+      isMain: wt.isMain,
+      changedFiles: wt.dirty?.total ?? null,
+    })),
+  };
 }
 
 export function isBranchMerged(branch: string, main: string, cwd?: string): boolean {

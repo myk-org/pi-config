@@ -20,10 +20,13 @@ import { applyActivityEvent, shouldAcceptActivityEvent } from "../../extensions/
 import { isLoopbackBindAddress } from "../../extensions/shared/lan-host.ts";
 import { createLogger } from "../../extensions/shared/logger.ts";
 import type { SessionInfo } from "../../extensions/shared/types.ts";
-import type {
-  WsHubEventMessage,
-  WsHubRpcRequestMessage,
-  WsHubSessionRecord,
+import {
+  redactRepoStateForRemote,
+  type WsHubEventMessage,
+  type WsHubRepoState,
+  type WsHubRpcRequestMessage,
+  type WsHubSessionPatch,
+  type WsHubSessionRecord,
 } from "../../extensions/shared/ws-hub-protocol.ts";
 import {
   applyPiAsyncStatusFrame,
@@ -156,6 +159,7 @@ function redactRuntimeSessionForRemote(session: Record<string, unknown>): Record
     ...rest,
     ...(typeof rest.cwd === "string" ? { cwd: redactCwdForRemote(rest.cwd) } : {}),
     ...(typeof rest.projectRoot === "string" ? { projectRoot: redactCwdForRemote(rest.projectRoot) } : {}),
+    ...(rest.repo ? { repo: redactRepoStateForRemote(rest.repo as WsHubRepoState) } : {}),
   };
 }
 
@@ -444,6 +448,7 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
 
       const piClient = registerPidashSession(piClients, socketRef, effectiveParsed, broadcastFromStateHelper);
       if (!piClient) return;
+      if (helloInfo?.session.repo) piClient.session.repo = helloInfo.session.repo;
 
       const runtimeSid = piClient.session.sessionId;
       replayBatchSessions.delete(runtimeSid);
@@ -1127,6 +1132,17 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
 
     onPeerHello(session: WsHubSessionRecord, meta?: WsHubConnectionMeta): void {
       peerHelloMeta.set(session.sessionId, { session, meta });
+    },
+
+    onSessionUpdate(peerSessionId: string, patch: WsHubSessionPatch): void {
+      const helloInfo = peerHelloMeta.get(peerSessionId);
+      if (!patch.repo || !helloInfo) return;
+      // `register` can arrive after this patch and reads the state from here.
+      helloInfo.session = { ...helloInfo.session, repo: patch.repo };
+      const piClient = piClients.get(peerSessionToRuntimeId.get(peerSessionId) ?? "");
+      if (!piClient) return;
+      piClient.session.repo = patch.repo;
+      broadcastFromStateHelper({ type: "session_updated", session: piClient.session });
     },
 
     onPeerDisconnect(peerSessionId: string): void {

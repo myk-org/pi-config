@@ -1,4 +1,5 @@
 import type { DecisionModelRuntimeStats } from "./decision-model.ts";
+import type { WsHubRepoState } from "./ws-hub-protocol.ts";
 export type { DecisionModelRuntimeStats };
 
 /** Session info shared between pidash-server and pidash-ui. */
@@ -19,6 +20,8 @@ export interface SessionInfo {
   lastActivity: number;
   active: boolean;
   sessionFile?: string;
+  /** Repo identity (`host/path` of `origin`) and worktrees, reported by the session itself. */
+  repo?: WsHubRepoState;
   gitDirty?: boolean;
   gitChanges?: number;
   container?: boolean;

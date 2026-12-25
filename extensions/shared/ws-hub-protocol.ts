@@ -30,6 +30,23 @@ export interface WsHubMachinesSyncRexParams {
 const WS_HUB_DOMAIN_SET = new Set<string>(WS_HUB_DOMAINS);
 const WS_HUB_STATUS_SET = new Set<string>(["idle", "working", "waiting_for_input"]);
 
+export interface WsHubRepoWorktree {
+  path: string;
+  branch: string | null;
+  head: string;
+  isMain: boolean;
+  /** Number of uncommitted files, or `null` when Git could not tell. */
+  changedFiles: number | null;
+}
+
+/** Repo identity and local Git state of a session. Older peers do not send it. */
+export interface WsHubRepoState {
+  /** `host/path` of the `origin` remote, without scheme, credentials, or `.git`. Absent without a usable `origin`. */
+  origin?: string;
+  /** Empty when the folder of the session is not a Git repo. */
+  worktrees: WsHubRepoWorktree[];
+}
+
 export interface WsHubSessionRecord {
   sessionId: string;
   project: string;
@@ -45,6 +62,7 @@ export interface WsHubSessionRecord {
   supervised: boolean;
   pid?: number;
   branch?: string;
+  repo?: WsHubRepoState;
   model?: string;
   subagentChild?: boolean;
   parentSessionId?: string;
@@ -57,7 +75,7 @@ export interface WsHubSessionRecord {
 }
 
 export type WsHubSessionPatch = Partial<
-  Pick<WsHubSessionRecord, "cwd" | "cname" | "purpose" | "branch" | "model" | "status" | "capabilities">
+  Pick<WsHubSessionRecord, "cwd" | "cname" | "purpose" | "branch" | "repo" | "model" | "status" | "capabilities">
 >;
 
 export interface WsHubHelloMessage {
@@ -74,6 +92,7 @@ export interface WsHubHelloMessage {
   supervised?: boolean;
   pid?: number;
   branch?: string;
+  repo?: WsHubRepoState;
   model?: string;
   subagentChild?: boolean;
   parentSessionId?: string;
@@ -159,6 +178,31 @@ export function isValidSessionId(v: unknown): v is string {
   return !/[\x00-\x1f\x7f\s]/.test(v);
 }
 
+/** `host[:port]/path`. Rejects `@`, `?` and `#`, so a remote URL that still has credentials never passes. */
+const REPO_ORIGIN_RE = /^[a-z0-9.-]+(?::\d{1,5})?(?:\/[^\s/@:?#\\]+)+$/;
+const MAX_REPO_WORKTREES = 200;
+
+export function isValidRepoOrigin(v: unknown): v is string {
+  return isNonEmptyString(v, 512) && REPO_ORIGIN_RE.test(v);
+}
+
+function parseRepoState(v: unknown): WsHubRepoState | null {
+  if (!isPlainObject(v) || !Array.isArray(v.worktrees)) return null;
+  const worktrees: WsHubRepoWorktree[] = [];
+  for (const wt of v.worktrees.slice(0, MAX_REPO_WORKTREES)) {
+    if (!isPlainObject(wt) || !isNonEmptyString(wt.path, 4096)) continue;
+    const changed = wt.changedFiles;
+    worktrees.push({
+      path: wt.path,
+      branch: isNonEmptyString(wt.branch, 1024) ? wt.branch : null,
+      head: isNonEmptyString(wt.head, 64) ? wt.head : "",
+      isMain: wt.isMain === true,
+      changedFiles: typeof changed === "number" && Number.isSafeInteger(changed) && changed >= 0 ? changed : null,
+    });
+  }
+  return { ...(isValidRepoOrigin(v.origin) ? { origin: v.origin } : {}), worktrees };
+}
+
 function parseCapabilities(v: unknown): WsHubDomain[] | null {
   if (!Array.isArray(v) || v.length > 64) return null;
   const out: WsHubDomain[] = [];
@@ -218,6 +262,8 @@ export function parseWsHubMessage(raw: string): WsHubMessage | null {
       if (typeof parsed.supervised === "boolean") msg.supervised = parsed.supervised;
       if (typeof parsed.pid === "number") msg.pid = parsed.pid;
       if (typeof parsed.branch === "string") msg.branch = parsed.branch;
+      const repo = parseRepoState(parsed.repo);
+      if (repo) msg.repo = repo;
       if (typeof parsed.model === "string") msg.model = parsed.model;
       if (typeof parsed.subagentChild === "boolean") msg.subagentChild = parsed.subagentChild;
       if (typeof parsed.parentSessionId === "string" && parsed.parentSessionId.trim()) {
@@ -287,6 +333,8 @@ export function parseWsHubMessage(raw: string): WsHubMessage | null {
         if (typeof rawPatch.branch !== "string") return null;
         patch.branch = rawPatch.branch;
       }
+      const repo = parseRepoState(rawPatch.repo);
+      if (repo) patch.repo = repo;
       if (rawPatch.model !== undefined) {
         if (typeof rawPatch.model !== "string") return null;
         patch.model = rawPatch.model;
@@ -385,16 +433,25 @@ export function parseWsHubMessage(raw: string): WsHubMessage | null {
   }
 }
 
+function lastPathSegment(p: string): string {
+  const trimmed = p.replace(/[\\/]+$/, "");
+  return trimmed ? path.posix.basename(trimmed.replace(/\\/g, "/")) || "." : "";
+}
+
+/** Reduce the absolute worktree paths of a repo state to their folder names. */
+export function redactRepoStateForRemote(repo: WsHubRepoState): WsHubRepoState {
+  return { ...repo, worktrees: repo.worktrees.map((wt) => ({ ...wt, path: lastPathSegment(wt.path) })) };
+}
+
 /**
  * Redact host-sensitive fields from a session record before returning it to remote callers:
- * reduces absolute host `cwd` to its final directory basename and omits host `pid`.
+ * reduces absolute host paths (`cwd`, worktrees) to their final directory basename and omits host `pid`.
  */
 export function redactSessionForRemote(s: WsHubSessionRecord): WsHubSessionRecord {
   const { pid: _pid, rexBlock: _rexBlock, ...rest } = s;
-  const trimmed = s.cwd.replace(/[\\/]+$/, "");
-  const safeCwd = trimmed ? path.posix.basename(trimmed.replaceAll("\\", "/")) || "." : "";
   return {
     ...rest,
-    cwd: safeCwd,
+    cwd: lastPathSegment(s.cwd),
+    ...(s.repo ? { repo: redactRepoStateForRemote(s.repo) } : {}),
   };
 }

@@ -371,6 +371,7 @@ export function createSessionsHandler(opts: SessionsHandlerOptions = {}): Sessio
         ...(patch.cname !== undefined ? { cname: patch.cname } : {}),
         ...(patch.purpose !== undefined ? { purpose: patch.purpose } : {}),
         ...(patch.branch !== undefined ? { branch: patch.branch } : {}),
+        ...(patch.repo !== undefined ? { repo: patch.repo } : {}),
         ...(patch.model !== undefined ? { model: patch.model } : {}),
         ...(patch.status !== undefined ? { status: patch.status } : {}),
         ...(patch.capabilities !== undefined ? { capabilities: [...patch.capabilities] } : {}),

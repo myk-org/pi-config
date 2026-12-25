@@ -14,11 +14,13 @@ import {
   MAX_WS_HUB_FRAME_BYTES,
   WS_HUB_PROTOCOL_VERSION,
   parseWsHubMessage,
+  redactRepoStateForRemote,
   redactSessionForRemote,
   type WsHubDomain,
   type WsHubEventMessage,
   type WsHubHelloMessage,
   type WsHubMessage,
+  type WsHubRepoState,
   type WsHubRole,
   type WsHubRpcRequestMessage,
   type WsHubRpcResponseMessage,
@@ -258,6 +260,10 @@ function redactPatchForRemote(patch: Record<string, unknown>): Record<string, un
     next.cwd = trimmed ? path.posix.basename(trimmed.replaceAll("\\", "/")) || "." : "";
     changed = true;
   }
+  if (next.repo) {
+    next.repo = redactRepoStateForRemote(next.repo as WsHubRepoState);
+    changed = true;
+  }
   if ("pid" in next) {
     delete next.pid;
     changed = true;
@@ -355,6 +361,7 @@ function buildSessionRecord(
       supervised: Boolean(msg.supervised),
       ...(msg.pid !== undefined ? { pid: msg.pid } : {}),
       ...(msg.branch !== undefined ? { branch: msg.branch } : {}),
+      ...(msg.repo ? { repo: msg.repo } : {}),
       ...(msg.model !== undefined ? { model: msg.model } : {}),
       ...(msg.subagentChild === true ? { subagentChild: true } : {}),
       ...(msg.parentSessionId !== undefined ? { parentSessionId: msg.parentSessionId } : {}),
@@ -383,6 +390,7 @@ function buildSessionRecord(
     supervised: Boolean(msg.supervised),
     ...(msg.pid !== undefined ? { pid: msg.pid } : {}),
     ...(msg.branch !== undefined ? { branch: msg.branch } : {}),
+    ...(msg.repo ? { repo: msg.repo } : {}),
     ...(msg.model !== undefined ? { model: msg.model } : {}),
     ...(msg.subagentChild === true ? { subagentChild: true } : {}),
     ...(msg.parentSessionId !== undefined ? { parentSessionId: msg.parentSessionId } : {}),

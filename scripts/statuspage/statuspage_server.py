@@ -72,7 +72,7 @@ def _load_network_mounts_mod() -> Any:
     global _NETWORK_MOUNTS_MOD
     if _NETWORK_MOUNTS_MOD is None:
         existing = sys.modules.get("network_mounts") or sys.modules.get("_statuspage_network_mounts")
-        if existing is not None and callable(getattr(existing, "get_unreachable_network_mount", None)):
+        if existing is not None and callable(getattr(existing, "find_network_mount", None)):
             _NETWORK_MOUNTS_MOD = existing
         else:
             spec = importlib.util.spec_from_file_location("_statuspage_network_mounts", NETWORK_MOUNTS_SCRIPT)
@@ -86,8 +86,8 @@ def _load_network_mounts_mod() -> Any:
 
 
 def _unavailable_network_mount(path: Path | str) -> Any | None:
-    """Return the unreachable ``NetworkMount`` for ``path`` without calling ``stat``/``resolve`` on it."""
-    return _load_network_mounts_mod().get_unreachable_network_mount(path)
+    """Return the ``NetworkMount`` for ``path`` without calling ``stat``/``resolve`` on it."""
+    return _load_network_mounts_mod().find_network_mount(path)
 
 
 def _safe_lexical_path(path: Path | str) -> Path:
@@ -96,7 +96,7 @@ def _safe_lexical_path(path: Path | str) -> Path:
 
 
 def _repo_git_unavailable_mount(repo_dir: Path) -> Any | None:
-    """Return the unreachable ``NetworkMount`` for ``repo_dir/.git`` (symlink or ``gitdir:`` file)."""
+    """Return the ``NetworkMount`` for ``repo_dir/.git`` (symlink or ``gitdir:`` file)."""
     dot_git = repo_dir / ".git"
     dot_git_mount = _unavailable_network_mount(dot_git)
     if dot_git_mount is not None:
@@ -120,7 +120,7 @@ def _repo_git_unavailable_mount(repo_dir: Path) -> Any | None:
 
 
 def _target_unavailable_mount(target: RepoTarget) -> Any | None:
-    """Return the unreachable ``NetworkMount`` affecting ``target.repo_path``, its ``.git``, or ``target.out_dir``."""
+    """Return the ``NetworkMount`` affecting ``target.repo_path``, its ``.git``, or ``target.out_dir``."""
     mount = _unavailable_network_mount(target.repo_path)
     if mount is not None:
         return mount
@@ -226,9 +226,33 @@ MAX_BODY_BYTES = 64 * 1024
 KEEPALIVE_INTERVAL_SECONDS = 25.0
 SSE_POLL_INTERVAL_SECONDS = 0.5
 GENERATE_TIMEOUT_SECONDS = 900
+REMOTE_SYNC_INTERVAL_SECONDS = 5.0
+REMOTE_REFRESH_MIN_SECONDS = 30.0
+REMOTE_DISCONNECTED_KEEP_SECONDS = 24 * 3600.0
+LOCAL_IDENTITY_TTL_SECONDS = 60.0
 
 # Exposed lock for single-repo callers/tests; each RepoTarget also carries its own lock.
 _GENERATE_LOCK = threading.Lock()
+
+
+@dataclass
+class RemoteRepoState:
+    """What the sessions of a repo on another machine last reported to ``pi-ws-server``."""
+
+    machine: str
+    origin: str
+    session_ids: list[str]
+    worktrees: list[dict[str, Any]]
+    connected: bool = True
+    disconnected_at: str = ""
+    disconnected_mono: float = 0.0
+    refreshed_mono: float | None = None
+    needs_refresh: bool = True
+
+    @property
+    def main_path(self) -> str:
+        main = next((wt for wt in self.worktrees if wt.get("isMain") is True), self.worktrees[0])
+        return str(main.get("path") or "")
 
 
 @dataclass
@@ -239,9 +263,21 @@ class RepoTarget:
     out_dir: Path
     config_path: Path | None = None
     skip_qodo: bool = False
+    remote: RemoteRepoState | None = None
+    identity: str = ""
+    identity_mono: float | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
     last_lock: threading.Lock = field(default_factory=threading.Lock)
     last_refresh: dict[str, Any] = field(default_factory=lambda: {"at": "", "ok": None, "detail": "", "digest": ""})
+
+    def local_identity(self) -> str:
+        """Identity of the local ``origin`` remote, read from Git at most once a minute."""
+        now = time.monotonic()
+        if self.identity_mono is None or now - self.identity_mono >= LOCAL_IDENTITY_TTL_SECONDS:
+            unreadable = _target_unavailable_mount(self) is not None
+            self.identity = "" if unreadable else _load_statuspage_mod().repo_identity(self.repo_path)
+            self.identity_mono = now
+        return self.identity
 
     def get_last_refresh(self) -> dict[str, Any]:
         with self.last_lock:
@@ -524,7 +560,7 @@ def regenerate_target(
     """Run ``statuspage.py`` for ``target``, serialized behind its lock."""
     mount = _target_unavailable_mount(target)
     if mount is not None:
-        detail = f"network mount unavailable: {mount.mountpoint} ({mount.fstype})"
+        detail = f"network mounts are not read: {mount.mountpoint} ({mount.fstype})"
         log.warning(
             "network_mount_unavailable action=skip_regenerate slug=%s path=%s mountpoint=%s fstype=%s source=%s",
             target.slug,
@@ -549,6 +585,26 @@ def regenerate_target(
             "--out",
             str(target.out_dir),
         ]
+        if target.remote is not None:
+            state_path = target.out_dir / "remote-state.json"
+            try:
+                target.out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                state_path.write_text(
+                    json.dumps({
+                        "name": target.label,
+                        "machine": target.remote.machine,
+                        "origin": target.remote.origin,
+                        "session_ids": target.remote.session_ids,
+                        "worktrees": target.remote.worktrees,
+                    }),
+                    encoding="utf-8",
+                )
+            except OSError as exc:
+                detail = f"cannot write {state_path}: {exc}"
+                finished_at = datetime.now(UTC).isoformat(timespec="seconds")
+                target.set_last_refresh(at=finished_at, ok=False, detail=detail, digest="")
+                return 1, detail, finished_at
+            cmd.extend(["--remote-state", str(state_path)])
         if target.config_path is not None:
             cmd.extend(["--config", str(target.config_path)])
         if target.skip_qodo:
@@ -1002,7 +1058,7 @@ def _load_hub_targets(
     *,
     skip_qodo: bool = False,
 ) -> tuple[list[RepoTarget], set[str], set[Path]]:
-    """Load hub targets from ``reg_path``, auto-pruning deleted or non-git entries atomically."""
+    """Load hub targets from ``reg_path``, auto-pruning deleted, non-git, and network-mount entries atomically."""
     used_slugs: set[str] = set()
     seen_paths: set[Path] = set()
     targets: list[RepoTarget] = []
@@ -1014,7 +1070,7 @@ def _load_hub_targets(
         repo_mount = _unavailable_network_mount(raw_saved_path)
         if repo_mount is not None:
             log.warning(
-                "network_mount_unavailable action=preserve_registry_entry path=%s mountpoint=%s fstype=%s source=%s",
+                "network_mount_unavailable action=remove_registry_entry path=%s mountpoint=%s fstype=%s source=%s",
                 raw_saved_path,
                 repo_mount.mountpoint,
                 repo_mount.fstype,
@@ -1025,7 +1081,7 @@ def _load_hub_targets(
         else:
             saved_path = Path(raw_saved_path).resolve()
             state = _classify_repo_root(saved_path)
-        if state == "stale":
+        if state in ("stale", "network_unavailable"):
             pruned_paths.append(str(saved_path))
             changed = True
             continue
@@ -1045,9 +1101,6 @@ def _load_hub_targets(
                 out_unavailable = True
             else:
                 out_dir = Path(raw_out_dir).resolve()
-        elif state == "network_unavailable":
-            out_dir = _safe_lexical_path(saved_path / ".pi" / "tmp" / "statuspage")
-            out_unavailable = True
         else:
             default_out = saved_path / ".pi" / "tmp" / "statuspage"
             default_out_mount = _unavailable_network_mount(default_out)
@@ -1356,7 +1409,7 @@ class AutoRefreshManager:
         log.info("auto_refresh_cycle_start interval_minutes=%d", interval_snapshot)
         try:
             self.poll_settings()
-            targets = server.snapshot_targets()
+            targets = server.all_targets()
             single_repo = not server.multi_repo
             for target in targets:
                 if server.stop_event.is_set():
@@ -1557,14 +1610,71 @@ def _read_status_snapshot(
     return stat_key, digest, generated_at
 
 
-def _fetch_live_ws_sessions(timeout: float = 0.75) -> list[dict[str, Any]]:
-    """Fetch live pi-ws-server sessions once per /repos.json request; fall back to [] on error."""
+def _fetch_live_ws_sessions(timeout: float = 0.75) -> list[dict[str, Any]] | None:
+    """Fetch live pi-ws-server sessions; ``None`` when the server does not answer."""
     try:
         sessions = _load_statuspage_mod()._fetch_sessions_json(timeout=timeout)
     except Exception as exc:
         log.debug("live ws sessions fetch failed error=%s", exc)
-        return []
-    return [s for s in sessions if isinstance(s, dict)] if isinstance(sessions, list) else []
+        return None
+    return [s for s in sessions if isinstance(s, dict)] if isinstance(sessions, list) else None
+
+
+def _collect_remote_repo_states(
+    sessions: list[dict[str, Any]], local_identities: set[str]
+) -> dict[tuple[str, str], RemoteRepoState]:
+    """Group live sessions of other machines by machine and repo, without the repos that are local too.
+
+    Two clones of one repo on one machine are one entry; the newest session of each clone reports its worktrees.
+    """
+    mod = _load_statuspage_mod()
+    clones: dict[tuple[str, str], dict[str, tuple[str, list[dict[str, Any]]]]] = {}
+    session_ids: dict[tuple[str, str], list[str]] = {}
+    origins: dict[tuple[str, str], str] = {}
+    for session in sessions:
+        if not mod.is_remote_interactive_session(session):
+            continue
+        origin = mod.session_repo_origin(session)
+        repo = session.get("repo")
+        raw_worktrees = repo.get("worktrees") if isinstance(repo, dict) else None
+        worktrees = [
+            wt
+            for wt in (raw_worktrees if isinstance(raw_worktrees, list) else [])
+            if isinstance(wt, dict) and wt.get("path")
+        ]
+        if not worktrees or (origin and origin.lower() in local_identities):
+            continue
+        machine = str(session.get("machine") or "").strip() or "remote"
+        main_path = str(next((wt for wt in worktrees if wt.get("isMain") is True), worktrees[0])["path"])
+        key = (machine, origin.lower() or main_path)
+        seen_at = str(session.get("lastSeenAt") or "")
+        known = clones.setdefault(key, {}).get(main_path)
+        if known is None or seen_at > known[0]:
+            clones[key][main_path] = (seen_at, worktrees)
+        session_ids.setdefault(key, []).append(str(session.get("sessionId") or ""))
+        origins[key] = origin
+    return {
+        key: RemoteRepoState(
+            machine=key[0],
+            origin=origins[key],
+            session_ids=sorted(session_ids[key]),
+            worktrees=[wt for _main, (_seen, wts) in sorted(by_main.items()) for wt in wts],
+        )
+        for key, by_main in clones.items()
+    }
+
+
+def remote_repos_loop(server: StatusPageHTTPServer) -> None:
+    """Follow the repos of other machines and refresh each one after its reported state changed."""
+    while not server.stop_event.is_set():
+        try:
+            server.sync_remote_repos(_fetch_live_ws_sessions())
+            for target in server.take_remote_refresh():
+                regenerate_target(target, stop_event=server.stop_event)
+        except Exception:
+            log.exception("remote_repos_sync_failed")
+        if server.stop_event.wait(REMOTE_SYNC_INTERVAL_SECONDS):
+            return
 
 
 def _normalize_remote_sessions(raw: Any) -> dict[str, Any]:
@@ -1585,26 +1695,11 @@ def _normalize_remote_sessions(raw: Any) -> dict[str, Any]:
     return {"count": count, "machines": machines}
 
 
-def _repo_match_tokens(target: RepoTarget) -> set[str]:
-    """Return lowercased repo identity tokens used for remote-session matching."""
-    raw_tokens = (target.slug, target.label, target.repo_path.name)
-    return {str(tok or "").strip().lower() for tok in raw_tokens if str(tok or "").strip()}
-
-
-def _ambiguous_repo_tokens(targets: list[RepoTarget]) -> set[str]:
-    """Tokens shared by multiple registered repos (basename/label fallback unsafe)."""
-    counts: dict[str, int] = {}
-    for target in targets:
-        for token in _repo_match_tokens(target):
-            counts[token] = counts.get(token, 0) + 1
-    return {token for token, count in counts.items() if count > 1}
-
-
 def _repo_summary_entry(
     target: RepoTarget,
     *,
     live_sessions: list[dict[str, Any]] | None = None,
-    ambiguous_tokens: set[str] | None = None,
+    hub_reachable: bool = True,
 ) -> dict[str, Any]:
     name = target.label
     summary: dict[str, Any] = {}
@@ -1622,27 +1717,35 @@ def _repo_summary_entry(
                 raw_remote_sessions = data.get("remote_sessions")
         except (OSError, json.JSONDecodeError):
             pass
-    if live_sessions is not None:
-        remote_sessions = _normalize_remote_sessions(
-            _load_statuspage_mod().match_remote_interactive_sessions(
-                live_sessions,
-                repo_path=target.repo_path,
-                slug=target.slug,
-                label=target.label,
-                name=name,
-                ambiguous_tokens=ambiguous_tokens,
-            )
-        )
+    if target.remote is not None:
+        session_ids = target.remote.session_ids
+        machines = [target.remote.machine] if session_ids else []
+        remote_sessions = {"count": len(session_ids), "machines": machines}
+    elif live_sessions is not None:
+        matched = _load_statuspage_mod().match_remote_interactive_sessions(live_sessions, target.local_identity())
+        session_ids = matched["session_ids"]
+        remote_sessions = _normalize_remote_sessions(matched)
     else:
+        session_ids = []
         remote_sessions = _normalize_remote_sessions(raw_remote_sessions)
+    remote: dict[str, Any] | None = None
+    if target.remote is not None:
+        remote = {
+            "machine": target.remote.machine,
+            "origin": target.remote.origin,
+            "state": ("connected" if hub_reachable else "unknown") if target.remote.connected else "disconnected",
+            "disconnected_at": target.remote.disconnected_at,
+        }
     return {
         "slug": target.slug,
         "label": target.label,
         "name": name,
-        "path": str(target.repo_path),
+        "path": target.remote.main_path if target.remote is not None else str(target.repo_path),
+        **({"remote": remote} if remote is not None else {}),
         "generated_at": generated_at,
         "summary": summary,
         "remote_sessions": remote_sessions,
+        "remote_session_ids": session_ids,
         "index_url": f"/r/{target.slug}/index.html",
         "status_url": f"/r/{target.slug}/status.json",
         "refresh_url": f"/r/{target.slug}/refresh",
@@ -1656,8 +1759,8 @@ def _sanitize_label(raw: str) -> str:
     return cleaned[:128]
 
 
-def _fallback_html(target: RepoTarget | None, *, has_ready: bool | None = None) -> bytes:
-    label = _sanitize_label(target.label if target is not None else "Projects") or "Projects"
+def _fallback_html(target: RepoTarget | None, *, has_ready: bool | None = None, label: str = "") -> bytes:
+    label = _sanitize_label(target.label if target is not None else label) or "Projects"
     safe_label = html_escape(label, quote=True)
     template = (Path(__file__).parent / "statuspage.html").read_text(encoding="utf-8")
     effective_ready = (
@@ -1734,6 +1837,9 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
         self.usage_sessions_dir = usage_sessions_dir
         self.auto_refresh = auto_refresh if auto_refresh is not None else AutoRefreshManager(settings_dir=settings_dir)
         self.repos_version = 0
+        # Repos of other machines, known from ``pi-ws-server`` only: (machine, identity or path) -> target.
+        self.remote_targets: dict[tuple[str, str], RepoTarget] = {}
+        self.remote_hub_reachable = True
         self.stop_event = stop_event
         self.remote_read_only = bool(remote_read_only)
         self.out_dir = str(self.targets[0].out_dir) if self.targets else ""
@@ -1751,19 +1857,105 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
         with self.targets_lock:
             return list(self.targets)
 
+    def all_targets(self) -> list[RepoTarget]:
+        """Local repos, then the repos of other machines."""
+        with self.targets_lock:
+            return [*self.targets, *self.remote_targets.values()]
+
     def get_target(self, slug: str) -> RepoTarget | None:
         with self.targets_lock:
-            return self.targets_by_slug.get(slug)
+            return self.targets_by_slug.get(slug) or next(
+                (t for t in self.remote_targets.values() if t.slug == slug), None
+            )
+
+    def sync_remote_repos(self, sessions: list[dict[str, Any]] | None) -> None:
+        """Update the repos of other machines from live hub sessions (``None``: the hub did not answer)."""
+        if not self.hub_mode or self.registry_path is None:
+            return
+        local = {ident.lower() for t in self.snapshot_targets() if (ident := t.local_identity())}
+        reported = _collect_remote_repo_states(sessions or [], local)
+        now = time.monotonic()
+        with self.targets_lock:
+            changed = self.remote_hub_reachable != (sessions is not None)
+            self.remote_hub_reachable = sessions is not None
+            for key, target in list(self.remote_targets.items()):
+                state = target.remote
+                assert state is not None
+                if state.origin.lower() in local:
+                    del self.remote_targets[key]
+                    changed = True
+                elif sessions is None or key in reported:
+                    continue
+                elif state.connected:
+                    state.connected = False
+                    state.disconnected_at = datetime.now(UTC).isoformat(timespec="seconds")
+                    state.disconnected_mono = now
+                    state.session_ids = []
+                    changed = True
+                    log.info("remote_repo_disconnected slug=%s machine=%s", target.slug, state.machine)
+                elif now - state.disconnected_mono >= REMOTE_DISCONNECTED_KEEP_SECONDS:
+                    del self.remote_targets[key]
+                    changed = True
+            for key, new in reported.items():
+                known = self.remote_targets.get(key)
+                if known is None or known.remote is None:
+                    self.remote_targets[key] = self._new_remote_target(key, new)
+                    changed = True
+                    continue
+                old = known.remote
+                same_git = old.worktrees == new.worktrees
+                if old.connected and same_git and old.session_ids == new.session_ids:
+                    continue
+                new.refreshed_mono = old.refreshed_mono
+                new.needs_refresh = True
+                known.remote = new
+                changed = True
+            if changed:
+                self.repos_version += 1
+
+    def _new_remote_target(self, key: tuple[str, str], state: RemoteRepoState) -> RepoTarget:
+        label = (state.origin or state.main_path.rstrip("/")).rsplit("/", 1)[-1] or "repo"
+        used = {t.slug for t in (*self.targets, *self.remote_targets.values())}
+        slug = _slugify(f"{label}-{state.machine}", used)
+        assert self.registry_path is not None
+        # Not by slug: another repo can get the same slug after a restart and must not find these files.
+        digest = hashlib.sha256("\0".join(key).encode()).hexdigest()[:16]
+        out_dir = self.registry_path.parent / "remote" / digest
+        log.info("remote_repo_added slug=%s machine=%s origin=%s", slug, state.machine, state.origin or "-")
+        return RepoTarget(
+            slug=slug,
+            label=label,
+            repo_path=out_dir,
+            out_dir=out_dir,
+            skip_qodo=self.default_skip_qodo,
+            remote=state,
+        )
+
+    def take_remote_refresh(self) -> list[RepoTarget]:
+        """Remote repos whose reported state changed and whose last refresh is not too recent."""
+        now = time.monotonic()
+        due: list[RepoTarget] = []
+        with self.targets_lock:
+            for target in self.remote_targets.values():
+                state = target.remote
+                if state is None or not state.needs_refresh or not state.connected:
+                    continue
+                if state.refreshed_mono is not None and now - state.refreshed_mono < REMOTE_REFRESH_MIN_SECONDS:
+                    continue
+                state.needs_refresh = False
+                state.refreshed_mono = now
+                due.append(target)
+        return due
 
     def prune_stale_targets(self) -> list[str]:
-        """Remove registered repos whose directory no longer exists or is no longer a git repository."""
+        """Remove registered repos whose directory is gone, no longer a git repository, or on a network mount."""
         with self.targets_lock:
             kept: list[RepoTarget] = []
             pruned_slugs: list[str] = []
             pruned_paths: list[str] = []
             for target in self.targets:
                 state = _classify_repo_root(target.repo_path)
-                if state == "stale":
+                if state in ("stale", "network_unavailable"):
                     pruned_slugs.append(target.slug)
                     pruned_paths.append(str(target.repo_path))
                 else:
@@ -1802,7 +1994,7 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
                 mount.fstype,
                 mount.source,
             )
-            raise ValueError(f"network mount unavailable: {repo_path} (mount {mount.mountpoint}, {mount.fstype})")
+            raise ValueError(f"network mounts are not read: {repo_path} (mount {mount.mountpoint}, {mount.fstype})")
         if out_dir is not None:
             out_mount = _unavailable_network_mount(out_dir)
             if out_mount is not None:
@@ -1814,7 +2006,7 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
                     out_mount.source,
                 )
                 raise ValueError(
-                    f"network mount unavailable: {out_dir} (mount {out_mount.mountpoint}, {out_mount.fstype})"
+                    f"network mounts are not read: {out_dir} (mount {out_mount.mountpoint}, {out_mount.fstype})"
                 )
         resolved_input = repo_path.resolve()
         if not resolved_input.is_dir():
@@ -1829,7 +2021,7 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
                 git_mount.source,
             )
             raise ValueError(
-                f"network mount unavailable: {resolved_input / '.git'} "
+                f"network mounts are not read: {resolved_input / '.git'} "
                 f"(mount {git_mount.mountpoint}, {git_mount.fstype})"
             )
         git_root = _find_git_root(resolved_input)
@@ -1849,7 +2041,7 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
                     default_out_mount.source,
                 )
                 raise ValueError(
-                    f"network mount unavailable: {default_out} "
+                    f"network mounts are not read: {default_out} "
                     f"(mount {default_out_mount.mountpoint}, {default_out_mount.fstype})"
                 )
             resolved_out = default_out.resolve()
@@ -1871,7 +2063,7 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
                         if self.registry_path is not None:
                             _save_registry(self.registry_path, self.targets)
                     return existing, False
-            used = set(self.targets_by_slug.keys())
+            used = {t.slug for t in self.all_targets()}
             effective_label = label.strip() or resolved_repo.name
             slug = _slugify(effective_label, used)
             target = RepoTarget(
@@ -1895,6 +2087,11 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
 
     def unregister_repo(self, slug: str) -> bool:
         with self.targets_lock:
+            remote_key = next((k for k, t in self.remote_targets.items() if t.slug == slug), None)
+            if remote_key is not None:
+                del self.remote_targets[remote_key]
+                self.repos_version += 1
+                return True
             target = self.targets_by_slug.pop(slug, None)
             if target is None:
                 return False
@@ -1981,14 +2178,14 @@ class StatusPageHandler(BaseHTTPRequestHandler):
         if mount is not None:
             if clean_rel == "index.html" and fallback_target is not None:
                 is_multi = self.server.multi_repo or self.server.hub_mode
-                scope = self.server.snapshot_targets() if is_multi else [fallback_target]
+                scope = self.server.all_targets() if is_multi else [fallback_target]
                 has_ready = _any_target_has_ready(scope)
                 body = _fallback_html(fallback_target, has_ready=has_ready)
                 if has_ready:
                     body = _inject_hub_favicon(body, has_ready=True)
                 self._send_bytes(200, "text/html; charset=utf-8", body)
                 return
-            self._send_json(503, {"error": f"network mount unavailable: {mount.mountpoint} ({mount.fstype})"})
+            self._send_json(503, {"error": f"network mounts are not read: {mount.mountpoint} ({mount.fstype})"})
             return
         try:
             root = out_dir.resolve()
@@ -2001,7 +2198,7 @@ class StatusPageHandler(BaseHTTPRequestHandler):
         if not candidate.is_file():
             if clean_rel == "index.html" and fallback_target is not None:
                 is_multi = self.server.multi_repo or self.server.hub_mode
-                scope = self.server.snapshot_targets() if is_multi else [fallback_target]
+                scope = self.server.all_targets() if is_multi else [fallback_target]
                 has_ready = _any_target_has_ready(scope)
                 body = _fallback_html(fallback_target, has_ready=has_ready)
                 if has_ready:
@@ -2022,14 +2219,14 @@ class StatusPageHandler(BaseHTTPRequestHandler):
             self._send_json(500, {"error": str(exc)})
             return
         if clean_rel == "index.html" and (self.server.multi_repo or self.server.hub_mode):
-            data = _inject_hub_favicon(data, has_ready=_any_target_has_ready(self.server.snapshot_targets()))
+            data = _inject_hub_favicon(data, has_ready=_any_target_has_ready(self.server.all_targets()))
         self._send_bytes(200, ctype, data)
 
     def _handle_refresh(self, target: RepoTarget) -> None:
         mount = _target_unavailable_mount(target)
         if mount is not None:
             finished_at = datetime.now(UTC).isoformat(timespec="seconds")
-            detail = f"network mount unavailable: {mount.mountpoint} ({mount.fstype})"
+            detail = f"network mounts are not read: {mount.mountpoint} ({mount.fstype})"
             log.warning(
                 "network_mount_unavailable action=reject_refresh slug=%s path=%s mountpoint=%s fstype=%s source=%s",
                 target.slug,
@@ -2067,7 +2264,7 @@ class StatusPageHandler(BaseHTTPRequestHandler):
             if single_slug is not None:
                 t = self.server.get_target(single_slug)
                 return [t] if t is not None else []
-            return self.server.snapshot_targets()
+            return self.server.all_targets()
 
         state: dict[str, tuple[tuple[int, int, int] | None, str]] = {}
         for target in current_targets():
@@ -2170,6 +2367,10 @@ class StatusPageHandler(BaseHTTPRequestHandler):
             slug = unquote(route[len("/api/repos/") :]).strip()
             if not slug or "/" in slug:
                 self._send_json(400, {"error": "invalid slug"})
+                return
+            target = self.server.get_target(slug)
+            if target is not None and target.remote is not None and target.remote.connected:
+                self._send_json(409, {"error": f"a Pi session on {target.remote.machine} still works in this repo"})
                 return
             removed = self.server.unregister_repo(slug)
             if not removed:
@@ -2315,9 +2516,9 @@ class StatusPageHandler(BaseHTTPRequestHandler):
 
         if route == "/repos.json":
             self.server.prune_stale_targets()
-            targets = self.server.snapshot_targets()
-            live_sessions = _fetch_live_ws_sessions()
-            ambiguous_tokens = _ambiguous_repo_tokens(targets)
+            sessions = _fetch_live_ws_sessions()
+            self.server.sync_remote_repos(sessions)
+            targets = self.server.all_targets()
             self._send_json(
                 200,
                 {
@@ -2326,8 +2527,8 @@ class StatusPageHandler(BaseHTTPRequestHandler):
                     "repos": [
                         _repo_summary_entry(
                             t,
-                            live_sessions=live_sessions,
-                            ambiguous_tokens=ambiguous_tokens,
+                            live_sessions=sessions or [],
+                            hub_reachable=sessions is not None,
                         )
                         for t in targets
                     ],
@@ -2337,7 +2538,7 @@ class StatusPageHandler(BaseHTTPRequestHandler):
             return
 
         if route in ("/favicon.ico", "/favicon.svg"):
-            has_ready = _any_target_has_ready(self.server.snapshot_targets())
+            has_ready = _any_target_has_ready(self.server.all_targets())
             self._send_bytes(200, "image/svg+xml; charset=utf-8", _statuspage_favicon_svg(has_ready).encode("utf-8"))
             return
 
@@ -2350,7 +2551,7 @@ class StatusPageHandler(BaseHTTPRequestHandler):
             sub_clean = sub.rstrip("/")
             if sub_clean in ("/favicon.ico", "/favicon.svg"):
                 is_multi = self.server.multi_repo or self.server.hub_mode
-                scope = self.server.snapshot_targets() if is_multi else [target]
+                scope = self.server.all_targets() if is_multi else [target]
                 has_ready = _any_target_has_ready(scope)
                 self._send_bytes(
                     200, "image/svg+xml; charset=utf-8", _statuspage_favicon_svg(has_ready).encode("utf-8")
@@ -2365,7 +2566,16 @@ class StatusPageHandler(BaseHTTPRequestHandler):
             self._serve_file(target.out_dir, sub_clean or "/index.html", fallback_target=target)
             return
 
-        targets = self.server.snapshot_targets()
+        requested = parse_qs(urlsplit(self.path).query).get("repo") if route in ("", "/index.html") else None
+        if requested and self.server.multi_repo:
+            selected = self.server.get_target(requested[0])
+            if selected is None:
+                self._send_bytes(200, "text/html; charset=utf-8", _fallback_html(None, label=requested[0]))
+            else:
+                self._serve_file(selected.out_dir, "index.html", fallback_target=selected)
+            return
+
+        targets = self.server.all_targets()
         if route == "/events":
             if self.server.multi_repo or self.server.hub_mode:
                 self._handle_sse(None)
@@ -2628,7 +2838,7 @@ def build_targets(args: argparse.Namespace) -> tuple[list[RepoTarget], bool]:
                 mount.fstype,
                 mount.source,
             )
-            raise ValueError(f"network mount unavailable: {repo_path} (mount {mount.mountpoint}, {mount.fstype})")
+            raise ValueError(f"network mounts are not read: {repo_path} (mount {mount.mountpoint}, {mount.fstype})")
         if hub_mode:
             if not repo_path.is_dir():
                 raise ValueError(f"directory does not exist: {repo_path}")
@@ -2646,7 +2856,7 @@ def build_targets(args: argparse.Namespace) -> tuple[list[RepoTarget], bool]:
             out_mount = _unavailable_network_mount(raw_out_abs)
             if out_mount is not None:
                 raise ValueError(
-                    f"network mount unavailable: {raw_out_abs} (mount {out_mount.mountpoint}, {out_mount.fstype})"
+                    f"network mounts are not read: {raw_out_abs} (mount {out_mount.mountpoint}, {out_mount.fstype})"
                 )
             out_dir = raw_out_abs.resolve()
         else:
@@ -2664,7 +2874,7 @@ def build_targets(args: argparse.Namespace) -> tuple[list[RepoTarget], bool]:
                     )
                     continue
                 raise ValueError(
-                    f"network mount unavailable: {default_out} "
+                    f"network mounts are not read: {default_out} "
                     f"(mount {default_out_mount.mountpoint}, {default_out_mount.fstype})"
                 )
             out_dir = default_out.resolve()
@@ -2675,7 +2885,7 @@ def build_targets(args: argparse.Namespace) -> tuple[list[RepoTarget], bool]:
             cfg_mount = _unavailable_network_mount(args.config)
             if cfg_mount is not None:
                 raise ValueError(
-                    f"network mount unavailable: {args.config} (mount {cfg_mount.mountpoint}, {cfg_mount.fstype})"
+                    f"network mounts are not read: {args.config} (mount {cfg_mount.mountpoint}, {cfg_mount.fstype})"
                 )
             cfg_path: Path | None = Path(args.config).resolve()
         else:
@@ -2801,6 +3011,9 @@ def main(argv: list[str] | None = None) -> int:
         watcher.start()
 
     bound_port = server.server_port
+    if hub_mode and not args.no_watch:
+        threading.Thread(target=remote_repos_loop, args=(server,), name="statuspage-remote-repos", daemon=True).start()
+
     lockfile_path: Path | None = None
     if not args.no_lockfile:
         lockfile_path = Path(args.lockfile).expanduser().resolve() if args.lockfile else DEFAULT_LOCKFILE_PATH
