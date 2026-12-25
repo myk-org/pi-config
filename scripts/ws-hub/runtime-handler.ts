@@ -490,7 +490,7 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
       const runtimeSid = piClient.session.sessionId;
       replayBatchSessions.delete(runtimeSid);
       const prevRuntimeSid = peerSessionToRuntimeId.get(peerSessionId);
-      if (prevRuntimeSid && prevRuntimeSid !== runtimeSid) {
+      if (prevRuntimeSid && prevRuntimeSid !== runtimeSid && runtimeIdToPeerSession.get(prevRuntimeSid) === peerSessionId) {
         runtimeIdToPeerSession.delete(prevRuntimeSid);
       }
       peerSessionToRuntimeId.set(peerSessionId, runtimeSid);
