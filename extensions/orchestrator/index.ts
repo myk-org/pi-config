@@ -23,6 +23,7 @@ import { registerDreaming } from "./dreaming.js";
 import { registerEnforcement } from "./enforcement.js";
 import { registerMalformedResponseRecovery } from "./malformed-response-recovery.js";
 import { registerStreamLoopGuard } from "./stream-loop-guard.js";
+import { registerIdleTurnGuard } from "./idle-turn-guard.js";
 import { registerToolArgGuard } from "./tool-arg-guard.js";
 import { ensureGlobalSettingsDefaults, getSetting, registerProjectSettings, resolveSetting } from "./project-settings.js";
 import { appendSessionUsage } from "./usage-recording.js";
@@ -528,6 +529,7 @@ export default function (pi: ExtensionAPI) {
   mandatorySkills.registerSkillReadTracking();
   // A rejected-before-run tool call must force a retry, not end the turn silently.
   registerToolArgGuard(pi);
+  registerIdleTurnGuard(pi);
   // Bounded auto-recovery when a provider aborts with MALFORMED_RESPONSE (#1333).
   registerMalformedResponseRecovery(pi);
   // Abort runaway streaming repetition/degeneration loops (#1374).

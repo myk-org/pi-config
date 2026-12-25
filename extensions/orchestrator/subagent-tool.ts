@@ -2142,7 +2142,7 @@ export function registerSubagentTool(
     promptGuidelines: [
       "Delegate specialist work by intent (python → python-expert, tests → test-runner, etc.). Run ordinary git and gh commands yourself.",
       "Use tasks[] for independent parallel work; chain[] with {previous} for sequential steps.",
-      "Run agents sync by default: waiting for them costs no tokens. Use async: true only when you have other work to do meanwhile; when that work is done, end your turn (no bash/sleep/poll loops — results auto-deliver).",
+      "Run agents sync by default: waiting for them costs no tokens. Use async: true only when you have other work to do meanwhile; when that work is done, end your turn: reply with text and no tool call. Results auto-deliver, so no bash/sleep/poll loops.",
       "Always pass cwd.",
     ],
     parameters: createSubagentParams(),
