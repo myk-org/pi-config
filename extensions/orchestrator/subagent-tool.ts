@@ -838,7 +838,7 @@ const LISTED_TASKS_MAX = 15;
 /** The message for a task id the store does not know. Lists the open tasks, so no TaskList call is needed. */
 function taskNotFoundMessage(taskId: string, tasks: Task[]): string {
   const open = tasks.filter((task) => task.status !== "completed" && task.assignee !== "user");
-  const listed = open.slice(0, LISTED_TASKS_MAX).map((task) => `#${task.id} ${task.subject.replace(/\s+/g, " ").slice(0, 80)}`);
+  const listed = open.slice(0, LISTED_TASKS_MAX).map((task) => `#${task.id} ${String(task.subject ?? "").replace(/\s+/g, " ").slice(0, 80)}`);
   if (open.length > listed.length) listed.push(`${open.length - listed.length} more, see TaskList`);
   return `Task #${taskId} not found. ${listed.length > 0 ? `Open tasks: ${listed.join("; ")}. Use one of them` : "There are no open tasks. Create one"}, or leave taskId out.`;
 }

@@ -29,7 +29,7 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { formatDecisionModelAttribution } from "../shared/decision-model.js";
 import { createLogger, type Logger } from "../shared/logger.js";
@@ -2158,8 +2158,9 @@ function rexNamesRemoteServer(args: readonly string[]): boolean {
     const inline = /^--server=(.*)$/s.exec(arg);
     if (!inline && arg !== "-S" && arg !== "--server") continue;
     const server = stripOuterQuotes(inline ? inline[1]! : (args[i + 1] ?? ""));
-    // A socket path, a loopback address or an unknown value can be this machine.
-    return /^[A-Za-z0-9]/.test(server) && !/[$`]|localhost|^local$|^unix:|(?:^|[/@])127\.|\[?::1/.test(server);
+    // LABEL, HOST[:PORT] or SCHEME://[USER@]HOST[:PORT]. Anything else can be this machine: a socket path, a variable.
+    const host = /^(?:[a-z]+:\/\/)?(?:[\w.-]+@)?([A-Za-z0-9][\w.-]*)(?::\d+)?\/?$/.exec(server)?.[1]?.toLowerCase();
+    return host !== undefined && !/^(?:local|localhost|.*\.localhost|127\..*|0\.0\.0\.0)$/.test(host) && host !== hostname().toLowerCase();
   }
   return false;
 }
