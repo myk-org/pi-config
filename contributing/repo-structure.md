@@ -94,7 +94,7 @@ pi-config/
 │   │   ├── session-search.ts            # Keyword search over past conversation summaries (SQLite-backed via state-db.ts)
 │   │   ├── session-spill.ts             # Session JSONL spill writer (<session-dir>/local/<N>.log) & content-addressed blob store (~/.pi/blobs/<sha256>) (#1420)
 │   │   ├── tool-result-images.ts        # Limit on old tool-result images sent to the model (`session_kept_images`, #1577)
-│   │   ├── auto-compact.ts              # Opt-in percentage-based LLM auto-compaction trigger on agent_settled (`auto_compact_threshold_pct`, #1486) with pending-message deferral logging (#1762)
+│   │   ├── auto-compact.ts              # Earlier compaction through Pi's own check (`auto_compact_threshold_tokens` / `_pct`, #1486)
 │   │   ├── compaction-guard.ts          # Fail-soft compaction input-budget guard on `session_before_compact` — Stage 1 bulky tool/thinking/bash elision + Stage 2 block capping & oldest-message head-trimming so summarization never starves output tokens (#1762)
 │   │   ├── magic-keywords.ts            # Per-turn thinking magic keywords (`ultrathink` / `chillax`) with strict prose-only parser and single-turn restore (#1418)
 │   │   ├── advisor.ts                   # Opt-in background read-only advisor/watchdog model (`advisor_enabled`, `advisor_model` provider/model-id, `advisor_interval_turns`) with opt-in decision-model pre-gate (`needs_advisor_intervention`, threshold `>= 0.65`) (#1419, #1858)
@@ -210,6 +210,7 @@ pi-config/
 │   │   ├── pi-agent-dir.ts          # resolvePiAgentDir, extractAgentDirFromArgv, normalizeAgentDir, withPropagatedPiAgentDirEnv helpers (Pi 1.7.0 `--agent-dir` + `PI_CODING_AGENT_DIR`, used by restore-default-model, last-thinking-level, session-search, openai-compatible-discovery, subagent-child-spec, coms-wrapper)
 │   │   ├── log-limits.ts            # Raw readers and size parsing for the `~/.pi/logs` limits; an invalid value deletes nothing (#2091)
 │   │   ├── log-retention.ts         # Daily `~/.pi/logs` sweep by age, file size and total size (#2091)
+│   │   ├── host-pi.ts               # First Pi entry: publishes the running Pi's `SettingsManager` to the prebuilt extensions, which import a separate copy of Pi
 │   │   ├── pi-version.ts            # Shared process-authoritative MIN_PI_VERSION floor check, semver comparison, per-process caching, and assertMinPiVersionOnLoad() guard across all standalone extensions
 │   │   ├── skill-frontmatter.ts     # Shared zero-dep (`node:fs` only) chunked YAML frontmatter reader (`readFrontmatterBlock`, up to 256 KiB), `hasRequireBeforeWork`, `parseRequireBeforeWorkMode`, and `getSkillInstructionLineRange` shared by `mandatory-skills.ts` and `scripts/pidash-api.ts` (#2058, #2068)
 │   │   ├── delegated-task-guard.ts  # Cross-module globalThis Symbol guard for delegated subagent task text: `mandatory-skills.ts` registers the PR-mode publishing guard and `subagent-tool.ts` enforces it after chain `{previous}` expansion (#2068)

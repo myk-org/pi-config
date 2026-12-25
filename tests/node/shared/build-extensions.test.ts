@@ -1368,7 +1368,7 @@ describe("package.json sync for pre-compiled extensions (#2042)", () => {
     const pkg = readRepoPackageJson();
     assert.deepEqual(pkg.pi, {
       changelogPath: "./CHANGELOG.md",
-      extensions: ["./extensions-dist/index.mjs"],
+      extensions: ["./extensions/shared/host-pi.ts", "./extensions-dist/index.mjs"],
       prompts: ["./prompts"],
       skills: ["./skills"],
     });

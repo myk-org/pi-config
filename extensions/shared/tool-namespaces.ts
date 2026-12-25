@@ -32,7 +32,7 @@ export const TOOL_NAMESPACES = {
     name: "trail",
     description: "Local Trail code-graph search, API skeletons, call tracing, repo map, blast radius, and graph refresh.",
     instructions:
-      "Call via codemode (`await tools.trail_find_code({ query })`). Describe concepts rather than raw identifiers; call `trail_find_code` before reading/grepping indexed code files to satisfy the Trail navigation gate.",
+      "Call via codemode (`await tools.trail_find_code({ query })`). Describe concepts rather than raw identifiers. One `trail_find_code` call usually replaces several greps when you do not know where the code is.",
   },
   runtime: {
     name: "runtime",

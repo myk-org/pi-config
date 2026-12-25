@@ -1,13 +1,12 @@
-/** Local Trail-code integration: code-map tools, per-prompt retrieval, navigation gate. */
+/** Local Trail-code integration: code-map tools, per-prompt retrieval. */
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import * as fsPromises from "node:fs/promises";
-import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { acquireTokenFileLock } from "../shared/file-lock.js";
-import { REDIRECT_TOKEN, skipToCommandWord, unquotedSegments } from "./bash-policy.js";
+import { unquotedSegments } from "./bash-policy.js";
 import type { ExtensionAPI, ToolAnnotations } from "@earendil-works/pi-coding-agent";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 import { Type } from "typebox";
@@ -70,8 +69,6 @@ type CachedWiring = {
   size: bigint;
   graph: TrailWiring;
   nodeCount: number;
-  mapPaths: Set<string>;
-  mapDirs: Set<string>;
   nodesById: Map<string, TrailNode>;
   nodeIdsByPath: Map<string, string[]>;
   incomingEdgesByTarget: Map<string, Array<{ edge: TrailEdge; index: number }>>;
@@ -144,8 +141,6 @@ function buildCachedWiring(
   st: { mtimeNs: bigint; ctimeNs: bigint; size: bigint },
 ): CachedWiring {
   const graphNodes = graph.nodes ?? [];
-  const mapPaths = new Set<string>();
-  const mapDirs = new Set<string>(["."]);
   const nodesById = new Map<string, TrailNode>();
   const nodeIdsByPath = new Map<string, string[]>();
 
@@ -153,10 +148,6 @@ function buildCachedWiring(
     if (!node) continue;
     if (typeof node.id === "string") nodesById.set(node.id, node);
     if (typeof node.path === "string") {
-      mapPaths.add(node.path);
-      for (let dir = dirname(node.path); dir && dir !== "." && dir !== "/"; dir = dirname(dir)) {
-        mapDirs.add(dir);
-      }
       if (typeof node.id === "string") {
         let list = nodeIdsByPath.get(node.path);
         if (!list) {
@@ -183,9 +174,7 @@ function buildCachedWiring(
 
   const nodeCount = Number.isSafeInteger((graph as any)?.meta?.nodeCount)
     ? (graph as any).meta.nodeCount
-    : mapPaths.size === graphNodes.length
-      ? graphNodes.length
-      : graphNodes.filter((n) => typeof n?.path === "string").length;
+    : graphNodes.filter((n) => typeof n?.path === "string").length;
 
   return {
     mtimeNs: st.mtimeNs,
@@ -193,8 +182,6 @@ function buildCachedWiring(
     size: st.size,
     graph,
     nodeCount,
-    mapPaths,
-    mapDirs,
     nodesById,
     nodeIdsByPath,
     incomingEdgesByTarget,
@@ -295,13 +282,6 @@ function projectPath(root: string, value: unknown): string | null {
   const absolute = resolve(root, file); if (relative(root, absolute).startsWith("..")) return null;
   try { const realRoot = realpathSync(root); const realFile = realpathSync(absolute); return realFile === realRoot || realFile.startsWith(realRoot + sep) ? file : null; } catch { return null; }
 }
-/** Repo-relative, forward-slashed path for a user-supplied input, or null when it escapes the repo. */
-function repoRelative(root: string, value: unknown): string | null {
-  const given = text(value, 4096); if (!given) return null;
-  const rel = relative(root, isAbsolute(given) ? given : resolve(root, given));
-  return rel.startsWith("..") || isAbsolute(rel) ? null : rel.split(sep).join("/");
-}
-function samePath(left: string, right: string): boolean { return left === right || left.endsWith(`/${right}`) || right.endsWith(`/${left}`); }
 function savedTokens(output: string, logger: Logger = log): number {
   const matches = [...output.matchAll(/\[trail\] tokens saved ≈ ([\d,]+)/g)];
   const total = matches.reduce((sum, match) => sum + (Number(match[1].replaceAll(",", "")) || 0), 0);
@@ -357,15 +337,12 @@ function toolText(content: unknown): string { return Array.isArray(content) ? co
 /**
  * The command that actually does the work: the first segment, skipping a leading
  * `cd` (a location change, not the command). Anything after a pipe only filters
- * the previous command's stdout, so `cat log | grep x` never navigates.
+ * the previous command's stdout, so `cat log | grep x` counts as reading the log.
  */
-function firstCommand(command: unknown, shell: ShellKind = "bash"): string | null {
+function firstCommand(command: unknown, shell: "bash" | "powershell" = "bash"): string | null {
   const text = String(command ?? "").trim();
   // A DEFINITION runs nothing: `f() { rg foo src; }` only declares a body.
   if (/^(?:function\s|[A-Za-z_]\w*\s*\(\))/.test(text)) return null;
-  // Quote-aware: splitting `|` by hand cut `rg 'foo|bar' /indexed.ts` at the alternation, so the
-  // search looked pathless and its indexed path vanished from the gate's view. The first segment is
-  // the producer; anything after a pipe only filters its stdout.
   const segments = unquotedSegments(text, {
     doubleQuoteEscapes: shell !== "powershell",
     backslashEscapes: shell !== "powershell",
@@ -384,7 +361,7 @@ export function classifyToolUse(name: unknown, input?: any): "trail" | "source" 
   const head = (firstCommand(input?.command, tool === "powershell" ? "powershell" : "bash") ?? "").trim().split(/\s+/)[0] ?? "";
   return head.split("/").pop()!.toLowerCase() === "trail" ? "trail" : null;
 }
-const MAP_RULE = "This project has a Trail code map. Start every code exploration with trail_find_code (describe the concept, not an identifier) before read/grep/find/glob or shell searches; it returns ranked file:line hits with source inlined.";
+const MAP_RULE = "This project has a Trail code map. When you do not know where the code is, start with trail_find_code (describe the concept, not an identifier): it returns ranked file:line hits with source inlined. When you know the file or the exact text, read or grep it directly.";
 /**
  * What each session's prompt already carries: MAP_RULE and the trail_* tools. Dropping one for a
  * turn (a reload, a sync, a missing map) and adding it back changes the prompt twice and misses
@@ -408,15 +385,15 @@ function keepInPrompt(ctx: any, part: PromptPart): void {
   if (key) promptParts().set(key, (promptParts().get(key) ?? new Set()).add(part));
 }
 function forgetPromptParts(ctx: any): void { promptParts().delete(promptSessionKey(ctx)); }
-const BUILD_NOTE = "[trail] This project has no code map yet. A bounded background `trail build` is starting now; trail_find_code (and the other trail_* tools) will return ranked file:line hits once it lands. This turn runs without the navigation gate — navigate the source directly.";
-const SYNCING_NOTE = "[trail] Code map initialization/sync is still running in the background. This turn runs without the navigation gate — navigate the source directly.";
+const BUILD_NOTE = "[trail] This project has no code map yet. A bounded background `trail build` is starting now; trail_find_code (and the other trail_* tools) will return ranked file:line hits once it lands. Navigate the source directly for now.";
+const SYNCING_NOTE = "[trail] Code map initialization/sync is still running in the background. Navigate the source directly for now.";
 function isPromiseLike<T>(value: T | PromiseLike<T>): value is PromiseLike<T> {
   return value !== null && (typeof value === "object" || typeof value === "function") && typeof (value as PromiseLike<T>).then === "function";
 }
 /**
  * This turn's query, and where it came from. A subagent task starts its run as
  * a custom message (`event.prompt` is undefined), and that turn needs the same
- * retrieval and gate as a user prompt (issue #978, G2).
+ * retrieval as a user prompt (issue #978, G2).
  */
 function promptQuery(event: any): { query: string | null; querySource: "prompt" | "custom_message" | "none" } {
   const prompt = queryText(event?.prompt);
@@ -427,849 +404,12 @@ function promptQuery(event: any): { query: string | null; querySource: "prompt" 
   return { query: queryText(raw), querySource: "custom_message" };
 }
 function substantive(query: string): boolean { return query.length >= MIN_PROMPT_CHARS && !query.startsWith("/"); }
-/**
- * The repo-relative path a pointer names. The live CLI emits `path:L3-L6`
- * (`L3`, `3-6`, `12`, `12:5` also appear) and comma-joined lists, so the span
- * and any list tail are stripped: the gate compares plain paths. Anything not
- * path-shaped returns null, so a bogus pointer can never widen the gate.
- */
-export function pointerPath(pointer: string): string | null {
-  const first = pointer.split(",")[0]?.trim() ?? "";
-  const path = first.replace(/:L?\d+(?:-L?\d+)?(?::\d+)?$/, "");
-  if (!path || /\s/.test(path) || isAbsolute(path) || /^[A-Za-z]:[\\/]/.test(path)) return null;
-  return /[/.]/.test(path) ? path : null;
-}
 /** The CLI may print a note line ("refreshed the graph…", "tokens saved ≈ …") before the JSON. */
 function parseAsk(stdout: string): Ask | null {
   const start = stdout.indexOf("{"); const end = stdout.lastIndexOf("}");
   if (start < 0 || end <= start) return null;
   try { return JSON.parse(stdout.slice(start, end + 1)) as Ask; } catch { return null; }
 }
-const SEARCH_BINARIES = new Set(["rg", "grep", "egrep", "fgrep", "find", "fd", "ag", "ack"]);
-/** Executors that still name the command they run. `rtk` is NOT listed: it is handled by the
- *  shared `skipToCommandWord` parser along with the control keywords and inline assignments. */
-const SEARCH_WRAPPERS = new Set(["sudo", "env", "time", "command", "nice", "exec"]);
-/**
- * The search binary a command runs first, if any — the binary is the first token
- * after env assignments and wrappers, and may be path-qualified (`/usr/bin/rg`,
- * which agents do use). `git grep` counts; an argument that merely says `rg`
- * (`echo rg`) does not, because it is not the command.
- */
-/** A redirection operator that stands alone takes the next token as its destination. */
-const BARE_REDIRECT = /^(?:[0-9]*>{1,2}|&>|[0-9]*<)$/;
-
-/** Operands of a search: quote-stripped, with redirections and their destinations dropped.
- *  The redirect test runs on the RAW token — `'<'` is a quoted pattern, not an operator, and
- *  stripping the quotes first turned it into one and shifted every later operand. */
-/** Flags whose VALUE is the next token, PER BINARY: `grep -E` is a boolean (extended regexp) while
- *  `rg -E` takes an encoding, and `grep -r` is recursive while `rg -r` takes a replacement. One shared
- *  set got that wrong and turned a following path into a flag value, exempting an indexed search. */
-const GREP_VALUE_FLAGS = new Set([
-  "-e", "-f", "--regexp", "--file", "-m", "--max-count", "-A", "-B", "-C", "--context", "-d", "-D", "--devices",
-  "--directories", "--include", "--include-dir", "--exclude", "--exclude-dir", "--label",
-  "--binary-files",
-]);
-const RG_VALUE_FLAGS = new Set([
-  "-e", "-f", "--regexp", "--file", "-g", "--glob", "--iglob", "-t", "-T", "--type", "--type-not", "-m", "--max-count",
-  "--max-depth", "-A", "-B", "-C", "--context", "--color", "--colors", "--sort", "--sortr",
-  "--threads", "-j", "--encoding", "-E", "-r", "--replace", "-M", "--max-columns", "--max-filesize",
-  "--pre", "--pre-glob", "--ignore-file", "--path-separator", "--field-match-separator",
-  "--field-context-separator", "--max-filesize", "--dfa-size-limit", "--regexp-size-limit",
-]);
-/** `-e PATTERN` / `-f FILE` supply the pattern, so EVERY remaining operand is a path. Without this the
- *  first path was discarded as "the pattern" and an indexed search looked patternless. */
-const PATTERN_FLAGS = new Set(["-e", "-f", "--regexp", "--file"]);
-/** Non-path value flags for `fd` (never includes `--base-directory`/`--search-path` so paths cannot hide). */
-const FD_VALUE_FLAGS = new Set([
-  "-e", "--extension", "-t", "--type", "-E", "--exclude", "-d", "--max-depth", "--min-depth",
-  "--exact-depth", "-c", "--color", "-S", "--size", "--changed-within", "--changed-before",
-  "-j", "--threads", "--max-results", "--format", "-o", "--owner",
-]);
-const FD_FAIL_CLOSED_FLAGS = new Set(["-x", "--exec", "-X", "--exec-batch", "-C", "--base-directory", "--search-path"]);
-
-function valueFlagsFor(binary: string): Set<string> {
-  if (binary === "rg") return RG_VALUE_FLAGS;
-  if (binary === "grep" || binary === "git grep" || binary === "egrep" || binary === "fgrep") return GREP_VALUE_FLAGS;
-  if (binary === "fd") return FD_VALUE_FLAGS;
-  // find/ag/ack: skip nothing, so nothing can be mistaken for a path operand.
-  return new Set<string>();
-}
-
-type ShellKind = "bash" | "powershell";
-
-/** Split a single shell command segment on unquoted whitespace while keeping quotes intact
- *  (so redirect detection still sees raw quotes) and preserving exact whitespace inside quotes.
- *  Strips POSIX backslash-newline continuations outside single quotes in bash mode, keeps
- *  backslashes literal in powershell mode, and reports `unclosedQuote: true` on unbalanced quotes. */
-function tokenizeSegment(text: string, shell: ShellKind = "bash"): { tokens: string[]; unclosedQuote: boolean } {
-  const tokens: string[] = [];
-  let current = "";
-  let inToken = false;
-  let quote: "'" | '"' | null = null;
-  const backslashEscapes = shell !== "powershell";
-
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i]!;
-    if (quote) {
-      if (backslashEscapes && quote === '"' && ch === "\\") {
-        // POSIX line continuation inside double quotes removes both `\` and newline.
-        if (text[i + 1] === "\n") { i++; continue; }
-        if (text[i + 1] === "\r" && text[i + 2] === "\n") { i += 2; continue; }
-        current += ch;
-        if (i + 1 < text.length) current += text[++i]!;
-        continue;
-      }
-      current += ch;
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (backslashEscapes && ch === "\\") {
-      // POSIX line continuation outside quotes removes both `\` and newline without splitting.
-      if (text[i + 1] === "\n") { i++; continue; }
-      if (text[i + 1] === "\r" && text[i + 2] === "\n") { i += 2; continue; }
-    }
-    if (/\s/.test(ch)) {
-      if (inToken) { tokens.push(current); current = ""; inToken = false; }
-      continue;
-    }
-    inToken = true;
-    if (backslashEscapes && ch === "\\") {
-      current += ch;
-      if (i + 1 < text.length) current += text[++i]!;
-      continue;
-    }
-    if (ch === "'" || ch === '"') quote = ch;
-    current += ch;
-  }
-  if (inToken) tokens.push(current);
-  return { tokens, unclosedQuote: quote !== null };
-}
-
-type SearchOperand = { value: string; quote: "'" | '"' | null };
-
-/** Strip a single enclosing pair of matching quotes (`'...'` or `"..."`), preserving unquoted
- *  backslashes (Windows/PowerShell paths, `\~`) and leaving mixed-fragment tokens untouched so
- *  unquoted shell globs cannot be hidden behind a literal filename. */
-function stripOuterQuotes(raw: string, shell: ShellKind = "bash"): SearchOperand {
-  if (raw.length < 2) return { value: raw, quote: null };
-  const first = raw[0];
-  if (first !== "'" && first !== '"') return { value: raw, quote: null };
-  const backslashEscapes = shell !== "powershell";
-  for (let i = 1; i < raw.length; i++) {
-    const ch = raw[i]!;
-    if (backslashEscapes && first === '"' && ch === "\\" && i + 1 < raw.length) {
-      i++;
-      continue;
-    }
-    if (ch === first) {
-      if (i !== raw.length - 1) return { value: raw, quote: null };
-      if (first === "'") return { value: raw.slice(1, -1), quote: "'" };
-      const inner = backslashEscapes ? raw.slice(1, -1).replace(/\\(["\\$`])/g, "$1") : raw.slice(1, -1);
-      return { value: inner, quote: '"' };
-    }
-  }
-  return { value: raw, quote: null };
-}
-
-const FIND_STANDALONE_FLAGS = new Set(["-H", "-L", "-P", "-x", "-E", "-X", "-s"]);
-// Only `(` and `!` (plus `-...` of length > 1) can start a `find` expression; standalone `,` and
-// `)` before the expression are valid starting-point filenames in GNU `find`.
-const FIND_EXPR_STARTERS = new Set(["(", "!"]);
-const FIND_FAIL_CLOSED_PREDICATES = new Set(["-exec", "-execdir", "-ok", "-okdir", "-files0-from"]);
-const FIND_ONE_ARG_PREDICATES = new Set([
-  "-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-lname", "-ilname",
-  "-regex", "-iregex", "-regextype", "-type", "-xtype", "-maxdepth", "-mindepth", "-perm",
-  "-user", "-group", "-uid", "-gid", "-size", "-mtime", "-atime", "-ctime", "-mmin", "-amin",
-  "-cmin", "-newer", "-anewer", "-cnewer", "-samefile", "-inum", "-links", "-fstype",
-  "-printf", "-fprint", "-fprint0", "-fls", "-context", "-used",
-]);
-
-// Only characters guaranteed never to start a `$` expansion inside double quotes in Bash/POSIX
-// or PowerShell (closing `"`, whitespace, regex group/alternation end `)`/`|`). Everything else
-// after `$` (including Bash `$[...]` arithmetic and PowerShell non-ASCII variables) fails closed.
-const DOUBLE_QUOTE_LITERAL_AFTER_DOLLAR_RE = /^[\s")|]?$/;
-
-/** True when a raw shell token contains active (unquoted/unescaped) expansion syntax that can
- *  change argv words or execute subcommands (`$`, backticks, unquoted globs/braces). */
-function hasActiveShellExpansion(raw: string, shell: ShellKind): boolean {
-  const backslashEscapes = shell !== "powershell";
-  let quote: "'" | '"' | null = null;
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i]!;
-    if (quote === "'") {
-      if (ch === "'") quote = null;
-      continue;
-    }
-    if (quote === '"') {
-      if (backslashEscapes && ch === "\\" && i + 1 < raw.length) { i++; continue; }
-      if (!backslashEscapes && ch === "`" && i + 1 < raw.length) { i++; continue; }
-      if (ch === '"') { quote = null; continue; }
-      if (
-        (ch === "$" && !DOUBLE_QUOTE_LITERAL_AFTER_DOLLAR_RE.test(raw[i + 1] ?? "")) ||
-        (backslashEscapes && ch === "`")
-      ) {
-        return true;
-      }
-      continue;
-    }
-    if (ch === "'" || ch === '"') { quote = ch; continue; }
-    if (backslashEscapes && ch === "\\" && i + 1 < raw.length) { i++; continue; }
-    if (!backslashEscapes && ch === "`" && i + 1 < raw.length) { i++; continue; }
-    if (SHELL_META_RE.test(ch)) return true;
-  }
-  return false;
-}
-
-/** Decode shell quotes/escapes in a single `find` token for flag and predicate classification. */
-function decodeFindWord(raw: string, shell: ShellKind): string {
-  if (shell === "powershell") return stripOuterQuotes(raw, shell).value;
-  let out = "";
-  let quote: "'" | '"' | null = null;
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i]!;
-    if (quote === "'") {
-      if (ch === "'") { quote = null; continue; }
-      out += ch;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === "\\" && i + 1 < raw.length && /["\\$`]/.test(raw[i + 1]!)) {
-        out += raw[++i]!;
-        continue;
-      }
-      if (ch === '"') { quote = null; continue; }
-      out += ch;
-      continue;
-    }
-    if (ch === "'" || ch === '"') { quote = ch; continue; }
-    if (ch === "\\" && i + 1 < raw.length) { out += raw[++i]!; continue; }
-    out += ch;
-  }
-  return out;
-}
-
-/** Parse POSIX/GNU/BSD `find [flags] [starting-points...] [expression]`, collecting only
- *  starting-point paths and marking fail-closed on `-exec`/`-execdir`/`-ok`/`-okdir`/`-files0-from`
- *  or active shell expansions that can alter which predicate runs. */
-function findOperands(raw: string[], shell: ShellKind): { operands: SearchOperand[]; patternFromFlag: boolean; failClosed: boolean } {
-  const failClosed = (): { operands: SearchOperand[]; patternFromFlag: boolean; failClosed: boolean } => ({
-    operands: [{ value: ".", quote: null }],
-    patternFromFlag: false,
-    failClosed: true,
-  });
-  const argv: string[] = [];
-  for (let i = 0; i < raw.length; i++) {
-    const token = raw[i]!;
-    if (REDIRECT_TOKEN.test(token)) {
-      if (BARE_REDIRECT.test(token)) i++; // `> /dev/null`: drop the destination too
-      continue;
-    }
-    argv.push(token);
-  }
-  const operands: SearchOperand[] = [];
-  let inFlags = true;
-  let exprStart = argv.length;
-  for (let i = 0; i < argv.length; i++) {
-    const token = argv[i]!;
-    if (inFlags && hasActiveShellExpansion(token, shell)) {
-      log.debug("find_flag_expansion_fail_closed", { token });
-      return failClosed();
-    }
-    const word = decodeFindWord(token, shell);
-    if (inFlags) {
-      if (word === "--") { inFlags = false; continue; }
-      if (FIND_STANDALONE_FLAGS.has(word) || /^-O\d*$/.test(word)) continue;
-      if (word === "-D") {
-        if (i + 1 >= argv.length || hasActiveShellExpansion(argv[i + 1]!, shell)) return failClosed();
-        i++;
-        continue;
-      }
-      if (word === "-f") {
-        if (i + 1 >= argv.length) return failClosed();
-        operands.push(stripOuterQuotes(argv[++i]!, shell));
-        continue;
-      }
-    }
-    if (FIND_EXPR_STARTERS.has(word) || (word.length > 1 && word.startsWith("-"))) {
-      exprStart = i;
-      break;
-    }
-    inFlags = false;
-    operands.push(stripOuterQuotes(token, shell));
-  }
-  for (let i = exprStart; i < argv.length; i++) {
-    const rawTok = argv[i]!;
-    if (hasActiveShellExpansion(rawTok, shell)) {
-      log.debug("find_expr_expansion_fail_closed", { token: rawTok });
-      return failClosed();
-    }
-    const word = decodeFindWord(rawTok, shell);
-    if (FIND_FAIL_CLOSED_PREDICATES.has(word)) {
-      log.debug("find_exec_fail_closed", { action: word });
-      return failClosed();
-    }
-    const skipArgs = word === "-fprintf"
-      ? 2
-      : FIND_ONE_ARG_PREDICATES.has(word) || /^-newer[aBcm][aBcmt]$/.test(word)
-        ? 1
-        : 0;
-    for (let s = 0; s < skipArgs && i + 1 < argv.length; s++) {
-      const argTok = argv[++i]!;
-      if (hasActiveShellExpansion(argTok, shell)) {
-        log.debug("find_expr_expansion_fail_closed", { token: argTok });
-        return failClosed();
-      }
-    }
-  }
-  return {
-    operands: operands.length > 0 ? operands : [{ value: ".", quote: null }],
-    patternFromFlag: false,
-    failClosed: false,
-  };
-}
-
-function searchOperands(raw: string[], binary: string, shell: ShellKind = "bash"): { operands: SearchOperand[]; patternFromFlag: boolean; failClosed?: boolean; recursive?: boolean } {
-  if (binary === "find") return findOperands(raw, shell);
-  const valueFlags = valueFlagsFor(binary);
-  const operands: SearchOperand[] = [];
-  let patternFromFlag = false;
-  let recursive = false;
-  let endOfOptions = false;
-  const isGrepFamily = binary === "grep" || binary === "egrep" || binary === "fgrep";
-  for (let i = 0; i < raw.length; i++) {
-    const token = raw[i]!;
-    if (REDIRECT_TOKEN.test(token)) {
-      if (BARE_REDIRECT.test(token)) i++; // `> /dev/null`: drop the destination too
-      continue;
-    }
-    const parsed = stripOuterQuotes(token, shell);
-    const value = parsed.value;
-    if (!endOfOptions) {
-      if (value === "--") {
-        endOfOptions = true;
-        continue;
-      }
-      if (binary === "fd") {
-        if (
-          FD_FAIL_CLOSED_FLAGS.has(value) ||
-          value.startsWith("--base-directory=") ||
-          value.startsWith("--search-path=") ||
-          value.startsWith("--exec=") ||
-          value.startsWith("--exec-batch=")
-        ) {
-          return { operands, patternFromFlag, failClosed: true };
-        }
-        // Walk bundled/attached short flags left-to-right and STOP at the first value-taking flag:
-        // - `-etxt` / `'-E*.txt'` checks raw `token` (not quote-stripped `value`) for active shell expansion
-        // - `-He md` (value-taking flag at end of bundle) consumes `md` as its value (checking expansion too)
-        // - `-Hx` / `-xecho` / `-Cdir` fail closed (#1735).
-        if (!value.startsWith("--") && value.startsWith("-") && value.length > 2) {
-          let bundleConsumesNext = false;
-          for (let fi = 1; fi < value.length; fi++) {
-            const flagChar = value[fi]!;
-            if (flagChar === "x" || flagChar === "X" || flagChar === "C") {
-              return { operands, patternFromFlag, failClosed: true };
-            }
-            if (FD_VALUE_FLAGS.has(`-${flagChar}`)) {
-              if (fi === value.length - 1) {
-                bundleConsumesNext = true;
-              } else if (hasActiveShellExpansion(token, shell)) {
-                return { operands, patternFromFlag, failClosed: true };
-              }
-              break;
-            }
-          }
-          if (bundleConsumesNext && i + 1 < raw.length) {
-            if (hasActiveShellExpansion(raw[i + 1]!, shell)) {
-              return { operands, patternFromFlag, failClosed: true };
-            }
-            i++;
-            continue;
-          }
-        }
-      }
-      if (isGrepFamily) {
-        const isRecurseAction = (val: string, rawTok: string): boolean =>
-          hasActiveShellExpansion(rawTok, shell) || (val !== "read" && val !== "skip");
-        if (
-          value === "--recursive" ||
-          value === "--dereference-recursive" ||
-          (value.startsWith("--directories=") && isRecurseAction(value.slice("--directories=".length), token)) ||
-          ((value === "-d" || value === "--directories") &&
-            i + 1 < raw.length &&
-            isRecurseAction(stripOuterQuotes(raw[i + 1]!, shell).value, raw[i + 1]!))
-        ) {
-          recursive = true;
-        } else if (!value.startsWith("--") && value.startsWith("-") && value.length > 1) {
-          let bundleConsumesNext = false;
-          for (let fi = 1; fi < value.length; fi++) {
-            const c = value[fi]!;
-            if (c === "e" || c === "f") {
-              patternFromFlag = true;
-              if (fi === value.length - 1) bundleConsumesNext = true;
-              break;
-            }
-            if (c === "r" || c === "R") { recursive = true; continue; }
-            if (c === "d") {
-              if (fi === value.length - 1) {
-                bundleConsumesNext = true;
-                if (i + 1 < raw.length && isRecurseAction(stripOuterQuotes(raw[i + 1]!, shell).value, raw[i + 1]!)) {
-                  recursive = true;
-                }
-              } else if (isRecurseAction(value.slice(fi + 1), token)) {
-                recursive = true;
-              }
-              break;
-            }
-            if (valueFlags.has(`-${c}`)) {
-              if (fi === value.length - 1) bundleConsumesNext = true;
-              break;
-            }
-          }
-          if (bundleConsumesNext && i + 1 < raw.length) {
-            i++;
-            continue;
-          }
-        }
-      }
-      // `-ePATTERN` / `--regexp=PATTERN` carry the pattern inline for grep/rg (NOT `fd`, where `-e` is `--extension`).
-      if (binary !== "fd" && (PATTERN_FLAGS.has(value) || /^-[ef]./.test(value) || /^--(?:regexp|file)=/.test(value))) {
-        patternFromFlag = true;
-      }
-      if (valueFlags.has(value) && i + 1 < raw.length) {
-        // For `fd`, fail closed if a value flag's argument contains active shell expansion
-        // (e.g. `fd -e $EXT . .pi/tmp` could word-split an indexed path into argv) (#1735).
-        if (binary === "fd" && hasActiveShellExpansion(raw[i + 1]!, shell)) {
-          return { operands, patternFromFlag, failClosed: true };
-        }
-        // `--iglob x`, `-e PATTERN` (grep/rg), `-e md` (fd): drop the flag's value token (already quote-intact).
-        i++;
-        continue;
-      }
-      if (value.length > 1 && value.startsWith("-")) continue;
-    }
-    operands.push(parsed);
-  }
-  return { operands, patternFromFlag, recursive };
-}
-
-function searchCommand(command: unknown, shell: ShellKind = "bash"): { binary: string; operands: SearchOperand[]; directories: string[]; patternFromFlag: boolean; unclosedQuote: boolean; failClosed?: boolean; recursive?: boolean } | null {
-  const first = firstCommand(command, shell);
-  if (!first) return null;
-  const { tokens: raw, unclosedQuote } = tokenizeSegment(first.trim(), shell);
-  if (raw.length === 0) return null;
-  // A DEFINITION runs nothing: `function f { rg foo src; }` only declares a body.
-  if (/^(?:function$|[A-Za-z_]\w*\(\)$)/.test(raw[0] ?? "")) return null;
-  const tokens = raw.map(token => stripOuterQuotes(token, shell).value);
-  // Shares the one parser for "what does this segment actually run" — assignments, control
-  // keywords and transparent wrappers (`rtk`, `sudo`, `env`) included, so a wrapper can never be
-  // handled in one place and forgotten in another.
-  // The shared parser owns `rtk` and the other transparent prefixes (PR #996); the executors
-  // below it — whose own directory options are parsed elsewhere — are skipped here.
-  let index = skipToCommandWord(tokens);
-  // Executors and inline assignments interleave (`env FOO=1 rg …`), so both are consumed here.
-  for (;;) {
-    const word = tokens[index];
-    if (word === undefined) break;
-    if (SEARCH_WRAPPERS.has(word.toLowerCase()) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) { index++; continue; }
-    break;
-  }
-  const head = tokens[index];
-  if (!head) return null;
-  const binary = head.split("/").pop()!.toLowerCase();
-  // Git takes global options between `git` and its subcommand (`-C src`,
-  // `--no-pager`, `-c k=v`), so `grep` is not necessarily the next token.
-  if (binary === "git") {
-    // Only this region — between `git` and its subcommand — holds global options. Scanning the
-    // whole segment would read grep's own `-C3` (context lines) as a directory switch.
-    // Repeated `-C` composes in order: `git -C a -C b grep` searches `a/b`. Keep them all.
-    const directories: string[] = [];
-    for (let i = index + 1; i < tokens.length; i++) {
-      const token = tokens[i]!;
-      if (token.startsWith("-")) {
-        if (token === "-C" || token === "-c") { if (token === "-C") directories.push(tokens[i + 1] ?? ""); i++; continue; }
-        if (token.startsWith("-C") && token.length > 2) { directories.push(token.slice(2)); continue; }
-        continue;
-      }
-      // A bare `grep` subcommand searches; `--grep=x` on another subcommand is a filter.
-      if (token.toLowerCase() !== "grep") return null;
-      const gitGrep = searchOperands(raw.slice(i + 1), "git grep", shell);
-      return { binary: "git grep", operands: gitGrep.operands, directories, patternFromFlag: gitGrep.patternFromFlag, unclosedQuote, failClosed: gitGrep.failClosed === true };
-    }
-    return null;
-  }
-  // Redirections are plumbing, not operands: `grep -rn E1 .pi/tmp 2>/dev/null` searches `.pi/tmp`.
-  if (!SEARCH_BINARIES.has(binary)) return null;
-  const parsed = searchOperands(raw.slice(index + 1), binary, shell);
-  return { binary, operands: parsed.operands, directories: [], patternFromFlag: parsed.patternFromFlag, unclosedQuote, failClosed: parsed.failClosed === true, recursive: parsed.recursive === true };
-}
-/** `prefix` with exactly one trailing separator — `/` must not become `//`, which made every
- *  ancestor test against the filesystem root answer false. */
-function dirPrefix(directory: string): string {
-  return directory.endsWith(sep) ? directory : directory + sep;
-}
-
-/** Search operands the map cannot answer are not blind navigation.
- *
- *  Inside the checkout that is decided by the MAP, not by .gitignore: a directory is exempt only
- *  when no indexed file lies beneath it, so an ignored folder holding mapped code still gates, and
- *  no subprocess runs in the synchronous tool_call handler. Outside the checkout only an ancestor
- *  of the root still gates (`rg foo ..` recurses back in); a sibling checkout, a plain non-git
- *  folder, or this repo's gitignored scratch (`.pi/tmp`) is another directory's business.
- *  Real paths are compared, so an external symlink into the checkout resolves back inside. */
-/** Shell segments that can each run a search, with the facts the gate needs: whether the segment only
- *  runs conditionally, whether it is a PIPELINE STAGE (reads stdin — its `cd` does not move this
- *  shell and its `grep` searches no directory), and whether anything was backgrounded.
- *
- *  Quote-aware: splitting `|` by hand cut `rg 'a|b' /f.ts` in half. The shared splitter marks a
- *  pipeline stage and a `&` job the same way (`backgrounded`), because both run in a subshell, so the
- *  separator is inspected here to tell them apart. */
-/** True when a search binary in a pipeline stage searches the filesystem even with zero path operands
- *  (`find`, `fd`, `git grep`, or recursive `grep -r`/`-R`/`--recursive`/`--directories=recurse`),
- *  using parsed options (never raw-text regexes that could match a pattern). */
-function isFilesystemPipelineSearch(staged: { binary: string; recursive?: boolean }): boolean {
-  return staged.binary === "find" || staged.binary === "fd" || staged.binary === "git grep" || staged.recursive === true;
-}
-
-function commandSegments(command: unknown, logger: Logger = log, shell: ShellKind = "bash"): {
-  segments: { text: string; conditional: boolean; pipelineStage: boolean; followedByPipe: boolean }[];
-  backgroundJob: boolean;
-} {
-  const raw = String(command ?? "");
-  const segments: { text: string; conditional: boolean; pipelineStage: boolean; followedByPipe: boolean }[] = [];
-  let backgroundJob = false;
-  let previousEnd: number | null = null;
-  for (const segment of unquotedSegments(raw, {
-    doubleQuoteEscapes: shell !== "powershell",
-    backslashEscapes: shell !== "powershell",
-  })) {
-    if (segment.depth !== 0) continue;
-    const text = segment.text.trim();
-    if (text.length === 0) continue;
-    const separator = previousEnd === null ? "" : raw.slice(previousEnd, segment.start).trim();
-    previousEnd = segment.start + segment.text.length;
-    if (separator === "&") backgroundJob = true;
-    const isPipe = separator.startsWith("|") && !separator.startsWith("||");
-    if (isPipe && segments.length > 0) {
-      segments[segments.length - 1]!.followedByPipe = true;
-    }
-    segments.push({
-      text,
-      conditional: segment.conditional === true,
-      pipelineStage: isPipe,
-      followedByPipe: false,
-    });
-  }
-  logger.debug("gate_search_segments", { count: segments.length, backgroundJob, command: raw.slice(0, 200) });
-  return { segments, backgroundJob };
-}
-
-/** The directory a `cd <target>` moves to, or null when it cannot be known statically. */
-function cdBase(current: string, targetRaw: string, logger: Logger, home: string | null): string | null {
-  const raw = String(targetRaw ?? "").trim().replace(/^["']|["']$/g, "");
-  // `cd ~/x` moves to the real home; anything still carrying a shell metacharacter (`~user`, `$VAR`)
-  // stays unmodellable, so the gate stays closed.
-  const target = expandHome(raw, home);
-  if (!target || target === "-" || /[$`*?~]/.test(target)) {
-    logger.debug("gate_search_base", { reason: "unmodellable_cd", target: raw });
-    return null;
-  }
-  try {
-    // Logical resolution matches Bash's default `cd -L` for `..` inside a single target, then
-    // resolves symlinks on the resulting directory to compare against canonical `root`.
-    const next = realpathSync(resolve(current, target));
-    if (!statSync(next).isDirectory()) throw new Error("not a directory");
-    return next;
-  } catch {
-    logger.debug("gate_search_base", { reason: "cd_target_unusable", target });
-    return null;
-  }
-}
-
-export function unindexedSearch(
-  command: unknown,
-  mapPaths: Set<string>,
-  root: string,
-  logger: Logger = log,
-  shell: ShellKind = "bash",
-  mapDirs?: ReadonlySet<string>,
-): boolean {
-  const split = commandSegments(command, logger, shell);
-  // The home a `~` in THIS command names, or null when the shell's answer cannot be known.
-  const home = shellExpandsTilde(String(command ?? "")) ? homedir() : null;
-  // `cd build & rg foo .` runs the cd in a subshell: not worth modelling. Detected from the separator
-  // rather than by regex on raw text — `rg 'a&b'` is a pattern, not a background job.
-  if (split.backgroundJob) {
-    logger.debug("gate_search_base", { reason: "background_job", command: String(command ?? "").slice(0, 200) });
-    return false;
-  }
-  // EVERY search segment is classified. Reading only the first let `cd /foreign; rg x; rg secret
-  // /checkout/f` exempt the whole call on the first search's foreign base.
-  let base = root;
-  let sawSearch = false;
-  for (const segment of split.segments) {
-    if (segment.pipelineStage) {
-      // A pipeline stage never moves this shell, so its `cd` is ignored. Its search usually reads
-      // stdin, but `rg foo . | rg secret /indexed/file` DOES search the file it names — classify any
-      // stage that carries an explicit path, and skip only the pure filters.
-      if (/^cd(\s|$)/.test(segment.text)) continue;
-      const staged = searchCommand(segment.text, shell);
-      if (!staged) continue;
-      if (staged.unclosedQuote || staged.failClosed) return false;
-      const rawStagedPaths = staged.binary === "find" || staged.patternFromFlag
-        ? staged.operands
-        : staged.operands.slice(1);
-      // In a pipeline stage, a lone `-` path operand explicitly reads stdin (even with `grep -r pat -`).
-      const hadExplicitStdinDash =
-        STDIN_DASH_BINARIES.has(staged.binary) && rawStagedPaths.some((op) => op.value === "-");
-      const stagedPaths = STDIN_DASH_BINARIES.has(staged.binary)
-        ? rawStagedPaths.filter(op => op.value !== "-")
-        : rawStagedPaths;
-      // Only treat zero-path stages as filesystem searches when the command genuinely searches
-      // the filesystem (`find`, `fd`, `git grep`, or recursive `grep` WITHOUT explicit `-` stdin).
-      if (stagedPaths.length === 0 && (hadExplicitStdinDash || !isFilesystemPipelineSearch(staged))) continue;
-      // `git -C repo grep …` searches repo, which the stage's own base must reflect.
-      let stagedBase = base;
-      for (const directory of staged.directories) {
-        const next = cdBase(stagedBase, directory, logger, home);
-        if (next === null) return false;
-        stagedBase = next;
-      }
-      if (!exemptSegment(staged, stagedBase, mapPaths, root, logger, home, shell, stagedPaths, mapDirs)) return false;
-      sawSearch = true;
-      continue;
-    }
-    const cd = /^cd(?:\s+(.*))?$/.exec(segment.text);
-    if (cd) {
-      // A `cd` piped into another command (`cd dir | find ...`) runs in its own pipeline subshell
-      // and NEVER changes the subsequent stage's working directory (#1735).
-      if (segment.followedByPipe) continue;
-      // A `cd` that only runs when an earlier command succeeded cannot be modelled:
-      // `rg foo /tmp && false && cd /tmp; rg secret .` searches the checkout, not /tmp.
-      if (segment.conditional) {
-        logger.debug("gate_search_base", { reason: "conditional_cd", command: String(command).slice(0, 200) });
-        return false;
-      }
-      const next = cdBase(base, cd[1] ?? "", logger, home);
-      if (next === null) return false;
-      base = next;
-      continue;
-    }
-    const search = searchCommand(segment.text, shell);
-    if (!search) continue; // not a search: it neither navigates nor excuses one
-    sawSearch = true;
-    // `git -C dir grep …` searches dir: compose it onto this segment's base.
-    let segBase = base;
-    for (const directory of search.directories) {
-      const next = cdBase(segBase, directory, logger, home);
-      if (next === null) return false;
-      segBase = next;
-    }
-    if (!exemptSegment(search, segBase, mapPaths, root, logger, home, shell, undefined, mapDirs)) return false;
-  }
-  return sawSearch;
-}
-
-/** `path.resolve` does not expand `~`, so `~/.ssh/config` would become `<checkout>/~/.ssh/config` and be
- *  called unresolvable. Only the shell's own forms are expanded; `~user` is left alone and stays
- *  fail-closed. Concatenates without `path.join` so `..` components after a symlink under `~` are
- *  not collapsed lexically before native `realpathSync.native` resolves the symlink. */
-function expandHome(path: string, home: string | null): string {
-  if (home === null) return path;
-  if (path === "~") return home;
-  return path.startsWith("~/") ? `${dirPrefix(home)}${path.slice(2)}` : path;
-}
-
-/** Whether a `~` in this command means the hook's home at all. Two shell forms break that identity,
- *  and neither is modelled: `cd "~"` does not expand a quoted tilde, and `HOME=$PWD; rg foo ~`
- *  re-points `~` at another directory mid-command. A wrong expansion would approve a different
- *  target than the one searched, so a command carrying either form expands nothing and fails closed. */
-function shellExpandsTilde(command: string): boolean {
-  return !/\bHOME=|["']~|~["']/.test(command);
-}
-
-/** Binaries that treat a lone `-` path operand as standard input in a pipeline stage. */
-const STDIN_DASH_BINARIES = new Set(["rg", "grep", "egrep", "fgrep"]);
-/** Shell expansion metacharacters that make a path's real targets unknowable statically
- *  (e.g. `../*` or `../$REPO` can expand into the checkout even when a literal path is missing or unindexed). */
-const SHELL_META_RE = /[*?[\]$`{]/;
-/** Any `..` path component: skipped in the missing-path fallback so lexical normalization
- *  can never hide a symlink traversal back into the checkout. */
-const HAS_PARENT_REF_RE = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
-
-/**
- * Whether a canonically resolved path targets files tracked by Trail:
- *  1. `resolvedPath` is `realRoot` or an ancestor of `realRoot` (searching it walks into the checkout), OR
- *  2. `resolvedPath` lies inside `realRoot` and matches `mapPaths` directly, or (when not a regular/non-dir
- *     file) is an ancestor directory of an entry in `mapPaths` (O(1) via cached `mapDirs` when provided).
- *
- * Every other resolved path (outside checkout, unindexed file/dir, or missing path inside checkout
- * with zero `mapPaths` entries at or beneath it) returns `false` and does not trigger the gate.
- */
-export function targetsTrailMap(
-  resolvedPath: string,
-  realRoot: string,
-  mapPaths: ReadonlySet<string>,
-  options?: { mapDirs?: ReadonlySet<string>; isFile?: boolean },
-): boolean {
-  const target = resolve(resolvedPath);
-  const canonicalRoot = resolve(realRoot);
-  if (target === canonicalRoot || canonicalRoot.startsWith(dirPrefix(target))) return true;
-  const rel = relative(canonicalRoot, target);
-  if (rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) return false;
-  const inside = rel.split(sep).join("/");
-  if (mapPaths.has(inside)) return true;
-  if (options?.isFile) return false;
-  if (options?.mapDirs) return options.mapDirs.has(inside);
-  const prefix = `${inside}/`;
-  for (const mapped of mapPaths) {
-    if (mapped.startsWith(prefix)) return true;
-  }
-  return false;
-}
-
-/** Resolve an ENOENT target by walking up to its nearest existing ancestor, resolving symlinks
- *  on that ancestor, and re-attaching the missing tail. Returns null on non-ENOENT errors or
- *  dangling symlinks so callers stay fail-closed. */
-function resolveMissingPath(absolute: string): string | null {
-  const tail: string[] = [];
-  let current = absolute;
-  for (;;) {
-    try {
-      const ancestorReal = realpathSync.native(current);
-      return tail.length > 0 ? join(ancestorReal, ...tail.reverse()) : ancestorReal;
-    } catch (stepErr) {
-      if ((stepErr as NodeJS.ErrnoException)?.code !== "ENOENT") return null;
-      // realpathSync throws ENOENT for both absent paths and dangling symlinks; fail closed
-      // if lstatSync succeeds so a dangling symlink targeting the checkout cannot slip through.
-      try {
-        lstatSync(current);
-        return null;
-      } catch (lstatErr) {
-        if ((lstatErr as NodeJS.ErrnoException)?.code !== "ENOENT") return null;
-      }
-      const parent = dirname(current);
-      if (parent === current) return null;
-      tail.push(basename(current));
-      current = parent;
-    }
-  }
-}
-
-/**
- * A search that only touches paths outside Trail's map cannot be answered by
- * Trail, so blocking it would force a pointless `trail_*` call. Every path operand
- * is resolved canonically (or via nearest existing ancestor on ENOENT) and tested
- * with `targetsTrailMap`: only operands hitting `realRoot`/an ancestor, a mapped
- * path (or directory above one), or statically unknowable syntax (unclosed quotes,
- * active shell expansions, `..` over missing paths, dangling symlinks, unquoted
- * quotes/escapes on missing paths, non-ENOENT errors) keep the gate armed.
- */
-function exemptSegment(
-  search: { binary: string; operands: SearchOperand[]; patternFromFlag: boolean; unclosedQuote: boolean; failClosed?: boolean },
-  base: string,
-  mapPaths: Set<string>,
-  root: string,
-  logger: Logger,
-  home: string | null,
-  shell: ShellKind = "bash",
-  explicitPaths?: SearchOperand[],
-  mapDirs?: ReadonlySet<string>,
-): boolean {
-  if (search.unclosedQuote || search.failClosed) {
-    logger.debug("gate_search_unindexed", { path: "", allowed: false, reason: search.unclosedQuote ? "unclosed_quote" : "fail_closed", base });
-    return false;
-  }
-  // `find` names a path first; a search with `-e`/`-f` has no positional pattern; otherwise the
-  // first operand is the pattern.
-  const positional = explicitPaths ?? (search.binary === "find" || search.patternFromFlag ? search.operands : search.operands.slice(1));
-  // No path operand means the search runs in its BASE directory, which the caller has resolved.
-  const paths: SearchOperand[] = positional.length ? positional : [{ value: ".", quote: null }];
-  const verdict = (path: string, allowed: boolean, reason: string): boolean => {
-    logger.debug("gate_search_unindexed", { path, allowed, reason, base });
-    return allowed;
-  };
-  let realRoot = root;
-  try { realRoot = realpathSync.native(root); } catch {}
-  return paths.every(operand => {
-    const path = operand.value;
-    const expanded = expandHome(path, home);
-    if (!expanded) return verdict(path, false, "unresolvable");
-    // Reject active shell expansion syntax before touching the filesystem so unquoted globs
-    // or double-quoted variable expansions cannot hide indexed matches behind an existing file.
-    if (
-      (operand.quote === null && SHELL_META_RE.test(expanded)) ||
-      (operand.quote === '"' && /[$`]/.test(expanded))
-    ) {
-      return verdict(path, false, "shell_meta");
-    }
-    // Use native OS realpath(3) on the un-collapsed path so symlink-followed `..` (e.g.
-    // `/tmp/ext/link-into-repo/../auth.ts`) resolves through the symlink rather than being
-    // collapsed lexically by JavaScript realpathSync / path.resolve on Node 22.
-    const rawTarget = isAbsolute(expanded) ? expanded : `${dirPrefix(base)}${expanded}`;
-    let resolved: string | null = null;
-    let isFile = false;
-    try {
-      const real = realpathSync.native(rawTarget);
-      const info = statSync(real);
-      resolved = real;
-      isFile = !info.isDirectory();
-    } catch (err) {
-      // Unquoted quotes or (in bash) unquoted backslashes mean the shell will rewrite this
-      // operand before invoking the search binary, so never grant a missing-path resolution.
-      // `git grep` also treats absent operands as tree-ishes (`HEAD`, `main`) or magic
-      // pathspecs (`:/src`, `:(top)src`), so keep missing `git grep` operands fail-closed.
-      const hasUnquotedShellSyntax = operand.quote === null && (shell === "powershell" ? /["']/.test(expanded) : /[\\"']/.test(expanded));
-      if (
-        search.binary !== "git grep" &&
-        (err as NodeJS.ErrnoException)?.code === "ENOENT" &&
-        !expanded.startsWith("~") &&
-        !SHELL_META_RE.test(expanded) &&
-        !HAS_PARENT_REF_RE.test(expanded) &&
-        !hasUnquotedShellSyntax
-      ) {
-        resolved = resolveMissingPath(resolve(base, expanded));
-      }
-    }
-    if (resolved === null) return verdict(path, false, "unresolvable");
-    const targeted = targetsTrailMap(resolved, realRoot, mapPaths, { mapDirs, isFile });
-    return verdict(path, !targeted, targeted ? "targets_trail_map" : "outside_trail_map");
-  });
-}
-function searchTool(event: any, logger: Logger = log): boolean {
-  const tool = String(event?.toolName ?? event?.name ?? "").toLowerCase();
-  if (["grep", "find", "glob", "search"].includes(tool)) return true;
-  if (tool !== "bash" && tool !== "powershell") return false;
-  const shell: ShellKind = tool === "powershell" ? "powershell" : "bash";
-  let binary: string | null = null;
-  // Walk sanitized top-level segments (heredoc bodies & comments stripped while keeping opener lines;
-  // function definitions return null from searchCommand() without hiding subsequent top-level searches).
-  for (const seg of commandSegments(event?.input?.command, logger, shell).segments) {
-    const staged = searchCommand(seg.text, shell);
-    if (!staged) continue;
-    const rawPaths = staged.binary === "find" || staged.patternFromFlag ? staged.operands : staged.operands.slice(1);
-    const hadExplicitStdinDash =
-      STDIN_DASH_BINARIES.has(staged.binary) && rawPaths.some((op) => op.value === "-");
-    const nonStdinPaths = STDIN_DASH_BINARIES.has(staged.binary)
-      ? rawPaths.filter((op) => op.value !== "-")
-      : rawPaths;
-    if (
-      !seg.pipelineStage ||
-      staged.unclosedQuote ||
-      staged.failClosed ||
-      nonStdinPaths.length > 0 ||
-      (!hadExplicitStdinDash && isFilesystemPipelineSearch(staged))
-    ) {
-      binary = staged.binary;
-      break;
-    }
-  }
-  // Diagnostics, not decoration: a search that slips past here is a gate miss, and
-  // this line is the only way to tell a miss from a turn where nothing searched.
-  logger.debug("gate_search_classified", { tool, binary });
-  return binary !== null;
-}
-function trailGateReason(): string { return "[trail] Project navigation is blocked until Trail retrieval runs for this turn. Call trail_find_code (or trail_trace_calls/trail_file_api) and inspect the file:line pointers it returns. If Trail has no relevant result, retry the raw navigation."; }
 function diagnostic(stderr: string): string { return text(stderr.split(/\r?\n/, 1)[0], 240) ?? "no diagnostic output"; }
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, logger: Logger = log): Promise<T> {
   let timer: NodeJS.Timeout | undefined; let timedOut = false;
@@ -1363,8 +503,7 @@ export function createTrailIntegration(options: Options) {
   // telemetry into ~/.pi/logs/trail, which is the G1-G3 measurement source for #978.
   const log = options.logger ?? createLogger("trail");
   const child = process.env.PI_SUBAGENT_CHILD === "1";
-  const freshGate = () => ({ active: false, retrieved: false, inFlightTrail: 0, inFlightTrailIds: new Set<string>(), pointers: new Set<string>() });
-  const state = { generation: 0, root: "", checkedCwd: "", store: "", dirtySignal: "", pendingChildDirty: null as string | null, pendingParentDirty: null as string | null, enabled: false, initPending: false, init: undefined as Promise<void> | undefined, toolsRegistered: false, events: undefined as ExtensionAPI["events"] | undefined, value: "stale" as TrailState, nodeCount: 0, tokenSavings: 0, trailReads: 0, sourceReads: 0, repoMapShown: false, dirty: false, buildAttempted: false, warmed: false, coldAttempts: 0, refresh: undefined as Promise<boolean> | undefined, mapPaths: new Set<string>(), mapDirs: new Set<string>(), deliveredHits: new Set<string>(), deliveredNotes: new Set<string>(), ctx: undefined as any, gate: freshGate() };
+  const state = { generation: 0, root: "", checkedCwd: "", store: "", dirtySignal: "", pendingChildDirty: null as string | null, pendingParentDirty: null as string | null, enabled: false, initPending: false, init: undefined as Promise<void> | undefined, toolsRegistered: false, events: undefined as ExtensionAPI["events"] | undefined, value: "stale" as TrailState, nodeCount: 0, tokenSavings: 0, trailReads: 0, sourceReads: 0, repoMapShown: false, dirty: false, buildAttempted: false, warmed: false, coldAttempts: 0, refresh: undefined as Promise<boolean> | undefined, deliveredHits: new Set<string>(), deliveredNotes: new Set<string>(), ctx: undefined as any };
   const publishSavings = () => {
     if (child || !state.events) return;
     state.events.emit("pidash:trail-savings", { tokenSavings: state.tokenSavings });
@@ -1389,9 +528,7 @@ export function createTrailIntegration(options: Options) {
     const cached = await getCachedWiringAsync(root, log);
     if (expectedGeneration !== undefined && (state.generation !== expectedGeneration || state.root !== root)) return cached;
     state.nodeCount = cached?.nodeCount ?? 0;
-    state.mapPaths = cached?.mapPaths ?? new Set();
-    state.mapDirs = cached?.mapDirs ?? new Set(["."]);
-    log.debug("map_loaded", { root, nodes: state.nodeCount, indexed: state.mapPaths.size, dirs: state.mapDirs.size });
+    log.debug("map_loaded", { root, nodes: state.nodeCount });
     return cached;
   };
   const addSavings = (amount: number) => { if (!amount) return; state.tokenSavings = state.store ? writeSavings(state.store, amount, log) : state.tokenSavings + amount; };
@@ -1522,7 +659,7 @@ export function createTrailIntegration(options: Options) {
     }
   };
   const invalidate = (ctx: any, reason: string) => {
-    state.generation++; state.ctx = ctx; state.enabled = false; state.initPending = false; state.init = undefined; state.value = "absent"; state.root = ""; state.checkedCwd = ""; state.store = ""; state.dirtySignal = ""; state.pendingChildDirty = null; state.pendingParentDirty = null; state.refresh = undefined; state.dirty = false; state.buildAttempted = false; state.warmed = false; state.coldAttempts = 0; state.nodeCount = 0; state.tokenSavings = 0; state.mapPaths = new Set(); state.mapDirs = new Set(["."]); state.deliveredHits.clear(); state.repoMapShown = false; state.gate = freshGate();
+    state.generation++; state.ctx = ctx; state.enabled = false; state.initPending = false; state.init = undefined; state.value = "absent"; state.root = ""; state.checkedCwd = ""; state.store = ""; state.dirtySignal = ""; state.pendingChildDirty = null; state.pendingParentDirty = null; state.refresh = undefined; state.dirty = false; state.buildAttempted = false; state.warmed = false; state.coldAttempts = 0; state.nodeCount = 0; state.tokenSavings = 0; state.deliveredHits.clear(); state.repoMapShown = false;
     // Trail does not apply here any more, so its rule and tools must not stay in the prompt.
     forgetPromptParts(ctx);
     clearSlot("trail", ctx); publishSavings(); log.info("session_invalidated", { reason });
@@ -1666,13 +803,6 @@ export function createTrailIntegration(options: Options) {
       // unrelated tools disabled at runtime are never re-enabled (#1749).
       if (registeredNames.length > 0) activateLateFallbackTools(pi, registeredNames);
     };
-    const trailToolReachable = (): boolean => {
-      if (!state.toolsRegistered) return false;
-      if (typeof pi.getActiveTools !== "function") return true;
-      const active = pi.getActiveTools();
-      if (!Array.isArray(active)) return true;
-      return active.includes("codemode") || active.includes("tool_search") || active.some((name) => name.startsWith("trail_"));
-    };
     pi.on("session_start", (event: any, ctx: any) => {
       state.ctx = ctx; log.info("session_start_enter", { reason: event?.reason, mode: ctx?.mode, trusted: trusted(ctx) });
       if (!trusted(ctx)) { invalidate(ctx, "untrusted"); log.info("session_start_exit", { decision: "untrusted" }); return; }
@@ -1686,8 +816,8 @@ export function createTrailIntegration(options: Options) {
       const generation = ++state.generation;
       state.refresh = undefined; state.dirty = false; state.buildAttempted = false; state.warmed = false; state.coldAttempts = 0;
       state.root = ""; state.checkedCwd = ""; state.store = ""; state.dirtySignal = ""; state.pendingChildDirty = null; state.pendingParentDirty = null; state.tokenSavings = 0;
-      state.nodeCount = 0; state.mapPaths = new Set(); state.mapDirs = new Set(["."]);
-      restoreDelivered(ctx); state.repoMapShown = false; state.gate = freshGate();
+      state.nodeCount = 0;
+      restoreDelivered(ctx); state.repoMapShown = false;
       state.trailReads = 0; state.sourceReads = 0; state.enabled = false; state.initPending = true;
       // Provisional state while background startup runs so Pi's TUI is immediately
       // interactive even on slow filesystems (NFS) without flashing error-red (#1749).
@@ -1720,7 +850,7 @@ export function createTrailIntegration(options: Options) {
             : wt;
           if (stale()) { log.info("session_start_cancelled", { stage: "root" }); return; }
           state.root = root; state.checkedCwd = ctx.cwd;
-          // The binary is the real gate: missing -> failed, no tools registered.
+          // The binary decides: missing -> failed, no tools registered.
           if (probe) {
             const executable = await available();
             if (stale() || state.root !== root) { log.info("session_start_cancelled", { stage: "executable" }); return; }
@@ -1767,78 +897,8 @@ export function createTrailIntegration(options: Options) {
       state.init = initPromise;
       if (!interactive) return initPromise;
     });
-    pi.on("tool_call", (event: any) => {
-      if (!state.enabled || !["ready", "stale"].includes(state.value) || !state.gate.active || state.gate.retrieved || !trailToolReachable()) return;
-      const tool = String(event?.toolName ?? event?.name ?? "").toLowerCase();
-      if (tool.startsWith("trail_")) {
-        const callId = typeof event?.toolCallId === "string" && event.toolCallId ? event.toolCallId : null;
-        if (callId) state.gate.inFlightTrailIds.add(callId);
-        state.gate.inFlightTrail++;
-        log.debug("gate_trail_in_flight", { tool, inFlightTrail: state.gate.inFlightTrail });
-        return;
-      }
-      if (state.gate.inFlightTrail > 0) {
-        log.debug("gate_allowed", { tool, pathClass: "trail_in_flight", inFlightTrail: state.gate.inFlightTrail });
-        return;
-      }
-      if (tool === "read") {
-        const path = repoRelative(state.root, event?.input?.path);
-        const injected = path ? [...state.gate.pointers].some(pointer => samePath(path, pointer)) : false;
-        // Only indexed code files are gated: package.json, docs, lockfiles, .pi/**
-        // and every other unindexed path must never be blocked.
-        const indexed = path ? state.mapPaths.has(path) : false;
-        if (injected || !indexed) { log.debug("gate_allowed", { tool, path, pathClass: injected ? "injected_pointer" : "unindexed" }); return; }
-        log.info("gate_blocked", { tool, path, pathClass: "indexed" });
-        return { block: true, reason: trailGateReason() };
-      }
-      if (!searchTool(event, log)) return;
-      if ((tool === "bash" || tool === "powershell") && unindexedSearch(event?.input?.command, state.mapPaths, state.root, log, tool === "powershell" ? "powershell" : "bash", state.mapDirs)) {
-        log.debug("gate_allowed", { tool, pathClass: "unindexed_search" });
-        return;
-      }
-      // Same exemption for the dedicated search tools: searching a file the map
-      // never indexed (package.json, a doc) is not blind navigation, and neither is
-      // a directory the map holds nothing beneath.
-      const toolPath = tool === "grep" || tool === "find" ? repoRelative(state.root, event?.input?.path) : null;
-      if (toolPath && !state.mapPaths.has(toolPath) && !state.mapDirs.has(toolPath)) {
-        log.debug("gate_allowed", { tool, path: toolPath, pathClass: "unindexed_search" });
-        return;
-      }
-      log.info("gate_blocked", { tool, pathClass: "search" });
-      return { block: true, reason: trailGateReason() };
-    });
     pi.on("tool_result", (event: any, ctx: any) => {
       state.ctx = ctx;
-      const tool = String(event?.toolName ?? event?.name ?? "").toLowerCase();
-      if (tool.startsWith("trail_")) {
-        const callId = typeof event?.toolCallId === "string" && event.toolCallId ? event.toolCallId : null;
-        if (callId) {
-          if (state.gate.inFlightTrailIds.delete(callId)) {
-            if (state.gate.inFlightTrail > 0) state.gate.inFlightTrail--;
-            log.debug("gate_trail_settled", { tool, isError: Boolean(event.isError), inFlightTrail: state.gate.inFlightTrail });
-            if (!event.isError) {
-              state.gate.retrieved = true; state.gate.active = false; state.gate.inFlightTrail = 0; state.gate.inFlightTrailIds.clear();
-              log.info("gate_satisfied", { by: "tool", tool });
-            }
-          } else {
-            log.debug("gate_trail_stale_result", { tool, callId, isError: Boolean(event.isError) });
-          }
-        } else {
-          if (state.gate.inFlightTrail > 0) {
-            state.gate.inFlightTrail--;
-            log.debug("gate_trail_settled", { tool, isError: Boolean(event.isError), inFlightTrail: state.gate.inFlightTrail });
-          }
-          if (!event.isError) {
-            state.gate.retrieved = true; state.gate.active = false; state.gate.inFlightTrail = 0; state.gate.inFlightTrailIds.clear();
-            log.info("gate_satisfied", { by: "tool", tool });
-          }
-        }
-      }
-      const injectedRead = tool === "read" && !event.isError && (() => { const path = repoRelative(state.root, event?.input?.path); return Boolean(path && [...state.gate.pointers].some(pointer => samePath(path, pointer))); })();
-      if (injectedRead) {
-        state.gate.retrieved = true; state.gate.active = false; state.gate.inFlightTrail = 0; state.gate.inFlightTrailIds.clear();
-        log.info("gate_satisfied", { by: "auto_pointer_read", tool });
-      }
       const kind = !event.isError ? classifyToolUse(event.toolName, event.input) : null;
       const savings = !event.isError ? savedTokens(toolText(event.content), log) : 0;
       if (kind === "trail") state.trailReads++; else if (kind === "source") state.sourceReads++;
@@ -1871,11 +931,11 @@ export function createTrailIntegration(options: Options) {
     });
     pi.on("before_agent_start", async (event: any, ctx: any) => {
       const started = Date.now(); state.ctx = ctx; const { query, querySource } = promptQuery(event); const generation = state.generation; const root = state.root;
-      state.gate = freshGate(); const gate = state.gate;
+
       const current = () => {
-        const generationMatches = state.generation === generation; const rootMatches = state.root === root; const gateMatches = state.gate === gate;
-        log.debug("retrieval_current", { generationMatches, rootMatches, gateMatches });
-        return generationMatches && rootMatches && gateMatches;
+        const generationMatches = state.generation === generation; const rootMatches = state.root === root;
+        log.debug("retrieval_current", { generationMatches, rootMatches });
+        return generationMatches && rootMatches;
       };
       const finish = (decision: string, extra = {}) => log.info("prompt_retrieval_exit", { decision, querySource, elapsedMs: Date.now() - started, ...extra });
       log.info("prompt_retrieval_enter", { enabled: state.enabled, trusted: trusted(ctx), dirty: state.dirty, initPending: state.initPending, refreshing: Boolean(state.refresh), querySource, queryLength: query?.length ?? 0 });
@@ -1937,7 +997,7 @@ export function createTrailIntegration(options: Options) {
             if (!current()) return;
             // No map anywhere: build one once, in the background and under the
             // build lock, so the next prompt has a map. The turn itself fails
-            // open — no gate, no blocking — and says the map is on its way.
+            // open and says the map is on its way.
             state.buildAttempted = true;
             void refresh().catch((error: any) => log.warn("graph_build_failed", { code: error?.code }));
             if (state.refresh) setState("syncing");
@@ -1955,7 +1015,6 @@ export function createTrailIntegration(options: Options) {
         finish("guidance_only_control_prompt");
         return guidance;
       }
-      state.gate.active = true;
       // One shared budget: a fallback retry must not double the turn's deadline.
       // `warmed` only flips on a successful retrieval, so a cold attempt that
       // times out or fails keeps the cold ceiling; the attempt cap stops a
@@ -2003,30 +1062,16 @@ export function createTrailIntegration(options: Options) {
           }
         }
         if (!result) return;
-        if (result.failure) { state.gate.active = false; finish(result.failure.decision, result.failure.diagnostic ? { diagnostic: result.failure.diagnostic } : {}); return inject(event, [], result.failure.note); }
+        if (result.failure) { finish(result.failure.decision, result.failure.diagnostic ? { diagnostic: result.failure.diagnostic } : {}); return inject(event, [], result.failure.note); }
         hits = result.hits;
         state.deliveredNotes.clear();
-      } catch (error: any) { if (!current()) return; state.gate.active = false; finish("ask_error"); return inject(event, [], `[trail] Retrieval failed: ${text(error?.message, 240) ?? "unknown error"}. Call trail_find_code (describe the concept, not an identifier) for the map answer; raw navigation is available if it returns nothing relevant.`); }
-      // Still no map on disk (the seed found nothing, or this was never a
-      // worktree): fail open rather than blocking navigation on a map we lack.
-      if (!state.mapPaths.size) { state.gate.active = false; log.info("gate_skipped", { reason: "no_map" }); }
+      } catch (error: any) { if (!current()) return; finish("ask_error"); return inject(event, [], `[trail] Retrieval failed: ${text(error?.message, 240) ?? "unknown error"}. Call trail_find_code (describe the concept, not an identifier) for the map answer; raw navigation is available if it returns nothing relevant.`); }
       if (!hits.length) {
-        // Do NOT satisfy the gate here: the turn still has to reach the map
-        // through a real trail_* call (issue #978: auto retrieval was satisfying
-        // its own gate, so the block never fired).
         state.dirty = false; setState(state.nodeCount ? "ready" : "absent"); finish("guidance_only_no_relevant_hits"); return inject(event, []);
       }
-      hits.forEach(hit => { const path = pointerPath(hit.pointer!); if (path) state.gate.pointers.add(path); });
       state.dirty = false; setState(state.nodeCount ? "ready" : "absent");
       finish("injected", { hits: hits.length });
       return inject(event, hits);
-    });
-    pi.on("agent_end", () => {
-      if (state.gate.inFlightTrail > 0 || state.gate.inFlightTrailIds.size > 0) {
-        log.debug("gate_in_flight_reset", { inFlightTrail: state.gate.inFlightTrail, inFlightTrailIds: state.gate.inFlightTrailIds.size });
-        state.gate.inFlightTrail = 0;
-        state.gate.inFlightTrailIds.clear();
-      }
     });
     pi.on("session_tree", (_event: any, ctx: any) => restoreDelivered(ctx));
     pi.on("session_compact", () => {
@@ -2048,7 +1093,7 @@ export function createTrailIntegration(options: Options) {
       state.refresh = undefined;
       state.pendingChildDirty = null;
       state.pendingParentDirty = null;
-      state.gate = freshGate();
+
       clearSlot("trail", state.ctx);
     });
   };

@@ -10,3 +10,6 @@ keywords: ["cron*", "schedule*"]
 - Use `action="pause"` / `action="resume"` to temporarily stop/restart without deleting (resuming starts a fresh interval without catching up missed runs).
 - For monitoring crons that often find nothing to report, set `quiet_on_noop: true` on `add`/`edit`: worker replies starting with `[NOOP]` record `lastOutcome:
   "noop"` without chat follow-ups; failures and non-`[NOOP]` outputs always deliver.
+- Every run is a new worker without this conversation. Never create a cron to "continue the work", "keep going" or "check on progress" of your own task:
+  each run rebuilds the context from zero and repeats what is done. Continue in this session.
+- When a shell command can tell whether something changed, set `precheck`, so an unchanged check runs no model.

@@ -137,6 +137,7 @@
   "pi": {
     "changelogPath": "./CHANGELOG.md",
     "extensions": [
+      "./extensions/shared/host-pi.ts",
       "./extensions-dist/index.mjs"
     ],
     "prompts": [
