@@ -533,6 +533,9 @@ function resolveStatusDir(statusPath: string): string {
   return statusPath.endsWith(".json") ? statusPath.slice(0, -".json".length) : statusPath;
 }
 
+/** Longer than the slowest image sync: the remote build alone may take 20 minutes. */
+const IMAGE_SYNC_ABANDONED_MS = 60 * 60 * 1000;
+
 export function readRemoteMachineImageStatuses(
   statusPath: string = resolveRemoteMachineImageStatusPath(),
 ): Record<string, RemoteMachineImageStatus> {
@@ -547,7 +550,11 @@ export function readRemoteMachineImageStatuses(
       try {
         const parsed = JSON.parse(fs.readFileSync(path.join(dir, entry.name), "utf8"));
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          out[alias] = parsed as RemoteMachineImageStatus;
+          const status = parsed as RemoteMachineImageStatus;
+          // A process that stopped during a sync leaves "syncing" behind, which would block every later probe result.
+          const abandoned = status.syncState === "syncing" &&
+            !(Date.parse(status.lastCheckedAt ?? "") > Date.now() - IMAGE_SYNC_ABANDONED_MS);
+          out[alias] = abandoned ? { ...status, syncState: "error", error: "Image sync was interrupted" } : status;
         }
       } catch {
         /* ignore malformed entry */
