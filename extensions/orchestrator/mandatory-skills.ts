@@ -48,7 +48,7 @@ export {
 const FRONTMATTER_CACHE_MAX = 256;
 const PENDING_READ_CALLS_MAX = 128;
 /** A longer skill is left to the `read` tool, which returns it in parts. */
-const MAX_DELIVERED_SKILL_CHARS = 48_000;
+const MAX_DELIVERED_SKILL_BYTES = 48_000;
 const SKILL_MESSAGE_TYPE = "mandatory-skill";
 const MAX_BASH_RECURSION_DEPTH = 6;
 
@@ -1425,12 +1425,13 @@ export function registerMandatorySkills(pi: ExtensionAPI): { registerSkillReadTr
     if (deliveryFailed) return { block: true, reason };
     let texts: string[];
     try {
+      const size = skills.reduce((sum, s) => sum + fs.statSync(s.realPath).size, 0);
+      if (size > MAX_DELIVERED_SKILL_BYTES) return { block: true, reason };
       texts = skills.map((s) => fs.readFileSync(s.realPath, "utf-8"));
     } catch (err) {
       log.warn("mandatory_skill_delivery_failed", { reason: errMsg(err) });
       return { block: true, reason };
     }
-    if (texts.join("").length > MAX_DELIVERED_SKILL_CHARS) return { block: true, reason };
     const fresh = skills.map((skill, i) => ({ skill, text: texts[i] })).filter(({ skill }) => !queuedRealPaths.has(skill.realPath));
     if (fresh.length > 0) {
       for (const { skill } of fresh) queuedRealPaths.add(skill.realPath);
@@ -1444,7 +1445,7 @@ export function registerMandatorySkills(pi: ExtensionAPI): { registerSkillReadTr
         log.warn("mandatory_skill_delivery_failed", { reason: errMsg(err) });
       });
     }
-    return { block: true, reason: `⛔ Mandatory skill not loaded yet: ${skills.map((s) => s.name).join(", ")}. Its full text follows in the next message, do not read the file. Follow it, then repeat the call if it still fits.` };
+    return { block: true, reason: `⛔ Mandatory skill not loaded yet: ${skills.map((s) => s.name).join(", ")}. The full text follows in the next message. Follow it, then repeat the call if it still fits. Only if no text arrives, read ${skills.map((s) => s.filePath).join(", ")}.` };
   };
 
   const snapshotState = (): MandatorySkillsReloadSnapshot => ({
