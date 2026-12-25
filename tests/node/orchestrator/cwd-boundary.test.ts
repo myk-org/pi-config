@@ -2578,56 +2578,13 @@ describe("bundled pi-orchestrator-config assets and $(...) tokenization (#1807)"
     }
   });
 
-  it("allows the shipped file-preview httpd.py workflow with port-dependent log redirects", async () => {
+  it("allows the file preview command, only for files inside the folder", async () => {
     const { runBash } = setupBundledAssetFixture();
-    const shippedPreview = [
-      'HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"',
-      'PORT=$(uv run python3 "$HTTPD" --find-port)',
-      'nohup uv run python3 "$HTTPD" --port "$PORT" --dir .pi/tmp > "${PROJECT_TMP_DIR}/httpd-$PORT.log" 2>&1 &',
-      "disown",
-      "sleep 0.5",
-      'if ! kill -0 $! 2>/dev/null; then echo "Server failed to start:"; cat "${PROJECT_TMP_DIR}/httpd-$PORT.log"; fi',
-    ].join("\n");
-    assert.equal(await runBash(shippedPreview), undefined);
-    assert.equal(
-      await runBash(
-        'HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"\nPORT="$(uv run python3 "$HTTPD" --find-port)"',
-      ),
-      undefined,
-    );
-  });
-
-  it("blocks dynamic port-style redirects when the variable source or target directory is untrusted", async () => {
-    const { repo, sibling, runBash } = setupBundledAssetFixture();
-    const cmds = [
-      'PORT=$(echo "../../etc/pwn")\necho x > "${PROJECT_TMP_DIR}/httpd-$PORT.log"',
-      'PORT=$(uv run python3 ./httpd.py --find-port)\necho x > "${PROJECT_TMP_DIR}/httpd-$PORT.log"',
-      'HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"\nPORT=$(uv run python3 "$HTTPD" --find-port)\necho x > "/tmp/httpd-$PORT.log"',
-      'HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"\nPORT=$(uv run python3 "$HTTPD" --find-port)\necho x > "${PROJECT_TMP_DIR}/$PORT/httpd.log"',
-      'HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"\nPORT=$(uv run python3 "$HTTPD" --find-port)\necho x > "${PROJECT_TMP_DIR}/httpd-${PORT:-/etc/passwd}.log"',
-      'PYTHONPATH=. HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"\nPORT=$(uv run python3 "$HTTPD" --find-port)\necho x > "${PROJECT_TMP_DIR}/httpd-$PORT.log"',
-      'HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"\nPORT=$(uv run python3 "$HTTPD" --find-port)\nread PORT <<< "../../etc/pwn"\necho x > "${PROJECT_TMP_DIR}/httpd-$PORT.log"',
-      'HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"\nPORT=$(python3 "$HTTPD" --find-port)\ndeclare -g PORT=$(printf \'\\056\\056\\057\\056\\056\\057sibling\\057secret\')\necho x > "${PROJECT_TMP_DIR}/httpd-$PORT.log"',
-      'HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"\nPORT=$(python3 "$HTTPD" --find-port)\ntypeset -g PORT=$(printf \'\\056\\056\\057\\056\\056\\057sibling\\057secret\')\necho x > "${PROJECT_TMP_DIR}/httpd-$PORT.log"',
-      'HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"\nPORT=$(python3 "$HTTPD" --find-port)\nbuiltin declare -g PORT="../../sibling/secret"\necho x > "${PROJECT_TMP_DIR}/httpd-$PORT.log"',
-      'HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"\nPORT=$(python3 "$HTTPD" --find-port)\nPORT+="/../../../sibling/secret"\necho x > "${PROJECT_TMP_DIR}/httpd-$PORT.log"',
-      'HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"\nPORT=$(python3 "$HTTPD" --find-port)\nCMD=declare\n$CMD -g PORT="../../sibling/secret"\necho x > "${PROJECT_TMP_DIR}/httpd-$PORT.log"',
-      'f() { PORT="../../sibling/secret"; }\nHTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"\nPORT=$(python3 "$HTTPD" --find-port)\nf\necho x > "${PROJECT_TMP_DIR}/httpd-$PORT.log"',
-    ];
-    for (const cmd of cmds) {
-      assert.equal((await runBash(cmd))?.block, true, `expected block for untrusted dynamic redirect: ${cmd}`);
+    const preview = 'uv run --no-project python3 "$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"';
+    assert.equal(await runBash(`${preview} .pi/tmp/page.html`), undefined);
+    for (const cmd of [`${preview} /etc`, 'PORT=$(echo "../../etc/pwn")\necho x > "${PROJECT_TMP_DIR}/httpd-$PORT.log"']) {
+      assert.equal((await runBash(cmd))?.block, true, cmd);
     }
-
-    // Also fail closed when the target parent directory contains an escaping symlink
-    symlinkSync(join(sibling, "secret.txt"), join(repo, ".pi", "tmp", "httpd-8080.log"));
-    assert.equal(
-      (
-        await runBash(
-          'HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"\nPORT=$(uv run python3 "$HTTPD" --find-port)\necho x > "${PROJECT_TMP_DIR}/httpd-$PORT.log"',
-        )
-      )?.block,
-      true,
-    );
   });
 
   it("allows local reads using $(basename ...) on in-workspace paths", async () => {

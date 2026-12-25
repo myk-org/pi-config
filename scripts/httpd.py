@@ -1,51 +1,87 @@
 #!/usr/bin/env python3
-"""Simple HTTP file server for pi file preview."""
+"""Preview a local file or folder in the browser: ``httpd.py <file-or-folder>`` prints its URL.
+
+The server runs in the background, on this machine only, and stops by itself when nobody used it for hours.
+"""
 
 import argparse
+import functools
 import http.server
-import os
-import signal
-import socket
+import subprocess
 import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from urllib.parse import quote
+
+IDLE_STOP_SECONDS = 12 * 3600
 
 
-def find_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("", 0))
-        return s.getsockname()[1]
+def serve(directory: str, bind: str) -> None:
+    """Serve ``directory`` on a free port. The first line of the output is the port."""
+    last_used = time.monotonic()
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def handle(self) -> None:
+            nonlocal last_used
+            last_used = time.monotonic()
+            super().handle()
+
+        def log_message(self, *_args: object) -> None:
+            """Nobody reads a request log, and its hidden file would grow while the server runs."""
+
+    # Threads: a browser opens spare connections, and one of them would block a single-threaded server.
+    server = http.server.ThreadingHTTPServer((bind, 0), functools.partial(Handler, directory=directory))
+
+    def stop_when_idle() -> None:
+        while time.monotonic() - last_used < IDLE_STOP_SECONDS:
+            time.sleep(60)
+        server.shutdown()
+
+    threading.Thread(target=stop_when_idle, daemon=True).start()
+    print(server.server_address[1], flush=True)
+    server.serve_forever()
 
 
-def serve(port: int, directory: str, bind: str) -> None:
-    if not os.path.isdir(directory):
-        print(f"Error: {directory} is not a directory", file=sys.stderr)
-        sys.exit(1)
-    os.chdir(directory)
-    signal.signal(signal.SIGHUP, signal.SIG_IGN)
-
-    handler = http.server.SimpleHTTPRequestHandler
-    httpd = http.server.HTTPServer((bind, port), handler)
-
-    print(f"Serving {directory} on http://localhost:{port} (bind {bind})")
-    sys.stdout.flush()
-    httpd.serve_forever()
+def start(target: Path, bind: str) -> str:
+    """Start the server in the background and return the URL of ``target``."""
+    # A file, not a pipe: a full pipe that nobody reads would block the running server.
+    with tempfile.TemporaryFile("w+") as errors:
+        process = subprocess.Popen(
+            [sys.executable, __file__, str(target), "--bind", bind, "--foreground"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=errors,
+            text=True,
+            start_new_session=True,
+        )
+        port = process.stdout.readline().strip() if process.stdout else ""
+        if not port:
+            process.wait()
+            errors.seek(0)
+            reason = errors.read().strip().splitlines() or [f"exit code {process.returncode}"]
+            raise RuntimeError(f"the preview server did not start: {reason[-1]}")
+    return f"http://localhost:{port}/{'' if target.is_dir() else quote(target.name)}"
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Simple HTTP file server for pi file preview.")
-    parser.add_argument("--port", type=int, help="Port to serve on")
-    parser.add_argument("--dir", type=str, help="Directory to serve")
-    parser.add_argument("--bind", type=str, default="127.0.0.1", help="Address to bind (default: 127.0.0.1)")
-    parser.add_argument("--find-port", action="store_true", help="Print a free port and exit")
+    parser = argparse.ArgumentParser(description="Preview a local file or folder in the browser.")
+    parser.add_argument("target", type=Path, help="File or folder to show")
+    parser.add_argument("--bind", default="127.0.0.1", help="Address to bind (default: 127.0.0.1)")
+    parser.add_argument("--foreground", action="store_true", help="Serve in this process; prints the port")
     args = parser.parse_args()
-
-    if args.find_port:
-        print(find_free_port())
+    target = args.target.resolve()
+    if not target.exists():
+        parser.error(f"{args.target} does not exist")
+    if args.foreground:
+        serve(str(target if target.is_dir() else target.parent), args.bind)
         return
-
-    if args.port is None or args.dir is None:
-        parser.error("--port and --dir are required unless --find-port is used")
-
-    serve(args.port, args.dir, args.bind)
+    try:
+        print(start(target, args.bind))
+    except (OSError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -2326,16 +2326,8 @@ describe("dangerous command allowlist — gate level (#949 / #963 / #1664 / #166
   // ── #1664 & #1669: Protected settings/state.db writes & multi-target tee/sponge (5 table-driven tests) ──
 
   it("allows legitimate httpd.py .pi/tmp redirects, prose, comments, input redirects, arithmetic, and nested reads (#1664/#1669)", async () => {
-    const httpdFilePreview = [
-      `HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"`,
-      `PORT=$(uv run python3 "$HTTPD" --find-port)`,
-      `nohup uv run python3 "$HTTPD" --port "$PORT" --dir /path/to/serve > "\${PROJECT_TMP_DIR}/httpd-$PORT.log" 2>&1 &`,
-      `disown`,
-      `sleep 0.5`,
-      `if ! kill -0 $! 2>/dev/null; then echo "Server failed to start:"; cat "\${PROJECT_TMP_DIR}/httpd-$PORT.log"; fi`,
-    ].join("\n");
     const allowed = [
-      httpdFilePreview,
+      `uv run --no-project python3 "$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py" .pi/tmp/page.html`,
       `HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"; nohup uv run python3 "$HTTPD" --port "$PORT" --dir /path/to/serve > ".pi/tmp/httpd-$PORT.log" 2>&1 &`,
       `cat ${getSettingsPath(cwd)}`,
       "echo docs mention pi-config-settings.json layout",

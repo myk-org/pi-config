@@ -2810,28 +2810,20 @@ function hasDisallowedShortChar(unqTok: string, disallowed?: ReadonlySet<string>
   return false;
 }
 
-type SafeCommandSubstResult =
-  | { kind: "digits" }
-  | { kind: "bare-name"; value: string };
-
 /**
- * Statically classify a single balanced `$(...)` command substitution when its stdout is
- * guaranteed to be a single slash-free filename fragment:
- * - `[uv run ...] python[3] <bundled scripts/httpd.py> --find-port` → `{ kind: "digits" }`
- * - `basename [--] <static in-cwd path> [suffix]` → `{ kind: "bare-name", value }`
+ * The output of a balanced `$(basename [--] <static in-cwd path> [suffix])`: one filename without slashes.
  *
  * Fails closed (`null`) on pipelines, chained commands, redirections, nested substitutions,
  * globs, dynamic arguments, `..` traversal, unknown flags, or outside-cwd inputs.
  */
-function classifySafeCommandSubst(
+function staticBasenameSubst(
   substText: string,
   vars: Map<string, string>,
   dynamicVars: ReadonlySet<string>,
   activeCwd: string,
   boundaryRoot: string,
   homeDir: string,
-  env: NodeJS.ProcessEnv,
-): SafeCommandSubstResult | null {
+): string | null {
   if (!substText.startsWith("$(") || !substText.endsWith(")")) return null;
   if (findBalancedCommandSubstEnd(substText, 0) !== substText.length - 1) return null;
   const inner = substText.slice(2, -1).trim();
@@ -2857,94 +2849,45 @@ function classifySafeCommandSubst(
   const base0 = unq0.split("/").pop() ?? "";
   if (!isTrustedCommandInvocation(unq0, boundaryRoot, homeDir, activeCwd)) return null;
 
-  if (base0 === "basename") {
-    let bIdx = 1;
-    if (bIdx < toks.length && stripOuterQuotes(toks[bIdx]!.text) === "--") bIdx++;
-    const remaining = toks.length - bIdx;
-    if (remaining !== 1 && remaining !== 2) return null;
-    const pathTok = toks[bIdx]!;
-    if (bIdx === 1 && stripOuterQuotes(pathTok.text).startsWith("-")) return null;
-    const pathExp = expandTokenParts(pathTok.parts, vars, dynamicVars);
-    if (pathExp.hasDynamic || pathExp.expandedUnquotedGlob || HAS_DOTDOT_SEGMENT_RE.test(pathExp.text)) {
-      return null;
-    }
-    const rawArg = pathExp.text;
-    if (!rawArg) return null;
-    const resolvedArg = resolve(activeCwd, expandHomePath(rawArg, homeDir));
-    const canonArg = resolveCanonicalPath(resolvedArg, activeCwd, homeDir);
-    if (!isPathInsideFolder(canonArg, boundaryRoot)) return null;
-    const trimmed = rawArg.replace(/\/+$/, "");
-    if (!trimmed) return null;
-    const slashIdx = trimmed.lastIndexOf("/");
-    let baseName = slashIdx === -1 ? trimmed : trimmed.slice(slashIdx + 1);
-    if (remaining === 2) {
-      const sufExp = expandTokenParts(toks[bIdx + 1]!.parts, vars, dynamicVars);
-      if (sufExp.hasDynamic || sufExp.expandedUnquotedGlob) return null;
-      if (sufExp.text && baseName.endsWith(sufExp.text) && baseName.length > sufExp.text.length) {
-        baseName = baseName.slice(0, baseName.length - sufExp.text.length);
-      }
-    }
-    if (
-      !baseName ||
-      baseName === "." ||
-      baseName === ".." ||
-      baseName.includes("/") ||
-      baseName.includes("\\") ||
-      baseName.startsWith("~") ||
-      /[\s*?[\]]/.test(baseName)
-    ) {
-      return null;
-    }
-    return { kind: "bare-name", value: baseName };
-  }
-
-  // Bundled `pi-orchestrator-config/scripts/httpd.py --find-port` (prints an integer port).
-  let idx = 0;
-  if (base0 === "uv") {
-    idx = 1;
-    while (idx < toks.length && UV_GLOBAL_BOOL_FLAGS.has(stripOuterQuotes(toks[idx]!.text))) idx++;
-    if (idx >= toks.length || stripOuterQuotes(toks[idx]!.text) !== "run") return null;
-    idx++;
-    while (idx < toks.length && UV_RUN_BOOL_FLAGS.has(stripOuterQuotes(toks[idx]!.text))) idx++;
-    if (idx >= toks.length) return null;
-    const pyTok = stripOuterQuotes(toks[idx]!.text);
-    if (!isTrustedCommandInvocation(pyTok, boundaryRoot, homeDir, activeCwd)) return null;
-    const pyBase = pyTok.split("/").pop() ?? "";
-    if (pyBase !== "python3" && pyBase !== "python") return null;
-    idx++;
-  } else if (base0 === "python3" || base0 === "python") {
-    idx = 1;
-  } else {
+  if (base0 !== "basename") return null;
+  let bIdx = 1;
+  if (bIdx < toks.length && stripOuterQuotes(toks[bIdx]!.text) === "--") bIdx++;
+  const remaining = toks.length - bIdx;
+  if (remaining !== 1 && remaining !== 2) return null;
+  const pathTok = toks[bIdx]!;
+  if (bIdx === 1 && stripOuterQuotes(pathTok.text).startsWith("-")) return null;
+  const pathExp = expandTokenParts(pathTok.parts, vars, dynamicVars);
+  if (pathExp.hasDynamic || pathExp.expandedUnquotedGlob || HAS_DOTDOT_SEGMENT_RE.test(pathExp.text)) {
     return null;
   }
-
-  while (idx < toks.length) {
-    const t = stripOuterQuotes(toks[idx]!.text);
-    if (
-      PYTHON_RUNNER_SPEC.boolFlags?.has(t) ||
-      isKnownBoolShortCluster(t, PYTHON_RUNNER_SPEC.boolShortChars)
-    ) {
-      idx++;
-      continue;
+  const rawArg = pathExp.text;
+  if (!rawArg) return null;
+  const resolvedArg = resolve(activeCwd, expandHomePath(rawArg, homeDir));
+  const canonArg = resolveCanonicalPath(resolvedArg, activeCwd, homeDir);
+  if (!isPathInsideFolder(canonArg, boundaryRoot)) return null;
+  const trimmed = rawArg.replace(/\/+$/, "");
+  if (!trimmed) return null;
+  const slashIdx = trimmed.lastIndexOf("/");
+  let baseName = slashIdx === -1 ? trimmed : trimmed.slice(slashIdx + 1);
+  if (remaining === 2) {
+    const sufExp = expandTokenParts(toks[bIdx + 1]!.parts, vars, dynamicVars);
+    if (sufExp.hasDynamic || sufExp.expandedUnquotedGlob) return null;
+    if (sufExp.text && baseName.endsWith(sufExp.text) && baseName.length > sufExp.text.length) {
+      baseName = baseName.slice(0, baseName.length - sufExp.text.length);
     }
-    break;
   }
-  if (idx + 2 !== toks.length) return null;
-  const scriptTok = toks[idx]!;
-  if (stripOuterQuotes(toks[idx + 1]!.text) !== "--find-port") return null;
-  const scriptExp = expandTokenParts(scriptTok.parts, vars, dynamicVars);
-  if (scriptExp.hasDynamic || scriptExp.expandedUnquotedGlob || HAS_DOTDOT_SEGMENT_RE.test(scriptExp.text)) {
-    return null;
-  }
-  const resolvedScript = resolve(activeCwd, expandHomePath(scriptExp.text, homeDir));
-  const canonScript = resolveCanonicalPath(resolvedScript, activeCwd, homeDir);
   if (
-    basename(canonScript) === "httpd.py" &&
-    isBundledPiConfigAssetPath(canonScript, env, homeDir, resolvedScript, activeCwd)
+    !baseName ||
+    baseName === "." ||
+    baseName === ".." ||
+    baseName.includes("/") ||
+    baseName.includes("\\") ||
+    baseName.startsWith("~") ||
+    /[\s*?[\]]/.test(baseName)
   ) {
-    return { kind: "digits" };
+    return null;
   }
-  return null;
+  return baseName;
 }
 
 const SAFE_FOREIGN_EXEC_WRAPPER_BINARIES = new Set([
@@ -3213,7 +3156,6 @@ function replaceSafeCommandSubstsInParts(
   activeCwd: string,
   boundaryRoot: string,
   homeDir: string,
-  env: NodeJS.ProcessEnv,
 ): { parts: TokenPart[]; replaced: boolean } {
   let replaced = false;
   const out: TokenPart[] = [];
@@ -3238,14 +3180,14 @@ function replaceSafeCommandSubstsInParts(
         break;
       }
       const subst = text.slice(idx, end + 1);
-      const classified = classifySafeCommandSubst(subst, vars, dynamicVars, activeCwd, boundaryRoot, homeDir, env);
-      if (classified?.kind === "bare-name") {
+      const name = staticBasenameSubst(subst, vars, dynamicVars, activeCwd, boundaryRoot, homeDir);
+      if (name !== null) {
         if (buf) {
           out.push({ kind: "expand", text: buf, unquoted: part.unquoted });
           buf = "";
         }
         // Push as "literal" so literal `$` chars inside the computed filename are never re-expanded.
-        out.push({ kind: "literal", text: classified.value, unquoted: part.unquoted });
+        out.push({ kind: "literal", text: name, unquoted: part.unquoted });
         replaced = true;
       } else {
         buf += subst;
@@ -3336,29 +3278,10 @@ const INDIRECT_VAR_MUTATION_CMDS = new Set([
 /**
  * Matches shell constructs that can mutate variables without a leading `NAME=` token
  * (function definitions, `${VAR:=...}` / `${VAR=...}`, arithmetic `((...))` / `$[...]`).
- * When present, `safeDigitVars` stays disabled fail-closed for the entire scan.
+ * When present, `safeForeignExecVars` stays empty for the entire scan.
  */
 const INDIRECT_SHELL_VAR_SYNTAX_RE =
   /(?:^|[;&|(\n\s])(?:function\s+[A-Za-z_]|[A-Za-z_][A-Za-z0-9_]*\s*\(\s*\))|\$\{[A-Za-z_][A-Za-z0-9_]*:?=|\(\(|\$\[/;
-
-function parentDirHasNoEscapingSymlinks(
-  canonParent: string,
-  boundaryRoot: string,
-  homeDir: string,
-): boolean {
-  let entries;
-  try {
-    entries = readdirSync(canonParent, { withFileTypes: true });
-  } catch (err: unknown) {
-    return (err as NodeJS.ErrnoException)?.code === "ENOENT";
-  }
-  for (const entry of entries) {
-    if (!entry.isSymbolicLink()) continue;
-    const canonEntry = resolveCanonicalPath(join(canonParent, entry.name), canonParent, homeDir);
-    if (!isPathInsideFolder(canonEntry, boundaryRoot)) return false;
-  }
-  return true;
-}
 
 const CONTROL_OPEN_KEYWORDS = new Set(["if", "for", "while", "until", "select", "case", "{"]);
 const CONTROL_MID_KEYWORDS = new Set(["then", "elif", "else", "do"]);
@@ -3535,7 +3458,6 @@ export function scanBashOutsideCwdTargets(
   parentVars?: Map<string, string>,
   depth = 0,
   parentDynamicVars?: ReadonlySet<string>,
-  parentSafeDigitVars?: ReadonlySet<string>,
   parentSafeForeignExecVars?: ReadonlyMap<string, ForeignExecSpec>,
   scope: BashScanScope = {},
 ): BashBoundaryScanResult {
@@ -3580,14 +3502,12 @@ export function scanBashOutsideCwdTargets(
   const running: string[] = [sessionCwd];
   const vars = parentVars ? new Map(parentVars) : new Map<string, string>();
   const dynamicVars = parentDynamicVars ? new Set(parentDynamicVars) : new Set<string>();
-  const disableSafeDigitVars = INDIRECT_SHELL_VAR_SYNTAX_RE.test(command);
-  const safeDigitVars =
-    !disableSafeDigitVars && parentSafeDigitVars ? new Set(parentSafeDigitVars) : new Set<string>();
+  const hasIndirectVarSyntax = INDIRECT_SHELL_VAR_SYNTAX_RE.test(command);
   const safeForeignExecVars =
-    !disableSafeDigitVars && parentSafeForeignExecVars
+    !hasIndirectVarSyntax && parentSafeForeignExecVars
       ? new Map(parentSafeForeignExecVars)
       : new Map<string, ForeignExecSpec>();
-  let mutatedExecHijackEnv = disableSafeDigitVars;
+  let mutatedExecHijackEnv = hasIndirectVarSyntax;
   let mutatedIfs = false;
   if (!parentVars) {
     for (const [k, v] of Object.entries(env)) {
@@ -3626,7 +3546,6 @@ export function scanBashOutsideCwdTargets(
           parentVars,
           depth,
           parentDynamicVars,
-          parentSafeDigitVars,
           parentSafeForeignExecVars,
           { ...scope, loopValues },
         );
@@ -3689,7 +3608,6 @@ export function scanBashOutsideCwdTargets(
       new Map(vars),
       depth + 1,
       new Set(dynamicVars),
-      forceMutating ? undefined : new Set(safeDigitVars),
       forceMutating ? undefined : new Map(safeForeignExecVars),
       { functionNames, isOutputCaptured },
     );
@@ -3798,7 +3716,6 @@ export function scanBashOutsideCwdTargets(
         if (word === "for" || word === "select") {
           const loopVarTok = scannedTokens[leadingIdx + 1];
           if (loopVarTok && loopVarTok.parts.every((p) => p.unquoted) && /^[A-Za-z_][A-Za-z0-9_]*$/.test(loopVarTok.text)) {
-            safeDigitVars.delete(loopVarTok.text);
             safeForeignExecVars.delete(loopVarTok.text);
             const loopValue = word === "for" ? scope.loopValues?.get(loopVarTok.text) : undefined;
             if (loopValue !== undefined) {
@@ -3844,7 +3761,7 @@ export function scanBashOutsideCwdTargets(
       assignEndIdx++;
     }
     const isCommandPrefixAssign = !sawDeclBuiltin && assignEndIdx < scannedTokens.length;
-    const canPopulateInSegment = !isConditionalOrScoped && !isCommandPrefixAssign && !disableSafeDigitVars;
+    const canPopulateInSegment = !isConditionalOrScoped && !isCommandPrefixAssign && !hasIndirectVarSyntax;
 
     // Track static shell assignments (`d=/etc`) and mark runtime-assigned vars dynamic
     for (let i = leadingIdx; i < assignEndIdx; i++) {
@@ -3857,11 +3774,9 @@ export function scanBashOutsideCwdTargets(
       if (!am) break;
       const varName = am[1]!;
       const isIndexedOrAppend = Boolean(am[2]) || am[3] === "+=";
-      safeDigitVars.delete(varName);
       safeForeignExecVars.delete(varName);
       if (EXEC_HIJACK_ENV_VARS.has(varName)) {
         mutatedExecHijackEnv = true;
-        safeDigitVars.clear();
         safeForeignExecVars.clear();
       } else if (varName === "IFS") {
         mutatedIfs = true;
@@ -3878,8 +3793,7 @@ export function scanBashOutsideCwdTargets(
         dynamicVars.add(varName);
         continue;
       }
-      const canPopulateSafeVarsNow = canPopulateInSegment && !mutatedExecHijackEnv;
-      const canPopulateForeignNow = canPopulateSafeVarsNow && !mutatedIfs;
+      const canPopulateForeignNow = canPopulateInSegment && !mutatedExecHijackEnv && !mutatedIfs;
       const valParts = sliceTokenParts(tokObj.parts, varName.length + 1);
       const valRes = expandTokenParts(valParts, vars, dynamicVars);
       if (!valRes.hasDynamic) {
@@ -3894,25 +3808,18 @@ export function scanBashOutsideCwdTargets(
       } else {
         vars.delete(varName);
         dynamicVars.add(varName);
-        if (canPopulateSafeVarsNow && valParts.length === 1 && valParts[0]!.kind === "expand") {
+        if (canPopulateForeignNow && valParts.length === 1 && valParts[0]!.kind === "expand") {
           const substText = valParts[0]!.text;
-          if (
-            classifySafeCommandSubst(substText, vars, dynamicVars, curCwd, boundaryRoot, homeDir, env)?.kind ===
-            "digits"
-          ) {
-            safeDigitVars.add(varName);
-          } else if (canPopulateForeignNow) {
-            const wrapperSpec = classifySafeForeignExecCommandSubst(
-              substText,
-              vars,
-              dynamicVars,
-              curCwd,
-              boundaryRoot,
-              homeDir,
-            );
-            if (wrapperSpec) {
-              safeForeignExecVars.set(varName, wrapperSpec);
-            }
+          const wrapperSpec = classifySafeForeignExecCommandSubst(
+            substText,
+            vars,
+            dynamicVars,
+            curCwd,
+            boundaryRoot,
+            homeDir,
+          );
+          if (wrapperSpec) {
+            safeForeignExecVars.set(varName, wrapperSpec);
           }
         }
       }
@@ -3924,11 +3831,9 @@ export function scanBashOutsideCwdTargets(
         const cm = /^([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?\+?=/.exec(scannedTokens[i]!.text);
         if (!cm) continue;
         const vn = cm[1]!;
-        safeDigitVars.delete(vn);
         safeForeignExecVars.delete(vn);
         if (EXEC_HIJACK_ENV_VARS.has(vn)) {
           mutatedExecHijackEnv = true;
-          safeDigitVars.clear();
           safeForeignExecVars.clear();
         } else if (vn === "IFS") {
           safeForeignExecVars.clear();
@@ -4158,7 +4063,6 @@ export function scanBashOutsideCwdTargets(
             INDIRECT_VAR_MUTATION_CMDS.has(expandedBase) ||
             DYNAMIC_EXPANSION_RE.test(expandedArgv0)
           ) {
-            safeDigitVars.clear();
             safeForeignExecVars.clear();
           }
           const argv0TrustKind: "none" | "installed-skill" | "bundled-asset" =
@@ -4956,7 +4860,6 @@ export function scanBashOutsideCwdTargets(
           activeCwd,
           boundaryRoot,
           homeDir,
-          env,
         );
         if (subRes.replaced) {
           effectiveParts = subRes.parts;
@@ -4970,70 +4873,6 @@ export function scanBashOutsideCwdTargets(
       // (e.g. `git merge-base`, `git rev-parse`) collapse `$(...)` bodies since their operands are
       // git refs/SHAs, not host files.
       if (expandedRes.hasDynamic) {
-        // Allow strictly digits-only dynamic variables (e.g. `PORT` from bundled `httpd.py --find-port`)
-        // when they appear ONLY inside the final filename of an in-cwd directory with no escaping symlinks
-        // (even if the variable expands to empty string at runtime).
-        if (safeDigitVars.size > 0 && !tokObj.hasUnquotedGlob && !expandedRes.expandedUnquotedGlob) {
-          const varsZero = new Map(vars);
-          const varsNine = new Map(vars);
-          const varsEmpty = new Map(vars);
-          const dynWithoutSafe = new Set(dynamicVars);
-          for (const v of safeDigitVars) {
-            varsZero.set(v, "0");
-            varsNine.set(v, "9");
-            varsEmpty.set(v, "");
-            dynWithoutSafe.delete(v);
-          }
-          const resZero = expandTokenParts(effectiveParts, varsZero, dynWithoutSafe);
-          const resNine = expandTokenParts(effectiveParts, varsNine, dynWithoutSafe);
-          const resEmpty = expandTokenParts(effectiveParts, varsEmpty, dynWithoutSafe);
-          if (
-            !resZero.hasDynamic &&
-            !resNine.hasDynamic &&
-            !resEmpty.hasDynamic &&
-            !resZero.expandedUnquotedGlob &&
-            !resNine.expandedUnquotedGlob &&
-            !resEmpty.expandedUnquotedGlob &&
-            !HAS_DOTDOT_SEGMENT_RE.test(resZero.text) &&
-            !HAS_DOTDOT_SEGMENT_RE.test(resNine.text) &&
-            !HAS_DOTDOT_SEGMENT_RE.test(resEmpty.text)
-          ) {
-            const splitParentBase = (raw: string) => {
-              const exp = expandHomePath(raw, homeDir);
-              const idx = exp.lastIndexOf("/");
-              return {
-                parent: idx === -1 ? "" : exp.slice(0, idx || 1),
-                base: idx === -1 ? exp : exp.slice(idx + 1),
-              };
-            };
-            const p0 = splitParentBase(resZero.text);
-            const p9 = splitParentBase(resNine.text);
-            const pe = splitParentBase(resEmpty.text);
-            if (
-              p0.parent === p9.parent &&
-              p0.parent === pe.parent &&
-              p0.base !== "" &&
-              p0.base !== "." &&
-              p0.base !== ".." &&
-              p9.base !== "" &&
-              p9.base !== "." &&
-              p9.base !== ".." &&
-              pe.base !== "" &&
-              pe.base !== "." &&
-              pe.base !== ".."
-            ) {
-              const resolvedParent = p0.parent ? resolve(activeCwd, p0.parent) : activeCwd;
-              const canonParent = resolveCanonicalPath(resolvedParent, activeCwd, homeDir);
-              if (
-                isPathInsideFolder(canonParent, boundaryRoot) &&
-                parentDirHasNoEscapingSymlinks(canonParent, boundaryRoot, homeDir)
-              ) {
-                continue;
-              }
-            }
-          }
-        }
-
         let shapeToCheck = expandedRes.text;
         if (
           !isRedirect &&
