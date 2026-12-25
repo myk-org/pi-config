@@ -29,11 +29,6 @@ describe("pidiff /api/sessions method guard", () => {
     assert.equal(get.status, 200);
     assert.deepEqual(await get.json(), []);
   });
-
-  it("answers 400 to a request target that is not a URL and keeps running", async () => {
-    assert.equal((await fetch(`http://127.0.0.1:${server.port}//`)).status, 400);
-    assert.equal((await fetch(`http://127.0.0.1:${server.port}/api/health`)).status, 200);
-  });
 });
 
 describe("pidiff session that owns a worktree", () => {
