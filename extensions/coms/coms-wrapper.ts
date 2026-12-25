@@ -66,7 +66,7 @@ import {
 import { Type } from "typebox";
 import { existsSync, promises as fsPromises } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { resolvePackageRoot } from "../shared/package-root.js";
 import { REMOTE_MACHINES_DISABLED_HINT, clearSettingsCache, ensurePiWsHubToken, getCachedSettingsLayers, getRemoteHubConfig, getSetting, isRemoteMachinesEnabled, resolveEffectiveOutsideCwdAccess } from "../orchestrator/project-settings.js";
 import { authorizeInteractiveTuiSettingsMutation, buildSettingsRpcSessionBinding, mintSettingsRpcAuth, mutateSetting, type SettingsMutationProof } from "../orchestrator/settings-authority.js";
@@ -959,12 +959,16 @@ export function executePeerKillEntry(
     deps: ExecutePeerKillDeps = {},
 ): boolean {
     const killPid = deps.killPid ?? ((pid: number, sig: NodeJS.Signals) => { process.kill(pid, sig); });
-    // Without a listener, a machine without podman would end Pi with an uncaught error.
-    const onSpawnError = (error: Error) => log.warn("coms_peer_container_remove_failed", { name: entry.name, error: error.message });
+    const detach = (child: ChildProcess) => {
+        // Without a listener, a machine without podman would end Pi with an uncaught error.
+        child.on("error", () => {});
+        child.unref();
+        if (child.pid === undefined) throw new Error(`cannot start ${child.spawnfile}`);
+    };
     const removeContainer = deps.removeContainer ?? ((containerName: string) => {
         const sandboxDir = resolveValidatedLocalPeerSandboxDir(containerName);
         if (sandboxDir) {
-            const child = spawn(
+            detach(spawn(
                 "/bin/sh",
                 [
                     "-c",
@@ -974,14 +978,10 @@ export function executePeerKillEntry(
                     sandboxDir,
                 ],
                 { detached: true, stdio: "ignore" },
-            );
-            child.on("error", onSpawnError);
-            child.unref();
+            ));
             return;
         }
-        const child = spawn("podman", ["rm", "-f", "--", containerName], { detached: true, stdio: "ignore" });
-        child.on("error", onSpawnError);
-        child.unref();
+        detach(spawn("podman", ["rm", "-f", "--", containerName], { detached: true, stdio: "ignore" }));
     });
     const checkSupervisor = deps.isSupervisorProcess ?? defaultIsSupervisorProcess;
 
@@ -1022,7 +1022,7 @@ export function executePeerKillEntry(
             log.info("coms_peer_container_remove_dispatched", { name: entry.name, project: entry.project, container: validContainer });
             return true;
         } catch (error: unknown) {
-            log.warn("coms_peer_container_remove_failed", {
+            log.error("coms_peer_container_remove_failed", {
                 name: entry.name,
                 container: validContainer,
                 error: error instanceof Error ? error.message : String(error),
