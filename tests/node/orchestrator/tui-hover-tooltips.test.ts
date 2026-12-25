@@ -310,7 +310,7 @@ describe("Part 1 — Footer status bar hover tooltips (async, crons, worktrees, 
     assert.ok(ctxText.includes("W10k"));
     assert.ok(ctxText.includes("80.0%"));
     assert.ok(ctxText.includes("$0.145"));
-    assert.ok(ctxText.includes("98.4%"));
+    assert.ok(ctxText.includes("20.0%"));
 
     // 5. Hover excluded slots (`coms` and `9-pidash` on y = 3): dismisses hover tooltip & shows nothing
     const comsHit = footer.handleMouse?.(mouse({ x: comsSpan.startCol + 1, y: 3, screenX: comsSpan.startCol + 1, screenY: 29 }));

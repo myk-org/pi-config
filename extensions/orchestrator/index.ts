@@ -13,7 +13,7 @@
  * - Memory dreaming (background consolidation)
  */
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { SettingsManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { registerAfkState } from "./afk-state.js";
 import { registerAskUser } from "./ask-user.js";
@@ -736,8 +736,8 @@ export default function (pi: ExtensionAPI) {
   registerSessionSpill(pi);
   // Limit on old tool-result images sent to the model (#1577).
   registerToolResultImagePruning(pi);
-  // Opt-in percentage-based LLM auto-compaction trigger on agent_settled (#1486).
-  registerAutoCompact(pi);
+  // Make Pi compact at auto_compact_threshold_tokens / _pct, also during a long run (#1486).
+  registerAutoCompact(SettingsManager);
   // Compaction input-budget guard on session_before_compact (#1762): registered after
   // registerRules() so spurious-overflow cancellation and standing-memory prepending run first.
   registerCompactionGuard(pi);

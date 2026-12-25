@@ -1534,11 +1534,18 @@ Long-running sessions keep session `.jsonl` files lean by spilling oversized tex
 |---|---|---|---|---|---|
 | `session_kept_images` | integer `0`-`32` | `4` | `PI_SESSION_KEPT_IMAGES` | Post-batch target count of most recent `toolResult` image blocks kept in provider-bound context. | Prunes older `toolResult` image blocks in discrete batches in the `context` hook for prompt-cache stability: once live images reach `N + batchSlack` (where `batchSlack = min(4, max(2, N))`), the oldest excess images are replaced with `"An earlier image was removed from context. Take a new screenshot or read the file again if you need it."` back down to `N` (so up to `N + batchSlack - 1` live images may appear transiently between batch steps — e.g. up to 7 at default `4`, or 35 at `32`), and prior placeholders replay bit-for-bit until `session_kept_images` changes or the session resets. Never mutates the on-disk session JSONL or touches user-attached images. Setting `0` disables image pruning and keeps all images. |
 
-### `auto_compact_threshold_pct`
+### `auto_compact_threshold_tokens` and `auto_compact_threshold_pct`
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `auto_compact_threshold_pct` | integer `0` or `20`-`99` | `0` | `PI_AUTO_COMPACT_THRESHOLD_PCT` | Opt-in context window usage percentage that triggers LLM auto-compaction on `agent_settled`. | `0` disables percentage-based auto-compaction and leaves Pi's default token reserve (`compaction.reserveTokens`) in charge. Values `20`-`99` trigger `ctx.compact()` on `agent_settled` (Pi's final settled boundary after any retries or queued follow-ups finish) whenever context usage reaches `>= N%`, skipping aborted runs, oneshot runs (`pi -p` / `--mode json`), and subagent children (`PI_SUBAGENT_CHILD=1`), deferring and logging `auto_compact_deferred_pending_messages` while pending follow-up/steering messages exist until they drain, and suppressing immediate repeat attempts until usage drops below the threshold, grows by at least 10 percentage points above the post-compaction floor, or the session resets. Separately, a fail-soft compaction input-budget guard (`compaction-guard.ts`) runs on `session_before_compact` across all triggers (`manual`, `threshold`, `overflow`) to keep summarization payloads within a safe input budget (`<= 65%` of `contextWindow`) so output/thinking tokens are never starved. Values `1`-`19`, `<0`, `>99`, and non-integers are rejected. |
+| `auto_compact_threshold_tokens` | integer `0` or `100000`-`2000000` | `200000` | `PI_AUTO_COMPACT_THRESHOLD_TOKENS` | Compact when the context reaches this many tokens. | Every turn pays for the whole context, so a lower limit costs less. `0` turns this limit off. |
+| `auto_compact_threshold_pct` | integer `0` or `20`-`99` | `0` | `PI_AUTO_COMPACT_THRESHOLD_PCT` | Compact when the context reaches this percentage of the model's window. | `0` turns this limit off. |
+
+The lower of the two limits applies, but never less than 100,000 tokens. With both off, or for a model with a small window, Pi's own limit
+(`compaction.reserveTokens`) applies. The limits change the reserve that Pi reads for its own check, so compaction also starts between the turns
+of a long run, in one-shot runs and in subagents. `compaction.enabled: false` in Pi's settings still turns automatic compaction off.
+
+A compaction input-budget guard (`compaction-guard.ts`) keeps every summarization request within 65% of the model's window.
 
 ### `auto_afk_minutes`
 
@@ -1558,6 +1565,7 @@ Long-running sessions keep session `.jsonl` files lean by spilling oversized tex
   "session_spill_threshold_chars": 50000,
   "session_blob_externalize": true,
   "session_kept_images": 4,
+  "auto_compact_threshold_tokens": 200000,
   "auto_compact_threshold_pct": 0,
   "auto_afk_minutes": 0,
   "discord_ask_delay_minutes": 1

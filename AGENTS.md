@@ -81,7 +81,7 @@ flow, `warn` recoverable issues, `error` failures) — use `createLogger`, never
 - **Self-reload handshake (`reload.flag` / `reload.pending` / `reload.done`):** `docs/configuration.md#reload-handshake`
 - **Daemons (`pi-ws-server` / `pidash` / `pidiff`), WebSockets, & lockfiles:** `docs/daemon-and-websockets.md`
 - **Inter-agent messaging (`coms` steer, priority, broadcast, origin, queue recovery):** `docs/inter-agent-communication.md`
-- **Trail code-map gate (`trail_*`):** `docs/commands-and-tools.md`
+- **Trail code map (`trail_*`):** `docs/commands-and-tools.md`
 - **Memory architecture & enforcement honesty map (`checkRemoteExecBlock`, `*(enforced)*`):** `docs/memory-architecture.md`, `contributing/enforcement-honesty-map.md`
   - **Collector → Dream Synthesizer invariant:** background collectors (`pr-retro.ts`, `review-learning.ts` Part A,
     preference/procedure trackers) write ONLY to bounded `.pi/memory/*-candidates.jsonl` queues; Dream

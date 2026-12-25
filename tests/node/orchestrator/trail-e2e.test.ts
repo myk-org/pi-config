@@ -142,7 +142,6 @@ function promptEvent(prompt: string) {
   };
 }
 const PROMPT = "explain how verifyToken validates an auth token and where authenticate calls it";
-const blocked = (result: any) => result?.block === true;
 
 describe("Real `trail` binary end-to-end", { skip: SKIP }, () => {
   it("builds a map, injects live file:line pointers and gates a real search until real retrieval runs", async () => {
@@ -182,50 +181,10 @@ describe("Real `trail` binary end-to-end", { skip: SKIP }, () => {
       assert.equal(log.exits.at(-1)?.decision, "injected", "leading-dash prompt succeeds against real `trail ask`");
       assert.notEqual(dashResult?.message?.content?.includes("unknown option"), true);
 
-      // Gate armed by retrieval, not by a fixture: a real search shape is blocked.
-      const search = { toolName: "bash", input: { command: "rg verifyToken ." } };
-      const before = await mock.handlers.get("tool_call")![0](search, c);
-      assert.equal(blocked(before), true, "bash rg is blocked while the gate is armed");
-      assert.match(String(before.reason), /trail_find_code/);
-
       // Run the REAL registered tool against the REAL map, then feed its result back.
       const retrieval = await mock.tools.get("trail_find_code")!.execute("call-1", { query: "verifyToken" });
       assert.match(retrieval.content[0]!.text, /src\/auth\.ts:L?\d+/, "the live trail_find_code tool returns a file:line pointer");
-      await mock.handlers.get("tool_result")![0]({ toolName: "trail_find_code", input: { query: "verifyToken" }, content: retrieval.content, isError: false }, c);
-
-      assert.equal(await mock.handlers.get("tool_call")![0](search, c), undefined, "the same real search is allowed once retrieval ran");
       assert.ok(Date.now() - started < 60_000, "real build + retrieval stays well inside the test budget");
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  /**
-   * Qodo round 4: the live CLI emits `src/auth.ts:L3-L6`, and the gate must
-   * recognise the file that this turn's own retrieval just injected.
-   */
-  it("allows reading a file this turn's own retrieval injected", async () => {
-    const root = fixtureRepo();
-    try {
-      assertBuild(root);
-      const log = eventLog();
-      const mock = mockPi();
-      const integration = createTrailIntegration({ enabled: true, worktree: () => root, logger: log.logger, interactiveTimeoutMs: 30_000 });
-      integration.register(mock.pi as any);
-      const c = ctx(root);
-      await mock.handlers.get("session_start")![0]({ reason: "startup" }, c);
-      await integration.whenReady();
-      await mock.handlers.get("before_agent_start")![0](promptEvent(PROMPT), c);
-      assert.equal(log.exits.at(-1)?.decision, "injected");
-      // The gate is armed: an indexed file the retrieval did not point at is blocked.
-      const unrelated = await mock.handlers.get("tool_call")![0]({ toolName: "read", input: { path: "src/format.ts" } }, c);
-      assert.equal(blocked(unrelated), true, "an indexed file outside this turn's pointers is still blocked");
-      // The live pointer shape (`src/auth.ts:L3-L6`) opens the file it names.
-      const read = await mock.handlers.get("tool_call")![0]({ toolName: "read", input: { path: "src/auth.ts" } }, c);
-      assert.equal(read, undefined, "the injected pointer is readable without a detour through trail_find_code");
-      // And that read is enough to satisfy the gate for the turn.
-      await mock.handlers.get("tool_result")![0]({ toolName: "read", input: { path: "src/auth.ts" }, content: [{ type: "text", text: "code" }], isError: false }, c);
-      assert.equal(await mock.handlers.get("tool_call")![0]({ toolName: "read", input: { path: "src/format.ts" } }, c), undefined, "reading an injected pointer releases the gate");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

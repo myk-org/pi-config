@@ -94,7 +94,7 @@ pi-config/
 │   │   ├── session-search.ts            # Keyword search over past conversation summaries (SQLite-backed via state-db.ts)
 │   │   ├── session-spill.ts             # Session JSONL spill writer (<session-dir>/local/<N>.log) & content-addressed blob store (~/.pi/blobs/<sha256>) (#1420)
 │   │   ├── tool-result-images.ts        # Limit on old tool-result images sent to the model (`session_kept_images`, #1577)
-│   │   ├── auto-compact.ts              # Opt-in percentage-based LLM auto-compaction trigger on agent_settled (`auto_compact_threshold_pct`, #1486) with pending-message deferral logging (#1762)
+│   │   ├── auto-compact.ts              # Earlier compaction through Pi's own check (`auto_compact_threshold_tokens` / `_pct`, #1486)
 │   │   ├── compaction-guard.ts          # Fail-soft compaction input-budget guard on `session_before_compact` — Stage 1 bulky tool/thinking/bash elision + Stage 2 block capping & oldest-message head-trimming so summarization never starves output tokens (#1762)
 │   │   ├── magic-keywords.ts            # Per-turn thinking magic keywords (`ultrathink` / `chillax`) with strict prose-only parser and single-turn restore (#1418)
 │   │   ├── advisor.ts                   # Opt-in background read-only advisor/watchdog model (`advisor_enabled`, `advisor_model` provider/model-id, `advisor_interval_turns`) with opt-in decision-model pre-gate (`needs_advisor_intervention`, threshold `>= 0.65`) (#1419, #1858)

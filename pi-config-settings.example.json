@@ -65,6 +65,7 @@
   "session_blob_externalize": true,
   "session_kept_images": 4,
   "auto_compact_threshold_pct": 0,
+  "auto_compact_threshold_tokens": 200000,
   "auto_afk_minutes": 0,
   "discord_ask_delay_minutes": 1,
   "magic_keywords": true,
