@@ -441,33 +441,20 @@ def run(pr_number: int | None = None, *, output_dir: str) -> None:
         httpd = project_root / "scripts" / "httpd.py"
         if httpd.exists():
             try:
-                port_result = subprocess.run(
-                    ["uv", "run", "python3", str(httpd), "--find-port"],
+                result = subprocess.run(
+                    ["uv", "run", "--no-project", "python3", str(httpd), str(html_path)],
                     capture_output=True,
                     text=True,
-                    timeout=5,
+                    timeout=30,
                 )
-                if port_result.returncode != 0 or not port_result.stdout.strip():
-                    print(f"\nHTML report saved: {html_path} — open in browser to view")
-                    return
-                port = port_result.stdout.strip()
-                if not port.isdigit():
-                    print(f"\nHTML report saved: {html_path} — open in browser to view")
-                    return
-                subprocess.Popen(
-                    ["uv", "run", "python3", str(httpd), "--port", port, "--dir", str(html_path.parent)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-                print(f"\nHTML report: http://localhost:{port}/{html_path.name}")
-            except Exception as e:
-                print(f"\nHTML report saved: {html_path} — open in browser to view")
+            except (OSError, subprocess.SubprocessError) as e:
                 log(f"Warning: Could not start HTTP server: {e}")
-        else:
-            print(f"\nHTML report saved: {html_path} — open in browser to view")
-    else:
-        print(f"\nHTML report saved: {html_path} — open in browser to view")
+            else:
+                if result.returncode == 0:
+                    print(f"\nHTML report: {result.stdout.strip()}")
+                    return
+                log(f"Warning: Could not start HTTP server: {result.stderr.strip()}")
+    print(f"\nHTML report saved: {html_path} — open in browser to view")
 
 
 if __name__ == "__main__":
