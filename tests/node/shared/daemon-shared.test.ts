@@ -8,6 +8,18 @@ import { createAsyncDebugLogWriter, createDaemonServer, resolveUiDir } from "../
 import { buildUiDist } from "../../../scripts/serve-ui.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
+it("answers 400 to a request or upgrade whose target is not a URL", () => {
+  const { server } = createDaemonServer({
+    port: 0, uiDir: "/nonexistent", uiName: "test", log: () => {},
+    disablePiWs: true, registerSignalHandlers: false, onPiMessage: () => {}, onPiClose: () => {},
+  });
+  const seen: unknown[] = [];
+  const req = { url: "//", method: "GET", headers: {} };
+  server.emit("request", req as any, { writeHead: (status: number) => seen.push(status), end: () => seen.push("end") } as any);
+  server.emit("upgrade", req as any, { write: (line: string) => seen.push(line.split("\r\n")[0]), destroy: () => seen.push("closed") } as any, Buffer.alloc(0));
+  assert.deepEqual(seen, [400, "end", "HTTP/1.1 400 Bad Request", "closed"]);
+});
+
 describe("resolveUiDir", () => {
   const uiPath = ["..", "extensions", "pidash", "pidash-ui", "dist"];
 
