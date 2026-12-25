@@ -27,12 +27,13 @@ const PORCELAIN = [
   "",
 ].join("\n");
 
-function fakeGit(answers: { list?: string; listCode?: number; stderr?: string; origin?: string; status?: string }) {
-  return async (args: string[]) => {
+function fakeGit(answers: { list?: string; listCode?: number; stderr?: string; origin?: string; status?: string; ahead?: string }) {
+  return async (args: string[], dir?: string) => {
     if (args.includes("worktree")) {
       return { stdout: answers.list ?? "", stderr: answers.stderr ?? "", code: answers.listCode ?? 0 };
     }
     if (args.includes("remote")) return { stdout: answers.origin ?? "", code: answers.origin ? 0 : 2 };
+    if (args.includes("rev-list")) return { stdout: dir?.endsWith("/fix") ? answers.ahead ?? "" : "", code: 0 };
     if (args.includes("status")) return { stdout: answers.status ?? "", code: 0 };
     return { stdout: "", code: 1 };
   };
@@ -51,14 +52,15 @@ describe("repo state that a session reports to pi-ws-server", () => {
       list: PORCELAIN,
       origin: "https://user:$TOKEN@github.com/example-org/example-repo.git",
       status: " M a.txt\n?? b.txt",
+      ahead: "2222222222222222222222222222222222222222\n",
     });
     const state = await collectRepoState("/home/dev/example-repo", git, noMount);
     assert.equal(state?.origin, "github.com/example-org/example-repo");
     assert.deepEqual(
-      state?.worktrees.map((wt) => [wt.path, wt.branch, wt.isMain, wt.changedFiles]),
+      state?.worktrees.map((wt) => [wt.path, wt.branch, wt.isMain, wt.changedFiles, wt.unpushed]),
       [
-        ["/home/dev/example-repo", "main", true, 2],
-        ["/home/dev/example-repo/.worktrees/fix", "fix/one", false, 2],
+        ["/home/dev/example-repo", "main", true, 2, false],
+        ["/home/dev/example-repo/.worktrees/fix", "fix/one", false, 2, true],
       ],
     );
     assert.equal(JSON.stringify(state).includes("$TOKEN"), false);
@@ -90,7 +92,7 @@ describe("repo state that a session reports to pi-ws-server", () => {
 describe("repo state in the hub protocol", () => {
   const update = (repo: unknown) =>
     parseWsHubMessage(JSON.stringify({ type: "session.update", sessionId: "s-1", patch: { repo } })) as WsHubSessionUpdateMessage | null;
-  const worktree = { path: "/home/dev/example-repo", branch: "main", head: "1111", isMain: true, changedFiles: 0 };
+  const worktree = { path: "/home/dev/example-repo", branch: "main", head: "1111", isMain: true, changedFiles: 0, unpushed: false };
 
   it("drops an origin that still has credentials", () => {
     const msg = update({ origin: "user:$TOKEN@github.com/example-org/example-repo", worktrees: [worktree] });

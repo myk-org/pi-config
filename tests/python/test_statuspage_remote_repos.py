@@ -294,6 +294,24 @@ def test_worktrees_of_a_remote_repo_come_from_the_hub_state(monkeypatch: pytest.
     ]
 
 
+def test_unpushed_commits_and_old_prs_of_a_remote_repo_are_seen(monkeypatch: pytest.MonkeyPatch) -> None:
+    recent = [
+        {"number": n, "headRefName": f"new/{n}", "state": "OPEN", "headRefOid": "aaaa"} for n in range(300, 100, -1)
+    ]
+    old = {"number": 7, "headRefName": "fix/old", "state": "OPEN", "headRefOid": "aaaa"}
+    monkeypatch.setattr(sp, "gh_json", lambda args: [old] if "fix/old" in args else [] if "--head" in args else recent)
+    members = sp.remote_stage_members(
+        _remote(
+            {**_worktree("/w/ahead", "new/300", main=False), "head": "bbbb", "unpushed": True},
+            {**_worktree("/w/behind", "new/299", main=False), "head": "bbbb", "unpushed": False},
+            _worktree("/w/old", "fix/old", main=False),
+            _worktree("/w/none", "fix/none", main=False),
+        ),
+        "example-org/example-repo",
+    )
+    assert [(m["pr"], m["unpushed"]) for m in members] == [(300, True), (299, False), (7, False), (None, False)]
+
+
 def test_agents_of_a_remote_repo_are_those_of_its_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
     agents = [
         {"id": "a", "sessionId": "s-1", "name": "ours", "status": "running"},

@@ -133,6 +133,17 @@ def test_registry_entry_on_a_share_is_removed(monkeypatch: pytest.MonkeyPatch) -
     assert saved == [[]]
 
 
+def test_registry_entry_on_an_idle_automount_is_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    mount = network_mounts.NetworkMount("/data", "autofs", "systemd-1")
+    monkeypatch.setattr(server, "_unavailable_network_mount", lambda _p: mount)
+    monkeypatch.setattr(server, "_load_registry", lambda _p: [{"repo_path": "/data/r", "label": "r", "out_dir": ""}])
+    monkeypatch.setattr(server, "_save_registry", lambda *_a: pytest.fail("the registry must not change"))
+
+    targets, _slugs, _paths = server._load_hub_targets(SimpleNamespace(is_file=lambda: True))
+
+    assert [str(t.repo_path) for t in targets] == ["/data/r"]
+
+
 @pytest.mark.usefixtures("share")
 def test_repo_on_a_share_cannot_be_registered() -> None:
     with pytest.raises(ValueError, match="network mounts are not read"):

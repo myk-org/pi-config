@@ -351,6 +351,11 @@ def _resolve_git_dir(repo_dir: Path) -> Path | None:
     return None
 
 
+def _network_mount_state(mount: Any) -> str:
+    """An idle automount can turn out to be a local disk, so its repos stay registered."""
+    return "transient_error" if mount.fstype == "autofs" else "network_unavailable"
+
+
 def _classify_repo_root(repo_dir: Path) -> str:
     """Classify a registered git root as ``valid``, ``stale``, ``network_unavailable``, or ``transient_error``."""
     mount = _unavailable_network_mount(repo_dir)
@@ -362,7 +367,7 @@ def _classify_repo_root(repo_dir: Path) -> str:
             mount.fstype,
             mount.source,
         )
-        return "network_unavailable"
+        return _network_mount_state(mount)
     try:
         st = os.stat(repo_dir)
     except (FileNotFoundError, NotADirectoryError):
@@ -1070,14 +1075,14 @@ def _load_hub_targets(
         repo_mount = _unavailable_network_mount(raw_saved_path)
         if repo_mount is not None:
             log.warning(
-                "network_mount_unavailable action=remove_registry_entry path=%s mountpoint=%s fstype=%s source=%s",
+                "network_mount_unavailable action=skip_registry_entry path=%s mountpoint=%s fstype=%s source=%s",
                 raw_saved_path,
                 repo_mount.mountpoint,
                 repo_mount.fstype,
                 repo_mount.source,
             )
             saved_path = _safe_lexical_path(raw_saved_path)
-            state = "network_unavailable"
+            state = _network_mount_state(repo_mount)
         else:
             saved_path = Path(raw_saved_path).resolve()
             state = _classify_repo_root(saved_path)
@@ -3011,7 +3016,7 @@ def main(argv: list[str] | None = None) -> int:
         watcher.start()
 
     bound_port = server.server_port
-    if hub_mode and not args.no_watch:
+    if hub_mode:
         threading.Thread(target=remote_repos_loop, args=(server,), name="statuspage-remote-repos", daemon=True).start()
 
     lockfile_path: Path | None = None

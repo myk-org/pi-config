@@ -1851,7 +1851,9 @@ function activeRepoEntry() {
 function activeRepoName() {
   if (!multiRepoMode) return "";
   const entry = activeRepoEntry();
-  return (entry && (entry.name || entry.label)) || activeRepoSlug || "";
+  // Until a remote repo has a report, its name is only the last part of the origin.
+  const origin = String((entry && entry.remote && entry.remote.origin) || "").replace(/^github\.com\//, "");
+  return origin || (entry && (entry.name || entry.label)) || activeRepoSlug || "";
 }
 
 /** Clear the page for a repo without data (yet). */
@@ -1932,9 +1934,15 @@ async function fetchStatus(force) {
   if (multiRepoMode && !activeRepoSlug) return;
   const reqSeq = ++statusRequestSeq;
   const slug = activeRepoSlug;
+  let serverReason = "";
   try {
     const res = await fetch(endpointFor("status.json") + "?ts=" + Date.now(), { cache: "no-store" });
-    if (!res.ok) throw new Error(res.status);
+    if (!res.ok) {
+      // 404 only means that there is no report yet.
+      const body = res.status === 404 ? null : await res.json().catch(() => null);
+      serverReason = res.status === 404 ? "" : String((body && body.error) || `HTTP ${res.status}`);
+      throw new Error(res.status);
+    }
     const data = await res.json();
     if (reqSeq !== statusRequestSeq) return;
     if (!multiRepoMode) clearServerHubReadyHint();
@@ -1949,8 +1957,9 @@ async function fetchStatus(force) {
     checkAge(data.generated_at);
   } catch (e) {
     if (reqSeq !== statusRequestSeq) return;
-    const reason = await lastRefreshError();
+    const refreshError = await lastRefreshError();
     if (reqSeq !== statusRequestSeq) return;
+    const reason = serverReason || refreshError;
     setLive(false, "status.json unreachable");
     if (multiRepoMode && loadedRepoSlug !== slug) {
       const name = activeRepoName();
@@ -1960,7 +1969,7 @@ async function fetchStatus(force) {
         : `There is no report for ${name} yet. It is being generated, or press "refresh now".`);
       return;
     }
-    setStale((reason ? `The last refresh failed: ${reason}. ` : "") +
+    setStale((refreshError ? `The last refresh failed: ${refreshError}. ` : serverReason ? `The server said: ${serverReason}. ` : "") +
              "status.json could not be fetched, so every verdict below is the one from " +
              (lastGenerated ? genLocal(lastGenerated) : "the file on disk") + " — NOT the current state.");
   }

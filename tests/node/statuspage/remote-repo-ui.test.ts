@@ -59,6 +59,7 @@ async function open(repos: Json[], answers: Record<string, Json | (() => Promise
         calls.push(url);
         const answer = url === "/repos.json" ? { multi: true, hub: true, repos } : answers[url];
         if (!answer) return { ok: false, status: 404, json: async () => ({ error: "not found" }) };
+        if (typeof answer === "object" && answer.failWith) return { ok: false, status: answer.failWith, json: async () => ({ error: answer.error }) };
         const body = typeof answer === "function" ? await answer() : answer;
         return { ok: true, status: 200, json: async () => body };
       };
@@ -92,6 +93,16 @@ describe("Status Page with repos of other machines", () => {
     assert.match(page.title(), /example-org\/second/);
     assert.equal(page.text("stale"), "example-org/second could not be loaded: PermissionError: no access");
     assert.equal(page.text("attention").includes("example-org/first"), false);
+  });
+
+  it("shows the error of the server instead of promising a report", async (t) => {
+    const page = await open([localRepo, { ...remoteRepo("connected"), name: "second" }], {
+      ...FIRST,
+      "/r/second-build-host/status.json": { failWith: 500, error: "cannot read status.json" },
+    });
+    t.after(page.close);
+    await page.click('.repo-tab[data-repo-slug="second-build-host"]');
+    assert.equal(page.text("stale"), "example-org/second could not be loaded: cannot read status.json");
   });
 
   it("clears the page at once when another repo is selected", async (t) => {

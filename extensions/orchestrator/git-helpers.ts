@@ -586,14 +586,19 @@ export async function collectRepoState(
   if (listed.entries.length === 0) return { worktrees: [] };
   const remote = await localRunner(["remote", "get-url", "origin"], cwd);
   const origin = remote.code === 0 ? repoIdentityFromRemoteUrl(remote.stdout) : null;
+  const worktrees = await Promise.all(listed.entries.map(async (wt) => {
+    const ahead = await localRunner(["rev-list", "--max-count=1", "HEAD", "--not", "--remotes=origin"], wt.path);
+    return { wt, unpushed: ahead.code === 0 ? ahead.stdout.trim() !== "" : null };
+  }));
   return {
     ...(origin ? { origin } : {}),
-    worktrees: listed.entries.map((wt) => ({
+    worktrees: worktrees.map(({ wt, unpushed }) => ({
       path: wt.path,
       branch: wt.branch,
       head: wt.head,
       isMain: wt.isMain,
       changedFiles: wt.dirty?.total ?? null,
+      unpushed,
     })),
   };
 }

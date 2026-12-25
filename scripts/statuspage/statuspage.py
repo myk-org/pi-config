@@ -4488,29 +4488,29 @@ def _local_has_unpushed_commits(repo_path: str, local_sha: str, pr_head: str) ->
     return False
 
 
-def _prs_by_branch(repo: str) -> dict[str, dict[str, Any]]:
-    """Newest PR of each branch of ``repo``."""
+_PR_LIST_LIMIT = 200
+
+
+def _prs_by_branch(repo: str, branches: Sequence[str] = ()) -> dict[str, dict[str, Any]]:
+    """Newest PR of each branch of ``repo``. PRs of ``branches`` are found however old they are."""
     if not repo:
         return {}
-    all_prs = (
-        gh_json([
-            "pr",
-            "list",
-            "--repo",
-            repo,
-            "--state",
-            "all",
-            "--limit",
-            "200",
-            "--json",
-            "number,headRefName,state,headRefOid,mergedAt",
-        ])
-        or []
-    )
+
+    def list_prs(limit: int, *extra: str) -> list[dict[str, Any]]:
+        fields = "number,headRefName,state,headRefOid,mergedAt"
+        args = ["pr", "list", "--repo", repo, "--state", "all", "--limit", str(limit), "--json", fields, *extra]
+        return [p for p in gh_json(args) or [] if isinstance(p, dict) and p.get("headRefName")]
+
+    recent = list_prs(_PR_LIST_LIMIT)
     by_branch: dict[str, dict[str, Any]] = {}
-    for p in all_prs:
-        if isinstance(p, dict) and p.get("headRefName"):
-            by_branch.setdefault(str(p["headRefName"]), p)
+    for p in recent:
+        by_branch.setdefault(str(p["headRefName"]), p)
+    if len(recent) >= _PR_LIST_LIMIT:
+        for branch in branches:
+            if branch and branch not in by_branch:
+                older = list_prs(1, "--head", branch)
+                if older:
+                    by_branch[branch] = older[0]
     return by_branch
 
 
@@ -4520,7 +4520,7 @@ def _effective_pr_state(pr: dict[str, Any]) -> str:
 
 def remote_stage_members(remote: RemoteRepo, repo: str) -> list[dict[str, Any]]:
     """Worktrees of a repo on another machine, from the state its session reported to ``pi-ws-server``."""
-    prs_by_branch = _prs_by_branch(repo)
+    prs_by_branch = _prs_by_branch(repo, [str(wt.get("branch") or "") for wt in remote.worktrees])
     members: list[dict[str, Any]] = []
     for wt in remote.worktrees:
         if wt.get("isMain") is True:
@@ -4528,17 +4528,23 @@ def remote_stage_members(remote: RemoteRepo, repo: str) -> list[dict[str, Any]]:
         branch = str(wt.get("branch") or "")
         changed_files = _non_neg_int(wt.get("changedFiles"))
         pr = prs_by_branch.get(branch) if branch else None
+        head = str(wt.get("head") or "")
+        pr_state = _effective_pr_state(pr) if pr else None
+        unpushed = bool(
+            pr and pr_state == "OPEN" and wt.get("unpushed") is True and head != str(pr.get("headRefOid") or "")
+        )
         members.append({
             "worktree": str(wt["path"]),
             "branch": branch,
-            "local_sha": str(wt.get("head") or ""),
+            "local_sha": head,
             "remote_sha": pr.get("headRefOid") if pr else None,
             "pr": pr["number"] if pr else None,
-            "pr_state": _effective_pr_state(pr) if pr else None,
+            "pr_state": pr_state,
             "pr_head": pr.get("headRefOid") if pr else None,
-            # Which commits are missing on GitHub is only known on the other machine.
-            "unpushed": False,
-            "reason": "active" if pr else "excluded: no pr for branch",
+            "unpushed": unpushed,
+            "reason": "excluded: no pr for branch"
+            if not pr
+            else ("excluded: unpushed commits" if unpushed else "active"),
             "dirty": changed_files > 0,
             "changed_files": changed_files,
         })

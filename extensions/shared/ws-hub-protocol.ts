@@ -37,6 +37,8 @@ export interface WsHubRepoWorktree {
   isMain: boolean;
   /** Number of uncommitted files, or `null` when Git could not tell. */
   changedFiles: number | null;
+  /** Whether HEAD has commits that no `origin` branch has, or `null` when Git could not tell. */
+  unpushed: boolean | null;
 }
 
 /** Repo identity and local Git state of a session. Older peers do not send it. */
@@ -198,6 +200,7 @@ function parseRepoState(v: unknown): WsHubRepoState | null {
       head: isNonEmptyString(wt.head, 64) ? wt.head : "",
       isMain: wt.isMain === true,
       changedFiles: typeof changed === "number" && Number.isSafeInteger(changed) && changed >= 0 ? changed : null,
+      unpushed: typeof wt.unpushed === "boolean" ? wt.unpushed : null,
     });
   }
   return { ...(isValidRepoOrigin(v.origin) ? { origin: v.origin } : {}), worktrees };

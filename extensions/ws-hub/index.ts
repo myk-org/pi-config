@@ -1452,7 +1452,8 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
 
   /** Report repo identity and Git state; the Status Page has no other source for a repo on another machine. */
   async function syncRepoState(ctx: any): Promise<void> {
-    if (process.env.PI_SUBAGENT_CHILD === "1") return;
+    // The Status Page reads the repos of its own machine from disk.
+    if (process.env.PI_SUBAGENT_CHILD === "1" || !isRemoteHubMode(currentCwd(ctx))) return;
     const target = client;
     const scan = ++repoStateScan;
     const repo = await collectRepoState(currentCwd(ctx));
