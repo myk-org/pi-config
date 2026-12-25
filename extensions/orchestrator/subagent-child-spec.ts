@@ -25,6 +25,7 @@ import {
   type JobFallbackModel,
 } from "../shared/model-fallback.js";
 import { withPropagatedPiAgentDirEnv } from "../shared/pi-agent-dir.js";
+import { publishedWsHubClient } from "../shared/session-bridge.js";
 import { isThinkingLevel, type ThinkingLevel } from "../shared/thinking-levels.js";
 import type { AgentConfig } from "./agents.js";
 import { getAfkState, type SessionAfkState } from "./afk-state.js";
@@ -111,6 +112,16 @@ export interface SubagentChildSpec {
 }
 
 const PODMAN_SANDBOX_WORKSPACE_RE = /(?:^|[\\/])sandboxes[\\/]pi-peer-[^\\/]+[\\/]workspace(?:[\\/]|$)/i;
+
+/** The id under which PiDash and Discord list the session that starts a subagent. */
+export function resolveLiveParentSessionId(piSessionId?: string): string {
+  return (
+    publishedWsHubClient(piSessionId || undefined)?.getSessionId()?.trim() ||
+    publishedWsHubClient()?.getSessionId()?.trim() ||
+    piSessionId ||
+    `${process.pid}:${process.cwd()}`
+  );
+}
 
 function extractCwdFromSessionId(sessionId: string | undefined): string | undefined {
   const trimmed = (sessionId ?? "").trim();
@@ -203,7 +214,9 @@ function resolveSubagentProjectIdentity(
     return { projectRoot: fromComsParent, projectSlug: rawSlug };
   }
 
-  const fromParentSession = resolveNonSandboxProjectRoot(extractCwdFromSessionId(parentPidashSessionId));
+  const fromParentSession = resolveNonSandboxProjectRoot(
+    extractCwdFromSessionId(parentPidashSessionId) ?? process.cwd(),
+  );
   if (fromParentSession && pathMatchesProjectSlug(fromParentSession, rawSlug)) {
     return { projectRoot: fromParentSession, projectSlug: rawSlug };
   }

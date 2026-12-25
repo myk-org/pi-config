@@ -53,6 +53,8 @@ export const DEFAULT_ASK_CHANNEL_TOPIC = "pi-ask-user | Interactive prompts & ap
 export const DEFAULT_PR_CHANNEL_NAME = "pr-ready";
 export const DEFAULT_PR_CHANNEL_TOPIC = "pi-pr-ready | Ready-to-merge PR alerts from Status Page";
 export const DEFAULT_RECONNECT_GRACE_MS = 15_000;
+/** A session that ends sooner gets no channel: some tools start Pi only to read its status. */
+export const NEW_SESSION_CHANNEL_DELAY_MS = 5_000;
 export const DEFAULT_HEADER_UPDATE_DEBOUNCE_MS = 2_500;
 export const DEFAULT_CHANNEL_FALLBACK = "pi-session";
 
@@ -1115,6 +1117,8 @@ export interface GuildChannelManager {
     sessions: ReadonlyArray<GuildSessionDescriptor>,
     subagents?: ReadonlyArray<GuildSubagentDescriptor>,
   ): Promise<void>;
+  /** Creates the channel of a new session once it has stayed for a few seconds. */
+  onSessionConnected(session: GuildSessionDescriptor): void;
   onSessionDisconnected(sessionId: string): void;
   /** Schedule a debounced in-place update of the session's pinned header card (no-op when unchanged) (#1828). */
   updateSessionHeaderCard(
@@ -1180,6 +1184,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
   const latestDescriptors = new Map<string, GuildSessionDescriptor>();
   const pendingRefresh = new Set<string>();
   const graceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const newSessionTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const headerDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const lastHeaderFingerprint = new Map<string, string>();
   const pendingHeaderCard = new Map<string, { channelId: string; card: SessionHeaderCardPayload; fingerprint: string }>();
@@ -2163,6 +2168,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     const sessionId = String(session.sessionId ?? "").trim();
     if (!sessionId) return null;
 
+    clearNewSessionTimer(sessionId);
     latestDescriptors.set(sessionId, session);
 
     const running = inFlight.get(sessionId);
@@ -2653,8 +2659,31 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     });
   }
 
+  function clearNewSessionTimer(sessionId: string): void {
+    const handle = newSessionTimers.get(sessionId);
+    if (handle === undefined) return;
+    cancelTimer(handle);
+    newSessionTimers.delete(sessionId);
+  }
+
+  function onSessionConnected(session: GuildSessionDescriptor): void {
+    const { sessionId } = session;
+    if (disposed || session.subagentChild === true) return;
+    if (mappings.has(sessionId) || inFlight.has(sessionId)) {
+      void ensureSessionChannel(session);
+      return;
+    }
+    latestDescriptors.set(sessionId, session);
+    if (newSessionTimers.has(sessionId)) return;
+    newSessionTimers.set(sessionId, scheduleTimer(() => {
+      newSessionTimers.delete(sessionId);
+      if (port.isSessionLive(sessionId)) void ensureSessionChannel(latestDescriptors.get(sessionId) ?? session);
+    }, NEW_SESSION_CHANNEL_DELAY_MS));
+  }
+
   function onSessionDisconnected(sessionId: string): void {
     if (disposed) return;
+    clearNewSessionTimer(sessionId);
     if (inFlight.has(sessionId)) {
       disconnectedWhileInFlight.add(sessionId);
       return;
@@ -3348,6 +3377,8 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     disposed = true;
     for (const handle of graceTimers.values()) cancelTimer(handle);
     graceTimers.clear();
+    for (const handle of newSessionTimers.values()) cancelTimer(handle);
+    newSessionTimers.clear();
     for (const handle of headerDebounceTimers.values()) cancelTimer(handle);
     headerDebounceTimers.clear();
     pendingHeaderCard.clear();
@@ -3368,6 +3399,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     onSubagentRemoved,
     isSubagentThread,
     reconcileActiveSessions,
+    onSessionConnected,
     onSessionDisconnected,
     updateSessionHeaderCard,
     cleanupArchived,

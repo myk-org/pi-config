@@ -1566,6 +1566,24 @@ export function modelInfoPayload(
   };
 }
 
+/**
+ * The session that started a peer or subagent, from what it reports as its parent. A child may only
+ * know the parent as `<pid>:<folder>`, while sessions are listed by their session id.
+ */
+export function resolveParentSessionId(sessions: Map<string, PiClient>, reported: string): string {
+  if (sessions.has(reported)) return reported;
+  for (const { session } of sessions.values()) {
+    if (isParentReference(session, reported)) return session.sessionId;
+  }
+  return reported;
+}
+
+function isParentReference(session: SessionInfo, reported: string): boolean {
+  // Only a main session on this host reports this form: process ids repeat in containers and on other machines.
+  if (session.subagentChild || session.supervisedPeer || session.container || session.remote) return false;
+  return `${session.pid}:${session.cwd}` === reported;
+}
+
 export function registerPidashSession(
   sessions: Map<string, PiClient>,
   ws: any,
@@ -1578,6 +1596,7 @@ export function registerPidashSession(
   // - If parentSessionId wasn't provided or doesn't match a live session, match __PI_PARENT_SESSION_ID.
   // - If any ancestor session is a supervisedPeer or localhostOnly, inherit localhostOnly=true
   //   so LAN browsers can never watch a supervised peer's subagent transcript.
+  if (session.parentSessionId) session.parentSessionId = resolveParentSessionId(sessions, session.parentSessionId);
   if (session.subagentChild === true) {
     const parentPiSid = normalizePiSessionId(parsed?.parentPiSessionId);
     if (parentPiSid && (!session.parentSessionId || !sessions.has(session.parentSessionId))) {
@@ -1675,6 +1694,13 @@ export function registerPidashSession(
   sessions.set(session.sessionId, client);
   log.info(`session registered: session=${session.sessionId} streaming=${session.streaming}`);
   broadcast({ type: "session_added", session });
+  // After a hub restart a child can register before its parent.
+  for (const { session: child } of sessions.values()) {
+    if (child !== session && child.parentSessionId && isParentReference(session, child.parentSessionId)) {
+      child.parentSessionId = session.sessionId;
+      broadcast({ type: "session_updated", session: child });
+    }
+  }
   return client;
 }
 

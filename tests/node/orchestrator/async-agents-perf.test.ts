@@ -253,6 +253,7 @@ describe("async-agents optimizations (#1206)", () => {
 			const configPath = h.spawnCalls[0].args.find((a) => a.endsWith(".json"));
 			assert.ok(configPath);
 			const config = JSON.parse(readFileSync(configPath, "utf-8"));
+			assert.equal(typeof config.sessionId, "string");
 			const promptArgIdx = config.piArgs.indexOf("--append-system-prompt");
 			assert.ok(promptArgIdx >= 0);
 			const writtenPrompt = readFileSync(config.piArgs[promptArgIdx + 1], "utf-8");

@@ -100,7 +100,7 @@ import {
   resolveAgentModelProvider,
   type SubagentModelOverrideConflict,
 } from "./resolve-agent-model.js";
-import { buildSubagentChildSpec, type SubagentModelRegistryLike } from "./subagent-child-spec.js";
+import { buildSubagentChildSpec, resolveLiveParentSessionId, type SubagentModelRegistryLike } from "./subagent-child-spec.js";
 import type { IssuedConfirmBridgeToken, SubagentConfirmBridgeServer } from "./subagent-confirm-bridge.js";
 import { MODEL_TIERS, type ModelOverride, type ModelTier } from "./model-tiers.js";
 import { parseModelOverride, mergeModelOverride } from "./parse-model-override.js";
@@ -463,6 +463,7 @@ export interface SubagentThinkingContext {
   parentThinkingLevel?: ThinkingLevel;
   parentModel?: Model<Api>;
   modelRegistry?: SubagentModelRegistryLike;
+  parentSessionId?: string;
 }
 
 export async function runSingleAgent(
@@ -535,7 +536,7 @@ export async function runSingleAgent(
       modelRegistry: thinkingContext?.modelRegistry,
       parentThinkingLevel: thinkingContext?.parentThinkingLevel,
       displayName,
-      parentPidashSessionId: `${process.pid}:${process.cwd()}`,
+      parentPidashSessionId: resolveLiveParentSessionId(thinkingContext?.parentSessionId),
       explicit,
       confirmBridgeEnv: issuedConfirmBridge?.env,
       parentAfkState: typeof parentAfkState === "function" ? parentAfkState() : parentAfkState,
@@ -2492,6 +2493,7 @@ export function registerSubagentTool(
         parentThinkingLevel: getSafeParentThinkingLevel(),
         parentModel: ctx.model as Model<Api> | undefined,
         modelRegistry: ctx.modelRegistry as SubagentModelRegistryLike | undefined,
+        parentSessionId: sessionId,
       };
       const issueConfirmBridgeToken: SyncConfirmBridgeIssuer | undefined = options?.confirmBridge
         ? (agentName, targetCwd, childSignal) =>

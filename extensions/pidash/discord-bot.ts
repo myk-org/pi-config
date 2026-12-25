@@ -1950,7 +1950,7 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
     }
     if (event?.type === "session_connected") {
       if (guildReady && session?.subagentChild !== true && session?.isSubagent !== true) {
-        void guildChannels.ensureSessionChannel(toGuildSessionDescriptor(sessionId, session));
+        guildChannels.onSessionConnected(toGuildSessionDescriptor(sessionId, session));
       }
       return;
     }

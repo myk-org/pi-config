@@ -468,6 +468,17 @@ export function useMessageHandler(
         log.debug("watch_denied applied", { sessionId: ev.sessionId, reason });
         return;
       }
+      if (ev.type === "error" && ev.code === "session_ended") {
+        if (ev.sessionId !== watchedSessionIdRef.current) return;
+        flushLiveDeltas();
+        setStreaming(false);
+        const text = ev.message || "This session is no longer connected.";
+        // Sent again on each reconnect; one notice under the conversation is enough.
+        if (messagesRef.current[messagesRef.current.length - 1]?.text === text) return;
+        messagesRef.current = [...messagesRef.current, { id: nextId(), role: "system", text, timestamp: Date.now() }];
+        setMessages(messagesRef.current);
+        return;
+      }
       if (ev.type === "replay_start") {
         flushLiveDeltas();
         replaying = true;

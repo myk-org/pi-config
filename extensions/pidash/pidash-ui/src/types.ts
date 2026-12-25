@@ -74,6 +74,7 @@ export interface PiEvent {
     };
   };
   isError?: boolean;
+  code?: string;
   // session_notification / watch_denied fields
   sessionId?: string;
   cwd?: string;
