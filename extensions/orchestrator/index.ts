@@ -13,7 +13,7 @@
  * - Memory dreaming (background consolidation)
  */
 
-import { SettingsManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { registerAfkState } from "./afk-state.js";
 import { registerAskUser } from "./ask-user.js";
@@ -21,7 +21,7 @@ import { discoverAgents } from "./agents.js";
 import { registerAsyncAgents } from "./async-agents.js";
 import { registerBackgroundCommand } from "./background-command-tool.js";
 import { registerDreaming } from "./dreaming.js";
-import { registerEnforcement } from "./enforcement.js";
+import { finishBackgroundCommand, registerEnforcement } from "./enforcement.js";
 import { registerMalformedResponseRecovery } from "./malformed-response-recovery.js";
 import { registerStreamLoopGuard } from "./stream-loop-guard.js";
 import { registerToolArgGuard } from "./tool-arg-guard.js";
@@ -506,14 +506,17 @@ export default function (pi: ExtensionAPI) {
     process.env.PI_SUBAGENT_CHILD !== "1"
       ? createSubagentConfirmBridgeServer(pi, { bridgedUi, getLiveCtx: getLiveSessionCtx })
       : undefined;
+  const redact = (text: string, ctx: ExtensionContext): string =>
+    secretObfuscation.obfuscateToolResult([{ type: "text", text }], ctx).map((part) => (part.type === "text" ? part.text : "")).join("");
   const { spawnAsyncAgent, killAsyncAgent, getAsyncJobs, getPendingAsyncJobs } = registerAsyncAgents(pi, sessionTerminalNotify, {
     confirmBridge: subagentConfirmBridge,
     discoverAgents,
+    onCommandFinished: (run, ctx) => redact(finishBackgroundCommand(run), ctx),
   });
   registerSubagentTool(pi, spawnAsyncAgent, killAsyncAgent, {
     confirmBridge: subagentConfirmBridge,
   });
-  registerBackgroundCommand(pi, spawnAsyncAgent);
+  registerBackgroundCommand(pi, spawnAsyncAgent, redact);
   registerProjectSettings(pi);
   registerTrail(pi);
   // Reversible secret obfuscation (#1413): restore tool_call placeholders BEFORE

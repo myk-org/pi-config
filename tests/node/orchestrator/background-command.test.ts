@@ -1,33 +1,39 @@
 /** `background_command`: a shell command as an async job, without an LLM (#2179). */
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
-import { after, describe, it } from "node:test";
+import { Writable } from "node:stream";
+import { describe, it, mock } from "node:test";
 import { asBashCall, runShellCommand } from "../../../extensions/orchestrator/background-command.ts";
 import { registerBackgroundCommand } from "../../../extensions/orchestrator/background-command-tool.ts";
 import { registerEnforcement } from "../../../extensions/orchestrator/enforcement.ts";
 import { withSubagentChildEnv } from "../helpers/subagent-env.ts";
-import { makeTempDir } from "../helpers/temp-dirs.ts";
 
-const dirs: string[] = [];
-const tempDir = () => { const dir = makeTempDir("background-command-"); dirs.push(dir); return dir; };
-after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
+const OUTPUT_PATH = "/work/demo/command.log";
 
-/** Runs a fake child that writes `chunks` and ends with `code`. */
-async function run(chunks: Buffer[], code: number | null) {
-  const outputPath = join(tempDir(), "command.log");
+/** A fake child, and an output file that is kept in memory. */
+function start(options: { parentAlive?: () => boolean; redact?: (text: string) => string } = {}) {
   const calls: unknown[][] = [];
+  const signals: unknown[][] = [];
   const texts: string[] = [];
-  const child = Object.assign(new EventEmitter(), { pid: undefined, stdout: new EventEmitter(), stderr: new EventEmitter() });
-  const spawn = ((...args: unknown[]) => { calls.push(args); return child; }) as any;
+  let log = "";
+  const child = Object.assign(new EventEmitter(), { pid: 4242, stdout: new EventEmitter(), stderr: new EventEmitter() });
   const result = runShellCommand(
-    { command: "make all", cwd: "/work/demo", outputPath, onSpawn() {}, onText: (text) => texts.push(text) },
-    { spawn, isAlive: () => true },
+    { command: "make all", cwd: "/work/demo", outputPath: OUTPUT_PATH, parentPid: 41, onSpawn() {}, onText: (text) => texts.push(text), redact: options.redact },
+    {
+      spawn: ((...args: unknown[]) => { calls.push(args); return child; }) as any,
+      isAlive: options.parentAlive ?? (() => true),
+      kill: (...args) => { signals.push(args); },
+      openLog: () => new Writable({ write(chunk, _encoding, done) { log += String(chunk); done(); } }),
+    },
   );
-  for (const chunk of chunks) child.stdout.emit("data", chunk);
-  child.emit("close", code);
-  return { ...(await result), calls, texts, outputPath, log: () => readFileSync(outputPath, "utf8") };
+  return { child, result, calls, signals, texts, log: () => log };
+}
+
+async function run(chunks: Buffer[], code: number | null, redact?: (text: string) => string) {
+  const job = start({ redact });
+  for (const chunk of chunks) job.child.stdout.emit("data", chunk);
+  job.child.emit("close", code);
+  return { ...job, ...(await job.result) };
 }
 
 describe("runShellCommand", () => {
@@ -44,7 +50,7 @@ describe("runShellCommand", () => {
     const res = await run([Buffer.from("START" + "x".repeat(10_000)), Buffer.from("THE END")], 0);
     assert.match(res.output, /THE END$/);
     assert.doesNotMatch(res.output, /START/);
-    assert.ok(res.output.includes(res.outputPath), "the result names the full output");
+    assert.ok(res.output.includes(OUTPUT_PATH), "the result names the full output");
     assert.ok(res.output.length < 3000, "fits in the delivery budget");
     assert.match(res.log(), /^START.*THE END$/s);
   });
@@ -53,6 +59,32 @@ describe("runShellCommand", () => {
     const res = await run([], null);
     assert.equal(res.exitCode, null);
     assert.match(res.output, /^Stopped by a signal/);
+  });
+
+  it("redacts a secret that arrives in two chunks, and keeps it out of the live views and the result", async () => {
+    const redact = (text: string) => text.replaceAll("hunter2", "[SECRET]");
+    const res = await run([Buffer.from("ok\npassword: hun"), Buffer.from("ter2\nlast hunter2")], 0, redact);
+    assert.equal(res.texts.join(""), "ok\npassword: [SECRET]\nlast [SECRET]");
+    assert.equal(res.texts[0], "ok\n", "a finished line is shown at once");
+    assert.doesNotMatch(res.output, /hunter2/);
+
+    const long = await run([Buffer.from(`${"x".repeat(70_000)}hun`), Buffer.from("ter2")], 0, redact);
+    assert.doesNotMatch(long.texts.join(""), /hun/, "a very long line is not cut inside a secret");
+  });
+
+  it("stops the whole process group when Pi is gone, also when the command ignores SIGTERM", async () => {
+    mock.timers.enable({ apis: ["setInterval"] });
+    try {
+      let alive = true;
+      const job = start({ parentAlive: () => alive });
+      mock.timers.tick(5_000);
+      assert.deepEqual(job.signals, []);
+      alive = false;
+      mock.timers.tick(10_000);
+      assert.deepEqual(job.signals, [[-4242, "SIGTERM"], [-4242, "SIGKILL"]]);
+      job.child.emit("close", null);
+      await job.result;
+    } finally { mock.timers.reset(); }
   });
 });
 
@@ -94,7 +126,7 @@ describe("bash checks on background_command", () => {
       registerCommand() {}, registerTool() {}, getAllTools: () => [], events: new EventEmitter(),
     };
     withSubagentChildEnv(undefined, () => { registerEnforcement(pi as any, false); });
-    const ctx = { cwd: tempDir(), hasUI: false, sessionManager: { getSessionId: () => "s1" }, ui: {} };
+    const ctx = { cwd: "/work/demo", hasUI: false, sessionManager: { getSessionId: () => "s1" }, ui: {} };
     const call = async (toolName: string) => {
       for (const handler of handlers) {
         const res = await handler({ toolName, toolCallId: "c1", input: { command: "dd if=/dev/zero of=/dev/sda" } }, ctx);

@@ -27,6 +27,7 @@ import { isProcessAlive } from "./async-kill-signal.js";
 import { extractAsyncFallbackOutput } from "./async-status-parse.js";
 import { commandOutputPath, runShellCommand } from "./background-command.js";
 import { archiveReviewerOutput } from "./reviewer-output-archive.js";
+import { createSecretVault } from "./secret-obfuscation.js";
 import { createModelUsageAccumulator } from "./usage-recording.js";
 
 const log = createLogger("async_agents");
@@ -352,6 +353,7 @@ async function run(config: RunConfig): Promise<void> {
 
   let exitCode: number | null = null;
   if (config.command !== undefined) {
+    const vault = getSetting(config.cwd, "secret_obfuscation") ? createSecretVault({ cwd: config.cwd }) : undefined;
     const result = await runShellCommand({
       command: config.command,
       cwd: config.cwd,
@@ -368,7 +370,13 @@ async function run(config: RunConfig): Promise<void> {
         lineCount++;
         sendRuntimeAsyncEvent("async.event", { id: config.id, event: ev });
       },
-    }, { spawn, isAlive: isProcessAlive });
+      redact: vault && ((text) => vault.obfuscateText(text)),
+    }, {
+      spawn,
+      isAlive: isProcessAlive,
+      kill: (pid, signal) => { process.kill(pid, signal); },
+      openLog: (file) => fs.createWriteStream(file, { flags: "w", mode: 0o600 }),
+    });
     exitCode = result.exitCode;
     finalOutput = result.output;
   }

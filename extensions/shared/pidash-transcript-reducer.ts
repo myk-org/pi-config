@@ -439,7 +439,7 @@ export function formatToolCallDetail(toolName: string, args: unknown): string {
 
   const normalized = (toolName || "").trim().toLowerCase();
 
-  if ((normalized === "bash" || normalized === "shell") && typeof a.command === "string") {
+  if ((normalized === "bash" || normalized === "shell" || normalized === "background_command") && typeof a.command === "string") {
     const extra = omitNonNullish(a, ["command"]);
     return extra ? `${a.command}\n\n${safeFormatJson(extra)}` : a.command;
   }

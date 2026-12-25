@@ -53,6 +53,7 @@ import {
   clearAgentsMdRecallCache,
   recallAgentsMdBullets,
 } from "./agents-md-recall.js";
+import { asBashCall } from "./background-command.js";
 import { JsonlAppendLog } from "./state-jsonl.js";
 import { getProjectDataDir, getProjectMemoryDir } from "./utils.js";
 
@@ -717,8 +718,9 @@ export function registerRules(
   // immediate delivery on tool_result (or next before_agent_start fallback).
   // Rules are only marked delivered when a tool_result or before_agent_start
   // actually emits them so a blocked call never delays delivery to a later tool.
-  pi.on("tool_call", async (event, ctx) => {
+  pi.on("tool_call", async (rawEvent, ctx) => {
     if (isSubagent) return;
+    const event = asBashCall(rawEvent);
     try {
       const sessionKey = resolveBridgeSessionKey(ctx);
       const bundle = loadRuleBundle(ctx.cwd, options?.packageRulesDir, sessionKey, resolveInteractiveTui(ctx));
@@ -757,8 +759,9 @@ export function registerRules(
   // Deliver scoped lazy rules matched on tool_call/tool_result directly in the
   // tool result content so the model sees them in the same turn without
   // mutating the cached base system prompt prefix (#1415).
-  pi.on("tool_result", async (event, ctx) => {
+  pi.on("tool_result", async (rawEvent, ctx) => {
     if (isSubagent) return;
+    const event = asBashCall(rawEvent);
     try {
       const state = getSessionState(ctx);
       const callId = typeof (event as any)?.toolCallId === "string" ? (event as any).toolCallId : "";

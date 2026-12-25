@@ -1225,6 +1225,19 @@ describe("registerEnforcement tool_result inspection lifecycle (#1776)", () => {
     assert.equal(hasExternalIssueRulesInspection("sess-wire-1", "other/repo"), false);
   });
 
+  it("does not record when a background command only started", async () => {
+    const { toolCallHandlers, toolResultHandlers } = createEnforcementHarness();
+    const ctx = { cwd: repoDir, hasUI: false, sessionManager: { getSessionId: () => "sess-wire-bg" } };
+    const call = {
+      toolCallId: "call-bg",
+      toolName: "background_command",
+      input: { command: "gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE" },
+    };
+    for (const h of toolCallHandlers) assert.equal((await h(call, ctx))?.block, undefined);
+    for (const h of toolResultHandlers) await h({ ...call, isError: false, content: [{ type: "text", text: "Started job-1." }] }, ctx);
+    assert.equal(hasExternalIssueRulesInspection("sess-wire-bg", "other/repo"), false);
+  });
+
   it("does not record when a downstream tool_permissions gate blocks the command", async () => {
     const { toolCallHandlers, toolResultHandlers } = createEnforcementHarness();
     const ctx = { cwd: repoDir, hasUI: false, sessionManager: { getSessionId: () => "sess-wire-2" } };

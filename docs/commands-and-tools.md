@@ -343,7 +343,7 @@ reliable notifications are not covered; there is no polling fallback or replay o
 | Tool | Purpose | Key parameters |
 |---|---|---|
 | `async_status` | List running and recent async/sync subagent jobs (ID, name, agent, status, elapsed, current tool) or inspect one job's output tail | `id` (optional exact ID or unique prefix), `max_chars` (200–20000, default 4000) |
-| `background_command` | Run one shell command as an async job without an LLM. It passes the same checks as `bash`, is listed in `/async` and PiDash, and its exit code and the end of its output arrive as a message. It stops when Pi quits | `command`, `name` (optional), `taskId` (optional) |
+| `background_command` | Run one shell command as an async job without an LLM. It passes the same checks as `bash`, is listed in `/async` and PiDash, and its exit code and the end of its output arrive as a message. It stops when Pi quits. `/undo` does not cover files it changes | `command`, `name` (optional), `taskId` (optional) |
 | `session_status` | Return the unified `/status` snapshot (async agents, crons, git branch/dirty state, worktrees, context %, loaded resources) | none |
 | `worktree_status` | List git worktrees (branch, dirty counts, open PR, active COMS peers) or prune stale worktree metadata and unregistered `.pi/`/`graft`-only ghost directories under `.worktrees/` | `action` (`list`, `prune`) |
 | `daemon_manage` | Check status or start/stop/restart local `pidash` and `pidiff` daemons (handles disabled daemons cleanly) | `name` (`pidash`, `pidiff`), `action` (`status`, `start`, `stop`, `restart`) |

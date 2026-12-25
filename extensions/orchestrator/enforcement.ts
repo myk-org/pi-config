@@ -12,7 +12,7 @@ import { createLogger } from "../shared/logger.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 import { createBridgedUi, hasInteractiveTui } from "../shared/ui-bridge.js";
 import { buildAfkDeferredApprovalNote, getAfkState } from "./afk-state.js";
-import { asBashCall } from "./background-command.js";
+import { asBashCall, BACKGROUND_COMMAND_TOOL } from "./background-command.js";
 import { evaluateBashTwoStage, type BashTwoStageDecision } from "./bash-decision-stage.js";
 import {
   checkExternalIssueRulesGate,
@@ -112,6 +112,40 @@ export function recordTestRun(command: string, cwd: string, failed: boolean): vo
     } catch (e: any) {
       if (attempt === 2) log.error("markTests(Passed|Failed) failed after 3 attempts", e?.message || e);
     }
+  }
+}
+
+/** The `run_after` and `warn` rules that match a finished call. */
+function runMatchedRules(
+  matches: ReturnType<typeof matchToolCall>,
+  toolName: string,
+  cwd: string,
+  failed: boolean,
+): Array<{ type: "text"; text: string }> {
+  const messages: Array<{ type: "text"; text: string }> = [];
+  for (const { rule } of matches) {
+    if (rule.action === "run_after" && rule.actionCommand && !failed) {
+      const result = executeAction(rule.actionCommand, cwd);
+      const head = result.success ? "✅ Auto-enforced" : "❌ Enforcement failed";
+      messages.push({ type: "text", text: `\n${head}: ${rule.actionCommand}\n${result.output}` });
+    }
+    if (rule.action === "warn") {
+      log.warn("enforcement_warn", toolName, rule.text);
+      messages.push({ type: "text", text: `\n⚠️ ENFORCEMENT WARNING: ${rule.text}` });
+    }
+  }
+  return messages;
+}
+
+/** What a `bash` result does, for a background command that ended. Returns text to add to its result. */
+export function finishBackgroundCommand(run: { command: string; cwd: string; sessionId?: string; failed: boolean }): string {
+  recordTestRun(run.command, run.cwd, run.failed);
+  try {
+    const matches = matchToolCall(loadEnforcedEntries(run.cwd, run.sessionId), "bash", { command: run.command }, run.failed);
+    return runMatchedRules(matches, "bash", run.cwd, run.failed).map((message) => message.text).join("\n");
+  } catch (e: any) {
+    log.error("background command rules failed", e?.message || e);
+    return "";
   }
 }
 
@@ -560,6 +594,8 @@ export function registerEnforcement(
       }
       if (
         toolCallId &&
+        // Its result only says that the command started, so nothing was read yet.
+        (rawEvent as any).toolName !== BACKGROUND_COMMAND_TOOL &&
         pendingBashDecision.action === "allow" &&
         pendingBashDecision.inspectedIssueRuleRepos &&
         pendingBashDecision.inspectedIssueRuleRepos.length > 0
@@ -720,34 +756,7 @@ export function registerEnforcement(
     if (matches.length === 0) return pinnedOverride;
 
     const currentContent = pinnedOverride ? pinnedOverride.content : (event as any).content || [];
-    const appendMessages: Array<{ type: "text"; text: string }> = [];
-
-    for (const { rule } of matches) {
-      if (rule.action === "block") continue;
-
-      if (rule.action === "run_after" && rule.actionCommand && !isToolCallError) {
-        const result = executeAction(rule.actionCommand, ctx.cwd);
-        if (result.success) {
-          appendMessages.push({
-            type: "text",
-            text: `\n✅ Auto-enforced: ${rule.actionCommand}\n${result.output}`,
-          });
-        } else {
-          appendMessages.push({
-            type: "text",
-            text: `\n❌ Enforcement failed: ${rule.actionCommand}\n${result.output}`,
-          });
-        }
-      }
-
-      if (rule.action === "warn") {
-        log.warn("enforcement_warn", toolName, rule.text);
-        appendMessages.push({
-          type: "text",
-          text: `\n⚠️ ENFORCEMENT WARNING: ${rule.text}`,
-        });
-      }
-    }
+    const appendMessages = runMatchedRules(matches, toolName, ctx.cwd, isToolCallError);
 
     if (appendMessages.length > 0) {
       const safeAppend = obfuscatePinnedContent(appendMessages, ctx);
