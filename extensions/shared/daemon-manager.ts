@@ -1165,12 +1165,9 @@ export function createDaemonClient<TConnectData = void>(
     }
 
     if (resolveRemoteHubMode(ctx)) {
+      // Both stop a leftover local daemon. The session stays connected: the hub still needs its data.
       if (action === "stop") {
-        disconnect();
         await adapter.stopDaemon(ctx);
-        if (ctx?.hasUI) {
-          ctx.ui.setStatus(adapter.statusKey, undefined);
-        }
         return {
           ok: true,
           running: false,
@@ -1180,12 +1177,7 @@ export function createDaemonClient<TConnectData = void>(
         };
       }
       if (action === "restart") {
-        // Stop any lingering local daemon rather than stranding it, while still blocking local respawn.
-        disconnect();
         await adapter.stopDaemon(ctx);
-        if (ctx?.hasUI) {
-          ctx.ui.setStatus(adapter.statusKey, undefined);
-        }
         adapter.log.info("daemon_action_skipped_remote_hub_mode", { daemon: adapter.name, action });
         return {
           ok: false,
