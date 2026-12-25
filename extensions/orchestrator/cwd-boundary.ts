@@ -38,6 +38,7 @@ import {
   extractCommandSubstitutionsWithOffsets,
   findBalancedCommandSubstEnd,
   isShellVarSetOnce,
+  mktempAssignment,
   preprocessAnsiCQuotes,
   projectSettingsTrust,
   resolveEffectiveCwd,
@@ -3865,6 +3866,12 @@ export function scanBashOutsideCwdTargets(
       } else if (varName === "IFS") {
         mutatedIfs = true;
         safeForeignExecVars.clear();
+      }
+      const tempFile = mktempAssignment(command, seg.start);
+      if (tempFile?.name === varName) {
+        vars.set(varName, tempFile.template);
+        dynamicVars.delete(varName);
+        continue;
       }
       if (isIndexedOrAppend || isConditionalOrScoped) {
         vars.delete(varName);

@@ -134,9 +134,12 @@ rm like `rm -rf build` would therefore approve the identical text in ANY
 directory — the next `rm -rf build` anywhere on the machine would match the
 allowlist and run silently against whatever folder has that name there (#963).
 
-For that reason the gate **blocks** (never prompts) recursive rm whose targets
-are not full paths (`/…` or `~/…` — relative paths, variables, and globs all
-block) and tells the agent to rewrite with the absolute path. `find -delete`
+For that reason a plain relative target below the session folder is rewritten to
+its full path before the command is checked and run (`rm -rf build` becomes
+`rm -rf /home/dev/project/build`). Any other target that is not a full path (`/…` or
+`~/…`) is **blocked** without a prompt, and the agent is told to write the
+absolute path: `..`, variables, globs, and every command that changes the folder. A
+variable that `mktemp` just set to a file or folder in `.pi/tmp` counts as that path. `find -delete`
 and `xargs rm` are exempt — their targets come from find output or stdin, not
 from the statement text. Once the command spells out the full path, it flows
 through the normal gates: an "always allow" then binds to exactly one folder
