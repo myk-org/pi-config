@@ -25,8 +25,8 @@ describe("idle turn guard", () => {
   });
 
   it("recognizes only calls without any effect or output", () => {
-    for (const command of ["true", ":", ": done", "exit", "exit 0", "printf ''", "echo"]) assert.equal(isNoopCall("bash", { command }), true, command);
-    for (const command of ["true && make", "exit 1", "echo $?", "echo hi", "sleep 5", ": > file", "true > file"]) assert.equal(isNoopCall("bash", { command }), false, command);
+    for (const command of ["true", ":", ": done", ": still - waiting.", "exit", "exit 0", "printf ''"]) assert.equal(isNoopCall("bash", { command }), true, command);
+    for (const command of ["true && make", "exit 1", "echo", "echo $?", "echo hi", "printf", ": $(make)", "sleep 5", ": > file", "true > file"]) assert.equal(isNoopCall("bash", { command }), false, command);
     for (const code of ['return "waiting";', "'ok'", "return;", "", "return `ok`;"]) assert.equal(isNoopCall("codemode", { code }), true, code);
     for (const code of ["return await tools.TaskList({});", "return result;", "return `${x}`;"]) assert.equal(isNoopCall("codemode", { code }), false, code);
     assert.equal(isNoopCall("read", { path: "true" }), false);

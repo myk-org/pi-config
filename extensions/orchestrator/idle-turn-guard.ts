@@ -11,7 +11,7 @@ import { createLogger } from "../shared/logger.js";
 
 const log = createLogger("idle-turn-guard");
 
-const NOOP_BASH = /^\s*(?:true|:(?:\s+\w+)?|exit(?:\s+0)?|(?:echo|printf)(?:\s+(?:""|''))?)\s*;?\s*$/;
+const NOOP_BASH = /^\s*(?:true|:(?: [\w .,:-]*)?|exit(?:\s+0)?|printf\s+(?:""|''))\s*;?\s*$/;
 /** `return "waiting";`, `"ok"`, `return;` and the like: a script that calls nothing. */
 const NOOP_CODEMODE = /^\s*(?:return\b\s*)?(?:"[^"\\]*"|'[^'\\]*'|`[^`\\$]*`|null|undefined|true)?\s*;?\s*$/;
 
