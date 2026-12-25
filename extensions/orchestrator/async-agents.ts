@@ -41,6 +41,7 @@ import { resolveReviewSubject } from "./review-subject.js";
 import {
   getMainBranch,
 } from "./git-helpers.js";
+import { COMMAND_JOB_AGENT } from "./background-command.js";
 import { waitForResultFiles } from "./async-wait.js";
 import { formatAsyncResultOutput, reviewerOutputArchivePath, MAX_OUTPUT_CHARS } from "./async-result-format.js";
 import { cleanupReviewerOutputArchives } from "./reviewer-output-archive.js";
@@ -83,6 +84,18 @@ import { clampTo, tolerantArgs } from "../shared/tool-args.js";
 import { isCronNoopOutput } from "./cron-store.js";
 
 // ── Constants ────────────────────────────────────────────────────────────
+
+/** Stands in for the agent file and the child settings of a job that runs a shell command. */
+const COMMAND_AGENT = { name: COMMAND_JOB_AGENT, description: "", systemPrompt: "" } as AgentConfig;
+const COMMAND_CHILD_SPEC = (): ReturnType<typeof buildSubagentChildSpec> => ({
+  effectiveModel: undefined,
+  effectiveProvider: undefined,
+  fallbackModels: [],
+  firstResponseTimeoutMs: 0,
+  args: [],
+  resolvedPrompt: "",
+  env: { ...process.env },
+});
 
 
 
@@ -749,7 +762,7 @@ export function registerAsyncAgents(
     confirmBridge?: SubagentConfirmBridgeServer;
   } = {},
 ): {
-  spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; usageKind?: "subagent" | "cron" | "dream"; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; parentAfkState?: SessionAfkState; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: ModelOverride; chain?: AsyncChainState }) => { id: string; error?: string; model?: string };
+  spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; usageKind?: "subagent" | "cron" | "dream"; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; parentAfkState?: SessionAfkState; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: ModelOverride; chain?: AsyncChainState; command?: string }) => { id: string; error?: string; model?: string };
   killAsyncAgent: (target: string, origin?: AsyncKillOrigin) => { killed: string[]; errors: string[] };
   reviveAsyncJob: (jobRef: AsyncStatusJobView | string) => Promise<ReviveJobResult>;
   /** The full job record: callers read `taskStorePath` and the delivery flags off it. */
@@ -1932,9 +1945,10 @@ export function registerAsyncAgents(
     task: string,
     cwd: string,
     agents: AgentConfig[],
-    options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; usageKind?: "subagent" | "cron" | "dream"; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; parentAfkState?: SessionAfkState; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: ModelOverride; chain?: AsyncChainState },
+    options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; usageKind?: "subagent" | "cron" | "dream"; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; parentAfkState?: SessionAfkState; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: ModelOverride; chain?: AsyncChainState; command?: string },
   ): { id: string; error?: string; model?: string } {
-    const agent = agents.find(a => a.name === agentName);
+    const command = options?.command;
+    const agent = command === undefined ? agents.find(a => a.name === agentName) : COMMAND_AGENT;
     if (!agent) return { id: "", error: `Unknown agent: "${agentName}"` };
 
     const id = `${agentName}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -2056,6 +2070,7 @@ export function registerAsyncAgents(
         ? (resolvedParentModel?.provider as string | undefined)
         : undefined);
     const allowConfirmBridge =
+      command === undefined &&
       Boolean(runtime.confirmBridge) &&
       hasInteractiveTui(liveCtx) &&
       !options?.fireAndForget &&
@@ -2091,7 +2106,7 @@ export function registerAsyncAgents(
           ? getAfkState({ sessionManager: { getSessionId: () => resolvedSessionId } })
           : undefined);
     try {
-      spec = buildSubagentChildSpec({
+      spec = command !== undefined ? COMMAND_CHILD_SPEC() : buildSubagentChildSpec({
         mode: "async",
         agentName,
         agent,
@@ -2153,6 +2168,7 @@ export function registerAsyncAgents(
         piSessionId: resolvedSessionId || null,
         piCommand: inv.command,
         piArgs: inv.args,
+        ...(command !== undefined ? { command, parentPid: process.pid } : {}),
       }), { mode: 0o600 });
 
       // Find the runner script
@@ -2632,6 +2648,10 @@ export function registerAsyncAgents(
     if (status === "running" || status === "queued") {
       log.debug("async_revive_refused_active", { id, status });
       return { ok: false, error: "Job is still running — kill it first." };
+    }
+
+    if ((stored?.agent ?? syncMatch?.agent ?? view?.agent) === COMMAND_JOB_AGENT) {
+      return { ok: false, error: "A background command cannot be revived — run it again." };
     }
 
     const existingClaim = revivedFromSource.get(id);

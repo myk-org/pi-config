@@ -57,6 +57,8 @@ pi-config/
 │   │   ├── settings-authority.ts    # Unified authorized settings-mutation interface (non-forgeable proofs + pi-ws-server HMAC gate) (#1941)
 │   │   ├── async-capability.ts      # Internal ops provider settings lookup (getInternalOpsProvider)
 │   │   ├── async-runner.ts          # Standalone async runner (spawned detached)
+│   │   ├── background-command.ts    # Runs one shell command as an async job without an LLM (used by async-runner)
+│   │   ├── background-command-tool.ts # The `background_command` tool
 │   │   ├── async-wait.ts            # Shared helper for waiting on async result files
 │   │   ├── cron.ts                   # /cron scheduled tasks and session/project scope handling
 │   │   ├── dreaming.ts              # Background memory consolidation (inspired by OpenClaw) + memory_dream tool

@@ -12,6 +12,7 @@ import { createLogger } from "../shared/logger.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 import { createBridgedUi, hasInteractiveTui } from "../shared/ui-bridge.js";
 import { buildAfkDeferredApprovalNote, getAfkState } from "./afk-state.js";
+import { asBashCall } from "./background-command.js";
 import { evaluateBashTwoStage, type BashTwoStageDecision } from "./bash-decision-stage.js";
 import {
   checkExternalIssueRulesGate,
@@ -96,6 +97,22 @@ export interface RegisterEnforcementOptions {
     content: readonly { type: "text"; text: string }[],
     ctx: any,
   ) => Array<{ type: string; text?: string }>;
+}
+
+/** A finished test command decides whether the review loop may commit. */
+export function recordTestRun(command: string, cwd: string, failed: boolean): void {
+  if (!isTestRunnerCommand(command)) return;
+  const effectiveCwd = resolveEffectiveCwd(command, cwd);
+  if (!getSetting(effectiveCwd, "review_loop_enforcement")) return;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      if (failed) markTestsFailed(effectiveCwd);
+      else markTestsPassed(effectiveCwd);
+      return;
+    } catch (e: any) {
+      if (attempt === 2) log.error("markTests(Passed|Failed) failed after 3 attempts", e?.message || e);
+    }
+  }
 }
 
 export function registerEnforcement(
@@ -227,7 +244,8 @@ export function registerEnforcement(
   // subprocesses never inherit them, while caching the adapter for all tool calls in this child.
   let cachedParentBridgeUi: ParentConfirmBridgeUi | null = createParentConfirmBridgeUi();
 
-  pi.on("tool_call", async (event, ctx) => {
+  pi.on("tool_call", async (rawEvent, ctx) => {
+    const event = asBashCall(rawEvent);
     // Memory-based enforcement — block rules checked before execution (all tool types).
     try {
       const entries = loadEnforcedEntries(ctx.cwd, (ctx as any).sessionManager?.getSessionId?.());
@@ -804,27 +822,7 @@ export function registerEnforcement(
     const command: string = (event as any).input?.command || "";
     if (!command) return;
 
-    if (!isTestRunnerCommand(command)) return;
-
-    const effectiveCwd = resolveEffectiveCwd(command, ctx.cwd);
-    if (!getSetting(effectiveCwd, "review_loop_enforcement")) return;
-
-    const isError = (event as any).isError === true;
-
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        if (isError) {
-          markTestsFailed(effectiveCwd);
-        } else {
-          markTestsPassed(effectiveCwd);
-        }
-        break;
-      } catch (e: any) {
-        if (attempt === 2) {
-          log.error("markTests(Passed|Failed) failed after 3 attempts", e?.message || e);
-        }
-      }
-    }
+    recordTestRun(command, ctx.cwd, (event as any).isError === true);
   });
 
   // ── /forget-approvals command (issues #1416, #1450, #1875) ───────────

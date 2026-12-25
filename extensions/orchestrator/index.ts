@@ -19,6 +19,7 @@ import { registerAfkState } from "./afk-state.js";
 import { registerAskUser } from "./ask-user.js";
 import { discoverAgents } from "./agents.js";
 import { registerAsyncAgents } from "./async-agents.js";
+import { registerBackgroundCommand } from "./background-command-tool.js";
 import { registerDreaming } from "./dreaming.js";
 import { registerEnforcement } from "./enforcement.js";
 import { registerMalformedResponseRecovery } from "./malformed-response-recovery.js";
@@ -512,6 +513,7 @@ export default function (pi: ExtensionAPI) {
   registerSubagentTool(pi, spawnAsyncAgent, killAsyncAgent, {
     confirmBridge: subagentConfirmBridge,
   });
+  registerBackgroundCommand(pi, spawnAsyncAgent);
   registerProjectSettings(pi);
   registerTrail(pi);
   // Reversible secret obfuscation (#1413): restore tool_call placeholders BEFORE

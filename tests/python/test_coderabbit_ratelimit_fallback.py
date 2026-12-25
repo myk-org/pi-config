@@ -307,6 +307,30 @@ def test_poll_actionable_comments_take_precedence_over_exit_on_rate_limit(
     assert len(payload["coderabbit"]) == 1
 
 
+def test_poll_brief_prints_what_to_do_next_without_the_comments(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fetched = {
+        "metadata": {"json_path": "/work/pr-42-reviews.json"},
+        "human": [],
+        "qodo": [{"id": 2, "body": "old", "is_auto_skipped": True}],
+        "coderabbit": [{"id": 1, "body": "long text", "is_auto_skipped": False}],
+    }
+    with (
+        patch.object(poll, "get_pr_info", return_value=("o", "r", "42")),
+        patch.object(poll, "find_summary_comment", return_value=(10, f"{SUMMARY_MARKER}\nPending", "", "")),
+        patch.object(poll, "fetch_run", return_value=fetched),
+    ):
+        assert poll.run(source="coderabbit", output_dir=str(tmp_path), brief=True) == 0
+
+    assert json.loads(capsys.readouterr().out) == {
+        "approved": False,
+        "json_path": "/work/pr-42-reviews.json",
+        "actionable": {"human": 0, "qodo": 0, "coderabbit": 1},
+    }
+
+
 def test_poll_default_mode_triggers_after_remaining_wait_and_returns_approved(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -327,7 +351,9 @@ def test_cli_reviews_poll_forwards_exit_on_rate_limit_flag(tmp_path: Path) -> No
         )
 
     assert res.exit_code == 0
-    mock_run.assert_called_once_with("", source="coderabbit", output_dir=str(tmp_path), exit_on_rate_limit=True)
+    mock_run.assert_called_once_with(
+        "", source="coderabbit", output_dir=str(tmp_path), exit_on_rate_limit=True, brief=False
+    )
 
 
 # ── Status Page CodeRabbit rate-limit waiver ──────────────────────────────

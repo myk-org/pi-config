@@ -41,7 +41,7 @@ const log = createLogger("snapshots");
 
 export const MAX_SNAPSHOT_STACK = 20;
 export const DEFAULT_SNAPSHOT_TIMEOUT_MS = 30_000;
-export const MUTATING_TOOL_NAMES: ReadonlySet<string> = new Set(["write", "edit", "bash"]);
+export const MUTATING_TOOL_NAMES: ReadonlySet<string> = new Set(["write", "edit", "bash", "background_command"]);
 
 const MAX_SESSIONS = 32;
 const MAX_SUMMARY_CHARS = 72;

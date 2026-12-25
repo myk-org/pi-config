@@ -59,11 +59,18 @@ def reviews_fetch(review_url: str, include_resolved: bool, user: str | None, out
     default=False,
     help="Exit 0 with structured rate_limited JSON instead of sleeping when CodeRabbit is rate-limited",
 )
+@click.option(
+    "--brief",
+    is_flag=True,
+    default=False,
+    help="Print only the decision fields and the path of the JSON file, not every comment",
+)
 def reviews_poll(
     review_url: str,
     source: str,
     output_dir: str,
     exit_on_rate_limit: bool,  # noqa: FBT001
+    brief: bool,  # noqa: FBT001
 ) -> None:
     """Poll for reviews until new actionable comments appear.
 
@@ -79,7 +86,9 @@ def reviews_poll(
     """
     from myk_pi_tools.reviews.poll import run
 
-    exit_code = run(review_url, source=source, output_dir=output_dir, exit_on_rate_limit=exit_on_rate_limit)
+    exit_code = run(
+        review_url, source=source, output_dir=output_dir, exit_on_rate_limit=exit_on_rate_limit, brief=brief
+    )
     sys.exit(exit_code)
 
 

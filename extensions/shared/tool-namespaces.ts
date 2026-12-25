@@ -37,7 +37,7 @@ export const TOOL_NAMESPACES = {
   runtime: {
     name: "runtime",
     description:
-      "Session diagnostics, async subagent status, git worktrees, daemons, scheduled crons, model discovery, settings inspection, past session search, skill adoption, and review status.",
+      "Session diagnostics, background commands, async subagent status, git worktrees, daemons, scheduled crons, model discovery, settings inspection, past session search, skill adoption, and review status.",
     instructions:
       'Call via codemode (`await tools.session_status({})`, `await tools.async_status({})`, `await tools.list_models({})`, `await tools.settings_get({})`). Rare admin tools (`skill_adopt`, `review_status`) are deferred — discover via `api("runtime")` or `api({ query: "..." })`.',
   },

@@ -60,7 +60,7 @@ Run this inside Pi to start the automatic loop for the current PR. It watches bo
    - the reviewer approves the PR (`"approved": true` from `reviews poll`)
    - you explicitly stop it (`Ctrl+C`, or `stop` / `exit` / `done` / `quit`)
 
-   Poll workers sleep 300s between checks and can run for 30+ minutes, so do not set a timeout on them.
+   Each poll is a background command, not an LLM agent, so waiting costs no tokens. It sleeps 300s between checks and can run for 30+ minutes.
 
    > **Tip:** The loop can run for a long time while waiting for new bot comments. See [Running Background Agents and Scheduled Tasks](async-agents-and-cron.html) for details on monitoring long-running background work.
 
@@ -90,7 +90,7 @@ Run this inside Pi to start the automatic loop for the current PR. It watches bo
 
 6. **Let the loop re-check after each push**
 
-   After Pi fixes comments and pushes a follow-up commit, it re-spawns the poll for that source. With both flags on, it spawns two parallel workers and processes whichever returns first. For Qodo, that includes follow-up responses on sticky findings and a `qodo_cleanup_response` block whose items must all be addressed; for CodeRabbit, it includes re-triggered review cycles after cooldowns or pauses.
+   After Pi fixes comments and pushes a follow-up commit, it starts the poll for that source again. With both flags on, it runs two polls in parallel and processes whichever returns first. For Qodo, that includes follow-up responses on sticky findings and a `qodo_cleanup_response` block whose items must all be addressed; for CodeRabbit, it includes re-triggered review cycles after cooldowns or pauses.
 
 7. **Check progress without disturbing the loop**
 
@@ -189,7 +189,7 @@ Auto mode exits only on these conditions (`prompts/review-handler.md`, Phase 9c)
 
 1. Every auto-approved reviewer returns `"approved": true` from `reviews poll` (in dual-mode `--autorabbit --autoqodo`, once Qodo approves at exact HEAD, a fresh review
    fetch has `0` actionable CodeRabbit findings, unresolved threads == `0`, `coderabbit check` confirms rate-limited at exact HEAD, and GitHub is not `BLOCKED`, a
-   rate-limited CodeRabbit worker either already exited early via `--no-wait-rate-limit` or is killed and waived).
+   rate-limited CodeRabbit poll either already exited early via `--no-wait-rate-limit` or is killed and waived).
 2. Standalone `--autorabbit --no-wait-rate-limit` receives `"rate_limited": true` from `reviews poll --source coderabbit --exit-on-rate-limit`.
 3. Dual-mode `--autorabbit --autoqodo --no-wait-rate-limit` exits with an explicit non-waived failure when CodeRabbit retired on rate limit and a non-recoverable waiver
    check fails at current HEAD.
@@ -208,7 +208,7 @@ A failing command, a reviewer that stays quiet, or "all comments addressed" are 
   This waits out the cooldown and re-triggers the review on the current PR. If you do not want to wait out the cooldown, pass `--no-wait-rate-limit` to `/review-handler
   --autorabbit` or `/review-handler --autorabbit --autoqodo` (which passes `--exit-on-rate-limit` to `uvx myk-pi-tools@latest reviews poll --source coderabbit`). In standalone mode, it
   exits cleanly when rate-limited; in dual mode, CodeRabbit exits early while `--source qodo` continues and exits cleanly once Qodo approves at exact HEAD with zero open
-  threads and GitHub is not `BLOCKED` (if you omit `--no-wait-rate-limit` in dual mode, a sleeping rate-limited CodeRabbit worker is still waived and killed once those same
+  threads and GitHub is not `BLOCKED` (if you omit `--no-wait-rate-limit` in dual mode, a sleeping rate-limited CodeRabbit poll is still waived and killed once those same
   checks pass).
 
 - **CodeRabbit pauses after too many reviewed commits:** add this to `.coderabbit.yaml`:

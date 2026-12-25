@@ -77,6 +77,21 @@ def _load_reviews_data(pr_number: str, output_dir: str, data: dict[str, Any] | N
         return None
 
 
+def _print_result(result: dict[str, Any], *, brief: bool) -> None:
+    """Print the poll result: all of it, or only what a caller needs to decide what to do next."""
+    if brief:
+        result = {
+            "approved": result.get("approved"),
+            "json_path": result.get("metadata", {}).get("json_path"),
+            "actionable": {
+                source: sum(not c.get("is_auto_skipped") for c in result.get(source, []))
+                for source in ("human", "qodo", "coderabbit")
+            },
+            **{key: result[key] for key in ("qodo_cli_state", "qodo_cleanup_response") if result.get(key)},
+        }
+    print(json.dumps(result, separators=(",", ":")))
+
+
 def _print_poll_summary(pr_number: str, output_dir: str, data: dict[str, Any] | None = None) -> None:
     """Print a summary line showing total/new/skipped counts after fetch."""
     loaded = _load_reviews_data(pr_number, output_dir, data)
@@ -236,7 +251,9 @@ def _request_qodo_sticky_cleanup(owner: str, repo: str, pr_number: str) -> str:
     )
 
 
-def _run_qodo_poll(review_url: str, owner: str, repo: str, pr_number: str, output_dir: str) -> int:
+def _run_qodo_poll(
+    review_url: str, owner: str, repo: str, pr_number: str, output_dir: str, *, brief: bool = False
+) -> int:
     """Poll for Qodo reviews in a loop until approved or new comments.
 
     Flow per cycle:
@@ -410,7 +427,7 @@ def _run_qodo_poll(review_url: str, owner: str, repo: str, pr_number: str, outpu
         indent=2,
         prefix=f"pr-{_result['metadata']['pr_number']}-reviews.json.",
     )
-    print(json.dumps(_result, separators=(",", ":")))
+    _print_result(_result, brief=brief)
     return 0
 
 
@@ -437,6 +454,7 @@ def _emit_approval_if_ready(
     output_dir: str,
     *,
     summary_comment: tuple[int | None, str | None, str | None, str] | None = None,
+    brief: bool = False,
 ) -> tuple[bool, tuple[int | None, str | None, str | None, str] | None]:
     """Check CodeRabbit approval (optionally reusing ``summary_comment``) and emit JSON if ready.
 
@@ -456,7 +474,7 @@ def _emit_approval_if_ready(
         approval_data = _run_fetch_quiet(review_url, output_dir=output_dir)
     if isinstance(approval_data, dict):
         approval_data["approved"] = True
-        print(json.dumps(approval_data, separators=(",", ":")))
+        _print_result(approval_data, brief=brief)
         return True, summary_comment
     print_stderr("[poll] Warning: approval detected but fetch failed — will retry next cycle")
     return False, summary_comment
@@ -468,6 +486,7 @@ def run(
     *,
     output_dir: str,
     exit_on_rate_limit: bool = False,
+    brief: bool = False,
 ) -> int:
     """Poll for reviews in a loop until approval or new comments.
 
@@ -485,7 +504,7 @@ def run(
     owner, repo, pr_number = get_pr_info(review_url)
 
     if source == "qodo":
-        return _run_qodo_poll(review_url, owner, repo, pr_number, output_dir)
+        return _run_qodo_poll(review_url, owner, repo, pr_number, output_dir, brief=brief)
 
     # CodeRabbit poll (source == "coderabbit" or "all")
     owner_repo = f"{owner}/{repo}"
@@ -499,7 +518,7 @@ def run(
 
         # Step 2: Check if CodeRabbit approved
         log.debug("[poll] Checking CodeRabbit approval...")
-        emitted, _ = _emit_approval_if_ready(owner_repo, pr_num_int, review_url, output_dir)
+        emitted, _ = _emit_approval_if_ready(owner_repo, pr_num_int, review_url, output_dir, brief=brief)
         if emitted:
             return 0
 
@@ -516,7 +535,7 @@ def run(
             if has_actionable:
                 fetch_result["approved"] = False
                 print_stderr("[poll] Found actionable comments.")
-                print(json.dumps(fetch_result, separators=(",", ":")))
+                _print_result(fetch_result, brief=brief)
                 return 0
             log.debug("[poll] All fetched comments are auto-skipped (previously addressed). No new comments.")
         else:
@@ -613,7 +632,7 @@ def run(
 
             # Step 5: Check approval again after trigger (new review might approve)
             log.debug("[poll] Re-checking approval after rate limit trigger...")
-            emitted, _ = _emit_approval_if_ready(owner_repo, pr_num_int, review_url, output_dir)
+            emitted, _ = _emit_approval_if_ready(owner_repo, pr_num_int, review_url, output_dir, brief=brief)
             if emitted:
                 return 0
         else:
@@ -657,7 +676,9 @@ def run(
 
                         # Re-check approval after resume (CodeRabbit may immediately approve)
                         log.debug("[poll] Re-checking approval after resume trigger...")
-                        emitted, _ = _emit_approval_if_ready(owner_repo, pr_num_int, review_url, output_dir)
+                        emitted, _ = _emit_approval_if_ready(
+                            owner_repo, pr_num_int, review_url, output_dir, brief=brief
+                        )
                         if emitted:
                             return 0
                     else:

@@ -178,6 +178,7 @@ Polls for new review activity until actionable feedback or approval is detected.
 | `--source` | String | `coderabbit` | Reviewer source to poll: `coderabbit` or `qodo`. |
 | `--output-dir` | String | `(required)` | Directory for the review JSON file. |
 | `--exit-on-rate-limit` | Flag | `false` | For `coderabbit`, exit `0` with `{"approved":false,"rate_limited":true,...}` JSON instead of sleeping when rate-limited (actionable comments still take precedence). |
+| `--brief` | Flag | `false` | Print only `approved`, `json_path`, the number of `actionable` comments per source and the Qodo state, instead of every comment. |
 
 ```bash
 # Poll CodeRabbit

@@ -23,7 +23,9 @@ import {
 } from "../shared/model-fallback.js";
 import { publishedWsHubClient } from "../shared/session-bridge.js";
 import { DEFAULT_PI_WS_PORT } from "../shared/ws-hub-protocol.js";
+import { isProcessAlive } from "./async-kill-signal.js";
 import { extractAsyncFallbackOutput } from "./async-status-parse.js";
+import { commandOutputPath, runShellCommand } from "./background-command.js";
 import { archiveReviewerOutput } from "./reviewer-output-archive.js";
 import { createModelUsageAccumulator } from "./usage-recording.js";
 
@@ -91,6 +93,10 @@ interface RunConfig {
   piSessionId?: string | null;
   piCommand: string;
   piArgs: string[];
+  /** Run this shell command instead of a Pi agent. */
+  command?: string;
+  /** Pid of the Pi that waits for the command. */
+  parentPid?: number;
   /** Provider of `model`, for the fallback note. */
   provider?: string;
   /** Models to start the job on, in order, when its own model does not work (#2107). */
@@ -344,8 +350,29 @@ async function run(config: RunConfig): Promise<void> {
     });
   });
 
-  let exitCode: number | null;
-  for (;;) {
+  let exitCode: number | null = null;
+  if (config.command !== undefined) {
+    const result = await runShellCommand({
+      command: config.command,
+      cwd: config.cwd,
+      outputPath: commandOutputPath(config.workerDir),
+      parentPid: config.parentPid,
+      onSpawn: (pid) => {
+        status.childPid = pid;
+        writeJson(statusPath, status);
+      },
+      // The live views, the kill path and PiDash read a job's log as agent events.
+      onText: (text) => {
+        const ev = { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: text } };
+        outputStream.write(`${JSON.stringify(ev)}\n`);
+        lineCount++;
+        sendRuntimeAsyncEvent("async.event", { id: config.id, event: ev });
+      },
+    }, { spawn, isAlive: isProcessAlive });
+    exitCode = result.exitCode;
+    finalOutput = result.output;
+  }
+  while (config.command === undefined) {
     const attempt: { proc?: ChildProcess; stderr: string } = { stderr: "" };
     const next = fallbackModels[0];
     const watch = new JobAttemptWatch({
