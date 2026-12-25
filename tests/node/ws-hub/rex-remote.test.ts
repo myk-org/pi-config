@@ -311,6 +311,7 @@ describe("both-ends Rex detection", () => {
     ["an SSH connection timeout", { exitCode: 1, stderr: "ssh: connect to host 10.0.0.42 port 22: Connection timed out" }],
     ["a refused SSH connection", { exitCode: 1, stderr: "ssh: connect to host 10.0.0.42 port 22: Connection refused" }],
     ["an unknown host", { exitCode: 1, stderr: "ssh: Could not resolve hostname gpu-box: Name or service not known" }],
+    ["an unknown host key", { exitCode: 1, stderr: "Host key verification failed." }],
     ["a rejected SSH login", { exitCode: 1, stderr: "dev@10.0.0.42: Permission denied (publickey)." }],
   ] as const) {
     it(`reports ${label} as an unreachable machine, not as a missing Rex server (#2136)`, async () => {
@@ -320,7 +321,7 @@ describe("both-ends Rex detection", () => {
       assert.equal(res.ok, false);
       assert.equal(res.remoteOk, false);
       assert.equal(res.missing, "none");
-      assert.match(res.error ?? "", /Could not reach .*ssh:\/\/dev@10\.0\.0\.42/);
+      assert.match(res.error ?? "", /(?:Could not reach|SSH login failed on) .*ssh:\/\/dev@10\.0\.0\.42/);
       assert.ok(res.error?.includes(failure.stderr));
       assert.doesNotMatch(res.error ?? "", /BOTH ends|rex server install/);
 
@@ -1958,11 +1959,10 @@ describe("Rex hardening helpers", () => {
     const base = { envFile: "/tmp/peer.env", workspaceDir: "/tmp/ws", askpassPath: "/tmp/askpass.sh", httpsUrl: "https://github.com/example-org/example-repo.git" };
     const headSha = "deadbeef";
     const onBranch = buildRemoteGitCloneScript({ ...base, branch: "feature", headSha });
-    const lines = onBranch.split("\n");
-    const fetch = lines.findIndex((l) => l.includes("fetch --depth 1 origin 'deadbeef'"));
-    assert.match(lines[fetch]!, new RegExp(`\\|\\| exit ${REMOTE_COMMIT_MISSING_EXIT_CODE}$`));
-    assert.match(lines[fetch + 1]!, /checkout -f -B 'feature' 'deadbeef'$/);
-    assert.ok(lines.slice(fetch).every((l) => !l.includes("git clone")), "the commit is set after the clone");
+    const pin = onBranch.slice(onBranch.lastIndexOf("git clone"));
+    assert.match(pin, /fetch --depth 1 origin 'deadbeef'/, "the commit is set after the clone");
+    assert.match(pin, new RegExp(`"not our ref".*exit ${REMOTE_COMMIT_MISSING_EXIT_CODE}`));
+    assert.match(pin, /checkout -f -B 'feature' 'deadbeef'$/m);
 
     assert.match(buildRemoteGitCloneScript({ ...base, branch: null, headSha }), /checkout -f --detach 'deadbeef'$/m);
     assert.doesNotMatch(buildRemoteGitCloneScript({ ...base, branch: "feature" }), /deadbeef|exit 65/);

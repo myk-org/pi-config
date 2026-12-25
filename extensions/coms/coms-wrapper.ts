@@ -5280,15 +5280,6 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 pendingSpawnToken = runtime.markPendingSpawnedPeer(resolvedProject, trimmedName, { instanceId: spawnInstanceId });
             }
             const child = spawnProcessFn(plan.command[0]!, plan.command.slice(1), { detached: true, stdio: "ignore", env });
-            const instanceId = env.PI_COMS_SPAWN_INSTANCE_ID;
-            const stopUnregisteredChild = async (): Promise<void> => {
-                const rows = await fetchHubRows(resolvedProject).catch(() => null);
-                if (rows?.some((row) => row.instanceId === instanceId)) return;
-                log.info("coms_peer_spawn_cancelled", { cname: trimmedName, project: resolvedProject, launched: true, pid: child.pid ?? null });
-                // Only our own supervisor: it stops its peer and container. Never a peer that had this name before.
-                child.kill("SIGTERM");
-            };
-            if (shouldWakeOnJoin) params.signal?.addEventListener("abort", () => void stopUnregisteredChild(), { once: true });
             const clearedWaitEntry = peerSlotWaitlist.markSpawnSucceeded(trimmedName, resolvedProject);
             child.on("error", (error: unknown) => {
                 releaseSpawnSlot();

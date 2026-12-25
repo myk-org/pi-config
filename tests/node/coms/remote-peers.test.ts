@@ -606,6 +606,7 @@ describe("spawnRemoteSupervisedPeer cancel & commit pinning (#2136)", () => {
     const calls: CapturedRexCall[] = [];
     const inner = makeRexRunner("/home/worker", calls);
     const records: Array<Record<string, unknown>> = [];
+    const stopped: unknown[] = [];
     const revoked: string[] = [];
     let exitCode = 0;
     const runRex: RexRunner = async (bin, args, opts) => {
@@ -632,6 +633,10 @@ describe("spawnRemoteSupervisedPeer cancel & commit pinning (#2136)", () => {
             records.push({ ...record });
             return true;
           },
+          markSupervisionStopped: async (params) => {
+            stopped.push(params);
+            return true;
+          },
           ...deps,
         },
       }),
@@ -640,9 +645,10 @@ describe("spawnRemoteSupervisedPeer cancel & commit pinning (#2136)", () => {
     return {
       result,
       records,
+      stopped,
       revoked,
       launched: scripts.some((s) => s.includes("podman run -d")),
-      removedContainer: scripts.some((s) => s.startsWith("podman rm -f -- ")),
+      removedContainer: scripts.some((s) => s.includes("podman rm -f -- ") && !s.includes("podman run -d")),
       cleanup: scripts.at(-1) ?? "",
       calls,
     };
@@ -711,8 +717,13 @@ describe("spawnRemoteSupervisedPeer cancel & commit pinning (#2136)", () => {
       assert.equal(run.launched, true);
       assert.equal(run.removedContainer, true);
       assert.deepEqual(run.revoked, ["tok_test_1"]);
-      assert.equal(records.length, when === "record" ? 2 : 0);
-      if (when === "record") assert.ok(records[1]!.stoppedAt, "the hub record must not stay active");
+      assert.equal(records.length, when === "record" ? 1 : 0);
+      if (when === "record") {
+        const { cname, project, rexBlockId } = records[0]!;
+        assert.deepEqual(run.stopped, [{ name: cname, project, expectedRexBlockId: rexBlockId }], "only our own record is closed");
+      }
+      const removal = run.calls.map((c) => c.stdinData).find((s) => s.startsWith("OWNER="))!;
+      assert.match(removal, /\.peer-owner.* && exit 0; podman rm -f -- /, "a newer peer's container is kept");
     }
   });
 

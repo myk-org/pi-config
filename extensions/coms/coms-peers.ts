@@ -2542,7 +2542,14 @@ export function buildRemoteGitCloneScript(opts: RemoteGitCloneScriptOptions): st
   const sha = opts.headSha ? shellQuotePosix(opts.headSha) : "";
   const pinCommitLines = sha
     ? [
-        `[ "$(git -C ${ws} rev-parse HEAD)" = ${sha} ] || git -C ${ws} fetch --depth 1 origin ${sha} || exit ${REMOTE_COMMIT_MISSING_EXIT_CODE}`,
+        `if [ "$(git -C ${ws} rev-parse HEAD)" != ${sha} ]; then`,
+        `  FETCH_ERR=$(LC_ALL=C git -C ${ws} fetch --depth 1 origin ${sha} 2>&1) || {`,
+        `    printf '%s\\n' "$FETCH_ERR" >&2`,
+        // Only this answer means that origin lacks the commit. A timeout or a refused login does not.
+        `    case "$FETCH_ERR" in *"not our ref"*) exit ${REMOTE_COMMIT_MISSING_EXIT_CODE} ;; esac`,
+        "    exit 1",
+        "  }",
+        "fi",
         `git -C ${ws} checkout -f ${branch ? `-B ${quotedBranch}` : "--detach"} ${sha}`,
       ]
     : [];
@@ -2613,6 +2620,7 @@ export interface SpawnRemotePeerArgs {
     startRexForward?: typeof startRexForwardShare;
     resolveTargetPeerImage?: typeof resolveTargetPeerImageAsync;
     upsertSupervision?: (record: SupervisionRecord) => Promise<boolean> | boolean;
+    markSupervisionStopped?: typeof markWsHubSupervisionStopped;
     piConfigDir?: string;
     syncPiConfig?: typeof syncRemotePiConfigViaRex;
     resolveGitIdentity?: (cwd: string) => HostGitIdentity;
@@ -3443,7 +3451,12 @@ async function spawnRemotePeerViaRex(
     if (!persisted) {
       throw new Error("Failed to persist remote peer supervision record to pi-ws-server");
     }
-    retireSupervision = async () => upsertSupervision({ ...supervisionRecord, stoppedAt: new Date().toISOString() });
+    // By block id, so the record of a peer that took over this name stays as it is.
+    retireSupervision = () =>
+      (args.deps?.markSupervisionStopped ?? markWsHubSupervisionStopped)(
+        { name: cname, project, expectedRexBlockId: runRes.blockId },
+        { wsHubUrl: args.localHubHttpBaseUrl },
+      );
     throwIfCancelled();
 
     remotePeerLog.info("remote_peer_spawned_rex", {
@@ -3487,9 +3500,15 @@ async function spawnRemotePeerViaRex(
     let containerRemovedOrGone = true;
     if (launchedContainerName && isValidPeerContainerName(launchedContainerName)) {
       const quotedLaunchedContainer = shellQuotePosix(launchedContainerName);
+      // A newer spawn with the same name writes its own id here first. Its container is not ours to remove.
+      const ownerBase = validateRemotePeerBaseDir(absRemoteBase);
+      const notOurs =
+        ownerBase && spawnInstanceId
+          ? `OWNER=$(cat ${shellQuotePosix(`${ownerBase}/.peer-owner`)} 2>/dev/null || true); [ -n "$OWNER" ] && [ "$OWNER" != ${shellQuotePosix(spawnInstanceId)} ] && exit 0; `
+          : "";
       const rmRes = await rexExecScript(
         machine,
-        `podman rm -f -- ${quotedLaunchedContainer} >/dev/null 2>&1 || ! podman inspect -f "{{.Id}}" -- ${quotedLaunchedContainer} >/dev/null 2>&1`,
+        `${notOurs}podman rm -f -- ${quotedLaunchedContainer} >/dev/null 2>&1 || ! podman inspect -f "{{.Id}}" -- ${quotedLaunchedContainer} >/dev/null 2>&1`,
         { label: "cleanup-container", captureOutput: false },
         rexDeps,
       ).catch(() => ({ ok: false }));

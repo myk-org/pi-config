@@ -512,19 +512,24 @@ export function classifyRexMissingEnds(localOk: boolean, remoteOk: boolean | nul
 }
 
 const SSH_UNREACHABLE_RE =
-  /timed?[\s-]*out|ETIMEDOUT|connect to host \S+ port \d+|could not resolve hostname|no route to host|host is down|network is unreachable|host key verification failed|permission denied \([^)]*(?:publickey|password|keyboard-interactive|gssapi)/i;
+  /timed?[\s-]*out|ETIMEDOUT|connect to host \S+ port \d+|could not resolve hostname|no route to host|host is down|network is unreachable/i;
+/** The machine answered, but SSH did not let us in. */
+const SSH_LOGIN_RE = /host key verification failed|permission denied \([^)]*(?:publickey|password|keyboard-interactive|gssapi)/i;
 
 /** True when a failed Rex call never got to the machine, so it says nothing about Rex being installed there. */
 function isMachineUnreachable(res: { exitCode: number; stderr: string }): boolean {
-  return res.exitCode === 124 || SSH_UNREACHABLE_RE.test(res.stderr);
+  return res.exitCode === 124 || SSH_UNREACHABLE_RE.test(res.stderr) || SSH_LOGIN_RE.test(res.stderr);
 }
 
 function formatMachineUnreachableMessage(target: string, res: { command: string; exitCode: number; stderr: string }): string {
+  const isLoginFailure = SSH_LOGIN_RE.test(res.stderr);
   return [
-    `Could not reach the machine at ${target} (exit ${res.exitCode}).`,
+    `${isLoginFailure ? "SSH login failed on" : "Could not reach"} the machine at ${target} (exit ${res.exitCode}).`,
     `Command: ${res.command}`,
     ...(res.stderr.trim() ? [`Stderr: ${res.stderr.trim().slice(0, 600)}`] : []),
-    "Check that the machine is on and that SSH to it works, then try again.",
+    isLoginFailure
+      ? "Check the SSH key, the user and the known host key of the machine, then try again."
+      : "Check that the machine is on and that SSH to it works, then try again.",
   ].join("\n");
 }
 

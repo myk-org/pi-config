@@ -659,22 +659,15 @@ describe("coms_peer_spawn mechanical placement, spillover & explicit override (#
       await assertNoSlots();
     });
 
-    it("stops a started local peer that has not registered yet", async () => {
+    it("leaves a peer alone that was already reported as started", async () => {
       const h = await setupSpawnHarness({ localMax: 2, placementPreference: "local", remoteMachinesEnabled: false, machines: [], startHub: false });
       const ac = new AbortController();
       const res = await h.spawnTool.execute("id", { cname: "p1", cwd: h.repoDir }, ac.signal);
       assert.equal(res.details.ok, true);
       const child = h.localChildren.get("p1") as any;
-      const signals: string[] = [];
-      child.kill = (sig: string) => {
-        signals.push(sig);
-        child.emit("exit", null, sig);
-        return true;
-      };
+      child.kill = () => assert.fail("stopped");
       ac.abort();
-      await waitFor(() => signals.length === 1);
-      assert.deepEqual(signals, ["SIGTERM"]);
-      await assertNoSlots();
+      await new Promise((r) => setTimeout(r, 30));
     });
 
     it("passes the signal to a remote spawn, frees its slot and does not fall back to local", async () => {

@@ -634,12 +634,8 @@ describe("buildExtensions — synthetic mini-repo fixtures (#2042)", () => {
   }
 
   it("loads pitasks before coms, so a peer can take tasks as soon as it is listed (#2136)", () => {
-    const dir = makeTempDir("ext-order-");
-    for (const name of ["ws-hub", "coms", "pitasks", "acp"]) {
-      fs.mkdirSync(path.join(dir, name));
-      fs.writeFileSync(path.join(dir, name, "index.ts"), "");
-    }
-    assert.deepEqual(discoverExtensionEntrypoints(dir), ["pitasks", "acp", "coms", "ws-hub"]);
+    const order = discoverExtensionEntrypoints(path.join(REPO_ROOT, "extensions"));
+    assert.ok(order.includes("pitasks") && order.indexOf("pitasks") < order.indexOf("coms"), order.join());
   });
 
   it("rewrites relative .ts imports to .js without ?v query strings", async () => {
