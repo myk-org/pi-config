@@ -203,7 +203,8 @@ export function createRequestHandler(
       // POST /sessions
       if (method === "POST" && url === "/sessions") {
         const body = await parseBody(req);
-        const { provider, model, system_prompt, cwd, custom_tools, tools, agent_dir, api_key, backup_models, thinking_level } = body;
+        // A body that is not an object has none of the required fields and is rejected below.
+        const { provider, model, system_prompt, cwd, custom_tools, tools, agent_dir, api_key, backup_models, thinking_level } = body ?? {};
         const rejectValidation = (
           field: string,
           error: string,

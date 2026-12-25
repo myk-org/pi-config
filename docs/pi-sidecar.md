@@ -253,7 +253,7 @@ result = await call_ai_once(
 | `http` field | Type | Default | Effect |
 | :--- | :--- | :--- | :--- |
 | `method` | `GET` \| `POST` \| `PUT` \| `DELETE` \| `PATCH` | (required) | HTTP method |
-| `url` | string | (required) | URL template with `{params}` |
+| `url` | string | (required) | URL template with `{params}`. Values are URL-encoded; `.` and `..` as a path part are refused |
 | `headers` | object | — | Header templates |
 | `query_params` / `queryParams` | object | — | Query templates |
 | `body_template` / `bodyTemplate` | object \| string | — | Body template |

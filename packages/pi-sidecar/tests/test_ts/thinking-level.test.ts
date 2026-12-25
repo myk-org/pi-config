@@ -42,6 +42,18 @@ function makeInMemoryHandler(runtime: InMemoryProviderRuntime): {
 }
 
 describe("POST /sessions thinking_level validation & clamping (in-memory)", () => {
+  it("rejects a body that is not an object with 400", async () => {
+    const { store, handler } = makeInMemoryHandler(new InMemoryProviderRuntime({ ready: true }));
+    try {
+      for (const body of ["null", "[]", "5"]) {
+        const res = await invoke(handler, { method: "POST", url: "/sessions", headers: { "content-type": "application/json" }, body });
+        assert.equal(res.status, 400, body);
+      }
+    } finally {
+      await store.disposeAll();
+    }
+  });
+
   it("defaults thinking_level to 'off' when omitted", async () => {
     const runtime = new InMemoryProviderRuntime({
       ready: true,

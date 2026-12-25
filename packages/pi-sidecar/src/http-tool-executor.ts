@@ -36,25 +36,46 @@ export function normalizeHttpToolConfig(raw: Record<string, any>): HttpToolConfi
  */
 export function interpolate(template: string, params: Record<string, any>): string {
   return template.replace(/\{(\w+)\}/g, (match, key) => {
-    if (key in params) {
-      const value = params[key];
-      return typeof value === "string" ? value : JSON.stringify(value);
-    }
-    return match;
+    // A param that is missing or undefined keeps its placeholder.
+    const value = Object.hasOwn(params, key) ? params[key] : undefined;
+    return value === undefined ? match : paramText(value);
   });
+}
+
+function paramText(value: unknown): string {
+  return typeof value === "string" ? value : JSON.stringify(value) ?? "";
+}
+
+/** Apply `encode` to the text form of every param that has a value. */
+function encodeParams(params: Record<string, any>, encode: (text: string) => string): Record<string, string> {
+  const encoded: Record<string, string> = Object.create(null);
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined) encoded[key] = encode(paramText(value));
+  }
+  return encoded;
+}
+
+/**
+ * True when a param turned a path segment into `.` or `..`. URL parsing resolves those even
+ * when percent-encoded, so encoding cannot stop them from changing the called path.
+ * Encoded values never contain `/`, `?` or `#`, so segments line up with the template.
+ */
+function hasInjectedDotSegment(urlTemplate: string, url: string): boolean {
+  const segments = (value: string) => value.split(/[?#]/, 1)[0].split("/");
+  const template = segments(urlTemplate);
+  return segments(url).some((segment, i) => segment !== template[i] && /^(?:\.|%2e){1,2}$/i.test(segment));
 }
 
 /**
  * Build the full URL with interpolated path and query parameters.
  * Path segment values are URI-encoded to prevent SSRF / path traversal.
+ * Throws when a value would still change the path.
  */
 function buildUrl(urlTemplate: string, queryParams: Record<string, string> | undefined, params: Record<string, any>): string {
-  // URI-encode string param values before interpolating into the URL path
-  const encodedParams: Record<string, any> = {};
-  for (const [k, v] of Object.entries(params)) {
-    encodedParams[k] = typeof v === "string" ? encodeURIComponent(v) : v;
+  const url = interpolate(urlTemplate, encodeParams(params, encodeURIComponent));
+  if (hasInjectedDotSegment(urlTemplate, url)) {
+    throw new Error("a parameter used in the URL path must not be '.' or '..'");
   }
-  const url = interpolate(urlTemplate, encodedParams);
 
   if (!queryParams || Object.keys(queryParams).length === 0) {
     return url;
@@ -92,8 +113,8 @@ function buildHeaders(headersTemplate: Record<string, string> | undefined, param
  * Build the request body from a body template.
  * - If the template is a string, interpolate directly.
  * - If it's an object, JSON.stringify then interpolate placeholders.
- *   String param values are JSON-escaped before interpolation to prevent
- *   JSON injection (e.g. quotes in values breaking the JSON structure).
+ *   Param values are JSON-escaped before interpolation to prevent JSON
+ *   injection (e.g. quotes in values breaking the JSON structure).
  */
 function buildBody(bodyTemplate: Record<string, any> | string | undefined, params: Record<string, any>): string | undefined {
   if (bodyTemplate === undefined) return undefined;
@@ -102,13 +123,8 @@ function buildBody(bodyTemplate: Record<string, any> | string | undefined, param
     return interpolate(bodyTemplate, params);
   }
 
-  // Object template: JSON-escape string values to prevent injection
-  const escapedParams: Record<string, any> = {};
-  for (const [k, v] of Object.entries(params)) {
-    escapedParams[k] = typeof v === "string" ? JSON.stringify(v).slice(1, -1) : v;
-  }
   const jsonString = JSON.stringify(bodyTemplate);
-  return interpolate(jsonString, escapedParams);
+  return interpolate(jsonString, encodeParams(params, (text) => JSON.stringify(text).slice(1, -1)));
 }
 
 /**

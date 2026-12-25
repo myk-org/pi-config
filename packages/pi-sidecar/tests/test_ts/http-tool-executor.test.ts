@@ -18,6 +18,7 @@ describe("interpolate", () => {
   it("leaves unmatched placeholders as-is and stringifies non-string values", () => {
     assert.equal(interpolate("{known} and {unknown}", { known: "yes" }), "yes and {unknown}");
     assert.equal(interpolate("{a} {b}", {}), "{a} {b}");
+    assert.equal(interpolate("{a} {constructor}", { a: undefined }), "{a} {constructor}");
     assert.equal(interpolate("count={n}", { n: 42 }), "count=42");
     assert.equal(interpolate("data={obj}", { obj: { key: "val" } }), 'data={"key":"val"}');
   });
@@ -245,6 +246,18 @@ describe("createHttpToolExecutor", () => {
     assert.ok(url.includes("%2Fbaz"), `URL should encode slashes: ${url}`);
   });
 
+  it("keeps list, object and dot values from changing the called path", async () => {
+    mockFetch("ok");
+    const executor = createHttpToolExecutor({ method: "GET", url: "https://api.example.com/v1/items/{id}/details" });
+    for (const id of [["/../../../admin?"], { a: "/../../../admin" }]) await executor({ id });
+    for (const { arguments: [url] } of (globalThis.fetch as any).mock.calls) assert.match(new URL(url).pathname, /^\/v1\/items\/[^/]+\/details$/);
+
+    for (const id of [".", ".."]) assert.match(await executor({ id }), /must not be '\.' or '\.\.'/);
+    const split = createHttpToolExecutor({ method: "GET", url: "https://api.example.com/v1/{a}{b}" });
+    assert.match(await split({ a: ".", b: "." }), /must not be/);
+    assert.equal((globalThis.fetch as any).mock.callCount(), 2);
+  });
+
   // -- Security: CRLF header injection prevention --
 
   it("strips CR/LF from interpolated header values", async () => {
@@ -286,6 +299,8 @@ describe("createHttpToolExecutor", () => {
     });
     await tricky({ filePath: 'C:\\Users\\test\t"hello"\nnewline' });
     assert.equal(JSON.parse(getFetchCall(1).options.body).path, 'C:\\Users\\test\t"hello"\nnewline');
+    await tricky({ filePath: { name: "a" } });
+    assert.equal(JSON.parse(getFetchCall(2).options.body).path, '{"name":"a"}');
   });
 
   // -- Security: URL scheme validation --
