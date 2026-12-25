@@ -4,6 +4,7 @@
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -354,14 +355,19 @@ describe("syncRemotePodmanImageViaRex (#1930)", () => {
     assert.equal(loaded["box-b"]?.syncState, "missing");
   });
 
-  it("does not trust a sync that a stopped process left behind", () => {
-    const statusDir = makeTmpDir("image-sync-abandoned-");
-    const syncing = (minutesAgo: number) =>
-      ({ targetImage: null, imagePresent: null, syncState: "syncing", lastCheckedAt: new Date(Date.now() - minutesAgo * 60_000).toISOString() }) as const;
-    updateRemoteMachineImageStatus("box-a", syncing(30), statusDir);
-    updateRemoteMachineImageStatus("box-b", syncing(90), statusDir);
-    const loaded = readRemoteMachineImageStatuses(statusDir);
-    assert.deepEqual([loaded["box-a"]?.syncState, loaded["box-b"]?.syncState], ["syncing", "error"]);
+  it("does not trust a sync that a stopped process left behind", (t) => {
+    const minutesAgo: Record<string, number> = { "box-a.json": 30, "box-b.json": 90 };
+    t.mock.method(fs, "readdirSync", () => Object.keys(minutesAgo).map((name) => ({ name, isFile: () => true })));
+    t.mock.method(fs, "readFileSync", (file: string) =>
+      JSON.stringify({ syncState: "syncing", lastCheckedAt: new Date(Date.now() - minutesAgo[path.basename(file)]! * 60_000).toISOString() }));
+    syncBuiltinESMExports();
+    try {
+      const loaded = readRemoteMachineImageStatuses("/home/dev/.pi/image-status");
+      assert.deepEqual([loaded["box-a"]?.syncState, loaded["box-b"]?.syncState], ["syncing", "error"]);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
   });
 });
 
