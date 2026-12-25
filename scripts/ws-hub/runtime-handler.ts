@@ -52,13 +52,14 @@ import {
   type PiClient,
 } from "../pidash-session-state.ts";
 import { createClaudeLimits, type PollClaudeUsage } from "./claude-limits.ts";
-import type {
-  WsHubConnectionMeta,
-  WsHubDomainHandler,
-  WsHubEventContext,
-  WsHubEventInput,
-  WsHubHttpContext,
-  WsHubRpcContext,
+import {
+  isSamePeerIdentity,
+  type WsHubConnectionMeta,
+  type WsHubDomainHandler,
+  type WsHubEventContext,
+  type WsHubEventInput,
+  type WsHubHttpContext,
+  type WsHubRpcContext,
 } from "./hub.ts";
 
 const log = createLogger("pi-ws-runtime");
@@ -422,6 +423,18 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
     const isSupervisedPeerHello = helloInfo?.session.supervised === true;
 
     if (parsed.type === "register") {
+      // The session id is only a claim: a peer with another identity (e.g. a sandboxed peer with its
+      // own token) must not take over a session whose peer is still connected.
+      const claimedSid = parsed.sessionId || `${parsed.pid}:${parsed.cwd}`;
+      const ownerPeerId = runtimeIdToPeerSession.get(claimedSid);
+      const ownerMeta = ownerPeerId === undefined ? undefined : peerHelloMeta.get(ownerPeerId)?.meta;
+      const ownMeta = helloInfo?.meta;
+      const mayTakeOver = ownMeta && ownerMeta &&
+        (isSamePeerIdentity(ownerMeta, ownMeta) || (ownerMeta.staticHubAuth === true && ownMeta.staticHubAuth === true));
+      if (ownerPeerId !== peerSessionId && ownerMeta && !mayTakeOver) {
+        log.warn("runtime_register_rejected_owned_session", { sessionId: claimedSid, peerSessionId, ownerPeerId });
+        return;
+      }
       const socketRef: PeerSocketRef = { connId, peerSessionId };
       peerSocketRefs.set(peerSessionId, socketRef);
 

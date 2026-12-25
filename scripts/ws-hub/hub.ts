@@ -308,20 +308,19 @@ function redactPayloadForRemote(payload: unknown): unknown {
   return changed ? next : payload;
 }
 
+/** True when both connections use the same token, or both are local ones without a token. */
+export function isSamePeerIdentity(existing: WsHubConnectionMeta, incoming: WsHubConnectionMeta): boolean {
+  if (existing.token && incoming.token) return existing.token.tokenId === incoming.token.tokenId;
+  const isLocal = (meta: WsHubConnectionMeta) => (meta.isLoopback ?? !meta.remoteCaller) && !meta.token;
+  return isLocal(existing) && isLocal(incoming);
+}
+
 function canReplaceExistingPeer(
   existing: PeerConn,
   incomingMeta: WsHubConnectionMeta,
   sessionId: string,
 ): boolean {
-  const existingToken = existing.meta.token ?? null;
-  const incomingToken = incomingMeta.token ?? null;
-  if (incomingToken?.sessionId === sessionId) return true;
-  if (existingToken && incomingToken && existingToken.tokenId === incomingToken.tokenId) {
-    return true;
-  }
-  const existingLoopback = (existing.meta.isLoopback ?? !existing.meta.remoteCaller) && !existingToken;
-  const incomingLoopback = (incomingMeta.isLoopback ?? !incomingMeta.remoteCaller) && !incomingToken;
-  return existingLoopback && incomingLoopback;
+  return incomingMeta.token?.sessionId === sessionId || isSamePeerIdentity(existing.meta, incomingMeta);
 }
 
 /**
