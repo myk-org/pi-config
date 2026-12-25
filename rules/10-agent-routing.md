@@ -3,6 +3,9 @@
 Route by **intent**, not tool (e.g. running Python tests → `test-runner`, writing unit tests → `test-automator`, editing Python prod code even via shell →
 `python-expert`).
 
+**Make small changes yourself** when `edit` is allowed and you already know the code: an agent has to read it all again. Delegate large or separate work, and
+work with a lot of output that you do not need to see.
+
 **Run ordinary `git` and `gh` commands yourself** (status, add, commit, push, branch, worktree, view or create a PR or issue). Delegate them only when the work
 needs many steps or a lot of output that you do not need to see.
 

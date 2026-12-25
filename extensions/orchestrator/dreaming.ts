@@ -27,7 +27,7 @@ const log = createLogger("dreaming");
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { getInternalOpsProvider } from "./async-capability.js";
 import type { ModelOverride } from "./model-tiers.js";
@@ -736,6 +736,8 @@ export function registerDreaming(
       usageKind?: "subagent" | "cron" | "dream";
       parentModelId?: string;
       parentProvider?: string;
+      parentModel?: ExtensionContext["model"];
+      modelRegistry?: ExtensionContext["modelRegistry"];
       onComplete?: (result?: { text: string; isError: boolean }) => void;
     },
   ) => { id: string; error?: string },
@@ -748,6 +750,8 @@ export function registerDreaming(
   let enabledOverride: boolean | null = null;
   let lastCwd = "";
   let lastCtx: any = null;
+  /** Taken when a dream starts: at quit the async module has already dropped the session. */
+  let sessionModels: { parentModel?: ExtensionContext["model"]; modelRegistry?: ExtensionContext["modelRegistry"] } = {};
 
   function isAutoDreamEnabled(cwd: string): boolean {
     if (enabledOverride !== null) return enabledOverride;
@@ -828,6 +832,7 @@ export function registerDreaming(
         name: "Dream",
         usageKind: "dream",
         explicit: internalOps ?? { tier: "low" },
+        ...sessionModels,
         onComplete: (result?: { text: string; isError: boolean }) => {
           if (!dreamId || currentDreamId === dreamId) {
             dreamInFlight = false;
@@ -1010,6 +1015,7 @@ export function registerDreaming(
     }
 
     dreamInFlight = true;
+    sessionModels = { parentModel: lastCtx?.model, modelRegistry: lastCtx?.modelRegistry };
     updateDreamStatus();
 
     if (runOpts?.force) {

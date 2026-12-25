@@ -135,6 +135,7 @@ function createDreamHarness(decisionOpts?: DecisionCallOptions, isThrowaway = (_
   };
   let tool: any = null;
   let spawnCount = 0;
+  let spawnOptions: any;
   const pi = {
     events,
     on: (event: string, fn: (...args: any[]) => any) => {
@@ -147,8 +148,9 @@ function createDreamHarness(decisionOpts?: DecisionCallOptions, isThrowaway = (_
 
   registerDreaming(
     pi,
-    () => {
+    (_agent, _task, _cwd, _agents, options) => {
       spawnCount += 1;
+      spawnOptions = options;
       return { id: `dream-${spawnCount}` };
     },
     { decisionOpts, isThrowaway },
@@ -159,6 +161,7 @@ function createDreamHarness(decisionOpts?: DecisionCallOptions, isThrowaway = (_
     events,
     handlers,
     spawns: () => spawnCount,
+    spawnOptions: () => spawnOptions,
   };
 }
 
@@ -505,11 +508,13 @@ describe("registerDreaming $0 idle skip (#1899)", () => {
     });
   });
 
-  it("runs a shutdown dream only in folders that stay", async () => {
+  it("runs a shutdown dream only in folders that stay, with the models of the ending session", async () => {
     assert.equal(isThrowawayFolder("/tmp/e2e/repo"), true);
     assert.equal(isThrowawayFolder("/home/dev/project/.pi/tmp/clone"), true);
     assert.equal(isThrowawayFolder("/home/dev/project"), false);
 
+    const model = { provider: "p", id: "m" };
+    const modelRegistry = {};
     await withoutHeadlessEnv(async () => {
       for (const throwaway of [true, false]) {
         const cwd = createTempRepo("dream-throwaway-");
@@ -519,10 +524,14 @@ describe("registerDreaming $0 idle skip (#1899)", () => {
         const harness = createDreamHarness(makeDecisionMock(0.95).decisionOpts(false), () => throwaway);
         harness.handlers.get("session_start")!(
           { reason: "startup" },
-          { cwd, mode: "interactive", sessionManager: { getSessionFile: () => sessionFile } },
+          { cwd, mode: "interactive", model, modelRegistry, sessionManager: { getSessionFile: () => sessionFile } },
         );
         harness.handlers.get("session_shutdown")!({ reason: "quit" });
         assert.equal(harness.spawns(), throwaway ? 0 : 1);
+        if (!throwaway) {
+          assert.equal(harness.spawnOptions().parentModel, model);
+          assert.equal(harness.spawnOptions().modelRegistry, modelRegistry);
+        }
       }
     });
   });
