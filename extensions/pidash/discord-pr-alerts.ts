@@ -22,7 +22,7 @@ import {
   resolveLocalProbeHost,
   resolveReachableUrl,
 } from "../shared/lan-host.ts";
-import { getSetting } from "../orchestrator/project-settings.ts";
+import { getSetting, resolveStatuspageBind } from "../orchestrator/project-settings.ts";
 import type { PersistedPrAlertRecord } from "../shared/chat/chat-state.ts";
 import { extractMentionUserIds } from "./discord-guild-channels.ts";
 
@@ -566,7 +566,7 @@ function isLocalInterfaceAddress(
 
 /**
  * Return true only when `bind` is loopback/wildcard (which always resolves to loopback) OR
- * matches the user's explicit concrete `statuspage_bind` AND exists on a local network interface.
+ * matches the concrete address the Status Page is configured for AND exists on a local network interface.
  */
 function isVerifiedLocalBind(
   bind: string | undefined | null,
@@ -588,7 +588,7 @@ function isVerifiedLocalBind(
  * Resolve the local Status Page host & port from `~/.pi/statuspage-server.lock`,
  * `PI_STATUSPAGE_PORT`, `statuspage_port` setting, or the default port (`47145`).
  * Defaults strictly to loopback (`127.0.0.1`/`::1`) and only permits a concrete
- * non-loopback address when it matches both `statuspage_bind` and a local interface.
+ * non-loopback address when it matches both the configured bind and a local interface.
  */
 export function resolveStatusPageEndpoint(opts: {
   homeDir?: string;
@@ -641,8 +641,7 @@ export function resolveStatusPageEndpoint(opts: {
   let configuredBind: string | null = opts.configuredBind !== undefined ? (opts.configuredBind?.trim() || null) : null;
   if (opts.configuredBind === undefined) {
     try {
-      const settingBind = getSetting(cwd, "statuspage_bind");
-      if (typeof settingBind === "string" && settingBind.trim()) configuredBind = settingBind.trim();
+      configuredBind = resolveStatuspageBind(cwd).bind;
     } catch {
       /* ignore settings lookup errors */
     }
@@ -806,8 +805,7 @@ export async function fetchStatusPageSnapshots(opts: {
   let configuredBind: string | null = opts.configuredBind !== undefined ? (opts.configuredBind?.trim() || null) : null;
   if (opts.configuredBind === undefined) {
     try {
-      const settingBind = getSetting(opts.cwd ?? process.cwd(), "statuspage_bind");
-      if (typeof settingBind === "string" && settingBind.trim()) configuredBind = settingBind.trim();
+      configuredBind = resolveStatuspageBind(opts.cwd ?? process.cwd()).bind;
     } catch {
       /* ignore settings lookup errors */
     }

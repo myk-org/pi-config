@@ -959,6 +959,8 @@ export function executePeerKillEntry(
     deps: ExecutePeerKillDeps = {},
 ): boolean {
     const killPid = deps.killPid ?? ((pid: number, sig: NodeJS.Signals) => { process.kill(pid, sig); });
+    // Without a listener, a machine without podman would end Pi with an uncaught error.
+    const onSpawnError = (error: Error) => log.warn("coms_peer_container_remove_failed", { name: entry.name, error: error.message });
     const removeContainer = deps.removeContainer ?? ((containerName: string) => {
         const sandboxDir = resolveValidatedLocalPeerSandboxDir(containerName);
         if (sandboxDir) {
@@ -973,10 +975,12 @@ export function executePeerKillEntry(
                 ],
                 { detached: true, stdio: "ignore" },
             );
+            child.on("error", onSpawnError);
             child.unref();
             return;
         }
         const child = spawn("podman", ["rm", "-f", "--", containerName], { detached: true, stdio: "ignore" });
+        child.on("error", onSpawnError);
         child.unref();
     });
     const checkSupervisor = deps.isSupervisorProcess ?? defaultIsSupervisorProcess;

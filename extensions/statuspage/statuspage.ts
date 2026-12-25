@@ -40,12 +40,11 @@ import { findNetworkMount } from "../shared/network-mounts.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
 import {
   clearSettingsCache,
-  getGlobalSettingsPath,
   getRemoteHubConfig,
   getSetting,
   isRemoteHubMode,
-  readSettingsFile,
   resolveSetting,
+  resolveStatuspageBind,
 } from "../orchestrator/project-settings.js";
 import {
   buildDaemonQrTooltip,
@@ -644,6 +643,8 @@ function defaultSpawnServer(
       stdio: ["ignore", outFd, outFd],
       env: childEnv,
     });
+    // Without a listener, a machine without python3 would end Pi with an uncaught error.
+    child.on("error", (err) => log.error("statuspage spawn failed", { error: err.message, port, bind }));
     child.unref();
     log.info(
       "spawned statuspage daemon bind=%s port=%d pid=%d repo=%s refresh_override=%s",
@@ -687,46 +688,8 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
   const isStatuspageEnabled = (ctx?: any): boolean => Boolean(getSetting(getSpCwd(ctx), "statuspage_enable"));
   const resolveConfiguredPort = (ctx?: any): number =>
     Number(getSetting(getSpCwd(ctx), "statuspage_port")) || DEFAULT_STATUSPAGE_PORT;
-  // Match `statuspage_server.py` bind precedence: PI_WS_BIND/global pi_ws_bind first,
-  // then legacy PI_STATUSPAGE_BIND/statuspage_bind, so a hub reachable by remote Pi
-  // sessions does not silently bind its Status Page to loopback only.
-  //
-  // `resolveSetting` reports an explicitly stored default as source "D", so inspect
-  // the raw global file to distinguish an absent key from an explicit loopback bind
-  // (the Python server treats key presence as authoritative).
-  const resolveConfiguredBindInfo = (
-    ctx?: any,
-  ): { bind: string; remoteReadOnly: boolean } => {
-    const cwd = getSpCwd(ctx);
-    const wsEnv = resolveSetting(cwd, "pi_ws_bind");
-    if (wsEnv?.source === "E") {
-      return {
-        bind: parseBindAddress(wsEnv.value) ?? DEFAULT_BIND_ADDRESS,
-        remoteReadOnly: true,
-      };
-    }
-    const globalSettings = readSettingsFile(getGlobalSettingsPath());
-    if (globalSettings && Object.prototype.hasOwnProperty.call(globalSettings, "pi_ws_bind")) {
-      return {
-        bind: parseBindAddress(globalSettings.pi_ws_bind) ?? DEFAULT_BIND_ADDRESS,
-        remoteReadOnly: true,
-      };
-    }
-    const statuspageEnv = resolveSetting(cwd, "statuspage_bind");
-    if (statuspageEnv?.source === "E") {
-      return {
-        bind: parseBindAddress(statuspageEnv.value) ?? DEFAULT_BIND_ADDRESS,
-        remoteReadOnly: false,
-      };
-    }
-    if (globalSettings && Object.prototype.hasOwnProperty.call(globalSettings, "statuspage_bind")) {
-      return {
-        bind: parseBindAddress(globalSettings.statuspage_bind) ?? DEFAULT_BIND_ADDRESS,
-        remoteReadOnly: false,
-      };
-    }
-    return { bind: DEFAULT_BIND_ADDRESS, remoteReadOnly: false };
-  };
+  const resolveConfiguredBindInfo = (ctx?: any): { bind: string; remoteReadOnly: boolean } =>
+    resolveStatuspageBind(getSpCwd(ctx));
   const resolveConfiguredBind = (ctx?: any): string => resolveConfiguredBindInfo(ctx).bind;
   // Forward an explicit env override (PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES) to the daemon;
   // leave global-file/default unset so statuspage_server.py hot-reloads ~/.pi/pi-config-settings.json live.

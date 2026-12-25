@@ -44,7 +44,7 @@ import { cpus as osCpus, homedir, tmpdir, totalmem as osTotalmem, userInfo } fro
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import stripJsonComments from "strip-json-comments";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { parseBindAddress } from "../shared/lan-host.js";
+import { DEFAULT_BIND_ADDRESS, parseBindAddress } from "../shared/lan-host.js";
 import { resolvePackageRoot } from "../shared/package-root.js";
 import {
   mintStaticHubToken,
@@ -2492,6 +2492,25 @@ export function isRemoteMachinesEnabled(cwd: string = process.cwd()): boolean {
 /** Return the configured static hub bearer token (`pi_ws_hub_token` / `PI_WS_HUB_TOKEN`), or `""` if unset. */
 export function getPiWsHubToken(cwd: string = process.cwd()): string {
   return String(getSetting(cwd, "pi_ws_hub_token") || "").trim();
+}
+
+/**
+ * Bind address of the Status Page server, in the order `statuspage_server.py` uses: `PI_WS_BIND`, global
+ * `pi_ws_bind`, `PI_STATUSPAGE_BIND`, global `statuspage_bind`. `remoteReadOnly`: exposed only through the hub's bind.
+ *
+ * `resolveSetting` reports an explicitly stored default as source "D", and the server treats the presence of a key as
+ * a decision, so this looks into the global file itself.
+ */
+export function resolveStatuspageBind(cwd: string): { bind: string; remoteReadOnly: boolean } {
+  const globalSettings = readSettingsFile(getGlobalSettingsPath());
+  for (const [key, remoteReadOnly] of [["pi_ws_bind", true], ["statuspage_bind", false]] as const) {
+    const env = resolveSetting(cwd, key);
+    if (env?.source === "E") return { bind: parseBindAddress(env.value) ?? DEFAULT_BIND_ADDRESS, remoteReadOnly };
+    if (globalSettings && Object.prototype.hasOwnProperty.call(globalSettings, key)) {
+      return { bind: parseBindAddress(globalSettings[key]) ?? DEFAULT_BIND_ADDRESS, remoteReadOnly };
+    }
+  }
+  return { bind: DEFAULT_BIND_ADDRESS, remoteReadOnly: false };
 }
 
 let inMemoryFallbackHubToken: string | null = null;
