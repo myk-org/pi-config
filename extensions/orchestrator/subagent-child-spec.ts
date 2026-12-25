@@ -335,6 +335,12 @@ function resolveJobFallbackModels(opts: {
   return fallbacks;
 }
 
+/** Whether a tier model can run: the registry lists it with a login. Without a registry every model counts. */
+export function hasLogin(modelRegistry: SubagentModelRegistryLike | undefined): (ref: ModelRef) => boolean {
+  const available = modelRegistry?.getAvailable?.();
+  return (ref) => !available || available.some((m) => String(m.provider) === ref.provider && m.id === ref.model);
+}
+
 /**
  * Assemble model/provider/thinking, Pi CLI flags, resolved system prompt, and child env
  * for either a sync or async subagent invocation.
@@ -364,7 +370,6 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
     onWarn,
   } = opts;
 
-  const availableModels = modelRegistry?.getAvailable?.();
   const {
     model: effectiveModel,
     provider: effectiveProvider,
@@ -377,7 +382,7 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
     parentProvider,
     cwd,
     explicit,
-    (ref) => !availableModels || availableModels.some((m) => String(m.provider) === ref.provider && m.id === ref.model),
+    hasLogin(modelRegistry),
   );
 
   const resolvedTargetModel = resolveTargetModelForThinking(

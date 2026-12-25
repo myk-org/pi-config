@@ -17,7 +17,6 @@ import { basename, dirname, join, resolve } from "node:path";
 import { isValidPeerContainerName } from "../coms/podman-peer-helpers.js";
 import { escapeRegExp, realpathNearestExisting, sanitizeModelId } from "./utils.js";
 import {
-  type AgentOverrides,
   getGlobalSettingsPath,
   getSetting,
   getSettingsPath,
@@ -28,6 +27,7 @@ import {
   resolveMainCheckoutRoot,
   SETTINGS_FILENAMES,
 } from "./project-settings.js";
+import { resolveTierModels } from "./model-tiers.js";
 import {
   type AllowlistSettingKey,
   authorizeInteractiveConfirmAllowlistMutation,
@@ -5835,14 +5835,13 @@ function isMatchAllowedByEscapeHatch(
 function isSpecialistActiveForRouting(
   specialist: MappedSpecialistAgent,
   mode: string,
-  agentModel: string,
-  agentOverrides: AgentOverrides,
+  cwd: string,
 ): boolean {
   if (mode === "all") return true;
   // git and gh commands are short: a delegated agent costs more than running them here.
   if (mode !== "overrides" || specialist !== "test-runner") return false;
-  if (agentModel.length > 0) return true;
-  const entry = agentOverrides?.[specialist];
+  if (String(getSetting(cwd, "agent_model") ?? "").trim() || resolveTierModels(cwd, "free").length > 0) return true;
+  const entry = getSetting(cwd, "agent_overrides")?.[specialist];
   if (!entry || typeof entry !== "object") return false;
   const hasProvider = typeof entry.provider === "string" && entry.provider.trim().length > 0;
   const hasModel = typeof entry.model === "string" && entry.model.trim().length > 0;
@@ -5857,8 +5856,8 @@ function isSpecialistActiveForRouting(
  * - Skipped inside subagents (`PI_SUBAGENT_CHILD === "1"`).
  * - Mode `"off"` always allows.
  * - Mode `"overrides"` (default) enforces only `test-runner`, and only when it is
- *   configured in `agent_overrides` (non-null provider or model) or `agent_model` is
- *   set. git and gh commands run directly.
+ *   configured in `agent_overrides` (non-null provider or model), or `agent_model` or
+ *   a tier list for free work is set. git and gh commands run directly.
  * - Mode `"all"` enforces for all mapped CLI specialists.
  * - Respects `enforcement_allowed_commands` escape hatch.
  */
@@ -5887,14 +5886,12 @@ export function classifySpecialistDelegation(
   const matches = collectSpecialistMatches(command);
   if (matches.length === 0) return { status: "none" };
 
-  const agentModel = String(getSetting(cwd, "agent_model") ?? "").trim();
-  const agentOverrides = (getSetting(cwd, "agent_overrides") ?? {}) as AgentOverrides;
   const allowedEntries = parseEnforcementAllowedEntries(getSetting(cwd, "enforcement_allowed_commands"));
   const fullCommandTrimmed = command.trim();
 
   let sawActiveMatch = false;
   for (const match of matches) {
-    if (!isSpecialistActiveForRouting(match.specialist, mode, agentModel, agentOverrides)) {
+    if (!isSpecialistActiveForRouting(match.specialist, mode, cwd)) {
       continue;
     }
     sawActiveMatch = true;
@@ -5989,10 +5986,8 @@ export function resolveEnforceAgentRoutingPolicy(
   if (isSubagentChild || mode === "off") {
     return { mode, isSubagentChild, blockedSpecialists: [], allowedCommands: allowedEntries };
   }
-  const agentModel = String(getSetting(cwd, "agent_model") ?? "").trim();
-  const agentOverrides = (getSetting(cwd, "agent_overrides") ?? {}) as AgentOverrides;
   const blockedSpecialists = ROUTABLE_CLI_SPECIALISTS.filter((specialist) =>
-    isSpecialistActiveForRouting(specialist, mode, agentModel, agentOverrides),
+    isSpecialistActiveForRouting(specialist, mode, cwd),
   );
   return { mode, isSubagentChild, blockedSpecialists, allowedCommands: allowedEntries };
 }
@@ -15999,6 +15994,19 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
         ) {
           return "settings";
         }
+        // A link gives the settings file a second name, and a later write to that name looks harmless.
+        const args = expandedTokens.slice(effectiveCmdIdx + 1);
+        const options = args.includes("--") ? args.slice(0, args.indexOf("--")) : args;
+        const createsLink =
+          cmdWord === "ln" ||
+          cmdWord === "link" ||
+          (cmdWord === "cp" && options.some((t) => /^(?:-[a-zA-Z]*[sl][a-zA-Z]*|--(?:symbolic-)?link)$/.test(t)));
+        // The shell expands a pattern such as `../[p]i-config*` after this check.
+        const patternHitsSettings = (arg: string): boolean =>
+          /[*?[{]/.test(basename(arg)) &&
+          /\.pi\b|\.\.\//.test(defragFull) &&
+          allowlistGlobToRegExp(basename(arg).replace(/\[[^\]]*\]|\{[^}]*\}|\?/g, "*")).test("pi-config-settings.json");
+        if (createsLink && (mentionsSettingsPath || args.some(patternHitsSettings))) return "settings";
         // Fail closed when a shell redirect (`>` / `>>` / `tee` / `sponge`) writes via `.pi/`
         // traversal, any dynamic/glob path under `.pi/` (except direct non-settings `.pi/tmp/*.log`
         // log targets when no fragment var is armed), parameter transformation on a `.pi` path var,
@@ -16309,12 +16317,13 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
   }
 
   // Waiting in the shell costs no tokens, so a wait with a time limit is fine. Block only a
-  // while/until poll that can run forever, and a very long blind sleep.
+  // loop that can run forever, and a very long blind sleep.
   const sleepMatch = command.match(/\bsleep\s+(\d+)/);
   if (!isSubagentChild && sleepMatch) {
     const seconds = Number(sleepMatch[1]);
-    const openEndedLoop = /\b(?:while|until)\b/.test(command);
-    const hasTimeLimit = input.hasTimeout === true || /\btimeout\s+(?:-\S+\s+)*\d/.test(command);
+    const openEndedLoop = /\b(?:while|until)\b|\bfor\s*\(\([^;]*;\s*;/.test(command);
+    // Only the call's own timeout ends a loop: `timeout 30 <check>` inside it limits one round.
+    const hasTimeLimit = input.hasTimeout === true && !stripTimeout;
     const threshold = getSetting(
       input.cwd,
       openEndedLoop ? "enforcement_loop_sleep_threshold_s" : "enforcement_sleep_threshold_s",

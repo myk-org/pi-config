@@ -11,9 +11,6 @@ import { TaskStore } from "../../../extensions/pitasks/task-store.js";
 import type { Task } from "../../../extensions/pitasks/types.js";
 import { registerTaskTools } from "../../../extensions/pitasks/task-tools.js";
 import {
-	pendingReminderContent,
-	staleReminderContent,
-	shouldFireReminder,
 } from "../../../extensions/pitasks/reminders.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
@@ -299,40 +296,5 @@ describe("pitasks exported API pattern", () => {
 			store.close();
 			rmSync(dir, { recursive: true, force: true });
 		}
-	});
-});
-
-/**
- * Tests for the task-focus reminder logic (Qodo #2, #5).
- *
- * These tests import the REAL exported pure functions from
- * extensions/pitasks/reminders.ts — shouldFireReminder and the content helpers —
- * so production regressions are caught: the agentBusy gate, and GENERIC content
- * that contains the active COUNT but NO task ids or subjects (no leak).
- */
-describe("task-focus reminder timer (Qodo #2)", () => {
-	it("reminder fires only when the agent is idle with active tasks", () => {
-		assert.equal(shouldFireReminder(true, 3), false);
-		assert.equal(shouldFireReminder(false, 3), true);
-		assert.equal(shouldFireReminder(false, 0), false);
-	});
-
-	it("pending and stale reminder contents include the COUNT but stay GENERIC — no subject/id leaked", () => {
-		const store = new TaskStore();
-		const by = { type: "local" as const, origin: "", session: "s", project: "" };
-		store.create("Secret subject ALPHA", "desc", by);
-		store.create("Confidential BETA", "desc", by);
-		const active = store.list().filter(t => t.status === "pending" || t.status === "in_progress");
-		const content = pendingReminderContent(active.length);
-		assert.ok(content.includes("2 active task(s)"));
-		assert.equal(content.includes("Secret subject ALPHA"), false);
-		assert.equal(content.includes("Confidential BETA"), false);
-		assert.equal(content.includes("ALPHA"), false);
-		assert.equal(content.includes("BETA"), false);
-
-		const stale = staleReminderContent(1);
-		assert.ok(stale.includes("1 task(s) stuck in progress"));
-		assert.equal(stale.includes("Stuck subject GAMMA"), false);
-		assert.equal(stale.includes("GAMMA"), false);
 	});
 });

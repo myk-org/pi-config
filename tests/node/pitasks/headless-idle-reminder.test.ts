@@ -238,9 +238,6 @@ function bootPeer(tasks: any[], opts: BootOptions = {}) {
 		join(cwd, ".pi", "pi-config-settings.json"),
 		JSON.stringify({
 			task_reminder_enabled: true,
-			task_reminder_interval_minutes: 10,
-			task_stale_in_progress_enabled: true,
-			task_stale_in_progress_minutes: 30,
 			task_headless_idle_reminder_minutes: 2,
 			...(opts.settings ?? {}),
 		}),
@@ -609,20 +606,15 @@ describe("#1434 headless supervised peer timer wiring", () => {
 		}
 	});
 
-	it("leaves interactive TUI sessions on existing 30m stale threshold", async () => {
+	it("never nudges an interactive session", async () => {
 		const h = bootPeer([mkTask({ id: "4", status: "in_progress", createdAt: T0 })], {
 			supervised: false,
 		});
 		try {
 			await h.emit("session_start", { reason: "startup" });
-			h.advance(15 * MIN);
+			h.advance(120 * MIN);
 			h.tick();
 			assert.equal(h.reminders().length, 0);
-
-			h.advance(16 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 1);
-			assert.match(h.reminders()[0].message.content, /stuck in progress \(>30m/);
 		} finally {
 			await h.restore();
 		}

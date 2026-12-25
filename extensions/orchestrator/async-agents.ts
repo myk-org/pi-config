@@ -25,7 +25,7 @@ import { getAfkState, type SessionAfkState } from "./afk-state.js";
 import type { AgentConfig, AgentDiscoveryResult } from "./agents.js";
 import type { ModelOverride } from "./model-tiers.js";
 import { resolveAgentModelProvider } from "./resolve-agent-model.js";
-import { buildSubagentChildSpec, type SubagentModelRegistryLike } from "./subagent-child-spec.js";
+import { buildSubagentChildSpec, hasLogin, type SubagentModelRegistryLike } from "./subagent-child-spec.js";
 import type { IssuedConfirmBridgeToken, SubagentConfirmBridgeServer } from "./subagent-confirm-bridge.js";
 import { appendModelUsageRecords, normalizeUsage, type ModelUsageSummary } from "./usage-recording.js";
 import {
@@ -2032,6 +2032,7 @@ export function registerAsyncAgents(
         });
       }
     }
+    const modelRegistry = options?.modelRegistry ?? (liveCtx?.modelRegistry as SubagentModelRegistryLike | undefined);
     const resolvedParentModel = options?.parentModel ?? (liveCtx?.model as Model<Api> | undefined);
     // Evaluate model/provider precedence WITHOUT liveCtx.model first so we never attach
     // liveCtx.model.provider to a child whose model came from explicit/override/frontmatter/agent_model,
@@ -2043,6 +2044,7 @@ export function registerAsyncAgents(
       options?.parentProvider,
       cwd,
       options?.explicit,
+      hasLogin(modelRegistry),
     );
     const inheritsLiveModel =
       !withoutLiveFallback.model &&
@@ -2106,7 +2108,7 @@ export function registerAsyncAgents(
         parentModelId: resolvedParentModelId,
         parentProvider: resolvedParentProvider,
         parentModel: resolvedParentModel,
-        modelRegistry: options?.modelRegistry ?? (liveCtx?.modelRegistry as SubagentModelRegistryLike | undefined),
+        modelRegistry,
         parentThinkingLevel: resolvedParentThinkingLevel,
         parentSessionId,
         displayName: options?.name,

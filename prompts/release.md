@@ -423,7 +423,8 @@ notes.
    - If CI checks fail or other errors occur: abort the release
 
 3. **Sync:** Update the local target branch:
-   - Checkout `<target_branch>` and pull from origin
+   - Run `git pull --ff-only` in the checkout that has `<target_branch>` (see `git worktree list`)
+   - Check it out first only when no checkout has it
 
 ### Phase 6: Create Release
 

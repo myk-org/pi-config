@@ -11,6 +11,7 @@ import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   MAX_DREAM_TAIL_LINES,
+  isThrowawayFolder,
   advanceDreamWatermark,
   evaluateWorthDreaming,
   extractDreamSessionDeltaExcerpt,
@@ -122,7 +123,7 @@ function writeJsonlLines(
   }
 }
 
-function createDreamHarness(decisionOpts?: DecisionCallOptions) {
+function createDreamHarness(decisionOpts?: DecisionCallOptions, isThrowaway = (_cwd: string) => false) {
   const handlers = new Map<string, (...args: any[]) => any>();
   const emitter = new EventEmitter();
   const events = {
@@ -150,7 +151,7 @@ function createDreamHarness(decisionOpts?: DecisionCallOptions) {
       spawnCount += 1;
       return { id: `dream-${spawnCount}` };
     },
-    decisionOpts ? { decisionOpts } : undefined,
+    { decisionOpts, isThrowaway },
   );
 
   return {
@@ -501,6 +502,28 @@ describe("registerDreaming $0 idle skip (#1899)", () => {
       assert.equal(mock.calls, 0);
       assert.equal(res.details.skipped, true);
       assert.equal(res.details.reason, "no_activity_since_watermark");
+    });
+  });
+
+  it("runs a shutdown dream only in folders that stay", async () => {
+    assert.equal(isThrowawayFolder("/tmp/e2e/repo"), true);
+    assert.equal(isThrowawayFolder("/home/dev/project/.pi/tmp/clone"), true);
+    assert.equal(isThrowawayFolder("/home/dev/project"), false);
+
+    await withoutHeadlessEnv(async () => {
+      for (const throwaway of [true, false]) {
+        const cwd = createTempRepo("dream-throwaway-");
+        const sessionFile = path.join(cwd, "sessions", "active.jsonl");
+        advanceDreamWatermark(cwd, new Date(Date.now() - 60_000));
+        writeJsonlLines(sessionFile, 3, Date.now(), "new work");
+        const harness = createDreamHarness(makeDecisionMock(0.95).decisionOpts(false), () => throwaway);
+        harness.handlers.get("session_start")!(
+          { reason: "startup" },
+          { cwd, mode: "interactive", sessionManager: { getSessionFile: () => sessionFile } },
+        );
+        harness.handlers.get("session_shutdown")!({ reason: "quit" });
+        assert.equal(harness.spawns(), throwaway ? 0 : 1);
+      }
     });
   });
 

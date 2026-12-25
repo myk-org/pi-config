@@ -165,6 +165,8 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       ["double-quoted subshell rm", { command: 'echo "checking $(rm -rf /var/tmp/x)"', cwd: dir, ui: null }, /Dangerous command blocked/],
       ["headless dangerous command", { command: "sudo systemctl restart nginx", cwd: dir, ui: null }, /no UI for confirmation/],
       ["long polling sleep loop", { command: "while true; do sleep 65; echo polling; done", cwd: dir }, /Polling loop with sleep 65s blocked/],
+      ["polling loop that limits only one round", { command: "until timeout 30 test -f x; do sleep 65; done", cwd: dir }, /no time limit/],
+      ["endless for loop", { command: "for ((;;)); do sleep 65; done", cwd: dir }, /no time limit/],
       ["very long blind sleep", { command: "sleep 900", cwd: dir }, /sleep 900s blocked/],
       ["git identity env override", { command: "GIT_AUTHOR_NAME=Bot git commit -m 'forged'", cwd: dir, agentName: "git-expert" }, /Git identity override blocked/],
     ];
@@ -229,6 +231,23 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       "D=.pi/tmp/x; echo x > $D/$F",
     ]) {
       assert.equal((await evaluateBashPolicy({ command, cwd: dir, ui: null })).action, "block", command);
+    }
+  });
+
+  it("blocks a link that gives the settings file a second name", async () => {
+    const dir = makeTempDir("pi-bash-policy-link-");
+    const run = async (command: string) => (await evaluateBashPolicy({ command, cwd: dir, ui: null })).action;
+    for (const command of [
+      "ln -s ../pi-config-settings.json .pi/tmp/x",
+      "cd .pi/tmp && ln ../pi-config-settings.json x",
+      "F=.pi/pi-config-settings.json; ln -s $F .pi/tmp/x",
+      "cp -s ../pi-config-settings.json .pi/tmp/x",
+      "cd .pi/tmp && ln -s ../[p]i-[c]onfig-[s]ettings.json x",
+    ]) {
+      assert.equal(await run(command), "block", command);
+    }
+    for (const command of ["ln -s ../a.json .pi/tmp/x", "cp -- .pi/pi-config-settings.json -safety", "ln -s src/*.md docs/"]) {
+      assert.equal(await run(command), "allow", command);
     }
   });
 

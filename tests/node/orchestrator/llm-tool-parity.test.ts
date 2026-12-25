@@ -361,7 +361,7 @@ describe("memory_dream tool (#1384)", () => {
     const { pi, tools, commands } = createFakePi();
 
     withSubagentChildEnv(undefined, () => {
-      registerDreaming(pi, () => ({ id: "dream-1" }));
+      registerDreaming(pi, () => ({ id: "dream-1" }), { isThrowaway: () => false });
     });
 
     assert.equal(commands.has("dream"), false, "/dream slash command is removed");
@@ -417,7 +417,7 @@ describe("memory_dream tool (#1384)", () => {
     process.env.PI_DREAM_AUTO_ENABLE = "false";
     try {
       withSubagentChildEnv(undefined, () => {
-        registerDreaming(pi, () => ({ id: "dream-live-on" }));
+        registerDreaming(pi, () => ({ id: "dream-live-on" }), { isThrowaway: () => false });
       });
       emit("session_start", { reason: "startup" }, { cwd, mode: "interactive" });
       assert.equal(activeIntervals.size, 0, "no timers when session starts with dream_auto_enable=false");
@@ -453,7 +453,7 @@ describe("memory_dream tool (#1384)", () => {
     process.env.PI_DREAM_AUTO_ENABLE = "true";
     try {
       withSubagentChildEnv(undefined, () => {
-        registerDreaming(pi, () => ({ id: "dream-live-off" }));
+        registerDreaming(pi, () => ({ id: "dream-live-off" }), { isThrowaway: () => false });
       });
       emit("session_start", { reason: "startup" }, { cwd, mode: "interactive" });
       assert.equal(activeIntervals.size, 2, "timers start when dream_auto_enable=true");
@@ -556,7 +556,7 @@ describe("memory_dream tool (#1384)", () => {
     const { pi, tools, emit } = createFakePi();
 
     withSubagentChildEnv(undefined, () => {
-      registerDreaming(pi, () => ({ id: "dream-1" }));
+      registerDreaming(pi, () => ({ id: "dream-1" }), { isThrowaway: () => false });
     });
 
     const offRes = await tools.get("memory_dream").execute("call-1", { action: "auto_off" }, undefined, undefined, { cwd });
@@ -571,7 +571,7 @@ describe("memory_dream tool (#1384)", () => {
     const { pi, tools, emit } = createFakePi();
 
     withSubagentChildEnv(undefined, () => {
-      registerDreaming(pi, () => ({ id: "dream-1" }));
+      registerDreaming(pi, () => ({ id: "dream-1" }), { isThrowaway: () => false });
     });
 
     await tools.get("memory_dream").execute("call-1", { action: "auto_off" }, undefined, undefined, { cwd });
@@ -585,7 +585,7 @@ describe("memory_dream tool (#1384)", () => {
   it("skips memory_dream registration in subagent children", () => {
     const { pi, tools } = createFakePi();
     withSubagentChildEnv("1", () => {
-      registerDreaming(pi, () => ({ id: "dream-1" }));
+      registerDreaming(pi, () => ({ id: "dream-1" }), { isThrowaway: () => false });
     });
     assert.equal(tools.has("memory_dream"), false);
   });
