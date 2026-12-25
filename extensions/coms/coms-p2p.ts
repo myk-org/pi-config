@@ -5638,7 +5638,7 @@ Do not respond to this message.`;
 			"⚠️ DO NOT call this to REPLY to a `[from <peer>]` inbound — your final assistant text auto-sends as the reply.",
 		prepareArguments: tolerantArgs({
 			aliases: { prompt: ["message"] },
-			values: { priority: wordsTo({ urgent: true, high: true, true: true, normal: false, low: false, false: false }) },
+			values: { priority: wordsTo({ urgent: true }) },
 		}),
 		parameters: Type.Object({
 			target: Type.String({ description: "Peer name (this project preferred; falls back across projects) or session_id (global)." }),
