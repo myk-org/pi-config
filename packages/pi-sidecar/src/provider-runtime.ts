@@ -1451,7 +1451,14 @@ export class PiProviderRuntime implements ProviderRuntime {
         logger.info(`[sidecar] INTERNAL_RUNTIME_CREATED: extensions=${extensionPaths.length}, agentDir=${this.agentDir}`);
       })();
     }
-    await this.runtimeInit;
+    const init = this.runtimeInit;
+    try {
+      await init;
+    } catch (err) {
+      // Let the next call try again, instead of failing until the process restarts.
+      if (this.runtimeInit === init) this.runtimeInit = undefined;
+      throw err;
+    }
     // Init may have aborted because dispose() ran mid-create.
     this.assertNotDisposed("ensureInternalRuntime");
   }

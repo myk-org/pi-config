@@ -206,6 +206,22 @@ describe("SessionStore (in-memory runtime adapter)", () => {
     );
   });
 
+  it("starts the internal runtime again after a failed start", async () => {
+    let starts = 0;
+    const runtime = new PiProviderRuntime({
+      agentDir: makeTempDir("sidecar-retry-"),
+      createInternalRuntime: async () => {
+        starts++;
+        if (starts === 1) throw new Error("temporary failure");
+        const modelRuntime = { getAvailableSnapshot: () => [], getProviders: () => [] };
+        return { dispose: async () => {}, diagnostics: [], takeUnreportedDiagnostics: () => [], services: { modelRuntime } } as never;
+      },
+    });
+    await assert.rejects(Promise.all([runtime.getProviders(), runtime.getProviders()]), /temporary failure/);
+    assert.deepEqual(await runtime.getProviders(), []);
+    assert.equal(starts, 2);
+  });
+
   it("disposeAll() disposes a runtime created while shutdown awaits runtimeInit", async () => {
     let runtimeDisposed = false;
     let modelRuntimeDisposed = false;
