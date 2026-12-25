@@ -179,5 +179,42 @@ describe("pr-retro-collect oversized session tailing", () => {
     assert.equal(stats.sessionsScanned, 1);
     assert.equal(stats.sessionFilesMatched, 1);
     assert.equal(stats.toolCounts.bash, 1);
+
+    const outOfBudget = scanSessionLogs({
+      sessionsDir,
+      repoRoot,
+      prNumber: 4242,
+      maxSessionBytes: 4 * 1024,
+      maxTokenScanBytes: 0,
+    });
+    assert.equal(outOfBudget.sessionFilesMatched, 0, "the search in old session text has a limit per run");
+  });
+
+  it("removes secrets from commands and output, also where the excerpt is cut", () => {
+    const repoRoot = makeTempDir("pi-retro-repo-");
+    const sessionsDir = makeTempDir("pi-retro-sessions-");
+    const projectSessionDir = path.join(sessionsDir, `${encodeSessionDirPrefix(repoRoot)}--`);
+    fs.mkdirSync(projectSessionDir, { recursive: true });
+    const secret = "example".repeat(6); // pragma: allowlist secret
+    const message = (body: object) => JSON.stringify({ type: "message", message: body });
+    const command = `curl ${"-v ".repeat(28)}-H "Authorization: Bearer ${secret}" https://api.example.com`;
+    const bash = message({ role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: { command } }] });
+    const output = (isError: boolean, text: string) =>
+      message({ role: "toolResult", toolName: "bash", isError, content: [{ type: "text", text }] });
+    fs.writeFileSync(
+      path.join(projectSessionDir, "s.jsonl"),
+      [
+        JSON.stringify({ type: "session", cwd: repoRoot }),
+        bash, bash, bash,
+        output(true, `login #7 failed: password=${secret}`),
+        output(false, `API_TOKEN=${secret} ${"x".repeat(LARGE_OUTPUT_THRESHOLD_BYTES)}`),
+      ].join("\n"),
+    );
+
+    const stats = scanSessionLogs({ sessionsDir, repoRoot, prNumber: 7 });
+    assert.equal(stats.repeatedCommands[0]?.count, 3);
+    assert.equal(stats.errorSamples.length, 1);
+    assert.equal(stats.largeOutputs.length, 1);
+    assert.equal(JSON.stringify(stats).includes("exampleex"), false);
   });
 });
