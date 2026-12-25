@@ -59,6 +59,14 @@ interface Notifications {
   notify: (title: string, options?: NotificationOptions) => void;
 }
 
+/** What went wrong with a new session, for the person who asked for it; null when all is well. */
+export function newSessionProblem(ev: { ok?: boolean; cancelled?: boolean; error?: string; promptError?: string; modelNotFound?: boolean }): string | null {
+  if (ev.cancelled) return null;
+  if (!ev.ok) return `The new session was not opened: ${ev.error || "unknown error"}`;
+  if (ev.promptError) return `Initial prompt failed: ${ev.promptError}`;
+  return ev.modelNotFound ? "The chosen model was not found, so the new session uses the default model." : null;
+}
+
 export function useMessageHandler(
   onMessage: (handler: (ev: PiEvent) => void) => () => void,
   session: SessionInfo | null,
@@ -468,11 +476,12 @@ export function useMessageHandler(
         log.debug("watch_denied applied", { sessionId: ev.sessionId, reason });
         return;
       }
-      if (ev.type === "error" && ev.code === "session_ended") {
-        if (ev.sessionId !== watchedSessionIdRef.current) return;
+      if (ev.type === "error" || ev.type === "new-session-result") {
+        if (ev.type === "error" && ev.sessionId && ev.sessionId !== watchedSessionIdRef.current) return;
+        const text = ev.type === "error" ? ev.message || ev.error : newSessionProblem(ev);
+        if (!text) return;
         flushLiveDeltas();
-        setStreaming(false);
-        const text = ev.message || "This session is no longer connected.";
+        if (ev.code === "session_ended") setStreaming(false);
         // Sent again on each reconnect; one notice under the conversation is enough.
         if (messagesRef.current[messagesRef.current.length - 1]?.text === text) return;
         messagesRef.current = [...messagesRef.current, { id: nextId(), role: "system", text, timestamp: Date.now() }];

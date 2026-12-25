@@ -294,6 +294,9 @@ function cleanupLockfile(lockfilePath: string, expectedPid: number): void {
   } catch {}
 }
 
+/** A Podman peer saves its session here on shutdown when its WebSocket is already closed. */
+const SUPERVISION_SESSION_PATH = "/api/coms/supervision/session";
+
 function isContainerHostHeader(hostHeader: string | undefined): boolean {
   return extractHostnameFromHostHeader(hostHeader) === "host.containers.internal";
 }
@@ -308,7 +311,7 @@ function isPeerAuthorizedComsHttpRoute(method: string, pathname: string): boolea
   );
 }
 
-function isAllowedHostHeader(
+export function isAllowedHostHeader(
   hostHeader: string | undefined,
   bind: string,
   pathname: string,
@@ -318,7 +321,7 @@ function isAllowedHostHeader(
   if (isContainerHostHeader(hostHeader)) {
     if (pathname === "/api/health") return true;
     // Allow rootless Podman peers/clients over `host.containers.internal` only when presenting a Bearer token.
-    if (hasBearerAuth && (pathname === "/ws/peer" || pathname === "/api/coms/peers")) return true;
+    if (hasBearerAuth && (pathname === "/ws/peer" || pathname === "/api/coms/peers" || pathname === SUPERVISION_SESSION_PATH)) return true;
   }
   // Allow authenticated remote machines/clients addressing the non-loopback hub via a DNS/Tailscale hostname.
   if (
@@ -328,6 +331,7 @@ function isAllowedHostHeader(
     (pathname === "/ws/peer" ||
       pathname === "/ws/client" ||
       pathname === "/api/coms/peers" ||
+      pathname === SUPERVISION_SESSION_PATH ||
       pathname === "/api/coms/autostart/acquire" ||
       pathname === "/api/coms/autostart/renew" ||
       pathname === "/api/coms/autostart/release" ||

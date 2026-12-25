@@ -17,6 +17,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { WebSocket } from "ws";
 import { collectDaemons } from "../../../scripts/pidash-api.ts";
 import {
+  isAllowedHostHeader,
   startPiWsServer,
   type PiWsServerHandle,
   type StartPiWsServerOptions,
@@ -291,6 +292,15 @@ describe("pi-ws-server", () => {
     const containerHost = { Host: `host.containers.internal:${server.port}` };
     assert.equal((await httpJson(server.port, "GET", "/api/health", { headers: containerHost })).status, 200);
     assert.equal((await httpJson(server.port, "GET", "/api/sessions", { headers: containerHost })).status, 403);
+  });
+
+  it("lets a Podman peer save its session over HTTP only with a bearer token", () => {
+    const path = "/api/coms/supervision/session";
+    for (const bind of ["127.0.0.1", "0.0.0.0"]) {
+      assert.equal(isAllowedHostHeader("host.containers.internal:1", bind, path, true), true);
+      assert.equal(isAllowedHostHeader("host.containers.internal:1", bind, path, false), false);
+      assert.equal(isAllowedHostHeader("host.containers.internal:1", bind, "/api/coms/supervision", true), false);
+    }
   });
 
   it("advertises the hub statuspage port on /api/health", async () => {

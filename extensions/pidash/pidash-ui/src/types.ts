@@ -74,6 +74,10 @@ export interface PiEvent {
     };
   };
   isError?: boolean;
+  error?: string;
+  ok?: boolean;
+  promptError?: string;
+  modelNotFound?: boolean;
   code?: string;
   // session_notification / watch_denied fields
   sessionId?: string;
