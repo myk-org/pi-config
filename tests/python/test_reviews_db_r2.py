@@ -34,7 +34,6 @@ from myk_pi_tools.pr.pr_review_store import get_review_history, get_skipped_comm
 from myk_pi_tools.reviews import address, fetch, pending_update, poll, post, store
 from myk_pi_tools.reviews.coderabbit_parser import parse_review_body_comments
 from myk_pi_tools.reviews.qodo_parser import parse_qodo_sticky_comment
-from myk_pi_tools.reviews.status import format_tui_table
 from myk_pi_tools.reviews.status import run as status_run
 from myk_pi_tools.utils import atomic_write_json
 
@@ -534,13 +533,6 @@ class TestSharedHelpersTokenCleanup1294To1300:
     def test_tables_rstrip_trailing_whitespace(self) -> None:
         t1 = _format_table([{"col": "val", "tail": "short"}])
         for line in t1.splitlines():
-            assert line == line.rstrip()
-
-        t2 = format_tui_table(
-            [{"source": "qodo", "path": "a.py", "line": 1, "body": "Title", "status": "pending", "reply": "ok"}],
-            {"number": 1, "branch": "feat", "title": "Test"},
-        )
-        for line in t2.splitlines():
             assert line == line.rstrip()
 
     def test_post_and_pending_update_suppress_skip_chatter_on_stderr(

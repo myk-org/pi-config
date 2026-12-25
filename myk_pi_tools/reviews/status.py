@@ -132,6 +132,21 @@ def extract_summary(body: str, max_len: int = 60) -> str:
     return cleaned_body[:max_len].replace("\n", " ").strip() + ("..." if len(cleaned_body) > max_len else "")
 
 
+_AUTO_SKIPPED_RE = re.compile(r"^Auto-skipped \((\w+)\):")
+
+
+# The qodo CLI lists a finding it saw fixed as closed; the fetch stores that as skipped.
+_CLOSED_AS_FIXED_RE = re.compile(r"^Qodo CLI: finding closed \((?:already_)?implemented\)")
+
+
+def _is_repeat(comment: dict) -> bool:
+    """A stored row that only says a finding, answered in an earlier cycle, came up again."""
+    if comment.get("status") != "skipped":
+        return False
+    text = comment.get("reply") or comment.get("skip_reason") or ""
+    return not text or bool(_AUTO_SKIPPED_RE.match(text)) or text.startswith(("Already replied", "Qodo CLI: finding"))
+
+
 def deduplicate_comments(comments: list[dict]) -> list[dict]:
     """Deduplicate comments — keep latest status for same source+path+summary.
 
@@ -140,6 +155,7 @@ def deduplicate_comments(comments: list[dict]) -> list[dict]:
     Session findings (pathless) key on their node_id instead — two distinct
     findings can share a title, and a pathless+same-title key would make the
     later row replace the earlier one in the report (Qodo 06f18ba6).
+    A later "auto-skipped" repeat never replaces how a finding was handled.
     """
     seen: dict[str, dict] = {}
     for c in comments:
@@ -155,6 +171,14 @@ def deduplicate_comments(comments: list[dict]) -> list[dict]:
         # title, different finding.
         path_key = c.get("path") or c.get("node_id") or ""
         key = f"{c['source']}:{path_key}:{normalized}"
+        if _is_repeat(c):
+            if key in seen:
+                continue
+            original = _AUTO_SKIPPED_RE.match(c.get("reply") or "")
+            if original:
+                c = {**c, "status": original.group(1)}
+            elif _CLOSED_AS_FIXED_RE.match(c.get("reply") or c.get("skip_reason") or ""):
+                c = {**c, "status": "addressed"}
         if key in seen:
             logger.debug(
                 "dedup collapsed finding key=%s pathless=%s status=%s",
@@ -165,81 +189,6 @@ def deduplicate_comments(comments: list[dict]) -> list[dict]:
         seen[key] = c  # Last one wins (latest cycle)
     logger.debug("dedup finished input=%d kept=%d", len(comments), len(seen))
     return list(seen.values())
-
-
-def format_tui_table(comments: list[dict], pr_info: dict) -> str:
-    """Format comments as a clean TUI table."""
-    lines = [f"PR #{pr_info['number']} ({pr_info['branch']}) — {pr_info['title']}"]
-    lines.append("")
-
-    if not comments:
-        lines.append("No review comments found for this PR.")
-        return "\n".join(lines)
-
-    # Fixed column widths for clean alignment
-    col_widths = {
-        "#": 4,
-        "Source": 10,
-        "File": 25,
-        "Line": 5,
-        "Summary": 40,
-        "Status": 15,
-        "Reply": 80,
-    }
-
-    def pad(text: str, width: int) -> str:
-        """Pad/truncate text to exact width."""
-        if len(text) > width:
-            return text[: width - 1] + "…"
-        return text.ljust(width)
-
-    # Header
-    header = (
-        f"  {'#':<{col_widths['#']}} "
-        f"{'Source':<{col_widths['Source']}} "
-        f"{'File':<{col_widths['File']}} "
-        f"{'Line':<{col_widths['Line']}} "
-        f"{'Summary':<{col_widths['Summary']}} "
-        f"{'Status':<{col_widths['Status']}} "
-        f"{'Reply':<{col_widths['Reply']}}"
-    ).rstrip()
-    separator = "  " + "─" * (sum(col_widths.values()) + len(col_widths) - 1)
-
-    lines.append(header)
-    lines.append(separator)
-
-    # Rows
-    for i, c in enumerate(comments, 1):
-        summary = extract_summary(c["body"], col_widths["Summary"])
-        status = c.get("status") or "pending"
-        is_sticky = (c.get("type") or "").startswith("qodo_")
-        if is_sticky:
-            status = f"{status} \U0001f4cc"
-        file_name = (c.get("path") or "").split("/")[-1]
-        line_num = str(c.get("line") or "")
-
-        reply = (c.get("reply") or c.get("skip_reason") or "")[: col_widths["Reply"]]
-        row = (
-            f"  {pad(str(i), col_widths['#'])} "
-            f"{pad(c['source'], col_widths['Source'])} "
-            f"{pad(file_name, col_widths['File'])} "
-            f"{pad(line_num, col_widths['Line'])} "
-            f"{pad(summary, col_widths['Summary'])} "
-            f"{pad(status, col_widths['Status'])} "
-            f"{pad(reply, col_widths['Reply'])}"
-        ).rstrip()
-        lines.append(row)
-
-    # Summary counts
-    lines.append(separator)
-    status_counts: dict[str, int] = {}
-    for c in comments:
-        s = c.get("status") or "pending"
-        status_counts[s] = status_counts.get(s, 0) + 1
-    parts = [f"{v} {k}" for k, v in sorted(status_counts.items())]
-    lines.append(f"  Total: {len(comments)} — {', '.join(parts)}")
-
-    return "\n".join(lines)
 
 
 def generate_html(comments: list[dict], pr_info: dict) -> str:

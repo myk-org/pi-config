@@ -262,6 +262,16 @@ uvx myk-pi-tools@latest reviews pending-update .pi/tmp/pr-owner-repo-123-pending
 - If both `--submit` and JSON metadata `submit_action` are present, submits the review with `COMMENT`, `APPROVE`, or `REQUEST_CHANGES`.
 - Exits with an error if required `node_id` values cannot be resolved.
 
+### `reviews items`, `reviews outcome`, `reviews waiver`
+
+Used by `/review-handler`, so the model does not write tables or check GitHub states itself.
+
+| Command | Prints |
+|---|---|
+| `reviews items <json>` | Markdown tables of every item that `reviews fetch` stored in the file, numbered over all sources |
+| `reviews outcome <pr>` | Findings of a PR that were answered without a code change, and the ones still open, from the review database |
+| `reviews waiver [url] --output-dir <dir>` | JSON: whether the loop may end without a rate-limited CodeRabbit (`waive`), what to do `next`, and the `failed` checks |
+
 ### `reviews status`
 
 Shows stored review status for a PR and generates an HTML report.
