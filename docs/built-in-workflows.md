@@ -141,7 +141,7 @@ Creates a GitHub release from commit history and optionally updates version file
 
 **Prerequisites:** `uv` (`uvx`), a clean working tree, the correct target branch, and a synced remote.
 
-**Return value / effect:** Validates release state, inspects version files, drafts a changelog with one entry per pull request (`myk-pi-tools release notes`; the model only rewrites the texts for users), optionally bumps versions, and creates the GitHub release.
+**Return value / effect:** Validates release state, inspects version files, drafts a changelog with one entry per pull request (`myk-pi-tools release notes`; the model only rewrites the texts for users), and after your approval runs `myk-pi-tools release ship` in the background: it bumps the versions, opens the pull request, waits for its checks, merges, and creates the GitHub release. When it stops, for example because the pull request needs an approval, it says how to continue.
 
 ```text
 /release

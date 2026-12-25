@@ -82,39 +82,22 @@ Show as text: `current → version` per package, the version files, `skipped` pa
   `exclude <n>` per version file, `no`. Options scoped: `yes`, `no`, and `<name>: <level>` per package. The numbers for each level are in `versions`.
   After another level, put its version in the title line, the tag and the compare link.
 
-## 5. Bump
+## 5. Release
 
-Skip this step when lockstep found no version files.
-
-1. Update the files. Stage only what `updated[]` lists, and tell the user about `skipped[]`:
-
-   ```bash
-   uvx myk-pi-tools@latest release bump-version <VERSION> --files <file1> --files <file2>        # lockstep, VERSION without `v`
-   uvx myk-pi-tools@latest release bump-scoped --json --set <name>=<version> --set <name>=<version>   # scoped
-   ```
-
-2. Lock file: lockstep, run `uv lock` when `uv.lock` exists. Scoped, the command did it; run `uv lock` yourself only when `lockfile.refreshed`
-   is `false`. Stage the lock file.
-3. When `pi-orchestrator-config` is bumped, prepend its notes to `CHANGELOG.md` as `## [<version>] - <YYYY-MM-DD>` plus the entries in the style
-   of the entries already there, and stage it. Pi shows this file to users after an update.
-4. Create the branch `chore/bump-version-<VERSION>-$(date +%s)`. In a separate bash call commit and push: the branch check runs before each call.
-   Commit message and PR title: `chore: bump version to <VERSION>`, scoped `chore: bump version to <name1>@<v1>, <name2>@<v2>`.
-   Keep that prefix, changelogs leave it out.
-5. Open the PR against the target branch, wait for its required checks, and merge with `--merge --delete-branch`. NEVER use `--admin`.
-   Blocked by repository rules or permissions: ask the user to merge, then verify that the PR is MERGED. A check fails: STOP.
-6. Run `git pull --ff-only` in the checkout that has the target branch (`git worktree list`). Check it out only when no checkout has it.
-
-## 6. Create the release
-
-Write the notes to a file in the project temp directory, one file per release, and remove it afterwards. Lockstep creates one release, scoped one per package:
+1. Write the notes of each release to a file in the project temp directory.
+2. Only when `pi-orchestrator-config` is released: prepend its notes to `CHANGELOG.md` as `## [<version>] - <YYYY-MM-DD>` plus the entries in
+   the style of the entries already there, and add `--include CHANGELOG.md` below. Pi shows this file to users after an update.
+3. Run this once with `background_command`, then end your turn; the result wakes you. It bumps the versions and the lock file, opens the
+   pull request, waits for its checks, merges, updates the target branch, and creates the releases. Do none of that yourself.
 
 ```bash
-uvx myk-pi-tools@latest release create {owner}/{repo} {tag} <notes-file> [--title "<name> <version>"] [--prerelease] [--draft] [--target <branch>]
+uvx myk-pi-tools@latest release ship --target <branch> --release <tag>=<notes-file> [--release <tag>=<notes-file>] [--exclude <version-file>] [--prerelease] [--draft]
 ```
 
-Scoped releases need `--title`, else the raw tag becomes the title.
+It prints JSON. `status` is `"released"`: remove the notes files and go on. `"failed"`: show `error` and STOP. Never merge with `--admin` and never
+finish the steps by hand. When the user solved it (approved or merged the pull request, fixed a check), run what `resume` says.
 
-## 7. Summary and post-release hook
+## 6. Summary and post-release hook
 
 Only after every release was created and the target branch is up to date:
 
