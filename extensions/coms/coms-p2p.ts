@@ -71,7 +71,6 @@ import {
 	onMalformedRecoveryAborted,
 	onWsHubClientChanged,
 	pendingAsyncAgentIds,
-	publishHasBusyComsPeers,
 	publishedTaskStore,
 	publishedWorkloadSources,
 	publishedWsHubClient,
@@ -1621,8 +1620,6 @@ export function createComsPeerRuntime(
 	const peerIdleWakeStates = new Map<string, PeerIdleWakeState>();
 	const explicitlyKilledSessions = new Set<string>();
 	const explicitlyKilledNames = new Map<string, number>();
-	let unregisterHasBusyComsPeers: (() => void) | null = null;
-	let busyPeersBridgeSessionKey: string = DEFAULT_BRIDGE_SESSION_KEY;
 	const pendingReplies: Map<string, PendingReply> = new Map();
 	/** Track pending (unresponded) outbound msg_ids per target name. */
 	const pendingOutbound: Map<string, Set<string>> = new Map();
@@ -2683,23 +2680,6 @@ export function createComsPeerRuntime(
 			if (expiresAt > Date.now()) return true;
 		}
 		return false;
-	}
-
-	function hasAnyBusySameProjectPeer(): boolean {
-		if (!identity || shuttingDown) return false;
-		for (const [sid, card] of peerCards.entries()) {
-			if (sid === identity.coms_session_id) continue;
-			if (card.staleCount >= 3) continue;
-			if (isPeerCardActive(card)) return true;
-		}
-		return false;
-	}
-
-	function syncHasBusyComsPeersBridge(sessionKey: string): void {
-		if (unregisterHasBusyComsPeers && busyPeersBridgeSessionKey === sessionKey) return;
-		unregisterHasBusyComsPeers?.();
-		busyPeersBridgeSessionKey = sessionKey;
-		unregisterHasBusyComsPeers = publishHasBusyComsPeers(hasAnyBusySameProjectPeer, sessionKey);
 	}
 
 	function announcePeerLeft(sid: string, fallbackName?: string, opts?: { expectedLeave?: boolean }): boolean {
@@ -3996,9 +3976,6 @@ export function createComsPeerRuntime(
 		peerTaskRefreshInFlight.clear();
 		explicitlyKilledSessions.clear();
 		explicitlyKilledNames.clear();
-		unregisterHasBusyComsPeers?.();
-		unregisterHasBusyComsPeers = null;
-		busyPeersBridgeSessionKey = DEFAULT_BRIDGE_SESSION_KEY;
 		identity = null;
 		for (const unsub of wsHubRpcUnsubs.splice(0)) {
 			try { unsub(); } catch { /* ignore */ }
@@ -4694,7 +4671,6 @@ export function createComsPeerRuntime(
 		clearDeferredAsyncWatch();
 		const startBridgeKey = resolveComsRecoverySessionKey(ctx, piSessionId);
 		subscribeMalformedRecoveryAborted(startBridgeKey);
-		syncHasBusyComsPeersBridge(startBridgeKey);
 		try {
 			ctx.ui.setStatus("coms", `📡 ${name}@${project}`);
 			installPoolWidget(ctx);
@@ -7287,7 +7263,6 @@ Do not respond to this message.`;
 			);
 			if (activeRecoveryKey !== recoverySessionKey) {
 				subscribeMalformedRecoveryAborted(activeRecoveryKey);
-				syncHasBusyComsPeersBridge(activeRecoveryKey);
 			}
 			if (consumeStreamLoopAborted(activeRecoveryKey)) {
 				log.warn("agent_end_stream_loop_aborted", currentInbound.msg_id);
@@ -8057,9 +8032,6 @@ Do not respond to this message.`;
 		peerTaskRefreshInFlight.clear();
 		explicitlyKilledSessions.clear();
 		explicitlyKilledNames.clear();
-		unregisterHasBusyComsPeers?.();
-		unregisterHasBusyComsPeers = null;
-		busyPeersBridgeSessionKey = DEFAULT_BRIDGE_SESSION_KEY;
 		clearPoolVisibilityListeners();
 		unsubMalformedRecoveryAborted?.();
 		unsubMalformedRecoveryAborted = null;

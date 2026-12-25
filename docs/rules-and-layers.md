@@ -67,7 +67,7 @@ Two things to be clear about, because this is easy to get wrong:
 | `50-agent-bug-reporting.md` | Concise workflow for asking the user before filing a bug report on flawed instructions in bundled agents under `agents/`. |
 | `55-coms-protocol.md` | Concise always-on COMS core: activation (`coms_start`/`coms_stop`), inbound reply rule, outbound send rule, and peer-spawning discipline. Gated by `requires: coms_active`. |
 | `56-coms-reference.md` | Detailed COMS reference (peer-spawning table, Podman file-provisioning guide, full tool reference, queue management, and structured remote task delegation). Gated by `requires: coms_active` and lazy-loaded (`alwaysApply: false`). |
-| `60-task-tracking.md` | Mandatory task tracking for multi-action work: `TaskBulkCreate` first, board reconciliation, lifecycle, side questions, `[you]` user-assigned tasks, and async `taskId` enforcement. |
+| `60-task-tracking.md` | When to use tasks: one `TaskBulkCreate` for longer jobs, updates together with real work, `[you]` user-assigned tasks, and async `taskId` enforcement. |
 
 Rules with `alwaysApply: false` contribute zero tokens to the base system prompt until a matching tool, file glob, or prompt keyword triggers them.
 

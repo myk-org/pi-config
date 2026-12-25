@@ -1300,7 +1300,7 @@ export PI_TASK_AUTO_CLEAR_ENABLED=false
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `task_reminder_enabled` | boolean | `true` | `PI_TASK_REMINDER_ENABLED` | Enables the periodic nudge when tasks are pending but none is in progress. | When on, a `task-focus-reminder` message is injected to restart the turn. Requires at least one active task, no `in_progress` task, and an idle agent. Set to `false` to silence it. |
+| `task_reminder_enabled` | boolean | `true` | `PI_TASK_REMINDER_ENABLED` | Nudges an idle headless COMS peer that still has open tasks. | When on, a supervised peer that stopped with open tasks gets a `task-focus-reminder` message, at most 3 times in a row. An interactive session gets no reminders, because each one costs a turn. |
 
 ```json
 {
@@ -1312,55 +1312,11 @@ export PI_TASK_AUTO_CLEAR_ENABLED=false
 export PI_TASK_REMINDER_ENABLED=false
 ```
 
-### `task_reminder_interval_minutes`
-
-| Parameter | Type | Default | Environment variable | Description | Effect |
-|---|---|---|---|---|---|
-| `task_reminder_interval_minutes` | integer `1`-`60` | `10` | `PI_TASK_REMINDER_INTERVAL_MINUTES` | Minimum gap between two pending-task reminders. | The sweep itself runs every minute; this key is the throttle that decides when a reminder is actually delivered. Only used while `task_reminder_enabled` is on. |
-
-> **Warning:** Only integer values in the range `1`-`60` are accepted. Invalid values fall back to the next resolution layer or the default.
-
-```json
-{
-  "task_reminder_interval_minutes": 30
-}
-```
-
-### `task_stale_in_progress_enabled`
-
-| Parameter | Type | Default | Environment variable | Description | Effect |
-|---|---|---|---|---|---|
-| `task_stale_in_progress_enabled` | boolean | `true` | `PI_TASK_STALE_IN_PROGRESS_ENABLED` | Enables reminders for tasks stuck `in_progress` for too long. | When on, a stale reminder fires when an agent-assigned task without a running or queued async agent has been `in_progress` longer than `task_stale_in_progress_minutes`. Set to `false` to disable the stale check. |
-
-```json
-{
-  "task_stale_in_progress_enabled": false
-}
-```
-
-```bash
-export PI_TASK_STALE_IN_PROGRESS_ENABLED=false
-```
-
-### `task_stale_in_progress_minutes`
-
-| Parameter | Type | Default | Environment variable | Description | Effect |
-|---|---|---|---|---|---|
-| `task_stale_in_progress_minutes` | integer `5`-`1440` | `30` | `PI_TASK_STALE_IN_PROGRESS_MINUTES` | How long a task may stay `in_progress` before it counts as stale. | Acts as both the staleness threshold and the cooldown between stale reminders. Only used while `task_stale_in_progress_enabled` is on. |
-
-> **Warning:** Only integer values in the range `5`-`1440` are accepted. Invalid values fall back to the next resolution layer or the default.
-
-```json
-{
-  "task_stale_in_progress_minutes": 60
-}
-```
-
 ### `task_headless_idle_reminder_minutes`
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `task_headless_idle_reminder_minutes` | integer `1`-`30` | `2` | `PI_TASK_HEADLESS_IDLE_REMINDER_MINUTES` | Base idle delay before a headless supervised COMS peer is nudged about open unblocked tasks. | Active only when `PI_COMS_SUPERVISED_PEER=1` and either `task_reminder_enabled` or `task_stale_in_progress_enabled` is on. Replaces the unbounded 10m/30m timers on supervised peers (falling back only on unexpected error) so an externally blocked peer stops burning tokens after the cap. Fires only after a run settles (`!agentBusy && !inAgentRun`), with `0` running/queued async agents for the current session, and at least one unblocked non-user `in_progress` or `pending` task, delivered with `deliverAs: "followUp"`. Uses bounded backoff (`1x`, `2.5x`, `5x`, max 3 consecutive nudges) and resets on any real non-reminder turn or open-task structural state change (ignoring token telemetry writes and completed-task GC). Interactive TUI sessions keep their 10m/30m thresholds unchanged. |
+| `task_headless_idle_reminder_minutes` | integer `1`-`30` | `2` | `PI_TASK_HEADLESS_IDLE_REMINDER_MINUTES` | Base idle delay before a headless supervised COMS peer is nudged about open unblocked tasks. | Active only when `PI_COMS_SUPERVISED_PEER=1` and `task_reminder_enabled` is on. Limited to 3 nudges in a row, so an externally blocked peer stops burning tokens after the cap. Fires only after a run settles (`!agentBusy && !inAgentRun`), with `0` running/queued async agents for the current session, and at least one unblocked non-user `in_progress` or `pending` task, delivered with `deliverAs: "followUp"`. Uses bounded backoff (`1x`, `2.5x`, `5x`, max 3 consecutive nudges) and resets on any real non-reminder turn or open-task structural state change (ignoring token telemetry writes and completed-task GC). |
 
 > **Warning:** Only integer values in the range `1`-`30` are accepted. Invalid values fall back to the next resolution layer or the default.
 

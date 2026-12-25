@@ -1,6 +1,6 @@
 /**
  * Unit tests for #1682: stalled-idle push-wake, unexpected Peer left wake,
- * and live `hasBusyComsPeers` bridge publication.
+ *
  */
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
@@ -16,7 +16,7 @@ import {
 	loadPitasks,
 } from "../../../extensions/coms/coms-shared.js";
 import { createComsPeerRuntime, type ComsPeerRuntime, type ComsPeerStopOptions } from "../../../extensions/coms/coms-p2p.js";
-import { hasBusyComsPeers, publishTaskStore, publishWorkloadSources, publishWsHubClient, resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
+import { publishTaskStore, publishWorkloadSources, publishWsHubClient, resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
 import { createWsHubClient, type WsHubClient } from "../../../extensions/shared/ws-hub-client.js";
 import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -325,27 +325,6 @@ describe("COMS push-wake helpers & runtime (#1682)", () => {
 		rebornPeer.disconnect();
 		await waitFor(() => parent.sent.some((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE && s.msg.content.includes("reborn-w")));
 		assert.deepEqual(parent.sent.find((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE && s.msg.content.includes("reborn-w"))!.opts, { deliverAs: "followUp", triggerTurn: true });
-	});
-
-	it("publishes live hasBusyComsPeers across busy transitions until stop", async () => {
-		const { workspace, comsDir, project } = setupWorkspace("bridge");
-		const parentSid = "sess-parent-br", workerSid = "sess-worker-br";
-
-		const parent = await bootPeer({ name: "parent", sessionId: parentSid, project, cwd: workspace, comsDir });
-		assert.equal(hasBusyComsPeers(parentSid), false);
-
-		const w1 = await simPeer({ sid: workerSid, name: "w1", project, cwd: workspace, tasks: [], busy: false });
-		for (const patch of [{ busy: true }, { agents: 1 }, { queue_depth: 1 }]) {
-			await w1.heartbeat({ busy: false, agents: 0, queue_depth: 0, ...patch });
-			await waitFor(() => hasBusyComsPeers(parentSid) === true);
-			await w1.heartbeat({ busy: false, agents: 0, queue_depth: 0 });
-			await waitFor(() => hasBusyComsPeers(parentSid) === false);
-		}
-
-		await w1.heartbeat({ busy: true });
-		await waitFor(() => hasBusyComsPeers(parentSid) === true);
-		await parent.runtime.stop({ reason: "stop" });
-		assert.equal(hasBusyComsPeers(parentSid), false);
 	});
 
 	it("discards stale task.list RPC response when newer task.changed event arrives in flight", async () => {

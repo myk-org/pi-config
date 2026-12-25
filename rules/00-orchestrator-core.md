@@ -16,8 +16,5 @@ Outside slash commands, delegate implementation to specialists: code changes →
 
 ## Before Implementation (MANDATORY)
 
-**For 2+ distinct actions — requested, or set in motion by an async result — your first action is one `TaskBulkCreate` listing every step**
-— before the first edit or the first agent call (see `60-task-tracking.md`).
-
 Before any code changes (unless skipped per `05-issue-first-workflow.md`), complete its Pre-Implementation Checklist (root cause investigated, GitHub issue
 created, on issue branch).

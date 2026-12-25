@@ -21,11 +21,6 @@ import {
 	taskCompletionNotice,
 	tasksOverlayDeps,
 } from "../../../extensions/pitasks/tasks-view.js";
-import {
-	decidePendingReminder,
-	selectActiveTasks,
-	selectStaleTasks,
-} from "../../../extensions/pitasks/reminders.js";
 import { openTasksOverlay } from "../../../extensions/pitasks/tasks-ui.js";
 import { clearLogLevelCache, getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import type { Task } from "../../../extensions/pitasks/types.js";
@@ -159,25 +154,6 @@ describe("the owner's tasks sort first within a status group (#1090)", () => {
 
 	it("orders selectTaskRows by status group, then owner first, then id", () => {
 		assert.deepEqual(selectTaskRows(rows()).map((t) => t.id), ["3", "1", "2", "5", "4"]);
-	});
-});
-
-describe("the owner's tasks never nag (#1090)", () => {
-	const old = new Date(0).toISOString();
-
-	it("excludes user tasks from active and stale reminder selection while keeping the agent's own stale", () => {
-		const tasks = [{ status: "pending", assignee: "user", createdAt: 0, statusHistory: { pending_at: old } }];
-		assert.deepEqual(selectActiveTasks(tasks).active, []);
-		assert.equal(
-			decidePendingReminder({ tasks, agentBusy: false, lastReminderAt: 0, now: 10_000_000, threshold: 1_000 }).fire,
-			false,
-		);
-
-		const stale = [{ status: "in_progress", assignee: "user", statusHistory: { in_progress_at: old } }];
-		assert.deepEqual(selectStaleTasks(stale, 10_000_000, 1_000), []);
-		// The agent's own task still is stale: the exclusion is the assignee, not the clock.
-		const agentTask = [{ status: "in_progress", assignee: "llm", statusHistory: { in_progress_at: old } }];
-		assert.equal(selectStaleTasks(agentTask, 10_000_000, 1_000).length, 1);
 	});
 });
 
