@@ -8,7 +8,8 @@ Tasks are for the user to follow a longer job and for you to resume it. They are
   `TaskCreate` only for a step you find later. For several issues, use one task per stage per issue (`#<n>: <stage>`) with `blockedBy`.
 - **Update together with real work:** send `TaskUpdate` (`in_progress`, `completed`, `deleted`) in the same turn as the next real tool call. Several updates go in
   one turn. Before your final answer, close or delete what is finished or obsolete.
-- An async agent with a `taskId` completes that task when it succeeds. Give it the id of a task that ends with that agent, never of a whole stage.
+- An async agent completes the task of its `taskId` when it succeeds (not with `fireAndForget`). Give it the id of a task that ends with that agent, never of a
+  whole stage. Work without a task: `taskId: "-1"`.
 - Status reports come from `TaskList`, not from memory.
 
 ## Tasks for the User (`assignee: "user"`)
