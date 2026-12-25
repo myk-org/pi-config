@@ -6,7 +6,6 @@ import { sendTrackedDelivery } from "../shared/queued-deliveries.js";
 import { createAsyncStreamParser, formatStreamChunkText } from "./async-status-parse.js";
 import { isProcessAlive, signalAndReportSurvivors } from "./async-kill-signal.js";
 import { createLogger } from "../shared/logger.js";
-import { publishedWsHubClient } from "../shared/session-bridge.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -25,7 +24,7 @@ import { getAfkState, type SessionAfkState } from "./afk-state.js";
 import type { AgentConfig, AgentDiscoveryResult } from "./agents.js";
 import type { ModelOverride } from "./model-tiers.js";
 import { resolveAgentModelProvider } from "./resolve-agent-model.js";
-import { buildSubagentChildSpec, hasLogin, type SubagentModelRegistryLike } from "./subagent-child-spec.js";
+import { buildSubagentChildSpec, hasLogin, liveParentSessionId, type SubagentModelRegistryLike } from "./subagent-child-spec.js";
 import type { IssuedConfirmBridgeToken, SubagentConfirmBridgeServer } from "./subagent-confirm-bridge.js";
 import { appendModelUsageRecords, normalizeUsage, type ModelUsageSummary } from "./usage-recording.js";
 import {
@@ -2082,11 +2081,6 @@ export function registerAsyncAgents(
     let jitiProbes: string[] = [];
     let runnerPath: string;
     let startedAt: number;
-    const liveParentSessionId =
-      publishedWsHubClient(resolvedSessionId || undefined)?.getSessionId()?.trim() ||
-      publishedWsHubClient()?.getSessionId()?.trim() ||
-      resolvedSessionId ||
-      `${process.pid}:${process.cwd()}`;
     const resolvedParentAfkState =
       options?.parentAfkState ??
       (liveCtx
@@ -2109,7 +2103,7 @@ export function registerAsyncAgents(
         parentThinkingLevel: resolvedParentThinkingLevel,
         parentSessionId,
         displayName: options?.name,
-        parentPidashSessionId: liveParentSessionId,
+        parentPidashSessionId: liveParentSessionId(resolvedSessionId),
         disablePidash: options?.disablePidash === true,
         explicit: options?.explicit,
         extraEnv,

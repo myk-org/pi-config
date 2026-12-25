@@ -43,6 +43,7 @@ import {
   processPiPendingUiEvent,
   reconcileActiveAsyncAgents,
   registerPidashSession,
+  resolveParentSessionId,
   resetSessionViewState,
   sanitizeSessionForRemoteViewer,
   snapshotPendingUiRequests,
@@ -594,7 +595,7 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
         }
       }
       if (typeof parsed.parentSessionId === "string" && parsed.parentSessionId.trim()) {
-        piClient.session.parentSessionId = parsed.parentSessionId.trim();
+        piClient.session.parentSessionId = resolveParentSessionId(piClients, parsed.parentSessionId.trim());
       }
       updatePidashSession(piClient.session, parsed);
       if (parsed.tokens !== undefined) {

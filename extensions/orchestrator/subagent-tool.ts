@@ -100,7 +100,7 @@ import {
   resolveAgentModelProvider,
   type SubagentModelOverrideConflict,
 } from "./resolve-agent-model.js";
-import { buildSubagentChildSpec, type SubagentModelRegistryLike } from "./subagent-child-spec.js";
+import { buildSubagentChildSpec, liveParentSessionId, type SubagentModelRegistryLike } from "./subagent-child-spec.js";
 import type { IssuedConfirmBridgeToken, SubagentConfirmBridgeServer } from "./subagent-confirm-bridge.js";
 import { MODEL_TIERS, type ModelOverride, type ModelTier } from "./model-tiers.js";
 import { parseModelOverride, mergeModelOverride } from "./parse-model-override.js";
@@ -535,7 +535,7 @@ export async function runSingleAgent(
       modelRegistry: thinkingContext?.modelRegistry,
       parentThinkingLevel: thinkingContext?.parentThinkingLevel,
       displayName,
-      parentPidashSessionId: `${process.pid}:${process.cwd()}`,
+      parentPidashSessionId: liveParentSessionId(),
       explicit,
       confirmBridgeEnv: issuedConfirmBridge?.env,
       parentAfkState: typeof parentAfkState === "function" ? parentAfkState() : parentAfkState,

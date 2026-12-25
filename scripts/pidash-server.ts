@@ -1500,18 +1500,18 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
           })
           .catch((err: any) => {
             const detail = err?.message ?? String(err);
-            serverLog.warn("hub_session_snapshot_failed", {
-              sessionId: watchId,
-              error: detail,
-            });
+            // A tab can keep showing a session after it ended, and asks for it again on each reconnect.
+            const ended = err?.code === "not_found";
+            if (ended) serverLog.debug("watched_session_ended", { sessionId: watchId });
+            else serverLog.warn("hub_session_snapshot_failed", { sessionId: watchId, error: detail });
             if (browserWatchMap.get(ws) === watchId && browserClients.has(ws)) {
               try {
                 ws.send(
                   JSON.stringify({
                     type: "error",
-                    code: "hub_unavailable",
+                    code: ended ? "session_ended" : "hub_unavailable",
                     sessionId: watchId,
-                    message: "Unable to fetch session snapshot from pi-ws-server.",
+                    message: ended ? "This session has ended." : "Unable to fetch session snapshot from pi-ws-server.",
                     error: detail,
                   }),
                 );

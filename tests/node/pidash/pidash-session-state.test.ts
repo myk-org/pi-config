@@ -29,6 +29,24 @@ function registration(overrides: Record<string, unknown> = {}) {
 }
 
 describe("pidash session registration", () => {
+  it("matches a parent reported as pid and folder to its session, whichever registers first", () => {
+    const updates: any[] = [];
+    const state = createPidashSessionState(event => updates.push(event));
+    const parent = registration({ sessionId: "main-1" });
+    const peer = (sessionId: string) =>
+      registration({ sessionId, pid: 43, supervisedPeer: true, parentSessionId: "42:/project" });
+
+    state.register({}, peer("early"));
+    state.register({}, registration({ sessionId: "in-container", container: true }));
+    assert.equal(state.sessions.get("early")?.session.parentSessionId, "42:/project");
+
+    state.register({}, parent);
+    state.register({}, peer("late"));
+    assert.equal(state.sessions.get("early")?.session.parentSessionId, "main-1");
+    assert.equal(state.sessions.get("late")?.session.parentSessionId, "main-1");
+    assert.ok(updates.some(update => update.type === "session_updated" && update.session.sessionId === "early"));
+  });
+
   it("retains prompt state during a reconnect", () => {
     const updates: object[] = [];
     const state = createPidashSessionState(event => updates.push(event));

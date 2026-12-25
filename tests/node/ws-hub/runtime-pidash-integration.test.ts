@@ -805,16 +805,16 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
     assert.equal(result.snapshot.sessionId, fakePi.sessionId);
   });
 
-  it("sends hub_unavailable error to browser when session.snapshot RPC fails", async () => {
+  it("tells the browser that a session has ended when the hub does not know it", async () => {
     const { pidash } = await startStack();
     const browser = await connectWs(`ws://127.0.0.1:${pidash.port}/ws/browser`);
     browser.send({ type: "watch", sessionId: "non-existent-session" });
 
     const errMsg = await browser.waitFor(
-      (m) => m.type === "error" && m.code === "hub_unavailable" && m.sessionId === "non-existent-session",
-      "hub_unavailable error frame",
+      (m) => m.type === "error" && m.code === "session_ended" && m.sessionId === "non-existent-session",
+      "session_ended error frame",
     );
-    assert.equal(errMsg.code, "hub_unavailable");
+    assert.equal(errMsg.code, "session_ended");
     assert.equal(errMsg.sessionId, "non-existent-session");
   });
 

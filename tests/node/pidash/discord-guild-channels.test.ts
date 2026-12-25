@@ -1522,6 +1522,20 @@ describe("createGuildChannelManager lifecycle", () => {
     mgr.dispose();
   });
 
+  it("creates a channel only for a new session that stays", async () => {
+    const fake = createFakeGuildPort({ cleanupMode: "delete", liveSessions: new Set(["70:/work/brief", "71:/work/stays"]) });
+    const mgr = createGuildChannelManager(fake.port);
+
+    mgr.onSessionConnected({ sessionId: "70:/work/brief", cwd: "/work/brief" });
+    mgr.onSessionConnected({ sessionId: "71:/work/stays", cwd: "/work/stays" });
+    mgr.onSessionDisconnected("70:/work/brief");
+    assert.equal(mgr.channelIdForSession("71:/work/stays"), null);
+    await fake.fireAllTimers();
+
+    assert.deepEqual(Object.keys(mgr.getMappings()), ["71:/work/stays"]);
+    mgr.dispose();
+  });
+
   it("schedules cleanup when a session disconnects while its first channel is still being created", async () => {
     const fake = createFakeGuildPort({ cleanupMode: "archive", reconnectGraceMs: 15_000 });
     fake.pauseList();
