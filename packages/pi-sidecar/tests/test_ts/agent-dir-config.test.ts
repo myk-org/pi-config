@@ -10,6 +10,7 @@ import {
   readSettingsSeed,
   resolveInternalAgentDir,
 } from "../../src/sessions.js";
+import { isPrivateDir } from "../../src/provider-runtime.js";
 import { createLogger } from "../../src/logger.js";
 import { makeTempDir } from "./helpers/temp-dirs.js";
 
@@ -85,6 +86,19 @@ describe("resolveInternalAgentDir", () => {
     withAgentDirEnv(undefined, () => {
       assert.equal(resolveInternalAgentDir(), "/tmp/pi-sidecar-agent");
     });
+  });
+});
+
+describe("isPrivateDir", () => {
+  it("accepts only a folder that no other user can have written to", () => {
+    const dir = (uid: number, mode: number, isDirectory = true) => ({ uid, mode, isDirectory: () => isDirectory });
+    assert.equal(isPrivateDir(dir(1000, 0o40700), 1000), true);
+    assert.equal(isPrivateDir(dir(0, 0o40755), 1000), true, "a folder root prepared");
+    assert.equal(isPrivateDir(dir(1001, 0o40700), 1000), false, "another user's folder");
+    assert.equal(isPrivateDir(dir(1000, 0o40770), 1000), false, "group may write");
+    assert.equal(isPrivateDir(dir(1000, 0o41777), 1000), false, "everyone may write");
+    assert.equal(isPrivateDir(dir(1000, 0o120777, false), 1000), false, "a link");
+    assert.equal(isPrivateDir(dir(0, 0o40700), undefined), false, "owner cannot be checked");
   });
 });
 

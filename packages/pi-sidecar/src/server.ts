@@ -9,3 +9,9 @@ process.argv[1] = "";
 import { bindSidecarListenExit, startSidecar } from "./index.js";
 const handle = startSidecar();
 bindSidecarListenExit(handle);
+
+// Without this, a container (where the sidecar is PID 1) ignores the stop signal until it is killed.
+// A second signal ends the process at once.
+for (const signal of ["SIGTERM", "SIGINT"] as const) {
+  process.once(signal, () => void handle.close().finally(() => process.exit(0)));
+}

@@ -1,5 +1,6 @@
-import { accessSync, existsSync, readFileSync, statSync } from "node:fs";
+import { accessSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -714,6 +715,30 @@ export function resolveInternalAgentDir(explicit?: string): string {
   return resolved;
 }
 
+/** Whether only this user or root can have put files into a folder. Unknown (no uid, as on Windows) counts as no. Exported for tests. */
+export function isPrivateDir(dir: { isDirectory(): boolean; uid: number; mode: number }, uid: number | undefined): boolean {
+  return uid !== undefined && dir.isDirectory() && (dir.uid === uid || dir.uid === 0) && (dir.mode & 0o022) === 0;
+}
+
+/**
+ * The default agent dir has a fixed name in `/tmp`, and code is loaded from it (`extensions/`,
+ * commands in `models.json`). When another user may have written to it, use a new private folder
+ * instead, removed when the process ends.
+ */
+function privateDefaultAgentDir(): string {
+  try {
+    mkdirSync(INTERNAL_AGENT_DIR, { mode: 0o700 });
+    return INTERNAL_AGENT_DIR;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+  }
+  if (isPrivateDir(lstatSync(INTERNAL_AGENT_DIR), process.getuid?.())) return INTERNAL_AGENT_DIR;
+  const dir = mkdtempSync(join(tmpdir(), "pi-sidecar-agent-"));
+  process.once("exit", () => rmSync(dir, { recursive: true, force: true }));
+  agentDirLog.warn(`Default agent dir may be written by other users; using a new private one: ignored=${INTERNAL_AGENT_DIR}, dir=${dir}`);
+  return dir;
+}
+
 /**
  * Ambient-marker value on `apiKey`; string apiKeys cannot carry it (undefined).
  *
@@ -1265,7 +1290,8 @@ export class PiProviderRuntime implements ProviderRuntime {
   private refreshModelsJsonDiagnostic: AgentSessionRuntimeDiagnostic | null | undefined = undefined;
 
   constructor(options?: PiProviderRuntimeOptions) {
-    this.agentDir = resolveInternalAgentDir(options?.agentDir);
+    const agentDir = resolveInternalAgentDir(options?.agentDir);
+    this.agentDir = agentDir === INTERNAL_AGENT_DIR ? privateDefaultAgentDir() : agentDir;
     this.settingsSeed = readSettingsSeed(this.agentDir);
     this.trustedKeyScopedProviders = readTrustedKeyScopedProviders(this.agentDir);
     this.legacyAmbientProviders = options?.legacyAmbientProviders ?? new WeakSet<Provider>();
