@@ -1548,7 +1548,9 @@ export function registerPidash(
     }
     return Number(getSetting(getPidashCwd(ctx), "pidash_port")) || DEFAULT_PIDASH_PORT;
   };
-  const isPidashEnabled = (ctx?: any): boolean => Boolean(getSetting(getPidashCwd(ctx), "pidash_enable"));
+  // `pidash_enable` only controls the local daemon: a remote hub's PiDash always needs this session's data.
+  const isPidashEnabled = (ctx?: any): boolean =>
+    isRemoteHubMode(getPidashCwd(ctx)) || Boolean(getSetting(getPidashCwd(ctx), "pidash_enable"));
 
   // ── Closure state ──────────────────────────────────────────────────
 
@@ -3324,6 +3326,8 @@ export function registerPidash(
       if (isHeadlessChildSession(registrationEnv) || (ctx != null && !hasInteractiveTui(ctx, registrationEnv))) return;
       clearSettingsCache();
       const effectiveCtx = ctx ?? { cwd, hasUI: false, mode: "tui" };
+      // These settings configure the local daemon; "restart" here would drop the hub connection.
+      if (isRemoteHubMode(getPidashCwd(effectiveCtx))) return;
 
       if (!isPidashEnabled(effectiveCtx)) {
         await client.executeAction("stop", effectiveCtx);
