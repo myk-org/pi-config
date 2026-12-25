@@ -52,7 +52,7 @@ and `scripts/check-test-isolation.mjs`) so missing mocks can never touch real ho
 ## Packaging & Published-Install Invariants
 
 - **`npm pack` (`package.json` `files`):** Keep explicit daemon scripts (`scripts/pidash-server.ts`,
-  `scripts/pidiff-server.ts`, `scripts/pidiff-git-diff.ts`, `scripts/pidiff-git-ignore.ts`,
+  `scripts/pidiff-server.ts`, `scripts/pidiff-git-diff.ts`,
   `scripts/daemon-shared.ts`, `scripts/serve-ui.ts`, `scripts/pidash-discord.ts`, `scripts/httpd.py`)
   and UI `src/` + `dist/` (never pack the entire `extensions/pidash/` directory). `prepack` runs
   `npm run build:extension-uis`.

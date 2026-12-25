@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isPidiffConnectableCtx, registerPidiff } from "../../../extensions/pidiff/pidiff.ts";
 import { setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
-import { createRepoCheckoutMatcher, isSameGitRepoCheckout } from "../../../scripts/pidiff-git-diff.ts";
+import { createRepoCheckoutMatcher } from "../../../scripts/pidiff-git-diff.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
@@ -323,7 +323,7 @@ describe("supervised RPC daemon management guards (#1501)", () => {
   });
 });
 
-describe("isSameGitRepoCheckout & createRepoCheckoutMatcher (#1501)", () => {
+describe("createRepoCheckoutMatcher (#1501)", () => {
   it("matches exact checkout and linked worktree, rejects unrelated repo, and deduplicates concurrent async lookups", async () => {
     const dir = makeTempDir("pidiff-matcher-");
     const repoA = join(dir, "repo-a");
@@ -336,9 +336,8 @@ describe("isSameGitRepoCheckout & createRepoCheckoutMatcher (#1501)", () => {
       initGitRepo(repoB, "main");
       execFileSync("git", ["worktree", "add", "-b", "feat/wt-a", wtA], { cwd: repoA, stdio: "ignore", env: isolatedGitEnv() });
 
-      assert.equal(isSameGitRepoCheckout(repoA, repoA), true);
-      assert.equal(isSameGitRepoCheckout(repoA, wtA), true);
-      assert.equal(isSameGitRepoCheckout(repoA, repoB), false);
+      const real = createRepoCheckoutMatcher(repoA);
+      assert.deepEqual(await Promise.all([repoA, wtA, repoB].map(real.matchesAsync)), [true, true, false]);
 
       let candidateCalls = 0;
       const matcher = createRepoCheckoutMatcher("/repo/main", () => "git", async (_bin, cwd) => {
