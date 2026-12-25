@@ -680,10 +680,6 @@ describe("Deep settings store — unified schema, cache, and atomic persistence 
 			getSettingDynamic(tmp, "log_coms");
 			parseSettingInput("dangerous_command_allowlist", '["git status"]');
 			assert.deepEqual(debugMessages, [], "hot lookups must not spam the bypass logger");
-
-			// Opt-in audit mode (used by file-logger's 30s-cached resolveMinLevel) still emits diagnostics
-			resolveSetting(tmp, "log_coms", { audit: true });
-			assert.deepEqual(debugMessages, ["resolved setting"]);
 		} finally {
 			setSettingsLogger({});
 		}

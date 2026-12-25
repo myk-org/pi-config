@@ -89,19 +89,19 @@ describe("hot path logging", () => {
     }
   });
 
-  it("logs an audited setting once until its value source changes", () => {
+  it("logs an audited setting only when its value source changes", () => {
     const project = makeTempDir("hot-path-log-project-");
     const messages: unknown[] = [];
     setSettingsLogger({ debug: (_msg, context) => messages.push(context) });
 
     resolveSetting(project, "log_coms", { audit: true });
-    resolveSetting(project, "log_coms", { audit: true });
-    assert.equal(messages.length, 1);
+    assert.equal(messages.length, 0, "a default is not reported");
 
     mkdirSync(join(project, ".pi"));
     writeFileSync(join(project, ".pi", SETTINGS_FILE), '{"log_coms":"debug"}');
     resolveSetting(project, "log_coms", { audit: true, verifyFresh: true });
-    assert.equal(messages.length, 2);
+    resolveSetting(project, "log_coms", { audit: true });
+    assert.equal(messages.length, 1);
   });
 
   it("logs an audited setting again when only its value changed", () => {
@@ -122,8 +122,14 @@ describe("hot path logging", () => {
     setLogLevelDiagnosticLogger({ info: (_msg, context) => reported.push(context) });
 
     isLevelEnabled("coms", "debug");
-    t.mock.timers.tick(31_000);
-    isLevelEnabled("coms", "debug");
+    assert.equal(reported.length, 0, "a default is not reported");
+    const previous = process.env.PI_LOG_COMS;
+    process.env.PI_LOG_COMS = "warn";
+    t.after(() => { if (previous === undefined) delete process.env.PI_LOG_COMS; else process.env.PI_LOG_COMS = previous; });
+    for (let i = 0; i < 2; i++) {
+      t.mock.timers.tick(31_000);
+      isLevelEnabled("coms", "debug");
+    }
     assert.equal(reported.length, 1);
   });
 

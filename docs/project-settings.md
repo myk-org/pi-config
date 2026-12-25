@@ -52,6 +52,10 @@ malformed JSON (logs a warning and leaves the file untouched), or when running a
 (`PI_SUBAGENT_CHILD=1`), supervised COMS peer (`PI_COMS_SUPERVISED_PEER=1`), headless session, or
 test process pointing at a real `HOME`.
 
+Before each write, the previous version of the file is kept next to it as `pi-config-settings.json.bak.1`,
+`.bak.2` and so on. `settings_backup_count` (`PI_SETTINGS_BACKUP_COUNT`, default `5`, at most `20`) sets how many
+are kept; `0` turns backups off.
+
 `pi-config-settings.json` is the only settings filename read or written (issue #1086). A legacy
 `pi-config-settings.jsonc` used to win over the `.json` file, which silently hid settings written to
 `.json` — including `dangerous_command_allowlist` entries added by an approval, so the gate started

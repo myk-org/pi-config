@@ -491,8 +491,11 @@ const lastReportedLevel = new Map<string, string>();
 
 function logLevelIfChanged(context: { name: string; source: string; level: string }): void {
   const key = `${context.source}:${context.level}`;
-  if (lastReportedLevel.get(context.name) === key) return;
+  const last = lastReportedLevel.get(context.name);
+  if (last === key) return;
   lastReportedLevel.set(context.name, key);
+  // A default is not a decision: every process would write one line per logger for it.
+  if (last === undefined && context.source === "default") return;
   logLevelDecision("resolved log level", context);
 }
 
