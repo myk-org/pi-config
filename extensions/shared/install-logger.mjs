@@ -215,14 +215,15 @@ export function appendGuardedLogLine(filePath, line) {
   }
 }
 
-export function createLogger(name, prefix) {
+/** `homeDir`: folder whose `.pi/logs` gets the file. Scripts for developing this repo pass the repo. */
+export function createLogger(name, prefix, homeDir) {
   const safeName = name.replace(/[^a-zA-Z0-9._-]/g, "_");
   const envKey = `PI_LOG_${name.replaceAll("-", "_").toUpperCase()}`;
   const minimum = LEVEL_ORDER[process.env[envKey] ?? "info"] ?? LEVEL_ORDER.info;
   return createLoggerCore(name, prefix, {
     isLevelEnabled: level => minimum >= 0 && LEVEL_ORDER[level] >= minimum,
     write: line => {
-      const logPath = resolveGuardedLogPath(homedir(), safeName, "install.log");
+      const logPath = resolveGuardedLogPath(homeDir ?? homedir(), safeName, "install.log");
       appendGuardedLogLine(logPath, line);
     },
   });

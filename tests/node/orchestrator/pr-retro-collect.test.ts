@@ -6,6 +6,7 @@ import { afterEach, describe, it } from "node:test";
 import {
   LARGE_OUTPUT_THRESHOLD_BYTES,
   encodeSessionDirPrefix,
+  parseCliArgs,
   scanSessionLogs,
 } from "../../../scripts/pr-retro-collect.mjs";
 
@@ -22,6 +23,13 @@ afterEach(() => {
     const dir = tmpDirs.pop()!;
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+describe("pr-retro-collect command line", () => {
+  it("leaves the sessions folder unset, so the collector's own default applies", () => {
+    // null would skip the default and the command would silently read no session at all.
+    assert.equal(parseCliArgs(["--pr", "1"]).sessionsDir, undefined);
+  });
 });
 
 describe("pr-retro-collect oversized session tailing", () => {

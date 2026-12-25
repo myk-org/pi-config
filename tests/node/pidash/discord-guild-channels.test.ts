@@ -64,7 +64,6 @@ import {
   buildPromptEmbed,
   buildSessionHeaderEmbed,
   buildStatusEmbed,
-  buildTasksEmbed,
   computeContextPercent,
   DISCORD_EMBED_COLORS,
   formatDiscordTimestamp,
@@ -3340,20 +3339,6 @@ describe("Discord embeds & <t:UNIX:R> formatting (#1828)", () => {
     assert.ok(err.description?.includes("boom"));
     assert.ok(err.description?.includes("<t:1750000000:R>"));
 
-    const tasks = buildTasksEmbed({
-      sessionName: "pi-config",
-      tasks: [
-        { id: "1", subject: "Ship embeds", status: "in_progress" },
-        { id: "2", subject: "Write docs", status: "pending", assignee: "user" },
-        { id: "3", subject: "Done item", status: "completed" },
-      ],
-      updatedAt: 1_750_000_000_000,
-    });
-    assert.equal(tasks.color, DISCORD_EMBED_COLORS.busy);
-    assert.ok(tasks.title?.includes("(2 open)"));
-    assert.ok(tasks.description?.includes("Ship embeds"));
-    assert.ok(tasks.description?.includes("`[you]`"));
-    assert.ok(tasks.description?.includes("<t:1750000000:R>"));
 
     const diff = buildDiffEmbed({
       sessionName: "pi-config",

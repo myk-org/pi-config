@@ -28,12 +28,6 @@ export const DESCRIBE_MAX_REPLY_BYTES = 1024 * 1024;
 /** Per-section cap: a peer cannot flood the detail pane with thousands of rows. */
 export const DESCRIBE_MAX_ENTRIES = 50;
 
-export interface DescribeReply {
-  type: "describe_reply";
-  msg_id: string;
-  detail: PeerWorkloadDetail | null;
-}
-
 /** An answered peer (`ok`, possibly with nothing active) versus a failed drilldown. */
 export type DescribeResult =
   | { ok: true; detail: PeerWorkloadDetail; truncated: WorkloadTruncation }

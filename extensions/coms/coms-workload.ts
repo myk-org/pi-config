@@ -13,7 +13,6 @@
  */
 import { formatCronSchedule, formatNextRunLabel, toCronStatusTaskView } from "../orchestrator/cron-status-format.js";
 import { formatDuration } from "../orchestrator/async-agents.js";
-import { formatTaskRowLine } from "../pitasks/tasks-view.js";
 import { sanitizePeerText } from "./peer-text.js";
 import { createLogger } from "../shared/logger.js";
 import type { PeerWorkloadCounts } from "./coms-registry-core.js";
@@ -243,60 +242,4 @@ export interface WorkloadTruncation {
   agents?: number;
   tasks?: number;
   crons?: number;
-}
-
-/** The drilldown body: three sections with the existing formatters, omitted when empty.
- *  Every peer-supplied field is sanitized here — a reply can carry ANSI a pane must not obey. */
-export function workloadSectionLines(
-  detail: PeerWorkloadDetail,
-  truncated: WorkloadTruncation = {},
-): string[] {
-  const lines: string[] = [];
-  if (detail.agents.length > 0) {
-    lines.push(`agents (${detail.agents.length})`);
-    for (const agent of detail.agents) {
-      // An agent without a purpose keeps its identity columns, without trailing blanks.
-      lines.push(
-        `  ${agentLabel(agent)}  ${sanitizePeerText(agent.state, STATE_MAX)}  ${sanitizePeerText(agent.elapsed, ELAPSED_MAX)}  ${sanitizePeerText(agent.purpose, PURPOSE_MAX)}`.trimEnd(),
-      );
-    }
-    pushTruncated(lines, truncated.agents);
-  }
-  if (detail.tasks.length > 0) {
-    lines.push(`tasks (${detail.tasks.length})`);
-    for (const task of detail.tasks) {
-      lines.push(
-        `  ${formatTaskRowLine({
-          id: sanitizePeerText(task.id, ID_MAX),
-          status: sanitizePeerText(task.status, STATE_MAX),
-          subject: sanitizePeerText(task.subject, SUBJECT_MAX),
-          blockedBy: (task.blockedBy ?? []).map((id) => sanitizePeerText(id, ID_MAX)),
-          assignee: sanitizePeerText(task.assignee ?? "", STATE_MAX),
-        })}`,
-      );
-    }
-    pushTruncated(lines, truncated.tasks);
-  }
-  if (detail.crons.length > 0) {
-    lines.push(`crons (${detail.crons.length})`);
-    for (const cron of detail.crons) {
-      lines.push(
-        `  ${sanitizePeerText(cron.id, ID_MAX)}  ${sanitizePeerText(cron.schedule, SCHEDULE_MAX)}  ${sanitizePeerText(cron.next, NEXT_MAX)}  ${sanitizePeerText(cron.description, DESCRIPTION_MAX)}`.trimEnd(),
-      );
-    }
-    pushTruncated(lines, truncated.crons);
-  }
-  if (lines.length === 0) lines.push(WORKLOAD_NONE_LINE);
-  return lines;
-}
-
-function pushTruncated(lines: string[], more: number | undefined): void {
-  if (typeof more === "number" && more > 0) lines.push(`  … ${more} more`);
-}
-
-/** Identity first: `name (id)` when the peer reported both, the id alone otherwise. */
-function agentLabel(agent: DescribeAgent): string {
-  const id = sanitizePeerText(agent.id, ID_MAX);
-  const name = sanitizePeerText(agent.name, NAME_MAX);
-  return name ? `${name} (${id})` : id;
 }

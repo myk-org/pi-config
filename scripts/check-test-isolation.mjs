@@ -50,7 +50,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createLogger } from "../extensions/shared/install-logger.mjs";
 
-const log = createLogger("check-test-isolation");
+const log = createLogger("check-test-isolation", undefined, path.resolve(import.meta.dirname, ".."));
 
 export const RULES = Object.freeze({
   HARDCODED_HOME_PATH: "hardcoded-home-path",

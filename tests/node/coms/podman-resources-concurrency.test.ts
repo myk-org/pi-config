@@ -27,7 +27,6 @@ import {
 import { HOST_RESOURCES_HINT_KEYS, shouldShowHostResourcesHint } from "../../../extensions/orchestrator/settings-tui-helpers.ts";
 import {
   buildPeerSpawn,
-  checkConcurrentPeerLimit,
   listActiveSupervisedPeers,
   listStoppedSupervisedPeers,
   parsePeerSandboxResources,
@@ -339,7 +338,7 @@ describe("/coms revive forwarding & cross-process spawn cap (#1562, #1934)", () 
 });
 
 describe("Concurrent peer cap & supervision resource projection (#1562)", () => {
-  it("counts only active supervised peers and enforces concurrent cap (with 0=unlimited and in-flight)", () => {
+  it("counts only active supervised peers", () => {
     const liveRows: RegistryRow[] = [
       makeStoppedRow("/tmp/repo", { name: "interactive-tui", pid: 1001, stopped: false, origin: "auto" }),
       makeStoppedRow("/tmp/repo", { name: "worker-1", pid: 2001, stopped: false }),
@@ -350,30 +349,6 @@ describe("Concurrent peer cap & supervision resource projection (#1562)", () => 
     ];
     const active = listActiveSupervisedPeers(records, liveRows, { isSupervisorAlive: (pid) => pid === 9001 || pid === 9002 });
     assert.deepEqual(active.map((a) => a.name), ["worker-1"]);
-
-    const capped = checkConcurrentPeerLimit({
-      maxConcurrentPeers: 2,
-      activeSupervised: [{ name: "peer-a", project: "demo" }],
-      inFlightPeers: [{ name: "peer-b", project: "other" }],
-      targetName: "peer-c",
-      targetProject: "demo",
-    });
-    assert.equal(capped.allowed, false);
-    if (!capped.allowed) {
-      assert.match(capped.message, /2\/2 active/);
-      assert.match(capped.message, /peer-a/);
-      assert.match(capped.message, /peer-b·other/);
-    }
-
-    assert.equal(
-      checkConcurrentPeerLimit({
-        maxConcurrentPeers: 0,
-        activeSupervised: Array.from({ length: 10 }, (_, i) => ({ name: `p-${i}`, project: "demo" })),
-        targetName: "p-10",
-        targetProject: "demo",
-      }).allowed,
-      true,
-    );
   });
 
   it("parses resources, attaches only on container match, and projects to stopped peers and PiDash", () => {

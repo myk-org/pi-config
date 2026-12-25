@@ -10,7 +10,7 @@ import {
   isInteractiveUiRequest,
   processPiPendingUiEvent,
   recordPendingUiRequest,
-  sendSessionSnapshot,
+  buildSessionSnapshot,
   snapshotPendingUiRequests,
   updatePidashSession,
 } from "../../../scripts/pidash-session-state.ts";
@@ -260,18 +260,13 @@ describe("pidash server pending UI wiring (#1331)", () => {
     return { parsed, raw: JSON.stringify(parsed) };
   }
 
-  it("sends a single session_snapshot frame containing messages and pending UI requests to a watcher", () => {
+  it("builds a session_snapshot with messages and pending UI requests", () => {
     const { client } = liveClient();
     applyEventToViewState(client, { type: "message_start", message: { role: "user", content: "hi" } });
     const req = uiRequest("ask-replay", "select");
     recordPendingUiRequest(client, req.parsed, req.raw);
 
-    const frames: string[] = [];
-    const result = sendSessionSnapshot({ send: (msg) => frames.push(msg) }, client);
-
-    assert.deepEqual(result, { messageCount: 1, pendingCount: 1 });
-    assert.equal(frames.length, 1);
-    const snapshot = JSON.parse(frames[0]);
+    const snapshot = JSON.parse(JSON.stringify(buildSessionSnapshot(client)));
     assert.equal(snapshot.type, "session_snapshot");
     assert.equal(snapshot.sessionId, client.session.sessionId);
     assert.equal(snapshot.messages.length, 1);
@@ -282,12 +277,7 @@ describe("pidash server pending UI wiring (#1331)", () => {
 
   it("reports zero pending requests when snapshotting a client with no open prompts", () => {
     const { client } = liveClient();
-    const frames: string[] = [];
-    const result = sendSessionSnapshot({ send: (msg) => frames.push(msg) }, client);
-
-    assert.deepEqual(result, { messageCount: 0, pendingCount: 0 });
-    assert.equal(frames.length, 1);
-    const snapshot = JSON.parse(frames[0]);
+    const snapshot = JSON.parse(JSON.stringify(buildSessionSnapshot(client)));
     assert.equal(snapshot.type, "session_snapshot");
     assert.deepEqual(snapshot.messages, []);
     assert.deepEqual(snapshot.pendingUiRequests, []);

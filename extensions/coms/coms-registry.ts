@@ -5,7 +5,6 @@
  * state store (zero legacy JSON-registry, UDS, or `~/.pi/coms/peers/` disk IPC fallback).
  */
 
-import * as fs from "node:fs";
 import * as http from "node:http";
 import * as https from "node:https";
 import * as os from "node:os";
@@ -115,18 +114,6 @@ export function parseRegistryWorkload(value: unknown): PeerWorkloadCounts | null
 }
 
 /**
- * True only when running inside a verified container runtime (`/run/.containerenv` or
- * `/.dockerenv`) AND a non-empty `PI_COMS_CONTAINER_NAME` is present.
- */
-export function isVerifiedComsContainer(
-	containerName: string | undefined = process.env.PI_COMS_CONTAINER_NAME,
-	hasContainerMarker: boolean = fs.existsSync("/run/.containerenv") || fs.existsSync("/.dockerenv"),
-): boolean {
-	const trimmed = typeof containerName === "string" ? containerName.trim() : "";
-	return hasContainerMarker && trimmed.length > 0;
-}
-
-/**
  * Liveness check for inventory rows sourced from `pi-ws-server` (`ws-hub://` endpoints).
  */
 export function isRegistryRowAlive(
@@ -136,18 +123,6 @@ export function isRegistryRowAlive(
 	if (typeof row.endpoint !== "string" || !isWsHubEndpoint(row.endpoint.trim())) return false;
 	return isFreshHeartbeat(row.heartbeatAt, now) ||
 		(!row.heartbeatAt && isFreshHeartbeat(row.startedAt, now));
-}
-
-/**
- * Liveness check for a `RegistryEntry` sourced from `pi-ws-server`.
- */
-export function isRegistryEntryAlive(
-	entry: RegistryEntry,
-	now = Date.now(),
-): boolean {
-	if (typeof entry.endpoint !== "string" || !isWsHubEndpoint(entry.endpoint.trim())) return false;
-	return isFreshHeartbeat(entry.heartbeat_at, now) ||
-		(!entry.heartbeat_at && isFreshHeartbeat(entry.started_at, now));
 }
 
 export class ComsRegistry {

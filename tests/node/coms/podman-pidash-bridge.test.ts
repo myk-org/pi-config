@@ -5,7 +5,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import net from "node:net";
 import { join } from "node:path";
@@ -26,11 +26,7 @@ import {
 import { createDaemonServer } from "../../../scripts/daemon-shared.ts";
 import { createPidashApiRouter } from "../../../scripts/pidash-api.ts";
 import {
-  decodePidashBridgeIdentity,
   handlePidashBrowserMessage,
-  isCwdWithinBridgeWorkspace,
-  registerPidashSession,
-  type PiClient,
 } from "../../../scripts/pidash-session-state.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
@@ -151,74 +147,11 @@ describe("buildPodmanRunArgs & dynamic host target resolution (#1633)", () => {
   });
 });
 
-describe("Session identity & workspace containment invariants (#1633)", () => {
-  it("blocks session hijacking/downgrades, validates IPv6 local identity, and handles symlinked home vs escape", async () => {
-    const sessions = new Map<string, PiClient>();
-    const hostWs = { id: "host-ws" };
-    const peerWs = { id: "peer-ws" };
-    registerPidashSession(sessions, hostWs, { type: "register", pid: 100, cwd: "/host/repo", sessionId: "100:/host/repo" }, () => {});
-
-    const peerIdentity = { containerName: "pi-peer-demo-worker-12345678", workspacePath: "/sandboxes/pi-peer-demo-worker-12345678/workspace" };
-    // Hijack & unscoped sessionId rejected without disturbing existing host session
-    assert.equal(registerPidashSession(sessions, peerWs, { type: "register", pid: 100, cwd: "/host/repo", sessionId: "100:/host/repo" }, () => {}, { bridgeIdentity: peerIdentity }), null);
-    assert.equal(registerPidashSession(sessions, peerWs, { type: "register", pid: 100, cwd: peerIdentity.workspacePath, sessionId: "100:/host/repo" }, () => {}, { bridgeIdentity: peerIdentity }), null);
-    assert.equal(sessions.get("100:/host/repo")?.ws, hostWs);
-
-    // Valid peer registration pins supervisedPeer & localhostOnly
-    const peerSessionId = `42:${peerIdentity.workspacePath}`;
-    const peerClient = registerPidashSession(
-      sessions, peerWs,
-      { type: "register", pid: 42, cwd: peerIdentity.workspacePath, sessionId: peerSessionId, supervisedPeer: false, localhostOnly: false, containerName: "pi-peer-forged-99999999" },
-      () => {}, { bridgeIdentity: peerIdentity },
-    );
-    assert.ok(peerClient && peerClient.session.supervisedPeer && peerClient.session.localhostOnly);
-    assert.equal(peerClient.session.containerName, peerIdentity.containerName);
-
-    // Cross-container takeover rejected without displacing existing peer session
-    assert.equal(
-      registerPidashSession(sessions, { id: "other" }, { type: "register", pid: 42, cwd: peerIdentity.workspacePath, sessionId: peerSessionId }, () => {}, { bridgeIdentity: { containerName: "pi-peer-demo-other-87654321" } }),
-      null,
-    );
-    assert.equal(sessions.get(peerSessionId)?.ws, peerWs);
-    assert.equal(sessions.get(peerSessionId)?.session.containerName, peerIdentity.containerName);
-
-    // Non-local identity rejected; IPv6 normalization & isLocalHostClient
-    assert.equal(decodePidashBridgeIdentity({ headers: { "x-pi-pidash-bridge-container": peerIdentity.containerName }, socket: { remoteAddress: "192.168.1.99", localAddress: "192.168.1.50" } }, { listenAddress: "192.168.1.50" }).ok, false);
+describe("local host identity (#1633)", () => {
+  it("normalizes IPv6 and accepts only this host's addresses", () => {
     assert.equal(normalizeIpAddress("fd00:0000:0000:0000:0000:0000:0000:0042"), "fd00::42");
     assert.equal(isLocalHostClient("fd00::42", "fd00:0000:0000:0000:0000:0000:0000:0042", "fd00::42"), true);
     assert.equal(isLocalHostClient("fd00::99", "fd00:0000:0000:0000:0000:0000:0000:0042", "fd00::42"), false);
-
-    // Symlinked home ancestor decoded from real bridge headers & accepted while symlink escape rejected
-    const tmpRoot = makeTempDir("podman-symlink-home-");
-    const realHome = join(tmpRoot, "var-home", "user");
-    const symHome = join(tmpRoot, "home-link");
-    const realWs = join(realHome, ".pi", "sandboxes", "pi-peer-demo-sym-12345678", "workspace");
-    const symWs = join(symHome, ".pi", "sandboxes", "pi-peer-demo-sym-12345678", "workspace");
-    const outsideDir = join(tmpRoot, "outside-secret");
-    mkdirSync(join(realWs, "packages", "app"), { recursive: true });
-    mkdirSync(outsideDir, { recursive: true });
-    symlinkSync(realHome, symHome);
-    symlinkSync(outsideDir, join(realWs, "escape-link"));
-    try {
-      const decoded = decodePidashBridgeIdentity(
-        {
-          headers: {
-            "x-pi-pidash-bridge-container": "pi-peer-demo-sym-12345678",
-            "x-pi-pidash-bridge-workspace": `b64u:${Buffer.from(symWs, "utf8").toString("base64url")}`,
-          },
-          socket: { remoteAddress: "127.0.0.1", localAddress: "127.0.0.1" },
-        },
-        { listenAddress: "127.0.0.1" },
-      );
-      assert.equal(decoded.ok, true);
-      assert.ok(decoded.identity?.workspacePath);
-      assert.equal(decoded.identity.workspacePath, realpathSync(realWs));
-      assert.ok(registerPidashSession(new Map(), { id: "s" }, { type: "register", pid: 77, cwd: symWs, sessionId: `77:${symWs}` }, () => {}, { bridgeIdentity: decoded.identity }));
-      assert.equal(isCwdWithinBridgeWorkspace(join(symWs, "packages", "app"), decoded.identity.workspacePath), true);
-      assert.equal(isCwdWithinBridgeWorkspace(join(realWs, "escape-link"), decoded.identity.workspacePath), false);
-    } finally {
-      rmSync(tmpRoot, { recursive: true, force: true });
-    }
   });
 });
 

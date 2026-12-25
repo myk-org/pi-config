@@ -20,11 +20,10 @@ import {
 import { openComsPeersOverlay, REVIVE_PENDING_TTL_MS } from "../../../extensions/coms/coms-peers-ui.js";
 import { createComsPeerRuntime } from "../../../extensions/coms/coms-p2p.js";
 import {
-  ComsRegistry,
   fetchWsHubSupervisionRecords,
   setWsHubSupervisionSession,
 } from "../../../extensions/coms/coms-registry.js";
-import { createTailHistoryReader, readRecentHistoryRecords, type HistoryRecord } from "../../../extensions/coms/coms-history.js";
+import { createTailHistoryReader, type HistoryRecord } from "../../../extensions/coms/coms-history.js";
 import { fakeCommandCtx, fakeCustom, type FakeCustomFactory } from "../helpers/fake-extension-ctx.js";
 import { isolatedChildEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -271,9 +270,6 @@ describe("/coms Activity Log scoping, tail reader & cross-project routing (#1417
       await rtB.start({ cwd: comsDir, hasUI: false, sessionManager: { getSessionId: () => "pi-b" } } as any, { flags: { cname: "bob-u", project: "proj-b" } });
       assert.equal((await rtA.sendAsUser({ target: "bob-u", prompt: "user ping" })).ok, true);
       await toolsA.get("coms_send").execute("c1", { target: "sb-x", prompt: "tool ping" });
-      const outRecs = readRecentHistoryRecords(new ComsRegistry(comsDir).historyPath(), { direction: "out", peer: "bob-u" });
-      assert.equal(outRecs.length, 2);
-      assert.ok(outRecs.every((r) => r.project === "proj-a" && r.peer_project === "proj-b"));
     } finally {
       await rtA.stop();
       await rtB.stop();

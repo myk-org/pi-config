@@ -440,33 +440,6 @@ export function recordReviewerResult(cwd: string, reviewerName: string, findings
   });
 }
 
-/** Check if the review state is clean (all reviewers approved, no edits since).
- *  Fails closed (returns false) if reading state.db throws, payload is malformed,
- *  or a previously tracked worktree's DB row was wiped mid-session. */
-export function isReviewClean(cwd: string): boolean {
-  let state: ReviewState;
-  let rowPresent: boolean;
-  try {
-    ({ state, rowPresent } = readReviewStateStrict(cwd));
-  } catch (err) {
-    log.error("review_clean_check_read_failed", { cwd }, err);
-    return false;
-  }
-  const dbKey = resolve(statePath(cwd));
-  if (markerWriteFailedWorktrees.has(dbKey)) {
-    log.error("review_clean_check_marker_unavailable", { cwd });
-    return false;
-  }
-  if (!rowPresent && (trackedReviewWorktrees.has(dbKey) || hasDurableReviewMarker(cwd))) {
-    log.error("review_clean_check_state_wiped", { cwd });
-    return false;
-  }
-  if (state.status === "none") return true; // No tracking active — nothing to enforce
-  if (state.status !== "clean") return false;
-  if (!state.tests_passed) return false;
-  return true;
-}
-
 /** True when the stored subject is the one this worktree is reviewing now. A subject that carries a
  *  commit must match HEAD; a plan or issue is not tied to a commit and is only replaced by a caller
  *  naming a new one. Unknown HEAD answers false, so the cap never applies on a guess. */

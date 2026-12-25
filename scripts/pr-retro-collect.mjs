@@ -82,7 +82,7 @@ export function parseCliArgs(argv) {
     pr: null,
     cwd: process.cwd(),
     repo: null,
-    sessionsDir: null,
+    sessionsDir: undefined, // undefined, not null: the collector's default applies
     force: false,
     record: true,
     markDone: false,

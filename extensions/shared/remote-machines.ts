@@ -382,7 +382,6 @@ export function mergeRemoteMachineUpdate(
       : {}),
   });
 }
-export const DEFAULT_REMOTE_PROBE_TIMEOUT_MS = 20_000;
 export const DEFAULT_REMOTE_HUB_LEASE_MS = 0;
 
 const FLOATING_LATEST_TAG_RE = /:latest$/i;
@@ -720,11 +719,6 @@ export function parseRemoteWsUrl(raw: unknown): string | null {
     if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return null;
   }
   return trimmed;
-}
-
-/** Return true when `alias` matches `^[a-z0-9][a-z0-9._-]{0,31}$`. */
-export function isValidRemoteMachineAlias(alias: unknown): alias is string {
-  return typeof alias === "string" && REMOTE_MACHINE_ALIAS_RE.test(alias);
 }
 
 /** Validate a remote machine alias against `^[a-z0-9][a-z0-9._-]{0,31}$`. */

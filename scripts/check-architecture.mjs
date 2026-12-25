@@ -48,7 +48,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createLogger } from "../extensions/shared/install-logger.mjs";
 
-const log = createLogger("check-architecture");
+const log = createLogger("check-architecture", undefined, path.resolve(import.meta.dirname, ".."));
 
 /**
  * Lazily resolve the `typescript` compiler API without a top-level static

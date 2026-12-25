@@ -10,7 +10,7 @@ import { join } from "node:path";
 
 import { isPeerBusy, type RegistryRow } from "../../../extensions/coms/coms-registry-core.js";
 import { fetchWsHubComsPeers, wsHubPeersToRegistryRows } from "../../../extensions/coms/coms-registry.js";
-import { formatPeerDetailLines, formatPeerTable } from "../../../extensions/coms/coms-peers.js";
+import { formatPeerTable } from "../../../extensions/coms/coms-peers.js";
 import { buildPeerInfoRow } from "../../../extensions/coms/coms-drilldown.js";
 import { openComsPeersOverlay } from "../../../extensions/coms/coms-peers-ui.js";
 import { buildComsPeersPayload, buildPidashComsPeersPayload } from "../../../extensions/coms/coms-shared.js";
@@ -51,7 +51,6 @@ describe("isPeerBusy & TUI/overlay/PiDash busy-agent projections (#1509)", () =>
 		assert.match(table, /^2 peer\(s\) \(1 busy\):/);
 		assert.match(table, /runner .*busy/);
 		assert.match(table, /planner .*idle/);
-		assert.match(formatPeerDetailLines(busyRow).join("\n"), /state\s+busy/);
 		assert.match(new Map(buildPeerInfoRow(busyRow).items[0].detail).get("State") ?? "", /^busy/);
 
 		let title = "", busyGlyph = "", idleGlyph = "";

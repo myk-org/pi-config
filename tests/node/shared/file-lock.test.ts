@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import {
-  acquireDirLock,
   acquireMtimeFileLock,
   acquirePidLock,
   acquireTokenFileLock,
@@ -22,40 +21,6 @@ describe("shared file-lock primitives (#1236)", () => {
   it("isPidAlive returns false for nonexistent or invalid PIDs", () => {
     assert.equal(isPidAlive(999_999_999), false);
     assert.equal(isPidAlive(-1), false);
-  });
-
-  it("acquireDirLock acquires an unlocked directory", () => {
-    const dir = makeTempDir("file-lock-dir-");
-    try {
-      const lockDir = path.join(dir, "test.lock");
-      assert.equal(acquireDirLock(lockDir, 1, 1), true);
-      assert.equal(fs.existsSync(lockDir), true);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("acquireDirLock returns false while lock directory exists", () => {
-    const dir = makeTempDir("file-lock-dir-busy-");
-    try {
-      const lockDir = path.join(dir, "test.lock");
-      assert.equal(acquireDirLock(lockDir, 1, 1), true);
-      assert.equal(acquireDirLock(lockDir, 1, 1), false);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("acquireDirLock reacquires after lock directory removal", () => {
-    const dir = makeTempDir("file-lock-dir-reacq-");
-    try {
-      const lockDir = path.join(dir, "test.lock");
-      assert.equal(acquireDirLock(lockDir, 1, 1), true);
-      fs.rmdirSync(lockDir);
-      assert.equal(acquireDirLock(lockDir, 1, 1), true);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
   });
 
   it("acquirePidLock reclaims dead PID lock", () => {

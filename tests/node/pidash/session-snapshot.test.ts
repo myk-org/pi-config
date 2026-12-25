@@ -21,7 +21,6 @@ import {
   reconcileActiveAsyncAgents,
   recordPendingUiRequest,
   resetSessionViewState,
-  sendSessionSnapshot,
   syncSessionRunningAsyncAgents,
   type ActiveAsyncAgentInfo,
 } from "../../../scripts/pidash-session-state.ts";
@@ -176,12 +175,7 @@ describe("SessionViewState server snapshot (#1398)", () => {
     ];
     for (const ev of events) applyEventToViewState(client, ev);
 
-    const frames: string[] = [];
-    const stats = sendSessionSnapshot({ send: (d) => frames.push(d) }, client);
-
-    assert.equal(frames.length, 1);
-    assert.deepEqual(stats, { messageCount: 8, pendingCount: 0 });
-    const snap = JSON.parse(frames[0]);
+    const snap = JSON.parse(JSON.stringify(buildSessionSnapshot(client)));
     assert.equal(snap.type, "session_snapshot");
     assert.equal(snap.model, "gemini-4-neon");
     assert.deepEqual(snap.tokens, { input: 300, output: 120 });

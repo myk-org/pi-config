@@ -41,7 +41,6 @@ import {
   formatWorktreeTable,
   inspectLiveComsPeers,
   isGitForceRemoveError,
-  readLiveComsPeers,
   runClipboardCommand,
   type GhPrListRunner,
   type WorktreePeerInfo,
@@ -255,21 +254,13 @@ describe("COMS peer matching & cleanup guards (#1316)", () => {
     await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
     const port = (srv.address() as { port: number }).port;
     try {
-      const peers = await readLiveComsPeers("/repo", {
-        wsHubUrl: `ws://127.0.0.1:${port}`,
-        wsHubToken: "tok-secret",
-      });
+      const { peers } = await inspectLiveComsPeers("/repo", { wsHubUrl: `ws://127.0.0.1:${port}`, wsHubToken: "tok-secret" });
       assert.equal(seenAuth, "Bearer tok-secret");
-      assert.equal(peers.length, 1);
-      assert.equal(peers[0].name, "peer-live");
-      assert.equal(peers[0].busy, true);
-      assert.equal(peers[0].pid, 12345);
+      assert.deepEqual(peers.map((p) => [p.name, p.busy, p.pid]), [["peer-live", true, 12345]]);
 
-      const entries = parseWorktreePorcelain(SAMPLE_PORCELAIN, "/repo");
-      const views = attachPeersToWorktrees(entries, peers);
+      const views = attachPeersToWorktrees(parseWorktreePorcelain(SAMPLE_PORCELAIN, "/repo"), peers);
       assert.equal(views[0].peers.length, 0, "main worktree must not steal nested linked-worktree peer");
-      assert.equal(views[1].peers.length, 1);
-      assert.equal(views[1].peers[0].name, "peer-live");
+      assert.deepEqual(views[1].peers.map((p) => p.name), ["peer-live"]);
     } finally {
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }

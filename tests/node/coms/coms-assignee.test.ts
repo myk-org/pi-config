@@ -7,7 +7,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 
-import { collectWorkload, toDescribeDetail, workloadSectionLines, type PeerWorkloadDetail, type WorkloadTask } from "../../../extensions/coms/coms-workload.js";
+import { collectWorkload, toDescribeDetail, type PeerWorkloadDetail, type WorkloadTask } from "../../../extensions/coms/coms-workload.js";
 import { isPeerTaskCreator } from "../../../extensions/coms/coms-shared.js";
 import { createComsPeerRuntime } from "../../../extensions/coms/coms-p2p.js";
 import { requestDescribe, validateDetail } from "../../../extensions/coms/coms-describe.js";
@@ -33,7 +33,6 @@ describe("peer assignee projection & drilldown (#1090)", () => {
     assert.equal(collectWorkload([], [peerTask({ id: "2", assignee: "user" })], []).counts.tasks, 0);
     assert.equal(toDescribeDetail({ agents: [], tasks: [peerTask({ id: "2", assignee: "user" })], crons: [] }).tasks[0].assignee, "user");
 
-    assert.match(workloadSectionLines(detail({ tasks: [{ id: "2", status: "pending", subject: "owner step", blockedBy: [], assignee: "user" }] }))[1], /\[you\] owner step/);
     const rows = buildDrilldownRows({
       ok: true,
       detail: detail({ tasks: [{ id: "2", status: "pending", subject: "owner step", blockedBy: [], assignee: "user" }, { id: "3", status: "pending", subject: "agent step", blockedBy: [] }] }),

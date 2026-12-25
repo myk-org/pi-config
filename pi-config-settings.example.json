@@ -49,8 +49,6 @@
   "coms_max_hops": 5,
   "coms_timeout_ms": 1800000,
   "coms_dir": "",
-  "coms_entry_grace_period_ms": 30000,
-  "coms_probe_timeout_ms": 1000,
   "coms_peer_sandbox": "off",
   "coms_peer_sandbox_cpus": 4,
   "coms_peer_sandbox_memory": "4g",

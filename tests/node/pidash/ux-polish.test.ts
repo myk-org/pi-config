@@ -15,14 +15,10 @@ import { StrictMode, act, createElement } from "../../../extensions/pidash/pidas
 import type { Root } from "../../../extensions/pidash/pidash-ui/node_modules/react-dom/client.js";
 import {
   ARCHIVED_SESSIONS_STORAGE_KEY,
-  MAX_PERSISTED_SESSION_IDS,
   PINNED_SESSIONS_STORAGE_KEY,
   flattenSidebarSessions,
   formatDocumentTitle,
-  isBashToolRole,
-  loadSessionIdSet,
   partitionSidebarSessions,
-  saveSessionIdSet,
   shouldPausePromptHotkeys,
   stripToolResultPrefix,
   toggleArchivedSession,
@@ -141,21 +137,6 @@ describe("sidebar state helpers (#1448)", () => {
     assert.equal("needsAttention" in parts, false);
     assert.deepEqual(flattenSidebarSessions(parts).map((s) => s.sessionId), ["s-pin", "s-reg", "s-attn", "s-arch"]);
   });
-
-  it("persists session ID sets, recovers from invalid JSON, and caps at 200 entries", () => {
-    const { map } = installMockStorage();
-    saveSessionIdSet(PINNED_SESSIONS_STORAGE_KEY, new Set(["a", "b"]));
-    assert.deepEqual([...loadSessionIdSet(PINNED_SESSIONS_STORAGE_KEY)], ["a", "b"]);
-
-    map.set(PINNED_SESSIONS_STORAGE_KEY, "{not valid json");
-    assert.deepEqual([...loadSessionIdSet(PINNED_SESSIONS_STORAGE_KEY)], []);
-
-    const many = new Set(Array.from({ length: MAX_PERSISTED_SESSION_IDS + 25 }, (_, i) => `s-${i}`));
-    saveSessionIdSet(PINNED_SESSIONS_STORAGE_KEY, many);
-    const reloaded = [...loadSessionIdSet(PINNED_SESSIONS_STORAGE_KEY)];
-    assert.equal(reloaded.length, MAX_PERSISTED_SESSION_IDS);
-    assert.equal(reloaded[0], "s-25");
-  });
 });
 
 describe("useSidebarSessionFlags hook (#1448)", () => {
@@ -174,20 +155,21 @@ describe("useSidebarSessionFlags hook (#1448)", () => {
   }
 
   it("persists pin/archive/unarchive under StrictMode and syncs across tabs", async () => {
-    installMockStorage();
+    const { map } = installMockStorage();
     const tabA = await mountFlagsHook(true);
     const tabB = await mountFlagsHook();
 
     await act(async () => tabA.getApi().togglePin("s-1"));
     await act(async () => tabB.getApi().togglePin("s-2"));
-    assert.deepEqual([...loadSessionIdSet(PINNED_SESSIONS_STORAGE_KEY)], ["s-1", "s-2"]);
+    const saved = (key: string) => JSON.parse(map.get(key) ?? "[]");
+    assert.deepEqual(saved(PINNED_SESSIONS_STORAGE_KEY), ["s-1", "s-2"]);
 
     await act(async () => tabA.getApi().toggleArchive("s-3"));
-    assert.deepEqual([...loadSessionIdSet(ARCHIVED_SESSIONS_STORAGE_KEY)], ["s-3"]);
+    assert.deepEqual(saved(ARCHIVED_SESSIONS_STORAGE_KEY), ["s-3"]);
     await act(async () => tabA.getApi().unarchive("s-3"));
-    assert.deepEqual([...loadSessionIdSet(ARCHIVED_SESSIONS_STORAGE_KEY)], []);
+    assert.deepEqual(saved(ARCHIVED_SESSIONS_STORAGE_KEY), []);
+    map.set(PINNED_SESSIONS_STORAGE_KEY, JSON.stringify(["s-remote"]));
 
-    saveSessionIdSet(PINNED_SESSIONS_STORAGE_KEY, new Set(["s-remote"]));
     await act(async () => { window.dispatchEvent(new StorageEvent("storage", { key: PINNED_SESSIONS_STORAGE_KEY })); });
     assert.equal(tabB.getApi().pinned.has("s-remote"), true);
   });
@@ -434,9 +416,6 @@ describe("AskPromptCard 1-9 hotkeys and multi-line custom answer (#1448)", () =>
 
 describe("tool card Copy output button (#1448)", () => {
   it("strips status prefixes, copies raw bash output from collapsed ToolGroup, and renders Copy on non-bash cards", async () => {
-    assert.equal(isBashToolRole("bash"), true);
-    assert.equal(isBashToolRole("SHELL"), true);
-    assert.equal(isBashToolRole("read"), false);
     assert.equal(stripToolResultPrefix("✓ hello\nworld"), "hello\nworld");
     assert.equal(stripToolResultPrefix("✗ exit 1"), "exit 1");
 

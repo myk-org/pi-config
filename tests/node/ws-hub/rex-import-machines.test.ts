@@ -24,7 +24,6 @@ import {
   clearRexHostsCache,
   discoverRemoteRexHosts,
   findMatchingRexRemoteHost,
-  isLocalOrNonRemoteRexEndpoint,
   isPiConfigManagedRexHost,
   parseRemoteRexEndpoint,
   removeRexHostEntry,
@@ -242,33 +241,6 @@ describe("Rex remote-only host discovery (#2007)", () => {
       hasExplicitUser: true,
       hasExplicitPort: true,
     });
-  });
-
-  it("strictly excludes unix sockets, named pipes, and loopback or unspecified addresses", () => {
-    const blocked = [
-      "unix:///tmp/rex.sock",
-      "unix:/run/rex/server.sock",
-      "/tmp/rex.sock",
-      "~/.local/state/rex/run/server.sock",
-      "\\\\.\\pipe\\rex-server",
-      "//./pipe/rex-server",
-      "pipe://rex",
-      "localhost",
-      "localhost:2222",
-      "ssh://alice@localhost",
-      "foo.localhost",
-      "127.0.0.1",
-      "127.0.1.1:22",
-      "ssh://alice@127.0.0.1:2222",
-      "::1",
-      "[::1]:22",
-      "0.0.0.0",
-      "::",
-      "::ffff:127.0.0.1",
-    ];
-    for (const ep of blocked) {
-      assert.equal(isLocalOrNonRemoteRexEndpoint(ep), true, `expected ${ep} to be rejected as non-remote`);
-    }
   });
 
   it("discovers remote-only Rex hosts via rex hosts list --json across home and this_machine and filters local host_id", async () => {

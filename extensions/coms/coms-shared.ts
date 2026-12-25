@@ -16,33 +16,6 @@ const log = createLogger("coms");
 const tellLog = createLogger("coms-tell");
 
 /**
- * Tokenize a command string respecting double and single quotes.
- * Quoted values are returned as single tokens with quotes stripped.
- */
-export function tokenizeArgs(input: string): string[] {
-    const tokens: string[] = [];
-    let current = '';
-    let inQuote: string | null = null;
-    for (const ch of input) {
-        if (inQuote) {
-            if (ch === inQuote) {
-                inQuote = null;
-            } else {
-                current += ch;
-            }
-        } else if (ch === '"' || ch === "'") {
-            inQuote = ch;
-        } else if (/\s/.test(ch)) {
-            if (current) { tokens.push(current); current = ''; }
-        } else {
-            current += ch;
-        }
-    }
-    if (current) tokens.push(current);
-    return tokens;
-}
-
-/**
  * Parse --key value pairs from command arguments into a Map.
  * Boolean flags (like --explicit) are set to true without consuming the next token.
  */
@@ -400,13 +373,6 @@ export function isComsInboundCustomType(customType: string | undefined | null): 
 		|| customType.startsWith("steer from ");
 }
 
-/** Match both fixed `"coms-response"` and legacy dynamic `"coms response from ..."` customTypes. */
-export function isComsResponseCustomType(customType: string | undefined | null): boolean {
-	if (typeof customType !== "string") return false;
-	return customType === COMS_RESPONSE_CUSTOM_TYPE
-		|| customType.startsWith("coms response from ");
-}
-
 /** Build the header string for coms inbound display (stored in `details.header` on `"coms-inbound"` messages).
  *  Sanitizes all inputs since senderName/senderCwd come from untrusted peers. */
 export function formatComsInboundType(senderName: string, selfName: string, senderCwd: string, origin?: PromptOrigin): string {
@@ -533,17 +499,6 @@ export function formatComsResponseContent(
 export function stripComsResponsePrefix(text: string): string {
 	if (typeof text !== "string" || !text) return "";
 	return text.replace(COMS_RESPONSE_PREFIX_RE, "");
-}
-
-/**
- * Format the full auto-delivered coms response text, including queued message IDs.
- * @deprecated Use formatComsResponseType + formatComsResponseBody instead for customType display.
- */
-export function formatComsResponseText(targetName: string, response: any, error: string | null, queuedMsgIds: string[], selfName?: string): string {
-	const ids = queuedMsgIds.length <= 5 ? queuedMsgIds.join(", ") : `${queuedMsgIds.slice(0, 5).join(", ")} and ${queuedMsgIds.length - 5} more`;
-	const queueNote = queuedMsgIds.length > 0 ? ` (${queuedMsgIds.length} more queued: ${ids})` : "";
-	const arrow = selfName ? ` → ${selfName}` : "";
-	return `[coms response from ${targetName}${arrow}${queueNote}] ${formatComsResponseBody(response, error)}`;
 }
 
 /** #968 C: pidash browser peer-list payload — pure projection of live cards. */
@@ -772,27 +727,9 @@ export function sanitizeComsName(name: string): string {
 		|| "?";
 }
 
-/** Return " 📨N" suffix string for queue depth, or "" when zero/absent. */
-export function formatQueueStr(queueDepth: number | undefined | null): string {
-	return typeof queueDepth === "number" && queueDepth > 0 ? ` 📨${queueDepth}` : "";
-}
-
 /** Return theme-colored queue indicator for the coms widget list row. */
 export function renderQueuePart(queueDepth: number, theme: any): string {
 	return queueDepth > 0 ? theme.fg("dim", " ") + theme.fg("warning", `📨${queueDepth}`) : "";
-}
-
-export function renderTasksPart(tasks: TasksSummary | null | undefined, theme: any): string {
-	if (!tasks || tasks.total === 0) return "";
-	// Clamp to prevent negative/misleading values from corrupt data
-	const completed = Math.max(0, Math.min(tasks.completed, tasks.total));
-	const in_progress = Math.max(0, Math.min(tasks.in_progress, tasks.total - completed));
-	const pending = Math.max(0, tasks.total - completed - in_progress);
-	const parts: string[] = [];
-	if (completed > 0) parts.push(theme.fg("success", `${completed}✔`));
-	if (in_progress > 0) parts.push(theme.fg("accent", `${in_progress}◼`));
-	if (pending > 0) parts.push(theme.fg("dim", `${pending}◻`));
-	return theme.fg("dim", " ") + parts.join(theme.fg("dim", " "));
 }
 
 /** Minimal branch entry shape needed by detectMixedTurn. */
@@ -1006,60 +943,6 @@ export async function getComsOriginTasks(): Promise<Array<{ taskId: string; subj
 }
 
 /**
- * Whether a "peer left" notification should evict this peer card.
- *
- * A peer's leaving broadcast is matched by SESSION id, never by name alone. On
- * /reload the outgoing session announces itself gone roughly 200ms AFTER the
- * incoming session has already registered under the same name; matching by name
- * therefore removed the live session and the peer showed as disconnected until
- * something forced it to re-register.
- *
- * `senderSession` is absent only for older peers that predate the field, in which
- * case the name check stands alone as before.
- */
-export function shouldEvictOnLeaving(
-	cardSession: string,
-	cardName: string,
-	senderName: string,
-	senderSession?: string,
-): boolean {
-	const nameMatches = cardName === senderName;
-	if (!nameMatches) {
-		log.debug("peer_leaving_no_name_match", { card: cardName, sender: senderName });
-		return false;
-	}
-	// A sender with no session id predates the field, so the name check stands alone.
-	const evict = !senderSession || cardSession === senderSession;
-	log.debug("peer_leaving_match", {
-		card: cardName,
-		cardSession,
-		senderSession: senderSession ?? "<none>",
-		evict,
-	});
-	return evict;
-}
-
-/**
- * Whether a session is still present in the on-disk coms registry.
- *
- * A peer can reload with a STABLE coms_session_id, so the outgoing session's cleanup
- * unlinks the very registry file the incoming session just re-created. The fs-watch
- * unlink handler therefore re-checks the registry before evicting a card.
- *
- * Matching is on the SESSION id, never the name: two sessions may legitimately share
- * a name, and a name-only check would let the surviving twin keep a card whose own
- * session had genuinely gone.
- */
-export function isSessionStillRegistered(
-	entries: ReadonlyArray<{ coms_session_id?: string }>,
-	sessionId: string,
-): boolean {
-	const present = entries.some((e) => e.coms_session_id === sessionId);
-	log.debug("peer_unlink_registry_check", { session: sessionId, present });
-	return present;
-}
-
-/**
  * Whether a departing session should produce a user-visible "peer left" notice.
  *
  * Evicting only the departing session is not enough on its own: after a /reload the
@@ -1163,30 +1046,6 @@ export function selectSenderBundle<T extends { sender_session: string; priority?
 		if (ib.priority) break;
 	}
 	return bundle;
-}
-
-export function formatBusyStr(busy: boolean | undefined | null): string {
-	return busy ? " busy" : "";
-}
-
-/** Peer cards whose endpoint is gone.
- *
- *  Cached peer cards can lag behind a peer that exited (or was killed), keeping it advertised
- *  until some session happened to prune the registry — an agent could then message a corpse.
- *  Returns the ids to drop; the caller deletes them from the cache. */
-export function deadPeerCardIds<T extends { endpoint?: string | null }>(
-  cards: Map<string, T>,
-  exists: (path: string) => boolean,
-  platform: string = process.platform,
-): string[] {
-  if (platform === "win32") return []; // named pipes: fs.existsSync does not apply
-  const dead: string[] = [];
-  for (const [id, card] of cards) {
-    const endpoint = card?.endpoint;
-    if (typeof endpoint !== "string" || !endpoint) continue; // no endpoint claim: leave it
-    if (!exists(endpoint)) dead.push(id);
-  }
-  return dead;
 }
 
 /** A remote peer may only mutate coms-origin tasks created by its own non-empty session. */

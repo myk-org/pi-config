@@ -53,22 +53,6 @@ export function readLockOwner(lockPath: string): LockOwner | null {
 }
 
 /**
- * Acquire a directory-based lock (`mkdirSync(lockDir)`) with bounded sleep backoff.
- * Returns `true` when acquired, `false` if contention exceeded `attempts`.
- */
-export function acquireDirLock(lockDir: string, attempts = 10, sleepMs = 50): boolean {
-  for (let attempt = 0; attempt < attempts; attempt++) {
-    try {
-      mkdirSync(lockDir);
-      return true;
-    } catch {
-      if (attempt + 1 < attempts) syncSleep(sleepMs);
-    }
-  }
-  return false;
-}
-
-/**
  * Acquire a PID-only exclusive file lock (`flag: "wx"`), reclaiming dead PIDs
  * and supporting same-PID reentrancy.
  */

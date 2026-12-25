@@ -18,7 +18,6 @@
  */
 
 import { appendFileSync, readFileSync, writeFileSync, renameSync, existsSync, statSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
 import { acquirePidLock, ensurePrivateParentDir, syncSleep } from "../shared/file-lock.js";
 import { createLogger } from "../shared/logger.js";
 
@@ -279,54 +278,6 @@ export class JsonlStateStore<T> {
 }
 
 // ── Shared store factory ───────────────────────────────────────────────────
-
-/** Global store cache — keyed by directory path. */
-const storeCache = new Map<string, JsonlStateStore<any>>();
-/** Track stores where migration failed — prevents infinite retry per-process. */
-const migrationFailed = new Set<string>();
-
-/**
- * Create a cached JsonlStateStore with automatic legacy JSON migration.
- * Deduplicates the identical cache+migrate pattern across all JSONL-migrated files.
- */
-export function createCachedStore<T>(
-  dir: string,
-  jsonlFilename: string,
-  legacyFilename: string,
-  options?: JsonlStateStoreOptions,
-): JsonlStateStore<T> {
-  const cacheKey = join(dir, jsonlFilename);
-  let store = storeCache.get(cacheKey) as JsonlStateStore<T> | undefined;
-  if (!store) {
-    store = new JsonlStateStore<T>(join(dir, jsonlFilename), options);
-    storeCache.set(cacheKey, store);
-  }
-  // Retry migration when JSONL has no valid state — covers:
-  // - File doesn't exist (first run or previous migration didn't write)
-  // - File exists but is empty/corrupt (crash during first append)
-  // Without this, callers fall back to defaults which can be unsafe
-  // (e.g., review state defaults to "none" → isReviewClean returns true).
-  // Check exists() first to avoid expensive read/parse when JSONL is healthy.
-  if (!migrationFailed.has(cacheKey) && (!store.exists() || store.read() === null)) {
-    const legacyPath = join(dir, legacyFilename);
-    if (existsSync(legacyPath)) {
-      try {
-        const raw = JSON.parse(readFileSync(legacyPath, "utf-8")) as T;
-        store.write(raw);
-        unlinkSync(legacyPath);
-      } catch (err: unknown) {
-        // Only mark permanent failures (corrupt JSON) — transient I/O errors should retry.
-        // SyntaxError = JSON.parse failed on corrupt content → permanent, won't self-heal.
-        // Other errors (EACCES, ENOENT race, disk full) → transient, may succeed next call.
-        if (err instanceof SyntaxError) {
-          migrationFailed.add(cacheKey);
-        }
-        // Silent: extensions must not use console.* per AGENTS.md policy.
-      }
-    }
-  }
-  return store;
-}
 
 /**
  * Parse the last valid JSON line from raw JSONL content.

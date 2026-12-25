@@ -12,7 +12,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import { createLogger } from "../extensions/shared/logger.ts";
-import { parseGitIgnoredWatchFilter, type GitIgnoredWatchFilter } from "./pidiff-git-ignore.ts";
 import {
   resetHostGlobalGitignoreCache,
   resolveHostGlobalGitignore,
@@ -277,43 +276,6 @@ export function collectRepoDriverDisableFlags(gitBin: string, cwd: string): stri
   return flags;
 }
 
-/** Async non-blocking counterpart to `collectRepoDriverDisableFlags` for async registration/refresh paths. */
-export async function collectRepoDriverDisableFlagsAsync(gitBin: string, cwd: string): Promise<string[]> {
-  const isUntrustedSandbox = inspectVerifiedPodmanSandbox(cwd) !== null;
-  const cacheKey = `${gitBin}\0${path.resolve(cwd)}`;
-  const beforeFingerprint = isUntrustedSandbox ? null : computeConfigFingerprint(cwd);
-  if (beforeFingerprint) {
-    const cached = driverFlagsCache.get(cacheKey);
-    if (cached && cached.fingerprint === beforeFingerprint) {
-      return cached.flags;
-    }
-  }
-
-  let raw = "";
-  try {
-    const { stdout } = await execFileAsync(gitBin, [...DRIVER_ENUM_ARGS], {
-      cwd,
-      encoding: "utf-8",
-      timeout: 2000,
-      env: buildSafeGitEnv(),
-      maxBuffer: 1024 * 1024,
-    });
-    raw = stdout;
-  } catch (err: any) {
-    if (!isNoMatchingConfigKeysError(err)) {
-      driverFlagsCache.delete(cacheKey);
-      log.warn("driver_enum_async_failed_closed", { cwd, code: err?.code ?? err?.status ?? null, message: err?.message });
-      throw err;
-    }
-  }
-
-  const { flags, hasIncludes } = parseDriverDisableOutput(raw);
-  const afterFingerprint = beforeFingerprint ? computeConfigFingerprint(cwd) : null;
-  const stableFingerprint = beforeFingerprint && afterFingerprint === beforeFingerprint ? afterFingerprint : null;
-  storeDriverFlagsCache(cacheKey, stableFingerprint, flags, hasIncludes);
-  return flags;
-}
-
 function formatGlobalGitignoreFlags(resolved: string | null | undefined): string[] {
   if (
     typeof resolved !== "string" ||
@@ -334,17 +296,6 @@ function buildGlobalGitignoreFlags(gitBin: string, globalGitignorePath?: string 
   return formatGlobalGitignoreFlags(resolved);
 }
 
-async function buildGlobalGitignoreFlagsAsync(
-  gitBin: string,
-  globalGitignorePath?: string | null,
-): Promise<string[]> {
-  const resolved =
-    globalGitignorePath !== undefined
-      ? globalGitignorePath
-      : await resolveHostGlobalGitignoreAsync({ gitBin, logger: log });
-  return formatGlobalGitignoreFlags(resolved);
-}
-
 /** Build full hardened git argv neutralizing both static and repo-declared driver commands. */
 export function buildSafeGitArgs(
   gitBin: string,
@@ -358,46 +309,6 @@ export function buildSafeGitArgs(
     ...collectRepoDriverDisableFlags(gitBin, cwd),
     ...args,
   ];
-}
-
-/** Async non-blocking variant of `buildSafeGitArgs`. */
-export async function buildSafeGitArgsAsync(
-  gitBin: string,
-  cwd: string,
-  args: readonly string[],
-  opts?: { globalGitignorePath?: string | null },
-): Promise<string[]> {
-  const [globalGitignoreFlags, driverFlags] = await Promise.all([
-    buildGlobalGitignoreFlagsAsync(gitBin, opts?.globalGitignorePath),
-    collectRepoDriverDisableFlagsAsync(gitBin, cwd),
-  ]);
-  return [
-    ...SAFE_GIT_FLAGS,
-    ...globalGitignoreFlags,
-    ...driverFlags,
-    ...args,
-  ];
-}
-
-/** Read gitignored directories/prefixes for chokidar watch filtering, honoring host `core.excludesFile`. */
-export function readGitIgnoredDirs(
-  gitBin: string,
-  worktreePath: string,
-  opts?: { globalGitignorePath?: string | null; env?: NodeJS.ProcessEnv },
-): GitIgnoredWatchFilter {
-  const raw = execFileSync(
-    gitBin,
-    buildSafeGitArgs(gitBin, worktreePath, ["ls-files", "-oi", "--directory", "--exclude-standard"], opts),
-    {
-      cwd: worktreePath,
-      encoding: "utf-8",
-      timeout: 5000,
-      env: buildSafeGitEnv(opts?.env),
-      stdio: ["ignore", "pipe", "ignore"],
-      maxBuffer: 5 * 1024 * 1024,
-    },
-  ).trim();
-  return parseGitIgnoredWatchFilter(raw);
 }
 
 const MAX_WORKSPACE_READ_BYTES = 10 * 1024 * 1024;
@@ -1272,54 +1183,6 @@ export interface RepoCheckoutMatcher {
 
 export interface RepoCheckoutMatcherOptions {
   sandboxBaseDir?: string;
-}
-
-/**
- * Insert or refresh an entry in a bounded insertion-ordered map, evicting the oldest entry
- * (and invoking `onEvict` when provided) whenever inserting a new key would exceed `maxEntries`.
- */
-export function setBoundedMapEntry<K, V>(
-  map: Map<K, V>,
-  key: K,
-  value: V,
-  maxEntries: number,
-  onEvict?: (evictedKey: K, evictedValue: V) => void,
-): void {
-  if (map.has(key)) {
-    map.delete(key);
-  } else if (map.size >= maxEntries) {
-    const oldestKey = map.keys().next().value;
-    if (oldestKey !== undefined) {
-      const oldestValue = map.get(oldestKey)!;
-      map.delete(oldestKey);
-      onEvict?.(oldestKey, oldestValue);
-    }
-  }
-  map.set(key, value);
-}
-
-/**
- * Return watcher map keys belonging strictly to `owner` (prefixed `${owner}:`) whose path
- * suffix matches `targetPath` either directly or via `normalizeFn`, leaving all other
- * session-owned keys (including `pid:cwd` keys containing colons) untouched.
- */
-export function collectOwnerWatcherKeysForPath(
-  keys: Iterable<string>,
-  owner: string,
-  targetPath: string,
-  normalizeFn: (p: string) => string = (p) => path.resolve(p),
-): string[] {
-  const prefix = `${owner}:`;
-  const targetNorm = normalizeFn(targetPath);
-  const matched: string[] = [];
-  for (const key of keys) {
-    if (!key.startsWith(prefix)) continue;
-    const watchedPath = key.slice(prefix.length);
-    if (watchedPath === targetPath || normalizeFn(watchedPath) === targetNorm) {
-      matched.push(key);
-    }
-  }
-  return matched;
 }
 
 /**

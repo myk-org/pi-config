@@ -23,9 +23,8 @@ const ts = (() => {
   return loaded?.default ?? loaded;
 })();
 
-const log = createLogger("build-extensions");
-
 const DEFAULT_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const log = createLogger("build-extensions", undefined, DEFAULT_REPO_ROOT);
 const BUILD_ID_DIR_RE = /^[0-9a-f]{12}$/;
 const DEFAULT_KEEP_PREVIOUS_BUILDS = 1;
 const BUILD_LOCK_TIMEOUT_MS = 30_000;

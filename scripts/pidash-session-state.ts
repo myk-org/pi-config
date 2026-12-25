@@ -1,6 +1,4 @@
-import * as fs from "node:fs";
 import * as net from "node:net";
-import * as path from "node:path";
 import type {
   ChatMessage,
   MessageRole,
@@ -273,48 +271,6 @@ export function buildSessionUpdatedBroadcast(
   if (parsed?.tokens === null) wire.tokens = null;
   if (parsed?.decisionModelStats === null) wire.decisionModelStats = null;
   return { type: "session_updated", session: wire };
-}
-
-export function handlePidashBrowserWatch(opts: {
-  ws: { send: (data: string) => void };
-  watchId: string | null;
-  client: PiClient | null;
-  remoteAddress: string | undefined | null;
-  listenAddress?: string | null;
-  onLog?: (msg: string) => void;
-}): string | null {
-  const { ws, watchId, client, remoteAddress, listenAddress, onLog } = opts;
-  if (!client) return watchId;
-
-  const auth = authorizeSupervisedPeerBrowserAccess({
-    targetSession: client.session,
-    remoteAddress,
-    listenAddress,
-  });
-  if (!auth.allowed) {
-    log.warn("supervised_peer_watch_rejected", {
-      sessionId: watchId,
-      remoteAddress: remoteAddress ?? "unknown",
-      reason: auth.reason,
-    });
-    try {
-      ws.send(JSON.stringify({
-        type: "watch_denied",
-        sessionId: watchId,
-        reason: auth.reason,
-        message: auth.reason,
-      }));
-    } catch {}
-    return null;
-  }
-
-  const { messageCount, pendingCount } = sendSessionSnapshot(ws, client);
-  if (pendingCount > 0) {
-    onLog?.(`sent session_snapshot (${messageCount} messages + ${pendingCount} pending UI request(s)) for ${watchId}`);
-  } else {
-    onLog?.(`sent session_snapshot (${messageCount} messages) for ${watchId}`);
-  }
-  return watchId;
 }
 
 export const SUBAGENT_READ_ONLY_REASON = "Subagent sessions are read-only.";
@@ -806,99 +762,12 @@ export interface ActiveAsyncAgentInfo {
   ws?: any;
 }
 
-export interface PidashBridgeIdentity {
-  containerName: string;
-  workspacePath?: string;
-}
-
-const VALID_PIDASH_BRIDGE_CONTAINER_RE = /^pi-peer-[a-z0-9][a-z0-9._-]{0,127}$/;
-
-/** Resolve symlinks on the nearest existing ancestor so symlinked home/sandbox roots compare canonically. */
-function normalizeFsPath(p: string): string {
-  const resolved = path.resolve(p);
-  const tail: string[] = [];
-  let current = resolved;
-  for (;;) {
-    try {
-      const real = fs.realpathSync(current);
-      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
-    } catch {
-      const parent = path.dirname(current);
-      if (parent === current) return resolved;
-      tail.push(path.basename(current));
-      current = parent;
-    }
-  }
-}
-
-/** True when `candidateCwd` resolves (following symlinks) to `workspacePath` or a descendant inside it. */
-export function isCwdWithinBridgeWorkspace(candidateCwd: string | undefined | null, workspacePath: string): boolean {
-  if (typeof candidateCwd !== "string" || !candidateCwd.trim() || candidateCwd.includes("\0")) return false;
-  if (!path.isAbsolute(candidateCwd) || !path.isAbsolute(workspacePath)) return false;
-  const resolvedBase = normalizeFsPath(workspacePath);
-  const resolvedCandidate = normalizeFsPath(candidateCwd);
-  return resolvedCandidate === resolvedBase || resolvedCandidate.startsWith(`${resolvedBase}${path.sep}`);
-}
-
-/**
- * Decode and validate host-injected `X-Pi-Pidash-Bridge-Container` /
- * `X-Pi-Pidash-Bridge-Workspace` headers on a `/ws/pi` upgrade request.
- * Non-local clients carrying either header or malformed values return `{ ok: false }`.
- */
-export function decodePidashBridgeIdentity(
-  req: { headers?: Record<string, string | string[] | undefined>; socket?: { remoteAddress?: string; localAddress?: string } } | undefined,
-  opts: { listenAddress?: string } = {},
-): { ok: true; identity: PidashBridgeIdentity | null } | { ok: false; reason: string } {
-  const rawContainer = req?.headers?.["x-pi-pidash-bridge-container"];
-  const rawWorkspace = req?.headers?.["x-pi-pidash-bridge-workspace"];
-  const hasContainer = rawContainer !== undefined;
-  const hasWorkspace = rawWorkspace !== undefined;
-  if (!hasContainer && !hasWorkspace) {
-    return { ok: true, identity: null };
-  }
-  if (!isLocalHostClient(req?.socket?.remoteAddress, opts.listenAddress, req?.socket?.localAddress)) {
-    return { ok: false, reason: "non_local_bridge_header" };
-  }
-  const containerVal = (Array.isArray(rawContainer) ? rawContainer[0] : rawContainer || "").trim();
-  if (!VALID_PIDASH_BRIDGE_CONTAINER_RE.test(containerVal)) {
-    return { ok: false, reason: "invalid_bridge_container" };
-  }
-  let workspacePath: string | undefined;
-  if (hasWorkspace) {
-    const wsVal = (Array.isArray(rawWorkspace) ? rawWorkspace[0] : rawWorkspace || "").trim();
-    if (!wsVal.startsWith("b64u:")) {
-      return { ok: false, reason: "invalid_bridge_workspace_encoding" };
-    }
-    const encoded = wsVal.slice(5);
-    if (!encoded || !/^[A-Za-z0-9_-]+$/.test(encoded)) {
-      return { ok: false, reason: "invalid_bridge_workspace_encoding" };
-    }
-    try {
-      const decoded = Buffer.from(encoded, "base64url").toString("utf8");
-      if (!decoded || decoded.includes("\0") || !path.isAbsolute(decoded)) {
-        return { ok: false, reason: "invalid_bridge_workspace_path" };
-      }
-      workspacePath = normalizeFsPath(decoded);
-    } catch {
-      return { ok: false, reason: "invalid_bridge_workspace_decode" };
-    }
-  }
-  return {
-    ok: true,
-    identity: workspacePath ? { containerName: containerVal, workspacePath } : { containerName: containerVal },
-  };
-}
-
 export interface PiClient extends PendingUiRequestStore {
   ws: any;
   session: SessionInfo;
   viewState: SessionViewState;
   replaying: boolean;
   connectionGeneration: number;
-  /** Host-verified Podman container identity when connected via `startHostPidashBridge` (#1633). */
-  bridgeContainerName?: string;
-  /** Host-verified Podman sandbox workspace path when connected via `startHostPidashBridge` (#1633). */
-  bridgeWorkspacePath?: string;
   /** Currently selected Pi session ID inside this Pi process (updated on register / session_switch) (#1509). */
   currentPiSessionId?: string | null;
   /** Running or queued async job IDs last reported by Pi's `async-status` frames (#1509). */
@@ -1508,27 +1377,6 @@ export function buildSessionSnapshot(client: PiClient): SessionSnapshotPayload {
   };
 }
 
-export function sendSessionSnapshot(
-  ws: { send: (data: string) => void },
-  client: PiClient,
-): { messageCount: number; pendingCount: number } {
-  const snapshot = buildSessionSnapshot(client);
-  try {
-    ws.send(JSON.stringify(snapshot));
-    log.debug("session_snapshot sent", {
-      sessionId: client.session.sessionId,
-      messageCount: snapshot.messages.length,
-      pendingCount: snapshot.pendingUiRequests.length,
-    });
-  } catch (err) {
-    log.warn("failed to send session_snapshot", err);
-  }
-  return {
-    messageCount: snapshot.messages.length,
-    pendingCount: snapshot.pendingUiRequests.length,
-  };
-}
-
 export function isInteractiveUiRequest(parsed: any): boolean {
   return (
     parsed?.type === "extension_ui_request" &&
@@ -1723,65 +1571,8 @@ export function registerPidashSession(
   ws: any,
   parsed: any,
   broadcast: (event: object) => void,
-): PiClient;
-export function registerPidashSession(
-  sessions: Map<string, PiClient>,
-  ws: any,
-  parsed: any,
-  broadcast: (event: object) => void,
-  opts: { bridgeIdentity?: PidashBridgeIdentity | null },
-): PiClient | null;
-export function registerPidashSession(
-  sessions: Map<string, PiClient>,
-  ws: any,
-  parsed: any,
-  broadcast: (event: object) => void,
-  opts?: { bridgeIdentity?: PidashBridgeIdentity | null },
-): PiClient | null {
-  const bridgeIdentity = opts?.bridgeIdentity ?? null;
+): PiClient {
   const session = registeredSession(parsed);
-  if (bridgeIdentity) {
-    if (bridgeIdentity.workspacePath) {
-      if (!isCwdWithinBridgeWorkspace(session.cwd, bridgeIdentity.workspacePath)) {
-        log.warn("rejected bridged session registration outside container workspace", {
-          sessionId: session.sessionId,
-          cwd: session.cwd,
-          containerName: bridgeIdentity.containerName,
-        });
-        return null;
-      }
-      const resolvedCwd = path.resolve(session.cwd);
-      const realCwd = normalizeFsPath(session.cwd);
-      const hasScopedSessionId =
-        session.sessionId.endsWith(`:${session.cwd}`) ||
-        session.sessionId.endsWith(`:${resolvedCwd}`) ||
-        session.sessionId.endsWith(`:${realCwd}`) ||
-        session.sessionId.startsWith(`${bridgeIdentity.containerName}:`);
-      if (!hasScopedSessionId) {
-        log.warn("rejected bridged session registration with unscoped sessionId", {
-          sessionId: session.sessionId,
-          containerName: bridgeIdentity.containerName,
-        });
-        return null;
-      }
-    }
-    const existingOwner = sessions.get(session.sessionId);
-    if (existingOwner && existingOwner.bridgeContainerName !== bridgeIdentity.containerName) {
-      log.warn("rejected bridged session registration colliding with another owner", {
-        sessionId: session.sessionId,
-        containerName: bridgeIdentity.containerName,
-        existingOwner: existingOwner.bridgeContainerName ?? "host",
-      });
-      return null;
-    }
-    // Pin container identity and local-only/supervised classification regardless of client payload.
-    session.container = true;
-    session.containerName = bridgeIdentity.containerName;
-    session.localhostOnly = true;
-    if (session.subagentChild !== true) {
-      session.supervisedPeer = true;
-    }
-  }
   const currentPiSessionId = normalizePiSessionId(parsed?.piSessionId);
   // Fallback parent resolution & localhost-only inheritance for subagent children (#1610):
   // - If parentSessionId wasn't provided or doesn't match a live session, match __PI_PARENT_SESSION_ID.
@@ -1862,10 +1653,6 @@ export function registerPidashSession(
     const preservedCommands = existing.viewState.availableCommands;
     existing.ws = ws;
     existing.session = session;
-    if (bridgeIdentity) {
-      existing.bridgeContainerName = bridgeIdentity.containerName;
-      existing.bridgeWorkspacePath = bridgeIdentity.workspacePath;
-    }
     existing.currentPiSessionId = currentPiSessionId;
     existing.viewState = createSessionViewState(session, preservedCommands);
     existing.pendingUiRequests.clear();
@@ -1878,12 +1665,6 @@ export function registerPidashSession(
     client = {
       ws,
       session,
-      ...(bridgeIdentity
-        ? {
-          bridgeContainerName: bridgeIdentity.containerName,
-          bridgeWorkspacePath: bridgeIdentity.workspacePath,
-        }
-        : {}),
       currentPiSessionId,
       viewState: createSessionViewState(session),
       pendingUiRequests: new Map(),

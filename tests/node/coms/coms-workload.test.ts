@@ -12,9 +12,7 @@ import {
   openBlockers,
   renderWorkloadPart,
   toDescribeDetail,
-  WORKLOAD_NONE_LINE,
   WORKLOAD_UNKNOWN_LINE,
-  workloadSectionLines,
   workloadUnknownLine,
   type PeerWorkloadDetail,
 } from "../../../extensions/coms/coms-workload.js";
@@ -75,10 +73,6 @@ describe("workload counts, projection, sanitization & validation (#1083, #1084, 
     assert.equal(formatWorkloadSuffix(null), " unknown");
     assert.equal(renderWorkloadPart({ agents: 1, tasks: 0, crons: 0 }, { fg: (c, t) => `<${c}>${t}` }), " <accent>⏳1");
 
-    const lines = workloadSectionLines(detail({ tasks: [{ id: "4", status: "pending", subject: "wait", blockedBy: ["3"] }] }), { tasks: 12 });
-    assert.match(lines[1], /⛔ blocked/);
-    assert.equal(lines.at(-1), "  … 12 more");
-    assert.deepEqual(workloadSectionLines(detail()), [WORKLOAD_NONE_LINE]);
     assert.equal(workloadUnknownLine("timeout"), WORKLOAD_UNKNOWN_LINE);
     assert.equal(workloadUnknownLine("peer-error", "\x1b[2Jpwned"), "workload  unknown (error: pwned)");
   });

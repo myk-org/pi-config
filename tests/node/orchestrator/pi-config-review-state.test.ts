@@ -13,7 +13,6 @@ import {
   markNeedsReview,
   addReviewerPending,
   recordReviewerResult,
-  isReviewClean,
   isCommitAllowed,
   resetReviewState,
   countFindings,
@@ -169,50 +168,50 @@ describe("recordReviewerResult with findings", () => {
   });
 });
 
-// ── 9. isReviewClean ──
+// ── 9. isCommitAllowed ──
 
-describe("isReviewClean", () => {
+describe("isCommitAllowed", () => {
   it("returns false when status is clean but tests not passed", () => {
     addReviewerPending(cwd, "lint", SUBJECT);
     recordReviewerResult(cwd, "lint", 0);
-    assert.equal(isReviewClean(cwd), false);
+    assert.equal(isCommitAllowed(cwd), false);
   });
 
   it("returns true when status is clean with tests passed", () => {
     addReviewerPending(cwd, "lint", SUBJECT);
     recordReviewerResult(cwd, "lint", 0);
     markTestsPassed(cwd);
-    assert.equal(isReviewClean(cwd), true);
+    assert.equal(isCommitAllowed(cwd), true);
   });
 
   it("returns false when status is not clean", () => {
-    assert.equal(isReviewClean(cwd), true); // none — no tracking active
+    assert.equal(isCommitAllowed(cwd), true); // none — no tracking active
     markNeedsReview(cwd);
-    assert.equal(isReviewClean(cwd), false); // needs_review
+    assert.equal(isCommitAllowed(cwd), false); // needs_review
     addReviewerPending(cwd, "lint", SUBJECT);
-    assert.equal(isReviewClean(cwd), false); // in_progress
+    assert.equal(isCommitAllowed(cwd), false); // in_progress
   });
 });
 
-// ── 10. isReviewClean after edit ──
+// ── 10. isCommitAllowed after edit ──
 
-describe("isReviewClean after edit", () => {
+describe("isCommitAllowed after edit", () => {
   it("returns false when edit happened after clean", () => {
     addReviewerPending(cwd, "lint", SUBJECT);
     recordReviewerResult(cwd, "lint", 0);
     markTestsPassed(cwd);
-    assert.equal(isReviewClean(cwd), true);
+    assert.equal(isCommitAllowed(cwd), true);
 
     // Simulate an edit after clean by writing state with last_edit_at > last_clean_at
     markNeedsReview(cwd);
-    // status is now needs_review, so isReviewClean should be false
-    assert.equal(isReviewClean(cwd), false);
+    // status is now needs_review, so isCommitAllowed should be false
+    assert.equal(isCommitAllowed(cwd), false);
 
     // Also test the timestamp comparison path: manually set status back to clean
     // but with a later edit timestamp
     const s = readReviewState(cwd);
     assert.equal(s.status, "needs_review");
-    assert.equal(isReviewClean(cwd), false);
+    assert.equal(isCommitAllowed(cwd), false);
   });
 });
 
@@ -258,9 +257,9 @@ describe("Full cycle — all reviewers clean", () => {
     done = recordReviewerResult(cwd, "security", 0);
     assert.equal(done, true);
 
-    assert.equal(isReviewClean(cwd), false); // clean but tests not passed yet
+    assert.equal(isCommitAllowed(cwd), false); // clean but tests not passed yet
     markTestsPassed(cwd);
-    assert.equal(isReviewClean(cwd), true);
+    assert.equal(isCommitAllowed(cwd), true);
     const s = readReviewState(cwd);
     assert.equal(s.status, "clean");
     assert.equal(s.findings_count, 0);
@@ -284,7 +283,7 @@ describe("Full cycle — one reviewer has findings", () => {
     const done = recordReviewerResult(cwd, "security", 0);
     assert.equal(done, true);
 
-    assert.equal(isReviewClean(cwd), false);
+    assert.equal(isCommitAllowed(cwd), false);
     const s = readReviewState(cwd);
     assert.equal(s.status, "has_findings");
     assert.equal(s.findings_count, 4);
@@ -345,19 +344,19 @@ describe("markNeedsReview during in_progress (race condition regression)", () =>
     assert.ok(after.last_edit_at !== null);
   });
 
-  it("results in isReviewClean false after cycle completes with edit", () => {
+  it("results in isCommitAllowed false after cycle completes with edit", () => {
     addReviewerPending(cwd, "code-reviewer-quality", SUBJECT);
     markNeedsReview(cwd); // edit during review
     recordReviewerResult(cwd, "code-reviewer-quality", 0);
 
     // Reviewer found 0 issues but edit happened during cycle
-    assert.equal(isReviewClean(cwd), false);
+    assert.equal(isCommitAllowed(cwd), false);
   });
 });
 
-describe("isReviewClean with status none", () => {
+describe("isCommitAllowed with status none", () => {
   it("returns true when no state exists (fresh project)", () => {
-    assert.equal(isReviewClean(cwd), true);
+    assert.equal(isCommitAllowed(cwd), true);
   });
 });
 
@@ -387,7 +386,7 @@ describe("recordReviewerResult rejects a result from an older round", () => {
     const s = readReviewState(cwd);
     assert.deepEqual(s.reviewers_pending, ["lint"]);
     assert.equal(s.status, "in_progress");
-    assert.equal(isReviewClean(cwd), false);
+    assert.equal(isCommitAllowed(cwd), false);
   });
 });
 
@@ -454,16 +453,16 @@ describe("tests_passed", () => {
     assert.equal(readReviewState(cwd).status, "none");
   });
 
-  it("isReviewClean requires both clean status and tests_passed", () => {
+  it("isCommitAllowed requires both clean status and tests_passed", () => {
     markNeedsReview(cwd);
     addReviewerPending(cwd, "lint", SUBJECT);
     recordReviewerResult(cwd, "lint", 0);
     // status is clean but tests haven't passed
     assert.equal(readReviewState(cwd).status, "clean");
-    assert.equal(isReviewClean(cwd), false);
+    assert.equal(isCommitAllowed(cwd), false);
 
     markTestsPassed(cwd);
-    assert.equal(isReviewClean(cwd), true);
+    assert.equal(isCommitAllowed(cwd), true);
   });
 
   it("isCommitAllowed true when has_findings and max cycles exhausted", () => {
@@ -485,7 +484,6 @@ describe("tests_passed", () => {
     markTestsPassed(cwd);
     assert.equal(readReviewState(cwd).status, "has_findings");
     assert.equal(readReviewState(cwd).cycle, 1);
-    assert.equal(isReviewClean(cwd), false); // not clean — still has findings
     assert.equal(isCommitAllowed(cwd), false); // below default max 3
 
     // Cycle 2
@@ -494,7 +492,6 @@ describe("tests_passed", () => {
     recordReviewerResult(cwd, "lint", 1);
     markTestsPassed(cwd);
     assert.equal(readReviewState(cwd).cycle, 2);
-    assert.equal(isReviewClean(cwd), false);
     assert.equal(isCommitAllowed(cwd), false);
 
     // Cycle 3 — at default max
@@ -503,10 +500,8 @@ describe("tests_passed", () => {
     recordReviewerResult(cwd, "lint", 1);
     assert.equal(readReviewState(cwd).status, "has_findings");
     assert.equal(readReviewState(cwd).cycle, 3);
-    assert.equal(isReviewClean(cwd), false); // still not clean
     assert.equal(isCommitAllowed(cwd), true); // max cycles exhausted (tests_passed not required)
     markTestsPassed(cwd);
-    assert.equal(isReviewClean(cwd), false); // max cycles ≠ clean
     assert.equal(isCommitAllowed(cwd), true); // still allowed
   });
 
@@ -517,7 +512,6 @@ describe("tests_passed", () => {
     markTestsPassed(cwd);
     assert.equal(readReviewState(cwd).status, "has_findings");
     assert.equal(readReviewState(cwd).cycle, 1);
-    assert.equal(isReviewClean(cwd), false);
     assert.equal(isCommitAllowed(cwd), false);
   });
 
@@ -624,15 +618,15 @@ describe("worktree state isolation", () => {
     addReviewerPending(worktreeA, "lint", SUBJECT);
     recordReviewerResult(worktreeA, "lint", 0);
     markTestsPassed(worktreeA);
-    assert.equal(isReviewClean(worktreeA), true);
+    assert.equal(isCommitAllowed(worktreeA), true);
 
     // Mark B needs review
     markNeedsReview(worktreeB);
-    assert.equal(isReviewClean(worktreeB), false);
+    assert.equal(isCommitAllowed(worktreeB), false);
 
     // A's clean state should NOT affect B (tests_passed is per-worktree too)
-    assert.equal(isReviewClean(worktreeA), true);
-    assert.equal(isReviewClean(worktreeB), false);
+    assert.equal(isCommitAllowed(worktreeA), true);
+    assert.equal(isCommitAllowed(worktreeB), false);
     // Main repo unaffected
     assert.equal(readReviewState(mainRepo).status, "none");
   });

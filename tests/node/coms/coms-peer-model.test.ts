@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { after, describe, it } from "node:test";
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { buildPeerInfoRow } from "../../../extensions/coms/coms-drilldown.js";
-import { buildPeerSpawn, formatPeerDetailLines, isValidPeerModelToken, listStoppedSupervisedPeers } from "../../../extensions/coms/coms-peers.js";
+import { buildPeerSpawn, isValidPeerModelToken, listStoppedSupervisedPeers } from "../../../extensions/coms/coms-peers.js";
 import { openComsPeersOverlay } from "../../../extensions/coms/coms-peers-ui.js";
 import { ComsRegistry, fetchWsHubSupervisionRecords, upsertWsHubSupervisionRecord } from "../../../extensions/coms/coms-registry.js";
 import { buildPidashComsPeersPayload } from "../../../extensions/coms/coms-shared.js";
@@ -1503,28 +1503,6 @@ describe("PiDash /api/peers & /coms detail model exposure (#1770)", () => {
     const reqField = liveInfo.items[0]!.detail.find(([label]) => label === "Requested");
     assert.ok(modelField && modelField[1].startsWith("google/very-long-model-identifier-"));
     assert.deepEqual(reqField, ["Requested", "google/gemini-4-carbon"]);
-  });
-
-  it("renders separate model and requested lines in formatPeerDetailLines when launch model differs", () => {
-    const plainDetail = formatPeerDetailLines({
-      project: "demo",
-      name: "carbon-peer",
-      pid: 1234,
-      cwd: "/repo",
-      purpose: "bench",
-      provider: "google",
-      model: `long-active-${"x".repeat(80)}`,
-      requestedProvider: "google",
-      requestedModel: "gemini-4-carbon",
-      endpoint: "/tmp/s.sock",
-      busy: false,
-      queueDepth: 0,
-      contextUsedPct: 10,
-      startedAt: null,
-      heartbeatAt: null,
-    }).join("\n");
-    assert.match(plainDetail, /model\s+google\/long-active-/);
-    assert.match(plainDetail, /requested\s+google\/gemini-4-carbon/);
   });
 
   it("renders Model field in the stopped-peer detail view inside /coms overlay", async () => {

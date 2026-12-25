@@ -2,7 +2,7 @@
  * Tests for shared SQLite WAL state persistence (extensions/orchestrator/state-db.ts)
  * and the 5 migrated stores (issue #1399).
  */
-import { describe, it, beforeEach, afterEach } from "node:test";
+import { describe, it, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -51,7 +51,6 @@ import { indexSessionSummary, searchSessions } from "../../../extensions/orchest
 import {
   addReviewerPending,
   isCommitAllowed,
-  isReviewClean,
   markNeedsReview,
   markTestsPassed,
   readReviewState,
@@ -376,7 +375,6 @@ describe("state-db: review-state fail-closed resilience, bash commit-gate, concu
     const c1 = trackTempDir("state-db-rev-corrupt-");
     writeFileSync(statePath(c1), "NOT A VALID SQLITE DATABASE");
     assert.equal(readReviewState(c1).status, "none");
-    assert.equal(isReviewClean(c1), false);
     assert.equal(isCommitAllowed(c1), false);
 
     // 2. Malformed JSON payload in kv_state
@@ -402,9 +400,9 @@ describe("state-db: review-state fail-closed resilience, bash commit-gate, concu
     closeStateDbs();
     const modPath = join(import.meta.dirname, "../../../extensions/orchestrator/pi-config-review-state.ts");
     const out = execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e",
-      `import { isCommitAllowed, isReviewClean } from ${JSON.stringify(modPath)}; console.log(JSON.stringify({ commit: isCommitAllowed(process.argv[1]), clean: isReviewClean(process.argv[1]) }));`,
+      `import { isCommitAllowed } from ${JSON.stringify(modPath)}; console.log(JSON.stringify({ commit: isCommitAllowed(process.argv[1]) }));`,
       c4], { encoding: "utf-8" }).trim();
-    assert.deepEqual(JSON.parse(out), { commit: false, clean: false });
+    assert.deepEqual(JSON.parse(out), { commit: false });
   });
 
   it("blocks bash tampering/evasions against state.db & marker while allowing ordinary/read-only commands, and exposes review_status to git-expert", async () => {

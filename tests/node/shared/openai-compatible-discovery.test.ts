@@ -9,7 +9,6 @@ import { getPiLogPath, setGlobalSessionId, setLogLevelPin } from "../../../exten
 import {
   DISCOVERED_MODEL_LABEL,
   DISCOVERED_MODEL_RANK,
-  findEligibleOpenAiCompatibleProviderConfigs,
   findEligibleOpenAiCompatibleProviderConfigsResult,
   formatOpenAiCompatibleDiscoverySummary,
   materializeOpenAiCompatibleModels,
@@ -133,7 +132,7 @@ describe("OpenAI-compatible provider discovery", { concurrency: false }, () => {
     writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: {
       gateway: { api: "openai-completions", discoverModels: true, headers: { "X-Gateway": "relay" } },
     } }));
-    assert.deepEqual(findEligibleOpenAiCompatibleProviderConfigs(), [{
+    assert.deepEqual(findEligibleOpenAiCompatibleProviderConfigsResult().providers, [{
       id: "gateway",
       headers: { "X-Gateway": "relay" },
       discoverModelCapabilities: false,

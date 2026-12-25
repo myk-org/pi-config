@@ -1097,22 +1097,6 @@ export PI_COMS_AUTO_START=0
 export PI_COMS_TASK_HEARTBEAT_MS=60000
 ```
 
-### `coms_probe_timeout_ms`
-
-| Parameter | Type | Default | Environment variable | Description | Effect |
-|---|---|---|---|---|---|
-| `coms_probe_timeout_ms` | integer `100`-`10000` | `1000` | `PI_COMS_PROBE_TIMEOUT_MS` | How long to wait when probing a peer's socket for liveness. | If the socket does not connect within this window it is reported stale and its registry entry becomes prunable. Only `ECONNREFUSED`/`ENOENT` count as stale, so transient errors are treated as live. |
-
-```json
-{
-  "coms_probe_timeout_ms": 500
-}
-```
-
-```bash
-export PI_COMS_PROBE_TIMEOUT_MS=500
-```
-
 ### `coms_timeout_ms`
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
@@ -1143,22 +1127,6 @@ export PI_COMS_TIMEOUT_MS=1800000
 
 ```bash
 export PI_COMS_MAX_HOPS=5
-```
-
-### `coms_entry_grace_period_ms`
-
-| Parameter | Type | Default | Environment variable | Description | Effect |
-|---|---|---|---|---|---|
-| `coms_entry_grace_period_ms` | integer | `30000` | `PI_COMS_ENTRY_GRACE_PERIOD_MS` | Grace period for new registry entries before a stale check applies. | A freshly announced peer is not probed for staleness during this window, so a slow start cannot get its entry pruned before it is reachable. 30 seconds. |
-
-```json
-{
-  "coms_entry_grace_period_ms": 30000
-}
-```
-
-```bash
-export PI_COMS_ENTRY_GRACE_PERIOD_MS=30000
 ```
 
 ### `coms_dir`

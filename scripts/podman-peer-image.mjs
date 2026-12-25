@@ -1188,23 +1188,6 @@ export function resolveProjectPiSourceRoots(sourceCwd, execFn = execFileSync) {
   return unique;
 }
 
-const MAX_LOCK_INT_FILE_BYTES = 64;
-
-function readRegularSmallIntFile(filePath) {
-  try {
-    const st = fs.lstatSync(filePath);
-    if (!st.isFile() || st.isSymbolicLink() || st.size <= 0 || st.size > MAX_LOCK_INT_FILE_BYTES) {
-      return null;
-    }
-    const raw = fs.readFileSync(filePath, "utf8").trim();
-    if (!/^\d+$/.test(raw)) return null;
-    const val = Number.parseInt(raw, 10);
-    return Number.isSafeInteger(val) && val > 0 ? val : null;
-  } catch {
-    return null;
-  }
-}
-
 const DEFAULT_BIND_ADDRESS = "127.0.0.1";
 const MAX_SETTINGS_JSON_BYTES = 256 * 1024;
 
@@ -1250,14 +1233,6 @@ function normalizeIpAddress(addr) {
     }
   }
   return normalized;
-}
-
-function formatHostForUrl(host) {
-  const trimmed = host.trim();
-  if (trimmed.includes(":") && !(trimmed.startsWith("[") && trimmed.endsWith("]"))) {
-    return `[${trimmed}]`;
-  }
-  return trimmed;
 }
 
 /** Mirror of `extensions/shared/lan-host.ts#resolveLocalProbeHost` for plain-Node host bridges. */
@@ -3675,54 +3650,6 @@ function spawnBuildWorker(opts, target, lockPath, statusPath, logPath, log) {
   }
 }
 
-export function startBackgroundPeerImageBuild(opts = {}) {
-  const defaults = resolveDefaultBuildPaths(opts.homeDir);
-  const lockPath = opts.lockPath ?? defaults.lockPath;
-  const statusPath = opts.statusPath ?? defaults.statusPath;
-  const logPath = opts.logPath ?? defaults.logPath;
-  const execFn = opts.execFileSync ?? execFileSync;
-  const pidAliveFn = opts.pidAliveFn ?? isPidAlive;
-  const log = opts.logger ?? createPodmanLogger(logPath);
-
-  if (!isPodmanAvailable(execFn)) {
-    const error = 'podman not found on PATH — install rootless Podman or set coms_peer_sandbox="off" via /pi-config-settings';
-    log.warn("podman_unavailable", { error });
-    return { status: "error", targetTag: null, logPath, error };
-  }
-
-  let target;
-  try {
-    target = resolveTargetPeerImage(opts);
-  } catch (err) {
-    const error = err?.message ?? String(err);
-    log.error("podman_target_resolve_failed", { error });
-    return { status: "error", targetTag: null, logPath, error };
-  }
-
-  if (podmanImageExists(target.tag, execFn)) {
-    writeJsonAtomic(statusPath, {
-      state: "ready",
-      targetTag: target.tag,
-      finishedAt: new Date().toISOString(),
-      logPath,
-    });
-    return { status: "ready", targetTag: target.tag, logPath };
-  }
-
-  const lock = isBuildLockActive(lockPath, pidAliveFn);
-  if (lock.active) {
-    log.debug("podman_build_already_running", { pid: lock.owner?.pid, targetTag: lock.owner?.targetTag });
-    return {
-      status: "building",
-      targetTag: lock.owner?.targetTag ?? target.tag,
-      logPath: lock.owner?.logPath ?? logPath,
-      pid: lock.owner?.pid ?? null,
-    };
-  }
-
-  return spawnBuildWorker(opts, target, lockPath, statusPath, logPath, log);
-}
-
 export async function startBackgroundPeerImageBuildAsync(opts = {}) {
   const defaults = resolveDefaultBuildPaths(opts.homeDir);
   const lockPath = opts.lockPath ?? defaults.lockPath;
@@ -3769,95 +3696,6 @@ export async function startBackgroundPeerImageBuildAsync(opts = {}) {
   }
 
   return spawnBuildWorker(opts, target, lockPath, statusPath, logPath, log);
-}
-
-export function resolveImageForSpawn(opts = {}) {
-  const defaults = resolveDefaultBuildPaths(opts.homeDir);
-  const logPath = opts.logPath ?? defaults.logPath;
-  const execFn = opts.execFileSync ?? execFileSync;
-  const log = opts.logger ?? createPodmanLogger(logPath);
-
-  if (!isPodmanAvailable(execFn)) {
-    return {
-      action: "error",
-      imageTag: null,
-      targetTag: null,
-      usingFallback: false,
-      logPath,
-      error: 'podman not found on PATH — install rootless Podman or set coms_peer_sandbox="off" via /pi-config-settings',
-    };
-  }
-
-  let target;
-  try {
-    target = resolveTargetPeerImage(opts);
-  } catch (err) {
-    return {
-      action: "error",
-      imageTag: null,
-      targetTag: null,
-      usingFallback: false,
-      logPath,
-      error: err?.message ?? String(err),
-    };
-  }
-
-  if (podmanImageExists(target.tag, execFn)) {
-    return {
-      action: "run",
-      imageTag: target.tag,
-      targetTag: target.tag,
-      usingFallback: false,
-      logPath,
-    };
-  }
-
-  const bg = startBackgroundPeerImageBuild(opts);
-  if (bg.status === "ready") {
-    return {
-      action: "run",
-      imageTag: target.tag,
-      targetTag: target.tag,
-      usingFallback: false,
-      logPath,
-    };
-  }
-
-  const cachedTags = listCachedPeerImageTags({ execFileSync: execFn });
-  if (cachedTags.length > 0) {
-    log.info("podman_spawn_using_cached_fallback", {
-      fallbackTag: cachedTags[0],
-      targetTag: target.tag,
-      logPath,
-    });
-    return {
-      action: "run",
-      imageTag: cachedTags[0],
-      targetTag: target.tag,
-      usingFallback: true,
-      logPath,
-    };
-  }
-
-  if (bg.status === "error") {
-    return {
-      action: "error",
-      imageTag: null,
-      targetTag: target.tag,
-      usingFallback: false,
-      logPath,
-      error: bg.error || "Failed to start background Podman peer image build",
-    };
-  }
-
-  return {
-    action: "building",
-    imageTag: null,
-    targetTag: target.tag,
-    usingFallback: false,
-    logPath,
-    pid: bg.pid ?? null,
-  };
 }
 
 /** Non-blocking async variant for interactive session tool calls (`coms_peer_spawn`). */

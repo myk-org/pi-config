@@ -18,7 +18,7 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createLogger } from "../../extensions/shared/logger.ts";
 import type { WsHubDomainHandler, WsHubEventContext, WsHubHttpContext } from "./hub.ts";
-import { isOpaqueUsageProjectKey, redactUsagePathForRemote, redactUsageProjectKeyForRemote, usageProjectKeyDigest } from "./usage-redaction.ts";
+import { isOpaqueUsageProjectKey, redactUsageProjectKeyForRemote, usageProjectKeyDigest } from "./usage-redaction.ts";
 
 const log = createLogger("pi-ws-usage");
 
@@ -486,22 +486,6 @@ function openDatabase(dbPath: string): DatabaseSync {
   initSchema(db);
   chmodDbFiles(dbPath);
   return db;
-}
-
-function minTs(a: string, b: string): string {
-  if (!a) return b;
-  if (!b) return a;
-  return a <= b ? a : b;
-}
-
-function maxTs(a: string, b: string): string {
-  if (!a) return b;
-  if (!b) return a;
-  return a >= b ? a : b;
-}
-
-function addAcc(target: Record<string, number>, key: string, value: number): void {
-  target[key] = (target[key] ?? 0) + value;
 }
 
 function finalizeModels(
