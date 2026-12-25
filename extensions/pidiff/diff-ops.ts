@@ -31,6 +31,7 @@ const GIT_LOG_FORMAT = "%H%x01%h%x01%s%x01%ai";
 
 /** Hardened git flags preventing repo `.git/config` from executing commands. */
 export const SAFE_GIT_FLAGS = [
+  "--no-optional-locks",
   "-c", "core.fsmonitor=false",
   "-c", "core.hooksPath=/dev/null",
   "-c", "core.sshCommand=false",

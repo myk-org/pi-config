@@ -470,6 +470,7 @@ def run(cmd: list[str], timeout: int = 120, stdin: str | None = None, cwd: str |
             cmd,
             input=stdin,
             cwd=cwd,
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},  # never hold index.lock while someone commits
             capture_output=True,
             text=True,
             errors="replace",  # git prints file names as raw bytes

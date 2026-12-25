@@ -478,7 +478,6 @@ export async function observeSubagentRouting(
         ? opts.minConfidence
         : DEFAULT_ROUTER_MIN_CONFIDENCE;
 
-    const pi = opts.pi ?? ctx?.pi ?? null;
     if (verdict.kind === "suggest" && verdict.confidence >= minConfidence) {
       log.info("agent_router_hint", {
         requestedAgent: cleanRequested,
@@ -487,11 +486,6 @@ export async function observeSubagentRouting(
         attribution: verdict.attribution,
         message: verdict.message,
       });
-      try {
-        pi?.events?.emit?.("agent-router:hint", verdict);
-      } catch {
-        /* listener unavailable */
-      }
     } else if (verdict.kind === "agree") {
       log.debug("agent_router_agree", {
         requestedAgent: cleanRequested,
@@ -499,11 +493,6 @@ export async function observeSubagentRouting(
         attribution: verdict.attribution,
         message: verdict.message,
       });
-      try {
-        pi?.events?.emit?.("agent-router:verdict", verdict);
-      } catch {
-        /* listener unavailable */
-      }
     }
 
     opts.onVerdict?.(verdict);
