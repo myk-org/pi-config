@@ -613,7 +613,7 @@ async function readGitLog(cwd: string, count = 30, defaultBranch?: string): Prom
 /** Top folder of the checkout. File names in a diff are relative to it, also when the session runs in a subfolder. */
 async function getCheckoutRoot(cwd: string): Promise<string> {
   try {
-    return (await gitExecAsync(["rev-parse", "--show-toplevel"], cwd)) || cwd;
+    return (await gitExecRaw(["rev-parse", "--show-toplevel"], cwd)).replace(/\r?\n$/, "") || cwd;
   } catch {
     return cwd;
   }

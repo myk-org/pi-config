@@ -60,7 +60,6 @@ done
 mkdir -p "$PI_PKG_DIR/scripts"
 cp -- "$REPO_DIR/scripts/pidiff-server.ts" "$PI_PKG_DIR/scripts/pidiff-server.ts"
 cp -- "$REPO_DIR/scripts/pidiff-git-diff.ts" "$PI_PKG_DIR/scripts/pidiff-git-diff.ts"
-cp -- "$REPO_DIR/scripts/pidiff-git-ignore.ts" "$PI_PKG_DIR/scripts/pidiff-git-ignore.ts"
 cp -- "$REPO_DIR/scripts/serve-ui.ts" "$PI_PKG_DIR/scripts/serve-ui.ts"
 cp -- "$REPO_DIR/scripts/daemon-shared.ts" "$PI_PKG_DIR/scripts/daemon-shared.ts"
 

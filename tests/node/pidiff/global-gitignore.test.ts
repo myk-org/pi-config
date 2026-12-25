@@ -276,12 +276,21 @@ describe("pidiff safe git args with global gitignore (#1566)", () => {
     }
   });
 
-  it("shows new files except globally ignored ones, with any name and from a subfolder", async () => {
+  it("shows changed and new files with any name, from a subfolder too, except globally ignored ones", async () => {
     const tmp = makeTempDir("pidiff-untracked-");
     try {
-      const repo = join(tmp, "repo");
+      const repo = join(tmp, "repo ");
       const ignoreFile = join(tmp, "global.ignore");
       initGitRepo(repo);
+      const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "ignore", env: isolatedGitEnv() });
+      git("checkout", "-b", "feature");
+      writeFileSync(join(repo, "café.txt"), "old\n");
+      writeFileSync(join(repo, "naïve.txt"), "old\n");
+      git("add", ".");
+      git("commit", "-m", "accents");
+      writeFileSync(join(repo, "café.txt"), "worktree\n");
+      writeFileSync(join(repo, "naïve.txt"), "index\n");
+      git("add", "naïve.txt");
       writeFileSync(ignoreFile, ".dev/\n");
       mkdirSync(join(repo, ".dev"));
       writeFileSync(join(repo, ".dev", "scratch.txt"), "x\n");
@@ -291,9 +300,12 @@ describe("pidiff safe git args with global gitignore (#1566)", () => {
       setHostGlobalGitignoreOverride(ignoreFile);
 
       for (const cwd of [repo, join(repo, "sub")]) {
-        const { unstaged } = await executeDiffChanges(cwd);
+        const { committed, staged, unstaged } = await executeDiffChanges(cwd);
+        assert.deepEqual(committed.map((f) => [f.name, f.newContents]), [["café.txt", "old\n"], ["naïve.txt", "old\n"]]);
+        assert.deepEqual(staged.map((f) => [f.name, f.oldContents, f.newContents]), [["naïve.txt", "old\n", "index\n"]]);
         assert.deepEqual(unstaged.map((f) => [f.name, f.oldContents, f.newContents]), [
           ["README.md", "hello\n", "changed\n"],
+          ["café.txt", "old\n", "worktree\n"],
           ["sub/né w.ts", "", "new\n"],
         ]);
       }
