@@ -14,6 +14,8 @@ commands = [
 [env.node]
 skip_install = true
 allowlist_externals = ["node", "npm", "sh"]
+# Otherwise onnxruntime-node installs about 260 MB of GPU libraries that no test uses.
+set_env = {ONNXRUNTIME_NODE_INSTALL = "skip"}
 # Fresh CI worktrees have no node_modules (and package-lock.json is gitignored);
 # bootstrap root workspaces and the standalone pidash-ui package when absent.
 # --legacy-peer-deps avoids an npm 10 Arborist #loadPeerSet edgesOut crash on
