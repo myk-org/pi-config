@@ -1,20 +1,16 @@
 #!/usr/bin/env python3
-"""Zero-blocking Linux ``/proc/mounts`` network-filesystem detector and reachability guard.
+"""Linux ``/proc/mounts`` network-filesystem detector.
 
-Prevents ``statuspage_server.py``, ``statuspage.py``, and ``usage_db.py`` from hanging in
-kernel uninterruptible sleep (``D``-state) when a mounted NFS/CIFS/FUSE share becomes
-unreachable (for example after leaving a home LAN while NFS shares remain mounted).
+``statuspage_server.py``, ``statuspage.py``, and ``usage_db.py`` never read a path on a network
+mount, not even when the mount works: data about another machine comes from ``pi-ws-server``.
+The check reads the mount table and local symlinks only, because a dead mount hangs on ``stat``.
 """
 
 from __future__ import annotations
 
-import ipaddress
 import logging
 import os
 import re
-import socket
-import subprocess
-import sys
 import threading
 import time
 from collections.abc import Sequence
@@ -24,18 +20,16 @@ from pathlib import Path
 log = logging.getLogger("statuspage_network_mounts")
 
 PROC_MOUNTS_PATH = Path("/proc/mounts")
-DEFAULT_TCP_TIMEOUT_SECONDS = 0.5
-DEFAULT_SUBPROCESS_TIMEOUT_SECONDS = 1.5
-DEFAULT_REACHABILITY_CACHE_TTL_SECONDS = 30.0
-DEFAULT_REACHABLE_CACHE_TTL_SECONDS = 2.0
 DEFAULT_MOUNTS_CACHE_TTL_SECONDS = 2.0
 _MAX_SYMLINK_HOPS = 40
 
-NFS_FS_TYPES: frozenset[str] = frozenset({"nfs", "nfs4"})
-CIFS_FS_TYPES: frozenset[str] = frozenset({"cifs", "smb3", "smbfs"})
+# Keep in sync with ``NETWORK_FS_TYPES`` in ``extensions/shared/network-mounts.ts`` (checked by a test).
 NETWORK_FS_TYPES: frozenset[str] = frozenset({
-    *NFS_FS_TYPES,
-    *CIFS_FS_TYPES,
+    "nfs",
+    "nfs4",
+    "cifs",
+    "smb3",
+    "smbfs",
     "fuse.sshfs",
     "fuse.rclone",
     "fuse.s3fs",
@@ -91,28 +85,14 @@ class MountEntry:
         )
 
 
-@dataclass
-class _InFlightCheck:
-    event: threading.Event
-    result: bool = False
-
-
 _CACHE_LOCK = threading.Lock()
-_REACHABILITY_CACHE: dict[tuple[str, str, str, str], tuple[float, bool]] = {}
 _MOUNTS_CACHE: dict[str, tuple[float, tuple[MountEntry, ...]]] = {}
-_IN_FLIGHT_PROBES: dict[str, subprocess.Popen[bytes]] = {}
-_IN_FLIGHT_DNS_PROBES: dict[tuple[str, int], threading.Thread] = {}
-_IN_FLIGHT_CHECKS: dict[tuple[str, str, str, str], _InFlightCheck] = {}
 
 
 def clear_caches() -> None:
-    """Clear parsed ``/proc/mounts``, reachability TTL, and in-flight probe caches (primarily for tests)."""
+    """Clear the parsed ``/proc/mounts`` cache (primarily for tests)."""
     with _CACHE_LOCK:
-        _REACHABILITY_CACHE.clear()
         _MOUNTS_CACHE.clear()
-        _IN_FLIGHT_PROBES.clear()
-        _IN_FLIGHT_DNS_PROBES.clear()
-        _IN_FLIGHT_CHECKS.clear()
 
 
 def unescape_mount_field(raw: str) -> str:
@@ -129,8 +109,9 @@ def _normalize_mountpoint(raw_mountpoint: str) -> str:
     return cleaned
 
 
-def _is_network_fstype(fstype: str) -> bool:
-    return fstype.lower() in NETWORK_FS_TYPES
+def _is_network(fstype: str, options: str) -> bool:
+    # WSL exposes the local Windows drives as 9p with ``aname=drvfs``.
+    return fstype.lower() in NETWORK_FS_TYPES and "aname=drvfs" not in options
 
 
 def parse_proc_mounts(text: str) -> tuple[MountEntry, ...]:
@@ -158,7 +139,7 @@ def parse_proc_mounts(text: str) -> tuple[MountEntry, ...]:
             fstype=fstype,
             source=source,
             options=options,
-            is_network=_is_network_fstype(fstype),
+            is_network=_is_network(fstype, options),
         )
     entries = sorted(by_mountpoint.values(), key=lambda e: len(e.mountpoint), reverse=True)
     return tuple(entries)
@@ -279,327 +260,3 @@ def find_network_mount(
     if matched_final is not None and matched_final.is_network:
         return matched_final.to_network_mount()
     return None
-
-
-def _parse_mount_options(options: str) -> dict[str, str]:
-    parsed: dict[str, str] = {}
-    for token in options.split(","):
-        if "=" in token:
-            k, v = token.split("=", 1)
-            parsed[k.strip().lower()] = v.strip()
-    return parsed
-
-
-def _parse_port_option(opts: dict[str, str], default_port: int) -> int:
-    raw_port = opts.get("port", "")
-    if raw_port.isdigit():
-        val = int(raw_port, 10)
-        if 1 <= val <= 65535:
-            return val
-    return default_port
-
-
-def _valid_ip_literal(raw: str) -> str | None:
-    candidate = raw.strip()
-    if candidate.startswith("[") and candidate.endswith("]"):
-        candidate = candidate[1:-1]
-    if not candidate:
-        return None
-    base = candidate.split("%", 1)[0]
-    try:
-        ipaddress.ip_address(base)
-        return candidate
-    except ValueError:
-        return None
-
-
-def extract_nfs_endpoint(mount: NetworkMount) -> tuple[str, int] | None:
-    """Extract ``(host, port)`` for an NFS/NFSv4 mount (IPv4, bracketed IPv6, or ``addr=`` option)."""
-    opts = _parse_mount_options(mount.options)
-    port = _parse_port_option(opts, 2049)
-
-    # Prefer kernel-recorded numeric ``addr=`` from /proc/mounts to avoid DNS stalls off-LAN.
-    addr_ip = _valid_ip_literal(opts.get("addr", ""))
-    if addr_ip is not None:
-        return addr_ip, port
-
-    source = mount.source.strip()
-    if not source:
-        return None
-    if source.startswith("["):
-        end = source.find("]")
-        if end <= 1:
-            return None
-        rest = source[end + 1 :]
-        if not rest.startswith(":"):
-            return None
-        host = source[1:end].strip()
-        return (host, port) if host else None
-
-    if ":" not in source:
-        return None
-    host = source.split(":", 1)[0].strip()
-    return (host, port) if host else None
-
-
-def extract_cifs_endpoint(mount: NetworkMount) -> tuple[str, int] | None:
-    """Extract ``(host, port)`` for a CIFS/SMB mount (``//host/share`` or ``ip=``/``addr=`` option)."""
-    opts = _parse_mount_options(mount.options)
-    port = _parse_port_option(opts, 445)
-
-    for key in ("ip", "addr"):
-        opt_ip = _valid_ip_literal(opts.get(key, ""))
-        if opt_ip is not None:
-            return opt_ip, port
-
-    source = mount.source.strip().replace("\\", "/")
-    if not source.startswith("//"):
-        return None
-    rest = source[2:]
-    if not rest:
-        return None
-    if rest.startswith("["):
-        end = rest.find("]")
-        if end <= 1:
-            return None
-        host = rest[1:end].strip()
-        return (host, port) if host else None
-    host = rest.split("/", 1)[0].strip()
-    if "@" in host:
-        host = host.rsplit("@", 1)[-1].strip()
-    return (host, port) if host else None
-
-
-def _connect_tcp(host: str, port: int, timeout: float) -> bool:
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError as exc:
-        log.debug("network_mount_tcp_probe_failed host=%s port=%d error=%s", host, port, exc)
-        return False
-
-
-def _probe_tcp(host: str, port: int, timeout: float) -> bool:
-    """Run a strictly time-bounded TCP probe (including deduplicated bounded DNS lookup for hostnames)."""
-    bounded = max(0.05, timeout)
-    if _valid_ip_literal(host) is not None:
-        return _connect_tcp(host, port, bounded)
-
-    # Non-IP hostnames call libc getaddrinfo() synchronously before TCP connect, which ignores
-    # socket timeouts when DNS is unreachable off-LAN. Deduplicate stalled lookups per (host, port)
-    # so repeated probes never accumulate blocked daemon threads.
-    key = (host.lower(), port)
-    with _CACHE_LOCK:
-        existing = _IN_FLIGHT_DNS_PROBES.get(key)
-        if existing is not None:
-            if existing.is_alive():
-                log.debug("network_mount_dns_tcp_probe_still_stalled host=%s port=%d", host, port)
-                return False
-            _IN_FLIGHT_DNS_PROBES.pop(key, None)
-
-        result = [False]
-        done = threading.Event()
-        worker_ref: list[threading.Thread] = []
-
-        def _worker() -> None:
-            try:
-                result[0] = _connect_tcp(host, port, bounded)
-            finally:
-                with _CACHE_LOCK:
-                    if worker_ref and _IN_FLIGHT_DNS_PROBES.get(key) is worker_ref[0]:
-                        _IN_FLIGHT_DNS_PROBES.pop(key, None)
-                done.set()
-
-        worker = threading.Thread(target=_worker, name="mount-dns-tcp-probe", daemon=True)
-        worker_ref.append(worker)
-        _IN_FLIGHT_DNS_PROBES[key] = worker
-        worker.start()
-
-    if not done.wait(timeout=bounded):
-        log.debug("network_mount_dns_tcp_probe_timeout host=%s port=%d timeout=%.2fs", host, port, bounded)
-        return False
-    return result[0]
-
-
-def _reap_subprocess(mountpoint: str, proc: subprocess.Popen[bytes]) -> None:
-    """Reap a timed-out probe child in a background daemon thread and release its in-flight slot."""
-    try:
-        proc.wait()
-    except OSError:
-        pass
-    finally:
-        with _CACHE_LOCK:
-            if _IN_FLIGHT_PROBES.get(mountpoint) is proc:
-                _IN_FLIGHT_PROBES.pop(mountpoint, None)
-
-
-def _probe_subprocess(mountpoint: str, timeout: float) -> bool:
-    """Probe a mount in an isolated child process with non-blocking timeout and in-flight dedup."""
-    with _CACHE_LOCK:
-        existing = _IN_FLIGHT_PROBES.get(mountpoint)
-        if existing is not None:
-            if existing.poll() is None:
-                log.debug("network_mount_subprocess_probe_still_hung mountpoint=%s", mountpoint)
-                return False
-            _IN_FLIGHT_PROBES.pop(mountpoint, None)
-
-    try:
-        proc = subprocess.Popen(
-            [sys.executable, "-c", "import os, sys; os.stat(sys.argv[1])", mountpoint],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-    except OSError as exc:
-        log.debug("network_mount_subprocess_spawn_failed mountpoint=%s error=%s", mountpoint, exc)
-        return False
-
-    with _CACHE_LOCK:
-        _IN_FLIGHT_PROBES[mountpoint] = proc
-
-    try:
-        rc = proc.wait(timeout=max(0.1, timeout))
-        with _CACHE_LOCK:
-            if _IN_FLIGHT_PROBES.get(mountpoint) is proc:
-                _IN_FLIGHT_PROBES.pop(mountpoint, None)
-        return rc == 0
-    except subprocess.TimeoutExpired:
-        try:
-            proc.kill()
-        except OSError:
-            pass
-        # Never call proc.wait() synchronously here: a D-state child cannot exit until the mount returns.
-        threading.Thread(
-            target=_reap_subprocess,
-            args=(mountpoint, proc),
-            name="mount-probe-reaper",
-            daemon=True,
-        ).start()
-        log.debug("network_mount_subprocess_probe_timeout mountpoint=%s timeout=%.2fs", mountpoint, timeout)
-        return False
-
-
-def _cached_reachability(
-    cache_key: tuple[str, str, str, str],
-    now: float,
-    *,
-    cache_ttl: float,
-    reachable_cache_ttl: float,
-) -> bool | None:
-    if cache_ttl <= 0:
-        return None
-    cached = _REACHABILITY_CACHE.get(cache_key)
-    if cached is None:
-        return None
-    ts, was_reachable = cached
-    effective_ttl = min(cache_ttl, reachable_cache_ttl) if was_reachable else cache_ttl
-    if effective_ttl > 0 and (now - ts) < effective_ttl:
-        return was_reachable
-    return None
-
-
-def is_network_mount_reachable(
-    mount: NetworkMount,
-    *,
-    tcp_timeout: float = DEFAULT_TCP_TIMEOUT_SECONDS,
-    subprocess_timeout: float = DEFAULT_SUBPROCESS_TIMEOUT_SECONDS,
-    cache_ttl: float = DEFAULT_REACHABILITY_CACHE_TTL_SECONDS,
-    reachable_cache_ttl: float = DEFAULT_REACHABLE_CACHE_TTL_SECONDS,
-) -> bool:
-    """Check whether ``mount`` is reachable without blocking on kernel ``stat`` in this process."""
-    cache_key = (mount.mountpoint, mount.fstype, mount.source, mount.options)
-    now = time.monotonic()
-
-    wait_check: _InFlightCheck | None = None
-    own_check: _InFlightCheck | None = None
-    with _CACHE_LOCK:
-        hit = _cached_reachability(cache_key, now, cache_ttl=cache_ttl, reachable_cache_ttl=reachable_cache_ttl)
-        if hit is not None:
-            return hit
-        existing_check = _IN_FLIGHT_CHECKS.get(cache_key)
-        if existing_check is not None:
-            wait_check = existing_check
-        else:
-            own_check = _InFlightCheck(event=threading.Event())
-            _IN_FLIGHT_CHECKS[cache_key] = own_check
-
-    if wait_check is not None:
-        if wait_check.event.wait(timeout=max(0.2, tcp_timeout + subprocess_timeout + 0.2)):
-            return wait_check.result
-        return False
-
-    reachable = False
-    try:
-        if mount.fstype in NFS_FS_TYPES:
-            endpoint = extract_nfs_endpoint(mount)
-            if endpoint is not None:
-                reachable = _probe_tcp(endpoint[0], endpoint[1], tcp_timeout)
-            else:
-                reachable = _probe_subprocess(mount.mountpoint, subprocess_timeout)
-        elif mount.fstype in CIFS_FS_TYPES:
-            endpoint = extract_cifs_endpoint(mount)
-            if endpoint is not None:
-                reachable = _probe_tcp(endpoint[0], endpoint[1], tcp_timeout)
-            else:
-                reachable = _probe_subprocess(mount.mountpoint, subprocess_timeout)
-        else:
-            reachable = _probe_subprocess(mount.mountpoint, subprocess_timeout)
-
-        if cache_ttl > 0:
-            with _CACHE_LOCK:
-                _REACHABILITY_CACHE[cache_key] = (time.monotonic(), reachable)
-        return reachable
-    finally:
-        if own_check is not None:
-            own_check.result = reachable
-            with _CACHE_LOCK:
-                if _IN_FLIGHT_CHECKS.get(cache_key) is own_check:
-                    _IN_FLIGHT_CHECKS.pop(cache_key, None)
-            own_check.event.set()
-
-
-def get_unreachable_network_mount(
-    path: Path | str,
-    *,
-    mounts: Sequence[MountEntry] | None = None,
-    mounts_path: Path | str | None = None,
-    tcp_timeout: float = DEFAULT_TCP_TIMEOUT_SECONDS,
-    subprocess_timeout: float = DEFAULT_SUBPROCESS_TIMEOUT_SECONDS,
-    cache_ttl: float = DEFAULT_REACHABILITY_CACHE_TTL_SECONDS,
-) -> NetworkMount | None:
-    """Return the ``NetworkMount`` when ``path`` targets an unreachable network mount, else ``None``."""
-    mount = find_network_mount(path, mounts=mounts, mounts_path=mounts_path)
-    if mount is None:
-        return None
-    if is_network_mount_reachable(
-        mount,
-        tcp_timeout=tcp_timeout,
-        subprocess_timeout=subprocess_timeout,
-        cache_ttl=cache_ttl,
-    ):
-        return None
-    return mount
-
-
-def is_path_on_unreachable_network_mount(
-    path: Path | str,
-    *,
-    mounts: Sequence[MountEntry] | None = None,
-    mounts_path: Path | str | None = None,
-    tcp_timeout: float = DEFAULT_TCP_TIMEOUT_SECONDS,
-    subprocess_timeout: float = DEFAULT_SUBPROCESS_TIMEOUT_SECONDS,
-    cache_ttl: float = DEFAULT_REACHABILITY_CACHE_TTL_SECONDS,
-) -> bool:
-    """Return ``True`` when ``path`` resolves into an unreachable network mount."""
-    return (
-        get_unreachable_network_mount(
-            path,
-            mounts=mounts,
-            mounts_path=mounts_path,
-            tcp_timeout=tcp_timeout,
-            subprocess_timeout=subprocess_timeout,
-            cache_ttl=cache_ttl,
-        )
-        is not None
-    )

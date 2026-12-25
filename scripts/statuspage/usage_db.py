@@ -38,7 +38,7 @@ def _load_network_mounts_mod() -> Any:
     global _NETWORK_MOUNTS_MOD
     if _NETWORK_MOUNTS_MOD is None:
         existing = sys.modules.get("network_mounts") or sys.modules.get("_statuspage_network_mounts")
-        if existing is not None and callable(getattr(existing, "get_unreachable_network_mount", None)):
+        if existing is not None and callable(getattr(existing, "find_network_mount", None)):
             _NETWORK_MOUNTS_MOD = existing
         else:
             spec = importlib.util.spec_from_file_location("_statuspage_network_mounts", NETWORK_MOUNTS_SCRIPT)
@@ -60,10 +60,10 @@ def _unavailable_network_mount(
         key = str(path)
         if key in mount_cache:
             return mount_cache[key]
-        mount = _load_network_mounts_mod().get_unreachable_network_mount(path)
+        mount = _load_network_mounts_mod().find_network_mount(path)
         mount_cache[key] = mount
         return mount
-    return _load_network_mounts_mod().get_unreachable_network_mount(path)
+    return _load_network_mounts_mod().find_network_mount(path)
 
 
 def _safe_resolve_or_lexical(

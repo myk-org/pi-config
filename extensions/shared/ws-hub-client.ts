@@ -720,6 +720,7 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
       if (patch.cname !== undefined) helloState.cname = patch.cname;
       if (patch.purpose !== undefined) helloState.purpose = patch.purpose;
       if (patch.branch !== undefined) helloState.branch = patch.branch;
+      if (patch.repo !== undefined) helloState.repo = patch.repo;
       if (patch.model !== undefined) helloState.model = patch.model;
       if (patch.capabilities !== undefined) helloState.capabilities = patch.capabilities;
       return send({

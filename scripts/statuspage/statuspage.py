@@ -41,7 +41,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from html import escape as html_escape
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 try:
     import fcntl
@@ -59,7 +59,7 @@ def _load_network_mounts_mod() -> Any:
     global _NETWORK_MOUNTS_MOD
     if _NETWORK_MOUNTS_MOD is None:
         existing = sys.modules.get("network_mounts") or sys.modules.get("_statuspage_network_mounts")
-        if existing is not None and callable(getattr(existing, "get_unreachable_network_mount", None)):
+        if existing is not None and callable(getattr(existing, "find_network_mount", None)):
             _NETWORK_MOUNTS_MOD = existing
         else:
             spec = importlib.util.spec_from_file_location("_statuspage_network_mounts", NETWORK_MOUNTS_SCRIPT)
@@ -73,7 +73,7 @@ def _load_network_mounts_mod() -> Any:
 
 
 def _unavailable_network_mount(path: Path | str) -> Any | None:
-    return _load_network_mounts_mod().get_unreachable_network_mount(path)
+    return _load_network_mounts_mod().find_network_mount(path)
 
 
 def _safe_resolve_or_lexical(path: Path | str) -> Path:
@@ -578,6 +578,87 @@ def _gh_json_result(
 def gh_json(args: list[str], cwd: str | None = None) -> Any | None:
     data, _reason = _gh_json_result(args, cwd=cwd)
     return data
+
+
+# ``host[:port]/path``. Rejects ``@``, ``?`` and ``#``, so a remote URL that still has credentials never passes.
+_REPO_ORIGIN_RE = re.compile(r"[a-z0-9.-]+(?::[0-9]{1,5})?(?:/[^\s/@:?#\\]+)+")
+
+
+def repo_identity_from_remote_url(remote_url: str) -> str:
+    """Repo identity from a Git remote URL: ``host/path``, without scheme, credentials, query, or ``.git``.
+
+    Returns ``""`` for a local-path remote or any form that cannot be reduced safely. Mirrors
+    ``repoIdentityFromRemoteUrl`` in ``extensions/orchestrator/git-helpers.ts`` (shared test cases).
+    """
+    raw = remote_url.strip()
+    if "://" not in raw:
+        scp = re.fullmatch(r"(?:[^/\s]*@)?([^@:/\s]{2,}):(.+)", raw)
+        if not scp:
+            return ""
+        raw = f"ssh://{scp[1]}/{scp[2].lstrip('/')}"
+    try:
+        url = urllib.parse.urlsplit(raw)
+        host = (url.hostname or "").lower()
+        port = url.port
+    except ValueError:
+        return ""
+    if url.scheme not in ("https", "http", "ssh", "git") or not host:
+        return ""
+    if host == "ssh.github.com":
+        host = "github.com"
+    # An SSH port says nothing about the repo; an HTTP port can be another server.
+    if port is not None and port != {"https": 443, "http": 80}.get(url.scheme, port):
+        host = f"{host}:{port}"
+    path = re.sub(r"\.git$", "", url.path.strip("/"), flags=re.IGNORECASE)
+    identity = f"{host}/{path}"
+    return identity if len(identity) <= 512 and _REPO_ORIGIN_RE.fullmatch(identity) else ""
+
+
+def repo_identity(repo_path: Path | str) -> str:
+    """Identity of the ``origin`` remote of a local repo, or ``""``."""
+    code, out, _ = run(["git", "-C", str(repo_path), "remote", "get-url", "origin"], timeout=15)
+    return repo_identity_from_remote_url(out) if code == 0 else ""
+
+
+def github_repo_from_identity(identity: str) -> str:
+    """``OWNER/NAME`` when ``identity`` is a repo on github.com, else ``""``."""
+    host, _, path = identity.partition("/")
+    return path if host == "github.com" and path.count("/") == 1 else ""
+
+
+class RemoteRepo(NamedTuple):
+    """A repo on another machine. All of it comes from ``pi-ws-server``; its files are never read."""
+
+    name: str
+    machine: str
+    origin: str
+    session_ids: frozenset[str]
+    worktrees: list[dict[str, Any]]
+
+    @classmethod
+    def from_json(cls, raw: dict[str, Any]) -> RemoteRepo:
+        return cls(
+            name=str(raw.get("name") or ""),
+            machine=str(raw.get("machine") or ""),
+            origin=str(raw.get("origin") or ""),
+            session_ids=frozenset(str(s) for s in raw.get("session_ids") or []),
+            worktrees=[wt for wt in raw.get("worktrees") or [] if isinstance(wt, dict) and wt.get("path")],
+        )
+
+    def worktrees_data(self) -> dict[str, Any]:
+        """The worktrees in the shape of PiDash ``/api/worktrees``."""
+        return {
+            "isGitRepo": True,
+            "worktrees": [
+                {
+                    "path": str(wt["path"]),
+                    "name": str(wt["path"]).rstrip("/").rsplit("/", 1)[-1],
+                    "branch": str(wt.get("branch") or ""),
+                    "changedFiles": _non_neg_int(wt.get("changedFiles")),
+                }
+                for wt in self.worktrees
+            ],
+        }
 
 
 def _repo_from_git_remote(repo_path: str) -> str:
@@ -2744,102 +2825,42 @@ def _fetch_sessions_json(*, repo_path: Path | str | None = None, timeout: float 
     return None
 
 
-def match_remote_interactive_sessions(
-    sessions: list[dict[str, Any]] | None,
-    *,
-    repo_path: Path | str = "",
-    slug: str = "",
-    label: str = "",
-    name: str = "",
-    ambiguous_tokens: set[str] | None = None,
-) -> dict[str, Any]:
-    """Match live direct remote interactive Pi sessions belonging to a repo.
+def is_remote_interactive_session(session: Any) -> bool:
+    """True for a live Pi session that a user runs on another machine (no peer, no subagent)."""
+    return (
+        isinstance(session, dict)
+        and session.get("remote") is True
+        and session.get("active") is not False
+        and session.get("supervised") is not True
+        and session.get("supervisedPeer") is not True
+        and session.get("subagentChild") is not True
+    )
 
-    ``ambiguous_tokens`` lets hub callers suppress basename/label fallback for
-    tokens shared by multiple registered repos (e.g. two checkouts both named
-    ``repo``), while exact path/project matches remain authoritative.
+
+def session_repo_origin(session: dict[str, Any]) -> str:
+    """Repo identity that the session itself reported, or ``""``."""
+    repo = session.get("repo")
+    return str(repo.get("origin") or "") if isinstance(repo, dict) else ""
+
+
+def match_remote_interactive_sessions(sessions: list[dict[str, Any]] | None, identity: str) -> dict[str, Any]:
+    """Match live remote interactive Pi sessions that work in the repo ``identity``.
+
+    Only the repo identity counts: the same folder name or path on two machines says nothing.
     """
-    if not isinstance(sessions, list):
-        return {"count": 0, "machines": []}
-
-    norm_repo_path = str(repo_path or "").strip().rstrip("/")
-    path_slug = norm_repo_path.lstrip("/").replace("/", "__") if norm_repo_path else ""
-
-    repo_tokens: set[str] = set()
-    if norm_repo_path:
-        base = norm_repo_path.rsplit("/", 1)[-1].strip().lower()
-        if base:
-            repo_tokens.add(base)
-    for raw_token in (slug, label, name):
-        tok = str(raw_token or "").strip()
-        if tok:
-            repo_tokens.add(tok.lower())
-    name_str = str(name or "").strip()
-    if "/" in name_str:
-        tail = name_str.rsplit("/", 1)[-1].strip().lower()
-        if tail:
-            repo_tokens.add(tail)
-
-    if ambiguous_tokens:
-        repo_tokens = {tok for tok in repo_tokens if tok not in ambiguous_tokens}
-
-    if not norm_repo_path and not repo_tokens:
-        return {"count": 0, "machines": []}
-
-    seen_ids: set[str] = set()
-    matched: list[dict[str, Any]] = []
-    machines: set[str] = set()
-
-    for s in sessions:
-        if not isinstance(s, dict):
-            continue
-        if (
-            s.get("remote") is not True
-            or s.get("active") is False
-            or s.get("supervised") is True
-            or s.get("supervisedPeer") is True
-            or s.get("subagentChild") is True
-        ):
-            continue
-
-        sess_cwd = str(s.get("cwd") or "").strip().rstrip("/")
-        sess_project = str(s.get("project") or "").strip()
-
-        is_match = False
-        if norm_repo_path and sess_cwd and norm_repo_path == sess_cwd:
-            is_match = True
-        elif path_slug and sess_project and path_slug == sess_project:
-            is_match = True
-        elif repo_tokens:
-            sess_tokens: set[str] = set()
-            if sess_cwd:
-                cwd_base = sess_cwd.rsplit("/", 1)[-1].strip().lower()
-                if cwd_base:
-                    sess_tokens.add(cwd_base)
-            if sess_project:
-                sess_tokens.add(sess_project.lower())
-                if "__" in sess_project:
-                    proj_tail = sess_project.split("__")[-1].strip().lower()
-                    if proj_tail:
-                        sess_tokens.add(proj_tail)
-            if repo_tokens & sess_tokens:
-                is_match = True
-
-        if not is_match:
-            continue
-
-        raw_sid = str(s.get("sessionId") or "").strip()
-        if raw_sid:
-            if raw_sid in seen_ids:
+    matched: dict[str, str] = {}
+    if identity and isinstance(sessions, list):
+        for s in sessions:
+            if not is_remote_interactive_session(s) or session_repo_origin(s).lower() != identity.lower():
                 continue
-            seen_ids.add(raw_sid)
-
-        matched.append(s)
-        machine = str(s.get("machine") or "").strip()
-        if machine:
-            machines.add(machine)
-
-    return {"count": len(matched), "machines": sorted(machines)}
+            sid = str(s.get("sessionId") or "").strip()
+            if sid:
+                matched[sid] = str(s.get("machine") or "").strip()
+    return {
+        "count": len(matched),
+        "machines": sorted({m for m in matched.values() if m}),
+        "session_ids": sorted(matched),
+    }
 
 
 def _pidash_api_base() -> str:
@@ -2989,6 +3010,18 @@ def collect_coms_peers(repo_path: Path) -> list[dict[str, Any]]:
             )
         return []
     return ws_peers
+
+
+def collect_remote_coms_peers(remote: RemoteRepo) -> list[dict[str, Any]]:
+    """Live COMS peers in the worktrees of a repo on another machine."""
+    slugs: dict[str, None] = {}
+    for wt in remote.worktrees:
+        path = str(wt["path"]).strip("/")
+        slugs[re.sub(r"[^A-Za-z0-9]+", "__", path).strip("_")] = None
+        slugs[path.replace("/", "__")] = None
+    peers = _collect_coms_peers_from_pi_ws([s for s in slugs if s]) or []
+    # The same path can exist on this machine too.
+    return [p for p in peers if p.get("machine") == remote.machine]
 
 
 def _fetch_pidash_worktrees(repo_path: str) -> dict[str, Any] | None:
@@ -3214,6 +3247,41 @@ def _match_pidash_session(
     return exact_inactive or cwd_active or cwd_inactive
 
 
+def _running_agent_row(raw: dict[str, Any], status: str) -> dict[str, Any]:
+    elapsed_raw = raw.get("elapsedMs")
+    elapsed_ms = (
+        int(elapsed_raw)
+        if isinstance(elapsed_raw, (int, float)) and not isinstance(elapsed_raw, bool) and elapsed_raw >= 0
+        else 0
+    )
+    return {
+        "id": str(raw.get("id") or ""),
+        "name": str(raw.get("name") or raw.get("agent") or raw.get("id") or "?"),
+        "agent": str(raw.get("agent") or ""),
+        "mode": str(raw.get("mode") or ""),
+        "status": status,
+        "elapsed_ms": elapsed_ms,
+        "current_tool": str(raw.get("currentTool") or ""),
+        "cwd": str(raw.get("cwd") or ""),
+    }
+
+
+def collect_remote_running_agents(remote: RemoteRepo) -> list[dict[str, Any]]:
+    """Active agents of the sessions that work in a repo on another machine."""
+    data = _fetch_pi_ws_json("/api/agents")
+    if not isinstance(data, dict) or not isinstance(data.get("agents"), list):
+        return []
+    agents = [
+        _running_agent_row(raw, status)
+        for raw in data["agents"]
+        if isinstance(raw, dict)
+        and str(raw.get("sessionId") or "") in remote.session_ids
+        and (status := str(raw.get("status") or "running").strip().lower()) in _ACTIVE_AGENT_STATUSES
+    ]
+    agents.sort(key=lambda a: (a["status"] != "running", a["name"].lower()))
+    return agents
+
+
 def collect_running_agents(
     repo_path: Path | str | None = None,
     *,
@@ -3352,22 +3420,7 @@ def collect_running_agents(
             and not _belongs_to_target_repo(raw, target_repo, repo_resolved)
         ):
             continue
-        elapsed_raw = raw.get("elapsedMs")
-        elapsed_ms = (
-            int(elapsed_raw)
-            if isinstance(elapsed_raw, (int, float)) and not isinstance(elapsed_raw, bool) and elapsed_raw >= 0
-            else 0
-        )
-        agents.append({
-            "id": str(raw.get("id") or ""),
-            "name": str(raw.get("name") or raw.get("agent") or raw.get("id") or "?"),
-            "agent": str(raw.get("agent") or ""),
-            "mode": str(raw.get("mode") or ""),
-            "status": status,
-            "elapsed_ms": elapsed_ms,
-            "current_tool": str(raw.get("currentTool") or ""),
-            "cwd": str(raw.get("cwd") or ""),
-        })
+        agents.append(_running_agent_row(raw, status))
     agents.sort(key=lambda a: (a["status"] != "running", a["name"].lower()))
     if repo_resolved is not None:
         log.debug("filtered running_agents repo=%s matched=%d active=%d", repo_resolved, len(agents), active_count)
@@ -3545,7 +3598,7 @@ def match_peers_to_prs(
                     if worktrees_data is _UNSET
                     else _list_worktree_branches(repo_path, worktrees_data=worktrees_data)
                 )
-            if _unavailable_network_mount(cwd) is not None:
+            if peer.get("remote") or _unavailable_network_mount(cwd) is not None:
                 resolved_cwd = os.path.normpath(os.path.abspath(cwd))
             else:
                 resolved_cwd = str(Path(cwd).resolve()) if Path(cwd).exists() else cwd
@@ -3741,7 +3794,7 @@ def dev_server(repo_path: str, branch: str, probe_cfg: dict[str, Any] | None) ->
             wt_mount.fstype,
             wt_mount.source,
         )
-        return {"available": False, "reason": f"network mount unavailable ({wt_mount.mountpoint})"}
+        return {"available": False, "reason": f"network mounts are not read ({wt_mount.mountpoint})"}
     wt_root = Path(wt_path).resolve()
     try:
         ports_file = (wt_root / ports_rel).resolve()
@@ -4435,6 +4488,69 @@ def _local_has_unpushed_commits(repo_path: str, local_sha: str, pr_head: str) ->
     return False
 
 
+_PR_LIST_LIMIT = 200
+
+
+def _prs_by_branch(repo: str, branches: Sequence[str] = ()) -> dict[str, dict[str, Any]]:
+    """Newest PR of each branch of ``repo``. PRs of ``branches`` are found however old they are."""
+    if not repo:
+        return {}
+
+    def list_prs(limit: int, *extra: str) -> list[dict[str, Any]]:
+        fields = "number,headRefName,state,headRefOid,mergedAt"
+        args = ["pr", "list", "--repo", repo, "--state", "all", "--limit", str(limit), "--json", fields, *extra]
+        return [p for p in gh_json(args) or [] if isinstance(p, dict) and p.get("headRefName")]
+
+    recent = list_prs(_PR_LIST_LIMIT)
+    by_branch: dict[str, dict[str, Any]] = {}
+    for p in recent:
+        by_branch.setdefault(str(p["headRefName"]), p)
+    if len(recent) >= _PR_LIST_LIMIT:
+        for branch in branches:
+            if branch and branch not in by_branch:
+                older = list_prs(1, "--head", branch)
+                if older:
+                    by_branch[branch] = older[0]
+    return by_branch
+
+
+def _effective_pr_state(pr: dict[str, Any]) -> str:
+    return "MERGED" if str(pr.get("mergedAt") or "").strip() else str(pr.get("state") or "").strip().upper()
+
+
+def remote_stage_members(remote: RemoteRepo, repo: str) -> list[dict[str, Any]]:
+    """Worktrees of a repo on another machine, from the state its session reported to ``pi-ws-server``."""
+    prs_by_branch = _prs_by_branch(repo, [str(wt.get("branch") or "") for wt in remote.worktrees])
+    members: list[dict[str, Any]] = []
+    for wt in remote.worktrees:
+        if wt.get("isMain") is True:
+            continue
+        branch = str(wt.get("branch") or "")
+        changed_files = _non_neg_int(wt.get("changedFiles"))
+        pr = prs_by_branch.get(branch) if branch else None
+        head = str(wt.get("head") or "")
+        pr_state = _effective_pr_state(pr) if pr else None
+        unpushed = bool(
+            pr and pr_state == "OPEN" and wt.get("unpushed") is True and head != str(pr.get("headRefOid") or "")
+        )
+        members.append({
+            "worktree": str(wt["path"]),
+            "branch": branch,
+            "local_sha": head,
+            "remote_sha": pr.get("headRefOid") if pr else None,
+            "pr": pr["number"] if pr else None,
+            "pr_state": pr_state,
+            "pr_head": pr.get("headRefOid") if pr else None,
+            "unpushed": unpushed,
+            "reason": "excluded: no pr for branch"
+            if not pr
+            else ("excluded: unpushed commits" if unpushed else "active"),
+            "dirty": changed_files > 0,
+            "changed_files": changed_files,
+        })
+    return members
+
+
 def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
     """Built-in git worktree + forge PR classifier (used when no repo active_worktrees.py exists)."""
     code, out, _ = run(["git", "-C", repo_path, "worktree", "list", "--porcelain"], timeout=20)
@@ -4455,27 +4571,7 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
     if path:
         worktrees.append((path, branch, sha))
 
-    prs_by_branch: dict[str, dict[str, Any]] = {}
-    if repo:
-        all_prs = (
-            gh_json([
-                "pr",
-                "list",
-                "--repo",
-                repo,
-                "--state",
-                "all",
-                "--limit",
-                "200",
-                "--json",
-                "number,headRefName,state,headRefOid,mergedAt",
-            ])
-            or []
-        )
-        for p in all_prs:
-            if isinstance(p, dict) and p.get("headRefName"):
-                prs_by_branch.setdefault(str(p["headRefName"]), p)
-
+    prs_by_branch = _prs_by_branch(repo)
     repo_root = Path(repo_path).resolve()
     members: list[dict[str, Any]] = []
     for wt_path, wt_branch, wt_sha in worktrees:
@@ -4530,11 +4626,7 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
         pr = prs_by_branch.get(wt_branch)
         pr_head_raw = pr.get("headRefOid") if pr else None
         pr_head = str(pr_head_raw or "").strip()
-        pr_effective_state = (
-            "MERGED"
-            if pr and str(pr.get("mergedAt") or "").strip()
-            else (str(pr.get("state") or "").strip().upper() if pr else None)
-        )
+        pr_effective_state = _effective_pr_state(pr) if pr else None
         # The PR's GitHub head is authoritative; local remote-tracking refs can be stale or absent.
         remote_sha = (pr_head or origin_sha) if pr is not None else None
         branch_on_remote = origin_sha is not None or bool(pr_head)
@@ -5241,6 +5333,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--config", default="", help="optional path to work-status.json config")
     parser.add_argument(
+        "--remote-state",
+        default="",
+        help="JSON file with the pi-ws-server state of a repo on another machine; reads no checkout (needs --out)",
+    )
+    parser.add_argument(
         "--pr",
         type=int,
         action="append",
@@ -5267,6 +5364,7 @@ def _run_refresh(
     repo: str,
     default_branch: str,
     out: Path,
+    remote: RemoteRepo | None = None,
 ) -> int:
     """Collect live GitHub/worktree state and atomically write ``status.json`` + ``index.html``."""
     fetch_started_at = _utc_now_iso()
@@ -5287,7 +5385,7 @@ def _run_refresh(
     forge_warnings: list[str] = []
 
     if not args.only:
-        members = stage_members(repo_path, repo)
+        members = remote_stage_members(remote, repo) if remote else stage_members(repo_path, repo)
 
         def row(m: dict[str, Any], reason_text: str) -> dict[str, Any]:
             branch = m.get("branch") or ""
@@ -5541,14 +5639,20 @@ def _run_refresh(
 
     reports.sort(key=lambda r: r.get("number") or 0)
 
-    pidash_worktrees = _fetch_pidash_worktrees(repo_path)
+    pidash_worktrees = remote.worktrees_data() if remote else _fetch_pidash_worktrees(repo_path)
     worktree_health = collect_worktree_health(repo_path, worktrees_data=pidash_worktrees)
-    running_agents = collect_running_agents(Path(repo_path), worktrees_data=pidash_worktrees)
-    podman_build = collect_podman_build_status()
+    running_agents = (
+        collect_remote_running_agents(remote)
+        if remote
+        else collect_running_agents(Path(repo_path), worktrees_data=pidash_worktrees)
+    )
+    podman_build = None if remote else collect_podman_build_status()
     daemons = collect_daemons(repo_path)
 
     coms_enabled = bool(cfg.get("coms_enabled", True))
-    coms_peers = collect_coms_peers(Path(repo_path)) if coms_enabled else []
+    coms_peers: list[dict[str, Any]] = []
+    if coms_enabled:
+        coms_peers = collect_remote_coms_peers(remote) if remote else collect_coms_peers(Path(repo_path))
     match_peers_to_prs(coms_peers, reports, repo_path, worktrees_data=pidash_worktrees)
 
     open_issues_enabled = bool(cfg.get("open_issues_enabled", True)) and not bool(args.only)
@@ -5556,7 +5660,7 @@ def _run_refresh(
 
     active_no_pr = no_pr if not args.only else []
     stage_setting = cfg.get("stage_branch", cfg.get("stage_enabled", "auto"))
-    resolved_stage_branch = _resolve_stage_branch(stage_setting, repo_path, out)
+    resolved_stage_branch = None if remote else _resolve_stage_branch(stage_setting, repo_path, out)
     stage_data = (
         collect_stage(
             repo_path,
@@ -5674,9 +5778,7 @@ def _run_refresh(
         log.debug("remote_sessions fetch failed for repo=%s error=%s", repo, exc)
         ws_sessions = []
     remote_sessions = match_remote_interactive_sessions(
-        ws_sessions,
-        repo_path=repo_path,
-        name=repo,
+        ws_sessions, remote.origin if remote else repo_identity(repo_path)
     )
 
     payload: dict[str, Any] = {
@@ -5684,6 +5786,7 @@ def _run_refresh(
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "repo": repo,
         "default_branch": default_branch,
+        **({"remote": {"name": remote.name, "machine": remote.machine}} if remote else {}),
         "gates": {
             "ai_reviewer_mode": ai_mode,
             "ai_reviewer": resolved_ai_provider,
@@ -5755,7 +5858,7 @@ def _run_refresh(
 
     atomic_write_text(status_path, json.dumps(payload, indent=2) + "\n")
 
-    display_repo = repo or Path(repo_path).name
+    display_repo = repo or (remote.name if remote else Path(repo_path).name)
     template = (Path(__file__).parent / "statuspage.html").read_text(encoding="utf-8")
     safe_title = html_escape(f"{display_repo} — PR status", quote=True)
     safe_heading = html_escape(f"{display_repo} PR status", quote=True)
@@ -5803,6 +5906,14 @@ def main(argv: list[str] | None = None) -> int:
         print("self-check ok")
         return 0
 
+    remote: RemoteRepo | None = None
+    if args.remote_state:
+        if not args.out:
+            parser.error("--remote-state needs --out")
+        remote = RemoteRepo.from_json(json.loads(Path(args.remote_state).read_text(encoding="utf-8")))
+        # The output folder stands in for the checkout, and Git must not find a repo above it.
+        args.repo_path = args.out
+        os.environ["GIT_CEILING_DIRECTORIES"] = str(Path(args.out).resolve().parent)
     repo_mount = _unavailable_network_mount(args.repo_path)
     if repo_mount is not None:
         log.warning(
@@ -5813,7 +5924,7 @@ def main(argv: list[str] | None = None) -> int:
             repo_mount.source,
         )
         print(
-            f"statuspage: network mount unavailable: {args.repo_path} "
+            f"statuspage: network mounts are not read: {args.repo_path} "
             f"(mount {repo_mount.mountpoint}, {repo_mount.fstype})",
             file=sys.stderr,
         )
@@ -5830,13 +5941,16 @@ def main(argv: list[str] | None = None) -> int:
                 cfg_mount.source,
             )
             print(
-                f"statuspage: network mount unavailable: {args.config} "
+                f"statuspage: network mounts are not read: {args.config} "
                 f"(mount {cfg_mount.mountpoint}, {cfg_mount.fstype})",
                 file=sys.stderr,
             )
             return 1
     cfg = load_config(repo_path, config_path=args.config or None)
-    repo = args.repo or str(cfg.get("repo") or "") or discover_repo(repo_path)
+    if remote is not None:
+        repo = github_repo_from_identity(remote.origin)
+    else:
+        repo = args.repo or str(cfg.get("repo") or "") or discover_repo(repo_path)
     default_branch = str(cfg.get("default_branch") or "main")
 
     if args.out:
@@ -5852,7 +5966,7 @@ def main(argv: list[str] | None = None) -> int:
                 out_mount.source,
             )
             print(
-                f"statuspage: network mount unavailable: {raw_out_abs} "
+                f"statuspage: network mounts are not read: {raw_out_abs} "
                 f"(mount {out_mount.mountpoint}, {out_mount.fstype})",
                 file=sys.stderr,
             )
@@ -5870,7 +5984,7 @@ def main(argv: list[str] | None = None) -> int:
                 default_out_mount.source,
             )
             print(
-                f"statuspage: network mount unavailable: {default_out} "
+                f"statuspage: network mounts are not read: {default_out} "
                 f"(mount {default_out_mount.mountpoint}, {default_out_mount.fstype})",
                 file=sys.stderr,
             )
@@ -5887,6 +6001,7 @@ def main(argv: list[str] | None = None) -> int:
                 repo=repo,
                 default_branch=default_branch,
                 out=out,
+                remote=remote,
             )
     except TimeoutError as exc:
         log.warning("statuspage lock contention timeout out=%s error=%s", out, exc)

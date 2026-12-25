@@ -2206,23 +2206,16 @@ describe("extensions/statuspage", () => {
     }
   });
 
-  it("matches a registered remote repo slug by path or basename", () => {
+  it("finds the repo that the hub lists for this session", () => {
     const repos = [
-      { slug: "other", path: "/srv/other" },
-      { slug: "custom-label", path: "/home/myakove/docker-compose" },
+      { slug: "other", remote_session_ids: ["s-other"] },
+      { slug: "example-repo-build-host", remote_session_ids: ["s-1", "s-2"] },
     ];
-    assert.equal(
-      resolveRegisteredStatuspageSlug(repos, "/home/myakove/docker-compose"),
-      "custom-label",
-    );
-    assert.equal(
-      resolveRegisteredStatuspageSlug(
-        [{ slug: "docker-compose", path: "/srv/mirror" }],
-        "/home/myakove/docker-compose",
-      ),
-      "docker-compose",
-    );
-    assert.equal(resolveRegisteredStatuspageSlug([], "/home/myakove/docker-compose"), null);
+    assert.equal(resolveRegisteredStatuspageSlug(repos, "s-2"), "example-repo-build-host");
+  });
+
+  it("does not take a repo that the hub does not list for this session", () => {
+    assert.equal(resolveRegisteredStatuspageSlug([{ slug: "example-repo", remote_session_ids: [] }], "s-1"), null);
   });
 
   it("renders the remote hub statuspage link without spawning a local daemon", async () => {
@@ -2257,9 +2250,9 @@ describe("extensions/statuspage", () => {
       },
       fetchStatuspageReposFn: async (port, host) => {
         repoCalls.push({ port, host });
-        return [{ slug: "custom-label", path: "/home/myakove/docker-compose" }];
+        return [{ slug: "custom-label", remote_session_ids: ["s-1"] }];
       },
-      resolveRepoRootFn: () => "/home/myakove/docker-compose",
+      resolveRepoRootFn: () => "/home/dev/example-repo",
       spawnServerFn: () => {
         spawned++;
       },
@@ -2269,7 +2262,8 @@ describe("extensions/statuspage", () => {
       },
     });
 
-    const { ctx, statuses } = makeFakeCtx("/home/myakove/docker-compose");
+    const { ctx, statuses } = makeFakeCtx("/home/dev/example-repo");
+    ctx.sessionManager = { getSessionId: () => "s-1" };
     const onStart = handlers.get("session_start")![0];
     const onShutdown = handlers.get("session_shutdown")![0];
     try {

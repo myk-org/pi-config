@@ -75,6 +75,7 @@ import {
   setSlot,
   setSlotTooltip,
 } from "../orchestrator/status-bar.js";
+import { collectRepoState } from "../orchestrator/git-helpers.js";
 import { tryResolveMainCheckoutRoot } from "../orchestrator/utils.js";
 
 const log = createLogger("ws-hub");
@@ -581,6 +582,8 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
   /** Prompt-cache results of messages whose entry id is not known yet. */
   const messageCacheResults = new WeakMap<object, CacheResult>();
   let hubUsageCapability = false;
+  let repoStateScan = 0;
+  let sentRepoState = "";
   const MAX_USAGE_SYNC_BATCH = 200;
 
   function finiteUsageInt(value: unknown): number {
@@ -1447,6 +1450,21 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     if (typeof respawnTimer.unref === "function") respawnTimer.unref();
   }
 
+  /** Report repo identity and Git state; the Status Page has no other source for a repo on another machine. */
+  async function syncRepoState(ctx: any): Promise<void> {
+    // The Status Page reads the repos of its own machine from disk.
+    if (process.env.PI_SUBAGENT_CHILD === "1" || !isRemoteHubMode(currentCwd(ctx))) return;
+    const target = client;
+    const scan = ++repoStateScan;
+    const repo = await collectRepoState(currentCwd(ctx));
+    if (disposed || !target || client !== target || scan !== repoStateScan || !repo) return;
+    const serialized = JSON.stringify(repo);
+    if (serialized === sentRepoState) return;
+    if (!target.updateSession({ repo })) return;
+    sentRepoState = serialized;
+    log.debug("pi_ws_repo_state_sent", { origin: repo.origin ?? null, worktrees: repo.worktrees.length });
+  }
+
   function connectPeer(
     ctx: any,
     port: number,
@@ -1539,6 +1557,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       reconnect: true,
     });
     client = connectedClient;
+    sentRepoState = "";
     syncAttachedRpcHandlers(false);
     for (const { domain, method, handler } of registeredRpcs.values()) {
       connectedClient.handleRpc(domain, method, handler);
@@ -1555,6 +1574,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       const syncedSessionId = w.sessionId || sessionId;
       if (syncedSessionId) syncedUsageEntryIds.delete(syncedSessionId);
       syncUsageForContext(lastCtx ?? ctx, "welcome");
+      void syncRepoState(lastCtx ?? ctx);
       log.info("pi_ws_peer_connected", { serverId: w.serverId, sessionId: w.sessionId, port, bind });
       try {
         pi.events?.emit("ws-hub:connected", {
@@ -2107,6 +2127,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     if (client) {
       const branch = getGitBranch(currentCwd(ctx)) || undefined;
       client.updateSession({ status: "idle", ...(branch ? { branch } : {}) });
+      void syncRepoState(ctx);
     }
     if (pendingSupervisedReload || (pendingInteractiveReload && !wsReloadDispatched)) {
       if (!tryDrainPendingReload(ctx)) {

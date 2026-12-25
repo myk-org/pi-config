@@ -36,6 +36,7 @@ import {
   resolveReachableUrl,
 } from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
+import { findNetworkMount } from "../shared/network-mounts.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
 import {
   clearSettingsCache,
@@ -102,9 +103,8 @@ export interface StatuspageInfoEvent {
 export interface StatuspageRemoteRepoEntry {
   slug?: string;
   label?: string;
-  /** `/repos.json` emits `path`; older/custom payloads may use `repo_path`. */
-  path?: string;
-  repo_path?: string;
+  /** Hub session ids of the remote Pi sessions that work in this repo. */
+  remote_session_ids?: string[];
 }
 
 export interface StatuspageRemoteTarget {
@@ -413,39 +413,16 @@ export function fetchHubStatuspagePort(
 }
 
 /**
- * Find the Status Page slug for a local git repo root in a hub's `/repos.json`
- * payload. Prefers an exact path match, then the slugified basename
- * (matching `statuspage_server.py` slug normalization).
+ * Find the Status Page slug of the repo that a hub's `/repos.json` lists for a session. The hub decides by repo
+ * identity; a folder name or path on this machine says nothing about the repos of the hub machine.
  */
 export function resolveRegisteredStatuspageSlug(
   repos: readonly StatuspageRemoteRepoEntry[] | null | undefined,
-  repoRoot: string,
+  sessionId: string | null | undefined,
 ): string | null {
-  if (!Array.isArray(repos) || !repoRoot) return null;
-  const normalizedRoot = path.resolve(repoRoot);
-  const basenameSlug = slugifyRepoLabel(path.basename(normalizedRoot));
-  let basenameMatch: string | null = null;
-  for (const entry of repos) {
-    if (!entry || typeof entry !== "object") continue;
-    const slug = typeof entry.slug === "string" ? entry.slug.trim() : "";
-    if (!slug) continue;
-    const rawEntryPath =
-      typeof entry.path === "string"
-        ? entry.path
-        : typeof entry.repo_path === "string"
-          ? entry.repo_path
-          : "";
-    const entryPath = rawEntryPath.trim();
-    if (entryPath) {
-      try {
-        if (path.resolve(entryPath) === normalizedRoot) return slug;
-      } catch {
-        /* ignore malformed path */
-      }
-    }
-    if (slug === basenameSlug && !basenameMatch) basenameMatch = slug;
-  }
-  return basenameMatch;
+  if (!Array.isArray(repos) || !sessionId) return null;
+  const entry = repos.find((r) => Array.isArray(r?.remote_session_ids) && r.remote_session_ids.includes(sessionId));
+  return typeof entry?.slug === "string" && entry.slug.trim() ? entry.slug.trim() : null;
 }
 
 /** Fetch a Status Page hub's registered repositories (`GET /repos.json`). */
@@ -974,6 +951,11 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
   }
 
   function resolveEligibleRepoRoot(cwd: string): string | null {
+    // First: every other check touches the path, and a dead mount hangs.
+    if (findNetworkMount(cwd)) {
+      log.info("statuspage_skip_auto_register_network_mount", { cwd });
+      return null;
+    }
     if (isInsideTempDir(cwd, opts.tempRoots)) {
       log.debug("statuspage_skip_auto_register_temp_dir", { cwd });
       return null;
@@ -981,6 +963,10 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     const root = resolveRoot(cwd);
     if (!root) {
       log.debug("statuspage_skip_auto_register_non_git", { cwd });
+      return null;
+    }
+    if (findNetworkMount(root)) {
+      log.info("statuspage_skip_auto_register_network_mount", { cwd, root });
       return null;
     }
     if (isInsideTempDir(root, opts.tempRoots)) {
@@ -1319,13 +1305,9 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
       return;
     }
 
-    const repoRoot = resolveEligibleRepoRoot(cwd);
-    let nextSlug: string | null = null;
-    if (repoRoot) {
-      const repos = await fetchRemoteRepos(target.port, target.host);
-      if (shutDown || expectedGen !== sessionGen || epoch !== stateEpoch) return;
-      nextSlug = resolveRegisteredStatuspageSlug(repos, repoRoot);
-    }
+    const repos = await fetchRemoteRepos(target.port, target.host);
+    if (shutDown || expectedGen !== sessionGen || epoch !== stateEpoch) return;
+    const nextSlug = resolveRegisteredStatuspageSlug(repos, ctx?.sessionManager?.getSessionId?.());
     if (!isLiveExtensionCtx(ctx) || !hasInteractiveTui(ctx) || !isStatuspageEnabled(ctx)) return;
 
     const nextPid = health.pid ?? null;
@@ -1347,7 +1329,6 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
         host: target.host,
         port: target.port,
         slug: activeSlug,
-        repoRoot: repoRoot ?? null,
       });
       updateTuiSlot(ctx);
       emitInfo();

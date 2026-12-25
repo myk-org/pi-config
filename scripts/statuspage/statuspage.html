@@ -558,6 +558,7 @@ __SHARED_THEME_CSS__
           <span id="auto-refresh-status" class="auto-refresh-chip" style="display:none" title="Automatic zero-LLM background refresh"></span>
         </div>
       </div>
+      <div id="repo-note" class="note" style="display:none;margin:10px 0"></div>
       <div id="stale" style="display:none;margin:10px 0;padding:10px 12px;border:1px solid #7d2b26;border-radius:6px;background:#3a1715;color:#ffb4ab;font-weight:600"></div>
     </div>
     <div class="live"><span class="dot" id="dot"></span><span id="live">live</span></div>
@@ -1553,7 +1554,7 @@ function render(data) {
   const e2eMode = String(gates.e2e_mode || "auto").toLowerCase();
   const e2eBlocking = e2eMode === "off" ? false : Boolean(gates.e2e_blocking);
   const e2eVisibleAny = e2eMode !== "off" && (e2eBlocking || prs.some((p) => p.e2e_visible));
-  const repoLabel = currentData.repo || "Repository";
+  const repoLabel = currentData.repo || (currentData.remote && currentData.remote.name) || activeRepoName() || "Repository";
   const subtitleParts = ["CI", aiActive ? aiLabel : "reviews"];
   if (e2eVisibleAny) subtitleParts.push("local verification");
   const subtitle = `— ${subtitleParts.join(", ")}`;
@@ -1607,6 +1608,7 @@ function render(data) {
       `<b class="ready">${ready}</b> ready for you (${esc(readyCriteria)}) · ` +
       `generated <b>${esc(genLocal(currentData.generated_at))}</b>`;
   }
+  renderRepoNote();
   const strictBehind = Boolean(gates.strict_behind_blocks);
   const dirtyWorktrees = (currentData.worktree_health && currentData.worktree_health.dirty_worktrees) || [];
   const group = (title, cls, key, list, empty) =>
@@ -1686,6 +1688,8 @@ function render(data) {
 
 let lastGenerated = null;
 let activeRepoSlug = null;
+// Slug whose data is on screen. The page must never show the data of one repo under the name of another.
+let loadedRepoSlug = null;
 let multiRepoMode = false;
 let singleRepoRemoteSessions = null;
 let hubMode = false;
@@ -1839,6 +1843,74 @@ function setLive(ok, label) {
   if (live) live.textContent = label;
 }
 
+function activeRepoEntry() {
+  if (!multiRepoMode || !activeRepoSlug || !Array.isArray(hubReposSnapshot)) return null;
+  return hubReposSnapshot.find((r) => r && r.slug === activeRepoSlug) || null;
+}
+
+function activeRepoName() {
+  if (!multiRepoMode) return "";
+  const entry = activeRepoEntry();
+  // Until a remote repo has a report, its name is only the last part of the origin.
+  const origin = String((entry && entry.remote && entry.remote.origin) || "").replace(/^github\.com\//, "");
+  return origin || (entry && (entry.name || entry.label)) || activeRepoSlug || "";
+}
+
+/** Clear the page for a repo without data (yet). */
+function showEmptyRepo(name) {
+  lastGenerated = null;
+  loadedRepoSlug = null;
+  render({
+    generated_at: "",
+    repo: name,
+    prs: [],
+    no_pr: [],
+    scratch: [],
+    merged: [],
+    coms_peers: [],
+    running_agents: [],
+    open_issues: [],
+    stage: null,
+    attention: [],
+    summary: { open: 0, qodo_approved: 0, failing_check: 0, ready_for_user: 0 },
+  });
+}
+
+/** Say where the data of a repo on another machine comes from, and what is missing. */
+function renderRepoNote() {
+  const el = document.getElementById("repo-note");
+  if (!el) return;
+  const parts = [];
+  const entry = activeRepoEntry();
+  const remote = entry && entry.remote;
+  if (remote) {
+    if (remote.state === "disconnected") {
+      parts.push(`No Pi session on ${remote.machine} is connected${remote.disconnected_at ? ` since ${genLocal(remote.disconnected_at)}` : ""}. The Git state is the last one it sent.`);
+    } else if (remote.state === "unknown") {
+      parts.push(`pi-ws-server does not answer, so the state of the Pi session on ${remote.machine} is unknown. The Git state is the last one it sent.`);
+    } else {
+      parts.push(`This repo is on ${remote.machine}. Its Git state comes from the connected Pi session.`);
+    }
+  }
+  if (currentData && currentData.generated_at && !currentData.repo) {
+    parts.push("PR data is not available: this repo has no GitHub remote.");
+  }
+  el.textContent = parts.join(" ");
+  el.style.display = parts.length ? "block" : "none";
+}
+
+/** Last line of the refresh error: the generator can fail with a whole traceback. */
+async function lastRefreshError() {
+  try {
+    const res = await fetch(endpointFor("last-refresh") + "?ts=" + Date.now(), { cache: "no-store" });
+    const info = res.ok ? await res.json() : null;
+    if (!info || info.ok !== false) return "";
+    return String(info.detail || "").trim().split("\n").pop().trim();
+  } catch (_e) {
+    return "";
+  }
+}
+
 let lastStaleMessage = "";
 function setStale(message) {
   lastStaleMessage = message || "";
@@ -1858,15 +1930,25 @@ function checkAge(iso) {
 }
 
 async function fetchStatus(force) {
+  // Without a selected repo the server answers with the first registered one.
+  if (multiRepoMode && !activeRepoSlug) return;
   const reqSeq = ++statusRequestSeq;
+  const slug = activeRepoSlug;
+  let serverReason = "";
   try {
     const res = await fetch(endpointFor("status.json") + "?ts=" + Date.now(), { cache: "no-store" });
-    if (!res.ok) throw new Error(res.status);
+    if (!res.ok) {
+      // 404 only means that there is no report yet.
+      const body = res.status === 404 ? null : await res.json().catch(() => null);
+      serverReason = res.status === 404 ? "" : String((body && body.error) || `HTTP ${res.status}`);
+      throw new Error(res.status);
+    }
     const data = await res.json();
     if (reqSeq !== statusRequestSeq) return;
     if (!multiRepoMode) clearServerHubReadyHint();
     if (force || data.generated_at !== lastGenerated) {
       lastGenerated = data.generated_at;
+      loadedRepoSlug = slug;
       render(data);
     } else if (!multiRepoMode) {
       updateFavicon();
@@ -1875,8 +1957,20 @@ async function fetchStatus(force) {
     checkAge(data.generated_at);
   } catch (e) {
     if (reqSeq !== statusRequestSeq) return;
+    const refreshError = await lastRefreshError();
+    if (reqSeq !== statusRequestSeq) return;
+    const reason = serverReason || refreshError;
     setLive(false, "status.json unreachable");
-    setStale("status.json could not be fetched, so every verdict below is the one from " +
+    if (multiRepoMode && loadedRepoSlug !== slug) {
+      const name = activeRepoName();
+      showEmptyRepo(name);
+      setStale(reason
+        ? `${name} could not be loaded: ${reason}`
+        : `There is no report for ${name} yet. It is being generated, or press "refresh now".`);
+      return;
+    }
+    setStale((refreshError ? `The last refresh failed: ${refreshError}. ` : serverReason ? `The server said: ${serverReason}. ` : "") +
+             "status.json could not be fetched, so every verdict below is the one from " +
              (lastGenerated ? genLocal(lastGenerated) : "the file on disk") + " — NOT the current state.");
   }
 }
@@ -2095,8 +2189,13 @@ function groupUsageProjectSessions(sessions) {
   return { nodes, orphanPeers, orphanPeersCostUsd };
 }
 
-function buildRepoRemoteBadgeHtml(remoteSessions) {
+function buildRepoRemoteBadgeHtml(remoteSessions, remote) {
   const count = Number((remoteSessions && remoteSessions.count) || 0);
+  if (remote && !(count > 0)) {
+    const tip = `No Pi session on ${remote.machine} is connected`;
+    const html = `<span class="tab-remote" style="opacity:.55" data-repo-remote="false" data-remote-machines="${esc(remote.machine)}" title="${esc(tip)}">⇄ ${esc(remote.machine)}</span>`;
+    return { html, tip };
+  }
   if (!(count > 0)) return { html: "", tip: "" };
   const machines = Array.isArray(remoteSessions && remoteSessions.machines)
     ? remoteSessions.machines.map((m) => String(m || "").trim()).filter(Boolean)
@@ -2250,10 +2349,12 @@ function renderHubRepoTabs(repos) {
       if (notReady > 0) badges.push(`<span class="tab-count warn" title="${notReady} not ready">${notReady}</span>`);
       if (!badges.length) badges.push(`<span class="tab-count" title="0 open PRs">0</span>`);
       const displayName = r.label || r.name || r.slug;
-      const remoteBadge = buildRepoRemoteBadgeHtml(r.remote_sessions);
-      const baseTip = `${displayName} — ${ready} ready for you, ${notReady} not ready (${r.path || ""})`;
+      const remoteBadge = buildRepoRemoteBadgeHtml(r.remote_sessions, r.remote);
+      const where = r.remote ? `${r.remote.machine}:${r.path || ""}` : (r.path || "");
+      const baseTip = `${displayName} — ${ready} ready for you, ${notReady} not ready (${where})`;
       const tip = remoteBadge.tip ? `${baseTip} · ${remoteBadge.tip}` : baseTip;
-      const actionHtml = buildRepoActionHtml(r.slug, displayName);
+      // A repo with a connected session would come back at once.
+      const actionHtml = r.remote && r.remote.state !== "disconnected" ? "" : buildRepoActionHtml(r.slug, displayName);
       const itemCls = confirmingRemoveSlug === r.slug ? "repo-item confirming" : "repo-item";
       return `<div class="${itemCls}" data-repo-item-slug="${esc(r.slug)}">` +
              `<button type="button" class="repo-tab${active}${idleCls}" data-repo-slug="${esc(r.slug)}" title="${esc(tip)}">` +
@@ -2387,7 +2488,15 @@ async function loadRepoTabs() {
       const m = String(loc.pathname || "").match(/^\/r\/([^/]+)/);
       const q = typeof URLSearchParams === "function" ? new URLSearchParams(loc.search || "").get("repo") : null;
       const saved = readStorage(ACTIVE_REPO_KEY);
-      const candidate = (m && decodeURIComponent(m[1])) || q || saved;
+      const requested = (m && decodeURIComponent(m[1])) || q;
+      if (requested && !slugs.has(requested) && !prevActive) {
+        showEmptyRepo(requested);
+        setStale(`There is no repo "${requested}" on this Status Page. Pick one from the list.`);
+        if (!wasMulti) connectEvents();
+        renderHubRepoTabs(repos);
+        return;
+      }
+      const candidate = requested || saved;
       const picked = (candidate && slugs.has(candidate)) ? candidate : (repos[0] ? repos[0].slug : null);
       const changed = picked !== prevActive;
       activeRepoSlug = picked;
@@ -2408,27 +2517,13 @@ async function loadRepoTabs() {
     if (!wasMulti) connectEvents();
     if (!repos.length) {
       renderHubRepoTabs(repos);
-      lastGenerated = null;
-      currentData = {
-        generated_at: "",
-        repo: "Projects",
-        prs: [],
-        no_pr: [],
-        scratch: [],
-        merged: [],
-        coms_peers: [],
-        running_agents: [],
-        open_issues: [],
-        stage: null,
-        attention: [],
-        summary: { open: 0, qodo_approved: 0, failing_check: 0, ready_for_user: 0 },
-      };
       setStale("");
-      render();
+      showEmptyRepo("Projects");
       syncViewTabClasses();
       return;
     }
     renderHubRepoTabs(repos);
+    renderRepoNote();
   } catch (_e) {
     singleRepoRemoteSessions = null;
     renderSingleRepoTab();
@@ -2452,6 +2547,10 @@ async function switchRepo(slug) {
       history.replaceState(null, "", nextUrl);
     }
   } catch (_e) {}
+  if (loadedRepoSlug !== slug) {
+    showEmptyRepo(activeRepoName());
+    setStale("");
+  }
   lastGenerated = null;
   await fetchStatus(true);
   await loadRepoTabs();
@@ -3835,20 +3934,25 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
       return;
     }
     if (!event.target || event.target.id !== "refresh") return;
+    if (multiRepoMode && !activeRepoSlug) return;
     const button = event.target;
+    const refreshedSlug = activeRepoSlug;
     button.disabled = true;
     const was = button.textContent;
     button.textContent = "regenerating…";
     try {
       const res = await fetch(endpointFor("refresh"), { method: "POST" });
       const data = await res.json();
-      if (!res.ok || data.ok === false) throw new Error(data.detail || res.status);
+      // The user can switch to another repo while this one is refreshed.
+      if (activeRepoSlug !== refreshedSlug) return;
+      if (!res.ok || data.ok === false) throw new Error(String(data.detail || data.error || res.status).trim().split("\n").pop());
       lastGenerated = data.generated_at;
+      loadedRepoSlug = refreshedSlug;
       render(data);
       setStale("");
       if (multiRepoMode) loadRepoTabs();
     } catch (err) {
-      setStale("refresh failed: " + err.message);
+      if (activeRepoSlug === refreshedSlug) setStale("refresh failed: " + err.message);
     } finally {
       button.disabled = false;
       button.textContent = was;
