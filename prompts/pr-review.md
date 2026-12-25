@@ -71,8 +71,9 @@ Let `<TARGET>` be the current PR number (`gh pr view --json number --jq '.number
 ### Phase 1a: Clone & Checkout PR — Task 2
 
 Clone `https://github.com/{owner}/{repo}.git` (depth 50) to `{PROJECT_TMP_DIR}/pr-review-{owner}-{repo}-{pr_number}`.
-Run `gh pr checkout {pr_number}`, get base branch via `gh pr view {pr_number} --json baseRefName --jq '.baseRefName'`, run `git fetch origin {base_branch} --depth 50`,
-and remember `REVIEW_DIR` and `BASE_BRANCH`.
+In that clone (`cd` into it first), run `gh pr checkout {pr_number}`, get base branch via `gh pr view {pr_number} --json baseRefName --jq '.baseRefName'`,
+run `git fetch origin {base_branch} --depth 50`,
+and remember `REVIEW_DIR` (the clone) and `BASE_BRANCH`. `git -C "$REVIEW_DIR" rev-parse HEAD` must be `{head_sha}`.
 
 If clone/checkout fails, fall back to `uvx myk-pi-tools@latest pr diff`.
 

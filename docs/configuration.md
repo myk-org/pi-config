@@ -913,7 +913,7 @@ export PI_ENFORCEMENT_SLEEP_THRESHOLD_S=30
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `enforcement_loop_sleep_threshold_s` | integer `1`-`300` | `60` | `PI_ENFORCEMENT_LOOP_SLEEP_THRESHOLD_S` | Longest `sleep` allowed inside a `while`/`until` loop that has no time limit. | An open-ended polling loop whose `sleep` exceeds this is blocked. A loop with a `timeout` (in the command or on the `bash` call) or with a fixed number of tries (`for`) is allowed. Not applied inside subagents. |
+| `enforcement_loop_sleep_threshold_s` | integer `1`-`300` | `60` | `PI_ENFORCEMENT_LOOP_SLEEP_THRESHOLD_S` | Longest `sleep` allowed inside a `while`/`until` loop that has no time limit. | An open-ended polling loop whose `sleep` exceeds this is blocked. A loop with a `timeout` on the `bash` call or with a fixed number of tries (`for`) is allowed. Not applied inside subagents. |
 
 ```json
 {

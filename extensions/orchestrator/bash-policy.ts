@@ -16309,12 +16309,13 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
   }
 
   // Waiting in the shell costs no tokens, so a wait with a time limit is fine. Block only a
-  // while/until poll that can run forever, and a very long blind sleep.
+  // loop that can run forever, and a very long blind sleep.
   const sleepMatch = command.match(/\bsleep\s+(\d+)/);
   if (!isSubagentChild && sleepMatch) {
     const seconds = Number(sleepMatch[1]);
-    const openEndedLoop = /\b(?:while|until)\b/.test(command);
-    const hasTimeLimit = input.hasTimeout === true || /\btimeout\s+(?:-\S+\s+)*\d/.test(command);
+    const openEndedLoop = /\b(?:while|until)\b|\bfor\s*\(\([^;]*;\s*;/.test(command);
+    // Only the call's own timeout ends a loop: `timeout 30 <check>` inside it limits one round.
+    const hasTimeLimit = input.hasTimeout === true && !stripTimeout;
     const threshold = getSetting(
       input.cwd,
       openEndedLoop ? "enforcement_loop_sleep_threshold_s" : "enforcement_sleep_threshold_s",

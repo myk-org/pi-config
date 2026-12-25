@@ -165,6 +165,8 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       ["double-quoted subshell rm", { command: 'echo "checking $(rm -rf /var/tmp/x)"', cwd: dir, ui: null }, /Dangerous command blocked/],
       ["headless dangerous command", { command: "sudo systemctl restart nginx", cwd: dir, ui: null }, /no UI for confirmation/],
       ["long polling sleep loop", { command: "while true; do sleep 65; echo polling; done", cwd: dir }, /Polling loop with sleep 65s blocked/],
+      ["polling loop that limits only one round", { command: "until timeout 30 test -f x; do sleep 65; done", cwd: dir }, /no time limit/],
+      ["endless for loop", { command: "for ((;;)); do sleep 65; done", cwd: dir }, /no time limit/],
       ["very long blind sleep", { command: "sleep 900", cwd: dir }, /sleep 900s blocked/],
       ["git identity env override", { command: "GIT_AUTHOR_NAME=Bot git commit -m 'forged'", cwd: dir, agentName: "git-expert" }, /Git identity override blocked/],
     ];
