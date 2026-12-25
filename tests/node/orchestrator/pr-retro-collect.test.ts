@@ -207,14 +207,15 @@ describe("pr-retro-collect oversized session tailing", () => {
         JSON.stringify({ type: "session", cwd: repoRoot }),
         bash, bash, bash,
         output(true, `login #7 failed: password=${secret}`),
+        output(true, `${" ".repeat(19_980)}{"password":"${secret} ${secret}"}`),
         output(false, `API_TOKEN=${secret} ${"x".repeat(LARGE_OUTPUT_THRESHOLD_BYTES)}`),
       ].join("\n"),
     );
 
     const stats = scanSessionLogs({ sessionsDir, repoRoot, prNumber: 7 });
     assert.equal(stats.repeatedCommands[0]?.count, 3);
-    assert.equal(stats.errorSamples.length, 1);
-    assert.equal(stats.largeOutputs.length, 1);
+    assert.equal(stats.errorSamples.length, 2);
+    assert.equal(stats.largeOutputs.length, 2);
     assert.equal(JSON.stringify(stats).includes("exampleex"), false);
   });
 });
