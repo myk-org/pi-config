@@ -523,6 +523,18 @@ describe("registerDreaming $0 idle skip (#1899)", () => {
     });
   });
 
+  it("starts no shutdown dream for an unsaved session in a folder without sessions", async () => {
+    await withoutHeadlessEnv(async () => {
+      const harness = createDreamHarness(makeDecisionMock(0.95).decisionOpts(false));
+      const ctx = { cwd: createTempRepo("dream-unsaved-"), mode: "interactive", sessionManager: { getSessionFile: () => undefined } };
+      harness.handlers.get("session_start")!({ reason: "startup" }, ctx);
+      harness.handlers.get("session_shutdown")!({ reason: "quit" });
+      assert.equal(harness.spawns(), 0);
+      await harness.tool.execute("c1", { action: "run" }, undefined, undefined, ctx);
+      assert.equal(harness.spawns(), 1, "asked for, it still runs");
+    });
+  });
+
   it("skips shutdown dream on idle session when decision_model_enabled is false", async () => {
     await withoutHeadlessEnv(async () => {
       const cwd = createTempRepo("dream-shutdown-idle-");

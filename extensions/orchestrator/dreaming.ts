@@ -704,6 +704,12 @@ export function registerDreaming(
     return Math.max(0.5, Math.min(24, projectHours));
   }
 
+  type DreamRunOptions = {
+    force?: boolean;
+    /** Started by the timer or at quit, not asked for. */
+    auto?: boolean;
+  };
+
   type DreamRunOutcome = {
     started: boolean;
     skipped?: boolean;
@@ -805,7 +811,7 @@ export function registerDreaming(
   function runDreamSyncOrAsync(
     cwd: string,
     lastSessionFile?: string,
-    runOpts?: { force?: boolean },
+    runOpts?: DreamRunOptions,
   ): DreamRunOutcome | Promise<DreamRunOutcome> {
     if (dreamInFlight) return { started: false, id: "", error: "Dream already running" }; // Prevent concurrent dreams
 
@@ -817,7 +823,10 @@ export function registerDreaming(
 
     // Cheap $0 idle skip before calling decision model or spawning dream worker (#1899).
     // Applies to both decision_model_enabled: true and decision_model_enabled: false.
-    if (!runOpts?.force && !hasDreamActivitySinceWatermark(cwd, sessionFile)) {
+    // An unsaved session (e.g. a tool probing Pi) in a folder without sessions leaves nothing to
+    // dream about; without this each probe would start a dream.
+    const nothingRecorded = runOpts?.auto === true && !sessionFile && !hasProjectNewerSessions(cwd, Number.NaN);
+    if (!runOpts?.force && (nothingRecorded || !hasDreamActivitySinceWatermark(cwd, sessionFile))) {
       log.info("dream_skipped_no_activity", {
         cwd,
         ...(sessionFile ? { sessionFile: path.basename(sessionFile) } : {}),
@@ -899,7 +908,7 @@ export function registerDreaming(
   async function runDreamAsync(
     cwd: string,
     lastSessionFile?: string,
-    runOpts?: { force?: boolean },
+    runOpts?: DreamRunOptions,
   ): Promise<DreamRunOutcome> {
     return await runDreamSyncOrAsync(cwd, lastSessionFile, runOpts);
   }
@@ -938,7 +947,7 @@ export function registerDreaming(
     // LLM dreaming
     dreamTimer = setInterval(() => {
       if (lastCwd && isAutoDreamEnabled(lastCwd)) {
-        void runDreamAsync(lastCwd).catch((err) => {
+        void runDreamAsync(lastCwd, undefined, { auto: true }).catch((err) => {
           fileLog("dreaming", "error", "dreaming", "scheduled dream failed", err);
         });
       }
@@ -1276,7 +1285,7 @@ export function registerDreaming(
     if ((event as any).reason && (event as any).reason !== "quit") return;
 
     try {
-      void runDreamAsync(lastCwd).catch((err) => {
+      void runDreamAsync(lastCwd, undefined, { auto: true }).catch((err) => {
         fileLog("dreaming", "error", "dreaming", "shutdown dream failed", err);
       });
     } catch (err) {
