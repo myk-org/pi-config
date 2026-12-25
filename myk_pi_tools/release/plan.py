@@ -37,7 +37,6 @@ from pathlib import Path
 
 from myk_pi_tools.logger import create_logger
 from myk_pi_tools.release._common import (
-    PY_VERSION_RE,
     RELEASE_TAG_RE,
     extract_json_version,
     extract_py_version,
@@ -53,7 +52,6 @@ log = create_logger("myk_pi_tools.release.plan")
 REGISTRY_TIMEOUT_SECONDS = 30
 GIT_TIMEOUT_SECONDS = 60
 
-_PY_VERSION_RE = PY_VERSION_RE
 _RELEASE_TAG_RE = RELEASE_TAG_RE
 
 

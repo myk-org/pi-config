@@ -1239,8 +1239,8 @@ def _stat_settings_files(candidates: tuple[Path, ...]) -> tuple[tuple[int, int, 
 def _read_refresh_interval_from_settings(candidates: tuple[Path, ...]) -> tuple[bool, int | None]:
     """Read ``statuspage_refresh_interval_minutes`` from global settings (`.json` then `.jsonc`).
 
-    Returns ``(ok, interval)``; ``ok=False`` signals a transient read/parse failure so callers keep
-    the previous valid interval instead of resetting mid-write.
+    Returns ``(ok, interval)``. ``ok=False``: the file could not be read, try again. ``interval=None``: keep the
+    previous interval; with ``ok=True`` the content is unusable, for example mid-write, until the file changes.
     """
     for path in candidates:
         try:
@@ -1251,20 +1251,20 @@ def _read_refresh_interval_from_settings(candidates: tuple[Path, ...]) -> tuple[
             continue
         if st.st_size > AUTO_REFRESH_SETTINGS_MAX_BYTES:
             log.warning("ignoring oversized settings file path=%s size=%d", path, st.st_size)
-            return False, None
+            return True, None
         try:
             with path.open("r", encoding="utf-8") as fh:
                 raw = fh.read(AUTO_REFRESH_SETTINGS_MAX_BYTES + 1)
             if len(raw.encode("utf-8")) > AUTO_REFRESH_SETTINGS_MAX_BYTES:
                 log.warning("ignoring oversized settings file path=%s", path)
-                return False, None
+                return True, None
             parsed = json.loads(_strip_jsonc_comments(raw))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        except (OSError, ValueError) as exc:
             log.warning("settings_refresh_interval_parse_failed path=%s error_type=%s", path, type(exc).__name__)
-            return False, None
+            return not isinstance(exc, OSError), None
         if not isinstance(parsed, dict):
             log.warning("settings_refresh_interval_not_object path=%s", path)
-            return False, None
+            return True, None
         if "statuspage_refresh_interval_minutes" not in parsed:
             return True, DEFAULT_REFRESH_INTERVAL_MINUTES
         val = _parse_refresh_interval_value(parsed.get("statuspage_refresh_interval_minutes"))
@@ -1300,11 +1300,9 @@ class AutoRefreshManager:
         else:
             initial_stat = _stat_settings_files(self._settings_candidates)
             ok, val = _read_refresh_interval_from_settings(self._settings_candidates)
-            if ok and val is not None:
+            if ok:
                 self._last_stat = initial_stat
-                interval = val
-            else:
-                interval = DEFAULT_REFRESH_INTERVAL_MINUTES
+            interval = val if val is not None else DEFAULT_REFRESH_INTERVAL_MINUTES
 
         now_mono = time.monotonic()
         self._interval_minutes: int = interval
@@ -1351,9 +1349,11 @@ class AutoRefreshManager:
         if current_stat == self._last_stat:
             return False
         ok, new_interval = _read_refresh_interval_from_settings(self._settings_candidates)
-        if not ok or new_interval is None:
+        if not ok:
             return False
         self._last_stat = current_stat
+        if new_interval is None:
+            return False
         return self.apply_interval(new_interval)
 
     def apply_interval(self, new_interval: int) -> bool:
@@ -1823,7 +1823,6 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
         registry_path: Path | None = None,
         default_skip_qodo: bool = False,
         usage_db_path: Path | None = None,
-        usage_sessions_dir: Path | None = None,
         auto_refresh: AutoRefreshManager | None = None,
         settings_dir: Path | None = None,
         remote_read_only: bool = False,
@@ -1839,7 +1838,6 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
         self.registry_path = registry_path
         self.default_skip_qodo = default_skip_qodo
         self.usage_db_path = usage_db_path
-        self.usage_sessions_dir = usage_sessions_dir
         self.auto_refresh = auto_refresh if auto_refresh is not None else AutoRefreshManager(settings_dir=settings_dir)
         self.repos_version = 0
         # Repos of other machines, known from ``pi-ws-server`` only: (machine, identity or path) -> target.
@@ -2636,15 +2634,6 @@ def _read_global_bind_key(key: str, settings_dir: Path | None = None) -> tuple[b
         log.warning("ignoring invalid %s in path=%s", key, path)
         return True, None
     return False, None
-
-
-def _read_global_pi_ws_bind(settings_dir: Path | None = None) -> str | None:
-    """Read global ``pi_ws_bind`` (falling back to retired ``statuspage_bind`` only when absent)."""
-    present, val = _read_global_bind_key("pi_ws_bind", settings_dir)
-    if present:
-        return val
-    _, legacy_val = _read_global_bind_key("statuspage_bind", settings_dir)
-    return legacy_val
 
 
 def _resolve_default_bind(settings_dir: Path | None = None) -> str:

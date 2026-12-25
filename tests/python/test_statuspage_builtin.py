@@ -398,12 +398,10 @@ def test_strict_gated_repo_enforces_qodo_exact_head_e2e_and_stage(
 def test_ai_reviewer_auto_detection(tmp_path: Path) -> None:
     plain = tmp_path / "plain"
     plain.mkdir()
-    assert sp.detect_ai_reviewer_provider(str(plain), [], "auto") == "off"
-    assert (
-        sp.detect_ai_reviewer_provider(str(plain), [{"name": "CodeRabbit", "bucket": "pass"}], "auto") == "coderabbit"
-    )
-    assert sp.detect_ai_reviewer_provider(str(plain), [{"name": "Qodo Merge", "bucket": "pass"}], "auto") == "qodo"
-    assert sp.detect_ai_reviewer_provider(str(plain), [], "off") == "off"
+    assert sp.detect_ai_reviewers(str(plain), [], "auto") == []
+    assert sp.detect_ai_reviewers(str(plain), [{"name": "CodeRabbit", "bucket": "pass"}], "auto") == ["coderabbit"]
+    assert sp.detect_ai_reviewers(str(plain), [{"name": "Qodo Merge", "bucket": "pass"}], "auto") == ["qodo"]
+    assert sp.detect_ai_reviewers(str(plain), [], "off") == []
 
 
 def test_auto_detection_ignores_stale_repo_config_markers_without_live_pr_evidence(tmp_path: Path) -> None:
@@ -421,7 +419,6 @@ def test_auto_detection_ignores_stale_repo_config_markers_without_live_pr_eviden
         "coderabbit_comments": [],
     }
     assert sp.detect_ai_reviewers(str(stale_repo), [], "auto", review_probe=empty_probe) == []
-    assert sp.detect_ai_reviewer_provider(str(stale_repo), [], "auto", review_probe=empty_probe) == "off"
 
 
 def test_coderabbit_review_gate() -> None:
@@ -1291,7 +1288,6 @@ def test_detect_ai_reviewers_finds_dual_providers_from_live_pr(tmp_path: Path) -
         "coderabbit_comments": [],
     }
     assert sp.detect_ai_reviewers(str(repo), cr_check, "auto", review_probe=qodo_probe) == ["qodo", "coderabbit"]
-    assert sp.detect_ai_reviewer_provider(str(repo), cr_check, "auto", review_probe=qodo_probe) == "both"
     assert sp.detect_ai_reviewers(str(repo), [], "both") == ["qodo", "coderabbit"]
     assert sp.detect_ai_reviewers(str(repo), [], "qodo,coderabbit") == ["qodo", "coderabbit"]
     assert sp.detect_ai_reviewers(str(repo), [], "coderabbit,qodo") == ["qodo", "coderabbit"]

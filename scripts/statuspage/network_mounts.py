@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Linux ``/proc/mounts`` network-filesystem detector.
 
-``statuspage_server.py``, ``statuspage.py``, and ``usage_db.py`` never read a path on a network
-mount, not even when the mount works: data about another machine comes from ``pi-ws-server``.
+``statuspage_server.py`` and ``statuspage.py`` never read a path on a network mount, not even when the
+mount works: data about another machine comes from ``pi-ws-server``.
 The check reads the mount table and local symlinks only, because a dead mount hangs on ``stat``.
 """
 
@@ -87,12 +87,6 @@ class MountEntry:
 
 _CACHE_LOCK = threading.Lock()
 _MOUNTS_CACHE: dict[str, tuple[float, tuple[MountEntry, ...]]] = {}
-
-
-def clear_caches() -> None:
-    """Clear the parsed ``/proc/mounts`` cache (primarily for tests)."""
-    with _CACHE_LOCK:
-        _MOUNTS_CACHE.clear()
 
 
 def unescape_mount_field(raw: str) -> str:

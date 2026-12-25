@@ -323,10 +323,10 @@ pi-config/
 │   ├── pidiff-server.ts             # Thin browser UI server consuming `pi-ws-server` `/ws/client` (`diff.*` RPCs & `diff.changed` events; `/ws/browser` only) (#1892)
 │   ├── pidiff-git-diff.ts           # Checkout matcher (worktrees, verified Podman sandboxes) and request-diffs validation for pidiff-server
 │   ├── statuspage/                  # Built-in general-purpose 2-layer Status Page (Python stdlib + Node SSR)
-│   │   ├── network_mounts.py        # Zero-blocking `/proc/mounts` network-FS detector & non-blocking TCP/subprocess reachability guard
+│   │   ├── network_mounts.py        # `/proc/mounts` network-filesystem detector (never touches the mount)
 │   │   ├── statuspage.py            # 2-layer PR & work status generator (Universal Core + composable gates)
 │   │   ├── statuspage_server.py     # Loopback-only SSE + multi-repo Hub HTTP server with /api/health, /api/usage & lockfile
-│   │   ├── usage_db.py              # Read-only query engine over `~/.pi/statuspage/usage.db` (written solely by pi-ws-server; preserves historical rows, zero local JSONL scanning)
+│   │   ├── usage_db.py              # Read-only query engine over `~/.pi/statuspage/usage.db` (written solely by pi-ws-server)
 │   │   ├── statuspage.html          # Adaptive status page template, always-visible Usage tab (`?view=usage`), & client-side SSE renderer (inlines `extensions/shared/ui/theme-tokens.css` via `__SHARED_THEME_CSS__` and dynamic SVG favicon via `__FAVICON__`)
 │   │   ├── statuspage.render.mjs    # ESM Node SSR pre-renderer
 │   │   ├── verify_statuspage.py     # Invariant verifier (generic + strict gated repos)

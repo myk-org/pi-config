@@ -70,31 +70,6 @@ _FILE_PATH_COUNT_RE = re.compile(r"\s*\(\d+\)\s*$")
 # ---------------------------------------------------------------------------
 
 
-def _remove_ai_prompts(soup: BeautifulSoup) -> None:
-    """Remove all 'Prompt for AI Agents' details blocks from the soup.
-
-    Collects targets first to avoid modifying the tree during iteration.
-    """
-    to_remove: list[Tag] = []
-    for details in soup.find_all("details"):
-        summary = details.find("summary", recursive=False)
-        if summary and "Prompt for AI Agents" in summary.get_text():
-            to_remove.append(details)
-    for details in to_remove:
-        details.decompose()
-
-
-def _find_sections(soup: BeautifulSoup, keyword: str) -> list[Tag]:
-    """Find all ``<details>`` tags whose ``<summary>`` text contains *keyword*."""
-    results: list[Tag] = []
-    needle = keyword.lower() + " comment"
-    for details in soup.find_all("details"):
-        summary = details.find("summary", recursive=False)
-        if summary and needle in summary.get_text().lower():
-            results.append(details)
-    return results
-
-
 def _classify_sections_single_pass(soup: BeautifulSoup) -> dict[str, list[Tag]]:
     """Remove AI prompt blocks and classify all section ``<details>`` tags in one pass."""
     to_remove: list[Tag] = []
@@ -144,19 +119,12 @@ def _find_file_blocks(section_bq: Tag) -> list[tuple[str, Tag]]:
     return results
 
 
-def _prepare_soup(body: str, *, remove_ai_prompts: bool = True) -> BeautifulSoup:
-    """Prepare a :class:`BeautifulSoup` tree from a review body string.
-
-    Strips markdown blockquote ``>`` prefixes, parses the HTML, and optionally
-    removes any "Prompt for AI Agents" ``<details>`` blocks.
-    """
+def _prepare_soup(body: str) -> BeautifulSoup:
+    """Strip markdown blockquote ``>`` prefixes from a review body and parse the HTML."""
     from bs4 import BeautifulSoup
 
     cleaned = strip_blockquote_prefix(body, strip_all=True)
-    soup = BeautifulSoup(cleaned, "html.parser")
-    if remove_ai_prompts:
-        _remove_ai_prompts(soup)
-    return soup
+    return BeautifulSoup(cleaned, "html.parser")
 
 
 # ---------------------------------------------------------------------------
@@ -253,119 +221,9 @@ def _parse_sections(sections: list[Tag]) -> list[dict[str, Any]]:
     return results
 
 
-def _parse_section_comments(soup: BeautifulSoup, keyword: str) -> list[dict[str, Any]]:
-    """Extract and parse comments from sections matching *keyword*."""
-    return _parse_sections(_find_sections(soup, keyword))
-
-
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
-
-
-def parse_outside_diff_comments(body: str) -> list[dict[str, Any]]:
-    """Parse 'outside diff range' comments from a CodeRabbit review body.
-
-    Args:
-        body: The review body text.
-
-    Returns:
-        List of dicts, each with keys:
-        - path: str (file path)
-        - line: int (start line)
-        - end_line: int | None (end line, or None if single line)
-        - body: str (the full comment body including title, but excluding AI prompt sections)
-        - category: str (e.g., "Potential issue", "Nitpick")
-        - severity: str (e.g., "Major", "Trivial")
-    """
-    if not body:
-        return []
-
-    return _parse_section_comments(_prepare_soup(body), _SECTION_KEYWORDS["outside_diff"])
-
-
-def parse_major_comments(body: str) -> list[dict[str, Any]]:
-    """Parse 'major' comments from a CodeRabbit review body.
-
-    Args:
-        body: The review body text.
-
-    Returns:
-        List of dicts, each with keys:
-        - path: str (file path)
-        - line: int (start line)
-        - end_line: int | None (end line, or None if single line)
-        - body: str (the full comment body including title, but excluding AI prompt sections)
-        - category: str (e.g., "Potential issue")
-        - severity: str (e.g., "Major")
-    """
-    if not body:
-        return []
-
-    return _parse_section_comments(_prepare_soup(body), _SECTION_KEYWORDS["major"])
-
-
-def parse_minor_comments(body: str) -> list[dict[str, Any]]:
-    """Parse 'minor' comments from a CodeRabbit review body.
-
-    Args:
-        body: The review body text.
-
-    Returns:
-        List of dicts, each with keys:
-        - path: str (file path)
-        - line: int (start line)
-        - end_line: int | None (end line, or None if single line)
-        - body: str (the full comment body including title, but excluding AI prompt sections)
-        - category: str (e.g., "Suggestion")
-        - severity: str (e.g., "Minor")
-    """
-    if not body:
-        return []
-
-    return _parse_section_comments(_prepare_soup(body), _SECTION_KEYWORDS["minor"])
-
-
-def parse_nitpick_comments(body: str) -> list[dict[str, Any]]:
-    """Parse 'nitpick' comments from a CodeRabbit review body.
-
-    Args:
-        body: The review body text.
-
-    Returns:
-        List of dicts, each with keys:
-        - path: str (file path)
-        - line: int (start line)
-        - end_line: int | None (end line, or None if single line)
-        - body: str (the full comment body including title, but excluding AI prompt sections)
-        - category: str (e.g., "Nitpick")
-        - severity: str (e.g., "Trivial")
-    """
-    if not body:
-        return []
-
-    return _parse_section_comments(_prepare_soup(body), _SECTION_KEYWORDS["nitpick"])
-
-
-def parse_duplicate_comments(body: str) -> list[dict[str, Any]]:
-    """Parse 'duplicate' comments from a CodeRabbit review body.
-
-    Args:
-        body: The review body text.
-
-    Returns:
-        List of dicts, each with keys:
-        - path: str (file path)
-        - line: int (start line)
-        - end_line: int | None (end line, or None if single line)
-        - body: str (the full comment body including title, but excluding AI prompt sections)
-        - category: str (e.g., "Refactor suggestion")
-        - severity: str (e.g., "Major")
-    """
-    if not body:
-        return []
-
-    return _parse_section_comments(_prepare_soup(body), _SECTION_KEYWORDS["duplicate"])
 
 
 def parse_review_body_comments(body: str) -> dict[str, list[dict[str, Any]]]:
@@ -379,7 +237,7 @@ def parse_review_body_comments(body: str) -> dict[str, list[dict[str, Any]]]:
     if not body:
         return {"outside_diff": [], "major": [], "minor": [], "nitpick": [], "duplicate": []}
 
-    soup = _prepare_soup(body, remove_ai_prompts=False)
+    soup = _prepare_soup(body)
     sections_by_key = _classify_sections_single_pass(soup)
 
     return {key: _parse_sections(sections_by_key[key]) for key in _SECTION_KEYWORDS}

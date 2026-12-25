@@ -208,17 +208,6 @@ def _check_dependencies() -> list[str]:
     return check_dependencies(("gh", "git"))
 
 
-def _detect_repo(repo: str | None) -> str | None:
-    """Detect repository from git context or use provided value."""
-    if repo:
-        return repo
-
-    code, output = _run_command(["gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"])
-    if code == 0 and output:
-        return output
-    return None
-
-
 def _get_current_branch() -> str:
     """Get the current git branch."""
     code, output = _run_command(["git", "rev-parse", "--abbrev-ref", "HEAD"])
