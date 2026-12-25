@@ -546,6 +546,38 @@ function getLessonsByCommentId(
   return byCommentId;
 }
 
+/** Group matched comments by distinct issue, dropping conversational review replies. */
+export function groupMatchedComments(
+  rows: readonly MatchedComment[],
+  inputs: readonly string[],
+): { issues: Map<string, IssueGroup>; issueByCommentId: Map<number, string> } {
+  const issues = new Map<string, IssueGroup>();
+  const issueByCommentId = new Map<number, string>();
+  for (const row of rows) {
+    if (!inputs.some((input) => pathMatches(row.path, input))) continue; // LIKE-wildcard defense
+    if (row.title && isReviewChatter(row.title)) continue;
+    const rawLine = extractRawTitleLine(row.body);
+    if (!row.title && rawLine && isReviewChatter(rawLine)) continue;
+    // Identity: the UNTRUNCATED title recovered from the raw body (both
+    // thread and sticky bodies carry the full title line) — never the
+    // 100-char display title, which would collapse distinct findings.
+    const full = (rawLine && !isReviewChatter(rawLine) ? rawLine : null) ?? row.title;
+    if (!full && isReviewChatter(firstNonEmptyLine(row.body))) continue;
+    const identity = full ?? `body:${row.body.slice(0, 120)}`;
+    const key = `${row.path}\0${identity.toLowerCase()}`;
+    const group = issues.get(key) ?? {
+      path: row.path,
+      title: row.title ?? (full ? full.slice(0, MAX_LESSON_CHARS) : null),
+      body: row.body,
+      ids: [],
+    };
+    group.ids.push(row.id);
+    issues.set(key, group);
+    issueByCommentId.set(row.id, key);
+  }
+  return { issues, issueByCommentId };
+}
+
 /**
  * Collect findings relevant to `paths` — repo-isolated (owner/repo resolved
  * from the git remote, so another repository's reviews in the shared DB never
@@ -581,31 +613,7 @@ export function collectPathFindings(
   const dbPath = join(getProjectDataDir(cwd), "reviews.db");
   const rows = matchedAddressedComments(dbPath, repo.owner, repo.repo, inputs);
 
-  // Group matched comments by distinct issue (path + untruncated title identity).
-  const issues = new Map<string, IssueGroup>();
-  const issueByCommentId = new Map<number, string>();
-  for (const row of rows) {
-    if (!inputs.some((input) => pathMatches(row.path, input))) continue; // LIKE-wildcard defense
-    if (row.title && isReviewChatter(row.title)) continue;
-    const rawLine = extractRawTitleLine(row.body);
-    if (!row.title && rawLine && isReviewChatter(rawLine)) continue;
-    // Identity: the UNTRUNCATED title recovered from the raw body (both
-    // thread and sticky bodies carry the full title line) — never the
-    // 100-char display title, which would collapse distinct findings.
-    const full = (rawLine && !isReviewChatter(rawLine) ? rawLine : null) ?? row.title;
-    if (!full && isReviewChatter(firstNonEmptyLine(row.body))) continue;
-    const identity = full ?? `body:${row.body.slice(0, 120)}`;
-    const key = `${row.path}\0${identity.toLowerCase()}`;
-    const group = issues.get(key) ?? {
-      path: row.path,
-      title: row.title ?? (full ? full.slice(0, MAX_LESSON_CHARS) : null),
-      body: row.body,
-      ids: [],
-    };
-    group.ids.push(row.id);
-    issues.set(key, group);
-    issueByCommentId.set(row.id, key);
-  }
+  const { issues, issueByCommentId } = groupMatchedComments(rows, inputs);
 
   // Memory lessons: only lesson entries whose reviews.db provenance resolves
   // to a matched comment of THIS repo (category + provenance + repo suffix).

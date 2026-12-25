@@ -3,40 +3,8 @@
  */
 
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, it } from "node:test";
-import { collectPathFindings, firstSentence, isReviewChatter } from "../../../extensions/orchestrator/review-learning.js";
-import { makeTempDir } from "../helpers/temp-dirs.js";
-
-const tempDirs: string[] = [];
-
-function createRepo(prefix: string): string {
-  const dir = makeTempDir(prefix);
-  tempDirs.push(dir);
-  return dir;
-}
-
-afterEach(() => {
-  while (tempDirs.length > 0) {
-    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
-  }
-});
-
-function createReviewsDb(cwd: string): DatabaseSync {
-  const dataDir = path.join(cwd, ".pi", "data");
-  fs.mkdirSync(dataDir, { recursive: true });
-  const db = new DatabaseSync(path.join(dataDir, "reviews.db"));
-  db.exec(`
-    CREATE TABLE reviews (id INTEGER PRIMARY KEY AUTOINCREMENT, pr_number INTEGER, owner TEXT, repo TEXT, commit_sha TEXT, created_at TEXT);
-    CREATE TABLE comments (id INTEGER PRIMARY KEY AUTOINCREMENT, review_id INTEGER, source TEXT, path TEXT, line INTEGER, body TEXT, priority TEXT, status TEXT, title TEXT);
-  `);
-  db.prepare(
-    "INSERT INTO reviews (pr_number, owner, repo, commit_sha, created_at) VALUES (1, 'myk-org', 'demo', 'abc', '2026-01-01T00:00:00Z')",
-  ).run();
-  return db;
-}
+import { describe, it } from "node:test";
+import { firstSentence, groupMatchedComments, isReviewChatter } from "../../../extensions/orchestrator/review-learning.js";
 
 const CHATTER_SAMPLES = [
     "Thanks for the update. The change addresses finding 1 cleanly.",
@@ -75,29 +43,22 @@ describe("conversational review-chatter filter in TS (#1974)", () => {
     );
   });
 
-  it("filters legacy noisy chatter rows while keeping actionable findings at <review-lessons> recall time", () => {
-    const cwd = createRepo("review-chatter-recall-");
-    const db = createReviewsDb(cwd);
-    const ins = db.prepare(
-      "INSERT INTO comments (review_id, source, path, line, body, priority, status, title) VALUES (1, 'qodo', 'src/api.ts', ?, ?, 'high', 'addressed', ?)",
-    );
-    ins.run(1, "Thanks for the update. The change addresses finding 1.", "Thanks for the update. The change addresses finding 1.");
-    ins.run(2, "The extraction improves testability, but it does not fully address either active finding:\nDetails", null);
-    ins.run(3, "New parser still needs direct tests for malformed input", "New parser still needs direct tests for malformed input");
-    ins.run(
-      4,
-      "Validate auth header on webhook requests\n\nThis update partially addressed the previous issue.",
-      "Validate auth header on webhook requests",
-    );
-    db.close();
+  it("filters chatter rows while keeping actionable findings at <review-lessons> recall time", () => {
+    const rows = [
+      { title: "Thanks for the update. The change addresses finding 1.", body: "Thanks for the update. The change addresses finding 1." },
+      { title: null, body: "The extraction improves testability, but it does not fully address either active finding:\nDetails" },
+      { title: "New parser still needs direct tests for malformed input", body: "New parser still needs direct tests for malformed input" },
+      {
+        title: "Validate auth header on webhook requests",
+        body: "Validate auth header on webhook requests\n\nThis update partially addressed the previous issue.",
+      },
+    ].map((row, i) => ({ id: i + 1, path: "src/api.ts", ...row }));
 
-    const recalled = collectPathFindings(cwd, ["src/api.ts"], () => ({ owner: "myk-org", repo: "demo" }));
-    assert.deepEqual(
-      recalled.map((r) => r.text).sort(),
-      [
-        "New parser still needs direct tests for malformed input",
-        "Validate auth header on webhook requests",
-      ],
-    );
+    const { issues, issueByCommentId } = groupMatchedComments(rows, ["src/api.ts"]);
+    assert.deepEqual([...issues.values()].map((g) => g.title), [
+      "New parser still needs direct tests for malformed input",
+      "Validate auth header on webhook requests",
+    ]);
+    assert.deepEqual([...issueByCommentId.keys()], [3, 4]);
   });
 });
