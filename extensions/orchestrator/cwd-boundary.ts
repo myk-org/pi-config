@@ -29,7 +29,7 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
-import { homedir, hostname } from "node:os";
+import { homedir, hostname, networkInterfaces } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { formatDecisionModelAttribution } from "../shared/decision-model.js";
 import { createLogger, type Logger } from "../shared/logger.js";
@@ -2160,7 +2160,10 @@ function rexNamesRemoteServer(args: readonly string[]): boolean {
     const server = stripOuterQuotes(inline ? inline[1]! : (args[i + 1] ?? ""));
     // LABEL, HOST[:PORT] or SCHEME://[USER@]HOST[:PORT]. Anything else can be this machine: a socket path, a variable.
     const host = /^(?:[a-z]+:\/\/)?(?:[\w.-]+@)?([A-Za-z0-9][\w.-]*)(?::\d+)?\/?$/.exec(server)?.[1]?.toLowerCase();
-    return host !== undefined && !/^(?:local|localhost|.*\.localhost|127\..*|0\.0\.0\.0)$/.test(host) && host !== hostname().toLowerCase();
+    if (host === undefined || /^(?:local|localhost|.*\.localhost|127\..*|0\.0\.0\.0)$/.test(host)) return false;
+    // This machine answers to its short and its full name.
+    if (host.split(".", 1)[0] === hostname().toLowerCase().split(".", 1)[0]) return false;
+    return !Object.values(networkInterfaces()).some((addresses) => addresses?.some((a) => a.address === host));
   }
   return false;
 }

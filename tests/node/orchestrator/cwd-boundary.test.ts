@@ -1462,7 +1462,7 @@ describe("container exec namespace path handling (#1746)", () => {
       { name: "docker run --mount= host source", command: "docker run --mount=type=bind,src=/etc,dst=/mnt alpine ls /mnt" },
       { name: "docker run --cidfile host path", command: "docker run --cidfile /tmp/cid alpine ls /tmp" },
       { name: "rex run on the local server", command: "rex run --wait -- cat /etc/hosts" },
-      ...["ssh://dev@localhost", "127.0.0.1:7000", "0.0.0.0", "local", hostname()].map((server) => (
+      ...["ssh://dev@localhost", "127.0.0.1:7000", "0.0.0.0", "local", hostname(), hostname().split(".")[0], `${hostname().split(".")[0]}.lan`].map((server) => (
         { name: `rex run on this machine (${server})`, command: `rex -S ${server} run -- cat /etc/hosts` }
       )),
       { name: "rex run on a server socket of this machine", command: "rex -S /run/user/1000/rex.sock run -- cat /etc/hosts" },
