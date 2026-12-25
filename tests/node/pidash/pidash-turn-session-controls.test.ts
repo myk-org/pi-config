@@ -52,7 +52,6 @@ function waitFor(predicate: () => boolean, label: string, timeoutMs = 3000): Pro
         reject(new Error(`timed out waiting for ${label}`));
       }
     }, 5);
-    timer.unref();
   });
 }
 
