@@ -209,7 +209,7 @@ describe("SessionStore (in-memory runtime adapter)", () => {
   it("starts the internal runtime again after a failed start", async () => {
     let starts = 0;
     const runtime = new PiProviderRuntime({
-      agentDir: makeTempDir("sidecar-retry-"),
+      agentDir: "/nonexistent/sidecar-retry",
       createInternalRuntime: async () => {
         starts++;
         if (starts === 1) throw new Error("temporary failure");
