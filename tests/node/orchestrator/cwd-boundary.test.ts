@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { hostname } from "node:os";
+import { syncBuiltinESMExports } from "node:module";
+import os, { hostname } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, it } from "node:test";
+import { afterEach, describe, it, mock } from "node:test";
 import {
   addOutsideCwdAllowlistEntry,
   clearCwdBoundarySessionGrants,
@@ -1484,6 +1485,21 @@ describe("container exec namespace path handling (#1746)", () => {
     for (const tc of blocked) {
       const res = await runBash(tc.command, repo, home);
       assert.equal(res?.block, true, `${tc.name}: expected block, got ${JSON.stringify(res)}`);
+    }
+  });
+
+  it("does not take an address of this machine for a remote rex server", async () => {
+    const { home, repo } = setupSandbox();
+    const interfaces = mock.method(os, "networkInterfaces", () => ({ eth0: [{ address: "192.0.2.10" }] }) as never);
+    syncBuiltinESMExports();
+    try {
+      const blocked = async (address: string) => (await evaluateCwdBoundaryAccess({
+        toolName: "bash", input: { command: `rex -S ${address}:7000 run -- cat /etc/hosts` }, cwd: repo, mode: "deny", homeDir: home,
+      }))?.block === true;
+      assert.deepEqual([await blocked("192.0.2.10"), await blocked("192.0.2.11")], [true, false]);
+    } finally {
+      interfaces.mock.restore();
+      syncBuiltinESMExports();
     }
   });
 
