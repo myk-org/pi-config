@@ -91,6 +91,7 @@ async function getTaskStore(sessionId?: string): Promise<any> {
   }
   return store;
 }
+import type { Task } from "../pitasks/types.js";
 import { autoMarkInProgress, autoCompleteTask, resolveTaskStorePath, type AsyncKillOrigin } from "./async-agents.js";
 import {
   addSubagentModelOverrideSessionGrant,
@@ -832,12 +833,14 @@ export async function runSingleAgent(
   }
 }
 
-/** The message for a task id the store does not know; null when it is valid or exempt. */
-export function taskIdError(taskId: string, lookup: (id: string) => boolean): string | null {
-  if (taskId === "-1") return null;
-  return lookup(taskId)
-    ? null
-    : `Task #${taskId} not found. Verify the task ID exists (use TaskList to check), or leave taskId out.`;
+const LISTED_TASKS_MAX = 15;
+
+/** The message for a task id the store does not know. Lists the open tasks, so no TaskList call is needed. */
+function taskNotFoundMessage(taskId: string, tasks: Task[]): string {
+  const open = tasks.filter((task) => task.status !== "completed" && task.assignee !== "user");
+  const listed = open.slice(0, LISTED_TASKS_MAX).map((task) => `#${task.id} ${String(task.subject ?? "").replace(/\s+/g, " ").slice(0, 80)}`);
+  if (open.length > listed.length) listed.push(`${open.length - listed.length} more, see TaskList`);
+  return `Task #${taskId} not found. ${listed.length > 0 ? `Open tasks: ${listed.join("; ")}. Use one of them` : "There are no open tasks. Create one"}, or leave taskId out.`;
 }
 
 /** Validate that a taskId references an existing task the agent may work on. Awaits the store
@@ -854,7 +857,7 @@ export async function validateTaskId(taskId: string, _cwd: string, sessionId?: s
       log.debug("task_id_validation_refused_owner", { taskId });
       return `Task #${taskId} is assigned to the user (assignee="user"); agents cannot start or complete it. Pick an llm-assigned task or leave taskId out.`;
     }
-    return taskIdError(taskId, () => Boolean(task));
+    return task ? null : taskNotFoundMessage(taskId, store.list());
   } catch (err) {
     // Same fail-open as before, but a broken store must not look like a valid id.
     log.warn("task_id_validation_failed", { reason: String((err as Error)?.message ?? err).slice(0, 120) });

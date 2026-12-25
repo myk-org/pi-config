@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import os, { hostname } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, it } from "node:test";
+import { afterEach, describe, it, mock } from "node:test";
 import {
   addOutsideCwdAllowlistEntry,
   clearCwdBoundarySessionGrants,
@@ -1437,6 +1439,9 @@ describe("container exec namespace path handling (#1746)", () => {
       { name: "multipass exec", command: "multipass exec primary -- ls /tmp" },
       { name: "limactl shell", command: "limactl shell default df -h /tmp" },
       { name: "vagrant ssh -c command", command: "vagrant ssh -c 'df -h /dev/shm /tmp'" },
+      { name: "rex remote run", command: "rex -S build-host run --wait --json --cwd /home/dev -- node /home/dev/t.mjs" },
+      { name: "rex remote run, loopback only in the name", command: "rex -S build-localhost.example.com run -- cat /etc/os-release" },
+      { name: "rex remote run by address", command: "rex run --server=ssh://dev@build-host --focus=false -- sh -c 'cat /tmp/a'" },
     ];
 
     for (const tc of allowed) {
@@ -1457,6 +1462,14 @@ describe("container exec namespace path handling (#1746)", () => {
       { name: "docker run --mount spaced host source", command: "docker run --mount type=bind,source=/etc,target=/mnt alpine ls /mnt" },
       { name: "docker run --mount= host source", command: "docker run --mount=type=bind,src=/etc,dst=/mnt alpine ls /mnt" },
       { name: "docker run --cidfile host path", command: "docker run --cidfile /tmp/cid alpine ls /tmp" },
+      { name: "rex run on the local server", command: "rex run --wait -- cat /etc/hosts" },
+      ...["ssh://dev@localhost", "127.0.0.1:7000", "0.0.0.0", "local", hostname(), hostname().split(".")[0], `${hostname().split(".")[0]}.lan`].map((server) => (
+        { name: `rex run on this machine (${server})`, command: `rex -S ${server} run -- cat /etc/hosts` }
+      )),
+      { name: "rex run on a server socket of this machine", command: "rex -S /run/user/1000/rex.sock run -- cat /etc/hosts" },
+      { name: "rex run on an unknown server", command: 'rex -S "$HOST" run -- cat /etc/hosts' },
+      { name: "local command after a remote run", command: "rex -S build-host run -- ls /tmp; cat /etc/hosts" },
+      { name: "server of another command", command: "rex run -- cat /etc/hosts; rex -S build-host run -- ls" },
       { name: "kubectl --kubeconfig host path", command: "kubectl --kubeconfig /tmp/kube exec mypod -- ls /tmp" },
       { name: "kubectl exec -f host pod spec", command: "kubectl exec -f /tmp/pod.yaml -- ls /tmp" },
       { name: "oc --client-key= host key", command: "oc --client-key=/tmp/key.pem exec mypod -- ls /tmp" },
@@ -1472,6 +1485,21 @@ describe("container exec namespace path handling (#1746)", () => {
     for (const tc of blocked) {
       const res = await runBash(tc.command, repo, home);
       assert.equal(res?.block, true, `${tc.name}: expected block, got ${JSON.stringify(res)}`);
+    }
+  });
+
+  it("does not take an address of this machine for a remote rex server", async () => {
+    const { home, repo } = setupSandbox();
+    const interfaces = mock.method(os, "networkInterfaces", () => ({ eth0: [{ address: "192.0.2.10" }] }) as never);
+    syncBuiltinESMExports();
+    try {
+      const blocked = async (address: string) => (await evaluateCwdBoundaryAccess({
+        toolName: "bash", input: { command: `rex -S ${address}:7000 run -- cat /etc/hosts` }, cwd: repo, mode: "deny", homeDir: home,
+      }))?.block === true;
+      assert.deepEqual([await blocked("192.0.2.10"), await blocked("192.0.2.11")], [true, false]);
+    } finally {
+      interfaces.mock.restore();
+      syncBuiltinESMExports();
     }
   });
 
@@ -3152,6 +3180,8 @@ describe("scanBashOutsideCwdTargets false positives (#2137)", () => {
     "for d in x y; do ls ~/.pi/logs/$d; done",
     "ssh u@h 'ls; cd /workspace'",
     "ssh u@h 'cd /workspace && ls'",
+    'ssh u@h "find . -name \\"*x*\\"; cd /workspace && ls"',
+    "rex -S build-host run -- sh -c 'ls; cd /workspace && ls'",
     `for p in '/mnt/' 'abc'; do echo "$p: $(git grep -n -E "$p" -- tests | wc -l) lines"; done`,
   ]) {
     it(`allows: ${command}`, () => assert.deepEqual(reported(command), []));
@@ -3165,6 +3195,8 @@ describe("scanBashOutsideCwdTargets false positives (#2137)", () => {
     'for k in a b; do echo hi > "/x/$k"; done',
     "for d in $(ls); do cat ~/.pi/logs/$d; done",
     'ssh u@h "ls"; cat /etc/shadow',
+    'echo "a\\""; cat /etc/shadow; echo "b"',
+    "rex run -- sh -c 'ls; cd /workspace && ls'",
     'ssh u@h "ls" > /etc/foo',
     'ssh u@h "echo $(cat /etc/shadow)"',
     'g(){ cat "$1"; }; g /etc/shadow',

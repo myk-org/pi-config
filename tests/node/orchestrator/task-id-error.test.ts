@@ -1,47 +1,23 @@
 /**
  * Task-id rejection message (issue #1016).
  *
- * `taskIdError` is the decision the guard makes for every async spawn: reject an id the
- * store does not know, exempt the `-1` read-only sentinel, and stay silent when the id
- * resolves. It had no test while shipping a behaviour change, so it has one now.
+ * `validateTaskId` is the guard for every spawn: reject an id the store does not know,
+ * exempt the `-1` read-only sentinel, and stay silent when the id resolves.
  */
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
-import { registerSubagentTool, taskIdError, validateTaskId } from "../../../extensions/orchestrator/subagent-tool.ts";
+import { registerSubagentTool, validateTaskId } from "../../../extensions/orchestrator/subagent-tool.ts";
 import { publishTaskStore, resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
-const known = (ids: string[]) => (id: string) => ids.includes(id);
-
-describe("taskIdError", () => {
-  it("rejects an id the store does not know", () => {
-    const message = taskIdError("99997", known(["1", "2"]));
-    assert.ok(message?.includes("Task #99997 not found"));
-    assert.ok(message?.includes('leave taskId out'));
-  });
-
-  it("accepts an id the store knows", () => {
-    assert.equal(taskIdError("2", known(["1", "2"])), null);
-  });
-
-  it("exempts the -1 read-only sentinel without consulting the store", () => {
-    let consulted = false;
-    const lookup = () => {
-      consulted = true;
-      return false;
-    };
-    assert.equal(taskIdError("-1", lookup), null);
-    assert.equal(consulted, false, "the sentinel must not hit the store");
-  });
-});
-
 /** A published store with one task; the guard reads it through the same bridge the tool does. */
 function storeWith(assignee: string) {
-	return { get: (id: string) => (id === "7" ? { id: "7", assignee } : undefined) };
+	const task = { id: "7", subject: "Fix the parser", status: "pending", assignee };
+	return { get: (id: string) => (id === "7" ? task : undefined), list: () => [task, { ...task, id: "6", status: "completed" }] };
 }
 
 describe("validateTaskId owner tasks (#1102)", () => {
@@ -63,9 +39,12 @@ describe("validateTaskId owner tasks (#1102)", () => {
 		assert.equal(await validateTaskId("7", "/tmp"), null);
 	});
 
-	it("still reports an id the store does not know", async () => {
+	it("reports an unknown id with the tasks an agent can take", async () => {
 		publishTaskStore(() => storeWith("llm"));
-		assert.match((await validateTaskId("8", "/tmp")) ?? "", /Task #8 not found/);
+		assert.equal(await validateTaskId("8", "/tmp"), "Task #8 not found. Open tasks: #7 Fix the parser. Use one of them, or leave taskId out.");
+		publishTaskStore(() => storeWith("user"));
+		assert.match((await validateTaskId("8", "/tmp")) ?? "", /no open tasks/);
+		assert.equal(await validateTaskId("-1", "/tmp"), null);
 	});
 });
 
