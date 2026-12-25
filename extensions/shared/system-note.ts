@@ -32,6 +32,16 @@ export interface SystemNoteOptions {
   details?: Record<string, unknown>;
 }
 
+/**
+ * True when a `before_agent_start` run was started by a message that only reports something
+ * (agent finished, reload done, peer left, task reminder). There is no task in it to look up
+ * code or lessons for. A peer's message (`coms-inbound`) does carry a task.
+ */
+export function isReportOnlyRun(event: any): boolean {
+  const customType = event?.messageType === "custom" ? event.message?.customType : undefined;
+  return typeof customType === "string" && customType !== "" && customType !== "coms-inbound";
+}
+
 /** Send machine-generated text, marked so it cannot be mistaken for user input. */
 export async function sendSystemNote(
   pi: ExtensionAPI,
