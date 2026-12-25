@@ -520,7 +520,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
         type: "error",
         code: "not_delivered",
         sessionId,
-        message: `The session did not confirm your ${what}, so it may not have received it.`,
+        message: `The session did not confirm the last ${what}, so it may not have received it.`,
       });
     return {
       get readyState() {

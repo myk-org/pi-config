@@ -2237,7 +2237,6 @@ export function registerPidash(
             }
           } else {
             log.warn("new-session from browser unavailable — no newSession on command context");
-            client.send({ type: "error", error: "new-session unavailable in this runtime" });
             client.send({
               type: "new-session-result",
               ...(requestId ? { requestId } : {}),
