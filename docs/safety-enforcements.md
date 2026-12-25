@@ -265,6 +265,10 @@ dangerous statements are all allowlisted pass silently — but never invisibly:
 every allowlisted hit logs a `dangerous_command_allowlisted` warning naming
 the rule that matched.
 
+A script path counts as the same with or without a leading `./`: an approval of
+`bash scripts/deploy.sh` also covers `bash ./scripts/deploy.sh`, because both run the
+same file. Different arguments, another shell or another path still prompt.
+
 Because the entries are a regular setting, you can review, edit, and extend
 them — via `/pi-config-settings` (Enforcement category, with a list editor)
 or by editing the file directly:
