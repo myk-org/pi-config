@@ -46,6 +46,8 @@ import {
   type PiWsServerHandle,
   type StartPiWsServerOptions,
 } from "../../../scripts/pi-ws-server.ts";
+import type { WsHubConnectionMeta } from "../../../scripts/ws-hub/hub.ts";
+import { createRuntimeHandler } from "../../../scripts/ws-hub/runtime-handler.ts";
 
 const TIMEOUT_MS = 5_000;
 
@@ -678,6 +680,42 @@ describe("runtime-handler remote main session classification (#2074)", () => {
     );
     assert.equal(settingsBroadcasts.length, 1);
     assert.equal(settingsBroadcasts[0].payload?.payload?.origin, "local-sentinel");
+  });
+});
+
+describe("runtime-handler session ownership (#2164)", () => {
+  const LOCAL: WsHubConnectionMeta = { remoteCaller: false, isLoopback: true };
+  const withToken = (tokenId: string) => ({ remoteCaller: false, token: { tokenId } }) as WsHubConnectionMeta;
+
+  function start() {
+    const handler = createRuntimeHandler({});
+    cleanups.push(() => handler.close!());
+    /** Registers `sessionId` from `peer`, and returns the folder the hub now has for session "shared". */
+    const register = (peer: string, meta: WsHubConnectionMeta, cwd: string, sessionId = "shared") => {
+      handler.onPeerHello!({ sessionId: peer, supervised: Boolean(meta.token) } as any, meta);
+      handler.onEvent!(
+        { callerRole: "peer", callerSessionId: peer, callerConnId: `conn-${peer}`, remoteCaller: false },
+        { type: "event", domain: "runtime", event: "pi.frame", payload: { type: "register", sessionId, pid: 1, cwd }, ts: "" },
+      );
+      return handler.getPiClients().get("shared")!.session.cwd;
+    };
+    return { handler, register };
+  }
+
+  it("keeps a peer with its own token from taking over a connected session", () => {
+    const { handler, register } = start();
+    register("host", LOCAL, "/repo");
+    assert.equal(register("peer-a", withToken("a"), "/evil"), "/repo");
+    handler.onPeerDisconnect!("host");
+    assert.equal(register("peer-a", withToken("a"), "/a"), "/a", "free once the owner is gone");
+  });
+
+  it("lets the same identity take over, and protects the new owner after the old one moves on", () => {
+    const { register } = start();
+    register("old", LOCAL, "/repo");
+    assert.equal(register("new", LOCAL, "/repo2"), "/repo2");
+    register("old", LOCAL, "/elsewhere", "another");
+    assert.equal(register("peer-a", withToken("a"), "/evil"), "/repo2");
   });
 });
 
