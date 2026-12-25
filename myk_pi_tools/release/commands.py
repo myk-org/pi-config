@@ -147,6 +147,44 @@ def release_notes(version: str | None, tag_match: str | None) -> None:
     notes_run(version=version, tag_match=tag_match)
 
 
+@release.command("ship")
+@click.option(
+    "--release",
+    "releases",
+    multiple=True,
+    required=True,
+    metavar="TAG=NOTES_FILE",
+    help="A release and the file with its notes; repeat it per package (NAME@VERSION=FILE)",
+)
+@click.option("--target", default="main", show_default=True, help="Branch to release from")
+@click.option("--exclude", multiple=True, help="Version file to leave alone (lockstep, repeatable)")
+@click.option(
+    "--include", multiple=True, help="File you already changed that belongs to the bump, such as CHANGELOG.md"
+)
+@click.option("--pr", type=int, help="Continue with this bump pull request")
+@click.option("--prerelease", is_flag=True, help="Mark as pre-release")
+@click.option("--draft", is_flag=True, help="Create as draft")
+def release_ship(
+    releases: tuple[str, ...],
+    target: str,
+    exclude: tuple[str, ...],
+    include: tuple[str, ...],
+    pr: int | None,
+    *,
+    prerelease: bool,
+    draft: bool,
+) -> None:
+    """Bump, open the pull request, wait for its checks, merge, and create the releases.
+
+    Run it only after the user approved the versions and notes. It can take as long
+    as the checks of the pull request. Prints JSON; a failure says how to continue.
+    """
+    log.info("release ship invoked: releases=%s target=%s pr=%s", releases, target, pr)
+    from myk_pi_tools.release.ship import run as ship_run
+
+    ship_run(releases, target=target, exclude=exclude, include=include, pr=pr, prerelease=prerelease, draft=draft)
+
+
 @release.command("bump-version")
 @click.argument("version")
 @click.option("--files", multiple=True, help="Specific files to update (can be repeated)")
