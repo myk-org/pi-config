@@ -2,8 +2,9 @@
  * Opt-in mandatory skill gate (`require-before-work: true`, issue #2058).
  *
  * Skills that opt in via YAML frontmatter (`require-before-work: true`) must be
- * read completely (covering all instruction lines after frontmatter) in the
- * current session before work-starting tools (`edit`, `write`, `subagent`,
+ * in the model's context (delivered by the gate with its first refusal, or read
+ * completely, covering all instruction lines after frontmatter) in the current
+ * session before work-starting tools (`edit`, `write`, `subagent`,
  * `TaskCreate`, `TaskBulkCreate`) or work-starting `bash` commands (issue/PR/MR
  * creation, git branch/worktree creation, git commit, git push) are allowed to
  * proceed.
@@ -14,6 +15,7 @@ import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "../shared/logger.js";
 import { setDelegatedTaskGuard } from "../shared/delegated-task-guard.js";
+import { sendSystemNote } from "../shared/system-note.js";
 import {
   getSkillInstructionLineRange,
   hasRequireBeforeWork,
@@ -45,6 +47,9 @@ export {
 
 const FRONTMATTER_CACHE_MAX = 256;
 const PENDING_READ_CALLS_MAX = 128;
+/** A longer skill is left to the `read` tool, which returns it in parts. */
+const MAX_DELIVERED_SKILL_BYTES = 48_000;
+const SKILL_MESSAGE_TYPE = "mandatory-skill";
 const MAX_BASH_RECURSION_DEPTH = 6;
 
 const WORK_STARTING_TOOLS = new Set(["edit", "write", "subagent", "TaskCreate", "TaskBulkCreate"]);
@@ -1405,6 +1410,43 @@ export function registerMandatorySkills(pi: ExtensionAPI): { registerSkillReadTr
   const loadedRealPaths = new Set<string>();
   const readIntervalsByRealPath = new Map<string, Array<[number, number]>>();
   const pendingReadCalls = new Map<string, PendingReadCall>();
+  /** Sent to the model, but not in its context yet. */
+  const queuedRealPaths = new Set<string>();
+  let deliveryFailed = false;
+
+  /**
+   * Refuse a call and send the skill text along, so the model does not need a turn only to read it.
+   * The gate opens when that message reaches the context, not before: other calls of the same turn
+   * were made without the skill.
+   */
+  const blockAndDeliver = (toolName: string, skills: MandatorySkillEntry[], mode: "work" | "pr" = "work") => {
+    log.info("mandatory_skill_gate_blocked", { toolName, unread: skills.map((s) => s.name) });
+    const reason = formatMandatorySkillBlockReason(skills, mode);
+    if (deliveryFailed) return { block: true, reason };
+    let texts: string[];
+    try {
+      const size = skills.reduce((sum, s) => sum + fs.statSync(s.realPath).size, 0);
+      if (size > MAX_DELIVERED_SKILL_BYTES) return { block: true, reason };
+      texts = skills.map((s) => fs.readFileSync(s.realPath, "utf-8"));
+    } catch (err) {
+      log.warn("mandatory_skill_delivery_failed", { reason: errMsg(err) });
+      return { block: true, reason };
+    }
+    const fresh = skills.map((skill, i) => ({ skill, text: texts[i] })).filter(({ skill }) => !queuedRealPaths.has(skill.realPath));
+    if (fresh.length > 0) {
+      for (const { skill } of fresh) queuedRealPaths.add(skill.realPath);
+      void sendSystemNote(
+        pi,
+        fresh.map(({ skill, text }) => `Full text of the mandatory skill "${skill.name}" (${skill.filePath}). Relative paths in it start at that folder.\n\n${text}`).join("\n\n"),
+        { customType: SKILL_MESSAGE_TYPE, deliverAs: "steer", display: false, details: { realPaths: fresh.map(({ skill }) => skill.realPath) } },
+      ).catch((err) => {
+        deliveryFailed = true; // Ask for a read from now on.
+        for (const { skill } of fresh) queuedRealPaths.delete(skill.realPath);
+        log.warn("mandatory_skill_delivery_failed", { reason: errMsg(err) });
+      });
+    }
+    return { block: true, reason: `⛔ Mandatory skill not loaded yet: ${skills.map((s) => s.name).join(", ")}. The full text follows in the next message. Follow it, then repeat the call if it still fits. Only if no text arrives, read ${skills.map((s) => s.filePath).join(", ")}.` };
+  };
 
   const snapshotState = (): MandatorySkillsReloadSnapshot => ({
     loadedRealPaths: [...loadedRealPaths],
@@ -1534,10 +1576,12 @@ export function registerMandatorySkills(pi: ExtensionAPI): { registerSkillReadTr
       // Deploy reload: keep read coverage, but drop in-flight read calls and
       // refresh discovery so changed skills are picked up.
       pendingReadCalls.clear();
+      queuedRealPaths.clear();
     } else {
       loadedRealPaths.clear();
       readIntervalsByRealPath.clear();
       pendingReadCalls.clear();
+      queuedRealPaths.clear();
       clearMandatorySkillsReloadState();
     }
     if (invalidateCaches) {
@@ -1578,6 +1622,17 @@ export function registerMandatorySkills(pi: ExtensionAPI): { registerSkillReadTr
   pi.on("turn_start", () => {
     mandatoryCacheDirty = true;
   });
+  pi.on("message_start", (event: any) => {
+    const message = event?.message;
+    if (message?.customType !== SKILL_MESSAGE_TYPE || !Array.isArray(message.details?.realPaths)) return;
+    for (const realPath of message.details.realPaths) {
+      loadedRealPaths.add(realPath);
+      queuedRealPaths.delete(realPath);
+    }
+    syncCurrentReloadState();
+    log.info("mandatory_skill_delivered", { count: message.details.realPaths.length });
+  });
+  pi.on("agent_end", () => queuedRealPaths.clear()); // An abort drops what was still queued.
 
   pi.on("tool_call", (rawEvent, ctx) => {
     if (isNonMainSession()) return;
@@ -1626,8 +1681,7 @@ export function registerMandatorySkills(pi: ExtensionAPI): { registerSkillReadTr
       if (prUnread.length > 0 && isPrWorkStartingBashCommand(command)) blocked.push(...prUnread);
       if (blocked.length === 0) return undefined;
       const mode = blocked.some((s) => (s.mode ?? "work") === "work") ? "work" : "pr";
-      log.info("mandatory_skill_gate_blocked", { toolName, unread: blocked.map((s) => s.name) });
-      return { block: true, reason: formatMandatorySkillBlockReason(blocked, mode) };
+      return blockAndDeliver(toolName, blocked, mode);
     }
 
     // `pr`-mode skills never block generic tools, but they do block delegating
@@ -1649,8 +1703,7 @@ export function registerMandatorySkills(pi: ExtensionAPI): { registerSkillReadTr
         }
       }
       if (taskTexts.some((text) => isPrWorkStartingTaskText(text))) {
-        log.info("mandatory_skill_gate_blocked", { toolName, unread: prUnread.map((s) => s.name) });
-        return { block: true, reason: formatMandatorySkillBlockReason(prUnread, "pr") };
+        return blockAndDeliver(toolName, prUnread, "pr");
       }
     }
 
@@ -1672,8 +1725,7 @@ export function registerMandatorySkills(pi: ExtensionAPI): { registerSkillReadTr
       }
     }
 
-    log.info("mandatory_skill_gate_blocked", { toolName, unread: workUnread.map((s) => s.name) });
-    return { block: true, reason: formatMandatorySkillBlockReason(workUnread) };
+    return blockAndDeliver(toolName, workUnread);
   });
 
   // Deferred: index.ts calls this AFTER registerEnforcement so enforcement's

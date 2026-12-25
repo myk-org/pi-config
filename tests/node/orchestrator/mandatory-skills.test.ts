@@ -110,7 +110,9 @@ function makeLinkedWorktreeProject(): {
 
 function createMockPi(getCommandsImpl?: () => unknown[]) {
   const handlers = new Map<string, Array<(...args: any[]) => any>>();
+  const sent: Array<{ message: any; options: any }> = [];
   const pi: any = {
+    sendMessage: (message: any, options: any) => void sent.push({ message, options }),
     on(event: string, fn: (...args: any[]) => any) {
       const list = handlers.get(event) ?? [];
       list.push(fn);
@@ -125,7 +127,7 @@ function createMockPi(getCommandsImpl?: () => unknown[]) {
     }
     return last;
   };
-  return { pi, handlers, emit };
+  return { pi, handlers, emit, sent };
 }
 
 function registerParent(pi: any): void {
@@ -257,8 +259,47 @@ describe("registerMandatorySkills", () => {
 
     for (const [toolName, input] of toolCases) {
       const res = emit("tool_call", { toolName, toolCallId: `tc-${toolName}`, input }, { cwd });
-      assert.deepEqual(res, { block: true, reason: expectedReason }, `${toolName} should be blocked`);
+      assert.equal(res?.block, true, `${toolName} should be blocked`);
     }
+  });
+
+  it("sends the skill text once with the refusal and opens the gate when it arrives", async () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "team-workflow", requiredSkillContent("team-workflow"));
+    const { pi, emit, sent } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
+    registerParent(pi);
+    const edit = (id: string) => emit("tool_call", { toolName: "edit", toolCallId: id, input: { path: "src/a.ts" } }, { cwd });
+
+    assert.match(edit("a")?.reason, /follows in the next message/);
+    assert.equal(edit("b")?.block, true, "a call of the same turn was made without the skill");
+    await Promise.resolve();
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].options.deliverAs, "steer");
+    assert.ok(sent[0].message.content.includes("# team-workflow"));
+
+    emit("agent_end", {});
+    assert.equal(edit("c")?.block, true);
+    await Promise.resolve();
+    assert.equal(sent.length, 2, "sent again after an abort dropped the first one");
+    emit("message_start", { message: { role: "custom", ...sent[1].message } });
+    assert.equal(edit("d"), undefined);
+
+    emit("session_compact", {});
+    fs.appendFileSync(skillPath, "x".repeat(60_000));
+    assert.match(edit("e")?.reason, /: read .*SKILL\.md/, "a long skill is left to the read tool");
+    assert.equal(sent.length, 2);
+  });
+
+  it("asks for a read when the skill text cannot be sent", async () => {
+    const { cwd, skillsRoot } = makeProject();
+    const skillPath = writeSkill(skillsRoot, "team-workflow", requiredSkillContent("team-workflow"));
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
+    pi.sendMessage = () => { throw new Error("no session"); };
+    registerParent(pi);
+    const edit = (id: string) => emit("tool_call", { toolName: "edit", toolCallId: id, input: { path: "src/a.ts" } }, { cwd });
+    assert.equal(edit("a")?.block, true);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.match(edit("b")?.reason, /: read .*SKILL\.md/);
   });
 
   it("allows non-work tools while mandatory skill is unread", () => {
@@ -420,19 +461,13 @@ describe("registerMandatorySkills", () => {
     registerParent(pi);
 
     const bothBlocked = emit("tool_call", { toolName: "edit", toolCallId: "tc-0", input: { path: "src/a.ts" } }, { cwd });
-    assert.deepEqual(bothBlocked, {
-      block: true,
-      reason: `⛔ Mandatory skill not loaded yet: read ${releasePath} (release-checklist), ${workflowPath} (team-workflow) first before editing, creating tasks, or delegating work.`,
-    });
+    assert.match(bothBlocked?.reason, /not loaded yet: release-checklist, team-workflow\./);
 
     emit("tool_call", { toolName: "read", toolCallId: "rc-1", input: { path: releasePath } }, { cwd });
     emit("tool_result", { toolName: "read", toolCallId: "rc-1", input: { path: releasePath }, isError: false }, { cwd });
 
     const oneRemaining = emit("tool_call", { toolName: "edit", toolCallId: "tc-1", input: { path: "src/a.ts" } }, { cwd });
-    assert.deepEqual(oneRemaining, {
-      block: true,
-      reason: `⛔ Mandatory skill not loaded yet: read ${workflowPath} (team-workflow) first before editing, creating tasks, or delegating work.`,
-    });
+    assert.match(oneRemaining?.reason, /not loaded yet: team-workflow\./);
 
     emit("tool_call", { toolName: "read", toolCallId: "rc-2", input: { path: workflowPath } }, { cwd });
     emit("tool_result", { toolName: "read", toolCallId: "rc-2", input: { path: workflowPath }, isError: false }, { cwd });

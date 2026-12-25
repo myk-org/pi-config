@@ -146,6 +146,10 @@ require-before-work: pr
   skill's full instructions (across one or more reads) before unlocking, and failed or errored `read`
   calls never unlock the gate.
 
+- **Text comes with the refusal:** the first refused call makes the gate send the full skill text (up to
+  48,000 bytes) as the next message, so no extra turn is spent on reading the file. The gate opens
+  when that message reaches the model. Longer skills must be read with `read`.
+
 ### Exemptions
 
 The gate only restricts work-starting tools and leaves exploration, communication, and self-maintenance
