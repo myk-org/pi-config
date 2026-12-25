@@ -206,6 +206,23 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     }
   });
 
+  it("blocks a link that gives the settings file a second name", async () => {
+    const dir = makeTempDir("pi-bash-policy-link-");
+    const run = async (command: string) => (await evaluateBashPolicy({ command, cwd: dir, ui: null })).action;
+    for (const command of [
+      "ln -s ../pi-config-settings.json .pi/tmp/x",
+      "cd .pi/tmp && ln ../pi-config-settings.json x",
+      "F=.pi/pi-config-settings.json; ln -s $F .pi/tmp/x",
+      "cp -s ../pi-config-settings.json .pi/tmp/x",
+      "cd .pi/tmp && ln -s ../[p]i-[c]onfig-[s]ettings.json x",
+    ]) {
+      assert.equal(await run(command), "block", command);
+    }
+    for (const command of ["ln -s ../a.json .pi/tmp/x", "cp -- .pi/pi-config-settings.json -safety", "ln -s src/*.md docs/"]) {
+      assert.equal(await run(command), "allow", command);
+    }
+  });
+
   it("blocks docker/podman inside containers without referencing removed docker-safe and allows them outside", async () => {
     const dir = makeTempDir("pi-bash-policy-ctr-");
     for (const command of ["docker ps", "podman ps"]) {
