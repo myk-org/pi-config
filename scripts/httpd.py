@@ -9,6 +9,7 @@ import functools
 import http.server
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -27,6 +28,9 @@ def serve(directory: str, bind: str) -> None:
             last_used = time.monotonic()
             super().handle()
 
+        def log_message(self, *_args: object) -> None:
+            """Nobody reads a request log, and its hidden file would grow while the server runs."""
+
     # Threads: a browser opens spare connections, and one of them would block a single-threaded server.
     server = http.server.ThreadingHTTPServer((bind, 0), functools.partial(Handler, directory=directory))
 
@@ -42,18 +46,22 @@ def serve(directory: str, bind: str) -> None:
 
 def start(target: Path, bind: str) -> str:
     """Start the server in the background and return the URL of ``target``."""
-    directory = target if target.is_dir() else target.parent
-    process = subprocess.Popen(
-        [sys.executable, __file__, str(directory), "--bind", bind, "--foreground"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        start_new_session=True,
-    )
-    port = process.stdout.readline().strip() if process.stdout else ""
-    if not port:
-        raise RuntimeError(f"the preview server did not start (exit code {process.wait()})")
+    # A file, not a pipe: a full pipe that nobody reads would block the running server.
+    with tempfile.TemporaryFile("w+") as errors:
+        process = subprocess.Popen(
+            [sys.executable, __file__, str(target), "--bind", bind, "--foreground"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=errors,
+            text=True,
+            start_new_session=True,
+        )
+        port = process.stdout.readline().strip() if process.stdout else ""
+        if not port:
+            process.wait()
+            errors.seek(0)
+            reason = errors.read().strip().splitlines() or [f"exit code {process.returncode}"]
+            raise RuntimeError(f"the preview server did not start: {reason[-1]}")
     return f"http://localhost:{port}/{'' if target.is_dir() else quote(target.name)}"
 
 
@@ -67,7 +75,7 @@ def main() -> None:
     if not target.exists():
         parser.error(f"{args.target} does not exist")
     if args.foreground:
-        serve(str(target), args.bind)
+        serve(str(target if target.is_dir() else target.parent), args.bind)
         return
     try:
         print(start(target, args.bind))

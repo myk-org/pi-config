@@ -3156,7 +3156,6 @@ function replaceSafeCommandSubstsInParts(
   activeCwd: string,
   boundaryRoot: string,
   homeDir: string,
-  env: NodeJS.ProcessEnv,
 ): { parts: TokenPart[]; replaced: boolean } {
   let replaced = false;
   const out: TokenPart[] = [];
@@ -4861,7 +4860,6 @@ export function scanBashOutsideCwdTargets(
           activeCwd,
           boundaryRoot,
           homeDir,
-          env,
         );
         if (subRes.replaced) {
           effectiveParts = subRes.parts;
