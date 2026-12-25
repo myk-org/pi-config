@@ -15989,12 +15989,18 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
           return "settings";
         }
         // A link gives the settings file a second name, and a later write to that name looks harmless.
+        const args = expandedTokens.slice(effectiveCmdIdx + 1);
+        const options = args.includes("--") ? args.slice(0, args.indexOf("--")) : args;
         const createsLink =
           cmdWord === "ln" ||
           cmdWord === "link" ||
-          (cmdWord === "cp" &&
-            expandedTokens.slice(effectiveCmdIdx + 1).some((t) => /^(?:-[a-zA-Z]*[sl]|--(?:symbolic-)?link$)/.test(t)));
-        if (mentionsSettingsPath && createsLink) return "settings";
+          (cmdWord === "cp" && options.some((t) => /^(?:-[a-zA-Z]*[sl][a-zA-Z]*|--(?:symbolic-)?link)$/.test(t)));
+        // The shell expands a pattern such as `../[p]i-config*` after this check.
+        const patternHitsSettings = (arg: string): boolean =>
+          /[*?[{]/.test(basename(arg)) &&
+          /\.pi\b|\.\.\//.test(defragFull) &&
+          allowlistGlobToRegExp(basename(arg).replace(/\[[^\]]*\]|\{[^}]*\}|\?/g, "*")).test("pi-config-settings.json");
+        if (createsLink && (mentionsSettingsPath || args.some(patternHitsSettings))) return "settings";
         // Fail closed when a shell redirect (`>` / `>>` / `tee` / `sponge`) writes via `.pi/`
         // traversal, any dynamic/glob path under `.pi/` (except direct non-settings `.pi/tmp/*.log`
         // log targets when no fragment var is armed), parameter transformation on a `.pi` path var,
