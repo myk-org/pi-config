@@ -80,6 +80,7 @@ import {
   type CompactCustomMessage,
   type CompactMessageRenderOptions,
 } from "../shared/compact-message-renderer.js";
+import { clampTo, tolerantArgs } from "../shared/tool-args.js";
 import { isCronNoopOutput } from "./cron-store.js";
 
 // ── Constants ────────────────────────────────────────────────────────────
@@ -2778,6 +2779,7 @@ export function registerAsyncAgents(
     annotations: READ_ONLY_LOCAL_ANNOTATIONS,
     description:
       "List running and recent async/sync subagent jobs (ID, name, agent, status, elapsed time, current tool), or pass id to inspect a specific job's metadata and recent output tail (equivalent to /async).",
+    prepareArguments: tolerantArgs({ values: { max_chars: clampTo(200, 20000) } }),
     parameters: Type.Object({
       id: Type.Optional(Type.String({
         description: "Optional job ID (exact or unique prefix) to inspect a single job's details and output tail.",

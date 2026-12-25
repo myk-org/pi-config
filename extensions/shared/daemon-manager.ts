@@ -19,6 +19,7 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createLogger, type Logger } from "./logger.js";
+import { tolerantArgs } from "./tool-args.js";
 import { TOOL_NAMESPACES } from "./tool-namespaces.js";
 import { findJitiPath } from "./find-jiti.js";
 import { resolvePackageRoot } from "./package-root.js";
@@ -522,6 +523,7 @@ export function registerDaemonManageTool(pi: ExtensionAPI): void {
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     description:
       "Inspect or control local pi-config background daemons (pidash web dashboard, pidiff diff viewer, statuspage PR dashboard, or pi-ws control-plane hub): status, start, stop, or restart (equivalent to /pidash, /pidiff, /statuspage, and /pi-ws).",
+    prepareArguments: tolerantArgs({ aliases: { name: ["daemon"] } }),
     parameters: Type.Object({
       name: Type.Union(
         [Type.Literal("pidash"), Type.Literal("pidiff"), Type.Literal("statuspage"), Type.Literal("pi-ws")],

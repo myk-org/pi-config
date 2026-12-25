@@ -89,6 +89,7 @@ import {
 	getWidgetMode,
 	type WidgetModeChangedEvent,
 } from "../shared/widget-visibility.js";
+import { tolerantArgs, wordsTo } from "../shared/tool-args.js";
 
 // ━━ Constants ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -5635,6 +5636,10 @@ Do not respond to this message.`;
 			"- `steer=true`: inject into peer's IN-FLIGHT turn for course correction only (acked, never separately answered; cap 5/turn, excess queues). Do not steer idle peers or multi-part briefs.\n" +
 			"- `priority=true`: jump peer's queued backlog for urgent messages.\n\n" +
 			"⚠️ DO NOT call this to REPLY to a `[from <peer>]` inbound — your final assistant text auto-sends as the reply.",
+		prepareArguments: tolerantArgs({
+			aliases: { prompt: ["message"] },
+			values: { priority: wordsTo({ urgent: true, high: true, true: true, normal: false, low: false, false: false }) },
+		}),
 		parameters: Type.Object({
 			target: Type.String({ description: "Peer name (this project preferred; falls back across projects) or session_id (global)." }),
 			prompt: Type.String({ description: "Prompt to send." }),
@@ -6184,6 +6189,8 @@ Do not respond to this message.`;
 		annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
 		description:
 			"Inspect or kill messages in THIS session's own inbound coms queue (equivalent to /coms → q). Use action='list' to view processing and pending inbound messages, or action='kill' with msg_id to cancel one and notify the sender.",
+		prepareArguments: (args: any) =>
+			args && typeof args === "object" && args.action === undefined && args.msg_id === undefined ? { ...args, action: "list" } : args,
 		parameters: Type.Object({
 			action: Type.Union([Type.Literal("list"), Type.Literal("kill")], {
 				description: "'list' to view this session's inbound coms queue; 'kill' to cancel a queued message by msg_id.",

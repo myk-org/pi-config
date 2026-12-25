@@ -8,6 +8,7 @@ import { Text, type Component } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { extractMessageText } from "../shared/compact-message-renderer.js";
 import { createLogger } from "../shared/logger.js";
+import { tolerantArgs } from "../shared/tool-args.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 import { buildPreviewTooltipContent, wrapHoverPreview } from "../shared/tui-tooltip.js";
 import type { TaskStore } from "./task-store.js";
@@ -164,6 +165,7 @@ export function registerTaskTools(
 		namespace: TOOL_NAMESPACES.tasks,
 		annotations: READ_ONLY_LOCAL_ANNOTATIONS,
 		description: `Retrieve full task details by ID: description, status, \`blocks\`/\`blockedBy\`, timeline, metadata, plus \`completedBy\` and \`completionNote\` (read these back after an owner completion). Verify \`blockedBy\` is empty before starting work.`,
+		prepareArguments: tolerantArgs({ aliases: { taskId: ["id"] } }),
 		parameters: Type.Object({
 			taskId: Type.String({ description: "The ID of the task to retrieve" }),
 		}),
@@ -214,6 +216,7 @@ export function registerTaskTools(
 - Returns remaining open tasks (call \`TaskList\` only when full board state is unknown); use \`TaskGet\` when full details are needed.
 - Mark \`in_progress\` BEFORE starting work; mark \`completed\` ONLY when fully done with tests passing and no unresolved blockers.
 - \`metadata\` merges keys (set \`null\` to delete); \`addBlocks\`/\`addBlockedBy\` add dependencies.`,
+		prepareArguments: tolerantArgs({ aliases: { taskId: ["id"] } }),
 		parameters: Type.Object({
 			taskId: Type.String({ description: "The ID of the task to update" }),
 			status: Type.Optional(Type.Unsafe({ type: "string", enum: ["pending", "in_progress", "completed", "deleted"], description: "New status for the task" })),
