@@ -1,5 +1,54 @@
 # Changelog
 
+## [8.16.0] - 2026-12-25
+
+- **Model Tiers** — List models for hard, simple and mechanical work in `high_tier_models`,
+  `low_tier_models` and `free_tier_models`. Every bundled agent has a tier, so the kind of work
+  decides which model runs. A model that fails before any output hands over to the next one. An
+  entry in `agent_overrides` still wins, and without lists nothing changes (#2158).
+- **Claude Plan Limits** — Sessions on a `claude-sdk` model show the plan limits and reset times in
+  the TUI and PiDash. No model call is used for it (#2142).
+- **Backup Model Pickers** — Choose `backup_models` with the provider and model pickers in
+  `/pi-config-settings` (#2128).
+- **Fewer, Better Tests** — The bundled `test-driven-development` skill and the `test-automator`
+  agent now write few tests that catch real bugs. Strict TDD is still there when you ask for it
+  (#2146).
+- **Session Ownership** — A sandboxed peer can no longer register the session of another peer that
+  is still connected (#2165).
+- **Settings Protection** — Links to the protected settings file are blocked, like direct writes
+  (#2153).
+- **`/retro` Reads Sessions Again** — The report has session facts again. Secrets are removed before
+  a model sees them (#2169).
+- **Dreaming** — The dream at quit outlives the terminal (#2163). No automatic dream starts in
+  throwaway folders (#2159) or when Pi closes without a saved session (#2167).
+- **After An Update** — Crons and background agents of open sessions keep working (#2119).
+- **Bash Guards** — Valid commands such as loops over a fixed list or `cd` inside `ssh` are no
+  longer blocked (#2145).
+- **Peers** — Cancelling a spawn leaves nothing running, remote peers start on the right commit
+  (#2144) and use your global settings (#2141).
+- **Remote Hub** — The shared hub token is always accepted (#2130), and sessions always reach the
+  PiDash of the hub (#2143).
+- **Status Page** — Repositories on other machines are no longer mixed up with local folders of the
+  same name (#2147).
+- **Images** — An image that left the context is sent again when it is read again (#2131).
+- **Repository Lookups** — A temporary `git` or `gh` failure is no longer remembered for the whole
+  session (#2121).
+- **Project Settings In The Home Folder** — The message now explains why they are refused (#2133).
+- **Fewer Turns** — `git`, `gh` and waits with a limit run directly, and an agent runs in the
+  background only by choice. `sync_agent_max_seconds` is gone (#2152).
+- **Tasks Only When They Help** — No timed task reminders in interactive sessions (#2155).
+- **Earlier Compaction** — New setting `auto_compact_threshold_tokens` (200,000). Reads are no
+  longer blocked for Trail (#2157).
+- **Removed Background Learners** — The efficiency collector with `/optimize`, skill suggestions,
+  memory promotions and automatic retrospectives are gone. Memory, dreaming and `/retro` stay
+  (#2161).
+- **Removed Context Trimming** — It made the next request miss the prompt cache. Compaction does
+  this job (#2125).
+- **Removed Unused Code** — Including the settings `coms_entry_grace_period_ms` and
+  `coms_probe_timeout_ms`, which did nothing (#2169).
+- **Old Settings** — Settings that no longer exist are ignored, so your settings files keep
+  working.
+
 ## [8.15.0] - 2026-12-24
 
 - **Built-In Claude Plan Provider** — The `claude-sdk` provider is now part of pi-config, so there is
