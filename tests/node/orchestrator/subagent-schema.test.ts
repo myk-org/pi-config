@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { registerAskUser } from "../../../extensions/orchestrator/ask-user.js";
-import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
-import { checkSyncLimit, registerSubagentTool } from "../../../extensions/orchestrator/subagent-tool.js";
+import { registerSubagentTool } from "../../../extensions/orchestrator/subagent-tool.js";
 import { withSubagentChildEnv, withSupervisedComsPeerEnv } from "../helpers/subagent-env.js";
 
 function registerTools() {
@@ -32,7 +31,6 @@ function registerTools() {
 
 describe("subagent & ask_user tool schemas (#1160)", () => {
 	it("keeps the safe defaults and a short prompt", () => {
-		const expectedLimit = checkSyncLimit(0, process.cwd()).limit;
 		const { subagentTool, askUserTool } = registerTools();
 
 		assert.ok(subagentTool);
@@ -46,15 +44,13 @@ describe("subagent & ask_user tool schemas (#1160)", () => {
 		assert.equal(subProps.fireAndForget.default, false);
 		assert.equal(subProps.persistSession.default, undefined);
 
-		// Verify trimmed prose stays compact while reflecting configured sync limit and no-polling rule
+		// Verify trimmed prose stays compact and keeps the no-polling rule
 		const subagentText = [
 			subagentTool.description,
 			...(subagentTool.promptGuidelines ?? []),
 			...Object.values(subProps).map((p: any) => String(p.description ?? "")),
 		].join("\n");
 		assert.ok(subagentText.length < 1500, `Expected compact subagent schema text, got ${subagentText.length} chars`);
-		assert.match(subagentTool.promptGuidelines.join("\n"), new RegExp(`>=\\s*${expectedLimit}s\\b`));
-		assert.match(subProps.estimatedSeconds.description, new RegExp(`>=\\s*${expectedLimit}s\\b`));
 		assert.match(subagentText, /sleep\/poll|poll/i);
 
 		// ask_user compact prose
@@ -63,21 +59,5 @@ describe("subagent & ask_user tool schemas (#1160)", () => {
 			...(askUserTool.promptGuidelines ?? []),
 		].join("\n");
 		assert.ok(askText.length < 300, `Expected compact ask_user text, got ${askText.length} chars`);
-	});
-
-	it("reflects custom sync_agent_max_seconds setting in schema and guidelines", () => {
-		const prev = process.env.PI_SYNC_AGENT_MAX_SECONDS;
-		process.env.PI_SYNC_AGENT_MAX_SECONDS = "45";
-		clearSettingsCache();
-		try {
-			const { subagentTool } = registerTools();
-			assert.ok(subagentTool);
-			assert.match(subagentTool.promptGuidelines.join("\n"), />=\s*45s\b/);
-			assert.match(subagentTool.parameters.properties.estimatedSeconds.description, />=\s*45s\b/);
-		} finally {
-			if (prev === undefined) delete process.env.PI_SYNC_AGENT_MAX_SECONDS;
-			else process.env.PI_SYNC_AGENT_MAX_SECONDS = prev;
-			clearSettingsCache();
-		}
 	});
 });

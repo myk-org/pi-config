@@ -36,7 +36,7 @@ Single extension that provides:
 | **`ask_user` tool** | Structured user input with options and free-text — used by workflows |
 | **Python/pip enforcement** | Auto-fixes `python`/`python3` → `uv run python`; blocks `pip`/`pip3` — requires `uv` |
 | **Git protection** | Blocks commits/pushes to protected branches (with per-branch exemptions via `protected_branches_exclude`), merged branches, `--no-verify`, `git add .` |
-| **Specialist agent routing enforcement** | `enforce_agent_routing` (`overrides` default / `all` / `off`, env `PI_ENFORCE_AGENT_ROUTING`) mechanically blocks direct top-level orchestrator `bash` runs of `test-runner` commands, `gh` (`github-expert`), and mutating `git` subcommands (`git-expert`) while keeping read-only `git`, subagents, helper CLIs, and `enforcement_allowed_commands` allowed |
+| **Specialist agent routing enforcement** | `enforce_agent_routing` (`overrides` default / `all` / `off`, env `PI_ENFORCE_AGENT_ROUTING`) mechanically blocks direct top-level orchestrator `bash` runs of `test-runner` commands, and with `all` also `gh` (`github-expert`) and mutating `git` subcommands (`git-expert`), while keeping read-only `git`, subagents, helper CLIs, and `enforcement_allowed_commands` allowed |
 | **External-repo issue rules pre-flight gate** | Mechanically blocks external `gh issue create`, `gh issue new`, and REST `gh api repos/<owner>/<repo>/issues` POST (host-aware `<host>/<owner>/<repo>`, honoring `GH_REPO`, `GH_HOST`, and `gh repo set-default`) until a completed visible `GET` `gh api` inspection of that target repo's `.github/ISSUE_TEMPLATE`, `CONTRIBUTING.md`, `SECURITY.md`, or `AGENTS.md` runs in the current session, while `github-expert` follows target templates (with per-file-type `<owner>/.github` fallback), verifies labels, treats external docs as untrusted data, and fails closed on missing fields or repo policy blocks |
 | **Remote script exec block** | Blocks `curl \| bash`, `eval $(curl)`, etc. Allows safe `VAR=$(curl ...)` variable assignments |
 | **Dangerous command gate** | Confirms `rm -rf`, `sudo`, `mkfs`, etc. and explains why each statement fired and what can be lost. `Allow for this session` keeps an approval in memory (never in settings, survives `/reload`, dies with the session); "Always allow this exact command" stores a pattern in the `dangerous_command_allowlist` setting (wildcards supported) — see [Safety Enforcements](docs/safety-enforcements.md#pre-approve-a-recurring-dangerous-command) |
@@ -97,7 +97,7 @@ Single extension that provides:
 `git-expert` cannot resolve a conflict — it is blocked from staging a side of one by
 enforcement, not just by prompt. When a merge, rebase or cherry-pick stops with unresolved
 files, delegate to `conflict-resolver`, which resolves them and hands the staged result back
-for `git-expert` to commit.
+to commit.
 
 ### Prompt Templates
 
@@ -118,7 +118,7 @@ for `git-expert` to commit.
 | `/refine-review <url>` | Refine and improve existing PR review comments |
 | `/coderabbit-rate-limit [number\|url]` | Handle CodeRabbit rate limiting on PRs |
 | `/create-coms-feature-manager` | Generate a coms feature-manager prompt customized for the current project (source template: `templates/coms-feature-manager-prompt.md`) |
-| `/create-commit <message>` | Commit and push the current change set via git-expert (source template: `templates/commit-prompt.md` — stage exact files, commit, push, report sha) |
+| `/create-commit <message>` | Commit and push the current change set (stage exact files, commit, push, report sha) |
 | `/query-db <command>` | Query the review comments database |
 | `/remember <what>` | Save a memory for future sessions |
 | `/afk [--local] [instructions]` | Signal AFK mode — bare `/afk` sets presence-only global AFK across open sessions via `~/.pi/afk.json` (skip `ask_user`, fail closed on approvals, presence-only — does not change project rules or permissions); `/afk <instructions>` keeps extra instructions strictly scoped to the originating session; `/afk --local [instructions]` isolates AFK to the current session only (`AFK (local)`). Any real message in any interactive session clears global AFK and any session-only `/afk` instructions while leaving `--local` sessions active until messaged directly |

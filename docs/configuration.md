@@ -166,7 +166,7 @@ See [Managing Custom Agents](managing-custom-agents.html) for details.
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `enforce_agent_routing` | string (`"off"`, `"overrides"`, `"all"`) | `"overrides"` | `PI_ENFORCE_AGENT_ROUTING` | Mechanically blocks direct top-level orchestrator `bash` invocations for mapped CLI specialists (`test-runner`, `github-expert`, and mutating `git-expert` commands). | `"overrides"` blocks only specialists with a non-null `agent_overrides` entry (provider or model) or whenever `agent_model` is set; `"all"` blocks all mapped CLI specialists regardless of overrides; `"off"` disables mechanical blocking (prompt-only routing). Mutating `git` includes `commit`, `push`, `pull`, `fetch`, `checkout`, `switch`, `merge`, `rebase`, `add`, `reset`, `cherry-pick`, `rm`, `restore`, `revert`, `update-index`, `mv`, `am`, `clean`, and mutating forms of `branch`, `worktree`, `tag`, and `stash`. Read-only `git` commands (`status`, `diff`, `log`, `rev-parse`, `show`, `ls-files`, `branch --show-current`/`-a`/`-l`/`--list`, `worktree list`, `tag -l`/`--list`, `stash list`/`show`), subagent child processes (`PI_SUBAGENT_CHILD=1`), `myk-pi-tools`, `statuspage.py`, `development/deploy-*.sh`, `.dev/deploy-*.sh`, and `enforcement_allowed_commands` entries are never blocked. Note: setting `enforcement_allowed_commands` also restricts memory `run_after` actions to listed commands, so prefer changing `enforce_agent_routing` or `agent_overrides` unless you intentionally want that allowlist. |
+| `enforce_agent_routing` | string (`"off"`, `"overrides"`, `"all"`) | `"overrides"` | `PI_ENFORCE_AGENT_ROUTING` | Mechanically blocks direct top-level orchestrator `bash` invocations for mapped CLI specialists (`test-runner`, and with `"all"` also `github-expert` and mutating `git-expert` commands). | `"overrides"` blocks only `test-runner` commands, and only when `test-runner` has a non-null `agent_overrides` entry (provider or model) or `agent_model` is set — `git` and `gh` commands run directly, because an agent for one short command costs more than the command; `"all"` blocks all mapped CLI specialists regardless of overrides; `"off"` disables mechanical blocking (prompt-only routing). Mutating `git` includes `commit`, `push`, `pull`, `fetch`, `checkout`, `switch`, `merge`, `rebase`, `add`, `reset`, `cherry-pick`, `rm`, `restore`, `revert`, `update-index`, `mv`, `am`, `clean`, and mutating forms of `branch`, `worktree`, `tag`, and `stash`. Read-only `git` commands (`status`, `diff`, `log`, `rev-parse`, `show`, `ls-files`, `branch --show-current`/`-a`/`-l`/`--list`, `worktree list`, `tag -l`/`--list`, `stash list`/`show`), subagent child processes (`PI_SUBAGENT_CHILD=1`), `myk-pi-tools`, `statuspage.py`, `development/deploy-*.sh`, `.dev/deploy-*.sh`, and `enforcement_allowed_commands` entries are never blocked. Note: setting `enforcement_allowed_commands` also restricts memory `run_after` actions to listed commands, so prefer changing `enforce_agent_routing` or `agent_overrides` unless you intentionally want that allowlist. |
 
 ```json
 {
@@ -837,24 +837,6 @@ export PI_INTERNAL_OPERATIONS_MODEL=gpt-5.4
 
 See [Background Memory Consolidation (Dreaming)](background-dreaming.html) for details.
 
-### `sync_agent_max_seconds`
-
-| Parameter | Type | Default | Environment variable | Description | Effect |
-|---|---|---|---|---|---|
-| `sync_agent_max_seconds` | integer `10`-`300` | `60` | `PI_SYNC_AGENT_MAX_SECONDS` | Estimated runtime at which a subagent must be dispatched asynchronously. | A sync `subagent` call whose effective `estimatedSeconds` (single estimate, max parallel estimate, or summed chain estimate) meets or exceeds this limit—or exceeds it with the active overrun penalty—automatically promotes to async when async delivery is supported (and rejects with "Use async: true instead." in non-async/oneshot runtimes). The same limit scales the parallel and chain fan-out timeouts. |
-
-> **Warning:** Only integer values in the range `10`-`300` are accepted. Invalid values fall back to the next resolution layer or the default.
-
-```json
-{
-  "sync_agent_max_seconds": 120
-}
-```
-
-```bash
-export PI_SYNC_AGENT_MAX_SECONDS=120
-```
-
 ### `async_poll_interval_ms`
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
@@ -915,7 +897,7 @@ Every other `log_<module>` key follows the same shape — `log_pidash`, `log_pid
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `enforcement_sleep_threshold_s` | integer `1`-`300` | `60` | `PI_ENFORCEMENT_SLEEP_THRESHOLD_S` | Longest `sleep` allowed in a single foreground command. | A standalone `bash` command sleeping longer than this is blocked with a message pointing at `async: true`. Only enforced when the parent session provider supports async LLM calls. |
+| `enforcement_sleep_threshold_s` | integer `1`-`3600` | `300` | `PI_ENFORCEMENT_SLEEP_THRESHOLD_S` | Longest `sleep` allowed in a single foreground command. | A `bash` command that sleeps longer than this is blocked, and the message shows how to wait with a fixed number of tries. Not applied inside subagents. |
 
 ```json
 {
@@ -931,7 +913,7 @@ export PI_ENFORCEMENT_SLEEP_THRESHOLD_S=30
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `enforcement_loop_sleep_threshold_s` | integer `1`-`300` | `60` | `PI_ENFORCEMENT_LOOP_SLEEP_THRESHOLD_S` | Longest `sleep` allowed inside a `while`/`for`/`until` loop. | A polling loop whose `sleep` exceeds this is blocked, forcing polling and monitoring work into an async subagent instead of tying up the session. Only enforced when the parent session provider supports async LLM calls. |
+| `enforcement_loop_sleep_threshold_s` | integer `1`-`300` | `60` | `PI_ENFORCEMENT_LOOP_SLEEP_THRESHOLD_S` | Longest `sleep` allowed inside a `while`/`until` loop that has no time limit. | An open-ended polling loop whose `sleep` exceeds this is blocked. A loop with a `timeout` on the `bash` call or with a fixed number of tries (`for`) is allowed. Not applied inside subagents. |
 
 ```json
 {

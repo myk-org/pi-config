@@ -48,9 +48,7 @@ Create all 14 tasks upfront via `TaskCreate`, then immediately wire `addBlockedB
 
 ### Phase 0: PR Detection — Task 1
 
-When `enforce_agent_routing` is active, delegate `gh` CLI commands in this workflow (`gh pr view`, `gh api`) to `github-expert` (or run `myk-pi-tools` directly in main bash).
-
-Let `<TARGET>` be the current PR number (via `github-expert` running `gh pr view --json number --jq '.number'`) when raw arguments are empty, otherwise `<cleaned_arguments>`:
+Let `<TARGET>` be the current PR number (`gh pr view --json number --jq '.number'`) when raw arguments are empty, otherwise `<cleaned_arguments>`:
 
 1. Fetch PR metadata:
 
@@ -60,7 +58,7 @@ Let `<TARGET>` be the current PR number (via `github-expert` running `gh pr view
 
    Store all returned fields: `owner`, `repo`, `pr_number`, `author`, `head_sha`, `base_ref`, `title`, `state`, `labels`, `assignees`, `is_fork`, `head_repo`, `body`.
 
-2. Fetch latest commit timestamp via `github-expert` (always query `{owner}/{repo}` — resolves fork PRs via `refs/pull/*/head`):
+2. Fetch latest commit timestamp (always query `{owner}/{repo}` — resolves fork PRs via `refs/pull/*/head`):
 
    ```bash
    gh api /repos/{owner}/{repo}/commits/{head_sha} --jq '.commit.committer.date'
@@ -72,11 +70,10 @@ Let `<TARGET>` be the current PR number (via `github-expert` running `gh pr view
 
 ### Phase 1a: Clone & Checkout PR — Task 2
 
-Delegate to `git-expert`:
-
-> Clone `https://github.com/{owner}/{repo}.git` (depth 50) to `{PROJECT_TMP_DIR}/pr-review-{owner}-{repo}-{pr_number}`.
-> Run `gh pr checkout {pr_number}`, get base branch via `gh pr view {pr_number} --json baseRefName --jq '.baseRefName'`, run `git fetch origin {base_branch} --depth 50`,
-> and report `REVIEW_DIR` and `BASE_BRANCH`.
+Clone `https://github.com/{owner}/{repo}.git` (depth 50) to `{PROJECT_TMP_DIR}/pr-review-{owner}-{repo}-{pr_number}`.
+In that clone (`cd` into it first), run `gh pr checkout {pr_number}`, get base branch via `gh pr view {pr_number} --json baseRefName --jq '.baseRefName'`,
+run `git fetch origin {base_branch} --depth 50`,
+and remember `REVIEW_DIR` (the clone) and `BASE_BRANCH`. `git -C "$REVIEW_DIR" rev-parse HEAD` must be `{head_sha}`.
 
 If clone/checkout fails, fall back to `uvx myk-pi-tools@latest pr diff`.
 
@@ -86,7 +83,7 @@ Auto-complete Task 3 immediately — reviewers read `AGENTS.md` directly from `R
 
 ### Phase 1c: Check Past Review Comments — Task 4
 
-1. Get `{current_github_user}` via `github-expert` (`gh api user --jq '.login'`), then run 3 fetches:
+1. Get `{current_github_user}` (`gh api user --jq '.login'`), then run 3 fetches:
 
    ```bash
    # 1) Our own threads (resolved + unresolved) — used for resolved/unresolved categorization below
@@ -154,7 +151,7 @@ ${PROJECT_TMP_DIR}/resolved-external.json` (upserted by `thread_id`):
    Past comment statuses fold into Phase 4's combined findings (not a separate summary).
 
 6. **Detect `[AUTHOR-QUESTION]` items (MANDATORY):**
-   Scan both (a) `${PROJECT_TMP_DIR}/all-unresolved/` review threads and (b) issue comments fetched via `github-expert` (`gh api /repos/{owner}/{repo}/issues/{pr_number}/comments --paginate`):
+   Scan both (a) `${PROJECT_TMP_DIR}/all-unresolved/` review threads and (b) issue comments (`gh api /repos/{owner}/{repo}/issues/{pr_number}/comments --paginate`):
    - Skip our own comments and bots (Qodo, CodeRabbit, GitHub Actions, dependabot, etc.).
    - Match ONLY explicit `@{current_github_user}` mentions (never `?` or loose heuristics) with NO subsequent reply from `{current_github_user}` (`reply.created_at >
      mention.created_at` — use `created_at` only, never `updated_at`).
@@ -294,7 +291,7 @@ Present ALL findings grouped by severity (`CRITICAL`, `WARNING`, `SUGGESTION`) i
      ```
 
    - **General PR issue comment (no `thread_id`, has `comment_id`):** write raw markdown to `${PROJECT_TMP_DIR}/author-reply-body.md`, encode safely with `jq -Rs '{body:
-     .}'` (never string-interpolate JSON), and delegate the `gh api` post to `github-expert`:
+     .}'` (never string-interpolate JSON), and post it:
 
      ```bash
      cat > ${PROJECT_TMP_DIR}/author-reply-body.md << 'REPLY_EOF'
@@ -332,4 +329,4 @@ uvx myk-pi-tools@latest pr store-pr-review ${PROJECT_TMP_DIR}/pr-review-store.js
 ### Phase 6: Summary & Cleanup — Task 14
 
 Display counts (new posted/skipped, previous re-raised, author questions answered/skipped, total posted) and PR link. Then delete all workflow tasks
-(`TaskUpdate(taskId="N", status="deleted")`) and delegate to `git-expert` to remove `REVIEW_DIR`.
+(`TaskUpdate(taskId="N", status="deleted")`) and remove `REVIEW_DIR`.

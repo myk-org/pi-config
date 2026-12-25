@@ -35,7 +35,7 @@ import {
   unquotedSegments,
   type BashPolicyUi,
 } from "../../../extensions/orchestrator/bash-policy.js";
-import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
+import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.js";
 import { clearLogLevelCache, getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -161,16 +161,44 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
   it("blocks dangerous commands, post-heredoc commits, polling loops, and git identity overrides", async () => {
     const dir = makeTempDir("pi-bash-policy-block-");
     const blockedCases: [string, Parameters<typeof evaluateBashPolicy>[0], RegExp][] = [
-      ["post-heredoc non-git-expert commit", { command: "cat <<'EOF'\nnotes\nEOF\ngit commit -m 'real'", cwd: dir, agentName: "worker" }, /git-expert/],
+      ["post-heredoc non-git-expert commit", { command: "cat <<'EOF'\nnotes\nEOF\ngit commit -m 'real'", cwd: dir, agentName: "worker" }, /caller commits and pushes/],
       ["double-quoted subshell rm", { command: 'echo "checking $(rm -rf /var/tmp/x)"', cwd: dir, ui: null }, /Dangerous command blocked/],
       ["headless dangerous command", { command: "sudo systemctl restart nginx", cwd: dir, ui: null }, /no UI for confirmation/],
       ["long polling sleep loop", { command: "while true; do sleep 65; echo polling; done", cwd: dir }, /Polling loop with sleep 65s blocked/],
+      ["polling loop that limits only one round", { command: "until timeout 30 test -f x; do sleep 65; done", cwd: dir }, /no time limit/],
+      ["endless for loop", { command: "for ((;;)); do sleep 65; done", cwd: dir }, /no time limit/],
+      ["very long blind sleep", { command: "sleep 900", cwd: dir }, /sleep 900s blocked/],
       ["git identity env override", { command: "GIT_AUTHOR_NAME=Bot git commit -m 'forged'", cwd: dir, agentName: "git-expert" }, /Git identity override blocked/],
     ];
     for (const [guard, req, pat] of blockedCases) {
       const res = await evaluateBashPolicy(req);
       assert.equal(res.action, "block", `${guard}: ${req.command}`);
       assert.match(res.reason, pat, `${guard}: ${req.command}`);
+    }
+  });
+
+  it("lets the orchestrator commit on its branch and wait with a time limit", async () => {
+    const dir = makeTempDir("pi-bash-policy-direct-");
+    execFileSync("git", ["init", "-q", "-b", "feat/x", dir], { env: isolatedGitEnv() });
+    writeFileSync(join(dir, "global.json"), JSON.stringify({
+      agent_overrides: { "git-expert": { model: "fast" }, "github-expert": { model: "fast" } },
+    }));
+    setGlobalSettingsPath(join(dir, "global.json"));
+    clearSettingsCache();
+    try {
+      for (const command of [
+        "git add a.ts",
+        "git commit -m 'fix: x'",
+        "git push origin feat/x",
+        "gh pr list",
+        "for i in $(seq 30); do test -f done && break; sleep 90; done",
+      ]) {
+        const res = await evaluateBashPolicy({ command, cwd: dir, agentName: "", isSubagentChild: false, ui: null });
+        assert.equal(res.action, "allow", `${command}: ${"reason" in res ? res.reason : ""}`);
+      }
+    } finally {
+      setGlobalSettingsPath(null);
+      clearSettingsCache();
     }
   });
 
@@ -560,10 +588,10 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     assert.equal(reviewGate.reason, "Review loop incomplete");
   });
 
-  it("blocks non-git-expert commits so no agent can bypass the review-loop commit gate", async () => {
+  it("lets no agent bypass the review-loop commit gate", async () => {
     const featDir = makeTempDir("pi-bash-policy-review-any-");
     initRepo(featDir, "feat/test");
-    for (const agentName of ["worker", undefined]) {
+    for (const [agentName, reason] of [["worker", /caller commits/], [undefined, /Review loop incomplete/]] as const) {
       const reviewGate = await evaluateBashPolicy({
         command: "git commit -m 'unreviewed'",
         cwd: featDir,
@@ -571,7 +599,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
         checkReviewLoopCommit: () => ({ block: true, reason: "Review loop incomplete" }),
       });
       assert.equal(reviewGate.action, "block");
-      assert.match(reviewGate.reason, /git-expert/);
+      assert.match(reviewGate.reason, reason);
     }
   });
 

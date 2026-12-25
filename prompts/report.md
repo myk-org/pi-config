@@ -63,7 +63,7 @@ asking to file.
 ## Step 3 — Search Open & Recently Closed Duplicate Issues
 
 1. Determine the target repository: default to `myk-org/pi-config` for `pi-config` bugs (or the current `remoteRepo` if the user is clearly reporting a bug in another repo).
-2. Delegate to `github-expert` (do not run `gh` directly) to search both open and recently closed issues using 2–3 concise keyword queries:
+2. Search both open and recently closed issues using 2–3 concise keyword queries:
 
    ```bash
    gh issue list --repo <target-repo> --state all --search "<keywords>" --limit 20 --json number,title,state,url,labels,closedAt
@@ -84,4 +84,4 @@ asking to file.
    - `"File new issue in <target-repo>"`
    - `"Comment on existing issue #<N>"` (include only if a duplicate was found)
    - `"Cancel (keep diagnostic bundle only)"`
-3. Only after explicit approval via `ask_user`, delegate creating the issue or posting the comment to `github-expert`, then report the resulting GitHub URL.
+3. Only after explicit approval via `ask_user`, create the issue or post the comment, then report the resulting GitHub URL.

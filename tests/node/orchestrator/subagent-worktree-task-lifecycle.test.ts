@@ -125,7 +125,7 @@ describe("subagent worktree task lifecycle", { concurrency: false }, () => {
     // 1. Sync parallel in two worktrees
     const hPar = createWorktreeHarness();
     try {
-      const runP = hPar.run({ tasks: [{ agent: "worker", task: "A", cwd: hPar.worktreeA, estimatedSeconds: 5, taskId: "1" }, { agent: "worker", task: "B", cwd: hPar.worktreeB, estimatedSeconds: 5, taskId: "2" }] });
+      const runP = hPar.run({ tasks: [{ agent: "worker", task: "A", cwd: hPar.worktreeA, taskId: "1" }, { agent: "worker", task: "B", cwd: hPar.worktreeB, taskId: "2" }] });
       const traces = await hPar.waitForTraces(2);
       assert.deepEqual(hPar.readDiskStatuses(), { "1": "in_progress", "2": "in_progress" });
       assert.deepEqual(new Set(traces.map((t) => t.cwd)), new Set([realpathSync(hPar.worktreeA), realpathSync(hPar.worktreeB)]));
@@ -138,7 +138,7 @@ describe("subagent worktree task lifecycle", { concurrency: false }, () => {
     // 2. Sync chain across two worktrees
     const hCh = createWorktreeHarness();
     try {
-      const runP = hCh.run({ chain: [{ agent: "worker", task: "s1", cwd: hCh.worktreeA, estimatedSeconds: 5, taskId: "1" }, { agent: "worker", task: "s2 {previous}", cwd: hCh.worktreeB, estimatedSeconds: 5, taskId: "2" }] });
+      const runP = hCh.run({ chain: [{ agent: "worker", task: "s1", cwd: hCh.worktreeA, taskId: "1" }, { agent: "worker", task: "s2 {previous}", cwd: hCh.worktreeB, taskId: "2" }] });
       const [t1] = await hCh.waitForTraces(1);
       assert.deepEqual(hCh.readDiskStatuses(), { "1": "in_progress", "2": "pending" });
       hCh.releaseChild(t1.id);
@@ -155,7 +155,7 @@ describe("subagent worktree task lifecycle", { concurrency: false }, () => {
     // 1. Async chain in worktrees
     const hAsync = createWorktreeHarness({ includeSessionGetCwd: false });
     try {
-      assert.ok(!(await hAsync.run({ async: true, chain: [{ agent: "worker", task: "a1", cwd: hAsync.worktreeA, estimatedSeconds: 5, taskId: "1" }, { agent: "worker", task: "a2 {previous}", cwd: hAsync.worktreeB, estimatedSeconds: 5, taskId: "2" }] })).isError);
+      assert.ok(!(await hAsync.run({ async: true, chain: [{ agent: "worker", task: "a1", cwd: hAsync.worktreeA, taskId: "1" }, { agent: "worker", task: "a2 {previous}", cwd: hAsync.worktreeB, taskId: "2" }] })).isError);
       await eventually(() => hAsync.readDiskStatuses()["1"] === "in_progress");
       const j1 = hAsync.asyncApi.getAsyncJobs()[0];
       hAsync.completeAsyncJob(j1.id, "S1");
@@ -168,14 +168,14 @@ describe("subagent worktree task lifecycle", { concurrency: false }, () => {
     // 2. Disk-backed fallback (no live store) + recorded async taskStorePath
     const hDisk = createWorktreeHarness({ publishLiveStore: false });
     try {
-      const syncP = hDisk.run({ agent: "worker", task: "disk", cwd: hDisk.worktreeA, estimatedSeconds: 5, taskId: "1" });
+      const syncP = hDisk.run({ agent: "worker", task: "disk", cwd: hDisk.worktreeA, taskId: "1" });
       await hDisk.waitForTraces(1);
       assert.equal(hDisk.readDiskStatuses()["1"], "in_progress");
       hDisk.releaseAll();
       assert.ok(!(await syncP).isError);
       assert.equal(hDisk.readDiskStatuses()["1"], "completed");
 
-      await hDisk.run({ async: true, agent: "worker", name: "Probe", task: "p", cwd: hDisk.worktreeA, estimatedSeconds: 5, taskId: "2" });
+      await hDisk.run({ async: true, agent: "worker", name: "Probe", task: "p", cwd: hDisk.worktreeA, taskId: "2" });
       assert.equal(hDisk.asyncApi.getAsyncJobs()[0].taskStorePath, join(hDisk.orchestratorCwd, ".pi", "tasks", "tasks-sess-worktree-1102.json"));
     } finally { await hDisk.restore(); }
 
@@ -186,7 +186,7 @@ describe("subagent worktree task lifecycle", { concurrency: false }, () => {
       const wtStore = new TaskStore(wtStorePath);
       wtStore.create("Fallback", "d", { type: "local", origin: "user", session: "sess-worktree-1102", project: hFb.worktreeA });
       wtStore.close();
-      const runP = hFb.run({ agent: "worker", task: "fb", cwd: hFb.worktreeA, estimatedSeconds: 5, taskId: "1" });
+      const runP = hFb.run({ agent: "worker", task: "fb", cwd: hFb.worktreeA, taskId: "1" });
       await hFb.waitForTraces(1);
       assert.equal(JSON.parse(readFileSync(wtStorePath, "utf8")).tasks[0].status, "in_progress");
       hFb.releaseAll();

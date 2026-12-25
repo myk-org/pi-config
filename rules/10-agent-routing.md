@@ -1,7 +1,10 @@
 # Agent Routing
 
 Route by **intent**, not tool (e.g. running Python tests → `test-runner`, writing unit tests → `test-automator`, editing Python prod code even via shell →
-`python-expert`, creating a PR → `github-expert`).
+`python-expert`).
+
+**Run ordinary `git` and `gh` commands yourself** (status, add, commit, push, branch, worktree, view or create a PR or issue). Delegate them only when the work
+needs many steps or a lot of output that you do not need to see.
 
 | Domain / Intent | Agent |
 | --- | --- |
@@ -14,10 +17,10 @@ Route by **intent**, not tool (e.g. running Python tests → `test-runner`, writ
 | Docker | `docker-expert` |
 | Kubernetes / OpenShift | `kubernetes-expert` |
 | Jenkins / CI / Groovy | `jenkins-expert` |
-| Local Git operations *(mutating commands enforced)* | `git-expert` |
-| Git merge/rebase/cherry-pick conflicts *(enforced — `git-expert` blocked)* | `conflict-resolver` |
-| GitHub PRs, issues, releases, workflows *(enforced)* | `github-expert` |
-| Running existing tests / analyzing failures | `test-runner` *(enforced)* |
+| Long or unusual Git work (history repair, many branches) | `git-expert` |
+| Git merge/rebase/cherry-pick conflicts *(`git-expert` is blocked from these)* | `conflict-resolver` |
+| Long GitHub work (many PRs or issues, large logs) | `github-expert` |
+| Running existing tests / analyzing failures | `test-runner` *(enforced when it has its own model)* |
 | Creating or modifying automated unit/integration tests | `test-automator` |
 | Creating real E2E test plans (positive, negative, security, UI/UX, API, CLI) | `e2e-test-planner` |
 | Executing real E2E test plans live | `e2e-test-executor` |

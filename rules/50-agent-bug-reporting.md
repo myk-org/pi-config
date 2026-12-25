@@ -4,6 +4,6 @@ Applies ONLY to bundled agents under `agents/` (not built-in pi agents or extern
 instructions (not runtime failures or user code bugs):
 
 1. Ask first (`ask_user`): `"I found a logic bug in [agent]. Do you want me to create a GitHub issue for this?"` — never auto-create.
-2. If yes, delegate to `github-expert` to file in `myk-org/pi-config` titled `bug(agents): [agent-name] - brief description` with sections: `Agent`, `Bug
+2. If yes, file it in `myk-org/pi-config` titled `bug(agents): [agent-name] - brief description` with sections: `Agent`, `Bug
    Description`, `Expected Behavior`, `Actual Behavior`, `Suggested Fix`, `Impact`, `Context`.
 3. Continue the original task regardless of the answer.

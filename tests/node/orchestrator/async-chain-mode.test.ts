@@ -84,8 +84,8 @@ function asyncHarness() {
 }
 
 const chain = (cwd: string) => [
-  { agent: "worker", task: "step one", cwd, estimatedSeconds: 5, taskId: "-1" },
-  { agent: "worker", task: "step two after {previous}", cwd, estimatedSeconds: 5, taskId: "-1" },
+  { agent: "worker", task: "step one", cwd, taskId: "-1" },
+  { agent: "worker", task: "step two after {previous}", cwd, taskId: "-1" },
 ];
 
 describe("subagent async chain mode, handoff & validation", () => {
@@ -107,8 +107,8 @@ describe("subagent async chain mode, handoff & validation", () => {
       assert.equal((await h.run({ chain: noTask, async: true })).isError, true);
       const noCwd: any[] = chain(h.ctx.cwd); delete noCwd[1].cwd;
       assert.equal((await h.run({ chain: noCwd, async: true })).isError, true);
-      assert.match(h.text(await h.run({ chain: [{ agent: "code-reviewer-quality", task: "r", cwd: h.ctx.cwd, estimatedSeconds: 5 }] })), /only run async/);
-      assert.equal((await h.run({ chain: [{ agent: "code-reviewer-quality", task: "r", cwd: h.ctx.cwd, estimatedSeconds: 5, taskId: "-1" }], async: true })).isError, undefined);
+      assert.match(h.text(await h.run({ chain: [{ agent: "code-reviewer-quality", task: "r", cwd: h.ctx.cwd }] })), /only run async/);
+      assert.equal((await h.run({ chain: [{ agent: "code-reviewer-quality", task: "r", cwd: h.ctx.cwd, taskId: "-1" }], async: true })).isError, undefined);
 
       // Step 1 spawns alone; step 2 substitutes $ literally, caps >32K, discovers step-local agents; final step does not spawn
       const steps = chain(h.ctx.cwd); steps[1].cwd = stepCwd;
@@ -175,8 +175,8 @@ describe("subagent async chain mode, handoff & validation", () => {
         registerSubagentTool({ registerTool(d: any) { tool = d; }, on() {}, sendMessage() {}, events: { on() {}, emit() {} } } as any, h.api.spawnAsyncAgent, h.api.killAsyncAgent);
       });
       await tool.execute("c1", { async: true, confirmProjectAgents: false, chain: [
-        { agent: "worker", task: "s1", cwd: h.cwd, estimatedSeconds: 5, taskId: "-1" },
-        { agent: "worker", task: "s2 {previous}", cwd: stepTwoDir, estimatedSeconds: 5, taskId: "-1" },
+        { agent: "worker", task: "s1", cwd: h.cwd, taskId: "-1" },
+        { agent: "worker", task: "s2 {previous}", cwd: stepTwoDir, taskId: "-1" },
       ] }, new AbortController().signal, () => {}, { cwd: h.cwd, hasUI: false, ui: { theme: { fg: (_: string, v: string) => v }, notify() {}, setWorkingMessage() {}, confirm: async () => true }, sessionManager: { getCwd: () => h.cwd, getSessionId: () => "test" } });
       const chainState = JSON.parse(readFileSync(join(h.projectTmp, h.api.getAsyncJobs()[0].id, "chain.json"), "utf-8"));
       assert.deepEqual(chainState.steps, [{ agent: "worker", task: "s1", cwd: h.cwd, taskId: "-1" }, { agent: "worker", task: "s2 {previous}", cwd: stepTwoDir, taskId: "-1" }]);
@@ -223,13 +223,13 @@ describe("subagent async chain mode, handoff & validation", () => {
       assert.equal(hOk.confirmCalls.length, 0);
 
       // Duplicate project-agent names across two step dirs -> both dirs listed, approval spawns
-      await hOk.run({ chain: [{ agent: "dup-name", task: "1", cwd: dirA, estimatedSeconds: 5, taskId: "-1" }, { agent: "dup-name", task: "2", cwd: dirB, estimatedSeconds: 5, taskId: "-1" }], async: true, taskId: "-1" });
+      await hOk.run({ chain: [{ agent: "dup-name", task: "1", cwd: dirA, taskId: "-1" }, { agent: "dup-name", task: "2", cwd: dirB, taskId: "-1" }], async: true, taskId: "-1" });
       const body = hOk.confirmCalls.map((c) => c.message ?? "").join("\n");
       assert.ok(body.includes(dirA) && body.includes(dirB));
       assert.equal(hOk.spawns.length, 2);
 
       // Declined approval cancels spawn
-      const denied = await hDeny.run({ chain: [{ agent: "worker", task: "1", cwd: hDeny.ctx.cwd, estimatedSeconds: 5, taskId: "-1" }, { agent: "dup-name", task: "2", cwd: dirA, estimatedSeconds: 5, taskId: "-1" }], async: true, taskId: "-1" });
+      const denied = await hDeny.run({ chain: [{ agent: "worker", task: "1", cwd: hDeny.ctx.cwd, taskId: "-1" }, { agent: "dup-name", task: "2", cwd: dirA, taskId: "-1" }], async: true, taskId: "-1" });
       assert.equal(hDeny.spawns.length, 0);
       assert.match(hDeny.text(denied), /Canceled: project-local agents not approved/);
     } finally {

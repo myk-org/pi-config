@@ -126,7 +126,6 @@ Chat routing is optional. A prompt template or any agent can call the `subagent`
 | `agent` | string | — | Agent name from `name:` frontmatter. |
 | `task` | string | — | What the agent should do. |
 | `cwd` | string | session cwd | Directory the agent works in. Point it at the target path for external repos. |
-| `estimatedSeconds` | number | — | Required for sync calls. At `30` or more, the call must use `async: true`. |
 | `async` | boolean | `false` | Runs detached; the result arrives as a follow-up message. |
 | `agentScope` | `"project"`, `"user"`, or `"both"` | `"both"` | Which agent directories to search. |
 | `confirmProjectAgents` | boolean | `true` | Prompt before using a project agent. |

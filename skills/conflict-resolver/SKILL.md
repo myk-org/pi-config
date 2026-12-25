@@ -158,17 +158,17 @@ uv run pytest -q    # or npm test, go test, etc.
 ## Phase 5: Complete
 
 ```bash
-# For merge: stage, then report for git-expert to commit
+# For merge: stage, then report for the caller to commit
 git add <all-resolved-files>
 
-# For rebase: stage, then report for git-expert to continue
+# For rebase: stage, then report for the caller to continue
 git add <all-resolved-files>
 ```
 
-Stage the resolved files, then stop. **Committing is `git-expert`'s job** — a
+Stage the resolved files, then stop. **Committing is the caller's job** — a
 `git commit` here is rejected by the harness, so following the old sequence
 leaves the operation unfinished. Report what you resolved and that it is staged,
-and let the caller delegate the commit or `rebase --continue` to `git-expert`.
+and let the caller commit or run `rebase --continue`.
 
 ## Common Patterns
 

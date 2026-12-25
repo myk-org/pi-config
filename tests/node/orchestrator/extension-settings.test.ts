@@ -610,10 +610,10 @@ describe("Deep settings store — unified schema, cache, and atomic persistence 
 		assert.deepEqual(parseSettingInput("pidash_port", ""), { ok: true, value: undefined });
 
 		// Out-of-range env var falls through to default
-		setEnv("PI_SYNC_AGENT_MAX_SECONDS", "9999");
-		assert.equal(getSetting(tmp, "sync_agent_max_seconds"), 60);
-		setEnv("PI_SYNC_AGENT_MAX_SECONDS", "120");
-		assert.equal(getSetting(tmp, "sync_agent_max_seconds"), 120);
+		setEnv("PI_ASYNC_POLL_INTERVAL_MS", "99999");
+		assert.equal(getSetting(tmp, "async_poll_interval_ms"), 3000);
+		setEnv("PI_ASYNC_POLL_INTERVAL_MS", "5000");
+		assert.equal(getSetting(tmp, "async_poll_interval_ms"), 5000);
 	});
 
 	it("preserves empty strings consistently for non-enum string settings", () => {

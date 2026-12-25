@@ -173,8 +173,8 @@ describe("formatToolCallDetail (#1479)", () => {
     const step2 = `Patch ${"change ".repeat(35)}STEP2_END`;
     const detail = formatToolCallDetail("subagent", {
       chain: [
-        { agent: "debugger", task: step1, cwd: "/repo", estimatedSeconds: 20 },
-        { agent: "ts-expert", task: step2, cwd: "/repo", estimatedSeconds: 25 },
+        { agent: "debugger", task: step1, cwd: "/repo" },
+        { agent: "ts-expert", task: step2, cwd: "/repo" },
       ],
     });
     assert.equal(detail.split("\n")[0], "2 chain steps");
