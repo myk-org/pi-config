@@ -29,7 +29,6 @@ import {
   type TopicInfo,
 } from "./memory-tree.js";
 import { vectorSearch, embedMissing } from "./memory-embeddings.js";
-import { maybePromoteAfterReinforceAsync } from "./memory-promotion.js";
 import {
   addMemoryEntry,
   editMemoryEntry,
@@ -235,23 +234,10 @@ function registerMemoryReinforce(pi: ExtensionAPI): void {
         const scores = loadScores(ctx.cwd);
         const hash = entryHash(entryLine);
         const entry = scores.entries[hash];
-        let promoNote = "";
-        try {
-          const promo = await maybePromoteAfterReinforceAsync(ctx.cwd, entryLine, {
-            decisionCtx: { cwd: ctx.cwd, modelRegistry: (ctx as any)?.modelRegistry, pi },
-          });
-          if (promo && (promo.applied > 0 || promo.queued > 0 || (promo.keptMemoryOnly ?? 0) > 0 || promo.details.length > 0)) {
-            const keptPart = promo.keptMemoryOnly ? `, kept=${promo.keptMemoryOnly}` : "";
-            promoNote = `\nPromotion pass: applied=${promo.applied}, proposed=${promo.queued}${keptPart}` +
-              (promo.details.length ? ` (${promo.details.join("; ")})` : "");
-          }
-        } catch (e: any) {
-          log.debug("memory: promote-after-reinforce failed:", e?.message || e);
-        }
         return {
           content: [{
             type: "text",
-            text: `Reinforced: [${params.category}] ${params.entryText}\nNew evidence count: ${entry?.evidenceCount ?? "?"}, score: ${entry?.score?.toFixed(2) ?? "?"}${promoNote}`,
+            text: `Reinforced: [${params.category}] ${params.entryText}\nNew evidence count: ${entry?.evidenceCount ?? "?"}, score: ${entry?.score?.toFixed(2) ?? "?"}`,
           }],
           details: undefined,
         };
@@ -562,7 +548,7 @@ function registerMemoryConsolidate(pi: ExtensionAPI): void {
     exposure: "deferred",
     namespace: TOOL_NAMESPACES.memory,
     annotations: READ_ONLY_LOCAL_ANNOTATIONS,
-    description: "Group all memories by category for conflict resolution, merging, pruning, and promotion.",
+    description: "Group all memories by category for conflict resolution, merging, and pruning.",
     parameters: Type.Object({}),
     async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
       const cwd = ctx.cwd;
@@ -603,15 +589,9 @@ function registerMemoryConsolidate(pi: ExtensionAPI): void {
       report += `Review the above memories and take ALL of these actions:\n`;
       report += `1. **Identify contradictions** — if two entries conflict, keep the newer/more specific one. Use memory_edit to invalidate the stale one.\n`;
       report += `2. **Merge duplicates** — if entries say the same thing differently, keep the best version. Use memory_edit to update.\n`;
-      report += `3. **Promotion destinations** — append candidates to \`.pi/memory/promotions.md\` with destination:\n`;
-      report += `   \`memory\` | \`skill\` | \`enforcement\` | \`project_rule\` | \`discard\`.\n`;
-      report += `   - skill: suggest /create-skill or note existing .pi/skills/; set skill_created if you write one\n`;
-      report += `   - enforcement: propose trigger/action when mechanical; do not invent run_after\n`;
-      report += `   - project_rule: propose only — NEVER write rules/ or .pi/rules/\n`;
-      report += `   Block format: ### <id> then fields destination, status: proposed, category, text, reason, created\n`;
-      report += `4. **Remove stale** — if entries reference things that no longer exist or apply, use memory_remove.\n`;
-      report += `5. **NEVER touch pinned entries** — they are user-explicit and permanent.\n\n`;
-      report += `*Take actions using memory_edit and memory_remove. Write promotions.md for graduation candidates.*`;
+      report += `3. **Remove stale** — if entries reference things that no longer exist or apply, use memory_remove.\n`;
+      report += `4. **NEVER touch pinned entries** — they are user-explicit and permanent.\n\n`;
+      report += `*Take actions using memory_edit and memory_remove.*`;
 
       return {
         content: [{ type: "text", text: report }],

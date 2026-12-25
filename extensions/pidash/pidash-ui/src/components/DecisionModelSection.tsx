@@ -32,8 +32,6 @@ export interface DecisionModelMemoryTelemetryView {
   standingRejections: number;
   blockedInjectionWrites: number;
   skippedTrivialDreams: number;
-  filteredNoiseProcedures: number;
-  promotionClassifications: number;
 }
 
 export interface DecisionModelStatsView {
@@ -125,8 +123,6 @@ function normalizeMemoryTelemetry(raw: unknown): DecisionModelMemoryTelemetryVie
     standingRejections: int(r.standingRejections),
     blockedInjectionWrites: int(r.blockedInjectionWrites),
     skippedTrivialDreams: int(r.skippedTrivialDreams),
-    filteredNoiseProcedures: int(r.filteredNoiseProcedures),
-    promotionClassifications: int(r.promotionClassifications),
   };
 }
 
@@ -414,21 +410,9 @@ export function DecisionModelSection({
                       </span>
                     </div>
                     <div>
-                      Filtered Procedures:{" "}
-                      <span className="font-mono text-foreground">
-                        {status.stats.memoryTelemetry.filteredNoiseProcedures}
-                      </span>
-                    </div>
-                    <div>
                       Standing Rejected:{" "}
                       <span className="font-mono text-foreground">
                         {status.stats.memoryTelemetry.standingRejections}
-                      </span>
-                    </div>
-                    <div>
-                      Promotions Classified:{" "}
-                      <span className="font-mono text-foreground">
-                        {status.stats.memoryTelemetry.promotionClassifications}
                       </span>
                     </div>
                   </div>

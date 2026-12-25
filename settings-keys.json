@@ -57,13 +57,6 @@
     "strict_digits": true,
     "group": "Review"
   },
-  "pr_retro_on_merge": {
-    "description": "Run a lightweight read-only post-merge PR retrospective (writes .pi/data/retros/pr-<N>.md)",
-    "type": "bool",
-    "env": "PI_PR_RETRO_ON_MERGE",
-    "default": false,
-    "group": "Review"
-  },
   "advisor_enabled": {
     "description": "Enable opt-in background read-only advisor/watchdog model to catch bugs, spec drift, or stuck retry loops (uses extra LLM tokens)",
     "type": "bool",
@@ -138,7 +131,7 @@
     "group": "Memory"
   },
   "review_learning": {
-    "description": "Distill addressed review findings into memory lessons after myk-pi-tools reviews address",
+    "description": "Show addressed review findings again before Pi edits the same files",
     "type": "bool",
     "env": "PI_REVIEW_LEARNING",
     "default": true,

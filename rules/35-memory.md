@@ -1,8 +1,8 @@
 # Project Memory
 
 `memory_*` tools live in the `memory` `codemode` namespace (`session_search` lives in `runtime`; rare admin tools `memory_consolidate`/`memory_dream` are `deferred`;
-all callable via `codemode`, batchable via `Promise.allSettled`). Detailed code-enforced triggers, dreaming, and
-promotion rules load automatically on `memory_*` calls or memory/dream/promotion keywords.
+all callable via `codemode`, batchable via `Promise.allSettled`). Detailed code-enforced triggers and
+dreaming rules load automatically on `memory_*` calls or memory/dream keywords.
 
 ## Proactive Rules (MANDATORY)
 

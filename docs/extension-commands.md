@@ -18,7 +18,6 @@ the internals that are not visible from usage alone.
 | `/review-status [worktree-path]` | `enforcement.ts` | Show review loop state, optionally for a specific worktree |
 | `/async` | `async-agents.ts` + `async-status-ui.ts` | Zero-arg fullscreen overlay: list async agents → live output; `x` kills the focused job (or the whole `Space` multi-selection), `X` kills all running/queued immediately (no confirmation) |
 | `/adopt-skill` | `skill-maintenance.ts` | Zero-arg fullscreen overlay listing all adoptable skills (`maintained` vs `unmarked`) with `Space` multi-select + `a`/`Enter` batch adopt |
-| `/optimize [dismiss <id\|all>]` | `optimize-command.ts` | Review pending Dream efficiency findings (`destination: optimize` in `.pi/memory/promotions.md`) interactively after inspecting target files, or dismiss at zero LLM cost; maintains the TUI footer `⚡N` badge (`3c-optimize`) and registers `memory_optimize_resolve` |
 | `/cron` | `cron.ts` + `cron-store.ts` + `cron-status-ui.ts` | Zero-arg fullscreen overlay (`n` add, `e` edit, `x` delete, `p` pause/resume, `t` toggle persist/session, `f` scope filter `all`/`session`/`persist`, `Space` multi-select, `Enter` detail) |
 | `/pi-config-settings` | `settings-tui.ts` + `settings-tui-helpers.ts` | Zero-arg interactive settings editor overlay (`Tab` switches Project/Global scope) |
 | `/nvim-changed-files` | `nvim.ts` | Send changed files to nvim quickfix |

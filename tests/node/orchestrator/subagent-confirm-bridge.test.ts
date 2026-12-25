@@ -592,7 +592,7 @@ describe("async subagent confirmation bridge gating (#1879)", () => {
     for (const h of hooks.get("session_shutdown") ?? []) h({ reason: "quit" }, ctx);
   });
 
-  it("never attaches bridge credentials for fireAndForget, cron, dream, or pr-retro workers", () => {
+  it("never attaches bridge credentials for fireAndForget, cron, or dream workers", () => {
     const tmpDir = makeTempDir("scb-ws-bg-");
     const { pi, hooks } = createMockPi();
     const { ctx } = createInteractiveCtx(tmpDir, "parent-bg");
@@ -623,7 +623,6 @@ describe("async subagent confirmation bridge gating (#1879)", () => {
     spawnAsyncAgent("worker", "bg", tmpDir, [mkAgent("worker")], { fireAndForget: true });
     spawnAsyncAgent("worker", "cron", tmpDir, [mkAgent("worker")], { usageKind: "cron" });
     spawnAsyncAgent("worker", "dream", tmpDir, [mkAgent("worker")], { usageKind: "dream" });
-    spawnAsyncAgent("pr-retro", "retro", tmpDir, [mkAgent("pr-retro")]);
     assert.equal(issued, 0);
 
     for (const h of hooks.get("session_shutdown") ?? []) h({ reason: "quit" }, ctx);

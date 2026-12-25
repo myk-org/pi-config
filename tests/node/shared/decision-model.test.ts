@@ -1170,8 +1170,6 @@ describe("decision-model timeout, HTTP, auth, and malformed fallback guarantees 
           standingRejections: 2,
           blockedInjectionWrites: 1,
           skippedTrivialDreams: 3,
-          filteredNoiseProcedures: 5,
-          promotionClassifications: 2,
         },
       },
     ]);
@@ -1184,8 +1182,6 @@ describe("decision-model timeout, HTTP, auth, and malformed fallback guarantees 
     assert.equal(combined.memoryTelemetry?.contradictionVerifications, 4);
     assert.equal(combined.memoryTelemetry?.blockedInjectionWrites, 1);
     assert.equal(combined.memoryTelemetry?.skippedTrivialDreams, 3);
-    assert.equal(combined.memoryTelemetry?.filteredNoiseProcedures, 5);
-    assert.equal(combined.memoryTelemetry?.promotionClassifications, 2);
 
     recordDecisionModelMemoryTelemetry("skippedTrivialDreams", fakePi.pi, 2);
     assert.equal(getDecisionModelStats().memoryTelemetry?.skippedTrivialDreams, 2);

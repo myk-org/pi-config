@@ -461,10 +461,9 @@ uvx myk-pi-tools@latest memory status
 - Prints:
   - active topics path,
   - injected topic-entry count,
-  - code-tier enforced-entry count,
-  - proposed promotion-candidate count.
+  - code-tier enforced-entry count.
 - Lists code-tier entries when present.
-- Reads `memory-scores.json` and `promotions.md` from the parent memory directory.
+- Reads `memory-scores.json` from the parent memory directory.
 
 > **Tip:** See [Implementing Command Guards](safety-enforcements.html) for enforcement behavior and [Memory Architecture](memory-architecture.html) for storage and scoring details.
 

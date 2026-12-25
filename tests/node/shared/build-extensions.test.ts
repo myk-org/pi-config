@@ -388,15 +388,6 @@ describe("buildExtensions — real repo build into isolated temp dir (#2042)", (
     );
   });
 
-  it("resolves pr-retro collector script from staged <buildId>/orchestrator/pr-retro.js", async () => {
-    const prRetroMod = (await import(
-      pathToFileURL(path.join(outDir, buildResult.buildId, "orchestrator", "pr-retro.js")).href,
-    )) as { COLLECTOR_SCRIPT_PATH: string };
-    const expectedPrRetroCollector = path.join(stageRoot, "scripts", "pr-retro-collect.mjs");
-    assert.equal(prRetroMod.COLLECTOR_SCRIPT_PATH, expectedPrRetroCollector);
-    assert.ok(fs.existsSync(prRetroMod.COLLECTOR_SCRIPT_PATH));
-  });
-
   it("resolves statuspage server script from staged <buildId>/statuspage/statuspage.js", async () => {
     const statuspageMod = (await import(
       pathToFileURL(path.join(outDir, buildResult.buildId, "statuspage", "statuspage.js")).href,

@@ -69,7 +69,7 @@ Remember that we always use uv run for Python commands in this repo.
 
 The `memory_add` tool takes `category`, `text`, and an optional `pinned` flag, and writes the same topic file the CLI does. Use this when you are already in a session and want to save something without leaving chat.
 
-### 5. Audit memory quality and promotion status
+### 5. Audit memory quality
 
 ```bash
 uvx myk-pi-tools@latest memory status
@@ -79,7 +79,6 @@ This gives you a quick health check of the memory system, including:
 
 - topic-backed memory currently being injected as context
 - code-enforced entries
-- open promotion candidates
 
 Use this when memory feels noisy, when a rule should probably become a hard guard, or when you want to confirm the project is learning from repeated corrections.
 
@@ -121,19 +120,8 @@ Background consolidation helps by:
 - deduplicating similar entries
 - reorganizing topic files
 - preserving pinned entries
-- synthesizing `$0` efficiency findings (`efficiency-candidates.jsonl`) into propose-only `destination: optimize` items in `.pi/memory/promotions.md`
 
 See [Background Memory Consolidation (Dreaming)](background-dreaming.html) and [Configuration & Settings](configuration.html) for details.
-
-### Review efficiency findings with `/optimize`
-
-A zero-LLM metadata collector records oversized (`>15 KB` or truncated), repeatedly failing/polled, and slow (`>120s`) tool invocations — plus best-effort `rtk` project telemetry — into `.pi/memory/efficiency-candidates.jsonl` without rewriting tool outputs or storing secrets/stdout. Dream aggregates recurring waste into propose-only `destination: optimize` entries in `.pi/memory/promotions.md`.
-
-Efficiency findings are never injected into `<project_memory>`, so normal turns pay zero extra tokens. When findings are pending:
-
-- The TUI footer shows a compact `⚡N` badge (hidden when `0`) with a hover/click tooltip.
-- PiDash exposes `pendingOptimizations` and `pendingOptimizationCount` on `GET /api/memory` and renders a collapsible **Efficiency Findings** section in `MemoryPanel` with **Copy**, **Run `/optimize`**, and **Dismiss** actions.
-- Run `/optimize` to verify each referenced file and choose via `ask_user` which optimizations to apply or dismiss, or run `/optimize dismiss <id|all>` to dismiss findings at zero LLM cost.
 
 ### Migrate older memory data into topic files
 
@@ -149,24 +137,17 @@ When you skip a code review finding for a reason that applies more broadly, Pi c
 
 Use this together with your PR workflow, then review the results in later cycles. See [Automating Code Reviews](automating-code-reviews.html) for details.
 
-### Distill addressed review findings into lessons
+### Recall addressed review findings
 
-When `uvx myk-pi-tools@latest reviews address` finishes applying replies, the orchestrator distills the findings that were **addressed** (not skipped) from the review database into compact, chatter-filtered `lesson` candidates in `.pi/memory/learning-candidates.jsonl` — repo-scoped, concrete, capped at five per fire. Conversational reply meta-chatter (for example `"Thanks for the update..."`, `"Finding N is addressed..."`, `"The changes address..."`, `"The extraction improves..."`, `"partially addressed"`) is filtered out at both extraction (`title_extraction.py` / `review-learning.ts`) and recall time so meta-replies never become fake lessons. Each candidate carries finding-id provenance (`reviews.db:<finding-id>;<owner>/<repo>`), and Dream (`dreaming.ts`, Step `3d`) acts as the single synthesizer that consolidates queued review + PR retro candidates into `topics/*.md` (respecting `<20 entries/topic`) and proposes `promotions.md` graduations when mistakes recur across PRs or sessions.
-
-Distillation runs in the background right after the address command completes and never blocks the review flow. It also fires when `uvx myk-pi-tools@latest reviews store-session` completes — the command a Qodo `pr-review-session` loop runs after every review round — so session-reviewed PRs queue candidates the same way. Disable it with `review_learning: false` in your project settings.
+`uvx myk-pi-tools@latest reviews store` / `store-session` save review findings in `.pi/data/reviews.db`, and `reviews address` marks the ones you **addressed**. Conversational replies (for example `"Thanks for the update..."` or `"Finding N is addressed..."`) are filtered out, so they never come back as lessons.
 
 > **MANDATORY COUPLING — reviews DB ↔ review-learning.** The reviews database
-> (`.pi/data/reviews.db`, owned by `uvx myk-pi-tools@latest reviews store` / `store-session`)
-> is the SINGLE SOURCE for review-learning: distillation reads addressed
-> findings from it, and write-time injection queries it per path. Any change to
-> the store path — schema, status vocabulary, a new store entry point — MUST
-> keep `getAddressedComments` / `getLatestReview` (extensions/orchestrator/review-learning.ts)
-> working, and any NEW way of putting rows in the DB MUST trigger or feed
-> distillation. Breaking this coupling silently stops all review learning
-> (it happened once: session-loop PRs #931/#937/#939 stored nothing and taught
-> nothing — issues #942 and this one).
+> is the SINGLE SOURCE for this recall. Any change to the store path — schema,
+> status vocabulary, a new store entry point — MUST keep the lookup in
+> `extensions/orchestrator/review-learning.ts` working. Breaking this coupling
+> silently stops review learning (it happened once, issue #942).
 
-The same lessons come back at **write time**. Three injection surfaces query the review database and the lesson store for the files you are about to touch, ranked by how often each path's findings recurred, and append a bounded `<review-lessons>` block: before a turn starts (paths named in your prompt plus the issue-branch diff go into the system prompt as a section), on the first write or edit to a path discovered mid-run (appended to the tool result, once per path per session), and when a task is dispatched to an eligible specialist subagent (appended to the task text for authoring agents declaring `write` or `edit` and code reviewers `reviewer` / `code-reviewer-*`, skipping ops, read-only, planning, E2E, and meta-review agents such as `git-expert`, `github-expert`, `test-runner`, `scout`, `planner`, `debugger`, `docs-fetcher`, `security-auditor`, `pr-retro`, `e2e-test-planner`, `e2e-test-executor`, and `issue-reviewer-*` before querying SQLite). Every surface is mechanical — no model calls — and omits the block entirely when nothing is relevant, so unaffected runs pay zero tokens. The same `review_learning` setting gates all three.
+Addressed findings come back at **write time**. Three injection surfaces query the review database and the lesson store for the files you are about to touch, ranked by how often each path's findings recurred, and append a bounded `<review-lessons>` block: before a turn starts (paths named in your prompt plus the issue-branch diff go into the system prompt as a section), on the first write or edit to a path discovered mid-run (appended to the tool result, once per path per session), and when a task is dispatched to an eligible specialist subagent (appended to the task text for authoring agents declaring `write` or `edit` and code reviewers `reviewer` / `code-reviewer-*`, skipping ops, read-only, planning, E2E, and meta-review agents such as `git-expert`, `github-expert`, `test-runner`, `scout`, `planner`, `debugger`, `docs-fetcher`, `security-auditor`, `e2e-test-planner`, `e2e-test-executor`, and `issue-reviewer-*` before querying SQLite). Every surface is mechanical — no model calls — and omits the block entirely when nothing is relevant, so unaffected runs pay zero tokens. The same `review_learning` setting gates all three.
 
 Both review-handler modes are covered by the address hook: interactive mode runs `uvx myk-pi-tools@latest reviews address` in Phase 8 directly, and the auto polling loop (`--autorabbit` / `--autoqodo`) replays Phases 2–8 — including address — in the same main session after each poll result returns new comments. The poll worker process itself never calls address (`reviews poll` only fetches and posts status comments via the GitHub API), so the hook sees every address completion in both modes without any special handling.
 

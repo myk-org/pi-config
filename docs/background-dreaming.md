@@ -13,7 +13,6 @@ You should care because it changes what the agent remembers without requiring co
 | Dream worker | Runs a background `worker` agent that reads recent session transcripts and updates memory topic files. | New lessons, preferences, decisions, and completions appear without manual entry. |
 | Rebuild pass | Re-scores and re-organizes memory topic files after dreaming and on a periodic timer. | Memory stays sorted, deduplicated, and ready for prompt injection. |
 | Provenance merge | Merges pending provenance metadata into scored memory records. | Stored memories can keep a link back to their source session. |
-| Promotion pass | Evaluates mature memories for enforcement metadata or queueing into the promotion file. | Repeated patterns can turn into stronger guardrails or skill candidates. |
 
 ### Trigger Points
 
@@ -33,11 +32,10 @@ runs on for the session.
 2. A background `worker` agent is launched with a task focused on memory maintenance.
 3. The worker reads existing topic files under `.pi/memory/topics/`.
 4. The worker scans recent session transcripts and extracts durable knowledge.
-5. The worker may update topic files, create project skill files, and write promotion/provenance sidecars.
+5. The worker may update topic files, create project skill files, and write a provenance sidecar.
 6. When the background job completes, Pi runs follow-up maintenance:
    - `rebuildAndOrganize(...)`
    - `mergeProvenancePending(...)`
-   - `runPromotionPass(...)`
 
 > **Note:** Dreaming runs only in the top-level orchestrator session, not inside spawned subagents.
 
@@ -132,35 +130,6 @@ User-visible effect:
 - Some memories can retain a trace back to where they came from.
 - Provenance helps later tooling explain why a memory exists.
 
-### Promotion Queue
-
-Dreaming and related memory logic can append candidates to `.pi/memory/promotions.md`.
-
-Promotion destinations currently include:
-
-| Destination | Meaning |
-|---|---|
-| `memory` | Keep as regular memory |
-| `skill` | Candidate for a project skill |
-| `enforcement` | Candidate for code-enforced behavior |
-| `project_rule` | Proposed rule only |
-| `discard` | Not worth keeping |
-
-Important promotion thresholds in the current code:
-
-| Promotion type | Evidence threshold |
-|---|---|
-| Enforcement | `3` |
-| Skill | `3` |
-| Project rule | `5` |
-
-User-visible effect:
-
-- Repeated, strong patterns can graduate into stricter behavior.
-- Not everything is auto-applied: project rules remain proposals until a human handles them.
-
-> **Warning:** `project_rule` candidates are not auto-written into rule files. They stay proposed in the promotion queue.
-
 ### Skill Auto-Creation
 
 The dream worker may create project-level skill files under `.pi/skills/<name>/SKILL.md` when it sees a recurring multi-step workflow.
@@ -195,7 +164,6 @@ User-visible effect:
 | The dream icon in the status bar turns from dim to warning-colored | A dream pass is currently running. |
 | Pi starts following a repeated convention without being told again | Dreaming likely turned a repeated correction into stored memory. |
 | New topic entries show up under `.pi/memory/topics/` | The worker extracted durable knowledge from recent sessions. |
-| Promotion candidates appear in `.pi/memory/promotions.md` | A memory has crossed a threshold for stronger handling. |
 | A project skill appears under `.pi/skills/` | Dreaming recognized a repeatable multi-step workflow. |
 
 ### Controls You Can Use
@@ -229,5 +197,4 @@ User-visible effect:
 - See [Curating Project Memory](curating-project-memory.html) for details on manual memory entry and inspection.
 - See [Memory Architecture](memory-architecture.html) for how scores, topic hotness, and prompt injection work.
 - See [Running Background Agents and Scheduled Tasks](async-agents-and-cron.html) for the background execution model used by dreaming.
-- See [Implementing Command Guards](safety-enforcements.html) for how promoted memory can affect enforcement behavior.
 - See [Configuration & Settings](configuration.html) for the settings that control dream frequency and async LLM routing.

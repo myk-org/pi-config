@@ -3,8 +3,7 @@
  * 1. Semantic Contradiction Verifier (memory-contradiction.ts)
  * 2. Standing-Rule & Write-Injection Gate (memory-store.ts)
  * 3. Dreaming Session Quality Pre-Gate (dreaming.ts)
- * 4. Auto Skill Creator / Procedure-Candidate Filter + Auto-Write Injection Scan (skill-maintenance.ts)
- * 5. Memory Promotion Destination Classifier (memory-promotion.ts)
+ * 4. Skill write injection scan (skill-maintenance.ts)
  *
  * Verifies:
  * - decision_model_enabled accept/reject/classify paths
@@ -46,19 +45,10 @@ import {
   registerDreaming,
 } from "../../../extensions/orchestrator/dreaming.js";
 import {
-  classifyAndQueueProcedureCandidate,
-  evaluateProcedureCandidate,
   formatSkillReviewNotice,
-  readProcedureCandidates,
   registerSkillMaintenance,
   scanSkillTextForPromptInjection,
 } from "../../../extensions/orchestrator/skill-maintenance.js";
-import {
-  applySafePromotionsAsync,
-  clearPromotionDecisionCache,
-  scanPromotionCandidatesWithDecision,
-} from "../../../extensions/orchestrator/memory-promotion.js";
-import { loadPromotions } from "../../../extensions/orchestrator/promotion-queue.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const MOCK_PROVIDER = "mock-provider";
@@ -73,7 +63,6 @@ function tempRepo(prefix: string): string {
 }
 
 afterEach(() => {
-  clearPromotionDecisionCache();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     fs.rmSync(dir, { recursive: true, force: true });
@@ -202,20 +191,6 @@ function registerDreamHarness(decisionOpts: ReturnType<ReturnType<typeof makeMoc
   );
   return { tool, spawns: () => spawnCount };
 }
-
-const procedureActionMock = (choice: string) =>
-  makeMockClassifier(() => ({
-    stopReason: "stop",
-    answers: {
-      procedure_action: {
-        type: "choice",
-        choice,
-        probabilities: { create_new_skill: 0.05, update_existing_skill: 0.05, discard_noise: 0.05, [choice]: 0.9 },
-        confidence: 0.9,
-      },
-      prompt_injection: { type: "bool", probability: 0.01 },
-    },
-  }));
 
 // ── 1. Semantic Contradiction Verifier ───────────────────────────────────
 
@@ -639,78 +614,9 @@ describe("3. Dreaming Session Quality Pre-Gate (#1855)", () => {
   });
 });
 
-// ── 4. Auto Skill Creator / Procedure-Candidate Filter ───────────────────
+// ── 4. Skill write injection scan ────────────────────────────────────────
 
-describe("4. Auto Skill Creator & Procedure-Candidate Filter (#1855)", () => {
-  it("classifies procedure candidates (discard_noise, update_existing_skill, create_new_skill) with loaded-skills summary and attribution", async () => {
-    const cwd = tempRepo("dm-skill-proc-");
-    const skillDir = path.join(cwd, ".pi", "skills", "deploy-canary");
-    fs.mkdirSync(skillDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(skillDir, "SKILL.md"),
-      `---\nname: deploy-canary\ndescription: "Roll out canary builds safely"\nskill-maintenance: auto\n---\n# Deploy Canary\n`,
-      "utf-8",
-    );
-
-    const proposal = evaluateProcedureCandidate({
-      title: "Routine PR workflow for issue fix",
-      steps: ["Create branch", "Commit changes", "Open PR and wait for Qodo"],
-    });
-    assert.ok(proposal);
-
-    // (a) discard_noise -> not queued, counter incremented, attribution present
-    const noiseMock = procedureActionMock("discard_noise");
-
-    const noiseOut = await classifyAndQueueProcedureCandidate(cwd, proposal, {
-      decisionCtx: noiseMock.decisionCtx(cwd),
-      decisionOpts: noiseMock.decisionOpts(),
-    });
-    assert.equal(noiseOut.action, "discard_noise");
-    assert.equal(noiseOut.queued, false);
-    assert.ok(noiseOut.message.includes(`[decision-model: ${MOCK_LABEL} · discarded: discard_noise]`));
-    assert.equal(readProcedureCandidates(cwd).length, 0);
-    assert.equal(noiseMock.stats.snapshot().memoryTelemetry?.filteredNoiseProcedures, 1);
-    // Verify loaded skills summary was passed in state
-    const passedSkills = (noiseMock.calls[0]!.state as any).loadedSkills as Array<{ name: string }>;
-    assert.ok(passedSkills.some((s) => s.name === "deploy-canary"));
-
-    // (b) update_existing_skill -> tagged with target skill context
-    const updateProposal = evaluateProcedureCandidate({
-      title: "Update deploy-canary smoke probe timeout",
-      steps: ["Run deploy-canary", "Bump health-check wait", "Verify rollback"],
-    })!;
-    const updateMock = procedureActionMock("update_existing_skill");
-    const updateOut = await classifyAndQueueProcedureCandidate(cwd, updateProposal, {
-      decisionCtx: updateMock.decisionCtx(cwd),
-      decisionOpts: updateMock.decisionOpts(),
-    });
-    assert.equal(updateOut.action, "update_existing_skill");
-    assert.equal(updateOut.queued, true);
-    assert.equal(updateOut.targetSkill, "deploy-canary");
-    assert.ok(updateOut.message.includes(`[decision-model: ${MOCK_LABEL} · update_existing_skill (deploy-canary)]`));
-
-    // (c) create_new_skill -> retained with attribution
-    const novelProposal = evaluateProcedureCandidate({
-      title: "Provision isolated GPU benchmark harness",
-      steps: ["Pin CUDA driver", "Warm cache", "Capture p99 latency profile"],
-    })!;
-    const createMock = procedureActionMock("create_new_skill");
-    const createOut = await classifyAndQueueProcedureCandidate(cwd, novelProposal, {
-      decisionCtx: createMock.decisionCtx(cwd),
-      decisionOpts: createMock.decisionOpts(),
-    });
-    assert.equal(createOut.action, "create_new_skill");
-    assert.equal(createOut.queued, true);
-    assert.ok(createOut.message.includes(`[decision-model: ${MOCK_LABEL} · create_new_skill]`));
-
-    const queuedRecords = readProcedureCandidates(cwd);
-    assert.equal(queuedRecords.length, 2);
-    assert.equal(queuedRecords[0]?.decisionAction, "update_existing_skill");
-    assert.equal(queuedRecords[0]?.targetSkill, "deploy-canary");
-    assert.equal(queuedRecords[1]?.decisionAction, "create_new_skill");
-    assert.ok(queuedRecords[1]?.decisionAttribution?.includes(MOCK_LABEL));
-  });
-
+describe("4. Skill write injection scan (#1855)", () => {
   it("blocks prompt injection before auto-writing a skill via tool_call", async () => {
     await withoutHeadlessEnv(async () => {
       const cwd = tempRepo("dm-skill-write-block-");
@@ -786,120 +692,5 @@ describe("4. Auto Skill Creator & Procedure-Candidate Filter (#1855)", () => {
     assert.equal(longScan.blocked, true);
     assert.ok(chunkMock.calls.length >= 2, "must scan past 6000 chars in chunks");
     assert.ok(longScan.reason?.includes(`[decision-model: ${MOCK_LABEL} · blocked: prompt_injection]`));
-  });
-
-  it("falls back to static procedure queue when decision model errors", async () => {
-    const cwd = tempRepo("dm-skill-proc-fallback-");
-    const errMock = makeMockClassifier(() => ({
-      stopReason: "error",
-      errorMessage: "provider error",
-      answers: {},
-    }));
-    const fallbackProposal = evaluateProcedureCandidate({
-      title: "Fallback workflow candidate",
-      steps: ["One", "Two", "Three"],
-    })!;
-    const fallbackOut = await classifyAndQueueProcedureCandidate(cwd, fallbackProposal, {
-      decisionCtx: errMock.decisionCtx(cwd),
-      decisionOpts: errMock.decisionOpts(),
-    });
-    assert.equal(fallbackOut.action, "queued_static");
-    assert.equal(fallbackOut.queued, true);
-    assert.equal(readProcedureCandidates(cwd).length, 1);
-  });
-});
-
-// ── 5. Memory Promotion Destination Classifier ───────────────────────────
-
-describe("5. Memory Promotion Destination Classifier (#1855)", () => {
-  it("classifies evidenceCount >= 3 into 4-way choice, preserves propose-only & static safety guards, caches results, and attaches attribution", async () => {
-    const cwd = tempRepo("dm-promo-4way-");
-    seedMemory(cwd, "lesson", "Never use `git add .`", { evidenceCount: 3 });
-    seedMemory(cwd, "pattern", "Run canary deploy then verify logs then promote", { evidenceCount: 3 });
-    seedMemory(cwd, "pattern", "Never use `rm -rf /tmp/foo`", { evidenceCount: 3 }); // pattern must NOT auto-enforce!
-    seedMemory(cwd, "lesson", "Every new feature needs documentation updates", { evidenceCount: 5 });
-    seedMemory(cwd, "lesson", "Short convention still below project_rule threshold", { evidenceCount: 3 });
-    seedMemory(cwd, "lesson", "Buildah chown breaks cache mounts on Fedora", { evidenceCount: 3 });
-
-    const mock = makeMockClassifier((call) => {
-      const text = String((call.state as any).text ?? "");
-      let choice = "keep_memory_only";
-      if (text.includes("git add .") || text.includes("rm -rf")) choice = "code_enforcement";
-      else if (text.includes("canary deploy")) choice = "skill";
-      else if (text.includes("documentation updates") || text.includes("Short convention")) choice = "project_rule";
-      return {
-        stopReason: "stop",
-        answers: {
-          promotion_destination: {
-            type: "choice",
-            choice,
-            probabilities: { [choice]: 0.9 },
-            confidence: 0.9,
-          },
-        },
-      };
-    });
-
-    const result = await applySafePromotionsAsync(cwd, {
-      decisionCtx: mock.decisionCtx(cwd),
-      decisionOpts: mock.decisionOpts(),
-    });
-
-    assert.equal(result.applied, 1, "only lesson/mistake/preference code_enforcement with high-confidence trigger auto-applies");
-    assert.equal(result.keptMemoryOnly, 2, "keep_memory_only + project_rule below EVIDENCE_PROJECT_RULE");
-    assert.equal(mock.stats.snapshot().memoryTelemetry?.promotionClassifications, 6);
-
-    // Propose-only contract: NEVER auto-writes rules/ or AGENTS.md
-    assert.equal(fs.existsSync(path.join(cwd, "rules")), false);
-    assert.equal(fs.existsSync(path.join(cwd, ".pi", "rules")), false);
-    assert.equal(fs.existsSync(path.join(cwd, "AGENTS.md")), false);
-
-    // Verify all 4 choices carry attribution tags
-    const allDetails = result.details.join("\n");
-    assert.ok(allDetails.includes(`[decision-model: ${MOCK_LABEL} · code_enforcement]`));
-    assert.ok(allDetails.includes(`[decision-model: ${MOCK_LABEL} · skill]`));
-    assert.ok(allDetails.includes(`[decision-model: ${MOCK_LABEL} · project_rule]`));
-    assert.ok(allDetails.includes(`[decision-model: ${MOCK_LABEL} · keep_memory_only]`));
-
-    const promotions = loadPromotions(cwd);
-    const projRules = promotions.filter((p) => p.destination === "project_rule");
-    assert.equal(projRules.length, 1, "only evidenceCount >= 5 qualifies for project_rule proposal");
-    assert.equal(projRules[0]!.status, "proposed");
-    assert.ok(projRules[0]!.reason.includes(`[decision-model: ${MOCK_LABEL} · project_rule]`));
-
-    // Pattern classified as code_enforcement must stay proposed (never auto-enforced)
-    const patternEnf = promotions.find((p) => p.text.includes("rm -rf"));
-    assert.ok(patternEnf);
-    assert.equal(patternEnf.status, "proposed");
-    assert.equal(patternEnf.trigger, undefined);
-
-    // Second scan on unchanged entries hits memoization cache (0 extra decision calls!)
-    const callsBefore = mock.calls.length;
-    await scanPromotionCandidatesWithDecision(cwd, {
-      decisionCtx: mock.decisionCtx(cwd),
-      decisionOpts: mock.decisionOpts(),
-    });
-    assert.equal(mock.calls.length, callsBefore, "unchanged entries must reuse promotion decision cache");
-  });
-
-  it("falls back cleanly to static inferMechanicalEnforcement on error/timeout", async () => {
-    const cwd = tempRepo("dm-promo-fallback-");
-    seedMemory(cwd, "lesson", "Never use `git add .`", { evidenceCount: 3 });
-
-    const errMock = makeMockClassifier(() => ({
-      stopReason: "error",
-      errorMessage: "network timeout",
-      answers: {},
-    }));
-
-    const scan = await scanPromotionCandidatesWithDecision(cwd, {
-      decisionCtx: errMock.decisionCtx(cwd),
-      decisionOpts: errMock.decisionOpts(),
-    });
-    assert.equal(scan.decisionUsed, false);
-    assert.equal(scan.candidates.length, 1);
-    assert.equal(scan.candidates[0]?.destination, "enforcement");
-    assert.equal(scan.candidates[0]?.trigger, "bash_contains git add .");
-    assert.equal(scan.candidates[0]?.action, "block");
   });
 });

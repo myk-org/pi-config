@@ -73,7 +73,7 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
 - Subagent parent confirmation bridge (`subagent-confirm-bridge.ts`, wired through `index.ts`,
   `subagent-child-spec.ts`, `subagent-tool.ts`, `async-agents.ts`, and `enforcement.ts`): when an
   interactive TUI parent (`hasInteractiveTui(ctx)`) spawns a non-background sync or async subagent
-  (never `fireAndForget`, cron, dream, or `pr-retro`), the parent issues a per-spawn 32-byte hex
+  (never `fireAndForget`, cron, or dream), the parent issues a per-spawn 32-byte hex
   token over a `0o600` local Unix domain socket under its own `.pi/run/` (`0o700` dir, or an
   exclusive randomized `0o700` `mkdtemp` fallback dir when paths exceed `sun_path` limits). Tokens
   are verified via `crypto.timingSafeEqual`, limited to 1 in-flight `select` per token (`busy`),
@@ -176,15 +176,6 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   run in — per-subshell directory stacks, chained `-C` values, conditional `cd`s — and blocks when any is
   conflicted, refusing outright when a Git env var selects the index
 
-- Review-learning address distillation: a `tool_result` watcher in `review-learning.ts` fires on non-error bash
-  results matching `myk-pi-tools reviews address` (`isReviewsAddressCommand`) and distills the addressed findings
-  from `.pi/data/reviews.db` into `lesson` memories with finding-id provenance
-  (`derivedFrom="reviews.db:<id>;<owner>/<repo>"` — re-fires reinforce instead of duplicating, capped at 5 per fire).
-  The **trigger** is code-tier; the **lesson content** is deterministic and model-free (finding-title extraction).
-  Gated by the `review_learning` setting; graceful no-op on missing DB or unparsable remote (log.warn, never
-  throws into the agent loop). Assumes `reviews address` runs in main-session bash — both review-handler modes run
-  Phases 2–8 there; if address ever moves into a poll worker, this goes blind — move the distillation trigger with it
-
 - Review-lesson write-time injection: `before_agent_start` returns a non-displayed `review-lessons-turn-context`
   turn message (`review-learning.ts`, keeping `systemPromptOptions.sections` cache-stable across turns) — path
   extraction is mechanical (prompt path regex + `git diff --name-only main...HEAD`),
@@ -200,7 +191,7 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
 Inventory a project’s code-tier memories:
 
 ```bash
-# Human-readable inventory (code-tier + injected counts + open promotions)
+# Human-readable inventory (code-tier + injected counts)
 uv run myk-pi-tools memory status
 
 # Or raw scores:
@@ -217,18 +208,15 @@ sqlite3 .pi/data/state.db "SELECT payload FROM kv_state WHERE store_key='memory-
 - Situation report sections (preferences, lessons, mistakes, …)
 - Vector / session-history auto-injection
 - Package rules `rules/00-69`, user `~/.pi/agent/rules/70-89`, project `.pi/rules/90-99`
-- Promotion candidates section (open items in `.pi/memory/promotions.md`)
 
 ## Aspirational / propose-only
 
-- `project_rule` promotions — never auto-written into `rules/` or `.pi/rules/`
 - Dream skill suggestions that were not written under `.pi/skills/`
 - Docs that describe desired behavior without a matching hook
 
-## Promotion path into code tier
+## Path into the code tier
 
-1. Live agent adds enforcement via `memory_add(trigger=…, action=…)` when mechanical
-2. Or evidence accumulates → `memory-promotion.ts` auto-applies high-confidence `block`/`warn`
-3. Ambiguous mechanical lessons stay `proposed` in `promotions.md` until filled in
+The live agent adds enforcement with `memory_add(trigger=…, action=…)` when the rule is mechanical. Nothing upgrades an
+existing memory to an enforced one in the background.
 
-See also: `docs/memory-architecture.md` (Promotion queue), `rules/36-memory-reference.md`.
+See also: `docs/memory-architecture.md`, `rules/36-memory-reference.md`.

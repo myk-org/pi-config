@@ -11,7 +11,6 @@ import { registerCron } from "../../../extensions/orchestrator/cron.ts";
 import { registerDreaming } from "../../../extensions/orchestrator/dreaming.ts";
 import { pruneEmbeddings } from "../../../extensions/orchestrator/memory-embeddings.ts";
 import { markNeedsReview, readReviewState } from "../../../extensions/orchestrator/pi-config-review-state.ts";
-import { registerPrRetro } from "../../../extensions/orchestrator/pr-retro.ts";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
 import { createReviewLearning } from "../../../extensions/orchestrator/review-learning.ts";
 import {
@@ -80,7 +79,7 @@ afterEach(() => {
 });
 
 describe("Supervised COMS peer (PI_COMS_SUPERVISED_PEER=1) background/control guards (#1606)", () => {
-  it("detects headless child sessions and skips background hooks (dreaming, pr-retro, cron, review-distillation, statuspage) under PI_COMS_SUPERVISED_PEER=1", async () => {
+  it("detects headless child sessions and skips background hooks (dreaming, cron, statuspage) under PI_COMS_SUPERVISED_PEER=1", async () => {
     assert.equal(isHeadlessChildSession({}), false);
     assert.equal(isHeadlessChildSession({ PI_SUBAGENT_CHILD: "1" }), true);
     assert.equal(isHeadlessChildSession({ PI_COMS_SUPERVISED_PEER: "1" }), true);
@@ -102,29 +101,25 @@ describe("Supervised COMS peer (PI_COMS_SUPERVISED_PEER=1) background/control gu
       assert.equal((await sp.tools.get("daemon_manage").execute("c2", { name: "statuspage", action: "start" }, undefined, undefined, {})).isError, true);
       assert.equal(spawned, false);
 
-      // Dreaming, PR retro, Cron skipped
+      // Dreaming, Cron skipped
       const dr = makeFakePi(); registerDreaming(dr.pi, () => ({ id: "noop" }));
       assert.equal(dr.events.length, 0); assert.equal(dr.tools.size, 0);
-
-      const pr = makeFakePi(); registerPrRetro(pr.pi, () => ({ id: "noop" }), { argv: ["node", "pi"] });
-      assert.equal(pr.events.length, 0);
 
       const cr = makeFakePi(); const cronH = registerCron(cr.pi, () => ({ id: "noop" }));
       assert.equal(cr.events.length, 0); assert.equal(cr.tools.size, 0);
       assert.equal(cronH.setScope("x", "project").ok, false);
     });
 
-    // Review learning keeps recall hook while skipping Part A distillation watcher
+    // Review learning keeps its recall hooks
     const peerEvs = withSupervisedPeerEnv("1", () => { const f = makeFakePi(); createReviewLearning().register(f.pi); return f.events; });
-    const orchEvs = withSupervisedPeerEnv(undefined, () => { const f = makeFakePi(); createReviewLearning().register(f.pi); return f.events; });
     assert.ok(peerEvs.some((e) => e.name === "before_agent_start"));
-    assert.equal(peerEvs.filter((e) => e.name === "tool_result").length, orchEvs.filter((e) => e.name === "tool_result").length - 1);
+    assert.ok(peerEvs.some((e) => e.name === "tool_result"));
 
     // Unset env registers normally
     withSupervisedPeerEnv(undefined, () => {
       const f = makeFakePi();
       registerStatuspage(f.pi); registerDreaming(f.pi, () => ({ id: "noop" }));
-      registerPrRetro(f.pi, () => ({ id: "noop" }), { argv: ["node", "pi"] }); registerCron(f.pi, () => ({ id: "noop" }));
+      registerCron(f.pi, () => ({ id: "noop" }));
       assert.equal(f.commands.has("statuspage") && f.tools.has("memory_dream") && f.tools.has("cron_manage"), true);
     });
   });

@@ -342,8 +342,6 @@ export interface MemoryDecisionModelTelemetry {
   standingRejections: number;
   blockedInjectionWrites: number;
   skippedTrivialDreams: number;
-  filteredNoiseProcedures: number;
-  promotionClassifications: number;
 }
 
 export interface MemoryDecisionModelSummary {
@@ -353,17 +351,6 @@ export interface MemoryDecisionModelSummary {
   telemetry?: MemoryDecisionModelTelemetry;
 }
 
-export interface PendingOptimizationItem {
-  id: string;
-  text: string;
-  targetFile?: string | null;
-  measuredWaste?: string | null;
-  suggestion?: string | null;
-  evidenceCount?: number | null;
-  reason: string;
-  created: string;
-}
-
 export interface MemoryStatus {
   topics: Array<{ name: string; entryCount: number; hotness: number; newestEntry: string }>;
   usagePct: number | null;
@@ -371,8 +358,6 @@ export interface MemoryStatus {
   lint?: MemoryLintSummary | null;
   provenance?: MemoryProvenanceSummary | null;
   decisionModel?: MemoryDecisionModelSummary | null;
-  pendingOptimizations?: PendingOptimizationItem[];
-  pendingOptimizationCount?: number;
   error?: string;
 }
 

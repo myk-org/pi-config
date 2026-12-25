@@ -136,7 +136,6 @@ import {
 import { getMemoryTokenBudget } from "../extensions/orchestrator/situation-report.ts";
 import { canonicalTopicLine, parseTopicLine } from "../extensions/orchestrator/memory-line.ts";
 import { entryHash } from "../extensions/orchestrator/memory-scoring.ts";
-import { parsePromotionsMarkdown } from "../extensions/orchestrator/promotion-queue.ts";
 import type { ReviewState, ReviewSubject } from "../extensions/orchestrator/pi-config-review-state.ts";
 import {
   getApprovalHmacKeyPath,
@@ -310,10 +309,6 @@ function tryRealPath(target: string): string {
   } catch {
     return path.resolve(target);
   }
-}
-
-export function isLoopbackHostHeader(host: string | undefined): boolean {
-  return isValidDaemonHostHeader(host, DEFAULT_BIND_ADDRESS);
 }
 
 function sendJson(res: ServerResponse, statusCode: number, body: unknown, extraHeaders?: Record<string, string>): void {
@@ -2259,55 +2254,6 @@ export function collectMemory(
   const watermarkPath = path.join(memoryDir, ".dream-watermark");
   const lastDreamAt = memoryExists ? readRegularSmallTextFile(watermarkPath, 128) : null;
 
-  const promotionsPath = path.join(memoryDir, "promotions.md");
-  let pendingPromotionsCount = 0;
-  let pendingOptimizations: Array<{
-    id: string;
-    text: string;
-    targetFile: string | null;
-    measuredWaste: string | null;
-    suggestion: string | null;
-    evidenceCount: number | null;
-    reason: string;
-    created: string;
-  }> = [];
-  if (memoryExists && fs.existsSync(promotionsPath)) {
-    try {
-      const content = fs.readFileSync(promotionsPath, "utf8");
-      const proposed = parsePromotionsMarkdown(content).filter((c) => c.status === "proposed");
-      pendingPromotionsCount = proposed.length;
-      pendingOptimizations = proposed
-        .filter((c) => c.destination === "optimize")
-        .map((c) => {
-          let targetFile = c.targetFile ?? null;
-          if ((opts.remoteCaller || opts.nonLoopbackCaller) && targetFile && path.isAbsolute(targetFile)) {
-            const rel = path.relative(mainRoot, targetFile);
-            targetFile = rel && !rel.startsWith("..") && !path.isAbsolute(rel)
-              ? rel
-              : path.basename(targetFile);
-          }
-          return {
-            id: c.id,
-            text: c.text,
-            targetFile,
-            measuredWaste: c.measuredWaste ?? null,
-            suggestion: c.suggestion ?? null,
-            evidenceCount: c.evidenceCount ?? null,
-            reason: c.reason,
-            created: c.createdAt,
-          };
-        });
-    } catch (err: any) {
-      log.warn("memory_promotions_read_failed", { promotionsPath, error: String(err?.message ?? err) });
-    }
-  }
-
-  const learningQueuePath = path.join(memoryDir, "learning-candidates.jsonl");
-  const learningQueueRaw = memoryExists ? readRegularSmallTextFile(learningQueuePath, 256 * 1024) : null;
-  const pendingLearningCandidatesCount = learningQueueRaw
-    ? learningQueueRaw.split("\n").filter((l) => l.trim().length > 0).length
-    : 0;
-
   const decisionModel = deps ? collectDecisionModel(deps, cwd, opts) : null;
 
   return {
@@ -2322,10 +2268,6 @@ export function collectMemory(
       enabled: Boolean(getSetting(cwd, "dream_auto_enable")),
       intervalHours: Number(getSetting(cwd, "dream_interval_hours")),
     },
-    pendingPromotionsCount,
-    pendingOptimizationCount: pendingOptimizations.length,
-    pendingOptimizations,
-    pendingLearningCandidatesCount,
     lastLint,
     provenance,
     ...(decisionModel

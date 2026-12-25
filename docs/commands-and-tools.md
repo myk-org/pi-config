@@ -306,8 +306,8 @@ Project memory, backed by topic files under `.pi/memory/topics/`. See [Memory Ar
 | `memory_add` | Add a new entry; keep it to one specific actionable line (rejects secrets and verifies optional `supportQuote` against real user messages) | `text`, `category`, `pinned` (never decays; only on explicit "remember this"), `trigger` + `action` + `verifier` (turn a memory into a code-enforced rule), `supportQuote` (optional verbatim user quote ≤400 chars) |
 | `memory_edit` | Update, invalidate (supersede), or annotate an entry in place — preserves scoring history, unlike remove+add | `op` (`update` or `invalidate`), `text`, `category`, `newText`, `supersededBy`, `sourceSession`, `derivedFrom`, `informs[]` |
 | `memory_remove` | Delete an entry that is wrong, outdated, or superseded | `text`, `category` |
-| `memory_reinforce` | Bump evidence and last-reinforced time on an existing entry, raising its stability score; may trigger promotion | `entryText` (exact text without category prefix), `category` |
-| `memory_consolidate` | Produce a read-only consolidation report including zero-LLM lint preview counts, contradictions, merge candidates, and promotion suggestions | none |
+| `memory_reinforce` | Bump evidence and last-reinforced time on an existing entry, raising its stability score | `entryText` (exact text without category prefix), `category` |
+| `memory_consolidate` | Produce a read-only consolidation report including zero-LLM lint preview counts, contradictions, and merge candidates | none |
 | `memory_dream` | Inspect background memory dreaming status (including last zero-LLM lint summary), trigger consolidation now, or toggle auto-dreaming for this session | `action` (`status`, `run`, `auto_on`, `auto_off`) |
 
 ### Task* (7 tools)

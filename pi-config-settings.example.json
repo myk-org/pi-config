@@ -7,7 +7,6 @@
   "comment_signature": false,
   "review_loop_enforcement": false,
   "review_loop_max_cycles": 3,
-  "pr_retro_on_merge": false,
   "advisor_enabled": false,
   "advisor_model": "",
   "advisor_interval_turns": 5,

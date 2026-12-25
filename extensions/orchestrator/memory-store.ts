@@ -9,7 +9,6 @@
  *     duplicate, contradiction, and topic-cap guards
  *   - removeMemoryEntry: line removal, cache invalidation, score/id cleanup,
  *     embedding removal, optional tombstone
- *   - markEntryEnforced / applyEnforcementPromotions: atomic score+topic enforcement
  *   - applyEntryProvenance: locked provenance metadata merge
  *   - snapshotTopicLines / isProtectedTopicLine / restoreProtectedTopicLines:
  *     dream-guard snapshot and restore via the canonical topic list
@@ -54,7 +53,6 @@ import {
   calculateStability,
   lifecycleFromScore,
   entryHash,
-  hasEnforcementFields,
   loadScores,
   mutateScores,
   newEntryId,
@@ -351,12 +349,12 @@ export function getMemoryMutationsSince(cwd: string, sinceSeq: number): MemoryMu
   };
 }
 
+// ── Clipped-preview full-entry guard (issue #1414) ────────────────────────
+
 /** Clear in-memory mutation journals (tests). */
 export function clearMemoryMutationJournal(): void {
   mutationJournals.clear();
 }
-
-// ── Clipped-preview full-entry guard (issue #1414) ────────────────────────
 
 const TRAILING_ELLIPSIS_RE = /(?:\.{3}|\u2026)\s*$/;
 
@@ -396,14 +394,6 @@ function isTruncatedPreviewOverwrite(originalText: string, newText: string): boo
   const prefix = newText.replace(TRAILING_ELLIPSIS_RE, "").trim();
   if (prefix.length < 8 || prefix.length >= originalText.length) return false;
   return originalText.toLowerCase().startsWith(prefix.toLowerCase());
-}
-
-export interface EnforcementPromotionInput {
-  category: MemoryCategory;
-  text: string;
-  trigger: EnforcementTrigger;
-  action: EnforcementAction;
-  verifier?: string;
 }
 
 export interface EntryProvenancePatch {
@@ -1926,72 +1916,6 @@ export async function editMemoryEntry(cwd: string, input: EditMemoryInput): Prom
       (editAllowAttribution ? ` ${editAllowAttribution}` : ""),
     ...(editAllowAttribution ? { decisionAttribution: editAllowAttribution } : {}),
   };
-}
-
-// ── Enforcement Promotion Mutations ────────────────────────────────────────
-
-/** Mark `*(enforced)*` (and stable `{#id}` when present in scores) on a topic line. */
-export function markEntryEnforced(
-  cwd: string,
-  category: MemoryCategory,
-  text: string,
-): boolean {
-  const topicName = CATEGORY_TO_TOPIC[category];
-  if (!topicName) return false;
-  const topicPath = join(getProjectMemoryDir(cwd), "topics", `${topicName}.md`);
-  if (!existsSync(topicPath)) return false;
-
-  const content = readFileSync(topicPath, "utf-8");
-  const match = findTopicLine(content, category, text);
-  if (!match) return false;
-  if (match.enforced) return true;
-
-  const scores = loadScores(cwd);
-  const entryId = scores.entries[entryHash(canonicalTopicLine({ category, text }))]?.id;
-  const id = match.id ?? entryId;
-  const lines = content.split("\n");
-  lines[match.index] = formatTopicLine(
-    { category, text, pinned: match.pinned, ...(id ? { id } : {}) },
-    true,
-  );
-  writeTopicFile(topicPath, lines.join("\n"));
-  log.debug("memory_entry_marked_enforced", { category, text: text.slice(0, 80) });
-  return true;
-}
-
-/**
- * Atomically attach enforcement fields to existing unenforced score entries and
- * mark their topic lines `*(enforced)*`. Returns the subset actually applied.
- */
-export function applyEnforcementPromotions(
-  cwd: string,
-  items: readonly EnforcementPromotionInput[],
-): EnforcementPromotionInput[] {
-  if (items.length === 0) return [];
-  const applied: EnforcementPromotionInput[] = [];
-
-  mutateScores(cwd, (latestScores) => {
-    for (const item of items) {
-      const hash = entryHash(canonicalTopicLine({ category: item.category, text: item.text }));
-      const entry = latestScores.entries[hash];
-      if (!entry || hasEnforcementFields(entry)) continue;
-
-      entry.trigger = item.trigger;
-      entry.action = item.action;
-      if (item.verifier) entry.verifier = item.verifier;
-      entry.lifecycle = "active";
-      applied.push(item);
-    }
-    if (applied.length === 0) return SKIP_MUTATE;
-  });
-
-  for (const item of applied) {
-    markEntryEnforced(cwd, item.category, item.text);
-  }
-  if (applied.length > 0) {
-    log.info("memory_enforcement_promotions_applied", { count: applied.length });
-  }
-  return applied;
 }
 
 // ── Provenance Merge Mutation ──────────────────────────────────────────────

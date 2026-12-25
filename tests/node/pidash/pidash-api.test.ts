@@ -14,7 +14,6 @@ import { redactUsageProjectKeyForRemote } from "../../../scripts/ws-hub/usage-re
 import { DISCORD_SLASH_COMMAND_NAMES } from "../../../extensions/pidash/discord-commands.ts";
 import { createDaemonServer } from "../../../scripts/daemon-shared.ts";
 import { createAsyncAgentRegistry, registerPidashSession, type PiClient } from "../../../scripts/pidash-session-state.ts";
-import { ComsRegistry } from "../../../extensions/coms/coms-registry.ts";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
 import { clearTrackedSettingsCache } from "../../../extensions/orchestrator/bash-policy.ts";
 import { entryHash } from "../../../extensions/orchestrator/memory-scoring.ts";
@@ -800,21 +799,6 @@ describe("pidash loopback /api/* surface", () => {
     const line2 = "- [lesson] verify HMAC prefixes";
     fs.writeFileSync(path.join(topicsDir, "lessons.md"), `${line1}\n${line2}\n`, "utf8");
     fs.writeFileSync(path.join(projDir, ".pi", "memory", ".dream-watermark"), "2026-11-28T04:00:00.000Z\n", "utf8");
-    fs.writeFileSync(
-      path.join(projDir, ".pi", "memory", "promotions.md"),
-      [
-        "### promo-1",
-        "- destination: enforcement",
-        "- status: proposed",
-        "- category: lesson",
-        "- text: never run git add .",
-        "- reason: repeated mistake",
-        "- created: 2026-11-28T01:00:00.000Z",
-        "- evidence_count: 3",
-        "",
-      ].join("\n"),
-      "utf8",
-    );
 
     const db = openStateDb(path.join(dataDir, "state.db"));
     db.prepare("INSERT OR REPLACE INTO kv_state (store_key, payload, revision, updated_at) VALUES (?, ?, 1, ?)").run(
@@ -831,7 +815,6 @@ describe("pidash loopback /api/* surface", () => {
 
     const mem = (await invokeRouter(router, { urlPath: `/api/memory?cwd=${encodeURIComponent(projDir)}` })).response.json();
     assert.equal(mem.topics[0].hotness, 3.75);
-    assert.equal(mem.pendingPromotionsCount, 1);
 
     const revCorrupt = (await invokeRouter(router, { urlPath: `/api/review?cwd=${encodeURIComponent(projDir)}` })).response.json();
     assert.equal(revCorrupt.status, "unavailable");
@@ -845,76 +828,6 @@ describe("pidash loopback /api/* surface", () => {
     const revOk = (await invokeRouter(router, { urlPath: `/api/review?cwd=${encodeURIComponent(legacyRevDir)}` })).response.json();
     assert.equal(revOk.status, "clean");
     assert.equal(revOk.lastReviewedSha, "abc1234");
-  });
-
-  it("exposes pendingOptimizations on /api/memory", async () => {
-    const router = createPidashApiRouter(makeBaseDeps(tmpRoot));
-    const projDir = path.join(tmpRoot, "proj-opt-api");
-    fs.mkdirSync(path.join(projDir, ".pi", "memory"), { recursive: true });
-    fs.writeFileSync(
-      path.join(projDir, ".pi", "memory", "promotions.md"),
-      [
-        "### opt111111111",
-        "- destination: optimize",
-        "- status: proposed",
-        "- category: efficiency",
-        "- text: Quiet build script stdout",
-        "- reason: Emits 38 KB per run",
-        "- created: 2026-11-28T05:00:00.000Z",
-        "- evidence_count: 3",
-        "- target_file: scripts/build.sh",
-        "- measured_waste: 38 KB/run (~9.5k tokens)",
-        "- suggestion: Write verbose output to temp log",
-        "",
-        "### opt222222222",
-        "- destination: optimize",
-        "- status: rejected",
-        "- category: efficiency",
-        "- text: Already dismissed item",
-        "- reason: Old",
-        "- created: 2026-11-28T05:00:00.000Z",
-        "",
-      ].join("\n"),
-    );
-
-    const mem = (await invokeRouter(router, { urlPath: `/api/memory?cwd=${encodeURIComponent(projDir)}` })).response.json();
-    assert.equal(mem.pendingOptimizationCount, 1);
-    assert.equal(mem.pendingOptimizations.length, 1);
-    assert.equal(mem.pendingOptimizations[0].id, "opt111111111");
-    assert.equal(mem.pendingOptimizations[0].targetFile, "scripts/build.sh");
-    assert.equal(mem.pendingOptimizations[0].measuredWaste, "38 KB/run (~9.5k tokens)");
-    assert.equal(mem.pendingOptimizations[0].evidenceCount, 3);
-  });
-
-  it("sanitizes absolute targetFile paths on /api/memory for remote callers", async () => {
-    const router = createPidashApiRouter(makeBaseDeps(tmpRoot, { getBind: () => "0.0.0.0" }));
-    const projDir = path.join(tmpRoot, "proj-opt-remote");
-    fs.mkdirSync(path.join(projDir, ".pi", "memory"), { recursive: true });
-    fs.writeFileSync(
-      path.join(projDir, ".pi", "memory", "promotions.md"),
-      [
-        "### opt333333333",
-        "- destination: optimize",
-        "- status: proposed",
-        "- category: efficiency",
-        "- text: Trim verbose script",
-        "- reason: High stdout volume",
-        "- created: 2026-11-28T05:00:00.000Z",
-        "- target_file: /home/secret-user/private/noisy.sh",
-        "",
-      ].join("\n"),
-    );
-
-    const res = await invokeRouter(router, {
-      urlPath: `/api/memory?cwd=${encodeURIComponent(projDir)}`,
-      remoteAddress: "192.168.10.50",
-      host: "192.168.10.198:19190",
-      origin: "http://192.168.10.198:19190",
-    });
-    assert.equal(res.response.statusCode, 200);
-    const mem = res.response.json();
-    assert.equal(mem.pendingOptimizationCount, 1);
-    assert.equal(mem.pendingOptimizations[0].targetFile, "noisy.sh");
   });
 
   it("serves /api/trail (indexed/missing/stale), /api/skills, /api/daemons, /api/security, /api/version, and /api/status", async () => {
@@ -1913,8 +1826,6 @@ describe("pidash loopback /api/* surface", () => {
                 standingRejections: 2,
                 blockedInjectionWrites: 1,
                 skippedTrivialDreams: 2,
-                filteredNoiseProcedures: 5,
-                promotionClassifications: 3,
               },
             },
           },
@@ -1975,8 +1886,6 @@ describe("pidash loopback /api/* surface", () => {
                 standingRejections: 0,
                 blockedInjectionWrites: 1,
                 skippedTrivialDreams: 1,
-                filteredNoiseProcedures: 3,
-                promotionClassifications: 1,
               },
             },
           },
@@ -2037,8 +1946,6 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(dm.memoryTelemetry.contradictionsDetected, 2);
     assert.equal(dm.memoryTelemetry.blockedInjectionWrites, 2);
     assert.equal(dm.memoryTelemetry.skippedTrivialDreams, 3);
-    assert.equal(dm.memoryTelemetry.filteredNoiseProcedures, 8);
-    assert.equal(dm.memoryTelemetry.promotionClassifications, 4);
 
     // /api/memory also surfaces decision-model memory telemetry
     const memRes = await invokeRouter(router, {
@@ -2047,7 +1954,6 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(memRes.response.statusCode, 200);
     const memBody = memRes.response.json();
     assert.equal(memBody.decisionModel.telemetry.skippedTrivialDreams, 3);
-    assert.equal(memBody.decisionModel.telemetry.filteredNoiseProcedures, 8);
     assert.equal(memBody.decisionModel.telemetry.contradictionVerifications, 6);
     assert.equal(memBody.decisionModel.telemetry.blockedInjectionWrites, 2);
 

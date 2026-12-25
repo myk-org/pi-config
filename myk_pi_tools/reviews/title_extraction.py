@@ -38,7 +38,7 @@ _LIST_NUMBER_RE = re.compile(r"^\d+\\?\.\s*")
 # Markdown emphasis/fence chars — underscores are KEPT: identifiers use them.
 _MARKDOWN_CHARS_RE = re.compile(r"[*`#>|]")
 
-# Optional leading "<path>: " prefix on distilled/stored lesson lines.
+# Optional leading "<path>: " prefix on stored lesson lines.
 _LEADING_PATH_PREFIX_RE = re.compile(r"^[\w./-]+\.[A-Za-z0-9]{1,8}:\s+")
 
 # Conversational ack/reply meta-chatter that must never be stored or recalled

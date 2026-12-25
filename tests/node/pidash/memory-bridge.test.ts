@@ -9,8 +9,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import registerOrchestrator from "../../../extensions/orchestrator/index.ts";
-import { appendPromotions, loadPromotions, promotionId } from "../../../extensions/orchestrator/promotion-queue.ts";
-import { dispatchOptimizeCommand } from "../../../extensions/pidash/pidash.ts";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.ts";
 
 function createFakeOrchestratorPi() {
@@ -140,118 +138,5 @@ describe("orchestrator pidash memory bridge (#1843)", () => {
       await fake.shutdown();
       fs.rmSync(dir, { recursive: true, force: true });
     }
-  });
-
-  it("dismisses a single pending optimization via pidash:memory-optimize-dismiss-request", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mem-bridge-opt-one-"));
-    const fake = createFakeOrchestratorPi();
-    try {
-      const id = promotionId("optimize", "efficiency", "Quiet noisy script");
-      appendPromotions(dir, [
-        {
-          id,
-          destination: "optimize",
-          status: "proposed",
-          category: "efficiency",
-          text: "Quiet noisy script",
-          reason: "Emits 30 KB",
-          createdAt: "2026-01-01T00:00:00.000Z",
-        },
-      ]);
-
-      await fake.dispatch("pidash:memory-optimize-dismiss-request", { cwd: dir, id, requestId: "opt-1" });
-
-      const evt = [...fake.emitted].reverse().find((e) => e.channel === "pidash:memory-optimize-dismiss-result");
-      assert.ok(evt);
-      assert.equal(evt!.data.ok, true);
-      assert.equal(evt!.data.dismissed, 1);
-      assert.equal(evt!.data.pendingOptimizationCount, 0);
-      assert.equal(loadPromotions(dir).find((c) => c.id === id)?.status, "rejected");
-      assert.ok(fake.emitted.some((e) => e.channel === "pidash:memory-optimizations-changed"));
-    } finally {
-      await fake.shutdown();
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("dismisses all pending optimizations via pidash:memory-optimize-dismiss-request", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mem-bridge-opt-all-"));
-    const fake = createFakeOrchestratorPi();
-    try {
-      appendPromotions(dir, [
-        {
-          id: promotionId("optimize", "efficiency", "Waste A"),
-          destination: "optimize",
-          status: "proposed",
-          category: "efficiency",
-          text: "Waste A",
-          reason: "Large output",
-          createdAt: "2026-01-01T00:00:00.000Z",
-        },
-        {
-          id: promotionId("optimize", "efficiency", "Waste B"),
-          destination: "optimize",
-          status: "proposed",
-          category: "efficiency",
-          text: "Waste B",
-          reason: "Repeated command",
-          createdAt: "2026-01-01T00:00:00.000Z",
-        },
-      ]);
-
-      await fake.dispatch("pidash:memory-optimize-dismiss-request", { cwd: dir, id: "all", requestId: "opt-all" });
-
-      const evt = [...fake.emitted].reverse().find((e) => e.channel === "pidash:memory-optimize-dismiss-result");
-      assert.ok(evt);
-      assert.equal(evt!.data.ok, true);
-      assert.equal(evt!.data.dismissed, 2);
-      assert.equal(evt!.data.pendingOptimizationCount, 0);
-    } finally {
-      await fake.shutdown();
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("rejects empty id on pidash:memory-optimize-dismiss-request", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mem-bridge-opt-empty-"));
-    const fake = createFakeOrchestratorPi();
-    try {
-      await fake.dispatch("pidash:memory-optimize-dismiss-request", { cwd: dir, id: "", requestId: "opt-empty" });
-      const evt = [...fake.emitted].reverse().find((e) => e.channel === "pidash:memory-optimize-dismiss-result");
-      assert.ok(evt);
-      assert.equal(evt!.data.ok, false);
-      assert.equal(evt!.data.dismissed, 0);
-    } finally {
-      await fake.shutdown();
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("reports failure for unknown id on pidash:memory-optimize-dismiss-request", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mem-bridge-opt-unknown-"));
-    const fake = createFakeOrchestratorPi();
-    try {
-      await fake.dispatch("pidash:memory-optimize-dismiss-request", { cwd: dir, id: "missing12345", requestId: "opt-miss" });
-      const evt = [...fake.emitted].reverse().find((e) => e.channel === "pidash:memory-optimize-dismiss-result");
-      assert.ok(evt);
-      assert.equal(evt!.data.ok, false);
-      assert.equal(evt!.data.dismissed, 0);
-    } finally {
-      await fake.shutdown();
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("dispatches /optimize with expandPromptTemplates enabled via dispatchOptimizeCommand", () => {
-    const calls: Array<{ text: any; opts: any }> = [];
-    const ok = dispatchOptimizeCommand({
-      sendUserMessage(text: any, opts?: any) {
-        calls.push({ text, opts });
-      },
-    });
-    assert.equal(ok, true);
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0]!.text, "/optimize");
-    assert.deepEqual(calls[0]!.opts, { expandPromptTemplates: true, deliverAs: "followUp" });
   });
 });

@@ -2063,8 +2063,7 @@ export function registerAsyncAgents(
       !options?.fireAndForget &&
       !options?.cronTaskId &&
       usageKind !== "cron" &&
-      usageKind !== "dream" &&
-      agentName !== "pr-retro";
+      usageKind !== "dream";
     let issuedConfirmBridge: IssuedConfirmBridgeToken | undefined;
     if (allowConfirmBridge) {
       try {

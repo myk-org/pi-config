@@ -1,7 +1,7 @@
 ---
 alwaysApply: false
 tools: ["memory_*"]
-keywords: ["memory*", "remember", "dream*", "promotion*", "prefer*", "never*", "always*"]
+keywords: ["memory*", "remember", "dream*", "prefer*", "never*", "always*"]
 ---
 # Project Memory — Reference
 
@@ -31,9 +31,7 @@ For mechanical rules ("when X happens, do/block/warn Y"), pass `trigger`, `actio
 - **Actions:** `block` (prevent), `run_after <cmd>` (execute after), `warn` (append warning)
 - **Verifier:** `tool_called <tool> before <command>` (checked at `turn_end`, forces retry on violation)
 
-## Dreaming, Skills & Promotions
+## Dreaming & Skills
 
 - **Dreaming (`memory_dream`):** `memory_dream(action="status"|"run"|"auto_on"|"auto_off")` inspects state, triggers consolidation, or toggles auto-dreaming.
 - **Skills:** save recurring multi-step workflows (3+ steps, repeated 2+ times, or non-obvious commands) via `/create-skill <name>`.
-- **Promotions:** `.pi/memory/promotions.md` graduates recurring lessons (`evidenceCount` ≥ 3 → `skill`/`enforcement`; ≥ 5 → `project_rule`, **propose only —
-  NEVER auto-write `rules/` or `.pi/rules/`**).

@@ -10,9 +10,8 @@ comment when one exists).
 
 COUPLING (see AGENTS.md "Reviews DB ↔ review-learning"): the rows written
 here are the input of extensions/orchestrator/review-learning.ts — addressed
-findings (status='addressed') are distilled into memory lessons. Schema or
-status-vocabulary changes must keep getAddressedComments working, and any
-new store entry point must trigger or feed distillation.
+findings (status='addressed') are shown again when Pi is about to edit the
+same files. Schema or status-vocabulary changes must keep that lookup working.
 
 Unlike `store`, the input JSON is NOT deleted — the session file is the
 loop's own record.
