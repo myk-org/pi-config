@@ -904,17 +904,27 @@ def get_release_info(repo: str | None = None, target: str | None = None, tag_mat
     )
 
 
-def run(repo: str | None = None, target: str | None = None, tag_match: str | None = None) -> None:
+def run(
+    repo: str | None = None,
+    target: str | None = None,
+    tag_match: str | None = None,
+    *,
+    with_commits: bool = True,
+) -> None:
     """Entry point for CLI command.
 
     Args:
         repo: Repository in owner/repo format. If None, detects from git context.
         target: Target branch for release (overrides default branch check).
         tag_match: Glob pattern to filter tags (e.g., 'v2.10.*').
+        with_commits: False leaves the commit list out of the output.
     """
     try:
         info = get_release_info(repo, target=target, tag_match=tag_match)
-        print(json.dumps(info.to_dict(), separators=(",", ":")))
+        payload = info.to_dict()
+        if not with_commits:
+            del payload["commits"]
+        print(json.dumps(payload, separators=(",", ":")))
     except RuntimeError as e:
         print(json.dumps({"error": str(e)}, separators=(",", ":")))
         sys.exit(1)

@@ -20,11 +20,12 @@ def release() -> None:
 @click.option("--repo", help="Repository in owner/repo format")
 @click.option("--target", help="Target branch for release (overrides default branch check)")
 @click.option("--tag-match", help="Glob pattern to filter tags (e.g., 'v2.10.*')")
-def release_info(repo: str | None, target: str | None, tag_match: str | None) -> None:
+@click.option("--no-commits", is_flag=True, help="Leave the commit list out ('release notes' has the entries)")
+def release_info(repo: str | None, target: str | None, tag_match: str | None, *, no_commits: bool) -> None:
     """Fetch release validation info and commits since last tag."""
     from myk_pi_tools.release.info import run as info_run
 
-    info_run(repo, target=target, tag_match=tag_match)
+    info_run(repo, target=target, tag_match=tag_match, with_commits=not no_commits)
 
 
 @release.command("read-hook")
@@ -129,6 +130,21 @@ def release_plan(repo_root: str, force_packages: tuple[str, ...], as_json: bool)
     except Exception:
         log.exception("release plan failed for %s", repo_root)
         raise
+
+
+@release.command("notes")
+@click.option("--version", default=None, help="Use this version instead of the one the commits ask for")
+@click.option("--tag-match", help="Glob pattern to filter tags (e.g., 'v2.10.*'); ignored with a release-map.toml")
+def release_notes(version: str | None, tag_match: str | None) -> None:
+    """Draft the release notes as JSON: next version, entries per pull request, and compare link.
+
+    Read-only. One set of notes per changed package with a release-map.toml,
+    else one for the repository.
+    """
+    log.debug("release notes invoked: version=%s tag_match=%s", version, tag_match)
+    from myk_pi_tools.release.notes import run as notes_run
+
+    notes_run(version=version, tag_match=tag_match)
 
 
 @release.command("bump-version")

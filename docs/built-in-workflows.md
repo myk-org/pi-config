@@ -131,7 +131,7 @@ Creates a GitHub release from commit history and optionally updates version file
 
 | Parameter / Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `[version]` | string | auto-detect bump | Explicit version to release. If omitted, the workflow derives the release level from commit history. |
+| `[version]` | string | auto-detect bump | Explicit version to release. If omitted, `myk-pi-tools release notes` proposes the next version from the commits, and you confirm or change it. |
 | `--auto` | flag | off | Auto-decides version bump(s) from conventional commits and skips the approval prompt in both lockstep and scoped modes. Combinable with `--prerelease`, `--draft`, `--target`, and `--tag-match`; `--dry-run` still previews only, and an explicit `[version]` takes precedence if both are passed. |
 | `--dry-run` | flag | off | Previews the release workflow without creating the release. |
 | `--prerelease` | flag | off | Marks the release as a prerelease. |
@@ -141,7 +141,7 @@ Creates a GitHub release from commit history and optionally updates version file
 
 **Prerequisites:** `uv` (`uvx`), a clean working tree, the correct target branch, and a synced remote.
 
-**Return value / effect:** Validates release state, inspects version files, builds a PR-grouped changelog, optionally bumps versions, and creates the GitHub release.
+**Return value / effect:** Validates release state, inspects version files, drafts a changelog with one entry per pull request (`myk-pi-tools release notes`; the model only rewrites the texts for users), optionally bumps versions, and creates the GitHub release.
 
 ```text
 /release
@@ -166,7 +166,7 @@ dangling, or looping symlinks and non-regular files.
   dangling, or looping symlink, broken `.pi/prompts` parent symlink, non-regular file, or
   unresolvable git root — aborts a real `/release` before version detection, bumping, or
   release creation.
-- **`pre-release.md`** runs after Phase 1 validation and before version detection, with
+- **`pre-release.md`** runs after validation and before version detection, with
   `target_branch`, the repo slug, and the raw `/release` arguments. A failing or rejected
   hook aborts `/release` before any version bump or release creation.
 - **`post-release.md`** runs strictly after GitHub release creation succeeds, in both
@@ -181,7 +181,7 @@ dangling, or looping symlinks and non-regular files.
   prompt. `read-hook` also keeps `--metadata-only` and `--expected-sha256 <sha256>` as
   optional flags.
 - `--dry-run` skips execution and reads, and reports detection status for both hooks even
-  if Phase 1 validations fail or Scoped Phase S2 has nothing to release.
+  if a validation fails or there is nothing to release.
 - Absent hooks leave existing `/release` behavior unchanged.
 
 ## Memory And Skill Commands
