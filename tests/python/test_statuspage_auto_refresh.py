@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import logging
 import os
 import re
+import stat
 import sys
 import threading
 import time
 from http.client import HTTPConnection
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -901,15 +904,21 @@ def test_statuspage_meta_actions_normalizes_shared_chip_css() -> None:
 
 
 def test_broken_settings_file_is_reported_once_until_it_changes(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    settings = tmp_path / "pi-config-settings.json"
-    settings.write_text('{"statuspage_refresh_interval_minutes": ', encoding="utf-8")
-    ar = sp_srv.AutoRefreshManager(settings_dir=tmp_path)
-    for _ in range(3):
-        assert ar.poll_settings() is False
-    assert caplog.text.count("settings_refresh_interval_parse_failed") == 1
+    content = '{"statuspage_refresh_interval_minutes": '
 
-    settings.write_text('{"statuspage_refresh_interval_minutes": 7}', encoding="utf-8")
-    assert ar.poll_settings() is True
-    assert ar.snapshot()["interval_minutes"] == 7
+    def fake_stat(_path: Any) -> SimpleNamespace:
+        return SimpleNamespace(st_mode=stat.S_IFREG, st_size=len(content), st_mtime_ns=1, st_ino=1)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(sp_srv, "os", SimpleNamespace(stat=fake_stat))
+        patched.setattr(Path, "open", lambda *_args, **_kwargs: io.StringIO(content))
+        ar = sp_srv.AutoRefreshManager(settings_dir=Path("/nonexistent"))
+        for _ in range(3):
+            assert ar.poll_settings() is False
+        assert caplog.text.count("settings_refresh_interval_parse_failed") == 1
+
+        content = '{"statuspage_refresh_interval_minutes": 7}'
+        assert ar.poll_settings() is True
+        assert ar.snapshot()["interval_minutes"] == 7
