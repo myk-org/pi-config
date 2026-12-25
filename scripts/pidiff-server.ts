@@ -39,7 +39,13 @@ import { checkHealth } from "../extensions/shared/daemon-manager.ts";
 import { isPidAlive } from "../extensions/shared/file-lock.ts";
 import { normalizeRemoteMachinesList } from "../extensions/shared/remote-machines.ts";
 import { buildRexAttachPlan } from "../extensions/shared/rex-remote.ts";
-import { parseBindArgFromArgv, resolveUiDir } from "./daemon-shared.ts";
+import {
+  parseBindArgFromArgv,
+  parseRequestUrl,
+  rejectInvalidRequestUrl,
+  rejectInvalidUpgradeUrl,
+  resolveUiDir,
+} from "./daemon-shared.ts";
 import {
   createRepoCheckoutMatcher,
   resolveRequestDiffsParams,
@@ -252,6 +258,29 @@ function buildFallbackSession(record: WsHubSessionRecord): { session: PiDiffSess
   };
 }
 
+/**
+ * Session that owns a worktree: one running in it, else one that lists it.
+ * Several sessions can share a folder, and other machines can have the same path, so the
+ * preferred session wins, then sessions on its machine. Falls back to the preferred session.
+ */
+export function findOwningSession<T extends Pick<TrackedSession, "session" | "ownWorktrees">>(
+  entries: readonly T[],
+  worktreePath: string,
+  preferredSessionId?: string | null,
+): T | null {
+  const target = normalizePathSafe(worktreePath);
+  const isTarget = (p: string | undefined) => Boolean(p) && normalizePathSafe(p!) === target;
+  const runsIn = (e: T) => isTarget(e.session.cwd) || isTarget(e.session.canonicalPath);
+  const lists = (e: T) => e.ownWorktrees.some((wt) => isTarget(wt.path) || isTarget(wt.canonicalPath));
+
+  const preferred = preferredSessionId ? entries.find((e) => e.session.sessionId === preferredSessionId) : undefined;
+  if (!preferred) return entries.find(runsIn) ?? entries.find(lists) ?? null;
+  if (runsIn(preferred)) return preferred;
+  const machine = preferred.session.machine ?? "";
+  const near = [preferred, ...entries.filter((e) => e !== preferred && (e.session.machine ?? "") === machine)];
+  return near.find(runsIn) ?? near.find(lists) ?? entries.find(runsIn) ?? entries.find(lists) ?? preferred;
+}
+
 export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Promise<PidiffServerHandle> {
   const requestedPort =
     opts.port !== undefined
@@ -414,31 +443,8 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
     }
   }
 
-  function findOwningSessionForWorktree(worktreePath: string, fallbackSessionId?: string | null): TrackedSession | null {
-    const targetNorm = normalizePathSafe(worktreePath);
-    for (const entry of sessions.values()) {
-      if (
-        normalizePathSafe(entry.session.cwd) === targetNorm ||
-        (entry.session.canonicalPath && normalizePathSafe(entry.session.canonicalPath) === targetNorm)
-      ) {
-        return entry;
-      }
-    }
-    for (const entry of sessions.values()) {
-      if (
-        entry.ownWorktrees.some(
-          (wt) =>
-            normalizePathSafe(wt.path) === targetNorm ||
-            (wt.canonicalPath && normalizePathSafe(wt.canonicalPath) === targetNorm),
-        )
-      ) {
-        return entry;
-      }
-    }
-    if (fallbackSessionId) {
-      return sessions.get(fallbackSessionId) ?? null;
-    }
-    return null;
+  function findOwningSessionForWorktree(worktreePath: string, preferredSessionId: string | null): TrackedSession | null {
+    return findOwningSession([...sessions.values()], worktreePath, preferredSessionId);
   }
 
   async function matchesProjectScope(record: WsHubSessionRecord): Promise<boolean> {
@@ -910,7 +916,11 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
   // ── HTTP Server + Browser-only WebSocket (`/ws/browser`) ──────────
 
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
-    const url = new URL(req.url || "/", `http://localhost:${actualPort}`);
+    const url = parseRequestUrl(req);
+    if (!url) {
+      rejectInvalidRequestUrl(res);
+      return;
+    }
 
     if (req.headers.host && !isValidDaemonHostHeader(req.headers.host, listenAddress)) {
       slog.warn("pidiff_rejected_host_header", { host: req.headers.host });
@@ -1221,7 +1231,11 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
   });
 
   server.on("upgrade", (req: IncomingMessage, socket: any, head: Buffer) => {
-    const url = new URL(req.url || "/", `http://localhost:${actualPort}`);
+    const url = parseRequestUrl(req);
+    if (!url) {
+      rejectInvalidUpgradeUrl(socket);
+      return;
+    }
 
     if (req.headers.host && !isValidDaemonHostHeader(req.headers.host, listenAddress)) {
       slog.warn("pidiff_rejected_upgrade_host", { host: req.headers.host, pathname: url.pathname });

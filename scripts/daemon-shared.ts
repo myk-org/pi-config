@@ -429,6 +429,26 @@ export interface DaemonServerOptions {
 
 // ── Server factory ──────────────────────────────────────────────────
 
+/** Parse a request target. Null for one that is not a valid URL, such as `//`: throwing in a request handler ends the daemon. */
+export function parseRequestUrl(req: IncomingMessage): URL | null {
+  try {
+    return new URL(req.url || "/", "http://localhost");
+  } catch {
+    daemonLog.warn("daemon_invalid_request_url", { method: req.method });
+    return null;
+  }
+}
+
+export function rejectInvalidRequestUrl(res: ServerResponse): void {
+  res.writeHead(400, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ error: "Invalid request URL" }));
+}
+
+export function rejectInvalidUpgradeUrl(socket: { write(data: string): unknown; destroy(): unknown }): void {
+  socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+  socket.destroy();
+}
+
 export function createDaemonServer(opts: DaemonServerOptions) {
   const {
     port, uiDir, uiName, log,
@@ -454,7 +474,11 @@ export function createDaemonServer(opts: DaemonServerOptions) {
   // ── HTTP Server ─────────────────────────────────────────────────
 
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
-    const url = new URL(req.url || "/", `http://localhost:${port}`);
+    const url = parseRequestUrl(req);
+    if (!url) {
+      rejectInvalidRequestUrl(res);
+      return;
+    }
 
     // Let daemon-specific API routes run before generic CORS/OPTIONS shortcuts so
     // loopback-only and GET-only endpoints enforce 403/405 on OPTIONS too.
@@ -607,7 +631,11 @@ export function createDaemonServer(opts: DaemonServerOptions) {
   // ── Upgrade routing ─────────────────────────────────────────────
 
   server.on("upgrade", (req: IncomingMessage, socket: any, head: Buffer) => {
-    const url = new URL(req.url || "/", `http://localhost`);
+    const url = parseRequestUrl(req);
+    if (!url) {
+      rejectInvalidUpgradeUrl(socket);
+      return;
+    }
     if (req.headers.host && !originPattern && !isValidDaemonHostHeader(req.headers.host, listenAddress)) {
       // Allow Podman containerized peers connecting to /ws/pi via host.containers.internal when loopbackOnlyPiWs is false.
       const isContainerPiWs =
