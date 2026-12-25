@@ -1084,9 +1084,12 @@ const MCP_SERVER_NAME_INVALID_RE = /[\s\r\n\0]/;
 const DEFAULT_MCP_RECONNECT_TIMEOUT_MS = 25_000;
 const DEFAULT_MCP_RECONNECT_ALL_TIMEOUT_MS = 85_000;
 const COMMAND_CTX_TIMEOUT_MS = 2_000;
+/** Argument of the `/pidash` command that PiDash runs itself, so that no other `/pidash` action is taken for it. */
+const COMMAND_CTX_ARG = "__command-context";
 /** Pi loads the extensions again for a new session: the newest instance leaves its `send` here for the older one. */
 const LIVE_SEND_KEY = Symbol.for("pi-config.pidashLiveSend");
-const LIVE_SEND_ATTEMPTS = 50;
+/** As long as Discord waits for a new session, so a slow reconnect does not lose the answer. */
+const LIVE_SEND_TIMEOUT_MS = 30_000;
 const LIVE_SEND_INTERVAL_MS = 100;
 
 /**
@@ -1810,21 +1813,18 @@ export function registerPidash(
 
   // ── Extracted inner functions ──────────────────────────────────────
 
-  /** Set while PiDash runs its own `/pidash` command to get a command context. */
+  /** Set while PiDash waits for the context of its own `/pidash` command. */
   let captureCmdCtx: ((ctx: any) => void) | null = null;
-  /**
-   * A live command context, which can open and switch sessions and move in the tree. Pi gives it only to command
-   * handlers, so without one PiDash runs `/pidash` itself; `beforeCommand` then keeps the context and stops there.
-   */
-  async function ensureCommandCtx(): Promise<any> {
-    if (typeof firstLiveExtensionCtx(lastCmdCtx)?.newSession === "function") return lastCmdCtx;
+  let pendingCmdCtx: Promise<any> | null = null;
+
+  async function requestCommandCtx(): Promise<any> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const captured = await new Promise<any>((resolve) => {
       captureCmdCtx = resolve;
       timer = setTimeout(() => resolve(null), COMMAND_CTX_TIMEOUT_MS);
       timer.unref?.();
       try {
-        pi.sendUserMessage("/pidash", { deliverAs: "followUp", expandPromptTemplates: true });
+        pi.sendUserMessage(`/pidash ${COMMAND_CTX_ARG}`, { deliverAs: "followUp", expandPromptTemplates: true });
       } catch (e: any) {
         log.warn("command_ctx_request_failed", { error: e?.message ?? String(e) });
         resolve(null);
@@ -1836,13 +1836,26 @@ export function registerPidash(
     return captured ?? firstLiveExtensionCtx(lastCmdCtx, execCtx, client.lastCtx);
   }
 
+  /**
+   * A live command context, which can open and switch sessions and move in the tree. Pi gives it only to command
+   * handlers, so without one PiDash runs `/pidash` itself; `beforeCommand` then keeps the context and stops there.
+   */
+  async function ensureCommandCtx(): Promise<any> {
+    if (typeof firstLiveExtensionCtx(lastCmdCtx)?.newSession === "function") return lastCmdCtx;
+    pendingCmdCtx ??= requestCommandCtx().finally(() => { pendingCmdCtx = null; });
+    return pendingCmdCtx;
+  }
+
   /** Send a frame, also when this instance is closed because the session was replaced: then the new one sends it. */
   async function sendFromLiveInstance(frame: object): Promise<void> {
-    for (let i = 0; i < LIVE_SEND_ATTEMPTS; i++) {
+    const deadline = Date.now() + LIVE_SEND_TIMEOUT_MS;
+    let attempts = 0;
+    do {
+      attempts++;
       if (client.send(frame) || (globalThis as any)[LIVE_SEND_KEY]?.(frame)) return;
       await new Promise((resolve) => setTimeout(resolve, LIVE_SEND_INTERVAL_MS).unref?.());
-    }
-    log.warn("live_instance_send_failed", { type: (frame as { type?: string }).type });
+    } while (Date.now() < deadline);
+    log.error("live_instance_send_failed", { type: (frame as { type?: string }).type, attempts });
   }
 
   const listPiCommands = (): Array<{ name: string; description?: string; source?: string }> =>
@@ -3353,11 +3366,10 @@ export function registerPidash(
       }
     },
 
-    beforeCommand(_args, ctx) {
+    beforeCommand(args, ctx) {
       lastCmdCtx = ctx;
-      if (captureCmdCtx && typeof ctx?.newSession === "function") {
-        captureCmdCtx(ctx);
-        captureCmdCtx = null;
+      if (args.trim() === COMMAND_CTX_ARG) {
+        captureCmdCtx?.(ctx);
         return false;
       }
       // Guard: pidash daemon connections only in TUI mode
