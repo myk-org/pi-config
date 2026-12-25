@@ -5,7 +5,6 @@
 import { describe, it, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { buildSituationReport, estimateMemoryBudget } from "../../../extensions/orchestrator/situation-report.js";
 import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
@@ -14,7 +13,6 @@ import {
   saveScores,
   type ScoredEntry,
 } from "../../../extensions/orchestrator/memory-scoring.js";
-import { writePromotions, promotionId } from "../../../extensions/orchestrator/promotion-queue.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 
@@ -49,27 +47,14 @@ function seed(cwd: string): void {
     };
   }
   saveScores(cwd, { entries: scores, lastRebuild: new Date().toISOString() });
-
-  writePromotions(cwd, [
-    {
-      id: promotionId("project_rule", "lesson", "Always ask before force push"),
-      destination: "project_rule",
-      status: "proposed",
-      category: "lesson",
-      text: "Always ask before force push",
-      reason: "test",
-      createdAt: new Date().toISOString(),
-    },
-  ]);
 }
 
 describe("buildSituationReport queryClass", () => {
-  it("includes promotion candidates with query-class hint for git_release", () => {
+  it("adds a query-class hint for git_release", () => {
     const cwd = makeTempDir("sitrep-qc-");
     try {
       seed(cwd);
       const report = buildSituationReport(cwd, 1700, { queryClass: "git_release" });
-      assert.match(report, /Promotion Candidates/);
       assert.match(report, /Query class: `git_release`/);
       // Lessons should appear (boosted for git_release)
       assert.match(report, /Always ask before force push/);
@@ -148,39 +133,6 @@ describe("getMemoryTokenBudget — 0 disables the report (Qodo #15 PR #916)", ()
 });
 
 describe("situation report truncation, emittedKeys, and warning guards (#1199, #1204)", () => {
-  it("truncates promotion candidates on line boundaries without slicing mid-word", () => {
-    const cwd = makeTempDir("sitrep-promo-trunc-");
-    try {
-      const items = Array.from({ length: 6 }, (_, i) => ({
-        id: promotionId("project_rule", "lesson", `Rule item number ${i} with descriptive text`),
-        destination: "project_rule" as const,
-        status: "proposed" as const,
-        category: "lesson",
-        text: `Rule item number ${i} with descriptive text that fills the budget`,
-        reason: "test",
-        createdAt: new Date().toISOString(),
-      }));
-      writePromotions(cwd, items);
-
-      // Tight budget (120 tokens = 480 chars, minus headerReserve ~145 chars = ~335 chars for promo)
-      const report = buildSituationReport(cwd, 120);
-      assert.match(report, /Promotion Candidates/);
-      assert.match(report, /apply safe ones/);
-      const promoLines = report
-        .split("\n")
-        .filter((l) => l.startsWith("- [project_rule (propose only)]"));
-      assert.ok(promoLines.length >= 1, "at least one full promotion line fits");
-      for (const line of promoLines) {
-        assert.ok(
-          line.endsWith("that fills the budget"),
-          `promotion line must not be sliced mid-word: ${line}`,
-        );
-      }
-    } finally {
-      fs.rmSync(cwd, { recursive: true, force: true });
-    }
-  });
-
   it("populates emittedKeys only for emitted entries", () => {
     const cwd = makeTempDir("sitrep-emitted-keys-");
     try {

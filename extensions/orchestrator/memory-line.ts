@@ -74,7 +74,7 @@ export function formatTopicLine(entry: TopicEntry, enforced = false): string {
 
 /** Match a topic line by category + exact text, ignoring marker variations.
  *  Returns the raw line, its index, and parsed markers — used by
- *  memory_remove / memory_edit / promotion so they match regardless of
+ *  memory_remove / memory_edit so they match regardless of
  *  pinned/enforced/id marker combinations. */
 export function findTopicLine(
   content: string,

@@ -210,8 +210,6 @@ export interface DecisionModelMemoryTelemetry {
   standingRejections: number;
   blockedInjectionWrites: number;
   skippedTrivialDreams: number;
-  filteredNoiseProcedures: number;
-  promotionClassifications: number;
 }
 
 export type DecisionModelMemoryTelemetryKey = keyof DecisionModelMemoryTelemetry;
@@ -436,8 +434,6 @@ export function createEmptyDecisionModelMemoryTelemetry(): DecisionModelMemoryTe
     standingRejections: 0,
     blockedInjectionWrites: 0,
     skippedTrivialDreams: 0,
-    filteredNoiseProcedures: 0,
-    promotionClassifications: 0,
   };
 }
 
@@ -548,8 +544,6 @@ export function sanitizeDecisionModelMemoryTelemetry(raw: unknown): DecisionMode
     standingRejections: nonNegativeInt(r.standingRejections),
     blockedInjectionWrites: nonNegativeInt(r.blockedInjectionWrites),
     skippedTrivialDreams: nonNegativeInt(r.skippedTrivialDreams),
-    filteredNoiseProcedures: nonNegativeInt(r.filteredNoiseProcedures),
-    promotionClassifications: nonNegativeInt(r.promotionClassifications),
   };
 }
 
@@ -637,8 +631,6 @@ export function aggregateDecisionModelStats(
       aggMem.standingRejections += m.standingRejections;
       aggMem.blockedInjectionWrites += m.blockedInjectionWrites;
       aggMem.skippedTrivialDreams += m.skippedTrivialDreams;
-      aggMem.filteredNoiseProcedures += m.filteredNoiseProcedures;
-      aggMem.promotionClassifications += m.promotionClassifications;
     }
     const parsedMs = s.lastUpdatedAt ? Date.parse(s.lastUpdatedAt) : Number.NaN;
     if (Number.isFinite(parsedMs) && parsedMs >= latestMs) {

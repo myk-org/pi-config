@@ -31,7 +31,6 @@ import {
   canonicalTopicLine,
   readAllTopicEntries,
 } from "./memory-tree.js";
-import { formatPromotionsForReport } from "./promotion-queue.js";
 import { rebuildMemoryStore } from "./memory-store.js";
 import {
   type QueryClass,
@@ -214,17 +213,6 @@ export function buildSituationReport(
     (hasNonPinned ? warningText.length : 0) +
     4;
   charBudget = Math.max(0, charBudget - headerReserve);
-
-  // Promotion candidates (low budget) — show even when topics empty
-  const promoSection = formatPromotionsForReport(cwd, 5);
-  if (promoSection) {
-    const promoBudget = Math.min(150 * CHARS_PER_TOKEN, charBudget);
-    const truncated = truncateLinesToBudget(promoSection, promoBudget);
-    if (truncated) {
-      bodySections.push(truncated);
-      charBudget -= truncated.length + 1;
-    }
-  }
 
   if (bias.hint && queryClass !== "general") {
     const hintLine = `> Query class: \`${queryClass}\` — ${bias.hint}\n`;
@@ -466,20 +454,6 @@ export function buildCompactionMemoryContext(
 }
 
 // ── Formatting ─────────────────────────────────────────────────────────────
-
-function truncateLinesToBudget(text: string, budget: number): string {
-  if (text.length <= budget) return text;
-  const lines = text.split("\n");
-  const kept: string[] = [];
-  let used = 0;
-  for (const line of lines) {
-    const add = line.length + 1;
-    if (used + add > budget) break;
-    kept.push(line);
-    used += add;
-  }
-  return kept.some((l) => l.startsWith("- ")) ? kept.join("\n") + "\n" : "";
-}
 
 function isUnverifiedRetroMemory(entry: MemoryEntryWithText): boolean {
   return (

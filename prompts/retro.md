@@ -11,8 +11,7 @@ $ARGUMENTS
 
 # Post-Merge PR Retrospective
 
-Run a structured, read-only retrospective on a PR using zero-token telemetry collection first. Works anytime even when
-`pr_retro_on_merge` is `false`.
+Run a structured, read-only retrospective on a PR using zero-token telemetry collection first.
 
 ## 1. Resolve PR & Collect Telemetry ($0)
 
@@ -53,26 +52,6 @@ Analyze **only** the compact JSON digest from Step 1 (do not re-read raw session
 7. **Information access** — missing context, CLI/env/permission friction, or hard-to-find docs/logs.
 
 Skip any category that has no evidence in the digest — cite concrete numbers or snippets from the digest for every finding.
-
-### Standing Cross-PR Lessons Block (Optional, 0–3 Entries)
-
-At the very end of the report, optionally append **one** fenced ```` ```pr-retro-lessons ```` JSON array block containing
-**only** standing cross-PR process, workflow, tooling, testing, or integration lessons that will prevent future PRs from
-hitting the same issue (omit the block or emit `[]` when none qualify):
-
-- **Include:** durable repo-wide workflow/tooling/CI/testing lessons (`<=100` chars each).
-- **Exclude:** PR-specific stats/counts, PR numbers, or line-level code review comments (already handled by `review-learning.ts`).
-- **Schema per object:**
-
-  ```json
-  {
-    "category": "mistake | lesson | pattern",
-    "text": "<=100 chars actionable rule",
-    "trigger": "optional trigger hint",
-    "action": "optional action hint",
-    "destination": "memory | enforcement | project_rule | skill"
-  }
-  ```
 
 ## 3. Write Report, Mark Done & Summarize (Strictly Read-Only)
 

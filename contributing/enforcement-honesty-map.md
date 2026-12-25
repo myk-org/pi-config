@@ -73,7 +73,7 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
 - Subagent parent confirmation bridge (`subagent-confirm-bridge.ts`, wired through `index.ts`,
   `subagent-child-spec.ts`, `subagent-tool.ts`, `async-agents.ts`, and `enforcement.ts`): when an
   interactive TUI parent (`hasInteractiveTui(ctx)`) spawns a non-background sync or async subagent
-  (never `fireAndForget`, cron, dream, or `pr-retro`), the parent issues a per-spawn 32-byte hex
+  (never `fireAndForget`, cron, or dream), the parent issues a per-spawn 32-byte hex
   token over a `0o600` local Unix domain socket under its own `.pi/run/` (`0o700` dir, or an
   exclusive randomized `0o700` `mkdtemp` fallback dir when paths exceed `sun_path` limits). Tokens
   are verified via `crypto.timingSafeEqual`, limited to 1 in-flight `select` per token (`busy`),
@@ -200,7 +200,7 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
 Inventory a project’s code-tier memories:
 
 ```bash
-# Human-readable inventory (code-tier + injected counts + open promotions)
+# Human-readable inventory (code-tier + injected counts)
 uv run myk-pi-tools memory status
 
 # Or raw scores:
@@ -217,18 +217,15 @@ sqlite3 .pi/data/state.db "SELECT payload FROM kv_state WHERE store_key='memory-
 - Situation report sections (preferences, lessons, mistakes, …)
 - Vector / session-history auto-injection
 - Package rules `rules/00-69`, user `~/.pi/agent/rules/70-89`, project `.pi/rules/90-99`
-- Promotion candidates section (open items in `.pi/memory/promotions.md`)
 
 ## Aspirational / propose-only
 
-- `project_rule` promotions — never auto-written into `rules/` or `.pi/rules/`
 - Dream skill suggestions that were not written under `.pi/skills/`
 - Docs that describe desired behavior without a matching hook
 
-## Promotion path into code tier
+## Path into the code tier
 
-1. Live agent adds enforcement via `memory_add(trigger=…, action=…)` when mechanical
-2. Or evidence accumulates → `memory-promotion.ts` auto-applies high-confidence `block`/`warn`
-3. Ambiguous mechanical lessons stay `proposed` in `promotions.md` until filled in
+The live agent adds enforcement with `memory_add(trigger=…, action=…)` when the rule is mechanical. Nothing upgrades an
+existing memory to an enforced one in the background.
 
-See also: `docs/memory-architecture.md` (Promotion queue), `rules/36-memory-reference.md`.
+See also: `docs/memory-architecture.md`, `rules/36-memory-reference.md`.

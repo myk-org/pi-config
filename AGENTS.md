@@ -83,11 +83,9 @@ flow, `warn` recoverable issues, `error` failures) — use `createLogger`, never
 - **Inter-agent messaging (`coms` steer, priority, broadcast, origin, queue recovery):** `docs/inter-agent-communication.md`
 - **Trail code map (`trail_*`):** `docs/commands-and-tools.md`
 - **Memory architecture & enforcement honesty map (`checkRemoteExecBlock`, `*(enforced)*`):** `docs/memory-architecture.md`, `contributing/enforcement-honesty-map.md`
-  - **Collector → Dream Synthesizer invariant:** background collectors (`pr-retro.ts`, `review-learning.ts` Part A,
-    preference/procedure trackers) write ONLY to bounded `.pi/memory/*-candidates.jsonl` queues; Dream
-    (`extensions/orchestrator/dreaming.ts`) is the single synthesizer for `topics/*.md` (<20 entries/topic) and
-    `promotions.md` (only explicit interactive `memory_add` writes directly to `topics/*.md`, and `<review-lessons>`
-    reads `.pi/data/reviews.db` read-only at write time).
+  - **Dream Synthesizer invariant:** background collectors write only to bounded `.pi/memory/*-candidates.jsonl` queues; Dream
+    (`extensions/orchestrator/dreaming.ts`) is the single synthesizer for `topics/*.md` (<20 entries/topic). Only explicit
+    interactive `memory_add` writes directly to `topics/*.md`, and `<review-lessons>` reads `.pi/data/reviews.db` read-only.
 - **MCP (`builtin:mcp`) & stream logging (`log_providers`):** `docs/mcp-servers.md`, `docs/configuration.md`
 - **Skill self-improvement (`/adopt-skill`, provenance):** `docs/skill-self-improvement.md`
 - **Reviews CLI, `qodo_cli_state` (`README.md`), & mandatory Reviews DB ↔ `extensions/orchestrator/review-learning.ts` coupling:** `docs/automating-code-reviews.md`,

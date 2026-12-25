@@ -299,19 +299,6 @@ describe("hasDreamActivitySinceWatermark (#1899)", () => {
     assert.equal(hasDreamActivitySinceWatermark(cwd, sessionFile), true);
   });
 
-  it("returns true when procedure-candidates.jsonl has pending entries", () => {
-    const cwd = createTempRepo("dream-proc-queue-");
-    const sessionFile = path.join(cwd, "sessions", "idle.jsonl");
-    const wmMs = Date.now();
-    advanceDreamWatermark(cwd, new Date(wmMs));
-    writeJsonlLines(sessionFile, 3, wmMs - 60_000, "old", wmMs - 60_000);
-
-    const procQueue = path.join(cwd, ".pi", "memory", "procedure-candidates.jsonl");
-    fs.writeFileSync(procQueue, `${JSON.stringify({ title: "Deploy check" })}\n`, "utf-8");
-
-    assert.equal(hasDreamActivitySinceWatermark(cwd, sessionFile), true);
-  });
-
   it("returns true when a sibling session file is newer than watermark", () => {
     const cwd = createTempRepo("dream-sibling-active-");
     const sessionsDir = path.join(cwd, "sessions");

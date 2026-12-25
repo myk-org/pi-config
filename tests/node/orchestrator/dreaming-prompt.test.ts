@@ -18,12 +18,10 @@ describe("dream prompt", () => {
     ));
   });
 
-  it("retains pinned/enforced immutability and read-only procedure-queue guards", () => {
+  it("retains pinned/enforced immutability", () => {
     const prompt = buildDreamPrompt(undefined, "/repo/.pi/memory/topics");
     assert.ok(prompt.includes("NEVER remove or modify entries marked with *(pinned)*"));
     assert.ok(prompt.includes("NEVER remove or modify entries marked with *(enforced)*"));
-    assert.ok(prompt.includes("procedure-candidates.jsonl"));
-    assert.match(prompt, /Do NOT edit or rewrite procedure-candidates\.jsonl/);
   });
 });
 

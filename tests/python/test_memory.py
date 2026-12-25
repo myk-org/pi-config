@@ -254,17 +254,12 @@ class TestMemoryStatus:
             json.dumps(scores),
             encoding="utf-8",
         )
-        (tmp_path / "memory" / "promotions.md").write_text(
-            "### abc\n- status: proposed\n",
-            encoding="utf-8",
-        )
 
         runner = CliRunner()
         result = runner.invoke(memory, ["--file-path", str(topics_dir), "status"])
         assert result.exit_code == 0, result.output
         assert "injected (topic lines): 1" in result.output
         assert "code-tier (enforced scores): 1" in result.output
-        assert "promotion candidates (proposed): 1" in result.output
         assert "bash_contains git add ." in result.output
 
     def test_status_prefers_sqlite_state_db_over_stale_legacy_json(self, tmp_path: Path) -> None:

@@ -15,10 +15,8 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   addMemoryEntry,
-  applyEnforcementPromotions,
   applyEntryProvenance,
   editMemoryEntry,
-  markEntryEnforced,
   rebuildMemoryStore,
   removeMemoryEntry,
   removalsSince,
@@ -591,56 +589,6 @@ describe("memory-store: memory_edit tool routes through store guards", () => {
   });
 });
 
-describe("memory-store: enforcement promotions", () => {
-  it("applyEnforcementPromotions attaches enforcement fields once per entry", async () => {
-    const cwd = makeTempDir("mem-store-promo-");
-    try {
-      await addMemoryEntry(cwd, { category: "lesson", text: "Never use `git add .`" });
-      assert.equal(readAllTopicEntries(cwd).length, 1);
-
-      const first = applyEnforcementPromotions(cwd, [
-        {
-          category: "lesson",
-          text: "Never use `git add .`",
-          trigger: "bash_contains git add .",
-          action: "block",
-        },
-      ]);
-      assert.equal(first.length, 1);
-
-      const second = applyEnforcementPromotions(cwd, [
-        {
-          category: "lesson",
-          text: "Never use `git add .`",
-          trigger: "bash_contains git add .",
-          action: "block",
-        },
-      ]);
-      assert.equal(second.length, 0);
-
-      const scored = loadScores(cwd).entries[entryHash("- [lesson] Never use `git add .`")];
-      assert.equal(scored?.trigger, "bash_contains git add .");
-      assert.equal(scored?.action, "block");
-      const topicText = readFileSync(join(cwd, ".pi", "memory", "topics", "lessons.md"), "utf-8");
-      assert.match(topicText, /\*\(enforced\)\*/);
-    } finally {
-      rmSync(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("markEntryEnforced is idempotent for present entries and false for absent ones", async () => {
-    const cwd = makeTempDir("mem-store-mark-enf-");
-    try {
-      await addMemoryEntry(cwd, { category: "lesson", text: "Never use `npm publish`" });
-      assert.equal(markEntryEnforced(cwd, "lesson", "Never use `npm publish`"), true);
-      assert.equal(markEntryEnforced(cwd, "lesson", "Never use `npm publish`"), true);
-      assert.equal(markEntryEnforced(cwd, "lesson", "Nonexistent"), false);
-    } finally {
-      rmSync(cwd, { recursive: true, force: true });
-    }
-  });
-});
-
 describe("memory-store: provenance, restore, removal, rebuild", () => {
   it("applyEntryProvenance merges metadata onto existing scores", async () => {
     const cwd = makeTempDir("mem-store-prov-");
@@ -769,7 +717,6 @@ describe("memory-store: architectural boundary invariants (#1354)", () => {
   it("forbids direct writeFileSync in topic consumer modules", () => {
     const consumers = [
       "extensions/orchestrator/memory-tools.ts",
-      "extensions/orchestrator/memory-promotion.ts",
       "extensions/orchestrator/dreaming.ts",
       "extensions/orchestrator/situation-report.ts",
     ];
@@ -782,7 +729,6 @@ describe("memory-store: architectural boundary invariants (#1354)", () => {
   it("forbids direct invalidateTopicFileCache calls outside memory-store.ts", () => {
     const consumers = [
       "extensions/orchestrator/memory-tools.ts",
-      "extensions/orchestrator/memory-promotion.ts",
       "extensions/orchestrator/dreaming.ts",
       "extensions/orchestrator/situation-report.ts",
     ];

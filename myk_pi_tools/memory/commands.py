@@ -217,8 +217,7 @@ def _load_scores(topics_dir: Path) -> dict:
 def memory_status(ctx: click.Context) -> None:
     """Show enforcement honesty inventory for project memory.
 
-    Reports code-tier (trigger/action/verifier), injected topic counts,
-    and open promotion candidates. See contributing/enforcement-honesty-map.md.
+    Reports code-tier (trigger/action/verifier) and injected topic counts. See contributing/enforcement-honesty-map.md.
 
     Examples:
 
@@ -247,20 +246,11 @@ def memory_status(ctx: click.Context) -> None:
             code_tier.append(" ".join(bits))
 
     injected = _count_topic_entries(topics_dir)
-    promotions_path = topics_dir.parent / "promotions.md"
-    proposed = 0
-    if promotions_path.is_file():
-        try:
-            promo = promotions_path.read_text(encoding="utf-8")
-            proposed = promo.count("- status: proposed")
-        except OSError:
-            proposed = 0
 
     click.echo("# Memory status (enforcement honesty)\n")
     click.echo(f"topics: {topics_dir}")
     click.echo(f"injected (topic lines): {injected}")
     click.echo(f"code-tier (enforced scores): {len(code_tier)}")
-    click.echo(f"promotion candidates (proposed): {proposed}")
     click.echo("")
     if code_tier:
         click.echo("## Code-tier entries")

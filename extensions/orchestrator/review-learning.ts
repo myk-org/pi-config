@@ -1,43 +1,14 @@
 /**
- * review-learning.ts — distill addressed review findings into memory and
- * recall them at write time (issue #918 Parts A and B).
+ * review-learning.ts — recall addressed review findings at write time
+ * (issue #918).
  *
- * Part A — a `tool_result` watcher recognizes `myk-pi-tools reviews address`
- * AND `myk-pi-tools reviews store-session` completions in main-session bash, then (fire-and-forget — scheduled via
- * setImmediate so the handler returns before any synchronous I/O starts)
- * distills the ADDRESSED findings of the review that command stored from
- * `.pi/data/reviews.db` into compact, chatter-filtered `lesson` candidates in
- * `.pi/memory/learning-candidates.jsonl` (pure collector — Dream is the single
- * synthesizer for `topics/*.md` and `promotions.md`, issue #1974), carrying
- * finding-id provenance (`derivedFrom="reviews.db:<comment-id>;<owner>/<repo>"`).
+ * The findings come straight from `.pi/data/reviews.db`, which
+ * `myk-pi-tools reviews` fills. Only final `addressed` rows count: `skipped`
+ * findings are acknowledgement noise or false positives.
  *
- * Review selection: the addressed PR is identified from the command's
- * address `--json` file or the store-session JSON's `pr_url`. For a known
- * PR, ALL stored review rows of that PR distill — session loops store one
- * row per commit (Qodo 16d84431). Lessons already successfully written are
- * tracked per review in `.pi/data/review-learning-state.json`, so re-fires
- * (multi-group address runs, partial runs, every store-session round) never
- * re-write them, and the per-fire lesson cap walks forward to the remaining
- * findings — evidence only grows
- * when a NEW review stores a NEW comment row for the same issue (a real
- * recurrence, via addMemoryEntry's duplicate detection).
- *
- * Distillation is deterministic and model-free: the reviewer tool's finding
- * title (the stored `comments.title` when present — populated by
- * myk-pi-tools at store time — else the first meaningful line of the body,
- * un-buried from badges/HTML/Markdown) becomes the lesson, prefixed with the
- * file path; exact title collisions merge as duplicates of one issue,
- * carrying every contributing finding id. Zero model calls, zero cost,
- * fully testable (issue #918 decision: script-only engine).
- *
- * Distillation source is the DB, not the pr-*-reviews.json file — address
- * DELETES that JSON on the final status-group run. `skipped` findings are
- * excluded (ack-noise, false positives); only final `addressed` rows distill.
- *
- * Part B — write-time recall. Three injection surfaces surface past addressed
- * findings for files the agent is about to touch, ranked by per-issue
- * recurrence (same path + title across reviews — distinct issues on one file
- * are counted and rendered separately, never as recurrences of each other):
+ * Three injection surfaces show past addressed findings for files the agent is
+ * about to touch, ranked by per-issue recurrence (same path + title across
+ * reviews; distinct issues on one file are counted and rendered separately):
  * 1. `before_agent_start` non-displayed turn message (`review-lessons-turn-context`,
  *    preserving prompt-cache prefix stability across turns; paths named in the
  *    prompt + the issue-branch diff, diff paths resolved against the worktree
@@ -50,26 +21,19 @@
  * remote) and pushes path/repo filtering into SQL so hook latency does not
  * grow with the whole review history; paths checked once per session
  * (findings or not) are never re-queried on later writes.
- *
- * GUARD: these hooks assume `reviews address` runs in the main session (both
- * review-handler modes run Phases 2–8 in main-session bash); if address ever
- * moves into a poll worker, this goes blind — move the distillation trigger
- * with it.
  */
 
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { isHeadlessChildSession } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { deliveredKeys, deliveryKey, visibleMessages } from "../shared/visible-context.js";
 import { getSetting } from "./project-settings.js";
 import { type AgentScope, discoverAgentByName } from "./agents.js";
 import { getOriginUrl, parseRemoteRepo, runGit } from "./git-helpers.js";
 import { getProjectDataDir, getProjectMemoryDir, resolveWorktreeRoot } from "./utils.js";
-import { appendLearningCandidate } from "./learning-queue.js";
 import { entryHash, getScoresRevision, loadScores } from "./memory-scoring.js";
 import { canonicalTopicLine, readAllTopicEntries } from "./memory-tree.js";
 
@@ -77,62 +41,10 @@ const log = createLogger("review-learning");
 
 // ── Constants ──────────────────────────────────────────────────────────────
 
-/** Per-fire caps (issue #918: per-cycle cap ~5 by severity protects the
- *  situation-report budget). The cap applies AFTER lesson extraction, so
- *  findings with unusable bodies never consume slots. */
-const MAX_FINDINGS_PER_FIRE = 5;
-const MAX_MEMORY_WRITES_PER_FIRE = 5;
-
 /** Prompt-side body truncation per finding. */
 const MAX_FINDING_BODY_CHARS = 500;
-/** Hard ceiling on a distilled lesson line. */
+/** Hard ceiling on the text shown for a finding without a title. */
 const MAX_LESSON_CHARS = 100;
-
-/** Persisted distilled-review state: `.pi/data/review-learning-state.json`. */
-const STATE_FILE_NAME = "review-learning-state.json";
-/** Cap on tracked review ids — old reviews never re-distill in practice. */
-const MAX_TRACKED_REVIEWS = 200;
-
-// ── Command matching ───────────────────────────────────────────────────────
-
-/** `reviews address` as a subcommand invocation (not `reviews address-foo`). */
-const REVIEWS_ADDRESS_RE = /(?:^|[\s;&|])reviews\s+address(?=[\s;&|]|$)/i;
-
-/** `reviews store-session` as a subcommand invocation (not `store-session-foo`). */
-const REVIEWS_STORE_SESSION_RE = /(?:^|[\s;&|])reviews\s+store-session(?=[\s;&|]|$)/i;
-
-/** Positional JSON path of a `reviews store-session <path>` invocation —
- *  stops at shell separators so a chained command
- *  (`store-session /tmp/x.json; echo done`) does not capture the `;`. */
-const REVIEWS_STORE_SESSION_PATH_RE = /(?:^|[\s;&|])reviews\s+store-session\s+([^;\s&|]+)/i;
-
-/** owner/repo/pr from a GitHub PR URL (`https://github.com/o/r/pull/N`). */
-const PR_URL_PARTS_RE = /^https?:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/i;
-
-/**
- * True when a bash command invokes `myk-pi-tools reviews address`.
- * Tolerates `uv run ... myk-pi-tools ... reviews address` and `uv run --group X ...`
- * wrappers; `reviews store` / `reviews fetch` / bare `reviews address` never match.
- */
-export function isReviewsAddressCommand(command: unknown): boolean {
-  if (typeof command !== "string") return false;
-  const normalized = command.trim();
-  if (!/\bmyk-pi-tools\b/i.test(normalized)) return false;
-  return REVIEWS_ADDRESS_RE.test(normalized);
-}
-
-/**
- * True when a bash command invokes `myk-pi-tools reviews store-session` —
- * the command a Qodo pr-review-session loop runs after every completed
- * round (issue #942/#944 coupling: session-stored reviews must distill the
- * same way address-stored ones do). `reviews store` alone never matches.
- */
-export function isReviewsStoreSessionCommand(command: unknown): boolean {
-  if (typeof command !== "string") return false;
-  const normalized = command.trim();
-  if (!/\bmyk-pi-tools\b/i.test(normalized)) return false;
-  return REVIEWS_STORE_SESSION_RE.test(normalized);
-}
 
 // ── Repo resolution ────────────────────────────────────────────────────────
 
@@ -203,24 +115,6 @@ export function resolveRepoInfo(cwd: string): RepoInfo | null {
 }
 
 // ── Reviews DB access ──────────────────────────────────────────────────────
-
-export interface ReviewRow {
-  id: number;
-  prNumber: number;
-  commitSha: string;
-  owner: string;
-  repo: string;
-}
-
-export interface AddressedFinding {
-  id: number;
-  path: string | null;
-  line: number | null;
-  body: string;
-  priority: string | null;
-  /** Clean finding title from the `comments.title` column (null on legacy rows). */
-  title: string | null;
-}
 
 function statSignature(path: string): string {
   try {
@@ -295,341 +189,9 @@ function getCachedDbHandle(dbPath: string): CachedDbHandle | null {
   }
 }
 
-/**
- * Newest review row for owner/repo, optionally narrowed to one PR — the review
- * an `address` command stored (append-only store — highest id is newest).
- */
-export function getLatestReview(dbPath: string, owner: string, repo: string, prNumber?: number | null): ReviewRow | null {
-  const handle = getCachedDbHandle(dbPath);
-  if (!handle) return null;
-  try {
-    const sql = prNumber
-      ? "SELECT id, pr_number, commit_sha, owner, repo FROM reviews WHERE owner=? AND repo=? AND pr_number=? ORDER BY id DESC LIMIT 1"
-      : "SELECT id, pr_number, commit_sha, owner, repo FROM reviews WHERE owner=? AND repo=? ORDER BY id DESC LIMIT 1";
-    const row = (prNumber
-      ? handle.db.prepare(sql).get(owner, repo, prNumber)
-      : handle.db.prepare(sql).get(owner, repo)) as any;
-    if (!row) return null;
-    return {
-      id: Number(row.id),
-      prNumber: Number(row.pr_number),
-      commitSha: String(row.commit_sha),
-      owner: String(row.owner),
-      repo: String(row.repo),
-    };
-  } catch (error: any) {
-    log.debug("reviews_db_query_failed", { dbPath, reason: String(error?.message ?? error).slice(0, 200) });
-    return null;
-  }
-}
+// ── Finding titles ─────────────────────────────────────────────────────────
 
-/**
- * All review rows for owner/repo/PR, oldest first — a session loop stores
- * ONE review row per commit (issue #942), so a PR's findings live in MANY
- * rows; distillation must process every group, not just the highest id
- * (Qodo 16d84431).
- */
-export function getReviewsForPr(dbPath: string, owner: string, repo: string, prNumber: number): ReviewRow[] {
-  const handle = getCachedDbHandle(dbPath);
-  if (!handle) return [];
-  try {
-    const rows = handle.db
-      .prepare(
-        "SELECT id, pr_number, commit_sha, owner, repo FROM reviews WHERE owner=? AND repo=? AND pr_number=? ORDER BY id ASC",
-      )
-      .all(owner, repo, prNumber) as any[];
-    return rows.map((row) => ({
-      id: Number(row.id),
-      prNumber: Number(row.pr_number),
-      commitSha: String(row.commit_sha),
-      owner: String(row.owner),
-      repo: String(row.repo),
-    }));
-  } catch (error: any) {
-    log.debug("reviews_db_query_failed", { dbPath, reason: String(error?.message ?? error).slice(0, 200) });
-    return [];
-  }
-}
-
-/**
- * Addressed findings for one review id — the review the address command
- * stored, not every review sharing its commit SHA (skipped rows excluded by
- * design). Reads `comments.title` when the column exists (populated by
- * myk-pi-tools at store time); falls back to body-only selection on legacy
- * databases, where `title` is null.
- */
-export function getAddressedComments(dbPath: string, reviewId: number): AddressedFinding[] {
-  const handle = getCachedDbHandle(dbPath);
-  if (!handle) return [];
-  try {
-    const titleCol = handle.hasTitleColumn ? ", c.title" : "";
-    const rows = handle.db
-      .prepare(
-        `SELECT c.id, c.path, c.line, c.body, c.priority${titleCol} ` +
-          "FROM comments c WHERE c.review_id=? AND c.status='addressed'",
-      )
-      .all(reviewId) as any[];
-    return rows.map((row) => ({
-      id: Number(row.id),
-      path: typeof row.path === "string" ? row.path : null,
-      line: row.line === null || row.line === undefined ? null : Number(row.line),
-      body: String(row.body ?? ""),
-      priority: typeof row.priority === "string" ? row.priority : null,
-      title: handle.hasTitleColumn && typeof row.title === "string" && row.title.trim() ? row.title : null,
-    }));
-  } catch (error: any) {
-    log.debug("reviews_db_query_failed", { dbPath, reason: String(error?.message ?? error).slice(0, 200) });
-    return [];
-  }
-}
-
-// ── Distilled-review state ─────────────────────────────────────────────────
-
-function stateFilePath(dataDir: string): string {
-  return join(dataDir, STATE_FILE_NAME);
-}
-
-interface ReviewLearningStateFile {
-  distilledReviews: number[];
-  reviewLessons: Map<number, Set<string>>;
-}
-
-/** Parse `.pi/data/review-learning-state.json`. Fail-soft. */
-function readStateFile(dataDir: string): ReviewLearningStateFile {
-  const reviewLessons = new Map<number, Set<string>>();
-  try {
-    const raw = JSON.parse(readFileSync(stateFilePath(dataDir), "utf-8"));
-    const ids = Array.isArray(raw?.distilledReviews) ? raw.distilledReviews : [];
-    const distilledReviews = ids.map(Number).filter((n: number) => Number.isInteger(n) && n > 0);
-    const entries = raw?.reviewLessons && typeof raw.reviewLessons === "object" ? raw.reviewLessons : {};
-    for (const [id, texts] of Object.entries(entries)) {
-      if (!Array.isArray(texts)) continue;
-      reviewLessons.set(Number(id), new Set(texts.filter((t): t is string => typeof t === "string")));
-    }
-    return { distilledReviews, reviewLessons };
-  } catch {
-    return { distilledReviews: [], reviewLessons };
-  }
-}
-
-/** Review ids already distilled — persisted so partial address runs (no store)
- *  and re-fires never re-distill the same review. Fail-soft. */
-export function loadDistilledReviews(dataDir: string): Set<number> {
-  return new Set(readStateFile(dataDir).distilledReviews);
-}
-
-/**
- * Lesson texts already successfully queued per review — persisted so a
- * retry after transient enqueue failures re-attempts ONLY the remaining lessons.
- * Fail-soft.
- */
-export function loadReviewLessons(dataDir: string): Map<number, Set<string>> {
-  return readStateFile(dataDir).reviewLessons;
-}
-
-function writeStateFile(
-  dataDir: string,
-  distilledReviews: number[],
-  reviewLessons: Map<number, Set<string>>,
-): void {
-  const lessons: Record<string, string[]> = {};
-  const ids = [...reviewLessons.keys()];
-  for (const id of ids.slice(-MAX_TRACKED_REVIEWS)) lessons[String(id)] = [...reviewLessons.get(id)!];
-  mkdirSync(dataDir, { recursive: true });
-  writeFileSync(
-    stateFilePath(dataDir),
-    `${JSON.stringify(
-      {
-        distilledReviews: distilledReviews.slice(-MAX_TRACKED_REVIEWS),
-        reviewLessons: lessons,
-      },
-      null,
-      2,
-    )}\n`,
-  );
-}
-
-/** Record a review id as distilled (bounded — oldest entries drop off). Fail-soft. */
-export function markReviewDistilled(dataDir: string, reviewId: number): void {
-  try {
-    const state = readStateFile(dataDir);
-    // Dedupe: the PR walk re-marks already-distilled reviews on every fire
-    // (their completed lessons make it a no-op walk), which would append the
-    // same id once per fire and grow the state file without bound.
-    const distilled = [...new Set(state.distilledReviews)];
-    if (!distilled.includes(reviewId)) distilled.push(reviewId);
-    writeStateFile(dataDir, distilled, state.reviewLessons);
-  } catch (error: any) {
-    log.debug("distilled_state_write_failed", { reason: String(error?.message ?? error).slice(0, 200) });
-  }
-}
-
-/** Record lesson texts completed for a review (retry bookkeeping). Fail-soft. */
-export function recordReviewLessons(dataDir: string, reviewId: number, texts: string[]): void {
-  try {
-    const state = readStateFile(dataDir);
-    const done = state.reviewLessons.get(reviewId) ?? new Set<string>();
-    for (const t of texts) done.add(t);
-    state.reviewLessons.set(reviewId, done);
-    writeStateFile(dataDir, [...new Set(state.distilledReviews)], state.reviewLessons);
-  } catch (error: any) {
-    log.debug("review_lessons_state_write_failed", { reason: String(error?.message ?? error).slice(0, 200) });
-  }
-}
-
-// ── Addressed-PR identification ────────────────────────────────────────────
-
-/**
- * Expand `$VAR` / `${VAR}` shell expressions in a captured command path and
- * strip surrounding shell quotes. Bash expands these before the tool runs,
- * so the hook normally sees the literal path — but a command recorded with
- * the variable expression or quoted path (a combined poll+store line
- * submitted verbatim, `store-session "${PROJECT_TMP_DIR}/x.json"`) must
- * not read a nonexistent literal `"${...}"` path (Qodo 657c5633,
- * bda69aff). Unset variables expand to the empty string, matching shell
- * semantics.
- */
-function expandEnvVars(value: string): string {
-  const expanded = value.replace(
-    /\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g,
-    (_match, braced: string | undefined, plain: string | undefined) => process.env[braced ?? plain ?? ""] ?? "",
-  );
-  return expanded.replace(/^["']+|["']+$/g, "");
-}
-
-/**
- * True when a captured `--json` token is a shell redirection (e.g.
- * `2>/dev/null`), not a file path — the documented Qodo poll pipes
- * `--json 2>/dev/null`, and treating the redirect as a path makes the read
- * fail and lose the PR identity (Qodo beb11c94).
- */
-function isRedirectionToken(token: string): boolean {
-  return /^\d*>>?\S/.test(token) || token.startsWith(">") || token.includes("/dev/null");
-}
-
-interface ParsedPrCommand {
-  prNumber: number | null;
-  target: { owner: string; repo: string; prNumber: number } | null;
-}
-
-/**
- * Shared parser for address `--json` and `reviews store-session <path>` command
- * inputs — reads and parses each referenced JSON file at most once, returning
- * both `prNumber` and (when owner/repo are available) the full `target`.
- */
-function parsePrCommand(command: string | undefined, cwd: string): ParsedPrCommand {
-  const cmd = command ?? "";
-  let partialPrNumber: number | null = null;
-  const m = /(?:^|\s)--json(?:\s+|=)(\S+)/.exec(cmd);
-  if (m && !isRedirectionToken(m[1]!)) {
-    try {
-      const meta = JSON.parse(readFileSync(resolve(cwd, expandEnvVars(m[1]!)), "utf-8"))?.metadata;
-      const pr = Number(meta?.pr_number);
-      if (Number.isInteger(pr) && pr > 0) {
-        const owner = typeof meta?.owner === "string" && meta.owner ? meta.owner : null;
-        const repo = typeof meta?.repo === "string" && meta.repo ? meta.repo : null;
-        if (owner && repo) {
-          return { prNumber: pr, target: { owner, repo, prNumber: pr } };
-        }
-        // Partial address metadata (pr_number only): retain PR number and keep
-        // checking store-session pr_url so fork checkouts still get upstream owner/repo.
-        partialPrNumber = pr;
-      } else {
-        log.debug("pr_from_address_json_invalid", { token: m[1]!.slice(0, 120) });
-      }
-    } catch (error: any) {
-      // Deleted file (final storing run) or bad token — fall through to the
-      // store-session path; a null here would trigger the repo-newest
-      // fallback and could distill another PR.
-      log.debug("pr_from_address_json_unreadable", {
-        token: m[1]!.slice(0, 120),
-        reason: String(error?.message ?? error).slice(0, 120),
-      });
-    }
-  }
-  // `reviews store-session <path>`: the session JSON identifies its PR via
-  // pr_url (issue #944) — the positional path replaces address's --json.
-  const s = REVIEWS_STORE_SESSION_PATH_RE.exec(cmd);
-  if (s) {
-    try {
-      const prUrl: unknown = JSON.parse(readFileSync(resolve(cwd, expandEnvVars(s[1]!)), "utf-8"))?.pr_url;
-      if (typeof prUrl === "string") {
-        const parts = PR_URL_PARTS_RE.exec(prUrl.trim());
-        if (parts) {
-          const pr = Number(parts[3]);
-          if (Number.isInteger(pr) && pr > 0) {
-            if (partialPrNumber === null || partialPrNumber === pr) {
-              return { prNumber: pr, target: { owner: parts[1]!, repo: parts[2]!, prNumber: pr } };
-            }
-            return { prNumber: partialPrNumber, target: null };
-          }
-        }
-        const pr = Number(/\/pull\/(\d+)/.exec(prUrl)?.[1]);
-        if (Number.isInteger(pr) && pr > 0) return { prNumber: partialPrNumber ?? pr, target: null };
-        log.debug("pr_from_session_json_invalid", { prUrl: prUrl.slice(0, 120) });
-      } else {
-        log.debug("pr_from_session_json_no_pr_url", { path: s[1]!.slice(0, 200) });
-      }
-    } catch (error: any) {
-      // The session JSON is never deleted by the loop — unreadable means a
-      // real error (bad path, race). Loud, because the caller must NOT fall
-      // back to the newest review: that would distill another PR's findings
-      // (Qodo 86f1855b).
-      log.warn("pr_from_session_json_unreadable", {
-        path: s[1]!.slice(0, 200),
-        reason: String(error?.message ?? error).slice(0, 200),
-      });
-    }
-  }
-  return { prNumber: partialPrNumber, target: null };
-}
-
-/**
- * PR number of the review an address or store-session command targeted —
- * ONLY from the command's explicit inputs (the address `--json` file or the
- * store-session session JSON's `pr_url`).
- */
-export function prNumberFromCommand(command: string | undefined, cwd: string): number | null {
-  return parsePrCommand(command, cwd).prNumber;
-}
-
-/**
- * The FULL review target a command names — owner/repo/prNumber from the
- * address `--json` metadata or the store-session pr_url — or null when the
- * command carries no readable target.
- */
-export function prTargetFromCommand(
-  command: string | undefined,
-  cwd: string,
-): { owner: string; repo: string; prNumber: number } | null {
-  return parsePrCommand(command, cwd).target;
-}
-
-// ── Distillation (script-only engine) ──────────────────────────────────────
-
-export interface DistilledLesson {
-  /** Every contributing finding id — merged duplicates keep their identities. */
-  findingIds: number[];
-  text: string;
-}
-
-const PRIORITY_ORDER: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
-
-function priorityRank(priority: string | null): number {
-  return PRIORITY_ORDER[(priority ?? "").toLowerCase()] ?? 4;
-}
-
-/**
- * Rank ALL findings: critical/high first, then by id. No cap here — the
- * per-fire cap applies in distillLessons AFTER lesson extraction, so findings
- * with unusable (badge-only) bodies never consume slots that eligible
- * findings below them could have used.
- */
-export function rankFindings(findings: AddressedFinding[]): AddressedFinding[] {
-  return [...findings].sort((a, b) => priorityRank(a.priority) - priorityRank(b.priority) || a.id - b.id);
-}
-
-/** Optional leading `<path>: ` prefix on distilled/stored lesson lines. */
+/** Optional leading `<path>: ` prefix on stored lesson lines. */
 const LEADING_PATH_PREFIX_RE = /^[\w./-]+\.[A-Za-z0-9]{1,8}:\s+/;
 
 /**
@@ -685,233 +247,7 @@ function extractRawTitleLine(body: string): string | null {
   return null;
 }
 
-/**
- * The finding's cleaned title line — UNTRUNCATED (only the body scan is
- * bounded by MAX_FINDING_BODY_CHARS). Deterministic, no model. Reviewer tools
- * (Qodo, CodeRabbit) write a human-readable title as the first meaningful
- * line, buried in badge images, HTML tags, and Markdown emphasis. Skips
- * badge/label lines, strips markup, rejects conversational review chatter, and
- * returns null when no meaningful line exists. The untruncated form is the
- * IDENTITY for issue grouping and dedupe — truncating before grouping would
- * collapse distinct findings whose titles first differ past the display limit.
- */
-export function cleanTitleLine(body: string): string | null {
-  const line = extractRawTitleLine(body);
-  if (!line || isReviewChatter(line)) return null;
-  return line;
-}
-
-/**
- * The finding's display title: the cleaned title line truncated to `max`
- * (default MAX_LESSON_CHARS — Part A's lesson cap). Legacy-DB fallback for
- * rows without `comments.title`.
- */
-export function extractFindingTitle(body: string, max: number = MAX_LESSON_CHARS): string | null {
-  const line = cleanTitleLine(body);
-  return line ? line.slice(0, max) : null;
-}
-
-/** Sanitize one lesson: single line, non-empty, ≤ MAX_LESSON_CHARS. */
-function sanitizeLesson(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  const oneLine = raw.replace(/\s+/g, " ").trim();
-  if (!oneLine) return null;
-  // NOT capped here — callers decide how to truncate (lessonFromFinding
-  // reserves room for a digest suffix so truncated twins stay distinct).
-  return oneLine;
-}
-
-/** Stable short digest (FNV-1a, 8 hex chars) — distinguishes truncated twins. */
-function shortDigest(text: string): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) {
-    hash ^= text.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return hash.toString(16).padStart(8, "0");
-}
-
-/**
- * Deterministic lesson line for one finding: `<path>: <title>`, capped at
- * MAX_LESSON_CHARS. When the full line needs truncation, a stable digest of
- * the UNTRUNCATED line is appended — two distinct findings whose titles
- * first differ past the cap must not collapse into one memory entry (their
- * identical truncated text would make the second write a reinforcement of
- * the first instead of a distinct lesson).
- */
-export function lessonFromFinding(f: AddressedFinding): string | null {
-  const title = f.title ?? extractFindingTitle(f.body);
-  if (!title || isReviewChatter(title)) return null;
-  const where = f.path ? `${f.path}: ` : "";
-  const full = sanitizeLesson(`${where}${title}`);
-  if (!full || full.length < 15) return null;
-  if (full.length <= MAX_LESSON_CHARS) return full;
-  const digest = shortDigest(full);
-  return `${full.slice(0, MAX_LESSON_CHARS - digest.length - 1)}~${digest}`;
-}
-
-/** Untruncated issue identity for one finding: `<path>: <full title>` (lowercased) — see cleanTitleLine. */
-function findingIdentity(f: AddressedFinding): string | null {
-  const full = cleanTitleLine(f.body) ?? (f.title && !isReviewChatter(f.title) ? f.title : null);
-  if (!full) return null;
-  return `${f.path ?? ""}\0${full.toLowerCase()}`;
-}
-
-/**
- * Distill findings into lessons — pure, synchronous, zero model calls.
- * Findings are ranked, lessons extracted and validated for ALL of them, and
- * only then capped at MAX_FINDINGS_PER_FIRE (unusable bodies never consume
- * slots). Findings whose lessons collide are duplicates of the same issue —
- * they merge into one lesson that carries every contributing finding id, so
- * provenance lookups can distinguish new occurrences from re-fires. The
- * dedupe key is the UNTRUNCATED identity (two findings whose titles first
- * differ past the 100-char display cap stay distinct lessons).
- *
- * `completedTexts` (lesson texts already written for this review, from the
- * persisted reviewLessons state) are excluded BEFORE the cap — a review with
- * more findings than the per-fire cap distills its remaining lessons on the
- * NEXT fire instead of re-picking the same top slice forever (Qodo
- * 16d84431): session loops re-fire store-session every round, so the walk
- * completes across rounds. It also makes findings APPENDED to an
- * already-processed review row distill: their lessons are not in the
- * completed set, so they surface as pending work.
- */
-export function distillLessons(
-  findings: AddressedFinding[],
-  completedTexts: Set<string> = new Set(),
-  cap: number = MAX_FINDINGS_PER_FIRE,
-): DistilledLesson[] {
-  const byIdentity = new Map<string, DistilledLesson>();
-  for (const finding of rankFindings(findings)) {
-    const text = lessonFromFinding(finding);
-    if (!text) continue;
-    const key = findingIdentity(finding) ?? text.toLowerCase();
-    const existing = byIdentity.get(key);
-    if (existing) existing.findingIds.push(finding.id); // merged duplicate keeps its identity
-    else byIdentity.set(key, { findingIds: [finding.id], text });
-  }
-  const pool = completedTexts.size > 0
-    ? [...byIdentity.values()].filter((lesson) => !completedTexts.has(lesson.text))
-    : [...byIdentity.values()];
-  return pool.slice(0, Math.max(0, cap));
-}
-
-// ── Memory write with provenance dedupe ────────────────────────────────────
-
-/** Provenance key for a review finding (issue #918: drill-down stays in the DB). */
-export function findingProvenance(findingId: number, repo: RepoInfo): string {
-  return `reviews.db:${findingId};${repo.owner}/${repo.repo}`;
-}
-
-/**
- * Find the canonical topic line of the memory entry carrying `derivedFrom`.
- * Read-only lookup over topics + memory-scores.jsonl (via the scoring store).
- */
-export function findMemoryLineByDerivedFrom(cwd: string, derivedFrom: string): string | null {
-  try {
-    const scores = loadScores(cwd);
-    for (const te of readAllTopicEntries(cwd)) {
-      const hash = entryHash(`- [${te.category}] ${te.text}`);
-      if (scores.entries[hash]?.derivedFrom === derivedFrom) {
-        return `- [${te.category}] ${te.text}`;
-      }
-    }
-  } catch (error: any) {
-    log.debug("derived_from_lookup_failed", { reason: String(error?.message ?? error).slice(0, 200) });
-  }
-  return null;
-}
-
-export interface WriteLessonsResult {
-  added: number;
-  reinforced: number;
-  rejected: number;
-  /** Skipped: this exact finding was already distilled (existing provenance). */
-  skipped: number;
-  /** Lesson texts COMPLETED in this call (added/reinforced/skipped — not rejected). */
-  completed: string[];
-}
-
-/** Pre-collect all `derivedFrom` strings across current topic entries once per batch. */
-function collectExistingDerivedFrom(cwd: string): Set<string> {
-  const existing = new Set<string>();
-  try {
-    const scores = loadScores(cwd);
-    for (const te of readAllTopicEntries(cwd)) {
-      const derivedFrom = scores.entries[entryHash(canonicalTopicLine(te))]?.derivedFrom;
-      if (derivedFrom) existing.add(derivedFrom);
-    }
-  } catch (error: any) {
-    log.debug("derived_from_lookup_failed", { reason: String(error?.message ?? error).slice(0, 200) });
-  }
-  return existing;
-}
-
-/**
- * Pure collector (issue #1974): enqueue distilled review lessons into the shared
- * bounded `.pi/memory/learning-candidates.jsonl` queue for Dream to synthesize
- * into `topics/*.md` & `promotions.md` (never mutates `topics/*.md` directly).
- *
- * Existing `derivedFrom` provenance (either already synthesized in topics or
- * already queued in `learning-candidates.jsonl`) → SKIP so re-fires never
- * duplicate candidates. Conversational chatter, secrets, and prompt-injection
- * directives are permanently dropped; transient queue errors stay retryable.
- * Capped at MAX_MEMORY_WRITES_PER_FIRE.
- */
-export async function enqueueReviewLessons(
-  cwd: string,
-  lessons: DistilledLesson[],
-  repo: RepoInfo,
-  prNumber?: number,
-): Promise<WriteLessonsResult> {
-  const result: WriteLessonsResult = { added: 0, reinforced: 0, rejected: 0, skipped: 0, completed: [] };
-  const batch = lessons.slice(0, MAX_MEMORY_WRITES_PER_FIRE);
-  if (batch.length === 0) return result;
-  const existingDerivedFrom = collectExistingDerivedFrom(cwd);
-  const pr = prNumber ? `${repo.owner}/${repo.repo}#${prNumber}` : undefined;
-  for (const lesson of batch) {
-    if (isReviewChatter(lesson.text)) {
-      result.skipped++;
-      result.completed.push(lesson.text);
-      log.debug("lesson_chatter_filtered", { text: lesson.text.slice(0, 80) });
-      continue;
-    }
-    const derivedFrom = findingProvenance(lesson.findingIds[0]!, repo);
-    if (existingDerivedFrom.has(derivedFrom)) {
-      result.skipped++;
-      result.completed.push(lesson.text);
-      log.debug("lesson_already_distilled", { derivedFrom });
-      continue;
-    }
-    const status = appendLearningCandidate(cwd, {
-      source: "review-learning",
-      ...(pr ? { pr } : {}),
-      category: "lesson",
-      text: lesson.text,
-      destination: "memory",
-      evidenceCount: lesson.findingIds.length,
-      derivedFrom,
-    });
-    if (status === "queued") {
-      result.added++;
-      existingDerivedFrom.add(derivedFrom);
-      result.completed.push(lesson.text);
-    } else if (status === "duplicate" || status === "invalid") {
-      // Permanently invalid candidates (e.g. secret or prompt-injection rejection)
-      // are skipped and marked completed so they never loop forever on retry.
-      result.skipped++;
-      existingDerivedFrom.add(derivedFrom);
-      result.completed.push(lesson.text);
-    } else {
-      result.rejected++;
-      log.warn("lesson_enqueue_failed", { derivedFrom, status });
-    }
-    log.debug("lesson_enqueue", { derivedFrom, status });
-  }
-  return result;
-}
-
-// ── Write-time recall (issue #918 Part B) ─────────────────────────────────────
+// ── Write-time recall ─────────────────────────────────────
 
 /** Path-shaped tokens: `src/api/foo.py`, `docs/readme.md`, `.env.local`. */
 const PATH_TOKEN_RE = /[\w./-]+\.[a-z]{1,4}/gi;
@@ -927,7 +263,7 @@ const BLOCK_HEADER =
 const BLOCK_TAIL = "</review-lessons>";
 
 /** Strip a redundant leading `<path>: ` prefix from rendered finding text
- *  (distilled lessons already carry `<path>: `, while rendering prefixes path again). */
+ *  (stored lessons already carry `<path>: `, while rendering prefixes path again). */
 function stripLeadingPathPrefix(path: string, text: string): string {
   const prefix = `${path}: `;
   if (text.startsWith(prefix) && text.length > prefix.length) {
@@ -1077,9 +413,8 @@ function firstNonEmptyLine(body: string): string {
 
 /** First sentence of a comment body, whitespace-collapsed, ≤ `max` chars. */
 export function firstSentence(body: string, max = MAX_GIST_CHARS): string {
-  // Prefer the un-buried finding title (badges/HTML/Markdown stripped — the
-  // same extraction Part A distills with); fall back to the raw collapsed
-  // body only when no title line can be extracted. Check only the candidate
+  // Prefer the un-buried finding title (badges/HTML/Markdown stripped);
+  // fall back to the raw collapsed body only when no title line can be extracted. Check only the candidate
   // title / first sentence for conversational chatter — never the whole body.
   const rawTitle = extractRawTitleLine(body);
   if (rawTitle && isReviewChatter(rawTitle)) return "";
@@ -1383,7 +718,6 @@ const SKIP_REVIEW_LESSONS_AGENTS = new Set([
   "debugger",
   "docs-fetcher",
   "security-auditor",
-  "pr-retro",
   "e2e-test-planner",
   "e2e-test-executor",
 ]);
@@ -1447,13 +781,6 @@ export interface ReviewLearningOptions {
   repoInfo?: (cwd: string) => RepoInfo | null;
   /** Branch-diff path source — injectable for tests (default: git diff main...HEAD). */
   diffPaths?: (cwd: string) => string[];
-  /** Lesson collector/writer — injectable for tests (default: enqueueReviewLessons). */
-  writeLessons?: (
-    cwd: string,
-    lessons: DistilledLesson[],
-    repo: RepoInfo,
-    prNumber?: number,
-  ) => Promise<WriteLessonsResult> | WriteLessonsResult;
 }
 
 /**
@@ -1480,11 +807,8 @@ export function emitReviewLearningLoaded(
 export function createReviewLearning(options: ReviewLearningOptions = {}) {
   const repoInfo = options.repoInfo ?? resolveRepoInfo;
   const diffPaths = options.diffPaths ?? branchDiffPaths;
-  const writeLessons = options.writeLessons ?? enqueueReviewLessons;
-  /** In-flight distill gates per review id — serializes overlapping fires. */
-  const distillLocks = new Map<number, Promise<void>>();
 
-  // Write-time recall session state (Part B): paths that already received a
+  // Write-time recall session state: paths that already received a
   // full injection this session, paths already checked (findings or not —
   // a no-findings path must not re-query the DB on every later write), and
   // whether any full block went out yet — later per-path hints degrade to
@@ -1496,236 +820,6 @@ export function createReviewLearning(options: ReviewLearningOptions = {}) {
     fullBlockInjected: false,
   };
 
-  /**
-   * Full distillation pipeline for one address or store-session fire.
-   * `command` identifies the addressed PR (address `--json` file →
-   * metadata.pr_number, or the store-session JSON's pr_url — no
-   * newest-JSON fallback, which could target a leftover file from another
-   * PR after the final run deletes its own). Selection is PR-SCOPED when
-   * the PR is known: ALL review rows of that PR are processed — session
-   * loops store one row per commit, so earlier groups and findings appended
-   * to already-processed rows must distill too (Qodo 16d84431). A store-
-   * session command whose PR cannot be resolved is a NO-OP (never the
-   * repo-newest fallback — that would distill another PR, Qodo 86f1855b).
-   * Repo-wide newest selection happens ONLY when no explicit target exists
-   * (prNumber null — the final storing run whose JSON was just deleted).
-   * A review whose lesson writes were REJECTED stays retryable, but only its
-   * UNWRITTEN lessons are re-attempted (completed lessons are persisted per
-   * review — re-processing them would inflate evidence without a new
-   * occurrence). Settings-gated, fail-soft.
-   */
-  const distill = async (cwd: string, command?: string): Promise<void> => {
-    if (!getSetting(cwd, "review_learning")) {
-      log.debug("disabled_by_setting", { cwd });
-      return;
-    }
-    const repo = repoInfo(cwd);
-    if (!repo) {
-      log.debug("skipped_no_repo", { cwd });
-      return;
-    }
-    const dataDir = getProjectDataDir(cwd);
-    const dbPath = join(dataDir, "reviews.db");
-    const distilled = loadDistilledReviews(dataDir);
-    const { prNumber, target } = parsePrCommand(command, cwd);
-    if (prNumber === null && command !== undefined && isReviewsStoreSessionCommand(command)) {
-      // The session JSON is the loop's own record and is never deleted — an
-      // unresolved PR means the read failed; falling back to the newest
-      // review would distill a DIFFERENT PR's findings.
-      log.warn("skipped_store_session_pr_unresolved", {
-        cwd,
-        command: String(command).slice(0, 120),
-      });
-      return;
-    }
-    let reviews: ReviewRow[];
-    /** The repo the matched rows are stored under — lesson provenance must
-     *  name it, not the checkout origin: a fork session stores rows (and
-     *  recalls them) under the pr_url repo, and provenance keyed to the
-     *  fork would never match at write time (Qodo 66cc6bfe). */
-    let rowsRepo: RepoInfo = repo;
-    if (prNumber !== null) {
-      // Explicit target: every review row of the PR, oldest first. The
-      // command-named repo (address --json metadata or session pr_url) is
-      // AUTHORITATIVE — rows are always stored under the repo the fetch/
-      // store ran as, so a target with no rows is a no-op, NEVER a fall
-      // back to origin: an unrelated same-numbered PR there would distill
-      // the wrong repository's findings (Qodo 1c8fc091). A fork checkout
-      // (origin = fork, rows under the upstream pr_url repo) still finds
-      // its rows through the target.
-      if (target) {
-        rowsRepo = { owner: target.owner, repo: target.repo };
-        reviews = getReviewsForPr(dbPath, target.owner, target.repo, prNumber);
-      } else {
-        reviews = getReviewsForPr(dbPath, repo.owner, repo.repo, prNumber);
-      }
-      if (reviews.length === 0) {
-        log.debug("skipped_no_review_row", {
-          owner: rowsRepo.owner, repo: rowsRepo.repo, prNumber,
-          origin: `${repo.owner}/${repo.repo}`,
-        });
-        return;
-      }
-    } else {
-      // No explicit target (final storing run deleted its JSON): the newest
-      // review for the repo is exactly the just-stored row. Already
-      // distilled → no-op (nothing can have been appended without a PR).
-      const latest = getLatestReview(dbPath, repo.owner, repo.repo);
-      if (!latest) {
-        log.debug("skipped_no_review_row", { owner: repo.owner, repo: repo.repo, prNumber: null });
-        return;
-      }
-      if (distilled.has(latest.id)) {
-        log.debug("skipped_review_already_distilled", { reviewId: latest.id, prNumber: latest.prNumber });
-        return;
-      }
-      reviews = [latest];
-    }
-    // Per-FIRE write budget across ALL reviews of the PR (Qodo 062e8e28):
-    // the docs' "~5 lessons per fire" cap is per distill() call, not per
-    // review row — a multi-round PR must not dump 5×N lessons into memory
-    // at once. Remaining lessons distill on the next fire (completed-aware
-    // lesson selection walks forward).
-    let budget = MAX_MEMORY_WRITES_PER_FIRE;
-    let writes = 0;
-    let remainingLessons = 0;
-    for (const review of reviews) {
-      if (budget <= 0) {
-        log.debug("distill_budget_exhausted", { reviewId: review.id, prNumber: review.prNumber });
-        remainingLessons += 1; // at least this review still has pending work
-        continue;
-      }
-      const result = await distillWithLock(cwd, review, dataDir, dbPath, rowsRepo, budget);
-      budget -= result.consumed;
-      writes += result.writes;
-      remainingLessons += result.remaining;
-    }
-    if (remainingLessons > 0 && writes > 0) {
-      // Lessons remain and this fire made progress — schedule the next
-      // burst so a session's FINAL store still drains every lesson (no
-      // later trigger exists after convergence, Qodo eceb273e). Progress
-      // gating (writes > 0) prevents an infinite loop when every remaining
-      // lesson is persistently rejected.
-      log.debug("distill_continuation_scheduled", { remainingLessons, writes });
-      setImmediate(() => {
-        void distill(cwd, command).catch((error) =>
-          log.warn("distill_unexpected_failure", { reason: String((error as any)?.message ?? error).slice(0, 300) }),
-        );
-      });
-    }
-  };
-
-  /**
-   * Per-review serialization: overlapping address fires (two bash results in
-   * one turn, a retried command) would otherwise both read the completed-
-   * lesson state before either async write finishes and double-write the
-   * same lessons — inflating counts and evidence. The second fire waits for
-   * the first, then re-reads state (the first may have just completed the
-   * review) before doing any work. Returns the number of memory writes
-   * consumed (bounded by `budget` — the per-fire cap is shared across all
-   * reviews of the PR, Qodo 062e8e28).
-   */
-  const distillWithLock = async (
-    cwd: string,
-    review: ReviewRow,
-    dataDir: string,
-    dbPath: string,
-    repo: RepoInfo,
-    budget: number,
-  ): Promise<{ consumed: number; writes: number; remaining: number }> => {
-    const previous = distillLocks.get(review.id) ?? Promise.resolve();
-    let release!: () => void;
-    const current = new Promise<void>((resolve) => (release = resolve));
-    distillLocks.set(review.id, current);
-    try {
-      await previous;
-      return await distillLockedReview(cwd, review, dataDir, dbPath, repo, budget);
-    } finally {
-      release();
-      if (distillLocks.get(review.id) === current) distillLocks.delete(review.id);
-    }
-  };
-
-  /**
-   * The distill pipeline body — runs holding the per-review lock. Budget is
-   * the fire's remaining write allowance; REJECTED lessons do not consume
-   * it (a persistently rejected lesson must not starve the PR's later
-   * reviews, Qodo 850bb32d — it is re-attempted on later fires for free).
-   * A review whose lessons were cut short by the budget is not marked
-   * distilled-error: the completed-aware lesson walk picks up its remainder
-   * on the next fire.
-   */
-  const distillLockedReview = async (
-    cwd: string,
-    review: ReviewRow,
-    dataDir: string,
-    dbPath: string,
-    repo: RepoInfo,
-    budget: number,
-  ): Promise<{ consumed: number; writes: number; remaining: number }> => {
-    const findings = getAddressedComments(dbPath, review.id);
-    if (findings.length === 0) {
-      log.debug("skipped_no_addressed_findings", { reviewId: review.id });
-      return { consumed: 0, writes: 0, remaining: 0 };
-    }
-    log.info("distill_start", {
-      owner: repo.owner, repo: repo.repo, prNumber: review.prNumber, reviewId: review.id, findings: findings.length,
-    });
-    // Compute all distinct lessons once and derive both the pending slice
-    // and total count from it (avoids re-ranking/re-cleaning findings twice).
-    const completed = loadReviewLessons(dataDir).get(review.id) ?? new Set<string>();
-    const allLessons = distillLessons(findings, new Set(), Number.MAX_SAFE_INTEGER);
-    const totalLessons = allLessons.length;
-    const lessons = (completed.size > 0
-      ? allLessons.filter((lesson) => !completed.has(lesson.text))
-      : allLessons
-    ).slice(0, MAX_FINDINGS_PER_FIRE);
-    if (lessons.length === 0) {
-      log.info("distill_finish", { findings: findings.length, lessons: 0, reason: "no lessons distilled" });
-      markReviewDistilled(dataDir, review.id);
-      return { consumed: 0, writes: 0, remaining: 0 };
-    }
-    const pending = lessons.slice(0, Math.max(0, budget));
-    if (pending.length === 0) {
-      log.debug("distill_budget_exhausted_before_review", { reviewId: review.id });
-      return { consumed: 0, writes: 0, remaining: 1 };
-    }
-    const written = await writeLessons(cwd, pending, repo, review.prNumber);
-    if (written.completed.length > 0) recordReviewLessons(dataDir, review.id, written.completed);
-    // Only actual memory writes consume the budget — rejected lessons are
-    // re-attempted on later fires without starving anyone (Qodo 850bb32d).
-    const consumed = written.added + written.reinforced + written.skipped;
-    if (written.rejected > 0) {
-      // Rejected writes are retryable, not complete — the review stays
-      // unmarked; the next fire re-attempts ONLY the still-unwritten lessons.
-      log.warn("distill_incomplete", {
-        reviewId: review.id,
-        rejected: written.rejected,
-        completed: written.completed.length,
-        pending: pending.length,
-      });
-    }
-    // The review is marked distilled only when every distinct lesson was
-    // completed; a review cut short by the budget (or with rejected
-    // lessons) stays unmarked — the next fire re-runs it (completed-aware)
-    // and writes the remainder.
-    const doneAfter = completed.size + written.completed.length;
-    if (doneAfter >= totalLessons) {
-      markReviewDistilled(dataDir, review.id);
-    }
-    log.info("distill_finish", {
-      reviewId: review.id,
-      findings: findings.length,
-      lessons: lessons.length,
-      added: written.added,
-      reinforced: written.reinforced,
-      rejected: written.rejected,
-      skipped: written.skipped,
-      budgetRemaining: budget - consumed,
-    });
-    return { consumed, writes: consumed, remaining: doneAfter >= totalLessons ? 0 : 1 };
-  };
-
   const register = (pi: ExtensionAPI): void => {
     // Reload observability: stamp the running module's mtime at registration
     // (registration re-runs on /reload). Comparing this against the deployed
@@ -1733,9 +827,7 @@ export function createReviewLearning(options: ReviewLearningOptions = {}) {
     // mechanically — no guessing about whether a reload happened.
     emitReviewLearningLoaded();
 
-    // Subagent children never run `reviews address` and receive lessons via
-    // parent dispatch rewrite. Supervised COMS peers keep read-only recall
-    // hooks active (Part B) while skipping background LLM distillation (Part A).
+    // Subagent children receive lessons through the parent's dispatch rewrite.
     if (process.env.PI_SUBAGENT_CHILD === "1") return;
 
     const resetRecall = () => {
@@ -1758,35 +850,6 @@ export function createReviewLearning(options: ReviewLearningOptions = {}) {
     pi.on("session_start", restoreRecall);
     pi.on("session_tree", restoreRecall);
     pi.on("session_compact", resetRecall);
-
-    // Part A — address-fire distillation watcher (first among tool_result
-    // handlers; tests index it as handlers.get("tool_result")[0]).
-    // Skipped inside headless child sessions (supervised COMS peers / subagents)
-    // so peers never run duplicate LLM distillations against shared `.pi/data/reviews.db`.
-    if (!isHeadlessChildSession()) {
-      pi.on("tool_result", (event: any, ctx: any) => {
-        try {
-          if (event?.isError) return;
-          const tool = String(event?.toolName ?? "").toLowerCase();
-          if (tool !== "bash") return;
-          const command = event?.input?.command;
-          if (!isReviewsAddressCommand(command) && !isReviewsStoreSessionCommand(command)) return;
-          log.debug("address_detected", { cwd: ctx?.cwd, command: String(command).slice(0, 120) });
-          // Fire-and-forget, deferred past the handler's synchronous frame —
-          // the tool result must not wait for git exec, SQLite queries, or the
-          // provenance lookup (all sync I/O inside `distill` before its first
-          // await). All failures are handled inside `distill` (log.warn, never
-          // throw).
-          setImmediate(() => {
-            void distill(ctx.cwd, command).catch((error) =>
-              log.warn("distill_unexpected_failure", { reason: String((error as any)?.message ?? error).slice(0, 300) }),
-            );
-          });
-        } catch (error: any) {
-          log.warn("tool_result_handler_failed", { reason: String(error?.message ?? error).slice(0, 300) });
-        }
-      });
-    }
 
     // Surface 1 — before_agent_start injection (trail-gate pattern).
     // Purely mechanical path extraction (prompt tokens + branch diff), sync
@@ -1958,7 +1021,7 @@ export function createReviewLearning(options: ReviewLearningOptions = {}) {
     });
   };
 
-  return { register, distill };
+  return { register };
 }
 
 export function registerReviewLearning(pi: ExtensionAPI): void {

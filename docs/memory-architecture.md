@@ -1,6 +1,6 @@
 # Memory Architecture
 
-Pi’s memory architecture is the layer that turns one-off conversations into durable project knowledge. It matters because it decides what the agent remembers, what it forgets, what gets surfaced automatically in future turns, and when repeated lessons become stronger guardrails instead of loose suggestions.
+Pi’s memory architecture is the layer that turns one-off conversations into durable project knowledge. It matters because it decides what the agent remembers, what it forgets, and what gets surfaced automatically in future turns.
 
 The practical result is simple: you spend less time repeating project conventions, and the agent gets better at bringing the right context back at the right moment.
 
@@ -18,8 +18,7 @@ The memory system is local, file-backed, and layered. Topic files are the source
 | Score index | Stability score, evidence count, lifecycle, enforcement metadata | `.pi/data/state.db` (`kv_state` key `memory-scoring`) | Decides which memories stay active and which fade out. Legacy `.pi/memory/memory-scores.jsonl` and `memory-scores.json` are auto-migrated once on first access. |
 | Embedding store | Local 384-dim `Float32Array` BLOB vectors for semantic matching | `.pi/data/state.db` (`embedding_meta` + `embeddings` tables) | Lets Pi retrieve related memories even when the wording changes, ~4× smaller than JSON float arrays. Legacy `.pi/memory/embeddings.jsonl` and `embeddings.json` are auto-migrated once on first access. |
 | Situation report | Token-budgeted summary for prompt injection | Built at runtime | Determines what memory the agent actually sees during a turn. |
-| Promotion queue | Candidates for skills, enforcement, project rules, or propose-only efficiency optimizations | `.pi/memory/promotions.md` | Captures repeated patterns and measured waste; `destination: optimize` is excluded from `<project_memory>` and surfaced via the TUI `⚡N` badge, PiDash, and `/optimize`. |
-| Candidate queues | Bounded collector queues for preferences, procedures, PR retro / code-review learnings, and `$0` efficiency telemetry | `.pi/memory/{preference,procedure,learning,efficiency}-candidates.jsonl` | Keeps background collectors decoupled from `topics/*.md` and `promotions.md` so Dream is the single synthesizer (#1974, #2066). |
+| Candidate queue | Bounded queue of stated preferences | `.pi/memory/preference-candidates.jsonl` | Keeps the background extractor decoupled from `topics/*.md` so Dream is the single synthesizer (#1974). |
 | Provenance pending / sidecar | Source-session and verified user-quote metadata | `.pi/data/state.db` (`kv_state` key `memory-provenance`) + optional dream sidecar `.pi/memory/provenance-pending.jsonl` | Preserves where a memory came from without letting background jobs edit the score store directly. |
 | Zero-LLM lint & archive | Last deterministic lint counts and archived expired/stale entries | `.pi/data/state.db` (`kv_state` key `memory-lint`) + `.pi/memory/archived.jsonl` | Cleans expired, stale single-evidence, and normalized duplicate entries before LLM dreaming without losing archived history. |
 
@@ -31,7 +30,6 @@ The memory system is local, file-backed, and layered. Topic files are the source
 4. The embedding layer lazily creates or refreshes binary `Float32Array` BLOB vectors in `.pi/data/state.db` for semantic search.
 5. On `before_agent_start`, Pi pins the startup situation report once per session in the structured `project_memory` system-prompt section (keeping the provider prompt prefix cache-stable across turns and mid-session memory writes). `estimateMemoryBudget()` honors the configured `memory_token_budget` directly (default 1700 tokens; `0` disables injection) even when the base system prompt exceeds 32KB (#1964). Per-turn dynamic context — contextual vector matches, relevant past sessions, ticking async job status, one-time `# Project Memory Updates` notices when entries are added, reinforced, edited, invalidated, or removed, and (after turn 10 or compaction) hard-capped `AGENTS.md` / `CLAUDE.md` rule reminders — is delivered outside the system prompt prefix in a hidden `orchestrator-turn-context` message appended after the user prompt (#1414, #1964, #1975). Contextual memories and recalled `AGENTS.md` bullets are deduplicated within a bounded 6-turn window (with memories cleared immediately if reinforced or edited) so they do not repeat on back-to-back turns while still re-surfacing later in long sessions; past-session snippets are deduplicated per session, and all dedup state resets on `session_start`, `session_compact`, and `session_tree` (#1683, #1964, #1975). On `session_start` and `session_tree`, past-session snippets, scoped rules, review lessons and Trail pointers that are still in the model's context count as delivered, so a reload does not send them again.
 6. Before compaction (`session_before_compact`), Pi injects a compact, bounded block of standing project memories (pinned, enforced, and top-scored rules/decisions) into the compaction input so summaries stay consistent with project memory; after compaction commits (`session_compact`), the pinned session snapshot refreshes cleanly, pending mid-session notices are cleared, and turn-time `AGENTS.md` / `CLAUDE.md` bullet recall activates immediately (#1422, #1975).
-7. As evidence accumulates, the promotion system proposes stronger structures such as enforcement metadata or reusable skills.
 
 > **Note:** The architecture is intentionally split between human-editable topic files and a WAL-mode SQLite state store (`.pi/data/state.db`, built-in `node:sqlite`, `journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`). That keeps memory easy to inspect while providing atomic cross-process concurrency across Pi sessions and COMS peers.
 
@@ -66,9 +64,7 @@ Every layer is a standalone module under `extensions/orchestrator/`:
 | Contradiction engine | `memory-contradiction.ts` | Internal read-only NLP contradiction heuristics (clause-scoped polarity clash + vector narrowing). |
 | Session search | `session-search.ts` | Keyword index over past conversation summaries. |
 | Enforcement rules | `enforcement-rules.ts` | Code-enforced memories (triggers, actions, verifiers). |
-| Promotion queue | `promotion-queue.ts` | Graduates high-evidence memories into stronger structures. |
 | Preference extractor | `preference-extractor.ts` | Detects stated preferences in conversation and queues them in `preference-candidates.jsonl`. |
-| Learning queue | `learning-queue.ts` | Crash-safe locked `.pi/memory/learning-candidates.jsonl` queue (max 200 entries) fed by pure collectors (`review-learning.ts` Part A, `pr-retro.ts`) and drained on Dream success (#1974). |
 | Query classifier | `memory-query-class.ts` | Classifies the prompt to bias injection priorities. |
 | Project instruction recall | `agents-md-recall.ts` | Zero-LLM, mtime-cached parser and relevance scorer that surfaces up to 2 bullets (`<= 300` chars) from project `AGENTS.md` / `CLAUDE.md` in long or post-compaction sessions without copying them into `.pi/memory/` (#1975). |
 
@@ -267,23 +263,17 @@ lands memories directly (#961). Questions ("Do I always need to…?"), one-off p
 everything else is discarded, and the queue is rewritten keeping only concurrently appended entries. The LLM path (`memory_add` + guardrails)
 remains available for immediate capture.
 
-Similarly, `skill-maintenance.ts` silently queues sanitized multi-step or owner-revised workflow candidates into
-`.pi/memory/procedure-candidates.jsonl` (capped at 100 entries under a shared file lock, `0o600`, zero TUI toasts) for Dreaming Step 3c
-to read alongside past sessions — discarding one-off/task-scoped tasks and promoting only genuinely reusable
-recurring workflows into `.pi/skills/<name>/SKILL.md` or `.pi/memory/promotions.md`, after which `onComplete` drains the processed entries under the same lock while preserving concurrent appends.
-
 ### Collector → Dream Synthesizer invariant (#1974)
 
-Background learning collectors never race directly into `topics/*.md` or `promotions.md`:
+Background collectors never write into `topics/*.md` directly:
 
-- **Pure collectors:** `review-learning.ts` (Part A distillation), `pr-retro.ts` (`distillRetroLessons`), and `efficiency-collector.ts` (`tool_call`/`tool_result` metadata + best-effort `rtk` telemetry) never rewrite bash outputs or store secrets/stdout; they append compact bounded entries to `.pi/memory/learning-candidates.jsonl` and `.pi/memory/efficiency-candidates.jsonl` (capped at 200 entries each under shared crash-safe queue locks).
-- **Dream as single synthesizer:** `dreaming.ts` watches `preference-candidates.jsonl`, `procedure-candidates.jsonl`, `learning-candidates.jsonl`, and `efficiency-candidates.jsonl` in `DREAM_CANDIDATE_QUEUES`. Pending `learning-candidates.jsonl` or `efficiency-candidates.jsonl` entries wake `hasPendingCandidateEntries()`, surface in `extractDreamSessionDeltaExcerpt()`, and bypass the trivial-session skip so Dream consolidates learnings in Step `3d` and aggregates high-signal waste (`>=15 KB` single run or `>=2×` recurrence) in Step `3e` into propose-only `destination: optimize` candidates in `.pi/memory/promotions.md` (with `target_file`, `measured_waste`, and `suggestion`, never auto-mutating scripts, repo code, `rtk` config, prompts, or `rules/`). `formatPromotionsForReport()` excludes `destination: optimize` so normal turns pay zero extra prompt tokens; findings surface exclusively via the TUI footer `⚡N` badge, PiDash `MemoryPanel` / `GET /api/memory`, and `/optimize`. `onComplete` drains only the snapshotted lines on success and preserves queued entries on worker failure.
-- **Strict immutability boundary:** `restoreProtectedTopicLines()` restores only `*(pinned)*` and `*(enforced)*` entries verbatim — unpinned/unenforced review and retro lessons remain consolidatable and prunable by Dream so topics stay clean and under `<20` entries.
-- **Immediate interactive & read-only paths:** explicit interactive `memory_add` still writes directly to `topics/*.md` so mid-session user pins take effect immediately, and write-time `<review-lessons>` recall still queries `.pi/data/reviews.db` read-only with conversational chatter filtered at both extraction and recall time.
+- **Dream is the single synthesizer:** the preference extractor only appends to `preference-candidates.jsonl`; `dreaming.ts` reads that queue and decides what becomes a memory.
+- **Strict immutability boundary:** `restoreProtectedTopicLines()` restores only `*(pinned)*` and `*(enforced)*` entries verbatim — unpinned/unenforced entries remain consolidatable and prunable by Dream so topics stay clean and under `<20` entries.
+- **Immediate interactive & read-only paths:** explicit interactive `memory_add` still writes directly to `topics/*.md` so mid-session user pins take effect immediately, and write-time `<review-lessons>` recall still queries `.pi/data/reviews.db` read-only with conversational chatter filtered out.
 
 ### The write path guards against bad memories
 
-Every producer — `memory_add`, `memory_edit`, `memory_remove`, promotions, dreaming restores, lint repairs, and rebuilds — funnels through `memory-store.ts` (with contradiction heuristics isolated in `memory-contradiction.ts`), which enforces,
+Every producer — `memory_add`, `memory_edit`, `memory_remove`, dreaming restores, lint repairs, and rebuilds — funnels through `memory-store.ts` (with contradiction heuristics isolated in `memory-contradiction.ts`), which enforces,
 in order:
 
 1. **Secret-pattern guard** (#1579) — rejects any add or edit whose `text`, `derivedFrom`, or
@@ -343,56 +333,7 @@ Entries can carry a `scope` (`session`, `task`, or `project`, the default). Sess
 expiry safety net, are never injected into the situation report of a later session, and are pruned by the
 periodic rebuild once expired.
 
-### Promotion turns repeated memories into stronger structure
-
-When a memory accumulates enough evidence, Pi can promote it.
-
-Current promotion destinations are:
-
-| Destination | What happens |
-|---|---|
-| `memory` | Keep as regular memory. |
-| `skill` | Multi-step patterns can be proposed as reusable skills. |
-| `enforcement` | Safe, high-confidence rules can be applied automatically. |
-| `project_rule` | Project-wide conventions are queued as proposals only. |
-| `discard` | Low-value or superseded items can be marked for removal. |
-
-Evidence thresholds are `3` for enforcement, `3` for skill, and `5` for project rule.
-
-A promotion pass runs at three moments: when a dream completes (`onComplete`), when `memory_reinforce`
-pushes an entry across an evidence threshold, and when the dream or `memory_consolidate` prompt writers
-flag candidates while reorganizing memory.
-
-The queue is stored in `.pi/memory/promotions.md` with statuses of `proposed`, `applied`, or `rejected`.
-
-#### Post-merge PR retrospective distillation (`pr-retro.ts`)
-
-When `pr_retro_on_merge` is enabled (strictly opt-in, default `false`), the read-only `PR_RETRO_AGENT`
-(`tools: ["read"]`) can append an optional fenced ```` ```pr-retro-lessons ```` JSON array block (0–3 standing
-cross-PR process, workflow, tooling, testing, or integration lessons, `<=100` chars each — excluding PR-specific stats
-and line-level review comments already covered by `review-learning.ts`) at the end of `.pi/data/retros/pr-<N>.md` in
-the same LLM call.
-
-In the trusted TypeScript `onComplete` boundary (`parseRetroLessons` / `distillRetroLessons` in
-`extensions/orchestrator/pr-retro.ts`):
-
-- The parser validates the schema strictly, caps output to 3 lessons, trims text to `<=100` chars, strips
-  ANSI/control/delimiter markers, drops prompt-injection directives, and fails safely on missing or malformed JSON.
-- As a **pure collector** (#1974), `distillRetroLessons` appends sanitized lessons into `.pi/memory/learning-candidates.jsonl`
-  with `source: "pr-retro"`, `pr: "<owner>/<repo>#<N>"`, `derivedFrom: "pr-retro:pr-<N>;<owner>/<repo>"`, and distinct-PR
-  `evidenceCount` — never writing directly to `topics/*.md` or `.pi/memory/promotions.md`.
-- Distillation state (`distilled` and `lessonPrs`) is tracked idempotently in `.pi/data/pr-retro-state.json` under the
-  shared state and distillation locks so concurrent runs, retries, and partial-write recoveries never double-count.
-- When a `pr-retro:*` lesson recurs across `>= 2` distinct PRs, the queued candidate carries `evidenceCount >= 2` and its
-  suggested graduation destination (`enforcement` when explicit or when `trigger` + `action` are present, otherwise
-  `project_rule`) so Dream Step `3d` consolidates topics and proposes a `status: proposed` candidate in
-  `.pi/memory/promotions.md` — never auto-editing `AGENTS.md` or `rules/`.
-
-A few important boundaries keep this safe:
-
-- enforcement auto-application is limited to high-confidence cases
-- project rules are never auto-written into `rules/` or `.pi/rules/`
-- promotion state is visible in a plain Markdown file instead of being hidden in a binary store
+### Enforced memories are bound to their text
 
 > **Warning:** Enforced memories are text-hash keyed. If background maintenance rewrites the text of an enforced entry, the binding would break, so the system explicitly protects those entries.
 
@@ -426,11 +367,11 @@ That matters if you are carrying an older repo or restoring archived state: the 
 ## How It Affects the User
 
 - **The agent remembers durable project context without re-reading everything.** The situation report surfaces the highest-value memories automatically.
-- **Project conventions get stronger over time.** Repeated lessons accumulate evidence and can eventually become enforcement metadata or promotion candidates.
+- **Project conventions get stronger over time.** Repeated lessons accumulate evidence and stay in context longer.
 - **Semantic recall works even when wording changes.** Local embeddings let Pi match meaning, not just exact phrases.
-- **Memory stays inspectable.** Topic files, score indexes, embedding caches, and promotion queues all live on disk in predictable locations.
+- **Memory stays inspectable.** Topic files, score indexes, and embedding caches all live on disk in predictable locations.
 - **Old state is still recoverable.** If your project used the older memory database, the Python CLI can migrate it into the current topic-file model.
-- **Background consolidation stays safe.** Dreaming, provenance merges, and promotion passes operate through sidecars and queues instead of rewriting everything in place.
+- **Background consolidation stays safe.** Dreaming and provenance merges operate through sidecars and queues instead of rewriting everything in place.
 
 ## Review-Adjacent Stores
 
@@ -467,15 +408,14 @@ See [Automating Code Reviews](automating-code-reviews.html) for the review workf
 
 ## Opt-In Decision Model Integrations
 
-When `decision_model_enabled: true` (default `false` — zero extra LLM tokens when off), five memory, dreaming, skill, and promotion paths run through the shared single-prefill classifier (`extensions/shared/decision-model.ts`). Every path enforces a strict fallback invariant: on any disabled state, error, timeout, missing auth, or malformed response, it falls back cleanly to the existing static code path. Every decision-model verdict — both approve/allow and deny/block/skip/discard/classify — includes a `[decision-model: <provider>/<model> · <outcome>]` attribution tag via `formatDecisionModelAttribution()`.
+When `decision_model_enabled: true` (default `false` — zero extra LLM tokens when off), four memory, dreaming, and skill paths run through the shared single-prefill classifier (`extensions/shared/decision-model.ts`). Every path enforces a strict fallback invariant: on any disabled state, error, timeout, missing auth, or malformed response, it falls back cleanly to the existing static code path. Every decision-model verdict — both approve/allow and deny/block/skip/discard/classify — includes a `[decision-model: <provider>/<model> · <outcome>]` attribution tag via `formatDecisionModelAttribution()`.
 
 1. **Semantic contradiction verifier (`extensions/orchestrator/memory-contradiction.ts`).** Keeps vector search top-K candidate selection and runs the deterministic `quotedMask()` pre-pass (`maskQuotedForDecision()`) so quoted examples are masked before classification. Evaluates each top-K candidate pair with `contradicts` (`bool`/`noul`, calibrated threshold `>= 0.75`), eliminating keyword-overlap false positives while catching paraphrased opposites. Pinned-memory immutability and `overrideConflicts` semantics stay identical; any error or timeout falls back to the static polarity matcher.
 2. **Standing-rule & write-injection gate (`extensions/orchestrator/memory-store.ts`).** For non-session, non-pinned `memory_add` and `memory_edit` writes, sends one bundled call with two `bool`/`noul` questions: `is_standing_memory` (rejects one-off grants, task-scoped asks, version migrations, transient session state, and unimplemented ideas while allowing durable rules with quoted examples) and `prompt_injection` (blocks malicious memory-poisoning payloads). Pinned and session-scoped writes bypass this decision call; any error or timeout falls back to `isGrantText()` / `isTaskScopedText()`.
 3. **Dreaming session quality pre-gate (`extensions/orchestrator/dreaming.ts`).** Before spawning a background dreaming worker, runs `worth_dreaming` (`bool`/`noul`) over the bounded session delta excerpt since `.dream-watermark` (plus pending queue summaries). When `false`, skips spawning the generative worker, advances `.dream-watermark` cleanly, increments `skippedTrivialDreams`, and logs `info` with attribution via `createLogger("dreaming")`. When `true` or on any error/timeout, proceeds with normal worker spawn.
-4. **Auto skill creator & procedure-candidate filter (`extensions/orchestrator/skill-maintenance.ts`).** Classifies recorded procedure candidates with a 3-way `choice` (`create_new_skill` / `update_existing_skill` / `discard_noise`) alongside a `prompt_injection` check, passing a compact summary of loaded skills (`pi.getCommands()` + `.pi/skills/`). Immediately discards noise and prompt-injection payloads, tags `update_existing_skill` with target context, and retains novel workflows. Also scans candidate skill text for prompt injection before auto-writing in `tool_call`. Any error or timeout falls back to the existing queue/write behavior.
-5. **Memory promotion destination classifier (`extensions/orchestrator/memory-promotion.ts`).** Classifies recurring memories (`evidenceCount >= 3`) with a 4-way `choice` (`code_enforcement` / `skill` / `project_rule` / `keep_memory_only`). Preserves the propose-only contract (`project_rule` only appends `status: proposed` to `.pi/memory/promotions.md` and never writes `rules/` or `AGENTS.md`). Any error or timeout falls back to `inferMechanicalEnforcement()`.
+4. **Skill write scan (`extensions/orchestrator/skill-maintenance.ts`).** Scans skill text for prompt injection before a skill file is written. Any error or timeout falls back to the normal write behavior.
 
-Live memory/dream/skill decision telemetry (`contradictionVerifications`, `contradictionsDetected`, `blockedInjectionWrites`, `standingRejections`, `skippedTrivialDreams`, `filteredNoiseProcedures`, `promotionClassifications`) is exposed on `GET /api/decision-model`, `GET /api/memory`, PiDash's collapsible Decision Model card, and PiDash's Memory panel.
+Live memory/dream/skill decision telemetry (`contradictionVerifications`, `contradictionsDetected`, `blockedInjectionWrites`, `standingRejections`, `skippedTrivialDreams`) is exposed on `GET /api/decision-model`, `GET /api/memory`, PiDash's collapsible Decision Model card, and PiDash's Memory panel.
 
 ## Contributor Documentation
 
@@ -488,7 +428,7 @@ memory-backed enforcement is code-enforced, which is only injected, and which is
 - See [Commands and Tools Reference](commands-and-tools.html) for the full `memory_*` tool reference
   (`memory_search`, `memory_reinforce`, `memory_add`, `memory_remove`, `memory_edit`, `memory_reflect`,
   `memory_consolidate`, `memory_topics`).
-- See [Background Memory Consolidation (Dreaming)](background-dreaming.html) for the background process that extracts, reorganizes, and promotes memories over time.
+- See [Background Memory Consolidation (Dreaming)](background-dreaming.html) for the background process that extracts and reorganizes memories over time.
 - See [Implementing Command Guards](safety-enforcements.html) for the enforcement side of memories that graduate into hard rules.
 - See [Configuration & Settings](configuration.html) for the knobs that affect memory timing and runtime behavior.
 - See [myk_pi_tools CLI Reference](cli-reference.html) for the Python commands that manage topic files and perform legacy migration.

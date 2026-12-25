@@ -93,7 +93,7 @@ Read-only commands with dangerous patterns in args are also excluded from confir
 ## Subagent Parent Confirmation Bridge (`subagent-confirm-bridge.ts`)
 
 Sync and async subagents run with `PI_SUBAGENT_CHILD=1` and no local terminal UI. When an interactive TUI parent
-(`hasInteractiveTui(ctx)`) spawns a non-background subagent (never `fireAndForget`, cron, dream, or `pr-retro`), the
+(`hasInteractiveTui(ctx)`) spawns a non-background subagent (never `fireAndForget`, cron, or dream), the
 parent registers the spawn with `pi-ws-server` (`confirm.*` RPC over `ws://`/`wss://` — no local `.sock` files or
 `os.tmpdir()` fallbacks) and passes per-spawn `__PI_CONFIRM_BRIDGE_URL` and 32-byte hex
 `__PI_CONFIRM_BRIDGE_TOKEN` env vars:

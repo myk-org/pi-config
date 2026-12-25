@@ -60,7 +60,7 @@ pi-config/
 │   │   ├── async-wait.ts            # Shared helper for waiting on async result files
 │   │   ├── cron.ts                   # /cron scheduled tasks and session/project scope handling
 │   │   ├── dreaming.ts              # Background memory consolidation (inspired by OpenClaw) + memory_dream tool
-│   │   ├── skill-maintenance.ts     # /adopt-skill + skill_adopt tool, marked-skill write guard, in-turn nudge, provenance + one-line notice, silent procedure-candidates.jsonl Dreaming queue (#1582, #1636)
+│   │   ├── skill-maintenance.ts     # /adopt-skill + skill_adopt tool, marked-skill write guard, in-turn nudge, provenance + one-line notice
 │   │   ├── mandatory-skills.ts      # Opt-in mandatory skill gate (`require-before-work` frontmatter modes `true`/`work` broad gate and `pr` PR/issue-publishing gate, positive work-starting tools + issue/PR/branch/commit/push bash triggers, `PI_SUBAGENT_CHILD`/`PI_COMS_SUPERVISED_PEER` skip, full instruction line coverage via canonical `realpath`, deploy-reload read-state preservation, exemptions, cached discovery, and session/compaction resets; #2058, #2068)
 │   │   ├── bash-policy.ts           # Deep bash enforcement policy — unified shell lexing/scanning, DANGEROUS_RULES, Stage-A deterministic mechanics (`evaluateBashStageA`) and Stage-B static checks (`evaluateBashStageBStatic`, `handleDecisionFlaggedDangerousBash`)
 │   │   ├── bash-decision-stage.ts   # 2-stage bash security coordinator (Stage A deterministic context + escaping-symlink map; Stage B 1-call bundled 5-question decision model with automatic static fallback & attribution) (#1856, #1927)
@@ -84,11 +84,7 @@ pi-config/
 │   │   ├── model-tiers.ts           # Model tiers (free/low/high): user model lists per kind of work and the order they are tried
 │   │   ├── resolve-agent-model.ts   # Resolve effective model/provider/thinking for an agent (priority chain)
 │   │   ├── review-ui.ts             # Review loop TUI — status bar indicator + transcript status cards
-│   │   ├── review-learning.ts      # Pure collector queuing chatter-filtered addressed review findings to `learning-candidates.jsonl` + read-only write-time `<review-lessons>` recall (issues #918, #1974)
-│   │   ├── pr-retro.ts             # Opt-in post-merge PR retrospective trigger + pure collector queuing standing retro lessons to `learning-candidates.jsonl` (`pr_retro_on_merge`, issues #1343, #1968, #1974)
-│   │   ├── learning-queue.ts       # Shared crash-safe locked `.pi/memory/learning-candidates.jsonl` queue (max 200 entries) drained on Dream success (issue #1974)
-│   │   ├── efficiency-collector.ts # `$0` tool_call/tool_result metadata collector + best-effort `rtk` telemetry snapshot into `.pi/memory/efficiency-candidates.jsonl` (max 200 entries) drained on Dream success (issue #2066)
-│   │   ├── optimize-command.ts     # `/optimize` + `/optimize dismiss <id|all>` slash command, persistent TUI footer `⚡N` badge (`3c-optimize`) + tooltip, and deferred `memory_optimize_resolve` tool (issue #2066)
+│   │   ├── review-learning.ts      # Read-only write-time `<review-lessons>` recall of addressed review findings (issue #918)
 │   │   ├── rule-placeholders.ts     # Rule assembly: frontmatter gates/scoping (alwaysApply/globs/tools/keywords/enabled), {{IF}}/{{IFNOT}} conditionals, {{REVIEW_LOOP_MAX_CYCLES}}
 │   │   ├── agents-md-recall.ts      # Pure TS mtime-cached parser & IDF-weighted scorer for hard-capped (<=2 bullets, <=300 chars) turn-time AGENTS.md/CLAUDE.md recall in long/post-compaction sessions (#1975)
 │   │   ├── rules.ts                 # Cache-stable rule + pinned memory injection (before_agent_start), scoped lazy rule delivery (tool_call/tool_result), turn-time AGENTS.md recall, pre/post-compaction hooks
@@ -281,7 +277,7 @@ pi-config/
 │   ├── 25-documentation-updates.md
 │   ├── 30-prompt-templates.md
 │   ├── 35-memory.md
-│   ├── 36-memory-reference.md       # Lazy-loaded (`alwaysApply: false`) memory tables, enforcement triggers, dreaming & promotions
+│   ├── 36-memory-reference.md       # Lazy-loaded (`alwaysApply: false`) memory tables, enforcement triggers & dreaming
 │   ├── 40-critical-rules.md
 │   ├── 45-file-preview.md           # Lazy-loaded (`alwaysApply: false`) HTML/frontend preview server workflow
 │   ├── 46-external-security-audit.md # Lazy-loaded (`alwaysApply: false`) untrusted external code security audit gate
