@@ -69,7 +69,10 @@ def parse_releases(values: tuple[str, ...]) -> list[Release]:
             raise ShipError(f"--release expects TAG=NOTES_FILE with a version tag, got {value!r}")
         if not Path(notes).is_file():
             raise ShipError(f"notes file not found: {notes}")
-        releases.append(Release(tag, Path(notes), match.group("version"), match.group("name")))
+        name, version = match.group("name"), match.group("version")
+        if name and "-" in version:
+            raise ShipError(f"a package version must be X.Y.Z, got {version!r}")
+        releases.append(Release(tag, Path(notes), version, name))
     names = {r.name for r in releases}
     if len(names) != len(releases) or (None in names and len(releases) > 1):
         raise ShipError("give either one release for the repository, or one per package (NAME@VERSION)")
@@ -113,6 +116,8 @@ def bump_files(root: Path, releases: list[Release], exclude: tuple[str, ...]) ->
         result = bump_version_files(new_version=releases[0].version, files=files, root=root, quiet=True)
         if result.status == "failed":
             raise ShipError(f"bump failed: {result.error}")
+        if result.skipped:
+            raise ShipError(f"bump failed, these version files were skipped: {json.dumps(result.skipped)}")
         updated = [str(u["path"]) for u in result.updated]
         lock = bump_scoped._refresh_lockfile(root)
     else:
@@ -128,6 +133,19 @@ def bump_files(root: Path, releases: list[Release], exclude: tuple[str, ...]) ->
     if lock and not lock["refreshed"]:
         raise ShipError(f"{LOCKFILE} was not refreshed: {lock['error']}")
     return updated + ([LOCKFILE] if lock and _git(root, "ls-files", LOCKFILE) else [])
+
+
+def undo_bump(root: Path, include: tuple[str, ...]) -> None:
+    """Restore what the bump wrote. The checkout was clean before, except for the files of the caller."""
+    _git(root, "reset", "--quiet")
+    written = [path for path in _git(root, "diff", "--name-only").splitlines() if path not in include]
+    if written:
+        _git(root, "checkout", "--quiet", "--", *written)
+
+
+def bump_subject(releases: list[Release]) -> str:
+    """Title of the bump commit and pull request; ``/release`` leaves commits with this prefix out of the notes."""
+    return f"chore: bump version to {', '.join(r.tag if r.name else r.version for r in releases)}"
 
 
 def commit_message(subject: str, trailer: object, model: str) -> str:
@@ -151,8 +169,7 @@ def _commit(root: Path, message: str, paths: list[str]) -> None:
 
 def open_bump_pr(root: Path, releases: list[Release], target: str, paths: list[str], include: tuple[str, ...]) -> int:
     """Commit the bump on a new branch, push it, and open the pull request."""
-    label = ", ".join(r.tag if r.name else r.version for r in releases)
-    subject = f"chore: bump version to {label}"
+    subject = bump_subject(releases)
     slug = re.sub(r"[^A-Za-z0-9.-]+", "-", releases[0].version if len(releases) == 1 else "packages")
     branch = f"chore/bump-version-{slug}-{int(time.time())}"
     _git(root, "switch", "--quiet", "-c", branch)
@@ -161,10 +178,7 @@ def open_bump_pr(root: Path, releases: list[Release], target: str, paths: list[s
 
         _commit(root, commit_message(subject, get_setting("commit_trailer", root), review_model()), [*paths, *include])
     except ShipError:
-        # Undo the bump. Files the caller edited (`include`) stay as they are.
-        _git(root, "reset", "--quiet")
-        if paths:
-            _git(root, "checkout", "--quiet", "--", *paths)
+        undo_bump(root, include)
         _git(root, "switch", "--quiet", target)
         _git(root, "branch", "--quiet", "-D", branch)
         raise
@@ -175,7 +189,8 @@ def open_bump_pr(root: Path, releases: list[Release], target: str, paths: list[s
         url = _gh(root, "pr", "create", "--base", target, "--head", branch, "--title", subject, "--body", body)
     except ShipError as exc:
         raise ShipError(
-            f"{exc}. The bump is committed on {branch}: open its pull request, then run the same command with --pr"
+            f"{exc}. The bump is committed on {branch}: open its pull request against {target} with the title "
+            f"{subject!r}, then run the same command with --pr and its number"
         ) from exc
     return int(url.strip().rsplit("/", 1)[-1])
 
@@ -255,19 +270,30 @@ def wait_and_merge(root: Path, pr: int) -> str:
     raise ShipError(f"pull request #{pr} was not ready after {MAX_WAIT_SECONDS // 3600} hours")
 
 
+def check_bump_pr(root: Path, pr: int, releases: list[Release], target: str) -> None:
+    """Refuse a pull request that is not the bump of these releases."""
+    view = json.loads(_gh(root, "pr", "view", str(pr), "--json", "title,baseRefName"))
+    expected = {"title": bump_subject(releases), "baseRefName": target}
+    if view != expected:
+        raise ShipError(f"pull request #{pr} is not the bump of this release: expected {expected}, got {view}")
+
+
 def pull_target(root: Path, target: str) -> None:
-    """Bring the checkout that has ``target`` up to date."""
-    checkout = root
+    """Fast-forward the local ``target``, in the checkout that has it if there is one."""
     for block in _git(root, "worktree", "list", "--porcelain").split("\n\n"):
         if f"branch refs/heads/{target}" in block.splitlines():
             checkout = Path(block.splitlines()[0].removeprefix("worktree "))
-    _git(checkout, "pull", "--quiet", "--ff-only", "origin", target)
+            _git(checkout, "pull", "--quiet", "--ff-only", "origin", target)
+            return
+    _git(root, "fetch", "--quiet", "origin", f"{target}:{target}")
 
 
 def _publish(root: Path, slug: str, release: Release, commit: str, *, prerelease: bool, draft: bool) -> str:
-    code, out, _ = run_command(["gh", "release", "view", release.tag, "--repo", slug, "--json", "url"], cwd=root)
+    code, out, err = run_command(["gh", "release", "view", release.tag, "--repo", slug, "--json", "url"], cwd=root)
     if code == 0:
         return str(json.loads(out)["url"])
+    if "release not found" not in err:
+        raise ShipError(f"cannot tell whether release {release.tag} exists: {err or code}")
     result = create_release(
         slug, release.tag, str(release.notes), prerelease=prerelease, draft=draft, target=commit, title=release.title
     )
@@ -294,10 +320,16 @@ def ship(
     slug = _repo_slug(root)
     if pr is None:
         check_checkout(root, target, include)
-        paths = bump_files(root, releases, exclude)
+        try:
+            paths = bump_files(root, releases, exclude)
+        except ShipError:
+            undo_bump(root, include)
+            raise
         result["updated"] = paths
         if paths or include:
             pr = open_bump_pr(root, releases, target, paths, include)
+    else:
+        check_bump_pr(root, pr, releases, target)
     if pr is not None:
         result["pr"] = pr
         result["pr_url"] = f"https://github.com/{slug}/pull/{pr}"
@@ -341,8 +373,10 @@ def run(
             draft=draft,
         )
     except (ShipError, RuntimeError) as exc:
-        log.debug("release ship stopped: %s", exc)
-        resume = f"after it is solved, run the same command with --pr {result['pr']}" if "pr" in result else None
+        log.error("release ship stopped: %s", exc)
+        resume = "after it is solved, run the same command again"
+        if "pr" in result:
+            resume += f" with --pr {result['pr']}"
         print(json.dumps({"status": "failed", "error": str(exc), "resume": resume, **result}, ensure_ascii=False))
         sys.exit(1)
     print(json.dumps({"status": "released", **result}, ensure_ascii=False))

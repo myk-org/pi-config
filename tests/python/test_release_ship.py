@@ -40,12 +40,18 @@ def test_next_step(state: str, status: str, checks: list[dict[str, str]], requir
 
 def test_releases_are_one_per_repository_or_one_per_package(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(Path, "is_file", lambda _self: True)
-    assert [(r.name, r.version, r.title) for r in parse_releases(("a@1.2.0=a.md", "b@2.0.0-rc.1=b.md"))] == [
+    assert [(r.name, r.version, r.title) for r in parse_releases(("a@1.2.0=a.md", "b@2.0.0=b.md"))] == [
         ("a", "1.2.0", "a 1.2.0"),
-        ("b", "2.0.0-rc.1", "b 2.0.0-rc.1"),
+        ("b", "2.0.0", "b 2.0.0"),
     ]
     assert [(r.name, r.version, r.title) for r in parse_releases(("v1.2.0=n.md",))] == [(None, "1.2.0", "v1.2.0")]
-    for wrong in [("v1.2.0=n.md", "a@1.0.0=n.md"), ("a@1.0.0=n.md", "a@1.1.0=n.md"), ("v1.2.0",), ("--x=n.md",)]:
+    for wrong in [
+        ("v1.2.0=n.md", "a@1.0.0=n.md"),
+        ("a@1.0.0=n.md", "a@1.1.0=n.md"),
+        ("v1.2.0",),
+        ("--x=n.md",),
+        ("a@1.0.0-rc.1=n.md",),
+    ]:
         with pytest.raises(ShipError):
             parse_releases(wrong)
 
@@ -59,12 +65,16 @@ def test_the_trailer_is_added_only_when_one_is_configured() -> None:
 def world(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """A repository on ``main`` whose commands are recorded instead of run."""
     state: dict[str, Any] = {"calls": [], "fail": None, "views": [], "existing": set(), "clock": 0.0}
+    state["title"] = "chore: bump version to 1.2.0"
+    state["worktrees"] = "worktree /repo\nbranch refs/heads/main"
 
     def command(cmd: list[str], **_kwargs: object) -> tuple[int, str, str]:
         line = " ".join(cmd)
         state["calls"].append(line)
         if state["fail"] and state["fail"] in line:
             return 1, "", "boom"
+        if "title,baseRefName" in line:
+            return 0, json.dumps({"title": state["title"], "baseRefName": "main"}), ""
         if "pr view" in line:
             return 0, json.dumps(state["views"].pop(0)), ""
         if "pr checks" in line:
@@ -79,9 +89,9 @@ def world(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         code, out, err = command(["git", *args])
         if code:
             raise RuntimeError(err)
-        return {"branch": "main", "rev-parse": "sha0", "worktree": "worktree /repo\nbranch refs/heads/main"}.get(
-            args[0], out
-        )
+        if args == ["diff", "--name-only"]:
+            return "pyproject.toml\nCHANGELOG.md"
+        return {"branch": "main", "rev-parse": "sha0", "worktree": state["worktrees"]}.get(args[0], out)
 
     def create(_slug: str, tag: str, _notes: str, *, target: str, **_kwargs: object) -> ReleaseResult:
         state["calls"].append(f"create {tag} at {target}")
@@ -168,3 +178,35 @@ def test_resuming_skips_the_bump_and_keeps_an_existing_release(world: dict[str, 
     _ship(result, pr=7)
     assert result["releases"] == [{"tag": "v1.2.0", "url": "old"}]
     assert not any("commit" in line or line.startswith("create") for line in world["calls"])
+
+
+def test_a_failed_bump_leaves_the_checkout_as_it_was(world: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*_args: object) -> list[str]:
+        raise ShipError("bump failed")
+
+    monkeypatch.setattr(ship, "bump_files", fail)
+    with pytest.raises(ShipError, match="bump failed"):
+        _ship({}, include=("CHANGELOG.md",))
+    assert world["calls"][-1] == "git checkout --quiet -- pyproject.toml"
+
+
+def test_refuses_to_release_from_another_pull_request(world: dict[str, Any]) -> None:
+    world["title"] = "feat: something else"
+    with pytest.raises(ShipError, match="is not the bump of this release"):
+        _ship({}, pr=7)
+    assert not any("pr merge" in line or line.startswith("create") for line in world["calls"])
+
+
+def test_never_pulls_into_another_branch(world: dict[str, Any]) -> None:
+    world["worktrees"] = "worktree /repo\nbranch refs/heads/feature"
+    world["views"] = [{"state": "MERGED", "mergeStateStatus": "UNKNOWN", "mergeCommit": {"oid": "sha1"}}]
+    _ship({}, pr=7)
+    assert "git fetch --quiet origin main:main" in world["calls"]
+    assert not any("git pull" in line for line in world["calls"])
+
+
+def test_an_unreadable_release_is_not_created_again(world: dict[str, Any]) -> None:
+    world["views"] = [{"state": "MERGED", "mergeStateStatus": "UNKNOWN", "mergeCommit": {"oid": "sha1"}}]
+    world["fail"] = "release view"
+    with pytest.raises(ShipError, match="cannot tell whether release v1.2.0 exists"):
+        _ship({}, pr=7)
