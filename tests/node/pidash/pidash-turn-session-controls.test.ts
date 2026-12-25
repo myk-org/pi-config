@@ -40,12 +40,16 @@ interface HarnessResult {
   frames: Array<Record<string, unknown>>;
   sentUserMessages: Array<{ content: unknown; opts: unknown }>;
   ctx: Record<string, unknown>;
+  /** Load PiDash again, as Pi does for a new session. */
+  registerNewInstance: () => void;
 }
 
 async function withPidashControlHarness(
   run: (h: HarnessResult) => Promise<void>,
   opts: {
     ctxExtras?: Record<string, unknown>;
+    /** What Pi gives only to the handler of a command, such as `newSession`. */
+    commandCtx?: Record<string, unknown>;
     sendSessionStart?: boolean;
   } = {},
 ): Promise<void> {
@@ -60,6 +64,7 @@ async function withPidashControlHarness(
   const events = new EventEmitter();
   const frames: Array<Record<string, unknown>> = [];
   const sentUserMessages: Array<{ content: unknown; opts: unknown }> = [];
+  const commands = new Map<string, (args: string, ctx: unknown) => unknown>();
   let activeSocket: WebSocket | null = null;
 
   const pi = {
@@ -69,10 +74,12 @@ async function withPidashControlHarness(
       list.push(handler);
       handlers.set(name, list);
     },
-    registerCommand: () => {},
+    registerCommand: (name: string, options: { handler: (args: string, ctx: unknown) => unknown }) => { commands.set(name, options.handler); },
     getThinkingLevel: () => "medium",
-    sendUserMessage: (content: unknown, sendOpts: unknown) => {
-      sentUserMessages.push({ content, opts: sendOpts });
+    sendUserMessage: (content: unknown, sendOpts: { expandPromptTemplates?: boolean } | undefined) => {
+      const command = sendOpts?.expandPromptTemplates && typeof content === "string" ? commands.get(content.slice(1)) : undefined;
+      if (command) void command("", { ...ctx, ...opts.commandCtx });
+      else sentUserMessages.push({ content, opts: sendOpts });
     },
   } as unknown as ExtensionAPI;
 
@@ -129,7 +136,13 @@ async function withPidashControlHarness(
       }));
     };
 
-    await run({ events, emitPi, sendToPi, frames, sentUserMessages, ctx });
+    const registerNewInstance = () => {
+      handlers.clear();
+      registerPidash(pi);
+      emitPi("session_start", { reason: "new" });
+    };
+
+    await run({ events, emitPi, sendToPi, frames, sentUserMessages, ctx, registerNewInstance });
   } finally {
     emitPi("session_shutdown", {}, ctx);
     for (const ws of sockets.clients) {
@@ -205,7 +218,7 @@ describe("pidash WebSocket turn/session control handlers (#1845)", () => {
         assert.equal(res.modelNotFound, false);
         assert.equal(res.piSessionId, "pi-sess-2");
       },
-      { ctxExtras: { newSession } },
+      { commandCtx: { newSession } },
     );
   });
 
@@ -237,7 +250,7 @@ describe("pidash WebSocket turn/session control handlers (#1845)", () => {
         assert.equal(res.model, null);
         assert.equal(res.modelNotFound, true);
       },
-      { ctxExtras: { newSession } },
+      { commandCtx: { newSession } },
     );
   });
 
@@ -272,7 +285,27 @@ describe("pidash WebSocket turn/session control handlers (#1845)", () => {
         assert.equal(res.promptError, undefined);
         assert.equal(dispatched[0]?.text, "Check CI status");
       },
-      { ctxExtras: { newSession } },
+      { commandCtx: { newSession } },
+    );
+  });
+
+  it("delivers the new-session result through the new instance after Pi closed the old one", async () => {
+    let replaceSession = () => {};
+    const newSession = async () => {
+      replaceSession();
+      return { cancelled: false };
+    };
+
+    await withPidashControlHarness(
+      async ({ emitPi, sendToPi, frames, registerNewInstance }) => {
+        replaceSession = () => {
+          emitPi("session_shutdown", { reason: "new" });
+          registerNewInstance();
+        };
+        sendToPi({ type: "pidash-command", command: "new-session", requestId: "ns-replaced" });
+        await waitFor(() => frames.some((f) => f.type === "new-session-result" && f.requestId === "ns-replaced"), "new-session-result");
+      },
+      { commandCtx: { newSession } },
     );
   });
 
@@ -305,7 +338,7 @@ describe("pidash WebSocket turn/session control handlers (#1845)", () => {
         assert.equal(res.promptSent, false);
         assert.match(String(res.promptError ?? ""), /provider rate limited/);
       },
-      { ctxExtras: { newSession } },
+      { commandCtx: { newSession } },
     );
   });
 

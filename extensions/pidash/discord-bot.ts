@@ -3701,6 +3701,7 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
         sessionId: targetSessionId,
         command: "new-session",
         eventType: "new-session-result",
+        fromAnySession: true,
         timeoutMs: NEW_SESSION_RPC_TIMEOUT_MS,
         requestIdPrefix: "discord-new-session",
         payload: {
