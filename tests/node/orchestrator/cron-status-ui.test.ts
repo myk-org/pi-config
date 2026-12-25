@@ -522,6 +522,7 @@ describe("openCronStatusOverlay scope filter, persist toggle, add and edit (#139
       "j", ...editField("CI watch"),                // 2: description
       "j", " ",                                     // 3: scope (session -> project)
       "j", ...editField("google/gemini-2.5-flash"), // 4: model
+      "j", ...editField("list-prs"),                // 5: command
       "\x13",                                       // Ctrl+S Explicit Save
     ]);
     await openCronStatusOverlay(ctx, {
@@ -540,6 +541,7 @@ describe("openCronStatusOverlay scope filter, persist toggle, add and edit (#139
         task: "Check CI",
         description: "CI watch",
         model: "google/gemini-2.5-flash",
+        precheck: "list-prs",
         interval_seconds: 600,
       },
     ]);
@@ -558,6 +560,7 @@ describe("openCronStatusOverlay scope filter, persist toggle, add and edit (#139
       "j", ...replaceField("Updated desc"), // 2: description
       "j",                                  // 3: scope (skip)
       "j", ...replaceField(""),             // 4: model (clear)
+      "j", ...replaceField("list-prs"),     // 5: command
       "\x13",                               // Ctrl+S Explicit Save
     ]);
     await openCronStatusOverlay(ctx, {
@@ -578,6 +581,7 @@ describe("openCronStatusOverlay scope filter, persist toggle, add and edit (#139
           task: "Updated prompt",
           interval_seconds: 900,
           model: "",
+          precheck: "list-prs",
         },
       ],
     ]);

@@ -453,28 +453,49 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any, options: { 
   /** Run the command of a cron without a task and send the lines that were not sent yet. No LLM. */
   async function runCommandCron(task: CronTask, command: string, startedAt: number, isCurrent: () => boolean): Promise<void> {
     const result = await (options.runPrecheck ?? runCronPrecheck)(command, task.cwd, ctx, COMMAND_CRON_LIMITS);
-    if (!isCurrent() || task.precheck !== command || task.task.trim()) { log.debug("cron_execution_fenced", { id: qualifyCronId(task), reason: "changed_during_run" }); return; }
+    if (!isCurrent()) { log.debug("cron_execution_fenced", { id: qualifyCronId(task), reason: "stale_timer" }); return; }
+    // The command may have run for minutes: another session can own, pause, change or remove the cron by now.
+    const file = projectStore(task.cwd);
+    if (durable(task.scope) && !(owned.get(file) && refreshLeaderLock(file, owned.get(file)!))) {
+      log.warn("cron_execution_fenced", { id: qualifyCronId(task), reason: "leader_lease_lost_before_dispatch" });
+      election(); return;
+    }
+    const state = storedTaskState(task);
+    if (state !== "active" || task.precheck !== command || task.task.trim()) {
+      log.debug("cron_execution_fenced", { id: qualifyCronId(task), reason: state === "active" ? "changed_during_run" : state });
+      if (state === "removed") { stop(task.id); tasks.delete(task.id); updateStatus(); }
+      return;
+    }
     const key = (line: string) => createHash("sha256").update(line).digest("hex").slice(0, 16);
     const lines = result.ok
       ? new Map(result.output.split("\n").map((line) => line.trimEnd()).filter(Boolean).map((line) => [key(line), line]))
       : new Map([[key(result.reason), `The command failed: ${result.reason}${result.stderr ? `\n${result.stderr}` : ""}`]]);
-    const sent = task.precheckState?.sent ?? [];
-    const fresh = [...lines].filter(([hash]) => !sent.includes(hash)).map(([, line]) => line);
-    if (fresh.length > 0) {
-      const text = fresh.join("\n");
-      const all = options.redact ? options.redact(text, ctx) : text;
-      const shown = all.length > COMMAND_CRON_MAX_CHARS ? `${all.slice(0, COMMAND_CRON_MAX_CHARS)}\n(${all.length - COMMAND_CRON_MAX_CHARS} more characters are not shown)` : all;
+    const sent = new Set(task.precheckState?.sent);
+    const fresh = [...lines].filter(([hash]) => !sent.has(hash));
+    // Send whole lines up to the limit; the others stay unsent and follow with the next run.
+    let size = 0;
+    const fits = fresh.findIndex(([, line]) => (size += line.length + 1) > COMMAND_CRON_MAX_CHARS);
+    const shown = fits < 0 ? fresh : fresh.slice(0, Math.max(1, fits));
+    if (shown.length > 0) {
+      const all = shown.map(([, line]) => line).join("\n");
+      const text = options.redact ? options.redact(all, ctx) : all;
+      const notes = [
+        ...(text.length > COMMAND_CRON_MAX_CHARS ? [`(this line is cut: ${text.length - COMMAND_CRON_MAX_CHARS} more characters)`] : []),
+        ...(shown.length < fresh.length ? [`(${fresh.length - shown.length} more new lines follow with the next run)`] : []),
+      ];
       sendTrackedDelivery(pi, {
         customType: "cron-output",
-        content: `## Cron: ${task.description}\n\nNew since the last run:\n${shown}`,
+        content: `## Cron: ${task.description}\n\nNew since the last run:\n${[text.slice(0, COMMAND_CRON_MAX_CHARS), ...notes].join("\n")}`,
         display: true,
         details: { cronId: qualifyCronId(task) },
       }, { triggerTurn: true, deliverAs: "followUp" });
     }
     // A failure hides the state, so what was sent stays known. A line that is gone may come back as news.
-    task.precheckState = { hash: result.ok ? result.hash : "", runAt: startedAt, sent: [...new Set(result.ok ? lines.keys() : [...sent, ...lines.keys()])] };
+    const kept = result.ok ? [...lines.keys()].filter((hash) => sent.has(hash)) : [...sent];
+    task.precheckState = { hash: result.ok ? result.hash : "", runAt: startedAt, sent: [...new Set([...kept, ...shown.map(([hash]) => hash)])] };
     persist(task, "precheckState");
-    recordCronRunOutcome({ cronTaskId: task.id, runId: randomUUID(), startedAt, quietOnNoop: true, text: fresh.length > 0 ? fresh.join("\n") : "[NOOP] nothing new", isError: !result.ok, isLate: false });
+    const silent = shown.length === 0;
+    recordCronRunOutcome({ cronTaskId: task.id, runId: randomUUID(), startedAt, quietOnNoop: silent, text: silent ? "[NOOP] nothing new" : "", isError: !result.ok, isLate: false });
   }
   async function execute(task: CronTask, isCurrent: () => boolean) {
     let dispatched = false;

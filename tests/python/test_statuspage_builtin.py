@@ -2778,6 +2778,13 @@ def test_monotonic_guard_refuses_older_overwrite(
     assert rc == 0
     assert "skipping stale write" in captured.out
     assert json.loads((out_dir / "status.json").read_text(encoding="utf-8")) == newer_snapshot
+
+    # `--actions` answers from the newer snapshot: the skip message would look like a new action.
+    args = ["--repo-path", str(repo_dir), "--repo", "acme/mono", "--out", str(out_dir), "--skip-qodo", "--actions"]
+    (out_dir / "status.json").write_text(json.dumps({**newer_snapshot, "merged": [{"number": 7}]}), encoding="utf-8")
+    assert sp.main(args) == 0
+    assert capsys.readouterr().out == "merged, clean up: #7\n"
+    (out_dir / "status.json").write_text(json.dumps(newer_snapshot), encoding="utf-8")
     assert (out_dir / "index.html").read_text(encoding="utf-8") == "<!-- newer-sentinel -->"
 
     # Legacy snapshots lacking fetch_started_at fall back to a newer generated_at for the same protection
@@ -3707,7 +3714,7 @@ def test_action_lines_name_only_what_needs_an_action() -> None:
         "prs": [
             {**base, "number": 1, "ready_for_user": True, "ai_reviewer": {"approved": True}, "behind_main": 4},
             {**base, "number": 2, "ai_reviewer": {"approved": True}, "watched_pending": ["tox"]},
-            {**base, "number": 3, "qodo_approved": False, "watched_failed": ["tox", "can-be-merged", "lint"]},
+            {**base, "number": 3, "watched_failed": ["tox", "can-be-merged", "Verified - pr", "lint"]},
             {**base, "number": 4, "ai_reviewer": {"approved": False}, "mergeable": "CONFLICTING"},
             {**base, "number": 5, "watched_pending": ["tox"], "behind_main": 1},
         ],
@@ -3927,6 +3934,9 @@ def test_pr_report_preserves_and_demotes_stale_card_on_gh_view_failure(monkeypat
     assert card["ready_for_user"] is False
     assert card["merge_ready"] is False
     assert card["number_badge"] == "warn"
+    # A failed read is not news: the action line stays the same, also when the next read fails too.
+    again = sp.pr_report("acme/demo", 101, {}, "/tmp/repo", skip_qodo=True, previous_card=card)
+    assert sp.action_lines({"prs": [prior]}) == sp.action_lines({"prs": [card]}) == sp.action_lines({"prs": [again]})
 
 
 def test_pr_report_emits_error_card_with_reason_when_no_prior_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:

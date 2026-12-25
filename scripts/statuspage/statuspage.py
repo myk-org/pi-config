@@ -3901,6 +3901,10 @@ def pr_report(
                 preserved.pop(peer_key, None)
             preserved["stale"] = True
             preserved["stale_reason"] = reason
+            # Not ready while unknown, but `--actions` must not report a failed read as a change.
+            preserved["ready_before_stale"] = bool(
+                previous_card.get("ready_for_user") or previous_card.get("ready_before_stale")
+            )
             preserved["ready_for_user"] = False
             preserved["merge_ready"] = False
             if preserved.get("number_badge") == "yes":
@@ -4971,12 +4975,15 @@ def action_lines(payload: dict[str, Any]) -> list[str]:
         number = f"#{pr['number']}"
         ai_info = pr.get("ai_reviewer")
         approved = ai_info.get("approved") if isinstance(ai_info, dict) else pr.get("qodo_approved")
-        if pr.get("ready_for_user"):
+        # A card that could not be refreshed prints what it printed before, so a GitHub hiccup is not news.
+        if pr.get("ready_for_user") or pr.get("ready_before_stale"):
             lines.append(f"ready to merge: {number}")
         elif approved:
             lines.append(f"approved by the AI reviewer, not ready to merge yet: {number}")
         # The merge gates fail until somebody approves, so they say nothing new.
-        failed = [name for name in pr.get("watched_failed") or [] if name not in GITHUB_MERGE_GATE_CHECKS]
+        failed = [
+            name for name in pr.get("watched_failed") or [] if check_key(name).lower() not in GITHUB_MERGE_GATE_CHECKS
+        ]
         lines += [f"failing check: {number} {name}" for name in failed]
         if str(pr.get("mergeable") or "").upper() == "CONFLICTING":
             lines.append(f"conflicts with {base}: {number}")
@@ -5877,6 +5884,9 @@ def _run_refresh(
                 existing_raw,
                 fetch_started_at,
             )
+            if args.actions:
+                print("\n".join(action_lines(json.loads(status_path.read_text(encoding="utf-8")))))
+                return 0
             print(
                 f"statuspage: skipping stale write to {status_path} "
                 f"(existing={existing_raw} > fetch_started_at={fetch_started_at})"

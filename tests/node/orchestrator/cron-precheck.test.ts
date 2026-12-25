@@ -185,7 +185,31 @@ describe("cron without a task", () => {
       assert.equal(h.task().lastOutcome, seen.at(-1) === undefined ? "noop" : "delivered");
     }
     assert.deepEqual(seen, ["ready: #1", "failing: #2", undefined, undefined, "ready: #1"]);
+    h.state.result = hash("[NOOP] is a normal line here");
+    await h.fire();
+    assert.equal(h.task().lastOutcome, "delivered");
     assert.deepEqual(h.spawned, []);
+  });
+
+  it("sends lines over the size limit with the next run", async () => {
+    const h = harness();
+    await h.exec(command);
+    const lines = ["a", "b", "c"].map((letter) => letter.repeat(1900));
+    h.state.result = hash([...lines, "d".repeat(5000)].join("\n"));
+    for (let i = 0; i < 4; i++) await h.fire();
+    assert.deepEqual(h.sent, [
+      `${lines[0]}|${lines[1]}|(2 more new lines follow with the next run)`,
+      `${lines[2]}|(1 more new lines follow with the next run)`,
+      `${"d".repeat(4000)}|(this line is cut: 1000 more characters)`,
+    ]);
+  });
+
+  it("sends nothing when the cron is paused while its command runs", async () => {
+    const h = harness();
+    await h.exec(command);
+    h.state.during = () => h.exec({ action: "pause", id: `session:${h.task().id}` });
+    await h.fire();
+    assert.deepEqual(h.sent, []);
   });
 
   it("reports a failure once and does not repeat old lines after it", async () => {

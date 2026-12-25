@@ -155,6 +155,8 @@ gh pr list --json number,isDraft --jq '.[] | select(.isDraft | not) | "ready: #\
 
 - Pi compares the output line by line with the last run and sends only the new lines to the session. When there are none, nothing is sent and the run is recorded as `noop`.
 - Print one line per item, and nothing when all is well. A line that disappears and comes back is sent again.
+- One message holds at most 4,000 characters. The remaining lines follow with the next runs.
+- In `/cron`, the **Command** field adds, changes or removes the command.
 - A failing command is reported once, with the end of its error output, until it works again.
 - The command may take 5 minutes. All other rules of a pre-check apply.
 

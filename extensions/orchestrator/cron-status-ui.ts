@@ -68,6 +68,7 @@ export {
 export interface CronAddInput extends CronScheduleInputSpec {
   scope: "session" | "project";
   task: string;
+  precheck?: string;
   description?: string;
   model?: string;
 }
@@ -75,6 +76,7 @@ export interface CronAddInput extends CronScheduleInputSpec {
 export interface CronEditInput extends CronScheduleInputSpec {
   description?: string;
   task?: string;
+  precheck?: string;
   model?: string;
 }
 
@@ -146,6 +148,10 @@ function setGroupScope(
   );
 }
 
+const taskOrCommand = (val: unknown, values: Record<string, unknown>): string | undefined =>
+  String(val ?? "").trim() || String(values.precheck ?? "").trim() ? undefined : "Enter a prompt or a command.";
+const COMMAND_PLACEHOLDER = "Optional — runs first; without a prompt, its new output lines are the message";
+
 function pushAddCronForm(
   deps: CronStatusUiDeps,
   scopeFilter: CronScopeFilter,
@@ -165,9 +171,8 @@ function pushAddCronForm(
             label: "Prompt / Command",
             type: "text",
             value: "",
-            required: true,
             placeholder: "e.g. Check open PRs for review comments",
-            validate: (val) => (String(val ?? "").trim() ? undefined : "Cron task cannot be empty."),
+            validate: taskOrCommand,
           },
           {
             key: "schedule",
@@ -205,9 +210,17 @@ function pushAddCronForm(
             value: "",
             placeholder: "Optional — provider/model-id or leave empty to inherit",
           },
+          {
+            key: "precheck",
+            label: "Command",
+            type: "text",
+            value: "",
+            placeholder: COMMAND_PLACEHOLDER,
+          },
         ],
         onSave: (values) => {
           const task = String(values.task ?? "").trim();
+          const precheck = String(values.precheck ?? "").trim();
           const parsedSched = parseCronScheduleInput(String(values.schedule ?? ""));
           if (!parsedSched.ok) {
             childCtx.notify(parsedSched.error, "warning");
@@ -218,6 +231,7 @@ function pushAddCronForm(
           const res = addTask({
             scope,
             task,
+            ...(precheck ? { precheck } : {}),
             description: String(values.description ?? "").trim() || undefined,
             model: String(values.model ?? "").trim() || undefined,
             ...parsedSched.schedule,
@@ -251,6 +265,7 @@ function pushEditCronForm(
   const initialScope: "session" | "project" = isPersistedCronView(task) ? "project" : "session";
   let activeId = task.id;
   let baselineTask = task.task;
+  let baselinePrecheck = task.precheck ?? "";
   let baselineDesc = task.description;
   let baselineSched = currentSched;
   let baselineModel = task.model ?? "";
@@ -268,10 +283,8 @@ function pushEditCronForm(
             label: "Prompt / Command",
             type: "text",
             value: task.task,
-            // A cron without a task sends the output of its command.
-            required: Boolean(task.task),
             placeholder: "Task prompt or /command",
-            validate: (val) => (!task.task || String(val ?? "").trim() ? undefined : "Cron task cannot be empty."),
+            validate: taskOrCommand,
           },
           {
             key: "schedule",
@@ -310,6 +323,13 @@ function pushEditCronForm(
             value: task.model ?? "",
             placeholder: "provider/model-id or empty to inherit",
           },
+          {
+            key: "precheck",
+            label: "Command",
+            type: "text",
+            value: task.precheck ?? "",
+            placeholder: COMMAND_PLACEHOLDER,
+          },
         ],
         onSave: (values) => {
           const nextTask = String(values.task ?? "").trim();
@@ -319,6 +339,7 @@ function pushEditCronForm(
             childCtx.notify(parsedSched.error, "warning");
             return parsedSched.error;
           }
+          const nextPrecheck = String(values.precheck ?? "").trim();
           const nextDesc = String(values.description ?? "").trim();
           const nextModel = String(values.model ?? "").trim();
           const nextScope: "session" | "project" =
@@ -327,6 +348,7 @@ function pushEditCronForm(
           const patch: CronEditInput = {};
           if (nextDesc !== baselineDesc) patch.description = nextDesc;
           if (nextTask !== baselineTask) patch.task = nextTask;
+          if (nextPrecheck !== baselinePrecheck) patch.precheck = nextPrecheck;
           if (nextSchedRaw !== baselineSched) Object.assign(patch, parsedSched.schedule);
           if (nextModel !== baselineModel) patch.model = nextModel;
           const scopeChanged = Boolean(deps.setScope) && nextScope !== baselineScope;
@@ -346,6 +368,7 @@ function pushEditCronForm(
             }
             activeId = res.id;
             baselineTask = nextTask;
+            baselinePrecheck = nextPrecheck;
             baselineDesc = nextDesc;
             baselineSched = nextSchedRaw;
             baselineModel = nextModel;
