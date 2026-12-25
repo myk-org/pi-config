@@ -100,7 +100,7 @@ def test_fetch_review_threads_queries_and_extracts_resolved_by_across_pages() ->
                                 {
                                     "id": "PRRT_p1",
                                     "isResolved": True,
-                                    "resolvedBy": {"login": "myakove"},
+                                    "resolvedBy": {"login": "dev"},
                                     "comments": {
                                         "nodes": [
                                             {
@@ -115,7 +115,7 @@ def test_fetch_review_threads_queries_and_extracts_resolved_by_across_pages() ->
                                             {
                                                 "id": "PRRC_2",
                                                 "databaseId": 102,
-                                                "author": {"login": "myakove"},
+                                                "author": {"login": "dev"},
                                                 "path": "src/a.py",
                                                 "line": 10,
                                                 "body": "Its ok, I approve it",
@@ -174,9 +174,9 @@ def test_fetch_review_threads_queries_and_extracts_resolved_by_across_pages() ->
     assert all("resolvedBy { login }" in q for q in queries_seen)
     assert len(threads) == 2
     assert threads[0]["is_resolved"] is True
-    assert threads[0]["resolved_by"] == "myakove"
+    assert threads[0]["resolved_by"] == "dev"
     assert threads[0]["replies"] == [
-        {"author": "myakove", "body": "Its ok, I approve it", "created_at": "2026-11-20T11:00:00Z"}
+        {"author": "dev", "body": "Its ok, I approve it", "created_at": "2026-11-20T11:00:00Z"}
     ]
     assert threads[1]["is_resolved"] is False
     assert threads[1]["resolved_by"] is None
@@ -191,15 +191,15 @@ def test_reconcile_open_cli_finding_resolved_on_github() -> None:
     """Open CLI finding whose GitHub thread was resolved: replies/is_resolved/
     resolved_by are inherited and the finding is auto-skipped — with or without
     a `resolved_by` login."""
-    reply = {"author": "myakove", "body": "Its ok, I approve it", "created_at": "2026-11-20T11:00:00Z"}
+    reply = {"author": "dev", "body": "Its ok, I approve it", "created_at": "2026-11-20T11:00:00Z"}
     cli = [_cli_finding(thread_id="PRRT_kwDO1")]
-    twin = _gh_qodo_twin(thread_id="PRRT_kwDO1", is_resolved=True, resolved_by="myakove", replies=[reply])
+    twin = _gh_qodo_twin(thread_id="PRRT_kwDO1", is_resolved=True, resolved_by="dev", replies=[reply])
 
     _reconcile_cli_threads_with_github(cli, [twin])
 
     t = cli[0]
     assert t["is_resolved"] is True
-    assert t["resolved_by"] == "myakove"
+    assert t["resolved_by"] == "dev"
     assert t["replies"] == [reply]
     assert t["replies"][0] is not reply  # shallow-copied, no aliasing
     assert t["status"] == "skipped"
@@ -225,7 +225,7 @@ def test_reconcile_open_cli_finding_resolved_on_github() -> None:
 
 def test_reconcile_open_cli_finding_unresolved_with_human_reply_stays_pending() -> None:
     """An unresolved thread with human feedback keeps replies and stays pending (not auto-skipped)."""
-    reply = {"author": "myakove", "body": "Please also guard empty list", "created_at": "2026-11-20T11:00:00Z"}
+    reply = {"author": "dev", "body": "Please also guard empty list", "created_at": "2026-11-20T11:00:00Z"}
     cli = [_cli_finding(thread_id="PRRT_kwDO1")]
     twin = _gh_qodo_twin(thread_id="PRRT_kwDO1", is_resolved=False, resolved_by=None, replies=[reply])
 
@@ -246,8 +246,8 @@ def test_reconcile_unmatched_explicit_thread_id_does_not_fallback_by_title() -> 
     twin = _gh_qodo_twin(
         thread_id="PRRT_kwDO1",
         is_resolved=True,
-        resolved_by="myakove",
-        replies=[{"author": "myakove", "body": "Approved", "created_at": "2026-11-20T11:00:00Z"}],
+        resolved_by="dev",
+        replies=[{"author": "dev", "body": "Approved", "created_at": "2026-11-20T11:00:00Z"}],
     )
 
     _reconcile_cli_threads_with_github(cli, [twin])
@@ -265,7 +265,7 @@ def test_reconcile_unmatched_explicit_thread_id_does_not_fallback_by_title() -> 
 
 def test_reconcile_null_thread_id_matches_by_title_and_inherits_all_fields() -> None:
     """CLI finding with thread_id=None, path='', line=None matches real Qodo HTML body by title."""
-    reply = {"author": "myakove", "body": "Its ok, I approve it", "created_at": "2026-11-20T11:00:00Z"}
+    reply = {"author": "dev", "body": "Its ok, I approve it", "created_at": "2026-11-20T11:00:00Z"}
     cli = [
         _cli_finding(
             thread_id=None,
@@ -292,7 +292,7 @@ def test_reconcile_null_thread_id_matches_by_title_and_inherits_all_fields() -> 
             "<pre><b><i>docs/llms-full.txt</i></b> adds documentation content directly.</pre>"
         ),
         is_resolved=True,
-        resolved_by="myakove",
+        resolved_by="dev",
         replies=[reply],
     )
 
@@ -307,7 +307,7 @@ def test_reconcile_null_thread_id_matches_by_title_and_inherits_all_fields() -> 
     assert t["end_line"] == 15
     assert t["replies"] == [reply]
     assert t["is_resolved"] is True
-    assert t["resolved_by"] == "myakove"
+    assert t["resolved_by"] == "dev"
     assert t["status"] == "skipped"
     assert t["is_auto_skipped"] is True
     assert t.get("skip_reason") is None
@@ -375,7 +375,7 @@ def test_reconcile_null_thread_id_disambiguates_by_path_and_line() -> None:
 
 def test_reconcile_null_thread_id_rejects_sole_candidate_with_conflicting_line() -> None:
     """A sole same-title, same-path GitHub thread at a different line must not be inherited."""
-    reply = {"author": "myakove", "body": "Approved at line 10", "created_at": "2026-11-20T12:00:00Z"}
+    reply = {"author": "dev", "body": "Approved at line 10", "created_at": "2026-11-20T12:00:00Z"}
     cli = [
         _cli_finding(
             thread_id=None,
@@ -394,7 +394,7 @@ def test_reconcile_null_thread_id_rejects_sole_candidate_with_conflicting_line()
         path="src/a.py",
         line=10,
         is_resolved=True,
-        resolved_by="myakove",
+        resolved_by="dev",
         replies=[reply],
     )
 
@@ -474,8 +474,8 @@ def test_reconcile_two_pass_exact_id_claims_twin_before_fallback() -> None:
             path="src/b.py",
             line=20,
             is_resolved=True,
-            resolved_by="myakove",
-            replies=[{"author": "myakove", "body": "Approved", "created_at": "2026-11-20T12:00:00Z"}],
+            resolved_by="dev",
+            replies=[{"author": "dev", "body": "Approved", "created_at": "2026-11-20T12:00:00Z"}],
         ),
     ]
 
@@ -485,7 +485,7 @@ def test_reconcile_two_pass_exact_id_claims_twin_before_fallback() -> None:
     assert cli[1]["is_resolved"] is False
     assert cli[0]["thread_id"] == "PRRT_2"
     assert cli[0]["is_resolved"] is True
-    assert cli[0]["resolved_by"] == "myakove"
+    assert cli[0]["resolved_by"] == "dev"
 
 
 def test_reconcile_null_thread_id_matches_by_comment_id() -> None:
@@ -592,7 +592,7 @@ def _run_fetch_scenario(
         fetch_mod,
         "run_gh_api",
         lambda endpoint, paginate=False: (  # noqa: ARG005
-            {"user": {"login": "myakove"}, "head": {"sha": HEAD_SHA}} if "/pulls/" in endpoint else []
+            {"user": {"login": "dev"}, "head": {"sha": HEAD_SHA}} if "/pulls/" in endpoint else []
         ),
     )
 
@@ -627,7 +627,7 @@ def test_fetch_run_reconciles_resolved_and_replied_qodo_threads_when_include_res
         _gh_node(
             "PRRT_resolved_qodo",
             is_resolved=True,
-            resolved_by="myakove",
+            resolved_by="dev",
             comments=[
                 _gh_node_comment(
                     "PRRC_rq_1",
@@ -639,7 +639,7 @@ def test_fetch_run_reconciles_resolved_and_replied_qodo_threads_when_include_res
                     "1\\. Missing null check <code>\U0001f41e Bug</code>\n\n<pre>Details</pre>",
                 ),
                 _gh_node_comment(
-                    "PRRC_rq_2", 2002, "myakove", "src/app.py", 42, "Its ok, I approve it", "2026-11-20T10:30:00Z"
+                    "PRRC_rq_2", 2002, "dev", "src/app.py", 42, "Its ok, I approve it", "2026-11-20T10:30:00Z"
                 ),
             ],
         ),
@@ -660,7 +660,7 @@ def test_fetch_run_reconciles_resolved_and_replied_qodo_threads_when_include_res
                 _gh_node_comment(
                     "PRRC_oq_2",
                     2004,
-                    "myakove",
+                    "dev",
                     "src/open.py",
                     25,
                     "Please also add a regression test",
@@ -704,12 +704,12 @@ def test_fetch_run_reconciles_resolved_and_replied_qodo_threads_when_include_res
     assert resolved_qodo["path"] == "src/app.py"
     assert resolved_qodo["line"] == 42
     assert resolved_qodo["is_resolved"] is True
-    assert resolved_qodo["resolved_by"] == "myakove"
+    assert resolved_qodo["resolved_by"] == "dev"
     assert resolved_qodo["status"] == "skipped"
     assert resolved_qodo["is_auto_skipped"] is True
     assert resolved_qodo.get("skip_reason") is None
     assert resolved_qodo["replies"] == [
-        {"author": "myakove", "body": "Its ok, I approve it", "created_at": "2026-11-20T10:30:00Z"}
+        {"author": "dev", "body": "Its ok, I approve it", "created_at": "2026-11-20T10:30:00Z"}
     ]
 
     open_qodo = by_id["PRRT_open_replied"]
@@ -718,7 +718,7 @@ def test_fetch_run_reconciles_resolved_and_replied_qodo_threads_when_include_res
     assert open_qodo["status"] == "pending"
     assert not open_qodo.get("is_auto_skipped")
     assert open_qodo["replies"] == [
-        {"author": "myakove", "body": "Please also add a regression test", "created_at": "2026-11-20T10:45:00Z"}
+        {"author": "dev", "body": "Please also add a regression test", "created_at": "2026-11-20T10:45:00Z"}
     ]
 
     # Verify JSON written to disk stores cleanly into reviews.db without breaking distillation schema
@@ -794,7 +794,7 @@ def test_dismissed_queries_exclude_legacy_github_resolved_rows_on_later_pr(
         review_id = store_mod.insert_review(conn, "org", "repo", 42, HEAD_SHA)
         # Legacy persisted rows from GitHub resolution (with and without login, and via reply)
         legacy_rows = [
-            ("PRRT_legacy_by", 10, "Resolved on GitHub by myakove", None),
+            ("PRRT_legacy_by", 10, "Resolved on GitHub by dev", None),
             ("PRRT_legacy_generic", 11, "Resolved on GitHub", "Resolved on GitHub"),
             ("PRRT_legacy_reply_only", 12, None, "Resolved on GitHub by alice"),
         ]
@@ -898,7 +898,7 @@ def test_fetch_run_include_resolved_true_dedups_fallback_matched_qodo_twin(
         _gh_node(
             "PRRT_resolved_qodo",
             is_resolved=True,
-            resolved_by="myakove",
+            resolved_by="dev",
             comments=[
                 _gh_node_comment(
                     "PRRC_rq_1",
@@ -908,7 +908,7 @@ def test_fetch_run_include_resolved_true_dedups_fallback_matched_qodo_twin(
                     42,
                     "**Missing null check**\n\nCan raise on None.",
                 ),
-                _gh_node_comment("PRRC_rq_2", 2002, "myakove", "src/app.py", 42, "Approved"),
+                _gh_node_comment("PRRC_rq_2", 2002, "dev", "src/app.py", 42, "Approved"),
             ],
         ),
         _gh_node(
@@ -933,5 +933,5 @@ def test_fetch_run_include_resolved_true_dedups_fallback_matched_qodo_twin(
     assert result["qodo"][0]["thread_id"] == "PRRT_resolved_qodo"
     assert result["qodo"][0]["qodo_cli"] is True
     assert result["qodo"][0]["is_resolved"] is True
-    assert result["qodo"][0]["resolved_by"] == "myakove"
+    assert result["qodo"][0]["resolved_by"] == "dev"
     assert result["qodo"][0]["replies"][0]["body"] == "Approved"

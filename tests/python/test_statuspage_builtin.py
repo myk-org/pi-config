@@ -1331,7 +1331,7 @@ def _build_dual_report(
     qodo_approved: bool,
     cr_bucket: str,
 ) -> tuple[dict[str, Any], str]:
-    repo_dir = tmp_path / "mtv-dual-repo"
+    repo_dir = tmp_path / "example-dual-repo"
     head = _init_git_repo(repo_dir)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     for k in ("PI_STATUSPAGE_AI_REVIEWER", "PI_STATUSPAGE_E2E_GATE", "PI_STATUSPAGE_STAGE_BRANCH"):
@@ -1344,7 +1344,7 @@ def _build_dual_report(
             return {
                 "number": 875,
                 "title": "Dual AI reviewed PR",
-                "url": "https://github.com/acme/mtv-dual-repo/pull/875",
+                "url": "https://github.com/acme/example-dual-repo/pull/875",
                 "headRefName": "feat/dual",
                 "headRefOid": head,
                 "isDraft": False,
@@ -1389,7 +1389,7 @@ def _build_dual_report(
             "threads_open": 0,
         },
     )
-    return sp.pr_report("acme/mtv-dual-repo", 875, {}, str(repo_dir), cfg=cfg), head
+    return sp.pr_report("acme/example-dual-repo", 875, {}, str(repo_dir), cfg=cfg), head
 
 
 def test_dual_reviewer_pr_ready_requires_both_providers_approved(
@@ -1411,7 +1411,7 @@ def test_dual_reviewer_pr_ready_requires_both_providers_approved(
 
 def test_dual_reviewer_pr_renders_both_provider_pills(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     report, head = _build_dual_report(tmp_path, monkeypatch, qodo_approved=True, cr_bucket="pass")
-    payload = _make_payload("acme/mtv-dual-repo", [report], ai_reviewer="both", e2e_blocking=False)
+    payload = _make_payload("acme/example-dual-repo", [report], ai_reviewer="both", e2e_blocking=False)
     payload["gates"]["ai_reviewers"] = ["qodo", "coderabbit"]
     payload["gates"]["e2e_mode"] = "off"
 
@@ -2060,8 +2060,8 @@ def test_statuspage_server_bind_admission_and_loopback_guards(tmp_path: Path, mo
     # When bound to loopback (127.0.0.1), ALL routes strictly reject non-loopback Host/Origin
     with _running_demo_statuspage_server(tmp_path, bind_addr="127.0.0.1") as (lb_port, _out_dir):
         non_lb_headers = {
-            "Host": f"192.168.10.198:{lb_port}",
-            "Origin": f"http://192.168.10.198:{lb_port}",
+            "Host": f"10.20.30.198:{lb_port}",
+            "Origin": f"http://10.20.30.198:{lb_port}",
             "Content-Type": "application/json",
         }
         for method, req_path, req_body in (
@@ -2293,10 +2293,10 @@ def test_statuspage_html_rewrites_loopback_daemon_links_to_browser_hostname() ->
         )
         return json.loads(proc.stdout)
 
-    lan = _run_with_hostname("192.168.10.198")
-    assert lan["pidash_href"] == "http://192.168.10.198:19190"
-    assert "http://192.168.10.198:19190/?session=s1&amp;peer=peer-1&amp;project=acme" in lan["coms_peers"]
-    assert "http://192.168.10.198:19290/?worktree=" in lan["prs"]
+    lan = _run_with_hostname("10.20.30.198")
+    assert lan["pidash_href"] == "http://10.20.30.198:19190"
+    assert "http://10.20.30.198:19190/?session=s1&amp;peer=peer-1&amp;project=acme" in lan["coms_peers"]
+    assert "http://10.20.30.198:19290/?worktree=" in lan["prs"]
 
     ipv6 = _run_with_hostname("2001:db8::1")
     assert ipv6["pidash_href"] == "http://[2001:db8::1]:19190"
@@ -2329,7 +2329,7 @@ def test_statuspage_html_rewrites_loopback_daemon_links_to_browser_hostname() ->
             "url": "http://127.0.0.1:19290",
         },
     }
-    binds_out = _run_with_hostname("192.168.10.198", m.group(1).replace("__DATA__", json.dumps(payload_binds)))
+    binds_out = _run_with_hostname("10.20.30.198", m.group(1).replace("__DATA__", json.dumps(payload_binds)))
     assert binds_out["pidash_display"] == "none"
     assert "http://100.64.9.9:19290/?worktree=" in binds_out["prs"]
 
@@ -2352,7 +2352,7 @@ def test_statuspage_html_rewrites_loopback_daemon_links_to_browser_hostname() ->
                 "url": "http://127.0.0.1:19290",
             },
         }
-        lb_out = _run_with_hostname("192.168.10.198", m.group(1).replace("__DATA__", json.dumps(payload_lb)))
+        lb_out = _run_with_hostname("10.20.30.198", m.group(1).replace("__DATA__", json.dumps(payload_lb)))
         assert lb_out["pidash_display"] == "none"
         assert "19290" not in lb_out["prs"]
 
@@ -3333,7 +3333,7 @@ def test_collect_running_agents_scopes_to_repo_paths_and_worktrees(
     subdir.mkdir(parents=True)
     sibling = tmp_path / "my-repo-other"
     sibling.mkdir()
-    unrelated = tmp_path / "rootcoz"
+    unrelated = tmp_path / "example-repo"
     unrelated.mkdir()
     main_repo = tmp_path / "main-repo"
     _init_git_repo(main_repo)
@@ -3423,7 +3423,7 @@ def test_collect_running_agents_attributed_podman_sandboxes(tmp_path: Path, monk
     """Podman sandboxes are attributed via container slug, source.json, subagentSessions, and /api/sessions metadata."""
     repo = tmp_path / "pi-config"
     repo.mkdir()
-    other_repo = tmp_path / "rootcoz"
+    other_repo = tmp_path / "example-repo"
     other_repo.mkdir()
     slug = sp.coms_cwd_slugs(repo.resolve())[0]
     base = tmp_path / "sandboxes"
@@ -3479,7 +3479,7 @@ def test_collect_running_agents_rejects_foreign_and_untrusted_sandboxes(
     """Authoritative source.json of another repo, spoofed slugs, and sandboxes outside the base are rejected."""
     repo = tmp_path / "pi-config"
     repo.mkdir()
-    other_repo = tmp_path / "rootcoz"
+    other_repo = tmp_path / "example-repo"
     other_repo.mkdir()
     repo_slug = sp.coms_cwd_slugs(repo.resolve())[0]
     other_slug = sp.coms_cwd_slugs(other_repo.resolve())[0]
@@ -4236,15 +4236,15 @@ def test_usage_sidebar_surfaces_remote_machine_attribution(tmp_path: Path, monke
   const storage = new Map([["work-status-usage-expanded-projects", JSON.stringify(["/workspace/pi-config"])]]);
   sampleUsage.projects[0].sessions[0].machine = "host-a";
   sampleUsage.projects[0].sessions[0].remote = false;
-  sampleUsage.projects[0].sessions[1].machine = "mediaserver";
+  sampleUsage.projects[0].sessions[1].machine = "test-host";
   sampleUsage.projects[0].sessions[1].remote = true;
   const inst = runWithStorage(storage, { search: "" });
   vm.runInContext('expandedUsagePeerGroups.add(usageParentPeersKey("/workspace/pi-config", "main-1"));', inst.ctx);
   vm.runInContext("usageData = " + JSON.stringify(sampleUsage) + "; renderUsageSidebarTree(usageData);", inst.ctx);
   const html = inst.getTreeHtml();
-  assert.ok(html.includes('data-usage-machine="mediaserver"'));
+  assert.ok(html.includes('data-usage-machine="test-host"'));
   assert.ok(html.includes('data-usage-remote="1"'));
-  assert.ok(html.includes("remote · mediaserver"));
+  assert.ok(html.includes("remote · test-host"));
   assert.ok(html.includes("local · host-a"));
 """,
     )

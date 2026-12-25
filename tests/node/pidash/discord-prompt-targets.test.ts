@@ -316,7 +316,7 @@ describe("promptHeader", () => {
   });
 
   it("works without a known checkout", () => {
-    assert.equal(promptHeader({ name: "rootcoz", cwd: null, title: "Proceed?" }), "rootcoz — Proceed?");
+    assert.equal(promptHeader({ name: "example-repo", cwd: null, title: "Proceed?" }), "example-repo — Proceed?");
   });
 
   it("falls back to a default question instead of an empty header", () => {

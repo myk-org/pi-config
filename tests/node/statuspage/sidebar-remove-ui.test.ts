@@ -394,7 +394,7 @@ describe("Status Page hub sidebar repo removal (#1677)", () => {
       repos: [
         {
           ...repoAlpha,
-          remote_sessions: { count: 1, machines: ["mediaserver"] },
+          remote_sessions: { count: 1, machines: ["build-host"] },
         },
         repoBeta,
       ],
@@ -410,8 +410,8 @@ describe("Status Page hub sidebar repo removal (#1677)", () => {
       assert.ok(alphaTab);
       const badge = alphaTab.querySelector('[data-repo-remote="true"]');
       assert.ok(badge, "expected [data-repo-remote='true'] badge on alpha repo tab");
-      assert.equal(badge.textContent.trim(), "⇄ mediaserver");
-      assert.ok(badge.getAttribute("title")?.includes("mediaserver"));
+      assert.equal(badge.textContent.trim(), "⇄ build-host");
+      assert.ok(badge.getAttribute("title")?.includes("build-host"));
     } finally {
       ctx.dom.window.close();
     }

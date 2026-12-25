@@ -5,8 +5,8 @@ import { buildPidashRemoteHubDisplayUrl } from "../../../extensions/pidash/pidas
 describe("PiDash remote hub display URL", () => {
   it("uses the remote hub host with the PiDash port for a ws:// remote URL", () => {
     assert.equal(
-      buildPidashRemoteHubDisplayUrl("ws://192.168.10.198:19192/ws/peer", 19190),
-      "http://192.168.10.198:19190",
+      buildPidashRemoteHubDisplayUrl("ws://10.20.30.198:19192/ws/peer", 19190),
+      "http://10.20.30.198:19190",
     );
   });
 

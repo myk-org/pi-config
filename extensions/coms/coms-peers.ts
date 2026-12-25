@@ -3,7 +3,7 @@
  *
  * Listing must not depend on coms being active in the session you type in (the registry is just
  * files), and it must span projects: the same `--project` is deliberately shared across repos
- * (rootcoz ↔ pi-sidecar), so a project-scoped list would hide exactly the peers a user is
+ * (example-repo ↔ pi-sidecar), so a project-scoped list would hide exactly the peers a user is
  * coordinating.
  */
 import { execFileSync } from "node:child_process";

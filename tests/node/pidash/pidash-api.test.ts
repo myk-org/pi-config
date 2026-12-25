@@ -172,23 +172,23 @@ describe("pidash loopback /api/* surface", () => {
     const router = createPidashApiRouter(makeBaseDeps(tmpRoot, { getBind: () => "0.0.0.0" }));
     const ok = await invokeRouter(router, {
       urlPath: "/api/version",
-      remoteAddress: "192.168.10.50",
-      host: "192.168.10.198:19190",
-      origin: "http://192.168.10.198:19190",
+      remoteAddress: "10.20.30.50",
+      host: "10.20.30.198:19190",
+      origin: "http://10.20.30.198:19190",
     });
     assert.equal(ok.response.statusCode, 200);
-    assert.equal(ok.response.headers["access-control-allow-origin"], "http://192.168.10.198:19190");
+    assert.equal(ok.response.headers["access-control-allow-origin"], "http://10.20.30.198:19190");
 
     for (const bad of [
       { host: "rebind.evil.com:19190" },
-      { host: "192.168.10.198:19190", origin: "https://evil.example" },
-      { host: "192.168.10.198:19190", origin: "http://192.168.10.198:9999" },
-      { host: "192.168.10.198:19190", origin: "http://192.168.10.198:19190/extra" },
-      { host: "192.168.10.198:19190", origin: "http://localhost:3000" },
+      { host: "10.20.30.198:19190", origin: "https://evil.example" },
+      { host: "10.20.30.198:19190", origin: "http://10.20.30.198:9999" },
+      { host: "10.20.30.198:19190", origin: "http://10.20.30.198:19190/extra" },
+      { host: "10.20.30.198:19190", origin: "http://localhost:3000" },
       { host: "127.0.0.1:19190", origin: "http://localhost:3000" },
     ]) {
       assert.equal(
-        (await invokeRouter(router, { urlPath: "/api/version", remoteAddress: "192.168.10.50", ...bad })).response.statusCode,
+        (await invokeRouter(router, { urlPath: "/api/version", remoteAddress: "10.20.30.50", ...bad })).response.statusCode,
         403,
       );
     }
@@ -197,9 +197,9 @@ describe("pidash loopback /api/* surface", () => {
       (await invokeRouter(router, {
         urlPath: "/api/version",
         method: "POST",
-        remoteAddress: "192.168.10.50",
-        host: "192.168.10.198:19190",
-        origin: "http://192.168.10.198:19190",
+        remoteAddress: "10.20.30.50",
+        host: "10.20.30.198:19190",
+        origin: "http://10.20.30.198:19190",
       })).response.statusCode,
       405,
     );
@@ -2373,7 +2373,7 @@ describe("pidash loopback /api/* surface", () => {
               last_ts: "2026-05-01T00:00:00Z",
               is_peer: true,
               parent_session_id: "",
-              machine: "mediaserver",
+              machine: "build-host",
               remote: true,
               turns: 1,
               cost_usd: 1,
@@ -2429,7 +2429,7 @@ describe("pidash loopback /api/* surface", () => {
     const body = remote.response.json();
     assert.equal(body.projects[0].project_key, redactUsageProjectKeyForRemote("/home/secret/remote-proj"));
     assert.equal(body.projects[0].sessions[0].session_cwd, "remote-proj");
-    assert.equal(body.projects[0].sessions[0].machine, "mediaserver");
+    assert.equal(body.projects[0].sessions[0].machine, "build-host");
     assert.equal(body.projects[0].sessions[0].remote, true);
     assert.equal(remote.response.bodyText.includes("/home/secret"), false);
   });

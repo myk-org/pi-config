@@ -222,14 +222,14 @@ describe("both-ends Rex detection", () => {
   });
 
   it("probeRemoteRex parses rex 1.0.1 whoami --json payload", async () => {
-    const machine = makeMachine({ user: "myakove", host: "192.168.10.44", port: 22 });
+    const machine = makeMachine({ user: "dev", host: "10.20.30.44", port: 22 });
     const runRex: RexRunner = async () => ({
       exitCode: 0,
       stdout:
         JSON.stringify(
           {
-            account: "myakove",
-            endpoint: "ssh://myakove@192.168.10.44",
+            account: "dev",
+            endpoint: "ssh://dev@10.20.30.44",
             pid: 1302297,
             instance_id: "ee1bab45-db90-4b1a-bc60-860787c57af8",
             host_id: "927fa569-5092-4a63-a96f-767a50cbe3e4",
@@ -623,7 +623,7 @@ describe("Rex transport operations", () => {
         last_exit: null,
         child: { pid: 3988991, name: "sleep" },
         foreground: { pid: 3988991 },
-        home: "/home/myakove",
+        home: "/home/dev",
       }),
       stderr: "",
     });
@@ -642,7 +642,7 @@ describe("Rex transport operations", () => {
       exitCode: 0,
       stdout: JSON.stringify({
         last_exit: { exit_code: 0 },
-        home: "/home/myakove",
+        home: "/home/dev",
       }),
       stderr: "",
     });
@@ -661,7 +661,7 @@ describe("Rex transport operations", () => {
       exitCode: 0,
       stdout: JSON.stringify({
         last_exit: { exit_code: -1, error: "signal: interrupt" },
-        home: "/home/myakove",
+        home: "/home/dev",
       }),
       stderr: "",
     });
@@ -1715,7 +1715,7 @@ describe("Rex hardening helpers", () => {
     fs.writeFileSync(path.join(pkgRoot, "scripts", "podman-peer-entrypoint.sh"), "#!/usr/bin/env bash\necho ok\n", { mode: 0o755 });
     const h1 = computePiConfigContentHash(pkgRoot).hash;
 
-    const machine = makeMachine({ alias: "mediaserver", backend: "podman" });
+    const machine = makeMachine({ alias: "build-host", backend: "podman" });
     const hitCpCalls: string[][] = [];
     const hitRunScripts: string[] = [];
     const hitRunner: RexRunner = async (_bin, args) => {
@@ -1760,7 +1760,7 @@ describe("Rex hardening helpers", () => {
     fs.writeFileSync(path.join(pkgRoot, "extensions", "coms", "index.ts"), "export const ok = true;\n");
     const h1 = computePiConfigContentHash(pkgRoot).hash;
 
-    const machine = makeMachine({ alias: "mediaserver", backend: "podman" });
+    const machine = makeMachine({ alias: "build-host", backend: "podman" });
     const simulatedRemoteHome = makeTempDir("pi-rex-remote-home-");
     const runtimeRoot = path.join(simulatedRemoteHome, ".pi", "remote-runtime");
     fs.mkdirSync(runtimeRoot, { recursive: true });
@@ -2037,14 +2037,14 @@ describe("remote Rex peer kill planning", () => {
       startedAt: "2026-01-01T00:00:00.000Z",
       heartbeatAt: "2026-01-01T00:00:05.000Z",
       remote: true,
-      machine: "mediaserver",
+      machine: "build-host",
       ...overrides,
     };
   }
 
   it("supervisedPeerKeys includes remote Rex supervision records with pid 0", () => {
     const keys = supervisedPeerKeys([
-      { cname: "e2e-rex-1937", project: "demo", pid: 0, remote: true, machine: "mediaserver" },
+      { cname: "e2e-rex-1937", project: "demo", pid: 0, remote: true, machine: "build-host" },
     ]);
     assert.equal(keys.has("demo::e2e-rex-1937"), true);
   });
@@ -2067,7 +2067,7 @@ describe("remote Rex peer kill planning", () => {
         project: "demo",
         pid: 0,
         remote: true,
-        machine: "mediaserver",
+        machine: "build-host",
         rexBlockId,
         container,
         wsTokenId: "tok_live",
@@ -2087,7 +2087,7 @@ describe("remote Rex peer kill planning", () => {
       project: "demo",
       signalPid: null,
       remote: true,
-      machine: "mediaserver",
+      machine: "build-host",
       rexBlockId,
       remotePid: null,
       container,
@@ -2104,7 +2104,7 @@ describe("remote Rex peer kill planning", () => {
         project: "demo",
         pid: 0,
         remote: true,
-        machine: "mediaserver",
+        machine: "build-host",
         rexBlockId: "block:booting-1",
         container,
         wsTokenId: "tok_boot",
@@ -2123,7 +2123,7 @@ describe("remote Rex peer kill planning", () => {
       project: "demo",
       signalPid: null,
       remote: true,
-      machine: "mediaserver",
+      machine: "build-host",
       rexBlockId: "block:booting-1",
       remotePid: null,
       container,
@@ -2139,7 +2139,7 @@ describe("remote Rex peer kill planning", () => {
         project: "proj-a",
         pid: 0,
         remote: true,
-        machine: "mediaserver",
+        machine: "build-host",
         rexBlockId: "block:dup-a",
       },
       {
@@ -2147,7 +2147,7 @@ describe("remote Rex peer kill planning", () => {
         project: "proj-b",
         pid: 0,
         remote: true,
-        machine: "mediaserver",
+        machine: "build-host",
         rexBlockId: "block:dup-b",
       },
     ];
@@ -2167,9 +2167,9 @@ describe("remote Rex peer kill planning", () => {
 
   it("supervisedPeerKeys excludes retired remote supervision records", () => {
     const keys = supervisedPeerKeys([
-      { cname: "stopped-rex", project: "demo", pid: 0, remote: true, machine: "mediaserver", stoppedAt: "2026-01-01T01:00:00.000Z" },
-      { cname: "exited-rex", project: "demo", pid: 0, remote: true, machine: "mediaserver", exitedAt: "2026-01-01T01:00:00.000Z" },
-      { cname: "failed-rex", project: "demo", pid: 0, remote: true, machine: "mediaserver", failedAt: "2026-01-01T01:00:00.000Z" },
+      { cname: "stopped-rex", project: "demo", pid: 0, remote: true, machine: "build-host", stoppedAt: "2026-01-01T01:00:00.000Z" },
+      { cname: "exited-rex", project: "demo", pid: 0, remote: true, machine: "build-host", exitedAt: "2026-01-01T01:00:00.000Z" },
+      { cname: "failed-rex", project: "demo", pid: 0, remote: true, machine: "build-host", failedAt: "2026-01-01T01:00:00.000Z" },
     ]);
     assert.equal(keys.size, 0);
   });
@@ -2181,7 +2181,7 @@ describe("remote Rex peer kill planning", () => {
         project: "demo",
         pid: 0,
         remote: true,
-        machine: "mediaserver",
+        machine: "build-host",
         rexBlockId: "block:remote-only",
       },
     ];
@@ -2204,7 +2204,7 @@ describe("remote Rex peer kill planning", () => {
         project: "demo",
         pid: 0,
         remote: true,
-        machine: "mediaserver",
+        machine: "build-host",
         rexBlockId: "block:skip-1",
       },
     ];
@@ -2225,13 +2225,13 @@ describe("remote Rex peer kill planning", () => {
       project: "demo",
       signalPid: null,
       remote: true,
-      machine: "mediaserver",
+      machine: "build-host",
       rexBlockId: "block:ws-fail-1",
       remotePid: null,
       wsTokenId: "tok_fail",
       reason: "remote",
     };
-    const machineRec = makeMachine({ alias: "mediaserver" });
+    const machineRec = makeMachine({ alias: "build-host" });
     const localHubHttpBaseUrl = "http://127.0.0.1:19192";
     const debugEvents: Array<{ event: string; data?: Record<string, unknown> }> = [];
     const killCalls: Array<{
@@ -2691,26 +2691,26 @@ describe("Rex native detached blocks, 0-window pi-peers session, hosts registry 
   }
 
   it("syncRexHostEntry creates a pi-config managed host via hosts.put", async () => {
-    const machine = makeMachine({ alias: "mediaserver", user: "dev", host: "192.168.10.44", port: 22 });
+    const machine = makeMachine({ alias: "build-host", user: "dev", host: "10.20.30.44", port: 22 });
     const { runRex } = makeHostRegistryFixture();
     const res = await syncRexHostEntry(machine, { runRex });
     assert.equal(res.ok, true);
     if (res.ok) {
       assert.equal(res.created, true);
-      assert.equal(res.host.label, "mediaserver");
+      assert.equal(res.host.label, "build-host");
       assert.equal(res.host["managed_by"], REX_HOST_MANAGED_BY);
-      assert.deepEqual(res.host.endpoints, ["ssh://dev@192.168.10.44"]);
+      assert.deepEqual(res.host.endpoints, ["ssh://dev@10.20.30.44"]);
     }
     clearRexHostsCache({ runRex });
   });
 
   it("syncRexHostEntry preserves existing id with unknown fields on managed re-sync", async () => {
-    const machine = makeMachine({ alias: "mediaserver", user: "dev", host: "192.168.10.44", port: 22 });
+    const machine = makeMachine({ alias: "build-host", user: "dev", host: "10.20.30.44", port: 22 });
     const { runRex } = makeHostRegistryFixture([
       {
         id: "host:id-1",
-        label: "mediaserver",
-        endpoints: ["ssh://dev@192.168.10.44"],
+        label: "build-host",
+        endpoints: ["ssh://dev@10.20.30.44"],
         managed_by: REX_HOST_MANAGED_BY,
         custom_meta: "keep-me",
       },
@@ -2727,12 +2727,12 @@ describe("Rex native detached blocks, 0-window pi-peers session, hosts registry 
   });
 
   it("syncRexHostEntry refuses to overwrite an unowned user Rex host colliding on label", async () => {
-    const machine = makeMachine({ alias: "mediaserver", user: "dev", host: "192.168.10.44", port: 22 });
+    const machine = makeMachine({ alias: "build-host", user: "dev", host: "10.20.30.44", port: 22 });
     const { stored, seenMethods, runRex } = makeHostRegistryFixture([
       {
         id: "host:user-owned-1",
-        label: "mediaserver",
-        endpoints: ["mediaserver.tail1234.ts.net"],
+        label: "build-host",
+        endpoints: ["build-host.tail1234.ts.net"],
         added_from: "rex-app",
       },
     ]);
@@ -2742,80 +2742,80 @@ describe("Rex native detached blocks, 0-window pi-peers session, hosts registry 
       assert.match(res.error, /user-managed Rex host/i);
     }
     assert.equal(seenMethods.includes("hosts.put"), false);
-    assert.deepEqual(stored[0]?.["endpoints"], ["mediaserver.tail1234.ts.net"]);
+    assert.deepEqual(stored[0]?.["endpoints"], ["build-host.tail1234.ts.net"]);
     clearRexHostsCache({ runRex });
   });
 
   it("resolveRexServerTarget routes via synced native host label when endpoint matches", async () => {
-    const machine = makeMachine({ alias: "mediaserver", user: "dev", host: "192.168.10.44", port: 22 });
+    const machine = makeMachine({ alias: "build-host", user: "dev", host: "10.20.30.44", port: 22 });
     const { seenTargets, runRex } = makeHostRegistryFixture([
       {
         id: "host:id-1",
-        label: "mediaserver",
-        endpoints: ["ssh://dev@192.168.10.44"],
+        label: "build-host",
+        endpoints: ["ssh://dev@10.20.30.44"],
         managed_by: REX_HOST_MANAGED_BY,
       },
     ]);
-    assert.equal(await resolveRexServerTarget(machine, { runRex, refresh: true }), "mediaserver");
+    assert.equal(await resolveRexServerTarget(machine, { runRex, refresh: true }), "build-host");
     const runRes = await rexRunBlock(machine, ["echo", "routed"], { label: "routed-op" }, { runRex });
     assert.equal(runRes.ok, true);
-    assert.equal(seenTargets.includes("mediaserver"), true);
+    assert.equal(seenTargets.includes("build-host"), true);
     clearRexHostsCache({ runRex });
   });
 
   it("resolveRexServerTarget falls back to ssh target when identityFile is set", async () => {
     const machine = makeMachine({
-      alias: "mediaserver",
+      alias: "build-host",
       user: "dev",
-      host: "192.168.10.44",
+      host: "10.20.30.44",
       port: 22,
       identityFile: "/home/dev/.ssh/custom_ed25519",
     });
     const { runRex } = makeHostRegistryFixture([
-      { id: "host:id-1", label: "mediaserver", endpoints: ["ssh://dev@192.168.10.44"], managed_by: REX_HOST_MANAGED_BY },
+      { id: "host:id-1", label: "build-host", endpoints: ["ssh://dev@10.20.30.44"], managed_by: REX_HOST_MANAGED_BY },
     ]);
-    assert.equal(await resolveRexServerTarget(machine, { runRex, refresh: true }), "ssh://dev@192.168.10.44");
+    assert.equal(await resolveRexServerTarget(machine, { runRex, refresh: true }), "ssh://dev@10.20.30.44");
     clearRexHostsCache({ runRex });
   });
 
   it("resolveRexServerTarget falls back to ssh target when machine port mismatches synced endpoint", async () => {
-    const machine = makeMachine({ alias: "mediaserver", user: "dev", host: "192.168.10.44", port: 2222 });
+    const machine = makeMachine({ alias: "build-host", user: "dev", host: "10.20.30.44", port: 2222 });
     const { runRex } = makeHostRegistryFixture([
-      { id: "host:id-1", label: "mediaserver", endpoints: ["ssh://dev@192.168.10.44"], managed_by: REX_HOST_MANAGED_BY },
+      { id: "host:id-1", label: "build-host", endpoints: ["ssh://dev@10.20.30.44"], managed_by: REX_HOST_MANAGED_BY },
     ]);
-    assert.equal(await resolveRexServerTarget(machine, { runRex, refresh: true }), "ssh://dev@192.168.10.44:2222");
+    assert.equal(await resolveRexServerTarget(machine, { runRex, refresh: true }), "ssh://dev@10.20.30.44:2222");
     clearRexHostsCache({ runRex });
   });
 
   it("listRexHosts returns stored local Rex hosts", async () => {
     const { runRex } = makeHostRegistryFixture([
-      { id: "host:id-1", label: "mediaserver", endpoints: ["ssh://dev@192.168.10.44"], managed_by: REX_HOST_MANAGED_BY },
+      { id: "host:id-1", label: "build-host", endpoints: ["ssh://dev@10.20.30.44"], managed_by: REX_HOST_MANAGED_BY },
     ]);
     const listed = await listRexHosts({ runRex });
     assert.equal(listed.ok, true);
     assert.equal(listed.hosts.length, 1);
-    assert.equal(listed.hosts[0]?.label, "mediaserver");
+    assert.equal(listed.hosts[0]?.label, "build-host");
     clearRexHostsCache({ runRex });
   });
 
   it("removeRexHostEntry removes a pi-config managed host by id", async () => {
-    const machine = makeMachine({ alias: "mediaserver", user: "dev", host: "192.168.10.44", port: 22 });
+    const machine = makeMachine({ alias: "build-host", user: "dev", host: "10.20.30.44", port: 22 });
     const { stored, runRex } = makeHostRegistryFixture([
-      { id: "host:id-1", label: "mediaserver", endpoints: ["ssh://dev@192.168.10.44"], managed_by: REX_HOST_MANAGED_BY },
+      { id: "host:id-1", label: "build-host", endpoints: ["ssh://dev@10.20.30.44"], managed_by: REX_HOST_MANAGED_BY },
     ]);
-    const rmRes = await removeRexHostEntry("mediaserver", { runRex });
+    const rmRes = await removeRexHostEntry("build-host", { runRex });
     assert.equal(rmRes.ok, true);
     assert.equal(rmRes.removed, true);
     assert.equal(stored.length, 0);
-    assert.equal(await resolveRexServerTarget(machine, { runRex, refresh: true }), "ssh://dev@192.168.10.44");
+    assert.equal(await resolveRexServerTarget(machine, { runRex, refresh: true }), "ssh://dev@10.20.30.44");
     clearRexHostsCache({ runRex });
   });
 
   it("removeRexHostEntry skips deleting an unowned user Rex host colliding on alias", async () => {
     const { stored, seenMethods, runRex } = makeHostRegistryFixture([
-      { id: "host:user-owned-2", label: "mediaserver", endpoints: ["mediaserver.tail1234.ts.net"] },
+      { id: "host:user-owned-2", label: "build-host", endpoints: ["build-host.tail1234.ts.net"] },
     ]);
-    const rmRes = await removeRexHostEntry("mediaserver", { runRex });
+    const rmRes = await removeRexHostEntry("build-host", { runRex });
     assert.equal(rmRes.ok, true);
     assert.equal(rmRes.removed, false);
     assert.equal(seenMethods.includes("hosts.remove"), false);
@@ -2824,13 +2824,13 @@ describe("Rex native detached blocks, 0-window pi-peers session, hosts registry 
   });
 
   function makeInPlaceRenameFixture() {
-    const oldMachine = makeMachine({ alias: "mediaserver", user: "dev", host: "192.168.10.44", port: 22 });
-    const renamedMachine = makeMachine({ alias: "storage-box", user: "dev", host: "192.168.10.44", port: 22 });
+    const oldMachine = makeMachine({ alias: "build-host", user: "dev", host: "10.20.30.44", port: 22 });
+    const renamedMachine = makeMachine({ alias: "storage-box", user: "dev", host: "10.20.30.44", port: 22 });
     const registry = makeHostRegistryFixture([
       {
         id: "host:uuid-1",
-        label: "mediaserver",
-        endpoints: ["ssh://dev@192.168.10.44"],
+        label: "build-host",
+        endpoints: ["ssh://dev@10.20.30.44"],
         managed_by: REX_HOST_MANAGED_BY,
         custom_meta: "keep-me",
       },
@@ -2840,7 +2840,7 @@ describe("Rex native detached blocks, 0-window pi-peers session, hosts registry 
 
   it("syncRexHostEntry reuses existing id on in-place rename (#2006)", async () => {
     const { renamedMachine, runRex } = makeInPlaceRenameFixture();
-    const res = await syncRexHostEntry(renamedMachine, { runRex, previousAlias: "mediaserver" });
+    const res = await syncRexHostEntry(renamedMachine, { runRex, previousAlias: "build-host" });
     assert.equal(res.ok, true);
     if (res.ok) {
       assert.equal(res.created, false);
@@ -2854,7 +2854,7 @@ describe("Rex native detached blocks, 0-window pi-peers session, hosts registry 
 
   it("syncRexHostEntry updates stored host registry with a single hosts.put on in-place rename (#2006)", async () => {
     const { renamedMachine, stored, seenMethods, runRex } = makeInPlaceRenameFixture();
-    const res = await syncRexHostEntry(renamedMachine, { runRex, previousAlias: "mediaserver" });
+    const res = await syncRexHostEntry(renamedMachine, { runRex, previousAlias: "build-host" });
     assert.equal(res.ok, true);
     assert.equal(seenMethods.filter((m) => m === "hosts.put").length, 1);
     assert.equal(seenMethods.filter((m) => m === "hosts.remove").length, 0);
@@ -2866,18 +2866,18 @@ describe("Rex native detached blocks, 0-window pi-peers session, hosts registry 
 
   it("syncRexHostEntry refreshes resolveRexServerTarget cache after in-place rename (#2006)", async () => {
     const { oldMachine, renamedMachine, runRex } = makeInPlaceRenameFixture();
-    assert.equal(await resolveRexServerTarget(oldMachine, { runRex, refresh: true }), "mediaserver");
-    const res = await syncRexHostEntry(renamedMachine, { runRex, previousAlias: "mediaserver" });
+    assert.equal(await resolveRexServerTarget(oldMachine, { runRex, refresh: true }), "build-host");
+    const res = await syncRexHostEntry(renamedMachine, { runRex, previousAlias: "build-host" });
     assert.equal(res.ok, true);
     assert.equal(await resolveRexServerTarget(renamedMachine, { runRex }), "storage-box");
-    assert.equal(await resolveRexServerTarget(oldMachine, { runRex }), "ssh://dev@192.168.10.44");
+    assert.equal(await resolveRexServerTarget(oldMachine, { runRex }), "ssh://dev@10.20.30.44");
     clearRexHostsCache({ runRex });
   });
 
   it("syncRexHostEntry routes rexRunBlock via renamed alias after in-place rename (#2006)", async () => {
     const { oldMachine, renamedMachine, seenTargets, runRex } = makeInPlaceRenameFixture();
-    assert.equal(await resolveRexServerTarget(oldMachine, { runRex, refresh: true }), "mediaserver");
-    const res = await syncRexHostEntry(renamedMachine, { runRex, previousAlias: "mediaserver" });
+    assert.equal(await resolveRexServerTarget(oldMachine, { runRex, refresh: true }), "build-host");
+    const res = await syncRexHostEntry(renamedMachine, { runRex, previousAlias: "build-host" });
     assert.equal(res.ok, true);
     seenTargets.length = 0;
     const renamedRun = await rexRunBlock(renamedMachine, ["echo", "renamed"], { label: "renamed-op" }, { runRex });
@@ -2885,28 +2885,28 @@ describe("Rex native detached blocks, 0-window pi-peers session, hosts registry 
     assert.equal(renamedRun.ok, true);
     assert.equal(oldRun.ok, true);
     assert.equal(seenTargets.includes("storage-box"), true);
-    assert.equal(seenTargets.includes("ssh://dev@192.168.10.44"), true);
-    assert.equal(seenTargets.includes("mediaserver"), false);
+    assert.equal(seenTargets.includes("ssh://dev@10.20.30.44"), true);
+    assert.equal(seenTargets.includes("build-host"), false);
     clearRexHostsCache({ runRex });
   });
 
   it("syncRexHostEntry performs case-only rename in place preserving id (#2006)", async () => {
-    const machine = makeMachine({ alias: "MediaServer", user: "dev", host: "192.168.10.44", port: 22 });
+    const machine = makeMachine({ alias: "Build-Host", user: "dev", host: "10.20.30.44", port: 22 });
     const { seenMethods, runRex } = makeHostRegistryFixture([
       {
         id: "host:uuid-case",
-        label: "mediaserver",
-        endpoints: ["ssh://dev@192.168.10.44"],
+        label: "build-host",
+        endpoints: ["ssh://dev@10.20.30.44"],
         managed_by: REX_HOST_MANAGED_BY,
       },
     ]);
-    const res = await syncRexHostEntry(machine, { runRex, previousAlias: "mediaserver" });
+    const res = await syncRexHostEntry(machine, { runRex, previousAlias: "build-host" });
     assert.equal(res.ok, true);
     if (res.ok) {
       assert.equal(res.created, false);
       assert.equal(res.renamedInPlace, true);
       assert.equal(res.host.id, "host:uuid-case");
-      assert.equal(res.host.label, "MediaServer");
+      assert.equal(res.host.label, "Build-Host");
     }
     assert.equal(seenMethods.filter((m) => m === "hosts.put").length, 1);
     assert.equal(seenMethods.filter((m) => m === "hosts.remove").length, 0);
@@ -2914,12 +2914,12 @@ describe("Rex native detached blocks, 0-window pi-peers session, hosts registry 
   });
 
   it("syncRexHostEntry refuses to overwrite a user-owned Rex host at target label even when previousAlias is managed (#2006)", async () => {
-    const machine = makeMachine({ alias: "storage-box", user: "dev", host: "192.168.10.44", port: 22 });
+    const machine = makeMachine({ alias: "storage-box", user: "dev", host: "10.20.30.44", port: 22 });
     const { stored, seenMethods, runRex } = makeHostRegistryFixture([
       {
         id: "host:managed-1",
-        label: "mediaserver",
-        endpoints: ["ssh://dev@192.168.10.44"],
+        label: "build-host",
+        endpoints: ["ssh://dev@10.20.30.44"],
         managed_by: REX_HOST_MANAGED_BY,
       },
       {
@@ -2929,7 +2929,7 @@ describe("Rex native detached blocks, 0-window pi-peers session, hosts registry 
         added_from: "rex-app",
       },
     ]);
-    const res = await syncRexHostEntry(machine, { runRex, previousAlias: "mediaserver" });
+    const res = await syncRexHostEntry(machine, { runRex, previousAlias: "build-host" });
     assert.equal(res.ok, false);
     if (!res.ok) {
       assert.match(res.error, /user-managed Rex host/i);
@@ -2939,8 +2939,8 @@ describe("Rex native detached blocks, 0-window pi-peers session, hosts registry 
     assert.equal(stored.length, 2);
     assert.deepEqual(stored[0], {
       id: "host:managed-1",
-      label: "mediaserver",
-      endpoints: ["ssh://dev@192.168.10.44"],
+      label: "build-host",
+      endpoints: ["ssh://dev@10.20.30.44"],
       managed_by: REX_HOST_MANAGED_BY,
     });
     assert.deepEqual(stored[1], {
@@ -2953,16 +2953,16 @@ describe("Rex native detached blocks, 0-window pi-peers session, hosts registry 
   });
 
   it("syncRexHostEntry refuses to hijack a user-owned Rex host at previousAlias (#2006)", async () => {
-    const machine = makeMachine({ alias: "storage-box", user: "dev", host: "192.168.10.44", port: 22 });
+    const machine = makeMachine({ alias: "storage-box", user: "dev", host: "10.20.30.44", port: 22 });
     const { stored, runRex } = makeHostRegistryFixture([
       {
         id: "host:user-prev",
-        label: "mediaserver",
-        endpoints: ["mediaserver.tail1234.ts.net"],
+        label: "build-host",
+        endpoints: ["build-host.tail1234.ts.net"],
         added_from: "rex-app",
       },
     ]);
-    const res = await syncRexHostEntry(machine, { runRex, previousAlias: "mediaserver" });
+    const res = await syncRexHostEntry(machine, { runRex, previousAlias: "build-host" });
     assert.equal(res.ok, true);
     if (res.ok) {
       assert.equal(res.created, true);
@@ -2973,30 +2973,30 @@ describe("Rex native detached blocks, 0-window pi-peers session, hosts registry 
     assert.equal(stored.length, 2);
     assert.deepEqual(stored[0], {
       id: "host:user-prev",
-      label: "mediaserver",
-      endpoints: ["mediaserver.tail1234.ts.net"],
+      label: "build-host",
+      endpoints: ["build-host.tail1234.ts.net"],
       added_from: "rex-app",
     });
     clearRexHostsCache({ runRex });
   });
 
   it("syncRexHostEntry updates existing managed target entry when target alias already exists (#2006)", async () => {
-    const machine = makeMachine({ alias: "storage-box", user: "dev", host: "192.168.10.44", port: 22 });
+    const machine = makeMachine({ alias: "storage-box", user: "dev", host: "10.20.30.44", port: 22 });
     const { runRex } = makeHostRegistryFixture([
       {
         id: "host:old-1",
-        label: "mediaserver",
-        endpoints: ["ssh://dev@192.168.10.44"],
+        label: "build-host",
+        endpoints: ["ssh://dev@10.20.30.44"],
         managed_by: REX_HOST_MANAGED_BY,
       },
       {
         id: "host:target-2",
         label: "storage-box",
-        endpoints: ["ssh://dev@192.168.10.99"],
+        endpoints: ["ssh://dev@10.20.30.99"],
         managed_by: REX_HOST_MANAGED_BY,
       },
     ]);
-    const res = await syncRexHostEntry(machine, { runRex, previousAlias: "mediaserver" });
+    const res = await syncRexHostEntry(machine, { runRex, previousAlias: "build-host" });
     assert.equal(res.ok, true);
     if (res.ok) {
       assert.equal(res.created, false);
@@ -3247,7 +3247,7 @@ describe("Remote Podman peer directory teardown cleanup (#2004)", () => {
       return { exitCode: 0, stdout: "", stderr: "" };
     };
 
-    const res = await probeRemoteMachineViaRex(machine, "http://192.168.10.198:19192/api/health", {
+    const res = await probeRemoteMachineViaRex(machine, "http://10.20.30.198:19192/api/health", {
       podmanImage: "localhost/pi-peer:8f00d03ffecf",
       runRex,
     });
@@ -3257,7 +3257,7 @@ describe("Remote Podman peer directory teardown cleanup (#2004)", () => {
     assert.equal(res.reverseHubOk, false);
     assert.equal(res.imagePresent, true);
     assert.deepEqual(res.errors, [
-      'Direct reverse hub probe from "e2e-fedora-vm" to http://192.168.10.198:19192/api/health failed (rc=7); peer spawns automatically fall back to a scoped `rex forward share` reverse tunnel.',
+      'Direct reverse hub probe from "e2e-fedora-vm" to http://10.20.30.198:19192/api/health failed (rc=7); peer spawns automatically fall back to a scoped `rex forward share` reverse tunnel.',
     ]);
   });
 
@@ -3266,7 +3266,7 @@ describe("Remote Podman peer directory teardown cleanup (#2004)", () => {
     let seenArgs: string[] = [];
     const handle = await startRexForwardShare(machine, 19192, {
       bindAddress: "*",
-      localHubHost: "192.168.10.198",
+      localHubHost: "10.20.30.198",
       allowedBearerToken: "piws_scoped_tok",
       spawnForward: (_bin, args) => {
         seenArgs = [...args];

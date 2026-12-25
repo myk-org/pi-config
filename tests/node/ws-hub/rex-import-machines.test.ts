@@ -212,10 +212,10 @@ describe("Rex remote-only host discovery (#2007)", () => {
       hasExplicitPort: true,
     });
 
-    const userHost = parseRemoteRexEndpoint("bob@192.168.10.44", "fallback");
+    const userHost = parseRemoteRexEndpoint("bob@10.20.30.44", "fallback");
     assert.deepEqual(userHost, {
-      raw: "bob@192.168.10.44",
-      host: "192.168.10.44",
+      raw: "bob@10.20.30.44",
+      host: "10.20.30.44",
       port: 22,
       user: "bob",
       hasExplicitUser: true,
@@ -278,7 +278,7 @@ describe("Rex remote-only host discovery (#2007)", () => {
               {
                 id: "host:gpu-2",
                 label: "gpu-node",
-                endpoints: ["192.168.10.44"],
+                endpoints: ["10.20.30.44"],
                 host_id: "remote-host-uuid-2",
                 from: "this_machine",
               },
@@ -327,7 +327,7 @@ describe("Rex remote-only host discovery (#2007)", () => {
         {
           label: "gpu-node",
           alias: "gpu-node",
-          host: "192.168.10.44",
+          host: "10.20.30.44",
           port: 22,
           user: "devuser",
           from: "this_machine",
@@ -360,7 +360,7 @@ describe("Rex remote-only host discovery (#2007)", () => {
                   id: "host:01a29aa9-04f3-7b99-bd03-b37a89a9533c",
                   label: "e2e-fedora-vm",
                   endpoints: ["ssh://pi-e2e@192.168.122.65"],
-                  added_from: "myakove-thinkpadp1gen7.raanaii.csb",
+                  added_from: "laptop.example.com",
                   updated_at: "2026-12-21T22:11:37.847039226Z",
                 },
                 from: "home",
@@ -369,9 +369,9 @@ describe("Rex remote-only host discovery (#2007)", () => {
               {
                 host: {
                   id: "host:01a29aa9-04f3-7b99-bd03-b37a89a9533d",
-                  label: "mediaserver-pi-config",
-                  endpoints: ["192.168.10.44:2222"],
-                  added_from: "mediaserver.local",
+                  label: "build-host-pi-config",
+                  endpoints: ["10.20.30.44:2222"],
+                  added_from: "build-host.local",
                   updated_at: "2026-12-21T22:15:00.000000000Z",
                 },
                 from: "this_machine",
@@ -382,7 +382,7 @@ describe("Rex remote-only host discovery (#2007)", () => {
                   id: "host:01a29aa9-04f3-7b99-bd03-b37a89a9533e",
                   label: "local-sock-only",
                   endpoints: ["unix:///run/user/18812/rex/server.sock", "127.0.0.1:22"],
-                  added_from: "myakove-thinkpadp1gen7.raanaii.csb",
+                  added_from: "laptop.example.com",
                   updated_at: "2026-12-21T22:16:00.000000000Z",
                 },
                 from: "home",
@@ -424,19 +424,19 @@ describe("Rex remote-only host discovery (#2007)", () => {
           user: "pi-e2e",
           hasExplicitUser: true,
           endpoints: ["ssh://pi-e2e@192.168.122.65"],
-          addedFrom: "myakove-thinkpadp1gen7.raanaii.csb",
+          addedFrom: "laptop.example.com",
           from: "home",
         },
         {
           id: "host:01a29aa9-04f3-7b99-bd03-b37a89a9533d",
-          label: "mediaserver-pi-config",
-          alias: "mediaserver-pi-config",
-          host: "192.168.10.44",
+          label: "build-host-pi-config",
+          alias: "build-host-pi-config",
+          host: "10.20.30.44",
           port: 2222,
           user: "devuser",
           hasExplicitUser: false,
-          endpoints: ["192.168.10.44:2222"],
-          addedFrom: "mediaserver.local",
+          endpoints: ["10.20.30.44:2222"],
+          addedFrom: "build-host.local",
           from: "this_machine",
         },
       ],
@@ -595,7 +595,7 @@ describe("Rex remote-only host discovery (#2007)", () => {
           stdout: JSON.stringify({
             hash: "abc",
             hosts: [
-              { id: "host:1", label: "mediaserver", endpoints: ["ssh://ops@10.0.0.44:22"] },
+              { id: "host:1", label: "build-host", endpoints: ["ssh://ops@10.0.0.44:22"] },
               { id: "host:2", label: "loopback", endpoints: ["localhost:22"] },
             ],
           }),
@@ -609,7 +609,7 @@ describe("Rex remote-only host discovery (#2007)", () => {
     if (!res.ok) return;
     assert.equal(res.usedFallback, true);
     assert.equal(res.hosts.length, 1);
-    assert.equal(res.hosts[0]!.label, "mediaserver");
+    assert.equal(res.hosts[0]!.label, "build-host");
     assert.deepEqual(calls, [
       ["hosts", "list", "--json"],
       ["api", "call", "hosts.list"],
@@ -1269,7 +1269,7 @@ describe("pi-ws-server machines.discover_rex, machines.import_rex, and machines.
           exitCode: 0,
           stderr: "",
           stdout: JSON.stringify([
-            { id: "host:s2", label: "mediaserver", endpoints: ["ssh://myakove@192.168.10.44:22"] },
+            { id: "host:s2", label: "build-host", endpoints: ["ssh://dev@10.20.30.44:22"] },
           ]),
         };
       }
@@ -1298,9 +1298,9 @@ describe("pi-ws-server machines.discover_rex, machines.import_rex, and machines.
           method: "machines.add",
           params: {
             alias: "custom-alias",
-            host: "192.168.10.44",
+            host: "10.20.30.44",
             port: 22,
-            user: "myakove",
+            user: "dev",
             backend: "podman",
             _settingsAuth: makeTuiAuth("machines.add"),
           },
@@ -1308,8 +1308,8 @@ describe("pi-ws-server machines.discover_rex, machines.import_rex, and machines.
       (err: any) => {
         assert.equal(err.code, "conflict");
         assert.match(err.message, /already exists in Rex/i);
-        assert.match(err.message, /mediaserver/);
-        assert.match(err.message, /myakove@192\.168\.10\.44:22/);
+        assert.match(err.message, /build-host/);
+        assert.match(err.message, /dev@10\.20\.30\.44:22/);
         return true;
       },
     );
@@ -1323,7 +1323,7 @@ describe("pi-ws-server machines.discover_rex, machines.import_rex, and machines.
           exitCode: 0,
           stderr: "",
           stdout: JSON.stringify([
-            { id: "host:s2", label: "mediaserver", endpoints: ["ssh://myakove@192.168.10.44:22"] },
+            { id: "host:s2", label: "build-host", endpoints: ["ssh://dev@10.20.30.44:22"] },
           ]),
         };
       }
@@ -1738,7 +1738,7 @@ describe("PiDash /api/machines & browser action auth parity (#2007)", () => {
     const allowedRemote = authorizeBrowserMachinesAction({
       rpcMethod: "import_rex",
       params: {},
-      remoteAddress: "192.168.10.25",
+      remoteAddress: "10.20.30.25",
       listenAddress: "0.0.0.0",
       uiAuth: { hasValidOrigin: true, hasValidUiSession: true },
     });
@@ -1747,7 +1747,7 @@ describe("PiDash /api/machines & browser action auth parity (#2007)", () => {
     const allowedAdd = authorizeBrowserMachinesAction({
       rpcMethod: "add",
       params: { alias: "gpu-box" },
-      remoteAddress: "192.168.10.25",
+      remoteAddress: "10.20.30.25",
       listenAddress: "0.0.0.0",
       uiAuth: { hasValidOrigin: true, hasValidUiSession: true },
     });
@@ -1765,7 +1765,7 @@ describe("PiDash /api/machines & browser action auth parity (#2007)", () => {
     const blockedBindMismatch = authorizeBrowserMachinesAction({
       rpcMethod: "discover_rex",
       params: {},
-      remoteAddress: "192.168.10.25",
+      remoteAddress: "10.20.30.25",
       listenAddress: "127.0.0.1",
       uiAuth: { hasValidOrigin: true, hasValidUiSession: true },
     });
@@ -1830,12 +1830,12 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
   it("resolves case-insensitive alias or label matches from maxPeersByAlias", () => {
     const parsed = normalizeRexImportMaxPeersOptions({
       maxPeers: 5,
-      maxPeersByAlias: { MediaServer: 8, "GPU Box": 3 },
+      maxPeersByAlias: { "Build-Host": 8, "GPU Box": 3 },
     });
     assert.equal(parsed.ok, true);
     if (!parsed.ok) return;
     assert.deepEqual(
-      resolveRexImportMaxPeers({ alias: "mediaserver", label: "MediaServer" }, parsed.value),
+      resolveRexImportMaxPeers({ alias: "build-host", label: "Build-Host" }, parsed.value),
       { maxPeers: 8, explicit: true },
     );
     assert.deepEqual(
@@ -1847,7 +1847,7 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
   it("falls back to scalar maxPeers when a host is absent from maxPeersByAlias", () => {
     const parsed = normalizeRexImportMaxPeersOptions({
       maxPeers: 5,
-      maxPeersByAlias: { MediaServer: 8 },
+      maxPeersByAlias: { "Build-Host": 8 },
     });
     assert.equal(parsed.ok, true);
     if (!parsed.ok) return;
@@ -1892,12 +1892,12 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
 
   it("preserves Rex identity metadata when mergeRemoteMachineUpdate edits a Rex-imported record", () => {
     const existing = makeConfiguredMachine({
-      alias: "mediaserver",
+      alias: "build-host",
       maxPeers: 2,
       enabled: false,
       rexId: "host:media-1",
       rexHostId: "hid-media",
-      rexLabel: "MediaServer",
+      rexLabel: "Build-Host",
       rexImported: true,
     });
     const updated = mergeRemoteMachineUpdate(existing, { maxPeers: 8, enabled: true });
@@ -1907,7 +1907,7 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
     assert.equal(updated.value.enabled, true);
     assert.equal(updated.value.rexId, "host:media-1");
     assert.equal(updated.value.rexHostId, "hid-media");
-    assert.equal(updated.value.rexLabel, "MediaServer");
+    assert.equal(updated.value.rexLabel, "Build-Host");
     assert.equal(updated.value.rexImported, true);
     assert.equal(updated.value.maxPeersConfirmed, true);
   });
@@ -1916,22 +1916,22 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
     const { handler } = makeRexImportHandler([
       {
         id: "host:media-1",
-        label: "MediaServer",
-        endpoints: ["ssh://alice@192.168.10.44:22"],
+        label: "Build-Host",
+        endpoints: ["ssh://alice@10.20.30.44:22"],
         host_id: "hid-media",
         from: "home",
       },
       {
         id: "host:gpu-2",
         label: "GPU Node",
-        endpoints: ["ssh://bob@192.168.10.45:2222"],
+        endpoints: ["ssh://bob@10.20.30.45:2222"],
         host_id: "hid-gpu",
         from: "home",
       },
       {
         id: "host:dev-3",
         label: "DevBox",
-        endpoints: ["ssh://carol@192.168.10.46:22"],
+        endpoints: ["ssh://carol@10.20.30.46:22"],
         host_id: "hid-dev",
         from: "home",
       },
@@ -1946,7 +1946,7 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
       params: {
         maxPeers: 4,
         maxPeersByAlias: {
-          MEDIASERVER: 10,
+          "BUILD-HOST": 10,
           "gpu node": 6,
         },
         _settingsAuth: makeTuiAuth("machines.import_rex"),
@@ -1956,8 +1956,8 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
     assert.equal(impRes.ok, true);
     assert.equal(impRes.imported.length, 3);
     const byAlias = new Map<string, any>(impRes.imported.map((m: any) => [m.alias, m]));
-    assert.equal(byAlias.get("mediaserver")?.maxPeers, 10);
-    assert.equal(byAlias.get("mediaserver")?.maxPeersConfirmed, true);
+    assert.equal(byAlias.get("build-host")?.maxPeers, 10);
+    assert.equal(byAlias.get("build-host")?.maxPeersConfirmed, true);
     assert.equal(byAlias.get("gpu-node")?.maxPeers, 6);
     assert.equal(byAlias.get("gpu-node")?.maxPeersConfirmed, true);
     assert.equal(byAlias.get("devbox")?.maxPeers, 4);
@@ -1968,8 +1968,8 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
     const { handler } = makeRexImportHandler([
       {
         id: "host:media-1",
-        label: "MediaServer",
-        endpoints: ["ssh://alice@192.168.10.44:22"],
+        label: "Build-Host",
+        endpoints: ["ssh://alice@10.20.30.44:22"],
         host_id: "hid-media",
         from: "home",
       },
@@ -1983,12 +1983,12 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
           domain: "machines",
           method: "machines.import_rex",
           params: {
-            maxPeersByAlias: { mediaserver: 0 },
+            maxPeersByAlias: { "build-host": 0 },
             _settingsAuth: makeTuiAuth("machines.import_rex"),
           },
         });
       },
-      /maxPeersByAlias\["mediaserver"\] must be an integer between 1 and 128/,
+      /maxPeersByAlias\["build-host"\] must be an integer between 1 and 128/,
     );
   });
 
@@ -2352,8 +2352,8 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
     const toggles: any[] = [];
     let afterCancel = "";
     const unconfirmedMachine: any = {
-      alias: "mediaserver",
-      host: "192.168.10.44",
+      alias: "build-host",
+      host: "10.20.30.44",
       port: 22,
       user: "alice",
       backend: "podman",
@@ -2379,7 +2379,7 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
       }),
       async (comp, renderText) => {
         comp.handleInput?.("e");
-        assert.match(renderText(), /Enable "mediaserver" — max peers/);
+        assert.match(renderText(), /Enable "build-host" — max peers/);
 
         comp.handleInput?.("\x1b");
         afterCancel = renderText();
@@ -2398,8 +2398,8 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
     const updates: any[] = [];
     let invalidRender = "";
     const unconfirmedMachine: any = {
-      alias: "mediaserver",
-      host: "192.168.10.44",
+      alias: "build-host",
+      host: "10.20.30.44",
       port: 22,
       user: "alice",
       backend: "podman",
@@ -2421,7 +2421,7 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
       }),
       async (comp, renderText) => {
         comp.handleInput?.("e");
-        assert.match(renderText(), /Enable "mediaserver" — max peers/);
+        assert.match(renderText(), /Enable "build-host" — max peers/);
 
         sendKeys(comp, "999");
         comp.handleInput?.("\r");
@@ -2435,7 +2435,7 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
     assert.equal(customCalls, 1);
     assert.equal(inputCalls, 0);
     assert.equal(updates.length, 0, "updateMachine must not be called for invalid maxPeers");
-    assert.match(invalidRender, /Enable "mediaserver" — max peers/);
+    assert.match(invalidRender, /Enable "build-host" — max peers/);
     assert.match(invalidRender, /⚠.*integer between 1 and 128/);
   });
 
@@ -2443,8 +2443,8 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
     const updates: any[] = [];
     let afterEnable = "";
     let currentMachine: any = {
-      alias: "mediaserver",
-      host: "192.168.10.44",
+      alias: "build-host",
+      host: "10.20.30.44",
       port: 22,
       user: "alice",
       backend: "podman",
@@ -2472,7 +2472,7 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
       }),
       async (comp, renderText) => {
         comp.handleInput?.("e");
-        assert.match(renderText(), /Enable "mediaserver" — max peers/);
+        assert.match(renderText(), /Enable "build-host" — max peers/);
 
         sendKeys(comp, "8");
         comp.handleInput?.("\r");
@@ -2485,7 +2485,7 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
 
     assert.equal(customCalls, 1);
     assert.equal(inputCalls, 0);
-    assert.deepEqual(updates, [{ alias: "mediaserver", maxPeers: 8, enabled: true }]);
+    assert.deepEqual(updates, [{ alias: "build-host", maxPeers: 8, enabled: true }]);
     assert.match(afterEnable, /enabled \(maxPeers=8\)/);
   });
 
@@ -2494,7 +2494,7 @@ describe("Rex import maxPeers & per-host maxPeersByAlias (#2027)", () => {
     let afterToggle = "";
     let currentMachine: any = {
       alias: "confirmed-box",
-      host: "192.168.10.44",
+      host: "10.20.30.44",
       port: 22,
       user: "alice",
       backend: "podman",

@@ -198,7 +198,7 @@ describe("createComsPeerRuntime live busy-agent rendering (#1509)", () => {
 		mkdirSync(comsDir, { recursive: true });
 		mkdirSync(workspace, { recursive: true });
 
-		// Start an isolated hub with remote machines enabled and `mediaserver` registered so the full
+		// Start an isolated hub with remote machines enabled and `build-host` registered so the full
 		// `/ws/peer` remote token -> coms.register -> mapHubPeerToRegistryEntry -> renderPool pipeline runs live.
 		const remoteHub = await startPiWsServer({
 			port: 0,
@@ -208,7 +208,7 @@ describe("createComsPeerRuntime live busy-agent rendering (#1509)", () => {
 				isEnabled: () => true,
 				loadMachines: () => [
 					{
-						alias: "mediaserver",
+						alias: "build-host",
 						host: "127.0.0.1",
 						port: 22,
 						user: "worker",
@@ -226,9 +226,9 @@ describe("createComsPeerRuntime live busy-agent rendering (#1509)", () => {
 		try {
 			const remoteTok = remoteHub.tokenStore.mint({
 				role: "peer",
-				label: "remote-rex:mediaserver:fix-1949-afk@p1958",
+				label: "remote-rex:build-host:fix-1949-afk@p1958",
 				remote: true,
-				machine: "mediaserver",
+				machine: "build-host",
 			});
 			await bootPeer({
 				name: "fix-1949-afk",
@@ -259,7 +259,7 @@ describe("createComsPeerRuntime live busy-agent rendering (#1509)", () => {
 			assert.match(lines[0] ?? "", /\[2 peers\] \[1 local, 1 remote\]/);
 			const remoteLine = lines.find((l) => l.includes("fix-1949-afk")) ?? "";
 			const localLine = lines.find((l) => l.includes("local-peer")) ?? "";
-			assert.match(remoteLine, /fix-1949-afk\s+\[remote · mediaserver\]/);
+			assert.match(remoteLine, /fix-1949-afk\s+\[remote · build-host\]/);
 			assert.ok(remoteLine.includes("🐳"), `expected Podman icon on remote Podman peer line: ${remoteLine}`);
 			assert.ok(localLine.includes("local-peer"));
 			assert.equal(localLine.includes("[remote"), false, `local peer must not display remote badge: ${localLine}`);

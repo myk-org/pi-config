@@ -93,7 +93,7 @@ async function startRemoteAttributionServer(prefix: string): Promise<PiWsServerH
   const tmp = makeTmpDir(prefix);
   const dbPath = path.join(tmp, "usage.db");
   const machine = {
-    alias: "mediaserver",
+    alias: "build-host",
     host: "127.0.0.1",
     port: 22,
     user: "u",
@@ -363,14 +363,14 @@ describe("pi-ws-server usage handler", () => {
     const allSessions = payload.projects.flatMap((p: any) => p.sessions);
     const session = allSessions.find((s: any) => s.session_id === "remote-sess-1");
     assert.ok(session, "hub must ignore spoofed payload sessionId");
-    assert.equal(session.machine, "mediaserver");
+    assert.equal(session.machine, "build-host");
     assert.equal(session.remote, true);
     assert.equal(session.is_peer, true);
     assert.equal(session.parent_session_id, "parent-1");
 
     const native = allSessions.find((s: any) => s.session_id === "remote-native-1");
     assert.ok(native, "remote native session must be present");
-    assert.equal(native.machine, "mediaserver");
+    assert.equal(native.machine, "build-host");
     assert.equal(native.remote, true);
     assert.equal(native.is_peer, false);
     assert.equal(native.kinds.some((k: any) => k.kind === "assistant"), true);

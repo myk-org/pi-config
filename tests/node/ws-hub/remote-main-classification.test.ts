@@ -71,7 +71,7 @@ function makeMachine(overrides: Partial<RemoteMachineRecord> = {}): {
   return {
     plaintextToken,
     machine: {
-      alias: "mediaserver",
+      alias: "build-host",
       host: "127.0.0.1",
       port: 22,
       user: "worker",
@@ -448,7 +448,7 @@ afterEach(async () => {
 
 describe("runtime-handler remote main session classification (#2074)", () => {
   it("preserves remote main Pi session metadata via remote machine token on /api/sessions", async () => {
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const { wsServer, pidash } = await startStack({
       machinesOptions: {
         loadMachines: () => [rec.machine],
@@ -469,7 +469,7 @@ describe("runtime-handler remote main session classification (#2074)", () => {
     const rtSession = wsServer.runtimeHandler.getPiClients().get("rt-remote-main-1")?.session;
     assert.ok(rtSession);
     assert.equal(rtSession.remote, true);
-    assert.equal(rtSession.machine, "mediaserver");
+    assert.equal(rtSession.machine, "build-host");
     assert.equal(rtSession.container, false);
     assert.equal("supervisedPeer" in rtSession, false);
     assert.equal("localhostOnly" in rtSession, false);
@@ -484,7 +484,7 @@ describe("runtime-handler remote main session classification (#2074)", () => {
     const apiSession = sessionsRes.body.find((s: any) => s.sessionId === "rt-remote-main-1");
     assert.ok(apiSession);
     assert.equal(apiSession.remote, true);
-    assert.equal(apiSession.machine, "mediaserver");
+    assert.equal(apiSession.machine, "build-host");
     assert.equal(apiSession.container, false);
     assert.equal(apiSession.supervisedPeer, undefined);
     assert.equal(apiSession.localhostOnly, undefined);
@@ -495,7 +495,7 @@ describe("runtime-handler remote main session classification (#2074)", () => {
   });
 
   it("increments PiDash /api/status sessions.remoteMain for static-hub-token remote main Pi sessions", async () => {
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const staticHubToken = `pihub_test_${Date.now()}_static`;
     const { wsServer, pidash } = await startStack({
       machinesOptions: {
@@ -526,7 +526,7 @@ describe("runtime-handler remote main session classification (#2074)", () => {
     const apiSession = statusRes.body.sessions.sessions.find((s: any) => s.sessionId === "rt-static-main-1");
     assert.ok(apiSession);
     assert.equal(apiSession.remote, true);
-    assert.equal(apiSession.machine, "mediaserver");
+    assert.equal(apiSession.machine, "build-host");
     assert.equal(apiSession.container, false);
     assert.equal(apiSession.supervisedPeer, undefined);
     assert.equal(apiSession.localhostOnly, undefined);
@@ -605,7 +605,7 @@ describe("runtime-handler remote main session classification (#2074)", () => {
   });
 
   it("rejects settings-broadcast frames from direct remote main Pi sessions", async () => {
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const wsServer = await startPiWsServer({
       port: 0,
       bind: "127.0.0.1",
@@ -721,7 +721,7 @@ describe("runtime-handler session ownership (#2164)", () => {
 
 describe("TUI remote-hub status bar integration (#2074)", () => {
   it("transitions SLOTS.remoteHub from connecting to connected on welcome in remote_hub_mode", async () => {
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const wsServer = await startPiWsServer({
       port: 0,
       bind: "127.0.0.1",
@@ -754,7 +754,7 @@ describe("TUI remote-hub status bar integration (#2074)", () => {
   });
 
   it("registers remoteHub footer tooltip in remote_hub_mode", async () => {
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const wsServer = await startPiWsServer({
       port: 0,
       bind: "127.0.0.1",
@@ -821,7 +821,7 @@ describe("TUI remote-hub status bar integration (#2074)", () => {
   });
 
   it("updates SLOTS.remoteHub to offline on disconnect in remote_hub_mode", async () => {
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const wsServer = await startPiWsServer({
       port: 0,
       bind: "127.0.0.1",

@@ -2732,7 +2732,7 @@ describe("remote_machines_enabled master toggle", () => {
 
   it("registerPidash registers remote peer session over shared WsHubClient with hub-stamped remote machine metadata", async () => {
     const tmp = makeTmpDir("pi-rm-pidash-shared-hub-");
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startServer({
       machinesOptions: {
         isEnabled: () => true,
@@ -2741,9 +2741,9 @@ describe("remote_machines_enabled master toggle", () => {
     });
     const remoteTok = server.tokenStore.mint({
       role: "peer",
-      label: "remote-rex:mediaserver:fix-1949-afk@demo",
+      label: "remote-rex:build-host:fix-1949-afk@demo",
       remote: true,
-      machine: "mediaserver",
+      machine: "build-host",
     });
 
     const prevRemoteUrl = process.env.PI_WS_REMOTE_URL;
@@ -2843,7 +2843,7 @@ describe("remote_machines_enabled master toggle", () => {
     assert.ok(registered, "remote peer must register its runtime session in pi-ws-server for PiDash /api/sessions");
     assert.equal(registered.sessionId, peerSessionId);
     assert.equal(registered.remote, true, "runtime-handler must stamp remote: true from peer hello metadata");
-    assert.equal(registered.machine, "mediaserver", "runtime-handler must stamp machine alias from peer hello metadata");
+    assert.equal(registered.machine, "build-host", "runtime-handler must stamp machine alias from peer hello metadata");
 
     await handlers.get("session_shutdown")?.({}, ctx);
   });
@@ -3407,8 +3407,8 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
       domain: "machines",
       method: "machines.add",
       params: {
-        alias: "mediaserver",
-        host: "192.168.10.44",
+        alias: "build-host",
+        host: "10.20.30.44",
         port: 22,
         user: "dev",
         backend: "podman",
@@ -3421,8 +3421,8 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
     })) as any;
     assert.equal(addRes.ok, true);
     assert.equal(storedHosts.length, 1);
-    assert.equal(storedHosts[0]?.label, "mediaserver");
-    assert.deepEqual(storedHosts[0]?.endpoints, ["ssh://dev@192.168.10.44"]);
+    assert.equal(storedHosts[0]?.label, "build-host");
+    assert.deepEqual(storedHosts[0]?.endpoints, ["ssh://dev@10.20.30.44"]);
     const assignedId = storedHosts[0]!.id;
 
     // 2. machines.probe updates host with verified remote host_id preserving id
@@ -3431,7 +3431,7 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
       msgId: "sync-probe-1",
       domain: "machines",
       method: "machines.probe",
-      params: { alias: "mediaserver" },
+      params: { alias: "build-host" },
     })) as any;
     assert.equal(probeRes.ok, true);
     assert.equal(storedHosts.length, 1);
@@ -3445,7 +3445,7 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
       domain: "machines",
       method: "machines.sync",
       params: {
-        alias: "mediaserver",
+        alias: "build-host",
         _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
           action: "machines.sync",
           binding: localSessionBinding,
@@ -3464,7 +3464,7 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
       domain: "machines",
       method: "machines.remove",
       params: {
-        alias: "mediaserver",
+        alias: "build-host",
         _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
           action: "machines.remove",
           binding: localSessionBinding,
@@ -3486,7 +3486,7 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
       method: "machines.add",
       params: {
         alias: "stateless-box",
-        host: "192.168.10.55",
+        host: "10.20.30.55",
         port: 22,
         user: "dev",
         backend: "podman",
@@ -3547,7 +3547,7 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
       method: "machines.add",
       params: {
         alias: "no-sync-box",
-        host: "192.168.10.66",
+        host: "10.20.30.66",
         port: 22,
         user: "dev",
         backend: "podman",
@@ -3667,14 +3667,14 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
     it("skips default rex when rexHostRegistrySync is omitted", async () => {
       const { trapMarker } = createIsolatedRexTrap();
       const handler = createIsolatedHandler();
-      await addAndRemoveMachine(handler, "iso-default-box", "192.168.10.71");
+      await addAndRemoveMachine(handler, "iso-default-box", "10.20.30.71");
       assert.equal(fs.existsSync(trapMarker), false, "must never spawn default rex when PI_TEST_ISOLATED=1");
     });
 
     it("skips default rex when rexHostRegistrySync is true without an injected runner", async () => {
       const { trapMarker } = createIsolatedRexTrap();
       const handler = createIsolatedHandler({ rexHostRegistrySync: true });
-      await addAndRemoveMachine(handler, "iso-optin-nomock-box", "192.168.10.72");
+      await addAndRemoveMachine(handler, "iso-optin-nomock-box", "10.20.30.72");
       assert.equal(
         fs.existsSync(trapMarker),
         false,
@@ -3688,7 +3688,7 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
         rexHostRegistrySync: true,
         rexDeps: { rexBin: trapRexBin },
       });
-      await addAndRemoveMachine(handler, "iso-abs-bin-box", "192.168.10.75");
+      await addAndRemoveMachine(handler, "iso-abs-bin-box", "10.20.30.75");
       assert.equal(
         fs.existsSync(trapMarker),
         false,
@@ -3707,7 +3707,7 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
           },
         },
       });
-      await addAndRemoveMachine(handler, "iso-mock-nooptin-box", "192.168.10.73");
+      await addAndRemoveMachine(handler, "iso-mock-nooptin-box", "10.20.30.73");
       assert.equal(mockCalls, 0);
     });
 
@@ -3743,7 +3743,7 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
           },
         },
       });
-      await addAndRemoveMachine(handler, "iso-mocked-box", "192.168.10.74");
+      await addAndRemoveMachine(handler, "iso-mocked-box", "10.20.30.74");
       assert.ok(calledMethods.includes("hosts.put"), "expected mocked hosts.put when opted in with runRex");
       assert.ok(calledMethods.includes("hosts.remove"), "expected mocked hosts.remove when opted in with runRex");
       assert.equal(fs.existsSync(trapMarker), false, "default trap rex must never be invoked");
@@ -4419,7 +4419,7 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
     const rec = makeMachine({
       alias: opts.alias ?? "box-idle",
       user: "dev",
-      host: "192.168.10.44",
+      host: "10.20.30.44",
       port: 22,
       maxPeers: 4,
     });
@@ -4451,7 +4451,7 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
       {
         id: "host:uuid-rename-1",
         label: "box-idle",
-        endpoints: ["ssh://dev@192.168.10.44"],
+        endpoints: ["ssh://dev@10.20.30.44"],
         managed_by: REX_HOST_MANAGED_BY,
       },
     ]);
@@ -4476,7 +4476,7 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
       {
         id: "host:uuid-rename-1",
         label: "box-idle",
-        endpoints: ["ssh://dev@192.168.10.44"],
+        endpoints: ["ssh://dev@10.20.30.44"],
         managed_by: REX_HOST_MANAGED_BY,
       },
     ]);
@@ -4496,7 +4496,7 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
       {
         id: "host:uuid-keep",
         label: "box-idle",
-        endpoints: ["ssh://dev@192.168.10.44"],
+        endpoints: ["ssh://dev@10.20.30.44"],
         managed_by: REX_HOST_MANAGED_BY,
       },
       {
@@ -4528,7 +4528,7 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
       {
         id: "host:uuid-case",
         label: "Box-Idle",
-        endpoints: ["ssh://dev@192.168.10.44"],
+        endpoints: ["ssh://dev@10.20.30.44"],
         managed_by: REX_HOST_MANAGED_BY,
       },
     ]);
@@ -4553,7 +4553,7 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
       {
         id: "host:uuid-case",
         label: "Box-Idle",
-        endpoints: ["ssh://dev@192.168.10.44"],
+        endpoints: ["ssh://dev@10.20.30.44"],
         managed_by: REX_HOST_MANAGED_BY,
       },
     ]);
@@ -4574,7 +4574,7 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
         {
           id: "host:uuid-orig",
           label: "box-a",
-          endpoints: ["ssh://dev@192.168.10.44"],
+          endpoints: ["ssh://dev@10.20.30.44"],
           managed_by: REX_HOST_MANAGED_BY,
         },
         {
@@ -4615,7 +4615,7 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
         {
           id: "host:uuid-orig",
           label: "box-a",
-          endpoints: ["ssh://dev@192.168.10.44"],
+          endpoints: ["ssh://dev@10.20.30.44"],
           managed_by: REX_HOST_MANAGED_BY,
         },
         {
@@ -4660,7 +4660,7 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
         {
           id: "host:uuid-old",
           label: "box-old",
-          endpoints: ["ssh://dev@192.168.10.44"],
+          endpoints: ["ssh://dev@10.20.30.44"],
           managed_by: REX_HOST_MANAGED_BY,
         },
         {
@@ -4724,7 +4724,7 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
         {
           id: "host:uuid-old",
           label: "box-old",
-          endpoints: ["ssh://dev@192.168.10.44"],
+          endpoints: ["ssh://dev@10.20.30.44"],
           managed_by: REX_HOST_MANAGED_BY,
         },
         {
@@ -4767,7 +4767,7 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
         {
           id: "host:uuid-x",
           label: "box-x",
-          endpoints: ["ssh://dev@192.168.10.44"],
+          endpoints: ["ssh://dev@10.20.30.44"],
           managed_by: REX_HOST_MANAGED_BY,
         },
         {
@@ -4789,7 +4789,7 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
       "machines.add",
       {
         alias: "box-x",
-        host: "192.168.10.51",
+        host: "10.20.30.51",
         user: "dev",
         backend: "podman",
         _settingsAuth: auth("machines.add"),
@@ -4811,8 +4811,8 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
 
   async function startPidashRelayFixture(opts: { bind?: string; identityFile?: string } = {}) {
     const rec = makeMachine({
-      alias: "mediaserver",
-      host: "192.168.10.44",
+      alias: "build-host",
+      host: "10.20.30.44",
       maxPeers: 4,
       ...(opts.identityFile ? { identityFile: opts.identityFile } : {}),
     });
@@ -4894,7 +4894,7 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
         type: "machines-action",
         requestId: "req-unauth",
         action: "machines_update",
-        params: { alias: "mediaserver", maxPeers: 10 },
+        params: { alias: "build-host", maxPeers: 10 },
       },
     );
     assert.equal(reply.ok, false);
@@ -4911,7 +4911,7 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
         type: "machines-action",
         requestId: "req-auth",
         action: "machines_update",
-        params: { alias: "mediaserver", maxPeers: 9 },
+        params: { alias: "build-host", maxPeers: 9 },
       },
     );
     assert.equal(reply.ok, true);
@@ -4923,10 +4923,10 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
   it("redacts machine.identityFile and sync.remoteSettingsPath for non-loopback PiDash viewers", () => {
     const redacted: any = redactMachinesUpdateDataForRemote({
       ok: true,
-      alias: "mediaserver",
+      alias: "build-host",
       machine: {
-        alias: "mediaserver",
-        host: "192.168.10.44",
+        alias: "build-host",
+        host: "10.20.30.44",
         port: 22,
         user: "ops",
         identityFile: "/home/hub/.ssh/secret_key",
@@ -4938,7 +4938,7 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
         attempted: true,
         ok: true,
         remoteSettingsPath: "/home/ops/.pi/pi-config-settings.json",
-        hubWsUrl: "ws://192.168.10.1:19192",
+        hubWsUrl: "ws://10.20.30.1:19192",
       },
     });
     assert.equal("identityFile" in redacted.machine, false);
@@ -4950,8 +4950,8 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
   it("requires verified browser UI session auth for non-loopback sync_rex on LAN-bound PiDash", () => {
     const unauthSyncRex = authorizeBrowserMachinesAction({
       rpcMethod: "sync_rex",
-      params: { alias: "mediaserver", forceRestart: true },
-      remoteAddress: "192.168.10.50",
+      params: { alias: "build-host", forceRestart: true },
+      remoteAddress: "10.20.30.50",
       listenAddress: "0.0.0.0",
       uiAuth: { hasValidOrigin: true, hasValidUiSession: false },
     });
@@ -4959,8 +4959,8 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
 
     const authSyncRex = authorizeBrowserMachinesAction({
       rpcMethod: "sync_rex",
-      params: { alias: "mediaserver", forceRestart: true },
-      remoteAddress: "192.168.10.50",
+      params: { alias: "build-host", forceRestart: true },
+      remoteAddress: "10.20.30.50",
       listenAddress: "0.0.0.0",
       uiAuth: { hasValidOrigin: true, hasValidUiSession: true },
     });
@@ -4970,8 +4970,8 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
   it("blocks remote browsers from executing local host Rex attach", () => {
     const remoteExecAttach = authorizeBrowserMachinesAction({
       rpcMethod: "attach",
-      params: { alias: "mediaserver", execute: true },
-      remoteAddress: "192.168.10.50",
+      params: { alias: "build-host", execute: true },
+      remoteAddress: "10.20.30.50",
       listenAddress: "0.0.0.0",
       uiAuth: { hasValidOrigin: true, hasValidUiSession: true },
     });
@@ -4981,7 +4981,7 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
   it("collectMachines immediately reflects out-of-process remote_machines edits without waiting for TTL expiry", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-machines-fresh-"));
     const globalFile = path.join(tmpDir, "pi-config-settings.json");
-    const rec = makeMachine({ alias: "mediaserver", host: "192.168.10.44", maxPeers: 20 });
+    const rec = makeMachine({ alias: "build-host", host: "10.20.30.44", maxPeers: 20 });
     const fakeDeps: PidashApiDeps = {
       getPiClients: () => new Map(),
       getBrowserCount: () => 0,
@@ -5048,7 +5048,7 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
     return {
       project: "demo",
       cwd: "/workspace",
-      machine: "mediaserver",
+      machine: "build-host",
       backend: "podman",
       supervised: false,
       status: "idle",
@@ -5108,12 +5108,12 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
   }
 
   function makeNoisySsotFixture() {
-    const m1 = makeMachine({ alias: "mediaserver", maxPeers: 8, enabled: true }).machine;
+    const m1 = makeMachine({ alias: "build-host", maxPeers: 8, enabled: true }).machine;
     const m2 = makeMachine({ alias: "gpu-2", maxPeers: 4, enabled: true }).machine;
     const noisySessions: WsHubSessionRecord[] = [
-      makeSession({ sessionId: "s-1", remote: true, machine: "mediaserver", supervised: true }),
-      makeSession({ sessionId: "s-2", remote: true, machine: "mediaserver", supervised: true, subagentChild: true }),
-      makeSession({ sessionId: "s-3", remote: true, machine: "mediaserver", supervised: true, subagentChild: true }),
+      makeSession({ sessionId: "s-1", remote: true, machine: "build-host", supervised: true }),
+      makeSession({ sessionId: "s-2", remote: true, machine: "build-host", supervised: true, subagentChild: true }),
+      makeSession({ sessionId: "s-3", remote: true, machine: "build-host", supervised: true, subagentChild: true }),
       makeSession({ sessionId: "s-4", remote: true, machine: "gpu-2", supervised: true }),
       makeSession({ sessionId: "s-5", remote: true, machine: "gpu-2", supervised: true }),
       makeSession({ sessionId: "s-6", remote: true, machine: "gpu-2", supervised: true }),
@@ -5124,7 +5124,7 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
   function makePidashCollectFixture() {
     const tmp = makeTmpDir("pi-pidash-ssot-");
     const globalPath = path.join(tmp, "global-settings.json");
-    const { machine } = makeMachine({ alias: "mediaserver", maxPeers: 8, enabled: true });
+    const { machine } = makeMachine({ alias: "build-host", maxPeers: 8, enabled: true });
     fs.writeFileSync(
       globalPath,
       JSON.stringify({
@@ -5144,7 +5144,7 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
             sessionId: "rt-sup-1",
             active: true,
             remote: true,
-            machine: "mediaserver",
+            machine: "build-host",
             supervisedPeer: true,
             subagentChild: false,
           },
@@ -5157,7 +5157,7 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
             sessionId: "rt-sub-1",
             active: true,
             remote: true,
-            machine: "mediaserver",
+            machine: "build-host",
             supervisedPeer: true,
             subagentChild: true,
           },
@@ -5170,7 +5170,7 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
             sessionId: "rt-unsup-1",
             active: true,
             remote: true,
-            machine: "mediaserver",
+            machine: "build-host",
             supervisedPeer: false,
             subagentChild: false,
           },
@@ -5182,12 +5182,12 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
   }
 
   it("excludes remote subagent child sessions in standalone sessionsHandler fallback", async () => {
-    const { machine } = makeMachine({ alias: "mediaserver", maxPeers: 8, enabled: true });
+    const { machine } = makeMachine({ alias: "build-host", maxPeers: 8, enabled: true });
     const sessions: WsHubSessionRecord[] = [
-      makeSession({ sessionId: "r-sup-1", remote: true, machine: "mediaserver", supervised: true, subagentChild: false }),
-      makeSession({ sessionId: "r-sup-2", remote: true, machine: "mediaserver", supervised: true, subagentChild: false }),
-      makeSession({ sessionId: "r-sub-1", remote: true, machine: "mediaserver", supervised: false, subagentChild: true }),
-      makeSession({ sessionId: "r-sub-def", remote: true, machine: "mediaserver", supervised: true, subagentChild: true }),
+      makeSession({ sessionId: "r-sup-1", remote: true, machine: "build-host", supervised: true, subagentChild: false }),
+      makeSession({ sessionId: "r-sup-2", remote: true, machine: "build-host", supervised: true, subagentChild: false }),
+      makeSession({ sessionId: "r-sub-1", remote: true, machine: "build-host", supervised: false, subagentChild: true }),
+      makeSession({ sessionId: "r-sub-def", remote: true, machine: "build-host", supervised: true, subagentChild: true }),
     ];
 
     const handler = createMachinesHandler({
@@ -5199,18 +5199,18 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
 
     const { rpc, http } = await listMachinesRpcAndHttp(handler, "req-list-fallback-subagents");
     for (const view of [rpc, http]) {
-      assert.equal(view.machines[0].alias, "mediaserver");
+      assert.equal(view.machines[0].alias, "build-host");
       assert.equal(view.machines[0].activePeers, 2);
       assert.equal(view.remote.active, 2);
     }
   });
 
   it("excludes non-supervised remote sessions in standalone sessionsHandler fallback", async () => {
-    const { machine } = makeMachine({ alias: "mediaserver", maxPeers: 8, enabled: true });
+    const { machine } = makeMachine({ alias: "build-host", maxPeers: 8, enabled: true });
     const sessions: WsHubSessionRecord[] = [
-      makeSession({ sessionId: "r-sup-1", remote: true, machine: "mediaserver", supervised: true, subagentChild: false }),
-      makeSession({ sessionId: "r-sup-2", remote: true, machine: "mediaserver", supervised: true, subagentChild: false }),
-      makeSession({ sessionId: "r-unsup-1", remote: true, machine: "mediaserver", supervised: false }),
+      makeSession({ sessionId: "r-sup-1", remote: true, machine: "build-host", supervised: true, subagentChild: false }),
+      makeSession({ sessionId: "r-sup-2", remote: true, machine: "build-host", supervised: true, subagentChild: false }),
+      makeSession({ sessionId: "r-unsup-1", remote: true, machine: "build-host", supervised: false }),
       makeSession({ sessionId: "l-sup-1", remote: false, machine: "local", supervised: true }),
     ];
 
@@ -5223,7 +5223,7 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
 
     const { rpc, http } = await listMachinesRpcAndHttp(handler, "req-list-fallback-unsupervised");
     for (const view of [rpc, http]) {
-      assert.equal(view.machines[0].alias, "mediaserver");
+      assert.equal(view.machines[0].alias, "build-host");
       assert.equal(view.machines[0].activePeers, 2);
       assert.equal(view.remote.active, 2);
     }
@@ -5235,14 +5235,14 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
       isEnabled: () => true,
       loadMachines: () => machines,
       sessionsHandler: makeSessionsHandlerStub(noisySessions),
-      getActivePeersByMachine: () => ({ local: 3, mediaserver: 2, "gpu-2": 1 }),
+      getActivePeersByMachine: () => ({ local: 3, "build-host": 2, "gpu-2": 1 }),
       resolveTargetImage: () => null,
     });
 
     const { rpc, http } = await listMachinesRpcAndHttp(handler, "req-ssot-by-machine");
     for (const view of [rpc, http]) {
       const byAlias = Object.fromEntries(view.machines.map((m: any) => [m.alias, m.activePeers]));
-      assert.deepEqual(byAlias, { mediaserver: 2, "gpu-2": 1 });
+      assert.deepEqual(byAlias, { "build-host": 2, "gpu-2": 1 });
       assert.equal("local" in byAlias, false);
       assert.equal(view.remote.active, 3);
     }
@@ -5260,7 +5260,7 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
         total: { active: 4, max: 17 },
         placementPreference: "remote",
         machines: [
-          { alias: "mediaserver", active: 2, max: 8, enabled: true },
+          { alias: "build-host", active: 2, max: 8, enabled: true },
           { alias: "gpu-2", active: 1, max: 4, enabled: true },
         ],
       }),
@@ -5270,13 +5270,13 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
     const { rpc, http } = await listMachinesRpcAndHttp(handler, "req-ssot-pool-only");
     for (const view of [rpc, http]) {
       const byAlias = Object.fromEntries(view.machines.map((m: any) => [m.alias, m.activePeers]));
-      assert.deepEqual(byAlias, { mediaserver: 2, "gpu-2": 1 });
+      assert.deepEqual(byAlias, { "build-host": 2, "gpu-2": 1 });
       assert.equal(view.remote.active, 3);
     }
   });
 
   it("wires comsHandler + sessionsHandler + machinesHandler end-to-end on startPiWsServer without inflating activePeers", async () => {
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", maxPeers: 8, enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", maxPeers: 8, enabled: true });
     const server = await startServer({
       machinesOptions: {
         isEnabled: () => true,
@@ -5359,7 +5359,7 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
         project: "demo",
         supervised: true,
         remote: true,
-        machine: "mediaserver",
+        machine: "build-host",
       });
     }
 
@@ -5379,8 +5379,8 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
     while (Date.now() < deadline) {
       const remoteSessions = server.sessionsHandler
         .getSessions({ remoteCaller: false })
-        .filter((s) => s.remote === true && s.machine === "mediaserver");
-      if (remoteSessions.length === 5 && server.comsHandler.getActivePeersByMachine().mediaserver === 2) {
+        .filter((s) => s.remote === true && s.machine === "build-host");
+      if (remoteSessions.length === 5 && server.comsHandler.getActivePeersByMachine()["build-host"] === 2) {
         break;
       }
       await new Promise((r) => setTimeout(r, 20));
@@ -5388,9 +5388,9 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
 
     const allRemoteSessions = server.sessionsHandler
       .getSessions({ remoteCaller: false })
-      .filter((s) => s.remote === true && s.machine === "mediaserver");
+      .filter((s) => s.remote === true && s.machine === "build-host");
     assert.equal(allRemoteSessions.length, 5);
-    assert.equal(server.comsHandler.getActivePeersByMachine().mediaserver, 2);
+    assert.equal(server.comsHandler.getActivePeersByMachine()["build-host"], 2);
 
     const [capRes, httpMachRes, rpcMachRes] = await Promise.all([
       fetch(`http://127.0.0.1:${server.port}/api/coms/capacity`).then((r) => r.json() as Promise<any>),
@@ -5411,7 +5411,7 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
     assert.equal(rpcMachRes.machines[0].activePeers, 2);
     assert.equal(rpcMachRes.remote.active, 2);
     assert.equal(httpMachRes.machines[0].activePeers, hubCap.remote.active);
-    assert.equal(rpcMachRes.machines[0].activePeers, server.comsHandler.getActivePeersByMachine().mediaserver);
+    assert.equal(rpcMachRes.machines[0].activePeers, server.comsHandler.getActivePeersByMachine()["build-host"]);
   });
 
   it("excludes remote subagent children and non-supervised sessions in PiDash collectMachines fallback", () => {
@@ -5428,7 +5428,7 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
       tmp,
       { remoteCaller: false },
     );
-    assert.equal(fallbackView.machines[0].alias, "mediaserver");
+    assert.equal(fallbackView.machines[0].alias, "build-host");
     assert.equal(fallbackView.machines[0].activePeers, 1);
     assert.equal(fallbackView.remote.active, 1);
   });
@@ -5440,7 +5440,7 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
       remote: { active: 2, max: 8 },
       total: { active: 2, max: 13 },
       placementPreference: "remote" as const,
-      machines: [{ alias: "mediaserver", active: 2, max: 8, enabled: true }],
+      machines: [{ alias: "build-host", active: 2, max: 8, enabled: true }],
     };
 
     const ssotView = collectMachines(

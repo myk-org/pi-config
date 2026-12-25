@@ -49,10 +49,10 @@ function makeTempDir(prefix: string): string {
 function makeMachine(overrides: Partial<RemoteMachineRecord> = {}): RemoteMachineRecord {
   const { tokenHash } = mintRemoteMachineToken();
   return {
-    alias: "mediaserver",
-    host: "192.168.10.44",
+    alias: "build-host",
+    host: "10.20.30.44",
     port: 22,
-    user: "myakove",
+    user: "dev",
     backend: "podman",
     maxPeers: 4,
     enabled: true,
@@ -87,8 +87,8 @@ function makeInspectOutput(overrides: Record<string, string> = {}): string {
   const base: Record<string, string> = {
     OS: "Linux",
     ARCH: "x86_64",
-    REX_BIN: "/home/myakove/.local/bin/rex",
-    REX_REAL_BIN: "/home/myakove/.local/bin/rex",
+    REX_BIN: "/home/dev/.local/bin/rex",
+    REX_REAL_BIN: "/home/dev/.local/bin/rex",
     REX_DISK_VER: "rex 1.0.1",
     IS_USER_LOCAL: "1",
     PKG_KIND: "none",
@@ -414,7 +414,7 @@ describe("probeRexBothEnds version comparison", () => {
     assert.match(res.error ?? "", /1\.0\.1/);
     assert.equal(res.userAction?.reason, "version_mismatch");
     assert.ok((res.userAction?.steps.length ?? 0) >= 2);
-    assert.match(res.userAction?.command ?? "", /rex server install --channel preview ssh:\/\/myakove@192\.168\.10\.44/);
+    assert.match(res.userAction?.command ?? "", /rex server install --channel preview ssh:\/\/dev@10\.20\.30\.44/);
   });
 
   it("reports ok when normalized local and remote versions match", async () => {
@@ -842,8 +842,8 @@ describe("syncRemoteRexViaRex outcomes", () => {
       localVersionStdout: "rex 1.1.0-preview.1\n",
       whoamiQueue: [{ ok: true, version: "1.0.1", apiRev: 31 }],
       inspectOutput: makeInspectOutput({
-        REX_BIN: "/home/myakove/custom/bin/rex",
-        REX_REAL_BIN: "/home/myakove/custom/bin/rex",
+        REX_BIN: "/home/dev/custom/bin/rex",
+        REX_REAL_BIN: "/home/dev/custom/bin/rex",
         IS_USER_LOCAL: "0",
         PKG_KIND: "none",
       }),
@@ -1092,7 +1092,7 @@ describe("ws-hub machines.sync_rex RPC", () => {
     syncRexFn?: (m: RemoteMachineRecord, syncOpts?: any) => Promise<SyncRemoteRexResult>;
     probeRexBothEndsFn?: (m: RemoteMachineRecord) => Promise<RexBothEndsProbeResult>;
   } = {}) {
-    const machine = makeMachine({ alias: "mediaserver" });
+    const machine = makeMachine({ alias: "build-host" });
     const sessionsHandler = createSessionsHandler();
     const nowIso = new Date().toISOString();
     sessionsHandler.onPeerHello!({
@@ -1100,7 +1100,7 @@ describe("ws-hub machines.sync_rex RPC", () => {
       project: "proj",
       cwd: "/tmp/proj",
       cname: "feat-worker-1",
-      machine: "mediaserver",
+      machine: "build-host",
       remote: true,
       backend: "podman",
       supervised: true,
@@ -1114,7 +1114,7 @@ describe("ws-hub machines.sync_rex RPC", () => {
       project: "proj",
       cwd: "/tmp/proj",
       cname: "interactive-user",
-      machine: "mediaserver",
+      machine: "build-host",
       remote: true,
       backend: "podman",
       supervised: false,
@@ -1171,7 +1171,7 @@ describe("ws-hub machines.sync_rex RPC", () => {
                 reason: "active_peers",
                 summary: "Stop peers or force restart",
                 steps: ["Stop feat-worker-1"],
-                command: "rex server install --channel preview ssh://myakove@192.168.10.44",
+                command: "rex server install --channel preview ssh://dev@10.20.30.44",
               },
               error: "Active supervised peers running",
               durationMs: 12,
@@ -1206,7 +1206,7 @@ describe("ws-hub machines.sync_rex RPC", () => {
           msgId: "1",
           domain: "machines",
           method: "machines.sync_rex",
-          params: { alias: "mediaserver" },
+          params: { alias: "build-host" },
         }),
       (err: any) => err?.code === "disabled",
     );
@@ -1221,14 +1221,14 @@ describe("ws-hub machines.sync_rex RPC", () => {
             callerRole: "peer",
             remoteCaller: true,
             isLoopback: false,
-            remoteMachine: { alias: "mediaserver", host: machine.host, backend: "podman" },
+            remoteMachine: { alias: "build-host", host: machine.host, backend: "podman" },
           }),
           {
             type: "rpc.request",
             msgId: "2",
             domain: "machines",
             method: "machines.sync_rex",
-            params: { alias: "mediaserver" },
+            params: { alias: "build-host" },
           },
         ),
       (err: any) => err?.code === "forbidden",
@@ -1243,7 +1243,7 @@ describe("ws-hub machines.sync_rex RPC", () => {
       msgId: "3",
       domain: "machines",
       method: "machines.sync_rex",
-      params: { alias: "mediaserver" },
+      params: { alias: "build-host" },
     })) as SyncRemoteRexResult;
 
     assert.equal(res.status, "restart_required");
@@ -1263,7 +1263,7 @@ describe("ws-hub machines.sync_rex RPC", () => {
       msgId: "4",
       domain: "machines",
       method: "machines.sync_rex",
-      params: { alias: "mediaserver", forceRestart: true },
+      params: { alias: "build-host", forceRestart: true },
     })) as SyncRemoteRexResult;
 
     assert.equal(res.ok, true);
@@ -1323,7 +1323,7 @@ describe("ws-hub machines.sync_rex RPC", () => {
       msgId: "nf",
       domain: "machines",
       method: "machines.sync_rex",
-      params: { alias: "mediaserver", forceRestart: false },
+      params: { alias: "build-host", forceRestart: false },
     }) as Promise<SyncRemoteRexResult>;
 
     const pForced = handler.onRpc!(makeRpcCtx(), {
@@ -1331,7 +1331,7 @@ describe("ws-hub machines.sync_rex RPC", () => {
       msgId: "f",
       domain: "machines",
       method: "machines.sync_rex",
-      params: { alias: "mediaserver", forceRestart: true },
+      params: { alias: "build-host", forceRestart: true },
     }) as Promise<SyncRemoteRexResult>;
 
     releaseFirst();
@@ -1404,7 +1404,7 @@ describe("ws-hub machines.sync_rex RPC", () => {
       msgId: "lo",
       domain: "machines",
       method: "machines.sync_rex",
-      params: { alias: "mediaserver" },
+      params: { alias: "build-host" },
     })) as SyncRemoteRexResult;
 
     assert.equal(res.status, "user_action_required");
@@ -1470,7 +1470,7 @@ describe("ws-hub machines.sync_rex RPC", () => {
       msgId: "lo-ok",
       domain: "machines",
       method: "machines.sync_rex",
-      params: { alias: "mediaserver" },
+      params: { alias: "build-host" },
     })) as SyncRemoteRexResult;
 
     assert.equal(res.rexStatus?.ok, true);
@@ -1491,13 +1491,13 @@ describe("PiDash GET /api/machines exposure & /coms-machines plain text", () => 
     setTempEnv("PI_CONFIG_DIR", path.join(homeDir, ".pi"));
     clearSettingsCache();
 
-    const machine = makeMachine({ alias: "mediaserver" });
+    const machine = makeMachine({ alias: "build-host" });
     updateSetting(repoDir, "global", "remote_machines_enabled", true);
     updateSetting(repoDir, "global", "remote_machines", [machine]);
 
     const mismatchStatus: RemoteMachineRexStatus = {
       ok: false,
-      target: "ssh://myakove@192.168.10.44",
+      target: "ssh://dev@10.20.30.44",
       localOk: true,
       remoteOk: true,
       missing: "none",
@@ -1512,7 +1512,7 @@ describe("PiDash GET /api/machines exposure & /coms-machines plain text", () => 
         reason: "version_mismatch",
         summary: "Upgrade remote Rex.",
         steps: ["Click Sync Rex", "Verify with whoami --json"],
-        command: "rex server install --channel preview ssh://myakove@192.168.10.44",
+        command: "rex server install --channel preview ssh://dev@10.20.30.44",
       },
       apiRev: 31,
       error: "Rex version mismatch",
@@ -1527,7 +1527,7 @@ describe("PiDash GET /api/machines exposure & /coms-machines plain text", () => 
       getLiveCrons: () => [],
       getRexStatus: () => ({
         local: { ok: true, version: "rex 1.1.0-preview.1" },
-        machines: { mediaserver: mismatchStatus },
+        machines: { "build-host": mismatchStatus },
       }),
       homeDir,
     };
@@ -1540,7 +1540,7 @@ describe("PiDash GET /api/machines exposure & /coms-machines plain text", () => 
     const localM = localView.machines[0]!;
     assert.equal(localM.versionMismatch, true);
     assert.equal(localM.channel, "preview");
-    assert.equal(localM.userAction?.command, "rex server install --channel preview ssh://myakove@192.168.10.44");
+    assert.equal(localM.userAction?.command, "rex server install --channel preview ssh://dev@10.20.30.44");
     assert.equal(localM.rexStatus?.versionMismatch, true);
   });
 
@@ -1559,7 +1559,7 @@ describe("PiDash GET /api/machines exposure & /coms-machines plain text", () => 
     const localM = collectMachines(deps, repoDir, { remoteCaller: false }).machines[0]!;
     const plainText = formatComsMachinesPlainText([{ ...localM, rexStatus: mismatchStatus }]);
     assert.match(plainText, /rex:mismatch \(1\.1\.0-preview\.1!=1\.0\.1\)/);
-    assert.match(plainText, /rex server install --channel preview ssh:\/\/myakove@192\.168\.10\.44/);
+    assert.match(plainText, /rex server install --channel preview ssh:\/\/dev@10\.20\.30\.44/);
   });
 
   it("formats rex:hub-outdated in /coms-machines plain text when userAction.reason is local_outdated", () => {

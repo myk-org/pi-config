@@ -1461,7 +1461,7 @@ export function hasEligiblePoolCapacity(
 
 /**
  * Format a compact per-target capacity summary such as:
- * `40/40 peers active: local 20/20, mediaserver 20/20`.
+ * `40/40 peers active: local 20/20, build-host 20/20`.
  */
 export function formatPoolCapacityBreakdown(
   cap: PeerPoolCapacityBreakdown,

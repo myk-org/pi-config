@@ -760,7 +760,7 @@ def test_query_usage_surfaces_remote_machine_attribution(tmp_path: Path) -> None
                 '/home/user/remote-proj', 'remote-proj', 'remote-sess',
                 '/home/user/remote-proj', 'Remote Peer',
                 '2026-05-10T10:00:00Z', '2026-05-10T10:05:00Z',
-                'ws-hub', 1, 'parent-1', 'mediaserver', 1
+                'ws-hub', 1, 'parent-1', 'build-host', 1
             )
             """
         )
@@ -785,7 +785,7 @@ def test_query_usage_surfaces_remote_machine_attribution(tmp_path: Path) -> None
     assert session["session_id"] == "remote-sess"
     assert session["is_peer"] is True
     assert session["parent_session_id"] == "parent-1"
-    assert session["machine"] == "mediaserver"
+    assert session["machine"] == "build-host"
     assert session["remote"] is True
 
 

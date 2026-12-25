@@ -87,7 +87,7 @@ function makeTmpDir(prefix: string): string {
   return dir;
 }
 
-function makeMachine(alias = "mediaserver"): RemoteMachineRecord {
+function makeMachine(alias = "build-host"): RemoteMachineRecord {
   const { tokenHash } = mintRemoteMachineToken();
   return {
     alias,
@@ -386,7 +386,7 @@ describe("WsHubClient bounded reconnect & remote-hub runtime attachment (#1976)"
         sessionId: "remote-backoff-peer",
         project: "proj-a",
         cwd: "/workspace",
-        machine: "mediaserver",
+        machine: "build-host",
         backend: "podman",
         supervised: true,
         capabilities: ["coms", "runtime"],
@@ -622,7 +622,7 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
   it("re-adopts live remote Podman peer on hub restart restoring card, supervision kill plan, PiDash session, and machines count", async () => {
     const tmp = makeTmpDir("pi-1976-readopt-");
     const tokenStorePath = path.join(tmp, "tokens.json");
-    const machine = makeMachine("mediaserver");
+    const machine = makeMachine("build-host");
     const containerName = buildPeerContainerName("proj-resilience", "worker-a");
     const remoteSessionId = "remote-peer-worker-a";
 
@@ -634,9 +634,9 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
     const port = hub1.port;
     const minted = hub1.tokenStore.mint({
       role: "peer",
-      machine: "mediaserver",
+      machine: "build-host",
       remote: true,
-      label: "remote-rex:mediaserver:worker-a@proj-resilience",
+      label: "remote-rex:build-host:worker-a@proj-resilience",
     });
 
     let welcomeCount = 0;
@@ -719,7 +719,7 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
     const livePeers = hub2.comsHandler.getPeers({ project: "proj-resilience" });
     assert.equal(livePeers.length, 1);
     assert.equal(livePeers[0]!.remote, true);
-    assert.equal(livePeers[0]!.machine, "mediaserver");
+    assert.equal(livePeers[0]!.machine, "build-host");
     assert.equal(livePeers[0]!.container, containerName);
     assert.equal(livePeers[0]!.busy, true);
 
@@ -728,7 +728,7 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
     const adopted = snapshot.supervisionRecords.find((r) => r.cname === "worker-a");
     assert.ok(adopted);
     assert.equal(adopted.remote, true);
-    assert.equal(adopted.machine, "mediaserver");
+    assert.equal(adopted.machine, "build-host");
     assert.equal(adopted.container, containerName);
     assert.equal(adopted.wsTokenId, minted.tokenId);
 
@@ -757,7 +757,7 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
       isAlive: () => true,
     });
     assert.equal(killPlan.length, 1);
-    assert.equal(killPlan[0]!.machine, "mediaserver");
+    assert.equal(killPlan[0]!.machine, "build-host");
     assert.equal(killPlan[0]!.container, containerName);
     assert.equal(killPlan[0]!.wsTokenId, minted.tokenId);
 
@@ -770,18 +770,18 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
     });
     assert.ok(remoteRuntime, "remote peer must appear in PiDash runtime /api/sessions");
     assert.equal(remoteRuntime.remote, true);
-    assert.equal(remoteRuntime.machine, "mediaserver");
+    assert.equal(remoteRuntime.machine, "build-host");
     assert.equal(remoteRuntime.supervisedPeer, true);
 
     // 4. Machines activePeers count restored.
-    const msView = hub2.machinesHandler.listMachines().find((m) => m.alias === "mediaserver");
+    const msView = hub2.machinesHandler.listMachines().find((m) => m.alias === "build-host");
     assert.equal(msView?.activePeers, 1);
   });
 
   it("prevents unverified remote peers from hijacking local supervision records or self-asserting supervision", async () => {
     const tmp = makeTmpDir("pi-1976-sec-adopt-");
     const tokenStorePath = path.join(tmp, "tokens.json");
-    const machine = makeMachine("mediaserver");
+    const machine = makeMachine("build-host");
     const hub = await startTestHub({
       tokenStorePath,
       comsQueuePath: path.join(tmp, "coms.json"),
@@ -807,9 +807,9 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
     // Mint a remote token for a DIFFERENT peer name ("other-worker") — must NOT overwrite "local-worker"!
     const minted = hub.tokenStore.mint({
       role: "peer",
-      machine: "mediaserver",
+      machine: "build-host",
       remote: true,
-      label: "remote-rex:mediaserver:other-worker@proj-sec",
+      label: "remote-rex:build-host:other-worker@proj-sec",
     });
 
     const attacker = createWsHubClient({
@@ -822,7 +822,7 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
         project: "proj-sec",
         cwd: "/workspace",
         cname: "local-worker",
-        machine: "mediaserver",
+        machine: "build-host",
         backend: "podman",
         supervised: true,
         capabilities: ["coms"],
@@ -855,7 +855,7 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
   it("holds offline replies during reconnect grace window, then delivers to replacement project orchestrator with idempotent dedup and blocks cross-project injection", async () => {
     const tmp = makeTmpDir("pi-1976-fallback-");
     const tokenStorePath = path.join(tmp, "tokens.json");
-    const machine = makeMachine("mediaserver");
+    const machine = makeMachine("build-host");
     const hub = await startTestHub({
       tokenStorePath,
       comsQueuePath: path.join(tmp, "coms.json"),
@@ -865,9 +865,9 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
 
     const minted = hub.tokenStore.mint({
       role: "peer",
-      machine: "mediaserver",
+      machine: "build-host",
       remote: true,
-      label: "remote-rex:mediaserver:worker-a@proj-alpha",
+      label: "remote-rex:build-host:worker-a@proj-alpha",
     });
 
     const worker = createWsHubClient({
@@ -880,7 +880,7 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
         project: "proj-alpha",
         cwd: "/workspace",
         cname: "worker-a",
-        machine: "mediaserver",
+        machine: "build-host",
         backend: "podman",
         supervised: true,
         capabilities: ["coms"],
@@ -1001,7 +1001,7 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
     const tokenStorePath = path.join(tmp, "tokens.json");
     const comsQueuePath = path.join(tmp, "coms-state.json");
     const remoteAgentDir = makeTmpDir("pi-1976-remote-agent-");
-    const machine = makeMachine("mediaserver");
+    const machine = makeMachine("build-host");
     const containerName = buildPeerContainerName("proj-fwd", "worker-fwd");
     const remoteSessionId = "remote-fwd-worker";
 
@@ -1009,9 +1009,9 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
     const hub1 = await startTestHub({ tokenStorePath, comsQueuePath, machine, replyFallbackGraceMs: 50 });
     const minted = hub1.tokenStore.mint({
       role: "peer",
-      machine: "mediaserver",
+      machine: "build-host",
       remote: true,
-      label: "remote-rex:mediaserver:worker-fwd@proj-fwd",
+      label: "remote-rex:build-host:worker-fwd@proj-fwd",
     });
     const proxy1 = await createScopedRexHubProxy({
       targetPort: hub1.port,
@@ -1028,7 +1028,7 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
         project: "proj-fwd",
         cwd: "/workspace",
         remote: true,
-        machine: "mediaserver",
+        machine: "build-host",
         remoteBackend: "podman",
         remoteAgentDir,
         usedRexForward: true,
@@ -1134,7 +1134,7 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
     const reconnected = hub2.comsHandler.getPeers({ project: "proj-fwd" })[0]!;
     assert.equal(reconnected.name, "worker-fwd");
     assert.equal(reconnected.remote, true);
-    assert.equal(reconnected.machine, "mediaserver");
+    assert.equal(reconnected.machine, "build-host");
   });
 
   it("survives a real multi-process pi-ws-server SIGTERM stop and fresh process restart with exactly-once offline reply delivery", async () => {
@@ -1142,7 +1142,7 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
     const homeDir = path.join(tmp, "home");
     const piDir = path.join(homeDir, ".pi");
     fs.mkdirSync(piDir, { recursive: true });
-    const machine = makeMachine("mediaserver");
+    const machine = makeMachine("build-host");
     fs.writeFileSync(
       path.join(piDir, "pi-config-settings.json"),
       `${JSON.stringify({ remote_machines_enabled: true, remote_machines: [machine] }, null, 2)}\n`,
@@ -1183,9 +1183,9 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         role: "peer",
-        machine: "mediaserver",
+        machine: "build-host",
         remote: true,
-        label: "remote-rex:mediaserver:live-worker@proj-live",
+        label: "remote-rex:build-host:live-worker@proj-live",
       }),
     });
     assert.equal(mintRes.status, 201);
@@ -1349,7 +1349,7 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
     };
     const liveCard = peersJson.peers.find((p) => p.name === "live-worker");
     assert.equal(liveCard?.remote, true);
-    assert.equal(liveCard?.machine, "mediaserver");
+    assert.equal(liveCard?.machine, "build-host");
     assert.equal(liveCard?.container, containerName);
     const adoptedSup = peersJson.supervisionRecords.find((r) => r.cname === "live-worker");
     assert.equal(adoptedSup?.remote, true);
@@ -1360,12 +1360,12 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
     };
     const liveSession = sessionsJson.sessions.find((s) => s.sessionId === remoteSessionId);
     assert.equal(liveSession?.remote, true);
-    assert.equal(liveSession?.machine, "mediaserver");
+    assert.equal(liveSession?.machine, "build-host");
 
     const machinesJson = (await (await fetch(`http://127.0.0.1:${port}/api/machines`)).json()) as {
       machines: Array<{ alias: string; activePeers: number }>;
     };
-    const msEntry = machinesJson.machines.find((m) => m.alias === "mediaserver");
+    const msEntry = machinesJson.machines.find((m) => m.alias === "build-host");
     assert.equal(msEntry?.activePeers, 1);
   });
 
@@ -1417,13 +1417,13 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
     const hub = await startTestHub({
       tokenStorePath: path.join(tmp, "tokens.json"),
       comsQueuePath: path.join(tmp, "coms.json"),
-      machine: makeMachine("mediaserver"),
+      machine: makeMachine("build-host"),
     });
     const validMint = hub.tokenStore.mint({
       role: "peer",
-      machine: "mediaserver",
+      machine: "build-host",
       remote: true,
-      label: "remote-rex:mediaserver:w1@proj-a",
+      label: "remote-rex:build-host:w1@proj-a",
     });
     const otherMachineMint = hub.tokenStore.mint({
       role: "peer",
@@ -1436,7 +1436,7 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
       targetPort: hub.port,
       verifyBearerToken: (raw) => {
         const verified = hub.tokenStore.verify(raw, "peer");
-        return Boolean(verified && verified.remote === true && verified.machine === "mediaserver");
+        return Boolean(verified && verified.remote === true && verified.machine === "build-host");
       },
     });
     cleanupCallbacks.push(() => proxy.close());
@@ -1479,7 +1479,7 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
     const tmp = makeTmpDir("pi-1976-prod-fwd-");
     const tokenStorePath = path.join(tmp, "tokens.json");
     const comsQueuePath = path.join(tmp, "coms.json");
-    const machine = makeMachine("mediaserver");
+    const machine = makeMachine("build-host");
 
     // Pre-seed persisted COMS supervision state for a rex-forwarded peer.
     fs.writeFileSync(
@@ -1498,7 +1498,7 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
             cwd: "/workspace",
             instanceId: "inst-prod-1",
             remote: true,
-            machine: "mediaserver",
+            machine: "build-host",
             remoteBackend: "podman",
             remoteAgentDir: "/home/peer/.pi/remote-peers/prod-worker/agent",
             usedRexForward: true,
@@ -1587,7 +1587,7 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
     await waitFor(() => spawnedForwards.length === 2 && copiedOverrides.length === 2, 3_000, 15);
     assert.equal(copiedOverrides[1]!.payload.wsUrl, "ws://host.containers.internal:46002/ws/peer");
 
-    // Mark the last peer on mediaserver stopped -> hub immediately tears down the recreated forward!
+    // Mark the last peer on build-host stopped -> hub immediately tears down the recreated forward!
     const stopRes = await fetch(`http://127.0.0.1:${hub.port}/api/coms/supervision/stop`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1601,7 +1601,7 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
     const tmp = makeTmpDir("pi-1976-fwd-retry-");
     const tokenStorePath = path.join(tmp, "tokens.json");
     const comsQueuePath = path.join(tmp, "coms.json");
-    const machine = makeMachine("mediaserver");
+    const machine = makeMachine("build-host");
 
     fs.writeFileSync(
       comsQueuePath,
@@ -1619,7 +1619,7 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
             cwd: "/workspace",
             instanceId: "inst-retry-1",
             remote: true,
-            machine: "mediaserver",
+            machine: "build-host",
             remoteBackend: "podman",
             remoteAgentDir: "/home/peer/.pi/remote-peers/retry-worker/agent",
             usedRexForward: true,

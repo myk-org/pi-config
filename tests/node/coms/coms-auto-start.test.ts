@@ -314,7 +314,7 @@ describe("coms_auto_start interactive lifecycle (#1503)", { concurrency: false }
 		cleanupFns.push(() => rmSync(root, { recursive: true, force: true }));
 		const comsDir = join(root, "coms");
 		const repoA = join(root, "pi-config");
-		const repoB = join(root, "rootcoz");
+		const repoB = join(root, "example-repo");
 		for (const r of [repoA, repoB]) {
 			mkdirSync(join(r, ".pi"), { recursive: true });
 			writeFileSync(join(r, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: comsDir }));
@@ -334,7 +334,7 @@ describe("coms_auto_start interactive lifecycle (#1503)", { concurrency: false }
 		const allPeers = await a.tools.get("coms_peers").execute("call-peers", { project: "*" });
 		const text = String(allPeers.content?.[0]?.text ?? "");
 		assert.match(text, /\bexplicit-cli\b/);
-		assert.match(text, /\brootcoz\b/);
+		assert.match(text, /\bexample-repo\b/);
 
 		// Real-entrypoint subprocess verification (default ON vs PI_COMS_AUTO_START=0)
 		const comsIndexUrl = pathToFileURL(join(REPO_ROOT, "extensions", "coms", "index.ts")).href;

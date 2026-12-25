@@ -497,7 +497,7 @@ export async function runRemotePeerKill(deps: RunRemotePeerKillDeps): Promise<vo
 }
 
 /**
- * Derive a sanitized default COMS peer base name from `cwd` (e.g. `/path/to/rootcoz` → `rootcoz`).
+ * Derive a sanitized default COMS peer base name from `cwd` (e.g. `/path/to/example-repo` → `example-repo`).
  * Guarantees `[A-Za-z0-9][A-Za-z0-9._-]*` within 56 chars so `-2`, `-3`, ... suffixes stay <= 64 chars.
  */
 export function deriveAutoStartBaseName(cwd: string): string {

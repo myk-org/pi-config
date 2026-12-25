@@ -103,7 +103,7 @@ const EMPTY_IDS = new Set<string>();
 
 describe("sidebar peer nesting helpers (#1527)", () => {
   it("derives comsProject slug, nests active/disconnected peers under parent, and falls back to owning project folder", () => {
-    assert.equal(deriveComsProjectFromCwd("/home/myakove/git/pi-config/"), "home__myakove__git__pi-config");
+    assert.equal(deriveComsProjectFromCwd("/home/dev/git/pi-config/"), "home__dev__git__pi-config");
 
     const parent = makeSession("100:/home/dev/git/pi-config", { cwd: "/home/dev/git/pi-config", comsProject: "home__dev__git__pi-config" });
     const child = makeSession("200:/home/dev/git/pi-config/.worktrees/wt-1", {
@@ -187,7 +187,7 @@ describe("sidebar peer nesting helpers (#1527)", () => {
       cwd: "/srv/workspace/pi-config",
       name: "Remote Main",
       remote: true,
-      machine: "mediaserver",
+      machine: "build-host",
       container: false,
     });
 
@@ -309,7 +309,7 @@ describe("SessionSidebar component hierarchy (#1527)", () => {
       cwd: "/srv/workspace/pi-config",
       name: "Remote Main",
       remote: true,
-      machine: "mediaserver",
+      machine: "build-host",
       container: false,
     });
 
@@ -325,7 +325,7 @@ describe("SessionSidebar component hierarchy (#1527)", () => {
     );
     assert.ok(remoteBadge, "expected remote badge");
     assert.equal(remoteBadge.getAttribute("data-remote-kind"), "main");
-    assert.equal(remoteBadge.textContent?.trim(), "remote · mediaserver");
+    assert.equal(remoteBadge.textContent?.trim(), "remote · build-host");
 
     const runtimeBadge = elements(row, "span").find(
       (el) => el.getAttribute("data-testid") === "sidebar-peer-runtime-badge",

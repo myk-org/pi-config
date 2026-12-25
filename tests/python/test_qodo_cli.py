@@ -682,7 +682,7 @@ def test_fetch_run_cli_branch_used(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
         fetch_mod,
         "run_gh_api",
         lambda endpoint, paginate=False: (  # noqa: ARG005
-            {"user": {"login": "myakove"}, "head": {"sha": HEAD_SHA}} if "/pulls/" in endpoint else []
+            {"user": {"login": "dev"}, "head": {"sha": HEAD_SHA}} if "/pulls/" in endpoint else []
         ),
     )
     monkeypatch.setattr(
@@ -774,7 +774,7 @@ def test_fetch_run_dedups_github_threads_covered_by_cli(monkeypatch: pytest.Monk
             "thread_id": "PRRT_human",
             "node_id": "PRRC_human",
             "comment_id": 13,
-            "author": "myakove",
+            "author": "dev",
             "path": "src/d.py",
             "line": 40,
             "body": "human comment",
@@ -799,7 +799,7 @@ def test_fetch_run_dedups_github_threads_covered_by_cli(monkeypatch: pytest.Monk
         fetch_mod,
         "run_gh_api",
         lambda endpoint, paginate=False: (  # noqa: ARG005
-            {"user": {"login": "myakove"}, "head": {"sha": HEAD_SHA}} if "/pulls/" in endpoint else []
+            {"user": {"login": "dev"}, "head": {"sha": HEAD_SHA}} if "/pulls/" in endpoint else []
         ),
     )
     monkeypatch.setattr(
@@ -856,7 +856,7 @@ def test_fetch_run_cli_failure_falls_back_to_github(monkeypatch: pytest.MonkeyPa
         fetch_mod,
         "run_gh_api",
         lambda endpoint, paginate=False: (  # noqa: ARG005
-            {"user": {"login": "myakove"}, "head": {"sha": HEAD_SHA}} if "/pulls/" in endpoint else []
+            {"user": {"login": "dev"}, "head": {"sha": HEAD_SHA}} if "/pulls/" in endpoint else []
         ),
     )
     monkeypatch.setattr(fetch_mod, "is_qodo_approved", lambda *_a, **_kw: None)
@@ -895,7 +895,7 @@ def test_fetch_run_cli_approval_respects_head_freshness(
             pulls_calls.append(1)
             # First call: pre-read head. Second call (freshness re-check): maybe a new head.
             head = HEAD_SHA if (len(pulls_calls) == 1 or not head_moves) else "newsha0000000000000000000000000000000000"
-            return {"user": {"login": "myakove"}, "head": {"sha": head}}
+            return {"user": {"login": "dev"}, "head": {"sha": head}}
         return []
 
     monkeypatch.setattr(fetch_mod, "fetch_qodo_cli_threads", lambda _url, _head: ([], cli_state))

@@ -136,11 +136,11 @@ describe("buildPodmanRunArgs & dynamic host target resolution (#1633)", () => {
       }
 
       // Precedence: bind env > global; port project > env > global
-      writeFileSync(globalSettings, JSON.stringify({ pi_ws_bind: "192.168.10.20", pidash_port: 19992 }));
+      writeFileSync(globalSettings, JSON.stringify({ pi_ws_bind: "10.20.30.20", pidash_port: 19992 }));
       assert.equal(resolveHostDaemonBind("pi_ws_bind", "PI_WS_BIND", { globalSettingsPath: globalSettings, env: { PI_WS_BIND: "100.64.1.2" } }), "100.64.1.2");
       assert.deepEqual(resolveHostPidashTarget(repoDir, { globalSettingsPath: globalSettings, env: { PI_WS_BIND: "0.0.0.0", PI_PIDASH_PORT: "19991" } }), { bind: "0.0.0.0", host: "127.0.0.1", port: 19991 });
       writeFileSync(join(repoDir, ".pi", "pi-config-settings.json"), JSON.stringify({ pidash_port: 19993 }));
-      assert.deepEqual(resolveHostPidashTarget(repoDir, { globalSettingsPath: globalSettings, env: { PI_PIDASH_PORT: "19991" } }), { bind: "192.168.10.20", host: "192.168.10.20", port: 19993 });
+      assert.deepEqual(resolveHostPidashTarget(repoDir, { globalSettingsPath: globalSettings, env: { PI_PIDASH_PORT: "19991" } }), { bind: "10.20.30.20", host: "10.20.30.20", port: 19993 });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -80,10 +80,10 @@ def test_resolve_reachable_url_falls_back_to_ipv6_loopback_for_ipv6_wildcard_wit
 
 def test_write_lockfile_records_lan_url_for_wildcard_bind(tmp_path: Path) -> None:
     lock_path = tmp_path / "statuspage-server.lock"
-    sp_srv.write_lockfile(lock_path, 47145, hub=True, bind="0.0.0.0", lan_ipv4="192.168.10.25")
+    sp_srv.write_lockfile(lock_path, 47145, hub=True, bind="0.0.0.0", lan_ipv4="10.20.30.25")
     data = json.loads(lock_path.read_text(encoding="utf-8"))
     assert data["bind"] == "0.0.0.0"
-    assert data["url"] == "http://192.168.10.25:47145"
+    assert data["url"] == "http://10.20.30.25:47145"
 
 
 def test_write_lockfile_falls_back_to_loopback_when_no_lan_exists(tmp_path: Path) -> None:
@@ -100,27 +100,27 @@ def test_collect_daemons_uses_lan_url_from_pidash_api(tmp_path: Path, monkeypatc
         sp,
         "_fetch_pidash_json",
         lambda _path: {
-            "lanHost": "192.168.10.25",
+            "lanHost": "10.20.30.25",
             "pidash": {
                 "running": True,
                 "healthy": True,
                 "port": 19190,
                 "bind": "0.0.0.0",
-                "url": "http://192.168.10.25:19190",
+                "url": "http://10.20.30.25:19190",
             },
             "pidiff": {
                 "running": True,
                 "healthy": True,
                 "port": 19290,
                 "bind": "0.0.0.0",
-                "url": "http://192.168.10.25:19290",
+                "url": "http://10.20.30.25:19290",
             },
         },
     )
     daemons = sp.collect_daemons(str(repo_dir))
     assert daemons is not None
-    assert daemons["pidash"]["url"] == "http://192.168.10.25:19190"
-    assert daemons["pidiff"]["url"] == "http://192.168.10.25:19290"
+    assert daemons["pidash"]["url"] == "http://10.20.30.25:19190"
+    assert daemons["pidiff"]["url"] == "http://10.20.30.25:19290"
 
 
 def test_collect_daemons_pidiff_lockfile_resolves_wildcard_with_lan_host(
@@ -136,7 +136,7 @@ def test_collect_daemons_pidiff_lockfile_resolves_wildcard_with_lan_host(
             sp,
             "_fetch_pidash_json",
             lambda _path: {
-                "lanHost": "192.168.10.25",
+                "lanHost": "10.20.30.25",
                 "pidash": {"running": True, "healthy": True, "port": 19190, "bind": "0.0.0.0"},
                 "pidiff": {"running": False, "healthy": False, "port": None, "bind": "0.0.0.0"},
             },
@@ -147,7 +147,7 @@ def test_collect_daemons_pidiff_lockfile_resolves_wildcard_with_lan_host(
     assert daemons is not None
     assert daemons["pidiff"]["running"] is True
     assert daemons["pidiff"]["port"] == pidiff_srv.port
-    assert daemons["pidiff"]["url"] == f"http://192.168.10.25:{pidiff_srv.port}"
+    assert daemons["pidiff"]["url"] == f"http://10.20.30.25:{pidiff_srv.port}"
 
 
 def _eval_rewrite_url(raw_url: str, port: int, bind: str, browser_host: str) -> str:
@@ -165,25 +165,25 @@ def _eval_rewrite_url(raw_url: str, port: int, bind: str, browser_host: str) -> 
 
 
 def test_statuspage_html_preserves_lan_url_for_wildcard_bind_on_localhost_browser() -> None:
-    out = _eval_rewrite_url("http://192.168.10.25:19190", 19190, "0.0.0.0", "localhost")
-    assert out == "http://192.168.10.25:19190"
+    out = _eval_rewrite_url("http://10.20.30.25:19190", 19190, "0.0.0.0", "localhost")
+    assert out == "http://10.20.30.25:19190"
 
 
 def test_statuspage_html_honors_remote_browser_host_for_wildcard_bind() -> None:
-    out = _eval_rewrite_url("http://192.168.10.25:19190", 19190, "0.0.0.0", "100.64.2.3")
+    out = _eval_rewrite_url("http://10.20.30.25:19190", 19190, "0.0.0.0", "100.64.2.3")
     assert out == "http://100.64.2.3:19190"
 
 
 def test_candidate_probe_hosts_includes_loopback_when_bind_is_concrete_ip(tmp_path: Path) -> None:
-    hosts = sp_srv._candidate_probe_hosts_for_remote(47145, "192.168.10.25", lockfile_path=tmp_path / "missing.lock")
-    assert hosts == ["192.168.10.25", "127.0.0.1"]
+    hosts = sp_srv._candidate_probe_hosts_for_remote(47145, "10.20.30.25", lockfile_path=tmp_path / "missing.lock")
+    assert hosts == ["10.20.30.25", "127.0.0.1"]
 
 
 def test_candidate_probe_hosts_prefers_lockfile_bind_for_matching_port(tmp_path: Path) -> None:
     lock_path = tmp_path / "statuspage-server.lock"
     lock_path.write_text(json.dumps({"port": 47145, "bind": "127.0.0.1"}), encoding="utf-8")
-    hosts = sp_srv._candidate_probe_hosts_for_remote(47145, "192.168.10.25", lockfile_path=lock_path)
-    assert hosts == ["127.0.0.1", "192.168.10.25"]
+    hosts = sp_srv._candidate_probe_hosts_for_remote(47145, "10.20.30.25", lockfile_path=lock_path)
+    assert hosts == ["127.0.0.1", "10.20.30.25"]
 
 
 def test_try_register_remote_bypasses_http_proxy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -211,7 +211,7 @@ def test_try_register_remote_bypasses_http_proxy(tmp_path: Path, monkeypatch: py
             return _FakeResp({
                 "created": True,
                 "repo": {"slug": "demo"},
-                "url": "http://192.168.10.25:47145/?repo=demo",
+                "url": "http://10.20.30.25:47145/?repo=demo",
             })
 
     def _fake_build_opener(*handlers: Any) -> _FakeOpener:
@@ -224,9 +224,9 @@ def test_try_register_remote_bypasses_http_proxy(tmp_path: Path, monkeypatch: py
 
     repo_dir = tmp_path / "demo"
     repo_dir.mkdir()
-    handled, lines = sp_srv._try_register_remote(47145, [str(repo_dir)], bind="192.168.10.25")
+    handled, lines = sp_srv._try_register_remote(47145, [str(repo_dir)], bind="10.20.30.25")
     assert handled is True
-    assert any("http://192.168.10.25:47145/?repo=demo" in line for line in lines)
+    assert any("http://10.20.30.25:47145/?repo=demo" in line for line in lines)
     assert len(seen_handlers) == 1
     assert isinstance(seen_handlers[0], sp_srv.ProxyHandler)
     assert seen_handlers[0].proxies == {}

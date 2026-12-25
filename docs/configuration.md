@@ -1005,7 +1005,7 @@ Run `/forget-approvals` (or `/forget-approvals session` / `/forget-approvals per
     "fetch_content": {
       "*": "ask",
       "github.com": "allow",
-      "*.redhat.com": "allow"
+      "*.example.com": "allow"
     },
     "mcp__*": "ask",
     "annotation:destructive": "ask"

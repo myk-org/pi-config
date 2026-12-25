@@ -484,8 +484,8 @@ describe("per-service *_bind settings, PiDash API, and daemon origin/loopback gu
     assert.equal(isValidDaemonHostHeader("rebind.evil.com:19190", "0.0.0.0"), false);
     assert.equal(isAllowedBrowserOrigin("http://rebind.evil.com:19190", "rebind.evil.com:19190", "0.0.0.0"), false);
     assert.equal(isAllowedBrowserOrigin("https://evil.example", "100.64.1.2:19190", "0.0.0.0"), false);
-    assert.equal(isAllowedBrowserOrigin("http://localhost:3000", "192.168.10.198:19190", "0.0.0.0"), false);
-    assert.equal(isAllowedBrowserOrigin("http://127.0.0.1:8080", "192.168.10.198:19190", "0.0.0.0"), false);
+    assert.equal(isAllowedBrowserOrigin("http://localhost:3000", "10.20.30.198:19190", "0.0.0.0"), false);
+    assert.equal(isAllowedBrowserOrigin("http://127.0.0.1:8080", "10.20.30.198:19190", "0.0.0.0"), false);
   });
 
   it("allows 127.0.0.0/8 loopback browser origins when bound to alternate loopback addresses like 127.0.0.2 while rejecting non-loopback/malformed origins", () => {
@@ -639,7 +639,7 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
     setCapabilities({ images: null, trueColor: true, hyperlinks: false });
     try {
       const fakeIfaces = {
-        eth0: [{ address: "192.168.10.20", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "192.168.10.20/24" }],
+        eth0: [{ address: "10.20.30.20", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "10.20.30.20/24" }],
       };
 
       const statuses = new Map<string, string>([
@@ -733,13 +733,13 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
       assert.ok(!diffText.includes("http://127.0.0.1:19290"));
       assert.ok(!diffText.includes("pidiff_bind"));
 
-      // Hover 9-pidash (0.0.0.0 -> resolves LAN IP 192.168.10.20 and renders compact QR-only)
-      const expectedDashQr = renderQrUnicodeLines("http://192.168.10.20:19190", { quietZone: 1, ansi: true })!;
+      // Hover 9-pidash (0.0.0.0 -> resolves LAN IP 10.20.30.20 and renders compact QR-only)
+      const expectedDashQr = renderQrUnicodeLines("http://10.20.30.20:19190", { quietZone: 1, ansi: true })!;
       footer.handleMouse?.(moveAt(dashSpan.startCol + 1, 2 + dashSpan.lineIndex));
       const dashText = activeText();
       assert.ok(dashText.includes("pi-dash QR"));
       assert.ok(dashText.includes(expectedDashQr[0]));
-      assert.ok(!dashText.includes("http://192.168.10.20:19190"));
+      assert.ok(!dashText.includes("http://10.20.30.20:19190"));
       assert.ok(!dashText.includes("pidash_bind"));
 
       // Hover 9b-statuspage (concrete bind IP + repo query path -> compact QR-only)
@@ -766,9 +766,9 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
     setCapabilities({ images: null, trueColor: true, hyperlinks: false });
     try {
       const fakeIfaces = {
-        eth0: [{ address: "192.168.10.20", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "192.168.10.20/24" }],
+        eth0: [{ address: "10.20.30.20", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "10.20.30.20/24" }],
       };
-      const url = "http://192.168.10.20:19190";
+      const url = "http://10.20.30.20:19190";
       const expectedQr = renderQrUnicodeLines(url, { quietZone: 1, ansi: true })!;
       const fullQuietQr = renderQrUnicodeLines(url, { quietZone: 4, ansi: true })!;
 
@@ -798,9 +798,9 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
     setCapabilities({ images: null, trueColor: true, hyperlinks: false });
     try {
       const fakeIfaces = {
-        eth0: [{ address: "192.168.10.20", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "192.168.10.20/24" }],
+        eth0: [{ address: "10.20.30.20", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "10.20.30.20/24" }],
       };
-      const url = "http://192.168.10.20:19190";
+      const url = "http://10.20.30.20:19190";
       const expectedQr = renderQrUnicodeLines(url, { quietZone: 1, ansi: true })!;
       const qrRowWidth = visibleWidth(expectedQr[0]);
 
@@ -831,7 +831,7 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
     setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
     try {
       const fakeIfaces = {
-        eth0: [{ address: "192.168.10.20", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "192.168.10.20/24" }],
+        eth0: [{ address: "10.20.30.20", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "10.20.30.20/24" }],
       };
       // Small terminal (26x12) where 16x8 inline image fits even though 31x16 Unicode QR does not
       const tip = buildDaemonQrTooltip({
@@ -875,9 +875,9 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
     const savedCaps = getCapabilities();
     setCapabilities({ images: null, trueColor: true, hyperlinks: false });
     try {
-      const url = "http://192.168.10.20:19190";
+      const url = "http://10.20.30.20:19190";
       const fakeIfaces = {
-        eth0: [{ address: "192.168.10.20", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "192.168.10.20/24" }],
+        eth0: [{ address: "10.20.30.20", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "10.20.30.20/24" }],
       };
       const expectedQr = renderQrUnicodeLines(url, { quietZone: 1, ansi: true })!;
       // Controller reserves up to 4 rows (top/bottom border + pinned footer + margin); +3 must fall back

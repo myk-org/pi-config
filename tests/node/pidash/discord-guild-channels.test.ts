@@ -106,10 +106,10 @@ describe("deriveProjectName", () => {
   it("strips .worktrees suffix from cwd when projectRoot and slugs are absent", () => {
     assert.equal(
       deriveProjectName({
-        sessionId: "3:/home/user/git/rootcoz/.worktrees/fix-bug",
-        cwd: "/home/user/git/rootcoz/.worktrees/fix-bug",
+        sessionId: "3:/home/user/git/example-repo/.worktrees/fix-bug",
+        cwd: "/home/user/git/example-repo/.worktrees/fix-bug",
       }),
-      "rootcoz",
+      "example-repo",
     );
   });
 
@@ -209,14 +209,14 @@ describe("deriveSessionChannelBaseName", () => {
     assert.equal(
       deriveSessionChannelBaseName(
         {
-          sessionId: "5:/home/user/git/rootcoz",
-          cwd: "/home/user/git/rootcoz",
+          sessionId: "5:/home/user/git/example-repo",
+          cwd: "/home/user/git/example-repo",
           name: "check whats need to be tested last release",
           gitBranch: "main",
         },
-        "rootcoz",
+        "example-repo",
       ),
-      "rootcoz",
+      "example-repo",
     );
   });
 });
@@ -260,20 +260,20 @@ describe("session header card and history backfill helpers", () => {
 describe("PiDash 1:1 sidebar ordering planners", () => {
   it("plans alphabetical category position updates only for out-of-order categories", () => {
     const updates = planCategoryPositions([
-      { id: "c-root", name: "rootcoz", position: 0 },
-      { id: "c-mtv", name: "mtv-qe-casc-main", position: 1 },
+      { id: "c-root", name: "sample-repo", position: 0 },
+      { id: "c-app", name: "example-app-main", position: 1 },
       { id: "c-pi", name: "pi-config", position: 2 },
     ]);
     assert.deepEqual(updates, [
-      { channelId: "c-mtv", position: 0 },
+      { channelId: "c-app", position: 0 },
       { channelId: "c-pi", position: 1 },
       { channelId: "c-root", position: 2 },
     ]);
 
     const alreadyOrdered = planCategoryPositions([
-      { id: "c-mtv", name: "mtv-qe-casc-main", position: 0 },
+      { id: "c-app", name: "example-app-main", position: 0 },
       { id: "c-pi", name: "pi-config", position: 1 },
-      { id: "c-root", name: "rootcoz", position: 2 },
+      { id: "c-root", name: "sample-repo", position: 2 },
     ]);
     assert.deepEqual(alreadyOrdered, []);
   });
@@ -1280,17 +1280,17 @@ describe("createGuildChannelManager lifecycle", () => {
       initialChannels: [
         { id: "cat-explicit", name: "My Custom Category", type: "category", parentId: null },
       ],
-      liveSessions: new Set(["1:/git/pi-config", "2:/git/rootcoz"]),
+      liveSessions: new Set(["1:/git/pi-config", "2:/git/example-repo"]),
     });
     const mgr = createGuildChannelManager(fake.port);
 
     const s1 = await mgr.ensureSessionChannel({ sessionId: "1:/git/pi-config", cwd: "/git/pi-config", gitBranch: "main" });
-    const s2 = await mgr.ensureSessionChannel({ sessionId: "2:/git/rootcoz", cwd: "/git/rootcoz", gitBranch: "main" });
+    const s2 = await mgr.ensureSessionChannel({ sessionId: "2:/git/example-repo", cwd: "/git/example-repo", gitBranch: "main" });
 
     assert.equal(s1?.categoryId, "cat-explicit");
     assert.equal(s2?.categoryId, "cat-explicit");
     assert.equal(s1?.channelName, "pi-config");
-    assert.equal(s2?.channelName, "rootcoz");
+    assert.equal(s2?.channelName, "example-repo");
     assert.equal(fake.channels.filter((c) => c.type === "category").length, 1);
     mgr.dispose();
   });
@@ -1299,21 +1299,21 @@ describe("createGuildChannelManager lifecycle", () => {
     const fake = createFakeGuildPort({
       cleanupMode: "archive",
       reconnectGraceMs: 0,
-      liveSessions: new Set(["80:/git/rootcoz"]),
+      liveSessions: new Set(["80:/git/example-repo"]),
     });
     const mgr = createGuildChannelManager(fake.port);
 
     const ch = await mgr.ensureSessionChannel({
-      sessionId: "80:/git/rootcoz",
-      cwd: "/git/rootcoz",
-      projectRoot: "/git/rootcoz",
+      sessionId: "80:/git/example-repo",
+      cwd: "/git/example-repo",
+      projectRoot: "/git/example-repo",
       gitBranch: "main",
     });
     assert.ok(ch?.categoryId);
     const projectCatId = ch.categoryId;
 
-    fake.liveSessions.delete("80:/git/rootcoz");
-    mgr.onSessionDisconnected("80:/git/rootcoz");
+    fake.liveSessions.delete("80:/git/example-repo");
+    mgr.onSessionDisconnected("80:/git/example-repo");
     await new Promise((r) => setTimeout(r, 20));
 
     assert.ok(fake.deletedIds.includes(projectCatId));
@@ -1327,15 +1327,15 @@ describe("createGuildChannelManager lifecycle", () => {
       cleanupMode: "delete",
       reconnectGraceMs: 0,
       initialChannels: [{ id: "cat-explicit", name: "Fixed", type: "category", parentId: null }],
-      liveSessions: new Set(["81:/git/rootcoz"]),
+      liveSessions: new Set(["81:/git/example-repo"]),
     });
     const mgr = createGuildChannelManager(fake.port);
 
-    const ch = await mgr.ensureSessionChannel({ sessionId: "81:/git/rootcoz", cwd: "/git/rootcoz", gitBranch: "main" });
+    const ch = await mgr.ensureSessionChannel({ sessionId: "81:/git/example-repo", cwd: "/git/example-repo", gitBranch: "main" });
     assert.ok(ch);
 
-    fake.liveSessions.delete("81:/git/rootcoz");
-    mgr.onSessionDisconnected("81:/git/rootcoz");
+    fake.liveSessions.delete("81:/git/example-repo");
+    mgr.onSessionDisconnected("81:/git/example-repo");
     await new Promise((r) => setTimeout(r, 20));
 
     assert.equal(fake.deletedIds.includes("cat-explicit"), false);
@@ -1586,11 +1586,11 @@ describe("createGuildChannelManager lifecycle", () => {
       initialChannels: [
         { id: "cat-user-owned", name: DEFAULT_ACTIVE_CATEGORY_NAME, type: "category", parentId: null },
       ],
-      liveSessions: new Set(["59:/git/rootcoz"]),
+      liveSessions: new Set(["59:/git/example-repo"]),
     });
     const mgr = createGuildChannelManager(fake.port);
 
-    await mgr.reconcileActiveSessions([{ sessionId: "59:/git/rootcoz", cwd: "/git/rootcoz", gitBranch: "main" }]);
+    await mgr.reconcileActiveSessions([{ sessionId: "59:/git/example-repo", cwd: "/git/example-repo", gitBranch: "main" }]);
 
     assert.equal(fake.deletedIds.includes("cat-user-owned"), false);
     assert.equal(fake.channels.some((c) => c.id === "cat-user-owned"), true);

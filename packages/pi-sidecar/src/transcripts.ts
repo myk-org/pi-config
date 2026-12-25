@@ -2,7 +2,7 @@
  * Session transcript recording (issue #922).
  *
  * Persists per-turn records — including full tool-call loops — as JSONL under
- * `{transcripts_dir}/{session_id}.jsonl`, so downstream analysis (rootcoz)
+ * `{transcripts_dir}/{session_id}.jsonl`, so downstream analysis (example-repo)
  * can mine repeated tool-call patterns and distill them into code.
  * Tool calls never leave the sidecar: every string in tool arguments and
  * results — including object property names — passes through the session's
@@ -52,8 +52,8 @@ export function transcriptsEnabled(): boolean {
  * Directory holding one `{session_id}.jsonl` per recorded session. Default
  * `~/.pi/sidecar/transcripts` — durable, per-user (NOT the agent dir, whose
  * default lives under /tmp). Override with PI_SIDECAR_TRANSCRIPTS_DIR.
- * Container deployments (e.g. RootCoz) MUST point this at a persisted volume
- * (RootCoz: a writable subdirectory of /data) — see the README section
+ * Container deployments (e.g. a web app) MUST point this at a persisted volume
+ * (a web app: a writable subdirectory of /data) — see the README section
  * "Session Transcripts".
  */
 export function transcriptsDir(): string {

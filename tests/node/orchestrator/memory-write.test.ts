@@ -205,7 +205,7 @@ describe("contradiction gate — core override, pinning, and NLP scoping table",
       { name: "use only X conflicts with ban", seed: "Never use uv to install dependencies", pinned: true, add: "Use only `uv` to install dependencies", expected: "rejected" },
       { name: "ban conflicts with stored use only X", seed: "Use only **uv** to install dependencies", add: "Never use uv to install dependencies", expected: "rejected" },
       // #936 clause-scoped polarity, quoted payloads, conditions, schedules, synonyms
-      { name: "complementary how-to vs schedule (#936)", seed: "Sidecar provider test: POST /sessions then POST /sessions/{id}/prompt with 'say OK'", pinned: true, add: "Live verification of rootcoz features is USER-SCHEDULED — never self-start it", expected: "added" },
+      { name: "complementary how-to vs schedule (#936)", seed: "Sidecar provider test: POST /sessions then POST /sessions/{id}/prompt with 'say OK'", pinned: true, add: "Live verification of example-repo features is USER-SCHEDULED — never self-start it", expected: "added" },
       { name: "quoted payload is not a prohibition", seedCat: "pattern", seed: "Execute 'don't use npm' for fixture setup", pinned: true, addCat: "pattern", add: "Always use npm for installs", expected: "added" },
       { name: "escaped quotes stay inside payload", seedCat: "pattern", seed: 'reply "say \\"ok; sure\\"; never emit prose" to health checks', pinned: true, addCat: "pattern", add: "Always emit prose", expected: "added" },
       { name: "conditional exception coexists with mandate", seed: "If tests fail, never merge the PR", pinned: true, add: "Always merge the PR after review", expected: "added" },

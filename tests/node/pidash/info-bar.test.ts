@@ -390,8 +390,8 @@ describe("InfoBar pidiff deep-link URL (#1501)", () => {
 
   it("rewrites pidiff URL host to non-loopback LAN and IPv6 browser hostnames", () => {
     assert.equal(
-      buildPidiffUrl({ diffPort: 19290, sessionId: "42:/repo", cwd: "/repo", branch: "main" }, "192.168.10.198"),
-      "http://192.168.10.198:19290/?session=42%3A%2Frepo&worktree=%2Frepo&branch=main",
+      buildPidiffUrl({ diffPort: 19290, sessionId: "42:/repo", cwd: "/repo", branch: "main" }, "10.20.30.198"),
+      "http://10.20.30.198:19290/?session=42%3A%2Frepo&worktree=%2Frepo&branch=main",
     );
     assert.equal(
       buildPidiffUrl({ diffPort: 19290, sessionId: "42:/repo", cwd: "/repo", branch: "" }, "2001:db8::1"),
@@ -402,11 +402,11 @@ describe("InfoBar pidiff deep-link URL (#1501)", () => {
       "http://[::1]:19290/?session=42%3A%2Frepo&worktree=%2Frepo",
     );
     assert.equal(
-      buildPidiffUrl({ diffPort: 19290, sessionId: "42:/repo", cwd: "/repo", branch: "" }, "192.168.10.198", "127.0.0.1"),
+      buildPidiffUrl({ diffPort: 19290, sessionId: "42:/repo", cwd: "/repo", branch: "" }, "10.20.30.198", "127.0.0.1"),
       null,
     );
     assert.equal(
-      buildPidiffUrl({ diffPort: 19290, sessionId: "42:/repo", cwd: "/repo", branch: "" }, "192.168.10.198", "100.64.9.9"),
+      buildPidiffUrl({ diffPort: 19290, sessionId: "42:/repo", cwd: "/repo", branch: "" }, "10.20.30.198", "100.64.9.9"),
       "http://100.64.9.9:19290/?session=42%3A%2Frepo&worktree=%2Frepo",
     );
   });
@@ -432,9 +432,9 @@ describe("InfoBar pidiff deep-link URL (#1501)", () => {
         { diffPort: 19290, sessionId: "42:/repo", cwd: "/repo", branch: "" },
         "localhost",
         "0.0.0.0",
-        "192.168.10.50",
+        "10.20.30.50",
       ),
-      "http://192.168.10.50:19290/?session=42%3A%2Frepo&worktree=%2Frepo",
+      "http://10.20.30.50:19290/?session=42%3A%2Frepo&worktree=%2Frepo",
     );
   });
 
@@ -444,7 +444,7 @@ describe("InfoBar pidiff deep-link URL (#1501)", () => {
         { diffPort: 19290, sessionId: "42:/repo", cwd: "/repo", branch: "" },
         "100.64.2.3",
         "0.0.0.0",
-        "192.168.10.50",
+        "10.20.30.50",
       ),
       "http://100.64.2.3:19290/?session=42%3A%2Frepo&worktree=%2Frepo",
     );
