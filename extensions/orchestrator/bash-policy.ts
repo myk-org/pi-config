@@ -15988,6 +15988,13 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
         ) {
           return "settings";
         }
+        // A link gives the settings file a second name, and a later write to that name looks harmless.
+        const createsLink =
+          cmdWord === "ln" ||
+          cmdWord === "link" ||
+          (cmdWord === "cp" &&
+            expandedTokens.slice(effectiveCmdIdx + 1).some((t) => /^(?:-[a-zA-Z]*[sl]|--(?:symbolic-)?link$)/.test(t)));
+        if (mentionsSettingsPath && createsLink) return "settings";
         // Fail closed when a shell redirect (`>` / `>>` / `tee` / `sponge`) writes via `.pi/`
         // traversal, any dynamic/glob path under `.pi/` (except direct non-settings `.pi/tmp/*.log`
         // log targets when no fragment var is armed), parameter transformation on a `.pi` path var,
