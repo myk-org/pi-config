@@ -35,6 +35,7 @@ export interface SystemNoteOptions {
 /** Messages that only report something. Anything not listed may carry work and keeps its lookups. */
 const REPORT_ONLY_TYPES = new Set([
   "async-agent-result",
+  "cron-output",
   "reload-flag-done",
   "ws-reload-done",
   "task-focus-reminder",

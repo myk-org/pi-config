@@ -1125,6 +1125,20 @@ describe("streaming tool-call incremental JSON assembly (#1191)", () => {
 		expect(doneEvent?.message.usage.cost.total).toBeGreaterThan(0);
 	});
 
+	it("tells the user why the model refused", async () => {
+		process.env.GOOGLE_CLOUD_PROJECT = "stream-test-project";
+		const context = normalizeContext({ messages: [{ role: "user", content: "hi", timestamp: 1 }] });
+		const refuse = async (stop_details?: { explanation: string }) => {
+			vertexMock.events = [
+				{ type: "message_start", message: { usage: { input_tokens: 5, output_tokens: 0 } } },
+				{ type: "message_delta", delta: { stop_reason: "refusal", stop_details }, usage: { output_tokens: 0 } },
+			];
+			for await (const ev of streamVertexClaude(model as any, context)) if (ev.type === "error") return ev.error.errorMessage;
+		};
+		expect(await refuse({ explanation: "Not allowed by policy." })).toBe("Not allowed by policy.");
+		expect(await refuse()).toBe("The model refused to complete the request");
+	});
+
 	it("forwards unbranded TranscriptContext through the registered streamSimple bridge (#1394)", async () => {
 		process.env.GOOGLE_CLOUD_PROJECT = "stream-test-project";
 		process.env.GOOGLE_APPLICATION_CREDENTIALS = import.meta.filename;

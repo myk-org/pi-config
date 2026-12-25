@@ -2774,30 +2774,6 @@ export async function ensureRexPeersSession(
 
 // ── Rex Block Operations (detached `session.new_block` / `wait` / `block.method` / `block.close` / `cp`) ──
 
-/** Build argv for interactive `rex -S ssh://<target> run ... -- <command...>`. Enforces zero `--env` flags. */
-export function buildRexRunArgs(
-  machine: Pick<RemoteMachineRecord, "user" | "host" | "port">,
-  command: readonly string[],
-  opts: RexRunOptions = {},
-): string[] {
-  if (!Array.isArray(command) || command.length === 0) {
-    throw new Error("buildRexRunArgs requires a non-empty command array");
-  }
-  const target = formatRexSshTarget(machine);
-  const args: string[] = ["-S", target, "run", `--focus=${opts.focus === true ? "true" : "false"}`];
-  if (opts.keepOpen !== false) args.push("--keep-open");
-  if (opts.wait === true) args.push("--wait");
-  if (opts.label && opts.label.trim()) args.push("--label", opts.label.trim());
-  if (opts.cwd && opts.cwd.trim()) args.push("--cwd", opts.cwd.trim());
-  if (opts.shell && opts.shell.trim()) args.push(`--shell=${opts.shell.trim()}`);
-  if (opts.extraFlags && opts.extraFlags.length > 0) {
-    args.push(...opts.extraFlags);
-  }
-  args.push("--json", "--", ...command);
-  assertNoRexSecretEnvFlags(args);
-  return args;
-}
-
 function truncateUtf8Bytes(input: string, maxBytes: number): string {
   const buf = Buffer.from(input, "utf8");
   if (buf.length <= maxBytes) return input;
@@ -4336,86 +4312,6 @@ export interface PiConfigRuntimeFileEntry {
   relPath: string;
   sourcePath: string;
   executable: boolean;
-}
-
-/**
- * Collect runtime files of a deployed `pi-orchestrator-config` package root in deterministic
- * sorted POSIX order, excluding `.git`, `node_modules`, dev caches, and symlinks.
- */
-export function collectPiConfigRuntimeFiles(piConfigDir: string): PiConfigRuntimeFileEntry[] {
-  const root = path.resolve(piConfigDir);
-  const files: PiConfigRuntimeFileEntry[] = [];
-
-  const maybeAddFile = (absPath: string, relPosix: string): void => {
-    let st: fs.Stats;
-    try {
-      st = fs.lstatSync(absPath);
-    } catch {
-      return;
-    }
-    if (st.isSymbolicLink() || !st.isFile()) return;
-    if (CONTROL_CHAR_RE.test(relPosix)) return;
-    files.push({
-      relPath: relPosix,
-      sourcePath: absPath,
-      executable: (st.mode & 0o111) !== 0 || relPosix === "scripts/podman-peer-entrypoint.sh",
-    });
-  };
-
-  for (const name of PI_CONFIG_RUNTIME_FILES) {
-    maybeAddFile(path.join(root, name), name);
-  }
-
-  const walkDir = (absDir: string, relPrefix: string): void => {
-    let entries: fs.Dirent[];
-    try {
-      const st = fs.lstatSync(absDir);
-      if (st.isSymbolicLink() || !st.isDirectory()) return;
-      entries = fs.readdirSync(absDir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      if (entry.isSymbolicLink()) continue;
-      if (entry.isDirectory()) {
-        if (PI_CONFIG_EXCLUDED_DIRS.has(entry.name)) continue;
-        walkDir(path.join(absDir, entry.name), `${relPrefix}/${entry.name}`);
-        continue;
-      }
-      if (!entry.isFile()) continue;
-      if (entry.name === ".DS_Store" || entry.name.endsWith(".pyc") || entry.name.endsWith(".pyo")) continue;
-      maybeAddFile(path.join(absDir, entry.name), `${relPrefix}/${entry.name}`);
-    }
-  };
-
-  for (const dirName of PI_CONFIG_RUNTIME_DIRS) {
-    walkDir(path.join(root, dirName), dirName);
-  }
-
-  files.sort((a, b) => a.relPath.localeCompare(b.relPath));
-  return files;
-}
-
-/**
- * Compute a deterministic 16-hex-character SHA-256 content hash over the runtime files of
- * a `pi-orchestrator-config` package root (identical content -> identical remote cache dir).
- */
-export function computePiConfigContentHash(
-  piConfigDir: string,
-  preCollected?: readonly PiConfigRuntimeFileEntry[],
-): { hash: string; files: PiConfigRuntimeFileEntry[] } {
-  const files = preCollected ? [...preCollected] : collectPiConfigRuntimeFiles(piConfigDir);
-  const hasher = crypto.createHash("sha256");
-  for (const entry of files) {
-    hasher.update(entry.relPath, "utf8");
-    hasher.update("\0");
-    hasher.update(entry.executable ? "x" : "f");
-    hasher.update("\0");
-    hasher.update(fs.readFileSync(entry.sourcePath));
-    hasher.update("\0");
-  }
-  return { hash: hasher.digest("hex").slice(0, 16), files };
 }
 
 export interface SyncRemotePiConfigOptions {

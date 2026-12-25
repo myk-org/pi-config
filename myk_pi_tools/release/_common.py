@@ -67,7 +67,9 @@ def run_command(
 
 def run_git(repo_root: Path, args: list[str], timeout: int = 60) -> str:
     """Run git in ``repo_root``; raise ``RuntimeError`` with context on failure."""
-    code, stdout, stderr, err_kind = run_subprocess(["git", "-C", str(repo_root), *args], timeout=timeout)
+    code, stdout, stderr, err_kind = run_subprocess(
+        ["git", "-C", str(repo_root), "-c", "core.quotePath=off", *args], timeout=timeout
+    )
     if code != 0:
         if err_kind == "timeout":
             raise RuntimeError(f"git timed out: {' '.join(args[:3])}…")

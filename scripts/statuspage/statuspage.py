@@ -1558,7 +1558,16 @@ def diff_paths(repo_path: str, head: str, *, default_branch: str = "main") -> li
     """Every path in ``git diff origin/<default_branch>...<head>``."""
     if not head:
         return []
-    code, out, _ = run(["git", "-C", repo_path, "diff", "--name-only", f"origin/{default_branch}...{head}"])
+    code, out, _ = run([
+        "git",
+        "-C",
+        repo_path,
+        "-c",
+        "core.quotePath=off",
+        "diff",
+        "--name-only",
+        f"origin/{default_branch}...{head}",
+    ])
     if code != 0:
         return []
     return [line.strip() for line in out.splitlines() if line.strip()]
@@ -1600,7 +1609,7 @@ def dedup_skip(
     reviewed = (review.get("last_completed") or {}).get("sha") or ""
     if not reviewed or not head or sha_matches(reviewed, head):
         return None
-    code, out, _ = run(["git", "-C", repo_path, "diff", "--name-only", reviewed, head])
+    code, out, _ = run(["git", "-C", repo_path, "-c", "core.quotePath=off", "diff", "--name-only", reviewed, head])
     if code != 0:
         return None
     paths = [line.strip() for line in out.splitlines() if line.strip()]
@@ -1946,7 +1955,7 @@ def code_delta(
 ) -> list[str]:
     """Files with runtime or test surface that changed between a run's sha and the head."""
     code, out, _ = run(
-        ["git", "-C", repo_path, "diff", "--name-only", f"{ran_sha}..{head}"],
+        ["git", "-C", repo_path, "-c", "core.quotePath=off", "diff", "--name-only", f"{ran_sha}..{head}"],
         timeout=60,
     )
     if code != 0:
@@ -1969,7 +1978,9 @@ def code_unchanged_between(
     key = (repo_path, f"{ran_sha}..{head}", rules_key)
     if key in _CODE_DIFF_CACHE:
         return _CODE_DIFF_CACHE[key]
-    code, out, _ = run(["git", "-C", repo_path, "diff", "--name-only", f"{ran_sha}..{head}"], timeout=60)
+    code, out, _ = run(
+        ["git", "-C", repo_path, "-c", "core.quotePath=off", "diff", "--name-only", f"{ran_sha}..{head}"], timeout=60
+    )
     if code != 0:
         _CODE_DIFF_CACHE[key] = False
         return False

@@ -12,9 +12,6 @@ import {
 } from "../../../extensions/orchestrator/project-settings.js";
 import {
   clearTrustedSpills,
-  extractSpillCountsFromText,
-  extractSpillPathFromDetails,
-  extractSpillPathFromText,
   formatSpillPreview,
   mimeToExt,
   registerSessionSpill,
@@ -320,14 +317,13 @@ describe("session-spill (#1420)", () => {
     assert.ok(preview.includes("line-199:"));
   });
 
-  it("round-trips spill path with char/line counts through preview parsers", () => {
+  it("names the spill path and the char/line counts in the preview", () => {
     const lines = Array.from({ length: 200 }, (_, i) => `line-${i}: ${"x".repeat(30)}`);
     const payload = lines.join("\n");
     const spillPath = "/tmp/example-session/local/7.log";
 
     const preview = formatSpillPreview(payload, spillPath, 1500);
-    assert.equal(extractSpillPathFromText(preview), spillPath);
-    assert.deepEqual(extractSpillCountsFromText(preview), { chars: payload.length, lines: 200 });
+    assert.ok(preview.includes(`[output truncated: ${payload.length} chars (200 lines) — full output saved to: ${spillPath} — use read(`));
   });
 
   it("creates typed sidecar alongside SHA-256 blob for known MIME types", () => {
@@ -407,7 +403,7 @@ describe("session-spill (#1420)", () => {
     assert.ok(res.content[0].text.length < bigPayload.length);
     assert.equal(res.details.exitCode, 0);
 
-    const spillPath = extractSpillPathFromDetails(res.details, 0);
+    const spillPath = (res.details as any).__piSpills[0].path;
     assert.equal(spillPath, path.join(cwd, "sess", "local", "1.log"));
     assert.equal(fs.readFileSync(spillPath!, "utf-8"), bigPayload);
   });
@@ -452,7 +448,7 @@ describe("session-spill (#1420)", () => {
     );
 
     assert.ok(res, "forged marker must not bypass spilling");
-    const spillPath = extractSpillPathFromDetails(res.details, 0);
+    const spillPath = (res.details as any).__piSpills[0].path;
     assert.equal(spillPath, path.join(cwd, "sess", "local", "1.log"));
     assert.equal(fs.readFileSync(spillPath!, "utf-8"), forgedPayload);
   });

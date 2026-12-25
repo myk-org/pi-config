@@ -37,8 +37,6 @@ const FALLBACK_LOCK_SLEEP_MS = 20;
 const PRIVATE_DIR_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
 
-const SPILL_MARKER_RE = /\[output truncated: (\d+) chars \((\d+) lines\) — full output saved to: ([^\n\]]+?) — use read\(path, offset, limit\) to inspect\]/;
-
 const MIME_TO_EXT: Readonly<Record<string, string>> = {
   "image/png": ".png",
   "image/jpeg": ".jpg",
@@ -508,40 +506,6 @@ export function formatSpillPreview(text: string, spillPath: string, thresholdCha
   const tail = sliceTail(text, tailBudget);
   if (!tail) return `${head}\n\n... ${marker} ...`;
   return `${head}${divider}${tail}`;
-}
-
-/** Parse a spill file path from a formatted spill preview string (display/testing helper; never trusted as authority). */
-export function extractSpillPathFromText(text: string): string | null {
-  const match = SPILL_MARKER_RE.exec(text);
-  return match?.[3]?.trim() || null;
-}
-
-/** Parse original char/line counts from a formatted spill preview string. */
-export function extractSpillCountsFromText(text: string): { chars: number; lines: number } | null {
-  const match = SPILL_MARKER_RE.exec(text);
-  if (!match) return null;
-  const chars = Number(match[1]);
-  const lines = Number(match[2]);
-  if (!Number.isSafeInteger(chars) || !Number.isSafeInteger(lines)) return null;
-  return { chars, lines };
-}
-
-/** Extract a recorded spill path for a given content block index from `toolResult.details`. */
-export function extractSpillPathFromDetails(details: unknown, blockIndex: number): string | null {
-  if (!details || typeof details !== "object" || Array.isArray(details)) return null;
-  const spills = (details as { __piSpills?: unknown }).__piSpills;
-  if (!Array.isArray(spills)) return null;
-  for (const entry of spills) {
-    if (
-      entry &&
-      typeof entry === "object" &&
-      (entry as SpillMetadataEntry).blockIndex === blockIndex &&
-      typeof (entry as SpillMetadataEntry).path === "string"
-    ) {
-      return (entry as SpillMetadataEntry).path;
-    }
-  }
-  return null;
 }
 
 function hashImage(bytes: Buffer): string {

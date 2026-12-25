@@ -855,6 +855,9 @@ export function streamVertexClaude(
 				} else if (event.type === "message_delta") {
 					if ((event.delta as any).stop_reason) {
 						output.stopReason = mapStopReason((event.delta as any).stop_reason);
+						if ((event.delta as any).stop_reason === "refusal") {
+							output.errorMessage = (event.delta as any).stop_details?.explanation || "The model refused to complete the request";
+						}
 					}
 					updateUsage(output.usage, event.usage as any, model);
 				}
@@ -865,7 +868,7 @@ export function streamVertexClaude(
 			}
 
 			if (output.stopReason === "aborted" || output.stopReason === "error") {
-				throw new Error("An unknown error occurred");
+				throw new Error(output.errorMessage || "An unknown error occurred");
 			}
 
 			stream.push({ type: "done", reason: output.stopReason as "stop" | "length" | "toolUse", message: output });

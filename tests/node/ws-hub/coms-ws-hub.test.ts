@@ -2,7 +2,7 @@
  * Real-contract integration tests for COMS & Confirmation bridge over `pi-ws-server` (#1891).
  *
  * Zero mocks: drives real `startPiWsServer({ port: 0 })`, real `createComsPeerRuntime`,
- * real `attachWsHubConfirmBridge` + `createParentConfirmBridgeUi`, and real `buildPodmanRunArgs`.
+ * real `createSubagentConfirmBridgeServer` + `createParentConfirmBridgeUi`, and real `buildPodmanRunArgs`.
  */
 
 import { afterEach, describe, it } from "node:test";
@@ -40,7 +40,7 @@ import { resetSessionBridge } from "../../../extensions/shared/session-bridge.ts
 import {
   CONFIRM_BRIDGE_URL_ENV,
   CONFIRM_BRIDGE_TOKEN_ENV,
-  attachWsHubConfirmBridge,
+  createSubagentConfirmBridgeServer,
   createParentConfirmBridgeUi,
 } from "../../../extensions/orchestrator/subagent-confirm-bridge.ts";
 import {
@@ -647,7 +647,8 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
         select: async (_title: string, opts: string[]) => opts[0],
       },
     };
-    attachWsHubConfirmBridge(parentClient, { events: new EventEmitter(), on() {} } as any, {
+    createSubagentConfirmBridgeServer({ events: new EventEmitter(), on() {} } as any, {
+      wsClient: parentClient,
       getLiveCtx: () => liveParentCtx,
       bridgedUi: { select: async (_ctx: any, _title: string, opts: string[]) => opts[0] } as any,
       parentEnv: {},

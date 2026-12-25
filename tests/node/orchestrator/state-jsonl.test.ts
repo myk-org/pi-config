@@ -4,19 +4,12 @@
  */
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { rmSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { spawn, execSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { JsonlStateStore, parseLastValidLine, SKIP_MUTATE, truncateJsonlFile, withFileLock } from "../../../extensions/orchestrator/state-jsonl.js";
-
-interface TestState {
-  counter: number;
-  name: string;
-  active: boolean;
-}
+import { parseLastValidLine, truncateJsonlFile, withFileLock } from "../../../extensions/orchestrator/state-jsonl.js";
 
 let tmpDir: string;
 
@@ -30,158 +23,11 @@ afterEach(() => {
 
 // ── 1. Basic read/write ──
 
-describe("JsonlStateStore basic operations", () => {
-  it("read returns null when file does not exist", () => {
-    const store = new JsonlStateStore<TestState>(join(tmpDir, "state.jsonl"));
-    assert.equal(store.read(), null);
-  });
-
-  it("write then read returns the written state", () => {
-    const store = new JsonlStateStore<TestState>(join(tmpDir, "state.jsonl"));
-    store.write({ counter: 1, name: "test", active: true });
-    const state = store.read();
-    assert.deepEqual(state, { counter: 1, name: "test", active: true });
-  });
-
-  it("multiple writes return the last state", () => {
-    const store = new JsonlStateStore<TestState>(join(tmpDir, "state.jsonl"));
-    store.write({ counter: 1, name: "first", active: true });
-    store.write({ counter: 2, name: "second", active: false });
-    store.write({ counter: 3, name: "third", active: true });
-    const state = store.read();
-    assert.deepEqual(state, { counter: 3, name: "third", active: true });
-  });
-
-  it("each write appends a line (not overwrite)", () => {
-    const filePath = join(tmpDir, "state.jsonl");
-    const store = new JsonlStateStore<TestState>(filePath);
-    store.write({ counter: 1, name: "a", active: true });
-    store.write({ counter: 2, name: "b", active: false });
-    const raw = readFileSync(filePath, "utf-8");
-    const lines = raw.split("\n").filter(l => l.trim());
-    assert.equal(lines.length, 2);
-  });
-
-  it("exists returns false when file does not exist", () => {
-    const store = new JsonlStateStore<TestState>(join(tmpDir, "nope.jsonl"));
-    assert.equal(store.exists(), false);
-  });
-
-  it("exists returns true after write", () => {
-    const store = new JsonlStateStore<TestState>(join(tmpDir, "state.jsonl"));
-    store.write({ counter: 1, name: "x", active: true });
-    assert.equal(store.exists(), true);
-  });
-
-  it("path getter returns the file path", () => {
-    const filePath = join(tmpDir, "my-state.jsonl");
-    const store = new JsonlStateStore<TestState>(filePath);
-    assert.equal(store.path, filePath);
-  });
-});
-
 // ── 2. Crash recovery ──
-
-describe("crash recovery (truncated/corrupt lines)", () => {
-  it("handles truncated last line by falling back to previous valid line", () => {
-    const filePath = join(tmpDir, "state.jsonl");
-    // Write a valid line, then a truncated one
-    writeFileSync(filePath, '{"counter":1,"name":"valid","active":true}\n');
-    appendFileSync(filePath, '{"counter":2,"name":"trun');
-    const store = new JsonlStateStore<TestState>(filePath);
-    const state = store.read();
-    assert.deepEqual(state, { counter: 1, name: "valid", active: true });
-  });
-
-  it("handles completely corrupt file by returning null", () => {
-    const filePath = join(tmpDir, "state.jsonl");
-    writeFileSync(filePath, "not json at all\nalso not json\n");
-    const store = new JsonlStateStore<TestState>(filePath);
-    assert.equal(store.read(), null);
-  });
-
-  it("handles empty file by returning null", () => {
-    const filePath = join(tmpDir, "state.jsonl");
-    writeFileSync(filePath, "");
-    const store = new JsonlStateStore<TestState>(filePath);
-    assert.equal(store.read(), null);
-  });
-
-  it("handles file with only whitespace by returning null", () => {
-    const filePath = join(tmpDir, "state.jsonl");
-    writeFileSync(filePath, "   \n  \n  ");
-    const store = new JsonlStateStore<TestState>(filePath);
-    assert.equal(store.read(), null);
-  });
-
-  it("recovers valid state from mix of valid and corrupt lines", () => {
-    const filePath = join(tmpDir, "state.jsonl");
-    writeFileSync(filePath, [
-      '{"counter":1,"name":"first","active":true}',
-      '{"counter":2,"name":"second","active":false}',
-      'corrupt line here',
-      '{"counter":3,"name":"th', // truncated
-    ].join("\n") + "\n");
-    const store = new JsonlStateStore<TestState>(filePath);
-    const state = store.read();
-    // Should return the last VALID line (counter:2), skipping corrupt and truncated
-    assert.deepEqual(state, { counter: 2, name: "second", active: false });
-  });
-});
 
 // ── 3. Compaction ──
 
-describe("compaction", () => {
-  it("compact rewrites file to single line", () => {
-    const filePath = join(tmpDir, "state.jsonl");
-    const store = new JsonlStateStore<TestState>(filePath);
-    for (let i = 0; i < 10; i++) {
-      store.write({ counter: i, name: `entry-${i}`, active: true });
-    }
-    const linesBefore = readFileSync(filePath, "utf-8").split("\n").filter(l => l.trim()).length;
-    assert.equal(linesBefore, 10);
-
-    store.compact();
-
-    const linesAfter = readFileSync(filePath, "utf-8").split("\n").filter(l => l.trim()).length;
-    assert.equal(linesAfter, 1);
-    const state = store.read();
-    assert.deepEqual(state, { counter: 9, name: "entry-9", active: true });
-  });
-
-  it("auto-compacts when threshold is reached", () => {
-    const filePath = join(tmpDir, "state.jsonl");
-    const store = new JsonlStateStore<TestState>(filePath, { compactThreshold: 5 });
-    for (let i = 0; i < 6; i++) {
-      store.write({ counter: i, name: `entry-${i}`, active: true });
-    }
-    // After 5+ lines, should have auto-compacted
-    const lines = readFileSync(filePath, "utf-8").split("\n").filter(l => l.trim()).length;
-    assert.ok(lines <= 2, `Expected <= 2 lines after compaction, got ${lines}`);
-    const state = store.read();
-    assert.equal(state?.counter, 5);
-  });
-
-  it("compact with no existing state is a no-op", () => {
-    const filePath = join(tmpDir, "state.jsonl");
-    const store = new JsonlStateStore<TestState>(filePath);
-    // Should not throw
-    store.compact();
-    assert.equal(store.exists(), false);
-  });
-});
-
 // ── 4. Directory creation ──
-
-describe("directory creation", () => {
-  it("creates parent directories on write", () => {
-    const filePath = join(tmpDir, "deep", "nested", "dir", "state.jsonl");
-    const store = new JsonlStateStore<TestState>(filePath);
-    store.write({ counter: 1, name: "deep", active: true });
-    assert.equal(store.exists(), true);
-    assert.deepEqual(store.read(), { counter: 1, name: "deep", active: true });
-  });
-});
 
 // ── 5. parseLastValidLine standalone ──
 
@@ -233,17 +79,6 @@ describe("parseLastValidLine", () => {
 });
 
 // ── 6. Multiple store instances for same file ──
-
-describe("multiple store instances", () => {
-  it("different instances reading same file see same state", () => {
-    const filePath = join(tmpDir, "shared.jsonl");
-    const store1 = new JsonlStateStore<TestState>(filePath);
-    const store2 = new JsonlStateStore<TestState>(filePath);
-    store1.write({ counter: 42, name: "shared", active: true });
-    const state = store2.read();
-    assert.deepEqual(state, { counter: 42, name: "shared", active: true });
-  });
-});
 
 // ── 7. JsonlAppendLog ──
 
@@ -366,124 +201,7 @@ describe("JsonlAppendLog seq persistence across instances", () => {
   });
 });
 
-describe("JsonlStateStore lineCount persistence across instances", () => {
-  it("new instance initializes lineCount from existing file", () => {
-    const filePath = join(tmpDir, "lc-persist.jsonl");
-    // compactThreshold = 5 — write 4 lines, then create new instance + write 1 more = compact
-    const store1 = new JsonlStateStore<TestState>(filePath, { compactThreshold: 5 });
-    for (let i = 0; i < 4; i++) {
-      store1.write({ counter: i, name: `entry-${i}`, active: true });
-    }
-    const linesBefore = readFileSync(filePath, "utf-8").split("\n").filter(l => l.trim()).length;
-    assert.equal(linesBefore, 4);
-
-    // New instance should know there are 4 lines already
-    const store2 = new JsonlStateStore<TestState>(filePath, { compactThreshold: 5 });
-    store2.write({ counter: 4, name: "entry-4", active: true });
-
-    // Should have compacted (4 existing + 1 new = 5 >= threshold)
-    const linesAfter = readFileSync(filePath, "utf-8").split("\n").filter(l => l.trim()).length;
-    assert.equal(linesAfter, 1, "Should have compacted after reaching threshold across instances");
-    assert.deepEqual(store2.read(), { counter: 4, name: "entry-4", active: true });
-  });
-});
-
-describe("JsonlStateStore.mutate — lock contention (Qodo round 2, PR #916)", () => {
-  it("preserves the latest state when a briefly-held lock releases", () => {
-    const dir = makeTempDir("jsonl-contention-");
-    try {
-      const file = path.join(dir, "state.jsonl");
-      const store = new JsonlStateStore<{ n: number }>(file);
-      store.write({ n: 1 });
-
-      // Hold the lock from a live child process for ~120ms, then release —
-      // mutate's backoff (25ms steps) must bridge the contention window.
-      const lockPath = file + ".wlock";
-      const holder = spawn("bash", [
-        "-c",
-        `echo $$ > ${JSON.stringify(lockPath)}; sleep 0.12; rm -f ${JSON.stringify(lockPath)}`,
-      ], { stdio: "ignore" });
-      // Give the holder a moment to actually create the lock file
-      const deadline = Date.now() + 2000;
-      while (!fs.existsSync(lockPath) && Date.now() < deadline) {
-        execSync("sleep 0.01");
-      }
-      assert.ok(fs.existsSync(lockPath), "lock file must exist before mutate");
-
-      const out = store.mutate((s) => {
-        s.n = (s.n ?? 0) + 1;
-      });
-      assert.equal(out?.n, 2, "mutate must apply on the latest state after contention");
-      try { holder.kill("SIGKILL"); } catch { /* already exited */ }
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("fails explicitly when the lock stays unavailable instead of appending a stale snapshot", () => {
-    const dir = makeTempDir("jsonl-lockfail-");
-    try {
-      const file = path.join(dir, "state.jsonl");
-      const store = new JsonlStateStore<{ n: number }>(file);
-      store.write({ n: 1 });
-
-      // A LIVE foreign pid holds the lock for longer than the retry window
-      // (~125ms of backoff + fast retry rounds), so mutate must throw.
-      const holder = spawn("bash", ["-c", "sleep 3"], { detached: false, stdio: "ignore" });
-      try {
-        fs.writeFileSync(file + ".wlock", String(holder.pid));
-
-        assert.throws(
-          () => store.mutate(() => {}),
-          /could not acquire lock/,
-          "mutate must throw after exhausting retries — never fall back to an unlocked RMW",
-        );
-        // And the held state must be untouched — no stale snapshot appended
-        const lines = fs.readFileSync(file, "utf-8").trim().split("\n");
-        assert.equal(lines.length, 1, "no extra state line may be appended by a failed mutate");
-      } finally {
-        holder.kill("SIGKILL");
-        try { fs.unlinkSync(file + ".wlock"); } catch { /* already gone */ }
-      }
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("skips appending a snapshot when the mutator returns SKIP_MUTATE (#1262)", () => {
-    const dir = makeTempDir("jsonl-skip-mutate-");
-    try {
-      const file = path.join(dir, "state.jsonl");
-      const store = new JsonlStateStore<{ n: number }>(file);
-      store.write({ n: 1 });
-      const linesBefore = fs.readFileSync(file, "utf-8").trim().split("\n").length;
-
-      const out = store.mutate(() => SKIP_MUTATE);
-      assert.deepEqual(out, { n: 1 });
-      const linesAfter = fs.readFileSync(file, "utf-8").trim().split("\n").length;
-      assert.equal(linesAfter, linesBefore, "SKIP_MUTATE must not append a duplicate line");
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-});
-
 describe("lazy lineCount & multi-line parseLastValidLine (#1227)", () => {
-  it("compacts at threshold even when write() is called without a prior read()", () => {
-    const dir = makeTempDir("jsonl-lazy-write-");
-    try {
-      const file = path.join(dir, "state.jsonl");
-      fs.writeFileSync(file, '{"n":1}\n{"n":2}\n');
-      const store = new JsonlStateStore<{ n: number }>(file, { compactThreshold: 3 });
-      store.write({ n: 3 });
-      const lines = fs.readFileSync(file, "utf-8").trim().split("\n");
-      assert.equal(lines.length, 1);
-      assert.deepEqual(JSON.parse(lines[0]), { n: 3 });
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   it("parses pretty-printed JSON with nested object lines via whole-file fallback", () => {
     const pretty = JSON.stringify({ items: [{ a: 1 }], count: 2 }, null, 2);
     assert.deepEqual(parseLastValidLine<{ items: Array<{ a: number }>; count: number }>(pretty), {
@@ -527,16 +245,4 @@ describe("lazy lineCount & multi-line parseLastValidLine (#1227)", () => {
     assert.equal(fs.existsSync(lockFile), false);
   });
 
-  it("compact returns without throwing when lock parent directory cannot be created", () => {
-    const dir = makeTempDir("jsonl-compact-blocked-");
-    try {
-      // A regular file blocks creating a child directory beneath it
-      const blocker = path.join(dir, "not-a-dir");
-      fs.writeFileSync(blocker, "file", "utf-8");
-      const store = new JsonlStateStore<{ n: number }>(path.join(blocker, "state.jsonl"));
-      assert.doesNotThrow(() => store.compact({ n: 1 }));
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
 });

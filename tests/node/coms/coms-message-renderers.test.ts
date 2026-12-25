@@ -28,7 +28,6 @@ import {
   COMS_PEER_JOINED_CUSTOM_TYPE,
   COMS_PEER_LEFT_CUSTOM_TYPE,
   COMS_RESPONSE_CUSTOM_TYPE,
-  detectMixedTurn,
   formatComsResponseContent,
   isComsInboundCustomType,
   type ComsInboundDetails,
@@ -47,24 +46,13 @@ const makeOptions = (expanded = false): CompactMessageRenderOptions => ({
 });
 
 describe("COMS customType detection & compact message renderers (#1454)", () => {
-  it("recognizes fixed & legacy inbound/response customTypes and mixed turns", () => {
+  it("recognizes fixed & legacy inbound/response customTypes", () => {
     assert.equal(isComsInboundCustomType(COMS_INBOUND_CUSTOM_TYPE), true);
     assert.equal(isComsInboundCustomType("from manager → worker @ /repo"), true);
     assert.equal(isComsInboundCustomType("steer from manager → worker @ /repo"), true);
     assert.equal(isComsInboundCustomType("coms-response"), false);
     assert.equal(isComsInboundCustomType(undefined), false);
 
-
-    assert.equal(detectMixedTurn([
-      { type: "message", message: { role: "user" } },
-      { type: "custom_message", customType: "from alpha → beta @ /repo", details: { msg_id: "m1" } },
-      { type: "message", message: { role: "assistant" } },
-    ], "m1", COMS_INBOUND_CUSTOM_TYPE), false);
-    assert.equal(detectMixedTurn([
-      { type: "custom_message", customType: "from alpha → beta @ /repo", details: { msg_id: "m1" } },
-      { type: "message", message: { role: "user" } },
-      { type: "message", message: { role: "assistant" } },
-    ], "m1", COMS_INBOUND_CUSTOM_TYPE), true);
   });
 
   it("registers all 4 renderers, renders collapsed/expanded lines within width, and strips ANSI/forged USER markers", () => {
