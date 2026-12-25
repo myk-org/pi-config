@@ -207,7 +207,7 @@ function walkExtensions(extensionsDir) {
   return { tsFiles, helperFiles };
 }
 
-function discoverExtensionEntrypoints(extensionsDir) {
+export function discoverExtensionEntrypoints(extensionsDir) {
   const entries = fs.readdirSync(extensionsDir, { withFileTypes: true });
   const extensions = [];
 
@@ -223,7 +223,10 @@ function discoverExtensionEntrypoints(extensionsDir) {
     }
   }
 
-  extensions.sort(compareCodeUnits);
+  // `session_start` runs in this order. `pitasks` binds its task RPC handlers there and `coms`
+  // lists the peer on the hub, so `pitasks` goes first: a listed peer can then take tasks (#2136).
+  const rank = (name) => (name === "pitasks" ? 0 : 1);
+  extensions.sort((a, b) => rank(a) - rank(b) || compareCodeUnits(a, b));
   if (extensions.length === 0) {
     throw new Error(`No extension entrypoints (<name>/index.ts) found under ${extensionsDir}`);
   }

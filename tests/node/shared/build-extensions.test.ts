@@ -7,7 +7,7 @@ import {
   VERSION as PI_CODING_AGENT_VERSION,
   discoverAndLoadExtensions,
 } from "@earendil-works/pi-coding-agent";
-import { buildExtensions } from "../../../scripts/build-extensions.mjs";
+import { buildExtensions, discoverExtensionEntrypoints } from "../../../scripts/build-extensions.mjs";
 import { resolveUiSourceDir } from "../../../extensions/shared/daemon-manager.js";
 import { resolvePackageRoot } from "../../../extensions/shared/package-root.js";
 import { resolveAsyncRunnerPath } from "../../../extensions/orchestrator/async-agents.js";
@@ -632,6 +632,15 @@ describe("buildExtensions — synthetic mini-repo fixtures (#2042)", () => {
 
     return { miniRepo, outDir };
   }
+
+  it("loads pitasks before coms, so a peer can take tasks as soon as it is listed (#2136)", () => {
+    const dir = makeTempDir("ext-order-");
+    for (const name of ["ws-hub", "coms", "pitasks", "acp"]) {
+      fs.mkdirSync(path.join(dir, name));
+      fs.writeFileSync(path.join(dir, name, "index.ts"), "");
+    }
+    assert.deepEqual(discoverExtensionEntrypoints(dir), ["pitasks", "acp", "coms", "ws-hub"]);
+  });
 
   it("rewrites relative .ts imports to .js without ?v query strings", async () => {
     const { miniRepo, outDir } = createMiniRepoFixture();

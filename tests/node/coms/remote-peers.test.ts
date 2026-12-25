@@ -25,6 +25,7 @@ import {
   type UpdateRemoteMachineInput,
 } from "../../../extensions/coms/coms-machines-ui.js";
 import {
+  REMOTE_COMMIT_MISSING_EXIT_CODE,
   buildRemotePodmanLaunchScript,
   checkRemoteMachinePeerLimit,
   formatRemotePeerBadge,
@@ -593,6 +594,134 @@ describe("isGitHubHttpsUrl & non-GitHub origin token isolation", () => {
     assert.ok(cloneCall, "expected git clone call");
     assert.match(cloneCall.stdinData, /export GIT_ASKPASS=/);
     assert.match(cloneCall.stdinData, /\*github\.com\*/);
+  });
+});
+
+describe("spawnRemoteSupervisedPeer cancel & commit pinning (#2136)", () => {
+  /** Runs a spawn; `onScript` sees every remote script and may change the exit code of its `wait`. */
+  async function runSpawn(
+    onScript: (script: string) => number | void,
+    overrides: Partial<SpawnRemotePeerArgs> = {},
+  ) {
+    const calls: CapturedRexCall[] = [];
+    const inner = makeRexRunner("/home/worker", calls);
+    const records: Array<Record<string, unknown>> = [];
+    const revoked: string[] = [];
+    let exitCode = 0;
+    const runRex: RexRunner = async (bin, args, opts) => {
+      const res = await inner(bin, args, opts);
+      if (args.includes("session.new_block")) exitCode = onScript(calls.at(-1)!.stdinData) ?? 0;
+      if (args.includes("wait")) return { exitCode, stdout: JSON.stringify({ exit_code: exitCode }), stderr: "" };
+      if (exitCode && args.includes("block.method") && (args.at(-1) ?? "").includes('"process"')) {
+        return { exitCode: 0, stdout: JSON.stringify({ last_exit: { exit_code: exitCode } }), stderr: "" };
+      }
+      return res;
+    };
+    const { deps, ...rest } = overrides;
+    const result = await spawnRemoteSupervisedPeer(
+      makeSpawnArgs(makeMachine(), "/home/worker", "https://github.com/org/repo.git", calls, {
+        remoteMachinesEnabled: true,
+        ...rest,
+        deps: {
+          rexDeps: { runRex },
+          revokeToken: async (_url, tokenId) => {
+            revoked.push(tokenId);
+            return true;
+          },
+          upsertSupervision: async (record) => {
+            records.push({ ...record });
+            return true;
+          },
+          ...deps,
+        },
+      }),
+    );
+    const scripts = calls.map((c) => c.stdinData);
+    return {
+      result,
+      records,
+      revoked,
+      launched: scripts.some((s) => s.includes("podman run -d")),
+      removedContainer: scripts.some((s) => s.startsWith("podman rm -f -- ")),
+      cleanup: scripts.at(-1) ?? "",
+      calls,
+    };
+  }
+
+  it("does nothing when the call is already cancelled", async () => {
+    const run = await runSpawn(() => {}, { signal: AbortSignal.abort() });
+    assert.equal(run.result.ok, false);
+    assert.match(run.result.message, /cancelled/);
+    assert.equal(run.calls.length, 0);
+    assert.deepEqual(run.revoked, []);
+  });
+
+  it("stops before launch when cancelled during the clone, and leaves another peer's files alone", async () => {
+    const ac = new AbortController();
+    const run = await runSpawn((script) => void (script.includes("git clone") && ac.abort()), { signal: ac.signal });
+    assert.equal(run.result.ok, false);
+    assert.match(run.result.message, /cancelled/);
+    assert.equal(run.launched, false);
+    assert.equal(run.removedContainer, false, "a container with this name is not ours before launch");
+    assert.deepEqual(run.revoked, ["tok_test_1"]);
+    assert.deepEqual(run.records, []);
+    // The directory is only removed when no container with this name exists.
+    assert.match(run.cleanup, /^podman inspect .*pi-peer-demo-worker1.* \|\| \{.*rm -rf/s);
+  });
+
+  it("stops before clone and launch when cancelled during the image build", async () => {
+    const ac = new AbortController();
+    let syncSignal: AbortSignal | undefined;
+    const run = await runSpawn(() => {}, {
+      signal: ac.signal,
+      deps: {
+        probeRemoteMachine: async (m) => ({ ...makeProbeOk(m), ok: false, backendOk: false, imagePresent: false, errors: ["image missing"] }),
+        syncRemotePodmanImage: async (m, opts) => {
+          syncSignal = opts?.signal;
+          ac.abort();
+          return { ok: false, alias: m.alias, targetImage: null, error: "stopped", durationMs: 1 };
+        },
+      },
+    });
+    assert.equal(syncSignal, ac.signal, "the build must be able to stop on cancel");
+    assert.equal(run.result.ok, false);
+    assert.match(run.result.message, /cancelled/);
+    assert.equal(run.calls.length, 0);
+  });
+
+  it("removes the container and retires the record when cancelled right after launch", async () => {
+    for (const when of ["launch", "record"] as const) {
+      const ac = new AbortController();
+      const records: Array<Record<string, unknown>> = [];
+      const run = await runSpawn(
+        (script) => void (when === "launch" && script.includes("podman run -d") && ac.abort()),
+        {
+          signal: ac.signal,
+          deps: {
+            upsertSupervision: async (record) => {
+              records.push({ ...record });
+              if (when === "record") ac.abort();
+              return true;
+            },
+          },
+        },
+      );
+      assert.equal(run.result.ok, false, when);
+      assert.match(run.result.message, /cancelled/);
+      assert.equal(run.launched, true);
+      assert.equal(run.removedContainer, true);
+      assert.deepEqual(run.revoked, ["tok_test_1"]);
+      assert.equal(records.length, when === "record" ? 2 : 0);
+      if (when === "record") assert.ok(records[1]!.stoppedAt, "the hub record must not stay active");
+    }
+  });
+
+  it("says to push the branch when origin does not have the commit", async () => {
+    const run = await runSpawn((script) => (script.includes("git clone") ? REMOTE_COMMIT_MISSING_EXIT_CODE : 0));
+    assert.equal(run.result.ok, false);
+    assert.equal(run.launched, false);
+    assert.match(run.result.message, /deadbeef.*not on origin.*Push branch "main"/s);
+    assert.doesNotMatch(run.result.message, /rex server install/);
   });
 });
 

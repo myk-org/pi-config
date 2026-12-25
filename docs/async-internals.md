@@ -251,8 +251,10 @@ of parallel non-`fireAndForget` async completions into a single `async-agent-res
 ## Cross-Extension Lifecycle Hooks
 
 Multiple extensions subscribe independently to `agent_end`, `turn_end`, and
-`session_shutdown`. Extension load order is not guaranteed (in practice alphabetical
-by directory, so `extensions/coms/` loads before `extensions/orchestrator/`); within
+`session_shutdown`. Extensions load alphabetically by directory (so `extensions/coms/`
+loads before `extensions/orchestrator/`), except `extensions/pitasks/`, which loads first:
+its `session_start` binds the task RPC handlers that must exist before `coms` lists the peer
+(`discoverExtensionEntrypoints()` in `scripts/build-extensions.mjs`, #2136). Within
 `extensions/orchestrator/`, handlers run in `index.ts` registration order. Handlers
 that finalize state or queue `followUp` turns must coordinate across extensions
 instead of assuming sole ownership.
