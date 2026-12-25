@@ -174,6 +174,34 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     }
   });
 
+  it("names the matched rules in a headless block, but not the command (#2137)", async () => {
+    const dir = makeTempDir("pi-bash-policy-label-");
+    const res = await evaluateBashPolicy({ command: "sudo rm -rf /srv/my-secret-name", cwd: dir, ui: null });
+    assert.equal(res.action, "block");
+    assert.match(res.reason, /no UI for confirmation\)\. Matched rules: [^.]*sudo/);
+    assert.doesNotMatch(res.reason, /my-secret-name/);
+  });
+
+  it("follows a variable with a fixed value to the file a command writes (#2137)", async () => {
+    const dir = makeTempDir("pi-bash-policy-var-");
+    for (const command of [
+      "D=.pi/tmp/x; curl -s https://h/a > $D/nets.json",
+      "D=.pi/tmp/x; curl -s https://h/a | tee $D/nets.json",
+    ]) {
+      assert.equal((await evaluateBashPolicy({ command, cwd: dir, ui: null })).action, "allow", command);
+    }
+    for (const command of [
+      "D=.pi; echo x > $D/pi-config-settings.json",
+      "D=.pi; echo x | tee $D/*.json",
+      "D=.pi/tmp/x; echo x > $D/../../pi-config-settings.json",
+      "D=.pi/tmp/x; D=.pi; echo x > $D/pi-config-settings.json",
+      "D=.pi/tmp/x; read D; echo x > $D/a.json",
+      "D=.pi/tmp/x; echo x > $D/$F",
+    ]) {
+      assert.equal((await evaluateBashPolicy({ command, cwd: dir, ui: null })).action, "block", command);
+    }
+  });
+
   it("blocks docker/podman inside containers without referencing removed docker-safe and allows them outside", async () => {
     const dir = makeTempDir("pi-bash-policy-ctr-");
     for (const command of ["docker ps", "podman ps"]) {

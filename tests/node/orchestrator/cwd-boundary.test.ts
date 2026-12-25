@@ -3172,3 +3172,74 @@ describe("Pi 1.11.0 @-prefix and Unicode-space path handling in evaluateCwdBound
     }
   });
 });
+
+describe("scanBashOutsideCwdTargets false positives (#2137)", () => {
+  /** What the guard reports for `command` in a repo with `~/.pi/` allowlisted. */
+  function reported(command: string): string[] {
+    const { home, repo } = setupSandbox();
+    const { targets, unresolved } = scanBashOutsideCwdTargets(command, repo, repo, home, { HOME: home });
+    const allowed = [join(home, ".pi"), repo];
+    return [
+      ...targets.map((t) => t.path).filter((p) => !allowed.some((dir) => p === dir || p.startsWith(`${dir}/`))),
+      ...unresolved.map((u) => u.reason),
+    ];
+  }
+
+  for (const command of [
+    "exec 3<>/dev/tcp/192.0.2.10/22",
+    "exec 3<>/dev/udp/192.0.2.10/53",
+    'g(){ curl -s "https://h$1"; }; g /api/s/default/x',
+    'for k in a b; do echo "a/$k"; done',
+    'for k in a b; do printf "%s\\n" "a/$k"; done',
+    "for k in a b; do echo a/$k; done",
+    "for d in x y; do ls ~/.pi/logs/$d; done",
+    "ssh u@h 'ls; cd /workspace'",
+    "ssh u@h 'cd /workspace && ls'",
+    `for p in '/mnt/' 'abc'; do echo "$p: $(git grep -n -E "$p" -- tests | wc -l) lines"; done`,
+  ]) {
+    it(`allows: ${command}`, () => assert.deepEqual(reported(command), []));
+  }
+
+  for (const command of [
+    "cat /etc/shadow",
+    "echo x > /etc/foo",
+    "echo x > $FOO/bar",
+    "for d in ../../x; do cat ~/.pi/logs/$d; done",
+    'for k in a b; do echo hi > "/x/$k"; done',
+    "for d in $(ls); do cat ~/.pi/logs/$d; done",
+    'ssh u@h "ls"; cat /etc/shadow',
+    'ssh u@h "ls" > /etc/foo',
+    'ssh u@h "echo $(cat /etc/shadow)"',
+    'g(){ cat "$1"; }; g /etc/shadow',
+    'g(){ curl -s -o "$1" "https://h$1"; }; g /etc/shadow',
+    "cat /dev/tcp/192.0.2.10/22",
+    "echo x > /dev/tcp/../../etc/foo",
+    "sh -c 'echo x > /dev/tcp/192.0.2.10/22'",
+    `for p in '/mnt/' 'abc'; do echo "$p: $(cat /etc/shadow)"; done`,
+    'for p in /etc/shadow; do cat "$p"; done',
+    'for p in /etc/shadow; do :; done; cat "$p"',
+    "for p in /etc/shadow; do echo hi > $p; done",
+    "for p in /etc/shadow $X; do echo $p; done",
+    "cat $(for p in /etc/shadow; do echo $p; done)",
+    'g(){ cat "$p"; }; for p in /etc/shadow; do g; done',
+    'for p in /etc/shadow; do echo "done"; cat "$p"; done',
+    'for p in /etc/shadow; do cat "${p}"; done',
+    'for p in /etc/shad; do cat "${p}ow"; done',
+    'for p in /etc/shadow; do bash -c "cat $p"; done',
+    'for p in /etc/shadow; do cat < "$p"; done',
+    'for p in /etc/shadow; do x="$p"; cat "$x"; done',
+    'for p in /etc/shadow; do for q in "$p"; do cat "$q"; done; done',
+    'for p in /etc/shadow; do set -- "$p"; cat "$1"; done',
+    'for p in /etc/shadow; do cat "$(echo "$p")"; done',
+    'for p in /etc/shadow; do while read l; do echo $l; done < "$p"; done',
+    'for p in /etc/shadow; do cat <<< x "$p"; done',
+    'for p in /etc/shadow; do echo "$p" > list; done; xargs cat < list',
+    'for p in /etc/shadow; do echo "$p" | tee list; done; xargs cat < list',
+    'for p in /etc/shadow; do g(){ cat "$p"; }; g; done',
+    "for p in /etc; do cd $p; cat shadow; done",
+    "for f in /etc/shadow; do echo $f; done | xargs cat",
+    "for f in a; do echo 'cat /etc/shadow'; done | sh",
+  ]) {
+    it(`still blocks: ${command}`, () => assert.notDeepEqual(reported(command), []));
+  }
+});

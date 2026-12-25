@@ -37,6 +37,7 @@ import { resolvePackageRoot } from "../shared/package-root.js";
 import {
   extractCommandSubstitutionsWithOffsets,
   findBalancedCommandSubstEnd,
+  isShellVarSetOnce,
   preprocessAnsiCQuotes,
   projectSettingsTrust,
   resolveEffectiveCwd,
@@ -1528,6 +1529,8 @@ const REDIR_ATTACHED_RE = /^[0-9]*(?:<>|>>|>\|?|<|&>>?)(.+)$/;
 const HEREDOC_OR_HERESTRING_OP_ONLY_RE = /^[0-9]*(?:<<-?|<<<)$/;
 const HEREDOC_OR_HERESTRING_ATTACHED_RE = /^[0-9]*(?:<<-?|<<<).+$/;
 const NESTED_SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
+/** Bash opens a network socket for these, but only as a redirect target; elsewhere they are paths. */
+const BASH_SOCKET_RE = /^\/dev\/(?:tcp|udp)\/(?!\.{1,2}\/)[^/]+\/(?!\.{1,2}$)[^/]+$/;
 
 export interface BashBoundaryTarget {
   path: string;
@@ -1657,8 +1660,8 @@ function looksLikePathToken(token: string): boolean {
   return token.includes("/") && !/^[A-Za-z0-9_.-]+=[A-Za-z0-9_.-]+$/.test(token);
 }
 
-function extractNestedShellBodies(tokens: string[]): string[] {
-  const bodies: string[] = [];
+function extractNestedShellBodies(tokens: string[]): Array<{ shell: string; body: string }> {
+  const bodies: Array<{ shell: string; body: string }> = [];
   for (let i = 0; i < tokens.length; i++) {
     const base = tokens[i]!.split("/").pop() ?? "";
     if (!NESTED_SHELLS.has(base)) continue;
@@ -1667,13 +1670,13 @@ function extractNestedShellBodies(tokens: string[]): string[] {
       if (tok === "--") break;
       if (/^-[a-zA-Z]*c$/.test(tok) && j + 1 < tokens.length) {
         const body = stripOuterQuotes(tokens[j + 1]!);
-        if (body) bodies.push(body);
+        if (body) bodies.push({ shell: base, body });
         break;
       }
       const attached = /^-[a-zA-Z]*c(.+)$/.exec(tok);
       if (attached) {
         const body = stripOuterQuotes(attached[1]!);
-        if (body) bodies.push(body);
+        if (body) bodies.push({ shell: base, body });
         break;
       }
     }
@@ -2517,8 +2520,10 @@ function expandTokenParts(
  *   like U+0001 in filenames are preserved verbatim (#1780).
  * - Leaves single-quoted spans strictly `"literal"`.
  * - Captures `hasUnquotedGlob` before quote delimiters are stripped.
+ * - Ends a word at an unquoted redirect like Bash does (`x>/etc/f` is `x` and `>/etc/f`), except
+ *   where `isArithmetic` says `<`/`>` is a comparison.
  */
-function tokenizeBashForCwdScan(text: string): ScannedBashToken[] {
+function tokenizeBashForCwdScan(text: string, isArithmetic?: (offset: number) => boolean): ScannedBashToken[] {
   const tokens: ScannedBashToken[] = [];
   let current = "";
   let parts: TokenPart[] = [];
@@ -2605,6 +2610,19 @@ function tokenizeBashForCwdScan(text: string): ScannedBashToken[] {
       has = false;
       hasUnquotedGlob = false;
       continue;
+    }
+    if (
+      (ch === "<" || ch === ">") &&
+      has &&
+      text[i + 1] !== "(" &&
+      !/^(?:\d*|&)[<>]*[&|]?$/.test(current) &&
+      current.lastIndexOf("${") <= current.lastIndexOf("}") &&
+      !isArithmetic?.(i)
+    ) {
+      tokens.push({ text: current, parts, hasUnquotedGlob });
+      current = "";
+      parts = [];
+      hasUnquotedGlob = false;
     }
     if (ch === "*" || ch === "?" || ch === "[" || (ch === "{" && text[i - 1] !== "$")) {
       hasUnquotedGlob = true;
@@ -3341,6 +3359,172 @@ function parentDirHasNoEscapingSymlinks(
   return true;
 }
 
+const CONTROL_OPEN_KEYWORDS = new Set(["if", "for", "while", "until", "select", "case", "{"]);
+const CONTROL_MID_KEYWORDS = new Set(["then", "elif", "else", "do"]);
+const CONTROL_CLOSE_KEYWORDS = new Set(["fi", "done", "esac", "}"]);
+/** Keywords followed by words rather than by a command. */
+const WORD_LIST_KEYWORDS = new Set(["for", "select", "case"]);
+
+/** Reserved words only count when written plainly: `\\if` and `"if"` are ordinary command names. */
+function isPlainWord(tok: ScannedBashToken): boolean {
+  return tok.parts.every((p) => p.unquoted && p.kind === "expand");
+}
+
+/** Every combination of loop values costs a scan; loops past this stay dynamic (fail closed). */
+const MAX_LOOP_COMBINATIONS = 32;
+/** No spaces, globs or `$` (an unquoted use would expand them), no leading `-`, no `~user`. */
+const STATIC_LOOP_VALUE_RE = /^(?:~(?=\/|$)|[A-Za-z0-9_./])[A-Za-z0-9_./@%+,-]*$/;
+
+/** `for NAME in a b` loops with a literal list whose variable nothing else in `command` can set. */
+function collectStaticLoops(
+  command: string,
+  segments: readonly { text: string }[],
+  isInherited: (name: string) => boolean,
+): Map<string, string[]> {
+  const loops = new Map<string, string[]>();
+  let combinations = 1;
+  for (const seg of segments) {
+    const toks = tokenizeBashForCwdScan(seg.text);
+    const forIdx = toks.findIndex((t) => t.text === "for" && isPlainWord(t));
+    if (forIdx === -1 || toks[forIdx + 2]?.text !== "in") continue;
+    const isKeyword = (t: ScannedBashToken): boolean =>
+      isPlainWord(t) &&
+      (t.text === "!" ||
+        CONTROL_OPEN_KEYWORDS.has(t.text) ||
+        CONTROL_MID_KEYWORDS.has(t.text) ||
+        CONTROL_CLOSE_KEYWORDS.has(t.text));
+    if (!toks.slice(0, forIdx).every(isKeyword)) continue;
+    const name = toks[forIdx + 1]!.text;
+    const values = toks.slice(forIdx + 3);
+    if (
+      !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ||
+      values.length === 0 ||
+      values.some((v) => v.hasUnquotedGlob || !STATIC_LOOP_VALUE_RE.test(v.text)) ||
+      combinations * values.length > MAX_LOOP_COMBINATIONS ||
+      isInherited(name) ||
+      !isShellVarSetOnce(command, name)
+    ) {
+      continue;
+    }
+    combinations *= values.length;
+    loops.set(name, values.map((v) => v.text));
+  }
+  return loops;
+}
+
+/**
+ * True when the value of loop variable `name` cannot leave its loop: nothing before the header or
+ * after the first `done` mentions it, and the body neither assigns it on nor writes any file.
+ */
+function isLoopVarConfined(command: string, headerStart: number, headerLength: number, name: string): boolean {
+  const rest = command.slice(headerStart + headerLength);
+  const doneAt = rest.search(/\bdone\b/);
+  if (doneAt === -1) return false;
+  const body = rest.slice(0, doneAt).replace(/[0-9&]?>\s*(?:\/dev\/null\b|&[0-9])/g, "");
+  if (/>|\btee\b/.test(body) || new RegExp(`=[^\\s;]*\\$\\{?${name}(?!\\w)`).test(body)) return false;
+  const outside = `${command.slice(0, headerStart)}\n${rest.slice(doneAt)}`;
+  return !new RegExp(`(?<!\\w)${name}(?!\\w)`).test(outside);
+}
+
+/** Names `command` defines as shell functions; they no longer mean the external command. */
+function collectFunctionNames(command: string): Set<string> {
+  const names = new Set<string>();
+  const re = /(?<![^\s;&|(){}])(?:function\s+([^\s;&|(){}<>]+)|([^\s;&|(){}<>$=]+)\s*\(\s*\))/g;
+  for (const m of stripAllQuotedRegions(command).matchAll(re)) names.add(m[1] ?? m[2]!);
+  return names;
+}
+
+/** `$1`, `$@`, `${1#x}`, `${!x}`, `$_`: anything that can yield a function argument. */
+const ARGUMENT_REF_RE = /\$(?:[0-9@*#!_-]|\{(?![A-Za-z]))/;
+const REDEFINES_COMMANDS_RE =
+  /\b(?:eval|source|alias|unset|enable|hash|trap|shopt|IFS|PATH)\b|BASH|(?:^|[;&|({\n])[ \t]*\.\s/;
+
+/**
+ * True when the function whose `NAME()` header ends at `bodyFrom` is defined exactly once, always,
+ * in this shell, and passes its arguments only to `curl`/`wget` inside `"https://host$1"` words, so
+ * a call's operands are URL text and never files. Any construct not understood here returns false.
+ */
+function usesArgumentsOnlyInUrls(
+  command: string,
+  headerStart: number,
+  bodyFrom: number,
+  name: string,
+  functionNames: ReadonlySet<string>,
+): boolean {
+  const before = command.slice(0, headerStart);
+  if (/\b(?:if|case|while|until|for|select|function|coproc)\b/.test(before)) return false;
+  if (!/^\s*$|;\s*$|[^&|\\\s][ \t]*\n\s*$/.test(before)) return false;
+
+  const plain = command.replace(/\\\r?\n|["'\\]/g, "");
+  if (REDEFINES_COMMANDS_RE.test(plain)) return false;
+  const definitions = plain.match(
+    new RegExp(`\\bfunction\\s+${name}(?![\\w-])|(?<![\\w-])${name}\\s*\\(\\s*\\)`, "g"),
+  );
+  if (definitions?.length !== 1) return false;
+
+  const open = /^\s*\{(?=\s)/.exec(command.slice(bodyFrom));
+  if (!open) return false;
+  const start = bodyFrom + open[0].length;
+  const masked = stripAllQuotedRegions(command);
+  const end = masked.indexOf("}", start);
+  const body = command.slice(start, end);
+  const maskedBody = masked.slice(start, end);
+  if (
+    end === -1 ||
+    !/[;&\n]\s*$/.test(maskedBody) ||
+    /[(){]/.test(maskedBody) ||
+    /`|\$\(/.test(body) ||
+    /\b(?:for|select|set|shift|getopts)\b/.test(body.replace(/["'\\]/g, "")) ||
+    !/^[ \t]*(?:[;\n]|$)/.test(command.slice(end + 1))
+  ) {
+    return false;
+  }
+  return unquotedSegments(body, { doubleQuoteEscapes: true }).every((seg) => {
+    const toks = tokenizeBashForCwdScan(seg.text);
+    const fetches = (toks[0]?.text === "curl" || toks[0]?.text === "wget") && !functionNames.has(toks[0].text);
+    return toks.every((tok) => {
+      const expanded = tok.parts.filter((p) => p.kind === "expand").map((p) => p.text).join("\u0000");
+      if (!ARGUMENT_REF_RE.test(expanded)) return true;
+      return (
+        fetches &&
+        /^https?:\/\/[A-Za-z0-9$]/.test(tok.text) &&
+        !ARGUMENT_REF_RE.test(expanded.replace(/\$(?:[0-9]|\{[0-9]\})/g, ""))
+      );
+    });
+  });
+}
+
+/** True when a pipeline stage runs its stdin: `sh`, `bash -s`, `source /dev/stdin`, `xargs cmd`. */
+function runsStdinAsCode(segText: string): boolean {
+  const tokens = tokenize(segText);
+  if (tokens.some((t) => /(?:^|\/)(?:xargs|parallel)$/.test(t))) return true;
+  const resolved = resolveWriteSegmentCommand(tokens);
+  if (!resolved || !(NESTED_SHELLS.has(resolved.word) || resolved.word === "source" || resolved.word === ".")) {
+    return false;
+  }
+  for (let i = resolved.idx + 1; i < resolved.tokens.length; i++) {
+    const tok = resolved.tokens[i]!;
+    if (REDIR_OP_ONLY_RE.test(tok) || /^(?:[-+]o|--rcfile|--init-file)$/.test(tok)) {
+      i++;
+      continue;
+    }
+    if (REDIR_ATTACHED_RE.test(tok)) continue;
+    if (/^-[a-zA-Z]*s[a-zA-Z]*$/.test(tok) || /^(?:-|\/dev\/stdin|\/dev\/fd\/0)$/.test(tok)) return true;
+    if (/^[-+]/.test(tok) && !/^-[a-zA-Z]*c/.test(tok)) continue;
+    return false;
+  }
+  return true;
+}
+
+interface BashScanScope {
+  /** Value of each statically listed loop variable for this pass. */
+  loopValues?: ReadonlyMap<string, string>;
+  /** Shell functions the enclosing script defines. */
+  functionNames?: ReadonlySet<string>;
+  /** The enclosing script reads this one's output, as in `$(...)`. */
+  isOutputCaptured?: boolean;
+}
+
 export function scanBashOutsideCwdTargets(
   rawCommand: string,
   sessionCwd: string,
@@ -3352,6 +3536,7 @@ export function scanBashOutsideCwdTargets(
   parentDynamicVars?: ReadonlySet<string>,
   parentSafeDigitVars?: ReadonlySet<string>,
   parentSafeForeignExecVars?: ReadonlyMap<string, ForeignExecSpec>,
+  scope: BashScanScope = {},
 ): BashBoundaryScanResult {
   const targetMap = new Map<string, { isDirectoryHint: boolean; readExecOnly: boolean; allowBundledAsset: boolean }>();
   const unresolved: Array<{ raw: string; reason: string }> = [];
@@ -3416,7 +3601,83 @@ export function scanBashOutsideCwdTargets(
     vars.set("PWD", sessionCwd);
   }
 
-  const mergeNestedScan = (inner: string, nestedCwd: string, forceMutating = false) => {
+  const segments = unquotedSegments(command, {
+    doubleQuoteEscapes: true,
+    preserveCommandSubstitutions: true,
+  });
+
+  // Scan once per combination of literal loop values, so each path is checked as it really expands.
+  if (!scope.loopValues && depth <= 1) {
+    const loops = collectStaticLoops(withoutComments, segments, (name) => vars.has(name) || dynamicVars.has(name));
+    if (loops.size > 0) {
+      let combos: Array<Map<string, string>> = [new Map()];
+      for (const [name, values] of loops) {
+        combos = combos.flatMap((combo) => values.map((value) => new Map(combo).set(name, value)));
+      }
+      const seenUnresolved = new Set<string>();
+      for (const loopValues of combos) {
+        const pass = scanBashOutsideCwdTargets(
+          rawCommand,
+          sessionCwd,
+          boundaryRoot,
+          homeDir,
+          env,
+          parentVars,
+          depth,
+          parentDynamicVars,
+          parentSafeDigitVars,
+          parentSafeForeignExecVars,
+          { ...scope, loopValues },
+        );
+        for (const t of pass.targets) recordTarget(t.path, t.isDirectoryHint, t.readExecOnly, t.allowBundledAsset);
+        for (const u of pass.unresolved) {
+          if (seenUnresolved.has(u.reason)) continue;
+          seenUnresolved.add(u.reason);
+          unresolved.push(u);
+        }
+      }
+      return { targets: [...targetMap].map(([path, meta]) => ({ path, ...meta })), unresolved };
+    }
+  }
+
+  const functionNames = new Set([...(scope.functionNames ?? []), ...collectFunctionNames(command)]);
+  const urlOnlyFunctions = new Set<string>();
+
+  const arithmeticSpans: Array<[number, number]> = [];
+  if (command.includes("((")) {
+    const masked = stripAllQuotedRegions(command);
+    for (let i = masked.indexOf("(("); i !== -1; i = masked.indexOf("((", i + 1)) {
+      const end = findBalancedCommandSubstEnd(masked, i);
+      // `((a); b)` is two nested subshells, not arithmetic.
+      if (end !== -1 && findBalancedCommandSubstEnd(masked, i + 1) === end - 1) arithmeticSpans.push([i, end]);
+    }
+  }
+
+  const isPrecededByPipe = (start: number): boolean =>
+    start > 0 &&
+    ((command[start - 1] === "|" && command[start - 2] !== "|") ||
+      (start >= 2 && command.slice(start - 2, start) === "|&"));
+
+  /** True when text printed by segment `idx` may be piped to a stage that `consumes` it. */
+  const isPrintedTextPipedTo = (
+    consumes: (segText: string) => boolean,
+    idx: number,
+    insideCompound: boolean,
+  ): boolean => {
+    let fed = false;
+    for (let j = idx + 1; j < segments.length; j++) {
+      if (isPrecededByPipe(segments[j]!.start) && (j === idx + 1 || insideCompound)) fed = true;
+      if (fed && consumes(segments[j]!.text)) return true;
+    }
+    return false;
+  };
+
+  const mergeNestedScan = (
+    inner: string,
+    nestedCwd: string,
+    forceMutating = false,
+    isOutputCaptured = false,
+  ) => {
     if (!inner.trim()) return;
     const nested = scanBashOutsideCwdTargets(
       inner,
@@ -3429,6 +3690,7 @@ export function scanBashOutsideCwdTargets(
       new Set(dynamicVars),
       forceMutating ? undefined : new Set(safeDigitVars),
       forceMutating ? undefined : new Map(safeForeignExecVars),
+      { functionNames, isOutputCaptured },
     );
     for (const t of nested.targets) {
       recordTarget(
@@ -3441,6 +3703,14 @@ export function scanBashOutsideCwdTargets(
     unresolved.push(...nested.unresolved);
   };
 
+  // Inline shell code fails closed: it never exempts skill paths.
+  const mergeShellBody = (shell: string, body: string, nestedCwd: string) => {
+    if (shell !== "bash" && /\/dev\/(?:tcp|udp)\//.test(body)) {
+      unresolved.push({ raw: body.slice(0, 80), reason: `/dev/tcp and /dev/udp are ordinary paths in ${shell}` });
+    }
+    mergeNestedScan(body, nestedCwd, true);
+  };
+
   const commandSubs =
     command.includes("$(") || command.includes("`") || command.includes("<(") || command.includes(">(")
       ? extractCommandSubstitutionsWithOffsets(command, true)
@@ -3450,14 +3720,14 @@ export function scanBashOutsideCwdTargets(
 
   const flushNestedUpTo = (offset: number, nestedCwd: string) => {
     while (nextSubIdx < commandSubs.length && commandSubs[nextSubIdx]!.offset <= offset) {
-      mergeNestedScan(commandSubs[nextSubIdx]!.text, nestedCwd, false);
+      mergeNestedScan(commandSubs[nextSubIdx]!.text, nestedCwd, false, true);
       nextSubIdx++;
     }
     while (nextHeredocIdx < heredocs.length && heredocs[nextHeredocIdx]!.strippedOffset <= offset) {
       const h = heredocs[nextHeredocIdx]!;
       nextHeredocIdx++;
       for (const sub of h.expandedSubs) {
-        mergeNestedScan(sub, nestedCwd, false);
+        mergeNestedScan(sub, nestedCwd, false, true);
       }
       const shellName = openerInvokesShell(h.openerLine, h.openerCol);
       if (shellName) {
@@ -3466,37 +3736,42 @@ export function scanBashOutsideCwdTargets(
           bodyLength: h.body.length,
           expand: h.expand,
         });
-        // Inline shell heredocs fail closed (never exempt skill paths inside inline shell code).
-        mergeNestedScan(h.body, nestedCwd, true);
+        mergeShellBody(shellName, h.body, nestedCwd);
       }
     }
   };
 
-  const CONTROL_OPEN_KEYWORDS = new Set(["if", "for", "while", "until", "select", "case", "{"]);
-  const CONTROL_MID_KEYWORDS = new Set(["then", "elif", "else", "do"]);
-  const CONTROL_CLOSE_KEYWORDS = new Set(["fi", "done", "esac", "}"]);
   let controlDepth = 0;
+  const openStaticLoops: Array<{ name: string; controlDepth: number }> = [];
 
-  for (const seg of unquotedSegments(command, {
-    doubleQuoteEscapes: true,
-    preserveCommandSubstitutions: true,
-  })) {
+  for (const [segIdx, seg] of segments.entries()) {
     if (running.length > seg.depth + 1) running.length = seg.depth + 1;
     while (running.length <= seg.depth) running.push(running[running.length - 1]!);
 
     const curCwd = running[seg.depth]!;
-    const scannedTokens = tokenizeBashForCwdScan(seg.text);
+    const scannedTokens = tokenizeBashForCwdScan(seg.text, (offset) =>
+      arithmeticSpans.some(([from, to]) => seg.start + offset > from && seg.start + offset < to),
+    );
 
-    const precededByPipe =
-      seg.start > 0 &&
-      ((command[seg.start - 1] === "|" && command[seg.start - 2] !== "|") ||
-        (seg.start >= 2 && command.slice(seg.start - 2, seg.start) === "|&"));
+    const precededByPipe = isPrecededByPipe(seg.start);
+
+    const functionHeader = /^\s*(?:function\s+)?([A-Za-z_][\w-]*)\s*\(\s*$/.exec(seg.text);
+    if (
+      functionHeader &&
+      seg.depth === 1 &&
+      controlDepth === 0 &&
+      heredocs.length === 0 &&
+      usesArgumentsOnlyInUrls(command, seg.start, seg.start + seg.text.length + 1, functionHeader[1]!, functionNames)
+    ) {
+      urlOnlyFunctions.add(functionHeader[1]!);
+    }
+    let isStaticLoopHeader = false;
     let leadingIdx = 0;
     let segHasControlKeyword = false;
     let segHasCaseKeyword = false;
     while (leadingIdx < scannedTokens.length) {
       const t = scannedTokens[leadingIdx]!;
-      if (!t.parts.every((p) => p.unquoted)) break;
+      if (!isPlainWord(t)) break;
       const word = t.text;
       if (word === "!") {
         segHasControlKeyword = true;
@@ -3505,6 +3780,12 @@ export function scanBashOutsideCwdTargets(
       }
       if (CONTROL_CLOSE_KEYWORDS.has(word)) {
         controlDepth = Math.max(0, controlDepth - 1);
+        // Past `done` the variable may be unset (the loop could have run in a subshell).
+        while (openStaticLoops.length > 0 && controlDepth < openStaticLoops[openStaticLoops.length - 1]!.controlDepth) {
+          const { name } = openStaticLoops.pop()!;
+          vars.delete(name);
+          dynamicVars.add(name);
+        }
         segHasControlKeyword = true;
         leadingIdx++;
         continue;
@@ -3518,8 +3799,16 @@ export function scanBashOutsideCwdTargets(
           if (loopVarTok && loopVarTok.parts.every((p) => p.unquoted) && /^[A-Za-z_][A-Za-z0-9_]*$/.test(loopVarTok.text)) {
             safeDigitVars.delete(loopVarTok.text);
             safeForeignExecVars.delete(loopVarTok.text);
-            vars.delete(loopVarTok.text);
-            dynamicVars.add(loopVarTok.text);
+            const loopValue = word === "for" ? scope.loopValues?.get(loopVarTok.text) : undefined;
+            if (loopValue !== undefined) {
+              vars.set(loopVarTok.text, loopValue);
+              dynamicVars.delete(loopVarTok.text);
+              openStaticLoops.push({ name: loopVarTok.text, controlDepth });
+              isStaticLoopHeader = isLoopVarConfined(command, seg.start, seg.text.length, loopVarTok.text);
+            } else {
+              vars.delete(loopVarTok.text);
+              dynamicVars.add(loopVarTok.text);
+            }
           }
         }
         leadingIdx++;
@@ -3643,7 +3932,19 @@ export function scanBashOutsideCwdTargets(
     // 1. Track cd / pushd directory changes (flag unresolved dynamic cd targets).
     // Strip balanced `$(...)` bodies first so a `cd` inside a subshell substitution never
     // mutates the outer shell's `running` cwd (`flushNestedUpTo` scans the body separately).
-    const cdMatch = CD_TARGET_RE.exec(stripBalancedCommandSubsts(seg.text));
+    // When the segment runs a remote-exec or text-output command, a `cd` in its arguments is not local.
+    const segCommand = resolveWriteSegmentCommand(scannedTokens.map((tok) => tok.text));
+    const segArgsAreNotLocalCode =
+      segCommand !== null &&
+      (Object.hasOwn(FOREIGN_EXEC_SPECS, segCommand.word) || TEXT_OUTPUT_BINARIES.has(segCommand.word)) &&
+      !functionNames.has(segCommand.word) &&
+      isTrustedCommandInvocation(
+        segCommand.tokens[segCommand.idx]!.replace(/^[({]+/, ""),
+        boundaryRoot,
+        homeDir,
+        curCwd,
+      );
+    const cdMatch = segArgsAreNotLocalCode ? null : CD_TARGET_RE.exec(stripBalancedCommandSubsts(seg.text));
     if (cdMatch) {
       const rawDest = cdMatch[1] ?? cdMatch[2] ?? cdMatch[3] ?? "";
       const expandedDest = expandKnownVars(rawDest, vars, dynamicVars);
@@ -3689,6 +3990,9 @@ export function scanBashOutsideCwdTargets(
     let endOfOptions = false;
     let expectRedirTarget = false;
     let skipNextHeredocArg = false;
+    let sawCommandWrapper = false;
+    let callsUrlOnlyFunction = false;
+    const printedText: string[] = [];
 
     const flushCmdTargets = () => {
       for (const t of cmdTargets) {
@@ -3730,10 +4034,16 @@ export function scanBashOutsideCwdTargets(
       endOfOptions = false;
       expectRedirTarget = false;
       skipNextHeredocArg = false;
+      sawCommandWrapper = false;
+      callsUrlOnlyFunction = false;
     };
 
-    for (const tokObj of scannedTokens) {
+    for (const [tokIdx, tokObj] of scannedTokens.entries()) {
+      // The list only names values, and every use of the variable is checked with each of them.
+      if (isStaticLoopHeader) break;
       const rawTok = tokObj.text;
+      // `do echo x` runs `echo`: a leading keyword is not the command.
+      if (tokIdx < leadingIdx && !WORD_LIST_KEYWORDS.has(rawTok)) continue;
       if (!rawTok || SHELL_OPERATORS.has(rawTok)) {
         resetCommandState();
         if (rawTok) hostTokens.push(rawTok);
@@ -3796,8 +4106,11 @@ export function scanBashOutsideCwdTargets(
           const dispatchVarName = singleUnquotedVarMatch
             ? (singleUnquotedVarMatch[1] ?? singleUnquotedVarMatch[2] ?? null)
             : null;
+          // Behind a keyword (`do $RUN ...`) a later loop pass may see a different `$RUN`.
           const safeWrapperSpec =
-            dispatchVarName && !cmdHasExecHijackEnv ? safeForeignExecVars.get(dispatchVarName) : undefined;
+            dispatchVarName && !cmdHasExecHijackEnv && leadingIdx === 0
+              ? safeForeignExecVars.get(dispatchVarName)
+              : undefined;
           if (safeWrapperSpec) {
             seenCommand = true;
             cmdBase = dispatchVarName!;
@@ -3812,14 +4125,19 @@ export function scanBashOutsideCwdTargets(
           }
           const unqArgv0 = stripOuterQuotes(rawTok);
           const base = unqArgv0.split("/").pop() ?? "";
-          const trustedCmd = isTrustedCommandInvocation(unqArgv0, boundaryRoot, homeDir, activeCwd);
+          const isFunctionCall = functionNames.has(unqArgv0);
+          const trustedCmd =
+            !isFunctionCall && isTrustedCommandInvocation(unqArgv0, boundaryRoot, homeDir, activeCwd);
           if (trustedCmd && SHELL_WRAPPERS.has(base)) {
             if (base === "sudo") cmdForceMutating = true;
+            sawCommandWrapper = true;
             continue;
           }
           // Skip argv[0] itself (e.g. `/usr/bin/python3`, `~/.local/bin/uv`, `~/.pi/agent/skills/.../tool.sh`)
           seenCommand = true;
-          cmdBase = base;
+          // `command g` skips the function, so only a direct call is known to run it.
+          callsUrlOnlyFunction = !sawCommandWrapper && urlOnlyFunctions.has(rawTok);
+          cmdBase = isFunctionCall ? "" : base;
           foreignExecStage = trustedCmd ? (FOREIGN_EXEC_SPECS[base] ?? null) : null;
           // Local/untrusted executables (e.g. `./cat`, `./env`, `./python3`, `/tmp/cat`) must NEVER
           // inherit reader/runner readExecOnly exemptions based on basename alone (#1780).
@@ -3979,7 +4297,21 @@ export function scanBashOutsideCwdTargets(
 
             // Pure text output (`echo`, `printf`): non-redirect operands are data/format strings.
             if (TEXT_OUTPUT_BINARIES.has(cmdBase)) {
+              printedText.push(rawTok);
               continue;
+            }
+
+            if (callsUrlOnlyFunction) {
+              const arg = expandTokenParts(tokObj.parts, vars, dynamicVars);
+              if (
+                !arg.hasDynamic &&
+                !arg.expandedUnquotedGlob &&
+                !tokObj.hasUnquotedGlob &&
+                !/\s/.test(arg.text) &&
+                !HAS_DOTDOT_SEGMENT_RE.test(arg.text)
+              ) {
+                continue;
+              }
             }
 
             // `uv` global options before subcommand & `uv run` fail-closed skill script classification (#1780).
@@ -4709,6 +5041,8 @@ export function scanBashOutsideCwdTargets(
 
       const varExpanded = expandedRes.text;
 
+      if (isRedirect && BASH_SOCKET_RE.test(varExpanded)) continue;
+
       if (!looksLikePathToken(varExpanded)) {
         // Even a bare filename without `/` (e.g. `cat escape_link`) may be a symlink in `activeCwd`
         // pointing outside `boundaryRoot` — check `lstatSync` when the bare entry exists (#1732).
@@ -4766,8 +5100,25 @@ export function scanBashOutsideCwdTargets(
     }
 
     // 3. Recursively inspect host-level nested `bash -c` / `sh -c` scripts (fail-closed: never exempt skill paths)
-    for (const inner of extractNestedShellBodies(hostTokens)) {
-      mergeNestedScan(inner, activeCwd, true);
+    for (const { shell, body } of extractNestedShellBodies(hostTokens)) {
+      mergeShellBody(shell, body, activeCwd);
+    }
+
+    // Printed text that something else runs or reads back may hold code or file names, so check every
+    // word as an operand. `$(...)` and `read` count only for text printed behind a keyword (`do echo`).
+    const isInCompound = controlDepth > 0 || seg.depth > 0 || segHasControlKeyword;
+    const readsStdinIntoVars = (segText: string): boolean =>
+      /^(?:read|mapfile|readarray)$/.test(resolveWriteSegmentCommand(tokenize(segText))?.word ?? "");
+    if (
+      printedText.length > 0 &&
+      (isPrintedTextPipedTo(runsStdinAsCode, segIdx, isInCompound) ||
+        (leadingIdx > 0 && (scope.isOutputCaptured || isPrintedTextPipedTo(readsStdinIntoVars, segIdx, isInCompound))))
+    ) {
+      const text = printedText.join(" ").replace(/\\[nrtvf]/g, " ");
+      if (/\\(?:[0-7]{2,}|[xuU][0-9A-Fa-f])/.test(text)) {
+        unresolved.push({ raw: text.slice(0, 80), reason: "escaped text passed to another command cannot be statically verified" });
+      }
+      mergeShellBody("sh", `: ${text}`, activeCwd);
     }
 
     // 4. Flush command substitutions and heredocs belonging to this segment with its exact cwd & vars
