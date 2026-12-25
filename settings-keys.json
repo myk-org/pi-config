@@ -151,7 +151,7 @@
     "group": "Enforcement"
   },
   "enforce_agent_routing": {
-    "description": "Mechanically block direct orchestrator bash commands for mapped CLI specialists (test-runner, github-expert, mutating git-expert): off (prompt-only), overrides (only specialists configured via agent_overrides or agent_model), or all",
+    "description": "Mechanically block direct orchestrator bash commands for mapped CLI specialists: off (prompt-only), overrides (only test-runner, when configured via agent_overrides or agent_model), or all (also github-expert and mutating git-expert)",
     "type": "string",
     "enum": [
       "off",
@@ -427,15 +427,6 @@
     "max": 3600,
     "group": "Provider"
   },
-  "sync_agent_max_seconds": {
-    "description": "Max seconds for sync subagent execution before requiring async",
-    "type": "int",
-    "env": "PI_SYNC_AGENT_MAX_SECONDS",
-    "default": 60,
-    "min": 10,
-    "max": 300,
-    "group": "Subagent"
-  },
   "async_poll_interval_ms": {
     "description": "Polling interval for async agent status checks (ms)",
     "type": "int",
@@ -483,7 +474,7 @@
     "group": "Enforcement"
   },
   "enforcement_loop_sleep_threshold_s": {
-    "description": "Max sleep duration in loops before blocking (s)",
+    "description": "Longest sleep allowed in a while/until loop that has no time limit (s)",
     "type": "int",
     "env": "PI_ENFORCEMENT_LOOP_SLEEP_THRESHOLD_S",
     "default": 60,
@@ -495,9 +486,9 @@
     "description": "Max standalone sleep duration before blocking (s)",
     "type": "int",
     "env": "PI_ENFORCEMENT_SLEEP_THRESHOLD_S",
-    "default": 60,
+    "default": 300,
     "min": 1,
-    "max": 300,
+    "max": 3600,
     "group": "Enforcement"
   },
   "coms_auto_start": {

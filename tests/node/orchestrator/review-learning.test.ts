@@ -1583,25 +1583,4 @@ describe("Surface 3 subagent <review-lessons> agent eligibility (#1969)", () => 
     assert.match(asyncChainInput.chain[0]!.task, /<review-lessons>/, "async chain step uses nested writable override");
     assert.equal(asyncChainInput.chain[1]!.task, "Inspect src/api.py", "async chain step honors nested read-only override");
   });
-
-  it("resolves auto-promoted chains using each step cwd", () => {
-    const parentCwd = makeCwd();
-    const nestedCwd = cwdWithAgentsAndApiFindings();
-    writeProjectAgent(parentCwd, "custom-auto-override-1969", "read, bash");
-    writeProjectAgent(nestedCwd, "custom-auto-override-1969", "read, write");
-
-    const { pi, handlers } = mockPi();
-    createReviewLearning({ repoInfo: () => REPO }).register(pi as any);
-    const toolCall = handlers.get("tool_call")![0]!;
-
-    const promotedChain = {
-      chain: [
-        { agent: "custom-auto-override-1969", task: "Edit src/api.py", cwd: nestedCwd, estimatedSeconds: 40 },
-        { agent: "git-expert", task: "Commit src/api.py", cwd: nestedCwd, estimatedSeconds: 30 },
-      ],
-    };
-    toolCall({ toolName: "subagent", input: promotedChain }, { cwd: parentCwd });
-    assert.match(promotedChain.chain[0]!.task, /<review-lessons>/, "auto-promoted chain (>=60s) uses step cwd");
-    assert.equal(promotedChain.chain[1]!.task, "Commit src/api.py");
-  });
 });

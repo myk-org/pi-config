@@ -5839,7 +5839,8 @@ function isSpecialistActiveForRouting(
   agentOverrides: AgentOverrides,
 ): boolean {
   if (mode === "all") return true;
-  if (mode !== "overrides") return false;
+  // git and gh commands are short: a delegated agent costs more than running them here.
+  if (mode !== "overrides" || specialist !== "test-runner") return false;
   if (agentModel.length > 0) return true;
   const entry = agentOverrides?.[specialist];
   if (!entry || typeof entry !== "object") return false;
@@ -5851,14 +5852,13 @@ function isSpecialistActiveForRouting(
 /**
  * Code-tier specialist delegation gate (`enforce_agent_routing`, issue #1648).
  * Blocks top-level orchestrator `bash` invocations of mapped CLI specialists
- * (`test-runner`, `github-expert`, mutating `git-expert`) so configured
- * `agent_overrides` / `agent_model` savings and context isolation are enforced.
+ * (`test-runner`, `github-expert`, mutating `git-expert`).
  *
  * - Skipped inside subagents (`PI_SUBAGENT_CHILD === "1"`).
  * - Mode `"off"` always allows.
- * - Mode `"overrides"` (default) enforces only for specialists explicitly
- *   configured in `agent_overrides` (non-null provider or model) or when
- *   `agent_model` is set.
+ * - Mode `"overrides"` (default) enforces only `test-runner`, and only when it is
+ *   configured in `agent_overrides` (non-null provider or model) or `agent_model` is
+ *   set. git and gh commands run directly.
  * - Mode `"all"` enforces for all mapped CLI specialists.
  * - Respects `enforcement_allowed_commands` escape hatch.
  */
@@ -8656,6 +8656,16 @@ export function isReadOnlyStatement(stmt: string): boolean {
   const subshells = extractSubshells(stmt);
   // Evaluate extracted content against DANGEROUS as raw strings — catches nested subshells too
   return !subshells.some((sub) => DANGEROUS.some((p) => p.test(sub)));
+}
+
+/**
+ * A whole `git commit` statement of known flags and literal messages. The shell expands nothing in
+ * it, so a message that names a dangerous command (`-m "chore: rm -rf build dir"`) is only text.
+ */
+const LITERAL_GIT_COMMIT_RE =
+  /^\s*git(?:\s+-C\s+[\w./-]+)?\s+commit(?:\s+(?:-s|-a|-q|--signoff|--all|--quiet|--amend|--no-edit|(?:-m|-am|-sm|-asm|--message)[\s=]\s*(?:'[^']*'|"[^"$`\\]*")))+\s*$/;
+function isLiteralGitCommit(stmt: string): boolean {
+  return LITERAL_GIT_COMMIT_RE.test(stmt);
 }
 
 /** Pattern matching direct recursive rm commands (subset of DANGEROUS patterns). */
@@ -13628,7 +13638,7 @@ async function checkDangerousCommands(
   const statements = splitBashStatementsForClassification(command);
   const dangerousStatements = splitBashStatementsForClassification(command, { includeSubstitutions: true });
   const dangerousRawStatements = dangerousStatements.filter((stmt) => {
-    if (isReadOnlyStatement(stmt)) return false;
+    if (isReadOnlyStatement(stmt) || isLiteralGitCommit(stmt)) return false;
     if (isNoexecSyntaxCheck(stmt)) {
       enfLog.info("dangerous_gate_noexec_syntax_check", {
         statementHash: createHash("sha256").update(stmt).digest("hex").slice(0, 12),
@@ -14012,7 +14022,8 @@ export async function handleDecisionFlaggedDangerousBash(opts: {
   // and annotate any block reason with decision-model attribution.
   const statements = splitBashStatementsForClassification(opts.command, { includeSubstitutions: true });
   const staticMatched = statements.some(
-    (stmt) => !isReadOnlyStatement(stmt) && !isNoexecSyntaxCheck(stmt) && DANGEROUS.some((p) => p.test(stmt)),
+    (stmt) =>
+      !isReadOnlyStatement(stmt) && !isLiteralGitCommit(stmt) && !isNoexecSyntaxCheck(stmt) && DANGEROUS.some((p) => p.test(stmt)),
   );
   const denyAttr = formatDecisionModelAttribution(opts.provider, opts.model, "denied:dangerous_command");
   const askAttr = formatDecisionModelAttribution(opts.provider, opts.model, "ask:dangerous_command");
@@ -16297,36 +16308,27 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
     };
   }
 
-  // Block sleep inside loops / long sleeps — force async in the orchestrator.
-  const hasLoop = /\b(while|for|until)\b/.test(command);
+  // Waiting in the shell costs no tokens, so a wait with a time limit is fine. Block only a
+  // while/until poll that can run forever, and a very long blind sleep.
   const sleepMatch = command.match(/\bsleep\s+(\d+)/);
-  const asyncRouteAvailable = !isSubagentChild;
-  if (
-    asyncRouteAvailable &&
-    hasLoop &&
-    sleepMatch &&
-    parseInt(sleepMatch[1], 10) > getSetting(input.cwd, "enforcement_loop_sleep_threshold_s")
-  ) {
-    return {
-      action: "block",
-      reason: `⚠️ Polling loop with sleep ${sleepMatch[1]}s blocked. Use subagent with async: true for polling/monitoring tasks instead of blocking the session.`,
-    };
-  }
-
-  if (
-    asyncRouteAvailable &&
-    !hasLoop &&
-    sleepMatch &&
-    parseInt(sleepMatch[1], 10) > getSetting(input.cwd, "enforcement_sleep_threshold_s")
-  ) {
-    enfLog.info("dangerous_gate_sleep_blocked", {
-      seconds: Number(sleepMatch[1]),
-      threshold: getSetting(input.cwd, "enforcement_sleep_threshold_s"),
-    });
-    return {
-      action: "block",
-      reason: `⚠️ sleep ${sleepMatch[1]}s blocked — too long. Use subagent with async: true instead of blocking the session.`,
-    };
+  if (!isSubagentChild && sleepMatch) {
+    const seconds = Number(sleepMatch[1]);
+    const openEndedLoop = /\b(?:while|until)\b/.test(command);
+    const hasTimeLimit = input.hasTimeout === true || /\btimeout\s+(?:-\S+\s+)*\d/.test(command);
+    const threshold = getSetting(
+      input.cwd,
+      openEndedLoop ? "enforcement_loop_sleep_threshold_s" : "enforcement_sleep_threshold_s",
+    );
+    if (seconds > threshold && !(openEndedLoop && hasTimeLimit)) {
+      enfLog.info("dangerous_gate_sleep_blocked", { seconds, threshold, openEndedLoop });
+      return {
+        action: "block",
+        reason:
+          `⚠️ ${openEndedLoop ? "Polling loop with " : ""}sleep ${seconds}s blocked${openEndedLoop ? " — it has no time limit" : " — too long"}. ` +
+          "Wait with a fixed number of tries instead, for example: " +
+          "for i in $(seq 30); do <check> && break; sleep 30; done",
+      };
+    }
   }
 
   // comment_signature: inject Assisted-by footer into gh pr/issue create|comment|edit bodies.
@@ -16361,16 +16363,19 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
     return { action: "block", reason: externalIssueCheck.reason };
   }
 
-  // Enforce git commit/push only via git-expert agent (when specialist routing did not already handle it).
+  // Only the orchestrator and git-expert commit and push; other agents hand their work back.
+  const mayCommit = agentName === "git-expert" || (!isSubagentChild && !agentName);
   if (agentName !== "git-expert" && isRealGitCommitOrPush(command)) {
     const routingCheck = checkSpecialistDelegationBlock(command, input.cwd, { isSubagentChild });
     if (routingCheck && "block" in routingCheck) {
       return { action: "block", reason: routingCheck.reason };
     }
-    return {
-      action: "block",
-      reason: "⛔ git commit/push blocked. Use git-expert agent for commit and push operations.",
-    };
+    if (!mayCommit) {
+      return {
+        action: "block",
+        reason: "⛔ git commit/push blocked in this agent. Report your changes; the caller commits and pushes.",
+      };
+    }
   }
 
   // Conflict resolution belongs to conflict-resolver (blocked for git-expert).
@@ -16439,10 +16444,10 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
 
   // Review-loop commit gate + git protection.
   const hasGitWord = /\bgit\b/.test(command);
-  const isGitExpertCommit = agentName === "git-expert" && realGitSub(command, "commit");
-  const gitCwd = hasGitWord || isGitExpertCommit ? resolveEffectiveCwd(command, input.cwd) : input.cwd;
+  const isCommit = mayCommit && realGitSub(command, "commit");
+  const gitCwd = hasGitWord || isCommit ? resolveEffectiveCwd(command, input.cwd) : input.cwd;
   let prefetchedBranch: string | null | undefined = undefined;
-  if (isGitExpertCommit && input.checkReviewLoopCommit) {
+  if (isCommit && input.checkReviewLoopCommit) {
     prefetchedBranch = getCurrentBranch(gitCwd);
     const reviewGate = input.checkReviewLoopCommit(gitCwd, prefetchedBranch);
     if (reviewGate) return { action: "block", reason: reviewGate.reason };

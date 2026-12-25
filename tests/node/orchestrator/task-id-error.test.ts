@@ -124,7 +124,7 @@ describe("sync subagent owner-task guard (#1102)", { concurrency: false }, () =>
 		publishTaskStore(() => storeWith("user"), "sess-sync-guard");
 		const h = syncHarness();
 		try {
-			const result = await h.run({ agent: "worker", task: "do the owner step", cwd: process.cwd(), estimatedSeconds: 5, taskId: "7" });
+			const result = await h.run({ agent: "worker", task: "do the owner step", cwd: process.cwd(), taskId: "7" });
 			assert.equal(result.isError, true);
 			assert.match(result.content[0].text, /assigned to the user/);
 		} finally {
@@ -137,7 +137,7 @@ describe("sync subagent owner-task guard (#1102)", { concurrency: false }, () =>
 		const h = syncHarness();
 		try {
 			const result = await h.run({
-				tasks: [{ agent: "worker", task: "parallel owner work", cwd: process.cwd(), estimatedSeconds: 5, taskId: "7" }],
+				tasks: [{ agent: "worker", task: "parallel owner work", cwd: process.cwd(), taskId: "7" }],
 			});
 			assert.equal(result.isError, true);
 			assert.match(result.content[0].text, /assigned to the user/);
@@ -151,7 +151,7 @@ describe("sync subagent owner-task guard (#1102)", { concurrency: false }, () =>
 		const h = syncHarness();
 		try {
 			const result = await h.run({
-				chain: [{ agent: "worker", task: "chain owner work", cwd: process.cwd(), estimatedSeconds: 5, taskId: "7" }],
+				chain: [{ agent: "worker", task: "chain owner work", cwd: process.cwd(), taskId: "7" }],
 			});
 			assert.equal(result.isError, true);
 			assert.match(result.content[0].text, /assigned to the user/);

@@ -313,7 +313,7 @@ describe("subagent, settings_set, and ask_user fail closed in headless/non-TUI s
       const rpc = spyUiCtx(cwd, { mode: "rpc", hasUI: true });
       const rpcRes = await toolDef.execute(
         "call-1",
-        { agent: "local-proj-agent", task: "do work", cwd, estimatedSeconds: 5 },
+        { agent: "local-proj-agent", task: "do work", cwd },
         new AbortController().signal,
         undefined,
         rpc.ctx,
@@ -329,7 +329,7 @@ describe("subagent, settings_set, and ask_user fail closed in headless/non-TUI s
       const sup = spyUiCtx(cwd, { mode: "rpc", hasUI: true });
       const supRes = await toolDef.execute(
         "call-2",
-        { agent: "local-proj-agent", task: "do work", cwd, estimatedSeconds: 5 },
+        { agent: "local-proj-agent", task: "do work", cwd },
         new AbortController().signal,
         undefined,
         sup.ctx,

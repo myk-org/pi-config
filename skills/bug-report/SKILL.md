@@ -37,9 +37,9 @@ Follow this 4-step workflow whenever a user reports unexpected behavior or wants
    Search `docs/`, `README.md`, `settings-keys.json`, and active non-secret settings to verify whether the behavior is documented/expected or a genuine bug.
 
 3. **Search for duplicate GitHub issues:**
-   Delegate to `github-expert` to run `gh issue list --repo <target-repo> --state all --search "<keywords>" --limit 20 --json number,title,state,url,labels,closedAt` against
+   Run `gh issue list --repo <target-repo> --state all --search "<keywords>" --limit 20 --json number,title,state,url,labels,closedAt` against
    `myk-org/pi-config` (or the current repo if reporting a project bug).
 
 4. **Show bundle & confirm via `ask_user`:**
    Present the runtime snapshot, docs/config verdict, duplicate search results, redacted log excerpt, and proposed issue/comment. Call `ask_user` with clear options (file new
-   issue, comment on duplicate `#N`, or cancel) before delegating any GitHub write to `github-expert`.
+   issue, comment on duplicate `#N`, or cancel) before any GitHub write.

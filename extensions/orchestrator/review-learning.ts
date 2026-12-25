@@ -67,7 +67,6 @@ import { createLogger } from "../shared/logger.js";
 import { deliveredKeys, deliveryKey, visibleMessages } from "../shared/visible-context.js";
 import { getSetting } from "./project-settings.js";
 import { type AgentScope, discoverAgentByName } from "./agents.js";
-import { checkSyncLimit } from "./sync-limit.js";
 import { getOriginUrl, parseRemoteRepo, runGit } from "./git-helpers.js";
 import { getProjectDataDir, getProjectMemoryDir, resolveWorktreeRoot } from "./utils.js";
 import { appendLearningCandidate } from "./learning-queue.js";
@@ -1920,24 +1919,14 @@ export function createReviewLearning(options: ReviewLearningOptions = {}) {
         const scope: AgentScope =
           input.agentScope === "user" || input.agentScope === "project" ? input.agentScope : "both";
         // Match subagent-tool.ts agent discovery directory: sync single/parallel/chain
-        // calls resolve agents from the parent fallbackCwd, while async chains (explicit
-        // or auto-promoted) resolve each step against its own cwd.
+        // calls resolve agents from the parent fallbackCwd, while async chains resolve
+        // each step against its own cwd.
         const discoveryFallbackCwd =
           nonEmptyStr(ctx?.cwd) ??
           nonEmptyStr(input.cwd) ??
           nonEmptyStr(Array.isArray(input.tasks) ? input.tasks[0]?.cwd : undefined) ??
           nonEmptyStr(Array.isArray(input.chain) ? input.chain[0]?.cwd : undefined);
-        let isAsyncChain = input.async === true;
-        if (!isAsyncChain && Array.isArray(input.chain) && input.chain.length > 0) {
-          const chainLimitCwd = nonEmptyStr(input.chain[0]?.cwd) ?? discoveryFallbackCwd;
-          if (
-            chainLimitCwd &&
-            input.chain.every((step: any) => typeof step?.estimatedSeconds === "number" && step.estimatedSeconds > 0)
-          ) {
-            const totalEstimate = input.chain.reduce((sum: number, step: any) => sum + step.estimatedSeconds, 0);
-            isAsyncChain = checkSyncLimit(totalEstimate, chainLimitCwd).exceeded;
-          }
-        }
+        const isAsyncChain = input.async === true;
         for (const { item, source } of targets) {
           const cwd = nonEmptyStr(item.cwd) ?? nonEmptyStr(input.cwd) ?? nonEmptyStr(ctx?.cwd);
           if (typeof cwd !== "string" || !getSetting(cwd, "review_learning")) continue;

@@ -150,26 +150,25 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
 
     writeProjectSettings({
       enforce_agent_routing: "overrides",
-      agent_overrides: { "test-runner": { model: "fast-model" }, "github-expert": { provider: "google" } },
+      agent_overrides: { "test-runner": { model: "fast-model" }, "github-expert": { provider: "google" }, "git-expert": { model: "fast-model" } },
     });
     assertBlocked(checkSpecialistDelegationBlock("pytest -q", repoDir), /subagent\(agent="test-runner"/, "overrides test-runner");
-    assertBlocked(checkSpecialistDelegationBlock("gh issue view 1648", repoDir), /subagent\(agent="github-expert"/, "overrides github-expert");
+    // Short git and gh commands run directly, whatever their agents are configured to use
+    assert.equal(checkSpecialistDelegationBlock("gh issue view 1648", repoDir), undefined);
     assert.equal(checkSpecialistDelegationBlock("git add foo.ts", repoDir), undefined);
 
     // Null-only override does not trigger blocking
     writeProjectSettings({ enforce_agent_routing: "overrides", agent_overrides: { "test-runner": { provider: null, model: null } } });
     assert.equal(checkSpecialistDelegationBlock("pytest -q", repoDir), undefined);
 
-    // agent_model or mode "all" blocks all mapped specialists
-    for (const settings of [
-      { enforce_agent_routing: "overrides", agent_model: "gemini-2.5-flash" },
-      { enforce_agent_routing: "all" },
-    ]) {
-      writeProjectSettings(settings);
-      for (const cmd of ["pytest", "gh pr list", "git fetch origin"]) {
-        const res = checkSpecialistDelegationBlock(cmd, repoDir);
-        assert.ok(res && "block" in res, cmd);
-      }
+    writeProjectSettings({ enforce_agent_routing: "overrides", agent_model: "gemini-2.5-flash" });
+    assertBlocked(checkSpecialistDelegationBlock("pytest", repoDir), /test-runner/, "agent_model");
+    assert.equal(checkSpecialistDelegationBlock("git fetch origin", repoDir), undefined);
+
+    writeProjectSettings({ enforce_agent_routing: "all" });
+    for (const cmd of ["pytest", "gh pr list", "git fetch origin"]) {
+      const res = checkSpecialistDelegationBlock(cmd, repoDir);
+      assert.ok(res && "block" in res, cmd);
     }
   });
 
@@ -389,8 +388,7 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
 
   it("wires delegation blocking through evaluateBashPolicy and registerEnforcement", async () => {
     writeProjectSettings({
-      enforce_agent_routing: "overrides",
-      agent_overrides: { "test-runner": { model: "fast-model" }, "github-expert": { model: "fast-model" } },
+      enforce_agent_routing: "all",
     });
 
     const policyDecision = await evaluateBashPolicy({ command: "pytest -q", cwd: repoDir, isSubagentChild: false });

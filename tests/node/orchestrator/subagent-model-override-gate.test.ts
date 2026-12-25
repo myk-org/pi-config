@@ -83,7 +83,6 @@ function createHarness(opts: {
   writeFileSync(
     join(cwd, ".pi", "pi-config-settings.json"),
     JSON.stringify({
-      sync_agent_max_seconds: 60,
       ...(opts.settings ?? {}),
     }),
     "utf-8",
@@ -330,7 +329,6 @@ describe("subagent model-override gate (#1875)", () => {
         agent: "test-runner",
         task: "run tests",
         cwd: h.cwd,
-        estimatedSeconds: 5,
         model: "google/gemini-2.5-pro",
       });
       assert.notEqual(r1.isError, true);
@@ -660,7 +658,6 @@ describe("subagent model-override gate (#1875)", () => {
         agent: "test-runner",
         task: "sync",
         cwd: h.cwd,
-        estimatedSeconds: 5,
         model: "google/gemini-2.5-pro",
       });
       assert.notEqual(rSync.isError, true);
@@ -763,7 +760,6 @@ describe("subagent model-override gate (#1875)", () => {
           agent: "test-runner",
           task: "run sync",
           cwd: h.cwd,
-          estimatedSeconds: 5,
           model: "google/gemini-2.5-pro",
         },
         ac.signal,
@@ -844,7 +840,6 @@ describe("subagent model-override gate (#1875)", () => {
         agent: "test-runner",
         task: "run",
         cwd: h.cwd,
-        estimatedSeconds: 5,
         model: "google/gemini-2.5-pro",
       });
       assert.equal(res.isError, true);
@@ -897,8 +892,8 @@ describe("subagent model-override gate (#1875)", () => {
         async: true,
         model: "google/gemini-2.5-pro",
         chain: [
-          { agent: "scout", task: "s1", cwd: h.cwd, estimatedSeconds: 5, taskId: "-1" },
-          { agent: "test-runner", task: "s2", cwd: h.cwd, estimatedSeconds: 5, taskId: "-1" },
+          { agent: "scout", task: "s1", cwd: h.cwd, taskId: "-1" },
+          { agent: "test-runner", task: "s2", cwd: h.cwd, taskId: "-1" },
         ],
       });
       assert.equal(res.isError, true);
@@ -946,8 +941,8 @@ describe("subagent model-override gate (#1875)", () => {
     try {
       const res = await h.run({
         tasks: [
-          { agent: "test-runner", task: "t1", cwd: h.cwd, estimatedSeconds: 5, model: "openai/gpt-4o" },
-          { agent: "scout", task: "t2", cwd: h.cwd, estimatedSeconds: 5, model: "google/gemini-2.5-pro" },
+          { agent: "test-runner", task: "t1", cwd: h.cwd, model: "openai/gpt-4o" },
+          { agent: "scout", task: "t2", cwd: h.cwd, model: "google/gemini-2.5-pro" },
         ],
       });
       assert.notEqual(res.isError, true);
@@ -996,8 +991,8 @@ describe("subagent model-override gate (#1875)", () => {
         async: true,
         model: "google/gemini-2.5-pro",
         chain: [
-          { agent: "scout", task: "step 1", cwd: h.cwd, estimatedSeconds: 5, taskId: "-1" },
-          { agent: "test-runner", task: "step 2 {previous}", cwd: step2Cwd, estimatedSeconds: 5, taskId: "-1" },
+          { agent: "scout", task: "step 1", cwd: h.cwd, taskId: "-1" },
+          { agent: "test-runner", task: "step 2 {previous}", cwd: step2Cwd, taskId: "-1" },
         ],
       });
       assert.notEqual(res.isError, true);
@@ -1026,8 +1021,8 @@ describe("subagent model-override gate (#1875)", () => {
       const res = await h.run({
         model: "google/gemini-2.5-pro",
         chain: [
-          { agent: "scout", task: "step 1", cwd: h.cwd, estimatedSeconds: 5 },
-          { agent: "test-runner", task: "step 2 {previous}", cwd: step2Cwd, estimatedSeconds: 5 },
+          { agent: "scout", task: "step 1", cwd: h.cwd },
+          { agent: "test-runner", task: "step 2 {previous}", cwd: step2Cwd },
         ],
       });
       assert.notEqual(res.isError, true);
@@ -1055,8 +1050,8 @@ describe("subagent model-override gate (#1875)", () => {
         async: true,
         model: "google/gemini-2.5-pro",
         chain: [
-          { agent: "scout", task: "step 1", cwd: h.cwd, estimatedSeconds: 5, taskId: "-1" },
-          { agent: "test-runner", task: "step 2", cwd: step2Cwd, estimatedSeconds: 5, taskId: "-1" },
+          { agent: "scout", task: "step 1", cwd: h.cwd, taskId: "-1" },
+          { agent: "test-runner", task: "step 2", cwd: step2Cwd, taskId: "-1" },
         ],
       });
       assert.equal(res.isError, true);

@@ -2101,12 +2101,17 @@ describe("dangerous command allowlist — gate level (#949 / #963 / #1664 / #166
       cwd = savedCwd;
     }
 
-    // git commit mentioning rm -rf hits the git-expert guard, never the ABSOLUTE rewrite rule
+    // rm -rf inside a commit message is only text
     promptCalls.length = 0;
     const gitCommit = await runBash('git commit -m "chore: rm -rf build dir"');
-    assert.equal(gitCommit?.block, true);
-    assert.match(gitCommit.reason, /git-expert/);
-    assert.doesNotMatch(gitCommit.reason, /ABSOLUTE/);
+    assert.equal(gitCommit?.block, undefined, gitCommit?.reason);
+    assert.equal(promptCalls.length, 0);
+    // ... but a command the shell runs inside or after it still prompts
+    for (const cmd of ['git commit -m "x $(rm -rf /var/data)"', 'git commit -m "x" && rm -rf /var/data', 'git -c core.editor="rm -rf /var/data" commit']) {
+      promptCalls.length = 0;
+      await runBash(cmd);
+      assert.equal(promptCalls.length, 1, cmd);
+    }
   });
 
   it("leaves non-recursive rm, echo operands, and bash -n (with hashed audit log) exempt (#963)", async () => {

@@ -422,7 +422,7 @@ test("a row stop fails that one result and lets its sibling finish", { timeout: 
     // A returned result, not a rejection: Promise.all must not discard the sibling.
     const [slowResult, fastResult] = await Promise.all([slow, fast]);
     assert.equal(slowResult.exitCode, 1);
-    assert.equal(slowResult.stoppedByRegistry, true, "a stopped result is marked so it is not penalised");
+    assert.equal(slowResult.stoppedByRegistry, true, "a stopped result is marked");
     assert.match(slowResult.stderr, /stopped from \/async/);
     assert.equal(fastResult.exitCode, 0, "the sibling must not be collateral");
 

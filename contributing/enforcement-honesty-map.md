@@ -21,10 +21,9 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   `"off"`, env `PI_ENFORCE_AGENT_ROUTING`). For top-level orchestrator `bash` calls only (skipped when
   `PI_SUBAGENT_CHILD === "1"` and respecting `enforcement_allowed_commands`), performs shell-token-aware matching across
   compound commands, wrappers, and env prefixes (never false-positiving on quoted strings, comments, heredocs,
-  `myk-pi-tools`, `statuspage.py`, `development/deploy-*.sh`, or `.dev/deploy-*.sh`) to block direct `test-runner` test commands, `github-expert`
-  `gh` invocations, and mutating `git-expert` subcommands while keeping read-only `git` commands allowed. Under
-  `"overrides"`, blocks only specialists explicitly configured via non-null `agent_overrides` or when `agent_model` is
-  set; under `"all"`, blocks all mapped CLI specialists. Logs deflections via `createLogger("enforcement")`
+  `myk-pi-tools`, `statuspage.py`, `development/deploy-*.sh`, or `.dev/deploy-*.sh`) to block direct `test-runner` test commands. Under
+  `"overrides"` that is all, and only when `test-runner` has a non-null `agent_overrides` entry or `agent_model` is set;
+  under `"all"` it also blocks `gh` and mutating `git` commands (read-only `git` stays allowed). Logs deflections via `createLogger("enforcement")`
   (`specialist_delegation_blocked`)
 - Subagent explicit model-override gate (`detectSubagentModelOverrideConflict` in `resolve-agent-model.ts`, wired
   pre-dispatch in `subagent-tool.ts` and cleared in `enforcement.ts`): before dispatching single, parallel `tasks[]`,
@@ -161,7 +160,7 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   users must explicitly opt into `coms_peer_sandbox: "podman"` (`coms_peer_spawn` launches a
   native host process by default), and even Podman peers retain writable mounts for the workspace,
   shared `.pi/{memory,data}`, and peer coordination state.
-- Runaway loop guards: `sleep`-loop and long-sleep blocking in `bash-policy.ts`
+- Runaway loop guards: blocking of open-ended `while`/`until` sleep loops and of very long sleeps in `bash-policy.ts`
   (`enforcement_loop_sleep_threshold_s` / `enforcement_sleep_threshold_s`, orchestrator only) and streaming
   repetition / missing-`<EOS>` hallucinated role-turn abort in `stream-loop-guard.ts`; repeated identical bash
   commands are intentionally allowed (no consecutive repeat-command block)

@@ -220,8 +220,7 @@ root only).
   changelog entries, newest first — and stage `CHANGELOG.md` with the bump
   files, so the npm tarball carries the notes pi shows under Extension
   Updates. Bump PR, merge,
-  and branch sync follow the standard Phase 5 delegation (git-expert /
-  github-expert), with the bump PR message `chore: bump version to
+  and branch sync follow the standard Phase 5 steps, with the bump PR message `chore: bump version to
   <name1>@<v1>[, <name2>@<v2>...]` (keep the `chore: bump version`
   prefix — it is filtered from changelogs).
 - **Phase S6/S7:** release create ONE GitHub RELEASE PER SHIPPED
@@ -406,9 +405,7 @@ files. The npm tarball ships the file and pi shows it under Extension Updates on
 the next launch — leave it alone and users keep seeing the previous version's
 notes.
 
-**Delegate git and GitHub operations to specialist agents:**
-
-1. **Delegate to `git-expert`:** Create branch, stage files, sync lockfile, commit, push:
+1. **Bump branch:** Create branch, stage files, sync lockfile, commit, push:
    - Create branch: `chore/bump-version-<VERSION>-$(date +%s)` from current HEAD
    - Stage the updated version files
    - If `uv.lock` exists: run `uv lock` then stage `uv.lock`
@@ -417,7 +414,7 @@ notes.
    - **Important:** The branch creation and commit MUST be in separate bash calls
      (enforcement checks branch before execution)
 
-2. **Delegate to `github-expert`:** Create PR, pass CI, and merge (never use `--admin`):
+2. **Bump PR:** Create PR, pass CI, and merge (never use `--admin`):
    - Create PR: title `chore: bump version to <VERSION>`, base `<target_branch>`
    - Wait for all required CI checks to pass (follow any repo/user pre-release skills if applicable)
    - Once the PR is ready (all required checks passing and mergeable), merge with `--merge --delete-branch` (NEVER `--admin`)
@@ -425,7 +422,7 @@ notes.
      wait for confirmation, verify PR state is MERGED
    - If CI checks fail or other errors occur: abort the release
 
-3. **Delegate to `git-expert`:** Sync local target branch:
+3. **Sync:** Update the local target branch:
    - Checkout `<target_branch>` and pull from origin
 
 ### Phase 6: Create Release

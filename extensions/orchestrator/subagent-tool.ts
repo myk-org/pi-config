@@ -29,7 +29,6 @@ import {
   type PiAppendUsageTarget,
 } from "./usage-recording.js";
 import { sendSystemNote } from "../shared/system-note.js";
-import { isPiOneshotInvocation } from "../shared/oneshot.js";
 import { publishedTaskStore } from "../shared/session-bridge.js";
 import { isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createBridgedUi, hasInteractiveTui } from "../shared/ui-bridge.js";
@@ -93,7 +92,6 @@ async function getTaskStore(sessionId?: string): Promise<any> {
   return store;
 }
 import { autoMarkInProgress, autoCompleteTask, resolveTaskStorePath, type AsyncKillOrigin } from "./async-agents.js";
-import { checkSyncLimit } from "./sync-limit.js";
 import {
   addSubagentModelOverrideSessionGrant,
   clearSubagentModelOverrideSessionGrants,
@@ -110,7 +108,6 @@ import { clockHHMM, formatElapsedDuration, getPiInvocation, getProjectTmpDir } f
 export {
   resolveAgentModelProvider,
   parseModelOverride,
-  checkSyncLimit,
   clearSubagentModelOverrideSessionGrants,
 };
 
@@ -122,11 +119,6 @@ const COLLAPSED_ITEM_COUNT = 10;
 const MISSING_CWD_ERROR = "Missing required parameter: cwd. Always specify the working directory for subagent tasks.";
 // Resolved per-call from settings
 const log = createLogger("subagent");
-const SYNC_TIME_EXCEEDED_ERROR = (seconds: number, limit: number, cwd: string) => {
-  log.info("sync_time_exceeded", "seconds", seconds, "limit", limit, "cwd", cwd);
-  return `Estimated time ${seconds}s meets or exceeds ${limit}s sync limit. Use async: true instead.`;
-};
-const MISSING_ESTIMATE_ERROR = "Missing required parameter: estimatedSeconds. Provide an estimated duration in seconds for sync agent tasks.";
 
 /** Cap for the {previous} substitution: the whole task becomes ONE argv entry, so a
  *  large result would blow past ARG_MAX and fail the next step's spawn. */
@@ -146,8 +138,6 @@ function withPrevious(task: string, previous: string): string {
 }
 
 export interface SubagentToolOptions {
-  /** Whether async LLM execution/delivery is supported in this runtime (defaults to true unless oneshot print/json). */
-  supportsAsyncLlm?: boolean | (() => boolean);
   /** Parent confirmation bridge for forwarding subagent security prompts to an interactive parent UI (#1879). */
   confirmBridge?: SubagentConfirmBridgeServer;
 }
@@ -157,45 +147,6 @@ type SyncConfirmBridgeIssuer = (
   cwd: string,
   signal?: AbortSignal,
 ) => IssuedConfirmBridgeToken | undefined;
-
-interface SyncAutoPromotion {
-  reason: "estimate" | "penalty";
-  mode: "single" | "parallel" | "chain";
-  effectiveSeconds: number;
-  limit: number;
-  penalty?: number;
-  adjusted?: number;
-  lastSyncAgent?: string;
-  lastSyncEstimate?: number;
-  lastSyncActual?: number;
-}
-
-function isAsyncSupported(
-  ctx: any,
-  supportsAsyncLlm?: boolean | (() => boolean),
-): boolean {
-  if (typeof supportsAsyncLlm === "function") {
-    if (!supportsAsyncLlm()) return false;
-  } else if (supportsAsyncLlm === false) {
-    return false;
-  }
-  if (ctx?.mode === "print" || ctx?.mode === "json" || isPiOneshotInvocation()) {
-    return false;
-  }
-  return true;
-}
-
-function formatAutoPromotionHeader(promotion: SyncAutoPromotion): string {
-  const estimateLabel = promotion.mode === "chain"
-    ? "Chain total"
-    : promotion.mode === "parallel"
-      ? "Max parallel estimate"
-      : "Estimated time";
-  if (promotion.reason === "penalty") {
-    return `Auto-promoted to async: previous sync agent '${promotion.lastSyncAgent}' estimated ${promotion.lastSyncEstimate}s but took ${promotion.lastSyncActual}s (penalty: ${promotion.penalty}s). ${estimateLabel} ${promotion.effectiveSeconds}s + penalty ${promotion.penalty}s = ${promotion.adjusted}s meets or exceeds ${promotion.limit}s sync limit.`;
-  }
-  return `Auto-promoted to async: ${estimateLabel} ${promotion.effectiveSeconds}s meets or exceeds ${promotion.limit}s sync limit.`;
-}
 
 /** Agents that MUST be dispatched with async: true. Sync calls are rejected.
  *  Keep in sync with rules/20-code-review-loop.md when changing this list. */
@@ -213,7 +164,6 @@ const TaskItem = Type.Object({
   task: Type.String({ description: "Task to delegate" }),
   cwd: Type.String({ description: "Working directory" }),
   name: Type.Optional(Type.String({ description: "Display name for async status" })),
-  estimatedSeconds: Type.Optional(Type.Number({ description: "Estimated seconds (required for sync)" })),
   taskId: Type.Optional(Type.String({ description: "Task ID to auto-complete when async finishes" })),
   model: Type.Optional(Type.String({ description: "Override model ('provider/model-id' or 'model-id')" })),
 });
@@ -223,7 +173,6 @@ const ChainItem = Type.Object({
     description: "Task (supports {previous} placeholder)",
   }),
   cwd: Type.String({ description: "Working directory" }),
-  estimatedSeconds: Type.Number({ description: "Estimated step seconds" }),
   taskId: Type.Optional(Type.String({ description: "Task ID to auto-complete when async step finishes" })),
 });
 // pi 1.5.0's StringEnum returns a pi-schema Schema, which TypeBox's Static cannot
@@ -236,7 +185,7 @@ const AgentScopeSchema = Type.Unsafe<AgentScope>({
   default: "both",
 });
 
-function createSubagentParams(syncLimit: number) {
+function createSubagentParams() {
   return Type.Object({
     agent: Type.Optional(
       Type.String({ description: "Agent name (single mode)" }),
@@ -259,10 +208,6 @@ function createSubagentParams(syncLimit: number) {
     ),
     cwd: Type.Optional(
       Type.String({ description: "Working directory (required for single/async)" }),
-    ),
-    // Optional at schema level because async mode doesn't need it; runtime enforces for sync
-    estimatedSeconds: Type.Optional(
-      Type.Number({ description: `Estimated seconds (required for sync; >= ${syncLimit}s auto-promotes to async)` }),
     ),
     async: Type.Optional(
       Type.Boolean({ description: "Run in background; results auto-deliver (default: false)", default: false }),
@@ -920,34 +865,6 @@ export function registerSubagentTool(
   // Child processes set PI_SUBAGENT_CHILD=1 to prevent infinite recursion.
   if (process.env.PI_SUBAGENT_CHILD === "1") return;
 
-  // Per-registration sync overrun penalty state (isolated across reloads and test harnesses).
-  let syncPenalty = 0;
-  let lastSyncAgent = "";
-  let lastSyncEstimate = 0;
-  let lastSyncActual = 0;
-
-  function resetSyncPenalty(reason: string): void {
-    if (syncPenalty > 0) {
-      log.info("sync_penalty_reset", reason);
-      syncPenalty = 0;
-      lastSyncAgent = "";
-      lastSyncEstimate = 0;
-      lastSyncActual = 0;
-    }
-  }
-
-  function logAutoPromotion(promotion: SyncAutoPromotion): void {
-    log.info("sync_auto_promoted_to_async", {
-      mode: promotion.mode,
-      reason: promotion.reason,
-      effectiveSeconds: promotion.effectiveSeconds,
-      limit: promotion.limit,
-      ...(promotion.reason === "penalty"
-        ? { penalty: promotion.penalty, adjusted: promotion.adjusted }
-        : {}),
-    });
-  }
-
   // #968 part B: the project-agent approval is bridged — answerable from
   // TUI or pidash browser, first answer wins.
   const bridgedUi = createBridgedUi(pi);
@@ -1360,16 +1277,12 @@ export function registerSubagentTool(
     parentProvider: string | undefined,
     ctx: any,
     explicit?: { model?: string; provider?: string },
-    autoPromotion?: SyncAutoPromotion,
     signal?: AbortSignal,
     preResolvedStepAgents?: AgentConfig[][],
     stepExplicits?: Array<{ model?: string; provider?: string } | undefined>,
   ) {
     const rawSteps = (params.chain ?? []) as Array<{ agent: string; task: string; cwd: string; taskId?: string }>;
-    const steps = rawSteps.map((s) => ({
-      ...s,
-      taskId: autoPromotion && s.taskId == null ? "-1" : s.taskId,
-    }));
+    const steps = rawSteps.map((s) => ({ ...s }));
     const total = steps.length;
     const fail = (text: string) => ({
       content: [{ type: "text" as const, text }],
@@ -1492,13 +1405,8 @@ export function registerSubagentTool(
 
     const first = spawnStep(0, "");
     if (first.error) return fail(`Async chain step 1 (${steps[0].agent}) failed to spawn: ${first.error}`);
-    if (autoPromotion) logAutoPromotion(autoPromotion);
-    resetSyncPenalty(autoPromotion ? "auto-promoted async chain" : "async chain used");
     const modelInfo = first.model ? ` (${first.model})` : "";
-    const baseText = `Async chain started: ${stepName(0)} [${first.id}]${modelInfo}\n${total} step(s) run in sequence — each step receives the previous step's output as {previous}.\nA failed step stops the chain and is named in its result.`;
-    const text = autoPromotion
-      ? `${formatAutoPromotionHeader(autoPromotion)}\n${baseText}\nEnd your turn now — results will auto-deliver when complete (do not poll). Use /async to check progress.`
-      : `${baseText}\nUse /async to check progress.`;
+    const text = `Async chain started: ${stepName(0)} [${first.id}]${modelInfo}\n${total} step(s) run in sequence — each step receives the previous step's output as {previous}.\nA failed step stops the chain and is named in its result.\nUse /async to check progress.`;
     return {
       content: [{ type: "text" as const, text }],
       details: mkd("chain")([]),
@@ -1513,24 +1421,18 @@ export function registerSubagentTool(
     parentProvider: string | undefined,
     ctx: any,
     explicit?: { model?: string; provider?: string },
-    autoPromotion?: SyncAutoPromotion,
     signal?: AbortSignal,
     preResolvedStepAgents?: AgentConfig[][],
     stepExplicits?: Array<{ model?: string; provider?: string } | undefined>,
   ) {
     if (params.chain && params.chain.length > 0) {
-      return executeAsyncChain(params, agents, mkd, parentModelId, parentProvider, ctx, explicit, autoPromotion, signal, preResolvedStepAgents, stepExplicits);
+      return executeAsyncChain(params, agents, mkd, parentModelId, parentProvider, ctx, explicit, signal, preResolvedStepAgents, stepExplicits);
     }
 
     // Parallel async — spawn each task as a separate async agent
     if (params.tasks && params.tasks.length > 0) {
-      const normalizedTasks = params.tasks.map((t: any) => ({
-        ...t,
-        name: autoPromotion ? (t.name || t.agent) : t.name,
-        taskId: autoPromotion && t.taskId == null ? "-1" : t.taskId,
-      }));
       // Validate all tasks have names
-      const unnamed = normalizedTasks.filter((t: any) => !t.name);
+      const unnamed = params.tasks.filter((t: any) => !t.name);
       if (unnamed.length > 0) {
         return {
           content: [{ type: "text" as const, text: `Async agents require a name for display in status line. Missing name for: ${unnamed.map((t: any) => t.agent).join(", ")}` }],
@@ -1538,7 +1440,7 @@ export function registerSubagentTool(
           isError: true,
         };
       }
-      const noTaskId = normalizedTasks.filter((t: any) => t.taskId == null);
+      const noTaskId = params.tasks.filter((t: any) => t.taskId == null);
       if (noTaskId.length > 0) {
         const errorMsg = `Missing required parameter: taskId. Every async agent MUST have a taskId.\n\nMissing taskId for: ${noTaskId.map((t: any) => t.agent).join(", ")}\n\nIf an agent is working on a task: pass the task ID (e.g., taskId: "5")\nIf an agent is only doing a single read-only check: pass taskId: "-1" (editing or PR work needs a real task id)`;
         // Force a follow-up turn so the AI MUST deal with this error
@@ -1553,7 +1455,7 @@ export function registerSubagentTool(
           isError: true,
         };
       }
-      for (const t of normalizedTasks) {
+      for (const t of params.tasks) {
         const tid = t.taskId as string;
         const taskErr = await validateTaskId(tid, ctx.cwd, ctx.sessionManager?.getSessionId?.());
         if (taskErr) {
@@ -1570,7 +1472,7 @@ export function registerSubagentTool(
         }
       }
       if (signal?.aborted) {
-        log.info("async_parallel_aborted_before_spawn", { count: normalizedTasks.length });
+        log.info("async_parallel_aborted_before_spawn", { count: params.tasks.length });
         return {
           content: [{ type: "text" as const, text: "Canceled: subagent call was aborted before spawn." }],
           details: mkd("single")([]),
@@ -1581,14 +1483,14 @@ export function registerSubagentTool(
       const errors: string[] = [];
       // Tag parallel async tasks with one groupId for display/status grouping only —
       // each task's result is delivered the moment that task finishes (issue #1110).
-      const groupId = normalizedTasks.length > 1
+      const groupId = params.tasks.length > 1
         ? `group-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
         : undefined;
-      for (let i = 0; i < normalizedTasks.length; i++) {
-        const t = normalizedTasks[i];
+      for (let i = 0; i < params.tasks.length; i++) {
+        const t = params.tasks[i];
         const taskExplicit = stepExplicits ? stepExplicits[i] : mergeModelOverride(t.model, explicit);
         const r = spawnAsyncAgent(t.agent, t.task, t.cwd, agents, {
-          fireAndForget: autoPromotion ? false : params.fireAndForget,
+          fireAndForget: params.fireAndForget,
           name: t.name,
           parentModelId,
           parentProvider,
@@ -1610,19 +1512,10 @@ export function registerSubagentTool(
           results.push(`${label} [${r.id}]${r.model ? ` (${r.model})` : ""}`);
         }
       }
-      if (results.length > 0) {
-        if (autoPromotion) logAutoPromotion(autoPromotion);
-        resetSyncPenalty(autoPromotion ? "auto-promoted parallel async" : "async parallel used");
-      }
       const lines: string[] = [];
-      if (autoPromotion && results.length > 0) lines.push(formatAutoPromotionHeader(autoPromotion));
       if (results.length > 0) lines.push(`Spawned ${results.length} async agents:\n${results.map(r => `- ${r}`).join("\n")}`);
       if (errors.length > 0) lines.push(`Failed:\n${errors.map(e => `- ${e}`).join("\n")}`);
-      lines.push(
-        autoPromotion && results.length > 0
-          ? "\nEnd your turn now — results will auto-deliver when complete (do not poll). Use /async to check progress."
-          : "\nUse /async to check progress.",
-      );
+      lines.push("\nUse /async to check progress.");
       return {
         content: [{ type: "text" as const, text: lines.join("\n") }],
         details: mkd("single")([]),
@@ -1645,17 +1538,15 @@ export function registerSubagentTool(
         isError: true,
       };
     }
-    const effectiveName = autoPromotion ? (params.name || params.agent) : params.name;
-    const effectiveTaskId = autoPromotion && params.taskId == null ? "-1" : params.taskId;
-    if (!effectiveName) {
+    if (!params.name) {
       return {
         content: [{ type: "text" as const, text: "Async agents require a name for display in status line (e.g., 'Dream', 'Code Review', 'PR #42')." }],
         details: mkd("single")([]),
         isError: true,
       };
     }
-    if (effectiveTaskId == null) {
-      const errorMsg = `Missing required parameter: taskId. Every async agent MUST have a taskId.\n\nIf this agent is working on a task: pass the task ID (e.g., taskId: "5")\nIf this agent is only doing a single read-only check: pass taskId: "-1" (editing or PR work needs a real task id)\n\nExample: subagent(agent="${params.agent}", task="...", async=true, name="${effectiveName}", taskId="-1")`;
+    if (params.taskId == null) {
+      const errorMsg = `Missing required parameter: taskId. Every async agent MUST have a taskId.\n\nIf this agent is working on a task: pass the task ID (e.g., taskId: "5")\nIf this agent is only doing a single read-only check: pass taskId: "-1" (editing or PR work needs a real task id)\n\nExample: subagent(agent="${params.agent}", task="...", async=true, name="${params.name}", taskId="-1")`;
       // Force a follow-up turn so the AI MUST deal with this error
       await sendSystemNote(
         pi,
@@ -1669,7 +1560,7 @@ export function registerSubagentTool(
       };
     }
     {
-      const taskErr = await validateTaskId(effectiveTaskId, ctx.cwd, ctx.sessionManager?.getSessionId?.());
+      const taskErr = await validateTaskId(params.taskId, ctx.cwd, ctx.sessionManager?.getSessionId?.());
       if (taskErr) {
         await sendSystemNote(
           pi,
@@ -1692,15 +1583,15 @@ export function registerSubagentTool(
       };
     }
     const result = spawnAsyncAgent(params.agent, params.task, params.cwd, agents, {
-      fireAndForget: autoPromotion ? false : params.fireAndForget,
-      name: effectiveName,
+      fireAndForget: params.fireAndForget,
+      name: params.name,
       parentModelId,
       parentProvider,
       parentModel: ctx?.model,
       modelRegistry: ctx?.modelRegistry,
       parentThinkingLevel: getSafeParentThinkingLevel(),
       parentAfkState: getAfkState(ctx),
-      taskId: effectiveTaskId,
+      taskId: params.taskId,
       projectCwd: ctx?.cwd,
       sessionId: ctx?.sessionManager?.getSessionId?.(),
       persistSession: params.persistSession,
@@ -1713,125 +1604,13 @@ export function registerSubagentTool(
         isError: true,
       };
     }
-    if (autoPromotion) logAutoPromotion(autoPromotion);
-    resetSyncPenalty(autoPromotion ? "auto-promoted single async" : "async used");
-    const label = effectiveName || params.agent;
+    const label = params.name || params.agent;
     const modelInfo = result.model ? ` (${result.model})` : "";
-    const text = autoPromotion
-      ? `${formatAutoPromotionHeader(autoPromotion)}\nAsync agent spawned: ${label} [${result.id}]${modelInfo}\nEnd your turn now — results will auto-deliver when complete (do not poll). Use /async to check progress.`
-      : `Async agent spawned: ${label} [${result.id}]${modelInfo}\nUse /async to check progress. Results will appear when complete.`;
+    const text = `Async agent spawned: ${label} [${result.id}]${modelInfo}\nUse /async to check progress. Results will appear when complete.`;
     return {
       content: [{ type: "text" as const, text }],
       details: mkd("single")([]),
     };
-  }
-
-  function validateSyncEstimate(
-    mode: "single" | "parallel" | "chain",
-    items: Array<{ agent: string; estimatedSeconds?: number }>,
-    cwd: string,
-    mkd: (mode: "single" | "parallel" | "chain") => (results: SingleResult[]) => SubagentDetails,
-    canAutoPromote: boolean,
-  ):
-    | { status: "sync"; limit: number }
-    | { status: "promote"; promotion: SyncAutoPromotion }
-    | { status: "error"; response: { content: Array<{ type: "text"; text: string }>; details: SubagentDetails; isError: true } } {
-    const contextLabel = mode === "chain" ? "chain step" : mode === "parallel" ? "parallel task" : null;
-    const missing = items.find((item) => item.estimatedSeconds == null);
-    if (missing) {
-      const suffix = contextLabel ? ` (${contextLabel}, agent: ${missing.agent})` : "";
-      return {
-        status: "error",
-        response: {
-          content: [{ type: "text" as const, text: `${MISSING_ESTIMATE_ERROR}${suffix}` }],
-          details: mkd(mode)([]),
-          isError: true,
-        },
-      };
-    }
-    const invalid = items.find((item) => item.estimatedSeconds != null && item.estimatedSeconds <= 0);
-    if (invalid) {
-      const suffix = contextLabel ? ` (${contextLabel}, agent: ${invalid.agent})` : "";
-      return {
-        status: "error",
-        response: {
-          content: [{ type: "text" as const, text: `estimatedSeconds must be a positive number.${suffix}` }],
-          details: mkd(mode)([]),
-          isError: true,
-        },
-      };
-    }
-
-    const effectiveSeconds = mode === "chain"
-      ? items.reduce((sum, item) => sum + item.estimatedSeconds!, 0)
-      : mode === "parallel"
-        ? Math.max(...items.map((item) => item.estimatedSeconds!))
-        : items[0].estimatedSeconds!;
-
-    const { limit } = checkSyncLimit(0, cwd);
-    if (syncPenalty > 0) {
-      const adjusted = effectiveSeconds + syncPenalty;
-      if (adjusted >= limit) {
-        if (canAutoPromote) {
-          return {
-            status: "promote",
-            promotion: {
-              reason: "penalty",
-              mode,
-              effectiveSeconds,
-              limit,
-              penalty: syncPenalty,
-              adjusted,
-              lastSyncAgent,
-              lastSyncEstimate,
-              lastSyncActual,
-            },
-          };
-        }
-        if (mode === "chain") {
-          log.info("sync_penalty_rejected_chain", "penalty", syncPenalty, "adjusted", adjusted);
-        } else if (mode === "parallel") {
-          log.info("sync_penalty_rejected_parallel", "penalty", syncPenalty, "adjusted", adjusted);
-        } else {
-          log.info("sync_penalty_rejected", items[0].agent, "estimate", effectiveSeconds, "penalty", syncPenalty, "adjusted", adjusted);
-        }
-        const estimateLabel = mode === "chain"
-          ? "Chain total"
-          : mode === "parallel"
-            ? "Max parallel estimate"
-            : "Your estimate";
-        return {
-          status: "error",
-          response: {
-            content: [{ type: "text" as const, text: `Rejected: your last sync agent '${lastSyncAgent}' estimated ${lastSyncEstimate}s but took ${lastSyncActual}s. Penalty: ${syncPenalty}s. ${estimateLabel} ${effectiveSeconds}s + penalty ${syncPenalty}s = ${adjusted}s — exceeds ${limit}s limit. Use async: true.` }],
-            details: mkd(mode)([]),
-            isError: true,
-          },
-        };
-      }
-    }
-    if (effectiveSeconds >= limit) {
-      if (canAutoPromote) {
-        return {
-          status: "promote",
-          promotion: {
-            reason: "estimate",
-            mode,
-            effectiveSeconds,
-            limit,
-          },
-        };
-      }
-      return {
-        status: "error",
-        response: {
-          content: [{ type: "text" as const, text: SYNC_TIME_EXCEEDED_ERROR(effectiveSeconds, limit, cwd) }],
-          details: mkd(mode)([]),
-          isError: true,
-        },
-      };
-    }
-    return { status: "sync", limit };
   }
 
   async function executeChain(
@@ -2153,7 +1932,6 @@ export function registerSubagentTool(
     explicit?: { model?: string; provider?: string },
     projectCwd?: string,
     thinkingContext?: SubagentThinkingContext,
-    precheckedSyncLimit?: number,
     issueConfirmBridgeToken?: SyncConfirmBridgeIssuer,
     getParentAfkState?: () => SessionAfkState,
   ) {
@@ -2169,7 +1947,6 @@ export function registerSubagentTool(
         isError: true,
       };
     }
-    const singleLimit = precheckedSyncLimit ?? checkSyncLimit(0, params.cwd).limit;
     const label = params.name || params.agent;
     if (params.taskId && params.taskId !== "-1") {
       const taskErr = await validateTaskId(params.taskId, params.cwd, sessionId);
@@ -2209,16 +1986,6 @@ export function registerSubagentTool(
       issueConfirmBridgeToken,
       getParentAfkState,
     );
-    const actualSeconds = Math.round((Date.now() - syncStartTime) / 1000);
-    // A registry stop is the user killing a runaway child, not an overrun: penalising it would
-    // reject the next sync call because of a child the user chose to stop.
-    if (!r.stoppedByRegistry && actualSeconds > singleLimit && actualSeconds - (params.estimatedSeconds ?? 0) > 30) {
-      syncPenalty = actualSeconds - (params.estimatedSeconds ?? 0);
-      lastSyncAgent = params.agent;
-      lastSyncEstimate = params.estimatedSeconds ?? 0;
-      lastSyncActual = actualSeconds;
-      log.info("sync_penalty_set", params.agent, "estimate", params.estimatedSeconds, "actual", actualSeconds, "penalty", syncPenalty);
-    }
     log.info("sync_execute_done", params.agent, "exitCode", r.exitCode, "stopReason", r.stopReason, "elapsed", Date.now() - syncStartTime);
     activeAgents.delete(label);
     updateWorking();
@@ -2421,7 +2188,6 @@ export function registerSubagentTool(
     return new Text(t, 0, 0);
   }
 
-  const syncLimit = checkSyncLimit(0, process.cwd()).limit;
   pi.registerTool({
     name: "subagent",
     label: "Subagent",
@@ -2432,12 +2198,12 @@ export function registerSubagentTool(
     promptSnippet:
       "Delegate tasks to specialized subagents (single, parallel, or chain mode)",
     promptGuidelines: [
-      "Delegate specialist work by intent (python → python-expert, git → git-expert, PR → github-expert, etc.).",
+      "Delegate specialist work by intent (python → python-expert, tests → test-runner, etc.). Run ordinary git and gh commands yourself.",
       "Use tasks[] for independent parallel work; chain[] with {previous} for sequential steps.",
-      `Use async: true if estimated >= ${syncLimit}s or the next step doesn't need the output immediately; end your turn after spawning async agents (no bash/sleep/poll loops — results auto-deliver).`,
-      "Always pass cwd and (for sync) estimatedSeconds.",
+      "Run agents sync by default: waiting for them costs no tokens. Use async: true only when you have other work to do meanwhile; when that work is done, end your turn (no bash/sleep/poll loops — results auto-deliver).",
+      "Always pass cwd.",
     ],
-    parameters: createSubagentParams(syncLimit),
+    parameters: createSubagentParams(),
 
     async execute(_id, params, signal, onUpdate, ctx) {
       // Track active subagents for working indicator
@@ -2531,13 +2297,7 @@ export function registerSubagentTool(
         };
       }
 
-      // Validate sync preconditions and decide auto-promotion to async before project-agent
-      // confirmation so an auto-promoted chain gets per-step project-agent checks too, and
-      // rejected confirmations never spawn or reset syncPenalty.
-      let autoPromotion: SyncAutoPromotion | undefined;
-      let precheckedSyncLimit: number | undefined;
       if (params.async !== true) {
-        const canAutoPromote = isAsyncSupported(ctx, options?.supportsAsyncLlm);
         if (hasChain) {
           for (let i = 0; i < params.chain!.length; i++) {
             if (!params.chain![i].cwd) {
@@ -2553,10 +2313,6 @@ export function registerSubagentTool(
               };
             }
           }
-          const check = validateSyncEstimate("chain", params.chain!, params.chain![0].cwd, mkd, canAutoPromote);
-          if (check.status === "error") return check.response;
-          if (check.status === "promote") autoPromotion = check.promotion;
-          else precheckedSyncLimit = check.limit;
         } else if (hasTasks) {
           if (params.tasks!.length > MAX_PARALLEL_TASKS) {
             return {
@@ -2584,16 +2340,6 @@ export function registerSubagentTool(
               };
             }
           }
-          const check = validateSyncEstimate(
-            "parallel",
-            params.tasks!,
-            params.tasks![0].cwd,
-            mkd,
-            canAutoPromote,
-          );
-          if (check.status === "error") return check.response;
-          if (check.status === "promote") autoPromotion = check.promotion;
-          else precheckedSyncLimit = check.limit;
         } else if (hasSingle) {
           if (!params.cwd) {
             return {
@@ -2607,26 +2353,14 @@ export function registerSubagentTool(
               isError: true,
             };
           }
-          const check = validateSyncEstimate(
-            "single",
-            [{ agent: params.agent!, estimatedSeconds: params.estimatedSeconds }],
-            params.cwd,
-            mkd,
-            canAutoPromote,
-          );
-          if (check.status === "error") return check.response;
-          if (check.status === "promote") autoPromotion = check.promotion;
-          else precheckedSyncLimit = check.limit;
         }
       }
 
-      const effectiveAsync = params.async === true || Boolean(autoPromotion);
-
       // Snapshot per-step agent definitions once before project-agent confirmation so
-      // async chains (explicit or auto-promoted) spawn the exact definitions checked here
+      // async chains spawn the exact definitions checked here
       // and cannot pick up an unapproved project agent created/edited between steps.
       const chainStepDiscoveries =
-        effectiveAsync && params.chain && params.chain.length > 0
+        params.async === true && params.chain && params.chain.length > 0
           ? params.chain.map((step) =>
               !step.cwd || step.cwd === fallbackCwd
                 ? discovery
@@ -2794,7 +2528,7 @@ export function registerSubagentTool(
       }
 
       // Async mode — spawn in background and return immediately
-      if (effectiveAsync) {
+      if (params.async === true) {
         return await executeAsync(
           params,
           agents,
@@ -2803,7 +2537,6 @@ export function registerSubagentTool(
           parentProvider,
           ctx,
           explicit,
-          autoPromotion,
           signal,
           chainStepDiscoveries?.map((d) => d.agents),
           stepExplicits,
@@ -2846,7 +2579,7 @@ export function registerSubagentTool(
 
       // Single mode
       if (params.agent && params.task) {
-        return await executeSingle(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext, precheckedSyncLimit, issueConfirmBridgeToken, getParentAfkState);
+        return await executeSingle(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext, issueConfirmBridgeToken, getParentAfkState);
       }
 
       return {
@@ -2865,14 +2598,11 @@ export function registerSubagentTool(
       const ts = theme.fg("dim", `[${context.state.startedAt}] `);
       const scope: AgentScope = args.agentScope ?? "both";
       if (args.chain && args.chain.length > 0) {
-        const chainEst = args.chain.every((s: any) => s.estimatedSeconds != null)
-          ? theme.fg("dim", ` ~${args.chain.reduce((sum: number, s: any) => sum + s.estimatedSeconds, 0)}s (sum)`)
-          : "";
         let t =
           ts +
           theme.fg("toolTitle", theme.bold("subagent ")) +
           theme.fg("accent", `chain (${args.chain.length} steps)`) +
-          theme.fg("muted", ` [${scope}]`) + chainEst;
+          theme.fg("muted", ` [${scope}]`);
         for (let i = 0; i < Math.min(args.chain.length, 3); i++) {
           const s = args.chain[i];
           const p = s.task.replace(/\{previous\}/g, "").trim();
@@ -2883,14 +2613,11 @@ export function registerSubagentTool(
         return new Text(t, 0, 0);
       }
       if (args.tasks && args.tasks.length > 0) {
-        const parallelEst = args.tasks.every((tk: any) => tk.estimatedSeconds != null)
-          ? theme.fg("dim", ` ~${Math.max(...args.tasks.map((tk: any) => tk.estimatedSeconds))}s (max)`)
-          : "";
         let t =
           ts +
           theme.fg("toolTitle", theme.bold("subagent ")) +
           theme.fg("accent", `parallel (${args.tasks.length} tasks)`) +
-          theme.fg("muted", ` [${scope}]`) + parallelEst;
+          theme.fg("muted", ` [${scope}]`);
         for (const tk of args.tasks.slice(0, 3))
           t += `\n  ${theme.fg("accent", tk.agent)}${theme.fg("dim", ` ${tk.task.length > 40 ? tk.task.slice(0, 40) + "..." : tk.task}`)}`;
         if (args.tasks.length > 3)
@@ -2898,12 +2625,11 @@ export function registerSubagentTool(
         return new Text(t, 0, 0);
       }
       const asyncLabel = args.async === true ? theme.fg("warning", " [async]") : "";
-      const estLabel = args.estimatedSeconds != null && args.async !== true ? theme.fg("dim", ` ~${args.estimatedSeconds}s`) : "";
       let t =
         ts +
         theme.fg("toolTitle", theme.bold("subagent ")) +
         theme.fg("accent", args.agent || "...") +
-        theme.fg("muted", ` [${scope}]`) + asyncLabel + estLabel;
+        theme.fg("muted", ` [${scope}]`) + asyncLabel;
       t += `\n  ${theme.fg("dim", args.task ? (args.task.length > 60 ? args.task.slice(0, 60) + "..." : args.task) : "...")}`;
       return new Text(t, 0, 0);
     },
