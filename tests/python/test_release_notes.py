@@ -79,7 +79,7 @@ def test_next_versions() -> None:
 def test_lockstep_notes(
     monkeypatch: pytest.MonkeyPatch, last_tag: str | None, explicit: str | None, tag: str | None, compare: str | None
 ) -> None:
-    monkeypatch.setattr(notes, "_get_last_tag", lambda _match: last_tag)
+    monkeypatch.setattr(notes, "_last_release_tag", lambda _root, _match: last_tag)
     monkeypatch.setattr(notes, "read_commits", lambda _root, _base: [commit("feat: x (#1)")])
     result: Any = notes.lockstep_notes(None, None, explicit, "example-org/example-repo")  # type: ignore[arg-type]
     package = result["packages"][0]
@@ -89,7 +89,12 @@ def test_lockstep_notes(
 
 @pytest.mark.parametrize(
     ("tags", "base"),
-    [({"tool@1.0.0", "v1.0.0"}, "tool@1.0.0"), ({"v1.0.0"}, "v1.0.0"), ({"other@1.0.0"}, "abc123")],
+    [
+        ({"tool@1.0.0", "v1.0.0"}, "tool@1.0.0"),
+        ({"v1.0.0"}, "v1.0.0"),
+        ({"other@1.0.0"}, "abc123"),
+        ({"late@1.0.0", "v1.0.0", "late"}, "abc123"),
+    ],
 )
 def test_package_notes_use_only_their_own_commits_and_a_ref_that_exists(
     monkeypatch: pytest.MonkeyPatch, tags: set[str], base: str
@@ -100,14 +105,61 @@ def test_package_notes_use_only_their_own_commits_and_a_ref_that_exists(
     package = PackageEntry(name="tool", registry="pypi", version_files=("pyproject.toml",), paths=("tool/",))
     release_map = ReleaseMap(mode="scoped", packages=(package,), global_excludes=("tool/tests/",))
     planner = ReleasePlanner(None, release_map)  # type: ignore[arg-type]
-    commits = [commit("fix: mine (#1)"), commit("feat: other (#2)"), commit("feat: only a test (#3)")]
+    commits = [commit("fix: mine (#1)", sha="aaaa1"), commit("feat: other (#2)"), commit("feat: only a test (#3)")]
     for item, file in zip(commits, ["tool/a.py", "app/b.ts", "tool/tests/t.py"], strict=True):
         item.files = [file]
     monkeypatch.setattr(notes, "read_commits", lambda _root, _base: commits)
+    # In the last case the repository tag was set after the first fix of the package.
+    monkeypatch.setattr(notes, "run_git", lambda _root, _args: commits[0].sha if "late" in tags else "")
     plan = PackagePlan(name="tool", registry="pypi", affected=True, published_version="1.0.0", anchor="abc123")
     result: Any = notes._package_notes(planner, plan, tags, None, "example-org/example-repo")
     assert result["draft"].startswith(f"### {notes.FIXES}\n\n- **Mine** (#1)\n\n**Full Changelog**")
     assert result["compare_url"] == f"https://github.com/example-org/example-repo/compare/{base}...tool@1.0.1"
+
+
+def test_a_reverted_change_is_not_released() -> None:
+    feature = commit("feat: x (#1)", sha="aaaaaaaa1")
+    revert = commit('Revert "feat: x (#1)" (#2)', "This reverts commit aaaaaaaa1.", sha="bbbbbbbb2")
+    fix = commit("fix: y (#3)")
+    entries = build_entries([revert, fix, feature])
+    assert [e.reference for e in entries] == ["#3"]
+    assert bump_level(entries) == "patch"
+    by_number = commit('Revert "feat: x" (#2)', "Reverts example-org/example-repo#1")
+    assert build_entries([by_number, feature]) == []
+    # Reverting the revert brings the feature back.
+    again = commit("feat: x again (#4)", "This reverts commit bbbbbbbb2.")
+    assert [e.reference for e in build_entries([again, revert, feature])] == ["#1"]
+
+
+def test_details_keep_the_explanation_of_every_commit() -> None:
+    lead, other = commit("feat: x (#1)", "Lead text."), commit("fix: y (#1)", "Why it matters.")
+    assert build_entries([other, lead])[0].body == "Lead text.\n\nWhy it matters."
+
+
+def test_nothing_is_proposed_without_changes_since_the_last_tag(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(notes, "_last_release_tag", lambda _root, _match: "v1.2.3")
+    monkeypatch.setattr(notes, "read_commits", lambda _root, _base: [])
+    assert notes.lockstep_notes(None, None, None, "example-org/example-repo")["packages"] == []  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("remote", "slug"),
+    [
+        ("git@github.com:example-org/example-repo.git", "example-org/example-repo"),
+        ("https://github.com/example-org/example-repo", "example-org/example-repo"),
+        ("https://git.example.com/a/b.git", None),
+    ],
+)
+def test_the_compare_link_does_not_disappear_when_gh_fails(
+    monkeypatch: pytest.MonkeyPatch, remote: str, slug: str | None
+) -> None:
+    monkeypatch.setattr(notes, "_get_repo_and_default_branch", lambda _repo: (None, "main"))
+    monkeypatch.setattr(notes, "run_git", lambda _root, _args: remote)
+    if slug is None:
+        with pytest.raises(RuntimeError, match="GitHub repository"):
+            notes._repo_slug(None)  # type: ignore[arg-type]
+    else:
+        assert notes._repo_slug(None) == slug  # type: ignore[arg-type]
 
 
 def test_parse_log_keeps_a_body_with_several_lines() -> None:

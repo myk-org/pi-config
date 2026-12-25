@@ -53,6 +53,8 @@ _MERGE_PR_RE = re.compile(r"^Merge pull request #(\d+)")
 _TRAILER_RE = re.compile(
     r"^(?:[A-Z][A-Za-z-]*-[Bb]y: .*|(?:Refs|Closes|Fixes|Resolves):? (?:#|https?:).*|-{3,})$", re.MULTILINE
 )
+_REVERT_RE = re.compile(r"This reverts commit ([0-9a-f]{7,40})|^Reverts (?:[\w.-]+/[\w.-]+)?#(\d+)", re.MULTILINE)
+_GITHUB_REMOTE_RE = re.compile(r"github\.com(?::\d+)?[:/]([\w.-]+/[\w.-]+?)(?:\.git)?/?$")
 _FIXUP_RE = re.compile(r"\breview\b|\bfix-?ups?\b", re.IGNORECASE)
 _VERSION_RE = re.compile(r"^(?P<prefix>.*?)(?P<core>\d+\.\d+\.\d+)(?P<pre>-[0-9A-Za-z.-]+)?$")
 
@@ -163,16 +165,36 @@ def _entry(pr: int | None, commits: list[LogCommit]) -> Entry:
     section = BREAKING if breaking else _SECTION_OF_TYPE.get(main_type, MAINTENANCE)
     match = _CONVENTIONAL_RE.match(lead.subject)
     text = _PR_REF_RE.sub("", match.group("text") if match else lead.subject).strip()
-    body = re.sub(r"\n{3,}", "\n\n", _TRAILER_RE.sub("", lead.body)).strip()
+    # The explanation can be on any commit of the pull request; the lead commit comes first.
+    bodies = [_TRAILER_RE.sub("", c.body).strip() for c in [lead, *(c for c in commits if c is not lead)]]
+    body = re.sub(r"\n{3,}", "\n\n", "\n\n".join(dict.fromkeys(b for b in bodies if b)))
     if len(body) > MAX_BODY_CHARS:
         body = body[:MAX_BODY_CHARS].rstrip() + "…"
     return Entry(section=section, pr=pr, text=text[:1].upper() + text[1:], body=body, commits=[c.sha for c in commits])
 
 
+def _without_reverted(commits: list[LogCommit]) -> list[LogCommit]:
+    """Drop every commit that a later one reverted, together with its revert. ``commits`` is newest first."""
+    dropped: set[str] = set()
+    for commit in commits:
+        # A revert that was itself reverted changes nothing.
+        if commit.sha in dropped:
+            continue
+        for sha, pr in _REVERT_RE.findall(commit.body):
+            targets = {
+                c.sha
+                for c in commits
+                if c is not commit and ((sha and c.sha.startswith(sha)) or (pr and _pull_request(c) == int(pr)))
+            }
+            if targets:
+                dropped |= targets | {commit.sha}
+    return [c for c in commits if c.sha not in dropped]
+
+
 def build_entries(commits: list[LogCommit]) -> list[Entry]:
     """One entry per pull request (or per commit without one), in changelog order."""
     groups: dict[int | str, list[LogCommit]] = {}
-    for commit in commits:
+    for commit in _without_reverted(commits):
         noise = Commit(hash=commit.sha, short_hash="", subject=commit.subject, body="", author="", date="")
         if _is_changelog_noise(noise):
             continue
@@ -259,8 +281,13 @@ def _package_notes(
         for c in read_commits(planner.repo_root, plan.anchor)
         if any(package.affects(f) and not _path_under_any(f, excludes) for f in c.files)
     ]
-    # The tag of the last publish, in either naming scheme. A package released without one starts at its bump commit.
-    base = next((t for t in (f"{plan.name}@{published}", f"v{published}") if t in tags), plan.anchor)
+    base = plan.anchor
+    own = {c.sha for c in commits}
+    # The tag of the last publish, in either naming scheme, unless it already contains a change listed here.
+    for tag in (f"{plan.name}@{published}", f"v{published}"):
+        if tag in tags and own.isdisjoint(run_git(planner.repo_root, ["rev-list", f"{plan.anchor}..{tag}"]).split()):
+            base = tag
+            break
     notes = _notes(
         name=plan.name,
         current=published,
@@ -287,19 +314,44 @@ def scoped_notes(planner: ReleasePlanner, explicit: str | None, slug: str | None
     }
 
 
+def _last_release_tag(repo_root: Path, tag_match: str | None) -> str | None:
+    """The nearest version tag; a tag such as ``experiment-1.0.0`` only counts when there is no other."""
+    if tag_match is None:
+        try:
+            patterns = ["--match", "v[0-9]*.[0-9]*.[0-9]*", "--match", "[0-9]*.[0-9]*.[0-9]*"]
+            return run_git(repo_root, ["describe", "--tags", "--abbrev=0", *patterns]).strip()
+        except RuntimeError:
+            log.debug("no plain version tag, looking for any tag")
+    return _get_last_tag(tag_match)
+
+
 def lockstep_notes(repo_root: Path, tag_match: str | None, explicit: str | None, slug: str | None) -> dict[str, object]:
-    last_tag = _get_last_tag(tag_match)
+    last_tag = _last_release_tag(repo_root, tag_match)
+    entries = build_entries(read_commits(repo_root, last_tag))
+    if not entries:
+        return {"mode": "lockstep", "packages": []}
     match = _VERSION_RE.match(last_tag or "")
     notes = _notes(
         name=None,
         current=last_tag[len(match.group("prefix")) :] if last_tag and match else last_tag,
         base_ref=last_tag,
         tag_prefix=match.group("prefix") if match else "v",
-        entries=build_entries(read_commits(repo_root, last_tag)),
+        entries=entries,
         explicit=explicit,
         slug=slug,
     )
-    return {"mode": "lockstep", "packages": [notes] if notes["draft"] else []}
+    return {"mode": "lockstep", "packages": [notes]}
+
+
+def _repo_slug(repo_root: Path) -> str:
+    """``owner/repo`` for the compare links; without it the notes would silently miss them."""
+    slug, _ = _get_repo_and_default_branch(None)
+    if slug:
+        return slug
+    match = _GITHUB_REMOTE_RE.search(run_git(repo_root, ["remote", "get-url", "origin"]).strip())
+    if not match:
+        raise RuntimeError("cannot tell the GitHub repository; check `gh auth status` and the origin remote")
+    return match.group(1)
 
 
 def run(*, version: str | None = None, tag_match: str | None = None) -> None:
@@ -313,7 +365,7 @@ def run(*, version: str | None = None, tag_match: str | None = None) -> None:
         print("error: not inside a git repository", file=sys.stderr)
         raise SystemExit(1)
     try:
-        slug, _ = _get_repo_and_default_branch(None)
+        slug = _repo_slug(repo_root)
         if find_release_map(repo_root) is not None:
             planner = ReleasePlanner(repo_root, load_and_validate_map(repo_root))
             result = scoped_notes(planner, explicit, slug)
@@ -322,7 +374,7 @@ def run(*, version: str | None = None, tag_match: str | None = None) -> None:
                 _, tag_match = _detect_version_branch(run_git(repo_root, ["branch", "--show-current"]))
             result = lockstep_notes(repo_root, tag_match, explicit, slug)
     except RuntimeError as exc:
-        log.warning("release notes failed: %s", exc)
+        log.error("release notes failed: %s", exc)
         print(f"error: {exc}", file=sys.stderr)
         raise SystemExit(1) from exc
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))

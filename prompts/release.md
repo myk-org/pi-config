@@ -67,11 +67,10 @@ The first command does the counting: `packages[]` has per package (lockstep: one
 Then write the notes from each `draft`:
 
 - Rewrite every entry for users as `- **Short title** — what changed for them (#42)`. Use `details`, not a second look at the commits.
-- Keep the sections, the references and the compare link. Move an entry when its commit type is misleading; an entry for a big internal
-  redesign goes to `### 🏗️ Architecture`. Never name another package in the notes of this one.
+- Keep the sections, the references and the compare link. An entry for a big internal redesign goes to `### 🏗️ Architecture`. Never name another package in the notes of this one.
 - Scoped: start the notes with `` `<name>` — <current> → <version> (<registry>) ``.
-- The proposed version follows semver: breaking is major, `feat:` is at least minor, the rest is patch. If a change is breaking and no commit
-  says so, take another one from `versions` and change it in the compare link too.
+- The version follows semver from the commit types; do not change it yourself. If a change looks breaking and no commit says so, say that when
+  you ask for approval, and name the version it would be (`versions`). With `--auto`, stop and report it instead of releasing.
 
 ## 4. Approve
 
@@ -81,6 +80,7 @@ Show as text: `current → version` per package, the version files, `skipped` pa
 - Explicit version or `--auto`: continue without asking.
 - Otherwise call `ask_user` with one short line, `Release vX.Y.Z?` (scoped: `Release?`). Options lockstep: `yes`, `major`, `minor`, `patch`,
   `exclude <n>` per version file, `no`. Options scoped: `yes`, `no`, and `<name>: <level>` per package. The numbers for each level are in `versions`.
+  After another level, put its version in the title line, the tag and the compare link.
 
 ## 5. Bump
 
