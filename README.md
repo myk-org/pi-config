@@ -781,9 +781,10 @@ PI_PIDIFF_ENABLE=false pi
 | `uvx myk-pi-tools@latest pr get-review-history` | Return complete review history for a PR as JSON (posted, skipped, resolved findings). Used by reviewers to avoid re-raising dismissed findings |
 | `uvx myk-pi-tools@latest pr get-skipped-comments` | Get previously skipped review comments for a PR |
 | `uvx myk-pi-tools@latest pr claude-md` | Fetch `CLAUDE.md` and `AGENTS.md` content for a PR's repository |
-| `uvx myk-pi-tools@latest release info` | Prerequisite validation for `/release`: clean tree, synced remote, commits since last tag, and canonical repo-local `.pi/prompts/pre-release.md` / `post-release.md` hook detection |
+| `uvx myk-pi-tools@latest release info` | Prerequisite validation for `/release`: clean tree, synced remote, commits since last tag (`--no-commits` leaves them out), and canonical repo-local `.pi/prompts/pre-release.md` / `post-release.md` hook detection |
 | `uvx myk-pi-tools@latest release read-hook <pre\|post>` | Re-validate and read a `/release` hook from the repo root at execution time (repo-root `O_NOFOLLOW` on POSIX, fails closed for configured hooks on platforms without `dir_fd`/`O_NOFOLLOW` while keeping absent hooks non-blocking, 32 KiB max) — safe from nested subdirectories and across branch syncs. Optional `--metadata-only` re-validates without loading content; optional `--expected-sha256 <sha256>` pins the read to an expected digest |
 | `uvx myk-pi-tools@latest release create` | Create a GitHub release with changelog |
+| `uvx myk-pi-tools@latest release notes` | Draft the notes for `/release` as JSON, read-only: one entry per pull request in its changelog section, the version the commits ask for (and the other two levels), the tag, and a compare link from a ref that exists. One set per changed package with a `release-map.toml`, else one since the last tag |
 | `uvx myk-pi-tools@latest release plan` | Scoped-release plan: which packages changed since their last publish (per-package registry-anchored diff windows). Detection only — no proposed versions. Read-only; requires `release-map.toml` at the repo root — without it, reports lockstep mode and changes nothing (issue #965) |
 | `uvx myk-pi-tools@latest release bump-scoped` | Bump ONLY the affected packages' version files. Versions are ALWAYS explicit: `--set NAME=VERSION` per affected package (the versions the LLM/user decided in the `/release` flow) or a global `--version X.Y.Z` — the plan never proposes versions. Each package versions from its own registry history (no global repo-tag guard — no forced jumps for long-skipped packages); tags are per-package `<name>@<version>`. Versions are validated (strict x.y.z, no leading zeros, strictly greater than the registry-published version). Errored packages, undetected version files, or partially-updatable manifests abort before or at the first bad write. Requires `release-map.toml` — without it, exit 1 (use `bump-version` for lockstep) (issue #965). When the repo has a `uv.lock` the bump refreshes it with `uv lock` and reports it under its own `lockfile` key — `updated[]` keeps only version files; a missing or failing `uv` reports `refreshed: false` instead of failing the release. |
 | `uvx myk-pi-tools@latest db` | Review database query commands |
@@ -831,14 +832,14 @@ aborts before a single write. Each package versions from **its own registry hist
 there is deliberately no global repo-tag guard, so a package skipped for several releases
 takes the next version after its own last publish (never a forced jump past the global tag
 sequence). Tags are **per package** (`<name>@<version>`) and cannot collide. The plan
-detects WHAT changed and nothing more — no proposed versions, no bump types. The next
-versions are decided by the LLM and the user in `/release` and passed as
+detects WHAT changed and nothing more. `release notes` proposes the next version of each
+package from its own commits (breaking → major, `feat:` → minor, else patch); you confirm or
+change it in `/release`, and it is passed as
 `--set NAME=VERSION` (without `--set` or `--version`, `bump-scoped` refuses to run).
-`/release --auto` lets the LLM decide per-package versions from each package's commit
-history and skip the approval prompt (while still displaying unmapped changes), and
+`/release --auto` takes the proposed versions and skips the approval prompt (while still displaying unmapped changes), and
 `/release X.Y.Z` overrides every affected package to that version (taking precedence
 over `--auto`). Each shipped package gets its own GitHub release tagged
-`<name>@<version>`. See the Scoped Mode Check in the release prompt.
+`<name>@<version>`.
 
 Without a `release-map.toml`, `release plan` reports lockstep mode and nothing else changes —
 the generic release flow is untouched.
