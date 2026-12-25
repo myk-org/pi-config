@@ -1530,7 +1530,7 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
       onAskChannelChanged: (askChannel) => router.setPersistedGuildAskChannel(askChannel),
       initialPrChannel: router.getPersistedGuildPrChannel(),
       onPrChannelChanged: (prChannel) => router.setPersistedGuildPrChannel(prChannel),
-      onChannelBound: (sessionId, channelId) => {
+      onChannelBound: (sessionId, channelId, channelGone) => {
         guildRuntimeState.targets = guildRuntimeState.targets ?? {};
         if (channelId) {
           guildRuntimeState.targets[sessionId] = { channelId, threadId: null };
@@ -1548,12 +1548,15 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
           delete guildRuntimeState.targets[sessionId];
           if (guildRuntimeState.promptOnlyTargets) delete guildRuntimeState.promptOnlyTargets[sessionId];
           if (guildRuntimeState.streams) delete guildRuntimeState.streams[sessionId];
-          if (guildRuntimeState.pendingPrompts) delete guildRuntimeState.pendingPrompts[sessionId];
           sessionOpenTasks.delete(sessionId);
           sessionLastErrorEmbed.delete(sessionId);
           turnWorkThreads.clearSession(sessionId);
           void turnReactions.clearSession(sessionId, { markError: true });
-          void mirroredPrompts.settleForSession(sessionId, null, "cancelled");
+          // A deleted channel does not end the session: its open question can still be answered in #ask-user.
+          if (!channelGone) {
+            if (guildRuntimeState.pendingPrompts) delete guildRuntimeState.pendingPrompts[sessionId];
+            void mirroredPrompts.settleForSession(sessionId, null, "cancelled");
+          }
         }
       },
       log,

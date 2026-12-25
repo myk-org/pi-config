@@ -1872,7 +1872,7 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
     assert.equal(modalReplies.length, 1);
   });
 
-  async function submitMirroredAskUserModal(promptId: string, submittedValue: string) {
+  async function submitMirroredAskUserModal(promptId: string, submittedValue: string, beforeAnswer?: (client: FakeClient) => void) {
     const bot = startBot({
       live: ["s1"],
       watchedSessionId: "s1",
@@ -1900,6 +1900,8 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
 
     const askDelivery = client.deliveries.find((d: any) => d.channelId === ASK_CHAN);
     assert.ok(askDelivery, "expected prompt mirrored to #ask-user");
+    beforeAnswer?.(client);
+    await settle();
 
     await bot.interaction({
       user: { id: USER, username: "tester" },
@@ -1935,6 +1937,40 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
       bot.sends.map((s: any) => [s.sessionId, s.type, s.id, s.value]),
       [["s1", "extension_ui_response", "ask-mirror-literal", "1"]],
     );
+  });
+
+  it("keeps a question answerable in #ask-user when the session channel is deleted", async () => {
+    const { bot } = await submitMirroredAskUserModal("ask-channel-gone", "Prod", (c) => {
+      c.emit("channelDelete", { id: GUILD_CHAN });
+    });
+    assert.deepEqual(bot.sends.map((s: any) => [s.id, s.value]), [["ask-channel-gone", "Prod"]]);
+  });
+
+  it("stops sending to a session channel after Discord answers Unknown Channel", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: null,
+      responseChannelId: null,
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+    });
+    const client = built.at(-1)!;
+    let fetches = 0;
+    client.channels.fetch = async (id: string) => {
+      if (id === GUILD_CHAN) fetches += 1;
+      throw Object.assign(new Error("Unknown Channel"), { code: 10003 });
+    };
+    const ask = async (id: string) => {
+      bot.hooks[0]!("s1", { type: "extension_ui_request", id, method: "input", title: "Name?" });
+      await settle();
+    };
+    await ask("first");
+    assert.ok(fetches > 0, "the first question must be sent to the session channel");
+    fetches = 0;
+    await ask("second");
+    assert.equal(fetches, 0);
   });
 
   it("submitting an ask_user Modal from #ask-user deletes the #ask-user mirror copy", async () => {
