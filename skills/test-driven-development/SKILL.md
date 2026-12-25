@@ -34,12 +34,12 @@ Never delete working code because its test came later.
 - Calls the real entry point and checks the result, not how it was reached.
 - Puts related cases in one table (`for (const [input, expected] of cases)`, `@pytest.mark.parametrize`). Do not split them into one test each.
 - Goes into the existing test file of the module.
-- Uses fakes for ports, processes, files, services, and accounts.
+- Unit test: uses fakes for ports, processes, files, services, and accounts. Only an integration test whose subject is that boundary uses an isolated real one, such as a test container.
 
 ## Delete a test that
 
 - cannot fail, or repeats the code it tests
-- only checks wording, styling, a count, or that a source file contains some text
+- only checks wording, styling, an incidental count, or that a source file contains some text. Keep a test of a real limit, such as a quota or queue size.
 - breaks on a refactoring that changes no behavior
 - checks a library, a mock, or a feature that is gone
 

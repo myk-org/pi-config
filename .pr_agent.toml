@@ -11,7 +11,7 @@ push_commands = ["/agentic_review"]
 comments_location_policy = "both"
 inline_comments_severity_threshold = 1
 issues_user_guidelines = """
-Tests in this repo exist to catch real bugs. Report a missing test only when the change adds security or guard logic, a parser, or a state change that can lose data, and no test covers it. Name the concrete bug the test would catch.
+Tests in this repo exist to catch real bugs. Report a missing test only when the change fixes a bug, changes a contract that other code depends on, or adds security or guard logic, a parser, or a state change that can lose data, and no test covers it. Name the concrete bug the test would catch.
 
 Do not report:
 - missing tests for anything else, such as UI text, docs, prompts, settings lists, logging, or a branch that only fails closed;
@@ -21,7 +21,7 @@ Do not report:
 
 Do report:
 - a unit test that uses a real port, process, file, service, or account;
-- a test that cannot fail, repeats the code it tests, or only checks wording or a count. The fix is to delete it.
+- a test that cannot fail, repeats the code it tests, or only checks wording or an incidental count (not a real limit such as a quota). The fix is to delete it.
 """
 compliance_user_guidelines = """
 Use `AGENTS.md` for the rules of this repo. The files in `skills/`, `agents/`, and `rules/` are products of this repo for its users. Do not check pull requests against them, and do not ask for more, split, or test-first tests because of them.
