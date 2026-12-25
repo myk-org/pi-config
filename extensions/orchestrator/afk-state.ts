@@ -247,23 +247,6 @@ const activeAutoAfkTimers = new Map<string, Set<() => void>>();
 const registeredSessions = new Set<RegisteredAfkSession>();
 const persistedEpisodeCheckedSessions = new Set<string>();
 
-/**
- * Give `ask_user` back to a session that lost it: up to 8.16 AFK mode switched the tool off, and a
- * reload while AFK forgot to switch it on again. Now a call while AFK is answered, and the tool
- * list stays as it is, because every change makes most providers drop the prompt cache.
- */
-function restoreAskUserTool(pi: ExtensionAPI, ctx: any): void {
-  const branch: any[] = ctx?.sessionManager?.getBranch?.() ?? [];
-  const names = (tools: any): string[] => (tools ?? []).map((tool: any) => tool?.name ?? tool);
-  const last = [...branch].reverse().find(({ message }: any) =>
-    message?.role === "system" && names([...(message.toolsAdded ?? []), ...(message.toolsRemoved ?? [])]).includes("ask_user"));
-  if (!last || names(last.message.toolsAdded).includes("ask_user")) return;
-  const active = pi.getActiveTools();
-  if (active.includes("ask_user")) return;
-  pi.setActiveTools([...active, "ask_user"]);
-  log.info("ask_user_tool_restored");
-}
-
 let globalCache: GlobalPresenceCache = {
   initialized: false,
   filePath: "",
@@ -1621,7 +1604,6 @@ export function registerAfkState(pi: ExtensionAPI): void {
     ensureGlobalWatcher();
     const key = resolveBridgeSessionKey(ctx);
     const reason = event?.reason ?? "unknown";
-    restoreAskUserTool(pi, ctx);
     if (reason === "reload" || reason === "startup" || reason === "unknown") {
       reconcilePersistedScopedEpisode(ctx, key, true);
       const state = getAfkState(ctx);

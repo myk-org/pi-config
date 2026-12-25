@@ -37,27 +37,23 @@ function sameButCut(a: string, b: string): boolean {
  */
 export function stableCodemodeSection(current: string, previous: string | undefined): string {
   const marked = current.split("\n");
-  const connecting = marked.some((line) => line.startsWith("- ") && CONNECTING_NOTE.test(line));
   const lines = marked.map((line) => (line.startsWith("- ") ? line.replace(CONNECTING_NOTE, "") : line));
   if (previous === undefined) return lines.join("\n");
+  // A connecting server has no description and no tools yet: what the model has says more.
+  const connecting = new Set(namespaces(lines.filter((line, i) => line !== marked[i])).keys());
 
   const previousLines = previous.split("\n");
   const known = namespaces(previousLines);
-  // A connecting server has no description and no tools yet: what the model has says more.
-  if (
-    connecting &&
-    !CONNECTING_NOTE.test(previous) &&
-    ungroupedPart(lines) === ungroupedPart(previousLines) &&
-    [...namespaces(lines).keys()].every((name) => known.has(name))
-  ) {
-    return previous;
-  }
-  return lines
-    .map((line) => {
-      const before = known.get(NAMESPACE_LINE.exec(line)?.[1] ?? "");
-      return before !== undefined && sameButCut(line, before) ? before : line;
-    })
-    .join("\n");
+  const kept = lines.map((line) => {
+    const name = NAMESPACE_LINE.exec(line)?.[1] ?? "";
+    const before = known.get(name)?.replace(CONNECTING_NOTE, "");
+    return before !== undefined && (connecting.has(name) || sameButCut(line, before)) ? before : line;
+  });
+  // The whole text, because a listed server can also have the declarations of its tools below its line.
+  const now = namespaces(kept);
+  const sameServers = now.size === known.size && [...now].every(([name, line]) => known.get(name) === line);
+  if (connecting.size > 0 && sameServers && ungroupedPart(kept) === ungroupedPart(previousLines)) return previous;
+  return kept.join("\n");
 }
 
 /** The `codemode` section the model has: the last one a system message of this branch set. */

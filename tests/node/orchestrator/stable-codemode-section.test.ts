@@ -35,8 +35,12 @@ describe("codemode section across a reload (#2193)", () => {
     const added = [...connected, { name: "mcp__zoo", pending: true }];
     assert.match(stableCodemodeSection(section(added), sent), /^- mcp__zoo$/m);
     assert.doesNotMatch(stableCodemodeSection(section(connected.slice(1)), sent), /mcp__docs/);
+    const oneGone = stableCodemodeSection(section(starting.slice(1)), sent);
+    assert.doesNotMatch(oneGone, /mcp__docs/);
+    assert.match(oneGone, /^- mcp__wiki: Search/m);
     const renamed = [connected[0], { name: "mcp__jobs", description: "Runs jobs" }, connected[2]];
     assert.match(stableCodemodeSection(section(renamed), sent), /^- mcp__jobs: Runs jobs$/m);
+    assert.match(stableCodemodeSection(section([starting[0], ...renamed.slice(1)]), sent), /^- mcp__jobs: Runs jobs$/m);
   });
 
   it("changes what Pi's codemode extension writes after it", async () => {

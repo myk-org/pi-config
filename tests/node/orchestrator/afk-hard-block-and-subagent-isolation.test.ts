@@ -283,21 +283,6 @@ describe("AFK hard-block on ask_user (#1949)", () => {
     await fire("before_agent_start", { prompt: "I am back" }, ctx);
     assert.deepEqual(setActiveToolsCalls, []);
   });
-
-  it("gives ask_user back to a session that an older version left without it", async () => {
-    const cwd = makeTempDir("afk-1949-tools-heal-");
-    tempDirs.push(cwd);
-    const added = { type: "message", message: { role: "system", toolsAdded: [{ name: "read" }, { name: "ask_user" }] } };
-    const removed = { type: "message", message: { role: "system", toolsRemoved: ["ask_user"] } };
-    for (const [branch, expected] of [[[added, removed], true], [[added], false], [[], false]] as const) {
-      const { pi, fire, getActiveTools } = makeFakePi(["read"]);
-      registerAfkState(pi);
-      const { ctx } = makeCtx(cwd, "sess-tools-heal");
-      ctx.sessionManager.getBranch = () => branch;
-      await fire("session_start", { reason: "reload" }, ctx);
-      assert.equal(getActiveTools().includes("ask_user"), expected);
-    }
-  });
 });
 
 describe("Subagent-spawned PTY isolation from global ~/.pi/afk.json (#1949)", () => {
