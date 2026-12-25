@@ -1371,6 +1371,12 @@ export function dangerousPatternLabel(pattern: RegExp): string {
   return DANGEROUS_RULE_BY_PATTERN.get(pattern)?.label ?? String(pattern);
 }
 
+/** ` Matched rules: a, b.` for the statements. Never contains command text, which may hold secrets. */
+function describeMatchedDangerousRules(statements: readonly string[]): string {
+  const labels = DANGEROUS.filter((p) => statements.some((stmt) => p.test(stmt))).map((p) => dangerousPatternLabel(p));
+  return labels.length > 0 ? ` Matched rules: ${[...new Set(labels)].join(", ")}.` : "";
+}
+
 /** Explanation for a DANGEROUS pattern object (O(1) lookup against DANGEROUS_RULES). */
 export function dangerousPatternExplanation(pattern: RegExp): DangerousExplanation {
   return (
@@ -1905,6 +1911,27 @@ export function unquotedSegments(
   }
   push(command.length, start, conditional);
   return segments;
+}
+
+/** Builtins and syntax that can set a variable without a visible `NAME=`, or hide the command that does. */
+const HIDDEN_VAR_MUTATION_RE =
+  /\b(?:eval|source|read|mapfile|readarray|getopts|let|unset|declare|typeset|local|export|readonly|select|coproc|IFS)\b|(?:^|[;&|({\n])[ \t]*\.\s|(?:^|[;&|(){\n]|\b(?:do|then|else|elif|if|while|until|exec|command|builtin|env)\s)[ \t]*[$`]/;
+const BASH_MANAGED_VAR_RE =
+  /^(?:_|PWD|OLDPWD|S?RANDOM|SECONDS|LINENO|REPLY|HISTCMD|E?UID|PPID|PIPESTATUS|GROUPS|FUNCNAME|EPOCH\w+|BASH\w*)$/;
+
+/**
+ * True only when `command` names `name` as a possible assignment target exactly once, so the one
+ * assignment or `for` header the caller is looking at is the only thing that can set it. Works on
+ * text with quotes removed, so code inside `eval '...'`, functions and nested shells counts too.
+ */
+export function isShellVarSetOnce(command: string, name: string): boolean {
+  if (BASH_MANAGED_VAR_RE.test(name)) return false;
+  const plain = preprocessAnsiCQuotes(command).replace(/\\\r?\n|["'\\]/g, "");
+  if (HIDDEN_VAR_MUTATION_RE.test(plain)) return false;
+  if (/\bprintf\b/.test(plain) && /-\w*v/.test(plain)) return false;
+  // `-d` is an ordinary flag, but `-vd` / `-ad` attach a variable name to an option.
+  const sites = plain.match(new RegExp(`(?<![\\w$/.-]|\\$\\{)${name}(?!\\w)|(?<=\\s)-[A-Za-z]+${name}(?!\\w)`, "g"));
+  return sites?.length === 1;
 }
 
 /** The target of a `cd` at the start of a segment, honouring quoting and `~`. */
@@ -13739,7 +13766,8 @@ async function checkDangerousCommands(
     return {
       block: true,
       reason:
-        "Dangerous command blocked (no UI for confirmation). Do NOT retry with an equivalent command (e.g., find -delete, perl, python os.remove). Stop and report this block to the user.",
+        `Dangerous command blocked (no UI for confirmation).${describeMatchedDangerousRules(unapproved)} ` +
+        "Do NOT retry with an equivalent command (e.g., find -delete, perl, python os.remove). Stop and report this block to the user.",
     };
   }
 
@@ -15768,6 +15796,10 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
       };
 
       const vars = new Map(parentVars);
+      // The subset of `vars` whose value is proven: one plain top-level assignment of a static path.
+      const provenVars = new Map<string, string>();
+      const isStaticPath = (val: string): boolean =>
+        /^[A-Za-z0-9_.\/~@%+,=:-]+$/.test(val) && !/(?:^|\/)\.\.(?:\/|$)/.test(val);
       let sawPiPathVar = [...parentVars.values()].some((v) => /\.pi\b/i.test(v));
       let sawPiFragmentVar = [...parentVars.values()].some(isPiSettingsFragmentVal);
       let sawStateDbFragmentVar = [...parentVars.values()].some((v) =>
@@ -15855,6 +15887,21 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
             sawPiFragmentVar = true;
           }
           if (/\.pi\/(?:data|run)|state\.db|restricted_folder_approvals|tool_host_approvals/i.test(val)) sawStateDbFragmentVar = true;
+        }
+
+        const isPlainTopLevelAssignment =
+          seg.depth === 0 &&
+          !seg.conditional &&
+          !seg.backgrounded &&
+          rawTokens.every((tok) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) &&
+          !/\b(?:if|case|while|until|for|select)\b|[{]|[&|\\]\s*$/.test(prefixBeforeSeg);
+        if (isPlainTopLevelAssignment) {
+          for (const tok of rawTokens) {
+            const eq = tok.indexOf("=");
+            const name = tok.slice(0, eq);
+            const val = expandShellVars(tok.slice(eq + 1), provenVars);
+            if (isStaticPath(val) && isShellVarSetOnce(script, name)) provenVars.set(name, val);
+          }
         }
 
         const expandedSeg = expandShellVars(seg.text, vars);
@@ -15951,7 +15998,24 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
           effectiveCmdIdx,
           cmdWord,
         );
-        for (const clean of writeTargets) {
+        // Same targets, in the same order, written literally and with only proven variables expanded.
+        const targetsWith = (known: Map<string, string>): string[] => {
+          const text = expandShellVars(seg.text, known);
+          return extractWriteTargets(text, tokenize(text), effectiveCmdIdx, cmdWord);
+        };
+        const literalTargets = provenVars.size > 0 ? targetsWith(new Map()) : [];
+        const provenTargets = provenVars.size > 0 ? targetsWith(provenVars) : [];
+        const isProvenNonSettingsTarget = (i: number): boolean => {
+          const target = provenTargets[i];
+          return (
+            target !== undefined &&
+            target === writeTargets[i] &&
+            Boolean(literalTargets[i]?.includes("$")) &&
+            isStaticPath(target) &&
+            !/\.pi\/.*(?:pi-config|settings\.json)/i.test(target)
+          );
+        };
+        for (const [targetIdx, clean] of writeTargets.entries()) {
           if (
             /\.pi\/(?:data|run)\/[^\s"'`;|&)]*[$*?[{`]/i.test(clean) ||
             (sawStateDbFragmentVar && /(?:\.pi\/|\$)/i.test(clean))
@@ -15970,7 +16034,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
             enfLog.debug("protected_settings_param_transform_redirect_blocked", "target", clean);
             return "settings";
           }
-          if (sawPiFragmentVar && /(?:\.pi\/|\$)/i.test(clean)) {
+          if (sawPiFragmentVar && /(?:\.pi\/|\$)/i.test(clean) && !isProvenNonSettingsTarget(targetIdx)) {
             enfLog.debug("protected_settings_fragment_var_redirect_blocked", "target", clean);
             return "settings";
           }

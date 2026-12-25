@@ -986,6 +986,14 @@ Run `/forget-approvals` (or `/forget-approvals session` / `/forget-approvals per
 | `outside_cwd_allowlist` | string list | `[]` | none (settings file only) | Real external paths/directories outside `cwd` explicitly allowed under `outside_cwd_access`. | Agent-edit protected. Global entries always apply; project entries apply only when `.pi/pi-config-settings.json` is untracked & non-symlinked. Editable in `/pi-config-settings`, PiDash Settings, or populated via `Always Allow Path` / `Always Allow Directory` in `ask` mode. |
 | `outside_symlinks_cwd_allowlist` | string list | `[]` | none (settings file only) | Allowlisted symlinks inside `cwd` whose targets point outside `cwd`. | Agent-edit protected. Supports plain symlink path (`".pi/skills/pr-workflow"`) or target-pinned (`".pi/skills/pr-workflow -> /path/to/target"`). Auto-populated with target-pinned entries for existing escaping symlinks on interactive Pi start, `/new`, `/reload`, `/fork`, and when enabling `outside_cwd_access` (untracked project settings only; existing pins are never overwritten if a symlink is later repointed). Permits access **only** through the allowlisted symlink inside `cwd` (never direct external access unless also in `outside_cwd_allowlist`). Editable in `/pi-config-settings`, PiDash Settings, or populated via `Always Allow Symlink` in `ask` mode. |
 
+**What the `bash` check understands:** it follows values that are fixed in the command, and blocks a path it can't work out.
+
+- `/dev/tcp/<host>/<port>` and `/dev/udp/<host>/<port>` in a Bash redirect are network sockets, not files.
+- `for d in x y; do ls ~/.pi/logs/$d; done` is checked once for each listed value.
+- Text that `echo` or `printf` only prints is not a path, unless another command then runs or reads it.
+- `ssh host '...'` runs on the other machine, so a `cd` in it is not a local one. Local redirects and `$(...)` are still checked.
+- Arguments of a function that only puts them in a `curl` or `wget` URL are not paths.
+
 ### `tool_permissions`
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
