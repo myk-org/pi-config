@@ -103,6 +103,7 @@ pi-config/
 │   │   ├── usage-recording.ts           # Off-transcript session usage recording via Pi 1.8.0+ `pi.appendUsage()` for ephemeral subagents, async/cron/dream workers, and advisor (#1641)
 │   │   ├── snapshots.ts                 # Git-backed per-turn shadow-tree snapshots with `/undo` and `/redo` commands (`turn_snapshots`) (#1449)
 │   │   ├── qa-overlay.ts                # `/qa` human Q&A reader overlay (`qa_overlay_shortcut`), 1-key `pasteToEditor()` quoting (`r`, `1`–`9`), and 1-line buried-answer widget hint (#1453)
+│   │   ├── stable-codemode-section.ts # Keep the `codemode` prompt section unchanged while MCP servers connect, so the prompt cache survives a reload (#2193)
 │   │   ├── state-db.ts                  # Shared node:sqlite WAL state store (.pi/data/state.db, Float32 BLOB embeddings, legacy JSONL migration)
 │   │   ├── state-jsonl.ts               # JSONL append log + legacy JSONL helpers (JsonlAppendLog, truncateJsonlFile, parseLastValidLine)
 │   │   ├── session-validation.ts    # Session start tool checks, Pi version floor, copy-on-write self-healing of malformed assistant content & interrupted tool calls (`context` + `/repair`), and upgrade changelog notification (#1577)

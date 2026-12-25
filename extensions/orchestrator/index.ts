@@ -37,6 +37,7 @@ import {
 import { registerRules } from "./rules.js";
 import { registerSessionValidation } from "./session-validation.js";
 import { registerTmpCleanup } from "./tmp-cleanup.js";
+import { registerStableCodemodeSection } from "./stable-codemode-section.js";
 import { registerStatusLine } from "./status-line.js";
 import { registerSubagentTool } from "./subagent-tool.js";
 import { registerGithubAutocomplete } from "./github-autocomplete.js";
@@ -663,6 +664,7 @@ export default function (pi: ExtensionAPI) {
   migrateMcpConfig();
   // Auto-activate Pi's built-in codemode tool on session_start when available and not excluded (#1451).
   registerCodemodeActivation(pi);
+  registerStableCodemodeSection(pi);
 
   // ── list_models tool — LLM-callable model discovery ──
   pi.registerTool({
