@@ -327,3 +327,23 @@ def test_peers_of_a_remote_repo_are_those_on_its_machine(monkeypatch: pytest.Mon
     monkeypatch.setattr(sp, "_collect_coms_peers_from_pi_ws", lambda _slugs: peers)
     found = sp.collect_remote_coms_peers(_remote(_worktree("/home/dev/example-repo")))
     assert [p["name"] for p in found] == ["there"]
+
+
+def test_unreadable_repo_is_reported_once_until_it_is_readable_again(
+    hub: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    hub.targets = [SimpleNamespace(slug="example-repo", repo_path=Path("/nonexistent/example-repo"))]
+    states = iter(["transient_error", "transient_error", "valid", "transient_error"])
+    monkeypatch.setattr(srv, "_classify_repo_root", lambda _p: next(states))
+    for expected in (1, 1, 1, 2):
+        assert srv.StatusPageHTTPServer.prune_stale_targets(hub) == []
+        assert caplog.text.count("skipping_prune_transient_error") == expected
+
+
+def test_closed_browser_connection_is_not_printed_as_a_crash(hub: Any, capsys: pytest.CaptureFixture[str]) -> None:
+    for error, printed in ((BrokenPipeError("gone"), False), (ValueError("real bug"), True)):
+        try:
+            raise error
+        except (OSError, ValueError):
+            hub.handle_error(None, ("127.0.0.1", 1))
+        assert ("Traceback" in capsys.readouterr().err) is printed

@@ -356,17 +356,24 @@ def _network_mount_state(mount: Any) -> str:
     return "transient_error" if mount.fstype == "autofs" else "network_unavailable"
 
 
+def _log_unread_mount(action: str, path: Path, mount: Any) -> None:
+    """The caller reports an idle automount (once), so only a real network mount is a warning here."""
+    log.log(
+        logging.DEBUG if mount.fstype == "autofs" else logging.WARNING,
+        "network_mount_unavailable action=%s path=%s mountpoint=%s fstype=%s source=%s",
+        action,
+        path,
+        mount.mountpoint,
+        mount.fstype,
+        mount.source,
+    )
+
+
 def _classify_repo_root(repo_dir: Path) -> str:
     """Classify a registered git root as ``valid``, ``stale``, ``network_unavailable``, or ``transient_error``."""
     mount = _unavailable_network_mount(repo_dir)
     if mount is not None:
-        log.warning(
-            "network_mount_unavailable action=skip_classify path=%s mountpoint=%s fstype=%s source=%s",
-            repo_dir,
-            mount.mountpoint,
-            mount.fstype,
-            mount.source,
-        )
+        _log_unread_mount("skip_classify", repo_dir, mount)
         return _network_mount_state(mount)
     try:
         st = os.stat(repo_dir)
@@ -380,13 +387,7 @@ def _classify_repo_root(repo_dir: Path) -> str:
     dot_git = repo_dir / ".git"
     dot_git_mount = _unavailable_network_mount(dot_git)
     if dot_git_mount is not None:
-        log.warning(
-            "network_mount_unavailable action=skip_classify_git path=%s mountpoint=%s fstype=%s source=%s",
-            dot_git,
-            dot_git_mount.mountpoint,
-            dot_git_mount.fstype,
-            dot_git_mount.source,
-        )
+        _log_unread_mount("skip_classify_git", dot_git, dot_git_mount)
         return "network_unavailable"
     try:
         git_st = os.stat(dot_git)
@@ -420,13 +421,7 @@ def _classify_repo_root(repo_dir: Path) -> str:
         joined = candidate if candidate.is_absolute() else (repo_dir / candidate)
         gitdir_mount = _unavailable_network_mount(joined)
         if gitdir_mount is not None:
-            log.warning(
-                "network_mount_unavailable action=skip_classify_gitdir path=%s mountpoint=%s fstype=%s source=%s",
-                joined,
-                gitdir_mount.mountpoint,
-                gitdir_mount.fstype,
-                gitdir_mount.source,
-            )
+            _log_unread_mount("skip_classify_gitdir", joined, gitdir_mount)
             return "network_unavailable"
         resolved = candidate if candidate.is_absolute() else joined.resolve()
         try:
@@ -1446,7 +1441,8 @@ class AutoRefreshManager:
                         stop_event=server.stop_event,
                     )
                     if code != 0 and not server.stop_event.is_set():
-                        snippet = (detail or f"exit {code}").splitlines()[0][:200]
+                        # The reason is the last line: a traceback starts with a fixed text.
+                        snippet = (detail.strip() or f"exit {code}").splitlines()[-1][:200]
                         log.warning("auto_refresh_repo_failed slug=%s code=%d detail=%s", target.slug, code, snippet)
                         errors.append(f"{target.slug}: refresh failed (exit {code})")
                 except Exception as exc:
@@ -1843,6 +1839,8 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
         # Repos of other machines, known from ``pi-ws-server`` only: (machine, identity or path) -> target.
         self.remote_targets: dict[tuple[str, str], RepoTarget] = {}
         self.remote_hub_reachable = True
+        # Registered repos whose folder could not be read at the last check: reported once, not on every check.
+        self.unreadable_repos: set[Path] = set()
         self.stop_event = stop_event
         self.remote_read_only = bool(remote_read_only)
         self.out_dir = str(self.targets[0].out_dir) if self.targets else ""
@@ -1855,6 +1853,13 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
         except ValueError:
             pass
         super().__init__(server_address, handler_cls)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """A browser that closed its connection early is not an error; everything else is reported."""
+        if isinstance(sys.exc_info()[1], ConnectionError):
+            log.debug("client_disconnected")
+            return
+        super().handle_error(request, client_address)
 
     def snapshot_targets(self) -> list[RepoTarget]:
         with self.targets_lock:
@@ -1962,7 +1967,10 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
                     pruned_slugs.append(target.slug)
                     pruned_paths.append(str(target.repo_path))
                 else:
-                    if state == "transient_error":
+                    if state != "transient_error":
+                        self.unreadable_repos.discard(target.repo_path)
+                    elif target.repo_path not in self.unreadable_repos:
+                        self.unreadable_repos.add(target.repo_path)
                         log.warning("skipping_prune_transient_error slug=%s path=%s", target.slug, target.repo_path)
                     kept.append(target)
             if not pruned_slugs:
@@ -2904,6 +2912,8 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as exc:
         code = exc.code
         return int(code) if isinstance(code, int) else (1 if code else 0)
+
+    logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s")
 
     bind_address = _parse_bind_address(args.bind)
     if bind_address is None:

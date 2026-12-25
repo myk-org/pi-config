@@ -197,7 +197,6 @@ async function startStack(wsOpts: StartPiWsServerOptions = {}) {
     piWsUrl: `ws://127.0.0.1:${wsServer.port}/ws/client`,
     enableDiscord: false,
     registerSignalHandlers: false,
-    enableDebugLogFile: false,
   });
   pidashServers.push(pidash);
   await pidash.waitForHubReady();

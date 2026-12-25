@@ -4845,7 +4845,6 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
       piWsToken: clientToken,
       enableDiscord: false,
       registerSignalHandlers: false,
-      enableDebugLogFile: false,
       settingsAuthSecret: secret,
     });
     pidashHandles.push(pidash);
