@@ -804,6 +804,7 @@ All defaults match the pre-setting hardcoded values.
 | `memory_near_duplicate_threshold` | number | `0.9` | `PI_MEMORY_NEAR_DUPLICATE_THRESHOLD` | Similarity above which `memory_add` reinforces an existing entry instead of adding. |
 | `memory_conflict_similarity` | number | `0.55` | `PI_MEMORY_CONFLICT_SIMILARITY` | Similarity floor for contradiction candidates in the conflict gate. |
 | `memory_max_active_entries` | int | `40` | `PI_MEMORY_MAX_ACTIVE_ENTRIES` | Total cap on active entries applied during rebuild. |
+| `review_learning` | boolean | `true` | `PI_REVIEW_LEARNING` | Shows addressed review findings again when the same files are edited. |
 
 ```json
 {

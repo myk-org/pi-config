@@ -76,8 +76,11 @@ const lastAuditedSetting = new Map<string, string>();
 function logResolvedSettingIfChanged(context: { key: string } & Record<string, unknown>, value: unknown): void {
   // The value only decides whether to log; it is never written.
   const line = JSON.stringify([context, value]);
-  if (lastAuditedSetting.get(context.key) === line) return;
+  const last = lastAuditedSetting.get(context.key);
+  if (last === line) return;
   lastAuditedSetting.set(context.key, line);
+  // A default is not a decision: every process would write one line per setting for it.
+  if (last === undefined && context.source === "default") return;
   log.debug("resolved setting", context);
 }
 
