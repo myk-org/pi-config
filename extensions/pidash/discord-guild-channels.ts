@@ -619,7 +619,7 @@ export function isPermissionOverwriteError(error: unknown): boolean {
   return /missing permissions|manage.?roles|permission.?overwrites|50013/i.test(String(rec.message ?? error));
 }
 
-function isUnknownChannelError(error: unknown): boolean {
+export function isUnknownChannelError(error: unknown): boolean {
   if (!error || typeof error !== "object") {
     return /unknown channel|10003/i.test(String(error ?? ""));
   }
@@ -1084,7 +1084,8 @@ export interface GuildChannelPort {
   onAskChannelChanged?: (askChannel: PersistedGuildAskChannel | null) => void;
   initialPrChannel?: PersistedGuildPrChannel | null;
   onPrChannelChanged?: (prChannel: PersistedGuildPrChannel | null) => void;
-  onChannelBound?: (sessionId: string, channelId: string | null) => void;
+  /** `channelGone`: the channel was deleted in Discord, which says nothing about the session itself. */
+  onChannelBound?: (sessionId: string, channelId: string | null, channelGone?: boolean) => void;
   reconnectGraceMs?: number;
   maxChannelsPerCategory?: number;
   now?: () => number;
@@ -1129,6 +1130,8 @@ export interface GuildChannelManager {
   sessionIdForChannel(channelId: string): string | null;
   channelIdForSession(sessionId: string): string | null;
   hasActiveChannel(sessionId: string): boolean;
+  /** Forget a session channel that no longer exists in Discord. True when a session was mapped to it. */
+  onChannelGone(channelId: string): boolean;
   getMappings(): Record<string, PersistedGuildChannel>;
   getStatusSnapshot(): DiscordGuildStatusSnapshot;
   dispose(): void;
@@ -1167,6 +1170,8 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
 
   const mappings = new Map<string, PersistedGuildChannel>();
   const channelToSession = new Map<string, string>();
+  /** Channels Discord reported deleted. Ids are never reused, so an ensure that already picked one must not bind it. */
+  const goneChannelIds = new Set<string>();
   const subagentsMap = new Map<string, DiscordMappedSubagentView>();
   const subagentThreadIds = new Map<string, string>();
   const subagentInFlight = new Map<string, Promise<DiscordMappedSubagentView | null>>();
@@ -1274,7 +1279,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     port.onMappingsChanged?.(snapshotMappings());
   }
 
-  function removeMapping(sessionId: string): void {
+  function removeMapping(sessionId: string, channelGone = false): void {
     const previous = mappings.get(sessionId);
     if (!previous) return;
     clearHeaderDebounce(sessionId);
@@ -1283,8 +1288,18 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     if (channelToSession.get(previous.channelId) === sessionId) {
       channelToSession.delete(previous.channelId);
     }
-    port.onChannelBound?.(sessionId, null);
+    port.onChannelBound?.(sessionId, null, channelGone);
     port.onMappingsChanged?.(snapshotMappings());
+  }
+
+  function onChannelGone(channelId: string): boolean {
+    if (!channelId) return false;
+    goneChannelIds.add(channelId);
+    const sessionId = channelToSession.get(channelId);
+    if (sessionId === undefined) return false;
+    removeMapping(sessionId, true);
+    log.info("session channel no longer exists in Discord; dropped its mapping", { sessionId, channelId });
+    return true;
   }
 
   function clearHeaderDebounce(sessionId: string): void {
@@ -2340,6 +2355,11 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         }
 
         const postedHeaderMessageId = await backfillChannelIfEmpty(existing.id, session, projectName, false);
+        if (goneChannelIds.has(existing.id)) {
+          log.info("session channel was deleted while it was being reused; looking for another one", { sessionId, channelId: existing.id });
+          pendingRefresh.add(sessionId);
+          return null;
+        }
 
         const effectiveCategoryId = existing.parentId ?? null;
         const updated: PersistedGuildChannel = {
@@ -3406,6 +3426,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     sessionIdForChannel,
     channelIdForSession,
     hasActiveChannel,
+    onChannelGone,
     getMappings: snapshotMappings,
     getStatusSnapshot,
     dispose,

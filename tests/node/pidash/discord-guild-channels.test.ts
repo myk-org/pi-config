@@ -494,6 +494,84 @@ describe("per-turn Work Thread routing", () => {
     manager.dispose();
   });
 
+  it("drops the mapping of a channel that was deleted in Discord, and makes a new channel on the next connect", async () => {
+    const channels: GuildChannelRecord[] = [
+      { id: "cat-demo", name: "demo", type: "category", parentId: null },
+      { id: "ch-old", name: "demo", type: "text", parentId: "cat-demo", topic: encodeSessionTopic("s1", "/work/demo") },
+    ];
+    const bound: Array<[string, string | null]> = [];
+    const session = { sessionId: "s1", cwd: "/work/demo", projectRoot: "/work/demo" };
+    const manager = createGuildChannelManager({
+      guildId: "g1",
+      cleanupMode: "delete",
+      allowedUsers: new Set(["u1"]),
+      allowAll: false,
+      getBotUserId: () => "bot1",
+      listGuildChannels: async () => channels.map((c) => ({ ...c })),
+      createCategory: async () => assert.fail("the category exists"),
+      createTextChannel: async ({ name, parentId, topic }) => {
+        const rec: GuildChannelRecord = { id: "ch-new", name, type: "text", parentId, topic: topic ?? null };
+        channels.push(rec);
+        return rec;
+      },
+      moveChannelToCategory: async () => {},
+      deleteChannel: async () => {},
+      isSessionLive: () => true,
+      onChannelBound: (sid, channelId) => bound.push([sid, channelId]),
+    });
+    await manager.ensureSessionChannel(session);
+    assert.equal(manager.channelIdForSession("s1"), "ch-old");
+
+    channels.splice(1, 1);
+    assert.equal(manager.onChannelGone("ch-old"), true);
+    assert.equal(manager.onChannelGone("ch-old"), false);
+    assert.equal(manager.hasActiveChannel("s1"), false);
+    assert.deepEqual(bound.at(-1), ["s1", null]);
+
+    await manager.ensureSessionChannel(session);
+    assert.equal(manager.channelIdForSession("s1"), "ch-new");
+    manager.dispose();
+  });
+
+  it("does not bind a channel that is deleted while it is being reused", async () => {
+    const channels: GuildChannelRecord[] = [
+      { id: "cat-demo", name: "demo", type: "category", parentId: null },
+      { id: "ch-old", name: "demo", type: "text", parentId: "cat-demo", topic: null },
+    ];
+    channels[1]!.topic = encodeSessionTopic("s1", "/work/other");
+    let created: () => void = () => {};
+    const replaced = new Promise<void>((resolve) => { created = resolve; });
+    const manager = createGuildChannelManager({
+      guildId: "g1",
+      cleanupMode: "delete",
+      allowedUsers: new Set(["u1"]),
+      allowAll: false,
+      getBotUserId: () => "bot1",
+      listGuildChannels: async () => channels.map((c) => ({ ...c })),
+      createCategory: async () => assert.fail("the category exists"),
+      createTextChannel: async ({ name, parentId, topic }) => {
+        const rec: GuildChannelRecord = { id: "ch-new", name, type: "text", parentId, topic: topic ?? null };
+        channels.push(rec);
+        return rec;
+      },
+      setChannelTopic: async () => {
+        channels.splice(1, 1);
+        manager.onChannelGone("ch-old");
+      },
+      moveChannelToCategory: async () => {},
+      deleteChannel: async () => {},
+      isSessionLive: () => true,
+      onChannelBound: (_sid, channelId) => {
+        assert.notEqual(channelId, "ch-old");
+        created();
+      },
+    });
+    assert.equal(await manager.ensureSessionChannel({ sessionId: "s1", cwd: "/work/demo", projectRoot: "/work/demo" }), null);
+    await replaced;
+    assert.equal(manager.channelIdForSession("s1"), "ch-new");
+    manager.dispose();
+  });
+
   it("retries empty channel backfill after an earlier silent send failure", async () => {
     const channels: GuildChannelRecord[] = [
       { id: "cat-pi", name: "pi-config", type: "category", parentId: null },
