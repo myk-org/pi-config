@@ -74,3 +74,22 @@ def test_unresolved_threads_are_counted_over_all_pages_or_not_at_all(monkeypatch
     assert waiver._unresolved_threads("example-org", "example-repo", 1) == 2
     pages["c1"] = None
     assert waiver._unresolved_threads("example-org", "example-repo", 1) is None
+
+
+def test_a_push_during_the_checks_waives_nothing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    head = "head"
+
+    def threads(*_args: object) -> int:
+        nonlocal head
+        head = "pushed-meanwhile"
+        return 0
+
+    monkeypatch.setattr(waiver, "get_pr_info", lambda _url: ("example-org", "example-repo", "1"))
+    monkeypatch.setattr(waiver, "_run_fetch_quiet", lambda _url, **_options: REVIEWS)
+    monkeypatch.setattr(waiver, "detect_rate_limit", lambda _repo, _pr: (ALL_GOOD.rate_limit, None))
+    monkeypatch.setattr(waiver, "_unresolved_threads", threads)
+    monkeypatch.setattr(waiver, "_head_and_merge_state", lambda *_args: (head, "CLEAN"))
+    assert waiver.run(output_dir="/work") == 0
+    assert '"waive":false,"next":"poll-qodo"' in capsys.readouterr().out

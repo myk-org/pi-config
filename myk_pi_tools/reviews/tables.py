@@ -71,7 +71,7 @@ def outcome_tables(comments: list[dict[str, Any]]) -> str:
     """What the review of a pull request ended with, from the rows that the review database has for it."""
     findings = deduplicate_comments([c for c in comments if c.get("type") != "qodo_reply"])
     tradeoffs = [c for c in findings if c.get("status") == "skipped"]
-    remaining = [c for c in findings if c.get("status") in ("not_addressed", "failed")]
+    remaining = [c for c in findings if c.get("status") not in ("addressed", "skipped")]
     parts: list[str] = []
     for heading, rows, last_column, empty in (
         ("Tradeoffs", tradeoffs, "Resolution", "All findings fixed with code changes."),
@@ -85,7 +85,7 @@ def outcome_tables(comments: list[dict[str, Any]]) -> str:
                     _cell(c.get("type") or c.get("source")),
                     _cell(c.get("path")),
                     _title(c),
-                    _cell(c.get("reply") or c.get("skip_reason") or "no reason stored", 300),
+                    _cell(c.get("reply") or c.get("skip_reason") or "no reply stored", 300),
                 ]
                 for number, c in enumerate(rows, 1)
             ],

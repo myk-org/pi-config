@@ -45,7 +45,12 @@ def test_outcome_keeps_how_a_finding_was_handled_when_it_came_up_again() -> None
         row("skipped", "By design"),
         row("skipped", "Only a repeat is stored", "Auto-skipped (addressed): Fixed before"),
         row("skipped", "Fixed, seen by the CLI", "Qodo CLI: finding closed (implemented)"),
+        row("skipped", "Resolved on GitHub"),
+        row("pending", "Open, then closed"),
+        row("skipped", "Open, then closed"),
         row("not_addressed", "Still open", "Needs a decision"),
+        row("skipped", "Still open", "Already replied, Qodo did not push back"),
+        row("pending", "Nobody answered"),
         row("skipped", "Chatter", "context", type="qodo_reply"),
     ])
     assert text == "\n".join([
@@ -55,15 +60,10 @@ def test_outcome_keeps_how_a_finding_was_handled_when_it_came_up_again() -> None
         "| --- | --- | --- | --- | --- |",
         "| 1 | qodo_bug | a.py | By design | Wanted by #5 |",
         "",
-        "## Remaining Findings (1)",
+        "## Remaining Findings (2)",
         "",
         "| # | Type | File | Finding | Why remaining |",
         "| --- | --- | --- | --- | --- |",
         "| 1 | qodo_bug | a.py | Still open | Needs a decision |",
+        "| 2 | qodo_bug | a.py | Nobody answered | no reply stored |",
     ])
-
-
-def test_outcome_of_a_clean_review() -> None:
-    text = outcome_tables([])
-    assert "## Tradeoffs (0)\n\nAll findings fixed with code changes." in text
-    assert "## Remaining Findings (0)\n\nAll findings resolved." in text

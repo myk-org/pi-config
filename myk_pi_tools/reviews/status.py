@@ -135,8 +135,23 @@ def extract_summary(body: str, max_len: int = 60) -> str:
 _AUTO_SKIPPED_RE = re.compile(r"^Auto-skipped \((\w+)\):")
 
 
-# The qodo CLI lists a finding it saw fixed as closed; the fetch stores that as skipped.
-_CLOSED_AS_FIXED_RE = re.compile(r"^Qodo CLI: finding closed \((?:already_)?implemented\)")
+_HANDLED = ("addressed", "skipped")
+
+
+def _closed_as(comment: dict) -> str | None:
+    """The status of a finding whose stored row says that it was closed, or None for any other row.
+
+    The fetch stores a closed finding as skipped: without a text when its thread
+    was resolved on GitHub, else with what the Qodo CLI said about it.
+    """
+    if comment.get("status") != "skipped":
+        return None
+    text = (comment.get("reply") or comment.get("skip_reason") or "").strip()
+    if not text or text.startswith("Resolved on GitHub"):
+        return "addressed"
+    if text.startswith("Qodo CLI: finding closed"):
+        return "addressed" if "implemented)" in text else "skipped"
+    return None
 
 
 def _is_repeat(comment: dict) -> bool:
@@ -144,7 +159,11 @@ def _is_repeat(comment: dict) -> bool:
     if comment.get("status") != "skipped":
         return False
     text = comment.get("reply") or comment.get("skip_reason") or ""
-    return not text or bool(_AUTO_SKIPPED_RE.match(text)) or text.startswith(("Already replied", "Qodo CLI: finding"))
+    return (
+        not text
+        or bool(_AUTO_SKIPPED_RE.match(text))
+        or text.startswith(("Already replied", "Qodo CLI: finding", "Resolved on GitHub"))
+    )
 
 
 def deduplicate_comments(comments: list[dict]) -> list[dict]:
@@ -155,7 +174,8 @@ def deduplicate_comments(comments: list[dict]) -> list[dict]:
     Session findings (pathless) key on their node_id instead — two distinct
     findings can share a title, and a pathless+same-title key would make the
     later row replace the earlier one in the report (Qodo 06f18ba6).
-    A later "auto-skipped" repeat never replaces how a finding was handled.
+    A later "auto-skipped" repeat never replaces how a finding was handled;
+    a later closure only replaces an open one.
     """
     seen: dict[str, dict] = {}
     for c in comments:
@@ -172,13 +192,11 @@ def deduplicate_comments(comments: list[dict]) -> list[dict]:
         path_key = c.get("path") or c.get("node_id") or ""
         key = f"{c['source']}:{path_key}:{normalized}"
         if _is_repeat(c):
-            if key in seen:
+            closed = _closed_as(c)
+            if key in seen and (closed is None or seen[key].get("status") in _HANDLED):
                 continue
             original = _AUTO_SKIPPED_RE.match(c.get("reply") or "")
-            if original:
-                c = {**c, "status": original.group(1)}
-            elif _CLOSED_AS_FIXED_RE.match(c.get("reply") or c.get("skip_reason") or ""):
-                c = {**c, "status": "addressed"}
+            c = {**c, "status": closed or (original.group(1) if original else c["status"])}
         if key in seen:
             logger.debug(
                 "dedup collapsed finding key=%s pathless=%s status=%s",

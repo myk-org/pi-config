@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from myk_pi_tools.coderabbit.rate_limit import RateLimitStatus, detect_rate_limit
@@ -122,14 +123,17 @@ def run(review_url: str = "", *, output_dir: str) -> int:
     """Read everything now, print the decision as JSON, and return 0 also when CodeRabbit may not be left out."""
     owner, repo, number = get_pr_info(review_url)
     pr_number = int(number)
-    head_sha, merge_state = _head_and_merge_state(owner, repo, pr_number)
-    reviews = _run_fetch_quiet(review_url, output_dir=output_dir)
+    # A folder of its own: a poll that still runs writes the same file name.
+    reviews = _run_fetch_quiet(review_url, output_dir=str(Path(output_dir) / "waiver"))
     rate_limit, _error = detect_rate_limit(f"{owner}/{repo}", pr_number)
+    unresolved_threads = _unresolved_threads(owner, repo, pr_number)
+    # The head comes last: the answers above name their commit, so a push meanwhile fails the checks.
+    head_sha, merge_state = _head_and_merge_state(owner, repo, pr_number)
     facts = WaiverFacts(
         head_sha=head_sha,
         merge_state=merge_state,
         reviews=reviews if isinstance(reviews, dict) else None,
-        unresolved_threads=_unresolved_threads(owner, repo, pr_number),
+        unresolved_threads=unresolved_threads,
         rate_limit=rate_limit,
     )
     print(json.dumps(decide(facts), separators=(",", ":")))
