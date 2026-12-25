@@ -189,7 +189,7 @@ describe("registerPidiff lifecycle fixes (#1892)", () => {
     }
   });
 
-  it("watches pi_ws_bind, pi_ws_port, and pidiff_port for live restarts and ignores legacy pidiff_bind", async () => {
+  it("watches pi_ws_bind and pi_ws_port for live restarts and ignores legacy pidiff_bind", async () => {
     delete process.env.PI_SUBAGENT_CHILD;
     delete process.env.PI_COMS_SUPERVISED_PEER;
     const repoDir = makeGitRepo("pidiff-watch-keys-");
@@ -224,7 +224,7 @@ describe("registerPidiff lifecycle fixes (#1892)", () => {
       assert.equal(stops, 0);
       assert.equal(spawns, 1);
 
-      // pi_ws_bind, pi_ws_port, and pidiff_port must trigger restarts.
+      // pi_ws_bind and pi_ws_port must trigger restarts.
       pi.events.emit("pi-config:settings-changed", { key: "pi_ws_bind", cwd: repoDir });
       await new Promise((r) => setTimeout(r, 30));
       assert.equal(stops, 1);
@@ -234,11 +234,6 @@ describe("registerPidiff lifecycle fixes (#1892)", () => {
       await new Promise((r) => setTimeout(r, 30));
       assert.equal(stops, 2);
       assert.equal(spawns, 3);
-
-      pi.events.emit("pi-config:settings-changed", { key: "pidiff_port", cwd: repoDir });
-      await new Promise((r) => setTimeout(r, 30));
-      assert.equal(stops, 3);
-      assert.equal(spawns, 4);
     } finally {
       await emitPi("session_shutdown", {}, ctx);
     }

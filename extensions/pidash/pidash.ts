@@ -496,7 +496,7 @@ export function shouldPublishPeriodicGitStatus(opts: {
 
 export async function getGitStatus(cwd: string): Promise<GitStatus> {
   try {
-    const { stdout } = await execFileAsync("git", ["status", "--porcelain=v1", "-b"], {
+    const { stdout } = await execFileAsync("git", ["--no-optional-locks", "status", "--porcelain=v1", "-b"], {
       cwd, encoding: "utf-8", timeout: 3000,
     });
     return parseGitStatusPorcelainB(stdout);

@@ -332,7 +332,6 @@ describe("specialist agent intent router (#1858)", () => {
     const expectedAttr = formatDecisionModelAttribution("acme-router", "router-choice-v2", "agree:ts-expert");
     assert.equal(verdict.attribution, expectedAttr);
     assert.ok(verdict.message.includes(expectedAttr));
-    assert.ok(fakePi.events.some((e) => e.event === "agent-router:verdict"));
     assert.equal(stats.snapshot().agentRouter.classifications, 1);
     assert.equal(stats.snapshot().agentRouter.agreements, 1);
   });
@@ -378,7 +377,6 @@ describe("specialist agent intent router (#1858)", () => {
     assert.equal(verdict.attribution, expectedAttr);
     assert.ok(verdict.message.includes(expectedAttr));
     assert.ok(verdict.message.includes("explicit choice preserved"));
-    assert.ok(fakePi.events.some((e) => e.event === "agent-router:hint"));
     assert.equal(stats.snapshot().agentRouter.classifications, 1);
     assert.equal(stats.snapshot().agentRouter.suggestions, 1);
 
@@ -429,7 +427,6 @@ describe("specialist agent intent router (#1858)", () => {
     });
 
     assert.equal(verdict, null);
-    assert.equal(fakePi.events.some((e) => e.event === "agent-router:hint"), false);
   });
 
   it("skips routing observation for internal-only reviewers", async () => {

@@ -669,7 +669,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
 
   unsubSettingsWatch = subscribeDaemonSettingsChanged(
     pi,
-    new Set(["pi_ws_bind", "pi_ws_port", "pidiff_port", "pidiff_enable"]),
+    new Set(["pi_ws_bind", "pi_ws_port", "pidiff_enable"]),
     async ({ keys, cwd }) => {
       const ctx = lastCtx;
       if (isHeadlessChildSession(registrationEnv) || (ctx != null && !hasInteractiveTui(ctx, registrationEnv))) return;
@@ -693,7 +693,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
       if (!lockDir) return;
 
       const nextBind = getPidiffBind(effectiveCtx);
-      const needsRestart = keys.has("pi_ws_bind") || keys.has("pi_ws_port") || keys.has("pidiff_port");
+      const needsRestart = keys.has("pi_ws_bind") || keys.has("pi_ws_port");
       const res = await executeAction(needsRestart ? "restart" : "start", effectiveCtx, { notifyProgress: false });
       if (res.ok && res.port) {
         activePort = res.port;
