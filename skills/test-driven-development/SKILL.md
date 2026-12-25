@@ -1,277 +1,46 @@
 ---
 name: test-driven-development
-description: "TDD: enforce RED-GREEN-REFACTOR, tests before code. Use when implementing features, bug fixes, or refactors by writing failing tests before production code."
+description: "Write few tests that catch real bugs. Use when a bug fix or risky logic (security, parsing, data loss, state changes) needs a test, or when the user asks for tests or TDD."
 ---
 
-# Test-Driven Development (TDD)
+# Tests That Catch Real Bugs
 
-## Overview
+A test is worth its cost only if it fails when real behavior breaks. Every other test costs time and tokens on each change and catches nothing.
 
-Write the test first. Watch it fail. Write minimal code to pass.
+## When to write a test
 
-**Core principle:** If you didn't watch the test fail, you don't know if it tests the right thing.
+Write one when a mistake would do harm and nobody would notice at once:
 
-**Violating the letter of the rules is violating the spirit of the rules.**
+- a bug you fix: one test that fails without the fix
+- security, permission, and guard logic
+- parsers and data formats
+- state changes that can lose or mix up data
+- a contract that other code or other programs depend on
 
-## When to Use
+Do not write one for UI text, docs, prompts, settings lists, logging, simple wrappers, or code the type checker already proves. Do not write one per function or per branch.
 
-**Always:**
+Follow the project's own test rules first. If the user asks for more tests or for strict TDD, do that.
 
-- New features
-- Bug fixes
-- Refactoring
-- Behavior changes
+## How
 
-**Exceptions (ask the user first):**
+1. **Bug fix:** write the failing test first and see it fail for the right reason. Then fix the bug.
+2. **New logic:** write the test before or after the code, whichever is quicker. If it was written after, break the code once to see the test fail.
+3. Run only the tests of the files you changed while you work. Run the full suite once at the end, or leave it to the commit hooks if they run it.
 
-- Throwaway prototypes
-- Generated code
-- Configuration files
+Never delete working code because its test came later.
 
-Thinking "skip TDD just this once"? Stop. That's rationalization.
+## A good test
 
-## The Iron Law
+- Calls the real entry point and checks the result, not how it was reached.
+- Puts related cases in one table (`for (const [input, expected] of cases)`, `@pytest.mark.parametrize`). Do not split them into one test each.
+- Goes into the existing test file of the module.
+- Unit test: uses fakes for ports, processes, files, services, and accounts. Only an integration test whose subject is that boundary uses an isolated real one, such as a test container.
 
-```text
-NO PRODUCTION CODE WITHOUT A FAILING TEST FIRST
-```
+## Delete a test that
 
-Write code before the test? Delete it. Start over.
+- cannot fail, or repeats the code it tests
+- only checks wording, styling, an incidental count, or that a source file contains some text. Keep a test of a real limit, such as a quota or queue size.
+- breaks on a refactoring that changes no behavior
+- checks a library, a mock, or a feature that is gone
 
-**No exceptions:**
-
-- Don't keep it as "reference"
-- Don't "adapt" it while writing tests
-- Don't look at it
-- Delete means delete
-
-Implement fresh from tests. Period.
-
-## Red-Green-Refactor Cycle
-
-### RED — Write Failing Test
-
-Write one minimal test showing what should happen.
-
-**Good test:**
-
-```python
-def test_retries_failed_operations_3_times():
-    attempts = 0
-
-    def operation():
-        nonlocal attempts
-        attempts += 1
-        if attempts < 3:
-            raise Exception("fail")
-        return "success"
-
-    result = retry_operation(operation)
-
-    assert result == "success"
-    assert attempts == 3
-```
-
-Clear name, tests real behavior, one thing.
-
-**Bad test:**
-
-```python
-def test_retry_works():
-    mock = MagicMock()
-    mock.side_effect = [Exception(), Exception(), "success"]
-    result = retry_operation(mock)
-    assert result == "success"  # What about retry count? Timing?
-```
-
-Vague name, tests mock not real code.
-
-**Requirements:**
-
-- One behavior per test
-- Clear descriptive name ("and" in name? Split it)
-- Real code, not mocks (unless truly unavoidable)
-- Name describes behavior, not implementation
-
-### Verify RED — Watch It Fail
-
-**MANDATORY. Never skip.**
-
-```bash
-# Run the specific test
-uv run pytest tests/test_feature.py::test_specific_behavior -v
-```
-
-Confirm:
-
-- Test fails (not errors from typos)
-- Failure message is expected
-- Fails because the feature is missing
-
-**Test passes immediately?** You're testing existing behavior. Fix the test.
-
-**Test errors?** Fix the error, re-run until it fails correctly.
-
-### GREEN — Minimal Code
-
-Write the simplest code to pass the test. Nothing more.
-
-**Good:**
-
-```python
-def add(a, b):
-    return a + b  # Nothing extra
-```
-
-**Bad:**
-
-```python
-def add(a, b):
-    result = a + b
-    logging.info(f"Adding {a} + {b} = {result}")  # Extra!
-    return result
-```
-
-Don't add features, refactor other code, or "improve" beyond the test.
-
-**Cheating is OK in GREEN:**
-
-- Hardcode return values
-- Copy-paste
-- Duplicate code
-- Skip edge cases
-
-We'll fix it in REFACTOR.
-
-### Verify GREEN — Watch It Pass
-
-**MANDATORY.**
-
-```bash
-# Run the specific test
-uv run pytest tests/test_feature.py::test_specific_behavior -v
-
-# Then run ALL tests to check for regressions
-uv run pytest tests/ -q
-```
-
-Confirm:
-
-- Test passes
-- Other tests still pass
-- Output pristine (no errors, warnings)
-
-**Test fails?** Fix the code, not the test.
-
-**Other tests fail?** Fix regressions now.
-
-### REFACTOR — Clean Up
-
-After green only:
-
-- Remove duplication
-- Improve names
-- Extract helpers
-- Simplify expressions
-
-Keep tests green throughout. Don't add behavior.
-
-**If tests fail during refactor:** Undo immediately. Take smaller steps.
-
-### Repeat
-
-Next failing test for next behavior. One cycle at a time.
-
-## Why Test-First Matters
-
-- **Tests written after code pass immediately and prove nothing** — they are biased by your implementation ("what does this do?" vs "what should this do?") and miss edge cases.
-- **Manual testing is ad-hoc** — it leaves no repeatable regression check and misses boundaries under pressure.
-- **Sunk-cost code is debt** — keeping or adapting code written before a test preserves unverified assumptions; delete it and restart with TDD.
-- **TDD is pragmatic, not ritual** — even for simple code, test-first catches bugs before commit and lets you refactor safely.
-
-## Red Flags — STOP and Start Over
-
-If you catch yourself doing any of these, delete the code and restart with TDD:
-
-- Code before test
-- Test after implementation
-- Test passes immediately on first run
-- Can't explain why test failed
-- Tests added "later"
-- Rationalizing "just this once"
-- "I already manually tested it"
-- "Tests after achieve the same purpose"
-- "Keep as reference" or "adapt existing code"
-- "Already spent X hours, deleting is wasteful"
-- "TDD is dogmatic, I'm being pragmatic"
-- "This is different because..."
-
-**All of these mean: Delete code. Start over with TDD.**
-
-## Verification Checklist
-
-Before marking work complete:
-
-- [ ] Every new function/method has a test
-- [ ] Watched each test fail before implementing
-- [ ] Each test failed for expected reason (feature missing, not typo)
-- [ ] Wrote minimal code to pass each test
-- [ ] All tests pass
-- [ ] Output pristine (no errors, warnings)
-- [ ] Tests use real code (mocks only if unavoidable)
-- [ ] Edge cases and errors covered
-
-Can't check all boxes? You skipped TDD. Start over.
-
-## When Stuck
-
-| Problem | Solution |
-| ------- | -------- |
-| Don't know how to test | Write the wished-for API. Write the assertion first. Ask the user. |
-| Test too complicated | Design too complicated. Simplify the interface. |
-| Must mock everything | Code too coupled. Use dependency injection. |
-| Test setup huge | Extract helpers. Still complex? Simplify the design. |
-
-## Pi Agent Integration
-
-### Running Tests
-
-Use `bash` to run tests at each step:
-
-```bash
-# RED: Run the failing test
-uv run pytest tests/test_feature.py::test_name -v
-
-# GREEN: Run after implementing
-uv run pytest tests/test_feature.py::test_name -v
-
-# Full suite: Check for regressions
-uv run pytest tests/ -q
-```
-
-### With subagent
-
-The test-automator agent follows TDD discipline.
-The orchestrator delegates test creation and verification to this agent.
-
-### With systematic-debugging
-
-Bug found? Write failing test reproducing it. Follow TDD cycle. The test proves the fix and prevents regression.
-
-Never fix bugs without a test.
-
-## Testing Anti-Patterns
-
-- **Testing mock behavior instead of real behavior** — mocks should verify interactions, not replace the system under test
-- **Testing implementation details** — test behavior/results, not internal method calls
-- **Happy path only** — always test edge cases, errors, and boundaries
-- **Brittle tests** — tests should verify behavior, not structure; refactoring shouldn't break them
-
-## Final Rule
-
-```text
-Production code → test exists and failed first
-Otherwise → not TDD
-```
-
-No exceptions without the user's explicit permission.
+When a change breaks a test on purpose, first ask whether the test still proves something. If it does not, delete it instead of repairing it.
