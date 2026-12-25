@@ -1,11 +1,11 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { registerSubagentTool } from "../../../extensions/orchestrator/subagent-tool.js";
-import { fireOnComplete, firePendingCompletions, registerAsyncAgents } from "../../../extensions/orchestrator/async-agents.js";
+import { fireOnComplete, registerAsyncAgents } from "../../../extensions/orchestrator/async-agents.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { withIsolatedHome } from "../helpers/isolated-env.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
@@ -145,7 +145,7 @@ describe("subagent async chain mode, handoff & validation", () => {
     }
   });
 
-  it("enforces one-shot fireOnComplete and resilient firePendingCompletions reconciliation", () => {
+  it("fires a completion hook once, and survives one that throws", () => {
     const calls: string[] = [];
     const j1: any = { id: "a", agent: "w", task: "t", workerDir: "/tmp", startedAt: 1, updatedAt: 1, status: "failed", output: "OUT" };
     j1.onComplete = (r: any) => { assert.equal(j1.onComplete, undefined); calls.push(`a:${r.text}:${r.isError}`); };
@@ -154,10 +154,8 @@ describe("subagent async chain mode, handoff & validation", () => {
     assert.deepEqual(calls, ["a:OUT:true"]);
 
     const boom: any = { id: "boom", agent: "w", task: "t", workerDir: "/tmp", startedAt: 1, updatedAt: 1, status: "complete", output: "X", onComplete: () => { throw new Error("boom"); } };
-    const afterJob: any = { id: "after", agent: "w", task: "t", workerDir: "/tmp", startedAt: 1, updatedAt: 1, status: "complete", onComplete: (r: any) => calls.push(`after:${r.text}:${r.isError}`) };
-    assert.equal(firePendingCompletions([boom, afterJob]), 2);
-    assert.equal(firePendingCompletions([boom, afterJob]), 0);
-    assert.deepEqual(calls, ["a:OUT:true", "after::false"]);
+    fireOnComplete(boom);
+    assert.equal(boom.onComplete, undefined);
   });
 
   it("persists per-step routing in chain.json and reports interrupted mid-chain restores (skipping final-step restores)", async () => {

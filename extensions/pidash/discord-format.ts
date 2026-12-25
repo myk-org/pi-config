@@ -246,60 +246,6 @@ export function buildErrorEmbed(input: ErrorEmbedInput): DiscordEmbedPayload {
   };
 }
 
-export interface TaskItemLike {
-  id?: string | number;
-  subject?: string;
-  status?: string;
-  assignee?: string;
-}
-
-/** Build a concise color-coded Discord Embed summarizing a session's tasks. */
-export function buildTasksEmbed(opts: {
-  sessionName: string;
-  tasks: ReadonlyArray<TaskItemLike>;
-  updatedAt?: number | string | Date | null;
-}): DiscordEmbedPayload {
-  const visible = opts.tasks.filter((t) => t && t.status !== "deleted");
-  const inProgress = visible.filter((t) => t.status === "in_progress");
-  const pending = visible.filter((t) => t.status === "pending");
-  const completed = visible.filter((t) => t.status === "completed");
-  const open = [...inProgress, ...pending];
-
-  const color =
-    inProgress.length > 0
-      ? DISCORD_EMBED_COLORS.busy
-      : open.length === 0
-        ? DISCORD_EMBED_COLORS.idle
-        : DISCORD_EMBED_COLORS.info;
-
-  const lines: string[] = [];
-  if (open.length === 0) {
-    lines.push(completed.length > 0 ? `All **${completed.length}** task(s) completed.` : "No tasks in this session.");
-  } else {
-    for (const t of open.slice(0, 20)) {
-      const icon = t.status === "in_progress" ? "🔄" : "⬜";
-      const idPart = t.id !== undefined ? `#${t.id} ` : "";
-      const assigneePart = t.assignee === "user" ? " `[you]`" : "";
-      lines.push(`${icon} **${idPart}**${truncateLine(String(t.subject ?? "Untitled"), 140)}${assigneePart}`);
-    }
-    if (open.length > 20) {
-      lines.push(`…and ${open.length - 20} more open task(s).`);
-    }
-    if (completed.length > 0) {
-      lines.push("", `✅ ${completed.length} completed`);
-    }
-  }
-
-  const ts = formatDiscordTimestamp(opts.updatedAt, "R");
-  if (ts) lines.push("", `Updated ${ts}`);
-
-  return {
-    title: truncateLine(`📋 Tasks · ${opts.sessionName} (${open.length} open)`, DISCORD_EMBED_TITLE_LIMIT),
-    description: clampEmbedDescription(lines.join("\n")),
-    color,
-  };
-}
-
 /**
  * Split a long prompt body so overflow prefix chunks can be sent ahead of the
  * final interactive amber embed (guaranteeing every approval/ask_user prompt

@@ -415,22 +415,19 @@ describe("AST architecture boundary gate (scripts/check-architecture.mjs, #1581)
     );
   });
 
-  it("writes start/pass log events to the default install logger in CLI mode", () => {
-    const fakeHome = createFixtureRoot({});
-    const fixtureRoot = createFixtureRoot({
-      "extensions/shared/ok.ts": "export const ok = 1;\n",
-    });
-    const cli = runCli(["--root", fixtureRoot], {
-      HOME: fakeHome,
-      PI_LOG_CHECK_ARCHITECTURE: "debug",
+  it("logs start and pass events in the repository, not in the user's home", () => {
+    const home = createFixtureRoot({});
+    const script = createIsolatedScriptCopy();
+    const cli = runScript(script, ["--root", REPO_ROOT], {
+      cwd: home,
+      env: { NODE_PATH: "", HOME: home, PI_LOG_CHECK_ARCHITECTURE: "debug" },
     });
     assert.equal(cli.status, 0, cli.stderr);
 
-    const logFile = path.join(fakeHome, ".pi", "logs", "check-architecture", "install.log");
-    assert.ok(fs.existsSync(logFile), `expected log file at ${logFile}`);
-    const content = fs.readFileSync(logFile, "utf8");
+    const content = fs.readFileSync(path.join(path.dirname(script), "..", ".pi", "logs", "check-architecture", "install.log"), "utf8");
     assert.match(content, /architecture_check_start/);
     assert.match(content, /architecture_check_passed/);
+    assert.equal(fs.existsSync(path.join(home, ".pi")), false);
   });
 
   it("resolves TypeScript lazily from --root when invoked from an isolated temp copy", () => {

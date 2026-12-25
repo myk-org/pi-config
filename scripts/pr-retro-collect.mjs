@@ -32,6 +32,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createLogger } from "../extensions/shared/install-logger.mjs";
+import { redactDiagnosticText } from "./diagnostic-report-collect.mjs";
 
 const log = createLogger("pr-retro-collect");
 
@@ -45,6 +46,11 @@ const SESSION_HEADER_PEEK_BYTES = 4096;
 const SESSION_SCAN_CHUNK_BYTES = 64 * 1024;
 const MAX_MATCHED_SESSIONS = 20;
 const MAX_INSPECTED_SESSIONS = 200;
+/** Bytes read per run to look for the PR in the older part of oversized sessions. */
+const MAX_TOKEN_SCAN_BYTES = 512 * 1024 * 1024;
+/** Redaction gets slow on very long text; far more than an excerpt needs. */
+const EXCERPT_SOURCE_CHARS = 20_000;
+const EXCERPT_CUT_MARGIN = 2_000;
 const SESSION_WINDOW_PAD_MS = 60 * 60 * 1000;
 const STATE_LOCK_STALE_MS = 30_000;
 const STATE_LOCK_RETRIES = 40;
@@ -82,7 +88,7 @@ export function parseCliArgs(argv) {
     pr: null,
     cwd: process.cwd(),
     repo: null,
-    sessionsDir: null,
+    sessionsDir: undefined, // undefined, not null: the collector's default applies
     force: false,
     record: true,
     markDone: false,
@@ -378,9 +384,16 @@ function extractTextFromContent(content) {
   return parts.join("\n");
 }
 
-function normalizeBashCommand(cmd) {
-  if (typeof cmd !== "string") return "";
-  return cmd.replace(/\s+/g, " ").trim().slice(0, 120);
+/**
+ * One short line of session text. Secrets are removed from the unchanged text first: shortened or
+ * reformatted, they would no longer be recognized. A secret cut by the source limit is not recognized
+ * either, so an excerpt that reaches close to that limit (mostly blank text) is left out.
+ */
+function excerpt(text, maxChars) {
+  if (typeof text !== "string") return "";
+  const line = redactDiagnosticText(text.slice(0, EXCERPT_SOURCE_CHARS)).replace(/\s+/g, " ").trim();
+  if (text.length > EXCERPT_SOURCE_CHARS && line.length < maxChars + EXCERPT_CUT_MARGIN) return "[left out]";
+  return line.slice(0, maxChars);
 }
 
 function readExactChunk(fd, length, position) {
@@ -394,7 +407,8 @@ function readExactChunk(fd, length, position) {
   return buf.subarray(0, offset).toString("utf-8");
 }
 
-function fileContainsAnyToken(filePath, tokens) {
+/** @param {{ bytes: number }} budget what may still be read; shared by all files of one run */
+function fileContainsAnyToken(filePath, tokens, budget) {
   if (!tokens.length) return true;
   const maxTokenLen = tokens.reduce((m, t) => Math.max(m, t.length), 0);
   const overlapLen = Math.max(0, maxTokenLen - 1);
@@ -403,9 +417,10 @@ function fileContainsAnyToken(filePath, tokens) {
   try {
     let carry = "";
     let position = 0;
-    while (true) {
+    while (budget.bytes > 0) {
       const n = readSync(fd, buf, 0, SESSION_SCAN_CHUNK_BYTES, position);
       if (n <= 0) break;
+      budget.bytes -= n;
       position += n;
       const windowStr = carry + buf.subarray(0, n).toString("utf-8");
       if (tokens.some((tok) => windowStr.includes(tok))) {
@@ -448,6 +463,7 @@ function readSessionBounded(filePath, size, maxBytes) {
  *   mergedAt?: string | null,
  *   commitShas?: string[],
  *   maxSessionBytes?: number,
+ *   maxTokenScanBytes?: number,
  * }} opts
  */
 export function scanSessionLogs({
@@ -459,6 +475,7 @@ export function scanSessionLogs({
   mergedAt = null,
   commitShas = [],
   maxSessionBytes = MAX_SESSION_BYTES,
+  maxTokenScanBytes = MAX_TOKEN_SCAN_BYTES,
 }) {
   const empty = {
     sessionsScanned: 0,
@@ -538,6 +555,7 @@ export function scanSessionLogs({
     ...commitShas.slice(0, 6).map((s) => String(s).slice(0, 7)),
   ].filter(Boolean);
 
+  const scanBudget = { bytes: maxTokenScanBytes };
   for (const { filePath, size } of inspected) {
     if (sessionFilesMatched >= MAX_MATCHED_SESSIONS) break;
 
@@ -572,7 +590,7 @@ export function scanSessionLogs({
     const mentionsPr =
       matchTokens.length === 0 ||
       matchTokens.some((tok) => raw.includes(tok)) ||
-      (tailed && fileContainsAnyToken(filePath, matchTokens));
+      (tailed && fileContainsAnyToken(filePath, matchTokens, scanBudget));
     if (!mentionsPr) continue;
 
     sessionFilesMatched += 1;
@@ -600,7 +618,7 @@ export function scanSessionLogs({
               taskByTool.set(name, (taskByTool.get(name) || 0) + 1);
             }
             if (name === "bash" && typeof part.arguments?.command === "string") {
-              const norm = normalizeBashCommand(part.arguments.command);
+              const norm = excerpt(part.arguments.command, 120);
               if (norm) cmdCounts.set(norm, (cmdCounts.get(norm) || 0) + 1);
             }
           }
@@ -614,7 +632,7 @@ export function scanSessionLogs({
           if (errorSamples.length < 8) {
             errorSamples.push({
               tool: toolName,
-              snippet: text.replace(/\s+/g, " ").trim().slice(0, 140),
+              snippet: excerpt(text, 140),
             });
           }
         }
@@ -624,7 +642,7 @@ export function scanSessionLogs({
             largeOutputs.push({
               tool: toolName,
               bytes,
-              preview: text.replace(/\s+/g, " ").trim().slice(0, 100),
+              preview: excerpt(text, 100),
             });
           }
         }

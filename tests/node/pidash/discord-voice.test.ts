@@ -10,7 +10,6 @@ import {
   DEFAULT_VOICE_STT_GEMINI_MODEL,
   DEFAULT_VOICE_STT_MODEL,
   DEFAULT_VOICE_STT_URL,
-  formatVoiceTranscriptEcho,
   formatVoiceTranscriptEchoChunks,
   getVoiceSttPublicStatus,
   resolveVoiceSttConfig,
@@ -532,12 +531,8 @@ describe("voice STT transcription backends", () => {
 });
 
 describe("voice transcript echo formatting", () => {
-  it("formats transcript echo as 🎙️ *\"<transcript>\"*", () => {
-    assert.equal(formatVoiceTranscriptEcho("fix the login bug"), '🎙️ *"fix the login bug"*');
-  });
-
-  it("escapes asterisks so italic wrapping stays balanced", () => {
-    assert.equal(formatVoiceTranscriptEcho("2 * 3 = 6"), '🎙️ *"2 \\* 3 = 6"*');
+  it("wraps the transcript in italics and escapes its asterisks", () => {
+    assert.deepEqual(formatVoiceTranscriptEchoChunks("2 * 3 = 6"), ['🎙️ *"2 \\* 3 = 6"*']);
   });
 
   it("keeps asterisk-heavy transcript echo within Discord's 2000-character limit", () => {

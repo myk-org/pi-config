@@ -5,12 +5,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
-	STEER_CAP_PER_TURN,
-	insertInboundByPriority,
-	shouldAcceptSteer,
-	summarizeBroadcast,
-	formatBusyStr,
-	selectSenderBundle,
+  STEER_CAP_PER_TURN,
+  insertInboundByPriority,
+  shouldAcceptSteer,
+  summarizeBroadcast,
+  selectSenderBundle,
 } from "../../../extensions/coms/coms-shared.js";
 
 const entry = (msg_id: string, sender_session: string, priority = false) => ({ msg_id, sender_session, priority });
@@ -29,7 +28,7 @@ describe("coms enhancements pure helpers (#924)", () => {
 		assert.deepEqual(selectSenderBundle([]), []);
 	});
 
-	it("enforces steer cap, summarizes partial broadcast failures, and formats busy indicator", () => {
+	it("enforces steer cap and summarizes partial broadcast failures", () => {
 		assert.equal(STEER_CAP_PER_TURN, 5);
 		assert.equal(shouldAcceptSteer(STEER_CAP_PER_TURN - 1), true);
 		assert.equal(shouldAcceptSteer(STEER_CAP_PER_TURN), false);
@@ -42,10 +41,5 @@ describe("coms enhancements pure helpers (#924)", () => {
 		assert.equal(summary.failed, 1);
 		assert.ok(summary.text.includes("1/2 sent") && summary.text.includes("✗ beta — unreachable"));
 		assert.equal(summarizeBroadcast([]).sent, 0);
-
-		assert.equal(formatBusyStr(true), " busy");
-		assert.equal(formatBusyStr(true).includes("⚙"), false);
-		assert.equal(formatBusyStr(false), "");
-		assert.equal(formatBusyStr(null), "");
 	});
 });

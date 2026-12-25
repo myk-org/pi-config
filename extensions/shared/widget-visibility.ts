@@ -33,7 +33,6 @@ const WIDGET_SHORTCUT_SETTING_KEYS: readonly WidgetShortcutSettingKey[] = [
 
 type WidgetShortcutHandler = (ctx: ExtensionContext) => Promise<void> | void;
 
-export const WIDGET_MODE_ORDER: readonly WidgetMode[] = ["expanded", "collapsed"];
 export const TOGGLE_ALL_WIDGETS_EVENT = "ui:toggle-all-widgets";
 export const WIDGET_MODE_CHANGED_EVENT = "ui:widget-mode-changed";
 export const WIDGET_VISIBILITY_SYMBOL = Symbol.for("pi-config.widgetVisibility");

@@ -21,11 +21,10 @@ import {
   prepareSandboxWorkspace,
   pruneStalePeerImages,
   readBuildStatus,
-  resolveImageForSpawn,
   resolveImageForSpawnAsync,
   resolveSandboxBaseDir,
   rewriteRemoteToHttps,
-  startBackgroundPeerImageBuild,
+  startBackgroundPeerImageBuildAsync,
   validateBaseImage,
 } from "../../../scripts/podman-peer-image.mjs";
 import {
@@ -39,7 +38,6 @@ import {
   buildPeerSpawn,
   listStoppedSupervisedPeers,
   planPeerKills,
-  selectKillTargets,
   supervisedPeerKeys,
   type RegistryRow,
 } from "../../../extensions/coms/coms-peers.ts";
@@ -741,12 +739,12 @@ describe("File-locked background pre-warm & image resolution", () => {
     const lockPath = path.join(dir, "build.lock");
     const logPath = path.join(dir, "podman-build.log");
 
-    startBackgroundPeerImageBuild({
+    await startBackgroundPeerImageBuildAsync({
       homeDir: dir, lockPath, statusPath, logPath, packageRoot: REPO_ROOT, piVersion: MIN_PI_VERSION,
-      execFileSync: (_cmd: string, args: string[]) => {
-        if (args[0] === "--version") return "podman version 6.2.0";
+      execFile: async (_cmd: string, args: string[]) => {
+        if (args[0] === "--version") return { stdout: "podman version 6.2.0" };
         if (args[0] === "image") throw new Error("not found");
-        return "";
+        return { stdout: "" };
       },
       spawn: () => {
         fs.writeFileSync(statusPath, JSON.stringify({ state: "ready", targetTag: "localhost/pi-peer:fast", logPath }));
@@ -756,27 +754,22 @@ describe("File-locked background pre-warm & image resolution", () => {
     assert.equal(readBuildStatus({ lockPath, statusPath, logPath, pidAliveFn: () => false }).state, "ready");
 
     let spawned = 0;
-    const fallback = resolveImageForSpawn({
+    const noImage = (list: string) => async (_cmd: string, args: string[]) => {
+      if (args[0] === "image") throw new Error("not found");
+      return { stdout: args[0] === "--version" ? "podman version 6.2.0" : args[0] === "images" ? list : "" };
+    };
+    const fallback = await resolveImageForSpawnAsync({
       homeDir: makeTempDir("pi-fb-"), packageRoot: REPO_ROOT, piVersion: MIN_PI_VERSION,
-      execFileSync: (_cmd: string, args: string[]) => {
-        if (args[0] === "--version") return "podman version 6.2.0";
-        if (args[0] === "image") throw new Error("not found");
-        if (args[0] === "images") return "localhost/pi-peer:000011112222\n";
-        return "";
-      },
+      execFile: noImage("localhost/pi-peer:000011112222\n"),
       spawn: () => { spawned += 1; return { pid: 55555, unref() {} }; },
     });
     assert.equal(fallback.action, "run");
     assert.equal(fallback.usingFallback, true);
     assert.equal(spawned, 1);
 
-    const cold = resolveImageForSpawn({
+    const cold = await resolveImageForSpawnAsync({
       homeDir: makeTempDir("pi-cold-"), packageRoot: REPO_ROOT, piVersion: MIN_PI_VERSION,
-      execFileSync: (_cmd: string, args: string[]) => {
-        if (args[0] === "--version") return "podman version 6.2.0";
-        if (args[0] === "image") throw new Error("not found");
-        return "";
-      },
+      execFile: noImage(""),
       spawn: () => ({ pid: 55556, unref() {} }),
     });
     assert.equal(cold.action, "building");
@@ -824,7 +817,6 @@ describe("COMS registry container liveness & container-aware peer kill", () => {
   it("ignores tampered container flags, protects native rows from stale Podman records, and validates spawn args", () => {
     const records = [{ cname: "box", project: "proj", pid: 4000, childPid: 4001, container: verifiedBoxContainer }];
     const tamperedRow = makeRegistryRow({ hostPid: 1, container: "-a" });
-    assert.equal(selectKillTargets([tamperedRow], { name: "box" }, () => true).targets.length, 1);
 
     const plan = planPeerKills({
       rows: [tamperedRow],
@@ -949,7 +941,7 @@ describe("Podman supervisor container ID lifecycle & CLI symlink entrypoint", ()
       initTempGitRepo(repoDir);
 
       const oldCid = "1".repeat(64);
-      writeFakePodman(binDir, podmanLog, oldCid, { inspectPid: String(process.pid), waitBody: "sleep 30\n  exit 0" });
+      writeFakePodman(binDir, podmanLog, oldCid, { inspectPid: String(process.pid), waitBody: "exec sleep 30" });
 
       const child = spawn(
         process.execPath,
@@ -1169,7 +1161,7 @@ describe("Local Podman sandbox directory teardown cleanup (#2004)", () => {
       const comsDir = path.join(tmpHome, ".pi", "coms");
       const podmanLog = path.join(tmpHome, "podman.log");
       initTempGitRepo(repoDir);
-      writeFakePodman(binDir, podmanLog, "b".repeat(64), { inspectPid: String(process.pid), waitBody: "sleep 30\n  exit 0" });
+      writeFakePodman(binDir, podmanLog, "b".repeat(64), { inspectPid: String(process.pid), waitBody: "exec sleep 30" });
 
       const containerName = buildPeerContainerName("demo", "own-peer");
       const sandboxDir = path.join(tmpHome, ".pi", "sandboxes", containerName);
@@ -1281,7 +1273,7 @@ describe("Local Podman sandbox directory teardown cleanup (#2004)", () => {
       const comsDir = path.join(tmpHome, ".pi", "coms");
       const podmanLog = path.join(tmpHome, "podman.log");
       initTempGitRepo(repoDir);
-      writeFakePodman(binDir, podmanLog, "9".repeat(64), { inspectPid: String(process.pid), waitBody: "sleep 30\n  exit 0" });
+      writeFakePodman(binDir, podmanLog, "9".repeat(64), { inspectPid: String(process.pid), waitBody: "exec sleep 30" });
 
       const containerName = buildPeerContainerName("demo", "marker-race-peer");
       const sandboxDir = path.join(tmpHome, ".pi", "sandboxes", containerName);

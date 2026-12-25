@@ -75,13 +75,6 @@ export interface WsHubEventInput {
   filterForClient?: (meta: WsHubConnectionMeta) => "full" | "drop" | { payload: unknown };
 }
 
-export interface WsHubForwardRpcOptions {
-  domain: WsHubDomain;
-  method: string;
-  params?: Record<string, unknown>;
-  timeoutMs?: number;
-}
-
 export interface WsHubForwardRpcInput {
   domain: WsHubDomain;
   method: string;

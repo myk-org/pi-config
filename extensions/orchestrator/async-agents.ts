@@ -206,20 +206,6 @@ export function fireOnComplete(job: AsyncJob): void {
   } catch (e: any) { log.error(`onComplete callback failed for ${job.id}: ${e?.message}`); }
 }
 
-/** Fire every pending completion hook in one reconciliation pass.
- *  Returns how many fired. Exported so the PASS is testable, not just the
- *  single-job helper — the hook-once guarantee is a property of the loop. */
-export function firePendingCompletions(jobs: Iterable<AsyncJob>): number {
-  let fired = 0;
-  for (const job of jobs) {
-    if (!job.onComplete) continue;
-    fireOnComplete(job);
-    fired++;
-  }
-  if (fired > 0) log.info("fire_pending_completions", { fired });
-  return fired;
-}
-
 /** A withheld chain hook has no reader: if its result never lands, the chain stalls silently and
  *  its remaining steps are never spawned. Recover such a job once, past the grace period.
  *  Clearing the flag is what makes it fire at most once. */

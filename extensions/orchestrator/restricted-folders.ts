@@ -1572,18 +1572,6 @@ function isExistingRegularFile(rawPath: string, cwd: string, homeDir: string): b
   }
 }
 
-export function extractToolTargetPaths(
-  toolName: string,
-  input: Record<string, unknown>,
-  cwd: string,
-  homeDir = homedir(),
-  restrictedFolders: readonly string[] = [],
-  env?: NodeJS.ProcessEnv,
-  log: Logger = defaultLog,
-): ExtractedTarget[] {
-  return extractToolTargets(toolName, input, cwd, homeDir, restrictedFolders, env, log).targets;
-}
-
 export function extractToolTargets(
   toolName: string,
   input: Record<string, unknown>,

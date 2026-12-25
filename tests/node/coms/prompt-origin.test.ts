@@ -9,16 +9,16 @@ import { join } from "node:path";
 
 import { createComsPeerRuntime, type ComsPeerRuntime } from "../../../extensions/coms/coms-p2p.js";
 import {
-	buildBundledContent,
-	buildInboundContent,
-	buildTellRequest,
-	formatComsInboundType,
-	isComsInboundCustomType,
-	isComsResponseCustomType,
-	isUserOrigin,
-	receivedPromptOrigin,
-	resolvePromptOrigin,
-	sanitizeComsName,
+  COMS_RESPONSE_CUSTOM_TYPE,
+  buildBundledContent,
+  buildInboundContent,
+  buildTellRequest,
+  formatComsInboundType,
+  isComsInboundCustomType,
+  isUserOrigin,
+  receivedPromptOrigin,
+  resolvePromptOrigin,
+  sanitizeComsName,
 } from "../../../extensions/coms/coms-shared.js";
 import { sanitizePeerText } from "../../../extensions/coms/peer-text.js";
 import { userTargetProblem } from "../../../extensions/coms/coms-peers.js";
@@ -175,7 +175,7 @@ describe("envelope origin end to end (#1077)", () => {
 			{ messages: [{ role: "assistant", content: [{ type: "text", text: "all green" }] }] },
 			{ cwd: workspace, hasUI: false, ui: { notify() {} }, sessionManager: { getBranch: () => [{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "all green" }] } }] } },
 		);
-		const isReply = (m: any) => isComsResponseCustomType(m?.customType) && /from sender/.test(String(m?.details?.header ?? ""));
+		const isReply = (m: any) => m?.customType === COMS_RESPONSE_CUSTOM_TYPE && /from sender/.test(String(m?.details?.header ?? ""));
 		const dl = Date.now() + 3_000;
 		while (Date.now() < dl && !receiver.messages.some(isReply)) await new Promise((r) => setTimeout(r, 10));
 		assert.equal(String(receiver.messages.find(isReply)?.content).includes("all green"), true);

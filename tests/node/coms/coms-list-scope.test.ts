@@ -8,7 +8,6 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { type ComsPeerRuntime, type ComsPeerStopOptions } from "../../../extensions/coms/coms-p2p.js";
-import { isVerifiedComsContainer } from "../../../extensions/coms/coms-registry.js";
 import { registerComs as registerComsWrapper } from "../../../extensions/coms/coms-wrapper.js";
 import { clearLogLevelCache, getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import { resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
@@ -181,11 +180,7 @@ describe("coms_peers scoping, schema contract, and logging (#1748/#1891)", () =>
 		);
 	});
 
-	it("verifies container marker checks and rejects path-traversal project lookups", async () => {
-		assert.equal(isVerifiedComsContainer("pi-peer-box", true), true);
-		assert.equal(isVerifiedComsContainer("pi-peer-box", false), false);
-		assert.equal(isVerifiedComsContainer("", true), false);
-
+	it("rejects path-traversal project lookups", async () => {
 		const { comsDir, repoA } = setupWorkspace("coms-list-trav-");
 		const caller = await bootPeer({ name: "caller", sessionId: "sid-caller", project: "proj-a", cwd: repoA, comsDir });
 		for (const bad of ["../escape", "a/b", "..", "."]) {

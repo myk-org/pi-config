@@ -271,18 +271,6 @@ function readRecentHistoryRecordsChecked(
 }
 
 /**
- * Bounded-tail reader for live activity views: reads at most `maxTailBytes` from the end
- * of `filePath` so refreshing a live overlay never reads and splits a multi-MB history file.
- */
-export function readRecentHistoryRecords(
-	filePath: string,
-	filter: HistoryFilter = {},
-	maxTailBytes = HISTORY_TAIL_BYTES,
-): HistoryRecord[] {
-	return readRecentHistoryRecordsChecked(filePath, filter, maxTailBytes).records;
-}
-
-/**
  * Stat-cached bounded-tail reader for live activity polling: avoids re-reading disk when the
  * history file's size, mtime, and inode are unchanged, and re-reads the bounded tail automatically
  * on appends or size-rotation/replacement. Never caches a failed read so recovery succeeds on retry.

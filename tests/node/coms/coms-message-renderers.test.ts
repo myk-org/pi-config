@@ -31,7 +31,6 @@ import {
   detectMixedTurn,
   formatComsResponseContent,
   isComsInboundCustomType,
-  isComsResponseCustomType,
   type ComsInboundDetails,
   type ComsPeerEventDetails,
   type ComsResponseDetails,
@@ -55,9 +54,6 @@ describe("COMS customType detection & compact message renderers (#1454)", () => 
     assert.equal(isComsInboundCustomType("coms-response"), false);
     assert.equal(isComsInboundCustomType(undefined), false);
 
-    assert.equal(isComsResponseCustomType(COMS_RESPONSE_CUSTOM_TYPE), true);
-    assert.equal(isComsResponseCustomType("coms response from peer-a → self (1 more queued: m1)"), true);
-    assert.equal(isComsResponseCustomType("coms-inbound"), false);
 
     assert.equal(detectMixedTurn([
       { type: "message", message: { role: "user" } },

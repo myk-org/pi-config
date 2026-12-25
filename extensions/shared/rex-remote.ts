@@ -1655,11 +1655,6 @@ function isLoopbackOrUnspecifiedHost(rawHost: string): boolean {
   return isLoopbackBindAddress(host);
 }
 
-/** Return true when a Rex endpoint targets a local socket, named pipe, or loopback/unspecified address. */
-export function isLocalOrNonRemoteRexEndpoint(rawEndpoint: string): boolean {
-  return parseRemoteRexEndpoint(rawEndpoint) === null;
-}
-
 /**
  * Parse a remote Rex endpoint (`ssh://user@host[:port]`, `user@host[:port]`, or `host[:port]`).
  * Strictly returns `null` for unix sockets, named pipes, loopback/unspecified addresses,

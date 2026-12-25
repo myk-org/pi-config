@@ -1,13 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
-import { deadPeerCardIds } from "../../../extensions/coms/coms-shared.js";
 import {
   activationVerified,
   buildPeerSpawn,
   describePeerOrigin,
   filterRegistry,
-  formatPeerDetailLines,
   formatPeerTable,
   isFreshHeartbeat,
   pickSupervisionRecord,
@@ -16,7 +14,6 @@ import {
   projectProblem,
   resolveKillScope,
   resolvePeerScope,
-  selectKillTargets,
   supervisedPeerKeys,
   type RegistryRow,
 } from "../../../extensions/coms/coms-peers.js";
@@ -27,15 +24,7 @@ const row = (over: Partial<RegistryRow> = {}): RegistryRow => ({
 });
 
 describe("coms-shared & coms-peers pure helpers", () => {
-  it("drops dead socket cards, validates heartbeats/activation/claims, and resolves peer & kill scopes", () => {
-    const cards = new Map<string, { endpoint?: string | null; name?: string }>([
-      ["alive", { endpoint: "/tmp/alive.sock", name: "a" }],
-      ["dead", { endpoint: "/tmp/dead.sock", name: "d" }],
-      ["none", { name: "u" }],
-    ]);
-    assert.deepEqual(deadPeerCardIds(cards, (p) => p === "/tmp/alive.sock"), ["dead"]);
-    assert.deepEqual(deadPeerCardIds(cards, () => false, "win32"), []);
-
+  it("validates heartbeats/activation/claims, and resolves peer & kill scopes", () => {
     const now = Date.parse("2026-11-09T14:00:00.000Z");
     assert.equal(isFreshHeartbeat("2026-11-09T13:59:30.000Z", now), true);
     assert.equal(isFreshHeartbeat("2026-11-09T13:50:00.000Z", now), false);
@@ -68,12 +57,6 @@ describe("coms-shared & coms-peers pure helpers", () => {
     assert.equal(table.includes("\u0007") || table.includes("\x1b"), false);
     assert.match(table, /● peerone · proj-a \(busy queue:2 ctx:41% pid:100 💻\)/);
     assert.equal(table.includes(" unknown"), false);
-    assert.deepEqual(selectKillTargets(rows, { name: raw }, () => true).targets.map((r) => r.name), [raw]);
-    assert.deepEqual(selectKillTargets(rows, { name: "peerone" }, () => true).missing, ["peerone"]);
-
-    const pane = formatPeerDetailLines(row({ cwd: `/w\u0007/${"x".repeat(400)}`, endpoint: `/s\x1b[2J/${"y".repeat(400)}` })).join("\n");
-    assert.equal(pane.includes("\u0007") || pane.includes("\x1b"), false);
-    assert.ok(pane.length < 400);
   });
 
   it("plans safe peer kills (supervisor match, retired fallback, ambiguity refusal, project scoping) and origin/supervision picking", () => {

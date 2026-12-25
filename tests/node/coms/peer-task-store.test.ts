@@ -86,12 +86,12 @@ function withSavedEnv<T>(overrides: Record<string, string | undefined>, fn: () =
 
 async function startComsPeer(opts: {
 	name: string; cwd: string; comsDir: string; piSessionId?: string;
-	presetGlobalSessionId?: string | null; piTasks?: string; piTaskScope?: string; probeTimeoutMs?: number;
+	presetGlobalSessionId?: string | null; piTasks?: string; piTaskScope?: string;
 }): Promise<FakePeer> {
 	mkdirSync(join(opts.cwd, ".pi"), { recursive: true });
 	writeFileSync(
 		join(opts.cwd, ".pi", "pi-config-settings.json"),
-		JSON.stringify({ coms_dir: opts.comsDir, ...(opts.probeTimeoutMs !== undefined ? { coms_probe_timeout_ms: opts.probeTimeoutMs } : {}) }),
+		JSON.stringify({ coms_dir: opts.comsDir }),
 	);
 	cleanups.push(withIsolatedComsEnv(opts.comsDir));
 	clearSettingsCache();

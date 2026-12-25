@@ -266,18 +266,6 @@ function persistSidebarFlagsAtomic(base: SidebarFlags, next: SidebarFlags): bool
   return true;
 }
 
-export function loadSessionIdSet(key: string, max = MAX_PERSISTED_SESSION_IDS): Set<string> {
-  return readSessionIdSet(key, max).ids;
-}
-
-export function saveSessionIdSet(
-  key: string,
-  ids: ReadonlySet<string>,
-  max = MAX_PERSISTED_SESSION_IDS,
-): boolean {
-  return writeSessionIdSet(key, ids, max);
-}
-
 export function loadPersistedSidebarFlagsDetailed(): { flags: SidebarFlags; ok: boolean } {
   const pinned = readSessionIdSet(PINNED_SESSIONS_STORAGE_KEY);
   const archived = readSessionIdSet(ARCHIVED_SESSIONS_STORAGE_KEY);
@@ -285,10 +273,6 @@ export function loadPersistedSidebarFlagsDetailed(): { flags: SidebarFlags; ok: 
     flags: { pinned: pinned.ids, archived: archived.ids },
     ok: pinned.ok && archived.ok,
   };
-}
-
-export function loadPersistedSidebarFlags(): SidebarFlags {
-  return loadPersistedSidebarFlagsDetailed().flags;
 }
 
 /** Toggle pin state; pinning an archived session also unarchives it. */
@@ -1014,12 +998,6 @@ export function shouldSubmitMultilineAnswer(
   return e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229;
 }
 
-/** True for bash/shell tool cards that expose a one-click Copy output button. */
-export function isBashToolRole(role: string): boolean {
-  const normalized = role.trim().toLowerCase();
-  return normalized === "bash" || normalized === "shell";
-}
-
 /** Strip the synthetic leading status icon (`✓ ` / `✗ `) prepended by the transcript reducer. */
 export function stripToolResultPrefix(text: string): string {
   return text.replace(/^[✓✗] /, "");
@@ -1045,13 +1023,6 @@ export function deriveStatuspageRepoSlug(
   const leaf = basePath.split(/[\/\\]/).filter(Boolean).pop() || "";
   if (!leaf) return null;
   return leaf.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || null;
-}
-
-/** True when the browser hostname is local loopback. */
-export function isLoopbackBrowserHost(hostname?: string | null): boolean {
-  if (!hostname) return true;
-  const normalized = hostname.trim().toLowerCase();
-  return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1" || normalized === "[::1]";
 }
 
 function normalizeHostForCheck(host: string): string {

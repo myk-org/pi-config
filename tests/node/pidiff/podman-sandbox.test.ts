@@ -9,15 +9,11 @@ import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, symlinkSync, wr
 import { join } from "node:path";
 import WebSocket from "ws";
 import {
-  buildSafeGitArgsAsync,
-  collectOwnerWatcherKeysForPath,
   collectRepoDriverDisableFlags,
-  collectRepoDriverDisableFlagsAsync,
   createRepoCheckoutMatcher,
   inspectVerifiedPodmanSandbox,
   readWorkspaceFileSafely,
   resolveDefaultBaseBranch,
-  setBoundedMapEntry,
 } from "../../../scripts/pidiff-git-diff.ts";
 import { startPiWsServer } from "../../../scripts/pi-ws-server.ts";
 import { startPidiffServer } from "../../../scripts/pidiff-server.ts";
@@ -157,20 +153,14 @@ describe("Podman sandbox verification, safe reads & git hardening helpers (#1542
     }
   });
 
-  it("collectRepoDriverDisableFlags, resolveDefaultBaseBranch, setBoundedMapEntry, and collectOwnerWatcherKeysForPath honor edge cases", async () => {
+  it("collectRepoDriverDisableFlags and resolveDefaultBaseBranch honor edge cases", async () => {
     const dir = makeTempDir("pidiff-helpers-");
     const repo = join(dir, "repo");
     try {
       initGitRepo(repo, "main");
       gitExec(["config", "filter.evil.clean", "/bin/true"], { cwd: repo });
       const syncFlags = collectRepoDriverDisableFlags("git", repo);
-      const asyncFlags = await collectRepoDriverDisableFlagsAsync("git", repo);
       assert.ok(syncFlags.includes("filter.evil.clean="));
-      assert.deepEqual(asyncFlags, syncFlags);
-
-      const fullArgs = await buildSafeGitArgsAsync("git", repo, ["status"], { globalGitignorePath: null });
-      assert.ok(fullArgs.includes("core.hooksPath=/dev/null"));
-      assert.ok(fullArgs.includes("filter.evil.clean="));
 
       const base = resolveDefaultBaseBranch((args) => {
         if (args[0] === "branch") return "feat/x";
@@ -179,18 +169,6 @@ describe("Podman sandbox verification, safe reads & git hardening helpers (#1542
         throw new Error("missing");
       }, repo);
       assert.equal(base, "main");
-
-      const bounded = new Map<string, number>();
-      const evicted: string[] = [];
-      setBoundedMapEntry(bounded, "a", 1, 2, (k) => evicted.push(k));
-      setBoundedMapEntry(bounded, "b", 2, 2, (k) => evicted.push(k));
-      setBoundedMapEntry(bounded, "c", 3, 2, (k) => evicted.push(k));
-      assert.deepEqual(evicted, ["a"]);
-
-      assert.deepEqual(
-        collectOwnerWatcherKeysForPath(["__sb__:/tmp/a", "123:/tmp/a"], "__sb__", "/tmp/a"),
-        ["__sb__:/tmp/a"],
-      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

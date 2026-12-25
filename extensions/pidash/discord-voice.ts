@@ -1263,12 +1263,3 @@ export function formatVoiceTranscriptEchoChunks(transcript: string): string[] {
 
   return chunks.length > 0 ? chunks : ['🎙️ *""*'];
 }
-
-/**
- * Format the first channel confirmation echo chunk (`🎙️ *"<transcript>"*`,
- * guaranteed `<= 2,000` chars). Callers handling full dictations should use
- * `formatVoiceTranscriptEchoChunks`.
- */
-export function formatVoiceTranscriptEcho(transcript: string): string {
-  return formatVoiceTranscriptEchoChunks(transcript)[0]!;
-}

@@ -22,7 +22,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createLogger } from "../extensions/shared/install-logger.mjs";
 
-const log = createLogger("run-guarded-tests");
+const log = createLogger("run-guarded-tests", undefined, path.resolve(import.meta.dirname, ".."));
 
 /**
  * Maximum safe byte length for `TMPDIR`/`TEMP`/`TMP` on POSIX systems.

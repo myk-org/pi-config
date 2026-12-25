@@ -4,7 +4,7 @@ import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { chainStoppedNote, firePendingCompletions, planSpawnExitRecovery, recoverStalledChainHooks, registerAsyncAgents } from "../../../extensions/orchestrator/async-agents.js";
+import { chainStoppedNote, planSpawnExitRecovery, recoverStalledChainHooks, registerAsyncAgents } from "../../../extensions/orchestrator/async-agents.js";
 import { addReviewerPending, markNeedsReview, markTestsPassed, readReviewState, recordReviewerResult, resetReviewState } from "../../../extensions/orchestrator/pi-config-review-state.js";
 import { setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -196,7 +196,6 @@ describe("async delivery formatter runtime wiring & recovery (#803, #1110)", () 
       assert.equal(recoverStalledChainHooks([stalled], { graceMs: 60_000, now: 30_000 }).length, 0);
       assert.equal(recoverStalledChainHooks([stalled], { graceMs: 60_000, now: 120_000 }).length, 1);
       assert.equal(stalled.onComplete, undefined);
-      assert.equal(firePendingCompletions([stalled]), 0);
       assert.match(chainStoppedNote(stalled, { steps: [{ agent: "w-a", task: "1" }, { agent: "w-b", task: "2" }], index: 0, previous: "" }), /STOPPED at step 1 of 2.*w-b/s);
 
       // 4. Stale ctx persists output and still auto-completes linked task

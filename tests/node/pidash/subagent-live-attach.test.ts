@@ -35,10 +35,7 @@ import {
   createPidashSessionState,
   disconnectPidashSession,
   handlePidashBrowserMessage,
-  handlePidashBrowserWatch,
-  registerPidashSession,
   shouldDeliverSupervisedPeerBroadcast,
-  type PiClient,
 } from "../../../scripts/pidash-session-state.ts";
 import { createPidashApiRouter, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
 import {
@@ -417,8 +414,6 @@ describe("pidash-session-state & /api/* subagent lifecycle (#1610)", () => {
     assert.equal(authorizeSupervisedPeerBrowserAccess({ targetSession: peerSub.session, remoteAddress: "192.168.1.50", listenAddress: "0.0.0.0" }).allowed, true);
     assert.equal(shouldDeliverSupervisedPeerBroadcast({ session: peerSub.session, remoteAddress: "192.168.1.50" }), false);
     assert.equal(shouldDeliverSupervisedPeerBroadcast({ session: peerSub.session, remoteAddress: "192.168.1.50", listenAddress: "0.0.0.0" }), true);
-    assert.equal(handlePidashBrowserWatch({ ws: { send: () => {} }, watchId: peerSub.session.sessionId, client: peerSub, remoteAddress: "192.168.1.50" }), null);
-    assert.equal(handlePidashBrowserWatch({ ws: { send: () => {} }, watchId: peerSub.session.sessionId, client: peerSub, remoteAddress: "192.168.1.50", listenAddress: "0.0.0.0" }), peerSub.session.sessionId);
 
     // Loopback bind drops remote async_agent_* for protected sessions; non-loopback bind delivers full events
     const resolveSession = (sid: string) => state.sessions.get(sid)?.session;

@@ -865,11 +865,6 @@ export function isAfkActive(ctx?: any): boolean {
   return getAfkState(ctx).afkActive;
 }
 
-/** True when `text` invokes the `/afk` prompt command (with or without `--local` / arguments). */
-export function isManualAfkCommand(text: string): boolean {
-  return parseManualAfkCommand(text) !== null;
-}
-
 function updateRegisteredSessionCache(pi: ExtensionAPI | undefined, ctx: any, state: SessionAfkState): void {
   const sig = stateSignature(state);
   const targetKey = resolveBridgeSessionKey(ctx);

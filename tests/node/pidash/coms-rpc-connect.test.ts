@@ -26,7 +26,6 @@ import {
   authorizeSupervisedPeerBrowserAccess,
   buildSessionUpdatedBroadcast,
   handlePidashBrowserMessage,
-  handlePidashBrowserWatch,
   registerPidashSession,
   shouldDeliverSupervisedPeerBroadcast,
   type PiClient,
@@ -367,12 +366,6 @@ describe("supervised peer browser authorization (#1470)", () => {
 
   it("enforces localhost-only watch, prompts, UI responses, commands, worktrees, and broadcasts for supervised peers", () => {
     const sup = makeServerFixture(true);
-    assert.equal(handlePidashBrowserWatch({ ws: sup.browserWs, watchId: "peer-1", client: sup.client, remoteAddress: "127.0.0.1" }), "peer-1");
-    assert.equal(sup.browserSent[0]?.type, "session_snapshot");
-
-    sup.browserSent.length = 0;
-    assert.equal(handlePidashBrowserWatch({ ws: sup.browserWs, watchId: "peer-1", client: sup.client, remoteAddress: "192.168.1.42" }), null);
-    assert.equal(sup.browserSent[0]?.type, "watch_denied");
 
     for (const parsed of [
       { type: "prompt", sessionId: "peer-1", text: "run shell" },
@@ -394,17 +387,10 @@ describe("supervised peer browser authorization (#1470)", () => {
     assert.equal(shouldDeliverSupervisedPeerBroadcast({ session: { supervisedPeer: true }, remoteAddress: undefined }), false);
 
     // Interactive TUI sessions remain LAN-accessible
-    const tui = makeServerFixture(false);
-    assert.equal(handlePidashBrowserWatch({ ws: tui.browserWs, watchId: "peer-1", client: tui.client, remoteAddress: "192.168.1.42" }), "peer-1");
     assert.equal(shouldDeliverSupervisedPeerBroadcast({ session: { supervisedPeer: undefined }, remoteAddress: "192.168.1.42" }), true);
 
     // Non-loopback configured listenAddress grants LAN clients full watch, control, settings, worktree, and broadcast access
     const lanSup = makeServerFixture(true);
-    assert.equal(
-      handlePidashBrowserWatch({ ws: lanSup.browserWs, watchId: "peer-1", client: lanSup.client, remoteAddress: "192.168.1.42", listenAddress: "192.168.10.198" }),
-      "peer-1",
-    );
-    assert.equal(lanSup.browserSent[0]?.type, "session_snapshot");
     for (const parsed of [
       { type: "prompt", sessionId: "peer-1", text: "run shell" },
       { type: "extension_ui_response", sessionId: "peer-1", id: "req-1", confirmed: true },

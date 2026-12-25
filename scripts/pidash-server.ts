@@ -633,12 +633,6 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     return created;
   }
 
-  function getActiveSessions(): SessionInfo[] {
-    return Array.from(piClients.values())
-      .map((c) => c.session)
-      .filter((s) => s.active && s.subagentChild !== true);
-  }
-
   function sendToWatchers(sessionId: string, eventOrRaw: object | string) {
     const session = piClients.get(sessionId)?.session;
     sendToMatchingBrowsers(

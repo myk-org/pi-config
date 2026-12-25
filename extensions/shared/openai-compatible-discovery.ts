@@ -216,20 +216,6 @@ export function findEligibleOpenAiCompatibleProviderConfigsResult(
   };
 }
 
-export function findEligibleOpenAiCompatibleProviderConfigs(
-  options: { modelsPath?: string; agentDir?: string | null } = {},
-): EligibleOpenAiCompatibleProvider[] {
-  return findEligibleOpenAiCompatibleProviderConfigsResult(options).providers;
-}
-
-export function findEligibleOpenAiCompatibleProviders(
-  options: { modelsPath?: string; agentDir?: string | null } = {},
-): string[] {
-  return findEligibleOpenAiCompatibleProviderConfigs(options).map(
-    (provider) => provider.id,
-  );
-}
-
 function piBashShellConfig(shell: string): PiShellConfig {
   const normalized = shell.replace(/\//g, "\\").toLowerCase();
   return /^[a-z]:\\windows\\(?:system32|sysnative)\\bash\.exe$/.test(normalized)

@@ -146,31 +146,6 @@ export function filterRegistry(rows: RegistryRow[], filter: PeerFilter = {}): Re
   });
 }
 
-/** A kill request resolved to concrete rows. Ambiguity (one name, several projects) is reported
- *  rather than guessed: killing the wrong peer is worse than asking for a qualifier. */
-export interface KillSelection {
-  targets: RegistryRow[];
-  missing: string[];
-  ambiguous: RegistryRow[];
-}
-
-export function selectKillTargets(
-  rows: RegistryRow[],
-  request: { name?: string | null; project?: string | null; all?: boolean | null },
-  isAlive: (row: RegistryRow) => boolean,
-): KillSelection {
-  const live = rows.filter((row) => isAlive(row) && ((row.pid ?? 0) > 0 || Boolean(row.container)));
-  if (request.all === true) {
-    return { targets: live, missing: [], ambiguous: [] };
-  }
-  const name = (request.name ?? "").trim();
-  if (!name) return { targets: [], missing: [], ambiguous: [] };
-  const matches = live.filter((row) => row.name === name && (!request.project || row.project === request.project));
-  if (matches.length === 0) return { targets: [], missing: [name], ambiguous: [] };
-  if (matches.length > 1) return { targets: [], missing: [], ambiguous: matches };
-  return { targets: matches, missing: [], ambiguous: [] };
-}
-
 /** Format the standardized `[remote · <machine>]` badge for remote peers (#1895). */
 export function formatRemotePeerBadge(row: Pick<RegistryRow, "remote" | "machine">): string {
   if (row.remote !== true) return "";
@@ -232,58 +207,6 @@ export function formatPeerTable(rows: RegistryRow[], machines?: readonly RemoteM
   // Counts only: how many peers could not report, never what they said.
   log.debug("peer_table_rendered", { rows: rows.length, unknown: rows.filter((row) => row.workload == null).length });
   return `${rows.length} peer(s)${busyHeader}:\n${lines.join("\n")}`;
-}
-
-export interface PeerDetailOptions {
-  /** Age of the last keep-alive, from the caller's clock (`null` when it cannot be computed). */
-  heartbeatAgeSeconds?: number | null;
-  /** Transient overlay message (e.g. the result of a kill), rendered as-is by the caller. */
-  status?: string | null;
-  /** Configured remote machines for computing a copyable SSH attach command (#1895). */
-  machines?: readonly RemoteMachineRecord[];
-}
-
-/**
- * The peer detail pane body. Every peer-supplied field is sanitized at THIS boundary and capped,
- * because a purpose, cwd or socket carrying escape sequences would otherwise reach the terminal.
- * Identity is never touched here — only what is displayed.
- */
-export function formatPeerDetailLines(row: RegistryRow, options: PeerDetailOptions = {}): string[] {
-  const age = options.heartbeatAgeSeconds ?? null;
-  const origin = describePeerOrigin(row);
-  const activeModelText = row.provider && row.model
-    ? `${row.provider}/${row.model}`
-    : (row.model || "");
-  const requestedModelText = row.requestedProvider && row.requestedModel
-    ? `${row.requestedProvider}/${row.requestedModel}`
-    : (row.requestedModel || "");
-  const primaryModelLine = activeModelText || requestedModelText;
-  const hasModelMismatch = Boolean(activeModelText && requestedModelText && requestedModelText !== activeModelText);
-  const lines = [
-    `cwd       ${sanitizePeerText(row.cwd, 120) || "?"}`,
-    `purpose   ${sanitizePeerText(row.purpose, 120) || "—"}`,
-    ...(primaryModelLine ? [`model     ${sanitizePeerText(primaryModelLine, 80)}`] : []),
-    ...(hasModelMismatch ? [`requested ${sanitizePeerText(requestedModelText, 80)}`] : []),
-    `state     ${isPeerBusy(row) ? "busy" : "idle"}${row.queueDepth ? ` · queue ${row.queueDepth}` : ""}`,
-    `created   ${origin.by === "unknown" ? "unknown (no record)" : sanitizePeerText(origin.by, 40)} · via ${sanitizePeerText(origin.via, 40)}`,
-    ...(row.remote === true ? [`remote    ${formatRemotePeerBadge(row)}`] : []),
-    ...(() => {
-      const attachCmd = resolveRemoteAttachCommand(row, options.machines);
-      return attachCmd ? [`attach    ${attachCmd}`] : [];
-    })(),
-    ...(row.container ? [`container ${sanitizePeerText(row.container, 64)}`] : []),
-    ...(row.resources
-      ? [`resources ${row.resources.cpus} CPUs · ${sanitizePeerText(row.resources.memory, 16)} RAM · ${row.resources.pidsLimit} PIDs`]
-      : []),
-    `pid       ${row.hostPid ?? row.pid ?? "?"}`,
-    `socket    ${sanitizePeerText(row.endpoint, 80) || "?"}`,
-    `heartbeat ${age === null || age === undefined ? "unknown" : `${age}s ago`} (last keep-alive)`,
-    `context   ${row.contextUsedPct === null ? "?" : `${Math.round(row.contextUsedPct)}%`}`,
-    // The registry rewrites started_at on every heartbeat, so it is not a real start time.
-    "",
-  ];
-  if (options.status) lines.push(options.status);
-  return lines;
 }
 
 /** Keys (`project::name`) of peers a supervisor is running.
@@ -929,51 +852,6 @@ export function buildPeerSpawn(
     }
   }
   return { ok: true, command };
-}
-
-/**
- * Enforce `coms_max_concurrent_peers` (`0` = unlimited) before spawning or reviving a supervised peer (#1562).
- * Counts only currently active supervised peers (plus any in-flight spawns not yet recorded), never
- * interactive user TUI sessions.
- */
-export function checkConcurrentPeerLimit(args: {
-  maxConcurrentPeers: number;
-  activeSupervised: readonly Pick<ActiveSupervisedPeer, "name" | "project">[];
-  inFlightPeers?: readonly { name: string; project: string }[];
-  targetName?: string | null;
-  targetProject?: string | null;
-}): { allowed: true; activeCount: number; maxPeers: number } | { allowed: false; activeCount: number; maxPeers: number; message: string } {
-  const maxPeers = Number.isInteger(args.maxConcurrentPeers) && args.maxConcurrentPeers >= 0
-    ? args.maxConcurrentPeers
-    : 5;
-  const combined = new Map<string, { name: string; project: string }>();
-  for (const peer of args.activeSupervised) {
-    combined.set(`${peer.project}::${peer.name}`, { name: peer.name, project: peer.project });
-  }
-  for (const peer of args.inFlightPeers ?? []) {
-    const key = `${peer.project}::${peer.name}`;
-    if (!combined.has(key)) combined.set(key, { name: peer.name, project: peer.project });
-  }
-  const activeCount = combined.size;
-  if (maxPeers === 0 || activeCount < maxPeers) {
-    return { allowed: true, activeCount, maxPeers };
-  }
-  const target = sanitizePeerText((args.targetName ?? "").trim() || "peer", 48);
-  const targetProject = (args.targetProject ?? "").trim();
-  const activeLabels = [...combined.values()]
-    .sort((a, b) => (a.project === b.project ? a.name.localeCompare(b.name) : a.project.localeCompare(b.project)))
-    .map((p) => {
-      const safeName = sanitizePeerText(p.name, 40);
-      if (targetProject && p.project === targetProject) return safeName;
-      return `${safeName}·${sanitizePeerText(p.project, 40)}`;
-    })
-    .join(", ");
-  return {
-    allowed: false,
-    activeCount,
-    maxPeers,
-    message: `Cannot spawn peer "${target}": concurrent supervised peer limit reached (${activeCount}/${maxPeers} active: ${activeLabels}). Stop a peer with coms_peer_kill or raise coms_max_concurrent_peers (set to 0 for unlimited).`,
-  };
 }
 
 /** What a kill request may touch.

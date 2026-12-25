@@ -544,24 +544,6 @@
     "min": 10000,
     "group": "Coms"
   },
-  "coms_entry_grace_period_ms": {
-    "description": "Grace period for new registry entries before stale check (ms)",
-    "type": "int",
-    "env": "PI_COMS_ENTRY_GRACE_PERIOD_MS",
-    "default": 30000,
-    "min": 5000,
-    "max": 120000,
-    "group": "Coms"
-  },
-  "coms_probe_timeout_ms": {
-    "description": "Timeout for probing stale peer sockets (ms)",
-    "type": "int",
-    "env": "PI_COMS_PROBE_TIMEOUT_MS",
-    "default": 1000,
-    "min": 100,
-    "max": 10000,
-    "group": "Coms"
-  },
   "coms_peer_sandbox": {
     "description": "Default runtime sandbox for supervised COMS peers spawned via coms_peer_spawn ('off' = native host process, 'podman' = isolated rootless Podman container; global settings or PI_COMS_PEER_SANDBOX env only)",
     "type": "string",

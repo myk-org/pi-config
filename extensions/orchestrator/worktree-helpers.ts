@@ -81,23 +81,6 @@ function getOpenPrsStore(runner: GhPrListRunner): OpenPrsStore {
   return store;
 }
 
-/** Clear cached open PRs (tests / manual invalidation). */
-export function invalidateOpenPrsCache(cwd?: string, runner: GhPrListRunner = defaultGhPrListRunner): void {
-  const store = openPrsStoreByRunner.get(runner);
-  if (!store) return;
-  if (cwd) {
-    const key = path.resolve(cwd);
-    store.gen.set(key, (store.gen.get(key) ?? 0) + 1);
-    store.cache.delete(key);
-    store.inFlight.delete(key);
-  } else {
-    for (const k of store.cache.keys()) store.gen.set(k, (store.gen.get(k) ?? 0) + 1);
-    for (const k of store.inFlight.keys()) store.gen.set(k, (store.gen.get(k) ?? 0) + 1);
-    store.cache.clear();
-    store.inFlight.clear();
-  }
-}
-
 /** Parse `gh pr list --json number,url,headRefName` output into a branch -> OpenPr map. */
 export function parseOpenPrsByBranch(raw: string): Map<string, OpenPr> {
   const result = new Map<string, OpenPr>();
@@ -338,16 +321,6 @@ export async function inspectLiveComsPeers(
     });
   }
   return { peers, verified: true };
-}
-
-/**
- * Query live peers from `pi-ws-server` (`GET /api/peers`), returning an empty array when unreachable.
- */
-export async function readLiveComsPeers(
-  cwd: string,
-  opts: ReadLivePeersOptions = {},
-): Promise<WorktreePeerInfo[]> {
-  return (await inspectLiveComsPeers(cwd, opts)).peers;
 }
 
 /** Match live COMS peers (and optional open PRs by branch) to worktrees. */

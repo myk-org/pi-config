@@ -265,10 +265,6 @@ function getScoresStore(cwd: string): SqliteStateStore<ScoresFile> {
   );
 }
 
-export function getScoresPath(cwd: string): string {
-  return getProjectStateDbPath(cwd);
-}
-
 /** Monotonic write/reload revision for the project's scores store. */
 export function getScoresRevision(cwd: string): number {
   return getScoresStore(cwd).getRevision();
@@ -639,18 +635,6 @@ export function reinforce(cwd: string, entryLine: string): boolean {
 }
 
 // ── Query ──────────────────────────────────────────────────────────────────
-
-/**
- * Get all active entries (for system prompt injection).
- * Returns entries sorted by score descending.
- */
-export function getActiveEntries(cwd: string): { hash: string; entry: ScoredEntry }[] {
-  const scores = loadScores(cwd);
-  return Object.entries(scores.entries)
-    .filter(([, e]) => e.lifecycle === "active" || e.lifecycle === "provisional")
-    .sort(([, a], [, b]) => b.score - a.score)
-    .map(([hash, entry]) => ({ hash, entry }));
-}
 
 // ── Preference Auto-Extraction ─────────────────────────────────────────────
 

@@ -181,8 +181,3 @@ export function resolveBinary(binary: string): string | null {
     PATHEXT: process.env.PATHEXT,
   });
 }
-
-/** Clear PATH resolve cache (tests / PATH mutation). */
-export function clearResolveBinaryCache(): void {
-  resolveBinaryCache.clear();
-}
