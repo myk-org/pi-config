@@ -13,7 +13,6 @@ import { join } from "node:path";
 import {
 	SETTINGS_KEYS,
 	clearSettingsCache,
-	detectSource,
 	ensureGlobalSettingsDefaults,
 	getSetting,
 	getSettingDynamic,
@@ -575,7 +574,7 @@ describe("Deep settings store — unified schema, cache, and atomic persistence 
 		assert.equal(parseSettingsFile(projectFile).log_coms, undefined);
 		assert.equal(getSetting(tmp, "widgets_default_mode"), "collapsed");
 		assert.equal(getSetting(tmp, "log_coms"), "warn");
-		assert.equal(detectSource("widgets_default_mode", SETTINGS_KEYS.widgets_default_mode, tmp), "G");
+		assert.equal(resolveSetting(tmp, "widgets_default_mode")?.source, "G");
 
 		// Invalid enum in env falls through to default
 		rmSync(projectFile);
@@ -585,7 +584,7 @@ describe("Deep settings store — unified schema, cache, and atomic persistence 
 		setEnv("PI_LOG_COMS", "verbose");
 		assert.equal(getSetting(tmp, "widgets_default_mode"), "expanded");
 		assert.equal(getSetting(tmp, "log_coms"), "info");
-		assert.equal(detectSource("widgets_default_mode", SETTINGS_KEYS.widgets_default_mode, tmp), "D");
+		assert.equal(resolveSetting(tmp, "widgets_default_mode")?.source, "D");
 
 		// validateSetting and parseSettingInput reject invalid enums and empty strings for enum keys
 		assert.equal(validateSetting("widgets_default_mode", "floating").ok, false);
@@ -789,7 +788,6 @@ describe("settings precedence P > E > G > D (#1647)", () => {
 		const resolved = resolveSetting(tmp, "pidash_port");
 		assert.equal(resolved?.value, 19001);
 		assert.equal(resolved?.source, "P");
-		assert.equal(detectSource("pidash_port", SETTINGS_KEYS.pidash_port, tmp), "P");
 	});
 
 	it("env overrides global for regular keys", () => {
@@ -800,7 +798,6 @@ describe("settings precedence P > E > G > D (#1647)", () => {
 		const resolved = resolveSetting(tmp, "pidash_port");
 		assert.equal(resolved?.value, 19002);
 		assert.equal(resolved?.source, "E");
-		assert.equal(detectSource("pidash_port", SETTINGS_KEYS.pidash_port, tmp), "E");
 	});
 
 	it("global overrides default when project and env are unset", () => {
@@ -810,7 +807,6 @@ describe("settings precedence P > E > G > D (#1647)", () => {
 		const resolved = resolveSetting(tmp, "pidash_port");
 		assert.equal(resolved?.value, 19003);
 		assert.equal(resolved?.source, "G");
-		assert.equal(detectSource("pidash_port", SETTINGS_KEYS.pidash_port, tmp), "G");
 	});
 
 	it("invalid env falls through to global value", () => {
@@ -832,7 +828,6 @@ describe("settings precedence P > E > G > D (#1647)", () => {
 		const resolved = resolveSetting(tmp, "pidash_bind");
 		assert.equal(resolved?.value, "127.0.0.2");
 		assert.equal(resolved?.source, "E");
-		assert.equal(detectSource("pidash_bind", SETTINGS_KEYS.pidash_bind, tmp), "E");
 	});
 
 	it("global_only key falls through to global when env is unset", () => {
@@ -857,7 +852,6 @@ describe("settings precedence P > E > G > D (#1647)", () => {
 		assert.equal(resolveSetting(tmp, "dangerous_command_allowlist")?.source, "D");
 		assert.equal(resolveSettingForScope(tmp, "dco", "global")?.source, "D");
 		assert.equal(resolveSettingForScope(tmp, "dco", "project")?.source, "D");
-		assert.equal(detectSource("dco", SETTINGS_KEYS.dco, tmp), "D");
 	});
 });
 

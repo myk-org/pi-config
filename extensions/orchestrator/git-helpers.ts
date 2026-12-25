@@ -11,6 +11,9 @@ import { isValidRepoOrigin, type WsHubRepoState } from "../shared/ws-hub-protoco
 
 const gitLog = createLogger("git-helpers");
 
+/** `core.quotePath=off`: without it git prints a file name such as `café.ts` in quotes, with escapes. */
+const GIT_FLAGS = ["--no-optional-locks", "-c", "core.quotePath=off"];
+
 export function runGit(
   args: string[],
   cwd?: string,
@@ -19,7 +22,7 @@ export function runGit(
   timeoutMs = 5000,
 ): { stdout: string; code: number } {
   try {
-    const stdout = execFileSync("git", ["--no-optional-locks", ...args], {
+    const stdout = execFileSync("git", [...GIT_FLAGS, ...args], {
       cwd,
       input,
       timeout: timeoutMs,
@@ -66,7 +69,7 @@ export function runGitAsync(
   return new Promise((resolvePromise) => {
     const child = execFile(
       "git",
-      ["--no-optional-locks", ...args],
+      [...GIT_FLAGS, ...args],
       {
         cwd,
         timeout: timeoutMs,

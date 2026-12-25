@@ -26,11 +26,10 @@ import {
   buildRexAttachPlan,
   buildRexMachineConnectCommand,
   buildRexNewBlockPayload,
-  buildRexRunArgs,
   clearRexHostsCache,
   clearRexPeersSessionCache,
-  collectPiConfigRuntimeFiles,
-  computePiConfigContentHash,
+  collectPiConfigRuntimeFilesAsync,
+  computePiConfigContentHashAsync,
   createRexIdentityFileEnv,
   createScopedRexHubProxy,
   ensureRexPeersSession,
@@ -512,9 +511,7 @@ describe("Rex-only enforcement", () => {
 describe("Rex transport operations", () => {
   it("refuses any --env flag to prevent secret persistence", () => {
     assert.throws(() => assertNoRexSecretEnvFlags(["-S", "ssh://dev@h", "run", "--env", "PI_WS_TOKEN=secret", "--", "id"]));
-    assert.throws(() =>
-      buildRexRunArgs(makeMachine(), ["id"], { extraFlags: ["--env=PI_WS_TOKEN=secret"] }),
-    );
+    assert.throws(() => buildRexNewBlockPayload("session:1", ["id"], { extraFlags: ["--env=PI_WS_TOKEN=secret"] }));
   });
 
   it("launches persistent detached block via session.new_block in 0-window pi-peers (zero rex run tabs)", async () => {
@@ -1678,7 +1675,7 @@ describe("Rex hardening helpers", () => {
     assert.ok(script.includes("rm -rf -- '/tmp/host-qodo'"), "must clean up staged host-qodo credentials on container exit/teardown");
   });
 
-  it("collectPiConfigRuntimeFiles computes deterministic hashes excluding .git, node_modules, and symlinks", () => {
+  it("collectPiConfigRuntimeFilesAsync computes deterministic hashes excluding .git, node_modules, and symlinks", async () => {
     const pkgRoot = makeTempDir("pi-rex-piconfig-hash-");
     fs.writeFileSync(path.join(pkgRoot, "package.json"), JSON.stringify({ name: "pi-orchestrator-config", version: "8.11.0" }));
     fs.writeFileSync(path.join(pkgRoot, "settings-keys.json"), "{}\n");
@@ -1692,7 +1689,7 @@ describe("Rex hardening helpers", () => {
     fs.writeFileSync(path.join(pkgRoot, "extensions", "node_modules", "ignored-pkg", "index.js"), "ignored\n");
     fs.symlinkSync(path.join(pkgRoot, "package.json"), path.join(pkgRoot, "scripts", "link.json"));
 
-    const relPaths = collectPiConfigRuntimeFiles(pkgRoot).map((f) => f.relPath);
+    const relPaths = (await collectPiConfigRuntimeFilesAsync(pkgRoot)).map((f) => f.relPath);
     assert.deepEqual(relPaths, [
       "extensions/coms/index.ts",
       "package.json",
@@ -1700,12 +1697,12 @@ describe("Rex hardening helpers", () => {
       "settings-keys.json",
     ]);
 
-    const h1 = computePiConfigContentHash(pkgRoot).hash;
+    const h1 = (await computePiConfigContentHashAsync(pkgRoot)).hash;
     assert.match(h1, /^[a-f0-9]{16}$/);
-    assert.equal(computePiConfigContentHash(pkgRoot).hash, h1);
+    assert.equal((await computePiConfigContentHashAsync(pkgRoot)).hash, h1);
 
     fs.writeFileSync(path.join(pkgRoot, "extensions", "coms", "index.ts"), "export const ok = false;\n");
-    assert.notEqual(computePiConfigContentHash(pkgRoot).hash, h1);
+    assert.notEqual((await computePiConfigContentHashAsync(pkgRoot)).hash, h1);
   });
 
   it("syncRemotePiConfigViaRex skips tarball transfer on remote cache hit", async () => {
@@ -1713,7 +1710,7 @@ describe("Rex hardening helpers", () => {
     fs.writeFileSync(path.join(pkgRoot, "package.json"), JSON.stringify({ name: "pi-orchestrator-config", version: "8.11.0" }));
     fs.mkdirSync(path.join(pkgRoot, "scripts"), { recursive: true });
     fs.writeFileSync(path.join(pkgRoot, "scripts", "podman-peer-entrypoint.sh"), "#!/usr/bin/env bash\necho ok\n", { mode: 0o755 });
-    const h1 = computePiConfigContentHash(pkgRoot).hash;
+    const h1 = (await computePiConfigContentHashAsync(pkgRoot)).hash;
 
     const machine = makeMachine({ alias: "build-host", backend: "podman" });
     const hitCpCalls: string[][] = [];
@@ -1758,7 +1755,7 @@ describe("Rex hardening helpers", () => {
     fs.writeFileSync(path.join(pkgRoot, "scripts", "podman-peer-entrypoint.sh"), "#!/usr/bin/env bash\necho ok\n", { mode: 0o755 });
     fs.mkdirSync(path.join(pkgRoot, "extensions", "coms"), { recursive: true });
     fs.writeFileSync(path.join(pkgRoot, "extensions", "coms", "index.ts"), "export const ok = true;\n");
-    const h1 = computePiConfigContentHash(pkgRoot).hash;
+    const h1 = (await computePiConfigContentHashAsync(pkgRoot)).hash;
 
     const machine = makeMachine({ alias: "build-host", backend: "podman" });
     const simulatedRemoteHome = makeTempDir("pi-rex-remote-home-");

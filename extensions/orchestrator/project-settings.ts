@@ -2569,30 +2569,6 @@ export function loadSettingsSourceSnapshot(cwd: string): SettingsSourceSnapshot 
   };
 }
 
-export function detectSource(
-  key: string,
-  def: SettingsKeyDef,
-  cwd: string,
-  snapshot?: SettingsSourceSnapshot,
-): SettingSource {
-  if (!def.global_only) {
-    const project = snapshot
-      ? snapshot.project
-      : (existsSync(getSettingsPath(cwd)) ? parseSettingsFile(getSettingsPath(cwd)) : null);
-    if (project && (project as Record<string, unknown>)[key] !== undefined) return "P";
-  }
-
-  if (parseEnvSetting(key, def) !== undefined) return "E";
-
-  const global = snapshot
-    ? snapshot.global
-    : (existsSync(getGlobalSettingsPath()) ? parseSettingsFile(getGlobalSettingsPath()) : null);
-  const globalVal = global ? (global as Record<string, unknown>)[key] : undefined;
-  if (globalVal !== undefined && !isDefaultSettingValue(def, globalVal)) return "G";
-
-  return "D";
-}
-
 // ── Locked atomic persistence, backups & edit sessions ──────────────
 
 /** Thrown instead of writing when the target file cannot be parsed. */

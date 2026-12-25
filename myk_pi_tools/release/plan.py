@@ -44,6 +44,7 @@ from myk_pi_tools.release._common import (
     extract_toml_version,
     load_and_validate_map,
     run_git,
+    split_names,
 )
 from myk_pi_tools.release.release_map import PackageEntry, ReleaseMap, _path_under_any
 
@@ -358,9 +359,7 @@ class ReleasePlanner:
         if self._repo_window_cache is None:
             try:
                 last_tag = _last_release_tag(self.repo_root)
-                changed = [
-                    c for c in _git(self.repo_root, ["diff", "--name-only", f"{last_tag}..HEAD"]).splitlines() if c
-                ]
+                changed = split_names(_git(self.repo_root, ["diff", "--name-only", "-z", f"{last_tag}..HEAD"]))
                 self._repo_window_cache = (last_tag, changed, None)
             except RuntimeError as exc:
                 self._repo_window_cache = ("", [], exc)
@@ -553,8 +552,8 @@ class ReleasePlanner:
         #    any package match: tests and generated docs never trigger a
         #    release by themselves (Qodo PR #966 — the planner previously
         #    bypassed the map's global excludes for per-package matching).
-        changed = _git(self.repo_root, ["diff", "--name-only", f"{anchor}..HEAD"]).splitlines()
-        changed = [c for c in changed if c and not _path_under_any(c, self.release_map.global_excludes)]
+        changed = split_names(_git(self.repo_root, ["diff", "--name-only", "-z", f"{anchor}..HEAD"]))
+        changed = [c for c in changed if not _path_under_any(c, self.release_map.global_excludes)]
         hits = [c for c in changed if pkg.affects(c)]
         result.changed_files = hits
         result.affected = bool(hits) or forced

@@ -15,7 +15,6 @@ import { CATEGORIES } from "../../../extensions/orchestrator/settings-tui-helper
 import { PROTECTED_SETTING_KEYS } from "../../../extensions/orchestrator/settings-tools.js";
 import {
   clearTrustedSpills,
-  extractSpillPathFromText,
   registerSessionSpill,
 } from "../../../extensions/orchestrator/session-spill.js";
 import {
@@ -814,7 +813,7 @@ describe("registerUntrustedContentFencing tool_result hook (#1576)", () => {
     const preview: string = result.content[0].text;
     assert.ok(preview.startsWith('<untrusted_tool_result source="fetch_content">\n'));
     assert.ok(preview.endsWith("\n</untrusted_tool_result>"));
-    const spillPath = extractSpillPathFromText(preview);
+    const spillPath = /full output saved to: (\S+)/.exec(preview)?.[1];
     assert.ok(spillPath, "expected spill path in preview");
 
     const spilledFull = fs.readFileSync(spillPath, "utf-8");
@@ -849,7 +848,7 @@ describe("registerUntrustedContentFencing tool_result hook (#1576)", () => {
     );
 
     assert.ok(result);
-    assert.equal(extractSpillPathFromText(result.content[0].text), null);
+    assert.doesNotMatch(result.content[0].text, /full output saved to/);
     assert.ok(result.content[0].text.startsWith('<untrusted_tool_result source="web_search">\n'));
     assert.deepEqual(result.structuredContent, structured);
   });

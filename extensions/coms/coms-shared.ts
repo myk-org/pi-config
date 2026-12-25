@@ -732,57 +732,6 @@ export function renderQueuePart(queueDepth: number, theme: any): string {
 	return queueDepth > 0 ? theme.fg("dim", " ") + theme.fg("warning", `📨${queueDepth}`) : "";
 }
 
-/** Minimal branch entry shape needed by detectMixedTurn. */
-export interface BranchEntry {
-	type: string;
-	message?: { role: string };
-	customType?: string;
-	details?: { msg_id?: string };
-}
-
-/**
- * Detect whether a user message appeared in the current turn alongside
- * a coms inbound injection — indicating the assistant's response may be
- * directed at the user, not the peer (#731).
- *
- * Walks the branch backwards: skips trailing assistant messages, then
- * checks if a user message appears before reaching the specific coms
- * inbound injection (identified by customType + msg_id).
- *
- * @param branch       The session branch array (oldest → newest).
- * @param inboundMsgId The msg_id of the currently-processing inbound.
- * @param inboundCustomType  The customType of the coms inbound injection
- *                           ("coms-inbound" for p2p).
- * @returns true if a user message was found between the last assistant
- *          message and the coms inbound injection (mixed turn).
- */
-export function detectMixedTurn(
-	branch: ReadonlyArray<BranchEntry>,
-	inboundMsgId: string,
-	inboundCustomType: string = COMS_INBOUND_CUSTOM_TYPE,
-): boolean {
-	let passedAssistant = false;
-	for (let i = branch.length - 1; i >= 0; i--) {
-		const entry = branch[i];
-		if (entry.type === "message" && entry.message?.role === "assistant") {
-			passedAssistant = true;
-			continue;
-		}
-		if (!passedAssistant) continue; // still in trailing tool results etc.
-		const matchesInbound = entry.customType === inboundCustomType
-			|| (inboundCustomType === COMS_INBOUND_CUSTOM_TYPE && isComsInboundCustomType(entry.customType));
-		if (entry.type === "custom_message" && matchesInbound
-			&& entry.details?.msg_id === inboundMsgId) {
-			// Reached the coms inbound injection for this message — no user message in between.
-			return false;
-		}
-		if (entry.type === "message" && entry.message?.role === "user") {
-			return true;
-		}
-	}
-	return false;
-}
-
 // ── Task store integration (direct import from owned pitasks) ──────────
 
 export interface ComsOrigin {

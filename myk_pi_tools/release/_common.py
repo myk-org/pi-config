@@ -42,6 +42,7 @@ def run_subprocess(
             cwd=cwd,
             capture_output=True,
             text=True,
+            errors="replace",  # git prints file names and messages as raw bytes
             check=False,
             timeout=timeout,
         )
@@ -73,6 +74,11 @@ def run_git(repo_root: Path, args: list[str], timeout: int = 60) -> str:
             raise RuntimeError(f"git timed out: {' '.join(args[:3])}…")
         raise RuntimeError(f"git failed ({' '.join(args[:3])}…): {stderr or code}")
     return stdout
+
+
+def split_names(output: str) -> list[str]:
+    """File names from ``git ... --name-only -z``: unquoted, and safe with any character in a name."""
+    return [name for name in output.split("\0") if name]
 
 
 def check_dependencies(commands: Sequence[str]) -> list[str]:

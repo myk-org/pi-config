@@ -19,7 +19,7 @@ from pathlib import Path
 from myk_pi_tools.comment_signature import append_signature, review_model
 from myk_pi_tools.logger import create_logger
 from myk_pi_tools.release import bump_scoped
-from myk_pi_tools.release._common import run_command, run_git
+from myk_pi_tools.release._common import run_command, run_git, split_names
 from myk_pi_tools.release.bump_version import bump_version_files
 from myk_pi_tools.release.create import create_release
 from myk_pi_tools.release.detect_versions import detect_version_files
@@ -99,7 +99,7 @@ def check_checkout(root: Path, target: str, include: tuple[str, ...]) -> None:
     if branch != target:
         raise ShipError(f"the checkout is on {branch or 'a detached commit'}, not on {target}")
     # Only tracked files matter: the bump commit names its files, so an untracked one never gets into it.
-    dirty = [path for path in _git(root, "diff", "--name-only", "HEAD").splitlines() if path not in include]
+    dirty = [path for path in split_names(_git(root, "diff", "--name-only", "-z", "HEAD")) if path not in include]
     if dirty:
         raise ShipError(f"the checkout has other changes: {', '.join(dirty[:5])}")
     _git(root, "fetch", "--quiet", "origin", target)
@@ -138,7 +138,7 @@ def bump_files(root: Path, releases: list[Release], exclude: tuple[str, ...]) ->
 def undo_bump(root: Path, include: tuple[str, ...]) -> None:
     """Restore what the bump wrote. The checkout was clean before, except for the files of the caller."""
     _git(root, "reset", "--quiet")
-    written = [path for path in _git(root, "diff", "--name-only").splitlines() if path not in include]
+    written = [path for path in split_names(_git(root, "diff", "--name-only", "-z")) if path not in include]
     if written:
         _git(root, "checkout", "--quiet", "--", *written)
 

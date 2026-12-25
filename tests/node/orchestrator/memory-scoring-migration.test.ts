@@ -2,12 +2,10 @@
  * Score-key migration and stable-id binding tests (issue #915).
  * Run: npx tsx --test tests/node/orchestrator/memory-scoring-migration.test.ts
  */
-import { describe, it, afterEach } from "node:test";
+import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { JsonlStateStore } from "../../../extensions/orchestrator/state-jsonl.js";
 import {
   entryHash,
   legacyFnvHash,
@@ -27,11 +25,10 @@ function seedLegacyScores(
   cwd: string,
   entries: Record<string, ScoredEntry>,
 ): void {
-  const store = new JsonlStateStore<{ entries: Record<string, ScoredEntry>; lastRebuild: string }>(
-    path.join(cwd, ".pi", "memory", "memory-scores.jsonl"),
-  );
+  const file = path.join(cwd, ".pi", "memory", "memory-scores.jsonl");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
   // No hashAlgo marker — exactly like a pre-#915 store
-  store.write({ entries, lastRebuild: new Date().toISOString() });
+  fs.writeFileSync(file, `${JSON.stringify({ entries, lastRebuild: new Date().toISOString() })}\n`);
 }
 
 function baseEntry(overrides: Partial<ScoredEntry> = {}): ScoredEntry {
@@ -141,10 +138,7 @@ describe("stable-id enforcement binding", () => {
         trigger: "bash_contains push --force" as any,
         action: "block",
       });
-      const store = new JsonlStateStore<{ entries: Record<string, ScoredEntry>; lastRebuild: string; hashAlgo?: string }>(
-        path.join(cwd, ".pi", "memory", "memory-scores.jsonl"),
-      );
-      store.write({ entries: { [oldHash]: enforced }, lastRebuild: new Date().toISOString(), hashAlgo: "sha256-16" });
+      fs.writeFileSync(path.join(cwd, ".pi", "memory", "memory-scores.jsonl"), `${JSON.stringify({ entries: { [oldHash]: enforced }, lastRebuild: new Date().toISOString(), hashAlgo: "sha256-16" })}\n`);
 
       // Rebuild should self-heal the binding via the id marker
       rebuild(cwd, readAllTopicEntries(cwd));

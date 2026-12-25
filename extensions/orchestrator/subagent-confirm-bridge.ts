@@ -680,45 +680,6 @@ function createConfirmPromptHandler(
   };
 }
 
-/**
- * Attach a parent-side `confirm:prompt` RPC handler on a connected `pi-ws-server` peer client
- * so child/peer `confirm.request` calls flow through the interactive parent TUI with strict
- * FIFO serialization, AFK, and fail-closed guarantees (#1891).
- */
-export function attachWsHubConfirmBridge(
-  client: WsHubClient,
-  pi: ExtensionAPI,
-  options: SubagentConfirmBridgeServerOptions,
-): () => void {
-  const bridgedUi = options.bridgedUi ?? createBridgedUi(pi);
-  const activePrompts = new Set<{ tokenId?: string; ac: AbortController }>();
-  let disposed = false;
-
-  const handler = createConfirmPromptHandler(bridgedUi, options, {
-    isDisposed: () => disposed,
-    activePrompts,
-  });
-
-  client.addCapabilities?.(["confirm"]);
-  const off = client.handleRpc("confirm", "prompt", handler);
-
-  const detach = () => {
-    if (disposed) return;
-    disposed = true;
-    for (const entry of [...activePrompts]) {
-      try {
-        entry.ac.abort();
-      } catch {
-        /* best-effort */
-      }
-    }
-    activePrompts.clear();
-    off();
-  };
-  pi.on("session_shutdown", detach);
-  return detach;
-}
-
 interface TrackedIssuedToken {
   confirmToken: string;
   tokenId: string | null;

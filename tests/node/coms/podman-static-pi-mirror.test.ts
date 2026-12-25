@@ -6,7 +6,6 @@ import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
   clearSettingsCache,
-  detectSource,
   getCachedSettingsLayers,
   getGlobalSettingsPath,
   getSetting,
@@ -16,7 +15,6 @@ import {
   resolveSettingForScope,
   setGlobalSettingsPath,
   setPublishSettingsFileForTests,
-  SETTINGS_KEYS,
 } from "../../../extensions/orchestrator/project-settings.ts";
 import {
   buildPodmanRunArgs,
@@ -418,7 +416,7 @@ describe("Read-only global settings & direct :rw memory/data bind-mounts (#1606)
       assert.equal(resolveSetting(repoDir, "dco")?.source, "G");
       assert.equal(resolveSettingForScope(repoDir, "dco", "global")?.value, true);
       assert.equal(getCachedSettingsLayers(repoDir, { verifyFresh: true }).global.dco, true);
-      assert.equal(detectSource("dco", SETTINGS_KEYS.dco, repoDir, loadSettingsSourceSnapshot(repoDir)), "G");
+      assert.equal(resolveSettingForScope(repoDir, "dco", "project", loadSettingsSourceSnapshot(repoDir))?.source, "G");
 
       // Legacy-only .jsonc read-only
       const home2 = makeTempDir("pi-ro-leg-");

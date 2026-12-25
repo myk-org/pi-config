@@ -19,11 +19,10 @@ import { registerAskUser } from "../../../extensions/orchestrator/ask-user.js";
 import { registerAsyncAgents } from "../../../extensions/orchestrator/async-agents.js";
 import { registerStatusLine } from "../../../extensions/orchestrator/status-line.js";
 import {
+  resolveSetting,
   clearSettingsCache,
-  detectSource,
   getSetting,
   setGlobalSettingsPath,
-  SETTINGS_KEYS,
 } from "../../../extensions/orchestrator/project-settings.js";
 import { testMutateSetting as updateSetting } from "../helpers/settings-auth.js";
 import {
@@ -416,7 +415,7 @@ describe("terminalNotify", () => {
     setTerminalNotifyExecForTests((args) => calls.push(args));
 
     assert.equal(getSetting(repo, "desktop_notifications"), true);
-    assert.equal(detectSource("desktop_notifications", SETTINGS_KEYS.desktop_notifications, repo), "D");
+    assert.equal(resolveSetting(repo, "desktop_notifications")?.source, "D");
     terminalNotify("pi", "Default on", { cwd: repo, argv: ["node", "pi"] });
     assert.equal(calls.length, 1);
   });
@@ -431,7 +430,7 @@ describe("terminalNotify", () => {
     clearSettingsCache();
 
     assert.equal(getSetting(repo, "desktop_notifications"), false);
-    assert.equal(detectSource("desktop_notifications", SETTINGS_KEYS.desktop_notifications, repo), "G");
+    assert.equal(resolveSetting(repo, "desktop_notifications")?.source, "G");
     terminalNotify("pi", "Global off", { cwd: repo, argv: ["node", "pi"] });
     assert.equal(calls.length, 0);
   });
@@ -500,7 +499,7 @@ describe("terminalNotify", () => {
     clearSettingsCache();
 
     assert.equal(getSetting(repoMute, "desktop_notifications"), false);
-    assert.equal(detectSource("desktop_notifications", SETTINGS_KEYS.desktop_notifications, repoMute), "P");
+    assert.equal(resolveSetting(repoMute, "desktop_notifications")?.source, "P");
     terminalNotify("pi", "Muted project", { cwd: repoMute, argv: ["node", "pi"] });
     assert.equal(calls.length, 0);
   });
@@ -517,7 +516,7 @@ describe("terminalNotify", () => {
     clearSettingsCache();
 
     assert.equal(getSetting(repoLoud, "desktop_notifications"), true);
-    assert.equal(detectSource("desktop_notifications", SETTINGS_KEYS.desktop_notifications, repoLoud), "P");
+    assert.equal(resolveSetting(repoLoud, "desktop_notifications")?.source, "P");
     terminalNotify("pi", "Enabled project", { cwd: repoLoud, argv: ["node", "pi"] });
     assert.equal(calls.length, 1);
     assert.deepEqual(calls[0], ["pi (important-repo)", "Enabled project"]);
@@ -548,7 +547,7 @@ describe("terminalNotify", () => {
     process.env.PI_DESKTOP_NOTIFICATIONS = "0";
     clearSettingsCache();
     assert.equal(getSetting(repo, "desktop_notifications"), false);
-    assert.equal(detectSource("desktop_notifications", SETTINGS_KEYS.desktop_notifications, repo), "E");
+    assert.equal(resolveSetting(repo, "desktop_notifications")?.source, "E");
     terminalNotify("pi", "Env off", { cwd: repo, argv: ["node", "pi"] });
     assert.equal(calls.length, 0);
   });
@@ -563,7 +562,7 @@ describe("terminalNotify", () => {
     process.env.PI_DESKTOP_NOTIFICATIONS = "1";
     clearSettingsCache();
     assert.equal(getSetting(repo, "desktop_notifications"), true);
-    assert.equal(detectSource("desktop_notifications", SETTINGS_KEYS.desktop_notifications, repo), "E");
+    assert.equal(resolveSetting(repo, "desktop_notifications")?.source, "E");
     terminalNotify("pi", "Env on", { cwd: repo, argv: ["node", "pi"] });
     assert.equal(calls.length, 1);
   });
@@ -582,7 +581,7 @@ describe("terminalNotify", () => {
     writeFileSync(join(repo, ".pi", "pi-config-settings.json"), JSON.stringify({ desktop_notifications: false }), "utf-8");
     clearSettingsCache();
     assert.equal(getSetting(repo, "desktop_notifications"), false);
-    assert.equal(detectSource("desktop_notifications", SETTINGS_KEYS.desktop_notifications, repo), "P");
+    assert.equal(resolveSetting(repo, "desktop_notifications")?.source, "P");
     terminalNotify("pi", "Project beats env", { cwd: repo, argv: ["node", "pi"] });
     assert.equal(calls.length, 0);
   });

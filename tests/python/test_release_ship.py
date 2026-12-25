@@ -89,8 +89,8 @@ def world(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         code, out, err = command(["git", *args])
         if code:
             raise RuntimeError(err)
-        if args == ["diff", "--name-only"]:
-            return "pyproject.toml\nCHANGELOG.md"
+        if args == ["diff", "--name-only", "-z"]:
+            return "pyproject.toml\0CHANGELOG.md\0"
         return {"branch": "main", "rev-parse": "sha0", "worktree": state["worktrees"]}.get(args[0], out)
 
     def create(_slug: str, tag: str, _notes: str, *, target: str, **_kwargs: object) -> ReleaseResult:

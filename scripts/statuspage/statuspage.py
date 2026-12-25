@@ -472,6 +472,7 @@ def run(cmd: list[str], timeout: int = 120, stdin: str | None = None, cwd: str |
             cwd=cwd,
             capture_output=True,
             text=True,
+            errors="replace",  # git prints file names as raw bytes
             timeout=timeout,
             check=False,
         )
@@ -1554,14 +1555,17 @@ def path_on_main(repo_path: str, path: str, head: str, *, default_branch: str = 
     return blob(head) == blob(f"origin/{default_branch}")
 
 
+def changed_names(repo_path: str, *refs: str) -> list[str] | None:
+    """File names in ``git diff <refs>``, or ``None`` when git fails. NUL-separated: a name can hold any character."""
+    code, out, _ = run(["git", "-C", repo_path, "diff", "--name-only", "-z", *refs], timeout=60)
+    return [name for name in out.split("\0") if name] if code == 0 else None
+
+
 def diff_paths(repo_path: str, head: str, *, default_branch: str = "main") -> list[str]:
     """Every path in ``git diff origin/<default_branch>...<head>``."""
     if not head:
         return []
-    code, out, _ = run(["git", "-C", repo_path, "diff", "--name-only", f"origin/{default_branch}...{head}"])
-    if code != 0:
-        return []
-    return [line.strip() for line in out.splitlines() if line.strip()]
+    return changed_names(repo_path, f"origin/{default_branch}...{head}") or []
 
 
 def runtime_surface_paths(repo_path: str, head: str, *, default_branch: str = "main") -> list[str]:
@@ -1600,10 +1604,9 @@ def dedup_skip(
     reviewed = (review.get("last_completed") or {}).get("sha") or ""
     if not reviewed or not head or sha_matches(reviewed, head):
         return None
-    code, out, _ = run(["git", "-C", repo_path, "diff", "--name-only", reviewed, head])
-    if code != 0:
+    paths = changed_names(repo_path, reviewed, head)
+    if paths is None:
         return None
-    paths = [line.strip() for line in out.splitlines() if line.strip()]
     if not all(path_on_main(repo_path, path, head, default_branch=default_branch) for path in paths):
         return None
     return {"reviewed_sha": reviewed, "delta_paths": paths}
@@ -1945,17 +1948,8 @@ def code_delta(
     rules: dict[str, Any] | None = None,
 ) -> list[str]:
     """Files with runtime or test surface that changed between a run's sha and the head."""
-    code, out, _ = run(
-        ["git", "-C", repo_path, "diff", "--name-only", f"{ran_sha}..{head}"],
-        timeout=60,
-    )
-    if code != 0:
-        return []
-    return [
-        line.strip()
-        for line in (out or "").splitlines()
-        if line.strip() and (has_runtime_surface(line.strip(), rules) or is_test_path(line.strip(), rules))
-    ]
+    names = changed_names(repo_path, f"{ran_sha}..{head}") or []
+    return [name for name in names if has_runtime_surface(name, rules) or is_test_path(name, rules)]
 
 
 def code_unchanged_between(
@@ -1969,16 +1963,11 @@ def code_unchanged_between(
     key = (repo_path, f"{ran_sha}..{head}", rules_key)
     if key in _CODE_DIFF_CACHE:
         return _CODE_DIFF_CACHE[key]
-    code, out, _ = run(["git", "-C", repo_path, "diff", "--name-only", f"{ran_sha}..{head}"], timeout=60)
-    if code != 0:
+    names = changed_names(repo_path, f"{ran_sha}..{head}")
+    if names is None:
         _CODE_DIFF_CACHE[key] = False
         return False
-    changed = [
-        line.strip()
-        for line in (out or "").splitlines()
-        if line.strip() and (has_runtime_surface(line.strip(), rules) or is_test_path(line.strip(), rules))
-    ]
-    same = not changed
+    same = not any(has_runtime_surface(name, rules) or is_test_path(name, rules) for name in names)
     _CODE_DIFF_CACHE[key] = same
     return same
 

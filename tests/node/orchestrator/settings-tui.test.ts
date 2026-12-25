@@ -32,10 +32,10 @@ import {
   EMPTY_VALUE_SENTINEL,
 } from "../../../extensions/orchestrator/settings-tui-helpers.js";
 import {
+  resolveSettingForScope,
   SETTINGS_KEYS,
   setGlobalSettingsPath,
   clearSettingsCache,
-  detectSource,
   loadSettingsSourceSnapshot,
   readSettingsFile,
   beginSettingsEditSession,
@@ -51,7 +51,7 @@ import { makeTempDir } from "../helpers/temp-dirs.js";
 import { isolatedGitEnv, withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { clearTrackedSettingsCache } from "../../../extensions/orchestrator/bash-policy.js";
 
-describe("detectSource & CATEGORIES schema integrity", () => {
+describe("Setting source & CATEGORIES schema integrity", () => {
   let tempDir: string;
   let piDir: string;
   let globalDir: string;
@@ -77,13 +77,14 @@ describe("detectSource & CATEGORIES schema integrity", () => {
   });
 
   it("classifies source precedence (P > E > G > D) and scope paths", () => {
-    assert.equal(detectSource("dco", SETTINGS_KEYS.dco, tempDir), "D");
+    const source = () => resolveSettingForScope(tempDir, "dco", "project", loadSettingsSourceSnapshot(tempDir))?.source;
+    assert.equal(source(), "D");
     writeFileSync(globalSettingsPath, JSON.stringify({ dco: true }));
-    assert.equal(detectSource("dco", SETTINGS_KEYS.dco, tempDir), "G");
+    assert.equal(source(), "G");
     process.env.PI_DCO = "false";
-    assert.equal(detectSource("dco", SETTINGS_KEYS.dco, tempDir), "E");
+    assert.equal(source(), "E");
     writeFileSync(join(piDir, "pi-config-settings.json"), JSON.stringify({ dco: true }));
-    assert.equal(detectSource("dco", SETTINGS_KEYS.dco, tempDir), "P");
+    assert.equal(source(), "P");
 
     assert.ok(getFilePathForScope("project", tempDir).includes(".pi"));
     assert.ok(getFilePathForScope("global", tempDir).includes("pi-config-settings"));
@@ -505,7 +506,7 @@ describe("command guard, model pickers, submenus, and lazy metadata (#1267, #149
       writeFileSync(join(tmpDir, ".pi", "pi-config-settings.json"), JSON.stringify({ dco: true }));
       const snapshot = loadSettingsSourceSnapshot(tmpDir);
       rmSync(join(tmpDir, ".pi", "pi-config-settings.json"));
-      assert.equal(detectSource("dco", SETTINGS_KEYS.dco, tmpDir, snapshot), "P");
+      assert.equal(resolveSettingForScope(tmpDir, "dco", "project", snapshot)?.source, "P");
 
       const stubTheme = { fg: (_c: string, t: string) => t, bold: (t: string) => t } as any;
       const unrelatedIdx = CATEGORIES.findIndex((c) => !c.keys.some((k) => k.includes("provider") || k.includes("model") || SETTINGS_KEYS[k]?.type === "agent_overrides"));
