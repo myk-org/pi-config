@@ -32,14 +32,25 @@ export interface SystemNoteOptions {
   details?: Record<string, unknown>;
 }
 
+/** Messages that only report something. Anything not listed may carry work and keeps its lookups. */
+const REPORT_ONLY_TYPES = new Set([
+  "async-agent-result",
+  "reload-flag-done",
+  "ws-reload-done",
+  "task-focus-reminder",
+  "task-completed-by-user",
+  "coms-welcome",
+  "coms-peer-joined",
+  "coms-peer-left",
+  "coms-peer-stalled",
+]);
+
 /**
- * True when a `before_agent_start` run was started by a message that only reports something
- * (agent finished, reload done, peer left, task reminder). There is no task in it to look up
- * code or lessons for. A peer's message (`coms-inbound`) does carry a task.
+ * True when a `before_agent_start` run was started by a message that only reports something.
+ * There is no task in it to look up code or lessons for.
  */
 export function isReportOnlyRun(event: any): boolean {
-  const customType = event?.messageType === "custom" ? event.message?.customType : undefined;
-  return typeof customType === "string" && customType !== "" && customType !== "coms-inbound";
+  return event?.messageType === "custom" && REPORT_ONLY_TYPES.has(event.message?.customType);
 }
 
 /** Send machine-generated text, marked so it cannot be mistaken for user input. */
