@@ -1964,11 +1964,20 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
         },
       }),
     );
+    fs.writeFileSync(
+      path.join(hostAgentDir, "pi-config-settings.json"),
+      JSON.stringify({
+        auto_compact_threshold_pct: 40,
+        agent_overrides: { "git-expert": { provider: "custom-llm", model: "cheap-v1" } },
+        pi_ws_remote_token: "settings_secret_token",
+      }),
+    );
     fs.writeFileSync(hostGitignore, "*.swp\n.DS_Store\n", { mode: 0o644 });
     fs.writeFileSync(path.join(hostQodoDir, "auth.key"), "qodo_secret_auth_key\n", { mode: 0o600 });
     fs.writeFileSync(path.join(hostQodoDir, "config.json"), '{"org":"acme"}\n', { mode: 0o644 });
 
     let capturedAgentSettings = "";
+    let capturedPiConfigSettings = "";
     let capturedTrustJson = "";
     let capturedGitconfigSeed = "";
     let capturedGitignore = "";
@@ -1990,6 +1999,7 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
           }
           if (path.basename(src) === "agent" && fs.existsSync(path.join(src, "settings.json"))) {
             capturedAgentSettings = fs.readFileSync(path.join(src, "settings.json"), "utf8");
+            capturedPiConfigSettings = fs.readFileSync(path.join(src, "pi-config-settings.json"), "utf8");
             if (fs.existsSync(path.join(src, "trust.json"))) {
               capturedTrustJson = fs.readFileSync(path.join(src, "trust.json"), "utf8");
             }
@@ -2161,6 +2171,16 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
     assert.ok(launchScript.includes("/home/worker/.pi/remote-peers/parity-peer@demo/host-qodo:/opt/host-qodo:ro"));
     assert.ok(launchScript.includes("/home/worker/.pi/remote-peers/parity-peer@demo/workspace:/workspace:rw"));
     assert.ok(launchScript.includes("/home/worker/.pi/remote-peers/parity-peer@demo/agent:/home/peer/.pi/agent:rw"));
+    // The peer reads global settings from ~/.pi/, so the synced file must be mounted there
+    assert.ok(
+      launchScript.includes(
+        "/home/worker/.pi/remote-peers/parity-peer@demo/agent/pi-config-settings.json:/home/peer/.pi/pi-config-settings.json:ro",
+      ),
+    );
+    assert.deepEqual(JSON.parse(capturedPiConfigSettings), {
+      auto_compact_threshold_pct: 40,
+      agent_overrides: { "git-expert": { provider: "custom-llm", model: "cheap-v1" } },
+    });
     assert.match(launchScript, /'-w' '\/workspace' '--env-file' '\/home\/worker\/\.pi\/remote-peers\/parity-peer@demo\/peer\.env' 'localhost\/pi-peer:8f00d03ffecf' '\/opt\/entrypoint\.sh'\)/);
     assert.equal(launchScript.includes("mkfifo"), false, "must not use bespoke FIFO shell wrapper");
   });
@@ -2687,6 +2707,24 @@ describe("spawnRemoteSupervisedPeer rex forward share fallback (#2017)", () => {
     const res = await spawnRemoteSupervisedPeer(args);
     assert.equal(res.ok, false);
     assert.equal(forwardCalls, 0);
+  });
+});
+
+describe("buildRemotePodmanLaunchScript global settings", () => {
+  it("adds no settings mount when the host has no settings file", () => {
+    const script = buildRemotePodmanLaunchScript({
+      containerName: "pi-peer-demo-abc123",
+      podmanImage: "localhost/pi-peer:test",
+      cpus: 2,
+      memory: "2g",
+      pidsLimit: 256,
+      envFile: "/home/worker/.pi/remote-peers/a@demo/peer.env",
+      workspaceDir: "/home/worker/.pi/remote-peers/a@demo/workspace",
+      agentDir: "/home/worker/.pi/remote-peers/a@demo/agent",
+      probeUrl: "http://127.0.0.1:1/api/health",
+      hubLeaseMs: 0,
+    });
+    assert.equal(script.includes("pi-config-settings.json"), false);
   });
 });
 

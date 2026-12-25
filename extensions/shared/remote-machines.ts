@@ -1311,12 +1311,9 @@ export function collectPlatformSafeConfigBundle(
 
   // Top-level agentDir config files
   tryAddSingleFile(path.join(resolvedAgentDir, "settings.json"), "settings.json", 0o644);
-  if (!tryAddSingleFile(path.join(resolvedAgentDir, "pi-config-settings.json"), "pi-config-settings.json", 0o644)) {
-    // Also check ~/.pi/pi-config-settings.json when agentDir is ~/.pi/agent
-    const globalPiSettings = path.join(homeDir, ".pi", "pi-config-settings.json");
-    if (path.resolve(globalPiSettings) !== path.resolve(path.join(resolvedAgentDir, "pi-config-settings.json"))) {
-      tryAddSingleFile(globalPiSettings, "pi-config-settings.json", 0o644);
-    }
+  // The file Pi itself reads comes first; the agent dir can hold an old copy.
+  if (!tryAddSingleFile(path.join(homeDir, ".pi", "pi-config-settings.json"), "pi-config-settings.json", 0o644)) {
+    tryAddSingleFile(path.join(resolvedAgentDir, "pi-config-settings.json"), "pi-config-settings.json", 0o644);
   }
   tryAddSingleFile(path.join(resolvedAgentDir, "auth.json"), "auth.json", 0o600);
   tryAddSingleFile(path.join(resolvedAgentDir, "models.json"), "models.json", 0o644);

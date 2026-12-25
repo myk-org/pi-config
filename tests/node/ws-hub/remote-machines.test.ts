@@ -622,6 +622,18 @@ describe("Rex builders, platform-safe config bundle, remote-hub daemon guard, an
     assert.ok(manifest.excluded.some((e) => e.includes("symlink")));
   });
 
+  it("bundles the global settings file that Pi reads, not an old copy in the agent dir (#2140)", () => {
+    const homeDir = makeTmpDir("pi-rm-bundle-settings-");
+    const agentDir = path.join(homeDir, ".pi", "agent");
+    fs.mkdirSync(agentDir, { recursive: true });
+    const [global, oldCopy] = [path.join(homeDir, ".pi"), agentDir].map((dir) => path.join(dir, "pi-config-settings.json"));
+    const bundled = () => collectPlatformSafeConfigBundle(agentDir, { homeDir }).files.map((f) => f.sourcePath);
+    fs.writeFileSync(oldCopy!, "{}");
+    assert.deepEqual(bundled(), [oldCopy]);
+    fs.writeFileSync(global!, "{}");
+    assert.deepEqual(bundled(), [global]);
+  });
+
   it("isRemoteHubMode prevents spawning local daemons in daemon-manager", async () => {
     const tmp = makeTmpDir("pi-rm-hubmode-");
     const globalPath = path.join(tmp, "global-settings.json");
