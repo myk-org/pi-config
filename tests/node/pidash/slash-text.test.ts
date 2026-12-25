@@ -19,7 +19,9 @@ it("tells commands, templates and skills from normal messages that start with a 
     "/sttaus": "unknown",
     "/tmp/app.log shows an error": "text",
     "/tmp/app.log\nshows an error": "text",
+    "/README.md please look": "text",
+    "/data is full": "text",
     "hello /status": "text",
   };
-  for (const [text, kind] of Object.entries(kinds)) assert.equal(classifySlashText(text, registered, commands), kind, text);
+  for (const [text, kind] of Object.entries(kinds)) assert.equal(classifySlashText(text, registered, commands, (path) => path === "/data"), kind, text);
 });

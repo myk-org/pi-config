@@ -1318,12 +1318,13 @@ export function classifySlashText(
   text: string,
   registered: { has(name: string): boolean },
   commands: ReadonlyArray<{ name?: string; source?: string }>,
+  pathExists: (path: string) => boolean = fs.existsSync,
 ): SlashText {
   if (!text.startsWith("/")) return "text";
-  const name = text.slice(1).split(" ", 1)[0]!.trimEnd();
+  const name = text.slice(1).split(/\s/, 1)[0]!;
   if (registered.has(name.toLowerCase())) return "command";
   if (commands.some((c) => c.name === name && (c.source === "prompt" || c.source === "skill"))) return "prompt";
-  return /^[\w:.-]+$/.test(name) ? "unknown" : "text";
+  return /^[\w:-]+$/.test(name) && !pathExists(`/${name}`) ? "unknown" : "text";
 }
 
 export interface PidashRegisterOptions {
@@ -2061,7 +2062,12 @@ export function registerPidash(
             let newSessionCwd: string | null = null;
             let newPiSessionId: string | null = null;
             const initialPrompt = typeof parsed.prompt === "string" ? parsed.prompt.trim() : "";
-            const initialPromptOptions = expandOption(initialPrompt);
+            // The new session reads its templates and skills again, so this session's list can miss some:
+            // leave only the commands of extensions to PiDash.
+            const initialName = initialPrompt.slice(1).split(/\s/, 1)[0]!;
+            const isExtensionCommand = slashKind(initialPrompt) === "command" ||
+              listPiCommands().some((c) => c.source === "extension" && c.name === initialName);
+            const initialPromptOptions = isExtensionCommand ? {} : { expandPromptTemplates: true };
             try {
               // Name/model/prompt are applied on the NEW session context inside
               // withSession — the captured `pi`/`lastCtx` are stale once the
