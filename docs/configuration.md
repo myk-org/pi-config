@@ -579,6 +579,8 @@ A job never changes models after it produced output or ran a tool, so no work is
 
 > **Note:** Environment values `false`, `0`, `no`, and `off` disable pidash.
 
+> **Note:** With a remote hub (`pi_ws_remote_url`), this setting has no effect: no local PiDash server ever starts, and the session always appears in the hub's PiDash. `/pidash` commands stay available and give the remote-hub response instead of "pidash is disabled".
+
 ```json
 {
   "pidash_enable": false
@@ -596,6 +598,8 @@ export PI_PIDASH_ENABLE=false
 | `pidiff_enable` | boolean | `true` | `PI_PIDIFF_ENABLE` | Enables the diff viewer extension. | Controls `/pidiff` availability and per-project diff server startup. |
 
 > **Note:** Environment values `false`, `0`, `no`, and `off` disable pidiff.
+
+> **Note:** With a remote hub (`pi_ws_remote_url`), no local PiDiff server ever starts, and the hub's PiDiff can always show this session's diffs, whatever this setting says.
 
 ```json
 {
