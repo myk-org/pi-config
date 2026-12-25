@@ -47,6 +47,7 @@ Single extension that provides:
 | **Untrusted tool-result fencing & prompt-injection scanner** | Enabled by default (`untrusted_tool_fencing`, default `true`, agent-edit protected) wraps text outputs from external tools (`web_search`, `fetch_content`, `source_check`, `get_search_content`, MCP resource tools, `mcp__*`, and `codemode` runs invoking them) in delimiter-neutralized `<untrusted_tool_result>` data fences before session spill; when `decision_model_enabled: true`, scans untrusted outputs with `prompt_injection` (`bool`/`noul`), injecting `[⚠️ PROMPT INJECTION DETECTED (confidence=0.XX)]` + `[decision-model: <provider>/<model>]` inside the fence at `prob >= 0.50` and falling back cleanly to static XML fencing on error; skips workspace tools, local `codemode` runs, internal tools, tool errors, and non-text blocks |
 | **Rule injection** | Injects orchestrator routing rules into system prompt |
 | **Git status** | Live git status in status line with colored icons — updates after every tool call. Shows clickable `#N` when the branch has an open PR. Last-activity clock `⏱ HH:MM (Xm/Xh ago)` shows time since last response |
+| **Claude plan limits** | With a `claude-sdk` model, the status line and PiDash show `Claude 5h 4% · week 0%`, with reset times in the details and a warning colour from 80% |
 | **Desktop notifications** | Notifies via `notify-send` on task completion, waiting for input, and async agent completion — configurable globally, per project, or via `PI_DESKTOP_NOTIFICATIONS` using `desktop_notifications` (default `true`) |
 | **File preview** | Serves generated HTML/frontend files via HTTP for browser preview |
 | **Trail-code integration** | On by default when the `trail` binary is installed. Main agents and subagents query the local code map before raw project navigation: the first project navigation per turn is gated behind a `trail_*` call, guidance is map-first (`trail_find_code` first, `trail_repo_map` once per session), and injected hits carry source. Worktrees resolve the map under `graft/` or `.trail/cache/`, inherit enablement from the main checkout, and seed from it instead of cold-building. Stale maps stay usable and failures fall open. |
@@ -1049,6 +1050,7 @@ See [`packages/pi-vertex-claude/README.md`](packages/pi-vertex-claude/README.md)
 Part of pi-config, with nothing to install: when `claude` is installed and signed in, Pi offers the models of your Claude plan
 as `claude-sdk/<model>`. Sign in with `claude auth login`, or set your own token in `CLAUDE_CODE_OAUTH_TOKEN`, which is then
 used everywhere. Podman peers always need the token ([how to](docs/claude-sdk-provider.md#sign-in-with-a-token)).
+The status line and PiDash show the [plan limits](docs/claude-sdk-provider.md#plan-limits) (`Claude 5h 4% · week 0%`).
 
 ## License
 

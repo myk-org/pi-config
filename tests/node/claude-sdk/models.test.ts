@@ -10,7 +10,7 @@ const catalog = [{
 
 describe("discoverModels", () => {
   it("returns the models of the plan", async () => {
-    assert.deepEqual(await discoverModels(createFakeClaude([]).query, {}), MODELS);
+    assert.deepEqual((await discoverModels(createFakeClaude([]).query, {})).models, MODELS);
   });
 
   it("closes the process", async () => {

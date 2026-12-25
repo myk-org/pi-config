@@ -735,6 +735,29 @@ describe("PiDash UI live session cost rendering (#1769)", () => {
     assert.equal(elements(container, "button").find((el) => el.getAttribute("data-testid") === "pidash-session-cost-mobile"), undefined);
   });
 
+  it("renders the Claude plan limits only when the hub sent them, with copyable details (#2134)", async () => {
+    const { container } = installReactDomShim();
+    const root = createRoot(container);
+    mounted.push(root);
+    const render = (session: SessionInfo) => act(async () => root.render(createElement(InfoBar, {
+      session, model: session.model, tokens: null, send: () => {}, onMessage: () => () => {}, activePanel: null, onOpenPanel: () => {}, onCompact: () => {},
+    })));
+    const trigger = () => elements(container, "button").find((el) => el.textContent.startsWith("Claude 5h"));
+    const resetsAt = Date.now() + 60_000;
+    const session = makeSession({ claudeLimits: { five_hour: { percent: 85, resetsAt }, seven_day: { percent: 0, resetsAt }, warning: true } });
+    await render(session);
+    assert.equal(trigger()?.textContent, "Claude 5h 85% · week 0%");
+    assert.match(trigger()!.getAttribute("class") ?? "", /orange/);
+    await render(mergeSessionUpdate(session, { claudeLimits: null } as any));
+    assert.equal(trigger(), undefined);
+  });
+
+  it("removes the Claude plan limits of a protected session for remote viewers (#2134)", () => {
+    const session = makeSession({ supervisedPeer: true, claudeLimits: { warning: false } });
+    assert.equal("claudeLimits" in sanitizeSessionForRemoteViewer(session, "192.0.2.10", "127.0.0.1"), false);
+    assert.equal("claudeLimits" in sanitizeSessionForRemoteViewer(session, "127.0.0.1", "127.0.0.1"), true);
+  });
+
   it("renders compact live cost badge in SessionSidebar only for active sessions with spend > 0", async () => {
     const { container } = installReactDomShim();
     const root = createRoot(container);

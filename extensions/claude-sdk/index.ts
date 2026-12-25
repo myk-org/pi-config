@@ -8,14 +8,15 @@
  * the SDK download, the login check and the model list follow in the background.
  */
 import { homedir } from "node:os";
-import type { Options } from "@anthropic-ai/claude-agent-sdk";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 import type { ExtensionAPI, ExtensionContext, ProviderConfig } from "@earendil-works/pi-coding-agent";
 import { getSetting } from "../orchestrator/project-settings.js";
 import { isPiMetaInvocation } from "../orchestrator/utils.js";
+import { CLAUDE_LIMITS_REPORT_EVENT, type ClaudeLimitWindows } from "../shared/claude-limits.js";
 import { createLogger } from "../shared/logger.js";
 import {
 	childEnvironment,
+	claudeOptions,
 	type Env,
 	findClaude,
 	hasStandalonePackage,
@@ -23,6 +24,7 @@ import {
 	loginMarker,
 	readLoginStatus,
 } from "./environment.js";
+import { accountKey } from "./limits.js";
 import { createModelCache, type ModelCache } from "./model-cache.js";
 import { type ChatModelConfig, discoverModels, toProviderModels } from "./models.js";
 import { type Runtime, SdkRuntime } from "./runtime.js";
@@ -62,20 +64,6 @@ function defaults(): Dependencies {
 	};
 }
 
-/** Claude Code without its own tools, settings, hooks and MCP servers: Pi brings all of that. */
-export function claudeOptions(binary: string, env: Env): Options {
-	return {
-		pathToClaudeCodeExecutable: binary,
-		env,
-		tools: [],
-		settingSources: [],
-		strictMcpConfig: true,
-		permissionMode: "default",
-		persistSession: false,
-		stderr: (text) => log.debug("claude stderr", { text }),
-	};
-}
-
 /** `--model claude-sdk/…`, `--provider claude-sdk`, `--list-models claude-sdk`: Pi needs the models right away. */
 function needsModelsNow(argv: readonly string[], known: readonly ChatModelConfig[]): boolean {
 	const args = argv.slice(2);
@@ -99,7 +87,27 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 		}
 		const env = childEnvironment(deps.env);
 		const options = claudeOptions(binary, env);
-		const sessions = new ClaudeSessions(() => deps.runtime.load(), options);
+		/** The newest limits and whose they are. Kept, because a restarted hub has to hear them again. */
+		let latest: { account: string | undefined; windows?: ClaudeLimitWindows; at: number } = { account: undefined, at: 0 };
+		let active = false;
+		const reportLimits = (): void => {
+			const { account, windows, at } = latest;
+			pi.events.emit("ws-hub:emit-event", {
+				domain: "runtime",
+				event: CLAUDE_LIMITS_REPORT_EVENT,
+				payload: { active, account, ...(windows ? { windows, ageMs: Date.now() - at } : {}) },
+			});
+		};
+		const sessions = new ClaudeSessions(() => deps.runtime.load(), options, (windows, account, at) => {
+			// Asking for the account takes time, so an older answer can arrive after a newer one.
+			if (at < latest.at) return;
+			latest = { account, windows, at };
+			reportLimits();
+		});
+		const setModel = (model: { provider: string } | undefined): void => {
+			active = model?.provider === PROVIDER;
+			reportLimits();
+		};
 		const streamSimple: NonNullable<ProviderConfig["streamSimple"]> = (model, context, streamOptions) =>
 			sessions.stream(model, context, streamOptions);
 		let offered: string | undefined;
@@ -139,9 +147,15 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 			}
 			try {
 				const { query } = await deps.runtime.load();
-				const models = toProviderModels(await discoverModels(query, options), getBuiltinModels("anthropic"));
+				const found = await discoverModels(query, options);
+				const models = toProviderModels(found.models, getBuiltinModels("anthropic"));
 				if (models.length === 0) throw new Error("claude listed no models");
 				if (stopped) return "failed";
+				const account = accountKey(found.account);
+				if (account !== latest.account) {
+					latest = { account, at: Date.now() };
+					reportLimits();
+				}
 				deps.cache.write(models);
 				offer(models);
 				return "ready";
@@ -188,7 +202,11 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 		if (known.length > 0) offer(known);
 		if (needsModelsNow(deps.argv, known)) await refresh();
 
+		// The hub forgets a session that disconnects.
+		const stopListening = pi.events.on("ws-hub:connected", reportLimits);
+		pi.on("model_select", (event) => setModel(event.model));
 		pi.on("session_start", (_event, ctx) => {
+			setModel(ctx.model);
 			// Agents and one-off prompts end soon; the sessions people work in keep the list current.
 			if (!ctx.hasUI || deps.env.PI_SUBAGENT_CHILD === "1") return;
 			clearInterval(timer);
@@ -196,6 +214,7 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 		});
 		pi.on("session_shutdown", () => {
 			stopped = true;
+			stopListening();
 			clearInterval(timer);
 			sessions.closeAll();
 		});

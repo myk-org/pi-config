@@ -22,7 +22,9 @@ import type {
 	Usage,
 } from "@earendil-works/pi-ai";
 import { ClaudeConversation, type ConversationSettings } from "./conversation.js";
+import type { ClaudeLimitWindows } from "../shared/claude-limits.js";
 import { createLogger } from "../shared/logger.js";
+import { windowsFromEvent } from "./limits.js";
 import type { Runtime } from "./runtime.js";
 import { continuation, fingerprint, openingBlocks, type PromptBlock, updateBlocks } from "./transcript.js";
 
@@ -31,6 +33,9 @@ const log = createLogger("claude-sdk");
 type StreamEvent = SDKPartialAssistantMessage["event"];
 type Outcome = { reason: "stop" | "length" | "toolUse" } | { reason: "error" | "aborted"; message: string };
 type OpenBlock = { index: number; block: TextContent | ThinkingContent | ToolCall; args?: ToolCallArgumentsStream };
+
+/** Receives the plan limits that came with an answer, the account they belong to, and when they came. */
+export type LimitsListener = (windows: ClaudeLimitWindows, account: string | undefined, at: number) => void;
 
 /** Claude's prompt cache lives for an hour, so an idle process is of no use after that. */
 const IDLE_MS = 65 * 60 * 1000;
@@ -70,6 +75,7 @@ class ResponseBuilder {
 	readonly #model: Model<Api>;
 	readonly #options: SimpleStreamOptions | undefined;
 	readonly #conversation: ClaudeConversation;
+	readonly #onLimits: LimitsListener;
 	readonly #open = new Map<number, OpenBlock>();
 	#earlier = emptyUsage();
 	#current = emptyUsage();
@@ -84,7 +90,9 @@ class ResponseBuilder {
 		options: SimpleStreamOptions | undefined,
 		conversation: ClaudeConversation,
 		output: AssistantMessage,
+		onLimits: LimitsListener,
 	) {
+		this.#onLimits = onLimits;
 		this.#stream = stream;
 		this.#model = model;
 		this.#options = options;
@@ -106,6 +114,13 @@ class ResponseBuilder {
 		}
 		if (message.type === "system" && message.subtype === "api_retry") {
 			log.warn("claude retries a request", { attempt: message.attempt, error: message.error });
+			return undefined;
+		}
+		if (message.type === "rate_limit_event") {
+			const windows = windowsFromEvent(message.rate_limit_info);
+			// Not awaited: the answer does not wait for this.
+			const at = Date.now();
+			if (windows) void this.#conversation.account().then((account) => this.#onLimits(windows, account, at));
 			return undefined;
 		}
 		if (message.type !== "result") return undefined;
@@ -280,9 +295,11 @@ export class ClaudeSessions {
 	readonly #all = new Set<ClaudeConversation>();
 	readonly #loadRuntime: () => Promise<Runtime>;
 	readonly #options: Options;
+	readonly #onLimits: LimitsListener;
 	#idleTimer: NodeJS.Timeout | undefined;
 
-	constructor(loadRuntime: () => Promise<Runtime>, options: Options) {
+	constructor(loadRuntime: () => Promise<Runtime>, options: Options, onLimits: LimitsListener = () => {}) {
+		this.#onLimits = onLimits;
 		this.#loadRuntime = loadRuntime;
 		this.#options = options;
 	}
@@ -374,7 +391,7 @@ export class ClaudeSessions {
 			signal?.throwIfAborted();
 		}
 
-		const builder = new ResponseBuilder(stream, model, options, conversation, output);
+		const builder = new ResponseBuilder(stream, model, options, conversation, output, this.#onLimits);
 		const outcome = await new Promise<Outcome>((resolve, reject) => {
 			const onAbort = () => resolve({ reason: "aborted", message: "Request was aborted" });
 			signal?.addEventListener("abort", onAbort, { once: true });

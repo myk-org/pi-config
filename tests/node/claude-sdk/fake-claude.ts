@@ -3,7 +3,7 @@
  * provider's MCP server through the real protocol, in memory, and answers from a script.
  */
 import { randomUUID } from "node:crypto";
-import type { ModelInfo, Options, Query, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { AccountInfo, ModelInfo, Options, Query, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -24,6 +24,8 @@ export interface Reply {
   /** The process dies. */
   crashes?: string;
   usage?: Record<string, unknown>;
+  /** Sent as the `rate_limit_info` of a `rate_limit_event`. */
+  limits?: unknown;
 }
 
 export interface FakeProcess {
@@ -48,6 +50,7 @@ export function createFakeClaude(replies: Reply[], models: ModelInfo[] = MODELS)
   const processes: FakeProcess[] = [];
   /** When set, a model change fails with this error. */
   const faults: { setModel?: Error } = {};
+  const login: { account: AccountInfo; usage: () => Promise<unknown> } = { account: {}, usage: async () => ({ rate_limits: null }) };
 
   const query: QueryFunction = ({ prompt, options = {} }) => {
     const state: FakeProcess = { options, prompts: [], toolNames: [], toolResults: [], changes: [], interrupts: 0, closed: false };
@@ -104,6 +107,7 @@ export function createFakeClaude(replies: Reply[], models: ModelInfo[] = MODELS)
         return false;
       }
       event({ type: "message_start", message: { id: `msg_${randomUUID()}`, model: options.model, usage: { ...USAGE, ...reply.usage } } });
+      if (reply.limits) emit({ type: "rate_limit_event", rate_limit_info: reply.limits });
       let index = 0;
       const block = (start: unknown, delta: unknown) => {
         event({ type: "content_block_start", index, content_block: start });
@@ -183,7 +187,9 @@ export function createFakeClaude(replies: Reply[], models: ModelInfo[] = MODELS)
           await new Promise<void>((resolve) => { wake = resolve; });
         }
       },
-      initializationResult: async () => ({ models }),
+      initializationResult: async () => ({ models, account: login.account }),
+      accountInfo: async () => login.account,
+      usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: () => login.usage(),
       setModel: async (model: string) => {
         if (faults.setModel) throw faults.setModel;
         state.changes.push(`model ${model}`);
@@ -202,5 +208,5 @@ export function createFakeClaude(replies: Reply[], models: ModelInfo[] = MODELS)
   };
 
   const runtime: Runtime = { query, McpServer, CallToolRequestSchema, ListToolsRequestSchema };
-  return { query, runtime, processes, faults };
+  return { query, runtime, processes, faults, login };
 }

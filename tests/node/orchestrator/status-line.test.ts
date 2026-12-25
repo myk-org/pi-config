@@ -128,6 +128,58 @@ describe("status-line (#1203)", () => {
 		assert.deepEqual(registered, []);
 	});
 
+	describe("Claude plan limits of the hub", () => {
+		const window = { percent: 4, resetsAt: Date.now() + 60_000 };
+		function start() {
+			const h = makeHarness();
+			let send = (_event: unknown) => {};
+			let disconnect = () => {};
+			h.pi.events.emit("ws-hub:client-ready", { client: { onEvent: (fn: typeof send) => { send = fn; }, onDisconnect: (fn: () => void) => { disconnect = fn; } } });
+			const colors: string[] = [];
+			const ctx = h.makeCtx(true);
+			ctx.ui.theme.fg = (color, text) => { colors.push(color); return text; };
+			h.emit("session_start", ctx);
+			colors.length = 0;
+			return {
+				colors,
+				disconnect: () => disconnect(),
+				closeClient: () => h.pi.events.emit("ws-hub:client-changed", { client: null }),
+				show: (limits: unknown) => send({ domain: "runtime", event: "claude.limits", payload: { limits } }),
+				texts: () => h.statuses.filter((status) => status.key === "6-claude-limits").map((status) => status.text),
+				stop: () => h.emit("session_shutdown", {}),
+			};
+		}
+
+		it("are shown, in the warning colour when the hub says so", () => {
+			const line = start();
+			try {
+				line.show({ five_hour: window, seven_day: { ...window, percent: 0 }, warning: false });
+				line.show({ five_hour: { ...window, percent: 90 }, warning: true });
+				assert.deepEqual(line.texts(), ["Claude 5h 4% · week 0%", "Claude 5h 90%"]);
+				assert.deepEqual(line.colors, ["muted", "warning"]);
+			} finally {
+				line.stop();
+			}
+		});
+
+		for (const [reason, end] of [
+			["the hub has no value", (line: ReturnType<typeof start>) => line.show(null)],
+			["the connection is lost", (line: ReturnType<typeof start>) => line.disconnect()],
+			["the client is closed", (line: ReturnType<typeof start>) => line.closeClient()],
+		] as const) {
+			it(`are removed when ${reason}`, () => {
+				const line = start();
+				try {
+					line.show({ five_hour: window, warning: false });
+					end(line);
+					assert.deepEqual(line.texts(), ["Claude 5h 4%", undefined]);
+				} finally {
+					line.stop();
+				}
+			});
+		}
+	});
+
 	it("skips git spawns when ctx.hasUI is false", async () => {
 		const h = makeHarness();
 		try {
