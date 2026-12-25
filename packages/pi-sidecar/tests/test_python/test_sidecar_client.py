@@ -1585,7 +1585,7 @@ async def test_stream_prompt_does_not_stall_on_feed_eof_during_live_request_id_t
 
 
 class TestLogLevelFromEnv:
-    """PI_SIDECAR_LOG_LEVEL must never make the client unimportable (rootcoz#453).
+    """PI_SIDECAR_LOG_LEVEL must never make the client unimportable (example-repo#453).
 
     The read happens at import time, so each case runs in a fresh interpreter.
     """

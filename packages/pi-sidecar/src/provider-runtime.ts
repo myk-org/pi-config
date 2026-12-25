@@ -1051,7 +1051,7 @@ export interface CreateSessionOptions {
   /**
    * Optional per-session allowlist of authorized backup `provider/model-id`
    * candidates. Required for server-credential sessions (`apiKey` unset) so
-   * multi-tenant callers (e.g. RootCoz) never bypass server model grants;
+   * multi-tenant callers (e.g. a web app) never bypass server model grants;
    * intersected with deployment `backup_models`.
    */
   backupModels?: string[];

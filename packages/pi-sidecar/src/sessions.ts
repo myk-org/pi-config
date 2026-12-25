@@ -603,7 +603,7 @@ interface SessionEntry {
    * so a model whose source published none (key-scoped listing, openai-compatible
    * discovery without a catalog price) uses zeros for "unknown pricing", not
    * "free"; those models carry the PRICING_UNKNOWN marker. Reporting that as $0
-   * makes unknown spend look free to consumers (e.g. rootcoz), so usage cost
+   * makes unknown spend look free to consumers (e.g. example-repo), so usage cost
    * stays null instead. A catalog zero is authoritative and reported as free.
    */
   pricingKnown: boolean;

@@ -250,9 +250,9 @@ describe("pidash statuspage parity", () => {
         null,
         "localhost",
         "0.0.0.0",
-        "192.168.10.50",
+        "10.20.30.50",
       ),
-      "http://192.168.10.50:47145/?repo=demo",
+      "http://10.20.30.50:47145/?repo=demo",
     );
   });
 
@@ -263,7 +263,7 @@ describe("pidash statuspage parity", () => {
         null,
         "100.64.2.3",
         "0.0.0.0",
-        "192.168.10.50",
+        "10.20.30.50",
       ),
       "http://100.64.2.3:47145/?repo=demo",
     );
@@ -284,8 +284,8 @@ describe("pidash statuspage parity", () => {
 
   it("uses lanHost for Status Page Usage URL when statuspage_bind is 0.0.0.0 on localhost browser", () => {
     assert.equal(
-      buildStatuspageUsageUrl(47145, "localhost", { period: "7d" }, "0.0.0.0", "192.168.10.50"),
-      "http://192.168.10.50:47145/?view=usage&period=7d",
+      buildStatuspageUsageUrl(47145, "localhost", { period: "7d" }, "0.0.0.0", "10.20.30.50"),
+      "http://10.20.30.50:47145/?view=usage&period=7d",
     );
   });
 

@@ -2171,18 +2171,18 @@ describe("extensions/statuspage", () => {
   });
 
   it("resolves the remote hub statuspage host from pi_ws_remote_url", () => {
-    assert.deepEqual(resolveRemoteHubHttpTarget("ws://192.168.10.198:19190/ws/peer"), {
-      host: "192.168.10.198",
+    assert.deepEqual(resolveRemoteHubHttpTarget("ws://10.20.30.198:19190/ws/peer"), {
+      host: "10.20.30.198",
       port: 19190,
       secure: false,
     });
-    const target = resolveRemoteStatuspageTarget("ws://192.168.10.198:19190/ws/peer", 47145);
+    const target = resolveRemoteStatuspageTarget("ws://10.20.30.198:19190/ws/peer", 47145);
     assert.deepEqual(target, {
-      host: "192.168.10.198",
+      host: "10.20.30.198",
       port: 47145,
-      url: "http://192.168.10.198:47145",
+      url: "http://10.20.30.198:47145",
     });
-    assert.equal(resolveRemoteStatuspageTarget("ftp://192.168.10.198/ws/peer", 47145), null);
+    assert.equal(resolveRemoteStatuspageTarget("ftp://10.20.30.198/ws/peer", 47145), null);
     assert.equal(resolveRemoteStatuspageTarget("not a url", 47145), null);
   });
 
@@ -2224,7 +2224,7 @@ describe("extensions/statuspage", () => {
       JSON.stringify({
         statuspage_enable: true,
         statuspage_port: 47145,
-        pi_ws_remote_url: "ws://192.168.10.198:19190/ws/peer",
+        pi_ws_remote_url: "ws://10.20.30.198:19190/ws/peer",
       }),
       "utf8",
     );
@@ -2271,22 +2271,22 @@ describe("extensions/statuspage", () => {
       onStart({ reason: "startup" }, ctx);
       const info = await infoPromise;
 
-      assert.equal(info.url, "http://192.168.10.198:47999/?repo=custom-label");
-      assert.deepEqual(discoveryCalls, [{ host: "192.168.10.198", hubPort: 19190, secure: false }]);
-      assert.deepEqual(probeCalls, [{ port: 47999, host: "192.168.10.198" }]);
-      assert.deepEqual(repoCalls, [{ port: 47999, host: "192.168.10.198" }]);
+      assert.equal(info.url, "http://10.20.30.198:47999/?repo=custom-label");
+      assert.deepEqual(discoveryCalls, [{ host: "10.20.30.198", hubPort: 19190, secure: false }]);
+      assert.deepEqual(probeCalls, [{ port: 47999, host: "10.20.30.198" }]);
+      assert.deepEqual(repoCalls, [{ port: 47999, host: "10.20.30.198" }]);
       assert.equal(spawned, 0);
       assert.equal(registered, 0);
       assert.ok(
         String(statuses.get("9b-statuspage") ?? "").includes(
-          "http://192.168.10.198:47999/?repo=custom-label",
+          "http://10.20.30.198:47999/?repo=custom-label",
         ),
       );
       assert.ok(
         emitted.some(
           (e) =>
             e.name === "statuspage:info" &&
-            (e.data as any)?.url === "http://192.168.10.198:47999/?repo=custom-label",
+            (e.data as any)?.url === "http://10.20.30.198:47999/?repo=custom-label",
         ),
       );
     } finally {
@@ -2300,7 +2300,7 @@ describe("extensions/statuspage", () => {
       JSON.stringify({
         statuspage_enable: true,
         statuspage_port: 47145,
-        pi_ws_remote_url: "ws://192.168.10.198:19190/ws/peer",
+        pi_ws_remote_url: "ws://10.20.30.198:19190/ws/peer",
       }),
       "utf8",
     );
@@ -2320,10 +2320,10 @@ describe("extensions/statuspage", () => {
         repos: 0,
       }),
       fetchStatuspageReposFn: async () => [],
-      resolveRepoRootFn: () => "/home/myakove/docker-compose",
+      resolveRepoRootFn: () => "/home/dev/docker-compose",
     });
 
-    const { ctx, statuses } = makeFakeCtx("/home/myakove/docker-compose");
+    const { ctx, statuses } = makeFakeCtx("/home/dev/docker-compose");
     const onStart = handlers.get("session_start")![0];
     const onShutdown = handlers.get("session_shutdown")![0];
     try {
@@ -2332,8 +2332,8 @@ describe("extensions/statuspage", () => {
       const info = await infoPromise;
 
       assert.equal(info.slug, null);
-      assert.equal(info.url, "http://192.168.10.198:47145");
-      assert.ok(String(statuses.get("9b-statuspage") ?? "").includes("http://192.168.10.198:47145"));
+      assert.equal(info.url, "http://10.20.30.198:47145");
+      assert.ok(String(statuses.get("9b-statuspage") ?? "").includes("http://10.20.30.198:47145"));
     } finally {
       onShutdown();
     }
@@ -2346,7 +2346,7 @@ describe("extensions/statuspage", () => {
         statuspage_enable: true,
         statuspage_port: 47145,
         pi_ws_bind: "0.0.0.0",
-        pi_ws_remote_url: "ws://192.168.10.198:19190/ws/peer",
+        pi_ws_remote_url: "ws://10.20.30.198:19190/ws/peer",
       }),
       "utf8",
     );
@@ -2364,10 +2364,10 @@ describe("extensions/statuspage", () => {
         return { ok: true, status: "ok", port, pid: 4242, hub: true, repos: 0 };
       },
       fetchStatuspageReposFn: async () => [],
-      resolveRepoRootFn: () => "/home/myakove/docker-compose",
+      resolveRepoRootFn: () => "/home/dev/docker-compose",
     });
 
-    const { ctx, statuses } = makeFakeCtx("/home/myakove/docker-compose");
+    const { ctx, statuses } = makeFakeCtx("/home/dev/docker-compose");
     const onStart = handlers.get("session_start")![0];
     const onShutdown = handlers.get("session_shutdown")![0];
     try {
@@ -2379,7 +2379,7 @@ describe("extensions/statuspage", () => {
 
       pi.events.emit("orchestrator:settings-changed", {
         key: "pi_ws_bind",
-        cwd: "/home/myakove/docker-compose",
+        cwd: "/home/dev/docker-compose",
       });
       await new Promise((resolve) => setTimeout(resolve, 30));
 
@@ -2396,7 +2396,7 @@ describe("extensions/statuspage", () => {
       JSON.stringify({
         statuspage_enable: true,
         statuspage_port: 47145,
-        pi_ws_remote_url: "ws://192.168.10.198:19190/ws/peer",
+        pi_ws_remote_url: "ws://10.20.30.198:19190/ws/peer",
       }),
       "utf8",
     );
@@ -2411,10 +2411,10 @@ describe("extensions/statuspage", () => {
       probeHealthFn: async (port): Promise<StatuspageHealth | null> =>
         healthy ? { ok: true, status: "ok", port, pid: 4242, hub: true, repos: 0 } : null,
       fetchStatuspageReposFn: async () => [],
-      resolveRepoRootFn: () => "/home/myakove/docker-compose",
+      resolveRepoRootFn: () => "/home/dev/docker-compose",
     });
 
-    const { ctx, statuses } = makeFakeCtx("/home/myakove/docker-compose");
+    const { ctx, statuses } = makeFakeCtx("/home/dev/docker-compose");
     const onStart = handlers.get("session_start")![0];
     const onShutdown = handlers.get("session_shutdown")![0];
     try {

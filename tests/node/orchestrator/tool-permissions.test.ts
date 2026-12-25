@@ -162,7 +162,7 @@ describe("tool_permissions schema & agent-edit protection (#1450)", () => {
   it("validates valid rules and rejects invalid shapes in strict mode", () => {
     assert.deepEqual(validateSetting("tool_permissions", {}), { ok: true, value: {} });
     const valid: ToolPermissions = {
-      fetch_content: { "*": "ask", "github.com": "allow", "*.redhat.com": "allow" },
+      fetch_content: { "*": "ask", "github.com": "allow", "*.example.com": "allow" },
       "mcp__*": "ask",
       "annotation:destructive": "deny",
     };
@@ -409,10 +409,10 @@ describe("last-match-wins glob & Pi 1.6 annotation matching", () => {
     assert.equal(matchGlob("mcp__*", "mcp__jira_get"), true);
     assert.equal(matchGlob("mcp__?", "mcp__a"), true);
     assert.equal(matchGlob("mcp__?", "mcp__ab"), false);
-    assert.equal(matchGlob("*.redhat.com", "docs.redhat.com", true), true);
-    assert.equal(matchGlob("*.redhat.com", "a.b.redhat.com", true), true);
-    assert.equal(matchGlob("*.redhat.com", "redhat.com", true), false);
-    assert.equal(matchGlob("*.redhat.com", "evilredhat.com", true), false);
+    assert.equal(matchGlob("*.example.com", "docs.example.com", true), true);
+    assert.equal(matchGlob("*.example.com", "a.b.example.com", true), true);
+    assert.equal(matchGlob("*.example.com", "example.com", true), false);
+    assert.equal(matchGlob("*.example.com", "evilexample.com", true), false);
 
     const rules: ToolPermissions = {
       "mcp__*": "ask",
@@ -430,13 +430,13 @@ describe("last-match-wins glob & Pi 1.6 annotation matching", () => {
       fetch_content: {
         "*": "ask",
         "github.com": "allow",
-        "*.redhat.com": "allow",
-        "blocked.redhat.com": "deny",
+        "*.example.com": "allow",
+        "blocked.example.com": "deny",
       },
     };
     assert.equal(resolvePermissionAction([rules], "fetch_content", undefined, "github.com")?.action, "allow");
-    assert.equal(resolvePermissionAction([rules], "fetch_content", undefined, "api.redhat.com")?.action, "allow");
-    assert.equal(resolvePermissionAction([rules], "fetch_content", undefined, "blocked.redhat.com")?.action, "deny");
+    assert.equal(resolvePermissionAction([rules], "fetch_content", undefined, "api.example.com")?.action, "allow");
+    assert.equal(resolvePermissionAction([rules], "fetch_content", undefined, "blocked.example.com")?.action, "deny");
     assert.equal(resolvePermissionAction([rules], "fetch_content", undefined, "example.org")?.action, "ask");
   });
 
@@ -499,9 +499,9 @@ describe("multi-URL fetch_content scoping & fail-closed validation", () => {
   it("extracts and normalizes hosts from url and urls[], failing closed on malformed/non-HTTP(S) URLs", () => {
     const ok = extractTargetHosts({
       url: "https://GitHub.COM:443/org/repo",
-      urls: ["https://docs.redhat.com./guide", "https://github.com/other"],
+      urls: ["https://docs.example.com./guide", "https://github.com/other"],
     });
-    assert.deepEqual(ok, { ok: true, hosts: ["github.com", "docs.redhat.com"] });
+    assert.deepEqual(ok, { ok: true, hosts: ["github.com", "docs.example.com"] });
 
     assert.equal(extractTargetHosts({ url: "not-a-url" }).ok, false);
     assert.equal(extractTargetHosts({ url: "file:///etc/passwd" }).ok, false);
@@ -517,7 +517,7 @@ describe("multi-URL fetch_content scoping & fail-closed validation", () => {
       fetch_content: {
         "*": "ask",
         "github.com": "allow",
-        "*.redhat.com": "allow",
+        "*.example.com": "allow",
         "evil.example": "deny",
       },
     };
@@ -526,7 +526,7 @@ describe("multi-URL fetch_content scoping & fail-closed validation", () => {
     let prompted = false;
     const allAllowed = await evaluateToolPermissions({
       toolName: "fetch_content",
-      input: { urls: ["https://github.com/myk-org/pi-config", "https://access.redhat.com/docs"] },
+      input: { urls: ["https://github.com/myk-org/pi-config", "https://access.example.com/docs"] },
       cwd,
       rules,
       ui: {
@@ -684,7 +684,7 @@ describe("HMAC-authenticated SQLite host approvals & /forget-approvals", () => {
   it("refuses to persist wildcard hostnames", () => {
     const cwd = makeTempDir("no-wildcard-");
     assert.throws(() => addPersistentHostApproval(cwd, "fetch_content", "*"), /wildcard|non-exact/i);
-    assert.throws(() => addPersistentHostApproval(cwd, "fetch_content", "*.redhat.com"), /wildcard|non-exact/i);
+    assert.throws(() => addPersistentHostApproval(cwd, "fetch_content", "*.example.com"), /wildcard|non-exact/i);
     assert.throws(() => addPersistentHostApproval(cwd, "fetch_content", "foo?.com"), /wildcard|non-exact/i);
   });
 

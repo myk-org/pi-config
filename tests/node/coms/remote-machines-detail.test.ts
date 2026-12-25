@@ -107,7 +107,7 @@ function makeKillEntry(overrides: Partial<KillPlanEntry> = {}): KillPlanEntry {
     project: "demo",
     signalPid: null,
     remote: true,
-    machine: "mediaserver",
+    machine: "build-host",
     rexBlockId: "block:01KILL1",
     remotePid: null,
     wsTokenId: null,
@@ -120,8 +120,8 @@ function makeTeardownTarget(
   overrides: Partial<RemoteMachineTeardownTarget> = {},
 ): RemoteMachineTeardownTarget {
   return {
-    alias: "mediaserver",
-    host: "mediaserver.internal.example.ts.net",
+    alias: "build-host",
+    host: "build-host.internal.example.ts.net",
     port: 22,
     user: "peer",
     ...overrides,
@@ -130,8 +130,8 @@ function makeTeardownTarget(
 
 function makeMachineRecord(overrides: Partial<RemoteMachineRecord> = {}): RemoteMachineRecord {
   return {
-    alias: "mediaserver",
-    host: "mediaserver.internal.example.ts.net",
+    alias: "build-host",
+    host: "build-host.internal.example.ts.net",
     port: 22,
     user: "peer",
     backend: "podman",
@@ -145,11 +145,11 @@ function makeMachineRecord(overrides: Partial<RemoteMachineRecord> = {}): Remote
 
 function makeMachineView(overrides: Partial<RemoteMachineView> = {}): RemoteMachineView {
   return {
-    alias: "mediaserver",
-    host: "mediaserver-compute-node-01.tailnet-west.example.ts.net",
+    alias: "build-host",
+    host: "build-host-compute-node-01.tailnet-west.example.ts.net",
     port: 2222,
     user: "remote-peer-runner",
-    identityFile: "/home/peer/.ssh/id_ed25519_mediaserver_production_cluster_key",
+    identityFile: "/home/peer/.ssh/id_ed25519_build-host_production_cluster_key",
     backend: "podman",
     maxPeers: 6,
     enabled: true,
@@ -578,8 +578,8 @@ describe("inspectRexPeersForMachine hub SoT, live priority, reconciliation & err
   }) {
     const rawNotFound = formatRexFailureMessage({
       action: "capture",
-      target: "mediaserver",
-      command: `rex -S mediaserver capture ${opts.blockId} --tail 20`,
+      target: "build-host",
+      command: `rex -S build-host capture ${opts.blockId} --tail 20`,
       exitCode: 1,
       stderr: `Error: block target "${opts.blockId}" not found`,
     });
@@ -587,13 +587,13 @@ describe("inspectRexPeersForMachine hub SoT, live priority, reconciliation & err
 
     const run = () =>
       inspectRexPeersForMachine({
-        alias: "mediaserver",
+        alias: "build-host",
         fetchRecords: async () => [
           {
             cname: opts.cname,
             project: "demo",
             remote: true,
-            machine: "mediaserver",
+            machine: "build-host",
             rexBlockId: opts.blockId,
           },
         ],
@@ -620,7 +620,7 @@ describe("inspectRexPeersForMachine hub SoT, live priority, reconciliation & err
         cname: "stale-cached-peer",
         project: "demo",
         remote: true,
-        machine: "mediaserver",
+        machine: "build-host",
         rexBlockId: "block:01STALE",
       },
     ];
@@ -629,14 +629,14 @@ describe("inspectRexPeersForMachine hub SoT, live priority, reconciliation & err
         cname: "fresh-hub-peer",
         project: "demo",
         remote: true,
-        machine: "mediaserver",
+        machine: "build-host",
         rexBlockId: "block:01FRESH",
       },
     ];
 
     const inspectedBlocks: string[] = [];
     const results = await inspectRexPeersForMachine({
-      alias: "mediaserver",
+      alias: "build-host",
       records: staleRecords,
       fetchRecords: async () => authoritativeRecords,
       findMachine: () => makeMachineRecord(),
@@ -656,14 +656,14 @@ describe("inspectRexPeersForMachine hub SoT, live priority, reconciliation & err
         cname: "active-peer",
         project: "demo",
         remote: true,
-        machine: "mediaserver",
+        machine: "build-host",
         rexBlockId: "block:01ACTIVE",
       },
       {
         cname: "stopped-peer",
         project: "demo",
         remote: true,
-        machine: "mediaserver",
+        machine: "build-host",
         rexBlockId: "block:01STOPPED",
         stoppedAt: "2026-04-18T10:00:00.000Z",
       },
@@ -671,7 +671,7 @@ describe("inspectRexPeersForMachine hub SoT, live priority, reconciliation & err
         cname: "exited-peer",
         project: "demo",
         remote: true,
-        machine: "mediaserver",
+        machine: "build-host",
         rexBlockId: "block:01EXITED",
         exitedAt: "2026-04-18T10:01:00.000Z",
       },
@@ -679,7 +679,7 @@ describe("inspectRexPeersForMachine hub SoT, live priority, reconciliation & err
         cname: "failed-peer",
         project: "demo",
         remote: true,
-        machine: "mediaserver",
+        machine: "build-host",
         rexBlockId: "block:01FAILED",
         failedAt: "2026-04-18T10:02:00.000Z",
       },
@@ -687,7 +687,7 @@ describe("inspectRexPeersForMachine hub SoT, live priority, reconciliation & err
 
     const inspectedBlocks: string[] = [];
     const results = await inspectRexPeersForMachine({
-      alias: "mediaserver",
+      alias: "build-host",
       fetchRecords: async () => records,
       findMachine: () => makeMachineRecord(),
       hubRpc: okPeerLogsRpc(inspectedBlocks),
@@ -706,21 +706,21 @@ describe("inspectRexPeersForMachine hub SoT, live priority, reconciliation & err
         cname: "nonlive-active",
         project: "demo",
         remote: true,
-        machine: "mediaserver",
+        machine: "build-host",
         rexBlockId: "block:01NONLIVE",
       },
       {
         cname: "live-connected",
         project: "demo",
         remote: true,
-        machine: "mediaserver",
+        machine: "build-host",
         rexBlockId: "block:01LIVE",
       },
     ];
 
     const inspectedBlocks: string[] = [];
     const results = await inspectRexPeersForMachine({
-      alias: "mediaserver",
+      alias: "build-host",
       fetchRecords: async () => records,
       livePeerKeys: new Set(["demo::live-connected"]),
       findMachine: () => makeMachineRecord(),
@@ -831,16 +831,16 @@ describe("inspectRexPeersForMachine hub SoT, live priority, reconciliation & err
       },
       {
         label: "generic stderr",
-        stderr: "Error: podman socket temporarily busy on mediaserver",
-        expected: "podman socket temporarily busy on mediaserver",
+        stderr: "Error: podman socket temporarily busy on build-host",
+        expected: "podman socket temporarily busy on build-host",
       },
     ] as const;
 
     for (const tc of cases) {
       const verbose = formatRexFailureMessage({
         action: "capture",
-        target: "mediaserver",
-        command: "rex -S mediaserver capture block:01ERR --tail 20",
+        target: "build-host",
+        command: "rex -S build-host capture block:01ERR --tail 20",
         exitCode: 1,
         stderr: tc.stderr,
       });
@@ -867,28 +867,28 @@ describe("inspectRexPeersForMachine hub SoT, live priority, reconciliation & err
       },
       {
         label: "generic stderr",
-        stderr: "Error: podman socket temporarily busy on mediaserver",
-        expected: "podman socket temporarily busy on mediaserver",
+        stderr: "Error: podman socket temporarily busy on build-host",
+        expected: "podman socket temporarily busy on build-host",
       },
     ] as const;
 
     for (const tc of cases) {
       const verbose = formatRexFailureMessage({
         action: "capture",
-        target: "mediaserver",
-        command: "rex -S mediaserver capture block:01ERR --tail 20",
+        target: "build-host",
+        command: "rex -S build-host capture block:01ERR --tail 20",
         exitCode: 1,
         stderr: tc.stderr,
       });
 
       const inspected = await inspectRexPeersForMachine({
-        alias: "mediaserver",
+        alias: "build-host",
         fetchRecords: async () => [
           {
             cname: "err-peer",
             project: "demo",
             remote: true,
-            machine: "mediaserver",
+            machine: "build-host",
             rexBlockId: "block:01ERR",
           },
         ],
@@ -911,8 +911,8 @@ describe("inspectRexPeersForMachine hub SoT, live priority, reconciliation & err
   it("surfaces filesystem permission denied stderr without misclassifying as SSH auth failure", () => {
     const verbose = formatRexFailureMessage({
       action: "capture",
-      target: "mediaserver",
-      command: "rex -S mediaserver capture block:01PERM --tail 20",
+      target: "build-host",
+      command: "rex -S build-host capture block:01PERM --tail 20",
       exitCode: 1,
       stderr: "Error: open /var/lib/foo: permission denied",
     });
@@ -925,8 +925,8 @@ describe("inspectRexPeersForMachine hub SoT, live priority, reconciliation & err
   it("maps genuine SSH authentication failure to 'SSH/Rex unreachable (authentication failed)'", () => {
     const verbose = formatRexFailureMessage({
       action: "capture",
-      target: "mediaserver",
-      command: "rex -S mediaserver capture block:01AUTH --tail 20",
+      target: "build-host",
+      command: "rex -S build-host capture block:01AUTH --tail 20",
       exitCode: 255,
       stderr: "Permission denied (publickey,password).",
     });
@@ -965,7 +965,7 @@ describe("createComsHandler supervision.mark_stopped expectedRexBlockId guard (#
           cname: "peer-revived",
           project: "demo",
           remote: true,
-          machine: "mediaserver",
+          machine: "build-host",
           rexBlockId: "block:01NEW",
         },
       },
@@ -979,7 +979,7 @@ describe("createComsHandler supervision.mark_stopped expectedRexBlockId guard (#
       params: {
         name: "peer-revived",
         project: "demo",
-        machine: "mediaserver",
+        machine: "build-host",
         maxConcurrentPeers: 4,
       },
     });
@@ -1094,19 +1094,19 @@ describe("createComsHandler supervision.mark_stopped expectedRexBlockId guard (#
 describe("Machine detail rows formatting and OverlayScrollDetail wrapping (#2044)", () => {
   const verboseConnRefused = formatRexFailureMessage({
     action: "capture",
-    target: "mediaserver",
-    command: "rex -S mediaserver capture block:01CONN --tail 20",
+    target: "build-host",
+    command: "rex -S build-host capture block:01CONN --tail 20",
     exitCode: 1,
     stderr: "Error: connection refused",
   });
 
   const verboseLongGeneric = formatRexFailureMessage({
     action: "capture",
-    target: "mediaserver",
-    command: "rex -S mediaserver capture block:01LONG --tail 20",
+    target: "build-host",
+    command: "rex -S build-host capture block:01LONG --tail 20",
     exitCode: 1,
     stderr:
-      "Error: remote container daemon inspection failed because podman socket on mediaserver-west-01 did not answer before deadline",
+      "Error: remote container daemon inspection failed because podman socket on build-host-west-01 did not answer before deadline",
   });
 
   const fixturePeers: MachineRexPeerInspectView[] = [

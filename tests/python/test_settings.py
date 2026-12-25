@@ -800,7 +800,7 @@ def test_tool_permissions_parses_valid_flat_and_nested_maps(_isolated_settings: 
     pi_dir.mkdir()
     rules = {
         "mcp__*": "ask",
-        "fetch_content": {"*": "Deny", "github.com": "ALLOW", "*.redhat.com": "allow"},
+        "fetch_content": {"*": "Deny", "github.com": "ALLOW", "*.example.com": "allow"},
     }
     (pi_dir / "pi-config-settings.json").write_text(
         json.dumps({"tool_permissions": rules}),
@@ -809,7 +809,7 @@ def test_tool_permissions_parses_valid_flat_and_nested_maps(_isolated_settings: 
 
     assert get_setting("tool_permissions", cwd=_isolated_settings) == {
         "mcp__*": "ask",
-        "fetch_content": {"*": "deny", "github.com": "allow", "*.redhat.com": "allow"},
+        "fetch_content": {"*": "deny", "github.com": "allow", "*.example.com": "allow"},
     }
 
 

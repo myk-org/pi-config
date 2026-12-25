@@ -199,8 +199,8 @@ describe("parsePidashDeepLink (#1537)", () => {
 
   it("parses peer with a project disambiguator", () => {
     assert.deepEqual(
-      parsePidashDeepLink("?peer=peer-1537&project=home__myakove__git__pi-config"),
-      { peer: "peer-1537", project: "home__myakove__git__pi-config" },
+      parsePidashDeepLink("?peer=peer-1537&project=home__dev__git__pi-config"),
+      { peer: "peer-1537", project: "home__dev__git__pi-config" },
     );
   });
 
@@ -227,7 +227,7 @@ describe("parsePidashDeepLink (#1537)", () => {
   });
 
   it("returns null when only project is provided without session or peer", () => {
-    assert.equal(parsePidashDeepLink("?project=home__myakove__git__pi-config"), null);
+    assert.equal(parsePidashDeepLink("?project=home__dev__git__pi-config"), null);
   });
 
   it("returns null for unrelated query parameters", () => {
@@ -359,18 +359,18 @@ describe("App URL deep-link integration (#1537)", () => {
     const inactiveTarget = makeSession("inactive-target", {
       pid: 202,
       comsName: "peer-1537",
-      comsProject: "home__myakove__git__pi-config",
+      comsProject: "home__dev__git__pi-config",
       active: false,
     });
     const activeTarget = makeSession("active-target", {
       pid: 203,
       comsName: "peer-1537",
-      comsProject: "home__myakove__git__pi-config",
+      comsProject: "home__dev__git__pi-config",
       active: true,
     });
 
     const { ws } = await mountApp({
-      search: "?peer=peer-1537&project=home__myakove__git__pi-config",
+      search: "?peer=peer-1537&project=home__dev__git__pi-config",
       initialSessions: [stale, wrongProject, inactiveTarget, activeTarget],
       storage: {
         "pidash-state": JSON.stringify({

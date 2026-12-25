@@ -1109,14 +1109,14 @@ describe("daemon_manage tool (#1384)", () => {
     const { pi, tools } = makeToolPi();
     makeDaemonHarness("pidash", pi, {
       probeHealth: async () => false,
-      getBind: () => "192.168.10.20",
+      getBind: () => "10.20.30.20",
     });
     withSubagentChildEnv(undefined, () => { registerDaemonManageTool(pi); });
 
     const { ctx } = createFakeCtx();
     const res = await tools.get("daemon_manage").execute("c2b", { name: "pidash", action: "start" }, undefined, undefined, ctx);
     assert.equal(res.details.ok, true);
-    assert.match(res.content[0].text, /pidash started at http:\/\/192\.168\.10\.20:19601/);
+    assert.match(res.content[0].text, /pidash started at http:\/\/10\.20\.30\.20:19601/);
   });
 
   it("stops a daemon via daemon_manage", async () => {

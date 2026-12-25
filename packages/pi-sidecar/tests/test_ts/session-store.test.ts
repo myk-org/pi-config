@@ -523,7 +523,7 @@ describe("SessionStore (in-memory runtime adapter)", () => {
   /**
    * A model resolved from a key-scoped listing carries zero prices, which Pi
    * means as "unknown pricing" rather than "free". Reporting that $0 makes
-   * unknown spend look free to consumers (rootcoz), so usage.cost_usd must stay
+   * unknown spend look free to consumers (example-repo), so usage.cost_usd must stay
    * null instead of accumulating a numeric zero.
    *
    * A provider can still report a real turn cost for such a model, so a

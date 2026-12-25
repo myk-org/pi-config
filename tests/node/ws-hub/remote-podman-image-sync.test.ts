@@ -50,7 +50,7 @@ afterEach(() => {
   }
 });
 
-function makePodmanMachine(alias = "mediaserver"): RemoteMachineRecord {
+function makePodmanMachine(alias = "build-host"): RemoteMachineRecord {
   const { tokenHash } = mintRemoteMachineToken();
   return {
     alias,
@@ -100,7 +100,7 @@ describe("remote Podman content-hashed image resolution (#1930)", () => {
   });
 
   it("probeRemoteMachineViaRex returns ok when remote has exact resolved hash tag", async () => {
-    const machine = makePodmanMachine("mediaserver");
+    const machine = makePodmanMachine("build-host");
     const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
     let capturedScript = "";
     const runRex: RexRunner = async (_bin, args) => {
@@ -149,7 +149,7 @@ describe("remote Podman content-hashed image resolution (#1930)", () => {
   });
 
   it("probeRemoteMachineViaRex reports imagePresent false with target tag when absent", async () => {
-    const machine = makePodmanMachine("mediaserver");
+    const machine = makePodmanMachine("build-host");
     const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
     const runRex: RexRunner = async (_bin, args) => {
       if (args[0] === "version") return { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" };
@@ -195,7 +195,7 @@ describe("remote Podman content-hashed image resolution (#1930)", () => {
   });
 
   it("syncRemotePodmanImageViaRex rejects floating :latest override without fallback", async () => {
-    const machine = makePodmanMachine("mediaserver");
+    const machine = makePodmanMachine("build-host");
     let rexCalled = false;
     const res = await syncRemotePodmanImageViaRex(machine, {
       targetImage: "localhost/pi-peer:latest",
@@ -213,7 +213,7 @@ describe("remote Podman content-hashed image resolution (#1930)", () => {
 
 describe("syncRemotePodmanImageViaRex (#1930)", () => {
   it("returns already_present immediately when remote host has target tag", async () => {
-    const machine = makePodmanMachine("mediaserver");
+    const machine = makePodmanMachine("build-host");
     const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
     let cpCalled = false;
     const runRex: RexRunner = async (_bin, args) => {
@@ -251,7 +251,7 @@ describe("syncRemotePodmanImageViaRex (#1930)", () => {
     fs.mkdirSync(path.join(fakePkg, "scripts"), { recursive: true });
     fs.writeFileSync(path.join(fakePkg, "scripts", "install.py"), "#!/usr/bin/env python3\n");
     fs.writeFileSync(path.join(fakePkg, "scripts", "install_sources.py"), "");
-    const machine = makePodmanMachine("mediaserver");
+    const machine = makePodmanMachine("build-host");
     const target: TargetPeerImage = {
       ...makeTarget("localhost/pi-peer:8f00d03ffecf"),
       containerfilePath: path.join(fakePkg, "Containerfile.peer"),
@@ -301,7 +301,7 @@ describe("syncRemotePodmanImageViaRex (#1930)", () => {
     fs.mkdirSync(path.join(fakePkg, "scripts"), { recursive: true });
     fs.writeFileSync(path.join(fakePkg, "scripts", "install.py"), "#!/usr/bin/env python3\n");
     fs.writeFileSync(path.join(fakePkg, "scripts", "install_sources.py"), "");
-    const machine = makePodmanMachine("mediaserver");
+    const machine = makePodmanMachine("build-host");
     const target: TargetPeerImage = {
       ...makeTarget("localhost/pi-peer:8f00d03ffecf"),
       containerfilePath: path.join(fakePkg, "Containerfile.peer"),
@@ -358,7 +358,7 @@ describe("syncRemotePodmanImageViaRex (#1930)", () => {
 describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
   it("auto-builds missing target Podman image on remote host before container launch", async () => {
     const tmp = makeTmpDir("pi-1930-spawn-sync-");
-    const machine = makePodmanMachine("mediaserver");
+    const machine = makePodmanMachine("build-host");
     const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
     const rexScripts: string[] = [];
     let syncedTag = "";
@@ -386,7 +386,7 @@ describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
       cname: "worker-sync",
       project: "demo",
       cwd: tmp,
-      machineAlias: "mediaserver",
+      machineAlias: "build-host",
       machines: [machine],
       activeHubRows: [],
       hubBind: "10.0.0.1",
@@ -398,7 +398,7 @@ describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
         resolveTargetImage: async () => target,
         probeRemoteMachine: async () => ({
           ok: false,
-          alias: "mediaserver",
+          alias: "build-host",
           backend: "podman",
           rexOk: true,
           backendOk: false,
@@ -408,14 +408,14 @@ describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
           targetImage: target.tag,
           imagePresent: false,
           remoteImages: [],
-          errors: [`Remote machine "mediaserver": required image "${target.tag}" was not found.`],
+          errors: [`Remote machine "build-host": required image "${target.tag}" was not found.`],
           latencyMs: 12,
         }),
         syncRemotePodmanImage: async (_m, opts) => {
           syncedTag = opts?.targetImage ?? "";
           return {
             ok: true,
-            alias: "mediaserver",
+            alias: "build-host",
             targetImage: target.tag,
             method: "remote_build",
             durationMs: 420,
@@ -451,14 +451,14 @@ describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
 
   it("aborts remote peer spawn loudly when remote build fails", async () => {
     const tmp = makeTmpDir("pi-1930-spawn-fail-");
-    const machine = makePodmanMachine("mediaserver");
+    const machine = makePodmanMachine("build-host");
     const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
 
     const res = await spawnRemoteSupervisedPeer({
       cname: "worker-fail",
       project: "demo",
       cwd: tmp,
-      machineAlias: "mediaserver",
+      machineAlias: "build-host",
       machines: [machine],
       activeHubRows: [],
       hubBind: "10.0.0.1",
@@ -470,7 +470,7 @@ describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
         resolveTargetImage: async () => target,
         probeRemoteMachine: async () => ({
           ok: false,
-          alias: "mediaserver",
+          alias: "build-host",
           backend: "podman",
           rexOk: true,
           backendOk: false,
@@ -485,7 +485,7 @@ describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
         }),
         syncRemotePodmanImage: async () => ({
           ok: false,
-          alias: "mediaserver",
+          alias: "build-host",
           targetImage: target.tag,
           method: "remote_build",
           exitCode: 125,
@@ -504,7 +504,7 @@ describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
 describe("machines-handler & pidash-api image state exposure (#1930)", () => {
   it("machines.sync_image RPC updates persisted image status exposed by machines.list", async () => {
     const statusDir = makeTmpDir("pi-1930-handler-");
-    const machine = makePodmanMachine("mediaserver");
+    const machine = makePodmanMachine("build-host");
     const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
 
     const handler = createMachinesHandler({
@@ -518,7 +518,7 @@ describe("machines-handler & pidash-api image state exposure (#1930)", () => {
       imageStatusPath: statusDir,
       syncImageFn: async () => ({
         ok: true,
-        alias: "mediaserver",
+        alias: "build-host",
         targetImage: target.tag,
         method: "remote_build",
         durationMs: 120,
@@ -536,7 +536,7 @@ describe("machines-handler & pidash-api image state exposure (#1930)", () => {
 
     const syncResult = (await handler.onRpc!(
       rpcCtx,
-      { type: "rpc.request", msgId: "1", domain: "machines", method: "machines.sync_image", params: { alias: "mediaserver" } },
+      { type: "rpc.request", msgId: "1", domain: "machines", method: "machines.sync_image", params: { alias: "build-host" } },
     )) as any;
     assert.equal(syncResult.ok, true);
     assert.equal(syncResult.targetImage, target.tag);
@@ -554,11 +554,11 @@ describe("machines-handler & pidash-api image state exposure (#1930)", () => {
 
   it("collectMachines redacts imageStatus error for remote callers", () => {
     const tmp = makeTmpDir("pi-1930-pidash-");
-    const machine = makePodmanMachine("mediaserver");
+    const machine = makePodmanMachine("build-host");
     clearSettingsCache();
     assert.equal(updateSetting(tmp, "global", "remote_machines", [machine]).ok, true);
     const persisted: Record<string, RemoteMachineImageStatus> = {
-      mediaserver: {
+      "build-host": {
         targetImage: "localhost/pi-peer:8f00d03ffecf",
         imagePresent: false,
         remoteImages: ["localhost/pi-peer:old111222333"],
@@ -591,7 +591,7 @@ describe("machines-handler & pidash-api image state exposure (#1930)", () => {
 
   it("late probe does not overwrite a newer completed sync status", async () => {
     const statusDir = makeTmpDir("pi-1930-late-probe-");
-    const machine = makePodmanMachine("mediaserver");
+    const machine = makePodmanMachine("build-host");
     const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
     let releaseProbe!: () => void;
     const probeGate = new Promise<void>((r) => {
@@ -611,7 +611,7 @@ describe("machines-handler & pidash-api image state exposure (#1930)", () => {
         await probeGate;
         return {
           ok: false,
-          alias: "mediaserver",
+          alias: "build-host",
           backend: "podman",
           rexOk: true,
           backendOk: false,
@@ -627,7 +627,7 @@ describe("machines-handler & pidash-api image state exposure (#1930)", () => {
       },
       syncImageFn: async () => ({
         ok: true,
-        alias: "mediaserver",
+        alias: "build-host",
         targetImage: target.tag,
         method: "remote_build",
         durationMs: 80,
@@ -648,26 +648,26 @@ describe("machines-handler & pidash-api image state exposure (#1930)", () => {
       msgId: "probe-1",
       domain: "machines",
       method: "machines.probe",
-      params: { alias: "mediaserver" },
+      params: { alias: "build-host" },
     });
     await handler.onRpc!(rpcCtx, {
       type: "rpc.request",
       msgId: "sync-1",
       domain: "machines",
       method: "machines.sync_image",
-      params: { alias: "mediaserver" },
+      params: { alias: "build-host" },
     });
     releaseProbe();
     await probePromise;
 
     const persisted = readRemoteMachineImageStatuses(statusDir);
-    assert.equal(persisted.mediaserver?.syncState, "ready");
-    assert.equal(persisted.mediaserver?.imagePresent, true);
+    assert.equal(persisted["build-host"]?.syncState, "ready");
+    assert.equal(persisted["build-host"]?.imagePresent, true);
   });
 
   it("deduplicates concurrent machines.sync_image calls per alias", async () => {
     const statusDir = makeTmpDir("pi-1930-dedup-");
-    const machine = makePodmanMachine("mediaserver");
+    const machine = makePodmanMachine("build-host");
     const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
     let syncInvocations = 0;
     let releaseSync!: () => void;
@@ -689,7 +689,7 @@ describe("machines-handler & pidash-api image state exposure (#1930)", () => {
         await syncGate;
         return {
           ok: true,
-          alias: "mediaserver",
+          alias: "build-host",
           targetImage: target.tag,
           method: "remote_build",
           durationMs: 40,
@@ -711,14 +711,14 @@ describe("machines-handler & pidash-api image state exposure (#1930)", () => {
       msgId: "s1",
       domain: "machines",
       method: "machines.sync_image",
-      params: { alias: "mediaserver" },
+      params: { alias: "build-host" },
     });
     const p2 = handler.onRpc!(rpcCtx, {
       type: "rpc.request",
       msgId: "s2",
       domain: "machines",
       method: "machines.sync_image",
-      params: { alias: "mediaserver" },
+      params: { alias: "build-host" },
     });
     releaseSync();
     const [r1, r2] = (await Promise.all([p1, p2])) as any[];
@@ -729,7 +729,7 @@ describe("machines-handler & pidash-api image state exposure (#1930)", () => {
 
   it("machines.list resolves target image tag once per request", async () => {
     const statusDir = makeTmpDir("pi-1930-once-");
-    const machine = makePodmanMachine("mediaserver");
+    const machine = makePodmanMachine("build-host");
     const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
     let resolveCount = 0;
 

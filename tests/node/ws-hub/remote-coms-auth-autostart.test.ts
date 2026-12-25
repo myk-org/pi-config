@@ -71,7 +71,7 @@ function makeMachine(overrides: Partial<RemoteMachineRecord> = {}): {
   return {
     plaintextToken,
     machine: {
-      alias: overrides.alias ?? "mediaserver",
+      alias: overrides.alias ?? "build-host",
       host: overrides.host ?? "127.0.0.1",
       port: overrides.port ?? 22,
       user: overrides.user ?? "peer",
@@ -329,7 +329,7 @@ async function openPeerSession(
 
 describe("pi-ws-server remote COMS HTTP route authorization (#2073)", { concurrency: false }, () => {
   it("authorizes pirm_ remote-machine bearer token on GET /api/coms/peers", async () => {
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine] });
 
     const res = await httpRequest(server.port, "GET", "/api/coms/peers", {
@@ -340,7 +340,7 @@ describe("pi-ws-server remote COMS HTTP route authorization (#2073)", { concurre
   });
 
   it("authorizes pirm_ remote-machine bearer token on /api/coms/autostart lease lifecycle", async () => {
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine] });
     const peer = await openPeerSession(server.port, rec.plaintextToken, "remote-main-2073-pirm");
     const headers = { Authorization: `Bearer ${rec.plaintextToken}` };
@@ -371,7 +371,7 @@ describe("pi-ws-server remote COMS HTTP route authorization (#2073)", { concurre
   });
 
   it("rejects remote-machine bearer token on /api/coms/autostart without session-bound proof", async () => {
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine] });
 
     const res = await httpRequest(server.port, "POST", "/api/coms/autostart/acquire", {
@@ -383,7 +383,7 @@ describe("pi-ws-server remote COMS HTTP route authorization (#2073)", { concurre
   });
 
   it("rejects supervised remote session proof on /api/coms/autostart", async () => {
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine] });
     const peer = await openPeerSession(server.port, rec.plaintextToken, "remote-sup-http-2073", {
       supervised: true,
@@ -437,7 +437,7 @@ describe("pi-ws-server remote COMS HTTP route authorization (#2073)", { concurre
   });
 
   it("authorizes non-loopback Host header on /api/coms/autostart/acquire with bearer token", async () => {
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine], bind: "0.0.0.0" });
     const peer = await openPeerSession(server.port, rec.plaintextToken, "remote-main-2073-host");
 
@@ -459,7 +459,7 @@ describe("pi-ws-server remote COMS HTTP route authorization (#2073)", { concurre
   });
 
   it("rejects an old session secret after the socket rebinds to a new session id", async () => {
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine] });
 
     const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/peer`, {
@@ -545,7 +545,7 @@ describe("pi-ws-server remote COMS HTTP route authorization (#2073)", { concurre
   });
 
   it("authorizes direct non-supervised remote /ws/peer session for coms.autostart.acquire RPC", async () => {
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine] });
 
     const client = createWsHubClient({
@@ -588,7 +588,7 @@ describe("pi-ws-server remote COMS HTTP route authorization (#2073)", { concurre
   });
 
   it("rejects supervised remote /ws/peer session on coms.autostart.acquire RPC", async () => {
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine] });
 
     const client = createWsHubClient({
@@ -621,7 +621,7 @@ describe("pi-ws-server remote COMS HTTP route authorization (#2073)", { concurre
   });
 
   it("blocks pirm_ remote-machine token on /api/tokens", async () => {
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine] });
 
     const res = await httpRequest(server.port, "GET", "/api/tokens", {
@@ -631,7 +631,7 @@ describe("pi-ws-server remote COMS HTTP route authorization (#2073)", { concurre
   });
 
   it("blocks pirm_ remote-machine token on /ws/client", async () => {
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine] });
 
     const res = await tryWsUpgrade(server.port, "/ws/client", rec.plaintextToken);
@@ -657,7 +657,7 @@ describe("pi-ws-server remote COMS HTTP route authorization (#2073)", { concurre
   });
 
   it("blocks pirm_ remote-machine token on /api/coms/shutdown", async () => {
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine] });
 
     const res = await httpRequest(server.port, "POST", "/api/coms/shutdown", {
@@ -670,7 +670,7 @@ describe("pi-ws-server remote COMS HTTP route authorization (#2073)", { concurre
 
 describe("coms_peers HTTP 401/403 error surfacing (#2073)", { concurrency: false }, () => {
   it("surfaces HTTP 401 bearer rejection honestly in coms_peers", async () => {
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine] });
     const { workspace, comsDir } = makeWorkspace("auth-401-repo", { coms_auto_start: false });
     const fake = createEventedFakePi();
@@ -725,7 +725,7 @@ describe("coms_peers HTTP 401/403 error surfacing (#2073)", { concurrency: false
   });
 
   it("prefers connected published wsHubClient RPC over HTTP fallback in coms_peers", async () => {
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine] });
     const { workspace, comsDir } = makeWorkspace("rpc-pref-repo", { coms_auto_start: false });
     const sessionId = "sess-rpc-pref";
@@ -779,7 +779,7 @@ describe("coms_auto_start delayed ws-hub readiness & reconnect retry (#2073)", {
     setTestEnv("PI_COMS_SUPERVISED_PEER", undefined);
     setTestEnv("PI_COMS_AUTO_START", undefined);
 
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine] });
     const { workspace, comsDir } = makeWorkspace("wait-ready-repo");
     const sessionId = "sess-wait-ready";
@@ -833,7 +833,7 @@ describe("coms_auto_start delayed ws-hub readiness & reconnect retry (#2073)", {
     setTestEnv("PI_COMS_SUPERVISED_PEER", undefined);
     setTestEnv("PI_COMS_AUTO_START", undefined);
 
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine] });
     const { workspace, comsDir } = makeWorkspace("late-connect-repo");
     const sessionId = "sess-late-connect";
@@ -880,7 +880,7 @@ describe("coms_auto_start delayed ws-hub readiness & reconnect retry (#2073)", {
     setTestEnv("PI_COMS_SUPERVISED_PEER", undefined);
     setTestEnv("PI_COMS_AUTO_START", undefined);
 
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine] });
     const { workspace, comsDir } = makeWorkspace("restart-retry-repo");
     // pi_ws_remote_url and pi_ws_remote_token are global-only keys (env-backed via PI_WS_REMOTE_*).
@@ -933,7 +933,7 @@ describe("coms_auto_start delayed ws-hub readiness & reconnect retry (#2073)", {
     setTestEnv("PI_COMS_SUPERVISED_PEER", undefined);
     setTestEnv("PI_COMS_AUTO_START", undefined);
 
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine] });
     const { workspace, comsDir } = makeWorkspace("explicit-stop-repo");
     const sessionId = "sess-explicit-stop";
@@ -989,7 +989,7 @@ describe("coms_auto_start delayed ws-hub readiness & reconnect retry (#2073)", {
     setTestEnv("PI_COMS_SUPERVISED_PEER", undefined);
     setTestEnv("PI_COMS_AUTO_START", undefined);
 
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine] });
     const { workspace, comsDir } = makeWorkspace("dedup-retry-repo");
     const sessionId = "sess-dedup-retry";
@@ -1051,7 +1051,7 @@ describe("coms_auto_start delayed ws-hub readiness & reconnect retry (#2073)", {
     setTestEnv("PI_COMS_SUPERVISED_PEER", undefined);
     setTestEnv("PI_COMS_AUTO_START", undefined);
 
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine] });
     const { workspace, comsDir } = makeWorkspace("stop-during-start-repo");
     const sessionId = "sess-stop-during-start";
@@ -1124,7 +1124,7 @@ describe("coms_auto_start delayed ws-hub readiness & reconnect retry (#2073)", {
     setTestEnv("PI_COMS_SUPERVISED_PEER", undefined);
     setTestEnv("PI_COMS_AUTO_START", undefined);
 
-    const rec = makeMachine({ alias: "mediaserver", host: "127.0.0.1", enabled: true });
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine] });
     const { workspace, comsDir } = makeWorkspace("new-epoch-repo");
     const sessionId = "sess-new-epoch";

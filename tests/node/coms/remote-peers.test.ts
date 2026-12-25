@@ -2079,7 +2079,7 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
   });
 
   it("wires all 5 parity areas end-to-end via pure Rex with zero secrets in argv/--env", async () => {
-    const machine = makeMachine({ alias: "mediaserver", backend: "podman" });
+    const machine = makeMachine({ alias: "build-host", backend: "podman" });
     const hostRoot = makeTempDir("pi-1958-host-");
     const hostAgentDir = path.join(hostRoot, "agent");
     const hostQodoDir = path.join(hostRoot, ".qodo");
@@ -2199,7 +2199,7 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
       provider: "custom-llm",
       model: "custom-v1",
       parentSessionId: "sess-parent-1958",
-      machineAlias: "mediaserver",
+      machineAlias: "build-host",
       machines: [machine],
       activeHubRows: [],
       hubBind: "10.0.0.1",

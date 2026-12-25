@@ -830,7 +830,7 @@ describe("question viewport approval UX (#1931)", () => {
       assert.equal(options.length, 5, `expected 5 options, got ${JSON.stringify(options)}`);
       assert.equal(promptTitle.split(cmd).length - 1, 1, promptTitle);
 
-      const subagentTitle = `[Subagent: git-expert · sync · /home/myakove/git/pi-config]\n${promptTitle}`;
+      const subagentTitle = `[Subagent: git-expert · sync · /home/dev/git/pi-config]\n${promptTitle}`;
       for (const width of [80, 100]) {
         const pi = fakePi();
         const ctx = fakeCtxWithRows(35);

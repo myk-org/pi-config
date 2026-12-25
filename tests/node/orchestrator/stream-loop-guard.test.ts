@@ -659,7 +659,7 @@ describe("registerStreamLoopGuard (extension hooks)", () => {
       "",
       "",
       "user",
-      `[from pi-config @ /home/myakove/git/pi-config] ${secretPayload}`,
+      `[from pi-config @ /home/dev/git/pi-config] ${secretPayload}`,
       "",
     ].join("\n");
 
@@ -689,7 +689,7 @@ describe("registerStreamLoopGuard (extension hooks)", () => {
     const thinking = [
       "Reviewing the previous prompt:",
       "user",
-      "[from pi-config @ /home/myakove/git/pi-config] Check TaskList",
+      "[from pi-config @ /home/dev/git/pi-config] Check TaskList",
       "",
     ].join("\n");
 
@@ -734,9 +734,9 @@ describe("registerStreamLoopGuard (extension hooks)", () => {
 describe("StreamLoopGuard hallucinated_turn detection (#1867)", () => {
   it("detects missing-EOS fake turns across all unambiguous harness prefixes", () => {
     const prefixes = [
-      "[from pi-config @ /home/myakove/git/pi-config] Check TaskList and start.",
-      "[from USER (a human), via pi-config @ /home/myakove/git/pi-config] Please merge",
-      "[from pi-config → pr-1867 @ /home/myakove/git/pi-config] Status?",
+      "[from pi-config @ /home/dev/git/pi-config] Check TaskList and start.",
+      "[from USER (a human), via pi-config @ /home/dev/git/pi-config] Please merge",
+      "[from pi-config → pr-1867 @ /home/dev/git/pi-config] Status?",
       "[from pi-config] Check TaskList without path",
       "[from USER (a human), via pi-config] Bundled human turn without path",
       "## Async Agent Result: Review ✅ completed",
@@ -782,7 +782,7 @@ describe("StreamLoopGuard hallucinated_turn detection (#1867)", () => {
         "Done with the task.",
         "user",
         ...spacer,
-        "[from pi-config @ /home/myakove/git/pi-config] Next step",
+        "[from pi-config @ /home/dev/git/pi-config] Next step",
         "",
       ].join("\n");
       const hit = guard.push("text", text);
@@ -797,7 +797,7 @@ describe("StreamLoopGuard hallucinated_turn detection (#1867)", () => {
       "gap line 1",
       "gap line 2",
       "gap line 3",
-      "[from pi-config @ /home/myakove/git/pi-config] Next step",
+      "[from pi-config @ /home/dev/git/pi-config] Next step",
       "",
     ].join("\n");
     assert.equal(guardTooFar.push("text", tooFarText), null);
@@ -832,7 +832,7 @@ describe("StreamLoopGuard hallucinated_turn detection (#1867)", () => {
       const guard = new StreamLoopGuard();
       const hit = guard.push(
         "text",
-        `${reply}\nuser\n[from pi-config @ /home/myakove/git/pi-config] Follow-up\n`,
+        `${reply}\nuser\n[from pi-config @ /home/dev/git/pi-config] Follow-up\n`,
       );
       assert.ok(hit, `expected detection after structural reply: ${reply.slice(0, 20)}`);
       assert.equal(hit.kind, "hallucinated_turn");
@@ -841,7 +841,7 @@ describe("StreamLoopGuard hallucinated_turn detection (#1867)", () => {
 
   it("detects oversized (>512 char) hallucinated [from ...] turn lines", () => {
     const guard = new StreamLoopGuard();
-    const longPrompt = `[from pi-config @ /home/myakove/git/pi-config] ${"word ".repeat(150)}\n`;
+    const longPrompt = `[from pi-config @ /home/dev/git/pi-config] ${"word ".repeat(150)}\n`;
     const hit = guard.push("text", `Done.\n\nuser\n${longPrompt}`);
     assert.ok(hit);
     assert.equal(hit.kind, "hallucinated_turn");

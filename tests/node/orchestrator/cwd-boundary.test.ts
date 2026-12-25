@@ -1306,13 +1306,13 @@ describe("container exec namespace path handling (#1746)", () => {
     const { home, repo } = setupSandbox();
     writeFileSync(join(repo, "docker-compose.yml"), "services: {}");
     const allowed: Array<{ name: string; command: string }> = [
-      { name: "exact #1746 repro", command: "docker --context=mediaserver exec wpe-screenshot-engine df -h /dev/shm /tmp" },
-      { name: "spaced global flags + exec flags", command: "docker --context mediaserver exec -it -w /app -e FOO=/bar -u 1000 wpe-screenshot-engine df -h /dev/shm /tmp" },
-      { name: "short global -c, combined -itw, attached -eFOO, --workdir=", command: "docker -c mediaserver exec -itw /app -eFOO=/bar mybox ls /tmp" },
-      { name: "nested container shell not host shell", command: "docker --context=mediaserver exec wpe-screenshot-engine sh -c 'df -h /dev/shm /tmp && cat /proc/meminfo'" },
+      { name: "exact #1746 repro", command: "docker --context=build-host exec wpe-screenshot-engine df -h /dev/shm /tmp" },
+      { name: "spaced global flags + exec flags", command: "docker --context build-host exec -it -w /app -e FOO=/bar -u 1000 wpe-screenshot-engine df -h /dev/shm /tmp" },
+      { name: "short global -c, combined -itw, attached -eFOO, --workdir=", command: "docker -c build-host exec -itw /app -eFOO=/bar mybox ls /tmp" },
+      { name: "nested container shell not host shell", command: "docker --context=build-host exec wpe-screenshot-engine sh -c 'df -h /dev/shm /tmp && cat /proc/meminfo'" },
       { name: "end-of-options before container", command: "docker exec -- wpe-screenshot-engine df -h /dev/shm" },
       { name: "podman exec", command: "podman --connection prod exec -it --workdir=/var/log mybox tail -n 20 /var/log/app.log" },
-      { name: "docker compose exec with cwd compose file", command: "docker --context=mediaserver compose -f docker-compose.yml exec -T web df -h /dev/shm /tmp" },
+      { name: "docker compose exec with cwd compose file", command: "docker --context=build-host compose -f docker-compose.yml exec -T web df -h /dev/shm /tmp" },
       { name: "docker-compose exec", command: "docker-compose -p stack exec web ls /dev/shm /tmp" },
       { name: "podman-compose exec", command: "podman-compose exec web ls /tmp" },
       { name: "bash -c wrapping docker exec", command: "bash -c 'docker exec mybox df -h /dev/shm /tmp'" },
@@ -2789,7 +2789,7 @@ describe("safe foreign-exec wrapper variables (#1884)", () => {
   it("allows dynamic docker wrapper branch command substitution from #1884 repro under deny", async () => {
     const { repo, home, runBash } = setupWrapperSandbox();
     const cmd =
-      'HOST=$(hostname); D=$([ "$HOST" = "mediaserver" ] && echo "docker" || echo "docker --context=mediaserver"); ' +
+      'HOST=$(hostname); D=$([ "$HOST" = "build-host" ] && echo "docker" || echo "docker --context=build-host"); ' +
       "$D exec phone-home-sbc tail -n 50 /var/log/3cxsbc/3cxsbc.log";
     const scan = scanBashOutsideCwdTargets(cmd, repo, repo, home);
     assert.equal(scan.targets.length, 0);
@@ -2800,7 +2800,7 @@ describe("safe foreign-exec wrapper variables (#1884)", () => {
   it("allows literal docker wrapper variable under deny", async () => {
     const { runBash } = setupWrapperSandbox();
     assert.equal(
-      await runBash('D="docker --context=mediaserver"; $D exec app cat /etc/os-release'),
+      await runBash('D="docker --context=build-host"; $D exec app cat /etc/os-release'),
       undefined,
     );
   });
@@ -2808,7 +2808,7 @@ describe("safe foreign-exec wrapper variables (#1884)", () => {
   it("allows if-else branch docker wrapper variable under deny", async () => {
     const { runBash } = setupWrapperSandbox();
     const cmd =
-      'HOST=$(hostname); D=$(if [ "$HOST" = "mediaserver" ]; then echo "docker"; else echo "docker --context=mediaserver"; fi); ' +
+      'HOST=$(hostname); D=$(if [ "$HOST" = "build-host" ]; then echo "docker"; else echo "docker --context=build-host"; fi); ' +
       "$D exec app tail -n 20 /var/log/app.log";
     assert.equal(await runBash(cmd), undefined);
   });
@@ -2837,7 +2837,7 @@ describe("safe foreign-exec wrapper variables (#1884)", () => {
   it("blocks mixed branch wrapper combining docker with non-container binary", async () => {
     const { runBash } = setupWrapperSandbox();
     const cmd =
-      'HOST=$(hostname); D=$([ "$HOST" = "mediaserver" ] && echo "docker" || echo "cat"); $D exec /etc/passwd';
+      'HOST=$(hostname); D=$([ "$HOST" = "build-host" ] && echo "docker" || echo "cat"); $D exec /etc/passwd';
     assert.equal((await runBash(cmd))?.block, true);
   });
 
@@ -2851,7 +2851,7 @@ describe("safe foreign-exec wrapper variables (#1884)", () => {
 
   it("blocks host bind mount through safe docker wrapper variable", async () => {
     const { repo, home, runBash } = setupWrapperSandbox();
-    const cmd = 'D="docker --context=mediaserver"; $D run -v /etc:/mnt alpine cat /mnt/passwd';
+    const cmd = 'D="docker --context=build-host"; $D run -v /etc:/mnt alpine cat /mnt/passwd';
     const scan = scanBashOutsideCwdTargets(cmd, repo, repo, home);
     assert.ok(scan.targets.some((t) => t.path === "/etc"));
     assert.equal((await runBash(cmd))?.block, true);
@@ -2859,7 +2859,7 @@ describe("safe foreign-exec wrapper variables (#1884)", () => {
 
   it("blocks container exec after indirect eval mutation invalidates safe wrapper variable", async () => {
     const { runBash } = setupWrapperSandbox();
-    const cmd = 'D="docker --context=mediaserver"; eval \'D=cat\'; $D exec app /etc/passwd';
+    const cmd = 'D="docker --context=build-host"; eval \'D=cat\'; $D exec app /etc/passwd';
     assert.equal((await runBash(cmd))?.block, true);
   });
 
@@ -2883,7 +2883,7 @@ describe("safe foreign-exec wrapper variables (#1884)", () => {
 
   it("blocks container exec after IFS reassignment invalidates safe wrapper variable", async () => {
     const { runBash } = setupWrapperSandbox();
-    const cmd = 'D="docker --context=mediaserver"; IFS=:; $D exec app cat /etc/passwd';
+    const cmd = 'D="docker --context=build-host"; IFS=:; $D exec app cat /etc/passwd';
     assert.equal((await runBash(cmd))?.block, true);
   });
 
@@ -2895,7 +2895,7 @@ describe("safe foreign-exec wrapper variables (#1884)", () => {
 
   it("blocks wrapper variable assigned in the same segment after IFS mutation", async () => {
     const { runBash } = setupWrapperSandbox();
-    const cmd = 'IFS=: D="docker --context=mediaserver"; $D exec app cat /etc/passwd';
+    const cmd = 'IFS=: D="docker --context=build-host"; $D exec app cat /etc/passwd';
     assert.equal((await runBash(cmd))?.block, true);
   });
 });

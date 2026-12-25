@@ -606,7 +606,7 @@ describe("pidash-session-state worktree fields (#1427)", () => {
         targetSessionId: "s1",
         watchedSessionId: "s1",
         remoteAddress: "192.168.1.50",
-        listenAddress: "192.168.10.198",
+        listenAddress: "10.20.30.198",
       }),
       { allowed: true },
     );

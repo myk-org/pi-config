@@ -209,10 +209,10 @@ describe("discord-pr-alerts message formatting (#1827)", () => {
       port: 47145,
       slug: "pi-config",
       interfaces: {
-        eth0: [{ address: "192.168.10.25", netmask: "255.255.255.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "192.168.10.25/24" }],
+        eth0: [{ address: "10.20.30.25", netmask: "255.255.255.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "10.20.30.25/24" }],
       },
     });
-    assert.equal(url, "http://192.168.10.25:47145/?repo=pi-config");
+    assert.equal(url, "http://10.20.30.25:47145/?repo=pi-config");
   });
 
   it("summarizeReview appends open thread count alongside AI reviewer approval", () => {
@@ -268,8 +268,8 @@ describe("discord-pr-alerts message formatting (#1827)", () => {
 
   it("summarizeLinkedIssues combines GitHub issues and Jira keys without duplicates", () => {
     assert.equal(
-      summarizeLinkedIssues(makeReadyPr({ issues: ["#1827", "#1831"], jira: ["MTV-1234", "#1827"] })),
-      "#1827, #1831, MTV-1234",
+      summarizeLinkedIssues(makeReadyPr({ issues: ["#1827", "#1831"], jira: ["PROJ-1234", "#1827"] })),
+      "#1827, #1831, PROJ-1234",
     );
   });
 
@@ -278,14 +278,14 @@ describe("discord-pr-alerts message formatting (#1827)", () => {
       repo: "myk-org/pi-config",
       project: "pi-config",
       defaultBranch: "main",
-      statusPageUrl: "http://192.168.10.25:47145/?repo=pi-config",
+      statusPageUrl: "http://10.20.30.25:47145/?repo=pi-config",
       pr: makeReadyPr({
-        author: "myakove",
+        author: "dev",
         rebase_hint: "up to date with main",
         threads_open: 0,
         e2e_note: "all Discord flows green",
         issues: ["#1827"],
-        jira: ["MTV-900"],
+        jira: ["PROJ-900"],
         stage_status: { stage_state: "latest", deploy_state: "latest" },
       }),
       mentionUserIds: ["111222333"],
@@ -294,16 +294,16 @@ describe("discord-pr-alerts message formatting (#1827)", () => {
 
     const embed = payload.embeds[0]!;
     assert.equal(embed.author?.name, "pi-config · myk-org/pi-config");
-    assert.equal(embed.author?.url, "http://192.168.10.25:47145/?repo=pi-config");
+    assert.equal(embed.author?.url, "http://10.20.30.25:47145/?repo=pi-config");
     const fieldsByName = Object.fromEntries((embed.fields ?? []).map((f) => [f.name, f.value]));
     assert.ok(fieldsByName.Project?.includes("pi-config"));
-    assert.ok(fieldsByName.Project?.includes("http://192.168.10.25:47145/?repo=pi-config"));
-    assert.equal(fieldsByName.Author, "`myakove`");
+    assert.ok(fieldsByName.Project?.includes("http://10.20.30.25:47145/?repo=pi-config"));
+    assert.equal(fieldsByName.Author, "`dev`");
     assert.ok(fieldsByName["Branch & Sync"]?.includes("up to date with main"));
     assert.equal(fieldsByName.Review, "Qodo approved · 0 open threads");
     assert.ok(fieldsByName.E2E?.includes("all Discord flows green"));
     assert.equal(fieldsByName["Stage / Deploy"], "in stage · deployed");
-    assert.equal(fieldsByName.Linked, "#1827, MTV-900");
+    assert.equal(fieldsByName.Linked, "#1827, PROJ-900");
   });
 
   it("escapes Markdown link injection in CI check names", () => {
@@ -975,19 +975,19 @@ describe("loopback Status Page discovery & HTTP polling (#1827)", () => {
     fs.mkdirSync(piDir, { recursive: true });
     fs.writeFileSync(
       path.join(piDir, "statuspage-server.lock"),
-      JSON.stringify({ pid: process.pid, port: 49124, bind: "192.168.10.25" }),
+      JSON.stringify({ pid: process.pid, port: 49124, bind: "10.20.30.25" }),
       "utf8",
     );
 
     const endpoint = resolveStatusPageEndpoint({
       homeDir,
       env: { HOME: homeDir },
-      configuredBind: "192.168.10.25",
+      configuredBind: "10.20.30.25",
       interfaces: {
-        eth0: [{ address: "192.168.10.25", netmask: "255.255.255.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "192.168.10.25/24" }],
+        eth0: [{ address: "10.20.30.25", netmask: "255.255.255.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "10.20.30.25/24" }],
       },
     });
-    assert.equal(endpoint.host, "192.168.10.25");
+    assert.equal(endpoint.host, "10.20.30.25");
     assert.equal(endpoint.port, 49124);
   });
 
@@ -997,7 +997,7 @@ describe("loopback Status Page discovery & HTTP polling (#1827)", () => {
     fs.mkdirSync(piDir, { recursive: true });
     fs.writeFileSync(
       path.join(piDir, "statuspage-server.lock"),
-      JSON.stringify({ pid: process.pid, port: 49126, bind: "192.168.10.25" }),
+      JSON.stringify({ pid: process.pid, port: 49126, bind: "10.20.30.25" }),
       "utf8",
     );
 
@@ -1006,7 +1006,7 @@ describe("loopback Status Page discovery & HTTP polling (#1827)", () => {
       env: { HOME: homeDir },
       configuredBind: "127.0.0.1",
       interfaces: {
-        eth0: [{ address: "192.168.10.25", netmask: "255.255.255.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "192.168.10.25/24" }],
+        eth0: [{ address: "10.20.30.25", netmask: "255.255.255.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "10.20.30.25/24" }],
       },
     });
     assert.equal(endpoint.host, "127.0.0.1");

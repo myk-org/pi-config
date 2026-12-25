@@ -152,7 +152,7 @@ describe("Podman TS/MJS parity & plain-Node compatibility (#1568)", () => {
     for (const img of ["registry.fedoraproject.org/fedora:45", "registry.fedoraproject.org/fedora:latest", `registry.fedoraproject.org/fedora@sha256:${"a".repeat(64)}`, "", null]) {
       assert.deepEqual(tsHelpers.validateBaseImage(img), mjsHelpers.validateBaseImage(img));
     }
-    for (const [p, c] of [["home__myakove__git__pi-config", "peer-1568"], ["MyProject", "Coder_1"], ["", ""]] as const) {
+    for (const [p, c] of [["home__dev__git__pi-config", "peer-1568"], ["MyProject", "Coder_1"], ["", ""]] as const) {
       assert.equal(tsHelpers.buildPeerContainerName(p, c), mjsHelpers.buildPeerContainerName(p, c));
     }
     for (const n of ["pi-peer-proj-coder-12345678", "pi-peer-BAD-CASE", "other", null]) {

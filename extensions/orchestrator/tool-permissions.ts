@@ -9,7 +9,7 @@
  * - Supports top-level tool globs (`*`, `?`), Pi 1.6 tool `annotations` selectors
  *   (`annotation:destructive`, `annotation:openWorld`, `annotation:readOnly`,
  *   `annotation:idempotent`, plus short aliases `destructive` / `openWorld`), and nested
- *   per-host rule maps (e.g. `fetch_content: { "*": "ask", "github.com": "allow", "*.redhat.com": "allow" }`).
+ *   per-host rule maps (e.g. `fetch_content: { "*": "ask", "github.com": "allow", "*.example.com": "allow" }`).
  * - Validates EVERY URL in `input.url` and `input.urls[]`, failing closed on malformed/unparseable
  *   URLs or non-HTTP(S) schemes when a non-allow rule applies.
  * - Interactive `ask` prompts for host-scoped tools offer `Allow Once`, `Always Allow <hostname>`

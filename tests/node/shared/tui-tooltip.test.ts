@@ -526,7 +526,7 @@ describe("tui-tooltip core primitive", () => {
 
   it("renders a compact 18x9 inline image tooltip box for Kitty without footerHint while unpinned", () => {
     const savedCaps = getCapabilities();
-    const url = "http://192.168.10.20:19190";
+    const url = "http://10.20.30.20:19190";
     const png = renderQrPng(url, { quietZone: 2, moduleSize: 6 })!;
     const unicodeFallback = renderQrUnicodeLines(url, { quietZone: 1, ansi: true })!;
     const content = {
@@ -558,7 +558,7 @@ describe("tui-tooltip core primitive", () => {
 
   it("appends footerHint row to inline image tooltip box when pinned", () => {
     const savedCaps = getCapabilities();
-    const png = renderQrPng("http://192.168.10.20:19190", { quietZone: 2, moduleSize: 6 })!;
+    const png = renderQrPng("http://10.20.30.20:19190", { quietZone: 2, moduleSize: 6 })!;
     try {
       setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
       const pinnedBox = renderTooltipBox(
@@ -580,7 +580,7 @@ describe("tui-tooltip core primitive", () => {
 
   it("renders a compact 18x9 inline image tooltip box for iTerm2", () => {
     const savedCaps = getCapabilities();
-    const png = renderQrPng("http://192.168.10.20:19190", { quietZone: 2, moduleSize: 6 })!;
+    const png = renderQrPng("http://10.20.30.20:19190", { quietZone: 2, moduleSize: 6 })!;
     try {
       setCapabilities({ images: "iterm2", trueColor: true, hyperlinks: true });
       const box = renderTooltipBox(
@@ -606,7 +606,7 @@ describe("tui-tooltip core primitive", () => {
 
   it("falls back seamlessly to compact Unicode lines when terminal reports images: null", () => {
     const savedCaps = getCapabilities();
-    const url = "http://192.168.10.20:19190";
+    const url = "http://10.20.30.20:19190";
     const png = renderQrPng(url, { quietZone: 2, moduleSize: 6 })!;
     const unicodeFallback = renderQrUnicodeLines(url, { quietZone: 1, ansi: true })!;
     try {
@@ -634,7 +634,7 @@ describe("tui-tooltip core primitive", () => {
     const savedCaps = getCapabilities();
     const fake = createFakeTui(100, 30);
     const ctrl = new TuiTooltipController();
-    const pngA = renderQrPng("http://192.168.10.20:19190", { quietZone: 2, moduleSize: 6 })!;
+    const pngA = renderQrPng("http://10.20.30.20:19190", { quietZone: 2, moduleSize: 6 })!;
 
     try {
       setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
@@ -668,8 +668,8 @@ describe("tui-tooltip core primitive", () => {
     const savedCaps = getCapabilities();
     const fake = createFakeTui(100, 30);
     const ctrl = new TuiTooltipController();
-    const pngA = renderQrPng("http://192.168.10.20:19190", { quietZone: 2, moduleSize: 6 })!;
-    const pngB = renderQrPng("http://192.168.10.20:19290", { quietZone: 2, moduleSize: 6 })!;
+    const pngA = renderQrPng("http://10.20.30.20:19190", { quietZone: 2, moduleSize: 6 })!;
+    const pngB = renderQrPng("http://10.20.30.20:19290", { quietZone: 2, moduleSize: 6 })!;
 
     try {
       setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
@@ -715,7 +715,7 @@ describe("tui-tooltip core primitive", () => {
     const savedCaps = getCapabilities();
     const fake = createFakeTui(100, 30);
     const ctrl = new TuiTooltipController();
-    const png = renderQrPng("http://192.168.10.20:19290", { quietZone: 2, moduleSize: 6 })!;
+    const png = renderQrPng("http://10.20.30.20:19290", { quietZone: 2, moduleSize: 6 })!;
 
     try {
       setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });

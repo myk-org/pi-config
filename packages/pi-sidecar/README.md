@@ -336,8 +336,8 @@ sessions are excluded from both age and size pruning.
 
 **Container deployments:** the default directory lives under the user's
 home directory, which is typically ephemeral in containers. Any deployment
-that enables recording (e.g. RootCoz) MUST set `PI_SIDECAR_TRANSCRIPTS_DIR`
-to a writable path on a persisted volume (RootCoz: a subdirectory of its
+that enables recording (e.g. a web app) MUST set `PI_SIDECAR_TRANSCRIPTS_DIR`
+to a writable path on a persisted volume (a web app: a subdirectory of its
 `/data` mount), or recorded transcripts are lost when the container is
 replaced.
 

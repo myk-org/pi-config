@@ -57,7 +57,7 @@ class TestRun:
         return (
             '{"user": {"login": "Chenli-Hu"}, "head": {"sha": "abc",'
             ' "repo": {"full_name": "Chenli-Hu/repo"}}, "base": {"ref": "main",'
-            ' "repo": {"full_name": "RedHatQE/repo"}}, "title": "test PR",'
+            ' "repo": {"full_name": "example-org/repo"}}, "title": "test PR",'
             ' "state": "open", "body": "", "labels": [], "assignees": []}'
         )
 
@@ -67,7 +67,7 @@ class TestRun:
             mock_run.return_value.stdout = self._fork_api_response()
             mock_run.return_value.returncode = 0
 
-            run(["RedHatQE/repo", "503"])
+            run(["example-org/repo", "503"])
 
         import json
 
@@ -80,12 +80,12 @@ class TestRun:
             mock_run.return_value.stdout = self._fork_api_response()
             mock_run.return_value.returncode = 0
 
-            run(["RedHatQE/repo", "503"])
+            run(["example-org/repo", "503"])
 
         import json
 
         output = json.loads(capsys.readouterr().out)
-        assert output["owner"] == "RedHatQE"
+        assert output["owner"] == "example-org"
 
     def test_output_detects_fork(self, capsys: pytest.CaptureFixture[str]) -> None:
         """is_fork is True when head and base repos differ."""
@@ -93,7 +93,7 @@ class TestRun:
             mock_run.return_value.stdout = self._fork_api_response()
             mock_run.return_value.returncode = 0
 
-            run(["RedHatQE/repo", "503"])
+            run(["example-org/repo", "503"])
 
         import json
 

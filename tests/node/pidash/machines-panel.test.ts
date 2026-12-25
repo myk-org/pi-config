@@ -61,10 +61,10 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
       podmanTargetImage: "localhost/pi-peer:abc123",
       machines: [
         {
-          alias: "mediaserver",
-          host: "192.168.10.44",
+          alias: "build-host",
+          host: "10.20.30.44",
           port: 22,
-          user: "myakove",
+          user: "dev",
           backend: "podman",
           maxPeers: 4,
           enabled: true,
@@ -77,12 +77,12 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
             title: "Rex version mismatch (local 1.1.0-preview.1 vs remote 1.0.1)",
             reason: "version_mismatch",
             summary: "Upgrade remote Rex so both ends match.",
-            steps: ["Click Sync Rex", "Verify via rex -S ssh://myakove@192.168.10.44 whoami --json"],
-            command: "rex server install --channel preview ssh://myakove@192.168.10.44",
+            steps: ["Click Sync Rex", "Verify via rex -S ssh://dev@10.20.30.44 whoami --json"],
+            command: "rex server install --channel preview ssh://dev@10.20.30.44",
           },
           rexStatus: {
             ok: false,
-            target: "ssh://myakove@192.168.10.44",
+            target: "ssh://dev@10.20.30.44",
             localOk: true,
             remoteOk: true,
             missing: "none",
@@ -93,7 +93,7 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
             versionMismatch: true,
             channel: "preview",
             apiRev: 31,
-            error: "Rex version mismatch on ssh://myakove@192.168.10.44",
+            error: "Rex version mismatch on ssh://dev@10.20.30.44",
           },
           livePeers: [],
           ...overrides,
@@ -147,19 +147,19 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
   it("renders mismatch badge and collapsible-by-default User Action with Copy buttons", async () => {
     const view = await mountMachinesPanel();
     const badge = elements(view.container, "span").find(
-      (el) => el.getAttribute("data-testid") === "rex-mismatch-badge-mediaserver",
+      (el) => el.getAttribute("data-testid") === "rex-mismatch-badge-build-host",
     );
     assert.ok(badge, "mismatch badge should render");
     assert.match(badge!.textContent, /Rex mismatch/);
 
     const toggleBtn = elements(view.container, "button").find(
-      (el) => el.getAttribute("data-testid") === "rex-user-action-toggle-mediaserver",
+      (el) => el.getAttribute("data-testid") === "rex-user-action-toggle-build-host",
     );
     assert.ok(toggleBtn, "user action toggle should render");
     assert.equal(toggleBtn!.getAttribute("aria-expanded"), "false", "user action starts collapsed");
 
     const userActionBox = elements(view.container, "div").find(
-      (el) => el.getAttribute("data-testid") === "rex-user-action-mediaserver",
+      (el) => el.getAttribute("data-testid") === "rex-user-action-build-host",
     )!;
     assert.ok(
       elements(userActionBox, "button").some((b) => /Copy/i.test(b.textContent)),
@@ -171,7 +171,7 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
     });
     assert.equal(toggleBtn!.getAttribute("aria-expanded"), "true");
     assert.match(userActionBox.textContent, /Upgrade remote Rex so both ends match\./);
-    assert.match(userActionBox.textContent, /rex server install --channel preview ssh:\/\/myakove@192\.168\.10\.44/);
+    assert.match(userActionBox.textContent, /rex server install --channel preview ssh:\/\/dev@10\.20\.30\.44/);
     assert.ok(
       elements(userActionBox, "button").some((b) => /Copy command/i.test(b.textContent)),
       "expanded User Action must include a Copy command button",
@@ -194,7 +194,7 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
       userAction: localOutdatedAction,
       rexStatus: {
         ok: false,
-        target: "ssh://myakove@192.168.10.44",
+        target: "ssh://dev@10.20.30.44",
         localOk: true,
         remoteOk: true,
         missing: "none",
@@ -218,7 +218,7 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
     const view = await mountMachinesPanel(sampleLocalOutdatedMachine());
 
     const badge = elements(view.container, "span").find(
-      (el) => el.getAttribute("data-testid") === "rex-mismatch-badge-mediaserver",
+      (el) => el.getAttribute("data-testid") === "rex-mismatch-badge-build-host",
     );
     assert.ok(badge, "outdated badge should render");
     assert.match(badge!.textContent, /Hub Rex outdated/);
@@ -236,13 +236,13 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
     const view = await mountMachinesPanel(sampleLocalOutdatedMachine());
 
     const toggleBtn = elements(view.container, "button").find(
-      (el) => el.getAttribute("data-testid") === "rex-user-action-toggle-mediaserver",
+      (el) => el.getAttribute("data-testid") === "rex-user-action-toggle-build-host",
     );
     assert.ok(toggleBtn, "local_outdated user action toggle should render");
     assert.equal(toggleBtn!.getAttribute("aria-expanded"), "false", "user action starts collapsed");
 
     const userActionBox = elements(view.container, "div").find(
-      (el) => el.getAttribute("data-testid") === "rex-user-action-mediaserver",
+      (el) => el.getAttribute("data-testid") === "rex-user-action-build-host",
     )!;
     assert.ok(
       elements(userActionBox, "button").some((b) => /^Copy$/i.test(b.textContent.trim())),
@@ -277,8 +277,8 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
       ok: true,
       data: {
         ok: false,
-        alias: "mediaserver",
-        target: "ssh://myakove@192.168.10.44",
+        alias: "build-host",
+        target: "ssh://dev@10.20.30.44",
         status: "user_action_required",
         reason: "local_outdated",
         localVersion: "1.1.0-preview.1",
@@ -319,7 +319,7 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
         ok: true,
         machine: {
           ok: true,
-          target: "ssh://myakove@192.168.10.44",
+          target: "ssh://dev@10.20.30.44",
           localOk: true,
           remoteOk: true,
           missing: "none",
@@ -341,7 +341,7 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
 
     assert.equal(
       elements(view.container, "span").find(
-        (el) => el.getAttribute("data-testid") === "rex-mismatch-badge-mediaserver",
+        (el) => el.getAttribute("data-testid") === "rex-mismatch-badge-build-host",
       ),
       undefined,
       "outdated badge must clear after healthy Check Rex probe",
@@ -367,7 +367,7 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
     assert.equal(view.sent.length, 1);
     assert.equal(view.sent[0].type, "machines-action");
     assert.equal(view.sent[0].action, "sync_rex");
-    assert.deepEqual(view.sent[0].params, { alias: "mediaserver" });
+    assert.deepEqual(view.sent[0].params, { alias: "build-host" });
 
     // Hub responds with restart_required due to active supervised peers
     await view.emit({
@@ -377,8 +377,8 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
       ok: true,
       data: {
         ok: false,
-        alias: "mediaserver",
-        target: "ssh://myakove@192.168.10.44",
+        alias: "build-host",
+        target: "ssh://dev@10.20.30.44",
         status: "restart_required",
         reason: "active_peers",
         localVersion: "1.1.0-preview.1",
@@ -388,24 +388,24 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
         restarted: false,
         activePeers: ["feat-worker-1", "feat-worker-2"],
         userAction: {
-          title: "Active supervised COMS peers running on mediaserver",
+          title: "Active supervised COMS peers running on build-host",
           reason: "active_peers",
           summary: "Restarting Rex tears down active peer blocks.",
           steps: ["Stop feat-worker-1, feat-worker-2", "Or confirm Force Restart"],
-          command: "rex server install --channel preview ssh://myakove@192.168.10.44",
+          command: "rex server install --channel preview ssh://dev@10.20.30.44",
         },
         durationMs: 10,
       },
     });
 
     const confirmBox = elements(view.container, "div").find(
-      (el) => el.getAttribute("data-testid") === "rex-force-restart-confirm-mediaserver",
+      (el) => el.getAttribute("data-testid") === "rex-force-restart-confirm-build-host",
     );
     assert.ok(confirmBox, "Force Restart confirmation box should appear");
     assert.match(confirmBox!.textContent, /feat-worker-1, feat-worker-2/);
 
     const forceBtn = elements(view.container, "button").find(
-      (el) => el.getAttribute("data-testid") === "rex-force-restart-btn-mediaserver",
+      (el) => el.getAttribute("data-testid") === "rex-force-restart-btn-build-host",
     );
     assert.ok(forceBtn, "Force Restart button should render");
 
@@ -414,7 +414,7 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
     });
     assert.equal(view.sent.length, 2);
     assert.equal(view.sent[1].action, "sync_rex");
-    assert.deepEqual(view.sent[1].params, { alias: "mediaserver", forceRestart: true });
+    assert.deepEqual(view.sent[1].params, { alias: "build-host", forceRestart: true });
 
     // Hub responds with synced -> clears Force Restart confirmation and notifies success
     await view.emit({
@@ -424,8 +424,8 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
       ok: true,
       data: {
         ok: true,
-        alias: "mediaserver",
-        target: "ssh://myakove@192.168.10.44",
+        alias: "build-host",
+        target: "ssh://dev@10.20.30.44",
         status: "synced",
         reason: "synced",
         localVersion: "1.1.0-preview.1",
@@ -436,7 +436,7 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
         userAction: null,
         rexStatus: {
           ok: true,
-          target: "ssh://myakove@192.168.10.44",
+          target: "ssh://dev@10.20.30.44",
           localOk: true,
           remoteOk: true,
           missing: "none",
@@ -453,10 +453,10 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
     });
 
     const confirmAfter = elements(view.container, "div").find(
-      (el) => el.getAttribute("data-testid") === "rex-force-restart-confirm-mediaserver",
+      (el) => el.getAttribute("data-testid") === "rex-force-restart-confirm-build-host",
     );
     assert.equal(confirmAfter, undefined, "Force Restart confirmation must close after sync succeeds");
-    assert.ok(view.notices.some((n) => /Synced Rex on mediaserver/.test(n.msg)));
+    assert.ok(view.notices.some((n) => /Synced Rex on build-host/.test(n.msg)));
   });
 
   it("notifies up_to_date and failed outcomes cleanly from Sync Rex", async () => {
@@ -475,8 +475,8 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
       ok: true,
       data: {
         ok: true,
-        alias: "mediaserver",
-        target: "ssh://myakove@192.168.10.44",
+        alias: "build-host",
+        target: "ssh://dev@10.20.30.44",
         status: "up_to_date",
         reason: "up_to_date",
         localVersion: "1.1.0-preview.1",
@@ -499,8 +499,8 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
       ok: true,
       data: {
         ok: false,
-        alias: "mediaserver",
-        target: "ssh://myakove@192.168.10.44",
+        alias: "build-host",
+        target: "ssh://dev@10.20.30.44",
         status: "failed",
         reason: "upgrade_failed",
         localVersion: "1.1.0-preview.1",
@@ -535,7 +535,7 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
   it("submits pre-filled inline Edit form changes via machines_update (#1977)", async () => {
     const view = await mountMachinesPanel();
     const editBtn = elements(view.container, "button").find(
-      (el) => el.getAttribute("data-testid") === "remote-machine-edit-btn-mediaserver",
+      (el) => el.getAttribute("data-testid") === "remote-machine-edit-btn-build-host",
     );
     assert.ok(editBtn, "Edit button should render on machine card");
 
@@ -544,7 +544,7 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
     });
 
     const form = elements(view.container, "form").find(
-      (el) => el.getAttribute("data-testid") === "remote-machine-edit-form-mediaserver",
+      (el) => el.getAttribute("data-testid") === "remote-machine-edit-form-build-host",
     );
     assert.ok(form, "Inline edit form should open");
 
@@ -553,20 +553,20 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
     const maxPeersInput = elements(form!, "input").find(
       (el) => el.getAttribute("data-testid") === "edit-machine-max-peers",
     )!;
-    assert.equal((aliasInput as any).value, "mediaserver");
-    assert.equal((hostInput as any).value, "192.168.10.44");
+    assert.equal((aliasInput as any).value, "build-host");
+    assert.equal((hostInput as any).value, "10.20.30.44");
     assert.equal((maxPeersInput as any).value, "4");
 
     await act(async () => {
       setInputValue(maxPeersInput, "12");
-      setInputValue(hostInput, "192.168.10.55");
+      setInputValue(hostInput, "10.20.30.55");
     });
 
     globalThis.fetch = (async () => ({
       ok: true,
       status: 200,
       json: async () => ({
-        ...sampleMachinesResponse({ host: "192.168.10.55", maxPeers: 12 }),
+        ...sampleMachinesResponse({ host: "10.20.30.55", maxPeers: 12 }),
         local: { active: 0, max: 5 },
         remote: { active: 1, max: 12 },
         total: { active: 1, max: 17 },
@@ -584,10 +584,10 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
     assert.equal(view.sent[0].type, "machines-action");
     assert.equal(view.sent[0].action, "machines_update");
     assert.deepEqual(view.sent[0].params, {
-      alias: "mediaserver",
-      host: "192.168.10.55",
+      alias: "build-host",
+      host: "10.20.30.55",
       port: 22,
-      user: "myakove",
+      user: "dev",
       maxPeers: 12,
       enabled: true,
     });
@@ -599,12 +599,12 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
       ok: true,
       data: {
         ok: true,
-        alias: "mediaserver",
+        alias: "build-host",
         machine: {
-          alias: "mediaserver",
-          host: "192.168.10.55",
+          alias: "build-host",
+          host: "10.20.30.55",
           port: 22,
-          user: "myakove",
+          user: "dev",
           backend: "podman",
           maxPeers: 12,
           enabled: true,
@@ -620,17 +620,17 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
         sync: {
           attempted: true,
           ok: true,
-          remoteSettingsPath: "/home/myakove/.pi/pi-config-settings.json",
-          hubWsUrl: "ws://192.168.10.1:19192",
+          remoteSettingsPath: "/home/dev/.pi/pi-config-settings.json",
+          hubWsUrl: "ws://10.20.30.1:19192",
         },
       },
     });
 
     const formAfter = elements(view.container, "form").find(
-      (el) => el.getAttribute("data-testid") === "remote-machine-edit-form-mediaserver",
+      (el) => el.getAttribute("data-testid") === "remote-machine-edit-form-build-host",
     );
     assert.equal(formAfter, undefined, "Edit form should close after successful save");
-    assert.ok(view.notices.some((n) => /Updated mediaserver and synced remote config via Rex/.test(n.msg)));
+    assert.ok(view.notices.some((n) => /Updated build-host and synced remote config via Rex/.test(n.msg)));
     const capBox = elements(view.container, "div").find(
       (el) => el.getAttribute("data-testid") === "remote-pool-capacity-values",
     );
@@ -640,13 +640,13 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
   it("allows remote editors with redacted identityFile to explicitly clear the stored key path (#1977)", async () => {
     const view = await mountMachinesPanel();
     const editBtn = elements(view.container, "button").find(
-      (el) => el.getAttribute("data-testid") === "remote-machine-edit-btn-mediaserver",
+      (el) => el.getAttribute("data-testid") === "remote-machine-edit-btn-build-host",
     )!;
     await act(async () => {
       editBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     const form = elements(view.container, "form").find(
-      (el) => el.getAttribute("data-testid") === "remote-machine-edit-form-mediaserver",
+      (el) => el.getAttribute("data-testid") === "remote-machine-edit-form-build-host",
     )!;
     const clearCheckbox = elements(form, "input").find(
       (el) => el.getAttribute("data-testid") === "edit-machine-clear-identity",
@@ -683,8 +683,8 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
     }) as unknown as typeof fetch;
 
     // Trigger two overlapping refreshes (e.g., machines-changed followed immediately by post-save refresh)
-    await view.emit({ type: "machines-changed", action: "update", alias: "mediaserver" });
-    await view.emit({ type: "machines-changed", action: "update", alias: "mediaserver" });
+    await view.emit({ type: "machines-changed", action: "update", alias: "build-host" });
+    await view.emit({ type: "machines-changed", action: "update", alias: "build-host" });
 
     // Resolve the newer request first with maxPeers=16
     await act(async () => {
@@ -727,13 +727,13 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
   it("displays server error inline when machines_update fails (#1977)", async () => {
     const view = await mountMachinesPanel();
     const editBtn = elements(view.container, "button").find(
-      (el) => el.getAttribute("data-testid") === "remote-machine-edit-btn-mediaserver",
+      (el) => el.getAttribute("data-testid") === "remote-machine-edit-btn-build-host",
     )!;
     await act(async () => {
       editBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     const form = elements(view.container, "form").find(
-      (el) => el.getAttribute("data-testid") === "remote-machine-edit-form-mediaserver",
+      (el) => el.getAttribute("data-testid") === "remote-machine-edit-form-build-host",
     )!;
     const aliasInput = elements(form, "input").find((el) => el.getAttribute("data-testid") === "edit-machine-alias")!;
     await act(async () => {
@@ -750,11 +750,11 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
       requestId: view.sent[0].requestId,
       action: "machines_update",
       ok: false,
-      error: 'Cannot rename remote machine "mediaserver" while 1 active peer(s) are running on it.',
+      error: 'Cannot rename remote machine "build-host" while 1 active peer(s) are running on it.',
     });
 
     const errEl = elements(view.container, "div").find(
-      (el) => el.getAttribute("data-testid") === "remote-machine-edit-error-mediaserver",
+      (el) => el.getAttribute("data-testid") === "remote-machine-edit-error-build-host",
     );
     assert.ok(errEl, "Inline error should remain visible on failed save");
     assert.match(errEl!.textContent, /active peer/i);
@@ -763,19 +763,19 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
   it("closes inline Edit form without submitting on Cancel (#1977)", async () => {
     const view = await mountMachinesPanel();
     const editBtn = elements(view.container, "button").find(
-      (el) => el.getAttribute("data-testid") === "remote-machine-edit-btn-mediaserver",
+      (el) => el.getAttribute("data-testid") === "remote-machine-edit-btn-build-host",
     )!;
     await act(async () => {
       editBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     const cancelBtn = elements(view.container, "button").find(
-      (el) => el.getAttribute("data-testid") === "remote-machine-cancel-btn-mediaserver",
+      (el) => el.getAttribute("data-testid") === "remote-machine-cancel-btn-build-host",
     )!;
     await act(async () => {
       cancelBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     const formAfterCancel = elements(view.container, "form").find(
-      (el) => el.getAttribute("data-testid") === "remote-machine-edit-form-mediaserver",
+      (el) => el.getAttribute("data-testid") === "remote-machine-edit-form-build-host",
     );
     assert.equal(formAfterCancel, undefined, "Cancel should close the inline edit form");
     assert.equal(view.sent.length, 0);
