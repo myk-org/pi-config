@@ -43,6 +43,7 @@ import {
   probeRemoteMachineViaRex,
   probeRemoteRex,
   probeRexBothEnds,
+  syncRemoteRexViaRex,
   provisionRemoteHubConfigViaRex,
   removeRexHostEntry,
   resolveRexServerTarget,
@@ -59,6 +60,7 @@ import {
   type RexRunner,
 } from "../../../extensions/shared/rex-remote.ts";
 import {
+  REMOTE_COMMIT_MISSING_EXIT_CODE,
   buildRemoteGitCloneScript,
   buildRemotePodmanLaunchScript,
   buildSafeRemotePeerSlug,
@@ -303,6 +305,31 @@ describe("both-ends Rex detection", () => {
     assert.match(res.error ?? "", /remote command not found/);
     assert.match(res.error ?? "", /rex server install ssh:\/\/dev@10\.0\.0\.42:2222/);
   });
+
+  for (const [label, failure] of [
+    ["a command timeout", { exitCode: 124, stderr: "Rex command timed out after 12000ms" }],
+    ["an SSH connection timeout", { exitCode: 1, stderr: "ssh: connect to host 10.0.0.42 port 22: Connection timed out" }],
+    ["a refused SSH connection", { exitCode: 1, stderr: "ssh: connect to host 10.0.0.42 port 22: Connection refused" }],
+    ["an unknown host", { exitCode: 1, stderr: "ssh: Could not resolve hostname gpu-box: Name or service not known" }],
+    ["an unknown host key", { exitCode: 1, stderr: "Host key verification failed." }],
+    ["a rejected SSH login", { exitCode: 1, stderr: "dev@10.0.0.42: Permission denied (publickey)." }],
+  ] as const) {
+    it(`reports ${label} as an unreachable machine, not as a missing Rex server (#2136)`, async () => {
+      const runRex: RexRunner = async (_bin, args) =>
+        args[0] === "version" ? { exitCode: 0, stdout: "rex 1.0.1\n", stderr: "" } : { stdout: "", ...failure };
+      const res = await probeRexBothEnds(makeMachine(), { runRex });
+      assert.equal(res.ok, false);
+      assert.equal(res.remoteOk, false);
+      assert.equal(res.missing, "none");
+      assert.match(res.error ?? "", /(?:Could not reach|SSH login failed on) .*ssh:\/\/dev@10\.0\.0\.42/);
+      assert.ok(res.error?.includes(failure.stderr));
+      assert.doesNotMatch(res.error ?? "", /BOTH ends|rex server install/);
+
+      const sync = await syncRemoteRexViaRex(makeMachine(), {}, { runRex });
+      assert.equal(sync.reason, "remote_rex_unreachable");
+      assert.doesNotMatch(sync.error ?? "", /BOTH ends|rex server install/);
+    });
+  }
 
   it("reports both missing when neither local CLI nor remote server is available", async () => {
     const machine = makeMachine();
@@ -1926,6 +1953,19 @@ describe("Rex hardening helpers", () => {
     assert.equal(execFileSync("git", ["-C", ws, "branch", "--show-current"], { encoding: "utf8", env: gitEnv }).trim(), "stage-unpushed-local");
     execFileSync("/bin/sh", ["-c", script], { stdio: "pipe", env: gitEnv });
     assert.equal(execFileSync("git", ["-C", ws, "branch", "--show-current"], { encoding: "utf8", env: gitEnv }).trim(), "stage-unpushed-local");
+  });
+
+  it("moves the remote workspace to the worktree commit, or exits with its own code (#2136)", () => {
+    const base = { envFile: "/tmp/peer.env", workspaceDir: "/tmp/ws", askpassPath: "/tmp/askpass.sh", httpsUrl: "https://github.com/example-org/example-repo.git" };
+    const headSha = "deadbeef";
+    const onBranch = buildRemoteGitCloneScript({ ...base, branch: "feature", headSha });
+    const pin = onBranch.slice(onBranch.lastIndexOf("git clone"));
+    assert.match(pin, /fetch --depth 1 origin 'deadbeef'/, "the commit is set after the clone");
+    assert.match(pin, new RegExp(`"not our ref".*exit ${REMOTE_COMMIT_MISSING_EXIT_CODE}`));
+    assert.match(pin, /checkout -f -B 'feature' 'deadbeef'$/m);
+
+    assert.match(buildRemoteGitCloneScript({ ...base, branch: null, headSha }), /checkout -f --detach 'deadbeef'$/m);
+    assert.doesNotMatch(buildRemoteGitCloneScript({ ...base, branch: "feature" }), /deadbeef|exit 65/);
   });
 
   it("formats Rex plain-text summary in formatComsMachinesPlainText", () => {

@@ -723,7 +723,9 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
               ? `Local hub Rex is outdated for ${alias} — upgrade Rex on the local hub host`
               : machineStatus.versionMismatch
                 ? `Rex version mismatch on ${alias} (local ${machineStatus.localNormalizedVersion ?? "?"} vs remote ${machineStatus.remoteNormalizedVersion ?? "?"})`
-                : `Rex missing (${machineStatus.missing}) for ${alias}`,
+                : machineStatus.missing === "none"
+                  ? `Could not reach ${alias}`
+                  : `Rex missing (${machineStatus.missing}) for ${alias}`,
           machineStatus.ok ? "info" : "error",
         );
       }

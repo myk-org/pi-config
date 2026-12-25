@@ -213,13 +213,21 @@ export interface RexExecResult {
 export type RexRunner = (
   bin: string,
   args: readonly string[],
-  opts?: { stdin?: string | Buffer; timeoutMs?: number; env?: NodeJS.ProcessEnv; maxBuffer?: number },
+  opts?: {
+    stdin?: string | Buffer;
+    timeoutMs?: number;
+    env?: NodeJS.ProcessEnv;
+    maxBuffer?: number;
+    signal?: AbortSignal;
+  },
 ) => Promise<RexExecResult>;
 
 export interface RexDeps {
   rexBin?: string;
   runRex?: RexRunner;
   timeoutMs?: number;
+  /** Ends a running `rex wait` early. The remote script is then stopped and its block closed. */
+  signal?: AbortSignal;
   logger?: RemoteMachinesLogger;
   env?: NodeJS.ProcessEnv;
   /**
@@ -503,9 +511,31 @@ export function classifyRexMissingEnds(localOk: boolean, remoteOk: boolean | nul
   return "local";
 }
 
+const SSH_UNREACHABLE_RE =
+  /timed?[\s-]*out|ETIMEDOUT|connect to host \S+ port \d+|could not resolve hostname|no route to host|host is down|network is unreachable/i;
+/** The machine answered, but SSH did not let us in. */
+const SSH_LOGIN_RE = /host key verification failed|permission denied \([^)]*(?:publickey|password|keyboard-interactive|gssapi)/i;
+
+/** True when a failed Rex call never got to the machine, so it says nothing about Rex being installed there. */
+function isMachineUnreachable(res: { exitCode: number; stderr: string }): boolean {
+  return res.exitCode === 124 || SSH_UNREACHABLE_RE.test(res.stderr) || SSH_LOGIN_RE.test(res.stderr);
+}
+
+function formatMachineUnreachableMessage(target: string, res: { command: string; exitCode: number; stderr: string }): string {
+  const isLoginFailure = SSH_LOGIN_RE.test(res.stderr);
+  return [
+    `${isLoginFailure ? "SSH login failed on" : "Could not reach"} the machine at ${target} (exit ${res.exitCode}).`,
+    `Command: ${res.command}`,
+    ...(res.stderr.trim() ? [`Stderr: ${res.stderr.trim().slice(0, 600)}`] : []),
+    isLoginFailure
+      ? "Check the SSH key, the user and the known host key of the machine, then try again."
+      : "Check that the machine is on and that SSH to it works, then try again.",
+  ].join("\n");
+}
+
 /**
- * Format a loud, actionable Rex failure message.
- * Always includes the exact command, exit code, stderr, missing-end diagnosis, and both-ends install steps.
+ * Format a loud, actionable Rex failure message with the exact command, exit code and stderr.
+ * The missing-end diagnosis and install steps are only added when `missing` says Rex is missing.
  */
 export function formatRexFailureMessage(opts: {
   action: string;
@@ -531,9 +561,13 @@ export function formatRexFailureMessage(opts: {
     `Command: ${opts.command}`,
     ...(trimmedStderr ? [`Stderr: ${trimmedStderr.slice(0, 600)}`] : []),
     ...(missingLine ? [missingLine] : []),
-    `\`rex server\` is required on BOTH ends for remote machines (installing \`rex server\` brings the \`rex\` CLI):`,
-    `  - Local hub \`rex server\`: ${REX_INSTALL_DOCS_URL}`,
-    `  - Remote \`rex server\`: ${remoteInstallCmd}`,
+    ...(missingLine
+      ? [
+          `\`rex server\` is required on BOTH ends for remote machines (installing \`rex server\` brings the \`rex\` CLI):`,
+          `  - Local hub \`rex server\`: ${REX_INSTALL_DOCS_URL}`,
+          `  - Remote \`rex server\`: ${remoteInstallCmd}`,
+        ]
+      : []),
   ];
   return lines.join("\n");
 }
@@ -872,7 +906,7 @@ export async function createScopedRexHubProxy(opts: {
 export function defaultRunRex(
   bin: string,
   args: readonly string[],
-  opts: { stdin?: string | Buffer; timeoutMs?: number; env?: NodeJS.ProcessEnv; maxBuffer?: number } = {},
+  opts: NonNullable<Parameters<RexRunner>[2]> = {},
 ): Promise<RexExecResult> {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_REX_TIMEOUT_MS;
   const maxBytes = opts.maxBuffer ?? 2 * 1024 * 1024;
@@ -880,6 +914,7 @@ export function defaultRunRex(
     const child = spawn(bin, [...args], {
       stdio: ["pipe", "pipe", "pipe"],
       env: opts.env ?? process.env,
+      ...(opts.signal ? { signal: opts.signal } : {}),
     });
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
@@ -1379,16 +1414,19 @@ export async function probeRexBothEnds(
         error: null,
       };
     }
-    const missing: RexMissingEnd = "remote";
-    const error = formatRexFailureMessage({
-      action: "remote server probe (whoami)",
-      target,
-      command: remote.command,
-      exitCode: remote.exitCode,
-      stderr: remote.stderr || "Remote rex server did not respond to whoami --json",
-      missing,
-    });
-    (deps.logger ?? defaultLog).warn?.("rex_both_ends_remote_missing", {
+    const unreachable = isMachineUnreachable(remote);
+    const missing: RexMissingEnd = unreachable ? "none" : "remote";
+    const error = unreachable
+      ? formatMachineUnreachableMessage(target, remote)
+      : formatRexFailureMessage({
+          action: "remote server probe (whoami)",
+          target,
+          command: remote.command,
+          exitCode: remote.exitCode,
+          stderr: remote.stderr || "Remote rex server did not respond to whoami --json",
+          missing,
+        });
+    (deps.logger ?? defaultLog).warn?.(unreachable ? "rex_both_ends_unreachable" : "rex_both_ends_remote_missing", {
       target,
       exitCode: remote.exitCode,
       stderr: remote.stderr.slice(0, 200),
@@ -2916,7 +2954,7 @@ export async function rexRunBlock(
     const waitArgs = ["-S", serverTarget, "wait", "-s", sessionId, blockId, "--for", `${waitForSecs}s`, "--json"] as const;
     const waitCmd = formatRexCommand(bin, waitArgs);
     const waitRes = await withRexIdentityFileEnv(machine, deps.env, (env) =>
-      runRex(bin, waitArgs, { timeoutMs: timeoutMs + 5_000, env }),
+      runRex(bin, waitArgs, { timeoutMs: timeoutMs + 5_000, env, ...(deps.signal ? { signal: deps.signal } : {}) }),
     );
     if (waitRes.notFound) {
       return {
@@ -3394,7 +3432,8 @@ export async function rexExecScript(
     }
   } finally {
     if (blockId) {
-      await rexCloseBlock(machine, blockId, { sendCtrlC: false, sessionId }, deps).catch(() => {});
+      // A cancelled script is still running: ctrl+c lets its own traps clean up.
+      await rexCloseBlock(machine, blockId, { sendCtrlC: deps.signal?.aborted === true, sessionId }, deps).catch(() => {});
     }
   }
 
@@ -4912,14 +4951,16 @@ export async function syncRemoteRexViaRex(
   const channel = inferRexReleaseChannel(localNorm);
   const remote = await probeRemoteRex(machine, deps);
   if (!remote.ok) {
-    const error = formatRexFailureMessage({
-      action: "remote server probe (whoami)",
-      target,
-      command: remote.command,
-      exitCode: remote.exitCode,
-      stderr: remote.stderr || "Remote rex server did not respond to whoami --json",
-      missing: "remote",
-    });
+    const error = isMachineUnreachable(remote)
+      ? formatMachineUnreachableMessage(target, remote)
+      : formatRexFailureMessage({
+          action: "remote server probe (whoami)",
+          target,
+          command: remote.command,
+          exitCode: remote.exitCode,
+          stderr: remote.stderr || "Remote rex server did not respond to whoami --json",
+          missing: "remote",
+        });
     logger.warn?.("rex_sync_remote_unreachable", { alias: machine.alias, target, exitCode: remote.exitCode });
     return {
       ok: false,

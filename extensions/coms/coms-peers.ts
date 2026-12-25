@@ -2481,15 +2481,21 @@ export interface RemoteGitCloneScriptOptions {
   askpassPath: string;
   httpsUrl: string;
   branch?: string | null;
+  /** Commit the workspace must start on. The script exits `REMOTE_COMMIT_MISSING_EXIT_CODE` when origin lacks it. */
+  headSha?: string | null;
   githubHost?: string | null;
   githubToken?: string | null;
   chmodEnvFile?: boolean;
 }
 
+/** Exit code of the clone script when `origin` does not have the requested commit. */
+export const REMOTE_COMMIT_MISSING_EXIT_CODE = 65;
+
 /**
  * Build the POSIX `/bin/sh` clone/refresh script for remote Rex workspaces.
  * Handles unpushed local branches gracefully: if `--branch <branch>` / `fetch origin <branch>`
  * is not on `origin`, clones/fetches the remote's default `HEAD` and creates local `<branch>`.
+ * With `headSha`, the workspace then moves to exactly that commit, on `<branch>` or detached.
  */
 export function buildRemoteGitCloneScript(opts: RemoteGitCloneScriptOptions): string {
   const ws = shellQuotePosix(opts.workspaceDir);
@@ -2539,6 +2545,21 @@ export function buildRemoteGitCloneScript(opts: RemoteGitCloneScriptOptions): st
       ]
     : [`  rm -rf ${ws}`, `  git clone --depth 1 ${url} ${ws}`];
 
+  const sha = opts.headSha ? shellQuotePosix(opts.headSha) : "";
+  const pinCommitLines = sha
+    ? [
+        `if [ "$(git -C ${ws} rev-parse HEAD)" != ${sha} ]; then`,
+        `  FETCH_ERR=$(LC_ALL=C git -C ${ws} fetch --depth 1 origin ${sha} 2>&1) || {`,
+        `    printf '%s\\n' "$FETCH_ERR" >&2`,
+        // Only this answer means that origin lacks the commit. A timeout or a refused login does not.
+        `    case "$FETCH_ERR" in *"not our ref"*) exit ${REMOTE_COMMIT_MISSING_EXIT_CODE} ;; esac`,
+        "    exit 1",
+        "  }",
+        "fi",
+        `git -C ${ws} checkout -f ${branch ? `-B ${quotedBranch}` : "--detach"} ${sha}`,
+      ]
+    : [];
+
   return [
     "set -eu",
     ...(opts.chmodEnvFile ? [`chmod 600 ${shellQuotePosix(opts.envFile)}`] : []),
@@ -2552,6 +2573,7 @@ export function buildRemoteGitCloneScript(opts: RemoteGitCloneScriptOptions): st
     "else",
     ...freshCloneLines,
     "fi",
+    ...pinCommitLines,
   ].join("\n");
 }
 
@@ -2585,6 +2607,8 @@ export interface SpawnRemotePeerArgs {
   workspaceExtras?: readonly string[];
   createdBy?: string | null;
   parentSessionId?: string | null;
+  /** Cancels the spawn: nothing is launched, or what was launched is removed again. */
+  signal?: AbortSignal;
   /** Injectable hooks for unit tests. */
   deps?: {
     probeRemoteMachine?: (m: RemoteMachineRecord, probeUrl: string) => Promise<RemoteMachineProbeResult>;
@@ -2602,6 +2626,7 @@ export interface SpawnRemotePeerArgs {
     startRexForward?: typeof startRexForwardShare;
     resolveTargetPeerImage?: typeof resolveTargetPeerImageAsync;
     upsertSupervision?: (record: SupervisionRecord) => Promise<boolean> | boolean;
+    markSupervisionStopped?: typeof markWsHubSupervisionStopped;
     piConfigDir?: string;
     syncPiConfig?: typeof syncRemotePiConfigViaRex;
     resolveGitIdentity?: (cwd: string) => HostGitIdentity;
@@ -2892,6 +2917,14 @@ async function spawnRemotePeerViaRex(
     return { ok: false, pid: null, message: formatUnsupportedRemoteBackendError(machine.alias, machine.backend) };
   }
   const rexDeps: RexDeps = { logger: remotePeerLog, ...(args.deps?.rexDeps ?? {}) };
+  // Only for the long steps. Launch and cleanup must run to the end, also after a cancel.
+  const cancellableRexDeps: RexDeps = { ...rexDeps, ...(args.signal ? { signal: args.signal } : {}) };
+  const cancelledMessage = `Remote peer spawn on "${machine.alias}" was cancelled. No peer was started.`;
+  const cancelledResult = { ok: false, pid: null, message: cancelledMessage } as const;
+  const throwIfCancelled = (): void => {
+    if (args.signal?.aborted) throw new Error(cancelledMessage);
+  };
+  if (args.signal?.aborted) return cancelledResult;
   let forwardHandle: RexForwardHandle | null = null;
   const forwardKey = `${project}::${cname}`;
 
@@ -2950,8 +2983,9 @@ async function spawnRemotePeerViaRex(
   const probeFn =
     args.deps?.probeRemoteMachine ??
     ((m: RemoteMachineRecord, url: string) =>
-      probeRemoteMachineViaRex(m, url, { ...rexDeps, minPiVersion: MIN_PI_VERSION, podmanImage }));
+      probeRemoteMachineViaRex(m, url, { ...cancellableRexDeps, minPiVersion: MIN_PI_VERSION, podmanImage }));
   const probe = await probeFn(machine, preflightUrl);
+  if (args.signal?.aborted) return cancelledResult;
 
   const needsRexForward = !directHub.ok || !probe.reverseHubOk;
   // Recoverable preflight conditions (strictly fail-closed on missing Rex, missing Podman,
@@ -2997,7 +3031,7 @@ async function spawnRemotePeerViaRex(
       error: null,
     });
     const syncRes = await syncFn(machine, {
-      ...rexDeps,
+      ...cancellableRexDeps,
       targetImage: podmanImage,
       ...(args.podmanBaseImage ? { baseImage: args.podmanBaseImage } : {}),
       ...(resolvedTarget ? { resolveTargetImage: async () => resolvedTarget! } : {}),
@@ -3011,8 +3045,9 @@ async function spawnRemotePeerViaRex(
         syncState: "error",
         syncMethod: syncRes.method ?? null,
         lastCheckedAt: new Date().toISOString(),
-        error: syncRes.error,
+        error: args.signal?.aborted ? cancelledMessage : syncRes.error,
       });
+      if (args.signal?.aborted) return cancelledResult;
       return {
         ok: false,
         pid: null,
@@ -3041,6 +3076,7 @@ async function spawnRemotePeerViaRex(
     });
   }
 
+  if (args.signal?.aborted) return cancelledResult;
   const gitRes = (args.deps?.resolveGitSpec ?? resolveGitHttpsCloneSpec)(args.cwd);
   if (!gitRes.ok) {
     return { ok: false, pid: null, message: gitRes.error };
@@ -3112,8 +3148,11 @@ async function spawnRemotePeerViaRex(
   let absRemoteEnvFile = "";
   let envFileWritten = false;
   let stagedHostQodoDir: string | null = null;
+  let retireSupervision: (() => Promise<unknown>) | null = null;
+  const containerName = buildPeerContainerName(project, cname);
 
   try {
+    throwIfCancelled();
     const safeSlug = buildSafeRemotePeerSlug(cname, project);
     if (!safeSlug) {
       throw new Error(`Invalid remote peer directory slug derived from "${cname}@${project}"`);
@@ -3123,7 +3162,6 @@ async function spawnRemotePeerViaRex(
       Number.isFinite(rawHubLeaseMs) && rawHubLeaseMs > 0 ? Math.max(1_000, Math.floor(rawHubLeaseMs)) : 0;
     const instanceId = randomUUID();
     spawnInstanceId = instanceId;
-    const containerName = buildPeerContainerName(project, cname);
 
     // 1. Resolve concrete remote $HOME via Rex
     const homeRes = await rexExecScript(machine, 'printf "REMOTE_HOME=%s\\n" "$HOME"', { label: "resolve-home" }, rexDeps);
@@ -3157,6 +3195,7 @@ async function spawnRemotePeerViaRex(
     if (!piCfgRes.ok) {
       throw new Error(piCfgRes.error);
     }
+    throwIfCancelled();
     const remotePiConfigDir = piCfgRes.remoteDir;
     const remoteEntrypointPath = piCfgRes.entrypointPath;
     const piConfigCached = piCfgRes.cached;
@@ -3193,6 +3232,7 @@ async function spawnRemotePeerViaRex(
       rexDeps,
     );
     stagedHostQodoDir = parityArtifacts.hostQodoDir;
+    throwIfCancelled();
 
     // 3. Provision 0o600 peer.env via `rex cp` (NEVER via `rex --env` or CLI argv!)
     const githubOrigin = isGitHubHttpsUrl(gitRes.spec.httpsUrl, hostEnv);
@@ -3293,13 +3333,25 @@ async function spawnRemotePeerViaRex(
       askpassPath: absRemoteAskpass,
       httpsUrl: gitRes.spec.httpsUrl,
       branch: gitRes.spec.branch,
+      headSha: gitRes.spec.headSha,
       githubHost: githubOrigin.ok ? githubOrigin.host : null,
       githubToken: githubOrigin.ok ? githubToken : null,
       chmodEnvFile: true,
     });
-    const cloneRes = await rexExecScript(machine, cloneScript, { label: `clone-${cname}`, timeoutMs: 120_000 }, rexDeps);
+    const cloneRes = await rexExecScript(
+      machine,
+      cloneScript,
+      { label: `clone-${cname}`, timeoutMs: 120_000 },
+      cancellableRexDeps,
+    );
+    throwIfCancelled();
     if (!cloneRes.ok) {
-      throw new Error(cloneRes.error);
+      throw new Error(
+        cloneRes.exitCode === REMOTE_COMMIT_MISSING_EXIT_CODE
+          ? `Commit ${gitRes.spec.headSha} of ${args.cwd} is not on origin, so the remote peer cannot start on it. ` +
+            `Push ${gitRes.spec.branch ? `branch "${gitRes.spec.branch}"` : "the commit"}, then spawn the peer again.`
+          : cloneRes.error,
+      );
     }
 
     if (args.workspaceExtras && args.workspaceExtras.length > 0) {
@@ -3311,6 +3363,7 @@ async function spawnRemotePeerViaRex(
         }
       }
     }
+    throwIfCancelled();
 
     // 5. Launch remote Podman peer in a persistent Rex block (`--focus=false --keep-open --json`), keeping peer.env across exit-75 reloads and removing it on exit/teardown
     const cpus = args.podmanCpus ?? 4;
@@ -3362,6 +3415,7 @@ async function spawnRemotePeerViaRex(
     }
     launchedBlockId = runRes.blockId;
     envFileWritten = false;
+    throwIfCancelled();
 
     if (forwardHandle) {
       activeRexForwards.get(forwardKey)?.close();
@@ -3399,16 +3453,21 @@ async function spawnRemotePeerViaRex(
       ...(args.parentSessionId ? { parentSessionId: args.parentSessionId } : {}),
       startedAt: new Date().toISOString(),
     };
-    const persisted = args.deps?.upsertSupervision
-      ? await args.deps.upsertSupervision(supervisionRecord)
-      : Boolean(
-          await upsertWsHubSupervisionRecord(supervisionRecord, {
-            wsHubUrl: args.localHubHttpBaseUrl,
-          }),
-        );
+    const upsertSupervision =
+      args.deps?.upsertSupervision ??
+      (async (record: SupervisionRecord) =>
+        Boolean(await upsertWsHubSupervisionRecord(record, { wsHubUrl: args.localHubHttpBaseUrl })));
+    const persisted = await upsertSupervision(supervisionRecord);
     if (!persisted) {
       throw new Error("Failed to persist remote peer supervision record to pi-ws-server");
     }
+    // By block id, so the record of a peer that took over this name stays as it is.
+    retireSupervision = () =>
+      (args.deps?.markSupervisionStopped ?? markWsHubSupervisionStopped)(
+        { name: cname, project, expectedRexBlockId: runRes.blockId },
+        { wsHubUrl: args.localHubHttpBaseUrl },
+      );
+    throwIfCancelled();
 
     remotePeerLog.info("remote_peer_spawned_rex", {
       cname,
@@ -3451,14 +3510,22 @@ async function spawnRemotePeerViaRex(
     let containerRemovedOrGone = true;
     if (launchedContainerName && isValidPeerContainerName(launchedContainerName)) {
       const quotedLaunchedContainer = shellQuotePosix(launchedContainerName);
+      // A newer spawn with the same name writes its own id here first. Its container is not ours to remove.
+      const ownerBase = validateRemotePeerBaseDir(absRemoteBase);
+      const notOurs =
+        ownerBase && spawnInstanceId
+          ? `OWNER=$(cat ${shellQuotePosix(`${ownerBase}/.peer-owner`)} 2>/dev/null || true); [ -n "$OWNER" ] && [ "$OWNER" != ${shellQuotePosix(spawnInstanceId)} ] && exit 0; `
+          : "";
       const rmRes = await rexExecScript(
         machine,
-        `podman rm -f -- ${quotedLaunchedContainer} >/dev/null 2>&1 || ! podman inspect -f "{{.Id}}" -- ${quotedLaunchedContainer} >/dev/null 2>&1`,
+        `${notOurs}podman rm -f -- ${quotedLaunchedContainer} >/dev/null 2>&1 || ! podman inspect -f "{{.Id}}" -- ${quotedLaunchedContainer} >/dev/null 2>&1`,
         { label: "cleanup-container", captureOutput: false },
         rexDeps,
       ).catch(() => ({ ok: false }));
       containerRemovedOrGone = rmRes.ok;
     }
+    // Keep the record active while the container may still run, so `coms_peer_kill` can find it.
+    if (containerRemovedOrGone) await retireSupervision?.().catch(() => undefined);
     const validatedRemoteBase = validateRemotePeerBaseDir(absRemoteBase);
     if (validatedRemoteBase && containerRemovedOrGone) {
       const cleanupParts: string[] = [];
@@ -3473,9 +3540,10 @@ async function spawnRemotePeerViaRex(
         ? `if [ ! -f ${shellQuotePosix(ownerMarker)} ] || [ "$(cat ${shellQuotePosix(ownerMarker)} 2>/dev/null || true)" = ${shellQuotePosix(spawnInstanceId)} ]; then ${buildRemoteDirRemoveSnippet(shellQuotePosix(validatedRemoteBase))}; fi`
         : buildRemoteDirRemoveSnippet(shellQuotePosix(validatedRemoteBase));
       cleanupParts.push(dirRemoveCmd);
+      // A container that still has this name is another peer that uses this directory.
       await rexExecScript(
         machine,
-        cleanupParts.join("; "),
+        `podman inspect -f "{{.Id}}" -- ${shellQuotePosix(containerName)} >/dev/null 2>&1 || { ${cleanupParts.join("; ")}; }`,
         { label: "cleanup-remote-peer-dir", captureOutput: false },
         rexDeps,
       ).catch(() => {});
@@ -3498,6 +3566,22 @@ async function spawnRemotePeerViaRex(
       }
     }
     forwardHandle?.close();
+    if (args.signal?.aborted) {
+      remotePeerLog.info("remote_peer_spawn_cancelled", {
+        cname,
+        project,
+        machine: machine.alias,
+        launched: Boolean(launchedContainerName),
+        containerRemovedOrGone,
+      });
+      return containerRemovedOrGone
+        ? cancelledResult
+        : {
+            ok: false,
+            pid: null,
+            message: `Remote peer spawn on "${machine.alias}" was cancelled, but container ${containerName} could not be removed. Stop it with coms_peer_kill or remove it on the machine.`,
+          };
+    }
     const detail = err instanceof Error ? err.message : String(err);
     remotePeerLog.error("remote_peer_spawn_rex_failed", {
       cname,

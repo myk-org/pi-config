@@ -4849,6 +4849,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         onSpawnFailure?: () => void;
         tagWaitlistOnCap?: boolean;
         waitlistSessionId?: string | null;
+        signal?: AbortSignal;
     }): Promise<{ ok: true; pid: number | null; building?: boolean; machine?: string; message: string } | { ok: false; pid: null; message: string }> => {
         const resolvedProject = params.project ?? ownProject();
         const resolvedCwd = params.cwd ?? (liveCtx?.cwd || process.cwd());
@@ -4861,7 +4862,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         const maxConcurrentPeers = readMaxConcurrentPeers(resolvedCwd);
 
         const tagWaitlistIfRequested = (baseMessage: string, targetMachine?: string): string => {
-            if (!params.tagWaitlistOnCap) return baseMessage;
+            if (!params.tagWaitlistOnCap || params.signal?.aborted) return baseMessage;
             waitlistCwd = resolvedCwd;
             const requestedModel = params.provider && params.model
                 ? `${params.provider}/${params.model}`
@@ -4921,6 +4922,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     remoteMachinesEnabled: remoteEnabled,
                     createdBy: "agent",
                     parentSessionId: params.waitlistSessionId ?? resolveWaiterSessionId(),
+                    ...(params.signal ? { signal: params.signal } : {}),
                 });
             } catch (err: unknown) {
                 releaseRemoteSlot();
@@ -5010,6 +5012,12 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             reservedSlotToken = null;
             void releaseSpawnSlotOnHub({ token: tok });
         };
+        const cancelledBeforeLaunch = () => {
+            releaseSpawnSlot();
+            params.onSpawnFailure?.();
+            log.info("coms_peer_spawn_cancelled", { cname: trimmedName || null, project: resolvedProject, launched: false });
+            return { ok: false as const, pid: null, message: `Spawn of peer "${trimmedName || "peer"}" was cancelled. No peer was started.` };
+        };
 
         const enabledRemotes = !isExplicitLocal && remoteEnabled ? configuredMachines.filter((m) => m.enabled) : [];
 
@@ -5090,6 +5098,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 if (remoteRes.ok) {
                     return remoteRes;
                 }
+                if (params.signal?.aborted) {
+                    params.onSpawnFailure?.();
+                    return remoteRes;
+                }
                 lastRemoteLaunchError = remoteRes.message;
                 excludeMachines.push(targetMachine.alias);
                 log.warn("coms_peer_placement_remote_fallback", {
@@ -5145,6 +5157,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             }
             reservedSlotToken = slotRes.slot?.token ?? null;
         }
+        if (params.signal?.aborted) return cancelledBeforeLaunch();
 
         // Global `coms_peer_sandbox` setting is the sole authority for peer sandboxing.
         // Read AFTER acquiring the cap lock so policy changes during lock contention are always honored,
@@ -5204,6 +5217,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 trackPodmanBuildProgress(liveCtx, imgRes.targetTag, imgRes.logPath);
                 fallbackNote = ` (booted immediately on cached ${imgRes.imageTag} while ${imgRes.targetTag} builds in background)`;
             }
+            if (params.signal?.aborted) return cancelledBeforeLaunch();
         }
 
         const plan = buildPeerSpawn(supervisor, {
@@ -5531,7 +5545,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     model: Type.Optional(Type.String({ description: "Optional model override as 'provider/model-id' or bare 'model-id' (validated against the model registry; call list_models first). Bare model-id inherits the caller's active provider when available, else unique match." })),
                     machine: Type.Optional(Type.String({ description: "Optional configured remote machine alias from global remote_machines (spawns peer remotely via Rex with lease watchdog)." })),
                 }),
-                async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx?: any) {
+                async execute(_id: string, params: any, signal?: AbortSignal, _onUpdate?: any, ctx?: any) {
                     if (isHeadlessChildSession()) {
                         log.warn("coms_peer_spawn_supervised_peer_blocked", { cname: params?.cname ?? null });
                         return {
@@ -5561,6 +5575,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         machine: params?.machine,
                         tagWaitlistOnCap: true,
                         waitlistSessionId: resolveWaiterSessionId(useCtx),
+                        ...(signal ? { signal } : {}),
                     });
                     return {
                         content: [{ type: "text" as const, text: res.message }],

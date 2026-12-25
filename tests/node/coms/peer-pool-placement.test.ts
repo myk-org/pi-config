@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import http from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -599,6 +601,97 @@ describe("coms_peer_spawn mechanical placement, spillover & explicit override (#
       localChildren,
     };
   }
+
+  describe("cancelled spawn (#2136)", () => {
+    /** Answers the hub's slot calls from memory, so these tests open no port. */
+    let slots: Array<{ token: string; name: string }> = [];
+    let reserved = 0;
+    const realRequest = http.request;
+    const setRequest = (request: typeof http.request) => {
+      http.request = request;
+      syncBuiltinESMExports();
+    };
+    beforeEach(() => {
+      slots = [];
+      reserved = 0;
+      setRequest(((opts: { path: string }, onResponse: (res: unknown) => void) => {
+        let sent = "";
+        return Object.assign(new EventEmitter(), {
+          write: (chunk: string) => void (sent += chunk),
+          destroy() {},
+          end() {
+            const params = sent ? JSON.parse(sent) : {};
+            let body: Record<string, unknown> = { ok: true };
+            if (opts.path.includes("/slots/reserve")) {
+              const slot = { token: `slot-${++reserved}`, name: params.name };
+              slots.push(slot);
+              body = { ok: true, allowed: true, machine: params.machine ?? (params.autoPlace ? "build-host" : undefined), slot, activeCount: slots.length, maxPeers: 2 };
+            } else if (opts.path.includes("/slots/release")) {
+              slots = slots.filter((s) => s.token !== params.token && s.name !== params.name);
+            } else if (opts.path.startsWith("/api/coms/peers")) {
+              body = { ok: true, peers: [], spawnSlots: slots };
+            }
+            const res = Object.assign(new EventEmitter(), { statusCode: 200, setEncoding() {} });
+            setImmediate(() => {
+              onResponse(res);
+              res.emit("data", JSON.stringify(body));
+              res.emit("end");
+            });
+          },
+        });
+      }) as unknown as typeof http.request);
+      cleanups.push(() => setRequest(realRequest));
+    });
+    const assertNoSlots = async () => {
+      assert.equal(reserved, 1, "a slot must have been taken first");
+      await waitFor(() => slots.length === 0);
+    };
+
+    it("starts nothing and frees the slot when cancelled while the slot is reserved", async () => {
+      const h = await setupSpawnHarness({ localMax: 2, placementPreference: "local", remoteMachinesEnabled: false, machines: [], startHub: false });
+      const ac = new AbortController();
+      const pending = h.spawnTool.execute("id", { cname: "p1", cwd: h.repoDir }, ac.signal);
+      ac.abort();
+      const res = await pending;
+      assert.equal(res.isError, true);
+      assert.match(res.content[0].text, /cancelled/);
+      assert.deepEqual(h.localSpawns, []);
+      await assertNoSlots();
+    });
+
+    it("leaves a peer alone that was already reported as started", async () => {
+      const h = await setupSpawnHarness({ localMax: 2, placementPreference: "local", remoteMachinesEnabled: false, machines: [], startHub: false });
+      const ac = new AbortController();
+      const res = await h.spawnTool.execute("id", { cname: "p1", cwd: h.repoDir }, ac.signal);
+      assert.equal(res.details.ok, true);
+      const child = h.localChildren.get("p1") as any;
+      child.kill = () => assert.fail("stopped");
+      ac.abort();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    it("passes the signal to a remote spawn, frees its slot and does not fall back to local", async () => {
+      const ac = new AbortController();
+      let seen: AbortSignal | undefined;
+      const h = await setupSpawnHarness({
+        localMax: 2,
+        placementPreference: "remote",
+        remoteMachinesEnabled: true,
+        machines: [makeMachine({ alias: "build-host", maxPeers: 2, enabled: true })],
+        startHub: false,
+        spawnRemotePeerImpl: async (args: any) => {
+          seen = args.signal;
+          ac.abort();
+          return { ok: false, pid: null, message: "cancelled" };
+        },
+      });
+      const res = await h.spawnTool.execute("id", { cname: "p1", cwd: h.repoDir }, ac.signal);
+      assert.equal(seen, ac.signal);
+      assert.equal(res.isError, true);
+      assert.deepEqual(h.localSpawns, []);
+      await assertNoSlots();
+    });
+  });
 
   it("preference='local': fills local slots first and spills over to enabled remote", async () => {
     const h = await setupSpawnHarness({
