@@ -34,8 +34,8 @@ type StreamEvent = SDKPartialAssistantMessage["event"];
 type Outcome = { reason: "stop" | "length" | "toolUse" } | { reason: "error" | "aborted"; message: string };
 type OpenBlock = { index: number; block: TextContent | ThinkingContent | ToolCall; args?: ToolCallArgumentsStream };
 
-/** Receives the plan limits that came with an answer, and the account they belong to. */
-export type LimitsListener = (windows: ClaudeLimitWindows, account: string | undefined) => void;
+/** Receives the plan limits that came with an answer, the account they belong to, and when they came. */
+export type LimitsListener = (windows: ClaudeLimitWindows, account: string | undefined, at: number) => void;
 
 /** Claude's prompt cache lives for an hour, so an idle process is of no use after that. */
 const IDLE_MS = 65 * 60 * 1000;
@@ -119,7 +119,8 @@ class ResponseBuilder {
 		if (message.type === "rate_limit_event") {
 			const windows = windowsFromEvent(message.rate_limit_info);
 			// Not awaited: the answer does not wait for this.
-			if (windows) void this.#conversation.account().then((account) => this.#onLimits(windows, account));
+			const at = Date.now();
+			if (windows) void this.#conversation.account().then((account) => this.#onLimits(windows, account, at));
 			return undefined;
 		}
 		if (message.type !== "result") return undefined;

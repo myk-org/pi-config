@@ -42,8 +42,9 @@ export async function pollClaudeUsage(
   signal: AbortSignal,
   env: Env = process.env,
   sdk: Pick<SdkRuntime, "installed" | "load"> = new SdkRuntime(),
+  find: (env: Env) => string | undefined = findClaude,
 ): Promise<PlanUsage | undefined> {
-  const binary = findClaude(env);
+  const binary = find(env);
   if (!binary || !sdk.installed()) return undefined;
   const { query } = await sdk.load();
   // With the token set, Claude does not report the limits.
@@ -144,6 +145,8 @@ export function createClaudeLimits({ publish, poll, now = Date.now }: ClaudeLimi
     const session = sessions.get(sessionId);
     if (!session) return;
     sessions.delete(sessionId);
+    // It may come back with another token, and then reports its limits again.
+    accounts.delete(`session:${sessionId}`);
     if (session.shown !== "null") publish(sessionId, null);
     schedulePoll();
   }

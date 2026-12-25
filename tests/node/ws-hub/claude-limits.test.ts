@@ -1,7 +1,5 @@
 /** The hub's Claude plan limits: newest value, expiry, accounts, polling, and the way to TUI and PiDash. No real claude. */
 import assert from "node:assert/strict";
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
 import type { PlanUsage } from "../../../extensions/claude-sdk/limits.ts";
 import type { ClaudeLimits } from "../../../extensions/shared/claude-limits.ts";
@@ -9,7 +7,6 @@ import { CLAUDE_POLL_MS, createClaudeLimits, pollClaudeUsage, type PollClaudeUsa
 import type { WsHubEventInput } from "../../../scripts/ws-hub/hub.ts";
 import { createRuntimeHandler } from "../../../scripts/ws-hub/runtime-handler.ts";
 import { createFakeClaude } from "../claude-sdk/fake-claude.js";
-import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const START = 1_800_000_000_000;
 const HOUR = 60 * 60 * 1000;
@@ -104,6 +101,14 @@ describe("accounts", () => {
   });
 });
 
+it("the limits of an unknown account are forgotten with its session", () => {
+  const hub = setup();
+  hub.report("s1", { active: true, windows: { five_hour: at(40) } });
+  hub.forget("s1");
+  hub.report("s1", { active: true });
+  assert.equal(hub.get("s1"), null);
+});
+
 describe("the request every 5 minutes", () => {
   function counted(answer: () => Promise<PlanUsage | undefined> = async () => undefined) {
     const calls: AbortSignal[] = [];
@@ -171,28 +176,24 @@ describe("the request every 5 minutes", () => {
 });
 
 describe("the request itself", () => {
-  const binary = () => {
-    const file = path.join(makeTempDir("claude-poll-"), "claude");
-    fs.writeFileSync(file, "", { mode: 0o755 });
-    return file;
-  };
+  const find = () => "/fake/claude";
 
   it("uses the normal login, not the token", async () => {
     const claude = createFakeClaude([]);
-    const env = { PI_CLAUDE_SDK_BINARY: binary(), CLAUDE_CODE_OAUTH_TOKEN: "fake-token", HOME: "/fake" }; // pragma: allowlist secret
-    await pollClaudeUsage(new AbortController().signal, env, { installed: () => true, load: async () => claude.runtime });
+    const env = { CLAUDE_CODE_OAUTH_TOKEN: "fake-token", HOME: "/fake" }; // pragma: allowlist secret
+    await pollClaudeUsage(new AbortController().signal, env, { installed: () => true, load: async () => claude.runtime }, find);
     const used = claude.processes[0]!.options.env!;
     assert.deepEqual(["CLAUDE_CODE_OAUTH_TOKEN" in used, used.HOME], [false, "/fake"]);
   });
 
   it("never downloads the SDK", async () => {
     const sdk = { installed: () => false, load: () => assert.fail("downloaded") };
-    assert.equal(await pollClaudeUsage(new AbortController().signal, { PI_CLAUDE_SDK_BINARY: binary() }, sdk), undefined);
+    assert.equal(await pollClaudeUsage(new AbortController().signal, {}, sdk, find), undefined);
   });
 });
 
 describe("the runtime handler", () => {
-  it("sends the value to the TUI and PiDash and never the account", () => {
+  function start() {
     const toClients: WsHubEventInput[] = [];
     const toPeer: unknown[] = [];
     const handler = createRuntimeHandler({
@@ -202,18 +203,39 @@ describe("the runtime handler", () => {
     closers.push(() => handler.close!());
     const ctx = { callerRole: "peer" as const, callerSessionId: "peer1", callerConnId: "c1", remoteCaller: false };
     const send = (event: string, payload: unknown) => handler.onEvent!(ctx, { type: "event", domain: "runtime", event, payload, ts: "" });
-    const session = () => handler.getPiClients().get("run1")!.session;
+    const register = () => send("pi.frame", { type: "register", sessionId: "run1", pid: 1, cwd: "/repo", model: "Opus" });
+    const report = (active: boolean) => send("claude.limits_report", { active, account: A, ...(active ? { windows: { five_hour: at(4) } } : {}) });
+    return { handler, toClients, toPeer, register, report, session: () => handler.getPiClients().get("run1")!.session };
+  }
+  const value = { warning: false, five_hour: at(4) };
 
-    assert.equal(send("claude.limits_report", { active: true, account: A, windows: { five_hour: at(4) } }), true);
-    send("pi.frame", { type: "register", sessionId: "run1", pid: 1, cwd: "/repo", model: "Opus" });
-    const value = { warning: false, five_hour: at(4) };
-    assert.deepEqual(toPeer, [["peer1", "claude.limits", { limits: value }]]);
-    assert.deepEqual(session().claudeLimits, value, "known before PiDash registered");
+  it("sends the value to the TUI", () => {
+    const hub = start();
+    hub.report(true);
+    assert.deepEqual(hub.toPeer, [["peer1", "claude.limits", { limits: value }]]);
+  });
 
-    send("claude.limits_report", { active: false, account: A });
-    assert.equal(session().claudeLimits, undefined);
-    assert.equal((toClients.at(-1)!.payload as any).session.claudeLimits, null);
-    assert.deepEqual(toPeer.at(-1), ["peer1", "claude.limits", { limits: null }]);
-    assert.doesNotMatch(JSON.stringify([toClients, toPeer, handler.getStatusSnapshot!({ remoteCaller: false })]), new RegExp(A));
+  it("gives PiDash a value that was known before the session registered", () => {
+    const hub = start();
+    hub.report(true);
+    hub.register();
+    assert.deepEqual(hub.session().claudeLimits, value);
+  });
+
+  it("removes the value everywhere when the provider changes", () => {
+    const hub = start();
+    hub.register();
+    hub.report(true);
+    hub.report(false);
+    assert.equal(hub.session().claudeLimits, undefined);
+    assert.equal((hub.toClients.at(-1)!.payload as any).session.claudeLimits, null);
+    assert.deepEqual(hub.toPeer.at(-1), ["peer1", "claude.limits", { limits: null }]);
+  });
+
+  it("never shows the account", () => {
+    const hub = start();
+    hub.register();
+    assert.equal(hub.report(true), true, "handled here, not passed on");
+    assert.doesNotMatch(JSON.stringify([hub.toClients, hub.toPeer, hub.handler.getStatusSnapshot!({ remoteCaller: false })]), new RegExp(A));
   });
 });

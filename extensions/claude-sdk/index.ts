@@ -98,8 +98,10 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 				payload: { active, account, ...(windows ? { windows, ageMs: Date.now() - at } : {}) },
 			});
 		};
-		const sessions = new ClaudeSessions(() => deps.runtime.load(), options, (windows, account) => {
-			latest = { account, windows, at: Date.now() };
+		const sessions = new ClaudeSessions(() => deps.runtime.load(), options, (windows, account, at) => {
+			// Asking for the account takes time, so an older answer can arrive after a newer one.
+			if (at < latest.at) return;
+			latest = { account, windows, at };
 			reportLimits();
 		});
 		const setModel = (model: { provider: string } | undefined): void => {
@@ -151,7 +153,7 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 				if (stopped) return "failed";
 				const account = accountKey(found.account);
 				if (account !== latest.account) {
-					latest = { account, at: 0 };
+					latest = { account, at: Date.now() };
 					reportLimits();
 				}
 				deps.cache.write(models);

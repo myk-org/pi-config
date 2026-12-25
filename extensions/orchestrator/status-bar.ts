@@ -280,6 +280,12 @@ export function clearSlotTooltip(slot: FooterTooltipSlotInput): void {
   slotTooltipProviders.delete(canonical);
 }
 
+/** Close the tooltip of a footer slot when it is open, also when it is pinned. */
+export function dismissSlotTooltip(slot: FooterTooltipSlotInput): void {
+  const canonical = normalizeFooterTooltipSlot(slot);
+  if (canonical) dismissTooltip({ triggerId: `footer:${canonical}` });
+}
+
 /** Clear all registered footer tooltip providers (for shutdown / tests). */
 export function clearAllSlotTooltips(): void {
   slotTooltipProviders.clear();

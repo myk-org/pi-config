@@ -21,6 +21,7 @@ import { ICON_SEP, ICON_CONTAINER, ICON_GIT_CLEAN, ICON_GIT_DIRTY } from "./icon
 import {
   clearSlot,
   clearSlotTooltip,
+  dismissSlotTooltip,
   installTwoLineFooter,
   setSlot,
   setSlotTooltip,
@@ -309,6 +310,7 @@ export function registerStatusLine(
   let claudeLimits: ClaudeLimits | null = null;
   const showClaudeLimits = (limits: ClaudeLimits | null): void => {
     claudeLimits = limits;
+    if (!limits) dismissSlotTooltip("claudeLimits");
     if (shutDown || !lastCtx || !isLiveExtensionCtx(lastCtx)) return;
     if (limits) setSlot("claudeLimits", lastCtx.ui.theme.fg(limits.warning ? "warning" : "muted", formatClaudeLimits(limits)), lastCtx);
     else clearSlot("claudeLimits", lastCtx);
@@ -320,6 +322,10 @@ export function registerStatusLine(
     });
     // Without the hub nobody would notice a reset.
     client.onDisconnect(() => showClaudeLimits(null));
+  });
+  // Closing the client on purpose does not count as a disconnect.
+  pi.events?.on?.("ws-hub:client-changed", (data) => {
+    if (!(data as { client: WsHubClient | null }).client) showClaudeLimits(null);
   });
   setSlotTooltip("claudeLimits", () => claudeLimits && { title: "Claude plan limits", lines: claudeLimitDetails(claudeLimits) });
 

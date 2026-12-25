@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { accountKey, readPlanUsage, windowsFromEvent, windowsFromUsage } from "../../../extensions/claude-sdk/limits.js";
-import { ClaudeSessions, type LimitsListener } from "../../../extensions/claude-sdk/stream.js";
+import { ClaudeSessions } from "../../../extensions/claude-sdk/stream.js";
+import { claudeLimitDetails } from "../../../extensions/shared/claude-limits.js";
 import { createFakeClaude } from "./fake-claude.js";
 
 const RESET = 1_800_000_000;
@@ -24,6 +25,14 @@ describe("units", () => {
       seven_day: { percent: 1, resetsAt: RESET * 1000 },
     });
   });
+});
+
+it("the details name each window, its use and its reset time", () => {
+  const window = { percent: 4, resetsAt: RESET * 1000 };
+  const [session, week, ...rest] = claudeLimitDetails({ five_hour: window, seven_day: { ...window, percent: 0 }, warning: false });
+  assert.match(session!, /^5-hour limit: 4% used, resets .*\d/);
+  assert.match(week!, /^Weekly limit: 0% used, resets .*\d/);
+  assert.deepEqual(rest, []);
 });
 
 describe("bad data", () => {
@@ -87,8 +96,8 @@ describe("the usage request", () => {
 it("an answer reports its limits together with the account of its process", async () => {
   const claude = createFakeClaude([{ text: "hello", limits: EVENT }, { text: "again", limits: {} }]);
   claude.login.account = { email: "a@example.com" };
-  const reports: Parameters<LimitsListener>[] = [];
-  const sessions = new ClaudeSessions(async () => claude.runtime, {}, (...report) => reports.push(report));
+  const reports: unknown[] = [];
+  const sessions = new ClaudeSessions(async () => claude.runtime, {}, (windows, account) => reports.push([windows, account]));
   try {
     const model = { id: "claude-opus-5-6", api: "claude-agent-sdk", provider: "claude-sdk", cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } } as unknown as Model<Api>;
     for (const content of ["one", "two"]) {
