@@ -72,6 +72,13 @@ describe("runShellCommand", () => {
     assert.ok(job.log().includes(secret), "the private file keeps the real output");
   });
 
+  it("never shows the rest of a secret that the output limit cut in half", async () => {
+    const job = start({ redact: (text) => text.replaceAll("k".repeat(1000), "").replaceAll("HEAD-TAIL", "") });
+    for (const part of ["HEAD-TAIL", "k".repeat(1024 * 1024 - 4 - 576), "x".repeat(576)]) job.child.stdout.emit("data", Buffer.from(part));
+    job.child.emit("close", 0);
+    assert.doesNotMatch((await job.result).output + job.texts.join(""), /TAIL/);
+  });
+
   it("stops the whole process group when Pi is gone, also when the command ignores SIGTERM", async () => {
     mock.timers.enable({ apis: ["setInterval"] });
     try {

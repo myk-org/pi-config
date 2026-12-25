@@ -16,7 +16,7 @@ export const BACKGROUND_COMMAND_TOOL = "background_command";
 /** The end of the output says how a command finished. Leaves room in MAX_OUTPUT_CHARS for the lines around it. */
 const RESULT_TAIL_CHARS = 2_400;
 const PARENT_CHECK_MS = 5_000;
-/** With redaction on, the views get only the end of what is held, so the cut never shows half a secret. */
+/** With redaction on, the views get only the end of what is held. */
 const MAX_HELD_CHARS = 1024 * 1024;
 const MAX_REDACTED_VIEW_CHARS = 64 * 1024;
 
@@ -95,7 +95,11 @@ export function runShellCommand(
       done = true;
       clearInterval(parentCheck);
       if (stopping) killGroup("SIGKILL"); // The shell ended; a process it started may not have.
-      if (run.redact && held) show(run.redact(held).slice(-MAX_REDACTED_VIEW_CHARS));
+      if (run.redact && held) {
+        const safe = run.redact(held);
+        // When the start was dropped, the text may begin with half a secret, which nothing recognizes.
+        show(safe.slice(totalChars > held.length ? MAX_REDACTED_VIEW_CHARS : 0).slice(-MAX_REDACTED_VIEW_CHARS));
+      }
       const output = formatCommandResult({ exitCode, tail, totalChars, outputPath: run.outputPath });
       file.end(() => resolve({ exitCode, output }));
       if (file.destroyed) resolve({ exitCode, output });
