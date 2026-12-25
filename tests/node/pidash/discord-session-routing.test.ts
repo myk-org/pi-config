@@ -1086,6 +1086,25 @@ describe("unified session RPC (requestSessionEvent)", () => {
     assert.equal(harness.hooks.length, 0);
   });
 
+  it("takes the answer of another session only when asked to, and only for its own request", async () => {
+    const harness = createInMemoryPort({ liveSessions: [{ sessionId: "s1", cwd: "/a" }] });
+    const router = createDiscordSessionRouter(harness.port);
+    const pending = router.requestSessionEvent({
+      sessionId: "s1",
+      command: "new-session",
+      eventType: "new-session-result",
+      timeoutMs: 200,
+      fromAnySession: true,
+    });
+    const requestId = String(harness.commands[0]!.payload.requestId);
+    harness.hooks[0]!("s2", { type: "new-session-result", ok: false });
+    harness.hooks[0]!("s2", { type: "new-session-result", requestId: "stale-req", ok: false });
+    harness.hooks[0]!("s2", { type: "new-session-result", requestId, sessionId: "s2", ok: true });
+
+    const res = await pending;
+    assert.ok(res.ok && res.value.ok === true && res.value.sessionId === "s2");
+  });
+
   it("returns disconnected immediately when sendCommand returns false", async () => {
     const harness = createInMemoryPort({ liveSessions: [] });
     const router = createDiscordSessionRouter(harness.port);

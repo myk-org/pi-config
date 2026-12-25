@@ -6,15 +6,38 @@
  */
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
-import { join } from "node:path";
 import { describe, it } from "node:test";
-import { WebSocketServer, type WebSocket } from "ws";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerPidash } from "../../../extensions/pidash/pidash.ts";
-import { setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
-import { makeTempDir } from "../helpers/temp-dirs.js";
+import { setGlobalSettingsPath, SETTINGS_LAYER_CACHE_SYMBOL } from "../../../extensions/orchestrator/project-settings.ts";
+
+const PROJECT_DIR = "/nonexistent/project";
+const SETTINGS_FILE = "/nonexistent/settings.json";
+
+/** Global settings that exist only in the settings cache: no file is read or written. */
+function useMemorySettings(parsed: Record<string, unknown>): void {
+  setGlobalSettingsPath(SETTINGS_FILE);
+  const { layerCache } = (globalThis as any)[SETTINGS_LAYER_CACHE_SYMBOL] as { layerCache: Map<string, unknown> };
+  layerCache.set(`global-file\0${SETTINGS_FILE}`, { checkedAt: Infinity, file: SETTINGS_FILE, parsed, migrated: true });
+}
+
+/** The hub end of a peer connection, without a network. */
+class FakeSocket extends EventEmitter {
+  readyState = 1;
+  constructor(private readonly onFrame: (raw: string) => void) {
+    super();
+    setImmediate(() => this.emit("open"));
+  }
+  send(raw: string): void { this.onFrame(raw); }
+  ping(): void { this.emit("pong"); }
+  pong(): void {}
+  terminate(): void { this.close(); }
+  close(): void {
+    if (this.readyState === 3) return;
+    this.readyState = 3;
+    this.emit("close", 1000);
+  }
+}
 
 function waitFor(predicate: () => boolean, label: string, timeoutMs = 3000): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -29,7 +52,6 @@ function waitFor(predicate: () => boolean, label: string, timeoutMs = 3000): Pro
         reject(new Error(`timed out waiting for ${label}`));
       }
     }, 5);
-    timer.unref();
   });
 }
 
@@ -40,18 +62,19 @@ interface HarnessResult {
   frames: Array<Record<string, unknown>>;
   sentUserMessages: Array<{ content: unknown; opts: unknown }>;
   ctx: Record<string, unknown>;
+  /** Load PiDash again, as Pi does for a new session. */
+  registerNewInstance: () => void;
 }
 
 async function withPidashControlHarness(
   run: (h: HarnessResult) => Promise<void>,
   opts: {
     ctxExtras?: Record<string, unknown>;
+    /** What Pi gives only to the handler of a command, such as `newSession`. */
+    commandCtx?: Record<string, unknown>;
     sendSessionStart?: boolean;
   } = {},
 ): Promise<void> {
-  const dir = makeTempDir("pidash-turn-controls-");
-  const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-  const sockets = new WebSocketServer({ server, path: "/ws/peer" });
   const previousChild = process.env.PI_SUBAGENT_CHILD;
   const previousSupervised = process.env.PI_COMS_SUPERVISED_PEER;
   const previousPidashHost = process.env.PI_PIDASH_HOST;
@@ -60,7 +83,8 @@ async function withPidashControlHarness(
   const events = new EventEmitter();
   const frames: Array<Record<string, unknown>> = [];
   const sentUserMessages: Array<{ content: unknown; opts: unknown }> = [];
-  let activeSocket: WebSocket | null = null;
+  const commands = new Map<string, (args: string, ctx: unknown) => unknown>();
+  let activeSocket: FakeSocket | null = null;
 
   const pi = {
     events,
@@ -69,17 +93,20 @@ async function withPidashControlHarness(
       list.push(handler);
       handlers.set(name, list);
     },
-    registerCommand: () => {},
+    registerCommand: (name: string, options: { handler: (args: string, ctx: unknown) => unknown }) => { commands.set(name, options.handler); },
     getThinkingLevel: () => "medium",
-    sendUserMessage: (content: unknown, sendOpts: unknown) => {
-      sentUserMessages.push({ content, opts: sendOpts });
+    sendUserMessage: (content: unknown, sendOpts: { expandPromptTemplates?: boolean } | undefined) => {
+      const [name, ...args] = sendOpts?.expandPromptTemplates && typeof content === "string" ? content.slice(1).split(" ") : [""];
+      const command = commands.get(name);
+      if (command) void command(args.join(" "), { ...ctx, ...opts.commandCtx });
+      else sentUserMessages.push({ content, opts: sendOpts });
     },
   } as unknown as ExtensionAPI;
 
   const ctx: Record<string, unknown> = {
     mode: "tui",
     hasUI: true,
-    cwd: dir,
+    cwd: PROJECT_DIR,
     model: null,
     sessionManager: { getEntries: () => [], getSessionFile: () => "", getSessionId: () => "pi-sess-1" },
     ...(opts.ctxExtras ?? {}),
@@ -88,30 +115,29 @@ async function withPidashControlHarness(
     for (const h of handlers.get(name) ?? []) h(event, overrideCtx);
   };
 
-  sockets.on("connection", (socket) => {
-    activeSocket = socket;
-    socket.on("message", (raw) => {
-      const outer = JSON.parse(raw.toString()) as Record<string, unknown>;
-      const parsed =
-        outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame" && outer.payload && typeof outer.payload === "object"
-          ? (outer.payload as Record<string, unknown>)
-          : outer;
-      frames.push(parsed);
-    });
+  const register = () => registerPidash(pi, {
+    port: 1,
+    probeHealthFn: async () => true,
+    fetchGitStatus: async () => ({ branch: "main", dirty: false, changes: 0 }),
+    fetchWorktreeSummary: async () => null,
+    createWebSocketFn: () => {
+      activeSocket = new FakeSocket((raw) => {
+        const outer = JSON.parse(raw) as Record<string, unknown>;
+        const isFrame = outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame";
+        frames.push(isFrame && outer.payload && typeof outer.payload === "object" ? (outer.payload as Record<string, unknown>) : outer);
+      });
+      return activeSocket;
+    },
   });
 
   try {
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const address = server.address();
-    assert.ok(address && typeof address !== "string");
-    writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_enable: true, pidash_port: address.port }));
-    setGlobalSettingsPath(join(dir, "settings.json"));
+    useMemorySettings({ pidash_enable: true });
     delete process.env.PI_SUBAGENT_CHILD;
     delete process.env.PI_COMS_SUPERVISED_PEER;
     delete process.env.PI_PIDASH_HOST;
     delete process.env.PI_PIDASH_PORT;
 
-    registerPidash(pi);
+    register();
 
     if (opts.sendSessionStart !== false) {
       emitPi("session_start", { reason: "startup" }, ctx);
@@ -120,23 +146,24 @@ async function withPidashControlHarness(
 
     const sendToPi = (payload: Record<string, unknown>) => {
       assert.ok(activeSocket, "expected connected pi socket");
-      activeSocket.send(JSON.stringify({
+      activeSocket.emit("message", Buffer.from(JSON.stringify({
         type: "rpc.request",
         msgId: `test-rpc-${Date.now()}-${Math.random().toString(36).slice(2)}`,
         domain: "runtime",
         method: "peer.message",
         params: { message: payload },
-      }));
+      })));
     };
 
-    await run({ events, emitPi, sendToPi, frames, sentUserMessages, ctx });
+    const registerNewInstance = () => {
+      handlers.clear();
+      register();
+      emitPi("session_start", { reason: "new" });
+    };
+
+    await run({ events, emitPi, sendToPi, frames, sentUserMessages, ctx, registerNewInstance });
   } finally {
     emitPi("session_shutdown", {}, ctx);
-    for (const ws of sockets.clients) {
-      try { ws.terminate(); } catch {}
-    }
-    await new Promise<void>((resolve) => sockets.close(() => resolve()));
-    await new Promise<void>((resolve) => server.close(() => resolve()));
     setGlobalSettingsPath(null);
     if (previousChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
     else process.env.PI_SUBAGENT_CHILD = previousChild;
@@ -146,7 +173,6 @@ async function withPidashControlHarness(
     else process.env.PI_PIDASH_HOST = previousPidashHost;
     if (previousPidashPort === undefined) delete process.env.PI_PIDASH_PORT;
     else process.env.PI_PIDASH_PORT = previousPidashPort;
-    rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -205,7 +231,7 @@ describe("pidash WebSocket turn/session control handlers (#1845)", () => {
         assert.equal(res.modelNotFound, false);
         assert.equal(res.piSessionId, "pi-sess-2");
       },
-      { ctxExtras: { newSession } },
+      { commandCtx: { newSession } },
     );
   });
 
@@ -237,7 +263,7 @@ describe("pidash WebSocket turn/session control handlers (#1845)", () => {
         assert.equal(res.model, null);
         assert.equal(res.modelNotFound, true);
       },
-      { ctxExtras: { newSession } },
+      { commandCtx: { newSession } },
     );
   });
 
@@ -272,7 +298,27 @@ describe("pidash WebSocket turn/session control handlers (#1845)", () => {
         assert.equal(res.promptError, undefined);
         assert.equal(dispatched[0]?.text, "Check CI status");
       },
-      { ctxExtras: { newSession } },
+      { commandCtx: { newSession } },
+    );
+  });
+
+  it("delivers the new-session result through the new instance after Pi closed the old one", async () => {
+    let replaceSession = () => {};
+    const newSession = async () => {
+      replaceSession();
+      return { cancelled: false };
+    };
+
+    await withPidashControlHarness(
+      async ({ emitPi, sendToPi, frames, registerNewInstance }) => {
+        replaceSession = () => {
+          emitPi("session_shutdown", { reason: "new" });
+          registerNewInstance();
+        };
+        sendToPi({ type: "pidash-command", command: "new-session", requestId: "ns-replaced" });
+        await waitFor(() => frames.some((f) => f.type === "new-session-result" && f.requestId === "ns-replaced"), "new-session-result");
+      },
+      { commandCtx: { newSession } },
     );
   });
 
@@ -305,7 +351,7 @@ describe("pidash WebSocket turn/session control handlers (#1845)", () => {
         assert.equal(res.promptSent, false);
         assert.match(String(res.promptError ?? ""), /provider rate limited/);
       },
-      { ctxExtras: { newSession } },
+      { commandCtx: { newSession } },
     );
   });
 

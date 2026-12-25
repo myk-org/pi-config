@@ -585,6 +585,8 @@ export interface SessionRequestOptions<T = any> {
   requestIdPrefix?: string;
   /** Optional validator/extractor: return undefined to keep waiting for a matching event. */
   match?: (event: any) => T | undefined;
+  /** The answer can come from another session: `/new-session` is answered by the session that replaced this one. */
+  fromAnySession?: boolean;
 }
 
 /** One-shot parameterized session RPC over `piEventHooks` (replaces requestModels/requestEvent/requestOnce). */
@@ -618,7 +620,7 @@ export function requestSessionEvent<T = any>(
     };
 
     const hook = (eventSessionId: string, event: any) => {
-      if (eventSessionId !== opts.sessionId) return;
+      if (eventSessionId !== opts.sessionId && !(opts.fromAnySession && event?.requestId === requestId)) return;
       if (event?.type !== opts.eventType) return;
       if (event?.requestId && event.requestId !== requestId) return;
       if (opts.match) {

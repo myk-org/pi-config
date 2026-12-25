@@ -1083,6 +1083,14 @@ export interface LiveMcpReconnectResult {
 const MCP_SERVER_NAME_INVALID_RE = /[\s\r\n\0]/;
 const DEFAULT_MCP_RECONNECT_TIMEOUT_MS = 25_000;
 const DEFAULT_MCP_RECONNECT_ALL_TIMEOUT_MS = 85_000;
+const COMMAND_CTX_TIMEOUT_MS = 2_000;
+/** Argument of the `/pidash` command that PiDash runs itself, so that no other `/pidash` action is taken for it. */
+const COMMAND_CTX_ARG = "__command-context";
+/** Pi loads the extensions again for a new session: the newest instance leaves its `send` here for the older one. */
+const LIVE_SEND_KEY = Symbol.for("pi-config.pidashLiveSend");
+/** As long as Discord waits for a new session, so a slow reconnect does not lose the answer. */
+const LIVE_SEND_TIMEOUT_MS = 30_000;
+const LIVE_SEND_INTERVAL_MS = 100;
 
 /**
  * Classify a `ctx.ui.notify` call emitted while `/mcp reconnect <serverName>` is running.
@@ -1805,6 +1813,51 @@ export function registerPidash(
 
   // ── Extracted inner functions ──────────────────────────────────────
 
+  /** Set while PiDash waits for the context of its own `/pidash` command. */
+  let captureCmdCtx: ((ctx: any) => void) | null = null;
+  let pendingCmdCtx: Promise<any> | null = null;
+
+  async function requestCommandCtx(): Promise<any> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const captured = await new Promise<any>((resolve) => {
+      captureCmdCtx = resolve;
+      timer = setTimeout(() => resolve(null), COMMAND_CTX_TIMEOUT_MS);
+      timer.unref?.();
+      try {
+        pi.sendUserMessage(`/pidash ${COMMAND_CTX_ARG}`, { deliverAs: "followUp", expandPromptTemplates: true });
+      } catch (e: any) {
+        log.warn("command_ctx_request_failed", { error: e?.message ?? String(e) });
+        resolve(null);
+      }
+    });
+    clearTimeout(timer);
+    captureCmdCtx = null;
+    if (!captured) log.warn("command_ctx_unavailable");
+    return captured ?? firstLiveExtensionCtx(lastCmdCtx, execCtx, client.lastCtx);
+  }
+
+  /**
+   * A live command context, which can open and switch sessions and move in the tree. Pi gives it only to command
+   * handlers, so without one PiDash runs `/pidash` itself; `beforeCommand` then keeps the context and stops there.
+   */
+  async function ensureCommandCtx(): Promise<any> {
+    if (typeof firstLiveExtensionCtx(lastCmdCtx)?.newSession === "function") return lastCmdCtx;
+    pendingCmdCtx ??= requestCommandCtx().finally(() => { pendingCmdCtx = null; });
+    return pendingCmdCtx;
+  }
+
+  /** Send a frame, also when this instance is closed because the session was replaced: then the new one sends it. */
+  async function sendFromLiveInstance(frame: object): Promise<void> {
+    const deadline = Date.now() + LIVE_SEND_TIMEOUT_MS;
+    let attempts = 0;
+    do {
+      attempts++;
+      if (client.send(frame) || (globalThis as any)[LIVE_SEND_KEY]?.(frame)) return;
+      await new Promise((resolve) => setTimeout(resolve, LIVE_SEND_INTERVAL_MS).unref?.());
+    } while (Date.now() < deadline);
+    log.error("live_instance_send_failed", { type: (frame as { type?: string }).type, attempts });
+  }
+
   const listPiCommands = (): Array<{ name: string; description?: string; source?: string }> =>
     (pi as any).getCommands?.() ?? [];
   const slashKind = (text: unknown): SlashText =>
@@ -1921,7 +1974,7 @@ export function registerPidash(
 
         if (parsed.command === "switch-session" && parsed.sessionFile) {
           log.debug(`switch-session: ${parsed.sessionFile}`);
-          const ctx = lastCmdCtx ?? client.lastCtx;
+          const ctx = await ensureCommandCtx();
           if (ctx?.switchSession) {
             try {
               await ctx.switchSession(parsed.sessionFile, {
@@ -2052,7 +2105,7 @@ export function registerPidash(
 
         if (parsed.command === "new-session") {
           const requestId = typeof parsed.requestId === "string" ? parsed.requestId : undefined;
-          const ctx = firstLiveExtensionCtx(lastCmdCtx, execCtx, client.lastCtx);
+          const ctx = await ensureCommandCtx();
           if (ctx?.newSession) {
             let appliedName: string | null = null;
             let appliedModel: string | null = null;
@@ -2135,7 +2188,7 @@ export function registerPidash(
                             void sendPromise.catch((e: any) => {
                               const msg = e?.message || String(e);
                               log.warn(`new-session initial prompt failed asynchronously: ${msg}`);
-                              client.send({ type: "error", error: `Initial prompt failed: ${msg}` });
+                              void sendFromLiveInstance({ type: "error", error: `Initial prompt failed: ${msg}` });
                             });
                           }
                         }
@@ -2156,7 +2209,7 @@ export function registerPidash(
                 promptError,
                 cancelled: result?.cancelled,
               });
-              client.send({
+              await sendFromLiveInstance({
                 type: "new-session-result",
                 ...(requestId ? { requestId } : {}),
                 ok: result?.cancelled !== true,
@@ -2173,7 +2226,7 @@ export function registerPidash(
             } catch (e: any) {
               const errMsg = e?.message || String(e);
               log.warn(`new-session error: ${errMsg}`);
-              client.send({
+              await sendFromLiveInstance({
                 type: "new-session-result",
                 ...(requestId ? { requestId } : {}),
                 ok: false,
@@ -2298,6 +2351,7 @@ export function registerPidash(
             }
           };
           try {
+            await ensureCommandCtx();
             if (lastCmdCtx && !isLiveExtensionCtx(lastCmdCtx)) {
               lastCmdCtx = null;
             }
@@ -2368,6 +2422,7 @@ export function registerPidash(
             }
           };
           try {
+            await ensureCommandCtx();
             if (lastCmdCtx && !isLiveExtensionCtx(lastCmdCtx)) {
               lastCmdCtx = null;
             }
@@ -3311,8 +3366,12 @@ export function registerPidash(
       }
     },
 
-    beforeCommand(_args, ctx) {
+    beforeCommand(args, ctx) {
       lastCmdCtx = ctx;
+      if (args.trim() === COMMAND_CTX_ARG) {
+        captureCmdCtx?.(ctx);
+        return false;
+      }
       // Guard: pidash daemon connections only in TUI mode
       if (ctx.mode !== "tui") {
         if (ctx.hasUI) ctx.ui.notify("pidash is only available in TUI mode.", "info");
@@ -3786,6 +3845,7 @@ export function registerPidash(
 
   /** Handle session_start event — connect or notify session switch. */
   function handleSessionStart(event: any, ctx: any): void {
+    if (!isSubagentChild) (globalThis as any)[LIVE_SEND_KEY] = (frame: object) => client.send(frame);
     sessionNamed = false;
     log.debug("session_start", (event as any)?.reason);
     if (["new", "fork"].includes(event?.reason)) trailTokenSavings = 0;
