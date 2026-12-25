@@ -280,7 +280,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     const dir = makeTempDir("pi-bash-policy-relrm-");
     let prompted = false;
     const relRm = await evaluateBashPolicy({
-      command: "rm -rf build/output",
+      command: "rm -rf ../build/output",
       cwd: dir,
       ui: {
         select: async () => {
@@ -318,7 +318,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
 
   it("keeps real relative recursive rm fail-closed without prompting", async () => {
     const dir = makeTempDir("pi-bash-policy-rm-real-");
-    for (const command of ["rm -rf build/output", "rm -r build", "rm --recursive build"]) {
+    for (const command of ["rm -rf ../build/output", "rm -r ../build", "rm --recursive ../build"]) {
       const res = await evaluateBashPolicy({ command, cwd: dir, ui: null });
       assert.equal(res.action, "block", command);
       assert.match(res.reason, /ABSOLUTE paths/, command);

@@ -332,10 +332,10 @@ describe("Podman peer sandbox spoofing rejection", () => {
     assert.equal(decision.action, "block");
   });
 
-  it("blocks relative rm -rf on host when PI_COMS_CONTAINER_NAME is spoofed", async () => {
+  it("blocks rm -rf on host when PI_COMS_CONTAINER_NAME is spoofed", async () => {
     const { workspace, comsDir } = makeSandboxDirs();
     const decision = await evaluateBashPolicy({
-      command: "rm -rf build",
+      command: "rm -rf /srv/project/build",
       cwd: workspace,
       inContainer: false,
       comsContainerName: VALID_CONTAINER,
@@ -359,7 +359,7 @@ describe("Podman peer sandbox spoofing rejection", () => {
   it("blocks rm -rf inside non-peer container with invalid container name", async () => {
     const { workspace, comsDir } = makeSandboxDirs();
     const decision = await evaluateBashPolicy({
-      command: "rm -rf build",
+      command: "rm -rf /srv/project/build",
       cwd: workspace,
       inContainer: true,
       comsContainerName: "my-dev-container",

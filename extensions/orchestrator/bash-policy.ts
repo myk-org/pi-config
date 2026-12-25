@@ -1915,7 +1915,7 @@ export function unquotedSegments(
 
 /** Builtins and syntax that can set a variable without a visible `NAME=`, or hide the command that does. */
 const HIDDEN_VAR_MUTATION_RE =
-  /\b(?:eval|source|read|mapfile|readarray|getopts|let|unset|declare|typeset|local|export|readonly|select|coproc|IFS)\b|(?:^|[;&|({\n])[ \t]*\.\s|(?:^|[;&|(){\n]|\b(?:do|then|else|elif|if|while|until|exec|command|builtin|env)\s)[ \t]*[$`]/;
+  /(?<![\w./-])(?:eval|source|read|mapfile|readarray|getopts|let|unset|declare|typeset|local|export|readonly|select|coproc|IFS)(?![\w-])|(?:^|[;&|({\n])[ \t]*\.\s|(?:^|[;&|(){\n]|\b(?:do|then|else|elif|if|while|until|exec|command|builtin|env)\s)[ \t]*[$`]/;
 const BASH_MANAGED_VAR_RE =
   /^(?:_|PWD|OLDPWD|S?RANDOM|SECONDS|LINENO|REPLY|HISTCMD|E?UID|PPID|PIPESTATUS|GROUPS|FUNCNAME|EPOCH\w+|BASH\w*)$/;
 
@@ -1932,6 +1932,23 @@ export function isShellVarSetOnce(command: string, name: string): boolean {
   // `-d` is an ordinary flag, but `-vd` / `-ad` attach a variable name to an option.
   const sites = plain.match(new RegExp(`(?<![\\w$/.-]|\\$\\{)${name}(?!\\w)|(?<=\\s)-[A-Za-z]+${name}(?!\\w)`, "g"));
   return sites?.length === 1;
+}
+
+/**
+ * `NAME=$(mktemp [-d] dir/name-XXXXXX.md)` with a literal template. The real name differs from the
+ * template only in the X's, which mktemp fills with letters and digits, so checking where the template
+ * points checks where the file is. Null when the script could give `mktemp` another meaning, and when it
+ * removes `$NAME/...`: a failed mktemp leaves NAME empty, which makes that a path below `/`.
+ */
+export function mktempAssignment(script: string, start: number): { name: string; template: string; quoted: boolean } | null {
+  const re =
+    /\s*([A-Za-z_]\w*)=("?)\$\(\s*mktemp(?:\s+-[dq]+)*\s+(["']?)([\w./~@%+,:][\w./~@%+,:-]*X{3,}[\w.-]*)\3\s*\)\2(?=[ \t]*(?:[\n;]|&&|$))/y;
+  re.lastIndex = start;
+  const m = re.exec(script);
+  if (!m || /(?:^|\/)\.\.(?:\/|$)/.test(m[4]!)) return null;
+  if (/\bmktemp\s*\(|\bfunction\s+mktemp\b|\b(?:alias|eval|source|hash|enable|PATH)\b|(?:^|[\s;&|(])\.\s/.test(script)) return null;
+  if (new RegExp(`\\b(?:rm|find|mv|chmod|chown|rsync)\\b[^\\n;|&]*\\$\\{?${m[1]}\\}?["']?/`).test(script)) return null;
+  return { name: m[1]!, template: m[4]!, quoted: m[2] !== "" };
 }
 
 /** The target of a `cd` at the start of a segment, honouring quoting and `~`. */
@@ -8831,6 +8848,60 @@ export function relativeRecursiveRmTarget(
     return t;
   }
   return null;
+}
+
+/**
+ * `rm -rf build` as `rm -rf /cwd/build`, the form an approval can bind to. Only for a plain path below
+ * `cwd`, in a command that stays in `cwd`; anything else comes back as it was and is blocked with advice.
+ */
+export function withAbsoluteRmTargets(command: string, cwd: string): string {
+  const plainPath = /^\/[\w.@%+,:/-]*$/;
+  // Every part is a real name: rm refuses `./`, but it would delete the same folder as `/cwd/`.
+  const plainRelative = /^(?:\.\/)?(?:(?!\.{1,2}(?:\/|$))[\w.@%+,:-]+(?:\/(?=[\w.])|\/?$))+$/;
+  if (!RM_PATTERN.test(command) || !plainPath.test(cwd) || /\b(?:cd|pushd|popd|eval|chroot|unshare)\b/.test(command)) return command;
+  const outsideHeredocs = stripHeredocBodiesPreservingOpeners(command).stripped;
+  const once = (text: string, part: string) => text.split(part).length === 2;
+  let result = command;
+  for (const stmt of splitBashStatementsForClassification(outsideHeredocs)) {
+    if (!/^rm\s/.test(stmt) || relativeRecursiveRmTarget(stmt) === null || !once(outsideHeredocs, stmt) || !once(result, stmt)) continue;
+    const targets = parseRmPathTokens(stmt) ?? [];
+    if (!targets.every((t) => plainPath.test(t.value) || plainRelative.test(t.value))) continue;
+    let fixed = stmt;
+    for (const { value } of targets) {
+      if (value.startsWith("/")) continue;
+      const word = new RegExp(`(?<=\\s)(["']?)${value.replace(/[.+]/g, "\\$&")}\\1(?=\\s|$)`, "g");
+      if (fixed.match(word)?.length !== 1) { fixed = stmt; break; }
+      fixed = fixed.replace(word, () => `${cwd.replace(/\/$/, "")}/${value.replace(/^\.\//, "")}`);
+    }
+    result = result.replace(stmt, () => fixed);
+  }
+  return result;
+}
+
+/**
+ * The text the danger check reads: `rm -rf "$T"`, also inside `trap '…' EXIT`, with the path that `mktemp`
+ * gave to T. Only when T is certainly set by then. The command that runs keeps the variable.
+ */
+export function withMktempPaths(command: string, cwd: string): string {
+  if (!RM_PATTERN.test(command) || !command.includes("mktemp")) return command;
+  const script = stripHeredocBodiesPreservingOpeners(command).stripped;
+  let result = command;
+  for (const seg of unquotedSegments(script, { doubleQuoteEscapes: true, preserveCommandSubstitutions: true })) {
+    const temp = mktempAssignment(script, seg.start);
+    if (!temp || seg.depth > 0 || seg.conditional || seg.backgrounded || !isShellVarSetOnce(script, temp.name)) continue;
+    if (/\b(?:if|case|while|until|for|select|function)\b|[{(]|[&|\\]\s*$/.test(script.slice(0, seg.start))) continue;
+    const path = resolve(cwd, temp.template);
+    if (!/^\/[\w.@%+,:/-]+$/.test(path)) continue;
+    const rm = `(rm\\s+-[rf]+\\s+)"\\$(?:${temp.name}|\\{${temp.name}\\})"`;
+    const after = result.indexOf(temp.name) + 1;
+    result =
+      result.slice(0, after) +
+      result
+        .slice(after)
+        .replace(new RegExp(`(?<=\\n|[;&]\\s)trap\\s+'${rm}'(?:\\s+(?:EXIT|INT|TERM))+(?=\\s*(?:[\\n;&]|$))`, "g"), (_all, head: string) => head + path)
+        .replace(new RegExp(`(?<=\\n|[;&]\\s)${rm}(?=\\s*(?:[\\n;&]|$))`, "g"), (_all, head: string) => head + path);
+  }
+  return result;
 }
 
 /**
@@ -15824,7 +15895,8 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
           .filter((h) => h.openerOffset >= seg.start && h.openerOffset < segEnd)
           .map((h) => h.body);
 
-        const rawTokens = tokenize(seg.text);
+        const tempFile = mktempAssignment(withoutQuotedHeredocs, seg.start);
+        const rawTokens = tempFile ? [`${tempFile.name}=${tempFile.template}`] : tokenize(seg.text);
         if (rawTokens.length === 0) {
           if (
             hmacKeyRe.test(collapseFragments(seg.text)) ||
@@ -15896,17 +15968,20 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
         }
 
         const isPlainTopLevelAssignment =
-          seg.depth === 0 &&
+          // An unquoted `$(` counts as one level.
+          seg.depth === (tempFile && !tempFile.quoted ? 1 : 0) &&
           !seg.conditional &&
           !seg.backgrounded &&
           rawTokens.every((tok) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) &&
           !/\b(?:if|case|while|until|for|select)\b|[{]|[&|\\]\s*$/.test(prefixBeforeSeg);
+        // A quoted heredoc body is data: it can't set a variable of this shell without `source` or
+        // `eval` outside of it.
         if (isPlainTopLevelAssignment) {
           for (const tok of rawTokens) {
             const eq = tok.indexOf("=");
             const name = tok.slice(0, eq);
             const val = expandShellVars(tok.slice(eq + 1), provenVars);
-            if (isStaticPath(val) && isShellVarSetOnce(script, name)) provenVars.set(name, val);
+            if (isStaticPath(val) && isShellVarSetOnce(withoutQuotedHeredocs, name)) provenVars.set(name, val);
           }
         }
 
@@ -16300,6 +16375,13 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
     }
   }
 
+  const absoluteRm = withAbsoluteRmTargets(cmdRef.current, input.cwd);
+  if (absoluteRm !== cmdRef.current) {
+    cmdRef.current = absoluteRm;
+    cmdRef.modified = true;
+    enfLog.info("recursive_rm_made_absolute");
+  }
+
   // Block memory writes from specialist agents — only orchestrator can write.
   if (isSubagentChild && /\bmyk-pi-tools\b.*\bmemory\s+(add|delete)\b/.test(command)) {
     return {
@@ -16516,7 +16598,8 @@ export async function evaluateBashStageBStatic(
   }
 
   const dangerCheck = await checkDangerousCommands(
-    input.command,
+    // Stage A already put this form into the command that runs.
+    withMktempPaths(withAbsoluteRmTargets(input.command, input.cwd), input.cwd),
     input.cwd,
     stageA.sessionId,
     input.ui,

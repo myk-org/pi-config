@@ -2026,11 +2026,11 @@ describe("dangerous command allowlist — gate level (#949 / #963 / #1664 / #166
 
   it("blocks relative, wrapped, variable, glob, quoted-tilde, and traversal recursive rm with rewrite guidance (#963)", async () => {
     const blocked: [string, RegExp?][] = [
-      ["rm -rf build", /rm -rf \/.*\/build/],
+      ["rm -rf ../build"],
       ["sudo rm -rf rel/dir"],
       ["rm -rf $TMPDIR/x"],
       ["rm -rf *"],
-      ["rm -fr cache"],
+      ["rm -fr ../cache"],
       ["rm -rf '~/build'"],
       ['rm -rf "~/build"'],
       ["rm -rf /home/$USER/build", /LITERAL full path/],
@@ -2043,13 +2043,10 @@ describe("dangerous command allowlist — gate level (#949 / #963 / #1664 / #166
       ['rm -rf "/home/$USER/build"'],
       ["env --ignore-environment rm -rf build"],
       ['rm -rf "My Dir"'],
-      ["rm -rf find"],
       ["env -- rm -rf ./victim"],
       ["sudo -- rm -rf victim"],
       ["cd /tmp && rm -rf leftover", /rm -rf \/tmp\/leftover/],
-      ["rm -rf .pi/tmp/x"],
     ];
-    mkdirSync(join(cwd, ".pi", "tmp", "x"), { recursive: true });
     for (const [cmd, extraPattern] of blocked) {
       promptCalls.length = 0;
       const res = await runBash(cmd);
@@ -2060,10 +2057,11 @@ describe("dangerous command allowlist — gate level (#949 / #963 / #1664 / #166
     }
   });
 
-  it("keeps silent .pi/tmp exemption for absolute and PROJECT_TMP_DIR subpaths (#963)", async () => {
+  it("keeps silent .pi/tmp exemption for absolute, relative and PROJECT_TMP_DIR subpaths (#963)", async () => {
     mkdirSync(join(cwd, ".pi", "tmp", "sub"), { recursive: true });
     for (const cmd of [
       `rm -rf ${join(cwd, ".pi", "tmp", "sub")}`,
+      "rm -rf .pi/tmp/sub",
       "rm -rf ${PROJECT_TMP_DIR}/sub",
       'rm -rf "${PROJECT_TMP_DIR}/sub"',
     ]) {
