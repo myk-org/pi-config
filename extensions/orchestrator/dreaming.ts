@@ -25,11 +25,12 @@ import {
 
 const log = createLogger("dreaming");
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { getInternalOpsProvider } from "./async-capability.js";
-import { getSetting } from "./project-settings.js";
+import { getSetting, nearestRealPath } from "./project-settings.js";
 import { discoverAgents } from "./agents.js";
 import { ICON_DREAM } from "./icons.js";
 import { setSlot } from "./status-bar.js";
@@ -124,6 +125,15 @@ function readTailUtf8Bounded(filePath: string, maxBytes: number): { text: string
   } finally {
     fs.closeSync(fd);
   }
+}
+
+/** A folder that will not come back: the system temp folder or `.pi/tmp`. Its memory helps nobody. */
+export function isThrowawayFolder(cwd: string): boolean {
+  const real = `${nearestRealPath(cwd)}${path.sep}`;
+  return (
+    real.includes(`${path.sep}.pi${path.sep}tmp${path.sep}`) ||
+    [os.tmpdir(), "/tmp", "/var/tmp"].some((dir) => real.startsWith(`${nearestRealPath(dir)}${path.sep}`))
+  );
 }
 
 /** Return true when a session file's bounded tail contains any JSONL record timestamped strictly after `watermarkMs`. */
@@ -727,7 +737,7 @@ export function registerDreaming(
       onComplete?: (result?: { text: string; isError: boolean }) => void;
     },
   ) => { id: string; error?: string },
-  opts?: { decisionOpts?: DecisionCallOptions },
+  opts?: { decisionOpts?: DecisionCallOptions; isThrowaway?: (cwd: string) => boolean },
 ): void {
   // Only the orchestrator (top-level pi) runs dreaming — skip in subagent children and supervised COMS peers
   if (isHeadlessChildSession()) return;
@@ -739,7 +749,7 @@ export function registerDreaming(
 
   function isAutoDreamEnabled(cwd: string): boolean {
     if (enabledOverride !== null) return enabledOverride;
-    return Boolean(getSetting(cwd, "dream_auto_enable"));
+    return Boolean(getSetting(cwd, "dream_auto_enable")) && !(opts?.isThrowaway ?? isThrowawayFolder)(cwd);
   }
 
   let dreamInFlight = false;

@@ -24,6 +24,9 @@ You should care because it changes what the agent remembers without requiring co
 | Session quit | `session_shutdown` hook | Runs one final pass, but only on `quit` — skipped for `new`/`fork`/`resume`/`reload` and in `print`/`json` mode. |
 | Rebuild timer | Rebuild worker | Re-scores topic files every 30 minutes, while auto-dreaming is enabled. |
 
+Automatic runs skip throwaway folders: the system temp folder and `.pi/tmp`. A manual run still works there, and `memory_dream(action="auto_on")` turns automatic
+runs on for the session.
+
 ### End-to-End Flow
 
 1. Pi decides whether a dream pass can run in the current session. A pass already in flight blocks any new one.
