@@ -16,9 +16,9 @@ export const BACKGROUND_COMMAND_TOOL = "background_command";
 /** The end of the output says how a command finished. Leaves room in MAX_OUTPUT_CHARS for the lines around it. */
 const RESULT_TAIL_CHARS = 2_400;
 const PARENT_CHECK_MS = 5_000;
-/** A line longer than this is passed on in parts; the end stays back, so a secret is not cut in two. */
-const MAX_HELD_LINE_CHARS = 64 * 1024;
-const HELD_BACK_CHARS = 1024;
+/** With redaction on, the views get only the end of what is held, so the cut never shows half a secret. */
+const MAX_HELD_CHARS = 1024 * 1024;
+const MAX_REDACTED_VIEW_CHARS = 64 * 1024;
 
 /** A `background_command` call as the `bash` call it is, so every bash check applies to it. */
 export function asBashCall<T>(event: T): T {
@@ -34,35 +34,6 @@ export function formatCommandResult(outcome: { exitCode: number | null; tail: st
   return `${status}${cut}\n\n${shown.trim() || "(no output)"}`;
 }
 
-/** Redacts streamed text by whole lines: a chunk can end in the middle of a secret. */
-export function redactLines(redact: (text: string) => string, emit: (text: string) => void): { add: (text: string) => void; end: () => void } {
-  let held = "";
-  const send = (length: number) => {
-    const text = held.slice(0, length);
-    held = held.slice(length);
-    if (text) emit(text);
-  };
-  return {
-    add(text) {
-      held += text;
-      const lineEnd = Math.max(held.lastIndexOf("\n"), held.lastIndexOf("\r")) + 1;
-      if (lineEnd > 0) {
-        const lines = redact(held.slice(0, lineEnd));
-        held = lines + held.slice(lineEnd);
-        send(lines.length);
-      }
-      if (held.length > MAX_HELD_LINE_CHARS) {
-        held = redact(held);
-        send(held.length - HELD_BACK_CHARS);
-      }
-    },
-    end() {
-      held = redact(held);
-      send(held.length);
-    },
-  };
-}
-
 export interface ShellCommandRun {
   command: string;
   cwd: string;
@@ -72,7 +43,7 @@ export interface ShellCommandRun {
   parentPid?: number;
   onSpawn: (pid: number) => void;
   onText: (text: string) => void;
-  /** Applied to everything but the output file. */
+  /** Applied to everything but the output file. Output is then shown when the command ends: a secret can span lines. */
   redact?: (text: string) => string;
 }
 
@@ -93,16 +64,17 @@ export function runShellCommand(
     file.on("error", () => {}); // The tail below still reaches the session.
     let tail = "";
     let totalChars = 0;
+    let held = "";
     const show = (text: string) => {
-      totalChars += text.length;
       tail = (tail + text).slice(-RESULT_TAIL_CHARS);
       run.onText(text);
     };
-    const shown = run.redact ? redactLines(run.redact, show) : { add: show, end() {} };
     const add = (text: string) => {
       if (!text) return;
       file.write(text);
-      shown.add(text);
+      totalChars += text.length;
+      if (run.redact) held = (held + text).slice(-MAX_HELD_CHARS);
+      else show(text);
     };
     // Its own process group, so a pipeline stops together with its shell.
     const child = deps.spawn("bash", ["-c", run.command], { cwd: run.cwd, env: process.env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
@@ -123,7 +95,7 @@ export function runShellCommand(
       done = true;
       clearInterval(parentCheck);
       if (stopping) killGroup("SIGKILL"); // The shell ended; a process it started may not have.
-      shown.end();
+      if (run.redact && held) show(run.redact(held).slice(-MAX_REDACTED_VIEW_CHARS));
       const output = formatCommandResult({ exitCode, tail, totalChars, outputPath: run.outputPath });
       file.end(() => resolve({ exitCode, output }));
       if (file.destroyed) resolve({ exitCode, output });

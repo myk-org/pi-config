@@ -29,8 +29,8 @@ function start(options: { parentAlive?: () => boolean; redact?: (text: string) =
   return { child, result, calls, signals, texts, log: () => log };
 }
 
-async function run(chunks: Buffer[], code: number | null, redact?: (text: string) => string) {
-  const job = start({ redact });
+async function run(chunks: Buffer[], code: number | null) {
+  const job = start();
   for (const chunk of chunks) job.child.stdout.emit("data", chunk);
   job.child.emit("close", code);
   return { ...job, ...(await job.result) };
@@ -61,15 +61,15 @@ describe("runShellCommand", () => {
     assert.match(res.output, /^Stopped by a signal/);
   });
 
-  it("redacts a secret that arrives in two chunks, and keeps it out of the live views and the result", async () => {
-    const redact = (text: string) => text.replaceAll("hunter2", "[SECRET]");
-    const res = await run([Buffer.from("ok\npassword: hun"), Buffer.from("ter2\nlast hunter2")], 0, redact);
-    assert.equal(res.texts.join(""), "ok\npassword: [SECRET]\nlast [SECRET]");
-    assert.equal(res.texts[0], "ok\n", "a finished line is shown at once");
-    assert.doesNotMatch(res.output, /hunter2/);
-
-    const long = await run([Buffer.from(`${"x".repeat(70_000)}hun`), Buffer.from("ter2")], 0, redact);
-    assert.doesNotMatch(long.texts.join(""), /hun/, "a very long line is not cut inside a secret");
+  it("keeps a secret that spans lines and chunks out of the live views and the result", async () => {
+    const secret = `-----BEGIN KEY-----\n${"k".repeat(3000)}\n-----END KEY-----`;
+    const job = start({ redact: (text) => text.replaceAll(secret, "[SECRET]") });
+    for (const part of ["ok\n", secret.slice(0, 2500), secret.slice(2500), "\ndone"]) job.child.stdout.emit("data", Buffer.from(part));
+    assert.deepEqual(job.texts, [], "nothing is shown before all of it can be checked");
+    job.child.emit("close", 0);
+    assert.equal((await job.result).output, `Exit code: 0\nLast 16 of ${secret.length + 8} characters. Full output: ${OUTPUT_PATH}\n\nok\n[SECRET]\ndone`);
+    assert.equal(job.texts.join(""), "ok\n[SECRET]\ndone");
+    assert.ok(job.log().includes(secret), "the private file keeps the real output");
   });
 
   it("stops the whole process group when Pi is gone, also when the command ignores SIGTERM", async () => {
