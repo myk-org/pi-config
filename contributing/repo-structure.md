@@ -321,8 +321,7 @@ pi-config/
 │   ├── pidash-discord.ts            # Standalone/embedded Discord bot entry point consuming `pi-ws-server` directly (#1894)
 │   ├── pidash-api.ts                # Loopback-only read-only HTTP JSON /api/* surface for pidash (16 endpoints incl. /api/discord + /api/podman-build-status)
 │   ├── pidiff-server.ts             # Thin browser UI server consuming `pi-ws-server` `/ws/client` (`diff.*` RPCs & `diff.changed` events; `/ws/browser` only) (#1892)
-│   ├── pidiff-git-diff.ts           # Batched git cat-file blob reader, diff status parser, and worktree list parser
-│   ├── pidiff-git-ignore.ts         # Chokidar gitignore filter (top-level dirs vs nested prefixes)
+│   ├── pidiff-git-diff.ts           # Checkout matcher (worktrees, verified Podman sandboxes) and request-diffs validation for pidiff-server
 │   ├── statuspage/                  # Built-in general-purpose 2-layer Status Page (Python stdlib + Node SSR)
 │   │   ├── network_mounts.py        # Zero-blocking `/proc/mounts` network-FS detector & non-blocking TCP/subprocess reachability guard
 │   │   ├── statuspage.py            # 2-layer PR & work status generator (Universal Core + composable gates)

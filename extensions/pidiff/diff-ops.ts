@@ -8,8 +8,10 @@
 
 import { execFile } from "node:child_process";
 import * as fs from "node:fs";
+import { createRequire } from "node:module";
 import * as path from "node:path";
 import { createLogger } from "../shared/logger.js";
+import type * as PodmanPeerSpecModule from "../shared/podman-peer-spec.cjs";
 import type { WsHubRpcHandler } from "../shared/ws-hub-client.js";
 
 const log = createLogger("pidiff-ops");
@@ -24,9 +26,11 @@ const MAX_TOTAL_INLINE_BYTES = 6 * 1024 * 1024;
 const MAX_SINGLE_RPC_FILE_BYTES = 6 * 1024 * 1024;
 
 const DEFAULT_BASE_BRANCH_NAMES = new Set(["main", "master", "develop"]);
+const _require = createRequire(import.meta.url);
 const GIT_LOG_FORMAT = "%H%x01%h%x01%s%x01%ai";
 
-const SAFE_GIT_FLAGS = [
+/** Hardened git flags preventing repo `.git/config` from executing commands. */
+export const SAFE_GIT_FLAGS = [
   "-c", "core.fsmonitor=false",
   "-c", "core.hooksPath=/dev/null",
   "-c", "core.sshCommand=false",
@@ -149,7 +153,7 @@ function normalizeFsPath(p: string): string {
   }
 }
 
-function buildSafeGitEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+export function buildSafeGitEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...baseEnv };
   delete env.GIT_CONFIG_COUNT;
   delete env.GIT_CONFIG_PARAMETERS;
@@ -280,13 +284,30 @@ async function collectRepoDriverDisableFlags(cwd: string): Promise<string[]> {
   return flags;
 }
 
-async function gitExecAsync(args: readonly string[], cwd: string): Promise<string> {
-  const driverFlags = await collectRepoDriverDisableFlags(cwd);
-  const stdout = await execGitUtf8([...SAFE_GIT_FLAGS, ...driverFlags, ...args], cwd, {
+/** The user's global gitignore. Safe git calls run without the global git config that names it. */
+async function globalGitignoreFlags(): Promise<string[]> {
+  const spec = _require("../shared/podman-peer-spec.cjs") as typeof PodmanPeerSpecModule;
+  const file = await spec.resolveHostGlobalGitignoreAsync({ logger: log });
+  if (!file || !path.isAbsolute(file) || /[\x00-\x1f\x7f]/.test(file)) return [];
+  return ["-c", `core.excludesFile=${file}`];
+}
+
+/** Hardened git argv: static flags, the global gitignore, and repo-declared drivers switched off. */
+export async function buildSafeGitArgs(cwd: string, args: readonly string[]): Promise<string[]> {
+  const [ignoreFlags, driverFlags] = await Promise.all([globalGitignoreFlags(), collectRepoDriverDisableFlags(cwd)]);
+  return [...SAFE_GIT_FLAGS, ...ignoreFlags, ...driverFlags, ...args];
+}
+
+/** Git output as is. Use with `-z`: without it git quotes file names that are not plain ASCII. */
+async function gitExecRaw(args: readonly string[], cwd: string): Promise<string> {
+  return execGitUtf8(await buildSafeGitArgs(cwd, args), cwd, {
     timeout: GIT_TIMEOUT_MS,
     maxBuffer: 10 * 1024 * 1024,
   });
-  return stdout.trim();
+}
+
+async function gitExecAsync(args: readonly string[], cwd: string): Promise<string> {
+  return (await gitExecRaw(args, cwd)).trim();
 }
 
 export function sanitizeCommitRef(ref: unknown): string | null {
@@ -297,17 +318,19 @@ export function sanitizeCommitRef(ref: unknown): string | null {
   return trimmed;
 }
 
-function parseDiffEntries(raw: string): Array<{ name: string; oldName: string; status: PeerFileContentsData["status"] }> {
+/** Parse `git diff --name-status -z`: status, name, and for renames and copies a second name. */
+export function parseDiffEntries(
+  raw: string,
+): Array<{ name: string; oldName: string; status: PeerFileContentsData["status"] }> {
   const entries: Array<{ name: string; oldName: string; status: PeerFileContentsData["status"] }> = [];
-  for (const line of raw.split("\n")) {
-    if (!line) continue;
-    const parts = line.split("\t");
-    if (parts.length < 2 || !parts[0]) continue;
-    const statusChar = parts[0][0];
-    const name = parts.length > 2 ? parts[2] : parts[1];
-    const oldName = parts.length > 2 ? parts[1] : name;
+  const fields = raw.split("\0");
+  for (let i = 0; i + 1 < fields.length; ) {
+    const statusChar = fields[i++][0];
+    const oldName = fields[i++];
+    const name = statusChar === "R" || statusChar === "C" ? fields[i++] : oldName;
+    if (!name) break;
     let status: PeerFileContentsData["status"] = "modified";
-    if (statusChar === "A") status = "added";
+    if (statusChar === "A" || statusChar === "C") status = "added";
     else if (statusChar === "D") status = "deleted";
     else if (statusChar === "R") status = "renamed";
     entries.push({ name, oldName, status });
@@ -315,7 +338,7 @@ function parseDiffEntries(raw: string): Array<{ name: string; oldName: string; s
   return entries;
 }
 
-function parseCatFileBatch(specs: readonly string[], output: Buffer): { blobs: Map<string, string>; nonBlobSpecs: string[] } {
+export function parseCatFileBatch(specs: readonly string[], output: Buffer): { blobs: Map<string, string>; nonBlobSpecs: string[] } {
   const blobs = new Map<string, string>();
   const nonBlobSpecs: string[] = [];
   let offset = 0;
@@ -345,7 +368,7 @@ function parseCatFileBatch(specs: readonly string[], output: Buffer): { blobs: M
   return { blobs, nonBlobSpecs };
 }
 
-async function batchReadGitObjects(cwd: string, specs: readonly string[]): Promise<Map<string, string>> {
+export async function batchReadGitObjects(cwd: string, specs: readonly string[]): Promise<Map<string, string>> {
   if (specs.length === 0) return new Map();
 
   const batchable: string[] = [];
@@ -359,13 +382,13 @@ async function batchReadGitObjects(cwd: string, specs: readonly string[]): Promi
   }
 
   const results = new Map<string, string>();
-  const driverFlags = await collectRepoDriverDisableFlags(cwd);
+  const safeArgs = await buildSafeGitArgs(cwd, []);
   const safeEnv = buildSafeGitEnv();
 
   const runShowFallback = async (targetSpecs: readonly string[]) => {
     for (const spec of targetSpecs) {
       try {
-        const content = await execGitUtf8([...SAFE_GIT_FLAGS, ...driverFlags, "show", spec], cwd, {
+        const content = await execGitUtf8([...safeArgs, "show", spec], cwd, {
           timeout: GIT_TIMEOUT_MS,
           env: safeEnv,
           maxBuffer: 5 * 1024 * 1024,
@@ -380,7 +403,7 @@ async function batchReadGitObjects(cwd: string, specs: readonly string[]): Promi
   if (batchable.length > 0) {
     try {
       const output = await execGitBufferWithStdin(
-        [...SAFE_GIT_FLAGS, ...driverFlags, "cat-file", "--batch"],
+        [...safeArgs, "cat-file", "--batch"],
         cwd,
         `${batchable.join("\n")}\n`,
         {
@@ -402,7 +425,7 @@ async function batchReadGitObjects(cwd: string, specs: readonly string[]): Promi
   return results;
 }
 
-function readWorkspaceFileSafelyDetailed(
+export function readWorkspaceFileSafelyDetailed(
   workspaceRoot: string,
   relFile: string,
 ): { ok: true; content: string } | { ok: false; reason: WorkspaceFileUnavailableReason } {
@@ -472,7 +495,7 @@ function readWorkspaceFileSafelyDetailed(
   }
 }
 
-function parseWorktreeList(raw: string): PeerWorktreeInfo[] {
+export function parseWorktreeList(raw: string): PeerWorktreeInfo[] {
   const worktrees: PeerWorktreeInfo[] = [];
   let current: Partial<PeerWorktreeInfo> = {};
   const pushIfValid = () => {
@@ -530,7 +553,7 @@ async function getHead(cwd: string): Promise<string> {
   }
 }
 
-async function resolveDefaultBaseBranch(cwd: string): Promise<string> {
+export async function resolveDefaultBaseBranch(cwd: string): Promise<string> {
   const currentBranch = await getBranch(cwd);
   try {
     const ref = await gitExecAsync(["symbolic-ref", "refs/remotes/origin/HEAD"], cwd);
@@ -555,7 +578,7 @@ async function resolveDefaultBaseBranch(cwd: string): Promise<string> {
   return "";
 }
 
-function parseGitLog(raw: string): PeerGitLogEntry[] {
+export function parseGitLog(raw: string): PeerGitLogEntry[] {
   if (!raw) return [];
   const commits: PeerGitLogEntry[] = [];
   for (const record of raw.split("\0")) {
@@ -587,6 +610,15 @@ async function readGitLog(cwd: string, count = 30, defaultBranch?: string): Prom
   }
 }
 
+/** Top folder of the checkout. File names in a diff are relative to it, also when the session runs in a subfolder. */
+async function getCheckoutRoot(cwd: string): Promise<string> {
+  try {
+    return (await gitExecRaw(["rev-parse", "--show-toplevel"], cwd)).replace(/\r?\n$/, "") || cwd;
+  } catch {
+    return cwd;
+  }
+}
+
 /**
  * Validate `requestedWorktreePath` strictly against the peer's own `sessionCwd`
  * and its own git worktree list so a caller cannot read arbitrary paths.
@@ -596,12 +628,12 @@ async function resolveAllowedTargetCwd(
   requestedWorktreePath?: unknown,
 ): Promise<{ targetCwd: string; displayCwd: string }> {
   if (typeof requestedWorktreePath !== "string" || !requestedWorktreePath.trim()) {
-    return { targetCwd: sessionCwd, displayCwd: sessionCwd };
+    return { targetCwd: await getCheckoutRoot(sessionCwd), displayCwd: sessionCwd };
   }
   const canonicalSession = normalizeFsPath(sessionCwd);
   const canonicalReq = normalizeFsPath(requestedWorktreePath);
   if (canonicalReq === canonicalSession) {
-    return { targetCwd: sessionCwd, displayCwd: requestedWorktreePath };
+    return { targetCwd: await getCheckoutRoot(sessionCwd), displayCwd: requestedWorktreePath };
   }
   const worktrees = await getRawWorktrees(sessionCwd);
   for (const wt of worktrees) {
@@ -617,8 +649,8 @@ async function readChangedFilesBetweenRefs(cwd: string, baseRef: string, headRef
   const to = sanitizeCommitRef(headRef);
   if (!from || !to) return [];
   try {
-    const raw = await gitExecAsync(
-      ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--name-status", from, to, "--"],
+    const raw = await gitExecRaw(
+      ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--name-status", "-z", from, to, "--"],
       cwd,
     );
     if (!raw) return [];
@@ -646,8 +678,8 @@ async function readChangedFilesBetweenRefs(cwd: string, baseRef: string, headRef
 
 async function readStagedFiles(cwd: string): Promise<PeerFileContentsData[]> {
   try {
-    const raw = await gitExecAsync(
-      ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--name-status", "--staged"],
+    const raw = await gitExecRaw(
+      ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--name-status", "-z", "--staged"],
       cwd,
     );
     if (!raw) return [];
@@ -674,8 +706,8 @@ async function readStagedFiles(cwd: string): Promise<PeerFileContentsData[]> {
 async function readUnstagedFiles(cwd: string): Promise<PeerFileContentsData[]> {
   const unstaged: PeerFileContentsData[] = [];
   try {
-    const raw = await gitExecAsync(
-      ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--name-status"],
+    const raw = await gitExecRaw(
+      ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--name-status", "-z"],
       cwd,
     );
     if (raw) {
@@ -718,9 +750,9 @@ async function readUnstagedFiles(cwd: string): Promise<PeerFileContentsData[]> {
         });
       }
     }
-    const untrackedRaw = await gitExecAsync(["ls-files", "--others", "--exclude-standard"], cwd);
+    const untrackedRaw = await gitExecRaw(["ls-files", "--others", "--exclude-standard", "-z"], cwd);
     if (untrackedRaw) {
-      for (const file of untrackedRaw.split("\n").filter(Boolean)) {
+      for (const file of untrackedRaw.split("\0").filter(Boolean)) {
         const readRes = readWorkspaceFileSafelyDetailed(cwd, file);
         if (readRes.ok) {
           unstaged.push({ name: file, oldContents: "", newContents: readRes.content, status: "added" });

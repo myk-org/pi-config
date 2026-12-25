@@ -8,14 +8,13 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { buildSafeGitArgs, buildSafeGitEnv, executeDiffChanges } from "../../../extensions/pidiff/diff-ops.ts";
 import {
-  buildSafeGitArgs,
-  buildSafeGitEnv,
   resetHostGlobalGitignoreCache,
   resolveHostGlobalGitignore,
   resolveHostGlobalGitignoreAsync,
   setHostGlobalGitignoreOverride,
-} from "../../../scripts/pidiff-git-diff.ts";
+} from "../../../scripts/podman-peer-image.mjs";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
@@ -262,81 +261,54 @@ describe("pidiff safe git args with global gitignore (#1566)", () => {
     assert.equal(env.GIT_CONFIG_VALUE_0, undefined);
   });
 
-  it("appends -c core.excludesFile in buildSafeGitArgs when global gitignore is configured", () => {
-    const dir = makeTempDir("pidiff-args-sync-");
+  it("names the global gitignore in the git arguments only when there is one", async () => {
+    const dir = makeTempDir("pidiff-args-");
     try {
       initGitRepo(dir);
       const ignoreFile = join(dir, "global.ignore");
-      writeFileSync(ignoreFile, ".pi/\n");
       setHostGlobalGitignoreOverride(ignoreFile);
-      const args = buildSafeGitArgs("git", dir, ["status", "--porcelain"]);
-      const idx = args.indexOf(`core.excludesFile=${ignoreFile}`);
-      assert.ok(idx > 0);
-      assert.equal(args[idx - 1], "-c");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("omits -c core.excludesFile when no global gitignore file exists", () => {
-    const dir = makeTempDir("pidiff-args-none-");
-    try {
-      initGitRepo(dir);
+      const args = await buildSafeGitArgs(dir, ["status"]);
+      assert.equal(args[args.indexOf(`core.excludesFile=${ignoreFile}`) - 1], "-c");
       setHostGlobalGitignoreOverride(null);
-      const args = buildSafeGitArgs("git", dir, ["status", "--porcelain"]);
-      assert.equal(args.some((a) => a.startsWith("core.excludesFile=")), false);
+      assert.equal((await buildSafeGitArgs(dir, ["status"])).some((a) => a.startsWith("core.excludesFile=")), false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("excludes globally ignored paths from git status while keeping GIT_CONFIG_GLOBAL=/dev/null", () => {
-    const tmp = makeTempDir("pidiff-status-");
+  it("shows changed and new files with any name, from a subfolder too, except globally ignored ones", async () => {
+    const tmp = makeTempDir("pidiff-untracked-");
     try {
-      const repo = join(tmp, "repo");
+      const repo = join(tmp, "repo ");
       const ignoreFile = join(tmp, "global.ignore");
       initGitRepo(repo);
-      writeFileSync(ignoreFile, ".pi/\n.dev/\n");
-      mkdirSync(join(repo, ".pi"), { recursive: true });
-      writeFileSync(join(repo, ".pi", "state.json"), "{}\n");
-      mkdirSync(join(repo, ".dev"), { recursive: true });
+      const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "ignore", env: isolatedGitEnv() });
+      git("checkout", "-b", "feature");
+      writeFileSync(join(repo, "café.txt"), "old\n");
+      writeFileSync(join(repo, "naïve.txt"), "old\n");
+      git("add", ".");
+      git("commit", "-m", "accents");
+      writeFileSync(join(repo, "café.txt"), "worktree\n");
+      writeFileSync(join(repo, "naïve.txt"), "index\n");
+      git("add", "naïve.txt");
+      writeFileSync(ignoreFile, ".dev/\n");
+      mkdirSync(join(repo, ".dev"));
       writeFileSync(join(repo, ".dev", "scratch.txt"), "x\n");
+      mkdirSync(join(repo, "sub"));
+      writeFileSync(join(repo, "sub", "né w.ts"), "new\n");
+      writeFileSync(join(repo, "README.md"), "changed\n");
       setHostGlobalGitignoreOverride(ignoreFile);
 
-      const safeEnv = buildSafeGitEnv(createIsolatedEnv(tmp));
-      assert.equal(safeEnv.GIT_CONFIG_GLOBAL, "/dev/null");
-      const status = execFileSync(
-        "git",
-        buildSafeGitArgs("git", repo, ["status", "--porcelain", "--ignore-submodules=all"]),
-        { cwd: repo, encoding: "utf-8", env: safeEnv },
-      ).trim();
-      assert.equal(status, "");
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("surfaces real untracked files in git ls-files while excluding globally ignored files", () => {
-    const tmp = makeTempDir("pidiff-lsfiles-");
-    try {
-      const repo = join(tmp, "repo");
-      const ignoreFile = join(tmp, "global.ignore");
-      initGitRepo(repo);
-      writeFileSync(ignoreFile, ".pi/\n.worktrees/\n");
-      mkdirSync(join(repo, ".pi"), { recursive: true });
-      writeFileSync(join(repo, ".pi", "cache.json"), "{}\n");
-      writeFileSync(join(repo, "real-feature.ts"), "export const x = 1;\n");
-      setHostGlobalGitignoreOverride(ignoreFile);
-
-      const untracked = execFileSync(
-        "git",
-        buildSafeGitArgs("git", repo, ["ls-files", "--others", "--exclude-standard"]),
-        { cwd: repo, encoding: "utf-8", env: buildSafeGitEnv(createIsolatedEnv(tmp)) },
-      )
-        .trim()
-        .split("\n")
-        .filter(Boolean);
-      assert.deepStrictEqual(untracked, ["real-feature.ts"]);
+      for (const cwd of [repo, join(repo, "sub")]) {
+        const { committed, staged, unstaged } = await executeDiffChanges(cwd);
+        assert.deepEqual(committed.map((f) => [f.name, f.newContents]), [["café.txt", "old\n"], ["naïve.txt", "old\n"]]);
+        assert.deepEqual(staged.map((f) => [f.name, f.oldContents, f.newContents]), [["naïve.txt", "old\n", "index\n"]]);
+        assert.deepEqual(unstaged.map((f) => [f.name, f.oldContents, f.newContents]), [
+          ["README.md", "hello\n", "changed\n"],
+          ["café.txt", "old\n", "worktree\n"],
+          ["sub/né w.ts", "", "new\n"],
+        ]);
+      }
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

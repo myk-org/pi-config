@@ -8,17 +8,16 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import WebSocket from "ws";
-import {
-  collectRepoDriverDisableFlags,
-  createRepoCheckoutMatcher,
-  inspectVerifiedPodmanSandbox,
-  readWorkspaceFileSafely,
-  resolveDefaultBaseBranch,
-} from "../../../scripts/pidiff-git-diff.ts";
+import { createRepoCheckoutMatcher, inspectVerifiedPodmanSandbox } from "../../../scripts/pidiff-git-diff.ts";
 import { startPiWsServer } from "../../../scripts/pi-ws-server.ts";
 import { startPidiffServer } from "../../../scripts/pidiff-server.ts";
 import { createWsHubClient } from "../../../extensions/shared/ws-hub-client.ts";
-import { createPeerDiffRpcHandlers } from "../../../extensions/pidiff/diff-ops.ts";
+import {
+  buildSafeGitArgs,
+  createPeerDiffRpcHandlers,
+  readWorkspaceFileSafelyDetailed,
+  resolveDefaultBaseBranch,
+} from "../../../extensions/pidiff/diff-ops.ts";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
@@ -88,7 +87,11 @@ function connectWs(url: string): Promise<WsHandle> {
 }
 
 describe("Podman sandbox verification, safe reads & git hardening helpers (#1542)", () => {
-  it("readWorkspaceFileSafely reads regular files and rejects symlinks, symlinked dirs, traversal, and FIFOs", () => {
+  it("readWorkspaceFileSafelyDetailed reads regular files and rejects symlinks, symlinked dirs, traversal, and FIFOs", () => {
+    const read = (root: string, file: string) => {
+      const res = readWorkspaceFileSafelyDetailed(root, file);
+      return res.ok ? res.content : null;
+    };
     const dir = makeTempDir("pidiff-saferead-");
     const ws = join(dir, "ws");
     const outside = join(dir, "outside");
@@ -102,12 +105,12 @@ describe("Podman sandbox verification, safe reads & git hardening helpers (#1542
       symlinkSync(outside, join(ws, "linked-dir"));
       execFileSync("mkfifo", [join(ws, "stall.fifo")], { stdio: "ignore" });
 
-      assert.equal(readWorkspaceFileSafely(ws, "sub/hello.txt"), "hello world\n");
-      assert.equal(readWorkspaceFileSafely(ws, "leak.txt"), null);
-      assert.equal(readWorkspaceFileSafely(ws, "linked-dir/secret.txt"), null);
-      assert.equal(readWorkspaceFileSafely(ws, "../escape.txt"), null);
+      assert.equal(read(ws, "sub/hello.txt"), "hello world\n");
+      assert.equal(read(ws, "leak.txt"), null);
+      assert.equal(read(ws, "linked-dir/secret.txt"), null);
+      assert.equal(read(ws, "../escape.txt"), null);
       const t0 = Date.now();
-      assert.equal(readWorkspaceFileSafely(ws, "stall.fifo"), null);
+      assert.equal(read(ws, "stall.fifo"), null);
       assert.ok(Date.now() - t0 < 1000);
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -153,22 +156,18 @@ describe("Podman sandbox verification, safe reads & git hardening helpers (#1542
     }
   });
 
-  it("collectRepoDriverDisableFlags and resolveDefaultBaseBranch honor edge cases", async () => {
+  it("repo filter drivers are switched off, and a clone whose default branch is its own feature branch uses main", async () => {
     const dir = makeTempDir("pidiff-helpers-");
     const repo = join(dir, "repo");
     try {
       initGitRepo(repo, "main");
       gitExec(["config", "filter.evil.clean", "/bin/true"], { cwd: repo });
-      const syncFlags = collectRepoDriverDisableFlags("git", repo);
-      assert.ok(syncFlags.includes("filter.evil.clean="));
+      assert.ok((await buildSafeGitArgs(repo, [])).includes("filter.evil.clean="));
 
-      const base = resolveDefaultBaseBranch((args) => {
-        if (args[0] === "branch") return "feat/x";
-        if (args[0] === "symbolic-ref") return "refs/remotes/origin/feat/x";
-        if (args[0] === "rev-parse" && args[2] === "main") return "deadbeef";
-        throw new Error("missing");
-      }, repo);
-      assert.equal(base, "main");
+      gitExec(["checkout", "-b", "feat/x"], { cwd: repo });
+      gitExec(["update-ref", "refs/remotes/origin/feat/x", "HEAD"], { cwd: repo });
+      gitExec(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/feat/x"], { cwd: repo });
+      assert.equal(await resolveDefaultBaseBranch(repo), "main");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

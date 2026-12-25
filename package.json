@@ -51,7 +51,6 @@
     "scripts/pidash-session-state.ts",
     "scripts/pidiff-server.ts",
     "scripts/pidiff-git-diff.ts",
-    "scripts/pidiff-git-ignore.ts",
     "scripts/pi-ws-server.ts",
     "scripts/ws-hub/",
     "scripts/daemon-shared.ts",

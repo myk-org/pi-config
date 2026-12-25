@@ -8,13 +8,12 @@ import { execFileSync } from "node:child_process";
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  buildCommitsDiffPayload,
-  parseCommitRefs,
+  executeDiffChanges,
+  executeDiffCommits,
   parseGitLog,
-  readGitLog,
-  resolveRequestDiffsParams,
   sanitizeCommitRef,
-} from "../../../scripts/pidiff-git-diff.ts";
+} from "../../../extensions/pidiff/diff-ops.ts";
+import { parseCommitRefs, resolveRequestDiffsParams } from "../../../scripts/pidiff-git-diff.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
@@ -42,6 +41,9 @@ function initMultiCommitRepo(dir: string): void {
   git(["add", "file.ts", "added.ts"]);
   git(["commit", "-m", "feat: third commit"]);
 }
+
+/** All commits: an empty base means no `base..HEAD` range. */
+const readCommits = async (dir: string) => (await executeDiffCommits(dir, { defaultBranch: "" })).commits;
 
 describe("parseGitLog (#1544)", () => {
   it("parses NUL-delimited multi-commit log records into 40-char hex hashes", () => {
@@ -77,12 +79,12 @@ describe("parseGitLog (#1544)", () => {
   });
 });
 
-describe("readGitLog (#1544)", () => {
-  it("returns clean 40-char hex hashes for every commit in a multi-commit repo", () => {
+describe("diff.commits (#1544)", () => {
+  it("returns clean 40-char hex hashes for every commit in a multi-commit repo", async () => {
     const dir = makeTempDir("pidiff-gitlog-");
     try {
       initMultiCommitRepo(dir);
-      const commits = readGitLog("git", dir, 30);
+      const commits = await readCommits(dir);
 
       assert.equal(commits.length, 3);
       for (const commit of commits) {
@@ -98,15 +100,16 @@ describe("readGitLog (#1544)", () => {
   });
 });
 
-describe("buildCommitsDiffPayload (#1544)", () => {
-  it("returns changed files between commits[1]..commits[0]", () => {
+describe("diff.changes between commits (#1544)", () => {
+  it("returns changed files between commits[1]..commits[0]", async () => {
     const dir = makeTempDir("pidiff-commits-diff-");
     try {
       initMultiCommitRepo(dir);
-      const commits = readGitLog("git", dir, 30);
-      const payload = buildCommitsDiffPayload("git", dir, "main", {
-        from: commits[1].hash,
-        to: commits[0].hash,
+      const commits = await readCommits(dir);
+      const payload = await executeDiffChanges(dir, {
+        mode: "commits",
+        fromRef: commits[1].hash,
+        toRef: commits[0].hash,
       });
 
       assert.equal(payload.mode, "commits");
@@ -127,14 +130,15 @@ describe("buildCommitsDiffPayload (#1544)", () => {
     }
   });
 
-  it("trims outer spaces around valid commit refs", () => {
+  it("trims outer spaces around valid commit refs", async () => {
     const dir = makeTempDir("pidiff-commits-trim-");
     try {
       initMultiCommitRepo(dir);
-      const commits = readGitLog("git", dir, 30);
-      const payload = buildCommitsDiffPayload("git", dir, "main", {
-        from: `  ${commits[1].hash}  `,
-        to: ` ${commits[0].hash} `,
+      const commits = await readCommits(dir);
+      const payload = await executeDiffChanges(dir, {
+        mode: "commits",
+        fromRef: `  ${commits[1].hash}  `,
+        toRef: ` ${commits[0].hash} `,
       });
 
       assert.equal(payload.fromRef, commits[1].hash);
@@ -145,14 +149,15 @@ describe("buildCommitsDiffPayload (#1544)", () => {
     }
   });
 
-  it("rejects commit refs containing leading newlines", () => {
+  it("rejects commit refs containing leading newlines", async () => {
     const dir = makeTempDir("pidiff-commits-bad-nl-");
     try {
       initMultiCommitRepo(dir);
-      const commits = readGitLog("git", dir, 30);
-      const payload = buildCommitsDiffPayload("git", dir, "main", {
-        from: `\n${commits[1].hash}`,
-        to: commits[0].hash,
+      const commits = await readCommits(dir);
+      const payload = await executeDiffChanges(dir, {
+        mode: "commits",
+        fromRef: `\n${commits[1].hash}`,
+        toRef: commits[0].hash,
       });
 
       assert.deepEqual(payload.committed, []);
@@ -163,14 +168,15 @@ describe("buildCommitsDiffPayload (#1544)", () => {
     }
   });
 
-  it("rejects commit refs starting with a leading dash", () => {
+  it("rejects commit refs starting with a leading dash", async () => {
     const dir = makeTempDir("pidiff-commits-bad-dash-");
     try {
       initMultiCommitRepo(dir);
-      const commits = readGitLog("git", dir, 30);
-      const payload = buildCommitsDiffPayload("git", dir, "main", {
-        from: "--stat",
-        to: commits[0].hash,
+      const commits = await readCommits(dir);
+      const payload = await executeDiffChanges(dir, {
+        mode: "commits",
+        fromRef: "--stat",
+        toRef: commits[0].hash,
       });
 
       assert.deepEqual(payload.committed, []);
