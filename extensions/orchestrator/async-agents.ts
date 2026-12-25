@@ -416,6 +416,18 @@ export function resolveJitiCliPath(
   return { path: jitiCliPath, probes: jitiProbes };
 }
 
+/**
+ * A dream starts when Pi quits, so it needs its own process group: when Pi is the terminal's own
+ * process (a tmux window), the terminal hangs up on Pi's exit and would kill the dream too.
+ */
+export function runnerSpawnOptions(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  usageKind?: "subagent" | "cron" | "dream",
+): { cwd: string; env: NodeJS.ProcessEnv; detached: boolean; windowsHide: true; stdio: ["ignore", "ignore", "pipe"] } {
+  return { cwd, env, detached: usageKind === "dream", windowsHide: true, stdio: ["ignore", "ignore", "pipe"] };
+}
+
 export function resolveAsyncRunnerPath(moduleDir = path.dirname(fileURLToPath(import.meta.url))): string {
   const compiledRunner = path.join(moduleDir, "async-runner.js");
   if (fs.existsSync(compiledRunner)) return compiledRunner;
@@ -2227,12 +2239,7 @@ export function registerAsyncAgents(
 
     let proc: ReturnType<typeof spawn>;
     try {
-      proc = (runtime.spawnProcess ?? spawn)(process.execPath, spawnArgs, {
-        cwd,
-        stdio: ["ignore", "ignore", "pipe"],
-        windowsHide: true,
-        env: spawnEnv,
-      });
+      proc = (runtime.spawnProcess ?? spawn)(process.execPath, spawnArgs, runnerSpawnOptions(cwd, spawnEnv, usageKind));
     } catch (err) {
       revokeJobConfirmBridge(job);
       throw err;

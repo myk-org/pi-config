@@ -20,7 +20,7 @@ You should care because it changes what the agent remembers without requiring co
 |---|---|---|
 | Automatic timer | Dreaming extension | Enabled by default; runs every `dream_interval_hours` (default `3`). |
 | Manual run | `memory_dream(action="run")` | Starts a background pass immediately. |
-| Session quit | `session_shutdown` hook | Runs one final pass, but only on `quit` — skipped for `new`/`fork`/`resume`/`reload` and in `print`/`json` mode. |
+| Session quit | `session_shutdown` hook | Runs one final pass, but only on `quit` — skipped for `new`/`fork`/`resume`/`reload` and in `print`/`json` mode. It keeps running after Pi and its terminal are gone. |
 | Rebuild timer | Rebuild worker | Re-scores topic files every 30 minutes, while auto-dreaming is enabled. |
 
 Automatic runs skip throwaway folders: the system temp folder and `.pi/tmp`. A manual run still works there, and `memory_dream(action="auto_on")` turns automatic
