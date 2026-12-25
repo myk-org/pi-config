@@ -823,9 +823,10 @@ export function registerDreaming(
 
     // Cheap $0 idle skip before calling decision model or spawning dream worker (#1899).
     // Applies to both decision_model_enabled: true and decision_model_enabled: false.
-    // An unsaved session (e.g. a tool probing Pi) in a folder without sessions leaves nothing to
-    // dream about; without this each probe would start a dream.
-    const nothingRecorded = runOpts?.auto === true && !sessionFile && !hasProjectNewerSessions(cwd, Number.NaN);
+    // An unsaved session (e.g. a tool probing Pi) in a folder without sessions or queued
+    // preferences leaves nothing to dream about; without this each probe would start a dream.
+    const nothingRecorded = runOpts?.auto === true && !sessionFile &&
+      !hasPendingCandidateEntries(cwd) && !hasProjectNewerSessions(cwd, Number.NaN);
     if (!runOpts?.force && (nothingRecorded || !hasDreamActivitySinceWatermark(cwd, sessionFile))) {
       log.info("dream_skipped_no_activity", {
         cwd,
