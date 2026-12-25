@@ -1,7 +1,7 @@
 /**
  * #1949 — Focused single-behavior unit & regression tests for:
  * 1. Hard-blocking `ask_user` in `enforcement.ts` (`tool_call`), returning `isError: true` in `ask-user.ts`,
- *    and removing/restoring `ask_user` via `setActiveTools` on AFK toggle.
+ *    and never changing the active tools on AFK toggle.
  * 2. Protecting global `~/.pi/afk.json` from subagent-spawned interactive PTY `pi` sessions via
  *    `PI_AFK_READONLY_PRESENCE=1` (`subagent-child-spec.ts` + `afk-state.ts`).
  * 3. Consistent `--local` and global AFK state propagation across `afk-state.ts`,
@@ -268,119 +268,35 @@ describe("AFK hard-block on ask_user (#1949)", () => {
     assert.equal(wasCustomCalled(), false);
   });
 
-  it("removes ask_user via setActiveTools on AFK activation", async () => {
-    const cwd = makeTempDir("afk-1949-tools-remove-");
+  it("leaves the tool list alone when AFK starts and ends", async () => {
+    const cwd = makeTempDir("afk-1949-tools-stable-");
     tempDirs.push(cwd);
-    const { pi, fire, getActiveTools } = makeFakePi(["read", "bash", "ask_user"]);
+    const { pi, fire, setActiveToolsCalls } = makeFakePi(["read", "ask_user", "bash"]);
     registerAfkState(pi);
-    withSubagentChildEnv(undefined, () => {
-      registerAskUser(pi, () => {});
-    });
-    const { ctx } = makeCtx(cwd, "sess-tools-remove");
-    await fire("session_start", { reason: "startup" }, ctx);
-
-    assert.equal(getActiveTools().includes("ask_user"), true);
-
-    await fire("input", { text: "/afk", source: "interactive" }, ctx);
-    assert.equal(getActiveTools().includes("ask_user"), false);
-  });
-
-  it("restores ask_user via setActiveTools on AFK exit", async () => {
-    const cwd = makeTempDir("afk-1949-tools-restore-");
-    tempDirs.push(cwd);
-    const { pi, fire, getActiveTools } = makeFakePi(["read", "bash", "ask_user"]);
-    registerAfkState(pi);
-    withSubagentChildEnv(undefined, () => {
-      registerAskUser(pi, () => {});
-    });
-    const { ctx } = makeCtx(cwd, "sess-tools-restore");
+    const { ctx } = makeCtx(cwd, "sess-tools-stable");
     await fire("session_start", { reason: "startup" }, ctx);
     await fire("input", { text: "/afk", source: "interactive" }, ctx);
-    assert.equal(getActiveTools().includes("ask_user"), false);
-
+    assert.equal(isAfkActive(ctx), true);
+    await fire("before_agent_start", { prompt: "go on" }, ctx);
     await fire("input", { text: "I am back", source: "interactive" }, ctx);
-    assert.equal(getActiveTools().includes("ask_user"), true);
+    assert.equal(isAfkActive(ctx), false);
+    await fire("before_agent_start", { prompt: "I am back" }, ctx);
+    assert.deepEqual(setActiveToolsCalls, []);
   });
 
-  it("removes ask_user on session_start when global AFK is already active", async () => {
-    const cwd = makeTempDir("afk-1949-tools-cross-start-");
+  it("gives ask_user back to a session that an older version left without it", async () => {
+    const cwd = makeTempDir("afk-1949-tools-heal-");
     tempDirs.push(cwd);
-    const a = makeFakePi(["read", "ask_user"]);
-    const b = makeFakePi(["read", "ask_user"]);
-    registerAfkState(a.pi);
-    registerAfkState(b.pi);
-    const { ctx: ctxA } = makeCtx(cwd, "sess-tools-start-a");
-    const { ctx: ctxB } = makeCtx(cwd, "sess-tools-start-b");
-
-    await a.fire("session_start", { reason: "startup" }, ctxA);
-    await a.fire("input", { text: "/afk", source: "interactive" }, ctxA);
-    assert.equal(a.getActiveTools().includes("ask_user"), false);
-
-    // Tab B starts while global AFK is already active
-    await b.fire("session_start", { reason: "startup" }, ctxB);
-    assert.equal(b.getActiveTools().includes("ask_user"), false);
-  });
-
-  it("restores ask_user on cross-session global AFK return", async () => {
-    const cwd = makeTempDir("afk-1949-tools-cross-return-");
-    tempDirs.push(cwd);
-    const a = makeFakePi(["read", "ask_user"]);
-    const b = makeFakePi(["read", "ask_user"]);
-    registerAfkState(a.pi);
-    registerAfkState(b.pi);
-    const { ctx: ctxA } = makeCtx(cwd, "sess-tools-ret-a");
-    const { ctx: ctxB } = makeCtx(cwd, "sess-tools-ret-b");
-
-    await a.fire("session_start", { reason: "startup" }, ctxA);
-    await a.fire("input", { text: "/afk", source: "interactive" }, ctxA);
-    await b.fire("session_start", { reason: "startup" }, ctxB);
-    assert.equal(b.getActiveTools().includes("ask_user"), false);
-
-    // Human returns in Tab A — Tab B restores ask_user
-    await a.fire("input", { text: "back", source: "interactive" }, ctxA);
-    assert.equal(a.getActiveTools().includes("ask_user"), true);
-    assert.equal(b.getActiveTools().includes("ask_user"), true);
-  });
-
-  it("does not enable ask_user on AFK exit if ask_user was not active before AFK", async () => {
-    const cwd = makeTempDir("afk-1949-tools-absent-");
-    tempDirs.push(cwd);
-    const { pi, fire, getActiveTools } = makeFakePi(["read", "bash"]);
-    registerAfkState(pi);
-    const { ctx } = makeCtx(cwd, "sess-tools-absent");
-    await fire("session_start", { reason: "startup" }, ctx);
-
-    await fire("input", { text: "/afk --local", source: "interactive" }, ctx);
-    assert.equal(getActiveTools().includes("ask_user"), false);
-
-    await fire("input", { text: "done", source: "interactive" }, ctx);
-    assert.equal(getActiveTools().includes("ask_user"), false);
-  });
-
-  it("keeps ask_user disabled when global AFK clears while --local AFK remains active", async () => {
-    const cwd = makeTempDir("afk-1949-tools-local-stays-");
-    tempDirs.push(cwd);
-    const a = makeFakePi(["read", "ask_user"]);
-    const b = makeFakePi(["read", "ask_user"]);
-    registerAfkState(a.pi);
-    registerAfkState(b.pi);
-    const { ctx: ctxA } = makeCtx(cwd, "sess-local-a");
-    const { ctx: ctxB } = makeCtx(cwd, "sess-local-b");
-    await a.fire("session_start", { reason: "startup" }, ctxA);
-    await b.fire("session_start", { reason: "startup" }, ctxB);
-
-    await a.fire("input", { text: "/afk", source: "interactive" }, ctxA);
-    await b.fire("input", { text: "/afk --local", source: "interactive" }, ctxB);
-    assert.equal(b.getActiveTools().includes("ask_user"), false);
-
-    // Clearing global AFK in Tab A must keep ask_user disabled in Tab B (--local still active)
-    await a.fire("input", { text: "returned", source: "interactive" }, ctxA);
-    assert.equal(a.getActiveTools().includes("ask_user"), true);
-    assert.equal(b.getActiveTools().includes("ask_user"), false);
-
-    // Messaging Tab B directly clears --local AFK and restores ask_user
-    await b.fire("input", { text: "back in B", source: "interactive" }, ctxB);
-    assert.equal(b.getActiveTools().includes("ask_user"), true);
+    const added = { type: "message", message: { role: "system", toolsAdded: [{ name: "read" }, { name: "ask_user" }] } };
+    const removed = { type: "message", message: { role: "system", toolsRemoved: ["ask_user"] } };
+    for (const [branch, expected] of [[[added, removed], true], [[added], false], [[], false]] as const) {
+      const { pi, fire, getActiveTools } = makeFakePi(["read"]);
+      registerAfkState(pi);
+      const { ctx } = makeCtx(cwd, "sess-tools-heal");
+      ctx.sessionManager.getBranch = () => branch;
+      await fire("session_start", { reason: "reload" }, ctx);
+      assert.equal(getActiveTools().includes("ask_user"), expected);
+    }
   });
 });
 
@@ -730,7 +646,6 @@ describe("Subagent --local and global AFK state propagation (#1949)", () => {
     await child.fire("session_start", { reason: "startup" }, childCtx);
 
     assert.equal(isAfkActive(childCtx), true);
-    assert.equal(child.getActiveTools().includes("ask_user"), false);
     const blocked = await child.fire("tool_call", { toolName: "ask_user", input: { question: "Proceed?" } }, childCtx);
     assert.equal(blocked?.block, true);
 
@@ -744,7 +659,6 @@ describe("Subagent --local and global AFK state propagation (#1949)", () => {
       childCtx,
     );
     assert.equal(afterDecision, undefined);
-    assert.equal(child.getActiveTools().includes("ask_user"), true);
     const nextTurn = await child.fire("before_agent_start", { prompt: "continue" }, childCtx);
     assert.equal(nextTurn, undefined);
   });

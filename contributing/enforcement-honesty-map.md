@@ -57,9 +57,8 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
 - AFK `ask_user` hard-block & subagent presence protection (`enforcement.ts`, `ask-user.ts`, `afk-state.ts`,
   `subagent-child-spec.ts`, `subagent-tool.ts`, `async-agents.ts`): while AFK mode is active (global `~/.pi/afk.json`,
   Auto-AFK, session-local `/afk --local`, or inherited parent `--local` AFK), `enforcement.ts` hard-blocks `ask_user`
-  in `tool_call` before `tool_permissions` or execution, `ask-user.ts` returns `isError: true` as defense-in-depth, and
-  `afk-state.ts` removes `ask_user` from active tools via `setActiveTools` on AFK activation (restoring it only when AFK
-  ends and only if AFK removed it). `buildSubagentChildSpec` always sets `PI_AFK_READONLY_PRESENCE=1` on subagent
+  in `tool_call` before `tool_permissions` or execution, and `ask-user.ts` returns `isError: true` as defense-in-depth.
+  The tool stays active: a changed tool list makes most providers drop the prompt cache. `buildSubagentChildSpec` always sets `PI_AFK_READONLY_PRESENCE=1` on subagent
   children and propagates parent `--local` AFK via a live per-parent state file (`PI_AFK_LOCAL_FILE`, unlinked on
   deactivation/return, with `PI_AFK_LOCAL_ACTIVE=1` fallback; clearing stale local env vars when parent is inactive or
   in global AFK) so running subagents mirror parent local/global AFK without spurious global-AFK contradictions and
