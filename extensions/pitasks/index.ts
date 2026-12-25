@@ -25,7 +25,6 @@ import {
 } from "../shared/widget-visibility.js";
 import {
 	DEFAULT_BRIDGE_SESSION_KEY,
-	hasBusyComsPeers,
 	publishTaskStore,
 	publishTaskTelemetryActive,
 	publishedTaskTelemetryActive,
@@ -50,39 +49,23 @@ import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
 import {
 	HEADLESS_IDLE_BACKOFF_MULTIPLIERS,
 	HEADLESS_IDLE_MAX_NUDGES,
-	collectActiveAsyncTaskIds,
 	countActiveAsyncAgents,
 	decideHeadlessIdleReminder,
-	decidePendingReminder,
 	headlessIdleReminderContent,
-	oldestPendingAt,
 	openTasksFingerprint,
-	pendingReminderContent,
-	staleReminderContent,
-	selectActiveTasks,
-	selectStaleTasks,
 	selectUnblockedOpenTasks,
-	shouldFireReminder,
 } from "./reminders.js";
 
 // Re-export reminder pure helpers so consumers (and tests) can import from index.
 export {
 	HEADLESS_IDLE_BACKOFF_MULTIPLIERS,
 	HEADLESS_IDLE_MAX_NUDGES,
-	collectActiveAsyncTaskIds,
 	countActiveAsyncAgents,
 	decideHeadlessIdleReminder,
-	decidePendingReminder,
 	headlessIdleReminderContent,
-	oldestPendingAt,
 	openTasksFingerprint,
-	pendingReminderContent,
 	resolveStorePath,
-	staleReminderContent,
-	selectActiveTasks,
-	selectStaleTasks,
 	selectUnblockedOpenTasks,
-	shouldFireReminder,
 	type ResolveStorePathOptions,
 };
 
@@ -1018,157 +1001,73 @@ export default function (pi: ExtensionAPI) {
 	};
 	startGcTimer();
 
-	// Time-based reminder: periodic nudge when tasks exist but none in_progress
+	// Bounded idle nudge for a headless supervised COMS peer that stopped with open tasks (#1434).
+	// An interactive session gets none: its user sees the task list, and every nudge costs a turn.
 	let reminderTimer: ReturnType<typeof setInterval> | null = null;
-	let lastReminderAt = 0;
-	let lastStaleReminderAt = 0;
 
 	const startReminderTimer = () => {
+		if (process.env.PI_COMS_SUPERVISED_PEER !== "1") return;
 		if (reminderTimer) clearInterval(reminderTimer);
 		reminderTimer = setInterval(() => {
 			const cwd = currentCtx?.cwd || process.cwd();
-			const supervisedPeer = process.env.PI_COMS_SUPERVISED_PEER === "1";
-
-			// Headless supervised COMS peer: fast, bounded idle auto-nudge (#1434)
-			if (supervisedPeer) {
-				let headlessHandled = false;
-				try {
-					const enabled =
-						Boolean(getSetting(cwd, "task_reminder_enabled")) ||
-						Boolean(getSetting(cwd, "task_stale_in_progress_enabled"));
-					const baseMinutes = getSetting(cwd, "task_headless_idle_reminder_minutes");
-					const baseDelayMs = baseMinutes * 60000;
-					const now = Date.now();
-					const workloadKey = resolveWorkloadSessionKey();
-					const workload = publishedWorkloadSources(workloadKey);
-					const currentSessionId = workloadKey === DEFAULT_BRIDGE_SESSION_KEY ? null : workloadKey;
-					const activeAsyncCount = workload
-						? countActiveAsyncAgents(workload.agents(), currentSessionId)
-						: null;
-					const decision = decideHeadlessIdleReminder({
-						supervisedPeer,
-						enabled,
-						agentBusy: agentBusy || inAgentRun,
-						activeAsyncCount,
-						idleSince,
-						lastNudgeAt: lastHeadlessNudgeAt,
-						nudgeCount: headlessNudgeCount,
-						now,
-						baseDelayMs,
-						tasks: store.list(),
-					});
-					headlessHandled = true;
-					if (decision.fire) {
-						const prevNudgeCount = headlessNudgeCount;
-						const prevLastNudgeAt = lastHeadlessNudgeAt;
-						pendingReminderTurn = true;
-						headlessNudgeCount = decision.nextNudgeCount;
-						lastHeadlessNudgeAt = now;
-						try {
-							pi.sendMessage({
-								customType: "task-focus-reminder",
-								content: headlessIdleReminderContent(
-									decision.tasks,
-									decision.idleMs / 60000,
-									decision.nextNudgeCount,
-									HEADLESS_IDLE_MAX_NUDGES,
-								),
-								display: true,
-							}, { triggerTurn: true, deliverAs: "followUp" });
-							log.info("headless_idle_reminder_fired", {
-								openCount: decision.tasks.length,
-								nudgeCount: decision.nextNudgeCount,
-								maxNudges: HEADLESS_IDLE_MAX_NUDGES,
-								effectiveDelayMs: decision.effectiveDelayMs,
-								idleMs: decision.idleMs,
-								taskIds: decision.tasks.map((t: any) => t.id),
-							});
-						} catch (err: any) {
-							pendingReminderTurn = false;
-							headlessNudgeCount = prevNudgeCount;
-							lastHeadlessNudgeAt = prevLastNudgeAt;
-							log.warn("headless_idle_reminder_send_failed", { error: err?.message ?? String(err) });
-						}
-					}
-				} catch (err: any) {
-					log.warn("headless_idle_reminder_error", { error: err?.message ?? String(err) });
-				}
-				// Supervised peers intentionally replace the unbounded 10m/30m timers once
-				// handled cleanly so backoff-capped peers stop burning tokens (#1434).
-				// On unexpected error (headlessHandled === false), fall through to legacy reminders.
-				if (headlessHandled) return;
-			}
-
-			const busyComsPeers = hasBusyComsPeers(resolveWorkloadSessionKey());
-
-			// Pending-only reminder: nudge when tasks exist but none in_progress
 			try {
-				if (getSetting(cwd, "task_reminder_enabled")) {
-					const minutes = getSetting(cwd, "task_reminder_interval_minutes");
-					const threshold = minutes * 60000;
-					const now = Date.now();
-					// Interval gate first: never reload the task list while cooling down.
-					if (now - lastReminderAt >= threshold) {
-						// Same interval gates both the age of the oldest pending task and repeats.
-						const { fire, activeCount } = decidePendingReminder({
-							tasks: store.list(),
-							agentBusy,
-							busyComsPeers,
-							lastReminderAt,
-							now,
-							threshold,
+				const enabled = Boolean(getSetting(cwd, "task_reminder_enabled"));
+				const baseMinutes = getSetting(cwd, "task_headless_idle_reminder_minutes");
+				const baseDelayMs = baseMinutes * 60000;
+				const now = Date.now();
+				const workloadKey = resolveWorkloadSessionKey();
+				const workload = publishedWorkloadSources(workloadKey);
+				const currentSessionId = workloadKey === DEFAULT_BRIDGE_SESSION_KEY ? null : workloadKey;
+				const activeAsyncCount = workload
+					? countActiveAsyncAgents(workload.agents(), currentSessionId)
+					: null;
+				const decision = decideHeadlessIdleReminder({
+					supervisedPeer: true,
+					enabled,
+					agentBusy: agentBusy || inAgentRun,
+					activeAsyncCount,
+					idleSince,
+					lastNudgeAt: lastHeadlessNudgeAt,
+					nudgeCount: headlessNudgeCount,
+					now,
+					baseDelayMs,
+					tasks: store.list(),
+				});
+				if (decision.fire) {
+					const prevNudgeCount = headlessNudgeCount;
+					const prevLastNudgeAt = lastHeadlessNudgeAt;
+					pendingReminderTurn = true;
+					headlessNudgeCount = decision.nextNudgeCount;
+					lastHeadlessNudgeAt = now;
+					try {
+						pi.sendMessage({
+							customType: "task-focus-reminder",
+							content: headlessIdleReminderContent(
+								decision.tasks,
+								decision.idleMs / 60000,
+								decision.nextNudgeCount,
+								HEADLESS_IDLE_MAX_NUDGES,
+							),
+							display: true,
+						}, { triggerTurn: true, deliverAs: "followUp" });
+						log.info("headless_idle_reminder_fired", {
+							openCount: decision.tasks.length,
+							nudgeCount: decision.nextNudgeCount,
+							maxNudges: HEADLESS_IDLE_MAX_NUDGES,
+							effectiveDelayMs: decision.effectiveDelayMs,
+							idleMs: decision.idleMs,
+							taskIds: decision.tasks.map((t: any) => t.id),
 						});
-						if (fire) {
-							lastReminderAt = now;
-							try {
-								pi.sendMessage({
-									customType: "task-focus-reminder",
-									content: pendingReminderContent(activeCount),
-									display: true,
-								}, { triggerTurn: true });
-								log.info("reminder_fired", "active", activeCount);
-							} catch {}
-						}
+					} catch (err: any) {
+						pendingReminderTurn = false;
+						headlessNudgeCount = prevNudgeCount;
+						lastHeadlessNudgeAt = prevLastNudgeAt;
+						log.warn("headless_idle_reminder_send_failed", { error: err?.message ?? String(err) });
 					}
 				}
-			} catch {}
-
-			// Stale in_progress reminder
-			try {
-				if (!getSetting(cwd, "task_stale_in_progress_enabled")) return;
-				const staleMinutes = getSetting(cwd, "task_stale_in_progress_minutes");
-				const staleThreshold = staleMinutes * 60000;
-				const now2 = Date.now();
-				if (now2 - lastStaleReminderAt < staleThreshold) return;
-				if (busyComsPeers) {
-					log.debug("stale_reminder_skipped", "busy-coms-peers");
-					return;
-				}
-				const allTasks = store.list();
-				const activeAsyncIds = collectActiveAsyncTaskIds(
-					publishedWorkloadSources(resolveWorkloadSessionKey())?.agents(),
-				);
-				const staleTasks = selectStaleTasks(allTasks, now2, staleThreshold, activeAsyncIds);
-				if (staleTasks.length > 0) {
-					if (!shouldFireReminder(agentBusy, staleTasks.length, busyComsPeers)) {
-						log.debug("reminder_skipped", "busy");
-					} else {
-						lastStaleReminderAt = now2;
-						try {
-							pi.sendMessage({
-								customType: "task-focus-reminder",
-								content: staleReminderContent(staleTasks, staleMinutes),
-								display: true,
-							}, { triggerTurn: true });
-							log.info("stale_reminder_fired", {
-								stale: staleTasks.length,
-								thresholdMinutes: staleMinutes,
-								taskIds: staleTasks.map((t: any) => t.id),
-							});
-						} catch {}
-					}
-				}
-			} catch {}
+			} catch (err: any) {
+				log.warn("headless_idle_reminder_error", { error: err?.message ?? String(err) });
+			}
 		}, 60000);
 		if (reminderTimer.unref) reminderTimer.unref();
 	};
