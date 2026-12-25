@@ -250,13 +250,13 @@ describe("Trail prompt-cache stability (#1685), deduplication, repo map, and bud
     await stalled.handlers.get("before_agent_start")![0](promptEvent("locate the authentication implementation"), s2);
     assert.deepEqual(c1.budgets(), [[true, 20, 1], [true, 20, 2], [true, 20, 1]]);
 
-    // Successful retrieval transitions to warm ceiling (2000ms)
+    // Successful retrieval transitions to warm ceiling (4000ms)
     const c2 = makeCapture();
     const warm = register({ graph: async () => "fresh", coldTimeoutMs: 1_000, retrieve: async () => ({ pointers: ["src/a.ts:1"] }), logger: c2.logger });
     const s3 = await start(warm);
     await warm.handlers.get("before_agent_start")![0](promptEvent("locate the authentication implementation"), s3);
     await warm.handlers.get("before_agent_start")![0](promptEvent("locate the authentication implementation"), s3);
-    assert.deepEqual(c2.budgets().map(([cold, ms]) => [cold, ms]), [[true, 1_000], [false, 2_000]]);
+    assert.deepEqual(c2.budgets().map(([cold, ms]) => [cold, ms]), [[true, 1_000], [false, 4_000]]);
   });
 
   it("shows repo map once per session then redirects, rejects escaping symlinks, and routes telemetry exclusively to injected logger", async () => {

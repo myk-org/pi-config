@@ -19,6 +19,7 @@ import { clearSlot, setSlot } from "./status-bar.js";
 import { activateLateFallbackTools } from "./codemode-activation.js";
 import { mainCheckoutRoot, tryResolveWorktreeRootAsync } from "./utils.js";
 import { formatCompactTotal } from "../shared/format-total.js";
+import { tolerantArgs, wordsTo } from "../shared/tool-args.js";
 
 const exec = promisify(execFile);
 const log = createLogger("trail");
@@ -27,7 +28,8 @@ const MAX_BUFFER = 64 * 1024;
 const MIN_PROMPT_CHARS = 12;
 const QUERY_MAX_CHARS = 2_000;
 const QUERY_FALLBACK_CHARS = 200;
-const INTERACTIVE_TIMEOUT_MS = 2_000;
+// A lookup usually takes 1.2 to 2 seconds. One that is cut off costs the agent a turn to search itself.
+const INTERACTIVE_TIMEOUT_MS = 4_000;
 // The first retrieval of a session pays process spawn plus map load (median 1.4s, #992), so cold gets a larger ceiling than warm.
 const COLD_RETRIEVAL_TIMEOUT_MS = 10_000;
 export const TRAIL_QUERY_TOOLS = ["trail_find_code", "trail_find_all", "trail_file_api", "trail_trace_calls", "trail_repo_map"] as const;
@@ -785,11 +787,11 @@ export function createTrailIntegration(options: Options) {
       if (state.toolsRegistered) return [];
       state.toolsRegistered = true;
       const registered: string[] = [];
-      const tool = (name: string, description: string, parameters: any, args: (params: any) => string[] | null, special?: (params: any) => Promise<string> | string | null, annotations: ToolAnnotations = READ_ONLY_LOCAL_ANNOTATIONS) => { registered.push(name); pi.registerTool({ name, label: name.replace("trail_", "Trail ").replace(/_/g, " "), description, exposure: "codemode", namespace: TOOL_NAMESPACES.trail, annotations, parameters, async execute(_id, params) { const specialResult = special ? await special(params) : null; const command = specialResult ? null : args(params); return { content: [{ type: "text" as const, text: specialResult ?? (command ? await invoke(command) : "Invalid input: use an existing project-relative path.") }], details: {} }; } }); };
+      const tool = (name: string, description: string, parameters: any, args: (params: any) => string[] | null, special?: (params: any) => Promise<string> | string | null, annotations: ToolAnnotations = READ_ONLY_LOCAL_ANNOTATIONS, prepareArguments?: (args: unknown) => any) => { registered.push(name); pi.registerTool({ name, ...(prepareArguments ? { prepareArguments } : {}), label: name.replace("trail_", "Trail ").replace(/_/g, " "), description, exposure: "codemode", namespace: TOOL_NAMESPACES.trail, annotations, parameters, async execute(_id, params) { const specialResult = special ? await special(params) : null; const command = specialResult ? null : args(params); return { content: [{ type: "text" as const, text: specialResult ?? (command ? await invoke(command) : "Invalid input: use an existing project-relative path.") }], details: {} }; } }); };
       tool("trail_find_code", "Find compact ranked code references in the local Trail graph.", Type.Object({ query: Type.String(), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })), path: Type.Optional(Type.String()) }), p => { const q = text(p.query), file = p.path === undefined ? undefined : projectPath(state.root, p.path); return q && (p.path === undefined || file) ? ["ask", "--limit", String(p.limit ?? 8), ...(file ? ["--in", file] : []), "--", q, "."] : null; });
       tool("trail_find_all", "Search indexed project files.", Type.Object({ pattern: Type.String(), path: Type.Optional(Type.String()), fixed: Type.Optional(Type.Boolean()) }), p => { const pattern = text(p.pattern), file = p.path === undefined ? undefined : projectPath(state.root, p.path); return pattern && (p.path === undefined || file) ? ["grep", ...(p.fixed ? ["--fixed"] : []), ...(file ? ["--in", file] : []), "--", pattern] : null; });
       tool("trail_file_api", "Get a signatures-only API view for a project file.", Type.Object({ path: Type.String() }), p => { const file = projectPath(state.root, p.path); return file ? ["skeleton", "--", file] : null; });
-      tool("trail_trace_calls", "Trace callers or callees of a symbol.", Type.Object({ symbol: Type.String(), direction: Type.Optional(Type.Union([Type.Literal("in"), Type.Literal("out")])), depth: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })) }), p => { const symbol = text(p.symbol); return symbol ? ["callers", "--direction", p.direction ?? "in", "--depth", String(p.depth ?? 1), "--", symbol] : null; });
+      tool("trail_trace_calls", "Trace callers or callees of a symbol.", Type.Object({ symbol: Type.String(), direction: Type.Optional(Type.Union([Type.Literal("in"), Type.Literal("out")])), depth: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })) }), p => { const symbol = text(p.symbol); return symbol ? ["callers", "--direction", p.direction ?? "in", "--depth", String(p.depth ?? 1), "--", symbol] : null; }, undefined, undefined, tolerantArgs({ values: { direction: wordsTo({ callers: "in" }) } }));
       // The overview is a one-per-session orientation aid: ~6,900 repo_map calls
       // vs ~237 find_code calls (issue #978), so after the first one we redirect
       // instead of running the CLI again.

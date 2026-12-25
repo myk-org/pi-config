@@ -13,6 +13,7 @@
  */
 
 import { createLogger } from "../shared/logger.js";
+import { tolerantArgs } from "../shared/tool-args.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -221,6 +222,7 @@ function registerMemoryReinforce(pi: ExtensionAPI): void {
     namespace: TOOL_NAMESPACES.memory,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     description: "Reinforce a relevant memory; bumps evidence count and stability score.",
+    prepareArguments: tolerantArgs({ aliases: { entryText: ["text", "content"] } }),
     parameters: Type.Object({
       entryText: Type.String({ description: "Exact text (no category prefix)" }),
       category: Type.String({ description: CATEGORY_DESC }),
@@ -292,6 +294,7 @@ function registerMemoryAdd(pi: ExtensionAPI): void {
     namespace: TOOL_NAMESPACES.memory,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     description: "Add a short, actionable memory (~100 chars, one line). Never add one-off grants or task-scoped asks.",
+    prepareArguments: tolerantArgs({ aliases: { text: ["content", "entryText"] } }),
     parameters: Type.Object({
       text: Type.String({ description: "One-line actionable text" }),
       category: Type.String({ description: CATEGORY_DESC }),
@@ -373,6 +376,7 @@ function registerMemoryRemove(pi: ExtensionAPI): void {
     namespace: TOOL_NAMESPACES.memory,
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     description: "Remove an outdated, wrong, or superseded memory.",
+    prepareArguments: tolerantArgs({ aliases: { text: ["content", "entryText"] } }),
     parameters: Type.Object({
       text: Type.String({ description: "Exact text (no category prefix)" }),
       category: Type.String({ description: CATEGORY_DESC }),
@@ -475,6 +479,7 @@ function registerMemoryEdit(pi: ExtensionAPI): void {
     namespace: TOOL_NAMESPACES.memory,
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     description: "Update or invalidate a memory in-place, preserving scoring history.",
+    prepareArguments: tolerantArgs({ aliases: { text: ["oldText", "entryText"] } }),
     parameters: Type.Object({
       op: Type.Union([
         Type.Literal("update"),

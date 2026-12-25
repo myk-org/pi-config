@@ -112,6 +112,7 @@ import {
     syncRemotePodmanImageViaRex,
     syncRemoteRexViaRex,
 } from "../shared/rex-remote.js";
+import { tolerantArgs } from "../shared/tool-args.js";
 import {
     buildPeerContainerName,
     isValidPeerContainerName,
@@ -5537,6 +5538,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 namespace: TOOL_NAMESPACES.coms,
                 annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
                 description: "Spawn a supervised `pi --coms` peer process. Pass optional `model` ('provider/model-id' or bare 'model-id'; call list_models to discover available pairs) to launch the peer on a specific model without mutating settings.json. Runtime isolation is controlled exclusively by the global `coms_peer_sandbox` setting ('off' default = native host process, 'podman' = isolated rootless Podman container with `coms_peer_sandbox_{cpus,memory,pids_limit}`) and cannot be overridden per spawn. Never pre-check or self-cap — when you need a peer, call coms_peer_spawn directly; the runtime enforces the configured coms_max_concurrent_peers limit automatically in code (0 = unlimited), blocks with an error if full, tags this session as waiting, and automatically notifies you when a peer slot opens. Registers in ~20-30s. Stop it with coms_peer_kill when done.",
+                prepareArguments: tolerantArgs({ aliases: { cname: ["name"] } }),
                 parameters: Type.Object({
                     cname: Type.String({ description: "Peer name (letters, digits, dot, dash, underscore)" }),
                     purpose: Type.Optional(Type.String({ description: "One-line peer purpose" })),

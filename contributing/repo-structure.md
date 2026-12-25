@@ -218,6 +218,7 @@ pi-config/
 │   │   ├── secret-patterns.mjs      # Shared built-in credential regexes & env-var secret filters (consumed by secret-obfuscation.ts, skill-maintenance.ts, chat-redact.ts, and scripts/diagnostic-report-collect.mjs; typed via secret-patterns.d.mts)
 │   │   ├── decision-model.ts        # Unified opt-in decision-model client (Google Decisions REST `x-goog-api-key` + Pi 1.10 `modelRegistry.classify()`, pre-egress `chat-redact.ts` scrubbing, `AbortController` timeout, strict fallback contract, usage/cost recording, live runtime counters) (#1857)
 │   │   ├── chat/                    # Platform-neutral chat bridge (`chat-events.ts`, `chat-bridge.ts`, `chat-redact.ts`, `chat-format.ts`, `chat-prompts.ts`, `chat-attachments.ts`, `chat-picker.ts`, `chat-sessions.ts`, `chat-state.ts`, `chat-types.ts`)
+│   │   ├── tool-args.ts             # Fills missing tool arguments from other names agents often send (`prepareArguments`)
 │   │   ├── tool-namespaces.ts       # Shared Pi 1.6 ToolNamespace definitions (memory, coms, tasks, trail, runtime) and read-only annotation constant
 │   │   ├── compact-message-renderer.ts # Shared compact 1-line / Ctrl+O expandable TUI message renderer primitives (`extractSummaryLine`, `createCompactOneLineComponent`, `createExpandedCustomBox`)
 │   │   ├── cache-miss.ts            # Hash-only request snapshots that name the cause of a prompt-cache miss (#2093)
