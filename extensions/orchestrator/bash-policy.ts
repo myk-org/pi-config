@@ -17,7 +17,6 @@ import { basename, dirname, join, resolve } from "node:path";
 import { isValidPeerContainerName } from "../coms/podman-peer-helpers.js";
 import { escapeRegExp, realpathNearestExisting, sanitizeModelId } from "./utils.js";
 import {
-  type AgentOverrides,
   getGlobalSettingsPath,
   getSetting,
   getSettingsPath,
@@ -28,6 +27,7 @@ import {
   resolveMainCheckoutRoot,
   SETTINGS_FILENAMES,
 } from "./project-settings.js";
+import { resolveTierModels } from "./model-tiers.js";
 import {
   type AllowlistSettingKey,
   authorizeInteractiveConfirmAllowlistMutation,
@@ -5835,14 +5835,13 @@ function isMatchAllowedByEscapeHatch(
 function isSpecialistActiveForRouting(
   specialist: MappedSpecialistAgent,
   mode: string,
-  agentModel: string,
-  agentOverrides: AgentOverrides,
+  cwd: string,
 ): boolean {
   if (mode === "all") return true;
   // git and gh commands are short: a delegated agent costs more than running them here.
   if (mode !== "overrides" || specialist !== "test-runner") return false;
-  if (agentModel.length > 0) return true;
-  const entry = agentOverrides?.[specialist];
+  if (String(getSetting(cwd, "agent_model") ?? "").trim() || resolveTierModels(cwd, "free").length > 0) return true;
+  const entry = getSetting(cwd, "agent_overrides")?.[specialist];
   if (!entry || typeof entry !== "object") return false;
   const hasProvider = typeof entry.provider === "string" && entry.provider.trim().length > 0;
   const hasModel = typeof entry.model === "string" && entry.model.trim().length > 0;
@@ -5857,8 +5856,8 @@ function isSpecialistActiveForRouting(
  * - Skipped inside subagents (`PI_SUBAGENT_CHILD === "1"`).
  * - Mode `"off"` always allows.
  * - Mode `"overrides"` (default) enforces only `test-runner`, and only when it is
- *   configured in `agent_overrides` (non-null provider or model) or `agent_model` is
- *   set. git and gh commands run directly.
+ *   configured in `agent_overrides` (non-null provider or model), or `agent_model` or
+ *   a tier list for free work is set. git and gh commands run directly.
  * - Mode `"all"` enforces for all mapped CLI specialists.
  * - Respects `enforcement_allowed_commands` escape hatch.
  */
@@ -5887,14 +5886,12 @@ export function classifySpecialistDelegation(
   const matches = collectSpecialistMatches(command);
   if (matches.length === 0) return { status: "none" };
 
-  const agentModel = String(getSetting(cwd, "agent_model") ?? "").trim();
-  const agentOverrides = (getSetting(cwd, "agent_overrides") ?? {}) as AgentOverrides;
   const allowedEntries = parseEnforcementAllowedEntries(getSetting(cwd, "enforcement_allowed_commands"));
   const fullCommandTrimmed = command.trim();
 
   let sawActiveMatch = false;
   for (const match of matches) {
-    if (!isSpecialistActiveForRouting(match.specialist, mode, agentModel, agentOverrides)) {
+    if (!isSpecialistActiveForRouting(match.specialist, mode, cwd)) {
       continue;
     }
     sawActiveMatch = true;
@@ -5989,10 +5986,8 @@ export function resolveEnforceAgentRoutingPolicy(
   if (isSubagentChild || mode === "off") {
     return { mode, isSubagentChild, blockedSpecialists: [], allowedCommands: allowedEntries };
   }
-  const agentModel = String(getSetting(cwd, "agent_model") ?? "").trim();
-  const agentOverrides = (getSetting(cwd, "agent_overrides") ?? {}) as AgentOverrides;
   const blockedSpecialists = ROUTABLE_CLI_SPECIALISTS.filter((specialist) =>
-    isSpecialistActiveForRouting(specialist, mode, agentModel, agentOverrides),
+    isSpecialistActiveForRouting(specialist, mode, cwd),
   );
   return { mode, isSubagentChild, blockedSpecialists, allowedCommands: allowedEntries };
 }

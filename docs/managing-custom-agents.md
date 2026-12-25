@@ -157,6 +157,11 @@ If your new agent is “like the existing one, but stricter,” copy the shape o
 
 This gets you productive faster than inventing a brand-new prompt structure.
 
+### Give an agent a model tier
+
+Add `tier: free`, `tier: low` or `tier: high` to the frontmatter, and the agent runs on the models you list for that [tier](configuration.html#model-tiers). An agent
+without `tier` runs on `agent_model` or the session model. Its own `model` in the frontmatter wins over its tier.
+
 ### Pin a provider, model, or thinking level for one agent
 
 `agent_overrides` applies to **both bundled agents and your own custom user (`~/.pi/agent/agents/`) and project (`.pi/agents/`) agents** — key each entry by the agent's `name:` frontmatter:

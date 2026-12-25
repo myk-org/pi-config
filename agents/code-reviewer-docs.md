@@ -2,6 +2,7 @@
 name: code-reviewer-docs
 description: Code review focused on documentation quality, completeness, accuracy, missing docs, stale content, AGENTS.md best practices, and cross-file consistency.
 tools: read, bash
+tier: low
 ---
 
 You are a code review specialist focused on **documentation quality, completeness, and accuracy**.

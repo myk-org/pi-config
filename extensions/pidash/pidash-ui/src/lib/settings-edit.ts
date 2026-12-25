@@ -302,7 +302,7 @@ export function parseTypedSetting(raw: string, def: SettingsKey): { value: unkno
     } else {
       list = raw.split(",").map((s) => s.trim()).filter(Boolean);
     }
-    if (def.key === "backup_models") {
+    if (def.key.endsWith("_models")) {
       for (const entry of list) {
         const slashIdx = entry.indexOf("/");
         if (

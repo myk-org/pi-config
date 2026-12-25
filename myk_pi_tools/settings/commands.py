@@ -336,7 +336,7 @@ def _parse_provider_model_spec(raw: str) -> str | None:
 
 def _parse_string_list_items(key: str, raw_items: list[Any]) -> list[str] | None:
     """Normalize a ``string_list`` sequence (matching TypeScript lenient validation)."""
-    if key == "backup_models":
+    if key.endswith("_models"):
         normalized: list[str] = []
         for entry in raw_items:
             if not isinstance(entry, str):
@@ -346,7 +346,7 @@ def _parse_string_list_items(key: str, raw_items: list[Any]) -> list[str] | None
                 normalized.append(spec)
         rejected = len(raw_items) - len(normalized)
         if rejected:
-            log.debug("settings: dropped %d invalid backup_models entrie(s)", rejected)
+            log.debug("settings: dropped %d invalid %s entrie(s)", rejected, key)
         if raw_items and not normalized:
             return None
         return normalized

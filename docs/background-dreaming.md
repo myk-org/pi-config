@@ -213,7 +213,7 @@ User-visible effect:
 
 ### Model Selection for Dreaming
 
-Dreaming spawns the `worker` agent asynchronously. When both `internal_operations_provider` and `internal_operations_model` are set, dreaming uses that pair; otherwise the `worker` agent resolves its model through the normal subagent chain (`agent_model` → parent model).
+Dreaming spawns the `worker` agent asynchronously. When both `internal_operations_provider` and `internal_operations_model` are set, dreaming uses that pair; otherwise it runs on the `low` [model tier](configuration.html#model-tiers), and without that list the `worker` agent resolves its model through the normal subagent chain (`agent_model` → parent model).
 
 If that model does not work and `backup_model_failover_enabled` is on, dreaming continues on the main session model, then on `backup_models`. See [Model fallback](configuration.html#model-fallback-for-agents-and-internal-operations).
 

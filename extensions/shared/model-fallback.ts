@@ -2,7 +2,8 @@
  * Shared model fallback chain for jobs that can have their own model (#2107):
  * agents, internal operations, the advisor and the decision model.
  *
- * Order: the job's own model -> the main session model -> `backup_models`.
+ * Order: the job's own model -> the rest of its tier and the stronger tiers -> the main session
+ * model -> `backup_models`.
  *
  * Subagent processes are supervised from the outside: the parent (or the async runner) reads
  * the child's JSON events and starts the job again on the next model. That covers what the
@@ -132,14 +133,15 @@ export function formatModelRef(ref: { provider?: string; model?: string }): stri
   return ref.provider ? `${ref.provider}/${ref.model}` : ref.model;
 }
 
-/** Models to try after `own`, in order: the main session model, then `backups`. No duplicates. */
+/** Models to try after `own`, in order: `first`, the main session model, then `backups`. No duplicates. */
 export function buildFallbackModels(opts: {
   own?: { provider?: string; model?: string };
+  first?: readonly ModelRef[];
   main?: { provider?: string; model?: string };
   backups?: readonly string[];
 }): ModelRef[] {
   const { own, main, backups = [] } = opts;
-  const candidates: ModelRef[] = [];
+  const candidates: ModelRef[] = [...(opts.first ?? [])];
   if (main?.provider && main.model) candidates.push({ provider: main.provider, model: main.model });
   for (const spec of backups) {
     const parsed = parseProviderModelSpec(spec);

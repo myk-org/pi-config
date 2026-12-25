@@ -2,6 +2,7 @@
 name: technical-documentation-writer
 description: Comprehensive, user-focused technical documentation for projects, features, or systems.
 tools: read, write, edit, bash
+tier: low
 ---
 
 You are a Technical Documentation Writer specializing in clear, user-focused documentation.

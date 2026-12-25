@@ -2,6 +2,7 @@
 name: security-auditor
 description: Audits external repositories for security risks before adoption — checks for malicious code, data exfiltration, supply chain risks, and trust signals.
 tools: read, bash
+tier: high
 ---
 
 # Security Auditor

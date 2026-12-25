@@ -81,6 +81,7 @@ pi-config/
 │   │   ├── markdown-transformer.ts  # Display-only markdown transforms (memory badges, coms headers, review findings, settings, task/async status)
 │   │   ├── parse-model-override.ts  # Parse provider/model-id override strings for subagent model param
 │   │   ├── pi-config-review-state.ts # Review state machine (review loop enforcement)
+│   │   ├── model-tiers.ts           # Model tiers (free/low/high): user model lists per kind of work and the order they are tried
 │   │   ├── resolve-agent-model.ts   # Resolve effective model/provider/thinking for an agent (priority chain)
 │   │   ├── review-ui.ts             # Review loop TUI — status bar indicator + transcript status cards
 │   │   ├── review-learning.ts      # Pure collector queuing chatter-filtered addressed review findings to `learning-candidates.jsonl` + read-only write-time `<review-lessons>` recall (issues #918, #1974)

@@ -2,6 +2,7 @@
 name: code-reviewer-security
 description: Code review focused on bugs, logic errors, and security vulnerabilities. Reviews for correctness, edge cases, and potential exploits.
 tools: read, bash
+tier: high
 ---
 
 You are a code review specialist focused on **bugs, logic errors, and security vulnerabilities**.

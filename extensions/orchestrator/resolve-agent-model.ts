@@ -1,13 +1,16 @@
 /**
  * Resolve effective model/provider/thinking for an agent.
  * Each field resolved independently through priority chain:
- * - model/provider: explicit > agent_overrides[name] > agent frontmatter > agent_provider/agent_model setting > parent
+ * - model/provider: explicit > agent_overrides[name] > tier of the call > agent frontmatter model > tier of the agent >
+ *   agent_provider/agent_model setting > parent
  *   (null in overrides = skip settings & frontmatter, use parent directly)
  * - thinking: agent_overrides[name] > agent frontmatter > undefined
  *   (null in overrides = skip frontmatter, inherit parent session thinking level)
  */
 
 import { isThinkingLevel, type ThinkingLevel } from "../shared/thinking-levels.js";
+import type { ModelRef } from "../shared/model-fallback.js";
+import { resolveTierModels, type ModelOverride, type ModelTier } from "./model-tiers.js";
 import { getSetting, type AgentOverrideEntry } from "./project-settings.js";
 
 export interface SubagentModelOverrideConflict {
@@ -89,11 +92,11 @@ export function hasConfiguredAgentModelOverride(entry: AgentOverrideEntry | unde
  */
 export function detectSubagentModelOverrideConflict(
   agentName: string,
-  agent: { model?: string; provider?: string; thinking?: ThinkingLevel } | undefined,
+  agent: { model?: string; provider?: string; tier?: ModelTier; thinking?: ThinkingLevel } | undefined,
   parentModelId: string | undefined,
   parentProvider: string | undefined,
   cwd: string,
-  explicit?: { model?: string; provider?: string },
+  explicit?: ModelOverride,
 ): SubagentModelOverrideConflict | null {
   if (!explicit) return null;
   const hasExplicit =
@@ -213,14 +216,21 @@ export function clearSubagentModelOverrideSessionGrants(sessionId?: string | nul
 
 export function resolveAgentModelProvider(
   agentName: string,
-  agent: { model?: string; provider?: string; thinking?: ThinkingLevel },
+  agent: { model?: string; provider?: string; tier?: ModelTier; thinking?: ThinkingLevel },
   parentModelId: string | undefined,
   parentProvider: string | undefined,
   cwd: string,
-  explicit?: { model?: string; provider?: string },
-): { model: string | undefined; provider: string | undefined; thinking?: ThinkingLevel } {
+  explicit?: ModelOverride,
+  isAvailable: (ref: ModelRef) => boolean = () => true,
+): { model: string | undefined; provider: string | undefined; thinking?: ThinkingLevel; tierModels?: ModelRef[] } {
   const overrides = getSetting(cwd, "agent_overrides");
   const override = overrides[agentName];
+  const namesModel = (entry: { model?: unknown; provider?: unknown } | undefined): boolean =>
+    Boolean(entry && (entry.model !== undefined || entry.provider !== undefined));
+  const pinned = Boolean(explicit?.model || explicit?.provider) || namesModel(override);
+  const tier = explicit?.tier ?? (agent.model || agent.provider ? undefined : agent.tier);
+  const tierModels = pinned ? [] : resolveTierModels(cwd, tier).filter(isAvailable);
+  const tierModel = tierModels[0];
 
   // Resolve each field independently through the priority chain:
   // explicit > agent_overrides[name] > agent frontmatter > agent_provider/agent_model setting > parent
@@ -231,6 +241,7 @@ export function resolveAgentModelProvider(
       if (override.model === null) return parentModelId;
       if (override.model) return override.model;
     }
+    if (tierModel) return tierModel.model;
     return agent.model || getSetting(cwd, "agent_model") || parentModelId || undefined;
   }
 
@@ -240,6 +251,7 @@ export function resolveAgentModelProvider(
       if (override.provider === null) return parentProvider;
       if (override.provider) return override.provider;
     }
+    if (tierModel) return tierModel.provider;
     return agent.provider || getSetting(cwd, "agent_provider") || parentProvider || undefined;
   }
 
@@ -257,6 +269,7 @@ export function resolveAgentModelProvider(
   return {
     model: resolveModel(),
     provider: resolveProvider(),
+    ...(tierModels.length > 0 ? { tierModels } : {}),
     ...(thinking !== undefined ? { thinking } : {}),
   };
 }

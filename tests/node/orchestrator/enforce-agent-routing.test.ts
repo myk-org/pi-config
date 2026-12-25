@@ -163,6 +163,9 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
 
     writeProjectSettings({ enforce_agent_routing: "overrides", agent_model: "gemini-2.5-flash" });
     assertBlocked(checkSpecialistDelegationBlock("pytest", repoDir), /test-runner/, "agent_model");
+
+    writeProjectSettings({ enforce_agent_routing: "overrides", low_tier_models: ["p/cheap"] });
+    assertBlocked(checkSpecialistDelegationBlock("pytest", repoDir), /test-runner/, "a tier list");
     assert.equal(checkSpecialistDelegationBlock("git fetch origin", repoDir), undefined);
 
     writeProjectSettings({ enforce_agent_routing: "all" });

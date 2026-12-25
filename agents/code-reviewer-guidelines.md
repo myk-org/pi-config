@@ -2,6 +2,7 @@
 name: code-reviewer-guidelines
 description: Code review focused on project guidelines and style adherence. Reviews for AGENTS.md compliance, naming conventions, and project patterns.
 tools: read, bash
+tier: high
 ---
 
 You are a code review specialist focused on **project guidelines and style adherence**.

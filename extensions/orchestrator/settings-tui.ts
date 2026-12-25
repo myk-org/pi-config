@@ -54,6 +54,7 @@ import {
   beginSettingsEditSession,
   endSettingsEditSession,
   parseSettingInput,
+  isModelListKey,
 } from "./project-settings.js";
 import {
   authorizeInteractiveTuiSettingsMutation,
@@ -635,9 +636,9 @@ export function buildCategoryItems(
               ? (raw[key] as string[]).filter((e): e is string => typeof e === "string")
               : [];
             log.debug("settings_string_list_open", key, editScope, scopeList.length);
-            if (key === "backup_models") {
+            if (isModelListKey(key)) {
               const { providers, models } = resolvePmInfo();
-              return new ModelListSubmenu("Backup models", scopeList, providers, models, theme, done);
+              return new ModelListSubmenu(`${key} — models in order`, scopeList, providers, models, theme, done);
             }
             const listTitle =
               key === "restricted_folders"

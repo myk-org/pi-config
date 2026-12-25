@@ -151,7 +151,7 @@
     "group": "Enforcement"
   },
   "enforce_agent_routing": {
-    "description": "Mechanically block direct orchestrator bash commands for mapped CLI specialists: off (prompt-only), overrides (only test-runner, when configured via agent_overrides or agent_model), or all (also github-expert and mutating git-expert)",
+    "description": "Mechanically block direct orchestrator bash commands for mapped CLI specialists: off (prompt-only), overrides (only test-runner, when it has a model of its own), or all (also github-expert and mutating git-expert)",
     "type": "string",
     "enum": [
       "off",
@@ -395,6 +395,27 @@
     "default": {},
     "group": "Provider"
   },
+  "high_tier_models": {
+    "description": "Ordered provider/model-id list for hard work: writing code, debugging, security and design. Empty = the session model",
+    "type": "string_list",
+    "env": "PI_HIGH_TIER_MODELS",
+    "default": [],
+    "group": "Provider"
+  },
+  "low_tier_models": {
+    "description": "Ordered provider/model-id list for simple work: searching, documentation, small reviews. Dreaming uses it too, unless internal_operations_model is set. Empty = the session model",
+    "type": "string_list",
+    "env": "PI_LOW_TIER_MODELS",
+    "default": [],
+    "group": "Provider"
+  },
+  "free_tier_models": {
+    "description": "Ordered provider/model-id list for mechanical work: git, GitHub, running tests, fetching docs. Empty = low_tier_models",
+    "type": "string_list",
+    "env": "PI_FREE_TIER_MODELS",
+    "default": [],
+    "group": "Provider"
+  },
   "backup_model_failover_enabled": {
     "description": "Enable opt-in automatic failover to backup_models on pre-stream provider errors (HTTP 429/5xx, rate limits, connection failures before output starts)",
     "type": "bool",
@@ -419,7 +440,7 @@
     "group": "Provider"
   },
   "job_first_response_timeout_seconds": {
-    "description": "Seconds an agent or internal operation waits for the first output of its model before it starts again on the next model (main session model, then backup_models). Needs backup_model_failover_enabled (0 = wait for the provider timeout)",
+    "description": "Seconds an agent or internal operation waits for the first output of its model before it starts again on the next model (rest of its tier, then with backup_model_failover_enabled the main session model and backup_models) (0 = wait for the provider timeout)",
     "type": "int",
     "env": "PI_JOB_FIRST_RESPONSE_TIMEOUT_SECONDS",
     "default": 120,

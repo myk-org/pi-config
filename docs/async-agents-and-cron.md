@@ -105,7 +105,7 @@ To pin one schedule without moving the whole session, enter a model override in 
 
 `cron_manage` stores that on the task and passes it as the subagent `explicit` override for
 that run only. A bare `model-id` keeps the normal provider resolution chain. An unpinned cron
-uses the worker's own chain (`agent_overrides[worker]` → worker frontmatter →
+runs on the `low` [model tier](configuration.html#model-tiers). Without that list it uses the worker's own chain (`agent_overrides[worker]` → worker frontmatter →
 `agent_provider`/`agent_model`) and does not inherit the session model.
 
 With `backup_model_failover_enabled`, an agent whose model does not work or does not answer starts again on

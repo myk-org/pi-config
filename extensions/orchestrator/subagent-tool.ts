@@ -102,6 +102,7 @@ import {
 } from "./resolve-agent-model.js";
 import { buildSubagentChildSpec, type SubagentModelRegistryLike } from "./subagent-child-spec.js";
 import type { IssuedConfirmBridgeToken, SubagentConfirmBridgeServer } from "./subagent-confirm-bridge.js";
+import { MODEL_TIERS, type ModelOverride, type ModelTier } from "./model-tiers.js";
 import { parseModelOverride, mergeModelOverride } from "./parse-model-override.js";
 import { clockHHMM, formatElapsedDuration, getPiInvocation, getProjectTmpDir } from "./utils.js";
 
@@ -159,6 +160,10 @@ const ASYNC_ONLY_AGENTS = new Set([
 ]);
 // ── Schemas ──────────────────────────────────────────────────────────────
 
+const tierSchema = (description: string) =>
+  Type.Optional(Type.Unsafe<ModelTier>({ type: "string", enum: [...MODEL_TIERS], description }));
+const TIER_DESCRIPTION =
+  "Only when this task is clearly harder or simpler than the agent's usual work, or to repeat a poor result on a stronger model: free (mechanical), low (simple), high (hard). Default: the agent's own tier";
 const TaskItem = Type.Object({
   agent: Type.String({ description: "Agent name" }),
   task: Type.String({ description: "Task to delegate" }),
@@ -166,6 +171,7 @@ const TaskItem = Type.Object({
   name: Type.Optional(Type.String({ description: "Display name for async status" })),
   taskId: Type.Optional(Type.String({ description: "Task ID to auto-complete when async finishes" })),
   model: Type.Optional(Type.String({ description: "Override model ('provider/model-id' or 'model-id')" })),
+  tier: tierSchema("Tier for this task (see the top-level `tier`)"),
 });
 const ChainItem = Type.Object({
   agent: Type.String({ description: "Agent name" }),
@@ -174,6 +180,7 @@ const ChainItem = Type.Object({
   }),
   cwd: Type.String({ description: "Working directory" }),
   taskId: Type.Optional(Type.String({ description: "Task ID to auto-complete when async step finishes" })),
+  tier: tierSchema("Tier for this step (see the top-level `tier`)"),
 });
 // pi 1.5.0's StringEnum returns a pi-schema Schema, which TypeBox's Static cannot
 // read — params.agentScope degraded to `unknown`. Unsafe keeps the JSON-Schema
@@ -219,7 +226,7 @@ function createSubagentParams() {
       Type.String({ description: "Display name for async status/notifications" }),
     ),
     taskId: Type.Optional(
-      Type.String({ description: "Task ID to auto-complete (required for async; '-1' only for read-only check)" }),
+      Type.String({ description: "Task ID to auto-complete when the agent finishes" }),
     ),
     asyncKill: Type.Optional(
       Type.String({ description: "Kill async agent(s) by name, id prefix, or 'all'" }),
@@ -230,6 +237,7 @@ function createSubagentParams() {
     model: Type.Optional(
       Type.String({ description: "Override model ('provider/model-id' or 'model-id')" }),
     ),
+    tier: tierSchema(TIER_DESCRIPTION),
   });
 }
 
@@ -469,7 +477,7 @@ export async function runSingleAgent(
   parentModelId?: string,
   parentProvider?: string,
   persistSession?: boolean,
-  explicit?: { model?: string; provider?: string },
+  explicit?: ModelOverride,
   displayName?: string,
   appendUsagePi?: PiAppendUsageTarget,
   thinkingContext?: SubagentThinkingContext,
@@ -828,7 +836,7 @@ export function taskIdError(taskId: string, lookup: (id: string) => boolean): st
   if (taskId === "-1") return null;
   return lookup(taskId)
     ? null
-    : `Task #${taskId} not found. Verify the task ID exists (use TaskList to check), or pass taskId: "-1" for a read-only check (editing or PR work needs a real task id).`;
+    : `Task #${taskId} not found. Verify the task ID exists (use TaskList to check), or leave taskId out.`;
 }
 
 /** Validate that a taskId references an existing task the agent may work on. Awaits the store
@@ -843,7 +851,7 @@ export async function validateTaskId(taskId: string, _cwd: string, sessionId?: s
     const task = store.get(taskId);
     if (task?.assignee === "user") {
       log.debug("task_id_validation_refused_owner", { taskId });
-      return `Task #${taskId} is assigned to the user (assignee="user"); agents cannot start or complete it. Pick an llm-assigned task or pass taskId: "-1" for a read-only check.`;
+      return `Task #${taskId} is assigned to the user (assignee="user"); agents cannot start or complete it. Pick an llm-assigned task or leave taskId out.`;
     }
     return taskIdError(taskId, () => Boolean(task));
   } catch (err) {
@@ -857,7 +865,7 @@ export async function validateTaskId(taskId: string, _cwd: string, sessionId?: s
 
 export function registerSubagentTool(
   pi: ExtensionAPI,
-  spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; name?: string; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; parentAfkState?: SessionAfkState; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; persistSession?: boolean; explicit?: { model?: string; provider?: string }; chain?: AsyncChainState; onComplete?: (result: { text: string; isError: boolean }) => void }) => { id: string; error?: string; model?: string },
+  spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; name?: string; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; parentAfkState?: SessionAfkState; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; persistSession?: boolean; explicit?: ModelOverride; chain?: AsyncChainState; onComplete?: (result: { text: string; isError: boolean }) => void }) => { id: string; error?: string; model?: string },
   killAsyncAgent: (target: string, origin?: AsyncKillOrigin) => { killed: string[]; errors: string[] },
   options?: SubagentToolOptions,
 ): void {
@@ -940,7 +948,7 @@ export function registerSubagentTool(
     agentName: string;
     agent: AgentConfig | undefined;
     stepCwd: string;
-    stepExplicit: { model?: string; provider?: string } | undefined;
+    stepExplicit: ModelOverride | undefined;
   };
 
   async function enforceModelOverrideGate(
@@ -952,7 +960,7 @@ export function registerSubagentTool(
     signal: AbortSignal | undefined,
     mkd: (mode: "single" | "parallel" | "chain") => (results: SingleResult[]) => SubagentDetails,
   ): Promise<
-    | { ok: true; explicits: Array<{ model?: string; provider?: string } | undefined> }
+    | { ok: true; explicits: Array<ModelOverride | undefined> }
     | { ok: false; response: { content: Array<{ type: "text"; text: string }>; details: SubagentDetails; isError: true } }
   > {
     const explicits = steps.map((s) => s.stepExplicit);
@@ -1255,11 +1263,6 @@ export function registerSubagentTool(
     meta: { agent: string; taskId: string; mode: "chain" | "parallel" | "single" },
   ) {
     log.warn("sync_subagent_task_refused", { ...meta, reason: taskErr.slice(0, 120) });
-    await sendSystemNote(
-      pi,
-      `🚨 CRITICAL: ${taskErr} (${where}). NO agents were spawned. Fix the taskId and retry.`,
-      { customType: "subagent-taskid-error", triggerTurn: true, deliverAs: "followUp" },
-    );
     return {
       content: [{ type: "text" as const, text: `${taskErr} (${where})` }],
       details,
@@ -1276,10 +1279,10 @@ export function registerSubagentTool(
     parentModelId: string | undefined,
     parentProvider: string | undefined,
     ctx: any,
-    explicit?: { model?: string; provider?: string },
+    explicit?: ModelOverride,
     signal?: AbortSignal,
     preResolvedStepAgents?: AgentConfig[][],
-    stepExplicits?: Array<{ model?: string; provider?: string } | undefined>,
+    stepExplicits?: Array<ModelOverride | undefined>,
   ) {
     const rawSteps = (params.chain ?? []) as Array<{ agent: string; task: string; cwd: string; taskId?: string }>;
     const steps = rawSteps.map((s) => ({ ...s }));
@@ -1295,22 +1298,8 @@ export function registerSubagentTool(
       const s = steps[i];
       if (!s.agent || !s.task) return fail(`Async chain step ${i + 1} requires both agent and task.`);
       if (!s.cwd) return fail(`${MISSING_CWD_ERROR} (chain step ${i + 1}, agent: ${s.agent})`);
-      if (s.taskId == null) {
-        // Force a follow-up turn so the AI MUST deal with this error, as the other async paths do
-        await sendSystemNote(
-          pi,
-          `🚨 CRITICAL: Async chain call was REJECTED — missing taskId for step ${i + 1} (${s.agent}). NO agents were spawned. You MUST retry with a taskId on every chain step. Use TaskList to find task IDs; "-1" is only for a single read-only check.`,
-          { customType: "subagent-taskid-error", triggerTurn: true, deliverAs: "followUp" },
-        );
-        return fail(`Missing required parameter: taskId. Every async agent MUST have a taskId (chain step ${i + 1}, agent: ${s.agent}).\n\nIf this step is working on a task: pass the task ID (e.g., taskId: "5")\nIf it is only doing a single read-only check: pass taskId: "-1" (editing or PR work needs a real task id)`);
-      }
-      const taskErr = await validateTaskId(s.taskId, ctx.cwd, ctx.sessionManager?.getSessionId?.());
+      const taskErr = await validateTaskId(s.taskId ?? "-1", ctx.cwd, ctx.sessionManager?.getSessionId?.());
       if (taskErr) {
-        await sendSystemNote(
-          pi,
-          `🚨 CRITICAL: ${taskErr} (chain step ${i + 1}, agent: ${s.agent}). NO agents were spawned. Fix the taskId and retry.`,
-          { customType: "subagent-taskid-error", triggerTurn: true, deliverAs: "followUp" },
-        );
         return fail(`${taskErr} (chain step ${i + 1}, agent: ${s.agent})`);
       }
     }
@@ -1420,50 +1409,28 @@ export function registerSubagentTool(
     parentModelId: string | undefined,
     parentProvider: string | undefined,
     ctx: any,
-    explicit?: { model?: string; provider?: string },
+    explicit?: ModelOverride,
     signal?: AbortSignal,
     preResolvedStepAgents?: AgentConfig[][],
-    stepExplicits?: Array<{ model?: string; provider?: string } | undefined>,
+    stepExplicits?: Array<ModelOverride | undefined>,
   ) {
+    params = {
+      ...params,
+      name: params.name || params.agent,
+      taskId: params.taskId ?? "-1",
+      tasks: params.tasks?.map((t: any) => ({ ...t, name: t.name || t.agent, taskId: t.taskId ?? "-1" })),
+      chain: params.chain?.map((s: any) => ({ ...s, taskId: s.taskId ?? "-1" })),
+    };
     if (params.chain && params.chain.length > 0) {
       return executeAsyncChain(params, agents, mkd, parentModelId, parentProvider, ctx, explicit, signal, preResolvedStepAgents, stepExplicits);
     }
 
     // Parallel async — spawn each task as a separate async agent
     if (params.tasks && params.tasks.length > 0) {
-      // Validate all tasks have names
-      const unnamed = params.tasks.filter((t: any) => !t.name);
-      if (unnamed.length > 0) {
-        return {
-          content: [{ type: "text" as const, text: `Async agents require a name for display in status line. Missing name for: ${unnamed.map((t: any) => t.agent).join(", ")}` }],
-          details: mkd("single")([]),
-          isError: true,
-        };
-      }
-      const noTaskId = params.tasks.filter((t: any) => t.taskId == null);
-      if (noTaskId.length > 0) {
-        const errorMsg = `Missing required parameter: taskId. Every async agent MUST have a taskId.\n\nMissing taskId for: ${noTaskId.map((t: any) => t.agent).join(", ")}\n\nIf an agent is working on a task: pass the task ID (e.g., taskId: "5")\nIf an agent is only doing a single read-only check: pass taskId: "-1" (editing or PR work needs a real task id)`;
-        // Force a follow-up turn so the AI MUST deal with this error
-        await sendSystemNote(
-          pi,
-          `🚨 CRITICAL: Async subagent call was REJECTED — missing taskId for: ${noTaskId.map((t: any) => t.agent).join(", ")}. NO agents were spawned. You MUST retry with taskId for each agent. Use TaskList to find task IDs; "-1" is only for a single read-only check.`,
-          { customType: "subagent-taskid-error", triggerTurn: true, deliverAs: "followUp" },
-        );
-        return {
-          content: [{ type: "text" as const, text: errorMsg }],
-          details: mkd("single")([]),
-          isError: true,
-        };
-      }
       for (const t of params.tasks) {
         const tid = t.taskId as string;
         const taskErr = await validateTaskId(tid, ctx.cwd, ctx.sessionManager?.getSessionId?.());
         if (taskErr) {
-          await sendSystemNote(
-            pi,
-            `🚨 CRITICAL: ${taskErr} (agent: ${t.agent}). NO agents were spawned. Fix the taskId and retry.`,
-            { customType: "subagent-taskid-error", triggerTurn: true, deliverAs: "followUp" },
-          );
           return {
             content: [{ type: "text" as const, text: `${taskErr} (agent: ${t.agent})` }],
             details: mkd("single")([]),
@@ -1488,7 +1455,7 @@ export function registerSubagentTool(
         : undefined;
       for (let i = 0; i < params.tasks.length; i++) {
         const t = params.tasks[i];
-        const taskExplicit = stepExplicits ? stepExplicits[i] : mergeModelOverride(t.model, explicit);
+        const taskExplicit = stepExplicits ? stepExplicits[i] : mergeModelOverride(t, explicit);
         const r = spawnAsyncAgent(t.agent, t.task, t.cwd, agents, {
           fireAndForget: params.fireAndForget,
           name: t.name,
@@ -1538,35 +1505,9 @@ export function registerSubagentTool(
         isError: true,
       };
     }
-    if (!params.name) {
-      return {
-        content: [{ type: "text" as const, text: "Async agents require a name for display in status line (e.g., 'Dream', 'Code Review', 'PR #42')." }],
-        details: mkd("single")([]),
-        isError: true,
-      };
-    }
-    if (params.taskId == null) {
-      const errorMsg = `Missing required parameter: taskId. Every async agent MUST have a taskId.\n\nIf this agent is working on a task: pass the task ID (e.g., taskId: "5")\nIf this agent is only doing a single read-only check: pass taskId: "-1" (editing or PR work needs a real task id)\n\nExample: subagent(agent="${params.agent}", task="...", async=true, name="${params.name}", taskId="-1")`;
-      // Force a follow-up turn so the AI MUST deal with this error
-      await sendSystemNote(
-        pi,
-        `🚨 CRITICAL: Async subagent call for "${params.agent}" was REJECTED — missing taskId. The agent was NOT spawned. You MUST retry the subagent call with taskId. Use TaskList to find the task ID; "-1" is only for a single read-only check. Do NOT proceed without fixing this.`,
-        { customType: "subagent-taskid-error", triggerTurn: true, deliverAs: "followUp" },
-      );
-      return {
-        content: [{ type: "text" as const, text: errorMsg }],
-        details: mkd("single")([]),
-        isError: true,
-      };
-    }
     {
       const taskErr = await validateTaskId(params.taskId, ctx.cwd, ctx.sessionManager?.getSessionId?.());
       if (taskErr) {
-        await sendSystemNote(
-          pi,
-          `🚨 CRITICAL: ${taskErr} The agent was NOT spawned. Fix the taskId and retry.`,
-          { customType: "subagent-taskid-error", triggerTurn: true, deliverAs: "followUp" },
-        );
         return {
           content: [{ type: "text" as const, text: taskErr }],
           details: mkd("single")([]),
@@ -1624,10 +1565,10 @@ export function registerSubagentTool(
     parentModelId: string | undefined,
     parentProvider: string | undefined,
     sessionId?: string,
-    explicit?: { model?: string; provider?: string },
+    explicit?: ModelOverride,
     projectCwd?: string,
     thinkingContext?: SubagentThinkingContext,
-    stepExplicits?: Array<{ model?: string; provider?: string } | undefined>,
+    stepExplicits?: Array<ModelOverride | undefined>,
     issueConfirmBridgeToken?: SyncConfirmBridgeIssuer,
     getParentAfkState?: () => SessionAfkState,
   ) {
@@ -1764,10 +1705,10 @@ export function registerSubagentTool(
     parentModelId: string | undefined,
     parentProvider: string | undefined,
     sessionId?: string,
-    explicit?: { model?: string; provider?: string },
+    explicit?: ModelOverride,
     projectCwd?: string,
     thinkingContext?: SubagentThinkingContext,
-    taskExplicits?: Array<{ model?: string; provider?: string } | undefined>,
+    taskExplicits?: Array<ModelOverride | undefined>,
     issueConfirmBridgeToken?: SyncConfirmBridgeIssuer,
     getParentAfkState?: () => SessionAfkState,
   ) {
@@ -1855,7 +1796,7 @@ export function registerSubagentTool(
         const label = t.name || t.agent;
         activeAgents.add(label);
         updateWorking();
-        const taskExplicit = taskExplicits ? taskExplicits[i] : mergeModelOverride(t.model, explicit);
+        const taskExplicit = taskExplicits ? taskExplicits[i] : mergeModelOverride(t, explicit);
         const r = await runSingleAgent(
           agents,
           t.agent,
@@ -1929,7 +1870,7 @@ export function registerSubagentTool(
     parentModelId: string | undefined,
     parentProvider: string | undefined,
     sessionId?: string,
-    explicit?: { model?: string; provider?: string },
+    explicit?: ModelOverride,
     projectCwd?: string,
     thinkingContext?: SubagentThinkingContext,
     issueConfirmBridgeToken?: SyncConfirmBridgeIssuer,
@@ -2230,7 +2171,9 @@ export function registerSubagentTool(
       const parentModelId = ctx.model?.id as string | undefined;
       const parentProvider = ctx.model?.provider as string | undefined;
       // Parse explicit model override from params (applies to all execution modes)
-      const explicitOverride = parseModelOverride(params.model);
+      const explicitOverride: ModelOverride | undefined = params.tier
+        ? { ...parseModelOverride(params.model), tier: params.tier }
+        : parseModelOverride(params.model);
 
       const hasChain = (params.chain?.length ?? 0) > 0;
       const hasTasks = (params.tasks?.length ?? 0) > 0;
@@ -2472,14 +2415,14 @@ export function registerSubagentTool(
             agentName: s.agent,
             agent: (chainStepDiscoveries?.[i]?.agents ?? agents).find((a) => a.name === s.agent),
             stepCwd: s.cwd || fallbackCwd,
-            stepExplicit: explicitOverride,
+            stepExplicit: mergeModelOverride(s, explicitOverride),
           }))
         : hasTasks
           ? params.tasks!.map((t) => ({
               agentName: t.agent,
               agent: agents.find((a) => a.name === t.agent),
               stepCwd: t.cwd || fallbackCwd,
-              stepExplicit: mergeModelOverride(t.model, explicitOverride),
+              stepExplicit: mergeModelOverride(t, explicitOverride),
             }))
           : [
               {

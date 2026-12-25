@@ -4,7 +4,13 @@ Pi ships 32 specialist agents in `agents/`. Each one is a markdown file with YAM
 
 Specialists are meant to be **delegated to, not imitated**. The orchestrator reads the routing rules, spawns the matching specialist through the `subagent` tool, and merges the result — it does not do the specialist's job inline.
 
-> **Note:** None of the bundled agents pin a `model` or `provider` in their frontmatter. Every agent runs on whatever model the session resolves to, unless you override it per call or through `agent_overrides` in settings.
+> **Note:** None of the bundled agents pin a `model` or `provider` in their frontmatter. Each one has a `tier`, and runs on the first model you list for that [tier](configuration.html#model-tiers). Without tier lists every agent runs on the session model. A model in the call or in `agent_overrides` wins.
+
+| Tier | Agents |
+|---|---|
+| `free` | `docs-fetcher`, `git-expert`, `github-expert`, `test-runner` |
+| `low` | `api-documenter`, `bash-expert`, `code-reviewer-docs`, `docker-expert`, `e2e-test-executor`, `issue-reviewer-scope`, `jenkins-expert`, `scout`, `technical-documentation-writer` |
+| `high` | all other bundled agents |
 
 ## How routing works
 
@@ -19,7 +25,7 @@ Routing is defined in `rules/10-agent-routing.md`, not by the model guessing fro
 Two hard rules live in the same file:
 
 - **Documentation is delegated, never fetched inline.** The orchestrator must not fetch external library or framework docs itself — it spawns `docs-fetcher`, which tries `llms.txt` first and extracts only the relevant sections. Skip it when the task is standard-library only, or when the docs were already fetched earlier in the conversation.
-- **Model overrides are explicit.** When you ask for a specific model, the orchestrator calls `list_models` to discover valid `provider/model-id` pairs and passes `model` to `subagent`. An explicit `model` argument beats `agent_overrides`, agent frontmatter, and settings. In parallel task arrays, a per-task `model` wins over the top-level fallback; chain steps share the top-level `model`.
+- **Model overrides are explicit.** When you ask for a specific model, the orchestrator calls `list_models` to discover valid `provider/model-id` pairs and passes `model` to `subagent`. An explicit `model` argument beats `agent_overrides`, tiers, agent frontmatter, and settings. In parallel task arrays, a per-task `model` wins over the top-level fallback; chain steps share the top-level `model`.
 
 A few agents are deliberately **not** in the chat routing table. The five `code-reviewer-*` agents and `test-runner` are dispatched by the review loop in `rules/20-code-review-loop.md` — all six run in parallel after every code change, and the first review is never skipped. The three `issue-reviewer-*` agents are dispatched together by the `/issue-review` prompt template. Use chat routing rules, prompt templates, or slash commands deliberately; see [Managing Custom Agents](managing-custom-agents.html) for how the two styles differ.
 

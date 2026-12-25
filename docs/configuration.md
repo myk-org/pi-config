@@ -166,7 +166,7 @@ See [Managing Custom Agents](managing-custom-agents.html) for details.
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `enforce_agent_routing` | string (`"off"`, `"overrides"`, `"all"`) | `"overrides"` | `PI_ENFORCE_AGENT_ROUTING` | Mechanically blocks direct top-level orchestrator `bash` invocations for mapped CLI specialists (`test-runner`, and with `"all"` also `github-expert` and mutating `git-expert` commands). | `"overrides"` blocks only `test-runner` commands, and only when `test-runner` has a non-null `agent_overrides` entry (provider or model) or `agent_model` is set — `git` and `gh` commands run directly, because an agent for one short command costs more than the command; `"all"` blocks all mapped CLI specialists regardless of overrides; `"off"` disables mechanical blocking (prompt-only routing). Mutating `git` includes `commit`, `push`, `pull`, `fetch`, `checkout`, `switch`, `merge`, `rebase`, `add`, `reset`, `cherry-pick`, `rm`, `restore`, `revert`, `update-index`, `mv`, `am`, `clean`, and mutating forms of `branch`, `worktree`, `tag`, and `stash`. Read-only `git` commands (`status`, `diff`, `log`, `rev-parse`, `show`, `ls-files`, `branch --show-current`/`-a`/`-l`/`--list`, `worktree list`, `tag -l`/`--list`, `stash list`/`show`), subagent child processes (`PI_SUBAGENT_CHILD=1`), `myk-pi-tools`, `statuspage.py`, `development/deploy-*.sh`, `.dev/deploy-*.sh`, and `enforcement_allowed_commands` entries are never blocked. Note: setting `enforcement_allowed_commands` also restricts memory `run_after` actions to listed commands, so prefer changing `enforce_agent_routing` or `agent_overrides` unless you intentionally want that allowlist. |
+| `enforce_agent_routing` | string (`"off"`, `"overrides"`, `"all"`) | `"overrides"` | `PI_ENFORCE_AGENT_ROUTING` | Mechanically blocks direct top-level orchestrator `bash` invocations for mapped CLI specialists (`test-runner`, and with `"all"` also `github-expert` and mutating `git-expert` commands). | `"overrides"` blocks only `test-runner` commands, and only when `test-runner` has a model of its own: a non-null `agent_overrides` entry (provider or model), `agent_model`, `free_tier_models` or `low_tier_models` — `git` and `gh` commands run directly, because an agent for one short command costs more than the command; `"all"` blocks all mapped CLI specialists regardless of overrides; `"off"` disables mechanical blocking (prompt-only routing). Mutating `git` includes `commit`, `push`, `pull`, `fetch`, `checkout`, `switch`, `merge`, `rebase`, `add`, `reset`, `cherry-pick`, `rm`, `restore`, `revert`, `update-index`, `mv`, `am`, `clean`, and mutating forms of `branch`, `worktree`, `tag`, and `stash`. Read-only `git` commands (`status`, `diff`, `log`, `rev-parse`, `show`, `ls-files`, `branch --show-current`/`-a`/`-l`/`--list`, `worktree list`, `tag -l`/`--list`, `stash list`/`show`), subagent child processes (`PI_SUBAGENT_CHILD=1`), `myk-pi-tools`, `statuspage.py`, `development/deploy-*.sh`, `.dev/deploy-*.sh`, and `enforcement_allowed_commands` entries are never blocked. Note: setting `enforcement_allowed_commands` also restricts memory `run_after` actions to listed commands, so prefer changing `enforce_agent_routing` or `agent_overrides` unless you intentionally want that allowlist. |
 
 ```json
 {
@@ -418,9 +418,13 @@ export PI_DECISION_MODEL_TIMEOUT_MS=2500
 |---|---|---|
 | 1 | Explicit call override (`subagent(model=...)` — gated when overriding a non-null `agent_overrides[name]` provider/model) | `agent_overrides[name].thinking` (`null` → inherit parent session) |
 | 2 | `agent_overrides[name]` (`null` → parent) | Agent frontmatter (`thinking`) |
-| 3 | Agent frontmatter (`provider`, `model`) | Parent session active thinking level (clamped to target model) |
-| 4 | `agent_provider` / `agent_model` | — |
-| 5 | Parent session provider/model | — |
+| 3 | [Tier](#model-tiers) named in the call (`subagent(tier=...)`) | Parent session active thinking level (clamped to target model) |
+| 4 | Agent frontmatter (`provider`, `model`) | — |
+| 5 | Tier of the agent (`tier` in its frontmatter) | — |
+| 6 | `agent_provider` / `agent_model` | — |
+| 7 | Parent session provider/model | — |
+
+A tier without any listed model is skipped.
 
 ```json
 {
@@ -477,6 +481,30 @@ See [Vertex Claude Provider](vertex-claude-provider.html) for details.
   "claude_sdk_enabled": false
 }
 ```
+
+### Model tiers
+
+List your models once, by what the work needs, instead of setting a model for every agent.
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `high_tier_models` | string[] | `[]` | `PI_HIGH_TIER_MODELS` | Models for hard work: writing code, debugging, security, design. | Empty: this work runs on the session model. |
+| `low_tier_models` | string[] | `[]` | `PI_LOW_TIER_MODELS` | Models for simple work: searching, documentation, small reviews. | Empty: this work runs on the session model. Dreaming uses this list too, unless `internal_operations_model` is set. |
+| `free_tier_models` | string[] | `[]` | `PI_FREE_TIER_MODELS` | Models for mechanical work: `git`, GitHub, running tests, fetching docs. | Empty: this work uses `low_tier_models`. |
+
+```json
+{
+  "high_tier_models": ["anthropic/claude-opus-5-6"],
+  "low_tier_models": ["anthropic/claude-haiku-5-5", "google/gemini-2.5-flash"],
+  "free_tier_models": ["openrouter/some-free-model"]
+}
+```
+
+- **No model decides the tier.** Every bundled agent has one in its frontmatter, see the [Agent Reference](agents-reference.html). The orchestrator names another
+  tier only when a task is clearly harder or simpler than usual, or to repeat a poor result on a stronger model.
+- **Order counts.** The first model with a login runs. When it fails before any output, the next one takes over, then the models of the stronger tiers. This does
+  not need `backup_model_failover_enabled`; with that setting on, the session model and `backup_models` follow at the end.
+- **Exceptions stay possible.** An entry in `agent_overrides` with a `provider` or `model` wins over the tier.
 
 ### `backup_model_failover_enabled`
 
@@ -537,7 +565,7 @@ export PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES=10
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `job_first_response_timeout_seconds` | int | `120` | `PI_JOB_FIRST_RESPONSE_TIMEOUT_SECONDS` | How long an agent or internal operation waits for the first output of its model (`0`–`3600`). | After this time the job starts again on the next model of the [fallback chain](#model-fallback-for-agents-and-internal-operations). Text, thinking and tool calls all count as output. `0` waits for the provider's own timeout. Needs `backup_model_failover_enabled`. |
+| `job_first_response_timeout_seconds` | int | `120` | `PI_JOB_FIRST_RESPONSE_TIMEOUT_SECONDS` | How long an agent or internal operation waits for the first output of its model (`0`–`3600`). | After this time the job starts again on the next model of the [fallback chain](#model-fallback-for-agents-and-internal-operations). Text, thinking and tool calls all count as output. `0` waits for the provider's own timeout. Only used when there is a next model. |
 
 ```json
 {
@@ -553,11 +581,12 @@ export PI_JOB_FIRST_RESPONSE_TIMEOUT_SECONDS=120
 
 With `backup_model_failover_enabled: true`, work that can have its own model tries these models in order:
 
-1. Its own model, for example from `agent_overrides`, `internal_operations_model`, `advisor_model` or `decision_model_id`
-2. The current model of the main session
-3. `backup_models`, in order
+1. Its own model, for example from a [tier](#model-tiers), `agent_overrides`, `internal_operations_model`, `advisor_model` or `decision_model_id`
+2. For agents on a tier: the rest of that tier, then the stronger tiers (also with `backup_model_failover_enabled: false`)
+3. The current model of the main session
+4. `backup_models`, in order
 
-Models without a login are left out of steps 2 and 3.
+Models without a login are left out of steps 2 to 4.
 
 | Work | Moves to the next model when | Good to know |
 |---|---|---|
@@ -833,7 +862,7 @@ export PI_INTERNAL_OPERATIONS_PROVIDER=openai
 export PI_INTERNAL_OPERATIONS_MODEL=gpt-5.4
 ```
 
-> **Note:** Both `internal_operations_provider` and `internal_operations_model` must be set together to override the session model for background dreaming. Cron jobs use the worker's normal model resolution chain (`agent_overrides`, frontmatter, `agent_provider`/`agent_model`) unless pinned via `/cron`.
+> **Note:** Both `internal_operations_provider` and `internal_operations_model` must be set together to override the session model for background dreaming. A cron without its own model runs on the `low` [tier](#model-tiers), then on the worker's normal model resolution chain (`agent_overrides`, frontmatter, `agent_provider`/`agent_model`) unless pinned via `/cron`.
 
 See [Background Memory Consolidation (Dreaming)](background-dreaming.html) for details.
 
