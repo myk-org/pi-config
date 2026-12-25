@@ -180,8 +180,9 @@ startSidecar({ agentDir: "/etc/pi-sidecar/agent" });
 Precedence: explicit `agentDir` option → `PI_SIDECAR_AGENT_DIR` (trimmed,
 non-empty) → `/tmp/pi-sidecar-agent`. The default folder is used only when it
 belongs to the sidecar's user (or root) and nobody else may write to it;
-otherwise the sidecar logs a warning and uses a new private folder. Resolution is
-logged at startup. Use an absolute path — a relative path resolves against the
+otherwise the sidecar logs a warning and uses a private folder that it removes on
+exit. Where owners cannot be checked (Windows), an existing default folder is not
+used: set one explicitly. Resolution is logged at startup. Use an absolute path — a relative path resolves against the
 sidecar process's cwd, which differs between the CLI entry and embedded
 `startSidecar()` callers.
 
@@ -519,6 +520,8 @@ npx pi-sidecar-start
 npx pi-sidecar-start --stop
 npx pi-sidecar-start --help
 ```
+
+On `SIGTERM` or `SIGINT` the server finishes running requests, closes its sessions and exits 0.
 
 ## License
 

@@ -1,6 +1,6 @@
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import {
@@ -10,7 +10,7 @@ import {
   readSettingsSeed,
   resolveInternalAgentDir,
 } from "../../src/sessions.js";
-import { privateDefaultAgentDir } from "../../src/provider-runtime.js";
+import { isPrivateDir } from "../../src/provider-runtime.js";
 import { createLogger } from "../../src/logger.js";
 import { makeTempDir } from "./helpers/temp-dirs.js";
 
@@ -89,24 +89,16 @@ describe("resolveInternalAgentDir", () => {
   });
 });
 
-describe("privateDefaultAgentDir", () => {
-  it("uses the default folder only when no other user can have written to it", () => {
-    const base = makeTempDir("sidecar-default-");
-    const dir = join(base, "agent");
-    const isPrivate = (path: string) => (statSync(path).mode & 0o777) === 0o700;
-    assert.equal(privateDefaultAgentDir(dir), dir);
-    assert.ok(isPrivate(dir));
-    assert.equal(privateDefaultAgentDir(dir), dir, "an own folder is used again");
-
-    symlinkSync(dir, join(base, "link"));
-    const replaced = [privateDefaultAgentDir(join(base, "link"))];
-    if (process.getuid!() !== 0) replaced.push(privateDefaultAgentDir(dir, process.getuid!() + 1));
-    chmodSync(dir, 0o777);
-    replaced.push(privateDefaultAgentDir(dir));
-    for (const path of replaced) {
-      assert.ok(![dir, join(base, "link")].includes(path) && isPrivate(path));
-      rmSync(path, { recursive: true });
-    }
+describe("isPrivateDir", () => {
+  it("accepts only a folder that no other user can have written to", () => {
+    const dir = (uid: number, mode: number, isDirectory = true) => ({ uid, mode, isDirectory: () => isDirectory });
+    assert.equal(isPrivateDir(dir(1000, 0o40700), 1000), true);
+    assert.equal(isPrivateDir(dir(0, 0o40755), 1000), true, "a folder root prepared");
+    assert.equal(isPrivateDir(dir(1001, 0o40700), 1000), false, "another user's folder");
+    assert.equal(isPrivateDir(dir(1000, 0o40770), 1000), false, "group may write");
+    assert.equal(isPrivateDir(dir(1000, 0o41777), 1000), false, "everyone may write");
+    assert.equal(isPrivateDir(dir(1000, 0o120777, false), 1000), false, "a link");
+    assert.equal(isPrivateDir(dir(0, 0o40700), undefined), false, "owner cannot be checked");
   });
 });
 
