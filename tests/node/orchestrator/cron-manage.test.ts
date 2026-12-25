@@ -256,7 +256,7 @@ describe("cron_manage edit (#1381)", () => {
     assert.match(await execTool(h, { action: "edit", id: "persist:job-1", interval_seconds: 5 }), /^Error: interval_seconds/);
     assert.match(await execTool(h, { action: "edit", id: "persist:job-1", interval_seconds: 60, at_hour: 9 }), /^Error: specify either/);
     assert.match(await execTool(h, { action: "edit", id: "persist:job-1", at_minute: 15 }), /^Error: at_minute requires at_hour/);
-    assert.match(await execTool(h, { action: "edit", id: "persist:job-1", task: "   " }), /^Error: task must be/);
+    assert.match(await execTool(h, { action: "edit", id: "persist:job-1", task: "   " }), /^Error: a task or a precheck command is required/);
     assert.match(await execTool(h, { action: "edit", id: "persist:job-1", description: "" }), /^Error: description must be/);
     assert.match(await execTool(h, { action: "edit", id: "persist:job-1", model: "bad/" }), /^Error: model must be/);
     assert.equal(await execTool(h, { action: "edit", id: "persist:missing", description: "x" }), "Task not found.");

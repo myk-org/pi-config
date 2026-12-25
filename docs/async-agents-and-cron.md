@@ -143,6 +143,26 @@ A quiet cron still starts a worker on every run. When a command can show the mon
 - Print only what matters. A timestamp or counter in the output counts as a change every time.
 - `/cron` shows the command in the task details, and PiDash and `/api/crons` (`hasPrecheck`) show that one is set. Pass `precheck: ""` on `edit` to remove it.
 
+### Monitor With a Command Only, Without a Model
+
+When the output of the command is all you need, leave the task out. No model runs at all:
+
+> Every 10 minutes, run this command and tell me what is new. No worker.
+
+```bash
+gh pr list --json number,isDraft --jq '.[] | select(.isDraft | not) | "ready: #\(.number)"'
+```
+
+- Pi compares the output line by line with the last run and sends only the new lines to the session. When there are none, nothing is sent and the run is recorded as `noop`.
+- Print one line per item, and nothing when all is well. A line that disappears and comes back is sent again.
+- One message holds at most 4,000 characters. The remaining lines follow with the next runs.
+- In `/cron`, the **Command** field adds, changes or removes the command.
+- A failing command is reported once, with the end of its error output, until it works again.
+- The command may take 5 minutes. All other rules of a pre-check apply.
+
+For open pull requests, `scripts/statuspage/statuspage.py --actions` updates the status page and prints one line for each pull request that is ready, approved, failing, in
+conflict or merged.
+
 ### Use Fire-and-Forget for Maintenance Jobs
 
 For maintenance tasks where you do not want a follow-up result injected back into chat, ask for fire-and-forget behavior:

@@ -24,7 +24,7 @@ afterEach(() => {
   clearSettingsCache();
 });
 
-const hash = (value: string): CronPrecheckResult => ({ ok: true, hash: value });
+const hash = (value: string): CronPrecheckResult => ({ ok: true, hash: value, output: value });
 
 function harness() {
   const handlers = new Map<string, Function>();
@@ -32,6 +32,7 @@ function harness() {
   const timers: Array<{ fn: Function; cleared?: boolean }> = [];
   const spawned: string[] = [];
   const notices: string[] = [];
+  const sent: string[] = [];
   const state = { result: hash("a") as CronPrecheckResult, now: 1_000_000, during: undefined as (() => Promise<unknown>) | undefined };
   const original = { setTimeout: global.setTimeout, clearTimeout: global.clearTimeout, setInterval: global.setInterval, clearInterval: global.clearInterval, now: Date.now };
   Date.now = () => state.now;
@@ -46,6 +47,7 @@ function harness() {
     registerTool: (spec: any) => { tool = spec; },
     registerCommand() {},
     sendUserMessage() {},
+    sendMessage: (message: any) => { sent.push(message.content.split("\n").slice(3).join("|")); },
   };
   let cron!: ReturnType<typeof registerCron>;
   withSubagentChildEnv(undefined, () => {
@@ -67,6 +69,7 @@ function harness() {
     state,
     spawned,
     notices,
+    sent,
     exec,
     task: () => cron.getCronTasks()[0]!,
     add: () => exec({ action: "add", description: "check", task: "Report new PRs", interval_seconds: 60, quiet_on_noop: true, precheck: "list-prs" }),
@@ -168,6 +171,69 @@ describe("cron pre-check scheduling", () => {
   });
 });
 
+describe("cron without a task", () => {
+  const command = { action: "add", description: "PRs", interval_seconds: 60, precheck: "list-actions" };
+
+  it("sends each new line once, without a worker", async () => {
+    const h = harness();
+    await h.exec(command);
+    const seen: Array<string | undefined> = [];
+    for (const output of ["ready: #1\n", "ready: #1\nfailing: #2\n", "failing: #2\n", "", "ready: #1\n"]) {
+      h.state.result = hash(output);
+      await h.fire();
+      seen.push(h.sent.pop());
+      assert.equal(h.task().lastOutcome, seen.at(-1) === undefined ? "noop" : "delivered");
+    }
+    assert.deepEqual(seen, ["ready: #1", "failing: #2", undefined, undefined, "ready: #1"]);
+    h.state.result = hash("[NOOP] is a normal line here");
+    await h.fire();
+    assert.equal(h.task().lastOutcome, "delivered");
+    assert.deepEqual(h.spawned, []);
+  });
+
+  it("sends lines over the size limit with the next run", async () => {
+    const h = harness();
+    await h.exec(command);
+    const lines = ["a", "b", "c"].map((letter) => letter.repeat(1900));
+    h.state.result = hash([...lines, "d".repeat(5000)].join("\n"));
+    for (let i = 0; i < 4; i++) await h.fire();
+    assert.deepEqual(h.sent, [
+      `${lines[0]}|${lines[1]}|(2 more new lines follow with the next run)`,
+      `${lines[2]}|(1 more new lines follow with the next run)`,
+      `${"d".repeat(4000)}|(this line is cut: 1000 more characters)`,
+    ]);
+  });
+
+  it("sends nothing when the cron is paused while its command runs", async () => {
+    const h = harness();
+    await h.exec(command);
+    h.state.during = () => h.exec({ action: "pause", id: `session:${h.task().id}` });
+    await h.fire();
+    assert.deepEqual(h.sent, []);
+  });
+
+  it("reports a failure once and does not repeat old lines after it", async () => {
+    const h = harness();
+    await h.exec(command);
+    const seen: string[][] = [];
+    const failed = (stderr: string): CronPrecheckResult => ({ ok: false, reason: "exit code 1", stderr });
+    for (const result of [hash("ready: #1"), failed("at 10:00"), failed("at 10:10"), hash("ready: #1"), failed("at 10:30")]) {
+      h.state.result = result;
+      await h.fire();
+      seen.push(h.sent.splice(0));
+    }
+    assert.deepEqual(seen, [["ready: #1"], ["The command failed: exit code 1|at 10:00"], [], [], ["The command failed: exit code 1|at 10:30"]]);
+  });
+
+  it("needs a command, also after an edit", async () => {
+    const h = harness();
+    assert.match(await h.exec({ action: "add", description: "nothing", interval_seconds: 60 }), /^Error: /);
+    await h.exec(command);
+    assert.match(await h.exec({ action: "edit", id: `session:${h.task().id}`, precheck: "" }), /^Error: /);
+    assert.equal(h.task().precheck, "list-actions");
+  });
+});
+
 describe("runCronPrecheck", () => {
   const ctx = { isProjectTrusted: () => true };
 
@@ -179,7 +245,7 @@ describe("runCronPrecheck", () => {
   });
 
   it("reports a non-zero exit code", async () => {
-    assert.deepEqual(await runCronPrecheck("echo a; exit 3", cwd, ctx), { ok: false, reason: "exit code 3" });
+    assert.deepEqual(await runCronPrecheck("echo a; echo why >&2; exit 3", cwd, ctx), { ok: false, reason: "exit code 3", stderr: "why" });
   });
 
   it("does not run a command that bash enforcement blocks", async () => {

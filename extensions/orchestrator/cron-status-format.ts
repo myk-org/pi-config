@@ -276,7 +276,7 @@ export function cronDetailRows(
   if (task.sessionLabel) rows.push(["Session", task.sessionLabel]);
   if (task.model) rows.push(["Model", task.model]);
   if (task.quiet_on_noop) rows.push(["Mode", "quiet on noop"]);
-  if (task.precheck) rows.push(["Pre-check", task.precheck]);
+  if (task.precheck) rows.push([task.task ? "Pre-check" : "Command", task.precheck]);
   if (task.runCount !== undefined) {
     rows.push(["Runs", `${task.runCount}${task.lastOutcome ? ` (last: ${task.lastOutcome})` : ""}`]);
   } else if (task.lastOutcome) {

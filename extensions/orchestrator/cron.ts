@@ -8,13 +8,14 @@ import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "../shared/logger.js";
 import { TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 import type { TooltipContent } from "../shared/tui-tooltip.js";
-import { runCronPrecheck, type CronPrecheckRunner } from "./cron-precheck.js";
+import { sendTrackedDelivery } from "../shared/queued-deliveries.js";
+import { COMMAND_CRON_LIMITS, runCronPrecheck, type CronPrecheckRunner } from "./cron-precheck.js";
 import { formatCronSchedule, formatCronStatusSlot, cronStateLabel, toCronStatusTaskView, type CronPauseResult, type CronScopeResult } from "./cron-status-format.js";
 import { parseModelOverride } from "./parse-model-override.js";
 import { openCronStatusOverlay } from "./cron-status-ui.js";
 import { clearSlotTooltip, setSlot, setSlotTooltip } from "./status-bar.js";
 import { hasInteractiveTui, isBrowserDispatch, isHeadlessChildSession } from "../shared/live-ctx.js";
-import { acquireLeaderLock, applyCronRunOutcomeUpdate, assertPrecheckSupported, durableCronSupported, isCronNoopOutput, isLeaderLockCurrent, isPrecheckUnchanged, normalizePrecheck, validatePrecheckFields, type CronPrecheckState, mutateDurableCronStore, readDurableCronStore, readDurableCronStoreOutcome, recordDurableCronRunOutcome, refreshLeaderLock, releaseLeaderLock, setDurableCronPaused, validateDurableCronTask, type CronLockOwner, type CronRunOutcome, type CronScope, type DurableCronTask } from "./cron-store.js";
+import { acquireLeaderLock, applyCronRunOutcomeUpdate, assertPrecheckSupported, hasCronWork, durableCronSupported, isCronNoopOutput, isLeaderLockCurrent, isPrecheckUnchanged, normalizePrecheck, validatePrecheckFields, type CronPrecheckState, mutateDurableCronStore, readDurableCronStore, readDurableCronStoreOutcome, recordDurableCronRunOutcome, refreshLeaderLock, releaseLeaderLock, setDurableCronPaused, validateDurableCronTask, type CronLockOwner, type CronRunOutcome, type CronScope, type DurableCronTask } from "./cron-store.js";
 
 export { isCronNoopOutput, type CronRunOutcome } from "./cron-store.js";
 
@@ -22,6 +23,8 @@ export { isCronNoopOutput, type CronRunOutcome } from "./cron-store.js";
 export const CRON_QUIET_NOOP_PROMPT_SUFFIX =
   '\n\nIf nothing changed or requires attention since the last run, your whole reply must be one plain line that starts with [NOOP] (optionally followed by a brief reason, e.g. "[NOOP] no changes"). If there is something to report, do not write [NOOP] anywhere.';
 
+/** Longest message of a cron without a task. */
+const COMMAND_CRON_MAX_CHARS = 4_000;
 const EDITABLE_CRON_FIELDS = ["description", "task", "model", "interval_seconds", "at_hour", "at_minute", "quiet_on_noop", "precheck"] as const;
 
 const log = createLogger("cron");
@@ -42,7 +45,7 @@ function readSessionTasks(file: string): unknown[] {
 }
 function validateSessionCronTask(task: unknown): asserts task is CronTask {
   const value = task as CronTask;
-  if (!value || typeof value !== "object" || typeof value.id !== "string" || !value.id || typeof value.description !== "string" || typeof value.task !== "string" || !value.task.trim() || !Number.isFinite(value.createdAt)) throw new Error("Invalid session cron task");
+  if (!value || typeof value !== "object" || typeof value.id !== "string" || !value.id || typeof value.description !== "string" || typeof value.task !== "string" || !hasCronWork(value) || !Number.isFinite(value.createdAt)) throw new Error("Invalid session cron task");
   validateSchedule({ interval_seconds: value.intervalMs === undefined ? undefined : value.intervalMs / 1000, at_hour: value.atHour, at_minute: value.atMinute });
   if (value.model !== undefined && (typeof value.model !== "string" || !parseModelOverride(value.model))) throw new Error("Invalid session cron model");
   if (value.paused !== undefined && typeof value.paused !== "boolean") throw new Error("Invalid session cron paused flag");
@@ -112,7 +115,7 @@ function applyCronPatch<T extends CronTask | DurableCronTask>(current: T, detail
   if (!hasEdit) throw new Error(`at least one field to update is required (${EDITABLE_CRON_FIELDS.join(", ")})`);
 
   const taskText = details.task !== undefined ? details.task : current.task;
-  if (typeof taskText !== "string" || !taskText.trim()) throw new Error("task must be a non-empty string");
+  if (typeof taskText !== "string") throw new Error("task must be a string");
 
   const description = details.description !== undefined ? details.description : current.description;
   if (typeof description !== "string" || !description.trim()) throw new Error("description must be a non-empty string");
@@ -126,6 +129,7 @@ function applyCronPatch<T extends CronTask | DurableCronTask>(current: T, detail
 
   const precheck = details.precheck !== undefined ? normalizePrecheck(details.precheck) : current.precheck;
   assertPrecheckSupported(precheck, taskText);
+  if (!hasCronWork({ task: taskText, precheck })) throw new Error("a task or a precheck command is required");
   // A different question or a different task must run once before anything can be skipped.
   const precheckState = precheck === current.precheck && taskText === current.task ? current.precheckState : undefined;
 
@@ -258,7 +262,7 @@ export function buildCronFooterTooltip(
   };
 }
 
-export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any, options: { runPrecheck?: CronPrecheckRunner } = {}): {
+export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any, options: { runPrecheck?: CronPrecheckRunner; redact?: (text: string, ctx: any) => string } = {}): {
   getCronTasks: () => CronTask[];
   togglePaused: (id: string) => CronPauseResult;
   setScope: (id: string, targetScope: CronScope) => CronScopeResult;
@@ -446,6 +450,53 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any, options: { 
     }
     pi.sendUserMessage(command, { deliverAs: "followUp" });
   }
+  /** Run the command of a cron without a task and send the lines that were not sent yet. No LLM. */
+  async function runCommandCron(task: CronTask, command: string, startedAt: number, isCurrent: () => boolean): Promise<void> {
+    const result = await (options.runPrecheck ?? runCronPrecheck)(command, task.cwd, ctx, COMMAND_CRON_LIMITS);
+    if (!isCurrent()) { log.debug("cron_execution_fenced", { id: qualifyCronId(task), reason: "stale_timer" }); return; }
+    // The command may have run for minutes: another session can own, pause, change or remove the cron by now.
+    const file = projectStore(task.cwd);
+    if (durable(task.scope) && !(owned.get(file) && refreshLeaderLock(file, owned.get(file)!))) {
+      log.warn("cron_execution_fenced", { id: qualifyCronId(task), reason: "leader_lease_lost_before_dispatch" });
+      election(); return;
+    }
+    const state = storedTaskState(task);
+    if (state !== "active" || task.precheck !== command || task.task.trim()) {
+      log.debug("cron_execution_fenced", { id: qualifyCronId(task), reason: state === "active" ? "changed_during_run" : state });
+      if (state === "removed") { stop(task.id); tasks.delete(task.id); updateStatus(); }
+      return;
+    }
+    const key = (line: string) => createHash("sha256").update(line).digest("hex").slice(0, 16);
+    const lines = result.ok
+      ? new Map(result.output.split("\n").map((line) => line.trimEnd()).filter(Boolean).map((line) => [key(line), line]))
+      : new Map([[key(result.reason), `The command failed: ${result.reason}${result.stderr ? `\n${result.stderr}` : ""}`]]);
+    const sent = new Set(task.precheckState?.sent);
+    const fresh = [...lines].filter(([hash]) => !sent.has(hash));
+    // Send whole lines up to the limit; the others stay unsent and follow with the next run.
+    let size = 0;
+    const fits = fresh.findIndex(([, line]) => (size += line.length + 1) > COMMAND_CRON_MAX_CHARS);
+    const shown = fits < 0 ? fresh : fresh.slice(0, Math.max(1, fits));
+    if (shown.length > 0) {
+      const all = shown.map(([, line]) => line).join("\n");
+      const text = options.redact ? options.redact(all, ctx) : all;
+      const notes = [
+        ...(text.length > COMMAND_CRON_MAX_CHARS ? [`(this line is cut: ${text.length - COMMAND_CRON_MAX_CHARS} more characters)`] : []),
+        ...(shown.length < fresh.length ? [`(${fresh.length - shown.length} more new lines follow with the next run)`] : []),
+      ];
+      sendTrackedDelivery(pi, {
+        customType: "cron-output",
+        content: `## Cron: ${task.description}\n\nNew since the last run:\n${[text.slice(0, COMMAND_CRON_MAX_CHARS), ...notes].join("\n")}`,
+        display: true,
+        details: { cronId: qualifyCronId(task) },
+      }, { triggerTurn: true, deliverAs: "followUp" });
+    }
+    // A failure hides the state, so what was sent stays known. A line that is gone may come back as news.
+    const kept = result.ok ? [...lines.keys()].filter((hash) => sent.has(hash)) : [...sent];
+    task.precheckState = { hash: result.ok ? result.hash : "", runAt: startedAt, sent: [...new Set([...kept, ...shown.map(([hash]) => hash)])] };
+    persist(task, "precheckState");
+    const silent = shown.length === 0;
+    recordCronRunOutcome({ cronTaskId: task.id, runId: randomUUID(), startedAt, quietOnNoop: silent, text: silent ? "[NOOP] nothing new" : "", isError: !result.ok, isLate: false });
+  }
   async function execute(task: CronTask, isCurrent: () => boolean) {
     let dispatched = false;
     let runStartedAt = 0;
@@ -460,6 +511,7 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any, options: { 
       runStartedAt = Date.now();
       task.lastRun = runStartedAt; persist(task, "lastRun"); updateStatus(); log.info("cron_execute", qualifyCronId(task));
       dispatched = true;
+      if (task.precheck && !task.task.trim()) { await runCommandCron(task, task.precheck, runStartedAt, isCurrent); return; }
       let precheckHash: string | undefined;
       let precheckFailure: string | undefined;
       const checked = { precheck: task.precheck, task: task.task };
@@ -675,9 +727,11 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any, options: { 
     validateSchedule(details);
     if (details.quiet_on_noop !== undefined && typeof details.quiet_on_noop !== "boolean") throw new Error("quiet_on_noop must be a boolean");
     const precheck = normalizePrecheck(details.precheck);
-    assertPrecheckSupported(precheck, details.task);
-    const task: CronTask = { id: randomUUID(), scope, cwd: ctx?.cwd || process.cwd(), description: details.description || details.task.slice(0, 60), task: details.task, intervalMs: details.interval_seconds !== undefined ? details.interval_seconds * 1000 : undefined, atHour: details.at_hour, atMinute: details.at_minute ?? (details.at_hour !== undefined ? 0 : undefined), model: normalizeModel(details.model), ...(details.quiet_on_noop !== undefined ? { quiet_on_noop: details.quiet_on_noop } : {}), ...(precheck ? { precheck } : {}), createdAt: Date.now(), leader: scope === "session" };
-    if (!task.task || (!task.intervalMs && task.atHour === undefined)) throw new Error("task and a schedule are required");
+    const taskText = details.task ?? "";
+    if (typeof taskText !== "string") throw new Error("task must be a string");
+    assertPrecheckSupported(precheck, taskText);
+    const task: CronTask = { id: randomUUID(), scope, cwd: ctx?.cwd || process.cwd(), description: details.description || (taskText || precheck || "").slice(0, 60), task: taskText, intervalMs: details.interval_seconds !== undefined ? details.interval_seconds * 1000 : undefined, atHour: details.at_hour, atMinute: details.at_minute ?? (details.at_hour !== undefined ? 0 : undefined), model: normalizeModel(details.model), ...(details.quiet_on_noop !== undefined ? { quiet_on_noop: details.quiet_on_noop } : {}), ...(precheck ? { precheck } : {}), createdAt: Date.now(), leader: scope === "session" };
+    if (!hasCronWork(task) || (!task.intervalMs && task.atHour === undefined)) throw new Error("a schedule and a task or a precheck command are required");
     if (durable(scope)) mutateDurableCronStore(projectStore(task.cwd), old => [...old, task as DurableCronTask]);
     tasks.set(task.id, task);
     // We may already own the relevant lock; schedule synchronously rather than waiting for fs.watch.
@@ -794,7 +848,7 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any, options: { 
     if (t.lastOutcome) parts.push(`last: ${t.lastOutcome}`);
     return parts.join(" | ");
   }
-  pi.registerTool({ name: "cron_manage", label: "Cron Manage", exposure: "codemode", namespace: TOOL_NAMESPACES.runtime, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }, description: "Manage scheduled tasks (add, list, edit, pause, resume, remove). Use edit with id to modify an existing cron in place (preserves ID, history, and paused state; pass only changed fields, or model=\"\" to clear a pinned model). Use pause/resume with id to temporarily stop or re-arm a cron without deleting it (resume starts a fresh interval). Set persist=true on add to keep a task across Pi sessions in this project. Set model to \"provider/model-id\" (or a bare \"model-id\") to pin that cron's model (default: the user's low-tier model). Set quiet_on_noop=true on add/edit for monitoring crons so a successful worker replying with `[NOOP]` records history silently without sending a followUp chat turn (failures and non-`[NOOP]` results always deliver). Set precheck on add/edit to a shell command that prints the monitored state: the worker (or slash command) then runs only when that output changed since the last finished run, so an unchanged check costs nothing. Each run is a new worker without this conversation: never use a cron to continue your own work.", parameters: Type.Object({ action: Type.Union([Type.Literal("add"), Type.Literal("list"), Type.Literal("edit"), Type.Literal("pause"), Type.Literal("resume"), Type.Literal("remove")]), persist: Type.Optional(Type.Boolean()), description: Type.Optional(Type.String()), task: Type.Optional(Type.String()), model: Type.Optional(Type.String()), interval_seconds: Type.Optional(Type.Number()), at_hour: Type.Optional(Type.Number()), at_minute: Type.Optional(Type.Number()), quiet_on_noop: Type.Optional(Type.Boolean({ description: "When true, instruct the worker to reply starting with [NOOP] when nothing changed, and suppress the parent followUp chat turn on successful [NOOP] replies (default: false). Failures and non-[NOOP] replies always deliver." })), precheck: Type.Optional(Type.String({ description: "Read-only shell command run first, in the project directory (60 second limit, normal bash enforcement, no approval prompts). Print only what matters: no timestamps or counters. Same output as the last finished run: skip and record a noop. A failing command starts the worker and is reported. \"\" on edit removes it." })), id: Type.Optional(Type.String()) }), async execute(_id: string, params: any) {
+  pi.registerTool({ name: "cron_manage", label: "Cron Manage", exposure: "codemode", namespace: TOOL_NAMESPACES.runtime, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }, description: "Manage scheduled tasks (add, list, edit, pause, resume, remove). Use edit with id to modify an existing cron in place (preserves ID, history, and paused state; pass only changed fields, or model=\"\" to clear a pinned model). Use pause/resume with id to temporarily stop or re-arm a cron without deleting it (resume starts a fresh interval). Set persist=true on add to keep a task across Pi sessions in this project. Set model to \"provider/model-id\" (or a bare \"model-id\") to pin that cron's model (default: the user's low-tier model). Set quiet_on_noop=true on add/edit for monitoring crons so a successful worker replying with `[NOOP]` records history silently without sending a followUp chat turn (failures and non-`[NOOP]` results always deliver). Set precheck on add/edit to a shell command that prints the monitored state: the worker (or slash command) then runs only when that output changed since the last finished run, so an unchanged check costs nothing. Leave task out when the output of the precheck command is all you need: no model runs, and only lines that the last run did not print are sent to this session (print one line per item, nothing when all is well; 5 minute limit). Each run of a task is a new worker without this conversation: never use a cron to continue your own work.", parameters: Type.Object({ action: Type.Union([Type.Literal("add"), Type.Literal("list"), Type.Literal("edit"), Type.Literal("pause"), Type.Literal("resume"), Type.Literal("remove")]), persist: Type.Optional(Type.Boolean()), description: Type.Optional(Type.String()), task: Type.Optional(Type.String()), model: Type.Optional(Type.String()), interval_seconds: Type.Optional(Type.Number()), at_hour: Type.Optional(Type.Number()), at_minute: Type.Optional(Type.Number()), quiet_on_noop: Type.Optional(Type.Boolean({ description: "When true, instruct the worker to reply starting with [NOOP] when nothing changed, and suppress the parent followUp chat turn on successful [NOOP] replies (default: false). Failures and non-[NOOP] replies always deliver." })), precheck: Type.Optional(Type.String({ description: "Read-only shell command run first, in the project directory (60 second limit, normal bash enforcement, no approval prompts). Print only what matters: no timestamps or counters. Same output as the last finished run: skip and record a noop. A failing command starts the worker and is reported. \"\" on edit removes it." })), id: Type.Optional(Type.String()) }), async execute(_id: string, params: any) {
     const scope: CronScope = params.persist ? "project" : "session";
     try {
       if (params.action === "add" && (ctx?.mode === "print" || ctx?.mode === "json")) return { content: [{ type: "text", text: "Error: Cron scheduling is unavailable in one-shot mode." }] };

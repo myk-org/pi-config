@@ -3901,6 +3901,10 @@ def pr_report(
                 preserved.pop(peer_key, None)
             preserved["stale"] = True
             preserved["stale_reason"] = reason
+            # Not ready while unknown, but `--actions` must not report a failed read as a change.
+            preserved["ready_before_stale"] = bool(
+                previous_card.get("ready_for_user") or previous_card.get("ready_before_stale")
+            )
             preserved["ready_for_user"] = False
             preserved["merge_ready"] = False
             if preserved.get("number_badge") == "yes":
@@ -4960,6 +4964,33 @@ def summary_lines(payload: dict[str, Any], *, strict_behind_blocks: bool = False
     return "\n".join(lines)
 
 
+def action_lines(payload: dict[str, Any]) -> list[str]:
+    """One line for each thing that needs an action, for a cron that reports the lines it did not see before.
+
+    Nothing that changes by itself, like a count or a waiting check, belongs here: every new line wakes a session.
+    """
+    base = str(payload.get("default_branch") or "main")
+    lines: list[str] = []
+    for pr in payload.get("prs") or []:
+        number = f"#{pr['number']}"
+        ai_info = pr.get("ai_reviewer")
+        approved = ai_info.get("approved") if isinstance(ai_info, dict) else pr.get("qodo_approved")
+        # A card that could not be refreshed prints what it printed before, so a GitHub hiccup is not news.
+        if pr.get("ready_for_user") or pr.get("ready_before_stale"):
+            lines.append(f"ready to merge: {number}")
+        elif approved:
+            lines.append(f"approved by the AI reviewer, not ready to merge yet: {number}")
+        # The merge gates fail until somebody approves, so they say nothing new.
+        failed = [
+            name for name in pr.get("watched_failed") or [] if check_key(name).lower() not in GITHUB_MERGE_GATE_CHECKS
+        ]
+        lines += [f"failing check: {number} {name}" for name in failed]
+        if str(pr.get("mergeable") or "").upper() == "CONFLICTING":
+            lines.append(f"conflicts with {base}: {number}")
+    lines += [f"merged, clean up: #{pr['number']}" for pr in payload.get("merged") or []]
+    return lines
+
+
 def _dedup_fixture(root: Path) -> tuple[str, str]:
     """A throwaway repo shaped like a PR rebased onto main: a reviewed commit, then main's own file."""
 
@@ -5350,6 +5381,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         dest="only",
         help="restrict to these PRs (deliberate: reports a subset)",
+    )
+    parser.add_argument(
+        "--actions", action="store_true", help="print only what needs an action, one line each (for `cron_manage`)"
     )
     parser.add_argument("--self-check", action="store_true", help="assert classification & badge invariants and exit")
     parser.add_argument("--skip-qodo", action="store_true", help="skip Qodo CLI calls for fast local checks")
@@ -5850,6 +5884,9 @@ def _run_refresh(
                 existing_raw,
                 fetch_started_at,
             )
+            if args.actions:
+                print("\n".join(action_lines(json.loads(status_path.read_text(encoding="utf-8")))))
+                return 0
             print(
                 f"statuspage: skipping stale write to {status_path} "
                 f"(existing={existing_raw} > fetch_started_at={fetch_started_at})"
@@ -5888,6 +5925,9 @@ def _run_refresh(
     rendered_html = placeholder_re.sub(lambda m: replacements[m.group(0)], template)
     atomic_write_text(out / "index.html", rendered_html)
 
+    if args.actions:
+        print("\n".join(action_lines(payload)))
+        return 0
     print(f"wrote {out / 'index.html'} and {status_path} ({len(payload['prs'])} PRs)")
     print(summary_lines(payload, strict_behind_blocks=bool(cfg.get("strict_behind_blocks"))))
     return 0

@@ -546,7 +546,7 @@ export default function (pi: ExtensionAPI) {
   registerStatusLine(pi, IN_CONTAINER, sessionTerminalNotify);
   registerDreaming(pi, spawnAsyncAgent);
   registerSkillMaintenance(pi);
-  const { getCronTasks } = registerCron(pi, spawnAsyncAgent);
+  const { getCronTasks } = registerCron(pi, spawnAsyncAgent, { redact });
   // #1083: peers report their OWN workload — session crons live only in this process, so the
   // coms extension must read them here rather than scan for them.
   let unregisterWorkload: (() => void) | null = null;

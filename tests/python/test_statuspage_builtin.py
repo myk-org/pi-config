@@ -2778,6 +2778,13 @@ def test_monotonic_guard_refuses_older_overwrite(
     assert rc == 0
     assert "skipping stale write" in captured.out
     assert json.loads((out_dir / "status.json").read_text(encoding="utf-8")) == newer_snapshot
+
+    # `--actions` answers from the newer snapshot: the skip message would look like a new action.
+    args = ["--repo-path", str(repo_dir), "--repo", "acme/mono", "--out", str(out_dir), "--skip-qodo", "--actions"]
+    (out_dir / "status.json").write_text(json.dumps({**newer_snapshot, "merged": [{"number": 7}]}), encoding="utf-8")
+    assert sp.main(args) == 0
+    assert capsys.readouterr().out == "merged, clean up: #7\n"
+    (out_dir / "status.json").write_text(json.dumps(newer_snapshot), encoding="utf-8")
     assert (out_dir / "index.html").read_text(encoding="utf-8") == "<!-- newer-sentinel -->"
 
     # Legacy snapshots lacking fetch_started_at fall back to a newer generated_at for the same protection
@@ -3700,6 +3707,29 @@ def test_collect_coms_peers_marks_active_async_subagent_workload_busy(
         assert peer["workload"]["agents"] == 0
 
 
+def test_action_lines_name_only_what_needs_an_action() -> None:
+    base: dict[str, Any] = {"ready_for_user": False, "watched_failed": [], "mergeable": "MERGEABLE"}
+    payload: dict[str, Any] = {
+        "default_branch": "trunk",
+        "prs": [
+            {**base, "number": 1, "ready_for_user": True, "ai_reviewer": {"approved": True}, "behind_main": 4},
+            {**base, "number": 2, "ai_reviewer": {"approved": True}, "watched_pending": ["tox"]},
+            {**base, "number": 3, "watched_failed": ["tox", "can-be-merged", "Verified - pr", "lint"]},
+            {**base, "number": 4, "ai_reviewer": {"approved": False}, "mergeable": "CONFLICTING"},
+            {**base, "number": 5, "watched_pending": ["tox"], "behind_main": 1},
+        ],
+        "merged": [{"number": 6}],
+    }
+    assert sp.action_lines(payload) == [
+        "ready to merge: #1",
+        "approved by the AI reviewer, not ready to merge yet: #2",
+        "failing check: #3 tox",
+        "failing check: #3 lint",
+        "conflicts with trunk: #4",
+        "merged, clean up: #6",
+    ]
+
+
 def test_summary_lines_skips_peer_with_running_async_subagents_even_when_busy_false() -> None:
     """Peers running async subagents are skipped from idle-peer warnings even when busy is False."""
     pr: dict[str, Any] = {
@@ -3904,6 +3934,9 @@ def test_pr_report_preserves_and_demotes_stale_card_on_gh_view_failure(monkeypat
     assert card["ready_for_user"] is False
     assert card["merge_ready"] is False
     assert card["number_badge"] == "warn"
+    # A failed read is not news: the action line stays the same, also when the next read fails too.
+    again = sp.pr_report("acme/demo", 101, {}, "/tmp/repo", skip_qodo=True, previous_card=card)
+    assert sp.action_lines({"prs": [prior]}) == sp.action_lines({"prs": [card]}) == sp.action_lines({"prs": [again]})
 
 
 def test_pr_report_emits_error_card_with_reason_when_no_prior_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
