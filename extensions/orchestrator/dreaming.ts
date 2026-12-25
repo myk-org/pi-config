@@ -35,18 +35,15 @@ import { getSetting, nearestRealPath } from "./project-settings.js";
 import { discoverAgents } from "./agents.js";
 import { ICON_DREAM } from "./icons.js";
 import { setSlot } from "./status-bar.js";
-import { canonicalizeTopicLine } from "./memory-line.js";
-import { entryHash } from "./memory-scoring.js";
+import { clearPendingDream, finishDream, finishOrphanedDreams, savePendingDream } from "./dream-finish.js";
 import {
   type TopicRestoreReport,
   isProtectedTopicLine,
-  removalsSince,
   restoreProtectedTopicLines,
   snapshotTopicLines,
   writeDreamWatermark,
 } from "./memory-store.js";
 import { rebuildAndOrganize } from "./situation-report.js";
-import { mergeProvenancePending } from "./memory-provenance.js";
 import { formatLintSummary, loadLastLintSummary, runMemoryLint } from "./memory-lint.js";
 import { getProjectSessionsDir } from "./session-search.js";
 import { getProjectMemoryDir, shouldSkipOneshotShutdownDream } from "./utils.js";
@@ -61,6 +58,7 @@ export {
 
 // Scoring rebuild runs every 30 minutes (cheap, no LLM — just rescores and reorganizes)
 const REBUILD_INTERVAL_MS = 30 * 60 * 1000;
+const ORPHAN_CHECK_INTERVAL_MS = 60 * 1000;
 
 /** Calibrated bool threshold for the opt-in dreaming quality pre-gate (#1855). */
 export const WORTH_DREAMING_THRESHOLD = 0.5;
@@ -745,8 +743,7 @@ export function registerDreaming(
     // Snapshot before the dream touches anything: pinned/enforced entries removed
     // by mistake are restored below, while unpinned/unenforced entries remain
     // consolidatable and prunable by Dream (issue #1974).
-    const topicsBeforeDream = snapshotTopicLines(topicsDir);
-    const dreamStartedAt = Date.now();
+    const pendingDream = savePendingDream(cwd, { startedAt: Date.now(), topics: snapshotTopicLines(topicsDir) });
     let dreamId = "";
     const { id, error } = spawnAsyncAgent(
       "worker",
@@ -766,51 +763,14 @@ export function registerDreaming(
           }
           log.info("dream complete", cwd);
           updateDreamStatus();
-          // Undo any deletion of strictly protected entries (*(pinned)* / *(enforced)*).
-          try {
-            const removed = removalsSince(cwd, dreamStartedAt);
-            const report = restoreProtectedTopicLines(topicsDir, topicsBeforeDream, (line) =>
-              removed.has(entryHash(canonicalizeTopicLine(line))),
-            );
-            if (report.restored > 0) {
-              log.warn("dream_restored_protected_entries", { restored: report.restored });
-            }
-            if (report.overCapTopics.length > 0) {
-              log.warn("dream_restore_left_topic_over_cap", { topics: report.overCapTopics });
-            }
-            if (report.failed > 0) {
-              log.error("dream_restore_write_failed", { failedTopics: report.failed });
-            }
-            if (report.restored > 0 || report.failed > 0 || report.overCapTopics.length > 0) {
-              fileLog(
-                "dreaming",
-                report.failed > 0 ? "error" : "warn",
-                "dreaming",
-                `protected-memory reconcile: restored=${report.restored} over_cap=${report.overCapTopics.join(",") || "-"} failed=${report.failed}`,
-              );
-            }
-          } catch (err) {
-            log.error("dream_restore_failed", { reason: String((err as Error)?.message ?? err).slice(0, 200) });
-            fileLog("dreaming", "error", "dreaming", "protected-memory restore failed", err);
-          }
-          // File log only — console.* leaks into the chat text box.
-          try {
-            rebuildAndOrganize(cwd);
-          } catch (err) {
-            fileLog("dreaming", "error", "dreaming", "rebuildAndOrganize failed", err);
-          }
-          try {
-            const n = mergeProvenancePending(cwd);
-            if (n > 0) fileLog("dreaming", "info", "dreaming", `merged provenance for ${n} entries`);
-          } catch (err) {
-            fileLog("dreaming", "error", "dreaming", "provenance merge failed", err);
-          }
+          finishDream(cwd, pendingDream);
         },
       },
     );
     // Dream runs as fireAndForget async agent.
     // onComplete callback triggers rebuildAndOrganize when dream finishes.
     if (!id || error) {
+      clearPendingDream(pendingDream);
       dreamInFlight = false;
       currentDreamId = "";
       updateDreamStatus();
@@ -942,6 +902,21 @@ export function registerDreaming(
     runOpts?: { force?: boolean },
   ): Promise<DreamRunOutcome> {
     return await runDreamSyncOrAsync(cwd, lastSessionFile, runOpts);
+  }
+
+  let orphanTimer: ReturnType<typeof setInterval> | null = null;
+
+  /** A dream started when an earlier Pi quit can still be running: look again until it is over. */
+  function watchOrphanedDreams(cwd: string) {
+    if (orphanTimer) clearInterval(orphanTimer);
+    orphanTimer = null;
+    if (finishOrphanedDreams(cwd) === 0) return;
+    orphanTimer = setInterval(() => {
+      if (finishOrphanedDreams(cwd) > 0 || !orphanTimer) return;
+      clearInterval(orphanTimer);
+      orphanTimer = null;
+    }, ORPHAN_CHECK_INTERVAL_MS);
+    orphanTimer.unref?.();
   }
 
   let rebuildTimer: ReturnType<typeof setInterval> | null = null;
@@ -1274,12 +1249,15 @@ export function registerDreaming(
     }
     updateDreamStatus();
     syncAutoDreamTimer(ctx.cwd);
+    watchOrphanedDreams(ctx.cwd);
   });
 
-  // Shutdown dream: runDreamAsync → spawnAsyncAgent (not detached/unref'd).
-  // Skip oneshot print/json or the child keeps the parent event loop alive.
+  // Shutdown dream: the worker outlives Pi, so the next session finishes it (finishOrphanedDreams).
+  // Skip oneshot print/json: the worker keeps the parent event loop alive.
   pi.on("session_shutdown", (event) => {
     stopTimer();
+    if (orphanTimer) clearInterval(orphanTimer);
+    orphanTimer = null;
     const reason = (event as any)?.reason;
     // Only drop the PiDash listener on terminal quit or reload (reload registers a fresh module);
     // continuing session switches (new/fork/resume) also call ensurePidashDreamSubscription on session_start.
