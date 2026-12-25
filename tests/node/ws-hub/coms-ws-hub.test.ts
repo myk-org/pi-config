@@ -948,6 +948,42 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
     assert.equal(handler.getQueuedCount("flush-target"), 0);
   });
 
+  it("delivers a message and a reply that a busy peer answered too late on the next heartbeat", async () => {
+    let busy = true;
+    const delivered: Array<{ method: string; msg_id: string; buffered_offline?: boolean }> = [];
+    const fakeHub: any = {
+      isPeerConnected: () => true,
+      invokePeerRpc: async (_sid: string, _domain: string, method: string, params: any) => {
+        if (busy) throw Object.assign(new Error("timeout"), { code: "timeout" });
+        delivered.push({ method, msg_id: params.msg_id, buffered_offline: params.buffered_offline });
+        return { ok: true };
+      },
+      broadcastEvent() {},
+      broadcastEventToPeers() {},
+    };
+    const handler = createComsHandler({ hub: fakeHub, queueStorePath: null });
+    const rpc = (callerSessionId: string, method: string, params: Record<string, unknown>) =>
+      handler.onRpc!({ callerRole: "peer", callerSessionId, remoteCaller: false } as any, {
+        type: "rpc.request", msgId: method, domain: "coms", method, params,
+      }) as Promise<any>;
+    await rpc("busy-peer", "register", { name: "busy-peer", project: "demo" });
+    await rpc("other-peer", "register", { name: "other-peer", project: "demo" });
+
+    const sent = await rpc("other-peer", "send", { msg_id: "late-msg", targetSessionId: "busy-peer", prompt: "hello" });
+    assert.equal(sent.delivery, "queued");
+    const replied = await rpc("other-peer", "reply", { msg_id: "late-reply", targetSessionId: "busy-peer", response: "done" });
+    assert.equal(replied.queued, true);
+
+    busy = false;
+    await rpc("busy-peer", "heartbeat", {});
+    await waitFor(() => delivered.length === 2);
+    assert.deepEqual(delivered, [
+      { method: "deliver", msg_id: "late-msg", buffered_offline: undefined },
+      { method: "reply", msg_id: "late-reply", buffered_offline: true },
+    ]);
+    assert.equal(handler.getQueuedCount("busy-peer"), 0);
+  });
+
   it("rejects coms.send from non-peer /ws/client callers", async () => {
     const server = await startServer();
     await connectPeerClient(server.port, "auth-target");

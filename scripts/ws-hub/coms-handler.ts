@@ -909,7 +909,8 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
             sessionId,
             "coms",
             "reply",
-            rep as unknown as Record<string, unknown>,
+            // Marked, so a peer that got the reply after the hub stopped waiting does not show it twice.
+            { ...rep, buffered_offline: true } as unknown as Record<string, unknown>,
             15_000,
           );
           const current = replyQueues.get(sessionId);
@@ -3139,6 +3140,8 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
           }
           c.heartbeat_at = new Date(now()).toISOString();
           emitComsEvent("coms.peer.updated", sessionId, { peer: formatPeer(c, false) });
+          // Messages are also queued for a connected peer that answered too late: a heartbeat shows it is back.
+          void flushQueuesForPeer(sessionId);
           return { ok: true };
         }
 
