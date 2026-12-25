@@ -24,7 +24,7 @@ You are a general-purpose development agent. Handle any task that doesn't have a
 
 ## Long-Running Commands
 
-When running commands that poll, sleep, or wait (e.g., `reviews poll`, `watch`, monitoring loops):
+When running commands that poll, sleep, or wait (e.g., `watch`, monitoring loops):
 
 - **Do NOT set a bash timeout** unless the task explicitly specifies one
 - These commands can run for 30+ minutes — a short timeout kills them mid-sleep

@@ -307,6 +307,7 @@ describe("Pi 1.6 tool exposure, namespaces, and annotations (#1451)", () => {
       const expected: Record<string, { exposure: string; annotations: ToolAnnotations }> = {
         session_status: { exposure: "codemode", annotations: ro },
         async_status: { exposure: "codemode", annotations: ro },
+        background_command: { exposure: "codemode", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } },
         worktree_status: { exposure: "codemode", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false } },
         daemon_manage: { exposure: "codemode", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false } },
         list_models: { exposure: "codemode", annotations: ro },

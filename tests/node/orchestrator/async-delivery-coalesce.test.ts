@@ -33,7 +33,7 @@ interface SentDelivery {
   options?: { triggerTurn?: boolean; deliverAs?: string };
 }
 
-function createHarness(options: { coalesceWindowMs?: number } = {}) {
+function createHarness(options: { coalesceWindowMs?: number; onCommandFinished?: (run: { command: string; failed: boolean }) => string } = {}) {
   const cwd = makeTempDir("async-coalesce-runtime-");
   const handlers = new Map<string, Array<(event: unknown, ctx: any) => void>>();
   const events = new EventEmitter();
@@ -51,7 +51,7 @@ function createHarness(options: { coalesceWindowMs?: number } = {}) {
   };
   let api!: ReturnType<typeof registerAsyncAgents>;
   withSubagentChildEnv(undefined, () => {
-    api = registerAsyncAgents(pi as any, () => {}, { spawnProcess: fakeSpawnProcess(), discoverAgents: () => ({ agents: [fakeAgent("worker")] }), coalesceWindowMs: options.coalesceWindowMs });
+    api = registerAsyncAgents(pi as any, () => {}, { spawnProcess: fakeSpawnProcess(), discoverAgents: () => ({ agents: [fakeAgent("worker")] }), coalesceWindowMs: options.coalesceWindowMs, onCommandFinished: options.onCommandFinished });
   });
   const ctx = {
     cwd, hasUI: true,
@@ -131,6 +131,20 @@ describe("async delivery sibling-completion coalescing (#1686)", () => {
       h.writeResult(c.id, "worker-c", "gamma done");
       h.api.killAsyncAgent(d.id, "user");
       assert.equal(h.sent[1].message.details?.summaryLine, "✓ Gamma, ✗ Delta (Killed by user)");
+    } finally { h.restore(); }
+  });
+
+  it("runs the finish step of a background command once, also when its first delivery fails", () => {
+    const runs: Array<{ command: string; failed: boolean }> = [];
+    const h = createHarness({ coalesceWindowMs: 0, onCommandFinished: ({ command, failed }) => { runs.push({ command, failed }); return "rule note"; } });
+    try {
+      const job = h.spawn("background-command", { command: "make test" });
+      h.rejectNextSend();
+      h.writeResult(job.id, "background-command", "Exit code: 1", { success: false });
+      h.triggerPoller();
+      assert.equal(h.sent.length, 1);
+      assert.match(h.sent[0].message.content, /Exit code: 1\nrule note/);
+      assert.deepEqual(runs, [{ command: "task for background-command", failed: true }]);
     } finally { h.restore(); }
   });
 

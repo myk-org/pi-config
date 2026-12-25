@@ -26,6 +26,7 @@ import {
   extractCommandSubstitutionsPreservingQuotes,
   stripHeredocBodiesPreservingOpeners,
 } from "./bash-policy.js";
+import { asBashCall } from "./background-command.js";
 import { expandHomePath } from "./restricted-folders.js";
 import { skillsFromCommands, type RegisteredSkillInfo } from "./skill-maintenance.js";
 import { realpathNearestExisting, resolveMainCheckoutRoot } from "./utils.js";
@@ -1578,8 +1579,9 @@ export function registerMandatorySkills(pi: ExtensionAPI): { registerSkillReadTr
     mandatoryCacheDirty = true;
   });
 
-  pi.on("tool_call", (event, ctx) => {
+  pi.on("tool_call", (rawEvent, ctx) => {
     if (isNonMainSession()) return;
+    const event = asBashCall(rawEvent);
 
     const toolName = String((event as any)?.toolName ?? "");
     if (toolName !== "read" && toolName !== "bash" && !WORK_STARTING_TOOLS.has(toolName)) return;

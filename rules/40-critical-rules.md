@@ -10,7 +10,8 @@ When the user asks a question, ONLY answer it. Never modify files, run state-cha
 - Always pass `cwd` when delegating to subagents (omitting it makes enforcement check the wrong repo).
 - **Run agents sync by default** — waiting for an agent or a command costs no tokens, while every async result costs a turn. Use `async: true` only when you have
   other work to do meanwhile.
-- **Wait in the shell with a limit** — `for i in $(seq 30); do <check> && break; sleep 30; done` is one call; do not start an agent just to wait.
+- **Wait in the shell with a limit** — `for i in $(seq 30); do <check> && break; sleep 30; done` is one call. With other work to do
+  meanwhile, start the command with `background_command` (`runtime` namespace): its result arrives as a message. Never start an agent just to wait.
 - **`fireAndForget: true` delivers nothing** — use it ONLY for dreaming. Never set it on watchers, polls, or reviewers. Kill unneeded async jobs with `asyncKill`.
 {{IF:use_worktrees}}
 - **Worktrees:** never switch branches in the main worktree — use an isolated worktree per issue/branch.

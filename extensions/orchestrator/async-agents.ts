@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 
 
 import type { Api, Model } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { isThinkingLevel, type ThinkingLevel } from "../shared/thinking-levels.js";
@@ -41,6 +41,7 @@ import { resolveReviewSubject } from "./review-subject.js";
 import {
   getMainBranch,
 } from "./git-helpers.js";
+import { COMMAND_JOB_AGENT } from "./background-command.js";
 import { waitForResultFiles } from "./async-wait.js";
 import { formatAsyncResultOutput, reviewerOutputArchivePath, MAX_OUTPUT_CHARS } from "./async-result-format.js";
 import { cleanupReviewerOutputArchives } from "./reviewer-output-archive.js";
@@ -84,6 +85,18 @@ import { isCronNoopOutput } from "./cron-store.js";
 
 // ── Constants ────────────────────────────────────────────────────────────
 
+/** Stands in for the agent file and the child settings of a job that runs a shell command. */
+const COMMAND_AGENT = { name: COMMAND_JOB_AGENT, description: "", systemPrompt: "" } as AgentConfig;
+const COMMAND_CHILD_SPEC = (): ReturnType<typeof buildSubagentChildSpec> => ({
+  effectiveModel: undefined,
+  effectiveProvider: undefined,
+  fallbackModels: [],
+  firstResponseTimeoutMs: 0,
+  args: [],
+  resolvedPrompt: "",
+  env: { ...process.env },
+});
+
 
 
 // Resolved per-call from settings
@@ -111,6 +124,8 @@ export interface AsyncJob {
   /** One-shot: the late result for a `deliveredWithoutResult` job was sent. */
   lateResultSent?: boolean;
   sideEffectsApplied?: boolean;
+  /** What `onCommandFinished` returned. Kept, so a repeated delivery does not run it again. */
+  commandNotes?: string;
   fireAndForget?: boolean;
   /** Stable cron task UUID when spawned by `registerCron`; persisted across `/reload` for outcome history. */
   cronTaskId?: string;
@@ -747,9 +762,11 @@ export function registerAsyncAgents(
     coalesceWindowMs?: number;
     /** Parent confirmation bridge for forwarding subagent security prompts to an interactive parent UI (#1879). */
     confirmBridge?: SubagentConfirmBridgeServer;
+    /** Runs when a background command ended, also after a reload. Returns text to add to its result. */
+    onCommandFinished?: (run: { command: string; cwd: string; sessionId?: string; failed: boolean }, ctx: ExtensionContext) => string;
   } = {},
 ): {
-  spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; usageKind?: "subagent" | "cron" | "dream"; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; parentAfkState?: SessionAfkState; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: ModelOverride; chain?: AsyncChainState }) => { id: string; error?: string; model?: string };
+  spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; usageKind?: "subagent" | "cron" | "dream"; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; parentAfkState?: SessionAfkState; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: ModelOverride; chain?: AsyncChainState; command?: string }) => { id: string; error?: string; model?: string };
   killAsyncAgent: (target: string, origin?: AsyncKillOrigin) => { killed: string[]; errors: string[] };
   reviveAsyncJob: (jobRef: AsyncStatusJobView | string) => Promise<ReviveJobResult>;
   /** The full job record: callers read `taskStorePath` and the delivery flags off it. */
@@ -1711,8 +1728,15 @@ export function registerAsyncAgents(
           log.warn("late_reviewer_result_unapplied", { agent: job.agent, findings });
           lateReviewNote = `\n\n⚠️ Reviewer ${job.agent} produced its result AFTER the delivery timeout. It carried ${findings < 0 ? "an unparsable number of" : findings} finding(s) and the review state was NOT updated automatically — re-poll ${job.agent} to apply them.`;
         }
+        const liveCtx = getLiveAsyncCtx();
+        if (job.agent === COMMAND_JOB_AGENT && liveCtx && !wasAlreadyDelivered(job.id)) {
+          job.commandNotes ??= runtime.onCommandFinished?.(
+            { command: job.fullTask ?? job.task, cwd: jobCwd(job), sessionId: job.sessionId, failed: job.status === "failed" },
+            liveCtx,
+          ) ?? "";
+        }
         const modelNote = job.modelFallback ? `\n${formatModelFallbackNote(job.modelFallback)}` : "";
-        const content = `## Async Agent Result: ${displayName} ${resultStatus}${killSuffix}${lateNote}\n\nTask: ${job.task}\nDuration: ${formatDuration(duration)}${modelNote}\n\n${output}${autoCompleteError}${lateReviewNote}`;
+        const content = `## Async Agent Result: ${displayName} ${resultStatus}${killSuffix}${lateNote}\n\nTask: ${job.task}\nDuration: ${formatDuration(duration)}${modelNote}\n\n${output}${job.commandNotes ? `\n${job.commandNotes}` : ""}${autoCompleteError}${lateReviewNote}`;
         if (job.status === "complete") {
           safeEmit("subagents:completed", { id: job.id, result: job.output || "" });
         } else {
@@ -1932,9 +1956,10 @@ export function registerAsyncAgents(
     task: string,
     cwd: string,
     agents: AgentConfig[],
-    options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; usageKind?: "subagent" | "cron" | "dream"; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; parentAfkState?: SessionAfkState; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: ModelOverride; chain?: AsyncChainState },
+    options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; usageKind?: "subagent" | "cron" | "dream"; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; parentAfkState?: SessionAfkState; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: ModelOverride; chain?: AsyncChainState; command?: string },
   ): { id: string; error?: string; model?: string } {
-    const agent = agents.find(a => a.name === agentName);
+    const command = options?.command;
+    const agent = command === undefined ? agents.find(a => a.name === agentName) : COMMAND_AGENT;
     if (!agent) return { id: "", error: `Unknown agent: "${agentName}"` };
 
     const id = `${agentName}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -2056,6 +2081,7 @@ export function registerAsyncAgents(
         ? (resolvedParentModel?.provider as string | undefined)
         : undefined);
     const allowConfirmBridge =
+      command === undefined &&
       Boolean(runtime.confirmBridge) &&
       hasInteractiveTui(liveCtx) &&
       !options?.fireAndForget &&
@@ -2091,7 +2117,7 @@ export function registerAsyncAgents(
           ? getAfkState({ sessionManager: { getSessionId: () => resolvedSessionId } })
           : undefined);
     try {
-      spec = buildSubagentChildSpec({
+      spec = command !== undefined ? COMMAND_CHILD_SPEC() : buildSubagentChildSpec({
         mode: "async",
         agentName,
         agent,
@@ -2153,6 +2179,7 @@ export function registerAsyncAgents(
         piSessionId: resolvedSessionId || null,
         piCommand: inv.command,
         piArgs: inv.args,
+        ...(command !== undefined ? { command, parentPid: process.pid } : {}),
       }), { mode: 0o600 });
 
       // Find the runner script
@@ -2634,6 +2661,10 @@ export function registerAsyncAgents(
       return { ok: false, error: "Job is still running — kill it first." };
     }
 
+    if ((stored?.agent ?? syncMatch?.agent ?? view?.agent) === COMMAND_JOB_AGENT) {
+      return { ok: false, error: "A background command cannot be revived — run it again." };
+    }
+
     const existingClaim = revivedFromSource.get(id);
     if (existingClaim?.state === "in-flight") {
       log.debug("async_revive_duplicate_in_flight", { id });
@@ -2923,6 +2954,8 @@ export function registerAsyncAgents(
       const status = readAsyncStatus(job.workerDir);
       const pidsToSignal: number[] = [];
       if (status?.pid) {
+        // The command runs in its own process group; this also reaches it when `pstree` is missing.
+        if (job.agent === COMMAND_JOB_AGENT && status.childPid) pidsToSignal.push(-status.childPid);
         try {
           const tree = execFileSync("pstree", ["-p", String(status.pid)], { encoding: "utf-8", timeout: 3000 });
           const matches = tree.match(/\((\d+)\)/g);
