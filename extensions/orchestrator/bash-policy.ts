@@ -1937,18 +1937,28 @@ export function isShellVarSetOnce(command: string, name: string): boolean {
 /**
  * `NAME=$(mktemp [-d] dir/name-XXXXXX.md)` with a literal template. The real name differs from the
  * template only in the X's, which mktemp fills with letters and digits, so checking where the template
- * points checks where the file is. Null when the script could give `mktemp` another meaning, and when it
- * removes `$NAME/...`: a failed mktemp leaves NAME empty, which makes that a path below `/`.
+ * points checks where the file is.
+ *
+ * Not null means that `$NAME` is the temp path or empty wherever it is used: this is the only
+ * assignment, and the environment has no NAME. Empty happens when mktemp fails or the assignment is
+ * skipped, so the uses must be harmless then: `$NAME` as a whole word, or `$NAME/file.ext`. A folder
+ * change anywhere gives null, as the template may be relative.
  */
-export function mktempAssignment(script: string, start: number): { name: string; template: string; quoted: boolean } | null {
+export function mktempAssignment(script: string, start: number): { name: string; template: string; text: string } | null {
   const re =
     /\s*([A-Za-z_]\w*)=("?)\$\(\s*mktemp(?:\s+-[dq]+)*\s+(["']?)([\w./~@%+,:][\w./~@%+,:-]*X{3,}[\w.-]*)\3\s*\)\2(?=[ \t]*(?:[\n;]|&&|$))/y;
   re.lastIndex = start;
   const m = re.exec(script);
   if (!m || /(?:^|\/)\.\.(?:\/|$)/.test(m[4]!)) return null;
-  if (/\bmktemp\s*\(|\bfunction\s+mktemp\b|\b(?:alias|eval|source|hash|enable|PATH)\b|(?:^|[\s;&|(])\.\s/.test(script)) return null;
-  if (new RegExp(`\\b(?:rm|find|mv|chmod|chown|rsync)\\b[^\\n;|&]*\\$\\{?${m[1]}\\}?["']?/`).test(script)) return null;
-  return { name: m[1]!, template: m[4]!, quoted: m[2] !== "" };
+  const name = m[1]!;
+  if (process.env[name] !== undefined) return null;
+  const outsideHeredocs = stripHeredocBodiesPreservingOpeners(script).stripped;
+  if (!isShellVarSetOnce(outsideHeredocs, name)) return null;
+  const plain = outsideHeredocs.replace(/\\\r?\n|["'\\]/g, "");
+  if (/\bmktemp\s*\(|\bfunction\s+mktemp\b|\b(?:alias|hash|enable|PATH|cd|pushd|popd|chroot|unshare)\b/.test(plain)) return null;
+  const harmlessUse = new RegExp(`\\$(?:${name}|\\{${name}\\})(?:\\/[\\w-]+\\.[\\w-]+)?"?'?(?=[\\s;&|)<>]|$)`, "g");
+  if (new RegExp(`\\$\\{?[!#]?${name}(?!\\w)`).test(script.replace(harmlessUse, ""))) return null;
+  return { name, template: m[4]!, text: m[0] };
 }
 
 /** The target of a `cd` at the start of a segment, honouring quoting and `~`. */
@@ -8880,7 +8890,7 @@ export function withAbsoluteRmTargets(command: string, cwd: string): string {
 
 /**
  * The text the danger check reads: `rm -rf "$T"`, also inside `trap '…' EXIT`, with the path that `mktemp`
- * gave to T. Only when T is certainly set by then. The command that runs keeps the variable.
+ * gave to T. The command that runs keeps the variable.
  */
 export function withMktempPaths(command: string, cwd: string): string {
   if (!RM_PATTERN.test(command) || !command.includes("mktemp")) return command;
@@ -8888,12 +8898,11 @@ export function withMktempPaths(command: string, cwd: string): string {
   let result = command;
   for (const seg of unquotedSegments(script, { doubleQuoteEscapes: true, preserveCommandSubstitutions: true })) {
     const temp = mktempAssignment(script, seg.start);
-    if (!temp || seg.depth > 0 || seg.conditional || seg.backgrounded || !isShellVarSetOnce(script, temp.name)) continue;
-    if (/\b(?:if|case|while|until|for|select|function)\b|[{(]|[&|\\]\s*$/.test(script.slice(0, seg.start))) continue;
+    if (!temp) continue;
     const path = resolve(cwd, temp.template);
     if (!/^\/[\w.@%+,:/-]+$/.test(path)) continue;
     const rm = `(rm\\s+-[rf]+\\s+)"\\$(?:${temp.name}|\\{${temp.name}\\})"`;
-    const after = result.indexOf(temp.name) + 1;
+    const after = result.indexOf(temp.text) + temp.text.length;
     result =
       result.slice(0, after) +
       result
@@ -15968,12 +15977,12 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
         }
 
         const isPlainTopLevelAssignment =
-          // An unquoted `$(` counts as one level.
-          seg.depth === (tempFile && !tempFile.quoted ? 1 : 0) &&
-          !seg.conditional &&
-          !seg.backgrounded &&
-          rawTokens.every((tok) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) &&
-          !/\b(?:if|case|while|until|for|select)\b|[{]|[&|\\]\s*$/.test(prefixBeforeSeg);
+          tempFile !== null ||
+          (seg.depth === 0 &&
+            !seg.conditional &&
+            !seg.backgrounded &&
+            rawTokens.every((tok) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) &&
+            !/\b(?:if|case|while|until|for|select)\b|[{]|[&|\\]\s*$/.test(prefixBeforeSeg));
         // A quoted heredoc body is data: it can't set a variable of this shell without `source` or
         // `eval` outside of it.
         if (isPlainTopLevelAssignment) {

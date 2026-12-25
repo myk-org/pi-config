@@ -3867,6 +3867,12 @@ export function scanBashOutsideCwdTargets(
         mutatedIfs = true;
         safeForeignExecVars.clear();
       }
+      const tempFile = mktempAssignment(command, seg.start);
+      if (tempFile?.name === varName) {
+        vars.set(varName, tempFile.template);
+        dynamicVars.delete(varName);
+        continue;
+      }
       if (isIndexedOrAppend || isConditionalOrScoped) {
         vars.delete(varName);
         dynamicVars.add(varName);
@@ -3874,12 +3880,6 @@ export function scanBashOutsideCwdTargets(
       }
       const canPopulateSafeVarsNow = canPopulateInSegment && !mutatedExecHijackEnv;
       const canPopulateForeignNow = canPopulateSafeVarsNow && !mutatedIfs;
-      const tempFile = mktempAssignment(command, seg.start);
-      if (tempFile?.name === varName) {
-        vars.set(varName, tempFile.template);
-        dynamicVars.delete(varName);
-        continue;
-      }
       const valParts = sliceTokenParts(tokObj.parts, varName.length + 1);
       const valRes = expandTokenParts(valParts, vars, dynamicVars);
       if (!valRes.hasDynamic) {
