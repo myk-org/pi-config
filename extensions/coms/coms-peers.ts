@@ -2177,6 +2177,8 @@ export interface RemotePodmanLaunchScriptOptions {
   globalGitignorePath?: string | null;
   /** Optional staged host Qodo auth dir on remote host mounted at `/opt/host-qodo:ro`. */
   hostQodoDir?: string | null;
+  /** Optional synced global settings file on remote host mounted at `/home/peer/.pi/pi-config-settings.json:ro`. */
+  piConfigSettingsPath?: string | null;
   /** Optional validated remote peer base dir (`<remoteHome>/.pi/remote-peers/<safeSlug>`) removed on exit/signal. */
   peerBaseDir?: string | null;
   /** Optional launch instance ID written to `<peerBaseDir>/.peer-owner` and checked before teardown removal. */
@@ -2259,7 +2261,8 @@ function buildRemoteDirRemoveSnippet(quotedPath: string): string {
  *   `gh auth setup-git`, `RTK_TELEMETRY_DISABLED=1`, `TMPDIR` normalization, and spawns
  *   `pi --mode rpc --coms` with a Node-owned stdin pipe keeping detached `podman run -d` alive).
  * - Mounts `/opt/pi-config:ro`, `/opt/entrypoint.sh:ro`, `/opt/gitconfig.seed:ro`,
- *   `/opt/gitignore.global:ro`, `/opt/host-qodo:ro`, `/workspace:rw`, `/home/peer/.pi/agent:rw`.
+ *   `/opt/gitignore.global:ro`, `/opt/host-qodo:ro`, `/workspace:rw`, `/home/peer/.pi/agent:rw`,
+ *   `/home/peer/.pi/pi-config-settings.json:ro`.
  * - Non-root SSH users (rootless Podman): maps host UID/GID to container `peer` (1000:1000) via
  *   `--userns=keep-id:uid=1000,gid=1000` so UID 1000 can read mode-700 `agent-dir` and mode-600 files.
  * - Root SSH users (rootful Podman, where `keep-id` is unsupported): `chown -hR 1000:1000` the
@@ -2322,6 +2325,9 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
     gitconfigSeedPath: opts.gitconfigSeedPath ?? null,
     hostGlobalGitignorePath: opts.globalGitignorePath ?? null,
     hostQodoDir: opts.hostQodoDir ?? null,
+    hostGlobalPiMounts: opts.piConfigSettingsPath
+      ? [{ hostPath: opts.piConfigSettingsPath, containerPath: "/home/peer/.pi/pi-config-settings.json" }]
+      : [],
     workspacePath: opts.workspaceDir,
     containerWorkspacePath: "/workspace",
     agentDir: opts.agentDir,
@@ -3324,6 +3330,10 @@ async function spawnRemotePeerViaRex(
       gitconfigSeedPath: parityArtifacts.gitconfigSeedPath,
       globalGitignorePath: parityArtifacts.globalGitignorePath,
       hostQodoDir: parityArtifacts.hostQodoDir,
+      // pi-config reads global settings from `~/.pi/`, not from the agent dir the bundle is copied to.
+      piConfigSettingsPath: bundle.files.some((file) => file.relPath === "pi-config-settings.json")
+        ? `${absRemoteAgentDir}/pi-config-settings.json`
+        : null,
       peerBaseDir: absRemoteBase,
       instanceId,
       // Use host-reachable probe URL for the remote host-side watchdog (never host.containers.internal,
