@@ -212,9 +212,13 @@ describe("pr-retro-collect oversized session tailing", () => {
       ].join("\n"),
     );
 
+    const spaced = "exampleex \t  spaced";
+    process.env.PI_TEST_RETRO_TOKEN = spaced;
+    fs.appendFileSync(path.join(projectSessionDir, "s.jsonl"), `\n${output(true, `got ${spaced}`)}`);
     const stats = scanSessionLogs({ sessionsDir, repoRoot, prNumber: 7 });
+    delete process.env.PI_TEST_RETRO_TOKEN;
     assert.equal(stats.repeatedCommands[0]?.count, 3);
-    assert.equal(stats.errorSamples.length, 2);
+    assert.equal(stats.errorSamples.length, 3);
     assert.equal(stats.largeOutputs.length, 2);
     assert.equal(JSON.stringify(stats).includes("exampleex"), false);
   });

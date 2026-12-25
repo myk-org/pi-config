@@ -50,6 +50,7 @@ const MAX_INSPECTED_SESSIONS = 200;
 const MAX_TOKEN_SCAN_BYTES = 512 * 1024 * 1024;
 /** Redaction gets slow on very long text; far more than an excerpt needs. */
 const EXCERPT_SOURCE_CHARS = 20_000;
+const EXCERPT_CUT_MARGIN = 2_000;
 const SESSION_WINDOW_PAD_MS = 60 * 60 * 1000;
 const STATE_LOCK_STALE_MS = 30_000;
 const STATE_LOCK_RETRIES = 40;
@@ -384,13 +385,15 @@ function extractTextFromContent(content) {
 }
 
 /**
- * One short line of session text. Secrets go before the final cut: cut in half, they would no longer
- * be recognized. Blank space goes first, so the source limit is never close to the excerpt.
+ * One short line of session text. Secrets are removed from the unchanged text first: shortened or
+ * reformatted, they would no longer be recognized. A secret cut by the source limit is not recognized
+ * either, so an excerpt that reaches close to that limit (mostly blank text) is left out.
  */
 function excerpt(text, maxChars) {
   if (typeof text !== "string") return "";
-  const source = text.replace(/\s+/g, (space) => (space.includes("\n") ? "\n" : " ")).slice(0, EXCERPT_SOURCE_CHARS);
-  return redactDiagnosticText(source).replace(/\s+/g, " ").trim().slice(0, maxChars);
+  const line = redactDiagnosticText(text.slice(0, EXCERPT_SOURCE_CHARS)).replace(/\s+/g, " ").trim();
+  if (text.length > EXCERPT_SOURCE_CHARS && line.length < maxChars + EXCERPT_CUT_MARGIN) return "[left out]";
+  return line.slice(0, maxChars);
 }
 
 function readExactChunk(fd, length, position) {
