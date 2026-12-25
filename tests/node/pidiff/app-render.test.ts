@@ -18,6 +18,7 @@ const { JSDOM } = require("jsdom") as {
   JSDOM: new (html: string, opts?: { url?: string }) => {
     window: Window & typeof globalThis & {
       HTMLFormElement: unknown;
+      MutationObserver: unknown;
       KeyboardEvent: typeof KeyboardEvent;
       close: () => void;
     };
@@ -319,12 +320,14 @@ describe("Podman sandbox labels & UnavailableFileCard (#1542)", () => {
     const prevWindow = globalThis.window;
     const prevDocument = globalThis.document;
     const prevHtmlFormElement = (globalThis as Record<string, unknown>).HTMLFormElement;
+    const prevMutationObserver = (globalThis as Record<string, unknown>).MutationObserver;
     const prevActEnv = (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT;
     const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", {
       url: "http://localhost/",
     });
     (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
     (globalThis as Record<string, unknown>).HTMLFormElement = dom.window.HTMLFormElement;
+    (globalThis as Record<string, unknown>).MutationObserver = dom.window.MutationObserver;
     globalThis.window = dom.window as unknown as Window & typeof globalThis;
     globalThis.document = dom.window.document;
 
@@ -400,6 +403,8 @@ describe("Podman sandbox labels & UnavailableFileCard (#1542)", () => {
       globalThis.document = prevDocument;
       if (prevHtmlFormElement === undefined) delete (globalThis as Record<string, unknown>).HTMLFormElement;
       else (globalThis as Record<string, unknown>).HTMLFormElement = prevHtmlFormElement;
+      if (prevMutationObserver === undefined) delete (globalThis as Record<string, unknown>).MutationObserver;
+      else (globalThis as Record<string, unknown>).MutationObserver = prevMutationObserver;
       if (prevActEnv === undefined) delete (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT;
       else (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
       globalThis.WebSocket = prevWs;
