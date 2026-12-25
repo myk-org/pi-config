@@ -114,7 +114,7 @@ export interface SubagentChildSpec {
 const PODMAN_SANDBOX_WORKSPACE_RE = /(?:^|[\\/])sandboxes[\\/]pi-peer-[^\\/]+[\\/]workspace(?:[\\/]|$)/i;
 
 /** The id under which PiDash and Discord list the session that starts a subagent. */
-export function liveParentSessionId(piSessionId?: string): string {
+export function resolveLiveParentSessionId(piSessionId?: string): string {
   return (
     publishedWsHubClient(piSessionId || undefined)?.getSessionId()?.trim() ||
     publishedWsHubClient()?.getSessionId()?.trim() ||

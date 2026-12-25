@@ -1511,7 +1511,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
                     type: "error",
                     code: ended ? "session_ended" : "hub_unavailable",
                     sessionId: watchId,
-                    message: ended ? "This session has ended." : "Unable to fetch session snapshot from pi-ws-server.",
+                    message: ended ? "This session is no longer connected." : "Unable to fetch session snapshot from pi-ws-server.",
                     error: detail,
                   }),
                 );

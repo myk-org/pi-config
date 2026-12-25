@@ -24,7 +24,7 @@ import { getAfkState, type SessionAfkState } from "./afk-state.js";
 import type { AgentConfig, AgentDiscoveryResult } from "./agents.js";
 import type { ModelOverride } from "./model-tiers.js";
 import { resolveAgentModelProvider } from "./resolve-agent-model.js";
-import { buildSubagentChildSpec, hasLogin, liveParentSessionId, type SubagentModelRegistryLike } from "./subagent-child-spec.js";
+import { buildSubagentChildSpec, hasLogin, resolveLiveParentSessionId, type SubagentModelRegistryLike } from "./subagent-child-spec.js";
 import type { IssuedConfirmBridgeToken, SubagentConfirmBridgeServer } from "./subagent-confirm-bridge.js";
 import { appendModelUsageRecords, normalizeUsage, type ModelUsageSummary } from "./usage-recording.js";
 import {
@@ -2081,6 +2081,7 @@ export function registerAsyncAgents(
     let jitiProbes: string[] = [];
     let runnerPath: string;
     let startedAt: number;
+    const liveParentSessionId = resolveLiveParentSessionId(resolvedSessionId);
     const resolvedParentAfkState =
       options?.parentAfkState ??
       (liveCtx
@@ -2103,7 +2104,7 @@ export function registerAsyncAgents(
         parentThinkingLevel: resolvedParentThinkingLevel,
         parentSessionId,
         displayName: options?.name,
-        parentPidashSessionId: liveParentSessionId(resolvedSessionId),
+        parentPidashSessionId: liveParentSessionId,
         disablePidash: options?.disablePidash === true,
         explicit: options?.explicit,
         extraEnv,

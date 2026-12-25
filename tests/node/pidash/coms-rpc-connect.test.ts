@@ -432,6 +432,11 @@ describe("supervised peer browser authorization (#1470)", () => {
       await act(async () => emit({ type: "watch_denied", sessionId: "peer-1", reason: "localhost clients only" }));
       assert.equal(latestMessages.length, 1);
       assert.match(latestMessages[0].text, /localhost clients/);
+
+      // An ended session keeps its conversation and gets one notice, however often the tab reconnects.
+      const ended = { type: "error", code: "session_ended", sessionId: "peer-1", message: "gone" };
+      await act(async () => { emit(ended); emit(ended); });
+      assert.deepEqual(latestMessages.slice(1).map((m) => m.text), ["gone"]);
     } finally {
       await act(async () => root.unmount());
     }
