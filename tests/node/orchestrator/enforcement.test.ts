@@ -51,6 +51,7 @@ import {
   gitSubArgRegions,
   grantDangerousSessionApproval,
   hasDangerousSessionApproval,
+  matchDangerousAllowlist,
   hasGitAddBulk,
   hasGitAddForce,
   injectCommitTrailer,
@@ -1821,11 +1822,10 @@ describe("dangerous command allowlist & approval scopes (#949, #1073)", () => {
     assert.ok(!findDangerousAllowlistEntry(cwd, "42"));
 
     // `./dir/x.sh` and `dir/x.sh` are the same file: one approval covers both, and nothing else.
-    const scripts = mkCwd();
-    writeSettings(scripts, { dangerous_command_allowlist: ["bash dev/deploy.sh", "sh ./dev/clean.sh all"] });
-    for (const ok of ["bash dev/deploy.sh", "bash ./dev/deploy.sh", "sh dev/clean.sh all"]) assert.ok(findDangerousAllowlistEntry(scripts, ok), ok);
+    const lists = { project: ["bash dev/deploy.sh"], global: ["sh ./dev/clean.sh all"] };
+    for (const ok of ["bash dev/deploy.sh", "bash ./dev/deploy.sh", "sh dev/clean.sh all"]) assert.ok(matchDangerousAllowlist(lists, ok), ok);
     for (const no of ["bash ../dev/deploy.sh", "bash /dev/deploy.sh", "bash ./dev/deploy.sh --force", "zsh ./dev/deploy.sh", "bash ./dev/deploy.sh; id", "sh dev/clean.sh"]) {
-      assert.equal(findDangerousAllowlistEntry(scripts, no), null, no);
+      assert.equal(matchDangerousAllowlist(lists, no), null, no);
     }
 
     const cwd2 = mkCwd();
