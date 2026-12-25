@@ -78,6 +78,7 @@ pi-config/
 │   │   ├── extended-autocomplete.ts  # Slash command argument completions (agents, branches, PRs, tags)
 │   │   ├── github-autocomplete.ts   # GitHub issue # autocomplete provider
 │   │   ├── git-helpers.ts           # Git, PR, and worktree query utilities
+│   │   ├── idle-turn-guard.ts       # End the turn on the second tool call in a row that does nothing (`true`, `return "ok"`)
 │   │   ├── icons.ts                 # Shared Nerd Font icon constants
 │   │   ├── malformed-response-recovery.ts # Bounded auto-retry on MALFORMED_RESPONSE provider stop reasons (#1333)
 │   │   ├── stream-loop-guard.ts     # Abort runaway streaming repetition loops and missing-`<EOS>` hallucinated role-turn continuations via message_update; trim them from context and resume the queue (#1374, #1867, #2088)
