@@ -619,7 +619,7 @@ export function isPermissionOverwriteError(error: unknown): boolean {
   return /missing permissions|manage.?roles|permission.?overwrites|50013/i.test(String(rec.message ?? error));
 }
 
-function isUnknownChannelError(error: unknown): boolean {
+export function isUnknownChannelError(error: unknown): boolean {
   if (!error || typeof error !== "object") {
     return /unknown channel|10003/i.test(String(error ?? ""));
   }
@@ -1129,6 +1129,8 @@ export interface GuildChannelManager {
   sessionIdForChannel(channelId: string): string | null;
   channelIdForSession(sessionId: string): string | null;
   hasActiveChannel(sessionId: string): boolean;
+  /** Forget a session channel that no longer exists in Discord. True when a session was mapped to it. */
+  onChannelGone(channelId: string): boolean;
   getMappings(): Record<string, PersistedGuildChannel>;
   getStatusSnapshot(): DiscordGuildStatusSnapshot;
   dispose(): void;
@@ -1285,6 +1287,14 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     }
     port.onChannelBound?.(sessionId, null);
     port.onMappingsChanged?.(snapshotMappings());
+  }
+
+  function onChannelGone(channelId: string): boolean {
+    const sessionId = channelToSession.get(channelId);
+    if (sessionId === undefined) return false;
+    removeMapping(sessionId);
+    log.info("session channel no longer exists in Discord; dropped its mapping", { sessionId, channelId });
+    return true;
   }
 
   function clearHeaderDebounce(sessionId: string): void {
@@ -3406,6 +3416,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     sessionIdForChannel,
     channelIdForSession,
     hasActiveChannel,
+    onChannelGone,
     getMappings: snapshotMappings,
     getStatusSnapshot,
     dispose,

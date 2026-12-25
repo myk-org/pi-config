@@ -149,6 +149,7 @@ import {
   deriveProjectName,
   extractMentionUserIds,
   formatAskUserMirrorBody,
+  isUnknownChannelError,
   isWorkThreadName,
   REACTION_ABORT,
   shouldSkipSubagentThread,
@@ -713,6 +714,11 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
   }
 
   // ── Discord transport helpers ────────────────────────────────────────────
+  /** True when the send failed because the session's channel was deleted: its mapping is dropped, so no later send tries it. */
+  function handledGoneChannel(channelId: string, error: unknown): boolean {
+    return isUnknownChannelError(error) && guildChannels.onChannelGone(channelId);
+  }
+
   async function sendText(
     channelId: string,
     text: string,
@@ -748,7 +754,7 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
       }
       return lastId;
     } catch (error) {
-      log.warn("discord send failed", { channelId, error: String(error) });
+      if (!handledGoneChannel(channelId, error)) log.warn("discord send failed", { channelId, error: String(error) });
       return null;
     }
   }
@@ -805,7 +811,7 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
       const sent = await (channel as any).send(payload);
       return sent?.id ? String(sent.id) : null;
     } catch (error) {
-      log.warn("discord embed send failed", { channelId, error: String(error) });
+      if (!handledGoneChannel(channelId, error)) log.warn("discord embed send failed", { channelId, error: String(error) });
       return null;
     }
   }
@@ -1634,7 +1640,7 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
         }
         return await deliverOutboundAttachment(channel as any, plan, opts.liveMessageId);
       } catch (error) {
-        log.warn("discord channel fetch failed for outbound attachment", { channelId, error: String(error) });
+        if (!handledGoneChannel(channelId, error)) log.warn("discord channel fetch failed for outbound attachment", { channelId, error: String(error) });
         return false;
       }
     },
@@ -5085,6 +5091,10 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
     });
     await clearStaleGlobalCommands(client.user.id);
     await registerCommands(client.user.id, config.guildId);
+  });
+
+  discord.on("channelDelete", (channel: any) => {
+    guildChannels.onChannelGone(String(channel?.id ?? ""));
   });
 
   discord.on("guildCreate", async (guild: any) => {
