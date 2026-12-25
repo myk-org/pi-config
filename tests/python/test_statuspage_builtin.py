@@ -3700,6 +3700,29 @@ def test_collect_coms_peers_marks_active_async_subagent_workload_busy(
         assert peer["workload"]["agents"] == 0
 
 
+def test_action_lines_name_only_what_needs_an_action() -> None:
+    base: dict[str, Any] = {"ready_for_user": False, "watched_failed": [], "mergeable": "MERGEABLE"}
+    payload: dict[str, Any] = {
+        "default_branch": "trunk",
+        "prs": [
+            {**base, "number": 1, "ready_for_user": True, "ai_reviewer": {"approved": True}, "behind_main": 4},
+            {**base, "number": 2, "ai_reviewer": {"approved": True}, "watched_pending": ["tox"]},
+            {**base, "number": 3, "qodo_approved": False, "watched_failed": ["tox", "can-be-merged", "lint"]},
+            {**base, "number": 4, "ai_reviewer": {"approved": False}, "mergeable": "CONFLICTING"},
+            {**base, "number": 5, "watched_pending": ["tox"], "behind_main": 1},
+        ],
+        "merged": [{"number": 6}],
+    }
+    assert sp.action_lines(payload) == [
+        "ready to merge: #1",
+        "approved by the AI reviewer, not ready to merge yet: #2",
+        "failing check: #3 tox",
+        "failing check: #3 lint",
+        "conflicts with trunk: #4",
+        "merged, clean up: #6",
+    ]
+
+
 def test_summary_lines_skips_peer_with_running_async_subagents_even_when_busy_false() -> None:
     """Peers running async subagents are skipped from idle-peer warnings even when busy is False."""
     pr: dict[str, Any] = {

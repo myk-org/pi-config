@@ -24,6 +24,13 @@ export const PRECHECK_MAX_COMMAND_CHARS = 4_000;
 export interface CronPrecheckState {
   hash: string;
   runAt: number;
+  /** Cron without a task: hashes of the lines that were already sent to the session. */
+  sent?: string[];
+}
+
+/** A cron without a task sends the new lines of its pre-check command, so it needs one. */
+export function hasCronWork(value: { task: string; precheck?: string }): boolean {
+  return Boolean(value.task.trim() || value.precheck);
 }
 
 /** Normalize the `precheck` tool parameter; `""` clears it. */
@@ -47,7 +54,8 @@ export function validatePrecheckFields(value: { precheck?: unknown; precheckStat
     throw new Error("Invalid cron precheck");
   }
   const state = value.precheckState as Partial<CronPrecheckState> | undefined;
-  if (state !== undefined && (!state || typeof state.hash !== "string" || !Number.isFinite(state.runAt))) {
+  if (state !== undefined && (!state || typeof state.hash !== "string" || !Number.isFinite(state.runAt)
+    || (state.sent !== undefined && !(Array.isArray(state.sent) && state.sent.every((line) => typeof line === "string"))))) {
     throw new Error("Invalid cron precheckState");
   }
 }
@@ -314,7 +322,7 @@ export function readDurableCronStore(store: string): DurableCronEnvelope {
 }
 export function validateDurableCronTask(task: unknown): asserts task is DurableCronTask {
   const value = task as DurableCronTask;
-  if (!value || typeof value !== "object" || typeof value.id !== "string" || !value.id || typeof value.cwd !== "string" || !value.cwd || typeof value.description !== "string" || typeof value.task !== "string" || !value.task.trim() || value.scope !== "project" || !Number.isFinite(value.createdAt)) throw new Error("Invalid durable cron task");
+  if (!value || typeof value !== "object" || typeof value.id !== "string" || !value.id || typeof value.cwd !== "string" || !value.cwd || typeof value.description !== "string" || typeof value.task !== "string" || !hasCronWork(value) || value.scope !== "project" || !Number.isFinite(value.createdAt)) throw new Error("Invalid durable cron task");
   if (value.intervalMs !== undefined && (!Number.isFinite(value.intervalMs) || value.intervalMs < 10_000)) throw new Error("Invalid durable cron interval");
   if (value.atHour !== undefined && (!Number.isInteger(value.atHour) || value.atHour < 0 || value.atHour > 23)) throw new Error("Invalid durable cron hour");
   if (value.atMinute !== undefined && (!Number.isInteger(value.atMinute) || value.atMinute < 0 || value.atMinute > 59 || value.atHour === undefined)) throw new Error("Invalid durable cron minute");

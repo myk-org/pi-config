@@ -16,16 +16,22 @@ import { evaluateToolPermissions } from "./tool-permissions.js";
 const log = createLogger("cron");
 
 const PRECHECK_LIMITS = { timeoutMs: 60_000, maxOutputBytes: 1024 * 1024 };
+const MAX_STDERR_CHARS = 500;
+/** A cron without a task: the command does the whole work. */
+export const COMMAND_CRON_LIMITS = { ...PRECHECK_LIMITS, timeoutMs: 300_000 };
 
-export type CronPrecheckResult = { ok: true; hash: string } | { ok: false; reason: string };
+export type CronPrecheckResult = { ok: true; hash: string; output: string } | { ok: false; reason: string; stderr?: string };
 
 export type CronPrecheckRunner = (command: string, cwd: string, ctx: any, limits?: typeof PRECHECK_LIMITS) => Promise<CronPrecheckResult>;
 
 function execute(command: string, cwd: string, limits: typeof PRECHECK_LIMITS): Promise<CronPrecheckResult> {
   return new Promise((resolve) => {
-    const child = spawn("bash", ["-c", command], { cwd, detached: true, stdio: ["ignore", "pipe", "ignore"] });
+    const child = spawn("bash", ["-c", command], { cwd, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     const hash = createHash("sha256");
+    const chunks: Buffer[] = [];
     let bytes = 0;
+    let stderr = "";
+    child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString("utf8")).slice(-MAX_STDERR_CHARS); });
     let failure: string | undefined;
     const kill = (reason: string) => {
       failure ??= reason;
@@ -36,13 +42,13 @@ function execute(command: string, cwd: string, limits: typeof PRECHECK_LIMITS): 
     child.stdout.on("data", (chunk: Buffer) => {
       bytes += chunk.length;
       if (bytes > limits.maxOutputBytes) kill(`more than ${limits.maxOutputBytes} bytes of output`);
-      else hash.update(chunk);
+      else { hash.update(chunk); chunks.push(chunk); }
     });
     child.on("error", (error) => { clearTimeout(timer); resolve({ ok: false, reason: error.message }); });
     child.on("close", (code, signal) => {
       clearTimeout(timer);
       if (failure === undefined && code !== 0) failure = signal ? `killed by ${signal}` : `exit code ${code}`;
-      resolve(failure === undefined ? { ok: true, hash: hash.digest("hex") } : { ok: false, reason: failure });
+      resolve(failure === undefined ? { ok: true, hash: hash.digest("hex"), output: Buffer.concat(chunks).toString("utf8") } : { ok: false, reason: failure, ...(stderr.trim() ? { stderr: stderr.trim() } : {}) });
     });
   });
 }

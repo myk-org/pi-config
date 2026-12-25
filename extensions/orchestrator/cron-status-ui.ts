@@ -268,9 +268,10 @@ function pushEditCronForm(
             label: "Prompt / Command",
             type: "text",
             value: task.task,
-            required: true,
+            // A cron without a task sends the output of its command.
+            required: Boolean(task.task),
             placeholder: "Task prompt or /command",
-            validate: (val) => (String(val ?? "").trim() ? undefined : "Cron task cannot be empty."),
+            validate: (val) => (!task.task || String(val ?? "").trim() ? undefined : "Cron task cannot be empty."),
           },
           {
             key: "schedule",
@@ -467,7 +468,7 @@ function createCronDetail(
         const lines = cronDetailRows(current).map(
           ([label, value]) => `${t.fg("muted", label.padEnd(9))}  ${value}`,
         );
-        lines.push("", t.fg("muted", "Task"), current.task);
+        lines.push("", t.fg("muted", "Task"), current.task || "none: new lines of the command's output are sent to the session");
         return lines;
       },
     },

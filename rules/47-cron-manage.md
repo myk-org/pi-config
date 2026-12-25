@@ -12,4 +12,6 @@ keywords: ["cron*", "schedule*"]
   "noop"` without chat follow-ups; failures and non-`[NOOP]` outputs always deliver.
 - Every run is a new worker without this conversation. Never create a cron to "continue the work", "keep going" or "check on progress" of your own task:
   each run rebuilds the context from zero and repeats what is done. Continue in this session.
-- When a shell command can tell whether something changed, set `precheck`, so an unchanged check runs no model.
+- When a shell command can tell whether something changed, set `precheck`, so an unchanged check runs no model. When its output is all you need, leave `task` out:
+  no model runs at all and only new lines reach this session. Print one line per item, nothing when all is well.
+  Open pull requests: `statuspage.py --repo-path . --actions` (`scripts/statuspage/`).
