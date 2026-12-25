@@ -121,6 +121,7 @@ import {
   resolveEffectiveOutsideCwdAccess,
   resolveProjectSettingsRoots,
   resolveSetting,
+  resolveStatuspageBind,
   tryResolveMainCheckoutRoot,
   validateSetting,
 } from "../extensions/orchestrator/project-settings.ts";
@@ -2744,7 +2745,7 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string, opts: { r
         : configuredPiWsBind;
   const pidashBind = deps.getBind?.() || resolvedConfiguredPidashBind;
   const configuredPidiffBind = String(getSetting(cwd, "pidiff_bind") || "127.0.0.1");
-  const configuredStatuspageBind = String(getSetting(cwd, "statuspage_bind") || "127.0.0.1");
+  const configuredStatuspageBind = resolveStatuspageBind(cwd).bind;
   const startupError = deps.getStartupError?.() ?? null;
   const piClients = deps.getPiClients();
 

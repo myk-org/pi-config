@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import childProcess, { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as http from "node:http";
-import { createRequire } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -163,6 +164,28 @@ describe("extensions/statuspage", () => {
     await cmd.handler("", ctx);
     assert.equal(notifications.length, 1);
     assert.match(notifications[0].msg, /statuspage is disabled/);
+  });
+
+  it("survives a machine without python3", async (t) => {
+    const { pi, tools } = makeFakePi();
+    const child = Object.assign(new EventEmitter(), { pid: undefined, unref: () => {} });
+    const spawnMock = t.mock.method(childProcess, "spawn", () => child);
+    syncBuiltinESMExports();
+    try {
+      registerStatuspage(pi, {
+        lockfilePath: path.join(tmpDir, "sp.lock"),
+        probeHealthFn: async () => null,
+        waitReadyFn: async () => false,
+        resolveRepoRootFn: () => null,
+      });
+      registerDaemonManageTool(pi);
+      await tools.get("daemon_manage").execute("c1", { action: "start", name: "statuspage" }, undefined, undefined, makeFakeCtx(tmpDir).ctx);
+      assert.equal(spawnMock.mock.callCount(), 1);
+      assert.doesNotThrow(() => child.emit("error", new Error("spawn python3 ENOENT")));
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
   });
 
   it("starts statuspage daemon via daemon_manage", async () => {

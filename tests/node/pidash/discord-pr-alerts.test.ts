@@ -991,6 +991,19 @@ describe("loopback Status Page discovery & HTTP polling (#1827)", () => {
     assert.equal(endpoint.port, 49124);
   });
 
+  it("finds a Status Page that follows the bind address of the hub", () => {
+    const previous = process.env.PI_WS_BIND;
+    process.env.PI_WS_BIND = "10.20.30.25";
+    try {
+      const eth0 = [{ address: "10.20.30.25", netmask: "255.255.255.0", family: "IPv4" as const, mac: "00:00:00:00:00:00", internal: false, cidr: "10.20.30.25/24" }];
+      const endpoint = resolveStatusPageEndpoint({ homeDir: "/nonexistent", env: { PI_STATUSPAGE_PORT: "49127" }, interfaces: { eth0 } });
+      assert.deepEqual(endpoint, { host: "10.20.30.25", port: 49127 });
+    } finally {
+      if (previous === undefined) delete process.env.PI_WS_BIND;
+      else process.env.PI_WS_BIND = previous;
+    }
+  });
+
   it("rejects non-loopback local interface IP in lockfile when statuspage_bind is loopback", () => {
     const homeDir = makeTempDir("sp-unconfigured-iface-");
     const piDir = path.join(homeDir, ".pi");

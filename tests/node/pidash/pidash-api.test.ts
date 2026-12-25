@@ -1040,6 +1040,22 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(stoppedDaemons.statuspage.autoRefresh, null);
   });
 
+  it("lists the Status Page on the bind address of the hub, which wins over its own", async () => {
+    const previous = { ws: process.env.PI_WS_BIND, page: process.env.PI_STATUSPAGE_BIND };
+    process.env.PI_WS_BIND = "192.0.2.10";
+    process.env.PI_STATUSPAGE_BIND = "127.0.0.1";
+    try {
+      const router = createPidashApiRouter(makeBaseDeps(tmpRoot, { homeDir: tmpRoot, statuspagePort: 47145, probeLocalHttp: async () => null }));
+      const { statuspage } = (await invokeRouter(router, { urlPath: `/api/daemons?cwd=${encodeURIComponent(tmpRoot)}` })).response.json();
+      assert.equal(statuspage.bind, "192.0.2.10");
+    } finally {
+      if (previous.ws === undefined) delete process.env.PI_WS_BIND;
+      else process.env.PI_WS_BIND = previous.ws;
+      if (previous.page === undefined) delete process.env.PI_STATUSPAGE_BIND;
+      else process.env.PI_STATUSPAGE_BIND = previous.page;
+    }
+  });
+
   it("reads /api/discord guild state from discord.env and discord-state.json", async () => {
     const homeDir = path.join(tmpRoot, "discord-home");
     const piDir = path.join(homeDir, ".pi");

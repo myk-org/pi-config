@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import childProcess, { execFileSync, spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -877,6 +879,19 @@ describe("COMS registry container liveness & container-aware peer kill", () => {
     removed.length = 0;
     assert.equal(executePeerKillEntry({ name: "box", project: "proj", signalPid: null, container: "-a", reason: "peer" }, opts), false);
     assert.deepEqual(removed, []);
+  });
+
+  it("reports a failed kill when podman cannot be started", (t) => {
+    const child = Object.assign(new EventEmitter(), { pid: undefined, spawnfile: "podman", unref: () => {} });
+    t.mock.method(childProcess, "spawn", () => child);
+    syncBuiltinESMExports();
+    try {
+      assert.equal(executePeerKillEntry({ name: "box", project: "proj", signalPid: null, container: verifiedBoxContainer, reason: "peer" }), false);
+      assert.doesNotThrow(() => child.emit("error", new Error("spawn podman ENOENT")));
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
   });
 });
 
