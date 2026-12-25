@@ -102,7 +102,10 @@ function makeTmpDir(prefix: string): string {
   return dir;
 }
 
-async function waitFor(predicate: () => boolean, timeoutMs = 4000, label = "condition"): Promise<void> {
+// Only stops a hang: a busy machine can need many times the usual 0.3 s, so no test here depends on speed.
+const WAIT_LIMIT_MS = 20_000;
+
+async function waitFor(predicate: () => boolean, timeoutMs = WAIT_LIMIT_MS, label = "condition"): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return;
@@ -388,7 +391,7 @@ describe("createWsHubDiscordBridge live integration", () => {
     let peerWelcomed = false;
     peer.onWelcome(() => { peerWelcomed = true; });
     peer.connect();
-    await waitFor(() => peerWelcomed, 3000, "peer welcome");
+    await waitFor(() => peerWelcomed, WAIT_LIMIT_MS, "peer welcome");
 
     // Minted client token authenticates /api/sessions and sees the live peer.
     const authSessions = await fetchPiWsJson<{ sessions: WsHubSessionRecord[] }>(
@@ -415,7 +418,7 @@ describe("createWsHubDiscordBridge live integration", () => {
     bridges.push(bridge);
     bridge.start();
 
-    await waitFor(() => bridge.isConnected() && Boolean(bridge.getClient("peer-s1")?.session?.source === "pi-ws-server"), 3000, "bridge welcome + sessions");
+    await waitFor(() => bridge.isConnected() && Boolean(bridge.getClient("peer-s1")?.session?.source === "pi-ws-server"), WAIT_LIMIT_MS, "bridge welcome + sessions");
 
     const clientView = bridge.getClient("peer-s1");
     assert.equal(clientView.session.source, "pi-ws-server");
@@ -432,12 +435,12 @@ describe("createWsHubDiscordBridge live integration", () => {
     assert.equal(bridge.sendCommand("peer-s1", { command: "tasks-list", requestId: "req-42" }), true);
     await waitFor(
       () => receivedRpcCalls.some((c) => c.domain === "task" && c.method === "list"),
-      3000,
+      WAIT_LIMIT_MS,
       "task.list rpc.request at peer",
     );
     await waitFor(
       () => events.some((e) => e.sessionId === "peer-s1" && e.event?.requestId === "req-42"),
-      3000,
+      WAIT_LIMIT_MS,
       "tasks-list rpc response event",
     );
     const taskEvent = events.find((e) => e.event?.requestId === "req-42")!;
@@ -457,33 +460,33 @@ describe("createWsHubDiscordBridge live integration", () => {
       payload: { type: "register", sessionId: "peer-s1", cwd: "/tmp/demo-proj", name: "alpha" },
       ts: new Date().toISOString(),
     });
-    await waitFor(() => runtimeStub.registered.has("peer-s1"), 3000, "runtime-handler register");
+    await waitFor(() => runtimeStub.registered.has("peer-s1"), WAIT_LIMIT_MS, "runtime-handler register");
 
     assert.equal(bridge.sendPrompt("peer-s1", { text: "hello via runtime", delivery: "steer" }), true);
     await waitFor(
       () => peerMessages.some((m) => m.type === "prompt" && m.text === "hello via runtime" && m.delivery === "steer"),
-      3000,
+      WAIT_LIMIT_MS,
       "runtime.prompt delivered to peer",
     );
 
     assert.equal(bridge.sendCommand("peer-s1", { command: "abort" }), true);
     await waitFor(
       () => peerMessages.some((m) => m.type === "pidash-command" && m.command === "abort"),
-      3000,
+      WAIT_LIMIT_MS,
       "runtime.abort delivered to peer",
     );
 
     assert.equal(bridge.sendCommand("peer-s1", { command: "set-model", modelId: "m-2" }), true);
     await waitFor(
       () => peerMessages.some((m) => m.type === "pidash-command" && m.command === "set-model" && m.modelId === "m-2"),
-      3000,
+      WAIT_LIMIT_MS,
       "runtime.command delivered to peer",
     );
 
     assert.equal(bridge.sendUiResponse("peer-s1", { type: "extension_ui_response", id: "q1", value: "yes" }), true);
     await waitFor(
       () => peerMessages.some((m) => m.type === "extension_ui_response" && m.id === "q1" && m.value === "yes"),
-      3000,
+      WAIT_LIMIT_MS,
       "runtime.uiResponse delivered to peer",
     );
 
@@ -498,16 +501,16 @@ describe("createWsHubDiscordBridge live integration", () => {
     });
     await waitFor(
       () => events.some((e) => e.sessionId === "peer-s1" && e.event?.type === "extension_ui_request" && e.event?.id === "ui-rt-1"),
-      3000,
+      WAIT_LIMIT_MS,
       "runtime.watcher_frame unwrapped",
     );
 
     // Status update transitions emit session_updated + agent_start / agent_end.
     peer.updateSession({ status: "working" });
-    await waitFor(() => events.some((e) => e.sessionId === "peer-s1" && e.event?.type === "agent_start"), 3000, "agent_start");
+    await waitFor(() => events.some((e) => e.sessionId === "peer-s1" && e.event?.type === "agent_start"), WAIT_LIMIT_MS, "agent_start");
     assert.equal(events.some((e) => e.sessionId === "peer-s1" && e.event?.type === "session_updated"), true);
     peer.updateSession({ status: "idle" });
-    await waitFor(() => events.some((e) => e.sessionId === "peer-s1" && e.event?.type === "agent_end"), 3000, "agent_end");
+    await waitFor(() => events.some((e) => e.sessionId === "peer-s1" && e.event?.type === "agent_end"), WAIT_LIMIT_MS, "agent_end");
 
     // Peer-emitted confirm event wins the type precedence contract even when the
     // payload carries its own nested `type` field.
@@ -519,11 +522,11 @@ describe("createWsHubDiscordBridge live integration", () => {
       payload: { type: "extension_ui_response", id: "ui-9", method: "confirm", title: "Proceed?" },
       ts: new Date().toISOString(),
     });
-    await waitFor(() => events.some((e) => e.sessionId === "peer-s1" && e.event?.type === "extension_ui_request" && e.event?.id === "ui-9"), 3000, "forwarded ui request (type precedence)");
+    await waitFor(() => events.some((e) => e.sessionId === "peer-s1" && e.event?.type === "extension_ui_request" && e.event?.id === "ui-9"), WAIT_LIMIT_MS, "forwarded ui request (type precedence)");
 
     // Peer disconnect emits session_removed and drops the session from getActiveSessions().
     peer.close();
-    await waitFor(() => events.some((e) => e.sessionId === "peer-s1" && e.event?.type === "session_removed"), 3000, "session_removed");
+    await waitFor(() => events.some((e) => e.sessionId === "peer-s1" && e.event?.type === "session_removed"), WAIT_LIMIT_MS, "session_removed");
     assert.deepEqual(bridge.getActiveSessions(), []);
   });
 
@@ -545,10 +548,10 @@ describe("createWsHubDiscordBridge live integration", () => {
     });
     bridges.push(bridge);
     bridge.start();
-    await waitFor(() => bridge.isConnected(), 3000, "bridge connect");
+    await waitFor(() => bridge.isConnected(), WAIT_LIMIT_MS, "bridge connect");
 
     await server.stop();
-    await waitFor(() => !bridge.isConnected(), 3000, "bridge disconnect after server stop");
+    await waitFor(() => !bridge.isConnected(), WAIT_LIMIT_MS, "bridge disconnect after server stop");
 
     assert.doesNotThrow(() => {
       assert.equal(bridge.sendCommand("s-missing", { command: "abort" }), false);
@@ -575,7 +578,7 @@ describe("createWsHubDiscordBridge live integration", () => {
     });
     bridges.push(bridge);
     bridge.start();
-    await waitFor(() => bridge.isConnected(), 3000, "bridge connect");
+    await waitFor(() => bridge.isConnected(), WAIT_LIMIT_MS, "bridge connect");
 
     const subagentPeer = createWsHubClient({
       url: `ws://127.0.0.1:${server.port}/ws/peer`,
@@ -596,7 +599,7 @@ describe("createWsHubDiscordBridge live integration", () => {
     let welcomed = false;
     subagentPeer.onWelcome(() => { welcomed = true; });
     subagentPeer.connect();
-    await waitFor(() => welcomed, 3000, "subagent peer welcome");
+    await waitFor(() => welcomed, WAIT_LIMIT_MS, "subagent peer welcome");
 
     subagentPeer.send({
       type: "event",
@@ -625,7 +628,7 @@ describe("createWsHubDiscordBridge live integration", () => {
 
     await waitFor(
       () => events.some((e) => e.sessionId === "2273981:/tmp/pi-config" && e.event?.type === "subagent_connected"),
-      3000,
+      WAIT_LIMIT_MS,
       "subagent_connected hook",
     );
     await sleep(50);
@@ -655,7 +658,7 @@ describe("createWsHubDiscordBridge live integration", () => {
     });
     bridges.push(bridge);
     bridge.start();
-    await waitFor(() => bridge.isConnected(), 3000, "bridge connect");
+    await waitFor(() => bridge.isConnected(), WAIT_LIMIT_MS, "bridge connect");
 
     const peer = createWsHubClient({
       url: `ws://127.0.0.1:${server.port}/ws/peer`,
@@ -672,8 +675,8 @@ describe("createWsHubDiscordBridge live integration", () => {
     let welcomed = false;
     peer.onWelcome(() => { welcomed = true; });
     peer.connect();
-    await waitFor(() => welcomed, 3000, "peer welcome");
-    await waitFor(() => Boolean(bridge.getClient("peer-long")), 3000, "bridge session joined");
+    await waitFor(() => welcomed, WAIT_LIMIT_MS, "peer welcome");
+    await waitFor(() => Boolean(bridge.getClient("peer-long")), WAIT_LIMIT_MS, "bridge session joined");
 
     const sendFrame = (payload: Record<string, unknown>) =>
       peer.send({
@@ -702,7 +705,7 @@ describe("createWsHubDiscordBridge live integration", () => {
         const msgs = bridge.getClient("peer-long")?.viewState?.messages;
         return Array.isArray(msgs) && msgs.length === 1000 && msgs[msgs.length - 1]?.text === "turn-1050";
       },
-      4000,
+      WAIT_LIMIT_MS,
       "replayed viewState trimmed to latest 1000",
     );
 
@@ -731,7 +734,7 @@ describe("createWsHubDiscordBridge live integration", () => {
     bridge2.start();
     await waitFor(
       () => reconnectEvents.some((e) => e.sessionId === "peer-long" && e.event?.type === "session_connected"),
-      4000,
+      WAIT_LIMIT_MS,
       "bridge2 hydrated session_connected",
     );
 
@@ -753,7 +756,7 @@ describe("createWsHubDiscordBridge live integration", () => {
     });
     await waitFor(
       () => liveEvents.some((e) => e.event?.type === "message_start" && e.event?.message?.content === "live-turn-1051"),
-      3000,
+      WAIT_LIMIT_MS,
       "live turn delivered after replay",
     );
   });
@@ -783,7 +786,7 @@ describe("createWsHubDiscordBridge live integration", () => {
     });
     bridges.push(bridge);
     bridge.start();
-    await waitFor(() => bridge.isConnected(), 3000, "bridge connect");
+    await waitFor(() => bridge.isConnected(), WAIT_LIMIT_MS, "bridge connect");
 
     const peer = createWsHubClient({
       url: `ws://127.0.0.1:${server.port}/ws/peer`,
@@ -799,8 +802,8 @@ describe("createWsHubDiscordBridge live integration", () => {
     let welcomed = false;
     peer.onWelcome(() => { welcomed = true; });
     peer.connect();
-    await waitFor(() => welcomed, 3000, "peer welcome");
-    await waitFor(() => Boolean(bridge.getClient("peer-replay-disc")), 3000, "bridge session joined");
+    await waitFor(() => welcomed, WAIT_LIMIT_MS, "peer welcome");
+    await waitFor(() => Boolean(bridge.getClient("peer-replay-disc")), WAIT_LIMIT_MS, "bridge session joined");
 
     // Start replay and do NOT send replay_end before hub drops.
     peer.send({
@@ -811,12 +814,12 @@ describe("createWsHubDiscordBridge live integration", () => {
       payload: { type: "replay_start" },
       ts: new Date().toISOString(),
     });
-    await waitFor(() => bridge.getClient("peer-replay-disc")?.replaying === true, 3000, "entry.replaying true");
+    await waitFor(() => bridge.getClient("peer-replay-disc")?.replaying === true, WAIT_LIMIT_MS, "entry.replaying true");
 
     // Stop server to trigger onDisconnect while entry.replaying is true.
     await server.stop();
-    await waitFor(() => !bridge.isConnected(), 3000, "bridge disconnect");
-    await waitFor(() => bridge.getClient("peer-replay-disc")?.replaying === false, 3000, "entry.replaying cleared");
+    await waitFor(() => !bridge.isConnected(), WAIT_LIMIT_MS, "bridge disconnect");
+    await waitFor(() => bridge.getClient("peer-replay-disc")?.replaying === false, WAIT_LIMIT_MS, "entry.replaying cleared");
 
     // Outage warning includes /pi-ws start guidance.
     assert.ok(
