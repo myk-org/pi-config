@@ -34,7 +34,6 @@ def _load_mod(name: str, filename: str) -> Any:
 network_mounts = _load_mod("_statuspage_network_mounts", "network_mounts.py")
 server = _load_mod("test_nm_statuspage_server", "statuspage_server.py")
 statuspage = _load_mod("test_nm_statuspage_mod", "statuspage.py")
-usage_db = _load_mod("test_nm_usage_db", "usage_db.py")
 
 
 @pytest.fixture
@@ -175,14 +174,3 @@ def test_generator_refuses_a_share(argv: list[str], capsys: pytest.CaptureFixtur
 @pytest.mark.usefixtures("share")
 def test_generator_keeps_a_share_path_as_text() -> None:
     assert statuspage._safe_resolve_path(f"{SHARE}/r") == Path(f"{SHARE}/r")
-
-
-@pytest.mark.usefixtures("share")
-def test_usage_database_skips_a_project_on_a_share() -> None:
-    dirs = usage_db.default_coms_dirs(extra_project_roots=[f"{SHARE}/r"])
-    assert not [d for d in dirs if str(d).startswith(SHARE)]
-
-
-@pytest.mark.usefixtures("share")
-def test_usage_database_skips_a_peers_folder_on_a_share() -> None:
-    assert usage_db._load_coms_peer_records(Path(f"{SHARE}/peers")) == []

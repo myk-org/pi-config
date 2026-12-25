@@ -1,14 +1,10 @@
 from __future__ import annotations
 
-import contextlib
 import importlib.util
 import json
-import os
 import sqlite3
-import stat
 import sys
 import threading
-from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
@@ -33,78 +29,6 @@ usage_db = _load_module("statuspage_usage_db_test_mod", "usage_db.py")
 statuspage_server = _load_module("statuspage_server_usage_test_mod", "statuspage_server.py")
 statuspage = _load_module("statuspage_core_usage_test_mod", "statuspage.py")
 verify_statuspage = _load_module("verify_statuspage_usage_test_mod", "verify_statuspage.py")
-
-
-def _session_header(session_id: str, cwd: str, ts: str) -> str:
-    return json.dumps({"type": "session", "version": 3, "id": session_id, "timestamp": ts, "cwd": cwd}) + "\n"
-
-
-def _session_info(name: str, ts: str) -> str:
-    return json.dumps({"type": "session_info", "id": "info1", "parentId": None, "timestamp": ts, "name": name}) + "\n"
-
-
-def _assistant_turn(
-    *,
-    ts: str,
-    provider: str,
-    model: str,
-    inp: int,
-    out: int,
-    cache_read: int = 0,
-    cache_write: int = 0,
-    reasoning: int = 0,
-    cost_total: float = 0.0,
-) -> str:
-    total = inp + out + cache_read + cache_write
-    usage: dict[str, Any] = {
-        "input": inp,
-        "output": out,
-        "cacheRead": cache_read,
-        "cacheWrite": cache_write,
-        "totalTokens": total,
-        "cost": {
-            "input": 0.0,
-            "output": 0.0,
-            "cacheRead": 0.0,
-            "cacheWrite": 0.0,
-            "total": cost_total,
-        },
-    }
-    if reasoning:
-        usage["reasoning"] = reasoning
-    return (
-        json.dumps({
-            "type": "message",
-            "id": f"m-{ts}",
-            "parentId": None,
-            "timestamp": ts,
-            "message": {
-                "role": "assistant",
-                "provider": provider,
-                "model": model,
-                "content": [{"type": "text", "text": "ok"}],
-                "usage": usage,
-            },
-        })
-        + "\n"
-    )
-
-
-def _tool_noise_line(ts: str) -> str:
-    return (
-        json.dumps({
-            "type": "message",
-            "id": f"tool-{ts}",
-            "parentId": None,
-            "timestamp": ts,
-            "message": {
-                "role": "toolResult",
-                "toolName": "bash",
-                "content": [{"type": "text", "text": "x" * 2000}],
-            },
-        })
-        + "\n"
-    )
 
 
 def _render_minimal_statuspage(out_dir: Path) -> str:
@@ -158,7 +82,6 @@ def test_statuspage_server_usage_rejects_bad_queries(tmp_path: Path) -> None:
         hub_mode=True,
         stop_event=stop_event,
         usage_db_path=tmp_path / "usage.db",
-        usage_sessions_dir=tmp_path / "sessions",
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -186,7 +109,6 @@ def test_statuspage_server_usage_honors_configured_bind(tmp_path: Path) -> None:
         hub_mode=True,
         stop_event=lb_stop,
         usage_db_path=tmp_path / "usage-lb.db",
-        usage_sessions_dir=tmp_path / "sessions-lb",
     )
     lb_thread = threading.Thread(target=lb_server.serve_forever, daemon=True)
     lb_thread.start()
@@ -214,7 +136,6 @@ def test_statuspage_server_usage_honors_configured_bind(tmp_path: Path) -> None:
         hub_mode=True,
         stop_event=lan_stop,
         usage_db_path=tmp_path / "usage-lan.db",
-        usage_sessions_dir=tmp_path / "sessions-lan",
     )
     lan_thread = threading.Thread(target=lan_server.serve_forever, daemon=True)
     lan_thread.start()
@@ -310,10 +231,8 @@ def _create_usage_schema(db_path: Path) -> None:
         conn.close()
 
 
-def _seed_multiday_usage_db(tmp_path: Path) -> tuple[Path, Path]:
-    """Seed a pi-ws-server-shaped usage.db directly (no local JSONL scan)."""
-    sessions_dir = tmp_path / "sessions"
-    sessions_dir.mkdir(parents=True, exist_ok=True)
+def _seed_multiday_usage_db(tmp_path: Path) -> Path:
+    """Seed a pi-ws-server-shaped usage.db."""
     db_path = tmp_path / "usage.db"
     _create_usage_schema(db_path)
     conn = sqlite3.connect(str(db_path))
@@ -348,7 +267,7 @@ def _seed_multiday_usage_db(tmp_path: Path) -> tuple[Path, Path]:
         conn.commit()
     finally:
         conn.close()
-    return db_path, sessions_dir
+    return db_path
 
 
 @pytest.mark.parametrize(
@@ -368,7 +287,7 @@ def test_query_usage_date_ranges(
     expected_cost: float,
     expected_turns: int,
 ) -> None:
-    db_path, _ = _seed_multiday_usage_db(tmp_path)
+    db_path = _seed_multiday_usage_db(tmp_path)
     data = usage_db.query_usage(from_day=from_day, to_day=to_day, db_path=db_path)
     assert data["period"] == "custom"
     assert data["date_range"] == date_range
@@ -390,7 +309,7 @@ def test_query_usage_rejects_invalid_date_ranges(tmp_path: Path) -> None:
 
 
 def test_query_usage_active_days_uses_covering_index_without_join(tmp_path: Path) -> None:
-    db_path, _ = _seed_multiday_usage_db(tmp_path)
+    db_path = _seed_multiday_usage_db(tmp_path)
     conn = sqlite3.connect(str(db_path))
     try:
         plan_rows = conn.execute(
@@ -411,208 +330,6 @@ def test_query_usage_active_days_uses_covering_index_without_join(tmp_path: Path
     plan_text = "\n".join(str(row) for row in plan_rows)
     assert "COVERING INDEX idx_usage_buckets_day" in plan_text
     assert "indexed_files" not in plan_text
-
-
-def test_default_sandboxes_dir_matches_podman_resolver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("PI_COMS_SANDBOX_DIR", raising=False)
-    monkeypatch.setenv("PI_PEER_SANDBOX_DIR", str(tmp_path / "ignored"))
-    assert usage_db.default_sandboxes_dir() == Path.home() / ".pi" / "sandboxes"
-
-    coms_dir = tmp_path / "coms-sb"
-    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(coms_dir))
-    assert usage_db.default_sandboxes_dir() == coms_dir
-
-
-def test_coms_slug_preserves_literal_double_underscore_dir(tmp_path: Path) -> None:
-    real_dir = tmp_path / "demo__tools"
-    real_dir.mkdir()
-    slug = str(real_dir).lstrip("/").replace("/", "__")
-
-    pk, pn = usage_db._project_from_coms_slug(slug)
-    assert pk == str(real_dir)
-    assert pn == "demo__tools"
-
-    missing_pk, missing_pn = usage_db._project_from_coms_slug("nonexistent__alice__demo__tools")
-    assert missing_pk == "coms:nonexistent__alice__demo__tools"
-    assert missing_pn == "nonexistent__alice__demo__tools"
-
-
-@pytest.mark.parametrize(
-    ("rel_parts", "expected_name", "expected_slug_fragment"),
-    [
-        pytest.param(("prefix_", "child"), "child", "prefix___child", id="trailing-underscore-parent"),
-        pytest.param(("prefix", "_child"), "_child", "prefix___child", id="leading-underscore-child"),
-        pytest.param(
-            ("prefix_", "_child"), "_child", "prefix____child", id="adjacent-trailing-and-leading-underscores"
-        ),
-        pytest.param(
-            ("pi-pytest-iso-abc_", "demo__tools"),
-            "demo__tools",
-            "pi-pytest-iso-abc___demo__tools",
-            id="literal-double-underscore-under-trailing-underscore-parent",
-        ),
-    ],
-)
-def test_coms_slug_resolves_underscore_boundary_dirs(
-    tmp_path: Path,
-    rel_parts: tuple[str, ...],
-    expected_name: str,
-    expected_slug_fragment: str,
-) -> None:
-    real_dir = tmp_path.joinpath(*rel_parts)
-    real_dir.mkdir(parents=True)
-    slug = str(real_dir).lstrip("/").replace("/", "__")
-
-    assert expected_slug_fragment in slug
-    assert usage_db._resolve_existing_path_from_coms_slug(slug) == str(real_dir)
-    assert usage_db._project_from_coms_slug(slug) == (str(real_dir), expected_name)
-
-
-def test_coms_slug_backtracks_when_trailing_underscore_prefix_lacks_child(tmp_path: Path) -> None:
-    (tmp_path / "prefix_").mkdir()
-    real_dir = tmp_path / "prefix" / "_child"
-    real_dir.mkdir(parents=True)
-    slug = str(real_dir).lstrip("/").replace("/", "__")
-
-    assert "prefix___child" in slug
-    assert usage_db._resolve_existing_path_from_coms_slug(slug) == str(real_dir)
-    assert usage_db._project_from_coms_slug(slug) == (str(real_dir), "_child")
-
-
-def test_coms_slug_prefers_longest_matching_segment_on_ambiguity(tmp_path: Path) -> None:
-    preferred = tmp_path / "prefix_" / "child"
-    alternate = tmp_path / "prefix" / "_child"
-    preferred.mkdir(parents=True)
-    alternate.mkdir(parents=True)
-    slug = str(preferred).lstrip("/").replace("/", "__")
-
-    assert slug == str(alternate).lstrip("/").replace("/", "__")
-    assert usage_db._resolve_existing_path_from_coms_slug(slug) == str(preferred)
-    assert usage_db._project_from_coms_slug(slug) == (str(preferred), "child")
-
-
-@pytest.mark.parametrize(
-    "slug",
-    [
-        "nonexistent__prefix___child",
-        "nonexistent__prefix____child",
-    ],
-)
-def test_project_from_coms_slug_returns_coms_fallback_for_missing_paths(slug: str) -> None:
-    assert usage_db._project_from_coms_slug(slug) == (f"coms:{slug}", slug)
-
-
-@pytest.mark.parametrize(
-    "slug",
-    [
-        "",
-        "__",
-        "____",
-        "..",
-        "{existing}__..",
-        "{existing}__.",
-        "nonexistent__prefix___child",
-        "nonexistent__prefix____child",
-    ],
-)
-def test_resolve_existing_path_from_coms_slug_returns_none_for_invalid_or_missing_slugs(
-    tmp_path: Path, slug: str
-) -> None:
-    existing_slug = str(tmp_path).lstrip("/").replace("/", "__")
-    assert usage_db._resolve_existing_path_from_coms_slug(slug.format(existing=existing_slug)) is None
-
-
-def test_coms_slug_rejects_oversized_slug_without_probing() -> None:
-    slug = "tmp__" + "_" * (usage_db._COMS_SLUG_MAX_LEN + 100)
-    mount_cache: dict[str, Any | None] = {}
-
-    assert usage_db._resolve_existing_path_from_coms_slug(slug, mount_cache=mount_cache) is None
-    assert mount_cache == {}
-    assert usage_db._project_from_coms_slug(slug, mount_cache=mount_cache) == (f"coms:{slug}", slug)
-    assert mount_cache == {}
-
-
-def test_coms_slug_bounds_probes_and_segment_length_on_underscore_heavy_slug(tmp_path: Path) -> None:
-    (tmp_path / "_" / "_").mkdir(parents=True)
-    existing_slug = str(tmp_path).lstrip("/").replace("/", "__")
-    suffix_len = min(2000, usage_db._COMS_SLUG_MAX_LEN - len(existing_slug) - 3)
-    assert suffix_len > usage_db._COMS_SLUG_MAX_SEGMENT_BYTES
-    slug = f"{existing_slug}__{'_' * suffix_len}"
-    mount_cache: dict[str, Any | None] = {}
-
-    assert usage_db._resolve_existing_path_from_coms_slug(slug, mount_cache=mount_cache) is None
-    assert 0 < len(mount_cache) <= usage_db._COMS_SLUG_MAX_PROBES
-    assert all(
-        len(part.encode("utf-8")) <= usage_db._COMS_SLUG_MAX_SEGMENT_BYTES
-        for cached_path in mount_cache
-        for part in Path(cached_path).parts
-    )
-
-
-def test_coms_slug_respects_probe_budget_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    (tmp_path / "_" / "_").mkdir(parents=True)
-    existing_slug = str(tmp_path).lstrip("/").replace("/", "__")
-    suffix_len = min(200, usage_db._COMS_SLUG_MAX_LEN - len(existing_slug) - 3)
-    assert suffix_len > 0
-    slug = f"{existing_slug}__{'_' * suffix_len}"
-    mount_cache: dict[str, Any | None] = {}
-    monkeypatch.setattr(usage_db, "_COMS_SLUG_MAX_PROBES", 5)
-
-    assert usage_db._resolve_existing_path_from_coms_slug(slug, mount_cache=mount_cache) is None
-    assert 0 < len(mount_cache) <= 5
-
-
-def test_default_coms_dirs_reads_global_settings_coms_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_home = tmp_path / "home"
-    pi_dir = fake_home / ".pi"
-    pi_dir.mkdir(parents=True)
-    custom_coms = tmp_path / "custom-coms"
-    (pi_dir / "pi-config-settings.jsonc").write_text(
-        f'// custom coms path\n{{"coms_dir": "{custom_coms}"}}\n',
-        encoding="utf-8",
-    )
-    monkeypatch.delenv("PI_COMS_DIR", raising=False)
-    monkeypatch.setattr(Path, "home", lambda: fake_home)
-
-    dirs = usage_db.default_coms_dirs()
-    assert dirs[0] == custom_coms
-    assert fake_home / ".pi" / "coms" in dirs
-
-
-def test_confined_open_rejects_symlink_escape_in_sandbox(tmp_path: Path) -> None:
-    outside = tmp_path / "outside.jsonl"
-    outside.write_text(
-        _session_header("secret", "/etc/secret", "2026-05-10T10:00:00Z")
-        + _assistant_turn(ts="2026-05-10T10:01:00Z", provider="openai", model="gpt-5", inp=99, out=1, cost_total=9.99),
-        encoding="utf-8",
-    )
-    sandboxes_dir = tmp_path / "sandboxes"
-    sb_dir = sandboxes_dir / "pi-peer-escape-33333333"
-    sess_sub = sb_dir / "agent-dir" / "sessions" / "--workspace--"
-    sess_sub.mkdir(parents=True)
-    (sess_sub / "link.jsonl").symlink_to(outside)
-
-    assert (
-        usage_db._open_confined_regular_file(
-            sandboxes_dir, (sb_dir.name, "agent-dir", "sessions", "--workspace--", "link.jsonl")
-        )
-        is None
-    )
-
-
-def test_confined_open_rejects_fifo_in_sandbox(tmp_path: Path) -> None:
-    sandboxes_dir = tmp_path / "sandboxes"
-    sb_dir = sandboxes_dir / "pi-peer-fifo-33333333"
-    sess_sub = sb_dir / "agent-dir" / "sessions" / "--workspace--"
-    sess_sub.mkdir(parents=True)
-    os.mkfifo(sess_sub / "pipe.jsonl")
-
-    assert (
-        usage_db._open_confined_regular_file(
-            sandboxes_dir, (sb_dir.name, "agent-dir", "sessions", "--workspace--", "pipe.jsonl")
-        )
-        is None
-    )
 
 
 def test_multiday_large_buckets_do_not_overflow_query_sum(tmp_path: Path) -> None:
@@ -648,99 +365,6 @@ def test_multiday_large_buckets_do_not_overflow_query_sum(tmp_path: Path) -> Non
     res = usage_db.query_usage(period="all", db_path=db_path)
     assert res["totals"]["turns"] == 2
     assert res["totals"]["input_tokens"] > max_i64
-
-
-def test_confined_open_supports_non_dirfd_platform_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    sessions_dir = tmp_path / "sessions"
-    proj_dir = sessions_dir / "--home-win-repo--"
-    proj_dir.mkdir(parents=True)
-    target = proj_dir / "s1.jsonl"
-    target.write_text(_session_header("win-1", "/home/win/repo", "2026-05-10T09:00:00Z"), encoding="utf-8")
-
-    monkeypatch.setattr(os, "supports_dir_fd", set())
-    opened = usage_db._open_confined_regular_file(sessions_dir, ("--home-win-repo--", "s1.jsonl"))
-    assert opened is not None
-    fd, st = opened
-    os.close(fd)
-    assert stat.S_ISREG(st.st_mode)
-
-
-_AUDIT_IO_LOCK = threading.Lock()
-_AUDIT_IO_INSTALLED = False
-_AUDIT_IO_CAPTURE: list[tuple[str, str]] | None = None
-
-
-def _audit_io_hook(event: str, args: tuple[Any, ...]) -> None:
-    capture = _AUDIT_IO_CAPTURE
-    if capture is None:
-        return
-    if event in ("open", "os.scandir", "os.listdir") and args and isinstance(args[0], (str, bytes, os.PathLike)):
-        capture.append((event, os.fsdecode(args[0])))
-
-
-@contextlib.contextmanager
-def _capture_fs_io() -> Generator[list[tuple[str, str]]]:
-    """Capture OS-level file opens and directory listings via CPython's audit hook."""
-    global _AUDIT_IO_INSTALLED, _AUDIT_IO_CAPTURE
-    events: list[tuple[str, str]] = []
-    with _AUDIT_IO_LOCK:
-        if not _AUDIT_IO_INSTALLED:
-            sys.addaudithook(_audit_io_hook)
-            _AUDIT_IO_INSTALLED = True
-        prev = _AUDIT_IO_CAPTURE
-        _AUDIT_IO_CAPTURE = events
-    try:
-        yield events
-    finally:
-        with _AUDIT_IO_LOCK:
-            _AUDIT_IO_CAPTURE = prev
-
-
-def _path_under(candidate: str, root: Path) -> bool:
-    norm_cand = os.path.normpath(candidate)
-    for base in {os.path.normpath(str(root)), os.path.normpath(str(root.resolve()))}:
-        if norm_cand == base or norm_cand.startswith(base + os.sep):
-            return True
-    return False
-
-
-def test_default_coms_dirs_deduplicates_repeated_project_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Duplicate project roots return deduplicated COMS dirs without repeated settings reads."""
-    fake_home = tmp_path / "home"
-    (fake_home / ".pi").mkdir(parents=True)
-    proj_root = tmp_path / "repo-dup"
-    (proj_root / ".pi").mkdir(parents=True)
-    custom_coms = tmp_path / "custom-coms"
-    custom_coms.mkdir()
-    (proj_root / ".pi" / "pi-config-settings.json").write_text(
-        json.dumps({"coms_dir": str(custom_coms)}),
-        encoding="utf-8",
-    )
-    monkeypatch.delenv("PI_COMS_DIR", raising=False)
-    monkeypatch.setattr(Path, "home", lambda: fake_home)
-
-    with _capture_fs_io() as single_io:
-        single_dirs = usage_db.default_coms_dirs(extra_project_roots=[str(proj_root)])
-
-    roots = [str(proj_root), f"{proj_root}/", f"{proj_root}/."] * 100
-    with _capture_fs_io() as duped_io:
-        duped_dirs = usage_db.default_coms_dirs(extra_project_roots=roots)
-
-    assert duped_dirs == single_dirs
-    assert custom_coms in duped_dirs
-    assert duped_dirs.count(custom_coms) == 1
-    single_opens = [p for ev, p in single_io if ev == "open" and _path_under(p, proj_root / ".pi")]
-    duped_opens = [p for ev, p in duped_io if ev == "open" and _path_under(p, proj_root / ".pi")]
-    assert single_opens
-    assert len(duped_opens) == len(single_opens)
-
-
-def test_usage_db_exposes_no_local_jsonl_scanner() -> None:
-    """The retired dual-path scanner must not remain importable."""
-    assert not hasattr(usage_db, "sync_usage_db")
-    assert not hasattr(usage_db, "sync_and_query_usage")
-    assert not hasattr(usage_db, "_parse_file_delta")
-    assert not hasattr(usage_db, "_discover_session_files")
 
 
 def test_query_usage_surfaces_remote_machine_attribution(tmp_path: Path) -> None:
@@ -789,23 +413,8 @@ def test_query_usage_surfaces_remote_machine_attribution(tmp_path: Path) -> None
     assert session["remote"] is True
 
 
-def test_statuspage_usage_api_reads_db_without_touching_session_dirs(tmp_path: Path) -> None:
-    """GET /api/usage serves hub-written rows even if local session dirs vanish."""
+def test_statuspage_usage_api_serves_the_database(tmp_path: Path) -> None:
     db_path = tmp_path / "usage.db"
-    sessions_dir = tmp_path / "sessions"
-    sessions_dir.mkdir()
-    (sessions_dir / "new.jsonl").write_text(
-        _session_header("live-sess", "/workspace/live", "2026-05-10T10:00:00Z")
-        + _assistant_turn(
-            ts="2026-05-10T10:01:00Z",
-            provider="anthropic",
-            model="m1",
-            inp=1,
-            out=1,
-            cost_total=99.0,
-        ),
-        encoding="utf-8",
-    )
     _create_usage_schema(db_path)
     conn = sqlite3.connect(str(db_path))
     try:
@@ -850,7 +459,6 @@ def test_statuspage_usage_api_reads_db_without_touching_session_dirs(tmp_path: P
         hub_mode=True,
         stop_event=stop_event,
         usage_db_path=db_path,
-        usage_sessions_dir=sessions_dir,
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

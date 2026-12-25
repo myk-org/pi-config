@@ -148,7 +148,6 @@ _QODO_BOT_LOGINS = frozenset({
 E2E_GATE_MODES = frozenset({"auto", "required", "advisory", "off"})
 GITHUB_BLOCKING_REVIEW_DECISIONS = frozenset({"CHANGES_REQUESTED", "REVIEW_REQUIRED"})
 GITHUB_ALLOWED_MERGE_STATES = frozenset({"CLEAN", "HAS_HOOKS"})
-GITHUB_BLOCKING_MERGE_STATES = frozenset({"BLOCKED", "DIRTY", "UNSTABLE", "UNKNOWN", "DRAFT"})
 GITHUB_MERGE_GATE_CHECKS = frozenset({"can-be-merged", "verified"})
 
 DEFAULT_HUMAN_GATED_CHECKS: tuple[str, ...] = ()
@@ -1022,30 +1021,6 @@ def detect_ai_reviewers(
     return providers
 
 
-def detect_ai_reviewer_provider(
-    repo_path: str,
-    checks: list[dict[str, Any]] | None = None,
-    mode: str = "auto",
-    *,
-    skip_qodo: bool = False,
-    review_probe: dict[str, Any] | None = None,
-    pr_reviews: Sequence[dict[str, Any]] | None = None,
-    pr_comments: Sequence[dict[str, Any]] | None = None,
-) -> str:
-    """Resolve active AI reviewer summary (``qodo`` | ``coderabbit`` | ``both`` | ``off``)."""
-    return ai_provider_label(
-        detect_ai_reviewers(
-            repo_path,
-            checks,
-            mode,
-            skip_qodo=skip_qodo,
-            review_probe=review_probe,
-            pr_reviews=pr_reviews,
-            pr_comments=pr_comments,
-        )
-    )
-
-
 CODERABBIT_CHECK_NAME = "CodeRabbit"
 CODERABBIT_APP_SLUG = "coderabbitai"
 
@@ -1523,29 +1498,6 @@ def qodo_review(pr_url: str, *, qodo_dir: Path | None = None) -> dict[str, Any]:
     }
 
 
-def last_completed_run(pr_url: str, findings: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """The last run that actually finished reviewing — the sha a skipped run did not re-review."""
-    code, out, _ = run(
-        ["qodo", "read", "pr-review-session", "findings", "--pr-url", pr_url, "--json", "--extended"],
-        timeout=180,
-    )
-    runs: list[dict[str, Any]] = []
-    if code == 0 and out.find("{") >= 0:
-        try:
-            runs = json.loads(out[out.find("{") :]).get("review_runs") or []
-        except json.JSONDecodeError:
-            runs = []
-    completed = [r for r in runs if r.get("review_complete") and r.get("commit_sha")]
-    if completed:
-        best = max(completed, key=lambda r: r.get("run_id") or 0)
-        return {"sha": best["commit_sha"], "run_id": best.get("run_id")}
-    rows = [f for f in findings if f.get("git_sha")]
-    if not rows:
-        return None
-    best_finding = max(rows, key=lambda f: f.get("review_run_id") or 0)
-    return {"sha": best_finding["git_sha"], "run_id": best_finding.get("review_run_id")}
-
-
 def path_on_main(repo_path: str, path: str, head: str, *, default_branch: str = "main") -> bool:
     """Is head's content for this path already what ``origin/<default_branch>`` has?"""
 
@@ -1567,11 +1519,6 @@ def diff_paths(repo_path: str, head: str, *, default_branch: str = "main") -> li
     if not head:
         return []
     return changed_names(repo_path, f"origin/{default_branch}...{head}") or []
-
-
-def runtime_surface_paths(repo_path: str, head: str, *, default_branch: str = "main") -> list[str]:
-    """Paths in ``git diff origin/<default_branch>...<head>``."""
-    return diff_paths(repo_path, head, default_branch=default_branch)
 
 
 def surface_kind(diff: list[str], rules: dict[str, Any] | None = None) -> str:
@@ -2566,10 +2513,6 @@ def _resolve_stage_branch(stage_setting: Any, repo_path: str, out: Path) -> str 
         return "stage"
     code, _, _ = run(["git", "-C", repo_path, "rev-parse", "--verify", "--quiet", "stage^{commit}"], timeout=15)
     return "stage" if code == 0 else None
-
-
-def _stage_should_run(stage_enabled: Any, repo_path: str, out: Path) -> bool:
-    return _resolve_stage_branch(stage_enabled, repo_path, out) is not None
 
 
 def _attention_should_run(attention_enabled: Any, out: Path) -> bool:

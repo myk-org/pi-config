@@ -80,18 +80,6 @@ class ReviewResult:
     error: str | None = None
 
 
-def validate_commit_sha(sha: str) -> bool:
-    """Validate commit SHA is a 40-character hex string.
-
-    Args:
-        sha: Commit SHA string.
-
-    Returns:
-        True if valid 40-character hex string.
-    """
-    return bool(re.match(r"^[0-9a-fA-F]{40}$", sha))
-
-
 def _parse_line(item: dict[str, Any], index: int) -> int:
     """Parse line value from comment item.
 
