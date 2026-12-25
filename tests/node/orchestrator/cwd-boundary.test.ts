@@ -3239,6 +3239,9 @@ describe("scanBashOutsideCwdTargets false positives (#2137)", () => {
     "for p in /etc; do cd $p; cat shadow; done",
     "for f in /etc/shadow; do echo $f; done | xargs cat",
     "for f in a; do echo 'cat /etc/shadow'; done | sh",
+    "git(){ :; }; command git -C/etc status",
+    "if false; then git(){ :; }; fi; git -C../../.. status",
+    "echo '\\x2fetc\\x2fshadow' | xargs cat",
   ]) {
     it(`still blocks: ${command}`, () => assert.notDeepEqual(reported(command), []));
   }

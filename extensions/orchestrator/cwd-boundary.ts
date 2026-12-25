@@ -3992,6 +3992,7 @@ export function scanBashOutsideCwdTargets(
     let skipNextHeredocArg = false;
     let sawCommandWrapper = false;
     let callsUrlOnlyFunction = false;
+    let callsFunction = false;
     const printedText: string[] = [];
 
     const flushCmdTargets = () => {
@@ -4036,6 +4037,7 @@ export function scanBashOutsideCwdTargets(
       skipNextHeredocArg = false;
       sawCommandWrapper = false;
       callsUrlOnlyFunction = false;
+      callsFunction = false;
     };
 
     for (const [tokIdx, tokObj] of scannedTokens.entries()) {
@@ -4137,6 +4139,7 @@ export function scanBashOutsideCwdTargets(
           seenCommand = true;
           // `command g` skips the function, so only a direct call is known to run it.
           callsUrlOnlyFunction = !sawCommandWrapper && urlOnlyFunctions.has(rawTok);
+          callsFunction = isFunctionCall;
           cmdBase = isFunctionCall ? "" : base;
           foreignExecStage = trustedCmd ? (FOREIGN_EXEC_SPECS[base] ?? null) : null;
           // Local/untrusted executables (e.g. `./cat`, `./env`, `./python3`, `/tmp/cat`) must NEVER
@@ -4307,8 +4310,7 @@ export function scanBashOutsideCwdTargets(
                 !arg.hasDynamic &&
                 !arg.expandedUnquotedGlob &&
                 !tokObj.hasUnquotedGlob &&
-                !/\s/.test(arg.text) &&
-                !HAS_DOTDOT_SEGMENT_RE.test(arg.text)
+                !/\s/.test(arg.text)
               ) {
                 continue;
               }
@@ -4906,7 +4908,11 @@ export function scanBashOutsideCwdTargets(
                       !isWriteFlag && !cmdForceMutating && (isSafeReader || executesExternalScript);
                     candidateFromExternalScriptFallback = !isSafeReader && executesExternalScript;
                   } else if (!endOfOptions && rawTok.startsWith("-")) {
-                    continue;
+                    // The name can still run the external command (`command git`, a function defined later
+                    // or never), so the path in `-C/etc` counts.
+                    const attached = callsFunction ? /^-[A-Za-z]((?:~|\/|\.\.?(?:\/|$)).*)$/s.exec(unqTok) : null;
+                    if (!attached) continue;
+                    candidate = attached[1]!;
                   } else {
                     candidate = rawTok;
                     const isSafeReader = SAFE_READ_BINARIES.has(cmdBase);

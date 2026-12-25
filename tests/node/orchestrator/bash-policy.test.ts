@@ -190,6 +190,10 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     ]) {
       assert.equal((await evaluateBashPolicy({ command, cwd: dir, ui: null })).action, "allow", command);
     }
+  });
+
+  it("blocks a variable that can lead a write to the settings file (#2137)", async () => {
+    const dir = makeTempDir("pi-bash-policy-var-");
     for (const command of [
       "D=.pi; echo x > $D/pi-config-settings.json",
       "D=.pi; echo x | tee $D/*.json",
