@@ -60,6 +60,7 @@ pi-config/
 │   │   ├── async-wait.ts            # Shared helper for waiting on async result files
 │   │   ├── cron.ts                   # /cron scheduled tasks and session/project scope handling
 │   │   ├── dreaming.ts              # Background memory consolidation (inspired by OpenClaw) + memory_dream tool
+│   │   ├── dream-finish.ts          # What must happen after a dream; also finishes dreams whose session is gone (issue #2162)
 │   │   ├── skill-maintenance.ts     # /adopt-skill + skill_adopt tool, marked-skill write guard, in-turn nudge, provenance + one-line notice
 │   │   ├── mandatory-skills.ts      # Opt-in mandatory skill gate (`require-before-work` frontmatter modes `true`/`work` broad gate and `pr` PR/issue-publishing gate, positive work-starting tools + issue/PR/branch/commit/push bash triggers, `PI_SUBAGENT_CHILD`/`PI_COMS_SUPERVISED_PEER` skip, full instruction line coverage via canonical `realpath`, deploy-reload read-state preservation, exemptions, cached discovery, and session/compaction resets; #2058, #2068)
 │   │   ├── bash-policy.ts           # Deep bash enforcement policy — unified shell lexing/scanning, DANGEROUS_RULES, Stage-A deterministic mechanics (`evaluateBashStageA`) and Stage-B static checks (`evaluateBashStageBStatic`, `handleDecisionFlaggedDangerousBash`)

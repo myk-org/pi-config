@@ -2419,6 +2419,8 @@ export function registerAsyncAgents(
               if (!currentStartTime) continue;
               if (currentStartTime === parentStartTime) continue;
             } catch {} // /proc not found = dead
+            // A dream outlives the session that started it: leave its folder until it is done (#2162).
+            if (status?.pid && isProcessAlive(status.pid)) continue;
             try { fs.rmSync(jobDir, { recursive: true, force: true }); } catch {}
           } catch {}
           continue;
