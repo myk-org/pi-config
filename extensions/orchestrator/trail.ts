@@ -13,6 +13,7 @@ import { Type } from "typebox";
 import { createLogger, type Logger } from "../shared/logger.js";
 import { isPiOneshotInvocation } from "../shared/oneshot.js";
 import { isLiveExtensionCtx } from "../shared/live-ctx.js";
+import { isReportOnlyRun } from "../shared/system-note.js";
 import { deliveredKeys, deliveryKey, visibleMessages } from "../shared/visible-context.js";
 import { findSettingsFile, getSetting, parseSettingsFile } from "./project-settings.js";
 import { clearSlot, setSlot } from "./status-bar.js";
@@ -393,14 +394,15 @@ function isPromiseLike<T>(value: T | PromiseLike<T>): value is PromiseLike<T> {
   return value !== null && (typeof value === "object" || typeof value === "function") && typeof (value as PromiseLike<T>).then === "function";
 }
 /**
- * This turn's query, and where it came from. A subagent task starts its run as
- * a custom message (`event.prompt` is undefined), and that turn needs the same
- * retrieval as a user prompt (issue #978, G2).
+ * This turn's query, and where it came from. A task can start its run as a custom
+ * message (`event.prompt` is undefined) and needs the same retrieval as a user prompt
+ * (issue #978, G2); a message that only reports something has nothing to search for.
  */
-function promptQuery(event: any): { query: string | null; querySource: "prompt" | "custom_message" | "none" } {
+function promptQuery(event: any): { query: string | null; querySource: "prompt" | "custom_message" | "report" | "none" } {
   const prompt = queryText(event?.prompt);
   if (prompt) return { query: prompt, querySource: "prompt" };
   if (event?.messageType !== "custom") return { query: null, querySource: "none" };
+  if (isReportOnlyRun(event)) return { query: null, querySource: "report" };
   const content = event?.message?.content;
   const raw = typeof content === "string" ? content : Array.isArray(content) ? content.filter((part: any) => typeof part?.text === "string").map((part: any) => part.text).join(" ") : "";
   return { query: queryText(raw), querySource: "custom_message" };

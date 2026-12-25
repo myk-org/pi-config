@@ -797,6 +797,12 @@ describe("before_agent_start injection", () => {
       { cwd },
     );
     assert.equal(noText, undefined, "falls back to diff (none) → omit");
+    const custom = (customType: string) => registerHandlers(cwd).beforeAgentStart(
+      { messageType: "custom", message: { customType, content: "update src/api.py handlers" }, systemPrompt: "BASE", systemPromptOptions: { sections: {} } },
+      { cwd },
+    );
+    assert.equal(custom("async-agent-result"), undefined, "a report has no task");
+    assert.match(custom("coms-inbound")?.message?.content ?? "", /src\/api\.py/);
   });
 });
 

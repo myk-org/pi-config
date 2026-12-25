@@ -29,6 +29,7 @@ import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "../shared/logger.js";
+import { isReportOnlyRun } from "../shared/system-note.js";
 import { deliveredKeys, deliveryKey, visibleMessages } from "../shared/visible-context.js";
 import { getSetting } from "./project-settings.js";
 import { type AgentScope, discoverAgentByName } from "./agents.js";
@@ -869,6 +870,8 @@ export function createReviewLearning(options: ReviewLearningOptions = {}) {
       try {
         const cwd = ctx?.cwd;
         if (typeof cwd !== "string" || !getSetting(cwd, "review_learning")) return;
+        // Lessons still arrive on the first write to a file and in each agent's task.
+        if (isReportOnlyRun(event)) return;
         const opts = event?.systemPromptOptions;
         const deliverAsTurnMessage = Boolean(
           opts && typeof opts === "object" && opts.forceSystemPrompt === undefined,

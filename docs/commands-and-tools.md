@@ -373,7 +373,7 @@ Registered by `extensions/orchestrator/trail.ts` when `trail_enable` is on, whic
 | `trail_refresh` | Rebuild the local Trail map | none |
 | `trail_blast_radius` | Dependencies affected by the local diff | `depth` (1–10) |
 
-**Never blocks.** The map is offered, not enforced: relevant hits are added to the prompt, and `read`, `grep` and `find` always work. In linked git worktrees, maps live under `graft/` or `.trail/cache/` from the worktree root and never write into the main checkout's map.
+**Never blocks.** The map is offered, not enforced: relevant hits are added to the prompt, and `read`, `grep` and `find` always work. Turns that only deliver a report (agent finished, reload done, peer left) get no lookup, because they carry no task. In linked git worktrees, maps live under `graft/` or `.trail/cache/` from the worktree root and never write into the main checkout's map.
 
 **`trail_repo_map` is capped.** The overview is a one-per-session orientation aid. A second call in the same session returns a redirect to `trail_find_code` instead of re-running the CLI, because repeated overviews replaced actual lookup in practice.
 

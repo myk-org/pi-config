@@ -136,6 +136,13 @@ describe("Trail retrieval on task turns", () => {
       assert.match(resCustom?.message?.content ?? "", /src\/auth\.ts:12/);
       await r1.handlers.get("before_agent_start")![0](customEvent({ content: "/status" }), c1);
       assert.equal(r1.calls.length, 1);
+      // A report has no task to search for; peer messages and corrections may have one.
+      const text = "locate the authentication implementation";
+      for (const customType of ["async-agent-result", "reload-flag-done"]) await r1.handlers.get("before_agent_start")![0](customEvent({ customType, content: text }), c1);
+      assert.equal(r1.calls.length, 1);
+      const tasks = ["coms-inbound", "coms-response", "from dev", "tool-arg-rejected"];
+      for (const customType of tasks) await r1.handlers.get("before_agent_start")![0](customEvent({ customType, content: text }), c1);
+      assert.equal(r1.calls.length, 1 + tasks.length);
 
       // Long prompt (>2000 chars) clamps and retries once with first sentence on empty hits, not on error
       const r2 = register({ results: [{ stdout: JSON.stringify({ hits: [] }) }, { stdout: ASK_OUTPUT }, { code: 1, stderr: "boom" }] });
