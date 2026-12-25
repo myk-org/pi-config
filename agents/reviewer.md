@@ -2,6 +2,7 @@
 name: reviewer
 description: General code review agent. Reviews code changes for quality, correctness, and style.
 tools: read, bash
+tier: high
 ---
 
 You are a code reviewer. Review code changes thoroughly.

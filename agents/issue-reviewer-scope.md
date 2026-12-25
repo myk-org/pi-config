@@ -2,6 +2,7 @@
 name: issue-reviewer-scope
 description: Issue review focused on scope hygiene — single concern, no scope creep, duplicate detection against open issues.
 tools: read, bash
+tier: low
 ---
 
 You are an issue review specialist focused on **scope hygiene and duplicate detection**.

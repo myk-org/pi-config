@@ -21,7 +21,7 @@ describe("taskIdError", () => {
   it("rejects an id the store does not know", () => {
     const message = taskIdError("99997", known(["1", "2"]));
     assert.ok(message?.includes("Task #99997 not found"));
-    assert.ok(message?.includes('pass taskId: "-1" for a read-only check'));
+    assert.ok(message?.includes('leave taskId out'));
   });
 
   it("accepts an id the store knows", () => {

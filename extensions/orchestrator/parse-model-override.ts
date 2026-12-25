@@ -1,5 +1,7 @@
+import type { ModelOverride, ModelTier } from "./model-tiers.js";
+
 /** Parse 'provider/model-id' into separate provider and model. Plain 'model-id' returns undefined provider. */
-export function parseModelOverride(modelStr: string | undefined): { model?: string; provider?: string } | undefined {
+export function parseModelOverride(modelStr: string | undefined): ModelOverride | undefined {
   if (!modelStr) return undefined;
   const trimmed = modelStr.trim();
   if (!trimmed) return undefined;
@@ -13,17 +15,15 @@ export function parseModelOverride(modelStr: string | undefined): { model?: stri
   return { model: trimmed };
 }
 
-/** Merge task-level model override with top-level explicit fallback. Task fields win. */
+/** One task's model and tier on top of the call's. A task that names its own model or tier uses only that. */
 export function mergeModelOverride(
-  taskModel: string | undefined,
-  explicit: { model?: string; provider?: string } | undefined,
-): { model?: string; provider?: string } | undefined {
-  const taskParsed = parseModelOverride(taskModel);
-  if (taskParsed) {
-    return {
-      model: taskParsed.model || explicit?.model,
-      provider: taskParsed.provider || explicit?.provider,
-    };
-  }
-  return explicit;
+  task: { model?: string; tier?: ModelTier },
+  explicit: ModelOverride | undefined,
+): ModelOverride | undefined {
+  const parsed = parseModelOverride(task.model);
+  if (!parsed) return task.tier ? { tier: task.tier } : explicit;
+  return {
+    model: parsed.model || explicit?.model,
+    provider: parsed.provider || explicit?.provider,
+  };
 }

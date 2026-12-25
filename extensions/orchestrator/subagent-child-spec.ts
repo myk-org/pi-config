@@ -20,6 +20,7 @@ import {
 import { createLogger } from "../shared/logger.js";
 import {
   buildFallbackModels,
+  type ModelRef,
   JOB_MODEL_FALLBACK_ENV,
   type JobFallbackModel,
 } from "../shared/model-fallback.js";
@@ -35,6 +36,7 @@ import {
   tryResolveMainCheckoutRoot,
 } from "./project-settings.js";
 import { isPathInsideFolder, resolveCanonicalPath } from "./restricted-folders.js";
+import type { ModelOverride } from "./model-tiers.js";
 import { resolveAgentModelProvider } from "./resolve-agent-model.js";
 import { resolveAgentSystemPrompt } from "./rule-placeholders.js";
 import { CODEMODE_TOOL_NAME } from "./codemode-activation.js";
@@ -80,7 +82,7 @@ export interface SubagentChildSpecOptions {
   parentPidashSessionId?: string;
   /** Explicit opt-out from attaching this subagent child to PiDash (never auto-set for Dream or fireAndForget workers) (#1610, #1618). */
   disablePidash?: boolean;
-  explicit?: { model?: string; provider?: string };
+  explicit?: ModelOverride;
   extraEnv?: Record<string, string | undefined>;
   /** Per-spawn interactive parent confirmation bridge credentials (only supplied by interactive TUI parents, #1879). */
   confirmBridgeEnv?: Record<string, string>;
@@ -302,23 +304,25 @@ function resolveEffectiveThinkingLevel(
 }
 
 /**
- * Models that can take over from the job's own model: the main session model, then
- * `backup_models`. Models without a login or missing from the registry are left out.
+ * Models that can take over from the job's own model: the rest of its tier and the stronger tiers,
+ * then, with `backup_model_failover_enabled`, the main session model and `backup_models`. Models without a login or missing from the registry are left out.
  */
 function resolveJobFallbackModels(opts: {
   cwd: string;
   own: { provider?: string; model?: string };
   main: { provider?: string; model?: string };
+  tierModels: readonly ModelRef[];
   thinking: ThinkingLevel | undefined;
   modelRegistry: SubagentModelRegistryLike | undefined;
 }): JobFallbackModel[] {
-  if (getSetting(opts.cwd, "backup_model_failover_enabled") !== true) return [];
+  const failover = getSetting(opts.cwd, "backup_model_failover_enabled") === true;
   const available = opts.modelRegistry?.getAvailable?.();
   const fallbacks: JobFallbackModel[] = [];
   for (const ref of buildFallbackModels({
     own: opts.own,
-    main: opts.main,
-    backups: getSetting(opts.cwd, "backup_models"),
+    first: opts.tierModels,
+    main: failover ? opts.main : undefined,
+    backups: failover ? getSetting(opts.cwd, "backup_models") : [],
   })) {
     const model = available?.find((m) => String(m.provider) === ref.provider && m.id === ref.model);
     if (available && !model) {
@@ -360,10 +364,12 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
     onWarn,
   } = opts;
 
+  const availableModels = modelRegistry?.getAvailable?.();
   const {
     model: effectiveModel,
     provider: effectiveProvider,
     thinking: requestedThinking,
+    tierModels = [],
   } = resolveAgentModelProvider(
     agentName,
     agent,
@@ -371,6 +377,7 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
     parentProvider,
     cwd,
     explicit,
+    (ref) => !availableModels || availableModels.some((m) => String(m.provider) === ref.provider && m.id === ref.model),
   );
 
   const resolvedTargetModel = resolveTargetModelForThinking(
@@ -393,6 +400,7 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
     main: parentModel
       ? { provider: String(parentModel.provider), model: parentModel.id }
       : { provider: parentProvider, model: parentModelId },
+    tierModels,
     thinking: effectiveThinking ?? requestedThinking ?? parentThinkingLevel,
     modelRegistry,
   });

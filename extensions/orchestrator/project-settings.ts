@@ -94,6 +94,10 @@ export function setSettingsLogger(logger: Partial<SettingsLogger>): void {
 
 // ── Schema & derived types (directly from settings-keys.json) ───────
 
+/** `string_list` settings whose entries are `provider/model-id` specs. */
+export function isModelListKey(key: string): boolean {
+  return key.endsWith("_models");
+}
 export type SettingKey = keyof SettingsKeysSchema;
 export type AgentOverrideEntry = {
   provider?: string | null;
@@ -115,6 +119,9 @@ type SpecialSettingValueMap = {
   outside_cwd_allowlist: string[];
   outside_symlinks_cwd_allowlist: string[];
   statuspage_required_checks: string[];
+  high_tier_models: string[];
+  low_tier_models: string[];
+  free_tier_models: string[];
   backup_models: string[];
   tool_permissions: ToolPermissions;
   agent_overrides: AgentOverrides;
@@ -1033,7 +1040,7 @@ export function validateSetting(
 
     case "string_list": {
       if (!Array.isArray(value)) return { ok: false, error: `${key} must be an array of strings` };
-      if (key === "backup_models") {
+      if (isModelListKey(key)) {
         if (mode === "lenient") {
           const list: string[] = [];
           for (const entry of value) {
@@ -1141,7 +1148,7 @@ export function parseSettingInput(key: string, rawValue: string): ValidationResu
       try {
         const parsed = JSON.parse(rawValue);
         if (Array.isArray(parsed)) {
-          if (key === "backup_models") return validateSetting(key, parsed);
+          if (isModelListKey(key)) return validateSetting(key, parsed);
           const list = parsed.filter((e): e is string => typeof e === "string" && e.length > 0);
           return validateSetting(key, list);
         }

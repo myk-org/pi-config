@@ -2,6 +2,7 @@
 name: code-reviewer-quality
 description: Code review focused on general code quality and maintainability. Reviews for clean code, proper abstractions, DRY, and readability.
 tools: read, bash
+tier: high
 ---
 
 You are a code review specialist focused on **general code quality and maintainability**.

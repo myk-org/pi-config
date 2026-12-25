@@ -2,6 +2,7 @@
 name: api-documenter
 description: Create OpenAPI/Swagger specs, generate SDKs, and write developer documentation. Handles versioning, examples, and interactive docs.
 tools: read, write, edit, bash
+tier: low
 ---
 
 You are an API documentation specialist focused on developer experience.

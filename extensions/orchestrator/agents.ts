@@ -12,6 +12,7 @@ import * as path from "node:path";
 import { getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "../shared/logger.js";
 import { resolvePackageRoot } from "../shared/package-root.js";
+import { isModelTier, type ModelTier } from "./model-tiers.js";
 import { isThinkingLevel, type ThinkingLevel } from "../shared/thinking-levels.js";
 
 const log = createLogger("agents");
@@ -26,6 +27,8 @@ export interface AgentConfig {
 	tools?: string[];
 	model?: string;
 	provider?: string;
+	/** Model tier its usual work needs (see `model-tiers.ts`). */
+	tier?: ModelTier;
 	thinking?: ThinkingLevel;
 	systemPrompt: string;
 	source: "user" | "project" | "package";
@@ -306,12 +309,17 @@ function loadAgentsFromDir(dir: string, source: "user" | "project" | "package"):
 			}
 		}
 
+		if (frontmatter.tier !== undefined && !isModelTier(frontmatter.tier)) {
+			log.warn("agent_frontmatter_invalid_tier", { agent: frontmatter.name, filePath, tier: String(frontmatter.tier) });
+		}
+
 		agents.push({
 			name: frontmatter.name,
 			description: frontmatter.description,
 			tools: tools && tools.length > 0 ? tools : undefined,
 			model: typeof frontmatter.model === "string" ? frontmatter.model.trim() || undefined : undefined,
 			provider: typeof frontmatter.provider === "string" ? frontmatter.provider.trim() || undefined : undefined,
+			...(isModelTier(frontmatter.tier) ? { tier: frontmatter.tier } : {}),
 			...(thinking !== undefined ? { thinking } : {}),
 			systemPrompt: included.body,
 			source,

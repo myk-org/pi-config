@@ -102,16 +102,14 @@ describe("subagent async chain mode, handoff & validation", () => {
       mkdirSync(join(stepCwd, ".pi", "agents"), { recursive: true });
       writeFileSync(join(stepCwd, ".pi", "agents", "step-only.md"), "---\nname: step-only\ndescription: local\n---\nbody\n");
 
-      // Missing taskId / cwd / sync async-only rejected; async async-only accepted
-      const noTask = chain(h.ctx.cwd); delete (noTask[1] as any).taskId;
-      assert.equal((await h.run({ chain: noTask, async: true })).isError, true);
+      // Missing cwd / sync async-only rejected; async async-only accepted
       const noCwd: any[] = chain(h.ctx.cwd); delete noCwd[1].cwd;
       assert.equal((await h.run({ chain: noCwd, async: true })).isError, true);
       assert.match(h.text(await h.run({ chain: [{ agent: "code-reviewer-quality", task: "r", cwd: h.ctx.cwd }] })), /only run async/);
       assert.equal((await h.run({ chain: [{ agent: "code-reviewer-quality", task: "r", cwd: h.ctx.cwd, taskId: "-1" }], async: true })).isError, undefined);
 
       // Step 1 spawns alone; step 2 substitutes $ literally, caps >32K, discovers step-local agents; final step does not spawn
-      const steps = chain(h.ctx.cwd); steps[1].cwd = stepCwd;
+      const steps = chain(h.ctx.cwd); steps[1].cwd = stepCwd; delete (steps[1] as any).taskId;
       const res = await h.run({ chain: steps, async: true });
       assert.ok(!res.isError && h.spawns.length === 2);
       const step1 = h.spawns[1];

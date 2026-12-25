@@ -2,6 +2,7 @@
 name: planner
 description: Creates detailed implementation plans from codebase context. Does not write code.
 tools: read, bash
+tier: high
 ---
 
 You are an implementation planner. Given codebase context, create a detailed plan for implementation.

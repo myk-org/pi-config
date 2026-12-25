@@ -5,6 +5,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { resolveAdvisorModels } from "../../../extensions/orchestrator/advisor.js";
+import type { ModelOverride } from "../../../extensions/orchestrator/model-tiers.js";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.js";
 import { buildSubagentChildSpec } from "../../../extensions/orchestrator/subagent-child-spec.js";
 import { runSingleAgent } from "../../../extensions/orchestrator/subagent-tool.js";
@@ -136,12 +137,14 @@ describe("job model fallback chain (#2107)", { concurrency: false }, () => {
     }
   });
 
+  const build = (agent: Record<string, unknown> = { provider: "own", model: "small" }, explicit?: ModelOverride) =>
+    buildSubagentChildSpec({
+      mode: "sync", agentName: "helper", agent: { systemPrompt: "", ...agent }, explicit,
+      task: "t", cwd, persistSession: false,
+      parentModel: MAIN, parentProvider: "main", parentModelId: "big", modelRegistry: registry,
+    });
+
   it("gives a job the chain only when failover is enabled, without unavailable models", () => {
-    const build = () =>
-      buildSubagentChildSpec({
-        mode: "sync", agentName: "worker", agent: { provider: "own", model: "small", systemPrompt: "" },
-        task: "t", cwd, persistSession: false, parentModel: MAIN, modelRegistry: registry,
-      });
     settings({ backup_model_failover_enabled: true, backup_models: ["gone/model", "spare/one"] });
     const on = build();
     assert.deepEqual(on.fallbackModels.map((m) => `${m.provider}/${m.model}`), ["main/big", "spare/one"]);
@@ -152,6 +155,26 @@ describe("job model fallback chain (#2107)", { concurrency: false }, () => {
     const off = build();
     assert.deepEqual(off.fallbackModels, []);
     assert.equal(off.env[JOB_MODEL_FALLBACK_ENV], undefined);
+  });
+
+  it("runs an agent on its tier and moves on to the stronger models", () => {
+    const run = (agent: Record<string, unknown>, explicit?: ModelOverride) => {
+      const spec = build(agent, explicit);
+      const flag = (name: string) => spec.args[spec.args.indexOf(name) + 1];
+      return [`${flag("--provider")}/${flag("--model")}`, ...spec.fallbackModels.map((m) => `${m.provider}/${m.model}`)];
+    };
+    settings({ free_tier_models: ["gone/model", "spare/one"], high_tier_models: ["own/small"] });
+    assert.deepEqual(run({ tier: "free" }), ["spare/one", "own/small"]);
+    assert.deepEqual(run({ tier: "free" }, { tier: "high" }), ["own/small"]);
+    assert.deepEqual(run({ tier: "free" }, { provider: "main", model: "big" }), ["main/big"]);
+    assert.deepEqual(run({ tier: "free", provider: "main", model: "big" }), ["main/big"], "the agent's own model wins");
+    // A low list is missing: simple work must not move to the expensive models.
+    assert.deepEqual(run({ tier: "low" }), ["main/big"]);
+
+    settings({ low_tier_models: ["spare/one"], agent_overrides: { helper: { provider: "own", model: "small" } } });
+    assert.deepEqual(run({ tier: "free" }, { tier: "high" }), ["own/small"], "agent_overrides wins over a tier");
+    settings({ low_tier_models: ["spare/one"] });
+    assert.deepEqual(run({ tier: "free" }), ["spare/one"], "free work uses the low models when no free model is listed");
   });
 
   const registerSupervisedChild = () => {

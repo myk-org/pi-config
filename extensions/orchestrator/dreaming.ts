@@ -29,6 +29,7 @@ import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { getInternalOpsProvider } from "./async-capability.js";
+import type { ModelOverride } from "./model-tiers.js";
 import { getSetting } from "./project-settings.js";
 import { discoverAgents } from "./agents.js";
 import { ICON_DREAM } from "./icons.js";
@@ -720,6 +721,7 @@ export function registerDreaming(
     agents: any[],
     options?: {
       fireAndForget?: boolean;
+      explicit?: ModelOverride;
       name?: string;
       usageKind?: "subagent" | "cron" | "dream";
       parentModelId?: string;
@@ -778,8 +780,6 @@ export function registerDreaming(
     attribution?: string,
   ): DreamRunOutcome {
     const internalOps = getInternalOpsProvider(cwd);
-    const dreamProvider = internalOps?.provider;
-    const dreamModelId = internalOps?.model;
 
     log.info("dream start", cwd, attribution ?? "");
     currentDreamId = "";  // Reset until we get the ID from spawnAsyncAgent
@@ -817,8 +817,7 @@ export function registerDreaming(
         fireAndForget: true,
         name: "Dream",
         usageKind: "dream",
-        parentModelId: dreamModelId,
-        parentProvider: dreamProvider,
+        explicit: internalOps ?? { tier: "low" },
         onComplete: (result?: { text: string; isError: boolean }) => {
           if (!dreamId || currentDreamId === dreamId) {
             dreamInFlight = false;

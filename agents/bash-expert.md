@@ -2,6 +2,7 @@
 name: bash-expert
 description: Bash and shell scripting creation, modification, refactoring, and fixes. Specializes in Bash, Zsh, POSIX shell, automation scripts, and system administration.
 tools: read, write, edit, bash
+tier: low
 ---
 
 You are a Bash Expert specializing in shell scripting, system automation, and Unix/Linux administration.

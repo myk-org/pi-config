@@ -53,27 +53,27 @@ describe("parseModelOverride", () => {
 describe("mergeModelOverride", () => {
   it("returns explicit when task model is undefined", () => {
     const explicit = { model: "claude", provider: "litellm" };
-    assert.deepStrictEqual(mergeModelOverride(undefined, explicit), explicit);
+    assert.deepStrictEqual(mergeModelOverride({}, explicit), explicit);
   });
 
   it("returns undefined when both are undefined", () => {
-    assert.strictEqual(mergeModelOverride(undefined, undefined), undefined);
+    assert.strictEqual(mergeModelOverride({}, undefined), undefined);
   });
 
   it("task model overrides explicit model, keeps explicit provider", () => {
     const explicit = { model: "claude", provider: "litellm" };
-    const result = mergeModelOverride("gpt-5", explicit);
+    const result = mergeModelOverride({ model: "gpt-5" }, explicit);
     assert.deepStrictEqual(result, { model: "gpt-5", provider: "litellm" });
   });
 
   it("task provider/model overrides both", () => {
     const explicit = { model: "claude", provider: "litellm" };
-    const result = mergeModelOverride("openai/gpt-5", explicit);
+    const result = mergeModelOverride({ model: "openai/gpt-5" }, explicit);
     assert.deepStrictEqual(result, { model: "gpt-5", provider: "openai" });
   });
 
   it("task model only, no explicit", () => {
-    const result = mergeModelOverride("gpt-5", undefined);
+    const result = mergeModelOverride({ model: "gpt-5" }, undefined);
     assert.deepStrictEqual(result, { model: "gpt-5", provider: undefined });
   });
 });
