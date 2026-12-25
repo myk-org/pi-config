@@ -2,7 +2,11 @@
 import { execFile } from "node:child_process";
 import { accessSync, constants, readFileSync, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
+import type { Options } from "@anthropic-ai/claude-agent-sdk";
+import { createLogger } from "../shared/logger.js";
 import { resolvePiAgentDir } from "../shared/pi-agent-dir.js";
+
+const log = createLogger("claude-sdk");
 
 export type Env = Record<string, string | undefined>;
 
@@ -33,6 +37,20 @@ export function childEnvironment(source: Env): Env {
 		// A Pi tool may run for hours (subagents, questions to the user).
 		CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS: String(TOOL_TIMEOUT_MS),
 		CLAUDE_CODE_SDK_MCP_TOOL_IDLE_TIMEOUT: String(TOOL_TIMEOUT_MS),
+	};
+}
+
+/** Claude Code without its own tools, settings, hooks and MCP servers: Pi brings all of that. */
+export function claudeOptions(binary: string, env: Env): Options {
+	return {
+		pathToClaudeCodeExecutable: binary,
+		env,
+		tools: [],
+		settingSources: [],
+		strictMcpConfig: true,
+		permissionMode: "default",
+		persistSession: false,
+		stderr: (text) => log.debug("claude stderr", { text }),
 	};
 }
 

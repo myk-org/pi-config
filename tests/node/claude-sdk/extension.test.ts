@@ -5,14 +5,15 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   createAgentSession,
+  createEventBus,
   DefaultResourceLoader,
   type ExtensionAPI,
   initTheme,
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import type { LoginStatus } from "../../../extensions/claude-sdk/environment.js";
-import { claudeOptions, createExtension, type Dependencies, PROVIDER } from "../../../extensions/claude-sdk/index.js";
+import { claudeOptions, type LoginStatus } from "../../../extensions/claude-sdk/environment.js";
+import { createExtension, type Dependencies, PROVIDER } from "../../../extensions/claude-sdk/index.js";
 import type { ModelCache } from "../../../extensions/claude-sdk/model-cache.js";
 import type { ChatModelConfig } from "../../../extensions/claude-sdk/models.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -58,6 +59,9 @@ async function load(overrides: Partial<Dependencies>, claude = createFakeClaude(
   const notices: string[] = [];
   const removed: string[] = [];
   const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
+  const events = createEventBus();
+  const reports: any[] = [];
+  events.on("ws-hub:emit-event", (data) => reports.push((data as { payload: unknown }).payload));
   await createExtension({ ...dependencies(claude), ...overrides })({
     registerProvider: (name: string, config: { models: ChatModelConfig[] }) => {
       assert.equal(name, PROVIDER);
@@ -65,6 +69,7 @@ async function load(overrides: Partial<Dependencies>, claude = createFakeClaude(
     },
     unregisterProvider: (name: string) => removed.push(name),
     on: (name: string, handler: (event: unknown, ctx: unknown) => void) => handlers.set(name, handler),
+    events,
   } as unknown as ExtensionAPI);
   const stop = () => handlers.get("session_shutdown")?.({}, {});
   cleanup.push(stop);
@@ -72,6 +77,9 @@ async function load(overrides: Partial<Dependencies>, claude = createFakeClaude(
     registered,
     removed,
     notices,
+    reports,
+    events,
+    select: (provider: string) => handlers.get("model_select")?.({ model: { provider } }, {}),
     stop,
     start: (hasUI = true) => handlers.get("session_start")?.({}, { hasUI, ui: { notify: (text: string) => notices.push(text) } }),
     until: async (done: () => boolean) => {
@@ -220,6 +228,23 @@ describe("registration", () => {
   it("runs the user's own binary without Claude Code's tools", () => {
     const options = claudeOptions("/fake/claude", {});
     assert.deepEqual([options.pathToClaudeCodeExecutable, options.tools, options.settingSources], ["/fake/claude", [], []]);
+  });
+});
+
+describe("plan limits", () => {
+  it("tells the hub when the provider changes, and again after a reconnect", async () => {
+    const pi = await load({ argv: PLAIN_START });
+    pi.select(PROVIDER);
+    pi.select("anthropic");
+    pi.events.emit("ws-hub:connected", {});
+    assert.deepEqual(pi.reports.map((report) => report.active), [true, false, false]);
+  });
+
+  it("tells the hub the account before the first prompt", async () => {
+    const claude = createFakeClaude([]);
+    claude.login.account = { email: "a@example.com" };
+    const pi = await load({}, claude);
+    assert.match(pi.reports[0].account, /^[0-9a-f]{64}$/);
   });
 });
 

@@ -12,6 +12,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { Tool, ToolResultMessage } from "@earendil-works/pi-ai";
 import { createLogger } from "../shared/logger.js";
 import { TOOL_TIMEOUT_MS } from "./environment.js";
+import { accountKey } from "./limits.js";
 import type { Runtime } from "./runtime.js";
 import type { PromptBlock } from "./transcript.js";
 
@@ -133,6 +134,7 @@ export class ClaudeConversation {
 	#listener: Listener | undefined;
 	#interrupted: { finished: Promise<void>; finish: () => void } | undefined;
 	#stopWatchingAbort = () => {};
+	#account: Promise<string | undefined> | undefined;
 
 	constructor(runtime: Runtime, options: Options, settings: ConversationSettings) {
 		this.#settings = settings;
@@ -162,6 +164,15 @@ export class ClaudeConversation {
 
 	get hasTools(): boolean {
 		return this.#toolList.length > 0;
+	}
+
+	/** The account this process signed in with when it started. Undefined when Claude does not say. */
+	account(): Promise<string | undefined> {
+		this.#account ??= this.#query.accountInfo().then(accountKey).catch((error) => {
+			log.warn("claude did not tell its account", { error: String(error) });
+			return undefined;
+		});
+		return this.#account;
 	}
 
 	/** Pi's name of a tool Claude called, or undefined for a tool that Pi does not have. */

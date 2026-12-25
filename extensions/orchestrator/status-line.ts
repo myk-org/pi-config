@@ -27,6 +27,12 @@ import {
   type TwoLineFooterHandle,
 } from "./status-bar.js";
 import { clockHHMM } from "./utils.js";
+import {
+  CLAUDE_LIMITS_EVENT,
+  claudeLimitDetails,
+  type ClaudeLimits,
+  formatClaudeLimits,
+} from "../shared/claude-limits.js";
 import { isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import {
@@ -34,6 +40,7 @@ import {
   getTooltipController,
   type TooltipContent,
 } from "../shared/tui-tooltip.js";
+import type { WsHubClient } from "../shared/ws-hub-client.js";
 
 const log = createLogger("status-line");
 
@@ -298,6 +305,24 @@ export function registerStatusLine(
     void updateBranch(null, lastCtx, true);
   });
 
+  // Claude plan limits: the hub decides what is valid, this only shows it.
+  let claudeLimits: ClaudeLimits | null = null;
+  const showClaudeLimits = (limits: ClaudeLimits | null): void => {
+    claudeLimits = limits;
+    if (shutDown || !lastCtx || !isLiveExtensionCtx(lastCtx)) return;
+    if (limits) setSlot("claudeLimits", lastCtx.ui.theme.fg(limits.warning ? "warning" : "muted", formatClaudeLimits(limits)), lastCtx);
+    else clearSlot("claudeLimits", lastCtx);
+  };
+  pi.events?.on?.("ws-hub:client-ready", (data) => {
+    const { client } = data as { client: WsHubClient };
+    client.onEvent((ev) => {
+      if (ev.domain === "runtime" && ev.event === CLAUDE_LIMITS_EVENT) showClaudeLimits((ev.payload as { limits: ClaudeLimits | null }).limits);
+    });
+    // Without the hub nobody would notice a reset.
+    client.onDisconnect(() => showClaudeLimits(null));
+  });
+  setSlotTooltip("claudeLimits", () => claudeLimits && { title: "Claude plan limits", lines: claudeLimitDetails(claudeLimits) });
+
   // Poll git status every 5s for updates during long-running operations
   const gitPoller = setInterval(() => {
     if (!lastCtx || !isLiveExtensionCtx(lastCtx)) return;
@@ -414,6 +439,7 @@ export function registerStatusLine(
     lastCtx = null;
     lastWorktrees = [];
     clearSlotTooltip("worktrees");
+    clearSlotTooltip("claudeLimits");
     if (activeFooter) {
       activeFooter.clear();
       activeFooter = null;

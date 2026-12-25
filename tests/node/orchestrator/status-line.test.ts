@@ -128,6 +128,34 @@ describe("status-line (#1203)", () => {
 		assert.deepEqual(registered, []);
 	});
 
+	it("shows the Claude plan limits of the hub and removes them with the value or the connection", () => {
+		const h = makeHarness();
+		try {
+			let send = (_event: unknown) => {};
+			let disconnect = () => {};
+			h.pi.events.emit("ws-hub:client-ready", { client: { onEvent: (fn: typeof send) => { send = fn; }, onDisconnect: (fn: () => void) => { disconnect = fn; } } });
+			const colors: string[] = [];
+			const ctx = h.makeCtx(true);
+			ctx.ui.theme.fg = (color, text) => { colors.push(color); return text; };
+			h.emit("session_start", ctx);
+			const show = (limits: unknown) => send({ domain: "runtime", event: "claude.limits", payload: { limits } });
+			const window = { percent: 4, resetsAt: Date.now() + 60_000 };
+			colors.length = 0;
+			show({ five_hour: window, seven_day: { ...window, percent: 0 }, warning: false });
+			show({ five_hour: { ...window, percent: 90 }, warning: true });
+			assert.deepEqual(colors, ["muted", "warning"]);
+			show(null);
+			show({ five_hour: window, warning: false });
+			disconnect();
+			assert.deepEqual(
+				h.statuses.filter((status) => status.key === "6-claude-limits").map((status) => status.text),
+				["Claude 5h 4% · week 0%", "Claude 5h 90%", undefined, "Claude 5h 4%", undefined],
+			);
+		} finally {
+			h.emit("session_shutdown", {});
+		}
+	});
+
 	it("skips git spawns when ctx.hasUI is false", async () => {
 		const h = makeHarness();
 		try {

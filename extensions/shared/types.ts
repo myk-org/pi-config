@@ -1,3 +1,4 @@
+import type { ClaudeLimits } from "./claude-limits.ts";
 import type { DecisionModelRuntimeStats } from "./decision-model.ts";
 export type { DecisionModelRuntimeStats };
 
@@ -89,6 +90,8 @@ export interface SessionInfo {
   tokens?: TokenUsage;
   /** Live decision-model runtime counters for this session (#1857). */
   decisionModelStats?: DecisionModelRuntimeStats;
+  /** Claude plan limits of a claude-sdk session, set by the hub only; absent for other providers (#2134). */
+  claudeLimits?: ClaudeLimits;
 }
 
 /** Cumulative session token and cost totals shared between TUI footer and PiDash (#1769). */
