@@ -1306,6 +1306,27 @@ export async function runLiveMcpReconnect(opts: {
   };
 }
 
+/** What a message that a browser or Discord user typed is, when it starts with "/". */
+export type SlashText = "text" | "command" | "prompt" | "unknown";
+
+/**
+ * - `command`: PiDash runs the registered handler itself.
+ * - `prompt`: a prompt template or a skill, which Pi must expand.
+ * - `text`: a normal message, such as one that starts with a file path.
+ */
+export function classifySlashText(
+  text: string,
+  registered: { has(name: string): boolean },
+  commands: ReadonlyArray<{ name?: string; source?: string }>,
+  pathExists: (path: string) => boolean = fs.existsSync,
+): SlashText {
+  if (!text.startsWith("/")) return "text";
+  const name = text.slice(1).split(/\s/, 1)[0]!;
+  if (registered.has(name.toLowerCase())) return "command";
+  if (commands.some((c) => c.name === name && (c.source === "prompt" || c.source === "skill"))) return "prompt";
+  return /^[\w:-]+$/.test(name) && !pathExists(`/${name}`) ? "unknown" : "text";
+}
+
 export interface PidashRegisterOptions {
   /** Explicit isolated test port (allows connecting under NODE_TEST_CONTEXT). */
   port?: number;
@@ -1784,6 +1805,16 @@ export function registerPidash(
 
   // ── Extracted inner functions ──────────────────────────────────────
 
+  const listPiCommands = (): Array<{ name: string; description?: string; source?: string }> =>
+    (pi as any).getCommands?.() ?? [];
+  const slashKind = (text: unknown): SlashText =>
+    typeof text === "string" && text.startsWith("/")
+      ? classifySlashText(text, commandHandlerRegistry, listPiCommands())
+      : "text";
+  /** Pi leaves templates and skills as they are unless it is asked to expand them. */
+  const expandOption = (text: unknown): { expandPromptTemplates?: true } =>
+    slashKind(text) === "prompt" ? { expandPromptTemplates: true } : {};
+
   /** Handle incoming WebSocket messages from the pidash daemon (prompts, commands). */
   async function handleWsMessage(data: Buffer): Promise<void> {
     if (isSubagentChild) {
@@ -1811,9 +1842,9 @@ export function registerPidash(
           for (const img of parsed.images) {
             content.push({ type: "image", data: img.data, mimeType: img.mimeType });
           }
-          pi.sendUserMessage(content, { deliverAs: delivery });
+          pi.sendUserMessage(content, { deliverAs: delivery, ...expandOption(parsed.text) });
         } else {
-          pi.sendUserMessage(parsed.text, { deliverAs: delivery });
+          pi.sendUserMessage(parsed.text, { deliverAs: delivery, ...expandOption(parsed.text) });
         }
       }
       if (parsed.type === "extension_ui_response" && parsed.id) {
@@ -2030,6 +2061,13 @@ export function registerPidash(
             let promptError: string | null = null;
             let newSessionCwd: string | null = null;
             let newPiSessionId: string | null = null;
+            const initialPrompt = typeof parsed.prompt === "string" ? parsed.prompt.trim() : "";
+            // The new session reads its templates and skills again, so this session's list can miss some:
+            // leave only the commands of extensions to PiDash.
+            const initialName = initialPrompt.slice(1).split(/\s/, 1)[0]!;
+            const isExtensionCommand = slashKind(initialPrompt) === "command" ||
+              listPiCommands().some((c) => c.source === "extension" && c.name === initialName);
+            const initialPromptOptions = isExtensionCommand ? {} : { expandPromptTemplates: true };
             try {
               // Name/model/prompt are applied on the NEW session context inside
               // withSession — the captured `pi`/`lastCtx` are stale once the
@@ -2067,7 +2105,6 @@ export function registerPidash(
                       log.warn(`new-session model not found: ${parsed.modelId}`);
                     }
                   }
-                  const initialPrompt = typeof parsed.prompt === "string" ? parsed.prompt.trim() : "";
                   if (initialPrompt) {
                     if (typeof newCtx?.sendUserMessage === "function") {
                       try {
@@ -2075,7 +2112,7 @@ export function registerPidash(
                         // Race against a short tick so immediate/startup rejections surface
                         // in new-session-result without blocking on a full multi-minute turn.
                         const sendPromise = Promise.resolve(
-                          newCtx.sendUserMessage(initialPrompt, { deliverAs: "followUp" }),
+                          newCtx.sendUserMessage(initialPrompt, { deliverAs: "followUp", ...initialPromptOptions }),
                         );
                         let timer: ReturnType<typeof setTimeout> | null = null;
                         const race = await Promise.race([
@@ -2593,7 +2630,8 @@ export function registerPidash(
 
         if (parsed.command === "list-commands") {
           try {
-            const cmds = (pi as any).getCommands?.() || [];
+            // Other extensions' commands need the terminal; PiDash can only run the registered ones.
+            const cmds = listPiCommands().filter((c) => c.source !== "extension" || commandHandlerRegistry.has(c.name.toLowerCase()));
             const list = cmds.map((c: any) => ({ name: c.name, description: c.description || "" }));
             client.send({ type: "commands-list", commands: list });
           } catch (e: any) { log.debug(`list-commands error: ${e.message}`); }
@@ -3892,7 +3930,8 @@ export function registerPidash(
 
     // Intercept extension commands from browser
     if (event.source !== "extension") return;
-    if (!event.text.startsWith("/")) return;
+    const kind = slashKind(event.text);
+    if (kind === "text" || kind === "prompt") return;
 
     const text = event.text.trim();
     const spaceIdx = text.indexOf(" ");

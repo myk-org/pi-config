@@ -428,8 +428,8 @@ describe("createWsHubDiscordBridge live integration", () => {
     assert.equal(merged.has("peer-s1"), true);
     assert.equal(bridge.getActiveSessions().length, 1);
 
-    // Pre-existing peer hydrates on welcome with a session_connected hook.
-    assert.equal(events.some((e) => e.sessionId === "peer-s1" && e.event?.type === "session_connected"), true);
+    // Pre-existing peer hydrates on welcome, and the hook follows once its snapshot has arrived.
+    await waitFor(() => events.some((e) => e.sessionId === "peer-s1" && e.event?.type === "session_connected"), WAIT_LIMIT_MS, "session_connected");
 
     // `tasks-list` routes via `task.list` through tasks-handler and emits correlated requestId event.
     assert.equal(bridge.sendCommand("peer-s1", { command: "tasks-list", requestId: "req-42" }), true);
