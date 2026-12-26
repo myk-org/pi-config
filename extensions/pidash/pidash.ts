@@ -2864,6 +2864,7 @@ export function registerPidash(
     allowRemoteHubConnect: true,
     unrefSocket: isSubagentChild,
     startFailureHint: " — check ~/.pi/pidash-server.log",
+    ...(isNodeTest ? {} : { stoppedMarker: path.join(os.homedir(), ".pi", "run", "pidash.stopped") }),
     strictCommandUsage: true,
     wsPath: "/ws/peer",
     formatOutbound: encodeRuntimeFrame,
@@ -3410,7 +3411,7 @@ export function registerPidash(
       if (isRemoteHubMode(getPidashCwd(effectiveCtx))) return;
 
       if (!isPidashEnabled(effectiveCtx)) {
-        await client.executeAction("stop", effectiveCtx);
+        await client.executeAction("stop", effectiveCtx, { fromSettings: true });
         if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
           ctx.ui.notify("pidash disabled and stopped.", "info");
         }

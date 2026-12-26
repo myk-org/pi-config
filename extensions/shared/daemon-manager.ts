@@ -300,7 +300,8 @@ export interface DaemonActionResult {
 export type DaemonActionExecutor = (
   action: DaemonAction,
   ctx: any,
-  opts?: { notifyProgress?: boolean },
+  /** `fromSettings`: a changed setting asks for it, not the user's own `stop`. */
+  opts?: { notifyProgress?: boolean; fromSettings?: boolean },
 ) => Promise<DaemonActionResult>;
 
 const DAEMON_REGISTER_EVENT = "daemon:register-handler";
@@ -821,6 +822,11 @@ export interface DaemonClientAdapter<TConnectData = void> {
   prepareRestart?: (ctx: any) => number | null;
   /** Stop the daemon process (and clean lockfiles if applicable). */
   stopDaemon: (ctx: any) => Promise<void> | void;
+  /**
+   * File that says "stopped on purpose". While it exists no session starts the server by itself,
+   * but every session still connects once someone starts it. `start` and `restart` remove it.
+   */
+  stoppedMarker?: string;
   /** Optional hint appended to start/restart failure notifications. */
   startFailureHint?: string;
   /** If true, unknown `/<name> <arg>` shows usage instead of falling through to status. */
@@ -875,6 +881,16 @@ export interface DaemonClient {
   executeAction: DaemonActionExecutor;
   /** Permanently tear down timers, heartbeat, reconnect poller, and WebSocket. */
   shutdown: (event?: any) => void;
+}
+
+function markStopped(marker: string, stopped: boolean): void {
+  try {
+    if (!stopped) return fs.rmSync(marker, { force: true });
+    fs.mkdirSync(path.dirname(marker), { recursive: true });
+    fs.writeFileSync(marker, "");
+  } catch (error) {
+    log.warn("daemon_stopped_marker_failed", { marker, stopped, error: String(error) });
+  }
 }
 
 /**
@@ -1006,6 +1022,11 @@ export function createDaemonClient<TConnectData = void>(
     if (livePort !== null) {
       adapter.onPortResolved?.(livePort, ctx);
       return { port: livePort };
+    }
+
+    if (adapter.stoppedMarker && fs.existsSync(adapter.stoppedMarker)) {
+      adapter.log.debug("auto-spawn skipped — stopped by the user");
+      return { port: null };
     }
 
     if (resolveRemoteHubMode(ctx) || !shouldAutoSpawn(ctx)) {
@@ -1260,7 +1281,7 @@ export function createDaemonClient<TConnectData = void>(
   async function executeAction(
     action: DaemonAction,
     ctx: any,
-    opts?: { notifyProgress?: boolean },
+    opts?: { notifyProgress?: boolean; fromSettings?: boolean },
   ): Promise<DaemonActionResult> {
     if (adapter.beforeCommand?.(action, ctx) === false) {
       return {
@@ -1315,13 +1336,16 @@ export function createDaemonClient<TConnectData = void>(
     const hint = adapter.startFailureHint ?? "";
     const notifyProgress = opts?.notifyProgress === true;
 
+    const marker = opts?.fromSettings && action === "stop" ? undefined : adapter.stoppedMarker;
+    if (marker && action !== "status") markStopped(marker, action === "stop");
+
     if (action === "stop") {
       disconnect();
       await adapter.stopDaemon(ctx);
       if (ctx?.hasUI) {
         ctx.ui.setStatus(adapter.statusKey, undefined);
       }
-      return { ok: true, running: false, connected: false, text: `${adapter.name} server stopped` };
+      return { ok: true, running: false, connected: false, text: `${adapter.name} server stopped${marker ? `. It stays off until /${adapter.name} start` : ""}` };
     }
 
     if (action === "start") {
