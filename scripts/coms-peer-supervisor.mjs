@@ -1129,6 +1129,8 @@ async function startPodmanPeer() {
     }
   };
   fs.mkdirSync(sandboxDir, { recursive: true, mode: 0o700 });
+  // Podman does not start a container when a mounted folder is missing.
+  fs.mkdirSync(path.join(comsBase, "projects", project), { recursive: true, mode: 0o700 });
   if (!sandboxExistedBeforeStart) {
     writeSandboxOwnerMarker(sandboxDir, instanceId);
   }

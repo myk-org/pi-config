@@ -599,7 +599,8 @@ export interface ComsPeerRuntime {
 	killLocalInboundQueueItem(msgId: string): Promise<{ killed: true; msg_id: string; sender_name: string } | { killed: false }>;
 	getPeerCards(): ReadonlyArray<ComsPeerCard>;
 	markPendingSpawnedPeer(project: string, name: string, options?: { instanceId?: string }): symbol;
-	clearPendingSpawnedPeer(project: string, name: string, token?: symbol): void;
+	/** True when a peer was still expected. */
+	clearPendingSpawnedPeer(project: string, name: string, token?: symbol): boolean;
 	markPeerKilled(target: { name?: string; project?: string; sessionId?: string }): void;
 	/** Evict confirmed-dead peer cards and trigger departure wakes (#1682). */
 	pruneDeadPeerCards(): void;
@@ -1468,7 +1469,7 @@ export function createComsPeerRuntime(
 			killLocalInboundQueueItem: async () => ({ killed: false }),
 			getPeerCards: () => [],
 			markPendingSpawnedPeer: () => Symbol("noop-spawn"),
-			clearPendingSpawnedPeer: () => {},
+			clearPendingSpawnedPeer: () => false,
 			markPeerKilled: () => {},
 			pruneDeadPeerCards: () => {},
 			getWsHubClient: () => null,
@@ -1787,21 +1788,22 @@ export function createComsPeerRuntime(
 		return token;
 	}
 
-	function clearPendingSpawnedPeer(proj: string, peerName: string, token?: symbol): void {
+	function clearPendingSpawnedPeer(proj: string, peerName: string, token?: symbol): boolean {
 		const cleanProject = proj.trim() || "default";
 		const key = pendingSpawnKey(cleanProject, peerName);
-		if (!key) return;
+		if (!key) return false;
 		const list = pendingSpawnedPeers.get(key);
-		if (!list || list.length === 0) return;
+		if (!list || list.length === 0) return false;
 		if (token === undefined) {
 			pendingSpawnedPeers.delete(key);
 		} else {
 			const remaining = list.filter((entry) => entry.token !== token);
-			if (remaining.length === list.length) return;
+			if (remaining.length === list.length) return false;
 			if (remaining.length === 0) pendingSpawnedPeers.delete(key);
 			else pendingSpawnedPeers.set(key, remaining);
 		}
 		log.debug("pending_spawn_cleared", { project: cleanProject, peer: peerName.trim() });
+		return true;
 	}
 
 	function pruneQueueRecoveryPreviews(now = Date.now()): void {
