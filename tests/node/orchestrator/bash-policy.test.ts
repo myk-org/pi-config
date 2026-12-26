@@ -438,9 +438,27 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
 
     const featDir = makeTempDir("pi-bash-policy-push-");
     initRepo(featDir, "feat/test");
-    const pushRes = await evaluateBashPolicy({ command: "git push origin HEAD:main", cwd: featDir, agentName: "git-expert" });
-    assert.equal(pushRes.action, "block");
-    assert.match(pushRes.reason, /Cannot push to 'main'/);
+    for (const command of ["git push origin HEAD:main", "git commit --amend --no-edit && git push origin HEAD:main"]) {
+      const pushRes = await evaluateBashPolicy({ command, cwd: featDir, agentName: "git-expert" });
+      assert.equal(pushRes.action, "block");
+      assert.match(pushRes.reason, /Cannot push to 'main'/);
+    }
+  });
+
+  it("refuses what would leave out the sign-off or keep a placeholder in the message", async () => {
+    const dir = makeTempDir("pi-bash-policy-commit-options-");
+    initRepo(dir, "feat/test");
+    writeProjectSettings(dir, { dco: true, commit_trailer: "Assisted-by" });
+    for (const [command, reason] of [
+      ["git commit --no-signoff -m x", /--no-signoff/],
+      ["git commit -m 'feat: x\\n\\nAssisted-by: PI (MODEL)'", /placeholder/],
+      ["git commit -m 'feat: x\n\nAssisted-by: PI (MODEL)'", null],
+      ["git commit -m 'fix: drop --no-signoff'", null],
+    ] as const) {
+      const res = await evaluateBashPolicy({ command, cwd: dir, agentName: "git-expert" });
+      assert.equal(res.action, reason ? "block" : "allow", command);
+      if (reason) assert.match((res as { reason: string }).reason, reason);
+    }
   });
 
   it("allows commits on a protected branch listed in protected_branches_exclude", async () => {

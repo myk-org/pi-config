@@ -1156,6 +1156,7 @@ describe("addCommitOptions", () => {
       ['echo "if git commit fails $(date)" && git commit -m x', 'echo "if git commit fails $(date)" && git commit --signoff -m x'],
       ["git commit-graph write && git commit -m x", "git commit-graph write && git commit --signoff -m x"],
       ["git commit -F - <<'EOF'\nfix: x\n\ngit commit -m y\nEOF", "git commit --signoff -F - <<'EOF'\nfix: x\n\ngit commit -m y\nEOF"],
+      ["git commit -m a; cat <<END-OF-FILE\ngit commit -m y\nEND-OF-FILE", "git commit --signoff -m a; cat <<END-OF-FILE\ngit commit -m y\nEND-OF-FILE"],
     ] as const) {
       assert.equal(addCommitOptions(input, { signoff: true }), expected, input);
     }

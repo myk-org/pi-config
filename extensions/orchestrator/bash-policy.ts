@@ -41,6 +41,7 @@ import {
   getProtectedBranches,
   isBranchAhead,
   branchMergedInto,
+  gitSupportsCommitTrailers,
   isGitRepo,
   isInsideGitWorkTree,
   listUnmergedFiles,
@@ -9724,8 +9725,8 @@ export function hasGitAddBulk(command: string): boolean {
   return false;
 }
 
-const HEREDOC_DASH_BODY_RE = /<<-(\s*)['"]?(\w+)['"]?[^\n]*\n[\s\S]*?\n[ \t]*\2\s*(?=\n|$)/gm;
-const HEREDOC_STD_BODY_RE = /<<(\s*)['"]?(\w+)['"]?[^\n]*\n[\s\S]*?\n\2\s*(?=\n|$)/gm;
+const HEREDOC_DASH_BODY_RE = /<<-(\s*)['"\\]?(\w[\w.-]*)['"]?[^\n]*\n[\s\S]*?\n[ \t]*\2\s*(?=\n|$)/gm;
+const HEREDOC_STD_BODY_RE = /<<(\s*)['"\\]?(\w[\w.-]*)['"]?[^\n]*\n[\s\S]*?\n\2\s*(?=\n|$)/gm;
 
 function replaceHeredocBodies(cmd: string, replacer: string | ((m: string) => string)): string {
   const fn = typeof replacer === "function" ? replacer : () => replacer;
@@ -10367,7 +10368,11 @@ async function handleCommitOptions(
 
   const placeholder = findPlaceholderTrailer(command);
   const replaceable =
-    selected.name !== null && !isCoAuthorTrailer(selected.name) && placeholder?.startsWith(`${selected.name}:`) === true;
+    selected.name !== null &&
+    !isCoAuthorTrailer(selected.name) &&
+    placeholder?.startsWith(`${selected.name}:`) === true &&
+    // After a written `\n` it is no line of its own for Git, so it would stay in the message.
+    ![...command.matchAll(placeholderTrailerLine)].some((m) => m[1] === "\\n");
   if (placeholder && !replaceable) {
     return {
       block: true,
@@ -10380,6 +10385,15 @@ async function handleCommitOptions(
 
   const signoff = Boolean(getSetting(gitCwd, "dco"));
   if (selected.name === null && !signoff) return undefined;
+  if (signoff && /(?<=\s)--no-si/.test(maskQuotedProse(command))) {
+    return { block: true, reason: "⛔ Commit refused: the `dco` setting requires the sign-off. Run the commit without `--no-signoff`." };
+  }
+  if (selected.name !== null && !gitSupportsCommitTrailers()) {
+    return {
+      block: true,
+      reason: "⛔ Commit refused: the `commit_trailer` setting needs Git 2.32 or newer. Ask the user to update Git or to turn the setting off.",
+    };
+  }
   const trailer = selected.name === null
     ? null
     : { name: selected.name, modelId: resolveCommitTrailerModelId(input.ctxModelId), replace: replaceable };
