@@ -1675,10 +1675,10 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     }
   }
 
-  function computeDesiredBaseName(session: GuildSessionDescriptor, projectName: string): string {
+  function computeDesiredBaseName(session: GuildSessionDescriptor, projectName: string, parent: GuildChannelRecord | undefined): string {
     const base = deriveSessionChannelBaseName(session, projectName);
-    // The category says it. Only a fixed category, which holds all sessions, needs the mark in the channel's name.
-    if (!session.remote || !explicitCategoryId) return base;
+    // The category says it. Anywhere else (one fixed category for all sessions, a full category) the name has to.
+    if (!session.remote || parent?.name.endsWith(REMOTE_CATEGORY_MARK)) return base;
     const mark = sanitizeChannelSlug(`remote-${session.machine ?? ""}`).slice(0, 40);
     return sanitizeChannelSlug(`${base.slice(0, DISCORD_CHANNEL_NAME_LIMIT - mark.length - 1)}-${mark}`);
   }
@@ -2264,7 +2264,8 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         }
       }
 
-      const desiredBaseName = computeDesiredBaseName(session, projectName);
+      const desiredBaseName = (parentId: string | null | undefined) =>
+        computeDesiredBaseName(session, projectName, channels.find((ch) => ch.type === "category" && ch.id === parentId));
 
       if (existing) {
         // Re-apply private overwrites before binding so a previously public or drifted channel cannot expose the session.
@@ -2328,7 +2329,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         const takenInCategory = channels
           .filter((ch) => ch.type === "text" && ch.id !== existing!.id && ch.parentId === existing!.parentId)
           .map((ch) => ch.name);
-        const desiredName = disambiguateChannelName(desiredBaseName, sessionId, takenInCategory);
+        const desiredName = disambiguateChannelName(desiredBaseName(existing.parentId), sessionId, takenInCategory);
         if (existing.name !== desiredName && port.renameChannel) {
           if (canRenameChannel(existing.id)) {
             try {
@@ -2437,7 +2438,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       const takenNames = channels
         .filter((ch) => ch.type === "text" && ch.parentId === targetParentId)
         .map((ch) => ch.name);
-      const channelName = disambiguateChannelName(desiredBaseName, sessionId, takenNames);
+      const channelName = disambiguateChannelName(desiredBaseName(targetParentId), sessionId, takenNames);
 
       const desiredPosition = session.supervisedPeer !== true ? 0 : undefined;
       let created: GuildChannelRecord;

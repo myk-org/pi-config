@@ -1243,6 +1243,9 @@ describe("createGuildChannelManager lifecycle", () => {
     const long = await mgr.ensureSessionChannel({ ...remote, sessionId: "21:/work/long", projectRoot: `/work/${"x".repeat(120)}` });
     assert.match(fake.channels.find((c) => c.id === long?.categoryId)!.name, /^x{91} \[remote\]$/);
     mgr.dispose();
+    const fixed = createGuildChannelManager({ ...createFakeGuildPort({ liveSessions: new Set([sessionId]) }).port, createCategory: async () => { throw new Error("no permission"); } });
+    assert.equal((await fixed.ensureSessionChannel(remote))?.channelName, "pi-config-remote-build-host", "without the category the name says it");
+    fixed.dispose();
     assert.match(buildSessionHeaderEmbed({ projectName: "pi-config", state: "idle", remote: true, machine: "build-host" }).title!, /pi-config · 🌐 remote \(build-host\) — Idle/);
   });
 
