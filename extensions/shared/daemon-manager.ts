@@ -823,10 +823,10 @@ export interface DaemonClientAdapter<TConnectData = void> {
   /** Stop the daemon process (and clean lockfiles if applicable). */
   stopDaemon: (ctx: any) => Promise<void> | void;
   /**
-   * File that says "stopped on purpose". While it exists no session starts the server by itself,
-   * but every session still connects once someone starts it. `start` and `restart` remove it.
+   * Remembers for all sessions that the server was stopped on purpose. While set, no session starts it by itself,
+   * but every session still connects once someone starts it. `start` and `restart` clear it.
    */
-  stoppedMarker?: string;
+  stoppedMarker?: StoppedMarker;
   /** Optional hint appended to start/restart failure notifications. */
   startFailureHint?: string;
   /** If true, unknown `/<name> <arg>` shows usage instead of falling through to status. */
@@ -883,14 +883,28 @@ export interface DaemonClient {
   shutdown: (event?: any) => void;
 }
 
-function markStopped(marker: string, stopped: boolean): void {
-  try {
-    if (!stopped) return fs.rmSync(marker, { force: true });
-    fs.mkdirSync(path.dirname(marker), { recursive: true });
-    fs.writeFileSync(marker, "");
-  } catch (error) {
-    log.warn("daemon_stopped_marker_failed", { marker, stopped, error: String(error) });
-  }
+export interface StoppedMarker {
+  isSet: () => boolean;
+  /** False when it could not be stored. */
+  set: (stopped: boolean) => boolean;
+}
+
+export function stoppedMarkerFile(file: string): StoppedMarker {
+  return {
+    isSet: () => fs.existsSync(file),
+    set(stopped) {
+      try {
+        if (stopped) {
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          fs.writeFileSync(file, "");
+        } else fs.rmSync(file, { force: true });
+        return true;
+      } catch (error) {
+        log.error("daemon_stopped_marker_failed", { file, stopped }, error);
+        return false;
+      }
+    },
+  };
 }
 
 /**
@@ -1024,7 +1038,7 @@ export function createDaemonClient<TConnectData = void>(
       return { port: livePort };
     }
 
-    if (adapter.stoppedMarker && fs.existsSync(adapter.stoppedMarker)) {
+    if (adapter.stoppedMarker?.isSet()) {
       adapter.log.debug("auto-spawn skipped — stopped by the user");
       return { port: null };
     }
@@ -1052,6 +1066,12 @@ export function createDaemonClient<TConnectData = void>(
         if (lock.port) adapter.onPortResolved?.(lock.port, ctx);
         return { port: lock.port ?? null, retryAfterMs: lock.retryAfterMs };
       }
+    }
+
+    // Another session can stop the server while this one waits for the lock.
+    if (adapter.stoppedMarker?.isSet()) {
+      lock.release();
+      return { port: null };
     }
 
     let spawnPromise: Promise<number | null> | null = null;
@@ -1336,8 +1356,12 @@ export function createDaemonClient<TConnectData = void>(
     const hint = adapter.startFailureHint ?? "";
     const notifyProgress = opts?.notifyProgress === true;
 
-    const marker = opts?.fromSettings && action === "stop" ? undefined : adapter.stoppedMarker;
-    if (marker && action !== "status") markStopped(marker, action === "stop");
+    if (opts?.fromSettings && action === "restart" && adapter.stoppedMarker?.isSet()) {
+      return { ok: true, running: false, connected: false, text: `${adapter.name} stays stopped. /${adapter.name} start uses the new settings` };
+    }
+    let staysOff = false;
+    if (action === "stop") staysOff = !opts?.fromSettings && adapter.stoppedMarker?.set(true) === true;
+    else if (action !== "status") adapter.stoppedMarker?.set(false);
 
     if (action === "stop") {
       disconnect();
@@ -1345,7 +1369,7 @@ export function createDaemonClient<TConnectData = void>(
       if (ctx?.hasUI) {
         ctx.ui.setStatus(adapter.statusKey, undefined);
       }
-      return { ok: true, running: false, connected: false, text: `${adapter.name} server stopped${marker ? `. It stays off until /${adapter.name} start` : ""}` };
+      return { ok: true, running: false, connected: false, text: `${adapter.name} server stopped${staysOff ? `. It stays off until /${adapter.name} start` : ""}` };
     }
 
     if (action === "start") {

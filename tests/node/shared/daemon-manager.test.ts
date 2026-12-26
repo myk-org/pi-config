@@ -873,12 +873,15 @@ describe("createDaemonClient lifecycle (#1358)", () => {
   });
 
   it("no session starts a server again that the user stopped, until /<name> start", async () => {
-    const stoppedMarker = join(makeTempDir("daemon-stopped-"), "run", "testd.stopped");
+    let stopped = false;
+    const stoppedMarker = { isSet: () => stopped, set: (value: boolean) => { stopped = value; return true; } };
     const [first, second] = [0, 1].map(() => makeClient({ stoppedMarker, findRunningPort: async () => null }));
     const { ctx } = createFakeCtx();
     await first.commands.get("testd").handler("stop", ctx);
     await second.client.connect(ctx);
     assert.equal(second.sockets.length, 0);
+    await second.client.executeAction("restart", ctx, { fromSettings: true });
+    assert.deepEqual(second.spawns, [], "a changed port does not start it either");
     await first.commands.get("testd").handler("start", ctx);
     await second.client.connect(ctx);
     assert.equal(second.sockets.length, 1);
