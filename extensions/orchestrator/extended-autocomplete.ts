@@ -16,7 +16,7 @@
  *   /review-handler <Tab>        → --autorabbit, --autoqodo
  *   /qodo-review <Tab>           → --autofix, --fast, --deep, --ticket
  *   /review-status <Tab>         → active worktree paths
- *   /create-skill <Tab>          → (free-text name)
+ *   /improve-skill <Tab>         → names of the loaded skills
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -193,6 +193,15 @@ function registerCompletions(
 
     "qodo-review": qodoReviewArgumentCompletions,
 
+    "improve-skill": (prefix: string) =>
+      filter(
+        pi.getCommands().filter((command) => command.source === "skill").map((command) => {
+          const name = command.name.replace(/^skill:/, "");
+          return { value: name, label: name, description: command.description };
+        }),
+        prefix.split(/\s+/).at(-1) ?? "",
+      ),
+
     "review-status": (prefix: string) => {
       void ctx.fetchWorktrees(ctx.lastCwd);
       const cache = ctx.worktreeCaches.get(ctx.lastCwd);
@@ -232,7 +241,7 @@ function setupPromptTemplateInterceptor(
   // Set of prompt template names that we handle
   const promptTemplateCommands = new Set([
     "pr-review", "retro", "issue-review", "coderabbit-rate-limit",
-    "review-local", "release", "review-handler", "qodo-review", "create-skill", "create-coms-feature-manager",
+    "review-local", "release", "review-handler", "qodo-review", "create-skill", "improve-skill", "create-coms-feature-manager",
   ]);
 
   pi.on("session_start", (_event, sessionCtx) => {

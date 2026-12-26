@@ -267,6 +267,7 @@ pi-config/
 │   ├── domain-model.md
 │   ├── implement-and-review.md
 │   ├── implement.md
+│   ├── improve-skill.md
 │   ├── pr-review.md
 │   ├── query-db.md
 │   ├── refine-review.md
@@ -280,7 +281,7 @@ pi-config/
 ├── skills/                          # Bundled skills (auto-discovered by Pi)
 │   ├── bug-report/SKILL.md          # Diagnostic bug-report workflow paired with /report (issue #1446)
 │   ├── conflict-resolver/SKILL.md
-│   ├── skill-creator/SKILL.md
+│   ├── skill-builder/               # Create and improve skills (/create-skill, /improve-skill), with skillstat.py
 │   ├── systematic-debugging/SKILL.md
 │   ├── test-driven-development/SKILL.md
 │   └── update-agents-md/SKILL.md
