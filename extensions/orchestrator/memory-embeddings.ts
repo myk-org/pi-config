@@ -233,6 +233,7 @@ async function getPipeline(): Promise<any> {
   if (pipelineInstance) return pipelineInstance;
   if (pipelineLoading) return pipelineLoading;
   if (Date.now() - pipelineFailedAt < PIPELINE_RETRY_BACKOFF_MS) return null;
+  if (process.env.PI_TEST_ISOLATED === "1") return null; // Unit tests never load a real model.
 
   pipelineLoading = (async () => {
     try {
@@ -240,7 +241,12 @@ async function getPipeline(): Promise<any> {
       // q8 quantized weights: ~4x smaller and faster than fp32, negligible
       // accuracy loss for embedding similarity (dtype replaced `quantized` in
       // @huggingface/transformers v4 — issue #951 follow-up).
-      const extractor = await pipeline("feature-extraction", "Xenova/bge-small-en-v1.5", { dtype: "q8" });
+      const extractor = await pipeline("feature-extraction", "Xenova/bge-small-en-v1.5", {
+        dtype: "q8",
+        // One thread per core is the default, and those threads spin while they wait: the same
+        // time for one entry, but about 15 times the CPU time.
+        session_options: { intraOpNumThreads: 1 },
+      });
       pipelineInstance = extractor;
       return extractor;
     } catch {

@@ -29,7 +29,7 @@ let SessionSidebar: any;
 before(async () => {
   vite = await createViteServer({
     root: path.resolve("extensions/pidash/pidash-ui"),
-    server: { middlewareMode: true },
+    server: { middlewareMode: true, hmr: false },
     appType: "custom",
   });
   ({ InfoBar } = await vite.ssrLoadModule("/src/components/InfoBar.tsx"));

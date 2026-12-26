@@ -34,7 +34,7 @@ describe("PiDash MachinesPanel Sync Rex UI (#1956)", () => {
     }
     vite = await createServer({
       root: path.resolve("extensions/pidash/pidash-ui"),
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: "custom",
     });
     ({ MachinesPanel } = await vite.ssrLoadModule("/src/components/MachinesPanel.tsx"));

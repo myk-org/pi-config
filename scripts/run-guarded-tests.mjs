@@ -97,6 +97,7 @@ export const BLOCKED_SHIM_COMMANDS = Object.freeze([
   "pi", "claude", "gh", "qodo",
   "ssh", "scp", "rsync",
   "notify-send", "xdg-open", "tmux",
+  "uvx", "npx", "trail", "curl", "wget",
 ]);
 
 export const DAEMON_LOCKFILE_NAMES = Object.freeze([

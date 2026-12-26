@@ -718,7 +718,7 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     }
     vite = await createServer({
       root: path.resolve("extensions/pidash/pidash-ui"),
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: "custom",
     });
     ({ SettingsPanel } = await vite.ssrLoadModule("/src/components/SettingsPanel.tsx"));

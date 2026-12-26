@@ -20,7 +20,7 @@ let MessageItem: any;
 before(async () => {
   vite = await createServer({
     root: path.resolve("extensions/pidash/pidash-ui"),
-    server: { middlewareMode: true },
+    server: { middlewareMode: true, hmr: false },
     appType: "custom",
   });
   ({ MessageItem } = await vite.ssrLoadModule("/src/components/MessageList.tsx"));
