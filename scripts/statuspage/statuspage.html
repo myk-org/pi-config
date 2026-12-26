@@ -1301,14 +1301,8 @@ function card(pr, daemons, strictBehind, dirtyWorktrees) {
   const headStr = String(pr.head || "");
   const qReviewedFull = qInfo.reviewed_sha || q.reviewed_sha || "";
   const offHead = qInfo.available && reviewedShort && !headStr.startsWith(qReviewedFull.slice(0, 12));
-  const dedup = pr.qodo_dedup || null;
-  const dedupSha = dedup ? (dedup.reviewed_sha || "").slice(0, 8) : "";
-  const dedupPaths = dedup ? dedup.delta_paths || [] : [];
   const qReviewedKind = qInfo.reviewed_sha_kind || q.reviewed_sha_kind || "";
-  const reviewedKind =
-    qReviewedKind === "by_content" ? ` (by content, +${dedupPaths.length} delta)`
-    : qReviewedKind === "at_head" ? " (at head)"
-    : "";
+  const reviewedKind = qReviewedKind === "at_head" ? " (at head)" : "";
 
   const aiProbeUnresolved = !aiActive && (
     ai.provider === "unknown" || Boolean(ai.probe_failed) || Boolean(ai.skipped)
@@ -1322,12 +1316,8 @@ function card(pr, daemons, strictBehind, dirtyWorktrees) {
   if (hasQodo) {
     const qVerdict = qInfo.verdict || pr.qodo_verdict || "not approved";
     qodoPill = qInfo.available
-      ? (dedup
-         ? (pr.qodo_approved ? pill(true, `Qodo clean @ ${dedupSha} (+${dedupPaths.length})`)
-            : pill(false, `Qodo: ${qVerdict}`, "no"))
-         : pr.qodo_approved ? pill(true, `Qodo clean · head ${pr.head_short || ""}`)
+      ? (pr.qodo_approved ? pill(true, `Qodo clean · head ${pr.head_short || ""}`)
          : offHead ? pill(false, `Qodo off head · ${reviewedShort}`, "warn")
-         : /NOT on latest main/.test(qVerdict) ? pill(false, `Qodo: ${qVerdict}`, "warn")
          : pill(false, `Qodo: ${qVerdict}`, "no"))
       : pill(
           false,
@@ -1455,7 +1445,6 @@ function card(pr, daemons, strictBehind, dirtyWorktrees) {
             ${ai.recommended_command ? `<dt>Command</dt><dd><code>${esc(ai.recommended_command)}</code></dd>` : ""}
           </dl>
           ${q.open_titles && q.open_titles.length ? `<div class="note">open: ${q.open_titles.map(esc).join("; ")}</div>` : ""}
-          ${dedup ? `<div class="note">verified dedup skip — the delta since <code>${esc(dedupSha)}</code> is content base branch already has: ${dedupPaths.map((p) => `<code>${esc(p)}</code>`).join(", ") || "none"}</div>` : ""}
         </div>`
     : `<div>
           <h3>GitHub review</h3>

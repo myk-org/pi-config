@@ -871,7 +871,6 @@ def _make_pr_stub(number: int, **overrides: Any) -> dict[str, Any]:
         "qodo": {"available": False, "skipped": True, "provider": "off", "threads_open": 0},
         "qodo_approved": False,
         "qodo_verdict": "",
-        "qodo_dedup": None,
         "watched": [{"name": "ci", "state": "SUCCESS", "bucket": "pass", "link": ""}],
         "watched_failed": [],
         "watched_pending": [],
@@ -3904,6 +3903,31 @@ def test_gh_json_result_enforces_bounded_concurrency_semaphore(monkeypatch: pyte
 
     assert all(data == {"ok": True} and err == "" for data, err in results)
     assert max_active <= 2
+
+
+def test_pr_report_keeps_the_card_when_only_the_checks_cannot_be_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed checks lookup is no news: the failing check must not vanish and come back in ``--actions``."""
+    checks_error = "HTTP 502: Bad Gateway"
+
+    def fake_gh(args: list[str], **_kw: Any) -> tuple[Any, str]:
+        if args[:2] == ["pr", "view"]:
+            return {"number": 42, "title": "T", "url": "u", "headRefOid": "a" * 40, "state": "OPEN"}, ""
+        return (None, checks_error) if args[:2] == ["pr", "checks"] else ({"check_runs": []}, "")
+
+    monkeypatch.setattr(sp, "_gh_json_result", fake_gh)
+    monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
+    card = {"number": 42, "watched_failed": ["tox"]}
+    cfg = {**sp.DEFAULT_CONFIG, "ai_reviewer": "off", "e2e_gate": "off"}
+
+    def report() -> dict[str, Any]:
+        return sp.pr_report("o/r", 42, {}, "/nonexistent", cfg=cfg, previous_card=card)
+
+    assert (report()["stale"], report()["watched_failed"]) == (True, ["tox"])
+    assert sp.action_lines({"prs": [report()]}) == sp.action_lines({"prs": [card]})
+
+    checks_error = "no checks reported on the 'feat/x' branch"
+    assert report().get("stale") is None
+    assert report()["watched_failed"] == []
 
 
 def test_pr_report_preserves_and_demotes_stale_card_on_gh_view_failure(monkeypatch: pytest.MonkeyPatch) -> None:
