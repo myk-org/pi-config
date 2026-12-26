@@ -144,7 +144,7 @@
     "group": "Enforcement"
   },
   "enforce_agent_routing": {
-    "description": "Mechanically block direct orchestrator bash commands for mapped CLI specialists: off (prompt-only), overrides (only test-runner, when it has a model of its own), or all (also github-expert and mutating git-expert)",
+    "description": "Mechanically block test commands that the orchestrator runs itself instead of through test-runner: off (prompt-only), overrides (only when test-runner has a model of its own), or all (always)",
     "type": "string",
     "enum": [
       "off",

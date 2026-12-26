@@ -371,7 +371,7 @@ describe("subagent model-override gate (#1875)", () => {
       settings: {
         agent_overrides: {
           "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" },
-          "git-expert": { provider: "anthropic", model: "claude-haiku-4-5" },
+          "docs-fetcher": { provider: "anthropic", model: "claude-haiku-4-5" },
         },
       },
       selectAnswers: ["Allow for this session"],
@@ -405,7 +405,7 @@ describe("subagent model-override gate (#1875)", () => {
       // Different agent still prompts
       h.pushAnswer("Deny");
       const rDiffAgent = await h.run({
-        agent: "git-expert",
+        agent: "docs-fetcher",
         task: "t3",
         cwd: h.cwd,
         async: true,
@@ -636,12 +636,12 @@ describe("subagent model-override gate (#1875)", () => {
       addSubagentModelOverrideSessionGrant(`sess-lru-${i}`, "test-runner", "google", "gemini-2.5-pro");
     }
     // Refresh sess-lru-1 by writing a second grant to it
-    addSubagentModelOverrideSessionGrant("sess-lru-1", "git-expert", "openai", "gpt-4o");
+    addSubagentModelOverrideSessionGrant("sess-lru-1", "docs-fetcher", "openai", "gpt-4o");
     // Adding a 65th session must evict sess-lru-2, keeping sess-lru-1 intact
     addSubagentModelOverrideSessionGrant("sess-lru-65", "test-runner", "google", "gemini-2.5-pro");
 
     assert.equal(hasSubagentModelOverrideSessionGrant("sess-lru-1", "test-runner", "google", "gemini-2.5-pro"), true);
-    assert.equal(hasSubagentModelOverrideSessionGrant("sess-lru-1", "git-expert", "openai", "gpt-4o"), true);
+    assert.equal(hasSubagentModelOverrideSessionGrant("sess-lru-1", "docs-fetcher", "openai", "gpt-4o"), true);
     assert.equal(hasSubagentModelOverrideSessionGrant("sess-lru-2", "test-runner", "google", "gemini-2.5-pro"), false);
     assert.equal(hasSubagentModelOverrideSessionGrant("sess-lru-65", "test-runner", "google", "gemini-2.5-pro"), true);
   });
@@ -859,7 +859,7 @@ describe("subagent model-override gate (#1875)", () => {
       settings: {
         agent_overrides: {
           "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" },
-          "git-expert": { provider: "openai", model: "gpt-4o-mini" },
+          "docs-fetcher": { provider: "openai", model: "gpt-4o-mini" },
         },
       },
     });
@@ -869,12 +869,12 @@ describe("subagent model-override gate (#1875)", () => {
         model: "google/gemini-2.5-pro",
         tasks: [
           { agent: "test-runner", task: "t1", cwd: h.cwd, name: "tr", taskId: "-1" },
-          { agent: "git-expert", task: "t2", cwd: h.cwd, name: "ge", taskId: "-1" },
+          { agent: "docs-fetcher", task: "t2", cwd: h.cwd, name: "ge", taskId: "-1" },
         ],
       });
       assert.equal(res.isError, true);
       assert.match(res.content[0].text, /test-runner/);
-      assert.match(res.content[0].text, /git-expert/);
+      assert.match(res.content[0].text, /docs-fetcher/);
       assert.equal(h.spawns.length, 0);
     } finally {
       h.restore();

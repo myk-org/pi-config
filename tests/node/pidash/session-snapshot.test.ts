@@ -570,7 +570,7 @@ describe("SessionViewState server snapshot (#1398)", () => {
     const jobs = [
       ...syncJobs,
       { id: "async-1", agent: "ts-expert", mode: "async", status: "running", task: "fix 1" },
-      { id: "async-2", agent: "git-expert", mode: "async", status: "running", task: "fix 2" },
+      { id: "async-2", agent: "docs-fetcher", mode: "async", status: "running", task: "fix 2" },
       { id: "async-done", agent: "worker", mode: "async", status: "complete", task: "done" },
     ];
 

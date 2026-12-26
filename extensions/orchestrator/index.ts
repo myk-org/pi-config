@@ -526,7 +526,7 @@ export default function (pi: ExtensionAPI) {
   // obfuscate provider-bound context without mutating static system prompts.
   const secretObfuscation = registerSecretObfuscation(pi);
   // The mandatory skill gate must fire BEFORE enforcement on tool_call: enforcement's unconditional
-  // git commit/push git-expert block would otherwise mask the work/pr-mode gate message
+  // git commit/push block would otherwise mask the work/pr-mode gate message
   // (issue #2068 E2E: direct `git push` never surfaced "read skill before publishing").
   const mandatorySkills = registerMandatorySkills(pi);
   registerEnforcement(pi, IN_CONTAINER, { obfuscateToolResult: secretObfuscation.obfuscateToolResult });

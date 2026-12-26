@@ -141,12 +141,11 @@ export const BASH_STAGE_B_QUESTIONS: Readonly<Record<string, DecisionBoolQuestio
     instructions:
       "When `enforce_agent_routing.is_subagent_child` is false and `enforce_agent_routing.mode` is not \"off\" and " +
       "`enforce_agent_routing.blocked_specialists` is non-empty, does this bash command directly invoke a CLI tool belonging " +
-      "to one of `blocked_specialists` (`test-runner` for test runners like pytest/vitest/jest/tox/node --test, " +
-      "`github-expert` for `gh` CLI, `git-expert` for mutating `git` subcommands — never read-only `git status`/`diff`/`log`), " +
+      "to one of `blocked_specialists` (`test-runner` for test runners like pytest/vitest/jest/tox/node --test; never `git` or `gh`), " +
       "excluding commands covered by `enforce_agent_routing.allowed_commands`?",
     criteria: {
       true: "Top-level orchestrator command invokes a blocked specialist's CLI tool and is not exempted by allowed_commands.",
-      false: "Subagent child, routing disabled, specialist not in blocked_specialists, read-only git, or exempted by allowed_commands.",
+      false: "Subagent child, routing disabled, specialist not in blocked_specialists, a git or gh command, or exempted by allowed_commands.",
     },
   },
   remote_script_exec: {

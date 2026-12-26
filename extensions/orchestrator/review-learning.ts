@@ -719,8 +719,6 @@ export function customMessageText(message: any): string {
 
 /** Ops, read-only, planning, E2E, and meta-review agents that never author repo code/docs. */
 const SKIP_REVIEW_LESSONS_AGENTS = new Set([
-  "git-expert",
-  "github-expert",
   "test-runner",
   "scout",
   "planner",

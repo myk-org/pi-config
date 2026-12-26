@@ -1,6 +1,6 @@
 /**
  * Unit tests for external-repo issue-creation pre-flight gate and
- * `agents/github-expert.md` / `rules/05-issue-first-workflow.md` contracts (#1776).
+ * `rules/05-issue-first-workflow.md` contracts (#1776).
  *
  * Run with: npx tsx --test tests/node/orchestrator/external-issue-rules-gate.test.ts
  */
@@ -536,7 +536,7 @@ describe("checkExternalIssueRulesGate (#1776)", () => {
       cwd: repoDir,
       sessionId: "sess-1",
       isSubagentChild: true,
-      agentName: "github-expert",
+      agentName: "worker",
     });
     assert.equal(res.action, "block");
     if (res.action === "block") {
@@ -587,7 +587,7 @@ describe("checkExternalIssueRulesGate (#1776)", () => {
       cwd: repoDir,
       sessionId: "sess-1",
       isSubagentChild: true,
-      agentName: "github-expert",
+      agentName: "worker",
     });
     assert.equal(create.action, "allow");
   });
@@ -786,7 +786,7 @@ describe("checkExternalIssueRulesGate (#1776)", () => {
         cwd: repoDir,
         sessionId: "sess-same",
         isSubagentChild: true,
-        agentName: "github-expert",
+        agentName: "worker",
       });
       assert.equal(res.action, "allow", `expected allow for: ${command}`);
     }
@@ -798,7 +798,7 @@ describe("checkExternalIssueRulesGate (#1776)", () => {
       cwd: forkDir,
       sessionId: "sess-same-fork",
       isSubagentChild: true,
-      agentName: "github-expert",
+      agentName: "worker",
     });
     assert.equal(res.action, "allow");
   });
@@ -812,7 +812,7 @@ describe("checkExternalIssueRulesGate (#1776)", () => {
         cwd: sshRepoDir,
         sessionId: "sess-same-ssh",
         isSubagentChild: true,
-        agentName: "github-expert",
+        agentName: "worker",
       });
       assert.equal(res.action, "allow");
     } finally {

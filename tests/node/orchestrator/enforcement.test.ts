@@ -2348,7 +2348,7 @@ describe("git protection fast-path (#1194)", () => {
       assert.match(calls[0], /rev-parse --git-dir/);
 
       resetLog();
-      process.env.PI_AGENT_NAME = "git-expert";
+      delete process.env.PI_AGENT_NAME;
       assert.equal(await toolCall({ type: "tool_call", toolName: "bash", input: { command: 'git commit -m "feat: ok"' } }, mkCtx()), undefined);
       assert.equal(readCalls().filter((line) => line.includes("rev-parse --abbrev-ref HEAD")).length, 1);
     } finally {
@@ -2364,8 +2364,8 @@ describe("git protection fast-path (#1194)", () => {
         await toolCall({ type: "tool_call", toolName: "bash", input: { command: 'git add a.ts b.ts "file with spaces.ts"' } }, mkCtx()),
         undefined,
       );
-      assert.equal(readCalls().length, 2);
-      assert.match(readCalls()[1], /check-ignore --stdin -z/);
+      assert.equal(readCalls().length, 3);
+      assert.match(readCalls().at(-1)!, /check-ignore --stdin -z/);
 
       resetLog();
       const ignoredRes = await toolCall(
@@ -2374,7 +2374,7 @@ describe("git protection fast-path (#1194)", () => {
       );
       assert.equal(ignoredRes?.block, true);
       assert.match(ignoredRes?.reason ?? "", /ignored with spaces\.log/);
-      assert.equal(readCalls().length, 2);
+      assert.equal(readCalls().length, 3);
 
       resetLog();
       const outside = join(tmpdir(), "nonexistent-outside-repo-path.txt");

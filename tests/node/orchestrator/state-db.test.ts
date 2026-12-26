@@ -405,7 +405,7 @@ describe("state-db: review-state fail-closed resilience, bash commit-gate, concu
     assert.deepEqual(JSON.parse(out), { commit: false });
   });
 
-  it("blocks bash tampering/evasions against state.db & marker while allowing ordinary/read-only commands, and exposes review_status to git-expert", async () => {
+  it("blocks bash tampering/evasions against state.db & marker while allowing ordinary/read-only commands", async () => {
     const cwd = trackTempDir("state-db-bash-guard-");
     mkdirSync(join(cwd, ".pi"), { recursive: true });
     writeFileSync(join(cwd, ".pi", "pi-config-settings.json"), JSON.stringify({ review_loop_enforcement: true }));
@@ -440,12 +440,6 @@ describe("state-db: review-state fail-closed resilience, bash commit-gate, concu
       const dec = await evaluateBashPolicy({ command, cwd, hasTimeout: false, inContainer: false, isSubagentChild: false, ui: null });
       assert.notEqual(dec.action, "block", `must allow: ${command}`);
     }
-
-    const repoRoot = join(import.meta.dirname, "../../..");
-    const gitExpert = discoverAgents(repoRoot, "both").agents.find((a) => a.name === "git-expert")!;
-    const spec = buildSubagentChildSpec({ mode: "sync", agentName: "git-expert", agent: gitExpert, task: "Commit", cwd: repoRoot, persistSession: false });
-    const toolsIdx = spec.args.indexOf("--tools");
-    assert.ok((spec.args[toolsIdx + 1] ?? "").split(",").includes("review_status"));
   });
 
   it("serializes concurrent multi-process WAL writes and keeps review-tracked marker consistent", async () => {
@@ -668,7 +662,7 @@ describe("state-db: review-state fail-closed resilience, bash commit-gate, concu
         () => {
           const childSpec = buildSubagentChildSpec({
             mode: "sync",
-            agentName: "git-expert",
+            agentName: "docs-fetcher",
             agent: { systemPrompt: "" },
             task: "check status",
             cwd: podmanRepo,

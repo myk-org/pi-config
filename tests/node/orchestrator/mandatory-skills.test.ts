@@ -867,11 +867,11 @@ describe("registerMandatorySkills", () => {
     registerParent(pi);
 
     for (const input of [
-      { agent: "github-expert", task: "Run gh pr create --title 'x'" },
-      { agent: "github-expert", tasks: [{ task: "inspect" }, { task: "gh pr merge 1" }] },
-      { agent: "git-expert", chain: [{ task: "git push origin main" }] },
-      { agent: "github-expert", task: "Please use glab mr update 2 --title x" },
-      { agent: "github-expert", task: "Open a pull request for these changes" },
+      { agent: "worker", task: "Run gh pr create --title 'x'" },
+      { agent: "worker", tasks: [{ task: "inspect" }, { task: "gh pr merge 1" }] },
+      { agent: "worker", chain: [{ task: "git push origin main" }] },
+      { agent: "worker", task: "Please use glab mr update 2 --title x" },
+      { agent: "worker", task: "Open a pull request for these changes" },
     ]) {
       const res = emit("tool_call", { toolName: "subagent", toolCallId: "tc-pr-sub-block", input }, { cwd });
       assert.equal(res?.block, true, `expected pr-mode subagent block: ${JSON.stringify(input)}`);
@@ -886,10 +886,10 @@ describe("registerMandatorySkills", () => {
 
     for (const input of [
       { agent: "worker", task: "inspect module and run tests" },
-      { agent: "github-expert", task: "review the PR and summarize findings" },
-      { agent: "git-expert", task: "check git status and log" },
-      { agent: "github-expert", task: "do not run git push" },
-      { agent: "github-expert", task: "gh pr merge --help" },
+      { agent: "worker", task: "review the PR and summarize findings" },
+      { agent: "worker", task: "check git status and log" },
+      { agent: "worker", task: "do not run git push" },
+      { agent: "worker", task: "gh pr merge --help" },
       { agent: "worker", chain: [{ task: "Run {previous}" }] },
       { agent: "worker", tasks: [{ task: "run lint" }], chain: [{ task: "run typecheck" }] },
     ]) {
@@ -904,7 +904,7 @@ describe("registerMandatorySkills", () => {
     const { pi, emit } = createMockPi(() => [makeSkillCommand("pr-workflow", skillPath)]);
     registerParent(pi);
 
-    const input = { agent: "github-expert", task: "Run gh pr create --title 'x'" };
+    const input = { agent: "worker", task: "Run gh pr create --title 'x'" };
     assert.equal(
       emit("tool_call", { toolName: "subagent", toolCallId: "tc-pr-sub-before", input }, { cwd })?.block,
       true,

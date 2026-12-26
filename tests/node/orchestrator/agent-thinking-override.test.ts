@@ -238,11 +238,11 @@ describe("buildSubagentChildSpec thinking emission and fallback", () => {
   }
 
   it("emits --thinking for sync subagent when supported by target model", () => {
-    writeSettings({ agent_overrides: { "git-expert": { thinking: "low" } } });
+    writeSettings({ agent_overrides: { "docs-fetcher": { thinking: "low" } } });
     const targetModel = makeModel({ id: "gemini-2.5-pro", provider: "google", reasoning: true });
     const spec = buildSubagentChildSpec({
       mode: "sync",
-      agentName: "git-expert",
+      agentName: "docs-fetcher",
       agent: { systemPrompt: "Git helper" },
       task: "commit",
       cwd,
@@ -607,7 +607,7 @@ describe("settings_set agent_overrides thinking", () => {
   it("persists thinking field inside JSON-encoded agent_overrides", async () => {
     const tools = createToolHarness();
     const overrides = {
-      "git-expert": { provider: "google", model: "gemini-2.5-flash", thinking: "low" as ThinkingLevel },
+      "docs-fetcher": { provider: "google", model: "gemini-2.5-flash", thinking: "low" as ThinkingLevel },
       "custom-agent": { thinking: null },
     };
     const res = await tools.get("settings_set").execute(

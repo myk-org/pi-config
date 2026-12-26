@@ -635,7 +635,7 @@ describe("question viewport approval UX (#1931)", () => {
 
   it("shows full subagent dangerous command above the fold at 30 rows", () => {
     const prompt = [
-      "[Subagent: git-expert · async · /repo]",
+      "[Subagent: docs-fetcher · async · /repo]",
       "⚠️ Dangerous statement (of the full command):",
       "```sh",
       "git -C .worktrees/feat-issue-1895-remote-machines reset --hard HEAD",
@@ -728,7 +728,7 @@ describe("question viewport approval UX (#1931)", () => {
         sessionId: "sess-1936",
         inContainer: false,
         isSubagentChild: true,
-        agentName: "git-expert",
+        agentName: "docs-fetcher",
         ui: {
           select: async (title, opts) => {
             promptTitle = title;
@@ -742,7 +742,7 @@ describe("question viewport approval UX (#1931)", () => {
       assert.ok(promptTitle.length > 0);
       assert.equal(options.length, 5, `expected 5 options, got ${JSON.stringify(options)}`);
 
-      const subagentTitle = `[Subagent: git-expert · async · /repo]\n${promptTitle}`;
+      const subagentTitle = `[Subagent: docs-fetcher · async · /repo]\n${promptTitle}`;
       for (const rows of [24, 30, 40]) {
         const pi = fakePi();
         const ctx = fakeCtxWithRows(rows);
@@ -816,7 +816,7 @@ describe("question viewport approval UX (#1931)", () => {
         sessionId: "sess-1936",
         inContainer: false,
         isSubagentChild: true,
-        agentName: "git-expert",
+        agentName: "docs-fetcher",
         ui: {
           select: async (title, opts) => {
             promptTitle = title;
@@ -830,7 +830,7 @@ describe("question viewport approval UX (#1931)", () => {
       assert.equal(options.length, 5, `expected 5 options, got ${JSON.stringify(options)}`);
       assert.equal(promptTitle.split(cmd).length - 1, 1, promptTitle);
 
-      const subagentTitle = `[Subagent: git-expert · sync · /home/dev/git/pi-config]\n${promptTitle}`;
+      const subagentTitle = `[Subagent: docs-fetcher · sync · /home/dev/git/pi-config]\n${promptTitle}`;
       for (const width of [80, 100]) {
         const pi = fakePi();
         const ctx = fakeCtxWithRows(35);

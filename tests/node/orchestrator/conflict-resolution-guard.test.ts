@@ -1,5 +1,5 @@
 /**
- * git-expert must not resolve conflicts: enforcement blocks the write commands
+ * The orchestrator must not resolve conflicts: enforcement blocks the write commands
  * while the index has unmerged entries, and points the caller at conflict-resolver.
  * Run with: npx tsx --test tests/node/orchestrator/conflict-resolution-guard.test.ts
  */
@@ -153,9 +153,9 @@ describe("conflict-resolution guard", () => {
     }
   });
 
-  it("lets git-expert only look with the conflicts tool", async () => {
+  it("lets the orchestrator only look with the conflicts tool", async () => {
     const tool = "uvx myk-pi-tools@latest conflicts";
-    const action = async (command: string, agentName = "git-expert") =>
+    const action = async (command: string, agentName = "") =>
       (await evaluateBashPolicy({ command, cwd: "/home/dev/project", agentName })).action;
     for (const command of [
       `${tool} union a.txt`,
@@ -175,7 +175,7 @@ describe("conflict-resolution guard", () => {
 
   it("sees a resolution command behind the rtk prefix", () => {
     // Every bash call arrives as `rtk <cmd>`; the conflict handoff must still
-    // see the staging it forbids git-expert from doing (Qodo, PR #996).
+    // see the staging it forbids the orchestrator (Qodo, PR #996).
     assert.equal(isConflictResolutionCommand("rtk git add conflicted.txt"), true);
     assert.equal(isConflictResolutionCommand("rtk -v git restore --ours f"), true);
     // A git argument to another program is still not a command.
@@ -246,8 +246,8 @@ describe("conflict-resolution guard", () => {
     gitIn(root, ["commit", "-qm", "clean"]);
     conflictedRepo(join(root, "conflicted"));
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("bash -c 'cd conflicted && git add a.txt'", root);
     assert.equal(result?.block, true);
     assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
@@ -267,8 +267,8 @@ describe("conflict-resolution guard", () => {
     conflictedRepo(root);
     mkdirSync(join(root, "sub"));
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const relative = await run("git add ../a.txt", join(root, "sub"));
     assert.equal(relative?.block, true);
     assert.match(relative!.reason, /Unresolved conflicts in .*a\.txt/);
@@ -355,6 +355,14 @@ describe("conflict-resolution guard", () => {
     assert.ok(dirs("git -C- add a.txt").includes("/root/-"));
     // `env -C` moves git without a shell cd.
     assert.ok(dirs("env -C /conflicted git add a.txt").includes("/conflicted"));
+    for (const command of [
+      'env -C "/conflicted" git add a.txt', "sudo env -C /conflicted git add a.txt", "sudo -u dev env --chdir='/conflicted' git add a.txt",
+      "sudo -D /conflicted git add a.txt", 'sudo --chdir="/conflicted" git add a.txt', "timeout 5 env -C /conflicted git add a.txt",
+      'bash -c "git -C /conflicted add a.txt"', "(env -C /conflicted git add a.txt)",
+    ]) assert.ok(dirs(command).includes("/conflicted"), command);
+    for (const command of ['env -C "$DIR" git add a.txt', 'sudo -D "$DIR" git add a.txt']) {
+      assert.match(conflictCandidateDirs(command, "/root").dynamicPath ?? "", /env/, command);
+    }
   });
 
   it("takes HOME from the command rather than from this process", () => {
@@ -389,8 +397,8 @@ describe("conflict-resolution guard", () => {
     gitIn(root, ["add", "a.txt"]);
     gitIn(root, ["-c", "user.email=t@e", "-c", "user.name=t", "commit", "-q", "-m", "mine"]);
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("git merge other && git add a.txt", root);
     assert.equal(result?.block, true);
     assert.match(result!.reason, /starts a merge/);
@@ -670,47 +678,62 @@ describe("conflict-resolution guard", () => {
     }
   });
 
+  it("classifies a substitution inside a quoted directory argument", () => {
+    for (const command of ['echo -D "$(git add a.txt)"', 'git -C "$(git add a.txt)" status', 'cd "`git add a.txt`"']) {
+      assert.equal(isConflictResolutionCommand(command), true, command);
+    }
+    assert.equal(isConflictResolutionCommand('git -C "$(git rev-parse --show-toplevel)" status'), false);
+  });
+
   it("keeps a quoted git -C value parseable", () => {
     assert.equal(isConflictResolutionCommand('git -C "repo" add a.txt'), true);
   });
 
-  it("blocks git-expert from staging a resolution", async () => {
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+  it("blocks the orchestrator from staging a resolution", async () => {
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("git add a.txt");
     assert.equal(result?.block, true);
   });
 
+  it("sees a git command whose name is written with quotes", async () => {
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
+    for (const command of ["g'i't add a.txt", "gi\\t checkout --theirs a.txt", 'myk-pi-tools conf""licts union a.txt']) {
+      assert.equal((await run(command))?.block, true, command);
+    }
+  });
+
   it("names the conflict-resolver agent in the block message", async () => {
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("git add a.txt");
     assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
     assert.match(result!.reason, /conflict-resolver/);
   });
 
   it("blocks a conflicting deletion instead of letting git rm stage it", async () => {
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("git rm a.txt");
     assert.equal(result?.block, true);
   });
 
-  it("lets git-expert read the conflicted tree", async () => {
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+  it("lets the orchestrator read the conflicted tree", async () => {
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     assert.equal((await run("git status"))?.block, undefined);
   });
 
-  it("lets git-expert abort the operation", async () => {
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+  it("lets the orchestrator abort the operation", async () => {
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     assert.equal((await run("git merge --abort"))?.block, undefined);
   });
 
   it("does not fire without an in-progress conflict", async () => {
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     assert.equal((await run("git add a.txt", clean))?.block, undefined);
   });
 
@@ -720,8 +743,8 @@ describe("conflict-resolution guard", () => {
     mkdirSync(join(root, ".worktrees"));
     conflictedRepo(join(root, ".worktrees", "conflicted"));
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run(`(cd .worktrees/conflicted && git add a.txt)`, root);
     assert.equal(result?.block, true);
     assert.match(result!.reason, /conflict-resolver/);
@@ -737,8 +760,8 @@ describe("conflict-resolution guard", () => {
     gitIn(root, ["commit", "-qm", "clean"]);
     writeFileSync(join(root, ".git", "index"), "not an index");
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("git add keep.txt", root);
     assert.equal(result?.block, true);
     assert.match(result!.reason, /conflict state is unknown/);
@@ -753,8 +776,8 @@ describe("conflict-resolution guard", () => {
     gitIn(root, ["commit", "-qm", "clean"]);
     conflictedRepo(join(root, "conflicted repo"));
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("git -C conflicted\\ repo add a.txt", root);
     assert.equal(result?.block, true);
     assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
@@ -776,8 +799,8 @@ describe("conflict-resolution guard", () => {
     gitIn(other, ["commit", "-qm", "clean"]);
     writeFileSync(join(other, ".git", "index"), "not an index");
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("git -C other add keep.txt", root);
     assert.equal(result?.block, true);
     assert.match(result!.reason, /Could not read the unmerged index/);
@@ -787,8 +810,8 @@ describe("conflict-resolution guard", () => {
   it("allows staging where there is no repository yet", async () => {
     // `git init && git add -A` has nothing to conflict with.
     const fresh = makeTempDir("conflict-fresh-");
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("git init -q && git add -A", fresh);
     assert.equal(result?.block, undefined);
     rmSync(fresh, { recursive: true, force: true });
@@ -802,8 +825,8 @@ describe("conflict-resolution guard", () => {
     gitIn(root, ["commit", "-qm", "clean"]);
     conflictedRepo(join(root, "conflicted"));
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("git -Cconflicted add a.txt", root);
     assert.equal(result?.block, true);
     assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
@@ -816,8 +839,8 @@ describe("conflict-resolution guard", () => {
     gitIn(join(root, "clean"), ["init", "-q", "-b", "main"]);
     conflictedRepo(join(root, "conflicted"));
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("git -C clean -C ../conflicted add a.txt", root);
     assert.equal(result?.block, true);
     assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
@@ -832,8 +855,8 @@ describe("conflict-resolution guard", () => {
     gitIn(join(root, "clean"), ["init", "-q", "-b", "main"]);
     conflictedRepo(join(root, "inner", "conflicted"));
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("cd inner && git -C conflicted add a.txt && cd ../clean", root);
     assert.equal(result?.block, true);
     assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
@@ -848,8 +871,8 @@ describe("conflict-resolution guard", () => {
     gitIn(root, ["commit", "-qm", "clean"]);
     conflictedRepo(join(root, "conflicted"));
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("cd -- conflicted && git add a.txt", root);
     assert.equal(result?.block, true);
     assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
@@ -864,8 +887,8 @@ describe("conflict-resolution guard", () => {
     gitIn(root, ["commit", "-qm", "clean"]);
     conflictedRepo(join(root, "conflicted"));
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("if cd conflicted; then git add a.txt; fi", root);
     assert.equal(result?.block, true);
     assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
@@ -879,8 +902,8 @@ describe("conflict-resolution guard", () => {
     gitIn(root, ["add", "keep.txt"]);
     gitIn(root, ["commit", "-qm", "clean"]);
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("GIT_DIR=/somewhere/.git git add a.txt", root);
     assert.equal(result?.block, true);
     assert.match(result!.reason, /selects the Git repository or index/);
@@ -903,8 +926,8 @@ describe("conflict-resolution guard", () => {
     gitIn(join(root, "clean"), ["init", "-q", "-b", "main"]);
     conflictedRepo(root);
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("cd clean && git add keep.txt", root);
     assert.equal(result?.block, undefined);
     rmSync(root, { recursive: true, force: true });
@@ -918,8 +941,8 @@ describe("conflict-resolution guard", () => {
     gitIn(root, ["add", "keep.txt"]);
     gitIn(root, ["commit", "-qm", "clean"]);
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("git add keep.txt && cd /tmp", root);
     assert.equal(result?.block, undefined);
     rmSync(root, { recursive: true, force: true });
@@ -934,8 +957,8 @@ describe("conflict-resolution guard", () => {
     gitIn(join(root, "clean"), ["init", "-q", "-b", "main"]);
     conflictedRepo(join(root, "clean", "conflicted"));
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("(cd clean && cd conflicted && git add a.txt)", root);
     assert.equal(result?.block, true);
     assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
@@ -948,8 +971,8 @@ describe("conflict-resolution guard", () => {
     gitIn(join(root, "clean"), ["init", "-q", "-b", "main"]);
     conflictedRepo(join(root, "conflicted"));
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("cd clean && git -C ../conflicted add a.txt", root);
     assert.equal(result?.block, true);
     assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
@@ -962,8 +985,8 @@ describe("conflict-resolution guard", () => {
     const root = makeTempDir("conflict-conditional-");
     conflictedRepo(join(root, "conflicted"));
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("cd conflicted || cd . && git add a.txt", root);
     assert.equal(result?.block, true);
     assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
@@ -982,8 +1005,8 @@ describe("conflict-resolution guard", () => {
       gitIn(root, ["commit", "-qm", "clean"]);
       conflictedRepo(home);
 
-      process.env.PI_AGENT_NAME = "git-expert";
-      process.env.PI_SUBAGENT_CHILD = "1";
+      delete process.env.PI_AGENT_NAME;
+      delete process.env.PI_SUBAGENT_CHILD;
       const result = await run("cd && git add a.txt", root);
       assert.equal(result?.block, true);
       assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
@@ -1001,8 +1024,8 @@ describe("conflict-resolution guard", () => {
     gitIn(join(root, "clean"), ["init", "-q", "-b", "main"]);
     conflictedRepo(root);
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("cd clean && cd - && git add a.txt", root);
     assert.equal(result?.block, true);
     assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
@@ -1016,8 +1039,8 @@ describe("conflict-resolution guard", () => {
     gitIn(join(root, "clean"), ["init", "-q", "-b", "main"]);
     conflictedRepo(root);
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("cd clean & git add a.txt", root);
     assert.equal(result?.block, true);
     assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
@@ -1031,8 +1054,8 @@ describe("conflict-resolution guard", () => {
     gitIn(join(root, "clean"), ["init", "-q", "-b", "main"]);
     conflictedRepo(root);
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("false && cd clean; git add a.txt", root);
     assert.equal(result?.block, true);
     assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
@@ -1046,8 +1069,8 @@ describe("conflict-resolution guard", () => {
     gitIn(join(root, "clean"), ["init", "-q", "-b", "main"]);
     conflictedRepo(root);
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("(cd clean); (git add a.txt)", root);
     assert.equal(result?.block, true);
     assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
@@ -1062,8 +1085,8 @@ describe("conflict-resolution guard", () => {
     gitIn(join(root, "clean"), ["init", "-q", "-b", "main"]);
     conflictedRepo(root);
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("(cd clean) && git add a.txt", root);
     assert.equal(result?.block, true);
     assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
@@ -1076,8 +1099,8 @@ describe("conflict-resolution guard", () => {
     gitIn(join(root, "clean"), ["init", "-q", "-b", "main"]);
     conflictedRepo(join(root, "conflicted"));
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("cd clean && git status && cd ../conflicted && git add a.txt", root);
     assert.equal(result?.block, true);
     assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
@@ -1090,8 +1113,8 @@ describe("conflict-resolution guard", () => {
     mkdirSync(join(root, "clean"));
     conflictedRepo(join(root, "work tree"));
 
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run('(cd "work tree" && git add a.txt)', root);
     assert.equal(result?.block, true);
     assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
@@ -1139,19 +1162,26 @@ describe("conflict-resolution guard", () => {
   });
 
   it("blocks a resolution hidden inside a nested shell", async () => {
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("bash -c 'git add a.txt'");
     assert.equal(result?.block, true);
     assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
   });
 
   it("blocks a resolution hidden in a command substitution", async () => {
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
     const result = await run('printf %s "$(git add a.txt)"');
     assert.equal(result?.block, true);
     assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
+  });
+
+  it("does not block nested commands without git, or a path it cannot read without saying how to go on", async () => {
+    let nested = "date";
+    for (let i = 0; i < 7; i++) nested = `echo $(echo ${nested})`;
+    assert.equal((await run(nested))?.block, undefined);
+    assert.match((await run('git -C "$DIR" add a.txt'))!.reason, /literal path/);
   });
 
   it("lets conflict-resolver stage its own resolution", async () => {

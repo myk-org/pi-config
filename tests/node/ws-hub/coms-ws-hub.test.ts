@@ -657,7 +657,7 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
     await nextWelcome(parentClient);
 
     const issued = await parentClient.rpc<{ confirmToken: string; tokenId: string }>("confirm", "issue_token", {
-      agentName: "git-expert",
+      agentName: "docs-fetcher",
       mode: "async",
       cwd: "/tmp/parent",
     });
@@ -672,7 +672,7 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
 
     assert.equal(await childUi.select("Allow git push?", ["Allow once", "Deny"]), "Allow once");
     await childUi.notify("Pushed branch", "info");
-    assert.ok(notifications.some((n) => n.includes("git-expert") && n.includes("Pushed branch")));
+    assert.ok(notifications.some((n) => n.includes("docs-fetcher") && n.includes("Pushed branch")));
   });
 
   it("fails closed when confirm.request uses an invalid token", async () => {
@@ -703,7 +703,7 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
     await nextWelcome(parentClient);
 
     const issued = await parentClient.rpc<{ confirmToken: string; tokenId: string }>("confirm", "issue_token", {
-      agentName: "git-expert",
+      agentName: "docs-fetcher",
       mode: "async",
       cwd: "/tmp/parent",
     });

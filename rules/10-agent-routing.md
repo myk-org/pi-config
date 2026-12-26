@@ -6,8 +6,13 @@ Route by **intent**, not tool (e.g. running Python tests → `test-runner`, writ
 **Make small changes yourself** when `edit` is allowed and you already know the code: an agent has to read it all again. Delegate large or separate work, and
 work with a lot of output that you do not need to see.
 
-**Run ordinary `git` and `gh` commands yourself** (status, add, commit, push, branch, worktree, view or create a PR or issue). Delegate them only when the work
-needs many steps or a lot of output that you do not need to see.
+**Run `git` and `gh` yourself:** there is no agent for them, and other agents cannot commit or push. Limit long output (`--json`, `--jq`, `| tail`), or give the
+reading of large logs or many PRs to `worker`.
+
+- Stage each file by name. Pass a commit message with `git commit -F - <<'EOF'`: `type(scope): what changes`, then why, when it is not obvious.
+- Create a PR only after the tests have passed.
+- Code adds the sign-off, the commit trailer and the signature of PRs, issues and comments that the settings ask for. Never add them yourself.
+- When code blocks a command, follow its message; never look for a way around it.
 
 | Domain / Intent | Agent |
 | --- | --- |
@@ -20,9 +25,7 @@ needs many steps or a lot of output that you do not need to see.
 | Docker | `docker-expert` |
 | Kubernetes / OpenShift | `kubernetes-expert` |
 | Jenkins / CI / Groovy | `jenkins-expert` |
-| Long or unusual Git work (history repair, many branches) | `git-expert` |
-| Git merge/rebase/cherry-pick conflicts *(`git-expert` is blocked from these)* | `conflict-resolver` |
-| Long GitHub work (many PRs or issues, large logs) | `github-expert` |
+| Git merge/rebase/cherry-pick conflicts *(enforced: you cannot stage them yourself)* | `conflict-resolver` |
 | Running existing tests / analyzing failures | `test-runner` *(enforced when it has its own model)* |
 | Creating or modifying automated unit/integration tests | `test-automator` |
 | Creating real E2E test plans (positive, negative, security, UI/UX, API, CLI) | `e2e-test-planner` |
