@@ -11,7 +11,7 @@ keywords: ["coms", "peer*", "spawn*"]
 | Action | How |
 | --- | --- |
 | Spawn a peer | Call `coms_peer_spawn` (`cname`, `purpose`, optional `project`, `cwd`, `model`). Call `list_models` first for `provider/model-id` (bare `model-id` inherits caller's provider). Never pre-check or self-cap — when you need a peer, call `coms_peer_spawn` directly; the runtime enforces `coms_max_concurrent_peers` in code, tags this session as waiting when full, and automatically notifies this session when a slot frees up. Registers in ~20–30s (`podman exec -it <container> bash` opens a shell inside containerized peers). |
-| Provision extra files into a Podman peer | Podman peers clone git cleanly. For extra untracked/gitignored workspace files, use `cp -a <host-src> <peer-workspace>/<rel-dest>` (bind-mounted `:rw`, keep gitignored); outside the workspace use `podman cp <host-src> <container>:<dest>`. Never copy host secrets (`~/.ssh`, `~/.aws`, `.env`, keys) unasked. |
+| Provision extra files into a Podman peer | Podman peers clone git cleanly. For extra untracked/gitignored workspace files, use `cp -a <host-src> <peer-workspace>/<rel-dest>` (bind-mounted `:rw`, keep gitignored); outside the workspace use `podman cp <host-src> <container>:<dest>`. |
 | List / stop peers | `coms_peers` (pass `project: "*"` for all projects); `coms_peer_kill` with `name` (or `all: true`). Scrub `__PI_CONFIG_SESSION_ID` if launching a manual peer. |
 
 ## Queue Management

@@ -3,6 +3,8 @@ set -euo pipefail
 
 # Enforce RTK telemetry opt-out inside containerized peers (covers cached images too)
 export RTK_TELEMETRY_DISABLED=1
+# The image has no other locale, and without one programs do not read UTF-8.
+export LANG=C.UTF-8
 
 # Reap any background child jobs if signaled during container setup before `exec node`
 _cleanup_setup() {
@@ -180,6 +182,11 @@ fi
 git status --porcelain=v1 -b >/dev/null 2>&1 &
 wait "$!" || true
 
+# The gpg agent of the host, at the place where gpg looks for it.
+if [ -S /opt/gpg-agent.sock ] && [ -d /run/user/1000 ]; then
+  mkdir -p -m 700 /run/user/1000/gnupg && ln -sf /opt/gpg-agent.sock /run/user/1000/gnupg/S.gpg-agent || true
+fi
+
 # 2c. The user's ChatGPT login for `codex`. Only the file keeps it, not the environment of Pi and its tools.
 if [ -n "${PI_PEER_CODEX_LOGIN:-}" ]; then
   if ! (umask 077 && mkdir -p "$PEER_HOME/.codex" && printf '%s' "$PI_PEER_CODEX_LOGIN" | base64 -d > "$PEER_HOME/.codex/auth.json"); then
@@ -193,7 +200,7 @@ if [ "${PI_PEER_ENTRYPOINT_SETUP_ONLY:-}" = "1" ]; then
   exit 0
 fi
 
-# 3. Configure git HTTPS auth via gh if a GitHub token is provided (zero ~/.ssh, never print token)
+# 3. Configure git HTTPS auth via gh if a GitHub token is provided (never print token)
 if [ -n "${GITHUB_TOKEN:-${GH_TOKEN:-}}" ]; then
   gh auth setup-git >/dev/null 2>&1 &
   if ! wait "$!"; then

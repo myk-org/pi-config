@@ -222,8 +222,6 @@ describe("Host-agnostic Podman run argv builder", () => {
     memory: "4g",
     piConfigDir: "/opt/host/pi-orchestrator-config",
     agentDir: "/tmp/peer-agent-dir",
-    hostAuthJsonPath: "/tmp/host-agent/auth.json",
-    hostModelsJsonPath: "/tmp/host-agent/models.json",
     entrypointPath: "/opt/host/scripts/podman-peer-entrypoint.sh",
     gitconfigSeedPath: "/tmp/peer-sandbox/gitconfig.seed",
     workspacePath: "/tmp/peer-sandbox/workspace",
@@ -274,17 +272,15 @@ describe("Host-agnostic Podman run argv builder", () => {
     assert.ok(argv.includes(`PI_COMS_CONTAINER_NAME=${expectedContainer}`));
     assert.ok(argv.includes("GITHUB_TOKEN"));
     for (const arg of argv) {
-      assert.equal(arg.includes(".ssh"), false);
       assert.equal(arg.includes("ghp_secret_value"), false);
     }
 
     const base = resolveSandboxBaseDir("/tmp/fake-home");
     assert.equal(base, path.join("/tmp/fake-home", ".pi", "sandboxes"));
 
-    const selinuxArgv = buildPodmanRunArgs({ ...baseRunOpts, selinuxEnforcing: true, hostAuthJsonPath: null });
+    const selinuxArgv = buildPodmanRunArgs({ ...baseRunOpts, selinuxEnforcing: true });
     const secIdx = selinuxArgv.indexOf("--security-opt");
     assert.equal(selinuxArgv[secIdx + 1], "label=disable");
-    assert.equal(selinuxArgv.some((a) => a.includes("auth.json")), false);
     for (const arg of selinuxArgv) {
       assert.doesNotMatch(arg, /:[zZ](?:,|$)/);
     }

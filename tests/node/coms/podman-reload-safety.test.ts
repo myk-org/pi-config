@@ -96,8 +96,6 @@ describe("Podman TS/MJS parity & plain-Node compatibility (#1568)", () => {
       assert.equal(tsHelpers[k], mjsHelpers[k], `constant mismatch: ${k}`);
     }
     assert.deepEqual([...tsHelpers.BUNDLED_CONTAINER_PACKAGES].sort(), [...mjsHelpers.BUNDLED_CONTAINER_PACKAGES].sort());
-    assert.deepEqual(tsHelpers.DEFAULT_PASSTHROUGH_ENV_KEYS, mjsHelpers.DEFAULT_PASSTHROUGH_ENV_KEYS);
-    assert.deepEqual(tsHelpers.PROVIDER_ENV_PASSTHROUGH_MAP, mjsHelpers.PROVIDER_ENV_PASSTHROUGH_MAP);
     // Single-source-of-truth behavioral parity (#1958): both local (podman-peer-image.mjs) and remote
     // (podman-peer-helpers.ts / coms-peers.ts) load extensions/shared/podman-peer-spec.cjs.
     const sampleRunOpts = {
@@ -127,14 +125,6 @@ describe("Podman TS/MJS parity & plain-Node compatibility (#1568)", () => {
     for (const tok of ["google", "gemini-4-neon", "-bad", "has space", "", null]) {
       assert.equal(tsHelpers.isValidPeerModelToken(tok), mjsHelpers.isValidPeerModelToken(tok));
     }
-    assert.deepEqual(
-      tsHelpers.resolveProviderPassthroughEnvKeys("google"),
-      mjsHelpers.resolveProviderPassthroughEnvKeys("google"),
-    );
-    assert.deepEqual(
-      tsHelpers.resolveProviderPassthroughEnvKeys("amazon-bedrock"),
-      mjsHelpers.resolveProviderPassthroughEnvKeys("amazon-bedrock"),
-    );
     assert.equal(
       tsHelpers.formatGitconfigSeed({ name: "Ada", email: "ada@example.com" }, { hostGlobalGitignorePath: "/opt/gitignore.global" }),
       mjsHelpers.formatGitconfigSeed({ name: "Ada", email: "ada@example.com" }, { hostGlobalGitignorePath: "/opt/gitignore.global" }),

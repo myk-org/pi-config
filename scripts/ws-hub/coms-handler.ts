@@ -19,6 +19,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { createLogger } from "../../extensions/shared/logger.ts";
 import { getSetting, isRemoteMachinesEnabled } from "../../extensions/orchestrator/project-settings.ts";
+import type { MemoryChange } from "../../extensions/orchestrator/memory-share.ts";
 import { ALLOWLIST_SETTING_KEYS } from "../../extensions/orchestrator/settings-authority.ts";
 import {
   buildOrderedSpawnCandidates,
@@ -2765,6 +2766,33 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
         } catch (err: any) {
           sendJson(res, 400, { ok: false, error: err?.message ?? String(err), code: err?.code ?? "invalid_params" });
         }
+        return true;
+      }
+
+      if (method === "POST" && url.pathname === "/api/coms/memory") {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error });
+          return true;
+        }
+        const name = sanitizeCoordinationText(bodyRes.data.name, 64);
+        const project = sanitizeCoordinationText(bodyRes.data.project, 128) || "default";
+        const record = supervisionRecords.get(`${project}::${name}`);
+        // Only a remote peer, and only for the project it was started from.
+        if (ctx.token?.role !== "peer" || !record?.sourceCwd || ctx.token.label !== `remote-rex:${record.machine}:${name}@${project}`) {
+          sendJson(res, 403, { error: "Memory changes are accepted only from the remote peer they belong to" });
+          return true;
+        }
+        const change = bodyRes.data.change as MemoryChange | undefined;
+        const fields = change?.op === "add" ? change.input : change;
+        if (!change || typeof fields?.text !== "string" || typeof fields?.category !== "string") {
+          sendJson(res, 400, { ok: false, error: "change needs a text and a category" });
+          return true;
+        }
+        const { applyMemoryChange } = await import("../../extensions/orchestrator/memory-store.ts");
+        const applied = await applyMemoryChange(record.sourceCwd, change);
+        log.info("remote_peer_memory_change", { name, project, op: change.op, applied });
+        sendJson(res, 200, { ok: true, applied });
         return true;
       }
 

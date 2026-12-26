@@ -45,19 +45,4 @@ describe("peer container", () => {
     assert.deepEqual([args.includes("CLAUDE_CODE_OAUTH_TOKEN"), args.join(" ").includes("fake-token")], [true, false]);
   });
 
-  it("gets the provider without the SDK's own copies of claude", () => {
-    const root = makeTempDir("claude-agent-");
-    const hostAgentDir = path.join(root, "agent");
-    const modules = path.join(hostAgentDir, "npm", "node_modules");
-    const addPackage = (name: string, manifest: object) => {
-      fs.mkdirSync(path.join(modules, name), { recursive: true });
-      fs.writeFileSync(path.join(modules, name, "package.json"), JSON.stringify({ name, version: "1.0.0", ...manifest }));
-    };
-    addPackage("@myk-org/pi-claude-sdk", { dependencies: { "@anthropic-ai/claude-agent-sdk": "*" } });
-    addPackage("@anthropic-ai/claude-agent-sdk", { optionalDependencies: { "@anthropic-ai/claude-agent-sdk-linux-x64": "*" } });
-    addPackage("@anthropic-ai/claude-agent-sdk-linux-x64", {});
-    fs.writeFileSync(path.join(hostAgentDir, "settings.json"), JSON.stringify({ packages: ["npm:@myk-org/pi-claude-sdk"] }));
-    const { hostPackageMounts } = prepareSandboxAgentDir({ sandboxDir: path.join(root, "sandbox"), hostAgentDir, homeDir: root });
-    assert.deepEqual(fs.readdirSync(path.join(hostPackageMounts[0]!.hostPath, "node_modules", "@anthropic-ai")), ["claude-agent-sdk"]);
-  });
 });

@@ -18,9 +18,6 @@ import {
 } from "../../../extensions/orchestrator/project-settings.ts";
 import {
   buildPodmanRunArgs,
-  GLOBAL_PI_EXCLUDED_DIRS,
-  isAllowedGlobalPiContainerMountPath,
-  isExcludedGlobalPiFileName,
   isExcludedProjectPiDirName,
   isExcludedProjectPiFileName,
   isMountableHostMemoryDir,
@@ -89,190 +86,6 @@ afterEach(() => {
   setGlobalSettingsPath(null);
   clearSettingsCache();
   while (tempDirs.length > 0) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
-});
-
-describe("Global ~/.pi/ static mirroring (#1606)", () => {
-  it("stages static global configs :ro without :Z/:z, cleans stale placeholders, and safely replaces hostile placeholders", () => {
-    const fakeHome = makeTempDir("pi-home-global-");
-    const hostPiDir = path.join(fakeHome, ".pi");
-    const hostAgentDir = path.join(hostPiDir, "agent");
-    const sandboxDir = makeTempDir("pi-sb-global-");
-    const outsideTarget = path.join(makeTempDir("pi-outside-"), "must-not-create.txt");
-    fs.mkdirSync(path.join(hostAgentDir, "extensions", "sub-ext", "cache"), { recursive: true });
-    fs.mkdirSync(path.join(hostPiDir, "skills", "global-skill"), { recursive: true });
-    fs.mkdirSync(path.join(hostAgentDir, "rules"), { recursive: true });
-    fs.mkdirSync(path.join(hostAgentDir, "themes"), { recursive: true });
-
-    fs.writeFileSync(path.join(hostPiDir, "pi-config-settings.json"), JSON.stringify({ dco: true }));
-    fs.writeFileSync(path.join(hostPiDir, "pi-config-settings.jsonc"), '{"dco": true}\n');
-    fs.writeFileSync(path.join(hostPiDir, "web-search.json"), JSON.stringify({ provider: "exa" }));
-    fs.writeFileSync(path.join(hostAgentDir, "mcp.json"), JSON.stringify({ mcpServers: { demo: { command: "demo" } } }));
-    fs.writeFileSync(path.join(hostAgentDir, "secrets.jsonc"), '{"patterns":["TOKEN_.*"]}\n');
-    fs.writeFileSync(path.join(hostPiDir, "skills", "global-skill", "SKILL.md"), "# Global\n");
-    fs.writeFileSync(path.join(hostAgentDir, "rules", "75-user-rule.md"), "# Rule\n");
-    fs.writeFileSync(path.join(hostAgentDir, "themes", "midnight.json"), "{}");
-    fs.writeFileSync(path.join(hostAgentDir, "extensions", "gortex.json"), JSON.stringify({ enabled: true }));
-    fs.writeFileSync(path.join(hostAgentDir, "extensions", "custom.jsonc"), '{"mode":"fast"}\n');
-    fs.writeFileSync(path.join(hostAgentDir, "extensions", "local-ext.ts"), "export default () => {};\n");
-    fs.writeFileSync(path.join(hostAgentDir, "extensions", "sub-ext", "cache", "index.ts"), "// cache\n");
-    fs.writeFileSync(path.join(hostAgentDir, "AGENTS.md"), "# Mine\n");
-
-    // Pre-plant hostile peer dir & dangling symlink at placeholder locations
-    const agentDir = path.join(sandboxDir, "agent-dir");
-    fs.mkdirSync(path.join(agentDir, "mcp.json"), { recursive: true });
-    fs.mkdirSync(path.join(agentDir, "extensions"), { recursive: true });
-    fs.symlinkSync(outsideTarget, path.join(agentDir, "extensions", "gortex.json"));
-
-    const { logger } = makeSilentLogger();
-    const res = prepareSandboxAgentDir({ sandboxDir, hostAgentDir, homeDir: fakeHome, logger });
-    const byContainer = new Map(res.hostGlobalPiMounts.map((m) => [m.containerPath, m.hostPath]));
-
-    for (const [cp, expected] of [
-      ["/home/peer/.pi/pi-config-settings.json", JSON.stringify({ dco: true })],
-      ["/home/peer/.pi/pi-config-settings.jsonc", '{"dco": true}\n'],
-      ["/home/peer/.pi/web-search.json", JSON.stringify({ provider: "exa" })],
-      ["/home/peer/.pi/agent/mcp.json", JSON.stringify({ mcpServers: { demo: { command: "demo" } } })],
-      ["/home/peer/.pi/agent/secrets.jsonc", '{"patterns":["TOKEN_.*"]}\n'],
-      ["/home/peer/.pi/agent/extensions/gortex.json", JSON.stringify({ enabled: true })],
-      ["/home/peer/.pi/agent/extensions/custom.jsonc", '{"mode":"fast"}\n'],
-      ["/home/peer/.pi/agent/extensions/local-ext.ts", "export default () => {};\n"],
-      ["/home/peer/.pi/agent/AGENTS.md", "# Mine\n"],
-    ] as const) {
-      const hostSrc = byContainer.get(cp);
-      assert.ok(hostSrc, `missing mount for ${cp}`);
-      assert.equal(fs.readFileSync(hostSrc, "utf8"), expected, `staged content mismatch for ${cp}`);
-    }
-    assert.equal(fs.readFileSync(path.join(byContainer.get("/home/peer/.pi/skills")!, "global-skill", "SKILL.md"), "utf8"), "# Global\n");
-    assert.equal(fs.readFileSync(path.join(byContainer.get("/home/peer/.pi/agent/rules")!, "75-user-rule.md"), "utf8"), "# Rule\n");
-    assert.equal(byContainer.has("/home/peer/.pi/agent/themes"), false);
-    // A peer has the extensions and instructions of the user's own Pi.
-    assert.equal(fs.readFileSync(path.join(byContainer.get("/home/peer/.pi/agent/extensions/sub-ext")!, "cache", "index.ts"), "utf8"), "// cache\n");
-    assert.equal(fs.lstatSync(path.join(res.agentDir, "mcp.json")).isFile(), true);
-    assert.equal(fs.lstatSync(path.join(res.agentDir, "extensions", "gortex.json")).isSymbolicLink(), false);
-    assert.equal(fs.existsSync(outsideTarget), false);
-
-    const argv = buildPodmanRunArgs({ ...BASE_RUN_OPTS, agentDir: res.agentDir, hostGlobalPiMounts: res.hostGlobalPiMounts });
-    for (const m of res.hostGlobalPiMounts) assert.ok(argv.includes(`${m.hostPath}:${m.containerPath}:ro`));
-    for (const arg of argv) assert.doesNotMatch(arg, /:[zZ](?:,|$)/);
-
-    // Deleting host files cleans stale placeholders on respawn
-    fs.unlinkSync(path.join(hostAgentDir, "mcp.json"));
-    fs.unlinkSync(path.join(hostAgentDir, "extensions", "gortex.json"));
-    const second = prepareSandboxAgentDir({ sandboxDir, hostAgentDir, homeDir: fakeHome, logger });
-    assert.equal(fs.existsSync(path.join(second.agentDir, "mcp.json")), false);
-    assert.equal(fs.existsSync(path.join(second.agentDir, "extensions", "gortex.json")), false);
-  });
-
-  it("excludes dynamic/secret/backup global entries, preserves skill bundle files, and filters unsafe mount specs", () => {
-    const fakeHome = makeTempDir("pi-home-excl-");
-    const hostPiDir = path.join(fakeHome, ".pi");
-    const hostAgentDir = path.join(hostPiDir, "agent");
-    const sandboxDir = makeTempDir("pi-sb-excl-");
-    fs.mkdirSync(path.join(hostAgentDir, "extensions"), { recursive: true });
-    fs.mkdirSync(path.join(hostAgentDir, "rules", "cache"), { recursive: true });
-    const skillDir = path.join(hostAgentDir, "skills", "bundle-skill");
-    fs.mkdirSync(path.join(skillDir, "cache"), { recursive: true });
-
-    for (const dir of GLOBAL_PI_EXCLUDED_DIRS) {
-      if (dir === ".git") continue;
-      fs.mkdirSync(path.join(hostPiDir, dir), { recursive: true });
-      fs.writeFileSync(path.join(hostPiDir, dir, "runtime.txt"), "secret");
-    }
-    for (const name of [".env", "discord.env", "discord-state.json", "daemon.log", "state.db", "state.sqlite-wal", "pi-config-settings.json.bak.1", ".approval-hmac-key"]) {
-      fs.writeFileSync(path.join(hostPiDir, name), "SENSITIVE");
-    }
-    fs.writeFileSync(path.join(hostAgentDir, "extensions", "discord-state.json"), "{}");
-    fs.writeFileSync(path.join(hostAgentDir, "extensions", "gortex.json.bak.1"), "{}");
-    fs.writeFileSync(path.join(hostAgentDir, "extensions", "gortex.json"), '{"ok":true}');
-    fs.writeFileSync(path.join(hostAgentDir, "rules", "80-good.md"), "# Good\n");
-    fs.writeFileSync(path.join(hostAgentDir, "rules", ".env"), "SECRET=1");
-    fs.writeFileSync(path.join(hostAgentDir, "rules", "cache", "stale.json"), "{}");
-    fs.writeFileSync(path.join(skillDir, "SKILL.md"), "# Bundle\n");
-    fs.writeFileSync(path.join(skillDir, "uv.lock"), "version = 1\n");
-    fs.writeFileSync(path.join(skillDir, "reference.db"), "fixture-db");
-    fs.writeFileSync(path.join(skillDir, "example.env"), "FOO=bar\n");
-    fs.writeFileSync(path.join(skillDir, ".env"), "SECRET=1\n");
-
-    const { logger } = makeSilentLogger();
-    const res = prepareSandboxAgentDir({ sandboxDir, hostAgentDir, homeDir: fakeHome, logger });
-    assert.deepEqual(
-      res.hostGlobalPiMounts.map((m) => m.containerPath).sort(),
-      ["/home/peer/.pi/agent/extensions/gortex.json", "/home/peer/.pi/agent/rules"],
-    );
-    const rulesMount = res.hostGlobalPiMounts.find((m) => m.containerPath === "/home/peer/.pi/agent/rules")!.hostPath;
-    assert.equal(fs.existsSync(path.join(rulesMount, "80-good.md")), true);
-    assert.equal(fs.existsSync(path.join(rulesMount, ".env")), false);
-    assert.equal(fs.existsSync(path.join(rulesMount, "cache")), false);
-
-    const stagedSkill = path.join(res.hostSkillsDir!, "bundle-skill");
-    assert.equal(fs.existsSync(path.join(stagedSkill, "uv.lock")), true);
-    assert.equal(fs.existsSync(path.join(stagedSkill, "reference.db")), true);
-    assert.equal(fs.existsSync(path.join(stagedSkill, "example.env")), true);
-    assert.equal(fs.existsSync(path.join(stagedSkill, ".env")), false);
-    assert.equal(fs.existsSync(path.join(stagedSkill, "cache")), false);
-
-    const argv = buildPodmanRunArgs({
-      ...BASE_RUN_OPTS,
-      hostGlobalPiMounts: [
-        { hostPath: "/tmp/ok/settings.json", containerPath: "/home/peer/.pi/pi-config-settings.json" },
-        { hostPath: "/tmp/dup/settings.json", containerPath: "/home/peer/.pi/pi-config-settings.json" },
-        { hostPath: "/tmp/evil/.env", containerPath: "/home/peer/.pi/.env" },
-        { hostPath: "/tmp/evil/trav", containerPath: "/home/peer/.pi/agent/../.env" },
-        { hostPath: "/tmp/evil/etc", containerPath: "/etc/passwd" },
-        { hostPath: "relative/path.json", containerPath: "/home/peer/.pi/web-search.json" },
-        { hostPath: "/tmp/has:colon/web-search.json", containerPath: "/home/peer/.pi/web-search.json" },
-      ],
-    });
-    assert.ok(argv.includes("/tmp/ok/settings.json:/home/peer/.pi/pi-config-settings.json:ro"));
-    for (const bad of ["/tmp/dup/", "/tmp/evil/", "relative/path.json", "has:colon"]) {
-      assert.equal(argv.some((a) => a.includes(bad)), false);
-    }
-    assert.equal(isAllowedGlobalPiContainerMountPath("/home/peer/.pi/agent/extensions/discord-state.json"), false);
-    assert.equal(isExcludedGlobalPiFileName("state.sqlite-wal"), true);
-  });
-
-  it("follows links in ~/.pi to any place, but never to secrets", () => {
-    const fakeHome = makeTempDir("pi-home-sym-");
-    const hostPiDir = path.join(fakeHome, ".pi");
-    const hostAgentDir = path.join(hostPiDir, "agent");
-    const sandboxDir = makeTempDir("pi-sb-sym-");
-    fs.mkdirSync(path.join(hostAgentDir, "extensions"), { recursive: true });
-    fs.mkdirSync(path.join(hostAgentDir, "rules"), { recursive: true });
-
-    const dotDir = path.join(fakeHome, ".any", "place");
-    const docsDir = path.join(fakeHome, "Documents");
-    fs.mkdirSync(dotDir, { recursive: true });
-    fs.mkdirSync(docsDir, { recursive: true });
-    fs.mkdirSync(path.join(fakeHome, ".ssh"), { recursive: true });
-    fs.writeFileSync(path.join(dotDir, "pi-config-settings.json"), JSON.stringify({ dco: true }));
-    fs.writeFileSync(path.join(docsDir, "tool.json"), '{"a":1}');
-    fs.writeFileSync(path.join(fakeHome, ".ssh", "id_ed25519"), "KEY");
-    fs.writeFileSync(path.join(hostPiDir, "discord.env"), "TOKEN=x");
-    fs.writeFileSync(path.join(hostAgentDir, "auth.json"), '{"apiKey":"x"}');
-    fs.writeFileSync(path.join(hostAgentDir, "rules", "ok.md"), "# Safe\n");
-
-    fs.symlinkSync(path.join(dotDir, "pi-config-settings.json"), path.join(hostPiDir, "pi-config-settings.json"));
-    fs.symlinkSync(path.join(docsDir, "tool.json"), path.join(hostAgentDir, "extensions", "tool.json"));
-    fs.symlinkSync(path.join(fakeHome, ".ssh", "id_ed25519"), path.join(hostPiDir, "web-search.json"));
-    fs.symlinkSync(path.join(hostPiDir, "discord.env"), path.join(hostAgentDir, "mcp.json"));
-    fs.symlinkSync(path.join(hostAgentDir, "auth.json"), path.join(hostAgentDir, "rules", "leak-auth.md"));
-    fs.mkdirSync(path.join(fakeHome, ".config", "gh"), { recursive: true });
-    fs.symlinkSync(path.join(fakeHome, ".config"), path.join(hostAgentDir, "rules", "config"));
-    fs.symlinkSync(fakeHome, path.join(hostAgentDir, "rules", "home"));
-
-    const { logger, events } = makeSilentLogger();
-    const res = prepareSandboxAgentDir({ sandboxDir, hostAgentDir, homeDir: fakeHome, logger });
-    const byContainer = new Map(res.hostGlobalPiMounts.map((m) => [m.containerPath, m.hostPath]));
-
-    assert.equal(fs.lstatSync(byContainer.get("/home/peer/.pi/pi-config-settings.json")!).isSymbolicLink(), false);
-    assert.equal(byContainer.has("/home/peer/.pi/agent/extensions/tool.json"), true);
-    assert.equal(byContainer.has("/home/peer/.pi/web-search.json"), false);
-    assert.equal(byContainer.has("/home/peer/.pi/agent/mcp.json"), false);
-    const rulesMount = byContainer.get("/home/peer/.pi/agent/rules")!;
-    assert.equal(fs.existsSync(path.join(rulesMount, "ok.md")), true);
-    for (const name of ["leak-auth.md", "config", "home"]) assert.equal(fs.existsSync(path.join(rulesMount, name)), false, name);
-    assert.ok(events.some((e) => e.level === "warn" && e.event === "sandbox_host_tree_target_rejected"));
-  });
 });
 
 describe("Project-local <repo>/.pi/ static mirroring (#1606)", () => {
@@ -487,8 +300,8 @@ describe("Read-only global settings & direct :rw memory/data bind-mounts (#1606)
       fs.mkdirSync(path.join(varHome, ".pi", "memory"), { recursive: true });
       fs.mkdirSync(path.join(varHome, ".pi", "agent"), { recursive: true });
       fs.writeFileSync(path.join(varHome, ".pi", "pi-config-settings.json"), JSON.stringify({ dco: true }));
-      const agentRes = prepareSandboxAgentDir({ sandboxDir: makeTempDir("pi-sb-var-"), hostAgentDir: path.join(varHome, ".pi", "agent"), homeDir: varHome, logger });
-      assert.ok(agentRes.hostGlobalPiMounts.some((m) => m.containerPath === "/home/peer/.pi/pi-config-settings.json"));
+      const agentRes = prepareSandboxAgentDir({ sandboxDir: makeTempDir("pi-sb-var-"), hostAgentDir: path.join(varHome, ".pi", "agent"), homeDir: varHome, env: {}, logger });
+      assert.ok(agentRes.hostMounts.some((m) => m.containerPath === "/home/peer/.pi/pi-config-settings.json"));
       assert.equal(resolveHostGlobalMemoryDir(varHome, { logger }), fs.realpathSync(path.join(varHome, ".pi", "memory")));
     }
   });

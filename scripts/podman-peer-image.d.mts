@@ -1,3 +1,5 @@
+import type { HostMount } from "../extensions/shared/podman-peer-spec.cjs";
+
 export declare const DEFAULT_BASE_IMAGE: string;
 export declare const IMAGE_REPO: string;
 export declare const MIN_PI_VERSION: string;
@@ -16,21 +18,6 @@ export declare const MAX_SANDBOX_BACKUPS: number;
 export declare const PROJECT_PI_RESOURCE_DIRS: readonly string[];
 export declare const GLOBAL_PI_EXCLUDED_DIRS: Set<string>;
 export declare const PROJECT_PI_EXCLUDED_DIRS: Set<string>;
-export declare const GLOBAL_PI_STATIC_FILE_MOUNTS: ReadonlyArray<{
-  relSource: string;
-  stageName: string;
-  containerPath: string;
-  base: "pi" | "agent";
-  agentPlaceholder?: string;
-}>;
-export declare const GLOBAL_PI_STATIC_DIR_MOUNTS: ReadonlyArray<{
-  relSource: string;
-  stageName: string;
-  containerPath: string;
-  base: "pi" | "agent";
-  agentPlaceholderDir?: string;
-}>;
-export declare function isExcludedGlobalPiFileName(name: unknown): boolean;
 export declare function isExcludedProjectPiFileName(name: unknown): boolean;
 export declare function isExcludedProjectPiDirName(name: unknown): boolean;
 export declare function isMountableHostMemoryDir(dirPath: unknown): dirPath is string;
@@ -78,13 +65,10 @@ export declare function prepareWorkspaceProjectDataMountpoint(
   workspaceDir: string,
   opts?: { execFileSync?: (...args: any[]) => any; logger?: { debug?: (...args: unknown[]) => void; warn?: (...args: unknown[]) => void } },
 ): boolean;
-export declare function isAllowedGlobalPiContainerMountPath(containerPath: unknown): boolean;
 export declare const BUNDLED_CONTAINER_PACKAGES: Set<string>;
 export declare const MAX_COPY_DEPTH: number;
 export declare const VALID_PEER_CONTAINER_RE: RegExp;
 export declare function isValidPeerModelToken(value: unknown): value is string;
-export declare const DEFAULT_PASSTHROUGH_ENV_KEYS: string[];
-export declare const PROVIDER_ENV_PASSTHROUGH_MAP: Record<string, string[]>;
 export declare function resolveProviderPassthroughEnvKeys(
   provider: string | null | undefined,
   hostModelsJsonPath?: string | null,
@@ -251,14 +235,7 @@ export interface HostPackageInstallTarget {
 
 export interface SandboxAgentDirResult {
   agentDir: string;
-  hostAuthJsonPath: string | null;
-  hostModelsJsonPath: string | null;
-  hostSkillsDir: string | null;
-  hostAgentsSkillsDir: string | null;
-  hostAgentsDir: string | null;
-  hostPromptsDir: string | null;
-  hostPackageMounts: Array<{ hostPath: string; containerPath: string }>;
-  hostGlobalPiMounts: Array<{ hostPath: string; containerPath: string }>;
+  hostMounts: HostMount[];
 }
 
 export declare function syncHostTreeDereferenced(
@@ -334,8 +311,15 @@ export declare function prepareSandboxAgentDir(opts: {
   homeDir?: string;
   workspacePath?: string | null;
   piConfigDir?: string | null;
+  sourceCwd?: string;
+  env?: NodeJS.ProcessEnv | Record<string, string | undefined>;
+  /** For a peer on another machine, which installs npm and git packages itself. */
+  remote?: boolean;
   logger?: ReturnType<typeof createPodmanLogger>;
 }): SandboxAgentDirResult;
+export declare function packHostMounts(
+  opts: Omit<Parameters<typeof prepareSandboxAgentDir>[0], "sandboxDir" | "remote"> & { outDir: string },
+): HostMount[];
 export declare function prepareSandboxWorkspace(opts: {
   sandboxDir: string;
   sourceCwd: string;
@@ -360,13 +344,9 @@ export declare function buildContainerSettingsJson(
     prompts?: string[];
   },
 ): Record<string, unknown>;
-export declare function rewriteRemotePodmanSettingsJson(rawText: string | null | undefined): string;
 export declare function collectPodmanPassthroughEnvEntries(opts: {
   env?: NodeJS.ProcessEnv | Record<string, string | undefined>;
-  passthroughEnvKeys?: readonly string[];
-  provider?: string | null;
-  model?: string | null;
-  hostModelsJsonPath?: string | null;
+  hostMounts?: readonly HostMount[];
   explicitEnvKeys?: ReadonlySet<string>;
   excludeKeys?: ReadonlySet<string>;
   rejectControlChars?: boolean;

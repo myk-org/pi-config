@@ -15,6 +15,7 @@ import { createRequire } from "node:module";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createLoggerCore } from "../extensions/shared/logger-core.mjs";
@@ -29,7 +30,6 @@ const {
   CONTAINER_GLOBAL_GITIGNORE_PATH,
   CONTAINER_HOST_QODO_DIR,
   CONTAINER_PI_CONFIG_DIR,
-  DEFAULT_PASSTHROUGH_ENV_KEYS,
   DEFAULT_PIDASH_HOST,
   DEFAULT_PIDASH_PORT,
   DEFAULT_PIDS_LIMIT,
@@ -38,26 +38,27 @@ const {
   DEFAULT_PODMAN_CPUS,
   DEFAULT_PODMAN_MEMORY,
   EXCLUDED_DYNAMIC_FILE_RE,
-  GLOBAL_PI_EXCLUDED_FILES,
-  GLOBAL_PI_STATIC_DIR_MOUNTS,
-  GLOBAL_PI_STATIC_FILE_MOUNTS,
   HOST_PACKAGES_CONTAINER_ROOT,
   HOST_QODO_ALLOWLIST_FILES,
   MAX_PODMAN_CPUS,
   MAX_PODMAN_PIDS_LIMIT,
   MIN_PODMAN_CPUS,
   MIN_PODMAN_PIDS_LIMIT,
-  PROVIDER_ENV_PASSTHROUGH_MAP,
   SAFE_GIT_INSPECT_FLAGS,
   VALID_PEER_CONTAINER_RE,
   buildContainerSettingsJson,
   buildPeerContainerName,
   buildPodmanRunArgs,
   collectHostQodoAuthFiles,
+  HOST_AGENT_DIRS,
+  HOST_AGENT_FILES,
+  HOST_HOME_ITEMS,
+  HOST_PI_FILES,
+  CONTAINER_HOME,
   collectPodmanPassthroughEnvEntries,
+  expandHostMounts,
+  listHostHomeMounts,
   formatGitconfigSeed,
-  isAllowedGlobalPiContainerMountPath,
-  isExcludedGlobalPiFileName,
   isMountableHostGlobalGitignore,
   isMountableHostMemoryDir,
   isMountableHostQodoDir,
@@ -72,8 +73,6 @@ const {
   resolveHostGlobalGitignoreAsync,
   resolveHostQodoDir,
   resolveHostQodoLauncher,
-  resolveProviderPassthroughEnvKeys,
-  rewriteRemotePodmanSettingsJson,
   sanitizeContainerToken,
   setHostGlobalGitignoreOverride,
   stageHostGlobalGitignoreForPodman,
@@ -88,7 +87,6 @@ export {
   CONTAINER_GLOBAL_GITIGNORE_PATH,
   CONTAINER_HOST_QODO_DIR,
   CONTAINER_PI_CONFIG_DIR,
-  DEFAULT_PASSTHROUGH_ENV_KEYS,
   DEFAULT_PIDASH_HOST,
   DEFAULT_PIDASH_PORT,
   DEFAULT_PIDS_LIMIT,
@@ -96,23 +94,25 @@ export {
   DEFAULT_PI_WS_PORT,
   DEFAULT_PODMAN_CPUS,
   DEFAULT_PODMAN_MEMORY,
-  GLOBAL_PI_STATIC_DIR_MOUNTS,
-  GLOBAL_PI_STATIC_FILE_MOUNTS,
   HOST_QODO_ALLOWLIST_FILES,
   MAX_PODMAN_CPUS,
   MAX_PODMAN_PIDS_LIMIT,
   MIN_PODMAN_CPUS,
   MIN_PODMAN_PIDS_LIMIT,
-  PROVIDER_ENV_PASSTHROUGH_MAP,
   VALID_PEER_CONTAINER_RE,
   buildContainerSettingsJson,
   buildPeerContainerName,
   buildPodmanRunArgs,
   collectHostQodoAuthFiles,
+  HOST_AGENT_DIRS,
+  HOST_AGENT_FILES,
+  HOST_HOME_ITEMS,
+  HOST_PI_FILES,
+  CONTAINER_HOME,
   collectPodmanPassthroughEnvEntries,
+  expandHostMounts,
+  listHostHomeMounts,
   formatGitconfigSeed,
-  isAllowedGlobalPiContainerMountPath,
-  isExcludedGlobalPiFileName,
   isMountableHostGlobalGitignore,
   isMountableHostMemoryDir,
   isMountableHostQodoDir,
@@ -127,8 +127,6 @@ export {
   resolveHostGlobalGitignoreAsync,
   resolveHostQodoDir,
   resolveHostQodoLauncher,
-  resolveProviderPassthroughEnvKeys,
-  rewriteRemotePodmanSettingsJson,
   sanitizeContainerToken,
   setHostGlobalGitignoreOverride,
   stageHostGlobalGitignoreForPodman,
@@ -348,7 +346,7 @@ function isSafeSharedPiTargetDir(resolvedDir, realHome, realHostPiDir, allowedPi
   return true;
 }
 
-function resolveHostGlobalSharedPiDir(subdir, homeDir, opts = {}, allowSymlink = true) {
+function resolveHostGlobalSharedPiDir(subdir, homeDir, opts = {}) {
   const log = opts.logger ?? createPodmanLogger();
   const hostPiDir = opts.hostPiDir ?? path.join(homeDir, ".pi");
   const candidate = path.join(hostPiDir, subdir);
@@ -363,13 +361,6 @@ function resolveHostGlobalSharedPiDir(subdir, homeDir, opts = {}, allowSymlink =
   }
   if (!lstat) {
     if (opts.createIfMissing !== true) return null;
-    if (!allowSymlink) {
-      try {
-        if (fs.lstatSync(hostPiDir).isSymbolicLink()) return null;
-      } catch (err) {
-        if (err?.code !== "ENOENT") return null;
-      }
-    }
     const candidateRealParent = path.join(realHostPiDir, subdir);
     if (!isSafeSharedPiTargetDir(candidateRealParent, realHome, realHostPiDir, subdir)) {
       log.warn(`sandbox_global_${subdir}_target_rejected`, { candidate, target: candidateRealParent });
@@ -382,11 +373,6 @@ function resolveHostGlobalSharedPiDir(subdir, homeDir, opts = {}, allowSymlink =
       log.warn(`sandbox_global_${subdir}_mkdir_failed`, { candidate, error: err?.message ?? String(err) });
       return null;
     }
-  }
-
-  if (!allowSymlink && lstat.isSymbolicLink()) {
-    log.warn(`sandbox_global_${subdir}_symlink_rejected`, { candidate });
-    return null;
   }
 
   let st;
@@ -517,7 +503,7 @@ function prepareWorkspaceProjectSharedMountpoint(workspaceDir, subdir, opts = {}
  * (unless `opts.createIfMissing === true`) or unsafe.
  */
 export function resolveHostGlobalMemoryDir(homeDir = os.homedir(), opts = {}) {
-  return resolveHostGlobalSharedPiDir("memory", homeDir, opts, true);
+  return resolveHostGlobalSharedPiDir("memory", homeDir, opts);
 }
 
 /**
@@ -526,7 +512,7 @@ export function resolveHostGlobalMemoryDir(homeDir = os.homedir(), opts = {}) {
  * secret/system targets; returns `null` when absent (unless `opts.createIfMissing === true`) or unsafe.
  */
 export function resolveHostGlobalDataDir(homeDir = os.homedir(), opts = {}) {
-  return resolveHostGlobalSharedPiDir("data", homeDir, opts, false);
+  return resolveHostGlobalSharedPiDir("data", homeDir, opts);
 }
 
 /**
@@ -1542,31 +1528,6 @@ function createProjectSymlinkValidator({ roots, homeDir, hostAgentDir }) {
   };
 }
 
-/** A folder is no target either when a login or key would come along with it, such as the home folder or `~/.config`. */
-function containsHostSecrets(resolvedTarget, realHome, realHostPiDir) {
-  const secrets = [
-    realHostPiDir,
-    ...[...HOST_SECRET_HOME_SEGMENTS].map((segment) => path.join(realHome, segment)),
-    ...HOST_SECRET_SUBPATHS.map((parts) => path.join(realHome, ...parts)),
-  ];
-  return secrets.some((secret) => isWithinRoot(secret, resolvedTarget));
-}
-
-/** The user's own `~/.pi` may link to any place. Only secrets and runtime files are never followed. */
-function createGlobalPiSymlinkValidator({ homeDir, hostPiDir, hostAgentDir }) {
-  const realHome = safeRealPath(homeDir);
-  const realHostPiDir = safeRealPath(hostPiDir);
-  const skillRoots = [path.join(hostPiDir, "skills"), path.join(hostAgentDir, "skills"), path.join(homeDir, ".agents", "skills")];
-
-  return (realTarget, srcPath = "") => {
-    const resolvedTarget = path.resolve(realTarget);
-    if (isHostSecretOrSystemTarget(resolvedTarget, realHome, realHostPiDir)) return false;
-    if (containsHostSecrets(resolvedTarget, realHome, realHostPiDir)) return false;
-    // Skills may bundle files such as uv.lock or reference.db, which are runtime files elsewhere.
-    return skillRoots.some((root) => isWithinRoot(srcPath, root)) || !isExcludedGlobalPiFileName(path.basename(resolvedTarget));
-  };
-}
-
 /**
  * Sync ALL static project `.pi/` resource directories (e.g. `skills`, `agents`, `prompts`, `rules`,
  * and any other static config subdirectories) and static top-level config files (e.g.
@@ -2228,51 +2189,6 @@ function seedSandboxWorkspaceTrust(agentDir, workspacePath, log) {
   }
 }
 
-function stageHoistedNpmDependencies(hostPkgDir, npmNodeModulesRoot, stageDir, log) {
-  let rootPkg;
-  try {
-    rootPkg = JSON.parse(fs.readFileSync(path.join(hostPkgDir, "package.json"), "utf8"));
-  } catch {
-    return;
-  }
-  const readRuntimeDeps = (pkgObj) => {
-    const names = [];
-    for (const field of ["dependencies", "optionalDependencies"]) {
-      const section = pkgObj?.[field];
-      if (!section || typeof section !== "object") continue;
-      for (const dep of Object.keys(section)) names.push(dep);
-    }
-    return names;
-  };
-
-  const queue = readRuntimeDeps(rootPkg);
-  if (queue.length === 0) return;
-
-  const visited = new Set(typeof rootPkg?.name === "string" ? [rootPkg.name] : []);
-  while (queue.length > 0) {
-    const depName = queue.shift();
-    if (!depName || visited.has(depName) || PI_PROVIDED_PEER_PACKAGES.has(depName)) continue;
-    // 330 MB copies of `claude`; the image has its own.
-    if (depName.startsWith("@anthropic-ai/claude-agent-sdk-")) continue;
-    if (/[\x00\\]/.test(depName) || depName.split("/").some((seg) => !seg || seg === "." || seg === "..")) continue;
-    visited.add(depName);
-
-    const depSrc = path.resolve(npmNodeModulesRoot, depName);
-    if (!isWithinRoot(depSrc, npmNodeModulesRoot) || !fs.existsSync(depSrc)) continue;
-
-    const depDst = path.join(stageDir, "node_modules", ...depName.split("/"));
-    if (!fs.existsSync(depDst)) {
-      syncHostTreeDereferenced(depSrc, depDst, { logger: log, cleanDestination: true });
-    }
-    try {
-      const depPkg = JSON.parse(fs.readFileSync(path.join(depSrc, "package.json"), "utf8"));
-      for (const transitive of readRuntimeDeps(depPkg)) {
-        if (!visited.has(transitive)) queue.push(transitive);
-      }
-    } catch { /* no package.json or unreadable */ }
-  }
-}
-
 function splitGlobBaseAndSuffix(rawPath) {
   const normalized = rawPath.replace(/\\/g, "/");
   const segments = normalized.split("/");
@@ -2320,200 +2236,60 @@ export function prepareSandboxAgentDir(opts) {
   };
 
   const ensureAgentFilePlaceholder = (relFile) => {
-    const parts = relFile.split("/").filter(Boolean);
-    if (parts.length > 1) {
-      ensureAgentDirPlaceholder(parts.slice(0, -1).join("/"));
-    }
-    const absPlaceholder = path.join(agentDir, ...parts);
-    try {
-      const st = fs.lstatSync(absPlaceholder);
-      if (!st.isFile() || st.isSymbolicLink()) {
-        fs.rmSync(absPlaceholder, { recursive: true, force: true });
-      } else {
-        return absPlaceholder;
-      }
-    } catch { /* absent */ }
-    try {
-      fs.writeFileSync(absPlaceholder, "", { mode: 0o600, flag: "wx" });
-    } catch (err) {
-      if (err?.code !== "EEXIST") throw err;
-    }
-    return absPlaceholder;
+    const absPlaceholder = path.join(agentDir, relFile);
+    ensureAgentDirPlaceholder(path.dirname(relFile) === "." ? "" : path.dirname(relFile));
+    const stat = fs.lstatSync(absPlaceholder, { throwIfNoEntry: false });
+    if (stat?.isFile()) return;
+    if (stat) fs.rmSync(absPlaceholder, { recursive: true, force: true });
+    fs.writeFileSync(absPlaceholder, "", { mode: 0o600, flag: "wx" });
   };
 
-  const shouldSkipGlobalBundleEntry = (name, isDir) =>
-    isDir ? RESOURCE_BUNDLE_EXCLUDED_DIRS.has(name) : isSecretOrBackupResourceFileName(name);
-  const shouldSkipGlobalConfigEntry = (name, isDir) =>
-    isDir ? GLOBAL_PI_EXCLUDED_DIRS.has(name) : isExcludedGlobalPiFileName(name);
-  const validateGlobalRealTarget = createGlobalPiSymlinkValidator({
-    homeDir,
-    hostPiDir,
-    hostAgentDir,
-  });
-
-  const resolveSnapshotMount = (srcDir, snapDir, extraOpts = {}) => {
-    const res = syncHostTreeDereferenced(srcDir, snapDir, {
-      logger: log,
-      shouldSkipEntry: shouldSkipGlobalBundleEntry,
-      ...extraOpts,
-    });
-    if (res.synced) return snapDir;
-    // Retain last usable snapshot when a directory read failed rather than replacing or dropping it.
-    if (res.incomplete && fs.existsSync(snapDir)) return snapDir;
-    return null;
+  // 1. The user's own files, mounted directly, so the peer always has what the own Pi has.
+  const hostMounts = [];
+  const nextPlaceholders = new Set();
+  const mountInAgentDir = (hostPath, rel) => {
+    const stat = fs.statSync(hostPath, { throwIfNoEntry: false });
+    if (!stat) return false;
+    if (stat.isDirectory()) ensureAgentDirPlaceholder(rel);
+    else nextPlaceholders.add(rel);
+    hostMounts.push({ hostPath, containerPath: `${CONTAINER_AGENT_DIR}/${rel}` });
+    return true;
   };
-
-  // 1. Stage dereferenced read-only snapshots of host user skills, agents, and prompts.
-  const hostSkillsDir = resolveSnapshotMount(path.join(hostAgentDir, "skills"), path.join(sandboxDir, "host-skills"));
-  if (hostSkillsDir) ensureAgentDirPlaceholder("skills");
-
-  const hostAgentsSkillsDir = resolveSnapshotMount(
-    path.join(homeDir, ".agents", "skills"),
-    path.join(sandboxDir, "host-agents-skills"),
-  );
-
-  const hostAgentsDir = resolveSnapshotMount(path.join(hostAgentDir, "agents"), path.join(sandboxDir, "host-agents"));
-  if (hostAgentsDir) ensureAgentDirPlaceholder("agents");
-
-  const hostPromptsDir = resolveSnapshotMount(path.join(hostAgentDir, "prompts"), path.join(sandboxDir, "host-prompts"));
-  if (hostPromptsDir) ensureAgentDirPlaceholder("prompts");
-
-  // 1b. Stage dereferenced read-only snapshots of static global `~/.pi/` and `~/.pi/agent/`
-  //     config files and resource dirs (strictly excluding dynamic/runtime/backup/secret paths).
-  const hostGlobalPiStageDir = path.join(sandboxDir, "host-global-pi");
-  const hostGlobalPiMounts = [];
-  const nextAgentPlaceholders = new Set();
-
-  const resolveGlobalFileSnapshot = (srcFile, dstFile) => {
-    try {
-      if (fs.statSync(srcFile).isDirectory()) {
-        if (fs.existsSync(dstFile)) {
-          try { fs.rmSync(dstFile, { recursive: true, force: true }); } catch { /* best-effort */ }
-        }
-        return null;
-      }
-    } catch { /* let syncHostTreeDereferenced handle ENOENT, broken symlinks, and unreadable files */ }
-    const res = syncHostTreeDereferenced(srcFile, dstFile, {
-      logger: log,
-      validateRealTarget: validateGlobalRealTarget,
-    });
-    if (res.synced && res.isFile) return dstFile;
-    if (res.incomplete && fs.existsSync(dstFile)) return dstFile;
-    return null;
-  };
-
-  for (const spec of GLOBAL_PI_STATIC_FILE_MOUNTS) {
-    const srcFile = path.join(spec.base === "agent" ? hostAgentDir : hostPiDir, spec.relSource);
-    const dstFile = path.join(hostGlobalPiStageDir, spec.stageName);
-    const staged = resolveGlobalFileSnapshot(srcFile, dstFile);
-    if (staged) {
-      hostGlobalPiMounts.push({ hostPath: staged, containerPath: spec.containerPath });
-      if (spec.agentPlaceholder) nextAgentPlaceholders.add(spec.agentPlaceholder);
-    }
+  for (const name of [...HOST_AGENT_FILES, ...HOST_AGENT_DIRS]) mountInAgentDir(path.join(hostAgentDir, name), name);
+  for (const name of [...HOST_PI_FILES, "skills"]) {
+    const hostPath = path.join(hostPiDir, name);
+    if (fs.existsSync(hostPath)) hostMounts.push({ hostPath, containerPath: `${CONTAINER_HOME}/.pi/${name}` });
   }
+  const agentsSkills = path.join(homeDir, ".agents", "skills");
+  if (fs.existsSync(agentsSkills)) hostMounts.push({ hostPath: agentsSkills, containerPath: `${CONTAINER_HOME}/.agents/skills` });
 
-  const globalDirStagedMap = new Map();
-  for (const spec of GLOBAL_PI_STATIC_DIR_MOUNTS) {
-    const srcDir = path.join(spec.base === "agent" ? hostAgentDir : hostPiDir, spec.relSource);
-    let isDir = false;
-    try {
-      isDir = fs.statSync(srcDir).isDirectory();
-    } catch (err) {
-      isDir = err?.code !== "ENOENT"; // let syncHostTreeDereferenced handle unreadable dirs
-    }
-    const snapDir = path.join(sandboxDir, spec.stageName);
-    let staged = null;
-    if (isDir) {
-      staged = resolveSnapshotMount(srcDir, snapDir, {
-        validateRealTarget: validateGlobalRealTarget,
-        shouldSkipEntry: RESOURCE_BUNDLE_DIR_NAMES.has(spec.relSource)
-          ? shouldSkipGlobalBundleEntry
-          : shouldSkipGlobalConfigEntry,
-      });
-    } else if (fs.existsSync(snapDir)) {
-      try { fs.rmSync(snapDir, { recursive: true, force: true }); } catch { /* best-effort */ }
-    }
-    if (staged) {
-      globalDirStagedMap.set(spec.containerPath, { srcDir, staged });
-      hostGlobalPiMounts.push({ hostPath: staged, containerPath: spec.containerPath });
-      if (spec.agentPlaceholderDir) {
-        ensureAgentDirPlaceholder(spec.agentPlaceholderDir);
-      }
-    }
+  // One mount per extension, because the peer has this package already.
+  const hostExtensionsDir = path.join(hostAgentDir, "extensions");
+  const extensionNames = fs.existsSync(hostExtensionsDir) ? fs.readdirSync(hostExtensionsDir) : [];
+  for (const name of extensionNames) {
+    const hostPath = path.join(hostExtensionsDir, name);
+    if (!isBundledHostPackagePath(hostPath, piConfigDir)) mountInAgentDir(hostPath, `extensions/${name}`);
   }
+  hostMounts.push(...listHostHomeMounts({ homeDir, env: opts.env ?? process.env, cwd: opts.sourceCwd }));
 
-  // The user's own extensions with their config, one mount per entry, so that the container's folder stays writable.
-  const hostAgentExtDir = path.join(hostAgentDir, "extensions");
-  const stagedAgentExtConfigDir = path.join(hostGlobalPiStageDir, "agent-extensions");
-  const activeExtConfigNames = new Set();
-  let extNames = [];
-  try {
-    extNames = fs.readdirSync(hostAgentExtDir);
-  } catch {
-    extNames = [];
-  }
-  for (const name of extNames) {
-    if (/[:\x00-\x1f\x7f]/.test(name)) continue;
-    const srcPath = path.join(hostAgentExtDir, name);
-    // The peer has this package already.
-    if (isBundledHostPackagePath(srcPath, piConfigDir)) continue;
-    let isDir = false;
-    try {
-      isDir = fs.statSync(srcPath).isDirectory();
-    } catch { /* resolveGlobalFileSnapshot handles it */ }
-    if (shouldSkipGlobalConfigEntry(name, isDir)) continue;
-    const stagedPath = path.join(stagedAgentExtConfigDir, name);
-    const staged = isDir
-      ? resolveSnapshotMount(srcPath, stagedPath, {
-        validateRealTarget: validateGlobalRealTarget,
-        // An extension may have source folders named `cache` or `run`.
-        shouldSkipEntry: (entry, entryIsDir) => (entryIsDir ? entry === ".git" : isSecretOrBackupResourceFileName(entry)),
-      })
-      : resolveGlobalFileSnapshot(srcPath, stagedPath);
-    if (!staged) continue;
-    activeExtConfigNames.add(name);
-    hostGlobalPiMounts.push({ hostPath: staged, containerPath: `/home/peer/.pi/agent/extensions/${name}` });
-    if (isDir) ensureAgentDirPlaceholder(`extensions/${name}`);
-    else nextAgentPlaceholders.add(`extensions/${name}`);
-  }
-  if (activeExtConfigNames.size === 0) {
-    try { fs.rmSync(stagedAgentExtConfigDir, { recursive: true, force: true }); } catch { /* ignore */ }
-  } else if (fs.existsSync(stagedAgentExtConfigDir)) {
-    try {
-      for (const existing of fs.readdirSync(stagedAgentExtConfigDir)) {
-        if (!activeExtConfigNames.has(existing)) {
-          fs.rmSync(path.join(stagedAgentExtConfigDir, existing), { recursive: true, force: true });
-        }
-      }
-    } catch { /* best-effort */ }
-  }
-
-  // Reconcile empty bind-mount placeholder files inside `agentDir` so removed host files
-  // never leave stale 0-byte JSON placeholders on respawn.
+  // Podman needs an empty file to mount a file on. Remove those of files that are gone.
   const placeholderManifestPath = path.join(sandboxDir, ".agent-mount-placeholders.json");
   let prevPlaceholders = [];
   try {
     const parsed = JSON.parse(fs.readFileSync(placeholderManifestPath, "utf8"));
     if (Array.isArray(parsed)) prevPlaceholders = parsed.filter((p) => typeof p === "string");
   } catch { /* no previous manifest */ }
-  for (const relPlaceholder of prevPlaceholders) {
-    if (nextAgentPlaceholders.has(relPlaceholder)) continue;
-    const absPlaceholder = path.join(agentDir, ...relPlaceholder.split("/"));
-    try {
-      const st = fs.lstatSync(absPlaceholder);
-      if (st.isFile() && !st.isSymbolicLink() && st.size === 0) {
-        fs.unlinkSync(absPlaceholder);
-        pruneEmptyDirsUpTo(path.dirname(absPlaceholder), agentDir);
-      }
-    } catch { /* absent or non-empty peer file */ }
+  for (const rel of prevPlaceholders) {
+    if (nextPlaceholders.has(rel)) continue;
+    const absPlaceholder = path.join(agentDir, ...rel.split("/"));
+    const stat = fs.lstatSync(absPlaceholder, { throwIfNoEntry: false });
+    if (stat?.isFile() && stat.size === 0) fs.rmSync(absPlaceholder, { force: true });
   }
-  for (const relPlaceholder of nextAgentPlaceholders) {
-    ensureAgentFilePlaceholder(relPlaceholder);
-  }
-  if (nextAgentPlaceholders.size > 0) {
-    writeJsonAtomic(placeholderManifestPath, [...nextAgentPlaceholders], 0o600);
-  } else if (fs.existsSync(placeholderManifestPath)) {
-    try { fs.unlinkSync(placeholderManifestPath); } catch { /* ignore */ }
+  for (const rel of nextPlaceholders) ensureAgentFilePlaceholder(rel);
+  writeJsonAtomic(placeholderManifestPath, [...nextPlaceholders], 0o600);
+  // Copies that earlier versions made.
+  for (const name of ["host-skills", "host-agents-skills", "host-agents", "host-prompts", "host-pi-skills", "host-rules", "host-global-pi", "host-packages"]) {
+    fs.rmSync(path.join(sandboxDir, name), { recursive: true, force: true });
   }
 
   // 2. Read host settings.json (read-only) and mirror non-bundled packages + local resources.
@@ -2527,11 +2303,8 @@ export function prepareSandboxAgentDir(opts) {
     hostSettings = {};
   }
 
-  const hostPackagesRoot = path.join(sandboxDir, "host-packages");
   const npmNodeModulesRoot = path.join(hostAgentDir, "npm", "node_modules");
-  const activeSlugs = new Set();
-  const stagedByRealPath = new Map();
-  const hostPackageMounts = [];
+  const mountedByRealPath = new Map();
   const hostRootMappings = [];
 
   const registerHostMapping = (hostRoot, containerRoot) => {
@@ -2542,13 +2315,7 @@ export function prepareSandboxAgentDir(opts) {
     });
   };
   if (piConfigDir) registerHostMapping(piConfigDir, "/opt/pi-config");
-  if (hostSkillsDir) registerHostMapping(path.join(hostAgentDir, "skills"), "/home/peer/.pi/agent/skills");
-  if (hostAgentsSkillsDir) registerHostMapping(path.join(homeDir, ".agents", "skills"), "/home/peer/.agents/skills");
-  if (hostAgentsDir) registerHostMapping(path.join(hostAgentDir, "agents"), "/home/peer/.pi/agent/agents");
-  if (hostPromptsDir) registerHostMapping(path.join(hostAgentDir, "prompts"), "/home/peer/.pi/agent/prompts");
-  for (const [containerPath, info] of globalDirStagedMap.entries()) {
-    registerHostMapping(info.srcDir, containerPath);
-  }
+  for (const mount of hostMounts) registerHostMapping(mount.hostPath, mount.containerPath);
 
   const translateHostPathToContainer = (absHostPath) => {
     const resolved = path.resolve(absHostPath);
@@ -2566,7 +2333,7 @@ export function prepareSandboxAgentDir(opts) {
     return null;
   };
 
-  const stageHostPackageSource = (hostPath, label, sourceKind = "local") => {
+  const mountHostPackage = (hostPath, label, sourceKind = "local") => {
     let stat;
     try {
       stat = fs.statSync(hostPath);
@@ -2584,53 +2351,21 @@ export function prepareSandboxAgentDir(opts) {
     }
 
     const realKey = safeRealPath(hostPath);
-    if (stagedByRealPath.has(realKey)) {
-      return stagedByRealPath.get(realKey);
-    }
+    const mounted = mountedByRealPath.get(realKey);
+    if (mounted) return mounted;
 
-    const slug = buildHostPackageSlug(label, realKey);
-    const stageDir = path.join(hostPackagesRoot, slug);
-    const mountContainerDir = `${HOST_PACKAGES_CONTAINER_ROOT}/${slug}`;
-
-    if (stat.isFile()) {
-      const fileName = path.basename(hostPath);
-      fs.rmSync(stageDir, { recursive: true, force: true });
-      fs.mkdirSync(stageDir, { recursive: true, mode: 0o755 });
-      const res = syncHostTreeDereferenced(hostPath, path.join(stageDir, fileName), {
-        logger: log,
-        cleanDestination: false,
-      });
-      if (!res.synced) {
-        try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch { /* ignore */ }
-        return null;
-      }
-      const containerEntryPath = `${mountContainerDir}/${fileName}`;
-      activeSlugs.add(slug);
-      hostPackageMounts.push({ hostPath: stageDir, containerPath: mountContainerDir });
-      stagedByRealPath.set(realKey, containerEntryPath);
-      registerHostMapping(hostPath, containerEntryPath);
-      return containerEntryPath;
+    // An npm package needs the packages beside it, so all of them come along.
+    const isNpm = sourceKind === "npm" && isWithinRoot(realKey, safeRealPath(npmNodeModulesRoot));
+    const mountedPath = isNpm ? npmNodeModulesRoot : hostPath;
+    const root = `${HOST_PACKAGES_CONTAINER_ROOT}/${isNpm ? "npm" : buildHostPackageSlug(label, realKey)}`;
+    const containerRoot = isNpm ? `${root}/node_modules` : stat.isFile() ? `${root}/${path.basename(hostPath)}` : root;
+    const containerPath = isNpm ? `${containerRoot}/${toPosixRelPath(path.relative(npmNodeModulesRoot, hostPath))}` : containerRoot;
+    if (!hostMounts.some((mount) => mount.containerPath === containerRoot)) {
+      hostMounts.push({ hostPath: mountedPath, containerPath: containerRoot, readOnly: true });
     }
-
-    const res = syncHostTreeDereferenced(hostPath, stageDir, { logger: log, cleanDestination: true });
-    if (!res.synced) {
-      if (res.incomplete && fs.existsSync(stageDir)) {
-        activeSlugs.add(slug);
-        hostPackageMounts.push({ hostPath: stageDir, containerPath: mountContainerDir });
-        stagedByRealPath.set(realKey, mountContainerDir);
-        registerHostMapping(hostPath, mountContainerDir);
-        return mountContainerDir;
-      }
-      return null;
-    }
-    if (sourceKind === "npm") {
-      stageHoistedNpmDependencies(hostPath, npmNodeModulesRoot, stageDir, log);
-    }
-    activeSlugs.add(slug);
-    hostPackageMounts.push({ hostPath: stageDir, containerPath: mountContainerDir });
-    stagedByRealPath.set(realKey, mountContainerDir);
-    registerHostMapping(hostPath, mountContainerDir);
-    return mountContainerDir;
+    mountedByRealPath.set(realKey, containerPath);
+    registerHostMapping(hostPath, containerPath);
+    return containerPath;
   };
 
   const mirroredPackages = [];
@@ -2649,7 +2384,12 @@ export function prepareSandboxAgentDir(opts) {
         log.debug("sandbox_host_package_skipped_bundled", { source: rawSource });
         continue;
       }
-      const containerPath = stageHostPackageSource(resolved.hostPath, resolved.label, resolved.kind);
+      // The peer on another machine downloads these itself. They are too big to send along.
+      if (opts.remote === true && resolved.kind !== "local") {
+        mirroredPackages.push(entry);
+        continue;
+      }
+      const containerPath = mountHostPackage(resolved.hostPath, resolved.label, resolved.kind);
       if (!containerPath) continue;
       mirroredPackages.push(isObj ? { ...entry, source: containerPath } : containerPath);
     }
@@ -2695,7 +2435,7 @@ export function prepareSandboxAgentDir(opts) {
             continue;
           }
           if (prefix === "+" && !globSuffix && fs.existsSync(resolvedBase) && !isBundledHostPackagePath(resolvedBase, piConfigDir)) {
-            const containerPath = stageHostPackageSource(resolvedBase, `${resourceKind}-${path.basename(resolvedBase)}`);
+            const containerPath = mountHostPackage(resolvedBase, `${resourceKind}-${path.basename(resolvedBase)}`);
             if (containerPath) out.push(`+${containerPath}`);
             continue;
           }
@@ -2723,7 +2463,7 @@ export function prepareSandboxAgentDir(opts) {
           continue;
         }
         if (!isBundledHostPackagePath(resolvedBase, piConfigDir)) {
-          const containerBase = stageHostPackageSource(resolvedBase, `${resourceKind}-${path.basename(resolvedBase)}`);
+          const containerBase = mountHostPackage(resolvedBase, `${resourceKind}-${path.basename(resolvedBase)}`);
           if (containerBase) out.push(`${containerBase}/${globSuffix}`);
         }
         continue;
@@ -2737,7 +2477,7 @@ export function prepareSandboxAgentDir(opts) {
         out.push(alreadyMapped);
         continue;
       }
-      const containerPath = stageHostPackageSource(resolvedPath, `${resourceKind}-${path.basename(resolvedPath)}`);
+      const containerPath = mountHostPackage(resolvedPath, `${resourceKind}-${path.basename(resolvedPath)}`);
       if (containerPath) out.push(containerPath);
     }
     return out;
@@ -2746,19 +2486,6 @@ export function prepareSandboxAgentDir(opts) {
   const mirroredExtensions = mirrorLocalResourceList(hostSettings.extensions, "extensions");
   const mirroredSkills = mirrorLocalResourceList(hostSettings.skills, "skills");
   const mirroredPrompts = mirrorLocalResourceList(hostSettings.prompts, "prompts");
-
-  // Clean up any stale staged host-package directories from previous runs.
-  if (activeSlugs.size === 0) {
-    try { fs.rmSync(hostPackagesRoot, { recursive: true, force: true }); } catch { /* ignore */ }
-  } else if (fs.existsSync(hostPackagesRoot)) {
-    try {
-      for (const existing of fs.readdirSync(hostPackagesRoot)) {
-        if (!activeSlugs.has(existing)) {
-          fs.rmSync(path.join(hostPackagesRoot, existing), { recursive: true, force: true });
-        }
-      }
-    } catch { /* best-effort */ }
-  }
 
   // 3. Always refresh container settings.json cleanly on every start/respawn.
   const containerSettingsPath = path.join(agentDir, "settings.json");
@@ -2773,38 +2500,109 @@ export function prepareSandboxAgentDir(opts) {
   // 4. Seed sandbox workspace project trust so Pi loads `.pi/{skills,prompts}` in headless RPC mode.
   seedSandboxWorkspaceTrust(agentDir, workspacePath, log);
 
-  const hostAuthPath = path.join(hostAgentDir, "auth.json");
-  const hasHostAuth = fs.existsSync(hostAuthPath);
-  if (hasHostAuth) {
-    ensureAgentFilePlaceholder("auth.json");
-  }
+  const mounts = expandHostMounts(hostMounts, { homeDir });
+  log.info("sandbox_host_mounts", { count: mounts.length });
+  return { agentDir, hostMounts: mounts };
+}
 
-  const hostModelsPath = path.join(hostAgentDir, "models.json");
-  const hasHostModels = fs.existsSync(hostModelsPath);
-  if (hasHostModels) {
-    ensureAgentFilePlaceholder("models.json");
-  }
+/** Caches of the tools in `HOST_HOME_ITEMS`. They can be large, and a tool fills them again by itself. */
+const CACHE_DIR_NAMES = new Set(["cache", "logs", "virtenv"]);
 
-  log.info("sandbox_host_resources_staged", {
-    hostSkills: Boolean(hostSkillsDir),
-    hostAgentsSkills: Boolean(hostAgentsSkillsDir),
-    hostAgents: Boolean(hostAgentsDir),
-    hostPrompts: Boolean(hostPromptsDir),
-    hostPackageCount: hostPackageMounts.length,
-    hostGlobalPiMountCount: hostGlobalPiMounts.length,
+/**
+ * Copy what a local peer mounts into `outDir`, for a peer on another machine: `agent/` and one `mounts/<n>` for
+ * each mounted file or folder. Podman cannot mount from another machine, so only the way there differs.
+ * @returns {Array<{ hostPath: string, containerPath: string, readOnly: boolean }>} `hostPath` is relative to `outDir`
+ */
+/** Copy a memory or data folder. A database in use is copied through SQLite, so that the copy is whole. */
+function copyStateDir(source, target, log) {
+  fs.cpSync(source, target, {
+    recursive: true,
+    dereference: true,
+    filter: (src) => {
+      const stat = fs.statSync(src, { throwIfNoEntry: false });
+      return Boolean(stat) && (stat.isDirectory() || (stat.isFile() && !/\.db(-wal|-shm)?$/.test(src)));
+    },
   });
+  for (const name of fs.readdirSync(source)) {
+    const file = path.join(source, name);
+    if (!name.endsWith(".db") || fs.statSync(file).size === 0) continue;
+    let db;
+    try {
+      db = new DatabaseSync(file, { readOnly: true, timeout: 5_000 });
+      db.prepare("VACUUM INTO ?").run(path.join(target, name));
+      fs.chmodSync(path.join(target, name), 0o600);
+    } catch (error) {
+      log.warn("pack_database_failed", { file, error: error?.message ?? String(error) });
+    } finally {
+      db?.close();
+    }
+  }
+}
 
-  return {
-    agentDir,
-    hostAuthJsonPath: hasHostAuth ? hostAuthPath : null,
-    hostModelsJsonPath: hasHostModels ? hostModelsPath : null,
-    hostSkillsDir,
-    hostAgentsSkillsDir,
-    hostAgentsDir,
-    hostPromptsDir,
-    hostPackageMounts,
-    hostGlobalPiMounts,
-  };
+/**
+ * What a local peer has in its workspace besides a clone of `origin`: the project's own files in
+ * `.pi/` that Git does not track (`outDir/project`) and commits not pushed yet (`outDir/repo.bundle`).
+ */
+function packProject({ sourceCwd, outDir, homeDir, hostAgentDir, log }) {
+  const workspaceDir = path.join(outDir, "project");
+  fs.mkdirSync(workspaceDir, { mode: 0o700 });
+  syncProjectPiResources({ sandboxDir: path.join(outDir, "sandbox"), workspaceDir, sourceCwd, homeDir, hostAgentDir, logger: log });
+  for (const [name, source] of [
+    ["memory", resolveHostProjectMemoryDir(sourceCwd, { homeDir, logger: log })],
+    ["data", resolveHostProjectDataDir(sourceCwd, { homeDir, logger: log })],
+  ]) {
+    if (source) copyStateDir(source, path.join(workspaceDir, ".pi", name), log);
+  }
+  try {
+    const git = (...args) => execFileSync("git", ["-C", sourceCwd, ...args], { encoding: "utf8", timeout: 60_000, stdio: ["ignore", "pipe", "pipe"] });
+    if (git("rev-list", "-n1", "HEAD", "--not", "--remotes=origin").trim()) {
+      git("bundle", "create", "-q", path.join(outDir, "repo.bundle"), "HEAD", "--not", "--remotes=origin");
+    }
+  } catch (error) {
+    log.warn("pack_commits_failed", { error: error?.message ?? String(error) });
+  }
+}
+
+export function packHostMounts(opts) {
+  const homeDir = opts.homeDir ?? os.homedir();
+  const { agentDir, hostMounts } = prepareSandboxAgentDir({ ...opts, homeDir, sandboxDir: path.join(opts.outDir, "sandbox"), remote: true });
+  fs.renameSync(agentDir, path.join(opts.outDir, "agent"));
+  const log = opts.logger ?? createPodmanLogger();
+  if (opts.sourceCwd) {
+    packProject({ sourceCwd: opts.sourceCwd, outDir: opts.outDir, homeDir, hostAgentDir: opts.hostAgentDir, log });
+  }
+  fs.rmSync(path.join(opts.outDir, "sandbox"), { recursive: true, force: true });
+  fs.mkdirSync(path.join(opts.outDir, "mounts"), { mode: 0o700 });
+
+  const packed = new Map();
+  const result = [];
+  for (const { hostPath, containerPath, readOnly } of hostMounts) {
+    if (fs.statSync(hostPath).isSocket()) continue; // the SSH agent, which only this machine can reach
+    if (!packed.has(hostPath)) {
+      const rel = `mounts/${packed.size}`;
+      const isHomeItem = HOST_HOME_ITEMS.some((item) => containerPath === `${CONTAINER_HOME}/${item}`);
+      fs.cpSync(hostPath, path.join(opts.outDir, rel), {
+        recursive: true,
+        verbatimSymlinks: true,
+        filter: (src) => {
+          const stat = fs.lstatSync(src);
+          if (!stat.isDirectory()) return stat.isFile() || stat.isSymbolicLink();
+          return path.basename(src) !== ".git" && !(isHomeItem && CACHE_DIR_NAMES.has(path.basename(src)));
+        },
+      });
+      packed.set(hostPath, rel);
+    }
+    result.push({ hostPath: packed.get(hostPath), containerPath, readOnly });
+  }
+  for (const [name, source] of [
+    ["memory", resolveHostGlobalMemoryDir(homeDir, { logger: log })],
+    ["data", resolveHostGlobalDataDir(homeDir, { logger: log })],
+  ]) {
+    if (!source) continue;
+    copyStateDir(source, path.join(opts.outDir, "mounts", name), log);
+    result.push({ hostPath: `mounts/${name}`, containerPath: `${CONTAINER_HOME}/.pi/${name}`, readOnly: false });
+  }
+  return result;
 }
 
 /**
@@ -4168,5 +3966,16 @@ if (isCliEntrypoint(process.argv[1], import.meta.url)) {
       attemptId: flags["attempt-id"] || undefined,
     });
     process.exit(result.ok ? 0 : 1);
+  }
+  if (cmd === "pack-host") {
+    const flags = parseCliArgs(rest);
+    const mounts = packHostMounts({
+      outDir: flags.out,
+      hostAgentDir: flags["agent-dir"],
+      piConfigDir: flags["package-root"],
+      workspacePath: flags.workspace,
+      sourceCwd: flags.cwd,
+    });
+    process.stdout.write(JSON.stringify(mounts));
   }
 }

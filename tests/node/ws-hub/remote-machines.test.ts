@@ -13,7 +13,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { WebSocket } from "ws";
 import {
-  collectPlatformSafeConfigBundle,
   findRemoteMachineForTeardown,
   mintRemoteMachineToken,
   normalizeRemoteMachineEntry,
@@ -587,64 +586,6 @@ describe("Rex builders, platform-safe config bundle, remote-hub daemon guard, an
     );
   });
 
-  it("collectPlatformSafeConfigBundle includes safe config files (auth.json 0o600) and excludes .env, ~/.ssh and node_modules, also behind links", () => {
-    const tmp = makeTmpDir("pi-rm-bundle-");
-    const homeDir = path.join(tmp, "home");
-    const agentDir = path.join(homeDir, ".pi", "agent");
-    fs.mkdirSync(path.join(agentDir, "skills", "good-skill"), { recursive: true });
-    fs.mkdirSync(path.join(agentDir, "skills", "node_modules", "pkg"), { recursive: true });
-    fs.mkdirSync(path.join(agentDir, "skills", ".ssh"), { recursive: true });
-    fs.mkdirSync(path.join(homeDir, ".ssh"), { recursive: true });
-
-    fs.writeFileSync(path.join(agentDir, "auth.json"), '{"provider":"ok"}\n');
-    fs.writeFileSync(path.join(agentDir, "settings.json"), '{"theme":"dark"}\n');
-    fs.writeFileSync(path.join(agentDir, "skills", "good-skill", "SKILL.md"), "# Good Skill\n");
-    fs.writeFileSync(path.join(agentDir, "skills", "good-skill", ".env"), "SECRET=1\n");
-    fs.writeFileSync(path.join(agentDir, "skills", "node_modules", "pkg", "index.js"), "module.exports = 1;\n");
-    fs.writeFileSync(path.join(agentDir, "skills", ".ssh", "id_rsa"), "PRIVATE KEY\n");
-    fs.writeFileSync(path.join(homeDir, ".ssh", "id_ed25519"), "PRIVATE KEY\n");
-    fs.mkdirSync(path.join(homeDir, "elsewhere", "my-skill"), { recursive: true });
-    fs.mkdirSync(path.join(homeDir, ".config", "gh"), { recursive: true });
-    fs.mkdirSync(path.join(agentDir, "extensions"));
-    fs.writeFileSync(path.join(homeDir, "elsewhere", "my-skill", "SKILL.md"), "# Mine\n");
-    fs.writeFileSync(path.join(homeDir, "elsewhere", "AGENTS.md"), "# Mine\n");
-    fs.writeFileSync(path.join(homeDir, ".config", "gh", "hosts.yml"), "token\n");
-    fs.writeFileSync(path.join(agentDir, "extensions", "ext.ts"), "export default () => {};\n");
-    fs.symlinkSync(path.join(homeDir, "elsewhere", "my-skill"), path.join(agentDir, "skills", "my-skill"));
-    fs.symlinkSync(path.join(homeDir, "elsewhere", "AGENTS.md"), path.join(agentDir, "AGENTS.md"));
-    for (const [name, target] of [["key.md", ".ssh/id_ed25519"], ["login.json", ".pi/agent/auth.json"], ["cfg", ".config"], ["home", "."], ["loop", ".pi/agent/skills"]]) {
-      fs.symlinkSync(path.join(homeDir, target!), path.join(agentDir, "skills", name!));
-    }
-
-    const manifest = collectPlatformSafeConfigBundle(agentDir, { homeDir });
-    const rels = manifest.files.map((f) => f.relPath);
-    const authEntry = manifest.files.find((f) => f.relPath === "auth.json");
-
-    assert.ok(authEntry);
-    assert.equal(authEntry.mode, 0o600);
-    assert.ok(rels.includes("settings.json"));
-    assert.ok(rels.includes("skills/good-skill/SKILL.md"));
-    assert.ok(!rels.some((r) => r.includes(".env")));
-    assert.ok(!rels.some((r) => r.includes(".ssh")));
-    assert.ok(!rels.some((r) => r.includes("node_modules")));
-    for (const own of ["skills/my-skill/SKILL.md", "AGENTS.md", "extensions/ext.ts"]) assert.ok(rels.includes(own), own);
-    assert.deepEqual(rels.filter((r) => /key|login|cfg|home|loop/.test(r)), []);
-    assert.ok(manifest.excluded.some((e) => e.includes(".env")));
-    assert.ok(manifest.excluded.some((e) => e.includes("node_modules")));
-  });
-
-  it("bundles the global settings file that Pi reads, not an old copy in the agent dir (#2140)", () => {
-    const homeDir = makeTmpDir("pi-rm-bundle-settings-");
-    const agentDir = path.join(homeDir, ".pi", "agent");
-    fs.mkdirSync(agentDir, { recursive: true });
-    const [global, oldCopy] = [path.join(homeDir, ".pi"), agentDir].map((dir) => path.join(dir, "pi-config-settings.json"));
-    const bundled = () => collectPlatformSafeConfigBundle(agentDir, { homeDir }).files.map((f) => f.sourcePath);
-    fs.writeFileSync(oldCopy!, "{}");
-    assert.deepEqual(bundled(), [oldCopy]);
-    fs.writeFileSync(global!, "{}");
-    assert.deepEqual(bundled(), [global]);
-  });
-
   it("isRemoteHubMode prevents spawning local daemons in daemon-manager", async () => {
     const tmp = makeTmpDir("pi-rm-hubmode-");
     const globalPath = path.join(tmp, "global-settings.json");
@@ -1122,7 +1063,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
         }),
         mintToken: async () => ({ tokenId: "tok-1", token: "raw-peer-token" }),
         revokeToken: async () => true,
-        collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
+        packHost: async () => [],
         upsertSupervision: async () => true,
         rexDeps: { runRex: makeMockRex() },
       },
@@ -1182,7 +1123,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
           return { tokenId: "tok-2", token: "raw-native-token" };
         },
         revokeToken: async () => true,
-        collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
+        packHost: async () => [],
         upsertSupervision: async () => true,
         rexDeps: {
           runRex: async () => {
@@ -1232,7 +1173,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
           if (id === "tok-fail") revokedOnFail = true;
           return true;
         },
-        collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
+        packHost: async () => [],
         upsertSupervision: async () => false,
         rexDeps: {
           runRex: makeMockRex((args) => {

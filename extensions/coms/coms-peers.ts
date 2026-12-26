@@ -6,12 +6,13 @@
  * (example-repo ↔ pi-sidecar), so a project-scoped list would hide exactly the peers a user is
  * coordinating.
  */
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as https from "node:https";
 import * as os from "node:os";
 import * as path from "node:path";
+import { promisify } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
 import stripJsonComments from "strip-json-comments";
 import { formatWorkloadSuffix } from "./coms-workload.js";
@@ -22,14 +23,12 @@ import { MIN_PI_VERSION } from "../shared/pi-version.js";
 import { WS_HUB_PEER_RELOAD_EXIT_CODE } from "../shared/ws-hub-protocol.js";
 import {
   DEFAULT_REMOTE_HUB_LEASE_MS,
-  collectPlatformSafeConfigBundle,
   formatUnsupportedRemoteBackendError,
   resolveHubProbeUrlForRemote,
   shellQuotePosix,
   updateRemoteMachineImageStatus,
   validateExplicitRemotePodmanImage,
   validateRemoteMachineAlias,
-  type ConfigBundleManifest,
   type RemoteMachineProbeResult,
   type RemoteMachineRecord,
   type RemoteMachineTeardownTarget,
@@ -45,6 +44,7 @@ import {
   rexExecScript,
   rexRunBlock,
   startRexForwardShare,
+  startRexSshAgentForward,
   syncRemotePiConfigViaRex,
   syncRemotePodmanImageViaRex,
   type RexCaptureResult,
@@ -69,12 +69,15 @@ import {
   formatGitconfigSeed,
   isValidPeerContainerName,
   isValidPeerModelToken,
+  readHostGitConfig,
   resolveHostGitIdentity,
   resolveHostGlobalGitignore,
   resolveTargetPeerImageAsync,
-  rewriteRemotePodmanSettingsJson,
   validatePodmanMemory,
+  resolvePackageRoot,
+  type HostGitConfigEntry,
   type HostGitIdentity,
+  type HostMount,
   type StagedQodoAuthFile,
   type TargetPeerImage,
 } from "./podman-peer-helpers.js";
@@ -1881,7 +1884,7 @@ function resolveGithubTokenFromHost(env: NodeJS.ProcessEnv = process.env): strin
   const fromEnv = (env.GITHUB_TOKEN || env.GH_TOKEN || "").trim();
   if (fromEnv) return fromEnv;
   try {
-    return execFileSync("gh", ["auth", "token"], {
+    return execFileSync("gh", ["auth", "token", "--hostname", env.GH_HOST || "github.com"], {
       encoding: "utf8",
       timeout: 3_000,
       stdio: ["ignore", "pipe", "ignore"],
@@ -2061,8 +2064,8 @@ export interface RemotePodmanLaunchScriptOptions {
   globalGitignorePath?: string | null;
   /** Optional staged host Qodo auth dir on remote host mounted at `/opt/host-qodo:ro`. */
   hostQodoDir?: string | null;
-  /** Optional synced global settings file on remote host mounted at `/home/peer/.pi/pi-config-settings.json:ro`. */
-  piConfigSettingsPath?: string | null;
+  /** The user's own files on the remote host, see `packHostMounts`. */
+  hostMounts?: readonly HostMount[];
   /** Optional validated remote peer base dir (`<remoteHome>/.pi/remote-peers/<safeSlug>`) removed on exit/signal. */
   peerBaseDir?: string | null;
   /** Optional launch instance ID written to `<peerBaseDir>/.peer-owner` and checked before teardown removal. */
@@ -2209,9 +2212,7 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
     gitconfigSeedPath: opts.gitconfigSeedPath ?? null,
     hostGlobalGitignorePath: opts.globalGitignorePath ?? null,
     hostQodoDir: opts.hostQodoDir ?? null,
-    hostGlobalPiMounts: opts.piConfigSettingsPath
-      ? [{ hostPath: opts.piConfigSettingsPath, containerPath: "/home/peer/.pi/pi-config-settings.json" }]
-      : [],
+    hostMounts: opts.hostMounts ?? [],
     workspacePath: opts.workspaceDir,
     containerWorkspacePath: "/workspace",
     agentDir: opts.agentDir,
@@ -2224,6 +2225,7 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
   if (opts.gitconfigSeedPath) rootChownTargets.push(shellQuotePosix(opts.gitconfigSeedPath));
   if (opts.globalGitignorePath) rootChownTargets.push(shellQuotePosix(opts.globalGitignorePath));
   if (opts.hostQodoDir) rootChownTargets.push(shellQuotePosix(opts.hostQodoDir));
+  for (const hostPath of new Set((opts.hostMounts ?? []).map((mount) => mount.hostPath))) rootChownTargets.push(shellQuotePosix(hostPath));
 
   const validatedPeerBaseDir =
     opts.peerBaseDir !== undefined
@@ -2299,6 +2301,10 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
     `if [ -r /sys/fs/selinux/enforce ] && [ "$(cat /sys/fs/selinux/enforce 2>/dev/null || true)" = "1" ]; then`,
     `  set -- "$@" --security-opt label=disable`,
     `fi`,
+    // Rex gives its terminals a socket that leads to the forwarded SSH agent, see `startRexSshAgentForward`.
+    `if [ -S "\${SSH_AUTH_SOCK:-}" ]; then`,
+    `  set -- "$@" -v "$SSH_AUTH_SOCK:/opt/ssh-agent.sock" -e SSH_AUTH_SOCK=/opt/ssh-agent.sock`,
+    `fi`,
     `SHUTTING_DOWN=0`,
     `RELOAD_FLAG=0`,
     `LOG_PID=""`,
@@ -2365,11 +2371,13 @@ export interface RemoteGitCloneScriptOptions {
   askpassPath: string;
   httpsUrl: string;
   branch?: string | null;
-  /** Commit the workspace must start on. The script exits `REMOTE_COMMIT_MISSING_EXIT_CODE` when origin lacks it. */
+  /** Commit the workspace must start on. The script exits `REMOTE_COMMIT_MISSING_EXIT_CODE` when it is nowhere. */
   headSha?: string | null;
   githubHost?: string | null;
   githubToken?: string | null;
   chmodEnvFile?: boolean;
+  /** Folder with what `pack-host` brought: `project/` and `repo.bundle`. */
+  packedDir?: string;
 }
 
 /** Exit code of the clone script when `origin` does not have the requested commit. */
@@ -2387,6 +2395,21 @@ export function buildRemoteGitCloneScript(opts: RemoteGitCloneScriptOptions): st
   const branch = typeof opts.branch === "string" ? opts.branch.trim() : "";
   const quotedBranch = branch ? shellQuotePosix(branch) : "";
 
+  const packed = (name: string) => shellQuotePosix(`${opts.packedDir ?? ""}/${name}`);
+  const bundle = packed("repo.bundle");
+  // The project's own files that Git does not track. A tracked file is the one of the commit.
+  const projectFilesLines = opts.packedDir
+    ? [
+        `if [ -d ${packed("project")} ]; then`,
+        `  grep -qxF .pi/ ${ws}/.git/info/exclude 2>/dev/null || { mkdir -p ${ws}/.git/info; echo .pi/ >> ${ws}/.git/info/exclude; }`,
+        `  (cd ${ws} && git ls-files -z -- .pi) | (cd ${packed("project")} && xargs -0 rm -rf --)`,
+        `  rm -f ${ws}/.pi/data/*.db-wal ${ws}/.pi/data/*.db-shm`,
+        `  cp -a ${packed("project")}/. ${ws}/`,
+        `fi`,
+        `rm -rf ${packed("project")} ${bundle}`,
+      ]
+    : [];
+
   const askpassBlock =
     opts.githubHost && opts.githubToken
       ? [
@@ -2399,21 +2422,24 @@ export function buildRemoteGitCloneScript(opts: RemoteGitCloneScriptOptions): st
         ]
       : [];
 
+  const unshallow = `  [ ! -f ${ws}/.git/shallow ] || git -C ${ws} fetch --unshallow origin`;
   const existingRepoLines = branch
     ? [
         `  git -C ${ws} remote set-url origin ${url}`,
-        `  if git -C ${ws} fetch --depth 1 origin ${quotedBranch} 2>/dev/null; then`,
+        unshallow,
+        `  if git -C ${ws} fetch origin ${quotedBranch} 2>/dev/null; then`,
         `    git -C ${ws} checkout -B ${quotedBranch} FETCH_HEAD`,
         `    git -C ${ws} reset --hard FETCH_HEAD`,
         `  else`,
-        `    git -C ${ws} fetch --depth 1 origin HEAD`,
+        `    git -C ${ws} fetch origin HEAD`,
         `    git -C ${ws} checkout -B ${quotedBranch} FETCH_HEAD`,
         `    git -C ${ws} reset --hard FETCH_HEAD`,
         `  fi`,
       ]
     : [
         `  git -C ${ws} remote set-url origin ${url}`,
-        `  git -C ${ws} fetch --depth 1 origin HEAD`,
+        unshallow,
+        `  git -C ${ws} fetch origin HEAD`,
         `  git -C ${ws} checkout --detach FETCH_HEAD`,
         `  git -C ${ws} reset --hard FETCH_HEAD`,
       ];
@@ -2421,19 +2447,20 @@ export function buildRemoteGitCloneScript(opts: RemoteGitCloneScriptOptions): st
   const freshCloneLines = branch
     ? [
         `  rm -rf ${ws}`,
-        `  if ! git clone --depth 1 --branch ${quotedBranch} ${url} ${ws} 2>/dev/null; then`,
+        `  if ! git clone --branch ${quotedBranch} ${url} ${ws} 2>/dev/null; then`,
         `    rm -rf ${ws}`,
-        `    git clone --depth 1 ${url} ${ws}`,
+        `    git clone ${url} ${ws}`,
         `    git -C ${ws} checkout -B ${quotedBranch}`,
         `  fi`,
       ]
-    : [`  rm -rf ${ws}`, `  git clone --depth 1 ${url} ${ws}`];
+    : [`  rm -rf ${ws}`, `  git clone ${url} ${ws}`];
 
   const sha = opts.headSha ? shellQuotePosix(opts.headSha) : "";
   const pinCommitLines = sha
     ? [
-        `if [ "$(git -C ${ws} rev-parse HEAD)" != ${sha} ]; then`,
-        `  FETCH_ERR=$(LC_ALL=C git -C ${ws} fetch --depth 1 origin ${sha} 2>&1) || {`,
+        `[ ! -f ${bundle} ] || git -C ${ws} fetch ${bundle} HEAD || true`,
+        `if ! git -C ${ws} cat-file -e ${sha}^{commit} 2>/dev/null; then`,
+        `  FETCH_ERR=$(LC_ALL=C git -C ${ws} fetch origin ${sha} 2>&1) || {`,
         `    printf '%s\\n' "$FETCH_ERR" >&2`,
         // Only this answer means that origin lacks the commit. A timeout or a refused login does not.
         `    case "$FETCH_ERR" in *"not our ref"*) exit ${REMOTE_COMMIT_MISSING_EXIT_CODE} ;; esac`,
@@ -2458,10 +2485,13 @@ export function buildRemoteGitCloneScript(opts: RemoteGitCloneScriptOptions): st
     ...freshCloneLines,
     "fi",
     ...pinCommitLines,
+    ...projectFilesLines,
   ].join("\n");
 }
 
 /** Active Rex `forward share` reverse tunnel handles keyed by `${project}::${cname}`. */
+const execFileAsync = promisify(execFile);
+
 const activeRexForwards = new Map<string, RexForwardHandle>();
 
 export interface SpawnRemotePeerArgs {
@@ -2505,9 +2535,10 @@ export interface SpawnRemotePeerArgs {
     revokeToken?: typeof revokeHubRemotePeerToken;
     resolveGitSpec?: (cwd: string) => { ok: true; spec: GitHttpsCloneSpec } | { ok: false; error: string };
     resolveGithubToken?: () => string;
-    collectBundle?: (agentDir: string) => ConfigBundleManifest;
+    packHost?: typeof packHostForRemotePeer;
     rexDeps?: RexDeps;
     startRexForward?: typeof startRexForwardShare;
+    startSshAgentForward?: typeof startRexSshAgentForward;
     resolveTargetPeerImage?: typeof resolveTargetPeerImageAsync;
     upsertSupervision?: (record: SupervisionRecord) => Promise<boolean> | boolean;
     markSupervisionStopped?: typeof markWsHubSupervisionStopped;
@@ -2550,105 +2581,77 @@ export async function inspectRemotePeerViaRex(
   return { capture, process: proc };
 }
 
-/**
- * Stage platform-safe config bundle locally and copy to `remoteAgentDir` strictly via `rex cp -r`.
- * Strips host-only settings from `pi-config-settings.json`, rewrites `settings.json` to `/opt/pi-config`
- * in Podman mode (matching local Podman peers), and enforces `0o600` on `auth.json` and `settings.json`.
- */
-async function syncConfigBundleViaRex(
-  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile">,
-  manifest: ConfigBundleManifest,
-  remoteAgentDir: string,
-  extraFiles: Array<{ relPath: string; content: Buffer | string; mode: number }>,
-  rexDeps: RexDeps,
-  opts: { podmanMode?: boolean } = {},
-): Promise<void> {
-  const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-rex-cfg-"));
-  const payloadDir = path.join(stageDir, "agent");
-  fs.mkdirSync(payloadDir, { recursive: true, mode: 0o700 });
-  try {
-    let wroteSettingsJson = false;
-    for (const entry of manifest.files) {
-      const destPath = path.join(payloadDir, ...entry.relPath.split("/"));
-      fs.mkdirSync(path.dirname(destPath), { recursive: true, mode: 0o700 });
-      if (entry.relPath === "pi-config-settings.json") {
-        const raw = fs.readFileSync(entry.sourcePath, "utf8");
-        fs.writeFileSync(destPath, sanitizeBundledPiConfigSettings(raw), { mode: entry.mode });
-      } else if (opts.podmanMode && entry.relPath === "settings.json") {
-        const raw = fs.readFileSync(entry.sourcePath, "utf8");
-        fs.writeFileSync(destPath, rewriteRemotePodmanSettingsJson(raw), { mode: 0o600 });
-        try {
-          fs.chmodSync(destPath, 0o600);
-        } catch {
-          /* ignore */
-        }
-        wroteSettingsJson = true;
-      } else {
-        fs.copyFileSync(entry.sourcePath, destPath);
-        try {
-          fs.chmodSync(destPath, entry.mode);
-        } catch {
-          /* ignore */
-        }
-      }
-    }
-    if (opts.podmanMode && !wroteSettingsJson) {
-      const settingsDest = path.join(payloadDir, "settings.json");
-      fs.writeFileSync(settingsDest, rewriteRemotePodmanSettingsJson(null), { mode: 0o600 });
-      try {
-        fs.chmodSync(settingsDest, 0o600);
-      } catch {
-        /* ignore */
-      }
-    }
-    for (const extra of extraFiles) {
-      const destPath = path.join(payloadDir, ...extra.relPath.split("/"));
-      fs.mkdirSync(path.dirname(destPath), { recursive: true, mode: 0o700 });
-      fs.writeFileSync(destPath, extra.content, { mode: extra.mode });
-      try {
-        fs.chmodSync(destPath, extra.mode);
-      } catch {
-        /* ignore */
-      }
-    }
-
-    const prepRes = await rexExecScript(
-      machine,
-      `mkdir -p ${shellQuotePosix(path.posix.dirname(remoteAgentDir))} && chmod 700 ${shellQuotePosix(path.posix.dirname(remoteAgentDir))} && rm -f -- ${shellQuotePosix(`${remoteAgentDir}/ws-hub-endpoint.json`)}`,
-      { label: "prepare-agent-dir" },
-      rexDeps,
-    );
-    if (!prepRes.ok) {
-      throw new Error(prepRes.error);
-    }
-
-    const cpRes = await rexCopyToRemote(machine, [payloadDir], path.posix.dirname(remoteAgentDir), { recursive: true }, rexDeps);
-    if (!cpRes.ok) {
-      throw new Error(cpRes.error);
-    }
-
-    const chmodScript = [
-      `chmod 700 ${shellQuotePosix(remoteAgentDir)}`,
-      `if [ -f ${shellQuotePosix(`${remoteAgentDir}/auth.json`)} ]; then chmod 600 ${shellQuotePosix(`${remoteAgentDir}/auth.json`)}; fi`,
-      `if [ -f ${shellQuotePosix(`${remoteAgentDir}/settings.json`)} ]; then chmod 600 ${shellQuotePosix(`${remoteAgentDir}/settings.json`)}; fi`,
-      `if [ -f ${shellQuotePosix(`${remoteAgentDir}/trust.json`)} ]; then chmod 600 ${shellQuotePosix(`${remoteAgentDir}/trust.json`)}; fi`,
-    ].join(" && ");
-    const chmodRes = await rexExecScript(
-      machine,
-      chmodScript,
-      { label: "chmod-agent-dir" },
-      rexDeps,
-    );
-    if (!chmodRes.ok) {
-      throw new Error(chmodRes.error);
-    }
-  } finally {
-    try {
-      fs.rmSync(stageDir, { recursive: true, force: true });
-    } catch {
-      /* ignore */
-    }
+/** Write what a local peer would mount into `outDir`. The work is done by the script that local peers use. */
+async function packHostForRemotePeer(outDir: string, agentDir: string, cwd: string, env: NodeJS.ProcessEnv): Promise<HostMount[]> {
+  const packageRoot = resolvePackageRoot();
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    [
+      path.join(packageRoot, "scripts", "podman-peer-image.mjs"), "pack-host",
+      "--out", outDir, "--agent-dir", agentDir, "--package-root", packageRoot, "--workspace", "/workspace",
+      "--cwd", cwd,
+    ],
+    { env, encoding: "utf8", timeout: 60_000, maxBuffer: 16 * 1024 * 1024 },
+  );
+  const mounts = JSON.parse(stdout) as HostMount[];
+  for (const mount of mounts) {
+    if (!/\/pi-config-settings\.jsonc?$/.test(mount.containerPath)) continue;
+    const settingsPath = path.join(outDir, mount.hostPath);
+    fs.writeFileSync(settingsPath, sanitizeBundledPiConfigSettings(fs.readFileSync(settingsPath, "utf8")), { mode: 0o600 });
   }
+  return mounts;
+}
+
+/**
+ * Bring the user's own Pi folder, keys and logins to the remote machine, for its mounts.
+ * They lie in the folder of this peer, which is removed when the peer ends.
+ */
+async function syncHostMountsViaRex(
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile">,
+  remoteBase: string,
+  agentDir: string,
+  opts: { cwd: string; env: NodeJS.ProcessEnv; packHost?: typeof packHostForRemotePeer },
+  rexDeps: RexDeps,
+): Promise<HostMount[]> {
+  const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-rex-host-"));
+  const base = shellQuotePosix(remoteBase);
+  const remoteArchive = `${remoteBase}/host.tar.gz`;
+  const mustRun = async (script: string, label: string): Promise<void> => {
+    const res = await rexExecScript(machine, script, { label, captureOutput: false }, rexDeps);
+    if (!res.ok) throw new Error(res.error);
+  };
+  try {
+    const outDir = path.join(stageDir, "host");
+    fs.mkdirSync(outDir, { mode: 0o700 });
+    const mounts = await (opts.packHost ?? packHostForRemotePeer)(outDir, agentDir, opts.cwd, opts.env);
+    const archive = path.join(stageDir, "host.tar.gz");
+    await execFileAsync("tar", ["-czf", archive, "-C", outDir, "."], { timeout: 60_000 });
+    fs.chmodSync(archive, 0o600);
+
+    await mustRun(
+      `umask 077 && mkdir -p ${base} && chmod 700 ${base} && rm -rf -- ${shellQuotePosix(`${remoteBase}/mounts`)} ${shellQuotePosix(`${remoteBase}/project`)} ${shellQuotePosix(`${remoteBase}/repo.bundle`)} ${shellQuotePosix(`${remoteBase}/agent/ws-hub-endpoint.json`)}`,
+      "prepare-host-mounts",
+    );
+    const cpRes = await rexCopyToRemote(machine, [archive], remoteArchive, { timeoutMs: 120_000 }, rexDeps);
+    if (!cpRes.ok) throw new Error(cpRes.error);
+    await mustRun(
+      `tar -xzpf ${shellQuotePosix(remoteArchive)} -C ${base}; rc=$?; rm -f -- ${shellQuotePosix(remoteArchive)}; chmod 700 ${base}; exit $rc`,
+      "unpack-host-mounts",
+    );
+    return mounts.map((mount) => ({ ...mount, hostPath: `${remoteBase}/${mount.hostPath}` }));
+  } finally {
+    fs.rmSync(stageDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * The gpg agent, which knows the passphrase of a gpg key, cannot be reached from another machine.
+ * Without this, no commit there would work. Signing with an ssh key goes on, through the ssh agent.
+ */
+function remoteGitConfig(entries: HostGitConfigEntry[]): HostGitConfigEntry[] {
+  const format = entries.filter((entry) => entry.key === "gpg.format").pop()?.value ?? "openpgp";
+  if (format === "ssh") return entries;
+  return entries.filter((entry) => entry.key !== "commit.gpgsign" && entry.key !== "tag.gpgsign");
 }
 
 interface SyncedRemotePodmanArtifacts {
@@ -2666,6 +2669,7 @@ async function syncPodmanParityArtifactsViaRex(
   absRemoteBase: string,
   opts: {
     gitIdentity: HostGitIdentity;
+    gitConfig: readonly HostGitConfigEntry[];
     globalGitignoreSourcePath: string | null;
     qodoFiles: readonly StagedQodoAuthFile[];
     ownerInstanceId?: string | null;
@@ -2695,6 +2699,7 @@ async function syncPodmanParityArtifactsViaRex(
 
     const localGitconfig = path.join(stageDir, "gitconfig.seed");
     const gitconfigContent = formatGitconfigSeed(opts.gitIdentity, {
+      hostConfig: opts.gitConfig,
       hostGlobalGitignorePath: hasGlobalGitignore ? CONTAINER_GLOBAL_GITIGNORE_PATH : null,
     });
     fs.writeFileSync(localGitconfig, gitconfigContent, { mode: 0o600 });
@@ -3084,22 +3089,20 @@ async function spawnRemotePeerViaRex(
     const remoteEntrypointPath = piCfgRes.entrypointPath;
     const piConfigCached = piCfgRes.cached;
 
-    // 2. Collect & copy platform-safe config bundle (with Podman settings rewrite + trust.json) strictly via `rex cp`
-    const bundle = (args.deps?.collectBundle ?? collectPlatformSafeConfigBundle)(args.agentDir);
-    const extraFiles: Array<{ relPath: string; content: Buffer | string; mode: number }> = [
-      {
-        relPath: "trust.json",
-        content: `${JSON.stringify({ "/workspace": true }, null, 2)}\n`,
-        mode: 0o600,
-      },
-    ];
-    await syncConfigBundleViaRex(machine, bundle, absRemoteAgentDir, extraFiles, rexDeps, {
-      podmanMode: true,
-    });
+    // 2. Bring everything that a local peer mounts.
+    const hostEnv = args.deps?.hostEnv ?? process.env;
+    const hostMounts = await syncHostMountsViaRex(
+      machine,
+      absRemoteBase,
+      args.agentDir,
+      { cwd: args.cwd, env: hostEnv, packHost: args.deps?.packHost },
+      rexDeps,
+    );
+    throwIfCancelled();
 
     // 2b. Stage & sync gitconfig.seed, optional gitignore.global, and allowlisted host-qodo via `rex cp`
-    const hostEnv = args.deps?.hostEnv ?? process.env;
     const gitIdentity = (args.deps?.resolveGitIdentity ?? resolveHostGitIdentity)(args.cwd);
+    const gitConfig = remoteGitConfig(readHostGitConfig({ homeDir: hostEnv.HOME || os.homedir(), env: hostEnv, cwd: args.cwd }));
     const globalGitignoreSourcePath = args.deps?.resolveGlobalGitignore
       ? args.deps.resolveGlobalGitignore()
       : resolveHostGlobalGitignore({ env: hostEnv, logger: remotePeerLog });
@@ -3112,7 +3115,7 @@ async function spawnRemotePeerViaRex(
     const parityArtifacts: SyncedRemotePodmanArtifacts = await syncPodmanParityArtifactsViaRex(
       machine,
       absRemoteBase,
-      { gitIdentity, globalGitignoreSourcePath, qodoFiles, ownerInstanceId: instanceId },
+      { gitIdentity, gitConfig, globalGitignoreSourcePath, qodoFiles, ownerInstanceId: instanceId },
       rexDeps,
     );
     stagedHostQodoDir = parityArtifacts.hostQodoDir;
@@ -3120,9 +3123,7 @@ async function spawnRemotePeerViaRex(
 
     // 3. Provision 0o600 peer.env via `rex cp` (NEVER via `rex --env` or CLI argv!)
     const githubOrigin = isGitHubHttpsUrl(gitRes.spec.httpsUrl, hostEnv);
-    const githubToken = githubOrigin.ok
-      ? (args.deps?.resolveGithubToken ? args.deps.resolveGithubToken() : resolveGithubTokenFromHost(hostEnv))
-      : "";
+    const githubToken = args.deps?.resolveGithubToken ? args.deps.resolveGithubToken() : resolveGithubTokenFromHost(hostEnv);
     const envEntries: Array<readonly [string, string]> = [
       ["PI_WS_REMOTE_URL", effectiveWsPeerUrl],
       ["PI_WS_REMOTE_TOKEN", minted.token],
@@ -3153,7 +3154,7 @@ async function spawnRemotePeerViaRex(
     if (cleanedParentSessionId && !/[\x00-\x1f]/.test(cleanedParentSessionId)) {
       envEntries.push(["PI_COMS_PARENT_SESSION_ID", cleanedParentSessionId]);
     }
-    if (githubOrigin.ok && githubToken) {
+    if (githubToken) {
       envEntries.push(["GITHUB_TOKEN", githubToken]);
       const explicitGhToken = (
         args.deps?.hostEnv
@@ -3164,22 +3165,17 @@ async function spawnRemotePeerViaRex(
     }
     const codexLogin = codexPeersEnabled(args.cwd) ? readCodexPeerLogin({ homeDir: hostEnv.HOME || os.homedir(), env: hostEnv }).login : undefined;
     if (codexLogin) envEntries.push(["PI_PEER_CODEX_LOGIN", codexLogin]);
-    // Forward DEFAULT_PASSTHROUGH_ENV_KEYS (+ provider-specific keys) via the shared collector
-    // strictly into 0o600 peer.env. Never inherit the spawning session's own per-launch COMS
-    // secrets/identity (`PI_COMS_SHUTDOWN_TOKEN`, `PI_COMS_PARENT_SESSION_ID`, `PI_COMS_INSTANCE_ID`),
-    // and never forward `GITHUB_TOKEN`/`GH_TOKEN` for non-GitHub origins.
+    // The rest of the user's environment, as for a local peer. The identity of the session that starts the
+    // peer (`PI_COMS_SHUTDOWN_TOKEN`, `PI_COMS_PARENT_SESSION_ID`, `PI_COMS_INSTANCE_ID`) is not the peer's.
     const explicitEnvKeys = new Set(envEntries.map(([k]) => k));
     const excludedPassthroughKeys = new Set<string>([
       "PI_COMS_SHUTDOWN_TOKEN",
       "PI_COMS_PARENT_SESSION_ID",
       "PI_COMS_INSTANCE_ID",
-      ...(githubOrigin.ok ? [] : ["GITHUB_TOKEN", "GH_TOKEN"]),
     ]);
     const passthroughEntries = collectPodmanPassthroughEnvEntries({
       env: hostEnv,
-      provider: rawProvider || null,
-      model: rawModel || null,
-      hostModelsJsonPath: path.join(args.agentDir, "models.json"),
+      hostMounts,
       explicitEnvKeys,
       excludeKeys: excludedPassthroughKeys,
       rejectControlChars: true,
@@ -3212,7 +3208,7 @@ async function spawnRemotePeerViaRex(
       }
     }
 
-    // 4. Clone/refresh git repo via Rex (handles unpushed local branches) + copy optional workspaceExtras via `rex cp`
+    // 4. Clone/refresh git repo via Rex (handles unpushed local branches)
     const cloneScript = buildRemoteGitCloneScript({
       envFile: absRemoteEnvFile,
       workspaceDir: absRemoteWorkspace,
@@ -3223,11 +3219,12 @@ async function spawnRemotePeerViaRex(
       githubHost: githubOrigin.ok ? githubOrigin.host : null,
       githubToken: githubOrigin.ok ? githubToken : null,
       chmodEnvFile: true,
+      packedDir: absRemoteBase,
     });
     const cloneRes = await rexExecScript(
       machine,
       cloneScript,
-      { label: `clone-${cname}`, timeoutMs: 120_000 },
+      { label: `clone-${cname}`, timeoutMs: 600_000 },
       cancellableRexDeps,
     );
     throwIfCancelled();
@@ -3240,15 +3237,6 @@ async function spawnRemotePeerViaRex(
       );
     }
 
-    if (args.workspaceExtras && args.workspaceExtras.length > 0) {
-      const existingExtras = args.workspaceExtras.filter((p) => typeof p === "string" && p.trim().length > 0);
-      if (existingExtras.length > 0) {
-        const cpExtras = await rexCopyToRemote(machine, existingExtras, absRemoteWorkspace, { recursive: true }, rexDeps);
-        if (!cpExtras.ok) {
-          throw new Error(cpExtras.error);
-        }
-      }
-    }
     throwIfCancelled();
 
     // 5. Launch remote Podman peer in a persistent Rex block (`--focus=false --keep-open --json`), keeping peer.env across exit-75 reloads and removing it on exit/teardown
@@ -3269,10 +3257,7 @@ async function spawnRemotePeerViaRex(
       gitconfigSeedPath: parityArtifacts.gitconfigSeedPath,
       globalGitignorePath: parityArtifacts.globalGitignorePath,
       hostQodoDir: parityArtifacts.hostQodoDir,
-      // pi-config reads global settings from `~/.pi/`, not from the agent dir the bundle is copied to.
-      piConfigSettingsPath: bundle.files.some((file) => file.relPath === "pi-config-settings.json")
-        ? `${absRemoteAgentDir}/pi-config-settings.json`
-        : null,
+      hostMounts,
       peerBaseDir: absRemoteBase,
       instanceId,
       // Use host-reachable probe URL for the remote host-side watchdog (never host.containers.internal,
@@ -3283,6 +3268,7 @@ async function spawnRemotePeerViaRex(
       foregroundForRex: true,
     });
     launchedContainerName = containerName;
+    await (args.deps?.startSshAgentForward ?? startRexSshAgentForward)(machine, rexDeps, hostEnv);
 
     const runRes = await rexRunBlock(
       machine,
@@ -3365,7 +3351,7 @@ async function spawnRemotePeerViaRex(
       podmanImage,
       usedRexForward,
       hubLeaseMs,
-      configFilesSynced: bundle.files.length,
+      hostMounts: hostMounts.length,
       piConfigSynced: Boolean(remotePiConfigDir),
       piConfigCached,
       hasGlobalGitignore: Boolean(parityArtifacts?.globalGitignorePath),
@@ -3490,7 +3476,7 @@ async function spawnRemotePeerViaRex(
  *    missing content-hashed Podman images via `syncRemotePodmanImageViaRex` and opening a
  *    scoped-auth `rex forward share` reverse tunnel if hub bind is loopback or direct reverse hub probe fails.
  * 3. Mints a revocable per-peer WS bearer token (`remote: true`, `machine: alias`).
- * 4. Syncs the platform-safe config bundle (`auth.json` `0o600`, no `node_modules`/binaries/keys).
+ * 4. Copies what a local peer mounts: the user's Pi folder, keys and logins (see `packHostMounts`).
  * 5. Clones the git repo via HTTPS + `GITHUB_TOKEN` (stdin `0o600` env, never in argv).
  * 6. Launches the remote Podman peer container with `--hub-lease-ms` orphan watchdog.
  * 7. Persists a host-side supervision record for `coms_peer_kill` and attach commands.

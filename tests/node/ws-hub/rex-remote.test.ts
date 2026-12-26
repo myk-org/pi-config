@@ -904,7 +904,7 @@ describe("Rex transport operations", () => {
           fileCount: 42,
         }),
         mintToken: async () => ({ tokenId: "tok-1", token: "pirm_secret_ws_token" }),
-        collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
+        packHost: async () => [],
         upsertSupervision: async () => true,
         rexDeps: { runRex, env: {} },
       },
@@ -1585,10 +1585,11 @@ describe("Rex hardening helpers", () => {
     if (!res.ok) assert.match(res.error, /REMOTE_SETTINGS_PATH/);
   });
 
-  it("blocks admin hub HTTP routes through createScopedRexHubProxy while allowing GET /api/health", async () => {
+  it("lets only the peer's own hub routes through createScopedRexHubProxy, with its token", async () => {
     const upstream = http.createServer((req, res) => {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, path: req.url }));
+      req.on("data", (chunk) => res.write(chunk));
+      req.on("end", () => res.end(req.headers.authorization));
     });
     await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
     const upPort = (upstream.address() as any).port as number;
@@ -1603,6 +1604,10 @@ describe("Rex hardening helpers", () => {
       assert.equal(machinesRes.status, 403);
       const tokensRes = await fetch(`http://127.0.0.1:${proxy.port}/api/tokens`, { method: "POST" });
       assert.equal(tokensRes.status, 403);
+      const memory = (token: string) =>
+        fetch(`http://127.0.0.1:${proxy.port}/api/coms/memory`, { method: "POST", body: "change;", headers: { Authorization: `Bearer ${token}` } });
+      assert.equal(await (await memory("pirm_expected_token_xyz")).text(), "change;Bearer pirm_expected_token_xyz");
+      assert.equal((await memory("other")).status, 403);
     } finally {
       proxy.close();
       upstream.close();
@@ -1909,7 +1914,7 @@ describe("Rex hardening helpers", () => {
           fileCount: 42,
         }),
         mintToken: async () => ({ tokenId: "tok-f1", token: "pirm_fwd_tok" }),
-        collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
+        packHost: async () => [],
         upsertSupervision: async () => true,
         rexDeps: { runRex, env: {} },
       },
@@ -1957,7 +1962,7 @@ describe("Rex hardening helpers", () => {
     const headSha = "deadbeef";
     const onBranch = buildRemoteGitCloneScript({ ...base, branch: "feature", headSha });
     const pin = onBranch.slice(onBranch.lastIndexOf("git clone"));
-    assert.match(pin, /fetch --depth 1 origin 'deadbeef'/, "the commit is set after the clone");
+    assert.match(pin, /fetch origin 'deadbeef'/, "the commit is set after the clone");
     assert.match(pin, new RegExp(`"not our ref".*exit ${REMOTE_COMMIT_MISSING_EXIT_CODE}`));
     assert.match(pin, /checkout -f -B 'feature' 'deadbeef'$/m);
 

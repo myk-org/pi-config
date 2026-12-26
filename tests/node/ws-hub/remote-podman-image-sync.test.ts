@@ -453,7 +453,7 @@ describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
         mintToken: async () => ({ tokenId: "tok-sync-1", token: "raw-token" }),
         upsertSupervision: async () => true,
         revokeToken: async () => true,
-        collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
+        packHost: async () => [],
         rexDeps: { runRex },
       },
     });

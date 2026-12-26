@@ -1534,6 +1534,26 @@ describe("COMS spawn slots, waitlists, autostart leases & supervision on pi-ws-s
     assert.equal(victimHttp.status, 403);
   });
 
+  it("makes the memory changes of a remote peer in its project, and only there", async () => {
+    const tmpDir = makeTmpDir("coms-hub-memory-");
+    server = await startPiWsServer({
+      port: 0, lockfilePath: null, comsQueuePath: null, tokenStorePath: path.join(tmpDir, "tokens.json"),
+      isLocalClient: (req) => !req.headers.authorization,
+    });
+    const mint = async (label: string) =>
+      (await httpJson(server!.port, "POST", "/api/tokens", { body: { scope: "peer", role: "peer", label } })).body.token;
+    const record = { cname: "far", project: "demo", cwd: "/remote/ws", sourceCwd: tmpDir, machine: "build-host", remote: true, instanceId: "i1" };
+    assert.equal((await httpJson(server.port, "POST", "/api/coms/supervision", { body: { record } })).status, 200);
+    const change = { op: "add", input: { category: "lesson", text: "Run the slow checks in parallel on the build host" } };
+    const post = (token: string) =>
+      httpJson(server!.port, "POST", "/api/coms/memory", { headers: { Authorization: `Bearer ${token}` }, body: { name: "far", project: "demo", change } });
+
+    assert.equal((await post(await mint("remote-rex:build-host:other@demo"))).status, 403);
+    assert.deepEqual((await post(await mint("remote-rex:build-host:far@demo"))).body, { ok: true, applied: true });
+    const topics = path.join(tmpDir, ".pi/memory/topics");
+    assert.match(fs.readdirSync(topics).map((file) => fs.readFileSync(path.join(topics, file), "utf8")).join(""), /Run the slow checks in parallel/);
+  });
+
   it("blocks non-loopback authenticated clients from COMS coordination mutations even when bound to 0.0.0.0", async () => {
     const tmpDir = makeTmpDir("coms-hub-nonloopback-");
     server = await startPiWsServer({
