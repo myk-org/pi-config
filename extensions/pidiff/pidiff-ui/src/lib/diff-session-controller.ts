@@ -142,7 +142,7 @@ function normalizePath(p: string): string {
 
 /**
  * Compare a candidate path against a trusted server-supplied target path and its optional
- * host-verified `canonicalPath` alias (for Stow/symlinked `~/.pi` sandboxes). Never infers
+ * host-verified `canonicalPath` alias (for sandboxes below a linked `~/.pi`). Never infers
  * alias equivalence from container names alone, so distinct sandbox bases cannot collide.
  */
 function matchesPathWithAlias(

@@ -209,8 +209,8 @@ describe("getPiInvocation pruned release recovery (#1493)", () => {
 	});
 
 	it("keeps process.argv[1] when running through a symlinked copy of the active release", () => {
-		const root = createTempRoot("pi-inv-stow-");
-		const realAgentDir = join(root, "dotfiles-agent");
+		const root = createTempRoot("pi-inv-link-");
+		const realAgentDir = join(root, "real-agent");
 		const linkAgentDir = join(root, "linked-agent");
 		const { binDir, installRoot } = createManagedLauncher(realAgentDir, "1.7.0");
 		createRelease(installRoot, "1.7.0");

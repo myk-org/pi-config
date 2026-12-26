@@ -234,7 +234,7 @@ export function inspectVerifiedPodmanSandbox(
 
   const cname = typeof parsed.cname === "string" && parsed.cname.trim() ? parsed.cname.trim() : undefined;
   const project = typeof parsed.project === "string" && parsed.project.trim() ? parsed.project.trim() : undefined;
-  // Logical path under the configured sandbox base (preserves Stow/symlinked `~/.pi` prefixes
+  // Logical path under the configured sandbox base (preserves the prefix of a linked `~/.pi`
   // matching `session.cwd` and Statuspage `?worktree=` URLs while `workspaceDir` stays canonical).
   const displayWorkspacePath = path.join(sandboxBase, containerName, "workspace");
 

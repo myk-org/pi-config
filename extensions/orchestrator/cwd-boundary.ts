@@ -1341,7 +1341,7 @@ function isInSkillRoots(
   if (isInPiPlace(canonicalTarget, lexicalAbs, skillRoots, homeDir)) return true;
 
   // Allow read/execute access to symlinked individual skill directories inside dedicated skill roots
-  // (e.g. `~/.agents/skills/rex/SKILL.md -> ~/dotfiles/.agents/skills/rex/SKILL.md`),
+  // (e.g. a linked `~/.agents/skills/<name>/SKILL.md`),
   // while blocking `..` traversal, arbitrary file/non-skill symlinks, and nested re-escapes (#1753, #1780).
   if (lexicalAbs !== null) {
     const candidateSkillRoots = new Set<string>();
@@ -1411,7 +1411,7 @@ const BUNDLED_PI_CONFIG_ASSET_SUBDIRS = [
 ] as const;
 
 interface BundledAssetRootSpec {
-  /** Trusted canonical ancestor (resolved past dotfiles-symlinked `~/.pi` or `PI_CONFIG_ROOT`). */
+  /** Trusted canonical ancestor (resolved past a linked `~/.pi` or `PI_CONFIG_ROOT`). */
   trustedBase: string;
   /** Exact non-symlink relative segments from `trustedBase` to the asset subdirectory. */
   relSegments: readonly string[];
@@ -1471,7 +1471,7 @@ function hasSymlinkInRelativeSegments(baseDir: string, relSegments: readonly str
  * read/exec-only `pi-orchestrator-config` package subdirectory (`scripts/`, `templates/`,
  * `agents/`, `rules/`, `prompts/`, `docs/`).
  *
- * Allows dotfiles-symlinked home dirs (`~/.pi -> ~/dotfiles/.pi`) because `agentDir` is
+ * Allows a linked `~/.pi` because `agentDir` is
  * canonicalized once before appending package/asset components, while rejecting symlinks
  * at the package boundary, asset-directory boundary, or file level. Never matches `~/.pi/`
  * config or secret files (`auth.json`, `pi-config-settings.json`, `.env`, `discord.env`, `models.json`).

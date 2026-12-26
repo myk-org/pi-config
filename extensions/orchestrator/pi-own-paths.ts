@@ -15,7 +15,7 @@ import { expandHomePath, isPathInsideFolder, resolveCanonicalPath } from "./rest
 export interface PiPlace {
   /** The path as people write it. */
   lexicalRoot: string;
-  /** The same path below the real `~/.pi`, which may be a link into a dotfiles folder. */
+  /** The same path below the real `~/.pi`, which may be a link. */
   root: string;
 }
 

@@ -333,18 +333,18 @@ describe("createDiffSessionController — URL deep-link, Podman sandboxes & unav
   });
 
   it("handles Podman sandbox deep-links, on-disk watch-worktree probing + reconnect retry, canonicalPath aliases, and removed tab fallback", () => {
-    const logical = "/home/user/.pi/sandboxes/pi-peer-proj-stow-0001/workspace";
-    const canonical = "/home/user/dotfiles/.pi/sandboxes/pi-peer-proj-stow-0001/workspace";
-    const sandboxWt: Worktree = { path: logical, canonicalPath: canonical, branch: "feat/stow", head: "bbb", isMain: false, sandbox: "podman", containerName: "pi-peer-proj-stow-0001", peerName: "peer-stow" };
+    const logical = "/home/user/.pi/sandboxes/pi-peer-proj-linked-0001/workspace";
+    const canonical = "/home/user/linked/.pi/sandboxes/pi-peer-proj-linked-0001/workspace";
+    const sandboxWt: Worktree = { path: logical, canonicalPath: canonical, branch: "feat/linked", head: "bbb", isMain: false, sandbox: "podman", containerName: "pi-peer-proj-linked-0001", peerName: "peer-linked" };
     const sMain = makeSession({ sessionId: "main-1", worktrees: [{ path: "/repo/main", branch: "main", head: "aaa", isMain: true }, sandboxWt] });
 
     // Matches canonicalPath alias, accepts canonical diff_update cwd, resets when tab removed
     const sent: object[] = [];
-    const ctrl = createDiffSessionController({ send: (m) => { sent.push(m); return true; }, locationSearch: `?worktree=${encodeURIComponent(canonical)}&branch=feat%2Fstow` });
+    const ctrl = createDiffSessionController({ send: (m) => { sent.push(m); return true; }, locationSearch: `?worktree=${encodeURIComponent(canonical)}&branch=feat%2Flinked` });
     ctrl.handleMessage({ type: "sessions-list", sessions: [sMain] });
     assert.equal(ctrl.getState().activeWorktree?.path, logical);
-    ctrl.handleMessage({ type: "diff_update", mode: "branch", branch: "feat/stow", cwd: canonical, committed: [{ name: "stow.ts", oldContents: "", newContents: "ok\n", status: "added" }], staged: [], unstaged: [] });
-    assert.equal(ctrl.getState().diffData.files[0]?.name, "stow.ts");
+    ctrl.handleMessage({ type: "diff_update", mode: "branch", branch: "feat/linked", cwd: canonical, committed: [{ name: "linked.ts", oldContents: "", newContents: "ok\n", status: "added" }], staged: [], unstaged: [] });
+    assert.equal(ctrl.getState().diffData.files[0]?.name, "linked.ts");
 
     sent.length = 0;
     ctrl.handleMessage({ type: "session_updated", session: { ...sMain, worktrees: [{ path: "/repo/main", branch: "main", head: "aaa", isMain: true }] } });
@@ -354,7 +354,7 @@ describe("createDiffSessionController — URL deep-link, Podman sandboxes & unav
 
     // Background canonical sandbox status_changed does not mark active host worktree tab stale
     const hostWt: Worktree = { path: "/repo/main", branch: "main", head: "aaa", isMain: false };
-    const sPodman = makeSession({ sessionId: `7:${logical}`, cwd: logical, canonicalPath: canonical, branch: "feat/stow", sandbox: "podman", worktrees: [{ ...sandboxWt, isMain: true }, hostWt] });
+    const sPodman = makeSession({ sessionId: `7:${logical}`, cwd: logical, canonicalPath: canonical, branch: "feat/linked", sandbox: "podman", worktrees: [{ ...sandboxWt, isMain: true }, hostWt] });
     const bgCtrl = createDiffSessionController({ send: () => true });
     bgCtrl.handleMessage({ type: "sessions-list", sessions: [sPodman] });
     bgCtrl.switchWorktree(hostWt);
@@ -364,7 +364,7 @@ describe("createDiffSessionController — URL deep-link, Podman sandboxes & unav
     bgCtrl.dispose();
 
     // Rejects same containerName under different sandbox base
-    const badCtrl = createDiffSessionController({ send: () => true, locationSearch: `?worktree=${encodeURIComponent("/tmp/other/pi-peer-proj-stow-0001/workspace")}` });
+    const badCtrl = createDiffSessionController({ send: () => true, locationSearch: `?worktree=${encodeURIComponent("/tmp/other/pi-peer-proj-linked-0001/workspace")}` });
     badCtrl.handleMessage({ type: "sessions-list", sessions: [sMain] });
     assert.equal(badCtrl.getState().activeWorktree, null);
     badCtrl.dispose();

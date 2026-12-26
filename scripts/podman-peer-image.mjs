@@ -4187,7 +4187,7 @@ function safeRealPath(filePath) {
 
 /**
  * Determine whether `argv1` points to this module, resolving symlinks on both sides
- * so dotfiles installs (e.g. `~/.pi -> ~/dotfiles/.pi`) never silently skip CLI mode.
+ * so a linked `~/.pi` never silently skip CLI mode.
  */
 export function isCliEntrypoint(argv1, moduleUrl = import.meta.url) {
   if (!argv1) return false;

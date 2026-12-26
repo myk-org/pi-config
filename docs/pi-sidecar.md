@@ -387,7 +387,7 @@ For a flagged provider whose native listing succeeds, `POST
 /models/for-api-key` returns the **union** of the live gateway listing and the
 provider's manifest-configured `models[]` (snapshot at startup, same file
 read as the flag). Real case: an Acme gateway lists 15 models via
-`/v1/models` but not the manually configured `rits/zai-org/glm-5-3` — the
+`/v1/models` but not the manually configured `vendor/zai-org/glm-5-3` — the
 response contains both. Manifest-only models are appended after the live
 entries in the same response shape (`provider`/`id`/`name`/`source`, plus
 `capabilities.inputTokenLimit`/`capabilities.outputTokenLimit` when configured —

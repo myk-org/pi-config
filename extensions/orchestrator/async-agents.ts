@@ -405,7 +405,7 @@ export function resolveJitiCliPath(
     }
   }
 
-  // Strategy 3: this package's own node_modules (git/stow clones ship jiti).
+  // Strategy 3: this package's own node_modules (Git clones ship jiti).
   if (!jitiCliPath) {
     try {
       jitiCliPath = findJitiUnder("extension-dir", path.dirname(fileURLToPath(import.meta.url)));
