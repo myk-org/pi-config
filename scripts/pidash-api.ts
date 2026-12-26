@@ -3164,7 +3164,6 @@ export function collectDecisionModel(
     timeoutMs,
     stats,
     advisorPreGate: stats.advisorPreGate,
-    agentRouter: stats.agentRouter,
     memoryTelemetry: stats.memoryTelemetry,
   };
 }
@@ -3248,7 +3247,6 @@ export function collectSecurity(deps: PidashApiDeps, cwd: string, opts: { remote
       costUsd: decisionModel.stats.costUsd,
       lastError: decisionModel.stats.lastError,
       advisorPreGate: decisionModel.advisorPreGate,
-      agentRouter: decisionModel.agentRouter,
       bashCalls: decisionModel.stats.bashCalls,
       bashBlocks: decisionModel.stats.bashBlocks,
       bashFallbacks: decisionModel.stats.bashFallbacks,

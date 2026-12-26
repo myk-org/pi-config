@@ -177,25 +177,6 @@ export interface AdvisorPreGateStats {
   lastDecisionAt: string | null;
 }
 
-export interface AgentRouterStats {
-  /** Total specialist agent classifications completed. */
-  classifications: number;
-  /** Classifications where the suggested specialist matched the explicitly chosen agent. */
-  agreements: number;
-  /** Classifications where the router surfaced a non-blocking alternative suggestion. */
-  suggestions: number;
-  /** Router errors/timeouts that fell back cleanly to null. */
-  fallbacks: number;
-  /** Most recently suggested specialist agent name (non-sensitive identifier). */
-  lastSuggestedAgent: string | null;
-  /** Confidence (0..1) of the most recent classification. */
-  lastConfidence: number | null;
-  /** Most recent router attribution tag (e.g. `[decision-model: provider/model · route:ts-expert]`). */
-  lastAttribution: string | null;
-  /** ISO timestamp of the most recent router decision. */
-  lastRoutedAt: string | null;
-}
-
 export type DecisionSecurityMetric =
   | "bash_call"
   | "bash_block"
@@ -226,7 +207,6 @@ export interface DecisionModelRuntimeStats {
   lastError: string | null;
   lastUpdatedAt: string | null;
   advisorPreGate: AdvisorPreGateStats;
-  agentRouter: AgentRouterStats;
   /** Stage-B bash security decision-model evaluations completed. */
   bashCalls: number;
   /** Stage-B bash commands blocked/denied via decision model. */
@@ -386,13 +366,6 @@ export interface DecisionModelStatsStore {
     attribution?: string | null;
     nowMs?: number;
   }): DecisionModelRuntimeStats;
-  recordAgentRouter(entry: {
-    outcome: "classified" | "agree" | "suggest" | "fallback";
-    suggestedAgent?: string | null;
-    confidence?: number | null;
-    attribution?: string | null;
-    nowMs?: number;
-  }): DecisionModelRuntimeStats;
   recordSecurityMetric(metric: DecisionSecurityMetric, count?: number, nowMs?: number): DecisionModelRuntimeStats;
   recordMemoryTelemetry(
     key: DecisionModelMemoryTelemetryKey,
@@ -411,19 +384,6 @@ export function createEmptyAdvisorPreGateStats(): AdvisorPreGateStats {
     estimatedTokensSaved: 0,
     lastAttribution: null,
     lastDecisionAt: null,
-  };
-}
-
-export function createEmptyAgentRouterStats(): AgentRouterStats {
-  return {
-    classifications: 0,
-    agreements: 0,
-    suggestions: 0,
-    fallbacks: 0,
-    lastSuggestedAgent: null,
-    lastConfidence: null,
-    lastAttribution: null,
-    lastRoutedAt: null,
   };
 }
 
@@ -450,7 +410,6 @@ export function createEmptyDecisionModelStats(): DecisionModelRuntimeStats {
     lastError: null,
     lastUpdatedAt: null,
     advisorPreGate: createEmptyAdvisorPreGateStats(),
-    agentRouter: createEmptyAgentRouterStats(),
     bashCalls: 0,
     bashBlocks: 0,
     bashFallbacks: 0,
@@ -483,20 +442,6 @@ function sanitizeShortLabel(value: unknown, maxLen = 160): string | null {
   return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
 }
 
-function sanitizeAgentIdentifier(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  if (!trimmed || trimmed.length > 80) return null;
-  if (!/^[a-zA-Z0-9._-]+$/.test(trimmed)) return null;
-  return trimmed;
-}
-
-function sanitizeConfidence(value: unknown): number | null {
-  if (typeof value !== "number" || !Number.isFinite(value)) return null;
-  const clamped = Math.max(0, Math.min(1, value));
-  return Math.round(clamped * 10000) / 10000;
-}
-
 function sanitizeIsoTimestamp(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim().slice(0, 64) : null;
 }
@@ -513,23 +458,6 @@ function sanitizeAdvisorPreGateStats(raw: unknown): AdvisorPreGateStats {
     estimatedTokensSaved: nonNegativeInt(r.estimatedTokensSaved),
     lastAttribution: sanitizeShortLabel(r.lastAttribution),
     lastDecisionAt: sanitizeIsoTimestamp(r.lastDecisionAt),
-  };
-}
-
-function sanitizeAgentRouterStats(raw: unknown): AgentRouterStats {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return createEmptyAgentRouterStats();
-  }
-  const r = raw as Record<string, unknown>;
-  return {
-    classifications: nonNegativeInt(r.classifications),
-    agreements: nonNegativeInt(r.agreements),
-    suggestions: nonNegativeInt(r.suggestions),
-    fallbacks: nonNegativeInt(r.fallbacks),
-    lastSuggestedAgent: sanitizeAgentIdentifier(r.lastSuggestedAgent),
-    lastConfidence: sanitizeConfidence(r.lastConfidence),
-    lastAttribution: sanitizeShortLabel(r.lastAttribution),
-    lastRoutedAt: sanitizeIsoTimestamp(r.lastRoutedAt),
   };
 }
 
@@ -587,7 +515,6 @@ export function sanitizeDecisionModelStats(raw: unknown): DecisionModelRuntimeSt
     lastError,
     lastUpdatedAt,
     advisorPreGate: sanitizeAdvisorPreGateStats(r.advisorPreGate),
-    agentRouter: sanitizeAgentRouterStats(r.agentRouter),
     bashCalls,
     bashBlocks,
     bashFallbacks,
@@ -606,7 +533,6 @@ export function aggregateDecisionModelStats(
   const aggMem = agg.memoryTelemetry!;
   let latestMs = -1;
   let latestAdvisorMs = -1;
-  let latestRouterMs = -1;
   for (const item of items) {
     if (!item) continue;
     const s = sanitizeDecisionModelStats(item);
@@ -657,31 +583,6 @@ export function aggregateDecisionModelStats(
     } else if (agg.advisorPreGate.lastAttribution === null && s.advisorPreGate.lastAttribution !== null) {
       agg.advisorPreGate.lastAttribution = s.advisorPreGate.lastAttribution;
     }
-
-    agg.agentRouter.classifications += s.agentRouter.classifications;
-    agg.agentRouter.agreements += s.agentRouter.agreements;
-    agg.agentRouter.suggestions += s.agentRouter.suggestions;
-    agg.agentRouter.fallbacks += s.agentRouter.fallbacks;
-    const routerMs = s.agentRouter.lastRoutedAt ? Date.parse(s.agentRouter.lastRoutedAt) : Number.NaN;
-    if (Number.isFinite(routerMs) && routerMs >= latestRouterMs) {
-      latestRouterMs = routerMs;
-      agg.agentRouter.lastRoutedAt = s.agentRouter.lastRoutedAt;
-      if (s.agentRouter.lastSuggestedAgent !== null) {
-        agg.agentRouter.lastSuggestedAgent = s.agentRouter.lastSuggestedAgent;
-        agg.agentRouter.lastConfidence = s.agentRouter.lastConfidence;
-      }
-      if (s.agentRouter.lastAttribution !== null) {
-        agg.agentRouter.lastAttribution = s.agentRouter.lastAttribution;
-      }
-    } else {
-      if (agg.agentRouter.lastSuggestedAgent === null && s.agentRouter.lastSuggestedAgent !== null) {
-        agg.agentRouter.lastSuggestedAgent = s.agentRouter.lastSuggestedAgent;
-        agg.agentRouter.lastConfidence = s.agentRouter.lastConfidence;
-      }
-      if (agg.agentRouter.lastAttribution === null && s.agentRouter.lastAttribution !== null) {
-        agg.agentRouter.lastAttribution = s.agentRouter.lastAttribution;
-      }
-    }
   }
   agg.avgLatencyMs = agg.calls > 0 ? Math.round((agg.totalLatencyMs / agg.calls) * 100) / 100 : 0;
   return agg;
@@ -693,7 +594,6 @@ export function createDecisionModelStatsStore(): DecisionModelStatsStore {
   const snapshot = (): DecisionModelRuntimeStats => ({
     ...state,
     advisorPreGate: { ...state.advisorPreGate },
-    agentRouter: { ...state.agentRouter },
     memoryTelemetry: { ...(state.memoryTelemetry ?? createEmptyDecisionModelMemoryTelemetry()) },
   });
 
@@ -750,26 +650,6 @@ export function createDecisionModelStatsStore(): DecisionModelStatsStore {
       const cleanAttr = sanitizeShortLabel(attribution);
       if (cleanAttr) state.advisorPreGate.lastAttribution = cleanAttr;
       state.advisorPreGate.lastDecisionAt = iso;
-      state.lastUpdatedAt = iso;
-      return snapshot();
-    },
-    recordAgentRouter({ outcome, suggestedAgent, confidence, attribution, nowMs = Date.now() }) {
-      const iso = new Date(nowMs).toISOString();
-      if (outcome === "fallback") {
-        state.agentRouter.fallbacks += 1;
-      } else {
-        state.agentRouter.classifications += 1;
-        if (outcome === "agree") state.agentRouter.agreements += 1;
-        else if (outcome === "suggest") state.agentRouter.suggestions += 1;
-      }
-      const cleanAgent = sanitizeAgentIdentifier(suggestedAgent);
-      if (cleanAgent) {
-        state.agentRouter.lastSuggestedAgent = cleanAgent;
-        state.agentRouter.lastConfidence = sanitizeConfidence(confidence);
-      }
-      const cleanAttr = sanitizeShortLabel(attribution);
-      if (cleanAttr) state.agentRouter.lastAttribution = cleanAttr;
-      state.agentRouter.lastRoutedAt = iso;
       state.lastUpdatedAt = iso;
       return snapshot();
     },
@@ -865,23 +745,6 @@ export function recordAdvisorPreGateOutcome(
   store: DecisionModelStatsStore = defaultStatsStore,
 ): DecisionModelRuntimeStats {
   const snap = store.recordAdvisorPreGate(entry);
-  emitStatsEvent(pi, snap);
-  return snap;
-}
-
-/** Record a specialist agent router outcome and broadcast updated stats to PiDash. */
-export function recordAgentRouterOutcome(
-  pi: PiAppendUsageLike | null | undefined,
-  entry: {
-    outcome: "classified" | "agree" | "suggest" | "fallback";
-    suggestedAgent?: string | null;
-    confidence?: number | null;
-    attribution?: string | null;
-    nowMs?: number;
-  },
-  store: DecisionModelStatsStore = defaultStatsStore,
-): DecisionModelRuntimeStats {
-  const snap = store.recordAgentRouter(entry);
   emitStatsEvent(pi, snap);
   return snap;
 }
