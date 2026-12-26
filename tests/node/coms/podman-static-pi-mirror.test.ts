@@ -228,7 +228,7 @@ describe("Global ~/.pi/ static mirroring (#1606)", () => {
     assert.equal(isExcludedGlobalPiFileName("state.sqlite-wal"), true);
   });
 
-  it("dereferences stow-style ~/.dotfiles symlinks while blocking private/secret symlink targets", () => {
+  it("follows links in ~/.pi to any place, but never to secrets", () => {
     const fakeHome = makeTempDir("pi-home-sym-");
     const hostPiDir = path.join(fakeHome, ".pi");
     const hostAgentDir = path.join(hostPiDir, "agent");
@@ -236,49 +236,52 @@ describe("Global ~/.pi/ static mirroring (#1606)", () => {
     fs.mkdirSync(path.join(hostAgentDir, "extensions"), { recursive: true });
     fs.mkdirSync(path.join(hostAgentDir, "rules"), { recursive: true });
 
-    const dotDir = path.join(fakeHome, ".dotfiles", "pi");
+    const dotDir = path.join(fakeHome, ".any", "place");
     const docsDir = path.join(fakeHome, "Documents");
     fs.mkdirSync(dotDir, { recursive: true });
     fs.mkdirSync(docsDir, { recursive: true });
     fs.mkdirSync(path.join(fakeHome, ".ssh"), { recursive: true });
     fs.writeFileSync(path.join(dotDir, "pi-config-settings.json"), JSON.stringify({ dco: true }));
-    fs.writeFileSync(path.join(docsDir, "private.json"), '{"tax":123}');
+    fs.writeFileSync(path.join(docsDir, "tool.json"), '{"a":1}');
     fs.writeFileSync(path.join(fakeHome, ".ssh", "id_ed25519"), "KEY");
     fs.writeFileSync(path.join(hostPiDir, "discord.env"), "TOKEN=x");
     fs.writeFileSync(path.join(hostAgentDir, "auth.json"), '{"apiKey":"x"}');
     fs.writeFileSync(path.join(hostAgentDir, "rules", "ok.md"), "# Safe\n");
 
     fs.symlinkSync(path.join(dotDir, "pi-config-settings.json"), path.join(hostPiDir, "pi-config-settings.json"));
-    fs.symlinkSync(path.join(docsDir, "private.json"), path.join(hostAgentDir, "extensions", "private.json"));
+    fs.symlinkSync(path.join(docsDir, "tool.json"), path.join(hostAgentDir, "extensions", "tool.json"));
     fs.symlinkSync(path.join(fakeHome, ".ssh", "id_ed25519"), path.join(hostPiDir, "web-search.json"));
     fs.symlinkSync(path.join(hostPiDir, "discord.env"), path.join(hostAgentDir, "mcp.json"));
     fs.symlinkSync(path.join(hostAgentDir, "auth.json"), path.join(hostAgentDir, "rules", "leak-auth.md"));
+    fs.mkdirSync(path.join(fakeHome, ".config", "gh"), { recursive: true });
+    fs.symlinkSync(path.join(fakeHome, ".config"), path.join(hostAgentDir, "rules", "config"));
+    fs.symlinkSync(fakeHome, path.join(hostAgentDir, "rules", "home"));
 
     const { logger, events } = makeSilentLogger();
     const res = prepareSandboxAgentDir({ sandboxDir, hostAgentDir, homeDir: fakeHome, logger });
     const byContainer = new Map(res.hostGlobalPiMounts.map((m) => [m.containerPath, m.hostPath]));
 
     assert.equal(fs.lstatSync(byContainer.get("/home/peer/.pi/pi-config-settings.json")!).isSymbolicLink(), false);
-    assert.equal(byContainer.has("/home/peer/.pi/agent/extensions/private.json"), false);
+    assert.equal(byContainer.has("/home/peer/.pi/agent/extensions/tool.json"), true);
     assert.equal(byContainer.has("/home/peer/.pi/web-search.json"), false);
     assert.equal(byContainer.has("/home/peer/.pi/agent/mcp.json"), false);
     const rulesMount = byContainer.get("/home/peer/.pi/agent/rules")!;
     assert.equal(fs.existsSync(path.join(rulesMount, "ok.md")), true);
-    assert.equal(fs.existsSync(path.join(rulesMount, "leak-auth.md")), false);
+    for (const name of ["leak-auth.md", "config", "home"]) assert.equal(fs.existsSync(path.join(rulesMount, name)), false, name);
     assert.ok(events.some((e) => e.level === "warn" && e.event === "sandbox_host_tree_target_rejected"));
   });
 });
 
 describe("Project-local <repo>/.pi/ static mirroring (#1606)", () => {
-  it("syncs static project .pi/ files/dirs, overlays worktree over main, allows stow skills, and stays git-clean", () => {
+  it("syncs static project .pi/ files/dirs, overlays worktree over main, allows linked skills, and stays git-clean", () => {
     assert.ok(PROJECT_PI_RESOURCE_DIRS.includes("rules"));
     const fakeHome = makeTempDir("pi-proj-wt-home-");
-    const stowSkills = path.join(fakeHome, ".dotfiles", "pi-skills");
-    fs.mkdirSync(path.join(stowSkills, "shared-skill"), { recursive: true });
-    fs.writeFileSync(path.join(stowSkills, "shared-skill", "SKILL.md"), "# Stow Skill\n");
+    const linkedSkills = path.join(fakeHome, ".any", "pi-skills");
+    fs.mkdirSync(path.join(linkedSkills, "shared-skill"), { recursive: true });
+    fs.writeFileSync(path.join(linkedSkills, "shared-skill", "SKILL.md"), "# Linked Skill\n");
     const hostAgentDir = path.join(fakeHome, ".pi", "agent");
     fs.mkdirSync(hostAgentDir, { recursive: true });
-    fs.symlinkSync(stowSkills, path.join(hostAgentDir, "skills"));
+    fs.symlinkSync(linkedSkills, path.join(hostAgentDir, "skills"));
 
     const mainRepo = path.join(fakeHome, "git", "main-repo");
     const wtRoot = path.join(makeTempDir("pi-wt-static-"), "wt-feature");
@@ -303,7 +306,7 @@ describe("Project-local <repo>/.pi/ static mirroring (#1606)", () => {
 
     assert.equal(fs.readFileSync(path.join(workspaceDir, ".pi", "rules", "base.md"), "utf8"), "wt-rule");
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(workspaceDir, ".pi", "work-status.json"), "utf8")), { from: "worktree" });
-    assert.equal(fs.readFileSync(path.join(workspaceDir, ".pi", "skills", "shared-skill", "SKILL.md"), "utf8"), "# Stow Skill\n");
+    assert.equal(fs.readFileSync(path.join(workspaceDir, ".pi", "skills", "shared-skill", "SKILL.md"), "utf8"), "# Linked Skill\n");
     assert.equal(fs.existsSync(path.join(workspaceDir, ".pi", "secrets.jsonc")), true);
     assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: workspaceDir, encoding: "utf8", env: isolatedGitEnv() }).trim(), "");
   });
