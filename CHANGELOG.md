@@ -1,5 +1,18 @@
 # Changelog
 
+## [8.19.0] - 2026-12-26
+
+- **Optional Service** — `/pi-service on` keeps the hub, PiDash and the Status Page running without an
+  open Pi, also after a restart of the machine. Needs no root, off by default (#2312).
+- **PiDash Stays Off** — After `/pidash stop` no open or new session starts it again until
+  `/pidash start`. With the service on, a restart of the machine starts it too (#2313).
+- **No General `worker` Agent** — The main model does small jobs itself or picks a specialist. An
+  `agent_overrides.worker` setting has no effect any more (#2311).
+- **Remote Sessions In Discord** — The category above the channel shows `[remote]`, and the channel
+  keeps the plain project name (#2310).
+- **Faster Hub Restart** — The hub no longer waits up to 30 seconds for a client that does not
+  answer (#2312).
+
 ## [8.18.0] - 2026-12-26
 
 - **Ctrl+B Moves Work To The Background** — Press it while a command or agent runs: the turn ends, the
