@@ -1,14 +1,15 @@
 /** Finding the user's own `claude`, checking its login, and the environment it runs in. */
 import { execFile } from "node:child_process";
-import { accessSync, constants, readFileSync, statSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
 import type { Options } from "@anthropic-ai/claude-agent-sdk";
 import { createLogger } from "../shared/logger.js";
 import { resolvePiAgentDir } from "../shared/pi-agent-dir.js";
+import { type Env, findProgram } from "../shared/plan-provider.js";
 
 const log = createLogger("claude-sdk");
 
-export type Env = Record<string, string | undefined>;
+export type { Env };
 
 /**
  * Settings that would send requests somewhere other than the user's Claude login (an API key, a
@@ -54,24 +55,9 @@ export function claudeOptions(binary: string, env: Env): Options {
 	};
 }
 
-function isExecutableFile(path: string): boolean {
-	try {
-		accessSync(path, constants.X_OK);
-		return statSync(path).isFile();
-	} catch {
-		return false; // not there or not executable: the next candidate is tried
-	}
-}
-
 /** The `claude` on PATH, or the one named by PI_CLAUDE_SDK_BINARY. */
 export function findClaude(env: Env): string | undefined {
-	const configured = env.PI_CLAUDE_SDK_BINARY?.trim();
-	if (configured) return isExecutableFile(configured) ? configured : undefined;
-	return (env.PATH ?? "")
-		.split(delimiter)
-		.filter(Boolean)
-		.map((dir) => join(dir, "claude"))
-		.find(isExecutableFile);
+	return findProgram("claude", env.PI_CLAUDE_SDK_BINARY, env);
 }
 
 export type LoginStatus = { ok: true; plan: string | undefined } | { ok: false; reason: string; /** `claude` could not say. */ failed?: true };

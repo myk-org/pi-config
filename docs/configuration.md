@@ -466,6 +466,18 @@ See [Vertex Claude Provider](vertex-claude-provider.html) for details.
 }
 ```
 
+### `codex_acp_enabled`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `codex_acp_enabled` | boolean | `true` | `PI_CODEX_ACP_ENABLED` | Offers the Codex models of your ChatGPT plan as `codex-acp/<model>`. | Only does something when `codex` is installed. `false` stops the login check. Takes effect after `/reload`. See [Codex Provider](codex-acp-provider.html). |
+
+```json
+{
+  "codex_acp_enabled": false
+}
+```
+
 ### Model tiers
 
 List your models once, by what the work needs, instead of setting a model for every agent.

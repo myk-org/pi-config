@@ -106,6 +106,7 @@ const DECLARATION_SUFFIXES = [".d.ts", ".d.mts", ".d.cts"];
 
 export const HIGHER_EXTENSION_DIRS = new Set([
   "claude-sdk",
+  "codex-acp",
   "orchestrator",
   "coms",
   "pidash",

@@ -1,12 +1,10 @@
 /** The models the user's plan offers, read from `claude` without sending a prompt. */
 import type { AccountInfo, ModelInfo, Options, Query, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { Api, Model, ThinkingLevelMap } from "@earendil-works/pi-ai";
-import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
+import type { ChatModelConfig } from "../shared/plan-provider.js";
 
 export type QueryFunction = (params: { prompt: AsyncIterable<SDKUserMessage>; options?: Options }) => Query;
 
-/** Pi names only the union of chat, image and classifier models. */
-export type ChatModelConfig = Extract<ProviderModelConfig, { thinkingLevelMap?: unknown }>;
 type CatalogModel = Pick<Model<Api>, "id" | "name" | "cost" | "contextWindow" | "maxTokens" | "input">;
 
 const ANSWER_TIMEOUT_MS = 15_000;

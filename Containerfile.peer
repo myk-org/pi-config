@@ -119,12 +119,17 @@ RUN --mount=type=cache,target=/tmp/npm-cache,uid=1000,gid=1000,id=pi-peer-npm \
     test -n "$PI_VERSION" || (echo "ERROR: --build-arg PI_VERSION is required" >&2 && exit 1) \
     && npm install -g --cache /tmp/npm-cache "@earendil-works/pi-coding-agent@${PI_VERSION}"
 
-# claude, for peers that use the claude-sdk provider. It signs in with the user's own
-# CLAUDE_CODE_OAUTH_TOKEN; no login is built in. It stays below ARG PI_VERSION, so every `pi update`
-# also brings the current claude, whose own updater is off. The installer checks the SHA-256 of what it downloads.
-RUN curl -fsSL https://claude.ai/install.sh | bash \
-    && rm -rf /home/peer/.claude/downloads \
-    && claude --version
+# claude and codex, for peers that use the claude-sdk or codex-acp provider. No login is built in.
+# They stay below ARG PI_VERSION, so every `pi update` also brings the current versions; claude's own
+# updater is off. Both official installers check the SHA-256 of what they download. A failed download is
+# only a warning, because most peers use neither.
+RUN (curl -fsSL --retry 3 https://claude.ai/install.sh | bash \
+      && rm -rf /home/peer/.claude/downloads \
+      && claude --version) \
+    || echo "WARNING: claude was not installed; claude-sdk will not work in peers" >&2
+RUN (curl -fsSL --retry 3 https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh \
+      && codex --version) \
+    || echo "WARNING: codex was not installed; codex-acp will not work in peers" >&2
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD pgrep -f "pi --mode rpc" >/dev/null || exit 1

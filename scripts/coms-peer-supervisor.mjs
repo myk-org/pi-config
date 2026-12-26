@@ -44,6 +44,7 @@ import {
   releaseHostPiWsSpawnSlot,
   requestHostPiWsPeerShutdown,
   reserveHostPiWsSpawnSlot,
+  resolveCodexPeerLogin,
   resolveHostGlobalDataDir,
   resolveHostGlobalGitignore,
   resolveHostGlobalMemoryDir,
@@ -1659,6 +1660,9 @@ async function startPodmanPeer() {
         return "";
       }
 
+      const codexLogin = resolveCodexPeerLogin();
+      if (codexLogin) containerEnv.PI_PEER_CODEX_LOGIN = codexLogin;
+      else delete containerEnv.PI_PEER_CODEX_LOGIN;
       runArgs = buildContainerRunArgs({
         isReload,
         resumeSession,

@@ -198,6 +198,18 @@ describe("Podman sandbox sole-authority enforcement (#1569)", () => {
     assert.match(rBuild.content[0].text, /\/pi-config-settings/);
     assert.equal(spawnCount, 0);
 
+    // An older image has no `codex`, so a codex-acp peer waits for the new one.
+    const p4 = makeFakePi();
+    registerComs(p4.pi, {
+      comsDir, wsHubUrl, registerSignalHandlers: false, spawnProcess: spawnStub,
+      resolvePodmanImage: async () => ({ action: "run", imageTag: "localhost/pi-peer:aaaaaaaaaaaa", targetTag: "localhost/pi-peer:deadbeef0001", usingFallback: true, logPath: "/tmp/b.log" }),
+    });
+    const spawnPeer = p4.tools.get("coms_peer_spawn")!.execute as (...args: unknown[]) => Promise<any>;
+    const rCodex = await spawnPeer("tc-x", { cname: "codex", project: "demo", cwd: repoDir, model: "codex-acp/gpt-6-luna" }, undefined, undefined, {
+      cwd: repoDir, hasUI: false, modelRegistry: { getAvailable: () => [{ provider: "codex-acp", id: "gpt-6-luna" }] },
+    });
+    assert.deepEqual([rCodex.details?.building, spawnCount], [true, 0]);
+
     // 4. Both MJS and TS missing-Podman helpers point to /pi-config-settings
     const failExec = async () => { throw new Error("ENOENT"); };
     for (const res of [

@@ -21,6 +21,7 @@
     "CHANGELOG.md",
     "extensions-dist/",
     "extensions/claude-sdk/",
+    "extensions/codex-acp/",
     "extensions/providers/",
     "extensions/openai-compatible-discovery/",
     "extensions/shared/",

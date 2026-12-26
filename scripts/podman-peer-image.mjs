@@ -66,6 +66,7 @@ const {
   normalizePodmanResources,
   parseSupervisorPodmanFlags,
   resetHostGlobalGitignoreCache,
+  readCodexPeerLogin,
   resolveHostGitIdentity,
   resolveHostGlobalGitignore,
   resolveHostGlobalGitignoreAsync,
@@ -120,6 +121,7 @@ export {
   normalizePodmanResources,
   parseSupervisorPodmanFlags,
   resetHostGlobalGitignoreCache,
+  readCodexPeerLogin,
   resolveHostGitIdentity,
   resolveHostGlobalGitignore,
   resolveHostGlobalGitignoreAsync,
@@ -1317,6 +1319,13 @@ export function resolveHostDaemonBind(settingKey, envKey, opts = {}) {
   const fromGlobal = parseBindAddress(globalObj?.[settingKey]);
   if (fromGlobal) return fromGlobal;
   return DEFAULT_BIND_ADDRESS;
+}
+
+/** The host's ChatGPT login for a new container, or undefined without one or with `codex_acp_enabled` off. */
+export function resolveCodexPeerLogin(opts = {}) {
+  const globalPath = resolveEffectiveGlobalSettingsPath(opts);
+  const setting = (opts.env ?? process.env).PI_CODEX_ACP_ENABLED ?? (globalPath ? readBoundedJsonObject(globalPath)?.codex_acp_enabled : undefined);
+  return String(setting) === "false" ? undefined : readCodexPeerLogin(opts).login;
 }
 
 /**

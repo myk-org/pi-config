@@ -14,8 +14,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { claudeOptions, type LoginStatus } from "../../../extensions/claude-sdk/environment.js";
 import { createExtension, type Dependencies, PROVIDER } from "../../../extensions/claude-sdk/index.js";
-import type { ModelCache } from "../../../extensions/claude-sdk/model-cache.js";
-import type { ChatModelConfig } from "../../../extensions/claude-sdk/models.js";
+import type { ChatModelConfig, ModelCache } from "../../../extensions/shared/plan-provider.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { createFakeClaude, type Reply } from "./fake-claude.js";
 

@@ -5198,7 +5198,9 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 log.warn("coms_peer_spawn_podman_error", { cname: params.cname, error: imgRes.error });
                 return { ok: false, pid: null, message: `coms peer spawn (podman): ${imgRes.error}` };
             }
-            if (imgRes.action === "building") {
+            // The older image may be from before `codex` was part of it.
+            const needsNewImage = imgRes.usingFallback === true && params.provider?.trim() === "codex-acp";
+            if (imgRes.action === "building" || needsNewImage) {
                 releaseSpawnSlot();
                 trackPodmanBuildProgress(liveCtx, imgRes.targetTag, imgRes.logPath);
                 log.info("coms_peer_spawn_podman_building", { cname: params.cname, targetTag: imgRes.targetTag, logPath: imgRes.logPath });

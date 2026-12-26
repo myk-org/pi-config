@@ -8,12 +8,15 @@
  * the SDK download, the login check and the model list follow in the background.
  */
 import { homedir } from "node:os";
+import { join } from "node:path";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
-import type { ExtensionAPI, ExtensionContext, ProviderConfig } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getSetting } from "../orchestrator/project-settings.js";
 import { isPiMetaInvocation } from "../orchestrator/utils.js";
 import { CLAUDE_LIMITS_REPORT_EVENT, type ClaudeLimitWindows } from "../shared/claude-limits.js";
 import { createLogger } from "../shared/logger.js";
+import { resolvePiAgentDir } from "../shared/pi-agent-dir.js";
+import { createModelCache, type Discovery, type ModelCache, PlanProvider } from "../shared/plan-provider.js";
 import {
 	childEnvironment,
 	claudeOptions,
@@ -25,8 +28,7 @@ import {
 	readLoginStatus,
 } from "./environment.js";
 import { accountKey } from "./limits.js";
-import { createModelCache, type ModelCache } from "./model-cache.js";
-import { type ChatModelConfig, discoverModels, toProviderModels } from "./models.js";
+import { discoverModels, toProviderModels } from "./models.js";
 import { type Runtime, SdkRuntime } from "./runtime.js";
 import { ClaudeSessions } from "./stream.js";
 
@@ -60,20 +62,8 @@ function defaults(): Dependencies {
 		loginMarker: () => loginMarker(process.env, homedir()),
 		loginPollMs: LOGIN_POLL_MS,
 		runtime: new SdkRuntime(),
-		cache: createModelCache(),
+		cache: createModelCache(join(resolvePiAgentDir(), "claude-agent-sdk", "models.json"), log),
 	};
-}
-
-/** `--model claude-sdk/…`, `--provider claude-sdk`, `--list-models claude-sdk`: Pi needs the models right away. */
-function needsModelsNow(argv: readonly string[], known: readonly ChatModelConfig[]): boolean {
-	const args = argv.slice(2);
-	const asked = args.map((arg) => /^(?:--[a-z-]+=)?claude-sdk(?:\/(\S*))?$/.exec(arg)).find((match) => match !== null);
-	if (!asked) return false;
-	if (known.length === 0) return true;
-	const model = asked[1] ?? (args.includes("--model") ? args[args.indexOf("--model") + 1] : undefined);
-	// Pi accepts a part of the id and a thinking level after a colon.
-	const wanted = model?.split(":")[0]?.toLowerCase() ?? "";
-	return !known.some(({ id }) => id.toLowerCase().includes(wanted));
 }
 
 export function createExtension(overrides: Partial<Dependencies> = {}) {
@@ -108,114 +98,55 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 			active = model?.provider === PROVIDER;
 			reportLimits();
 		};
-		const streamSimple: NonNullable<ProviderConfig["streamSimple"]> = (model, context, streamOptions) =>
-			sessions.stream(model, context, streamOptions);
-		let offered: string | undefined;
-		let stopped = false;
-		let timer: NodeJS.Timeout | undefined;
-		let checking = false;
-
-		const offer = (models: ChatModelConfig[]): void => {
-			const state = JSON.stringify(models);
-			if (stopped || state === offered) return;
-			pi.registerProvider(PROVIDER, {
+		const discover = async (isStopped: () => boolean): Promise<Discovery> => {
+			const login = await deps.readLoginStatus(binary, env);
+			if (!login.ok) return { status: login.failed ? "failed" : "signed-out", reason: login.reason };
+			if (isStopped()) return { status: "failed", reason: "the session ended" };
+			const { query } = await deps.runtime.load();
+			const found = await discoverModels(query, options);
+			const models = toProviderModels(found.models, getBuiltinModels("anthropic"));
+			if (models.length === 0) return { status: "failed", reason: "claude listed no models" };
+			const account = accountKey(found.account);
+			if (!isStopped() && account !== latest.account) {
+				latest = { account, at: Date.now() };
+				reportLimits();
+			}
+			return { status: "ready", models };
+		};
+		const provider = new PlanProvider(pi, {
+			id: PROVIDER,
+			config: {
 				name: "Claude Agent (Claude plan)",
 				baseUrl: "https://claude.ai", // shown only; the claude process makes the requests
 				apiKey: "claude-login", // pragma: allowlist secret — placeholder, claude signs in itself
 				api: "claude-agent-sdk",
-				models,
-				streamSimple,
-			});
-			offered = state;
-			log.info("provider registered", { models: models.map((model) => model.id) });
-		};
-		const withdraw = (): void => {
-			deps.cache.clear();
-			if (offered === undefined) return;
-			pi.unregisterProvider(PROVIDER);
-			offered = undefined;
-		};
-
-		const refresh = async (): Promise<"ready" | "signed-out" | "failed"> => {
-			const login = await deps.readLoginStatus(binary, env);
-			if (stopped) return "failed";
-			if (!login.ok) {
-				log.info("no usable Claude plan login", { reason: login.reason });
-				if (login.failed) return "failed";
-				withdraw();
-				return "signed-out";
-			}
-			try {
-				const { query } = await deps.runtime.load();
-				const found = await discoverModels(query, options);
-				const models = toProviderModels(found.models, getBuiltinModels("anthropic"));
-				if (models.length === 0) throw new Error("claude listed no models");
-				if (stopped) return "failed";
-				const account = accountKey(found.account);
-				if (account !== latest.account) {
-					latest = { account, at: Date.now() };
-					reportLimits();
-				}
-				deps.cache.write(models);
-				offer(models);
-				return "ready";
-			} catch (error) {
-				log.error("the Claude models could not be read", { error: error instanceof Error ? error.message : String(error) });
-				return "failed";
-			}
-		};
-
-		/** One check at a time, so an older answer cannot replace a newer one. */
-		const refreshInBackground = async (ctx: ExtensionContext): Promise<void> => {
-			if (checking) return;
-			checking = true;
-			try {
-				const wasOffered = offered !== undefined;
-				const marker = deps.loginMarker();
-				const result = await refresh();
-				if (stopped) return;
-				if (result !== "ready") waitForLogin(ctx, marker);
-				if (result === "ready" && !wasOffered) {
-					ctx.ui.notify("The models of your Claude plan are ready. Choose one under claude-sdk.", "info");
-				} else if (result === "signed-out" && wasOffered) {
-					ctx.ui.notify("Claude is signed out, so its models were removed. Run `claude auth login` to get them back.", "warning");
-				}
-			} finally {
-				checking = false;
-			}
-		};
-
-		/** Checks two file dates and asks `claude` only when one changed. */
-		const waitForLogin = (ctx: ExtensionContext, before: string): void => {
-			clearInterval(timer);
-			timer = setInterval(() => {
-				if (deps.loginMarker() === before) return;
-				clearInterval(timer);
-				void refreshInBackground(ctx).catch(reportFailure);
-			}, deps.loginPollMs);
-			timer.unref();
-		};
-		const reportFailure = (error: unknown) => log.error("the background check failed", { error: String(error) });
-
-		// Also offered while the SDK is missing, such as after an update: the first prompt downloads it.
-		const known = deps.cache.read();
-		if (known.length > 0) offer(known);
-		if (needsModelsNow(deps.argv, known)) await refresh();
+				streamSimple: (model, context, streamOptions) => sessions.stream(model, context, streamOptions),
+			},
+			log,
+			env: deps.env,
+			argv: deps.argv,
+			cache: deps.cache,
+			discover,
+			loginMarker: deps.loginMarker,
+			loginPollMs: deps.loginPollMs,
+			messages: {
+				ready: "The models of your Claude plan are ready. Choose one under claude-sdk.",
+				signedOut: "Claude is signed out, so its models were removed. Run `claude auth login` to get them back.",
+			},
+		});
+		// The known models are offered even while the SDK is missing, such as after an update: the first prompt downloads it.
+		await provider.load();
 
 		// The hub forgets a session that disconnects.
 		const stopListening = pi.events.on("ws-hub:connected", reportLimits);
 		pi.on("model_select", (event) => setModel(event.model));
 		pi.on("session_start", (_event, ctx) => {
 			setModel(ctx.model);
-			// Agents and one-off prompts end soon; the sessions people work in keep the list current.
-			if (!ctx.hasUI || deps.env.PI_SUBAGENT_CHILD === "1") return;
-			clearInterval(timer);
-			void refreshInBackground(ctx).catch(reportFailure);
+			provider.startSession(ctx);
 		});
 		pi.on("session_shutdown", () => {
-			stopped = true;
+			provider.stop();
 			stopListening();
-			clearInterval(timer);
 			sessions.closeAll();
 		});
 	};

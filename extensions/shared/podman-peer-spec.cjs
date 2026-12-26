@@ -263,6 +263,7 @@ const DEFAULT_PASSTHROUGH_ENV_KEYS = [
   "OPENAI_API_KEY",
   "ANTHROPIC_API_KEY",
   "CLAUDE_CODE_OAUTH_TOKEN",
+  "PI_PEER_CODEX_LOGIN",
   "OPENROUTER_API_KEY",
   "GOOGLE_CLOUD_PROJECT",
   "GOOGLE_CLOUD_LOCATION",
@@ -505,6 +506,30 @@ function collectPodmanPassthroughEnvEntries(opts = {}) {
     out.push([key, val]);
   }
   return out;
+}
+
+/**
+ * The ChatGPT login of `codex` for a Podman peer, as the value of PI_PEER_CODEX_LOGIN.
+ * The copy has no refresh token. That token works once, so a second user of it would sign out the first.
+ */
+function readCodexPeerLogin({ homeDir = os.homedir(), env = process.env, now = Date.now() } = {}) {
+  let auth;
+  try {
+    auth = JSON.parse(fs.readFileSync(path.join(env.CODEX_HOME?.trim() || path.join(homeDir, ".codex"), "auth.json"), "utf8"));
+  } catch {
+    /* reported below */
+  }
+  const token = auth?.tokens?.access_token;
+  if (typeof token !== "string" || !token) return { problem: "codex is not signed in with ChatGPT on this computer. Ask the user to run `codex login`." };
+  let expires = Infinity;
+  try {
+    expires = Number(JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8")).exp) * 1000 || Infinity;
+  } catch {
+    /* a token without a readable end */
+  }
+  if (expires <= now) return { problem: "the codex login on this computer has expired. Ask the user to start `codex` once, which renews it." };
+  const copy = { ...auth, OPENAI_API_KEY: null, tokens: { ...auth.tokens, refresh_token: "" } };
+  return { login: Buffer.from(JSON.stringify(copy)).toString("base64") };
 }
 
 function resolveHostGitIdentity(cwd, execFn = execFileSync) {
@@ -1356,6 +1381,7 @@ module.exports = {
   parseSupervisorPodmanFlags,
   resolveProviderPassthroughEnvKeys,
   collectPodmanPassthroughEnvEntries,
+  readCodexPeerLogin,
   resolveHostGitIdentity,
   resetHostGlobalGitignoreCache,
   setHostGlobalGitignoreOverride,

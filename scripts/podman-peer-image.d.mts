@@ -292,6 +292,12 @@ export declare function resolveHostDaemonBind(
     env?: Record<string, string | undefined>;
   },
 ): string;
+export declare function resolveCodexPeerLogin(opts?: {
+  homeDir?: string;
+  globalSettingsPath?: string;
+  env?: NodeJS.ProcessEnv;
+  now?: number;
+}): string | undefined;
 export declare function resolveHostPidashTarget(
   sourceCwd?: string,
   opts?: {

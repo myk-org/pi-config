@@ -23,10 +23,11 @@ import type {
 } from "@earendil-works/pi-ai";
 import { ClaudeConversation, type ConversationSettings } from "./conversation.js";
 import type { ClaudeLimitWindows } from "../shared/claude-limits.js";
+import { continuation, fingerprint } from "../shared/live-transcript.js";
 import { createLogger } from "../shared/logger.js";
 import { windowsFromEvent } from "./limits.js";
 import type { Runtime } from "./runtime.js";
-import { continuation, fingerprint, openingBlocks, type PromptBlock, updateBlocks } from "./transcript.js";
+import { openingBlocks, type PromptBlock, updateBlocks } from "./transcript.js";
 
 const log = createLogger("claude-sdk");
 
