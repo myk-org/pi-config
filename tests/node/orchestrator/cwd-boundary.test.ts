@@ -2106,7 +2106,8 @@ describe("Pi's own folders stay usable when outside access is denied (#2290)", (
       "~/.pi/agent/prompts/p.md", join(main, ".pi/memory/topics/t.md")]) {
       for (const tool of ["read", "write", "edit"]) assert.equal(await isBlocked(tool, { path }), false, `${tool} ${path}`);
     }
-    for (const path of ["~/.pi/logs/x/a.log", "~/.pi/agent/npm/node_modules/p/i.js", `${ownSessions}/s.jsonl`]) {
+    for (const path of ["~/.pi/logs/x/a.log", "~/.pi/agent/npm/node_modules/p/i.js", `${ownSessions}/s.jsonl`,
+      "~/.agent-browser/tmp/screenshots/a.png"]) {
       assert.equal(await isBlocked("read", { path }), false, path);
     }
     for (const command of [
@@ -2133,6 +2134,7 @@ describe("Pi's own folders stay usable when outside access is denied (#2290)", (
     for (const command of [
       "echo x >> ~/.pi/logs/x/a.log",
       "rm ~/.pi/agent/npm/node_modules/p/i.js",
+      "rm ~/.agent-browser/tmp/screenshots/a.png",
       "cp ~/.ssh/id ~/.agents/skills/one/",
       "cat ~/.agents/skills/leak/id",
       "cat ~/.agents/skills/*/id",

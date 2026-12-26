@@ -1028,7 +1028,7 @@ Run `/forget-approvals` (or `/forget-approvals session` / `/forget-approvals per
 | Access | Folders |
 |---|---|
 | Read and change | Global skills (`~/.pi/agent/skills/`, `~/.agents/skills/`, also a skill folder that is a link), global agents (`~/.pi/agent/agents/`), global prompts (`~/.pi/agent/prompts/`); from a worktree also `.pi/memory/` and `.pi/tmp/` of the main checkout |
-| Read, search, run scripts | Logs (`~/.pi/logs/` and the server logs next to it), installed packages (`~/.pi/agent/npm/`, `git/`, `install/`), global extensions, the global `AGENTS.md`, this project's own sessions |
+| Read, search, run scripts | Logs (`~/.pi/logs/` and the server logs next to it), installed packages (`~/.pi/agent/npm/`, `git/`, `install/`), global extensions, the global `AGENTS.md`, this project's own sessions, screenshots of `agent-browser` (`~/.agent-browser/tmp/`) |
 | Closed | Everything else in `~/.pi/`: logins and tokens (`auth.json`, `mcp.json`, `models.json`, `discord.env`), settings, sessions of other projects |
 
 A link or `..` that leads out of these folders is checked like any other path. To close one of the folders as well, add it to `restricted_folders`.

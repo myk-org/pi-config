@@ -94,6 +94,8 @@ export function piReadablePlaces(input: PiPlacesInput): PiPlace[] {
     ...["npm", "git", "install", "extensions", "AGENTS.md", "pi-tui-crash.log"].map((name) => agent(name)),
     ...["logs", "pidash-server.log", "pidiff-server.log", "statuspage-server.log"].map((name) => pi(name)),
   ];
+  // Where agent-browser puts screenshots without a path. The agent that took one has to look at it.
+  places.push(placeBelow(input.homeDir, input.homeDir)(".agent-browser", "tmp"));
   if (input.cwd) {
     for (const project of new Set([resolve(input.cwd), ownMainCheckout(input.cwd) ?? resolve(input.cwd)])) {
       places.push(agent("sessions", sessionFolderName(project)));
