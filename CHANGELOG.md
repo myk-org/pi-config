@@ -1,5 +1,13 @@
 # Changelog
 
+## [8.17.1] - 2026-12-26
+
+- **PiDiff Loads Less** — The background script of the diff page is 41 KB instead of 12 MB. A
+  language is loaded only when a file needs it (#2282).
+- **Smaller Package** — Python bytecode no longer ships in the npm package (#2282).
+- **Releases** — `release ship` keeps waiting while a required check that is red early can still
+  turn green (#2280).
+
 ## [8.17.0] - 2026-12-26
 
 - **Reviews Need Fewer Model Requests** — Code prepares and publishes `/pr-review` (#2244), all
