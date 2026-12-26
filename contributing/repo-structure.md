@@ -70,6 +70,7 @@ pi-config/
 │   │   ├── enforcement-rules.ts     # Enforcement rules engine — trigger matching + action execution for memory-based enforcement
 │   │   ├── restricted-folders.ts    # Symlink-safe, boundary-safe restricted_folders gate, Stage-A HMAC-SHA256 grant checks, Stage-B decision handler, and /forget-approvals (#1416, #1856)
 │   │   ├── cwd-boundary.ts          # Working-directory boundary guard (`outside_cwd_access`: allow/ask/deny), escaping-symlink map builder (`buildEscapingSymlinkMap`), Stage-A file-tool `realpathSync`, and Stage-B decision handler (#1732, #1856)
+│   │   ├── pi-own-paths.ts          # Pi's own folders that `outside_cwd_access` keeps usable (#2290)
 │   │   ├── tool-permissions.ts      # Declarative last-match-wins glob tool_permissions, Pi 1.6 annotations selectors, per-host fetch_content approvals, and HMAC SQLite grants (#1450)
 │   │   ├── secret-obfuscation.ts    # Opt-in reversible secret obfuscation for context/tool_result (via redaction-spans.ts) and tool_call placeholder restoration (#1413, #1582; 100% local/static)
 │   │   ├── untrusted-content.ts     # Delimiter-neutralized <untrusted_tool_result> data fencing + opt-in decision-model indirect prompt-injection scanner (`prompt_injection` quarantine banner) (#1576, #1856)
