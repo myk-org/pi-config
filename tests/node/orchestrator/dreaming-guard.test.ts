@@ -289,7 +289,7 @@ describe("Dream PiDash attachment (#1618)", () => {
       await (registeredTool as any).execute("call-1", { action: "run" }, undefined, undefined, { cwd: dir });
 
       assert.equal(spawnedCalls.length, 1);
-      assert.equal(spawnedCalls[0].agentName, "worker");
+      assert.equal(spawnedCalls[0].agentName, "background-job");
       assert.equal(spawnedCalls[0].options?.fireAndForget, true);
       assert.equal(spawnedCalls[0].options?.name, "Dream");
       assert.equal(spawnedCalls[0].options?.disablePidash, undefined);

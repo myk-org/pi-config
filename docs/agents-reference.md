@@ -1,6 +1,6 @@
 # Agent Reference
 
-Pi ships 32 specialist agents in `agents/`. Each one is a markdown file with YAML frontmatter (`name`, `description`, `tools`) followed by a system prompt. This page lists every bundled agent, what its description says, and how the orchestrator decides which one to use.
+Pi ships 29 specialist agents in `agents/`. Each one is a markdown file with YAML frontmatter (`name`, `description`, `tools`) followed by a system prompt. This page lists every bundled agent, what its description says, and how the orchestrator decides which one to use.
 
 An agent starts with an empty context and loads the rules and files again. So the orchestrator does the work itself when direct edits are allowed and the work fits in its context, and uses a specialist through the `subagent` tool when that saves more than it costs: a lot to read for a short answer, large separate work, a cheaper model that is good enough, or a fresh opinion such as a review. When direct edits are blocked, it always delegates them.
 
@@ -20,7 +20,7 @@ Routing is defined in `rules/10-agent-routing.md`, not by the model guessing fro
 
 2. **Intent overrides the tool.** The same file type routes differently by goal: running existing Python tests → `test-runner`; fixing Python production code after failures → `python-expert`; creating or changing Python unit/integration tests → `test-automator`; designing a real E2E test plan → `e2e-test-planner`; executing an E2E test plan live → `e2e-test-executor`; editing Python production files → `python-expert` even via `sed`/`awk`.
 
-3. **Fallback.** If no specialist matches, the orchestrator uses `worker`, which has full tool access.
+3. **No match.** There is no general-purpose agent. The orchestrator does the work itself, or gives it to the specialist that comes closest when direct edits are blocked. It uses `scout` to read a lot for a short answer, and `background_command` to run or wait for a command.
 
 Two hard rules live in the same file:
 
@@ -117,20 +117,21 @@ Spawned together by `/issue-review`, all read-only, all returning JSON findings 
 
 ## Orchestration and general work
 
-`scout` → `planner` → `worker` is the chain behind `/implement`; `/scout-and-plan` stops after the first two. `worker` is also the routing-table fallback for anything with no specialist.
+`scout` → `planner` is the chain behind `/implement` and `/scout-and-plan`. With `/implement` the orchestrator then writes the code itself.
+
+Cron jobs and dreaming run on `background-job`. It is internal (`internal: true` in its frontmatter): the `subagent` tool neither lists nor starts it. `agent_overrides` can set its model.
 
 | Agent | Description | Tools |
 | :--- | :--- | :--- |
 | `scout` | Fast codebase reconnaissance. Finds relevant files, functions, and dependencies for a given task. | `read, bash` |
 | `planner` | Creates detailed implementation plans from codebase context. Does not write code. | `read, bash` |
-| `worker` | General-purpose agent for tasks that don't match any specialist. Full capabilities. | `read, write, edit, bash` |
 | `debugger` | Debugging specialist for errors, test failures, and unexpected behavior. Diagnoses only — does not modify files. | `read, bash` |
 
-`planner` and `debugger` deliberately cannot write. `worker` is the only one in this group that can.
+None of them can write files.
 
 ## Tool access at a glance
 
-- **Full access** (`read, write, edit, bash`) — 14 agents: the five language specialists, `docker-expert`, `kubernetes-expert`, `jenkins-expert`, `api-documenter`, `technical-documentation-writer`, `test-automator`, `e2e-test-executor`, `conflict-resolver`, `worker`.
+- **Full access** (`read, write, edit, bash`) — 13 agents: the five language specialists, `docker-expert`, `kubernetes-expert`, `jenkins-expert`, `api-documenter`, `technical-documentation-writer`, `test-automator`, `e2e-test-executor`, `conflict-resolver`.
 - **Plan-writing** (`read, write, bash`) — 1 agent: `e2e-test-planner` (writes only the Markdown E2E test plan; never edits production or test code).
 - **Read-only** (`read, bash`) — the other 15: every reviewer, every issue reviewer, `test-runner`, `debugger`, `planner`, `scout`, `docs-fetcher`, `security-auditor`.
 

@@ -751,7 +751,7 @@ export function registerDreaming(
     const pendingDream = savePendingDream(cwd, { startedAt: Date.now(), topics: snapshotTopicLines(topicsDir) });
     let dreamId = "";
     const { id, error } = spawnAsyncAgent(
-      "worker",
+      "background-job",
       buildDreamPrompt(sessionFile, topicsDir),
       cwd,
       agents,

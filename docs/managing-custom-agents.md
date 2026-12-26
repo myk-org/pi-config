@@ -119,7 +119,7 @@ Built-in workflows already do this for review specialists such as `/issue-review
 
 ### Dispatch an agent directly with the `subagent` tool
 
-Chat routing is optional. A prompt template or any agent can call the `subagent` tool by name, which is how the bundled workflows (for example `/implement`, which chains `scout` → `planner` → `worker`) invoke specialists.
+Chat routing is optional. A prompt template or any agent can call the `subagent` tool by name, which is how the bundled workflows (for example `/implement`, which chains `scout` → `planner`) invoke specialists.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
@@ -153,7 +153,7 @@ If your new agent is “like the existing one, but stricter,” copy the shape o
 - `security-auditor` for third-party repo checks
 - `test-runner` for test execution and failure summaries
 - `reviewer` for read-only analysis
-- `worker` for broad, write-capable tasks
+- `bash-expert` for write-capable work
 
 This gets you productive faster than inventing a brand-new prompt structure.
 

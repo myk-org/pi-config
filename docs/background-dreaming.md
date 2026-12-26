@@ -10,7 +10,7 @@ You should care because it changes what the agent remembers without requiring co
 
 | Component | What it does | User-visible effect |
 |---|---|---|
-| Dream worker | Runs a background `worker` agent that reads recent session transcripts and updates memory topic files. | New lessons, preferences, decisions, and completions appear without manual entry. |
+| Dream worker | Runs the internal `background-job` agent that reads recent session transcripts and updates memory topic files. | New lessons, preferences, decisions, and completions appear without manual entry. |
 | Rebuild pass | Re-scores and re-organizes memory topic files after dreaming and on a periodic timer. | Memory stays sorted, deduplicated, and ready for prompt injection. |
 | Provenance merge | Merges pending provenance metadata into scored memory records. | Stored memories can keep a link back to their source session. |
 
@@ -29,7 +29,7 @@ runs on for the session.
 ### End-to-End Flow
 
 1. Pi decides whether a dream pass can run in the current session. A pass already in flight blocks any new one.
-2. A background `worker` agent is launched with a task focused on memory maintenance.
+2. The internal `background-job` agent is launched with a task focused on memory maintenance.
 3. The worker reads existing topic files under `.pi/memory/topics/`.
 4. The worker scans recent session transcripts and extracts durable knowledge.
 5. The worker may update topic files, create project skill files, and write a provenance sidecar.
@@ -177,11 +177,11 @@ User-visible effect:
 | `PI_DREAM_INTERVAL_HOURS` | Environment-variable override for the interval. |
 | `internal_operations_provider` | Optional provider override for background internal operations like dreaming. `string`, default `""`. |
 | `internal_operations_model` | Optional model override for background internal operations like dreaming. `string`, default `""`. |
-| `agent_model` | Default model for the `worker` agent. `string`, default `""` (inherit parent). |
+| `agent_model` | Default model for agents, also for `background-job`. `string`, default `""` (inherit parent). |
 
 ### Model Selection for Dreaming
 
-Dreaming spawns the `worker` agent asynchronously. When both `internal_operations_provider` and `internal_operations_model` are set, dreaming uses that pair; otherwise it runs on the `low` [model tier](configuration.html#model-tiers), and without that list the `worker` agent resolves its model through the normal subagent chain (`agent_model` → parent model).
+Dreaming spawns the internal `background-job` agent asynchronously. When both `internal_operations_provider` and `internal_operations_model` are set, dreaming uses that pair; otherwise it runs on the `low` [model tier](configuration.html#model-tiers), and without that list that agent resolves its model through the normal subagent chain (`agent_model` → parent model).
 
 If that model does not work and `backup_model_failover_enabled` is on, dreaming continues on the main session model, then on `backup_models`. See [Model fallback](configuration.html#model-fallback-for-agents-and-internal-operations).
 

@@ -209,10 +209,10 @@ Your first message MUST include review/feedback AND this standing rules block (c
 {{DEPLOY_COMMAND}}
 ```
 
-**⚠️ ALWAYS deploy via async subagent** — never block the chat:
+**⚠️ ALWAYS deploy in the background** — never block the chat. The result arrives by itself:
 
 ```
-subagent(agent="worker", task="{{DEPLOY_TASK}}", cwd="{{PROJECT_DIR}}", async=true, name="DevDeploy")
+background_command(command="cd '{{PROJECT_DIR}}' && {{DEPLOY_COMMAND}}", name="DevDeploy")
 ```
 
 ### Health Check

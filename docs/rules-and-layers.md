@@ -54,7 +54,7 @@ Two things to be clear about, because this is easy to get wrong:
 | --- | --- |
 | `00-orchestrator-core.md` | The core contract: the delegation model (orchestrator delegates, never implements directly), the allowed direct actions, and a mandatory pre-implementation checklist. Most of the file is gated behind `orchestrator_edit_write_block`. |
 | `05-issue-first-workflow.md` | Concise pre-implementation checklist (root cause, issue creation, confirmation, branch), issue format, target-template precedence, external-repo policy handoff, and `## Done` completion rule. |
-| `10-agent-routing.md` | Intent-based domain-to-agent routing table, internal agents, `worker` fallback, and model override usage. |
+| `10-agent-routing.md` | Intent-based domain-to-agent routing table, internal agents, what to do without a specialist, and model override usage. |
 | `20-code-review-loop.md` | The mandatory review loop (gated on `review_loop_enforcement`) and the untrusted advisor observation note (`advisor_enabled`). |
 | `25-documentation-updates.md` | A reminder to update `README.md`, `AGENTS.md`, and repo-specific doc files after adding, changing, or removing code, features, commands, agents, or dependencies. |
 | `30-prompt-templates.md` | What happens when a `/command` prompt template is invoked: the prompt is the authority, the orchestrator executes it, and sub-steps are delegated only when the prompt says so. |

@@ -346,7 +346,6 @@ describe("Surface 3 subagent <review-lessons> agent eligibility (#1969)", () => 
       "api-documenter",
       "test-automator",
       "conflict-resolver",
-      "worker",
     ]) {
       assert.equal(
         shouldInjectReviewLessonsForAgent(agent, cwd),
@@ -417,7 +416,7 @@ describe("Surface 3 subagent <review-lessons> agent eligibility (#1969)", () => 
     createReviewLearning({ repoInfo: () => REPO }).register(pi as any);
     const toolCall = handlers.get("tool_call")![0]!;
 
-    for (const agent of ["ts-expert", "python-expert", "technical-documentation-writer", "conflict-resolver", "worker"]) {
+    for (const agent of ["ts-expert", "python-expert", "technical-documentation-writer", "conflict-resolver"]) {
       const input = { agent, task: "Update AGENTS.md and src/api.py", cwd };
       toolCall({ toolName: "subagent", input }, { cwd });
       assert.match(input.task, /<review-lessons>/, `expected ${agent} to receive <review-lessons>`);

@@ -9,8 +9,8 @@ The orchestrator delegates — never implements directly (`edit`/`write` are mec
 **Allowed direct actions:** read files, run `git` / `gh`, run `codemode` scripts, ask questions, analyze, plan, route via `subagent`, and execute slash commands
 (`30-prompt-templates.md`) with their internal operations.
 
-Outside slash commands, delegate implementation to specialists: code changes → language specialist; multi-file exploration → `worker`. Run ordinary `git` and
-`gh` commands yourself — an agent for one short command costs more than the command.
+Outside slash commands, delegate implementation to specialists: code changes → language specialist, or the one that comes closest; multi-file
+exploration → `scout`. Run ordinary `git` and `gh` commands yourself — an agent for one short command costs more than the command.
 
 ---
 {{/IF}}

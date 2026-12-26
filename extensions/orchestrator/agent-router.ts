@@ -79,7 +79,7 @@ export function buildSpecialistAgentChoiceQuestion(
     const name = typeof agent?.name === "string" ? agent.name.trim() : "";
     const desc = typeof agent?.description === "string" ? toSingleLine(agent.description, MAX_AGENT_DESC_CHARS) : "";
     if (!name || !desc) continue;
-    if (isInternalReviewerAgent(name)) continue;
+    if (agent.internal || isInternalReviewerAgent(name)) continue;
     if (redactDecisionKey(name) !== name) {
       log.warn("agent_router_skipped_secret_name", { source: agent.source });
       continue;
@@ -97,10 +97,8 @@ export function buildSpecialistAgentChoiceQuestion(
     criteria[agent.name] = agent.description;
   }
 
-  const hasWorker = Object.prototype.hasOwnProperty.call(criteria, "worker");
-  const instructions = hasWorker
-    ? "Select the single best specialist agent to handle this coding task based on intent, domain, and tool or language focus. Choose 'worker' only when no specialized domain agent matches."
-    : "Select the single best specialist agent to handle this coding task based on intent, domain, and tool or language focus.";
+  const instructions =
+    "Select the single best specialist agent to handle this coding task based on intent, domain, and tool or language focus.";
 
   return {
     question: {

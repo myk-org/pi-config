@@ -9,17 +9,14 @@ argument-hint: "<task>"
 $ARGUMENTS
 ```
 
-Use the subagent tool with a chain of agents:
+1. Implement the task from the raw arguments above yourself, following the project's conventions. Only when you cannot edit files,
+   give it to the specialist for the language.
 
-1. **worker** — Implement the task from the raw arguments above.
-   Make all necessary code changes following project conventions.
+2. Run 5 review subagents **in parallel**. Tell each one what the task was and which files changed:
+   - **code-reviewer-quality** — Review the change for code quality
+   - **code-reviewer-guidelines** — Review the change for guideline adherence
+   - **code-reviewer-security** — Review the change for bugs and security
+   - **code-reviewer-docs** — Review the change for documentation quality
+   - **code-reviewer-spec** — Review the change for spec compliance
 
-2. Run 5 review subagents **in parallel**:
-   - **code-reviewer-quality** — Review {previous} for code quality
-   - **code-reviewer-guidelines** — Review {previous} for guideline adherence
-   - **code-reviewer-security** — Review {previous} for bugs and security
-   - **code-reviewer-docs** — Review {previous} for documentation quality
-   - **code-reviewer-spec** — Review {previous} for spec compliance
-
-3. **worker** — Based on the review feedback from {previous}, fix all issues found.
-   Then report what was fixed.
+3. Check the findings and fix the real ones, in the same way as in step 1. Then report what was fixed, and what was not and why.

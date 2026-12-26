@@ -33,6 +33,8 @@ export interface AgentConfig {
 	systemPrompt: string;
 	source: "user" | "project" | "package";
 	filePath: string;
+	/** Started by pi-config's own code only; the `subagent` tool neither lists nor starts it. */
+	internal?: true;
 }
 
 export interface AgentDiscoveryResult {
@@ -321,6 +323,7 @@ function loadAgentsFromDir(dir: string, source: "user" | "project" | "package"):
 			provider: typeof frontmatter.provider === "string" ? frontmatter.provider.trim() || undefined : undefined,
 			...(isModelTier(frontmatter.tier) ? { tier: frontmatter.tier } : {}),
 			...(thinking !== undefined ? { thinking } : {}),
+			...(String(frontmatter.internal) === "true" ? { internal: true as const } : {}),
 			systemPrompt: included.body,
 			source,
 			filePath,
@@ -402,6 +405,12 @@ export function discoverAgents(cwd: string, scope: AgentScope): AgentDiscoveryRe
 	}
 
 	return { agents: Array.from(agentMap.values()), projectAgentsDir };
+}
+
+/** The agents that the `subagent` tool may start: all but the internal ones. */
+export function discoverCallableAgents(cwd: string, scope: AgentScope): AgentDiscoveryResult {
+	const found = discoverAgents(cwd, scope);
+	return { ...found, agents: found.agents.filter((agent) => !agent.internal) };
 }
 
 /**

@@ -8,7 +8,7 @@ Built-in workflow commands cover implementation, review, release, memory, glossa
 
 ### `/implement`
 
-Runs a three-stage workflow: scout the codebase, build an implementation plan, then apply the code changes.
+Runs a three-stage workflow: one agent scouts the codebase, a second one plans, then Pi itself applies the code changes.
 
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |

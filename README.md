@@ -94,7 +94,7 @@ Single extension that provides:
 | Code review | code-reviewer-quality, code-reviewer-guidelines, code-reviewer-security, code-reviewer-docs, code-reviewer-spec |
 | Issue review | issue-reviewer-spec, issue-reviewer-feasibility, issue-reviewer-scope |
 | Security | security-auditor |
-| Workflow | scout, planner, worker, reviewer |
+| Workflow | scout, planner, reviewer |
 
 The orchestrator runs `git` and `gh` itself; no other agent can commit or push. Code adds the
 sign-off (`dco`), `commit_trailer` and `comment_signature`, and checks protected branches,
@@ -107,9 +107,9 @@ to commit.
 
 | Prompt | Description |
 | --- | --- |
-| `/implement <task>` | scout → planner → worker |
+| `/implement <task>` | scout → planner → implement |
 | `/scout-and-plan <task>` | scout → planner |
-| `/implement-and-review <task>` | worker → 5 reviewers → worker |
+| `/implement-and-review <task>` | implement → 5 reviewers → fix |
 | `/pr-review [number\|url]` | Fetch PR diff, check past review comments, review with guidelines, post and track comments |
 | `/issue-review` | Review a GitHub issue spec and fix it |
 | `/release [flags]` | Create GitHub release with changelog and version bumping (`--auto` auto-decides versions without approval); supports optional repo-local `.pi/prompts/pre-release.md` and `.pi/prompts/post-release.md` lifecycle hooks |
@@ -336,10 +336,10 @@ Run scout and planner in a chain to analyze the auth module
 list_models(provider="my-provider")
 
 # Run agent with explicit model
-subagent(agent="worker", task="...", model="my-provider/model-id")
+subagent(agent="python-expert", task="...", model="my-provider/model-id")
 
 # Parallel tasks with per-task models
-subagent(tasks=[{agent: "worker", task: "...", model: "my-provider/model-id", cwd: "..."}])
+subagent(tasks=[{agent: "python-expert", task: "...", model: "my-provider/model-id", cwd: "..."}])
 ```
 
 ### OpenAI-compatible model discovery

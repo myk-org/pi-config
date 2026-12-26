@@ -604,7 +604,7 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any, options: { 
         ? ""
         : `\n\nThis cron's pre-check command could not be used (${precheckFailure.slice(0, 300)}). Do the task anyway, and report this problem in your reply.`;
       const workerPrompt = `${liveCmd}${quietOnNoop && !failureNote ? CRON_QUIET_NOOP_PROMPT_SUFFIX : ""}${failureNote}`;
-      const spawned = spawnAsyncAgent("worker", workerPrompt, task.cwd, agents, {
+      const spawned = spawnAsyncAgent("background-job", workerPrompt, task.cwd, agents, {
         name: `Cron: ${task.description.slice(0, 40)}`,
         cronTaskId: task.id,
         explicit: liveExplicit ?? { tier: "low" },
