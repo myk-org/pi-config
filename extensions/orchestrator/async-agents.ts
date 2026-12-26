@@ -138,6 +138,8 @@ export interface AsyncJob {
   /** When `pendingChainHook` was set — bounds how long the chain waits for a result that never comes. */
   pendingChainHookAt?: number;
   groupId?: string;
+  /** The parent waits for the whole group: its jobs are delivered in one message (`TOGETHER_LIMIT_MS`). */
+  together?: boolean;
   taskId?: string;
   /** The task store file this job's task lives in, recorded at spawn time. The only path a
    *  later lifecycle write may use: after a reload the env no longer knows this job's list. */
@@ -579,6 +581,8 @@ export function planSpawnExitRecovery(args: { status: string; hasLiveCtx: boolea
 }
 
 export const DEFAULT_DELIVERY_COALESCE_MS = 1500;
+/** How long finished results of a `together` group wait at most for the others. */
+export const TOGETHER_LIMIT_MS = 10 * 60_000;
 
 export interface AsyncAgentResultDetails {
   displayName: string;
@@ -766,7 +770,7 @@ export function registerAsyncAgents(
     onCommandFinished?: (run: { command: string; cwd: string; sessionId?: string; failed: boolean }, ctx: ExtensionContext) => string;
   } = {},
 ): {
-  spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; usageKind?: "subagent" | "cron" | "dream"; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; parentAfkState?: SessionAfkState; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: ModelOverride; chain?: AsyncChainState; command?: string }) => { id: string; error?: string; model?: string };
+  spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; usageKind?: "subagent" | "cron" | "dream"; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; parentAfkState?: SessionAfkState; groupId?: string; together?: boolean; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: ModelOverride; chain?: AsyncChainState; command?: string }) => { id: string; error?: string; model?: string };
   killAsyncAgent: (target: string, origin?: AsyncKillOrigin) => { killed: string[]; errors: string[] };
   reviveAsyncJob: (jobRef: AsyncStatusJobView | string) => Promise<ReviveJobResult>;
   /** The full job record: callers read `taskStorePath` and the delivery flags off it. */
@@ -1422,12 +1426,14 @@ export function registerAsyncAgents(
   /** Deliver finished job results with bounded sibling-completion coalescing (#1686).
    *  Never gated on `groupId`: a finished agent waits at most `coalesceWindowMs` (1500ms default)
    *  when sibling non-fireAndForget jobs are still active, and delivers with 0ms delay when no
-   *  siblings remain (preserving #1110 and single-job latency). Idempotent (`job.delivered` +
+   *  siblings remain (preserving #1110 and single-job latency). Only a `together` group waits for
+   *  its last job, at most `TOGETHER_LIMIT_MS`, or until another message goes out. Idempotent (`job.delivered` +
    *  `deliveryInProgress` + `pendingCoalesce`), so watcher, poller sweep, spawn-exit timer and
    *  kill path can all call it safely for the same job. */
   const deliveryInProgress = new Set<string>();
   const pendingCoalesce = new Map<string, CoalescedDeliveryEntry>();
   let coalesceTimer: ReturnType<typeof setTimeout> | null = null;
+  let coalesceDueAt = 0;
 
   function clearCoalesceTimer(): void {
     if (coalesceTimer) {
@@ -1436,9 +1442,10 @@ export function registerAsyncAgents(
     }
   }
 
-  function hasActiveSiblings(excludeJobId?: string): boolean {
+  /** Is another job still busy? With `groupId`, only a job of that group counts. */
+  function hasActiveSiblings(excludeJobId?: string, groupId?: string): boolean {
     for (const j of asyncState.jobs.values()) {
-      if (j.id === excludeJobId) continue;
+      if (j.id === excludeJobId || (groupId !== undefined && j.groupId !== groupId)) continue;
       if (j.fireAndForget) continue;
       if (j.status === "running" || j.status === "queued") return true;
       if (deliveryInProgress.has(j.id)) return true;
@@ -1610,13 +1617,16 @@ export function registerAsyncAgents(
     }
   }
 
-  function scheduleCoalesceFlush(): void {
-    // Bounded window from first buffered sibling: never reset timer so wait never exceeds coalesceWindowMs.
-    if (coalesceTimer) return;
+  function scheduleCoalesceFlush(windowMs: number): void {
+    // Bounded window from first buffered sibling: a later result may only make the wait shorter.
+    const dueAt = Date.now() + windowMs;
+    if (coalesceTimer && coalesceDueAt <= dueAt) return;
+    clearCoalesceTimer();
+    coalesceDueAt = dueAt;
     coalesceTimer = setTimeout(() => {
       coalesceTimer = null;
       flushCoalescedDeliveries("timer");
-    }, coalesceWindowMs);
+    }, windowMs);
     if (coalesceTimer.unref) coalesceTimer.unref();
   }
 
@@ -1779,12 +1789,14 @@ export function registerAsyncAgents(
           };
           const entry = { job, details, isLate, noIngestedResult, fireHook, withholdChainHook };
           pendingCoalesce.set(job.id, { ...entry, content, quiet: needsNoTurn(entry) });
-          if (coalesceWindowMs > 0 && hasActiveSiblings(job.id)) {
-            scheduleCoalesceFlush();
+          const waitsForGroup = job.together === true && job.groupId !== undefined && hasActiveSiblings(job.id, job.groupId);
+          const windowMs = waitsForGroup ? TOGETHER_LIMIT_MS : coalesceWindowMs;
+          if (windowMs > 0 && hasActiveSiblings(job.id)) {
+            scheduleCoalesceFlush(windowMs);
             log.debug("deliver_coalesce_buffered", {
               job: job.id,
               buffered: pendingCoalesce.size,
-              window_ms: coalesceWindowMs,
+              window_ms: windowMs,
             });
           } else {
             flushCoalescedDeliveries(pendingCoalesce.size > 1 ? "last_sibling" : "immediate");
@@ -1961,7 +1973,7 @@ export function registerAsyncAgents(
     task: string,
     cwd: string,
     agents: AgentConfig[],
-    options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; usageKind?: "subagent" | "cron" | "dream"; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; parentAfkState?: SessionAfkState; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: ModelOverride; chain?: AsyncChainState; command?: string },
+    options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; usageKind?: "subagent" | "cron" | "dream"; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; parentAfkState?: SessionAfkState; groupId?: string; together?: boolean; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: ModelOverride; chain?: AsyncChainState; command?: string },
   ): { id: string; error?: string; model?: string } {
     const command = options?.command;
     const agent = command === undefined ? agents.find(a => a.name === agentName) : COMMAND_AGENT;
@@ -2032,6 +2044,8 @@ export function registerAsyncAgents(
       cronTaskId: options?.cronTaskId || null,
       usageKind,
       quietOnNoop: options?.quietOnNoop === true,
+      groupId: options?.groupId || null,
+      together: options?.together === true,
       parentPid: process.pid,
       parentStartTime,
       name: options?.name || null,
@@ -2234,6 +2248,7 @@ export function registerAsyncAgents(
       quietOnNoop: options?.quietOnNoop === true || undefined,
       onComplete: options?.onComplete,
       groupId: options?.groupId,
+      together: options?.together,
       taskId: options?.taskId,
       taskStorePath,
       cwd,
@@ -2487,6 +2502,8 @@ export function registerAsyncAgents(
             fireAndForget: marker.fireAndForget || false,
             cronTaskId: typeof marker.cronTaskId === "string" && marker.cronTaskId ? marker.cronTaskId : undefined,
             quietOnNoop: marker.quietOnNoop === true || undefined,
+            groupId: typeof marker.groupId === "string" && marker.groupId ? marker.groupId : undefined,
+            together: marker.together === true || undefined,
             taskId: marker.taskId || undefined,
             taskStorePath: marker.taskStorePath || undefined,
             cwd: marker.cwd || undefined,

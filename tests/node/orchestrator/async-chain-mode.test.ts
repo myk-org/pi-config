@@ -25,16 +25,17 @@ function harness(opts: { hasUI?: boolean; confirm?: (title: string, message?: st
   const confirmCalls: Array<{ title: string; message?: string }> = [];
   const spawns: SpawnCall[] = [];
   const messages: any[] = [];
-  let tool: any, failNextSpawn = false, throwNextSpawn = false;
+  const hooks: Record<string, (event: any) => void> = {};
+  let tool: any, failNextSpawn: boolean | string = false, throwNextSpawn = false;
   const pi = {
-    registerTool(def: any) { tool = def; }, on() {}, sendMessage(m: any) { messages.push(m); }, events: { on() {}, emit() {} },
+    registerTool(def: any) { tool = def; }, on(name: string, hook: any) { hooks[name] = hook; }, sendMessage(m: any) { messages.push(m); }, events: { on() {}, emit() {} },
   } as any;
   withSubagentChildEnv(undefined, () => {
     registerSubagentTool(
       pi,
       (agent: string, task: string, spawnCwd: string, agents: any[], options?: any) => {
         if (throwNextSpawn) throw new Error("spawn exploded");
-        if (failNextSpawn) return { id: "", error: "spawn refused" };
+        if (failNextSpawn === true || failNextSpawn === task) return { id: "", error: "spawn refused" };
         const id = `job-${spawns.length + 1}`;
         spawns.push({ agent, task, cwd: spawnCwd, agents, options, onComplete: options?.onComplete });
         return { id, model: undefined };
@@ -49,7 +50,8 @@ function harness(opts: { hasUI?: boolean; confirm?: (title: string, message?: st
   };
   return {
     spawns, messages, confirmCalls, ctx,
-    setFailNextSpawn: (v: boolean) => { failNextSpawn = v; },
+    assistantSays: (text: string) => hooks.message_end!({ message: { role: "assistant", content: [{ type: "text", text }] } }),
+    setFailNextSpawn: (v: boolean | string) => { failNextSpawn = v; },
     setThrowNextSpawn: (v: boolean) => { throwNextSpawn = v; },
     run: (params: Record<string, unknown>) => tool.execute("call-1", params, new AbortController().signal, () => {}, ctx),
     text: (result: any) => result.content.map((c: any) => c.text).join("\n"),
@@ -156,6 +158,25 @@ describe("subagent async chain mode, handoff & validation", () => {
     const boom: any = { id: "boom", agent: "w", task: "t", workerDir: "/tmp", startedAt: 1, updatedAt: 1, status: "complete", output: "X", onComplete: () => { throw new Error("boom"); } };
     fireOnComplete(boom);
     assert.equal(boom.onComplete, undefined);
+  });
+
+  it("ends the turn at the spawn only when asked to, with a message for the user, and when everything started", async () => {
+    const h = harness();
+    try {
+      const start = async (text: string, params: object) => {
+        h.spawns.length = 0;
+        h.assistantSays(text);
+        const result = await h.run({ async: true, ...params });
+        return [result.terminate, h.spawns.map((spawn) => spawn.options.together === true)];
+      };
+      const task = { agent: "code-reviewer-quality", task: "t", cwd: h.ctx.cwd, taskId: "-1" };
+      assert.deepEqual(await start("Started.", { tasks: [task, task], endTurn: true }), [true, [true, true]]);
+      assert.deepEqual(await start("Started.", { ...task, endTurn: true }), [true, [false]]);
+      assert.deepEqual(await start("Started.", { tasks: [task, task] }), [false, [false, false]]);
+      assert.deepEqual(await start(" ", { tasks: [task, task], endTurn: true }), [false, [false, false]]);
+      h.setFailNextSpawn("second");
+      assert.equal((await start("Started.", { tasks: [task, { ...task, task: "second" }], endTurn: true }))[0], false);
+    } finally { h.restore(); }
   });
 
   it("persists per-step routing in chain.json and reports interrupted mid-chain restores (skipping final-step restores)", async () => {

@@ -50,9 +50,10 @@ function createHarness(options: { coalesceWindowMs?: number; onCommandFinished?:
     events,
   };
   let api!: ReturnType<typeof registerAsyncAgents>;
-  withSubagentChildEnv(undefined, () => {
+  const register = () => withSubagentChildEnv(undefined, () => {
     api = registerAsyncAgents(pi as any, () => {}, { spawnProcess: fakeSpawnProcess(), discoverAgents: () => ({ agents: [fakeAgent("worker")] }), coalesceWindowMs: options.coalesceWindowMs, onCommandFinished: options.onCommandFinished });
   });
+  register();
   const ctx = {
     cwd, hasUI: true,
     ui: { theme: { fg: (_: string, v: string) => v }, custom: async () => null, notify() {} },
@@ -69,9 +70,15 @@ function createHarness(options: { coalesceWindowMs?: number; onCommandFinished?:
     if (opts.poll !== false) triggerPoller();
   };
   const readStatus = (id: string): Record<string, unknown> => { const p = join(cwd, ".pi", "tmp", id, "status.json"); return existsSync(p) ? JSON.parse(readFileSync(p, "utf-8")) : {}; };
+  const reload = () => {
+    handlers.get("session_shutdown")![0]({ reason: "reload" }, ctx);
+    handlers.clear();
+    register();
+    handlers.get("session_start")![0]({ reason: "reload" }, ctx);
+  };
   const shutdown = () => handlers.get("session_shutdown")![0]({}, ctx);
   return {
-    cwd, ctx, api, events, sent, spawn, writeResult, readStatus, resultDir, triggerPoller, shutdown,
+    cwd, ctx, api, events, sent, spawn, writeResult, readStatus, resultDir, triggerPoller, shutdown, reload,
     rejectNextSend: (count = 1) => { rejectedSends += count; },
     restore: () => { try { shutdown(); } finally { global.setInterval = previousSetInterval; rmSync(cwd, { recursive: true, force: true }); } },
   };
@@ -168,6 +175,63 @@ describe("async delivery sibling-completion coalescing (#1686)", () => {
       h.writeResult(last.id, "worker-1", "fourth");
       h.writeResult(solo.id, "worker-solo", "solo");
       assert.deepEqual(h.sent.map((s) => [s.message.details?.coalescedCount, s.options?.triggerTurn]), [[3, false], [2, true]]);
+    } finally { h.restore(); }
+  });
+
+  it("delivers a group that is waited for in one message, together with any message that goes out before", () => {
+    const h = createHarness({ coalesceWindowMs: 0 });
+    try {
+      const counts = () => h.sent.map((s) => s.message.details?.coalescedCount ?? 1);
+      const group = { groupId: "g", together: true };
+      const [a, b, c] = ["worker-a", "worker-b", "worker-c"].map((agent) => h.spawn(agent, group));
+      h.writeResult(a!.id, "worker-a", "a");
+      h.writeResult(b!.id, "worker-b", "b", { success: false });
+      assert.deepEqual(counts(), []);
+      h.writeResult(c!.id, "worker-c", "c");
+      assert.deepEqual(counts(), [3]);
+
+      const [d, e] = ["worker-d", "worker-e"].map((agent) => h.spawn(agent, { groupId: "h", together: true }));
+      h.writeResult(d!.id, "worker-d", "d");
+      h.writeResult(h.spawn("worker-other").id, "worker-other", "other");
+      assert.deepEqual(counts(), [3, 2]);
+      h.writeResult(e!.id, "worker-e", "e");
+      assert.deepEqual(counts(), [3, 2, 1]);
+    } finally { h.restore(); }
+  });
+
+  it("still delivers a group in one message after a reload", () => {
+    const h = createHarness({ coalesceWindowMs: 0 });
+    try {
+      const [a, b] = ["worker-a", "worker-b"].map((agent) => h.spawn(agent, { groupId: "g", together: true }));
+      for (const [job, agent] of [[a!, "worker-a"], [b!, "worker-b"]] as const) {
+        writeFileSync(join(h.cwd, ".pi", "tmp", job.id, "status.json"), JSON.stringify({ runId: job.id, agent, state: "running", pid: process.pid, startedAt: Date.now() }));
+      }
+      h.reload();
+      h.writeResult(a!.id, "worker-a", "a");
+      assert.equal(h.sent.length, 0);
+      h.writeResult(b!.id, "worker-b", "b");
+      assert.deepEqual(h.sent.map((s) => s.message.details?.coalescedCount), [2]);
+    } finally { h.restore(); }
+  });
+
+  it("does not make a single job wait for unrelated ones", () => {
+    const h = createHarness({ coalesceWindowMs: 0 });
+    try {
+      h.spawn("worker-other");
+      h.writeResult(h.spawn("worker-a", { together: true }).id, "worker-a", "a");
+      assert.equal(h.sent.length, 1);
+    } finally { h.restore(); }
+  });
+
+  it("does not let a waiting group hold back the short window of another result", async () => {
+    const h = createHarness({ coalesceWindowMs: 20 });
+    try {
+      const [a] = ["worker-a", "worker-b"].map((agent) => h.spawn(agent, { groupId: "g", together: true }));
+      h.writeResult(a!.id, "worker-a", "a");
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(h.sent.length, 0);
+      h.writeResult(h.spawn("worker-other").id, "worker-other", "other");
+      await eventually(() => h.sent.length === 1);
     } finally { h.restore(); }
   });
 
