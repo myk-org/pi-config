@@ -1,5 +1,4 @@
 /** Turning Pi's transcript into what a Claude session needs next. */
-import { createHash } from "node:crypto";
 import { renderSystemMessageUpdate } from "@earendil-works/pi-ai";
 import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
 
@@ -18,49 +17,6 @@ export function toBlocks(content: string | PiContent): PromptBlock[] {
 		}
 		return block.text.length > 0 ? [{ type: "text", text: block.text }] : [];
 	});
-}
-
-/**
- * Identifies a message, so a live session can tell whether Pi's transcript still continues it.
- * An assistant message counts by its text and tool call ids: Pi may normalize tool arguments.
- */
-export function fingerprint(message: Message): string {
-	const hash = createHash("sha256").update(message.role);
-	const add = (value: unknown) => hash.update("\0").update(typeof value === "string" ? value : (JSON.stringify(value) ?? ""));
-	switch (message.role) {
-		case "system":
-			add(message.content);
-			add(message.sections);
-			add(message.toolsAdded);
-			add(message.toolsRemoved);
-			break;
-		case "assistant":
-			for (const block of message.content) {
-				if (block.type === "text") add(block.text);
-				else if (block.type === "toolCall") add(block.id);
-			}
-			break;
-		case "toolResult":
-			add(message.toolCallId);
-			add(message.content);
-			break;
-		default:
-			add(toBlocks(message.content));
-	}
-	return hash.digest("base64");
-}
-
-/**
- * The messages that follow `seen`, or undefined when the transcript is not a continuation: it was
- * compacted or branched, another model answered in between, or there is nothing new to send.
- */
-export function continuation(seen: readonly string[], messages: readonly Message[]): Message[] | undefined {
-	if (seen.length === 0 || messages.length <= seen.length) return undefined;
-	if (seen.some((print, index) => print !== fingerprint(messages[index]!))) return undefined;
-	const added = messages.slice(seen.length);
-	// Pi records an empty answer when the user aborts while a tool runs. It says nothing new.
-	if (added.some((message) => message.role === "assistant" && message.content.length > 0)) return undefined;
-	return added.some((message) => message.role === "user" || message.role === "toolResult") ? added : undefined;
 }
 
 function toolResultBlocks(message: ToolResultMessage): PromptBlock[] {

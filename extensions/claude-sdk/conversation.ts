@@ -10,6 +10,7 @@ import type { EffortLevel, Options, Query, SDKMessage, SDKUserMessage } from "@a
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { Tool, ToolResultMessage } from "@earendil-works/pi-ai";
+import { settlesWithin, toolsByApiName } from "../shared/live-transcript.js";
 import { createLogger } from "../shared/logger.js";
 import { TOOL_TIMEOUT_MS } from "./environment.js";
 import { accountKey } from "./limits.js";
@@ -63,23 +64,6 @@ function createPromptQueue(): PromptQueue {
 	};
 }
 
-/**
- * Pi's tools by the name Claude gets. Claude Code replaces other characters in tool names, so
- * `web.search` becomes `web_search`, or `web_search_2` when Pi also has a `web_search`.
- */
-function byClaudeName(tools: readonly Tool[]): Map<string, Tool> {
-	const taken = new Set(tools.map((tool) => tool.name));
-	const named = new Map<string, Tool>();
-	for (const tool of tools) {
-		const base = tool.name.replace(/[^a-zA-Z0-9_-]/g, "_");
-		let name = base;
-		if (name !== tool.name) for (let count = 2; taken.has(name); count++) name = `${base}_${count}`;
-		taken.add(name);
-		named.set(name, tool);
-	}
-	return named;
-}
-
 function toMcpTool([name, tool]: [string, Tool]) {
 	const schema = JSON.parse(JSON.stringify(tool.parameters ?? {})) as Record<string, unknown>;
 	return {
@@ -100,16 +84,6 @@ function toCallToolResult(message: ToolResultMessage): CallToolResult {
 		),
 		...(message.isError ? { isError: true } : {}),
 	};
-}
-
-function withTimeout(work: Promise<unknown>, ms: number): Promise<boolean> {
-	return new Promise((resolve) => {
-		const timer = setTimeout(() => resolve(false), ms);
-		work.then(
-			() => resolve(true),
-			() => resolve(false),
-		).finally(() => clearTimeout(timer));
-	});
 }
 
 export class ClaudeConversation {
@@ -205,7 +179,7 @@ export class ClaudeConversation {
 			this.#toolsListed = resolve;
 		});
 		this.#server.sendToolListChanged();
-		if (!(await withTimeout(listed, TOOL_REFRESH_WAIT_MS))) log.warn("claude did not reload the tool list in time");
+		if (!(await settlesWithin(listed, TOOL_REFRESH_WAIT_MS))) log.warn("claude did not reload the tool list in time");
 	}
 
 	/** Answers open tool calls. A call Pi gave no result for is answered with an error. */
@@ -261,7 +235,7 @@ export class ClaudeConversation {
 
 	/** Waits until an interrupted turn is over. False means the process is no longer usable. */
 	async ready(): Promise<boolean> {
-		if (this.#interrupted && !(await withTimeout(this.#interrupted.finished, INTERRUPT_WAIT_MS))) {
+		if (this.#interrupted && !(await settlesWithin(this.#interrupted.finished, INTERRUPT_WAIT_MS))) {
 			log.warn("claude did not stop after an interrupt");
 			this.close();
 		}
@@ -287,7 +261,7 @@ export class ClaudeConversation {
 
 	/** Returns whether the tools changed. */
 	#setTools(tools: readonly Tool[]): boolean {
-		const named = byClaudeName(tools);
+		const named = toolsByApiName(tools);
 		const list = [...named].map(toMcpTool);
 		const state = JSON.stringify(list);
 		if (state === this.#toolState) return false;

@@ -177,13 +177,20 @@ pi-config/
 │   ├── claude-sdk/                  # Claude plan provider (claude-sdk/<model>), through the user's own claude
 │   │   ├── index.ts                 # Registers the models, refreshes them and waits for a sign-in in the background
 │   │   ├── runtime.ts               # Downloads the Claude Agent SDK once, without its own copy of claude
-│   │   ├── model-cache.ts           # Model list of the last start
 │   │   ├── environment.ts           # Finds claude, checks its login, builds its environment
 │   │   ├── models.ts                # Reads the plan's models from claude
 │   │   ├── limits.ts                # Plan limits from answers and from the usage request, in one unit
 │   │   ├── conversation.ts          # One live claude process, Pi's tools offered over in-process MCP
 │   │   ├── transcript.ts            # What a live or new process still has to be told
 │   │   └── stream.ts                # Claude's messages to Pi's stream events, process lifecycle
+│   ├── codex-acp/                   # ChatGPT plan provider (codex-acp/<model>), through the user's own codex
+│   │   ├── index.ts                 # Registers the provider when codex is installed
+│   │   ├── environment.ts           # Finds codex, its arguments and its environment
+│   │   ├── app-server.ts            # Connection to `codex app-server`: requests, answers, events
+│   │   ├── models.ts                # Login check and the plan's models
+│   │   ├── thread.ts                # One live Codex thread per Pi session, whose tool calls Pi answers
+│   │   ├── transcript.ts            # Pi's messages as Codex input and history
+│   │   └── stream.ts                # Codex events to Pi's stream events, process lifecycle
 │   ├── openai-compatible-discovery/ # Config-gated /v1/models discovery on configured providers
 │   │   └── index.ts                 # Augments the source provider in Pi's ordinary model picker
 │   ├── statuspage/                  # Built-in loopback PR & work Status Page extension (standalone)
@@ -202,6 +209,8 @@ pi-config/
 │   │   ├── daemon-manager.ts        # Deep shared daemon client & lifecycle manager (spawn, health, WebSocket, heartbeat, reconnect, shutdown, /start|stop|restart|status, daemon_manage tool) — shared by pidash, pidiff, and statuspage
 │   │   ├── ui-bridge.ts            # #968 bidirectional prompt bridging (select/confirm/input in TUI + browser, first answer wins; re-exports hasInteractiveTui)
 │   │   ├── pidash-transcript-reducer.ts # Pure browser-safe transcript reducer shared by pidash daemon and pidash-ui (#1398)
+│   │   ├── plan-provider.ts         # What claude-sdk and codex-acp share: model cache, registration, waiting for a sign-in
+│   │   ├── live-transcript.ts       # What a live conversation of these providers still has to be told
 │   │   ├── claude-limits.ts         # Claude plan limit types, validation, and the text shown by the TUI footer and `pidash-ui` (#2134)
 │   │   ├── session-usage.ts         # Shared zero-dep cumulative session usage & USD cost scanner (`scanSessionUsage`, `formatSessionCostUsd`, `formatSessionCostTooltip`, wire normalizers) used by TUI footer (`status-bar.ts`), `pidash.ts`, `pidash-session-state.ts`, and `pidash-ui` (#1769)
 │   │   ├── afk-presence.ts          # Shared zero-dep global AFK presence (`~/.pi/afk.json`, `PI_AFK_FILE`, atomic `0o600` writes, strict presence-only whitelist, `/afk --local` parser) used by `afk-state.ts` and `scripts/pidash-api.ts` (#1784)

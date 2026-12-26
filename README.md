@@ -1063,6 +1063,12 @@ as `claude-sdk/<model>`. Sign in with `claude auth login`, or set your own token
 used everywhere. Podman peers always need the token ([how to](docs/claude-sdk-provider.md#sign-in-with-a-token)).
 The status line and PiDash show the [plan limits](docs/claude-sdk-provider.md#plan-limits) (`Claude 5h 4% · week 0%`).
 
+### Codex models (`codex-acp`)
+
+Part of pi-config, with nothing to install: when `codex` is installed and signed in with ChatGPT (`codex login`), Pi offers
+the Codex models of your ChatGPT plan as `codex-acp/<model>`. Podman peers get a copy of the login
+([how it works](docs/codex-acp-provider.md)).
+
 ## License
 
 MIT

@@ -44,6 +44,7 @@ import {
   releaseHostPiWsSpawnSlot,
   requestHostPiWsPeerShutdown,
   reserveHostPiWsSpawnSlot,
+  resolveCodexPeerLogin,
   resolveHostGlobalDataDir,
   resolveHostGlobalGitignore,
   resolveHostGlobalMemoryDir,
@@ -1576,6 +1577,10 @@ async function startPodmanPeer() {
   });
 
   const buildContainerRunArgs = ({ isReload, resumeSession, agentMounts, wsAuth }) => {
+    // Read again for every container, because the login lives only a few days.
+    const codexLogin = resolveCodexPeerLogin(workspaceSourceCwd);
+    if (codexLogin) containerEnv.PI_PEER_CODEX_LOGIN = codexLogin;
+    else delete containerEnv.PI_PEER_CODEX_LOGIN;
     const {
       agentDir,
       hostAuthJsonPath,
@@ -1634,6 +1639,7 @@ async function startPodmanPeer() {
         ? { wsHubPort: activeTarget.port, wsHubHost: DEFAULT_PI_WS_HOST, wsHubTokenEnv: true }
         : {}),
       env: containerEnv,
+      codexLogin: codexLogin !== undefined,
     });
   };
 

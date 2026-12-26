@@ -98,6 +98,8 @@ export interface PodmanRunArgsOptions {
   gitconfigSeedPath?: string | null;
   hostGlobalGitignorePath?: string | null;
   hostQodoDir?: string | null;
+  /** The environment of `podman run` has the login in PI_PEER_CODEX_LOGIN. */
+  codexLogin?: boolean;
   hostQodoLauncher?: { kind: "mjs" | "bin"; relPath: string } | null;
   hostGlobalMemoryDir?: string | null;
   hostGlobalDataDir?: string | null;
@@ -171,6 +173,11 @@ export declare function resolveHostGlobalGitignoreAsync(opts?: {
   logger?: PodmanSpecLogger;
 }): Promise<string | null>;
 export declare function isMountableHostGlobalGitignore(filePath: unknown): filePath is string;
+export declare function readCodexPeerLogin(opts?: {
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+  now?: number;
+}): { login?: string; problem?: string };
 export declare function isMountableHostQodoDir(dirPath: unknown): dirPath is string;
 export declare function resolveHostQodoLauncher(hostQodoDir: unknown): { kind: "mjs" | "bin"; relPath: string } | null;
 export declare function resolveHostQodoDir(homeDir?: string, opts?: { logger?: PodmanSpecLogger }): string | null;
