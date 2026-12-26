@@ -19,7 +19,7 @@ dreaming rules load automatically on `memory_*` calls or memory/dream keywords.
 - **Pinned (`pinned: true`):** ONLY when the user explicitly says "remember" / `/remember`.
 - **Standing test:** would this apply to a future, unrelated task? If no → NOT memory. **NEVER memorize:** rejected/abandoned ideas, unfinished discussions,
   unimplemented requirements, one-off permissions, or task-scoped steps. Memorize **outcomes**, not **intentions**.
-- **Capacity:** Situation report header shows `%` of budget — add freely `<80%`; run `memory_dream(action="run")` before adding `>80%`.
+- **Capacity:** Situation report header shows `%` of budget — add freely `<80%`; above that, finish adding first, then run `memory_dream(action="run", force=true)`.
 
 ## Conflict Resolution
 

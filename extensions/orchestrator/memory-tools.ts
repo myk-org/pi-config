@@ -163,6 +163,7 @@ function registerMemorySearch(pi: ExtensionAPI, state: { embeddingsMigrated: boo
         keywordMatches.map((km) => ({ text: km.text, category: km.category, pinned: km.pinned })),
       );
 
+      const sessionId = getSessionKey(ctx);
       const results = merged
         .map((entry) => {
           const canonLine = `- [${entry.category}] ${entry.text}`;
@@ -177,10 +178,13 @@ function registerMemorySearch(pi: ExtensionAPI, state: { embeddingsMigrated: boo
             evidenceCount: scored?.evidenceCount ?? 0,
             lastReinforced: scored?.lastReinforced ?? "unknown",
             similarity: entry.similarity,
+            // Listed so that it can be edited or removed, but it is not a rule for this session.
+            active: isEntryActiveForSession(scored, sessionId),
           };
         })
-        // Sort: pinned first, then by combined rank (similarity + stability score)
+        // Sort: active first, then pinned, then by combined rank (similarity + stability score)
         .sort((a, b) => {
+          if (a.active !== b.active) return a.active ? -1 : 1;
           if (a.pinned && !b.pinned) return -1;
           if (!a.pinned && b.pinned) return 1;
           const aRank = (a.similarity ?? 0) * 100 + (a.score ?? 0);
@@ -196,12 +200,10 @@ function registerMemorySearch(pi: ExtensionAPI, state: { embeddingsMigrated: boo
         };
       }
 
-      const sessionId = getSessionKey(ctx);
       const lines = results.map((r) => {
         const scored = scores.entries[entryHash(`- [${r.category}] ${r.text}`)];
         const pin = r.pinned ? " (pinned)" : "";
-        // Listed so that it can be edited or removed, but it is not a rule for this session.
-        const inactive = isEntryActiveForSession(scored, sessionId) ? "" : " (inactive: expired or from another session)";
+        const inactive = r.active ? "" : " (inactive: expired or from another session)";
         const sim = r.similarity !== undefined ? `, similarity: ${r.similarity.toFixed(3)}` : "";
         const prov = formatProvenance(scored);
         return `- [${r.category}] ${r.text}${pin}${inactive} — score: ${typeof r.score === "number" ? r.score.toFixed(2) : r.score}, evidence: ${r.evidenceCount}${sim}${prov}`;

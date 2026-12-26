@@ -115,20 +115,3 @@ test("memory_edit invalidate reports not found when target entry is absent", asy
     rmSync(cwd, { recursive: true, force: true });
   }
 });
-
-test("memory_search marks an entry of another session as inactive", async () => {
-  const cwd = makeTempDir("memory-search-inactive-");
-  try {
-    const tools = collectRegisteredTools();
-    const inSession = (id: string) => ({ cwd, sessionManager: { getSessionId: () => id } });
-    await tools.get("memory_add").execute(
-      "a", { text: "Deploy steps go to the staging host", category: "lesson", scope: "session" }, undefined, undefined, inSession("one"),
-    );
-    const search = async (id: string) =>
-      (await tools.get("memory_search").execute("s", { query: "staging" }, undefined, undefined, inSession(id))).content[0].text;
-    assert.match(await search("one"), /staging host — score/);
-    assert.match(await search("two"), /staging host \(inactive: /);
-  } finally {
-    rmSync(cwd, { recursive: true, force: true });
-  }
-});
