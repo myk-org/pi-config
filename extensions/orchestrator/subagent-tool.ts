@@ -189,7 +189,7 @@ const ChainItem = Type.Object({
 const AgentScopeSchema = Type.Unsafe<AgentScope>({
   type: "string",
   enum: ["user", "project", "both"],
-  description: 'Agent directories scope (default: "both")',
+  description: "Agent directories scope",
   default: "both",
 });
 
@@ -210,18 +210,21 @@ function createSubagentParams() {
     agentScope: Type.Optional(AgentScopeSchema),
     confirmProjectAgents: Type.Optional(
       Type.Boolean({
-        description: "Prompt before project agents (default: true)",
+        description: "Prompt before project agents",
         default: true,
       }),
     ),
     cwd: Type.Optional(
-      Type.String({ description: "Working directory (required for single/async)" }),
+      Type.String({ description: "Working directory (single/async)" }),
     ),
     async: Type.Optional(
-      Type.Boolean({ description: "Run in background; results auto-deliver (default: false)", default: false }),
+      Type.Boolean({ description: "Run in background; results auto-deliver", default: false }),
     ),
     fireAndForget: Type.Optional(
-      Type.Boolean({ description: "With async, run silently without conversation delivery (default: false)", default: false }),
+      Type.Boolean({ description: "With async: run silently, deliver nothing", default: false }),
+    ),
+    endTurn: Type.Optional(
+      Type.Boolean({ description: "With async and a message in the same reply: end the turn now, and get the results of tasks[] together" }),
     ),
     name: Type.Optional(
       Type.String({ description: "Display name for async status/notifications" }),
@@ -869,7 +872,7 @@ export async function validateTaskId(taskId: string, _cwd: string, sessionId?: s
 
 export function registerSubagentTool(
   pi: ExtensionAPI,
-  spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; name?: string; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; parentAfkState?: SessionAfkState; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; persistSession?: boolean; explicit?: ModelOverride; chain?: AsyncChainState; onComplete?: (result: { text: string; isError: boolean }) => void }) => { id: string; error?: string; model?: string },
+  spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; name?: string; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; parentAfkState?: SessionAfkState; groupId?: string; together?: boolean; taskId?: string; projectCwd?: string; sessionId?: string; persistSession?: boolean; explicit?: ModelOverride; chain?: AsyncChainState; onComplete?: (result: { text: string; isError: boolean }) => void }) => { id: string; error?: string; model?: string },
   killAsyncAgent: (target: string, origin?: AsyncKillOrigin) => { killed: string[]; errors: string[] },
   options?: SubagentToolOptions,
 ): void {
@@ -898,6 +901,13 @@ export function registerSubagentTool(
   // Clear session-scoped explicit model-override grants on session reset/switch/shutdown
   // while preserving them across `/reload` (same session continuing).
   let activeModelOverrideSessionId: string | null = null;
+  /** Does the assistant message whose calls now run also have text for the user? */
+  let saidSomething = false;
+  pi.on("message_end", (event) => {
+    if (event.message.role !== "assistant") return;
+    saidSomething = event.message.content.some((part) => part.type === "text" && part.text.trim() !== "");
+  });
+
   pi.on("session_start", (event: any, ctx: any) => {
     const reason = typeof event?.reason === "string" ? event.reason : "unknown";
     const nextSid = getSubagentSessionId(ctx);
@@ -1470,6 +1480,7 @@ export function registerSubagentTool(
           parentThinkingLevel: getSafeParentThinkingLevel(),
           parentAfkState: getAfkState(ctx),
           groupId,
+          together: params.endTurn === true,
           taskId: t.taskId,
           projectCwd: ctx?.cwd,
           sessionId: ctx?.sessionManager?.getSessionId?.(),
@@ -1491,6 +1502,7 @@ export function registerSubagentTool(
         content: [{ type: "text" as const, text: lines.join("\n") }],
         details: mkd("single")([]),
         isError: errors.length > 0 && results.length === 0,
+        partlyFailed: errors.length > 0,
       };
     }
 
@@ -2145,7 +2157,7 @@ export function registerSubagentTool(
     promptGuidelines: [
       "Delegate specialist work by intent (python → python-expert, tests → test-runner, etc.). Run ordinary git and gh commands yourself.",
       "Use tasks[] for independent parallel work; chain[] with {previous} for sequential steps.",
-      "Run agents sync by default: waiting for them costs no tokens. Use async: true only when you have other work to do meanwhile; when that work is done, end your turn: reply with text and no tool call. Results auto-deliver, so no bash/sleep/poll loops.",
+      "Run agents sync by default: waiting for them costs no tokens. Use async: true only when you have other work to do meanwhile; when that work is done, reply with text and no tool call, or set endTurn. Results auto-deliver, so no bash/sleep/poll loops.",
       "Always pass cwd.",
     ],
     parameters: createSubagentParams(),
@@ -2476,7 +2488,7 @@ export function registerSubagentTool(
 
       // Async mode — spawn in background and return immediately
       if (params.async === true) {
-        return await executeAsync(
+        const started = await executeAsync(
           params,
           agents,
           mkd,
@@ -2488,6 +2500,11 @@ export function registerSubagentTool(
           chainStepDiscoveries?.map((d) => d.agents),
           stepExplicits,
         );
+        // Without a message the user would not learn what was started, and a failed start needs an answer.
+        const failed = ("isError" in started && started.isError) || ("partlyFailed" in started && started.partlyFailed);
+        const endTurn = params.endTurn === true && saidSomething && !failed;
+        if (endTurn) log.info("async_spawn_ended_turn");
+        return { ...started, terminate: endTurn };
       }
 
       const sessionId = ctx.sessionManager?.getSessionId?.();

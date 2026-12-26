@@ -23,7 +23,7 @@ error and stop. The reviewers read the diff themselves.
 ## 2. Review
 
 In the same turn create the tasks with one `TaskBulkCreate`: the five reviews and `Merge findings` with `blockedBy: ["+1", "+2", "+3", "+4", "+5"]`.
-Then spawn all five reviewers with one `subagent` call:
+Then tell the user in one line what is reviewed, and in the same reply spawn all five reviewers with one `subagent` call:
 
 ```text
 subagent(tasks=[
@@ -32,7 +32,7 @@ subagent(tasks=[
   {agent: "code-reviewer-security", name: "Review Security", …},
   {agent: "code-reviewer-docs", name: "Review Docs", …},
   {agent: "code-reviewer-spec", name: "Review Spec", …}
-])
+], endTurn: true)
 ```
 
 `<TASK>` is the same short text for all five; their own instructions hold the rest. Never copy the diff into it:
@@ -41,7 +41,7 @@ subagent(tasks=[
 Review the local changes. Options for the review brief: <OPTIONS>
 ```
 
-If a spawn failed, report it and stop. Otherwise end your turn. Do not poll.
+The turn ends with this call. If you get another one because a spawn failed, report it and stop. Do not poll.
 
 ## 3. Present the result
 

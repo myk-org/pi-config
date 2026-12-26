@@ -189,6 +189,16 @@ The pidash browser UI is a human clicking, so it counts as `user`. An unrecognis
 runtime value falls back to `user`. The async-status detail header appends
 `· killed by <origin>` for failed jobs.
 
+## Ending the Turn at the Spawn
+
+`subagent(async: true, endTurn: true)` returns `terminate: true` when everything started and the
+same assistant message has text for the user, so no further request is made only to say "started".
+Without text, or when a spawn failed, the model gets its turn as usual.
+
+A model that ends its turn this way has nothing to do before the agents are done, so the results of
+`tasks[]` are delivered in one message when the last one ended. They wait for each other at most 10
+minutes (`TOGETHER_LIMIT_MS`), and results that are ready go along with any message that is sent before.
+
 ## Sibling-Completion Coalescing
 
 `deliverJobResult()` (`extensions/orchestrator/async-agents.ts`) coalesces rapid bursts

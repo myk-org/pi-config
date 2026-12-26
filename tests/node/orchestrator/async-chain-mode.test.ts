@@ -158,6 +158,31 @@ describe("subagent async chain mode, handoff & validation", () => {
     assert.equal(boom.onComplete, undefined);
   });
 
+  it("ends the turn at the spawn only when asked to, with a message for the user, and when everything started", async () => {
+    const h = asyncHarness();
+    try {
+      mkdirSync(join(h.cwd, ".pi", "agents"), { recursive: true });
+      writeFileSync(join(h.cwd, ".pi", "agents", "worker.md"), "---\nname: worker\ndescription: w\n---\nWork.\n");
+      let tool: any;
+      const hooks: Record<string, (event: any) => void> = {};
+      withSubagentChildEnv(undefined, () => {
+        registerSubagentTool({ registerTool(d: any) { tool = d; }, on(name: string, hook: any) { hooks[name] = hook; }, sendMessage() {}, events: { on() {}, emit() {} } } as any, h.api.spawnAsyncAgent, h.api.killAsyncAgent);
+      });
+      const ctx = { cwd: h.cwd, hasUI: false, ui: { theme: { fg: (_: string, v: string) => v }, notify() {}, setWorkingMessage() {}, confirm: async () => true }, sessionManager: { getCwd: () => h.cwd, getSessionId: () => "test" } };
+      const ends = async (text: string, params: object) => {
+        hooks.message_end!({ message: { role: "assistant", content: [{ type: "text", text }] } });
+        const result = await tool.execute("c", { async: true, confirmProjectAgents: false, ...params }, new AbortController().signal, () => {}, ctx);
+        return result.terminate;
+      };
+      const task = (agent: string) => ({ agent, task: "t", cwd: h.cwd, taskId: "-1" });
+      assert.equal(await ends("Started.", { ...task("worker"), endTurn: true }), true);
+      assert.equal(await ends("Started.", { tasks: [task("worker"), task("worker")], endTurn: true }), true);
+      assert.equal(await ends("Started.", task("worker")), false);
+      assert.equal(await ends(" ", { ...task("worker"), endTurn: true }), false);
+      assert.equal(await ends("Started.", { tasks: [task("worker"), task("no-such-agent")], endTurn: true }), false);
+    } finally { h.restore(); }
+  });
+
   it("persists per-step routing in chain.json and reports interrupted mid-chain restores (skipping final-step restores)", async () => {
     const h = asyncHarness();
     const stepTwoDir = makeTempDir("async-chain-step-two-");

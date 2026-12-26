@@ -80,7 +80,7 @@ subagent(tasks=[
 ])
 ```
 
-After spawning, end your turn. Results arrive automatically.
+The call returns their results. If it only says that they were started, end your turn: the results arrive automatically.
 
 ### Phase 3: Merge Findings
 

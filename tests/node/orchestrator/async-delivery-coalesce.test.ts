@@ -171,6 +171,39 @@ describe("async delivery sibling-completion coalescing (#1686)", () => {
     } finally { h.restore(); }
   });
 
+  it("delivers a group that is waited for in one message, together with any message that goes out before", () => {
+    const h = createHarness({ coalesceWindowMs: 0 });
+    try {
+      const counts = () => h.sent.map((s) => s.message.details?.coalescedCount ?? 1);
+      const group = { groupId: "g", together: true };
+      const [a, b, c] = ["worker-a", "worker-b", "worker-c"].map((agent) => h.spawn(agent, group));
+      h.writeResult(a!.id, "worker-a", "a");
+      h.writeResult(b!.id, "worker-b", "b", { success: false });
+      assert.deepEqual(counts(), []);
+      h.writeResult(c!.id, "worker-c", "c");
+      assert.deepEqual(counts(), [3]);
+
+      const [d, e] = ["worker-d", "worker-e"].map((agent) => h.spawn(agent, { groupId: "h", together: true }));
+      h.writeResult(d!.id, "worker-d", "d");
+      h.writeResult(h.spawn("worker-other").id, "worker-other", "other");
+      assert.deepEqual(counts(), [3, 2]);
+      h.writeResult(e!.id, "worker-e", "e");
+      assert.deepEqual(counts(), [3, 2, 1]);
+    } finally { h.restore(); }
+  });
+
+  it("does not let a waiting group hold back the short window of another result", async () => {
+    const h = createHarness({ coalesceWindowMs: 20 });
+    try {
+      const [a] = ["worker-a", "worker-b"].map((agent) => h.spawn(agent, { groupId: "g", together: true }));
+      h.writeResult(a!.id, "worker-a", "a");
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(h.sent.length, 0);
+      h.writeResult(h.spawn("worker-other").id, "worker-other", "other");
+      await eventually(() => h.sent.length === 1);
+    } finally { h.restore(); }
+  });
+
   it("runs the finish step of a background command once, also when its first delivery fails", () => {
     const runs: Array<{ command: string; failed: boolean }> = [];
     const h = createHarness({ coalesceWindowMs: 0, onCommandFinished: ({ command, failed }) => { runs.push({ command, failed }); return "rule note"; } });

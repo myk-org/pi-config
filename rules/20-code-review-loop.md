@@ -12,7 +12,7 @@
 ### One cycle
 
 1. A specialist writes or fixes the code.
-2. Send ALL 6 agents IN PARALLEL with `async: true` in the same turn, and go on working meanwhile. All 6 MUST be invoked, in the first cycle too:
+2. Send ALL 6 agents IN PARALLEL with `async: true` in the same turn, and go on working meanwhile (or set `endTurn: true`). All 6 MUST be invoked, in the first cycle too:
    `code-reviewer-quality`, `code-reviewer-guidelines`, `code-reviewer-security`, `code-reviewer-docs`, `code-reviewer-spec`, `test-runner`.
    Prompt the reviewers with "Review the code changes", without a diff command: they know their base. From cycle 2 on, add `<prior-review-cycle>` (below).
 3. When all 6 are done, merge findings with the same place and root cause (`security > correctness > performance > style`).

@@ -53,6 +53,7 @@ subagent(tasks=[
 Review this PR. Options for the review brief: --committed --base origin/<base> --context <CONTEXT>
 ```
 
+Without `E…` comments there is nothing to do meanwhile: add `endTurn: true` to the call and one line for the user next to it.
 If a spawn failed, report it and stop. Otherwise give the verdicts of step 3 and end your turn. Do not poll.
 
 ## 3. Verdicts on `E…` comments
