@@ -3475,22 +3475,6 @@ function runsVariable(command: string, names?: Set<string>): boolean {
   });
 }
 
-/** The quotes, groups and substitutions that are open at the end of `text`. */
-function openContexts(text: string): string[] {
-  const open: string[] = [];
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i]!;
-    const top = open.at(-1);
-    if (ch === "\\" && top !== "'") i++;
-    else if (top === "'") {
-      if (ch === "'") open.pop();
-    } else if (ch === top || (ch === ")" && top === "(")) open.pop();
-    else if (ch === "`" || (ch === "(" && (top !== '"' || text[i - 1] === "$"))) open.push(ch);
-    else if (top !== '"' && (ch === "'" || ch === '"')) open.push(ch);
-  }
-  return open;
-}
-
 /**
  * Every download in a command is only printed or compared: `echo "status: $(curl …)"`. One inside another
  * substitution can be its command, and bash runs code in arithmetic (`$((…))`, `[[ … -eq … ]]`).
@@ -8086,32 +8070,6 @@ function stripSubshellGroupingParens(input: string): string {
   return scanSubshellStructure(input).stripped;
 }
 
-/**
- * Split a command into individual statements for the dangerous-command
- * check: strip heredoc bodies, collapse line continuations, strip balanced
- * unquoted subshell grouping parens, then split on statement separators AND
- * pipes. Single `&` (background operator) is a separator too (Qodo PR #948):
- * `echo ok & rm -rf x` must not let a read-only verdict for `echo` skip the
- * deletion that follows it. `&&` and `||` are matched before `&`/`|` by
- * alternation order.
- * NOTE: Pipe split does not respect shell quoting — biases toward false
- * positives (extra prompts), which is acceptable for security.
- */
-export function splitBashStatements(command: string): string[] {
-  // Split on statement separators AND pipes. Single `&` (background operator)
-  // is a separator too (Qodo PR #948), EXCEPT inside a descriptor-duplication
-  // redirect (`2>&1`, `>&2` — PR #948 R3): splitting those at `&` shatters the
-  // redirect and hides a piped shell behind harmless fragments. `&&` and `||`
-  // are matched before `&`/`|` by alternation order.
-  // NOTE: Pipe split does not respect shell quoting — biases toward false
-  // positives (extra prompts), which is acceptable for security.
-  const normalized = stripSubshellGroupingParens(stripHeredocBodies(command).replace(/\\\r?\n/g, " "));
-  return normalized
-    .split(/\n|;|&&|(?<!>)&|\|\||\|/)
-    .map((s: string) => s.trim())
-    .filter(Boolean);
-}
-
 interface UnquotedShellSeparator {
   start: number;
   end: number;
@@ -8228,16 +8186,12 @@ function scanUnquotedShellSeparators(input: string): UnquotedShellSeparator[] {
 }
 
 /**
- * Quote- and escape-aware statement split for dangerous-command classification.
+ * Quote- and escape-aware statement split for dangerous-command classification:
+ * a read-only `rg -n 'rm -rf|rm -fr' path` must not shatter into fake `rm`
+ * statements.
  *
- * `splitBashStatements` deliberately splits on shell metacharacters even inside
- * quotes (a fail-closed bias for allowlist matching). That is wrong when the
- * goal is to identify the command a statement actually runs: a read-only
- * `rg -n 'rm -rf|rm -fr' path` must not shatter into fake `rm` statements.
- *
- * This variant keeps the same heredoc-body stripping, line-continuation
- * collapsing, and subshell-grouping-paren normalization, then splits ONLY on
- * unquoted statement/pipe separators. With `includeSubstitutions`, command and
+ * Strips heredoc bodies, line continuations and balanced subshell parens, then
+ * splits ONLY on unquoted statement/pipe separators. With `includeSubstitutions`, command and
  * process substitution bodies are recursively split too, so a shell hidden in
  * `$(...)`/backticks is still classified as its own statement.
  */
@@ -9891,28 +9845,29 @@ export function hasGitAddBulk(command: string): boolean {
 const HEREDOC_RE =
   /(?<!<)<<(?:-\s*['"\\]?(\w[\w.-]*)['"]?[^\n]*\n[\s\S]*?\n[ \t]*\1|\s*['"\\]?(\w[\w.-]*)['"]?[^\n]*\n[\s\S]*?\n\2)\s*(?=\n|$)/g;
 
-/** Does `text` end inside a quoted string? Code in `"$(…)"` is not quoted text. */
-function endsInQuotedText(text: string): boolean {
+/** The quotes, groups and substitutions that are open at the end of `text`, the innermost last. */
+function openContexts(text: string): string[] {
   const open: string[] = [];
+  let escaped = -2;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!;
     const top = open.at(-1);
     if (top === "'") {
       if (ch === "'") open.pop();
-    } else if (ch === "\\") i++;
+    } else if (ch === "\\") escaped = ++i;
     else if (ch === top || (ch === ")" && top === "(") || (ch === "'" && top === "$'")) open.pop();
     else if (top === "$'") continue;
     else if (ch === "`" || (ch === "(" && (top !== '"' || text[i - 1] === "$"))) open.push(ch);
     else if (top === '"') continue;
     else if (ch === "'" && text[i - 1] === "$") open.push("$'");
     else if (ch === "'" || ch === '"') open.push(ch);
-    else if (ch === "#" && /^$|\s|[;&|(]/.test(text[i - 1] ?? "")) {
+    else if (ch === "#" && escaped !== i - 1 && /^$|\s|[;&|(]/.test(text[i - 1] ?? "")) {
       const end = text.indexOf("\n", i);
       if (end === -1) break;
       i = end - 1;
     }
   }
-  return ["'", '"', "$'"].includes(open.at(-1) ?? "");
+  return open;
 }
 
 function replaceHeredocBodies(cmd: string, replacer: string | ((m: string) => string)): string {
@@ -9922,7 +9877,8 @@ function replaceHeredocBodies(cmd: string, replacer: string | ((m: string) => st
   let last = 0;
   for (let m = re.exec(cmd); m; m = re.exec(cmd)) {
     const before = out + cmd.slice(last, m.index);
-    if (endsInQuotedText(before)) {
+    // Code in `"$(…)"` is not quoted text, so only the innermost context counts.
+    if (["'", '"', "$'"].includes(openContexts(before).at(-1) ?? "")) {
       re.lastIndex = m.index + 2;
       continue;
     }
@@ -10926,7 +10882,7 @@ function tokenizeSandboxWords(stmt: string): SandboxShellWord[] {
       if (i + 1 < src.length) {
         cur += src[++i]!;
       } else {
-        // Trailing lone backslash (e.g. `\;` split by splitBashStatements on `;`)
+        // Trailing lone backslash
         cur += ch;
       }
       continue;
@@ -12396,7 +12352,7 @@ function evaluatePodmanSandboxRelaxation(
 ): PodmanSandboxEvalResult {
   const normalized = stripHeredocBodies(command).replace(/\\\r?\n/g, " ");
   // Same-length copy + balanced subshell paren offsets so exempted stage keys
-  // match `splitBashStatements(command)` and `cd` inside subshells never leaks
+  // match `splitBashStatementsForClassification(command)` and `cd` inside subshells never leaks
   // into subsequent outer stages.
   const { stripped: normalizedKeySource, openIndices, closeIndices } = scanSubshellStructure(normalized);
   const homeMutatedInCmd = /(?:^|[\s;&|(])HOME=/.test(normalized);
@@ -12869,9 +12825,6 @@ function canTrustProjectTmpDirVar(statements: readonly string[]): boolean {
   if (!statements.some((s) => s.includes("PROJECT_TMP_DIR"))) return false;
   for (const stmt of statements) {
     if (hasMutatingParamOrArithExpansion(stmt)) return false;
-    // Allow trailing `/dev/null` redirect fragment produced when `splitBashStatements` splits `&>/dev/null`
-    if (/^>{1,2}\s*\/dev\/null$/.test(stmt.trim())) continue;
-
     const tokens = tokenize(stmt);
     if (tokens.length === 0) return false;
     const bareCmd = tokens[0]!.replace(/^\/(?:usr\/)?bin\//, "");

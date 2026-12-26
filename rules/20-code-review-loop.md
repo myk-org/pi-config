@@ -4,98 +4,46 @@
 
 ## Mandatory Review Loop & Commit Enforcement
 
-After ANY code change, send ALL 6 agents (5 reviewers + `test-runner`) IN PARALLEL (`async: true`) in the same turn. **Never skip the first review.**
+`enforcement.ts` blocks `git commit` after ANY code change until the review is clean. MUST loop until clean or the max cycle cap is reached
+(`review_loop_max_cycles`, now `{{REVIEW_LOOP_MAX_CYCLES}}`). Read the state with `review_status` (`cycle`, `status`, `tests_passed`); don't count cycles yourself.
 
-`enforcement.ts` blocks `git commit` until step 6 holds. MUST loop until clean or the max cycle cap is reached (`review_loop_max_cycles`, range `1`-`10`, default `3`,
-current `{{REVIEW_LOOP_MAX_CYCLES}}`; disable loop via `review_loop_enforcement: false`).
+🚫 **NEVER change review state directly** (`pi-config-review-state.ts`, `state.db`): enforcement detects and blocks it.
 
-🚫 **NEVER manipulate review state directly** (`pi-config-review-state.ts`, `addReviewerPending`/`recordReviewerResult`, or `state.db` / JSON edits) —
-enforcement detects and blocks
-it.
+### One cycle
 
-### Workflow (1 cycle = dispatch → fix/explain → check `state.cycle`)
-
-Use `cycle` from `review_status` / `/review-status` (`state.db` key `pi-config-review-state`) — never track cycles separately.
-
-1. Specialist writes/fixes code.
-2. Send ALL 6 agents IN PARALLEL (`async: true`). **Cycle 2+:** include `<prior-review-cycle>` findings + responses in every reviewer prompt (mandatory).
-3. Wait for all 6 to complete.
-4. Merge & deduplicate findings.
-5. Check findings or failing tests:
-   - **Neither:** `status: clean`, `tests_passed: true` → proceed to step 6.
-   - **Findings or failing tests:** ALWAYS complete **Step 5a** first (fix code or explain why not for EACH finding; fix failing tests), then check `state.cycle`:
-     - `cycle < {{REVIEW_LOOP_MAX_CYCLES}}` → go to step 2.
-     - `cycle >= {{REVIEW_LOOP_MAX_CYCLES}}` → **STOP** (do NOT return to step 2); report two outcomes: **Not fixed** (explained → outstanding) and **Fixed**
-       (verification blocked by cap, not skipped 5a).
-6. **Commit allowed** when (`status: clean` AND `tests_passed: true`) OR max cycles exhausted (`has_findings`, `clean`, or `needs_review`, no pending reviewers,
-   subject matches HEAD, `cycle >=
-   {{REVIEW_LOOP_MAX_CYCLES}}` — no `tests_passed` check).
-
-## Review Agents & Deduplication
-
-| Agent | Focus |
-| --- | --- |
-| `code-reviewer-quality` | General code quality and maintainability |
-| `code-reviewer-guidelines` | Project guidelines and style adherence (AGENTS.md) |
-| `code-reviewer-security` | Bugs, logic errors, and security vulnerabilities |
-| `code-reviewer-docs` | Documentation quality, completeness, and accuracy |
-| `code-reviewer-spec` | Code/PR/issue spec alignment and compliance |
-| `test-runner` | Run project tests (pytest, node tests, pre-commit) |
-
-- **All 6 MUST be invoked as `async: true` in the same turn** — continue working while they run.
-- Prompt reviewers `"Review the code changes"` — never mention `git diff HEAD` (they diff `origin/$PI_REVIEW_BASE_BRANCH`, including uncommitted changes). Output is JSON
-  `{"findings": [{"severity", "file", "line", "description", "suggestion"}]}` (invalid JSON counts as 1 finding).
-- **Deduplication:** merge same file/line + root cause using priority `security > correctness > performance > style` (keep complementary findings). **NEVER deduplicate
-  `code-reviewer-spec` findings against non-spec findings** (only against other spec findings).
-
-## Step 5a: Respond to Findings
-
-For every finding from step 4, either **fix it** or **explain why not** with a specific technical reason — no silent ignoring. On cycle 2+, include in each reviewer
-prompt:
+1. A specialist writes or fixes the code.
+2. Send ALL 6 agents IN PARALLEL with `async: true` in the same turn, and go on working meanwhile. All 6 MUST be invoked, in the first cycle too:
+   `code-reviewer-quality`, `code-reviewer-guidelines`, `code-reviewer-security`, `code-reviewer-docs`, `code-reviewer-spec`, `test-runner`.
+   Prompt the reviewers with "Review the code changes", without a diff command: they know their base. From cycle 2 on, add `<prior-review-cycle>` (below).
+3. When all 6 are done, merge findings with the same place and root cause (`security > correctness > performance > style`).
+   Never merge a `code-reviewer-spec` finding with one of another reviewer. Output that is not valid JSON counts as one finding.
+4. **Answer EACH finding**: fix it, or explain with a technical reason why not. Fix failing tests.
+5. Nothing found and `tests_passed: true` → commit. Otherwise, while `cycle < {{REVIEW_LOOP_MAX_CYCLES}}`, go to step 2.
+   At the cap, stop: the commit is allowed now. Report what was **not fixed** and why, and what was **fixed** but not reviewed again.
 
 ```text
 <prior-review-cycle>
-The following findings were raised in review cycle {N}. Each has been either fixed or
-explained. Do NOT re-raise findings that were adequately addressed. Only re-raise if:
-- The code fix is incorrect or incomplete
-- The explanation is invalid or factually wrong
-- You disagree with the reasoning (state why in the finding description field)
+Findings of review cycle {N}. Each was fixed or explained. Raise one again only if the fix is wrong or
+incomplete, or the explanation is wrong, and say why in the description.
 
-Findings with valid explanations that you accept → do not re-raise.
-Findings that were fixed in code → verify the fix, do not re-raise if correct.
-
-{numbered list of findings with their fix/explanation}
+{numbered list of findings with their fix or explanation}
 </prior-review-cycle>
 ```
 
-**Reviewers MUST respect valid responses:** fixed findings → verify fix and don't re-raise if correct; validly explained findings → accept and don't re-raise; wrong
-explanation or incomplete fix → re-raise with specific pushback.
+### Test results
 
-## Key Rules & Test Tracking
+- `tests_passed` comes from the exit code of a test command (`pytest`, `npm test`, `node --test`, `tox`, `pre-commit`, `go test`, `vitest`, `jest`, …).
+  That an agent finished does not set it, and an edit of a tracked file resets it.
+- **Did a test fail before your change too?** Run only the failing tests on the last commit, in a folder of its own. Three separate calls from the
+  project folder: `git worktree add --detach .worktrees/baseline HEAD`, then `cd .worktrees/baseline && <the failing tests>`, then
+  `git worktree remove --force .worktrees/baseline`. Never reset or clean the working tree for this. A new worktree has no installed dependencies or
+  build output: link them or install them there first. A failure is old only if the same assertion fails; a missing module or file proves nothing.
+- Branches `chore/bump-version-<version>` and edits of ignored files need no review.
 
-- **Exceptions:** `chore/bump-version-<version>` branches (and edits to gitignored files) skip review dirty-tracking and commit blocking; any non-gitignored file
-  edit on other branches resets `needs_review` and requires re-review.
-- **`tests_passed` (`review_status` / `state.db`):** code-enforced for commits before cap. Bash hooks auto-set it from test exit codes (`pytest`, `uv run pytest`,
-  `npm test`, `node --test`, `npx tsx --test`, `tox`, `prek run`/`pre-commit`, `go test`, `vitest`, `jest`, `mocha`); `test-runner`/`test-automator` completion
-  alone never sets it. Any non-gitignored file edit resets `tests_passed: false` via `markNeedsReview()` (except `chore/bump-version-<version>`), so `test-runner`
-  in the batch always validates latest code.
+### Staged Review Mode (autorabbit, autoqodo)
 
-## Baseline Test Comparison (Step 5)
-
-Before treating test failures as blockers: save `git diff HEAD` and untracked files (`git ls-files --others --exclude-standard`) under `${PROJECT_TMP_DIR}`, `git reset
---hard HEAD` + remove untracked files, run tests for baseline failure count, restore changes (`git apply`, fallback `--3way`), clean temp files, and re-run tests. Block
-only on net-new failures (current minus baseline); if restore fails, skip comparison and note `"baseline comparison unavailable"` instead of blocking.
-
-## Staged Review Mode (Automated Workflows)
-
-For automated review flows (autorabbit, autoqodo), run two stages in order instead of parallel (parallel remains default for manual reviews):
-
-1. **Stage 1 — Spec Compliance:** requirements met, all deliverables implemented, no scope creep.
-2. **Stage 2 — Code Quality:** quality, security, guidelines adherence.
-
-Both stages share **one** `review_loop_max_cycles` budget (`cycle` in `review_status` / `state.db`): loop the active stage until clean or cap is reached, following step
-5a and two-outcome reporting. If Stage 1 hits the cap while not clean (fixed-unverified or not-fixed), stop completely without entering Stage 2; if hit in Stage 2, stop
-looping Stage 2.
+Two stages instead of one batch: first `code-reviewer-spec` (requirements met, nothing extra), then the others. Both share one cycle budget. When the cap is
+reached in the first stage and it is not clean, stop there.
 {{/IF}}
 
 {{IFNOT:review_loop_enforcement}}
