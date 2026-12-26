@@ -211,20 +211,22 @@ def reviews_pending_fetch(pr_url: str, output_dir: str, show: bool) -> None:  # 
 @reviews.command("pending-update")
 @click.argument("json_path")
 @click.option("--submit", is_flag=True, help="Submit the review after updating comments")
-@click.option("--refined", default=None, help='File with the accepted texts: {"<comment number>": "<text>"}')
+@click.option(
+    "--refined",
+    default=None,
+    help='File with the accepted texts: {"<comment number>": "<text>", "summary": "<review summary>"}',
+)
 @click.option(
     "--request-changes",
     is_flag=True,
     default=False,
     help="Submit the review with 'Request changes' and store its comments for later reviews",
 )
-@click.option("--summary", default="", help="Summary of the review, with --request-changes")
 def reviews_pending_update(
     json_path: str,
     submit: bool,  # noqa: FBT001
     refined: str | None,
     request_changes: bool,  # noqa: FBT001
-    summary: str,
 ) -> None:
     """Update pending review comments and optionally submit.
 
@@ -235,7 +237,7 @@ def reviews_pending_update(
     """
     from myk_pi_tools.reviews.pending_update import run
 
-    exit_code = run(json_path, submit=submit, refined=refined, request_changes=request_changes, summary=summary)
+    exit_code = run(json_path, submit=submit, refined=refined, request_changes=request_changes)
     sys.exit(exit_code)
 
 

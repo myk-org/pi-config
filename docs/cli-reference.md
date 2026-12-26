@@ -251,9 +251,8 @@ Updates accepted pending-review comment bodies, and optionally submits the revie
 |---|---|---|---|
 | `json_path` | String | `(required)` | Path to the pending-review JSON file. |
 | `--submit` | Flag | `False` | Submit the review after updating comments. Submission only occurs if the JSON metadata also includes a valid `submit_action`. |
-| `--refined` | String | `None` | File with the accepted texts by comment number: `{"1": "text"}`. A wrong number changes nothing. |
+| `--refined` | String | `None` | File with the accepted texts by comment number, and the summary of the review: `{"1": "text", "summary": "text"}`. A wrong number changes nothing. |
 | `--request-changes` | Flag | `False` | Submit the review with "Request changes" and store its comments for later `/pr-review` runs. |
-| `--summary` | String | `""` | Summary of the review, with `--request-changes`. |
 
 ```bash
 uvx myk-pi-tools@latest reviews pending-update .pi/tmp/pr-owner-repo-123-pending-review.json --submit

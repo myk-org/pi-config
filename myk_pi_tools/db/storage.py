@@ -567,6 +567,7 @@ class ReviewDB:
                       OR (c.status = 'addressed'
                           AND c.type IN ({_DISMISSED_ADDRESSED_PLACEHOLDERS}))
                   )
+                  AND {_is_finding_sql(conn)}
                   AND {_non_resolution_skipped_sql("c")}
                 ORDER BY c.path, c.line
                 """,  # noqa: S608

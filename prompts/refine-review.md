@@ -19,7 +19,7 @@ Change or submit nothing without the user's explicit yes.
 1. Read the comments:
 
    ```bash
-   uvx myk-pi-tools@latest reviews pending-fetch --show --output-dir ${PROJECT_TMP_DIR} "<PR_URL>"
+   uvx myk-pi-tools@latest reviews pending-fetch --show --output-dir "${PROJECT_TMP_DIR}" "<PR_URL>"
    ```
 
    It prints the path of a JSON file, then every comment with its number and code. The file also has the whole diff (`diff`); search in it only when
@@ -32,13 +32,14 @@ Change or submit nothing without the user's explicit yes.
    - which versions to use: all refined, some numbers, or the originals. The user may also give an own text for a number; show that comment again.
    - whether to submit with **Request changes**, and an optional summary, or to keep the review pending.
 
-4. Write the accepted texts to `${PROJECT_TMP_DIR}/refined.json`, only for comments that change: `{"1": "text", "3": "text"}`. Then run:
+4. Write the accepted texts, only of comments that change, and the summary if there is one, to `<json_path>.refined`:
+   `{"1": "text", "3": "text", "summary": "text"}`. Never put these texts into a command. Then run:
 
    ```bash
-   uvx myk-pi-tools@latest reviews pending-update "<json_path>" --refined ${PROJECT_TMP_DIR}/refined.json --request-changes --summary "<summary>"
+   uvx myk-pi-tools@latest reviews pending-update "<json_path>" --refined "<json_path>.refined" --request-changes
    ```
 
-   Leave out `--request-changes` and `--summary` to keep the review pending, and `--refined` when nothing changes. The command updates the comments, submits, and
-   stores them for later `/pr-review` runs. "Not found" means that the review was already submitted or deleted on GitHub.
+   Leave out `--request-changes` to keep the review pending, and `--refined` when there is nothing to write. The command updates the comments, submits,
+   and stores them for later `/pr-review` runs. "Not found" means that the review was already submitted or deleted on GitHub.
 
 5. Tell the user how many comments changed, whether the review was submitted, and the PR URL.

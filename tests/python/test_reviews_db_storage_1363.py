@@ -500,18 +500,34 @@ def test_importing_cli_skips_storage_and_sqlite_helpers() -> None:
     assert proc.stdout.strip() == ""
 
 
-def test_statistics_count_findings_and_not_replies(tmp_path: Path) -> None:
-    db_path = tmp_path / "reviews.db"
-    _seed_unmarked_current_schema_db(db_path)
-    conn = sqlite3.connect(str(db_path))
-    conn.executemany(
+def test_statistics_count_findings_and_not_replies(monkeypatch: pytest.MonkeyPatch) -> None:
+    memory = "file:statistics?mode=memory&cache=shared"
+
+    def connect(_db: ReviewDB | None = None) -> sqlite3.Connection:
+        conn = sqlite3.connect(memory, uri=True)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    keep = connect()
+    create_tables(keep)
+    keep.execute("INSERT INTO reviews (pr_number, owner, repo, commit_sha, created_at) VALUES (4, 'o', 'r', 'sha', '')")
+    keep.executemany(
         "INSERT INTO comments (review_id, source, author, path, body, status, reply, type) "
-        "VALUES (1, 'qodo', ?, 'a.py', 'thanks for the fix', 'skipped', 'a reply', ?)",
-        [("bot[bot]", "qodo_reply"), ("bot[bot]", "qodo_reply"), ("bot[bot]", "qodo_bug"), ("bot", "qodo_bug")],
+        "VALUES (1, 'qodo', ?, 'a.py', 'thanks for the fix', ?, 'a reply', ?)",
+        [
+            ("bot[bot]", "skipped", "qodo_reply"),
+            ("bot[bot]", "skipped", "qodo_reply"),
+            ("bot[bot]", "skipped", "qodo_bug"),
+            ("bot", "skipped", "qodo_bug"),
+            ("dev", "addressed", "qodo_bug"),
+        ],
     )
-    conn.commit()
-    conn.close()
-    db = ReviewDB(db_path=db_path)
+    keep.commit()
+    monkeypatch.setattr(ReviewDB, "_connect", connect)
+    monkeypatch.setattr(Path, "exists", lambda _path: True)
+    db = ReviewDB(db_path=Path("/work/reviews.db"))
     assert [(s["total"], s["skipped"], s["addressed_rate"]) for s in db.get_stats_by_source()] == [(3, 2, "33.3%")]
     assert ("bot", 2) in [(s["author"], s["total"]) for s in db.get_reviewer_stats()]
     assert [p["occurrences"] for p in db.get_duplicate_patterns()] == [2]
+    assert {c["type"] for c in db.get_dismissed_comments("o", "r")} == {"qodo_bug"}
+    keep.close()
