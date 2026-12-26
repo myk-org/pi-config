@@ -179,7 +179,8 @@ describe("a conversation", () => {
   it("gives the tool calls of another provider to a new thread", async () => {
     const pi = setup([]);
     const other = { role: "assistant", content: [{ type: "toolCall", id: "call|".padEnd(90, "x"), name: "read", arguments: { path: "a" } }, { type: "toolCall", id: "t2", name: "read", arguments: {} }] } as unknown as Message;
-    await pi.request([system(["read"]), user("one"), other, result("call|".padEnd(90, "x"), "file")]);
+    const answer = await pi.request([system(["read"]), user("one"), other, result("call|".padEnd(90, "x"), "file")]);
+    assert.deepEqual(answer.content.map((block) => block.type), ["text"], "the earlier calls must not run again");
     const [, call, open, noResult, output] = pi.threads[0]!.history;
     assert.match(call.call_id, /^[\w-]{1,64}$/);
     assert.deepEqual([output.call_id, output.output[0].text], [call.call_id, "file"]);

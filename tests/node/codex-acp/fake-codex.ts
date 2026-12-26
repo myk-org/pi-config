@@ -104,6 +104,11 @@ export function createFakeCodex(replies: Reply[], models: CodexModel[] = MODELS)
       "turn/start": (thread, params) => {
         thread.turns.push(params);
         const id = `${params.threadId}-${thread.turns.length}`;
+        // The real one reports the history of a new thread here, before the turn starts.
+        if (thread.turns.length === 1) {
+          for (const item of thread.history) send({ method: "rawResponseItem/completed", params: { threadId: params.threadId, turnId: "auto-compact-0", item } });
+        }
+        send({ method: "turn/started", params: { threadId: params.threadId, turn: { id } } });
         setImmediate(() => play(thread, params.threadId, id));
         return { turn: { id } };
       },

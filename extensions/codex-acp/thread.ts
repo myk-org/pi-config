@@ -112,9 +112,12 @@ export class CodexThread {
 		return this.#piNames.get(name);
 	}
 
-	/** Whether an event is about the turn in progress. The history of a new thread is reported too. */
+	/**
+	 * Whether an event is about the turn in progress. Codex reports the history of a new thread like new
+	 * items, before it starts the turn. A tool call in there must never run again.
+	 */
 	isCurrentTurn(turnId: unknown): boolean {
-		return this.#turn !== undefined && (this.#turn.id === undefined || this.#turn.id === turnId);
+		return this.#turn?.id !== undefined && this.#turn.id === turnId;
 	}
 
 	listen(listener: Listener | undefined): void {
@@ -173,6 +176,8 @@ export class CodexThread {
 	}
 
 	#onEvent(method: string, params: Record<string, any>): void {
+		// Sent before anything else of the turn, and handled before the answer to `turn/start` is.
+		if (method === "turn/started" && this.#turn) this.#turn.id ??= params.turn.id;
 		if (method === "turn/completed") {
 			this.#turn = undefined;
 			this.#waiting.clear();
