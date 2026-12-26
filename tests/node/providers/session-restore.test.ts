@@ -34,6 +34,7 @@ function harness(opts: {
   thinkingStatePath?: string;
   initialLevel?: string;
   onSetModel?: (model: any, ctx: any) => Promise<boolean> | boolean;
+  settings?: Record<string, string>;
 } = {}) {
   const handlerCounts = new Map<string, number>();
   const handlers = new Map<string, Handler[]>();
@@ -75,6 +76,7 @@ function harness(opts: {
   const handle = registerSessionRestore(pi, {
     argv: opts.argv ?? ["node", "pi"],
     thinkingStatePath: opts.thinkingStatePath,
+    readSetting: (_cwd, key) => opts.settings?.[key] ?? "",
   });
   log.debug("session-restore harness registered", {
     handlerCounts: Object.fromEntries(handlerCounts),
@@ -120,6 +122,29 @@ describe("session-restore lifecycle (#901 / #1360)", () => {
     if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("starts new sessions with the model and thinking level of our own settings", async () => {
+    const settings = { default_provider: "ours", default_model: "best", default_thinking: "high" };
+    const started = async (over: { argv?: string[]; entries?: object[]; settings?: Record<string, string> }) => {
+      const h = harness({ settings, thinkingStatePath: statePath, ...over });
+      const entries = over.entries ?? [];
+      const ctx = {
+        cwd: dir, modelRegistry: registry, model: fakeModel({ id: "pi-default", provider: "pi", reasoning: true }),
+        sessionManager: { getEntries: () => entries, getBranch: () => entries },
+      };
+      h.setCtx(ctx);
+      h.emit("session_start", { reason: "startup" }, ctx);
+      await h.handle.waitForPendingRestore();
+      return [`${ctx.model.provider}/${ctx.model.id}`, h.level()];
+    };
+    assert.deepEqual(await started({}), ["ours/best", "high"]);
+    assert.deepEqual(await started({ settings: { default_model: "best" } }), ["foo/foo-model", "off"], "the provider is missing");
+    assert.deepEqual(await started({ argv: ["node", "pi", "--model", "x", "--thinking", "low"] }), ["pi/pi-default", "off"]);
+    const continued = [{ type: "model_change", provider: "pi", modelId: "pi-default" }, { type: "message" }];
+    assert.deepEqual(await started({ entries: continued }), ["pi/pi-default", "off"], "a continued session keeps its model");
+    const answered = [{ type: "message", message: { role: "assistant", provider: "used", model: "before" } }];
+    assert.deepEqual(await started({ entries: answered }), ["used/before", "off"], "also when only its answers name the model");
   });
 
   it("skips model restore on /new with selection, --model argv override, fork, and reload (#901)", async () => {

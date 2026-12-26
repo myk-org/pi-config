@@ -8,6 +8,7 @@ export const CUSTOM_PICKER_OPTION_VALUE = "__pi_custom__";
 export const DEFAULT_GOOGLE_DECISION_MODEL_ID = "gemini-decision-2";
 
 export const PAIRED_MODEL_KEYS: Readonly<Record<string, string>> = {
+  default_provider: "default_model",
   agent_provider: "agent_model",
   internal_operations_provider: "internal_operations_model",
   decision_model_provider: "decision_model_id",

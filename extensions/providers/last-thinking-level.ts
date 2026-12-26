@@ -199,8 +199,22 @@ export function saveModelThinkingLevel(
 
 export type ThinkingRestoreContext = {
   model?: RuntimeModel;
-  sessionManager?: { getEntries?: () => Array<{ type?: string; customType?: string }> };
+  sessionManager?: {
+    getEntries?: () => Array<{ type?: string; customType?: string }>;
+    getBranch?: () => Array<{ type?: string; provider?: string; modelId?: string; message?: { role?: string; provider?: string; model?: string } }>;
+  };
 };
+
+/** Whether the session has a conversation already, and the model that it was using, if the session names one. */
+export function continuedSession(ctx: ThinkingRestoreContext | undefined): { model?: { provider: string; id: string } } | undefined {
+  if (!ctx || !hasSessionThinkingState(ctx)) return undefined;
+  for (const entry of (ctx.sessionManager?.getBranch?.() ?? []).slice().reverse()) {
+    if (entry.type === "model_change" && entry.provider && entry.modelId) return { model: { provider: entry.provider, id: entry.modelId } };
+    const { role, provider, model } = entry.message ?? {};
+    if (role === "assistant" && provider && model) return { model: { provider, id: model } };
+  }
+  return {};
+}
 
 export function hasExplicitThinkingArg(argv: string[]): boolean {
   const explicit = argv.some((arg, index) => arg === "--thinking" && argv[index + 1] !== undefined)
