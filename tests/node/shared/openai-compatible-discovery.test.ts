@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 
 import { join } from "node:path";
-import { SHELL_COMMAND_ENV_VAR, type ModelRegistry, type ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { type ModelRegistry, type ModelRuntime } from "@earendil-works/pi-coding-agent";
 import installOpenAiCompatibleDiscovery from "../../../extensions/openai-compatible-discovery/index.js";
 import { getPiLogPath, setGlobalSessionId, setLogLevelPin } from "../../../extensions/shared/file-logger.js";
 import {
@@ -912,83 +912,5 @@ describe("OpenAI-compatible discovery helpers", () => {
     assert.equal(DISCOVERED_MODEL_LABEL, "discovered");
     assert.equal(model.rank, DISCOVERED_MODEL_RANK);
     assert.equal(model.label, DISCOVERED_MODEL_LABEL);
-  });
-
-  it("resolves Windows command headers via env transport", async () => {
-    let captured: { shell: string; args: readonly string[]; options: Record<string, unknown> } | undefined;
-    const headers = await resolveStaticOpenAiCompatibleHeaders(
-      { "X-Token": "!print-token --flag" },
-      {
-        platform: "win32",
-        getShellConfig: () => ({
-          shell: "C:\\Program Files\\Git\\bin\\bash.exe",
-          args: ["-c", "runner"],
-          commandTransport: "env",
-        }),
-        spawnSync: (shell, args, options) => {
-          captured = { shell, args, options };
-          return { status: 0, stdout: "  env-value\r\n" };
-        },
-      },
-    );
-
-    assert.deepEqual(headers, { "X-Token": "env-value" });
-    assert.equal(captured?.shell, "C:\\Program Files\\Git\\bin\\bash.exe");
-    assert.deepEqual(captured?.args, ["-c", "runner"]);
-    assert.equal((captured?.options.env as Record<string, string>)[SHELL_COMMAND_ENV_VAR], "print-token --flag");
-    assert.equal(captured?.options.input, undefined);
-    assert.deepEqual(captured?.options.stdio, ["ignore", "pipe", "ignore"]);
-  });
-
-  it("resolves Windows command headers via stdin transport", async () => {
-    let captured: { shell: string; args: readonly string[]; options: Record<string, unknown> } | undefined;
-    const headers = await resolveStaticOpenAiCompatibleHeaders(
-      { "X-Token": "!print-token --stdin" },
-      {
-        platform: "win32",
-        getShellConfig: () => ({
-          shell: "C:\\Windows\\System32\\bash.exe",
-          args: ["-s"],
-          commandTransport: "stdin",
-        }),
-        spawnSync: (shell, args, options) => {
-          captured = { shell, args, options };
-          return { status: 0, stdout: " stdin-value \n" };
-        },
-      },
-    );
-
-    assert.deepEqual(headers, { "X-Token": "stdin-value" });
-    assert.deepEqual(captured?.args, ["-s"]);
-    assert.equal(captured?.options.input, "print-token --stdin");
-    assert.equal(captured?.options.env, undefined);
-    assert.deepEqual(captured?.options.stdio, ["pipe", "pipe", "ignore"]);
-  });
-
-  it("resolves Windows command headers via argv transport by default", async () => {
-    for (const commandTransport of ["argv", undefined] as const) {
-      let captured: { shell: string; args: readonly string[]; options: Record<string, unknown> } | undefined;
-      const headers = await resolveStaticOpenAiCompatibleHeaders(
-        { "X-Token": "!print-token --argv" },
-        {
-          platform: "win32",
-          getShellConfig: () => ({
-            shell: "C:\\Program Files\\Git\\bin\\bash.exe",
-            args: ["-c"],
-            ...(commandTransport ? { commandTransport } : {}),
-          }),
-          spawnSync: (shell, args, options) => {
-            captured = { shell, args, options };
-            return { status: 0, stdout: " argv-value\n" };
-          },
-        },
-      );
-
-      assert.deepEqual(headers, { "X-Token": "argv-value" }, `transport=${String(commandTransport)}`);
-      assert.deepEqual(captured?.args, ["-c", "print-token --argv"], `transport=${String(commandTransport)}`);
-      assert.equal(captured?.options.env, undefined, `transport=${String(commandTransport)}`);
-      assert.equal(captured?.options.input, undefined, `transport=${String(commandTransport)}`);
-      assert.deepEqual(captured?.options.stdio, ["ignore", "pipe", "ignore"], `transport=${String(commandTransport)}`);
-    }
   });
 });

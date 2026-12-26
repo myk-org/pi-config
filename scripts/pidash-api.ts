@@ -426,7 +426,7 @@ function defaultProbeLocalHttp(
 
 function defaultExecVersionCmd(cmd: string, args: string[], timeoutMs: number): Promise<string | null> {
   return new Promise((resolve) => {
-    execFile(cmd, args, { timeout: timeoutMs, windowsHide: true }, (err, stdout) => {
+    execFile(cmd, args, { timeout: timeoutMs }, (err, stdout) => {
       if (err) {
         resolve(null);
         return;

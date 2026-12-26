@@ -289,9 +289,7 @@ export function writePendingRepliesOutboxAtomic(
 	try {
 		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 		fs.writeFileSync(tmp, body, { encoding: "utf8", mode: 0o600 });
-		if (process.platform !== "win32") {
-			fs.chmodSync(tmp, 0o600);
-		}
+		fs.chmodSync(tmp, 0o600);
 		fs.renameSync(tmp, target);
 		return true;
 	} catch (err: any) {
@@ -1124,9 +1122,7 @@ function persistReloadQueue(
 	const tmpPath = `${filePath}.${process.pid}.${ulid()}.tmp`;
 	try {
 		fs.writeFileSync(tmpPath, JSON.stringify(payload), { encoding: "utf-8", mode: 0o600 });
-		if (process.platform !== "win32") {
-			try { fs.chmodSync(tmpPath, 0o600); } catch { /* best-effort */ }
-		}
+		try { fs.chmodSync(tmpPath, 0o600); } catch { /* best-effort */ }
 		fs.renameSync(tmpPath, filePath);
 	} catch (err) {
 		try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }

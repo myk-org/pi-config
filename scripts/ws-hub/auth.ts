@@ -212,9 +212,7 @@ export class WsHubTokenStore {
     try {
       fs.mkdirSync(parentDir, { recursive: true, mode: 0o700 });
       fs.writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-      if (process.platform !== "win32") {
-        fs.chmodSync(tmpPath, 0o600);
-      }
+      fs.chmodSync(tmpPath, 0o600);
       fs.renameSync(tmpPath, this.storePath);
     } catch (err: unknown) {
       try {

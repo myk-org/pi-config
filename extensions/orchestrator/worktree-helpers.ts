@@ -682,7 +682,7 @@ export function runClipboardCommand(
   });
 }
 
-/** Copy text to the system clipboard (pbcopy / clip / wl-copy / xclip / xsel / OSC 52 fallback). */
+/** Copy text to the system clipboard (pbcopy / wl-copy / xclip / xsel / OSC 52 fallback). */
 export async function copyTextToClipboard(
   text: string,
   opts: CopyClipboardOptions = {},
@@ -696,13 +696,11 @@ export async function copyTextToClipboard(
   const candidates: Array<{ cmd: string; args: string[]; label: string }> =
     platform === "darwin"
       ? [{ cmd: "pbcopy", args: [], label: "pbcopy" }]
-      : platform === "win32"
-        ? [{ cmd: "clip", args: [], label: "clip" }]
-        : [
-            ...(waylandDisplay ? [{ cmd: "wl-copy", args: ["--type", "text/plain"], label: "wl-copy" }] : []),
-            { cmd: "xclip", args: ["-selection", "clipboard"], label: "xclip" },
-            { cmd: "xsel", args: ["--clipboard", "--input"], label: "xsel" },
-          ];
+      : [
+          ...(waylandDisplay ? [{ cmd: "wl-copy", args: ["--type", "text/plain"], label: "wl-copy" }] : []),
+          { cmd: "xclip", args: ["-selection", "clipboard"], label: "xclip" },
+          { cmd: "xsel", args: ["--clipboard", "--input"], label: "xsel" },
+        ];
 
   for (const c of candidates) {
     if (await runCmd(c.cmd, c.args, text)) {

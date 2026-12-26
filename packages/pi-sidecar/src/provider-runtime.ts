@@ -715,7 +715,7 @@ export function resolveInternalAgentDir(explicit?: string): string {
   return resolved;
 }
 
-/** Whether only this user or root can have put files into a folder. Unknown (no uid, as on Windows) counts as no. Exported for tests. */
+/** Whether only this user or root can have put files into a folder. An unknown uid counts as no. Exported for tests. */
 export function isPrivateDir(dir: { isDirectory(): boolean; uid: number; mode: number }, uid: number | undefined): boolean {
   return uid !== undefined && dir.isDirectory() && (dir.uid === uid || dir.uid === 0) && (dir.mode & 0o022) === 0;
 }

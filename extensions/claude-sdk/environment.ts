@@ -64,14 +64,13 @@ function isExecutableFile(path: string): boolean {
 }
 
 /** The `claude` on PATH, or the one named by PI_CLAUDE_SDK_BINARY. */
-export function findClaude(env: Env, platform: string = process.platform): string | undefined {
+export function findClaude(env: Env): string | undefined {
 	const configured = env.PI_CLAUDE_SDK_BINARY?.trim();
 	if (configured) return isExecutableFile(configured) ? configured : undefined;
-	const file = platform === "win32" ? "claude.exe" : "claude";
-	return (env.PATH ?? env.Path ?? "")
+	return (env.PATH ?? "")
 		.split(delimiter)
 		.filter(Boolean)
-		.map((dir) => join(dir, file))
+		.map((dir) => join(dir, "claude"))
 		.find(isExecutableFile);
 }
 

@@ -541,16 +541,8 @@ export function registerRepoWithStatuspage(
   });
 }
 
-/** Default OS temp roots: `osTmpDir` plus POSIX `/tmp` on non-Windows platforms. */
-export function defaultTempRoots(
-  platform: NodeJS.Platform = process.platform,
-  osTmpDir: string = os.tmpdir(),
-): string[] {
-  return platform === "win32" ? [osTmpDir] : [osTmpDir, "/tmp"];
-}
-
-function collectTempRoots(extraRoots?: readonly string[], platform: NodeJS.Platform = process.platform): string[] {
-  const source = extraRoots ?? defaultTempRoots(platform);
+function collectTempRoots(extraRoots?: readonly string[]): string[] {
+  const source = extraRoots ?? [os.tmpdir(), "/tmp"];
   const roots = new Set<string>();
   for (const candidate of source) {
     if (!candidate) continue;

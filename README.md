@@ -1013,6 +1013,7 @@ files change. `npm run typecheck:tests` checks the test tree alone.
 
 ## Prerequisites
 
+- Linux or macOS. Windows is not supported (WSL counts as Linux).
 - [pi](https://github.com/badlogic/pi-mono) (minimum version: **1.11.0**). Pidash uses Pi's `ui_prompt_start` and `ui_prompt_end` events to show prompt wait separately from agent work.
 - `gh` CLI (for GitHub operations)
 - `uv` / `uvx` (for Python execution and `uvx myk-pi-tools@latest`)

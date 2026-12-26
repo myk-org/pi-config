@@ -92,7 +92,7 @@ export type VoiceTranscriptionResult =
 export type ExecFileRunner = (
   file: string,
   args: readonly string[],
-  options: { timeout: number; maxBuffer: number; windowsHide: boolean },
+  options: { timeout: number; maxBuffer: number },
 ) => Promise<{ stdout: string; stderr: string }>;
 
 const BLOCKED_HOSTNAMES = new Set([
@@ -850,7 +850,7 @@ function sanitizeAudioFilename(filename: string, contentType?: string): string {
 function defaultExecFileRunner(
   file: string,
   args: readonly string[],
-  options: { timeout: number; maxBuffer: number; windowsHide: boolean },
+  options: { timeout: number; maxBuffer: number },
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     nodeExecFile(file, [...args], { ...options, encoding: "utf8" }, (error, stdout, stderr) => {
@@ -1181,7 +1181,6 @@ export async function transcribeVoiceAudio(
     const { stdout } = await execFileImpl(executable!, args, {
       timeout: timeoutMs,
       maxBuffer: MAX_VOICE_STT_RESPONSE_BYTES,
-      windowsHide: true,
     });
     const transcript = stdout.trim().slice(0, MAX_VOICE_TRANSCRIPT_CHARS);
     if (!transcript) {

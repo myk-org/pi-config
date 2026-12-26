@@ -34,10 +34,8 @@ describe("WsHubTokenStore persistence", () => {
     const store = createTokenStore({ storePath });
     store.mint({ role: "client", label: "pidash-browser" });
 
-    if (process.platform !== "win32") {
-      assert.equal(fs.statSync(storePath).mode & 0o777, 0o600);
-      assert.equal(fs.statSync(path.dirname(storePath)).mode & 0o777, 0o700);
-    }
+    assert.equal(fs.statSync(storePath).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(path.dirname(storePath)).mode & 0o777, 0o700);
   });
 
   it("persists SHA-256 digests without writing raw bearer tokens", () => {

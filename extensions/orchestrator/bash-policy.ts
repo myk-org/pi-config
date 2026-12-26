@@ -1742,15 +1742,8 @@ export function findBalancedCommandSubstEnd(text: string, startDollar: number): 
 
 export function unquotedSegments(
   command: string,
-  options?: {
-    /** `\\"` does not end a double-quoted string (default). Not so in PowerShell. */
-    doubleQuoteEscapes?: boolean;
-    backslashEscapes?: boolean;
-    preserveCommandSubstitutions?: boolean;
-  },
+  options?: { preserveCommandSubstitutions?: boolean },
 ): ShellSegment[] {
-  const doubleQuoteEscapes = options?.doubleQuoteEscapes ?? true;
-  const backslashEscapes = options?.backslashEscapes ?? true;
   const preserveCommandSubstitutions = options?.preserveCommandSubstitutions ?? false;
   const segments: ShellSegment[] = [];
   let start = 0;
@@ -1774,7 +1767,7 @@ export function unquotedSegments(
   for (let i = 0; i < command.length; i++) {
     const ch = command[i];
     if (quote) {
-      if (doubleQuoteEscapes && quote === '"' && ch === "\\" && i + 1 < command.length) {
+      if (quote === '"' && ch === "\\" && i + 1 < command.length) {
         i++;
         prevUnescapedChar = null;
         continue;
@@ -1795,7 +1788,7 @@ export function unquotedSegments(
       prevUnescapedChar = null;
       continue;
     }
-    if (backslashEscapes && ch === "\\" && command[i + 1]) {
+    if (ch === "\\" && command[i + 1]) {
       // An escaped character is part of a word: `weird\&name` is one directory
       // name, not a name followed by a background operator. Clear `prevUnescapedChar`
       // so an escaped `\>` before `|` cannot suppress the pipeline boundary.

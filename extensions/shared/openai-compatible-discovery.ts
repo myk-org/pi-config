@@ -1,6 +1,6 @@
-import { execSync, spawnSync } from "node:child_process";
+import { execSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Api, Model, ProviderHeaders } from "@earendil-works/pi-ai";
 import { createLogger } from "./logger.js";
@@ -216,149 +216,27 @@ export function findEligibleOpenAiCompatibleProviderConfigsResult(
   };
 }
 
-function piBashShellConfig(shell: string): PiShellConfig {
-  const normalized = shell.replace(/\//g, "\\").toLowerCase();
-  return /^[a-z]:\\windows\\(?:system32|sysnative)\\bash\.exe$/.test(normalized)
-    ? { shell, args: ["-s"], commandTransport: "stdin" }
-    : { shell, args: ["-c"] };
-}
-
-/** Mirrors Pi's getShellConfig fallback order when its public resolver is unavailable. */
-function getPiShellConfig(): PiShellConfig {
-  if (process.platform !== "win32") {
-    if (existsSync("/bin/bash")) return piBashShellConfig("/bin/bash");
-    try {
-      const result = spawnSync("which", ["bash"], {
-        encoding: "utf8",
-        timeout: 5_000,
-      });
-      if (result.status === 0 && result.stdout) {
-        const shell = String(result.stdout).trim().split(/\r?\n/)[0];
-        if (shell) return piBashShellConfig(shell);
-      }
-    } catch {}
-    return { shell: "sh", args: ["-c"] };
-  }
-  const paths = [
-    process.env.ProgramFiles &&
-      `${process.env.ProgramFiles}\\Git\\bin\\bash.exe`,
-    process.env["ProgramFiles(x86)"] &&
-      `${process.env["ProgramFiles(x86)"]}\\Git\\bin\\bash.exe`,
-  ].filter((path): path is string => Boolean(path));
-  for (const shell of paths)
-    if (existsSync(shell)) return piBashShellConfig(shell);
-  try {
-    const result = spawnSync("where", ["bash.exe"], {
-      encoding: "utf8",
-      timeout: 5_000,
-      windowsHide: true,
-    });
-    const shell = result.stdout
-      ? String(result.stdout).trim().split(/\r?\n/)[0]
-      : undefined;
-    if (result.status === 0 && shell && existsSync(shell))
-      return piBashShellConfig(shell);
-  } catch {}
-  throw new Error("No bash shell found");
-}
-
-const DEFAULT_SHELL_COMMAND_ENV_VAR = "PI_BASH_COMMAND";
-
-type PiShellConfig = {
-  shell: string;
-  args: readonly string[];
-  commandTransport?: "argv" | "stdin" | "env";
-};
 export interface OpenAiCompatibleHeaderResolutionOptions {
-  platform?: NodeJS.Platform;
   env?: Record<string, string>;
-  getShellConfig?: () => PiShellConfig;
-  spawnSync?: (
-    shell: string,
-    args: readonly string[],
-    options: Record<string, unknown>,
-  ) => { error?: { code?: string }; status?: number | null; stdout?: string };
   execSync?: (command: string, options: Record<string, unknown>) => string;
 }
 
-async function resolvePiConfigCommand(
+function resolvePiConfigCommand(
   command: string,
   options: OpenAiCompatibleHeaderResolutionOptions,
-): Promise<string | undefined> {
-  const executeDefault = () => {
-    try {
-      return (
-        (options.execSync ?? execSync)(command, {
-          encoding: "utf8",
-          timeout: 10_000,
-          stdio: ["ignore", "pipe", "ignore"],
-        })
-          .toString()
-          .trim() || undefined
-      );
-    } catch {
-      return undefined;
-    }
-  };
-  if ((options.platform ?? process.platform) !== "win32")
-    return executeDefault();
+): string | undefined {
   try {
-    let shellConfig: PiShellConfig;
-    let shellCommandEnvVar: string | undefined;
-    if (options.getShellConfig) {
-      shellConfig = options.getShellConfig();
-    } else {
-      const piModule = await import("@earendil-works/pi-coding-agent").catch(
-        () => undefined,
-      );
-      shellCommandEnvVar = piModule?.SHELL_COMMAND_ENV_VAR;
-      try {
-        shellConfig = piModule?.getShellConfig
-          ? piModule.getShellConfig()
-          : getPiShellConfig();
-      } catch {
-        shellConfig = getPiShellConfig();
-      }
-    }
-    const { shell, args, commandTransport } = shellConfig;
-    const transport = commandTransport ?? "argv";
-    const commandFromStdin = transport === "stdin";
-    const commandEnvVar =
-      transport === "env"
-        ? (shellCommandEnvVar
-            ?? (options.getShellConfig
-              ? await import("@earendil-works/pi-coding-agent")
-                  .then((mod) => mod.SHELL_COMMAND_ENV_VAR)
-                  .catch(() => undefined)
-              : undefined)
-            ?? DEFAULT_SHELL_COMMAND_ENV_VAR)
-        : DEFAULT_SHELL_COMMAND_ENV_VAR;
-    log.debug("resolving Windows config command", { transport });
-    const result = (options.spawnSync ?? spawnSync)(
-      shell,
-      transport === "argv" ? [...args, command] : args,
-      {
+    return (
+      (options.execSync ?? execSync)(command, {
         encoding: "utf8",
-        env:
-          transport === "env"
-            ? { ...process.env, ...(options.env ?? {}), [commandEnvVar]: command }
-            : undefined,
-        input: commandFromStdin ? command : undefined,
         timeout: 10_000,
-        stdio: [commandFromStdin ? "pipe" : "ignore", "pipe", "ignore"],
-        shell: false,
-        windowsHide: true,
-      },
+        stdio: ["ignore", "pipe", "ignore"],
+      })
+        .toString()
+        .trim() || undefined
     );
-    const error = result.error;
-    if (error && "code" in error && error.code === "ENOENT")
-      return executeDefault();
-    if (error || result.status !== 0) return undefined;
-    return result.stdout
-      ? String(result.stdout).trim() || undefined
-      : undefined;
   } catch {
-    return executeDefault();
+    return undefined;
   }
 }
 
@@ -388,7 +266,7 @@ export async function resolveStaticOpenAiCompatibleHeaders(
   const resolved: Record<string, string> = {};
   for (const [name, value] of Object.entries(headers)) {
     const result = value.startsWith("!")
-      ? await resolvePiConfigCommand(value.slice(1), options)
+      ? resolvePiConfigCommand(value.slice(1), options)
       : resolvePiConfigTemplate(value, options.env);
     if (result === undefined) throw new Error("unresolved configured header");
     resolved[name] = result;

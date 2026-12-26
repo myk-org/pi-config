@@ -218,12 +218,10 @@ function ensurePrivateTestLogsRoot(testRoot: string, force = false): void {
   registerTestLogsCleanup(testRoot);
   try {
     fs.mkdirSync(testRoot, { mode: 0o700 });
-    if (process.platform !== "win32") {
-      try {
-        fs.chmodSync(testRoot, 0o700);
-      } catch {
-        /* best effort */
-      }
+    try {
+      fs.chmodSync(testRoot, 0o700);
+    } catch {
+      /* best effort */
     }
     ensuredTestRoots.add(testRoot);
     return;

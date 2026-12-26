@@ -10,7 +10,6 @@ import os
 import re
 import stat
 import subprocess
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -435,13 +434,8 @@ def _collect_ancestor_stop_sets() -> tuple[set[str], set[str]]:
             return
         target.add(os.path.realpath(text))
 
-    # Match Node os.tmpdir() selection exactly:
-    # - POSIX: TMPDIR → TMP → TEMP → /tmp
-    # - Windows: TEMP → TMP → tempfile.gettempdir()
-    if os.name == "nt":
-        selected_tmp = os.environ.get("TEMP") or os.environ.get("TMP") or tempfile.gettempdir()
-    else:
-        selected_tmp = os.environ.get("TMPDIR") or os.environ.get("TMP") or os.environ.get("TEMP") or "/tmp"
+    # Match Node os.tmpdir() selection exactly: TMPDIR → TMP → TEMP → /tmp
+    selected_tmp = os.environ.get("TMPDIR") or os.environ.get("TMP") or os.environ.get("TEMP") or "/tmp"
     _add(temp_stops, selected_tmp)
     _add(temp_stops, "/tmp")
 

@@ -34,30 +34,30 @@ describe("findClaude", () => {
     const [first, second] = [makeTempDir("claude-a-"), makeTempDir("claude-b-")];
     const expected = writeScript(first, "claude");
     writeScript(second, "claude");
-    assert.equal(findClaude({ PATH: [first, second].join(path.delimiter) }, "linux"), expected);
+    assert.equal(findClaude({ PATH: [first, second].join(path.delimiter) }), expected);
   });
 
   it("skips a file that is not executable", () => {
     const dir = makeTempDir("claude-");
     writeScript(dir, "claude", "", 0o644);
-    assert.equal(findClaude({ PATH: dir }, "linux"), undefined);
+    assert.equal(findClaude({ PATH: dir }), undefined);
   });
 
   it("prefers PI_CLAUDE_SDK_BINARY", () => {
     const dir = makeTempDir("claude-");
     writeScript(dir, "claude");
     const other = writeScript(dir, "other-claude");
-    assert.equal(findClaude({ PATH: dir, PI_CLAUDE_SDK_BINARY: other }, "linux"), other);
+    assert.equal(findClaude({ PATH: dir, PI_CLAUDE_SDK_BINARY: other }), other);
   });
 
   it("does not fall back to PATH when PI_CLAUDE_SDK_BINARY is wrong", () => {
     const dir = makeTempDir("claude-");
     writeScript(dir, "claude");
-    assert.equal(findClaude({ PATH: dir, PI_CLAUDE_SDK_BINARY: path.join(dir, "missing") }, "linux"), undefined);
+    assert.equal(findClaude({ PATH: dir, PI_CLAUDE_SDK_BINARY: path.join(dir, "missing") }), undefined);
   });
 
   it("finds nothing without PATH", () => {
-    assert.equal(findClaude({}, "linux"), undefined);
+    assert.equal(findClaude({}), undefined);
   });
 });
 

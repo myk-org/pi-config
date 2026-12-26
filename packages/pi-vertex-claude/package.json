@@ -21,6 +21,9 @@
   },
   "author": "Isaac Raja",
   "license": "MIT",
+  "os": [
+    "!win32"
+  ],
   "type": "module",
   "main": "index.ts",
   "files": [

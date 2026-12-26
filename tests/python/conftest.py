@@ -318,9 +318,8 @@ def _start_session_isolation() -> dict[str, Any]:
     mp.setenv("TEMP", str(session_tmp))
     mp.setenv("TMP", str(session_tmp))
     mp.setenv("PI_TEST_ISOLATED", "1")
-    if os.name != "nt":
-        current_path = os.environ.get("PATH", "")
-        mp.setenv("PATH", f"{bin_dir}{os.pathsep}{current_path}" if current_path else str(bin_dir))
+    current_path = os.environ.get("PATH", "")
+    mp.setenv("PATH", f"{bin_dir}{os.pathsep}{current_path}" if current_path else str(bin_dir))
     _scrub_ambient_env(mp)
     tempfile.tempdir = None
 

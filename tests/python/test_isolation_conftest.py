@@ -183,7 +183,6 @@ def test_npm_pack_helper_never_writes_dist_into_real_repo(tmp_path: Path) -> Non
             assert p.stat().st_mtime_ns == mtimes_before[p], f"{p} was modified in REPO_ROOT"
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX PATH blocker shims only")
 @pytest.mark.parametrize("command", ["pkill", "killall"])
 def test_path_blocker_shims_block_process_kill_commands(command: str) -> None:
     """``pkill`` and ``killall`` resolve to session blocker shims and exit 126."""

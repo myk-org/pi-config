@@ -250,7 +250,6 @@ export function isRunningInContainer(): boolean {
 
 const MANAGED_VERSION_RE = /^[0-9A-Za-z._+-]+$/;
 const VERSIONED_RELEASE_RE = /^(.*\/install)\/releases\/([^/]+)(?:\/|$)/;
-const WINDOWS_SCRIPT_EXT_RE = /\.(cmd|bat)$/i;
 
 export interface VersionedReleaseInfo {
   installRoot: string;
@@ -267,14 +266,12 @@ export interface ActivePiInstall {
 
 export interface ResolveActivePiOptions {
   expectedInstallRoot?: string;
-  platform?: NodeJS.Platform;
 }
 
 export interface PiInvocationOptions {
   argv1?: string;
   execPath?: string;
   envPath?: string;
-  platform?: NodeJS.Platform;
 }
 
 function canonicalPath(filePath: string): string {
@@ -314,28 +311,17 @@ export function readManagedCurrentReleaseDir(installRoot: string): string | unde
 function findExecutablesOnPath(
   name: string,
   envPath: string | undefined = process.env.PATH,
-  platform: NodeJS.Platform = process.platform,
 ): string[] {
   if (!envPath) return [];
-  const delimiter = platform === "win32" ? ";" : ":";
-  // Prefer directly spawnable binaries over command scripts on Windows.
-  const candidates = platform === "win32"
-    ? [`${name}.exe`, `${name}.cmd`, `${name}.bat`]
-    : [name];
   const found: string[] = [];
-  for (const dir of envPath.split(delimiter)) {
+  for (const dir of envPath.split(":")) {
     if (!dir) continue;
-    for (const file of candidates) {
-      const full = path.join(dir, file);
-      try {
-        const st = fs.statSync(full);
-        if (st.isFile() && (platform === "win32" || (st.mode & 0o111) !== 0)) {
-          found.push(full);
-          break;
-        }
-      } catch {
-        // Missing or unreadable candidate — keep scanning PATH.
-      }
+    const full = path.join(dir, name);
+    try {
+      const st = fs.statSync(full);
+      if (st.isFile() && (st.mode & 0o111) !== 0) found.push(full);
+    } catch {
+      // Missing or unreadable candidate — keep scanning PATH.
     }
   }
   return found;
@@ -354,7 +340,7 @@ function inspectPiCandidate(command: string): ActivePiInstall {
     };
   }
 
-  // Managed Pi launcher (`<agentDir>/bin/pi` or `pi.cmd`/`pi.exe`) reads `<agentDir>/install/current-version`.
+  // Managed Pi launcher (`<agentDir>/bin/pi`) reads `<agentDir>/install/current-version`.
   const siblingInstallRoot = path.join(path.dirname(path.dirname(realPath)), "install");
   const managedReleaseDir = readManagedCurrentReleaseDir(siblingInstallRoot);
   if (managedReleaseDir) {
@@ -378,7 +364,7 @@ export function resolveActivePiOnPath(
   envPath: string | undefined = process.env.PATH,
   opts?: ResolveActivePiOptions,
 ): ActivePiInstall | undefined {
-  const candidates = findExecutablesOnPath("pi", envPath, opts?.platform);
+  const candidates = findExecutablesOnPath("pi", envPath);
   if (candidates.length === 0) return undefined;
 
   if (!opts?.expectedInstallRoot) {
@@ -395,50 +381,19 @@ export function resolveActivePiOnPath(
   return undefined;
 }
 
-function resolveReleaseEntryBin(releaseDir: string, platform: NodeJS.Platform): string | undefined {
+function resolveReleaseEntryBin(releaseDir: string): string | undefined {
   const cliJs = path.join(releaseDir, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js");
-  if (platform === "win32") {
-    // On Windows, node_modules/.bin/pi is a POSIX sh shim; only spawn the JS bundle with node/bun.
-    return fs.existsSync(cliJs) ? cliJs : undefined;
-  }
   const dotBin = path.join(releaseDir, "node_modules", ".bin", "pi");
   return fs.existsSync(dotBin) ? dotBin : (fs.existsSync(cliJs) ? cliJs : undefined);
-}
-
-function resolveDirectInvocationForPi(
-  pi: ActivePiInstall | undefined,
-  execPath: string,
-  isJsRuntime: boolean,
-  platform: NodeJS.Platform,
-  args: string[],
-): { command: string; args: string[] } | undefined {
-  if (!pi) return undefined;
-  if (!(platform === "win32" && WINDOWS_SCRIPT_EXT_RE.test(pi.command))) {
-    return { command: pi.command, args };
-  }
-  // Never spawn Windows .cmd/.bat directly (EINVAL with shell: false) or via cmd.exe
-  // (task prompts carry arbitrary quotes/metacharacters). Resolve its JS bundle instead.
-  if (!isJsRuntime) return undefined;
-  const searchRoots = [
-    ...(pi.releaseDir ? [pi.releaseDir] : []),
-    path.dirname(pi.realPath),
-    path.dirname(pi.command),
-  ];
-  for (const root of searchRoots) {
-    const cliJs = resolveReleaseEntryBin(root, platform);
-    if (cliJs) return { command: execPath, args: [cliJs, ...args] };
-  }
-  return undefined;
 }
 
 export function getPiInvocation(args: string[], opts?: PiInvocationOptions): { command: string; args: string[] } {
   const s = opts?.argv1 !== undefined ? opts.argv1 : process.argv[1];
   const execPath = opts?.execPath ?? process.execPath;
   const envPath = opts && "envPath" in opts ? opts.envPath : process.env.PATH;
-  const platform = opts?.platform ?? process.platform;
 
-  const execBase = (platform === "win32" ? path.win32 : path.posix).basename(execPath).toLowerCase();
-  const isJsRuntime = /^(node(?:js|[-.]?\d+(?:\.\d+)*)?|bun)(\.exe)?$/.test(execBase);
+  const execBase = path.basename(execPath).toLowerCase();
+  const isJsRuntime = /^(node(?:js|[-.]?\d+(?:\.\d+)*)?|bun)$/.test(execBase);
 
   if (s) {
     const exists = fs.existsSync(s);
@@ -447,10 +402,7 @@ export function getPiInvocation(args: string[], opts?: PiInvocationOptions): { c
 
     if (releaseInfo) {
       const ownCurrentReleaseDir = readManagedCurrentReleaseDir(releaseInfo.installRoot);
-      const matchingPi = resolveActivePiOnPath(envPath, {
-        expectedInstallRoot: releaseInfo.installRoot,
-        platform,
-      });
+      const matchingPi = resolveActivePiOnPath(envPath, { expectedInstallRoot: releaseInfo.installRoot });
       const activeReleaseDir = ownCurrentReleaseDir ?? matchingPi?.releaseDir;
 
       const fallbackForRelease = (
@@ -462,26 +414,22 @@ export function getPiInvocation(args: string[], opts?: PiInvocationOptions): { c
           || canonicalPath(matchingPi.releaseDir) === canonicalPath(activeReleaseDir)
         );
 
-        // 1. Prefer a directly spawnable PATH launcher (or its JS bundle on Windows)
-        //    verified to belong to this managed install.
+        // 1. Prefer a PATH launcher verified to belong to this managed install.
         if (matchingLauncherValid) {
-          const direct = resolveDirectInvocationForPi(matchingPi, execPath, isJsRuntime, platform, args);
-          if (direct) {
-            log.warn("pi_invocation_release_fallback", {
-              reason,
-              argv1: s,
-              releaseDir: releaseInfo.releaseDir,
-              activeReleaseDir,
-              fallback: direct.command === execPath ? direct.args[0] : direct.command,
-            });
-            return direct;
-          }
+          log.warn("pi_invocation_release_fallback", {
+            reason,
+            argv1: s,
+            releaseDir: releaseInfo.releaseDir,
+            activeReleaseDir,
+            fallback: matchingPi.command,
+          });
+          return { command: matchingPi.command, args };
         }
 
         // 2. Prefer this managed install's own current-version entry under node/bun
         //    over any unrelated pi earlier on PATH.
         if (activeReleaseDir && isJsRuntime) {
-          const releaseBin = resolveReleaseEntryBin(activeReleaseDir, platform);
+          const releaseBin = resolveReleaseEntryBin(activeReleaseDir);
           if (releaseBin) {
             log.warn("pi_invocation_release_fallback", {
               reason,
@@ -494,23 +442,16 @@ export function getPiInvocation(args: string[], opts?: PiInvocationOptions): { c
           }
         }
 
-        // 3. Last resort when this install has no valid current-version release:
-        //    pick a directly spawnable pi (or its JS bundle on Windows) from PATH,
-        //    never delegating to cmd.exe with untrusted task arguments.
-        let inv: { command: string; args: string[] } | undefined;
-        for (const candidate of findExecutablesOnPath("pi", envPath, platform)) {
-          inv = resolveDirectInvocationForPi(inspectPiCandidate(candidate), execPath, isJsRuntime, platform, args);
-          if (inv) break;
-        }
-        const resolved = inv ?? { command: "pi", args };
+        // 3. Last resort when this install has no valid current-version release: any `pi` on PATH.
+        const command = findExecutablesOnPath("pi", envPath)[0] ?? "pi";
         log.warn("pi_invocation_release_fallback", {
           reason,
           argv1: s,
           releaseDir: releaseInfo.releaseDir,
           activeReleaseDir,
-          fallback: resolved.command === execPath ? resolved.args[0] : resolved.command,
+          fallback: command,
         });
-        return resolved;
+        return { command, args };
       };
 
       if (!exists || !fs.existsSync(releaseInfo.releaseDir)) {

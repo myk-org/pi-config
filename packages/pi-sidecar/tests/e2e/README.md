@@ -13,8 +13,7 @@ worker starts and stops its own sidecar (`sidecar_url` is session-scoped per wor
 not shared). Serial runs honor `SIDECAR_HOST` / `SIDECAR_PORT`; under `-n auto`
 ports are always auto-picked. Workers reuse `dist/server.js` when present; if
 `dist/server.js` is missing, one worker runs `npm run build`, serialized across
-workers via `fcntl` flock on `dist/.npm-build.lock` (Unix only — on Windows run
-e2e serially without `-n auto`).
+workers via `fcntl` flock on `dist/.npm-build.lock`.
 
 ## Session flow
 

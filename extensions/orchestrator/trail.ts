@@ -342,14 +342,11 @@ function toolText(content: unknown): string { return Array.isArray(content) ? co
  * `cd` (a location change, not the command). Anything after a pipe only filters
  * the previous command's stdout, so `cat log | grep x` counts as reading the log.
  */
-function firstCommand(command: unknown, shell: "bash" | "powershell" = "bash"): string | null {
+function firstCommand(command: unknown): string | null {
   const text = String(command ?? "").trim();
   // A DEFINITION runs nothing: `f() { rg foo src; }` only declares a body.
   if (/^(?:function\s|[A-Za-z_]\w*\s*\(\))/.test(text)) return null;
-  const segments = unquotedSegments(text, {
-    doubleQuoteEscapes: shell !== "powershell",
-    backslashEscapes: shell !== "powershell",
-  })
+  const segments = unquotedSegments(text)
     .filter(segment => segment.depth === 0)
     .map(segment => segment.text.trim())
     .filter(part => part.length > 0 && !/^cd(\s|$)/.test(part));
@@ -359,9 +356,9 @@ export function classifyToolUse(name: unknown, input?: any): "trail" | "source" 
   const tool = typeof name === "string" ? name.toLowerCase() : "";
   if (tool.startsWith("trail_")) return "trail";
   if (["read", "grep", "find", "ls"].includes(tool)) return "source";
-  if (tool !== "bash" && tool !== "powershell") return null;
+  if (tool !== "bash") return null;
   // `trail ask …` typed in the shell is a Trail read, not source reading.
-  const head = (firstCommand(input?.command, tool === "powershell" ? "powershell" : "bash") ?? "").trim().split(/\s+/)[0] ?? "";
+  const head = (firstCommand(input?.command) ?? "").trim().split(/\s+/)[0] ?? "";
   return head.split("/").pop()!.toLowerCase() === "trail" ? "trail" : null;
 }
 const MAP_RULE = "This project has a Trail code map. When you do not know where the code is, start with trail_find_code (describe the concept, not an identifier): it returns ranked file:line hits with source inlined. When you know the file or the exact text, read or grep it directly.";

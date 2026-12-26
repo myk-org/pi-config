@@ -58,21 +58,19 @@ describe("Podman global gitignore mount, gitconfig.seed, and dirty inspection (#
     const withExcl = formatGitconfigSeed({ name: "Alice", email: "alice@example.com" }, { hostGlobalGitignorePath: "/home/tester/.gitignore_global" });
     assert.ok(withExcl.includes(`[core]\n\texcludesFile = ${CONTAINER_GLOBAL_GITIGNORE_PATH}\n`));
 
-    if (process.platform !== "win32") {
-      const tmp = makeTempDir("podman-gi-colon-");
-      try {
-        const hostIgnore = join(tmp, "git:ignore.global");
-        const sandboxDir = join(tmp, "sandbox");
-        writeFileSync(hostIgnore, ".pi/\n.dev/\n");
-        const staged = stageHostGlobalGitignoreForPodman(sandboxDir, hostIgnore);
-        assert.equal(staged, join(sandboxDir, "gitignore.global.seed"));
-        assert.equal(readFileSync(staged!, "utf8"), ".pi/\n.dev/\n");
-        assert.ok(buildPodmanRunArgs({ ...BASE_RUN_OPTS, hostGlobalGitignorePath: staged }).includes(`${staged}:${CONTAINER_GLOBAL_GITIGNORE_PATH}:ro`));
-        const seedPath = writeGitconfigSeed(sandboxDir, tmp, { identity: { name: "Alice", email: "a@e" }, hostGlobalGitignorePath: staged });
-        assert.ok(readFileSync(seedPath, "utf8").includes(`[core]\n\texcludesFile = ${CONTAINER_GLOBAL_GITIGNORE_PATH}\n`));
-      } finally {
-        rmSync(tmp, { recursive: true, force: true });
-      }
+    const tmp = makeTempDir("podman-gi-colon-");
+    try {
+      const hostIgnore = join(tmp, "git:ignore.global");
+      const sandboxDir = join(tmp, "sandbox");
+      writeFileSync(hostIgnore, ".pi/\n.dev/\n");
+      const staged = stageHostGlobalGitignoreForPodman(sandboxDir, hostIgnore);
+      assert.equal(staged, join(sandboxDir, "gitignore.global.seed"));
+      assert.equal(readFileSync(staged!, "utf8"), ".pi/\n.dev/\n");
+      assert.ok(buildPodmanRunArgs({ ...BASE_RUN_OPTS, hostGlobalGitignorePath: staged }).includes(`${staged}:${CONTAINER_GLOBAL_GITIGNORE_PATH}:ro`));
+      const seedPath = writeGitconfigSeed(sandboxDir, tmp, { identity: { name: "Alice", email: "a@e" }, hostGlobalGitignorePath: staged });
+      assert.ok(readFileSync(seedPath, "utf8").includes(`[core]\n\texcludesFile = ${CONTAINER_GLOBAL_GITIGNORE_PATH}\n`));
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
   });
 

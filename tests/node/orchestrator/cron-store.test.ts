@@ -351,21 +351,12 @@ describe("durable cron store", () => {
     const unavailable = {
       platform: "darwin" as const,
       readFileSync: () => { throw new Error("no procfs"); },
-      execFileSync: () => "not trustworthy",
     };
     const store = tempStore();
     assert.equal(acquireLeaderLock(store, "leader", unavailable), null);
     mutateDurableCronStore(store, (tasks) => [...tasks, task()]);
     mutateDurableCronStore(store, (tasks) => tasks.filter((stored) => stored.id !== "task-1"));
     assert.deepEqual(readDurableCronStore(store).tasks, []);
-  });
-
-  it("uses Windows process creation time when procfs is unavailable", () => {
-    assert.equal(resolveProcessStartToken(42, {
-      platform: "win32",
-      readFileSync: () => { throw new Error("no procfs"); },
-      execFileSync: () => "133700000000000000\r\n",
-    }), "win:133700000000000000");
   });
 
   it("migrates the early array format", () => {

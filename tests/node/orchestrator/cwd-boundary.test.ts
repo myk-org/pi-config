@@ -1119,7 +1119,6 @@ describe("read-only access to symlinked skill roots, symlinked skills, session s
   });
 
   it("does not hang when a symlinked skill target is replaced with a named pipe", () => {
-    if (process.platform === "win32") return;
     const { dir, home, repo } = setupSymlinkedIndividualSkills();
     const fifoPath = join(dir, "external", "skill.fifo");
     const mk = spawnSync("mkfifo", [fifoPath], { stdio: "ignore" });

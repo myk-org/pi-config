@@ -587,9 +587,7 @@ describe("file-logger", () => {
       mod.setGlobalSessionId("guard-session");
       assert.equal(mod.fileLog("providers", "info", "providers", "guarded-write"), true);
       assert.equal(existsSync(staleDeadDir), false, "dead-PID test log dir must be reaped");
-      if (process.platform !== "win32") {
-        assert.equal(statSync(redirected).mode & 0o777, 0o700);
-      }
+      assert.equal(statSync(redirected).mode & 0o777, 0o700);
 
       // With PI_TEST_TMP_BASE unset, defaults to <tmpdir>/pi-config-tests
       delete process.env.PI_TEST_TMP_BASE;
@@ -622,7 +620,6 @@ describe("file-logger", () => {
   });
 
   it("cleans up its private test log root when a child process is killed with SIGTERM (#1626)", async () => {
-    if (process.platform === "win32") return;
     const baseDir = makeTempDir("pi-file-log-sigterm-");
     const readyFile = join(baseDir, "ready.txt");
     const script = `

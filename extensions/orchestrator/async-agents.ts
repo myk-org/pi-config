@@ -427,8 +427,8 @@ export function runnerSpawnOptions(
   cwd: string,
   env: NodeJS.ProcessEnv,
   usageKind?: "subagent" | "cron" | "dream",
-): { cwd: string; env: NodeJS.ProcessEnv; detached: boolean; windowsHide: true; stdio: ["ignore", "ignore", "pipe"] } {
-  return { cwd, env, detached: usageKind === "dream", windowsHide: true, stdio: ["ignore", "ignore", "pipe"] };
+): { cwd: string; env: NodeJS.ProcessEnv; detached: boolean; stdio: ["ignore", "ignore", "pipe"] } {
+  return { cwd, env, detached: usageKind === "dream", stdio: ["ignore", "ignore", "pipe"] };
 }
 
 export function resolveAsyncRunnerPath(moduleDir = path.dirname(fileURLToPath(import.meta.url))): string {

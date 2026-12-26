@@ -1667,9 +1667,7 @@ function collectAncestorStopSets(
   // Stop strictly before OS temp roots and active test temp ceilings.
   const selectedTmp =
     env !== process.env
-      ? (process.platform === "win32"
-          ? (env.TEMP || env.TMP || tmpdir())
-          : (env.TMPDIR || env.TMP || env.TEMP || "/tmp"))
+      ? (env.TMPDIR || env.TMP || env.TEMP || "/tmp")
       : tmpdir();
   addTo(tempStops, selectedTmp);
   addTo(tempStops, "/tmp");

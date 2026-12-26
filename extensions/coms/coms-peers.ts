@@ -705,10 +705,6 @@ export function resolvePeerScope(
   return { project: ownProject || null, everyProject: false };
 }
 
-/** Windows refuses these as directory names, so a project that reaches `projects/<name>` fails before
- *  the peer can register. Checked on every platform so a peer started here still works there. */
-const WINDOWS_RESERVED = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
-
 /** Why a project namespace cannot be used, or null when it can. */
 export function projectProblem(project: string): string | null {
   if (/[\/\\]/.test(project)) return "project must not contain path separators";
@@ -717,7 +713,6 @@ export function projectProblem(project: string): string | null {
   // `.` alone (and any all-dots name) resolves to `projects/agents`, so the peer registers under the
   // scanner's own directory name instead of a project and disappears from listings.
   if (/^\.+$/.test(project)) return "project must not be dots only";
-  if (WINDOWS_RESERVED.test(project)) return `"${project}" is reserved on Windows`;
   if (project.includes(":")) return "project must not contain ':'";
   return null;
 }

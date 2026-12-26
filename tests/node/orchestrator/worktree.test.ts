@@ -1088,20 +1088,6 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
       assert.deepEqual(res, { ok: true, method: "pbcopy" });
     });
 
-    it("dispatches clip on win32", async () => {
-      const tried: string[] = [];
-      const res = await copyTextToClipboard("/tmp/wt", {
-        platform: "win32",
-        isTTY: false,
-        runCommand: async (cmd) => {
-          tried.push(cmd);
-          return cmd === "clip";
-        },
-      });
-      assert.deepEqual(tried, ["clip"]);
-      assert.deepEqual(res, { ok: true, method: "clip" });
-    });
-
     it("prefers wl-copy on Wayland Linux before falling back to xclip and xsel", async () => {
       const tried: Array<{ cmd: string; args: string[] }> = [];
       const res = await copyTextToClipboard("/tmp/wt", {

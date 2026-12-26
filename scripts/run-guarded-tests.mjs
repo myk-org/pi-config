@@ -110,7 +110,7 @@ export const DAEMON_LOCKFILE_NAMES = Object.freeze([
 
 /** Create an ephemeral isolation workspace with HOME/XDG/TMPDIR and blocker PATH shims. */
 export function createIsolationWorkspace(tmpBase) {
-  const base = tmpBase ?? (process.platform === "win32" ? os.tmpdir() : "/tmp");
+  const base = tmpBase ?? "/tmp";
   const isoRoot = fs.mkdtempSync(path.join(base, "pi-test-iso-"));
   const homeDir = path.join(isoRoot, "home");
   const piConfigDir = path.join(homeDir, ".pi");
@@ -125,24 +125,16 @@ export function createIsolationWorkspace(tmpBase) {
     fs.mkdirSync(dir, { recursive: true });
   }
   fs.mkdirSync(xdgRuntimeDir, { recursive: true, mode: 0o700 });
-  if (process.platform !== "win32") {
-    fs.chmodSync(xdgRuntimeDir, 0o700);
-  }
+  fs.chmodSync(xdgRuntimeDir, 0o700);
 
   for (const cmd of BLOCKED_SHIM_COMMANDS) {
-    if (process.platform === "win32") {
-      const shimPath = path.join(shimBinDir, `${cmd}.cmd`);
-      const script = `@echo off\r\necho BLOCKED BY TEST ISOLATION: '%~0' is disabled inside unit tests (inject a stub instead of invoking host processes or daemons). 1>&2\r\nexit /b 126\r\n`;
-      fs.writeFileSync(shimPath, script, "utf8");
-    } else {
-      const shimPath = path.join(shimBinDir, cmd);
-      const script =
-        `#!/bin/sh\n` +
-        `echo "BLOCKED BY TEST ISOLATION: '$0' is disabled inside unit tests (inject a stub instead of invoking host processes or daemons)." >&2\n` +
-        `exit 126\n`;
-      fs.writeFileSync(shimPath, script, { encoding: "utf8", mode: 0o755 });
-      fs.chmodSync(shimPath, 0o755);
-    }
+    const shimPath = path.join(shimBinDir, cmd);
+    const script =
+      `#!/bin/sh\n` +
+      `echo "BLOCKED BY TEST ISOLATION: '$0' is disabled inside unit tests (inject a stub instead of invoking host processes or daemons)." >&2\n` +
+      `exit 126\n`;
+    fs.writeFileSync(shimPath, script, { encoding: "utf8", mode: 0o755 });
+    fs.chmodSync(shimPath, 0o755);
   }
 
   const cleanup = () => {
@@ -396,16 +388,11 @@ export function buildGuardedEnv(baseEnv = process.env, isolation = null) {
     env.PI_CONFIG_DIR = isolation.piConfigDir;
     env.PI_SIDECAR_AGENT_DIR = path.join(isolation.homeDir, "sidecar-agent"); // The default is a real folder in /tmp.
     env.TMPDIR = isolation.tmpDir;
-    if (process.platform === "win32") {
-      env.TEMP = isolation.tmpDir;
-      env.TMP = isolation.tmpDir;
-    }
-    const existingPath = env.PATH ?? (process.platform === "win32" ? env.Path : undefined);
-    env.PATH = existingPath
-      ? `${isolation.shimBinDir}${path.delimiter}${existingPath}`
+    env.PATH = env.PATH
+      ? `${isolation.shimBinDir}${path.delimiter}${env.PATH}`
       : isolation.shimBinDir;
-  } else if (process.platform !== "win32") {
-    // Pin TMPDIR to `/tmp` on POSIX so child processes (such as `tsx` IPC pipes at
+  } else {
+    // Pin TMPDIR to `/tmp` so child processes (such as `tsx` IPC pipes at
     // `<TMPDIR>/tsx-<uid>/<pid>.pipe`) never inherit an oversized (>70 byte) or
     // repo-internal temp directory (issues #1659, #1670).
     env.TMPDIR = "/tmp";
@@ -448,7 +435,7 @@ const PIDASH_UI_DIR = "extensions/pidash/pidash-ui";
 
 /** All an install needs from the caller; everything else may hold secrets. */
 const INSTALL_ENV_KEYS = [
-  "PATH", "Path", "PATHEXT", "SystemRoot", "ComSpec", "LANG", "LC_ALL", "NODE_EXTRA_CA_CERTS",
+  "PATH", "LANG", "LC_ALL", "NODE_EXTRA_CA_CERTS",
   "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
 ];
 
