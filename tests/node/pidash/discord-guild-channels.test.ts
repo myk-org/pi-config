@@ -1225,7 +1225,7 @@ describe("createGuildChannelManager lifecycle", () => {
     mgr.dispose();
   });
 
-  it("shows in the channel name and the header card that a session is remote", async () => {
+  it("shows in the category and the header card that a session is remote", async () => {
     const sessionId = "20:/work/pi-config";
     const fake = createFakeGuildPort({ liveSessions: new Set([sessionId]) });
     const mgr = createGuildChannelManager(fake.port);
@@ -1235,10 +1235,13 @@ describe("createGuildChannelManager lifecycle", () => {
     const remote = { ...session, remote: true, machine: "Build-Host" };
     await mgr.updateSessionHeaderCard(remote);
     const channel = fake.channels.find((c) => c.id === local?.channelId);
-    for (let i = 0; i < 50 && channel?.name === "pi-config"; i++) await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(channel?.name, "pi-config-remote-build-host");
-    const long = await mgr.ensureSessionChannel({ ...remote, sessionId: "21:/work/long", comsName: "x".repeat(120) });
-    assert.match(long!.channelName, /^x+-remote-build-host$/);
+    const category = () => fake.channels.find((c) => c.id === channel?.parentId)?.name;
+    for (let i = 0; i < 50 && category() !== "pi-config [remote]"; i++) await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual([category(), channel?.name], ["pi-config [remote]", "pi-config"]);
+    const again = await mgr.ensureSessionChannel({ ...session, sessionId: "22:/work/pi-config" });
+    assert.equal(fake.channels.find((c) => c.id === again?.categoryId)?.name, "pi-config", "the local one stays in its own category");
+    const long = await mgr.ensureSessionChannel({ ...remote, sessionId: "21:/work/long", projectRoot: `/work/${"x".repeat(120)}` });
+    assert.match(fake.channels.find((c) => c.id === long?.categoryId)!.name, /^x{91} \[remote\]$/);
     mgr.dispose();
     assert.match(buildSessionHeaderEmbed({ projectName: "pi-config", state: "idle", remote: true, machine: "build-host" }).title!, /pi-config · 🌐 remote \(build-host\) — Idle/);
   });

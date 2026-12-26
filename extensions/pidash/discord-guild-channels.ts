@@ -237,6 +237,9 @@ function lastSlugSegment(slug: string | null | undefined): string {
   return parts.length > 0 ? parts[parts.length - 1]! : "";
 }
 
+/** Discord cuts off long channel names in the sidebar, so the category above them says that the sessions are remote. */
+const REMOTE_CATEGORY_MARK = " [remote]";
+
 function sanitizeCategoryName(raw: string): string {
   const cleaned = raw.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim().slice(0, DISCORD_CHANNEL_NAME_LIMIT);
   return cleaned || DEFAULT_ACTIVE_CATEGORY_NAME;
@@ -1479,7 +1482,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     if (disposed) return;
     const known = latestDescriptors.get(session.sessionId);
     if (!opts.ended && known && mappings.get(session.sessionId)?.status === "active" && remoteTag(known) !== remoteTag(session)) {
-      void ensureSessionChannel(session); // The mark is part of the channel's name.
+      void ensureSessionChannel(session); // It decides the category.
     }
     // Always retain the latest descriptor even while channel creation/backfill is still in flight.
     if (!opts.ended) {
@@ -1583,7 +1586,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
    * Resolve the target active category for a session:
    * - When `DISCORD_CATEGORY_ID` is explicitly set, always reuse that single override category
    *   (falling back to `Pi Sessions` only if the configured ID does not exist).
-   * - Otherwise create/reuse one collapsible Discord category per project (`projectName`).
+   * - Otherwise create/reuse one collapsible Discord category per project, and a second one for its remote sessions.
    */
   async function ensureTargetCategory(
     projectName: string,
@@ -1674,8 +1677,8 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
 
   function computeDesiredBaseName(session: GuildSessionDescriptor, projectName: string): string {
     const base = deriveSessionChannelBaseName(session, projectName);
-    if (!session.remote) return base;
-    // The same project can also be open here, so a long name must not push out the mark.
+    // The category says it. Only a fixed category, which holds all sessions, needs the mark in the channel's name.
+    if (!session.remote || !explicitCategoryId) return base;
     const mark = sanitizeChannelSlug(`remote-${session.machine ?? ""}`).slice(0, 40);
     return sanitizeChannelSlug(`${base.slice(0, DISCORD_CHANNEL_NAME_LIMIT - mark.length - 1)}-${mark}`);
   }
@@ -2236,7 +2239,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
 
       const projectName = deriveProjectName(session);
       const { categoryId: projectCategoryId, autoCreated: categoryAutoCreated } =
-        await ensureTargetCategory(projectName, channels);
+        await ensureTargetCategory(session.remote ? `${projectName.slice(0, DISCORD_CHANNEL_NAME_LIMIT - REMOTE_CATEGORY_MARK.length)}${REMOTE_CATEGORY_MARK}` : projectName, channels);
       const expectedTopic = encodeSessionTopic(sessionId, session.cwd ?? null);
       const overwrites = buildPrivateChannelOverwrites({
         guildId: port.guildId,
