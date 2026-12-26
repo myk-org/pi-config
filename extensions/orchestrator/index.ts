@@ -73,7 +73,7 @@ import { registerTrail } from "./trail.js";
 import { registerReviewLearning } from "./review-learning.js";
 import { registerSecretObfuscation } from "./secret-obfuscation.js";
 import { registerUntrustedContentFencing } from "./untrusted-content.js";
-import { registerSessionSpill } from "./session-spill.js";
+import { registerSessionSpill, spillLongText } from "./session-spill.js";
 import { registerToolResultImagePruning } from "./tool-result-images.js";
 import { registerAutoCompact } from "./auto-compact.js";
 import { registerCompactionGuard } from "./compaction-guard.js";
@@ -514,7 +514,8 @@ export default function (pi: ExtensionAPI) {
   // Before the async agents, whose shutdown stops the work: its end is not a result then.
   const background = registerBackgroundMove(pi, { createBashToolDefinition, SettingsManager }, {
     redact,
-    onCommandFinished: finishBackgroundCommand,
+    shorten: spillLongText,
+    finishCall: async (event, ctx) => enforcement.finishMovedCall(event, ctx),
   });
   const { spawnAsyncAgent, killAsyncAgent, getAsyncJobs, getPendingAsyncJobs } = registerAsyncAgents(pi, sessionTerminalNotify, {
     confirmBridge: subagentConfirmBridge,
@@ -536,7 +537,7 @@ export default function (pi: ExtensionAPI) {
   // git commit/push block would otherwise mask the work/pr-mode gate message
   // (issue #2068 E2E: direct `git push` never surfaced "read skill before publishing").
   const mandatorySkills = registerMandatorySkills(pi);
-  registerEnforcement(pi, IN_CONTAINER, { obfuscateToolResult: secretObfuscation.obfuscateToolResult });
+  const enforcement = registerEnforcement(pi, IN_CONTAINER, { obfuscateToolResult: secretObfuscation.obfuscateToolResult });
   // Read tracking must run AFTER enforcement's tool_result hook so a rejected pinned-skill
   // read (isError replacement) never unlocks the gate.
   mandatorySkills.registerSkillReadTracking();

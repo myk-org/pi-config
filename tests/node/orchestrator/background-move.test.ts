@@ -9,8 +9,17 @@ const ctx = { cwd: "/", hasUI: false, ui: { setStatus: () => {}, theme: { fg: (_
 
 function setUp() {
   const sent: Array<{ content: string; triggerTurn?: boolean }> = [];
+  const ended: string[] = [];
   const pi = { sendMessage: (message: any, options: any) => { sent.push({ content: message.content, triggerTurn: options.triggerTurn }); } } as any;
-  const background = createBackgroundMove(pi, (value) => value.replaceAll("s3cret", "***"));
+  const background = createBackgroundMove(pi, {
+    redact: (value) => value.replaceAll("s3cret", "***"),
+    shorten: (value) => value.slice(0, 40),
+    key: () => "ctrl+b",
+    finishCall: async (event) => {
+      ended.push(`${event.toolName} ${event.isError ? "failed" : "ok"}`);
+      return [...event.content, { type: "text", text: "a rule ran" }];
+    },
+  });
   const start = (callId: string, extra: Record<string, unknown> = {}) => {
     const turn = new AbortController();
     const updates: string[] = [];
@@ -19,7 +28,7 @@ function setUp() {
     let own!: AbortSignal;
     let update!: (partial: any) => void;
     const result = background.run({
-      callId, label: `make ${callId}`, agent: "command", ctx, signal: turn.signal,
+      callId, toolName: "bash", input: {}, label: `make ${callId}`, agent: "command", ctx, signal: turn.signal,
       onUpdate: (partial: any) => { updates.push(partial.content[0].text); },
       run: (signal, onUpdate) => {
         own = signal;
@@ -30,7 +39,7 @@ function setUp() {
     });
     return { turn, updates, result, finish, fail, own, update };
   };
-  return { background, sent, start };
+  return { background, sent, ended, start };
 }
 
 describe("moving running work to the background", () => {
@@ -50,7 +59,7 @@ describe("moving running work to the background", () => {
   });
 
   it("returns every running call at once and sends each result later, without secrets", async () => {
-    const { background, sent, start } = setUp();
+    const { background, sent, ended, start } = setUp();
     const a = start("a");
     const b = start("b");
     assert.deepEqual(background.moveAll(), ["make a", "make b"]);
@@ -67,10 +76,28 @@ describe("moving running work to the background", () => {
     a.finish(text("done s3cret"));
     b.fail(new Error("Command timed out"));
     await settle();
-    assert.equal(sent.length, 2);
-    assert.match(sent[0]!.content, /✅ completed[\s\S]*make a[\s\S]*done \*\*\*/);
+    assert.deepEqual([sent.length, ended], [2, ["bash ok", "bash failed"]]);
+    assert.match(sent[0]!.content, /✅ completed[\s\S]*make a[\s\S]*done \*\*\*\na rule ran/);
     assert.match(sent[1]!.content, /❌ failed[\s\S]*Command timed out/);
     assert.deepEqual(sent.map((message) => message.triggerTurn), [true, true]);
+  });
+
+  it("cannot move a call inside a script or one that does not wait, and stops with the session", async () => {
+    const { background, sent, start } = setUp();
+    const nested = start("call_1/2");
+    const async = start("b", { canMove: () => false });
+    assert.deepEqual([background.canMove(), background.moveAll()], [false, []]);
+    nested.finish(text("value"));
+    async.finish(text("started"));
+    assert.deepEqual([await nested.result, await async.result], [text("value"), text("started")]);
+
+    const work = start("c");
+    background.moveAll();
+    await work.result;
+    assert.deepEqual([background.close(), work.own.aborted], [["make c"], true]);
+    work.fail(new Error("Command aborted"));
+    await settle();
+    assert.deepEqual(sent, []);
   });
 
   it("does not wake the agent when the user stops the work", async () => {
@@ -110,7 +137,7 @@ describe("moving running work to the background", () => {
     } as any;
     const register = () => registerBackgroundMove(pi, host, {
       redact: (value) => value,
-      onCommandFinished: () => "",
+      key: () => "ctrl+b",
       beginRun: ({ task }) => { rows.push(task); return { setAbort: () => false, setOutput: () => {}, end: () => {} } as any; },
     });
     const live = { ...ctx, hasUI: true, ui: { ...ctx.ui, onTerminalInput: (handler: any) => { key = handler; return () => {}; } } };
@@ -123,11 +150,6 @@ describe("moving running work to the background", () => {
     const run = (callId: string) => tools[0].execute(callId, { command: "make all" }, undefined, undefined, live);
 
     assert.equal(key(CTRL_B), undefined);
-    const nested = run("call_1/2");
-    assert.equal(key(CTRL_B), undefined);
-    finish(text("value"));
-    assert.deepEqual(await nested, text("value"));
-
     const own = run("call_1");
     assert.equal(key("x"), undefined);
     assert.deepEqual(key(CTRL_B), { consume: true });

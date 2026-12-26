@@ -5,7 +5,7 @@
 
 import { spawnSync } from "node:child_process";
 import path, { dirname, join, resolve } from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import { isToolCallEventType, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createLogger } from "../shared/logger.js";
@@ -150,11 +150,16 @@ export function finishBackgroundCommand(run: { command: string; cwd: string; ses
   }
 }
 
+export interface Enforcement {
+  /** Everything that a tool result sets off, for a call that ended in the background. Returns its content with the notes. */
+  finishMovedCall: (event: ToolResultEvent, ctx: ExtensionContext) => Promise<ToolResultEvent["content"]>;
+}
+
 export function registerEnforcement(
   pi: ExtensionAPI,
   inContainer?: boolean,
   options?: RegisterEnforcementOptions,
-): void {
+): Enforcement {
   // #968 part B: enforcement prompts (dangerous-command approvals, trailer
   // selection) are bridged — answerable from TUI or pidash browser, first
   // answer wins, same enforcement semantics either way.
@@ -611,16 +616,12 @@ export function registerEnforcement(
   });
 
   // ── Memory-based enforcement (tool_result hook) ───────────────────
-  pi.on("tool_result", async (event, ctx) => {
+  const onToolResult = async (event: ToolResultEvent, ctx: ExtensionContext) => {
+    if (isMovedResult(event)) return; // `finishMovedCall` does this when the work ends.
     let pinnedOverride:
       | { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown>; isError: boolean }
       | undefined;
     const resultCallId = typeof (event as any).toolCallId === "string" ? (event as any).toolCallId : null;
-    if (isMovedResult(event)) {
-      // `finishBackgroundCommand` runs the rules when the command ends.
-      if (resultCallId) pendingIssueRuleInspections.delete(resultCallId);
-      return;
-    }
     // Record external-repo issue-rule inspections ONLY after bash execution completes
     // (runs before PI_SUBAGENT_CHILD early return so subagents record too).
     if (resultCallId && pendingIssueRuleInspections.has(resultCallId)) {
@@ -777,7 +778,8 @@ export function registerEnforcement(
           };
     }
     return pinnedOverride;
-  });
+  };
+  pi.on("tool_result", onToolResult);
 
   // ── Review state tracking (edit/write detection) ────────────────────
   pi.on("tool_result", async (event, ctx) => {
@@ -827,7 +829,7 @@ export function registerEnforcement(
   });
 
   // ── Test command detection (auto-mark tests_passed in review state) ──
-  pi.on("tool_result", async (event, ctx) => {
+  const onTestResult = (event: ToolResultEvent, ctx: ExtensionContext): void => {
     const toolName = (event as any).toolName as string;
     if (toolName !== "bash" || isMovedResult(event)) return;
 
@@ -838,7 +840,8 @@ export function registerEnforcement(
     if (!command) return;
 
     recordTestRun(command, ctx.cwd, (event as any).isError === true);
-  });
+  };
+  pi.on("tool_result", onTestResult);
 
   // ── /forget-approvals command (issues #1416, #1450, #1875) ───────────
   pi.registerCommand("forget-approvals", {
@@ -931,6 +934,13 @@ export function registerEnforcement(
       };
     },
   });
+
+  return {
+    finishMovedCall: async (event, ctx) => {
+      onTestResult(event, ctx);
+      return ((await onToolResult(event, ctx))?.content ?? event.content) as ToolResultEvent["content"];
+    },
+  };
 }
 
 export function formatReviewStateSummary(

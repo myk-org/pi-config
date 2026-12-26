@@ -2155,7 +2155,9 @@ export function registerSubagentTool(
     const steps = params.chain?.length ? params.chain : params.tasks?.length ? params.tasks : [params];
     const mode = params.chain?.length ? "chain" : params.tasks?.length ? "parallel" : "single";
     return options.background.run({
-      callId, signal, ctx,
+      callId, signal, ctx, toolName: "subagent", input: params,
+      // Agents that only run async change this while the call starts.
+      canMove: () => params.async !== true,
       label: steps.map((step) => `${step.agent}: ${step.task}`).join("\n"),
       agent: steps.map((step) => step.agent).join(mode === "chain" ? " → " : ", "),
       onUpdate: onUpdate as Parameters<BackgroundMove["run"]>[0]["onUpdate"],

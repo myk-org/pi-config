@@ -5,7 +5,7 @@
  * process keeps running, shows up in `/async`, and its result arrives as a message. It belongs to
  * this Pi and ends with the session.
  */
-import type { AgentToolResult, createBashToolDefinition, ExtensionAPI, ExtensionContext, SettingsManager } from "@earendil-works/pi-coding-agent";
+import type { AgentToolResult, createBashToolDefinition, ExtensionAPI, ExtensionContext, SettingsManager, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, matchesKey } from "@earendil-works/pi-tui";
 
 import { createLogger } from "../shared/logger.js";
@@ -21,6 +21,8 @@ const log = createLogger("background-move");
 
 /** Shorter work is over before anybody would press a key. */
 const HINT_DELAY_MS = 3_000;
+const SEND_ATTEMPTS = 3;
+const SEND_RETRY_MS = 5_000;
 /** What a `/reload` stopped, for the runtime that comes after it. */
 const LOST = Symbol.for("pi-config.background-move.lost");
 
@@ -32,11 +34,15 @@ interface Work {
   agent: string;
   startedAt: number;
   moved: boolean;
+  canMove: () => boolean;
   move: () => void;
+  stop: () => void;
 }
 
 export interface MovableCall {
   callId: string;
+  toolName: string;
+  input: Record<string, unknown>;
   /** Shown to the user and the agent: the command, or the names of the agents. */
   label: string;
   agent: string;
@@ -44,10 +50,12 @@ export interface MovableCall {
   onUpdate: OnUpdate;
   ctx: ExtensionContext;
   run: (signal: AbortSignal, onUpdate: OnUpdate) => Promise<Result>;
+  /** False when the call will not wait for its work anyway. */
+  canMove?: () => boolean;
   /** `details` of the result that says where the work went. */
   movedDetails?: Record<string, unknown>;
   /** Runs when the work moves. `stop` ends the work. */
-  onMoved?: (stop: () => void) => { update?: (partial: Result) => void; end?: (ok: boolean) => string | void };
+  onMoved?: (stop: () => void) => { update?: (partial: Result) => void; end?: (ok: boolean) => void };
 }
 
 /** The result says only that the work goes on: nothing that waits for the end of a command may act on it. */
@@ -55,7 +63,17 @@ export function isMovedResult(event: unknown): boolean {
   return (event as { details?: { movedToBackground?: boolean } } | null)?.details?.movedToBackground === true;
 }
 
-const textOf = (result: Result): string =>
+export interface BackgroundMoveOptions {
+  redact: (text: string, ctx: ExtensionContext) => string;
+  /** What a finished call sets off besides its output (rules, test tracking). Returns the content with its notes. */
+  finishCall?: (event: ToolResultEvent, ctx: ExtensionContext) => Promise<ToolResultEvent["content"]>;
+  /** Shortens a long result, as for a normal tool result. */
+  shorten?: (text: string, ctx: ExtensionContext) => string;
+  key?: (cwd: string) => string;
+  beginRun?: typeof beginSyncAgentRun;
+}
+
+const textOf = (result: Pick<Result, "content">): string =>
   result.content.map((part) => (part.type === "text" ? part.text : "")).filter(Boolean).join("\n");
 
 const oneLine = (text: string, max = 80): string => {
@@ -67,11 +85,13 @@ export type BackgroundMove = ReturnType<typeof createBackgroundMove>;
 
 export function createBackgroundMove(
   pi: Pick<ExtensionAPI, "sendMessage">,
-  redact: (text: string, ctx: ExtensionContext) => string,
+  options: BackgroundMoveOptions,
 ) {
+  const { redact } = options;
+  const readKey = (cwd: string) => normalizeShortcut(options.key?.(cwd) ?? getSetting(cwd, "background_key"));
   const works = new Map<string, Work>();
   let closed = false;
-  const waiting = () => [...works.values()].filter((work) => !work.moved);
+  const waiting = () => [...works.values()].filter((work) => !work.moved && work.canMove());
 
   const showHint = (ctx: ExtensionContext): void => {
     const key = readKey(ctx.cwd);
@@ -82,6 +102,7 @@ export function createBackgroundMove(
   const deliver = (work: Work, ctx: ExtensionContext, outcome: { text: string; ok: boolean; stopped: boolean }): void => {
     if (closed) return;
     const { text, ok, stopped } = outcome;
+    const safe = redact(text, ctx);
     const durationMs = Date.now() - work.startedAt;
     const details: AsyncAgentResultDetails = {
       displayName: work.agent,
@@ -90,19 +111,23 @@ export function createBackgroundMove(
       durationMs,
       summaryLine: stopped ? "stopped by the user" : oneLine(redact(work.label, ctx)),
     };
-    const content = redact(
-      `## Background Result: ${work.agent} ${ok ? "✅ completed" : "❌ failed"}${stopped ? " — stopped by the user" : ""}\n\nTask: ${work.label}\nDuration: ${Math.round(durationMs / 1000)}s\n\n${text}`,
-      ctx,
-    );
-    try {
-      sendTrackedDelivery(pi, { customType: "async-agent-result", content, display: true, details }, { deliverAs: "followUp", triggerTurn: !stopped });
-    } catch (error: any) {
-      log.error("deliver_failed", { agent: work.agent, error: error?.message || String(error) });
-    }
+    const content = `## Background Result: ${work.agent} ${ok ? "✅ completed" : "❌ failed"}${stopped ? " — stopped by the user" : ""}\n\nTask: ${redact(work.label, ctx)}\nDuration: ${Math.round(durationMs / 1000)}s\n\n${options.shorten?.(safe, ctx) ?? safe}`;
+    const send = (attempt: number): void => {
+      if (closed) return;
+      try {
+        sendTrackedDelivery(pi, { customType: "async-agent-result", content, display: true, details }, { deliverAs: "followUp", triggerTurn: !stopped });
+      } catch (error: any) {
+        log.error("deliver_failed", { agent: work.agent, attempt, error: error?.message || String(error) });
+        if (attempt < SEND_ATTEMPTS) setTimeout(() => send(attempt + 1), SEND_RETRY_MS).unref?.();
+      }
+    };
+    send(1);
   };
 
   async function run(call: MovableCall): Promise<Result> {
     const { callId, label, agent, signal, ctx } = call;
+    // A call inside a script: the script gets the result as a value and cannot go on without it.
+    if (/\/\d+$/.test(callId)) return call.run(signal ?? new AbortController().signal, call.onUpdate);
     const controller = new AbortController();
     const abort = () => controller.abort(signal?.reason);
     if (signal?.aborted) abort();
@@ -115,6 +140,8 @@ export function createBackgroundMove(
     const moved = new Promise<"moved">((resolve) => { sayMoved = () => resolve("moved"); });
     const work: Work = {
       label, agent, startedAt: Date.now(), moved: false,
+      canMove: call.canMove ?? (() => true),
+      stop: () => controller.abort(),
       move: () => {
         work.moved = true;
         // Esc stops the turn, and this is no longer part of it.
@@ -152,16 +179,26 @@ export function createBackgroundMove(
     log.info("moved", { agent, afterMs: Date.now() - work.startedAt });
     showHint(ctx);
     void finished
-      .then((result) => ({ text: textOf(result), ok: result.isError !== true }), (error) => ({ text: error?.message || String(error), ok: false }))
-      .then(({ text, ok }) => {
-        const notes = row?.end?.(ok && !stopped);
-        deliver(work, ctx, { text: notes ? `${text}\n${notes}` : text, ok: ok && !stopped, stopped });
+      .catch((error): Result => ({ content: [{ type: "text", text: error?.message || String(error) }], details: undefined, isError: true }))
+      .then(async (result) => {
+        const ok = result.isError !== true && !stopped;
+        row?.end?.(ok);
+        // An agent that only runs async reports its result itself.
+        if (closed || !work.canMove()) return;
+        let content = result.content as ToolResultEvent["content"];
+        try {
+          const event = { type: "tool_result", toolName: call.toolName, toolCallId: callId, input: call.input, content, details: result.details, isError: !ok };
+          content = await options.finishCall?.(event as ToolResultEvent, ctx) ?? content;
+        } catch (error: any) {
+          log.error("finish_call_failed", { agent, error: error?.message || String(error) });
+        }
+        deliver(work, ctx, { text: textOf({ content }), ok, stopped });
       })
       .catch((error) => log.error("finish_failed", { agent, error: error?.message || String(error) }));
     return {
       content: [{
         type: "text",
-        text: "The user moved this to the background. It keeps running, and its result arrives as a message. Do not wait, poll, guess the result or start it again: go on with other work, or say that it is still running and end your turn.",
+        text: "The user moved this to the background. It keeps running, and its result arrives as a message; the user can watch and stop it in /async. Do not wait, poll, guess the result or start it again: go on with other work, or say that it is still running and end your turn.",
       }],
       details: { ...call.movedDetails, movedToBackground: true },
     };
@@ -169,6 +206,7 @@ export function createBackgroundMove(
 
   return {
     run,
+    readKey,
     isMoved: (callId: string): boolean => works.get(callId)?.moved === true,
     /** Moves everything that runs now. Returns what was moved. */
     moveAll: (): string[] => waiting().map((work) => { work.move(); return work.label; }),
@@ -176,13 +214,11 @@ export function createBackgroundMove(
     /** The session ends. Returns the work that ends with it. */
     close: (): string[] => {
       closed = true;
-      return [...works.values()].filter((work) => work.moved).map((work) => work.label);
+      const moved = [...works.values()].filter((work) => work.moved);
+      for (const work of moved) work.stop();
+      return moved.map((work) => work.label);
     },
   };
-}
-
-function readKey(cwd: string) {
-  return normalizeShortcut(getSetting(cwd, "background_key"));
 }
 
 /** The running Pi's own code, see `shared/host-pi.ts`: it stops the commands it started when Pi is killed. */
@@ -194,14 +230,9 @@ interface HostPi {
 export function registerBackgroundMove(
   pi: ExtensionAPI,
   imported: HostPi,
-  options: {
-    redact: (text: string, ctx: ExtensionContext) => string;
-    /** What a finished `bash` call does besides its output. Returns text for the result. */
-    onCommandFinished: (run: { command: string; cwd: string; sessionId?: string; failed: boolean }) => string;
-    beginRun?: typeof beginSyncAgentRun;
-  },
+  options: BackgroundMoveOptions,
 ): BackgroundMove {
-  const background = createBackgroundMove(pi, options.redact);
+  const background = createBackgroundMove(pi, options);
   // A subagent has no user who could press a key.
   if (process.env.PI_SUBAGENT_CHILD === "1") return background;
 
@@ -228,7 +259,7 @@ export function registerBackgroundMove(
     stopListening = ctx.ui.onTerminalInput?.((data) => {
       // The key has another meaning in the editor, so it is taken only while something runs.
       if (!background.canMove() || isKeyRelease(data)) return undefined;
-      const key = readKey(ctx.cwd);
+      const key = background.readKey(ctx.cwd);
       if (!key || !matchesKey(data, key)) return undefined;
       background.moveAll();
       return { consume: true };
@@ -257,7 +288,7 @@ function wrapBash(
   pi: ExtensionAPI,
   host: HostPi,
   background: BackgroundMove,
-  options: Parameters<typeof registerBackgroundMove>[2],
+  options: BackgroundMoveOptions,
   ctx: ExtensionContext,
 ): void {
   // Another extension may have its own `bash`, and the user may have turned it off.
@@ -271,10 +302,8 @@ function wrapBash(
   pi.registerTool({
     ...bash,
     async execute(callId, params, signal, onUpdate, callCtx) {
-      // A script gets the output as a value and cannot go on without it.
-      if (/\/\d+$/.test(callId)) return bash.execute(callId, params, signal, onUpdate, callCtx);
       return background.run({
-        callId, signal, ctx: callCtx,
+        callId, signal, ctx: callCtx, toolName: "bash", input: params,
         label: params.command,
         agent: "command",
         onUpdate: onUpdate as OnUpdate,
@@ -284,13 +313,7 @@ function wrapBash(
           if (row.setAbort(stop)) stop();
           return {
             update: (partial) => row.setOutput(options.redact(textOf(partial), callCtx)),
-            end: (ok) => {
-              row.end(ok);
-              return options.onCommandFinished({
-                command: params.command, cwd: callCtx.cwd, failed: !ok,
-                sessionId: callCtx.sessionManager?.getSessionId?.(),
-              });
-            },
+            end: (ok) => row.end(ok),
           };
         },
       }) as ReturnType<typeof bash.execute>;
