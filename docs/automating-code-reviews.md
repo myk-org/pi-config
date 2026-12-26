@@ -136,17 +136,17 @@ Use this flow when you need custom wrappers, CI experiments, or one-off tooling.
 When you already have a fetched reviews JSON and a set of decisions, `reviews address` applies them, posts, and stores in one step — no hand-written JSON editing:
 
 ```bash
-uvx myk-pi-tools@latest reviews address --replies .pi/tmp/replies.txt
+uvx myk-pi-tools@latest reviews show .pi/tmp/pr-42-reviews.json
+uvx myk-pi-tools@latest reviews address --json .pi/tmp/pr-42-reviews.json --replies - <<'EOF'
+1,3-5|Fixed the boundary check in abc1234
+2 skipped|Contradicts #42, which asks for LAN access
+EOF
 ```
 
-The replies file maps findings to replies, one per line (`<path>:<line>|<reply>`); a `*` line matches every pending finding:
+`reviews show` prints every open finding in full with its number. Each line of the replies names one or more numbers, an optional status
+(`addressed` when left out) and the reply. `--replies` also takes a file, and lines can name a place (`src/parser.py:42|…`) or every pending finding (`*|…`).
 
-```text
-src/parser.py:42|Fixed the boundary check in abc1234
-*|All remaining findings fixed in def5678
-```
-
-Matched findings get the reply and status `addressed` (override with `--set skipped`). Thread and sticky duplicates for the same finding are collapsed, the command then runs the same `reviews post` + `reviews store` flow as the loop, and it prints a one-line digest per finding instead of the raw JSON. Without `--json`, the newest `pr-<N>-reviews.json` in `.pi/tmp/` is used. This is the command review-handler loops use instead of writing bespoke parse scripts each cycle.
+Matched findings get the reply and the status. Thread and sticky duplicates for the same finding are collapsed, the command then runs the same `reviews post` + `reviews store` flow as the loop, and it prints a one-line digest per finding instead of the raw JSON. Without `--json`, the newest `pr-<N>-reviews.json` in `.pi/tmp/` is used. This is the command review-handler loops use instead of writing bespoke parse scripts each cycle.
 
 > **Note:** `reviews status` requires `--output-dir`; without `--pr` it auto-detects the PR from the current branch and otherwise lists the PRs in the local reviews database.
 
@@ -185,10 +185,10 @@ Then run `/review-handler` from each worktree independently. This avoids cross-c
 
 ### Understand what ends the auto loop
 
-Auto mode exits only on these conditions (`prompts/review-handler.md`, Phase 9c):
+Auto mode exits only on these conditions (`prompts/review-handler.md`, Auto mode):
 
 1. Every auto-approved reviewer returns `"approved": true` from `reviews poll`. With both reviewers on, a rate-limited CodeRabbit is left out when
-   `reviews waiver` allows it: Qodo approved the current commit, there is no open CodeRabbit finding and no open thread, CodeRabbit is
+   `reviews waiver` allows it: Qodo approved the current commit, there is no open CodeRabbit finding and no open thread of a bot, CodeRabbit is
    rate-limited on this commit, and GitHub does not block the merge.
 2. Standalone `--autorabbit --no-wait-rate-limit` receives `"rate_limited": true` from `reviews poll --source coderabbit --exit-on-rate-limit`.
 3. Dual-mode `--autorabbit --autoqodo --no-wait-rate-limit` exits with an explicit non-waived failure when CodeRabbit retired on rate limit and a non-recoverable waiver

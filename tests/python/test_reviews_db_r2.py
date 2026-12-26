@@ -187,7 +187,8 @@ class TestPollAddressReuse1276:
             "qodo": [{"is_auto_skipped": False, "already_replied": False, "status": "pending"}],
             "coderabbit": [],
         }
-        assert poll._has_actionable_comments("99", str(tmp_path), data=data) is True
+        # The other reviewer's findings must not end the CodeRabbit poll.
+        assert poll._has_actionable_coderabbit_comments("99", str(tmp_path), data=data) is False
         assert poll._has_actionable_qodo_comments("99", str(tmp_path), data=data) is True
         poll._print_poll_summary("99", str(tmp_path), data=data)
 
@@ -218,7 +219,7 @@ class TestPollAddressReuse1276:
                         "approval_detail": None,
                     }
                 return {"human": [], "qodo": [], "coderabbit": []}
-            return {"human": [{"is_auto_skipped": False}], "qodo": [], "coderabbit": []}
+            return {"human": [], "qodo": [], "coderabbit": [{"is_auto_skipped": False}]}
 
         with (
             patch.object(poll, "get_pr_info", return_value=("o", "r", "5")),

@@ -16,6 +16,7 @@ from typing import Any
 from myk_pi_tools.coderabbit.rate_limit import RateLimitStatus, detect_rate_limit
 from myk_pi_tools.github import get_pr_info, run_gh, run_gh_graphql
 from myk_pi_tools.logger import create_logger
+from myk_pi_tools.reviews.constants import CODERABBIT_USERS, QODO_USERS
 from myk_pi_tools.reviews.poll import _run_fetch_quiet
 
 log = create_logger(__name__)
@@ -26,7 +27,7 @@ _THREADS_QUERY = """
             pullRequest(number: $pr) {
                 reviewThreads(first: 100, after: $cursor) {
                     pageInfo { hasNextPage endCursor }
-                    nodes { isResolved }
+                    nodes { isResolved comments(first: 1) { nodes { author { login } } } }
                 }
             }
         }
@@ -56,7 +57,7 @@ def decide(facts: WaiverFacts) -> dict[str, Any]:
     checks = {
         "qodo_approved_this_commit": qodo_approved,
         "no_coderabbit_findings": facts.reviews is not None and not open_coderabbit,
-        "no_unresolved_threads": facts.unresolved_threads == 0,
+        "no_unresolved_bot_threads": facts.unresolved_threads == 0,
         "coderabbit_rate_limited_on_this_commit": bool(
             limit and limit.rate_limited and facts.head_sha and limit.head_sha == facts.head_sha
         ),
@@ -83,8 +84,17 @@ def decide(facts: WaiverFacts) -> dict[str, Any]:
     }
 
 
+def _opened_by_bot(thread: dict[str, Any]) -> bool:
+    comments = thread["comments"]["nodes"]
+    author = comments[0].get("author") if comments else None
+    return author is not None and author["login"] in (*QODO_USERS, *CODERABBIT_USERS)
+
+
 def _unresolved_threads(owner: str, repo: str, pr_number: int) -> int | None:
-    """Open review threads of every reviewer, or None when a page could not be read."""
+    """Open threads of the review bots, or None when a page could not be read.
+
+    Threads of people stay open for them in the review loop, so they do not count.
+    """
     count = 0
     cursor: str | None = None
     while True:
@@ -93,7 +103,7 @@ def _unresolved_threads(owner: str, repo: str, pr_number: int) -> int | None:
             return None
         try:
             threads = result["data"]["repository"]["pullRequest"]["reviewThreads"]
-            count += sum(not node["isResolved"] for node in threads["nodes"])
+            count += sum(not node["isResolved"] and _opened_by_bot(node) for node in threads["nodes"])
             if not threads["pageInfo"]["hasNextPage"]:
                 return count
             cursor = threads["pageInfo"]["endCursor"]

@@ -792,10 +792,10 @@ PI_PIDIFF_ENABLE=false pi
 | `uvx myk-pi-tools@latest release bump-scoped` | Bump ONLY the affected packages' version files. Versions are ALWAYS explicit: `--set NAME=VERSION` per affected package (the versions the LLM/user decided in the `/release` flow) or a global `--version X.Y.Z` — the plan never proposes versions. Each package versions from its own registry history (no global repo-tag guard — no forced jumps for long-skipped packages); tags are per-package `<name>@<version>`. Versions are validated (strict x.y.z, no leading zeros, strictly greater than the registry-published version). Errored packages, undetected version files, or partially-updatable manifests abort before or at the first bad write. Requires `release-map.toml` — without it, exit 1 (use `bump-version` for lockstep) (issue #965). When the repo has a `uv.lock` the bump refreshes it with `uv lock` and reports it under its own `lockfile` key — `updated[]` keeps only version files; a missing or failing `uv` reports `refreshed: false` instead of failing the release. |
 | `uvx myk-pi-tools@latest db` | Review database query commands |
 | `uvx myk-pi-tools@latest reviews` | Review handling commands (fetch, poll, address, post, store, store-session) |
-| `uvx myk-pi-tools@latest reviews items` / `outcome` / `waiver` | Used by `/review-handler`: tables of the fetched items, tables of how a review ended, and the check whether the loop may end without a rate-limited CodeRabbit |
+| `uvx myk-pi-tools@latest reviews items` / `show` / `outcome` / `waiver` | Used by `/review-handler`: tables of the fetched items, the open findings in full, tables of how a review ended, and the check whether the loop may end without a rate-limited CodeRabbit |
 | `uvx myk-pi-tools@latest reviews poll` | Poll a PR for review comments until approved or actionable — `--source qodo` reads findings through the `qodo` CLI (structured, with spans and authoritative open/closed status) when the binary is installed and authenticated, and falls back to the GitHub sticky-comment scrape otherwise. Read-only: replies are always posted as GitHub comments via `reviews address` |
 | `uvx myk-pi-tools@latest reviews address` | Apply replies/statuses to a fetched reviews JSON, then post and store it (see below) |
-| `uvx myk-pi-tools@latest reviews store-session` | Store Qodo pr-review-session findings JSON into the reviews DB (idempotent; run at loop convergence) |
+| `uvx myk-pi-tools@latest reviews store-session` | Store the findings of a Qodo review session (PR URL or JSON file) in the reviews DB (idempotent; run after each round) |
 | `uvx myk-pi-tools@latest memory` | Project memory commands — persistent per-repo learning |
 | `uvx myk-pi-tools@latest coderabbit` | CodeRabbit commands (check, trigger, retry) |
 | `uvx myk-pi-tools@latest settings get [key ...]` | Resolve settings (project → env → global → default). No args = all keys |
@@ -855,7 +855,9 @@ uvx myk-pi-tools@latest reviews address [--json <reviews.json>] [--replies <mapp
 ```
 
 - `--json`: reviews JSON to process (default: newest `pr-*-reviews.json` in `.pi/tmp`)
-- `--replies`: mapping file, one rule per line — full syntax:
+- `--replies`: mapping file (`-` for stdin), one rule per line — full syntax:
+  - `<numbers> [status]|<reply>` — the numbers of `reviews items` / `reviews show`, like `1,3-5 skipped|<reply>`;
+    without a status, `--set` applies
   - `<path>:<line>|<reply>` — matches the finding's full `[line, end_line]` span
   - `<path>:<line>~<fragment>|<reply>` — discriminator: additionally requires the
     case-insensitive `fragment` in the finding's body (targets one of two findings

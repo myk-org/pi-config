@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from myk_pi_tools.reviews.address import _is_addressable, apply_replies
+from myk_pi_tools.reviews.address import apply_replies, is_addressable
 from myk_pi_tools.reviews.commands import reviews
 from myk_pi_tools.reviews.fetch import _reconcile_cli_threads_with_github
 from myk_pi_tools.reviews.qodo_cli import map_cli_findings_to_threads
@@ -95,7 +95,7 @@ def test_reconcile_reopens_closed_but_unresolved_thread() -> None:
     assert t["is_resolved"] is False
     assert t["is_auto_skipped"] is False
     assert t["status"] == "pending"
-    assert _is_addressable(t) is True
+    assert is_addressable(t) is True
 
 
 def test_reconcile_inherits_resolved_state_from_twin() -> None:
@@ -109,7 +109,7 @@ def test_resolved_thread_stays_unaddressable() -> None:
     _reconcile_cli_threads_with_github(cli, [_github_twin(is_resolved=True)])
     t = cli[0]
     assert t["is_auto_skipped"] is True
-    assert _is_addressable(t) is False
+    assert is_addressable(t) is False
 
 
 def test_reconcile_does_not_assert_already_replied() -> None:
@@ -178,11 +178,11 @@ def test_is_resolved_round_trip_counts_open_not_resolved() -> None:
 
 def test_informational_entry_stays_unaddressable() -> None:
     entry = _cli_thread(type="qodo_reply", path="src/app.py", line=42, is_auto_skipped=True)
-    assert _is_addressable(entry) is False
+    assert is_addressable(entry) is False
 
 
 def test_auto_skipped_without_span_stays_unaddressable() -> None:
-    assert _is_addressable(_cli_thread()) is False
+    assert is_addressable(_cli_thread()) is False
 
 
 # --- address: the headline assertion (1 reply posted, 1 thread resolved) ---
@@ -219,7 +219,7 @@ def test_address_posts_one_reply_for_closed_but_open_thread(tmp_path: Path, monk
     _patch_post_store(monkeypatch)
     thread = _cli_thread()
     _reconcile_cli_threads_with_github([thread], [_github_twin(is_resolved=False)])
-    assert _is_addressable(thread) is True
+    assert is_addressable(thread) is True
 
     reviews_json = tmp_path / "pr-42-reviews.json"
     reviews_json.write_text(
@@ -270,20 +270,20 @@ def test_already_replied_entry_is_not_addressable() -> None:
     """A reconciled entry with an existing reply must not receive a second one."""
     entry = _cli_thread(path="src/app.py", line=42, is_auto_skipped=True, is_resolved=False)
     entry["already_replied"] = True
-    assert _is_addressable(entry) is False
+    assert is_addressable(entry) is False
 
 
 def test_skipped_with_reason_is_not_addressable() -> None:
     """`auto_skip_replied_findings` marks skip_reason; that decision must survive."""
     entry = _cli_thread(path="src/app.py", line=42, is_auto_skipped=True, is_resolved=False)
     entry["skip_reason"] = "Already replied, Qodo did not push back"
-    assert _is_addressable(entry) is False
+    assert is_addressable(entry) is False
 
 
 def test_unknown_resolution_is_not_addressable() -> None:
     """None means fetch could not see the twin — never treat that as open."""
     entry = _cli_thread(path="src/app.py", line=42, is_auto_skipped=True, is_resolved=None)
-    assert _is_addressable(entry) is False
+    assert is_addressable(entry) is False
 
 
 def test_stranded_warning_fires_on_partial_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

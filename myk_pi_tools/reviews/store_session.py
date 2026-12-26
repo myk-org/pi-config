@@ -29,6 +29,7 @@ from myk_pi_tools.db.storage import ReviewDB, ReviewDBError
 from myk_pi_tools.github import parse_pr_url, run_gh_api, run_gh_api_result
 from myk_pi_tools.logger import create_logger
 from myk_pi_tools.reviews.constants import ACTION_LEVEL_PRIORITY
+from myk_pi_tools.reviews.qodo_cli import fetch_qodo_cli_findings
 from myk_pi_tools.reviews.store import get_project_root
 
 log = create_logger(__name__)
@@ -205,12 +206,23 @@ def _to_comment_row(finding: dict[str, Any], owner: str, repo: str) -> dict[str,
     }
 
 
-def store_session(json_path: Path) -> None:
-    """Store session findings from JSON to SQLite, grouped by commit."""
-    log.info(f"Reading session JSON file: {json_path}")
+def _read_session(source: str) -> Any:
+    """The session findings: read fresh from Qodo for a PR URL, else from a JSON file."""
+    if parse_pr_url(source):
+        data = fetch_qodo_cli_findings(source)
+        if data is None:
+            log.error("Error: could not read the Qodo review session of %s", source)
+            sys.exit(1)
+        return {"pr_url": source, **data}
+    log.info("Reading session JSON file: %s", source)
+    with open(source, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def store_session(json_path: Path | str) -> None:
+    """Store the findings of a Qodo review session in SQLite, grouped by commit."""
     try:
-        with open(json_path, encoding="utf-8") as f:
-            data = json.load(f)
+        data = _read_session(str(json_path))
     except FileNotFoundError:
         log.error(f"Error: JSON file not found: {json_path}")
         sys.exit(1)
@@ -348,8 +360,11 @@ def run(json_path: str) -> None:
     """Main entry point.
 
     Args:
-        json_path: Path to the Qodo pr-review-session findings JSON file.
+        json_path: PR URL, or path to the Qodo pr-review-session findings JSON file.
     """
+    if parse_pr_url(json_path):
+        store_session(json_path)
+        return
     json_path_obj = Path(json_path).resolve()
 
     if not json_path_obj.exists():

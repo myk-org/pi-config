@@ -21,7 +21,7 @@ import pytest
 from myk_pi_tools.db.query import ReviewDB
 from myk_pi_tools.reviews import fetch as fetch_mod
 from myk_pi_tools.reviews import store as store_mod
-from myk_pi_tools.reviews.address import _is_addressable
+from myk_pi_tools.reviews.address import is_addressable
 from myk_pi_tools.reviews.fetch import _reconcile_cli_threads_with_github
 
 PR_URL = "https://github.com/org/repo/pull/42"
@@ -205,7 +205,7 @@ def test_reconcile_open_cli_finding_resolved_on_github() -> None:
     assert t["status"] == "skipped"
     assert t["is_auto_skipped"] is True
     assert t.get("skip_reason") is None
-    assert _is_addressable(t) is False
+    assert is_addressable(t) is False
 
     # Without a resolved_by login the twin still yields a clean auto-skip.
     cli = [_cli_finding(thread_id="PRRT_kwDO1")]
@@ -220,7 +220,7 @@ def test_reconcile_open_cli_finding_resolved_on_github() -> None:
     assert t["status"] == "skipped"
     assert t["is_auto_skipped"] is True
     assert t.get("skip_reason") is None
-    assert _is_addressable(t) is False
+    assert is_addressable(t) is False
 
 
 def test_reconcile_open_cli_finding_unresolved_with_human_reply_stays_pending() -> None:
@@ -311,7 +311,7 @@ def test_reconcile_null_thread_id_matches_by_title_and_inherits_all_fields() -> 
     assert t["status"] == "skipped"
     assert t["is_auto_skipped"] is True
     assert t.get("skip_reason") is None
-    assert _is_addressable(t) is False
+    assert is_addressable(t) is False
 
 
 def test_reconcile_null_thread_id_matches_short_title_and_html_entities() -> None:
