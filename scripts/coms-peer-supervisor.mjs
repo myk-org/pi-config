@@ -844,6 +844,8 @@ const log = createLoggerCore("coms-peer-supervisor", `supervisor:${cname}`, {
 
 /** How long a peer gets to finish its own shutdown before SIGKILL / forced container removal. */
 const STOP_TIMEOUT_DEFAULT_MS = 5000;
+/** `podman rm` must not be cut off: a killed one leaves a container that stays in "Removing". On a busy disk it takes over 10 s. */
+const REMOVE_TIMEOUT_MS = 60_000;
 const STOP_TIMEOUT_MS = (() => {
   const raw = Number(process.env.PI_COMS_STOP_TIMEOUT_MS ?? STOP_TIMEOUT_DEFAULT_MS);
   return Number.isFinite(raw) && raw > 0 ? raw : STOP_TIMEOUT_DEFAULT_MS;
@@ -1217,7 +1219,7 @@ async function startPodmanPeer() {
   // ONLY AFTER workspace preparation succeeds so a failed launch (e.g. non-Git cwd or
   // failed clone) never kills an already-running peer.
   try {
-    execFileSync("podman", ["rm", "-f", "--", containerName], { stdio: "ignore", timeout: 15_000 });
+    execFileSync("podman", ["rm", "-f", "--", containerName], { stdio: "ignore", timeout: REMOVE_TIMEOUT_MS });
   } catch { /* not running */ }
   cleanupOnUnhandledStartFailure = () => {
     removeOwnSandboxDir();
@@ -1339,13 +1341,14 @@ async function startPodmanPeer() {
     }
   };
 
+  /** Not `podman inspect`: that already fails for a container whose removal was cut off, which still needs a second `rm`. */
   const isContainerGone = () => {
     if (!containerId) return true;
     try {
-      execFileSync("podman", ["inspect", "-f", "{{.Id}}", "--", containerId], { stdio: "ignore", timeout: 5000 });
+      execFileSync("podman", ["container", "exists", containerId], { stdio: "ignore", timeout: 5000 });
       return false;
-    } catch {
-      return true;
+    } catch (err) {
+      return err?.status === 1;
     }
   };
 
@@ -1354,7 +1357,7 @@ async function startPodmanPeer() {
     let lastError = null;
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
-        execFileSync("podman", ["rm", "-f", "--", containerId], { stdio: "ignore", timeout: 10_000 });
+        execFileSync("podman", ["rm", "-f", "--", containerId], { stdio: "ignore", timeout: REMOVE_TIMEOUT_MS });
         containerRemoved = true;
         cleanupError = null;
         log.debug("podman_container_removed", { containerName, cid: containerId.slice(0, 12), attempt });

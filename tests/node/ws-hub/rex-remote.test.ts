@@ -3077,7 +3077,7 @@ describe("Remote Podman peer directory teardown cleanup (#2004)", () => {
       "rm -rf -- '/home/worker/.pi/remote-peers/w1@demo' 2>/dev/null || podman unshare rm -rf -- '/home/worker/.pi/remote-peers/w1@demo' >/dev/null 2>&1 || true";
     const helperLine = script.split("\n").find((line) => line.startsWith("cleanup_remote_peer_dir()"));
     assert.ok(helperLine, "expected cleanup_remote_peer_dir helper");
-    assert.ok(helperLine.includes(`if podman inspect -f "{{.Id}}" -- 'pi-peer-demo-w1-deadbeef' >/dev/null 2>&1; then return 0; fi`));
+    assert.ok(helperLine.includes(`if podman container exists 'pi-peer-demo-w1-deadbeef' >/dev/null 2>&1; then return 0; fi`));
     assert.ok(helperLine.includes(`'/home/worker/.pi/remote-peers/w1@demo/.peer-owner'`));
     assert.ok(helperLine.includes(`'inst-2004-aaa'`));
     assert.ok(helperLine.includes(expectedRm));
@@ -3156,7 +3156,7 @@ describe("Remote Podman peer directory teardown cleanup (#2004)", () => {
     assert.ok(killScript, "expected podman rm -f command");
     const expectedRm =
       'rm -rf -- "$HOME/.pi/remote-peers/worker-1@proj" 2>/dev/null || podman unshare rm -rf -- "$HOME/.pi/remote-peers/worker-1@proj" >/dev/null 2>&1 || true';
-    assert.ok(killScript.includes(`if [ "$_rc" -eq 0 ] || ! podman inspect -f "{{.Id}}" -- '${container}' >/dev/null 2>&1; then`));
+    assert.ok(killScript.includes(`if [ "$_rc" -eq 0 ] || ! podman container exists '${container}' >/dev/null 2>&1; then`));
     assert.ok(killScript.includes('[ -n "${HOME:-}" ] && [ "$HOME" != "/" ]'));
     assert.ok(killScript.includes(expectedRm));
     assert.ok(killScript.indexOf(`podman rm -f -- '${container}'`) < killScript.indexOf(expectedRm));
