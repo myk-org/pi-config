@@ -33,8 +33,7 @@ import { getInternalOpsProvider } from "./async-capability.js";
 import type { ModelOverride } from "./model-tiers.js";
 import { getSetting, nearestRealPath } from "./project-settings.js";
 import { discoverAgents } from "./agents.js";
-import { ICON_DREAM } from "./icons.js";
-import { setSlot } from "./status-bar.js";
+import { clearSlot, setSlot } from "./status-bar.js";
 import { clearPendingDream, finishDream, finishOrphanedDreams, savePendingDream } from "./dream-finish.js";
 import {
   type TopicRestoreReport,
@@ -692,9 +691,9 @@ export function registerDreaming(
     try {
       if (!lastCtx?.ui) return;
       if (dreamInFlight) {
-        setSlot("dream", lastCtx.ui.theme.fg("warning", ICON_DREAM), lastCtx);
+        setSlot("dream", lastCtx.ui.theme.fg("warning", "💤 dreaming"), lastCtx);
       } else {
-        setSlot("dream", lastCtx.ui.theme.fg("muted", ICON_DREAM), lastCtx);
+        clearSlot("dream", lastCtx);
       }
     } catch { /* stale UI context — ignore */ }
   }

@@ -35,6 +35,7 @@ import {
   type OverlayActivityTab,
 } from "./overlay-activity-log.js";
 import { createLogger } from "../shared/logger.js";
+import { detailRow, type RowState, stateMark, stateWord } from "../shared/tui-frame.js";
 import type { TooltipContent } from "../shared/tui-tooltip.js";
 import { KILL_ORIGIN_LABELS, type AsyncKillOrigin } from "./async-agents.js";
 
@@ -93,7 +94,14 @@ export interface AsyncStatusUiDeps {
 }
 
 function jobTitle(job: AsyncStatusJobView): string {
-  return job.name || job.agent;
+  return (job.name !== job.agent && job.name) || sanitizeActivityText((job.task || job.fullTask || "").trim().split("\n")[0] ?? "", 80) || job.agent;
+}
+
+/** The end of the id, only when another agent has the same title. */
+function idWhenAmbiguous(job: AsyncStatusJobView, jobs: readonly AsyncStatusJobView[], theme: Theme): string {
+  const title = jobTitle(job);
+  if (!jobs.some((other) => other.id !== job.id && jobTitle(other) === title)) return "";
+  return theme.fg("dim", String(job.id).split("-").at(-1)!);
 }
 
 /**
@@ -130,33 +138,14 @@ function isActive(status: string): boolean {
   return status === "running" || status === "queued";
 }
 
-function statusGlyph(status: string, theme: Theme): string {
-  switch (status) {
-    case "running":
-    case "queued":
-      return theme.fg("warning", "■");
-    case "complete":
-      return "\x1b[32m■\x1b[0m";
-    case "failed":
-      return theme.fg("error", "■");
-    default:
-      return theme.fg("muted", "■");
-  }
+function rowState(status: string): RowState {
+  if (status === "running" || status === "queued") return "running";
+  if (status === "complete") return "done";
+  return status === "failed" ? "failed" : "off";
 }
 
 function statusWord(status: string, theme: Theme): string {
-  switch (status) {
-    case "running":
-      return theme.fg("warning", "running");
-    case "queued":
-      return theme.fg("warning", "queued");
-    case "complete":
-      return "\x1b[32mdone\x1b[0m";
-    case "failed":
-      return theme.fg("error", "failed");
-    default:
-      return theme.fg("muted", status);
-  }
+  return stateWord(theme, rowState(status), status === "complete" ? "done" : status);
 }
 
 /** Build a hover preview tooltip for an `/async` job row (full name, task snippet, elapsed, current tool, status). */
@@ -174,29 +163,19 @@ export function buildAsyncJobRowTooltip(
   const modeTag = job.mode === "sync" ? " [sync]" : "";
   const lines: string[] = [];
 
-  const statusMeta: string[] = [
-    `status: ${theme ? statusWord(job.status, theme) : job.status}`,
-    `elapsed: ${formatDur(elapsedMs(job))}`,
-    `agent: ${job.agent}`,
-  ];
-  if (job.model) statusMeta.push(`model: ${job.model}`);
-  lines.push(statusMeta.join(" · "));
-
-  if (job.currentTool) {
-    lines.push(`${fg("muted", "Current tool:")} ${fg("accent", sanitizeActivityText(job.currentTool, 80))}`);
-  }
-  if (job.cwd) {
-    lines.push(`${fg("muted", "CWD:")} ${sanitizeActivityText(job.cwd, 160)}`);
-  }
-  if (job.taskId) {
-    lines.push(`${fg("muted", "Task ID:")} #${job.taskId}`);
-  }
+  const row = (label: string, value: string) => lines.push(detailRow(theme, label, value));
+  row("Status", `${theme ? statusWord(job.status, theme) : job.status} · ${formatDur(elapsedMs(job))}`);
+  if (job.currentTool) row("Now", sanitizeActivityText(job.currentTool, 80));
+  row("Agent", job.agent);
+  if (job.model) row("Model", job.model);
+  if (job.taskId && job.taskId !== "-1") row("Task", `#${job.taskId}`);
+  if (job.cwd) row("Folder", sanitizeActivityText(job.cwd, 160));
+  row("Id", job.id);
 
   const rawPrompt = (job.fullTask || job.task || "").trim();
   if (rawPrompt) {
     lines.push("");
-    const snippet = rawPrompt.length > 420 ? `${rawPrompt.slice(0, 419)}…` : rawPrompt;
-    lines.push(`${fg("muted", "Prompt:")} ${snippet}`);
+    lines.push(fg("muted", "Prompt"), rawPrompt);
   }
 
   return {
@@ -676,8 +655,8 @@ function createJobDetailComponent(
       followTail: true,
       emptyBody: "(no output yet)",
       footerHints: deps.reviveJob
-        ? "↑↓/jk scroll · PgUp/PgDn · Home/End · r revive · x kill · Esc back"
-        : "↑↓/jk scroll · PgUp/PgDn · Home/End · x kill · Esc back",
+        ? "↑↓ scroll · End follow · x kill · r revive when it ended · Esc back"
+        : "↑↓ scroll · End follow · x kill · Esc back",
       pollMs: LIVE_POLL_FALLBACK_MS,
       onPoll: pollBody,
       onDispose: () => {
@@ -708,14 +687,14 @@ function createJobDetailComponent(
         // Show who killed a failed job rather than guessing "user".
         const origin = formatKillOriginSuffix(live?.killOrigin, t);
         return (
-          `${statusGlyph(state, t)} ` +
+          `${stateMark(t, rowState(state))} ` +
           t.fg(
             "accent",
-            t.bold(`${jobTitle(current)} · ${current.id.slice(-8)}`),
+            t.bold(jobTitle(current)),
           ) +
+          ` ${idWhenAmbiguous(current, deps.listJobs(), t)}`.trimEnd() +
           t.fg("muted", ` · ${state} · ${dur}`) +
-          origin +
-          t.fg("dim", ` · ${current.task.slice(0, 40)}`)
+          origin
         );
       },
       getBodyLines: () => {
@@ -770,9 +749,17 @@ export async function openAsyncStatusOverlay(
   let selectedIds: string[] = [];
   let pendingNotice: OverlayNotice | undefined;
 
-  const defaultFooterHints = deps.reviveJob
-    ? "↑↓/jk navigate · Space select · r revive · x kill · X kill all · 1/2 view · Esc close"
-    : "↑↓/jk navigate · Space select · x kill selection · X kill all · 1/2 view · Esc close";
+  // Running agents first, then the latest.
+  const sortedJobs = () => [...deps.listJobs()].sort((a, b) =>
+    Number(isActive(b.status)) - Number(isActive(a.status)) || b.startedAt - a.startedAt);
+  const hintsFor = (job: AsyncStatusJobView | undefined): string => [
+    ...(job ? ["Enter output"] : []),
+    ...(job && isActive(job.status) ? ["x kill", "X kill all"] : []),
+    ...(job && !isActive(job.status) && deps.reviveJob ? ["r revive"] : []),
+    ...(job ? ["Space select"] : []),
+    "2 activity",
+    "Esc close",
+  ].join(" · ");
 
   for (;;) {
     if (activeTab === "roster") {
@@ -789,31 +776,21 @@ export async function openAsyncStatusOverlay(
         listSpec: {
           title: deps.title ?? "Async agents",
           headerSuffix: (theme) => formatActivityTabBar("roster", theme),
-          countLabel: (jobs) => `${jobs.length} job${jobs.length === 1 ? "" : "s"}`,
-          borderTitle: (jobs) => {
-            const active = jobs.filter((j) => isActive(j.status)).length;
-            return `jobs · ${active} active / ${jobs.length}`;
-          },
-          footerHints: deps.footerHints ?? defaultFooterHints,
-          listItems: () => deps.listJobs(),
+          summary: (jobs) => `${jobs.filter((j) => isActive(j.status)).length} running · ${jobs.length} total`,
+          footerHints: deps.footerHints ?? hintsFor,
+          selectedFooterHints: `Space toggle · x kill${deps.reviveJob ? " · r revive" : ""} · Esc clear`,
+          listItems: sortedJobs,
           rowParts: (job, theme) => {
-            const shortId = job.id.length > 8 ? job.id.slice(-8) : job.id;
-            const taskPreview =
-              job.task.length > 40 ? `${job.task.slice(0, 40)}…` : job.task;
+            const agent = jobTitle(job) === job.agent ? "" : job.agent;
+            const tool = isActive(job.status) && job.currentTool ? ` ${sanitizeActivityText(job.currentTool, 16)}` : "";
             return {
-              glyph: statusGlyph(job.status, theme),
+              glyph: stateMark(theme, rowState(job.status)),
               title: jobTitle(job),
-              idLabel: theme.fg("dim", shortId),
+              idLabel: idWhenAmbiguous(job, deps.listJobs(), theme),
               rightParts: [
-                // A sync row is not an async job: say so, because it is not restored by the
-                // async poller and its result arrives in the orchestrator's turn instead.
-                ...(job.mode === "sync" ? [theme.fg("dim", "sync")] : []),
-                theme.fg("muted", job.agent),
-                ...(job.model ? [theme.fg("dim", job.model)] : []),
-                ...(job.currentTool ? [theme.fg("dim", job.currentTool)] : []),
-                theme.fg("dim", taskPreview),
+                theme.fg("muted", job.mode === "sync" ? `${agent} (sync)`.trim() : agent),
                 theme.fg("muted", deps.formatDuration(elapsedMs(job))),
-                statusWord(job.status, theme),
+                statusWord(job.status, theme) + theme.fg("muted", tool),
               ],
             };
           },

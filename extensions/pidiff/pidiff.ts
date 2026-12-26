@@ -54,7 +54,6 @@ import {
 /** Re-exports for callers/tests that import directly from pidiff. */
 export { evaluateSpawnLock, findRunningPidiffPort } from "./lockfile.js";
 
-const ICON_DIFF = "";
 const DIFF_NOTIFY_DEBOUNCE_MS = 500;
 const MUTATING_DIFF_TOOLS = new Set(["write", "edit", "bash"]);
 
@@ -248,8 +247,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
       if (ctx?.hasUI && activePort) {
         const portSnapshot = activePort;
         const link = hyperlink("pi-diff", getPidiffDisplayUrl(portSnapshot, ctx));
-        const label = ICON_DIFF ? `${ICON_DIFF} ${link}` : link;
-        ctx.ui.setStatus("8-diff", ctx.ui.theme.fg("accent", label));
+        ctx.ui.setStatus("8-diff", ctx.ui.theme.fg("accent", link));
         setSlotTooltip("pidiff", (theme, termRows, termCols) => {
           const bind = getPidiffBind(ctx);
           return buildDaemonQrTooltip({

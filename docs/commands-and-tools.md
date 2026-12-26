@@ -33,9 +33,9 @@ Full-screen overlay listing all adoptable skills (showing `maintained` vs `unmar
 Full-screen overlay listing running, queued, and recently finished async/sync agents with live output, agent revive, and a unified cross-agent live activity log.
 
 - **Arguments:** none
-- **Tabs:** `1` Roster, `2` Activity (chronological lifecycle, tool, error, and response events across all jobs)
-- **Roster keys:** `↑↓`/`jk` navigate, `Enter` view live output (preserves multi-selection on `Esc` back), `Space` multi-select, `r` revive a killed/completed/failed job using its persisted session or recovered output context (single or multi-select), `x` kill (focused row or selection — reports inline if no selected jobs are active), `X` kill all running/queued, `Esc` clears active selection first, then closes
-- **Activity keys:** `↑↓`/`jk`/`PgUp`/`PgDn`/`Home`/`End` scroll (manual scroll pauses follow), `f` cycle filter (`All | Errors | Tools | Messages`), `/` inline search, `Space` toggle auto-follow, `Enter` jump to the agent's live output view, `1` return to Roster, `Esc` close
+- **Tabs:** `1` list, `2` Activity (chronological lifecycle, tool, error, and response events across all jobs)
+- **List keys:** `↑↓`/`jk` navigate, `Enter` view live output (preserves multi-selection on `Esc` back), `Space` multi-select, `r` revive a killed/completed/failed job using its persisted session or recovered output context (single or multi-select), `x` kill (focused row or selection — reports inline if no selected jobs are active), `X` kill all running/queued, `Esc` clears active selection first, then closes
+- **Activity keys:** `↑↓`/`jk`/`PgUp`/`PgDn`/`Home`/`End` scroll (manual scroll pauses follow), `f` cycle filter (`All | Errors | Tools | Messages`), `/` inline search, `Space` toggle auto-follow, `Enter` jump to the agent's live output view, `1` return to the list, `Esc` close
 - **No terminal / browser:** prints the plain-text job summary and recent activity
 
 ```text
@@ -47,9 +47,9 @@ Full-screen overlay listing running, queued, and recently finished async/sync ag
 Full-screen P2P peers overlay with scope switching, stopped-peer revive, local inbound queue management, and a unified live COMS activity log. Activate coms programmatically via `coms_start` or at launch via `pi --coms`.
 
 - **Arguments:** none
-- **Tabs:** `1` Roster (live + recently stopped supervised peers), `2` Activity (chronological peer lifecycle, COMS message traffic, and errors)
-- **Roster keys:** `↑↓`/`jk` navigate, `Space` multi-select, `r` revive a recently stopped supervised peer via the supervisor (resuming its saved session when available), `f` toggle scope (`this project` / `all projects`), `q` open local inbound queue (`Space` multi-select `x` kill), `m` message focused or selected live peers as the user (`origin: "user"`), `x` kill focused or selected supervised peers, `X` kill all supervised peers in scope, `Enter` drilldown into peer workload or stopped-peer metadata, `Esc` close
-- **Activity keys:** `↑↓`/`jk`/`PgUp`/`PgDn`/`Home`/`End` scroll (manual scroll pauses follow), `f` cycle filter (`All | Errors | Tools | Messages`), `/` inline search, `Space` toggle auto-follow, `Enter` jump to the peer's drilldown/detail view, `1` return to Roster, `Esc` close
+- **Tabs:** `1` list (live + recently stopped supervised peers), `2` Activity (chronological peer lifecycle, COMS message traffic, and errors)
+- **List keys:** `↑↓`/`jk` navigate, `Space` multi-select, `r` revive a recently stopped supervised peer via the supervisor (resuming its saved session when available), `f` toggle scope (`this project` / `all projects`), `q` open local inbound queue (`Space` multi-select `x` kill), `m` message focused or selected live peers as the user (`origin: "user"`), `x` kill focused or selected supervised peers, `X` kill all supervised peers in scope, `Enter` drilldown into peer workload or stopped-peer metadata, `Esc` close
+- **Activity keys:** `↑↓`/`jk`/`PgUp`/`PgDn`/`Home`/`End` scroll (manual scroll pauses follow), `f` cycle filter (`All | Errors | Tools | Messages`), `/` inline search, `Space` toggle auto-follow, `Enter` jump to the peer's drilldown/detail view, `1` return to the list, `Esc` close
 - **No terminal / browser:** prints the plain-text peer table for this project
 
 ```text
@@ -209,7 +209,7 @@ Zero-arg fullscreen task manager overlay for the current session's task list.
   `Task #<id> "<subject>" marked done by you`, plus the note verbatim when there is one, so the agent learns the result on its next turn
 - **`s`:** moves a focused pending task or all `Space`-selected pending tasks to `in_progress`, refusing open blockers or completed work
 - **`u`:** reopens a focused completed or `in_progress` task (or all `Space`-selected non-pending tasks, both `you` and `llm`) back to `pending`, clearing stale `completedBy`, `completionNote`, and `completed_at`, skipping already-pending tasks, and reporting counts inline
-- **Rows:** `✔` completed, `◼` in progress, `◻` pending, then `#<id> [<status>] [you|llm] <subject>`; a task with currently open blockers is marked `⛔ blocked`.
+- **Rows:** `●` in progress, `○` open, `✓` done, then the subject, who it is for, and its state: `in progress`, `ready`, `waits for #<id>` or `done`. The task in progress comes first. On a wide terminal the details of the selected task are next to the list.
   Tasks assigned to `you` sort above `[llm]` tasks within their status group
 - **Assignee:** a task is `llm` (the agent does it, the default for every existing task) or `user` (only the owner can — a merge, a live check in a real UI, an approval).
   User tasks never produce a reminder and are not counted as an agent's open work; `f` in the overlay filters to them

@@ -41,8 +41,8 @@ pi-config/
 │   │   ├── async-agents.ts          # Async background agent infrastructure (fireAndForget, group-aware delivery, onComplete callbacks, async_status tool)
 │   │   ├── overlay-dashboard.ts     # Shared fullscreen list→detail overlay (async/cron/tasks/coms/worktree/adopt-skill)
 │   │   ├── overlay-dashboard-utils.ts # Pure selection reconcile helpers
-│   │   ├── overlay-activity-log.ts  # Shared `[1] Roster / [2] Activity` live activity log component and async event aggregator (#1417)
-│   │   ├── async-status-ui.ts       # /async overlay (`r` revive, `1`/`2` Roster & Activity Log, live output detail, plain-text fallback)
+│   │   ├── overlay-activity-log.ts  # Shared list/activity live activity log component and async event aggregator (#1417)
+│   │   ├── async-status-ui.ts       # /async overlay (`r` revive, `1`/`2` list and activity log, live output detail, plain-text fallback)
 │   │   ├── async-status-parse.ts    # Pure output.log JSONL → display line parser
 │   │   ├── cron-status-ui.ts        # /cron overlay (uses overlay-dashboard)
 │   │   ├── cron-status-format.ts    # Pure cron schedule / next-run display helpers
@@ -79,7 +79,6 @@ pi-config/
 │   │   ├── github-autocomplete.ts   # GitHub issue # autocomplete provider
 │   │   ├── git-helpers.ts           # Git, PR, and worktree query utilities
 │   │   ├── idle-turn-guard.ts       # End the turn on repeated calls that do nothing (`true`, `return "ok"`) or ask the same status question (`async_status`, `TaskList`)
-│   │   ├── icons.ts                 # Shared Nerd Font icon constants
 │   │   ├── malformed-response-recovery.ts # Bounded auto-retry on MALFORMED_RESPONSE provider stop reasons (#1333)
 │   │   ├── stream-loop-guard.ts     # Abort runaway streaming repetition loops and missing-`<EOS>` hallucinated role-turn continuations via message_update; trim them from context and resume the queue (#1374, #1867, #2088)
 │   │   ├── markdown-transformer.ts  # Display-only markdown transforms (memory badges, coms headers, review findings, settings, task/async status)
@@ -110,7 +109,7 @@ pi-config/
 │   │   ├── nvim.ts                  # Neovim integration (quickfix, /nvim-changed-files)
 │   │   ├── status.ts                # /status command + session_status tool — unified session status snapshot (incl. worktree summary)
 │   │   ├── status-bar.ts            # Ordered status bar slot registry (afk, time, async, crons, dream, git, worktrees, trail, review, claudeLimits, 9b-statuspage), 2-line TUI extension status footer renderer, and footer slot span/tooltip wiring (`async`, `crons`, `worktrees`, `ctx`, plus QR tooltips on `pidash`, `pidiff`, `statuspage`)
-│   │   ├── status-line.ts           # Git status ([wt] tag, 4a-worktrees badge), notifications, container indicator, last-activity timestamp
+│   │   ├── status-line.ts           # Git status, worktree count, notifications, container indicator, last-activity timestamp
 │   │   ├── worktree.ts              # /worktree zero-arg TUI overlay + worktree_status tool
 │   │   ├── worktree-helpers.ts      # Pure worktree helpers (COMS peer matching, remove guards, table/status/prune formatting, clipboard)
 │   │   ├── memory-scoring.ts          # Stability-based memory scoring engine
@@ -138,7 +137,7 @@ pi-config/
 │   │   ├── coms-shared.ts           # Shared utilities: flag parser, state persistence, active-tool sync, response formatting, inbound bundling
 │   │   ├── coms-peers.ts            # Peer inventory filtering, stopped supervised peer listing, activity log aggregation, table/detail formatting, spawn/kill planning
 │   │   ├── podman-peer-helpers.ts   # Reload-safe TypeScript Podman peer constants, validators, container naming, build status, and async image-resolution helpers (#1568; parity-tested against scripts/podman-peer-image.mjs)
-│   │   ├── coms-peers-ui.ts         # `/coms` interactive overlay (`r` revive, `1`/`2` Roster & Activity Log, `f` scope, `q` queue, multi-select composer/kill, drilldown, remote badges & attach commands)
+│   │   ├── coms-peers-ui.ts         # `/coms` interactive overlay (`r` revive, `1`/`2` list and activity log, `f` scope, `q` queue, multi-select composer/kill, drilldown, remote badges & attach commands)
 │   │   ├── coms-machines-ui.ts      # `/coms-machines` interactive overlay (list, add/mint one-time hashed token, bidirectional SSH/hub probe, enable/disable, rotate token, remove) (#1895)
 │   │   ├── coms-describe.ts         # `pi-ws-server` peer workload describe RPC client and validator
 │   │   ├── coms-drilldown.ts        # Peer workload drilldown row builders
@@ -235,6 +234,7 @@ pi-config/
 │   │   ├── tool-namespaces.ts       # Shared Pi 1.6 ToolNamespace definitions (memory, coms, tasks, trail, runtime) and read-only annotation constant
 │   │   ├── compact-message-renderer.ts # Shared compact 1-line / Ctrl+O expandable TUI message renderer primitives (`extractSummaryLine`, `createCompactOneLineComponent`, `createExpandedCustomBox`)
 │   │   ├── cache-miss.ts            # Hash-only request snapshots that name the cause of a prompt-cache miss (#2093)
+│   │   ├── tui-frame.ts             # The frame, side panel, key hints and state symbols of every fullscreen list and detail page
 │   │   ├── tui-tooltip.ts           # Shared zero-dep floating TUI hover/click-pin tooltip controller (`TuiTooltipController`, `renderTooltipBox`, `wrapHoverPreview`) with Kitty/iTerm2 inline image support & cleanup backed by Pi non-capturing overlays (#1614, #1822)
 │   │   ├── qr-unicode.ts            # Shared zero-dep QR Code Byte-mode encoder (ECC Level L, Versions 1–6, GF(256) 0x11d RS, BCH(15,5), 8-mask) with Unicode half-block ANSI and grayscale PNG renderers (#1614, #1822)
 │   │   ├── lan-host.ts              # Shared daemon bind-address validator (`parseBindAddress`), LAN IPv4 discovery (`resolveLanIpv4`), and reachable-URL builder (`resolveReachableUrl`) used by daemon servers, Discord bot, and footer QR tooltips (#1614)

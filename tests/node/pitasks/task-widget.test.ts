@@ -412,7 +412,7 @@ describe("TaskWidget single-snapshot ticks (#1162)", () => {
 			assert.equal(rendersRequested, 1);
 			const lines = renderFn();
 			assert.ok(lines.some(l => l.includes("Active")));
-			assert.ok(lines.some(l => l.includes("blocked by #1")));
+			assert.ok(lines.some(l => l.includes("waits for #1")));
 		} finally {
 			widget.dispose();
 		}
@@ -462,9 +462,9 @@ describe("WT-13 pitasks optimizations", () => {
 
 			const result = await tools.get("TaskList").execute("call-1", {});
 			const lines = (result.content[0].text as string).split("\n");
-			assert.deepEqual(lines.map((l) => l.split(" ")[0]), [`#${t4.id}`, `#${t2.id}`, `#${t3.id}`, `#${t5.id}`, `#${t1.id}`]);
-			assert.equal(lines[0], `#${t4.id} [pending] [you] User pending task (alice)`);
-			assert.equal(lines[2], `#${t3.id} [pending] [llm] Blocked llm task [blocked by #${t2.id}]`);
+			assert.deepEqual(lines.map((l) => l.split(" ")[0]), [`#${t5.id}`, `#${t4.id}`, `#${t2.id}`, `#${t3.id}`, `#${t1.id}`]);
+			assert.equal(lines[1], `#${t4.id} [pending] [you] User pending task (alice)`);
+			assert.equal(lines[3], `#${t3.id} [pending] [llm] Blocked llm task [blocked by #${t2.id}]`);
 		} finally {
 			widget.dispose();
 		}

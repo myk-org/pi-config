@@ -1751,17 +1751,16 @@ export function createComsMachinesComponent(
 
   const escHint = options.embedded ? "Esc back" : "Esc close";
   const listSpec: OverlayListSpec<string, MachineRow> = {
-    title: "Remote machines (Rex)",
+    title: "Remote machines",
     headerSuffix: (t: Theme) =>
       hubToken ? t.fg("muted", "hub token: ") + t.fg("accent", hubToken) : "",
-    countLabel: (items) => `${items.length} machine${items.length === 1 ? "" : "s"}`,
-    borderTitle: (items) => {
+    summary: (items) => {
       const enabled = items.filter((m) => m.enabled).length;
       if (poolCapacity) {
-        return `remote machines (rex) · ${enabled}/${items.length} enabled · pool ${poolCapacity.total.active}/${formatPoolCapLimit(poolCapacity.total.max)} (local ${poolCapacity.local.active}/${formatPoolCapLimit(poolCapacity.local.max)}, remote ${poolCapacity.remote.active}/${poolCapacity.remote.max}) · pref: ${poolCapacity.placementPreference}`;
+        return `${enabled} of ${items.length} enabled · peers ${poolCapacity.total.active}/${formatPoolCapLimit(poolCapacity.total.max)} (local ${poolCapacity.local.active}/${formatPoolCapLimit(poolCapacity.local.max)}, remote ${poolCapacity.remote.active}/${poolCapacity.remote.max}) · prefers ${poolCapacity.placementPreference}`;
       }
       const activePeers = items.reduce((sum, m) => sum + m.activePeers, 0);
-      return `remote machines (rex) · ${enabled}/${items.length} enabled · ${activePeers} active peer${activePeers === 1 ? "" : "s"}`;
+      return `${enabled} of ${items.length} enabled · ${activePeers} active peer${activePeers === 1 ? "" : "s"}`;
     },
     emptyBody: () => {
       if (!hasLoadedOnce) return "Loading remote machines…";

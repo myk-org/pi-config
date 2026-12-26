@@ -4,9 +4,10 @@
  * `[2] Activity` (unified cross-peer live COMS activity log with `f` filter, `/` search,
  * `Space` follow, and `Enter` jump-to-peer).
  */
+import { projectDisplayName, projectNameAmong } from "./coms-registry-core.js";
 import type { Component } from "@earendil-works/pi-tui";
 import { renderWorkloadPart } from "./coms-workload.js";
-import { backTarget, buildDrilldownRows, buildPeerInfoRow, itemIdLabel, logDetailOpen, sectionCountLabel, sectionEnterMode, type DrilldownItem, type DrilldownRow } from "./coms-drilldown.js";
+import { backTarget, buildDrilldownRows, buildPeerInfoRow, itemIdLabel, logDetailOpen, sectionEnterMode, type DrilldownItem, type DrilldownRow } from "./coms-drilldown.js";
 import { sanitizePeerText } from "./peer-text.js";
 import type { DescribeResult } from "./coms-describe.js";
 import {
@@ -31,6 +32,7 @@ import {
 import type { ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
 import { hasInteractiveTui } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
+import { detailRow, type RowState, stateMark, stateWord } from "../shared/tui-frame.js";
 import type { TooltipContent } from "../shared/tui-tooltip.js";
 import { buildTellRequest } from "./coms-shared.js";
 import {
@@ -129,44 +131,33 @@ export function buildComsPeerRowTooltip(
   const name = sanitizePeerText(row.name, 60) || "peer";
   const statusLabel = row.stopped ? "stopped" : (isPeerBusy(row) ? "busy" : "idle");
   const lines: string[] = [];
+  const add = (label: string, value: string) => lines.push(detailRow(theme, label, value));
 
+  add("State", statusLabel);
   const purpose = row.purpose ? sanitizePeerText(row.purpose, 400) : "";
-  if (purpose) {
-    lines.push(`${fg("muted", "Purpose:")} ${purpose}`);
-  } else {
-    lines.push(fg("dim", "Purpose: (none)"));
-  }
-
-  const runtime = isPeerSandboxed(row)
-    ? (row.container?.trim() ? `🐳 ${sanitizePeerText(row.container, 80)}` : "🐳 podman")
-    : "💻 native";
-  lines.push(`${fg("muted", "Runtime:")} ${runtime} · ${fg("muted", "Project:")} ${sanitizePeerText(row.project, 80)}`);
-
+  if (purpose) add("Purpose", purpose);
+  // The full path tells two projects with the same folder name apart.
+  const project = row.project.includes("__") ? `/${row.project.split("__").filter(Boolean).join("/")}` : row.project;
+  if (!row.cwd || row.cwd !== project) add("Project", sanitizePeerText(project, 200));
+  if (row.cwd) add("Folder", sanitizePeerText(row.cwd, 200));
+  const container = row.container?.trim();
+  add("Runs in", isPeerSandboxed(row) ? `container${container ? ` ${sanitizePeerText(container, 80)}` : ""}` : "this machine");
   const remoteBadge = formatRemotePeerBadge(row);
   if (remoteBadge) {
-    lines.push(`${fg("muted", "Remote:")}  ${fg("accent", remoteBadge)}`);
+    add("Remote", fg("accent", remoteBadge));
     const attachCmd = resolveRemoteAttachCommand(row, machines);
-    if (attachCmd) {
-      lines.push(`${fg("muted", "Attach:")}  ${sanitizePeerText(attachCmd, 200)}`);
-    }
+    if (attachCmd) add("Attach", sanitizePeerText(attachCmd, 200));
   }
-
-  if (row.cwd) {
-    lines.push(`${fg("muted", "CWD:")}     ${sanitizePeerText(row.cwd, 200)}`);
-  }
-
-  const metrics: string[] = [];
-  metrics.push(`queue: ${row.queueDepth ?? 0}`);
-  metrics.push(`ctx: ${row.contextUsedPct === null ? "n/a" : `${Math.round(row.contextUsedPct)}%`}`);
+  if (row.contextUsedPct !== null) add("Context", `${Math.round(row.contextUsedPct)}% used`);
+  if (row.queueDepth) add("Waiting", `${row.queueDepth} message${row.queueDepth === 1 ? "" : "s"}`);
   const pid = row.hostPid ?? row.pid;
-  metrics.push(`pid: ${pid ?? "n/a"}`);
+  if (pid) add("Process", String(pid));
   const hb = heartbeatAgeSeconds?.(row);
-  if (typeof hb === "number") metrics.push(`hb: ${hb}s`);
-  if (row.stopped && typeof row.exitCode === "number") metrics.push(`exit: ${row.exitCode}`);
-  lines.push(fg("muted", metrics.join(" · ")));
+  if (typeof hb === "number") add("Seen", `${hb}s ago`);
+  if (row.stopped && typeof row.exitCode === "number") add("Exit code", String(row.exitCode));
 
   return {
-    title: `${name} · ${statusLabel}`,
+    title: name,
     lines,
     maxLines: 12,
   };
@@ -461,7 +452,12 @@ export async function openComsPeersOverlay(
       });
     return [...liveRows, ...stopped];
   };
-  const toRows = (): Row[] => toRowsForScope(projectScope);
+  let shownProjects = new Set<string>();
+  const toRows = (): Row[] => {
+    const rows = toRowsForScope(projectScope);
+    shownProjects = new Set(rows.map((row) => row.project));
+    return rows;
+  };
 
   // `q` opens the inbound queue overlay, `2` opens the Activity Log tab, and Enter navigates a
   // level deeper; `m` pushes an in-overlay `InOverlayInputView` without closing `/coms`.
@@ -591,17 +587,24 @@ export async function openComsPeersOverlay(
   let activityFollowing = true;
   let pendingNotice: OverlayNotice | undefined;
 
-  const footerHints = [
-    "↑↓/jk navigate",
-    "Space select",
-    ...(deps.revivePeer ? ["r revive"] : []),
+  // Only the keys that do something for this peer.
+  const hintsFor = (row: Row | undefined): string => [
+    ...(row ? ["Enter details"] : []),
+    ...(row && !row.stopped && deps.tellPeer ? ["m message"] : []),
+    ...(row && !row.stopped ? ["x kill", "X kill all"] : []),
+    ...(row?.stopped && deps.revivePeer ? ["r revive"] : []),
+    ...(row ? ["Space select"] : []),
+    projectScope === "all" ? "f this project" : "f all projects",
+    ...(deps.openQueue ? ["q waiting messages"] : []),
+    "2 activity",
+    "Esc close",
+  ].join(" · ");
+  const selectedHints = [
+    "Space toggle",
     ...(deps.tellPeer ? ["m message"] : []),
     "x kill",
-    "X kill all",
-    "f scope",
-    ...(deps.openQueue ? ["q queue"] : []),
-    "1/2 view",
-    "Esc close",
+    ...(deps.revivePeer ? ["r revive"] : []),
+    "Esc clear",
   ].join(" · ");
 
   try {
@@ -690,60 +693,41 @@ export async function openComsPeersOverlay(
       listSpec: {
         title: "Coms peers",
         headerSuffix: (theme) => formatActivityTabBar("roster", theme),
-        countLabel: (rows) => `${rows.length} peer${rows.length === 1 ? "" : "s"}`,
-        borderTitle: (rows) => {
-          const liveRows = rows.filter((r) => !r.stopped);
-          const stoppedCount = rows.length - liveRows.length;
-          const stoppedPart = stoppedCount > 0 ? ` · ${stoppedCount} stopped` : "";
-          return `peers (${projectScope === "all" ? "all projects" : "this project"}) · ${liveRows.filter((r) => isPeerBusy(r)).length} busy / ${liveRows.length}${stoppedPart}`;
+        summary: (rows) => {
+          const live = rows.filter((r) => !r.stopped);
+          const busy = live.filter((r) => isPeerBusy(r)).length;
+          const stopped = rows.length - live.length;
+          return [
+            projectScope === "all" ? "all projects" : "this project",
+            `${busy} busy`,
+            `${live.length - busy} idle`,
+            ...(stopped > 0 ? [`${stopped} stopped`] : []),
+          ].join(" · ");
         },
         emptyBody: () =>
           projectScope === "all"
             ? (deps.openQueue ? "No peers in any project. Press q for inbound queue or 2 for activity." : "No peers in any project. Press 2 for activity.")
             : (deps.openQueue ? "No peers in this project. Press f for all projects, q for queue, or 2 for activity." : "No peers in this project. Press f for all projects or 2 for activity."),
-        footerHints,
+        footerHints: hintsFor,
+        selectedFooterHints: selectedHints,
         listItems: toRows,
         rowParts: (row, theme: Theme) => {
-          const container = row.container?.trim() || "";
-          const remoteBadge = formatRemotePeerBadge(row);
-          if (row.stopped) {
-            const isReviving = isRevivePending(pendingRevives, peerKey(row), now());
-            return {
-              glyph: isReviving ? theme.fg("warning", "◐") : theme.fg("muted", "○"),
-              title: sanitizePeerText(row.name, 100),
-              idLabel: theme.fg("dim", sanitizePeerText(row.project, 100)),
-              rightParts: [
-                isReviving ? theme.fg("warning", "reviving…") : theme.fg("muted", "stopped"),
-                ...(remoteBadge ? [theme.fg("accent", remoteBadge)] : []),
-                isPeerSandboxed(row)
-                  ? theme.fg("accent", container ? `🐳 ${sanitizePeerText(container, 32)}` : "🐳")
-                  : theme.fg("dim", "💻"),
-                ...(row.piSessionId ? [theme.fg("dim", "session")] : []),
-                ...(typeof row.exitCode === "number" && row.exitCode !== 0
-                  ? [theme.fg("error", `exit:${row.exitCode}`)]
-                  : []),
-                ...(row.cwd ? [theme.fg("dim", sanitizePeerText(row.cwd, 40))] : []),
-                ...(!isReviving && deps.revivePeer ? [theme.fg("dim", "r revive")] : []),
-              ],
-            };
-          }
-          // #1083: the peer's own active work — or `unknown`, never a fabricated 0.
-          const workload = renderWorkloadPart(row.workload, theme).trim();
-          const busy = isPeerBusy(row);
+          const isReviving = row.stopped === true && isRevivePending(pendingRevives, peerKey(row), now());
+          const isBusy = !row.stopped && isPeerBusy(row);
+          const word = isReviving ? "reviving…" : row.stopped ? "stopped" : isBusy ? "busy" : "idle";
+          const state: RowState = isReviving || isBusy ? "running" : row.stopped ? "off" : "done";
+          const failed = row.stopped && typeof row.exitCode === "number" && row.exitCode !== 0;
           return {
-            glyph: busy ? theme.fg("warning", "◆") : theme.fg("success", "●"),
+            glyph: state === "done" ? theme.fg("success", "●") : stateMark(theme, state),
             title: sanitizePeerText(row.name, 100),
-            idLabel: theme.fg("dim", sanitizePeerText(row.project, 100)),
+            idLabel: projectScope === "all" ? theme.fg("dim", sanitizePeerText(projectNameAmong(row.project, shownProjects), 40)) : "",
             rightParts: [
-              theme.fg("muted", busy ? "busy" : "idle"),
-              ...(remoteBadge ? [theme.fg("accent", remoteBadge)] : []),
-              ...(row.queueDepth ? [theme.fg("dim", `queue:${row.queueDepth}`)] : []),
-              ...(row.contextUsedPct === null ? [] : [theme.fg("dim", `ctx:${Math.round(row.contextUsedPct)}%`)]),
-              isPeerSandboxed(row)
-                ? theme.fg("accent", container ? `🐳 ${sanitizePeerText(container, 32)}` : "🐳")
-                : theme.fg("dim", "💻"),
-              ...((row.hostPid ?? row.pid) ? [theme.fg("dim", `pid:${row.hostPid ?? row.pid}`)] : []),
-              ...(workload ? [workload] : []),
+              // #1083: the peer's own active work — or `unknown`, never a fabricated 0.
+              row.stopped ? "" : renderWorkloadPart(row.workload, theme).trim(),
+              row.queueDepth ? theme.fg("dim", `${row.queueDepth} waiting`) : "",
+              row.stopped || row.contextUsedPct === null ? "" : theme.fg("dim", `ctx ${Math.round(row.contextUsedPct)}%`),
+              theme.fg("muted", formatRemotePeerBadge(row) || (isPeerSandboxed(row) ? "container" : "")),
+              failed ? theme.fg("error", `failed (${row.exitCode})`) : stateWord(theme, state, word),
             ],
           };
         },
@@ -858,15 +842,14 @@ export async function openComsPeersOverlay(
 /** One line of peer identity for the section list's border: the drilldown's own header, since the
  *  old text pane is gone. */
 function peerHeader(row: Row, deps: ComsPeersOverlayDeps): string {
-  const parts = [sanitizePeerText(row.name, 40), sanitizePeerText(row.project, 40), isPeerBusy(row) ? "busy" : "idle"];
+  const parts = [sanitizePeerText(projectDisplayName(row.project), 40), isPeerBusy(row) ? "busy" : "idle"];
   const remoteBadge = formatRemotePeerBadge(row);
   if (remoteBadge) parts.push(remoteBadge);
-  const container = row.container?.trim() || "";
-  parts.push(isPeerSandboxed(row) ? (container ? `🐳 ${sanitizePeerText(container, 32)}` : "🐳") : "💻");
+  if (isPeerSandboxed(row)) parts.push("container");
   if (row.contextUsedPct !== null) parts.push(`ctx ${Math.round(row.contextUsedPct)}%`);
-  if (row.queueDepth) parts.push(`queue ${row.queueDepth}`);
+  if (row.queueDepth) parts.push(`${row.queueDepth} waiting`);
   const age = deps.heartbeatAgeSeconds?.(row);
-  if (typeof age === "number") parts.push(`hb ${age}s`);
+  if (typeof age === "number") parts.push(`seen ${age}s ago`);
   return parts.join(" · ");
 }
 
@@ -973,9 +956,8 @@ async function openPeerDrilldown(
       initialSelectionId: reselectSection,
       listSpec: {
         title: `Peer ${sanitizePeerText(row.name, 40)}`,
-        countLabel: sectionCountLabel,
-        borderTitle: () => header,
-        footerHints: "↑↓/jk navigate · Enter open · Esc back · read-only (reported by the peer)",
+        summary: () => header,
+        footerHints: "Enter open · Esc back · read-only (reported by the peer)",
         listItems: () => rows,
         rowParts: (item, theme: Theme) => ({
           glyph: theme.fg("accent", "▸"),
@@ -1020,10 +1002,9 @@ async function openSectionOverlay(
     pushDetailInPlace: true,
     listSpec: {
       title,
-      countLabel: (items) => `${items.length} item${items.length === 1 ? "" : "s"}`,
-      borderTitle: () => `${title} · read-only`,
+      summary: (items) => `${items.length} item${items.length === 1 ? "" : "s"}`,
       // Acting on a peer's own work needs a remote command protocol; a silent no-op key would be worse.
-      footerHints: "↑↓/jk navigate · Enter view · Esc back · read-only: remote data",
+      footerHints: "Enter details · Esc back · read-only (reported by the peer)",
       listItems: () => section.items,
       rowParts: (item, theme: Theme) => ({
         glyph: theme.fg("accent", "·"),
@@ -1054,7 +1035,7 @@ function itemDetailComponent(
     theme,
     {
       // Read-only: acting on a peer's own work would need a remote command protocol.
-      footerHints: "↑↓/jk scroll · Esc back · read-only: remote data",
+      footerHints: "↑↓ scroll · Esc back · read-only (reported by the peer)",
       getHeader: (t) => t.fg("accent", t.bold(sanitizePeerText(item.row, 120))),
       getBodyLines: (t) => item.detail.map(([label, value]) => `${t.fg("muted", label.padEnd(11))}  ${value}`),
     },

@@ -1138,7 +1138,7 @@ describe("Machine detail rows formatting and OverlayScrollDetail wrapping (#2044
       );
     }
 
-    const plain = lines.map(stripAnsi);
+    const plain = lines.map((line) => stripAnsi(line).replace(/^│ | *│$/g, ""));
     const fullText = plain.join("\n");
     assert.equal(fullText.includes("Command:"), false, `${context}: must not dump raw Command:`);
     assert.equal(fullText.includes("Stderr:"), false, `${context}: must not dump raw Stderr:`);

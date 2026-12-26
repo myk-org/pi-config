@@ -17,7 +17,6 @@ import {
   type GitAsyncRunner,
   type WorktreeEntry,
 } from "./git-helpers.js";
-import { ICON_SEP, ICON_CONTAINER, ICON_GIT_CLEAN, ICON_GIT_DIRTY } from "./icons.js";
 import {
   clearSlot,
   clearSlotTooltip,
@@ -144,12 +143,7 @@ export function registerStatusLine(
   let dirtyRefreshInFlight = false;
   const buildStatus = (ctx: any, gitPart: string) => {
     if (!isLiveExtensionCtx(ctx)) return;
-    const parts: string[] = [];
-
-    if (IN_CONTAINER) parts.push(ICON_CONTAINER);
-    parts.push(gitPart);
-
-    const text = parts.join(ctx.ui.theme.fg("dim", ICON_SEP));
+    const text = IN_CONTAINER ? `${ctx.ui.theme.fg("muted", "container")} ${gitPart}` : gitPart;
     if (text === lastStatusText && ctx === lastStatusCtx) return; // Skip redundant re-renders
     lastStatusText = text;
     lastStatusCtx = ctx;
@@ -162,7 +156,7 @@ export function registerStatusLine(
   const updateWorktreesSlot = (ctx: any, linkedCount: number) => {
     if (!isLiveExtensionCtx(ctx)) return;
     if (linkedCount > 0) {
-      const badge = ctx.ui.theme.fg("muted", `⊞ ${linkedCount} wt`);
+      const badge = ctx.ui.theme.fg("muted", `${linkedCount} worktree${linkedCount === 1 ? "" : "s"}`);
       if (badge === lastWorktreesText && ctx === lastWorktreesCtx) return;
       lastWorktreesText = badge;
       lastWorktreesCtx = ctx;
@@ -228,29 +222,24 @@ export function registerStatusLine(
 
       const changes: string[] = [];
       if (modified > 0)
-        changes.push(ctx.ui.theme.fg("warning", `~${modified}`));
-      if (added > 0) changes.push(ctx.ui.theme.fg("success", `+${added}`));
-      if (deleted > 0) changes.push(ctx.ui.theme.fg("error", `-${deleted}`));
-      if (untracked > 0) changes.push(ctx.ui.theme.fg("dim", `?${untracked}`));
-      const icon =
-        changes.length > 0
-          ? ctx.ui.theme.fg("error", ICON_GIT_DIRTY)
-          : ctx.ui.theme.fg("success", ICON_GIT_CLEAN);
-      let gitPart =
-        changes.length > 0 ? `${icon} ${changes.join(" ")}` : icon;
+        changes.push(ctx.ui.theme.fg("warning", `${modified} changed`));
+      if (added > 0) changes.push(ctx.ui.theme.fg("success", `${added} added`));
+      if (deleted > 0) changes.push(ctx.ui.theme.fg("error", `${deleted} deleted`));
+      if (untracked > 0) changes.push(ctx.ui.theme.fg("dim", `${untracked} new`));
+      let gitPart = `${ctx.ui.theme.fg("muted", "git")} ${changes.join(", ") || ctx.ui.theme.fg("success", "✓ clean")}`;
 
       // Sync cache only — never block the status path on `gh`.
       const pr = isGh && b ? getOpenPr(ctx.cwd, b, { assumeGithub: true }) : null;
       if (pr) {
         const prLabel = ctx.ui.theme.fg(
           "accent",
-          hyperlink(`#${pr.number}`, pr.url),
+          hyperlink(`PR #${pr.number}`, pr.url),
         );
         gitPart = `${gitPart} ${prLabel}`;
       }
 
       if (isInLinkedWorktree(worktrees)) {
-        gitPart = `${gitPart} ${ctx.ui.theme.fg("accent", "[wt]")}`;
+        gitPart = `${gitPart} ${ctx.ui.theme.fg("accent", "in worktree")}`;
       }
 
       // Preserve cached dirty counts across lightweight status polls until next hover refresh.

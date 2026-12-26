@@ -495,3 +495,17 @@ export class WsHubHttpAuthError extends Error {
     this.serverError = detail;
   }
 }
+
+/** The folder name of a project id: `home__dev__shop` is the path `/home/dev/shop` and shows as "shop". */
+export function projectDisplayName(project: string): string {
+  return project.split("__").filter(Boolean).at(-1) ?? project;
+}
+
+/** Like projectDisplayName, with as many parent folders as it takes to tell these projects apart: "team-a/shop". */
+export function projectNameAmong(project: string, projects: Iterable<string>): string {
+  const parts = project.split("__").filter(Boolean);
+  const others = [...new Set(projects)].filter((other) => other !== project).map((other) => other.split("__").filter(Boolean));
+  let depth = 1;
+  while (depth < parts.length && others.some((other) => other.slice(-depth).join("/") === parts.slice(-depth).join("/"))) depth++;
+  return parts.slice(-depth).join("/") || project;
+}
