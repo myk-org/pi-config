@@ -15,7 +15,9 @@ function start() {
     return refused;
   };
   const message = (role: string) => hooks.message_start!({ message: { role } });
-  return { bash, call, script, message, newPrompt: () => hooks.agent_start!({}) };
+  /** The model's message, which ends before its calls run. */
+  const says = (text: string) => hooks.message_end!({ message: { role: "assistant", content: [{ type: "text", text }, { type: "toolCall" }] } });
+  return { bash, call, script, message, says, newPrompt: () => hooks.agent_start!({}) };
 }
 
 describe("idle turn guard", () => {
@@ -23,6 +25,18 @@ describe("idle turn guard", () => {
     const { bash } = start();
     assert.equal(bash("true"), undefined);
     assert.partialDeepStrictEqual(bash("exit 0"), { block: true, terminate: true });
+  });
+
+  it("ends the turn at the first such call when the message already says something", () => {
+    const { bash, script, says } = start();
+    says(" ");
+    assert.equal(bash("true"), undefined);
+    says("Now the tests.");
+    assert.equal(bash("make test"), undefined);
+    says("Waiting for the review.");
+    assert.equal(script("await run()", ["bash", { command: "true" }]), undefined);
+    assert.equal(bash("ls"), undefined);
+    assert.partialDeepStrictEqual(script('return "waiting";'), { block: true, terminate: true });
   });
 
   it("starts counting again after real work and after a new prompt", () => {
