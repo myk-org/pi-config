@@ -29,6 +29,7 @@ import {
   killDaemon,
   parseHealth,
   spawnDaemon as spawnDaemonGeneric,
+  stoppedMarkerFile,
   subscribeDaemonSettingsChanged,
   waitForDaemon,
 } from "../shared/daemon-manager.js";
@@ -2864,6 +2865,7 @@ export function registerPidash(
     allowRemoteHubConnect: true,
     unrefSocket: isSubagentChild,
     startFailureHint: " — check ~/.pi/pidash-server.log",
+    ...(isNodeTest ? {} : { stoppedMarker: stoppedMarkerFile(path.join(os.homedir(), ".pi", "run", "pidash.stopped")) }),
     strictCommandUsage: true,
     wsPath: "/ws/peer",
     formatOutbound: encodeRuntimeFrame,
@@ -3410,7 +3412,7 @@ export function registerPidash(
       if (isRemoteHubMode(getPidashCwd(effectiveCtx))) return;
 
       if (!isPidashEnabled(effectiveCtx)) {
-        await client.executeAction("stop", effectiveCtx);
+        await client.executeAction("stop", effectiveCtx, { fromSettings: true });
         if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
           ctx.ui.notify("pidash disabled and stopped.", "info");
         }
@@ -3424,15 +3426,15 @@ export function registerPidash(
         keys.has("pi_ws_bind") ||
         keys.has("pidash_port") ||
         keys.has("pi_ws_port");
-      const res = await client.executeAction(needsRestart ? "restart" : "start", effectiveCtx);
-      if (res.ok) updatePidashFooterStatus(ctx, res.port ?? nextPort);
+      const res = await client.executeAction(needsRestart ? "restart" : "start", effectiveCtx, { fromSettings: true });
+      if (res.ok && res.running) updatePidashFooterStatus(ctx, res.port ?? nextPort);
       if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
         const effectivePort = res.port ?? nextPort;
         const displayHost = nextBind.includes(":") ? `[${nextBind}]` : nextBind;
         const displayUrl = getPidashDisplayUrl(effectivePort, effectiveCtx);
         ctx.ui.notify(
           res.ok
-            ? (needsRestart
+            ? (needsRestart && res.running
               ? `pidash rebound to ${displayHost}:${effectivePort} (${displayUrl})`
               : res.text)
             : res.text,
