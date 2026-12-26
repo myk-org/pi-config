@@ -33,7 +33,8 @@ On an error, report it and stop.
 
 ## 2. Review
 
-In the same turn create the tasks: one `TaskBulkCreate` for the five reviews, then one for `Merge findings` and `Publish`, both `blockedBy` the five reviews.
+Leave the diff to the reviewers; open only the code that an `E…` comment names. In the same turn create the tasks: one `TaskBulkCreate` for the five
+reviews, then one task `Merge, choose and publish` that is `blockedBy` all five (their ids are known only after the first call).
 Then spawn all five reviewers with one `subagent` call:
 
 ```text

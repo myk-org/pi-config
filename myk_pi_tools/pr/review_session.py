@@ -22,7 +22,7 @@ import subprocess
 import sys
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +31,7 @@ from myk_pi_tools.github import get_pr_info, run_gh, run_gh_api
 from myk_pi_tools.logger import create_logger
 from myk_pi_tools.pr import pr_review_store
 from myk_pi_tools.pr.common import PRInfo, fetch_pr_metadata, parse_args
-from myk_pi_tools.pr.post_comment import Comment, post_review
+from myk_pi_tools.pr.post_comment import Comment, generate_review_body, post_review
 from myk_pi_tools.pr.resolved_threads import check_thread, latest_timestamp
 from myk_pi_tools.reviews import fetch, post
 from myk_pi_tools.utils import atomic_write_json, find_git_root
@@ -44,6 +44,10 @@ CLONE_DEPTH = "50"
 BODY_LIMIT = 1500
 VERDICTS = ("fixed", "accepted", "bad_fix", "no_fix")
 SEVERITIES = ("CRITICAL", "WARNING", "SUGGESTION")
+# GitHub writes `created_at` like this, so the strings compare as times.
+TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+# Severity of a stored earlier comment that was posted again; its thread id is the one of the old comment.
+RAISED_AGAIN = "RAISED_AGAIN"
 NO_REASON = "Skipped — no reason given"
 
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
@@ -112,16 +116,17 @@ def _mentions(body: str, login: str) -> bool:
     return re.search(rf"(?<![\w/@.-])@{re.escape(login)}(?![\w-])", own_words, re.IGNORECASE) is not None
 
 
-def _open_mention(comments: Iterable[dict[str, Any]], me: str) -> dict[str, Any] | None:
-    """The last comment that mentions us and that we have not answered since."""
-    found = None
+def _open_mentions(comments: Iterable[dict[str, Any]], me: str) -> list[dict[str, Any]]:
+    """The last comment of each person that mentions us and that we have not answered since."""
+    found: dict[str, dict[str, Any]] = {}
     for comment in sorted(comments, key=lambda c: str(c.get("created_at") or "")):
         author = str(comment.get("author") or "")
         if author.lower() == me.lower():
-            found = None
+            found.clear()
         elif not _is_bot(author) and _mentions(str(comment.get("body") or ""), me):
-            found = comment
-    return found
+            found.pop(author, None)
+            found[author] = comment
+    return list(found.values())
 
 
 def find_questions(
@@ -132,8 +137,7 @@ def find_questions(
     for thread in threads:
         if thread.get("is_resolved") or not thread.get("thread_id"):
             continue
-        asked = _open_mention([thread, *(thread.get("replies") or [])], me)
-        if asked:
+        for asked in _open_mentions([thread, *(thread.get("replies") or [])], me):
             questions.append({
                 "thread_id": thread["thread_id"],
                 "path": thread.get("path"),
@@ -150,16 +154,17 @@ def find_questions(
         }
         for c in issue_comments
     ]
-    asked = _open_mention(conversation, me)
-    if asked:
-        questions.append({k: asked[k] for k in ("url", "author", "body")})
+    questions.extend({k: asked[k] for k in ("url", "author", "body")} for asked in _open_mentions(conversation, me))
     return questions
 
 
 def sort_own_threads(
-    threads: list[dict[str, Any]], repo: Path, me: str, head_date: str
+    threads: list[dict[str, Any]], repo: Path, me: str, head_date: str, raised_before: set[str]
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Split our earlier comments into those the model has to judge and those to repeat."""
+    """Split our earlier comments into those the model has to judge and those to repeat.
+
+    ``raised_before`` holds resolved threads that an earlier review already raised again as a new comment.
+    """
     judge: list[dict[str, Any]] = []
     repeat: list[dict[str, Any]] = []
     for thread in threads:
@@ -167,7 +172,7 @@ def sort_own_threads(
         others = [r for r in replies if str(r.get("author") or "").lower() != me.lower()]
         # Whatever happened after our own last word is new; the thread's age says nothing about it.
         since = latest_timestamp([thread, *(r for r in replies if r not in others)])
-        touched = check_thread(repo, {"path": thread.get("path"), "created_at": thread.get("created_at")})["touched"]
+        touched = check_thread(repo, {"path": thread.get("path"), "created_at": since})["touched"]
         item = {
             **{k: thread.get(k) for k in ("thread_id", "path", "line", "body", "created_at")},
             "resolved": bool(thread.get("is_resolved")),
@@ -175,7 +180,7 @@ def sort_own_threads(
             "replies": others,
         }
         if item["resolved"]:
-            if str(thread.get("resolved_by") or "").lower() == me.lower():
+            if str(thread.get("resolved_by") or "").lower() == me.lower() or thread.get("thread_id") in raised_before:
                 continue
             if touched == 0 and not others:
                 repeat.append({**item, "reason": "resolved without a change or an answer"})
@@ -240,8 +245,8 @@ def render_context(
     """The one file all reviewers read, so nobody has to copy it into five prompts."""
     past = []
     for row in history:
-        if row.get("status") == "resolved_external":
-            continue  # listed with the comments of others
+        if row.get("status") == "resolved_external" or row.get("severity") == RAISED_AGAIN:
+            continue  # listed with the comments, or already listed as the original finding
         state = row.get("resolution_status") or row.get("status")
         reason = row.get("skip_reason") or row.get("author_response")
         why = f"\n  Reason: {_shorten(reason, 300)}" if reason else ""
@@ -256,7 +261,7 @@ def render_context(
             "unless the code there changed since",
             past,
         ),
-        ("Open comments of others: do not raise the same point again", [_comment_block(t) for t in open_threads]),
+        ("Open comments: do not raise the same point again", [_comment_block(t) for t in open_threads]),
         (
             "Resolved comments of others, code unchanged since: do not raise them again",
             [_comment_block(t) for t in settled],
@@ -345,15 +350,17 @@ def prepare(target: str = "", output_dir: str = "") -> dict[str, Any]:
     threads = [*reviews["human"], *reviews["qodo"], *reviews["coderabbit"]]
     own = [t for t in threads if str(t.get("author") or "").lower() == me.lower()]
     others = [t for t in threads if t not in own]
-    head_date = _git(clone, "log", "-1", "--format=%cd", "--date=format-local:%Y-%m-%dT%H:%M:%SZ").strip()
-    judge, repeat = sort_own_threads(own, clone, me, head_date)
+    committed = datetime.fromtimestamp(int(_git(clone, "log", "-1", "--format=%ct")), UTC)
+    past = pr_review_store.get_review_history(info.owner, info.repo, int(info.pr_number))
+    raised_before = {row["thread_id"] for row in past if row["thread_id"] and row["severity"] == RAISED_AGAIN}
+    judge, repeat = sort_own_threads(own, clone, me, committed.strftime(TIME_FORMAT), raised_before)
     settled, changed = split_external([t for t in others if t.get("is_resolved")], clone)
     if settled:
         _remember_settled(info, head_sha, author, settled)
     preferences = root / ".pi" / "data" / "review-guidelines.md"
     history = pr_review_store.get_review_history(info.owner, info.repo, int(info.pr_number))
     context = render_context(
-        [t for t in others if not t.get("is_resolved")],
+        [t for t in threads if not t.get("is_resolved")],
         settled,
         changed,
         history,
@@ -373,6 +380,7 @@ def prepare(target: str = "", output_dir: str = "") -> dict[str, Any]:
             "base_ref": base_ref,
             "head_sha": head_sha,
         },
+        "me": me,
         "review_dir": str(clone),
         "context_file": str(work / CONTEXT_FILE),
         "session_file": str(work / SESSION_FILE),
@@ -402,24 +410,22 @@ def commentable_lines(diff: str) -> dict[str, list[int]]:
             path = line[6:].rstrip("\t") if line.startswith("+++ b/") else ""
         elif (match := _HUNK.match(line)) and path:
             in_hunk = True
-            start, count = int(match.group(1)), int(match.group(2) or 1)
+            start, count = int(match.group(1)), int(match.group(2) or 1) if match.group(2) != "0" else 0
             lines.setdefault(path, []).extend(range(start, start + count))
     return lines
 
 
 def _place(comment: dict[str, Any], allowed: dict[str, list[int]]) -> Comment | None:
-    """An inline comment on a line GitHub accepts, or None when the file is not in the diff."""
+    """An inline comment on a line GitHub accepts, or None when there is no such line."""
     path, line = str(comment.get("path") or ""), int(comment.get("line") or 0)
     lines = allowed.get(path)
-    if not lines:
+    if not lines or not line:
         return None
     if line in lines:
         return Comment(path, line, comment["body"])
     nearest = min(lines, key=lambda n: abs(n - line))
-    body = comment["body"]
-    if line:
-        # A suggestion block replaces the commented line, so it must not move with the comment.
-        body = f"{body.replace('```suggestion', '```')}\n\n(About line {line}, which is not part of the diff.)"
+    # A suggestion block replaces the commented line, so it must not move with the comment.
+    body = f"{comment['body'].replace('```suggestion', '```')}\n\n(About line {line}, which is not part of the diff.)"
     return Comment(path, nearest, body)
 
 
@@ -485,7 +491,7 @@ class _Publisher:
 
     def earlier_comments(self) -> list[dict[str, Any]]:
         """Reply in our open threads; return what has to be raised again as a new comment."""
-        raise_again = []
+        raise_again: list[dict[str, Any]] = []
         verdicts = self.decisions.get("verdicts") or {}
         entries = [
             *(
@@ -500,7 +506,9 @@ class _Publisher:
                 self.counts["earlier closed"] += 1
                 if not item["resolved"]:
                     text = "Verified fix in code — resolving." if verdict == "fixed" else "Answer accepted — resolving."
-                    self.step(key, lambda t=thread_id, b=text: all(post.reply_and_resolve_thread(t, b)))
+                    self.step(key, lambda t=thread_id, b=text: post.post_thread_reply(t, b))
+                    if key in self.session["done"]:
+                        self.step(f"{key} resolve", lambda t=thread_id: post.resolve_thread(t))
             else:
                 self.counts["earlier comments repeated"] += 1
                 label = "The fix is not correct" if verdict == "bad_fix" else "Not fixed yet"
@@ -532,14 +540,27 @@ class _Publisher:
 
         def review() -> bool:
             repo = f"{self.pr['owner']}/{self.pr['repo']}"
+            started = datetime.now(UTC) - timedelta(minutes=1)
             result = post_review(repo, str(self.pr["number"]), self.pr["head_sha"], inline)
-            if result.error:
-                print(f"Posting the review failed: {result.error}", file=sys.stderr)
-            return result.status == "success"
+            if result.status == "success" or self.arrived(repo, inline, started.strftime(TIME_FORMAT)):
+                return True
+            print(f"Posting the review failed: {result.error}", file=sys.stderr)
+            return False
 
         self.step("review", review if inline else lambda: True)
         text = "\n\n".join(f"{c['body']}\n\n`{_where(c)}` (not part of the diff)" for c in outside)
         self.step("outside", (lambda: self.issue_comment(text)) if outside else lambda: True)
+
+    def arrived(self, repo: str, comments: list[Comment], since: str) -> bool:
+        """True when GitHub took the review although its answer was lost, for example by a timeout."""
+        body = generate_review_body(comments)
+        reviews = run_gh_api(f"/repos/{repo}/pulls/{self.pr['number']}/reviews?per_page=100", paginate=True) or []
+        return any(
+            (r.get("user") or {}).get("login") == self.session["me"]
+            and r.get("body") == body
+            and str(r.get("submitted_at") or "") >= since
+            for r in reviews
+        )
 
     def answer_questions(self) -> None:
         for key, answer in (self.decisions.get("answers") or {}).items():
@@ -588,11 +609,14 @@ class _Publisher:
             *((item, "no_fix") for item in self.session["repeat"].values()),
         ]
         for item, verdict in judged:
-            if item["resolved"] or verdict == "fixed":
+            if item["resolved"] or verdict in ("fixed", "accepted"):
                 answer = item["replies"][-1].get("body") if item["replies"] else None
                 pr_review_store.update_resolution(
                     owner, repo, number, item["path"], item["line"], f"resolved_{verdict}", answer
                 )
+            if item["resolved"] and verdict in ("bad_fix", "no_fix"):
+                old = {k: item.get(k) for k in ("thread_id", "path", "line", "body")}
+                rows.append({**old, "severity": RAISED_AGAIN, "posted_at": now, "status": "posted"})
         if rows:
             pr_review_store.store_pr_review(
                 owner, repo, number, rows, head_sha=self.pr["head_sha"], author=self.pr["author"]
@@ -629,12 +653,18 @@ def publish(session_file: str, decisions_file: str) -> int:
     if problems:
         print("Nothing was posted. Fix the decisions file:\n- " + "\n- ".join(problems), file=sys.stderr)
         return 1
+    pr = session["pr"]
+    current = run_gh_api(f"/repos/{pr['owner']}/{pr['repo']}/pulls/{pr['number']}")
+    if isinstance(current, dict) and current["head"]["sha"] != pr["head_sha"]:
+        print(f"Note: the PR has new commits; this review is about {pr['head_sha'][:8]}.")
     publisher = _Publisher(session, decisions)
     raise_again = publisher.earlier_comments()
     publisher.post_findings(raise_again)
     publisher.answer_questions()
-    publisher.step("store", publisher.store)
     _add_preferences(decisions.get("preferences") or [])
+    if not publisher.failed:
+        # Last, so that the history never claims something was posted that was not.
+        publisher.step("store", publisher.store)
     if publisher.failed:
         print(
             f"Not done: {', '.join(publisher.failed)}. Run the same command again: it repeats only these.",

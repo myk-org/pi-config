@@ -408,7 +408,7 @@ def get_review_history(
     of truth for reviewers to avoid re-raising dismissed findings.
 
     Returns:
-        List of dicts with keys: path, line, body, severity, status,
+        List of dicts with keys: thread_id, path, line, body, severity, status,
         skip_reason, resolution_status, author_response, head_sha, created_at.
     """
     if db_path is None:
@@ -422,7 +422,7 @@ def get_review_history(
         conn = open_migrated_ro(db_path, _MIGRATIONS)
         cursor = conn.execute(
             """
-            SELECT c.path, c.line, c.body, c.severity, c.status,
+            SELECT c.thread_id, c.path, c.line, c.body, c.severity, c.status,
                    c.skip_reason, c.resolution_status, c.author_response,
                    r.head_sha, r.created_at
             FROM pr_comments c
