@@ -2233,6 +2233,30 @@ def update_pi(prereqs: dict[str, bool]) -> bool:
         return False
 
 
+def turn_on_service() -> None:
+    """Let the installed pi-config set up its optional user service (`/pi-service on`)."""
+    print("  ⏳ Setting up the service...", end="", flush=True)
+    output = ""
+    try:
+        result = subprocess.run(
+            [_find_pi_bin() or "pi", "-p", "/pi-service on"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            cwd=Path.home(),
+            stdin=subprocess.DEVNULL,
+        )
+        output = f"{result.stdout}\n{result.stderr}"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        output = str(exc)
+    if "The service is on." in output:
+        print(f"\r\033[2K  {GREEN}✓{RESET} The servers now run as a service (/pi-service status)")
+        return
+    print(f"\r\033[2K  {RED}✗{RESET} The service was not set up. Run /pi-service on in Pi")
+    for line in _meaningful_error_lines(output):
+        print(f"    {DIM}{line}{RESET}")
+
+
 # ── Summary ────────────────────────────────────────────────────────────────
 
 
@@ -2293,6 +2317,8 @@ def main() -> None:
     # Build steps
     steps = build_steps(prereqs)
 
+    want_service = False
+
     # Collect selections
     selections: list[Tool] = []
     if ALL_MODE:
@@ -2325,6 +2351,12 @@ def main() -> None:
             print()
             print(f"  {DIM}Cancelled.{RESET}")
             sys.exit(1)
+        want_service = SYSTEM in {"Linux", "Darwin"} and bool(
+            questionary.confirm(
+                "Keep the hub, PiDash, the Discord bot, and the Status Page running without an open Pi?",
+                default=False,
+            ).ask()
+        )
 
     # Install
     total_tools = sum(len(step.tools) for step in steps)
@@ -2332,6 +2364,9 @@ def main() -> None:
 
     # Update pi and all packages
     update_ok = update_pi(prereqs)
+
+    if want_service:
+        turn_on_service()
 
     # Adjust skipped to account for failures
     skipped = total_tools - installed - failed

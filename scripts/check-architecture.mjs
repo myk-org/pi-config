@@ -134,6 +134,10 @@ export const SHARED_TO_HIGHER_ALLOWLIST = new Map([
     "Reads per-extension log_level settings via resolveSetting().",
   ],
   [
+    "extensions/shared/user-service.ts -> extensions/orchestrator/project-settings",
+    "The user service runs with the global settings and must compare them with what a session wants to start.",
+  ],
+  [
     "extensions/shared/widget-visibility.ts -> extensions/orchestrator/project-settings",
     "Reads widget shortcut settings via getSetting().",
   ],

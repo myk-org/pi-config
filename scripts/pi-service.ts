@@ -1,0 +1,58 @@
+/**
+ * Started by the optional user service: `pi-service.ts hub|pidash|statuspage`.
+ * Reads the settings and turns into that server, so the service manager watches the server itself.
+ */
+
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { pathToFileURL } from "node:url";
+import { ensureUiBuilt } from "../extensions/shared/daemon-manager.ts";
+import { findJitiPath } from "../extensions/shared/find-jiti.ts";
+import { createLogger } from "../extensions/shared/logger.ts";
+import { resolvePackageRoot } from "../extensions/shared/package-root.ts";
+import { SERVICES, serviceTarget, type ServiceName } from "../extensions/shared/user-service.ts";
+
+const log = createLogger("user-service");
+
+const name = process.argv[2] as ServiceName;
+if (!SERVICES.some((service) => service.name === name)) {
+  log.error("service_unknown", { name });
+  process.exit(2);
+}
+const target = serviceTarget(name);
+if (!target.enabled) {
+  // A clean end: the service stays off until the setting changes and something starts it again.
+  log.info("service_disabled_by_settings", { name });
+  process.exit(0);
+}
+
+const root = resolvePackageRoot(import.meta.url);
+const env: Record<string, string> = { ...(process.env as Record<string, string>) };
+const hub = serviceTarget("hub");
+Object.assign(env, { PI_WS_PORT: String(hub.port), PI_WS_BIND: hub.bind });
+let args: string[];
+if (name === "statuspage") {
+  env.PI_STATUSPAGE_BIND = target.bind;
+  args = [
+    "/usr/bin/env", "python3", path.join(root, "scripts", "statuspage", "statuspage_server.py"),
+    "--hub", "--port", String(target.port), "--bind", target.bind,
+    "--lockfile", path.join(os.homedir(), ".pi", "statuspage-server.lock"),
+    ...(target.remoteReadOnly ? ["--remote-read-only"] : []),
+  ];
+} else {
+  const jiti = findJitiPath();
+  if (!jiti) {
+    log.error("service_jiti_missing", { name });
+    process.exit(1);
+  }
+  if (name === "pidash") {
+    Object.assign(env, { PI_PIDASH_PORT: String(target.port), PI_PIDASH_BIND: target.bind });
+    ensureUiBuilt(pathToFileURL(path.join(root, "extensions", "pidash", "pidash.ts")).href, "pidash-ui", (message) => log.info(message));
+  } else {
+    // `/pi-ws stop` lasts until the next start.
+    fs.rmSync(path.join(os.homedir(), ".pi", "pi-ws-server.lock.stopped"), { force: true });
+  }
+  args = [process.execPath, jiti, path.join(root, "scripts", name === "hub" ? "pi-ws-server.ts" : "pidash-server.ts")];
+}
+process.execve!(args[0], args, env);

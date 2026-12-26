@@ -62,6 +62,22 @@ All three first-party web UIs (`pidash`, `pidiff`, and `statuspage`) share one c
 
 > **Note:** Toggle any local daemon with `pidash_enable`, `pidiff_enable`, or `statuspage_enable` (or their env vars). See [Configuration & Settings](configuration.html).
 
+### Keep the servers running without Pi
+
+The hub, PiDash (with the Discord bot), and the Status Page start with the first interactive Pi on a machine. After a restart of the machine they are gone until you open Pi there, and Pi on other machines cannot connect to the hub.
+
+`/pi-service on` hands them to the service manager of your user account (`systemd --user` on Linux, `launchd` on macOS). It needs no root and is off by default; the installer asks new users.
+
+- **`/pi-service on`** creates one service per server, so a crash restarts only that one. `pidash_enable` and `statuspage_enable` still decide what runs.
+- **`/pi-service off`** removes the services. The servers start with Pi again.
+- **`/pi-service status`** shows what runs. It also names environment variables that are set in your shell but not for the service. Put them in the settings, or on Linux in a file in `~/.config/environment.d`.
+
+`/pi-ws`, `/pidash`, `/statuspage`, `daemon_manage`, and the restart after an update work as before and go through the service.
+
+- **Start:** On Linux the servers start with the machine when lingering is on for your account. `/pi-service on` turns it on, or tells you the command when that needs more rights. On macOS they start when you log in.
+- **Settings:** The service reads only the global settings. When a project or the shell sets another port or bind address, that session starts its own server as before.
+- **Remote hub:** With `pi_ws_remote_url` the hub runs on another machine; turn the service on there.
+
 ### Health checks, heartbeats, and reconnect
 
 Clients probe `http://127.0.0.1:<port>/api/health` before trusting a daemon. WebSocket connections use ping/pong heartbeats; a missed pong forces reconnect. A periodic reconnect poller also re-attaches sessions that started before the daemon was ready.
