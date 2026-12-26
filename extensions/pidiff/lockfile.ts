@@ -9,7 +9,7 @@
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
-import { checkHealth } from "../shared/daemon-manager.js";
+import { checkHealth } from "../shared/daemon-health.js";
 import { isPidAlive, syncSleep } from "../shared/file-lock.js";
 import { DEFAULT_BIND_ADDRESS, parseBindAddress } from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";

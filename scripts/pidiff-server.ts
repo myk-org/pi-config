@@ -36,7 +36,7 @@ import {
 } from "../extensions/shared/ws-hub-protocol.ts";
 import { findRunningPidiffPort, readLockfile, registerServerPidFile } from "../extensions/pidiff/lockfile.ts";
 import { getSetting } from "../extensions/orchestrator/project-settings.ts";
-import { checkHealth } from "../extensions/shared/daemon-manager.ts";
+import { checkHealth } from "../extensions/shared/daemon-health.ts";
 import { isPidAlive } from "../extensions/shared/file-lock.ts";
 import { normalizeRemoteMachinesList } from "../extensions/shared/remote-machines.ts";
 import { buildRexAttachPlan } from "../extensions/shared/rex-remote.ts";

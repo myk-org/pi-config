@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { commandOf, jitiOfUnit, launchdPlist, serviceTarget, systemdUnit, variablesTheServiceLacks } from "../../../extensions/shared/user-service.ts";
+import { parseEnv } from "node:util";
+import { commandOf, formatServiceEnv, jitiOfUnit, launchdPlist, serviceTarget, systemdUnit, variablesTheServiceLacks } from "../../../extensions/shared/user-service.ts";
 
 test("the service uses the addresses the sessions expect", () => {
   assert.deepEqual(serviceTarget("pidash", { pi_ws_bind: "127.0.0.1", pidash_bind: "0.0.0.0", pidash_port: 5000 }), { enabled: true, port: 5000, bind: "0.0.0.0", remoteReadOnly: false });
@@ -18,8 +19,8 @@ test("paths cannot change the meaning of a systemd unit", () => {
 });
 
 test("missing variables are named, never shown", () => {
-  const names = variablesTheServiceLacks({ GH_TOKEN: "made-up", DISCORD_CATEGORY_ID: "1", HOME: "/home/dev", NO_PROXY: "" }, () => "PATH=/bin\nDISCORD_CATEGORY_ID=1\n");
-  assert.deepEqual(names, process.platform === "darwin" ? ["DISCORD_CATEGORY_ID", "GH_TOKEN"] : ["GH_TOKEN"]);
+  const names = variablesTheServiceLacks({ GH_TOKEN: "made-up", DISCORD_CATEGORY_ID: "1", HOME: "/home/dev", NO_PROXY: "", PI_WS_PORT: "1", GITHUB_TOKEN: "new", GH_HOST: "same", DISCORD_GUILD_ID: "new" }, () => "PATH=/bin\nDISCORD_CATEGORY_ID=1\nDISCORD_GUILD_ID=old\n", { GITHUB_TOKEN: "old", GH_HOST: "same" });
+  assert.deepEqual(names, process.platform === "darwin" ? ["DISCORD_CATEGORY_ID", "DISCORD_GUILD_ID", "GH_TOKEN", "GITHUB_TOKEN"] : ["DISCORD_GUILD_ID", "GH_TOKEN", "GITHUB_TOKEN"]);
 });
 
 test("a server uses the jiti that started its service", () => {
@@ -28,4 +29,11 @@ test("a server uses the jiti that started its service", () => {
     assert.equal(jitiOfUnit(unit, () => true), "/pi/jiti-cli.mjs");
     assert.equal(jitiOfUnit(unit, () => false), undefined, "gone after an update of Pi");
   }
+});
+
+test("saved variables come back unchanged", () => {
+  const values = { A: " x=1 # no comment $HOME \\n ", B: "it's", C: `both ' and "`, D: "two\nlines", E: "\nEVIL=1\n" };
+  const { text, refused } = formatServiceEnv({ ...values, F: "'`\"" });
+  assert.deepEqual({ ...parseEnv(text) }, values);
+  assert.deepEqual(refused, ["F"], "not storable, so named");
 });

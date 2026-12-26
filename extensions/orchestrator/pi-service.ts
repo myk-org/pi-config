@@ -1,4 +1,4 @@
-/** `/pi-service on|off|status`: keep the hub, PiDash and the Status Page running without an open Pi. */
+/** `/pi-service on|off|env|status`: keep the hub, PiDash and the Status Page running without an open Pi. */
 
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -12,11 +12,15 @@ import {
   installServices,
   isServiceInstalled,
   isServiceSupported,
+  removeServiceEnv,
   removeServices,
+  saveServiceEnv,
   SERVICES,
+  serviceEnvPath,
   serviceStates,
   serviceTarget,
   startThroughService,
+  stopThroughService,
   variablesTheServiceLacks,
 } from "../shared/user-service.js";
 import { isRemoteHubMode, isRemoteMachinesEnabled } from "./project-settings.js";
@@ -36,13 +40,24 @@ async function statusText(): Promise<string> {
   });
   const missing = variablesTheServiceLacks();
   if (missing.length > 0) {
-    lines.push(`Set in this shell, but not for the service: ${missing.join(", ")}. If the servers need them, use /pi-config-settings${process.platform === "linux" ? " or a file in ~/.config/environment.d" : ""}.`);
+    lines.push(`Set in this shell, but missing or different for the service: ${missing.join(", ")}. /pi-service env gives them to the service.`);
   }
   return `The service is on.\n${lines.join("\n")}`;
 }
 
 export function registerPiService(pi: ExtensionAPI, executorOf: (name: string) => DaemonActionExecutor | undefined): void {
   if (isHeadlessChildSession()) return;
+
+  /** Stores what this shell has and the service lacks. */
+  function giveVariables(names: string[]): string {
+    const refused = saveServiceEnv(Object.fromEntries(names.map((name) => [name, process.env[name]!])));
+    log.info("service_env_saved", { names, refused });
+    const saved = names.filter((name) => !refused.includes(name));
+    return [
+      saved.length > 0 ? `Saved for the service: ${saved.join(", ")} (${serviceEnvPath()}, readable only by you).` : "",
+      refused.length > 0 ? `Not saved, because the value has every kind of quote: ${refused.join(", ")}.` : "",
+    ].filter(Boolean).join("\n");
+  }
 
   /**
    * Puts every enabled server under its new owner. A server that runs at the service's address is replaced by the
@@ -66,11 +81,12 @@ export function registerPiService(pi: ExtensionAPI, executorOf: (name: string) =
   }
 
   pi.registerCommand("pi-service", {
-    description: "Keep the hub, PiDash and the Status Page running without an open Pi — /pi-service on|off|status",
+    description: "Keep the hub, PiDash and the Status Page running without an open Pi — /pi-service on|off|env|status",
     getArgumentCompletions: (prefix) =>
       [
         { value: "on", label: "on", description: "Start the servers with this machine" },
         { value: "off", label: "off", description: "Start the servers with Pi again" },
+        { value: "env", label: "env", description: "Give the service the variables of this shell, such as GITHUB_TOKEN" },
         { value: "status", label: "status", description: "Show what the service runs" },
       ].filter((item) => item.value.startsWith(prefix.toLowerCase())),
     handler: async (args, ctx) => {
@@ -81,19 +97,32 @@ export function registerPiService(pi: ExtensionAPI, executorOf: (name: string) =
       const action = args.trim().toLowerCase() || "status";
       try {
         if (action === "status") return say(await statusText());
-        if (action !== "on" && action !== "off") return say("Usage: /pi-service on|off|status", "error");
-        if (action === "off" && !installed()) return say(await statusText());
+        if (action !== "on" && action !== "off" && action !== "env") return say("Usage: /pi-service on|off|env|status", "error");
+        // Also without a service: the file has tokens in plain text.
+        if (action === "off" && !installed()) removeServiceEnv();
+        if (action !== "on" && !installed()) return say(await statusText());
         if (action === "on" && !serviceTarget("hub").enabled) {
           return say("This machine uses the hub of another machine (pi_ws_remote_url). Turn the service on there.", "error");
         }
-        if (ctx.hasUI) say(action === "on" ? "Moving the servers to the service…" : "Removing the service…");
+        const missing = action === "off" ? [] : variablesTheServiceLacks();
+        if (action === "env" && missing.length === 0) return say("The service already has the variables of this shell.");
+        const give = action === "env" || (missing.length > 0 && ctx.hasUI && (await ctx.ui.confirm(
+          "Give the service these variables of your shell?",
+          `${missing.join(", ")}\n\nWithout them the servers may not reach GitHub or Discord. They are stored in ${serviceEnvPath()}, readable only by you, until /pi-service off.`,
+        )));
+        const saved = give ? giveVariables(missing) : "";
+        if (ctx.hasUI) say(action === "env" ? "Restarting the servers…" : action === "on" ? "Moving the servers to the service…" : "Removing the service…");
         const stopOld = action === "off" ? removeServices() : undefined;
-        const notes = stopOld ? ["The servers start with Pi again."] : installServices();
-        const failed = await handOver(ctx, action === "on");
+        const notes = stopOld ? ["The servers start with Pi again."] : action === "on" ? installServices() : [];
+        if (saved) notes.unshift(saved);
+        // A server that already runs would keep its old variables.
+        if (action === "env") for (const { name } of SERVICES) stopThroughService(name);
+        const failed = await handOver(ctx, action !== "off");
         stopOld?.();
+        if (action === "off") removeServiceEnv();
         log.info("service_changed", { action, failed });
         if (failed.length > 0) notes.push(`Not taken over: ${failed.join(", ")}. ${ctx.hasUI ? "Another open Pi with an older version may have started it first: run /reload there, then /pi-service on again" : "If Pi started it before, use /pi-service on inside Pi"}. The logs are in ~/.pi.`);
-        say(`${notes.join("\n")}${action === "on" ? `\n${await statusText()}` : ""}`, failed.length > 0 ? "error" : "info");
+        say(`${notes.join("\n")}${action === "off" ? "" : `\n${await statusText()}`}`, failed.length > 0 ? "error" : "info");
       } catch (error) {
         log.error("service_change_failed", { action, error: String(error) });
         say(`/pi-service ${action} failed: ${error instanceof Error ? error.message : String(error)}`, "error");

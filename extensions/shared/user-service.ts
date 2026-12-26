@@ -8,6 +8,7 @@ import { execFile, execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { parseEnv } from "node:util";
 import { loadGlobalSettings, SETTINGS_KEYS } from "../orchestrator/project-settings.js";
 import { findJitiPath } from "./find-jiti.js";
 import { DEFAULT_BIND_ADDRESS, parseBindAddress } from "./lan-host.js";
@@ -273,14 +274,66 @@ function runForOutput(command: string, args: string[]): Promise<string> {
 }
 
 const SERVER_ENV_RE = /^(GH_TOKEN|GITHUB_TOKEN|GH_HOST|GH_CONFIG_DIR|DISCORD_\w+|PIDASH_\w+|PI_(WS|PIDASH|STATUSPAGE)_\w+|PI_REMOTE_MACHINES_ENABLED|HTTPS?_PROXY|NO_PROXY)$/i;
+/** The service takes these from the global settings and nowhere else. */
+const ADDRESS_ENV_RE = /_(PORT|BIND|LOCKFILE)$/;
 
-/** Names of variables the servers read that are set here but not for the service. Values are never returned. */
-export function variablesTheServiceLacks(env: NodeJS.ProcessEnv = process.env, run: Run = defaultRun): string[] {
-  let own: string[] = [];
+/** Variables for the servers, readable only by the user. */
+export const serviceEnvPath = (): string => path.join(os.homedir(), ".pi", "service.env");
+
+export function readServiceEnv(): Record<string, string> {
+  try {
+    return parseEnv(fs.readFileSync(serviceEnvPath(), "utf8")) as Record<string, string>;
+  } catch (error: any) {
+    if (error?.code !== "ENOENT") log.warn("service_env_unreadable", { error: error?.code ?? "unknown" });
+    return {};
+  }
+}
+
+/** The text of the file, and the names whose value the file format cannot hold. */
+export function formatServiceEnv(values: Record<string, string>): { text: string; refused: string[] } {
+  const refused: string[] = [];
+  const lines = Object.entries(values).flatMap(([name, value]) => {
+    const quote = ["'", "`", '"'].find((mark) => !value.includes(mark) && (mark !== '"' || !value.includes("\\")));
+    if (quote) return [`${name}=${quote}${value}${quote}\n`];
+    refused.push(name);
+    return [];
+  });
+  return { text: lines.join(""), refused };
+}
+
+/** Adds variables to the file. Returns the names it could not store. */
+export function saveServiceEnv(values: Record<string, string>): string[] {
+  // A value that cannot be stored must not cost the old one.
+  const { refused } = formatServiceEnv(values);
+  const storable = Object.entries(values).filter(([name]) => !refused.includes(name));
+  const { text } = formatServiceEnv({ ...readServiceEnv(), ...Object.fromEntries(storable) });
+  const file = serviceEnvPath();
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  // A new file, so that its rights never depend on those of an old one.
+  const next = `${file}.${process.pid}`;
+  fs.rmSync(next, { force: true });
+  fs.writeFileSync(next, text, { mode: 0o600, flag: "wx" });
+  fs.renameSync(next, file);
+  return refused;
+}
+
+export const removeServiceEnv = (): void => fs.rmSync(serviceEnvPath(), { force: true });
+
+/**
+ * Names of variables the servers read that are set here, but not for the service or with another value there.
+ * Values are never returned.
+ */
+export function variablesTheServiceLacks(env: NodeJS.ProcessEnv = process.env, run: Run = defaultRun, saved: Record<string, string> = readServiceEnv()): string[] {
+  let own: Record<string, string> = {};
   if (!MAC) {
     try {
-      own = run("systemctl", ["--user", "show-environment"]).split("\n").map((line) => line.split("=", 1)[0]);
+      const lines = run("systemctl", ["--user", "show-environment"]).split("\n").filter((line) => line.includes("="));
+      own = Object.fromEntries(lines.map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
     } catch {}
   }
-  return Object.keys(env).filter((key) => env[key] && SERVER_ENV_RE.test(key) && !own.includes(key)).sort();
+  // systemd prints a value with special characters as $'...'; that one only counts as present.
+  const has = (key: string): boolean => (key in saved ? saved[key] === env[key] : own[key]?.startsWith("$'") || own[key] === env[key]);
+  return Object.keys(env)
+    .filter((key) => env[key] && SERVER_ENV_RE.test(key) && !ADDRESS_ENV_RE.test(key) && !has(key))
+    .sort();
 }

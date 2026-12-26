@@ -135,7 +135,7 @@ to commit.
 | `/background` | Move the running command or agents to the background (also `Ctrl+B`, setting `background_key`); the result arrives as a message |
 | `/qa` | Zero-arg fullscreen human Q&A reader overlay backed by Pi's native `SessionManager.getTree()` (also bound to `alt+q` via `qa_overlay_shortcut`) — browse real human Q&A pairs newest-first with Pi `/tree` labels, `b` active/all-branches toggle, `/` live filter, `Enter` scrollable reader, `g` jump in tree via `ctx.navigateTree()`, 1-key quote into the editor (`r` whole answer, `1`–`9` Markdown heading or numbered item), plus a 1-line dim buried-answer hint when background turns push the latest answer off-screen; plain-text fallback when headless |
 | `/worktree` | Zero-arg interactive worktree TUI overlay (list + detail with HEAD, `git status --short`, active COMS peer, `c` copy path, `Space` multi-select guarded `d`/`x` remove with `Cancel` / `Force remove` confirmation for dirty worktrees, `p` prune, `r` refresh; plain-text fallback when headless). The status line says `in worktree` inside a linked worktree, and `N worktrees` when linked worktrees exist |
-| `/pi-service` | Keep the hub, PiDash, and the Status Page running without an open Pi (`on`, `off`, `status`; off by default) |
+| `/pi-service` | Keep the hub, PiDash, and the Status Page running without an open Pi (`on`, `off`, `env`, `status`; off by default) |
 | `/nvim-changed-files` | Send git changed files to nvim's quickfix list (only inside nvim) |
 | `/pidiff start\|stop\|restart\|status` | Manage the pidiff diff viewer server (per-project) |
 | `/statuspage [start\|stop\|restart\|status]` | Manage the built-in loopback Status Page daemon and open the repo status URL |

@@ -153,6 +153,8 @@ export const SHARED_TO_HIGHER_ALLOWLIST = new Map([
 
 const PIDASH_API_FILE_RE = /^scripts\/pidash-api(?:-[^/]+)?\.(?:ts|tsx|mts|cts|js|mjs|cjs)$/;
 const WS_HUB_SERVER_FILE_RE = /^scripts\/(?:pi-ws-server|ws-hub\/[^/]+)\.(?:ts|tsx|mts|cts|js|mjs|cjs)$/;
+/** Run by plain Node, also on an install that has only this package. */
+const SERVER_SCRIPT_RE = /^scripts\/(?:pidash-server|pidiff-server|pi-service)\.ts$/;
 const WS_SERVER_MEMBER_NAMES = new Set(["Server", "WebSocketServer"]);
 const PI_TASKS_PATH_RE = /\.pi[\\/]+tasks(?:$|[\\/])/;
 const COMS_ALLOWED_TASK_STORE_EXPORTS = new Set(["resolveStorePath"]);
@@ -1377,8 +1379,8 @@ export function checkArchitecture(rootDir) {
       pidashApiEntries.push({ fileAbs, relFile });
     }
 
-    // Rule 1b entry collection: scripts/pi-ws-server.ts and scripts/ws-hub/*.ts
-    if (WS_HUB_SERVER_FILE_RE.test(relFile)) {
+    // Rule 1b entry collection: scripts/pi-ws-server.ts and scripts/ws-hub/*.ts, and the other server scripts
+    if (WS_HUB_SERVER_FILE_RE.test(relFile) || SERVER_SCRIPT_RE.test(relFile)) {
       wsHubServerEntries.push({ fileAbs, relFile });
     }
 
@@ -1490,7 +1492,7 @@ export function checkArchitecture(rootDir) {
     walkPidashApi(entry.fileAbs, [entry.relFile]);
   }
 
-  // Rule 1b: scripts/pi-ws-server.ts and scripts/ws-hub/*.ts must never import
+  // Rule 1b: scripts/pi-ws-server.ts, scripts/ws-hub/*.ts and the other server scripts must never import
   // @earendil-works/* or typebox at runtime (directly or transitively).
   const seenWsHubViolations = new Set();
   for (const entry of wsHubServerEntries) {
@@ -1514,7 +1516,7 @@ export function checkArchitecture(rootDir) {
               rule: "ws-hub-no-pi-runtime",
               file: currentRel,
               line: imp.line,
-              reason: `scripts/pi-ws-server.ts and scripts/ws-hub/* must not import "${imp.specifier}" at runtime${viaSuffix}`,
+              reason: `server scripts must not import "${imp.specifier}" at runtime${viaSuffix}`,
             });
           }
           continue;
