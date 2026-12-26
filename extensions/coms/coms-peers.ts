@@ -2250,7 +2250,7 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
       ? `if [ "$(cat ${shellQuotePosix(ownerMarkerPath)} 2>/dev/null || true)" != ${shellQuotePosix(cleanInstanceId)} ]; then return 0; fi; `
       : "";
   const cleanupDirFnLine = hasCleanupSteps
-    ? `cleanup_remote_peer_dir() { if podman inspect -f "{{.Id}}" -- ${quotedContainer} >/dev/null 2>&1; then return 0; fi; ${ownerGuard}${cleanupSteps.join("; ")}; }`
+    ? `cleanup_remote_peer_dir() { if podman container exists ${quotedContainer} >/dev/null 2>&1; then return 0; fi; ${ownerGuard}${cleanupSteps.join("; ")}; }`
     : `cleanup_remote_peer_dir() { :; }`;
   const cleanupEnvFileFnLine = `cleanup_env_file() { ${ownerGuard}rm -f -- "$ENV_FILE"; }`;
 
@@ -3404,7 +3404,7 @@ async function spawnRemotePeerViaRex(
           : "";
       const rmRes = await rexExecScript(
         machine,
-        `${notOurs}podman rm -f -- ${quotedLaunchedContainer} >/dev/null 2>&1 || ! podman inspect -f "{{.Id}}" -- ${quotedLaunchedContainer} >/dev/null 2>&1`,
+        `${notOurs}podman rm -f -- ${quotedLaunchedContainer} >/dev/null 2>&1 || ! podman container exists ${quotedLaunchedContainer} >/dev/null 2>&1`,
         { label: "cleanup-container", captureOutput: false },
         rexDeps,
       ).catch(() => ({ ok: false }));
@@ -3429,7 +3429,7 @@ async function spawnRemotePeerViaRex(
       // A container that still has this name is another peer that uses this directory.
       await rexExecScript(
         machine,
-        `podman inspect -f "{{.Id}}" -- ${shellQuotePosix(containerName)} >/dev/null 2>&1 || { ${cleanupParts.join("; ")}; }`,
+        `podman container exists ${shellQuotePosix(containerName)} >/dev/null 2>&1 || { ${cleanupParts.join("; ")}; }`,
         { label: "cleanup-remote-peer-dir", captureOutput: false },
         rexDeps,
       ).catch(() => {});
@@ -3639,7 +3639,7 @@ export async function killRemoteSupervisedPeer(
         });
       }
       const peerDirCleanup = safeSlug
-        ? `; if [ "$_rc" -eq 0 ] || ! podman inspect -f "{{.Id}}" -- ${shellQuotePosix(validContainer)} >/dev/null 2>&1; then if [ -n "\${HOME:-}" ] && [ "$HOME" != "/" ]; then ${buildRemoteDirRemoveSnippet(`"$HOME/.pi/remote-peers/${safeSlug}"`)}; fi; fi`
+        ? `; if [ "$_rc" -eq 0 ] || ! podman container exists ${shellQuotePosix(validContainer)} >/dev/null 2>&1; then if [ -n "\${HOME:-}" ] && [ "$HOME" != "/" ]; then ${buildRemoteDirRemoveSnippet(`"$HOME/.pi/remote-peers/${safeSlug}"`)}; fi; fi`
         : "";
       const rmRes = await rexExecScript(
         machine,

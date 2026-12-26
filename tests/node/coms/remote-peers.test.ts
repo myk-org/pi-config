@@ -672,7 +672,7 @@ describe("spawnRemoteSupervisedPeer cancel & commit pinning (#2136)", () => {
     assert.deepEqual(run.revoked, ["tok_test_1"]);
     assert.deepEqual(run.records, []);
     // The directory is only removed when no container with this name exists.
-    assert.match(run.cleanup, /^podman inspect .*pi-peer-demo-worker1.* \|\| \{.*rm -rf/s);
+    assert.match(run.cleanup, /^podman container exists .*pi-peer-demo-worker1.* \|\| \{.*rm -rf/s);
   });
 
   it("stops before clone and launch when cancelled during the image build", async () => {

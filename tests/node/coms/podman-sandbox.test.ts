@@ -106,13 +106,15 @@ function writeFakePodman(
 ): void {
   const inspectPid = opts.inspectPid ?? "$$";
   const waitBody = opts.waitBody ?? 'echo "0"\n  exit 0';
+  // Podman no longer inspects a container whose removal was cut off, but it still exists.
   const rmBlock = opts.rmExit ? `if [ "$1" = "rm" ]; then\n  exit ${opts.rmExit}\nfi\n` : "";
+  const inspectId = opts.rmExit ? 'if [ "$1 $3" = "inspect {{.Id}}" ]; then exit 125; fi\n' : "";
   fs.writeFileSync(
     path.join(binDir, "podman"),
     `#!/usr/bin/env bash
 echo "$@" >> "${logPath}"
 if [ "$1" = "run" ]; then echo "${cid}"; exit 0; fi
-if [ "$1" = "inspect" ]; then echo "${inspectPid}"; exit 0; fi
+${inspectId}if [ "$1" = "inspect" ]; then echo "${inspectPid}"; exit 0; fi
 if [ "$1" = "wait" ]; then
   ${waitBody}
 fi
