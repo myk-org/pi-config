@@ -487,6 +487,13 @@
     "default": true,
     "group": "Provider"
   },
+  "codex_acp_long_context": {
+    "description": "Use the largest context window the ChatGPT plan allows for Codex models (about 828K tokens). Input above 272K costs more",
+    "type": "bool",
+    "env": "PI_CODEX_ACP_LONG_CONTEXT",
+    "default": false,
+    "group": "Provider"
+  },
   "sidecar_log_level": {
     "description": "Log level for pi-sidecar server",
     "type": "string",

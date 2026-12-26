@@ -58,6 +58,14 @@ What OpenAI's documentation says about this, as of December 2026:
 
 These rules can change. Read OpenAI's pages before you rely on this. For shared, hosted, or commercial use, use an API key with Pi's `openai` provider.
 
+## Context window
+
+A ChatGPT plan starts every model with a smaller window than the API: 272K tokens for most models, 500K for some. Pi shows this size and compacts the session before it is full.
+
+To use the largest window the plan allows, set [`codex_acp_long_context`](configuration.html#codex_acp_long_context) to `true` and run `/reload`. Every `codex-acp` model then has about 828K tokens. The 1M window of the API is not available on a plan.
+
+Input above 272K tokens is priced higher, so long sessions can use up the plan faster.
+
 ## Plan limits
 
 While a session uses a `codex-acp` model, the TUI status line and the PiDash InfoBar show how much of your plan is used, for example `Codex 5h 12% · week 3%`. Hover over it (TUI) or click it (PiDash) to see when each limit resets. The colour changes from 80%.
@@ -84,6 +92,7 @@ The values come with every answer. While a `codex-acp` session is connected, `pi
 | `PI_CODEX_BINARY` | `codex` on `PATH` | Full path of another `codex` |
 | `CODEX_HOME` | `~/.codex` | Passed on, for a login kept in another folder |
 | `PI_CODEX_ACP_ENABLED` | `true` | Same as the `codex_acp_enabled` setting |
+| `PI_CODEX_ACP_LONG_CONTEXT` | `false` | Same as the `codex_acp_long_context` setting |
 | `PI_LOG_CODEX_ACP` | `info` | Level of `~/.pi/logs/codex-acp/` (`debug`, `info`, `warn`, `error`, `off`) |
 
 ## Limits

@@ -477,6 +477,18 @@ See [Vertex Claude Provider](vertex-claude-provider.html) for details.
 }
 ```
 
+### `codex_acp_long_context`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `codex_acp_long_context` | boolean | `false` | `PI_CODEX_ACP_LONG_CONTEXT` | Uses the largest context window a ChatGPT plan allows for the `codex-acp` models, about 828K tokens. | `false` keeps Codex's own default, 272K for most models. Input above 272K tokens is priced higher. Takes effect after `/reload`. See [Codex Provider](codex-acp-provider.html#context-window). |
+
+```json
+{
+  "codex_acp_long_context": true
+}
+```
+
 ### Model tiers
 
 List your models once, by what the work needs, instead of setting a model for every agent.

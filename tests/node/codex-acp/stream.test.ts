@@ -4,6 +4,7 @@ import {
   type Api, type AssistantMessage, type AssistantMessageEvent, isContextOverflow, type Message, type Model, type SimpleStreamOptions, type Tool,
 } from "@earendil-works/pi-ai";
 import { AppServer } from "../../../extensions/codex-acp/app-server.js";
+import { LONG_CONTEXT_WINDOW } from "../../../extensions/codex-acp/models.js";
 import { CodexSessions } from "../../../extensions/codex-acp/stream.js";
 import { isTransientPreStreamError } from "../../../extensions/providers/backup-failover.js";
 import { createFakeCodex, type Reply } from "./fake-codex.js";
@@ -61,6 +62,13 @@ describe("one answer", () => {
     const pi = setup([{ thinking: ["hm"], text: "hello" }]);
     await pi.send([user("hi")]);
     assert.deepEqual(pi.events.map((event) => event.type), ["start", "thinking_start", "thinking_delta", "thinking_end", "text_start", "text_delta", "text_end", "done"]);
+  });
+
+  it("asks Codex for the long context only for a model that offers it", async () => {
+    const pi = setup([]);
+    await pi.send([user("hi")]);
+    await pi.request([system([]), user("hi")], { sessionId: "s2" }, { ...model, contextWindow: LONG_CONTEXT_WINDOW });
+    assert.deepEqual(pi.threads.map(({ start }) => start.config), [undefined, { model_context_window: 872_000 }]);
   });
 
   it("starts a thread with Pi's prompt and tools and nothing of Codex", async () => {
