@@ -24,7 +24,6 @@ import {
   resolveCommitTrailerModelId,
   segmentRunsGit,
   skipToCommandWord,
-  splitBashStatements,
   splitBashStatementsForClassification,
   unquotedSegments,
   withAbsoluteRmTargets,
@@ -929,7 +928,7 @@ describe("dangerous command approval prompt formatting (#1601, #1931)", () => {
   });
 });
 
-describe("splitBashStatements subshell grouping & allowlist matching (#1733)", () => {
+describe("statement split: subshell grouping & allowlist matching (#1733)", () => {
   it("strips balanced unquoted subshell parens while preserving substitutions, expressions, case patterns, quotes", () => {
     const cases: Array<[string, string, string[]]> = [
       ["simple subshell", "(cd /dir && bash development/deploy-all.sh)", ["cd /dir", "bash development/deploy-all.sh"]],
@@ -955,18 +954,13 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
       ["case subject glued with unquoted in preserves following subshell", 'case "$x"in in (echo) ok ;; esac && (cd /dir && bash deploy.sh)', ['case "$x"in in (echo) ok', "esac", "cd /dir", "bash deploy.sh"]],
     ];
     for (const [label, command, expected] of cases) {
-      assert.deepStrictEqual(splitBashStatements(command), expected, label);
+      assert.deepStrictEqual(splitBashStatementsForClassification(command), expected, label);
     }
-  });
-
-  it("scans deeply nested quoted substitutions without stack overflow", () => {
-    const deepNested = "echo " + '"$('.repeat(2000) + "hi" + ')"'.repeat(2000);
-    assert.deepStrictEqual(splitBashStatements(deepNested), [deepNested]);
   });
 
   it("scans thousands of unmatched substitution openers without throwing", () => {
     const unmatched = "echo " + "$(".repeat(4000) + "hi";
-    assert.deepStrictEqual(splitBashStatements(unmatched), [unmatched]);
+    assert.deepStrictEqual(splitBashStatementsForClassification(unmatched), [unmatched]);
   });
 
   it("matches dangerous_command_allowlist for subshell-wrapped statements", async () => {

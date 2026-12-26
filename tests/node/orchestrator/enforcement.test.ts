@@ -67,7 +67,7 @@ import {
   segmentRunsGit,
   setTrackedVerdictTtlForTests,
   setUvAvailable,
-  splitBashStatements,
+  splitBashStatementsForClassification,
   stripHeredocBodies,
   stripQuotedSpans,
   stripUnquotedShellComments,
@@ -288,18 +288,18 @@ describe("shell parsing & read-only / bare-shell detection", () => {
     for (const cmd of notReadOnly) assert.equal(isReadOnlyStatement(cmd), false, `expected NOT read-only: ${cmd}`);
   });
 
-  it("splitBashStatements isolates background & while preserving &&, heredoc stripping, and fd redirects", () => {
+  it("statement split isolates background & while preserving &&, heredoc stripping, and fd redirects", () => {
     assert.deepStrictEqual(
-      splitBashStatements('command echo ok & rm -rf "$HOME/project"'),
+      splitBashStatementsForClassification('command echo ok & rm -rf "$HOME/project"'),
       ["command echo ok", 'rm -rf "$HOME/project"'],
     );
-    assert.deepStrictEqual(splitBashStatements("echo a && echo b"), ["echo a", "echo b"]);
-    assert.deepStrictEqual(splitBashStatements("echo a; echo b"), ["echo a", "echo b"]);
-    assert.deepStrictEqual(splitBashStatements("cat f | head -3"), ["cat f", "head -3"]);
-    assert.deepStrictEqual(splitBashStatements("cat << 'EOF'\nrm -rf /\nEOF\necho done"), ["cat", "echo done"]);
-    assert.deepStrictEqual(splitBashStatements("cat script | 2>&1 sh"), ["cat script", "2>&1 sh"]);
-    assert.deepStrictEqual(splitBashStatements("grep foo file >&2"), ["grep foo file >&2"]);
-    assert.ok(splitBashStatements("cat script | 2>&1 sh").some((s) => DANGEROUS.some((p) => p.test(s))));
+    assert.deepStrictEqual(splitBashStatementsForClassification("echo a && echo b"), ["echo a", "echo b"]);
+    assert.deepStrictEqual(splitBashStatementsForClassification("echo a; echo b"), ["echo a", "echo b"]);
+    assert.deepStrictEqual(splitBashStatementsForClassification("cat f | head -3"), ["cat f", "head -3"]);
+    assert.deepStrictEqual(splitBashStatementsForClassification("cat << 'EOF'\nrm -rf /\nEOF\necho done"), ["cat", "echo done"]);
+    assert.deepStrictEqual(splitBashStatementsForClassification("cat script | 2>&1 sh"), ["cat script", "2>&1 sh"]);
+    assert.deepStrictEqual(splitBashStatementsForClassification("grep foo file >&2"), ["grep foo file >&2"]);
+    assert.ok(splitBashStatementsForClassification("cat script | 2>&1 sh").some((s) => DANGEROUS.some((p) => p.test(s))));
   });
 
   it("DANGEROUS bare-shell pattern anchors to command position behind wrappers, redirects, and keywords", () => {
@@ -378,7 +378,7 @@ describe("shell parsing & read-only / bare-shell detection", () => {
     ]) {
       assert.equal(isNoexecSyntaxCheck(cmd), false, cmd);
     }
-    assert.equal(splitBashStatements("bash -n a.sh && bash b.sh").filter((st) => !isNoexecSyntaxCheck(st)).length, 1);
+    assert.equal(splitBashStatementsForClassification("bash -n a.sh && bash b.sh").filter((st) => !isNoexecSyntaxCheck(st)).length, 1);
   });
 });
 
