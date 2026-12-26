@@ -593,6 +593,7 @@ export function executableText(cmd: string, depth = 0, mode: ScanMode = "full"):
   const keepLiterals = mode === "full" || mode === "words";
   const keepSubstitutions = mode !== "literal-body";
   let out = "";
+  let nested = "";
   const pendingHeredocs: { delim: string; expand: boolean; stripTabs: boolean }[] = [];
   const add = (s: string) => { out += s; };
   let substitutions = 0;
@@ -768,6 +769,8 @@ export function executableText(cmd: string, depth = 0, mode: ScanMode = "full"):
         // spaces still reaches the directory walker as one argument.
         const isDirArg = /(?:\bcd|\bpushd|\bchdir|-[CD])$/.test(out.trimEnd());
         add(isDirArg ? `"${content}"` : executableText(content, depth + 1, "full"));
+        // What a directory argument substitutes runs too. It goes last, so the command around it stays one segment.
+        if (isDirArg && keepSubstitutions && /\$\(|`/.test(content)) nested += `\n(${executableText(content, depth + 1, "body")})`;
       } else if (keepSubstitutions) {
         // Only the substitutions inside a double-quoted span execute.
         substitutions++;
@@ -782,7 +785,7 @@ export function executableText(cmd: string, depth = 0, mode: ScanMode = "full"):
     if (keepLiterals) add(ch);
   }
   enfLog.debug("shell_scan", "depth", depth, "mode", mode, "heredocs", heredocs, "substitutions", substitutions, "continuations", continuations, "comments", comments, "here_strings", hereStrings);
-  return out;
+  return out + nested;
 }
 
 /**

@@ -678,6 +678,13 @@ describe("conflict-resolution guard", () => {
     }
   });
 
+  it("classifies a substitution inside a quoted directory argument", () => {
+    for (const command of ['echo -D "$(git add a.txt)"', 'git -C "$(git add a.txt)" status', 'cd "`git add a.txt`"']) {
+      assert.equal(isConflictResolutionCommand(command), true, command);
+    }
+    assert.equal(isConflictResolutionCommand('git -C "$(git rev-parse --show-toplevel)" status'), false);
+  });
+
   it("keeps a quoted git -C value parseable", () => {
     assert.equal(isConflictResolutionCommand('git -C "repo" add a.txt'), true);
   });
