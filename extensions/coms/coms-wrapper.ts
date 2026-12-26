@@ -1665,23 +1665,35 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         }
     };
 
-    /** Peers that start by themselves when the image is built, by project and name. */
-    const waitingForImage = new Map<string, PeerSpawnParams>();
+    /** Peers that start by themselves when the image is built, by project and name. An entry stays until its start is over, so it can be cancelled. */
+    const waitingForImage = new Map<string, { params: PeerSpawnParams; cancel: AbortController; starting: boolean }>();
+
+    const waitForImage = (params: PeerSpawnParams): void => {
+        const key = peerKey(params);
+        waitingForImage.get(key)?.cancel.abort();
+        const cancel = new AbortController();
+        waitingForImage.set(key, { params: { ...params, signal: cancel.signal }, cancel, starting: false });
+    };
+
+    const cancelWaitingPeers = (matches: (peer: PeerSpawnParams) => boolean = () => true): PeerSpawnParams[] => {
+        const cancelled = [...waitingForImage].filter(([, { params }]) => matches(params));
+        for (const [key, { cancel }] of cancelled) {
+            cancel.abort();
+            waitingForImage.delete(key);
+        }
+        return cancelled.map(([, { params }]) => params);
+    };
 
     const startPeersWaitingForImage = async (build: { state: string; error?: string | null; logPath?: string }): Promise<void> => {
-        const waiting = [...waitingForImage.values()];
-        waitingForImage.clear();
-        for (const params of waiting) {
-            const failed = (reason: string) => reportPeerProblem(`Peer "${params.cname}" was not started: ${reason}`);
-            if (build.state !== "ready") {
-                failed(`the Podman peer image could not be built${build.error ? ` (${build.error})` : ""}. Log: ${build.logPath}`);
-                continue;
-            }
-            const result = await spawnSupervisedPeer(params);
-            if (!result.ok || result.building) {
-                waitingForImage.delete(peerKey(params));
-                failed(result.message);
-            }
+        for (const [key, entry] of [...waitingForImage]) {
+            if (entry.starting || entry.cancel.signal.aborted) continue;
+            entry.starting = true;
+            const result = build.state === "ready"
+                ? await spawnSupervisedPeer(entry.params)
+                : { ok: false, message: `the Podman peer image could not be built${build.error ? ` (${build.error})` : ""}. Log: ${build.logPath}` };
+            // When this peer needs yet another image, it has a new entry by now.
+            if (waitingForImage.get(key) === entry) waitingForImage.delete(key);
+            if (!result.ok && !entry.cancel.signal.aborted) reportPeerProblem(`Peer "${entry.params.cname}" was not started: ${result.message}`);
         }
     };
 
@@ -2898,7 +2910,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         setWidgetShortcutActive("widget_coms_shortcut", false, onComsWidgetShortcut);
         const run = (async () => {
             clearPodmanBuildTimers();
-            waitingForImage.clear();
+            cancelWaitingPeers();
             peerSlotWaitlist.clear();
             if (settingsChangedUnsubscribe) {
                 try { settingsChangedUnsubscribe(); } catch { /* ignore */ }
@@ -5240,8 +5252,9 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 return { ok: false, pid: null, message: `coms peer spawn (podman): ${imgRes.error}` };
             }
             if (imgRes.action === "building") {
+                if (params.signal?.aborted) return cancelledBeforeLaunch();
                 releaseSpawnSlot();
-                waitingForImage.set(peerKey(params), { ...params, project: resolvedProject, cwd: resolvedCwd, signal: undefined });
+                waitForImage({ ...params, project: resolvedProject, cwd: resolvedCwd });
                 trackPodmanBuildProgress(liveCtx, imgRes.targetTag, imgRes.logPath);
                 log.info("coms_peer_spawn_podman_building", { cname: params.cname, targetTag: imgRes.targetTag, logPath: imgRes.logPath });
                 return {
@@ -5351,7 +5364,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             child.on("exit", () => {
                 releaseSpawnSlot();
                 if (clearPendingSpawn()) {
-                    log.warn("coms_peer_ended_before_joining", { cname: params.cname, project: resolvedProject });
+                    log.error("coms_peer_ended_before_joining", { cname: params.cname, project: resolvedProject });
                     reportPeerProblem(`Peer "${trimmedName}" ended before it joined. The reason is in ~/.pi/logs/coms-peers/${trimmedName}@${resolvedProject}.log`);
                 }
                 params.onSpawnFailure?.();
@@ -5406,15 +5419,14 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             skipKeys,
             logger: log,
         });
-        const cancelled = [...waitingForImage].filter(([, peer]) =>
-            params.all || (peer.cname?.trim() === params.name && (!params.project || peer.project === params.project)));
-        for (const [key] of cancelled) waitingForImage.delete(key);
+        const cancelled = cancelWaitingPeers((peer) =>
+            Boolean(params.all) || (peer.cname?.trim() === params.name && (!params.project || peer.project === params.project)));
         const ambiguous = plan.filter((entry) => entry.reason === "ambiguous");
         if (ambiguous.length > 1) {
             return { text: `"${params.name}" exists in ${ambiguous.map((e) => e.project).join(", ")} — pass project to choose.`, killed: 0, killedEntries: [] };
         }
         if (plan.length === 0 && cancelled.length > 0) {
-            return { text: `Cancelled the start of ${cancelled.map(([, peer]) => `"${peer.cname}"`).join(", ")}, which waited for the peer image.`, killed: 0, killedEntries: [] };
+            return { text: `Cancelled the start of ${cancelled.map((peer) => `"${peer.cname}"`).join(", ")}, which waited for the peer image.`, killed: 0, killedEntries: [] };
         }
         if (plan.length === 0) {
             return { text: params.name ? `No peer matches "${params.name}"${params.project ? ` in ${params.project}` : ""}.` : "Nothing to kill.", killed: 0, killedEntries: [] };
@@ -5422,8 +5434,11 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         for (const entry of plan.filter((e) => e.reason !== "supervisor" && e.reason !== "peer" && e.reason !== "remote")) {
             log.debug("coms_peer_kill_skipped", { name: entry.name, project: entry.project, reason: entry.reason });
         }
-        // A peer that is killed while it starts did not fail.
-        for (const entry of plan) runtime.clearPendingSpawnedPeer(entry.project, entry.name);
+        const markKilled = (entry: KillPlanEntry): void => {
+            // A peer that is killed while it starts did not fail.
+            runtime.clearPendingSpawnedPeer(entry.project, entry.name);
+            runtime.markPeerKilled({ name: entry.name, project: entry.project });
+        };
         const killed: string[] = [];
         const killedEntries: KillPlanEntry[] = [];
         const remoteKillPromises: Promise<void>[] = [];
@@ -5457,7 +5472,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     logger: log,
                 });
                 remoteKillPromises.push(remoteWork);
-                runtime.markPeerKilled({ name: entry.name, project: entry.project });
+                markKilled(entry);
                 killedEntries.push(entry);
                 killed.push(
                     entry.container
@@ -5478,7 +5493,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             const liveRow = rows.find((r) => r.name === entry.name && r.project === entry.project);
             if (liveRow) persistPeerSessionForRevive(liveRow);
             if (executePeerKillEntry(entry, options.killDeps)) {
-                runtime.markPeerKilled({ name: entry.name, project: entry.project });
+                markKilled(entry);
                 void releaseSpawnSlotOnHub({ name: entry.name, project: entry.project });
                 killedEntries.push(entry);
                 killed.push(entry.container ? `${entry.name}·${entry.project} (${entry.container})` : `${entry.name}·${entry.project}`);

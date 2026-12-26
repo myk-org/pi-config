@@ -62,6 +62,82 @@ function makeStoppedRow(overrides: Partial<RegistryRow>): RegistryRow {
   };
 }
 
+const okImageResolver = () => async () => ({
+  action: "run" as const,
+  imageTag: "localhost/pi-peer:abc123def456",
+  targetTag: "localhost/pi-peer:abc123def456",
+  usingFallback: false,
+  logPath: "/tmp/podman-build.log",
+});
+
+describe("peers that wait for the image", () => {
+  const settings: Record<string, unknown> = { coms_peer_sandbox: "podman", coms_max_concurrent_peers: 0 };
+  const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve)); };
+
+  function setUp(resolveImage: (ready: boolean) => Promise<"run" | "building">) {
+    const build = { state: "building", targetTag: null, logPath: "/tmp/b.log", error: undefined as string | undefined };
+    const children: EventEmitter[] = [];
+    const { pi, tools, messages } = makeFakePi();
+    registerComs(pi, {
+      comsDir: "/nowhere/coms", registerSignalHandlers: false,
+      readSetting: ((_cwd: string, key: string) => settings[key]) as any,
+      readBuildStatus: () => ({ ...build }) as any,
+      resolvePodmanImage: async () => ({ ...(await okImageResolver()()), action: await resolveImage(build.state === "ready") }) as any,
+      spawnProcess: (() => { children.push(Object.assign(new EventEmitter(), { pid: 1, unref: () => {} })); return children.at(-1); }) as any,
+    });
+    const call = async (tool: string, params: Record<string, unknown>) => (await tools.get(tool)!.execute("t", { project: "demo", ...params })).content[0]!.text;
+    return {
+      children, messages,
+      spawnPeer: (cname: string) => call("coms_peer_spawn", { cname, cwd: "/" }),
+      killPeer: (name: string) => call("coms_peer_kill", { name }),
+      buildStarts: () => { build.state = "building"; },
+      buildEnds: async (state: string, error?: string) => {
+        Object.assign(build, { state, error });
+        mock.timers.tick(5000);
+        await settle();
+      },
+    };
+  }
+
+  beforeEach(() => mock.timers.enable({ apis: ["setInterval"] }));
+  afterEach(() => mock.timers.reset());
+
+  it("start by themselves when it is ready, and what fails is reported", async () => {
+    const { children, messages, spawnPeer, killPeer, buildStarts, buildEnds } = setUp(async (ready) => (ready ? "run" : "building"));
+    assert.match(await spawnPeer("one"), /"one" starts by itself/);
+    await spawnPeer("one");
+    await spawnPeer("two");
+    assert.match(await killPeer("two"), /Cancelled the start of "two"/);
+    await buildEnds("ready");
+    assert.deepEqual([children.length, messages], [1, []]);
+    children[0]!.emit("exit", 0);
+    assert.match(messages[0]!, /"one" ended before it joined.*one@demo\.log/);
+
+    buildStarts();
+    await spawnPeer("three");
+    await buildEnds("error", "no space left");
+    assert.match(messages[1]!, /"three" was not started: .*no space left.*b\.log/);
+    assert.equal(children.length, 1);
+  });
+
+  it("can be cancelled until the last moment, and wait again when they need another image", async () => {
+    const answers: Array<(action: "run" | "building") => void> = [];
+    const { children, messages, spawnPeer, killPeer, buildEnds } = setUp(
+      (ready) => (ready ? new Promise((resolve) => answers.push(resolve)) : Promise.resolve("building")),
+    );
+    await spawnPeer("one");
+    await buildEnds("ready");
+    answers.shift()!("building");
+    await settle();
+    await buildEnds("ready"); // the other image
+    assert.equal(answers.length, 1);
+    assert.match(await killPeer("one"), /Cancelled the start of "one"/);
+    answers.shift()!("run");
+    await buildEnds("ready");
+    assert.deepEqual([children.length, messages], [0, []]);
+  });
+});
+
 describe("Podman sandbox sole-authority enforcement (#1569)", () => {
   let comsDir: string;
   let globalDir: string;
@@ -96,53 +172,6 @@ describe("Podman sandbox sole-authority enforcement (#1569)", () => {
     fs.writeFileSync(path.join(globalDir, "pi-config-settings.json"), JSON.stringify(obj));
     clearSettingsCache();
   }
-
-  const okImageResolver = () => async () => ({
-    action: "run" as const,
-    imageTag: "localhost/pi-peer:abc123def456",
-    targetTag: "localhost/pi-peer:abc123def456",
-    usingFallback: false,
-    logPath: "/tmp/podman-build.log",
-  });
-
-  it("starts a peer by itself when the image is ready, and reports what fails", async () => {
-    writeGlobalSettings({ coms_peer_sandbox: "podman" });
-    const build = { state: "building", targetTag: null, logPath: "/tmp/b.log", error: undefined as string | undefined };
-    const children: EventEmitter[] = [];
-    const { pi, tools, messages } = makeFakePi();
-    mock.timers.enable({ apis: ["setInterval"] });
-    try {
-      registerComs(pi, {
-        comsDir, wsHubUrl, registerSignalHandlers: false,
-        readBuildStatus: () => ({ ...build }) as any,
-        resolvePodmanImage: async () => ({ ...(await okImageResolver()()), ...(build.state === "ready" ? {} : { action: "building" as const, imageTag: null }) }) as any,
-        spawnProcess: (() => { children.push(Object.assign(new EventEmitter(), { pid: 1, unref: () => {} })); return children.at(-1); }) as any,
-      });
-      const spawnPeer = async (cname: string) => (await tools.get("coms_peer_spawn")!.execute("t", { cname, project: "demo", cwd: repoDir })).content[0]!.text;
-      const buildEnds = (state: string, error?: string) => {
-        Object.assign(build, { state, error });
-        mock.timers.tick(5000);
-      };
-
-      assert.match(await spawnPeer("one"), /"one" starts by itself/);
-      await spawnPeer("one");
-      await spawnPeer("two");
-      assert.match((await tools.get("coms_peer_kill")!.execute("t", { name: "two", project: "demo" })).content[0]!.text, /Cancelled the start of "two"/);
-      buildEnds("ready");
-      while (children.length === 0) await new Promise((resolve) => setImmediate(resolve));
-      assert.deepEqual([children.length, messages], [1, []]);
-      children[0]!.emit("exit", 0);
-      assert.match(messages[0]!, /"one" ended before it joined.*one@demo\.log/);
-
-      build.state = "building";
-      await spawnPeer("three");
-      buildEnds("error", "no space left");
-      assert.match(messages[1]!, /"three" was not started: .*no space left.*b\.log/);
-      assert.equal(children.length, 1);
-    } finally {
-      mock.timers.reset();
-    }
-  });
 
   it("omits sandbox param and ignores caller sandbox overrides under global podman, env podman, and global off", async () => {
     const spawned: string[][] = [];
