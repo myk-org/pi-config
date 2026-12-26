@@ -1258,3 +1258,25 @@ def test_discriminator_outranks_plain_line_rule() -> None:
     replied: dict[str, Any] = {e["body"]: e["reply"] for e in data["qodo"]}
     assert replied["Race: writer finishes before flush"] == "targeted reply"
     assert replied["Missing validation on input"] == "plain reply"
+
+
+def test_numbers_answer_findings_with_their_own_status(tmp_path: Path) -> None:
+    data = _sample_data()
+    data["coderabbit"].append(_entry(path="src/a.py", line=10, body="Other point on the same line", priority="LOW"))
+    # Numbers as shown: 1-2 the thread and its sticky twin, 3 the skipped one, 4 b.py, 5-6 CodeRabbit (HIGH first).
+    rules = parse_replies_file(_replies_file(tmp_path, ["1|Fixed in abc1234", "4-5 not_addressed|Next release"]))
+    with pytest.raises(AddressError, match="3: already answered or skipped"):
+        apply_replies(data, parse_replies_file(_replies_file(tmp_path, ["3|x"])), "addressed")
+    with pytest.raises(AddressError, match="9: there is no finding"):
+        apply_replies(data, parse_replies_file(_replies_file(tmp_path, ["1,9|x"])), "addressed")
+    assert not any(e["reply"] for e in data["qodo"]), "a wrong number must not answer the others"
+    data["qodo"][2]["type"] = None
+    apply_replies(data, rules, "addressed")
+    assert [e["status"] for e in data["qodo"]] == ["addressed", "addressed", "not_addressed", "pending"]
+    assert [e["status"] for e in data["coderabbit"]] == ["not_addressed", "pending"]
+
+
+@pytest.mark.parametrize("line", ["1 done|x", "5-2|x", "1-99999999999|x"])
+def test_wrong_number_rules_are_rejected(tmp_path: Path, line: str) -> None:
+    with pytest.raises(RepliesFileError):
+        parse_replies_file(_replies_file(tmp_path, [line]))

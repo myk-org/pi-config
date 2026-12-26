@@ -36,17 +36,26 @@ def _place(item: dict[str, Any]) -> tuple[str, str]:
     return _cell(item.get("path") or path), _cell(item.get("line") or lines.rstrip("]"))
 
 
+def numbered_items(reviews: dict[str, Any]) -> list[tuple[int, str, dict[str, Any]]]:
+    """Every fetched item with its number and source. The order depends on nothing that answering changes."""
+    items = [
+        (source, item)
+        for source in SOURCES
+        for item in sorted(reviews.get(source) or [], key=lambda c: _PRIORITY_ORDER.get(c.get("priority") or "", 3))
+    ]
+    return [(number, source, item) for number, (source, item) in enumerate(items, 1)]
+
+
 def items_tables(reviews: dict[str, Any]) -> str:
     """Every fetched item, one table per source, with one number sequence for the user's choices."""
     parts: list[str] = []
-    number = 0
+    numbered = numbered_items(reviews)
     for source in SOURCES:
-        items = sorted(reviews.get(source) or [], key=lambda c: _PRIORITY_ORDER.get(c.get("priority") or "", 3))
+        items = [(number, item) for number, item_source, item in numbered if item_source == source]
         if not items:
             continue
         rows = []
-        for item in items:
-            number += 1
+        for number, item in items:
             status = "Pending"
             if item.get("is_auto_skipped"):
                 reason = item.get("skip_reason") or item.get("reply")
@@ -59,7 +68,7 @@ def items_tables(reviews: dict[str, Any]) -> str:
                 _title(item),
                 _cell(status),
             ])
-        skipped = sum(bool(c.get("is_auto_skipped")) for c in items)
+        skipped = sum(bool(c.get("is_auto_skipped")) for _, c in items)
         parts += [
             f"## Review Items: {source} ({len(items)} total, {skipped} auto-skipped)",
             _table(["#", "Priority", "File", "Line", "Summary", "Status"], rows),

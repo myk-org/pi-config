@@ -145,7 +145,7 @@ uvx myk-pi-tools@latest reviews fetch --output-dir .pi/tmp/
 **Return value / effect**
 
 - Writes `<output-dir>/pr-<number>-reviews.json`.
-- Prints the full normalized JSON payload to stdout.
+- Prints the full normalized JSON payload to stdout; with `--brief`, the path of the file and the numbered tables of `reviews items`.
 - Output JSON contains `metadata`, `human`, `qodo`, and `coderabbit` arrays.
 
 ### `reviews address`
@@ -155,7 +155,7 @@ Applies reply/status updates to a fetched reviews JSON, then posts and stores it
 | Parameter / Option | Type | Default | Description |
 |---|---|---|---|
 | `--json` | String | newest `pr-*-reviews.json` in `.pi/tmp/` | Reviews JSON path. |
-| `--replies` | String | `None` | Mapping file: `<path>:<line>|<reply>` lines; a `*` line matches all pending findings. |
+| `--replies` | String | `None` | Mapping file, or `-` for stdin: `<numbers> [status]|<reply>` lines with the numbers of `reviews show` (like `1,3-5 skipped|…`), `<path>:<line>|<reply>` lines, or a `*` line for all pending findings. |
 | `--set` | Choice | `addressed` | Target status for matched findings: `addressed`, `skipped`, `not_addressed`, or `failed`. |
 
 ```bash
@@ -197,7 +197,7 @@ uvx myk-pi-tools@latest reviews poll --source qodo --output-dir .pi/tmp/
   - approval is detected, or
   - actionable comments are available, or
   - `--exit-on-rate-limit` is set and `coderabbit` is rate-limited (with zero actionable comments).
-- Updates `<output-dir>/pr-<number>-reviews.json`.
+- Writes `<output-dir>/poll-<source>/pr-<number>-reviews.json`, so two polls do not overwrite each other. With `--brief` the file has only the findings of that source.
 - Prints a JSON object to stdout with review data and an `approved` flag when it returns (or `{"approved":false,"rate_limited":true,"source":"coderabbit","wait_seconds":...,"pr_number":...,"owner_repo":...}` on `--exit-on-rate-limit`).
 - For `coderabbit`, handles rate-limit and paused-review recovery internally unless `--exit-on-rate-limit` is set.
 - For `qodo`, retries stuck reviews and may request sticky-comment re-evaluation before returning.
@@ -262,13 +262,14 @@ uvx myk-pi-tools@latest reviews pending-update .pi/tmp/pr-owner-repo-123-pending
 - If both `--submit` and JSON metadata `submit_action` are present, submits the review with `COMMENT`, `APPROVE`, or `REQUEST_CHANGES`.
 - Exits with an error if required `node_id` values cannot be resolved.
 
-### `reviews items`, `reviews outcome`, `reviews waiver`
+### `reviews items`, `reviews show`, `reviews outcome`, `reviews waiver`
 
 Used by `/review-handler`, so the model does not write tables or check GitHub states itself.
 
 | Command | Prints |
 |---|---|
 | `reviews items <json>` | Markdown tables of every item that `reviews fetch` stored in the file, numbered over all sources |
+| `reviews show <json>` | Every finding that still needs an answer in full, once, with the number that `reviews address` takes |
 | `reviews outcome <pr>` | Findings of a PR that were answered without a code change, and the ones still open, from the review database |
 | `reviews waiver [url] --output-dir <dir>` | JSON: whether the loop may end without a rate-limited CodeRabbit (`waive`), what to do `next`, and the `failed` checks |
 

@@ -10,6 +10,7 @@ no raw JSON dump).
 
 Mapping file format (one rule per line; blank lines and '#' comments ignored):
 
+    <numbers> [status]|<reply>   # the numbers `reviews items` and `reviews show` give, like `1,3-5 skipped`
     <path>:<line>|<reply text>   # matches findings whose line span contains <line>
     *|<reply text>               # matches every pending finding
 
@@ -30,6 +31,7 @@ from typing import Any
 from myk_pi_tools.logger import create_logger
 from myk_pi_tools.reviews.constants import BODY_EMBEDDED_COMMENT_TYPES, QODO_STICKY_TYPES, QODO_TYPE_MAP
 from myk_pi_tools.reviews.status import extract_summary
+from myk_pi_tools.reviews.tables import numbered_items
 from myk_pi_tools.utils import atomic_write_json
 
 log = create_logger(__name__)
@@ -38,6 +40,8 @@ SOURCES = ("human", "qodo", "coderabbit")
 # Same output dir convention the review loop uses (PROJECT_TMP_DIR = <cwd>/.pi/tmp)
 DEFAULT_TMP_DIR = Path(".pi") / "tmp"
 REVIEWS_GLOB = "pr-*-reviews.json"
+REPLY_STATUSES = ("addressed", "skipped", "not_addressed", "failed")
+_NUMBERS_RE = re.compile(r"(\d+(?:-\d+)?(?:\s*,\s*\d+(?:-\d+)?)*)(?:\s+(\w+))?")
 
 
 class RepliesFileError(ValueError):
@@ -62,7 +66,9 @@ def eprint(msg: str) -> None:
 def find_default_json(base_dir: Path | None = None) -> Path | None:
     """Return the newest pr-*-reviews.json in the output dir, or None."""
     directory = Path(base_dir) if base_dir else DEFAULT_TMP_DIR
-    candidates = [p for p in directory.glob(REVIEWS_GLOB) if p.is_file()]
+    candidates = [
+        p for pattern in (REVIEWS_GLOB, f"poll-*/{REVIEWS_GLOB}") for p in directory.glob(pattern) if p.is_file()
+    ]
     if not candidates:
         log.info("No %s found in %s", REVIEWS_GLOB, directory)
         return None
@@ -71,12 +77,32 @@ def find_default_json(base_dir: Path | None = None) -> Path | None:
     return newest
 
 
+def _numbers_rule(target: str, reply: str) -> dict[str, Any] | None:
+    """The rule for a target like ``1,3-5 skipped``, or None when the target has another form."""
+    match = _NUMBERS_RE.fullmatch(target)
+    if not match:
+        return None
+    numbers: list[int] = []
+    for part in match[1].split(","):
+        first, _, last = part.strip().partition("-")
+        # Findings are counted in dozens; a long range is a typing error, not a request for a huge list.
+        if int(last or first) < int(first) or int(last or first) > 9999:
+            raise RepliesFileError(f"invalid number or range {part.strip()!r}")
+        numbers.extend(range(int(first), int(last or first) + 1))
+    if match[2] and match[2] not in REPLY_STATUSES:
+        raise RepliesFileError(f"unknown status {match[2]!r}, expected one of {', '.join(REPLY_STATUSES)}")
+    return {"path": None, "line": None, "numbers": numbers, "status": match[2], "reply": reply}
+
+
 def parse_replies_file(path: Path) -> list[dict[str, Any]]:
-    """Parse a replies mapping file into rules.
+    """Parse a replies mapping file (``-`` for stdin) into rules.
 
     Each rule is ``{"path": str | None, "line": int | None, "reply": str,
     "disc": str | None, "file_wildcard": bool}``:
 
+    - ``<numbers> [status]|<reply>`` — the findings with these numbers in
+      ``reviews items`` / ``reviews show`` (``numbers`` in the rule), with
+      a status of their own instead of ``--set``.
     - ``*|<reply>`` — global wildcard, matches every pending finding.
     - ``<path>:*|<reply>`` — per-file wildcard, same reply for every
       finding in that file (never flagged ambiguous — it is intentionally
@@ -92,7 +118,8 @@ def parse_replies_file(path: Path) -> list[dict[str, Any]]:
         RepliesFileError: on a malformed line or an empty file.
     """
     rules: list[dict[str, Any]] = []
-    for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    text = sys.stdin.read() if str(path) == "-" else path.read_text(encoding="utf-8")
+    for lineno, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -102,6 +129,13 @@ def parse_replies_file(path: Path) -> list[dict[str, Any]]:
             raise RepliesFileError(f"{path}:{lineno}: expected '<path>:<line>|<reply>' or '*|<reply>', got: {line!r}")
         if target == "*":
             rules.append({"path": None, "line": None, "reply": reply})
+            continue
+        try:
+            by_number = _numbers_rule(target, reply)
+        except RepliesFileError as exc:
+            raise RepliesFileError(f"{path}:{lineno}: {exc}") from None
+        if by_number:
+            rules.append(by_number)
             continue
         # Strip the discriminator BEFORE splitting path/line (Qodo 7e63c710):
         # fragments copied from titles often contain colons ("Prefix: detail"),
@@ -322,7 +356,7 @@ def _contested_sticky_ids(entries: list[dict[str, Any]]) -> set[int]:
     return contested
 
 
-def _is_addressable(entry: dict[str, Any]) -> bool:
+def is_addressable(entry: dict[str, Any]) -> bool:
     """Entry can be (re)addressed: never auto-skipped, never posted.
 
     Status is deliberately not checked: entries whose status/reply was
@@ -397,14 +431,17 @@ def _needs_resolve_retry(source: str, entry: dict[str, Any]) -> bool:
 
 
 def _rule_matches(rule: dict[str, Any], entry: dict[str, Any], own_line_only: bool = False) -> bool:
-    """A global wildcard matches everything; a per-file wildcard matches
+    """A rule with numbers matches the findings that have them;
+    a global wildcard matches everything; a per-file wildcard matches
     every finding in its file; a specific rule matches the entry's line
     span — or only the entry's reported line for a contested sticky or a
     finding whose span contains another finding's span. A discriminator
     (``~fragment``) additionally requires the fragment in the entry's body,
     so co-located findings can be targeted singly (issue #945).
     """
-    if rule["path"] is None:
+    if rule.get("numbers"):
+        matches = id(entry) in rule["entry_ids"]
+    elif rule["path"] is None:
         matches = True
     elif entry.get("path") != rule["path"]:
         matches = False
@@ -485,6 +522,20 @@ def _sticky_status_error(entry: dict[str, Any], status: str, reply: str) -> str 
     )
 
 
+def _groups(data: dict[str, Any]) -> list[list[dict[str, Any]]]:
+    """Entries that share source, path, finding type and title."""
+    groups: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
+    for source in SOURCES:
+        for entry in data.get(source) or []:
+            groups.setdefault(_dedupe_key(source, entry), []).append(entry)
+    return list(groups.values())
+
+
+def finding_clusters(data: dict[str, Any]) -> list[list[dict[str, Any]]]:
+    """The findings: each a list of its records (a thread and its sticky twin are one finding)."""
+    return [cluster for entries in _groups(data) for cluster in _line_clusters(entries)]
+
+
 def apply_replies(
     data: dict[str, Any],
     rules: list[dict[str, Any]] | None,
@@ -512,10 +563,18 @@ def apply_replies(
             finding location, or the target status is invalid for a matched
             Qodo sticky finding. Nothing is modified in that case.
     """
-    groups: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
-    for source in SOURCES:
-        for entry in data.get(source, []):
-            groups.setdefault(_dedupe_key(source, entry), []).append(entry)
+    errors: list[str] = []
+    numbered = {number: entry for number, _, entry in numbered_items(data)}
+    for rule in rules or []:
+        if rule.get("numbers"):
+            unknown = [n for n in rule["numbers"] if n not in numbered]
+            rule["entry_ids"] = {id(numbered[n]) for n in rule["numbers"] if n in numbered}
+            errors.extend(f"{n}: there is no finding with this number" for n in unknown)
+            errors.extend(
+                f"{n}: already answered or skipped, nothing to post"
+                for n in rule["numbers"]
+                if n in numbered and not numbered[n].get("posted_at") and not is_addressable(numbered[n])
+            )
 
     # Build every cluster up front: the nested-span pass needs all findings
     # of a file ACROSS identity groups (different titles), not just one
@@ -523,32 +582,31 @@ def apply_replies(
     # collected alongside.
     all_clusters: list[list[dict[str, Any]]] = []
     own_line_ids: set[int] = set()
-    for entries in groups.values():
+    for entries in _groups(data):
         own_line_ids |= _contested_sticky_ids(entries)
         all_clusters.extend(_line_clusters(entries))
     own_line_ids |= _contained_cluster_entry_ids(all_clusters)
 
     # Plan every update first; mutate only after all checks pass so a
     # validation failure leaves the JSON completely unchanged.
-    plan: list[tuple[list[dict[str, Any]], str]] = []  # (entries, effective reply)
-    errors: list[str] = []
+    plan: list[tuple[list[dict[str, Any]], str, str]] = []  # (entries, effective reply, status)
     rule_cluster_count: dict[int, tuple[dict[str, Any], int]] = {}  # rule index -> (rule, matched clusters)
 
     for cluster in all_clusters:
         if rules is None:
-            applicable = [e for e in cluster if e.get("status", "pending") == "pending" and _is_addressable(e)]
+            applicable = [e for e in cluster if e.get("status", "pending") == "pending" and is_addressable(e)]
             if not applicable:
                 continue
             # The reply may live on a non-pending unposted sibling (a
             # previous run saved it but failed to post): source it from
             # every addressable member, not just the pending ones.
-            group_reply = next((str(e["reply"]) for e in cluster if _is_addressable(e) and e.get("reply")), "")
+            group_reply = next((str(e["reply"]) for e in cluster if is_addressable(e) and e.get("reply")), "")
             if not group_reply:
                 continue
-            plan.append((applicable, group_reply))
+            plan.append((applicable, group_reply, set_status))
             continue
 
-        applicable = [e for e in cluster if _is_addressable(e)]
+        applicable = [e for e in cluster if is_addressable(e)]
         if not applicable:
             continue
         # Match against the cluster's members (the pair is one finding)
@@ -563,7 +621,7 @@ def apply_replies(
         ]
         if not matched:
             continue
-        # Most specific rule wins (line+discriminator > exact line >
+        # Most specific rule wins (number > line+discriminator > exact line >
         # per-file wildcard > global wildcard); among equals, the last
         # matching rule in file order wins. A discriminator rule outranks
         # a plain line rule (Qodo 2529b6ce): two findings sharing a line
@@ -573,6 +631,8 @@ def apply_replies(
         # the ambiguity check.
 
         def _rank(r: dict[str, Any]) -> int:
+            if r.get("numbers"):
+                return 4
             if r["path"] is None:
                 return 0
             if r.get("line") is None:
@@ -583,7 +643,7 @@ def apply_replies(
         if rule.get("line") is not None:
             count = rule_cluster_count.get(rule_idx, (rule, 0))[1]
             rule_cluster_count[rule_idx] = (rule, count + 1)
-        plan.append((applicable, rule["reply"]))
+        plan.append((applicable, rule["reply"], rule.get("status") or set_status))
 
     for rule, count in rule_cluster_count.values():
         if count > 1:
@@ -596,22 +656,22 @@ def apply_replies(
                 "'*|<reply>' (everything); or narrow the span by editing line/end_line in the "
                 "reviews JSON (matching only — posting is unaffected)"
             )
-    for applicable, reply in plan:
+    for applicable, reply, status in plan:
         for entry in applicable:
-            err = _sticky_status_error(entry, set_status, reply)
+            err = _sticky_status_error(entry, status, reply)
             if err:
                 errors.append(err)
     if errors:
         log.warning("address validation failed with %d error(s)", len(errors))
         raise AddressError("\n  " + "\n  ".join(errors))
 
-    for applicable, reply in plan:
+    for applicable, reply, status in plan:
         for entry in applicable:
             entry["reply"] = reply
-            entry["status"] = set_status
+            entry["status"] = status
 
-    log.info("Applied status '%s' to %d finding cluster(s)", set_status, len(plan))
-    return [applicable for applicable, _ in plan]
+    log.info("Applied replies to %d finding cluster(s) (default status '%s')", len(plan), set_status)
+    return [applicable for applicable, _, _ in plan]
 
 
 def format_digest_line(entry: dict[str, Any]) -> str:

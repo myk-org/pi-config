@@ -63,6 +63,9 @@ _PUSHBACK_KEYWORDS = re.compile(
 )
 
 
+_SOURCES = ("human", "qodo", "coderabbit")
+
+
 def _load_reviews_data(pr_number: str, output_dir: str, data: dict[str, Any] | None = None) -> dict[str, Any] | None:
     """Return ``data`` when supplied, else read ``pr-<pr_number>-reviews.json`` from disk."""
     if data is not None:
@@ -77,15 +80,22 @@ def _load_reviews_data(pr_number: str, output_dir: str, data: dict[str, Any] | N
         return None
 
 
-def _print_result(result: dict[str, Any], *, brief: bool) -> None:
-    """Print the poll result: all of it, or only what a caller needs to decide what to do next."""
+def _print_result(result: dict[str, Any], *, source: str, brief: bool) -> None:
+    """Print the poll result: all of it, or only what a caller needs to decide what to do next.
+
+    The file of a brief result has only the findings of ``source``: the poll of the other reviewer reports its own,
+    and open comments of people do not keep the answered findings from being stored.
+    """
     if brief:
+        json_path = result.get("metadata", {}).get("json_path")
+        if json_path:
+            others: dict[str, list[Any]] = {key: [] for key in _SOURCES if key != source}
+            atomic_write_json(Path(json_path), {**result, **others}, indent=2)
         result = {
             "approved": result.get("approved"),
             "json_path": result.get("metadata", {}).get("json_path"),
             "actionable": {
-                source: sum(not c.get("is_auto_skipped") for c in result.get(source, []))
-                for source in ("human", "qodo", "coderabbit")
+                source: sum(not c.get("is_auto_skipped") for c in result.get(source, [])) for source in _SOURCES
             },
             **{key: result[key] for key in ("qodo_cli_state", "qodo_cleanup_response") if result.get(key)},
         }
@@ -112,19 +122,17 @@ def _print_poll_summary(pr_number: str, output_dir: str, data: dict[str, Any] | 
     log.debug("[poll] Summary: %d total, %d new, %d auto-skipped", total, new, skipped)
 
 
-def _has_actionable_comments(pr_number: str, output_dir: str, data: dict[str, Any] | None = None) -> bool:
-    """Check if the fetched reviews JSON has any actionable (non-auto-skipped) comments."""
+def _has_actionable_coderabbit_comments(pr_number: str, output_dir: str, data: dict[str, Any] | None = None) -> bool:
+    """Check if the fetched reviews have actionable (non-auto-skipped) CodeRabbit comments.
+
+    Only its own: the poll would otherwise end at once, again and again, for a comment of someone else.
+    """
     loaded = _load_reviews_data(pr_number, output_dir, data)
     if loaded is None:
         # Can't determine — assume actionable to be safe
         return True
 
-    for source in ("human", "qodo", "coderabbit"):
-        for comment in loaded.get(source, []):
-            if not comment.get("is_auto_skipped"):
-                return True
-
-    return False
+    return any(not comment.get("is_auto_skipped") for comment in loaded.get("coderabbit", []))
 
 
 def _has_actionable_qodo_comments(pr_number: str, output_dir: str, data: dict[str, Any] | None = None) -> bool:
@@ -427,7 +435,7 @@ def _run_qodo_poll(
         indent=2,
         prefix=f"pr-{_result['metadata']['pr_number']}-reviews.json.",
     )
-    _print_result(_result, brief=brief)
+    _print_result(_result, source="qodo", brief=brief)
     return 0
 
 
@@ -474,7 +482,7 @@ def _emit_approval_if_ready(
         approval_data = _run_fetch_quiet(review_url, output_dir=output_dir)
     if isinstance(approval_data, dict):
         approval_data["approved"] = True
-        _print_result(approval_data, brief=brief)
+        _print_result(approval_data, source="coderabbit", brief=brief)
         return True, summary_comment
     print_stderr("[poll] Warning: approval detected but fetch failed — will retry next cycle")
     return False, summary_comment
@@ -502,6 +510,8 @@ def run(
     """
     # Get PR info
     owner, repo, pr_number = get_pr_info(review_url)
+    # A folder per reviewer: the other poll goes on fetching while the findings of this one are being answered.
+    output_dir = str(Path(output_dir) / f"poll-{source}")
 
     if source == "qodo":
         return _run_qodo_poll(review_url, owner, repo, pr_number, output_dir, brief=brief)
@@ -531,11 +541,11 @@ def run(
         if fetch_ok:
             assert isinstance(fetch_result, dict)
             _print_poll_summary(pr_number, output_dir, data=fetch_result)
-            has_actionable = _has_actionable_comments(pr_number, output_dir, data=fetch_result)
+            has_actionable = _has_actionable_coderabbit_comments(pr_number, output_dir, data=fetch_result)
             if has_actionable:
                 fetch_result["approved"] = False
                 print_stderr("[poll] Found actionable comments.")
-                _print_result(fetch_result, brief=brief)
+                _print_result(fetch_result, source="coderabbit", brief=brief)
                 return 0
             log.debug("[poll] All fetched comments are auto-skipped (previously addressed). No new comments.")
         else:

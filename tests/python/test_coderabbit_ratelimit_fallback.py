@@ -311,9 +311,10 @@ def test_poll_brief_prints_what_to_do_next_without_the_comments(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    json_path = tmp_path / "pr-42-reviews.json"
     fetched = {
-        "metadata": {"json_path": "/work/pr-42-reviews.json"},
-        "human": [],
+        "metadata": {"json_path": str(json_path)},
+        "human": [{"id": 3, "body": "for a person"}],
         "qodo": [{"id": 2, "body": "old", "is_auto_skipped": True}],
         "coderabbit": [{"id": 1, "body": "long text", "is_auto_skipped": False}],
     }
@@ -326,9 +327,12 @@ def test_poll_brief_prints_what_to_do_next_without_the_comments(
 
     assert json.loads(capsys.readouterr().out) == {
         "approved": False,
-        "json_path": "/work/pr-42-reviews.json",
-        "actionable": {"human": 0, "qodo": 0, "coderabbit": 1},
+        "json_path": str(json_path),
+        "actionable": {"human": 1, "qodo": 0, "coderabbit": 1},
     }
+    # An open comment of a person would keep the answered findings from being stored.
+    kept = json.loads(json_path.read_text(encoding="utf-8"))
+    assert (kept["human"], len(kept["coderabbit"])) == ([], 1)
 
 
 def test_poll_default_mode_triggers_after_remaining_wait_and_returns_approved(

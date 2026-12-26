@@ -22,7 +22,16 @@ def reviews() -> None:
 )
 @click.option("--user", default=None, help="Filter threads by author username")
 @click.option("--output-dir", required=True, help="Directory for output JSON file")
-def reviews_fetch(review_url: str, include_resolved: bool, user: str | None, output_dir: str) -> None:
+@click.option(
+    "--brief", is_flag=True, default=False, help="Print the path of the JSON file and the numbered tables of its items"
+)
+def reviews_fetch(
+    review_url: str,
+    include_resolved: bool,  # noqa: FBT001
+    user: str | None,
+    output_dir: str,
+    brief: bool,  # noqa: FBT001
+) -> None:
     """Fetch review threads from current PR.
 
     Fetches review threads from the current branch's PR
@@ -39,7 +48,12 @@ def reviews_fetch(review_url: str, include_resolved: bool, user: str | None, out
 
     result = run(review_url, include_resolved=include_resolved, user=user, output_dir=output_dir)
     if isinstance(result, dict):
-        print(json.dumps(result, separators=(",", ":")))
+        if brief:
+            from myk_pi_tools.reviews.tables import items_tables
+
+            print(f"JSON: {result['metadata']['json_path']}\n\n{items_tables(result)}")
+        else:
+            print(json.dumps(result, separators=(",", ":")))
         sys.exit(0)
     else:
         sys.exit(result)
@@ -105,6 +119,18 @@ def reviews_items(json_path: Path) -> None:
     print_items(json_path)
 
 
+@reviews.command("show")
+@click.argument("json_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+def reviews_show(json_path: Path) -> None:
+    """Print every finding that still needs an answer in full, with its number for `reviews address`.
+
+    JSON_PATH: The file that `reviews fetch` or `reviews poll` wrote
+    """
+    from myk_pi_tools.reviews.show import print_open
+
+    print_open(json_path)
+
+
 @reviews.command("outcome")
 @click.argument("pr_number", type=int)
 def reviews_outcome(pr_number: int) -> None:
@@ -136,7 +162,9 @@ def reviews_waiver(review_url: str, output_dir: str) -> None:
     "--replies",
     default=None,
     help=(
-        "Mapping file, one rule per line. Syntax: '<path>:<line>|<reply>' (matches the "
+        "Mapping file ('-' for stdin), one rule per line. Syntax: '<numbers> [status]|<reply>' "
+        "(the numbers of `reviews items` or `reviews show`, like '1,3-5 skipped|<reply>'; the status "
+        "replaces --set for them); '<path>:<line>|<reply>' (matches the "
         "finding's full [line, end_line] span); '<path>:<line>~<fragment>|<reply>' "
         "(discriminator — additionally requires the fragment in the finding's body; "
         "use when two findings' spans overlap at the same line); '<path>:*|<reply>' "
@@ -299,7 +327,7 @@ def reviews_store_session(json_path: str) -> None:
 
     Run this when a pr-review-session loop converges (clean round).
 
-    JSON_PATH: Path to the Qodo pr-review-session findings JSON file
+    JSON_PATH: URL of the PR to read the session of, or a JSON file with the findings
     """
     from myk_pi_tools.reviews.store_session import run
 
