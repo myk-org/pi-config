@@ -584,7 +584,7 @@ describe("command guard, model pickers, submenus, and lazy metadata (#1267, #149
       assert.match(stripAnsi(overlay.render(120).join("\n")), /can only be set globally/);
       overlay.handleInput("\t");
       const afterTab = stripAnsi(overlay.render(120).join("\n"));
-      assert.match(afterTab, /<muted>global<\/muted>/);
+      assert.match(afterTab, / GLOBAL /);
       assert.doesNotMatch(afterTab, /can only be set globally/);
     } finally {
       setGlobalSettingsPath(null);
@@ -1067,6 +1067,24 @@ describe("remote_machines settings TUI submenu (#1895)", () => {
     assert.equal(openCount, 1);
     assert.equal(hasEmbeddedAfterEnter, false);
     assert.match(renderedBanner, /✗.*Hub authentication failed/);
+  });
+
+  it("draws project settings in green and global settings in blue, and Tab switches", () => {
+    const colors = new Set<string>();
+    const theme = { fg: (color: string, text: string) => (colors.add(color), text), bold: (text: string) => text };
+    const overlay = new SettingsOverlay({ terminal: { rows: 30 }, requestRender: () => {} } as any, theme as any, projectDir, undefined, "project", () => {}, () => {});
+    const drawn = () => {
+      colors.clear();
+      const title = overlay.render(100)[0]!;
+      return [/PROJECT|GLOBAL/.exec(title)?.[0], ["success", "mdLink", "accent", "border"].filter((color) => colors.has(color))];
+    };
+    try {
+      assert.deepEqual(drawn(), ["PROJECT", ["success"]]);
+      overlay.handleInput("\t");
+      assert.deepEqual(drawn(), ["GLOBAL", ["mdLink"]]);
+    } finally {
+      overlay.dispose?.();
+    }
   });
 
   it("refreshAfterExternalChange calls refresh on an open embedded Remote Machines view", async () => {

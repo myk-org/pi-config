@@ -38,6 +38,12 @@ const HOST_RESOURCES_HINT_KEYS = new Set([
   "coms_max_concurrent_peers",
 ]);
 
+/** Green for the project, blue for global, as in the badges below and in the TUI. */
+const SCOPE_STYLES = {
+  project: { label: "Project", text: "text-green-400", border: "border-green-500", active: "bg-green-500/20 text-green-400 font-medium" },
+  global: { label: "Global", text: "text-blue-400", border: "border-blue-500", active: "bg-blue-500/20 text-blue-400 font-medium" },
+} as const;
+
 function sourceBadgeMeta(source: SettingsKey["source"]): { label: string; className: string; title: string } {
   switch (source) {
     case "P":
@@ -405,6 +411,7 @@ export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpen
   if (data?.error) return <div className="text-xs text-red-400 p-4">Settings load failed: {data.error}</div>;
   if (!data) return <div className="text-xs text-muted-foreground p-4 text-center">Loading settings…</div>;
 
+  const scopeStyle = SCOPE_STYLES[scope];
   const rightHeaderLabel = isSearching
     ? selectedCategory && selectedCategory !== ALL_CATEGORY_ID
       ? `${selectedCategory} · "${trimmedFilter}"`
@@ -412,15 +419,16 @@ export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpen
     : activeCategory;
 
   return (
-    <div className="h-full flex flex-col min-w-0 overflow-hidden" data-testid="settings-panel">
+    <div className={cn("h-full flex flex-col min-w-0 overflow-hidden border-t-2", scopeStyle.border)} data-testid="settings-panel" data-scope={scope}>
       {/* Top toolbar: Scope switch + cross-category search */}
       <div className="p-2 border-b border-border flex items-center gap-1.5 min-w-0 shrink-0">
         <div className="flex rounded-md border border-border overflow-hidden text-[11px] shrink-0">
           <button
             className={cn(
               "px-2 py-1 transition-colors",
-              scope === "project" ? "bg-accent text-foreground font-medium" : "text-muted-foreground hover:bg-accent/30",
+              scope === "project" ? SCOPE_STYLES.project.active : "text-muted-foreground hover:bg-accent/30",
             )}
+            aria-pressed={scope === "project"}
             onClick={() => setScope("project")}
           >
             Project
@@ -428,8 +436,9 @@ export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpen
           <button
             className={cn(
               "px-2 py-1 transition-colors",
-              scope === "global" ? "bg-accent text-foreground font-medium" : "text-muted-foreground hover:bg-accent/30",
+              scope === "global" ? SCOPE_STYLES.global.active : "text-muted-foreground hover:bg-accent/30",
             )}
+            aria-pressed={scope === "global"}
             onClick={() => setScope("global")}
           >
             Global
@@ -485,7 +494,7 @@ export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpen
               className={cn(
                 "w-full flex items-center justify-between gap-1 px-2 py-1.5 text-left text-[11px] transition-colors border-l-2",
                 selectedCategory === ALL_CATEGORY_ID || !selectedCategory
-                  ? "bg-accent text-foreground font-medium border-primary"
+                  ? cn("bg-accent text-foreground font-medium", scopeStyle.border)
                   : "text-muted-foreground hover:bg-accent/40 border-transparent",
               )}
               onClick={() => {
@@ -509,7 +518,7 @@ export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpen
                 className={cn(
                   "w-full flex items-center justify-between gap-1 px-2 py-1.5 text-left text-[11px] transition-colors border-l-2",
                   isActive
-                    ? "bg-accent text-foreground font-medium border-primary"
+                    ? cn("bg-accent text-foreground font-medium", scopeStyle.border)
                     : dimmed
                       ? "text-muted-foreground/70 hover:bg-accent/20 border-transparent"
                       : "text-muted-foreground hover:text-foreground hover:bg-accent/40 border-transparent",
@@ -530,7 +539,7 @@ export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpen
           <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground pb-1 border-b border-border/60 min-w-0">
             <span className="font-semibold text-foreground truncate">{rightHeaderLabel}</span>
             <span className="shrink-0">
-              {visibleKeys.length} {visibleKeys.length === 1 ? "key" : "keys"} · {scope === "project" ? "Project" : "Global"}
+              {visibleKeys.length} {visibleKeys.length === 1 ? "key" : "keys"} · <span className={cn("font-semibold", scopeStyle.text)}>{scopeStyle.label}</span>
             </span>
           </div>
 
@@ -676,7 +685,7 @@ export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpen
                     <div className="text-[10px] text-muted-foreground/85 mt-0.5 break-all">
                       default: {displayValue(def.default) || "—"}
                       {def.env && <> · env: <code>{def.env}</code></>}
-                      {isSet && <> · <span className="text-primary">set ({scope})</span></>}
+                      {isSet && <> · <span className={scopeStyle.text}>set ({scope})</span></>}
                       {showEffectiveUnion && Array.isArray(def.effective) && (
                         <>
                           {" "}·{" "}

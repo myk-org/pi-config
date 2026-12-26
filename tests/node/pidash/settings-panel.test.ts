@@ -784,6 +784,15 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     return { container, sent, emit };
   }
 
+  it("shows which scope is open", async () => {
+    const view = await mountSettingsPanel();
+    const pressed = () => elements(view.container, "button").filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.textContent);
+    assert.deepEqual(pressed(), ["Project"]);
+    await act(async () => { elements(view.container, "button").find((b) => b.textContent === "Global")!.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    await view.emit(samplePayload("global"));
+    assert.deepEqual(pressed(), ["Global"]);
+  });
+
   it("marks global_only rows as blocked on the Project tab", async () => {
     const view = await mountSettingsPanel();
     const blockedRows = elements(view.container, "div").filter(
