@@ -8,6 +8,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { DEFAULT_PENDING_PROMPT_TTL_MS } from "../shared/chat/chat-prompts.ts";
 import { createLogger } from "../shared/logger.ts";
 import { resolveVoiceSttConfig, type DiscordVoiceSttConfig } from "./discord-voice.ts";
 
@@ -91,7 +92,7 @@ export function resolveDiscordConfig(
   const ttl = Number(env.DISCORD_PROMPT_TTL_MS);
   const promptTtlMs = Number.isFinite(ttl) && ttl > 0
     ? Math.max(30_000, Math.min(ttl, 24 * 60 * 60 * 1000))
-    : 10 * 60 * 1000;
+    : DEFAULT_PENDING_PROMPT_TTL_MS;
 
   const rawCleanup = (env.DISCORD_CHANNEL_CLEANUP || "").trim().toLowerCase();
   let channelCleanup: DiscordChannelCleanup = "delete";

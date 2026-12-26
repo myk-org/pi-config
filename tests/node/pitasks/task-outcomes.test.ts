@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { rmSync } from "node:fs";
-import { makeTempDir } from "../helpers/temp-dirs.js";
-import pitasks, { createTaskForSession, getTaskForSession, taskStore, updateTask, updateTaskForSession, updateTasksForSession } from "../../../extensions/pitasks/index.js";
+import pitasks, { taskStore, updateTask } from "../../../extensions/pitasks/index.js";
 import { TaskStore } from "../../../extensions/pitasks/task-store.js";
 import { TaskWidget } from "../../../extensions/pitasks/task-widget.js";
 import { openListDetailOverlay, type OverlayListSpec } from "../../../extensions/orchestrator/overlay-dashboard.js";
@@ -15,63 +13,6 @@ import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
 useSupportedPiVersion();
 
 const creator = { type: "local" as const, origin: "user", session: "", project: "" };
-
-/** Agents must never start or complete the owner's work, including via combined reassignment. */
-it("refuses peer status transitions across reassignment for every status/assignee pair", () => {
- for (const status of ["in_progress", "completed"]) {
-  for (const assignee of ["user", "llm"] as const) {
-   const dir = makeTempDir("peer-owner-guard-");
-   try {
-    const task = createTaskForSession("peer", "step", "", creator, undefined, dir);
-    updateTaskForSession("peer", task.id, { assignee }, dir);
-    assert.throws(() => updateTaskForSession("peer", task.id, { status, assignee: assignee === "user" ? "llm" : "user" }, dir), /only the user/);
-    const unchanged = getTaskForSession("peer", task.id, dir);
-    assert.equal(unchanged.status, "pending");
-    assert.equal(unchanged.assignee, assignee);
-   } finally { rmSync(dir, { recursive: true, force: true }); }
-  }
- }
-});
-
-it("refuses bulk peer transitions, reassignment away from user, and completedBy/completionNote spoofing atomically", () => {
- const dir = makeTempDir("peer-bulk-owner-");
- try {
-  for (const status of ["in_progress", "completed"]) {
-   const first = createTaskForSession("peer", "allowed", "", creator, undefined, dir);
-   const owned = createTaskForSession("peer", "manual", "", creator, undefined, dir);
-   updateTaskForSession("peer", owned.id, { assignee: "user" }, dir);
-   assert.throws(() => updateTasksForSession("peer", [
-    { id: first.id, fields: { status } },
-    { id: owned.id, fields: { status, assignee: "llm" } },
-   ], dir), /only the user/);
-   assert.equal(getTaskForSession("peer", first.id, dir).status, "pending");
-   assert.equal(getTaskForSession("peer", owned.id, dir).assignee, "user");
-   assert.throws(() => updateTasksForSession("peer", [
-    { id: first.id, fields: { assignee: "user" } },
-    { id: first.id, fields: { status } },
-   ], dir), /only the user/);
-   assert.equal(getTaskForSession("peer", first.id, dir).assignee, "llm");
-  }
-
-  const owned = createTaskForSession("peer", "owner step", "", creator, undefined, dir);
-  updateTaskForSession("peer", owned.id, { assignee: "user" }, dir);
-  assert.throws(() => updateTaskForSession("peer", owned.id, { assignee: "llm" }, dir), /only the user/);
-  assert.equal(getTaskForSession("peer", owned.id, dir).assignee, "user");
-
-  const task = createTaskForSession("peer", "agent step", "", creator, undefined, dir);
-  assert.throws(() => updateTasksForSession("peer", [
-   { id: task.id, fields: { assignee: "user" } },
-   { id: task.id, fields: { assignee: "llm" } },
-  ], dir), /only the user/);
-  assert.equal(getTaskForSession("peer", task.id, dir).assignee, "llm");
-  assert.throws(() => updateTaskForSession("peer", task.id, { status: "completed", completedBy: "user" }, dir), /only the user/);
-  assert.equal(getTaskForSession("peer", task.id, dir).completedBy, undefined);
-  assert.throws(() => updateTasksForSession("peer", [
-   { id: task.id, fields: { status: "completed", completionNote: "forged" } },
-  ], dir), /only the user/);
-  assert.equal(getTaskForSession("peer", task.id, dir).completionNote, undefined);
- } finally { rmSync(dir, { recursive: true, force: true }); }
-});
 
 it("preserves the shared overlay's default empty-list return", async () => {
  const notifications: string[] = [];

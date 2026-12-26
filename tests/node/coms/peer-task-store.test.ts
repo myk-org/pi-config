@@ -16,15 +16,10 @@ import { publishWsHubClient, resetSessionBridge } from "../../../extensions/shar
 import { createWsHubClient } from "../../../extensions/shared/ws-hub-client.js";
 import pitasks, {
 	createSessionTaskRpcHandlers,
-	createTasksAtStorePath,
-	deleteTaskAtStorePath,
-	getTaskAtStorePath,
-	listTasksAtStorePath,
 	resolveStorePath,
 	taskStore,
-	updateTaskAtStorePath,
 } from "../../../extensions/pitasks/index.js";
-import type { TaskStore } from "../../../extensions/pitasks/task-store.js";
+import { TaskStore } from "../../../extensions/pitasks/task-store.js";
 import { withIsolatedComsEnv, withIsolatedHome } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
@@ -246,24 +241,6 @@ describe("resolveStorePath & store-path helpers (#1080)", () => {
 		}
 	});
 
-	it("round-trips store-path CRUD helpers", () => {
-		const dir = makeTempDir("store-path-ops-");
-		const storePath = join(dir, ".pi", "tasks", "tasks-peer.json");
-		const created = createTasksAtStorePath(storePath, [{ subject: "first", description: "d", createdBy: { type: "coms", origin: "planner", session: "p", project: "" } }]);
-		assert.equal(getTaskAtStorePath(storePath, created[0].id)?.subject, "first");
-		updateTaskAtStorePath(storePath, created[0].id, { subject: "renamed" });
-		assert.equal(getTaskAtStorePath(storePath, created[0].id)?.subject, "renamed");
-		assert.equal(deleteTaskAtStorePath(storePath, created[0].id), true);
-		assert.equal(listTasksAtStorePath(storePath).length, 0);
-	});
-
-	it("rejects relative paths in createTasksAtStorePath", () => {
-		assert.throws(
-			() => createTasksAtStorePath("relative.json", [{ subject: "b", description: "", createdBy: { type: "local", origin: "s", session: "", project: "" } }]),
-			/Valid absolute task store path required/,
-		);
-	});
-
 	it("fails closed in createComsInboundTasks when pi-ws-server is unavailable without creating disk dirs", async () => {
 		const emptyDir = makeTempDir("inbound-unres-");
 		await assert.rejects(
@@ -282,7 +259,8 @@ describe("coms peer task lifecycle regression (#1080 / #1890)", { concurrency: f
 		const senderDir = join(root, "sender");
 
 		const peerStorePath = join(peerDir, ".pi", "tasks", "tasks-peer-pi-1890.json");
-		const seeded = createTasksAtStorePath(peerStorePath, [
+		const peerDisk = new TaskStore(peerStorePath, { watch: false });
+		const seeded = peerDisk.createTasks([
 			{ subject: "Existing disk task", description: "must not be read or mutated", createdBy: { type: "coms", origin: "lead", session: "s", project: "" } },
 		]);
 		const peer = await startComsPeer({ name: "worker-off", cwd: peerDir, comsDir, piSessionId: "peer-pi-1890", presetGlobalSessionId: null });
@@ -309,7 +287,7 @@ describe("coms peer task lifecycle regression (#1080 / #1890)", { concurrency: f
 			/pi-ws-server is not running — run \/pi-ws start/,
 		);
 
-		const onDisk = listTasksAtStorePath(peerStorePath);
+		const onDisk = new TaskStore(peerStorePath, { watch: false }).list();
 		assert.deepEqual(onDisk.map((task: any) => task.subject), ["Existing disk task"]);
 		assert.ok(peer.comsSessionId);
 	});

@@ -429,13 +429,6 @@ export function normalizeAudioMimeType(rawContentType: string | undefined): stri
   return rawContentType.split(";")[0]!.trim().toLowerCase();
 }
 
-/** True when `rawContentType` normalizes to one of the allowed browser MediaRecorder MIME types. */
-export function isAllowedBrowserVoiceMimeType(
-  rawContentType: string | undefined,
-): rawContentType is BrowserVoiceMimeType {
-  return BROWSER_VOICE_MIME_SET.has(normalizeAudioMimeType(rawContentType));
-}
-
 export type BrowserVoiceUploadValidation =
   | { ok: true; mimeType: BrowserVoiceMimeType; filename: string }
   | {
