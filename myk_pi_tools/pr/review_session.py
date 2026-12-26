@@ -224,7 +224,9 @@ def _shorten(text: Any, limit: int = BODY_LIMIT) -> str:
 
 
 def _where(item: dict[str, Any]) -> str:
-    return f"{item.get('path') or '(no file)'}:{item.get('line') or '(no line)'}"
+    # A finding of the Qodo CLI has its place only in its first reference, `path[10-20]`.
+    path, _, lines = str((item.get("evidence_refs") or [""])[0]).partition("[")
+    return f"{item.get('path') or path or '(no file)'}:{item.get('line') or lines.rstrip(']') or '(no line)'}"
 
 
 def _comment_block(item: dict[str, Any]) -> str:
@@ -250,7 +252,8 @@ def render_context(
         state = row.get("resolution_status") or row.get("status")
         reason = row.get("skip_reason") or row.get("author_response")
         why = f"\n  Reason: {_shorten(reason, 300)}" if reason else ""
-        past.append(f"- [{state}] {_where(row)} — {_shorten(row.get('body'), 300)}{why}")
+        text = " ".join(_shorten(row.get("body"), 300).split())
+        past.append(f"- [{state}] {_where(row)} — {text}{why}")
     sections = [
         (
             "Learned preferences: never raise a finding that contradicts them",
@@ -261,7 +264,7 @@ def render_context(
             "unless the code there changed since",
             past,
         ),
-        ("Open comments: do not raise the same point again", [_comment_block(t) for t in open_threads]),
+        ("Open or dismissed comments: do not raise the same point again", [_comment_block(t) for t in open_threads]),
         (
             "Resolved comments of others, code unchanged since: do not raise them again",
             [_comment_block(t) for t in settled],
@@ -360,7 +363,8 @@ def prepare(target: str = "", output_dir: str = "") -> dict[str, Any]:
     preferences = root / ".pi" / "data" / "review-guidelines.md"
     history = pr_review_store.get_review_history(info.owner, info.repo, int(info.pr_number))
     context = render_context(
-        [t for t in threads if not t.get("is_resolved")],
+        # Qodo's record of a fixed finding is no open comment; its GitHub thread is listed as resolved.
+        [t for t in threads if not t.get("is_resolved") and t.get("attribution_status") != "implemented"],
         settled,
         changed,
         history,
