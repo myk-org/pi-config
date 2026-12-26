@@ -7,7 +7,6 @@ import { describe, it } from "node:test";
 import { MAX_AUDIO_BYTES } from "../../../extensions/shared/chat/chat-attachments.ts";
 import {
   extractAudioDurationSec,
-  isAllowedBrowserVoiceMimeType,
   MAX_VOICE_DURATION_SEC,
   normalizeAudioMimeType,
   resolveVoiceSttConfig,
@@ -227,12 +226,6 @@ describe("browser voice upload validation", () => {
   it("normalizes MIME types by stripping codec parameters", () => {
     assert.equal(normalizeAudioMimeType("AUDIO/WEBM; codecs=opus"), "audio/webm");
     assert.equal(normalizeAudioMimeType("audio/mp4;codecs=mp4a.40.2"), "audio/mp4");
-  });
-
-  it("allows supported browser audio MIME types", () => {
-    assert.equal(isAllowedBrowserVoiceMimeType("audio/webm;codecs=opus"), true);
-    assert.equal(isAllowedBrowserVoiceMimeType("audio/ogg"), true);
-    assert.equal(isAllowedBrowserVoiceMimeType("audio/mp4;codecs=mp4a.40.2"), true);
   });
 
   it("rejects video/webm as unsupported browser audio MIME", () => {

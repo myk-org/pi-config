@@ -96,20 +96,3 @@ export interface ChatAdapter {
   /** Notify the adapter when a turn settles (`agent_end` / `agent_settled`). */
   onTurnEnd?(target: ChatTarget, sessionId: string, turnId?: number): Promise<void> | void;
 }
-
-/** One normalized inbound message, whatever the platform called it. */
-export interface ChatInboundMessage {
-  userId: string;
-  channelId: string;
-  threadId?: string | null;
-  messageId: string;
-  text: string;
-  attachments?: Array<{
-    url: string;
-    filename?: string;
-    contentType?: string;
-    size?: number;
-  }>;
-  /** Platform-native reply hook for short acknowledgements. */
-  reply(text: string): Promise<void>;
-}

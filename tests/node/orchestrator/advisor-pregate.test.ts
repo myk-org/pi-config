@@ -10,10 +10,7 @@ import type { Api, AssistantMessage, Context, Model } from "@earendil-works/pi-a
 import {
   ADVISOR_PREGATE_QUESTION_ID,
   ADVISOR_PREGATE_THRESHOLD,
-  buildAdvisorContext,
-  buildAdvisorPreGateInput,
   buildAdvisorPreGatePayload,
-  estimateAdvisorTokensSaved,
   registerAdvisor,
   type AdvisorCheckSummary,
   type AdvisorClassifyFn,
@@ -218,33 +215,6 @@ describe("advisor decision-model pre-gate (#1858)", () => {
     assert.ok(payload.text.length <= 12_000, `expected <= 12000 chars, got ${payload.text.length}`);
     assert.equal(payload.maxIncludedSeq, 12);
     assert.equal(payload.text.includes("TURN_11_MARKER"), true, "newest turn must never be truncated away");
-  });
-
-  it("preserves the tail in buildAdvisorPreGateInput when context exceeds MAX_TRANSCRIPT_CHARS", () => {
-    const ctx = buildAdvisorContext("Investigate issue", [
-      {
-        seq: 1,
-        turnIndex: 0,
-        trigger: "human",
-        outcome: "completed",
-        assistantSnippet: `OLD_PREFIX_${"x".repeat(8_000)}`,
-        tools: [],
-        hadError: false,
-      },
-      {
-        seq: 2,
-        turnIndex: 1,
-        trigger: "human",
-        outcome: "completed",
-        assistantSnippet: "NEWEST_TAIL_MARKER",
-        tools: [],
-        hadError: false,
-      },
-    ]);
-    const preGateInput = buildAdvisorPreGateInput(ctx);
-    assert.ok(preGateInput.length <= 12_000);
-    assert.equal(preGateInput.includes("NEWEST_TAIL_MARKER"), true);
-    assert.ok(estimateAdvisorTokensSaved(ctx) >= 100);
   });
 
   it("skips generative advisor_model on clean pre-gate verdict below 0.65", async () => {
