@@ -15,7 +15,7 @@ Aggregates review comment counts from the reviews database.
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `--by-source` | Flag | `False` | Group by reviewer source (`human` / `qodo` / `coderabbit`). |
+| `--by-source` | Flag | `False` | Group by reviewer source (`human` / `qodo` / `coderabbit`). Replies in a conversation do not count as findings. |
 | `--by-reviewer` | Flag | `False` | Group by reviewer author. |
 | `--json` | Flag | `False` | Output JSON instead of a formatted table. |
 | `--db-path` | String | auto-detected | Path to the SQLite database file. |
@@ -231,6 +231,7 @@ Fetches the authenticated user’s pending PR review and writes a pending-review
 |---|---|---|---|
 | `pr_url` | String | `(required)` | GitHub PR URL. |
 | `--output-dir` | String | `(required)` | Directory for the output JSON file. |
+| `--show` | Flag | `False` | Also print the comments, numbered, with their code. |
 
 ```bash
 uvx myk-pi-tools@latest reviews pending-fetch "https://github.com/owner/repo/pull/123" --output-dir .pi/tmp/
@@ -250,6 +251,9 @@ Updates accepted pending-review comment bodies, and optionally submits the revie
 |---|---|---|---|
 | `json_path` | String | `(required)` | Path to the pending-review JSON file. |
 | `--submit` | Flag | `False` | Submit the review after updating comments. Submission only occurs if the JSON metadata also includes a valid `submit_action`. |
+| `--refined` | String | `None` | File with the accepted texts by comment number: `{"1": "text"}`. A wrong number changes nothing. |
+| `--request-changes` | Flag | `False` | Submit the review with "Request changes" and store its comments for later `/pr-review` runs. |
+| `--summary` | String | `""` | Summary of the review, with `--request-changes`. |
 
 ```bash
 uvx myk-pi-tools@latest reviews pending-update .pi/tmp/pr-owner-repo-123-pending-review.json --submit

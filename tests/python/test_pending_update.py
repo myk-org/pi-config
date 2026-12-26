@@ -213,3 +213,43 @@ class TestRunBackfillIntegration:
 
         captured = capsys.readouterr()
         assert "Re-run 'reviews pending-fetch' to refresh." in captured.err
+
+
+class TestRefinedFile:
+    """`--refined` and `--request-changes`: the model writes only the texts."""
+
+    def _run(self, tmp_path: Path, refined: dict[str, str]) -> tuple[int, Any, Any, Any]:
+        data = {
+            "metadata": {"owner": "o", "repo": "r", "pr_number": 5, "review_id": 7},
+            "comments": [
+                {"id": n, "node_id": f"N{n}", "path": "a.py", "line": n, "body": f"old {n}", "status": "pending"}
+                for n in (1, 2)
+            ],
+        }
+        json_path, refined_path = tmp_path / "review.json", tmp_path / "refined.json"
+        json_path.write_text(json.dumps(data), encoding="utf-8")
+        refined_path.write_text(json.dumps(refined), encoding="utf-8")
+        module = "myk_pi_tools.reviews.pending_update"
+        with (
+            patch(f"{module}.check_dependencies"),
+            patch(f"{module}.run_gh_api", return_value={"head": {"sha": "abc"}, "user": {"login": "dev"}}),
+            patch(f"{module}.update_comment_body", return_value="success") as update,
+            patch(f"{module}.submit_review", return_value=True) as submit,
+            patch("myk_pi_tools.pr.pr_review_store.store_pr_review") as store,
+        ):
+            code = run(str(json_path), refined=str(refined_path), request_changes=True, summary="Please fix")
+        return code, update, submit, store
+
+    def test_accepted_texts_are_updated_submitted_and_stored(self, tmp_path: Path) -> None:
+        code, update, submit, store = self._run(tmp_path, {"2": "new 2"})
+        assert code == 0
+        update.assert_called_once_with("N2", "new 2")
+        submit.assert_called_once_with("o", "r", 5, 7, "REQUEST_CHANGES", "Please fix")
+        assert [row["body"] for row in store.call_args.args[3]] == ["old 1", "new 2"]
+        assert store.call_args.kwargs == {"head_sha": "abc", "author": "dev"}
+
+    def test_a_wrong_number_submits_nothing(self, tmp_path: Path) -> None:
+        code, update, submit, _store = self._run(tmp_path, {"1": "new", "3": "?"})
+        assert code == 1
+        update.assert_not_called()
+        submit.assert_not_called()

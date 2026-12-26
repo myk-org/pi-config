@@ -498,3 +498,20 @@ def test_importing_cli_skips_storage_and_sqlite_helpers() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert proc.stdout.strip() == ""
+
+
+def test_statistics_count_findings_and_not_replies(tmp_path: Path) -> None:
+    db_path = tmp_path / "reviews.db"
+    _seed_unmarked_current_schema_db(db_path)
+    conn = sqlite3.connect(str(db_path))
+    conn.executemany(
+        "INSERT INTO comments (review_id, source, author, path, body, status, reply, type) "
+        "VALUES (1, 'qodo', ?, 'a.py', 'thanks for the fix', 'skipped', 'a reply', ?)",
+        [("bot[bot]", "qodo_reply"), ("bot[bot]", "qodo_reply"), ("bot[bot]", "qodo_bug"), ("bot", "qodo_bug")],
+    )
+    conn.commit()
+    conn.close()
+    db = ReviewDB(db_path=db_path)
+    assert [(s["total"], s["skipped"], s["addressed_rate"]) for s in db.get_stats_by_source()] == [(3, 2, "33.3%")]
+    assert ("bot", 2) in [(s["author"], s["total"]) for s in db.get_reviewer_stats()]
+    assert [p["occurrences"] for p in db.get_duplicate_patterns()] == [2]

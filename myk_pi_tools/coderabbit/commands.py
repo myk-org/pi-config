@@ -45,9 +45,9 @@ def trigger(owner_repo: str, pr_number: int, wait_seconds: int) -> None:
 
 
 @coderabbit.command("retry")
-@click.argument("owner_repo")
-@click.argument("pr_number", type=int)
-def retry(owner_repo: str, pr_number: int) -> None:
+@click.argument("target", default="")
+@click.argument("pr_number", type=int, required=False)
+def retry(target: str, pr_number: int | None) -> None:
     """Check rate limit and retry CodeRabbit review if needed.
 
     All-in-one: detects rate limit, waits only the remaining time,
@@ -55,9 +55,14 @@ def retry(owner_repo: str, pr_number: int) -> None:
 
     If not rate limited, exits immediately with not_rate_limited status.
 
-    OWNER_REPO: Repository in owner/repo format
-    PR_NUMBER: Pull request number
+    TARGET: PR URL or number, or owner/repo followed by PR_NUMBER (default: the PR of the current branch)
     """
     from myk_pi_tools.coderabbit.rate_limit import run_retry
 
-    sys.exit(run_retry(owner_repo, pr_number))
+    if pr_number is None:
+        from myk_pi_tools.github import get_pr_info
+        from myk_pi_tools.pr.common import PRInfo, parse_args
+
+        info = parse_args([target], "coderabbit retry") if target else PRInfo(*get_pr_info())
+        target, pr_number = f"{info.owner}/{info.repo}", int(info.pr_number)
+    sys.exit(run_retry(target, pr_number))

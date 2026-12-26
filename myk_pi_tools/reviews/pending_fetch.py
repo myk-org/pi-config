@@ -154,7 +154,17 @@ def fetch_pending_review_comments(
     return comments
 
 
-def run(pr_url: str, *, output_dir: str) -> int:
+def render_comments(comments: list[dict[str, Any]]) -> str:
+    """The comments with their code, numbered as `pending-update --refined` takes them."""
+    blocks = []
+    for number, comment in enumerate(comments, 1):
+        line = f":{comment['line']}" if comment.get("line") else ""
+        hunk = str(comment.get("diff_hunk") or "").strip()
+        blocks.append(f"## {number} — {comment.get('path')}{line}\n\n{comment.get('body')}\n\n````diff\n{hunk}\n````")
+    return "\n\n".join(blocks)
+
+
+def run(pr_url: str, *, output_dir: str, show: bool = False) -> int:
     """Main entry point.
 
     Fetches the authenticated user's pending review and its comments from a PR.
@@ -162,6 +172,7 @@ def run(pr_url: str, *, output_dir: str) -> int:
     Args:
         pr_url: GitHub PR URL (e.g., https://github.com/owner/repo/pull/123).
         output_dir: Directory for output JSON file.
+        show: Also print the comments, so nobody has to read the file with the whole diff.
 
     Returns:
         Exit code (0 for success, 1 for error).
@@ -266,5 +277,7 @@ def run(pr_url: str, *, output_dir: str) -> int:
 
     # Output file path to stdout (full data is already saved to file)
     print(str(json_path))
+    if show:
+        print(f"\n{render_comments(comments)}")
 
     return 0
