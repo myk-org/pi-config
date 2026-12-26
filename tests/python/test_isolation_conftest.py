@@ -96,8 +96,9 @@ def test_autouse_fixture_scrubs_prefixed_daemon_env() -> None:
     """Prefix scrubbing removes PI_WS_*, PI_STATUSPAGE_*, PI_COMS_*, PI_PEER_*, PI_PIDASH_*, and PI_PIDIFF_*."""
     prefixes = ("PI_WS_", "PI_STATUSPAGE_", "PI_COMS_", "PI_PEER_", "PI_PIDASH_", "PI_PIDIFF_")
     assert set(prefixes).issubset(conftest.SCRUB_ENV_PREFIXES)
-    for key in os.environ:
-        assert not key.startswith(prefixes), f"{key} must be scrubbed by conftest.py"
+    # The two ports are set to one where nothing listens, so no test falls back to a real server.
+    left = {key: value for key, value in os.environ.items() if key.startswith(prefixes)}
+    assert left == {"PI_WS_PORT": "1", "PI_PIDASH_PORT": "1"}
 
 
 def test_git_subprocesses_do_not_read_host_global_config(tmp_path: Path) -> None:

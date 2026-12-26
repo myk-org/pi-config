@@ -12,12 +12,15 @@
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as https from "node:https";
+import * as os from "node:os";
 import * as path from "node:path";
-import { execFileSync, execSync } from "node:child_process";
+import { execFileSync, execSync, spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { isOlderVersion, RUNNING_VERSION } from "./daemon-version.js";
+import { acquireTokenFileLock } from "./file-lock.js";
 import { createLogger, type Logger } from "./logger.js";
 import { tolerantArgs } from "./tool-args.js";
 import { TOOL_NAMESPACES } from "./tool-namespaces.js";
@@ -35,6 +38,7 @@ const DEFAULT_RECONNECT_DELAY_MS = 5_000;
 const DEFAULT_HEARTBEAT_DEAD_RECONNECT_DELAY_MS = 1_000;
 const DEFAULT_RECONNECT_POLL_INTERVAL_MS = 15_000;
 const DEFAULT_RESTART_WAIT_MS = 1_000;
+const OUTDATED_CHECK_DELAY_MS = 5_000;
 
 let cachedWsCtor: any = null;
 function defaultCreateWebSocket(url: string, wsOpts?: Record<string, unknown>): any {
@@ -63,6 +67,32 @@ export function parseHealth(body: string): { running: boolean; degraded: boolean
   } catch {
     return { running: false, degraded: false, startupError: null };
   }
+}
+
+/** The version a server on this machine reports. `undefined`: it does not answer. `null`: it reports none. */
+async function readServerVersion(port: number): Promise<string | null | undefined> {
+  // A server can listen on one address of this machine only.
+  const own = Object.values(os.networkInterfaces()).flatMap((list) => list ?? []).map((entry) => entry.address);
+  const versions = await Promise.all([...new Set([DEFAULT_BIND_ADDRESS, "::1", ...own])].map((host) => readVersionAt(host, port)));
+  return versions.find((version) => version !== undefined);
+}
+
+function readVersionAt(hostname: string, port: number): Promise<string | null | undefined> {
+  return new Promise((resolve) => {
+    const req = http.get({ hostname, port, path: "/api/health", timeout: HEALTH_CHECK_TIMEOUT_MS }, (res) => {
+      let body = "";
+      res.on("data", (chunk) => { body += chunk; });
+      res.on("end", () => {
+        try {
+          resolve(parseHealth(body).running ? (JSON.parse(body).version ?? null) : undefined);
+        } catch {
+          resolve(undefined);
+        }
+      });
+    });
+    req.on("error", () => resolve(undefined));
+    req.on("timeout", () => { req.destroy(); resolve(undefined); });
+  });
 }
 
 export function checkHealth(
@@ -167,13 +197,21 @@ export function spawnDaemon(opts: SpawnOptions): void {
 
   const nodeCmd = process.execPath;
   const serverArgs = `"${jitiPath}" "${serverPath}"${opts.extraArgs ? ` ${opts.extraArgs}` : ""}`;
-  const cmd = `nohup "${nodeCmd}" ${serverArgs} > "${opts.logFile}" 2>&1 &`;
+  const cmd = `exec "${nodeCmd}" ${serverArgs} > "${opts.logFile}" 2>&1`;
   opts.log(`spawning daemon: ${cmd}`);
   log.info("spawning daemon script=%s jiti=%s", opts.serverScript, jitiPath);
 
   try {
     if (opts.exec) opts.exec(cmd);
-    else execSync(cmd, { stdio: "ignore", env: { ...process.env, ...(opts.env || {}) } });
+    else {
+      // Detached: in a session of its own, so that it survives the terminal it was started from. Node undoes `nohup`.
+      const child = spawn("/bin/sh", ["-c", cmd], { detached: true, stdio: "ignore", env: { ...process.env, ...(opts.env || {}) } });
+      child.on("error", (e) => {
+        log.error("spawn error: %s", e.message);
+        opts.log(`spawn error: ${e.message}`);
+      });
+      child.unref();
+    }
   } catch (e: any) {
     log.error("spawn error: %s", e.message);
     opts.log(`spawn error: ${e.message}`);
@@ -255,6 +293,8 @@ export interface DaemonActionResult {
   connected?: boolean;
   disabled?: boolean;
   abortedByGuard?: boolean;
+  /** The server runs on another machine. */
+  remote?: boolean;
 }
 
 export type DaemonActionExecutor = (
@@ -497,6 +537,54 @@ export function registerDaemonCommand(
   });
 }
 
+const MANAGED_DAEMONS = ["pi-ws", "pidash", "statuspage", "pidiff"] as const;
+
+/**
+ * Restarts the servers of this machine that still run the code from before an update.
+ * A server that is newer than this session is left alone, so two sessions never replace each other's servers.
+ */
+export async function restartOutdatedDaemons(
+  ctx: any,
+  executorOf: (name: string) => DaemonActionExecutor | undefined,
+  { own = RUNNING_VERSION, readVersion = readServerVersion, lock = lockOutdatedCheck } = {},
+): Promise<void> {
+  // One session at a time, so that none restarts a server another session has just replaced.
+  const release = lock();
+  if (!release) return;
+  const restarted: string[] = [];
+  const failed: string[] = [];
+  try {
+    for (const name of MANAGED_DAEMONS) {
+      const execute = executorOf(name);
+      if (!execute || !isLiveExtensionCtx(ctx)) continue;
+      const { running, port, disabled, remote } = await execute("status", ctx);
+      if (!running || !port || disabled || remote) continue;
+      const version = await readVersion(port);
+      // The session can end while the server answers.
+      if (version === undefined || !isOlderVersion(version, own) || !isLiveExtensionCtx(ctx)) continue;
+      const result = await execute("restart", ctx, { notifyProgress: false });
+      if (result.ok) log.info("outdated_daemon_restarted", { name, from: version, to: own });
+      else log.error("outdated_daemon_restart_failed", { name, from: version, to: own, text: result.text });
+      (result.ok ? restarted : failed).push(name);
+    }
+  } finally {
+    release();
+  }
+  if (!isLiveExtensionCtx(ctx) || !ctx.hasUI) return;
+  if (restarted.length > 0) {
+    ctx.ui.notify(`pi-config was updated to ${own}, so these servers were restarted: ${restarted.join(", ")}.`, "info");
+  }
+  if (failed.length > 0) {
+    ctx.ui.notify(`pi-config was updated to ${own}, but these servers did not restart: ${failed.join(", ")}. Try ${failed.map((name) => `/${name} restart`).join(", ")}.`, "error");
+  }
+}
+
+function lockOutdatedCheck(): (() => void) | null {
+  const dir = path.join(os.homedir(), ".pi", "run");
+  fs.mkdirSync(dir, { recursive: true });
+  return acquireTokenFileLock(path.join(dir, "outdated-daemons.lock"));
+}
+
 /** Register the `daemon_manage` LLM tool wired to all registered daemon extensions (pidash, pidiff, statuspage, pi-ws). */
 export function registerDaemonManageTool(pi: ExtensionAPI): void {
   if (process.env.PI_SUBAGENT_CHILD === "1") return;
@@ -513,6 +601,22 @@ export function registerDaemonManageTool(pi: ExtensionAPI): void {
     pi.events?.emit?.(DAEMON_REQUEST_EVENT, undefined);
   } catch (e: any) {
     log.debug("daemon_manage_bus_init_failed", { error: e?.message ?? String(e) });
+  }
+
+  const executorOf = (name: string) => busHandlers.get(name) ?? localDaemonHandlers.get(pi)?.get(name);
+  if (!isHeadlessChildSession()) {
+    let updateTimer: NodeJS.Timeout | undefined;
+    pi.on?.("session_start", (_event, ctx) => {
+      clearTimeout(updateTimer);
+      // A test that loads all extensions must not restart real servers.
+      if (isHeadlessDaemonContext(ctx) || process.env.NODE_TEST_CONTEXT !== undefined) return;
+      // The extensions connect to their servers first.
+      updateTimer = setTimeout(() => {
+        restartOutdatedDaemons(ctx, executorOf).catch((e) => log.warn("outdated_daemon_check_failed", { error: String(e) }));
+      }, OUTDATED_CHECK_DELAY_MS);
+      updateTimer.unref();
+    });
+    pi.on?.("session_shutdown", () => clearTimeout(updateTimer));
   }
 
   pi.registerTool({
@@ -551,10 +655,10 @@ export function registerDaemonManageTool(pi: ExtensionAPI): void {
           isError: true,
         };
       }
-      let executor = busHandlers.get(params.name) ?? localDaemonHandlers.get(pi)?.get(params.name);
+      let executor = executorOf(params.name);
       if (!executor) {
         try { pi.events?.emit?.(DAEMON_REQUEST_EVENT, undefined); } catch {}
-        executor = busHandlers.get(params.name) ?? localDaemonHandlers.get(pi)?.get(params.name);
+        executor = executorOf(params.name);
       }
       if (!executor) {
         log.warn("daemon_manage_unregistered", { name: params.name, action: params.action });
