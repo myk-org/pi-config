@@ -266,7 +266,7 @@ Zero-arg fullscreen git worktrees overlay.
 
 Keep the hub, PiDash (with the Discord bot), and the Status Page running without an open Pi, also after a restart of the machine.
 
-- **Arguments:** `on`, `off`, or `status` (default)
+- **Arguments:** `on`, `off`, `env` (give the service the variables of your shell), or `status` (default)
 - **Off by default.** Uses `systemd --user` or `launchd`, without root. See [Keep the servers running without Pi](daemon-and-websockets.html#keep-the-servers-running-without-pi)
 
 ```text

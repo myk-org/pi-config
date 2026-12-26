@@ -11,7 +11,7 @@ import { ensureUiBuilt } from "../extensions/shared/daemon-manager.ts";
 import { findJitiPath } from "../extensions/shared/find-jiti.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { resolvePackageRoot } from "../extensions/shared/package-root.ts";
-import { jitiOfService, SERVICES, serviceTarget, type ServiceName } from "../extensions/shared/user-service.ts";
+import { jitiOfUnit, readServiceEnv, SERVICES, serviceTarget, type ServiceName, unitPath } from "../extensions/shared/user-service.ts";
 
 const log = createLogger("user-service");
 
@@ -31,7 +31,7 @@ if (!target.enabled) {
 for (const marker of name === "hub" ? ["pi-ws-server.lock.stopped"] : [`run/${name}.stopped`]) fs.rmSync(path.join(os.homedir(), ".pi", marker), { force: true });
 
 const root = resolvePackageRoot(import.meta.url);
-const env: Record<string, string> = { ...(process.env as Record<string, string>) };
+const env: Record<string, string> = { ...(process.env as Record<string, string>), ...readServiceEnv() };
 const hub = serviceTarget("hub");
 Object.assign(env, { PI_WS_PORT: String(hub.port), PI_WS_BIND: hub.bind });
 let args: string[];
@@ -44,7 +44,8 @@ if (name === "statuspage") {
     ...(target.remoteReadOnly ? ["--remote-read-only"] : []),
   ];
 } else {
-  const jiti = jitiOfService(name) ?? findJitiPath();
+  const unit = unitPath(name);
+  const jiti = (fs.existsSync(unit) ? jitiOfUnit(fs.readFileSync(unit, "utf8")) : undefined) ?? findJitiPath();
   if (!jiti) {
     log.error("service_jiti_missing", { name });
     // The service manager writes this to the server's own log file.
