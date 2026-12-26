@@ -1577,6 +1577,20 @@ export PI_MAGIC_KEYWORDS=false
 export PI_TURN_SNAPSHOTS=false
 ```
 
+## Move Running Work to the Background
+
+### `background_key`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `background_key` | string | `"ctrl+b"` | `PI_BACKGROUND_KEY` | Key that moves the running command or agents to the background. | Everything that the current turn waits for (`bash` calls and `subagent` calls, also parallel ones and chains) keeps running, the agent goes on at once, and each result arrives as a message. The key is taken only while something runs; at other times it keeps its meaning in the editor. In tmux with the prefix `Ctrl+B`, press it twice. Set to `""` to use only `/background`. |
+
+```json
+{
+  "background_key": "ctrl+b"
+}
+```
+
 ## Human Q&A Reader Overlay
 
 ### `qa_overlay_shortcut`

@@ -68,5 +68,6 @@
   "magic_keywords": true,
   "turn_snapshots": true,
   "qa_overlay_shortcut": "alt+q",
+  "background_key": "ctrl+b",
   "desktop_notifications": true
 }

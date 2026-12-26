@@ -14,7 +14,7 @@ import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { ExtensionAPI, ToolResultEvent, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ToolResultEvent, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { acquireTokenFileLock } from "../shared/file-lock.js";
 import { createLogger, type Logger } from "../shared/logger.js";
@@ -506,6 +506,23 @@ export function formatSpillPreview(text: string, spillPath: string, thresholdCha
   const tail = sliceTail(text, tailBudget);
   if (!tail) return `${head}\n\n... ${marker} ...`;
   return `${head}${divider}${tail}`;
+}
+
+/** For a result that reaches the model as a message: a long text goes to a file, as it does in a tool result. */
+export function spillLongText(text: string, ctx: ExtensionContext): string {
+  const thresholdChars = getSetting(ctx.cwd, "session_spill_threshold_chars");
+  if (!getSetting(ctx.cwd, "session_spill_enabled") || text.length <= thresholdChars) return text;
+  try {
+    const { dir } = resolveSessionSpillDir({
+      sessionFile: ctx.sessionManager.getSessionFile(),
+      sessionId: ctx.sessionManager.getSessionId(),
+      cwd: ctx.cwd,
+    });
+    return formatSpillPreview(text, writeSessionSpill(text, dir).path, thresholdChars);
+  } catch (error) {
+    defaultLog.warn("session_spill_write_failed", { error: error instanceof Error ? error.message : String(error) });
+    return text;
+  }
 }
 
 function hashImage(bytes: Buffer): string {

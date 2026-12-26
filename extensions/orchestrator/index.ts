@@ -13,13 +13,14 @@
  * - Memory dreaming (background consolidation)
  */
 
-import { SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createBashToolDefinition, SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { registerAfkState } from "./afk-state.js";
 import { registerAskUser } from "./ask-user.js";
 import { discoverAgents } from "./agents.js";
 import { registerAsyncAgents } from "./async-agents.js";
 import { registerBackgroundCommand } from "./background-command-tool.js";
+import { registerBackgroundMove } from "./background-move.js";
 import { registerDreaming } from "./dreaming.js";
 import { finishBackgroundCommand, registerEnforcement } from "./enforcement.js";
 import { registerMalformedResponseRecovery } from "./malformed-response-recovery.js";
@@ -72,7 +73,7 @@ import { registerTrail } from "./trail.js";
 import { registerReviewLearning } from "./review-learning.js";
 import { registerSecretObfuscation } from "./secret-obfuscation.js";
 import { registerUntrustedContentFencing } from "./untrusted-content.js";
-import { registerSessionSpill } from "./session-spill.js";
+import { registerSessionSpill, spillLongText } from "./session-spill.js";
 import { registerToolResultImagePruning } from "./tool-result-images.js";
 import { registerAutoCompact } from "./auto-compact.js";
 import { registerCompactionGuard } from "./compaction-guard.js";
@@ -510,6 +511,12 @@ export default function (pi: ExtensionAPI) {
       : undefined;
   const redact = (text: string, ctx: ExtensionContext): string =>
     secretObfuscation.obfuscateToolResult([{ type: "text", text }], ctx).map((part) => (part.type === "text" ? part.text : "")).join("");
+  // Before the async agents, whose shutdown stops the work: its end is not a result then.
+  const background = registerBackgroundMove(pi, { createBashToolDefinition, SettingsManager }, {
+    redact,
+    shorten: spillLongText,
+    finishCall: async (event, ctx) => enforcement.finishMovedCall(event, ctx),
+  });
   const { spawnAsyncAgent, killAsyncAgent, getAsyncJobs, getPendingAsyncJobs } = registerAsyncAgents(pi, sessionTerminalNotify, {
     confirmBridge: subagentConfirmBridge,
     discoverAgents,
@@ -517,6 +524,7 @@ export default function (pi: ExtensionAPI) {
   });
   registerSubagentTool(pi, spawnAsyncAgent, killAsyncAgent, {
     confirmBridge: subagentConfirmBridge,
+    background,
   });
   registerBackgroundCommand(pi, spawnAsyncAgent, redact);
   registerProjectSettings(pi);
@@ -529,7 +537,7 @@ export default function (pi: ExtensionAPI) {
   // git commit/push block would otherwise mask the work/pr-mode gate message
   // (issue #2068 E2E: direct `git push` never surfaced "read skill before publishing").
   const mandatorySkills = registerMandatorySkills(pi);
-  registerEnforcement(pi, IN_CONTAINER, { obfuscateToolResult: secretObfuscation.obfuscateToolResult });
+  const enforcement = registerEnforcement(pi, IN_CONTAINER, { obfuscateToolResult: secretObfuscation.obfuscateToolResult });
   // Read tracking must run AFTER enforcement's tool_result hook so a rejected pinned-skill
   // read (isError replacement) never unlocks the gate.
   mandatorySkills.registerSkillReadTracking();
