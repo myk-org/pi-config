@@ -435,6 +435,9 @@ def _isolate_host_environment(
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", os.pathsep.join(existing_ceilings))
     monkeypatch.setenv("PI_LOG_TRAIL_INSTALL", "off")
     _scrub_ambient_env(monkeypatch)
+    # Nothing listens on port 1. Without this, code falls back to the default ports, where real servers may run.
+    monkeypatch.setenv("PI_WS_PORT", "1")
+    monkeypatch.setenv("PI_PIDASH_PORT", "1")
 
     try:
         yield home
