@@ -1125,6 +1125,26 @@ export function createsAndResolvesConflict(command: string): boolean {
   return false;
 }
 
+const CONFLICTS_TOOL_RUNNERS = new Set(["uvx", "uv", "pipx", "python", "python3"]);
+
+/**
+ * Does the project's own tool join both sides, or stage what it checked? Only `conflicts show` and a plain
+ * `conflicts check` leave the index and the files alone; `check` with any argument may be `check $FLAGS`.
+ */
+function runsConflictsTool(scanned: string): boolean {
+  return scanned.split(/[\n;&|()]+/).some((raw) => {
+    const words = tokenize(raw.trim());
+    const at = skipToCommandWord(words);
+    const tool = words.findIndex((word, i) => i >= at && /^(?:\S*\/)?myk[-_]pi[-_]tools(?:@\S*)?$/.test(word));
+    if (tool === -1 || words[tool + 1] !== "conflicts") return false;
+    const head = (words[at] ?? "").replace(/^.*\//, "");
+    if (tool !== at && !GIT_EXECUTORS.has(head) && !CONFLICTS_TOOL_RUNNERS.has(head)) return false;
+    const [sub, ...rest] = words.slice(tool + 2);
+    const plain = rest.every((word) => /^\d?[<>]/.test(word));
+    return sub !== undefined && sub !== "show" && !(sub === "check" && plain);
+  });
+}
+
 export function isConflictResolutionCommand(command: string): boolean {
   const scanned = executableText(command);
   // Nesting deeper than the scan depth means the scanner stopped early. Treat
@@ -1168,8 +1188,7 @@ export function isConflictResolutionCommand(command: string): boolean {
       break;
     }
   }
-  // The project's own tool joins both sides, or stages what it checked.
-  matches ||= /\bmyk-pi-tools(?:@\S+)?\s+conflicts\s+(?:union\b|check\b[^;&|\n]*--stage\b)/.test(scanned);
+  matches ||= runsConflictsTool(scanned);
   enfLog.debug("conflict_command_classified", "matches", matches);
   return matches;
 }

@@ -347,8 +347,8 @@ Paths are relative to the current folder; without paths, `show` covers every fil
 | Command | What it does |
 |---|---|
 | `conflicts show [files]` | Prints the operation, which side is "ours" (swapped in a rebase), the commits of both sides per file, and each conflict with its line numbers and the common base. Lock files and deleted files get a hint instead. |
-| `conflicts union <files>` | Keeps the lines of both sides, ours first, where both only added lines and have no line in common. Every other conflict stays as it is. |
-| `conflicts check [--stage]` | Fails and lists file and line while conflict markers are left. With `--stage` it runs `git add` for the resolved files. |
+| `conflicts union <files>` | Keeps the lines of both sides, ours first, where both only added lines and have no line in common, brackets aside. Every other conflict stays as it is. |
+| `conflicts check [--stage]` | Fails and lists file and line while a conflict marker is left that was in neither version before. With `--stage` it runs `git add` for the resolved files, and names links, lock files and deleted files it took as they are. |
 
 `union` decides by text alone, so read the joined part: two functions with the same name, or an order that matters, need a hand.
 `git-expert` may run `show` and `check`, but not `union` or `check --stage`.

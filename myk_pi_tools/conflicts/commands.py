@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
@@ -9,7 +10,15 @@ from pathlib import Path
 
 import click
 
-from myk_pi_tools.conflicts.blocks import MARKER_SIZE, Merge3, find_blocks, join_additions, match_block, split_merge
+from myk_pi_tools.conflicts.blocks import (
+    MARKER_SIZE,
+    Merge3,
+    find_blocks,
+    join_additions,
+    leftover_markers,
+    match_blocks,
+    split_merge,
+)
 from myk_pi_tools.logger import create_logger
 
 logger = create_logger(__name__)
@@ -51,10 +60,13 @@ class ConflictFile:
 
     path: str
     stages: dict[int, str] = field(default_factory=dict)
+    is_text: bool = True
 
     @property
     def problem(self) -> str | None:
         """Why the file has no text conflict to solve, or None."""
+        if not self.is_text:
+            return "symlink or submodule: decide by hand which target is right"
         name = Path(self.path).name
         if name in LOCK_FILES:
             return f"lock file: resolve the manifest first, then run `{LOCK_FILES[name]}`; never merge it by hand"
@@ -73,8 +85,10 @@ def parse_unmerged(output: str) -> list[ConflictFile]:
     for record in output.split("\0"):
         if "\t" in record:
             info, path = record.split("\t", 1)
-            _mode, blob, stage = info.split()
-            files.setdefault(path, ConflictFile(path)).stages[int(stage)] = blob
+            mode, blob, stage = info.split()
+            file = files.setdefault(path, ConflictFile(path))
+            file.stages[int(stage)] = blob
+            file.is_text = file.is_text and mode.startswith("100")
     return list(files.values())
 
 
@@ -98,7 +112,7 @@ def fresh_conflicts(file: ConflictFile) -> list[Merge3]:
 
 
 def selected_files(paths: tuple[str, ...]) -> list[ConflictFile]:
-    """Go to the top folder, because Git names paths from there, and list the unmerged files."""
+    """The unmerged files, all or the given ones, named from the current folder."""
     root = git_text("rev-parse", "--show-toplevel").strip()
     if not root:
         raise click.ClickException("not a Git repository")
@@ -110,13 +124,41 @@ def selected_files(paths: tuple[str, ...]) -> list[ConflictFile]:
         known = ", ".join(file.path for file in files) or "none"
         raise click.ClickException(f"not every given file has a conflict. Files with one: {known}")
     for file in chosen:
-        file.path = str(Path(root) / file.path)
+        file.path = os.path.relpath(Path(root) / file.path)
     return chosen
+
+
+def is_plain_file(path: str) -> bool:
+    """A file of its own. A link could lead out of the repository."""
+    return Path(path).is_file() and not Path(path).is_symlink()
 
 
 def read_text(path: str) -> str:
     """A file with its line ends and any bytes kept."""
     return Path(path).read_bytes().decode(errors="surrogateescape")
+
+
+def write_text(path: str, text: str) -> None:
+    """Replace the content of a file that exists, never through a link."""
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)), "wb") as file:
+        file.write(text.encode(errors="surrogateescape"))
+
+
+def marker_size(path: str) -> int:
+    """How long Git makes the conflict markers of a file, 7 unless an attribute says otherwise."""
+    value = git_text("check-attr", "-z", "conflict-marker-size", "--", path).split("\0")
+    return int(value[2]) if len(value) > 2 and value[2].isdigit() and int(value[2]) > 0 else 7
+
+
+def leftovers(file: ConflictFile) -> list[str]:
+    """``path:line`` of each conflict marker that was not in one of the versions before."""
+    if not is_plain_file(file.path):
+        return []
+    known: set[str] = set()
+    for blob in file.stages.values():
+        known.update((git("cat-file", "blob", blob) or b"").decode(errors="surrogateescape").splitlines(keepends=True))
+    lines = read_text(file.path).splitlines(keepends=True)
+    return [f"{file.path}:{index + 1}" for index in leftover_markers(lines, known, marker_size(file.path))]
 
 
 def operation() -> tuple[str, str, str] | None:
@@ -134,19 +176,22 @@ def _shorten(lines: tuple[str, ...] | list[str]) -> str:
     return text if text.endswith("\n") or not text else f"{text}\n"
 
 
-def render_file(text: str, conflicts: list[Merge3]) -> str:
+def render_file(text: str, conflicts: list[Merge3], size: int = 7) -> str:
     """The conflicts of one file, each with its lines in the file and the base that Git leaves out."""
     lines = text.splitlines(keepends=True)
-    blocks = find_blocks(lines)
+    blocks = find_blocks(lines, size)
     if not blocks:
         return "No conflict markers left.\n"
     parts = []
-    for block in blocks:
-        found = match_block(lines, block, conflicts)
+    for block, found in zip(blocks, match_blocks(lines, blocks, conflicts, size), strict=True):
         note = " — both sides only added lines, `union` can join them" if found and found[0].joinable else ""
         parts.append(f"### Lines {block.start + 1}-{block.end}{note}\n")
         parts.append(_shorten(lines[block.start : block.end]))
-        if found and found[0].base:
+        if found is None:
+            parts.append(
+                "Base: not certain, because this block is no longer as Git wrote it. See `git show :1:./<file>`.\n"
+            )
+        elif found[0].base:
             parts.append(f"Base:\n{_shorten(found[0].base)}")
     return "".join(parts)
 
@@ -174,12 +219,11 @@ def show(paths: tuple[str, ...]) -> None:
                 click.echo(f"{side}: " + (log.replace("\n", "\n  ") or "no commit"))
         if file.problem:
             click.echo(file.problem[0].upper() + file.problem[1:] + ".")
-        elif not Path(file.path).is_file():
-            click.echo("No such file in the working tree.")
+        elif not is_plain_file(file.path):
+            click.echo("No such file in the working tree, or a link.")
         else:
-            click.echo(
-                render_file(read_text(file.path), fresh_conflicts(file)).encode(errors="replace").decode(), nl=False
-            )
+            shown = render_file(read_text(file.path), fresh_conflicts(file), marker_size(file.path))
+            click.echo(shown.encode(errors="replace").decode(), nl=False)
 
 
 @conflicts.command("union")
@@ -187,13 +231,14 @@ def show(paths: tuple[str, ...]) -> None:
 def union(paths: tuple[str, ...]) -> None:
     """Keep both sides, ours first, where both only added lines. Everything else stays as it is."""
     for file in selected_files(paths):
-        if file.problem or not Path(file.path).is_file():
-            click.echo(f"{file.path}: skipped ({file.problem or 'no such file'})")
+        if file.problem or not is_plain_file(file.path):
+            click.echo(f"{file.path}: skipped ({file.problem or 'no such file, or a link'})")
             continue
-        text, joined = join_additions(read_text(file.path), fresh_conflicts(file))
+        size = marker_size(file.path)
+        text, joined = join_additions(read_text(file.path), fresh_conflicts(file), size)
         if joined:
-            Path(file.path).write_bytes(text.encode(errors="surrogateescape"))
-        left = len(find_blocks(text.splitlines(keepends=True)))
+            write_text(file.path, text)
+        left = len(find_blocks(text.splitlines(keepends=True), size))
         click.echo(f"{file.path}: {joined} joined, {left} left to resolve")
 
 
@@ -202,12 +247,7 @@ def union(paths: tuple[str, ...]) -> None:
 def check(stage: bool) -> None:
     """Fail while a file has conflict markers, else name (or stage) the resolved files."""
     files = selected_files(())
-    marked = [
-        f"{file.path}:{block.start + 1}"
-        for file in files
-        if Path(file.path).is_file()
-        for block in find_blocks(read_text(file.path).splitlines(keepends=True))
-    ]
+    marked = [place for file in files for place in leftovers(file)]
     if marked:
         raise click.ClickException("conflict markers left:\n" + "\n".join(marked))
     if stage and files and git("add", "--all", "--", *(file.path for file in files)) is None:
@@ -216,6 +256,9 @@ def check(stage: bool) -> None:
         f"No markers left. {'Staged' if stage else 'Not staged yet'}: "
         + (", ".join(f.path for f in files) or "nothing")
     )
+    for file in files:
+        if file.problem:
+            click.echo(f"Taken as it is in the working tree, make sure that is meant: {file.path} ({file.problem})")
     current = operation()
     if current:
         click.echo(f"The caller goes on with: git {current[0]} --continue")

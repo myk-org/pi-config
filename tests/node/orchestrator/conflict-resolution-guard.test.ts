@@ -155,9 +155,13 @@ describe("conflict-resolution guard", () => {
   it("counts the conflicts tool as resolving only when it changes files or stages", () => {
     const tool = "uvx myk-pi-tools@latest conflicts";
     assert.equal(isConflictResolutionCommand(`${tool} union a.txt`), true);
-    assert.equal(isConflictResolutionCommand(`cd x && ${tool} check --stage`), true);
-    assert.equal(isConflictResolutionCommand(`${tool} show`), false);
-    assert.equal(isConflictResolutionCommand(`${tool} check`), false);
+    assert.equal(isConflictResolutionCommand(`cd x && rtk ${tool} check --stage`), true);
+    assert.equal(isConflictResolutionCommand(`FLAGS=--stage; ${tool} check $FLAGS`), true);
+    assert.equal(isConflictResolutionCommand(`${tool} $SUB a.txt`), true);
+    assert.equal(isConflictResolutionCommand("myk-pi-tools conflicts union a.txt"), true);
+    assert.equal(isConflictResolutionCommand(`${tool} show a.txt | head`), false);
+    assert.equal(isConflictResolutionCommand(`${tool} check 2>&1`), false);
+    assert.equal(isConflictResolutionCommand("echo myk-pi-tools conflicts union"), false);
   });
 
   it("sees a resolution command behind the rtk prefix", () => {
