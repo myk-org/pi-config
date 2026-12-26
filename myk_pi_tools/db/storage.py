@@ -324,6 +324,13 @@ def insert_comment(conn: sqlite3.Connection, review_id: int, source: str, commen
     )
 
 
+def _is_finding_sql(conn: sqlite3.Connection) -> str:
+    """SQL predicate for findings: Qodo's replies in a conversation are stored as skipped, but nobody declined them."""
+    # A database from before the column, whose upgrade is blocked for now, has no such replies.
+    has_type = any(row[1] == "type" for row in conn.execute("PRAGMA table_info(comments)"))
+    return "COALESCE(type, '') != 'qodo_reply'" if has_type else "1"
+
+
 def _non_resolution_skipped_sql(prefix: str = "") -> str:
     """SQL predicate excluding reasonless or GitHub-resolution-derived skipped rows."""
     p = f"{prefix}." if prefix else ""
@@ -560,6 +567,7 @@ class ReviewDB:
                       OR (c.status = 'addressed'
                           AND c.type IN ({_DISMISSED_ADDRESSED_PLACEHOLDERS}))
                   )
+                  AND {_is_finding_sql(conn)}
                   AND {_non_resolution_skipped_sql("c")}
                 ORDER BY c.path, c.line
                 """,  # noqa: S608
@@ -647,6 +655,7 @@ class ReviewDB:
                 WHERE r.owner = ? AND r.repo = ?
                   AND c.path = ?
                   AND c.status IN ('not_addressed', 'skipped')
+                  AND {_is_finding_sql(conn)}
                   AND c.body IS NOT NULL
                   AND {_non_resolution_skipped_sql("c")}
                 """,  # noqa: S608
@@ -695,7 +704,7 @@ class ReviewDB:
             conn = self._connect()
             cursor = conn.cursor()
             cursor.execute(
-                """
+                f"""
                 SELECT
                     source,
                     COUNT(*) as total,
@@ -703,9 +712,10 @@ class ReviewDB:
                     SUM(CASE WHEN status = 'not_addressed' THEN 1 ELSE 0 END) as not_addressed,
                     SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) as skipped
                 FROM comments
+                WHERE {_is_finding_sql(conn)}
                 GROUP BY source
                 ORDER BY total DESC, source ASC
-                """
+                """  # noqa: S608
             )
 
             results = []
@@ -744,6 +754,7 @@ class ReviewDB:
                 SELECT path, body, reply, skip_reason
                 FROM comments
                 WHERE status IN ('not_addressed', 'skipped')
+                  AND {_is_finding_sql(conn)}
                   AND body IS NOT NULL
                   AND path IS NOT NULL
                   AND {_non_resolution_skipped_sql()}
@@ -803,22 +814,23 @@ class ReviewDB:
             conn = self._connect()
             cursor = conn.cursor()
             cursor.execute(
-                """
+                f"""
                 SELECT
-                    COALESCE(author, 'unknown') as author,
+                    REPLACE(COALESCE(author, 'unknown'), '[bot]', '') as reviewer,
                     COUNT(*) as total,
                     SUM(CASE WHEN status = 'addressed' THEN 1 ELSE 0 END) as addressed,
                     SUM(CASE WHEN status = 'not_addressed' THEN 1 ELSE 0 END) as not_addressed,
                     SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) as skipped
                 FROM comments
-                GROUP BY author
-                ORDER BY total DESC, author ASC
-                """
+                WHERE {_is_finding_sql(conn)}
+                GROUP BY reviewer
+                ORDER BY total DESC, reviewer ASC
+                """  # noqa: S608
             )
 
             return [
                 {
-                    "author": row["author"],
+                    "author": row["reviewer"],
                     "total": row["total"],
                     "addressed": row["addressed"],
                     "not_addressed": row["not_addressed"],

@@ -115,7 +115,7 @@ Fetches the user’s pending GitHub review comments, refines them, and optionall
 
 **Prerequisites:** `uv` (`uvx`) and an existing pending review on the target PR.
 
-**Return value / effect:** Fetches pending comments, generates refined versions, lets the user accept or edit them, updates the review JSON, and optionally submits the review.
+**Return value / effect:** Fetches pending comments, generates refined versions, lets the user accept or edit them, updates them on GitHub, and optionally submits the review with **Request changes**. Submitted comments are stored for later `/pr-review` runs.
 
 ```text
 /refine-review https://github.com/owner/repo/pull/123

@@ -40,8 +40,10 @@ Status handling:
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -216,7 +218,66 @@ def submit_review(
     return True
 
 
-def run(json_path: str, *, submit: bool = False) -> int:
+def _apply_refined(comments: list[dict[str, Any]], refined_path: str) -> tuple[str | None, str]:
+    """Mark the comments of a ``{"<number>": "<text>", "summary": "<text>"}`` file as accepted.
+
+    Returns what is wrong with the file, if anything, and the summary.
+    """
+    try:
+        with open(refined_path, encoding="utf-8") as f:
+            refined = json.load(f)
+    except (OSError, ValueError) as exc:
+        return f"cannot read {refined_path}: {exc}", ""
+    if not isinstance(refined, dict):
+        return f"{refined_path} must be an object of comment numbers and texts", ""
+    summary = refined.pop("summary", "") or ""
+    known = {str(number): comment for number, comment in enumerate(comments, 1)}
+    wrong = [key for key, text in refined.items() if key not in known or not isinstance(text, str) or not text.strip()]
+    if not isinstance(summary, str):
+        wrong.append("summary")
+    if wrong:
+        return f"no such comment, or no text for it: {', '.join(wrong)}", ""
+    for key, text in refined.items():
+        known[key].update(refined_body=text, status="accepted")
+    return None, summary
+
+
+def _remember_posted(owner: str, repo: str, pr_number: int, review_id: int, comments: list[dict[str, Any]]) -> None:
+    """Store the submitted comments, so that `/pr-review` knows them later."""
+    from myk_pi_tools.pr.pr_review_store import store_pr_review
+
+    pr_path = f"/repos/{owner}/{repo}/pulls/{pr_number}"
+    review, pr = run_gh_api(f"{pr_path}/reviews/{review_id}"), run_gh_api(pr_path)
+    commit = review.get("commit_id") if isinstance(review, dict) else None
+    if not commit:
+        # Without it the store would name the commit of the local checkout.
+        print_stderr("Warning: the review was submitted, but not stored for later reviews: its commit is unknown")
+        return
+    author = (pr.get("user") or {}).get("login") if isinstance(pr, dict) else None
+    now = datetime.now(UTC).isoformat()
+    rows = [
+        {
+            "path": comment.get("path"),
+            "line": comment.get("line"),
+            "body": comment["refined_body"] if comment.get("status") == "accepted" else comment.get("body"),
+            "posted_at": now,
+        }
+        for comment in comments
+    ]
+    try:
+        store_pr_review(owner, repo, pr_number, rows, head_sha=commit, author=author)
+    except (sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
+        # The review is on GitHub: a failure here must not look like a failed submission.
+        print_stderr(f"Warning: the review was submitted, but not stored for later reviews: {exc}")
+
+
+def run(
+    json_path: str,
+    *,
+    submit: bool = False,
+    refined: str | None = None,
+    request_changes: bool = False,
+) -> int:
     """Main entry point.
 
     Reads the JSON file, updates accepted comments, and optionally submits the review.
@@ -225,6 +286,9 @@ def run(json_path: str, *, submit: bool = False) -> int:
         json_path: Path to JSON file with pending review data.
         submit: If True and submit_action is set in metadata, submit the review.
             Both the JSON submit_action and this flag must be present for submission.
+        refined: File with the accepted texts and the summary of the review,
+            ``{"<number>": "<text>", "summary": "<text>"}``.
+        request_changes: Submit with "Request changes" and store the comments for later reviews.
 
     Returns:
         Exit code (0 for success, 1 if any failures).
@@ -268,10 +332,19 @@ def run(json_path: str, *, submit: bool = False) -> int:
 
     # Backfill missing node_ids before processing
     comments = data.get("comments", [])
+    summary = ""
+    if refined:
+        problem, summary = _apply_refined(comments, refined)
+        if problem:
+            print_stderr(f"Error: {problem}. Nothing was changed.")
+            return 1
+    if request_changes:
+        submit = True
+        metadata.update(submit_action="REQUEST_CHANGES", submit_summary=summary)
     backfill_node_ids(owner, repo, pr_number, review_id, comments)
 
     # Process comments
-    if not comments:
+    if not comments and not request_changes:
         print_stderr("No comments to process")
         return 0
 
@@ -383,6 +456,8 @@ def run(json_path: str, *, submit: bool = False) -> int:
 
             if submit_review(owner, repo, pr_number, review_id, submit_action, submit_summary):
                 print_stderr("Review submitted successfully")
+                if request_changes:
+                    _remember_posted(owner, repo, pr_number, review_id, comments)
             else:
                 print_stderr("Failed to submit review")
                 fail_count += 1

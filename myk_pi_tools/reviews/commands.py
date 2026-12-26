@@ -221,7 +221,8 @@ def reviews_post(json_path: str) -> None:
 @reviews.command("pending-fetch")
 @click.argument("pr_url")
 @click.option("--output-dir", required=True, help="Directory for output JSON file")
-def reviews_pending_fetch(pr_url: str, output_dir: str) -> None:
+@click.option("--show", is_flag=True, default=False, help="Also print the comments, numbered, with their code")
+def reviews_pending_fetch(pr_url: str, output_dir: str, show: bool) -> None:  # noqa: FBT001
     """Fetch pending review comments from a PR.
 
     Fetches the authenticated user's PENDING review and its comments
@@ -231,14 +232,30 @@ def reviews_pending_fetch(pr_url: str, output_dir: str) -> None:
     """
     from myk_pi_tools.reviews.pending_fetch import run
 
-    exit_code = run(pr_url, output_dir=output_dir)
+    exit_code = run(pr_url, output_dir=output_dir, show=show)
     sys.exit(exit_code)
 
 
 @reviews.command("pending-update")
 @click.argument("json_path")
 @click.option("--submit", is_flag=True, help="Submit the review after updating comments")
-def reviews_pending_update(json_path: str, submit: bool) -> None:  # noqa: FBT001
+@click.option(
+    "--refined",
+    default=None,
+    help='File with the accepted texts: {"<comment number>": "<text>", "summary": "<review summary>"}',
+)
+@click.option(
+    "--request-changes",
+    is_flag=True,
+    default=False,
+    help="Submit the review with 'Request changes' and store its comments for later reviews",
+)
+def reviews_pending_update(
+    json_path: str,
+    submit: bool,  # noqa: FBT001
+    refined: str | None,
+    request_changes: bool,  # noqa: FBT001
+) -> None:
     """Update pending review comments and optionally submit.
 
     Reads a JSON file created by 'reviews pending-fetch' and refined by an AI,
@@ -248,7 +265,7 @@ def reviews_pending_update(json_path: str, submit: bool) -> None:  # noqa: FBT00
     """
     from myk_pi_tools.reviews.pending_update import run
 
-    exit_code = run(json_path, submit=submit)
+    exit_code = run(json_path, submit=submit, refined=refined, request_changes=request_changes)
     sys.exit(exit_code)
 
 
