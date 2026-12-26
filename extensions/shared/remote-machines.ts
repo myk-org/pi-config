@@ -697,6 +697,10 @@ const BUNDLE_EXCLUDED_EXTENSIONS = new Set([
 const BUNDLE_EXCLUDED_FILE_RE =
   /^(?:\.env(?:\..+)?|.*\.env|id_(?:rsa|ed25519|ecdsa|dsa)(?:\..+)?|authorized_keys|known_hosts|secrets\.jsonc?|.*\.bak(?:\..+)?|.*\.tmp(?:\..+)?|\.approval-hmac-key)$/i;
 
+/** Folders with keys and logins, relative to the home folder. */
+const SECRET_HOME_PATH_RE =
+  /^\.(?:ssh|aws|gnupg|kube|docker|password-store|pki|vault-token|netrc|npmrc|pypirc|git-credentials|config\/(?:gh|gcloud|hub|op|1Password)|local\/share\/keyrings)(?:\/|$)/;
+
 const DEFAULT_MAX_BUNDLE_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB per config/doc file
 
 // ── URL & Alias Validation ──────────────────────────────────────────
@@ -1257,6 +1261,23 @@ function isBinaryFile(filePath: string): boolean {
   }
 }
 
+function realPathOr(file: string): string {
+  try {
+    return fs.realpathSync(file);
+  } catch {
+    return path.resolve(file);
+  }
+}
+
+/** The remote machine gets this package in its own way. */
+function isPiConfigPackage(dir: string): boolean {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"))?.name === "pi-orchestrator-config";
+  } catch {
+    return false;
+  }
+}
+
 function isExcludedBundleFileName(name: string): boolean {
   if (BUNDLE_EXCLUDED_FILE_RE.test(name)) return true;
   const ext = path.extname(name).toLowerCase();
@@ -1267,11 +1288,12 @@ function isExcludedBundleFileName(name: string): boolean {
 /**
  * Collect ONLY platform-safe configuration files for syncing to a remote machine:
  * - `settings.json`, `pi-config-settings.json`, `auth.json` (`0o600`), `models.json`
- * - `skills/`, `agents/`, `prompts/` (text/config files only)
+ * - `mcp.json` (`0o600`), the user's global instructions (`AGENTS.md`, `SYSTEM.md`, ...)
+ * - `skills/`, `agents/`, `prompts/`, `rules/`, `extensions/` (text/config files only)
  * - `~/.gitconfig`, `~/.gitignore`
  *
- * Explicitly EXCLUDES `node_modules`, binaries, `~/.ssh`, `~/.aws`, `.env`, keys/secrets,
- * and symlinks.
+ * Links are followed. Explicitly EXCLUDES `node_modules`, binaries, `~/.ssh`, `~/.aws`, `.env`, and keys/secrets,
+ * also behind a link.
  */
 export function collectPlatformSafeConfigBundle(
   agentDir: string,
@@ -1285,15 +1307,24 @@ export function collectPlatformSafeConfigBundle(
   const excluded: string[] = [];
   let totalBytes = 0;
 
+  const realHome = realPathOr(homeDir);
+  /** A link can have a harmless name and still lead to a key. */
+  const leadsToSecret = (sourcePath: string): boolean => {
+    const real = realPathOr(sourcePath);
+    if (real === path.resolve(sourcePath)) return false;
+    const isLogin = path.basename(real) !== path.basename(sourcePath) && /^(?:auth|\.credentials|mcp-auth)\.json$/i.test(path.basename(real));
+    return isLogin || isExcludedBundleFileName(path.basename(real)) || SECRET_HOME_PATH_RE.test(path.relative(realHome, real));
+  };
+
   const tryAddSingleFile = (sourcePath: string, relPath: string, mode: number): boolean => {
     let st: fs.Stats;
     try {
-      st = fs.lstatSync(sourcePath);
+      st = fs.statSync(sourcePath);
     } catch {
       return false;
     }
-    if (st.isSymbolicLink()) {
-      excluded.push(`${relPath} (symlink)`);
+    if (leadsToSecret(sourcePath)) {
+      excluded.push(`${relPath} (link to a secret)`);
       return false;
     }
     if (!st.isFile()) return false;
@@ -1318,18 +1349,25 @@ export function collectPlatformSafeConfigBundle(
   }
   tryAddSingleFile(path.join(resolvedAgentDir, "auth.json"), "auth.json", 0o600);
   tryAddSingleFile(path.join(resolvedAgentDir, "models.json"), "models.json", 0o644);
+  tryAddSingleFile(path.join(resolvedAgentDir, "mcp.json"), "mcp.json", 0o600);
+  for (const name of ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md", "SYSTEM.md", "APPEND_SYSTEM.md"]) {
+    tryAddSingleFile(path.join(resolvedAgentDir, name), name, 0o644);
+  }
 
   // Home git config files
   tryAddSingleFile(path.join(homeDir, ".gitconfig"), "home/.gitconfig", 0o644);
   tryAddSingleFile(path.join(homeDir, ".gitignore"), "home/.gitignore", 0o644);
 
   // Safe subdirectories under agentDir
-  const walkSafeDir = (absDir: string, relPrefix: string): void => {
+  const walkSafeDir = (absDir: string, relPrefix: string, parents: readonly string[] = []): void => {
+    const real = realPathOr(absDir);
+    // A link to a folder above would go round for ever, or bring the whole home folder along.
+    if (parents.includes(real) || realHome === real || realHome.startsWith(real + path.sep)) return;
+    if (SECRET_HOME_PATH_RE.test(path.relative(realHome, real))) return;
     let dirEntries: fs.Dirent[];
     try {
-      const st = fs.lstatSync(absDir);
-      if (st.isSymbolicLink() || !st.isDirectory()) return;
       dirEntries = fs.readdirSync(absDir, { withFileTypes: true });
+      if (isPiConfigPackage(absDir)) return;
     } catch {
       return;
     }
@@ -1337,19 +1375,22 @@ export function collectPlatformSafeConfigBundle(
     for (const entry of dirEntries) {
       const childAbs = path.join(absDir, entry.name);
       const childRel = `${relPrefix}/${entry.name}`;
-      if (entry.isSymbolicLink()) {
-        excluded.push(`${childRel} (symlink)`);
-        continue;
-      }
-      if (entry.isDirectory()) {
+      const isLink = entry.isSymbolicLink();
+      const target = isLink ? fs.statSync(childAbs, { throwIfNoEntry: false }) : entry;
+      if (!target) continue;
+      if (target.isDirectory()) {
+        if (isLink && leadsToSecret(childAbs)) {
+          excluded.push(`${childRel}/ (link to a secret)`);
+          continue;
+        }
         if (BUNDLE_EXCLUDED_DIRS.has(entry.name)) {
           excluded.push(`${childRel}/ (excluded dir)`);
           continue;
         }
-        walkSafeDir(childAbs, childRel);
+        walkSafeDir(childAbs, childRel, [...parents, real]);
         continue;
       }
-      if (!entry.isFile()) continue;
+      if (!target.isFile()) continue;
       if (isExcludedBundleFileName(entry.name)) {
         excluded.push(`${childRel} (excluded file)`);
         continue;
@@ -1358,7 +1399,7 @@ export function collectPlatformSafeConfigBundle(
     }
   };
 
-  for (const sub of ["skills", "agents", "prompts"] as const) {
+  for (const sub of ["skills", "agents", "prompts", "rules", "extensions"] as const) {
     walkSafeDir(path.join(resolvedAgentDir, sub), sub);
   }
 

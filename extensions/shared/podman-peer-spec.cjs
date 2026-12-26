@@ -85,6 +85,10 @@ const GLOBAL_PI_STATIC_FILE_MOUNTS = [
   { relSource: "web-search.json", stageName: "web-search.json", containerPath: "/home/peer/.pi/web-search.json", base: "pi" },
   { relSource: "mcp.json", stageName: "agent-mcp.json", containerPath: "/home/peer/.pi/agent/mcp.json", base: "agent", agentPlaceholder: "mcp.json" },
   { relSource: "secrets.jsonc", stageName: "agent-secrets.jsonc", containerPath: "/home/peer/.pi/agent/secrets.jsonc", base: "agent", agentPlaceholder: "secrets.jsonc" },
+  // Global instructions, which Pi reads from here in every session.
+  ...["AGENTS.override.md", "AGENTS.md", "CLAUDE.md", "SYSTEM.md", "APPEND_SYSTEM.md"].map((name) => ({
+    relSource: name, stageName: `agent-${name}`, containerPath: `/home/peer/.pi/agent/${name}`, base: "agent", agentPlaceholder: name,
+  })),
 ];
 
 /** Static global `~/.pi/` and `~/.pi/agent/` directories mirrored read-only into Podman peers when present. */
@@ -97,7 +101,7 @@ const ALLOWED_GLOBAL_PI_CONTAINER_PATHS = new Set([
   ...GLOBAL_PI_STATIC_FILE_MOUNTS.map((m) => m.containerPath),
   ...GLOBAL_PI_STATIC_DIR_MOUNTS.map((m) => m.containerPath),
 ]);
-const ALLOWED_AGENT_EXT_CONFIG_CONTAINER_RE = /^\/home\/peer\/\.pi\/agent\/extensions\/([^/]+\.jsonc?)$/i;
+const ALLOWED_AGENT_EXT_CONTAINER_RE = /^\/home\/peer\/\.pi\/agent\/extensions\/([^/]+)$/;
 
 function isExcludedGlobalPiFileName(name) {
   if (typeof name !== "string" || !name) return true;
@@ -119,7 +123,7 @@ function isAllowedGlobalPiContainerMountPath(containerPath) {
   if (typeof containerPath !== "string" || !containerPath) return false;
   if (containerPath.includes("..") || /[:\x00-\x1f\x7f]/.test(containerPath)) return false;
   if (ALLOWED_GLOBAL_PI_CONTAINER_PATHS.has(containerPath)) return true;
-  const extMatch = containerPath.match(ALLOWED_AGENT_EXT_CONFIG_CONTAINER_RE);
+  const extMatch = containerPath.match(ALLOWED_AGENT_EXT_CONTAINER_RE);
   if (extMatch) {
     return !isExcludedGlobalPiFileName(extMatch[1]);
   }

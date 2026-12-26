@@ -319,7 +319,6 @@ export declare function syncProjectPiResources(opts: {
   sourceCwd: string;
   homeDir?: string;
   hostAgentDir?: string;
-  allowedExternalRoots?: string[];
   previousStagedFiles?: Record<string, string>;
   execFileSync?: (...args: any[]) => any;
   logger?: ReturnType<typeof createPodmanLogger>;
@@ -335,7 +334,6 @@ export declare function prepareSandboxAgentDir(opts: {
   homeDir?: string;
   workspacePath?: string | null;
   piConfigDir?: string | null;
-  allowedExternalRoots?: string[];
   logger?: ReturnType<typeof createPodmanLogger>;
 }): SandboxAgentDirResult;
 export declare function prepareSandboxWorkspace(opts: {
@@ -348,7 +346,6 @@ export declare function prepareSandboxWorkspace(opts: {
   homeDir?: string;
   hostAgentDir?: string;
   hostGlobalGitignorePath?: string | null;
-  allowedExternalRoots?: string[];
   maxBackups?: number;
   execFileSync?: (...args: any[]) => any;
   logger?: ReturnType<typeof createPodmanLogger>;

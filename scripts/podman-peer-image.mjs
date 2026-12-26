@@ -209,7 +209,7 @@ const RESOURCE_BUNDLE_EXCLUDED_DIRS = new Set([
 /** Skill/agent/prompt directories whose bundled lockfiles/databases/templates (e.g. `uv.lock`, `reference.db`) must stay intact. */
 const RESOURCE_BUNDLE_DIR_NAMES = new Set(["skills", "agents", "prompts"]);
 
-const SECRET_OR_BACKUP_RESOURCE_FILE_RE = /(?:^\.env$|^discord\.env$|^discord-state\.json$|^\.approval-hmac-key$|\.bak\.[^/]+$)/i;
+const SECRET_OR_BACKUP_RESOURCE_FILE_RE = /(?:^\.env$|^(?:discord|service)\.env$|^\.credentials\.json$|^discord-state\.json$|^\.approval-hmac-key$|\.bak\.[^/]+$)/i;
 
 const HOST_SECRET_HOME_SEGMENTS = new Set([
   ".ssh",
@@ -1489,14 +1489,11 @@ function pruneEmptyDirsUpTo(startDir, stopDir) {
   }
 }
 
-function createProjectSymlinkValidator({ roots, homeDir, hostAgentDir, allowedExternalRoots }) {
+function createProjectSymlinkValidator({ roots, homeDir, hostAgentDir }) {
   const realRoots = roots.map((p) => safeRealPath(p));
   const realHome = safeRealPath(homeDir);
   const realHostPiDir = safeRealPath(path.join(homeDir, ".pi"));
-  const explicitApprovedRoots = [
-    ...realRoots,
-    ...(Array.isArray(allowedExternalRoots) ? allowedExternalRoots.map((p) => safeRealPath(p)) : []),
-  ];
+  const explicitApprovedRoots = [...realRoots];
   for (const hostDirCandidate of [
     path.join(hostAgentDir, "skills"),
     path.join(hostAgentDir, "agents"),
@@ -1545,77 +1542,28 @@ function createProjectSymlinkValidator({ roots, homeDir, hostAgentDir, allowedEx
   };
 }
 
-function createGlobalPiSymlinkValidator({ homeDir, hostPiDir, hostAgentDir, allowedExternalRoots }) {
+/** A folder is no target either when a login or key would come along with it, such as the home folder or `~/.config`. */
+function containsHostSecrets(resolvedTarget, realHome, realHostPiDir) {
+  const secrets = [
+    realHostPiDir,
+    ...[...HOST_SECRET_HOME_SEGMENTS].map((segment) => path.join(realHome, segment)),
+    ...HOST_SECRET_SUBPATHS.map((parts) => path.join(realHome, ...parts)),
+  ];
+  return secrets.some((secret) => isWithinRoot(secret, resolvedTarget));
+}
+
+/** The user's own `~/.pi` may link to any place. Only secrets and runtime files are never followed. */
+function createGlobalPiSymlinkValidator({ homeDir, hostPiDir, hostAgentDir }) {
   const realHome = safeRealPath(homeDir);
   const realHostPiDir = safeRealPath(hostPiDir);
-
-  // Explicit allowlist of static config roots (plus standard dotfiles/stow/config-pi roots).
-  // Never blanket-approves private user home folders such as ~/Documents or ~/Downloads.
-  const approvedStaticDirs = [
-    path.join(realHome, "dotfiles"),
-    path.join(realHome, ".dotfiles"),
-    path.join(realHome, ".config", "pi"),
-    path.join(realHome, ".config", "pi-config"),
-    path.join(realHome, ".local", "share", "chezmoi"),
-  ];
-  for (const dirCandidate of [
-    path.join(hostPiDir, "skills"),
-    path.join(hostAgentDir, "skills"),
-    path.join(hostAgentDir, "agents"),
-    path.join(hostAgentDir, "prompts"),
-    path.join(hostAgentDir, "rules"),
-    path.join(hostAgentDir, "extensions"),
-    path.join(homeDir, ".agents", "skills"),
-  ]) {
-    try {
-      const lst = fs.lstatSync(dirCandidate);
-      if (lst.isDirectory() && !lst.isSymbolicLink()) {
-        approvedStaticDirs.push(safeRealPath(dirCandidate));
-      }
-    } catch { /* absent */ }
-  }
-  if (Array.isArray(allowedExternalRoots)) {
-    for (const ext of allowedExternalRoots) {
-      approvedStaticDirs.push(safeRealPath(ext));
-    }
-  }
-
-  const approvedStaticFiles = new Set();
-  for (const fileCandidate of [
-    path.join(hostPiDir, "pi-config-settings.json"),
-    path.join(hostPiDir, "pi-config-settings.jsonc"),
-    path.join(hostPiDir, "web-search.json"),
-    path.join(hostAgentDir, "mcp.json"),
-    path.join(hostAgentDir, "secrets.jsonc"),
-  ]) {
-    try {
-      const lst = fs.lstatSync(fileCandidate);
-      if (lst.isFile() && !lst.isSymbolicLink()) {
-        approvedStaticFiles.add(safeRealPath(fileCandidate));
-      }
-    } catch { /* absent */ }
-  }
+  const skillRoots = [path.join(hostPiDir, "skills"), path.join(hostAgentDir, "skills"), path.join(homeDir, ".agents", "skills")];
 
   return (realTarget, srcPath = "") => {
     const resolvedTarget = path.resolve(realTarget);
-    if (isHostSecretOrSystemTarget(resolvedTarget, realHome, realHostPiDir)) {
-      return false;
-    }
-    const baseName = path.basename(resolvedTarget);
-    // Allow skill bundle files (e.g. uv.lock, reference.db) while still rejecting dynamic/secret filenames for non-skill static configs.
-    const isUnderSkillTree =
-      typeof srcPath === "string" &&
-      (isWithinRoot(srcPath, path.join(hostPiDir, "skills")) ||
-        isWithinRoot(srcPath, path.join(hostAgentDir, "skills")) ||
-        isWithinRoot(srcPath, path.join(homeDir, ".agents", "skills")));
-    if (!isUnderSkillTree && isExcludedGlobalPiFileName(baseName)) {
-      return false;
-    }
-    if (approvedStaticFiles.has(resolvedTarget)) return true;
-    for (const approved of approvedStaticDirs) {
-      if (isWithinRoot(resolvedTarget, approved)) return true;
-    }
-    return false;
+    if (isHostSecretOrSystemTarget(resolvedTarget, realHome, realHostPiDir)) return false;
+    if (containsHostSecrets(resolvedTarget, realHome, realHostPiDir)) return false;
+    // Skills may bundle files such as uv.lock or reference.db, which are runtime files elsewhere.
+    return skillRoots.some((root) => isWithinRoot(srcPath, root)) || !isExcludedGlobalPiFileName(path.basename(resolvedTarget));
   };
 }
 
@@ -1653,7 +1601,6 @@ export function syncProjectPiResources(opts) {
     roots,
     homeDir,
     hostAgentDir,
-    allowedExternalRoots: opts.allowedExternalRoots,
   });
   const shouldSkipProjectConfigEntry = (name, isDir) =>
     isDir ? isExcludedProjectPiDirName(name) : isExcludedProjectPiFileName(name);
@@ -2402,7 +2349,6 @@ export function prepareSandboxAgentDir(opts) {
     homeDir,
     hostPiDir,
     hostAgentDir,
-    allowedExternalRoots: opts.allowedExternalRoots,
   });
 
   const resolveSnapshotMount = (srcDir, snapDir, extraOpts = {}) => {
@@ -2496,34 +2442,39 @@ export function prepareSandboxAgentDir(opts) {
     }
   }
 
-  // Mirror static JSON/JSONC config files directly under `~/.pi/agent/extensions/` (e.g. gortex.json)
-  // without clobbering the writable container extensions directory.
+  // The user's own extensions with their config, one mount per entry, so that the container's folder stays writable.
   const hostAgentExtDir = path.join(hostAgentDir, "extensions");
   const stagedAgentExtConfigDir = path.join(hostGlobalPiStageDir, "agent-extensions");
   const activeExtConfigNames = new Set();
-  let extEntries = [];
+  let extNames = [];
   try {
-    if (fs.statSync(hostAgentExtDir).isDirectory()) {
-      extEntries = fs.readdirSync(hostAgentExtDir, { withFileTypes: true });
-    }
+    extNames = fs.readdirSync(hostAgentExtDir);
   } catch {
-    extEntries = [];
+    extNames = [];
   }
-  for (const entry of extEntries) {
-    const name = entry.name;
-    if (!/^[^/]+\.jsonc?$/i.test(name)) continue;
-    if (isExcludedGlobalPiFileName(name) || /[:\x00-\x1f\x7f]/.test(name)) continue;
-    const srcFile = path.join(hostAgentExtDir, name);
-    const dstFile = path.join(stagedAgentExtConfigDir, name);
-    const staged = resolveGlobalFileSnapshot(srcFile, dstFile);
-    if (staged) {
-      activeExtConfigNames.add(name);
-      hostGlobalPiMounts.push({
-        hostPath: staged,
-        containerPath: `/home/peer/.pi/agent/extensions/${name}`,
-      });
-      nextAgentPlaceholders.add(`extensions/${name}`);
-    }
+  for (const name of extNames) {
+    if (/[:\x00-\x1f\x7f]/.test(name)) continue;
+    const srcPath = path.join(hostAgentExtDir, name);
+    // The peer has this package already.
+    if (isBundledHostPackagePath(srcPath, piConfigDir)) continue;
+    let isDir = false;
+    try {
+      isDir = fs.statSync(srcPath).isDirectory();
+    } catch { /* resolveGlobalFileSnapshot handles it */ }
+    if (shouldSkipGlobalConfigEntry(name, isDir)) continue;
+    const stagedPath = path.join(stagedAgentExtConfigDir, name);
+    const staged = isDir
+      ? resolveSnapshotMount(srcPath, stagedPath, {
+        validateRealTarget: validateGlobalRealTarget,
+        // An extension may have source folders named `cache` or `run`.
+        shouldSkipEntry: (entry, entryIsDir) => (entryIsDir ? entry === ".git" : isSecretOrBackupResourceFileName(entry)),
+      })
+      : resolveGlobalFileSnapshot(srcPath, stagedPath);
+    if (!staged) continue;
+    activeExtConfigNames.add(name);
+    hostGlobalPiMounts.push({ hostPath: staged, containerPath: `/home/peer/.pi/agent/extensions/${name}` });
+    if (isDir) ensureAgentDirPlaceholder(`extensions/${name}`);
+    else nextAgentPlaceholders.add(`extensions/${name}`);
   }
   if (activeExtConfigNames.size === 0) {
     try { fs.rmSync(stagedAgentExtConfigDir, { recursive: true, force: true }); } catch { /* ignore */ }
@@ -3102,7 +3053,6 @@ export function prepareSandboxWorkspace(opts) {
         sourceCwd: existingMarker.sourceCwd,
         homeDir: opts.homeDir,
         hostAgentDir: opts.hostAgentDir,
-        allowedExternalRoots: opts.allowedExternalRoots,
         previousStagedFiles: existingMarker?.stagedProjectPiFiles,
         execFileSync: execFn,
         logger: log,
@@ -3179,7 +3129,6 @@ export function prepareSandboxWorkspace(opts) {
       sourceCwd: resolvedSource,
       homeDir: opts.homeDir,
       hostAgentDir: opts.hostAgentDir,
-      allowedExternalRoots: opts.allowedExternalRoots,
       previousStagedFiles: existingMarker?.stagedProjectPiFiles,
       execFileSync: execFn,
       logger: log,
@@ -3374,7 +3323,6 @@ export function prepareSandboxWorkspace(opts) {
       sourceCwd: resolvedSource,
       homeDir: opts.homeDir,
       hostAgentDir: opts.hostAgentDir,
-      allowedExternalRoots: opts.allowedExternalRoots,
       execFileSync: execFn,
       logger: log,
     });

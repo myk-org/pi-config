@@ -114,7 +114,7 @@ export function readGlobalPiWsBind(env: NodeJS.ProcessEnv = process.env): string
   }
   for (const filePath of candidates) {
     try {
-      const st = fs.lstatSync(filePath);
+      const st = fs.statSync(filePath);
       if (!st.isFile() || st.size > 256 * 1024) continue;
       const parsed = JSON.parse(stripJsonc(fs.readFileSync(filePath, "utf8")));
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
