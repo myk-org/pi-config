@@ -568,6 +568,7 @@ export const GOOGLE_DECISION_PROVIDER = "google";
 
 /** Provider setting keys mapped to their paired model setting key (auto-cleared when provider changes). */
 export const PAIRED_MODEL_KEYS: Readonly<Record<string, string>> = {
+  default_provider: "default_model",
   agent_provider: "agent_model",
   internal_operations_provider: "internal_operations_model",
   decision_model_provider: "decision_model_id",
@@ -589,6 +590,7 @@ export type ModelSelectItem = {
 };
 
 export type ModelPickerPairedSettings = {
+  default_provider?: string;
   agent_provider?: string;
   internal_operations_provider?: string;
   decision_model_provider?: string;
@@ -608,6 +610,7 @@ export function resolveModelPickerProvider(
   key: string,
   paired: ModelPickerPairedSettings = {},
 ): string | undefined {
+  if (key === "default_model") return paired.default_provider?.trim() || undefined;
   if (key === "agent_model") {
     const p = paired.agent_provider?.trim();
     log.debug("resolveModelPickerProvider", { key, provider: p || undefined });

@@ -426,6 +426,11 @@ export async function restoreDefaultModelOnSessionStart(opts: {
   /** CLI argv for --model/--provider/--models skip (default process.argv). */
   argv?: string[];
   /**
+   * The model to start with instead of the default in Pi's settings: `default_model`, or the model of a
+   * continued session. `enabledModels` does not hold it back, as it was asked for by name.
+   */
+  wanted?: { provider: string; id: string };
+  /**
    * Live current model (e.g. () => ctx.model). Re-checked before each attempt
    * and immediately before setModel; abort if already at default or user
    * switched away from the session_start snapshot (or changed mid-flight
@@ -433,16 +438,14 @@ export async function restoreDefaultModelOnSessionStart(opts: {
    */
   getCurrentModel?: () => { provider: string; id: string } | undefined;
 }): Promise<boolean> {
-  const {
-    defaultProvider,
-    defaultModel,
-    enabledModels,
-  } = readPiAgentDefaults({
-    settingsPath: opts.settingsPath,
-    agentDir: opts.agentDir,
-    cwd: opts.cwd,
-    projectTrusted: opts.projectTrusted,
-  });
+  const { defaultProvider, defaultModel, enabledModels }: PiAgentDefaults = opts.wanted
+    ? { defaultProvider: opts.wanted.provider, defaultModel: opts.wanted.id }
+    : readPiAgentDefaults({
+        settingsPath: opts.settingsPath,
+        agentDir: opts.agentDir,
+        cwd: opts.cwd,
+        projectTrusted: opts.projectTrusted,
+      });
   const current = opts.ctx.model;
   const currentProvider = current?.provider;
   const currentModelId = current?.id;

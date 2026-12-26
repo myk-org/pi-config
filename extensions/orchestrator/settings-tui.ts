@@ -491,6 +491,7 @@ export function buildCategoryItems(
       // Global never picks up Project's provider and refreshes stay fresh.
       item.submenu = (current: string, done: (val?: string) => void): Component => {
         const normalizedCurrent = current === EMPTY_VALUE_SENTINEL ? "" : current.trim();
+        const defaultProviderVal = resolveSettingForScope(cwd, "default_provider", editScope)?.value;
         const agentProviderVal = resolveSettingForScope(cwd, "agent_provider", editScope)?.value;
         const internalProviderVal = resolveSettingForScope(cwd, "internal_operations_provider", editScope)?.value;
         const decisionProviderVal = resolveSettingForScope(cwd, "decision_model_provider", editScope)?.value;
@@ -498,6 +499,7 @@ export function buildCategoryItems(
           key,
           modelList,
           {
+            default_provider: typeof defaultProviderVal === "string" ? defaultProviderVal : "",
             agent_provider: typeof agentProviderVal === "string" ? agentProviderVal : "",
             internal_operations_provider: typeof internalProviderVal === "string" ? internalProviderVal : "",
             decision_model_provider: typeof decisionProviderVal === "string" ? decisionProviderVal : "",

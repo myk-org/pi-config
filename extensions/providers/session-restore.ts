@@ -17,6 +17,7 @@ import { isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import {
   clampSavedThinkingLevel,
+  continuedSessionModel,
   hasExplicitThinkingArg,
   isThinkingLevel,
   modelThinkingKey,
@@ -28,13 +29,30 @@ import {
   type SavedThinkingLevel,
   type ThinkingRestoreContext,
 } from "./last-thinking-level.js";
+import { getSetting } from "../orchestrator/project-settings.js";
 import { restoreDefaultModelOnSessionStart, type ModelLike } from "./restore-default-model.js";
 
 const log = createLogger("providers");
 
+type ReadDefault = (cwd: string, key: "default_provider" | "default_model" | "default_thinking") => string;
+
+/** What a new session starts with, from pi-config's own settings. */
+function sessionDefaults(cwd: string | undefined, readSetting: ReadDefault = getSetting) {
+  const read = (key: Parameters<ReadDefault>[1]): string => readSetting(cwd ?? process.cwd(), key).trim();
+  const provider = read("default_provider");
+  const id = read("default_model");
+  const thinking = read("default_thinking");
+  return {
+    model: provider && id ? { provider, id } : undefined,
+    thinking: isThinkingLevel(thinking) ? thinking : undefined,
+  };
+}
+
 export type SessionRestoreOptions = {
   /** Override thinking-level state file path (tests). */
   thinkingStatePath?: string;
+  /** Reads `default_provider`, `default_model` and `default_thinking` (tests). */
+  readSetting?: ReadDefault;
   /** CLI argv scanned for --model/--provider/--models/--thinking overrides. */
   argv?: string[];
   /** Optional hook invoked on session_start and session_shutdown to reset sibling extension state. */
@@ -123,7 +141,7 @@ export function registerSessionRestore(
     }
   };
 
-  const applyPreference = (model: RuntimeModel | undefined, reason: string): boolean => {
+  const applyPreference = (model: RuntimeModel | undefined, reason: string, wanted?: SavedThinkingLevel): boolean => {
     const key = modelThinkingKey(model);
     if (!model || model.reasoning !== true || !key) {
       log.debug("thinking preference model restore skipped", {
@@ -133,7 +151,7 @@ export function registerSessionRestore(
       });
       return false;
     }
-    const requested = preferredThinkingLevel(model, readThinkingLevelState(opts.thinkingStatePath));
+    const requested = wanted ?? preferredThinkingLevel(model, readThinkingLevelState(opts.thinkingStatePath));
     if (!requested) return false;
     const effective = clampSavedThinkingLevel(model, requested);
     if (activeTransientModels.includes(key)) {
@@ -169,6 +187,7 @@ export function registerSessionRestore(
   ): Promise<boolean> => {
     const cwd = typeof ctx?.cwd === "string" ? ctx.cwd : undefined;
     const projectTrusted = readProjectTrusted(ctx, cwd, reason);
+    const defaults = sessionDefaults(cwd, opts.readSetting);
 
     try {
       const restored = await restoreDefaultModelOnSessionStart({
@@ -179,6 +198,7 @@ export function registerSessionRestore(
         reason,
         cwd,
         projectTrusted,
+        wanted: continuedSessionModel(ctx) ?? defaults.model,
         argv: opts.argv,
         signal: run.controller.signal,
         getCurrentModel: () => {
@@ -245,7 +265,7 @@ export function registerSessionRestore(
         });
         return false;
       }
-      return applyPreference(currentModel, `session_${reason || "unknown"}`);
+      return applyPreference(currentModel, `session_${reason || "unknown"}`, defaults.thinking);
     } catch (err) {
       log.warn("session-restore session_start error", {
         reason,
@@ -339,7 +359,8 @@ export function registerSessionRestore(
     // Fire-and-forget so session_start is never blocked by retries (#753).
     run.done = runSessionRestore(run, reason, ctx);
     lastRestoreDone = run.done;
-    void run.done;
+    // A default of our own must be in place before the first answer, for example with `pi -p`.
+    if (sessionDefaults(ctx?.cwd, opts.readSetting).model) return run.done.then(() => {});
   });
 
   pi.on("model_select", (event, ctx) => {
