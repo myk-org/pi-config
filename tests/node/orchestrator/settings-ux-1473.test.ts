@@ -23,7 +23,8 @@ import {
   filterSettingsAcrossCategories,
   refreshItem,
 } from "../../../extensions/orchestrator/settings-tui.js";
-import { readableName, type SettingRow } from "../../../extensions/orchestrator/settings-tui-view.js";
+import { readableName } from "../../../extensions/orchestrator/settings-tui-helpers.js";
+import type { SettingRow } from "../../../extensions/orchestrator/settings-tui-view.js";
 import { AgentOverridesSubmenu } from "../../../extensions/orchestrator/settings-tui-submenus.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
@@ -145,13 +146,17 @@ describe("scope-aware settings display, sidebar, and cross-category search (#147
     const allItems = Object.entries(SETTINGS_KEYS).map(([id, def]) => ({ id, description: def.description }));
     assert.ok(filterSettingsAcrossCategories(allItems, "trail").some((m) => m.id === "trail_enable"));
 
+    for (const [query, key] of [["cron log level", "log_cron"], ["hub token", "pi_ws_hub_token"]] as const) {
+      assert.equal(filterSettingsAcrossCategories(allItems, query)[0]?.id, key);
+    }
+
     const searchOverlay = new SettingsOverlay(makeFakeTui(30), stubTheme, projectDir, undefined, "project", () => {}, () => {});
     for (const ch of "turn snap") searchOverlay.handleInput(ch);
     assert.match(stripAnsi(searchOverlay.render(120).join("\n")), /❯ Session › Turn snapshots +on +default/);
   });
 
   it("lists under Changed what does not have its default, and counts a new change at once", () => {
-    writeFileSync(join(projectDir, ".pi", "pi-config-settings.json"), JSON.stringify({ use_worktrees: true }), "utf8");
+    writeFileSync(join(projectDir, ".pi", "pi-config-settings.json"), JSON.stringify({ use_worktrees: true, commit_trailer: SETTINGS_KEYS.commit_trailer!.default }), "utf8");
     clearSettingsCache();
     const categories = CATEGORIES.filter((category) => category.label === "Git");
     const authProof = testTuiSettingsProof("settings-tui-changed-test");
@@ -165,10 +170,15 @@ describe("scope-aware settings display, sidebar, and cross-category search (#147
     overlay.handleInput(UP);
     assert.match(screen(), /Git › Use worktrees +on +project/);
     assert.doesNotMatch(screen(), /Commit trailer/);
+    overlay.handleInput(RIGHT);
+    overlay.handleInput(" "); // DCO is back at its default
+    assert.match(screen(), /Changed +1/);
+    assert.doesNotMatch(screen(), /DCO/);
+    assert.match(screen(), /❯ .*Use worktrees/);
   });
 
   it("fits the terminal, however small it is", () => {
-    for (const [width, rows] of [[120, 40], [80, 24], [48, 12]] as const) {
+    for (const [width, rows] of [[120, 40], [80, 24], [52, 24], [48, 12], [34, 24]] as const) {
       const overlay = new SettingsOverlay(makeFakeTui(rows), stubTheme, projectDir, undefined, "project", () => {}, () => {});
       const lines = overlay.render(width);
       assert.ok(lines.length <= rows, `${lines.length} rows of ${rows}`);

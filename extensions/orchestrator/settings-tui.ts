@@ -44,6 +44,7 @@ import {
   type SettingsSourceSnapshot,
   clearSettingsCache,
   cloneDefaultValue,
+  isDefaultSettingValue,
   getSettingEnvValue,
   isRemoteMachinesEnabled,
   loadSettingsSourceSnapshot,
@@ -102,7 +103,8 @@ import {
   ModelListSubmenu,
   SelectSubmenu,
 } from "./settings-tui-submenus.js";
-import { listWindow, readableName, renderSettingDetails, renderSettingRows, type SettingRow } from "./settings-tui-view.js";
+import { readableName } from "./settings-tui-helpers.js";
+import { listWindow, renderSettingDetails, renderSettingRows, type SettingRow } from "./settings-tui-view.js";
 
 // Re-export helpers for external consumers
 const log = createLogger("settings_tui");
@@ -941,7 +943,7 @@ export class SettingsOverlay implements Component {
       component.dispose?.();
     } catch { /* ignore */ }
     clearSettingsCache();
-    this.allSearchItemsCache = null;
+    this.reread();
     this.pendingExternalRefresh = false;
     const state = getSettingsListState(this.settingsList);
     const selectedId = state.displayItems[state.selectedIndex]?.id;
@@ -975,8 +977,32 @@ export class SettingsOverlay implements Component {
   private findChanged(): void {
     const snapshot = this.getTooltipSnapshot();
     const keys = this.groups.flatMap((group) => group.keys)
-      .filter((key) => (resolveTuiScopeSetting(this.cwd, key, this.editScope, snapshot)?.source ?? "D") !== "D");
+      .filter((key) => {
+        const resolved = resolveTuiScopeSetting(this.cwd, key, this.editScope, snapshot);
+        return resolved !== null && !isDefaultSettingValue(SETTINGS_KEYS[key]!, resolved.value);
+      });
     this.categories = [...this.groups, { label: CHANGED_LABEL, keys }];
+  }
+
+  /** Resolving every setting reads files and may ask git, so it happens on a change, not on every key press. */
+  private reread(): void {
+    this.tooltipSnapshot = null;
+    this.allSearchItemsCache = null;
+    this.findChanged();
+  }
+
+  /** Values changed: forget what was read, and drop rows from an open Changed list that are back at their default. */
+  private valuesChanged(): void {
+    this.reread();
+    if (this.searchQuery || this.categories[this.categoryIndex]?.label !== CHANGED_LABEL) return;
+    const { displayItems, selectedIndex } = getSettingsListState(this.settingsList);
+    const keys = this.categories[this.categoryIndex]!.keys;
+    const left = displayItems.filter((item) => keys.includes(item.id));
+    if (left.length === displayItems.length && left.length === keys.length) return;
+    // Stay on the same setting, or on the one that took its place.
+    const next = displayItems.slice(selectedIndex).find((item) => keys.includes(item.id)) ?? left.at(-1);
+    this.rebuild();
+    if (next) this.settingsList.selectItem(next.id);
   }
 
   private getAllSearchItems(): SettingRow[] {
@@ -1009,7 +1035,7 @@ export class SettingsOverlay implements Component {
   /** Refresh rendered setting values after a background update (e.g. Rex auto-import) without disrupting the user. */
   public refreshAfterExternalChange(bannerText?: string, level: "warning" | "error" | "info" = "info"): void {
     clearSettingsCache();
-    this.allSearchItemsCache = null;
+    this.reread();
     if (bannerText) {
       this.setStatusBanner(bannerText, level);
     }
@@ -1031,7 +1057,7 @@ export class SettingsOverlay implements Component {
     this.tui.requestRender();
   }
 
-  private createSettingsList(items: SettingRow[], isSearchMode: boolean): SettingsList {
+  private createSettingsList(items: SettingRow[]): SettingsList {
     const rows = this.tui.terminal.rows || 30;
     const maxVisible = Math.max(5, Math.min(20, rows - 13));
 
@@ -1114,12 +1140,9 @@ export class SettingsOverlay implements Component {
         }
 
         // Invalidate cached cross-category items & tooltip snapshot so hover/search reflect fresh values.
-        this.tooltipSnapshot = null;
-        this.findChanged();
-        if (!isSearchMode) this.allSearchItemsCache = null;
-
         // Update label + value in-place strictly for the active scope.
         if (item) refreshItem(item, this.cwd, this.editScope);
+        this.valuesChanged();
         this.onSettingChanged?.(id);
         this.invalidate();
         this.tui.requestRender();
@@ -1130,8 +1153,6 @@ export class SettingsOverlay implements Component {
   }
 
   private rebuild(): void {
-    this.tooltipSnapshot = null;
-    this.findChanged();
     const query = this.searchQuery;
     if (query.length > 0) {
       const allItems = this.getAllSearchItems();
@@ -1140,7 +1161,7 @@ export class SettingsOverlay implements Component {
         query,
         (id) => this.getCategoryLabelFor(id),
       );
-      this.settingsList = this.createSettingsList(this.currentItems, true);
+      this.settingsList = this.createSettingsList(this.currentItems);
     } else {
       // Provider/model metadata is resolved lazily per rebuild (never pinned for the whole overlay
       // visit) so models discovered asynchronously while the overlay is open appear on switch.
@@ -1158,7 +1179,7 @@ export class SettingsOverlay implements Component {
             : undefined,
         },
       );
-      this.settingsList = this.createSettingsList(this.currentItems, false);
+      this.settingsList = this.createSettingsList(this.currentItems);
     }
     this.invalidate();
   }
@@ -1278,7 +1299,7 @@ export class SettingsOverlay implements Component {
       if (this.pendingExternalRefresh && !afterState.hasActiveSubmenu) {
         const selectedId = afterState.displayItems[afterState.selectedIndex]?.id;
         this.pendingExternalRefresh = false;
-        this.allSearchItemsCache = null;
+        this.reread();
         this.rebuild();
         if (selectedId) {
           this.settingsList.selectItem(selectedId);
@@ -1292,7 +1313,7 @@ export class SettingsOverlay implements Component {
     // Tab switches scope (Project <-> Global) and refreshes all displayed items immediately.
     if (matchesKey(data, Key.tab)) {
       this.editScope = this.editScope === "project" ? "global" : "project";
-      this.allSearchItemsCache = null;
+      this.reread();
       this.clearStatusBanner();
       log.debug("settings_scope_toggled", { scope: this.editScope, query: this.searchQuery });
       this.rebuild();
@@ -1389,10 +1410,8 @@ export class SettingsOverlay implements Component {
             this.notify(`${readableName(selectedItem.id)} is not set in the ${this.editScope} settings`, "info");
           } else {
             this.notify(`${readableName(selectedItem.id)} removed from the ${this.editScope} settings`, "info");
-            this.tooltipSnapshot = null;
-            this.findChanged();
-            this.allSearchItemsCache = null;
             refreshItem(selectedItem, this.cwd, this.editScope);
+            this.valuesChanged();
             this.onSettingChanged?.(selectedItem.id);
           }
           this.invalidate();
@@ -1459,10 +1478,11 @@ export class SettingsOverlay implements Component {
 
     const matchCounts = new Map<string, number>();
     if (isSearchMode) {
+      const changed = new Set(this.categories.find((category) => category.label === CHANGED_LABEL)?.keys);
       for (const item of this.currentItems) {
         const cat = this.getCategoryLabelFor(item.id);
         matchCounts.set(cat, (matchCounts.get(cat) ?? 0) + 1);
-        if (item.source !== "D") matchCounts.set(CHANGED_LABEL, (matchCounts.get(CHANGED_LABEL) ?? 0) + 1);
+        if (changed.has(item.id)) matchCounts.set(CHANGED_LABEL, (matchCounts.get(CHANGED_LABEL) ?? 0) + 1);
       }
     }
 
@@ -1522,14 +1542,14 @@ export class SettingsOverlay implements Component {
     const search = this.hasRawSearch
       ? (this.searchInput.render(Math.max(8, width - 1))[0] ?? "")
       : theme.fg("dim", this.focusPane === "items" ? "Type to search all settings" : "→ then type to search all settings");
-    const head = [` ${search}`, theme.fg("border", "─".repeat(width))];
+    const head = [truncateToWidth(` ${search}`, width, ""), theme.fg("border", "─".repeat(width))];
     const category = this.categories[this.categoryIndex]?.label;
     if (shouldShowHostResourcesHint(category, this.currentItems.map((item) => item.id), isSearchMode)) {
-      head.push(`   ${theme.fg("dim", formatHostResourcesHint())}`);
+      head.push(truncateToWidth(`   ${theme.fg("dim", formatHostResourcesHint())}`, width, "…"));
     }
     if (this.currentItems.length === 0) {
       const text = isSearchMode ? `No setting matches "${this.searchQuery}"` : "Nothing is changed here. All settings have their default.";
-      return [...head, `   ${theme.fg("dim", text)}`];
+      return [...head, truncateToWidth(`   ${theme.fg("dim", text)}`, width, "…")];
     }
 
     const { displayItems, selectedIndex } = getSettingsListState(this.settingsList);

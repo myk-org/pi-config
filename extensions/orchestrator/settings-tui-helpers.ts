@@ -408,6 +408,25 @@ export function computeSidebarWindow(
   return { start, end: Math.min(total, start + maxVisible) };
 }
 
+const WORDS: Record<string, string> = {
+  acp: "ACP", afk: "AFK", ai: "AI", cpus: "CPUs", cwd: "working folder", dco: "DCO", dir: "folder", e2e: "E2E", id: "ID", pi: "Pi",
+  pidash: "PiDash", pids: "process", pidiff: "PiDiff", pitasks: "Pi tasks", qa: "Q&A", sdk: "SDK", statuspage: "Status Page", tui: "TUI", url: "URL", ws: "hub",
+};
+const UNITS: Record<string, string> = { ms: "ms", s: "seconds", seconds: "seconds", minutes: "minutes", hours: "hours", days: "days", pct: "%" };
+
+/** `backup_model_failover_cooldown_minutes` → `Backup model failover cooldown (minutes)` */
+export function readableName(key: string): string {
+  const words = key.split("_");
+  const def = SETTINGS_KEYS[key];
+  if (def?.group === "Logging" && words[0] === "log") words.push(words.shift()!, "level");
+  // The value says on or off. `remote_machines_enabled` stays, because `remote_machines` is a setting too.
+  if (words.length > 1 && /^enabled?$/.test(words.at(-1)!) && !SETTINGS_KEYS[words.slice(0, -1).join("_")]) words.pop();
+  const unit = words.length > 1 && def?.type !== "string" ? UNITS[words.at(-1)!] : undefined;
+  if (unit) words.pop();
+  const text = words.map((word) => WORDS[word] ?? word).filter((word, i, all) => word !== all[i - 1]).join(" ");
+  return text.charAt(0).toUpperCase() + text.slice(1) + (unit ? ` (${unit})` : "");
+}
+
 /** Cross-category search matcher over setting keys, category names, and descriptions. */
 export function filterSettingsAcrossCategories<T extends { id: string; description?: string }>(
   items: readonly T[],
@@ -416,7 +435,6 @@ export function filterSettingsAcrossCategories<T extends { id: string; descripti
 ): T[] {
   const q = query.trim().toLowerCase();
   if (!q) return [...items];
-  // The screen shows the key in words, so people type it in words.
   const qId = q.replace(/[\s-]+/g, "_");
 
   const exactId: T[] = [];
@@ -426,14 +444,15 @@ export function filterSettingsAcrossCategories<T extends { id: string; descripti
 
   for (const item of items) {
     const idLower = item.id.toLowerCase();
+    const nameLower = readableName(item.id).toLowerCase();
     const catLower = getCategoryLabel(item.id).toLowerCase();
     const descLower = (item.description || "").toLowerCase();
 
-    if (idLower === qId || catLower === q) {
+    if (idLower === qId || nameLower === q || catLower === q) {
       exactId.push(item);
-    } else if (idLower.startsWith(qId) || idLower.includes(`_${qId}`) || catLower.startsWith(q)) {
+    } else if (idLower.startsWith(qId) || idLower.includes(`_${qId}`) || ` ${nameLower}`.includes(` ${q}`) || catLower.startsWith(q)) {
       prefixOrWordId.push(item);
-    } else if (idLower.includes(qId) || catLower.includes(q) || descLower.includes(q)) {
+    } else if (idLower.includes(qId) || nameLower.includes(q) || catLower.includes(q) || descLower.includes(q)) {
       substringMatch.push(item);
     } else {
       // Subsequence fuzzy fallback on key + category

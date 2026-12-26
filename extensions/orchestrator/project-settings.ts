@@ -154,6 +154,11 @@ export type AnySettingValue =
 export type SettingsScope = "project" | "global";
 export type SettingSource = "P" | "G" | "P+G" | "E" | "D";
 
+/** How people read a source, the same in the TUI, PiDash and Discord. */
+export const SOURCE_WORDS: Record<SettingSource, string> = {
+  P: "project", G: "global", "P+G": "project + global", E: "environment", D: "default",
+};
+
 export interface SettingsKeyDef {
   description: string;
   type: string;
