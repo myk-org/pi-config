@@ -5,6 +5,8 @@
  * `bash true` or `return "waiting"` instead, get an empty result, and do it again: real sessions
  * had more than 600 such turns in a row, each one a full request. The second no-op in a row is
  * refused and ends the turn. Nothing is lost: results and messages start a new turn by themselves.
+ * With text in the same message even the first one is refused: the model has said what it had to
+ * say, and in 1,336 real cases only two went on with real work.
  *
  * The same goes for the same status question again and again, with nothing else in between.
  */
@@ -40,6 +42,7 @@ export function isNoopCall(toolName: string, input: Record<string, unknown> | un
 
 export function registerIdleTurnGuard(pi: ExtensionAPI): void {
   let noops = 0;
+  let saidSomething = false;
   /** How often each status question was asked since something else happened. */
   const asked = new Map<string, number>();
   /** Running scripts by call id, and those whose own calls used up the limit of a status question. */
@@ -61,6 +64,10 @@ export function registerIdleTurnGuard(pi: ExtensionAPI): void {
   pi.on("message_start", (event) => {
     // A result or a message that arrives during the turn is a reason to look at the status again.
     if (event.message.role === "user" || event.message.role === "custom") forgetQuestions();
+  });
+  pi.on("message_end", (event) => {
+    if (event.message.role !== "assistant") return;
+    saidSomething = event.message.content.some((part) => part.type === "text" && part.text.trim() !== "");
   });
   pi.on("tool_call", (event) => {
     if (!isNoopCall(event.toolName, event.input)) {
@@ -87,7 +94,7 @@ export function registerIdleTurnGuard(pi: ExtensionAPI): void {
       return times > limit ? endLoop(event.toolName) : undefined;
     }
     noops += 1;
-    if (noops < 2) return;
+    if (noops < 2 && (!saidSomething || event.parentToolCallId !== undefined)) return;
     log.info("idle_turn_ended", "tool", event.toolName);
     return { block: true, terminate: true, reason: IDLE_TURN_REASON };
   });
