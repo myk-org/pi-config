@@ -1,5 +1,46 @@
 # Changelog
 
+## [8.17.0] - 2026-12-26
+
+- **Reviews Need Fewer Model Requests** — Code prepares and publishes `/pr-review` (#2244), all
+  reviewers share one brief (#2263), and findings are read and answered by number (#2247). Reviewers
+  start and end the turn at once, and their results arrive in one message (#2272).
+- **Monitoring Without A Model** — A cron can run a command without an LLM and report only output
+  that is new (#2198).
+- **Slow Commands In The Background** — `background_command` runs a slow command and wakes the
+  session with the result, without an agent (#2182).
+- **Release In One Command** — `/release` drafts notes and versions in code (#2183). After your
+  approval one command bumps, merges and creates the releases (#2187).
+- **Fewer Turns That Only Wait** — Status polling loops end (#2260), a do-nothing call next to a
+  message ends the turn (#2271), and results that need no action start none (#2266).
+- **Shorter Git Agents** — `git-expert` and `github-expert` need less than a third of the
+  instructions. Git itself writes the commit trailer and sign-off, which needs Git 2.32 (#2251).
+- **Merge Conflicts** — `myk-pi-tools conflicts` shows a conflict and joins blocks where both sides
+  only added lines (#2256).
+- **Mandatory Skills** — The skill text comes with the refusal, which saves a turn (#2215).
+- **Memory** — The search needs a fifth of the CPU time (#2268) and lists expired entries last.
+  `memory_reflect` and `memory_consolidate` are gone, because search and dreaming do the same
+  (#2276).
+- **PiDash Sessions** — New session, Switch session and Q&A jump work in a fresh session (#2232).
+  Prompt templates and skills sent from the browser are expanded (#2224). Undelivered messages and
+  failed new sessions are shown (#2236).
+- **PiDash Git Status** — A slow scan keeps the last known status (#2275), and background checks no
+  longer block a commit (#2223).
+- **Hub Token And Proxies** — The Status Page no longer sends requests to local servers, the hub
+  token included, through `http_proxy` (#2242).
+- **Servers Survive Bad Requests** — An invalid request URL no longer ends the PiDash or pidiff
+  server (#2208).
+- **pidiff** — Every changed file is shown, also with names outside ASCII (#2209).
+- **Status Page** — A card stays, marked stale, when its checks can't be read (#2240).
+- **Usage And Cost** — Turns of a forked session are counted once (#2229).
+- **COMS** — Queued messages arrive when a busy peer is back (#2235).
+- **Bash Guards** — Only what is really risky is refused (#2185, #2252). Commands for a remote `rex`
+  server are allowed (#2217), and a script approval covers `./` spellings too (#2200).
+- **Review Prompts** — `/query-db`, `/refine-review` and `/coderabbit-rate-limit` work again, and
+  replies of Qodo no longer count as declined findings (#2248).
+- **Working Tree** — The review loop never resets your working tree (#2258).
+- **Windows** — Not supported. The Windows code is gone, and npm refuses the install there (#2277).
+
 ## [8.16.0] - 2026-12-25
 
 - **Model Tiers** — List models for hard, simple and mechanical work in `high_tier_models`,
