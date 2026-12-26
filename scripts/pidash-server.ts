@@ -49,7 +49,7 @@ import type { RegistryRow, SpawnSlotReservation, SpawnSlotWaiter, SupervisionRec
 import { loadMergedDiscordEnv } from "../extensions/pidash/discord-config.ts";
 import { resolveVoiceSttConfig } from "../extensions/pidash/discord-voice.ts";
 import { createVoiceSessionTokenStore, createVoiceTranscribeRouter } from "../extensions/pidash/voice-route.ts";
-import { createAsyncDebugLogWriter, createDaemonServer, parseBindArgFromArgv, resolveUiDir } from "./daemon-shared.ts";
+import { createDaemonServer, parseBindArgFromArgv, resolveUiDir } from "./daemon-shared.ts";
 import { collectUsage, createPidashApiRouter, type LiveTaskRecord } from "./pidash-api.ts";
 import { setupDiscordBot, type DiscordBotHandle } from "./pidash-discord.ts";
 import {
@@ -153,7 +153,6 @@ export interface StartPidashServerOptions {
   uiDir?: string;
   enableDiscord?: boolean;
   registerSignalHandlers?: boolean;
-  enableDebugLogFile?: boolean;
   /** Optional explicit daemon-internal settings auth secret override (tests). */
   settingsAuthSecret?: Buffer | string;
 }
@@ -457,23 +456,8 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
   };
   const enableDiscord = opts.enableDiscord ?? true;
 
-  const debugLogWriter =
-    opts.enableDebugLogFile !== false
-      ? createAsyncDebugLogWriter(
-          path.join(process.env.HOME || "/tmp", ".pi", "pidash-debug.log"),
-          (msg, err) => serverLog.warn(msg, err),
-        )
-      : null;
-
-  if (debugLogWriter && registerSignalHandlers) {
-    process.on("beforeExit", () => { void debugLogWriter.flush(); });
-  }
-
   function log(msg: string) {
     serverLog.info(msg);
-    if (debugLogWriter) {
-      debugLogWriter.write(`${new Date().toISOString()} [srv] ${msg}\n`);
-    }
   }
 
   // Pluggable event hooks — Discord bot registers here to receive pi events
@@ -1568,7 +1552,6 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
       activeComsFetchTouched = null;
       activeTasksFetchTouched = null;
       hubClient.close();
-      if (debugLogWriter) await debugLogWriter.flush();
     },
   });
 

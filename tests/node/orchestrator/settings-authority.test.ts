@@ -847,7 +847,6 @@ describe("unified settings mutation authority (#1941)", () => {
       piWsUrl: `ws://127.0.0.1:${server.port}/ws/client`,
       enableDiscord: false,
       registerSignalHandlers: false,
-      enableDebugLogFile: false,
       settingsAuthSecret: secret,
     });
     pidashServers.push(pidash);
@@ -888,7 +887,6 @@ describe("unified settings mutation authority (#1941)", () => {
       piWsUrl: `ws://127.0.0.1:${server.port}/ws/client`,
       enableDiscord: false,
       registerSignalHandlers: false,
-      enableDebugLogFile: false,
       settingsAuthSecret: secret,
     });
     pidashServers.push(pidash);
@@ -931,7 +929,6 @@ describe("unified settings mutation authority (#1941)", () => {
       piWsUrl: `ws://127.0.0.1:${server.port}/ws/client`,
       enableDiscord: false,
       registerSignalHandlers: false,
-      enableDebugLogFile: false,
       settingsAuthSecret: "",
     });
     pidashServers.push(pidash);
@@ -976,7 +973,6 @@ describe("unified settings mutation authority (#1941)", () => {
       piWsUrl: `ws://127.0.0.1:${server.port}/ws/client`,
       enableDiscord: false,
       registerSignalHandlers: false,
-      enableDebugLogFile: false,
       settingsAuthSecret: secret,
     });
     pidashServers.push(pidash);
@@ -1042,7 +1038,6 @@ describe("unified settings mutation authority (#1941)", () => {
       piWsUrl: `ws://127.0.0.1:${server.port}/ws/client`,
       enableDiscord: false,
       registerSignalHandlers: false,
-      enableDebugLogFile: false,
     });
     pidashServers.push(pidash);
     await pidash.waitForHubReady();

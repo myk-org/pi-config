@@ -138,7 +138,6 @@ async function startStack(wsOpts: StartPiWsServerOptions = {}) {
     piWsUrl,
     enableDiscord: false,
     registerSignalHandlers: false,
-    enableDebugLogFile: false,
   });
   pidashServers.push(pidash);
   await pidash.waitForHubReady();
@@ -873,7 +872,6 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
       piWsUrl: `ws://127.0.0.1:${addr.port}/ws/client`,
       enableDiscord: false,
       registerSignalHandlers: false,
-      enableDebugLogFile: false,
     });
     pidashServers.push(pidash);
 
@@ -1108,7 +1106,6 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
       piWsUrl: `ws://127.0.0.1:${wsServer.port}/ws/client`,
       enableDiscord: false,
       registerSignalHandlers: false,
-      enableDebugLogFile: false,
     });
     pidashServers.push(pidash);
     await pidash.waitForHubReady();
@@ -1249,7 +1246,6 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
       piWsUrl: `ws://127.0.0.1:${mockPort}/ws/client`,
       enableDiscord: false,
       registerSignalHandlers: false,
-      enableDebugLogFile: false,
     });
     pidashServers.push(pidash);
 
@@ -1335,7 +1331,6 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
       piWsUrl: `ws://127.0.0.1:${mockPort}/ws/client`,
       enableDiscord: false,
       registerSignalHandlers: false,
-      enableDebugLogFile: false,
     });
     pidashServers.push(pidash);
 
@@ -1407,7 +1402,6 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
       piWsUrl: `ws://127.0.0.1:${mockPort}/ws/client`,
       enableDiscord: false,
       registerSignalHandlers: false,
-      enableDebugLogFile: false,
     });
     pidashServers.push(pidash);
 
