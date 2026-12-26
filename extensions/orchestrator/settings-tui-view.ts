@@ -12,7 +12,17 @@ export interface SettingRow extends SettingItem {
   globalOnly: boolean;
 }
 
-const SOURCE_COLORS: Record<SettingSource, "success" | "accent" | "warning" | "dim"> = { P: "success", G: "accent", "P+G": "accent", E: "warning", D: "dim" };
+/** Green for the project, blue for global, as in PiDash. */
+const SCOPE_COLORS = { project: "success", global: "mdLink" } as const;
+
+const SOURCE_COLORS = { P: SCOPE_COLORS.project, G: SCOPE_COLORS.global, "P+G": "syntaxVariable", E: "warning", D: "dim" } as const satisfies Record<SettingSource, string>;
+
+/** The theme with borders and highlights in the color of the scope, so that the whole screen shows what is being changed. */
+export function scopeTheme(theme: Theme, scope: keyof typeof SCOPE_COLORS): Theme {
+  const scoped: Theme = Object.create(theme);
+  scoped.fg = (color, text) => theme.fg(color === "border" || color === "accent" ? SCOPE_COLORS[scope] : color, text);
+  return scoped;
+}
 
 export function sourceWord(source: SettingSource, theme: Pick<Theme, "fg">): string {
   return theme.fg(SOURCE_COLORS[source], SOURCE_WORDS[source]);

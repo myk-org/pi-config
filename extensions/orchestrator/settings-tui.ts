@@ -104,7 +104,7 @@ import {
   SelectSubmenu,
 } from "./settings-tui-submenus.js";
 import { readableName } from "./settings-tui-helpers.js";
-import { listWindow, renderSettingDetails, renderSettingRows, type SettingRow } from "./settings-tui-view.js";
+import { listWindow, renderSettingDetails, renderSettingRows, scopeTheme, type SettingRow } from "./settings-tui-view.js";
 
 // Re-export helpers for external consumers
 const log = createLogger("settings_tui");
@@ -797,7 +797,7 @@ const CHANGED_LABEL = "Changed";
 
 export class SettingsOverlay implements Component {
   private tui: TUI;
-  private theme: Theme;
+  private readonly baseTheme: Theme;
   private keybindings: KeybindingsManager | undefined;
   private cwd: string;
   private modelRegistry: ModelRegistry | undefined;
@@ -831,6 +831,10 @@ export class SettingsOverlay implements Component {
   /** Maps overlay-local row `y` -> rendered setting key + right-pane column span for mouse hover tooltips. */
   private renderedSettingRows = new Map<number, { key: string; startCol: number; endCol: number }>();
 
+  private get theme(): Theme {
+    return scopeTheme(this.baseTheme, this.editScope);
+  }
+
   constructor(
     tui: TUI,
     theme: Theme,
@@ -843,7 +847,7 @@ export class SettingsOverlay implements Component {
     options?: SettingsOverlayOptions,
   ) {
     this.tui = tui;
-    this.theme = theme;
+    this.baseTheme = theme;
     this.keybindings = options?.keybindings;
     this.cwd = cwd;
     this.modelRegistry = modelRegistry;
@@ -1583,14 +1587,13 @@ export class SettingsOverlay implements Component {
     const inner = Math.max(0, width - 2);
     const isSearchMode = this.searchQuery.length > 0;
     const { hasActiveSubmenu, displayItems, selectedIndex } = getSettingsListState(this.settingsList);
-    const isProject = this.editScope === "project";
-    const otherScope = isProject ? "global" : "project";
+    const otherScope = this.editScope === "project" ? "global" : "project";
     const path = ["Settings", isSearchMode ? "Search" : this.categories[this.categoryIndex]?.label ?? ""];
     const selected = displayItems[selectedIndex];
     if (hasActiveSubmenu && selected) path.push(readableName(selected.id));
     const options: FrameOptions = {
       title: theme.bold(theme.fg("accent", path.join(" › "))),
-      summary: isProject ? "for this project" : "global",
+      summary: theme.fg("accent", `\x1b[7m ${this.editScope.toUpperCase()} \x1b[27m`), // a filled badge
       hints: hasActiveSubmenu
         ? "" // the form shows its own
         : this.focusPane === "sidebar"

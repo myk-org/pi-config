@@ -118,7 +118,7 @@ describe("scope-aware settings display, sidebar, and cross-category search (#147
 
     overlay.handleInput(TAB);
     const afterTab = stripAnsi(overlay.render(120).join("\n"));
-    assert.match(afterTab, / global ─╮/);
+    assert.match(afterTab, / GLOBAL  ─╮/);
     assert.doesNotMatch(afterTab, /2 entries/);
 
     overlay.handleInput(ESC);
