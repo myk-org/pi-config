@@ -744,11 +744,11 @@ export function executableText(cmd: string, depth = 0, mode: ScanMode = "full"):
         // git inside it starts a segment rather than trailing an option word.
         if (keepSubstitutions) add(`\n(${executableText(decodeAnsiC(content), depth + 1)})\n`);
         else add(" _ ");
-      } else if (glued || /(?:\bgit|\bcd|\bpushd|\bchdir|-C)$/.test(out.trimEnd())) {
+      } else if (glued || /(?:\bgit|\bcd|\bpushd|\bchdir|-[CD])$/.test(out.trimEnd())) {
         // The subcommand or a directory argument, quoted: `git 'add' x`,
         // `cd 'work tree'`, `git -C 'my repo' add`. A directory is re-quoted so a
         // name with a space stays one word for the directory walker.
-        const isDirArg = /(?:\bcd|\bpushd|\bchdir|-C)$/.test(out.trimEnd());
+        const isDirArg = /(?:\bcd|\bpushd|\bchdir|-[CD])$/.test(out.trimEnd());
         add(isDirArg ? `"${content}"` : content);
       } else {
         add(" _ ");
@@ -762,11 +762,11 @@ export function executableText(cmd: string, depth = 0, mode: ScanMode = "full"):
       const glued = i > 0 && !/[\s;&|(]/.test(cmd[i - 1]);
       if (isScriptArgument(cmd, i)) {
         if (keepSubstitutions) add(`\n(${executableText(content, depth + 1)})\n`);
-      } else if (glued || /(?:\bgit|\bcd|\bpushd|\bchdir|-C)$/.test(out.trimEnd())) {
+      } else if (glued || /(?:\bgit|\bcd|\bpushd|\bchdir|-[CD])$/.test(out.trimEnd())) {
         // Part of a shell word, or a quoted directory argument: keep the text so
         // the word survives concatenation. Quoting is re-emitted so a path with
         // spaces still reaches the directory walker as one argument.
-        const isDirArg = /(?:\bcd|\bpushd|\bchdir|-C)$/.test(out.trimEnd());
+        const isDirArg = /(?:\bcd|\bpushd|\bchdir|-[CD])$/.test(out.trimEnd());
         add(isDirArg ? `"${content}"` : executableText(content, depth + 1, "full"));
       } else if (keepSubstitutions) {
         // Only the substitutions inside a double-quoted span execute.
@@ -3206,12 +3206,15 @@ export function conflictCandidateDirs(
     }
     if (segmentRunsGit(seg.text)) {
       let base = running[seg.depth];
-      // `env -C dir git add x` moves git into dir without a shell cd.
-      const envChdir = /^\s*(?:VAR=\S*\s*)*env\s+(?:-\S+\s+)*?(?:-C|--chdir)(?:[=\s]+)(\S+)/.exec(seg.text);
-      if (envChdir) base = applyCd(base, envChdir[1], home);
+      // `env -C dir git add x` and `sudo -D dir git add x` move git into dir without a shell cd.
+      const run = seg.text.replace(/^[\s(]+/, "");
+      const shifts = segmentDirShifts(run);
+      for (const dir of shifts.envDirs) base = applyCd(base, dir, home);
       dirs.add(base);
       // Git applies each -C in turn, each relative to the previous one.
-      const overrides = gitCsIn(seg.text);
+      const overrides = gitCsIn(run);
+      const unknownWrapperDir = shifts.opaque && !overrides.some((c) => dynamic(c));
+      if (unknownWrapperDir) dynamicPath = "The directory given to `env` or `sudo`";
       let cursor = base;
       for (const c of overrides) {
         // An expanded override is the directory this invocation actually runs
@@ -3229,7 +3232,7 @@ export function conflictCandidateDirs(
       const lastOverride = overrides[overrides.length - 1];
       const named = lastOverride !== undefined && !dynamic(lastOverride) && lastOverride.startsWith("/");
       if (stages && !named) {
-        if (dynamicAt[seg.depth] || overrides.some((c) => dynamic(c))) unresolvedStaging = true;
+        if (dynamicAt[seg.depth] || unknownWrapperDir || overrides.some((c) => dynamic(c))) unresolvedStaging = true;
       }
   }
   }
@@ -9468,7 +9471,7 @@ function segmentDirShifts(segment: string): { envDirs: string[]; gitDirs: string
       }
       continue;
     }
-    if (WRAPPER_WORDS.has(tok)) {
+    if (WRAPPER_WORDS.has(tok) || tok === "ionice") {
       i++;
       let sawEndOfOpts = false;
       while (i < words.length) {
@@ -9476,9 +9479,17 @@ function segmentDirShifts(segment: string): { envDirs: string[]; gitDirs: string
         if (!cur.startsWith("-") || cur === "-") break;
         if (cur === "--") { sawEndOfOpts = true; i++; break; }
         const optName = cur.split("=")[0]!;
+        if (tok === "sudo" && WRAPPER_CHDIR_OPTIONS.sudo!.has(optName)) {
+          const attached = cur.includes("=");
+          const valRaw = attached ? words[i]!.slice(words[i]!.indexOf("=") + 1) : words[i + 1];
+          if (!valRaw || hasDynamicExpansion(valRaw)) return { envDirs, gitDirs, opaque: true };
+          envDirs.push(unq(valRaw));
+          i += attached ? 1 : 2;
+          continue;
+        }
         const takesValue =
           WRAPPER_VALUE_OPTIONS.has(optName) ||
-          optName === "-D" || optName === "-n" || optName === "--adjustment" ||
+          optName === "-D" || optName === "-n" || (tok === "ionice" && optName === "-c") || optName === "--adjustment" ||
           optName === "-s" || optName === "--signal" || optName === "-k" || optName === "--kill-after";
         if (!cur.includes("=") && takesValue && words[i + 1] !== undefined) {
           i += 2;
@@ -15421,7 +15432,8 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
   }
 
   // Conflict resolution belongs to conflict-resolver (blocked for the orchestrator).
-  const checkConflicts = isOrchestrator && /\bgit\b|\bconflicts\b/.test(command);
+  // The shell drops quotes, backslashes and line continuations inside a word, so `g'i't` is git too.
+  const checkConflicts = isOrchestrator && /\bgit\b|\bconflicts\b/.test(command.replace(/\\\r?\n|["'\\]/g, ""));
   if (checkConflicts && createsAndResolvesConflict(command)) {
     enfLog.error("conflict_created_and_resolved");
     return {

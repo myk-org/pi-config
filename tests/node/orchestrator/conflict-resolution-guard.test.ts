@@ -355,6 +355,14 @@ describe("conflict-resolution guard", () => {
     assert.ok(dirs("git -C- add a.txt").includes("/root/-"));
     // `env -C` moves git without a shell cd.
     assert.ok(dirs("env -C /conflicted git add a.txt").includes("/conflicted"));
+    for (const command of [
+      'env -C "/conflicted" git add a.txt', "sudo env -C /conflicted git add a.txt", "sudo -u dev env --chdir='/conflicted' git add a.txt",
+      "sudo -D /conflicted git add a.txt", 'sudo --chdir="/conflicted" git add a.txt', "timeout 5 env -C /conflicted git add a.txt",
+      'bash -c "git -C /conflicted add a.txt"', "(env -C /conflicted git add a.txt)",
+    ]) assert.ok(dirs(command).includes("/conflicted"), command);
+    for (const command of ['env -C "$DIR" git add a.txt', 'sudo -D "$DIR" git add a.txt']) {
+      assert.match(conflictCandidateDirs(command, "/root").dynamicPath ?? "", /env/, command);
+    }
   });
 
   it("takes HOME from the command rather than from this process", () => {
@@ -679,6 +687,14 @@ describe("conflict-resolution guard", () => {
     delete process.env.PI_SUBAGENT_CHILD;
     const result = await run("git add a.txt");
     assert.equal(result?.block, true);
+  });
+
+  it("sees a git command whose name is written with quotes", async () => {
+    delete process.env.PI_AGENT_NAME;
+    delete process.env.PI_SUBAGENT_CHILD;
+    for (const command of ["g'i't add a.txt", "gi\\t checkout --theirs a.txt", 'myk-pi-tools conf""licts union a.txt']) {
+      assert.equal((await run(command))?.block, true, command);
+    }
   });
 
   it("names the conflict-resolver agent in the block message", async () => {

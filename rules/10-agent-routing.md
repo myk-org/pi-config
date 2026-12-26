@@ -10,6 +10,7 @@ work with a lot of output that you do not need to see.
 reading of large logs or many PRs to `worker`.
 
 - Stage each file by name. Pass a commit message with `git commit -F - <<'EOF'`: `type(scope): what changes`, then why, when it is not obvious.
+- Create a PR only after the tests have passed.
 - Code adds the sign-off, the commit trailer and the signature of PRs, issues and comments that the settings ask for. Never add them yourself.
 - When code blocks a command, follow its message; never look for a way around it.
 
