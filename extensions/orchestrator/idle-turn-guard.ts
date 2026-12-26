@@ -32,15 +32,6 @@ const STATUS_TOOLS: Readonly<Record<string, number>> = {
 export const STATUS_LOOP_REASON =
   "You asked the same status question again and nothing else happened in between, so your turn ends here. Results of async agents, background commands and peers arrive by themselves and start a new turn.";
 
-/** How often this exact call may be made in a row, or null when it is not a mere status question. */
-export function statusRepeatLimit(toolName: string, input: Record<string, unknown> | undefined): number | null {
-  if (toolName !== "codemode") return Object.hasOwn(STATUS_TOOLS, toolName) ? STATUS_TOOLS[toolName]! : null;
-  const code = typeof input?.code === "string" ? input.code : "";
-  const tools = [...code.matchAll(/\btools\s*(?:\.\s*(\w+)|\[)/g)].map((m) => m[1] ?? "");
-  if (tools.length === 0 || !tools.every((name) => Object.hasOwn(STATUS_TOOLS, name))) return null;
-  return Math.max(...tools.map((name) => STATUS_TOOLS[name]!));
-}
-
 export function isNoopCall(toolName: string, input: Record<string, unknown> | undefined): boolean {
   if (toolName === "bash") return typeof input?.command === "string" && NOOP_BASH.test(input.command);
   if (toolName === "codemode") return typeof input?.code === "string" && NOOP_CODEMODE.test(input.code);
@@ -49,26 +40,51 @@ export function isNoopCall(toolName: string, input: Record<string, unknown> | un
 
 export function registerIdleTurnGuard(pi: ExtensionAPI): void {
   let noops = 0;
-  /** Status calls since the last call that did something else. A script and the tools it calls both count. */
+  /** How often each status question was asked since something else happened. */
   const asked = new Map<string, number>();
+  /** Running scripts by call id, and those whose own calls used up the limit of a status question. */
+  const scripts = new Map<string, string>();
+  const pollingScripts = new Set<string>();
+  const forgetQuestions = () => {
+    asked.clear();
+    pollingScripts.clear();
+  };
+  const endLoop = (tool: string) => {
+    log.info("status_loop_ended", "tool", tool);
+    return { block: true, terminate: true, reason: STATUS_LOOP_REASON };
+  };
   pi.on("agent_start", () => {
     noops = 0;
-    asked.clear();
+    scripts.clear();
+    forgetQuestions();
+  });
+  pi.on("message_start", (event) => {
+    // A result or a message that arrives during the turn is a reason to look at the status again.
+    if (event.message.role === "user" || event.message.role === "custom") forgetQuestions();
   });
   pi.on("tool_call", (event) => {
     if (!isNoopCall(event.toolName, event.input)) {
       noops = 0;
-      const limit = statusRepeatLimit(event.toolName, event.input);
-      if (limit === null) {
-        asked.clear();
+      const key = `${event.toolName} ${JSON.stringify(event.input)}`;
+      // A script is judged by the tools it calls, not by its text. Only a refused script ends the turn, so the next run is refused.
+      if (event.toolName === "codemode") {
+        if (pollingScripts.has(key)) return endLoop(event.toolName);
+        scripts.set(event.toolCallId, key);
         return;
       }
-      const key = `${event.toolName} ${JSON.stringify(event.input)}`;
+      if (!Object.hasOwn(STATUS_TOOLS, event.toolName)) {
+        forgetQuestions();
+        return;
+      }
+      const limit = STATUS_TOOLS[event.toolName]!;
       const times = (asked.get(key) ?? 0) + 1;
       asked.set(key, times);
-      if (times <= limit) return;
-      log.info("status_loop_ended", "tool", event.toolName, "times", times);
-      return { block: true, terminate: true, reason: STATUS_LOOP_REASON };
+      const script = event.parentToolCallId === undefined ? undefined : scripts.get(event.parentToolCallId);
+      if (script !== undefined) {
+        if (times >= limit) pollingScripts.add(script);
+        return;
+      }
+      return times > limit ? endLoop(event.toolName) : undefined;
     }
     noops += 1;
     if (noops < 2) return;

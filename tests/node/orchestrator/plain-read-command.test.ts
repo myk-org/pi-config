@@ -15,7 +15,7 @@ describe("isPlainReadCommand", () => {
       "rg -n 'foo$|a\\.b' src --glob '*.ts' 2>&1 | wc -l",
       "sed -n '10,20p' src/a.ts",
       "find src -name '*.ts' -type f | sort -u",
-      "git branch --show-current",
+      "git branch --show-current", "git log --pretty=oneline -3",
     ]) assert.equal(isPlainReadCommand(cmd, ROOT), true, cmd);
   });
 
@@ -39,6 +39,9 @@ describe("isPlainReadCommand", () => {
       "PAGER=./x git log", "rg --pre ./x a", "find . -delete", "find . -exec rm a ;", "sort -o a b", "sort --output=a b",
       "sed -n 'w a' b", "sed -n 1p -i a", "sed -i s/a/b/ a", "ls | xargs rm", "cat a | sh", "ls\nrm a", "git branch -D a",
       "env ls", "", "# nothing",
+      "git cat-file --filters HEAD:a", "git cat-file --filt HEAD:a", "git log --textc",
+      // The paths to open come from a file.
+      "wc --files0-from=paths", "du --files0 paths", "find -files0-from paths", "md5sum -c sums", "sha256sum --check sums",
     ]) assert.equal(isPlainReadCommand(cmd, ROOT), false, cmd);
   });
 });
