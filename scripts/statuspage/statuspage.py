@@ -1416,7 +1416,6 @@ def unresolved_threads(pr_url: str) -> int | None:
     cursor: str | None = None
     for _ in range(50):
         cmd = [
-            "gh",
             "api",
             "graphql",
             "-f",
@@ -1430,14 +1429,12 @@ def unresolved_threads(pr_url: str) -> int | None:
         ]
         if cursor is not None:
             cmd.extend(["-F", f"after={cursor}"])
-        code, out, _ = run(cmd, timeout=120)
-        if code != 0:
-            return None
+        reply = gh_json(cmd)
         try:
-            threads_obj = json.loads(out)["data"]["repository"]["pullRequest"]["reviewThreads"]
+            threads_obj = (reply or {})["data"]["repository"]["pullRequest"]["reviewThreads"]
             nodes = threads_obj["nodes"]
             page_info = threads_obj.get("pageInfo") or {}
-        except (json.JSONDecodeError, KeyError, TypeError):
+        except (KeyError, TypeError):
             return None
         total_unresolved += sum(1 for n in nodes if isinstance(n, dict) and not n.get("isResolved"))
         if not page_info.get("hasNextPage"):
@@ -2543,6 +2540,8 @@ def _is_supervised_peer(raw: dict[str, Any]) -> bool:
     return bool(str(raw.get("container") or "").strip()) or raw.get("remote") is True
 
 
+# Without a proxy: these requests go to local daemons, and one carries the hub token.
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 DEFAULT_PIDASH_PORT = 19190
 DEFAULT_PI_WS_PORT = 19192
 _PI_WS_LOCKFILE_MAX_BYTES = 4096
@@ -2662,7 +2661,7 @@ def _probe_pidiff_health(port: int, bind: str | None = None, *, timeout: float =
     url = f"http://{host}:{port}/api/health"
     req = urllib.request.Request(url, method="GET", headers={"Accept": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
             if not (200 <= resp.status < 300):
                 return None
             data = json.loads(resp.read().decode("utf-8"))
@@ -2713,7 +2712,7 @@ def _fetch_pi_ws_json_status(
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, method="GET", headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
             status = resp.status
             if not (200 <= status < 300):
                 return status, None
@@ -2826,7 +2825,7 @@ def _fetch_pidash_json(path: str, timeout: float = 2.0) -> Any | None:
     url = f"{_pidash_api_base()}{path}"
     req = urllib.request.Request(url, method="GET", headers={"Accept": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
             if not (200 <= resp.status < 300):
                 return None
             return json.loads(resp.read().decode("utf-8"))
