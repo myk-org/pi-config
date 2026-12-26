@@ -36,6 +36,7 @@ import json
 import re
 import subprocess
 import sys
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -59,6 +60,11 @@ def is_safe_relative_path(path: str) -> bool:
     return ".." not in segments
 
 
+def latest_timestamp(comments: Iterable[dict[str, Any]]) -> str:
+    """The newest ``created_at`` of the comments, or "" when none has one."""
+    return max((str(c["created_at"]) for c in comments if c.get("created_at")), default="")
+
+
 def resolution_timestamp(thread: dict[str, Any]) -> tuple[str | None, str]:
     """Return the timestamp to search from, plus which source produced it.
 
@@ -69,9 +75,9 @@ def resolution_timestamp(thread: dict[str, Any]) -> tuple[str | None, str]:
     """
     if thread.get("resolved_at"):
         return str(thread["resolved_at"]), "resolved_at"
-    replies = [r["created_at"] for r in thread.get("replies") or [] if r.get("created_at")]
-    if replies:
-        return str(max(replies)), "last_reply"
+    last_reply = latest_timestamp(thread.get("replies") or [])
+    if last_reply:
+        return last_reply, "last_reply"
     if thread.get("created_at"):
         return str(thread["created_at"]), "created_at"
     return None, "none"
@@ -135,7 +141,10 @@ def check_thread(
     *,
     _cache: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Return the suppression verdict for one resolved third-party thread."""
+    """Return the suppression verdict for one resolved third-party thread.
+
+    ``touched`` is the number of commits on the path since the timestamp, or None when unknown.
+    """
     thread_id = thread.get("thread_id")
     path = str(thread.get("path") or "")
     since, source = resolution_timestamp(thread)
@@ -143,6 +152,7 @@ def check_thread(
     verdict: dict[str, Any] = {
         "thread_id": thread_id,
         "suppressed": False,
+        "touched": None,
         "resolved_at": since,
         "resolved_at_source": source,
     }
@@ -174,8 +184,12 @@ def check_thread(
         if commits_cache is not None:
             commits_cache[cache_key] = commits
     if commits:
-        return {**verdict, "reason": f"{len(commits)} commit(s) touched {path} since {since} — not suppressed"}
-    return {**verdict, "suppressed": True, "reason": f"no commit touched {path} since {since}"}
+        return {
+            **verdict,
+            "touched": len(commits),
+            "reason": f"{len(commits)} commit(s) touched {path} since {since} — not suppressed",
+        }
+    return {**verdict, "suppressed": True, "touched": 0, "reason": f"no commit touched {path} since {since}"}
 
 
 def run(repo_dir: str, json_path: str) -> int:

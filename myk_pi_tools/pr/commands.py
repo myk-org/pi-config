@@ -229,3 +229,45 @@ def pr_info(args: tuple[str, ...]) -> None:
     from myk_pi_tools.pr.info import run
 
     run(list(args))
+
+
+@pr.command("prepare-review")
+@click.argument("target", default="")
+@click.option("--output-dir", default="", help="Folder for the clone and its files (default: <project>/.pi/tmp)")
+def pr_prepare_review(target: str, output_dir: str) -> None:
+    """Do everything a review of a PR needs before the reviewers start.
+
+    TARGET: PR number or URL; empty for the PR of the current branch.
+
+    Clones the PR, reads all its comments and our review history, and writes one
+    context file for all reviewers. Prints the paths, earlier comments of ours that
+    need a verdict, and open questions to you.
+    """
+    import sys
+
+    from myk_pi_tools.pr.review_session import run_prepare
+
+    sys.exit(run_prepare(target, output_dir))
+
+
+@pr.command("publish-review")
+@click.argument("session_file", type=click.Path(exists=True, dir_okay=False))
+@click.argument("decisions_file", type=click.Path(exists=True, dir_okay=False))
+def pr_publish_review(session_file: str, decisions_file: str) -> None:
+    """Post the selected findings, answer questions, store the result, clean up.
+
+    SESSION_FILE: the path `prepare-review` printed.
+
+    \b
+    DECISIONS_FILE:
+        {"findings": [{"path": "a.py", "line": 4, "severity": "WARNING", "title": "...",
+                       "body": "...", "post": true, "skip_reason": "when post is false"}],
+         "verdicts": {"E1": {"verdict": "fixed|accepted|bad_fix|no_fix", "note": "what is wrong"}},
+         "answers": {"Q1": "answer, or null to skip"},
+         "preferences": ["Do not flag <type> - <reason>"]}
+    """
+    import sys
+
+    from myk_pi_tools.pr.review_session import run_publish
+
+    sys.exit(run_publish(session_file, decisions_file))
