@@ -6050,3 +6050,13 @@ def test_match_remote_interactive_sessions_counts_each_session_and_machine_once(
     ]
     result = sp.match_remote_interactive_sessions(sessions, "github.com/acme/demo-repo")
     assert result == {"count": 3, "machines": ["alpha-box", "zeta-box"], "session_ids": ["s-1", "s-2", "s-3"]}
+
+
+def test_local_probes_ignore_the_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The hub token must never go to the proxy of ``http_proxy``."""
+    monkeypatch.setattr(sp.urllib.request, "urlopen", lambda *_a, **_kw: pytest.fail("goes through the proxy"))
+    monkeypatch.setattr(sp._DIRECT_OPENER, "open", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("refused")))
+    assert not any(isinstance(h, sp.urllib.request.ProxyHandler) and h.proxies for h in sp._DIRECT_OPENER.handlers)
+    assert sp._fetch_pidash_json("/api/health") is None
+    assert sp._probe_pidiff_health(1) is None
+    assert sp._fetch_pi_ws_json_status("/api/health")[1] is None
