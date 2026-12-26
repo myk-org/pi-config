@@ -14,7 +14,7 @@ import * as http from "node:http";
 import * as https from "node:https";
 import * as os from "node:os";
 import * as path from "node:path";
-import { execFileSync, execSync } from "node:child_process";
+import { execFileSync, execSync, spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -197,13 +197,18 @@ export function spawnDaemon(opts: SpawnOptions): void {
 
   const nodeCmd = process.execPath;
   const serverArgs = `"${jitiPath}" "${serverPath}"${opts.extraArgs ? ` ${opts.extraArgs}` : ""}`;
-  const cmd = `nohup "${nodeCmd}" ${serverArgs} > "${opts.logFile}" 2>&1 &`;
+  const cmd = `exec "${nodeCmd}" ${serverArgs} > "${opts.logFile}" 2>&1`;
   opts.log(`spawning daemon: ${cmd}`);
   log.info("spawning daemon script=%s jiti=%s", opts.serverScript, jitiPath);
 
   try {
     if (opts.exec) opts.exec(cmd);
-    else execSync(cmd, { stdio: "ignore", env: { ...process.env, ...(opts.env || {}) } });
+    else {
+      // Detached: in a session of its own, so that it survives the terminal it was started from. Node undoes `nohup`.
+      const child = spawn("/bin/sh", ["-c", cmd], { detached: true, stdio: "ignore", env: { ...process.env, ...(opts.env || {}) } });
+      child.on("error", (e) => log.error("spawn error: %s", e.message));
+      child.unref();
+    }
   } catch (e: any) {
     log.error("spawn error: %s", e.message);
     opts.log(`spawn error: ${e.message}`);
