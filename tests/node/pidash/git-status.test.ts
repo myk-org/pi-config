@@ -73,6 +73,7 @@ describe("shouldPublishPeriodicGitStatus", () => {
       nextGitStatus: { branch: "new", dirty: true, changes: 1 },
     };
     assert.equal(shouldPublishPeriodicGitStatus(base), true);
+    assert.equal(shouldPublishPeriodicGitStatus({ ...base, nextGitStatus: null }), false);
     assert.equal(shouldPublishPeriodicGitStatus({ ...base, currentEpoch: 2 }), false);
     assert.equal(shouldPublishPeriodicGitStatus({ ...base, sameSocket: false }), false);
     assert.equal(
@@ -83,21 +84,13 @@ describe("shouldPublishPeriodicGitStatus", () => {
 });
 
 describe("getGitStatus", () => {
-  it("keeps the last known status when git takes too long, and reports none for another failure", async () => {
-    const answers: Array<string | Error> = [
-      Object.assign(new Error("timeout"), { killed: true }),
-      "## main...origin/main\n M a.txt\n",
-      Object.assign(new Error("timeout"), { killed: true }),
-      new Error("not a git repository"),
-    ];
-    const exec = async () => {
-      const answer = answers.shift();
+  it("reports nothing when git takes too long, and an empty status for another failure", async () => {
+    const read = (answer: string | Error) => getGitStatus("/work/repo", async () => {
       if (typeof answer !== "string") throw answer;
       return { stdout: answer };
-    };
-    const none = { branch: "", dirty: false, changes: 0 };
-    const known = { branch: "main", dirty: true, changes: 1 };
-    const read = () => getGitStatus("/work/git-status-timeout", exec);
-    assert.deepEqual([await read(), await read(), await read(), await read()], [none, known, known, none]);
+    });
+    assert.equal(await read(Object.assign(new Error("timeout"), { killed: true })), null);
+    assert.deepEqual(await read("## main...origin/main\n M a.txt\n"), { branch: "main", dirty: true, changes: 1 });
+    assert.deepEqual(await read(new Error("not a git repository")), { branch: "", dirty: false, changes: 0 });
   });
 });

@@ -290,7 +290,9 @@ function tryResolveMainCheckoutRootUncached(cwd: string, ceilingDir: string | nu
       return null;
     }
   };
-  const common = runGit(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  const common =
+    runGit(["rev-parse", "--path-format=absolute", "--git-common-dir"]) ??
+    runGit(["rev-parse", "--git-common-dir"]);
   if (common !== null) {
     const absCommon = resolve(cwd, common);
     // In a git submodule (or linked worktree of a submodule), --git-common-dir lives inside
