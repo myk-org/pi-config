@@ -2,7 +2,7 @@
 
 Pi ships 32 specialist agents in `agents/`. Each one is a markdown file with YAML frontmatter (`name`, `description`, `tools`) followed by a system prompt. This page lists every bundled agent, what its description says, and how the orchestrator decides which one to use.
 
-Specialists are meant to be **delegated to, not imitated**. The orchestrator reads the routing rules, spawns the matching specialist through the `subagent` tool, and merges the result — it does not do the specialist's job inline.
+An agent starts with an empty context and loads the rules and files again. So the orchestrator does the work itself when direct edits are allowed and the work fits in its context, and uses a specialist through the `subagent` tool when that saves more than it costs: a lot to read for a short answer, large separate work, a cheaper model that is good enough, or a fresh opinion such as a review. When direct edits are blocked, it always delegates them.
 
 > **Note:** None of the bundled agents pin a `model` or `provider` in their frontmatter. Each one has a `tier`, and runs on the first model you list for that [tier](configuration.html#model-tiers). Without tier lists every agent runs on the session model. A model in the call or in `agent_overrides` wins.
 

@@ -2,6 +2,12 @@
 
 Make it faster, cheaper and correct. Its purpose and its safety rules stay.
 
+Do it yourself, not with an agent: a bad skill costs again in every session that uses it. For several skills:
+
+- Do step 1 for **all** of them first, so that every backup exists before the first change.
+- Then finish one after another. At most about 60,000 tokens of skill text (step 1 shows the sizes) in one session: do the most
+  used ones first, and tell the user which ones are left for a new session.
+
 ## 1. Measure and save
 
 ```bash
@@ -58,7 +64,8 @@ preference is never dropped silently. When you are not sure that something is st
 1. Scripts: `shellcheck` or `python3 -m py_compile`; every mode; the failures (wrong argument, not found, already done).
    Real systems only read-only or with `--dry-run`; for writes use a stand-in or a throwaway folder. Never create test
    tickets, issues, messages or releases.
-2. Run `skillstat.py` again: it must not report a missing file or program.
+2. Run `skillstat.py` again: it must not report a missing file or program. A skill that became longer needs a reason (a wrong
+   or missing fact); otherwise shorten it.
 3. If you can, let a cheap model use the new skill in a real, harmless task. If it picks the wrong command or asks what the
    text should have answered, fix the text and try again.
 

@@ -1,10 +1,13 @@
 # Agent Routing
 
-Route by **intent**, not tool (e.g. running Python tests → `test-runner`, writing unit tests → `test-automator`, editing Python prod code even via shell →
-`python-expert`).
+**Do the work yourself** when `edit` is allowed and it fits in your context, also when the table below names a specialist. An agent starts empty: each one loads
+the rules, the skill and the files again, and its report costs you a turn. Many small jobs of the same kind (files, skills, modules) are one job: do them one
+after another, not with one agent each.
 
-**Make small changes yourself** when `edit` is allowed and you already know the code: an agent has to read it all again. Delegate large or separate work, and
-work with a lot of output that you do not need to see.
+An agent is worth it when it saves more than that: a lot to read or a long output for a short answer, large work that shares no files with yours, a cheaper
+model that is good enough, or a fresh opinion (reviews). Then put what it must know in the task instead of sending it to a skill you have read already.
+
+Pick it by **intent**, not tool: running Python tests → `test-runner`, writing unit tests → `test-automator`, Python production code → `python-expert`.
 
 **Run `git` and `gh` yourself:** there is no agent for them, and other agents cannot commit or push. Limit long output (`--json`, `--jq`, `| tail`), or give the
 reading of large logs or many PRs to `worker`.
