@@ -5186,7 +5186,11 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             const baseImage = String(getSetting(resolvedCwd, "coms_peer_sandbox_base_image") || "");
             let imgRes: Awaited<ReturnType<typeof resolvePodmanImageFn>>;
             try {
-                imgRes = await resolvePodmanImageFn({ baseImage: baseImage || undefined });
+                imgRes = await resolvePodmanImageFn({
+                    baseImage: baseImage || undefined,
+                    // An image from before `codex` was part of it cannot run this peer.
+                    fallbackLabel: params.provider?.trim() === "codex-acp" ? "pi-peer.codex=1" : undefined,
+                });
             } catch (err: unknown) {
                 releaseSpawnSlot();
                 const error = err instanceof Error ? err.message : String(err);
@@ -5198,9 +5202,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 log.warn("coms_peer_spawn_podman_error", { cname: params.cname, error: imgRes.error });
                 return { ok: false, pid: null, message: `coms peer spawn (podman): ${imgRes.error}` };
             }
-            // The older image may be from before `codex` was part of it.
-            const needsNewImage = imgRes.usingFallback === true && params.provider?.trim() === "codex-acp";
-            if (imgRes.action === "building" || needsNewImage) {
+            if (imgRes.action === "building") {
                 releaseSpawnSlot();
                 trackPodmanBuildProgress(liveCtx, imgRes.targetTag, imgRes.logPath);
                 log.info("coms_peer_spawn_podman_building", { cname: params.cname, targetTag: imgRes.targetTag, logPath: imgRes.logPath });

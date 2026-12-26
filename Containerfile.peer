@@ -130,6 +130,8 @@ RUN (curl -fsSL --retry 3 https://claude.ai/install.sh | bash \
 RUN (curl -fsSL --retry 3 https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh \
       && codex --version) \
     || echo "WARNING: codex was not installed; codex-acp will not work in peers" >&2
+# A codex-acp peer may start on an image with this label while a newer one is being built.
+LABEL pi-peer.codex=1
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD pgrep -f "pi --mode rpc" >/dev/null || exit 1

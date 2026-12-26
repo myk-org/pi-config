@@ -292,7 +292,9 @@ export declare function resolveHostDaemonBind(
     env?: Record<string, string | undefined>;
   },
 ): string;
-export declare function resolveCodexPeerLogin(opts?: {
+export declare function resolveCodexPeerLogin(sourceCwd?: string, opts?: {
+  projectRoots?: string[];
+  execFileSync?: (...args: any[]) => any;
   homeDir?: string;
   globalSettingsPath?: string;
   env?: NodeJS.ProcessEnv;

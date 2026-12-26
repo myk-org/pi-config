@@ -63,9 +63,13 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 		const connect = deps.connect(binary, childEnvironment(deps.env));
 		const sessions = new CodexSessions(async () => {
 			const server = await AppServer.open(connect);
-			if (await readAccount(server)) return server;
-			server.close();
-			throw new Error(`Codex is not signed in with your ChatGPT plan. ${signInHint(deps.env)}`);
+			try {
+				if (await readAccount(server)) return server;
+				throw new Error(`Codex is not signed in with your ChatGPT plan. ${signInHint(deps.env)}`);
+			} catch (error) {
+				server.close();
+				throw error;
+			}
 		});
 		const provider = new PlanProvider(pi, {
 			id: PROVIDER,

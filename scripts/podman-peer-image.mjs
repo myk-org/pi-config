@@ -1321,11 +1321,26 @@ export function resolveHostDaemonBind(settingKey, envKey, opts = {}) {
   return DEFAULT_BIND_ADDRESS;
 }
 
-/** The host's ChatGPT login for a new container, or undefined without one or with `codex_acp_enabled` off. */
-export function resolveCodexPeerLogin(opts = {}) {
+function parseSwitch(value) {
+  const word = String(value ?? "").trim().toLowerCase();
+  if (["true", "1", "yes", "on"].includes(word)) return true;
+  if (["false", "0", "no", "off"].includes(word)) return false;
+  return undefined;
+}
+
+/**
+ * The host's ChatGPT login for a new container, or undefined without one or with `codex_acp_enabled` off.
+ * The setting is read like Pi reads it: project, environment, global.
+ */
+export function resolveCodexPeerLogin(sourceCwd = "", opts = {}) {
+  const roots = opts.projectRoots ?? (sourceCwd ? resolveProjectPiSourceRoots(sourceCwd, opts.execFileSync ?? execFileSync) : []);
+  const project = roots.map((root) => parseSwitch(readBoundedJsonObject(path.join(root, ".pi", "pi-config-settings.json"))?.codex_acp_enabled));
   const globalPath = resolveEffectiveGlobalSettingsPath(opts);
-  const setting = (opts.env ?? process.env).PI_CODEX_ACP_ENABLED ?? (globalPath ? readBoundedJsonObject(globalPath)?.codex_acp_enabled : undefined);
-  return String(setting) === "false" ? undefined : readCodexPeerLogin(opts).login;
+  const enabled =
+    project.findLast((value) => value !== undefined) ??
+    parseSwitch((opts.env ?? process.env).PI_CODEX_ACP_ENABLED) ??
+    parseSwitch(globalPath ? readBoundedJsonObject(globalPath)?.codex_acp_enabled : undefined);
+  return enabled === false ? undefined : readCodexPeerLogin(opts).login;
 }
 
 /**

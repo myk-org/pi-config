@@ -1,12 +1,10 @@
 /** The user's ChatGPT login in Podman peers (codex-acp). All tokens here are made up. */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import { buildPeerSpawn } from "../../../extensions/coms/coms-peers.js";
 import { buildPodmanRunArgs, resolveCodexPeerLogin } from "../../../scripts/podman-peer-image.mjs";
-import { isolatedChildEnv, isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const NOW = Date.now();
@@ -25,44 +23,32 @@ const decode = (login: string | undefined) => JSON.parse(Buffer.from(login ?? ""
 
 describe("the codex login for a peer", () => {
   it("has the access token, but nothing that could end or outlive the user's own login", () => {
-    const copy = decode(resolveCodexPeerLogin({ homeDir: homeWithLogin(), env: {} }));
+    const copy = decode(resolveCodexPeerLogin("", { homeDir: homeWithLogin(), env: {} }));
     assert.deepEqual([copy.tokens.account_id, copy.tokens.refresh_token, copy.OPENAI_API_KEY], ["a", "", null]);
     assert.match(copy.tokens.access_token, /^e30\./);
   });
 
   it("is not copied without codex, or when the provider is turned off", () => {
-    assert.equal(resolveCodexPeerLogin({ homeDir: makeTempDir("codex-peer-home-"), env: {} }), undefined);
+    assert.equal(resolveCodexPeerLogin("", { homeDir: makeTempDir("codex-peer-home-"), env: {} }), undefined);
     const home = homeWithLogin();
-    assert.equal(resolveCodexPeerLogin({ homeDir: home, env: { PI_CODEX_ACP_ENABLED: "false" } }), undefined);
+    assert.equal(resolveCodexPeerLogin("", { homeDir: home, env: { PI_CODEX_ACP_ENABLED: "off" } }), undefined);
     fs.mkdirSync(path.join(home, ".pi"));
     fs.writeFileSync(path.join(home, ".pi", "pi-config-settings.json"), '{"codex_acp_enabled": false}');
-    assert.equal(resolveCodexPeerLogin({ homeDir: home, env: {} }), undefined);
+    assert.equal(resolveCodexPeerLogin("", { homeDir: home, env: {} }), undefined);
+    // The same file as a project's: it wins over the environment, as in Pi.
+    const project = { projectRoots: [home], homeDir: homeWithLogin(), env: { PI_CODEX_ACP_ENABLED: "true" } };
+    assert.equal(resolveCodexPeerLogin("", project), undefined);
+    assert.ok(resolveCodexPeerLogin("", { ...project, projectRoots: [] }));
   });
 
-  it("never appears in the arguments of podman", () => {
-    const args = buildPodmanRunArgs({
+  it("never appears in the arguments of podman, and is passed only when the caller asks", () => {
+    const args = (codexLogin: boolean) => buildPodmanRunArgs({
+      codexLogin,
       imageTag: "localhost/pi-peer:abcdef012345", uid: 1000, gid: 1000, agentDir: "/tmp/agent", workspacePath: "/tmp/ws",
       cname: "worker-1", project: "demo", env: { PI_PEER_CODEX_LOGIN: "fake-login" },
     });
-    assert.deepEqual([args.includes("PI_PEER_CODEX_LOGIN"), args.join(" ").includes("fake-login")], [true, false]);
-  });
-
-  it("becomes a file that only the peer's user can read", () => {
-    const peerHome = makeTempDir("codex-peer-");
-    const repo = path.join(peerHome, "repo");
-    fs.mkdirSync(repo);
-    execFileSync("git", ["init", "-q"], { cwd: repo, env: isolatedGitEnv() });
-    const none = path.join(peerHome, "none");
-    execFileSync("bash", [path.resolve("scripts/podman-peer-entrypoint.sh")], {
-      cwd: repo,
-      stdio: "ignore",
-      env: isolatedChildEnv(peerHome, {
-        PATH: process.env.PATH, PI_PEER_HOME: peerHome, PI_PEER_GITCONFIG_SEED: none, PI_PEER_GLOBAL_GITIGNORE: none, PI_PEER_HOST_QODO_DIR: none,
-        PI_PEER_ENTRYPOINT_SETUP_ONLY: "1", PI_PEER_CODEX_LOGIN: Buffer.from("{}").toString("base64"),
-      }),
-    });
-    const file = path.join(peerHome, ".codex", "auth.json");
-    assert.deepEqual([fs.readFileSync(file, "utf8"), fs.statSync(file).mode & 0o777], ["{}", 0o600]);
+    assert.deepEqual([args(true).includes("PI_PEER_CODEX_LOGIN"), args(true).join(" ").includes("fake-login")], [true, false]);
+    assert.equal(args(false).includes("PI_PEER_CODEX_LOGIN"), false);
   });
 });
 

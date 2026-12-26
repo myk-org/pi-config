@@ -719,15 +719,15 @@ export function projectProblem(project: string): string | null {
   return null;
 }
 
-function codexPeersEnabled(): boolean {
-  return getSetting(process.cwd(), "codex_acp_enabled") !== false;
+function codexPeersEnabled(cwd: string): boolean {
+  return getSetting(cwd, "codex_acp_enabled") !== false;
 }
 
 /** Why a container cannot use the plan provider, or null when it can. The host's `codex` login goes to the
  *  peers. The `claude` login does not, so there the user has to supply a token of their own. */
-export function planPeerLoginProblem(provider: string | null | undefined, env: NodeJS.ProcessEnv): string | null {
+export function planPeerLoginProblem(provider: string | null | undefined, env: NodeJS.ProcessEnv, cwd: string): string | null {
   if (provider?.trim() === "codex-acp") {
-    if (!codexPeersEnabled()) return "codex-acp is turned off with codex_acp_enabled.";
+    if (!codexPeersEnabled(cwd)) return "codex-acp is turned off with codex_acp_enabled.";
     const { problem } = readCodexPeerLogin({ homeDir: env.HOME || os.homedir(), env });
     return problem ? `codex-acp cannot be used: ${problem}` : null;
   }
@@ -826,7 +826,7 @@ export function buildPeerSpawn(
     return refuse("partial_model_override", "coms peer spawn: provider and model must be specified together");
   }
   if (args.sandbox === "podman") {
-    const loginProblem = planPeerLoginProblem(args.provider, args.env ?? process.env);
+    const loginProblem = planPeerLoginProblem(args.provider, args.env ?? process.env, args.cwd?.trim() || process.cwd());
     if (loginProblem) return refuse("missing_plan_login", `coms peer spawn: ${loginProblem}`);
     const image = (args.image ?? "").trim();
     if (!image || /[\x00-\x1f\s]/.test(image)) {
@@ -2827,7 +2827,7 @@ async function spawnRemotePeerViaRex(
   if (rawModel && !isValidPeerModelToken(rawModel)) {
     return { ok: false, pid: null, message: `Invalid remote peer model: "${rawModel}"` };
   }
-  const loginProblem = planPeerLoginProblem(rawProvider, args.deps?.hostEnv ?? process.env);
+  const loginProblem = planPeerLoginProblem(rawProvider, args.deps?.hostEnv ?? process.env, args.cwd);
   if (loginProblem) {
     remotePeerLog.warn("coms_spawn_refused", { reason: "missing_plan_login", cname, project });
     return { ok: false, pid: null, message: `Remote peer spawn: ${loginProblem}` };
@@ -3162,7 +3162,7 @@ async function spawnRemotePeerViaRex(
       ).trim();
       envEntries.push(["GH_TOKEN", explicitGhToken || githubToken]);
     }
-    const codexLogin = codexPeersEnabled() ? readCodexPeerLogin({ homeDir: hostEnv.HOME || os.homedir(), env: hostEnv }).login : undefined;
+    const codexLogin = codexPeersEnabled(args.cwd) ? readCodexPeerLogin({ homeDir: hostEnv.HOME || os.homedir(), env: hostEnv }).login : undefined;
     if (codexLogin) envEntries.push(["PI_PEER_CODEX_LOGIN", codexLogin]);
     // Forward DEFAULT_PASSTHROUGH_ENV_KEYS (+ provider-specific keys) via the shared collector
     // strictly into 0o600 peer.env. Never inherit the spawning session's own per-launch COMS

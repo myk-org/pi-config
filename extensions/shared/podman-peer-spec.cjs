@@ -263,7 +263,6 @@ const DEFAULT_PASSTHROUGH_ENV_KEYS = [
   "OPENAI_API_KEY",
   "ANTHROPIC_API_KEY",
   "CLAUDE_CODE_OAUTH_TOKEN",
-  "PI_PEER_CODEX_LOGIN",
   "OPENROUTER_API_KEY",
   "GOOGLE_CLOUD_PROJECT",
   "GOOGLE_CLOUD_LOCATION",
@@ -523,9 +522,10 @@ function readCodexPeerLogin({ homeDir = os.homedir(), env = process.env, now = D
   if (typeof token !== "string" || !token) return { problem: "codex is not signed in with ChatGPT on this computer. Ask the user to run `codex login`." };
   let expires = Infinity;
   try {
-    expires = Number(JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8")).exp) * 1000 || Infinity;
+    const { exp } = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8"));
+    if (typeof exp === "number") expires = exp * 1000;
   } catch {
-    /* a token without a readable end */
+    /* Not a JWT, so only the server knows when it ends. */
   }
   if (expires <= now) return { problem: "the codex login on this computer has expired. Ask the user to start `codex` once, which renews it." };
   const copy = { ...auth, OPENAI_API_KEY: null, tokens: { ...auth.tokens, refresh_token: "" } };
@@ -1336,6 +1336,8 @@ function buildPodmanRunArgs(opts) {
   for (const [key] of passthroughEntries) {
     envFlags.push("-e", key);
   }
+  // Only a login that the caller chose, never one that happens to be in the environment.
+  if (opts.codexLogin === true) envFlags.push("-e", "PI_PEER_CODEX_LOGIN");
 
   args.push(...envFlags, opts.imageTag, CONTAINER_ENTRYPOINT_PATH);
   return args;

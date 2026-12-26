@@ -98,6 +98,8 @@ export interface PodmanRunArgsOptions {
   gitconfigSeedPath?: string | null;
   hostGlobalGitignorePath?: string | null;
   hostQodoDir?: string | null;
+  /** The environment of `podman run` has the login in PI_PEER_CODEX_LOGIN. */
+  codexLogin?: boolean;
   hostQodoLauncher?: { kind: "mjs" | "bin"; relPath: string } | null;
   hostGlobalMemoryDir?: string | null;
   hostGlobalDataDir?: string | null;

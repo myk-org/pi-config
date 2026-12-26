@@ -74,6 +74,7 @@ export class CodexThread {
 			dynamicTools,
 		});
 		if (started.isolatedDynamicTools !== true) {
+			await server.request("thread/unsubscribe", { threadId: started.thread.id }).catch(() => {});
 			throw new Error("This codex would add its own tools and rules. Update it, for example with `npm install -g @openai/codex`, and run /reload.");
 		}
 		return new CodexThread(server, started.thread.id, settings, JSON.stringify(dynamicTools));

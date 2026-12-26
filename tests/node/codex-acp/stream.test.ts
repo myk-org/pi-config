@@ -78,7 +78,7 @@ describe("one answer", () => {
     pi.state.isolated = false;
     const answer = await pi.send([user("hi")]);
     assert.match(answer.errorMessage ?? "", /Update it/);
-    assert.equal(pi.threads[0]!.turns.length, 0);
+    assert.deepEqual([pi.threads[0]!.turns.length, pi.threads[0]!.closed], [0, true]);
   });
 
   it("uses the chosen model and effort", async () => {

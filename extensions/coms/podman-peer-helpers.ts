@@ -250,6 +250,8 @@ export interface PodmanImageBuildOptions {
   statusPath?: string;
   logPath?: string;
   baseImage?: string;
+  /** Only an older image with this label may stand in while the current one is built. */
+  fallbackLabel?: string;
   piVersion?: string;
   minVersion?: string;
   packageRoot?: string;
@@ -533,7 +535,7 @@ export async function resolveImageForSpawnAsync(
     };
   }
 
-  const cachedTags = await listCachedPeerImageTagsAsync({ execFile: execFn });
+  const cachedTags = await listCachedPeerImageTagsAsync({ execFile: execFn, label: opts.fallbackLabel });
   if (cachedTags.length > 0) {
     log.info("podman_spawn_using_cached_fallback", {
       fallbackTag: cachedTags[0],
