@@ -619,7 +619,7 @@ describe("QaListOverlay & openQaOverlay", () => {
         name: "filters list rows live after pressing slash",
         keys: ["/", "l", "r", "u", "\r"],
         frameIndex: 3,
-        frameChecks: [/Filter: \/lru/, /1\/2 matching/],
+        frameChecks: [/answers › \/lru/, /1\/2 matching/],
         openQuestion: "Explain caching",
       },
       {
@@ -1161,7 +1161,7 @@ describe("real pi-tui & SessionManager end-to-end integration", () => {
   ): Promise<{ overlayDone: Promise<void> }> {
     await harness.emit("agent_end", {}, ui.ctx);
     const overlayDone = harness.shortcuts.get("alt+q").handler(ui.ctx) as Promise<void>;
-    await waitForCondition(() => /Human Q&A/.test(ui.vt.readPlain()), "Human Q&A list frame");
+    await waitForCondition(() => /Questions and answers/.test(ui.vt.readPlain()), "Human Q&A list frame");
     return { overlayDone };
   }
 
@@ -1195,7 +1195,7 @@ describe("real pi-tui & SessionManager end-to-end integration", () => {
     });
   });
 
-  it("filters rows, opens Q&A Reader on Enter, and returns to list in real TuiAltScreen", async () => {
+  it("filters rows, opens answer on Enter, and returns to list in real TuiAltScreen", async () => {
     await withRealTui(async (ui, harness) => {
       const { overlayDone } = await openQaFromHintInRealTui(ui, harness);
       for (const seq of ["/", "l", "r", "u"]) {
@@ -1205,12 +1205,12 @@ describe("real pi-tui & SessionManager end-to-end integration", () => {
       assert.match(ui.vt.readPlain(), /Explain caching strategy/);
 
       ui.vt.send("\r");
-      await waitForCondition(() => /Q&A Reader/.test(ui.vt.readPlain()), "Q&A Reader detail frame");
+      await waitForCondition(() => /answers › [^/]/.test(ui.vt.readPlain()), "answer detail frame");
       assert.match(ui.vt.readPlain(), /\[2\] 1\. Use LRU map/);
 
       ui.vt.clearOutput();
       ui.vt.send("\x03");
-      await waitForCondition(() => /Human Q&A/.test(ui.vt.readPlain()), "return to list frame");
+      await waitForCondition(() => /Questions and answers/.test(ui.vt.readPlain()), "return to list frame");
       ui.vt.send("\x03");
       await awaitWithTimeout(overlayDone, "Ctrl+C closing overlay after reader");
     });
@@ -1225,7 +1225,7 @@ describe("real pi-tui & SessionManager end-to-end integration", () => {
       await waitForCondition(() => /1\/2 matching/.test(ui.vt.readPlain()), "filtered match frame");
 
       ui.vt.send("\r");
-      await waitForCondition(() => /Q&A Reader/.test(ui.vt.readPlain()), "Q&A Reader detail frame");
+      await waitForCondition(() => /answers › [^/]/.test(ui.vt.readPlain()), "answer detail frame");
 
       ui.vt.send("2");
       await awaitWithTimeout(overlayDone, "digit-2 section quote closing overlay");
@@ -1236,7 +1236,7 @@ describe("real pi-tui & SessionManager end-to-end integration", () => {
   it("pastes whole-answer quote via /qa command in real TuiAltScreen", async () => {
     await withRealTui(async (ui, harness) => {
       const overlayDone = harness.commands.get("qa").handler("", ui.ctx) as Promise<void>;
-      await waitForCondition(() => /Human Q&A/.test(ui.vt.readPlain()), "Human Q&A list frame");
+      await waitForCondition(() => /Questions and answers/.test(ui.vt.readPlain()), "Human Q&A list frame");
 
       ui.vt.send("r");
       await awaitWithTimeout(overlayDone, "r whole-answer quote closing overlay");
@@ -1495,7 +1495,7 @@ describe("Pi native SessionManager.getTree(), labels, all-branches toggle, and c
     );
 
     const activeFrame = overlay.render(120).join("\n");
-    assert.match(activeFrame, /Active Branch · Newest First/);
+    assert.doesNotMatch(activeFrame, /› all branches/);
     assert.match(activeFrame, /\+1 other branch/);
     assert.match(activeFrame, /b all branches/);
     assert.match(activeFrame, /g jump/);
@@ -1503,7 +1503,7 @@ describe("Pi native SessionManager.getTree(), labels, all-branches toggle, and c
 
     overlay.handleInput("b");
     const allFrame = overlay.render(120).join("\n");
-    assert.match(allFrame, /All Branches · Newest First/);
+    assert.match(allFrame, /Questions and answers › all branches/);
     assert.match(allFrame, /3 answers \(all branches\)/);
     assert.match(allFrame, /\[branch-a\]/);
     assert.match(allFrame, /Add refresh token rotation/);
@@ -1511,7 +1511,7 @@ describe("Pi native SessionManager.getTree(), labels, all-branches toggle, and c
 
     overlay.handleInput("b");
     const backFrame = overlay.render(120).join("\n");
-    assert.match(backFrame, /Active Branch · Newest First/);
+    assert.doesNotMatch(backFrame, /› all branches/);
     assert.doesNotMatch(backFrame, /Add refresh token rotation/);
   });
 
@@ -1535,7 +1535,7 @@ describe("Pi native SessionManager.getTree(), labels, all-branches toggle, and c
     overlay.handleInput("b");
     overlay.handleInput("g");
     assert.equal(results.length, 0);
-    assert.match(overlay.render(100).join("\n"), /Filter: \/bg/);
+    assert.match(overlay.render(100).join("\n"), /answers › \/bg/);
   });
 
   it("opens in all-branches view when active branch is empty after resetLeaf()", async () => {
@@ -1546,7 +1546,7 @@ describe("Pi native SessionManager.getTree(), labels, all-branches toggle, and c
 
     const { ctx, frames } = scriptedOverlayCtx({ sm, cwd: "/tmp/qa-empty-active", scripts: [["\x1b"]] });
     await openQaOverlay(ctx);
-    assert.match(frames[0], /All Branches · Newest First/);
+    assert.match(frames[0], /Questions and answers › all branches/);
     assert.match(frames[0], /Archived branch Q/);
   });
 
@@ -1688,7 +1688,7 @@ describe("Pi native SessionManager.getTree(), labels, all-branches toggle, and c
 
     await openQaOverlay(ctx);
     assert.doesNotMatch(frames[0], /g jump/);
-    assert.match(frames[7], /All Branches · Newest First/);
+    assert.match(frames[7], /Questions and answers › all branches/);
     assert.equal(notifications.length, 0);
   });
 

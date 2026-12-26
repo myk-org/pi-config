@@ -416,6 +416,8 @@ export function filterSettingsAcrossCategories<T extends { id: string; descripti
 ): T[] {
   const q = query.trim().toLowerCase();
   if (!q) return [...items];
+  // The screen shows the key in words, so people type it in words.
+  const qId = q.replace(/[\s-]+/g, "_");
 
   const exactId: T[] = [];
   const prefixOrWordId: T[] = [];
@@ -427,11 +429,11 @@ export function filterSettingsAcrossCategories<T extends { id: string; descripti
     const catLower = getCategoryLabel(item.id).toLowerCase();
     const descLower = (item.description || "").toLowerCase();
 
-    if (idLower === q || catLower === q) {
+    if (idLower === qId || catLower === q) {
       exactId.push(item);
-    } else if (idLower.startsWith(q) || idLower.includes(`_${q}`) || catLower.startsWith(q)) {
+    } else if (idLower.startsWith(qId) || idLower.includes(`_${qId}`) || catLower.startsWith(q)) {
       prefixOrWordId.push(item);
-    } else if (idLower.includes(q) || catLower.includes(q) || descLower.includes(q)) {
+    } else if (idLower.includes(qId) || catLower.includes(q) || descLower.includes(q)) {
       substringMatch.push(item);
     } else {
       // Subsequence fuzzy fallback on key + category
@@ -477,7 +479,7 @@ export function formatValue(key: string, value: unknown, def: SettingsKeyDef): s
     case "string":
       return value === "" ? EMPTY_VALUE_SENTINEL : String(value);
     case "string_list":
-      if (Array.isArray(value)) return value.length > 0 ? `${value.length} pattern(s)` : EMPTY_VALUE_SENTINEL;
+      if (Array.isArray(value)) return value.length > 0 ? `${value.length} ${value.length === 1 ? "entry" : "entries"}` : EMPTY_VALUE_SENTINEL;
       return String(value);
     case "agent_overrides":
       if (typeof value === "object" && value !== null) {
@@ -684,20 +686,6 @@ export function resolveModelKeySubmenu(
 }
 
 // ── Source glyph (colored) ──────────────────────────────────────────
-
-export function sourceGlyph(
-  source: string,
-  theme: { fg: (color: "success" | "accent" | "warning" | "dim", text: string) => string },
-): string {
-  switch (source) {
-    case "P": return theme.fg("success", "P");
-    case "G": return theme.fg("accent", "G");
-    case "P+G": return theme.fg("accent", "P+G");
-    case "E": return theme.fg("warning", "E");
-    case "D": return theme.fg("dim", "D");
-    default:  return theme.fg("dim", "?");
-  }
-}
 
 // ── Registration helper (testable without pi-coding-agent) ──────────
 

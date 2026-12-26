@@ -104,7 +104,7 @@ More detail: [Neovim Integration](neovim-integration.html).
 
 Full-screen interactive settings editor with a scrollable left category sidebar, cross-category search, strict Project/Global scope isolation, per-key editing, and delete.
 
-- **Arguments:** none — `Tab` toggles Project/Global scope inside the TUI (Global shows only Global overrides `G` and defaults `D`; Project shows Project overrides `P` plus inherited Env `E`, Global `G`, and Default `D` values in `P > E > G > D` order)
+- **Arguments:** none — `Tab` toggles Project/Global scope inside the TUI (Global shows only Global values and defaults; Project shows Project overrides plus the inherited values, in the order project, environment, global, default). The category **Changed** at the end of the sidebar lists everything that does not have its default
 - **Keys in the TUI:** in the items pane, `←` switches to the category sidebar, `↑↓` navigate settings, typing searches across all categories, `Enter` edits, and `Del` removes from the current scope; in the sidebar, `↑↓` or `j`/`k` navigate categories, `→`/`l`/`Enter` return to items, and `/` jumps to search. `Tab` switches Project/Global scope and `Esc` clears search or closes from either pane.
 
 ```text

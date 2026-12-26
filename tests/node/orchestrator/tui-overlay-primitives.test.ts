@@ -232,12 +232,12 @@ describe("overlay footer multiline wiring", () => {
       {
         name: "InputSubmenu",
         comp: new InputSubmenu("Test", "val", "hint", theme, () => {}),
-        expected: "Esc: cancel",
+        expected: "Esc cancel",
       },
       {
         name: "NumberInputSubmenu",
         comp: new NumberInputSubmenu("Port", "8080", { type: "int", min: 1, max: 65535 } as never, theme, () => {}),
-        expected: "Esc: cancel",
+        expected: "Esc cancel",
       },
       {
         name: "PickerSubmenu",
@@ -322,7 +322,7 @@ describe("overlay footer multiline wiring", () => {
     );
     const lines = overlay.render(42);
     const joined = lines.join("\n");
-    assert.ok(joined.includes("D=default"));
+    assert.ok(joined.includes(" default"));
     assert.ok(joined.includes("Del remove"));
     assert.ok(joined.includes("Esc close"));
     assert.ok(lines.length <= 22, `SettingsOverlay rendered ${lines.length} lines > 22 rows`);
