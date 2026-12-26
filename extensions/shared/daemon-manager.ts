@@ -12,6 +12,7 @@
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as https from "node:https";
+import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync, execSync } from "node:child_process";
 import { createRequire } from "node:module";
@@ -19,6 +20,7 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { isOlderVersion, RUNNING_VERSION } from "./daemon-version.js";
+import { acquireTokenFileLock } from "./file-lock.js";
 import { createLogger, type Logger } from "./logger.js";
 import { tolerantArgs } from "./tool-args.js";
 import { TOOL_NAMESPACES } from "./tool-namespaces.js";
@@ -68,9 +70,16 @@ export function parseHealth(body: string): { running: boolean; degraded: boolean
 }
 
 /** The version a server on this machine reports. `undefined`: it does not answer. `null`: it reports none. */
-function readServerVersion(port: number): Promise<string | null | undefined> {
+async function readServerVersion(port: number): Promise<string | null | undefined> {
+  // A server can listen on one address of this machine only.
+  const own = Object.values(os.networkInterfaces()).flatMap((list) => list ?? []).map((entry) => entry.address);
+  const versions = await Promise.all([...new Set([DEFAULT_BIND_ADDRESS, "::1", ...own])].map((host) => readVersionAt(host, port)));
+  return versions.find((version) => version !== undefined);
+}
+
+function readVersionAt(hostname: string, port: number): Promise<string | null | undefined> {
   return new Promise((resolve) => {
-    const req = http.get({ hostname: "127.0.0.1", port, path: "/api/health", timeout: HEALTH_CHECK_TIMEOUT_MS }, (res) => {
+    const req = http.get({ hostname, port, path: "/api/health", timeout: HEALTH_CHECK_TIMEOUT_MS }, (res) => {
       let body = "";
       res.on("data", (chunk) => { body += chunk; });
       res.on("end", () => {
@@ -276,6 +285,8 @@ export interface DaemonActionResult {
   connected?: boolean;
   disabled?: boolean;
   abortedByGuard?: boolean;
+  /** The server runs on another machine. */
+  remote?: boolean;
 }
 
 export type DaemonActionExecutor = (
@@ -527,24 +538,43 @@ const MANAGED_DAEMONS = ["pi-ws", "pidash", "statuspage", "pidiff"] as const;
 export async function restartOutdatedDaemons(
   ctx: any,
   executorOf: (name: string) => DaemonActionExecutor | undefined,
-  { own = RUNNING_VERSION, readVersion = readServerVersion } = {},
-): Promise<string[]> {
+  { own = RUNNING_VERSION, readVersion = readServerVersion, lock = lockOutdatedCheck } = {},
+): Promise<void> {
+  // One session at a time, so that none restarts a server another session has just replaced.
+  const release = lock();
+  if (!release) return;
   const restarted: string[] = [];
-  for (const name of MANAGED_DAEMONS) {
-    const execute = executorOf(name);
-    if (!execute) continue;
-    const { running, port, disabled } = await execute("status", ctx);
-    if (!running || !port || disabled) continue;
-    const version = await readVersion(port);
-    if (version === undefined || !isOlderVersion(version, own)) continue;
-    const result = await execute("restart", ctx, { notifyProgress: false });
-    log.info("outdated_daemon_restarted", { name, from: version, to: own, ok: result.ok });
-    if (result.ok) restarted.push(name);
+  const failed: string[] = [];
+  try {
+    for (const name of MANAGED_DAEMONS) {
+      const execute = executorOf(name);
+      if (!execute || !isLiveExtensionCtx(ctx)) continue;
+      const { running, port, disabled, remote } = await execute("status", ctx);
+      if (!running || !port || disabled || remote) continue;
+      const version = await readVersion(port);
+      // The session can end while the server answers.
+      if (version === undefined || !isOlderVersion(version, own) || !isLiveExtensionCtx(ctx)) continue;
+      const result = await execute("restart", ctx, { notifyProgress: false });
+      if (result.ok) log.info("outdated_daemon_restarted", { name, from: version, to: own });
+      else log.error("outdated_daemon_restart_failed", { name, from: version, to: own, text: result.text });
+      (result.ok ? restarted : failed).push(name);
+    }
+  } finally {
+    release();
   }
-  if (restarted.length > 0 && ctx?.hasUI) {
+  if (!isLiveExtensionCtx(ctx) || !ctx.hasUI) return;
+  if (restarted.length > 0) {
     ctx.ui.notify(`pi-config was updated to ${own}, so these servers were restarted: ${restarted.join(", ")}.`, "info");
   }
-  return restarted;
+  if (failed.length > 0) {
+    ctx.ui.notify(`pi-config was updated to ${own}, but these servers did not restart: ${failed.join(", ")}. Try ${failed.map((name) => `/${name} restart`).join(", ")}.`, "error");
+  }
+}
+
+function lockOutdatedCheck(): (() => void) | null {
+  const dir = path.join(os.homedir(), ".pi", "run");
+  fs.mkdirSync(dir, { recursive: true });
+  return acquireTokenFileLock(path.join(dir, "outdated-daemons.lock"));
 }
 
 /** Register the `daemon_manage` LLM tool wired to all registered daemon extensions (pidash, pidiff, statuspage, pi-ws). */
