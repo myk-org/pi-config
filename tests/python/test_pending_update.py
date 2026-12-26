@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+from myk_pi_tools.reviews.pending_fetch import _commented_line
 from myk_pi_tools.reviews.pending_update import backfill_node_ids, run
 
 # ---------------------------------------------------------------------------
@@ -267,3 +268,11 @@ class TestRefinedFile:
         assert code == 0
         submit.assert_called_once_with("o", "r", 5, 7, "REQUEST_CHANGES", "Wrong approach")
         store.assert_not_called()
+
+
+def test_the_line_of_a_pending_comment_comes_from_its_hunk() -> None:
+    hunk = "@@ -10,4 +20,5 @@ def f():\n a\n-b\n+c\n+d"
+    assert _commented_line(hunk) == 22
+    assert _commented_line("@@ -10,4 +20,5 @@\n a\n+c\n-b\n\\ No newline at end of file") == 11
+    assert _commented_line("@@ -0,0 +1 @@\n+a") == 1
+    assert _commented_line("") is None

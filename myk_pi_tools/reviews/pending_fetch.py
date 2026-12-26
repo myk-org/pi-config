@@ -8,6 +8,7 @@ Output: JSON with metadata and comments saved to <output_dir>/pr-<number>-pendin
 
 from __future__ import annotations
 
+import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,8 @@ from myk_pi_tools.utils import atomic_write_json, print_stderr
 
 # Maximum diff length to include in output (characters)
 MAX_DIFF_LENGTH = 50000
+# Lines of code printed above each comment
+_SHOWN_LINES = 30
 
 
 def get_authenticated_user() -> str | None:
@@ -108,6 +111,18 @@ def find_pending_review(
     return pending_reviews[0], None
 
 
+def _commented_line(diff_hunk: str) -> int | None:
+    """The line of a pending comment, which GitHub leaves out: its hunk ends with that line."""
+    lines = [line for line in diff_hunk.rstrip("\n").split("\n") if not line.startswith("\\")]
+    start = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)", lines[0])
+    if not start or len(lines) < 2:
+        return None
+    # A comment on a deleted line counts in the old file.
+    other = "+" if lines[-1].startswith("-") else "-"
+    first = int(start.group(1 if other == "+" else 2))
+    return first + sum(not line.startswith(other) for line in lines[1:]) - 1
+
+
 def fetch_pending_review_comments(
     owner: str,
     repo: str,
@@ -142,7 +157,7 @@ def fetch_pending_review_comments(
             "id": c.get("id"),
             "node_id": c.get("node_id"),
             "path": c.get("path"),
-            "line": c.get("line"),
+            "line": c.get("line") or _commented_line(c.get("diff_hunk") or ""),
             "side": c.get("side", "RIGHT"),
             "body": c.get("body", ""),
             "diff_hunk": c.get("diff_hunk", ""),
@@ -159,7 +174,8 @@ def render_comments(comments: list[dict[str, Any]]) -> str:
     blocks = []
     for number, comment in enumerate(comments, 1):
         line = f":{comment['line']}" if comment.get("line") else ""
-        hunk = str(comment.get("diff_hunk") or "").strip()
+        # The hunk of a new file is the whole file up to the comment.
+        hunk = "\n".join(str(comment.get("diff_hunk") or "").rstrip().split("\n")[-_SHOWN_LINES:])
         blocks.append(f"## {number} — {comment.get('path')}{line}\n\n{comment.get('body')}\n\n````diff\n{hunk}\n````")
     return "\n\n".join(blocks)
 
