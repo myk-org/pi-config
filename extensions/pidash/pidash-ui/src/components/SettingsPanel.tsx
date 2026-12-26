@@ -794,7 +794,7 @@ export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpen
                     >
                       {def.enum!.map((opt) => (
                         <option key={opt} value={opt}>
-                          {opt}
+                          {opt || "(empty)"}
                         </option>
                       ))}
                     </select>

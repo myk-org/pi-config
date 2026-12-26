@@ -354,7 +354,7 @@ export class SelectSubmenu implements Component {
     for (let i = 0; i < this.options.length; i++) {
       const opt = this.options[i];
       const cursor = i === this.selectedIndex ? t.fg("accent", "❯") : " ";
-      const label = i === this.selectedIndex ? t.fg("accent", opt) : t.fg("text", opt);
+      const label = t.fg(i === this.selectedIndex ? "accent" : "text", opt || "(empty)");
       lines.push(truncateToWidth(`  ${cursor} ${label}`, width));
     }
 
