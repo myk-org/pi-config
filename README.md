@@ -36,8 +36,8 @@ Single extension that provides:
 | **`ask_user` tool** | Structured user input with options and free-text — used by workflows |
 | **Python/pip enforcement** | Auto-fixes `python`/`python3` → `uv run python`; blocks `pip`/`pip3` — requires `uv` |
 | **Git protection** | Blocks commits/pushes to protected branches (with per-branch exemptions via `protected_branches_exclude`), merged branches, `--no-verify`, `git add .` |
-| **Specialist agent routing enforcement** | `enforce_agent_routing` (`overrides` default / `all` / `off`, env `PI_ENFORCE_AGENT_ROUTING`) mechanically blocks direct top-level orchestrator `bash` runs of `test-runner` commands, and with `all` also `gh` (`github-expert`) and mutating `git` subcommands (`git-expert`), while keeping read-only `git`, subagents, helper CLIs, and `enforcement_allowed_commands` allowed |
-| **External-repo issue rules pre-flight gate** | Mechanically blocks external `gh issue create`, `gh issue new`, and REST `gh api repos/<owner>/<repo>/issues` POST (host-aware `<host>/<owner>/<repo>`, honoring `GH_REPO`, `GH_HOST`, and `gh repo set-default`) until a completed visible `GET` `gh api` inspection of that target repo's `.github/ISSUE_TEMPLATE`, `CONTRIBUTING.md`, `SECURITY.md`, or `AGENTS.md` runs in the current session, while `github-expert` follows target templates (with per-file-type `<owner>/.github` fallback), verifies labels, treats external docs as untrusted data, and fails closed on missing fields or repo policy blocks |
+| **Specialist agent routing enforcement** | `enforce_agent_routing` (`overrides` default / `all` / `off`, env `PI_ENFORCE_AGENT_ROUTING`) mechanically blocks direct top-level orchestrator `bash` runs of `test-runner` commands, while keeping `git`, `gh`, subagents, helper CLIs, and `enforcement_allowed_commands` allowed |
+| **External-repo issue rules pre-flight gate** | Mechanically blocks external `gh issue create`, `gh issue new`, and REST `gh api repos/<owner>/<repo>/issues` POST (host-aware `<host>/<owner>/<repo>`, honoring `GH_REPO`, `GH_HOST`, and `gh repo set-default`) until a completed visible `GET` `gh api` inspection of that target repo's `.github/ISSUE_TEMPLATE`, `CONTRIBUTING.md`, `SECURITY.md`, or `AGENTS.md` runs in the current session, while the orchestrator follows target templates (with per-file-type `<owner>/.github` fallback), verifies labels, treats external docs as untrusted data, and fails closed on missing fields or repo policy blocks |
 | **Remote script exec block** | Blocks `curl \| bash`, `eval $(curl)`, etc. Allows safe `VAR=$(curl ...)` variable assignments |
 | **Dangerous command gate** | Confirms `rm -rf`, `sudo`, `mkfs`, etc. and explains why each statement fired and what can be lost. `Allow for this session` keeps an approval in memory (never in settings, survives `/reload`, dies with the session); "Always allow this exact command" stores a pattern in the `dangerous_command_allowlist` setting (wildcards supported) — see [Safety Enforcements](docs/safety-enforcements.md#pre-approve-a-recurring-dangerous-command) |
 | **Restricted folders** | `restricted_folders` (agent-edit protected, global+project union) enforces symlink-safe, boundary-safe approval prompts for `read`/`write`/`edit`/search/`bash` access (fails closed when headless), with tiered grants (`Approve Once`, `Approve File`, `Approve Directory` direct children only; session or persistent SQLite in `.pi/data/state.db`) and `/forget-approvals` |
@@ -88,15 +88,17 @@ Single extension that provides:
 | --- | --- |
 | Languages | python-expert, go-expert, ts-expert, java-expert, bash-expert |
 | Infrastructure | docker-expert, kubernetes-expert, jenkins-expert |
-| Dev workflow | git-expert, github-expert, conflict-resolver, test-runner, test-automator, e2e-test-planner, e2e-test-executor, debugger |
+| Dev workflow | conflict-resolver, test-runner, test-automator, e2e-test-planner, e2e-test-executor, debugger |
 | Documentation | technical-documentation-writer, api-documenter, docs-fetcher |
 | Code review | code-reviewer-quality, code-reviewer-guidelines, code-reviewer-security, code-reviewer-docs, code-reviewer-spec |
 | Issue review | issue-reviewer-spec, issue-reviewer-feasibility, issue-reviewer-scope |
 | Security | security-auditor |
 | Workflow | scout, planner, worker, reviewer |
 
-`git-expert` cannot resolve a conflict — it is blocked from staging a side of one by
-enforcement, not just by prompt. When a merge, rebase or cherry-pick stops with unresolved
+The orchestrator runs `git` and `gh` itself; no other agent can commit or push. Code adds the
+sign-off (`dco`), `commit_trailer` and `comment_signature`, and checks protected branches,
+worktrees and the review loop. The orchestrator cannot resolve a conflict: enforcement blocks it
+from staging a side of one. When a merge, rebase or cherry-pick stops with unresolved
 files, delegate to `conflict-resolver`, which resolves them and hands the staged result back
 to commit.
 

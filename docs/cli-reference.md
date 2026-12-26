@@ -351,7 +351,7 @@ Paths are relative to the current folder; without paths, `show` covers every fil
 | `conflicts check [--stage]` | Fails and lists file and line while a conflict marker is left that was in neither version before. With `--stage` it runs `git add` for the resolved files, and names links, lock files and deleted files it took as they are. |
 
 `union` decides by text alone, so read the joined part: two functions with the same name, or an order that matters, need a hand.
-`git-expert` may run `show` and `check`, but not `union` or `check --stage`.
+The orchestrator may run `show` and `check`, but not `union` or `check --stage`: those belong to the `conflict-resolver` agent.
 
 ## Memory Management (`myk-pi-tools memory`)
 

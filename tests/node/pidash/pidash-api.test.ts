@@ -1309,7 +1309,7 @@ describe("pidash loopback /api/* surface", () => {
               parentSessionId: "s-1",
               parentChannelId: "c-1",
               threadId: "th-live",
-              threadName: "git-expert · Push",
+              threadName: "docs-fetcher · Push",
               status: "active",
             },
           ],

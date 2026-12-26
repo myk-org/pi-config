@@ -297,7 +297,7 @@ describe("settings_set tool (#1473)", () => {
 
     // JSON-encoded strings accepted for structured keys
     const structured: Array<[string, unknown]> = [
-      ["agent_overrides", { "git-expert": { provider: "EnMaaS", model: "m1" } }],
+      ["agent_overrides", { "docs-fetcher": { provider: "EnMaaS", model: "m1" } }],
       ["tool_permissions", { bash: "ask", fetch_content: { "github.com": "allow" } }],
       ["statuspage_required_checks", ["tox", "pre-commit.ci - pr"]],
     ];

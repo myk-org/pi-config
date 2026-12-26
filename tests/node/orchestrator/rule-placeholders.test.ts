@@ -896,37 +896,4 @@ describe("resolveAgentSystemPrompt (#1255)", () => {
 		assert.match(onResult, /TRAILER=\{"commit_trailer":"Assisted-by"\}/);
 		assert.doesNotMatch(onResult, /BLOCK_MAIN/);
 	});
-
-	it("strips inactive git-expert blocks under default settings while keeping enabled behavior intact", async () => {
-		const { readFileSync } = await import("node:fs");
-		const { join, dirname } = await import("node:path");
-		const { fileURLToPath } = await import("node:url");
-		const root = join(dirname(fileURLToPath(import.meta.url)), "../../..");
-		const gitExpert = readFileSync(join(root, "agents/git-expert.md"), "utf-8");
-		const allKeys = Object.keys(JSON.parse(readFileSync(join(root, "settings-keys.json"), "utf-8")));
-
-		const defaults: Record<string, unknown> = {
-			review_loop_enforcement: false,
-			review_loop_max_cycles: 3,
-			use_worktrees: false,
-			allow_push_to_protected_branches: false,
-			protected_branches_exclude: [],
-		};
-		const resolvedDefault = resolveAgentSystemPrompt(gitExpert, (k) => defaults[k] ?? false, allKeys);
-		assert.doesNotMatch(resolvedDefault, /\{\{IF|\{\{\/IF|\{\{SETTINGS/);
-		assert.doesNotMatch(resolvedDefault, /git worktree add|not protected|are allowed/);
-
-		const allEnabled: Record<string, unknown> = {
-			review_loop_enforcement: true,
-			review_loop_max_cycles: 5,
-			use_worktrees: true,
-			allow_push_to_protected_branches: true,
-			protected_branches_exclude: ["dev"],
-		};
-		const resolvedEnabled = resolveAgentSystemPrompt(gitExpert, (k) => allEnabled[k] ?? false, allKeys);
-		assert.doesNotMatch(resolvedEnabled, /\{\{IF|\{\{\/IF|\{\{SETTINGS/);
-		for (const part of [/git worktree add/, /main\/master are allowed/, /"dev"/]) {
-			assert.match(resolvedEnabled, part);
-		}
-	});
 });

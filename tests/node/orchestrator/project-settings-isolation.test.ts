@@ -198,9 +198,9 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
   it("buildGuardedEnv strips PI_AGENT_NAME so subagent policies do not leak into unit tests (#1674)", () => {
     const guarded = buildGuardedEnv({
       PATH: process.env.PATH,
-      PI_AGENT_NAME: "git-expert",
+      PI_AGENT_NAME: "docs-fetcher",
       PI_SUBAGENT_CHILD: "1",
-      PI_SUBAGENT_NAME: "git-expert",
+      PI_SUBAGENT_NAME: "docs-fetcher",
     });
     assert.equal(guarded.PI_AGENT_NAME, undefined);
     assert.equal(guarded.PI_SUBAGENT_CHILD, undefined);

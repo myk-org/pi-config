@@ -348,10 +348,10 @@ describe("isolated-env helpers (#1626)", () => {
 	it("isolatedChildEnv strips ambient PI_AGENT_NAME while honoring explicit overrides (#1674)", () => {
 		const homeDir = makeTempDir("isolated-child-agent-name-");
 		const saved = process.env.PI_AGENT_NAME;
-		process.env.PI_AGENT_NAME = "git-expert";
+		process.env.PI_AGENT_NAME = "docs-fetcher";
 		try {
 			assert.equal(isolatedChildEnv(homeDir).PI_AGENT_NAME, undefined);
-			assert.equal(isolatedChildEnv(homeDir, { PI_AGENT_NAME: "git-expert" }).PI_AGENT_NAME, "git-expert");
+			assert.equal(isolatedChildEnv(homeDir, { PI_AGENT_NAME: "docs-fetcher" }).PI_AGENT_NAME, "docs-fetcher");
 		} finally {
 			if (saved === undefined) delete process.env.PI_AGENT_NAME;
 			else process.env.PI_AGENT_NAME = saved;

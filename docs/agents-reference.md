@@ -8,7 +8,7 @@ Specialists are meant to be **delegated to, not imitated**. The orchestrator rea
 
 | Tier | Agents |
 |---|---|
-| `free` | `docs-fetcher`, `git-expert`, `github-expert`, `test-runner` |
+| `free` | `docs-fetcher`, `test-runner` |
 | `low` | `api-documenter`, `bash-expert`, `code-reviewer-docs`, `docker-expert`, `e2e-test-executor`, `issue-reviewer-scope`, `jenkins-expert`, `scout`, `technical-documentation-writer` |
 | `high` | all other bundled agents |
 
@@ -16,7 +16,7 @@ Specialists are meant to be **delegated to, not imitated**. The orchestrator rea
 
 Routing is defined in `rules/10-agent-routing.md`, not by the model guessing from agent names. Three layers:
 
-1. **Domain-to-agent table.** File types and tools map to a named agent — `.py` → `python-expert`, `.go` → `go-expert`, JS/TS/React/Vue/Angular → `ts-expert`, `.java` → `java-expert`, `.sh` → `bash-expert`, `.md` → `technical-documentation-writer`, Docker → `docker-expert`, Kubernetes/OpenShift → `kubernetes-expert`, Jenkins/CI/Groovy → `jenkins-expert`, long or unusual git work → `git-expert`, long GitHub work → `github-expert` (the orchestrator runs ordinary `git` and `gh` commands itself), unresolved merge/rebase conflicts → `conflict-resolver`, external library docs → `docs-fetcher`, running or analyzing automated tests → `test-runner`, writing automated unit/integration tests → `test-automator`, creating real E2E test plans → `e2e-test-planner`, executing real E2E test plans live → `e2e-test-executor`, debugging → `debugger`, API docs → `api-documenter`, external-repo security audit → `security-auditor`.
+1. **Domain-to-agent table.** File types and tools map to a named agent — `.py` → `python-expert`, `.go` → `go-expert`, JS/TS/React/Vue/Angular → `ts-expert`, `.java` → `java-expert`, `.sh` → `bash-expert`, `.md` → `technical-documentation-writer`, Docker → `docker-expert`, Kubernetes/OpenShift → `kubernetes-expert`, Jenkins/CI/Groovy → `jenkins-expert`, unresolved merge/rebase conflicts → `conflict-resolver`, external library docs → `docs-fetcher`, running or analyzing automated tests → `test-runner`, writing automated unit/integration tests → `test-automator`, creating real E2E test plans → `e2e-test-planner`, executing real E2E test plans live → `e2e-test-executor`, debugging → `debugger`, API docs → `api-documenter`, external-repo security audit → `security-auditor`.
 
 2. **Intent overrides the tool.** The same file type routes differently by goal: running existing Python tests → `test-runner`; fixing Python production code after failures → `python-expert`; creating or changing Python unit/integration tests → `test-automator`; designing a real E2E test plan → `e2e-test-planner`; executing an E2E test plan live → `e2e-test-executor`; editing Python production files → `python-expert` even via `sed`/`awk`.
 
@@ -51,15 +51,15 @@ Full `read, write, edit, bash` — they implement, not just advise.
 
 ## Version control and forges
 
-These two are split deliberately: `git-expert` is local repository work, `github-expert` is everything that talks to the GitHub API through `gh`. `conflict-resolver` is split out of `git-expert` because it is the one git task that needs real judgment: `git-expert` is commonly pinned to a small model, so when a merge, rebase, or cherry-pick leaves unmerged paths, `git-expert` is blocked from writing a resolution (`git add`, `git restore`, `git rm`, `git update-index`, `git reset`, `git checkout --ours/--theirs`, and the `--continue`/`--skip`/`--quit` flags of `merge|rebase|cherry-pick|revert|am`) and hands off to `conflict-resolver`. Reads such as `git status` and `git diff`, and the `--abort` flags, stay allowed.
+There is no agent for `git` or `gh`: the orchestrator runs these commands itself, because an agent for one short command costs more than the command. No other agent can commit or push. Code applies your Git settings to every command: the sign-off (`dco`), `commit_trailer`, `comment_signature`, protected branches, worktrees and the review loop.
+
+Conflicts are the one Git task that needs an agent. When a merge, rebase, or cherry-pick leaves unmerged paths, the orchestrator is blocked from writing a resolution (`git add`, `git restore`, `git rm`, `git update-index`, `git reset`, `git checkout --ours/--theirs`, and the `--continue`/`--skip`/`--quit` flags of `merge|rebase|cherry-pick|revert|am`) and hands off to `conflict-resolver`. Reads such as `git status` and `git diff`, and the `--abort` flags, stay allowed.
 
 | Agent | Description | Tools |
 | :--- | :--- | :--- |
-| `git-expert` | Local git operations including commits, branching, merging, rebasing, stash, and resolving git issues. Never uses --no-verify. For GitHub platform operations (PRs, issues, releases), use github-expert instead. | `read, bash` |
-| `conflict-resolver` | Resolve git merge, rebase, and cherry-pick conflicts by reading commit intent on both sides, where git-expert is blocked from resolving them and hands off instead. | `read, bash, edit, write` |
-| `github-expert` | GitHub platform operations including PRs, issues, releases, repos, and workflows. Uses the gh CLI for all GitHub API interactions. | `read, bash` |
+| `conflict-resolver` | Resolve git merge, rebase, and cherry-pick conflicts by reading commit intent on both sides. Stages the result; the caller commits or continues. | `read, bash, edit, write` |
 
-Both `git-expert` and `github-expert` are read-only on the file system, but `bash` is enough to mutate branches and open PRs. `conflict-resolver` writes, because resolving a conflict means editing the conflicted files.
+`conflict-resolver` writes, because resolving a conflict means editing the conflicted files.
 
 ## Testing
 
@@ -132,7 +132,7 @@ Spawned together by `/issue-review`, all read-only, all returning JSON findings 
 
 - **Full access** (`read, write, edit, bash`) — 14 agents: the five language specialists, `docker-expert`, `kubernetes-expert`, `jenkins-expert`, `api-documenter`, `technical-documentation-writer`, `test-automator`, `e2e-test-executor`, `conflict-resolver`, `worker`.
 - **Plan-writing** (`read, write, bash`) — 1 agent: `e2e-test-planner` (writes only the Markdown E2E test plan; never edits production or test code).
-- **Read-only** (`read, bash`) — the other 17: every reviewer, every issue reviewer, `git-expert`, `github-expert`, `test-runner`, `debugger`, `planner`, `scout`, `docs-fetcher`, `security-auditor`.
+- **Read-only** (`read, bash`) — the other 15: every reviewer, every issue reviewer, `test-runner`, `debugger`, `planner`, `scout`, `docs-fetcher`, `security-auditor`.
 
 Restricting `tools:` is the first lever when a bundled specialist has more authority than you want; see [Managing Custom Agents](managing-custom-agents.html).
 

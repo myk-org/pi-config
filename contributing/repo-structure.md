@@ -17,9 +17,7 @@ pi-config/
 │   ├── e2e-test-executor.md
 │   ├── e2e-test-planner.md
 │   ├── ts-expert.md
-│   ├── git-expert.md
 │   ├── conflict-resolver.md
-│   ├── github-expert.md
 │   ├── go-expert.md
 │   ├── java-expert.md
 │   ├── jenkins-expert.md

@@ -166,7 +166,7 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   nothing (`true`, `return "ok"`), or the first when its message also has text, and the same status question again
   (`async_status`, `TaskList`, …) end the turn (`idle-turn-guard.ts`)
 - `comment_signature`: injects `Assisted-by: PI (<model>)` into `gh pr|issue create|comment|edit` `--body` / heredoc (`injectGhBodySignature`)
-- Conflict handoff: in `git-expert`, `git add` / `git restore` / `git rm` / `git update-index` / `git reset` /
+- Conflict handoff: in the orchestrator, `git add` / `git restore` / `git rm` / `git update-index` / `git reset` /
   `git checkout --ours|--theirs` and the `--continue` / `--skip` / `--quit` flags of
   `merge|rebase|cherry-pick|revert|am` are blocked while `git ls-files --unmerged` is non-empty, and a
   command that starts one of those sequencers and then stages in the same line is refused before the

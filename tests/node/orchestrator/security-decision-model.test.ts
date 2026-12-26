@@ -644,11 +644,7 @@ describe("Stage B bundled 5-question bash decision path (#1856, #1927)", () => {
 
     const ctxSnap = buildBashStageAContext({ command: "pytest -q", cwd: ws, isSubagentChild: false });
     assert.equal(ctxSnap.enforce_agent_routing.mode, "all");
-    assert.deepEqual(ctxSnap.enforce_agent_routing.blockedSpecialists, [
-      "test-runner",
-      "github-expert",
-      "git-expert",
-    ]);
+    assert.deepEqual(ctxSnap.enforce_agent_routing.blockedSpecialists, ["test-runner"]);
 
     const blocked = await evaluateBashTwoStage({
       command: "pytest -q",

@@ -156,7 +156,7 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     const commitRes = await evaluateBashPolicy({
       command: 'git -C services/app commit -m "nested update\n\nAssisted-by: PI (test-model)"',
       cwd: parent,
-      agentName: "git-expert",
+      agentName: "",
       ctxModelId: "test-model",
     });
     assert.equal(commitRes.action, "allow");
@@ -165,14 +165,14 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     const pushRes = await evaluateBashPolicy({
       command: "git -C services/app push origin main",
       cwd: parent,
-      agentName: "git-expert",
+      agentName: "",
     });
     assert.equal(pushRes.action, "allow");
 
     const switchRes = await evaluateBashPolicy({
       command: "git -C services/app switch -c feat/x",
       cwd: parent,
-      agentName: "git-expert",
+      agentName: "",
     });
     assert.equal(switchRes.action, "block");
     assert.match(switchRes.reason, /use_worktrees/);
@@ -191,7 +191,7 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     const cdCommit = await evaluateBashPolicy({
       command: 'cd services/app && git commit -m "nested cd update"',
       cwd: parent,
-      agentName: "git-expert",
+      agentName: "",
       ctxModelId: "test-model",
     });
     assert.equal(cdCommit.action, "allow");
@@ -213,7 +213,7 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     const commitRes = await evaluateBashPolicy({
       command: 'git commit -m "direct nested cwd update"',
       cwd: nested,
-      agentName: "git-expert",
+      agentName: "",
       ctxModelId: "test-model",
     });
     assert.equal(commitRes.action, "allow");
@@ -223,7 +223,7 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     const pushRes = await evaluateBashPolicy({
       command: "git push origin main",
       cwd: nested,
-      agentName: "git-expert",
+      agentName: "",
     });
     assert.equal(pushRes.action, "allow");
   });
@@ -240,7 +240,7 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     const commitRes = await evaluateBashPolicy({
       command: 'git -C services/app commit -m "blocked"',
       cwd: parent,
-      agentName: "git-expert",
+      agentName: "",
       ctxModelId: "test-model",
     });
     assert.equal(commitRes.action, "block");
@@ -249,7 +249,7 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     const pushRes = await evaluateBashPolicy({
       command: "git push origin main",
       cwd: nested,
-      agentName: "git-expert",
+      agentName: "",
     });
     assert.equal(pushRes.action, "block");
     assert.match(pushRes.reason, /Cannot push to 'main'/);
@@ -429,7 +429,7 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     const commitRes = await evaluateBashPolicy({
       command: 'git -C escape-link commit -m "escape attempt"',
       cwd: parent,
-      agentName: "git-expert",
+      agentName: "",
       ctxModelId: "test-model",
     });
     assert.equal(commitRes.action, "block");

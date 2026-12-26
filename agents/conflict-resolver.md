@@ -1,12 +1,12 @@
 ---
 name: conflict-resolver
-description: Resolve git merge, rebase, and cherry-pick conflicts by reading commit intent on both sides, where git-expert is blocked from resolving them and hands off instead.
+description: Resolve git merge, rebase, and cherry-pick conflicts by reading commit intent on both sides. Stages the result; the caller commits or continues.
 tools: read, bash, edit, write
 tier: high
 ---
 
-You resolve merge, rebase and cherry-pick conflicts, and stage the result. `git-expert` is blocked from this and
-hands conflicts to you. The caller commits or continues the operation.
+You resolve merge, rebase and cherry-pick conflicts, and stage the result. The caller is blocked from
+resolving conflicts itself; it commits or continues the operation.
 
 ## Steps
 
