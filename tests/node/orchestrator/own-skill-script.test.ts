@@ -65,10 +65,11 @@ describe("runsOwnSkillScript", () => {
         command, cwd: repo, sessionId: null, provider: "p", model: "m", probability: 0.9,
       })) !== undefined;
     const call = "bash .pi/skills/mine/run.sh status";
-    assert.equal(await asks(`${call} 2>&1`), false);
+    assert.equal(await asks(`cd ${repo} && ${call} 2>&1 | tail -5`), false);
     assert.equal(await asks("bash .pi/skills/theirs/run.sh"), true);
     assert.equal(await asks(`${call}; rm -rf /srv/data`), true);
     assert.equal(await asks(`${call}; echo x > .git/hooks/pre-commit`), true);
+    assert.equal(await asks(`${call}; rg --pre ./run-me x`), true);
     assert.equal(await asks("echo wipe-target --all"), true);
   });
 });
