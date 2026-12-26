@@ -165,6 +165,8 @@ export function beginSyncAgentRun(args: {
   setAbort: (fn: () => void) => boolean;
   /** Append streamed assistant text to the bounded in-memory tail for `async_status`. */
   appendOutput: (chunk: string) => void;
+  /** Replace the tail, for a source that always sends its whole output. */
+  setOutput: (text: string) => void;
   end: (ok: boolean) => void;
 } {
   const id = `sync-${sessionScope()}-${++counter}`;
@@ -221,6 +223,10 @@ export function beginSyncAgentRun(args: {
       run.outputTail = combined.length > MAX_OUTPUT_TAIL_CHARS
         ? combined.slice(-MAX_OUTPUT_TAIL_CHARS)
         : combined;
+    },
+    setOutput: (text: string) => {
+      const run = runs.get(id);
+      if (run) run.outputTail = text.slice(-MAX_OUTPUT_TAIL_CHARS);
     },
     end: (ok: boolean) => {
       const run = runs.get(id);

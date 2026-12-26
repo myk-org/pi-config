@@ -11,7 +11,7 @@ import * as path from "node:path";
 
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "../shared/logger.js";
 import {
   formatModelRef,
@@ -50,6 +50,7 @@ import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.js";
 import { observeSubagentRouting } from "./agent-router.js";
 import type { AsyncChainState } from "./async-agents.js";
 import { createAsyncStreamParser, formatStreamChunkText } from "./async-status-parse.js";
+import type { BackgroundMove } from "./background-move.js";
 import { beginSyncAgentRun } from "./sync-agent-runs.js";
 
 // Task store access via the pitasks module.
@@ -140,6 +141,8 @@ function withPrevious(task: string, previous: string): string {
 }
 
 export interface SubagentToolOptions {
+  /** Moves running agents to the background when the user asks for it. */
+  background?: BackgroundMove;
   /** Parent confirmation bridge for forwarding subagent security prompts to an interactive parent UI (#1879). */
   confirmBridge?: SubagentConfirmBridgeServer;
 }
@@ -2145,6 +2148,27 @@ export function registerSubagentTool(
     return new Text(t, 0, 0);
   }
 
+  type Execute = ToolDefinition<ReturnType<typeof createSubagentParams>, SubagentDetails | undefined>["execute"];
+  /** Lets the user move the agents of a call to the background while they run. */
+  const movable = (execute: Execute): Execute => (callId, params, signal, onUpdate, ctx) => {
+    if (!options?.background || params.async === true) return execute(callId, params, signal, onUpdate, ctx);
+    const steps = params.chain?.length ? params.chain : params.tasks?.length ? params.tasks : [params];
+    const mode = params.chain?.length ? "chain" : params.tasks?.length ? "parallel" : "single";
+    return options.background.run({
+      callId, signal, ctx,
+      label: steps.map((step) => `${step.agent}: ${step.task}`).join("\n"),
+      agent: steps.map((step) => step.agent).join(mode === "chain" ? " → " : ", "),
+      onUpdate: onUpdate as Parameters<BackgroundMove["run"]>[0]["onUpdate"],
+      run: (ownSignal, ownUpdate) => execute(callId, params, ownSignal, ownUpdate as typeof onUpdate, ctx),
+      movedDetails: { mode, agentScope: params.agentScope ?? "both", projectAgentsDir: null, results: [] },
+      // Every agent has its own row in `/async` already.
+      onMoved: () => {
+        if (ctx.hasUI) ctx.ui.setWorkingMessage();
+        return {};
+      },
+    }) as ReturnType<Execute>;
+  };
+
   pi.registerTool({
     name: "subagent",
     label: "Subagent",
@@ -2162,11 +2186,11 @@ export function registerSubagentTool(
     ],
     parameters: createSubagentParams(),
 
-    async execute(_id, params, signal, onUpdate, ctx) {
+    execute: movable(async (callId, params, signal, onUpdate, ctx) => {
       // Track active subagents for working indicator
       const activeAgents = new Set<string>();
       const updateWorking = () => {
-        if (!ctx.hasUI) return;
+        if (!ctx.hasUI || options?.background?.isMoved(callId)) return;
         if (activeAgents.size === 0) {
           ctx.ui.setWorkingMessage();
           return;
@@ -2558,7 +2582,7 @@ export function registerSubagentTool(
         ],
         details: mkd("single")([]),
       };
-    },
+    }),
 
     renderCall(args, theme, context) {
       if (!context.state.startedAt) context.state.startedAt = clockHHMM();

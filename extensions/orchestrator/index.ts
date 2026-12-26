@@ -13,13 +13,14 @@
  * - Memory dreaming (background consolidation)
  */
 
-import { SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createBashToolDefinition, SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { registerAfkState } from "./afk-state.js";
 import { registerAskUser } from "./ask-user.js";
 import { discoverAgents } from "./agents.js";
 import { registerAsyncAgents } from "./async-agents.js";
 import { registerBackgroundCommand } from "./background-command-tool.js";
+import { registerBackgroundMove } from "./background-move.js";
 import { registerDreaming } from "./dreaming.js";
 import { finishBackgroundCommand, registerEnforcement } from "./enforcement.js";
 import { registerMalformedResponseRecovery } from "./malformed-response-recovery.js";
@@ -510,6 +511,11 @@ export default function (pi: ExtensionAPI) {
       : undefined;
   const redact = (text: string, ctx: ExtensionContext): string =>
     secretObfuscation.obfuscateToolResult([{ type: "text", text }], ctx).map((part) => (part.type === "text" ? part.text : "")).join("");
+  // Before the async agents, whose shutdown stops the work: its end is not a result then.
+  const background = registerBackgroundMove(pi, { createBashToolDefinition, SettingsManager }, {
+    redact,
+    onCommandFinished: finishBackgroundCommand,
+  });
   const { spawnAsyncAgent, killAsyncAgent, getAsyncJobs, getPendingAsyncJobs } = registerAsyncAgents(pi, sessionTerminalNotify, {
     confirmBridge: subagentConfirmBridge,
     discoverAgents,
@@ -517,6 +523,7 @@ export default function (pi: ExtensionAPI) {
   });
   registerSubagentTool(pi, spawnAsyncAgent, killAsyncAgent, {
     confirmBridge: subagentConfirmBridge,
+    background,
   });
   registerBackgroundCommand(pi, spawnAsyncAgent, redact);
   registerProjectSettings(pi);

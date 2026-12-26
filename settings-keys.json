@@ -1060,6 +1060,13 @@
     "default": "alt+q",
     "group": "UI"
   },
+  "background_key": {
+    "description": "Key that moves the running command or agents to the background, where they keep running (empty string disables; the /background command does the same). Only taken while something runs",
+    "type": "string",
+    "env": "PI_BACKGROUND_KEY",
+    "default": "ctrl+b",
+    "group": "UI"
+  },
   "desktop_notifications": {
     "description": "Send desktop notifications via notify-send when action is required, a task completes, or an async agent finishes",
     "type": "bool",

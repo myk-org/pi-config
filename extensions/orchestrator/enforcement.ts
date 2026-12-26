@@ -13,6 +13,7 @@ import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-nam
 import { createBridgedUi, hasInteractiveTui } from "../shared/ui-bridge.js";
 import { buildAfkDeferredApprovalNote, getAfkState } from "./afk-state.js";
 import { asBashCall, BACKGROUND_COMMAND_TOOL } from "./background-command.js";
+import { isMovedResult } from "./background-move.js";
 import { evaluateBashTwoStage, type BashTwoStageDecision } from "./bash-decision-stage.js";
 import {
   checkExternalIssueRulesGate,
@@ -615,6 +616,11 @@ export function registerEnforcement(
       | { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown>; isError: boolean }
       | undefined;
     const resultCallId = typeof (event as any).toolCallId === "string" ? (event as any).toolCallId : null;
+    if (isMovedResult(event)) {
+      // `finishBackgroundCommand` runs the rules when the command ends.
+      if (resultCallId) pendingIssueRuleInspections.delete(resultCallId);
+      return;
+    }
     // Record external-repo issue-rule inspections ONLY after bash execution completes
     // (runs before PI_SUBAGENT_CHILD early return so subagents record too).
     if (resultCallId && pendingIssueRuleInspections.has(resultCallId)) {
@@ -823,7 +829,7 @@ export function registerEnforcement(
   // ── Test command detection (auto-mark tests_passed in review state) ──
   pi.on("tool_result", async (event, ctx) => {
     const toolName = (event as any).toolName as string;
-    if (toolName !== "bash") return;
+    if (toolName !== "bash" || isMovedResult(event)) return;
 
     const agentName = process.env.PI_AGENT_NAME || "";
     if (agentName.startsWith("code-reviewer-")) return;
