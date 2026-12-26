@@ -6,7 +6,7 @@ import { cn } from "@/lib/utils";
 import type { SessionInfo, TokenUsage } from "@/types";
 import type { PanelTab } from "@/components/SidePanel";
 import { formatCompactTotal, formatExactTotal } from "@/lib/format-total";
-import { claudeLimitDetails, formatClaudeLimits } from "../../../../shared/claude-limits.ts";
+import { formatPlanLimits, PLAN_NAMES, planLimitDetails } from "../../../../shared/plan-limits.ts";
 import { formatSessionCostTooltip, formatSessionCostUsd } from "../../../../shared/session-usage.ts";
 import { createLogger } from "@/lib/create-logger";
 import { supportsReasoning, THINKING_LEVELS } from "@/lib/model-capabilities";
@@ -461,20 +461,20 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
           turn's fresh-token count. */}
       <span className={cn("inline-flex items-center tabular-nums shrink-0 border-l border-border pl-2", pctColor)} title={`Context window usage: ${promptTokens.toLocaleString()} / ${ctxWin.toLocaleString()} tokens (${input.toLocaleString()} fresh + ${cache.toLocaleString()} cache-read${cacheWrite ? ` + ${cacheWrite.toLocaleString()} cache-write` : ""})`}>ctx {pct.toFixed(1)}%/{fk(ctxWin)}</span>
 
-      {/* Claude plan limits — the hub sends them only for claude-sdk sessions (#2134). */}
-      {session.claudeLimits && (
-        <div data-testid="pidash-claude-limits" className="shrink-0 border-l border-border pl-2">
+      {/* Plan limits — the hub sends them only for sessions on a Claude or ChatGPT plan (#2134). */}
+      {session.planLimits && (
+        <div data-testid="pidash-plan-limits" className="shrink-0 border-l border-border pl-2">
           <Popover>
-            <PopoverTrigger className={cn("cursor-pointer text-xs tabular-nums", session.claudeLimits.warning ? "text-orange-400 hover:text-orange-300" : "hover:text-foreground")}>
-              {formatClaudeLimits(session.claudeLimits)}
+            <PopoverTrigger className={cn("cursor-pointer text-xs tabular-nums", session.planLimits.warning ? "text-orange-400 hover:text-orange-300" : "hover:text-foreground")}>
+              {formatPlanLimits(session.planLimits)}
             </PopoverTrigger>
             <PopoverContent className="w-72">
               <div className="text-xs space-y-1.5 whitespace-normal">
                 <div className="flex items-center justify-between">
-                  <span className="font-bold text-foreground">Claude plan limits</span>
-                  <CopyButton text={claudeLimitDetails(session.claudeLimits).join("\n")} title="Copy Claude plan limits" />
+                  <span className="font-bold text-foreground">{PLAN_NAMES[session.planLimits.plan]} plan limits</span>
+                  <CopyButton text={planLimitDetails(session.planLimits).join("\n")} title="Copy plan limits" />
                 </div>
-                {claudeLimitDetails(session.claudeLimits).map((line) => <div key={line}>{line}</div>)}
+                {planLimitDetails(session.planLimits).map((line) => <div key={line}>{line}</div>)}
               </div>
             </PopoverContent>
           </Popover>

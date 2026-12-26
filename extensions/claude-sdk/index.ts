@@ -13,9 +13,9 @@ import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getSetting } from "../orchestrator/project-settings.js";
 import { isPiMetaInvocation } from "../orchestrator/utils.js";
-import { CLAUDE_LIMITS_REPORT_EVENT, type ClaudeLimitWindows } from "../shared/claude-limits.js";
 import { createLogger } from "../shared/logger.js";
 import { resolvePiAgentDir } from "../shared/pi-agent-dir.js";
+import { createPlanLimitsReporter } from "../shared/plan-limits-reporter.js";
 import { createModelCache, type Discovery, type ModelCache, PlanProvider } from "../shared/plan-provider.js";
 import {
 	childEnvironment,
@@ -77,27 +77,8 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 		}
 		const env = childEnvironment(deps.env);
 		const options = claudeOptions(binary, env);
-		/** The newest limits and whose they are. Kept, because a restarted hub has to hear them again. */
-		let latest: { account: string | undefined; windows?: ClaudeLimitWindows; at: number } = { account: undefined, at: 0 };
-		let active = false;
-		const reportLimits = (): void => {
-			const { account, windows, at } = latest;
-			pi.events.emit("ws-hub:emit-event", {
-				domain: "runtime",
-				event: CLAUDE_LIMITS_REPORT_EVENT,
-				payload: { active, account, ...(windows ? { windows, ageMs: Date.now() - at } : {}) },
-			});
-		};
-		const sessions = new ClaudeSessions(() => deps.runtime.load(), options, (windows, account, at) => {
-			// Asking for the account takes time, so an older answer can arrive after a newer one.
-			if (at < latest.at) return;
-			latest = { account, windows, at };
-			reportLimits();
-		});
-		const setModel = (model: { provider: string } | undefined): void => {
-			active = model?.provider === PROVIDER;
-			reportLimits();
-		};
+		const limits = createPlanLimitsReporter(pi, "claude", PROVIDER);
+		const sessions = new ClaudeSessions(() => deps.runtime.load(), options, limits.update);
 		const discover = async (isStopped: () => boolean): Promise<Discovery> => {
 			const login = await deps.readLoginStatus(binary, env);
 			if (!login.ok) return { status: login.failed ? "failed" : "signed-out", reason: login.reason };
@@ -106,11 +87,7 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 			const found = await discoverModels(query, options);
 			const models = toProviderModels(found.models, getBuiltinModels("anthropic"));
 			if (models.length === 0) return { status: "failed", reason: "claude listed no models" };
-			const account = accountKey(found.account);
-			if (!isStopped() && account !== latest.account) {
-				latest = { account, at: Date.now() };
-				reportLimits();
-			}
+			if (!isStopped()) limits.setAccount(accountKey(found.account));
 			return { status: "ready", models };
 		};
 		const provider = new PlanProvider(pi, {
@@ -137,16 +114,9 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 		// The known models are offered even while the SDK is missing, such as after an update: the first prompt downloads it.
 		await provider.load();
 
-		// The hub forgets a session that disconnects.
-		const stopListening = pi.events.on("ws-hub:connected", reportLimits);
-		pi.on("model_select", (event) => setModel(event.model));
-		pi.on("session_start", (_event, ctx) => {
-			setModel(ctx.model);
-			provider.startSession(ctx);
-		});
+		pi.on("session_start", (_event, ctx) => provider.startSession(ctx));
 		pi.on("session_shutdown", () => {
 			provider.stop();
-			stopListening();
 			sessions.closeAll();
 		});
 	};

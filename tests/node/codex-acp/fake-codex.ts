@@ -41,6 +41,8 @@ export function createFakeCodex(replies: Reply[], models: CodexModel[] = MODELS)
     processes: 0,
     running: 0,
     refused: [] as RpcMessage[],
+    /** Sent with every answer, and read by the hub. */
+    rateLimits: undefined as object | undefined,
     /** A request with this method fails. */
     failing: undefined as string | undefined,
   };
@@ -71,6 +73,7 @@ export function createFakeCodex(replies: Reply[], models: CodexModel[] = MODELS)
       if (reply.text) event("item/agentMessage/delta", { itemId: `m${turnId}`, delta: reply.text });
       if (reply.hangs) return;
       if (reply.text) event("item/completed", { item: { type: "agentMessage", id: `m${turnId}`, text: reply.text } });
+      if (state.rateLimits) send({ method: "account/rateLimits/updated", params: { rateLimits: state.rateLimits } });
       const tools = reply.tools ?? [];
       for (const tool of tools) {
         event("rawResponseItem/completed", { item: { type: "function_call", name: tool.name, arguments: JSON.stringify(tool.args ?? {}), call_id: tool.id } });
@@ -92,6 +95,7 @@ export function createFakeCodex(replies: Reply[], models: CodexModel[] = MODELS)
     const answers: Record<string, (params: any) => unknown> = {
       initialize: () => ({}),
       "account/read": () => ({ account: state.account }),
+      "account/rateLimits/read": () => ({ rateLimits: state.rateLimits }),
       "model/list": () => ({ data: models, nextCursor: null }),
       "thread/start": (start) => {
         threads.push({ start, history: [], turns: [], steers: [], answers: [], interrupts: 0, closed: false });

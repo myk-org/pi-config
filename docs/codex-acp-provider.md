@@ -58,6 +58,12 @@ What OpenAI's documentation says about this, as of December 2026:
 
 These rules can change. Read OpenAI's pages before you rely on this. For shared, hosted, or commercial use, use an API key with Pi's `openai` provider.
 
+## Plan limits
+
+While a session uses a `codex-acp` model, the TUI status line and the PiDash InfoBar show how much of your plan is used, for example `Codex 5h 12% · week 3%`. Hover over it (TUI) or click it (PiDash) to see when each limit resets. The colour changes from 80%.
+
+The values come with every answer. While a `codex-acp` session is connected, `pi-ws-server` also asks the `codex` on its machine every 5 minutes, so the value includes what you use elsewhere. This sends no prompt and uses no tokens. Sessions share a value only when they are signed in with the same account.
+
 ## Podman peers
 
 [Podman peers](inter-agent-communication.html), local and remote, can use `codex-acp` without a setup: their image has `codex`, and each new peer gets a copy of your login.
@@ -93,4 +99,5 @@ These rules can change. Read OpenAI's pages before you rely on this. For shared,
 | "Stop this peer and start it again" | The peer's copy of the login expired |
 | "codex-acp cannot be used" when starting a peer | Run `codex login` on the host, or start `codex` once if the login has expired |
 | No `codex-acp` models in a peer | The peer was started before you signed in, or `codex` could not be downloaded when the image was built. Start the peer again |
+| No plan limits in the status line | Read the newest file in `~/.pi/logs/pi-ws-plan-limits/` |
 | "Usage limit reached" | Your plan's limit is reached. Wait for the reset or choose another provider |

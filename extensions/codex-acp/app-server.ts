@@ -86,13 +86,19 @@ export class AppServer {
 	readonly #threads = new Map<string, ThreadListener>();
 	readonly #waiting = new Map<Id, { resolve(value: any): void; reject(error: Error): void; timer: NodeJS.Timeout }>();
 	#nextId = 0;
+	#onEnd: () => void = () => {};
 
 	private constructor(connect: Connect) {
 		this.#transport = connect((message) => this.#receive(message), (error) => this.#end(error));
 	}
 
-	static async open(connect: Connect): Promise<AppServer> {
+	/** `signal` ends the process, also while it is still starting. */
+	static async open(connect: Connect, signal?: AbortSignal): Promise<AppServer> {
+		signal?.throwIfAborted();
 		const server = new AppServer(connect);
+		const stop = (): void => server.close();
+		signal?.addEventListener("abort", stop, { once: true });
+		server.#onEnd = () => signal?.removeEventListener("abort", stop);
 		try {
 			await server.request("initialize", {
 				clientInfo: { name: "pi", title: "Pi", version: "1.0.0" },
@@ -161,6 +167,7 @@ export class AppServer {
 	#end(error: Error): void {
 		if (this.closed) return;
 		this.closed = true;
+		this.#onEnd();
 		for (const { reject, timer } of this.#waiting.values()) {
 			clearTimeout(timer);
 			reject(error);

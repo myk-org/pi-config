@@ -223,7 +223,7 @@ export function sanitizeSessionForRemoteViewer<T extends object>(
     !("sessionUsageTotals" in record) &&
     !("tokens" in record) &&
     !("decisionModelStats" in record) &&
-    !("claudeLimits" in record)
+    !("planLimits" in record)
   ) {
     return session;
   }
@@ -232,7 +232,7 @@ export function sanitizeSessionForRemoteViewer<T extends object>(
   delete sanitized.sessionUsageTotals;
   delete sanitized.tokens;
   delete sanitized.decisionModelStats;
-  delete sanitized.claudeLimits;
+  delete sanitized.planLimits;
   return sanitized as T;
 }
 

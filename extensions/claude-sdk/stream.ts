@@ -22,7 +22,7 @@ import type {
 	Usage,
 } from "@earendil-works/pi-ai";
 import { ClaudeConversation, type ConversationSettings } from "./conversation.js";
-import type { ClaudeLimitWindows } from "../shared/claude-limits.js";
+import type { PlanLimitWindows } from "../shared/plan-limits.js";
 import { continuation, fingerprint } from "../shared/live-transcript.js";
 import { createLogger } from "../shared/logger.js";
 import { windowsFromEvent } from "./limits.js";
@@ -36,7 +36,7 @@ type Outcome = { reason: "stop" | "length" | "toolUse" } | { reason: "error" | "
 type OpenBlock = { index: number; block: TextContent | ThinkingContent | ToolCall; args?: ToolCallArgumentsStream };
 
 /** Receives the plan limits that came with an answer, the account they belong to, and when they came. */
-export type LimitsListener = (windows: ClaudeLimitWindows, account: string | undefined, at: number) => void;
+export type LimitsListener = (windows: PlanLimitWindows, account: string | undefined, at: number) => void;
 
 /** Claude's prompt cache lives for an hour, so an idle process is of no use after that. */
 const IDLE_MS = 65 * 60 * 1000;

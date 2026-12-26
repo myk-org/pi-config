@@ -4,7 +4,7 @@ import { describe, it } from "node:test";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { accountKey, readPlanUsage, windowsFromEvent, windowsFromUsage } from "../../../extensions/claude-sdk/limits.js";
 import { ClaudeSessions } from "../../../extensions/claude-sdk/stream.js";
-import { claudeLimitDetails } from "../../../extensions/shared/claude-limits.js";
+import { planLimitDetails } from "../../../extensions/shared/plan-limits.js";
 import { createFakeClaude } from "./fake-claude.js";
 
 const RESET = 1_800_000_000;
@@ -29,7 +29,7 @@ describe("units", () => {
 
 it("the details name each window, its use and its reset time", () => {
   const window = { percent: 4, resetsAt: RESET * 1000 };
-  const [session, week, ...rest] = claudeLimitDetails({ five_hour: window, seven_day: { ...window, percent: 0 }, warning: false });
+  const [session, week, ...rest] = planLimitDetails({ five_hour: window, seven_day: { ...window, percent: 0 }, plan: "claude", warning: false });
   assert.match(session!, /^5-hour limit: 4% used, resets .*\d/);
   assert.match(week!, /^Weekly limit: 0% used, resets .*\d/);
   assert.deepEqual(rest, []);

@@ -327,13 +327,13 @@ export function createDaemonServer(opts: DaemonServerOptions) {
           s &&
           typeof s === "object" &&
           (s.supervisedPeer === true || s.localhostOnly === true) &&
-          ("sessionCostUsd" in s || "sessionUsageTotals" in s || "tokens" in s || "claudeLimits" in s)
+          ("sessionCostUsd" in s || "sessionUsageTotals" in s || "tokens" in s || "planLimits" in s)
         ) {
           const copy = { ...s };
           delete copy.sessionCostUsd;
           delete copy.sessionUsageTotals;
           delete copy.tokens;
-          delete copy.claudeLimits;
+          delete copy.planLimits;
           return copy;
         }
         return s;

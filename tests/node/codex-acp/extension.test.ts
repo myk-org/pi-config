@@ -46,6 +46,7 @@ describe("registration", () => {
         models.push(config.models.map((model) => model.id));
       },
       on: () => {},
+      events: { on: () => () => {}, emit: () => {} },
     } as unknown as ExtensionAPI);
     return { models, codex };
   }
@@ -108,9 +109,11 @@ describe("in a Pi session", () => {
     const agentDir = path.join(cwd, "agent");
     const settingsManager = SettingsManager.inMemory();
     const toolRuns: string[] = [];
+    const reports: any[] = [];
     const loader = new DefaultResourceLoader({
       cwd, agentDir, settingsManager,
       extensionFactories: [createExtension(dependencies(codex)), (pi: ExtensionAPI) => {
+        pi.events.on("ws-hub:emit-event", (event) => reports.push((event as { payload: unknown }).payload));
         pi.registerTool({
           name: "lookup", label: "Lookup", description: "Looks a word up",
           parameters: { type: "object", properties: { word: { type: "string" } }, required: ["word"] } as any,
@@ -129,7 +132,7 @@ describe("in a Pi session", () => {
     const model = session.modelRuntime.getModel(PROVIDER, "gpt-6-luna");
     assert.ok(model, "the model is registered");
     await session.setModel(model);
-    return { session, toolRuns, codex };
+    return { session, toolRuns, reports, codex };
   }
 
   it("runs the tool in Pi and answers in one thread", async () => {
@@ -138,5 +141,21 @@ describe("in a Pi session", () => {
     assert.deepEqual([pi.toolRuns, pi.session.getLastAssistantText()], [["mango"], "It is a fruit."]);
     await pi.session.prompt("Sure?");
     assert.deepEqual(pi.codex.prompts(), [["What is a mango?", "Sure?"]]);
+  });
+
+  it("reports the plan limits that come with an answer, for the signed-in account", async () => {
+    const pi = await startPi([{ text: "one" }, { text: "two" }, { text: "three" }]);
+    const used = (usedPercent: number) => ({ usedPercent, windowDurationMins: 300, resetsAt: 1_800_000_000 });
+    pi.codex.state.rateLimits = { limitId: "codex", primary: used(7) };
+    await pi.session.prompt("Hi");
+    const { plan, active, account, windows } = pi.reports.at(-1);
+    assert.deepEqual([plan, active, windows], ["codex", true, { five_hour: { percent: 7, resetsAt: 1_800_000_000_000 } }]);
+    assert.match(account, /^[0-9a-f]{64}$/);
+    pi.codex.state.rateLimits = { limitId: "one-model", primary: used(99) };
+    await pi.session.prompt("Again");
+    assert.equal(pi.reports.at(-1).windows.five_hour.percent, 7, "the limit of a single model is not the one of the plan");
+    pi.codex.state.rateLimits = { limitId: "codex", secondary: { ...used(3), windowDurationMins: 10_080 } };
+    await pi.session.prompt("More");
+    assert.deepEqual(pi.reports.slice(-2).map((report) => Object.keys(report.windows)), [["five_hour"], ["seven_day"]], "a window that did not come again is kept");
   });
 });

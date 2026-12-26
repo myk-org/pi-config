@@ -128,7 +128,7 @@ describe("status-line (#1203)", () => {
 		assert.deepEqual(registered, []);
 	});
 
-	describe("Claude plan limits of the hub", () => {
+	describe("plan limits of the hub", () => {
 		const window = { percent: 4, resetsAt: Date.now() + 60_000 };
 		function start() {
 			const h = makeHarness();
@@ -144,8 +144,8 @@ describe("status-line (#1203)", () => {
 				colors,
 				disconnect: () => disconnect(),
 				closeClient: () => h.pi.events.emit("ws-hub:client-changed", { client: null }),
-				show: (limits: unknown) => send({ domain: "runtime", event: "claude.limits", payload: { limits } }),
-				texts: () => h.statuses.filter((status) => status.key === "6-claude-limits").map((status) => status.text),
+				show: (limits: unknown) => send({ domain: "runtime", event: "plan.limits", payload: { limits } }),
+				texts: () => h.statuses.filter((status) => status.key === "6-plan-limits").map((status) => status.text),
 				stop: () => h.emit("session_shutdown", {}),
 			};
 		}
@@ -153,9 +153,9 @@ describe("status-line (#1203)", () => {
 		it("are shown, in the warning colour when the hub says so", () => {
 			const line = start();
 			try {
-				line.show({ five_hour: window, seven_day: { ...window, percent: 0 }, warning: false });
-				line.show({ five_hour: { ...window, percent: 90 }, warning: true });
-				assert.deepEqual(line.texts(), ["Claude 5h 4% · week 0%", "Claude 5h 90%"]);
+				line.show({ five_hour: window, seven_day: { ...window, percent: 0 }, plan: "claude", warning: false });
+				line.show({ five_hour: { ...window, percent: 90 }, plan: "codex", warning: true });
+				assert.deepEqual(line.texts(), ["Claude 5h 4% · week 0%", "Codex 5h 90%"]);
 				assert.deepEqual(line.colors, ["muted", "warning"]);
 			} finally {
 				line.stop();
@@ -170,7 +170,7 @@ describe("status-line (#1203)", () => {
 			it(`are removed when ${reason}`, () => {
 				const line = start();
 				try {
-					line.show({ five_hour: window, warning: false });
+					line.show({ plan: "claude", five_hour: window, warning: false });
 					end(line);
 					assert.deepEqual(line.texts(), ["Claude 5h 4%", undefined]);
 				} finally {
