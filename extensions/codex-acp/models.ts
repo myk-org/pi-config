@@ -19,6 +19,11 @@ export interface CodexAccount {
 	planType?: string;
 }
 
+/** The most Codex accepts for a ChatGPT plan. It cuts a larger value down to this. */
+export const LONG_CONTEXT_REQUEST = 872_000;
+/** What Codex leaves usable of it: 95%. */
+export const LONG_CONTEXT_WINDOW = 828_400;
+
 const LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 function thinkingLevels(model: CodexModel): ThinkingLevelMap {
@@ -30,7 +35,7 @@ function thinkingLevels(model: CodexModel): ThinkingLevelMap {
 }
 
 /** Limits and prices, which Codex does not list, come from Pi's catalog. */
-export function toProviderModels(models: readonly CodexModel[], catalog: readonly CatalogModel[]): ChatModelConfig[] {
+export function toProviderModels(models: readonly CodexModel[], catalog: readonly CatalogModel[], longContext = false): ChatModelConfig[] {
 	const known = new Map(catalog.map((model) => [model.id, model]));
 	return models.filter((model) => !model.hidden).map((model) => {
 		const entry = known.get(model.id);
@@ -42,7 +47,7 @@ export function toProviderModels(models: readonly CodexModel[], catalog: readonl
 			...(reasoning ? { thinkingLevelMap: thinkingLevels(model) } : {}),
 			input: model.inputModalities?.includes("image") === false ? ["text"] : ["text", "image"],
 			cost: entry?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: entry?.contextWindow ?? 272_000,
+			contextWindow: longContext ? LONG_CONTEXT_WINDOW : (entry?.contextWindow ?? 272_000),
 			maxTokens: entry?.maxTokens ?? 128_000,
 		};
 	});
@@ -54,7 +59,12 @@ export async function readAccount(server: AppServer): Promise<CodexAccount | und
 	return account?.type === "chatgpt" ? account : undefined;
 }
 
-export async function discover(connect: Connect, catalog: readonly CatalogModel[], onLogin: (account: CodexAccount) => void = () => {}): Promise<Discovery> {
+export async function discover(
+	connect: Connect,
+	catalog: readonly CatalogModel[],
+	onLogin: (account: CodexAccount) => void = () => {},
+	longContext = false,
+): Promise<Discovery> {
 	const server = await AppServer.open(connect);
 	try {
 		const account = await readAccount(server);
@@ -67,7 +77,7 @@ export async function discover(connect: Connect, catalog: readonly CatalogModel[
 			found.push(...page.data);
 			cursor = page.nextCursor ?? null;
 		} while (cursor);
-		const models = toProviderModels(found, catalog);
+		const models = toProviderModels(found, catalog, longContext);
 		return models.length > 0 ? { status: "ready", models } : { status: "failed", reason: "codex listed no models" };
 	} finally {
 		server.close();

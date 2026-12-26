@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import { createAgentSession, DefaultResourceLoader, type ExtensionAPI, initTheme, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { childEnvironment, findCodex, loginMarker } from "../../../extensions/codex-acp/environment.js";
 import { createExtension, type Dependencies, PROVIDER } from "../../../extensions/codex-acp/index.js";
-import { toProviderModels } from "../../../extensions/codex-acp/models.js";
+import { LONG_CONTEXT_WINDOW, toProviderModels } from "../../../extensions/codex-acp/models.js";
 import type { ChatModelConfig } from "../../../extensions/shared/plan-provider.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { createFakeCodex, MODELS, type Reply } from "./fake-codex.js";
@@ -74,6 +74,10 @@ describe("models", () => {
     const cost = { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 };
     const [model] = toProviderModels(MODELS, [{ id: "gpt-6-luna", name: "GPT-6-Luna", cost, contextWindow: 500_000, maxTokens: 9 }]);
     assert.deepEqual([model!.name, model!.contextWindow, model!.maxTokens, model!.cost], ["GPT-6-Luna (ChatGPT plan)", 500_000, 9, cost]);
+  });
+
+  it("offers the plan's largest window when asked to", () => {
+    assert.equal(toProviderModels(MODELS, [], true)[0]!.contextWindow, LONG_CONTEXT_WINDOW);
   });
 
   it("offers only the thinking levels the model has", () => {

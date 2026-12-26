@@ -33,6 +33,7 @@
   "vertex_claude_1m": false,
   "claude_sdk_enabled": true,
   "codex_acp_enabled": true,
+  "codex_acp_long_context": false,
   "sidecar_log_level": "info",
   "enforcement_allowed_commands": "",
   "enforcement_loop_sleep_threshold_s": 60,

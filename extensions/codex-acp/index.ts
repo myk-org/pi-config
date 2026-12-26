@@ -34,6 +34,7 @@ export interface Dependencies {
 	env: Env;
 	argv: readonly string[];
 	enabled: () => boolean;
+	longContext: () => boolean;
 	findCodex: (env: Env) => string | undefined;
 	connect: (binary: string, env: Env) => Connect;
 	loginMarker: () => string;
@@ -47,6 +48,7 @@ function defaults(): Dependencies {
 		argv: process.argv,
 		// A test that loads all extensions must not start the real `codex`.
 		enabled: () => process.env.NODE_TEST_CONTEXT === undefined && getSetting(process.cwd(), "codex_acp_enabled") === true,
+		longContext: () => getSetting(process.cwd(), "codex_acp_long_context") === true,
 		findCodex,
 		connect: connectProcess,
 		loginMarker: () => loginMarker(process.env, homedir()),
@@ -107,7 +109,7 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 			cache: deps.cache,
 			discover: (isStopped) => discover(connect, getBuiltinModels("openai-codex"), (login) => {
 				if (!isStopped()) limits.setAccount(accountKey(login));
-			}),
+			}, deps.longContext()),
 			loginMarker: deps.loginMarker,
 			loginPollMs: deps.loginPollMs,
 			messages: {

@@ -10,6 +10,7 @@ import type { Tool, ToolResultMessage } from "@earendil-works/pi-ai";
 import { settlesWithin, toolsByApiName } from "../shared/live-transcript.js";
 import { createLogger } from "../shared/logger.js";
 import type { AppServer } from "./app-server.js";
+import { LONG_CONTEXT_REQUEST } from "./models.js";
 import { type HistoryItem, toToolAnswer, type TurnInput } from "./transcript.js";
 
 const log = createLogger("codex-acp");
@@ -18,6 +19,7 @@ const INTERRUPT_WAIT_MS = 5_000;
 
 export interface ThreadSettings {
 	model: string;
+	longContext: boolean;
 	effort: string | undefined;
 	systemPrompt: string;
 	tools: readonly Tool[];
@@ -62,6 +64,7 @@ export class CodexThread {
 			model: settings.model,
 			modelProvider: "openai",
 			ephemeral: true,
+			...(settings.longContext ? { config: { model_context_window: LONG_CONTEXT_REQUEST } } : {}),
 			cwd: tmpdir(),
 			approvalPolicy: "never",
 			sandbox: "read-only",

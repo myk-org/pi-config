@@ -19,6 +19,7 @@ import { createLogger } from "../shared/logger.js";
 import { isPlanLimitError, planLimitError } from "../shared/plan-limits.js";
 import type { AppServer } from "./app-server.js";
 import { signInHint } from "./environment.js";
+import { LONG_CONTEXT_WINDOW } from "./models.js";
 import { CodexThread, type ThreadSettings } from "./thread.js";
 import { type HistoryItem, openingItems, type TurnInput, updateInput } from "./transcript.js";
 
@@ -302,6 +303,7 @@ export class CodexSessions {
 		const effort = options?.reasoning ? (model.thinkingLevelMap?.[options.reasoning] ?? undefined) : undefined;
 		const settings: ThreadSettings = {
 			model: model.id,
+			longContext: model.contextWindow === LONG_CONTEXT_WINDOW,
 			effort,
 			systemPrompt: getCurrentSystemPrompt(messages),
 			tools: getCurrentTools(messages),
