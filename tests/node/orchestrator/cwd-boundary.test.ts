@@ -2115,6 +2115,8 @@ describe("Pi's own folders stay usable when outside access is denied (#2290)", (
       `cd ${home}/.agents/skills/one && python3 -c 'print(1)' && rm SKILL.md`,
       "wc -c ~/.agents/skills/*/SKILL.md",
       "grep -n deny ~/.pi/logs/x/*.log",
+      "grep -R x ~/.agents/skills/one",
+      "touch ~/.pi/agent/*/a.md",
     ]) {
       assert.equal(await isBlocked("bash", { command }), false, command);
     }
@@ -2127,18 +2129,29 @@ describe("Pi's own folders stay usable when outside access is denied (#2290)", (
       assert.equal(await isBlocked("read", { path }), true, path);
     }
     symlinkSync(join(home, ".ssh"), join(home, ".agents", "skills", "leak"));
+    symlinkSync(join(home, ".ssh", "id"), join(home, ".agents", "skills", "one", "link"));
     for (const command of [
       "echo x >> ~/.pi/logs/x/a.log",
       "rm ~/.pi/agent/npm/node_modules/p/i.js",
       "cp ~/.ssh/id ~/.agents/skills/one/",
       "cat ~/.agents/skills/leak/id",
       "cat ~/.agents/skills/*/id",
+      "grep -R . ~/.agents/skills/one",
+      "cp -rL ~/.agents/skills/one ./copy",
       "cat ~/.agents/skills/{one,../../.ssh}/id",
       "cat ~/.agents/skills/*/../id",
       `cd ${home}/.agents/skills && cat ../../.ssh/id`,
     ]) {
       assert.equal(await isBlocked("bash", { command }), true, command);
     }
+  });
+
+  it("does not take another project's memory for its own because a .git file says so", async () => {
+    const { repo, main, isBlocked } = setup();
+    const path = join(main, ".pi/memory/topics/t.md");
+    assert.equal(await isBlocked("read", { path }), false);
+    writeFileSync(join(main, ".git", "worktrees", "repo", "gitdir"), `${repo}-other/.git\n`);
+    assert.equal(await isBlocked("read", { path }), true);
   });
 });
 

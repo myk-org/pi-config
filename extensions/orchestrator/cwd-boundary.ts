@@ -51,6 +51,7 @@ import {
 } from "./bash-policy.js";
 import {
   expandWildcards,
+  hasLinkOut,
   isInPiPlace,
   type PiPlace,
   piReadablePlaces,
@@ -1232,9 +1233,16 @@ function isSkillDirectory(dirPath: string, baseCwd: string, homeDir: string): bo
 /**
  * True when agents may read and change `rawPath` although it is outside the working directory: the user's
  * global skills (also a skill folder that is a link), agents and prompts, and the project's Pi memory.
- * A path with wildcards counts only when everything it matches does.
+ * A path with wildcards counts only when everything it matches does. For a `command` that goes through the
+ * links in a folder, no link in the folder may lead out either.
  */
-export function isWritablePiPath(rawPath: string, cwd: string, env: NodeJS.ProcessEnv, homeDir: string): boolean {
+export function isWritablePiPath(
+  rawPath: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  homeDir: string,
+  command = "",
+): boolean {
   const places = piWritablePlaces({ env, homeDir, cwd });
   const readOnly = piReadablePlaces({ env, homeDir });
   const skillRoots = userSkillPlaces({ env, homeDir });
@@ -1247,8 +1255,23 @@ export function isWritablePiPath(rawPath: string, cwd: string, env: NodeJS.Proce
       isInPiPlace(canon, lexical, places, homeDir) || isInSkillRoots(skillRoots, canon, lexical, cwd, homeDir)
     );
   };
-  return everyMatch(rawPath, cwd, homeDir, isWritable);
+  if (!FOLLOWS_LINKS_RE.test(command)) return everyMatch(rawPath, cwd, homeDir, isWritable);
+  return everyMatch(rawPath, cwd, homeDir, (path) =>
+    isWritable(path) && !hasLinkOut(resolve(cwd, expandHomePath(path, homeDir)), isWritable));
 }
+
+/** Commands that read what the links inside a folder point to, such as `grep -R` and `cp -rL`. */
+const FOLLOWS_LINKS_RE = new RegExp(
+  [
+    String.raw`\b[ef]?grep\b.*\s-(?:\w*R|-deref)`,
+    String.raw`\bfind\b.*\s-(?:L|follow)\b`,
+    String.raw`\b(?:rg|fd|ls|du|cp|rsync|tree|chmod|chown|stat)\b.*\s-(?:\w*[LHkl]|-(?:follow|deref|copy-))`,
+    String.raw`\btar\b.*\s-?(?:\w*h|-deref)`,
+    String.raw`\bdiff\b.*\s-(?:\w*r|-recursive)`,
+    String.raw`\b(?:zip|scp|rgrep)\b`,
+  ].join("|"),
+  "s",
+);
 
 /** Applies `check` to a path, or to all files its `*` and `?` match. Other shell patterns never pass. */
 function everyMatch(rawPath: string, cwd: string, homeDir: string, check: (path: string) => boolean): boolean {
@@ -5093,6 +5116,7 @@ function collectOutsideTargets(
     rawPath: string,
     isDirectoryHint: boolean,
     readExemption: "none" | "pi-internal" | "installed-skill" | "installed-skill-or-bundled",
+    command = "",
   ) => {
     const clean = normalizeToolPath(rawPath);
     if (!clean) return;
@@ -5110,8 +5134,8 @@ function collectOutsideTargets(
       : null;
     const kernelCanon = kernelPath !== null ? resolveCanonicalPath(kernelPath, cwd, homeDir) : null;
     if (
-      isWritablePiPath(clean, cwd, env, homeDir) &&
-      (kernelPath === null || isWritablePiPath(kernelPath, cwd, env, homeDir))
+      isWritablePiPath(clean, cwd, env, homeDir, command) &&
+      (kernelPath === null || isWritablePiPath(kernelPath, cwd, env, homeDir, command))
     ) {
       log.debug("cwd_boundary_pi_path_allowed", { tool: toolName, target: canon });
       return;
@@ -5183,7 +5207,7 @@ function collectOutsideTargets(
               ? "installed-skill-or-bundled"
               : "installed-skill"
             : "none";
-          checkPath(t.path, t.isDirectoryHint, exemption);
+          checkPath(t.path, t.isDirectoryHint, exemption, cmd);
         }
         unresolved.push(...res.unresolved);
       }
@@ -5769,7 +5793,7 @@ function isCommandStrictlyInsideWorkspaceOrExempt(
     ) {
       return true;
     }
-    return isWritablePiPath(clean, cwd, env, homeDir);
+    return isWritablePiPath(clean, cwd, env, homeDir, command);
   };
 
   // Every extracted target (if any) must stay inside workspace_cwd or Stage-A exemptions.

@@ -7,8 +7,8 @@
  * Logins, tokens, settings and the sessions of other projects are in neither list, so they stay guarded.
  */
 
-import { existsSync, readdirSync } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, join, resolve, sep } from "node:path";
 import { tryResolveMainCheckoutRoot } from "./project-settings.js";
 import { expandHomePath, isPathInsideFolder, resolveCanonicalPath } from "./restricted-folders.js";
 
@@ -36,6 +36,35 @@ function agentDirOf({ env, homeDir }: PiPlacesInput): string {
   return (env.PI_CODING_AGENT_DIR || "").trim() || join(homeDir, ".pi", "agent");
 }
 
+/**
+ * The main checkout of `cwd`, or null without one that is surely its own. A `.git` file can name any
+ * repository, so the repository has to name the worktree too, which only `git worktree add` arranges.
+ */
+function ownMainCheckout(cwd: string | undefined): string | null {
+  const main = cwd ? tryResolveMainCheckoutRoot(cwd) : null;
+  if (!cwd || !main) return null;
+  let top = resolve(cwd);
+  while (!existsSync(join(top, ".git"))) {
+    if (dirname(top) === top) return null;
+    top = dirname(top);
+  }
+  if (real(top) === real(main)) return main;
+  const worktrees = join(main, ".git", "worktrees");
+  const known = listFolder(worktrees).some((name) => {
+    try {
+      const gitFile = readFileSync(join(worktrees, name, "gitdir"), "utf8").trim();
+      return real(dirname(resolve(worktrees, name, gitFile))) === real(top);
+    } catch {
+      return false;
+    }
+  });
+  return known ? main : null;
+}
+
+function real(path: string): string {
+  return resolveCanonicalPath(path, path, path);
+}
+
 /** The user's global skill folders. Skills of installed packages are not here: an update overwrites them. */
 export function userSkillPlaces(input: PiPlacesInput): PiPlace[] {
   return [
@@ -49,7 +78,7 @@ export function piWritablePlaces(input: PiPlacesInput): PiPlace[] {
   const agent = placeBelow(agentDirOf(input), input.homeDir);
   const places = [...userSkillPlaces(input), agent("agents"), agent("prompts")];
   // A worktree shares the memory and scratch folder of its main checkout.
-  const mainRoot = input.cwd ? tryResolveMainCheckoutRoot(input.cwd) : null;
+  const mainRoot = ownMainCheckout(input.cwd);
   if (mainRoot) {
     const main = placeBelow(mainRoot, input.homeDir);
     places.push(main(".pi", "memory"), main(".pi", "tmp"));
@@ -66,7 +95,7 @@ export function piReadablePlaces(input: PiPlacesInput): PiPlace[] {
     ...["logs", "pidash-server.log", "pidiff-server.log", "statuspage-server.log"].map((name) => pi(name)),
   ];
   if (input.cwd) {
-    for (const project of new Set([resolve(input.cwd), tryResolveMainCheckoutRoot(input.cwd) ?? resolve(input.cwd)])) {
+    for (const project of new Set([resolve(input.cwd), ownMainCheckout(input.cwd) ?? resolve(input.cwd)])) {
       places.push(agent("sessions", sessionFolderName(project)));
     }
   }
@@ -102,8 +131,8 @@ export function isInPiPlace(
 const MAX_WILDCARD_MATCHES = 5_000;
 
 /**
- * The paths an absolute path with `*` and `?` matches, plus the fixed part before the first wildcard.
- * Unlike `fs.globSync` it goes through linked folders, as a shell does. Null when there are too many.
+ * The paths an absolute path with `*` and `?` matches, or the fixed part before the first wildcard when
+ * there are none: then the shell uses the pattern itself as a name in that folder. Unlike `fs.globSync` it goes through linked folders, as a shell does. Null when there are too many.
  */
 export function expandWildcards(pattern: string): string[] | null {
   const parts = pattern.split(sep).filter(Boolean);
@@ -123,7 +152,25 @@ export function expandWildcards(pattern: string): string[] | null {
     paths = paths.flatMap((path) => listFolder(path).filter((entry) => name.test(entry)).map((entry) => join(path, entry)));
     if (paths.length > MAX_WILDCARD_MATCHES) return null;
   }
-  return [base, ...paths];
+  return paths.length > 0 ? paths : [base];
+}
+
+const MAX_LINK_CHECK_ENTRIES = 20_000;
+
+/** Whether a link somewhere below `folder` fails `isAllowed`. A folder too large to check counts as one. */
+export function hasLinkOut(folder: string, isAllowed: (path: string) => boolean): boolean {
+  const open = [folder];
+  let seen = 0;
+  for (let current = open.pop(); current !== undefined; current = open.pop()) {
+    for (const name of listFolder(current)) {
+      if (++seen > MAX_LINK_CHECK_ENTRIES) return true;
+      const path = join(current, name);
+      const stat = lstatSync(path, { throwIfNoEntry: false });
+      if (stat?.isSymbolicLink() && !isAllowed(path)) return true;
+      if (stat?.isDirectory()) open.push(path);
+    }
+  }
+  return false;
 }
 
 function listFolder(path: string): string[] {
