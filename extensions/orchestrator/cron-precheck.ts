@@ -63,7 +63,7 @@ export const runCronPrecheck: CronPrecheckRunner = async (command, cwd, ctx, lim
       cwd,
       hasTimeout: true,
       isSubagentChild: true,
-      agentName: "worker",
+      agentName: "background-job",
       ctxModelId: ctx?.model?.id,
       sessionId: ctx?.sessionManager?.getSessionId?.() ?? null,
       ui: null,

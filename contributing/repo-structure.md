@@ -5,6 +5,7 @@ pi-config/
 ├── agents/                          # Specialist agent definitions
 │   ├── _partials/                   # Shared agent prompt fragments ({{INCLUDE:...}})
 │   ├── api-documenter.md
+│   ├── background-job.md
 │   ├── bash-expert.md
 │   ├── code-reviewer-docs.md
 │   ├── code-reviewer-guidelines.md
@@ -29,12 +30,12 @@ pi-config/
 │   ├── security-auditor.md
 │   ├── technical-documentation-writer.md
 │   ├── test-automator.md
-│   ├── test-runner.md
-│   └── worker.md
+│   └── test-runner.md
 ├── extensions/                      # Pi extensions (loaded automatically)
 │   ├── orchestrator/                # Orchestrator extension
 │   │   ├── index.ts                 # Main entry — imports and wires all modules
 │   │   ├── agents.ts                # Agent discovery
+│   │   ├── unknown-agent.ts         # Answer for an agent that does not exist or cannot be started
 │   │   ├── afk-state.ts             # Shared global & session-local AFK state (`/afk`, `/afk --local`, `auto_afk_minutes` timer, `~/.pi/afk.json` watcher + `stat` freshness, return revocation, TUI badge, PiDash sync) (#1540, #1784)
 │   │   ├── ask-user.ts              # ask_user tool (exposure: model-only)
 │   │   ├── codemode-activation.ts   # Auto-activate Pi 1.6 codemode on session_start (respects --no-tools / --exclude-tools)

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
-import { clearAgentsCache, discoverAgentByName, discoverAgents } from "../../../extensions/orchestrator/agents.js";
+import { clearAgentsCache, discoverAgentByName, discoverAgents, discoverCallableAgents } from "../../../extensions/orchestrator/agents.js";
+import { unknownAgentMessage } from "../../../extensions/orchestrator/unknown-agent.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const tempDirs: string[] = [];
@@ -277,8 +278,8 @@ describe("package cache & discoverAgentByName (#1292)", () => {
 	it("retains process-level package agents cache even after visiting >32 distinct project directories", () => {
 		clearAgentsCache();
 		const initial = discoverAgents(process.cwd(), "both");
-		const initialPkgWorker = initial.agents.find((a) => a.name === "worker" && a.source === "package");
-		assert.ok(initialPkgWorker, "expected bundled worker agent");
+		const initialPkgAgent = initial.agents.find((a) => a.name === "scout" && a.source === "package");
+		assert.ok(initialPkgAgent, "expected bundled scout agent");
 
 		// Visit 35 distinct project dirs (exceeding DIR_AGENTS_CACHE_MAX=32)
 		for (let i = 0; i < 35; i++) {
@@ -291,15 +292,15 @@ describe("package cache & discoverAgentByName (#1292)", () => {
 		}
 
 		const after = discoverAgents(process.cwd(), "both");
-		const afterPkgWorker = after.agents.find((a) => a.name === "worker" && a.source === "package");
+		const afterPkgAgent = after.agents.find((a) => a.name === "scout" && a.source === "package");
 		// Exact object identity proves package agents were served from process cache without re-reading disk
-		assert.strictEqual(afterPkgWorker, initialPkgWorker);
+		assert.strictEqual(afterPkgAgent, initialPkgAgent);
 
 		clearAgentsCache();
 		const reloaded = discoverAgents(process.cwd(), "both");
-		const reloadedPkgWorker = reloaded.agents.find((a) => a.name === "worker" && a.source === "package");
-		assert.ok(reloadedPkgWorker);
-		assert.notStrictEqual(reloadedPkgWorker, initialPkgWorker);
+		const reloadedPkgAgent = reloaded.agents.find((a) => a.name === "scout" && a.source === "package");
+		assert.ok(reloadedPkgAgent);
+		assert.notStrictEqual(reloadedPkgAgent, initialPkgAgent);
 	});
 
 	it("discoverAgentByName prefers project override over package agent", () => {
@@ -307,16 +308,25 @@ describe("package cache & discoverAgentByName (#1292)", () => {
 		tempDirs.push(root);
 		const dir = join(root, ".pi", "agents");
 		mkdirSync(dir, { recursive: true });
-		writeAgentFile(dir, "worker.md", "worker", "Project worker override", "Custom project body");
+		writeAgentFile(dir, "scout.md", "scout", "Project scout override", "Custom project body");
 
 		clearAgentsCache();
-		const override = discoverAgentByName(root, "both", "worker");
+		const override = discoverAgentByName(root, "both", "scout");
 		assert.equal(override.agent?.source, "project");
-		assert.equal(override.agent?.description, "Project worker override");
+		assert.equal(override.agent?.description, "Project scout override");
 		assert.equal(override.projectAgentsDir, dir);
 
-		const pkgOnly = discoverAgentByName(root, "user", "worker");
+		const pkgOnly = discoverAgentByName(root, "user", "scout");
 		assert.equal(pkgOnly.agent?.source, "package");
+	});
+
+	it("offers no general-purpose agent, and keeps the background job agent to pi-config's own code", () => {
+		const all = discoverAgents(process.cwd(), "user").agents;
+		const callable = discoverCallableAgents(process.cwd(), "user").agents;
+		assert.ok(all.some((a) => a.name === "background-job"), "cron jobs and dreaming need it");
+		assert.ok(!callable.some((a) => a.name === "background-job" || (a.name === "worker" && a.source === "package")));
+		assert.match(unknownAgentMessage("worker", all), /Do the work yourself.*Available: "/);
+		assert.doesNotMatch(unknownAgentMessage("background-job", all), /Available:.*background-job/);
 	});
 
 	it("discoverAgentByName returns undefined for unknown agent names", () => {

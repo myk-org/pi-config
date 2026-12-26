@@ -9,7 +9,7 @@ argument-hint: "<task>"
 $ARGUMENTS
 ```
 
-Use the subagent tool with a chain of 3 agents:
+Use the subagent tool with a chain of 2 agents:
 
 1. **scout** — Explore the codebase to find all relevant code for the task described in the raw arguments above.
    Return a compressed summary of file locations, key functions, and dependencies.
@@ -20,7 +20,5 @@ Use the subagent tool with a chain of 3 agents:
    - Edge cases to handle
    - Testing approach
 
-3. **worker** — Based on {previous}, implement the plan:
-   - Make all code changes
-   - Follow project conventions
-   - Handle edge cases identified in the plan
+Then implement the plan yourself: all code changes, the edge cases and tests from the plan, following the project's conventions.
+Only when you cannot edit files, give the plan to the specialist for the language.

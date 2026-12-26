@@ -111,7 +111,6 @@ Replace ALL `{{PLACEHOLDER}}` values in the template with project-specific value
 | `{{ADMIN_USER}}` | From project config if applicable |
 | `{{DEV_URL}}` | From project config if applicable |
 | `{{DEPLOY_COMMAND}}` | From Makefile, scripts, or docs |
-| `{{DEPLOY_TASK}}` | Async subagent task description |
 | `{{PROJECT_DIR}}` | Current working directory |
 | `{{HEALTH_CHECK_COMMAND}}` | From project config if applicable |
 

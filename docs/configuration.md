@@ -883,7 +883,7 @@ export PI_INTERNAL_OPERATIONS_PROVIDER=openai
 export PI_INTERNAL_OPERATIONS_MODEL=gpt-5.4
 ```
 
-> **Note:** Both `internal_operations_provider` and `internal_operations_model` must be set together to override the session model for background dreaming. A cron without its own model runs on the `low` [tier](#model-tiers), then on the worker's normal model resolution chain (`agent_overrides`, frontmatter, `agent_provider`/`agent_model`) unless pinned via `/cron`.
+> **Note:** Both `internal_operations_provider` and `internal_operations_model` must be set together to override the session model for background dreaming. A cron without its own model runs on the `low` [tier](#model-tiers), then on the normal model resolution chain of the internal `background-job` agent (`agent_overrides`, frontmatter, `agent_provider`/`agent_model`) unless pinned via `/cron`.
 
 See [Background Memory Consolidation (Dreaming)](background-dreaming.html) for details.
 

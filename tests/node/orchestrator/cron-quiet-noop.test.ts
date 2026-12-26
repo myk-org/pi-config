@@ -144,13 +144,13 @@ function createIntegratedHarness(
       (title, body) => terminalNotifies.push({ title, body }),
       {
         spawnProcess: fakeSpawnProcess(),
-        discoverAgents: () => ({ agents: [fakeAgent("worker")] }),
+        discoverAgents: () => ({ agents: [fakeAgent("background-job")] }),
       },
     );
     const wrappedSpawn: typeof asyncApi.spawnAsyncAgent = (agentName, task, jobCwd, _agents, options) => {
       spawnedCalls.push({ agentName, task, options });
-      if (opts.spawnOverride) return opts.spawnOverride(agentName, task, jobCwd, [fakeAgent("worker")], options);
-      return asyncApi.spawnAsyncAgent(agentName, task, jobCwd, [fakeAgent("worker")], options);
+      if (opts.spawnOverride) return opts.spawnOverride(agentName, task, jobCwd, [fakeAgent("background-job")], options);
+      return asyncApi.spawnAsyncAgent(agentName, task, jobCwd, [fakeAgent("background-job")], options);
     };
     cron = registerCron(pi, wrappedSpawn);
   });

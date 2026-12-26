@@ -182,13 +182,13 @@ describe("buildSubagentChildSpec always-on codemode (#1808)", () => {
     assert.deepEqual(extractToolsFlag(spec.args), ["read", "write", "edit", "bash", CODEMODE_TOOL_NAME]);
   });
 
-  it("includes codemode in --tools for cron worker spawned from bundled worker agent", () => {
+  it("includes codemode in --tools for cron worker spawned from the bundled background-job agent", () => {
     const repoRoot = join(import.meta.dirname, "../../..");
-    const worker = discoverAgents(repoRoot, "user").agents.find((a) => a.name === "worker");
-    assert.ok(worker, "bundled worker agent must be discoverable");
+    const worker = discoverAgents(repoRoot, "user").agents.find((a) => a.name === "background-job");
+    assert.ok(worker, "bundled background-job agent must be discoverable");
     const spec = buildSubagentChildSpec({
       mode: "async",
-      agentName: "worker",
+      agentName: "background-job",
       agent: worker,
       task: "check open PRs",
       cwd,
@@ -401,10 +401,10 @@ describe("buildSubagentChildSpec always-on codemode (#1808)", () => {
   it("spawns a real pi CLI subprocess for bundled worker with zero MCP servers and Trail query tools reachable", async () => {
     writeFileSync(join(cwd, ".pi", "pi-config-settings.json"), JSON.stringify({ trail_enable: true }), "utf-8");
     clearSettingsCache();
-    const worker = discoverAgents(REPO_ROOT, "user").agents.find((a) => a.name === "worker")!;
+    const worker = discoverAgents(REPO_ROOT, "user").agents.find((a) => a.name === "background-job")!;
     const workerSpec = buildSubagentChildSpec({
       mode: "async",
-      agentName: "worker",
+      agentName: "background-job",
       agent: worker,
       task: "build",
       cwd,

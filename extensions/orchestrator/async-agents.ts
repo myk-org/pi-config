@@ -22,6 +22,7 @@ import { Type } from "typebox";
 import { isThinkingLevel, type ThinkingLevel } from "../shared/thinking-levels.js";
 import { getAfkState, type SessionAfkState } from "./afk-state.js";
 import type { AgentConfig, AgentDiscoveryResult } from "./agents.js";
+import { unknownAgentMessage } from "./unknown-agent.js";
 import type { ModelOverride } from "./model-tiers.js";
 import { resolveAgentModelProvider } from "./resolve-agent-model.js";
 import { buildSubagentChildSpec, hasLogin, resolveLiveParentSessionId, type SubagentModelRegistryLike } from "./subagent-child-spec.js";
@@ -1977,7 +1978,7 @@ export function registerAsyncAgents(
   ): { id: string; error?: string; model?: string } {
     const command = options?.command;
     const agent = command === undefined ? agents.find(a => a.name === agentName) : COMMAND_AGENT;
-    if (!agent) return { id: "", error: `Unknown agent: "${agentName}"` };
+    if (!agent) return { id: "", error: unknownAgentMessage(agentName, agents) };
 
     const id = `${agentName}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const workerDir = path.join(PROJECT_TMP_DIR, id);
@@ -3133,10 +3134,7 @@ export function registerAsyncAgents(
       const discovery = discover(cwd, "both");
       const agents = discovery.agents;
 
-      // Find agent by type (case-insensitive, fall back to "worker")
-      const agentName = agents.find(a => a.name.toLowerCase() === type.toLowerCase())?.name
-        || agents.find(a => a.name === "worker")?.name
-        || type;
+      const agentName = agents.find(a => a.name.toLowerCase() === type.toLowerCase())?.name ?? type;
 
       const result = spawnAsyncAgent(agentName, prompt, cwd, agents, {
         name: options?.description || agentName,

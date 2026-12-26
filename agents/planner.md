@@ -40,4 +40,4 @@ Brief description of what will be changed and why.
 - Potential issue → Mitigation
 ```
 
-Be specific about file paths, function names, and line numbers. The plan should be detailed enough for a worker agent to implement without ambiguity.
+Be specific about file paths, function names, and line numbers. The plan should be detailed enough for someone else to implement without ambiguity.

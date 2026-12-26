@@ -10,7 +10,7 @@ model that is good enough, or a fresh opinion (reviews). Then put what it must k
 Pick it by **intent**, not tool: running Python tests → `test-runner`, writing unit tests → `test-automator`, Python production code → `python-expert`.
 
 **Run `git` and `gh` yourself:** there is no agent for them, and other agents cannot commit or push. Limit long output (`--json`, `--jq`, `| tail`), or give the
-reading of large logs or many PRs to `worker`.
+reading of large logs or many PRs to `scout`.
 
 - Stage each file by name. Pass a commit message with `git commit -F - <<'EOF'`: `type(scope): what changes`, then why, when it is not obvious.
 - Create a PR only after the tests have passed.
@@ -37,9 +37,11 @@ reading of large logs or many PRs to `worker`.
 | API docs | `api-documenter` |
 | External repo security audit | `security-auditor` |
 | External library/framework docs (uses `llms.txt` first — skip for stdlib or already-fetched docs) | `docs-fetcher` |
-| Fallback (no specialist) | `worker` |
+| Reading a lot (many files, logs, PRs) for a short answer | `scout` |
+| Running or waiting for a command | none: `background_command` |
+| No specialist fits | none: do it yourself, or use the closest one when you cannot edit |
 
 - **Internal agents (prompts/rules only):** `code-reviewer-{quality,guidelines,security,docs,spec}`, `issue-reviewer-{spec,feasibility,scope}`, `reviewer`,
-  `planner`, `scout`.
+  `planner`.
 - **Model override:** when asked for a specific model, call `list_models` and pass `subagent(model="provider/model-id")` (or bare `model-id` to inherit provider;
   per-task `model` overrides top-level in `tasks[]`; chain steps share top-level `model`).

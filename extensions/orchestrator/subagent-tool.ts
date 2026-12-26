@@ -46,7 +46,8 @@ import {
 } from "@earendil-works/pi-tui";
 import { buildPreviewTooltipContent, wrapHoverPreview } from "../shared/tui-tooltip.js";
 import { Type } from "typebox";
-import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.js";
+import { type AgentConfig, type AgentScope, discoverCallableAgents } from "./agents.js";
+import { unknownAgentMessage } from "./unknown-agent.js";
 import { observeSubagentRouting } from "./agent-router.js";
 import type { AsyncChainState } from "./async-agents.js";
 import { createAsyncStreamParser, formatStreamChunkText } from "./async-status-parse.js";
@@ -494,14 +495,13 @@ export async function runSingleAgent(
 ): Promise<SingleResult> {
   const agent = agents.find((a) => a.name === agentName);
   if (!agent) {
-    const avail = agents.map((a) => `"${a.name}"`).join(", ") || "none";
     return {
       agent: agentName,
       agentSource: "unknown",
       task,
       exitCode: 1,
       messages: [],
-      stderr: `Unknown agent: "${agentName}". Available: ${avail}.`,
+      stderr: unknownAgentMessage(agentName, agents),
       usage: {
         input: 0,
         output: 0,
@@ -1332,7 +1332,7 @@ export function registerSubagentTool(
 
     /** Use pre-approved per-step agent snapshots when provided to avoid TOCTOU rediscovery from disk. */
     const stepAgents = (i: number, cwd: string): AgentConfig[] =>
-      preResolvedStepAgents?.[i] ?? discoverAgents(cwd, params.agentScope ?? "both").agents;
+      preResolvedStepAgents?.[i] ?? discoverCallableAgents(cwd, params.agentScope ?? "both").agents;
 
     const chainSessionId = ctx?.sessionManager?.getSessionId?.();
     const getChainParentAfkState = (): SessionAfkState =>
@@ -2207,7 +2207,7 @@ export function registerSubagentTool(
 
       const scope: AgentScope = params.agentScope ?? "both";
       const fallbackCwd = ctx?.cwd || params.cwd || params.tasks?.[0]?.cwd || params.chain?.[0]?.cwd || process.cwd();
-      const discovery = discoverAgents(fallbackCwd, scope);
+      const discovery = discoverCallableAgents(fallbackCwd, scope);
       const agents = discovery.agents;
       const confirm = params.confirmProjectAgents ?? true;
       const parentModelId = ctx.model?.id as string | undefined;
@@ -2349,7 +2349,7 @@ export function registerSubagentTool(
           ? params.chain.map((step) =>
               !step.cwd || step.cwd === fallbackCwd
                 ? discovery
-                : discoverAgents(step.cwd, scope),
+                : discoverCallableAgents(step.cwd, scope),
             )
           : undefined;
 
