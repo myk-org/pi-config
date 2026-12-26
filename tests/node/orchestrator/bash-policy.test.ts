@@ -16,12 +16,6 @@ import {
   clearAllDangerousSessionApprovals,
   clearBranchCache,
   clearTrackedSettingsCache,
-  DANGEROUS,
-  DANGEROUS_EXPLANATIONS,
-  DANGEROUS_LABELS,
-  DANGEROUS_RULES,
-  dangerousPatternExplanation,
-  dangerousPatternLabel,
   evaluateBashPolicy,
   evaluateFileWritePolicy,
   executableText,
@@ -63,22 +57,6 @@ afterEach(() => {
   clearBranchCache();
   clearTrackedSettingsCache();
   clearSettingsCache();
-});
-
-describe("DANGEROUS_RULES unified registry", () => {
-  it("derives DANGEROUS arrays with exact positional alignment", () => {
-    assert.equal(DANGEROUS.length, DANGEROUS_RULES.length);
-    assert.equal(DANGEROUS_LABELS.length, DANGEROUS_RULES.length);
-    assert.equal(DANGEROUS_EXPLANATIONS.length, DANGEROUS_RULES.length);
-    for (let i = 0; i < DANGEROUS_RULES.length; i++) {
-      const rule = DANGEROUS_RULES[i]!;
-      assert.equal(DANGEROUS[i], rule.pattern);
-      assert.equal(DANGEROUS_LABELS[i], rule.label);
-      assert.equal(DANGEROUS_EXPLANATIONS[i], rule.explanation);
-      assert.equal(dangerousPatternLabel(rule.pattern), rule.label);
-      assert.equal(dangerousPatternExplanation(rule.pattern), rule.explanation);
-    }
-  });
 });
 
 describe("evaluateFileWritePolicy", () => {
@@ -460,9 +438,27 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
 
     const featDir = makeTempDir("pi-bash-policy-push-");
     initRepo(featDir, "feat/test");
-    const pushRes = await evaluateBashPolicy({ command: "git push origin HEAD:main", cwd: featDir, agentName: "git-expert" });
-    assert.equal(pushRes.action, "block");
-    assert.match(pushRes.reason, /Cannot push to 'main'/);
+    for (const command of ["git push origin HEAD:main", "git commit --amend --no-edit && git push origin HEAD:main"]) {
+      const pushRes = await evaluateBashPolicy({ command, cwd: featDir, agentName: "git-expert" });
+      assert.equal(pushRes.action, "block");
+      assert.match(pushRes.reason, /Cannot push to 'main'/);
+    }
+  });
+
+  it("refuses what would leave out the sign-off or keep a placeholder in the message", async () => {
+    const dir = makeTempDir("pi-bash-policy-commit-options-");
+    initRepo(dir, "feat/test");
+    writeProjectSettings(dir, { dco: true, commit_trailer: "Assisted-by" });
+    for (const [command, reason] of [
+      ["git commit --no-signoff -m x", /--no-signoff/],
+      ["git commit -m 'feat: x\\n\\nAssisted-by: PI (MODEL)'", /placeholder/],
+      ["git commit -m 'feat: x\n\nAssisted-by: PI (MODEL)'", null],
+      ["git commit -m 'fix: drop --no-signoff'", null],
+    ] as const) {
+      const res = await evaluateBashPolicy({ command, cwd: dir, agentName: "git-expert" });
+      assert.equal(res.action, reason ? "block" : "allow", command);
+      if (reason) assert.match((res as { reason: string }).reason, reason);
+    }
   });
 
   it("allows commits on a protected branch listed in protected_branches_exclude", async () => {
@@ -606,31 +602,18 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     }
   });
 
-  it("injects commit_trailer, refuses placeholders, and verifies -F message files", async () => {
+  it("adds commit_trailer and replaces a placeholder of the model", async () => {
     const dir = makeTempDir("pi-bash-policy-trailer-");
     initRepo(dir, "feat/trailer");
     writeProjectSettings(dir, { commit_trailer: "Assisted-by", dco: false });
 
     const injected = await evaluateBashPolicy({ command: 'git commit -m "feat: add policy"', cwd: dir, agentName: "git-expert", ctxModelId: "test-model-1" });
     assert.equal(injected.action, "allow");
-    assert.match(injected.modifiedCommand ?? "", /Assisted-by: PI \(/);
+    assert.match(injected.modifiedCommand ?? "", /--trailer Assisted-by:\\ PI/);
 
     const placeholder = await evaluateBashPolicy({ command: 'git commit -m "feat: x\n\nAssisted-by: PI (MODEL)"', cwd: dir, agentName: "git-expert", ctxModelId: "real-model" });
-    assert.equal(placeholder.action, "block");
-    assert.match(placeholder.reason, /unresolved placeholder/);
-
-    const msgFile = join(dir, "commit-msg.txt");
-    writeFileSync(msgFile, "feat: clean\n\nAssisted-by: PI (test-model)\n");
-    assert.equal((await evaluateBashPolicy({ command: `git commit -F ${msgFile}`, cwd: dir, agentName: "git-expert", ctxModelId: "test-model" })).action, "allow");
-
-    const sameCallWrite = await evaluateBashPolicy({
-      command: `printf 'no trailer\\n' > ${msgFile} && git commit -F ${msgFile}`,
-      cwd: dir,
-      agentName: "git-expert",
-      ctxModelId: "test-model",
-    });
-    assert.equal(sameCallWrite.action, "block");
-    assert.match(sameCallWrite.reason, /writes .* and commits it in the same call/);
+    assert.equal(placeholder.action, "allow");
+    assert.match(placeholder.modifiedCommand ?? "", /ifexists=replace commit --trailer Assisted-by:\\ PI\\ \\\(real-model/);
   });
 
   it("injects --signoff when dco is enabled", async () => {
@@ -659,7 +642,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     for (const msg of ["first", "second"]) {
       const res = await evaluateBashPolicy({ command: `git commit -m "${msg}"`, cwd: dir, agentName: "git-expert", ctxModelId: "test-model", ui, trailerSelection });
       assert.equal(res.action, "allow");
-      assert.match(res.modifiedCommand ?? "", /Co-authored-by: PI \(/);
+      assert.match(res.modifiedCommand ?? "", /--trailer Co-authored-by:\\ PI/);
     }
     assert.equal(promptCount, 1);
   });

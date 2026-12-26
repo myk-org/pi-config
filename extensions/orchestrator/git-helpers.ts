@@ -2,7 +2,7 @@
  * Git utility functions for enforcement and status line.
  */
 
-import { execFile, execFileSync, execSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { createLogger } from "../shared/logger.js";
@@ -606,12 +606,42 @@ export async function collectRepoState(
   };
 }
 
-export function isBranchMerged(branch: string, main: string, cwd?: string): boolean {
-  const u = runGit(["rev-list", "--count", `${main}..${branch}`], cwd);
-  if (u.code !== 0) return false;
-  const n = parseInt(u.stdout, 10);
-  if (isNaN(n) || n === 0) return false;
-  return runGit(["merge-base", "--is-ancestor", branch, main], cwd).code === 0;
+let gitTakesTrailers: boolean | undefined;
+
+/** `git commit --trailer` came with Git 2.32. An unreadable version counts as new enough. */
+export function gitVersionTakesTrailers(version: string): boolean {
+  const [, major, minor] = /(\d+)\.(\d+)/.exec(version) ?? [];
+  return major === undefined || Number(major) > 2 || (Number(major) === 2 && Number(minor) >= 32);
+}
+
+export function gitSupportsCommitTrailers(): boolean {
+  gitTakesTrailers ??= gitVersionTakesTrailers(runGit(["version"]).stdout);
+  return gitTakesTrailers;
+}
+
+/** `origin/<default branch>`, or null when it is unknown. */
+function originDefaultRef(cwd: string | undefined, run: typeof runGit): string | null {
+  const head = run(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], cwd);
+  const candidates = [head.code === 0 ? head.stdout.trim() : "", "refs/remotes/origin/main", "refs/remotes/origin/master"];
+  return candidates.find((ref) => ref && run(["show-ref", "--verify", "--quiet", ref], cwd).code === 0) ?? null;
+}
+
+/**
+ * The default branch that the pushed `branch` was merged into, or null. Squash merges leave no trace in Git:
+ * `getPrMergeStatus` finds those.
+ */
+export function branchMergedInto(branch: string, cwd?: string, run = runGit): string | null {
+  const main = originDefaultRef(cwd, run);
+  const pushed = `refs/remotes/origin/${branch}`;
+  if (!main || pushed === main) return null;
+  if (run(["merge-base", "--is-ancestor", pushed, main], cwd).code !== 0) return null;
+  // A tip on the main line itself is a new branch that was pushed without own commits, not a merged one: then the
+  // first commit of the main line after it is its child. A fast-forward merge looks the same, and passes.
+  const tip = run(["rev-parse", "--verify", "--quiet", pushed], cwd).stdout.trim();
+  const since = run(["rev-list", "--first-parent", "--parents", `${pushed}..${main}`], cwd);
+  const [, firstParent] = since.stdout.trim().split("\n").at(-1)!.split(" ");
+  if (!tip || since.code !== 0 || !firstParent || firstParent === tip) return null;
+  return main.replace("refs/remotes/origin/", "");
 }
 
 export function isBranchAhead(cwd?: string): boolean {
@@ -630,8 +660,10 @@ export function getPrMergeStatus(
 ): { merged: boolean | null; info: string | null } {
   if (!isGithubRepo(cwd)) return { merged: false, info: null };
   try {
-    const out = execSync(
-      `gh pr list --head "${branch}" --state merged --json number --limit 1`,
+    // No shell: a branch name may contain `$(…)`.
+    const out = execFileSync(
+      "gh",
+      ["pr", "list", "--head", branch, "--state", "merged", "--json", "number", "--limit", "1"],
       {
         cwd,
         timeout: 5000,

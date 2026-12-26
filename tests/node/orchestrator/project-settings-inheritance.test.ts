@@ -196,7 +196,7 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     });
     assert.equal(cdCommit.action, "allow");
     assert.match(cdCommit.modifiedCommand ?? "", /--signoff/);
-    assert.match(cdCommit.modifiedCommand ?? "", /Assisted-by: PI \(/);
+    assert.match(cdCommit.modifiedCommand ?? "", /--trailer Assisted-by:/);
   });
 
   it("applies inherited git settings via bash-policy when session cwd is directly inside nested repo", async () => {
@@ -218,7 +218,7 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     });
     assert.equal(commitRes.action, "allow");
     assert.match(commitRes.modifiedCommand ?? "", /--signoff/);
-    assert.match(commitRes.modifiedCommand ?? "", /Assisted-by: PI \(/);
+    assert.match(commitRes.modifiedCommand ?? "", /--trailer Assisted-by:/);
 
     const pushRes = await evaluateBashPolicy({
       command: "git push origin main",

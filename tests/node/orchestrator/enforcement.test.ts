@@ -20,7 +20,7 @@ import {
 import { dirname, join } from "node:path";
 import * as path from "node:path";
 import { tmpdir, homedir } from "node:os";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import {
   DANGEROUS,
   addDangerousAllowlistEntry,
@@ -32,14 +32,9 @@ import {
   clearAllDangerousSessionApprovals,
   clearBranchCache,
   clearTrackedSettingsCache,
-  commandHasTrailerByName,
-  commitMessageFiles,
-  commitMessageSpecs,
   dangerousApprovalScopes,
   dangerousPatternExplanation,
   dangerousPatternExplanations,
-  escapeForDoubleQuote,
-  escapeForSingleQuote,
   extractSubshells,
   failedFileEditSkipMessage,
   findDangerousAllowlistEntry,
@@ -54,9 +49,7 @@ import {
   matchDangerousAllowlist,
   hasGitAddBulk,
   hasGitAddForce,
-  injectCommitTrailer,
   injectGhBodySignature,
-  injectSignoff,
   isBumpVersionBranch,
   isGitIdentityConfigPath,
   isNoexecSyntaxCheck,
@@ -67,7 +60,6 @@ import {
   isTestRunnerCommand,
   isUvAvailable,
   maskQuotedRegions,
-  messageFileTrailerState,
   pushTargetsProtectedBranch,
   realGitSub,
   resolveEffectiveCwd,
@@ -79,6 +71,7 @@ import {
   stripHeredocBodies,
   stripQuotedSpans,
   stripUnquotedShellComments,
+  addCommitOptions,
 } from "../../../extensions/orchestrator/bash-policy.js";
 import { getPiLogPath, setGlobalSessionId, setLogLevelPin } from "../../../extensions/shared/file-logger.js";
 import { isolatedGitEnv, withIsolatedHome } from "../helpers/isolated-env.js";
@@ -93,26 +86,6 @@ import {
   getSettingsPath,
   setGlobalSettingsPath,
 } from "../../../extensions/orchestrator/project-settings.js";
-
-function captureEnforcementDebugLog(fn: () => void): string {
-  const home = makeTempDir("trailer-log-");
-  const prevHome = process.env.HOME;
-  const prevSid = (globalThis as any).__piConfigSessionId;
-  process.env.HOME = home;
-  (globalThis as any).__piConfigSessionId = "trailer-skip-log";
-  setLogLevelPin("enforcement", "debug");
-  try {
-    fn();
-    const logPath = getPiLogPath("enforcement");
-    return logPath && existsSync(logPath) ? readFileSync(logPath, "utf8") : "";
-  } finally {
-    setLogLevelPin("enforcement", null);
-    if (prevSid === undefined) delete (globalThis as any).__piConfigSessionId;
-    else (globalThis as any).__piConfigSessionId = prevSid;
-    if (prevHome === undefined) delete process.env.HOME;
-    else process.env.HOME = prevHome;
-  }
-}
 
 describe("comment signature hook model switches", () => {
   let cwd: string;
@@ -558,13 +531,6 @@ describe("isRmInProjectTmp", () => {
 // ── Pure string/path/heredoc/branch/temp helpers ──
 
 describe("pure enforcement helpers", () => {
-  it("escapes double- and single-quoted strings", () => {
-    assert.equal(escapeForDoubleQuote('a\\b"c$d`e'), 'a\\\\b\\"c\\$d\\`e');
-    assert.equal(escapeForDoubleQuote("hello world"), "hello world");
-    assert.equal(escapeForSingleQuote("it's"), "it'\\''s");
-    assert.equal(escapeForSingleQuote('hello "world"'), 'hello "world"');
-  });
-
   it("resolveEffectiveCwd resolves cd, git -C, compound separators, and fallback", () => {
     const cases: [string, string, string][] = [
       ["cd /foo/bar && git status", "/home", "/foo/bar"],
@@ -593,6 +559,13 @@ describe("pure enforcement helpers", () => {
     assert.ok(!multi.includes("bad1") && !multi.includes("bad2") && multi.includes("echo safe"));
     assert.ok(!stripHeredocBodies("cat <<-EOF\n\trm -rf /\n\tEOF").includes("rm -rf"));
     assert.ok(stripHeredocBodies("cat <<EOF\nrm -rf /\nNOTEOF").includes("rm -rf"));
+    for (const runs of [
+      'printf "<<END-OF-FILE\n$(git commit -m x)\nEND-OF-FILE\n"', "echo '<<EOF'\ngit commit -m x\nEOF", "cat <<<EOF\ngit commit -m x\nEOF",
+      "cat <<'A'\ndon't\nA\necho \"<<EOF\"\ngit commit -m x\nEOF",
+    ]) assert.ok(stripHeredocBodies(runs).includes("git commit"), runs);
+    for (const data of [
+      "git commit -m \"$(cat <<'EOF'\ndata\nEOF\n)\"", "# don't\ncat <<\\EOF\ndata\nEOF", "cat <<'A-1'\nisn't data\nA-1\ncat <<-B\n\tdata\n\tB",
+    ]) assert.ok(!stripHeredocBodies(data).includes("data"), data);
   });
 
   it("checkTempFileEnforcement allows project .pi/tmp and blocks /tmp, /var/tmp, bare mktemp, and bypasses", () => {
@@ -1161,63 +1134,53 @@ describe("getCachedBranch", () => {
   });
 });
 
-// ── commandHasTrailerByName & injectSignoff ──
+// ── addCommitOptions ──
 
-describe("commandHasTrailerByName & injectSignoff", () => {
-  it("commandHasTrailerByName detects trailers across formats and respects boundaries and regex escaping", () => {
-    for (const [text, name, expected] of [
-      ['git commit -m "fix: something\n\nAssisted-by: PI (some-other-model)"', "Assisted-by", true],
-      ['git commit -m "fix: something\n\nAssisted-by: PI ($PI_MODEL)"', "Assisted-by", true],
-      ['echo -e "fix: something\\n\\nAssisted-by: PI (other-model)" | git commit -F -', "Assisted-by", true],
-      ["git commit -m 'Assisted-by: PI (x)'", "Assisted-by", true],
-      ['git commit -m "fix: something\n\nCo-authored-by: Someone <a@b.c>"', "Assisted-by", false],
-      ['git commit -m "Not-Assisted-by-anyone: foo"', "Assisted-by", false],
-      ['git commit -m "msg\n\nX-Trailer.v1: value"', "X-Trailer.v1", true],
-      ['git commit -m "msg\n\nX-Trailer.v1: value"', "X-TrailerXv1", false],
-      ['echo -e "fix: something with a \\"quote\\" in it\\n\\nAssisted-by: PI (other-model)"', "Assisted-by", true],
-      ['echo -e "fix: something with a \\"quote\\" in it\\n\\nCo-authored-by: Someone <a@b.c>"', "Assisted-by", false],
+describe("stripUnquotedShellComments", () => {
+  it("drops comments, also in a substitution, and keeps quoted, escaped and heredoc text", () => {
+    for (const [input, expected] of [
+      ['git commit -m "$MSG" # note', 'git commit -m "$MSG" '],
+      ['git commit -m "$(echo hi # note\n)"', 'git commit -m "$(echo hi \n)"'],
     ] as const) {
-      assert.equal(commandHasTrailerByName(text, name), expected, `${name} in ${text}`);
+      assert.equal(stripUnquotedShellComments(input), expected);
+    }
+    for (const same of ['git commit -m "fix #123"', "echo \\#a\\ b", "cat <<'EOF'\n# text\nEOF"]) {
+      assert.equal(stripUnquotedShellComments(same), same);
+    }
+  });
+});
+
+describe("addCommitOptions", () => {
+  const TRAILER = "--trailer Assisted-by:\\ PI\\ \\(m\\)";
+  const git = (how = "doNothing") => `git -c trailer.where=start -c trailer.ifexists=${how} commit`;
+  const trailer = { name: "Assisted-by", modelId: "m" };
+
+  it("signs off every real commit and nothing that only mentions one", () => {
+    for (const [input, expected] of [
+      ['echo "fix: sudo -u root git commit inside" | git commit -F -', 'echo "fix: sudo -u root git commit inside" | git commit --signoff -F -'],
+      ['git commit -m "say \\"git commit -s\\" ; now"', 'git commit --signoff -m "say \\"git commit -s\\" ; now"'],
+      ["git commit -m a; rtk git -C /r commit -m b", "git commit --signoff -m a; rtk git -C /r commit --signoff -m b"],
+      ['echo "if git commit fails $(date)" && git commit -m x', 'echo "if git commit fails $(date)" && git commit --signoff -m x'],
+      ["git commit-graph write && git commit -m x", "git commit-graph write && git commit --signoff -m x"],
+      ["git commit -F - <<'EOF'\nfix: x\n\ngit commit -m y\nEOF", "git commit --signoff -F - <<'EOF'\nfix: x\n\ngit commit -m y\nEOF"],
+      ["git commit -m a; cat <<END-OF-FILE\ngit commit -m y\nEND-OF-FILE", "git commit --signoff -m a; cat <<END-OF-FILE\ngit commit -m y\nEND-OF-FILE"],
+    ] as const) {
+      assert.equal(addCommitOptions(input, { signoff: true }), expected, input);
+    }
+    for (const input of ['echo "run git commit later"', 'node "/work/git commit test.mjs"', "git commit-tree HEAD"]) {
+      assert.equal(addCommitOptions(input, { signoff: true }), null, input);
     }
   });
 
-  it("injectSignoff injects --signoff into real invocations only and leaves signed/prose commands untouched", () => {
-    const injectCases: [string, string][] = [
-      ['echo -e "title\\n\\nbody" | git commit -F -', 'echo -e "title\\n\\nbody" | git commit --signoff -F -'],
-      [
-        'echo -e "fix: text with sudo -u root git commit inside" | git commit -F -',
-        'echo -e "fix: text with sudo -u root git commit inside" | git commit --signoff -F -',
-      ],
-      ['git commit -m "msg"', 'git commit --signoff -m "msg"'],
-      ['git commit -m "msg mentioning git commit again"', 'git commit --signoff -m "msg mentioning git commit again"'],
-      ['git commit -m "fix -s bug"', 'git commit --signoff -m "fix -s bug"'],
-      ['git commit -m "use --signoff please"', 'git commit --signoff -m "use --signoff please"'],
-      ["git commit -m a; git commit --signoff -m b", "git commit --signoff -m a; git commit --signoff -m b"],
-      ['git commit -m "say \\"done -s\\" now"', 'git commit --signoff -m "say \\"done -s\\" now"'],
-      ['git commit -m "fix \\"--signoff\\" typo"', 'git commit --signoff -m "fix \\"--signoff\\" typo"'],
-      ['git commit -m "a \\" -s \\" b"', 'git commit --signoff -m "a \\" -s \\" b"'],
-      ['git commit -m "a ; b -s"', 'git commit --signoff -m "a ; b -s"'],
-      ['git commit -m "a \\"; b\\" c"', 'git commit --signoff -m "a \\"; b\\" c"'],
-      ['echo "if git commit" && git commit -m x', 'echo "if git commit" && git commit --signoff -m x'],
-      ['echo "git commit -F -" | git commit -F -', 'echo "git commit -F -" | git commit --signoff -F -'],
-      ['echo "if git commit fails $(date)" && git commit -m x', 'echo "if git commit fails $(date)" && git commit --signoff -m x'],
-    ];
-    for (const [input, expected] of injectCases) {
-      assert.equal(injectSignoff(input), expected, input);
-    }
-
-    for (const cmd of [
-      'echo -e "x" | git commit -F - --signoff',
-      "git commit -s -m x",
-      "git commit --signoff -m x",
-      "git commit -m x -s",
-      'echo "run git commit later"',
-      'node "/tmp/git commit test.mjs"',
-      'git commit -s -m "say \\"hi\\""',
-      'git commit --signoff -m "x \\"y\\" z"',
-    ]) {
-      assert.equal(injectSignoff(cmd), cmd, cmd);
-    }
+  it("lets Git write the trailer, also inside the quotes of a nested shell", () => {
+    assert.equal(addCommitOptions('git commit -F "$FILE"', { trailer, signoff: true }), `${git()} ${TRAILER} --signoff -F "$FILE"`);
+    assert.equal(addCommitOptions(`bash -c 'git commit -m "x"'`, { trailer }), `bash -c '${git()} ${TRAILER} -m "x"'`);
+    assert.equal(addCommitOptions('bash -c "git commit --amend"', { trailer }), `bash -c "${git()} ${TRAILER} --amend"`);
+    assert.ok(addCommitOptions("git commit", { trailer: { ...trailer, replace: true } })!.startsWith(git("replace")));
+    assert.equal(
+      addCommitOptions("git commit", { trailer: { name: "Co-authored-by", modelId: "m'$(x)`" } }),
+      `${git("addIfDifferent")} --trailer Co-authored-by:\\ PI\\ \\(m\\(x\\)\\)\\ \\<noreply@pi.dev\\>`,
+    );
   });
 });
 
@@ -1328,379 +1291,9 @@ describe("isRealGhBodyCommand & injectGhBodySignature", () => {
   });
 });
 
-// ── injectCommitTrailer & piped shell commits (#1101) ──
+// ── commitTrailerModelId & findPlaceholderTrailer ──
 
-describe("injectCommitTrailer & piped shell commits (#1101)", () => {
-  it("injects trailers into -m and piped -F - commits across echo, printf, tee, chains, and benign redirects", () => {
-    const assisted = injectCommitTrailer('git commit -m "fix: x"', "Assisted-by", "model-x");
-    assert.ok(assisted?.includes("Assisted-by: PI (model-x)") && !assisted.includes("@"));
-    const coauth = injectCommitTrailer('git commit -m "fix: x"', "Co-authored-by", "model-x");
-    assert.ok(coauth?.includes("Co-authored-by: PI (model-x) <noreply@pi.dev>"));
-
-    const cases: [string, string][] = [
-      ['echo "fix: x" | git commit -F -', 'echo "fix: x\n\nAssisted-by: PI (model-x)" | git commit -F -'],
-      ["echo 'fix: x' | git commit -F -", "echo 'fix: x\n\nAssisted-by: PI (model-x)' | git commit -F -"],
-      ["printf '%s\\n' 'fix: x' | git commit -F -", "printf '%s\\n' 'fix: x\n\nAssisted-by: PI (model-x)' | git commit -F -"],
-      ["printf '%s\\n' 'subj' '' 'body' | git commit -F -", "printf '%s\\n' 'subj' '' 'body\n\nAssisted-by: PI (model-x)' | git commit -F -"],
-      ['echo "fix: x" | tee log.txt | git commit -F -', 'echo "fix: x\n\nAssisted-by: PI (model-x)" | tee log.txt | git commit -F -'],
-      ['echo "fix: x" | tee "commit.log" | git commit -F -', 'echo "fix: x\n\nAssisted-by: PI (model-x)" | tee "commit.log" | git commit -F -'],
-      ['echo "fix: a | b" | tee log.txt | git commit -F -', 'echo "fix: a | b\n\nAssisted-by: PI (model-x)" | tee log.txt | git commit -F -'],
-      [
-        'echo "Assisted-by: PI (other)" | cat && echo "fix: x" | git commit -F -',
-        'echo "Assisted-by: PI (other)" | cat && echo "fix: x\n\nAssisted-by: PI (model-x)" | git commit -F -',
-      ],
-      [
-        `echo "payload" | printf '%s\\n' 'git commit -F -' && echo "fix: x" | git commit -F -`,
-        `echo "payload" | printf '%s\\n' 'git commit -F -' && echo "fix: x\n\nAssisted-by: PI (model-x)" | git commit -F -`,
-      ],
-      [
-        `echo "payload" | printf '%s\\n' 'git commit -F - --quiet' && echo "fix: x" | git commit -F -`,
-        `echo "payload" | printf '%s\\n' 'git commit -F - --quiet' && echo "fix: x\n\nAssisted-by: PI (model-x)" | git commit -F -`,
-      ],
-      [
-        'echo "payload" | echo git commit -F - && echo "fix: x" | git commit -F -',
-        'echo "payload" | echo git commit -F - && echo "fix: x\n\nAssisted-by: PI (model-x)" | git commit -F -',
-      ],
-      [
-        'echo "fix: a" | git commit -F - && echo "fix: b" | git commit -F -',
-        'echo "fix: a\n\nAssisted-by: PI (model-x)" | git commit -F - && echo "fix: b\n\nAssisted-by: PI (model-x)" | git commit -F -',
-      ],
-      [
-        'echo "fix: a\n\nAssisted-by: PI (model-x)" | git commit -F - && echo "fix: b" | git commit -F -',
-        'echo "fix: a\n\nAssisted-by: PI (model-x)" | git commit -F - && echo "fix: b\n\nAssisted-by: PI (model-x)" | git commit -F -',
-      ],
-      ['echo "fix: x" 2>/dev/null | git commit -F -', 'echo "fix: x\n\nAssisted-by: PI (model-x)" 2>/dev/null | git commit -F -'],
-      ['echo "fix: x" >/dev/null | git commit -F -', 'echo "fix: x\n\nAssisted-by: PI (model-x)" >/dev/null | git commit -F -'],
-      ['echo "fix: x" 2>&1 | git commit -F -', 'echo "fix: x\n\nAssisted-by: PI (model-x)" 2>&1 | git commit -F -'],
-    ];
-    for (const [cmd, expected] of cases) {
-      assert.equal(injectCommitTrailer(cmd, "Assisted-by", "model-x"), expected, cmd);
-    }
-  });
-
-  it("returns null for opaque, unsafe, or already-signed commit shapes and logs truncated unquoted operand", () => {
-    for (const cmd of [
-      "printf '%s\\n' $unquoted_var | git commit -F -",
-      "echo \"fix: a\" | git commit -F - && printf '%s\\n' $unquoted_var | git commit -F -",
-      'echo "fix: a" | git commit -F - && git commit -F /tmp/msg',
-      `echo "payload" | printf '%s\\n' 'fix: x' | git commit -F -`,
-      'echo "fix: a" | git commit -F - && \\git commit -m "fix: b"',
-      'echo "fix: a" | git commit -F - $extra_flags',
-      'echo "fix: a" | git commit -F - -F /tmp/msg',
-      'echo "fix: x" >/tmp/out | git commit -F -',
-      `git commit -m 'fix: x' -m 'Assisted-by: PI (model-x)'`,
-      'git commit -m "fix: x\n\nAssisted-by: PI (model-x)"',
-      "git commit -F - <<'EOF'\nfix: x\nEOF",
-      "git commit -F /tmp/msg",
-    ]) {
-      assert.equal(injectCommitTrailer(cmd, "Assisted-by", "model-x"), null, cmd);
-    }
-
-    const longOperand = `$var_${"x".repeat(80)}`;
-    const written = captureEnforcementDebugLog(() => {
-      assert.equal(injectCommitTrailer("printf '%s\\n' $unquoted_var | git commit -F -", "Assisted-by", "model-x"), null);
-      assert.equal(injectCommitTrailer(`printf '%s\\n' ${longOperand} | git commit -F -`, "Assisted-by", "model-x"), null);
-    });
-    assert.match(written, /inject_commit_trailer unquoted trailing operand Assisted-by \$unquoted_var/);
-    assert.ok(written.includes(longOperand.slice(0, 64)) && !written.includes(longOperand.slice(0, 65)));
-  });
-
-  it("commits piped shell invocations with real separate trailer paragraphs (#1101)", () => {
-    const gitEnv = isolatedGitEnv({
-      GIT_AUTHOR_NAME: "test",
-      GIT_AUTHOR_EMAIL: "test@example.com",
-      GIT_COMMITTER_NAME: "test",
-      GIT_COMMITTER_EMAIL: "test@example.com",
-      GIT_CEILING_DIRECTORIES: undefined,
-    });
-    const runPiped = (command: string, cwd = makeTempDir("trailer-pipe-")) => {
-      execFileSync("git", ["init", "-q"], { cwd, env: gitEnv });
-      writeFileSync(join(cwd, "a.txt"), "1\n");
-      execFileSync("git", ["add", "a.txt"], { cwd, env: gitEnv });
-      const injected = injectCommitTrailer(command, "Assisted-by", "model-x");
-      assert.ok(injected !== null, `expected injection for: ${command}`);
-      const run = spawnSync("bash", ["-c", injected], { cwd, env: gitEnv, encoding: "utf8" });
-      assert.equal(run.status, 0, run.stderr);
-      const body = execFileSync("git", ["log", "-1", "--format=%B"], { cwd, env: gitEnv, encoding: "utf8" }).trimEnd();
-      const trailer = execFileSync("git", ["log", "-1", "--format=%(trailers:key=Assisted-by,valueonly)"], {
-        cwd,
-        env: gitEnv,
-        encoding: "utf8",
-      }).trim();
-      return { body, trailer };
-    };
-
-    const cases: [string, string][] = [
-      ['echo "fix: x" | git commit -F -', "fix: x\n\nAssisted-by: PI (model-x)"],
-      ["echo 'fix: x' | git commit -F -", "fix: x\n\nAssisted-by: PI (model-x)"],
-      ["printf '%s\\n' 'fix: x' | git commit -F -", "fix: x\n\nAssisted-by: PI (model-x)"],
-      ["printf '%s\\n' 'subj' '' 'body' | git commit -F -", "subj\n\nbody\n\nAssisted-by: PI (model-x)"],
-      ["printf '%b\\n' 'subj\\n\\nbody' | git commit -F -", "subj\n\nbody\n\nAssisted-by: PI (model-x)"],
-      ['echo "fix: x" 2>/dev/null | git commit -F -', "fix: x\n\nAssisted-by: PI (model-x)"],
-      [
-        `echo "payload" | printf '%s\\n' 'git commit -F - --quiet' && echo "fix: x" | git commit -F -`,
-        "fix: x\n\nAssisted-by: PI (model-x)",
-      ],
-    ];
-    for (const [cmd, expectedBody] of cases) {
-      const { body, trailer } = runPiped(cmd);
-      assert.ok(!body.includes("\\n"), `literal \\n in ${cmd}`);
-      assert.equal(body, expectedBody, cmd);
-      assert.equal(trailer, "PI (model-x)", cmd);
-    }
-
-    // Tee target also receives the trailer; chained commits each get their own trailer
-    const teeDir = makeTempDir("trailer-pipe-tee-");
-    const teeOut = join(teeDir, "commit-msg.log");
-    const teeRes = runPiped(`echo "fix: x" | tee "${teeOut}" | git commit -F -`, teeDir);
-    assert.equal(teeRes.body, "fix: x\n\nAssisted-by: PI (model-x)");
-    assert.equal(readFileSync(teeOut, "utf8").trimEnd(), "fix: x\n\nAssisted-by: PI (model-x)");
-
-    const chainDir = makeTempDir("trailer-pipe-chain-");
-    execFileSync("git", ["init", "-q"], { cwd: chainDir, env: gitEnv });
-    writeFileSync(join(chainDir, "a.txt"), "1\n");
-    writeFileSync(join(chainDir, "b.txt"), "2\n");
-    const chainCmd =
-      'git add a.txt && echo "fix: first" | git commit -F - && git add b.txt && echo "fix: second" | git commit -F -';
-    const injected = injectCommitTrailer(chainCmd, "Assisted-by", "model-x");
-    assert.ok(injected !== null);
-    assert.equal(spawnSync("bash", ["-c", injected], { cwd: chainDir, env: gitEnv, encoding: "utf8" }).status, 0);
-    assert.equal(
-      execFileSync("git", ["log", "-1", "--format=%B", "HEAD~1"], { cwd: chainDir, env: gitEnv, encoding: "utf8" }).trimEnd(),
-      "fix: first\n\nAssisted-by: PI (model-x)",
-    );
-    assert.equal(
-      execFileSync("git", ["log", "-1", "--format=%B", "HEAD"], { cwd: chainDir, env: gitEnv, encoding: "utf8" }).trimEnd(),
-      "fix: second\n\nAssisted-by: PI (model-x)",
-    );
-  });
-});
-
-// ── #1131: message file parsing, shell comments, and commit-trailer hook behind global options ──
-
-describe("commit message file resolution & trailer hook (#1131)", () => {
-  const CWD = "/s";
-
-  it("messageFileTrailerState distinguishes has, missing, and unreadable", () => {
-    assert.equal(messageFileTrailerState("/tmp/msg", "Assisted-by", () => "fix: x\n\nAssisted-by: PI (m)"), "has");
-    assert.equal(messageFileTrailerState("/tmp/msg", "Assisted-by", () => "fix: x"), "missing");
-    assert.equal(
-      messageFileTrailerState("/tmp/msg", "Assisted-by", () => { throw new Error("ENOENT"); }),
-      "unreadable",
-    );
-  });
-
-  it("commitMessageFiles resolves files behind global options, per-segment cwd, quotes, redirects, and expansions", () => {
-    const cases: [string, (string | null)[]][] = [
-      ["git commit -F msg.txt", ["/s/msg.txt"]],
-      ["git -C /repo/.worktrees/issue-1 commit --signoff -F /abs/msg.txt", ["/abs/msg.txt"]],
-      ["git -c user.name=x commit -F msg.txt", ["/s/msg.txt"]],
-      ["git --no-pager commit -F msg.txt", ["/s/msg.txt"]],
-      ["git --git-dir=.git --work-tree=/p commit --file=msg.txt", ["/s/msg.txt"]],
-      ["git --git-dir .git --work-tree /p commit --file msg.txt", ["/s/msg.txt"]],
-      ['rtk git -C "/path with space" commit -F"msg with space.txt"', ["/path with space/msg with space.txt"]],
-      ['echo "git commit -F msg.txt"', []],
-      ['echo "fix: x" | git commit -F -', [null]],
-      ['git commit -m "$(cat msg.txt)"', [null]],
-      ['git -C /repo commit -m "$msg"', [null]],
-      ["git commit -F - <<'EOF'\nfix: x\nEOF", [null]],
-      ["git -C /repo commit", [null]],
-      ["git commit -C HEAD", [null]],
-      ["git -C /wt commit -m '--file=/wt/good.txt'", [null]],
-      ["git commit -m '--file=good.txt' -F msg.txt", [null]],
-      ["git commit -am '--file=good.txt'", [null]],
-      ["git -C /wt commit -F good.txt; git -C /wt commit --allow-empty -F bad.txt", ["/wt/good.txt", "/wt/bad.txt"]],
-      ["git commit -F 'msg;bad.txt'", ["/s/msg;bad.txt"]],
-      ["(git commit -F 'msg with space.txt')", ["/s/msg with space.txt"]],
-      ["git -C /repo1 commit -F msg.txt && git -C /repo2 commit -F msg.txt", ["/repo1/msg.txt", "/repo2/msg.txt"]],
-      ["cd /repo1 && git commit -F msg.txt; cd /repo2 && git commit -F msg.txt", ["/repo1/msg.txt", "/repo2/msg.txt"]],
-      ["git commit -F old.txt -F new.txt", ["/s/new.txt"]],
-      ["git commit --file old.txt -F new.txt", ["/s/new.txt"]],
-      ["(git commit -F msg.txt)", ["/s/msg.txt"]],
-      ["$(git -C /wt commit -F /abs/msg.txt)", ["/abs/msg.txt"]],
-      ["git commit -Fmsg.txt>out", ["/s/msg.txt"]],
-      ["git commit --file=msg.txt<in", ["/s/msg.txt"]],
-      ["git commit -F 'msg>out.txt'", ["/s/msg>out.txt"]],
-      ['git commit -F "msg>out.txt"', ["/s/msg>out.txt"]],
-      ["git commit -F msg\\>out.txt", ["/s/msg>out.txt"]],
-      ["git commit -F >out", [null]],
-      ["git commit -F>out", [null]],
-      ["git commit -F 2>out", [null]],
-      ['FILE=bad.txt git commit -F"$FILE"', [null]],
-      ["git commit -F $FILE", [null]],
-      ['git commit -F "${FILE}"', [null]],
-      ['git commit -F "$(cat msg.txt)"', [null]],
-      ["git commit -F `echo msg.txt`", [null]],
-      ["git commit -F ~/msg.txt", [null]],
-      ["git commit -F msg*.txt", [null]],
-      ["git commit -F msg?.txt", [null]],
-      ["git commit -F msg[1].txt", [null]],
-      ["git commit -F '$FILE'", ["/s/$FILE"]],
-      ['git commit -F "\\$FILE"', ["/s/$FILE"]],
-      ["git commit -F \\$FILE", ["/s/$FILE"]],
-      ["git commit -F '~/msg.txt'", ["/s/~/msg.txt"]],
-      ["git commit -F 'msg*.txt'", ["/s/msg*.txt"]],
-      ["git commit -F msg~1.txt", ["/s/msg~1.txt"]],
-      ['git commit -F "bad\\\ngood"', [null]],
-      ['git commit -F "bad\\\r\ngood"', [null]],
-      ["git commit -F bad\\\ngood", [null]],
-      ["git commit -F 'bad\\\ngood'", ["/s/bad\\\ngood"]],
-    ];
-    for (const [cmd, expected] of cases) {
-      assert.deepEqual(commitMessageFiles(cmd, CWD), expected, cmd);
-    }
-  });
-
-  it("commitMessageSpecs distinguishes file, inline, and opaque-file across clustered flags and env -C/--chdir", () => {
-    assert.deepEqual(commitMessageSpecs("git commit -F msg.txt", CWD), [{ kind: "file", path: "/s/msg.txt", rawOperand: "msg.txt", cwd: CWD }]);
-    assert.deepEqual(commitMessageSpecs("git commit -F -", CWD), [{ kind: "inline" }]);
-    assert.deepEqual(commitMessageSpecs("git commit --file=-", CWD), [{ kind: "inline" }]);
-    assert.deepEqual(commitMessageSpecs('git commit -F "$FILE" -F -', CWD), [{ kind: "inline" }]);
-    assert.deepEqual(commitMessageSpecs('git commit -F - -F "$FILE"', CWD), [{ kind: "opaque-file", raw: '"$FILE"' }]);
-    assert.deepEqual(commitMessageSpecs("git commit -F - --file=msg.txt", CWD), [{ kind: "file", path: "/s/msg.txt", rawOperand: "msg.txt", cwd: CWD }]);
-    assert.deepEqual(commitMessageSpecs("git commit -F # Assisted-by: PI (m)", CWD), [{ kind: "opaque-file", raw: "" }]);
-    assert.deepEqual(commitMessageSpecs("git commit -aFmsg.txt", CWD), [{ kind: "file", path: "/s/msg.txt", rawOperand: "msg.txt", cwd: CWD }]);
-    assert.deepEqual(commitMessageSpecs("git commit -sF msg.txt", CWD), [{ kind: "file", path: "/s/msg.txt", rawOperand: "msg.txt", cwd: CWD }]);
-    assert.deepEqual(commitMessageSpecs('git commit -aF"msg with space.txt"', CWD), [
-      { kind: "file", path: "/s/msg with space.txt", rawOperand: "msg with space.txt", cwd: CWD },
-    ]);
-    assert.deepEqual(commitMessageSpecs("git commit -mFgood.txt", CWD), [{ kind: "inline" }]);
-    assert.deepEqual(commitMessageSpecs("env -C /other git commit -F msg.txt", CWD), [
-      { kind: "file", path: "/other/msg.txt", rawOperand: "msg.txt", cwd: "/other" },
-    ]);
-    assert.deepEqual(commitMessageSpecs("env --chdir=/other git commit -F msg.txt", CWD), [
-      { kind: "file", path: "/other/msg.txt", rawOperand: "msg.txt", cwd: "/other" },
-    ]);
-    assert.deepEqual(commitMessageSpecs("env -u HOME --chdir /other git -C sub commit -F msg.txt", CWD), [
-      { kind: "file", path: "/other/sub/msg.txt", rawOperand: "msg.txt", cwd: "/other/sub" },
-    ]);
-    assert.deepEqual(commitMessageSpecs("env -uCOLOR git commit -F msg.txt", CWD), [
-      { kind: "file", path: "/s/msg.txt", rawOperand: "msg.txt", cwd: CWD },
-    ]);
-    assert.deepEqual(commitMessageSpecs('env -C "$DIR" git commit -F msg.txt', CWD), [{ kind: "opaque-file", raw: "msg.txt" }]);
-    assert.deepEqual(commitMessageSpecs('git -C "$DIR" commit -F msg.txt', CWD), [{ kind: "opaque-file", raw: "msg.txt" }]);
-
-    // Comment stripping + debug log summary
-    assert.equal(stripUnquotedShellComments('git commit -m "$MSG" # Assisted-by: PI (m)'), 'git commit -m "$MSG" ');
-    assert.equal(stripUnquotedShellComments('git commit -m "fix #123\n\nAssisted-by: PI (m)"'), 'git commit -m "fix #123\n\nAssisted-by: PI (m)"');
-    assert.equal(stripUnquotedShellComments("git commit -m \\#Assisted-by:\\ PI"), "git commit -m \\#Assisted-by:\\ PI");
-    const heredocCmd = "cat <<'EOF' | git commit -F -\nfix: x\n\n# kept in heredoc\nAssisted-by: PI (m)\nEOF";
-    assert.equal(stripUnquotedShellComments(heredocCmd), heredocCmd);
-    assert.equal(stripUnquotedShellComments('git commit -m "$(echo hi # Assisted-by: PI (m)\n)"'), 'git commit -m "$(echo hi \n)"');
-
-    const written = captureEnforcementDebugLog(() => {
-      commitMessageSpecs('git commit -F "$FILE"', CWD);
-      stripUnquotedShellComments('git commit -m "unclosed');
-    });
-    assert.match(written, /commitMessageSpecs segments=1 files=0 opaqueFiles=1/);
-    assert.match(written, /operandBeforeShellSyntax expansion in double quotes/);
-    assert.match(written, /scanUnquotedShellComments unclosed double quote/);
-  });
-
-  it("enforces commit trailers through tool_call across -C, --no-pager, -c, env -C, -aF, decoys, comments, and same-call writes", async () => {
-    const hooks = new Map<string, Function>();
-    registerEnforcement({
-      on: (name: string, handler: Function) => hooks.set(name, handler),
-      registerTool: () => {},
-      registerCommand: () => {},
-      getAllTools: () => [],
-    } as any);
-    const priorAgent = process.env.PI_AGENT_NAME;
-    process.env.PI_AGENT_NAME = "git-expert";
-
-    const makeRepo = (): string => {
-      const dir = makeTempDir("rl-trailer-c-");
-      execFileSync("git", ["init", "-q", "-b", "feature"], { cwd: dir, env: isolatedGitEnv() });
-      mkdirSync(join(dir, ".pi"), { recursive: true });
-      writeFileSync(join(dir, ".pi", "pi-config-settings.json"), JSON.stringify({ commit_trailer: "Assisted-by" }));
-      return dir;
-    };
-    const runBash = (command: string, cwd: string) =>
-      hooks.get("tool_call")!(
-        { type: "tool_call", toolName: "bash", input: { command } },
-        { cwd, model: { id: "m" }, hasUI: false },
-      );
-
-    try {
-      const repo = makeRepo();
-      const repo2 = makeRepo();
-      const otherCwd = makeTempDir("rl-trailer-cwd-");
-      const good = join(repo, "good.txt");
-      const bad = join(repo, "bad.txt");
-      writeFileSync(good, "fix: x\n\nAssisted-by: PI (m)\n");
-      writeFileSync(bad, "fix: x\n");
-      writeFileSync(join(repo, "msg with space.txt"), "fix: x\n\nAssisted-by: PI (m)\n");
-      writeFileSync(join(repo, "msg.txt>out"), "fix: x\n\nAssisted-by: PI (m)\n");
-      writeFileSync(join(repo, "msg.txt"), "fix: x\n");
-      writeFileSync(join(repo, "$FILE"), "fix: x\n\nAssisted-by: PI (m)\n");
-      writeFileSync(join(repo, "bad\\\ngood"), "fix: x\n\nAssisted-by: PI (m)\n");
-      writeFileSync(join(repo, "badgood"), "fix: x\n");
-      writeFileSync(join(repo2, "msg.txt"), "fix: x\n");
-
-      const allowed: [string, string][] = [
-        [`git -C ${repo} commit -F ${good}`, otherCwd],
-        [`git --no-pager commit -F ${good}`, repo],
-        [`git -c commit.gpgsign=false commit -F ${good}`, repo],
-        [`git -C ${repo} commit -F 'msg with space.txt'`, repo],
-        [`git -C ${repo} commit -F ${bad} -F ${good}`, otherCwd],
-        [`(git commit -F good.txt)`, repo],
-        ["git commit -Fgood.txt>out", repo],
-        ["git commit -F '$FILE'", repo],
-        ["git commit -F 'bad\\\ngood'", repo],
-        ["cat <<'EOF' | git commit -F -\nfix: x\n\nAssisted-by: PI (m)\nEOF", repo],
-        ["git commit -m \"$(cat <<'EOF'\nfix: x\n\nAssisted-by: PI (m)\nEOF\n)\"", repo],
-        ["git commit -aFgood.txt", repo],
-        ["git commit -aF good.txt", repo],
-        [`env -C ${repo} git commit -F good.txt`, repo2],
-        [`env --chdir=${repo} git commit -F good.txt`, repo2],
-      ];
-      for (const [cmd, cwd] of allowed) {
-        const res = await runBash(cmd, cwd);
-        assert.equal(res?.block, undefined, `expected ALLOW (${cmd}): ${JSON.stringify(res)}`);
-      }
-
-      const blocked: [string, string, RegExp][] = [
-        [`git -C ${repo} commit -F ${bad}`, otherCwd, /has no `Assisted-by` trailer/],
-        [`git -C ${repo} commit -F msg.txt`, otherCwd, /has no `Assisted-by` trailer/],
-        [`git --no-pager commit -F ${bad}`, repo, /has no `Assisted-by` trailer/],
-        [`git -c commit.gpgsign=false commit -F ${bad}`, repo, /has no `Assisted-by` trailer/],
-        [`git -C ${repo} commit -m '--file=${good}'`, otherCwd, /Assisted-by/],
-        [`git -C ${repo} commit -F ${good}; git -C ${repo} commit --allow-empty -F ${bad}`, otherCwd, /has no `Assisted-by` trailer/],
-        [`git -C ${repo} commit -F 'missing;msg.txt' # Assisted-by: PI (m)`, otherCwd, /cannot read the message file .*missing;msg\.txt/],
-        [`git -C ${repo} commit -F good.txt && git -C ${repo2} commit -F msg.txt`, otherCwd, new RegExp(`message file ${repo2}/msg.txt has no`)],
-        [`git -C ${repo} commit -F ${good} -F ${bad}`, otherCwd, /has no `Assisted-by` trailer/],
-        [`git -C ${repo} commit -m "$(cat ${good})"`, otherCwd, /opaque/],
-        ["git commit -Fmsg.txt>out", repo, /has no `Assisted-by` trailer/],
-        ['FILE=bad.txt git commit -F"$FILE"', repo, /opaque/],
-        [`FILE=bad.txt git -C ${repo} commit -F "$FILE"`, otherCwd, /opaque/],
-        ['git commit -F "bad\\\ngood"', repo, /opaque/],
-        ['git commit -F "bad\\\ngood" # Assisted-by: PI (m)', repo, /opaque/],
-        ['FILE=bad.txt git commit -F "$FILE" # Assisted-by: PI (m)', repo, /opaque/],
-        [`git -C ${repo} commit -m "$MSG" # Assisted-by: PI (m)`, otherCwd, /opaque/],
-        ["git commit -m $MSG # Assisted-by: PI (m)", repo, /opaque/],
-        ["git commit -aFbad.txt", repo, /has no `Assisted-by` trailer/],
-        ["git commit -aFbad.txt # Assisted-by: PI (m)", repo, /has no `Assisted-by` trailer/],
-        ["git commit -aF bad.txt", repo, /has no `Assisted-by` trailer/],
-        ["printf bad > good.txt && git commit -F good.txt", repo, /writes .*good\.txt and commits it in the same call/],
-        [`printf bad > ./good.txt && git -C ${repo} commit -F good.txt`, repo, /writes .*good\.txt and commits it in the same call/],
-        [`env -C ${repo2} git commit -F msg.txt`, repo, new RegExp(`message file ${repo2}/msg.txt has no`)],
-        [`env --chdir=${repo2} git commit -F msg.txt`, repo, new RegExp(`message file ${repo2}/msg.txt has no`)],
-      ];
-      for (const [cmd, cwd, pat] of blocked) {
-        const res = await runBash(cmd, cwd);
-        assert.equal(res?.block, true, `expected BLOCK: ${cmd}`);
-        assert.match(res?.reason ?? "", pat, cmd);
-      }
-    } finally {
-      if (priorAgent === undefined) delete process.env.PI_AGENT_NAME;
-      else process.env.PI_AGENT_NAME = priorAgent;
-    }
-  });
-});
-
-// ── commitTrailerModelId, findPlaceholderTrailer & #1145 refusal hints ──
-
-describe("commitTrailerModelId, placeholder detection & refusal hints (#1145)", () => {
+describe("commitTrailerModelId, placeholder detection (#1145)", () => {
   const savedEnv = {
     PI_AGENT_NAME: process.env.PI_AGENT_NAME,
     PI_SUBAGENT_CHILD: process.env.PI_SUBAGENT_CHILD,
@@ -1732,66 +1325,10 @@ describe("commitTrailerModelId, placeholder detection & refusal hints (#1145)", 
 
     assert.ok(findPlaceholderTrailer("git commit -m 'fix: x\n\nAssisted-by: PI (MODEL)'"));
     assert.ok(findPlaceholderTrailer("git commit -F - <<'EOF'\nfix: x\n\nAssisted-by: PI ($PI_MODEL)\nEOF"));
+    assert.equal(findPlaceholderTrailer("git commit -m 'fix: name the constant (MODEL)'"), null);
     assert.equal(findPlaceholderTrailer('echo "Assisted-by: PI (MODEL)" > /tmp/x'), null);
   });
 
-  it("interpolates and shell-quotes refusal hints for -F files, custom trailer names, and opaque commits (#1145)", async () => {
-    const hooks = new Map<string, Function>();
-    registerEnforcement({
-      on: (name: string, handler: Function) => { hooks.set(name, handler); },
-      registerTool: () => {},
-      registerCommand: () => {},
-      getAllTools: () => [],
-    } as any);
-    const gitEnv = isolatedGitEnv({
-      GIT_AUTHOR_NAME: "test",
-      GIT_AUTHOR_EMAIL: "test@example.com",
-      GIT_COMMITTER_NAME: "test",
-      GIT_COMMITTER_EMAIL: "test@example.com",
-      GIT_CEILING_DIRECTORIES: undefined,
-    });
-    process.env.PI_AGENT_NAME = "git-expert";
-    process.env.PI_SUBAGENT_CHILD = "1";
-    process.env.PI_MODEL = "test-model";
-    delete process.env.PI_PRIMARY_MODEL;
-
-    const cwd = makeTempDir("commit-trailer-refusal-");
-    execFileSync("git", ["init", "-q", "-b", "main"], { cwd, env: gitEnv });
-    writeFileSync(join(cwd, "a.txt"), "1\n");
-    execFileSync("git", ["add", "a.txt"], { cwd, env: gitEnv });
-    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd, env: gitEnv });
-    execFileSync("git", ["checkout", "-q", "-b", "feat/issue-1145"], { cwd, env: gitEnv });
-    mkdirSync(join(cwd, ".pi"), { recursive: true });
-    const globalFile = join(cwd, "global-settings.json");
-    writeFileSync(globalFile, "{}");
-    setGlobalSettingsPath(globalFile);
-    writeFileSync(join(cwd, ".pi", "pi-config-settings.json"), JSON.stringify({ commit_trailer: "Assisted-by", review_loop_enforcement: false }));
-    clearSettingsCache();
-
-    const runCommit = (command: string) =>
-      hooks.get("tool_call")!(
-        { type: "tool_call", toolName: "bash", input: { command } },
-        { cwd, model: { id: "test-model", provider: "openai" }, hasUI: false },
-      );
-
-    const msgFile = join(cwd, "my commit msg.txt");
-    writeFileSync(msgFile, "fix: missing trailer\n");
-    const fileRes = await runCommit(`git commit -F "${msgFile}"`);
-    assert.equal(fileRes?.block, true);
-    assert.ok(fileRes.reason.includes("Assisted-by: PI (%s)") && fileRes.reason.includes('"$PI_MODEL"'));
-    assert.ok(fileRes.reason.includes(`>> '${msgFile}'`));
-    assert.ok(!fileRes.reason.includes("trailerName") && !fileRes.reason.includes("fileMessage") && !fileRes.reason.includes('"+'));
-
-    writeFileSync(join(cwd, ".pi", "pi-config-settings.json"), JSON.stringify({ commit_trailer: "Signed-by", review_loop_enforcement: false }));
-    clearSettingsCache();
-    const customRes = await runCommit(`git commit -F "${msgFile}"`);
-    assert.equal(customRes?.block, true);
-    assert.ok(customRes.reason.includes("Signed-by: PI (%s)") && customRes.reason.includes(`>> '${msgFile}'`));
-
-    const opaqueRes = await runCommit("git commit -m $MSG");
-    assert.equal(opaqueRes?.block, true);
-    assert.ok(opaqueRes.reason.includes("Signed-by: PI (%s)") && !opaqueRes.reason.includes("trailerName"));
-  });
 });
 
 // ── Dangerous command allowlist, scopes, explanations & pure helpers (#949, #1073) ──
