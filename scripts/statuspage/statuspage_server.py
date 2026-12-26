@@ -356,10 +356,9 @@ def _network_mount_state(mount: Any) -> str:
     return "transient_error" if mount.fstype == "autofs" else "network_unavailable"
 
 
-def _log_unread_mount(action: str, path: Path, mount: Any) -> None:
-    """The caller reports an idle automount (once), so only a real network mount is a warning here."""
+def _log_unread_mount(action: str, path: Path, mount: Any, level: int = logging.WARNING) -> None:
     log.log(
-        logging.DEBUG if mount.fstype == "autofs" else logging.WARNING,
+        level,
         "network_mount_unavailable action=%s path=%s mountpoint=%s fstype=%s source=%s",
         action,
         path,
@@ -373,8 +372,11 @@ def _classify_repo_root(repo_dir: Path) -> str:
     """Classify a registered git root as ``valid``, ``stale``, ``network_unavailable``, or ``transient_error``."""
     mount = _unavailable_network_mount(repo_dir)
     if mount is not None:
-        _log_unread_mount("skip_classify", repo_dir, mount)
-        return _network_mount_state(mount)
+        state = _network_mount_state(mount)
+        # The caller keeps a repo with a transient error, and reports it once.
+        level = logging.DEBUG if state == "transient_error" else logging.WARNING
+        _log_unread_mount("skip_classify", repo_dir, mount, level)
+        return state
     try:
         st = os.stat(repo_dir)
     except (FileNotFoundError, NotADirectoryError):
@@ -1961,18 +1963,19 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
             kept: list[RepoTarget] = []
             pruned_slugs: list[str] = []
             pruned_paths: list[str] = []
+            unreadable: set[Path] = set()
             for target in self.targets:
                 state = _classify_repo_root(target.repo_path)
                 if state in ("stale", "network_unavailable"):
                     pruned_slugs.append(target.slug)
                     pruned_paths.append(str(target.repo_path))
                 else:
-                    if state != "transient_error":
-                        self.unreadable_repos.discard(target.repo_path)
-                    elif target.repo_path not in self.unreadable_repos:
-                        self.unreadable_repos.add(target.repo_path)
-                        log.warning("skipping_prune_transient_error slug=%s path=%s", target.slug, target.repo_path)
+                    if state == "transient_error":
+                        unreadable.add(target.repo_path)
+                        if target.repo_path not in self.unreadable_repos:
+                            log.warning("skipping_prune_transient_error slug=%s path=%s", target.slug, target.repo_path)
                     kept.append(target)
+            self.unreadable_repos = unreadable
             if not pruned_slugs:
                 return []
             self.targets = kept
