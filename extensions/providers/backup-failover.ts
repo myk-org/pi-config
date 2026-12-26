@@ -7,9 +7,13 @@
  * (HTTP 408/429/5xx, rate limits, quota/overload, connection/timeout failures)
  * that occur BEFORE any assistant content or tool call starts streaming.
  *
+ * With `auto_resume_after_limit`, a plan that is used up (`plan-limits:reached`) is handled too, also
+ * in the middle of the work: the next backup model goes on until the limit resets. Without a usable
+ * backup model the session waits for the reset (`limit-wait.ts`).
+ *
  * Safety invariants:
- * - Zero behavior change when `backup_model_failover_enabled` is `false`.
- * - Never retries mid-stream (once any text/thinking/toolCall output started).
+ * - Zero behavior change when both settings are `false`.
+ * - Never retries mid-stream (once any text/thinking/toolCall output started), except at a plan limit.
  * - Never fails over on genuine context-window overflow (delegates to compaction).
  * - Filters backup candidates by registry availability (auth-configured), image
  *   input capability (when context contains images), and `< 90%` context-window fit.
@@ -19,7 +23,7 @@
 
 import type { Model } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createLogger, type Logger } from "../shared/logger.js";
 import {
   assistantMessageHasOutput,
@@ -28,6 +32,7 @@ import {
   JOB_MODEL_FALLBACK_ENV,
   parseProviderModelSpec,
 } from "../shared/model-fallback.js";
+import { isPlanLimitError, PLAN_LIMIT_REACHED_EVENT, type PlanLimitReached } from "../shared/plan-limits.js";
 import { getSetting } from "../orchestrator/project-settings.js";
 import {
   clampSavedThinkingLevel,
@@ -36,6 +41,7 @@ import {
   type RuntimeModel,
   type SavedThinkingLevel,
 } from "./last-thinking-level.js";
+import { clockTime, createLimitWait, nextAttemptAt } from "./limit-wait.js";
 
 export { assistantMessageHasOutput, isGenuineContextOverflowError, parseProviderModelSpec };
 
@@ -524,6 +530,8 @@ export function selectBackupModel(
 
 export interface BackupFailoverConfig {
   enabled: boolean;
+  /** Go on after a plan limit: on a backup model, or after the reset. */
+  autoResume?: boolean;
   backupModels: string[];
   /** Minutes on backup before auto-returning to primary (`0` = sticky, default `10`). */
   cooldownMinutes?: number;
@@ -539,8 +547,8 @@ export interface RegisterBackupFailoverOptions {
 }
 
 export interface BackupFailoverHandle {
-  /** Reset per-run and per-session failover state (called on session_start / session_shutdown). */
-  reset: () => void;
+  /** Reset per-run and per-session failover state: with `start` on session_start, without on session_shutdown. */
+  reset: (start?: { reason: string; ctx: ExtensionContext }) => void;
   /** Observe model_select events to clear sticky/cooldown return state on explicit user model switches. */
   onModelSelect: (event: { model?: { provider?: unknown; id?: unknown }; source?: unknown }) => void;
 }
@@ -554,11 +562,12 @@ function normalizeCooldownMinutes(raw: unknown): number {
 
 function readFailoverConfig(cwd: string): BackupFailoverConfig {
   const enabled = getSetting(cwd, "backup_model_failover_enabled") === true;
-  if (!enabled) return { enabled: false, backupModels: [], cooldownMinutes: DEFAULT_FAILOVER_COOLDOWN_MINUTES };
+  const autoResume = getSetting(cwd, "auto_resume_after_limit") === true;
+  if (!enabled && !autoResume) return { enabled, autoResume, backupModels: [], cooldownMinutes: DEFAULT_FAILOVER_COOLDOWN_MINUTES };
   const rawModels = getSetting(cwd, "backup_models");
   const backupModels = Array.isArray(rawModels) ? rawModels : [];
   const cooldownMinutes = normalizeCooldownMinutes(getSetting(cwd, "backup_model_failover_cooldown_minutes"));
-  return { enabled, backupModels, cooldownMinutes };
+  return { enabled, autoResume, backupModels, cooldownMinutes };
 }
 
 interface ActiveFailoverState {
@@ -567,6 +576,20 @@ interface ActiveFailoverState {
   primaryThinkingLevel: SavedThinkingLevel;
   backupSpec: string;
   switchedAtMs: number;
+  /** Set when a plan limit caused the switch: the primary model is used again after this time. */
+  returnAtMs?: number;
+}
+
+/** Session entry with what is still to do after a plan limit, so that a reload does not lose it. */
+const LIMIT_STATE_ENTRY = "plan-limit-state";
+interface LimitState {
+  resumeAt?: number;
+  back?: ActiveFailoverState;
+}
+
+function readLimitState(ctx: ExtensionContext): LimitState {
+  const entries = ctx.sessionManager.getBranch().filter((entry) => entry.type === "custom" && entry.customType === LIMIT_STATE_ENTRY);
+  return (entries.at(-1) as { data?: LimitState } | undefined)?.data ?? {};
 }
 
 /**
@@ -594,15 +617,56 @@ export function registerBackupModelFailover(
   let activeFailover: ActiveFailoverState | undefined;
   let internalModelSwitchInFlight = false;
 
+  /** The plan that ran out during this run. */
+  let limit: PlanLimitReached | undefined;
+  /** When the ended run continues. */
+  let resumeAt: number | undefined;
+  /** Attempts in a row that ended at the limit. */
+  let limitFailures = 0;
+  let savedState = "{}";
+  const wait = createLimitWait(pi, (cwd) => getConfig(cwd).autoResume === true, now);
+
   const resetRunState = () => {
     runHadOutputOrToolEffect = false;
     triedModels.clear();
+    limit = undefined;
+    resumeAt = undefined;
   };
 
-  const resetSessionState = () => {
+  const saveLimitState = () => {
+    const state: LimitState = { resumeAt: wait.at, back: activeFailover?.returnAtMs === undefined ? undefined : activeFailover };
+    const text = JSON.stringify(state);
+    if (text === savedState) return;
+    savedState = text;
+    pi.appendEntry(LIMIT_STATE_ENTRY, state);
+  };
+
+  const resetSessionState = (start?: { reason: string; ctx: ExtensionContext }) => {
     resetRunState();
     activeFailover = undefined;
     internalModelSwitchInFlight = false;
+    limitFailures = 0;
+    wait.cancel();
+    savedState = "{}";
+    if (!start) {
+      stopListening?.();
+      return;
+    }
+    // A new session starts clean, and a fork must not do the same work a second time.
+    if (start.reason === "new" || start.reason === "fork" || getConfig(start.ctx.cwd ?? process.cwd()).autoResume !== true) return;
+    const state = readLimitState(start.ctx);
+    savedState = JSON.stringify(state);
+    const { model } = start.ctx;
+    if (state.back && model && `${String(model.provider)}/${model.id}` === state.back.backupSpec) activeFailover = state.back;
+    // Opening an old session must not start work by itself.
+    if (state.resumeAt !== undefined && (state.resumeAt > now() || start.reason === "reload")) wait.start(start.ctx, state.resumeAt);
+  };
+
+  /** Without a usable backup model, the run continues after the reset. A `pi -p` ends instead. */
+  const waitForReset = (ctx: ExtensionContext) => {
+    if (!limit || ctx.mode === "print" || ctx.mode === "json") return;
+    resumeAt = nextAttemptAt([limit.resetsAt, activeFailover?.returnAtMs], limitFailures++, now());
+    if (ctx.hasUI) ctx.ui.notify(`Usage limit reached. The work continues at ${clockTime(resumeAt, now())}. Send a message to go on sooner, or choose another model.`, "warning");
   };
 
   const applyThinkingWithoutSave = (
@@ -633,17 +697,21 @@ export function registerBackupModelFailover(
 
   log.debug("backup-failover: registering lifecycle handlers");
 
+  const stopListening = pi.events?.on?.(PLAN_LIMIT_REACHED_EVENT, (payload) => {
+    limit = payload as PlanLimitReached;
+  });
+
   pi.on("before_agent_start", async (event, ctx) => {
     resetRunState();
+    wait.cancel();
 
     if (!activeFailover) return;
+    const { returnAtMs } = activeFailover;
 
     const cwd = typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : process.cwd();
     const config = getConfig(cwd);
-    if (!config.enabled) return;
-
     const cooldownMinutes = normalizeCooldownMinutes(config.cooldownMinutes);
-    if (cooldownMinutes <= 0) return;
+    if (returnAtMs === undefined && (!config.enabled || cooldownMinutes <= 0)) return;
 
     const currentSpec = ctx?.model?.provider && ctx?.model?.id
       ? `${String(ctx.model.provider)}/${ctx.model.id}`
@@ -660,7 +728,7 @@ export function registerBackupModelFailover(
 
     const elapsedMs = now() - activeFailover.switchedAtMs;
     const cooldownMs = cooldownMinutes * 60_000;
-    if (elapsedMs < cooldownMs) return;
+    if (returnAtMs === undefined ? elapsedMs < cooldownMs : now() < returnAtMs) return;
 
     const { primaryModel, primarySpec, primaryThinkingLevel, backupSpec } = activeFailover;
     const resolvedPrimary = resolveAvailableCandidate(
@@ -783,7 +851,7 @@ export function registerBackupModelFailover(
 
     if (ctx?.hasUI && typeof ctx?.ui?.notify === "function") {
       ctx.ui.notify(
-        `Backup-model cooldown (${cooldownMinutes}m) elapsed — returning to primary model ${primarySpec} (thinking: ${clampedThinking})`,
+        `${returnAtMs === undefined ? `Backup-model cooldown (${cooldownMinutes}m) elapsed` : "The usage limit has reset"} — returning to primary model ${primarySpec} (thinking: ${clampedThinking})`,
         "info",
       );
     }
@@ -809,11 +877,14 @@ export function registerBackupModelFailover(
   pi.on("agent_before_settle", async (event, ctx) => {
     const cwd = typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : process.cwd();
     const config = getConfig(cwd);
-    if (!config.enabled || config.backupModels.length === 0) {
+    resumeAt = undefined;
+    if (event?.outcome !== "error") {
       return undefined;
     }
 
-    if (event?.outcome !== "error") {
+    const atLimit = config.autoResume === true && limit !== undefined;
+    // A backup model that stands in for a used-up plan is itself replaced when it fails.
+    if (!config.enabled && !atLimit && activeFailover?.returnAtMs === undefined) {
       return undefined;
     }
 
@@ -822,7 +893,8 @@ export function registerBackupModelFailover(
       return undefined;
     }
 
-    const lastProjected = contextEntries[contextEntries.length - 1] as {
+    // Entries without a message, such as the session name, can follow the failed answer.
+    const lastProjected = contextEntries.filter((entry) => entry.messages.length > 0).at(-1) as {
       sourceEntry?: { id?: unknown };
       messages?: unknown[];
     } | undefined;
@@ -836,7 +908,8 @@ export function registerBackupModelFailover(
       return undefined;
     }
 
-    const hadOutput = runHadOutputOrToolEffect || assistantMessageHasOutput(failedMsg);
+    const planLimit = atLimit && failedMsg.provider === limit!.provider && isPlanLimitError(failedMsg.errorMessage);
+    const hadOutput = !planLimit && (runHadOutputOrToolEffect || assistantMessageHasOutput(failedMsg));
     const currentModel = ctx?.model
       ? { provider: String(ctx.model.provider), id: ctx.model.id }
       : typeof failedMsg.provider === "string" && typeof failedMsg.model === "string"
@@ -897,7 +970,7 @@ export function registerBackupModelFailover(
       );
 
       if (!selection.ok) {
-        return undefined;
+        break;
       }
 
       triedModels.add(selection.spec);
@@ -933,6 +1006,7 @@ export function registerBackupModelFailover(
       // Record original primary model so cooldown auto-return restores the user's
       // true primary even across chained backup1 -> backup2 failovers.
       const prevSpec = currentModel ? `${currentModel.provider}/${currentModel.id}` : "primary model";
+      const returnAtMs = planLimit ? nextAttemptAt([limit!.resetsAt], 0, now()) : undefined;
       if (activeFailover) {
         activeFailover = {
           ...activeFailover,
@@ -946,12 +1020,16 @@ export function registerBackupModelFailover(
           primaryThinkingLevel: isThinkingLevel(requestedThinking) ? requestedThinking : "off",
           backupSpec: selection.spec,
           switchedAtMs: now(),
+          returnAtMs,
         };
       }
+      limit = undefined;
 
       if (ctx?.hasUI && typeof ctx?.ui?.notify === "function") {
         ctx.ui.notify(
-          `Primary model ${prevSpec} failed before streaming — failing over to ${selection.spec} (thinking: ${selection.thinkingLevel})`,
+          activeFailover?.returnAtMs === undefined
+            ? `Primary model ${prevSpec} failed before streaming — failing over to ${selection.spec} (thinking: ${selection.thinkingLevel})`
+            : `Usage limit of ${prevSpec} reached — going on with ${selection.spec} until ${clockTime(activeFailover.returnAtMs, now())}`,
           "warning",
         );
       }
@@ -962,17 +1040,27 @@ export function registerBackupModelFailover(
       };
     }
 
+    if (planLimit) waitForReset(ctx);
     return undefined;
   });
 
-  pi.on("agent_settled", () => {
+  pi.on("agent_settled", (_event, ctx) => {
+    if (resumeAt === undefined) limitFailures = 0;
+    else wait.start(ctx, resumeAt);
     resetRunState();
+    saveLimitState();
   });
 
   return {
     reset: resetSessionState,
     onModelSelect: (event) => {
-      if (internalModelSwitchInFlight || !activeFailover) return;
+      if (internalModelSwitchInFlight) return;
+      const waited = wait.at !== undefined;
+      wait.cancel();
+      if (!activeFailover) {
+        if (waited) saveLimitState();
+        return;
+      }
       const selectedSpec = event?.model?.provider && event?.model?.id
         ? `${String(event.model.provider)}/${String(event.model.id)}`
         : undefined;
@@ -983,6 +1071,7 @@ export function registerBackupModelFailover(
         previousBackup: activeFailover.backupSpec,
       });
       activeFailover = undefined;
+      if (waited) saveLimitState();
     },
   };
 }

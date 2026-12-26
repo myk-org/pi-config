@@ -29,6 +29,23 @@ export const PLAN_LIMITS_REPORT_EVENT = "plan.limits_report";
 /** Hub to peer: `{ limits: PlanLimits | null }`. */
 export const PLAN_LIMITS_EVENT = "plan.limits";
 
+/** On `pi.events`, before the answer fails because the plan is used up. */
+export const PLAN_LIMIT_REACHED_EVENT = "plan-limits:reached";
+export interface PlanLimitReached {
+  provider: string;
+  /** Epoch ms. Undefined when the plan does not say. */
+  resetsAt?: number;
+}
+
+/** The error text of an answer that failed because the plan is used up. */
+export function planLimitError(detail: string): string {
+  return `Usage limit reached: ${detail}`;
+}
+
+export function isPlanLimitError(message: unknown): boolean {
+  return typeof message === "string" && message.startsWith(planLimitError(""));
+}
+
 const LABELS: Record<PlanLimitName, { short: string; long: string }> = {
   five_hour: { short: "5h", long: "5-hour limit" },
   seven_day: { short: "week", long: "Weekly limit" },

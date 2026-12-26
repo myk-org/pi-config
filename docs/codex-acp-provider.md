@@ -62,6 +62,8 @@ These rules can change. Read OpenAI's pages before you rely on this. For shared,
 
 While a session uses a `codex-acp` model, the TUI status line and the PiDash InfoBar show how much of your plan is used, for example `Codex 5h 12% · week 3%`. Hover over it (TUI) or click it (PiDash) to see when each limit resets. The colour changes from 80%.
 
+To go on by itself when the plan is used up, turn on [`auto_resume_after_limit`](configuration.html#auto_resume_after_limit).
+
 The values come with every answer. While a `codex-acp` session is connected, `pi-ws-server` also asks the `codex` on its machine every 5 minutes, so the value includes what you use elsewhere. This sends no prompt and uses no tokens. Sessions share a value only when they are signed in with the same account.
 
 ## Podman peers

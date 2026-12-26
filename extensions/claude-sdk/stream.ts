@@ -22,7 +22,8 @@ import type {
 	Usage,
 } from "@earendil-works/pi-ai";
 import { ClaudeConversation, type ConversationSettings } from "./conversation.js";
-import type { PlanLimitWindows } from "../shared/plan-limits.js";
+import { planLimitError } from "../shared/plan-limits.js";
+import type { PlanLimitsReporter } from "../shared/plan-limits-reporter.js";
 import { continuation, fingerprint } from "../shared/live-transcript.js";
 import { createLogger } from "../shared/logger.js";
 import { windowsFromEvent } from "./limits.js";
@@ -35,8 +36,8 @@ type StreamEvent = SDKPartialAssistantMessage["event"];
 type Outcome = { reason: "stop" | "length" | "toolUse" } | { reason: "error" | "aborted"; message: string };
 type OpenBlock = { index: number; block: TextContent | ThinkingContent | ToolCall; args?: ToolCallArgumentsStream };
 
-/** Receives the plan limits that came with an answer, the account they belong to, and when they came. */
-export type LimitsListener = (windows: PlanLimitWindows, account: string | undefined, at: number) => void;
+/** Hears the plan limits that came with an answer, and that the plan is used up. */
+export type LimitsListener = Pick<PlanLimitsReporter, "update" | "reached">;
 
 /** Claude's prompt cache lives for an hour, so an idle process is of no use after that. */
 const IDLE_MS = 65 * 60 * 1000;
@@ -58,7 +59,7 @@ function describeError(kind: string | undefined, text: string): string {
 		case "oauth_org_not_allowed":
 			return `${text || "Claude rejected the login."} Run "claude auth login" in a terminal, then /reload. If you set CLAUDE_CODE_OAUTH_TOKEN, it is used instead of the login: create a new one with "claude setup-token" and start Pi again with it.`;
 		case "rate_limit":
-			return text || "The usage limit of your Claude plan is reached.";
+			return text || "Claude has too many requests.";
 		default:
 			return text || `Claude failed${kind ? ` (${kind})` : ""}.`;
 	}
@@ -76,7 +77,7 @@ class ResponseBuilder {
 	readonly #model: Model<Api>;
 	readonly #options: SimpleStreamOptions | undefined;
 	readonly #conversation: ClaudeConversation;
-	readonly #onLimits: LimitsListener;
+	readonly #limits: LimitsListener;
 	readonly #open = new Map<number, OpenBlock>();
 	#earlier = emptyUsage();
 	#current = emptyUsage();
@@ -84,6 +85,8 @@ class ResponseBuilder {
 	#stopReason: string | null | undefined;
 	#errorKind: string | undefined;
 	#errorText = "";
+	/** Set when Claude refuses requests until the plan's limit resets. */
+	#rejected: { resetsAt: number | undefined } | undefined;
 
 	constructor(
 		stream: AssistantMessageEventStream,
@@ -91,9 +94,9 @@ class ResponseBuilder {
 		options: SimpleStreamOptions | undefined,
 		conversation: ClaudeConversation,
 		output: AssistantMessage,
-		onLimits: LimitsListener,
+		limits: LimitsListener,
 	) {
-		this.#onLimits = onLimits;
+		this.#limits = limits;
 		this.#stream = stream;
 		this.#model = model;
 		this.#options = options;
@@ -118,10 +121,12 @@ class ResponseBuilder {
 			return undefined;
 		}
 		if (message.type === "rate_limit_event") {
+			const { status, resetsAt } = message.rate_limit_info;
+			this.#rejected = status === "rejected" ? { resetsAt: resetsAt === undefined ? undefined : resetsAt * 1000 } : undefined;
 			const windows = windowsFromEvent(message.rate_limit_info);
 			// Not awaited: the answer does not wait for this.
 			const at = Date.now();
-			if (windows) void this.#conversation.account().then((account) => this.#onLimits(windows, account, at));
+			if (windows) void this.#conversation.account().then((account) => this.#limits.update(windows, account, at));
 			return undefined;
 		}
 		if (message.type !== "result") return undefined;
@@ -129,7 +134,13 @@ class ResponseBuilder {
 		this.#closeBlocks();
 		if (message.subtype !== "success" || message.is_error) {
 			const text = message.subtype === "success" ? message.result : message.errors.filter((line) => !line.startsWith("[ede_diagnostic]")).join("\n");
-			return { reason: "error", message: describeError(this.#errorKind, this.#errorText || text) };
+			const detail = this.#errorText || text;
+			// The same error kind also stands for a moment with too many requests, which has nothing to do with the plan.
+			if (this.#errorKind === "rate_limit" && (this.#rejected || /\bhit your\b.*\blimit\b/i.test(detail))) {
+				this.#limits.reached(this.#rejected?.resetsAt);
+				return { reason: "error", message: planLimitError(detail || "the limit of your Claude plan is used up.") };
+			}
+			return { reason: "error", message: describeError(this.#errorKind, detail) };
 		}
 		if (this.#stopReason === "refusal") return { reason: "error", message: "Claude declined to answer this request." };
 		// A message that arrived too late for this turn is answered in the next one.
@@ -296,11 +307,11 @@ export class ClaudeSessions {
 	readonly #all = new Set<ClaudeConversation>();
 	readonly #loadRuntime: () => Promise<Runtime>;
 	readonly #options: Options;
-	readonly #onLimits: LimitsListener;
+	readonly #limits: LimitsListener;
 	#idleTimer: NodeJS.Timeout | undefined;
 
-	constructor(loadRuntime: () => Promise<Runtime>, options: Options, onLimits: LimitsListener = () => {}) {
-		this.#onLimits = onLimits;
+	constructor(loadRuntime: () => Promise<Runtime>, options: Options, limits: LimitsListener = { update() {}, reached() {} }) {
+		this.#limits = limits;
 		this.#loadRuntime = loadRuntime;
 		this.#options = options;
 	}
@@ -392,7 +403,7 @@ export class ClaudeSessions {
 			signal?.throwIfAborted();
 		}
 
-		const builder = new ResponseBuilder(stream, model, options, conversation, output, this.#onLimits);
+		const builder = new ResponseBuilder(stream, model, options, conversation, output, this.#limits);
 		const outcome = await new Promise<Outcome>((resolve, reject) => {
 			const onAbort = () => resolve({ reason: "aborted", message: "Request was aborted" });
 			signal?.addEventListener("abort", onAbort, { once: true });

@@ -59,6 +59,7 @@ export const SLOTS = {
   trail:      "4b-trail",
   review:     "5-review",
   planLimits: "6-plan-limits",
+  limitWait:  "6b-limit-wait",
   statuspage: "9b-statuspage",
 } as const;
 
@@ -308,6 +309,7 @@ export const LINE1_STATUS_KEYS: ReadonlySet<string> = new Set([
   SLOTS.trail,
   SLOTS.review,
   SLOTS.planLimits,
+  SLOTS.limitWait,
   "7-podman-peer",
 ]);
 

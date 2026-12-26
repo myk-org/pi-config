@@ -432,6 +432,13 @@
     "max": 1440,
     "group": "Provider"
   },
+  "auto_resume_after_limit": {
+    "description": "When a claude-sdk or codex-acp plan reaches its usage limit: go on with the first usable model of backup_models and return after the reset, or without one wait for the reset and continue the work",
+    "type": "bool",
+    "env": "PI_AUTO_RESUME_AFTER_LIMIT",
+    "default": false,
+    "group": "Provider"
+  },
   "job_first_response_timeout_seconds": {
     "description": "Seconds an agent or internal operation waits for the first output of its model before it starts again on the next model (rest of its tier, then with backup_model_failover_enabled the main session model and backup_models) (0 = wait for the provider timeout)",
     "type": "int",

@@ -19,7 +19,7 @@ import { createPlanLimitsReporter } from "../shared/plan-limits-reporter.js";
 import { createModelCache, type Env, type ModelCache, PlanProvider } from "../shared/plan-provider.js";
 import { AppServer, type Connect, connectProcess } from "./app-server.js";
 import { childEnvironment, findCodex, loginMarker, signInHint } from "./environment.js";
-import { accountKey, windowsFromSnapshot } from "./limits.js";
+import { accountKey, resetOfFullWindows, windowsFromSnapshot } from "./limits.js";
 import { discover, readAccount } from "./models.js";
 import { CodexSessions } from "./stream.js";
 
@@ -83,6 +83,12 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 				server.close();
 				throw error;
 			}
+		}, async (server) => {
+			const usage = await server.request<{ rateLimits: unknown }>("account/rateLimits/read", {}).catch((error: Error) => {
+				log.warn("codex did not say when the limit resets", { error: error.message });
+				return undefined;
+			});
+			limits.reached(resetOfFullWindows(usage?.rateLimits));
 		});
 		const provider = new PlanProvider(pi, {
 			id: PROVIDER,

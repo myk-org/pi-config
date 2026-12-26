@@ -26,6 +26,13 @@ export function windowsFromSnapshot(snapshot: unknown): PlanLimitWindows | undef
 	}));
 }
 
+/** When a plan that is used up works again. Undefined when no window is full, such as with a limit of a single model. */
+export function resetOfFullWindows(snapshot: unknown): number | undefined {
+	const { primary, secondary } = (snapshot ?? {}) as Record<string, any>;
+	const resets = [primary, secondary].flatMap((window) => (window?.usedPercent >= 100 && typeof window.resetsAt === "number" ? [window.resetsAt * 1000] : []));
+	return resets.length > 0 ? Math.max(...resets) : undefined;
+}
+
 /** Asks Codex without a prompt. */
 export async function readCodexUsage(connect: Connect, signal?: AbortSignal): Promise<PlanUsage | undefined> {
 	const server = await AppServer.open(connect, signal);

@@ -97,6 +97,7 @@ export function createFakeClaude(replies: Reply[], models: ModelInfo[] = MODELS)
 
     /** Returns false when the turn ended early. */
     const say = async (reply: Reply): Promise<boolean> => {
+      if (reply.limits) emit({ type: "rate_limit_event", rate_limit_info: reply.limits });
       if (reply.crashes) {
         end(new Error(reply.crashes));
         return false;
@@ -107,7 +108,6 @@ export function createFakeClaude(replies: Reply[], models: ModelInfo[] = MODELS)
         return false;
       }
       event({ type: "message_start", message: { id: `msg_${randomUUID()}`, model: options.model, usage: { ...USAGE, ...reply.usage } } });
-      if (reply.limits) emit({ type: "rate_limit_event", rate_limit_info: reply.limits });
       let index = 0;
       const block = (start: unknown, delta: unknown) => {
         event({ type: "content_block_start", index, content_block: start });

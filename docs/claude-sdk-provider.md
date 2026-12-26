@@ -52,6 +52,8 @@ Use `claude-sdk` with one of these ids wherever a setting takes a provider/model
 
 While a session uses a `claude-sdk` model, the TUI status line and the PiDash InfoBar show how much of your plan is used, for example `Claude 5h 4% · week 0%`. Hover over it (TUI) or click it (PiDash) to see when each limit resets. The colour changes from 80%. [`codex-acp`](codex-acp-provider.html#plan-limits) shows the limits of a ChatGPT plan in the same place. A value disappears when its limit resets.
 
+To go on by itself when the plan is used up, turn on [`auto_resume_after_limit`](configuration.html#auto_resume_after_limit).
+
 `pi-ws-server` keeps the newest value from two sources:
 
 - **Every Claude answer** carries the limits. This works with the login and with a token.

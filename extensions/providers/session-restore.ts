@@ -12,7 +12,7 @@
 
 import type { Model } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import {
@@ -38,7 +38,7 @@ export type SessionRestoreOptions = {
   /** CLI argv scanned for --model/--provider/--models/--thinking overrides. */
   argv?: string[];
   /** Optional hook invoked on session_start and session_shutdown to reset sibling extension state. */
-  onSessionReset?: () => void;
+  onSessionReset?: (start?: { reason: string; ctx: ExtensionContext }) => void;
   /** Optional hook invoked on model_select to notify sibling extension state without adding a second listener. */
   onModelSelect?: (event: { model?: { provider?: unknown; id?: unknown }; source?: unknown }) => void;
 };
@@ -318,7 +318,7 @@ export function registerSessionRestore(
     cancelPendingRestore("session_start");
     suppressedEvents.length = 0;
     activeTransientModels.length = 0;
-    opts.onSessionReset?.();
+    opts.onSessionReset?.({ reason, ctx });
 
     activeModelKey = modelThinkingKey(ctx?.model);
     preserveCliLevel = hasExplicitThinkingArg(opts.argv ?? process.argv);

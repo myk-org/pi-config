@@ -557,6 +557,30 @@ export PI_BACKUP_MODELS="anthropic/claude-sonnet-4-5,google/gemini-2.5-pro"
 export PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES=10
 ```
 
+### `auto_resume_after_limit`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `auto_resume_after_limit` | boolean | `false` | `PI_AUTO_RESUME_AFTER_LIMIT` | Goes on by itself when the plan behind a `claude-sdk` or `codex-acp` model reaches its usage limit. | See below. Other providers are not affected. |
+
+What happens at the limit:
+
+- **With a usable model in `backup_models`:** the session goes on with it at once, also in the middle of the work, and returns to your model with the first message after the reset. This does not need `backup_model_failover_enabled`.
+- **Without one:** the session waits. The status line shows `⏸ continues 15:05`, and after the reset the session continues the work. If the backup models reach a limit too, it waits for the first one to reset.
+
+A new message, choosing another model, or turning the setting off ends the waiting. It also goes on after `/reload` and when you open the session again before the time has come. The session must be open to continue. `pi -p` and subagents never wait.
+
+```json
+{
+  "auto_resume_after_limit": true,
+  "backup_models": ["google/gemini-2.5-pro"]
+}
+```
+
+```bash
+export PI_AUTO_RESUME_AFTER_LIMIT=true
+```
+
 ### `job_first_response_timeout_seconds`
 
 | Parameter | Type | Default | Environment variable | Description | Effect |

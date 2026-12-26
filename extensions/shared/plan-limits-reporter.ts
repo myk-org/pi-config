@@ -1,12 +1,23 @@
 /** How a provider that uses a plan tells the hub its limits. */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { PLAN_LIMIT_NAMES, PLAN_LIMITS_REPORT_EVENT, type PlanLimitName, type PlanLimitWindow, type PlanLimitWindows, type PlanName } from "./plan-limits.js";
+import {
+	PLAN_LIMIT_NAMES,
+	PLAN_LIMIT_REACHED_EVENT,
+	type PlanLimitName,
+	type PlanLimitReached,
+	PLAN_LIMITS_REPORT_EVENT,
+	type PlanLimitWindow,
+	type PlanLimitWindows,
+	type PlanName,
+} from "./plan-limits.js";
 
 export interface PlanLimitsReporter {
 	/** The limits that came with an answer. */
 	update(windows: PlanLimitWindows, account: string | undefined, at: number): void;
 	/** Who is signed in. Another account has other limits. */
 	setAccount(account: string | undefined): void;
+	/** The plan is used up. Called before the answer ends with the error. */
+	reached(resetsAt: number | undefined): void;
 }
 
 /** Reports when the limits, the account or the model change, and whenever the hub has to hear it again. */
@@ -57,6 +68,9 @@ export function createPlanLimitsReporter(pi: ExtensionAPI, plan: PlanName, provi
 			if (next === account) return;
 			setAccount(next, Date.now());
 			report();
+		},
+		reached(resetsAt) {
+			pi.events.emit(PLAN_LIMIT_REACHED_EVENT, { provider, resetsAt } satisfies PlanLimitReached);
 		},
 	};
 }
