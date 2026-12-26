@@ -212,8 +212,8 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
   // `session.model` carries the model ID; the discovered list carries the
   // display name. Resolve the name so a long id never becomes the label
   // (reconnect and session-switch paths only have the id). When only an id is
-  // known, drop the provider prefix — "rits/deepseek-ai/DeepSeek-V4.1-Flash"
-  // truncates to "rits/dee…" in a narrow slot while the leaf name stays legible.
+  // known, drop the provider prefix — "vendor/deepseek-ai/DeepSeek-V4.1-Flash"
+  // truncates to "vendor/dee…" in a narrow slot while the leaf name stays legible.
   const displayModel = sessionModel
     ? models.find((m) => m.id === sessionModel)?.name || sessionModel.split("/").filter(Boolean).pop() || sessionModel
     : "—";

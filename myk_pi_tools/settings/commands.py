@@ -191,11 +191,11 @@ def _migrate_legacy_settings(settings_dir: Path, scope: str = "project") -> None
     - legacy unparseable -> refuse: nothing written, nothing renamed.
     - legacy tracked     -> refuse, PROJECT scope only: laundering a clone's tracked file into an
                             untracked `.json` would hand it the trust the project settings root
-                            withholds. A dotfiles-managed global `~/.pi` still migrates.
+                            withholds. The global `~/.pi` still migrates.
     - legacy a symlink   -> refuse: copying through it would import a file from elsewhere.
     - dir a symlink      -> refuse, PROJECT scope only: a project `.pi` pointing into a directory
-                            outside the checkout would have us read, publish and rename there. A
-                            dotfiles-managed global `~/.pi` is exactly that layout on purpose.
+                            outside the checkout would have us read, publish and rename there.
+                            The global `~/.pi` may be a link: its owner made it.
     """
     if scope == "project" and settings_dir.is_symlink():
         _warn_legacy_once("dir_symlink", "settings_legacy_jsonc_dir_symlink_refused", settings_dir)

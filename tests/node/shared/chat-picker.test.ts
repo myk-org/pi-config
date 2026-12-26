@@ -18,28 +18,28 @@ import {
 
 const entries: PickerEntry[] = [
   { id: "google/gemini-4", label: "Gemini 4", group: "google" },
-  { id: "EnMaaS/deepseek", label: "DeepSeek V4.1 Flash", group: "EnMaaS", current: true },
-  { id: "EnMaaS/glm", label: "GLM 5.3", group: "EnMaaS" },
+  { id: "example-provider/deepseek", label: "DeepSeek V4.1 Flash", group: "example-provider", current: true },
+  { id: "example-provider/glm", label: "GLM 5.3", group: "example-provider" },
   { id: "openai/gpt-6", label: "GPT-6", group: "openai" },
 ];
 
 describe("picker ordering", () => {
   it("puts the preferred group first and keeps the rest alphabetical", () => {
-    const ordered = orderPickerEntries(entries, "EnMaaS");
+    const ordered = orderPickerEntries(entries, "example-provider");
     assert.deepEqual(ordered.map((entry) => entry.id), [
-      "EnMaaS/deepseek", "EnMaaS/glm", "google/gemini-4", "openai/gpt-6",
+      "example-provider/deepseek", "example-provider/glm", "google/gemini-4", "openai/gpt-6",
     ]);
   });
 
   it("falls back to plain grouping when no preference is given", () => {
     const ordered = orderPickerEntries(entries);
-    assert.deepEqual(ordered.map((entry) => entry.group), ["EnMaaS", "EnMaaS", "google", "openai"]);
+    assert.deepEqual(ordered.map((entry) => entry.group), ["example-provider", "example-provider", "google", "openai"]);
   });
 
   it("keeps the original order inside a group (stable)", () => {
-    const ordered = orderPickerEntries(entries, "EnMaaS");
-    assert.equal(ordered[0].id, "EnMaaS/deepseek");
-    assert.equal(ordered[1].id, "EnMaaS/glm");
+    const ordered = orderPickerEntries(entries, "example-provider");
+    assert.equal(ordered[0].id, "example-provider/deepseek");
+    assert.equal(ordered[1].id, "example-provider/glm");
   });
 });
 
@@ -68,7 +68,7 @@ describe("picker paging", () => {
   });
 
   it("marks the current entry", () => {
-    const page = buildPickerPage(entries, 1, { preferGroup: "EnMaaS" });
+    const page = buildPickerPage(entries, 1, { preferGroup: "example-provider" });
     const current = page.items.find((entry) => entry.current);
     assert.ok(current);
     assert.match(pickerLabel(current!), /^✓ /);
@@ -77,9 +77,9 @@ describe("picker paging", () => {
 
 describe("models to picker entries", () => {
   it("derives the group from the id when no provider is given", () => {
-    const [entry] = entriesFromModels([{ id: "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017" }]);
-    assert.equal(entry.group, "rits/deepseek-ai");
-    assert.equal(entry.label, "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017");
+    const [entry] = entriesFromModels([{ id: "vendor/deepseek-ai/DeepSeek-V4.1-Flash-1017" }]);
+    assert.equal(entry.group, "vendor/deepseek-ai");
+    assert.equal(entry.label, "vendor/deepseek-ai/DeepSeek-V4.1-Flash-1017");
   });
 
   it("prefers the model name and the explicit provider", () => {
@@ -142,13 +142,13 @@ describe("displayed order is the answering order", () => {
   // exactly the class of bug the whole picker exists to avoid.
   const shuffled: PickerEntry[] = [
     { id: "google/g", label: "Gemini", group: "google" },
-    { id: "EnMaaS/d", label: "DeepSeek", group: "EnMaaS", current: true },
+    { id: "example-provider/d", label: "DeepSeek", group: "example-provider", current: true },
     { id: "openai/o", label: "GPT", group: "openai" },
-    { id: "EnMaaS/z", label: "GLM", group: "EnMaaS" },
+    { id: "example-provider/z", label: "GLM", group: "example-provider" },
   ];
 
   it("resolves an option index to the model that was displayed", () => {
-    const ordered = orderPickerEntries(shuffled, "EnMaaS");
+    const ordered = orderPickerEntries(shuffled, "example-provider");
     for (let page = 1; page <= pickerPageCount(ordered.length); page++) {
       const built = slicePickerPage(ordered, page);
       built.items.forEach((shown, index) => {
@@ -160,16 +160,16 @@ describe("displayed order is the answering order", () => {
   });
 
   it("does not reorder when a page is re-sliced", () => {
-    const ordered = orderPickerEntries(shuffled, "EnMaaS");
+    const ordered = orderPickerEntries(shuffled, "example-provider");
     const first = slicePickerPage(ordered, 1);
     const again = slicePickerPage(ordered, 1);
     assert.deepEqual(again.items.map((e) => e.id), first.items.map((e) => e.id));
-    assert.equal(first.items[0].id, "EnMaaS/d", "the current provider still leads");
+    assert.equal(first.items[0].id, "example-provider/d", "the current provider still leads");
   });
 
   it("keeps buildPickerPage equivalent to order-then-slice", () => {
-    const viaParts = slicePickerPage(orderPickerEntries(shuffled, "EnMaaS"), 2);
-    const viaOne = buildPickerPage(shuffled, 2, { preferGroup: "EnMaaS" });
+    const viaParts = slicePickerPage(orderPickerEntries(shuffled, "example-provider"), 2);
+    const viaOne = buildPickerPage(shuffled, 2, { preferGroup: "example-provider" });
     assert.deepEqual(viaOne, viaParts);
   });
 });

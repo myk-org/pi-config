@@ -69,7 +69,7 @@ bypass it; a legacy file that git tracks or that is a symlink is never migrated,
 could otherwise ship a tracked `.jsonc` and have it laundered into the untracked `.json` that
 `projectSettingsTrust` accepts. That tracked-file refusal applies to the project scope only: a
 home directory cannot be attacked by a repo shipping a file, and refusing there would break a
-dotfiles-managed `~/.pi`. The migration logs paths only, never values.
+linked `~/.pi`. The migration logs paths only, never values.
 
 See [Configuration & Settings](configuration.html) for the full resolution walkthrough.
 

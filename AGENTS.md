@@ -103,6 +103,8 @@ flow, `warn` recoverable issues, `error` failures) — use `createLogger`, never
   internals/telemetry/architecture in `docs/`) or changing enforcement logic.
 - **Never (do this instead):**
   - Never `git add .`, `--no-verify`, force push, or commit to `main`/protected branches — stage explicit file paths, fix hooks, and work on an issue branch.
+  - Never build for one person's setup. This is a product for many users: no assumption about how a machine is arranged, which tools, projects,
+    models or providers it has, in code, comments, docs, tests, or messages. Pi's folder is `~/.pi`; whether it is a link does not matter.
   - Never put personal data (real names of people, home paths, machine or host names, LAN addresses, private projects) in code, tests, docs,
     commits, issues, or PRs — use `dev`, `/home/dev/project`, `build-host`, `host.example.com`, `192.0.2.10`, `example-org/example-repo`.
   - Never hand-edit generated `docs/*.html` or run `pi-docsite` in PRs — edit `docs/*.md` and let `.github/workflows/docs.yml` build on `main`.

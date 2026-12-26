@@ -297,7 +297,7 @@ describe("settings_set tool (#1473)", () => {
 
     // JSON-encoded strings accepted for structured keys
     const structured: Array<[string, unknown]> = [
-      ["agent_overrides", { "docs-fetcher": { provider: "EnMaaS", model: "m1" } }],
+      ["agent_overrides", { "docs-fetcher": { provider: "example-provider", model: "m1" } }],
       ["tool_permissions", { bash: "ask", fetch_content: { "github.com": "allow" } }],
       ["statuspage_required_checks", ["tox", "pre-commit.ci - pr"]],
     ];
@@ -471,7 +471,7 @@ describe("settings_set tool (#1473)", () => {
     };
 
     const [p1, p2] = await Promise.all([
-      tool.execute("f1", { action: "set", key: "internal_operations_provider", scope: "project", value: "EnMaaS" }, undefined, undefined, ctx),
+      tool.execute("f1", { action: "set", key: "internal_operations_provider", scope: "project", value: "example-provider" }, undefined, undefined, ctx),
       tool.execute("f2", { action: "set", key: "internal_operations_model", scope: "project", value: "m-next" }, undefined, undefined, ctx),
     ]);
     assert.equal(p1.isError, undefined);

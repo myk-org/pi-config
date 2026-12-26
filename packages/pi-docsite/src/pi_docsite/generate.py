@@ -136,8 +136,7 @@ def _install_skill(target: str, docs_dir: Path, home: Path | None = None) -> lis
         except ValueError as exc:
             raise ValueError(f"Refusing to write skill outside {resolved_root}: {resolved_parent}") from exc
     else:
-        # User home targets (~/.pi, ~/.claude, ~/.agents, etc.) are routinely symlinked
-        # by dotfiles managers (e.g., ~/.pi -> ~/dotfiles/.pi). Allow symlinked parent
+        # User home targets (~/.pi, ~/.claude, ~/.agents, etc.) can be links. Allow symlinked parent
         # directories while still refusing to overwrite a symlinked SKILL.md leaf file.
         if dest.is_symlink():
             raise ValueError(f"Refusing to overwrite symlink: {dest}")
@@ -151,7 +150,7 @@ def _install_skill(target: str, docs_dir: Path, home: Path | None = None) -> lis
     # Atomic write via sibling temp file + os.replace so interrupted writes never
     # truncate an existing valid SKILL.md. Targeting final_dest inside resolved_parent
     # guarantees tmp_path and target share the same directory and filesystem even
-    # when a dotfiles symlink crosses mounts.
+    # when a link crosses mounts.
     fd, tmp_name = tempfile.mkstemp(prefix=".SKILL.md.", suffix=".tmp", dir=resolved_parent)
     tmp_path = Path(tmp_name)
     try:
