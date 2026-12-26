@@ -1,5 +1,17 @@
 # Changelog
 
+## [8.20.0] - 2026-12-26
+
+- **Scripts Of Your Own Skills** — Pi no longer asks before `bash <script>` when the script is in a
+  global skill, or in a project skill that Git does not track. Scripts committed in a repository
+  still need approval (#2318).
+- **Screenshots** — With `outside_cwd_access: "deny"` agents can read, but not change, the screenshots
+  in `~/.agent-browser/tmp/` (#2317).
+- **Peers Leave No Containers Behind** — On a busy disk a stopped Podman peer could stay in the state
+  "Removing". `podman rm -f <name>` removes such old ones (#2316).
+- **No Agent Router** — It asked the decision model on every `subagent` call and only logged the
+  answer (#2315).
+
 ## [8.19.0] - 2026-12-26
 
 - **Optional Service** — `/pi-service on` keeps the hub, PiDash and the Status Page running without an
