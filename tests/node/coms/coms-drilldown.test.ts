@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { backTarget, buildDrilldownRows, buildPeerInfoRow, itemIdLabel, sectionCountLabel, sectionEnterMode } from "../../../extensions/coms/coms-drilldown.js";
+import { backTarget, buildDrilldownRows, buildPeerInfoRow, itemIdLabel, sectionEnterMode } from "../../../extensions/coms/coms-drilldown.js";
 import type { DescribeResult } from "../../../extensions/coms/coms-describe.js";
 import { formatTaskRowLine } from "../../../extensions/pitasks/tasks-view.js";
 
@@ -66,8 +66,6 @@ describe("coms drilldown projection, sanitization, identity & navigation (#1084)
     assert.equal(new Map(buildPeerInfoRow({ name: "n", project: "p", busy: false, workload: { agents: 0, tasks: 0, crons: 0 } }).items[0].detail).get("Workload"), "none active");
     assert.equal(new Map(buildPeerInfoRow({ name: "n", project: "p", busy: false }).items[0].detail).get("Workload"), "unknown");
 
-    assert.equal(sectionCountLabel([info]), "");
-    assert.equal(sectionCountLabel([info, ...rows]), "3 sections");
     assert.equal(sectionEnterMode(info.items), "detail");
     assert.equal(sectionEnterMode(rows[1].items), "list");
     assert.deepEqual(backTarget({ level: "items", peer: "w", section: "tasks" }), { level: "sections", peer: "w" });

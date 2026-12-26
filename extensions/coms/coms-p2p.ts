@@ -42,6 +42,7 @@ import * as crypto from "node:crypto";
 import { getRemoteHubConfig, getSetting } from "../orchestrator/project-settings.js";
 import { resolvePiAgentDir } from "../shared/pi-agent-dir.js";
 import { createLogger } from "../shared/logger.js";
+import { detailRow, stateMark, stateWord } from "../shared/tui-frame.js";
 import { setLogFilePrefix } from "../shared/file-logger.js";
 import {
 	createWsHubClient,
@@ -59,7 +60,7 @@ import {
 	setWsHubSupervisionSession,
 	type RegistryEntry,
 } from "./coms-registry.js";
-import { isPeerBusy, isPeerSandboxed, peerRuntimeIcon } from "./coms-registry-core.js";
+import { isPeerBusy, isPeerSandboxed, peerRuntimeIcon, projectDisplayName } from "./coms-registry-core.js";
 import { isUserMessageDuringInbound, computeMixedTurn } from "./mixed-turn.js";
 import { buildQueuePreview, clearLocalQueue, type QueueRecoveryItem, type QueueRecoveryPreview } from "./queue-recovery.js";
 import { collectWorkload, openBlockers, renderWorkloadPart, toDescribeDetail, type ActiveWorkload, type PeerWorkloadCounts, type WorkloadTask } from "./coms-workload.js";
@@ -4669,10 +4670,10 @@ export function createComsPeerRuntime(
 		const startBridgeKey = resolveComsRecoverySessionKey(ctx, piSessionId);
 		subscribeMalformedRecoveryAborted(startBridgeKey);
 		try {
-			ctx.ui.setStatus("coms", `📡 ${name}@${project}`);
+			ctx.ui.setStatus("coms", `📡 ${name}@${projectDisplayName(project)}`);
 			installPoolWidget(ctx);
 			ctx.ui.notify(
-				`📡 coms ready · ${name}@${project} · ${project} pool`,
+				`📡 coms ready · you are "${name}" in ${projectDisplayName(project)}`,
 				"info",
 			);
 		} catch {
@@ -7514,28 +7515,26 @@ Do not respond to this message.`;
 		await openListDetailOverlay(ctx, {
 			emptyMessage: "No queued coms messages.",
 			listSpec: {
-				title: "Coms Queue",
-				countLabel: (items) => `${items.length} message${items.length === 1 ? "" : "s"}`,
-				borderTitle: (items) => {
-					const processing = items.filter(i => i.status === "processing").length;
-					return `queue · ${processing} processing / ${items.length}`;
-				},
-				footerHints: "↑↓/jk select · Space multi-select · Enter view · x kill · Esc back",
+				title: "Waiting messages",
+				summary: (items) => `${items.filter(i => i.status === "processing").length} in progress · ${items.length} total`,
+				footerHints: "Enter details · x kill · Space select · Esc back",
 				listItems: listLocalInboundQueue,
 				rowParts: (item, theme) => {
-					const shortId = item.msg_id.length > 8 ? item.msg_id.slice(-8) : item.msg_id;
-					const preview = item.prompt.length > 40 ? `${item.prompt.slice(0, 40)}…` : item.prompt;
-					const statusColor = item.status === "processing" ? "warning" : "dim";
+					const state = item.status === "processing" ? "running" : "waiting";
 					return {
-						glyph: item.status === "processing" ? theme.fg("warning", "■") : theme.fg("dim", "○"),
+						glyph: stateMark(theme, state),
 						title: item.sender_name,
-						idLabel: theme.fg("dim", shortId),
+						idLabel: "",
 						rightParts: [
-							theme.fg("dim", preview),
-							theme.fg(statusColor, item.status),
+							theme.fg("dim", item.prompt.replace(/\s+/g, " ").slice(0, 40)),
+							stateWord(theme, state, state === "running" ? "in progress" : "waiting"),
 						],
 					};
 				},
+				rowTooltip: (item, theme) => ({
+					title: `From ${item.sender_name}`,
+					lines: [detailRow(theme, "Id", item.msg_id), "", ...item.prompt.split("\n")],
+				}),
 				selectable: true,
 				onX: (item) => { void killLocalInboundQueueItem(item.id); },
 				onXSelected: (items) => {
@@ -7549,7 +7548,7 @@ Do not respond to this message.`;
 				return new OverlayScrollDetail(tui, theme, {
 					followTail: false,
 					emptyBody: "(no prompt)",
-					footerHints: "↑↓/jk scroll · x kill · Esc back",
+					footerHints: "↑↓ scroll · x kill · Esc back",
 					onX: () => {
 						void killLocalInboundQueueItem(item.id);
 						return true;

@@ -14,19 +14,16 @@ import {
   Key,
   matchesKey,
   truncateToWidth,
-  visibleWidth,
 } from "@earendil-works/pi-tui";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createLogger } from "../shared/logger.js";
+import { bodyRowsFor, type FrameOptions, maxBodyRows, renderFrame } from "../shared/tui-frame.js";
 import { formatAsyncRetryOrErrorEvent } from "../shared/pidash-transcript-reducer.js";
 import {
-  borderSegment,
   DEFAULT_NOTICE_MS,
   matchesOverlayKey,
   normalizeOverlayKey,
-  padAnsi,
-  wrapFooterHints,
   type OverlayNotice,
   type OverlayNoticeLevel,
   type OverlayNotify,
@@ -168,15 +165,9 @@ export function formatActivityTabBar(
   activeTab: OverlayActivityTab,
   theme: Pick<Theme, "fg" | "bold">,
 ): string {
-  const roster =
-    activeTab === "roster"
-      ? theme.fg("accent", theme.bold("[1] Roster"))
-      : theme.fg("muted", "1 Roster");
-  const activity =
-    activeTab === "activity"
-      ? theme.fg("accent", theme.bold("[2] Activity"))
-      : theme.fg("muted", "2 Activity");
-  return `${roster}  ${activity}`;
+  const tab = (key: string, label: string, isActive: boolean) =>
+    isActive ? theme.fg("accent", theme.bold(`${key} ${label}`)) : theme.fg("dim", `${key} ${label}`);
+  return `${tab("1", "List", activeTab === "roster")}  ${tab("2", "Activity", activeTab === "activity")}`;
 }
 
 /** Plain-text single-line representation for headless / non-UI fallback output. */
@@ -507,6 +498,7 @@ export class OverlayActivityView implements Component {
   private selectedIndex = 0;
   private closed = false;
   private cachedEvents: ActivityEvent[] = [];
+  private bodyRows = 0;
   private cachedWidth: number | undefined;
   private cachedLines: string[] | undefined;
   private notice: OverlayNotice | undefined;
@@ -815,79 +807,27 @@ export class OverlayActivityView implements Component {
       width,
     });
 
-    const rows = this.tui.terminal.rows || 30;
-    const innerWidth = Math.max(0, width - 2);
     const compact = width < 72;
-    const footer = compact
-      ? "1 Roster · f filter · / search · Space follow · Enter open · Esc close"
-      : "1 Roster · 2 Activity · ↑↓/jk scroll · f filter (All|Errors|Tools|Messages) · / search · Space follow · Enter detail · Esc close";
-    const footerLines = wrapFooterHints(footer, width, {
-      indent: "  ",
-      continuationIndent: "  ",
-      style: (s) => theme.fg("dim", s),
-    });
-    const extraChrome = (this.notice ? 1 : 0) + (this.searchMode || this.search ? 1 : 0);
-    const bodyHeight = Math.max(5, rows - (4 + footerLines.length + extraChrome));
-    const lines: string[] = [];
-
-    const titleLeft = `${theme.fg("accent", theme.bold(this.spec.title))}  ${formatActivityTabBar("activity", theme)}`;
-    const countRight = theme.fg(
-      "muted",
-      events.length === allEvents.length
-        ? `${events.length} event${events.length === 1 ? "" : "s"}`
-        : `${events.length}/${allEvents.length} events`,
-    );
-    const headerPad = Math.max(1, width - visibleWidth(titleLeft) - visibleWidth(countRight) - 4);
-    lines.push(
-      truncateToWidth(`  ${titleLeft}${" ".repeat(headerPad)}${countRight}  `, width),
-    );
-
-    const borderTitle = [
-      `activity`,
-      `filter: ${activityFilterLabel(this.filter)}`,
-      this.following ? "follow: ON" : "follow: PAUSED",
-      ...(this.search ? [`/${sanitizeActivityText(this.search, 24)}`] : []),
-    ].join(" · ");
-    lines.push(
-      theme.fg("border", "╭") +
-        borderSegment(theme, innerWidth, borderTitle) +
-        theme.fg("border", "╮"),
-    );
-
-    const divider = theme.fg("border", "│");
-    const rowLines = this.renderRows(events, innerWidth, bodyHeight, compact);
-    for (let i = 0; i < bodyHeight; i++) {
-      lines.push(divider + padAnsi(rowLines[i] ?? "", innerWidth) + divider);
-    }
-
-    lines.push(
-      theme.fg("border", "╰") +
-        theme.fg("border", "─".repeat(innerWidth)) +
-        theme.fg("border", "╯"),
-    );
-
-    if (this.searchMode || this.search) {
-      const prompt = this.searchMode
-        ? theme.fg("accent", `  / ${this.search}▌`) + theme.fg("dim", "  (Enter confirm · Esc clear)")
-        : theme.fg("muted", `  / ${this.search}`) + theme.fg("dim", "  (press / to edit, Esc in search to clear)");
-      lines.push(truncateToWidth(prompt, width));
-    }
-
-    if (this.notice) {
-      const color = this.notice.level === "error"
-        ? "error"
-        : this.notice.level === "warning"
-          ? "warning"
-          : "accent";
-      const prefix = this.notice.level === "error"
-        ? "✖"
-        : this.notice.level === "warning"
-          ? "⚠"
-          : "ℹ";
-      lines.push(truncateToWidth(theme.fg(color, `  ${prefix} ${this.notice.message}`), width));
-    }
-
-    lines.push(...footerLines);
+    const searchLine = this.searchMode
+      ? theme.fg("accent", `/ ${this.search}▌`) + theme.fg("dim", "  Enter keeps it, Esc clears it")
+      : this.search ? theme.fg("muted", `/ ${this.search}`) : "";
+    const noticeLine = this.notice
+      ? theme.fg(this.notice.level === "error" ? "error" : this.notice.level === "warning" ? "warning" : "accent", this.notice.message)
+      : "";
+    const frame: FrameOptions = {
+      title: `${theme.fg("accent", theme.bold(this.spec.title))}  ${formatActivityTabBar("activity", theme)}`,
+      summary: [
+        ...(this.filter === "all" ? [] : [`only ${activityFilterLabel(this.filter)}`]),
+        ...(this.following ? [] : ["paused"]),
+        events.length === allEvents.length ? `${events.length} events` : `${events.length} of ${allEvents.length} events`,
+      ].join(" · "),
+      hints: `Enter details · f filter · / search · Space ${this.following ? "pause" : "follow"} · 1 list · Esc close`,
+      ...(noticeLine || searchLine ? { notice: noticeLine || searchLine } : {}),
+    };
+    const maxRows = maxBodyRows(theme, width, this.tui.terminal.rows || 30, frame);
+    const bodyRows = bodyRowsFor(events.length, maxRows, this.bodyRows);
+    this.bodyRows = bodyRows;
+    const lines = renderFrame(theme, width, this.renderRows(events, width - 2, bodyRows, compact), [], bodyRows, frame);
 
     this.cachedLines = lines;
     this.cachedWidth = width;

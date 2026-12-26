@@ -191,7 +191,7 @@ Session-scoped tasks survive `/reload` inside the running process but are delete
 - **Async job does not start:** Confirm you asked for it in the background (`async: true`) and that you ended your turn — Pi delivers results automatically and does not expect a polling loop. Agents declared async-only force `async: true` and refuse sync chain mode.
 - **You want the result to update a task automatically:** Pass a numeric `taskId` from the task tools. It is optional; when set, the finished job marks that task `completed` for you.
 - **You want live output but nothing appears:** Use `/async` from a TUI session. The fullscreen overlay is the supported live-view interface. A sync row has no output pane — everything it printed is already in your transcript.
-- **The footer counts an agent you cannot find in `/async`:** A sync agent registers for exactly as long as its child process lives. A count that does not fall back to `0` means a child is still alive — open `/async`, find the `sync` row and press `x` to abort it.
+- **The footer counts an agent you cannot find in `/async`:** A sync agent registers for exactly as long as its child process lives. A count that does not go away means a child is still alive — open `/async`, find the `sync` row and press `x` to abort it.
 - **A cron task seems stuck or outdated:** Open `/cron` to inspect, edit, pause, or delete it, or ask Pi to update it in place with `cron_manage` (`edit`, `pause`, `resume`).
 - **You want browser-based monitoring instead of terminal overlays:** See [Using the Web Dashboard](using-the-web-dashboard.html) for details.
 

@@ -31,7 +31,7 @@ export function taskAssigneeTag(task: { assignee?: string }): string {
 }
 
 export function taskStatusGlyph(status: string): string {
-	return status === "completed" ? "✔" : status === "in_progress" ? "◼" : "◻";
+	return status === "completed" ? "✓" : status === "in_progress" ? "●" : "○";
 }
 
 /** The only fields a row needs — a coms peer's task report has no store record. */
@@ -61,14 +61,18 @@ export function toTaskRowView(task: TaskRowSource, get?: (id: string) => TaskRow
 	};
 }
 
-/** Row order for every surface: status group, then the owner's tasks, then id. */
+/** Row order for every surface: running, ready, blocked, done; then the owner's tasks, then id. */
 export function sortTaskRows<T extends TaskRowSource>(tasks: readonly T[]): T[] {
 	log.debug("tasks_rows_sorted", { count: tasks.length });
-	const statusRank = (status: string): number =>
-		status === "pending" ? 0 : status === "in_progress" ? 1 : 2;
+	const byId = new Map(tasks.map((task) => [task.id, task]));
+	const statusRank = (task: TaskRowSource): number => {
+		if (task.status === "in_progress") return 0;
+		if (task.status !== "pending") return 3;
+		return openTaskBlockers(task, (id) => byId.get(id)).length > 0 ? 2 : 1;
+	};
 	return [...tasks].sort(
 		(a, b) =>
-			statusRank(a.status) - statusRank(b.status) ||
+			statusRank(a) - statusRank(b) ||
 			taskAssigneeRank(a) - taskAssigneeRank(b) ||
 			Number(a.id) - Number(b.id),
 	);
@@ -94,13 +98,12 @@ export function formatTaskRowLine(task: TaskRowSource, get?: (id: string) => Tas
 export function taskDetailRows(task: Task, get?: (id: string) => TaskRowSource | undefined): Array<[string, string]> {
 	const blockers = get ? openTaskBlockers(task, get) : task.blockedBy;
 	const rows: Array<[string, string]> = [
-		["Subject", task.subject],
-		["Status", task.status],
+		["Status", task.status.replace("_", " ")],
 		...(task.completedBy ? [["Completed by", task.completedBy] as [string, string]] : []),
 		...(task.completionNote ? [["Outcome", task.completionNote] as [string, string]] : []),
-		["Owner", task.owner || "—"],
-		["Blocked by", blockers.length > 0 ? blockers.map((id) => `#${id}`).join(", ") : "—"],
-		["Description", task.description || "—"],
+		["For", task.assignee === "user" ? "you" : `the agent${task.owner ? ` (${task.owner})` : ""}`],
+		...(blockers.length > 0 ? [["Waits for", blockers.map((id) => `#${id}`).join(", ")] as [string, string]] : []),
+		...(task.description && task.description !== task.subject ? [["Description", task.description] as [string, string]] : []),
 		["Created", new Date(task.createdAt).toLocaleString()],
 		["Updated", new Date(task.updatedAt).toLocaleString()],
 	];

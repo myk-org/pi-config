@@ -299,13 +299,13 @@ describe("pause across replicas (#1089)", () => {
     assert.equal(lastSlot(), "<muted>⏰ 2 crons</muted>");
 
     assert.deepEqual(cron.togglePaused("persist:job"), { ok: true, paused: true });
-    assert.equal(lastSlot(), "<muted>⏰ 1 · </muted><warning>⏸ 1</warning>");
+    assert.equal(lastSlot(), "<muted>⏰ 1 cron, </muted><warning>1 paused</warning>");
 
     assert.deepEqual(cron.togglePaused("persist:job-2"), { ok: true, paused: true });
-    assert.equal(lastSlot(), "<warning>⏸ 2 crons</warning>");
+    assert.equal(lastSlot(), "<warning>⏸ 2 crons paused</warning>");
 
     assert.deepEqual(cron.togglePaused("persist:job"), { ok: true, paused: false });
-    assert.equal(lastSlot(), "<muted>⏰ 1 · </muted><warning>⏸ 1</warning>");
+    assert.equal(lastSlot(), "<muted>⏰ 1 cron, </muted><warning>1 paused</warning>");
   });
 });
 

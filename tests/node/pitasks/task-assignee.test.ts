@@ -121,8 +121,8 @@ describe("the [you] / [llm] tag has one definition (#1090)", () => {
 		assert.equal(taskAssigneeTag({}), "[llm]", "a record without the field is the agent's");
 		const owner = task({ id: "1", subject: "run the Discord test", assignee: "user" });
 		const agent = task({ id: "2", subject: "polish the drilldown", assignee: "llm" });
-		assert.equal(formatTaskRowLine(owner), "◻ #1 [pending] [you] run the Discord test");
-		assert.equal(formatTaskRowLine(agent), "◻ #2 [pending] [llm] polish the drilldown");
+		assert.equal(formatTaskRowLine(owner), "○ #1 [pending] [you] run the Discord test");
+		assert.equal(formatTaskRowLine(agent), "○ #2 [pending] [llm] polish the drilldown");
 	});
 
 	it("renders the assignee tag in the widget row and adds `· N yours` only when the owner has open work", () => {
@@ -153,7 +153,7 @@ describe("the owner's tasks sort first within a status group (#1090)", () => {
 	];
 
 	it("orders selectTaskRows by status group, then owner first, then id", () => {
-		assert.deepEqual(selectTaskRows(rows()).map((t) => t.id), ["3", "1", "2", "5", "4"]);
+		assert.deepEqual(selectTaskRows(rows()).map((t) => t.id), ["5", "3", "1", "2", "4"]);
 	});
 });
 
@@ -286,7 +286,7 @@ describe("d in /tasks closes the focused task (#1090)", () => {
 		const { ctx, screens } = makeTasksCtx([["f", "close"]]);
 		const { deps } = completionDeps("llm");
 		await openTasksOverlay(ctx, deps, { mine: true });
-		assert.match(screens[0], /No tasks assigned to you/);
+		assert.match(screens[0], /No tasks for you/);
 		assert.match(screens.at(-1) ?? "", /run the Discord test/);
 	});
 
@@ -359,7 +359,7 @@ describe("d in /tasks closes the focused task (#1090)", () => {
 		};
 		const { ctx, screens } = makeTasksCtx([["close"]]);
 		await openTasksOverlay(ctx, deps, { mine: true });
-		assert.match(screens[0], /#2 \[pending\] \[you\] owner row/);
+		assert.match(screens[0], /owner row #2 .*you/);
 		assert.doesNotMatch(screens[0], /agent row/, "mine hides the agent's rows");
 
 		const { ctx: toggleCtx, screens: toggleScreens } = makeTasksCtx([["f", "close"]]);
@@ -407,8 +407,8 @@ describe("d in /tasks closes the focused task (#1090)", () => {
 		await openTasksOverlay(ctx, deps);
 		assert.equal(openedCount(), 1);
 		const emptyUnfiltered = screens.at(-1) ?? "";
-		assert.match(emptyUnfiltered, /No tasks\. Press n to add\./);
-		assert.doesNotMatch(emptyUnfiltered, /assigned to you/);
+		assert.match(emptyUnfiltered, /No tasks yet\. Press n to add one\./);
+		assert.doesNotMatch(emptyUnfiltered, /for you/);
 	});
 });
 

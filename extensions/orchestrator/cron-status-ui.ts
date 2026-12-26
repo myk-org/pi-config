@@ -39,6 +39,7 @@ import {
 } from "./overlay-dashboard.js";
 import { hasInteractiveTui } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
+import { detailRow, stateMark } from "../shared/tui-frame.js";
 
 const log = createLogger("cron_status_ui");
 
@@ -460,7 +461,7 @@ function createCronDetail(
     detailCtx.tui,
     detailCtx.theme,
     {
-      footerHints: "↑↓/jk scroll · x remove · Esc back",
+      footerHints: "↑↓ scroll · x remove · Esc back",
       onX: () => {
         const current = deps.listTasks().find((x) => x.id === rowId);
         if (!current) return true;
@@ -474,7 +475,7 @@ function createCronDetail(
           ? t.fg("dim", ` · ${current.sessionLabel}`)
           : "";
         return (
-          `${t.fg("warning", "■")} ` +
+          `${stateMark(t, current.paused ? "off" : "running")} ` +
           t.fg(
             "accent",
             t.bold(`#${current.taskId} · ${current.description}`),
@@ -498,9 +499,6 @@ function createCronDetail(
     () => detailCtx.pop(),
   );
 }
-
-const CRON_FOOTER_HINTS =
-  "Space select · n add · e edit · p pause · t persist · x delete · f scope · Enter view · Esc close";
 
 /**
  * Open fullscreen cron list. Keeps list, detail, add/edit forms, and delete confirmations
@@ -528,38 +526,44 @@ export async function openCronStatusOverlay(
 
   const listSpec: OverlayListSpec<string, CronStatusTaskView> = {
     title: deps.title ?? "Cron tasks",
-    countLabel: (tasks) =>
-      `${tasks.length} task${tasks.length === 1 ? "" : "s"}`,
-    borderTitle:
-      deps.borderTitle ??
-      ((tasks) => `scheduled · ${tasks.length} · ${scopeFilter}`),
+    summary: deps.borderTitle ?? ((tasks) => {
+      const paused = tasks.filter((task) => task.paused).length;
+      return `${tasks.length - paused} active${paused > 0 ? ` · ${paused} paused` : ""} · ${scopeFilter === "all" ? "all" : `only ${scopeFilter}`}`;
+    }),
     emptyBody: () =>
       scopeFilter === "all"
-        ? "No scheduled tasks. Press n to add."
+        ? "No scheduled tasks yet. Press n to add one."
         : `No ${scopeFilter} cron tasks. Press f to switch scope or n to add.`,
-    footerHints: CRON_FOOTER_HINTS,
+    footerHints: (task) => [
+      ...(task ? [`p ${task.paused ? "resume" : "pause"}`, "e edit", "t persist", "x delete", "Space select", "Enter details"] : []),
+      "n new",
+      "f scope",
+      "Esc close",
+    ].join(" · "),
     listItems: () => filterCronTasksByScope(deps.listTasks(), scopeFilter),
     rowParts: (task, theme) => {
       const now = Date.now();
       const quietBadge = formatCronQuietBadge(task);
-      const rightParts = [
-        // An active row keeps today's text; only a paused row gains a state label.
-        ...(task.paused ? [theme.fg("warning", cronStateLabel(task))] : []),
-        ...(quietBadge ? [theme.fg("dim", quietBadge)] : []),
-        theme.fg("muted", formatCronSchedule(task)),
-        theme.fg("dim", formatLastRunLabel(task, now)),
-        theme.fg("muted", formatNextRunLabel(task, now)),
-      ];
-      if (task.sessionLabel) {
-        rightParts.unshift(theme.fg("dim", task.sessionLabel));
-      }
       return {
-        glyph: theme.fg("warning", "■"),
+        glyph: stateMark(theme, task.paused ? "off" : "running"),
         title: task.description,
         idLabel: theme.fg("dim", `#${task.taskId}`),
-        rightParts,
+        rightParts: [
+          task.sessionLabel ? theme.fg("dim", task.sessionLabel) : "",
+          quietBadge ? theme.fg("dim", quietBadge) : "",
+          theme.fg("muted", formatCronSchedule(task)),
+          theme.fg("dim", formatLastRunLabel(task, now)),
+          task.paused ? theme.fg("warning", cronStateLabel(task)) : theme.fg("muted", formatNextRunLabel(task, now)),
+        ],
       };
     },
+    rowTooltip: (task, theme) => ({
+      title: task.description,
+      lines: [
+        ...cronDetailRows(task).map(([label, value]) => detailRow(theme, label, value)),
+        ...(task.task ? ["", theme.fg("muted", "Prompt"), task.task] : []),
+      ],
+    }),
     onKey: (key, task, selected, notify, viewCtx) => {
       if (matchesOverlayKey(key, "f")) {
         scopeFilter = nextCronScopeFilter(scopeFilter);

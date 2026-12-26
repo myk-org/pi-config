@@ -13,7 +13,7 @@ import { COMMAND_CRON_LIMITS, runCronPrecheck, type CronPrecheckRunner } from ".
 import { formatCronSchedule, formatCronStatusSlot, cronStateLabel, toCronStatusTaskView, type CronPauseResult, type CronScopeResult } from "./cron-status-format.js";
 import { parseModelOverride } from "./parse-model-override.js";
 import { openCronStatusOverlay } from "./cron-status-ui.js";
-import { clearSlotTooltip, setSlot, setSlotTooltip } from "./status-bar.js";
+import { clearSlot, clearSlotTooltip, setSlot, setSlotTooltip } from "./status-bar.js";
 import { hasInteractiveTui, isBrowserDispatch, isHeadlessChildSession } from "../shared/live-ctx.js";
 import { acquireLeaderLock, applyCronRunOutcomeUpdate, assertPrecheckSupported, hasCronWork, durableCronSupported, isCronNoopOutput, isLeaderLockCurrent, isPrecheckUnchanged, normalizePrecheck, validatePrecheckFields, type CronPrecheckState, mutateDurableCronStore, readDurableCronStore, readDurableCronStoreOutcome, recordDurableCronRunOutcome, refreshLeaderLock, releaseLeaderLock, setDurableCronPaused, validateDurableCronTask, type CronLockOwner, type CronRunOutcome, type CronScope, type DurableCronTask } from "./cron-store.js";
 
@@ -295,7 +295,11 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any, options: { 
   }
   const stores = () => ctx ? [{ scope: "project" as const, file: projectStore(ctx.cwd) }] : [];
   function updateStatus() {
-    try { if (ctx?.hasUI) setSlot("crons", formatCronStatusSlot([...tasks.values()], ctx.ui.theme), ctx); } catch {}
+    try {
+      const text = ctx?.hasUI ? formatCronStatusSlot([...tasks.values()], ctx.ui.theme) : undefined;
+      if (text) setSlot("crons", text, ctx);
+      else if (text === "") clearSlot("crons", ctx);
+    } catch {}
     pi.events.emit("pidash:cron-status", { count: tasks.size, tasks: [...tasks.values()].map(t => ({ id: qualifyCronId(t), scope: t.scope, description: t.description, schedule: formatCronSchedule(t), lastRun: t.lastRun, nextRun: t.nextRun, leader: t.leader, paused: t.paused === true, quiet_on_noop: t.quiet_on_noop === true, has_precheck: t.precheck !== undefined, runCount: t.runCount, lastOutcome: t.lastOutcome })) });
   }
   setSlotTooltip("crons", (theme) => buildCronFooterTooltip([...tasks.values()], Date.now(), theme));

@@ -346,10 +346,7 @@ export function abortAllSyncAgentRuns(): number {
  */
 export function formatAgentsStatus(asyncRunning: number, syncRunning: number): string {
   const total = asyncRunning + syncRunning;
-  if (total === 0) return "💤 agents: 0";
-  if (syncRunning === 0) return `⏳ async: ${asyncRunning}`;
-  const parts: string[] = [];
-  if (asyncRunning > 0) parts.push(`${asyncRunning} async`);
-  parts.push(`${syncRunning} sync`);
-  return `⏳ agents: ${total} (${parts.join(", ")})`;
+  if (total === 0) return "";
+  const text = `⏳ ${total} agent${total === 1 ? "" : "s"}`;
+  return syncRunning > 0 && asyncRunning > 0 ? `${text} (${asyncRunning} async)` : text;
 }

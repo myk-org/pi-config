@@ -1559,7 +1559,7 @@ describe("TUI /coms-machines auto-import, manual R, and duplicate-on-add notice 
 
     assert.equal(customCalls, 1);
     assert.equal(inputCalls, 0);
-    assert.match(afterSubmit, /Remote machines \(Rex\)/);
+    assert.match(afterSubmit, /Remote machines/);
     assert.match(afterSubmit, /already exists in Rex/);
     assert.match(afterSubmit, /Studio/);
     assert.match(afterSubmit, /alice@studio\.tail1234\.ts\.net:2222/);
@@ -1590,7 +1590,7 @@ describe("TUI /coms-machines auto-import, manual R, and duplicate-on-add notice 
         importFromRex: () => new Promise(() => {}),
       },
       async (comp, renderText) => {
-        assert.match(renderText(), /Remote machines \(Rex\)/);
+        assert.match(renderText(), /Remote machines/);
         comp.handleInput?.("\x1b");
       },
     );

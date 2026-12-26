@@ -495,3 +495,8 @@ export class WsHubHttpAuthError extends Error {
     this.serverError = detail;
   }
 }
+
+/** The folder name of a project id: `home__dev__shop` is the path `/home/dev/shop` and shows as "shop". */
+export function projectDisplayName(project: string): string {
+  return project.split("__").filter(Boolean).at(-1) ?? project;
+}

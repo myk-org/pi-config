@@ -344,12 +344,12 @@ test("two sessions never share a worker dir", () => {
 });
 
 test("formatAgentsStatus — every mix", () => {
-  assert.equal(formatAgentsStatus(0, 0), "💤 agents: 0");
-  assert.equal(formatAgentsStatus(2, 0), "⏳ async: 2");
-  assert.equal(formatAgentsStatus(2, 1), "⏳ agents: 3 (2 async, 1 sync)");
-  assert.equal(formatAgentsStatus(0, 1), "⏳ agents: 1 (1 sync)");
-  assert.equal(formatAgentsStatus(0, 3), "⏳ agents: 3 (3 sync)");
-  assert.equal(formatAgentsStatus(1, 0), "⏳ async: 1");
+  assert.equal(formatAgentsStatus(0, 0), "");
+  assert.equal(formatAgentsStatus(2, 0), "⏳ 2 agents");
+  assert.equal(formatAgentsStatus(2, 1), "⏳ 3 agents (2 async)");
+  assert.equal(formatAgentsStatus(0, 1), "⏳ 1 agent");
+  assert.equal(formatAgentsStatus(0, 3), "⏳ 3 agents");
+  assert.equal(formatAgentsStatus(1, 0), "⏳ 1 agent");
 });
 
 // ── runSingleAgent: stop one row, keep the batch ──────────────────────────

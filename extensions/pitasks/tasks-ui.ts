@@ -31,19 +31,27 @@ import {
 	taskComposePrompt,
 	taskDetailRows,
 	tasksOverlayIntent,
-	toTaskRowView,
 	type TasksUiDeps,
 } from "./tasks-view.js";
 import { hasInteractiveTui } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
+import { detailRow, type RowState, stateMark, stateWord } from "../shared/tui-frame.js";
 import type { TooltipContent } from "../shared/tui-tooltip.js";
 
 const log = createLogger("pitasks");
 
-function glyphColor(status: string): "success" | "warning" | "muted" {
-	if (status === "completed") return "success";
-	if (status === "in_progress") return "warning";
-	return "muted";
+/** The state of a task in words, e.g. "waits for #2". */
+function taskState(task: Task, lookup: (id: string) => Task | undefined): { state: RowState; word: string } {
+	if (task.status === "completed") return { state: "done", word: "done" };
+	if (task.status === "in_progress") return { state: "running", word: "in progress" };
+	const blockers = openTaskBlockers(task, lookup);
+	if (blockers.length === 0) return { state: "waiting", word: "ready" };
+	return { state: "off", word: `waits for ${blockers.map((id) => `#${id}`).join(", ")}` };
+}
+
+function taskStateText(task: Task, lookup: (id: string) => Task | undefined, theme?: Theme): string {
+	const { state, word } = taskState(task, lookup);
+	return theme ? stateWord(theme, state, word) : word;
 }
 
 /** Build a full hover preview tooltip for a `/tasks` row (subject, description, blockers, owner, completionNote). */
@@ -52,64 +60,46 @@ export function buildTaskRowTooltip(
 	lookup: (id: string) => Task | undefined,
 	theme?: Theme,
 ): TooltipContent {
-	const fg = (color: Parameters<Theme["fg"]>[0], text: string): string => {
-		if (!theme) return text;
-		try { return theme.fg(color, text); } catch { return text; }
-	};
-	const lines: string[] = [];
-	lines.push(task.subject);
-
-	const assigneeLabel = task.assignee === "user" ? "you" : "llm";
-	const metaParts = [
-		`status: ${fg(glyphColor(task.status), task.status)}`,
-		`assignee: ${assigneeLabel}`,
-		`owner: ${task.owner || "unassigned"}`,
+	const lines = [
+		detailRow(theme, "Status", taskStateText(task, lookup, theme)),
+		detailRow(theme, "For", task.assignee === "user" ? "you" : `the agent${task.owner ? ` (${task.owner})` : ""}`),
 	];
-	lines.push(fg("muted", metaParts.join(" · ")));
-
 	const openBlockers = openTaskBlockers(task, lookup);
 	if (openBlockers.length > 0) {
-		const blockerStrs = openBlockers.map((id) => {
-			const ref = lookup(id);
-			if (!ref) return `#${id}`;
-			return `⛔#${id} (${ref.status})`;
-		});
-		lines.push(`${fg("warning", "Blocked by:")} ${blockerStrs.join(", ")}`);
+		lines.push(detailRow(theme, "Waits for", openBlockers.map((id) => `#${id} ${lookup(id)?.subject ?? ""}`.trim()).join(", ")));
 	}
-	if (task.blocks.length > 0) {
-		lines.push(`${fg("muted", "Blocks:")} ${task.blocks.map((id) => `#${id}`).join(", ")}`);
-	}
-	if (task.description && task.description.trim().length > 0) {
-		lines.push("");
-		lines.push(task.description.trim());
-	}
-	if (task.completionNote && task.completionNote.trim().length > 0) {
-		const byTag = task.completedBy ? ` (by ${task.completedBy})` : "";
-		lines.push("");
-		lines.push(`${fg("success", `Completion note${byTag}:`)} ${task.completionNote.trim()}`);
-	} else if (task.completedBy) {
-		lines.push(`${fg("muted", "Completed by:")} ${task.completedBy}`);
-	}
+	if (task.blocks.length > 0) lines.push(detailRow(theme, "Needed by", task.blocks.map((id) => `#${id}`).join(", ")));
+	const description = task.description?.trim() ?? "";
+	if (description && description !== task.subject) lines.push("", description);
+	const note = task.completionNote?.trim() ?? "";
+	if (note) lines.push("", detailRow(theme, "Outcome", note));
 
 	return {
-		title: `Task #${task.id} · ${task.status}`,
+		title: task.subject,
 		lines,
 		maxLines: 14,
 	};
 }
 
 function detailHeader(task: Task, theme: Theme, taskById: Map<string, Task>): string {
-	const row = toTaskRowView(task, (id) => taskById.get(id));
-	return (
-		`${theme.fg(glyphColor(task.status), row.glyph)} ` +
-		theme.fg("accent", theme.bold(row.label)) +
-		theme.fg("muted", ` · ${task.owner || "unassigned"}`) +
-		(row.blocked ? theme.fg("warning", " · ⛔ blocked") : "")
-	);
+	const { state } = taskState(task, (id) => taskById.get(id));
+	return `${stateMark(theme, state)} ${theme.fg("accent", theme.bold(task.subject))} ${theme.fg("dim", `#${task.id}`)}`;
 }
 
-const TASKS_LIST_HINTS = "Space select · x del · n add · e edit · s start · d done · u undo · f mine/all · Enter · Esc close";
-const TASKS_SELECTED_HINTS = "Space toggle · s start · d done · u undo · x del · Enter · Esc clear";
+/** Only the keys that do something for this task. */
+function taskHints(task: Task | undefined, mineOnly: boolean): string {
+	const status = task?.status;
+	return [
+		...(status === "pending" ? ["s start"] : []),
+		...(status && status !== "completed" ? ["d done"] : []),
+		...(status && status !== "pending" ? ["u reopen"] : []),
+		...(task ? ["e edit", "x delete", "Space select", "Enter details"] : []),
+		"n new",
+		mineOnly ? "f show all" : "f only mine",
+		"Esc close",
+	].join(" · ");
+}
+const TASKS_SELECTED_HINTS = "Space toggle · s start · d done · u reopen · x delete · Esc clear";
 
 /** Complete a multi-selected batch of tasks (shared by immediate LLM-only and post-note user flows). */
 function applyBulkTaskCompletion(
@@ -350,7 +340,7 @@ export async function openTasksOverlay(
 			viewCtx.tui,
 			viewCtx.theme,
 			{
-				footerHints: "↑↓/jk scroll · x delete · Esc back",
+				footerHints: "↑↓ scroll · x delete · Esc back",
 				onX: () => deps.deleteTask(taskId),
 				getHeader: (t) => {
 					const { live, byId } = snapshot();
@@ -380,17 +370,17 @@ export async function openTasksOverlay(
 				{
 					emptyBody: () =>
 						mineOnly
-							? "No tasks assigned to you. Press f for all or n to add."
-							: "No tasks. Press n to add.",
+							? "No tasks for you. Press f to show all, n to add one."
+							: "No tasks yet. Press n to add one.",
 					get title(): string {
-						return mineOnly ? "Tasks · mine" : "Tasks";
+						return mineOnly ? "My tasks" : "Tasks";
 					},
-					countLabel: (tasks) => `${tasks.length} task${tasks.length === 1 ? "" : "s"}`,
-					borderTitle: (tasks) => {
-						const doneCount = tasks.filter((t) => t.status === "completed").length;
-						return `tasks · ${doneCount} done / ${tasks.length}${mineOnly ? " · mine" : ""}`;
+					summary: (tasks) => {
+						const count = (status: string) => tasks.filter((t) => t.status === status).length;
+						const parts = [[count("in_progress"), "in progress"], [count("pending"), "open"], [count("completed"), "done"]] as const;
+						return parts.filter(([n]) => n > 0).map(([n, word]) => `${n} ${word}`).join(" · ");
 					},
-					footerHints: TASKS_LIST_HINTS,
+					footerHints: (task) => taskHints(task, mineOnly),
 					selectedFooterHints: TASKS_SELECTED_HINTS,
 					listItems: () => {
 						const allTasks = deps.listTasks();
@@ -398,12 +388,12 @@ export async function openTasksOverlay(
 						return selectTaskRows(allTasks, { mine: mineOnly });
 					},
 					rowParts: (task, t) => {
-						const row = toTaskRowView(task, (id) => taskById.get(id));
+						const { state, word } = taskState(task, (id) => taskById.get(id));
 						return {
-							glyph: t.fg(glyphColor(task.status), row.glyph),
-							title: row.label,
-							idLabel: "",
-							rightParts: row.blocked ? [t.fg("warning", "⛔ blocked")] : [],
+							glyph: stateMark(t, state),
+							title: task.subject,
+							idLabel: t.fg("dim", `#${task.id}`),
+							rightParts: [task.assignee === "user" ? t.fg("accent", "you") : "", stateWord(t, state, word)],
 						};
 					},
 					rowTooltip: (task, t) => buildTaskRowTooltip(task, (id) => taskById.get(id), t),

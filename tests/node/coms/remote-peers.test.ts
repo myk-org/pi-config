@@ -1447,7 +1447,7 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
 
     assert.equal(customCallCount, 1);
     assert.equal(inputCallCount, 0);
-    assert.match(afterSave, /Remote machines \(Rex\)/);
+    assert.match(afterSave, /Remote machines/);
     assert.match(afterSave, /maxPeers=8/);
   });
 
@@ -1515,7 +1515,7 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
       async (comp, renderText) => {
         comp.handleInput?.("x");
         const afterEmptyX = renderText();
-        assert.match(afterEmptyX, /Remote machines \(Rex\)/);
+        assert.match(afterEmptyX, /Remote machines/);
         assert.doesNotMatch(afterEmptyX, /Remove remote machine/);
         comp.handleInput?.("\x1b");
       },
@@ -1625,7 +1625,7 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
         assert.match(renderText(), /10\.0\.0\.42/);
 
         comp.handleInput?.("\x1b");
-        assert.match(renderText(), /Remote machines \(Rex\)/);
+        assert.match(renderText(), /Remote machines/);
         comp.handleInput?.("\x1b");
       },
     );
@@ -1664,7 +1664,7 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
         assert.match(renderText(), /Hub Token/);
 
         comp.handleInput?.("\x1b");
-        assert.match(renderText(), /Remote machines \(Rex\)/);
+        assert.match(renderText(), /Remote machines/);
         comp.handleInput?.("\x1b");
       },
     );
@@ -1709,7 +1709,7 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
 
         comp.handleInput?.("\x1b");
         const listAfterProbe = renderText();
-        assert.match(listAfterProbe, /Remote machines \(Rex\)/);
+        assert.match(listAfterProbe, /Remote machines/);
         assert.match(listAfterProbe, /probe:ok/);
         comp.handleInput?.("\x1b");
       },
@@ -1805,7 +1805,7 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
           { alias: "gpu-box", forceRestart: true },
         ]);
         const listAfterForce = renderText();
-        assert.match(listAfterForce, /Remote machines \(Rex\)/);
+        assert.match(listAfterForce, /Remote machines/);
         assert.match(listAfterForce, /Synced Rex on gpu-box/);
         comp.handleInput?.("\x1b");
       },

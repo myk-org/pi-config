@@ -53,19 +53,17 @@ describe("isPeerBusy & TUI/overlay/PiDash busy-agent projections (#1509)", () =>
 		assert.match(table, /planner .*idle/);
 		assert.match(new Map(buildPeerInfoRow(busyRow).items[0].detail).get("State") ?? "", /^busy/);
 
-		let title = "", busyGlyph = "", idleGlyph = "";
+		let title = "", glyphs: string[] = [];
 		await openComsPeersOverlay(fakeCommandCtx({}), {
 			listPeers: () => [busyRow, idleRow], killPeer: () => "", killAll: () => "",
 			openOverlay: async (_c: any, o: any) => {
 				const rows = o.listSpec.listItems();
-				title = o.listSpec.borderTitle(rows);
-				busyGlyph = o.listSpec.rowParts(rows[0], plainTheme).glyph;
-				idleGlyph = o.listSpec.rowParts(rows[1], plainTheme).glyph;
+				title = o.listSpec.summary(rows);
+				glyphs = rows.map((row: unknown) => o.listSpec.rowParts(row, { ...plainTheme, fg: (color: string, text: string) => `${color}${text}` }).glyph);
 			},
 		});
-		assert.match(title, /1 busy \/ 2/);
-		assert.equal(busyGlyph, "◆");
-		assert.equal(idleGlyph, "●");
+		assert.match(title, /1 busy · 1 idle/);
+		assert.deepEqual(glyphs, ["warning●", "success●"]);
 
 		const pidash = buildPidashComsPeersPayload({
 			rows: [{ project: "proj-a", name: "runner", cwd: "/repo", purpose: "w", model: "m", endpoint: "/tmp/a.sock", busy: false, queueDepth: 0, contextUsedPct: 22, workload: { agents: 1, tasks: 0, crons: 0 } }],

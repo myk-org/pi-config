@@ -148,8 +148,8 @@ an entry, `setTool()` for the current tool, `setAbort()` for the kill escalation
 `onSyncAgentRunsChanged()` for repaints. Entries are deleted when they end, so
 `listSyncAgentRuns()` is running-only.
 
-- Footer: `formatAgentsStatus(asyncRunning, syncRunning)` — `💤 agents: 0` idle,
-  `⏳ async: N` for async-only (unchanged look), `⏳ agents: T (A async, S sync)` when mixed.
+- Footer: `formatAgentsStatus(asyncRunning, syncRunning)` — nothing when idle,
+  `⏳ N agents` otherwise, and `⏳ T agents (A async)` when both kinds run.
 - `/async`: sync rows carry `mode: "sync"` and are stopped through
   `abortSyncAgentRun` (by run id, never by agent name). A sync run is also stopped by
   cancelling the parent turn. The pidash row is display-only: the browser has no sync

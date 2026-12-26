@@ -244,19 +244,13 @@ export function buildWorktreeRowParts(
           ? theme.fg("dim", dirtyText)
           : theme.fg("warning", dirtyText);
 
-  const rightParts: string[] = [];
-  if (wt.pr) {
-    rightParts.push(theme.fg("accent", hyperlink(`#${wt.pr.number}`, wt.pr.url)));
-  }
-  rightParts.push(dirtyPart);
-  if (wt.peers.length > 0) {
-    const peerLabel =
-      wt.peers.length === 1
-        ? `📡 ${wt.peers[0].name}`
-        : `📡 ${wt.peers[0].name} +${wt.peers.length - 1}`;
-    rightParts.push(theme.fg("accent", peerLabel));
-  }
-  rightParts.push(theme.fg("dim", displayWorktreePath(wt.path, cwd)));
+  const [peer, ...morePeers] = wt.peers;
+  const rightParts = [
+    wt.pr ? theme.fg("accent", hyperlink(`#${wt.pr.number}`, wt.pr.url)) : "",
+    peer ? theme.fg("accent", `📡 ${peer.name}${morePeers.length > 0 ? ` +${morePeers.length}` : ""}`) : "",
+    dirtyPart,
+    theme.fg("dim", displayWorktreePath(wt.path, cwd)),
+  ];
 
   return { glyph, title, idLabel, rightParts };
 }
@@ -1168,7 +1162,7 @@ class WorktreeDetailView implements OverlayStackComponent {
       tui,
       theme,
       {
-        footerHints: "↑↓/jk scroll · c copy path · d remove · p prune · r refresh · Esc back",
+        footerHints: "↑↓ scroll · c copy path · d remove · p prune · r refresh · Esc back",
         getHeader: (t) => {
           const tags = formatWorktreeTags(this.currentWt).join(" ");
           const tagStr = tags ? ` ${t.fg("dim", tags)}` : "";
@@ -1481,17 +1475,12 @@ export async function openWorktreeOverlay(
 
   const listSpec: OverlayListSpec<string, WorktreeView> = {
     title: "Worktrees",
-    countLabel: (items) => {
-      const linked = countLinkedWorktrees(items);
-      return `${items.length} worktree${items.length === 1 ? "" : "s"} (${linked} linked)`;
-    },
-    borderTitle: (items) => {
-      const linked = countLinkedWorktrees(items);
+    summary: (items) => {
       const dirty = items.filter((w) => (w.dirty?.total ?? 0) > 0).length;
-      return `worktrees · ${linked} linked${dirty > 0 ? ` · ${dirty} dirty` : ""}`;
+      return `${countLinkedWorktrees(items)} linked · ${dirty > 0 ? `${dirty} with changes` : "all clean"}`;
     },
     emptyBody: emptyMessage,
-    footerHints: "↑↓/jk navigate · Space select · d/x remove · p prune · r refresh · Enter detail · Esc close",
+    footerHints: "Enter details · x remove · Space select · p prune · r refresh · Esc close",
     listItems: () => views,
     rowParts: (wt, theme) => buildWorktreeRowParts(wt, ctx.cwd, theme),
     selectable: true,

@@ -143,15 +143,15 @@ export function formatCronStatusSlot(
 ): string {
   const fg = (color: string, text: string) => (theme ? theme.fg(color, text) : text);
   const total = tasks.length;
-  if (total === 0) return fg("muted", "⏰ 0 crons");
+  if (total === 0) return "";
   let pausedCount = 0;
   for (const task of tasks) {
     if (task.paused) pausedCount++;
   }
   const activeCount = total - pausedCount;
   if (pausedCount === 0) return fg("muted", `⏰ ${total} cron${total === 1 ? "" : "s"}`);
-  if (activeCount === 0) return fg("warning", `⏸ ${pausedCount} cron${pausedCount === 1 ? "" : "s"}`);
-  return `${fg("muted", `⏰ ${activeCount} · `)}${fg("warning", `⏸ ${pausedCount}`)}`;
+  if (activeCount === 0) return fg("warning", `⏸ ${pausedCount} cron${pausedCount === 1 ? "" : "s"} paused`);
+  return `${fg("muted", `⏰ ${activeCount} cron${activeCount === 1 ? "" : "s"}, `)}${fg("warning", `${pausedCount} paused`)}`;
 }
 
 /** Whether the pause reached the store — the caller must not show a state that was never written. */

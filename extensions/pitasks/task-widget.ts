@@ -382,8 +382,8 @@ export class TaskWidget {
 		for (const task of visible) {
 			let icon: string;
 			if (task.status === "in_progress") icon = theme.fg("accent", spinnerChar);
-			else if (task.status === "completed") icon = theme.fg("success", "✔");
-			else icon = "◻";
+			else if (task.status === "completed") icon = theme.fg("success", "✓");
+			else icon = "○";
 
 			let suffix = "";
 			if (task.status === "pending" && task.blockedBy.length > 0) {
@@ -391,7 +391,7 @@ export class TaskWidget {
 					const blocker = taskById.get(bid);
 					return blocker && blocker.status !== "completed";
 				});
-				if (openBlockers.length > 0) suffix = theme.fg("dim", ` › blocked by ${openBlockers.map((id: string) => "#" + id).join(", ")}`);
+				if (openBlockers.length > 0) suffix = theme.fg("dim", ` · waits for ${openBlockers.map((id: string) => "#" + id).join(", ")}`);
 			}
 
 			const m = task.telemetry ?? this.metrics.get(task.id);

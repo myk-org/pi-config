@@ -98,9 +98,9 @@ describe("formatTasksPlainText", () => {
 			task({ id: "5", subject: "wait on 4", status: "pending", blockedBy: ["4"] }),
 		]);
 		assert.deepEqual(text.split("\n"), [
-			"◻ #4 [pending] [llm] wait on 3",
-			"◻ #5 [pending] [llm] wait on 4 ⛔ blocked",
-			"✔ #3 [completed] [llm] wire the overlay",
+			"○ #4 [pending] [llm] wait on 3",
+			"○ #5 [pending] [llm] wait on 4 ⛔ blocked",
+			"✓ #3 [completed] [llm] wire the overlay",
 		]);
 
 		assert.doesNotMatch(
@@ -113,7 +113,7 @@ describe("formatTasksPlainText", () => {
 			task({ id: "2", subject: "merge PR", status: "pending", assignee: "user", blockedBy: ["1"] }),
 		];
 		const mine = formatTasksPlainText([all[1]], (id) => all.find((t) => t.id === id));
-		assert.equal(mine.split("\n")[0], "◻ #2 [pending] [you] merge PR ⛔ blocked");
+		assert.equal(mine.split("\n")[0], "○ #2 [pending] [you] merge PR ⛔ blocked");
 	});
 });
 
@@ -416,7 +416,7 @@ describe("openTasksOverlay multi-select (#1087)", () => {
 	});
 
 	it("d sends one combined owner notice for multiple selected user tasks (#1391)", async () => {
-		const { ctx, openedCount } = makeTasksCtx([[" ", "j", " ", "d", "\r", "close"]]);
+		const { ctx, openedCount } = makeTasksCtx([["j", " ", "j", " ", "d", "\r", "close"]]);
 		const tasks = [
 			task({ id: "1", status: "pending", assignee: "user", subject: "first owner step" }),
 			task({ id: "2", status: "pending", assignee: "user", subject: "second owner step" }),
@@ -453,7 +453,7 @@ describe("openTasksOverlay multi-select (#1087)", () => {
 	});
 
 	it("d surfaces owner-notice submission failure in the inline banner (#1391)", async () => {
-		const { ctx, openedCount, notifications, lastFrames } = makeTasksCtx([[" ", "j", " ", "d", "\r", "close"]]);
+		const { ctx, openedCount, notifications, lastFrames } = makeTasksCtx([["j", " ", "j", " ", "d", "\r", "close"]]);
 		const tasks = [
 			task({ id: "1", status: "pending", assignee: "user", subject: "owner step" }),
 			task({ id: "2", status: "pending", assignee: "llm", subject: "agent step" }),
@@ -482,7 +482,7 @@ describe("openTasksOverlay multi-select (#1087)", () => {
 	});
 
 	it("d reports a concurrently deleted or throwing task as failed instead of completed (#1391)", async () => {
-		const { ctx, openedCount, notifications } = makeTasksCtx([[" ", "j", " ", "d", "\r", "close"]]);
+		const { ctx, openedCount, notifications } = makeTasksCtx([["j", " ", "j", " ", "d", "\r", "close"]]);
 		const tasks = [
 			task({ id: "1", status: "pending", assignee: "user", subject: "vanished before lock" }),
 			task({ id: "2", status: "pending", assignee: "llm", subject: "still present" }),
@@ -751,7 +751,7 @@ describe("openTasksOverlay Add form (InOverlayFormView)", () => {
 		const created = memory.tasks.find((t) => t.subject === "review PR live");
 		assert.ok(created);
 		assert.equal(created.assignee, "user");
-		assert.match(lastFrames[0], /\[you\] review PR live/);
+		assert.match(lastFrames[0], /review PR live #2 .*you/);
 	});
 });
 
@@ -887,9 +887,8 @@ describe("openTasksOverlay multi-select start and done (#1392)", () => {
 	});
 
 	it("completes all Space-selected tasks on d, opening one shared note input for user-assigned rows", async () => {
-		// selectTaskRows sorts pending rows (#1 user, #3 llm) above in_progress (#2 llm);
-		// including a user-assigned task pushes one shared optional-note input (blank Enter skips note).
-		const { ctx, openedCount, notifications } = makeTasksCtx([[" ", "j", " ", "d", "\r", "close"]]);
+		// The running task (#2) is the first row, then #1 (user) and #3. Including a user-assigned task pushes one shared optional-note input (blank Enter skips note).
+		const { ctx, openedCount, notifications } = makeTasksCtx([["j", " ", "j", " ", "d", "\r", "close"]]);
 		const memory = inMemoryStore([
 			task({ id: "1", status: "pending", assignee: "user" }),
 			task({ id: "2", status: "in_progress", assignee: "llm" }),
