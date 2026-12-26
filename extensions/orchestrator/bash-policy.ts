@@ -3510,16 +3510,53 @@ function runsVariable(command: string, names?: Set<string>): boolean {
   });
 }
 
-/** Every download in the text of a command is only printed or compared: `echo "status: $(curl …)"`. */
+/** The quotes, groups and substitutions that are open at the end of `text`. */
+function openContexts(text: string): string[] {
+  const open: string[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    const top = open.at(-1);
+    if (ch === "\\" && top !== "'") i++;
+    else if (top === "'") {
+      if (ch === "'") open.pop();
+    } else if (ch === top || (ch === ")" && top === "(")) open.pop();
+    else if (ch === "`" || (ch === "(" && (top !== '"' || text[i - 1] === "$"))) open.push(ch);
+    else if (top !== '"' && (ch === "'" || ch === '"')) open.push(ch);
+  }
+  return open;
+}
+
+/**
+ * Every download in a command is only printed or compared: `echo "status: $(curl …)"`. One inside another
+ * substitution can be its command, and bash runs code in arithmetic (`$((…))`, `[[ … -eq … ]]`).
+ */
 function onlyPrintsDownloads(command: string): boolean {
-  if (RUNS_TEXT_RE.test(command.replace(/\d?>\s*(?:\/dev\/null|&\d)/g, "")) || runsVariable(command)) return false;
+  const withoutUrls = command.replace(/\bhttps?:\/\/[^\s"'`)]+/g, "url");
+  if (RUNS_TEXT_RE.test(withoutUrls.replace(/\d?>\s*(?:\/dev\/null|&\d)/g, "")) || runsVariable(command)) return false;
+  for (const m of command.matchAll(/(?:\$\(|`)\s*(?:curl|wget)\b/g)) {
+    if (openContexts(command.slice(0, m.index)).some((context) => context !== '"')) return false;
+  }
   return unquotedSegments(command, { preserveCommandSubstitutions: true })
     .filter((seg) => REMOTE_BARE_SUB_DOLLAR_RE.test(seg.text) || REMOTE_BARE_SUB_BACKTICK_RE.test(seg.text))
     .every((seg) => {
       const words = tokenize(seg.text);
       const piped = /^\s*\|(?!\|)/.test(command.slice(seg.start + seg.text.length));
-      return !piped && /^(?:echo|printf|test|\[\[?)$/.test(words[skipToCommandWord(words)] ?? "");
+      return !piped && !/\s-(?:eq|ne|lt|le|gt|ge|v)\s/.test(seg.text) && /^(?:echo|printf|test|\[)$/.test(words[skipToCommandWord(words)] ?? "");
     });
+}
+
+/** Add the variables that get their value from one of `names`: `d=$c`, `for d in $c`. */
+function withCopies(command: string, names: Set<string>): Set<string> {
+  const all = new Set(names);
+  const assignments = [...command.matchAll(/(?<![\w$-])([a-z_]\w*)\+?=("[^"]*"|\([^)]*\)|[^\s;&|]*)|\bfor\s+([a-z_]\w*)\s+in\s([^;\n]*)/gi)];
+  for (let before = -1; before !== all.size; ) {
+    before = all.size;
+    for (const [, name = "", value = "", loopName = "", loopValue = ""] of assignments) {
+      const used = [...`${value}${loopValue}`.matchAll(/\$\{?([a-z_]\w*)/gi)].map((m) => m[1]!);
+      if (used.some((variable) => all.has(variable))) all.add(name || loopName);
+    }
+  }
+  return all;
 }
 const REMOTE_WORD_RE = /\b(curl|wget)\b/;
 
@@ -4730,7 +4767,7 @@ function checkRemoteExecBlockInner(cmdLower: string, depth: number): Enforcement
       if (VAR_FLOW_EVAL_RE.test(cmdForExecCheck) ||
           VAR_FLOW_SHELL_RE.test(cmdForExecCheck) ||
           VAR_FLOW_INTERP_RE.test(cmdForExecCheck) ||
-          runsVariable(cmdForExecCheck, curlVars)) {
+          runsVariable(cmdForExecCheck, withCopies(cmdForExecCheck, curlVars))) {
         enfLog.debug("remote_exec_block", "var-flow");
         return { block: true, reason: REMOTE_EXEC_REASON };
       }
@@ -4752,7 +4789,7 @@ function checkRemoteExecBlockInner(cmdLower: string, depth: number): Enforcement
       if (name && REMOTE_WORD_RE.test(assignment)) captured.add(name);
       return " ";
     });
-    if (captured.size > 0 && runsVariable(cmdNoSingleQuotes, captured)) {
+    if (captured.size > 0 && runsVariable(cmdNoSingleQuotes, withCopies(cmdNoSingleQuotes, captured))) {
       enfLog.debug("remote_exec_block", "captured-var-command");
       return { block: true, reason: REMOTE_EXEC_REASON };
     }
@@ -4802,7 +4839,7 @@ function mktempCalls(command: string): Array<{ start: number; end: number; args:
       .replace(/(\s-[a-zA-Z]*)c(?=\s)/g, "$1x"),
   );
   const call =
-    /(?<=(?:^|[\n;&|(`{!]|\b(?:then|do|else|if|while)\s)\s*(?:[A-Za-z_]\w*=[^\s;&|()`]*\s+)*)(?<!\\\$\(\s*)mktemp(?![\w.-])[^\n;&|)`\0]*/g;
+    /(?<=(?:^|[\n;&|(`{!]|\b(?:then|do|else|if|while)\s)\s*(?:[A-Za-z_]\w*=[^\s;&|()`]*\s+)*)(?<!\\\$\(\s*)mktemp(?![\w.-]|\s*\()[^\n;&|)`\0]*/g;
   return [...masked.matchAll(call)]
     .filter((m) => !insideSingleQuotes(command, m.index))
     .map((m) => {
@@ -4811,17 +4848,47 @@ function mktempCalls(command: string): Array<{ start: number; end: number; args:
     });
 }
 
+const MKTEMP_REDEFINED_RE = /\bmktemp\s*\(\s*\)|\bfunction\s+mktemp\b|\balias\s[^\n;&|]*\bmktemp=/;
+const REMOTE_RUNNERS = new Set(["ssh", "rex", "podman", "docker", "docker-safe", "kubectl", "oc"]);
+
+/** How many `mktemp` calls run on this machine, also behind `sudo`, `env` or `eval`, and in a nested shell. */
+function countLocalMktempCalls(command: string): number {
+  if (!command.includes("mktemp")) return 0;
+  let count = 0;
+  for (const m of command.matchAll(/(?:^|[\n;&|(])\s*(?:ba|z|da|k)?sh\b[^\n;&|]*<<-?\s*(['"]?)(\w[\w.-]*)\1[^\n]*\n([\s\S]*?)\n\s*\2(?=\n|$)/g)) {
+    count += countLocalMktempCalls(m[3]!);
+  }
+  const local = unquotedSegments(command, { preserveCommandSubstitutions: true })
+    .map((seg) => seg.text)
+    .filter((text) => {
+      const words = tokenize(text);
+      return !REMOTE_RUNNERS.has(path.basename(words[skipToCommandWord(words)] ?? ""));
+    });
+  for (const segment of executableText(local.join("\n")).split(/[\n;&|()`]+/)) {
+    const words = tokenize(segment.trim());
+    const at = skipToCommandWord(words);
+    const head = path.basename(words[at] ?? "");
+    const lookup = head === "command" && /^-[vV]$/.test(words[at + 1] ?? "");
+    const isCall = (word: string) => path.basename(word) === "mktemp";
+    if (isCall(head) || (GIT_EXECUTORS.has(head) && !lookup && words.slice(at + 1).some(isCall))) count++;
+  }
+  return count;
+}
+
 /**
  * `mktemp` without a path, or with one directly in the system's temp folder, as a file in the project's `.pi/tmp`.
  * The checks after this one and the shell both get this form.
  */
 export function withProjectMktemp(command: string, cwd: string, tmpDirExists: (dir: string) => boolean = existsSync): string {
+  if (!command.includes("mktemp") || MKTEMP_REDEFINED_RE.test(command)) return command;
   const dir = path.join(cwd, ".pi", "tmp");
+  if (!/^\/[^'\0\n]+$/.test(dir)) return command;
   let result = command;
   for (const { start, end, args } of mktempCalls(command).reverse()) {
     const m = /^((?:\s+-[dq]+)*)(?:\s+(["']?)(?:\/tmp|\$TMPDIR|\$\{TMPDIR(?::-\/tmp)?\})\/(?:[\w.-]+\/)*([\w.-]*X{3,}[\w.-]*)\2)?$/.exec(args);
-    if (!m || /\.pi\/tmp|\/\.\.?\//.test(args) || !/^\/[\w.@%+,:/-]+$/.test(dir) || !tmpDirExists(dir)) continue;
-    result = `${result.slice(0, start)}mktemp${m[1]} ${dir}/${m[3] ?? "tmp.XXXXXXXXXX"}${result.slice(end)}`;
+    if (!m || /\.pi\/tmp|\/\.\.?\//.test(args) || !tmpDirExists(dir)) continue;
+    const file = `${dir}/${m[3] ?? "tmp.XXXXXXXXXX"}`;
+    result = `${result.slice(0, start)}mktemp${m[1]} ${/^[\w.@%+,:/-]+$/.test(file) ? file : `'${file}'`}${result.slice(end)}`;
   }
   return result;
 }
@@ -4829,12 +4896,17 @@ export function withProjectMktemp(command: string, cwd: string, tmpDirExists: (d
 /** Enforce temp files go to .pi/tmp/ — not bare /tmp/ */
 export function checkTempFileEnforcement(command: string, cwd: string): EnforcementResult {
   const expectedTmpDir = path.join(cwd, ".pi", "tmp");
-  if (mktempCalls(command).length === 0) return undefined;
-  const usesProjectTmp =
-    /\$\{?PROJECT_TMP_DIR\}?/.test(command) ||
-    command.includes(expectedTmpDir) ||
-    /(?:^|[\s"'=])\.pi\/tmp(?:\/|[\s"']|$)/.test(command);
-  if (usesProjectTmp) return undefined;
+  const count = countLocalMktempCalls(command);
+  if (count === 0) return undefined;
+  const usesProjectTmp = (text: string): boolean =>
+    /\$\{?PROJECT_TMP_DIR\}?/.test(text) || text.includes(expectedTmpDir) || /(?:^|[\s"'=])\.pi\/tmp(?:[/\s"';&]|$)/.test(text);
+  const calls = mktempCalls(command);
+  const allowed =
+    !MKTEMP_REDEFINED_RE.test(command) &&
+    usesProjectTmp(command) &&
+    // A variable can hold the project path that the command names.
+    calls.every(({ args }) => usesProjectTmp(args) || args.includes("$"));
+  if (allowed) return undefined;
   return {
     block: true,
     reason: `\u26d4 mktemp must use project temp dir. Use: mktemp \${PROJECT_TMP_DIR}/XXXXXX (resolves to ${expectedTmpDir}/)`,

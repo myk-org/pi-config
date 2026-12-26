@@ -603,6 +603,9 @@ describe("pure enforcement helpers", () => {
       "mktemp /project/.pi/tmp/test-XXXXXX",
       "echo hello",
       "grep -rn 'mktemp -d' src",
+      'ssh host "mktemp -d"',
+      "command -v mktemp",
+      'D=.pi/tmp; mktemp "$D/a.XXXX"',
     ]) {
       assert.equal(checkTempFileEnforcement(cmd, "/project"), undefined, cmd);
     }
@@ -611,6 +614,12 @@ describe("pure enforcement helpers", () => {
       "mktemp",
       "mktemp /tmp/.pi/tmp/XXXXXX",
       "mktemp /var/tmp/test-XXXXXX",
+      "sudo mktemp",
+      "eval mktemp -d",
+      "bash -c 'mktemp -d'",
+      "bash <<'EOF'\nmktemp -d\nEOF",
+      "mktemp .pi/tmp/a.XXXX; mktemp /etc/a.XXXX",
+      "function mktemp { /usr/bin/mktemp -d; }; mktemp .pi/tmp/a.XXXX",
     ]) {
       assert.ok(checkTempFileEnforcement(cmd, "/project"), cmd);
     }
