@@ -166,7 +166,7 @@ Summarize issue #$ARGUMENTS in 5 bullets:
 // 2) Add the command name to `promptTemplateCommands`
 const promptTemplateCommands = new Set([
   "pr-review", "issue-review", "coderabbit-rate-limit",
-  "review-local", "release", "review-handler", "qodo-review", "create-skill",
+  "review-local", "release", "review-handler", "qodo-review", "create-skill", "improve-skill",
   "create-coms-feature-manager", "pi-config-settings",
   "pick-issue",
 ]);

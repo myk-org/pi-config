@@ -108,17 +108,17 @@ A single-page index of every capability `pi-config` adds on top of upstream Pi, 
 - **Post-merge PR retrospectives (`/retro`).** Collects zero-token PR, CI, and session telemetry via `scripts/pr-retro-collect.mjs` and writes a structured report under `.pi/data/retros/` without auto-editing `AGENTS.md` or `rules/` ([Built-in Workflow Commands](built-in-workflows.html)).
 - **Skill self-improvement (`/adopt-skill` and `skill_adopt`).** Tracks adopted skills marked with `skill-maintenance: auto`, nudges turns to fix broken skill steps, and logs provenance to `.pi/data/skill-review.jsonl` ([Skill Self-Improvement](skill-self-improvement.html)).
 - **Mandatory skills gate (`require-before-work`).** Opt-in YAML frontmatter key in any loaded `SKILL.md` (project, user, or symlinked; no settings key or system-prompt injection) with two modes: `true`/`work` (broad gate blocking `edit`, `write`, `subagent`, `TaskCreate`, `TaskBulkCreate`, and positive work-starting `bash` commands — issue/PR/MR creation via `gh`/`glab` and git branch/worktree/commit/push work) and `pr` (PR-scoped gate blocking only `gh`/`glab` issue/PR/MR publishing actions and `git push`, never generic edits/writes/tasks/branches/commits, read-only `gh pr view/list/checks`, or unrelated `subagent` delegation; publishing delegation is blocked including chain steps after `{previous}` expansion). Both modes are zero-cost no-ops when unused, send the full skill text with the first refusal (up to 48,000 bytes, no extra read turn) or accept full `read` coverage via canonical `realpath` (partial/truncated reads must cover the full instructions, failed reads do not unlock), exempt pure Q&A, `read`/`trail_*`/`coms_*`/`ask_user`, unrelated CLIs (like `rex`) and non-work `bash`, `.pi/tmp/` writes, edits to the skill's own `SKILL.md`, subagent workers (`PI_SUBAGENT_CHILD=1`), and supervised COMS peers (`PI_COMS_SUPERVISED_PEER=1`), reset on compaction and session `startup`/`new`/`resume`/`fork`/`tree`/non-reload shutdown while preserving read state across deploy reloads (`reason: "reload"`), with PiDash `GET /api/skills` (`requireBeforeWork`) and collapsible Skills sidebar badge parity ([Skill Self-Improvement](skill-self-improvement.html)).
-- **Built-in workflow prompt templates.** Ships 21 slash-command workflows including `/afk`,
+- **Built-in workflow prompt templates.** Ships 22 slash-command workflows including `/afk`,
   `/implement`, `/scout-and-plan`, `/implement-and-review`, `/issue-review`, `/release`
   (with `--auto` unattended version-bump mode), `/report`, `/domain-model`,
-  `/refine-review`, `/coderabbit-rate-limit`, `/create-commit`, `/create-skill`,
+  `/refine-review`, `/coderabbit-rate-limit`, `/create-commit`, `/create-skill`, `/improve-skill`,
   `/create-coms-feature-manager`, `/query-db`, and `/remember`
   ([Built-in Workflow Commands](built-in-workflows.html)).
 - **Release lifecycle hooks.** Optional repo-local `.pi/prompts/pre-release.md` and
   `.pi/prompts/post-release.md` hooks for `/release` run directly before version detection
   and after successful release creation, with repo-root boundary validation and preview-only
   `--dry-run` reporting ([Built-in Workflow Commands](built-in-workflows.html)).
-- **Bundled procedural skills.** Includes six reusable skills (`bug-report`, `conflict-resolver`, `skill-creator`, `systematic-debugging`, `test-driven-development`, and `update-agents-md`) discovered automatically by Pi ([Skill Self-Improvement](skill-self-improvement.html)).
+- **Bundled procedural skills.** Includes six reusable skills (`bug-report`, `conflict-resolver`, `skill-builder`, `systematic-debugging`, `test-driven-development`, and `update-agents-md`) discovered automatically by Pi ([Skill Self-Improvement](skill-self-improvement.html)).
 - **Diagnostic bug reporting (`/report`).** Collects a redacted runtime snapshot and recent session warnings or errors via `scripts/diagnostic-report-collect.mjs`, checks docs and duplicate GitHub issues, and asks before filing ([Built-in Workflow Commands](built-in-workflows.html)).
 
 ## Settings and rules architecture

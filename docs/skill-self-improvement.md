@@ -181,5 +181,5 @@ opted-in skills in the collapsible **Skills** sidebar section.
 
 - [Background Memory Consolidation (Dreaming)](background-dreaming.html) — the dream pass, which creates
   maintained skills
-- [Commands and Tools](commands-and-tools.html) — `/create-skill` and the other workflow commands
+- [Commands and Tools](commands-and-tools.html) — `/create-skill`, `/improve-skill` and the other workflow commands
 - [Memory Architecture](memory-architecture.html) — topic files and scoring
