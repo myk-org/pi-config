@@ -51,6 +51,10 @@ BLOCKED_SHIM_COMMANDS: tuple[str, ...] = (
     "notify-send",
     "xdg-open",
     "tmux",
+    "uvx",
+    "trail",
+    "curl",
+    "wget",
 )
 
 SCRUB_ENV_PREFIXES: tuple[str, ...] = (
