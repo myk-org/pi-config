@@ -1203,7 +1203,8 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
           "coms",
           "deliver",
           queuedMsg as unknown as Record<string, unknown>,
-          15_000,
+          // Shorter than the sender's own 15 s limit, so "queued" reaches it and it doesn't send again.
+          10_000,
         );
         const delivery = ack?.steered ? "steered" : "delivered";
         seenMsgIds.set(msgId, {

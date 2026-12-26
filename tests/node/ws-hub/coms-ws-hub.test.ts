@@ -953,7 +953,8 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
     const delivered: Array<{ method: string; msg_id: string; buffered_offline?: boolean }> = [];
     const fakeHub: any = {
       isPeerConnected: () => true,
-      invokePeerRpc: async (_sid: string, _domain: string, method: string, params: any) => {
+      invokePeerRpc: async (_sid: string, _domain: string, method: string, params: any, timeoutMs: number) => {
+        if (busy) assert.ok(timeoutMs < 15_000, `${method} must answer before the caller's 15 s limit`);
         if (busy) throw Object.assign(new Error("timeout"), { code: "timeout" });
         delivered.push({ method, msg_id: params.msg_id, buffered_offline: params.buffered_offline });
         return { ok: true };
