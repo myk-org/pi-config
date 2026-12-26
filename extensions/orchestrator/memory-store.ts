@@ -328,8 +328,8 @@ function recordMemoryMutation(
 }
 
 function sharedInput(input: AddMemoryInput): SharedMemoryInput {
-  const { text, category, pinned, trigger, action, verifier, scope, sourceSession, derivedFrom, informs } = input;
-  return { text, category, pinned, trigger, action, verifier, scope, sourceSession, derivedFrom, informs };
+  const { text, category, pinned, trigger, action, verifier, scope, sourceSession, derivedFrom, informs, overrideConflicts } = input;
+  return { text, category, pinned, trigger, action, verifier, scope, sourceSession, derivedFrom, informs, overrideConflicts };
 }
 
 /** Current mutation sequence number for a project's memory store. */
@@ -2498,9 +2498,11 @@ export async function applyMemoryChange(cwd: string, change: MemoryChange): Prom
   const decisionOpts = { config: { enabled: false } };
   switch (change.op) {
     case "add":
-      return (await addMemoryEntry(cwd, { ...change.input, overrideConflicts: true, decisionOpts })).status !== "rejected";
-    case "edit":
-      return (await editMemoryEntry(cwd, { ...change, decisionOpts })).status === "updated";
+      return (await addMemoryEntry(cwd, { ...sharedInput(change.input), decisionOpts })).status !== "rejected";
+    case "edit": {
+      const { category, text, newText, sourceSession, derivedFrom, informs } = change;
+      return (await editMemoryEntry(cwd, { category, text, newText, sourceSession, derivedFrom, informs, decisionOpts })).status === "updated";
+    }
     case "remove":
     case "invalidate":
       return removeMemoryEntry(cwd, change.category, change.text, { recordTombstone: change.op === "remove" }).status === "removed";

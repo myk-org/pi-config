@@ -3667,7 +3667,8 @@ export async function startRexForwardShare(
   });
 }
 
-const sshAgentForwards = new Map<string, ChildProcess>();
+/** `null` while a forward is being started. */
+const sshAgentForwards = new Map<string, ChildProcess | null>();
 
 /**
  * Forward the user's SSH agent to the session that holds the remote peers, as `ssh -A` does. One forward serves all
@@ -3681,9 +3682,12 @@ export async function startRexSshAgentForward(
   if (!env.SSH_AUTH_SOCK || deps.runRex) return;
   const target = await resolveTargetForRexOp(machine, deps);
   if (sshAgentForwards.has(target)) return;
+  // Before the first wait, so two peers that start together share one forward.
+  sshAgentForwards.set(target, null);
   const logger = deps.logger ?? defaultLog;
-  const session = await ensureRexPeersSession(machine, deps);
+  const session = await ensureRexPeersSession(machine, deps).catch((error: unknown) => ({ ok: false as const, error: String(error) }));
   if (!session.ok) {
+    sshAgentForwards.delete(target);
     logger.warn?.("rex_ssh_agent_forward_failed", { target, error: session.error });
     return;
   }

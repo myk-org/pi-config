@@ -5,6 +5,7 @@
  * real `createSubagentConfirmBridgeServer` + `createParentConfirmBridgeUi`, and real `buildPodmanRunArgs`.
  */
 
+import { loadScores } from "../../../extensions/orchestrator/memory-scoring.js";
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
@@ -1544,7 +1545,9 @@ describe("COMS spawn slots, waitlists, autostart leases & supervision on pi-ws-s
       (await httpJson(server!.port, "POST", "/api/tokens", { body: { scope: "peer", role: "peer", label } })).body.token;
     const record = { cname: "far", project: "demo", cwd: "/remote/ws", sourceCwd: tmpDir, machine: "build-host", remote: true, instanceId: "i1" };
     assert.equal((await httpJson(server.port, "POST", "/api/coms/supervision", { body: { record } })).status, 200);
-    const change = { op: "add", input: { category: "lesson", text: "Run the slow checks in parallel on the build host" } };
+    // A quote that the peer says it has verified does not count here.
+    const text = "Run the slow checks in parallel on the build host";
+    const change = { op: "add", input: { category: "lesson", text, supportQuote: text, provenanceContext: { userMessages: [{ text }] } } };
     const post = (token: string) =>
       httpJson(server!.port, "POST", "/api/coms/memory", { headers: { Authorization: `Bearer ${token}` }, body: { name: "far", project: "demo", change } });
 
@@ -1552,6 +1555,9 @@ describe("COMS spawn slots, waitlists, autostart leases & supervision on pi-ws-s
     assert.deepEqual((await post(await mint("remote-rex:build-host:far@demo"))).body, { ok: true, applied: true });
     const topics = path.join(tmpDir, ".pi/memory/topics");
     assert.match(fs.readdirSync(topics).map((file) => fs.readFileSync(path.join(topics, file), "utf8")).join(""), /Run the slow checks in parallel/);
+    const [entry] = Object.values(loadScores(tmpDir).entries);
+    assert.ok(entry);
+    assert.notEqual(entry.supportVerified, true);
   });
 
   it("blocks non-loopback authenticated clients from COMS coordination mutations even when bound to 0.0.0.0", async () => {

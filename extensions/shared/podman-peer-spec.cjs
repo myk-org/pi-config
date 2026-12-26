@@ -75,6 +75,9 @@ const HOST_AGENT_FILES = [
   "auth.json", "mcp-auth.json", "models.json", "mcp.json", "secrets.jsonc",
   "AGENTS.override.md", "AGENTS.md", "CLAUDE.md", "SYSTEM.md", "APPEND_SYSTEM.md",
 ];
+/** Files with logins that are renewed while they are used. */
+const LOGIN_FILES = ["auth.json", "mcp-auth.json"];
+const CONTAINER_LOGIN_ROOT = "/opt/host-login";
 const HOST_AGENT_DIRS = ["skills", "agents", "prompts", "rules"];
 const HOST_PI_FILES = ["pi-config-settings.json", "pi-config-settings.jsonc", "web-search.json"];
 
@@ -106,14 +109,14 @@ function expandHostMounts(mounts, { homeDir = os.homedir() } = {}) {
   const isCovered = (target) => [...found.keys()].some((root) => root !== target && isPathWithin(target, root));
   const queue = mounts.map((mount) => ({ ...mount, isLinkTarget: false }));
   while (queue.length > 0) {
-    const { hostPath, containerPath, readOnly, isLinkTarget } = queue.shift();
+    const { hostPath, containerPath, readOnly, isLinkTarget, linksStay } = queue.shift();
     const real = realPathOrNull(hostPath);
     if (!real || UNMOUNTABLE_PATH_RE.test(real) || UNMOUNTABLE_PATH_RE.test(containerPath)) continue;
     if (found.has(containerPath) || (isLinkTarget && (CONTAINER_OWN_RE.test(containerPath) || isCovered(containerPath)))) continue;
     // A link to the home folder, or above it, would bring everything along.
     if (isPathWithin(realHome, real)) continue;
     found.set(containerPath, { hostPath: real, containerPath, readOnly: readOnly === true, isLinkTarget });
-    for (const link of listLinks(real)) {
+    for (const link of linksStay ? [] : listLinks(real)) {
       let text;
       try {
         text = fs.readlinkSync(path.join(real, link));
@@ -1194,6 +1197,8 @@ module.exports = {
   normalizePodmanResources,
   parseSupervisorPodmanFlags,
   HOST_AGENT_FILES,
+  CONTAINER_LOGIN_ROOT,
+  LOGIN_FILES,
   HOST_AGENT_DIRS,
   HOST_PI_FILES,
   HOST_HOME_ITEMS,

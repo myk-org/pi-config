@@ -562,9 +562,11 @@ export async function setWsHubSupervisionSession(
 export async function postWsHubMemoryChange(
 	params: { name: string; project: string; change: object },
 	opts?: WsHubComsConnectionOpts,
-): Promise<boolean> {
-	const res = await wsHubHttpJson<{ ok?: boolean }>("POST", "/api/coms/memory", params, { timeoutMs: 10_000, ...opts });
-	return Boolean(res && res.status === 200 && res.body?.ok);
+): Promise<"applied" | "not-applied" | "refused" | "unreachable"> {
+	const res = await wsHubHttpJson<{ applied?: boolean }>("POST", "/api/coms/memory", params, { timeoutMs: 10_000, ...opts });
+	if (!res || res.status >= 500) return "unreachable";
+	if (res.status !== 200) return "refused";
+	return res.body?.applied ? "applied" : "not-applied";
 }
 
 export async function markWsHubSupervisionStopped(

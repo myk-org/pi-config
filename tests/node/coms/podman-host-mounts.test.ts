@@ -63,6 +63,11 @@ function prepare(home: string, extra: object = {}) {
   });
 }
 
+/** The mounts of a local peer, with its Pi folder itself. */
+function withAgentDir({ hostMounts, agentDir }: ReturnType<typeof prepare>): HostMount[] {
+  return [...hostMounts, { hostPath: agentDir, containerPath: "/home/peer/.pi/agent", readOnly: false }];
+}
+
 describe("what a Podman peer has", () => {
   it("is the user's own files, not copies: Pi folder, keys and logins", () => {
     const home = makeTempDir();
@@ -73,9 +78,10 @@ describe("what a Podman peer has", () => {
       ".pi/agent/extensions/config.json": "cfg", ".ssh/id_ed25519": "key", ".config/gh/hosts.yml": "gh", ".netrc": "netrc",
     };
     write(home, files);
-    const { hostMounts, agentDir } = prepare(home);
+    const prepared = prepare(home);
+    const { hostMounts, agentDir } = prepared;
     for (const [rel, content] of Object.entries(files)) {
-      assert.equal(readInContainer(hostMounts, `/home/peer/${rel}`), content, rel);
+      assert.equal(readInContainer(withAgentDir(prepared), `/home/peer/${rel}`), content, rel);
     }
     // Config files name keys with the full path of the host.
     assert.equal(readInContainer(hostMounts, path.join(home, ".ssh/id_ed25519")), "key");
@@ -91,6 +97,22 @@ describe("what a Podman peer has", () => {
     fs.rmSync(path.join(home, ".pi/agent/mcp.json"));
     prepare(home);
     assert.equal(fs.existsSync(path.join(agentDir, "mcp.json")), false);
+  });
+
+  it("renews logins under the lock of the host's sessions", () => {
+    const home = makeTempDir();
+    write(home, { "logins/auth.json": "auth", ".pi/agent/.approval-hmac-key": "secret", ".pi/agent/mcp-auth.json": "mcp" });
+    fs.symlinkSync(path.join(home, "logins/auth.json"), path.join(home, ".pi/agent/auth.json"));
+    const prepared = prepare(home);
+    // The lock is a folder next to the file that the link leads to, so that folder has to be the host's.
+    for (const [name, folder] of [["auth", "logins"], ["mcp-auth", ".pi/agent"]] as const) {
+      assert.equal(fs.readlinkSync(path.join(prepared.agentDir, `${name}.json`)), `/opt/host-login/${name}/${name}.json`);
+      assert.equal(prepared.hostMounts.find((m) => m.containerPath === `/opt/host-login/${name}`)?.hostPath, path.join(home, folder));
+    }
+    assert.equal(prepared.hostMounts.find((m) => m.containerPath.endsWith("/.approval-hmac-key"))?.hostPath, "/dev/null");
+    // Without a login on the host, nothing stays behind.
+    fs.rmSync(path.join(home, ".pi/agent/auth.json"));
+    assert.equal(fs.lstatSync(path.join(prepare(home).agentDir, "auth.json"), { throwIfNoEntry: false }), undefined);
   });
 
   it("has what links lead to, wherever that is", () => {
@@ -181,12 +203,15 @@ describe("a peer on another machine", () => {
     fs.chmodSync(path.join(home, ".ssh/id_ed25519"), 0o600);
     fs.symlinkSync(path.join(home, "tools/s"), path.join(home, ".pi/agent/skills/linked"));
 
-    const local = prepare(home).hostMounts;
+    const prepared = prepare(home);
+    const local = withAgentDir(prepared);
     const outDir = path.join(makeTempDir(), "out");
     fs.mkdirSync(outDir);
     const packed = packHostMounts({ outDir, hostAgentDir: path.join(home, ".pi/agent"), homeDir: home, env: {}, workspacePath: "/workspace", logger: quiet });
 
-    assert.deepEqual(packed.map((m) => m.containerPath), local.map((m) => m.containerPath));
+    // A remote peer has the login itself; there are no other sessions to share a lock with.
+    const others = (mounts: readonly HostMount[]) => mounts.map((m) => m.containerPath).filter((p) => !/^\/opt\/host-login\/|\/auth\.json$/.test(p));
+    assert.deepEqual(others(packed), others(prepared.hostMounts));
     for (const file of [".pi/agent/skills/a/SKILL.md", ".pi/agent/skills/linked/SKILL.md", ".pi/agent/auth.json", ".ssh/id_ed25519", ".kube/config", ".pi/agent/extensions/mine/cache/index.ts"]) {
       assert.equal(readInContainer(packed, `/home/peer/${file}`, outDir), readInContainer(local, `/home/peer/${file}`), file);
       assert.notEqual(readInContainer(packed, `/home/peer/${file}`, outDir), null, file);

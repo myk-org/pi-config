@@ -30,6 +30,8 @@ export declare const HOST_QODO_ALLOWLIST_FILES: readonly [
 export declare const EXCLUDED_DYNAMIC_FILE_RE: RegExp;
 export declare const HOST_AGENT_FILES: readonly string[];
 export declare const HOST_AGENT_DIRS: readonly string[];
+export declare const LOGIN_FILES: readonly string[];
+export declare const CONTAINER_LOGIN_ROOT: string;
 export declare const HOST_PI_FILES: readonly string[];
 export declare const HOST_HOME_ITEMS: readonly string[];
 export declare const CONTAINER_HOME: string;

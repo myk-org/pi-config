@@ -50,7 +50,9 @@ const {
   buildPeerContainerName,
   buildPodmanRunArgs,
   collectHostQodoAuthFiles,
+  CONTAINER_LOGIN_ROOT,
   HOST_AGENT_DIRS,
+  LOGIN_FILES,
   HOST_AGENT_FILES,
   HOST_HOME_ITEMS,
   HOST_PI_FILES,
@@ -104,7 +106,9 @@ export {
   buildPeerContainerName,
   buildPodmanRunArgs,
   collectHostQodoAuthFiles,
+  CONTAINER_LOGIN_ROOT,
   HOST_AGENT_DIRS,
+  LOGIN_FILES,
   HOST_AGENT_FILES,
   HOST_HOME_ITEMS,
   HOST_PI_FILES,
@@ -2255,7 +2259,25 @@ export function prepareSandboxAgentDir(opts) {
     hostMounts.push({ hostPath, containerPath: `${CONTAINER_AGENT_DIR}/${rel}` });
     return true;
   };
-  for (const name of [...HOST_AGENT_FILES, ...HOST_AGENT_DIRS]) mountInAgentDir(path.join(hostAgentDir, name), name);
+  // Pi locks the resolved login file while it renews a login. So a local peer reaches it through its own folder on
+  // the host, where all sessions use the same lock. Otherwise two of them could renew at once, which ends the login.
+  const linkedLogins = new Set();
+  for (const name of LOGIN_FILES) {
+    const link = path.join(agentDir, name);
+    if (fs.lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink()) fs.rmSync(link);
+    const hostPath = path.join(hostAgentDir, name);
+    if (opts.remote || !fs.existsSync(hostPath)) continue;
+    const realPath = fs.realpathSync(hostPath);
+    if (isWithinRoot(fs.realpathSync(homeDir), path.dirname(realPath))) continue; // never the whole home folder
+    const folder = `${CONTAINER_LOGIN_ROOT}/${name.replace(/\.json$/, "")}`;
+    fs.rmSync(link, { recursive: true, force: true });
+    fs.symlinkSync(`${folder}/${path.basename(realPath)}`, link);
+    hostMounts.push({ hostPath: path.dirname(realPath), containerPath: folder, linksStay: true });
+    const approvalKey = path.join(path.dirname(realPath), ".approval-hmac-key");
+    if (fs.existsSync(approvalKey)) hostMounts.push({ hostPath: "/dev/null", containerPath: `${folder}/.approval-hmac-key`, readOnly: true });
+    linkedLogins.add(name);
+  }
+  for (const name of [...HOST_AGENT_FILES, ...HOST_AGENT_DIRS].filter((entry) => !linkedLogins.has(entry))) mountInAgentDir(path.join(hostAgentDir, name), name);
   for (const name of [...HOST_PI_FILES, "skills"]) {
     const hostPath = path.join(hostPiDir, name);
     if (fs.existsSync(hostPath)) hostMounts.push({ hostPath, containerPath: `${CONTAINER_HOME}/.pi/${name}` });
