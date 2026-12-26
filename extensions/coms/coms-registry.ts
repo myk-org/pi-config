@@ -558,6 +558,17 @@ export async function setWsHubSupervisionSession(
 	return Boolean(res && res.status === 200 && res.body?.ok && res.body?.updated === true);
 }
 
+/** Make a memory change of a remote peer in the user's memory too. */
+export async function postWsHubMemoryChange(
+	params: { name: string; project: string; change: object },
+	opts?: WsHubComsConnectionOpts,
+): Promise<"applied" | "not-applied" | "refused" | "unreachable"> {
+	const res = await wsHubHttpJson<{ applied?: boolean }>("POST", "/api/coms/memory", params, { timeoutMs: 10_000, ...opts });
+	if (!res || res.status >= 500) return "unreachable";
+	if (res.status !== 200) return "refused";
+	return res.body?.applied ? "applied" : "not-applied";
+}
+
 export async function markWsHubSupervisionStopped(
 	params: { name: string; project: string; stoppedAt?: string; expectedRexBlockId?: string },
 	opts?: WsHubComsConnectionOpts,

@@ -452,3 +452,18 @@ export function redactSessionForRemote(s: WsHubSessionRecord): WsHubSessionRecor
     ...(s.repo ? { repo: redactRepoStateForRemote(s.repo) } : {}),
   };
 }
+
+/** A remote peer sends its memory changes here. */
+export const WS_HUB_MEMORY_PATH = "/api/coms/memory";
+
+/** The HTTP routes that a remote peer may call with its token, directly or through a Rex tunnel. */
+export function isPeerAuthorizedComsHttpRoute(method: string, pathname: string): boolean {
+  return (
+    (method === "GET" && pathname === "/api/coms/peers") ||
+    (method === "POST" &&
+      (pathname === WS_HUB_MEMORY_PATH ||
+        pathname === "/api/coms/autostart/acquire" ||
+        pathname === "/api/coms/autostart/renew" ||
+        pathname === "/api/coms/autostart/release"))
+  );
+}

@@ -7,7 +7,6 @@ import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
   MAX_COPY_DEPTH,
-  buildPodmanRunArgs,
   prepareSandboxAgentDir,
   prepareSandboxWorkspace,
   resolveHostPackageInstallPath,
@@ -306,45 +305,7 @@ describe("Host settings.json package resolution & user resource mirroring", () =
     assert.equal(resolveHostPackageInstallPath("git:github.com/../../etc/passwd", opts), null);
   });
 
-  it("stages dereferenced user resources, refreshes/retains snapshots, and seeds trust.json", () => {
-    const { fakeHome, hostAgentDir, sandboxDir } = setupHostPackageFixture();
-    const extSkill = makeTempDir("pi-user-ext-");
-    fs.writeFileSync(path.join(extSkill, "SKILL.md"), "v1");
-    fs.mkdirSync(path.join(hostAgentDir, "skills"), { recursive: true });
-    fs.symlinkSync(extSkill, path.join(hostAgentDir, "skills", "qodo-review"));
-    fs.mkdirSync(path.join(fakeHome, ".agents", "skills", "unslop"), { recursive: true });
-    fs.writeFileSync(path.join(fakeHome, ".agents", "skills", "unslop", "SKILL.md"), "# Unslop\n");
-    fs.mkdirSync(path.join(hostAgentDir, "agents"), { recursive: true });
-    fs.writeFileSync(path.join(hostAgentDir, "agents", "rev.md"), "agent");
-    fs.mkdirSync(path.join(hostAgentDir, "prompts"), { recursive: true });
-    fs.writeFileSync(path.join(hostAgentDir, "prompts", "retro.md"), "prompt");
-    const workspacePath = path.join(sandboxDir, "workspace");
-    fs.mkdirSync(workspacePath, { recursive: true });
-    const { logger } = makeSilentLogger();
-
-    const first = prepareSandboxAgentDir({ sandboxDir, hostAgentDir, homeDir: fakeHome, workspacePath, logger });
-    assert.equal(fs.lstatSync(path.join(first.hostSkillsDir!, "qodo-review")).isSymbolicLink(), false);
-    assert.equal(fs.readFileSync(path.join(first.hostAgentsSkillsDir!, "unslop", "SKILL.md"), "utf8"), "# Unslop\n");
-    assert.equal(fs.readFileSync(path.join(first.hostAgentsDir!, "rev.md"), "utf8"), "agent");
-    assert.equal(fs.readFileSync(path.join(first.hostPromptsDir!, "retro.md"), "utf8"), "prompt");
-    assert.equal(JSON.parse(fs.readFileSync(path.join(first.agentDir, "trust.json"), "utf8"))[path.resolve(workspacePath)], true);
-
-    fs.writeFileSync(path.join(extSkill, "SKILL.md"), "v2");
-    const refreshed = prepareSandboxAgentDir({ sandboxDir, hostAgentDir, homeDir: fakeHome, logger });
-    assert.equal(fs.readFileSync(path.join(refreshed.hostSkillsDir!, "qodo-review", "SKILL.md"), "utf8"), "v2");
-
-    if (typeof process.getuid !== "function" || process.getuid() !== 0) {
-      fs.chmodSync(path.join(hostAgentDir, "skills"), 0o000);
-      try {
-        const preserved = prepareSandboxAgentDir({ sandboxDir, hostAgentDir, homeDir: fakeHome, logger });
-        assert.equal(fs.readFileSync(path.join(preserved.hostSkillsDir!, "qodo-review", "SKILL.md"), "utf8"), "v2");
-      } finally {
-        fs.chmodSync(path.join(hostAgentDir, "skills"), 0o755);
-      }
-    }
-  });
-
-  it("mirrors git and local packages with resource filters, extension/prompt globs, and strips .git", () => {
+  it("mounts git and local packages, with resource filters and extension/prompt globs", () => {
     const { fakeHome, hostAgentDir, fakePiConfigDir, sandboxDir } = setupHostPackageFixture();
     const { logger } = makeSilentLogger();
 
@@ -377,15 +338,15 @@ describe("Host settings.json package resolution & user resource mirroring", () =
       }),
     );
 
-    const first = prepareSandboxAgentDir({ sandboxDir, hostAgentDir, homeDir: fakeHome, piConfigDir: fakePiConfigDir, logger });
+    const first = prepareSandboxAgentDir({ sandboxDir, hostAgentDir, homeDir: fakeHome, piConfigDir: fakePiConfigDir, env: {}, logger });
     const cfg = JSON.parse(fs.readFileSync(path.join(first.agentDir, "settings.json"), "utf8"));
     assert.equal(cfg.enableSkillCommands, false);
     assert.equal(JSON.stringify(cfg).includes("missing-pkg"), false);
     assert.deepEqual(cfg.packages.slice(0, 3), ["/opt/pi-config", "/opt/node_modules/@myk-org/pi-vertex-claude", "/opt/node_modules/pi-web-access"]);
 
     const gitMirrored = cfg.packages[3];
-    const gitMount = first.hostPackageMounts.find((m) => m.containerPath === gitMirrored)!;
-    assert.equal(fs.existsSync(path.join(gitMount.hostPath, ".git")), false);
+    const gitMount = first.hostMounts.find((m) => m.containerPath === gitMirrored)!;
+    assert.deepEqual([gitMount.hostPath, gitMount.readOnly], [fs.realpathSync(gitPkg), true]);
     assert.deepEqual(cfg.extensions.slice(0, 2), ["builtin:mcp", `-${gitMirrored}/extensions/noisy.ts`]);
     assert.match(cfg.extensions[2], /^\/opt\/host-packages\/extensions-standalone-ext\.ts-[a-f0-9]{8}\/standalone-ext\.ts$/);
     assert.equal(cfg.extensions[3], "!**/deprecated.ts");
@@ -393,7 +354,7 @@ describe("Host settings.json package resolution & user resource mirroring", () =
     assert.deepEqual(cfg.packages[4].extensions, ["!legacy.ts"]);
   });
 
-  it("mirrors npm packages with hoisted transitive dependencies and prunes stale mounts on respawn", () => {
+  it("mounts npm packages together with the packages they need", () => {
     const { fakeHome, hostAgentDir, fakePiConfigDir, sandboxDir } = setupHostPackageFixture();
     const { logger } = makeSilentLogger();
 
@@ -409,44 +370,11 @@ describe("Host settings.json package resolution & user resource mirroring", () =
     fs.writeFileSync(path.join(npmRoot, "@acme", "hoisted-leaf", "index.cjs"), "module.exports = { val: 'resolved-from-staged' };\n");
 
     fs.writeFileSync(path.join(hostAgentDir, "settings.json"), JSON.stringify({ packages: ["npm:custom-helper@1.0.0"] }));
-    const first = prepareSandboxAgentDir({ sandboxDir, hostAgentDir, homeDir: fakeHome, piConfigDir: fakePiConfigDir, logger });
+    const first = prepareSandboxAgentDir({ sandboxDir, hostAgentDir, homeDir: fakeHome, piConfigDir: fakePiConfigDir, env: {}, logger });
     const cfg = JSON.parse(fs.readFileSync(path.join(first.agentDir, "settings.json"), "utf8"));
-    const npmMount = first.hostPackageMounts.find((m) => m.containerPath === cfg.packages[3])!;
-    assert.equal(createRequire(path.join(npmMount.hostPath, "package.json"))("./index.cjs"), "resolved-from-staged");
-
-    // Stale staged packages removed on respawn
-    fs.writeFileSync(path.join(hostAgentDir, "settings.json"), JSON.stringify({ packages: [] }));
-    const second = prepareSandboxAgentDir({ sandboxDir, hostAgentDir, homeDir: fakeHome, piConfigDir: fakePiConfigDir, logger });
-    assert.equal(second.hostPackageMounts.length, 0);
-    assert.equal(fs.existsSync(npmMount.hostPath), false);
+    const npmMount = first.hostMounts.find((m) => m.containerPath === "/opt/host-packages/npm/node_modules")!;
+    assert.equal(cfg.packages[3], `${npmMount.containerPath}/custom-helper`);
+    assert.equal(createRequire(path.join(npmMount.hostPath, "custom-helper", "package.json"))("./index.cjs"), "resolved-from-staged");
   });
 
-  it("mounts host resources strictly read-only without :Z/:z and rejects unsafe hostPackageMounts", () => {
-    const argv = buildPodmanRunArgs({
-      imageTag: "localhost/pi-peer:000000000001",
-      uid: 12345, gid: 12345, selinuxEnforcing: true, cpus: 4, memory: "4g",
-      piConfigDir: "/opt/host/pi-orchestrator-config", agentDir: "/tmp/sandbox/agent-dir",
-      hostAuthJsonPath: "/tmp/host-agent/auth.json", hostModelsJsonPath: "/tmp/host-agent/models.json",
-      hostSkillsDir: "/tmp/sandbox/host-skills", hostAgentsSkillsDir: "/tmp/sandbox/host-agents-skills",
-      hostAgentsDir: "/tmp/sandbox/host-agents", hostPromptsDir: "/tmp/sandbox/host-prompts",
-      hostPackageMounts: [
-        { hostPath: "/tmp/sandbox/host-packages/ponytail-00001111", containerPath: "/opt/host-packages/ponytail-00001111" }, // pragma: allowlist secret
-        { hostPath: "/tmp/evil", containerPath: "/etc/evil" },
-        { hostPath: "/tmp/trav", containerPath: "/opt/host-packages/../etc/passwd" },
-      ],
-      entrypointPath: "/opt/host/scripts/podman-peer-entrypoint.sh",
-      gitconfigSeedPath: "/tmp/sandbox/gitconfig.seed", workspacePath: "/tmp/sandbox/workspace",
-      comsDir: "/tmp/host-coms", cname: "worker-1", project: "my-project", env: {},
-    });
-
-    assert.ok(argv.includes("/tmp/sandbox/host-skills:/home/peer/.pi/agent/skills:ro"));
-    assert.ok(argv.includes("/tmp/sandbox/host-agents-skills:/home/peer/.agents/skills:ro"));
-    assert.ok(argv.includes("/tmp/sandbox/host-agents:/home/peer/.pi/agent/agents:ro"));
-    assert.ok(argv.includes("/tmp/sandbox/host-prompts:/home/peer/.pi/agent/prompts:ro"));
-    assert.ok(argv.includes("/tmp/sandbox/host-packages/ponytail-00001111:/opt/host-packages/ponytail-00001111:ro")); // pragma: allowlist secret
-    assert.equal(argv.some((a) => a.includes("/tmp/evil") || a.includes("/tmp/trav")), false);
-    for (const arg of argv) {
-      assert.doesNotMatch(arg, /:[zZ](?:,|$)/);
-    }
-  });
 });

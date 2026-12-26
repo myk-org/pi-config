@@ -98,6 +98,7 @@ import {
 } from "./memory-contradiction.js";
 import { SKIP_MUTATE } from "./state-jsonl.js";
 import { getSetting } from "./project-settings.js";
+import { type MemoryChange, type SharedMemoryInput, shareMemoryChange } from "./memory-share.js";
 
 export { type ConflictCandidate, findContradiction };
 
@@ -324,6 +325,11 @@ function recordMemoryMutation(
   if (journal.records.length > MAX_MUTATION_JOURNAL) {
     journal.records.splice(0, journal.records.length - MAX_MUTATION_JOURNAL);
   }
+}
+
+function sharedInput(input: AddMemoryInput): SharedMemoryInput {
+  const { text, category, pinned, trigger, action, verifier, scope, sourceSession, derivedFrom, informs, overrideConflicts } = input;
+  return { text, category, pinned, trigger, action, verifier, scope, sourceSession, derivedFrom, informs, overrideConflicts };
 }
 
 /** Current mutation sequence number for a project's memory store. */
@@ -913,6 +919,7 @@ export function removeMemoryEntry(
     category,
     oldText: text,
   });
+  void shareMemoryChange({ op: options.recordTombstone ? "remove" : "invalidate", category, text });
   log.info("memory_remove_entry", { category, text: text.slice(0, 60), tombstone: options.recordTombstone });
   return { status: "removed", id: removedId };
 }
@@ -1002,6 +1009,7 @@ export function reinforceMemoryEntry(cwd: string, category: string, text: string
     ...(sourceSession ? { sourceSession } : {}),
     ...(sourceSessions && sourceSessions.length > 0 ? { sourceSessions } : {}),
   });
+  void shareMemoryChange({ op: "reinforce", category, text });
   return true;
 }
 
@@ -1388,6 +1396,7 @@ export async function addMemoryEntry(cwd: string, input: AddMemoryInput): Promis
             ? { sourceSessions: dedup.sourceSessions }
             : {}),
         });
+        void shareMemoryChange({ op: "add", input: sharedInput(input) });
         const enforcementNote = dedup.merged ? " (enforcement fields merged)" : "";
         const reinforcedWarning = reinforcedTriggerWarning(cwd, existingLine, input, triggerWarning);
         if (reinforcedWarning) log.warn(`memory-store: ${reinforcedWarning}`);
@@ -1425,6 +1434,7 @@ export async function addMemoryEntry(cwd: string, input: AddMemoryInput): Promis
           ? { sourceSessions: dedup.sourceSessions }
           : {}),
       });
+      void shareMemoryChange({ op: "add", input: sharedInput(input) });
     }
     const enforcementNote = dedup.merged ? " (enforcement fields merged)" : "";
     const reinforcedWarning = reinforcedTriggerWarning(cwd, canonicalLine, input, triggerWarning);
@@ -1518,6 +1528,7 @@ export async function addMemoryEntry(cwd: string, input: AddMemoryInput): Promis
     ...(input.scope ? { scope: input.scope } : {}),
     ...(input.sourceSession ? { sourceSession: input.sourceSession } : {}),
   });
+  void shareMemoryChange({ op: "add", input: sharedInput(input) });
 
   // Embed the new entry for future similarity searches
   await embedEntry(cwd, text, category);
@@ -1903,6 +1914,8 @@ export async function editMemoryEntry(cwd: string, input: EditMemoryInput): Prom
       oldText: text,
       newText,
     });
+    const { sourceSession, derivedFrom, informs } = input;
+    void shareMemoryChange({ op: "edit", category, text, newText, sourceSession, derivedFrom, informs });
   }
 
   const editAllowAttribution =
@@ -2478,4 +2491,24 @@ export function applyMemoryLintRepair(
     archiveFailed,
     ...(archiveError ? { archiveError } : {}),
   };
+}
+
+/** Make a change of a remote peer in this memory. The peer already ran the checks that ask a model, so they are not paid twice. */
+export async function applyMemoryChange(cwd: string, change: MemoryChange): Promise<boolean> {
+  const decisionOpts = { config: { enabled: false } };
+  switch (change.op) {
+    case "add":
+      return (await addMemoryEntry(cwd, { ...sharedInput(change.input), decisionOpts })).status !== "rejected";
+    case "edit": {
+      const { category, text, newText, sourceSession, derivedFrom, informs } = change;
+      return (await editMemoryEntry(cwd, { category, text, newText, sourceSession, derivedFrom, informs, decisionOpts })).status === "updated";
+    }
+    case "remove":
+    case "invalidate":
+      return removeMemoryEntry(cwd, change.category, change.text, { recordTombstone: change.op === "remove" }).status === "removed";
+    case "reinforce":
+      return reinforceMemoryEntry(cwd, change.category, change.text);
+    default:
+      return false;
+  }
 }

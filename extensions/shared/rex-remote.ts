@@ -30,6 +30,7 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 import { isLoopbackBindAddress } from "./lan-host.js";
+import { isPeerAuthorizedComsHttpRoute } from "./ws-hub-protocol.js";
 import { createLogger } from "./logger.js";
 import {
   DEFAULT_SSH_PORT,
@@ -738,8 +739,9 @@ function timingSafeBearerMatch(headerVal: string | undefined, expectedToken: str
 
 /**
  * Local loopback-only HTTP/WebSocket guard proxy placed in front of `rex forward share`:
- * - Allows ONLY `GET /api/health` (read-only health probe) and `Upgrade: websocket` on `/ws/peer`
- *   carrying the exact per-peer `Authorization: Bearer <allowedBearerToken>` (constant-time check).
+ * - Allows ONLY `GET /api/health` (read-only health probe), and with the exact per-peer
+ *   `Authorization: Bearer <allowedBearerToken>` (constant-time check) `Upgrade: websocket` on `/ws/peer` and the
+ *   routes of `isPeerAuthorizedComsHttpRoute`.
  * - Rejects EVERY other route (`/api/machines`, `/api/tokens`, `/api/sessions`, `/api/reload`,
  *   `/ws/client`, or unauthenticated `/ws/peer`) with HTTP 403 Forbidden so remote hosts reaching
  *   a `--bind '*'` Rex forward can NEVER bypass `pi-ws-server` loopback auth.
@@ -759,7 +761,7 @@ export async function createScopedRexHubProxy(opts: {
     throw new Error("createScopedRexHubProxy requires a non-empty allowedBearerToken or verifyBearerToken");
   }
 
-  const isAuthorizedUpgrade = (authHeader: string | undefined): boolean => {
+  const isAuthorized = (authHeader: string | undefined): boolean => {
     if (allowedToken && timingSafeBearerMatch(authHeader, allowedToken)) return true;
     if (verifyBearerToken && typeof authHeader === "string") {
       const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
@@ -774,15 +776,18 @@ export async function createScopedRexHubProxy(opts: {
     const method = (req.method || "GET").toUpperCase();
     const rawUrl = req.url || "/";
     let pathname = "/";
+    let search = "";
     try {
-      pathname = new URL(rawUrl, "http://127.0.0.1").pathname;
+      ({ pathname, search } = new URL(rawUrl, "http://127.0.0.1"));
     } catch {
       res.writeHead(400, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "Invalid request URL" }));
       return;
     }
 
-    if (method !== "GET" || pathname !== "/api/health") {
+    const isHealth = method === "GET" && pathname === "/api/health";
+    // The hub checks the token again. It must never see a request without one, as it trusts this machine.
+    if (!isHealth && !(isPeerAuthorizedComsHttpRoute(method, pathname) && isAuthorized(req.headers.authorization))) {
       defaultLog.warn("rex_forward_proxy_blocked_http", { method, pathname });
       res.writeHead(403, { "Content-Type": "application/json", "Cache-Control": "no-store" });
       res.end(JSON.stringify({ error: "Forbidden via Rex peer forward proxy" }));
@@ -793,10 +798,17 @@ export async function createScopedRexHubProxy(opts: {
       {
         hostname: targetHost,
         port: targetPort,
-        path: "/api/health",
-        method: "GET",
-        headers: { Host: hostHeader },
-        timeout: 5_000,
+        path: isHealth ? pathname : pathname + search,
+        method,
+        headers: isHealth
+          ? { Host: hostHeader }
+          : {
+              Host: hostHeader,
+              Authorization: req.headers.authorization!,
+              ...(req.headers["content-type"] ? { "Content-Type": req.headers["content-type"] } : {}),
+              ...(req.headers["content-length"] ? { "Content-Length": req.headers["content-length"] } : {}),
+            },
+        timeout: isHealth ? 5_000 : 15_000,
       },
       (upRes) => {
         res.writeHead(upRes.statusCode ?? 502, {
@@ -809,10 +821,11 @@ export async function createScopedRexHubProxy(opts: {
     upstream.on("error", () => {
       if (!res.headersSent) {
         res.writeHead(502, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "Upstream hub health check failed" }));
+        res.end(JSON.stringify({ error: "The hub did not answer" }));
       }
     });
-    upstream.end();
+    upstream.on("timeout", () => upstream.destroy(new Error("timeout")));
+    req.pipe(upstream);
   });
 
   server.on("upgrade", (req, clientSocket: net.Socket, head) => {
@@ -827,7 +840,7 @@ export async function createScopedRexHubProxy(opts: {
       return;
     }
 
-    if (pathname !== "/ws/peer" || !isAuthorizedUpgrade(req.headers.authorization)) {
+    if (pathname !== "/ws/peer" || !isAuthorized(req.headers.authorization)) {
       defaultLog.warn("rex_forward_proxy_blocked_upgrade", {
         pathname,
         hasAuth: Boolean(req.headers.authorization),
@@ -3652,6 +3665,49 @@ export async function startRexForwardShare(
       }
     });
   });
+}
+
+/** `null` while a forward is being started. */
+const sshAgentForwards = new Map<string, ChildProcess | null>();
+
+/**
+ * Forward the user's SSH agent to the session that holds the remote peers, as `ssh -A` does. One forward serves all
+ * peers of a machine, and it ends with this process. A failure is only logged: keys without a passphrase work anyway.
+ */
+export async function startRexSshAgentForward(
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile">,
+  deps: RexDeps = {},
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<void> {
+  if (!env.SSH_AUTH_SOCK || deps.runRex) return;
+  const target = await resolveTargetForRexOp(machine, deps);
+  if (sshAgentForwards.has(target)) return;
+  // Before the first wait, so two peers that start together share one forward.
+  sshAgentForwards.set(target, null);
+  const logger = deps.logger ?? defaultLog;
+  const session = await ensureRexPeersSession(machine, deps).catch((error: unknown) => ({ ok: false as const, error: String(error) }));
+  if (!session.ok) {
+    sshAgentForwards.delete(target);
+    logger.warn?.("rex_ssh_agent_forward_failed", { target, error: session.error });
+    return;
+  }
+  const idShim = createRexIdentityFileEnv(machine, deps.env);
+  const child = spawn(deps.rexBin ?? REX_DEFAULT_BIN, ["-S", target, "forward", "ssh-agent", "--session", session.sessionId], {
+    stdio: "ignore",
+    env: { ...(idShim.env ?? process.env), SSH_AUTH_SOCK: env.SSH_AUTH_SOCK },
+  });
+  sshAgentForwards.set(target, child);
+  const stop = () => child.kill("SIGTERM");
+  process.once("exit", stop);
+  const ended = (detail: Record<string, unknown>) => {
+    if (!sshAgentForwards.delete(target)) return;
+    process.removeListener("exit", stop);
+    idShim.cleanup();
+    logger.warn?.("rex_ssh_agent_forward_ended", { target, ...detail });
+  };
+  child.on("error", (err) => ended({ error: err.message }));
+  child.on("exit", (code) => ended({ code }));
+  child.unref();
 }
 
 // ── Live Rex Attach Plan (`rex split` / `rex window new` / `rex -S ...` — ZERO SSH fallback) ──

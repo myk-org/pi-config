@@ -27,25 +27,43 @@ export declare const HOST_QODO_ALLOWLIST_FILES: readonly [
   "cli-managed-skills.json",
   "update-base-url",
 ];
-export declare const GLOBAL_PI_EXCLUDED_FILES: Set<string>;
 export declare const EXCLUDED_DYNAMIC_FILE_RE: RegExp;
-export declare const GLOBAL_PI_STATIC_FILE_MOUNTS: ReadonlyArray<{
-  relSource: string;
-  stageName: string;
+export declare const HOST_AGENT_FILES: readonly string[];
+export declare const HOST_AGENT_DIRS: readonly string[];
+export declare const LOGIN_FILES: readonly string[];
+export declare const CONTAINER_LOGIN_ROOT: string;
+export declare const HOST_PI_FILES: readonly string[];
+export declare const HOST_HOME_ITEMS: readonly string[];
+export declare const CONTAINER_HOME: string;
+
+/** A file or folder of the host that a peer uses directly. */
+export interface HostMount {
+  hostPath: string;
   containerPath: string;
-  base: string;
-  agentPlaceholder?: string;
-}>;
-export declare const GLOBAL_PI_STATIC_DIR_MOUNTS: ReadonlyArray<{
-  relSource: string;
-  stageName: string;
-  containerPath: string;
-  base: string;
-  agentPlaceholderDir?: string;
-}>;
+  readOnly?: boolean;
+}
+export declare function expandHostMounts(mounts: readonly HostMount[], opts?: { homeDir?: string }): HostMount[];
+export declare function listHostEnvFiles(opts: {
+  homeDir: string;
+  env: NodeJS.ProcessEnv | Record<string, string | undefined>;
+}): string[];
+export declare function listHostHomeMounts(opts?: {
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv | Record<string, string | undefined>;
+  cwd?: string;
+  platform?: string;
+}): HostMount[];
+export interface HostGitConfigEntry {
+  key: string;
+  value: string | null;
+}
+export declare function readHostGitConfig(opts?: {
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv | Record<string, string | undefined>;
+  cwd?: string;
+  execFn?: typeof execFileSync;
+}): HostGitConfigEntry[];
 export declare const VALID_PEER_CONTAINER_RE: RegExp;
-export declare const DEFAULT_PASSTHROUGH_ENV_KEYS: string[];
-export declare const PROVIDER_ENV_PASSTHROUGH_MAP: Record<string, string[]>;
 export declare const SAFE_GIT_INSPECT_FLAGS: string[];
 
 export interface PodmanSpecLogger {
@@ -86,14 +104,7 @@ export interface PodmanRunArgsOptions {
   extraPodmanFlags?: readonly string[];
   piConfigDir?: string | null;
   agentDir: string;
-  hostAuthJsonPath?: string | null;
-  hostModelsJsonPath?: string | null;
-  hostSkillsDir?: string | null;
-  hostAgentsSkillsDir?: string | null;
-  hostAgentsDir?: string | null;
-  hostPromptsDir?: string | null;
-  hostPackageMounts?: ReadonlyArray<{ hostPath: string; containerPath: string }>;
-  hostGlobalPiMounts?: ReadonlyArray<{ hostPath: string; containerPath: string }>;
+  hostMounts?: readonly HostMount[];
   entrypointPath?: string | null;
   gitconfigSeedPath?: string | null;
   hostGlobalGitignorePath?: string | null;
@@ -124,12 +135,9 @@ export interface PodmanRunArgsOptions {
   wsHubTokenEnv?: boolean;
   envFile?: string | null;
   env?: NodeJS.ProcessEnv | Record<string, string | undefined>;
-  passthroughEnvKeys?: readonly string[];
 }
 
-export declare function isExcludedGlobalPiFileName(name: unknown): boolean;
 export declare function isMountableHostMemoryDir(dirPath: unknown): dirPath is string;
-export declare function isAllowedGlobalPiContainerMountPath(containerPath: unknown): containerPath is string;
 export declare function isValidPeerContainerName(value: unknown): value is string;
 export declare function sanitizeContainerToken(value: unknown, maxLen?: number): string;
 export declare function buildPeerContainerName(project: unknown, cname: unknown): string;
@@ -137,17 +145,9 @@ export declare function isValidPeerModelToken(value: unknown): value is string;
 export declare function validatePodmanMemory(raw: unknown): { ok: true; value: string } | { ok: false; error: string };
 export declare function normalizePodmanResources(raw?: { cpus?: unknown; memory?: unknown; pidsLimit?: unknown }): NormalizedPodmanResources;
 export declare function parseSupervisorPodmanFlags(argv?: readonly string[]): NormalizedPodmanResources;
-export declare function resolveProviderPassthroughEnvKeys(
-  provider: unknown,
-  hostModelsJsonPath?: string | null,
-  modelId?: string | null,
-): string[];
 export declare function collectPodmanPassthroughEnvEntries(opts?: {
   env?: NodeJS.ProcessEnv | Record<string, string | undefined>;
-  passthroughEnvKeys?: readonly string[];
-  provider?: string | null;
-  model?: string | null;
-  hostModelsJsonPath?: string | null;
+  hostMounts?: readonly HostMount[];
   explicitEnvKeys?: ReadonlySet<string>;
   excludeKeys?: ReadonlySet<string>;
   rejectControlChars?: boolean;
@@ -192,13 +192,14 @@ export declare function stageHostGlobalGitignoreForPodman(
 ): string | null;
 export declare function formatGitconfigSeed(
   identity: Partial<HostGitIdentity> | null | undefined,
-  opts?: { hostGlobalGitignorePath?: string | null },
+  opts?: { hostGlobalGitignorePath?: string | null; hostConfig?: readonly HostGitConfigEntry[] },
 ): string;
 export declare function writeGitconfigSeed(
   sandboxDir: string,
   sourceCwd: string,
   opts?: {
     identity?: HostGitIdentity;
+    homeDir?: string;
     hostGlobalGitignorePath?: string | null;
     execFileSync?: typeof execFileSync;
   },
@@ -213,5 +214,4 @@ export declare function buildContainerSettingsJson(
     prompts?: string[];
   },
 ): Record<string, unknown>;
-export declare function rewriteRemotePodmanSettingsJson(rawText: string | null | undefined): string;
 export declare function buildPodmanRunArgs(opts: PodmanRunArgsOptions): string[];

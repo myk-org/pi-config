@@ -67,42 +67,201 @@ const HOST_QODO_ALLOWLIST_FILES = [
   "update-base-url",
 ];
 
-const GLOBAL_PI_EXCLUDED_FILES = new Set([
-  ".env",
-  "discord.env",
-  "discord-state.json",
-  "pi-config-last-version",
-  ".approval-hmac-key",
-]);
-
 const EXCLUDED_DYNAMIC_FILE_RE =
   /(?:^\.env$|\.env$|\.log$|\.lock$|\.db$|\.sqlite[^/]*$|\.bak(?:\.|$))/i;
 
-/** Static global `~/.pi/` and `~/.pi/agent/` files mirrored read-only into Podman peers when present. */
-const GLOBAL_PI_STATIC_FILE_MOUNTS = [
-  { relSource: "pi-config-settings.json", stageName: "pi-config-settings.json", containerPath: "/home/peer/.pi/pi-config-settings.json", base: "pi" },
-  { relSource: "pi-config-settings.jsonc", stageName: "pi-config-settings.jsonc", containerPath: "/home/peer/.pi/pi-config-settings.jsonc", base: "pi" },
-  { relSource: "web-search.json", stageName: "web-search.json", containerPath: "/home/peer/.pi/web-search.json", base: "pi" },
-  { relSource: "mcp.json", stageName: "agent-mcp.json", containerPath: "/home/peer/.pi/agent/mcp.json", base: "agent", agentPlaceholder: "mcp.json" },
-  { relSource: "secrets.jsonc", stageName: "agent-secrets.jsonc", containerPath: "/home/peer/.pi/agent/secrets.jsonc", base: "agent", agentPlaceholder: "secrets.jsonc" },
+/** What the user's own Pi reads from `~/.pi/agent` (`agent`) and `~/.pi` (`pi`). Its peers use the same files. */
+const HOST_AGENT_FILES = [
+  "auth.json", "mcp-auth.json", "models.json", "mcp.json", "secrets.jsonc",
+  "AGENTS.override.md", "AGENTS.md", "CLAUDE.md", "SYSTEM.md", "APPEND_SYSTEM.md",
+];
+/** Files with logins that are renewed while they are used. */
+const LOGIN_FILES = ["auth.json", "mcp-auth.json"];
+const CONTAINER_LOGIN_ROOT = "/opt/host-login";
+const HOST_AGENT_DIRS = ["skills", "agents", "prompts", "rules"];
+const HOST_PI_FILES = ["pi-config-settings.json", "pi-config-settings.jsonc", "web-search.json"];
+
+/** Keys, logins and tool config in the home folder. */
+const HOST_HOME_ITEMS = [
+  ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".password-store", ".vault-token",
+  ".netrc", ".npmrc", ".pypirc", ".git-credentials",
+  ".config/gh", ".config/glab-cli", ".config/gcloud", ".config/hub", ".config/op",
 ];
 
-/** Static global `~/.pi/` and `~/.pi/agent/` directories mirrored read-only into Podman peers when present. */
-const GLOBAL_PI_STATIC_DIR_MOUNTS = [
-  { relSource: "skills", stageName: "host-pi-skills", containerPath: "/home/peer/.pi/skills", base: "pi" },
-  { relSource: "rules", stageName: "host-rules", containerPath: "/home/peer/.pi/agent/rules", base: "agent", agentPlaceholderDir: "rules" },
-];
+const CONTAINER_HOME = "/home/peer";
+const CONTAINER_SSH_AGENT = "/opt/ssh-agent.sock";
+const CONTAINER_GPG_AGENT = "/opt/gpg-agent.sock";
+/** The container has its own files here, so a link of the host never covers them. */
+const CONTAINER_OWN_RE = /^\/(?:(?:usr|etc|proc|sys|dev|bin|sbin|lib|lib64|boot)(?:\/|$)|run(?:\/(?!media\/)|$)|opt\/(?:pi-config|node_modules|entrypoint\.sh)(?:\/|$)|(?:opt|home|home\/peer|workspace|var|root|tmp)?$)/;
+const UNMOUNTABLE_PATH_RE = /[:\x00-\x1f\x7f]/;
 
-const ALLOWED_GLOBAL_PI_CONTAINER_PATHS = new Set([
-  ...GLOBAL_PI_STATIC_FILE_MOUNTS.map((m) => m.containerPath),
-  ...GLOBAL_PI_STATIC_DIR_MOUNTS.map((m) => m.containerPath),
-]);
-const ALLOWED_AGENT_EXT_CONFIG_CONTAINER_RE = /^\/home\/peer\/\.pi\/agent\/extensions\/([^/]+\.jsonc?)$/i;
+function isPathWithin(candidate, root) {
+  return candidate === root || candidate.startsWith(root.endsWith("/") ? root : `${root}/`);
+}
 
-function isExcludedGlobalPiFileName(name) {
-  if (typeof name !== "string" || !name) return true;
-  if (GLOBAL_PI_EXCLUDED_FILES.has(name)) return true;
-  return EXCLUDED_DYNAMIC_FILE_RE.test(name);
+/**
+ * Add what links in the mounted folders lead to, at the place where the container looks for it.
+ * A link then works in the container as it does on the host.
+ */
+function expandHostMounts(mounts, { homeDir = os.homedir() } = {}) {
+  const realHome = realPathOrNull(homeDir) ?? homeDir;
+  const found = new Map();
+  const isCovered = (target) => [...found.keys()].some((root) => root !== target && isPathWithin(target, root));
+  const queue = mounts.map((mount) => ({ ...mount, isLinkTarget: false }));
+  while (queue.length > 0) {
+    const { hostPath, containerPath, readOnly, isLinkTarget, linksStay } = queue.shift();
+    const real = realPathOrNull(hostPath);
+    if (!real || UNMOUNTABLE_PATH_RE.test(real) || UNMOUNTABLE_PATH_RE.test(containerPath)) continue;
+    if (found.has(containerPath) || (isLinkTarget && (CONTAINER_OWN_RE.test(containerPath) || isCovered(containerPath)))) continue;
+    // A link to the home folder, or above it, would bring everything along.
+    if (isPathWithin(realHome, real)) continue;
+    found.set(containerPath, { hostPath: real, containerPath, readOnly: readOnly === true, isLinkTarget });
+    for (const link of linksStay ? [] : listLinks(real)) {
+      let text;
+      try {
+        text = fs.readlinkSync(path.join(real, link));
+      } catch {
+        continue;
+      }
+      const target = path.posix.resolve(path.posix.dirname(`${containerPath}/${link}`), text);
+      queue.push({ hostPath: path.join(real, link), containerPath: target, readOnly, isLinkTarget: true });
+    }
+  }
+  // Podman mounts in this order, so a folder comes before what lies in it.
+  return [...found.values()]
+    .filter((mount) => !mount.isLinkTarget || !isCovered(mount.containerPath))
+    .sort((a, b) => a.containerPath.split("/").length - b.containerPath.split("/").length)
+    .map(({ hostPath, containerPath, readOnly }) => ({ hostPath, containerPath, readOnly }));
+}
+
+function realPathOrNull(filePath) {
+  try {
+    return fs.realpathSync(filePath);
+  } catch {
+    return null;
+  }
+}
+
+/** Links in a folder, relative to it. Installed packages and caches only link within themselves. */
+function listLinks(rootDir) {
+  const links = [];
+  const queue = [""];
+  for (let budget = 20_000; queue.length > 0 && budget > 0;) {
+    const rel = queue.shift();
+    let entries;
+    try {
+      entries = fs.readdirSync(path.join(rootDir, rel), { withFileTypes: true });
+    } catch {
+      continue; // a file, or not readable
+    }
+    budget -= entries.length;
+    for (const entry of entries) {
+      const child = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isSymbolicLink()) links.push(child);
+      else if (entry.isDirectory() && !["node_modules", ".git", "cache"].includes(entry.name)) queue.push(child);
+    }
+  }
+  return links;
+}
+
+/** Files that an environment variable names, such as GOOGLE_APPLICATION_CREDENTIALS. */
+function listHostEnvFiles({ homeDir, env }) {
+  const files = new Set();
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value !== "string" || !path.isAbsolute(value) || isHostOnlyEnvKey(key)) continue;
+    if (isPathWithin(value, homeDir) && fs.statSync(value, { throwIfNoEntry: false })?.isFile()) files.add(path.resolve(value));
+  }
+  return [...files];
+}
+
+/**
+ * What the servers in `mcp.json` need from the home folder: a script comes with its project, so it finds its
+ * modules. Other programs come alone.
+ */
+function listMcpServerPaths({ homeDir, cwd }) {
+  const paths = new Set();
+  for (const file of [path.join(homeDir, ".pi", "agent", "mcp.json"), path.join(cwd, ".pi", "mcp.json")]) {
+    let servers;
+    try {
+      servers = Object.values(JSON.parse(fs.readFileSync(file, "utf8")).mcpServers ?? {});
+    } catch {
+      continue; // no such file, or not valid
+    }
+    for (const value of servers.flatMap((server) => [server?.command, server?.cwd, ...[server?.args ?? []].flat()])) {
+      if (typeof value !== "string" || !path.isAbsolute(value) || !isPathWithin(value, homeDir) || !fs.existsSync(value)) continue;
+      let found = path.resolve(value);
+      for (let dir = path.dirname(found); dir !== homeDir && isPathWithin(dir, homeDir); dir = path.dirname(dir)) {
+        if (["package.json", "pyproject.toml"].some((name) => fs.existsSync(path.join(dir, name)))) {
+          found = dir;
+          break;
+        }
+      }
+      paths.add(found);
+    }
+  }
+  return [...paths];
+}
+
+/**
+ * The user's global git config as git itself sees it in `cwd`, with its includes. A value that is a path in
+ * the home folder has the full path.
+ * @returns {Array<{ key: string, value: string | null }>}
+ */
+function readHostGitConfig({ homeDir = os.homedir(), env = process.env, cwd = homeDir, execFn = execFileSync } = {}) {
+  let out;
+  try {
+    out = String(execFn("git", ["config", "--global", "--includes", "--list", "-z"], {
+      cwd, env: { ...env, HOME: homeDir }, encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "ignore"],
+    }));
+  } catch {
+    return []; // no git, or no config
+  }
+  return out.split("\0").filter(Boolean).flatMap((entry) => {
+    const end = entry.indexOf("\n");
+    const key = end === -1 ? entry : entry.slice(0, end);
+    // The includes are part of the list already. The peer has its own path for the ignore file.
+    if (/^include(?:if\..*)?\.path$/i.test(key) || key === "core.excludesfile") return [];
+    const value = end === -1 ? null : entry.slice(end + 1);
+    return [{ key, value: value?.startsWith("~/") ? path.join(homeDir, value.slice(2)) : value }];
+  });
+}
+
+function formatGitConfig(entries) {
+  return entries.map(({ key, value }) => {
+    const section = key.slice(0, key.indexOf("."));
+    const name = key.slice(key.lastIndexOf(".") + 1);
+    const subsection = key.slice(section.length + 1, -name.length - 1);
+    const escape = (text) => text.replace(/[\\"]/g, "\\$&");
+    const header = subsection ? `[${section} "${escape(subsection)}"]` : `[${section}]`;
+    if (value === null) return `${header}\n\t${name}\n`;
+    return `${header}\n\t${name} = "${escape(value).replace(/\n/g, "\\n").replace(/\t/g, "\\t")}"\n`;
+  }).join("");
+}
+
+/** The user's keys, logins and tool config for a local peer, and the SSH agent. */
+function listHostHomeMounts({ homeDir = os.homedir(), env = process.env, cwd = homeDir, platform = process.platform } = {}) {
+  const mounts = [];
+  for (const item of HOST_HOME_ITEMS) {
+    const hostPath = path.join(homeDir, item);
+    if (!fs.existsSync(hostPath)) continue;
+    mounts.push({ hostPath, containerPath: `${CONTAINER_HOME}/${item}` });
+    // Config files also name these with the full path of the host, such as IdentityFile.
+    mounts.push({ hostPath, containerPath: hostPath });
+  }
+  for (const file of [...listHostEnvFiles({ homeDir, env }), ...listMcpServerPaths({ homeDir, cwd })]) mounts.push({ hostPath: file, containerPath: file });
+  for (const { key, value } of readHostGitConfig({ homeDir, env, cwd })) {
+    // Such as core.hooksPath or an ssh signing key. These two only list the user's other repositories.
+    if (key === "safe.directory" || key === "maintenance.repo") continue;
+    if (value && isPathWithin(value, homeDir) && fs.existsSync(value)) mounts.push({ hostPath: value, containerPath: value });
+  }
+  // Podman on macOS runs in a virtual machine, which cannot reach a socket of the host.
+  if (platform === "linux") {
+    const gpgAgent = env.XDG_RUNTIME_DIR && path.join(env.XDG_RUNTIME_DIR, "gnupg", "S.gpg-agent");
+    for (const [socket, containerPath] of [[env.SSH_AUTH_SOCK, CONTAINER_SSH_AGENT], [gpgAgent, CONTAINER_GPG_AGENT]]) {
+      if (socket && fs.statSync(socket, { throwIfNoEntry: false })?.isSocket()) mounts.push({ hostPath: socket, containerPath });
+    }
+  }
+  return mounts;
 }
 
 function isMountableHostMemoryDir(dirPath) {
@@ -113,17 +272,6 @@ function isMountableHostMemoryDir(dirPath) {
     !dirPath.includes("..") &&
     !/[:\x00-\x1f\x7f]/.test(dirPath)
   );
-}
-
-function isAllowedGlobalPiContainerMountPath(containerPath) {
-  if (typeof containerPath !== "string" || !containerPath) return false;
-  if (containerPath.includes("..") || /[:\x00-\x1f\x7f]/.test(containerPath)) return false;
-  if (ALLOWED_GLOBAL_PI_CONTAINER_PATHS.has(containerPath)) return true;
-  const extMatch = containerPath.match(ALLOWED_AGENT_EXT_CONFIG_CONTAINER_RE);
-  if (extMatch) {
-    return !isExcludedGlobalPiFileName(extMatch[1]);
-  }
-  return false;
 }
 
 /** Strict validation pattern for deterministic Podman peer container names (`pi-peer-...`). */
@@ -256,136 +404,28 @@ function parseSupervisorPodmanFlags(argv = []) {
   });
 }
 
-const DEFAULT_PASSTHROUGH_ENV_KEYS = [
-  "GITHUB_TOKEN",
-  "GH_TOKEN",
-  "GEMINI_API_KEY",
-  "OPENAI_API_KEY",
-  "ANTHROPIC_API_KEY",
-  "CLAUDE_CODE_OAUTH_TOKEN",
-  "OPENROUTER_API_KEY",
-  "GOOGLE_CLOUD_PROJECT",
-  "GOOGLE_CLOUD_LOCATION",
-  "ANTHROPIC_VERTEX_PROJECT_ID",
-  "CLOUD_ML_REGION",
+const PASSED_PI_ENV_KEYS = new Set([
   "PI_LOG_LEVEL",
   "PI_COMS_INSTANCE_ID",
   "PI_COMS_SHUTDOWN_TOKEN",
   "PI_COMS_PARENT_SESSION_ID",
-];
-
-/**
- * Provider-specific environment credential keys forwarded by key name (`-e KEY` locally or via
- * `0o600` `--env-file` remotely — never values on argv) when a Podman peer is launched with
- * `--provider <provider>` (#1770).
- */
-const PROVIDER_ENV_PASSTHROUGH_MAP = {
-  anthropic: ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY"],
-  "anthropic-vertex": ["ANTHROPIC_VERTEX_PROJECT_ID", "CLOUD_ML_REGION", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"],
-  openai: ["OPENAI_API_KEY"],
-  azure: [
-    "AZURE_OPENAI_API_KEY",
-    "AZURE_OPENAI_BASE_URL",
-    "AZURE_OPENAI_RESOURCE_NAME",
-    "AZURE_OPENAI_API_VERSION",
-    "AZURE_OPENAI_DEPLOYMENT_NAME_MAP",
-  ],
-  "azure-openai-responses": [
-    "AZURE_OPENAI_API_KEY",
-    "AZURE_OPENAI_BASE_URL",
-    "AZURE_OPENAI_RESOURCE_NAME",
-    "AZURE_OPENAI_API_VERSION",
-    "AZURE_OPENAI_DEPLOYMENT_NAME_MAP",
-  ],
-  google: ["GEMINI_API_KEY"],
-  "google-vertex": ["GOOGLE_CLOUD_API_KEY", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"],
-  xai: ["XAI_API_KEY"],
-  groq: ["GROQ_API_KEY"],
-  cerebras: ["CEREBRAS_API_KEY"],
-  deepseek: ["DEEPSEEK_API_KEY"],
-  mistral: ["MISTRAL_API_KEY"],
-  openrouter: ["OPENROUTER_API_KEY"],
-  "vercel-ai-gateway": ["AI_GATEWAY_API_KEY"],
-  nvidia: ["NVIDIA_API_KEY"],
-  typesafe: ["TYPESAFE_API_KEY"],
-  radius: ["RADIUS_API_KEY"],
-  zai: ["ZAI_API_KEY"],
-  "zai-coding-cn": ["ZAI_CODING_CN_API_KEY"],
-  minimax: ["MINIMAX_API_KEY"],
-  "minimax-cn": ["MINIMAX_CN_API_KEY"],
-  moonshotai: ["MOONSHOT_API_KEY"],
-  "moonshotai-cn": ["MOONSHOT_API_KEY"],
-  huggingface: ["HF_TOKEN"],
-  fireworks: ["FIREWORKS_API_KEY"],
-  together: ["TOGETHER_API_KEY"],
-  baseten: ["BASETEN_API_KEY"],
-  opencode: ["OPENCODE_API_KEY"],
-  "opencode-go": ["OPENCODE_API_KEY"],
-  "kimi-coding": ["KIMI_API_KEY"],
-  meta: ["META_API_KEY"],
-  "cloudflare-workers-ai": ["CLOUDFLARE_API_KEY", "CLOUDFLARE_ACCOUNT_ID"],
-  "cloudflare-ai-gateway": ["CLOUDFLARE_API_KEY", "CLOUDFLARE_ACCOUNT_ID"],
-  xiaomi: ["XIAOMI_API_KEY"],
-  "xiaomi-token-plan-cn": ["XIAOMI_TOKEN_PLAN_CN_API_KEY"],
-  "xiaomi-token-plan-ams": ["XIAOMI_TOKEN_PLAN_AMS_API_KEY"],
-  "xiaomi-token-plan-sgp": ["XIAOMI_TOKEN_PLAN_SGP_API_KEY"],
-  "ant-ling": ["ANT_LING_API_KEY"],
-  "qwen-token-plan": ["QWEN_TOKEN_PLAN_TEAM_API_KEY", "QWEN_TOKEN_PLAN_API_KEY"],
-  "qwen-token-plan-cn": ["QWEN_TOKEN_PLAN_TEAM_CN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY"],
-  "qwen-token-plan-individual": ["QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY", "QWEN_TOKEN_PLAN_API_KEY"],
-  "qwen-token-plan-individual-cn": ["QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY"],
-  "github-copilot": ["COPILOT_GITHUB_TOKEN"],
-  "amazon-bedrock": [
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "AWS_REGION",
-    "AWS_DEFAULT_REGION",
-    "AWS_BEARER_TOKEN_BEDROCK",
-  ],
-};
-
-const SAFE_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
-const RESERVED_CONTAINER_ENV_KEYS = new Set([
-  "HOME",
-  "PATH",
-  "XDG_CONFIG_HOME",
-  "GIT_CONFIG_GLOBAL",
-  "GIT_CONFIG_SYSTEM",
-  "GIT_CONFIG_COUNT",
-  "GIT_CONFIG_PARAMETERS",
-  "RTK_TELEMETRY_DISABLED",
-  "QODO_HOME",
-  "PI_MODEL",
-  "PI_PROVIDER",
-  "PI_PRIMARY_MODEL",
-  "PI_CODING_AGENT_DIR",
-  "PI_COMS_DIR",
-  "PI_COMS_SUPERVISED_PEER",
-  "PI_COMS_CONTAINER_NAME",
-  "PI_COMS_INSTANCE_ID",
-  "PI_COMS_SHUTDOWN_TOKEN",
-  "PI_COMS_PARENT_SESSION_ID",
-  "PI_COMS_SPAWN_INSTANCE_ID",
-  "PI_CWD_BOUNDARY_MODE",
-  "PI_CWD_BOUNDARY_ROOT",
-  "PI_PEER_HOME",
-  "PI_PEER_CNAME",
-  "PI_PEER_PROJECT",
-  "PI_PEER_PURPOSE",
-  "PI_PEER_SESSION",
-  "PI_PEER_PROVIDER",
-  "PI_PEER_MODEL",
-  "PI_PIDASH_HOST",
-  "PI_PIDASH_PORT",
-  "PI_PIDIFF_HOST",
-  "PI_PIDIFF_PORT",
-  "__PI_CONFIG_SESSION_ID",
-  "__PI_PARENT_SESSION_ID",
-  "PI_SUBAGENT_CHILD",
-  "PI_SUBAGENT_NAME",
 ]);
+
+/** Variables that describe the host itself, or the session of its Pi. A container has its own. */
+const HOST_ONLY_ENV_RE = new RegExp(`^(?:${[
+  "PI_.*", "__PI_.*",
+  "PATH", "MANPATH", "INFOPATH", "PYTHONPATH", "NODE_PATH", "GOPATH", "CLASSPATH", "PKG_CONFIG_PATH", "LD_.*", "DYLD_.*",
+  "HOME", "USER", "USERNAME", "LOGNAME", "SHELL", "PWD", "OLDPWD", "SHLVL", "_", "HOST", "HOSTNAME", "container",
+  "TERM.*", "COLORTERM", "TMUX.*", "TMP", "TEMP", "TMPDIR", "LANG", "LANGUAGE", "LC_.*",
+  "DISPLAY", "WAYLAND_.*", "XAUTHORITY", "XDG_.*", "DBUS_.*", "INVOCATION_ID", "JOURNAL_STREAM", "SYSTEMD_.*",
+  "SSH_AUTH_SOCK", "SSH_AGENT_PID", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "SSH_ASKPASS.*", "GPG_TTY", "GPG_AGENT_INFO",
+  "NODE_OPTIONS", "npm_.*", "NPM_CONFIG_PREFIX", "PYTHONHOME", "VIRTUAL_ENV.*", "CONDA_.*",
+  "GIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|PREFIX|EXEC_PATH|ASKPASS|CONFIG.*)",
+].join("|")})$`);
+
+function isHostOnlyEnvKey(key) {
+  return !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || (HOST_ONLY_ENV_RE.test(key) && !PASSED_PI_ENV_KEYS.has(key));
+}
 
 /** Hardened git flags preventing repository-controlled `.git/config` hooks/fsmonitor execution on the host. */
 const SAFE_GIT_INSPECT_FLAGS = [
@@ -396,108 +436,23 @@ const SAFE_GIT_INSPECT_FLAGS = [
   "-c", "core.editor=false",
 ];
 
-function extractInterpolatedEnvRefs(raw) {
-  if (typeof raw !== "string" || !raw || raw.startsWith("!")) return [];
-  const refs = [];
-  for (let i = 0; i < raw.length; i++) {
-    if (raw[i] !== "$") continue;
-    const next = raw[i + 1];
-    if (next === "$" || next === "!") {
-      i++;
-      continue;
-    }
-    if (next === "{") {
-      const end = raw.indexOf("}", i + 2);
-      if (end > i + 2) {
-        const name = raw.slice(i + 2, end);
-        if (SAFE_ENV_KEY_RE.test(name)) refs.push(name);
-        i = end;
-      }
-      continue;
-    }
-    const match = /^[A-Za-z_][A-Za-z0-9_]*/.exec(raw.slice(i + 1));
-    if (match) {
-      refs.push(match[0]);
-      i += match[0].length;
-    }
-  }
-  return refs;
-}
-
 /**
- * Resolve additional provider-scoped env credential keys to forward into a Podman peer container
- * from built-in provider mappings and optional `models.json` `$NAME`/`${NAME}` references (#1770).
- */
-function resolveProviderPassthroughEnvKeys(provider, hostModelsJsonPath = null, modelId = null) {
-  if (typeof provider !== "string" || !provider.trim()) return [];
-  const normalized = provider.trim();
-  const targetModel = typeof modelId === "string" && modelId.trim() ? modelId.trim() : null;
-  const mapped = Object.hasOwn(PROVIDER_ENV_PASSTHROUGH_MAP, normalized)
-    ? PROVIDER_ENV_PASSTHROUGH_MAP[normalized]
-    : undefined;
-  const keys = new Set(Array.isArray(mapped) ? mapped : []);
-  const addEnvRefs = (raw) => {
-    for (const ref of extractInterpolatedEnvRefs(raw)) {
-      if (!RESERVED_CONTAINER_ENV_KEYS.has(ref)) {
-        keys.add(ref);
-      }
-    }
-  };
-  const addHeaderObjRefs = (headers) => {
-    if (!headers || typeof headers !== "object") return;
-    for (const val of Object.values(headers)) addEnvRefs(val);
-  };
-  if (typeof hostModelsJsonPath === "string" && hostModelsJsonPath.trim()) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(hostModelsJsonPath, "utf8"));
-      const providers = parsed?.providers;
-      const entry =
-        providers && typeof providers === "object" && Object.hasOwn(providers, normalized)
-          ? providers[normalized]
-          : null;
-      if (entry && typeof entry === "object") {
-        addEnvRefs(entry.apiKey); // pragma: allowlist secret
-        addHeaderObjRefs(entry.headers);
-        if (targetModel) {
-          const modelsList = Array.isArray(entry.models) ? entry.models : [];
-          const overridesObj =
-            entry.modelOverrides && typeof entry.modelOverrides === "object" ? entry.modelOverrides : null;
-          const chatDef = modelsList.find((m) => m && typeof m === "object" && m.id === targetModel);
-          const overrideHeaders =
-            overridesObj && Object.hasOwn(overridesObj, targetModel) ? overridesObj[targetModel]?.headers : undefined;
-          const combined = {
-            ...(overrideHeaders && typeof overrideHeaders === "object" ? overrideHeaders : undefined),
-            ...(chatDef?.headers && typeof chatDef.headers === "object" ? chatDef.headers : undefined),
-          };
-          addHeaderObjRefs(combined);
-        }
-      }
-    } catch {
-      /* ignore missing/unreadable models.json */
-    }
-  }
-  return [...keys];
-}
-
-/**
- * Shared passthrough env-var collector used by BOTH local `buildPodmanRunArgs()` (`-e KEY`)
- * and remote `spawnRemotePeerViaRex()` (`0o600` `--env-file`).
+ * The user's environment for a peer: everything but what describes the host. Used by local peers (`-e KEY`)
+ * and remote peers (a `0o600` `--env-file`), so no value is ever in a command line.
+ * @returns {Array<[string, string]>}
  */
 function collectPodmanPassthroughEnvEntries(opts = {}) {
-  const env = opts.env ?? process.env;
-  const baseKeys = opts.passthroughEnvKeys ?? DEFAULT_PASSTHROUGH_ENV_KEYS;
-  const providerKeys =
-    typeof opts.provider === "string" && opts.provider.trim()
-      ? resolveProviderPassthroughEnvKeys(opts.provider, opts.hostModelsJsonPath ?? null, opts.model ?? null)
-      : [];
-  const seen = new Set();
   const out = [];
-  for (const key of [...baseKeys, ...providerKeys]) {
-    if (seen.has(key)) continue;
-    seen.add(key);
+  for (const [key, val] of Object.entries(opts.env ?? process.env)) {
+    if (typeof val !== "string" || val.length === 0 || isHostOnlyEnvKey(key)) continue;
     if (opts.explicitEnvKeys?.has(key) || opts.excludeKeys?.has(key)) continue;
-    const val = env?.[key];
-    if (typeof val !== "string" || val.length === 0) continue;
+    // A path of the host is only of use when the peer has it too.
+    if (
+      path.isAbsolute(val) && fs.existsSync(val) &&
+      !(opts.hostMounts ?? []).some((mount) => isPathWithin(path.resolve(val), mount.containerPath))
+    ) {
+      continue;
+    }
     if (opts.rejectControlChars && /[\r\n\0]/.test(val)) {
       opts.onSkippedValue?.(key);
       continue;
@@ -951,7 +906,7 @@ function formatGitconfigSeed(identity, opts = {}) {
     lines.push("[core]", `\texcludesFile = ${CONTAINER_GLOBAL_GITIGNORE_PATH}`);
   }
   lines.push("[safe]", "\tdirectory = *");
-  return `${lines.join("\n")}\n`;
+  return `${formatGitConfig(opts.hostConfig ?? [])}${lines.join("\n")}\n`;
 }
 
 function writeGitconfigSeed(sandboxDir, sourceCwd, opts = {}) {
@@ -959,6 +914,7 @@ function writeGitconfigSeed(sandboxDir, sourceCwd, opts = {}) {
   const identity = opts.identity ?? resolveHostGitIdentity(sourceCwd, opts.execFileSync ?? execFileSync);
   const content = formatGitconfigSeed(identity, {
     hostGlobalGitignorePath: opts.hostGlobalGitignorePath,
+    hostConfig: readHostGitConfig({ cwd: sourceCwd, ...(opts.homeDir ? { homeDir: opts.homeDir } : {}) }),
   });
   fs.writeFileSync(seedPath, content, { mode: 0o600 });
   return seedPath;
@@ -966,7 +922,7 @@ function writeGitconfigSeed(sandboxDir, sourceCwd, opts = {}) {
 
 /**
  * Shared Podman container `settings.json` object builder used by BOTH local `prepareSandboxAgentDir()`
- * and remote `rewriteRemotePodmanSettingsJson()`.
+ * and the pack for remote peers.
  */
 function buildContainerSettingsJson(hostSettings, opts = {}) {
   const basePackages = opts.defaultPackages ?? [
@@ -979,111 +935,16 @@ function buildContainerSettingsJson(hostSettings, opts = {}) {
   const skills = opts.skills ?? [];
   const prompts = opts.prompts ?? [];
 
+  // Paths and commands of the host, and what this function sets itself.
+  const { shellPath, sessionDir, npmCommand, themes, packages: _p, extensions: _e, skills: _s, prompts: _r, ...sameAsHost } = hostSettings;
   return {
-    ...(typeof hostSettings.defaultProvider === "string" ? { defaultProvider: hostSettings.defaultProvider } : {}),
-    ...(typeof hostSettings.defaultModel === "string" ? { defaultModel: hostSettings.defaultModel } : {}),
-    ...(typeof hostSettings.theme === "string" ? { theme: hostSettings.theme } : {}),
-    ...(typeof hostSettings.defaultThinkingLevel === "string" ? { defaultThinkingLevel: hostSettings.defaultThinkingLevel } : {}),
-    ...(typeof hostSettings.steeringMode === "string" ? { steeringMode: hostSettings.steeringMode } : {}),
-    ...(typeof hostSettings.followUpMode === "string" ? { followUpMode: hostSettings.followUpMode } : {}),
-    ...(typeof hostSettings.enableSkillCommands === "boolean" ? { enableSkillCommands: hostSettings.enableSkillCommands } : {}),
+    ...sameAsHost,
     enableInstallTelemetry: false,
     packages: [...basePackages, ...extraPackages],
     ...(extensions.length > 0 ? { extensions } : {}),
     ...(skills.length > 0 ? { skills } : {}),
     ...(prompts.length > 0 ? { prompts } : {}),
   };
-}
-
-function classifyBundledContainerPackage(rawSource) {
-  const trimmed = rawSource.trim();
-  if (!trimmed) return null;
-  if (trimmed === CONTAINER_PI_CONFIG_DIR) return CONTAINER_PI_CONFIG_DIR;
-  if (trimmed === "/opt/node_modules/@myk-org/pi-vertex-claude") return "/opt/node_modules/@myk-org/pi-vertex-claude";
-  if (trimmed === "/opt/node_modules/pi-web-access") return "/opt/node_modules/pi-web-access";
-  if (trimmed.startsWith("npm:")) {
-    const spec = trimmed.slice(4).trim();
-    const pkgName = spec.startsWith("@")
-      ? spec.replace(/^(@[^/@]+\/[^/@]+)(?:@.*)?$/, "$1")
-      : spec.replace(/^([^/@]+)(?:@.*)?$/, "$1");
-    if (pkgName === "pi-orchestrator-config") return CONTAINER_PI_CONFIG_DIR;
-    if (pkgName === "@myk-org/pi-vertex-claude") return "/opt/node_modules/@myk-org/pi-vertex-claude";
-    if (pkgName === "pi-web-access") return "/opt/node_modules/pi-web-access";
-  }
-  const normalized = trimmed.replace(/\\/g, "/").replace(/\/+$/, "");
-  if (normalized.endsWith("/pi-orchestrator-config")) return CONTAINER_PI_CONFIG_DIR;
-  return null;
-}
-
-/**
- * Rewrite host `settings.json` for a remote Podman peer container using `buildContainerSettingsJson()`.
- * Maps `"npm:pi-orchestrator-config"` to `"/opt/pi-config"`, maps bundled container packages to
- * `/opt/node_modules/*`, drops host-only local filesystem paths, and sets `enableInstallTelemetry: false`.
- */
-function rewriteRemotePodmanSettingsJson(rawText) {
-  let hostSettings = {};
-  if (typeof rawText === "string" && rawText.trim()) {
-    try {
-      const parsed = JSON.parse(rawText);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        hostSettings = parsed;
-      }
-    } catch {
-      hostSettings = {};
-    }
-  }
-
-  const defaultPackages = [
-    CONTAINER_PI_CONFIG_DIR,
-    "/opt/node_modules/@myk-org/pi-vertex-claude",
-    "/opt/node_modules/pi-web-access",
-  ];
-  const extraPackages = [];
-  const seenSources = new Set(defaultPackages);
-
-  if (Array.isArray(hostSettings.packages)) {
-    for (const entry of hostSettings.packages) {
-      const isObj = Boolean(entry && typeof entry === "object" && !Array.isArray(entry));
-      const rawSource =
-        typeof entry === "string"
-          ? entry
-          : (isObj && typeof entry.source === "string" ? String(entry.source) : null);
-      if (!rawSource) continue;
-      const bundledTarget = classifyBundledContainerPackage(rawSource);
-      if (bundledTarget) {
-        if (isObj) {
-          const idx = defaultPackages.indexOf(bundledTarget);
-          if (idx >= 0) {
-            defaultPackages[idx] = { ...entry, source: bundledTarget };
-          }
-        }
-        continue;
-      }
-      const trimmed = rawSource.trim();
-      if (trimmed.startsWith("/") || trimmed.startsWith("~") || trimmed.startsWith("./") || trimmed.startsWith("../")) {
-        continue;
-      }
-      if (!seenSources.has(trimmed)) {
-        seenSources.add(trimmed);
-        extraPackages.push(isObj ? { ...entry, source: trimmed } : trimmed);
-      }
-    }
-  }
-
-  const keptBuiltinExtensions = Array.isArray(hostSettings.extensions)
-    ? hostSettings.extensions.filter(
-        (item) =>
-          typeof item === "string" &&
-          (item.trim().startsWith("builtin:") || /^[!+-]builtin:/.test(item.trim())),
-      )
-    : [];
-
-  const seeded = buildContainerSettingsJson(hostSettings, {
-    defaultPackages,
-    extraPackages,
-    extensions: keptBuiltinExtensions,
-  });
-  return `${JSON.stringify(seeded, null, 2)}\n`;
 }
 
 /**
@@ -1104,7 +965,6 @@ function buildPodmanRunArgs(opts) {
   const uid = opts.uid ?? (typeof process.getuid === "function" ? process.getuid() : 1000);
   const gid = opts.gid ?? (typeof process.getgid === "function" ? process.getgid() : 1000);
   const env = opts.env ?? process.env;
-  const passthroughKeys = opts.passthroughEnvKeys ?? DEFAULT_PASSTHROUGH_ENV_KEYS;
   const containerWorkspace = opts.containerWorkspacePath || opts.workspacePath;
 
   const args = [
@@ -1135,49 +995,15 @@ function buildPodmanRunArgs(opts) {
   }
   args.push("-v", `${opts.agentDir}:${CONTAINER_AGENT_DIR}:rw`);
 
-  if (opts.hostAuthJsonPath) {
-    args.push("-v", `${opts.hostAuthJsonPath}:${CONTAINER_AGENT_DIR}/auth.json:ro`);
+  const hostMounts = (opts.hostMounts ?? []).filter((mount) =>
+    path.isAbsolute(mount.hostPath) && path.isAbsolute(mount.containerPath) &&
+    !UNMOUNTABLE_PATH_RE.test(mount.hostPath + mount.containerPath));
+  for (const mount of hostMounts) {
+    args.push("-v", `${mount.hostPath}:${mount.containerPath}:${mount.readOnly ? "ro" : "rw"}`);
   }
-  if (opts.hostModelsJsonPath) {
-    args.push("-v", `${opts.hostModelsJsonPath}:${CONTAINER_AGENT_DIR}/models.json:ro`);
-  }
-  if (opts.hostSkillsDir) {
-    args.push("-v", `${opts.hostSkillsDir}:${CONTAINER_AGENT_DIR}/skills:ro`);
-  }
-  if (opts.hostAgentsSkillsDir) {
-    args.push("-v", `${opts.hostAgentsSkillsDir}:/home/peer/.agents/skills:ro`);
-  }
-  if (opts.hostAgentsDir) {
-    args.push("-v", `${opts.hostAgentsDir}:${CONTAINER_AGENT_DIR}/agents:ro`);
-  }
-  if (opts.hostPromptsDir) {
-    args.push("-v", `${opts.hostPromptsDir}:${CONTAINER_AGENT_DIR}/prompts:ro`);
-  }
-  if (Array.isArray(opts.hostPackageMounts)) {
-    for (const mount of opts.hostPackageMounts) {
-      if (!mount || typeof mount.hostPath !== "string" || typeof mount.containerPath !== "string") continue;
-      if (!mount.hostPath.trim() || /[:\x00-\x1f]/.test(mount.hostPath)) continue;
-      if (!mount.containerPath.startsWith(`${HOST_PACKAGES_CONTAINER_ROOT}/`)) continue;
-      if (mount.containerPath.includes("..") || /[:\x00-\x1f]/.test(mount.containerPath)) continue;
-      args.push("-v", `${mount.hostPath}:${mount.containerPath}:ro`);
-    }
-  }
-  if (Array.isArray(opts.hostGlobalPiMounts)) {
-    const seenGlobalPiTargets = new Set();
-    for (const mount of opts.hostGlobalPiMounts) {
-      if (!mount || typeof mount.hostPath !== "string" || typeof mount.containerPath !== "string") continue;
-      if (
-        !mount.hostPath.trim() ||
-        !path.isAbsolute(mount.hostPath) ||
-        /[:\x00-\x1f\x7f]/.test(mount.hostPath)
-      ) {
-        continue;
-      }
-      if (!isAllowedGlobalPiContainerMountPath(mount.containerPath)) continue;
-      if (seenGlobalPiTargets.has(mount.containerPath)) continue;
-      seenGlobalPiTargets.add(mount.containerPath);
-      args.push("-v", `${mount.hostPath}:${mount.containerPath}:ro`);
-    }
+  // gpg keeps its sockets here. Otherwise it would put them into ~/.gnupg, over those of the host.
+  if (hostMounts.some((mount) => mount.containerPath === `${CONTAINER_HOME}/.gnupg`)) {
+    args.push("--mount", "type=tmpfs,destination=/run/user/1000,tmpfs-mode=0700,chown=true");
   }
 
   const hasHostGlobalGitignore = isMountableHostGlobalGitignore(opts.hostGlobalGitignorePath);
@@ -1313,6 +1139,9 @@ function buildPodmanRunArgs(opts) {
   if (hasExplicitParentSessionId) {
     envFlags.push("-e", `PI_COMS_PARENT_SESSION_ID=${explicitParentSessionId}`);
   }
+  if (hostMounts.some((mount) => mount.containerPath === CONTAINER_SSH_AGENT)) {
+    envFlags.push("-e", `SSH_AUTH_SOCK=${CONTAINER_SSH_AGENT}`);
+  }
   const explicitEnvKeys = new Set();
   for (let i = 0; i < envFlags.length; i++) {
     if (envFlags[i] === "-e" && typeof envFlags[i + 1] === "string") {
@@ -1323,10 +1152,7 @@ function buildPodmanRunArgs(opts) {
   }
   const passthroughEntries = collectPodmanPassthroughEnvEntries({
     env,
-    passthroughEnvKeys: passthroughKeys,
-    provider: hasProvider ? opts.provider : null,
-    model: hasModel ? opts.model : null,
-    hostModelsJsonPath: opts.hostModelsJsonPath ?? null,
+    hostMounts,
     explicitEnvKeys,
   });
   for (const [key] of passthroughEntries) {
@@ -1359,17 +1185,10 @@ module.exports = {
   HOST_PACKAGES_CONTAINER_ROOT,
   BUNDLED_CONTAINER_PACKAGES,
   HOST_QODO_ALLOWLIST_FILES,
-  GLOBAL_PI_EXCLUDED_FILES,
   EXCLUDED_DYNAMIC_FILE_RE,
-  GLOBAL_PI_STATIC_FILE_MOUNTS,
-  GLOBAL_PI_STATIC_DIR_MOUNTS,
   VALID_PEER_CONTAINER_RE,
-  DEFAULT_PASSTHROUGH_ENV_KEYS,
-  PROVIDER_ENV_PASSTHROUGH_MAP,
   SAFE_GIT_INSPECT_FLAGS,
-  isExcludedGlobalPiFileName,
   isMountableHostMemoryDir,
-  isAllowedGlobalPiContainerMountPath,
   isValidPeerContainerName,
   sanitizeContainerToken,
   buildPeerContainerName,
@@ -1377,7 +1196,17 @@ module.exports = {
   validatePodmanMemory,
   normalizePodmanResources,
   parseSupervisorPodmanFlags,
-  resolveProviderPassthroughEnvKeys,
+  HOST_AGENT_FILES,
+  CONTAINER_LOGIN_ROOT,
+  LOGIN_FILES,
+  HOST_AGENT_DIRS,
+  HOST_PI_FILES,
+  HOST_HOME_ITEMS,
+  CONTAINER_HOME,
+  expandHostMounts,
+  listHostEnvFiles,
+  listHostHomeMounts,
+  readHostGitConfig,
   collectPodmanPassthroughEnvEntries,
   readCodexPeerLogin,
   resolveHostGitIdentity,
@@ -1394,6 +1223,5 @@ module.exports = {
   formatGitconfigSeed,
   writeGitconfigSeed,
   buildContainerSettingsJson,
-  rewriteRemotePodmanSettingsJson,
   buildPodmanRunArgs,
 };

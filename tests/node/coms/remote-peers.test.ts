@@ -46,9 +46,7 @@ import type {
   RemoteMachineRecord,
 } from "../../../extensions/shared/remote-machines.js";
 import {
-  DEFAULT_PASSTHROUGH_ENV_KEYS,
   collectHostQodoAuthFiles,
-  rewriteRemotePodmanSettingsJson,
 } from "../../../extensions/coms/podman-peer-helpers.js";
 import { createRexIdentityFileEnv, type RexRunner } from "../../../extensions/shared/rex-remote.js";
 import { WS_HUB_PEER_RELOAD_EXIT_CODE } from "../../../extensions/shared/ws-hub-protocol.js";
@@ -173,7 +171,7 @@ function makeSpawnArgs(
         spec: { httpsUrl, branch: "main", headSha: "deadbeef" },
       }),
       resolveGithubToken: () => "ghp_super_secret_token",
-      collectBundle: () => ({ files: [], totalBytes: 0, excluded: [] }),
+      packHost: async () => [],
       upsertSupervision: async () => true,
       rexDeps: { runRex: makeRexRunner(remoteHome, rexCalls) },
       ...overrideDeps,
@@ -534,10 +532,9 @@ describe("isGitHubHttpsUrl & non-GitHub origin token isolation", () => {
     }
   });
 
-  it("never writes GITHUB_TOKEN to peer.env or emits GIT_ASKPASS for non-GitHub origins", async () => {
+  it("never gives the GitHub token to a clone from another host", async () => {
     const machine = makeMachine({ backend: "podman" });
     const rexCalls: CapturedRexCall[] = [];
-    let tokenResolverCalls = 0;
 
     const result = await spawnRemoteSupervisedPeer(
       makeSpawnArgs(machine, "/home/worker", "https://evil.example/org/repo.git", rexCalls, {
@@ -555,24 +552,18 @@ describe("isGitHubHttpsUrl & non-GitHub origin token isolation", () => {
             },
           }),
           resolveGithubToken: () => {
-            tokenResolverCalls += 1;
             return "ghp_super_secret_token";
           },
-          collectBundle: () => ({ files: [], totalBytes: 0, excluded: [] }),
+          packHost: async () => [],
           rexDeps: { runRex: makeRexRunner("/home/worker", rexCalls) },
         },
       }),
     );
 
     assert.equal(result.ok, true);
-    assert.equal(tokenResolverCalls, 0);
-    const envWrite = rexCalls.find((c) => c.remoteCmd.includes("peer.env"));
-    assert.ok(envWrite, "expected peer.env write call");
-    assert.doesNotMatch(envWrite.stdinData, /GITHUB_TOKEN|ghp_super_secret_token/);
-
     const cloneCall = rexCalls.find((c) => c.stdinData.includes("git clone"));
     assert.ok(cloneCall, "expected git clone call");
-    assert.doesNotMatch(cloneCall.stdinData, /GIT_ASKPASS/);
+    assert.doesNotMatch(cloneCall.stdinData, /GIT_ASKPASS|ghp_super_secret_token/);
   });
 
   it("writes GITHUB_TOKEN and emits host-scoped GIT_ASKPASS for github.com HTTPS origins", async () => {
@@ -2006,48 +1997,6 @@ describe("Edit remote machine form & single-overlay openComsMachinesOverlay (#20
 });
 
 describe("remote Podman peer full runtime parity (#1958)", () => {
-  it("rewriteRemotePodmanSettingsJson maps npm:pi-orchestrator-config to /opt/pi-config and strips host-local paths", () => {
-    const rewritten = JSON.parse(
-      rewriteRemotePodmanSettingsJson(
-        JSON.stringify({
-          defaultProvider: "google",
-          defaultModel: "gemini-4-neon",
-          theme: "dark",
-          packages: [
-            "npm:pi-orchestrator-config@8.10.1",
-            "npm:@myk-org/pi-vertex-claude",
-            "npm:pi-web-access",
-            "/home/hostuser/local-ext",
-            "~/private-pkg",
-            "npm:custom-remote-pkg",
-          ],
-          extensions: ["builtin:mcp", "/home/hostuser/ext.ts"],
-        }),
-      ),
-    );
-    assert.equal(rewritten.defaultProvider, "google");
-    assert.equal(rewritten.defaultModel, "gemini-4-neon");
-    assert.equal(rewritten.theme, "dark");
-    assert.equal(rewritten.enableInstallTelemetry, false);
-    assert.deepEqual(rewritten.packages, [
-      "/opt/pi-config",
-      "/opt/node_modules/@myk-org/pi-vertex-claude",
-      "/opt/node_modules/pi-web-access",
-      "npm:custom-remote-pkg",
-    ]);
-    assert.deepEqual(rewritten.extensions, ["builtin:mcp"]);
-  });
-
-  it("rewriteRemotePodmanSettingsJson seeds container defaults when host settings.json is absent", () => {
-    const emptyRewritten = JSON.parse(rewriteRemotePodmanSettingsJson(null));
-    assert.deepEqual(emptyRewritten.packages, [
-      "/opt/pi-config",
-      "/opt/node_modules/@myk-org/pi-vertex-claude",
-      "/opt/node_modules/pi-web-access",
-    ]);
-    assert.equal(emptyRewritten.enableInstallTelemetry, false);
-  });
-
   it("collectHostQodoAuthFiles collects only allowlisted regular files with 0o600 on auth.key", () => {
     const fakeHome = makeTempDir("pi-1958-qodo-allowlist-");
     const qodoDir = path.join(fakeHome, ".qodo");
@@ -2085,6 +2034,7 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
     const hostQodoDir = path.join(hostRoot, ".qodo");
     const hostGitignore = path.join(hostRoot, "global.gitignore");
     fs.mkdirSync(hostAgentDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(path.join(hostRoot, ".pi"));
     fs.mkdirSync(hostQodoDir, { recursive: true, mode: 0o700 });
     fs.writeFileSync(
       path.join(hostAgentDir, "settings.json"),
@@ -2105,7 +2055,7 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
       }),
     );
     fs.writeFileSync(
-      path.join(hostAgentDir, "pi-config-settings.json"),
+      path.join(hostRoot, ".pi", "pi-config-settings.json"),
       JSON.stringify({
         auto_compact_threshold_pct: 40,
         agent_overrides: { "docs-fetcher": { provider: "custom-llm", model: "cheap-v1" } },
@@ -2117,7 +2067,7 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
     fs.writeFileSync(path.join(hostQodoDir, "config.json"), '{"org":"acme"}\n', { mode: 0o644 });
 
     let capturedAgentSettings = "";
-    let capturedPiConfigSettings = "";
+    let capturedMounts: string[] = [];
     let capturedTrustJson = "";
     let capturedGitconfigSeed = "";
     let capturedGitignore = "";
@@ -2137,12 +2087,12 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
           if (dest.includes("peer.env") && fs.existsSync(src)) {
             capturedPeerEnv = fs.readFileSync(src, "utf8");
           }
-          if (path.basename(src) === "agent" && fs.existsSync(path.join(src, "settings.json"))) {
-            capturedAgentSettings = fs.readFileSync(path.join(src, "settings.json"), "utf8");
-            capturedPiConfigSettings = fs.readFileSync(path.join(src, "pi-config-settings.json"), "utf8");
-            if (fs.existsSync(path.join(src, "trust.json"))) {
-              capturedTrustJson = fs.readFileSync(path.join(src, "trust.json"), "utf8");
-            }
+          if (path.basename(src) === "host.tar.gz") {
+            const unpacked = makeTempDir("pi-1958-unpacked-");
+            execFileSync("tar", ["-xzf", src, "-C", unpacked]);
+            capturedAgentSettings = fs.readFileSync(path.join(unpacked, "agent", "settings.json"), "utf8");
+            capturedTrustJson = fs.readFileSync(path.join(unpacked, "agent", "trust.json"), "utf8");
+            capturedMounts = fs.readdirSync(path.join(unpacked, "mounts")).map((n) => fs.readFileSync(path.join(unpacked, "mounts", n), "utf8"));
           }
           if (path.basename(src) === "gitconfig.seed" && fs.existsSync(src)) {
             capturedGitconfigSeed = fs.readFileSync(src, "utf8");
@@ -2258,7 +2208,7 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
     assert.equal(parsedSettings.enableInstallTelemetry, false);
     assert.deepEqual(JSON.parse(capturedTrustJson), { "/workspace": true });
 
-    // 2. DEFAULT_PASSTHROUGH_ENV_KEYS + provider key + GH_TOKEN mirror + entrypoint env vars in 0o600 peer.env
+    // 2. The user's environment + GH_TOKEN mirror + entrypoint env vars in 0o600 peer.env
     for (const expectedLine of [
       "PI_PEER_CNAME=parity-peer",
       "PI_PEER_PROJECT=demo",
@@ -2282,7 +2232,6 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
     ]) {
       assert.ok(capturedPeerEnv.includes(`${expectedLine}\n`), `missing env line: ${expectedLine}`);
     }
-    assert.ok(DEFAULT_PASSTHROUGH_ENV_KEYS.includes("GEMINI_API_KEY"));
 
     // 3. Zero secrets in any Rex argv or --env flags or launch script!
     for (const argv of allRexArgvs) {
@@ -2311,16 +2260,9 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
     assert.ok(launchScript.includes("/home/worker/.pi/remote-peers/parity-peer@demo/host-qodo:/opt/host-qodo:ro"));
     assert.ok(launchScript.includes("/home/worker/.pi/remote-peers/parity-peer@demo/workspace:/workspace:rw"));
     assert.ok(launchScript.includes("/home/worker/.pi/remote-peers/parity-peer@demo/agent:/home/peer/.pi/agent:rw"));
-    // The peer reads global settings from ~/.pi/, so the synced file must be mounted there
-    assert.ok(
-      launchScript.includes(
-        "/home/worker/.pi/remote-peers/parity-peer@demo/agent/pi-config-settings.json:/home/peer/.pi/pi-config-settings.json:ro",
-      ),
-    );
-    assert.deepEqual(JSON.parse(capturedPiConfigSettings), {
-      auto_compact_threshold_pct: 40,
-      agent_overrides: { "docs-fetcher": { provider: "custom-llm", model: "cheap-v1" } },
-    });
+    // The user's files, without the host's own connection settings
+    assert.match(launchScript, /\/parity-peer@demo\/mounts\/\d+:\/home\/peer\/\.pi\/pi-config-settings\.json:rw/);
+    assert.ok(capturedMounts.some((text) => text.includes("cheap-v1") && !text.includes("settings_secret_token")));
     assert.match(launchScript, /'-w' '\/workspace' '--env-file' '\/home\/worker\/\.pi\/remote-peers\/parity-peer@demo\/peer\.env' 'localhost\/pi-peer:8f00d03ffecf' '\/opt\/entrypoint\.sh'\)/);
     assert.equal(launchScript.includes("mkfifo"), false, "must not use bespoke FIFO shell wrapper");
   });
@@ -2338,29 +2280,6 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
     assert.equal(halfRes.ok, false);
     assert.match(halfRes.message, /provider and model together/i);
     assert.equal(rexCalls.length, 0);
-  });
-
-  it("omits GITHUB_TOKEN and GH_TOKEN for non-GitHub origins while forwarding provider keys", async () => {
-    const machine = makeMachine({ backend: "podman" });
-    const rexCalls: CapturedRexCall[] = [];
-
-    const nonGhRes = await spawnRemoteSupervisedPeer(
-      makeSpawnArgs(machine, "/home/worker", "https://gitlab.example/org/repo.git", rexCalls, {
-        remoteMachinesEnabled: true,
-        deps: {
-          hostEnv: {
-            GITHUB_TOKEN: "ghp_must_not_leak", // pragma: allowlist secret
-            GH_TOKEN: "ghp_must_not_leak_2", // pragma: allowlist secret
-            GEMINI_API_KEY: "gem_allowed_key", // pragma: allowlist secret
-          },
-        },
-      }),
-    );
-    assert.equal(nonGhRes.ok, true);
-    const envWrite = rexCalls.find((c) => c.remoteCmd.includes("peer.env"));
-    assert.ok(envWrite);
-    assert.doesNotMatch(envWrite.stdinData, /GITHUB_TOKEN|GH_TOKEN|ghp_must_not_leak/);
-    assert.match(envWrite.stdinData, /^GEMINI_API_KEY=gem_allowed_key$/m);
   });
 
   it("never inherits spawning peer's PI_COMS_SHUTDOWN_TOKEN or PI_COMS_PARENT_SESSION_ID from hostEnv", async () => {

@@ -1231,7 +1231,7 @@ async function startPodmanPeer() {
   // Resolve GitHub token via host `gh auth token` if not already in env (never logged, never in argv)
   if (!containerEnv.GITHUB_TOKEN && !containerEnv.GH_TOKEN) {
     try {
-      const token = execFileSync("gh", ["auth", "token"], { encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "ignore"] }).trim();
+      const token = execFileSync("gh", ["auth", "token", "--hostname", process.env.GH_HOST || "github.com"], { encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "ignore"] }).trim();
       if (token) containerEnv.GITHUB_TOKEN = token;
     } catch { /* gh not authenticated or unavailable */ }
   }
@@ -1594,14 +1594,7 @@ async function startPodmanPeer() {
     else delete containerEnv.PI_PEER_CODEX_LOGIN;
     const {
       agentDir,
-      hostAuthJsonPath,
-      hostModelsJsonPath,
-      hostSkillsDir,
-      hostAgentsSkillsDir,
-      hostAgentsDir,
-      hostPromptsDir,
-      hostPackageMounts,
-      hostGlobalPiMounts,
+      hostMounts,
     } = agentMounts;
     const tokenState = wsTokenLifecycle.getState();
     const activeTarget = wsAuth?.wsHubTarget ?? tokenState.wsHubTarget;
@@ -1617,14 +1610,7 @@ async function startPodmanPeer() {
       pidsLimit,
       piConfigDir: pkgRoot,
       agentDir,
-      hostAuthJsonPath,
-      hostModelsJsonPath,
-      hostSkillsDir,
-      hostAgentsSkillsDir,
-      hostAgentsDir,
-      hostPromptsDir,
-      hostPackageMounts,
-      hostGlobalPiMounts,
+      hostMounts,
       hostGlobalMemoryDir,
       hostGlobalDataDir,
       hostProjectMemoryDir,
@@ -1665,6 +1651,7 @@ async function startPodmanPeer() {
       const agentMounts = prepareSandboxAgentDir({
         sandboxDir,
         hostAgentDir,
+        sourceCwd: workspaceSourceCwd,
         workspacePath,
         piConfigDir: pkgRoot,
         logger: log,
@@ -1748,6 +1735,7 @@ async function startPodmanPeer() {
           prepareAgentDir: () => prepareSandboxAgentDir({
             sandboxDir,
             hostAgentDir,
+            sourceCwd: workspaceSourceCwd,
             workspacePath,
             piConfigDir: pkgRoot,
             logger: log,

@@ -28,7 +28,7 @@ import { getPiLogsDir } from "../shared/file-logger.js";
 import { createLogger, type Logger } from "../shared/logger.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
 import type * as PodmanPeerSpecModule from "../shared/podman-peer-spec.cjs";
-import type { HostGitIdentity, PodmanRunArgsOptions, StagedQodoAuthFile } from "../shared/podman-peer-spec.cjs";
+import type { HostGitConfigEntry, HostGitIdentity, HostMount, PodmanRunArgsOptions, StagedQodoAuthFile } from "../shared/podman-peer-spec.cjs";
 
 // Evict CJS require cache on every evaluation so Pi's jiti `/reload` always picks up fresh edits
 // to `podman-peer-spec.cjs`, while plain Node under `node_modules/` loads it natively without
@@ -43,7 +43,6 @@ const {
   CONTAINER_GLOBAL_GITIGNORE_PATH,
   CONTAINER_HOST_QODO_DIR,
   CONTAINER_PI_CONFIG_DIR,
-  DEFAULT_PASSTHROUGH_ENV_KEYS,
   DEFAULT_PIDS_LIMIT,
   DEFAULT_PODMAN_CPUS,
   DEFAULT_PODMAN_MEMORY,
@@ -52,7 +51,6 @@ const {
   MAX_PODMAN_PIDS_LIMIT,
   MIN_PODMAN_CPUS,
   MIN_PODMAN_PIDS_LIMIT,
-  PROVIDER_ENV_PASSTHROUGH_MAP,
   VALID_PEER_CONTAINER_RE,
   buildContainerSettingsJson,
   buildPeerContainerName,
@@ -65,10 +63,9 @@ const {
   isValidPeerContainerName,
   isValidPeerModelToken,
   normalizePodmanResources,
+  readHostGitConfig,
   resolveHostGitIdentity,
   resolveHostGlobalGitignore,
-  resolveProviderPassthroughEnvKeys,
-  rewriteRemotePodmanSettingsJson,
   sanitizeContainerToken,
   validatePodmanMemory,
 } = _specRequire(_specPath) as typeof PodmanPeerSpecModule;
@@ -175,7 +172,6 @@ export {
   CONTAINER_GLOBAL_GITIGNORE_PATH,
   CONTAINER_HOST_QODO_DIR,
   CONTAINER_PI_CONFIG_DIR,
-  DEFAULT_PASSTHROUGH_ENV_KEYS,
   DEFAULT_PIDS_LIMIT,
   DEFAULT_PODMAN_CPUS,
   DEFAULT_PODMAN_MEMORY,
@@ -184,7 +180,6 @@ export {
   MAX_PODMAN_PIDS_LIMIT,
   MIN_PODMAN_CPUS,
   MIN_PODMAN_PIDS_LIMIT,
-  PROVIDER_ENV_PASSTHROUGH_MAP,
   VALID_PEER_CONTAINER_RE,
   buildContainerSettingsJson,
   buildPeerContainerName,
@@ -197,13 +192,14 @@ export {
   isValidPeerContainerName,
   isValidPeerModelToken,
   normalizePodmanResources,
+  readHostGitConfig,
   resolveHostGitIdentity,
   resolveHostGlobalGitignore,
-  resolveProviderPassthroughEnvKeys,
-  rewriteRemotePodmanSettingsJson,
   sanitizeContainerToken,
   validatePodmanMemory,
+  type HostGitConfigEntry,
   type HostGitIdentity,
+  type HostMount,
   type PodmanRunArgsOptions,
   type StagedQodoAuthFile,
 };

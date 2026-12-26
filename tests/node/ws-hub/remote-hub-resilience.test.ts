@@ -322,7 +322,7 @@ describe("Remote Podman launch script hub-lease watchdog (#1976)", () => {
         }),
         resolveGithubToken: () => "",
         mintToken: async () => ({ tokenId: "tok-short", token: "pirm_short_tok" }),
-        collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
+        packHost: async () => [],
         syncPiConfig: async () => ({
           ok: true,
           remoteDir: "/home/peer/.pi/remote-pi-config/abc",
