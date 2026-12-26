@@ -41,8 +41,8 @@ def test_waives_only_when_every_check_holds() -> None:
         ),
         # The sticky comment approved, but it does not name a commit.
         ({"reviews": {**REVIEWS, "approved": True, "qodo_cli_state": None}}, "poll-qodo", "qodo_approved_this_commit"),
-        ({"unresolved_threads": 1}, "wait-for-coderabbit", "no_unresolved_threads"),
-        ({"unresolved_threads": None}, "wait-for-coderabbit", "no_unresolved_threads"),
+        ({"unresolved_threads": 1}, "wait-for-coderabbit", "no_unresolved_bot_threads"),
+        ({"unresolved_threads": None}, "wait-for-coderabbit", "no_unresolved_bot_threads"),
         ({"merge_state": "BLOCKED"}, "wait-for-coderabbit", "not_blocked"),
         ({"merge_state": "UNKNOWN"}, "wait-for-coderabbit", "not_blocked"),
         ({"rate_limit": None}, "wait-for-coderabbit", "coderabbit_rate_limited_on_this_commit"),
@@ -63,13 +63,19 @@ def test_nothing_readable_waives_nothing() -> None:
     assert (result["waive"], result["next"], len(result["failed"])) == (False, "wait-for-coderabbit", 5)
 
 
-def test_unresolved_threads_are_counted_over_all_pages_or_not_at_all(monkeypatch: pytest.MonkeyPatch) -> None:
-    def page(resolved: list[bool], cursor: str | None) -> dict[str, Any]:
+def test_open_bot_threads_are_counted_over_all_pages_or_not_at_all(monkeypatch: pytest.MonkeyPatch) -> None:
+    def page(threads: list[tuple[bool, str | None]], cursor: str | None) -> dict[str, Any]:
+        nodes = [
+            {"isResolved": done, "comments": {"nodes": [{"author": login and {"login": login}}]}}
+            for done, login in threads
+        ]
         info = {"hasNextPage": cursor is not None, "endCursor": cursor}
-        threads = {"pageInfo": info, "nodes": [{"isResolved": r} for r in resolved]}
-        return {"data": {"repository": {"pullRequest": {"reviewThreads": threads}}}}
+        return {"data": {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": info, "nodes": nodes}}}}}
 
-    pages: dict[str | None, Any] = {None: page([True, False], "c1"), "c1": page([False], None)}
+    pages: dict[str | None, Any] = {
+        None: page([(True, "coderabbitai"), (False, "coderabbitai"), (False, "dev")], "c1"),
+        "c1": page([(False, "qodo-code-review"), (False, None)], None),
+    }
     monkeypatch.setattr(waiver, "run_gh_graphql", lambda _query, variables: pages[variables["cursor"]])
     assert waiver._unresolved_threads("example-org", "example-repo", 1) == 2
     pages["c1"] = None

@@ -35,3 +35,20 @@ def test_open_findings_are_complete_and_listed_once() -> None:
     assert "## 2 — a.py:3" in text and "Also listed as 3" in text
     assert text.count("Bug one") == 1 and "still present" in text and "a.py[3-9]" in text
     assert "marker" not in text and "Closed" not in text
+
+
+def test_code_is_unchanged_and_every_record_of_a_finding_is_shown() -> None:
+    code = '<div className="x">\n\n\n  {a &amp;&amp; <b>1</b>}\n</div>'
+    quoted = "> ```html\n> <b>one</b>\n>\n>\n> <b>two</b>\n> ```"
+    thread = {"thread_id": "T1", "path": "a.py", "line": 3, "body": "Bug one", "type": "qodo_bug"}
+    text = render_open({
+        "qodo": [
+            {**thread, "evidence": "one", "posted_at": "2026-01-01T00:00:00Z"},
+            {**thread, "thread_id": None, "body": f"Bug one\n\nWhy.\n\n\n\n{quoted}", "code_diff": code},
+        ],
+    })
+    assert f"Code:\n```\n{code}\n```" in text
+    assert f"Why.\n\n{quoted}" in text
+    assert "Evidence:\none" in text
+    # The first record is answered already, so its number would be refused.
+    assert "## 2 — a.py:3" in text and "Also listed" not in text

@@ -18,7 +18,8 @@ _TAGS = re.compile(
     re.IGNORECASE,
 )
 _COMMENTS = re.compile(r"<!--.*?-->", re.DOTALL)
-_FENCED = re.compile(r"^(`{3,})[^\n]*\n.*?^\1`*[ \t]*$", re.DOTALL | re.MULTILINE)
+# A fence may be indented or stand in a quote, as in CodeRabbit's collapsed comments.
+_FENCED = re.compile(r"^[ \t>]*(`{3,})[^\n]*\n.*?^[ \t>]*\1`*[ \t]*$", re.DOTALL | re.MULTILINE)
 _QODO_LINKS = re.compile(r"^\[Dismiss[^\n]*app\.qodo\.ai[^\n]*$|^ⓘ Copy this prompt[^\n]*$", re.MULTILINE)
 _FIELDS = (
     ("qodo_response", "Answer of Qodo to our last reply"),
@@ -26,7 +27,6 @@ _FIELDS = (
     ("body", ""),
     ("evidence", "Evidence"),
     ("agent_prompt", "Suggested fix"),
-    ("code_diff", "Code"),
 )
 
 
@@ -34,7 +34,8 @@ def _clean(text: str) -> str:
     """Drop the layout HTML of review bots. Fenced code stays as it is."""
 
     def prose(part: str) -> str:
-        return html.unescape(_QODO_LINKS.sub("", _TAGS.sub("", _COMMENTS.sub("", part))))
+        text = html.unescape(_QODO_LINKS.sub("", _TAGS.sub("", _COMMENTS.sub("", part))))
+        return re.sub(r"\n\s*\n", "\n\n", text)
 
     parts: list[str] = []
     position = 0
@@ -42,7 +43,13 @@ def _clean(text: str) -> str:
         parts += [prose(text[position : block.start()]), block.group()]
         position = block.end()
     parts.append(prose(text[position:]))
-    return re.sub(r"\n\s*\n(?:\s*\n)*", "\n\n", "".join(parts)).strip()
+    return "".join(parts).strip()
+
+
+def _fenced(code: str) -> str:
+    """Code of a reviewer, unchanged, in a fence longer than any inside it."""
+    fence = "`" * max([3, *(len(run) + 1 for run in re.findall(r"`{3,}", code))])
+    return f"{fence}\n{code.strip(chr(10))}\n{fence}"
 
 
 def _finding(numbers: list[int], source: str, entries: list[dict[str, Any]]) -> str:
@@ -61,13 +68,16 @@ def _finding(numbers: list[int], source: str, entries: list[dict[str, Any]]) -> 
         parts.append(f"Also listed as {', '.join(map(str, numbers[1:]))}; one answer covers both.")
     if first("evidence_refs"):
         parts.append(f"References: {', '.join(first('evidence_refs'))}")
-    shown = ""
+    shown: set[str] = set()
     for key, title in _FIELDS:
-        text = _clean(str(first(key) or ""))
-        if not text or text in shown:
-            continue
-        shown += text
-        parts.append(f"{title}:\n{text}" if title else text)
+        # The thread and the summary comment of one finding may each say something of their own.
+        for text in (_clean(str(entry.get(key) or "")) for entry in entries):
+            if text and text not in shown:
+                shown.add(text)
+                parts.append(f"{title}:\n{text}" if title else text)
+    parts += [
+        f"Code:\n{_fenced(code)}" for code in dict.fromkeys(str(e["code_diff"]) for e in entries if e.get("code_diff"))
+    ]
     replies: list[dict[str, Any]] = next((e["replies"] for e in entries if e.get("replies")), [])
     parts += [f"Reply of {r.get('author')}:\n{_clean(str(r.get('body') or ''))}" for r in replies]
     return "\n\n".join(parts)
@@ -78,8 +88,9 @@ def render_open(reviews: dict[str, Any]) -> str:
     numbers = {id(item): (number, source) for number, source, item in numbered_items(reviews)}
     findings = []
     for cluster in finding_clusters(reviews):
-        if any(is_addressable(entry) for entry in cluster):
-            known = sorted(numbers[id(entry)] for entry in cluster)
+        # Only numbers that `reviews address` takes: a twin may be answered already.
+        known = sorted(numbers[id(entry)] for entry in cluster if is_addressable(entry))
+        if known:
             findings.append(([number for number, _ in known], known[0][1], cluster))
     if not findings:
         return "No open findings."

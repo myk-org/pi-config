@@ -188,7 +188,7 @@ Then run `/review-handler` from each worktree independently. This avoids cross-c
 Auto mode exits only on these conditions (`prompts/review-handler.md`, Auto mode):
 
 1. Every auto-approved reviewer returns `"approved": true` from `reviews poll`. With both reviewers on, a rate-limited CodeRabbit is left out when
-   `reviews waiver` allows it: Qodo approved the current commit, there is no open CodeRabbit finding and no open thread, CodeRabbit is
+   `reviews waiver` allows it: Qodo approved the current commit, there is no open CodeRabbit finding and no open thread of a bot, CodeRabbit is
    rate-limited on this commit, and GitHub does not block the merge.
 2. Standalone `--autorabbit --no-wait-rate-limit` receives `"rate_limited": true` from `reviews poll --source coderabbit --exit-on-rate-limit`.
 3. Dual-mode `--autorabbit --autoqodo --no-wait-rate-limit` exits with an explicit non-waived failure when CodeRabbit retired on rate limit and a non-recoverable waiver

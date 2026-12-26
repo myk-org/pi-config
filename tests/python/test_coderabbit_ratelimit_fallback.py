@@ -308,12 +308,11 @@ def test_poll_actionable_comments_take_precedence_over_exit_on_rate_limit(
 
 
 def test_poll_brief_prints_what_to_do_next_without_the_comments(
-    tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    json_path = tmp_path / "pr-42-reviews.json"
+    json_path = "/work/pr-42-reviews.json"
     fetched = {
-        "metadata": {"json_path": str(json_path)},
+        "metadata": {"json_path": json_path},
         "human": [{"id": 3, "body": "for a person"}],
         "qodo": [{"id": 2, "body": "old", "is_auto_skipped": True}],
         "coderabbit": [{"id": 1, "body": "long text", "is_auto_skipped": False}],
@@ -322,16 +321,17 @@ def test_poll_brief_prints_what_to_do_next_without_the_comments(
         patch.object(poll, "get_pr_info", return_value=("o", "r", "42")),
         patch.object(poll, "find_summary_comment", return_value=(10, f"{SUMMARY_MARKER}\nPending", "", "")),
         patch.object(poll, "fetch_run", return_value=fetched),
+        patch.object(poll, "atomic_write_json") as write,
     ):
-        assert poll.run(source="coderabbit", output_dir=str(tmp_path), brief=True) == 0
+        assert poll.run(source="coderabbit", output_dir="/work", brief=True) == 0
 
     assert json.loads(capsys.readouterr().out) == {
         "approved": False,
-        "json_path": str(json_path),
+        "json_path": json_path,
         "actionable": {"human": 1, "qodo": 0, "coderabbit": 1},
     }
     # An open comment of a person would keep the answered findings from being stored.
-    kept = json.loads(json_path.read_text(encoding="utf-8"))
+    kept = write.call_args.args[1]
     assert (kept["human"], len(kept["coderabbit"])) == ([], 1)
 
 

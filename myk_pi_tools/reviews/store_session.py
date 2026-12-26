@@ -208,7 +208,7 @@ def _to_comment_row(finding: dict[str, Any], owner: str, repo: str) -> dict[str,
 
 def _read_session(source: str) -> Any:
     """The session findings: read fresh from Qodo for a PR URL, else from a JSON file."""
-    if source.startswith("https://"):
+    if parse_pr_url(source):
         data = fetch_qodo_cli_findings(source)
         if data is None:
             log.error("Error: could not read the Qodo review session of %s", source)
@@ -362,7 +362,7 @@ def run(json_path: str) -> None:
     Args:
         json_path: PR URL, or path to the Qodo pr-review-session findings JSON file.
     """
-    if json_path.startswith("https://"):
+    if parse_pr_url(json_path):
         store_session(json_path)
         return
     json_path_obj = Path(json_path).resolve()
