@@ -2,6 +2,9 @@
 
 Make it faster, cheaper and correct. Its purpose and its safety rules stay.
 
+Do it yourself, also for several skills: one after another in one context is cheaper than an agent for each, and you see where they
+overlap.
+
 ## 1. Measure and save
 
 ```bash
