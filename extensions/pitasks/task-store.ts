@@ -592,11 +592,12 @@ export class TaskStore {
 
 	/** Create several tasks. In `blockedBy`, `+1` is the first task of this call, whose id is not known before. */
 	createTasks(tasks: Array<{ subject: string; description: string; createdBy: Task["createdBy"]; blockedBy?: string[]; activeForm?: string; metadata?: Record<string, any>; assignee?: TaskAssignee }>): Task[] {
-		for (const t of tasks) {
+		// Only earlier tasks: a task that waits for itself or for a later one could never start.
+		tasks.forEach((t, i) => {
 			for (const ref of t.blockedBy ?? []) {
-				if (ref.startsWith("+") && !tasks[Number(ref.slice(1)) - 1]) throw new Error(`blockedBy "${ref}": this call creates only ${tasks.length} task(s)`);
+				if (ref.startsWith("+") && !tasks.slice(0, i)[Number(ref.slice(1)) - 1]) throw new Error(`blockedBy "${ref}" of task ${i + 1}: +N must be an earlier task of this call`);
 			}
-		}
+		});
 		const __tasks = this.withLock(() => {
 			const now = Date.now();
 			const created: Task[] = [];

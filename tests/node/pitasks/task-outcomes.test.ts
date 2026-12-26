@@ -248,7 +248,8 @@ it("lets tasks of one TaskBulkCreate call block each other", async () => {
  assert.deepEqual(store.get("4")?.blockedBy, ["2", "3", "1"]);
  assert.deepEqual(store.get("2")?.blocks, ["4"]);
  // A wrong position must not leave half of the tasks behind.
- await assert.rejects(async () => tool.execute("call", { tasks: [{ subject: "x", description: "x", blockedBy: ["+2"] }] }), /only 1 task/);
+ await assert.rejects(async () => tool.execute("call", { tasks: [{ subject: "x", description: "x", blockedBy: ["+2"] }] }), /must be an earlier task/);
+ await assert.rejects(async () => tool.execute("call", { tasks: [{ subject: "x", description: "x", blockedBy: ["+1"] }] }), /must be an earlier task/);
  assert.equal(store.list().length, 4);
 });
 
