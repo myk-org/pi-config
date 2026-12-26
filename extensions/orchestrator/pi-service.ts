@@ -98,6 +98,8 @@ export function registerPiService(pi: ExtensionAPI, executorOf: (name: string) =
       try {
         if (action === "status") return say(await statusText());
         if (action !== "on" && action !== "off" && action !== "env") return say("Usage: /pi-service on|off|env|status", "error");
+        // Also without a service: the file has tokens in plain text.
+        if (action === "off" && !installed()) removeServiceEnv();
         if (action !== "on" && !installed()) return say(await statusText());
         if (action === "on" && !serviceTarget("hub").enabled) {
           return say("This machine uses the hub of another machine (pi_ws_remote_url). Turn the service on there.", "error");
@@ -113,8 +115,8 @@ export function registerPiService(pi: ExtensionAPI, executorOf: (name: string) =
         const stopOld = action === "off" ? removeServices() : undefined;
         const notes = stopOld ? ["The servers start with Pi again."] : action === "on" ? installServices() : [];
         if (saved) notes.unshift(saved);
-        // Without a terminal no session restarts the servers, so they would keep their old variables.
-        if (action === "env" && !hasInteractiveTui(ctx)) for (const { name } of SERVICES) stopThroughService(name);
+        // A server that already runs would keep its old variables.
+        if (action === "env") for (const { name } of SERVICES) stopThroughService(name);
         const failed = await handOver(ctx, action !== "off");
         stopOld?.();
         if (action === "off") removeServiceEnv();

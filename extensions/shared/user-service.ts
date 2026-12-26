@@ -303,7 +303,10 @@ export function formatServiceEnv(values: Record<string, string>): { text: string
 
 /** Adds variables to the file. Returns the names it could not store. */
 export function saveServiceEnv(values: Record<string, string>): string[] {
-  const { text, refused } = formatServiceEnv({ ...readServiceEnv(), ...values });
+  // A value that cannot be stored must not cost the old one.
+  const { refused } = formatServiceEnv(values);
+  const storable = Object.entries(values).filter(([name]) => !refused.includes(name));
+  const { text } = formatServiceEnv({ ...readServiceEnv(), ...Object.fromEntries(storable) });
   const file = serviceEnvPath();
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   // A new file, so that its rights never depend on those of an old one.
@@ -321,13 +324,16 @@ export const removeServiceEnv = (): void => fs.rmSync(serviceEnvPath(), { force:
  * Values are never returned.
  */
 export function variablesTheServiceLacks(env: NodeJS.ProcessEnv = process.env, run: Run = defaultRun, saved: Record<string, string> = readServiceEnv()): string[] {
-  let own: string[] = [];
+  let own: Record<string, string> = {};
   if (!MAC) {
     try {
-      own = run("systemctl", ["--user", "show-environment"]).split("\n").map((line) => line.split("=", 1)[0]);
+      const lines = run("systemctl", ["--user", "show-environment"]).split("\n").filter((line) => line.includes("="));
+      own = Object.fromEntries(lines.map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
     } catch {}
   }
+  // systemd prints a value with special characters as $'...'; that one only counts as present.
+  const has = (key: string): boolean => (key in saved ? saved[key] === env[key] : own[key]?.startsWith("$'") || own[key] === env[key]);
   return Object.keys(env)
-    .filter((key) => env[key] && SERVER_ENV_RE.test(key) && !ADDRESS_ENV_RE.test(key) && (key in saved ? saved[key] !== env[key] : !own.includes(key)))
+    .filter((key) => env[key] && SERVER_ENV_RE.test(key) && !ADDRESS_ENV_RE.test(key) && !has(key))
     .sort();
 }

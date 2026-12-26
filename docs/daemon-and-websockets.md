@@ -71,7 +71,7 @@ The hub, PiDash (with the Discord bot), and the Status Page start with the first
 - **`/pi-service on`** creates one service per server, so a crash restarts only that one. `pidash_enable` and `statuspage_enable` still decide what runs.
 - **`/pi-service off`** removes the services. The servers start with Pi again.
 - **`/pi-service status`** shows what runs, as does the hub status in the PiDash sidebar and `service` in `GET /api/daemons`. It also names variables of your shell that the service lacks or has with another value.
-- **`/pi-service env`** gives the service these variables, such as `GITHUB_TOKEN` or `DISCORD_*`, and restarts the servers. `/pi-service on` asks about them too. Run it again after you changed a token. They are stored as plain text in `~/.pi/service.env`, readable only by you; you can also edit that file (`NAME='value'`, one per line). `/pi-service off` deletes it. Ports and bind addresses come only from the settings.
+- **`/pi-service env`** gives the service these variables, such as `GITHUB_TOKEN` or `DISCORD_*`, and restarts the servers. `/pi-service on` asks about them too. Run it again after you changed a token. They are stored as plain text in `~/.pi/service.env`, readable only by you; you can also edit that file (`NAME='value'`, one per line), for example to remove a variable. `/pi-service off` deletes it. Ports and bind addresses come only from the settings.
 
 `/pi-ws`, `/pidash`, `/statuspage`, `daemon_manage`, and the restart after an update work as before and go through the service.
 

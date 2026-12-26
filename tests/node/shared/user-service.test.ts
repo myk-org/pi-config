@@ -19,8 +19,8 @@ test("paths cannot change the meaning of a systemd unit", () => {
 });
 
 test("missing variables are named, never shown", () => {
-  const names = variablesTheServiceLacks({ GH_TOKEN: "made-up", DISCORD_CATEGORY_ID: "1", HOME: "/home/dev", NO_PROXY: "", PI_WS_PORT: "1", GITHUB_TOKEN: "new", GH_HOST: "same" }, () => "PATH=/bin\nDISCORD_CATEGORY_ID=1\n", { GITHUB_TOKEN: "old", GH_HOST: "same" });
-  assert.deepEqual(names, process.platform === "darwin" ? ["DISCORD_CATEGORY_ID", "GH_TOKEN", "GITHUB_TOKEN"] : ["GH_TOKEN", "GITHUB_TOKEN"]);
+  const names = variablesTheServiceLacks({ GH_TOKEN: "made-up", DISCORD_CATEGORY_ID: "1", HOME: "/home/dev", NO_PROXY: "", PI_WS_PORT: "1", GITHUB_TOKEN: "new", GH_HOST: "same", DISCORD_GUILD_ID: "new" }, () => "PATH=/bin\nDISCORD_CATEGORY_ID=1\nDISCORD_GUILD_ID=old\n", { GITHUB_TOKEN: "old", GH_HOST: "same" });
+  assert.deepEqual(names, process.platform === "darwin" ? ["DISCORD_CATEGORY_ID", "DISCORD_GUILD_ID", "GH_TOKEN", "GITHUB_TOKEN"] : ["DISCORD_GUILD_ID", "GH_TOKEN", "GITHUB_TOKEN"]);
 });
 
 test("a server uses the jiti that started its service", () => {
