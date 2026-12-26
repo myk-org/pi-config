@@ -273,6 +273,18 @@ dangerous statements are all allowlisted pass silently — but never invisibly:
 every allowlisted hit logs a `dangerous_command_allowlisted` warning naming
 the rule that matched.
 
+**Scripts of your own skills run without this question.** A script counts as yours because of where it is:
+
+| Script in | Asks |
+|---|---|
+| A global skill (`~/.agents/skills/`, `~/.pi/agent/skills/`) | no |
+| A project skill (`.pi/skills/`, `.agents/skills/`) that Git does not track, also a linked one | no |
+| A project skill that is committed in the repository | yes |
+| Any other place | yes |
+
+This covers a plain `bash <script> <arguments>`. With `sudo`, a variable, a redirect to a file or a path with `..` Pi still asks, and the
+rest of the command is checked as usual.
+
 A script path counts as the same with or without a leading `./`: an approval of
 `bash scripts/deploy.sh` also covers `bash ./scripts/deploy.sh`, because both run the
 same file. Different arguments, another shell or another path still prompt.

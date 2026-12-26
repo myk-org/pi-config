@@ -28,6 +28,7 @@ import {
   SETTINGS_FILENAMES,
 } from "./project-settings.js";
 import { resolveTierModels } from "./model-tiers.js";
+import { runsOwnSkillScript } from "./own-skill-script.js";
 import {
   type AllowlistSettingKey,
   authorizeInteractiveConfirmAllowlistMutation,
@@ -1263,6 +1264,8 @@ export interface DangerousRule {
   readonly podmanSandboxRelaxable?: boolean;
 }
 
+const BARE_SHELL_LABEL = "bare shell invocation";
+
 export const DANGEROUS_RULES: readonly DangerousRule[] = [
   {
     pattern: /\brm\s+(?:-[a-zA-Z]+\s+)*(-[a-zA-Z]*r[a-zA-Z]*|--recursive)/i,
@@ -1373,7 +1376,7 @@ export const DANGEROUS_RULES: readonly DangerousRule[] = [
     // `timeout -s KILL 5` — the duration is consumed too) — a flag with a
     // separate value argument must not shield the shell that follows it.
     pattern: /^(?:(?:[0-9]*>{1,2}|&>)\S*\s+)*(?:\s*(?:[A-Za-z_]\w*=\S*|(?:then|do|else|elif)\b|sudo(?:\s+-\S+(?:\s+\S+)?)*|rtk(?:\s+(?:--\S+|-(?!-)\S+))*(?:\s+(?:--|(?:proxy|bypass)(?:\s+-\S+)*))?|(?:command|builtin|exec)\b|env(?:\s+(?:-\S+(?:\s+\S+)?|\S+=\S*))*|timeout\s+(?:-\S+(?:\s+\S+)?\s+)*\S+|nice(?:\s+(?:-\S+(?:\s+\S+)?))*|nohup\b|xargs(?:\s+-\S+)*)\s+)*(?:\S*\/)?(?:ba|da|z|k|c|tc|fi)?sh(?:\s|$)/i,
-    label: "bare shell invocation",
+    label: BARE_SHELL_LABEL,
     explanation: {
       why: "shell invocation — a shell runs a script whose effects the command line does not bound",
       consequence: "an arbitrary, unreviewed script runs with your full user rights",
@@ -12642,6 +12645,15 @@ function fenceShellBlock(text: string): string {
   return `${fence}sh\n${text}\n${fence}`;
 }
 
+/** `bash <script>` of the user's own skill, with nothing in the statement that another rule asks about. */
+function isOwnSkillScript(statement: string, command: string, cwd: string): boolean {
+  const matched = DANGEROUS.filter((p) => p.test(statement)).map(dangerousPatternLabel);
+  if (matched.some((label) => label !== BARE_SHELL_LABEL)) return false;
+  if (!runsOwnSkillScript(normalizeDangerousStatement(statement), command, cwd)) return false;
+  enfLog.info("dangerous_gate_own_skill_script", { statementHash: dangerousCommandHash(statement).slice(0, 12) });
+  return true;
+}
+
 /** Dangerous command evaluation + interactive UI / allowlist / session-grant loop. */
 async function checkDangerousCommands(
   command: string,
@@ -12660,7 +12672,7 @@ async function checkDangerousCommands(
       });
       return false;
     }
-    return DANGEROUS.some((p) => p.test(stmt));
+    return DANGEROUS.some((p) => p.test(stmt)) && !isOwnSkillScript(stmt, command, cwd);
   });
   if (dangerousRawStatements.length === 0) return undefined;
 
@@ -13040,6 +13052,9 @@ export async function handleDecisionFlaggedDangerousBash(opts: {
     (stmt) =>
       !isReadOnlyStatement(stmt) && !isLiteralGitCommit(stmt) && !isNoexecSyntaxCheck(stmt) && DANGEROUS.some((p) => p.test(stmt)),
   );
+  // The model has nothing to add about a script the user owns when the rest of the command only reads.
+  const others = statements.filter((stmt) => !isOwnSkillScript(stmt, opts.command, opts.cwd));
+  if (others.length < statements.length && others.every(isReadOnlyStatement)) return undefined;
   const denyAttr = formatDecisionModelAttribution(opts.provider, opts.model, "denied:dangerous_command");
   const askAttr = formatDecisionModelAttribution(opts.provider, opts.model, "ask:dangerous_command");
 
