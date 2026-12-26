@@ -15,7 +15,7 @@ let buildPidiffUrl: any;
 before(async () => {
   vite = await createServer({
     root: path.resolve("extensions/pidash/pidash-ui"),
-    server: { middlewareMode: true },
+    server: { middlewareMode: true, hmr: false },
     appType: "custom",
   });
   ({ InfoBar, buildPidiffUrl } = await vite.ssrLoadModule("/src/components/InfoBar.tsx"));

@@ -4,7 +4,7 @@
  *
  * Run with: npx tsx --test tests/node/orchestrator/external-issue-rules-gate.test.ts
  */
-import { afterEach, beforeEach, describe, it } from "node:test";
+import { after, afterEach, before, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -448,18 +448,14 @@ describe("checkExternalIssueRulesGate (#1776)", () => {
   let savedRoutingEnv: string | undefined;
   let savedSubagentEnv: string | undefined;
 
-  beforeEach(() => {
-    clearAllExternalIssueRuleInspections();
+  // The checkouts are only read, so one set serves all tests.
+  before(() => {
     repoDir = makeTempDir("ext-issue-origin-");
     otherDir = makeTempDir("ext-issue-other-");
     gheDir = makeTempDir("ext-issue-ghe-");
     forkDir = makeTempDir("ext-issue-fork-");
     nonOriginRemoteDir = makeTempDir("ext-issue-nonorigin-");
     noOriginDir = makeTempDir("ext-issue-noorigin-");
-    globalDir = makeTempDir("ext-issue-global-");
-    ghConfigDir = join(globalDir, "gh-config");
-    mkdirSync(ghConfigDir, { recursive: true });
-
     initRepoWithOrigin(repoDir, "https://github.com/myk-org/pi-config.git");
     initRepoWithOrigin(otherDir, "git@github.com:other/repo.git");
     initRepoWithOrigin(gheDir, "https://ghe.corp.com/myk-org/pi-config.git");
@@ -486,6 +482,14 @@ describe("checkExternalIssueRulesGate (#1776)", () => {
     initRepoWithOrigin(noOriginDir);
 
     mkdirSync(join(repoDir, ".pi"), { recursive: true });
+  });
+
+  beforeEach(() => {
+    clearAllExternalIssueRuleInspections();
+    globalDir = makeTempDir("ext-issue-global-");
+    ghConfigDir = join(globalDir, "gh-config");
+    mkdirSync(ghConfigDir, { recursive: true });
+
     setGlobalSettingsPath(join(globalDir, "pi-config-settings.json"));
     savedGhRepo = process.env.GH_REPO;
     savedGhHost = process.env.GH_HOST;
@@ -514,13 +518,16 @@ describe("checkExternalIssueRulesGate (#1776)", () => {
     if (savedSubagentEnv === undefined) delete process.env.PI_SUBAGENT_CHILD;
     else process.env.PI_SUBAGENT_CHILD = savedSubagentEnv;
     clearSettingsCache();
+    rmSync(globalDir, { recursive: true, force: true });
+  });
+
+  after(() => {
     rmSync(repoDir, { recursive: true, force: true });
     rmSync(otherDir, { recursive: true, force: true });
     rmSync(gheDir, { recursive: true, force: true });
     rmSync(forkDir, { recursive: true, force: true });
     rmSync(nonOriginRemoteDir, { recursive: true, force: true });
     rmSync(noOriginDir, { recursive: true, force: true });
-    rmSync(globalDir, { recursive: true, force: true });
   });
 
   it("blocks external gh issue create -R other/repo before inspection", async () => {

@@ -25,7 +25,7 @@ let SettingsPanel: any;
 before(async () => {
   vite = await createViteServer({
     root: path.resolve("extensions/pidash/pidash-ui"),
-    server: { middlewareMode: true },
+    server: { middlewareMode: true, hmr: false },
     appType: "custom",
   });
   ({ ComsPanel } = await vite.ssrLoadModule("/src/components/ComsPanel.tsx"));

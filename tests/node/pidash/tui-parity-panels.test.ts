@@ -33,7 +33,7 @@ let formatSkillsCopyText: any;
 before(async () => {
   vite = await createServer({
     root: path.resolve("extensions/pidash/pidash-ui"),
-    server: { middlewareMode: true },
+    server: { middlewareMode: true, hmr: false },
     appType: "custom",
   });
   ({ TasksPanel } = await vite.ssrLoadModule("/src/components/TasksPanel.tsx"));
