@@ -1203,7 +1203,8 @@ def merge_threads(all_threads: list[dict[str, Any]], specific_threads: list[dict
     for thread in specific_threads:
         key = get_thread_key(thread)
         if key is None:
-            print_stderr("Warning: Thread has no identifiers for deduplication")
+            # Normal for a finding that exists only in the text of a review.
+            log.debug("thread without identifiers kept as it is")
             merged.append(thread)
         elif key not in existing_keys:
             merged.append(thread)

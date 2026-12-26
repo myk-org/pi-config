@@ -21,7 +21,7 @@ Run it with `--stat` only. If it is empty, say so and stop; if it fails, report 
 
 ## 2. Review
 
-In the same turn create the tasks: one `TaskBulkCreate` for the five reviews, then `Merge findings` with `blockedBy` the five reviews.
+In the same turn create the tasks with one `TaskBulkCreate`: the five reviews and `Merge findings` with `blockedBy: ["+1", "+2", "+3", "+4", "+5"]`.
 Then spawn all five reviewers with one `subagent` call:
 
 ```text

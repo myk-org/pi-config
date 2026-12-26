@@ -590,15 +590,26 @@ export class TaskStore {
 		return __task;
 	}
 
+	/** Create several tasks. In `blockedBy`, `+1` is the first task of this call, whose id is not known before. */
 	createTasks(tasks: Array<{ subject: string; description: string; createdBy: Task["createdBy"]; blockedBy?: string[]; activeForm?: string; metadata?: Record<string, any>; assignee?: TaskAssignee }>): Task[] {
+		for (const t of tasks) {
+			for (const ref of t.blockedBy ?? []) {
+				if (ref.startsWith("+") && !tasks[Number(ref.slice(1)) - 1]) throw new Error(`blockedBy "${ref}": this call creates only ${tasks.length} task(s)`);
+			}
+		}
 		const __tasks = this.withLock(() => {
 			const now = Date.now();
 			const created: Task[] = [];
 			for (const t of tasks) {
-				const task = this.buildTask(t, now);
+				const task = this.buildTask({ ...t, blockedBy: [] }, now);
 				this.tasks.set(task.id, task);
 				created.push(task);
 			}
+			tasks.forEach((t, i) => {
+				if (!t.blockedBy?.length) return;
+				const addBlockedBy = t.blockedBy.map((ref) => (ref.startsWith("+") ? created[Number(ref.slice(1)) - 1]!.id : ref));
+				this.applyUpdateLocked(created[i]!.id, { addBlockedBy });
+			});
 			return created;
 		});
 		this.notifyChange();

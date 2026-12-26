@@ -21,8 +21,8 @@ Reviews a GitHub issue for spec quality, feasibility, and scope — then edits t
 
 ## Task Plan
 
-Create the tasks with your first command. Use one `TaskBulkCreate` for the three reviews (Spec, Feasibility, Scope), then one task
-`Merge, choose and apply fixes` that is `blockedBy` all three (their ids are known only after the first call).
+Create the tasks with your first command, in one `TaskBulkCreate`: the three reviews (Spec, Feasibility, Scope) and `Merge, choose and apply fixes` with
+`blockedBy: ["+1", "+2", "+3"]`.
 
 ## Workflow
 
