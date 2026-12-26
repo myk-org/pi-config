@@ -1135,8 +1135,9 @@ export function resolvesWithConflictsTool(command: string): boolean {
   return executableText(command).split(/[\n;&|()]+/).some((raw) => {
     const words = tokenize(raw.trim());
     const at = skipToCommandWord(words);
-    const tool = words.findIndex((word, i) => i >= at && /^(?:\S*\/)?myk[-_]pi[-_]tools(?:@\S*)?$/.test(word));
-    if (tool === -1 || words[tool + 1] !== "conflicts") return false;
+    // The name alone may also be the value of an option, as in `uvx --from myk-pi-tools myk-pi-tools conflicts …`.
+    const tool = words.findIndex((word, i) => i >= at && words[i + 1] === "conflicts" && /^(?:\S*\/)?myk[-_]pi[-_]tools(?:@\S*)?$/.test(word));
+    if (tool === -1) return false;
     const head = (words[at] ?? "").replace(/^.*\//, "");
     if (tool !== at && !GIT_EXECUTORS.has(head) && !CONFLICTS_TOOL_RUNNERS.has(head)) return false;
     const [sub, ...rest] = words.slice(tool + 2);

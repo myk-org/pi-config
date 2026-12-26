@@ -163,6 +163,7 @@ describe("conflict-resolution guard", () => {
       `FLAGS=--stage; ${tool} check $FLAGS`,
       `${tool} $SUB a.txt`,
       "myk-pi-tools conflicts union a.txt",
+      "uvx --from myk-pi-tools myk-pi-tools conflicts union a.txt",
     ]) {
       assert.equal(await action(command), "block", command);
     }
