@@ -14,6 +14,7 @@ import { registerEnforcement } from "../../../extensions/orchestrator/enforcemen
 import {
   conflictCandidateDirs,
   createsAndResolvesConflict,
+  evaluateBashPolicy,
   isConflictResolutionCommand,
   resolveEffectiveCwd,
 } from "../../../extensions/orchestrator/bash-policy.js";
@@ -152,16 +153,23 @@ describe("conflict-resolution guard", () => {
     }
   });
 
-  it("counts the conflicts tool as resolving only when it changes files or stages", () => {
+  it("lets git-expert only look with the conflicts tool", async () => {
     const tool = "uvx myk-pi-tools@latest conflicts";
-    assert.equal(isConflictResolutionCommand(`${tool} union a.txt`), true);
-    assert.equal(isConflictResolutionCommand(`cd x && rtk ${tool} check --stage`), true);
-    assert.equal(isConflictResolutionCommand(`FLAGS=--stage; ${tool} check $FLAGS`), true);
-    assert.equal(isConflictResolutionCommand(`${tool} $SUB a.txt`), true);
-    assert.equal(isConflictResolutionCommand("myk-pi-tools conflicts union a.txt"), true);
-    assert.equal(isConflictResolutionCommand(`${tool} show a.txt | head`), false);
-    assert.equal(isConflictResolutionCommand(`${tool} check 2>&1`), false);
-    assert.equal(isConflictResolutionCommand("echo myk-pi-tools conflicts union"), false);
+    const action = async (command: string, agentName = "git-expert") =>
+      (await evaluateBashPolicy({ command, cwd: "/home/dev/project", agentName })).action;
+    for (const command of [
+      `${tool} union a.txt`,
+      `cd x && rtk ${tool} check --stage`,
+      `FLAGS=--stage; ${tool} check $FLAGS`,
+      `${tool} $SUB a.txt`,
+      "myk-pi-tools conflicts union a.txt",
+    ]) {
+      assert.equal(await action(command), "block", command);
+    }
+    for (const command of [`${tool} show a.txt | head`, `${tool} check 2>&1`, "echo myk-pi-tools conflicts union"]) {
+      assert.notEqual(await action(command), "block", command);
+    }
+    assert.notEqual(await action(`${tool} union a.txt`, "conflict-resolver"), "block");
   });
 
   it("sees a resolution command behind the rtk prefix", () => {

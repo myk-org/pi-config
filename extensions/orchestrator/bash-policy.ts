@@ -1131,8 +1131,8 @@ const CONFLICTS_TOOL_RUNNERS = new Set(["uvx", "uv", "pipx", "python", "python3"
  * Does the project's own tool join both sides, or stage what it checked? Only `conflicts show` and a plain
  * `conflicts check` leave the index and the files alone; `check` with any argument may be `check $FLAGS`.
  */
-function runsConflictsTool(scanned: string): boolean {
-  return scanned.split(/[\n;&|()]+/).some((raw) => {
+export function resolvesWithConflictsTool(command: string): boolean {
+  return executableText(command).split(/[\n;&|()]+/).some((raw) => {
     const words = tokenize(raw.trim());
     const at = skipToCommandWord(words);
     const tool = words.findIndex((word, i) => i >= at && /^(?:\S*\/)?myk[-_]pi[-_]tools(?:@\S*)?$/.test(word));
@@ -1188,7 +1188,6 @@ export function isConflictResolutionCommand(command: string): boolean {
       break;
     }
   }
-  matches ||= runsConflictsTool(scanned);
   enfLog.debug("conflict_command_classified", "matches", matches);
   return matches;
 }
@@ -16524,6 +16523,15 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
         "\u26d4 This command starts a merge/rebase/cherry-pick and then stages a resolution of it. " +
         "The conflict does not exist yet, so it cannot be checked. Delegate to the conflict-resolver " +
         'agent (subagent(agent="conflict-resolver")), and let git-expert commit the staged result.',
+    };
+  }
+  if (agentName === "git-expert" && resolvesWithConflictsTool(command)) {
+    enfLog.error("conflicts_tool_blocked");
+    return {
+      action: "block",
+      reason:
+        "⛔ `myk-pi-tools conflicts` resolves conflicts, which git-expert does not do; only `conflicts show` and `conflicts check` are allowed here. " +
+        'Delegate to the conflict-resolver agent (subagent(agent="conflict-resolver")).',
     };
   }
   if (agentName === "git-expert" && isConflictResolutionCommand(command)) {
