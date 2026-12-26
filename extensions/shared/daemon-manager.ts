@@ -206,7 +206,10 @@ export function spawnDaemon(opts: SpawnOptions): void {
     else {
       // Detached: in a session of its own, so that it survives the terminal it was started from. Node undoes `nohup`.
       const child = spawn("/bin/sh", ["-c", cmd], { detached: true, stdio: "ignore", env: { ...process.env, ...(opts.env || {}) } });
-      child.on("error", (e) => log.error("spawn error: %s", e.message));
+      child.on("error", (e) => {
+        log.error("spawn error: %s", e.message);
+        opts.log(`spawn error: ${e.message}`);
+      });
       child.unref();
     }
   } catch (e: any) {
