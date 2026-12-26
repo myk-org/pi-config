@@ -27,6 +27,13 @@ FAILED = [{"name": "tests", "bucket": "fail"}]
         ("OPEN", "UNSTABLE", PENDING, False, "wait"),
         ("OPEN", "UNSTABLE", FAILED, False, "fail: checks failed: tests"),
         ("OPEN", "BLOCKED", FAILED, True, "fail: checks failed: tests"),
+        (
+            "OPEN",
+            "BLOCKED",
+            [*FAILED, {"name": "tox", "bucket": "pending"}],
+            True,
+            "unsettled: checks failed: tests (not finished: tox)",
+        ),
         ("OPEN", "BLOCKED", FAILED, False, "blocked"),
         ("OPEN", "BLOCKED", OK, True, "blocked"),
         ("OPEN", "BEHIND", OK, True, "update"),
