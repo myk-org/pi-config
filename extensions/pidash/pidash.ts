@@ -9,7 +9,7 @@
  * 5. Receive prompts from the daemon (browser → daemon → here → pi)
  */
 
-import { execFile } from "node:child_process";
+import { execFile, type ExecFileOptions } from "node:child_process";
 import * as crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
@@ -484,8 +484,9 @@ export function shouldPublishPeriodicGitStatus(opts: {
   scanSeq?: number;
   currentScanSeq?: number;
   lastGitStatus: GitStatus | null;
-  nextGitStatus: GitStatus;
+  nextGitStatus: GitStatus | null;
 }): boolean {
+  if (opts.nextGitStatus === null) return false;
   if (opts.shuttingDown || !opts.connected || !opts.sameSocket) return false;
   if (opts.startEpoch !== opts.currentEpoch) return false;
   if (opts.scanSeq !== undefined && opts.currentScanSeq !== undefined && opts.scanSeq !== opts.currentScanSeq) {
@@ -494,13 +495,26 @@ export function shouldPublishPeriodicGitStatus(opts: {
   return !gitStatusEqual(opts.lastGitStatus, opts.nextGitStatus);
 }
 
-export async function getGitStatus(cwd: string): Promise<GitStatus> {
+const slowGitStatusDirs = new Set<string>();
+
+/** `null` when git took too long: that says nothing about the checkout, so callers keep what they have. */
+export async function getGitStatus(
+  cwd: string,
+  exec: (file: string, args: string[], options: ExecFileOptions) => Promise<{ stdout: string | Buffer }> = execFileAsync,
+): Promise<GitStatus | null> {
   try {
-    const { stdout } = await execFileAsync("git", ["--no-optional-locks", "status", "--porcelain=v1", "-b"], {
+    const { stdout } = await exec("git", ["--no-optional-locks", "status", "--porcelain=v1", "-b"], {
       cwd, encoding: "utf-8", timeout: 3000,
     });
-    return parseGitStatusPorcelainB(stdout);
-  } catch { return { branch: "", dirty: false, changes: 0 }; }
+    return parseGitStatusPorcelainB(String(stdout));
+  } catch (error) {
+    if ((error as { killed?: unknown }).killed === true) {
+      if (!slowGitStatusDirs.has(cwd)) log.warn("git_status_timeout", { cwd }); // Once: this runs every few seconds.
+      slowGitStatusDirs.add(cwd);
+      return null;
+    }
+    return { branch: "", dirty: false, changes: 0 };
+  }
 }
 
 function isContainer(): boolean {
@@ -696,14 +710,14 @@ export const TUI_PERIODIC_STATUS_INTERVAL_MS = 10_000;
 export const RPC_PERIODIC_STATUS_INTERVAL_MS = 60_000;
 
 interface SharedGitStatusEntry {
-  value?: GitStatus;
+  value?: GitStatus | null;
   expiresAt: number;
-  inFlight?: Promise<GitStatus>;
+  inFlight?: Promise<GitStatus | null>;
 }
 
 const SHARED_GIT_STATUS_CACHE_MAX = 64;
 const sharedGitStatusCaches = new WeakMap<
-  (cwd: string) => Promise<GitStatus>,
+  (cwd: string) => Promise<GitStatus | null>,
   Map<string, SharedGitStatusEntry>
 >();
 
@@ -714,7 +728,7 @@ const sharedGitStatusCaches = new WeakMap<
  */
 export function invalidateSharedPeerGitStatus(
   cwd: string,
-  fetcher: (dir: string) => Promise<GitStatus> = getGitStatus,
+  fetcher: (dir: string) => Promise<GitStatus | null> = getGitStatus,
 ): void {
   const cache = sharedGitStatusCaches.get(fetcher);
   if (cache) cache.delete(path.resolve(cwd));
@@ -729,8 +743,8 @@ export function invalidateSharedPeerGitStatus(
 export async function getSharedPeerGitStatus(
   cwd: string,
   ttlMs: number,
-  fetcher: (dir: string) => Promise<GitStatus> = getGitStatus,
-): Promise<GitStatus> {
+  fetcher: (dir: string) => Promise<GitStatus | null> = getGitStatus,
+): Promise<GitStatus | null> {
   const key = path.resolve(cwd);
   let cache = sharedGitStatusCaches.get(fetcher);
   if (!cache) {
@@ -1349,7 +1363,7 @@ export interface PidashRegisterOptions {
   reconnectPollIntervalMs?: number;
   periodicStatusTickMs?: number;
   rpcStatusIntervalMs?: number;
-  fetchGitStatus?: (cwd: string) => Promise<GitStatus>;
+  fetchGitStatus?: (cwd: string) => Promise<GitStatus | null>;
   fetchWorktreeSummary?: typeof getWorktreeSummary;
   /** Test injection seams for live settings-change restart tests. */
   spawnDaemonFn?: (port: number, bind: string) => void;
@@ -2821,7 +2835,6 @@ export function registerPidash(
         const bind = getPidashBind(ctx);
         return buildDaemonQrTooltip({
           service: "pi-dash",
-          settingKey: "pidash_bind",
           port,
           bind,
           termRows,
@@ -2837,7 +2850,7 @@ export function registerPidash(
   let unsubSettingsWatch: (() => void) | null = null;
   let unsubWsClientReady: (() => void) | null = null;
 
-  const client = createDaemonClient<{ git: GitStatus; worktrees: WorktreeSummary | null }>(pi, {
+  const client = createDaemonClient<{ git: GitStatus | null; worktrees: WorktreeSummary | null }>(pi, {
     name: "pidash",
     settingKey: "pidash_enable",
     statusKey: "9-pidash",
@@ -3828,7 +3841,7 @@ export function registerPidash(
         if (wtChanged && wtSummary !== null) lastWorktreeSummary = wtSummary;
         sendRuntimeFrame(activeWs, {
           type: "update_info",
-          ...(gitChanged ? { branch: git.branch, gitDirty: git.dirty, gitChanges: git.changes } : {}),
+          ...(gitChanged && git ? { branch: git.branch, gitDirty: git.dirty, gitChanges: git.changes } : {}),
           ...(wtChanged && wtSummary !== null ? {
             worktreeCount: wtSummary.worktreeCount,
             worktreeDirtyCount: wtSummary.worktreeDirtyCount,
@@ -3951,7 +3964,7 @@ export function registerPidash(
             lastGitStatus,
             nextGitStatus: git,
           });
-          if (gitChanged) {
+          if (gitChanged && git) {
             lastGitStatus = git;
             sendRuntimeFrame(switchWs, {
               type: "update_info",

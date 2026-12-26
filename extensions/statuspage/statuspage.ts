@@ -864,7 +864,6 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
         }
         return buildDaemonQrTooltip({
           service: "status",
-          settingKey: "statuspage_bind",
           port: portSnapshot,
           bind: bindSnapshot,
           path: urlPath,

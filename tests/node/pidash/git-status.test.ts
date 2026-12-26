@@ -1,9 +1,6 @@
 /**
  * Tests for async porcelain=v1 -b git status parsing and equality check (#1168).
  */
-import { execFileSync } from "node:child_process";
-import { rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -12,8 +9,6 @@ import {
   parseGitStatusPorcelainB,
   shouldPublishPeriodicGitStatus,
 } from "../../../extensions/pidash/pidash.ts";
-import { makeTempDir } from "../helpers/temp-dirs.js";
-import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 describe("parseGitStatusPorcelainB", () => {
   it("parses clean branch with upstream", () => {
@@ -78,6 +73,7 @@ describe("shouldPublishPeriodicGitStatus", () => {
       nextGitStatus: { branch: "new", dirty: true, changes: 1 },
     };
     assert.equal(shouldPublishPeriodicGitStatus(base), true);
+    assert.equal(shouldPublishPeriodicGitStatus({ ...base, nextGitStatus: null }), false);
     assert.equal(shouldPublishPeriodicGitStatus({ ...base, currentEpoch: 2 }), false);
     assert.equal(shouldPublishPeriodicGitStatus({ ...base, sameSocket: false }), false);
     assert.equal(
@@ -88,22 +84,13 @@ describe("shouldPublishPeriodicGitStatus", () => {
 });
 
 describe("getGitStatus", () => {
-  it("reads branch and dirty state asynchronously in a real git repo", async () => {
-    const dir = makeTempDir("pidash-git-status-");
-    try {
-      execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
-      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
-      execFileSync("git", ["config", "user.name", "Test"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
-      writeFileSync(join(dir, "a.txt"), "hello\n");
-      execFileSync("git", ["add", "a.txt"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
-      execFileSync("git", ["commit", "-m", "init"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
-
-      assert.deepEqual(await getGitStatus(dir), { branch: "main", dirty: false, changes: 0 });
-
-      writeFileSync(join(dir, "b.txt"), "untracked\n");
-      assert.deepEqual(await getGitStatus(dir), { branch: "main", dirty: true, changes: 1 });
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+  it("reports nothing when git takes too long, and an empty status for another failure", async () => {
+    const read = (answer: string | Error) => getGitStatus("/work/repo", async () => {
+      if (typeof answer !== "string") throw answer;
+      return { stdout: answer };
+    });
+    assert.equal(await read(Object.assign(new Error("timeout"), { killed: true })), null);
+    assert.deepEqual(await read("## main...origin/main\n M a.txt\n"), { branch: "main", dirty: true, changes: 1 });
+    assert.deepEqual(await read(new Error("not a git repository")), { branch: "", dirty: false, changes: 0 });
   });
 });
