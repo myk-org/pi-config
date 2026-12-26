@@ -26,6 +26,7 @@ import {
   parseBindAddress,
   resolveLocalProbeHost,
 } from "../extensions/shared/lan-host.ts";
+import { RUNNING_VERSION } from "../extensions/shared/daemon-version.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { createWsHubClient, type WsHubClient } from "../extensions/shared/ws-hub-client.ts";
 import {
@@ -946,6 +947,7 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
       res.end(
         JSON.stringify({
           status: "ok",
+          version: RUNNING_VERSION,
           port: actualPort,
           bind: listenAddress,
           sessions: sessions.size,

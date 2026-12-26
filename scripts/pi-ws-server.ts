@@ -23,6 +23,7 @@ import {
   parseBindAddress,
   resolveLocalProbeHost,
 } from "../extensions/shared/lan-host.ts";
+import { RUNNING_VERSION } from "../extensions/shared/daemon-version.ts";
 import { runDailyLogSweep } from "../extensions/shared/log-retention.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { getSetting } from "../extensions/orchestrator/project-settings.ts";
@@ -652,6 +653,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       sendJson(res, 200, {
         status: "ok",
         service: "pi-ws-server",
+        version: RUNNING_VERSION,
         protocolVersion: WS_HUB_PROTOCOL_VERSION,
         port: actualPort,
         bind,
