@@ -1789,7 +1789,7 @@ export function registerAsyncAgents(
           };
           const entry = { job, details, isLate, noIngestedResult, fireHook, withholdChainHook };
           pendingCoalesce.set(job.id, { ...entry, content, quiet: needsNoTurn(entry) });
-          const waitsForGroup = job.together === true && hasActiveSiblings(job.id, job.groupId);
+          const waitsForGroup = job.together === true && job.groupId !== undefined && hasActiveSiblings(job.id, job.groupId);
           const windowMs = waitsForGroup ? TOGETHER_LIMIT_MS : coalesceWindowMs;
           if (windowMs > 0 && hasActiveSiblings(job.id)) {
             scheduleCoalesceFlush(windowMs);
@@ -2044,6 +2044,8 @@ export function registerAsyncAgents(
       cronTaskId: options?.cronTaskId || null,
       usageKind,
       quietOnNoop: options?.quietOnNoop === true,
+      groupId: options?.groupId || null,
+      together: options?.together === true,
       parentPid: process.pid,
       parentStartTime,
       name: options?.name || null,
@@ -2500,6 +2502,8 @@ export function registerAsyncAgents(
             fireAndForget: marker.fireAndForget || false,
             cronTaskId: typeof marker.cronTaskId === "string" && marker.cronTaskId ? marker.cronTaskId : undefined,
             quietOnNoop: marker.quietOnNoop === true || undefined,
+            groupId: typeof marker.groupId === "string" && marker.groupId ? marker.groupId : undefined,
+            together: marker.together === true || undefined,
             taskId: marker.taskId || undefined,
             taskStorePath: marker.taskStorePath || undefined,
             cwd: marker.cwd || undefined,

@@ -33,13 +33,11 @@ On an error, report it and stop.
 
 ## 2. Review
 
-Leave the diff to the reviewers; open only the code that an `E…` comment names. In the same turn create the tasks with one
-`TaskBulkCreate`: the five reviews and `Merge, choose and publish` with `blockedBy: ["+1", "+2", "+3", "+4", "+5"]`.
-Then spawn all five reviewers with one `subagent` call:
+Leave the diff to the reviewers; open only the code that an `E…` comment names. Create no tasks for this. Spawn all five reviewers with one `subagent` call:
 
 ```text
 subagent(tasks=[
-  {agent: "code-reviewer-quality", name: "Review Quality", taskId: "<id>", cwd: "<REVIEW_DIR>", task: "<TASK>"},
+  {agent: "code-reviewer-quality", name: "Review Quality", cwd: "<REVIEW_DIR>", task: "<TASK>"},
   {agent: "code-reviewer-guidelines", name: "Review Guidelines", …},
   {agent: "code-reviewer-security", name: "Review Security", …},
   {agent: "code-reviewer-docs", name: "Review Docs", …},
@@ -117,4 +115,4 @@ uvx myk-pi-tools@latest pr publish-review <SESSION> <decisions.json>
 It posts one review, answers and closes comments, stores everything for the next review and removes the clone. When it reports an error, fix the
 decisions file if it says so, and run the same command again: it repeats only what is not done yet.
 
-Show the user its summary and delete the tasks of this review.
+Show the user its summary.

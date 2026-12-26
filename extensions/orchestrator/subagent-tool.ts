@@ -1462,8 +1462,8 @@ export function registerSubagentTool(
       }
       const results: string[] = [];
       const errors: string[] = [];
-      // Tag parallel async tasks with one groupId for display/status grouping only —
-      // each task's result is delivered the moment that task finishes (issue #1110).
+      // One groupId for the status display. Each task's result is delivered the moment that task
+      // finishes (issue #1110), except when the turn ends here and the parent waits for all of them.
       const groupId = params.tasks.length > 1
         ? `group-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
         : undefined;
@@ -2488,8 +2488,10 @@ export function registerSubagentTool(
 
       // Async mode — spawn in background and return immediately
       if (params.async === true) {
+        // Without a message the user would not learn what was started.
+        const wantsEnd = params.endTurn === true && saidSomething;
         const started = await executeAsync(
-          params,
+          { ...params, endTurn: wantsEnd },
           agents,
           mkd,
           parentModelId,
@@ -2500,9 +2502,9 @@ export function registerSubagentTool(
           chainStepDiscoveries?.map((d) => d.agents),
           stepExplicits,
         );
-        // Without a message the user would not learn what was started, and a failed start needs an answer.
+        // A failed start needs an answer.
         const failed = ("isError" in started && started.isError) || ("partlyFailed" in started && started.partlyFailed);
-        const endTurn = params.endTurn === true && saidSomething && !failed;
+        const endTurn = wantsEnd && !failed;
         if (endTurn) log.info("async_spawn_ended_turn");
         return { ...started, terminate: endTurn };
       }

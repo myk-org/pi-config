@@ -22,12 +22,11 @@ error and stop. The reviewers read the diff themselves.
 
 ## 2. Review
 
-In the same turn create the tasks with one `TaskBulkCreate`: the five reviews and `Merge findings` with `blockedBy: ["+1", "+2", "+3", "+4", "+5"]`.
-Then tell the user in one line what is reviewed, and in the same reply spawn all five reviewers with one `subagent` call:
+Create no tasks for this. Tell the user in one line what is reviewed, and in the same reply spawn all five reviewers with one `subagent` call:
 
 ```text
 subagent(tasks=[
-  {agent: "code-reviewer-quality", name: "Review Quality", taskId: "<id>", cwd: "<project>", task: "<TASK>"},
+  {agent: "code-reviewer-quality", name: "Review Quality", cwd: "<project>", task: "<TASK>"},
   {agent: "code-reviewer-guidelines", name: "Review Guidelines", …},
   {agent: "code-reviewer-security", name: "Review Security", …},
   {agent: "code-reviewer-docs", name: "Review Docs", …},
@@ -46,4 +45,4 @@ The turn ends with this call. If you get another one because a spawn failed, rep
 ## 3. Present the result
 
 Start only when **all five** reviewers reported. Merge findings about the same problem and show them grouped by severity:
-**Critical** (must fix), **Warnings** (should fix), **Suggestions** (nice to have). Then delete the tasks of this review.
+**Critical** (must fix), **Warnings** (should fix), **Suggestions** (nice to have).
