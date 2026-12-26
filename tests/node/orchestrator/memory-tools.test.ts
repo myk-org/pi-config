@@ -51,7 +51,6 @@ const EXPECTED_MEMORY_TOOL_PARAMS: Record<string, string[]> = {
     "supportQuote",
   ],
   memory_remove: ["text", "category"],
-  memory_reflect: ["query"],
   memory_edit: [
     "op",
     "text",
@@ -62,7 +61,6 @@ const EXPECTED_MEMORY_TOOL_PARAMS: Record<string, string[]> = {
     "derivedFrom",
     "informs",
   ],
-  memory_consolidate: [],
   session_search: ["query", "limit"],
 };
 
@@ -74,7 +72,7 @@ function collectRegisteredTools(): Map<string, any> {
   return tools;
 }
 
-test("registers all 9 memory/session tools with expected parameter keys (#1198)", () => {
+test("registers all memory/session tools with expected parameter keys (#1198)", () => {
   const tools = collectRegisteredTools();
   for (const [name, keys] of Object.entries(EXPECTED_MEMORY_TOOL_PARAMS)) {
     const tool = tools.get(name);
@@ -83,7 +81,7 @@ test("registers all 9 memory/session tools with expected parameter keys (#1198)"
   }
 });
 
-test("enforces tightened schema char budget across 9 memory/session tools (#1198)", () => {
+test("enforces tightened schema char budget across the memory/session tools (#1198)", () => {
   const tools = collectRegisteredTools();
   let totalChars = 0;
   for (const name of Object.keys(EXPECTED_MEMORY_TOOL_PARAMS)) {
@@ -113,6 +111,23 @@ test("memory_edit invalidate reports not found when target entry is absent", asy
     );
     assert.match(res.content[0].text, /Memory not found:/);
     assert.doesNotMatch(res.content[0].text, /^Invalidated:/);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("memory_search marks an entry of another session as inactive", async () => {
+  const cwd = makeTempDir("memory-search-inactive-");
+  try {
+    const tools = collectRegisteredTools();
+    const inSession = (id: string) => ({ cwd, sessionManager: { getSessionId: () => id } });
+    await tools.get("memory_add").execute(
+      "a", { text: "Deploy steps go to the staging host", category: "lesson", scope: "session" }, undefined, undefined, inSession("one"),
+    );
+    const search = async (id: string) =>
+      (await tools.get("memory_search").execute("s", { query: "staging" }, undefined, undefined, inSession(id))).content[0].text;
+    assert.match(await search("one"), /staging host — score/);
+    assert.match(await search("two"), /staging host \(inactive: /);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

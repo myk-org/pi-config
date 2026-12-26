@@ -1,7 +1,7 @@
 /**
  * Unit tests for #1579: deterministic zero-LLM memory lint/repair,
  * user-message quote provenance verification, secret-pattern rejection,
- * dreaming/consolidate integration, and read-only /api/memory exposure.
+ * dreaming integration, and read-only /api/memory exposure.
  *
  * Run with: node --import tsx --test tests/node/orchestrator/memory-lint.test.ts
  */
@@ -14,7 +14,6 @@ import {
   DEFAULT_STALE_DAYS,
   loadLastLintSummary,
   normalizeMemoryText,
-  previewMemoryLint,
   repairMemoryEntries,
   runMemoryLint,
   type MemoryLintEntry,
@@ -311,9 +310,9 @@ describe("repairMemoryEntries (#1579)", () => {
   });
 });
 
-// ── 2. Disk-backed runMemoryLint + dreaming & consolidate wiring ───────────
+// ── 2. Disk-backed runMemoryLint + dreaming wiring ───────────
 
-describe("runMemoryLint + dreaming/consolidate integration (#1579)", () => {
+describe("runMemoryLint + dreaming integration (#1579)", () => {
   it("repairs topic files, writes full provenance archive, merges scores, and persists summary before dreaming", async () => {
     const cwd = makeTempDir("mem-lint-disk-");
     try {
@@ -382,7 +381,6 @@ describe("runMemoryLint + dreaming/consolidate integration (#1579)", () => {
         hashAlgo: "sha256-16",
       });
 
-      // Read-only preview in memory_consolidate does NOT mutate files
       const tools = new Map<string, any>();
       const fakePi = {
         registerTool: (t: any) => tools.set(t.name, t),
@@ -391,11 +389,6 @@ describe("runMemoryLint + dreaming/consolidate integration (#1579)", () => {
       } as any;
       registerMemoryTools(fakePi);
       registerDreaming(fakePi, () => ({ id: "dream-job-1" }));
-
-      const beforeContent = fs.readFileSync(path.join(topicsDir, "lessons.md"), "utf-8");
-      const consolidateRes = await tools.get("memory_consolidate").execute("c1", {}, undefined, undefined, { cwd });
-      assert.match(consolidateRes.content[0].text, /Zero-LLM lint preview:/);
-      assert.equal(fs.readFileSync(path.join(topicsDir, "lessons.md"), "utf-8"), beforeContent);
 
       // Running dream executes runMemoryLint before spawning the LLM worker
       const runRes = await tools.get("memory_dream").execute("d1", { action: "run" }, undefined, undefined, { cwd });
@@ -592,8 +585,6 @@ describe("runMemoryLint + dreaming/consolidate integration (#1579)", () => {
       assert.equal(res.summary.totalInput, 0);
       assert.equal(loadLastLintSummary(cwd), null);
       assert.equal(fs.existsSync(path.join(cwd, ".pi", "data", "state.db")), false);
-      const preview = previewMemoryLint(cwd, NOW);
-      assert.equal(preview.summary.totalInput, 0);
     } finally {
       fs.rmSync(cwd, { recursive: true, force: true });
     }

@@ -315,7 +315,7 @@ in order:
 ### Zero-LLM deterministic lint runs before dreaming
 
 `memory-lint.ts` runs `repairMemoryEntries()` automatically before background LLM dreaming
-(`dreaming.ts`) and exposes a read-only preview in `memory_consolidate`, status counts in
+(`dreaming.ts`) and exposes status counts in
 `memory_dream(action="status")`, and aggregate lint/provenance telemetry on PiDash's `MemoryPanel`
 and `/api/memory` (#1579):
 
@@ -426,8 +426,8 @@ memory-backed enforcement is code-enforced, which is only injected, and which is
 
 - See [Curating Project Memory](curating-project-memory.html) for the hands-on workflow for adding, inspecting, and pruning memories.
 - See [Commands and Tools Reference](commands-and-tools.html) for the full `memory_*` tool reference
-  (`memory_search`, `memory_reinforce`, `memory_add`, `memory_remove`, `memory_edit`, `memory_reflect`,
-  `memory_consolidate`, `memory_topics`).
+  (`memory_search`, `memory_reinforce`, `memory_add`, `memory_remove`, `memory_edit`,
+  `memory_topics`).
 - See [Background Memory Consolidation (Dreaming)](background-dreaming.html) for the background process that extracts and reorganizes memories over time.
 - See [Implementing Command Guards](safety-enforcements.html) for the enforcement side of memories that graduate into hard rules.
 - See [Configuration & Settings](configuration.html) for the knobs that affect memory timing and runtime behavior.

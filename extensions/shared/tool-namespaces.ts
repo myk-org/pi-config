@@ -11,9 +11,9 @@ export const TOOL_NAMESPACES = {
   memory: {
     name: "memory",
     description:
-      "Project memory search, reflection, topics, storage, reinforcement, editing, removal, consolidation, and dreaming.",
+      "Project memory search, topics, storage, reinforcement, editing, removal, and dreaming.",
     instructions:
-      'Call via codemode (`await tools.memory_search(...)`). Use `memory_search` / `memory_reflect` before answering questions about past decisions; `memory_add` for standing one-line rules; `memory_edit` / `memory_remove` to fix stale entries. Rare admin tools (`memory_consolidate`, `memory_dream`) are deferred — discover via `api("memory")` or `api({ query: "..." })`.',
+      'Call via codemode (`await tools.memory_search(...)`). Use `memory_search` before answering questions about past decisions; `memory_add` for standing one-line rules; `memory_edit` / `memory_remove` to fix stale entries. The rare admin tool `memory_dream` is deferred — discover via `api("memory")` or `api({ query: "..." })`.',
   },
   coms: {
     name: "coms",
