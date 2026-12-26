@@ -300,6 +300,7 @@ pi-config/
 │   ├── __init__.py
 │   ├── cli.py
 │   ├── coderabbit/
+│   ├── conflicts/                   # Merge conflicts without a model: show them with their base, join plain additions, check and stage
 │   ├── db/
 │   │   ├── sqlite_helpers.py        # Shared SQLite path, RO/RW connectors, and idempotent migration engine
 │   │   ├── storage.py               # Unified reviews.db storage module (ReviewDB, schema, migrations, title backfill)

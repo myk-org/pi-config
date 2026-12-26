@@ -14,6 +14,7 @@ import { registerEnforcement } from "../../../extensions/orchestrator/enforcemen
 import {
   conflictCandidateDirs,
   createsAndResolvesConflict,
+  evaluateBashPolicy,
   isConflictResolutionCommand,
   resolveEffectiveCwd,
 } from "../../../extensions/orchestrator/bash-policy.js";
@@ -150,6 +151,26 @@ describe("conflict-resolution guard", () => {
     for (const cmd of ["git status", "git diff", "git merge --abort", "git rebase --abort", "gh pr view 1"]) {
       assert.equal(isConflictResolutionCommand(cmd), false, cmd);
     }
+  });
+
+  it("lets git-expert only look with the conflicts tool", async () => {
+    const tool = "uvx myk-pi-tools@latest conflicts";
+    const action = async (command: string, agentName = "git-expert") =>
+      (await evaluateBashPolicy({ command, cwd: "/home/dev/project", agentName })).action;
+    for (const command of [
+      `${tool} union a.txt`,
+      `cd x && rtk ${tool} check --stage`,
+      `FLAGS=--stage; ${tool} check $FLAGS`,
+      `${tool} $SUB a.txt`,
+      "myk-pi-tools conflicts union a.txt",
+      "uvx --from myk-pi-tools myk-pi-tools conflicts union a.txt",
+    ]) {
+      assert.equal(await action(command), "block", command);
+    }
+    for (const command of [`${tool} show a.txt | head`, `${tool} check 2>&1`, "echo myk-pi-tools conflicts union"]) {
+      assert.notEqual(await action(command), "block", command);
+    }
+    assert.notEqual(await action(`${tool} union a.txt`, "conflict-resolver"), "block");
   });
 
   it("sees a resolution command behind the rtk prefix", () => {
