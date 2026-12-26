@@ -9725,12 +9725,48 @@ export function hasGitAddBulk(command: string): boolean {
   return false;
 }
 
-const HEREDOC_DASH_BODY_RE = /<<-(\s*)['"\\]?(\w[\w.-]*)['"]?[^\n]*\n[\s\S]*?\n[ \t]*\2\s*(?=\n|$)/gm;
-const HEREDOC_STD_BODY_RE = /<<(\s*)['"\\]?(\w[\w.-]*)['"]?[^\n]*\n[\s\S]*?\n\2\s*(?=\n|$)/gm;
+const HEREDOC_RE =
+  /(?<!<)<<(?:-\s*['"\\]?(\w[\w.-]*)['"]?[^\n]*\n[\s\S]*?\n[ \t]*\1|\s*['"\\]?(\w[\w.-]*)['"]?[^\n]*\n[\s\S]*?\n\2)\s*(?=\n|$)/g;
+
+/** Does `text` end inside a quoted string? Code in `"$(…)"` is not quoted text. */
+function endsInQuotedText(text: string): boolean {
+  const open: string[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    const top = open.at(-1);
+    if (top === "'") {
+      if (ch === "'") open.pop();
+    } else if (ch === "\\") i++;
+    else if (ch === top || (ch === ")" && top === "(") || (ch === "'" && top === "$'")) open.pop();
+    else if (top === "$'") continue;
+    else if (ch === "`" || (ch === "(" && (top !== '"' || text[i - 1] === "$"))) open.push(ch);
+    else if (top === '"') continue;
+    else if (ch === "'" && text[i - 1] === "$") open.push("$'");
+    else if (ch === "'" || ch === '"') open.push(ch);
+    else if (ch === "#" && /^$|\s|[;&|(]/.test(text[i - 1] ?? "")) {
+      const end = text.indexOf("\n", i);
+      if (end === -1) break;
+      i = end - 1;
+    }
+  }
+  return ["'", '"', "$'"].includes(open.at(-1) ?? "");
+}
 
 function replaceHeredocBodies(cmd: string, replacer: string | ((m: string) => string)): string {
   const fn = typeof replacer === "function" ? replacer : () => replacer;
-  return cmd.replace(HEREDOC_DASH_BODY_RE, fn).replace(HEREDOC_STD_BODY_RE, fn);
+  const re = new RegExp(HEREDOC_RE);
+  let out = "";
+  let last = 0;
+  for (let m = re.exec(cmd); m; m = re.exec(cmd)) {
+    const before = out + cmd.slice(last, m.index);
+    if (endsInQuotedText(before)) {
+      re.lastIndex = m.index + 2;
+      continue;
+    }
+    out = before + fn(m[0]);
+    last = m.index + m[0].length;
+  }
+  return out + cmd.slice(last);
 }
 
 /** Strip heredoc bodies from command string, preserving commands after the closing delimiter */

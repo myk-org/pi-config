@@ -559,6 +559,13 @@ describe("pure enforcement helpers", () => {
     assert.ok(!multi.includes("bad1") && !multi.includes("bad2") && multi.includes("echo safe"));
     assert.ok(!stripHeredocBodies("cat <<-EOF\n\trm -rf /\n\tEOF").includes("rm -rf"));
     assert.ok(stripHeredocBodies("cat <<EOF\nrm -rf /\nNOTEOF").includes("rm -rf"));
+    for (const runs of [
+      'printf "<<END-OF-FILE\n$(git commit -m x)\nEND-OF-FILE\n"', "echo '<<EOF'\ngit commit -m x\nEOF", "cat <<<EOF\ngit commit -m x\nEOF",
+      "cat <<'A'\ndon't\nA\necho \"<<EOF\"\ngit commit -m x\nEOF",
+    ]) assert.ok(stripHeredocBodies(runs).includes("git commit"), runs);
+    for (const data of [
+      "git commit -m \"$(cat <<'EOF'\ndata\nEOF\n)\"", "# don't\ncat <<\\EOF\ndata\nEOF", "cat <<'A-1'\nisn't data\nA-1\ncat <<-B\n\tdata\n\tB",
+    ]) assert.ok(!stripHeredocBodies(data).includes("data"), data);
   });
 
   it("checkTempFileEnforcement allows project .pi/tmp and blocks /tmp, /var/tmp, bare mktemp, and bypasses", () => {
