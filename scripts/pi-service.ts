@@ -11,7 +11,7 @@ import { ensureUiBuilt } from "../extensions/shared/daemon-manager.ts";
 import { findJitiPath } from "../extensions/shared/find-jiti.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { resolvePackageRoot } from "../extensions/shared/package-root.ts";
-import { SERVICES, serviceTarget, type ServiceName } from "../extensions/shared/user-service.ts";
+import { jitiOfService, SERVICES, serviceTarget, type ServiceName } from "../extensions/shared/user-service.ts";
 
 const log = createLogger("user-service");
 
@@ -44,9 +44,11 @@ if (name === "statuspage") {
     ...(target.remoteReadOnly ? ["--remote-read-only"] : []),
   ];
 } else {
-  const jiti = findJitiPath();
+  const jiti = jitiOfService(name) ?? findJitiPath();
   if (!jiti) {
     log.error("service_jiti_missing", { name });
+    // The service manager writes this to the server's own log file.
+    process.stderr.write(`pi-service ${name}: jiti-cli.mjs was not found. Run /pi-service on inside Pi.\n`);
     process.exit(1);
   }
   if (name === "pidash") {

@@ -183,6 +183,16 @@ export function commandOf(unit: string): string[] {
   return [...parts].map((match) => match[1].replace(/\\(.)/g, "$1").replace(/%%/g, "%").replace(/\$\$/g, "$$"));
 }
 
+/** The jiti that started this service. A server cannot search for it: in an npm install it is only inside Pi. */
+export function jitiOfService(name: ServiceName, home?: string): string | undefined {
+  try {
+    const jiti = commandOf(fs.readFileSync(unitPath(name, home), "utf8"))[1];
+    return jiti && fs.existsSync(jiti) ? jiti : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Node, Pi or this package can move with an update; the unit then points to files that are gone. */
 function repairUnit(name: ServiceName, run: Run): void {
   const unit = fs.readFileSync(unitPath(name), "utf8");

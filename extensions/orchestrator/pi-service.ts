@@ -92,7 +92,7 @@ export function registerPiService(pi: ExtensionAPI, executorOf: (name: string) =
         const failed = await handOver(ctx, action === "on");
         stopOld?.();
         log.info("service_changed", { action, failed });
-        if (failed.length > 0) notes.push(`Not taken over: ${failed.join(", ")}. ${ctx.hasUI ? "Another server may use its address" : "If Pi started it before, use /pi-service on inside Pi"}. The logs are in ~/.pi.`);
+        if (failed.length > 0) notes.push(`Not taken over: ${failed.join(", ")}. ${ctx.hasUI ? "Another open Pi with an older version may have started it first: run /reload there, then /pi-service on again" : "If Pi started it before, use /pi-service on inside Pi"}. The logs are in ~/.pi.`);
         say(`${notes.join("\n")}${action === "on" ? `\n${await statusText()}` : ""}`, failed.length > 0 ? "error" : "info");
       } catch (error) {
         log.error("service_change_failed", { action, error: String(error) });
