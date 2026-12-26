@@ -1820,16 +1820,6 @@ describe("pidash loopback /api/* surface", () => {
                 lastAttribution: "[decision-model: google/gemini-decision-2 · skip-clean]",
                 lastDecisionAt: "2026-12-17T10:05:00.000Z",
               },
-              agentRouter: {
-                classifications: 3,
-                agreements: 2,
-                suggestions: 1,
-                fallbacks: 0,
-                lastSuggestedAgent: "ts-expert",
-                lastConfidence: 0.89,
-                lastAttribution: "[decision-model: google/gemini-decision-2 · suggest:ts-expert]",
-                lastRoutedAt: "2026-12-17T10:04:00.000Z",
-              },
               bashCalls: 3,
               bashBlocks: 1,
               bashFallbacks: 1,
@@ -1879,16 +1869,6 @@ describe("pidash loopback /api/* surface", () => {
                 estimatedTokensSaved: 950,
                 lastAttribution: "[decision-model: google/gemini-decision-2 · escalate]",
                 lastDecisionAt: "2026-12-17T10:06:00.000Z",
-              },
-              agentRouter: {
-                classifications: 2,
-                agreements: 1,
-                suggestions: 1,
-                fallbacks: 1,
-                lastSuggestedAgent: "python-expert",
-                lastConfidence: 0.92,
-                lastAttribution: "[decision-model: google/gemini-decision-2 · route:python-expert]",
-                lastRoutedAt: "2026-12-17T10:06:00.000Z",
               },
               bashCalls: 2,
               bashBlocks: 1,
@@ -1946,12 +1926,6 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(dm.advisorPreGate.fallbacks, 1);
     assert.equal(dm.advisorPreGate.estimatedTokensSaved, 2750);
     assert.equal(dm.advisorPreGate.lastAttribution, "[decision-model: google/gemini-decision-2 · escalate]");
-    assert.equal(dm.agentRouter.classifications, 5);
-    assert.equal(dm.agentRouter.agreements, 3);
-    assert.equal(dm.agentRouter.suggestions, 2);
-    assert.equal(dm.agentRouter.fallbacks, 1);
-    assert.equal(dm.agentRouter.lastSuggestedAgent, "python-expert");
-    assert.equal(dm.agentRouter.lastConfidence, 0.92);
     assert.equal(dm.stats.bashCalls, 5);
     assert.equal(dm.stats.bashBlocks, 2);
     assert.equal(dm.stats.bashFallbacks, 1);
@@ -1983,7 +1957,6 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(remoteDmRes.response.bodyText.includes(fakeGeminiKey), false);
     assert.equal(remoteDmRes.response.json().stats.calls, 8);
     assert.equal(remoteDmRes.response.json().advisorPreGate.skippedClean, 6);
-    assert.equal(remoteDmRes.response.json().agentRouter.classifications, 5);
   });
 
   it("isolates /api/decision-model counters per project without leaking unrelated project stats (#1857, #1858)", async () => {
@@ -2006,7 +1979,6 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(otherDm.stats.injectionFallbacks, 0);
     assert.equal(otherDm.stats.lastError, null);
     assert.equal(otherDm.advisorPreGate.skippedClean, 0);
-    assert.equal(otherDm.agentRouter.classifications, 0);
     assert.equal(otherDm.memoryTelemetry.skippedTrivialDreams, 0);
   });
 
@@ -2026,7 +1998,6 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(sec.decision_model.fallbacks, 1);
     assert.equal(sec.advisor.preGate.skippedClean, 6);
     assert.equal(sec.decision_model.advisorPreGate.estimatedTokensSaved, 2750);
-    assert.equal(sec.decision_model.agentRouter.classifications, 5);
     assert.equal(sec.decision_model.bashCalls, 5);
     assert.equal(sec.decision_model.bashBlocks, 2);
     assert.equal(sec.decision_model.bashFallbacks, 1);

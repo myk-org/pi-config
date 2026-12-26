@@ -48,7 +48,6 @@ import { buildPreviewTooltipContent, wrapHoverPreview } from "../shared/tui-tool
 import { Type } from "typebox";
 import { type AgentConfig, type AgentScope, discoverCallableAgents } from "./agents.js";
 import { unknownAgentMessage } from "./unknown-agent.js";
-import { observeSubagentRouting } from "./agent-router.js";
 import type { AsyncChainState } from "./async-agents.js";
 import { createAsyncStreamParser, formatStreamChunkText } from "./async-status-parse.js";
 import type { BackgroundMove } from "./background-move.js";
@@ -2490,27 +2489,6 @@ export function registerSubagentTool(
 
       const explicit = hasSingle ? modelOverrideGate.explicits[0] : explicitOverride;
       const stepExplicits = hasChain || hasTasks ? modelOverrideGate.explicits : undefined;
-
-      // Non-blocking specialist-agent routing telemetry/hint (#1858):
-      // Never awaits or overrides the caller's explicit `params.agent` or `params.model`.
-      if (hasSingle && params.agent && params.task && !signal?.aborted) {
-        const routingCwd = params.cwd || fallbackCwd;
-        void observeSubagentRouting(
-          params.agent,
-          params.task,
-          routingCwd,
-          {
-            cwd: routingCwd,
-            modelRegistry: ctx?.modelRegistry as any,
-            pi: pi as any,
-          },
-          {
-            agents,
-            pi: pi as any,
-            signal,
-          },
-        ).catch(() => {});
-      }
 
       // Async mode — spawn in background and return immediately
       if (params.async === true) {

@@ -1873,16 +1873,6 @@ describe("DecisionModelSection (#1857, #1858)", () => {
           lastAttribution: null,
           lastDecisionAt: null,
         },
-        agentRouter: {
-          classifications: 0,
-          agreements: 0,
-          suggestions: 0,
-          fallbacks: 0,
-          lastSuggestedAgent: null,
-          lastConfidence: null,
-          lastAttribution: null,
-          lastRoutedAt: null,
-        },
         bashCalls: 6,
         bashBlocks: 1,
         bashFallbacks: 1,
@@ -1896,7 +1886,7 @@ describe("DecisionModelSection (#1857, #1858)", () => {
     assert.ok(formatted.includes("\n"));
   });
 
-  it("renders collapsed by default with expandable advisor pre-gate and router telemetry", async () => {
+  it("renders collapsed by default with expandable advisor pre-gate telemetry", async () => {
     const { container } = installReactDomShim();
     const origFetch = globalThis.fetch;
     let requestedUrl = "";
@@ -1929,16 +1919,6 @@ describe("DecisionModelSection (#1857, #1858)", () => {
               estimatedTokensSaved: 3150,
               lastAttribution: "[decision-model: google/gemini-decision-2 · skip-clean]",
               lastDecisionAt: "2026-12-17T12:14:00.000Z",
-            },
-            agentRouter: {
-              classifications: 4,
-              agreements: 3,
-              suggestions: 1,
-              fallbacks: 0,
-              lastSuggestedAgent: "ts-expert",
-              lastConfidence: 0.91,
-              lastAttribution: "[decision-model: google/gemini-decision-2 · suggest:ts-expert]",
-              lastRoutedAt: "2026-12-17T12:15:00.000Z",
             },
             bashCalls: 7,
             bashBlocks: 2,
@@ -2006,16 +1986,8 @@ describe("DecisionModelSection (#1857, #1858)", () => {
       assert.match(text, /Escalated:\s*2/);
       assert.match(text, /Est\. Tokens Saved:\s*3150/);
       assert.match(text, /\[decision-model: google\/gemini-decision-2 · skip-clean\]/);
-      assert.match(text, /Agent Router/);
-      assert.match(text, /Classified:\s*4/);
-      assert.match(text, /Agreements:\s*3/);
-      assert.match(text, /Suggestions:\s*1/);
-      assert.match(text, /ts-expert \(91%\)/);
-      assert.match(text, /\[decision-model: google\/gemini-decision-2 · suggest:ts-expert\]/);
       const advCopyBtn = elements(container, "button").find((b) => b.getAttribute("title") === "Copy Advisor Pre-Gate telemetry JSON");
-      const routerCopyBtn = elements(container, "button").find((b) => b.getAttribute("title") === "Copy Agent Router telemetry JSON");
       assert.ok(advCopyBtn, "expected Copy button on Advisor Pre-Gate section");
-      assert.ok(routerCopyBtn, "expected Copy button on Agent Router section");
     } finally {
       globalThis.fetch = origFetch;
     }
