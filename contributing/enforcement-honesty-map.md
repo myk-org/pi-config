@@ -169,7 +169,8 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   `git checkout --ours|--theirs` and the `--continue` / `--skip` / `--quit` flags of
   `merge|rebase|cherry-pick|revert|am` are blocked while `git ls-files --unmerged` is non-empty, and a
   command that starts one of those sequencers and then stages in the same line is refused before the
-  index is even read (`createsAndResolvesConflict`). Reads and `--abort` stay allowed. The refusal carries a
+  index is even read (`createsAndResolvesConflict`). `myk-pi-tools conflicts union` and `conflicts check --stage`
+  count as resolving too. Reads and `--abort` stay allowed. The refusal carries a
   message pointing at the `conflict-resolver` agent (`isConflictResolutionCommand`, `listUnmergedFiles`);
   `resolveEffectiveCwd` resolves quoting before boundaries and applies chained `cd`s in shell order, with
   `git -C` overriding both; conflict enforcement asks `conflictCandidateDirs` for every directory git could

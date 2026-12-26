@@ -152,6 +152,14 @@ describe("conflict-resolution guard", () => {
     }
   });
 
+  it("counts the conflicts tool as resolving only when it changes files or stages", () => {
+    const tool = "uvx myk-pi-tools@latest conflicts";
+    assert.equal(isConflictResolutionCommand(`${tool} union a.txt`), true);
+    assert.equal(isConflictResolutionCommand(`cd x && ${tool} check --stage`), true);
+    assert.equal(isConflictResolutionCommand(`${tool} show`), false);
+    assert.equal(isConflictResolutionCommand(`${tool} check`), false);
+  });
+
   it("sees a resolution command behind the rtk prefix", () => {
     // Every bash call arrives as `rtk <cmd>`; the conflict handoff must still
     // see the staging it forbids git-expert from doing (Qodo, PR #996).

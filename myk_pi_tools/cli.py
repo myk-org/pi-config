@@ -9,6 +9,7 @@ import click
 
 _LAZY_SUBCOMMANDS: dict[str, str] = {
     "coderabbit": "myk_pi_tools.coderabbit.commands:coderabbit",
+    "conflicts": "myk_pi_tools.conflicts.commands:conflicts",
     "db": "myk_pi_tools.db.commands:db",
     "memory": "myk_pi_tools.memory.commands:memory",
     "pr": "myk_pi_tools.pr.commands:pr",

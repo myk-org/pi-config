@@ -1168,6 +1168,8 @@ export function isConflictResolutionCommand(command: string): boolean {
       break;
     }
   }
+  // The project's own tool joins both sides, or stages what it checked.
+  matches ||= /\bmyk-pi-tools(?:@\S+)?\s+conflicts\s+(?:union\b|check\b[^;&|\n]*--stage\b)/.test(scanned);
   enfLog.debug("conflict_command_classified", "matches", matches);
   return matches;
 }

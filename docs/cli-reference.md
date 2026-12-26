@@ -1,6 +1,6 @@
 # myk_pi_tools CLI Reference
 
-`myk-pi-tools` is invoked on demand via `uvx myk-pi-tools@latest` (requires `uv`; no global installation needed). It exposes seven command groups: `coderabbit`, `db`, `memory`, `pr`, `release`, `reviews`, and `settings`. This page documents `db`, `reviews`, and `memory`; the rest are covered on their own pages.
+`myk-pi-tools` is invoked on demand via `uvx myk-pi-tools@latest` (requires `uv`; no global installation needed). It exposes eight command groups: `coderabbit`, `conflicts`, `db`, `memory`, `pr`, `release`, `reviews`, and `settings`. This page documents `db`, `reviews`, `conflicts`, and `memory`; the rest are covered on their own pages.
 
 - `coderabbit`, `pr`, `reviews` — PR review automation. See [Automating Code Reviews](automating-code-reviews.html).
 - `memory` — project memory topic files. See [Curating Project Memory](curating-project-memory.html).
@@ -338,6 +338,20 @@ uvx myk-pi-tools@latest reviews store .pi/tmp/pr-42-reviews.json
 - Stores review metadata and comment rows in `<project-root>/.pi/data/reviews.db`.
 - Anchors the stored review to the current commit SHA.
 - Deletes the source JSON file after successful storage.
+
+## Merge Conflicts (`myk-pi-tools conflicts`)
+
+Used by the `conflict-resolver` agent. The commands work while a merge, rebase, cherry-pick or revert has conflicts.
+Paths are relative to the current folder; without paths, `show` covers every file with a conflict.
+
+| Command | What it does |
+|---|---|
+| `conflicts show [files]` | Prints the operation, which side is "ours" (swapped in a rebase), the commits of both sides per file, and each conflict with its line numbers and the common base. Lock files and deleted files get a hint instead. |
+| `conflicts union <files>` | Keeps the lines of both sides, ours first, where both only added lines and have no line in common. Every other conflict stays as it is. |
+| `conflicts check [--stage]` | Fails and lists file and line while conflict markers are left. With `--stage` it runs `git add` for the resolved files. |
+
+`union` decides by text alone, so read the joined part: two functions with the same name, or an order that matters, need a hand.
+`git-expert` may run `show` and `check`, but not `union` or `check --stage`.
 
 ## Memory Management (`myk-pi-tools memory`)
 
