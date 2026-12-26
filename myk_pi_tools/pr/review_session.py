@@ -363,8 +363,13 @@ def prepare(target: str = "", output_dir: str = "") -> dict[str, Any]:
     preferences = root / ".pi" / "data" / "review-guidelines.md"
     history = pr_review_store.get_review_history(info.owner, info.repo, int(info.pr_number))
     context = render_context(
-        # Qodo's record of a fixed finding is no open comment; its GitHub thread is listed as resolved.
-        [t for t in threads if not t.get("is_resolved") and t.get("attribution_status") != "implemented"],
+        # Qodo's record of a fixed finding is no open comment, unless its GitHub thread is still open.
+        [
+            t
+            for t in threads
+            if not t.get("is_resolved")
+            and not (t.get("attribution_status") == "implemented" and t.get("is_auto_skipped"))
+        ],
         settled,
         changed,
         history,
