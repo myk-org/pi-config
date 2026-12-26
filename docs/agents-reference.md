@@ -1,6 +1,6 @@
 # Agent Reference
 
-Pi ships 31 specialist agents in `agents/`. Each one is a markdown file with YAML frontmatter (`name`, `description`, `tools`) followed by a system prompt. This page lists every bundled agent, what its description says, and how the orchestrator decides which one to use.
+Pi ships 29 specialist agents in `agents/`. Each one is a markdown file with YAML frontmatter (`name`, `description`, `tools`) followed by a system prompt. This page lists every bundled agent, what its description says, and how the orchestrator decides which one to use.
 
 An agent starts with an empty context and loads the rules and files again. So the orchestrator does the work itself when direct edits are allowed and the work fits in its context, and uses a specialist through the `subagent` tool when that saves more than it costs: a lot to read for a short answer, large separate work, a cheaper model that is good enough, or a fresh opinion such as a review. When direct edits are blocked, it always delegates them.
 

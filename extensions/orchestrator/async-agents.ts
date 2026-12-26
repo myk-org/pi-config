@@ -3132,7 +3132,7 @@ export function registerAsyncAgents(
       log.debug("rpc_spawn_requested", { type, customCwd: Boolean(options?.cwd) });
       const discover = runtime.discoverAgents ?? (await import("./agents.js")).discoverAgents;
       const discovery = discover(cwd, "both");
-      const agents = discovery.agents;
+      const agents = discovery.agents.filter((agent) => !agent.internal);
 
       const agentName = agents.find(a => a.name.toLowerCase() === type.toLowerCase())?.name ?? type;
 

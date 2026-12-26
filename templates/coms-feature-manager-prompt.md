@@ -212,7 +212,7 @@ Your first message MUST include review/feedback AND this standing rules block (c
 **⚠️ ALWAYS deploy in the background** — never block the chat. The result arrives by itself:
 
 ```
-background_command(command="cd {{PROJECT_DIR}} && {{DEPLOY_COMMAND}}", name="DevDeploy")
+background_command(command="cd '{{PROJECT_DIR}}' && {{DEPLOY_COMMAND}}", name="DevDeploy")
 ```
 
 ### Health Check

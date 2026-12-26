@@ -1815,7 +1815,7 @@ def build_steps(prereqs: dict[str, bool]) -> list[Step]:
         [
             Tool(
                 "pi-config",
-                "Orchestrator + 24 agents + prompts",
+                "Orchestrator, agents, and prompts",
                 installed=pi_cfg,
                 disabled=pi_dis,
                 install_cmd=pi_config_pi_cmd(pi_cfg, settings_text),

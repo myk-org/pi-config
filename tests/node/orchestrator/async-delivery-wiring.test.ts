@@ -40,7 +40,7 @@ function harness(options: { cwd?: string } = {}) {
   };
   let api!: ReturnType<typeof registerAsyncAgents>;
   withSubagentChildEnv(undefined, () => {
-    api = registerAsyncAgents(pi as any, () => {}, { spawnProcess: fakeSpawnProcess(), discoverAgents: () => ({ agents: [fakeAgent("worker")] }) });
+    api = registerAsyncAgents(pi as any, () => {}, { spawnProcess: fakeSpawnProcess(), discoverAgents: () => ({ agents: [fakeAgent("worker"), { ...fakeAgent("background-job"), internal: true }] }) });
   });
   const ctx = { cwd, hasUI: true, ui: { theme: { fg: (_: string, v: string) => v }, custom: async () => { overlayOpens++; return null; }, notify() {} }, sessionManager: { getCwd: () => cwd, getSessionId: () => "test" } };
   handlers.get("session_start")![0]({}, ctx);
@@ -98,6 +98,9 @@ describe("async delivery formatter runtime wiring & recovery (#803, #1110)", () 
       const rpcReply = new Promise<any>((r) => h.events.once("subagents:rpc:spawn:reply:s1", r));
       h.events.emit("subagents:rpc:spawn", { requestId: "s1", type: "worker", prompt: "rpc", options: { cwd: h.cwd } });
       assert.equal((await rpcReply).success, true);
+      const refused = new Promise<any>((r) => h.events.once("subagents:rpc:spawn:reply:s2", r));
+      h.events.emit("subagents:rpc:spawn", { requestId: "s2", type: "background-job", prompt: "rpc", options: { cwd: h.cwd } });
+      assert.match((await refused).error, /Unknown agent: "background-job"/, "only pi-config itself starts an internal agent");
     } finally { h.restore(); }
   });
 
