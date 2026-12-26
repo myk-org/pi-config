@@ -1233,11 +1233,7 @@ function buildPodmanRunArgs(opts) {
   }
   if (!hasWsHub && !opts.envFile && opts.comsDir && opts.project) {
     const projectComsDir = path.join(opts.comsDir, "projects", opts.project);
-    const socketsComsDir = path.join(opts.comsDir, "sockets");
-    args.push(
-      "-v", `${projectComsDir}:${projectComsDir}:rw`,
-      "-v", `${socketsComsDir}:${socketsComsDir}:rw`,
-    );
+    args.push("-v", `${projectComsDir}:${projectComsDir}:rw`);
   }
   args.push("-w", containerWorkspace);
 

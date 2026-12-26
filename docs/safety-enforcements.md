@@ -184,7 +184,7 @@ clone, so container-local cleanup commands no longer hard-block on missing UI.
 - **Protected boundary (never relaxed, fail closed):**
   - Any destructive target that resolves to, lies inside, or is an ancestor of
     shared `:rw` COMS mounts (`$PI_COMS_DIR` or default `~/.pi/coms`,
-    including `projects/` and `sockets/`), `/home/peer`, `$HOME`, or `/` —
+    including `projects/`), `/home/peer`, `$HOME`, or `/` —
     including symlinks and unresolvable dynamic variables/globs such as
     `rm -rf $PI_COMS_DIR/*` or `rm -rf ~/.pi/*` — remains **strictly blocked**
     and logs `dangerous_gate_podman_sandbox_protected_target`.
