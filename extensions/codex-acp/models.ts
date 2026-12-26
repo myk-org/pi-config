@@ -34,22 +34,27 @@ function thinkingLevels(model: CodexModel): ThinkingLevelMap {
 	return map;
 }
 
+/** Also for a saved list, which can be older than the setting. */
+export function withContextWindow<T extends { id: string }>(model: T, catalog: readonly CatalogModel[], longContext: boolean): T & { contextWindow: number } {
+	const standard = catalog.find((entry) => entry.id === model.id)?.contextWindow ?? 272_000;
+	return { ...model, contextWindow: longContext ? LONG_CONTEXT_WINDOW : standard };
+}
+
 /** Limits and prices, which Codex does not list, come from Pi's catalog. */
 export function toProviderModels(models: readonly CodexModel[], catalog: readonly CatalogModel[], longContext = false): ChatModelConfig[] {
 	const known = new Map(catalog.map((model) => [model.id, model]));
 	return models.filter((model) => !model.hidden).map((model) => {
 		const entry = known.get(model.id);
 		const reasoning = model.supportedReasoningEfforts.length > 0;
-		return {
+		return withContextWindow({
 			id: model.id,
 			name: `${entry?.name ?? model.displayName} (ChatGPT plan)`,
 			reasoning,
 			...(reasoning ? { thinkingLevelMap: thinkingLevels(model) } : {}),
 			input: model.inputModalities?.includes("image") === false ? ["text"] : ["text", "image"],
 			cost: entry?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: longContext ? LONG_CONTEXT_WINDOW : (entry?.contextWindow ?? 272_000),
 			maxTokens: entry?.maxTokens ?? 128_000,
-		};
+		}, catalog, longContext);
 	});
 }
 

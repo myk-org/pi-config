@@ -29,6 +29,7 @@ function dependencies(codex: ReturnType<typeof createFakeCodex>): Partial<Depend
     env: {},
     argv: ["node", "pi", "--model", "codex-acp/gpt-6-luna"],
     enabled: () => true,
+    longContext: () => false,
     findCodex: () => "/fake/codex",
     connect: () => codex.connect,
     loginMarker: () => "0",
@@ -50,6 +51,19 @@ describe("registration", () => {
     } as unknown as ExtensionAPI);
     return { models, codex };
   }
+
+  it("offers a saved model with the window of the current setting", async () => {
+    const cache = { ...dependencies(createFakeCodex([])).cache!, read: () => [{ ...toProviderModels(MODELS, [])[0]! }] };
+    const windows: number[] = [];
+    for (const longContext of [true, false]) {
+      await createExtension({ ...dependencies(createFakeCodex([])), cache, longContext: () => longContext })({
+        registerProvider: (_name: string, config: { models: ChatModelConfig[] }) => windows.push(config.models[0]!.contextWindow),
+        on: () => {},
+        events: { on: () => () => {}, emit: () => {} },
+      } as unknown as ExtensionAPI);
+    }
+    assert.deepEqual(windows, [LONG_CONTEXT_WINDOW, 272_000]);
+  });
 
   it("offers the visible models of the plan and stops the process", async () => {
     const { models, codex } = await registered();

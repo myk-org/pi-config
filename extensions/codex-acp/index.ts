@@ -20,7 +20,7 @@ import { createModelCache, type Env, type ModelCache, PlanProvider } from "../sh
 import { AppServer, type Connect, connectProcess } from "./app-server.js";
 import { childEnvironment, findCodex, loginMarker, signInHint } from "./environment.js";
 import { accountKey, resetOfFullWindows, windowsFromSnapshot } from "./limits.js";
-import { discover, readAccount } from "./models.js";
+import { discover, readAccount, withContextWindow } from "./models.js";
 import { CodexSessions } from "./stream.js";
 
 const log = createLogger("codex-acp");
@@ -94,6 +94,9 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 			});
 			limits.reached(resetOfFullWindows(usage?.rateLimits));
 		});
+		// Read once: the window of a session must not change while it runs.
+		const longContext = deps.longContext();
+		const catalog = getBuiltinModels("openai-codex");
 		const provider = new PlanProvider(pi, {
 			id: PROVIDER,
 			config: {
@@ -106,10 +109,10 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 			log,
 			env: deps.env,
 			argv: deps.argv,
-			cache: deps.cache,
-			discover: (isStopped) => discover(connect, getBuiltinModels("openai-codex"), (login) => {
+			cache: { ...deps.cache, read: () => deps.cache.read().map((model) => withContextWindow(model, catalog, longContext)) },
+			discover: (isStopped) => discover(connect, catalog, (login) => {
 				if (!isStopped()) limits.setAccount(accountKey(login));
-			}, deps.longContext()),
+			}, longContext),
 			loginMarker: deps.loginMarker,
 			loginPollMs: deps.loginPollMs,
 			messages: {
