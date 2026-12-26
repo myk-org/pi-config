@@ -60,7 +60,7 @@ import {
   onSyncAgentRunsChanged,
   syncAgentRunCount,
 } from "./sync-agent-runs.js";
-import { clearSlotTooltip, setSlot, setSlotTooltip } from "./status-bar.js";
+import { clearSlot, clearSlotTooltip, setSlot, setSlotTooltip } from "./status-bar.js";
 import {
   buildPreviewTooltipContent,
   wrapHoverPreview,
@@ -1127,7 +1127,7 @@ export function registerAsyncAgents(
       if (total > 0) {
         setSlot("async", ctx.ui.theme.fg("warning", label), ctx);
       } else if (changed) {
-        setSlot("async", ctx.ui.theme.fg("muted", label), ctx);
+        clearSlot("async", ctx);
       }
       // Always emit to pidash — browser may have reconnected and needs fresh state
       safeEmit("pidash:async-status", {

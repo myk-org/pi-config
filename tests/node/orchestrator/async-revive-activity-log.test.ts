@@ -160,9 +160,9 @@ describe("/async revive & Activity Log (#1417)", () => {
     const h = makeUiHarness([["\x1b[50u"], ["f", "f", "\r"], ["\x1b"], ["\x1b[49u"], ["close"]]);
     await openAsyncStatusOverlay(h.ctx, { listJobs: () => [job], killJob: () => ({ killed: [], errors: [] }), formatDuration: (ms) => `${ms}ms` });
     assert.equal(h.openedCount(), 5);
-    assert.match(h.frames[1][0], /\[2\] Activity/);
+    assert.match(h.frames[1][0], /2 Activity/);
     assert.match(h.frames[2][0], /job-j1/);
-    assert.match(h.frames[3][0], /filter: Tools/);
+    assert.match(h.frames[3][0], /only Tools/);
 
     // OverlayActivityView search, follow toggle, narrow width, single listEvents call
     const sampleEvents: ActivityEvent[] = [

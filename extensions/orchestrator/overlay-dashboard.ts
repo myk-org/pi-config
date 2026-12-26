@@ -48,6 +48,14 @@ import {
   type TooltipContent,
 } from "../shared/tui-tooltip.js";
 import {
+  bodyRowsFor,
+  type FrameOptions,
+  maxBodyRows,
+  renderFrame,
+  sideLines,
+  splitFrameWidth,
+} from "../shared/tui-frame.js";
+import {
   enterAction,
   reconcileSelection,
   selectionIndexFor,
@@ -161,7 +169,7 @@ export interface OverlayRowParts {
   title: string;
   /** Dim id label (already themed or plain). */
   idLabel: string;
-  /** Already themed right-side segments. */
+  /** Already themed columns at the right. They line up when every row has the same number ("" for none). */
   rightParts: string[];
 }
 
@@ -172,16 +180,16 @@ export interface OverlayListSpec<
   title: string;
   /** Optional inline suffix rendered beside the title (e.g. `[1] Roster  [2] Activity` tab bar). */
   headerSuffix?: (theme: Theme) => string;
-  countLabel: (items: readonly TItem[]) => string;
-  borderTitle: (items: readonly TItem[]) => string;
-  /** Defaults to DEFAULT_LIST_HINTS (+ "Space multi-select" when selectable). */
-  footerHints?: string;
+  /** Short summary in the top border, e.g. "1 running · 4 total". */
+  summary: (items: readonly TItem[]) => string;
+  /** Only the keys that do something for the focused row. Defaults to DEFAULT_LIST_HINTS. */
+  footerHints?: string | ((item: TItem | undefined) => string);
   /** Optional footer hints shown while multi-select has 1+ ticked rows. */
   selectedFooterHints?: string;
   listItems: () => TItem[];
   emptyBody?: string | (() => string);
   rowParts: (item: TItem, theme: Theme) => OverlayRowParts;
-  /** Optional hover/click tooltip builder for each rendered row. */
+  /** The details of a row: the side panel on wide terminals, and a tooltip on hover or click. */
   rowTooltip?: (item: TItem, theme: Theme) => TooltipContent | null | undefined;
   /** Optional destructive/action key (x). */
   onX?: (item: TItem, notify: OverlayNotify, viewCtx?: OverlayViewContext) => void;
@@ -271,6 +279,7 @@ export class OverlayListDashboard<
   private readonly multi: Set<TId>;
   /** Inline feedback banner visible inside fullscreen overlays. */
   private notice: OverlayNotice | undefined;
+  private bodyRows = 0;
   private noticeTimer: ReturnType<typeof setTimeout> | undefined;
   /** Maps overlay-local row `y` -> rendered item for mouse hover/click tooltips. */
   private renderedRowItems = new Map<number, TItem>();
@@ -794,92 +803,61 @@ export class OverlayListDashboard<
     const selectedCount = this.selectedItems(items).length;
     log.debug("list_render", { items: items.length, focused: this.selection.index, multi: selectedCount });
 
-    const footerLines = wrapFooterHints(this.footerText(selectedCount), width, {
-      indent: "  ",
-      continuationIndent: "  ",
-      style: (s) => theme.fg("dim", s),
-    });
-    const rows = this.tui.terminal.rows || 30;
-    // header(1) + borders(2) + notice(0|1) + footer(N) + 1 breathing row
-    const bodyHeight = Math.max(5, rows - (4 + (this.notice ? 1 : 0) + footerLines.length));
-    const innerWidth = Math.max(0, width - 2);
-    const lines: string[] = [];
-
-    const baseHeaderLeft = theme.fg("accent", theme.bold(this.spec.title));
-    const suffix = this.spec.headerSuffix ? this.spec.headerSuffix(theme) : "";
-    const headerLeft = suffix ? `${baseHeaderLeft}  ${suffix}` : baseHeaderLeft;
-    const headerRight = theme.fg("muted", this.spec.countLabel(items));
-    const headerPad = Math.max(
-      1,
-      width - visibleWidth(headerLeft) - visibleWidth(headerRight) - 4,
-    );
-    lines.push(
-      truncateToWidth(
-        `  ${headerLeft}${" ".repeat(headerPad)}${headerRight}  `,
-        width,
-      ),
-    );
-
-    const baseBorderTitle = this.spec.borderTitle(items);
-    const borderTitle = selectedCount > 0
-      ? (baseBorderTitle ? `${baseBorderTitle} · ${selectedCount} selected` : `${selectedCount} selected`)
-      : baseBorderTitle;
-    lines.push(
-      theme.fg("border", "╭") +
-        borderSegment(theme, innerWidth, borderTitle) +
-        theme.fg("border", "╮"),
-    );
-
-    const divider = theme.fg("border", "│");
-    const bodyStartY = lines.length;
-    const rowLines = this.renderRows(items, innerWidth, bodyHeight, bodyStartY);
-    for (let i = 0; i < bodyHeight; i++) {
-      lines.push(divider + padAnsi(rowLines[i] ?? "", innerWidth) + divider);
-    }
-
-    lines.push(
-      theme.fg("border", "╰") +
-        theme.fg("border", "─".repeat(innerWidth)) +
-        theme.fg("border", "╯"),
-    );
-
-    if (this.notice) {
-      const color = this.notice.level === "error"
-        ? "error"
-        : this.notice.level === "warning"
-          ? "warning"
-          : "accent";
-      const prefix = this.notice.level === "error"
-        ? "✖"
-        : this.notice.level === "warning"
-          ? "⚠"
-          : "ℹ";
-      lines.push(truncateToWidth(theme.fg(color, `  ${prefix} ${this.notice.message}`), width));
-    }
-
-    lines.push(...footerLines);
+    const { main, side } = splitFrameWidth(width, this.spec.rowTooltip !== undefined && items.length > 0);
+    const summary = this.spec.summary(items);
+    const frame: FrameOptions = {
+      title: theme.fg("accent", theme.bold(this.spec.title)) +
+        (this.spec.headerSuffix ? `  ${this.spec.headerSuffix(theme)}` : ""),
+      summary: selectedCount > 0 ? `${selectedCount} selected · ${summary}` : summary,
+      hints: this.footerText(selectedCount, items[this.selection.index]),
+      sideWidth: side,
+      ...(this.notice ? { notice: this.noticeLine(this.notice) } : {}),
+    };
+    const maxRows = maxBodyRows(theme, width, this.tui.terminal.rows || 30, frame);
+    const details = side > 0 ? this.detailsOf(items[this.selection.index], side, maxRows) : [];
+    const bodyRows = bodyRowsFor(Math.max(items.length, details.length), maxRows, this.bodyRows);
+    this.bodyRows = bodyRows;
+    const lines = renderFrame(theme, width, this.renderRows(items, main, bodyRows, 1), details, bodyRows, frame);
 
     this.cachedLines = lines;
     this.cachedWidth = width;
     return lines;
   }
 
+  private noticeLine(notice: OverlayNotice): string {
+    if (notice.level === "error") return this.theme.fg("error", `✖ ${notice.message}`);
+    if (notice.level === "warning") return this.theme.fg("warning", `⚠ ${notice.message}`);
+    return this.theme.fg("accent", `ℹ ${notice.message}`);
+  }
+
+  private detailsOf(item: TItem | undefined, width: number, maxRows: number): string[] {
+    if (!item) return [];
+    try {
+      const content = this.spec.rowTooltip?.(item, this.theme);
+      return content ? sideLines(this.theme, content.title ?? "", content.lines, width, maxRows) : [];
+    } catch (err) {
+      log.warn("overlay_row_details_failed", { title: this.spec.title, error: String(err) });
+      return [];
+    }
+  }
+
   /** Spec hints, falling back to the shared defaults (+ toggle hint when selectable). The bulk
    *  keys named are only the ones this spec really wires, so a list that has `x` but no `X` does
    *  not advertise a selection action that goes nowhere. */
-  private footerText(selectedCount: number): string {
-    const base = this.baseFooterText(selectedCount);
+  private footerText(selectedCount: number, item: TItem | undefined): string {
+    const base = this.baseFooterText(selectedCount, item);
     if (selectedCount === 0) return base;
     const withEscClear = /\bEsc close\b/.test(base)
       ? base.replace(/\bEsc close\b/, "Esc clear")
       : /\bEsc clear\b/.test(base)
         ? base
         : `${base} · Esc clear`;
-    return `${selectedCount} selected · ${withEscClear}`;
+    return withEscClear;
   }
 
-  private baseFooterText(selectedCount: number): string {
+  private baseFooterText(selectedCount: number, item: TItem | undefined): string {
     if (selectedCount > 0 && this.spec.selectedFooterHints) return this.spec.selectedFooterHints;
+    if (typeof this.spec.footerHints === "function") return this.spec.footerHints(item);
     if (this.spec.footerHints) return this.spec.footerHints;
     if (!this.spec.selectable) return DEFAULT_LIST_HINTS;
     const bulk = [...(this.spec.onXSelected ? ["x"] : []), ...(this.spec.onKillAll ? ["X"] : [])];
@@ -902,7 +880,7 @@ export class OverlayListDashboard<
     log.debug("list_render_rows", { items: items.length, height, multi: this.multi.size });
     if (items.length === 0 && this.spec.emptyBody) {
       const emptyText = typeof this.spec.emptyBody === "function" ? this.spec.emptyBody() : this.spec.emptyBody;
-      return [theme.fg("dim", emptyText)];
+      return ["", theme.fg("dim", `   ${emptyText}`)];
     }
 
     let start = 0;
@@ -913,22 +891,37 @@ export class OverlayListDashboard<
       );
     }
     const visible = items.slice(start, start + height);
-    const dot = theme.fg("dim", " · ");
+    const rows = visible.map((item) => this.spec.rowParts(item, theme));
+    const columns = rows[0]?.rightParts.length ?? 0;
+    const isTable = rows.every((row) => row.rightParts.length === columns);
+    const widths = Array.from({ length: isTable ? columns : 0 }, (_, column) =>
+      Math.max(...rows.map((row) => visibleWidth(row.rightParts[column]!))));
+    // One long value, such as a path, must not push the names of all rows away.
+    const longestName = Math.max(0, ...rows.map((row) => visibleWidth(row.title) + visibleWidth(row.idLabel) + 8));
+    const room = width - Math.min(longestName, 30, Math.floor(width / 2)) - 2;
+    const taken = widths.reduce((sum, w) => sum + (w > 0 ? w + 2 : 0), 0);
+    if (taken > room) {
+      const widest = widths.indexOf(Math.max(...widths));
+      widths[widest] = Math.max(Math.min(widths[widest]!, 24), widths[widest]! - (taken - room));
+    }
 
     for (let i = 0; i < visible.length; i++) {
       const item = visible[i];
       const index = start + i;
       const isSelected = index === this.selection.index;
-      const parts = this.spec.rowParts(item, theme);
+      const parts = rows[i]!;
       const marker = isSelected ? theme.fg("accent", "❯") : " ";
       const title = isSelected
         ? theme.fg("accent", parts.title)
         : theme.fg("text", parts.title);
       const picked = this.spec.selectable
-        ? this.multi.has(item.id) ? theme.fg("accent", "▸") : " "
+        ? this.multi.has(item.id) ? theme.fg("accent", "✓") : " "
         : "";
       const left = `${picked} ${marker} ${parts.glyph} ${title} ${parts.idLabel}`;
-      const right = `${parts.rightParts.join(dot)} `;
+      const cells = isTable
+        ? parts.rightParts.map((part, column) => padAnsi(truncateToWidth(part, widths[column]!), widths[column]!)).filter((_, column) => widths[column]! > 0)
+        : parts.rightParts;
+      const right = `${cells.join("  ")} `;
       out.push(splitRow(left, right, width));
       this.renderedRowItems.set(bodyStartY + i, item);
     }
@@ -962,6 +955,7 @@ export class OverlayScrollDetail implements Component {
   private closed = false;
   private cachedWidth: number | undefined;
   private cachedLines: string[] | undefined;
+  private bodyRows = 0;
   private wrappedWidth: number | undefined;
   private wrappedBodyRef: string[] | undefined;
   private wrappedBodyLen = 0;
@@ -1098,16 +1092,9 @@ export class OverlayScrollDetail implements Component {
     if (this.cachedLines && this.cachedWidth === width) return this.cachedLines;
 
     const theme = this.theme;
-    const header = this.spec.getHeader(theme);
-    const footerLines = wrapFooterHints(this.spec.footerHints, width, {
-      indent: "",
-      continuationIndent: "  ",
-      style: (s) => theme.fg("dim", s),
-    });
-    const sep = theme.fg("border", "─".repeat(Math.max(1, width)));
-
-    const body = this.spec.getBodyLines(theme, width);
-    const wrapWidth = Math.max(10, width - 2);
+    const textWidth = Math.max(10, width - 4);
+    const body = this.spec.getBodyLines(theme, textWidth);
+    const wrapWidth = textWidth;
     if (
       this.wrappedWidth !== width ||
       this.wrappedBodyRef !== body ||
@@ -1137,7 +1124,7 @@ export class OverlayScrollDetail implements Component {
           this.wrappedLastLine = line;
         }
         for (const wl of wrapTextWithAnsi(line, wrapWidth)) {
-          this.cachedWrapped.push(truncateToWidth(wl, width));
+          this.cachedWrapped.push(truncateToWidth(wl, textWidth));
         }
       }
       this.wrappedBodyLen = body.length;
@@ -1146,27 +1133,21 @@ export class OverlayScrollDetail implements Component {
       ? this.cachedWrapped
       : [theme.fg("dim", this.spec.emptyBody ?? "(empty)")];
 
-    const rows = this.tui.terminal.rows || 30;
-    const viewHeight = Math.max(6, rows - (7 + footerLines.length));
+    const frame: FrameOptions = { title: this.spec.getHeader(theme), hints: this.spec.footerHints };
+    const maxRows = maxBodyRows(theme, width, this.tui.terminal.rows || 30, frame);
+    const viewHeight = bodyRowsFor(wrapped.length, maxRows, this.bodyRows);
+    this.bodyRows = viewHeight;
     this.maxScroll = Math.max(0, wrapped.length - viewHeight);
     if (this.following && this.spec.followTail) {
       this.scrollOffset = this.maxScroll;
     }
     if (this.scrollOffset > this.maxScroll) this.scrollOffset = this.maxScroll;
 
-    const visible = wrapped.slice(
-      this.scrollOffset,
-      this.scrollOffset + viewHeight,
-    );
-    while (visible.length < viewHeight) visible.push("");
-
-    this.cachedLines = [
-      truncateToWidth(header, width),
-      sep,
-      ...visible,
-      sep,
-      ...footerLines,
-    ];
+    const visible = wrapped.slice(this.scrollOffset, this.scrollOffset + viewHeight).map((line) => ` ${line}`);
+    if (this.maxScroll > 0) {
+      frame.position = `${this.scrollOffset + 1}–${this.scrollOffset + viewHeight} of ${wrapped.length}`;
+    }
+    this.cachedLines = renderFrame(theme, width, visible, [], viewHeight, frame);
     this.cachedWidth = width;
     return this.cachedLines;
   }

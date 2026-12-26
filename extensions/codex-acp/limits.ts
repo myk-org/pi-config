@@ -28,18 +28,14 @@ export function windowsFromSnapshot(snapshot: unknown): PlanLimitWindows | undef
 
 /** Asks Codex without a prompt. */
 export async function readCodexUsage(connect: Connect, signal?: AbortSignal): Promise<PlanUsage | undefined> {
-	const server = await AppServer.open(connect);
-	const stop = () => server.close();
-	signal?.addEventListener("abort", stop, { once: true });
+	const server = await AppServer.open(connect, signal);
 	try {
-		if (signal?.aborted) return undefined;
 		const account = accountKey(await readAccount(server));
 		if (!account) return undefined;
 		const { rateLimits } = await server.request<{ rateLimits: unknown }>("account/rateLimits/read", {});
 		const windows = windowsFromSnapshot(rateLimits);
 		return windows ? { account, windows } : undefined;
 	} finally {
-		signal?.removeEventListener("abort", stop);
 		server.close();
 	}
 }

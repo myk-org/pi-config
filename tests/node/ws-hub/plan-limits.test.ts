@@ -234,6 +234,15 @@ describe("the request to codex", () => {
   it("does nothing without codex", async () => {
     assert.equal(await pollCodexUsage(new AbortController().signal, {}, () => undefined, () => assert.fail("started")), undefined);
   });
+
+  it("ends a codex that is still starting when the hub stops", async () => {
+    const codex = createFakeCodex([]);
+    const hub = new AbortController();
+    const usage = pollCodexUsage(hub.signal, {}, () => "/fake/codex", () => codex.connect);
+    hub.abort();
+    await assert.rejects(usage);
+    assert.equal(codex.state.running, 0);
+  });
 });
 
 describe("the runtime handler", () => {
@@ -249,7 +258,7 @@ describe("the runtime handler", () => {
     const send = (event: string, payload: unknown) => handler.onEvent!(ctx, { type: "event", domain: "runtime", event, payload, ts: "" });
     const register = () => send("pi.frame", { type: "register", sessionId: "run1", pid: 1, cwd: "/repo", model: "Opus" });
     const report = (active: boolean) => send("plan.limits_report", { plan: "claude", active, account: A, ...(active ? { windows: { five_hour: at(4) } } : {}) });
-    return { handler, toClients, toPeer, register, report, session: () => handler.getPiClients().get("run1")!.session };
+    return { handler, toClients, toPeer, send, register, report, session: () => handler.getPiClients().get("run1")!.session };
   }
   const value = { plan: "claude", warning: false, five_hour: at(4) };
 
@@ -257,6 +266,10 @@ describe("the runtime handler", () => {
     const hub = start();
     hub.report(true);
     assert.deepEqual(hub.toPeer, [["peer1", "plan.limits", { limits: value }]]);
+  });
+
+  it("does not pass on the report of an older version, which names the account", () => {
+    assert.equal(start().send("claude.limits_report", { active: true, account: A }), true);
   });
 
   it("gives PiDash a value that was known before the session registered", () => {

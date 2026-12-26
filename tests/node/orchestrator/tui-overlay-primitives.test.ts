@@ -176,8 +176,7 @@ describe("overlay footer multiline wiring", () => {
       fakeKeybindings(),
       {
         title: "Machines",
-        countLabel: () => "1 machine",
-        borderTitle: () => "machines",
+        summary: () => "machines",
         footerHints:
           "↑↓/jk select · Enter detail · n add · e edit · t hub token · x delete · Esc close",
         listItems: () => [{ id: "m1" }],
@@ -285,7 +284,7 @@ describe("overlay footer multiline wiring", () => {
       const lines = view.render(42);
       const joined = lines.join("\n");
       assert.ok(joined.includes("Esc close"));
-      assert.ok(joined.includes("Enter open"));
+      assert.ok(joined.includes("Enter details"));
       assert.ok(lines.length <= 18);
     } finally {
       view.dispose();
@@ -834,8 +833,7 @@ describe("OverlayListDashboard view-stack", () => {
       fakeKeybindings(),
       {
         title: "Demo",
-        countLabel: (rows) => `${rows.length} items`,
-        borderTitle: () => "items",
+        summary: () => "items",
         listItems: () => items,
         rowParts: (item) => ({ glyph: "●", title: item.name, idLabel: item.id, rightParts: [] }),
         onKey: (key, _item, _sel, notify, viewCtx) => {
@@ -915,8 +913,7 @@ describe("OverlayListDashboard view-stack", () => {
       fakeKeybindings(),
       {
         title: "Demo",
-        countLabel: () => "1",
-        borderTitle: () => "items",
+        summary: () => "items",
         listItems: () => [{ id: "1" }],
         rowParts: (item) => ({ glyph: "●", title: item.id, idLabel: "", rightParts: [] }),
       },
@@ -943,8 +940,7 @@ describe("OverlayListDashboard view-stack", () => {
       fakeKeybindings(),
       {
         title: "Root",
-        countLabel: () => "1",
-        borderTitle: () => "root",
+        summary: () => "root",
         listItems: () => [{ id: "1" }],
         rowParts: (item) => ({ glyph: "●", title: `row-${item.id}`, idLabel: "", rightParts: [] }),
       },
@@ -979,8 +975,7 @@ describe("OverlayListDashboard view-stack", () => {
       fakeKeybindings(),
       {
         title: "Root",
-        countLabel: () => "1",
-        borderTitle: () => "root",
+        summary: () => "root",
         listItems: () => [{ id: "item-1" }],
         rowParts: (item) => ({ glyph: "●", title: item.id, idLabel: "", rightParts: [] }),
       },
@@ -1010,8 +1005,7 @@ describe("OverlayListDashboard view-stack", () => {
       fakeKeybindings(),
       {
         title: "Root",
-        countLabel: () => "1",
-        borderTitle: () => "root",
+        summary: () => "root",
         listItems: () => [{ id: "1" }],
         rowParts: (item) => ({ glyph: "●", title: item.id, idLabel: "", rightParts: [] }),
       },
@@ -1071,8 +1065,7 @@ describe("OverlayListDashboard view-stack", () => {
       pushDetailInPlace: true,
       listSpec: {
         title: "Jobs",
-        countLabel: (items) => `${items.length}`,
-        borderTitle: () => "jobs",
+        summary: () => "jobs",
         listItems: () => rows,
         rowParts: (item) => ({ glyph: "●", title: item.id, idLabel: "", rightParts: [] }),
         selectable: true,

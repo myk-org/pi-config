@@ -12,7 +12,6 @@ import { Box, Text } from "@earendil-works/pi-tui";
 import { createLogger } from "../shared/logger.js";
 import { isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { onStateTransition, readReviewState, markNeedsReview, resetReviewState, subjectLabel, type ReviewState } from "./pi-config-review-state.js";
-import { ICON_REVIEW_CLEAN, ICON_REVIEW_NEEDED, ICON_REVIEW_PROGRESS, ICON_REVIEW_FINDINGS } from "./icons.js";
 import { getSetting } from "./project-settings.js";
 import { setSlot, clearSlot } from "./status-bar.js";
 import { runGit, getCurrentBranch } from "./git-helpers.js";
@@ -161,26 +160,26 @@ export function registerReviewUI(pi: ExtensionAPI, options: ReviewUIOptions = {}
           lastBarKey = "";
           return;
         case "needs_review":
-          label = `${ICON_REVIEW_NEEDED} review needed`;
+          label = "⚠ review needed";
           color = "warning";
           break;
         case "in_progress": {
           const pending = state.reviewers_pending.length;
           const total = state.reviewers_total;
-          label = `${ICON_REVIEW_PROGRESS} review ${total - pending}/${total}`;
+          label = `review ${total - pending} of ${total} done`;
           color = "accent";
           break;
         }
         case "has_findings":
-          label = `${ICON_REVIEW_FINDINGS} ${state.findings_count} finding${state.findings_count !== 1 ? "s" : ""}`;
+          label = `✗ ${state.findings_count} review finding${state.findings_count !== 1 ? "s" : ""}`;
           color = "error";
           break;
         case "clean":
-          label = state.tests_passed ? `${ICON_REVIEW_CLEAN} ready` : `${ICON_REVIEW_CLEAN} review clean`;
+          label = state.tests_passed ? "✓ review and tests clean" : "✓ review clean";
           color = "success";
           break;
         default:
-          label = `${ICON_REVIEW_PROGRESS} ${state.status}`;
+          label = `review ${state.status}`;
           color = "dim";
       }
 

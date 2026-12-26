@@ -220,7 +220,7 @@ describe("status-line (#1203)", () => {
 			await new Promise((r) => setTimeout(r, 15));
 			const initialGitUpdates = h.statuses.filter((s) => s.key === "4-git");
 			assert.equal(initialGitUpdates.length, 1);
-			assert.ok(initialGitUpdates[0].text?.includes("~1"));
+			assert.ok(initialGitUpdates[0].text?.includes("1 changed"));
 
 			// 5 rapid tool_execution_end events coalesce into one debounced status render
 			for (let i = 1; i <= 5; i++) {
@@ -230,7 +230,7 @@ describe("status-line (#1203)", () => {
 			await new Promise((r) => setTimeout(r, 60));
 			const afterBurst = h.statuses.filter((s) => s.key === "4-git");
 			assert.equal(afterBurst.length, 2, "burst of 5 events should produce one coalesced status update");
-			assert.ok(afterBurst.at(-1)?.text?.includes("~5"), "coalesced update should reflect latest working tree state");
+			assert.ok(afterBurst.at(-1)?.text?.includes("5 changed"), "coalesced update should reflect latest working tree state");
 
 			// agent_end cancels pending debounce and renders immediately
 			dirtyStatus = " M x.ts\n M y.ts\n";
@@ -239,7 +239,7 @@ describe("status-line (#1203)", () => {
 			await new Promise((r) => setTimeout(r, 50));
 			const afterAgentEnd = h.statuses.filter((s) => s.key === "4-git");
 			assert.equal(afterAgentEnd.length, 3, "agent_end should cancel pending debounce and emit one update");
-			assert.ok(afterAgentEnd.at(-1)?.text?.includes("~2"));
+			assert.ok(afterAgentEnd.at(-1)?.text?.includes("2 changed"));
 		} finally {
 			h.emit("session_shutdown", {});
 		}
@@ -283,7 +283,7 @@ describe("status-line (#1203)", () => {
 		assert.equal(h.gitCalls.length, 0);
 	});
 
-	it("renders [wt] tag in git slot inside a linked worktree (#1316)", async () => {
+	it("names the worktree in git slot inside a linked worktree (#1316)", async () => {
 		const porcelain = [
 			"worktree /repo",
 			"HEAD aaa",
@@ -300,7 +300,7 @@ describe("status-line (#1203)", () => {
 			h.emit("session_start", ctx);
 			await new Promise((r) => setTimeout(r, 20));
 			const gitSlot = h.statuses.find((s) => s.key === "4-git");
-			assert.ok(gitSlot?.text?.includes("[wt]"), `expected [wt] in git slot, got: ${gitSlot?.text}`);
+			assert.ok(gitSlot?.text?.includes("in worktree"), `expected "in worktree" in git slot, got: ${gitSlot?.text}`);
 		} finally {
 			h.emit("session_shutdown", {});
 		}
@@ -327,13 +327,13 @@ describe("status-line (#1203)", () => {
 			h.emit("session_start", ctx);
 			await new Promise((r) => setTimeout(r, 20));
 			const wtSlot = h.statuses.find((s) => s.key === "4a-worktrees");
-			assert.equal(wtSlot?.text, "⊞ 2 wt");
+			assert.equal(wtSlot?.text, "2 worktrees");
 		} finally {
 			h.emit("session_shutdown", {});
 		}
 	});
 
-	it("omits [wt] tag when on the main checkout (#1316)", async () => {
+	it("names no worktree when on the main checkout (#1316)", async () => {
 		const h = makeHarness({
 			worktreePorcelain:
 				"worktree /repo\nHEAD aaa\nbranch refs/heads/main\n\nworktree /repo/.worktrees/wt1\nHEAD bbb\nbranch refs/heads/feat/x\n",
@@ -343,7 +343,7 @@ describe("status-line (#1203)", () => {
 			h.emit("session_start", ctx);
 			await new Promise((r) => setTimeout(r, 20));
 			const gitSlot = h.statuses.find((s) => s.key === "4-git");
-			assert.ok(gitSlot?.text && !gitSlot.text.includes("[wt]"), "main checkout must not show [wt]");
+			assert.ok(gitSlot?.text && !gitSlot.text.includes("in worktree"), "main checkout must not name a worktree");
 		} finally {
 			h.emit("session_shutdown", {});
 		}
@@ -362,7 +362,7 @@ describe("status-line (#1203)", () => {
 			const ctx = h.makeCtx(true, "/repo");
 			h.emit("session_start", ctx);
 			await new Promise((r) => setTimeout(r, 20));
-			assert.equal(h.statuses.filter((s) => s.key === "4a-worktrees").at(-1)?.text, "⊞ 1 wt");
+			assert.equal(h.statuses.filter((s) => s.key === "4a-worktrees").at(-1)?.text, "1 worktree");
 
 			hasLinked = false;
 			h.pi.events.emit("orchestrator:worktrees-changed", {});
@@ -450,8 +450,8 @@ describe("status-line (#1203)", () => {
 			await new Promise((r) => setTimeout(r, 20));
 			const gitSlot = h.statuses.find((s) => s.key === "4-git");
 			const wtSlot = h.statuses.find((s) => s.key === "4a-worktrees");
-			assert.ok(gitSlot?.text?.includes("[wt]"), `expected [wt] for detached linked worktree, got: ${gitSlot?.text}`);
-			assert.equal(wtSlot?.text, "⊞ 1 wt");
+			assert.ok(gitSlot?.text?.includes("in worktree"), `expected "in worktree" for detached linked worktree, got: ${gitSlot?.text}`);
+			assert.equal(wtSlot?.text, "1 worktree");
 		} finally {
 			h.emit("session_shutdown", {});
 		}
@@ -485,11 +485,11 @@ describe("status-line (#1203)", () => {
 
 			h.emit("session_start", ctx1);
 			await new Promise((r) => setTimeout(r, 20));
-			assert.equal(ctx1Statuses.find((s) => s.key === "4a-worktrees")?.text, "⊞ 1 wt");
+			assert.equal(ctx1Statuses.find((s) => s.key === "4a-worktrees")?.text, "1 worktree");
 
 			h.emit("session_start", ctx2);
 			await new Promise((r) => setTimeout(r, 20));
-			assert.equal(ctx2Statuses.find((s) => s.key === "4a-worktrees")?.text, "⊞ 1 wt");
+			assert.equal(ctx2Statuses.find((s) => s.key === "4a-worktrees")?.text, "1 worktree");
 		} finally {
 			h.emit("session_shutdown", {});
 		}
@@ -514,7 +514,7 @@ describe("status-line (#1203)", () => {
 			hasLinked = true;
 			h.emit("agent_end", ctx);
 			await new Promise((r) => setTimeout(r, 30));
-			assert.equal(h.statuses.filter((s) => s.key === "4a-worktrees").at(-1)?.text, "⊞ 1 wt");
+			assert.equal(h.statuses.filter((s) => s.key === "4a-worktrees").at(-1)?.text, "1 worktree");
 		} finally {
 			h.emit("session_shutdown", {});
 		}

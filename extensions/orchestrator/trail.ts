@@ -254,10 +254,10 @@ export function formatTrailFooter({ state, tokenSavings }: { state: TrailState; 
   // "absent" is deliberately dim, not error-red: the cwd is not a git worktree,
   // so no graph is possible. Reporting that as "failed" made an ordinary
   // directory look like a broken install.
-  const freshness = state === "syncing" ? fg("warning", "syncing…") : state === "stale" ? fg("warning", "⚠ stale") : state === "failed" ? fg("error", "failed") : state === "absent" ? fg("dim", "n/a") : fg("success", "✓ synced");
-  if (state === "absent") return fg("dim", "◤ trail · n/a");
-  const parts = [fg("dim", "◤ ") + fg("accent", "trail"), freshness];
-  if (tokenSavings > 0) parts.push(fg("success", `~${formatCompactTotal(tokenSavings)} tok saved`));
+  const freshness = state === "syncing" ? fg("warning", "syncing…") : state === "stale" ? fg("warning", "⚠ stale") : state === "failed" ? fg("error", "failed") : fg("success", "✓ synced");
+  if (state === "absent") return "";
+  const parts = [`${fg("accent", "trail")} ${freshness}`];
+  if (tokenSavings > 0) parts.push(fg("success", `~${formatCompactTotal(tokenSavings)} tokens saved`));
   return parts.join(fg("dim", " · "));
 }
 function text(value: unknown, max = 500): string | null { return typeof value === "string" && value.trim() && value.length <= max && !/[\0\r\n]/.test(value) ? value.trim() : null; }

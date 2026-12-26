@@ -121,7 +121,7 @@ describe("openComsPeersOverlay compose, drilldown, scope & queue (#1077, #1084, 
         const row = o.listSpec.listItems()[0];
         const parts = o.listSpec.rowParts(row, { fg: (_col: string, v: string) => v });
         assert.equal(parts.title, "rawname");
-        assert.equal(parts.idLabel, "repo");
+        assert.equal(parts.idLabel, "");
         assert.equal(row.name, raw.name);
       },
     });

@@ -144,7 +144,7 @@ describe("in a Pi session", () => {
   });
 
   it("reports the plan limits that come with an answer, for the signed-in account", async () => {
-    const pi = await startPi([{ text: "one" }, { text: "two" }]);
+    const pi = await startPi([{ text: "one" }, { text: "two" }, { text: "three" }]);
     const used = (usedPercent: number) => ({ usedPercent, windowDurationMins: 300, resetsAt: 1_800_000_000 });
     pi.codex.state.rateLimits = { limitId: "codex", primary: used(7) };
     await pi.session.prompt("Hi");
@@ -154,5 +154,8 @@ describe("in a Pi session", () => {
     pi.codex.state.rateLimits = { limitId: "one-model", primary: used(99) };
     await pi.session.prompt("Again");
     assert.equal(pi.reports.at(-1).windows.five_hour.percent, 7, "the limit of a single model is not the one of the plan");
+    pi.codex.state.rateLimits = { limitId: "codex", secondary: { ...used(3), windowDurationMins: 10_080 } };
+    await pi.session.prompt("More");
+    assert.deepEqual(pi.reports.slice(-2).map((report) => Object.keys(report.windows)), [["five_hour"], ["seven_day"]], "a window that did not come again is kept");
   });
 });

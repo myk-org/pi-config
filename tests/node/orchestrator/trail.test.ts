@@ -84,7 +84,7 @@ describe("Trail enablement, trust, startup, and worktree seeding", () => {
     // Non-git dir reports n/a (not failed) and registers no tools
     const nonRepo = register({ worktree: () => null });
     const nrCtx = await start(nonRepo);
-    assert.deepEqual(nrCtx.status.at(-1), { key: "4b-trail", text: "◤ trail · n/a" });
+    assert.deepEqual(nrCtx.status.at(-1), { key: "4b-trail", text: "" });
     assert.equal(nonRepo.tools.size, 0);
 
     // Missing trail binary probes --version and stops
@@ -139,7 +139,7 @@ describe("Trail enablement, trust, startup, and worktree seeding", () => {
       writeFileSync(join(wt, ".git"), `gitdir: ${join(main, ".git/worktrees/wt")}\n`);
       const r = register({ results: [{ stdout: JSON.stringify({ hits: [{ title: "auth", pointer: "src/auth.ts:12" }] }) }] });
       const c = await start(r, ctx(wt));
-      assert.deepEqual(c.status.at(-1), { key: "4b-trail", text: "◤ trail · n/a" });
+      assert.deepEqual(c.status.at(-1), { key: "4b-trail", text: "" });
       await r.handlers.get("before_agent_start")![0](promptEvent("locate the authentication implementation"), c);
       assert.equal(r.calls[0]?.args[0], "ask");
     } finally { rmSync(wt, { recursive: true, force: true }); rmSync(main, { recursive: true, force: true }); }
@@ -308,7 +308,7 @@ describe("Trail savings persistence, build locking, child dirty signals, and wir
       await second.handlers.get("session_start")![0]({ reason: "reload" }, c2);
       await second.whenReady();
       second.handlers.get("tool_result")![0]({ toolName: "trail_repo_map", input: {}, content: savings("[trail] tokens saved ≈ 350"), isError: false }, c2);
-      assert.match(c2.status.at(-1)?.text ?? "", /~600 tok saved/);
+      assert.match(c2.status.at(-1)?.text ?? "", /~600 tokens saved/);
 
       // New session publishes zero
       await second.handlers.get("session_start")![0]({ reason: "new" }, ctx(root, true, "new-sess"));
@@ -322,12 +322,12 @@ describe("Trail savings persistence, build locking, child dirty signals, and wir
       const c3 = ctx(root, true, "agg-sess");
       await third.handlers.get("session_start")![0]({ reason: "reload" }, c3);
       await third.whenReady();
-      assert.doesNotMatch(c3.status.at(-1)?.text ?? "", /tok saved/);
+      assert.doesNotMatch(c3.status.at(-1)?.text ?? "", /tokens saved/);
 
       // Footer formatting invariants
       const theme = { fg: (color: string, v: string) => `<${color}>${v}</${color}>` };
       const formatted = trail.formatTrailFooter({ state: "ready", tokenSavings: 1_098_359, trailReads: 3, sourceReads: 9 }, theme);
-      assert.match(formatted, /~1\.1M tok saved/);
+      assert.match(formatted, /~1\.1M tokens saved/);
       assert.doesNotMatch(formatted, /nodes|reads/);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
@@ -453,7 +453,7 @@ describe("Trail non-blocking startup, fail-open syncing, and -- option terminato
       let startDone = false;
       await Promise.resolve(r.handlers.get("session_start")![0]({ reason: "startup" }, c)).then(() => { startDone = true; });
       assert.equal(startDone, true);
-      assert.equal(c.status.at(-1)?.text, "◤ trail · syncing…");
+      assert.equal(c.status.at(-1)?.text, "trail syncing…");
       assert.equal(r.tools.size, 0, "tools stay unregistered until binary probe succeeds");
 
       execGate.resolve(true);
@@ -462,7 +462,7 @@ describe("Trail non-blocking startup, fail-open syncing, and -- option terminato
 
       graphGate.resolve("fresh");
       await r.whenReady();
-      assert.equal(c.status.at(-1)?.text, "◤ trail · ✓ synced");
+      assert.equal(c.status.at(-1)?.text, "trail ✓ synced");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -635,7 +635,7 @@ describe("Trail non-blocking startup, fail-open syncing, and -- option terminato
       const rShutdown = register({ worktree: () => root, executable: () => shutdownGate.promise, graph: async () => "fresh" });
       const cShutdown = ctx(root);
       await rShutdown.handlers.get("session_start")![0]({ reason: "startup" }, cShutdown);
-      assert.equal(cShutdown.status.at(-1)?.text, "◤ trail · syncing…");
+      assert.equal(cShutdown.status.at(-1)?.text, "trail syncing…");
       await rShutdown.handlers.get("session_shutdown")![0]({}, cShutdown);
       const countAfterShutdown = cShutdown.status.length;
       shutdownGate.resolve(true);
@@ -665,11 +665,11 @@ describe("Trail non-blocking startup, fail-open syncing, and -- option terminato
 
       gen2Exec.resolve(true);
       await rReload.whenReady();
-      assert.equal(c2.status.at(-1)?.text, "◤ trail · ✓ synced");
+      assert.equal(c2.status.at(-1)?.text, "trail ✓ synced");
 
       gen1Exec.resolve(false);
       await new Promise((res) => setTimeout(res, 15));
-      assert.equal(c2.status.at(-1)?.text, "◤ trail · ✓ synced");
+      assert.equal(c2.status.at(-1)?.text, "trail ✓ synced");
       assert.ok(rReload.tools.has("trail_find_code"));
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -714,7 +714,7 @@ describe("Trail non-blocking startup, fail-open syncing, and -- option terminato
       const c = ctx(root);
       await r.handlers.get("session_start")![0]({ reason: "startup" }, c);
       await r.whenReady();
-      assert.equal(c.status.at(-1)?.text, "◤ trail · failed");
+      assert.equal(c.status.at(-1)?.text, "trail failed");
       assert.equal(errors.length, 1);
       assert.equal(errors[0]![0], "session_start_failed");
       assert.equal(errors[0]![1], boom);

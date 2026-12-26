@@ -1258,6 +1258,8 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
         if (ctx.callerSessionId) planLimits.report(ctx.callerSessionId, ev.payload);
         return true; // never passed on: it names the account
       }
+      // Sessions of older versions send the same data under this name.
+      if (ctx.callerRole === "peer" && ev.event === "claude.limits_report") return true;
       if (ctx.callerRole === "client") {
         const payload =
           ev.payload && typeof ev.payload === "object" && !Array.isArray(ev.payload)

@@ -125,9 +125,9 @@ describe("sync runs in the async surfaces", () => {
     const h = harness();
     const run = beginSyncAgentRun({ agent: "worker", task: "t", cwd: h.cwd });
     log.debug("case", { footer: h.footer() });
-    assert.equal(h.footer(), "⏳ agents: 1 (1 sync)");
+    assert.equal(h.footer(), "⏳ 1 agent");
     run.end(true);
-    assert.equal(h.footer(), "💤 agents: 0");
+    assert.equal(h.footer(), undefined);
     abortAllSyncAgentRuns();
   });
 
@@ -152,7 +152,7 @@ describe("sync runs in the async surfaces", () => {
     // The row outlives the child so an open detail view can show a final status; the
     // footer is a running count, so it must not.
     assert.equal(listSyncAgentRunsWithFinished().length, 1);
-    assert.equal(h.footer(), "💤 agents: 0");
+    assert.equal(h.footer(), undefined);
     const payload = h.pidash();
     assert.equal(payload.count, 0);
     assert.equal(payload.jobs.length, 0, "pidash lists running agents only");
@@ -169,7 +169,7 @@ describe("sync runs in the async surfaces", () => {
     assert.ok(row, `no worker row in:\n${frame.join("\n")}`);
     assert.match(row!, /sync/, "a sync row must say it is not an async job");
     assert.match(row!, /bash/, "current tool must be visible");
-    assert.ok(frame.some((line) => line.includes("1 active")), "the sync run counts as active");
+    assert.ok(frame.some((line) => line.includes("1 running")), "the sync run counts as active");
     abortAllSyncAgentRuns();
   });
 
@@ -179,7 +179,7 @@ describe("sync runs in the async surfaces", () => {
     run.end(true);
 
     const frame = await h.openAsyncStatus();
-    const row = frame.find((line) => line.includes("finished job"));
+    const row = frame.find((line) => line.includes("finished job") && line.includes("sync"));
     assert.ok(row, `no row for the finished run in:\n${frame.join("\n")}`);
     assert.match(row!, /done/, "a finished sync row must not say running");
     assert.doesNotMatch(row!, /running/);
@@ -192,7 +192,7 @@ describe("sync runs in the async surfaces", () => {
     run.end(true);
 
     const frame = await h.openAsyncStatus();
-    assert.ok(frame.some((line) => line.includes("0 active")), "a finished run is not active");
+    assert.ok(frame.some((line) => line.includes("0 running")), "a finished run is not active");
     abortAllSyncAgentRuns();
   });
 

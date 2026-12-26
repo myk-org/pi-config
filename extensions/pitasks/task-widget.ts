@@ -6,7 +6,7 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { createLogger } from "../shared/logger.js";
 import { formatWidgetShortcutHint, type WidgetMode } from "../shared/widget-visibility.js";
 import type { TaskStore } from "./task-store.js";
-import { taskAssigneeRank, toTaskRowView } from "./tasks-view.js";
+import { sortTaskRows, toTaskRowView } from "./tasks-view.js";
 
 const log = createLogger("pitasks");
 
@@ -322,19 +322,6 @@ export class TaskWidget {
 		return byTask;
 	}
 
-	private sortTasks(snapshot: any[]): any[] {
-		// Active work first so truncation never hides a running spinner behind 10+ pending rows;
-		// within each status group, the owner's tasks sort before the agent's (#1090).
-		const statusRank = (status: string): number =>
-			status === "in_progress" ? 0 : status === "pending" ? 1 : 2;
-		return [...snapshot].sort(
-			(a, b) =>
-				statusRank(a.status) - statusRank(b.status) ||
-				taskAssigneeRank(a) - taskAssigneeRank(b) ||
-				Number(a.id) - Number(b.id),
-		);
-	}
-
 	private selectVisibleTasks(sortedTasks: any[]): { visible: any[]; hiddenAt: string } {
 		const showAll = this.config.showAll ?? false;
 		const limit = this.config.maxVisible ?? DEFAULT_MAX_VISIBLE_TASKS;
@@ -349,7 +336,7 @@ export class TaskWidget {
 		const snapshot = this.store.list();
 		if (snapshot.length === 0) return [];
 		const taskById = new Map(snapshot.map((t) => [t.id, t]));
-		const tasks = this.sortTasks(snapshot);
+		const tasks = sortTaskRows(snapshot);
 		const w = tui.terminal.columns;
 		const truncate = (line: string) => truncateToWidth(line, w);
 
@@ -382,8 +369,8 @@ export class TaskWidget {
 		for (const task of visible) {
 			let icon: string;
 			if (task.status === "in_progress") icon = theme.fg("accent", spinnerChar);
-			else if (task.status === "completed") icon = theme.fg("success", "✔");
-			else icon = "◻";
+			else if (task.status === "completed") icon = theme.fg("success", "✓");
+			else icon = "○";
 
 			let suffix = "";
 			if (task.status === "pending" && task.blockedBy.length > 0) {
@@ -391,7 +378,7 @@ export class TaskWidget {
 					const blocker = taskById.get(bid);
 					return blocker && blocker.status !== "completed";
 				});
-				if (openBlockers.length > 0) suffix = theme.fg("dim", ` › blocked by ${openBlockers.map((id: string) => "#" + id).join(", ")}`);
+				if (openBlockers.length > 0) suffix = theme.fg("dim", ` · waits for ${openBlockers.map((id: string) => "#" + id).join(", ")}`);
 			}
 
 			const m = task.telemetry ?? this.metrics.get(task.id);
@@ -437,7 +424,7 @@ export class TaskWidget {
 	private hasVisibleBoundAgents(tasks: any[]): boolean {
 		const boundByTask = this.collectBoundAgentsByTask();
 		if (boundByTask.size === 0) return false;
-		const { visible } = this.selectVisibleTasks(this.sortTasks(tasks));
+		const { visible } = this.selectVisibleTasks(sortTaskRows(tasks));
 		return visible.some((t) => t.status !== "completed" && boundByTask.has(t.id));
 	}
 

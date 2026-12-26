@@ -925,7 +925,7 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
     assert.equal(removed, true);
     const listBodyAfterRemove = listAfterRemove
       .split("\n")
-      .filter((line) => line.startsWith("│"))
+      .filter((line) => line.startsWith("│") && !line.includes("Removed worktree"))
       .join("\n");
     assert.doesNotMatch(listBodyAfterRemove, /clean-wt/, "list refreshes live after in-overlay remove");
     assert.match(listAfterRemove, /Removed worktree.*clean-wt/, "inline removal confirmation persists on list");

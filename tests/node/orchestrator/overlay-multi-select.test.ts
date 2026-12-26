@@ -57,8 +57,7 @@ function harness(options: {
   // must fail the compiler (`npm run typecheck:tests`), which is what `any` here used to hide.
   const spec: OverlayListSpec<string, Row> = {
     title: "Jobs",
-    countLabel: (items: readonly Row[]) => `${items.length}`,
-    borderTitle: (items: readonly Row[]) => `jobs · ${items.length}`,
+    summary: (items: readonly Row[]) => `jobs · ${items.length}`,
     footerHints: undefined,
     selectable: options.selectable,
     listItems: () => rows,
@@ -193,7 +192,7 @@ describe("OverlayListDashboard multi-select", () => {
     const lines = h.dash.render(60);
     const body = lines.find((l) => l.includes("a"));
     log.debug("case", { via: "marker-render" });
-    assert.ok(body?.includes("▸"), "expected a selection marker on the selected row");
+    assert.ok(body?.includes("✓"), "expected a selection marker on the selected row");
     h.dash.dispose();
   });
 
@@ -242,7 +241,7 @@ describe("OverlayListDashboard multi-select", () => {
     // Asserted through the rendered frame — what the user actually sees — not the
     // private footerText method, which a refactor may legitimately rename or inline.
     const rendered = plain.dash.render(100).join("\n");
-    assert.match(rendered, /↑↓\/jk select · Enter view · x kill · Esc close/,
+    assert.match(rendered, /↑↓\/jk select  Enter view  x kill  Esc close/,
       "non-selectable overlays keep the original hints verbatim");
     assert.doesNotMatch(rendered, /Space select/,
       "the multi-select hint must not leak into non-selectable overlays");
@@ -258,7 +257,7 @@ describe("OverlayListDashboard multi-select", () => {
       { id: "b", status: "running" },
     ]);
     h.press(" ");                       // select the focused row (a)
-    assert.equal(h.dash.render(100).join("\n").includes("▸"), true, "row a is selected");
+    assert.equal(h.dash.render(100).join("\n").includes("✓"), true, "row a is selected");
     h.press("X");                       // bulk kill
     assert.equal(h.killAllCalls, 1);
     assert.equal(h.selection.index, 0, "focus is still on row a");
@@ -641,8 +640,8 @@ describe("OverlayListDashboard multi-select UX & openListDetailOverlay persisten
       h.press("j");
       h.press(" ");
       const after = h.dash.render(120).join("\n");
-      assert.match(after, /jobs · 3 · 2 selected/);
-      assert.match(after, /2 selected · .*Esc clear/);
+      assert.match(after, /2 selected · jobs · 3/);
+      assert.match(after, /Esc clear/);
     } finally {
       h.dispose();
     }
@@ -710,8 +709,7 @@ describe("OverlayListDashboard multi-select UX & openListDetailOverlay persisten
       emptyMessage: "Empty",
       listSpec: {
         title: "Items",
-        countLabel: (items) => `${items.length}`,
-        borderTitle: (items) => `items · ${items.length}`,
+        summary: (items) => `items · ${items.length}`,
         listItems: () => rows,
         rowParts: (item) => ({ glyph: "■", title: item.id, idLabel: "", rightParts: [] }),
         selectable: true,
@@ -756,8 +754,7 @@ describe("OverlayListDashboard multi-select UX & openListDetailOverlay persisten
       emptyMessage: "Empty",
       listSpec: {
         title: "Items",
-        countLabel: (items) => `${items.length}`,
-        borderTitle: (items) => `items · ${items.length}`,
+        summary: (items) => `items · ${items.length}`,
         listItems: () => rows,
         rowParts: (item) => ({ glyph: "■", title: item.id, idLabel: "", rightParts: [] }),
         selectable: true,
@@ -874,8 +871,7 @@ describe("real TuiMainScreen + Kitty protocol integration (#1391)", () => {
             kb,
             {
               title: "Jobs",
-              countLabel: (items) => `${items.length}`,
-              borderTitle: (items) => `jobs · ${items.length}`,
+              summary: (items) => `jobs · ${items.length}`,
               listItems: () => rows,
               rowParts: (item) => ({ glyph: "■", title: item.id, idLabel: "", rightParts: [] }),
               selectable: true,

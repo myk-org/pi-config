@@ -1,51 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { OverlayScrollDetail } from "../../../extensions/orchestrator/overlay-dashboard.ts";
+import { OverlayListDashboard, OverlayScrollDetail } from "../../../extensions/orchestrator/overlay-dashboard.ts";
 import {
   enterAction,
   reconcileSelection,
   selectionIndexFor,
-  type OverlayId,
   type OverlaySelection,
 } from "../../../extensions/orchestrator/overlay-dashboard-utils.ts";
 import { fakeTheme, fakeTui } from "../helpers/fake-tui.js";
-
-/**
- * openListDetailOverlay / OverlayListDashboard / OverlayScrollDetail require
- * ExtensionCommandContext + pi-tui (TUI, Theme, KeybindingsManager). Those
- * packages are not available in this test harness, so the overlay loop itself
- * is not unit-tested here.
- *
- * Testable pure logic lives in overlay-dashboard-utils.ts (reconcileSelection).
- *
- * Manual coverage (pi session):
- * - Empty list → early return + emptyMessage notify (/async-status, /cron list)
- * - List → Enter → detail → Esc → back to list
- * - Esc / Ctrl-C on list closes without detail
- * - j/k + arrows move selection; x runs onX when provided
- */
-describe("openListDetailOverlay (manual / integration)", () => {
-  it("OverlaySelection type accepts id constrained by OverlayId", () => {
-    // Signature constraint: TItem must have id: TId extends OverlayId
-    type Ok = OverlaySelection<"a" | "b">;
-    const sel: Ok = { index: 0, id: "a" };
-    assert.equal(sel.index, 0);
-    assert.equal(sel.id, "a");
-  });
-
-  it("OverlayId accepts string | number only", () => {
-    const stringId: OverlayId = "job-1";
-    const numberId: OverlayId = 42;
-    assert.equal(typeof stringId, "string");
-    assert.equal(typeof numberId, "number");
-  });
-
-  it("documents TUI dependency — no direct unit call", () => {
-    // Overlay loop (openListDetailOverlay) needs ExtensionCommandContext + pi-tui.
-    // Not unit-tested here; see file-level comment for manual coverage.
-    assert.ok(true);
-  });
-});
 
 describe("reconcileSelection", () => {
   it("keeps selection by stable id", () => {
@@ -257,5 +219,21 @@ describe("OverlayScrollDetail incremental wrapping cache (#1209)", () => {
       detail.dispose();
     }
     assert.equal(disposed, 1);
+  });
+});
+
+describe("OverlayListDashboard", () => {
+  it("keeps every name readable when one row has a long path", () => {
+    const rows = [{ id: "a", path: "/home/dev/shop" }, { id: "b", path: `/home/dev/${"deep/".repeat(40)}` }];
+    const list = new OverlayListDashboard<string, { id: string; path: string }>(fakeTui(), fakeTheme(), {} as never, {
+      title: "Worktrees",
+      summary: () => "",
+      listItems: () => rows,
+      rowParts: (row) => ({ glyph: "●", title: `branch-${row.id}`, idLabel: "", rightParts: [row.path] }),
+    }, { index: 0 }, () => {});
+    const text = list.render(80).join("\n");
+    list.dispose();
+    assert.match(text, /branch-a.*\/home\/dev\/shop/);
+    assert.match(text, /branch-b/);
   });
 });

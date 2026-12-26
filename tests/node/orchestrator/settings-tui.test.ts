@@ -982,7 +982,7 @@ describe("remote_machines settings TUI submenu (#1895)", () => {
 
     await openSettingsTui(ctxStub, piStub);
     assert.equal(openCount, 1);
-    assert.match(renderedList, /Remote machines \(Rex\)/);
+    assert.match(renderedList, /Remote machines/);
     assert.match(renderedList, /Esc back/);
   });
 
@@ -1046,7 +1046,7 @@ describe("remote_machines settings TUI submenu (#1895)", () => {
     await openSettingsTui(ctxStub, piStub);
     assert.equal(openCount, 1);
     assert.match(renderedAddForm, /Add remote machine/);
-    assert.match(renderedBackInList, /Remote machines \(Rex\)/);
+    assert.match(renderedBackInList, /Remote machines/);
     assert.doesNotMatch(renderedBackInList, /Add remote machine/);
     assert.match(renderedBackInSettings, /remote_machines/);
   });

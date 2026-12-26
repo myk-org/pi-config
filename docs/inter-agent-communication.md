@@ -67,7 +67,7 @@ Every connected session sends heartbeat updates every 30 seconds. Those updates 
 
 Each peer reports its **own** active work: async agents that are *running* (a queued job is waiting, not in flight), tasks that are not completed, and crons this replica actually runs (`leader !== false`) — session crons included, which is why the peer self-reports instead of a scanner reading files.
 
-The pool widget and peer list append `⏳2 ☰5 ⏰1` — running agents, **open** tasks, active crons, in that order — showing only non-zero counts. `☰` means open tasks including in-progress: the count is work still outstanding, so `✓` (done) never appears, and `◻`/`◼` are row glyphs inside `/tasks` only, never an aggregate. A peer that reports no workload field renders `unknown`, never `0`: absence is not idleness.
+The pool widget and peer list append `⏳2 ☰5 ⏰1` — running agents, **open** tasks, active crons, in that order — showing only non-zero counts. `☰` means open tasks including in-progress: the count is work still outstanding, so `✓` (done) never appears, and the row symbols of `/tasks` are never an aggregate. A peer that reports no workload field renders `unknown`, never `0`: absence is not idleness.
 
 Every peer-supplied string is sanitized before rendering — name, purpose, subject, cwd, endpoint, task ids and states: escape sequences and control characters are stripped, whitespace collapsed, and each field capped (purpose/subject/cwd 120, id/state 40, endpoint 80). A peer cannot move the viewer's cursor, clear its screen, or forge a prompt, and sanitization is render-only: a peer is still addressed by its raw name.
 
@@ -236,10 +236,10 @@ A few practical implications are worth remembering:
 
 ### Reviving Stopped Supervised Peers & Live Activity Log
 
-Supervised peers persist launch and shutdown metadata (including `cname`, `project`, `cwd`, `purpose`, `provider`, `model`, `container`, and `piSessionId` when available) to `pi-ws-server` (`POST /api/coms/supervision` / `coms.supervision.set_session`), which survives hub restarts in `ws-hub-queue.json`. Recently stopped supervised peers remain visible in the `/coms` Roster (`○ stopped`):
+Supervised peers persist launch and shutdown metadata (including `cname`, `project`, `cwd`, `purpose`, `provider`, `model`, `container`, and `piSessionId` when available) to `pi-ws-server` (`POST /api/coms/supervision` / `coms.supervision.set_session`), which survives hub restarts in `ws-hub-queue.json`. Recently stopped supervised peers remain visible in the `/coms` list (`○ stopped`):
 
 - Press `r` on a stopped peer (or a multi-selection containing stopped peers) to respawn it through `scripts/coms-peer-supervisor.mjs` with its prior identity, working directory, purpose, requested `--provider`/`--model`, and `--session` resume when recorded, honoring the user's current global `coms_peer_sandbox` setting (`"off"` or `"podman"`). Pressing `r` on a live peer displays an inline notice without spawning a duplicate.
-- Press `2` to switch from `[1] Roster` to `[2] Activity` for a unified chronological stream of peer lifecycle events, COMS message traffic (`history.jsonl`), and delivery errors. Inside Activity view, `f` cycles filters (`All | Errors | Tools | Messages`), `/` searches text inline, `Space` toggles auto-follow (manual scrolling pauses follow), `Enter` jumps straight to that peer's drilldown/detail view, and `1` returns to the Roster.
+- Press `2` to switch from the list to the activity log for a unified chronological stream of peer lifecycle events, COMS message traffic (`history.jsonl`), and delivery errors. In the activity log, `f` cycles filters (`All | Errors | Tools | Messages`), `/` searches text inline, `Space` toggles auto-follow (manual scrolling pauses follow), `Enter` jumps straight to that peer's drilldown/detail view, and `1` returns to the Roster.
 
 ### Cancelling a Spawn & Peer Readiness
 
@@ -321,7 +321,7 @@ Configured remote machines in global `remote_machines` are **100% Rex-only and 1
 | Command | What it does |
 | :--- | :--- |
 | `/coms-machines` | Single fullscreen overlay (also embedded directly in `/pi-config-settings` → **Remote Machines** with zero exit/reopen flicker) to manage the global `remote_machines` pool strictly via Rex (auto-imports remote-only Rex hosts as disabled on open; `a` add & auto-configure and `m` edit via single-page Explicit-Save in-overlay forms with `Ctrl+S` / Save and `Esc` discard, plus fail-closed duplicate-on-add Rex guard; `R` import from Rex via a single-page Explicit-Save in-overlay per-host `maxPeers` form in `1..MAX_REMOTE_MAX_PEERS`; `s` sync hub config; `u` sync remote Rex version with in-overlay Force Restart confirmation; `i` sync/build content-hashed Podman peer image; `t` view reusable `pi_ws_hub_token`; `p` Rex both-ends/hub probe; `e` enable/disable with in-overlay `maxPeers` confirmation input on first enable of unconfirmed auto-imported Rex hosts; `r` rotate & sync; `x` remove; `Enter` details & live Rex peer logs — all staying inside the single overlay). Plain text when headless. |
-| `/coms` | Zero-arg fullscreen P2P peers overlay: `[1] Roster` / `[2] Activity` (`f` filter, `/` search, `Space` follow, `Enter` jump-to-peer), `r` revives stopped supervised peers (resuming saved session), `f` toggles scope (`this project` / `all projects`), `q` opens the local inbound queue (`Space` multi-select `x` kill), `Space` multi-selects for `m` message / `r` revive / `x` kill, `X` kills all supervised peers in scope, `Enter` drills into peer workload. Plain text when headless. |
+| `/coms` | Zero-arg fullscreen P2P peers overlay: `1` list / `2` activity (`f` filter, `/` search, `Space` follow, `Enter` jump-to-peer), `r` revives stopped supervised peers (resuming saved session), `f` toggles scope (`this project` / `all projects`), `q` opens the local inbound queue (`Space` multi-select `x` kill), `Space` multi-selects for `m` message / `r` revive / `x` kill, `X` kills all supervised peers in scope, `Enter` drills into peer workload. Plain text when headless. |
 
 ## Related Pages
 

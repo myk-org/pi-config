@@ -18,8 +18,7 @@ it("preserves the shared overlay's default empty-list return", async () => {
  const notifications: string[] = [];
  const listSpec: OverlayListSpec<string, { id: string }> = {
   title: "Jobs",
-  countLabel: () => "",
-  borderTitle: () => "",
+  summary: () => "",
   listItems: () => [],
   rowParts: () => ({ glyph: "", title: "", idLabel: "", rightParts: [] }),
  };

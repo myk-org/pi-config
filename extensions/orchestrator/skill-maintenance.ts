@@ -15,6 +15,7 @@ import path from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createLogger } from "../shared/logger.js";
+import { stateMark } from "../shared/tui-frame.js";
 import {
   type DecisionCallContext,
   type DecisionCallOptions,
@@ -603,19 +604,15 @@ export async function openAdoptSkillOverlay(
       initialNotice: noticeForOpen,
       listSpec: {
         title: "Adopt skills",
-        countLabel: (items) => `${items.length} skill${items.length === 1 ? "" : "s"}`,
-        borderTitle: (items) => {
-          const maintained = items.filter((s) => s.maintained).length;
-          return `skills · ${maintained} maintained / ${items.length}`;
-        },
-        footerHints: "↑↓/jk navigate · Space select · a/Enter adopt · Esc close",
+        summary: (items) => `${items.filter((s) => s.maintained).length} of ${items.length} maintained`,
+        footerHints: "Enter adopt · Space select · Esc close",
         listItems: () => deps.listSkills(),
         rowParts: (item, theme: Theme) => ({
-          glyph: item.maintained ? theme.fg("success", "✔") : theme.fg("warning", "○"),
+          glyph: item.maintained ? stateMark(theme, "done") : stateMark(theme, "waiting"),
           title: item.name,
           idLabel: theme.fg("dim", item.scope),
           rightParts: [
-            item.maintained ? theme.fg("success", "maintained") : theme.fg("warning", "unmarked"),
+            item.maintained ? theme.fg("success", "maintained") : theme.fg("muted", "not adopted"),
           ],
         }),
         selectable: true,

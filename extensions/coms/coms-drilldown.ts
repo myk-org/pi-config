@@ -330,16 +330,6 @@ export function buildPeerInfoRow(peer: PeerInfoSource): DrilldownRow {
   };
 }
 
-/** The section list's count label. `peer info` is a row, not a section, so counting the rows
- *  would inflate the number (an idle peer would read `2 sections`). Zero workload sections
- *  returns an EMPTY label: the info row already fills the list and the status row already says
- *  why there is nothing else, so `0 sections` would add noise, not information. */
-export function sectionCountLabel(rows: ReadonlyArray<{ section?: string }>): string {
-  const sections = rows.filter((row) => row.section !== undefined).length;
-  log.debug("section_count_label", { rows: rows.length, sections });
-  return sections === 0 ? "" : `${sections} section${sections === 1 ? "" : "s"}`;
-}
-
 /** One item is one Enter step, not two: a section holding exactly one entry opens that entry's
  *  detail directly, because a one-row list exists only to be pressed again. Applied uniformly —
  *  `peer info` is just a section with one item, not a special case. */

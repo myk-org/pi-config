@@ -416,8 +416,7 @@ describe("Part 2 — Hover tooltips across ALL 4 fullscreen overlays", () => {
       { matches: () => false } as any,
       {
         title: "Tasks",
-        countLabel: (items) => `${items.length} tasks`,
-        borderTitle: () => "tasks",
+        summary: () => "tasks",
         listItems: () => [blocker, task],
         rowParts: (t) => ({ glyph: "●", title: t.subject, idLabel: "", rightParts: [] }),
         rowTooltip: (t, theme) => buildTaskRowTooltip(t, (id) => byId.get(id), theme),
@@ -427,14 +426,14 @@ describe("Part 2 — Hover tooltips across ALL 4 fullscreen overlays", () => {
     );
 
     dash.render(100);
-    // Row 0 is at y = 2, Row 1 (`task`) is at y = 3
-    const hit = dash.handleMouse(mouse({ x: 10, y: 3, screenX: 10, screenY: 3, width: 100, height: 24 }));
+    // Row 0 is at y = 1, row 1 (`task`) at y = 2
+    const hit = dash.handleMouse(mouse({ x: 10, y: 2, screenX: 10, screenY: 2, width: 100, height: 24 }));
     assert.equal(hit?.handled, true);
     const text = fake.latestOverlayText();
-    assert.ok(text.includes("Task #2"));
+    assert.ok(text.includes("Implement full tooltip preview"));
     assert.ok(text.includes("Detailed acceptance criteria"));
     assert.ok(text.includes("#1"));
-    assert.ok(text.includes("maintainer"));
+    assert.match(text, /For +you/);
     assert.ok(text.includes("Verified live in interactive terminal"));
 
     // Completed dependencies are NOT shown as active blockers
@@ -445,7 +444,7 @@ describe("Part 2 — Hover tooltips across ALL 4 fullscreen overlays", () => {
     };
     const resolvedById = new Map<string, Task>([...byId, ["3", resolvedTask]]);
     const resolvedTip = buildTaskRowTooltip(resolvedTask, (id) => resolvedById.get(id), mockTheme);
-    assert.ok(!resolvedTip.lines.join("\n").includes("Blocked by:"));
+    assert.ok(!resolvedTip.lines.join("\n").includes("Waits for"));
 
     // Hovering header (y = 0) dismisses hover tooltip
     dash.handleMouse(mouse({ x: 10, y: 0, screenX: 10, screenY: 0, width: 100, height: 24 }));
@@ -481,8 +480,7 @@ describe("Part 2 — Hover tooltips across ALL 4 fullscreen overlays", () => {
       { matches: () => false } as any,
       {
         title: "Coms peers",
-        countLabel: () => "1 peer",
-        borderTitle: () => "peers",
+        summary: () => "peers",
         listItems: () => [peer],
         rowParts: (r) => ({ glyph: "◆", title: r.name, idLabel: r.project, rightParts: [] }),
         rowTooltip: (r, theme) => buildComsPeerRowTooltip(r, () => 4, theme),
@@ -492,15 +490,15 @@ describe("Part 2 — Hover tooltips across ALL 4 fullscreen overlays", () => {
     );
 
     dash.render(100);
-    dash.handleMouse(mouse({ x: 12, y: 2, screenX: 12, screenY: 2, width: 100, height: 24 }));
+    dash.handleMouse(mouse({ x: 12, y: 1, screenX: 12, screenY: 1, width: 100, height: 24 }));
     const text = fake.latestOverlayText();
     assert.ok(text.includes("peer-1614"));
     assert.ok(text.includes("Implement unified TUI hover tooltips"));
     assert.ok(text.includes("/workspace/feat-1614"));
     assert.ok(text.includes("pi-peer-pi-config-1614"));
-    assert.ok(text.includes("queue: 3"));
-    assert.ok(text.includes("ctx: 48%"));
-    assert.ok(text.includes("pid: 9876"));
+    assert.ok(text.includes("3 messages"));
+    assert.ok(text.includes("48% used"));
+    assert.ok(text.includes("9876"));
 
     dash.dispose();
   });
@@ -525,8 +523,7 @@ describe("Part 2 — Hover tooltips across ALL 4 fullscreen overlays", () => {
       { matches: () => false } as any,
       {
         title: "Async agents",
-        countLabel: () => "1 job",
-        borderTitle: () => "jobs",
+        summary: () => "jobs",
         listItems: () => [job],
         rowParts: (j) => ({ glyph: "■", title: j.name, idLabel: j.id, rightParts: [] }),
         rowTooltip: (j, theme) => buildAsyncJobRowTooltip(j, (ms) => `${Math.round(ms / 1000)}s`, theme),
@@ -536,7 +533,7 @@ describe("Part 2 — Hover tooltips across ALL 4 fullscreen overlays", () => {
     );
 
     dash.render(100);
-    dash.handleMouse(mouse({ x: 15, y: 2, screenX: 15, screenY: 2, width: 100, height: 24 }));
+    dash.handleMouse(mouse({ x: 15, y: 1, screenX: 15, screenY: 1, width: 100, height: 24 }));
     const text = fake.latestOverlayText();
     assert.ok(text.includes("typecheck-and-tooltip-audit"));
     assert.ok(text.includes("Run full TypeScript audit"));
