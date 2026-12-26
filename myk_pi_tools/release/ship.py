@@ -42,6 +42,7 @@ SETTLE_SECONDS = 120
 # A new pull request without any check may only be waiting for its first one to start.
 FIRST_CHECK_GRACE_SECONDS = 60
 COMMIT_TIMEOUT_SECONDS = 3600
+FAILED_BUCKETS = ("fail", "cancel")
 
 _TAG_RE = re.compile(r"^(?:(?P<name>[A-Za-z0-9._-]+)@|v)?(?P<version>\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$")
 
@@ -212,7 +213,7 @@ def next_step(view: dict[str, object], checks: list[dict[str, str]], *, required
     if view["state"] == "CLOSED":
         return "fail: it was closed"
     status = view["mergeStateStatus"]
-    failed = [c["name"] for c in checks if c["bucket"] in ("fail", "cancel")]
+    failed = [c["name"] for c in checks if c["bucket"] in FAILED_BUCKETS]
     # Blocked without a required check: the required one did not report yet, so the failed one is optional.
     if failed and (required or status != "BLOCKED"):
         pending = [c["name"] for c in checks if c["bucket"] == "pending"]
@@ -250,7 +251,9 @@ def wait_and_merge(root: Path, pr: int) -> str:
     started = time.monotonic()
     blocked_since: float | None = None
     failed_since: float | None = None
-    unsettled_at: float | None = None
+    # The checks that failed while others still ran, and when the last of the others was seen finished.
+    early_failures: set[str] = set()
+    settled_at: float | None = None
     updated = False
     while time.monotonic() - started < MAX_WAIT_SECONDS:
         view = json.loads(_gh(root, "pr", "view", str(pr), "--json", "state,mergeStateStatus,mergeCommit"))
@@ -261,16 +264,21 @@ def wait_and_merge(root: Path, pr: int) -> str:
         log.debug("pull request #%s: %s", pr, step)
         if step == "done":
             return str(view["mergeCommit"]["oid"])
-        if step.startswith("fail: checks") and unsettled_at and time.monotonic() - unsettled_at < SETTLE_SECONDS:
-            step = "wait"
+        failed = {c["name"] for c in checks if c["bucket"] in FAILED_BUCKETS}
+        if step.startswith("unsettled: "):
+            early_failures, settled_at = failed, None
+        elif failed and failed <= early_failures:
+            settled_at = settled_at or time.monotonic()
+            if time.monotonic() - settled_at < SETTLE_SECONDS:
+                step = "wait"
+        else:
+            early_failures = set()
         if step.startswith("fail: "):
             raise ShipError(f"pull request #{pr} was not merged: {step.removeprefix('fail: ')}")
-        if step.startswith("unsettled: "):
-            unsettled_at = time.monotonic()
         if not step.startswith("unsettled: "):
             failed_since = None
         elif failed_since is None:
-            failed_since = unsettled_at
+            failed_since = time.monotonic()
             log.warning("pull request #%s: %s; waiting", pr, step.removeprefix("unsettled: "))
         elif time.monotonic() - failed_since >= FAILED_GRACE_SECONDS:
             raise ShipError(f"pull request #{pr} was not merged: {step.removeprefix('unsettled: ')}")
