@@ -23,6 +23,7 @@ import {
   parseBindAddress,
   resolveReachableUrl,
 } from "../extensions/shared/lan-host.ts";
+import { RUNNING_VERSION } from "../extensions/shared/daemon-version.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { serveUi } from "./serve-ui.ts";
 
@@ -301,6 +302,7 @@ export function createDaemonServer(opts: DaemonServerOptions) {
       res.end(JSON.stringify({
         status: startupError ? "degraded" : "ok",
         ...(startupError ? { startupError } : {}),
+        version: RUNNING_VERSION,
         port: actualPort, bind: listenAddress, sessions: piClients.size, browsers: browserClients.size, uptime: process.uptime(),
       }));
       return;

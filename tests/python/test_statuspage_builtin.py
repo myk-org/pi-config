@@ -491,6 +491,7 @@ def test_statuspage_server_health_security_and_hub_registration(tmp_path: Path) 
         assert resp.status == 200
         assert body["status"] == "ok"
         assert body["service"] == "statuspage"
+        assert body["version"] == json.loads((REPO_ROOT / "package.json").read_text())["version"]
         assert body["port"] == port
         assert body["hub"] is True
 

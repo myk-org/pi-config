@@ -1744,6 +1744,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
           running: Boolean(client?.isConnected()),
           connected: Boolean(client?.isConnected()),
           port: remoteHub.port,
+          remote: true,
           text,
         };
       }
