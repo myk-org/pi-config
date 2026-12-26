@@ -1249,7 +1249,7 @@ export function registerSubagentTool(
     const { killed, errors } = killAsyncAgent(params.asyncKill, "orchestrator");
     log.info("subagent_async_kill", { target: params.asyncKill, origin: "orchestrator", killed: killed.length });
     const lines: string[] = [];
-    if (killed.length > 0) lines.push(`Killed: ${killed.join(", ")}`);
+    if (killed.length > 0) lines.push(`Killed: ${killed.join(", ")}. Partial output is added to the session; no further turn comes for it.`);
     if (errors.length > 0) lines.push(errors.join("\n"));
     return {
       content: [{ type: "text" as const, text: lines.join("\n") || "No action taken." }],
@@ -1399,7 +1399,7 @@ export function registerSubagentTool(
     const first = spawnStep(0, "");
     if (first.error) return fail(`Async chain step 1 (${steps[0].agent}) failed to spawn: ${first.error}`);
     const modelInfo = first.model ? ` (${first.model})` : "";
-    const text = `Async chain started: ${stepName(0)} [${first.id}]${modelInfo}\n${total} step(s) run in sequence — each step receives the previous step's output as {previous}.\nA failed step stops the chain and is named in its result.\nUse /async to check progress.`;
+    const text = `Async chain started: ${stepName(0)} [${first.id}]${modelInfo}\n${total} step(s) run in sequence — each step receives the previous step's output as {previous}.\nA failed step stops the chain and is named in its result.\nYou get a turn after the last step or a failure; results between are only added to the session.\nUse /async to check progress.`;
     return {
       content: [{ type: "text" as const, text }],
       details: mkd("chain")([]),

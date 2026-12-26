@@ -1416,6 +1416,7 @@ export function registerAsyncAgents(
     noIngestedResult: boolean;
     fireHook: boolean;
     withholdChainHook: boolean;
+    quiet: boolean;
   }
 
   /** Deliver finished job results with bounded sibling-completion coalescing (#1686).
@@ -1453,6 +1454,17 @@ export function registerAsyncAgents(
       }
     }
     return false;
+  }
+
+  /** A result the parent can do nothing about yet: a finished chain step whose next step starts
+   *  by itself, or a job the parent stopped itself. It goes into the session without a turn. */
+  function needsNoTurn(entry: Omit<CoalescedDeliveryEntry, "quiet" | "content">): boolean {
+    const { job, details } = entry;
+    if (entry.isLate || entry.noIngestedResult || details.warning) return false;
+    if (job.killOrigin) return job.killOrigin === "orchestrator";
+    if (job.status !== "complete" || !entry.fireHook || !job.onComplete) return false;
+    const chain = readChainState(job.workerDir);
+    return chain !== null && chain.index + 1 < chain.steps.length;
   }
 
   function buildCombinedAsyncResultDetails(entries: readonly CoalescedDeliveryEntry[]): AsyncAgentResultDetails {
@@ -1563,7 +1575,7 @@ export function registerAsyncAgents(
         content,
         display: true,
         details,
-      }, { triggerTurn: true, deliverAs: "followUp" });
+      }, { triggerTurn: !batch.every((entry) => entry.quiet), deliverAs: "followUp" });
     } catch (e: any) {
       log.error(`deliver: sendMessage failed for ${batch.map((b) => b.job.id).join(", ")}: ${e?.message}`);
       // delivered stays false — the reconciliation sweep retries on the next poll
@@ -1765,15 +1777,8 @@ export function registerAsyncAgents(
             ...(isLate ? { late: true } : {}),
             ...(warning ? { warning } : {}),
           };
-          pendingCoalesce.set(job.id, {
-            job,
-            content,
-            details,
-            isLate,
-            noIngestedResult,
-            fireHook,
-            withholdChainHook,
-          });
+          const entry = { job, details, isLate, noIngestedResult, fireHook, withholdChainHook };
+          pendingCoalesce.set(job.id, { ...entry, content, quiet: needsNoTurn(entry) });
           if (coalesceWindowMs > 0 && hasActiveSiblings(job.id)) {
             scheduleCoalesceFlush();
             log.debug("deliver_coalesce_buffered", {

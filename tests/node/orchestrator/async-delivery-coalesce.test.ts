@@ -134,6 +134,39 @@ describe("async delivery sibling-completion coalescing (#1686)", () => {
     } finally { h.restore(); }
   });
 
+  it("starts no turn for a finished middle chain step or a job the parent stopped itself, and one for everything else", () => {
+    const h = createHarness({ coalesceWindowMs: 0 });
+    try {
+      const steps = ["worker-1", "worker-2"].map((agent) => ({ agent, task: "t" }));
+      const hooks: string[] = [];
+      const step = (index: number) => h.spawn(`worker-${index + 1}`, { onComplete: (r) => hooks.push(r.text), chain: { steps, index, previous: "" } });
+      const turns = () => h.sent.map((s) => s.options?.triggerTurn);
+
+      h.writeResult(step(0).id, "worker-1", "first");
+      assert.match(h.sent[0].message.content, /first/);
+      assert.deepEqual(hooks, ["first"]);
+      h.writeResult(step(1).id, "worker-2", "last");
+      h.writeResult(step(0).id, "worker-1", "broken", { success: false });
+      h.writeResult(h.spawn("worker-solo").id, "worker-solo", "solo");
+      h.api.killAsyncAgent(h.spawn("worker-x").id, "orchestrator");
+      h.api.killAsyncAgent(h.spawn("worker-y").id, "user");
+      assert.deepEqual(turns(), [false, true, true, true, false, true]);
+    } finally { h.restore(); }
+  });
+
+  it("starts a turn when a quiet result travels with one that needs it", () => {
+    const h = createHarness({ coalesceWindowMs: 30_000 });
+    try {
+      const steps = ["worker-1", "worker-2"].map((agent) => ({ agent, task: "t" }));
+      const middle = h.spawn("worker-1", { onComplete: () => {}, chain: { steps, index: 0, previous: "" } });
+      const solo = h.spawn("worker-solo");
+      h.writeResult(middle.id, "worker-1", "first");
+      h.writeResult(solo.id, "worker-solo", "solo");
+      assert.equal(h.sent.length, 1);
+      assert.equal(h.sent[0].options?.triggerTurn, true);
+    } finally { h.restore(); }
+  });
+
   it("runs the finish step of a background command once, also when its first delivery fails", () => {
     const runs: Array<{ command: string; failed: boolean }> = [];
     const h = createHarness({ coalesceWindowMs: 0, onCommandFinished: ({ command, failed }) => { runs.push({ command, failed }); return "rule note"; } });
