@@ -1,5 +1,31 @@
 # Changelog
 
+## [8.18.0] - 2026-12-26
+
+- **Ctrl+B Moves Work To The Background** — Press it while a command or agent runs: the turn ends, the
+  work goes on, and its result comes back by itself. Also as `/background`; `background_key` sets
+  another key (#2307).
+- **Codex Models Of A ChatGPT Plan** — `codex-acp/<model>` uses your own signed-in `codex`. Pi's
+  prompt, tools and skills stay in charge; without `codex` nothing changes (#2292). The limits of the
+  plan are shown in the status line and in PiDash (#2297).
+- **Continue After A Plan Limit** — With `auto_resume_after_limit` a session goes on with your backup
+  models and returns to the main model after the reset, or waits and continues. Off by default (#2299).
+- **One Clear Look** — `/tasks`, `/async`, `/coms`, `/cron`, `/worktree`, skills and the status line
+  (#2295), and settings and `/qa` (#2303) share one layout.
+- **One Skill For Skills** — `skill-builder` creates new skills and improves existing ones (#2294).
+- **Remote Sessions In Discord** — Channel, header card and `/status` name the other machine (#2305).
+- **Git Without Extra Agents** — `git-expert` and `github-expert` are gone; the orchestrator runs `git`
+  and `gh` itself. The git settings are still applied by code (#2285).
+- **Fewer Agents For Small Jobs** — Many small jobs of the same kind are done one after another instead
+  of with one agent each (#2308).
+- **Peers Wait For Their Image** — A peer requested while the Podman image is built starts by itself,
+  and the agent is told when that fails (#2306).
+- **Pi's Own Folders** — `outside_cwd_access` no longer blocks global skills, agents, prompts and logs
+  (#2293).
+- **Servers After An Update** — The hub, PiDash, PiDiff and the Status Page restart when they still run
+  old code (#2287).
+- **Backup Models** — Failover also works when a session writes something after the failed answer (#2299).
+
 ## [8.17.1] - 2026-12-26
 
 - **PiDiff Loads Less** — The background script of the diff page is 41 KB instead of 12 MB. A
