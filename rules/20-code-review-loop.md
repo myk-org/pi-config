@@ -34,9 +34,10 @@ incomplete, or the explanation is wrong, and say why in the description.
 
 - `tests_passed` comes from the exit code of a test command (`pytest`, `npm test`, `node --test`, `tox`, `pre-commit`, `go test`, `vitest`, `jest`, …).
   That an agent finished does not set it, and an edit of a tracked file resets it.
-- **Did a test fail before your change too?** Run only the failing tests on the last commit, in a folder of its own, and remove it afterwards:
-  `git worktree add --detach .worktrees/baseline HEAD`, `cd` there, run them, `git worktree remove --force .worktrees/baseline`.
-  Never reset or clean the working tree for this. A test that fails there as well is not caused by your change: say so in the report.
+- **Did a test fail before your change too?** Run only the failing tests on the last commit, in a folder of its own. Three separate calls from the
+  project folder: `git worktree add --detach .worktrees/baseline HEAD`, then `cd .worktrees/baseline && <the failing tests>`, then
+  `git worktree remove --force .worktrees/baseline`. Never reset or clean the working tree for this. A new worktree has no installed dependencies or
+  build output: link them or install them there first. A failure is old only if the same assertion fails; a missing module or file proves nothing.
 - Branches `chore/bump-version-<version>` and edits of ignored files need no review.
 
 ### Staged Review Mode (autorabbit, autoqodo)

@@ -9848,19 +9848,20 @@ const HEREDOC_RE =
 /** The quotes, groups and substitutions that are open at the end of `text`, the innermost last. */
 function openContexts(text: string): string[] {
   const open: string[] = [];
+  let escaped = -2;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!;
     const top = open.at(-1);
     if (top === "'") {
       if (ch === "'") open.pop();
-    } else if (ch === "\\") i++;
+    } else if (ch === "\\") escaped = ++i;
     else if (ch === top || (ch === ")" && top === "(") || (ch === "'" && top === "$'")) open.pop();
     else if (top === "$'") continue;
     else if (ch === "`" || (ch === "(" && (top !== '"' || text[i - 1] === "$"))) open.push(ch);
     else if (top === '"') continue;
     else if (ch === "'" && text[i - 1] === "$") open.push("$'");
     else if (ch === "'" || ch === '"') open.push(ch);
-    else if (ch === "#" && /^$|\s|[;&|(]/.test(text[i - 1] ?? "")) {
+    else if (ch === "#" && escaped !== i - 1 && /^$|\s|[;&|(]/.test(text[i - 1] ?? "")) {
       const end = text.indexOf("\n", i);
       if (end === -1) break;
       i = end - 1;

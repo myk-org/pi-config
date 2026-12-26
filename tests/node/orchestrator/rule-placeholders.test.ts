@@ -802,7 +802,7 @@ describe("assembleRuleText", () => {
 		assert.match(on, /All 6 MUST be invoked/);
 		assert.match(on, /MUST loop until clean or the max cycle cap is reached/);
 		assert.match(on, /tests_passed: true/);
-		assert.match(on, /Never reset or clean the working tree/);
+		assert.doesNotMatch(on, /git (?:reset|clean|checkout|stash)\b/);
 		assert.match(on, /Staged Review Mode/);
 	});
 
