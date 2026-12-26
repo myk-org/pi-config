@@ -68,6 +68,7 @@ describe("runsOwnSkillScript", () => {
     assert.equal(await asks(`${call} 2>&1`), false);
     assert.equal(await asks("bash .pi/skills/theirs/run.sh"), true);
     assert.equal(await asks(`${call}; rm -rf /srv/data`), true);
+    assert.equal(await asks(`${call}; echo x > .git/hooks/pre-commit`), true);
     assert.equal(await asks("echo wipe-target --all"), true);
   });
 });

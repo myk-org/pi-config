@@ -13048,13 +13048,14 @@ export async function handleDecisionFlaggedDangerousBash(opts: {
   // If so, reuse the full statement-level allowlist / Podman sandbox / `.pi/tmp` / interactive flow
   // and annotate any block reason with decision-model attribution.
   const statements = splitBashStatementsForClassification(opts.command, { includeSubstitutions: true });
-  const staticMatched = statements.some(
+  // The model has nothing to add about a script the user owns when the rest of the command only reads.
+  const others = statements.filter((stmt) => !isOwnSkillScript(stmt, opts.command, opts.cwd));
+  const onlyReads = (stmt: string) => isReadOnlyStatement(stmt) && !/[<>]/.test(normalizeDangerousStatement(stmt));
+  if (others.length < statements.length && others.every(onlyReads)) return undefined;
+  const staticMatched = others.some(
     (stmt) =>
       !isReadOnlyStatement(stmt) && !isLiteralGitCommit(stmt) && !isNoexecSyntaxCheck(stmt) && DANGEROUS.some((p) => p.test(stmt)),
   );
-  // The model has nothing to add about a script the user owns when the rest of the command only reads.
-  const others = statements.filter((stmt) => !isOwnSkillScript(stmt, opts.command, opts.cwd));
-  if (others.length < statements.length && others.every(isReadOnlyStatement)) return undefined;
   const denyAttr = formatDecisionModelAttribution(opts.provider, opts.model, "denied:dangerous_command");
   const askAttr = formatDecisionModelAttribution(opts.provider, opts.model, "ask:dangerous_command");
 
