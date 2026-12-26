@@ -9,7 +9,7 @@
  * 5. Receive prompts from the daemon (browser → daemon → here → pi)
  */
 
-import { execFile } from "node:child_process";
+import { execFile, type ExecFileOptions } from "node:child_process";
 import * as crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
@@ -494,13 +494,27 @@ export function shouldPublishPeriodicGitStatus(opts: {
   return !gitStatusEqual(opts.lastGitStatus, opts.nextGitStatus);
 }
 
-export async function getGitStatus(cwd: string): Promise<GitStatus> {
+const lastReadGitStatus = new Map<string, GitStatus>();
+
+/** A `git status` that takes too long says nothing about the checkout, so the last known status stays. */
+export async function getGitStatus(
+  cwd: string,
+  exec: (file: string, args: string[], options: ExecFileOptions) => Promise<{ stdout: string | Buffer }> = execFileAsync,
+): Promise<GitStatus> {
+  const empty: GitStatus = { branch: "", dirty: false, changes: 0 };
   try {
-    const { stdout } = await execFileAsync("git", ["--no-optional-locks", "status", "--porcelain=v1", "-b"], {
+    const { stdout } = await exec("git", ["--no-optional-locks", "status", "--porcelain=v1", "-b"], {
       cwd, encoding: "utf-8", timeout: 3000,
     });
-    return parseGitStatusPorcelainB(stdout);
-  } catch { return { branch: "", dirty: false, changes: 0 }; }
+    const status = parseGitStatusPorcelainB(String(stdout));
+    if (!lastReadGitStatus.has(cwd) && lastReadGitStatus.size >= SHARED_GIT_STATUS_CACHE_MAX) lastReadGitStatus.clear();
+    lastReadGitStatus.set(cwd, status);
+    return status;
+  } catch (error) {
+    if ((error as { killed?: unknown }).killed !== true) return empty;
+    log.debug("git_status_timeout", { cwd });
+    return lastReadGitStatus.get(cwd) ?? empty;
+  }
 }
 
 function isContainer(): boolean {
@@ -2821,7 +2835,6 @@ export function registerPidash(
         const bind = getPidashBind(ctx);
         return buildDaemonQrTooltip({
           service: "pi-dash",
-          settingKey: "pidash_bind",
           port,
           bind,
           termRows,

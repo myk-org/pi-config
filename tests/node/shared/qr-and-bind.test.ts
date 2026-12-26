@@ -655,13 +655,13 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
       const comsSpan = spans.find((s) => s.key === "coms")!;
 
       setSlotTooltip("pidiff", () =>
-        buildDaemonQrTooltip({ service: "pi-diff", settingKey: "pidiff_bind", port: 19290, bind: "127.0.0.1", interfaces: fakeIfaces }),
+        buildDaemonQrTooltip({ service: "pi-diff", port: 19290, bind: "127.0.0.1", interfaces: fakeIfaces }),
       );
       setSlotTooltip("pidash", () =>
-        buildDaemonQrTooltip({ service: "pi-dash", settingKey: "pidash_bind", port: 19190, bind: "0.0.0.0", interfaces: fakeIfaces }),
+        buildDaemonQrTooltip({ service: "pi-dash", port: 19190, bind: "0.0.0.0", interfaces: fakeIfaces }),
       );
       setSlotTooltip("status", () =>
-        buildDaemonQrTooltip({ service: "status", settingKey: "statuspage_bind", port: 47145, bind: "100.64.2.3", path: "/?repo=pi-config", interfaces: fakeIfaces }),
+        buildDaemonQrTooltip({ service: "status", port: 47145, bind: "100.64.2.3", path: "/?repo=pi-config", interfaces: fakeIfaces }),
       );
       setSlotTooltip("coms" as any, () => ({ title: "NO", lines: ["NO"] }));
 
@@ -774,7 +774,6 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
 
       const tip = buildDaemonQrTooltip({
         service: "pi-dash",
-        settingKey: "pidash_bind",
         port: 19190,
         bind: "0.0.0.0",
         interfaces: fakeIfaces,
@@ -806,7 +805,6 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
 
       const tip = buildDaemonQrTooltip({
         service: "pi-dash",
-        settingKey: "pidash_bind",
         port: 19190,
         bind: "0.0.0.0",
         interfaces: fakeIfaces,
@@ -836,7 +834,6 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
       // Small terminal (26x12) where 16x8 inline image fits even though 31x16 Unicode QR does not
       const tip = buildDaemonQrTooltip({
         service: "pi-dash",
-        settingKey: "pidash_bind",
         port: 19190,
         bind: "0.0.0.0",
         interfaces: fakeIfaces,
@@ -856,7 +853,6 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
       // Tiny terminal (14x7) too small even for 16x8 image falls back to URL notice without image
       const tinyTip = buildDaemonQrTooltip({
         service: "pi-dash",
-        settingKey: "pidash_bind",
         port: 19190,
         bind: "0.0.0.0",
         interfaces: fakeIfaces,
@@ -883,7 +879,6 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
       // Controller reserves up to 4 rows (top/bottom border + pinned footer + margin); +3 must fall back
       const tightTip = buildDaemonQrTooltip({
         service: "pi-dash",
-        settingKey: "pidash_bind",
         port: 19190,
         bind: "0.0.0.0",
         interfaces: fakeIfaces,
@@ -899,7 +894,6 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
       // Exactly qrLines.length + 4 rows fits safely in both unpinned and click-pinned views
       const exactFitTip = buildDaemonQrTooltip({
         service: "pi-dash",
-        settingKey: "pidash_bind",
         port: 19190,
         bind: "0.0.0.0",
         interfaces: fakeIfaces,
@@ -919,7 +913,6 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
       const longPath = "/?repo=" + "a".repeat(90);
       const shortTip = buildDaemonQrTooltip({
         service: "status",
-        settingKey: "statuspage_bind",
         port: 47145,
         bind: "100.64.2.3",
         path: longPath,
@@ -935,7 +928,6 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
 
       const narrowTip = buildDaemonQrTooltip({
         service: "status",
-        settingKey: "statuspage_bind",
         port: 47145,
         bind: "100.64.2.3",
         path: longPath,
@@ -1272,7 +1264,7 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
       await waitFor(() => statuses.get("9-pidash")?.includes(":19491"));
 
       const expectedUrl = resolveReachableUrl({ bind: "0.0.0.0", port: 19491 }).url;
-      const qrTip = buildDaemonQrTooltip({ service: "pi-dash", settingKey: "pidash_bind", port: 19491, bind: "0.0.0.0" });
+      const qrTip = buildDaemonQrTooltip({ service: "pi-dash", port: 19491, bind: "0.0.0.0" });
       assert.deepEqual(qrTip.lines, renderQrUnicodeLines(expectedUrl, { quietZone: 1, ansi: true }));
       assert.equal(qrTip.image?.base64, renderQrPng(expectedUrl, { quietZone: 2, moduleSize: 6 })?.base64);
       assert.ok((statuses.get("9-pidash") ?? "").includes(expectedUrl));
@@ -1311,7 +1303,7 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
       await waitFor(() => statuses.get("8-diff")?.includes(":19556"));
 
       const expectedUrl = resolveReachableUrl({ bind: "0.0.0.0", port: 19556 }).url;
-      const qrTip = buildDaemonQrTooltip({ service: "pi-diff", settingKey: "pidiff_bind", port: 19556, bind: "0.0.0.0" });
+      const qrTip = buildDaemonQrTooltip({ service: "pi-diff", port: 19556, bind: "0.0.0.0" });
       assert.deepEqual(qrTip.lines, renderQrUnicodeLines(expectedUrl, { quietZone: 1, ansi: true }));
       assert.equal(qrTip.image?.base64, renderQrPng(expectedUrl, { quietZone: 2, moduleSize: 6 })?.base64);
       assert.ok((statuses.get("8-diff") ?? "").includes(expectedUrl));
@@ -1357,7 +1349,6 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
       const expectedUrl = resolveReachableUrl({ bind: "0.0.0.0", port: 47334, path: "/?repo=demo" }).url;
       const qrTip = buildDaemonQrTooltip({
         service: "status",
-        settingKey: "statuspage_bind",
         port: 47334,
         bind: "0.0.0.0",
         path: "/?repo=demo",
@@ -1454,7 +1445,6 @@ describe("cross-extension Symbol.for singleton sharing (isolated module graphs)"
     modPidash.setSlotTooltip("pidash", () =>
       modPidash.buildDaemonQrTooltip({
         service: "pi-dash",
-        settingKey: "pidash_bind",
         port: 19190,
         bind: "127.0.0.1",
       }),

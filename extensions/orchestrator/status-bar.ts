@@ -127,8 +127,6 @@ function normalizeFooterTooltipSlot(slot: FooterTooltipSlotInput): FooterTooltip
 export interface DaemonQrTooltipOptions {
   /** Human-readable service title (e.g. `"pi-dash"`, `"pi-diff"`, `"status"`). */
   service: string;
-  /** Settings key for remote bind hint (e.g. `"pidash_bind"`, `"pidiff_bind"`, `"statuspage_bind"`). */
-  settingKey: "pidash_bind" | "pidiff_bind" | "statuspage_bind";
   port: number;
   bind?: string | null;
   path?: string;
@@ -160,7 +158,7 @@ export function buildDaemonQrTooltip(opts: DaemonQrTooltipOptions): TooltipConte
   const termCols = typeof opts.termCols === "number" && opts.termCols > 0 ? Math.floor(opts.termCols) : undefined;
   const imageProto = getCapabilities().images;
   const useCache = opts.interfaces === undefined;
-  const cacheKey = `v${QR_TOOLTIP_CACHE_VERSION}|${opts.service}|${opts.settingKey}|${opts.port}|${bindStr}|${pathStr}|${termRows ?? "auto"}|${termCols ?? "auto"}|${imageProto ?? "none"}`;
+  const cacheKey = `v${QR_TOOLTIP_CACHE_VERSION}|${opts.service}|${opts.port}|${bindStr}|${pathStr}|${termRows ?? "auto"}|${termCols ?? "auto"}|${imageProto ?? "none"}`;
   const now = Date.now();
   if (useCache) {
     const cached = qrTooltipCache.get(cacheKey);

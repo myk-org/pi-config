@@ -254,7 +254,6 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
           const bind = getPidiffBind(ctx);
           return buildDaemonQrTooltip({
             service: "pi-diff",
-            settingKey: "pidiff_bind",
             port: portSnapshot,
             bind,
             termRows,
