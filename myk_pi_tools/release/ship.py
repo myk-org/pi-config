@@ -34,6 +34,11 @@ POLL_SECONDS = 20
 MAX_WAIT_SECONDS = 3 * 3600
 # How long a pull request may stay blocked with nothing left to wait for, before the user is asked.
 BLOCKED_GRACE_SECONDS = 300
+# How long a required check may stay failed while others still run. A check that sums up the others, or that asks for
+# an approval, fails first and passes later.
+FAILED_GRACE_SECONDS = 1800
+# After the last of the others finished, such a check needs a moment to run again.
+SETTLE_SECONDS = 120
 # A new pull request without any check may only be waiting for its first one to start.
 FIRST_CHECK_GRACE_SECONDS = 60
 COMMIT_TIMEOUT_SECONDS = 3600
@@ -198,6 +203,8 @@ def open_bump_pr(root: Path, releases: list[Release], target: str, paths: list[s
 def next_step(view: dict[str, object], checks: list[dict[str, str]], *, required: bool) -> str:
     """What to do with a pull request: ``done``, ``merge``, ``update``, ``wait``, ``blocked``, or ``fail: <reason>``.
 
+    ``unsettled: <reason>`` is a failure that may still go away, because other required checks did not finish.
+
     ``required`` is false when no check is known to be required; ``checks`` then has all of them.
     """
     if view["state"] == "MERGED":
@@ -208,7 +215,11 @@ def next_step(view: dict[str, object], checks: list[dict[str, str]], *, required
     failed = [c["name"] for c in checks if c["bucket"] in ("fail", "cancel")]
     # Blocked without a required check: the required one did not report yet, so the failed one is optional.
     if failed and (required or status != "BLOCKED"):
-        return f"fail: checks failed: {', '.join(failed)}"
+        pending = [c["name"] for c in checks if c["bucket"] == "pending"]
+        reason = f"checks failed: {', '.join(failed)}"
+        if required and pending:
+            return f"unsettled: {reason} (not finished: {', '.join(pending)})"
+        return f"fail: {reason}"
     if any(c["bucket"] == "pending" for c in checks):
         return "wait"
     if status == "DIRTY":
@@ -238,6 +249,8 @@ def wait_and_merge(root: Path, pr: int) -> str:
     """Wait for the required checks, merge, and return the merge commit."""
     started = time.monotonic()
     blocked_since: float | None = None
+    failed_since: float | None = None
+    unsettled_at: float | None = None
     updated = False
     while time.monotonic() - started < MAX_WAIT_SECONDS:
         view = json.loads(_gh(root, "pr", "view", str(pr), "--json", "state,mergeStateStatus,mergeCommit"))
@@ -248,8 +261,19 @@ def wait_and_merge(root: Path, pr: int) -> str:
         log.debug("pull request #%s: %s", pr, step)
         if step == "done":
             return str(view["mergeCommit"]["oid"])
+        if step.startswith("fail: checks") and unsettled_at and time.monotonic() - unsettled_at < SETTLE_SECONDS:
+            step = "wait"
         if step.startswith("fail: "):
             raise ShipError(f"pull request #{pr} was not merged: {step.removeprefix('fail: ')}")
+        if step.startswith("unsettled: "):
+            unsettled_at = time.monotonic()
+        if not step.startswith("unsettled: "):
+            failed_since = None
+        elif failed_since is None:
+            failed_since = unsettled_at
+            log.warning("pull request #%s: %s; waiting", pr, step.removeprefix("unsettled: "))
+        elif time.monotonic() - failed_since >= FAILED_GRACE_SECONDS:
+            raise ShipError(f"pull request #{pr} was not merged: {step.removeprefix('unsettled: ')}")
         if step != "blocked":
             blocked_since = None
         elif blocked_since is None:
