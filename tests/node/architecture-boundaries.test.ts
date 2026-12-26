@@ -161,6 +161,14 @@ describe("AST architecture boundary gate (scripts/check-architecture.mjs, #1581)
     assert.match(cli.stderr, /scripts\/pidash-api-extra\.ts:3:.*pidash-api-no-pi-runtime/);
   });
 
+  it("forbids packages that only Pi brings in the scripts that run as a service", () => {
+    const scripts = ["scripts/pidash-server.ts", "scripts/pidiff-server.ts", "scripts/pi-service.ts"];
+    const root = createFixtureRoot(Object.fromEntries(scripts.map((file) => [file, 'import { Type } from "typebox";\nexport const t = Type;\n'])));
+    const cli = runCli(["--root", root]);
+    assert.equal(cli.status, 1);
+    for (const file of scripts) assert.match(cli.stderr, new RegExp(`${file}:1:.*ws-hub-no-pi-runtime`));
+  });
+
   it("forbids transitive runtime @earendil-works/* imports reachable from scripts/pidash-api.ts", () => {
     const root = createFixtureRoot({
       "scripts/pidash-api.ts": 'import { helper } from "./pidash-helper.ts";\nexport const h = helper;\n',
