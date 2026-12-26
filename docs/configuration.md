@@ -372,6 +372,8 @@ export PI_DECISION_MODEL_TIMEOUT_MS=2500
 
 `--model`, `--provider`, `--models` and `--thinking` on the command line win over these settings. A continued session keeps its own model and level, and `/new` keeps the model you are using. While `default_model` is set, choosing a default in Pi's `/model` has no effect on new sessions.
 
+A project settings file that is tracked in Git cannot set `default_provider` and `default_model`, so a cloned repository never chooses where your prompts go.
+
 ```json
 {
   "default_provider": "google",

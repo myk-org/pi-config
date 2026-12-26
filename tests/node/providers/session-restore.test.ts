@@ -143,6 +143,8 @@ describe("session-restore lifecycle (#901 / #1360)", () => {
     assert.deepEqual(await started({ argv: ["node", "pi", "--model", "x", "--thinking", "low"] }), ["pi/pi-default", "off"]);
     const continued = [{ type: "model_change", provider: "pi", modelId: "pi-default" }, { type: "message" }];
     assert.deepEqual(await started({ entries: continued }), ["pi/pi-default", "off"], "a continued session keeps its model");
+    const answered = [{ type: "message", message: { role: "assistant", provider: "used", model: "before" } }];
+    assert.deepEqual(await started({ entries: answered }), ["used/before", "off"], "also when only its answers name the model");
   });
 
   it("skips model restore on /new with selection, --model argv override, fork, and reload (#901)", async () => {

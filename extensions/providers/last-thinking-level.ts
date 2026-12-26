@@ -201,15 +201,19 @@ export type ThinkingRestoreContext = {
   model?: RuntimeModel;
   sessionManager?: {
     getEntries?: () => Array<{ type?: string; customType?: string }>;
-    getBranch?: () => Array<{ type?: string; provider?: string; modelId?: string }>;
+    getBranch?: () => Array<{ type?: string; provider?: string; modelId?: string; message?: { role?: string; provider?: string; model?: string } }>;
   };
 };
 
-/** The model a continued session was using. */
-export function continuedSessionModel(ctx: ThinkingRestoreContext | undefined): { provider: string; id: string } | undefined {
+/** Whether the session has a conversation already, and the model that it was using, if the session names one. */
+export function continuedSession(ctx: ThinkingRestoreContext | undefined): { model?: { provider: string; id: string } } | undefined {
   if (!ctx || !hasSessionThinkingState(ctx)) return undefined;
-  const last = ctx.sessionManager?.getBranch?.().filter((entry) => entry.type === "model_change").pop();
-  return last?.provider && last.modelId ? { provider: last.provider, id: last.modelId } : undefined;
+  for (const entry of (ctx.sessionManager?.getBranch?.() ?? []).slice().reverse()) {
+    if (entry.type === "model_change" && entry.provider && entry.modelId) return { model: { provider: entry.provider, id: entry.modelId } };
+    const { role, provider, model } = entry.message ?? {};
+    if (role === "assistant" && provider && model) return { model: { provider, id: model } };
+  }
+  return {};
 }
 
 export function hasExplicitThinkingArg(argv: string[]): boolean {

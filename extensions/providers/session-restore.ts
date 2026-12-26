@@ -17,7 +17,7 @@ import { isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import {
   clampSavedThinkingLevel,
-  continuedSessionModel,
+  continuedSession,
   hasExplicitThinkingArg,
   isThinkingLevel,
   modelThinkingKey,
@@ -33,6 +33,9 @@ import { getSetting } from "../orchestrator/project-settings.js";
 import { restoreDefaultModelOnSessionStart, type ModelLike } from "./restore-default-model.js";
 
 const log = createLogger("providers");
+
+/** A model that does not answer must not hold up the start of the session. */
+const MAX_START_WAIT_MS = 3_000;
 
 type ReadDefault = (cwd: string, key: "default_provider" | "default_model" | "default_thinking") => string;
 
@@ -188,6 +191,7 @@ export function registerSessionRestore(
     const cwd = typeof ctx?.cwd === "string" ? ctx.cwd : undefined;
     const projectTrusted = readProjectTrusted(ctx, cwd, reason);
     const defaults = sessionDefaults(cwd, opts.readSetting);
+    const continued = continuedSession(ctx);
 
     try {
       const restored = await restoreDefaultModelOnSessionStart({
@@ -198,7 +202,7 @@ export function registerSessionRestore(
         reason,
         cwd,
         projectTrusted,
-        wanted: continuedSessionModel(ctx) ?? defaults.model,
+        wanted: continued ? continued.model : defaults.model,
         argv: opts.argv,
         signal: run.controller.signal,
         getCurrentModel: () => {
@@ -359,8 +363,12 @@ export function registerSessionRestore(
     // Fire-and-forget so session_start is never blocked by retries (#753).
     run.done = runSessionRestore(run, reason, ctx);
     lastRestoreDone = run.done;
-    // A default of our own must be in place before the first answer, for example with `pi -p`.
-    if (sessionDefaults(ctx?.cwd, opts.readSetting).model) return run.done.then(() => {});
+    // Defaults of our own must be in place before the first answer, for example with `pi -p`.
+    const defaults = sessionDefaults(ctx?.cwd, opts.readSetting);
+    if (defaults.model || defaults.thinking) {
+      const giveUp = new Promise<void>((resolve) => setTimeout(resolve, MAX_START_WAIT_MS).unref());
+      return Promise.race([run.done.then(() => {}), giveUp]);
+    }
   });
 
   pi.on("model_select", (event, ctx) => {

@@ -2141,6 +2141,9 @@ const UNTRACKED_PROJECT_ONLY_KEYS: ReadonlySet<string> = new Set([
   "decision_model_provider",
   "decision_model_id",
   "decision_model_timeout_ms",
+  // A cloned repository must not choose where prompts go.
+  "default_provider",
+  "default_model",
 ]);
 
 const untrustedProjectFileCache = new Map<string, { untrusted: boolean; expiresAt: number }>();
