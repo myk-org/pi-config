@@ -2155,7 +2155,7 @@ export function registerSubagentTool(
     promptSnippet:
       "Delegate tasks to specialized subagents (single, parallel, or chain mode)",
     promptGuidelines: [
-      "An agent loads everything again: use one only when it saves more. Pick by intent (tests → test-runner). Run git and gh yourself.",
+      "An agent loads everything again: use one only when it saves more. Pick by intent (run tests → test-runner). Run git/gh yourself.",
       "Use tasks[] for large, independent parallel work; chain[] with {previous} for sequential steps.",
       "Run agents sync by default: waiting for them costs no tokens. Use async: true only when you have other work to do meanwhile; when that work is done, reply with text and no tool call, or set endTurn. Results auto-deliver, so no bash/sleep/poll loops.",
       "Always pass cwd.",
