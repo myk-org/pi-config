@@ -904,9 +904,11 @@ describe("autocomplete helpers (#1843)", () => {
 describe("response formatters (#1843)", () => {
   it("formats MCP server list with status indicators", () => {
     const listText = formatMcpListResponse(
-      { servers: [{ name: "jira", status: "connected", tools: 4 }, { name: "slack", status: "failed", error: "auth expired" }] },
+      { servers: [{ name: "jira", status: "connected", tools: 4 }, { name: "slack", status: "failed", error: "auth expired" }, { name: "docs", status: "disconnected" }] },
       "pi-config",
     );
+    const mark = (name: string) => listText.split("\n").find((line) => line.includes(name))?.trim().slice(0, 4);
+    assert.notEqual(mark("jira"), mark("docs"), "a disconnected server is not shown as OK");
     assert.match(listText, /MCP Servers — pi-config/);
     assert.match(listText, /jira/);
     assert.match(listText, /auth expired/);

@@ -134,7 +134,7 @@ export function McpPanel({ sendCmd, onMessage, notify }: Props) {
         {(servers ?? []).map((s) => {
           const name = nameOf(s);
           const status = statusOf(s);
-          const isOk = /ok|connected|running|authenticated/i.test(status);
+          const isOk = /^(?:ok|connected|running|authenticated)$/i.test(status);
           const errText = s.error ? String(s.error) : "";
           const errExpanded = expandedErrors.has(name);
           return (

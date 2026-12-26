@@ -1017,7 +1017,7 @@ export function buildUsageEmbed(input: UsageEmbedInput): DiscordEmbedPayload {
     }
     return {
       title: truncateLine(`📊 Usage · ${periodLabel}`, DISCORD_EMBED_TITLE_LIMIT),
-      description: `Usage database is not available yet. Start Status Page (\`/statuspage\`) or wait for usage indexing.${ts ? `\nChecked ${ts}` : ""}`,
+      description: `No usage is recorded yet. The usage database appears after the first turn of a session that is connected to \`pi-ws-server\`.${ts ? `\nChecked ${ts}` : ""}`,
       color: DISCORD_EMBED_COLORS.ended,
     };
   }
@@ -1074,7 +1074,7 @@ export function buildUsageEmbed(input: UsageEmbedInput): DiscordEmbedPayload {
           sessions: 1,
           projects: 1,
         };
-        noteLine = `Not yet indexed in usage DB; showing live cumulative session totals.`;
+        noteLine = `Not in the usage database yet; showing live cumulative session totals.`;
       } else {
         return {
           title: truncateLine(`📊 Usage · ${scopeTitle} (${periodLabel})`, DISCORD_EMBED_TITLE_LIMIT),
@@ -1595,7 +1595,7 @@ export function formatMcpListResponse(payload: unknown, sessionName?: string | n
     const lines = p.servers.map((s) => {
       const name = String(s?.name ?? s?.server ?? "?").trim();
       const status = String(s?.status ?? s?.state ?? "unknown").trim();
-      const ok = /ok|connected|running|authenticated/i.test(status);
+      const ok = /^(?:ok|connected|running|authenticated)$/i.test(status);
       const icon = ok ? "✅" : /disabled/i.test(status) ? "⏸️" : "❌";
       const toolsCount = typeof s?.tools === "number"
         ? s.tools
