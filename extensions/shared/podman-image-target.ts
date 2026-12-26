@@ -357,11 +357,12 @@ export function parsePeerImageLines(out: unknown): string[] {
 export async function listCachedPeerImageTagsAsync(
   opts: {
     execFile?: (...args: any[]) => Promise<any>;
+    label?: string;
   } = {},
 ): Promise<string[]> {
   const execFn = opts.execFile ?? execFileAsync;
   try {
-    const out = await execFn("podman", ["images", "--format", "{{.Repository}}:{{.Tag}}", IMAGE_REPO], {
+    const out = await execFn("podman", ["images", "--format", "{{.Repository}}:{{.Tag}}", ...(opts.label ? ["--filter", `label=${opts.label}`, "--filter", `reference=${IMAGE_REPO}`] : [IMAGE_REPO])], {
       encoding: "utf8",
       timeout: 5000,
     });

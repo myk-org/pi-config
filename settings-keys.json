@@ -473,6 +473,13 @@
     "default": true,
     "group": "Provider"
   },
+  "codex_acp_enabled": {
+    "description": "Offer the Codex models of your ChatGPT plan as codex-acp when the codex CLI is installed and signed in",
+    "type": "bool",
+    "env": "PI_CODEX_ACP_ENABLED",
+    "default": true,
+    "group": "Provider"
+  },
   "sidecar_log_level": {
     "description": "Log level for pi-sidecar server",
     "type": "string",

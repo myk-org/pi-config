@@ -19,8 +19,10 @@ import {
   parseHealth,
   registerDaemonCommand,
   registerDaemonManageTool,
+  restartOutdatedDaemons,
   spawnDaemon,
   waitForDaemon,
+  type DaemonAction,
   type DaemonClient,
   type DaemonClientAdapter,
 } from "../../../extensions/shared/daemon-manager.js";
@@ -1201,5 +1203,58 @@ describe("daemon_manage tool (#1384)", () => {
     const { pi, tools } = makeToolPi();
     withSubagentChildEnv("1", () => { registerDaemonManageTool(pi); });
     assert.equal(tools.has("daemon_manage"), false);
+  });
+});
+
+/** All executors are fakes: no server, port or process. */
+describe("restartOutdatedDaemons", () => {
+  /** `versions`: what each server on its port reports; undefined when nothing answers there. */
+  async function check(versions: Record<string, string | null | undefined>, status: object = {}, { restarts = true, lock = () => () => {} }: { restarts?: boolean; lock?: () => (() => void) | null } = {}) {
+    const names = Object.keys(versions);
+    const actions: string[] = [];
+    const notices: string[] = [];
+    const executorOf = (name: string) => names.includes(name)
+      ? async (action: DaemonAction) => {
+          if (action !== "status") actions.push(`${action} ${name}`);
+          return { ok: action === "status" || restarts, text: "", running: true, port: names.indexOf(name) + 1, ...status };
+        }
+      : undefined;
+    await restartOutdatedDaemons({ hasUI: true, ui: { notify: (text: string) => notices.push(text) } }, executorOf, {
+      own: "8.18.0",
+      readVersion: async (port) => versions[names[port - 1]!],
+      lock,
+    });
+    return { actions, notices };
+  }
+
+  it("restarts only the servers with old code", async () => {
+    const { actions } = await check({ "pi-ws": null, pidash: "8.17.1", statuspage: "8.18.0", pidiff: "8.19.0" });
+    assert.deepEqual(actions, ["restart pi-ws", "restart pidash"]);
+  });
+
+  it("says which servers were restarted", async () => {
+    const { notices } = await check({ pidash: "8.17.1" });
+    assert.deepEqual(notices, ["pi-config was updated to 8.18.0, so these servers were restarted: pidash."]);
+  });
+
+  it("does nothing on a port that does not answer on this machine", async () => {
+    assert.deepEqual(await check({ "pi-ws": undefined }), { actions: [], notices: [] });
+  });
+
+  it("says which server did not restart", async () => {
+    const { notices } = await check({ pidash: "8.17.1" }, {}, { restarts: false });
+    assert.match(notices.join(), /did not restart: pidash.*\/pidash restart/);
+  });
+
+  it("leaves a hub on another machine alone, even when this machine has a server on the same port", async () => {
+    assert.deepEqual(await check({ "pi-ws": "8.17.1" }, { remote: true }), { actions: [], notices: [] });
+  });
+
+  it("does nothing while another session replaces the servers", async () => {
+    assert.deepEqual((await check({ pidash: "8.17.1" }, {}, { lock: () => null })).actions, []);
+  });
+
+  it("does not start a stopped server", async () => {
+    assert.deepEqual((await check({ pidash: null }, { running: false })).actions, []);
   });
 });

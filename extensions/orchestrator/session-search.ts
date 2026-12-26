@@ -34,6 +34,7 @@ import {
   SKIP_MUTATE,
   type SqliteStateStore,
 } from "./state-db.js";
+import { sessionFolderName } from "./pi-own-paths.js";
 
 const log = createLogger("memory");
 
@@ -328,8 +329,7 @@ export function clearSessionScanCache(): void {
 export function getProjectSessionsDir(cwd: string, agentDir?: string | null): string {
   const resolvedCwd = resolve(cwd);
   const resolvedAgentDir = resolve(resolvePiAgentDir(agentDir));
-  const safePath = `--${resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
-  return join(resolvedAgentDir, "sessions", safePath);
+  return join(resolvedAgentDir, "sessions", sessionFolderName(resolvedCwd));
 }
 
 function isSubagentSessionFilename(filename: string): boolean {

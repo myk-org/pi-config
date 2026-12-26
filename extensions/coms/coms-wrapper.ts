@@ -5186,7 +5186,11 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             const baseImage = String(getSetting(resolvedCwd, "coms_peer_sandbox_base_image") || "");
             let imgRes: Awaited<ReturnType<typeof resolvePodmanImageFn>>;
             try {
-                imgRes = await resolvePodmanImageFn({ baseImage: baseImage || undefined });
+                imgRes = await resolvePodmanImageFn({
+                    baseImage: baseImage || undefined,
+                    // An image from before `codex` was part of it cannot run this peer.
+                    fallbackLabel: params.provider?.trim() === "codex-acp" ? "pi-peer.codex=1" : undefined,
+                });
             } catch (err: unknown) {
                 releaseSpawnSlot();
                 const error = err instanceof Error ? err.message : String(err);

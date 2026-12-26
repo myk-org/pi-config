@@ -46,7 +46,8 @@
       "name": "Providers",
       "pages": [
         "vertex-claude-provider",
-        "claude-sdk-provider"
+        "claude-sdk-provider",
+        "codex-acp-provider"
       ]
     },
     {

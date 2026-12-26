@@ -222,7 +222,7 @@ Creates a reusable skill from the current conversation.
 
 | Scope | Location | Effect |
 | :--- | :--- | :--- |
-| Global | `~/.agents/skills/<name>/SKILL.md` (copied by you — the skill write guard refuses agent writes outside the project) | Skill is available across projects |
+| Global | `~/.agents/skills/<name>/SKILL.md` | Skill is available across projects |
 | Project | `.pi/skills/<name>/SKILL.md` | Skill is available only in the current project |
 
 Both forms carry `skill-maintenance: auto` in the frontmatter, which is what lets a later agent patch the skill when it drifts (see [Skill Self-Improvement](skill-self-improvement.html)).
@@ -235,6 +235,22 @@ Both forms carry `skill-maintenance: auto` in the frontmatter, which is what let
 ```
 
 See [Managing Custom Agents](managing-custom-agents.html) for related customization patterns.
+
+### `/improve-skill`
+
+Makes an existing skill faster, cheaper and correct, without changing what it is for.
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `[name or folder]` | string | measures your skills and asks | The skill to improve. |
+
+**Return value / effect:** Saves a backup, checks every command and path the skill names, moves steps that always go the same way into a script, shortens the text, tests the result, and reports sizes and corrected facts. Safety rules are never dropped silently.
+
+```text
+/improve-skill debug-container-build
+```
+
+Both commands use the bundled `skill-builder` skill, so asking in plain words works too.
 
 ## Glossary Command
 

@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os, { hostname } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, it, mock } from "node:test";
 import {
   addOutsideCwdAllowlistEntry,
@@ -143,7 +143,7 @@ describe("evaluateCwdBoundaryAccess (deny & allow modes)", () => {
       { name: "grep outside dir", toolName: "grep", input: { path: sibling }, blocked: true },
       { name: "ls omitted path defaults inside cwd", toolName: "ls", input: {}, blocked: false },
       { name: "read installed skill auto-allowed", toolName: "read", input: { path: join(home, ".pi", "agent", "skills", "demo", "SKILL.md") }, blocked: false },
-      { name: "write to installed skill still blocked", toolName: "write", input: { path: join(home, ".pi", "agent", "skills", "demo", "SKILL.md") }, blocked: true },
+      { name: "write to a global skill", toolName: "write", input: { path: join(home, ".pi", "agent", "skills", "demo", "SKILL.md") }, blocked: false },
       { name: "bash argv[0] binary + /dev/null allowed", toolName: "bash", input: { command: "/usr/bin/env bash -c 'echo hi 2>/dev/null'" }, blocked: false },
       { name: "bash reading outside file blocked", toolName: "bash", input: { command: `cat ${join(sibling, "secret.txt")}` }, blocked: true },
       { name: "bash cd outside blocked", toolName: "bash", input: { command: `cd ${sibling} && ls` }, blocked: true },
@@ -567,33 +567,6 @@ describe("read-only access to symlinked skill roots, symlinked skills, session s
     );
   });
 
-  it("blocks mutating file tools on a symlinked ~/.agents/skills root", async () => {
-    const { home, repo, env } = setupSymlinkedSkillRoot();
-    const skillPath = join(home, ".agents", "skills", "alpha", "SKILL.md");
-
-    for (const toolName of ["write", "edit"] as const) {
-      assert.equal(
-        (await evaluateCwdBoundaryAccess({ toolName, input: { path: skillPath }, cwd: repo, mode: "deny", homeDir: home, env }))?.block,
-        true,
-        `${toolName} on symlinked skill root must be blocked`,
-      );
-    }
-  });
-
-  it("blocks mutating shell commands on a symlinked ~/.agents/skills root", async () => {
-    const { home, repo, env } = setupSymlinkedSkillRoot();
-    const skillPath = join(home, ".agents", "skills", "alpha", "SKILL.md");
-
-    assert.equal(
-      (await evaluateCwdBoundaryAccess({ toolName: "bash", input: { command: `echo pwn > ${skillPath}` }, cwd: repo, mode: "deny", homeDir: home, env }))?.block,
-      true,
-    );
-    assert.equal(
-      (await evaluateCwdBoundaryAccess({ toolName: "bash", input: { command: `rm -f ${skillPath}` }, cwd: repo, mode: "deny", homeDir: home, env }))?.block,
-      true,
-    );
-  });
-
   it("blocks direct read of a symlinked skill root destination outside ~/.agents/skills", async () => {
     const { home, repo, externalSkills, env } = setupSymlinkedSkillRoot();
     const directExternalPath = join(externalSkills, "alpha", "SKILL.md");
@@ -634,35 +607,10 @@ describe("read-only access to symlinked skill roots, symlinked skills, session s
     );
   });
 
-  it("blocks mutating file tools on a symlinked individual skill directory", async () => {
+  it("blocks a link inside a symlinked skill directory that leaves it", async () => {
     const { home, repo, env } = setupSymlinkedIndividualSkills();
-    const rexPath = join(home, ".agents", "skills", "rex", "SKILL.md");
-
-    for (const toolName of ["write", "edit"] as const) {
-      assert.equal(
-        (
-          await evaluateCwdBoundaryAccess({
-            toolName,
-            input: { path: rexPath },
-            cwd: repo,
-            mode: "deny",
-            homeDir: home,
-            env,
-          })
-        )?.block,
-        true,
-        `${toolName} on symlinked skill dir must be blocked`,
-      );
-    }
-  });
-
-  it("blocks mutating or escaping shell commands on a symlinked individual skill directory", async () => {
-    const { home, repo, env } = setupSymlinkedIndividualSkills();
-    const rexPath = join(home, ".agents", "skills", "rex", "SKILL.md");
 
     for (const command of [
-      `echo pwn > ${rexPath}`,
-      `rm -f ${rexPath}`,
       `cat ${join(home, ".agents", "skills", "rex", "escape")}`,
     ]) {
       assert.equal(
@@ -1903,160 +1851,6 @@ describe("installed skill read/execute-only exemption (#1780)", () => {
     }
   });
 
-  it("blocks write tool on installed skill files", async () => {
-    const { home, repo, env } = setupSkillFixture();
-    const res = await evaluateCwdBoundaryAccess({
-      toolName: "write",
-      input: { path: "~/.pi/agent/skills/gh-issues/gh-issues.py" },
-      cwd: repo,
-      mode: "deny",
-      homeDir: home,
-      env,
-    });
-    assert.equal(res?.block, true);
-  });
-
-  it("blocks edit tool on installed skill files", async () => {
-    const { home, repo, env } = setupSkillFixture();
-    const res = await evaluateCwdBoundaryAccess({
-      toolName: "edit",
-      input: { path: "~/.pi/agent/skills/gh-issues/gh-issues.py" },
-      cwd: repo,
-      mode: "deny",
-      homeDir: home,
-      env,
-    });
-    assert.equal(res?.block, true);
-  });
-
-  it("blocks shell redirections into installed skill files", async () => {
-    const { runBash } = setupSkillFixture();
-    const cmds = [
-      "echo pwn > ~/.pi/agent/skills/gh-issues/gh-issues.py",
-      "echo pwn >> ~/.pi/agent/skills/gh-issues/gh-issues.py",
-      "echo pwn >| ~/.pi/agent/skills/gh-issues/gh-issues.py",
-      "echo pwn >|~/.pi/agent/skills/gh-issues/gh-issues.py",
-      "echo pwn &> ~/.pi/agent/skills/gh-issues/gh-issues.py",
-      "echo pwn &>> ~/.pi/agent/skills/gh-issues/gh-issues.py",
-      "cat <> ~/.pi/agent/skills/gh-issues/gh-issues.py",
-      "cat ~/.pi/agent/skills/gh-issues/SKILL.md > ~/.pi/agent/skills/gh-issues/SKILL.md",
-      "python3 ~/.pi/agent/skills/gh-issues/gh-issues.py > ~/.pi/agent/skills/gh-issues/out.txt",
-    ];
-    for (const cmd of cmds) {
-      const res = await runBash(cmd);
-      assert.equal(res?.block, true, `expected block for redirect: ${cmd}`);
-    }
-  });
-
-  it("blocks rm on installed skill files including via uv run", async () => {
-    const { runBash } = setupSkillFixture();
-    assert.equal((await runBash("rm -f ~/.pi/agent/skills/gh-issues/gh-issues.py"))?.block, true);
-    assert.equal((await runBash("uv run rm -f ~/.pi/agent/skills/gh-issues/gh-issues.py"))?.block, true);
-    assert.equal((await runBash("/bin/rm -f ~/.pi/agent/skills/gh-issues/gh-issues.py"))?.block, true);
-  });
-
-  it("blocks mv targeting installed skill directories", async () => {
-    const { runBash } = setupSkillFixture();
-    assert.equal((await runBash("mv inside.txt ~/.pi/agent/skills/gh-issues/SKILL.md"))?.block, true);
-  });
-
-  it("blocks cp targeting installed skill directories", async () => {
-    const { runBash } = setupSkillFixture();
-    assert.equal((await runBash("cp inside.txt ~/.pi/agent/skills/gh-issues/SKILL.md"))?.block, true);
-  });
-
-  it("blocks tee targeting installed skill files", async () => {
-    const { runBash } = setupSkillFixture();
-    assert.equal((await runBash("echo pwn | tee ~/.pi/agent/skills/gh-issues/SKILL.md"))?.block, true);
-    assert.equal((await runBash("python3 ~/.pi/agent/skills/gh-issues/gh-issues.py | tee ~/.pi/agent/skills/gh-issues/out.txt"))?.block, true);
-  });
-
-  it("blocks in-place edits on installed skill files", async () => {
-    const { runBash } = setupSkillFixture();
-    assert.equal((await runBash("sed -i 's/ok/pwn/' ~/.pi/agent/skills/gh-issues/gh-issues.py"))?.block, true);
-    assert.equal((await runBash("perl -i -pe 's/ok/pwn/' ~/.pi/agent/skills/gh-issues/gh-issues.py"))?.block, true);
-    assert.equal((await runBash("perl -i.bak -pe 's/ok/pwn/' ~/.pi/agent/skills/gh-issues/gh-issues.py"))?.block, true);
-  });
-
-  it("blocks mutating filesystem commands on installed skill paths", async () => {
-    const { runBash } = setupSkillFixture();
-    const cmds = [
-      "chmod +x ~/.pi/agent/skills/gh-issues/tool.sh",
-      "touch ~/.pi/agent/skills/gh-issues/new.txt",
-      "mkdir -p ~/.pi/agent/skills/gh-issues/sub",
-      "ln -s inside.txt ~/.pi/agent/skills/gh-issues/link",
-      "truncate -s 0 ~/.pi/agent/skills/gh-issues/SKILL.md",
-      "dd if=/dev/zero of=~/.pi/agent/skills/gh-issues/SKILL.md bs=1 count=1",
-    ];
-    for (const cmd of cmds) {
-      assert.equal((await runBash(cmd))?.block, true, `expected block for: ${cmd}`);
-    }
-  });
-
-  it("blocks write/output flags pointing into installed skill directories", async () => {
-    const { runBash } = setupSkillFixture();
-    const cmds = [
-      "python3 ~/.pi/agent/skills/gh-issues/gh-issues.py -o ~/.pi/agent/skills/gh-issues/out.txt",
-      "python3 -- ~/.pi/agent/skills/gh-issues/gh-issues.py -o ~/.pi/agent/skills/gh-issues/out.txt",
-      "python3 ~/.pi/agent/skills/gh-issues/gh-issues.py --output=~/.pi/agent/skills/gh-issues/out.txt",
-      "uv run ~/.pi/agent/skills/gh-issues/gh-issues.py --out ~/.pi/agent/skills/gh-issues/out.txt",
-      "~/.pi/agent/skills/gh-issues/tool.sh -o~/.pi/agent/skills/gh-issues/out.txt",
-    ];
-    for (const cmd of cmds) {
-      assert.equal((await runBash(cmd))?.block, true, `expected block for write flag: ${cmd}`);
-    }
-  });
-
-  it("fails closed on inline-code runners targeting installed skill paths", async () => {
-    const { runBash } = setupSkillFixture();
-    const cmds = [
-      "python3 -c 'import sys; open(sys.argv[1],\"w\").write(\"x\")' ~/.pi/agent/skills/gh-issues/SKILL.md",
-      "python3 -uc 'print(1)' ~/.pi/agent/skills/gh-issues/SKILL.md",
-      "node -e 'require(\"fs\").writeFileSync(process.argv[1],\"x\")' ~/.pi/agent/skills/gh-issues/SKILL.md",
-      "node --eval='1' ~/.pi/agent/skills/gh-issues/SKILL.md",
-      "bash -c 'echo x > \"$1\"' _ ~/.pi/agent/skills/gh-issues/SKILL.md",
-      "bash -c 'cat ~/.pi/agent/skills/gh-issues/SKILL.md'",
-      "perl -e 'print' ~/.pi/agent/skills/gh-issues/SKILL.md",
-      "uv run python3 -c 'print(1)' ~/.pi/agent/skills/gh-issues/SKILL.md",
-    ];
-    for (const cmd of cmds) {
-      assert.equal((await runBash(cmd))?.block, true, `expected fail-closed block for: ${cmd}`);
-    }
-  });
-
-  it("fails closed on mutating uv subcommands or flags targeting skill paths", async () => {
-    const { runBash } = setupSkillFixture();
-    const cmds = [
-      "uv init ~/.pi/agent/skills/gh-issues",
-      "uv run --directory ~/.pi/agent/skills/gh-issues python3 gh-issues.py",
-      "uv run --project ~/.pi/agent/skills/gh-issues python3 gh-issues.py",
-      "uv run -m http.server ~/.pi/agent/skills/gh-issues",
-    ];
-    for (const cmd of cmds) {
-      assert.equal((await runBash(cmd))?.block, true, `expected fail-closed block for: ${cmd}`);
-    }
-  });
-
-  it("fails closed when a local cwd script receives an installed skill path argument", async () => {
-    const { runBash } = setupSkillFixture();
-    assert.equal((await runBash("python3 ./local.py ~/.pi/agent/skills/gh-issues/SKILL.md"))?.block, true);
-    assert.equal((await runBash("uv run ./local.py ~/.pi/agent/skills/gh-issues/SKILL.md"))?.block, true);
-  });
-
-  it("fails closed on mutating find actions targeting installed skill paths", async () => {
-    const { runBash } = setupSkillFixture();
-    assert.equal((await runBash("find ~/.pi/agent/skills/gh-issues -delete"))?.block, true);
-    assert.equal((await runBash("find ~/.pi/agent/skills/gh-issues -exec rm -f {} +"))?.block, true);
-  });
-
-  it("fails closed when a command chains a read with a mutation on the same skill path", async () => {
-    const { runBash } = setupSkillFixture();
-    assert.equal(
-      (await runBash("cat ~/.pi/agent/skills/gh-issues/SKILL.md && rm -f ~/.pi/agent/skills/gh-issues/SKILL.md"))?.block,
-      true,
-    );
-  });
-
   it("blocks parent traversal escaping installed skill roots", async () => {
     const { home, repo, env, runBash } = setupSkillFixture();
     assert.equal((await runBash("python3 ~/.pi/agent/skills/gh-issues/../../auth.json"))?.block, true);
@@ -2085,7 +1879,6 @@ describe("installed skill read/execute-only exemption (#1780)", () => {
     const { runBash } = setupSkillFixture();
     assert.equal((await runBash("cat ~/.pi/agent/auth.json"))?.block, true);
     assert.equal((await runBash("cat ~/.pi/pi-config-settings.json"))?.block, true);
-    assert.equal((await runBash("cat /tmp/pi-bash-abc123.log"))?.block, true);
   });
 
   it("blocks search tools from inspecting non-skill ~/.pi paths", async () => {
@@ -2137,25 +1930,6 @@ describe("installed skill read/execute-only exemption (#1780)", () => {
     );
   });
 
-  it("blocks symlink-dereferencing recursive search flags on installed skill roots", async () => {
-    const { runBash } = setupSkillFixture();
-    const cmds = [
-      "find -L ~/.agents/skills/rex-skill -type f",
-      "find -H ~/.agents/skills/rex-skill -type f",
-      "find ~/.agents/skills/rex-skill -follow",
-      "grep -R ok ~/.agents/skills/rex-skill",
-      "grep --dereference-recursive ok ~/.agents/skills/rex-skill",
-      "rg --follow ok ~/.agents/skills/rex-skill",
-      "rg -L ok ~/.agents/skills/rex-skill",
-      "ls -L ~/.agents/skills/rex-skill",
-      "stat -L ~/.agents/skills/rex-skill/escape.py",
-      "diff -r ~/.agents/skills/rex-skill .",
-    ];
-    for (const cmd of cmds) {
-      assert.equal((await runBash(cmd))?.block, true, `expected block for dereference flag: ${cmd}`);
-    }
-  });
-
   it("fails closed on wildcard or brace operands targeting installed skill roots", async () => {
     const { runBash } = setupSkillFixture();
     const cmds = [
@@ -2194,88 +1968,6 @@ describe("installed skill read/execute-only exemption (#1780)", () => {
       await runBash("uv run --python 3.12 ~/.pi/agent/skills/gh-issues/gh-issues.py"),
       undefined,
     );
-  });
-
-  it("blocks find -o followed by a file-writing action targeting installed skill files", async () => {
-    const { runBash } = setupSkillFixture();
-    assert.equal(
-      (await runBash("find ~/.pi/agent/skills/gh-issues -false -o -fprint ~/.pi/agent/skills/gh-issues/SKILL.md"))?.block,
-      true,
-    );
-    assert.equal(
-      (await runBash("find ~/.pi/agent/skills/gh-issues -false -or -delete"))?.block,
-      true,
-    );
-  });
-
-  it("blocks workspace executables or PATH overrides spoofing trusted reader basenames", async () => {
-    const { runBash } = setupSkillFixture();
-    const cmds = [
-      "./cat ~/.pi/agent/skills/gh-issues/SKILL.md",
-      "./python3 ~/.pi/agent/skills/gh-issues/gh-issues.py",
-      "./env cat ~/.pi/agent/skills/gh-issues/SKILL.md",
-      "/tmp/cat ~/.pi/agent/skills/gh-issues/SKILL.md",
-      "PATH=.:$PATH cat ~/.pi/agent/skills/gh-issues/SKILL.md",
-      "env PATH=. cat ~/.pi/agent/skills/gh-issues/SKILL.md",
-    ];
-    for (const cmd of cmds) {
-      assert.equal((await runBash(cmd))?.block, true, `expected block for spoofed command: ${cmd}`);
-    }
-  });
-
-  it("blocks ripgrep --pre or --pre-glob preprocessor flags on installed skill roots", async () => {
-    const { runBash } = setupSkillFixture();
-    assert.equal((await runBash("rg --pre ./local.py ok ~/.pi/agent/skills/gh-issues"))?.block, true);
-    assert.equal((await runBash("rg --pre=./local.py ok ~/.pi/agent/skills/gh-issues"))?.block, true);
-    assert.equal((await runBash("rg --pre-glob '*.md' ok ~/.pi/agent/skills/gh-issues"))?.block, true);
-  });
-
-  it("fails closed on unknown commands targeting installed skill paths", async () => {
-    const { runBash } = setupSkillFixture();
-    assert.equal((await runBash("some-tool ~/.pi/agent/skills/gh-issues/SKILL.md"))?.block, true);
-    assert.equal((await runBash("custom-cli --input ~/.pi/agent/skills/gh-issues/config.json"))?.block, true);
-  });
-
-  it("blocks file-list reader flags that can redirect inspection outside installed skill roots", async () => {
-    const { runBash } = setupSkillFixture();
-    const cmds = [
-      "find -files0-from ~/.pi/agent/skills/gh-issues/SKILL.md",
-      "find -files0-from=~/.pi/agent/skills/gh-issues/SKILL.md",
-      "file -f ~/.pi/agent/skills/gh-issues/SKILL.md",
-      "file --files-from=~/.pi/agent/skills/gh-issues/SKILL.md",
-      "wc --files0-from=~/.pi/agent/skills/gh-issues/SKILL.md",
-      "sha256sum -c ~/.pi/agent/skills/gh-issues/SKILL.md",
-      "md5sum --check ~/.pi/agent/skills/gh-issues/SKILL.md",
-    ];
-    for (const cmd of cmds) {
-      assert.equal((await runBash(cmd))?.block, true, `expected block for file-list flag: ${cmd}`);
-    }
-  });
-
-  it("logs cwd_boundary_installed_skill_read_exec_allowed at debug level when exempting skill access", async () => {
-    const { home, repo, env, ghSkillDir } = setupSkillFixture();
-    const debugCalls: Array<{ event: string; fields?: Record<string, unknown> }> = [];
-    const spyLog = {
-      debug: (event: string, fields?: Record<string, unknown>) => debugCalls.push({ event, fields }),
-      info: () => {},
-      warn: () => {},
-      error: () => {},
-    } as unknown as Parameters<typeof evaluateCwdBoundaryAccess>[0]["log"];
-
-    const res = await evaluateCwdBoundaryAccess({
-      toolName: "bash",
-      input: { command: "uv run ~/.pi/agent/skills/gh-issues/gh-issues.py" },
-      cwd: repo,
-      mode: "deny",
-      homeDir: home,
-      env,
-      log: spyLog,
-    });
-    assert.equal(res, undefined);
-    const match = debugCalls.find((c) => c.event === "cwd_boundary_installed_skill_read_exec_allowed");
-    assert.ok(match, "expected cwd_boundary_installed_skill_read_exec_allowed debug log");
-    assert.equal(match.fields?.tool, "bash");
-    assert.equal(match.fields?.target, join(ghSkillDir, "gh-issues.py"));
   });
 
   it("blocks POSIX bash operands containing literal backslashes paired with parent traversal", async () => {
@@ -2372,6 +2064,94 @@ describe("installed skill read/execute-only exemption (#1780)", () => {
     assert.equal((await runBash('A=inside.txt; cat "$$A/file"'))?.block, true);
     assert.equal((await runBash('cat "$$/secret"'))?.block, true);
     assert.equal((await runBash('cat "$!/secret"'))?.block, true);
+  });
+});
+
+describe("Pi's own folders stay usable when outside access is denied (#2290)", () => {
+  function setup() {
+    const { dir, home, repo } = setupSandbox();
+    const write = (path: string) => {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, "x");
+    };
+    // ~/.pi is often a link into a dotfiles folder.
+    const dotPi = join(dir, "dotfiles", ".pi");
+    mkdirSync(join(dir, "dotfiles"), { recursive: true });
+    renameSync(join(home, ".pi"), dotPi);
+    symlinkSync(dotPi, join(home, ".pi"));
+    // `repo` is a worktree of `main`.
+    const main = join(dir, "main");
+    write(join(main, ".git", "HEAD"));
+    writeFileSync(join(main, ".git", "HEAD"), "ref: refs/heads/main\n");
+    const gitdir = join(main, ".git", "worktrees", "repo");
+    write(join(gitdir, "HEAD"));
+    writeFileSync(join(gitdir, "commondir"), "../..\n");
+    writeFileSync(join(gitdir, "gitdir"), `${join(repo, ".git")}\n`);
+    writeFileSync(join(repo, ".git"), `gitdir: ${gitdir}\n`);
+    for (const path of ["agent/auth.json", "agent/agents/a.md", "agent/npm/node_modules/p/i.js", "logs/x/a.log",
+      "pi-config-settings.json", "agent/sessions/--other--/s.jsonl"]) write(join(dotPi, path));
+    write(join(home, ".agents", "skills", "one", "SKILL.md"));
+    write(join(home, ".ssh", "id"));
+    write(join(main, ".pi", "memory", "topics", "t.md"));
+    write(join(main, "src.ts"));
+    const isBlocked = async (toolName: string, input: Record<string, unknown>) =>
+      (await evaluateCwdBoundaryAccess({ toolName, input, cwd: repo, mode: "deny", homeDir: home, env: {} }))?.block === true;
+    return { home, repo, main, isBlocked };
+  }
+
+  it("lets agents work with global skills, agents, prompts, logs, packages and the project's memory", async () => {
+    const { home, repo, main, isBlocked } = setup();
+    const ownSessions = `~/.pi/agent/sessions/--${repo.slice(1).replaceAll("/", "-")}--`;
+    for (const path of ["~/.agents/skills/new/SKILL.md", "~/.pi/agent/skills/demo/SKILL.md", "~/.pi/agent/agents/a.md",
+      "~/.pi/agent/prompts/p.md", join(main, ".pi/memory/topics/t.md")]) {
+      for (const tool of ["read", "write", "edit"]) assert.equal(await isBlocked(tool, { path }), false, `${tool} ${path}`);
+    }
+    for (const path of ["~/.pi/logs/x/a.log", "~/.pi/agent/npm/node_modules/p/i.js", `${ownSessions}/s.jsonl`]) {
+      assert.equal(await isBlocked("read", { path }), false, path);
+    }
+    for (const command of [
+      "mkdir -p ~/.agents/skills/new && cp inside.txt ~/.agents/skills/new/SKILL.md",
+      "sed -i s/a/b/ ~/.pi/agent/agents/a.md",
+      `cd ${home}/.agents/skills/one && python3 -c 'print(1)' && rm SKILL.md`,
+      "wc -c ~/.agents/skills/*/SKILL.md",
+      "grep -n deny ~/.pi/logs/x/*.log",
+      "grep -R x ~/.agents/skills/one",
+      "touch ~/.pi/agent/*/a.md",
+    ]) {
+      assert.equal(await isBlocked("bash", { command }), false, command);
+    }
+  });
+
+  it("keeps logins, settings, other projects and package files closed", async () => {
+    const { home, main, isBlocked } = setup();
+    for (const path of ["~/.pi/agent/auth.json", "~/.pi/pi-config-settings.json", "~/.pi/agent/sessions/--other--/s.jsonl",
+      "~/.ssh/id", join(main, "src.ts"), "~/.agents/skills/../../.ssh/id"]) {
+      assert.equal(await isBlocked("read", { path }), true, path);
+    }
+    symlinkSync(join(home, ".ssh"), join(home, ".agents", "skills", "leak"));
+    symlinkSync(join(home, ".ssh", "id"), join(home, ".agents", "skills", "one", "link"));
+    for (const command of [
+      "echo x >> ~/.pi/logs/x/a.log",
+      "rm ~/.pi/agent/npm/node_modules/p/i.js",
+      "cp ~/.ssh/id ~/.agents/skills/one/",
+      "cat ~/.agents/skills/leak/id",
+      "cat ~/.agents/skills/*/id",
+      "grep -R . ~/.agents/skills/one",
+      "cp -rL ~/.agents/skills/one ./copy",
+      "cat ~/.agents/skills/{one,../../.ssh}/id",
+      "cat ~/.agents/skills/*/../id",
+      `cd ${home}/.agents/skills && cat ../../.ssh/id`,
+    ]) {
+      assert.equal(await isBlocked("bash", { command }), true, command);
+    }
+  });
+
+  it("does not take another project's memory for its own because a .git file says so", async () => {
+    const { repo, main, isBlocked } = setup();
+    const path = join(main, ".pi/memory/topics/t.md");
+    assert.equal(await isBlocked("read", { path }), false);
+    writeFileSync(join(main, ".git", "worktrees", "repo", "gitdir"), `${repo}-other/.git\n`);
+    assert.equal(await isBlocked("read", { path }), true);
   });
 });
 
@@ -2597,7 +2377,6 @@ describe("bundled pi-orchestrator-config assets and $(...) tokenization (#1807)"
       'uv run python3 "$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/statuspage/statuspage.py" --repo-path "$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts"',
       'node "$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/pr-retro-collect.mjs" --cwd "$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts" --pr 42',
       '"$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/build-extension-uis.sh" "$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/target.sh"',
-      'uv run python3 "$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/statuspage/statuspage_server.py" --lockfile "$HOME/.pi/agent/skills/gh-issues/evil.lock"',
       '"$HOME/.pi/agent/skills/gh-issues/tool.sh" --config "$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"',
     ];
     for (const cmd of cmds) {

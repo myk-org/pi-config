@@ -180,6 +180,14 @@ fi
 git status --porcelain=v1 -b >/dev/null 2>&1 &
 wait "$!" || true
 
+# 2c. The user's ChatGPT login for `codex`. Only the file keeps it, not the environment of Pi and its tools.
+if [ -n "${PI_PEER_CODEX_LOGIN:-}" ]; then
+  if ! (umask 077 && mkdir -p "$PEER_HOME/.codex" && printf '%s' "$PI_PEER_CODEX_LOGIN" | base64 -d > "$PEER_HOME/.codex/auth.json"); then
+    echo "[entrypoint] warning: the codex login could not be written (continuing)" >&2
+  fi
+fi
+unset PI_PEER_CODEX_LOGIN
+
 # Allow behavioral unit tests to exercise git/qodo setup without invoking gh/pi.
 if [ "${PI_PEER_ENTRYPOINT_SETUP_ONLY:-}" = "1" ]; then
   exit 0

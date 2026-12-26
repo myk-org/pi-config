@@ -143,14 +143,10 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   below, opaque local host processes running as the same OS user without Podman containment are not kernel-isolated
   from raw filesystem access to files owned by that UID.
 - Working-directory boundary exemptions & limits:
-  Trusted installed skill roots (`~/.pi/agent/skills/`, `~/.agents/skills/`, installed package
-  `skills/`, and validated symlinked skill dirs with traversal/re-escape guards — never arbitrary `~/.pi/`
-  files like `auth.json` or `pi-config-settings.json`) are exempt fail-closed for read-only `read`/`ls`/`grep`/`find`
-  and statically verified read/execute-only `bash` invocations (direct skill executables, `uv run`, `python`/`python3`,
-  `node`/`tsx`, `bash`/`sh`/`zsh`, `ruby`/`perl`, and read-only readers like `cat`/`rg`/`grep`/`jq`/`ls`/`stat`),
-  while `write`/`edit`, redirections, mutating commands (`rm`/`mv`/`cp`/`tee`/`sed -i`/`perl -i`/`chmod`/`dd of=`),
-  write flags (`-o`/`--output`), inline-code runners (`python3 -c`/`node -e`/`bash -c`/`perl -e`), and local scripts
-  targeting skill paths remain strictly blocked. Enforcement is tool-layer + explicit `bash` path checks on all platforms — no
+  Pi's own folders (`pi-own-paths.ts`) stay usable: global skills, agents, prompts and the project's memory for
+  reading and changing; logs, installed packages, extensions and the project's own sessions for reading and running
+  scripts. Skill and agent files an agent writes there act in later sessions of every project. Logins, settings and
+  other projects' sessions stay guarded. Enforcement is tool-layer + explicit `bash` path checks on all platforms — no
   OS-level or kernel containment at this layer. Honest limits: opaque scripts/programs launched by
   `bash` (anything whose effects aren't captured by explicit argument/path checks) are not
   kernel-contained on the host — they can still write files outside `cwd` (including

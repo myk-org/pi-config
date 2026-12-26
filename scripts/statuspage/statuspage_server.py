@@ -62,9 +62,22 @@ log = logging.getLogger("statuspage_server")
 SCRIPT = Path(__file__).with_name("statuspage.py")
 USAGE_DB_SCRIPT = Path(__file__).with_name("usage_db.py")
 NETWORK_MOUNTS_SCRIPT = Path(__file__).with_name("network_mounts.py")
+PACKAGE_JSON = Path(__file__).resolve().parents[2] / "package.json"
 _STATUSPAGE_MOD: Any | None = None
 _USAGE_DB_MOD: Any | None = None
 _NETWORK_MOUNTS_MOD: Any | None = None
+
+
+def _read_running_version() -> str | None:
+    try:
+        version = json.loads(PACKAGE_JSON.read_text(encoding="utf-8")).get("version")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return version if isinstance(version, str) else None
+
+
+# Read once at start: after an update the file names the new version, not the one that runs.
+RUNNING_VERSION = _read_running_version()
 
 
 def _load_network_mounts_mod() -> Any:
@@ -2479,6 +2492,7 @@ class StatusPageHandler(BaseHTTPRequestHandler):
                 {
                     "status": "ok",
                     "service": "statuspage",
+                    "version": RUNNING_VERSION,
                     "port": self.server.server_port,
                     "bind": getattr(self.server, "bind_address", "127.0.0.1"),
                     "pid": os.getpid(),

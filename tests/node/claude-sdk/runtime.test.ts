@@ -4,8 +4,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import { hasStandalonePackage, loginMarker } from "../../../extensions/claude-sdk/environment.js";
-import { createModelCache } from "../../../extensions/claude-sdk/model-cache.js";
-import type { ChatModelConfig } from "../../../extensions/claude-sdk/models.js";
+import { createLogger } from "../../../extensions/shared/logger.js";
+import { type ChatModelConfig, createModelCache } from "../../../extensions/shared/plan-provider.js";
 import { type RunNpm, SDK_PACKAGES, SdkRuntime } from "../../../extensions/claude-sdk/runtime.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
@@ -98,7 +98,7 @@ describe("SDK download", () => {
 
 describe("model cache", () => {
   it("returns what was written until it is cleared", () => {
-    const cache = createModelCache(path.join(makeTempDir("claude-cache-"), "sub", "models.json"));
+    const cache = createModelCache(path.join(makeTempDir("claude-cache-"), "sub", "models.json"), createLogger("claude-sdk"));
     const models = [{ id: "claude-haiku-5-5" }] as ChatModelConfig[];
     assert.deepEqual(cache.read(), []);
     cache.write(models);
@@ -111,7 +111,7 @@ describe("model cache", () => {
     const file = path.join(makeTempDir("claude-cache-"), "models.json");
     for (const text of ["{", "{}", "[null]"]) {
       fs.writeFileSync(file, text);
-      assert.deepEqual(createModelCache(file).read(), [], text);
+      assert.deepEqual(createModelCache(file, createLogger("claude-sdk")).read(), [], text);
     }
   });
 });
