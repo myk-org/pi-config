@@ -337,31 +337,31 @@ def test_qodo_hardening_lint_and_skill_security(
     assert "[broken-local-image]" in idx_out
 
 
-def test_install_skill_follows_in_home_pi_dotfiles_symlink(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+def test_install_skill_follows_in_home_pi_linked_symlink(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
     docs = _setup(tmp_path, monkeypatch, ["alpha"])
     home = tmp_path / "home"
-    dotfiles_pi = home / "dotfiles" / ".pi"
-    dotfiles_pi.mkdir(parents=True)
-    (home / ".pi").symlink_to(dotfiles_pi)
+    linked_pi = home / "linked" / ".pi"
+    linked_pi.mkdir(parents=True)
+    (home / ".pi").symlink_to(linked_pi)
 
     installed = generate_docs._install_skill("pi", docs, home=home)
     assert installed == [home / ".pi" / "agent" / "skills" / "pi-docsite" / "SKILL.md"]
-    assert (dotfiles_pi / "agent" / "skills" / "pi-docsite" / "SKILL.md").read_bytes() == (
+    assert (linked_pi / "agent" / "skills" / "pi-docsite" / "SKILL.md").read_bytes() == (
         generate_docs._bundled_skill_path().read_bytes()
     )
     assert generate_docs._skill_notice(docs, home=home) is None
 
 
-def test_install_skill_follows_external_pi_dotfiles_symlink(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+def test_install_skill_follows_external_pi_linked_symlink(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
     docs = _setup(tmp_path, monkeypatch, ["alpha"])
     home = tmp_path / "home"
-    ext_dotfiles_pi = tmp_path / "external_dotfiles" / ".pi"
-    ext_dotfiles_pi.mkdir(parents=True)
-    (home / ".pi").symlink_to(ext_dotfiles_pi)
+    ext_linked_pi = tmp_path / "external_linked" / ".pi"
+    ext_linked_pi.mkdir(parents=True)
+    (home / ".pi").symlink_to(ext_linked_pi)
 
     installed = generate_docs._install_skill("pi", docs, home=home)
     assert installed == [home / ".pi" / "agent" / "skills" / "pi-docsite" / "SKILL.md"]
-    assert (ext_dotfiles_pi / "agent" / "skills" / "pi-docsite" / "SKILL.md").read_bytes() == (
+    assert (ext_linked_pi / "agent" / "skills" / "pi-docsite" / "SKILL.md").read_bytes() == (
         generate_docs._bundled_skill_path().read_bytes()
     )
     assert generate_docs._skill_notice(docs, home=home) is None
@@ -389,7 +389,7 @@ def test_install_skill_cli_exits_1_on_dangling_home_symlink(
 ) -> None:
     _setup(tmp_path, monkeypatch, ["alpha"])
     home = tmp_path / "home"
-    (home / ".cursor").symlink_to(tmp_path / "nonexistent-dotfiles-dir")
+    (home / ".cursor").symlink_to(tmp_path / "nonexistent-linked-dir")
     monkeypatch.setenv("HOME", str(home))
 
     assert generate_docs.main(["--install-skill", "cursor"]) == 1
@@ -401,8 +401,8 @@ def test_install_skill_aborts_if_parent_symlink_retargets_during_staging(
 ) -> None:
     docs = _setup(tmp_path, monkeypatch, ["alpha"])
     home = tmp_path / "home"
-    old_pi = home / "dotfiles-old" / ".pi"
-    new_pi = home / "dotfiles-new" / ".pi"
+    old_pi = home / "linked-old" / ".pi"
+    new_pi = home / "linked-new" / ".pi"
     old_pi.mkdir(parents=True)
     (new_pi / "agent" / "skills" / "pi-docsite").mkdir(parents=True)
     (home / ".pi").symlink_to(old_pi)

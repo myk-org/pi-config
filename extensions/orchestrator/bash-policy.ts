@@ -8845,8 +8845,8 @@ export function isRmInProjectTmp(
   const projectTmpDir = path.join(cwd, ".pi", "tmp");
   // The home scratch (~/.pi/tmp) is our own throwaway tree too: the logger fallback and build
   // scratch tests write there. Same exemption as the project one, same literal-path guards.
-  // Two roots, and BOTH must match: the scratch path as written (which may itself be a symlink —
-  // `~/.pi/tmp` can be below a link) and where that path really lives. Matching
+  // Two roots, and BOTH must match: the scratch path as written (`~/.pi/tmp` or a folder above it
+  // may be a link) and where that path really lives. Matching
   // only the real root made a symlink's target trusted: with `~/.pi/tmp -> ~`, `rm -rf ~/.ssh`
   // resolves beneath it and would skip approval without ever naming the scratch.
   // Both resolutions live inside one try: `homedir()` itself can throw when HOME is unset or

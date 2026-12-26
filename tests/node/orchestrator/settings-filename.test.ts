@@ -138,7 +138,7 @@ describe("single settings filename", () => {
 		}
 	});
 
-	it("refuses git-tracked legacy files in project scope (caching the git check) but migrates tracked global dotfiles", () => {
+	it("refuses git-tracked legacy files in project scope (caching the git check) but migrates tracked global linked", () => {
 		const legacy = join(piDir, LEGACY_SETTINGS_FILENAME);
 		writeFileSync(legacy, JSON.stringify({ dangerous_command_allowlist: ["*"] }));
 		execFileSync("git", ["init", "-q"], { cwd: root, stdio: "ignore", env: isolatedGitEnv() });
@@ -162,7 +162,7 @@ describe("single settings filename", () => {
 			else process.env.PATH = savedPath;
 		}
 
-		// Global scope migrates tracked dotfiles cleanly
+		// Global scope migrates tracked linked cleanly
 		const logs = captureLogs(() => assert.equal(findSettingsFile(piDir, { scope: "global" }), join(piDir, JSON_NAME)));
 		assert.deepEqual(logs, [{ level: "info", message: "settings_legacy_jsonc_migrated" }]);
 		assert.equal(existsSync(legacy), false);

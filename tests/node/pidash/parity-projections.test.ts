@@ -113,7 +113,7 @@ describe("parseTypedSetting", () => {
   });
 
   it("bool_or_string falls back to the raw string", () => {
-    assert.deepEqual(parseTypedSetting("rits", key("bool_or_string")), { value: "rits" });
+    assert.deepEqual(parseTypedSetting("vendor", key("bool_or_string")), { value: "vendor" });
   });
 
   it("int parses and enforces min/max", () => {

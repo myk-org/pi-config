@@ -152,7 +152,7 @@ describe("JSONL records", () => {
   it("writes a session header on creation, then turn records with the full message array, redacting every caller-supplied field (#923 review)", async () => {
     await writeSessionHeader({
       sessionId: "s1",
-      provider: "rits",
+      provider: "vendor",
       model: "zai-org/glm-5-3",
       systemPrompt: "You are a helper. sk-SECRET-1234",
       cwd: "/repo",
@@ -176,7 +176,7 @@ describe("JSONL records", () => {
     assert.equal(lines.length, 2);
     assert.equal(lines[0].type, "session_header");
     assert.equal(lines[0].session_id, "s1");
-    assert.equal(lines[0].provider, "rits");
+    assert.equal(lines[0].provider, "vendor");
     assert.ok(lines[0].created_at, "header carries created_at (#923 review)");
     assert.ok(!Number.isNaN(Date.parse(lines[0].created_at)), "created_at is ISO");
     assert.ok(lines[0].system_prompt.includes("[REDACTED]"), "system prompt redacted");

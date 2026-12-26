@@ -528,7 +528,7 @@ describe("cwd boundary helpers & bash outside-cwd target scanning", () => {
 describe("read-only access to symlinked skill roots, symlinked skills, session spills (#1753)", () => {
   function setupSymlinkedSkillRoot() {
     const { dir, home, repo, sibling } = setupSandbox();
-    const externalSkills = join(dir, "dotfiles", "skills");
+    const externalSkills = join(dir, "linked", "skills");
     mkdirSync(join(externalSkills, "alpha"), { recursive: true });
     writeFileSync(join(externalSkills, "alpha", "SKILL.md"), "# alpha skill\n");
     mkdirSync(join(home, ".agents"), { recursive: true });
@@ -2074,9 +2074,9 @@ describe("Pi's own folders stay usable when outside access is denied (#2290)", (
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(path, "x");
     };
-    // ~/.pi is often a link into a dotfiles folder.
-    const dotPi = join(dir, "dotfiles", ".pi");
-    mkdirSync(join(dir, "dotfiles"), { recursive: true });
+    // ~/.pi is sometimes a link.
+    const dotPi = join(dir, "linked", ".pi");
+    mkdirSync(join(dir, "linked"), { recursive: true });
     renameSync(join(home, ".pi"), dotPi);
     symlinkSync(dotPi, join(home, ".pi"));
     // `repo` is a worktree of `main`.
@@ -2161,10 +2161,10 @@ describe("bundled pi-orchestrator-config assets and $(...) tokenization (#1807)"
   function setupBundledAssetFixture() {
     const root = makeTempDir("cwd-bundled-assets-");
     const home = join(root, "home");
-    const dotfilesPi = join(home, "dotfiles", ".pi");
-    const npmPkg = join(dotfilesPi, "agent", "npm", "node_modules", "pi-orchestrator-config");
-    const gitPkg = join(dotfilesPi, "agent", "git", "github.com", "myk-org", "pi-config");
-    const ghSkillDir = join(dotfilesPi, "agent", "skills", "gh-issues");
+    const linkedPi = join(home, "linked", ".pi");
+    const npmPkg = join(linkedPi, "agent", "npm", "node_modules", "pi-orchestrator-config");
+    const gitPkg = join(linkedPi, "agent", "git", "github.com", "myk-org", "pi-config");
+    const ghSkillDir = join(linkedPi, "agent", "skills", "gh-issues");
     const repo = join(root, "external-repo");
     const sibling = join(root, "sibling");
 
@@ -2176,13 +2176,13 @@ describe("bundled pi-orchestrator-config assets and $(...) tokenization (#1807)"
     mkdirSync(join(npmPkg, "prompts"), { recursive: true });
     mkdirSync(join(gitPkg, "scripts", "statuspage"), { recursive: true });
     mkdirSync(ghSkillDir, { recursive: true });
-    mkdirSync(join(dotfilesPi, "logs", "orchestrator", "s1"), { recursive: true });
+    mkdirSync(join(linkedPi, "logs", "orchestrator", "s1"), { recursive: true });
     mkdirSync(join(repo, ".pi", "tmp"), { recursive: true });
     mkdirSync(join(repo, "sub"), { recursive: true });
     mkdirSync(sibling, { recursive: true });
 
-    // Dotfiles-symlinked ~/.pi -> ~/dotfiles/.pi (matches real GNU Stow/dotfiles setups)
-    symlinkSync(dotfilesPi, join(home, ".pi"));
+    // ~/.pi is a link
+    symlinkSync(linkedPi, join(home, ".pi"));
 
     writeFileSync(join(npmPkg, "scripts", "statuspage", "statuspage.py"), "print('ok')\n");
     writeFileSync(join(npmPkg, "scripts", "statuspage", "statuspage_server.py"), "print('ok')\n");
@@ -2206,10 +2206,10 @@ describe("bundled pi-orchestrator-config assets and $(...) tokenization (#1807)"
     writeFileSync(join(repo, "sub", "file.txt"), "hi\n");
     writeFileSync(join(repo, "httpd.py"), "print('fake')\n");
 
-    writeFileSync(join(dotfilesPi, "pi-config-settings.json"), "{}\n");
-    writeFileSync(join(dotfilesPi, "agent", "auth.json"), "{\"secret\":true}\n");
-    writeFileSync(join(dotfilesPi, "discord.env"), "TOKEN=secret\n");
-    writeFileSync(join(dotfilesPi, "logs", "orchestrator", "s1", "main.log"), "secret\n");
+    writeFileSync(join(linkedPi, "pi-config-settings.json"), "{}\n");
+    writeFileSync(join(linkedPi, "agent", "auth.json"), "{\"secret\":true}\n");
+    writeFileSync(join(linkedPi, "discord.env"), "TOKEN=secret\n");
+    writeFileSync(join(linkedPi, "logs", "orchestrator", "s1", "main.log"), "secret\n");
     writeFileSync(join(sibling, "secret.txt"), "top-secret\n");
     symlinkSync(join(sibling, "secret.txt"), join(npmPkg, "scripts", "escape.py"));
 
@@ -2223,7 +2223,7 @@ describe("bundled pi-orchestrator-config assets and $(...) tokenization (#1807)"
         homeDir: home,
         env: customEnv,
       });
-    return { root, home, dotfilesPi, npmPkg, gitPkg, ghSkillDir, repo, sibling, env, runBash };
+    return { root, home, linkedPi, npmPkg, gitPkg, ghSkillDir, repo, sibling, env, runBash };
   }
 
   it("matches npm-installed bundled pi-orchestrator-config read/exec subdirs", () => {
@@ -2265,11 +2265,11 @@ describe("bundled pi-orchestrator-config assets and $(...) tokenization (#1807)"
   });
 
   it("rejects ~/.pi secrets, config files, or logs in isBundledPiConfigAssetPath", () => {
-    const { home, dotfilesPi, env } = setupBundledAssetFixture();
-    assert.equal(isBundledPiConfigAssetPath(join(dotfilesPi, "agent", "auth.json"), env, home), false);
-    assert.equal(isBundledPiConfigAssetPath(join(dotfilesPi, "pi-config-settings.json"), env, home), false);
-    assert.equal(isBundledPiConfigAssetPath(join(dotfilesPi, "discord.env"), env, home), false);
-    assert.equal(isBundledPiConfigAssetPath(join(dotfilesPi, "logs", "orchestrator", "s1", "main.log"), env, home), false);
+    const { home, linkedPi, env } = setupBundledAssetFixture();
+    assert.equal(isBundledPiConfigAssetPath(join(linkedPi, "agent", "auth.json"), env, home), false);
+    assert.equal(isBundledPiConfigAssetPath(join(linkedPi, "pi-config-settings.json"), env, home), false);
+    assert.equal(isBundledPiConfigAssetPath(join(linkedPi, "discord.env"), env, home), false);
+    assert.equal(isBundledPiConfigAssetPath(join(linkedPi, "logs", "orchestrator", "s1", "main.log"), env, home), false);
   });
 
   it("rejects escaping file symlinks inside bundled asset dirs", () => {

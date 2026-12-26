@@ -86,7 +86,7 @@ describe("resolveHostGlobalGitignore (#1566)", () => {
   it("follows symlinks to a regular readable global gitignore file", () => {
     const tmp = makeTempDir("pidiff-gi-sym-");
     try {
-      const realIgnore = join(tmp, "dotfiles-ignore");
+      const realIgnore = join(tmp, "linked-ignore");
       writeFileSync(realIgnore, ".pi/\n");
       const linkDir = join(tmp, ".config", "git");
       mkdirSync(linkDir, { recursive: true });

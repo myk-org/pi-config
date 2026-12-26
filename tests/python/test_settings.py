@@ -479,18 +479,18 @@ def test_symlinked_pi_dir_migrates_in_global_scope(
     _isolated_settings: Path,
     tmp_path: Path,
 ) -> None:
-    # A dotfiles-managed `~/.pi` that links into a repo is the intended layout, not an attack.
-    dotfiles_pi = tmp_path / "dotfiles-pi"
-    dotfiles_pi.mkdir()
-    legacy = dotfiles_pi / LEGACY_SETTINGS_FILENAME
+    # A linked-managed `~/.pi` that links into a repo is the intended layout, not an attack.
+    linked_pi = tmp_path / "linked-pi"
+    linked_pi.mkdir()
+    legacy = linked_pi / LEGACY_SETTINGS_FILENAME
     legacy.write_text(json.dumps({"internal_operations_model": "from-global-jsonc"}), encoding="utf-8")
-    (Path.home() / ".pi").symlink_to(dotfiles_pi, target_is_directory=True)
+    (Path.home() / ".pi").symlink_to(linked_pi, target_is_directory=True)
 
     assert get_setting("internal_operations_model", cwd=_isolated_settings) == "from-global-jsonc"
 
     assert not legacy.exists()
-    assert _migrated_path(dotfiles_pi).exists()
-    assert (dotfiles_pi / SETTINGS_FILENAMES[0]).exists()
+    assert _migrated_path(linked_pi).exists()
+    assert (linked_pi / SETTINGS_FILENAMES[0]).exists()
 
 
 def test_deeply_nested_legacy_is_refused_not_raised(
