@@ -39,6 +39,8 @@ export default defineConfig({
       "@ui": path.resolve(__dirname, "../../shared/ui"),
     },
   },
+  // Separate files per language. The default format puts all of them into the worker (12 MB).
+  worker: { format: "es" },
   build: {
     outDir: "dist",
     emptyOutDir: true,
